@@ -6,7 +6,7 @@
 // its own entry is on disk, so the last one to count sees them all.
 import { createHash, randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { chmod, link, lstat, mkdir, open, readdir, unlink } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, open, readdir, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { decodeLaneDispatchResult, type LaneDispatchResult } from '@fleet/hostd-protocol';
 import type { LaneDispatchLaunchOutcome, LaneDispatchLaunchRequest, LaneRunnerLauncher } from './handlers/lane-dispatch.js';
@@ -99,6 +99,8 @@ const ENTRY_TTL_MS = 24 * 60 * 60 * 1000;
 const CONFLICT_SUFFIX = '.conflict';
 const ENTRY_NAME = /^[0-9a-f]{64}$/;
 const CONFLICT_NAME = /^[0-9a-f]{64}\.conflict$/;
+/** How long the answer of a start waits for its entry; a store that takes longer goes on by itself. */
+const PUT_WAIT_MS = 5_000;
 const TEMP_NAME = /^\.tmp-[0-9a-f]{24}$/;
 const OPEN_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const START_INDEX = /^(?:0|[1-9][0-9]{0,15})$/;
@@ -342,15 +344,40 @@ export function createStartResultOutbox({
     }
   };
 
+  const newTempPath = (): string => path.join(directory, `.tmp-${randomBytes(12).toString('hex')}`);
+
+  /**
+   * Whether the file under the job's name is no answer of this job, so that nobody could ever deliver it. A file that
+   * cannot be read at this moment may be one, and stays.
+   */
+  const isForeign = async (jobId: string): Promise<boolean> => {
+    const decoded = await readEntryFile(entryPath(jobId));
+    if (decoded.ok) return decoded.value.jobId !== jobId;
+    return decoded.reason !== 'unreadable';
+  };
+
+  /**
+   * Links the entry under the job's name. A foreign file there would cost the job its answer: it is moved to the name
+   * of a temporary file, which goes after a day, and the link is tried once more.
+   */
+  const linkEntry = async (tempPath: string, jobId: string): Promise<void> => {
+    try {
+      await link(tempPath, entryPath(jobId));
+    } catch (error) {
+      if (errorCode(error) !== 'EEXIST' || !(await isForeign(jobId))) throw error;
+      await rename(entryPath(jobId), newTempPath());
+      await link(tempPath, entryPath(jobId));
+    }
+  };
+
   /** Writes, flushes and links the entry; the link never replaces a file, so the first answer of a job stays. */
   const store = async (input: StartResultInput): Promise<'stored' | 'exists'> => {
     await ensureDirectory();
-    const finalPath = entryPath(input.jobId);
-    if (await pathExists(`${finalPath}${CONFLICT_SUFFIX}`)) return 'exists';
-    const tempPath = path.join(directory, `.tmp-${randomBytes(12).toString('hex')}`);
+    if (await pathExists(`${entryPath(input.jobId)}${CONFLICT_SUFFIX}`)) return 'exists';
+    const tempPath = newTempPath();
     try {
       await writeTemp(tempPath, entryText(input));
-      await link(tempPath, finalPath);
+      await linkEntry(tempPath, input.jobId);
     } catch (error) {
       if (errorCode(error) === 'EEXIST') return 'exists';
       throw error;
@@ -441,9 +468,20 @@ function notifyDropped(onDropped: (() => unknown) | undefined): void {
   }
 }
 
+/** Waits for the task, which never rejects, but no longer than the bound. */
+async function waitAtMost(task: Promise<void>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const bound = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms);
+  });
+  await Promise.race([task, bound]);
+  clearTimeout(timer);
+}
+
 /**
- * Wraps a launcher: every real start's answer is put in the outbox before the answer is returned, and `settled`
- * waits until no start is in progress. `onDropped` is called once, without a value, when older entries had
+ * Wraps a launcher: every real start's answer is put in the outbox before the answer is returned, unless the store
+ * takes longer than five seconds: a disk that hangs does not hold the answer back. `settled` waits until no start is
+ * in progress and no answer is still being put. `onDropped` is called once, without a value, when older entries had
  * to go to make room.
  */
 export function recordingLauncher(
@@ -457,27 +495,38 @@ export function recordingLauncher(
   const settled = (): Promise<void> =>
     active === 0 ? Promise.resolve() : new Promise<void>((resolve) => waiters.push(resolve));
 
+  const release = (): void => {
+    active -= 1;
+    if (active > 0) return;
+    const pending = waiters;
+    waiters = [];
+    for (const resolve of pending) resolve();
+  };
+
+  /** Stores the answer and then releases the start. A write that fails changes nothing for the start. */
+  const keep = async ({ jobId, leaseId, epoch }: LaneDispatchLaunchRequest, result: LaneDispatchResult): Promise<void> => {
+    try {
+      const stored = await outbox.put({ jobId, leaseId, epoch, result });
+      if (stored.dropped > 0) notifyDropped(onDropped);
+    } catch {
+      // The start has its answer either way.
+    } finally {
+      release();
+    }
+  };
+
   const launch = async (request: LaneDispatchLaunchRequest): Promise<LaneDispatchLaunchOutcome> => {
     if (!isStartJob(request)) return inner.launch(request);
     active += 1;
+    let answer: LaneDispatchLaunchOutcome;
     try {
-      const answer = await inner.launch(request);
-      try {
-        const { jobId, leaseId, epoch } = request;
-        const stored = await outbox.put({ jobId, leaseId, epoch, result: answer });
-        if (stored.dropped > 0) notifyDropped(onDropped);
-      } catch {
-        // A write that fails changes nothing for the start.
-      }
-      return answer;
-    } finally {
-      active -= 1;
-      if (active === 0) {
-        const pending = waiters;
-        waiters = [];
-        for (const resolve of pending) resolve();
-      }
+      answer = await inner.launch(request);
+    } catch (error) {
+      release();
+      throw error;
     }
+    await waitAtMost(keep(request, answer), PUT_WAIT_MS);
+    return answer;
   };
 
   return { launch, settled };

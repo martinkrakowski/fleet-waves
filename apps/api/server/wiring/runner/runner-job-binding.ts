@@ -85,5 +85,6 @@ export async function handleSubmitAttemptJob(rawBody: unknown, deps: RunnerJobDe
   if (found === null || typeof hostName !== "string" || !fitsAttempt(decoded.value, found.attempt, found.repository)) {
     return refuseRunnerJobAnswer(404);
   }
-  return handleSubmitRunnerJob(decoded.value, { ...deps, hostName });
+  // A time that cannot be read is no number, and the store takes that as unknown.
+  return handleSubmitRunnerJob(decoded.value, { ...deps, hostName, createdAt: Date.parse(found.attempt.createdAtIso) });
 }

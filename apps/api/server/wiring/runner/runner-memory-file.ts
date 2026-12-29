@@ -4,7 +4,8 @@
 // decoded once through one schema at the boundary. An unreadable file is moved aside, never deleted.
 // The file set aside is itself the lasting sign that something was lost: as long as it is recent, every
 // load answers `recovered`, whether or not a new file is there by then. Nothing else has to be saved for
-// that, and nothing here removes such a file.
+// that, and nothing here removes such a file. A file that is gone although the directory was used before
+// is a loss as well: an empty file with such a name is put there for it.
 //
 // What a save promises. Everything that can be done before the rename is done before it, so a failure
 // up to and including the rename leaves the old file untouched. The rename is the point of no return.
@@ -104,9 +105,9 @@ export interface RunnerMemory {
 }
 
 /**
- * `recovered` is true when an unreadable file was moved aside, now or less than JOB_MEMORY_MS ago: what
- * the memory does not hold may still have happened, until `recoveredUntil`, JOB_MEMORY_MS after the
- * youngest such file was moved aside. `ok: false` means that the file or its directory cannot be used at all: the caller keeps no memory.
+ * `recovered` is true when an unreadable file was moved aside, or a missing one noticed, now or less than
+ * JOB_MEMORY_MS ago: what the memory does not hold may still have happened, until `recoveredUntil`,
+ * JOB_MEMORY_MS after the youngest such loss. `ok: false` means that the file or its directory cannot be used at all: the caller keeps no memory.
  */
 export type RunnerMemoryLoadResult =
   | { readonly ok: true; readonly memory: RunnerMemory; readonly recovered: false }
@@ -116,6 +117,8 @@ export type RunnerMemoryLoadResult =
 export interface RunnerMemoryFileOptions {
   readonly stateDir: string;
   readonly now?: () => number;
+  /** Whether a process kept its memory here before: a file that is missing then was lost. */
+  readonly usedBefore?: boolean;
 }
 
 export interface RunnerMemoryFile {
@@ -354,27 +357,57 @@ function readFileBytes(filePath: string): FileRead {
   }
 }
 
+/** The latest time that is taken for a loss: a clock that is wrong by more must not close the store for good. */
+function latestLoss(now: number): number {
+  return now + JOB_MEMORY_MS;
+}
+
+/**
+ * When the memory was lost, at the latest: now, or the newest change of the directory or a file in it. Those times keep
+ * a clock that was set back from dating the loss before work it follows. Throws when the directory cannot be read.
+ */
+function lossTime(dir: string, now: number): number {
+  const paths = [dir, ...readdirSync(dir).map((name) => join(dir, name))];
+  const newest = Math.max(now, ...paths.map((path) => Math.ceil(lstatSync(path).mtimeMs)));
+  return Math.min(newest, latestLoss(now));
+}
+
 /** Move the unreadable file aside and flush that: only then is it certain that later loads see it. */
 function recover(dir: string, filePath: string, now: number): RunnerMemoryLoadResult {
+  let lostAt: number;
   try {
-    renameSync(filePath, join(dir, `${ASIDE_PREFIX}${now}-${randomBytes(6).toString("hex")}`));
+    lostAt = lossTime(dir, now);
+    renameSync(filePath, join(dir, `${ASIDE_PREFIX}${lostAt}-${randomBytes(6).toString("hex")}`));
     flushDirectory(dir);
   } catch {
     return { ok: false };
   }
-  return { ok: true, memory: emptyRunnerMemory(), recovered: true, recoveredUntil: now + JOB_MEMORY_MS };
+  return { ok: true, memory: emptyRunnerMemory(), recovered: true, recoveredUntil: lostAt + JOB_MEMORY_MS };
+}
+
+/** The missing file of a directory that was used before: leave an empty file as the sign of the loss, flushed like a file moved aside. */
+function noticeMissing(dir: string, now: number): RunnerMemoryLoadResult {
+  let lostAt: number;
+  try {
+    lostAt = lossTime(dir, now);
+    closeSync(openSync(join(dir, `${ASIDE_PREFIX}${lostAt}-missing-${randomBytes(6).toString("hex")}`), constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600));
+    flushDirectory(dir);
+  } catch {
+    return { ok: false };
+  }
+  return { ok: true, memory: emptyRunnerMemory(), recovered: true, recoveredUntil: lostAt + JOB_MEMORY_MS };
 }
 
 /**
  * JOB_MEMORY_MS after the youngest file was set aside, or 0 without one. A name without a time is judged by the change
- * time of the file; a time in the future, or a directory that cannot be read, counts as now.
+ * time of the file; one more than JOB_MEMORY_MS ahead counts as that, a directory that cannot be read as now.
  */
 function recoveredUntil(dir: string, now: number): number {
   try {
     const times = readdirSync(dir).filter((name) => name.startsWith(ASIDE_PREFIX)).map((name) => {
       const written = ASIDE_TIME.exec(name.slice(ASIDE_PREFIX.length))?.[1];
       const at = written === undefined ? lstatSync(join(dir, name)).ctimeMs : Number(written);
-      return Math.min(at, now) + JOB_MEMORY_MS;
+      return Math.min(at, latestLoss(now)) + JOB_MEMORY_MS;
     });
     return Math.max(0, ...times);
   } catch {
@@ -516,6 +549,9 @@ export function createRunnerMemoryFile(options: RunnerMemoryFileOptions): Runner
       const at = now();
       if (read.kind !== "missing" && memory === null) {
         return recover(dir, filePath, at);
+      }
+      if (read.kind === "missing" && options.usedBefore === true) {
+        return noticeMissing(dir, at);
       }
       const known = memory === null ? emptyRunnerMemory() : normalizeMemory(memory, at);
       const until = recoveredUntil(dir, at);

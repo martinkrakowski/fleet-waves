@@ -9,6 +9,7 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -93,7 +94,8 @@ const SAVE_STEPS: readonly Step[] = ["mode", "write", "flush", "close", "rename"
 const RENAME_AT = 5;
 const LAST_FLUSH_AT = 6;
 
-const CLOCK = 1_700_000_000_000;
+// Later than every real file time, so that only a test which sets one dates a loss by it.
+const CLOCK = 4_000_000_000_000;
 const HOUR = 3_600_000;
 const clock = (): number => CLOCK;
 
@@ -633,7 +635,7 @@ describe("createRunnerMemoryFile", () => {
     expect(asides()).toEqual([aside]);
   });
 
-  it("takes the time from the name of a file set aside, else its change time, and a future time as recent", () => {
+  it("takes the time from the name of a file set aside, else its change time, and a future time as a loss", () => {
     const load = (name: string, now: number): boolean => {
       rmSync(memoryDir(), { recursive: true, force: true });
       mkdirSync(memoryDir(), { mode: 0o700 });
@@ -656,9 +658,46 @@ describe("createRunnerMemoryFile", () => {
       writeFileSync(join(memoryDir(), `memory.json.unreadable-${CLOCK - age * HOUR}-ab`), "x", { mode: 0o600 });
     }
     expect(adapter().load()).toEqual({ ...recoveredEmpty, recoveredUntil: CLOCK - 5 * HOUR + JOB_MEMORY_MS });
-    // A time in the future counts as the time of the load.
+    // A time in the future is kept, but no more than the memory time ahead of the clock.
     writeFileSync(join(memoryDir(), `memory.json.unreadable-${CLOCK + HOUR}-ab`), "x", { mode: 0o600 });
-    expect(adapter().load()).toEqual(recoveredEmpty);
+    expect(adapter().load()).toEqual({ ...recoveredEmpty, recoveredUntil: CLOCK + HOUR + JOB_MEMORY_MS });
+    writeFileSync(join(memoryDir(), `memory.json.unreadable-${CLOCK + 9 * JOB_MEMORY_MS}-ab`), "x", { mode: 0o600 });
+    expect(adapter().load()).toEqual({ ...recoveredEmpty, recoveredUntil: CLOCK + 2 * JOB_MEMORY_MS });
+  });
+
+  it.each(["damaged", "gone"])("dates the loss of a %s file by the newest file time when the clock was set back", (kind) => {
+    expect(adapter().save(emptyRunnerMemory())).toBe(true);
+    const saved = CLOCK + HOUR;
+    if (kind === "damaged") {
+      writeFileSync(memoryPath(), "{", { mode: 0o600 });
+      utimesSync(memoryPath(), saved / 1000, saved / 1000);
+    } else {
+      rmSync(memoryPath());
+      writeFileSync(join(memoryDir(), "owner.db"), "x", { mode: 0o600 });
+      utimesSync(join(memoryDir(), "owner.db"), saved / 1000, saved / 1000);
+    }
+    const lost = { ...recoveredEmpty, recoveredUntil: saved + JOB_MEMORY_MS };
+    expect(createRunnerMemoryFile({ stateDir: dir, now: clock, usedBefore: true }).load()).toEqual(lost);
+    // The corrected clock reads the same loss from the sign that was left.
+    const later = createRunnerMemoryFile({ stateDir: dir, now: () => saved + HOUR });
+    expect(later.save(emptyRunnerMemory())).toBe(true);
+    expect(later.load()).toEqual(lost);
+  });
+
+  it("answers recovered when the file of a directory used before is gone, and not in a new one", () => {
+    const stateDir = dir;
+    const at = CLOCK;
+    expect(createRunnerMemoryFile({ stateDir, now: () => at }).save(emptyRunnerMemory())).toBe(true);
+    rmSync(memoryPath());
+    expect(createRunnerMemoryFile({ stateDir, now: () => at }).load()).toEqual({ ok: true, memory: emptyRunnerMemory(), recovered: false });
+    const until = at + JOB_MEMORY_MS;
+    const lost = { ok: true, memory: emptyRunnerMemory(), recovered: true, recoveredUntil: until };
+    expect(createRunnerMemoryFile({ stateDir, now: () => at, usedBefore: true }).load()).toEqual(lost);
+    // The loss stays known without the hint and with a new file, and that new file does not extend it.
+    const later = createRunnerMemoryFile({ stateDir, now: () => at + 60_000 });
+    expect(later.save(emptyRunnerMemory())).toBe(true);
+    expect(later.load()).toEqual(lost);
+    expect(createRunnerMemoryFile({ stateDir, now: () => at + 60_000, usedBefore: true }).load()).toEqual(lost);
   });
 
   it("answers not ok and leaves the file when an error tells nothing about its content", () => {

@@ -20,6 +20,7 @@ import {
   configureRunnerFromEnv,
   parseTrustedTlsProxies,
   refuseListedApiToken,
+  runnerMemoryNotice,
 } from "./runner-operator-config.js";
 
 const PROXIES = RUNNER_TRUSTED_PROXIES_ENV;
@@ -276,7 +277,7 @@ describe("configureRunnerFromEnv", () => {
     expect(configureRunnerFromEnv({ [DIGEST]: join(dir, "missing"), [DURABLE]: "1" })).toEqual({ ok: false, reason: `invalid ${DIGEST}` });
     expect(configureRunnerFromEnv({ [DIGEST]: file, [CLIENTS]: join(dir, "missing"), [DURABLE]: "1" })).toEqual({ ok: false, reason: `invalid ${CLIENTS}` });
   });
-  it("refuses to start when the memory cannot be loaded", () => {
+  it("refuses to start when others can use the runner-state folder", () => {
     const state = makeState();
     const memoryDir = join(state, "runner-state");
     mkdirSync(memoryDir, { mode: 0o777 });
@@ -354,7 +355,7 @@ describe("configureRunnerFromEnv", () => {
     expect(getLeaseStore()).not.toBe(before);
     const names = readdirSync(memoryDir);
     expect(names).toContain(RUNNER_OWNER_FILE_NAME);
-    expect(names).not.toContain("memory.json");
+    expect(names).toContain("memory.json");
   });
   it("is on only for exactly 1", () => {
     const state = makeState();
@@ -467,6 +468,36 @@ describe("configureRunnerFromEnv", () => {
     const aside = readdirSync(join(state, "runner-state")).filter((name) => name.startsWith("memory.json.unreadable-"));
     expect(aside).toHaveLength(1);
     expect(readFileSync(join(state, "runner-state", aside[0]!), "utf8")).toBe("{not json");
+  });
+  it("refuses to start when the state directory does not exist and does not create it", () => {
+    const missing = join(dir, "missing", "state");
+    expect(configureRunnerFromEnv({ [DIGEST]: digest(), FLEET_STATE_DIR: missing, [DURABLE]: "1" })).toEqual(REFUSED);
+    expect(existsSync(join(dir, "missing"))).toBe(false);
+  });
+  it("does not take a deleted memory file for an empty one, also when no job was granted before", () => {
+    for (const jobs of [["job-1"], []]) {
+      const state = join(dir, `state-${jobs.length}`);
+      mkdirSync(state, { mode: 0o700 });
+      const env = { [DIGEST]: digest(), FLEET_STATE_DIR: state, [DURABLE]: "1" };
+      expect(configureRunnerFromEnv(env)).toEqual({ ok: true });
+      expect(getLeaseStore().recovered).toBe(false);
+      expect(runnerMemoryNotice()).toBeNull();
+      for (const job of jobs) grant(getLeaseStore(), job);
+      // A restart with the file in place is no loss.
+      expect(configureRunnerFromEnv(env)).toEqual({ ok: true });
+      expect(getLeaseStore().recovered).toBe(false);
+      rmSync(memoryFile(state));
+      expect(configureRunnerFromEnv(env)).toEqual({ ok: true });
+      expect(getLeaseStore().enqueue(RUNNER, lease("job-1"))).toEqual({ ok: false, reason: "recovering" });
+      expect(runnerMemoryNotice()).toContain("unreadable or missing");
+      expect(runnerMemoryNotice()).not.toContain(dir);
+      // The next start finds the new file and does not count the loss again.
+      const signs = (): string[] => readdirSync(join(state, "runner-state")).filter((name) => name.startsWith("memory.json.unreadable-"));
+      expect(signs()).toHaveLength(1);
+      expect(configureRunnerFromEnv(env)).toEqual({ ok: true });
+      expect(getLeaseStore().recovered).toBe(true);
+      expect(signs()).toHaveLength(1);
+    }
   });
   it("gives the state directory back when the memory file cannot be read", () => {
     const env = { [DIGEST]: digest(), FLEET_STATE_DIR: makeState(), [DURABLE]: "1" };
