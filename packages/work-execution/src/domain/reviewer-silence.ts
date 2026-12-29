@@ -4,7 +4,7 @@
  */
 
 import { isZonedIsoDateTime } from './conductor-halt.js';
-import { readExactPlainRecord } from './plain-record-reads.js';
+import { readBoundedDenseArray, readExactPlainRecord } from './plain-record-reads.js';
 
 export const REVIEWER_SILENCE_NO_ANSWER_OUTCOMES = [
   'seat-busy',
@@ -44,6 +44,8 @@ export const REVIEWER_SILENCE_THRESHOLDS = Object.freeze({
 
 const ROW_KEYS = ['seat', 'runId', 'atIso', 'outcome'] as const;
 const MAX_ID_LENGTH = 256;
+/** One real day holds about 150 review results; the cap is a hostile-input bound, not a workload one. */
+export const MAX_REVIEWER_SILENCE_OBSERVATIONS = 20_000;
 const NO_ANSWER_OUTCOMES: ReadonlySet<ReviewerObservationOutcome> = new Set(
   REVIEWER_SILENCE_NO_ANSWER_OUTCOMES,
 );
@@ -117,9 +119,10 @@ function summarizeSeat(
  */
 export function summarizeReviewerSilence(rows: unknown): readonly ReviewerSilenceSummary[] | null {
   try {
-    if (!Array.isArray(rows)) return null;
+    const reading = readBoundedDenseArray(rows, MAX_REVIEWER_SILENCE_OBSERVATIONS);
+    if (reading === null) return null;
     const bySeat = new Map<string, ReviewerAttemptObservation[]>();
-    for (const value of rows as unknown[]) {
+    for (const value of reading.array) {
       const row = readRow(value);
       if (row === null) return null;
       const observations = bySeat.get(row.seat);
