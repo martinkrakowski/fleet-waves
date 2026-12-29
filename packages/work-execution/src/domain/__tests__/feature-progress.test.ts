@@ -4,6 +4,7 @@ import { types } from 'node:util';
 // Imported from the package root on purpose: PV2 must be reachable from
 // `@fleet/work-execution` (root barrel re-exports `./domain/index.js`).
 import { deriveFeatureProgress, FEATURE_PROGRESS_LIMITS } from '@fleet/work-execution';
+import { snapshotPlainData } from '@fleet/shared';
 import type {
   BoardFacts,
   BoardPlanFact,
@@ -182,11 +183,23 @@ describe('deriveFeatureProgress', () => {
     // array longer than FEATURE_PROGRESS_LIMITS.maxArrayLength
     const oversized = new Array<number>(FEATURE_PROGRESS_LIMITS.maxArrayLength + 1).fill(0);
     expect(reasonOf(derive(facts({ plans: oversized as unknown as BoardFacts['plans'] })))).toBe('hostile-facts');
-    // node count above FEATURE_PROGRESS_LIMITS.maxNodes, each array within maxArrayLength
-    const chunk = new Array<number>(4096).fill(1);
-    const many = new Array(65).fill(chunk);
-    expect(reasonOf(derive(facts({ plans: many as unknown as BoardFacts['plans'] })))).toBe('hostile-facts');
   });
+
+  it('refuses facts past the node bound', () => {
+    // Each row of the shared 4,096-item chunk costs 4,097 snapshot nodes
+    // (the row array itself plus its items), so one row more than
+    // maxNodes / 4096 crosses the node bound while every single array,
+    // including the plans array itself, stays inside maxArrayLength.
+    const chunk = new Array<number>(4096).fill(1);
+    const rows = new Array(Math.floor(FEATURE_PROGRESS_LIMITS.maxNodes / 4096) + 1).fill(chunk);
+    const many = facts({ plans: rows as unknown as BoardFacts['plans'] });
+    const snapshot = snapshotPlainData(many, types.isProxy, FEATURE_PROGRESS_LIMITS);
+    expect(snapshot.ok).toBe(false);
+    if (!snapshot.ok) expect(snapshot.reason).toBe('too-many-nodes');
+    // Called directly, not through the `derive` helper, which would
+    // deep-freeze every row again before the derivation sees them.
+    expect(reasonOf(deriveFeatureProgress(many, NOW, types.isProxy))).toBe('hostile-facts');
+  }, 30_000);
 
   it('refuses getters without invoking them, Proxies, and prototype-polluting keys', () => {
     let getterCalls = 0;
