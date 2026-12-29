@@ -3,6 +3,8 @@
  * No I/O, no clock read, no input mutation and no throws on typed input.
  */
 
+import { isZonedIsoDateTime } from './conductor-halt.js';
+
 export const REVIEWER_SILENCE_NO_ANSWER_OUTCOMES = [
   'seat-busy',
   'review-no-receipt/seat-none',
@@ -51,9 +53,9 @@ function summarizeSeat(
   seat: string,
   observations: readonly ReviewerAttemptObservation[],
 ): ReviewerSilenceSummary {
-  const ordered = [...observations].sort(
-    (a, b) => Date.parse(a.atIso) - Date.parse(b.atIso),
-  );
+  const ordered = observations
+    .filter((row) => isZonedIsoDateTime(row.atIso))
+    .sort((a, b) => Date.parse(a.atIso) - Date.parse(b.atIso));
   let noAnswer = 0;
   let earliestMs = 0;
   let latestMs = 0;

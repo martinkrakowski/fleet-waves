@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import * as domain from '../index.js';
 import {
   isReviewerSeatSilent,
   REVIEWER_SILENCE_NO_ANSWER_OUTCOMES,
@@ -123,6 +124,25 @@ describe('reviewer silence aggregation', () => {
     ])[0]!;
     expect(oneRun.runs).toBe(1);
     expect(isReviewerSeatSilent(oneRun)).toBe(false);
+  });
+
+  it('does not re-export reviewer-silence from the domain barrel', () => {
+    expect('summarizeReviewerSilence' in domain).toBe(false);
+    expect('REVIEWER_SILENCE_THRESHOLDS' in domain).toBe(false);
+    expect('isReviewerSeatSilent' in domain).toBe(false);
+  });
+
+  it('ignores observations with an invalid timestamp without producing a NaN span', () => {
+    const rows: ReviewerAttemptObservation[] = [
+      { seat: 'seat-a', runId: 'run-1', atIso: 'bad', outcome: 'seat-busy' },
+      row('seat-a', 'run-2', 0, 'seat-busy'),
+      { seat: 'seat-a', runId: 'run-3', atIso: '2026-02-30T10:00:00.000Z', outcome: 'seat-busy' },
+      row('seat-a', 'run-4', 15, 'seat-busy'),
+    ];
+
+    const [summary] = summarizeReviewerSilence(rows);
+    expect(summary).toEqual({ seat: 'seat-a', noAnswer: 2, spanMinutes: 15, runs: 2 });
+    expect(Number.isFinite(summary!.spanMinutes)).toBe(true);
   });
 
   it('handles unsorted input timestamps without mutating the caller array', () => {
