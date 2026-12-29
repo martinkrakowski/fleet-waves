@@ -122,7 +122,7 @@ describe('sentinel reviewerSilence reader', () => {
     // The newest attempt's plan names another seat; the reviewed commit, not the listing order, picks the plan.
     const attempts = [attemptRow('att-old', HEAD_OLD, ['rev-old']), attemptRow('att-new', HEAD_NEW, ['rev-new'])];
     const journals = new Map([
-      ['run-1', [reviewResult('run-1', 'second-review', 0, HEAD_SHORT_NEW, minutesAgo(20), 'review-unknown', null, '/retry1')]],
+      ['run-1', [reviewResult('run-1', 'pre-merge', 0, HEAD_SHORT_NEW, minutesAgo(20), 'review-unknown', null, '/retry1')]],
     ]);
     expect(await reviewerSilenceOf(deps({ runs, journals, attempts }))).toEqual([
       { seat: 'rev-new', noAnswer: 1, spanMinutes: 0, runs: 1 },
@@ -155,6 +155,26 @@ describe('sentinel reviewerSilence reader', () => {
       ['run-1', [reviewResult('run-1', 'code-review', 0, HEAD_SHORT_NEW, minutesAgo(359), 'review-no-receipt', 'seat-none')]],
     ]);
     expect(await reviewerSilenceOf(deps({ runs, journals: inside, attempts }))).toEqual([
+      { seat: 'rev-new', noAnswer: 1, spanMinutes: 0, runs: 1 },
+    ]);
+
+    // A request step that is not a review kind is not a review result.
+    const notReview = new Map([
+      ['run-1', [reviewResult('run-1', 'second-review', 0, HEAD_SHORT_NEW, minutesAgo(30), 'seat-busy')]],
+    ]);
+    expect(await reviewerSilenceOf(deps({ runs, journals: notReview, attempts }))).toEqual([]);
+
+    // A future-dated answer is outside the past six-hour window and cannot clear a silence streak.
+    const future = new Map([
+      [
+        'run-1',
+        [
+          reviewResult('run-1', 'code-review', 0, HEAD_SHORT_NEW, minutesAgo(30), 'seat-busy'),
+          reviewResult('run-1', 'code-review', 0, HEAD_SHORT_NEW, minutesAgo(-10), 'review-passed'),
+        ],
+      ],
+    ]);
+    expect(await reviewerSilenceOf(deps({ runs, journals: future, attempts }))).toEqual([
       { seat: 'rev-new', noAnswer: 1, spanMinutes: 0, runs: 1 },
     ]);
   });

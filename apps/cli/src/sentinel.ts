@@ -846,8 +846,8 @@ export async function readStrandedWorkOrders(deps: StrandedWorkOrdersDeps): Prom
 const REVIEWER_SILENCE_WINDOW_MS = 6 * 60 * 60 * 1000;
 /** The most attempts the reading walks; a store with more is unknown, never a shorter list. */
 const REVIEWER_SILENCE_MAX_ATTEMPTS = 20_000;
-/** A review result's journal key: `<run>/r<n>/(brief-check|code-review|second-review)/<seatIndex>@<head short sha>[.../retry<k>]`. */
-const REVIEWER_SILENCE_KEY = /^[^/]+\/r\d+\/(?:brief-check|code-review|second-review)\/(\d+)@([0-9a-f]+)(?:\/retry\d+)?$/;
+/** A review result's journal key: `<run>/r<n>/(brief-check|code-review|pre-merge)/<seatIndex>@<head short sha>[.../retry<k>]`. */
+const REVIEWER_SILENCE_KEY = /^[^/]+\/r\d+\/(?:brief-check|code-review|pre-merge)\/(\d+)@([0-9a-f]+)(?:\/retry\d+)?$/;
 
 export interface ReviewerSilenceDeps {
   /** The pass's own run listing and per-run journals, already loaded and shared with the other readers of the pass. */
@@ -973,7 +973,8 @@ export async function readReviewerSilence(deps: ReviewerSilenceDeps): Promise<re
         if (match === null) continue;
         const atIso = ownData(entry, 'recordedAtIso');
         if (!isZonedIsoDateTime(atIso)) return null;
-        if (Date.parse(atIso) < nowMs - REVIEWER_SILENCE_WINDOW_MS) continue;
+        const atMs = Date.parse(atIso);
+        if (atMs < nowMs - REVIEWER_SILENCE_WINDOW_MS || atMs > nowMs) continue;
         const entryRunId = ownData(entry, 'runId');
         if (typeof entryRunId !== 'string' || entryRunId === '' || entryRunId !== runId) return null;
         const run = runsById.get(entryRunId);
