@@ -682,6 +682,8 @@ export function buildLiveConductorDriver(
     // The single rerun of a run's failed CI jobs (policy.conductor.ciRerunFailedOnce); off unless the setting is on.
     ciRerunFailedOnce: policy.ciRerunFailedOnce,
     maxSeatParks: policy.maxSeatParks,
+    maxDiffLines: policy.maxDiffLines,
+    maxDiffFiles: policy.maxDiffFiles,
     ...detachedReviewWiringOf(runtime.installation, options.stateDir),
     forgeRead: instrumentPort(execution.forgeRead, passRecorder, { '*': 'pr-ops' }),
     // CT-2b: the same adapter answers whether a merged PR head contains the lane head.
