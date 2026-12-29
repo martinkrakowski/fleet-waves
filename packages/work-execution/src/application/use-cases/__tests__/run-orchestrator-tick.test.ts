@@ -647,6 +647,8 @@ describe('RunOrchestratorTickUseCase', () => {
       { newUlid: () => 'short' },
       { newUlid: () => 'lower' + 'a'.repeat(21) },
       { nowIso: () => 'not a time' },
+      { nowIso: () => '2026' },
+      { nowIso: () => '2026-02-30T10:00:00.000Z' },
       { newUlid: () => {
         throw new Error('MARK-ID');
       } },

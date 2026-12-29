@@ -8,6 +8,7 @@
 
 import type { IsProxy } from '@fleet/shared';
 
+import { isCalendarDateTime } from '../../domain/plain-record-reads.js';
 import {
   evaluateProposals,
   type OrchestratorTickCaps,
@@ -90,6 +91,7 @@ interface ReadyTickBase extends TickBase {
 }
 
 const TICK_ID_PATTERN = /^tick-[0-9A-Z]{26}$/;
+const TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 const REASONING_MAX_BYTES = 65_536;
 const BASE_REASONING_MAX_BYTES = 60_000;
 const WATCH_NOTE_MAX_BYTES = 2_048;
@@ -131,7 +133,10 @@ function isMode(value: unknown): value is 'shadow' | 'act' {
 }
 
 function isTimestamp(value: unknown): value is string {
-  if (typeof value !== 'string') {
+  if (typeof value !== 'string' || !TIMESTAMP_PATTERN.test(value)) {
+    return false;
+  }
+  if (!isCalendarDateTime(value)) {
     return false;
   }
   const parsed = Date.parse(value);
