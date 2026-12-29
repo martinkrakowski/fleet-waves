@@ -3,7 +3,7 @@ import { snapshotPlainData, type IsProxy } from '@fleet/shared';
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
 import type { AdvanceLaneRunRefusal, AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import { readAgyGuardChecks } from '../../../domain/agy-guard-check.js';
-import type { AttemptRecord } from '../../../domain/execution-records.js';
+import type { ActionJournalEntryRecord, AttemptRecord } from '../../../domain/execution-records.js';
 import type { LaneRunFacts } from '../../../domain/lane-run-decider.js';
 import type { PremergeCarry } from '../../../domain/receipt-carry.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
@@ -18,6 +18,7 @@ import type { LaneRunParkFindingView } from '../../../domain/park-findings-view.
 import { causingParkFindingsView } from '../../../domain/park-findings-view.js';
 import type { ParkCause, ParkCausesState } from '../../../domain/park-causes.js';
 import { PARK_CAUSE_PROVIDER_CODES, parkReasonHasCauses } from '../../../domain/park-causes.js';
+import { screenedLine } from '../../../domain/gate-failure-report.js';
 import { preserveParkedWorktree } from './park-preserve.js';
 import { classifyPark } from '../../../domain/park-class.js';
 import { decideStoredReviewOutcome, type StoredReviewRun } from '../../../domain/stored-review-outcome.js';
@@ -31,6 +32,7 @@ import type { ParkEscalationMode, SEAT_ESCALATION_MODE } from '../../../domain/p
 import { conductedRunnerOf } from './conducted-host.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { workOrderHoldFacts } from '../work-order-hold-facts.js';
+import { parseStoredPredicateResult } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 
 /** What every advance step reads: the use case's dependencies. Per call, never per run. */
 export interface AdvanceStepContext {
@@ -273,9 +275,148 @@ async function parkCausesFor(
     // The first notice has no escalation refusal (it is journalled later); a re-raise for an already parked record
     // does, and then it is named: "none" is said only when the causes and the escalation are both empty.
     const listed = read.causes.length > 0 || read.escalation !== null;
-    return { causes: read.causes, escalation: read.escalation, state: listed ? 'listed' : 'none' };
+    return { causes: await withOutsideScopeFile(ctx, record, read.causes), escalation: read.escalation, state: listed ? 'listed' : 'none' };
   } catch {
     return { causes: [], escalation: null, state: 'unreadable' };
+  }
+}
+
+const OUTSIDE_SCOPE_DETAILS: readonly string[] = ['diff-check-outside-owned-paths', 'diff-check-outside-allowed-paths'];
+const OUTSIDE_SCOPE_RULES: readonly string[] = ['outside-owned-paths', 'outside-allowed-paths'];
+const FINDINGS_DETAIL = /^\d+ finding\(s\): (.+)$/;
+const DIFF_FINDINGS_PREFIX = 'edit-only commit refused: diff-findings (';
+const SAFE_SCOPE_PATH = /^[A-Za-z0-9][A-Za-z0-9._/()[\]-]{0,199}$/;
+
+function isJournalScopeCause(cause: ParkCause): boolean {
+  return (
+    cause.reasonCode === 'edit-only-diff-findings' ||
+    (cause.detail !== null && OUTSIDE_SCOPE_DETAILS.includes(cause.detail))
+  );
+}
+
+/**
+ * The findings text of a failed `diff-check` gate predicate row, else null. The gate journals its
+ * predicate results as `accept` rows whose detail is the stored result, so the findings of a failed
+ * diff check live in that row's detail and not in the row's own text.
+ */
+function gateFindingsOf(entry: ActionJournalEntryRecord): string | null {
+  const parsed = parseStoredPredicateResult(entry);
+  if (parsed === null || parsed.kind !== 'diff-check' || parsed.verdict !== 'fail') {
+    return null;
+  }
+  return parsed.detail;
+}
+
+/** The findings body and its separator of a refused collect or gate journal entry, else null. */
+function findingsBodyOf(entry: unknown): { readonly body: string; readonly separator: '; ' | ', ' } | null {
+  if (typeof entry !== 'object' || entry === null) {
+    return null;
+  }
+  const record = entry as Record<string, unknown>;
+  const collectRefusal = record['action'] === 'collect' && record['status'] === 'refused';
+  const gatePredicateRow = record['action'] === 'accept';
+  if (!collectRefusal && !gatePredicateRow) {
+    return null;
+  }
+  const detail = collectRefusal ? record['detail'] : gateFindingsOf(entry as ActionJournalEntryRecord);
+  if (typeof detail !== 'string') {
+    return null;
+  }
+  const match = FINDINGS_DETAIL.exec(detail);
+  if (match !== null) {
+    return { body: match[1]!, separator: '; ' };
+  }
+  if (!detail.startsWith(DIFF_FINDINGS_PREFIX)) {
+    return null;
+  }
+  if (detail.endsWith('...)')) {
+    return { body: detail.slice(DIFF_FINDINGS_PREFIX.length, -4), separator: ', ' };
+  }
+  if (detail.endsWith(')')) {
+    return { body: detail.slice(DIFF_FINDINGS_PREFIX.length, -1), separator: ', ' };
+  }
+  return null;
+}
+
+/** A repo-relative path after the line suffix is removed, only when it passes the safe screen. */
+function screenedScopePath(raw: string): string | null {
+  const path = raw.replace(/:\d+$/, '');
+  return SAFE_SCOPE_PATH.test(path) && screenedLine(path, 200) === path ? path : null;
+}
+
+/** The re-screened outside-scope path of one `<path>[:<line>] <rule>` finding, else null. */
+function scopePathOf(finding: string): string | null {
+  const split = finding.lastIndexOf(' ');
+  if (split < 1 || !OUTSIDE_SCOPE_RULES.includes(finding.slice(split + 1))) {
+    return null;
+  }
+  return screenedScopePath(finding.slice(0, split));
+}
+
+/** The re-screened outside-scope path of one `<rule>@<path>` finding, else null. */
+function ruleAtPathScopePathOf(finding: string): string | null {
+  for (const rule of OUTSIDE_SCOPE_RULES) {
+    if (finding.startsWith(rule + '@')) {
+      return screenedScopePath(finding.slice(rule.length + 1));
+    }
+  }
+  return null;
+}
+
+/** Outside-scope paths from the newest matching entry of an attempt's journal, unique in encounter order. */
+function outsideScopePathsOf(entries: unknown): readonly string[] {
+  if (!Array.isArray(entries)) {
+    return [];
+  }
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const findings = findingsBodyOf(entries[index]);
+    if (findings === null) {
+      continue;
+    }
+    for (const finding of findings.body.split(findings.separator)) {
+      const path = findings.separator === ', ' ? ruleAtPathScopePathOf(finding) : scopePathOf(finding);
+      if (path !== null && !seen.has(path)) {
+        seen.add(path);
+        paths.push(path);
+      }
+    }
+    if (paths.length > 0) {
+      break;
+    }
+  }
+  return paths;
+}
+
+/** Best-effort scope file on a park cause: an unread attempt journal leaves the causes unchanged. */
+async function withOutsideScopeFile(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  causes: readonly ParkCause[],
+): Promise<readonly ParkCause[]> {
+  if (ctx.deps.executionJournal === undefined || record.attemptIds.length === 0) {
+    return causes;
+  }
+  const index = causes.findIndex((cause) => cause.file === undefined && isJournalScopeCause(cause));
+  if (index < 0) {
+    return causes;
+  }
+  try {
+    const entries = await ctx.deps.executionJournal.listJournalEntriesForAttempt(record.attemptIds.at(-1)!);
+    const paths = outsideScopePathsOf(entries);
+    if (paths.length === 0) {
+      return causes;
+    }
+    const enriched = causes.slice();
+    enriched[index] = {
+      ...causes[index]!,
+      file: paths[0],
+      ...(paths.length > 1 ? { more: paths.length - 1 } : {}),
+    };
+    return enriched;
+  } catch {
+    return causes;
   }
 }
 
