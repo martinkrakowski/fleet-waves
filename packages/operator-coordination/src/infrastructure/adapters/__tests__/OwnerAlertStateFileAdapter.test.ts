@@ -134,7 +134,7 @@ describe('OwnerAlertStateFileAdapter', () => {
     expect(await fs.readFile(storePath(dir), 'utf8')).toBe('{ "schemaVersion": 1,');
   });
 
-  it('reports an oversized file as too large even when a read returns only a valid prefix', async () => {
+  it('reports a file that outgrew the byte budget as too large even when its stat size is within it', async () => {
     const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir });
     const validPrefix = envelope();
     await writeStoreBytes(dir, validPrefix);
@@ -146,11 +146,11 @@ describe('OwnerAlertStateFileAdapter', () => {
       const handle = await realOpen(...args);
       if (args[0] !== storeFile) return handle;
       return {
-        stat: () => handle.stat(),
-        read: (buffer: Buffer, offset: number, length: number, position: number | null) => {
-          if (position !== 0) return Promise.resolve({ bytesRead: 0, buffer });
-          return handle.read(buffer, offset, Math.min(length, prefixBytes), 0);
-        },
+        // The stat under-reports the file, as it would when the file grew
+        // after it was measured; the bytes read are the whole file.
+        stat: async () => ({ isFile: () => true, size: prefixBytes }),
+        read: (buffer: Buffer, offset: number, length: number, position: number | null) =>
+          handle.read(buffer, offset, length, position),
         close: () => handle.close(),
       } as unknown as Awaited<ReturnType<typeof fs.open>>;
     });
@@ -162,10 +162,27 @@ describe('OwnerAlertStateFileAdapter', () => {
     }
   });
 
+  it('saves and reads back a state with 120 recent sends instead of refusing it', async () => {
+    const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir });
+    const recentSentAtIsos = Array.from({ length: 120 }, (_unused, index) =>
+      new Date(Date.UTC(2026, 11, 29, 10, index)).toISOString(),
+    );
+    const state: OwnerAlertStoreState = {
+      ...fresh,
+      planState: { ...fresh.planState, recentSentAtIsos },
+    };
+
+    expect(await adapter.save(0, state)).toEqual({ outcome: 'saved', revision: 1 });
+
+    const restarted = new OwnerAlertStateFileAdapter({ stateDir: dir });
+
+    expect(await restarted.read()).toEqual({ outcome: 'ok', revision: 1, state });
+  });
+
   it('refuses an invalid next state or expected revision and leaves the file unchanged', async () => {
     const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir });
     const invalid = { outcome: 'invalid-input' };
-    const tooManyTimes = Array.from({ length: 65 }, () => '2026-12-29T10:00:00.000Z');
+    const overBudgetTimes = Array.from({ length: 12_000 }, () => '2026-12-29T10:00:00.000Z');
     expect(await adapter.save(0, fresh)).toEqual({ outcome: 'saved', revision: 1 });
     const bytesBefore = await fs.readFile(storePath(dir), 'utf8');
 
@@ -175,7 +192,7 @@ describe('OwnerAlertStateFileAdapter', () => {
     expect(await adapter.save(1, { ...fresh, consecutiveSendFailures: -1 })).toEqual(invalid);
     expect(await adapter.save(1, { ...fresh, lastFailureCode: 'Bad Code' })).toEqual(invalid);
     expect(
-      await adapter.save(1, { ...fresh, planState: { ...fresh.planState, recentSentAtIsos: tooManyTimes } }),
+      await adapter.save(1, { ...fresh, planState: { ...fresh.planState, recentSentAtIsos: overBudgetTimes } }),
     ).toEqual(invalid);
 
     expect(await fs.readFile(storePath(dir), 'utf8')).toBe(bytesBefore);

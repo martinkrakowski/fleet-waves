@@ -7,6 +7,12 @@
  * lock, and every write replaces the whole file atomically. A damaged,
  * truncated, wrong-version or oversized file is unreadable: it is never read
  * as an empty state and never overwritten by a save.
+ *
+ * The size of this store is bounded by its byte budget alone. How many sends
+ * the store remembers is the planner's business: the planner keeps the sends
+ * of the window its policy allows, and that window grows with the policy, so a
+ * count of sends fixed here would refuse states the planner produced and then
+ * stall every later save.
  */
 
 import { constants as fsConstants, promises as fs } from 'node:fs';
@@ -36,8 +42,6 @@ export const OWNER_ALERT_STATE_MAX_BYTES = 256 * 1024;
 
 const DEFAULT_LOCK_TIMEOUT_MS = 10_000;
 const MAX_LOCK_TIMEOUT_MS = 60_000;
-/** The policy allows at most 60 messages an hour, so a day of them fits here. */
-const MAX_RECENT_SENT = 64;
 const MAX_UNREADABLE_STREAK = 1_000_000;
 const MAX_TIMESTAMP_LENGTH = 64;
 const CLAIM_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
@@ -108,9 +112,15 @@ const isTopicState = (value: unknown): boolean => hasShape(value, TOPIC_STATE_SH
 const TOPICS_SHAPE: Shape = OWNER_ALERT_TOPICS.map((topic) => [topic, isTopicState]);
 const isTopics = (value: unknown): boolean => hasShape(value, TOPICS_SHAPE);
 
-/** The times of the recent sends, each one a time with a zone. */
+/**
+ * The times of the recent sends, each one a time with a zone.
+ *
+ * No count of them is refused here: the planner decides how many sends it
+ * keeps, and a number fixed in this store could be smaller than what the
+ * planner produces. The byte budget of the file bounds how many there can be.
+ */
 const isRecent = (value: unknown): boolean =>
-  Array.isArray(value) && value.length <= MAX_RECENT_SENT && value.every((entry) => isIsoTime(entry));
+  Array.isArray(value) && value.every((entry) => isIsoTime(entry));
 
 /** The fields of the planning state and the rule of each. */
 const PLAN_STATE_SHAPE: Shape = [
@@ -221,6 +231,9 @@ function prepareState(expectedRevision: unknown, nextState: unknown): OwnerAlert
   try {
     const serialised: unknown = JSON.stringify(nextState);
     if (typeof serialised !== 'string') return null;
+    // The state is refused before it is parsed when it is already over the
+    // budget, so the work of a save stays inside the budget of the store.
+    if (Buffer.byteLength(serialised, 'utf8') > OWNER_ALERT_STATE_MAX_BYTES) return null;
     parsed = JSON.parse(serialised);
   } catch {
     return null;
