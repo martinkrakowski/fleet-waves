@@ -6,9 +6,12 @@
  * schema per command group. A malformed token, unknown argument, missing or
  * wrong-typed field, reserved key or array-like input is a typed refusal that
  * the command reports as a usage error (exit 2); it never throws for hostile
- * text and never echoes a hostile value. The tick stores are new read-only
- * adapters on the durable state directory; without one the answer is
- * `unknown` (exit 1), never an empty success.
+ * text and never echoes a hostile value. A usage error names the fixed reason
+ * code of the refusal (`out-of-bounds`, `pattern-mismatch`, ...), so an
+ * operator learns why the text was refused without the text ever being
+ * written to the output. The tick stores are new read-only adapters on the
+ * durable state directory; without one the answer is `unknown` (exit 1),
+ * never an empty success.
  */
 
 import { createHash } from 'node:crypto';
@@ -118,7 +121,7 @@ const TICKS_SHOW_ARGUMENTS_CODEC = createCodec(
 
 type DecodedResult<T> =
   | { readonly ok: true; readonly value: T }
-  | { readonly ok: false };
+  | { readonly ok: false; readonly reason: string };
 
 interface TickArguments {
   readonly once: true;
@@ -141,8 +144,9 @@ function printJson(io: CliIo, value: unknown): void {
   io.stdout(`${JSON.stringify(value)}\n`);
 }
 
-function usageError(io: CliIo, label: string): number {
-  io.stderr(`Invalid orchestrator ${label} arguments\n`);
+/** A usage error: the fixed reason code of the refusal, never the refused text. */
+function usageError(io: CliIo, label: string, reason: string): number {
+  io.stderr(`Invalid orchestrator ${label} arguments: ${reason}\n`);
   return 2;
 }
 
@@ -183,7 +187,7 @@ function validTokenedInput(argv: readonly string[]): boolean {
  * wrong type or parse failure. Never throws a named error.
  */
 function parseTickArguments(argv: readonly string[], io: CliIo): DecodedResult<TickArguments> | null {
-  if (!validTokenedInput(argv)) return { ok: false };
+  if (!validTokenedInput(argv)) return { ok: false, reason: 'wrong-type' };
   const flags = parseFlags(
     argv,
     { values: ['mode'], repeatable: [], booleans: ['once', 'json'] },
@@ -191,7 +195,7 @@ function parseTickArguments(argv: readonly string[], io: CliIo): DecodedResult<T
   );
   if (flags === null) return null;
   const decoded = TICK_ARGUMENTS_CODEC.decode(flagRecord(flags, ['once', 'json']));
-  if (!decoded.ok) return { ok: false };
+  if (!decoded.ok) return { ok: false, reason: decoded.reason };
   return { ok: true, value: decoded.value as TickArguments };
 }
 
@@ -215,7 +219,7 @@ function isValidZonedInstant(value: string): boolean {
 }
 
 function parseTicksListArguments(argv: readonly string[], io: CliIo): DecodedResult<TicksListArguments> | null {
-  if (!validTokenedInput(argv)) return { ok: false };
+  if (!validTokenedInput(argv)) return { ok: false, reason: 'wrong-type' };
   const flags = parseFlags(
     argv,
     { values: ['since', 'limit'], repeatable: [], booleans: ['json'] },
@@ -223,16 +227,16 @@ function parseTicksListArguments(argv: readonly string[], io: CliIo): DecodedRes
   );
   if (flags === null) return null;
   const decoded = TICKS_LIST_ARGUMENTS_CODEC.decode(flagRecord(flags, ['json']));
-  if (!decoded.ok) return { ok: false };
+  if (!decoded.ok) return { ok: false, reason: decoded.reason };
   const value = decoded.value as TicksListArguments;
   if (value.since !== undefined && !isValidZonedInstant(value.since)) {
-    return { ok: false };
+    return { ok: false, reason: 'pattern-mismatch' };
   }
   return { ok: true, value };
 }
 
 function parseTicksShowArguments(argv: readonly string[], io: CliIo): DecodedResult<TicksShowArguments> | null {
-  if (!validTokenedInput(argv)) return { ok: false };
+  if (!validTokenedInput(argv)) return { ok: false, reason: 'wrong-type' };
   const flags = parseFlags(
     argv,
     { values: [], repeatable: [], booleans: ['json'], positionals: ['operands'] },
@@ -243,9 +247,9 @@ function parseTicksShowArguments(argv: readonly string[], io: CliIo): DecodedRes
   const record = flagRecord(flags, ['json'], ['operands']);
   record['operands'] = operands;
   const decoded = TICKS_SHOW_ARGUMENTS_CODEC.decode(record);
-  if (!decoded.ok) return { ok: false };
+  if (!decoded.ok) return { ok: false, reason: decoded.reason };
   const tickId = decoded.value.operands[0];
-  if (typeof tickId !== 'string') return { ok: false };
+  if (typeof tickId !== 'string') return { ok: false, reason: 'wrong-type' };
   return { ok: true, value: { tickId, ...(decoded.value.json === true ? { json: true } : {}) } };
 }
 
@@ -320,7 +324,7 @@ export async function orchestratorTickCommand(
 ): Promise<number> {
   const parsed = parseTickArguments(argv, io);
   if (parsed === null) return 2;
-  if (!parsed.ok) return usageError(io, 'tick');
+  if (!parsed.ok) return usageError(io, 'tick', parsed.reason);
   const args = parsed.value;
   if (args.mode === 'act') return refused(io, 'act-mode');
   const stateDir = durableStateDirOf(options);
@@ -362,7 +366,7 @@ async function ticksListCommand(
 ): Promise<number> {
   const parsed = parseTicksListArguments(argv, io);
   if (parsed === null) return 2;
-  if (!parsed.ok) return usageError(io, 'ticks list');
+  if (!parsed.ok) return usageError(io, 'ticks list', parsed.reason);
   const args = parsed.value;
   const stateDir = durableStateDirOf(options);
   if (stateDir === null) return unknown(io, 'no-state-dir');
@@ -388,7 +392,7 @@ async function ticksShowCommand(
 ): Promise<number> {
   const parsed = parseTicksShowArguments(argv, io);
   if (parsed === null) return 2;
-  if (!parsed.ok) return usageError(io, 'ticks show');
+  if (!parsed.ok) return usageError(io, 'ticks show', parsed.reason);
   const stateDir = durableStateDirOf(options);
   if (stateDir === null) return unknown(io, 'no-state-dir');
   const useCase = new ReadOrchestratorTicksUseCase({ journal: journalOf(stateDir) });
@@ -404,12 +408,12 @@ export async function orchestratorTicksCommand(
   _runtime: OrchestratorRuntimeLike | undefined,
   options: OrchestratorCliOptions = {},
 ): Promise<number> {
-  if (!Array.isArray(argv) || !argv.every((token) => typeof token === 'string')) {
-    return usageError(io, 'ticks');
+  if (!validTokenedInput(argv)) {
+    return usageError(io, 'ticks', 'wrong-type');
   }
   const subcommand = argv[0];
   const rest = argv.slice(1);
   if (subcommand === 'list') return ticksListCommand(rest, io, options);
   if (subcommand === 'show') return ticksShowCommand(rest, io, options);
-  return usageError(io, 'ticks');
+  return usageError(io, 'ticks', 'unknown-subcommand');
 }

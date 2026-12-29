@@ -414,19 +414,55 @@ describe('orchestrator tick commands', () => {
 
   it('refuses oversized tick ids and limits before parsing', async () => {
     const runtime = runtimeOf(installationOf());
+    // Over-long text is refused on its length, before the pattern runs.
     for (const argv of [
       ['ticks', 'show', 'tick-' + 'A'.repeat(27)],
-      ['ticks', 'list', '--limit', '101'],
       ['ticks', 'list', '--limit', '1000'],
+      ['ticks', 'list', '--since', `2026-12-19T12:00:00.${'1'.repeat(50)}Z`],
+    ]) {
+      const answer = await run(argv, runtime, { stateDir });
+      expect(answer.code, JSON.stringify(argv)).toBe(2);
+      expect(answer.stdout, JSON.stringify(argv)).toBe('');
+      expect(answer.stderr, JSON.stringify(argv)).toContain('out-of-bounds');
+    }
+    // Text within the length bound is refused on its pattern instead.
+    for (const argv of [
+      ['ticks', 'show', 'tick-short'],
+      ['ticks', 'list', '--limit', '101'],
       ['ticks', 'list', '--since', `2026-12-19T12:00:00.${'1'.repeat(40)}Z`],
     ]) {
       const answer = await run(argv, runtime, { stateDir });
       expect(answer.code, JSON.stringify(argv)).toBe(2);
-      expect(answer.stdout).toBe('');
-      expect(answer.stderr).not.toBe('');
+      expect(answer.stdout, JSON.stringify(argv)).toBe('');
+      expect(answer.stderr, JSON.stringify(argv)).toContain('pattern-mismatch');
     }
     const atLimit = await run(['ticks', 'list', '--limit', '100'], runtime, { stateDir });
     expect(atLimit.code).toBe(0);
+  });
+
+  it('refuses an extra operand or an unknown flag without echoing the text', async () => {
+    const runtime = runtimeOf(installationOf());
+    const secret = ['sk', 'live', '4f2a9c7e1b'].join('-');
+    const cases: Array<{ readonly argv: readonly string[]; readonly message: string }> = [
+      { argv: ['tick', '--once', secret], message: 'Unexpected argument' },
+      { argv: ['ticks', 'show', ID_A, secret], message: 'Unexpected argument' },
+      { argv: ['tick', '--once', `--${secret}`], message: 'Unknown flag' },
+      {
+        argv: ['tick', '--once', '--mode', secret],
+        message: 'Invalid orchestrator tick arguments: not-in-enum',
+      },
+      {
+        argv: ['ticks', 'show', secret],
+        message: 'Invalid orchestrator ticks show arguments: pattern-mismatch',
+      },
+    ];
+    for (const { argv, message } of cases) {
+      const answer = await run(argv, runtime, { stateDir });
+      expect(answer.code, JSON.stringify(argv)).toBe(2);
+      expect(answer.stdout, JSON.stringify(argv)).toBe('');
+      expect(answer.stderr.trim(), JSON.stringify(argv)).toBe(message);
+      expect(answer.stderr, JSON.stringify(argv)).not.toContain(secret);
+    }
   });
 
   it('refuses schema-invalid command text as a typed usage error', async () => {

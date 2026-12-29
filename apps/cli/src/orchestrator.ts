@@ -411,6 +411,10 @@ export interface FlagSpec {
  * A closed flag reader: a flag outside the spec, a repeated non-repeatable
  * flag, a missing value or a bare positional is a usage error (one stderr
  * line, null). Cost: one pass over `argv`.
+ *
+ * The refusal messages are fixed: they name a flag of the spec, never the
+ * command text, so an operand or an unknown flag name (which may be a
+ * credential an operator pasted) never reaches the log.
  */
 interface ParsedFlagValue {
   readonly value: string;
@@ -453,14 +457,14 @@ function parseFlagToken(
 ): number | null {
   const token = argv[index]!;
   if (!token.startsWith('--')) {
-    io.stderr(`Unexpected argument: ${token}\n`);
+    io.stderr('Unexpected argument\n');
     return null;
   }
   const equals = token.indexOf('=');
   const name = equals === -1 ? token.slice(2) : token.slice(2, equals);
   const isBoolean = spec.booleans.includes(name);
   if (!isBoolean && !spec.values.includes(name)) {
-    io.stderr(`Unknown flag: --${name}\n`);
+    io.stderr('Unknown flag\n');
     return null;
   }
   if (out.has(name) && !spec.repeatable.includes(name)) {
@@ -496,7 +500,7 @@ export function parseFlags(
     if (!token.startsWith('--')) {
       const name = positionalNames[positionalIndex];
       if (name === undefined) {
-        io.stderr(`Unexpected argument: ${token}\n`);
+        io.stderr('Unexpected argument\n');
         return null;
       }
       out.set(name, [token]);
