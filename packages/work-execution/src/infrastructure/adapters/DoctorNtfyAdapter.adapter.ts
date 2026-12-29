@@ -41,6 +41,9 @@ const PROJECT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const PUBLISHER_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const DEFAULT_TIMEOUT_MS = 5000;
 
+/** The largest ntfy send timeout in milliseconds; a larger value is refused. */
+export const MAX_NTFY_TIMEOUT_MS = 60_000;
+
 const refused = (reasonCode: string): DoctorNotifyResult => ({ outcome: 'refused', reasonCode });
 
 function isAbort(error: unknown): boolean {
@@ -76,7 +79,8 @@ export async function postNtfyText(options: NtfyHttpSendOptions): Promise<NtfyHt
       !checked.ok ||
       typeof options.tokenFile !== 'string' ||
       !Number.isSafeInteger(timeoutMs) ||
-      timeoutMs < 1
+      timeoutMs < 1 ||
+      timeoutMs > MAX_NTFY_TIMEOUT_MS
     ) {
       return { outcome: 'refused', reasonCode: 'not-configured' };
     }
@@ -106,6 +110,13 @@ export async function postNtfyText(options: NtfyHttpSendOptions): Promise<NtfyHt
       return { outcome: 'refused', reasonCode: isAbort(error) ? 'timeout' : 'unreachable' };
     }
     const status = response.status;
+    // The body is never read: the unread stream is cancelled so no connection
+    // is leaked. The cancel is deferred (a synchronous throw becomes a
+    // rejection), not awaited, and never changes the outcome — a delivered 2xx
+    // message stays `sent` even if the cancel throws, rejects or never settles.
+    void Promise.resolve()
+      .then(() => response.body?.cancel())
+      .catch(() => undefined);
     if (status >= 200 && status < 300) {
       return { outcome: 'sent' };
     }
