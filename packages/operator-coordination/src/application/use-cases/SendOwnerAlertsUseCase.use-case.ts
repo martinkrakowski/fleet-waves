@@ -46,6 +46,8 @@ interface PreparedTick {
   readonly plan: OwnerAlertPlanResult; readonly crashClaim: OwnerAlertPendingClaim | null;
   readonly baseClaimId: string;
 }
+/** The one signal read of a tick, shared by its restarts. */
+type SignalRead = () => Promise<OwnerAlertSignalReadResult>;
 type StepResult = { readonly kind: 'conflict' } |
   { readonly kind: 'outcome'; readonly outcome: SendOwnerAlertsOutcome };
 type PreSendResult = { readonly kind: 'saved'; readonly revision: number;
@@ -124,11 +126,11 @@ export class SendOwnerAlertsUseCase implements SendOwnerAlertsPort {
     try {
       if (request?.policy?.enabled !== true) return { outcome: 'disabled' };
       if (!isStrictIsoInstant(request.nowIso)) return { outcome: 'refused', reason: 'invalid-clock' };
-      let signals: OwnerAlertSignalReadResult | null = null;
+      let reading: Promise<OwnerAlertSignalReadResult> | null = null;
+      const signalsOnce = () => (reading ??= this.readSignals(request.nowIso));
       let conflicts = 0;
       for (;;) {
-        if (signals === null) signals = await this.readSignals(request.nowIso);
-        const step = await this.run(request, signals);
+        const step = await this.run(request, signalsOnce);
         if (step.kind === 'outcome') return step.outcome;
         conflicts += 1;
         if (conflicts > MAX_CONFLICT_RESTARTS) return { outcome: 'refused', reason: 'conflict-exhausted' };
@@ -137,8 +139,8 @@ export class SendOwnerAlertsUseCase implements SendOwnerAlertsPort {
       return { outcome: 'refused', reason: 'state-unreadable' };
     }
   }
-  private async run(request: SendOwnerAlertsRequest, signals: OwnerAlertSignalReadResult): Promise<StepResult> {
-    const prepared = await this.prepare(request, signals);
+  private async run(request: SendOwnerAlertsRequest, signalsOnce: SignalRead): Promise<StepResult> {
+    const prepared = await this.prepare(request, signalsOnce);
     if (prepared.kind !== 'tick') return prepared;
     return this.deliver(request, prepared.tick);
   }
@@ -170,11 +172,12 @@ export class SendOwnerAlertsUseCase implements SendOwnerAlertsPort {
     return { kind: 'outcome', outcome: { outcome: 'refused',
       reason: saved.outcome === 'unreadable' ? 'state-unreadable' : 'write-failed' } };
   }
-  /** Steps 3, 5, 6, 7 and 9: read state, guard fresh claims, plan, wait or save. */
-  private async prepare(request: SendOwnerAlertsRequest, signalsResult: OwnerAlertSignalReadResult):
+  /** Steps 3 to 7 and 9: read state and signals, guard fresh claims, plan, wait or save. */
+  private async prepare(request: SendOwnerAlertsRequest, signalsOnce: SignalRead):
     Promise<StepResult | { kind: 'tick'; tick: PreparedTick }> {
     const read = await this.safeRead();
     if (read.outcome !== 'ok') return { kind: 'outcome', outcome: { outcome: 'refused', reason: 'state-unreadable' } };
+    const signalsResult = await signalsOnce();
     const nowMs = Date.parse(request.nowIso);
     const claim = read.state.pendingClaim;
     if (isActiveClaim(claim, nowMs)) return { kind: 'outcome', outcome: completed(0, 0, 'claim-in-progress') };
@@ -244,6 +247,10 @@ export class SendOwnerAlertsUseCase implements SendOwnerAlertsPort {
     if (!record.ok) return { kind: 'stop', reason: record.reason };
     if (answer.outcome !== 'delivered') {
       await this.raiseIfNeeded(request, recordState.lastFailureCode ?? DEFAULT_FAILURE_CODE, failures);
+      // A first failure behind a success: the item of the streak before it is over.
+      if (failures === 1 && state.lastFailureCode !== null && await this.clearItem(request, record.revision)) {
+        await this.restoreFailureItem(request);
+      }
       return { kind: 'failure-recorded', revision: record.revision, state: record.state };
     }
     return { kind: 'ok', revision: record.revision, state: record.state };
@@ -305,21 +312,22 @@ export class SendOwnerAlertsUseCase implements SendOwnerAlertsPort {
     try { await this.deps.attention.raiseFailure(request.projectId, failureCode, failures); }
     catch { /* An attention failure never changes the delivery outcome. */ }
   }
+  /** After a success: remove the item of the ended streak, and forget its code only when that worked. */
   private async clearIfNeeded(request: SendOwnerAlertsRequest, revision: number,
     state: OwnerAlertStoreState): Promise<void> {
-    if (this.deps.attention === undefined || state.consecutiveSendFailures !== 0 || state.lastFailureCode === null) {
-      return;
-    }
-    const current = await this.safeRead();
-    if (current.outcome !== 'ok' || current.revision !== revision ||
-        current.state.consecutiveSendFailures !== 0 ||
-        current.state.lastFailureCode !== state.lastFailureCode) {
-      return;
-    }
-    try { await this.deps.attention.clearFailure(request.projectId); }
-    catch { return; }
+    if (state.consecutiveSendFailures !== 0 || state.lastFailureCode === null) return;
+    if (!(await this.clearItem(request, revision))) return;
     const saved = await this.safeSave(revision, { ...state, lastFailureCode: null });
-    if (saved.outcome === 'conflict') await this.restoreFailureItem(request);
+    if (saved.outcome !== 'saved') await this.restoreFailureItem(request);
+  }
+  /** Removes the item while the store still holds this tick's own write; false when it was not removed. */
+  private async clearItem(request: SendOwnerAlertsRequest, revision: number): Promise<boolean> {
+    if (this.deps.attention === undefined) return false;
+    const current = await this.safeRead();
+    if (current.outcome !== 'ok' || current.revision !== revision) return false;
+    try { await this.deps.attention.clearFailure(request.projectId); }
+    catch { return false; }
+    return true;
   }
   /** An overlapping failure write after a stale clear must keep its attention item. */
   private async restoreFailureItem(request: SendOwnerAlertsRequest): Promise<void> {

@@ -138,6 +138,7 @@ describe('SendOwnerAlertsUseCase', () => {  it('returns disabled without calling
     unreadable.store.failRead = true;
     expect(await unreadable.useCase.execute(req())).toEqual({ outcome: 'refused', reason: 'state-unreadable' });
     expect(unreadable.delivery.attempts).toEqual([]);
+    expect(unreadable.signals.calls).toEqual([]);
 
     const denied = setup({ signals: { outcome: 'ok', signals: { creditLow: true } } });
     denied.store.onSave = () => {
@@ -271,6 +272,41 @@ describe('SendOwnerAlertsUseCase', () => {  it('returns disabled without calling
     expect(attention.cleared).toEqual([]);
     expect(store.state.consecutiveSendFailures).toBe(3);
     expect(store.state.lastFailureCode).toBe('server-error');
+  });
+  it('removes the item of an ended streak when the second message of the same tick fails', async () => {
+    const ended = { planState: TWO_STATE, consecutiveSendFailures: 4,
+      lastFailureAtIso: at(NOON, -90), lastFailureCode: 'timeout' as const };
+    const failing = { outcome: 'unavailable', reason: 'hidden', code: 'server-error' } as const;
+    const { useCase, store, delivery, attention } = setup({
+      state: storeState(ended), signals: { outcome: 'ok', signals: TWO_SIGNALS } });
+    delivery.answers = [{ outcome: 'delivered' }, failing];
+    expect(await useCase.execute(req())).toEqual(done(1, 1));
+    expect([attention.cleared, attention.raised]).toEqual([['demo'], []]);
+    expect([store.state.consecutiveSendFailures, store.state.lastFailureCode]).toEqual([1, 'server-error']);
+
+    const stuck = setup({ state: storeState(ended), signals: { outcome: 'ok', signals: TWO_SIGNALS } });
+    stuck.delivery.answers = [{ outcome: 'delivered' }, failing];
+    stuck.attention.failClear = true;
+    expect(await stuck.useCase.execute(req())).toEqual(done(1, 1));
+    stuck.attention.failClear = false;
+    expect(await stuck.useCase.execute(req(at(NOON, 10)))).toEqual(done(1));
+    expect(stuck.attention.cleared).toEqual(['demo']);
+    expect(stuck.store.state.lastFailureCode).toBeNull();
+  });
+  it('puts the item back when the save after a clear fails and another tick stored a long streak', async () => {
+    for (const outcome of ['write-failed', 'conflict'] as const) {
+      const { useCase, store, attention } = setup({
+        state: storeState({ lastFailureCode: 'timeout', lastFailureAtIso: at(NOON, -90) }) });
+      const clear = attention.clearFailure.bind(attention);
+      attention.clearFailure = async (projectId: string) => {
+        await clear(projectId);
+        store.seed(storeState({ consecutiveSendFailures: 3, lastFailureCode: 'server-error', lastFailureAtIso: NOON }), 9);
+        store.onSave = () => outcome === 'conflict'
+          ? { outcome, currentRevision: 9 } : { outcome, reason: 'io-error' };
+      };
+      expect(await useCase.execute(req()), outcome).toEqual(done());
+      expect(attention.raised, outcome).toEqual(['demo:server-error:3']);
+    }
   });
   it('waits 5, 10, 20, 40 and then 60 minutes after failed sends', async () => {
     for (const [index, wait] of [5, 10, 20, 40, 60].entries()) {
