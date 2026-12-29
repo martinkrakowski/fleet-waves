@@ -102,7 +102,9 @@ describe('runFutureClockTests', () => {
     const probe = [
       'const out = { now: Date.now(), zero: new Date().getTime(),',
       "  explicit: new Date('2026-01-01T00:00:00.000Z').getTime(), instance: new Date() instanceof Date,",
-      "  parse: Date.parse('2026-01-01T00:00:00.000Z'), utc: Date.UTC(2026, 0, 1), called: Date() };",
+      "  parse: Date.parse('2026-01-01T00:00:00.000Z'), utc: Date.UTC(2026, 0, 1), called: Date(), calledWithArgument: Date(0),",
+      '  reached: new Date().constructor.now(), subclass: (() => { class Day extends Date { label() { return "day"; } }',
+      '    const day = new Day(); return day instanceof Day && day.label() === "day" ? day.getTime() : 0; })() };',
       'process.stdout.write(JSON.stringify(out));',
     ].join('');
     try {
@@ -112,8 +114,8 @@ describe('runFutureClockTests', () => {
         const before = Date.now();
         const stdout = execFileSync('node', ['--import', preload, '-e', probe], { encoding: 'utf8', timeout: 20_000 });
         const after = Date.now();
-        const measured = JSON.parse(stdout) as Record<string, number | boolean | string> & { called: string };
-        for (const key of ['now', 'zero'] as const) {
+        const measured = JSON.parse(stdout) as Record<string, number | boolean | string> & { called: string; calledWithArgument: string };
+        for (const key of ['now', 'zero', 'reached', 'subclass'] as const) {
           expect(measured[key], `${offset.label} ${key}`).toBeGreaterThanOrEqual(before + offset.offsetMs);
           expect(measured[key], `${offset.label} ${key}`).toBeLessThanOrEqual(after + offset.offsetMs);
         }
@@ -121,8 +123,10 @@ describe('runFutureClockTests', () => {
         expect(measured.instance).toBe(true);
         expect(measured.parse).toBe(EXPLICIT_TIMESTAMP);
         expect(measured.utc).toBe(EXPLICIT_TIMESTAMP);
-        expect(Date.parse(measured.called)).toBeGreaterThanOrEqual(before + offset.offsetMs - 60_000);
-        expect(Date.parse(measured.called)).toBeLessThanOrEqual(after + offset.offsetMs);
+        for (const text of [measured.called, measured.calledWithArgument]) {
+          expect(Date.parse(text)).toBeGreaterThanOrEqual(before + offset.offsetMs - 60_000);
+          expect(Date.parse(text)).toBeLessThanOrEqual(after + offset.offsetMs);
+        }
       }
     } finally {
       rmSync(directory, { recursive: true, force: true });
@@ -169,7 +173,7 @@ describe('runFutureClockTests', () => {
       { name: 'report with an array-like assertionResults', results: [diff, report(JSON.stringify({ testResults: [suiteOf('passed', { length: 1, '0': {} })] }))], reason: 'unreadable-report' },
       { name: 'report with a non-string assertion title', results: [diff, reportOf([suiteOf('passed', [assertionOf(5, 'passed')])], 0)], reason: 'unreadable-report' },
       { name: 'empty report of a passing run', results: [diff, report('')], reason: 'unreadable-report' },
-      { name: 'report over the byte bound', results: [diff, report(`{"testResults":[${'x'.repeat(4 * 1024 * 1024 + 5)}`)], reason: 'unreadable-report' },
+      { name: 'report over the byte bound', results: [diff, report(`${reportOf([suiteOf('passed', [assertionOf('ok', 'passed')])], 0).stdout}${' '.repeat(4 * 1024 * 1024)}`)], reason: 'unreadable-report' },
       { name: 'report with an unknown assertion status and a passing test', results: [diff, reportOf([suiteOf('passed', [assertionOf('ok', 'passed'), assertionOf('weird', 'exploded')])], 0)], reason: 'unreadable-report' },
       { name: 'report with an unknown suite status and a passing test', results: [diff, reportOf([suiteOf('exploded', [assertionOf('ok', 'passed')])], 0)], reason: 'unreadable-report' },
       { name: 'failed suite whose name matches no planned file', results: [diff, reportOf([{ name: '/elsewhere/other.test.ts', status: 'failed', assertionResults: [] }])], reason: 'unreadable-report' },
@@ -190,6 +194,20 @@ describe('runFutureClockTests', () => {
     });
     expect(answer).toEqual({ state: 'not-judged', reason: 'host-unanswered' });
   });
+  it('never answers passed when a changed file is missing from the report or has only skipped tests', async () => {
+    const other = 'packages/sample/src/other.test.ts';
+    const suite = (path: string, status: string): unknown => ({ name: `${WORKTREE}/${path}`, status: 'passed', assertionResults: [assertionOf('t', status)] });
+    const answerFor = async (suites: readonly unknown[]): Promise<unknown> => runFutureClockTests({
+      executor: new ScriptedExecutor([changedNames([TEST_FILE, other]), reportOf(suites, 0), reportOf(suites, 0)]),
+      worktreePath: WORKTREE, baseCommit: BASE_COMMIT, headCommit: HEAD_COMMIT, enabled: true,
+    });
+    const notRun = { state: 'not-judged', reason: 'test-file-not-run' };
+    expect(await answerFor([])).toEqual(notRun);
+    expect(await answerFor([suite(TEST_FILE, 'passed')])).toEqual(notRun);
+    expect(await answerFor([suite(TEST_FILE, 'passed'), suite(other, 'skipped')])).toEqual(notRun);
+    expect(await answerFor([suite(TEST_FILE, 'passed'), suite('packages/sample/src/unrelated.test.ts', 'passed')])).toEqual(notRun);
+    expect(await answerFor([suite(TEST_FILE, 'passed'), suite(other, 'passed')])).toMatchObject({ state: 'passed', filesChecked: 2 });
+  });
   it('returns not-judged when the worktree is dirty before a run or moves during it', async () => {
     const passing = reportOf([suiteOf('passed', [assertionOf('ok', 'passed')])], 0);
     const options = { worktreePath: WORKTREE, baseCommit: BASE_COMMIT, headCommit: HEAD_COMMIT, enabled: true };
@@ -199,6 +217,9 @@ describe('runFutureClockTests', () => {
     const moved = new ScriptedExecutor([changedNames([TEST_FILE]), passing, passing], [WORKTREE_CLEAN, WORKTREE_DIRTY]);
     expect(await runFutureClockTests({ executor: moved, ...options })).toEqual({ state: 'not-judged', reason: 'worktree-changed' });
     expect(moved.calls.map((call) => call.argv[3])).toEqual(['diff', 'status', 'fleet-future-clock', 'status']);
+    const otherCommit = { ...WORKTREE_CLEAN, stdout: `# branch.oid ${BASE_COMMIT}\0# branch.head main\0` };
+    const committed = new ScriptedExecutor([changedNames([TEST_FILE]), passing, passing], [WORKTREE_CLEAN, otherCommit]);
+    expect(await runFutureClockTests({ executor: committed, ...options })).toEqual({ state: 'not-judged', reason: 'worktree-changed' });
   });
   it('fails a date-bound test and passes a date-free one in a real vitest run with the shifted clock', { timeout: 60_000 }, async () => {
     const fixture = mkdtempSync(join(tmpdir(), 'future-clock-fixture-'));

@@ -88,15 +88,14 @@ export function buildClockShiftPreloadSource(offsetMs: number): string {
   }
   return `const offset = ${offsetMs};
 const RealDate = globalThis.Date;
-function ShiftedDate(...args) {
-  const instance = args.length === 0 ? new RealDate(RealDate.now() + offset) : new RealDate(...args);
-  return this instanceof RealDate ? instance : instance.toString();
-}
-ShiftedDate.prototype = RealDate.prototype;
-for (const key of Object.getOwnPropertyNames(RealDate)) {
-  if (key !== 'prototype' && key !== 'length' && key !== 'name') ShiftedDate[key] = RealDate[key];
-}
-ShiftedDate.now = () => RealDate.now() + offset;
+const realNow = RealDate.now;
+const shiftedNow = () => realNow() + offset;
+const ShiftedDate = new Proxy(RealDate, {
+  construct: (target, args, newTarget) => Reflect.construct(target, args.length === 0 ? [shiftedNow()] : args, newTarget),
+  apply: () => new RealDate(shiftedNow()).toString(),
+});
+RealDate.now = shiftedNow;
+RealDate.prototype.constructor = ShiftedDate;
 globalThis.Date = ShiftedDate;
 `;
 }
@@ -150,25 +149,27 @@ function plannedFileOf(suiteName: string, planned: readonly string[]): string | 
   }
   return null;
 }
-function classifyRun(exitCode: number, suites: readonly TestSuite[], planned: readonly string[]): RunOutcome {
+// `passed` needs a passing assertion in every requested file: a file that is absent from the report or
+// wholly skipped was not proved.
+function classifyRun(exitCode: number, suites: readonly TestSuite[], requested: readonly string[]): RunOutcome {
   const failedFiles = new Set<string>();
   const failedTitles: string[] = [];
-  let passing = 0;
+  const provedFiles = new Set<string>();
   for (const suite of suites) {
     const suiteFailed = suite.status === 'failed' || suite.assertions.some((a) => a.status === 'failed');
+    const file = plannedFileOf(suite.name, requested);
     if (suiteFailed) {
-      const file = plannedFileOf(suite.name, planned);
       if (file === null) return { kind: 'refused', reason: 'unreadable-report' };
       failedFiles.add(file);
       for (const assertion of suite.assertions) {
         if (assertion.status === 'failed') failedTitles.push(assertion.title);
       }
     }
-    passing += suite.assertions.filter((a) => a.status === 'passed').length;
+    if (file !== null && suite.assertions.some((a) => a.status === 'passed')) provedFiles.add(file);
   }
   if (failedFiles.size === 0 && failedTitles.length === 0) {
-    if (exitCode === 0) return passing > 0 ? { kind: 'passed' } : { kind: 'refused', reason: 'unreadable-report' };
-    return { kind: 'failed', files: [], titles: [] };
+    if (exitCode !== 0) return { kind: 'failed', files: [], titles: [] };
+    return requested.every((file) => provedFiles.has(file)) ? { kind: 'passed' } : { kind: 'refused', reason: 'test-file-not-run' };
   }
   return {
     kind: 'failed',
@@ -200,7 +201,7 @@ async function checkWorktree(run: CommandRunner, worktreePath: string, headCommi
 }
 async function runOneShiftedRun(
   run: CommandRunner, worktreePath: string, workspace: string, preloadSource: string,
-  seconds: number, files: readonly string[], planned: readonly string[], timeoutMs: number,
+  seconds: number, files: readonly string[], requested: readonly string[], timeoutMs: number,
 ): Promise<RunOutcome> {
   const result = await run(
     ['sh', '-c', FUTURE_CLOCK_RUN_SCRIPT, 'fleet-future-clock', worktreePath, workspace, preloadSource, String(seconds), ...files],
@@ -211,7 +212,7 @@ async function runOneShiftedRun(
   }
   if (result.exitCode === 124 || result.exitCode === 137) return { kind: 'refused', reason: 'timeout' };
   const suites = decodeReport(result.stdout);
-  return suites === null ? { kind: 'refused', reason: 'unreadable-report' } : classifyRun(result.exitCode, suites, planned);
+  return suites === null ? { kind: 'refused', reason: 'unreadable-report' } : classifyRun(result.exitCode, suites, requested);
 }
 // Off by default: without `enabled: true` nothing is validated, executed or read. Never throws.
 export async function runFutureClockTests(options: FutureClockTestRunOptions): Promise<FutureClockTestRunAnswer> {
@@ -244,7 +245,6 @@ export async function runFutureClockTests(options: FutureClockTestRunOptions): P
     const plan = planFutureClockTestGroups(paths);
     if (plan.overCap) return { state: 'not-judged', reason: 'too-many-test-files' };
     if (plan.eligibleCount === 0) return { state: 'nothing-to-run' };
-    const planned = plan.groups.flatMap((group) => group.files);
     const seconds = Math.ceil(timeoutMs / 1000);
     const before = await checkWorktree(run, options.worktreePath, options.headCommit, timeoutMs);
     if (before !== null) return { state: 'not-judged', reason: before };
@@ -253,7 +253,7 @@ export async function runFutureClockTests(options: FutureClockTestRunOptions): P
       for (const group of plan.groups) {
         const files = group.files.map((file) => `./${file.slice(group.workspace.length + 1)}`);
         const outcome = await runOneShiftedRun(
-          run, options.worktreePath, group.workspace, preloadSource, seconds, files, planned, timeoutMs,
+          run, options.worktreePath, group.workspace, preloadSource, seconds, files, group.files, timeoutMs,
         );
         if (outcome.kind === 'refused') return { state: 'not-judged', reason: outcome.reason };
         const after = await checkWorktree(run, options.worktreePath, options.headCommit, timeoutMs);
