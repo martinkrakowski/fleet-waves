@@ -17,7 +17,7 @@ import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { buildLaneRunStepKey } from '../../../domain/lane-run-keys.js';
-import { laneRunConductEntry } from '../../../domain/lane-run-step-facts.js';
+import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import type { ReconcileAttemptResult } from '../../ports/in/ReconcileAttemptPort.in-port.js';
 import type {
@@ -753,23 +753,25 @@ describe('early oversize park after collect', () => {
     );
   });
 
-  it('parks a head past the measuring limits as too large, while a real read failure still does not park', async () => {
+  it('parks a head past the measuring limits as too large even without reviewer limits, while a real read failure still does not park', async () => {
     const limits = limitsOf({ role: 'reviewer', seats: [API] });
     const overLimit: AttemptDiffFactsPort = {
       readAttemptDiffFacts: async () => ({ outcome: 'unavailable', reason: 'too-large' }),
     };
+    // No reviewer limits injected: the policy line/file check still parks the unmeasurable head.
+    const noLimits = await collectWith({ facts: overLimit });
+    expect(noLimits.result).toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
+    expect((await collectResultOf(noLimits.harness))?.detail).toBe('l1501-max1500-f31-max30');
+    expect(noLimits.harness.gateRequests).toHaveLength(0);
+    // With reviewer limits, the count-and-limit detail still wins over the old measuring-limit token.
     const { harness, result } = await collectWith({ facts: overLimit, limits });
     expect(result).toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
-    expect((await collectResultOf(harness))?.detail).toBe('over-measuring-limit');
+    expect((await collectResultOf(harness))?.detail).toBe('l1501-max1500-f31-max30');
     expect(harness.gateRequests).toHaveLength(0);
-    // No limits injected: nothing is checked, so a head past the limits is not parked either.
-    expect((await collectWith({ facts: overLimit })).result).toMatchObject(COLLECTED);
-    // Only roles that are required count: a Tier 1 run with only a high-risk entry has none.
-    const onlyHighRisk = await collectWith({ facts: overLimit, limits: limitsOf({ role: 'high-risk-reviewer', seats: [API] }), tier: 1 });
-    expect(onlyHighRisk.result).toMatchObject(COLLECTED);
     for (const reason of ['unreadable', 'not-configured'] as const) {
       const failing: AttemptDiffFactsPort = { readAttemptDiffFacts: async () => ({ outcome: 'unavailable', reason }) };
       expect((await collectWith({ facts: failing, limits })).result).toMatchObject(COLLECTED);
+      expect((await collectWith({ facts: failing })).result).toMatchObject(COLLECTED);
     }
   });
 
@@ -857,6 +859,9 @@ describe('early oversize park after collect', () => {
     const facts = factsCountFake(1500, files);
     const atDefaults = await collectWith({ facts: facts.port });
     expect(atDefaults.result).toMatchObject(COLLECTED);
+    // One past the bound parks, so removing the size guard fails this boundary test too.
+    const over = await collectWith({ facts: factsCountFake(1501, files).port });
+    expect(over.result).toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
     // A configured bound counts lines and files up to itself exactly.
     const facts2 = factsCountFake(100, ['src/a.ts', 'src/b.ts']);
     const atConfigured = await collectWith({ facts: facts2.port, maxDiffLines: 100, maxDiffFiles: 2 });
@@ -876,5 +881,33 @@ describe('early oversize park after collect', () => {
     expect((await collectResultOf(both.harness))?.detail).toBe('l100-max2000-f3-max2');
     // The one read served both the line/file check and the reviewer-embed check.
     expect(facts.reads).toHaveLength(1);
+  });
+
+  it('parks an unfinished size park on the next pass instead of gating the collected head', async () => {
+    const ended = endedAttempt({ runner: CONDUCTED_RUNNER });
+    const collected: AttemptRecord = { ...ended, state: 'collected', artifacts: COLLECTED_ARTIFACTS };
+    const harness = await makeHarness(runRecord(), [collected]);
+    harness.setManifestVerdict('sealed');
+    await conduct(harness, 'collecting', NOW);
+    const key = collectKey();
+    expect((await harness.runJournal.append(
+      laneRunIntentEntry(harness.deps.newUlid(), RUN_ID, key, null, NOW),
+    )).outcome).toBe('appended');
+    expect((await harness.runJournal.append(
+      laneRunResultEntry(harness.deps.newUlid(), RUN_ID, key, 'completed', 'diff-too-large', NOW, 'l1501-max1500-f1-max30'),
+    )).outcome).toBe('appended');
+    const facts = factsCountFake(1501, ['src/a.ts']);
+    const result = await new AdvanceLaneRunUseCase({ ...harness.deps, attemptDiffFacts: facts.port }).advanceLaneRun({
+      runId: RUN_ID,
+      lease: { holderId: HOLDER, fence: 1 },
+      halted: false,
+      nowIso: LATER,
+    });
+    expect(result).toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
+    expect(harness.gateRequests).toHaveLength(0);
+    expect(facts.reads).toHaveLength(0);
+    const saved = await harness.runRepo.get(RUN_ID);
+    expect(saved?.parked?.reason).toBe('diff-too-large');
+    expect(saved?.parked?.parkedFrom).toBe('collecting');
   });
 });

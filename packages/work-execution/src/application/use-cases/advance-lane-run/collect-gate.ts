@@ -15,7 +15,7 @@ import type { TargetedGateRerunResult } from '../AdvanceLaneRunUseCase.use-case.
 import { REVIEW_PROMPT_FRAMING_RESERVE_BYTES, screenFailingFile } from '@fleet/evidence-and-acceptance';
 import type { ReviewEmbedLimits, ReviewRoleEmbedLimits } from '@fleet/evidence-and-acceptance';
 import { containsSecretShape, snapshotPlainData, type IsProxy } from '@fleet/shared';
-import { LANE_RUN_GATE_FAILURE_TAIL_MAX_BYTES, laneRunJournalState, readLaneRunGateFailure } from '../../../domain/lane-run-journal.js';
+import { LANE_RUN_GATE_FAILURE_TAIL_MAX_BYTES, isNonFinalLaneRunOutcome, laneRunJournalState, readLaneRunGateFailure } from '../../../domain/lane-run-journal.js';
 import type { LaneRunGateFailure } from '../../../domain/lane-run-journal.js';
 import { classifyQuarantinedGateFailure } from '../../../domain/gate-flake-quarantine.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
@@ -416,18 +416,29 @@ function sizeOversizeDetailOf(
   maxDiffLines: number | undefined,
   maxDiffFiles: number | undefined,
 ): string | null {
-  if (facts === null || facts.outcome !== 'read' || !Number.isSafeInteger(facts.changedLines) || facts.changedLines < 0) {
+  if (facts === null) {
     return null;
   }
   const maxLines = positiveIntBound(maxDiffLines, DEFAULT_MAX_DIFF_LINES);
   const maxFiles = positiveIntBound(maxDiffFiles, DEFAULT_MAX_DIFF_FILES);
+  const digits = (value: number): string => String(Math.min(OVERSIZE_DETAIL_MAX, Math.max(0, Math.floor(value))));
+  const detailOf = (lines: number, files: number): string =>
+    `l${digits(lines)}-max${digits(maxLines)}-f${digits(files)}-max${digits(maxFiles)}`;
+  if (facts.outcome === 'unavailable') {
+    // A diff past the port's measuring limits is too large to measure, so it is over the
+    // configured limits whenever those stay below the port's own bounds (the defaults do).
+    // Report each bound as exceeded by one to keep the count-and-limit detail shape.
+    return facts.reason === 'too-large' ? detailOf(maxLines + 1, maxFiles + 1) : null;
+  }
+  if (!Number.isSafeInteger(facts.changedLines) || facts.changedLines < 0) {
+    return null;
+  }
   const lines = facts.changedLines;
   const files = facts.files.length;
   if (lines <= maxLines && files <= maxFiles) {
     return null;
   }
-  const digits = (value: number): string => String(Math.min(OVERSIZE_DETAIL_MAX, Math.max(0, Math.floor(value))));
-  return `l${digits(lines)}-max${digits(maxLines)}-f${digits(files)}-max${digits(maxFiles)}`;
+  return detailOf(lines, files);
 }
 
 /** What the diff-facts read answered about the head: its sizes, a diff past the port's own measuring limits, or nothing usable. */
@@ -902,6 +913,53 @@ export async function performGate(ctx: AdvanceStepContext,
   return runGateBody(ctx, record, gathered, decision, request, decision.key, true);
 }
 
+/**
+ * A collect result that journalled a `diff-too-large` park may have stopped before the park
+ * itself was saved. The next pass sees the sealed collection and is about to gate; recover the
+ * unfinished park from the journal, unless an operator resume after that result continues the
+ * run (the operator escape hatch for an intentionally large change, which measures nothing again).
+ */
+export async function parkOnUnfinishedSizeCollect(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  request: AdvanceLaneRunRequest,
+): Promise<AdvanceLaneRunResult | null> {
+  let entries;
+  try {
+    entries = await ctx.deps.runJournal.listForRun(record.runId);
+  } catch {
+    return null;
+  }
+  let latestIndex = -1;
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index]!;
+    if (
+      entry.kind !== 'result' || entry.runId !== record.runId || entry.key === null ||
+      isNonFinalLaneRunOutcome(entry.outcome)
+    ) {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (parsed !== null && parsed.kind === 'step' && parsed.runId === record.runId && parsed.step === 'collect') {
+      latestIndex = index;
+    }
+  }
+  if (latestIndex < 0 || entries[latestIndex]?.reasonCode !== 'diff-too-large') {
+    return null;
+  }
+  for (let index = latestIndex + 1; index < entries.length; index += 1) {
+    const entry = entries[index]!;
+    if (entry.kind !== 'result' || entry.runId !== record.runId || entry.reasonCode !== 'resumed' || entry.key === null) {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (parsed !== null && parsed.kind === 'resume' && parsed.runId === record.runId) {
+      return null;
+    }
+  }
+  return performPark(ctx, record, 'diff-too-large', null, 'collecting', request);
+}
+
 /** The gate's pre-checks before its intent (K4-6): the wiring, the attempt's artifacts, the sealed collection. */
 export async function gatePreCheck(ctx: AdvanceStepContext,
   record: LaneRunRecord,
@@ -920,7 +978,7 @@ export async function gatePreCheck(ctx: AdvanceStepContext,
   if (gathered.facts.attempt?.collection?.manifest !== 'sealed') {
     return performPark(ctx, record, 'artifacts-unsealed', null, gathered.facts.state, request);
   }
-  return null;
+  return parkOnUnfinishedSizeCollect(ctx, record, request);
 }
 
 /**

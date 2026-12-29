@@ -117,7 +117,7 @@ import {
   performPrepare,
 } from './advance-lane-run/prepare-dispatch.js';
 import { abandonAmbiguousIntentForStop, performAbandonGate, performCancel, performStop } from './advance-lane-run/stop-cancel.js';
-import { performCollect, performGate } from './advance-lane-run/collect-gate.js';
+import { parkOnUnfinishedSizeCollect, performCollect, performGate } from './advance-lane-run/collect-gate.js';
 import { performReconcile } from './advance-lane-run/reconcile.js';
 import { performReview, reconcileReview, startCodeReviewBesideBriefCheck } from './advance-lane-run/review-fix.js';
 import { performAccept, performOpenPr, performPush } from './advance-lane-run/merge.js';
@@ -734,6 +734,12 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
       return performCancel(this.ctx, decision, request);
     }
     if (decision.kind === 'enter') {
+      if (decision.to === 'gating') {
+        const unfinished = await parkOnUnfinishedSizeCollect(this.ctx, record, request);
+        if (unfinished !== null) {
+          return unfinished;
+        }
+      }
       if (decision.to === 'stopped' && facts.stopMode === 'force' && facts.mergeEnqueue === 'held') {
         const blocked = await dropHeldMergeEntryForForceStop(this.ctx, record, gathered, request);
         if (blocked !== null) {
