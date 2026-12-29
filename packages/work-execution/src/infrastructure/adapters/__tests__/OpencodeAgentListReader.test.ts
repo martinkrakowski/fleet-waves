@@ -2,7 +2,22 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    open: (async (...args: Parameters<typeof actual.open>) => {
+      const handle = await actual.open(...args);
+      const read = handle.read.bind(handle);
+      // Every read returns a short chunk, so a single-read cap would truncate.
+      handle.read = ((buffer: Buffer, offset: number, length: number, position: number) =>
+        read(buffer, offset, Math.min(length, 7), position)) as typeof handle.read;
+      return handle;
+    }) as typeof actual.open,
+  };
+});
 
 import type { OpencodeOrchestratorHost } from '../OpencodeOrchestratorModelAdapter.adapter.js';
 import {
