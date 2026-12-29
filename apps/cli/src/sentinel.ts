@@ -851,7 +851,7 @@ const REVIEWER_SILENCE_MAX_ATTEMPTS = 20_000;
  * A `pre-merge` result is left out on purpose: its index counts in the high-risk reviewer chain, which the
  * frozen seat plan does not hold, so reading it against the plan's review seats would name another reviewer.
  */
-const REVIEWER_SILENCE_KEY = /^[^/]+\/r\d+\/(?:brief-check|code-review)\/(\d+)@([0-9a-f]+)(?:\/retry\d+)?$/;
+const REVIEWER_SILENCE_KEY = /^[^/]+\/r\d+\/(?:brief-check|code-review)\/(\d+)@([0-9a-f]{12})(?:\/retry\d+)?$/;
 
 export interface ReviewerSilenceDeps {
   /** The pass's own run listing and per-run journals, already loaded and shared with the other readers of the pass. */
@@ -868,6 +868,24 @@ export interface ReviewerSilenceDeps {
 interface ReviewerSilenceAttempt {
   readonly headCommit: string | null;
   readonly reviewSeatIds: readonly string[] | null;
+  /** When the plan was last replaced, `null` when it never was, `NaN` when that time is unreadable. */
+  readonly planReplacedAtMs: number | null;
+}
+
+/**
+ * When an operator last replaced the attempt's seat plan. A review recorded up to then was asked under a plan
+ * the attempt no longer holds, so its index may not be read against the present one.
+ */
+function planReplacedAtMsOf(row: unknown): number | null {
+  const refresh = ownData(row, 'seatPlanRefresh');
+  if (refresh === undefined || refresh === null) return null;
+  const atIso = ownData(refresh, 'refreshedAtIso');
+  return isZonedIsoDateTime(atIso) ? Date.parse(atIso) : Number.NaN;
+}
+
+/** Whether the attempt's present plan is the one a review recorded at `atMs` was asked under. */
+function planHeldAt(attempt: ReviewerSilenceAttempt, atMs: number): boolean {
+  return attempt.planReplacedAtMs === null || atMs > attempt.planReplacedAtMs;
 }
 
 /** The frozen plan's review seat ids, `null` when the plan or one of its seat ids is unreadable. */
@@ -892,7 +910,11 @@ function reviewerSilenceAttempts(records: unknown): Map<string, ReviewerSilenceA
     const id = ownData(row, 'id');
     if (typeof id !== 'string' || id === '') return null;
     const head = ownData(ownData(row, 'artifacts'), 'headCommit');
-    byId.set(id, { headCommit: typeof head === 'string' ? head : null, reviewSeatIds: reviewSeatIdsOf(ownData(row, 'seatPlan')) });
+    byId.set(id, {
+      headCommit: typeof head === 'string' ? head : null,
+      reviewSeatIds: reviewSeatIdsOf(ownData(row, 'seatPlan')),
+      planReplacedAtMs: planReplacedAtMsOf(row),
+    });
   }
   return byId;
 }
@@ -977,16 +999,17 @@ function sameSeatIds(a: readonly string[], b: readonly string[]): boolean {
 /**
  * The reviewer seat id of one review entry. The frozen plan of the attempt that holds the reviewed commit
  * decides; when no attempt of the run holds it, the plan every attempt of the run agrees on decides. `null`
- * when the seat cannot be resolved: no attempt, an unreadable plan, disagreeing plans, an index out of
- * range or an invalid id — never a guessed seat.
+ * when the seat cannot be resolved: no attempt, an unreadable plan, a plan replaced since the review,
+ * disagreeing plans, an index out of range or an invalid id — never a guessed seat.
  */
 function reviewerSeatOf(
-  seatIndex: number,
-  head: string,
+  review: Pick<ReviewerSilenceReview, 'seatIndex' | 'head' | 'atIso'>,
   attemptIds: readonly string[] | null,
   attempts: ReadonlyMap<string, ReviewerSilenceAttempt>,
 ): string | null {
   if (attemptIds === null) return null;
+  const { seatIndex, head } = review;
+  const atMs = Date.parse(review.atIso);
   const all: ReviewerSilenceAttempt[] = [];
   const holding: ReviewerSilenceAttempt[] = [];
   for (const id of attemptIds) {
@@ -998,7 +1021,7 @@ function reviewerSeatOf(
   if (holding.length > 0) {
     let seat: string | null = null;
     for (const attempt of holding) {
-      const ids = attempt.reviewSeatIds;
+      const ids = planHeldAt(attempt, atMs) ? attempt.reviewSeatIds : null;
       if (ids === null || seatIndex >= ids.length) return null;
       if (seat === null) seat = ids[seatIndex];
       else if (seat !== ids[seatIndex]) return null;
@@ -1007,7 +1030,7 @@ function reviewerSeatOf(
   }
   let shared: readonly string[] | null = null;
   for (const attempt of all) {
-    const ids = attempt.reviewSeatIds;
+    const ids = planHeldAt(attempt, atMs) ? attempt.reviewSeatIds : null;
     if (ids === null) return null;
     if (shared === null) shared = ids;
     else if (!sameSeatIds(shared, ids)) return null;
@@ -1036,7 +1059,7 @@ export async function readReviewerSilence(deps: ReviewerSilenceDeps): Promise<re
     for (const review of reviews) {
       const run = runsById.get(review.runId);
       if (run === undefined) return null;
-      const seat = reviewerSeatOf(review.seatIndex, review.head, run.attemptIds, attempts);
+      const seat = reviewerSeatOf(review, run.attemptIds, attempts);
       if (seat === null) return null;
       rows.push({
         seat,

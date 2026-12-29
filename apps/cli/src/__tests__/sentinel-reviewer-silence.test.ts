@@ -131,7 +131,7 @@ describe('sentinel reviewerSilence reader', () => {
 
     // No attempt holds the reviewed commit: the shared plan of every attempt of the run decides.
     const shared = [attemptRow('att-old', HEAD_OLD, ['rev-shared']), attemptRow('att-new', HEAD_NEW, ['rev-shared'])];
-    const unmatched = new Map([['run-1', [reviewResult('run-1', 'code-review', 0, '999aaa', minutesAgo(10), 'seat-busy')]]]);
+    const unmatched = new Map([['run-1', [reviewResult('run-1', 'code-review', 0, '999aaa000111', minutesAgo(10), 'seat-busy')]]]);
     expect(await reviewerSilenceOf(deps({ runs, journals: unmatched, attempts: shared }))).toEqual([
       { seat: 'rev-shared', noAnswer: 1, spanMinutes: 0, runs: 1 },
     ]);
@@ -139,6 +139,45 @@ describe('sentinel reviewerSilence reader', () => {
     // No attempt holds the commit and the plans disagree: no seat is guessed.
     const differing = [attemptRow('att-old', HEAD_OLD, ['rev-old']), attemptRow('att-new', HEAD_NEW, ['rev-new'])];
     expect(await reviewerSilenceOf(deps({ runs, journals: unmatched, attempts: differing }))).toEqual(UNAVAILABLE);
+  });
+
+  it('is unavailable for a review recorded before the seat plan was replaced and resolves one recorded after it', async () => {
+    const replaced = (id: string, head: string, refreshedAtIso: unknown): Record<string, unknown> => ({
+      ...attemptRow(id, head, ['rev-new']),
+      seatPlanRefresh: { refreshedAtIso, fromRef: 'a'.repeat(64), toRef: 'b'.repeat(64), from: plan(['rev-before']) },
+    });
+    const read = (head: string, attempts: readonly unknown[]): Promise<unknown> =>
+      reviewerSilenceOf(deps({
+        runs,
+        journals: new Map([['run-1', [reviewResult('run-1', 'code-review', 0, head, minutesAgo(30), 'seat-busy')]]]),
+        attempts: [attemptRow('att-old', HEAD_OLD, ['rev-new']), ...attempts],
+      }));
+    const seat = [{ seat: 'rev-new', noAnswer: 1, spanMinutes: 0, runs: 1 }];
+
+    for (const at of [minutesAgo(29), minutesAgo(30), 'not a time']) {
+      expect(await read(HEAD_SHORT_NEW, [replaced('att-new', HEAD_NEW, at)])).toEqual(UNAVAILABLE);
+      // The same holds when no attempt has the reviewed commit and the shared plan would decide.
+      expect(await read('999aaa000111', [replaced('att-new', HEAD_NEW, at)])).toEqual(UNAVAILABLE);
+    }
+    expect(await read(HEAD_SHORT_NEW, [replaced('att-new', HEAD_NEW, minutesAgo(31))])).toEqual(seat);
+    expect(await read(HEAD_SHORT_NEW, [{ ...attemptRow('att-new', HEAD_NEW, ['rev-new']), seatPlanRefresh: null }])).toEqual(seat);
+  });
+
+  it('is unavailable for an unknown attempt or run, a seat index outside the plan and an unreadable time', async () => {
+    const attempts = [attemptRow('att-old', HEAD_OLD, ['rev-old']), attemptRow('att-new', HEAD_NEW, ['rev-new'])];
+    const entry = (seatIndex: number, atIso: string): ReadonlyMap<string, readonly unknown[]> =>
+      new Map([['run-1', [reviewResult('run-1', 'code-review', seatIndex, HEAD_SHORT_NEW, atIso, 'seat-busy')]]]);
+    const good = entry(0, minutesAgo(30));
+    expect(await reviewerSilenceOf(deps({ runs, journals: good, attempts }))).toHaveLength(1);
+
+    expect(await reviewerSilenceOf(deps({ runs, journals: good, attempts: attempts.slice(1) }))).toEqual(UNAVAILABLE);
+    expect(await reviewerSilenceOf(deps({ runs: [], journals: good, attempts }))).toEqual(UNAVAILABLE);
+    expect(await reviewerSilenceOf(deps({ runs, journals: entry(1, minutesAgo(30)), attempts }))).toEqual(UNAVAILABLE);
+    expect(await reviewerSilenceOf(deps({ runs, journals: entry(0, '2026-12-02 11:30'), attempts }))).toEqual(UNAVAILABLE);
+    // Two attempts hold the same commit under different plans: neither reviewer is named.
+    expect(
+      await reviewerSilenceOf(deps({ runs, journals: good, attempts: [attemptRow('att-old', HEAD_NEW, ['rev-old']), attempts[1]] })),
+    ).toEqual(UNAVAILABLE);
   });
 
   it('leaves out a pre-merge result because its seat index counts in another chain', async () => {
