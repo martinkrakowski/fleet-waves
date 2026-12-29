@@ -640,8 +640,11 @@ async function collectWith(
   return { harness, result };
 }
 
-async function collectResultOf(harness: Harness): Promise<LaneRunJournalEntryRecord | undefined> {
-  const entries = await harness.runJournal.listForKey(collectKey());
+async function collectResultOf(
+  harness: Harness,
+  key: string = collectKey(),
+): Promise<LaneRunJournalEntryRecord | undefined> {
+  const entries = await harness.runJournal.listForKey(key);
   return entries.filter((entry) => entry.kind === 'result').pop();
 }
 
@@ -903,11 +906,262 @@ describe('early oversize park after collect', () => {
     expect((await harness.runJournal.append(entry)).outcome).toBe('appended');
   }
 
-  function nextPass(deps: Harness['deps']): ReturnType<AdvanceLaneRunUseCase['advanceLaneRun']> {
+  function nextPass(
+    deps: Harness['deps'],
+    nowIso: string = LATER,
+  ): ReturnType<AdvanceLaneRunUseCase['advanceLaneRun']> {
     return new AdvanceLaneRunUseCase(deps).advanceLaneRun({
-      runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, halted: false, nowIso: LATER,
+      runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, halted: false, nowIso,
     });
   }
+
+  async function resumeParked(harness: Harness, nowIso: string): Promise<void> {
+    const saved = await harness.runRepo.get(RUN_ID);
+    const resume = new ResumeLaneRunUseCase({
+      runRepo: harness.runRepo,
+      runJournal: harness.runJournal,
+      newUlid: harness.deps.newUlid,
+    });
+    const requested = await resume.requestResume({
+      runId: RUN_ID, via: 'cli', expectedRevision: saved?.revision, entryId: harness.deps.newUlid(), nowIso,
+    });
+    expect(requested.outcome).toBe('resume-recorded');
+    const applied = await resume.applyPendingResume({
+      runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, nowIso,
+    });
+    expect(applied.outcome).toBe('resumed');
+  }
+
+  /** Seed an ended fix attempt whose collect returns `artifacts`, and point the run at it. */
+  async function seedFixAttempt(
+    harness: Harness,
+    artifacts: CollectedAttemptArtifacts,
+    options: { readonly id?: string; readonly fixNumber?: number; readonly priorAttemptId?: string } = {},
+  ): Promise<void> {
+    const saved = await harness.runRepo.get(RUN_ID);
+    expect(saved).not.toBeNull();
+    if (saved === null) {
+      return;
+    }
+    const id = options.id ?? 'attempt-example-2';
+    const fix = endedAttempt({
+      id,
+      kind: 'fix',
+      fixNumber: options.fixNumber ?? 1,
+      priorAttemptId: options.priorAttemptId ?? 'attempt-example-1',
+      completionReceipt: receipt({ attemptId: id }),
+    });
+    await harness.attemptRepo.saveAttempt(fix);
+    const updated: LaneRunRecord = {
+      ...saved,
+      attemptIds: [...saved.attemptIds, fix.id],
+      cursors: { 'first-pass': 0, fix: 0, review: null },
+      round: 1,
+      revision: saved.revision + 1,
+    };
+    expect((await harness.runRepo.save(updated, { holderId: HOLDER, fence: 1, nowIso: LATER })).outcome).toBe('saved');
+    harness.setCollectAnswer(async (request) => {
+      const existing = await harness.attemptRepo.findAttemptById(request.attemptId);
+      await harness.attemptRepo.saveAttempt({
+        ...(existing ?? attemptFixture({ id: request.attemptId })),
+        revision: (existing?.revision ?? 0) + 1,
+        state: 'collected',
+        artifacts,
+        updatedAtIso: LATER,
+      });
+      return { outcome: 'collected', artifacts };
+    });
+  }
+
+  it('parks diff-too-large first when another park is decided while the size park is open', async () => {
+    const harness = await interruptedCollect();
+    harness.setManifestVerdict('missing');
+    await journalCollectResult(harness, 'diff-too-large');
+    const facts = factsCountFake(1501, ['src/a.ts']);
+    expect(await nextPass({ ...harness.deps, attemptDiffFacts: facts.port })).toEqual({
+      outcome: 'parked', reason: 'diff-too-large', qualifier: null,
+    });
+    expect((await harness.runRepo.get(RUN_ID))?.parked?.reason).toBe('diff-too-large');
+    expect(harness.gateRequests).toHaveLength(0);
+    expect(facts.reads).toHaveLength(0);
+
+    // After the size park is resumed, the other park is decided again and the gate is still not asked.
+    await resumeParked(harness, '2026-10-27T10:02:00.000Z');
+    expect(await nextPass({ ...harness.deps, attemptDiffFacts: facts.port }, '2026-10-27T10:03:00.000Z')).toEqual({
+      outcome: 'parked', reason: 'artifacts-unsealed', qualifier: null,
+    });
+    expect(harness.gateRequests).toHaveLength(0);
+
+    // Only after both parks are resumed does the head enter the gate.
+    await resumeParked(harness, '2026-10-27T10:04:00.000Z');
+    harness.setManifestVerdict('sealed');
+    harness.setGateAnswer({ verdict: 'passed' });
+    for (let pass = 0; pass < 4 && harness.gateRequests.length === 0; pass += 1) {
+      expect(await nextPass({ ...harness.deps, attemptDiffFacts: facts.port }, '2026-10-27T10:04:00.000Z'))
+        .not.toMatchObject({ outcome: 'parked' });
+    }
+    expect(harness.gateRequests).toHaveLength(1);
+    expect(facts.reads).toHaveLength(0);
+  });
+
+  it('does not park the same head twice after resuming diff-too-large while still parking a new oversized head', async () => {
+    const fixCollectKey = stepKey({ round: 0, step: 'collect', seatIndex: 0, attemptOrdinal: 2, head12: null });
+    const facts = factsCountFake(1501, ['src/a.ts']);
+    const same = await collectWith({ facts: facts.port });
+    expect(same.result).toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
+    await resumeParked(same.harness, '2026-10-27T10:02:00.000Z');
+    same.harness.setManifestVerdict('sealed');
+    await seedFixAttempt(same.harness, COLLECTED_ARTIFACTS);
+    expect(await nextPass({ ...same.harness.deps, attemptDiffFacts: facts.port }, '2026-10-27T10:03:00.000Z'))
+      .toMatchObject(COLLECTED);
+    expect((await collectResultOf(same.harness, fixCollectKey))?.reasonCode).toBe('collected');
+    expect((await same.harness.runRepo.get(RUN_ID))?.parked).toBeNull();
+    expect(facts.reads).toEqual([
+      { attemptId: 'attempt-example-1', headCommit: COMMIT },
+      { attemptId: 'attempt-example-2', headCommit: COMMIT },
+    ]);
+
+    // A different, still-oversized head is measured and parked as before.
+    const otherFacts = factsCountFake(1501, ['src/a.ts']);
+    const otherHead = 'b'.repeat(40);
+    const otherArtifacts: CollectedAttemptArtifacts = {
+      ...COLLECTED_ARTIFACTS, headCommit: otherHead, commitsSinceBase: [otherHead],
+    };
+    const fresh = await collectWith({ facts: otherFacts.port });
+    expect(fresh.result).toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
+    await resumeParked(fresh.harness, '2026-10-27T10:02:00.000Z');
+    fresh.harness.setManifestVerdict('sealed');
+    await seedFixAttempt(fresh.harness, otherArtifacts);
+    expect(await nextPass({ ...fresh.harness.deps, attemptDiffFacts: otherFacts.port }, '2026-10-27T10:03:00.000Z'))
+      .toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
+    expect((await collectResultOf(fresh.harness, fixCollectKey))?.reasonCode).toBe('diff-too-large');
+    expect(otherFacts.reads).toEqual([
+      { attemptId: 'attempt-example-1', headCommit: COMMIT },
+      { attemptId: 'attempt-example-2', headCommit: otherHead },
+    ]);
+  });
+
+  it('keeps same-head suppression for every resumed oversized head after multiple diff-too-large parks', async () => {
+    const facts = factsCountFake(1501, ['src/a.ts']);
+    const secondHead = 'b'.repeat(40);
+    const secondArtifacts: CollectedAttemptArtifacts = {
+      ...COLLECTED_ARTIFACTS, headCommit: secondHead, commitsSinceBase: [secondHead],
+    };
+    const secondCollectKey = stepKey({ round: 0, step: 'collect', seatIndex: 0, attemptOrdinal: 2, head12: null });
+    const thirdCollectKey = stepKey({ round: 0, step: 'collect', seatIndex: 0, attemptOrdinal: 3, head12: null });
+    const started = await collectWith({ facts: facts.port });
+    expect(started.result).toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
+    await resumeParked(started.harness, '2026-10-27T10:02:00.000Z');
+    started.harness.setManifestVerdict('sealed');
+    await seedFixAttempt(started.harness, secondArtifacts);
+    expect(await nextPass({ ...started.harness.deps, attemptDiffFacts: facts.port }, '2026-10-27T10:03:00.000Z'))
+      .toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
+    expect((await collectResultOf(started.harness, secondCollectKey))?.reasonCode).toBe('diff-too-large');
+    await resumeParked(started.harness, '2026-10-27T10:04:00.000Z');
+    await seedFixAttempt(started.harness, secondArtifacts, {
+      id: 'attempt-example-3', fixNumber: 2, priorAttemptId: 'attempt-example-2',
+    });
+    expect(await nextPass({ ...started.harness.deps, attemptDiffFacts: facts.port }, '2026-10-27T10:04:30.000Z'))
+      .toMatchObject(COLLECTED);
+    expect((await collectResultOf(started.harness, thirdCollectKey))?.reasonCode).toBe('collected');
+    expect((await started.harness.runRepo.get(RUN_ID))?.parked).toBeNull();
+    expect(facts.reads).toEqual([
+      { attemptId: 'attempt-example-1', headCommit: COMMIT },
+      { attemptId: 'attempt-example-2', headCommit: secondHead },
+      { attemptId: 'attempt-example-3', headCommit: secondHead },
+    ]);
+  });
+
+  it('exempts a resumed head only when its park directly follows its size result', async () => {
+    const runWith = async (between: readonly LaneRunStateValue[]): Promise<Awaited<ReturnType<typeof nextPass>>> => {
+      const harness = await interruptedCollect();
+      await journalCollectResult(harness, 'diff-too-large');
+      for (const state of [...between, 'parked', 'collecting'] as const) {
+        await conduct(harness, state, NOW);
+      }
+      await seedFixAttempt(harness, COLLECTED_ARTIFACTS);
+      return nextPass({ ...harness.deps, attemptDiffFacts: factsCountFake(1501, ['src/a.ts']).port });
+    };
+    expect(await runWith([])).toMatchObject(COLLECTED);
+    // The run went on to another state first, so the later park was not the size park.
+    expect(await runWith(['fixing'])).toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
+  });
+
+  it('exempts only the resumed head when an interrupted collect is reconciled', async () => {
+    const fixCollectKey = stepKey({ round: 0, step: 'collect', seatIndex: 0, attemptOrdinal: 2, head12: null });
+    const otherHead = 'b'.repeat(40);
+    const reconcileWith = async (artifacts: CollectedAttemptArtifacts) => {
+      const facts = factsCountFake(1501, ['src/a.ts']);
+      const { harness } = await collectWith({ facts: facts.port });
+      await resumeParked(harness, '2026-10-27T10:02:00.000Z');
+      harness.setManifestVerdict('sealed');
+      await seedFixAttempt(harness, artifacts);
+      // The fix attempt was saved as collected, but its collect result never reached the journal.
+      const intent = laneRunIntentEntry(harness.deps.newUlid(), RUN_ID, fixCollectKey, null, LATER);
+      expect((await harness.runJournal.append(intent)).outcome).toBe('appended');
+      const fix = await harness.attemptRepo.findAttemptById('attempt-example-2');
+      expect(fix).not.toBeNull();
+      if (fix !== null) {
+        await harness.attemptRepo.saveAttempt({ ...fix, revision: (fix.revision ?? 0) + 1, state: 'collected', artifacts });
+      }
+      return nextPass({ ...harness.deps, attemptDiffFacts: facts.port }, '2026-10-27T10:03:00.000Z');
+    };
+    expect(await reconcileWith(COLLECTED_ARTIFACTS)).toMatchObject({
+      outcome: 'acted', step: 'collect', result: 'reconciled', reasonCode: 'collected',
+    });
+    expect(await reconcileWith({ ...COLLECTED_ARTIFACTS, headCommit: otherHead, commitsSinceBase: [otherHead] }))
+      .toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
+  });
+
+  it('journals no collect result when the journal cannot be read after an oversized measurement', async () => {
+    const harness = await makeHarness(runRecord(), [endedAttempt({ runner: CONDUCTED_RUNNER })]);
+    await conduct(harness, 'collecting', NOW);
+    const facts = factsCountFake(1501, ['src/a.ts']);
+    const runJournal: Harness['deps']['runJournal'] = {
+      append: (...args) => harness.runJournal.append(...args),
+      listForKey: (key) => harness.runJournal.listForKey(key),
+      listForRun: async (runId) => {
+        if (facts.reads.length > 0) {
+          throw new Error('journal unreadable');
+        }
+        return harness.runJournal.listForRun(runId);
+      },
+    };
+    await expect(nextPass({ ...harness.deps, runJournal, attemptDiffFacts: facts.port })).rejects.toThrow('journal unreadable');
+    expect(facts.reads).toHaveLength(1);
+    expect(await collectResultOf(harness)).toBeUndefined();
+    expect(harness.gateRequests).toHaveLength(0);
+  });
+
+  it('proceeds to the gate after operator resume of a policy diff-too-large park and after a recovery park', async () => {
+    const facts = factsCountFake(1501, ['src/a.ts']);
+    const policy = await collectWith({ facts: facts.port });
+    expect(policy.result).toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
+    await resumeParked(policy.harness, '2026-10-27T10:02:00.000Z');
+    policy.harness.setManifestVerdict('sealed');
+    policy.harness.setGateAnswer({ verdict: 'passed' });
+    for (let pass = 0; pass < 4 && policy.harness.gateRequests.length === 0; pass += 1) {
+      expect(await nextPass({ ...policy.harness.deps, attemptDiffFacts: facts.port }, '2026-10-27T10:03:00.000Z'))
+        .not.toMatchObject({ outcome: 'parked' });
+    }
+    expect(policy.harness.gateRequests).toHaveLength(1);
+    expect(facts.reads).toHaveLength(1);
+
+    const recovery = await interruptedCollect();
+    await journalCollectResult(recovery, 'diff-too-large');
+    const recoveryFacts = factsCountFake(1501, ['src/a.ts']);
+    expect(await nextPass({ ...recovery.deps, attemptDiffFacts: recoveryFacts.port })).toEqual({
+      outcome: 'parked', reason: 'diff-too-large', qualifier: null,
+    });
+    await resumeParked(recovery, '2026-10-27T10:02:00.000Z');
+    recovery.setGateAnswer({ verdict: 'passed' });
+    for (let pass = 0; pass < 4 && recovery.gateRequests.length === 0; pass += 1) {
+      expect(await nextPass({ ...recovery.deps, attemptDiffFacts: recoveryFacts.port }, '2026-10-27T10:03:00.000Z'))
+        .not.toMatchObject({ outcome: 'parked' });
+    }
+    expect(recovery.gateRequests).toHaveLength(1);
+    expect(recoveryFacts.reads).toHaveLength(0);
+  });
 
   it('parks on the next pass when a journalled diff-too-large result has no park yet', async () => {
     const harness = await interruptedCollect();
