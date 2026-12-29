@@ -16,7 +16,7 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor halt [--lift]
        fleet-v2 conductor stop <runId> [--force] [--revision <n>]
        fleet-v2 conductor resume <runId> [--revision <n>]
-       fleet-v2 conductor start --brief-request <file.json> --tier 1|2 [--run-id <id> --attempt-id <id>] [--max-active-runs <n>]
+       fleet-v2 conductor start --brief-request <file.json> --tier 1|2 [--run-id <id> --attempt-id <id>] [--max-active-runs <n>] [--from-branch <branch> --from-head <sha> --handover <brief.md>]
        fleet-v2 conductor start --abandon --run-id <id> --attempt-id <id>
        fleet-v2 conductor run --live|--dry-run [--once] [--max-active-runs <n>] [--pass-concurrency <n>]
        fleet-v2 conductor reap --worktrees|--sessions|--reservations [--dry-run] [--yes] [--force-unsealed]
@@ -273,6 +273,11 @@ nothing.
 start --abandon works while the conductor is disabled. The status document
 also lists the reservations a crashed start left held, and conductor start
 raises one attention item per crashed start.
+start with --from-branch, --from-head and --handover starts a new run from a
+stopped run's branch at that exact head. It needs all three flags and
+policy.conductor.salvageResume; the brief request must carry the brief text in
+proseMarkdown and no handWrittenBriefPath (else invalid-request), and the old
+worktree of the branch must be removed first.
 
 Each subcommand prints one JSON document on stdout (conductor run prints one
 JSON line per pass; conductor schedule without --json prints text lines and,
