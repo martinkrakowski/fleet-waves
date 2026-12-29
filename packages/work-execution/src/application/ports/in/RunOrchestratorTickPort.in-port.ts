@@ -1,3 +1,22 @@
-// @generated inbound contract scaffold — refine before implementation.
-/** See this context's contracts registry in manifest.yaml. */
-export interface RunOrchestratorTickPort { execute(request: { mode: 'shadow' | 'act'; input: unknown }): Promise<unknown> }
+// Refined inbound contract for one orchestrator tick.
+import type { OrchestratorTickOutcome } from '../out/OrchestratorTickJournalPort.out-port.js';
+
+export interface RunOrchestratorTickRequest {
+  readonly mode: 'shadow' | 'act';
+  readonly input: unknown;
+}
+
+export interface RunOrchestratorTickResult {
+  readonly tickId: string | null;
+  readonly outcome: OrchestratorTickOutcome;
+  readonly journal: 'written' | 'failed' | 'not-attempted';
+  readonly attention: readonly string[];
+  readonly seatId: string | null;
+  readonly proposals: number;
+  readonly accepted: number;
+  readonly costUsd: number | null;
+}
+
+export interface RunOrchestratorTickPort {
+  execute(request: RunOrchestratorTickRequest): Promise<RunOrchestratorTickResult>;
+}
