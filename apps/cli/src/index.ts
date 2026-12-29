@@ -1216,7 +1216,8 @@ time window) to the collector route, or prints them with a dry run, and shows
 the configuration status. Run 'fleet-v2 telemetry --help'.
 
 The orchestrator group registers an orchestrator session (attach), lists the
-sessions (status) and lists queued web requests as data (pending). Run
+sessions (status) and lists queued web requests as data (pending); tick runs one
+read-only shadow tick and ticks lists or shows the tick journal. Run
 'fleet-v2 orchestrator --help'.
 
 The killall group stops every running lane, pauses the merge train and sets the
@@ -1293,7 +1294,7 @@ Commands:
   hostd render-config --host <name>
   config check <file>
   telemetry export|status
-  orchestrator attach|status|pending
+  orchestrator attach|status|pending|tick|ticks
   killall [--lift]
   lifecycle status
   report weekly
@@ -1745,7 +1746,11 @@ export async function runCli(
     }
     if (group === 'orchestrator') {
       // A real `attach` retires its session when standard input closes (its parent went away).
-      return await orchestratorCommand(restArgv.slice(1), io, activeRuntime, { attachStdinClose: true, ...orchestratorOptions });
+      return await orchestratorCommand(restArgv.slice(1), io, activeRuntime, {
+        attachStdinClose: true,
+        ...orchestratorOptions,
+        stateDir: orchestratorOptions?.stateDir ?? stateDir,
+      });
     }
     if (group === 'report') {
       return await reportCommand(restArgv.slice(1), io, activeRuntime, reportOptions ?? {});
