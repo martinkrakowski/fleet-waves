@@ -30,7 +30,7 @@ export type OwnerAlertMessageKind = 'alert' | 'reminder' | 'solved' | 'morning';
  *
  * An absent count or flag means there is nothing to report. A source that
  * could not be read must be named in `unreadableSources`; a field of the wrong
- * shape, or a vanished time of an open topic, counts as unreadable too.
+ * shape, or a vanished time or release count of an open topic, counts as unreadable too.
  */
 export interface OwnerAlertSignals {
   readonly runsStopped?: {
@@ -143,7 +143,8 @@ interface NormalisedSignals {
   readonly runsOldestMinutes: number;
   readonly signoffCount: number;
   readonly signoffOldestMinutes: number;
-  readonly releaseConsecutiveFailures: number;
+  /** `null` when the count was not given. */
+  readonly releaseConsecutiveFailures: number | null;
   readonly conductorLastMs: number | null;
   /** `null` when the flag was not given. */
   readonly haltedOnPurpose: boolean | null;
@@ -306,7 +307,7 @@ function normaliseSignals(signalsInput: unknown): NormalisedSignals {
     runsOldestMinutes: runs?.oldest ?? 0,
     signoffCount: signoff?.count ?? 0,
     signoffOldestMinutes: signoff?.oldest ?? 0,
-    releaseConsecutiveFailures: read(raw.releaseConsecutiveFailures, count) ?? 0,
+    releaseConsecutiveFailures: read(raw.releaseConsecutiveFailures, count),
     conductorLastMs: read(raw.conductorLastFinishedPassAtIso, parseIsoMs),
     haltedOnPurpose: read(raw.haltedOnPurpose, flag),
     trainLastMs: read(raw.trainLastTickAtIso, parseIsoMs),
@@ -320,10 +321,10 @@ function normaliseSignals(signalsInput: unknown): NormalisedSignals {
 }
 
 /**
- * Whether an open topic lost the time it is judged by. Its absence is no proof
+ * Whether an open topic lost the time or count it is judged by. Its absence is no proof
  * that the topic is solved, so such a tick is unreadable.
  */
-function lostTime(
+function lostBasis(
   signals: NormalisedSignals,
   topics: Readonly<Record<OwnerAlertTopic, WorkingTopic>>,
 ): boolean {
@@ -332,6 +333,7 @@ function lostTime(
     (signals.conductorLastMs === null &&
       signals.haltedOnPurpose !== true &&
       open('conductor-quiet')) ||
+    (signals.releaseConsecutiveFailures === null && open('release-failed')) ||
     (signals.trainLastMs === null && open('train-quiet')) ||
     (signals.agyLastMs === null && signals.agyExpectedOn === true && open('agy-quiet'))
   );
@@ -508,7 +510,7 @@ function readTopic(
         signals.signoffOldestMinutes >= policy.signoffWaitMinutes,
       );
     case 'release-failed':
-      return counted(signals.releaseConsecutiveFailures, signals.releaseConsecutiveFailures >= 2);
+      return counted(signals.releaseConsecutiveFailures ?? 0, (signals.releaseConsecutiveFailures ?? 0) >= 2);
     case 'conductor-quiet':
       if (signals.haltedOnPurpose === true) return 'off';
       if (signals.haltedOnPurpose === null && signals.unreadable) return 'unknown';
@@ -598,7 +600,7 @@ export function planOwnerAlerts(
     const given = normaliseSignals(signalsInput);
     const signals = {
       ...given,
-      unreadable: given.unreadable || lostTime(given, working),
+      unreadable: given.unreadable || lostBasis(given, working),
     };
     const local = localTime(nowMs, policy.timeZone);
     const quiet = isQuietHour(local.hour, policy);
