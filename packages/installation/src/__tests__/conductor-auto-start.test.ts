@@ -95,6 +95,7 @@ const RESOLVED_WITHOUT_CONDUCTOR = {
   detachedReviews: false,
   reviewQueueCap: false,
   ciRerunFailedOnce: false,
+  salvageResume: false,
   orchestratorTick: {
     mode: 'off',
     actEnabled: false,
@@ -356,5 +357,69 @@ describe('policy.conductor.maxDiffLines and maxDiffFiles', () => {
     const resolved = resolveConductorPolicy(again.installation.policy);
     expect(resolved.maxDiffLines).toBe(2000);
     expect(resolved.maxDiffFiles).toBe(40);
+  });
+});
+
+describe('policy.conductor.salvageResume', () => {
+  it('is off when the key is absent and keeps the revision unchanged while it is off', () => {
+    expect(DEFAULT_CONDUCTOR_POLICY.salvageResume).toBe(false);
+    const without = resolveConductorPolicy(parsedPolicy(fileWith({ enabled: true })));
+    const off = resolveConductorPolicy(parsedPolicy(fileWith({ enabled: true, salvageResume: false })));
+    expect(without.salvageResume).toBe(false);
+    expect(off.salvageResume).toBe(false);
+    expect(conductorRevision(off)).toBe(conductorRevision(without));
+    expect(JSON.parse(canonicalConductorJson(off))).not.toHaveProperty('salvageResume');
+  });
+
+  it('is on only when the file says true, and then moves the revision', () => {
+    const policy = parsedPolicy(fileWith({ enabled: true, salvageResume: true }));
+    expect(policy?.conductor).toStrictEqual({ enabled: true, salvageResume: true });
+    const on = resolveConductorPolicy(policy);
+    expect(on).toEqual({ ...DEFAULT_CONDUCTOR_POLICY, enabled: true, salvageResume: true });
+    expect(JSON.parse(canonicalConductorJson(on))).toMatchObject({ salvageResume: true });
+    expect(conductorRevision(on)).not.toBe(
+      conductorRevision(resolveConductorPolicy({ conductor: { enabled: true } } as never)),
+    );
+  });
+
+  it('refuses every value that is not a boolean', () => {
+    for (const salvageResume of ['true', 'false', 1, 0, null, [], {}, { 0: true, length: 1 }]) {
+      expect(parseInstallation(fileWith({ enabled: true, salvageResume }))).toEqual({
+        ok: false,
+        errors: ['policy.conductor.salvageResume: must be a boolean'],
+      });
+      expect(resolveConductorPolicy({ conductor: { enabled: true, salvageResume } } as never)).toEqual(
+        DEFAULT_CONDUCTOR_POLICY,
+      );
+    }
+  });
+
+  it('refuses unknown and reserved keys beside salvageResume', () => {
+    for (const key of ['salvageResumes', 'SalvageResume', '__proto__', 'constructor', 'prototype']) {
+      // Parsed from text, so that `__proto__` is an own key as it is in a file.
+      const conductor: unknown = JSON.parse(`{"enabled":true,"salvageResume":true,"${key}":true}`);
+      expect(parseInstallation(fileWith(conductor))).toEqual({
+        ok: false,
+        errors: ['policy.conductor: unknown key'],
+      });
+      expect(resolveConductorPolicy({ conductor } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
+    }
+  });
+
+  it('writes the setting back as the file has it, and byte-identical without the key when the file has none', () => {
+    const rewrite = (value: unknown): string => {
+      const parsed = parseInstallation(value);
+      if (!parsed.ok || !isFleetInstallationV2(parsed.installation)) {
+        throw new Error(`expected a valid version 2 file: ${JSON.stringify(parsed)}`);
+      }
+      return writeInstallationV2(parsed.installation);
+    };
+    for (const conductor of [{ enabled: true }, { enabled: true, salvageResume: true }, { enabled: true, salvageResume: false }]) {
+      const written = rewrite(fileWith(conductor));
+      const document = JSON.parse(written) as { policy?: { conductor?: unknown } };
+      expect(document.policy?.conductor).toStrictEqual(conductor);
+      expect(rewrite(document)).toBe(written);
+    }
+    expect(rewrite(fileWith({ enabled: true }))).not.toContain('salvageResume');
   });
 });
