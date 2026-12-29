@@ -320,6 +320,53 @@ describe("openLiveStream frames", () => {
     expect(cancel).toHaveBeenCalledTimes(1);
   });
 
+  it("bounds unfinished d, da and dat prefixes across chunks by the non-data limit", async () => {
+    const good = "event: tail\ndata: ok\n\n";
+    for (const prefix of ["d", "da", "dat"]) {
+      const prefixChunks = Array.from(prefix, (ch) => bytesOf(ch));
+
+      const exact = [
+        bytesOf(
+          `event: tail\n${other(MAX_SSE_OTHER_BYTES - "event: tail".length - prefix.length)}\n`,
+        ),
+        ...prefixChunks,
+        bytesOf("\ndata: ok\n\n"),
+      ];
+      const accepted = await readAll(exact);
+      expect(accepted.log.events, prefix).toEqual([tail("ok")]);
+      expect(accepted.log.failures, prefix).toEqual([]);
+
+      const terminated = [
+        bytesOf(`${good}${other(MAX_SSE_OTHER_BYTES - prefix.length + 1)}\n`),
+        ...prefixChunks,
+        bytesOf("\n"),
+      ];
+      const refusedTermination = await readAll(terminated);
+      expect(refusedTermination.log.events, prefix).toEqual([tail("ok")]);
+      expect(refusedTermination.log.failures, prefix).toEqual(["dropped"]);
+      expect(refusedTermination.cancel, prefix).toHaveBeenCalledTimes(1);
+
+      const continued = [
+        bytesOf(`${good}${other(MAX_SSE_OTHER_BYTES - prefix.length)}\n`),
+        ...prefixChunks,
+        bytesOf("x"),
+      ];
+      const refusedContinuation = await readAll(continued);
+      expect(refusedContinuation.log.events, prefix).toEqual([tail("ok")]);
+      expect(refusedContinuation.log.failures, prefix).toEqual(["dropped"]);
+      expect(refusedContinuation.cancel, prefix).toHaveBeenCalledTimes(1);
+
+      const completed = [
+        bytesOf(`event: tail\n${other(MAX_SSE_OTHER_BYTES - "event: tail".length)}\n`),
+        ...prefixChunks,
+        bytesOf(`${"data:".slice(prefix.length)} ok\n\n`),
+      ];
+      const acceptedCompletion = await readAll(completed);
+      expect(acceptedCompletion.log.events, prefix).toEqual([tail("ok")]);
+      expect(acceptedCompletion.log.failures, prefix).toEqual([]);
+    }
+  });
+
   it("accepts a frame at the exact bounds, also after a byte order mark", async () => {
     const lines = [`data: ${full}`, `data:${full}`, `data:${half}\ndata: ${half.slice(1)}`];
     for (const line of lines) {
