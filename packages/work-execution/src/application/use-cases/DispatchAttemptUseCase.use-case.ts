@@ -39,6 +39,11 @@ import type { StopReasonValue } from '../../domain/value-objects/StopReason.vo.j
 import { isSameModelFamily, underlyingModelFamily } from '@fleet/evidence-and-acceptance';
 import { simpleDeterministicHexDigest } from './PrepareBriefPackageUseCase.use-case.js';
 import { checkFixPriorSettled } from './PrepareFixAttemptUseCase.use-case.js';
+import { resumedFixHeadOf } from '../../domain/stopped-attempt.js';
+import {
+  FIX_NON_BLOCKING_SIBLING_STATES,
+  attemptStateLabel,
+} from '../../domain/value-objects/AttemptState.vo.js';
 import { terminateAttemptProcessTree } from './StopAttemptUseCase.use-case.js';
 import type { DispatchAttemptPort, DispatchAttemptRequest, DispatchAttemptResult } from '../ports/in/DispatchAttemptPort.in-port.js';
 import type { RunnerIsolationCapabilities } from '../ports/out/ExecutionRunnerPort.out-port.js';
@@ -382,6 +387,31 @@ function startGuardChecks(
   }
 }
 
+/**
+ * A round-0 resumed fix has no prior; live siblings on the work order and ended siblings on the
+ * same worktree still block, while ended siblings of an earlier stopped run on another worktree do not.
+ */
+async function checkResumedFixSiblings(
+  attemptRepo: AttemptRepositoryPort,
+  fix: AttemptRecord,
+): Promise<string | null> {
+  const siblings = await attemptRepo.listAttemptsByWorkOrder(fix.workOrderId);
+  if (!Array.isArray(siblings)) {
+    return 'Failed to list attempts for work order';
+  }
+  for (const a of siblings) {
+    if (
+      a.id === fix.id ||
+      FIX_NON_BLOCKING_SIBLING_STATES.includes(a.state) ||
+      (a.state === 'ended' && fix.worktreePath !== '' && a.worktreePath !== fix.worktreePath)
+    ) {
+      continue;
+    }
+    return `Attempt ${a.id} on the same work order is ${attemptStateLabel(a.state)}; a fix attempt starts only after it is collected or cancelled`;
+  }
+  return null;
+}
+
 /** agy takes no agent and no variant; `default` names no variant. */
 function agyOverrideRefusal(
   effectiveSeatTool: RunnerKind,
@@ -507,36 +537,12 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     let expectedCheckout = request.baseCommit;
     let dispatchedOnPriorHead = false;
     if (recordedAttempt?.kind === 'fix') {
-      const priorCheck = await checkFixPriorSettled(
-        this.deps.attemptRepo,
-        {
-          fixAttemptId: recordedAttempt.id,
-          workOrderId: recordedAttempt.workOrderId,
-          priorAttemptId: recordedAttempt.priorAttemptId,
-        },
-        { runRepo: this.deps.runRepo, runJournal: this.deps.runJournal },
-      );
-      if (priorCheck.refusal !== null) {
-        return { outcome: 'refused', reason: priorCheck.refusal };
+      const fixHead = await this.fixDispatchHead(recordedAttempt, request);
+      if ('refusal' in fixHead) {
+        return { outcome: 'refused', reason: fixHead.refusal };
       }
-      const prior = priorCheck.prior;
-      // Stored records are not schema-validated on read: anything but a
-      // non-empty string is no sealed head.
-      const rawHead: unknown = prior?.artifacts?.headCommit ?? null;
-      const priorHead = typeof rawHead === 'string' && rawHead.trim() !== '' ? rawHead.trim() : null;
-      if (prior?.state === 'collected') {
-        if (priorHead === null) {
-          return {
-            outcome: 'refused',
-            reason: `Prior attempt ${prior.id} is collected but has no sealed head commit`,
-          };
-        }
-        expectedCheckout = priorHead;
-        dispatchedOnPriorHead = true;
-      } else if (prior?.state === 'cancelled' && priorHead !== null) {
-        expectedCheckout = priorHead;
-        dispatchedOnPriorHead = true;
-      }
+      expectedCheckout = fixHead.expectedCheckout;
+      dispatchedOnPriorHead = fixHead.dispatchedOnPriorHead;
     }
 
     const activeReservations = await this.deps.journal.listActiveReservations();
@@ -1478,6 +1484,52 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       detail: `Provider spend budget refused dispatch: model ${model}: ${verdict.reason}`,
     });
     return { outcome: 'refused', reason: verdict.reason };
+  }
+
+  /** The checkout a fix attempt dispatches on, or the refusal that stops it before any runner call. */
+  private async fixDispatchHead(
+    recordedAttempt: AttemptRecord,
+    request: DispatchAttemptRequest,
+  ): Promise<
+    | { readonly expectedCheckout: string; readonly dispatchedOnPriorHead: boolean }
+    | { readonly refusal: string }
+  > {
+    const deps = this.deps!;
+    const resumedHead = resumedFixHeadOf(recordedAttempt);
+    if (recordedAttempt.priorAttemptId === null && resumedHead !== null) {
+      const siblingRefusal = await checkResumedFixSiblings(deps.attemptRepo, recordedAttempt);
+      if (siblingRefusal !== null) {
+        return { refusal: siblingRefusal };
+      }
+      return { expectedCheckout: resumedHead, dispatchedOnPriorHead: true };
+    }
+    const priorCheck = await checkFixPriorSettled(
+      deps.attemptRepo,
+      {
+        fixAttemptId: recordedAttempt.id,
+        workOrderId: recordedAttempt.workOrderId,
+        priorAttemptId: recordedAttempt.priorAttemptId,
+        worktreePath: recordedAttempt.worktreePath,
+      },
+      { runRepo: deps.runRepo, runJournal: deps.runJournal },
+    );
+    if (priorCheck.refusal !== null) {
+      return { refusal: priorCheck.refusal };
+    }
+    const prior = priorCheck.prior;
+    // Stored records are not schema-validated on read: anything but a
+    // non-empty string is no sealed head.
+    const rawHead: unknown = prior?.artifacts?.headCommit ?? null;
+    const priorHead = typeof rawHead === 'string' && rawHead.trim() !== '' ? rawHead.trim() : null;
+    if (prior?.state === 'collected' && priorHead === null) {
+      return { refusal: `Prior attempt ${prior.id} is collected but has no sealed head commit` };
+    }
+    const sealedPrior = prior?.state === 'collected' || prior?.state === 'cancelled';
+    const head = priorHead === null ? resumedHead : priorHead;
+    if (head !== null && (sealedPrior || priorHead === null)) {
+      return { expectedCheckout: head, dispatchedOnPriorHead: true };
+    }
+    return { expectedCheckout: request.baseCommit, dispatchedOnPriorHead: false };
   }
 
   /**
