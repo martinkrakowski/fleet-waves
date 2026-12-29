@@ -1199,6 +1199,215 @@ function driverOptionsOf(flags: RunFlags): { readonly maxActiveRuns: number; rea
   };
 }
 
+const BRIEF_REQUEST_KEYS: readonly string[] = [
+  'workOrderId',
+  'projectId',
+  'taskId',
+  'laneId',
+  'repository',
+  'baseCommit',
+  'policyRevision',
+  'modelAssignment',
+  'firstPassSeat',
+  'proseMarkdown',
+  'handWrittenBriefPath',
+  'prNotes',
+  'seatPlan',
+  'independentReviewer',
+  'ownedPaths',
+  'allowedPathPrefixes',
+  'permissions',
+  'acceptanceChecks',
+  'acceptanceSpec',
+  'stepLimit',
+  'timeLimitSeconds',
+  'resourceBounds',
+  'expectedArtifacts',
+  'ownerDecisionReferences',
+  'contextDecisions',
+  'ciGateParity',
+];
+
+const BRIEF_REQUIRED_TEXT: readonly string[] = [
+  'workOrderId',
+  'projectId',
+  'taskId',
+  'laneId',
+  'repository',
+  'baseCommit',
+  'policyRevision',
+  'independentReviewer',
+];
+
+const BRIEF_REQUIRED_STRING_ARRAYS: readonly string[] = [
+  'permissions',
+  'acceptanceChecks',
+  'expectedArtifacts',
+  'ownerDecisionReferences',
+];
+
+const BRIEF_RESERVED_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
+
+function isBriefRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isBriefStringArray(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string');
+}
+
+function hasReservedBriefKey(value: unknown): boolean {
+  const pending: unknown[] = [value];
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (!isBriefRecord(current) && !Array.isArray(current)) {
+      continue;
+    }
+    if (!Array.isArray(current)) {
+      for (const key of Object.keys(current)) {
+        if (BRIEF_RESERVED_KEYS.includes(key)) {
+          return true;
+        }
+      }
+    }
+    for (const child of Object.values(current)) {
+      pending.push(child);
+    }
+  }
+  return false;
+}
+
+function isNonEmptyText(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function isValidModelAssignment(value: unknown): boolean {
+  if (!isBriefRecord(value) || !isNonEmptyText(value.model)) {
+    return false;
+  }
+  if (typeof value.variant !== 'string' || typeof value.fallbackModel !== 'string') {
+    return false;
+  }
+  if (value.seatTool !== 'opencode' && value.seatTool !== 'agy') {
+    return false;
+  }
+  return value.agent === undefined || typeof value.agent === 'string';
+}
+
+function isValidBriefCommand(value: unknown): boolean {
+  return isBriefRecord(value) && isBriefStringArray(value.argv);
+}
+
+function isValidAcceptanceSpec(value: unknown): boolean {
+  if (!isBriefRecord(value)) {
+    return false;
+  }
+  if (typeof value.commitRequired !== 'boolean' || typeof value.diffCheck !== 'boolean') {
+    return false;
+  }
+  return Array.isArray(value.commands) && value.commands.every(isValidBriefCommand);
+}
+
+function isValidPrNotes(value: unknown): boolean {
+  return (
+    isBriefRecord(value) &&
+    typeof value.hardToUndo === 'string' &&
+    typeof value.assumptions === 'string' &&
+    typeof value.challengeThis === 'string'
+  );
+}
+
+function isValidStringRecord(value: unknown): boolean {
+  return isBriefRecord(value) && Object.values(value).every((item) => typeof item === 'string');
+}
+
+function isValidContextDecision(value: unknown): boolean {
+  if (!isBriefRecord(value) || typeof value.accepted !== 'boolean') {
+    return false;
+  }
+  return [
+    'proposalId',
+    'knowledgeEntryId',
+    'version',
+    'proposedBecause',
+    'decisionBecause',
+  ].every((field) => typeof value[field] === 'string');
+}
+
+function briefFieldTypeError(brief: Record<string, unknown>): string | null {
+  if (!BRIEF_REQUIRED_TEXT.every((field) => isNonEmptyText(brief[field]))) {
+    return 'a required text field is missing or not a string';
+  }
+  if (!BRIEF_REQUIRED_STRING_ARRAYS.every((field) => isBriefStringArray(brief[field]))) {
+    return 'a required string array is missing or wrongly typed';
+  }
+  if (!isBriefStringArray(brief.ownedPaths) || brief.ownedPaths.length === 0) {
+    return 'ownedPaths must be a non-empty array of strings';
+  }
+  if (brief.allowedPathPrefixes !== undefined && !isBriefStringArray(brief.allowedPathPrefixes)) {
+    return 'allowedPathPrefixes must be an array of strings';
+  }
+  if (!isValidModelAssignment(brief.modelAssignment)) {
+    return 'modelAssignment is missing or wrongly typed';
+  }
+  if (brief.firstPassSeat !== undefined && brief.firstPassSeat !== 'auto') {
+    return 'firstPassSeat is invalid';
+  }
+  if (brief.proseMarkdown !== undefined && typeof brief.proseMarkdown !== 'string') {
+    return 'proseMarkdown must be a string';
+  }
+  if (
+    brief.handWrittenBriefPath !== undefined &&
+    brief.handWrittenBriefPath !== null &&
+    typeof brief.handWrittenBriefPath !== 'string'
+  ) {
+    return 'handWrittenBriefPath must be a string';
+  }
+  if (brief.prNotes !== undefined && !isValidPrNotes(brief.prNotes)) {
+    return 'prNotes is wrongly typed';
+  }
+  if (brief.seatPlan !== undefined && !isBriefRecord(brief.seatPlan)) {
+    return 'seatPlan is wrongly typed';
+  }
+  if (!isValidAcceptanceSpec(brief.acceptanceSpec)) {
+    return 'acceptanceSpec is missing or wrongly typed';
+  }
+  if (
+    typeof brief.stepLimit !== 'number' ||
+    typeof brief.timeLimitSeconds !== 'number' ||
+    !Number.isSafeInteger(brief.stepLimit) ||
+    !Number.isSafeInteger(brief.timeLimitSeconds) ||
+    brief.stepLimit <= 0 ||
+    brief.timeLimitSeconds <= 0
+  ) {
+    return 'stepLimit and timeLimitSeconds must be positive whole numbers';
+  }
+  if (!isValidStringRecord(brief.resourceBounds)) {
+    return 'resourceBounds is wrongly typed';
+  }
+  if (
+    !Array.isArray(brief.contextDecisions) ||
+    !brief.contextDecisions.every(isValidContextDecision)
+  ) {
+    return 'contextDecisions is wrongly typed';
+  }
+  if (brief.ciGateParity !== undefined && typeof brief.ciGateParity !== 'boolean') {
+    return 'ciGateParity must be a boolean';
+  }
+  return null;
+}
+
+/** Validates the untyped brief-request JSON before the use case sees it. */
+function briefRequestError(brief: Record<string, unknown>): string | null {
+  if (hasReservedBriefKey(brief)) {
+    return 'a reserved key is present';
+  }
+  if (!Object.keys(brief).every((key) => BRIEF_REQUEST_KEYS.includes(key))) {
+    return 'an unknown key is present';
+  }
+  return briefFieldTypeError(brief);
+}
+
 /** The `--brief-request` JSON payload: an object with no `worktreePath` and no `attemptId`. */
 function readBriefRequest(filePath: string, io: CliIo): Record<string, unknown> | null {
   let parsed: unknown;
@@ -1208,15 +1417,20 @@ function readBriefRequest(filePath: string, io: CliIo): Record<string, unknown> 
     io.stderr(`--brief-request must be a readable JSON object file: ${filePath}\n${CONDUCTOR_HELP}\n`);
     return null;
   }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+  if (!isBriefRecord(parsed)) {
     io.stderr(`--brief-request must be a readable JSON object file: ${filePath}\n${CONDUCTOR_HELP}\n`);
     return null;
   }
-  const brief = parsed as Record<string, unknown>;
+  const brief = parsed;
   if ('worktreePath' in brief || 'attemptId' in brief) {
     io.stderr(
       `--brief-request must not carry worktreePath or attemptId; the start use case sets both\n${CONDUCTOR_HELP}\n`,
     );
+    return null;
+  }
+  const error = briefRequestError(brief);
+  if (error !== null) {
+    io.stderr(`--brief-request is invalid: ${error}\n${CONDUCTOR_HELP}\n`);
     return null;
   }
   return brief;
