@@ -49,7 +49,7 @@ import type { WorkspacePort } from '../../application/ports/out/WorkspacePort.ou
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
 import type { ExecutorForRecordedHostResult } from './ExecutorForHost.helper.js';
-import { CLONE_GIT_CONFIG_PINS, CLONE_LOCAL_GIT_ENV_VARS } from './GitClonePinning.helper.js';
+import { CLONE_GIT_CONFIG_PINS, CLONE_LOCAL_GIT_ENV_VARS, RECORDED_OBJECTS_GIT_ENV_VARS } from './GitClonePinning.helper.js';
 import { judgeLaneArchiveRoot } from './LaneArchiveRoot.helper.js';
 import { resolvePhysicalPath } from './ResolvePhysicalPath.helper.js';
 import { RECOVERY_GIT_CONFIG, isAbsoluteNormalisedPath } from './WorkspaceAdapter.adapter.js';
@@ -730,7 +730,7 @@ class LaneArchiveRun {
   }
 
   private gitArgv(dir: string, args: readonly string[], env: readonly string[]): string[] {
-    return ['env', ...CLONE_LOCAL_GIT_ENV_VARS, ...env, 'git', '-C', dir, ...CLONE_GIT_CONFIG_PINS, ...RECOVERY_GIT_CONFIG, ...LFS_OFF, ...args];
+    return ['env', ...CLONE_LOCAL_GIT_ENV_VARS, ...RECORDED_OBJECTS_GIT_ENV_VARS, ...env, 'git', '-C', dir, ...CLONE_GIT_CONFIG_PINS, ...RECOVERY_GIT_CONFIG, ...LFS_OFF, ...args];
   }
 
   private async git(dir: string, args: readonly string[], env: readonly string[] = [], input?: string): Promise<AnsweredRun> {

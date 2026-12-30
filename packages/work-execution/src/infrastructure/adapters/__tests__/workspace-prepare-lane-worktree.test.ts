@@ -35,8 +35,8 @@ const defaultRequest: PrepareLaneWorktreeRequest = {
   recordedHost: RECORDED_HOST,
 };
 
-const LOCAL_ENV = ['env', 'GIT_ALLOW_PROTOCOL=none', 'GIT_NO_LAZY_FETCH=1', 'GIT_TERMINAL_PROMPT=0'];
-const REMOTE_ENV = ['env', 'GIT_ALLOW_PROTOCOL=file:https:ssh', 'GIT_NO_LAZY_FETCH=1', 'GIT_TERMINAL_PROMPT=0'];
+const LOCAL_ENV = ['env', 'GIT_ALLOW_PROTOCOL=none', 'GIT_NO_LAZY_FETCH=1', 'GIT_TERMINAL_PROMPT=0', 'GIT_NO_REPLACE_OBJECTS=1', 'GIT_GRAFT_FILE=/nonexistent/fleet-v2-no-grafts'];
+const REMOTE_ENV = ['env', 'GIT_ALLOW_PROTOCOL=file:https:ssh', 'GIT_NO_LAZY_FETCH=1', 'GIT_TERMINAL_PROMPT=0', 'GIT_NO_REPLACE_OBJECTS=1', 'GIT_GRAFT_FILE=/nonexistent/fleet-v2-no-grafts'];
 const PINS = [
   '-c', 'core.hooksPath=/dev/null',
   '-c', 'core.fsmonitor=false',

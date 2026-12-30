@@ -100,7 +100,7 @@ describe('AttemptArtifactAdapter path containment', () => {
 
   it('refuses an escaping expected artifact before any probe in collection', async () => {
     const { executor, calls } = fakeExecutor((call) =>
-      call.argv[0] === 'git' ? { stdout: 'abc123\n' } : { exitCode: 1 },
+      call.argv.includes('git') ? { stdout: 'abc123\n' } : { exitCode: 1 },
     );
     const adapter = new AttemptArtifactAdapter({ executor });
 

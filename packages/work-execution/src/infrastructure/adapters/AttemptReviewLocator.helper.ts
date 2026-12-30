@@ -19,6 +19,7 @@ import type { AttemptRecord, AttemptRunnerRecord } from '../../domain/execution-
 import { ReviewTransportError } from '@fleet/evidence-and-acceptance';
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import { ExecutorForHost } from './ExecutorForHost.helper.js';
+import { RECORDED_OBJECTS_GIT_ENV_VARS } from './GitClonePinning.helper.js';
 import { createBaseTestReader, type BaseTestRunAnswer } from './BaseTestRun.helper.js';
 import {
   confirmRecordedHost,
@@ -189,7 +190,7 @@ export class AttemptReviewLocator {
     args: readonly string[],
   ): Promise<string | null> {
     try {
-      const result = await executor.run(['git', '-C', worktreePath, ...REVIEW_GIT_HARDENING, ...args], {
+      const result = await executor.run(['env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', worktreePath, ...REVIEW_GIT_HARDENING, ...args], {
         timeoutMs,
         maxBufferBytes: MAX_BUFFER_BYTES,
       });
@@ -240,7 +241,7 @@ export class AttemptReviewLocator {
     }
     try {
       const ancestor = await executor.run(
-        ['git', '-C', worktreePath, ...REVIEW_GIT_HARDENING, 'merge-base', '--is-ancestor', baseCommit, headSha],
+        ['env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', worktreePath, ...REVIEW_GIT_HARDENING, 'merge-base', '--is-ancestor', baseCommit, headSha],
         { timeoutMs, maxBufferBytes: MAX_BUFFER_BYTES },
       );
       if (ancestor.error !== undefined) {
