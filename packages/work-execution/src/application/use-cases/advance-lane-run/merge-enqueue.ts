@@ -490,7 +490,8 @@ async function settleForceStop(
  * A force stop after the intent closed as held: the run's parked entry is dropped before the run
  * stops, so the queue never keeps an entry of a stopped run. Null lets the stop proceed (nothing
  * live to drop, or the drop answered); a result is returned instead of the stop. Waits on a
- * merging or merged entry, an unreadable queue, a refused drop, and when the drop is not wired.
+ * merging or merged entry, an unreadable queue, an unreadable journal, a refused drop, and when
+ * the drop is not wired.
  * Only the run's own entry is dropped, never a live duplicate another actor enqueued.
  */
 export async function dropHeldMergeEntryForForceStop(
@@ -515,7 +516,12 @@ export async function dropHeldMergeEntryForForceStop(
   if (enqueueKey === null || !enqueueKey.ok) {
     return WAIT_INCONSISTENT;
   }
-  const mintedId = await intentMintedIdOf(ctx, enqueueKey.key);
+  let mintedId: string | null;
+  try {
+    mintedId = await intentMintedIdOf(ctx, enqueueKey.key);
+  } catch {
+    return WAIT; // an unreadable journal waits, as an unreadable queue does
+  }
   if (mintedId === null) {
     return WAIT_INCONSISTENT;
   }
