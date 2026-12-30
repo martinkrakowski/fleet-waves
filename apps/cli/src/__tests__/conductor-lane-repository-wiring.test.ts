@@ -1,9 +1,10 @@
 import { parseInstallation } from '@fleet/installation';
-import type { AdvanceLaneRunDependencies, StartLaneRunDependencies } from '@fleet/work-execution';
+import type { AdvanceLaneRunDependencies, ReapLaneWorktreesDependencies, StartLaneRunDependencies } from '@fleet/work-execution';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const startDeps = vi.hoisted(() => [] as unknown[]);
 const advanceDeps = vi.hoisted(() => [] as unknown[]);
+const reaperDeps = vi.hoisted(() => [] as unknown[]);
 
 vi.mock('@fleet/work-execution', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@fleet/work-execution')>();
@@ -19,7 +20,13 @@ vi.mock('@fleet/work-execution', async (importOriginal) => {
       advanceDeps.push(args[0]);
     }
   }
-  return { ...actual, StartLaneRunUseCase: Recorded, AdvanceLaneRunUseCase: RecordedAdvance };
+  class RecordedReaper extends actual.ReapLaneWorktreesUseCase {
+    constructor(...args: ConstructorParameters<typeof actual.ReapLaneWorktreesUseCase>) {
+      super(...args);
+      reaperDeps.push(args[0]);
+    }
+  }
+  return { ...actual, StartLaneRunUseCase: Recorded, AdvanceLaneRunUseCase: RecordedAdvance, ReapLaneWorktreesUseCase: RecordedReaper };
 });
 
 import { createFleetCliRuntime } from '../composition.js';
@@ -53,6 +60,7 @@ describe('live conductor policy.conductor.laneRepository wiring', () => {
   beforeEach(() => {
     startDeps.length = 0;
     advanceDeps.length = 0;
+    reaperDeps.length = 0;
   });
 
   it('hands the setting to the start use case, and worktree without the key', () => {
@@ -75,5 +83,18 @@ describe('live conductor policy.conductor.laneRepository wiring', () => {
       commit: 'b'.repeat(40),
     });
     expect(answer).toEqual({ outcome: 'unknown', reason: 'host-unresolved' });
+  });
+
+  it('hands the lane reaper the port that ends a lane repository', async () => {
+    liveSetting({ enabled: true });
+    expect(reaperDeps).toHaveLength(1);
+    const { laneRepository } = reaperDeps[0] as ReapLaneWorktreesDependencies;
+    const lane = {
+      clonePath: '/srv/fleet/clone', worktreeRoot: '/srv/fleet/worktrees', worktreePath: '/srv/fleet/worktrees/lane',
+      branchName: 'fleet/lane', baseCommit: 'a'.repeat(40), repositoryAddress: 'https://example.invalid/project.git',
+      recordedHost: { kind: 'opencode', hostName: 'elsewhere', host: null, remotePort: 46000, agent: null, model: null, variant: null },
+    } as const;
+    expect(await laneRepository!.secureLaneWork({ ...lane, commit: 'b'.repeat(40) })).toEqual({ outcome: 'unknown', reason: 'host-unresolved' });
+    expect(await laneRepository!.releaseLaneBase(lane)).toEqual({ outcome: 'unknown', reason: 'host-unresolved' });
   });
 });

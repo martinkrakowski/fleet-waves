@@ -33,6 +33,7 @@ import {
   ListConductorPassesUseCase,
   LocalExecutor,
   LabelLaneRunParkUseCase,
+  LaneRepositoryAdapter,
   LaneStreamTailAdapter,
   ListLaneRunsUseCase,
   ListStalledRunsUseCase,
@@ -686,6 +687,7 @@ export function composeConductor(input: ComposeConductorInput) {
       forgeRead,
       ...(input.graceReap !== undefined ? { graceReap: input.graceReap } : {}),
       laneArchive,
+      laneRepository: new LaneRepositoryAdapter({ executorForRecordedHost }),
     }),
     // What the lane archives of every lane host hold, for the hourly result; absent when the archive is off.
     ...(laneArchive !== null

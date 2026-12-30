@@ -1,4 +1,5 @@
 import type { AttemptRunnerRecord } from '../../../domain/execution-records.js';
+import type { LaneRepositoryTarget } from './LaneRepositoryPort.out-port.js';
 
 /**
  * LaneArchivePort: save a lane's commits, uncommitted and untracked files and brief, prove the copy, and answer where
@@ -45,6 +46,11 @@ export interface ArchiveLaneRequest {
   readonly nowIso: string;
   /** The archive is written on this host and never leaves it. */
   readonly recordedHost: AttemptRunnerRecord;
+  /**
+   * Present when the attempt's record says that the folder is a git repository of its own. The clone must hold
+   * `expectedHead` already, under the run's branch.
+   */
+  readonly laneRepository?: LaneRepositoryTarget;
 }
 
 export type LaneArchiveRefusal =
