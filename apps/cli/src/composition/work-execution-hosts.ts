@@ -918,7 +918,7 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
   // C2': the artifact adapter is built before the workspace adapter so the
   // removal's fail-closed manifest gate reads through the same executors.
   const attemptArtifact = new AttemptArtifactAdapter({
-    receivedCommits: { listAllAttempts: () => attemptRepository.listAllAttempts(), clonePathOf },
+    receivedCommits: { listAttemptsByWorktreePath: (folder) => attemptRepository.listAttemptsByWorktreePath(folder), clonePathOf },
     executor: roleExecutors.worktree,
     executorForRecordedHost: (recorded) => executorForHost.executorForRecordedHost(recorded),
   });

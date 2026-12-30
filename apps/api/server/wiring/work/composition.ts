@@ -697,7 +697,7 @@ export function createConfiguredWorkComposition(
   });
   const artifactPort = new AttemptArtifactAdapter({
     receivedCommits: {
-      listAllAttempts: () => attemptRepo.listAllAttempts(),
+      listAttemptsByWorktreePath: (folder) => attemptRepo.listAttemptsByWorktreePath(folder),
       clonePathOf: (attempt) =>
         laneClonePathFromProfile({ findWorkOrderById: (id) => workOrderRepo.findWorkOrderById(id), profileRead })(attempt),
     },

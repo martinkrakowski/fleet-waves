@@ -59,7 +59,7 @@ function compose(attempt: AttemptRecord, profileRead: ComposeExecutionHostsInput
     ...(profileRead === undefined ? {} : { profileRead }),
   });
   vi.spyOn(composed.attemptRepository, 'findAttemptById').mockResolvedValue(attempt);
-  vi.spyOn(composed.attemptRepository, 'listAllAttempts').mockResolvedValue([attempt]);
+  vi.spyOn(composed.attemptRepository, 'listAttemptsByWorktreePath').mockImplementation(async (folder) => (folder === LANE ? [attempt] : []));
   vi.spyOn(composed.workOrderRepository, 'findWorkOrderById').mockResolvedValue({ projectId: 'p-1' } as never);
   return { artifacts: composed.attemptArtifact, locator: reviewLocatorRef.locator! };
 }

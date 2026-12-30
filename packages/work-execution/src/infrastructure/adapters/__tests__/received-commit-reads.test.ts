@@ -45,7 +45,7 @@ function readersOf(env: Env, records: readonly AttemptRecord[], executor: Comman
     artifacts: new AttemptArtifactAdapter({
       executor,
       executorForRecordedHost: () => ({ ok: true, executor }),
-      receivedCommits: { listAllAttempts: async () => records, clonePathOf },
+      receivedCommits: { listAttemptsByWorktreePath: async (folder) => records.filter((record) => record.worktreePath === folder), clonePathOf },
     }),
     locator: new AttemptReviewLocator({
       findAttempt: async (id) => records.find((record) => record.id === id) ?? null,
@@ -166,7 +166,7 @@ describe('a lane that works in a repository of its own', () => {
     moveLaneAway(env);
     const { artifacts } = readersOf(env, [attemptOf(env, ownFolder(env, fixed), { id: 'att-2' }), attemptOf(env, ownFolder(env, head))]);
     expect(await artifacts.readFileLineCount(env.lane, head, 'work.txt', runner)).toBe(2);
-    expect(await artifacts.readFileLineCount(`${env.lane}/`, fixed, 'work.txt', runner)).toBe(3);
+    expect(await artifacts.readFileLineCount(env.lane, fixed, 'work.txt', runner)).toBe(3);
     expect(await artifacts.readChangedPaths(env.lane, head, fixed, runner)).toEqual(['work.txt']);
   });
 
@@ -261,7 +261,7 @@ describe('a lane that works in a worktree', () => {
     const { env, head } = await laneWithWork();
     const { calls, executor } = recorder();
     const artifacts = new AttemptArtifactAdapter({
-      executor, receivedCommits: { listAllAttempts: async () => { throw new Error('unreadable'); }, clonePathOf: async () => null },
+      executor, receivedCommits: { listAttemptsByWorktreePath: async () => { throw new Error('unreadable'); }, clonePathOf: async () => null },
     });
     expect(await artifacts.readTrackedPaths(env.lane, head)).toBeNull();
     expect(calls).toEqual([]);

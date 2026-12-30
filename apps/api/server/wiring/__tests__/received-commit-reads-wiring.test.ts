@@ -24,7 +24,7 @@ afterEach(() => vi.restoreAllMocks());
 describe("the artifact reads of the API composition", () => {
   it("get the attempt records and the clone that the project profile names for the recorded host", async () => {
     const attempt = { id: "att-1", workOrderId: "wo-1", runner: { hostName: "lane-host" } } as unknown as AttemptRecord;
-    vi.spyOn(AttemptRepositoryAdapter.prototype, "listAllAttempts").mockResolvedValue([attempt]);
+    const byFolder = vi.spyOn(AttemptRepositoryAdapter.prototype, "listAttemptsByWorktreePath").mockResolvedValue([attempt]);
     vi.spyOn(WorkOrderRepositoryAdapter.prototype, "findWorkOrderById").mockResolvedValue({ projectId: "p-1" } as never);
     const inspect = vi.fn(async () => ({
       outcome: "found",
@@ -41,7 +41,8 @@ describe("the artifact reads of the API composition", () => {
     createConfiguredWorkComposition(undefined, { projectProfile: { inspect } } as never);
     expect(built).toHaveLength(1);
     const source = (built[0] as AttemptArtifactAdapterOptions).receivedCommits!;
-    expect(await source.listAllAttempts()).toEqual([attempt]);
+    expect(await source.listAttemptsByWorktreePath("/srv/lanes/one")).toEqual([attempt]);
+    expect(byFolder).toHaveBeenCalledWith("/srv/lanes/one");
     expect(await source.clonePathOf(attempt)).toBe("/srv/clone");
     expect(inspect).toHaveBeenCalledWith({ projectId: "p-1" });
   });

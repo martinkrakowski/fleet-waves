@@ -6,8 +6,6 @@
  * profile, by the rule the receive step uses. Nothing is asked of the lane's folder.
  */
 
-import { posix } from 'node:path';
-
 import type { CommandExecutorPort, CommandRunOptions, CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { ProjectProfileReadPort } from '../../application/ports/out/ProjectProfileReadPort.out-port.js';
 import { laneFolderFormOf, type AttemptRecord, type AttemptRunnerRecord } from '../../domain/execution-records.js';
@@ -26,7 +24,8 @@ export class LaneCommitNotReceivedError extends Error {
 export type LaneClonePathOf = (attempt: AttemptRecord) => Promise<string | null>;
 
 export interface ReceivedCommitSource {
-  listAllAttempts(): Promise<readonly AttemptRecord[]>;
+  /** The records of one folder. It runs for every read at a commit, so it must not copy the whole store. */
+  listAttemptsByWorktreePath(worktreePath: string): Promise<readonly AttemptRecord[]>;
   readonly clonePathOf: LaneClonePathOf;
 }
 
@@ -71,14 +70,11 @@ export async function cloneWithReceivedCommit(
 export async function cloneForLaneFolder(
   source: ReceivedCommitSource, worktreePath: string, recordedHost: AttemptRunnerRecord | null | undefined, commit: string,
 ): Promise<string | null> {
-  const folderOf = (path: string): string => posix.normalize(path).replace(/\/+$/, '');
-  const folder = folderOf(worktreePath);
   const hostName = recordedHost?.hostName ?? null;
-  const own = (await source.listAllAttempts()).filter((attempt) => {
+  const own = (await source.listAttemptsByWorktreePath(worktreePath)).filter((attempt) => {
     const attemptHost = attempt.runner?.hostName ?? null;
     return (
       laneFolderFormOf(attempt) === 'own' &&
-      folderOf(attempt.worktreePath) === folder &&
       (hostName === null || attemptHost === null || hostName === attemptHost)
     );
   });
