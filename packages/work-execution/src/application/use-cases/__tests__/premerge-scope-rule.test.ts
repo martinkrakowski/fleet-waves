@@ -283,8 +283,15 @@ describe('the premerge status after a failed pre-merge review whose findings are
 
   it('never posts success when the receipt is gone', async () => {
     const run = await mergingRun({ found: [OUTSIDE], receiptGone: true });
-    for (let i = 0; i < 4; i += 1) await run.advance();
-    expect(run.posted).not.toContain('success');
+    // The review itself passes by its scope: only the owner's receipt is missing.
+    expect(await run.advance()).toMatchObject({
+      outcome: 'acted', step: 'pre-merge', reasonCode: 'review-passed', detail: 'out-of-scope-findings',
+    });
+    // The owner's own passing receipt is stored; the store cannot give it back.
+    await run.attest();
+    for (let i = 0; i < 3; i += 1) expect(await run.advance()).toEqual(WAITING);
+    expect(run.posted).toEqual(['pending']);
     expect(run.enqueued()).toBe(0);
+    expect(await run.state()).toBe('merging');
   });
 });
