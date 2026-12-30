@@ -466,7 +466,7 @@ export function strongerStopMode(a: RunStopMode | null, b: RunStopMode | null): 
 export const LANE_RUN_DRAIN_STATES = ['dispatching', 'running', 'collecting', 'gating'] as const satisfies readonly LaneRunStateValue[];
 
 /** The only keyed steps a graceful drain may still issue (`stop` stays allowed for the lane's own deadline). */
-export const LANE_RUN_DRAIN_STEPS = ['collect', 'gate'] as const satisfies readonly LaneRunKeyStep[];
+export const LANE_RUN_DRAIN_STEPS = ['collect', 'receive', 'gate'] as const satisfies readonly LaneRunKeyStep[];
 
 export type LaneRunGateFact = 'none' | 'pending' | 'passed' | 'failed' | 'unknown';
 

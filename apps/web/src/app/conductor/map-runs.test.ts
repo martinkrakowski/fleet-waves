@@ -218,6 +218,21 @@ describe("parseRunsBoardEnvelope", () => {
     expect(parseRunDetailEnvelope(detailEnvelopeWithRun(parkedCard))).not.toBeNull();
   });
 
+  it("accepts a run parked while its result was received", () => {
+    const parks = [
+      { reason: "receive-refused", qualifier: "lane-head-moved", class: "blocker" },
+      { reason: "ambiguous", qualifier: "receive", class: "other" },
+    ];
+    for (const park of parks) {
+      const parkedCard = { ...CARD, parked: { ...park, parkedFrom: "collecting", questionId: null, findingCount: null } };
+      expect(parseRunsBoardEnvelope(boardEnvelope([parkedCard]))?.kind).toBe("listed");
+    }
+    const wouldAct = [{
+      entryId: "w1", keyKind: "step", step: "receive", round: 0, recordedAtIso: "2026-10-20T09:00:00.000Z", reasonCode: null, detail: null,
+    }];
+    expect(parseRunCard({ ...CARD, wouldAct })?.wouldAct).toEqual(wouldAct);
+  });
+
   it("accepts the second-review-unavailable and base-refresh park reasons", () => {
     for (const reason of ["second-review-unavailable", "base-refresh-needed", "base-refresh-conflict"]) {
       const parkedCard = {

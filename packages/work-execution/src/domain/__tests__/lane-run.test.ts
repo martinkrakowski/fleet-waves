@@ -60,6 +60,7 @@ const PARK_QUALIFIERS: Record<string, string | null> = {
   ambiguous: 'dispatch',
   'step-refused': 'merge',
   'stop-refused': 'runner-refused',
+  'receive-refused': 'lane-head-moved',
 };
 
 describe('LaneRun.create', () => {
@@ -433,6 +434,10 @@ describe('LaneRun.create', () => {
     ],
     [
       { ...VALID, parked: { reason: 'stop-refused', qualifier: 'gate', parkedFrom: 'running', questionId: null }, parkCount: 1 },
+      'LaneRun parked qualifier does not match its reason',
+    ],
+    [
+      { ...VALID, parked: { reason: 'receive-refused', qualifier: 'runner-refused', parkedFrom: 'running', questionId: null }, parkCount: 1 },
       'LaneRun parked qualifier does not match its reason',
     ],
     [

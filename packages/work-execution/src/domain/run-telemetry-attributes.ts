@@ -23,6 +23,7 @@ import {
   LANE_RUN_STOP_KEY_MODES,
 } from './lane-run-keys.js';
 import {
+  LANE_RECEIVE_REFUSALS,
   LANE_RUN_ID_PATTERN,
   LANE_RUN_KEY_STEPS,
   LANE_RUN_MAX_ATTEMPTS,
@@ -217,7 +218,7 @@ export function isTelemetryServiceVersion(value: unknown): boolean {
 /**
  * The park qualifier rule (plan §3.2): LANE_RUN_PARK_QUALIFIER[reason] `step`
  * → a LANE_RUN_KEY_STEPS value; `stop-refusal` → a RUN_STOP_REFUSAL_KINDS
- * value; `none` or an unknown reason → false (the attribute is absent).
+ * value; `receive-refusal` → a LANE_RECEIVE_REFUSALS value; `none` or an unknown reason → false (the attribute is absent).
  */
 export function isTelemetryParkQualifier(reason: unknown, qualifier: unknown): boolean {
   try {
@@ -227,6 +228,9 @@ export function isTelemetryParkQualifier(reason: unknown, qualifier: unknown): b
     const rule = LANE_RUN_PARK_QUALIFIER[reason as keyof typeof LANE_RUN_PARK_QUALIFIER];
     if (rule === 'step') {
       return (LANE_RUN_KEY_STEPS as readonly string[]).includes(qualifier);
+    }
+    if (rule === 'receive-refusal') {
+      return (LANE_RECEIVE_REFUSALS as readonly string[]).includes(qualifier);
     }
     if (rule === 'stop-refusal') {
       return (RUN_STOP_REFUSAL_KINDS as readonly string[]).includes(qualifier);

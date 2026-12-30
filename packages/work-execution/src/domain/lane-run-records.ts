@@ -141,10 +141,11 @@ export function resumedRunIdFromBranch(branch: unknown): string | undefined {
  * The action steps that carry a step key (plan §3.2, §3.3). `prepare` mints a fresh attempt for
  * (round, seat) (initial or fix, with the handover brief); `dispatch` starts it. The three review
  * kinds are separate steps so a brief check and a code review at one head never share a key.
+ * `receive` takes the collected head of a lane repository of its own into the project's clone.
  * `reconcile` reconciles an attempt before a forced stop (K1-2b G4j); not one-way, so it may carry a retry.
  */
 export const LANE_RUN_KEY_STEPS = [
-  'prepare', 'dispatch', 'stop', 'collect', 'gate', 'brief-check', 'code-review', 'pre-merge',
+  'prepare', 'dispatch', 'stop', 'collect', 'receive', 'gate', 'brief-check', 'code-review', 'pre-merge',
   'accept', 'open-pr', 'push', 'merge', 'premerge', 'merge-enqueue', 'ci', 'park', 'reconcile',
 ] as const;
 export type LaneRunKeyStep = (typeof LANE_RUN_KEY_STEPS)[number];
@@ -154,7 +155,7 @@ export const LANE_RUN_ONE_WAY_STEPS = ['prepare', 'dispatch', 'open-pr', 'push',
 
 /** Whether a step key carries `@<head12>`. */
 export const LANE_RUN_KEY_HEAD_RULE = {
-  prepare: 'absent', dispatch: 'absent', stop: 'absent', collect: 'absent',
+  prepare: 'absent', dispatch: 'absent', stop: 'absent', collect: 'absent', receive: 'required',
   gate: 'required', 'brief-check': 'required', 'code-review': 'required', 'pre-merge': 'required',
   accept: 'required', 'open-pr': 'required', push: 'required', merge: 'required', premerge: 'required', 'merge-enqueue': 'required', ci: 'required', park: 'absent',
   reconcile: 'absent',
@@ -170,7 +171,7 @@ export const LANE_RUN_KEY_HEAD_RULE = {
  * parser for journals written before this change, but is no longer buildable.
  */
 export const LANE_RUN_KEY_ATTEMPT_RULE = {
-  prepare: 'required', dispatch: 'required', stop: 'absent', collect: 'required',
+  prepare: 'required', dispatch: 'required', stop: 'absent', collect: 'required', receive: 'required',
   gate: 'absent', 'brief-check': 'absent', 'code-review': 'absent', 'pre-merge': 'absent',
   accept: 'absent', 'open-pr': 'absent', push: 'absent', merge: 'absent', premerge: 'absent', 'merge-enqueue': 'absent', ci: 'absent', park: 'absent',
   reconcile: 'absent',
@@ -181,6 +182,22 @@ export const RUN_STOP_REFUSAL_KINDS = [
   'attempt-missing', 'attempt-terminal', 'runner-unavailable', 'runner-refused', 'other',
 ] as const;
 export type RunStopRefusalKind = (typeof RUN_STOP_REFUSAL_KINDS)[number];
+
+/** The receive refusals that say something about what the lane made; the lane has to change first. */
+export const LANE_RECEIVE_CONTENT_REFUSALS = [
+  'commit-missing', 'not-a-commit', 'no-new-commit', 'not-on-base', 'not-a-fast-forward', 'incomplete', 'objects-refused',
+  'too-large', 'not-a-lane-repository',
+  'lane-head-moved', // the lane's checked-out commit is not the collected one
+] as const;
+/** Why a lane's collected head was not received into the clone; the rest are about the clone, the record or the request. */
+export const LANE_RECEIVE_REFUSALS = [
+  ...LANE_RECEIVE_CONTENT_REFUSALS,
+  'invalid-request', 'clone-config-untrusted', 'outside-worktree-root', 'branch-in-use', 'base-differs', 'lane-not-known',
+  'branch-not-updated',
+  'replace-unfinished', // the record names a replacement whose end is not recorded
+  'other',
+] as const;
+export type LaneReceiveRefusal = (typeof LANE_RECEIVE_REFUSALS)[number];
 
 /** Plan §3.6 and §3.8, then four K1 additions the §3.2 exits need (each documented on its line). */
 export const LANE_RUN_PARK_REASONS = [
@@ -202,6 +219,7 @@ export const LANE_RUN_PARK_REASONS = [
   'stale-base',          // CRI C6: the reviewer's workspace base is not the run's recorded base on two consecutive reviews of one head
   'ci-unreadable',       // CB16: the head's CI state read `unknown` on too many consecutive passes; the forge read itself is broken
   'diff-too-large',      // a required reviewer role has no seat that can take the collected head's review prompt; parked right after collect
+  'receive-refused',     // the collected head was not received into the clone; the qualifier is the LaneReceiveRefusal
 ] as const;
 export type LaneRunParkReason = (typeof LANE_RUN_PARK_REASONS)[number];
 
@@ -235,11 +253,12 @@ export const LANE_RUN_PARK_QUALIFIER = {
   'intent-key-spent': 'none',
   'second-review-unavailable': 'none',
   'diff-too-large': 'none',
-} as const satisfies Record<LaneRunParkReason, 'none' | 'step' | 'stop-refusal'>;
+  'receive-refused': 'receive-refusal',
+} as const satisfies Record<LaneRunParkReason, 'none' | 'step' | 'stop-refusal' | 'receive-refusal'>;
 
 export interface LaneRunParkRecord {
   readonly reason: LaneRunParkReason;
-  /** A LaneRunKeyStep (`ambiguous`, `step-refused`), a RunStopRefusalKind (`stop-refused`), else null. */
+  /** A LaneRunKeyStep (`ambiguous`, `step-refused`), a RunStopRefusalKind (`stop-refused`), a LaneReceiveRefusal (`receive-refused`), else null. */
   readonly qualifier: string | null;
   /** The state `conductor resume` or the owner's answer returns to (one of LANE_RUN_RESUMABLE_STATES). */
   readonly parkedFrom: LaneRunStateValue;

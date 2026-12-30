@@ -90,7 +90,7 @@ describe('evaluateParkAgePolicy', () => {
       'halted', 'stop-unconfirmed', 'stop-refused', 'acceptance-rejected', 'step-refused', 'owner-merge', 'no-worktree',
       'gate-unrelated', 'base-refresh-conflict', 'second-review-unavailable', 'stale-base', 'ci-unreadable', 'fix-seats-exhausted', 'escalation-seat-unavailable',
       // The owner splits the lane or changes the review configuration first; a resume alone meets the same refusal.
-      'diff-too-large',
+      'diff-too-large', 'receive-refused',
     ]) {
       expected[reason] = 'inspect-owner';
     }

@@ -117,7 +117,23 @@ describe('key builders', () => {
     });
   });
 
-  it('requires attemptOrdinal 1..32 on prepare, dispatch and collect and forbids it elsewhere', () => {
+  it('reads a receive key with its attempt, head and retry back, and a retry on no one-way attempt step', () => {
+    const parts: LaneRunStepKeyParts = {
+      runId: RUN_ID, round: 1, step: 'receive', seatIndex: 0, attemptOrdinal: 2, head12: HEAD12, retry: 9,
+    };
+    const key = `${RUN_ID}/r1/receive/0/a2@${HEAD12}/retry9`;
+    expect(buildLaneRunStepKey(parts)).toEqual({ ok: true, key });
+    expect(parseLaneRunKey(key)).toEqual({ kind: 'step', ...parts });
+    expect(buildLaneRunStepKey({ ...parts, head12: null }).ok).toBe(false);
+    for (const bad of [
+      `${RUN_ID}/r1/receive/0/a2/retry9`, `${key}/retry9`, `${RUN_ID}/r1/receive/0/a2@${HEAD12}/retry10`,
+      `${RUN_ID}/r1/receive/0/a2@${HEAD12}/x`, `${RUN_ID}/r1/dispatch/0/a2/retry1`,
+    ]) {
+      expect(parseLaneRunKey(bad), bad).toBeNull();
+    }
+  });
+
+  it('requires attemptOrdinal 1..32 on prepare, dispatch, collect and receive and forbids it elsewhere', () => {
     for (const step of ['prepare', 'dispatch', 'collect'] as const) {
       for (const attemptOrdinal of [1, 32]) {
         const parts: LaneRunStepKeyParts = {
@@ -152,7 +168,7 @@ describe('key builders', () => {
     }
 
     for (const step of LANE_RUN_KEY_STEPS) {
-      if (step === 'prepare' || step === 'dispatch' || step === 'collect') continue;
+      if (step === 'prepare' || step === 'dispatch' || step === 'collect' || step === 'receive') continue;
       if (step === 'merge-enqueue') {
         expect(buildLaneRunStepKey({
           runId: RUN_ID, round: 1, step, seatIndex: 0, attemptOrdinal: null, head12: HEAD12, retry: null,
