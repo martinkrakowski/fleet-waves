@@ -2,7 +2,7 @@
 // clone, that nothing in the worktree or clone changes, and that every doubt leaves no archive behind.
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { promises as fs } from 'node:fs';
+import { promises as fs, writeFileSync } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
@@ -13,6 +13,8 @@ import type { CommandExecutorPort } from '../../../application/ports/out/Command
 import { LaneArchiveAdapter } from '../LaneArchiveAdapter.adapter.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import { WorkspaceAdapter } from '../WorkspaceAdapter.adapter.js';
+import { adapter, commitFile, git } from './lane-repository-fixture.js';
+import { RUN as OWN_RUN, ownLane } from './own-lane-cleanup-fixture.js';
 
 const execFileAsync = promisify(execFile);
 const HOST = { kind: 'opencode' as const, remotePort: 4166, host: 'lane-host', hostName: 'lane-host', agent: null, model: null, variant: null };
@@ -671,5 +673,70 @@ describe('LaneArchiveAdapter', { timeout: 60_000 }, () => {
       expect(await l.archive({}, executor), program).toEqual({ outcome: 'unknown', step: 'unanswered' });
       expect(await l.versions(), program).toEqual([]);
     }
+  });
+});
+
+describe('LaneArchiveAdapter with a lane folder that is a repository of its own', { timeout: 60_000 }, () => {
+  /** A lane with a repository of its own, whose default branch went on after it began; the clone holds its commit. */
+  async function own() {
+    const env = await ownLane();
+    const head = commitFile(env.lane, 'work', 'work');
+    writeFileSync(path.join(env.lane, 'three'), 'changed');
+    writeFileSync(path.join(env.lane, 'new'), 'untracked');
+    git(env.clone, 'fetch', '-q', '--unshallow');
+    git(env.clone, 'update-ref', 'refs/remotes/origin/main', commitFile(env.clone, 'later', 'later'));
+    expect(await adapter().secureLaneWork({ ...env.target, recordedHost: HOST, commit: head })).toEqual({ outcome: 'secured' });
+    const archiveRoot = path.join(env.root, 'archive');
+    const executorForRecordedHost = () => ({ ok: true as const, executor: new LocalExecutor() });
+    const archive = (over: Partial<ArchiveLaneRequest> = {}) =>
+      new LaneArchiveAdapter({ archiveRoot, executorForRecordedHost, workspace: new WorkspaceAdapter({ executorForRecordedHost }) as never }).archiveLane({
+        runId: OWN_RUN, workOrderId: 'wo-1', attemptId: 'attempt-1', parkedReason: null, repositoryRoot: env.clone, worktreeRoot: env.target.worktreeRoot,
+        worktreePath: env.lane, expectedHead: head, briefPath: null, nowIso: '2026-12-30T00:00:00.000Z', recordedHost: HOST,
+        laneRepository: { ...env.target, recordedHost: HOST }, ...over,
+      });
+    return { ...env, head, archive, archiveRoot };
+  }
+
+  it('saves its commits and files, and a fresh clone of the default branch rebuilds the exact tree', async () => {
+    const env = await own();
+    const status = git(env.lane, 'status', '--porcelain');
+    const result = await env.archive();
+    const location = archivedAt(result);
+    const fresh = path.join(env.root, 'fresh');
+    git(env.root, 'clone', '-q', `file://${env.root}/origin`, fresh);
+    git(fresh, 'fetch', '-q', path.join(location, `${OWN_RUN}.${env.head.slice(0, 12)}.bundle`), `refs/heads/fleet/${OWN_RUN}:refs/heads/restored`);
+    expect(git(fresh, 'log', '--format=%s', `${env.base}..restored`)).toBe('work');
+    git(fresh, 'checkout', '-q', '--detach', env.base);
+    git(fresh, 'apply', '--index', path.join(location, 'changes.diff'));
+    expect(git(fresh, 'write-tree')).toBe((result as { treeId: string }).treeId);
+    expect(git(env.lane, 'status', '--porcelain')).toBe(status);
+    expect(await env.archive()).toEqual({ ...(result as object), existing: true });
+  });
+
+  it('counts from the default branch as the clone knows it, not as the lane knew it when it began', async () => {
+    const env = await own();
+    git(env.clone, 'update-ref', 'refs/remotes/origin/main', env.head);
+    const later = commitFile(env.lane, 'more', 'more');
+    expect(await adapter().secureLaneWork({ ...env.target, recordedHost: HOST, commit: later })).toEqual({ outcome: 'secured' });
+    expect(await metaOf(archivedAt(await env.archive({ expectedHead: later })))).toMatchObject({ baseCommit: env.head, headCommit: later });
+  });
+
+  it('refuses it when the request does not say that it is one, or when the lane has a later commit', async () => {
+    const env = await own();
+    expect(await env.archive({ laneRepository: undefined })).toEqual({ outcome: 'refused', reason: 'not-a-lane-worktree' });
+    commitFile(env.lane, 'more', 'more');
+    expect(await env.archive()).toEqual({ outcome: 'refused', reason: 'head-moved' });
+  });
+
+  it('refuses a plain folder, a missing one, and a request that names another lane', async () => {
+    const env = await own();
+    const target = { ...env.target, recordedHost: HOST };
+    for (const other of [{ worktreePath: `${env.lane}-2` }, { branchName: 'fleet/other' }, { clonePath: env.root }, { baseCommit: 'main' }]) {
+      expect(await env.archive({ laneRepository: { ...target, ...other } })).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    }
+    await fs.rm(path.join(env.lane, '.git'), { recursive: true });
+    expect(await env.archive()).toEqual({ outcome: 'refused', reason: 'not-a-lane-worktree' });
+    await fs.rm(env.lane, { recursive: true });
+    expect(await env.archive()).toEqual({ outcome: 'refused', reason: 'not-a-lane-worktree' });
   });
 });
