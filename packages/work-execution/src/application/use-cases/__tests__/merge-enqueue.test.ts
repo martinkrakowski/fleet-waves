@@ -431,11 +431,16 @@ function namedEntry(repository: { readonly owner: string; readonly repo: string 
   };
 }
 
+type EnqueuedRecord = {
+  readonly entryId: string;
+  readonly repository: { readonly owner: string; readonly repo: string };
+};
+
 interface OtherNameHarness {
   readonly key: string;
   readonly run: (kind: 'act' | 'reconcile', facts?: Record<string, unknown>) => Promise<unknown>;
   readonly journal: Record<string, unknown>[];
-  readonly enqueued: string[];
+  readonly enqueued: EnqueuedRecord[];
   readonly dropped: string[];
 }
 
@@ -450,14 +455,19 @@ function otherNameHarness(
   options: OtherNameHarnessOptions = {},
 ): OtherNameHarness {
   const journal: Record<string, unknown>[] = [];
-  const enqueued: string[] = [];
+  const enqueued: EnqueuedRecord[] = [];
   const dropped: string[] = [];
   const listAnswer = options.list ?? (() => entries);
   const keyResult = laneRunMergeEnqueueKey(RUN_ID, 0, HEAD12);
   const key = keyResult.ok ? keyResult.key : '';
   const ctx = {
     deps: {
-      enqueueMerge: { enqueue: async (c: { entryId: string }) => { enqueued.push(c.entryId); return { outcome: 'created' }; } },
+      enqueueMerge: {
+        enqueue: async (c: EnqueuedRecord) => {
+          enqueued.push({ entryId: c.entryId, repository: c.repository });
+          return { outcome: 'created' };
+        },
+      },
       mergeQueue: {
         listMergeEntries: async () => listAnswer(),
         dropMergeEntry: async (c: { entryId: string }) => { dropped.push(c.entryId); return { outcome: 'dropped' }; },
@@ -522,7 +532,7 @@ describe('merge-enqueue beside an entry under the other name of the repository',
   it.each(['dropped', 'superseded'] as const)('the first enqueue enqueues once under its own name once the other-name entry is %s', async (state) => {
     const t = otherNameHarness([namedEntry(EARLIER, { state })]);
     expect(await t.run('act')).toEqual(WAITING);
-    expect(t.enqueued).toEqual(['01JB00000000000000000000ZZ']);
+    expect(t.enqueued).toEqual([{ entryId: '01JB00000000000000000000ZZ', repository: CURRENT }]);
   });
 
   it('the first enqueue enqueues once as today when a live own-name entry sits beside a live other-name one', async () => {
@@ -531,7 +541,7 @@ describe('merge-enqueue beside an entry under the other name of the repository',
       namedEntry(EARLIER, { entryId: 'OTHER0000000000000000000002' }),
     ]);
     expect(await t.run('act')).toEqual(WAITING);
-    expect(t.enqueued).toEqual(['01JB00000000000000000000ZZ']);
+    expect(t.enqueued).toEqual([{ entryId: '01JB00000000000000000000ZZ', repository: CURRENT }]);
   });
 
   it.each(['queued', 'merging', 'parked'] as const)('the reconcile parks visibly while the other-name entry is %s and writes nothing beside it', async (state) => {
@@ -566,7 +576,7 @@ describe('merge-enqueue beside an entry under the other name of the repository',
   it.each(['dropped', 'superseded'] as const)('the reconcile enqueues once under its own name once the other-name entry is %s', async (state) => {
     const t = otherNameHarness([namedEntry(EARLIER, { state })]);
     expect(await t.run('reconcile')).toEqual(WAITING);
-    expect(t.enqueued).toEqual([OTHER_MINTED]);
+    expect(t.enqueued).toEqual([{ entryId: OTHER_MINTED, repository: CURRENT }]);
   });
 });
 
@@ -615,12 +625,12 @@ describe('merge-enqueue reads its queue list as serialized input', () => {
   it.each(MALFORMED_ROWS)('skips the malformed row %s in the first enqueue and in the reconcile', async (_name, malformed) => {
     const act = otherNameHarness([malformed]);
     expect(await act.run('act')).toEqual(WAITING);
-    expect(act.enqueued).toEqual(['01JB00000000000000000000ZZ']);
+    expect(act.enqueued).toEqual([{ entryId: '01JB00000000000000000000ZZ', repository: CURRENT }]);
     expect(act.dropped).toEqual([]);
     expect(act.journal.filter((e) => e.kind === 'result')).toEqual([]);
     const reconcile = otherNameHarness([malformed]);
     expect(await reconcile.run('reconcile')).toEqual(WAITING);
-    expect(reconcile.enqueued).toEqual([OTHER_MINTED]);
+    expect(reconcile.enqueued).toEqual([{ entryId: OTHER_MINTED, repository: CURRENT }]);
     expect(reconcile.dropped).toEqual([]);
     expect(reconcile.journal.filter((e) => e.kind === 'result')).toEqual([]);
   });
@@ -692,7 +702,7 @@ describe('merge-enqueue reads its queue list as serialized input', () => {
     ]) {
       const other = otherNameHarness([namedEntry(otherRepository, merged)], { repository: reserved });
       expect(await other.run('reconcile'), `${otherRepository.owner}/${otherRepository.repo}`).toEqual(WAITING);
-      expect(other.enqueued).toEqual([OTHER_MINTED]);
+      expect(other.enqueued).toEqual([{ entryId: OTHER_MINTED, repository: reserved }]);
     }
   });
 
