@@ -404,8 +404,9 @@ export interface AdvanceLaneRunDependencies {
   /** CB41: the CI-fix round budget (`policy.conductor.ciFixRounds`); absent → 1, 0 turns the round off. */
   readonly ciFixRounds?: number;
   /**
-   * The failed jobs of a watched head's required workflow are rerun once through `CiFailureDetailsPort` while the
-   * CI fact reads pending; off by default and nothing sets it yet.
+   * `policy.conductor.ciRerunFailedOnce`: when `true`, the failed jobs of a watched head's required workflow are
+   * rerun once through `CiFailureDetailsPort` (`ciRerunFactOf` in `watching-ci`) while the CI fact reads pending.
+   * Wired by `buildLiveConductorDriver`; absent or `false` leaves reruns off.
    */
   readonly ciRerunFailedOnce?: boolean;
   /** `policy.conductor.maxSeatParks`: after this many seat-unavailable parks a run escalates (owner question, no automatic resume); absent → 3. */
