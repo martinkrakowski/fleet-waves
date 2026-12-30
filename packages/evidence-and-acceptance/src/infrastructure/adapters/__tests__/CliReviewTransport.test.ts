@@ -1391,6 +1391,7 @@ describe('CliReviewTransport', () => {
         readonly stderr: string;
         readonly code: 'quota-exhausted' | 'transport';
       }> = [
+        { stderr: head + filler, code: 'quota-exhausted' },
         { stderr: head + filler + '\n' + tail, code: 'quota-exhausted' },
         { stderr: filler + '\n' + tail, code: 'quota-exhausted' },
         {
