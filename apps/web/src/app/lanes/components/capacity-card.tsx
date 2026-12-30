@@ -7,11 +7,13 @@ import styles from "../lanes.module.css";
 export function CapacityCard({
   heldAttempts,
   pendingAttempts,
-  capacity
+  capacity,
+  offline = false
 }: {
   heldAttempts: AttemptSummary[];
   pendingAttempts: AttemptSummary[];
   capacity: { host: string; port: number; slots: number } | null;
+  offline?: boolean;
 }) {
   const queuedAll = pendingAttempts.length;
   const slotWord = heldAttempts.length === 1 ? "" : "s";
@@ -75,7 +77,30 @@ export function CapacityCard({
                   ) : null}
                 </span>
               );
-              return href !== null ? (
+              if (href === null) {
+                return (
+                  <span
+                    key={a.id}
+                    className={styles.qitem}
+                    title="no attempt id recorded"
+                  >
+                    {chip}
+                  </span>
+                );
+              }
+              if (offline) {
+                return (
+                  <span
+                    key={a.id}
+                    className={styles.qitem}
+                    aria-disabled="true"
+                    title="links are disabled while offline"
+                  >
+                    {chip}
+                  </span>
+                );
+              }
+              return (
                 <Link
                   key={a.id}
                   href={href}
@@ -84,14 +109,6 @@ export function CapacityCard({
                 >
                   {chip}
                 </Link>
-              ) : (
-                <span
-                  key={a.id}
-                  className={styles.qitem}
-                  title="no attempt id recorded"
-                >
-                  {chip}
-                </span>
               );
             })}
           </div>

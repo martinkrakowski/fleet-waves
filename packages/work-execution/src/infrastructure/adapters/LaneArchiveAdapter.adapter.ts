@@ -51,6 +51,9 @@ import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
 import type { ExecutorForRecordedHostResult } from './ExecutorForHost.helper.js';
 import { CLONE_GIT_CONFIG_PINS, CLONE_LOCAL_GIT_ENV_VARS, RECORDED_OBJECTS_GIT_ENV_VARS } from './GitClonePinning.helper.js';
 import { judgeLaneArchiveRoot } from './LaneArchiveRoot.helper.js';
+import { targetIsValid } from './LaneRepositoryAdapter.adapter.js';
+import { LaneRepositoryStop } from './LaneRepositoryGit.helper.js';
+import { readLaneFolder } from './LaneRepositoryRemove.helper.js';
 import { resolvePhysicalPath } from './ResolvePhysicalPath.helper.js';
 import { RECOVERY_GIT_CONFIG, isAbsoluteNormalisedPath } from './WorkspaceAdapter.adapter.js';
 
@@ -166,7 +169,8 @@ export class LaneArchiveAdapter implements LaneArchivePort {
       !SAFE_ID.test(request.attemptId) ||
       !OBJECT_ID.test(request.expectedHead) ||
       (typeof request.restore?.patchPath === 'string' && !isAbsoluteNormalisedPath(request.restore.patchPath)) ||
-      !Number.isFinite(Date.parse(request.nowIso))
+      !Number.isFinite(Date.parse(request.nowIso)) ||
+      (request.laneRepository !== undefined && !namesTheSameFolder(request, request.laneRepository))
     ) {
       throw refused('invalid-request');
     }
@@ -178,14 +182,29 @@ export class LaneArchiveAdapter implements LaneArchivePort {
   }
 }
 
+function namesTheSameFolder(request: ArchiveLaneRequest, target: NonNullable<ArchiveLaneRequest['laneRepository']>): boolean {
+  return (
+    targetIsValid(target) &&
+    target.clonePath === request.repositoryRoot &&
+    target.worktreeRoot === request.worktreeRoot &&
+    target.worktreePath === request.worktreePath &&
+    target.branchName === `fleet/${request.runId}`
+  );
+}
+
 /** One archive attempt. */
 class LaneArchiveRun {
   private readonly runDir: string;
   private readonly staging: string;
   /** Scratch space of this attempt, on the archive's filesystem: indexes, objects, the proof repository. */
   private readonly work: string;
-  /** The clone's git directory, set once the worktree was proven to belong to it. */
+  /** The git directory whose objects the worktree uses, set once the worktree was proven to belong to the clone. */
   private gitDir = '';
+  /**
+   * Where the default branch is read. A repository of its own knows it only as it was when the lane began, so there the
+   * clone answers, which holds the lane's commits too.
+   */
+  private readonly history: string;
   private readonly maxBytes: number;
 
   constructor(
@@ -197,6 +216,7 @@ class LaneArchiveRun {
     this.staging = `${this.runDir}/.staging-${randomBytes(8).toString('hex')}`;
     this.work = `${this.staging}/work`;
     this.maxBytes = options.maxArchiveBytes ?? DEFAULT_MAX_ARCHIVE_BYTES;
+    this.history = request.laneRepository === undefined ? request.worktreePath : request.repositoryRoot;
   }
 
   async archive(): Promise<ArchiveLaneResult> {
@@ -244,7 +264,11 @@ class LaneArchiveRun {
 
   /** The folder is the linked worktree of this clone that git lists at exactly this path, at the expected HEAD. */
   private async checkWorktree(): Promise<void> {
-    const { repositoryRoot, worktreePath, expectedHead } = this.request;
+    const { repositoryRoot, worktreePath, expectedHead, laneRepository } = this.request;
+    if (laneRepository !== undefined) {
+      await this.checkLaneRepository(laneRepository);
+      return;
+    }
     const own = await this.git(worktreePath, ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir', '--git-dir']);
     const clone = await this.git(repositoryRoot, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
     const [top, common, gitDir] = own.stdout.split('\n');
@@ -257,12 +281,29 @@ class LaneArchiveRun {
     }
   }
 
+  /** The folder is the repository the request names, with its branch at the expected HEAD. */
+  private async checkLaneRepository(target: NonNullable<ArchiveLaneRequest['laneRepository']>): Promise<void> {
+    let folder: Awaited<ReturnType<typeof readLaneFolder>>;
+    try {
+      folder = await readLaneFolder(this.executor, target);
+    } catch (error) {
+      throw error instanceof LaneRepositoryStop && error.answer.outcome === 'refused' ? refused('not-a-lane-worktree') : unknown('lane-repository');
+    }
+    if (folder === null) {
+      throw refused('not-a-lane-worktree');
+    }
+    if (folder.head !== this.request.expectedHead) {
+      throw refused('head-moved');
+    }
+    this.gitDir = `${target.worktreePath}/.git`;
+  }
+
   private async head(): Promise<string> {
     return this.objectId(await this.git(this.request.worktreePath, ['rev-parse', '--verify', 'HEAD^{commit}']), 'head');
   }
 
   private async mergeBase(): Promise<string> {
-    const run = await this.git(this.request.worktreePath, ['merge-base', this.request.expectedHead, DEFAULT_REF]);
+    const run = await this.git(this.history, ['merge-base', this.request.expectedHead, DEFAULT_REF]);
     if (run.exitCode === 1 || run.exitCode === 128) {
       throw refused('no-base');
     }
@@ -379,7 +420,7 @@ class LaneArchiveRun {
       const input = `${blobs.join('\n')}\n`;
       this.bound(sumOf(await this.gitOk(worktreePath, ['cat-file', '--batch-check=%(objectsize)'], 'blob-sizes', env, input)));
     }
-    this.bound(sumOf(await this.gitOk(worktreePath, ['rev-list', '--disk-usage', '--objects', expectedHead, `^${DEFAULT_REF}`], 'commit-sizes')));
+    this.bound(sumOf(await this.gitOk(this.history, ['rev-list', '--disk-usage', '--objects', expectedHead, `^${DEFAULT_REF}`], 'commit-sizes')));
   }
 
   /** The worktree still holds what was archived: the same tree and HEAD, and the same brief, which git may ignore. */
@@ -529,9 +570,9 @@ class LaneArchiveRun {
 
   /** The whole proof of the archive in `dir`; ends with `otherwise` when it does not hold. */
   private async verify(dir: string, treeId: string, record: StateRecord, otherwise: LaneArchiveRefusal): Promise<StoredMeta> {
-    const { runId, expectedHead, worktreePath } = this.request;
+    const { runId, expectedHead } = this.request;
     const bundle = `${runId}.${expectedHead.slice(0, 12)}.bundle`;
-    const commits = await this.gitOk(worktreePath, ['rev-list', expectedHead, `^${DEFAULT_REF}`], 'own-commits');
+    const commits = await this.gitOk(this.history, ['rev-list', expectedHead, `^${DEFAULT_REF}`], 'own-commits');
     const listed = await this.ok(['find', dir, '-mindepth', '1', '-maxdepth', '1', '!', '-path', this.work, '-printf', '%y %s %f\\0'], 'list-archive');
     const entries = listed.split('\0').filter((entry) => entry !== '').map((entry) => entry.split(' ', 3));
     const names = entries.map(([, , name]) => name!);
@@ -553,7 +594,7 @@ class LaneArchiveRun {
       JSON.stringify([read.brief, read.leftOut]) !== JSON.stringify([record.brief, record.leftOut]) ||
       Object.keys(read.sha256).length !== saved.length ||
       saved.some((name) => read.sha256[name] !== digests[name] || (record.sha256[name] ?? digests[name]) !== digests[name]) ||
-      (await this.git(worktreePath, ['merge-base', '--is-ancestor', read.baseCommit, DEFAULT_REF])).exitCode !== 0
+      (await this.git(this.history, ['merge-base', '--is-ancestor', read.baseCommit, DEFAULT_REF])).exitCode !== 0
     ) {
       throw refused(otherwise);
     }
@@ -671,9 +712,9 @@ class LaneArchiveRun {
 
   /** True when a saved file or any commit in the bundle holds a secret shape, or when that could not be told. */
   private async secretShaped(dir: string, files: readonly string[]): Promise<boolean> {
-    const { worktreePath, expectedHead } = this.request;
+    const { expectedHead } = this.request;
     const log = `${this.work}/log`;
-    const argv = this.gitArgv(worktreePath, ['log', '-p', '-m', '--no-ext-diff', '--no-textconv', '--no-color', `--output=${log}`, expectedHead, `^${DEFAULT_REF}`], []);
+    const argv = this.gitArgv(this.history, ['log', '-p', '-m', '--no-ext-diff', '--no-textconv', '--no-color', `--output=${log}`, expectedHead, `^${DEFAULT_REF}`], []);
     // The text of a history can be far larger than its objects, and only writing it tells.
     const written = await this.run(['prlimit', `--fsize=${this.maxBytes}`, '--', ...argv]);
     if (written.exitCode !== 0) {

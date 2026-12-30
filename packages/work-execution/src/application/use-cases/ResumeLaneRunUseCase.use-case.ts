@@ -480,7 +480,7 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
     }
     const result = await recreateReleasedWorktree(
       deps,
-      { runId: record.runId, workOrderId: record.workOrderId, attemptIds: record.attemptIds },
+      { runId: record.runId, workOrderId: record.workOrderId, attemptIds: record.attemptIds, resume: { branchName: record.branchName } },
       nowIso,
     );
     return result.kind === 'refused' ? result.reason : null;

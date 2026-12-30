@@ -295,10 +295,16 @@ export interface FetchDoctorGenerateOptions {
 
 const DEFAULT_MAX_REPLY_BYTES = 65_536;
 
+/** The loopback hosts allowed for cleartext HTTP; `https:` is allowed for any host. */
+function isLoopbackHost(hostname: string): boolean {
+  return hostname === '127.0.0.1' || hostname === '[::1]' || hostname.toLowerCase() === 'localhost';
+}
+
 /**
  * The real `generate`: one OpenAI-compatible chat completion through the host key proxy. No
- * Authorization header is sent (the proxy sets it from its own key file). A non-2xx status, an
- * oversized reply or a reply that is not one JSON object is reported, never guessed at.
+ * Authorization header is sent (the proxy sets it from its own key file). The endpoint is
+ * `https:` anywhere or `http:` to loopback only, with no credentials in the URL. A non-2xx
+ * status, an oversized reply or a reply that is not one JSON object is reported, never guessed at.
  */
 export function createFetchDoctorGenerate(options: FetchDoctorGenerateOptions): DoctorGenerate {
   const fetchImpl = options.fetchImpl ?? fetch;
@@ -306,7 +312,11 @@ export function createFetchDoctorGenerate(options: FetchDoctorGenerateOptions): 
   let base: URL | null = null;
   try {
     const parsed = new URL(options.baseURL);
-    if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.username === '' && parsed.password === '') {
+    if (
+      parsed.username === '' &&
+      parsed.password === '' &&
+      (parsed.protocol === 'https:' || (parsed.protocol === 'http:' && isLoopbackHost(parsed.hostname)))
+    ) {
       base = parsed;
     }
   } catch {

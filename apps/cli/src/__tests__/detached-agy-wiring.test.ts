@@ -154,7 +154,7 @@ beforeEach(() => {
   writeFileSync(cli, `#!/bin/sh
 cat > "$7/stdin.copy"
 env > "$7/env.copy"
-while [ ! -e "${base}/go" ] && [ -d "${base}" ]; do /usr/bin/sleep 0.05; done
+while [ ! -e "${base}/go" ] && [ ! -e "$7/stop" ] && [ -d "${base}" ]; do /usr/bin/sleep 0.05; done
 printf '%s' '${RESULT_TEXT}' > "$7/result.tmp" && mv "$7/result.tmp" "$7/result"
 `, { mode: 0o700 });
   seams.current = { cliArgv: [cli], launcherArgv: ['env'] };
@@ -224,6 +224,20 @@ describe('when agy lanes run as jobs', () => {
     expect(recorded).toBeInstanceOf(AgyRunnerAdapter);
     expect(await dispatch.startSession(REQUEST)).toEqual({ outcome: 'started', sessionId: 'foreground' });
     expect(foreground).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the inner runner when the state directory is empty or whitespace', async () => {
+    const foreground = vi.spyOn(AgyRunnerAdapter.prototype, 'startSession')
+      .mockResolvedValue({ outcome: 'started', sessionId: 'foreground' });
+    for (const value of ['', '   ', '\t\n']) {
+      const { dispatch, recorded } = compose({ stateDir: value, env: ON });
+      expect(dispatch).toBeInstanceOf(AgyRunnerAdapter);
+      expect(recorded).toBeInstanceOf(AgyRunnerAdapter);
+      expect(dispatch).not.toBeInstanceOf(DetachedAgyRunner);
+      expect(recorded).not.toBeInstanceOf(DetachedAgyRunner);
+      expect(await dispatch.startSession(REQUEST)).toEqual({ outcome: 'started', sessionId: 'foreground' });
+    }
+    expect(foreground).toHaveBeenCalledTimes(3);
   });
 
   it('leaves a host without a guard as it was', () => {
@@ -328,6 +342,29 @@ describe.skipIf(process.platform !== 'linux')('an agy lane as a job in a real sh
     }
     letJobEnd();
     expect((await endedStatus(off.recorded)).completionReceipt).toMatchObject({ sessionId: JOB_ID });
+  });
+
+  it('stops an open job through the recomposed runner with the switch off', async () => {
+    await compose({ env: ON }).dispatch.startSession(REQUEST);
+    const off = compose();
+    for (const runner of [off.dispatch, off.recorded]) {
+      expect(runner).toBeInstanceOf(DetachedAgyRunner);
+    }
+    const innerStop = vi.spyOn(AgyRunnerAdapter.prototype, 'stopSession');
+    expect(await off.recorded.stopSession({ ...SESSION, gracePeriodSeconds: 10 })).toEqual({
+      outcome: 'terminated',
+      receipt: {
+        attemptId: ATTEMPT,
+        sessionId: JOB_ID,
+        endedAtIso: '2026-12-28T10:00:00.000Z',
+        authoritative: true,
+        exitStatus: null,
+        stoppedByRequest: true,
+      },
+    });
+    expect(existsSync(join(jobsRoot, JOB_ID, 'stop'))).toBe(true);
+    expect(existsSync(join(jobsRoot, JOB_ID, 'result'))).toBe(true);
+    expect(innerStop).not.toHaveBeenCalled();
   });
 
   it('gives the lane the limit of the attempt less the checks after the run, and names its own job', async () => {

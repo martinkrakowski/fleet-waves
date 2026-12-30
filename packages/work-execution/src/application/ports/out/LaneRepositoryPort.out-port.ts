@@ -51,6 +51,20 @@ export interface ReplaceLaneCommitRequest extends LaneRepositoryTarget {
   readonly newBaseCommit: string;
 }
 
+/** What is at a lane's path now. */
+export type LaneFolderNow =
+  | { readonly outcome: 'missing' }
+  | {
+      /** The repository the request names, and no other. */
+      readonly outcome: 'present';
+      /** Full id of the commit the lane is at. */
+      readonly head: string;
+      /** `null` when no branch is checked out. */
+      readonly branch: string | null;
+      /** Nothing is changed, staged or added since `head`, and no other repository lies inside. */
+      readonly clean: boolean;
+    };
+
 export type LaneRepositoryFailure =
   | { readonly outcome: 'refused'; readonly reason: LaneRepositoryRefusal }
   | { readonly outcome: 'unknown'; readonly reason: string };
@@ -94,8 +108,18 @@ export type LaneRepositoryRefusal =
   | 'objects-refused'
   /** The clone did not move the branch, for example because it is checked out there. */
   | 'branch-not-updated'
-  /** The lane folder is still there, so its base commit is still needed. */
-  | 'lane-still-there';
+  /** The lane folder is still there, or one is being made for it, so its base commit is still needed. */
+  | 'lane-still-there'
+  /** Nothing is at the lane's path. */
+  | 'lane-folder-missing'
+  /** The lane's settings could make git run something, name another repository, or hide new files. */
+  | 'lane-config-untrusted'
+  /** The lane is at another commit than the caller named. */
+  | 'lane-head-moved'
+  /** The clone's branch is not at the lane's head. */
+  | 'lane-not-received'
+  /** The folder holds commits under another name, or another repository, that the clone does not have. */
+  | 'lane-holds-other-work';
 
 export interface LaneRepositoryPort {
   /**
@@ -104,10 +128,17 @@ export interface LaneRepositoryPort {
    *
    * With `headCommit` the clone's branch is made at that commit in the same step, or must be exactly there. The caller
    * records that commit as the last received one: the next result has to contain it.
+   *
+   * The lane gets the clone's local ignore list (`info/exclude`) as it is at this moment. Lines that the clone's list
+   * gets later do not reach the lane, and the lane stays a known folder. Once a line of the lane's list is gone from
+   * the clone's list, the folder is answered with `lane-config-untrusted`.
    */
   createLaneRepository(
     request: CreateLaneRepositoryRequest,
   ): Promise<{ readonly outcome: 'created' | 'already-created' } | LaneRepositoryFailure>;
+
+  /** What is at the lane's path. Changes nothing. Anything but the repository the request names is refused. */
+  readLaneFolder(request: LaneRepositoryTarget): Promise<LaneFolderNow | LaneRepositoryFailure>;
 
   /** Receive one commit of the lane into the clone, under the lane's branch. The lane folder is not trusted. */
   receiveLaneCommit(
@@ -134,7 +165,16 @@ export interface LaneRepositoryPort {
     request: ReplaceLaneCommitRequest,
   ): Promise<{ readonly outcome: 'replaced' | 'already-replaced'; readonly archiveRef: string } | LaneRepositoryFailure>;
 
-  /** Remove the ref that keeps the base commit, once the lane folder is gone. */
+  /**
+   * The step before the lane folder is removed: the clone's branch names the lane's head, `commit`, and nothing the
+   * lane committed under another name is missing from the clone. Receives the head when the clone does not have it; a
+   * lane without a commit gets its branch at the base commit. Uncommitted files are not looked at. Can be repeated.
+   */
+  secureLaneWork(request: ReceiveLaneCommitRequest): Promise<{ readonly outcome: 'secured' } | LaneRepositoryFailure>;
+
+  /**
+   * Once the lane folder is gone, remove what stopped calls left beside it, then the ref that keeps the base commit.
+   */
   releaseLaneBase(
     request: LaneRepositoryTarget,
   ): Promise<{ readonly outcome: 'released' | 'already-released' } | LaneRepositoryFailure>;

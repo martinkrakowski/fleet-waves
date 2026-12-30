@@ -1,6 +1,6 @@
 import { types } from 'node:util';
 import { describe, expect, it } from 'vitest';
-import { WORKTREE_INSTALL_TIMEOUT_MS, WorktreeRecreateAdapter } from '@fleet/work-execution';
+import { LaneRepositoryAdapter, WORKTREE_INSTALL_TIMEOUT_MS, WorktreeRecreateAdapter } from '@fleet/work-execution';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -21,6 +21,7 @@ describe('buildWorktreeRecreate', () => {
   it('wires the git workspace, the trusted proxy detector and the given stores', () => {
     const deps = buildWorktreeRecreate({ ...stores, executorForRecordedHost: () => ({ ok: false, reason: 'x' }) as never });
     expect(deps.workspace).toBeInstanceOf(WorktreeRecreateAdapter);
+    expect(deps.laneRepository).toBeInstanceOf(LaneRepositoryAdapter);
     expect(deps.isProxy).toBe(types.isProxy);
     expect(deps.executionJournal).toBe(stores.executionJournal);
     expect(deps.attemptRepo).toBe(stores.attemptRepo);

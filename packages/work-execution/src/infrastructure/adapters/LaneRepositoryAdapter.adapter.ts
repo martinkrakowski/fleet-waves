@@ -13,9 +13,10 @@ import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { isProtectedParkBranchName, isSafeParkBranchName } from '../../domain/park-release.js';
 import type { ExecutorForRecordedHostResult } from './ExecutorForHost.helper.js';
 import { normaliseRepositoryUrl } from './GitClonePinning.helper.js';
-import { createLaneRepository, releaseLaneBase } from './LaneRepositoryCreate.helper.js';
+import { createLaneRepository } from './LaneRepositoryCreate.helper.js';
 import { DEFAULT_LANE_RECEIVE_LIMITS, LaneRepositoryStop, notKnown, refuse, type LaneReceiveLimits } from './LaneRepositoryGit.helper.js';
 import { receiveLaneCommit, replaceLaneCommit } from './LaneRepositoryReceive.helper.js';
+import { readLaneFolderNow, releaseLaneBase, secureLaneWork } from './LaneRepositoryRemove.helper.js';
 import { isCleanAbsolutePath } from './WorktreeRecreateAdapter.adapter.js';
 
 export interface LaneRepositoryAdapterOptions {
@@ -34,7 +35,8 @@ function isCommitId(value: unknown, baseCommit: string): boolean {
   return typeof value === 'string' && COMMIT_ID.test(value) && value.length === baseCommit.length;
 }
 
-function targetIsValid(target: LaneRepositoryTarget): boolean {
+/** Checked before any command runs, so every part of it is safe as an argument. */
+export function targetIsValid(target: LaneRepositoryTarget): boolean {
   const { clonePath, worktreeRoot, worktreePath, branchName, baseCommit, repositoryAddress } = target;
   return (
     [clonePath, worktreeRoot, worktreePath].every(isCleanAbsolutePath) &&
@@ -58,6 +60,10 @@ export class LaneRepositoryAdapter implements LaneRepositoryPort {
       }
       return createLaneRepository(executor, request, this.limits);
     });
+  }
+
+  readLaneFolder(request: LaneRepositoryTarget) {
+    return this.answer(request, (executor) => readLaneFolderNow(executor, request));
   }
 
   receiveLaneCommit(request: ReceiveLaneCommitRequest) {
@@ -86,6 +92,15 @@ export class LaneRepositoryAdapter implements LaneRepositoryPort {
         throw refuse('no-new-commit');
       }
       return replaceLaneCommit(executor, request, this.limits);
+    });
+  }
+
+  secureLaneWork(request: ReceiveLaneCommitRequest) {
+    return this.answer(request, (executor) => {
+      if (!isCommitId(request.commit, request.baseCommit)) {
+        throw refuse('invalid-request');
+      }
+      return secureLaneWork(executor, request, this.limits);
     });
   }
 
