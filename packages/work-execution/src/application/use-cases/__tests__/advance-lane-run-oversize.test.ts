@@ -50,7 +50,12 @@ import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneR
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
 import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
-import { REVIEW_PROMPT_FRAMING_RESERVE_BYTES, type ReviewEmbedLimits } from '@fleet/evidence-and-acceptance';
+import {
+  MAX_OCM_EMBEDDED_DIFF_BYTES,
+  MAX_OCM_PROMPT_BYTES,
+  REVIEW_PROMPT_FRAMING_RESERVE_BYTES,
+  type ReviewEmbedLimits,
+} from '@fleet/evidence-and-acceptance';
 import type {
   AttemptDiffFactsPort,
   ReadAttemptDiffFactsRequest,
@@ -565,7 +570,7 @@ async function conduct(harness: Harness, state: LaneRunStateValue, nowIso: strin
   expect(appended.outcome).toBe('appended');
 }
 
-const OCM = { diffBytes: 119_000, promptBytes: 125_000 };
+const OCM = { diffBytes: MAX_OCM_EMBEDDED_DIFF_BYTES, promptBytes: MAX_OCM_PROMPT_BYTES };
 const CLI = { diffBytes: null, promptBytes: 120_000 };
 const API = { diffBytes: 524_288, promptBytes: null };
 
@@ -664,7 +669,7 @@ describe('early oversize park after collect', () => {
     expect(final).toMatchObject({
       outcome: 'completed',
       reasonCode: 'diff-too-large',
-      detail: 'p200000-g0-b8-l119000-reviewer',
+      detail: `p200000-g0-b8-l${MAX_OCM_EMBEDDED_DIFF_BYTES}-reviewer`,
     });
     const saved = await harness.runRepo.get(RUN_ID);
     expect(saved?.parked?.reason).toBe('diff-too-large');
@@ -678,7 +683,7 @@ describe('early oversize park after collect', () => {
     const tier2 = await collectWith({ facts: factsFake(200_000).port, limits });
     expect(tier2.result).toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
     expect((await collectResultOf(tier2.harness))?.detail).toBe(
-      'p200000-g0-b0-l119000-high-risk-reviewer',
+      `p200000-g0-b0-l${MAX_OCM_EMBEDDED_DIFF_BYTES}-high-risk-reviewer`,
     );
     // The best seat across all roles would pass; per role it must not. A Tier 1 run does not use the high-risk role.
     const tier1 = await collectWith({ facts: factsFake(200_000).port, limits, tier: 1 });
@@ -700,14 +705,16 @@ describe('early oversize park after collect', () => {
 
   it('counts the brief and the framing against the prompt cap and the whole CLI prompt against its cap', async () => {
     const ocm = limitsOf({ role: 'reviewer', seats: [OCM] });
-    // 118,000 bytes pass the 119,000 diff cap alone; a small brief still fits the prompt cap ...
-    const small = await collectWith({ facts: factsFake(118_000).port, limits: ocm, briefBytes: 8 });
+    const ocmPatch = MAX_OCM_EMBEDDED_DIFF_BYTES - 500;
+    const ocmBigBrief = MAX_OCM_PROMPT_BYTES - ocmPatch - REVIEW_PROMPT_FRAMING_RESERVE_BYTES + 1;
+    // Bytes just under the diff cap pass it alone; a small brief still fits the prompt cap ...
+    const small = await collectWith({ facts: factsFake(ocmPatch).port, limits: ocm, briefBytes: 8 });
     expect(small.result).toMatchObject(COLLECTED);
-    // ... a 6,000-byte brief and the framing reserve tip it over 125,000.
-    const big = await collectWith({ facts: factsFake(118_000).port, limits: ocm, briefBytes: 6_000 });
+    // ... a brief that leaves one byte less room than the diff, with the framing reserve, tips it over.
+    const big = await collectWith({ facts: factsFake(ocmPatch).port, limits: ocm, briefBytes: ocmBigBrief });
     expect(big.result).toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
     expect((await collectResultOf(big.harness))?.detail).toBe(
-      `p118000-g0-b6000-l${125_000 - 6_000 - REVIEW_PROMPT_FRAMING_RESERVE_BYTES}-reviewer`,
+      `p${ocmPatch}-g0-b${ocmBigBrief}-l${ocmPatch - 1}-reviewer`,
     );
     // A CLI seat has no diff cap of its own: the whole prompt must fit 120,000.
     const cli = limitsOf({ role: 'reviewer', seats: [CLI] });
@@ -723,7 +730,7 @@ describe('early oversize park after collect', () => {
   it('parks when the brief alone exceeds the prompt cap, whatever the diff size', async () => {
     // A negative room is never clamped to zero: an empty diff (0 bytes) and a one-byte diff both park.
     const cases: [string, ReviewEmbedLimits, number][] = [
-      ['opencode prompt cap', limitsOf({ role: 'reviewer', seats: [OCM] }), 125_000],
+      ['opencode prompt cap', limitsOf({ role: 'reviewer', seats: [OCM] }), MAX_OCM_PROMPT_BYTES],
       ['CLI whole-prompt cap', limitsOf({ role: 'reviewer', seats: [CLI] }), 120_000],
     ];
     for (const [label, limits, briefBytes] of cases) {
@@ -752,7 +759,7 @@ describe('early oversize park after collect', () => {
     // 50,000 bytes of real change would fit, but the generated share is reported, not subtracted.
     expect(result).toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
     expect((await collectResultOf(harness))?.detail).toBe(
-      'p200000-g150000-b8-l119000-reviewer',
+      `p200000-g150000-b8-l${MAX_OCM_EMBEDDED_DIFF_BYTES}-reviewer`,
     );
   });
 
@@ -886,7 +893,7 @@ describe('early oversize park after collect', () => {
     // Below the line and file limits, the one read also serves the reviewer check.
     const embed = factsCountFake(100, ['src/a.ts'], 200_000);
     const byReviewer = await collectWith({ facts: embed.port, limits: limitsOf({ role: 'reviewer', seats: [OCM] }) });
-    expect((await collectResultOf(byReviewer.harness))?.detail).toBe('p200000-g0-b8-l119000-reviewer');
+    expect((await collectResultOf(byReviewer.harness))?.detail).toBe(`p200000-g0-b8-l${MAX_OCM_EMBEDDED_DIFF_BYTES}-reviewer`);
     expect(embed.reads).toHaveLength(1);
   });
 
