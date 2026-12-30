@@ -66,8 +66,11 @@ export const HOSTILE_INPUT_HEADING = '## Hostile input';
 export const MAX_REVIEW_BOUNDED_BYTES_LENGTH = 500;
 /** Characters that do not show in a text; a bounded bytes line that holds one is not carried. */
 export const INVISIBLE_CHARACTER = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/u;
-/** Characters of the goal on one line; a longer goal is not carried. */
-export const MAX_REVIEW_GOAL_LENGTH = 2000;
+/**
+ * Characters of the goal on one line; a longer goal is not carried. A goal that states its fix points and decisions in
+ * full runs to about 10,000 characters. A prompt that does not fit with it is sent without the extract.
+ */
+export const MAX_REVIEW_GOAL_LENGTH = 12_000;
 export const MAX_RESERVED_PARTS = 10;
 export const MAX_RESERVED_OWNED_PATHS = 20;
 export const MAX_ACCEPTED_GAPS = 12;

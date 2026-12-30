@@ -84,12 +84,164 @@ describe('planWatchLogAppend', () => {
     }
   });
 
-  it('refuses a chunk with a line over the line limit', () => {
+  it('replaces an over-long line with one sign and writes no fragment of it', () => {
     const long = 'x'.repeat(WATCH_BUFFER_LIMITS.maxLineChars + 1);
-    for (const chunk of [`${long}\n`, `kept\n${long}\n`, `${long}\r\nkept\n`]) {
-      expect(planWatchLogAppend(input({ chunk }), DETECTOR)).toEqual(INVALID_INPUT);
-      expect(planWatchLogAppend(input({ chunk, written: CAP }), DETECTOR)).toEqual(INVALID_INPUT);
+    const result = planWatchLogAppend(input({ chunk: `${long}\nkept\n` }), DETECTOR);
+
+    expect(result).toEqual(
+      appended('[watch line dropped: too long]\nkept\n'),
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.appendText).not.toContain(long.slice(0, 64));
+    expect(result.appendText).not.toContain(long.slice(-64));
+  });
+
+  it('keeps plain lines readable in a log with several over-long lines and no key', () => {
+    const long = 'y'.repeat(WATCH_BUFFER_LIMITS.maxLineChars + 1);
+    const chunk = `first\n${long}\nbetween\n${long}\namong\n${long}\nafter\n`;
+    const result = planWatchLogAppend(input({ chunk }), DETECTOR);
+
+    expect(result).toEqual(
+      appended(
+        'first\n[watch line dropped: too long]\nbetween\n'
+          + '[watch line dropped: too long]\namong\n'
+          + '[watch line dropped: too long]\nafter\n',
+      ),
+    );
+  });
+
+  it('opens the key context from a header inside an over-long line, also after the line limit', () => {
+    for (const long of [
+      `${KEY_HEADER}${'x'.repeat(WATCH_BUFFER_LIMITS.maxLineChars)}`,
+      `${'x'.repeat(WATCH_BUFFER_LIMITS.maxLineChars)}${KEY_HEADER}`,
+    ]) {
+      const result = planWatchLogAppend(
+        input({ chunk: `${long}\n${KEY_BODY}\n` }),
+        DETECTOR,
+      );
+
+      expect(result).toEqual(
+        appended('[watch line dropped: too long]\n[REDACTED:private-key-body]\n', true),
+      );
+      expect(result.ok).toBe(true);
+      if (!result.ok) continue;
+      expect(result.appendText).not.toContain(KEY_BODY);
+      expect(result.appendText).not.toContain(KEY_HEADER);
     }
+  });
+
+  it('finds a key header at every offset around a window border', () => {
+    const limit = WATCH_BUFFER_LIMITS.maxLineChars;
+    for (let offset = -100; offset <= 100; offset += 1) {
+      const long = `${'x'.repeat(limit + offset)}${KEY_HEADER}${'x'.repeat(200)}`;
+      const result = planWatchLogAppend(
+        input({ chunk: `${long}\n${KEY_BODY}\n` }),
+        DETECTOR,
+      );
+
+      expect(result).toEqual(
+        appended('[watch line dropped: too long]\n[REDACTED:private-key-body]\n', true),
+      );
+    }
+  });
+
+  it('keeps the key context open in the next call after a dropped line that opened it', () => {
+    const long = `${'x'.repeat(WATCH_BUFFER_LIMITS.maxLineChars)}${KEY_HEADER}`;
+    const first = planWatchLogAppend(input({ chunk: `${long}\n` }), DETECTOR);
+
+    expect(first).toEqual(appended('[watch line dropped: too long]\n', true));
+
+    const second = planWatchLogAppend(
+      input({ chunk: `${KEY_BODY}\nplain\n`, inPem: true }),
+      DETECTOR,
+    );
+
+    expect(second).toEqual(
+      appended('[REDACTED:private-key-body]\n[REDACTED:private-key-body]\n', true),
+    );
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+    expect(second.appendText).not.toContain(KEY_BODY);
+    expect(second.appendText).not.toContain('plain');
+  });
+
+  it('leaves the key context closed after an over-long line that holds a complete key block', () => {
+    const long = `${'x'.repeat(WATCH_BUFFER_LIMITS.maxLineChars)}${KEY_HEADER}${KEY_FOOTER}`;
+    const result = planWatchLogAppend(
+      input({ chunk: `${long}\nplain\n`, inPem: true }),
+      DETECTOR,
+    );
+
+    expect(result).toEqual(appended('[watch line dropped: too long]\nplain\n'));
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.appendText).not.toContain(KEY_HEADER);
+    expect(result.appendText).not.toContain(KEY_FOOTER);
+  });
+
+  it('keeps an open key context open across an over-long line without a marker and closes it on a footer inside one', () => {
+    const withoutMarker = 'z'.repeat(WATCH_BUFFER_LIMITS.maxLineChars + 50);
+    const keptOpen = planWatchLogAppend(
+      input({ chunk: `${withoutMarker}\n${KEY_BODY}\n`, inPem: true }),
+      DETECTOR,
+    );
+
+    expect(keptOpen).toEqual(
+      appended('[watch line dropped: too long]\n[REDACTED:private-key-body]\n', true),
+    );
+
+    const withFooter = `${'z'.repeat(WATCH_BUFFER_LIMITS.maxLineChars)}${KEY_FOOTER}`;
+    const closed = planWatchLogAppend(
+      input({ chunk: `${withFooter}\nplain\n`, inPem: true }),
+      DETECTOR,
+    );
+
+    expect(closed).toEqual(appended('[watch line dropped: too long]\nplain\n'));
+  });
+
+  it('treats the key context as open when a window of the long line is refused', () => {
+    vi.mocked(redactInPemContext).mockImplementationOnce(() => ({ ok: false }));
+    const long = 'w'.repeat(WATCH_BUFFER_LIMITS.maxLineChars + 10);
+    const result = planWatchLogAppend(input({ chunk: `${long}\nplain\n` }), DETECTOR);
+
+    expect(result).toEqual(
+      appended('[watch line dropped: too long]\n[REDACTED:private-key-body]\n', true),
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.appendText).not.toContain('plain');
+  });
+
+  it('counts the bytes of the sign against the cap', () => {
+    const long = 'x'.repeat(WATCH_BUFFER_LIMITS.maxLineChars + 1);
+    const signLine = '[watch line dropped: too long]\n';
+    const capBytes = bytes(`${signLine}${CUT_LINE}`);
+    const result = planWatchLogAppend(
+      input({ chunk: `${long}\n${'y'.repeat(40)}\n`, capBytes }),
+      DETECTOR,
+    );
+
+    expect(result).toEqual({
+      ok: true,
+      appendText: `${signLine}${CUT_LINE}`,
+      inPem: false,
+      written: capBytes,
+      cut: true,
+      dropped: 0,
+    });
+  });
+
+  it('still refuses an over-long line without a line feed', () => {
+    const long = 'x'.repeat(WATCH_BUFFER_LIMITS.maxLineChars + 1);
+
+    expect(planWatchLogAppend(input({ chunk: long }), DETECTOR)).toEqual(INVALID_INPUT);
+    expect(planWatchLogAppend(input({ chunk: `kept\n${long}` }), DETECTOR)).toEqual(
+      INVALID_INPUT,
+    );
+    expect(planWatchLogAppend(input({ chunk: long, written: CAP }), DETECTOR)).toEqual(
+      INVALID_INPUT,
+    );
   });
 
   it('accepts a line of exactly the line limit', () => {

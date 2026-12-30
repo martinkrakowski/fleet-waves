@@ -54,6 +54,8 @@ import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunSta
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunIntent, appendRunResult, performPark } from './step-context.js';
 import { conductorTimeLimitSeconds, manifestTimeLimitSeconds, readVerifiedFrozenManifest } from './frozen-manifest.js';
+import { screenRepoRelativePath } from '../../../domain/held-work-order.js';
+import { isOwnedPath } from '../../../domain/park-class.js';
 import { conductedRunnerOf } from './conducted-host.js';
 import { inexpressibleFixSeatIdsOf } from './run-assignment.js';
 import { reviewFactsOf } from './review-fix.js';
@@ -336,6 +338,76 @@ export async function attemptFactOf(
   };
 }
 
+/** The longest lane diff the re-gate decision reads; a longer list counts as unreadable. */
+const MAX_LANE_DIFF_PATHS = 10_000;
+
+/**
+ * The changed paths when the answer is a whole list, else null. Paths are compared exactly, so each must be in its plain
+ * repository-relative form. An empty list is refused too: a lane with a commit always has a changed file.
+ */
+function wholePathListOf(answer: unknown): readonly string[] | null {
+  if (!Array.isArray(answer) || answer.length === 0 || answer.length > MAX_LANE_DIFF_PATHS) {
+    return null;
+  }
+  const paths: readonly unknown[] = Array.from(answer);
+  return paths.every((path): path is string => typeof path === 'string' && screenRepoRelativePath(path) === path) ? paths : null;
+}
+
+/**
+ * The lane's whole diff between the run's first attempt's base and the latest attempt's head, read through the
+ * latest attempt's recorded host. Undefined when `readChangedPaths` is not wired; null when anything of it is
+ * missing, malformed or cannot be read.
+ */
+async function laneDiffForReGate(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  latest: AttemptRecord,
+  attemptRecords: readonly (AttemptRecord | null)[],
+): Promise<readonly string[] | null | undefined> {
+  const port = ctx.deps.artifactPort;
+  if (port.readChangedPaths === undefined) {
+    return undefined;
+  }
+  const read = port.readChangedPaths.bind(port);
+  const firstId = record.attemptIds[0];
+  const first = attemptRecords[0] ?? null;
+  const head = latest.artifacts?.headCommit ?? null;
+  const host = conductedRunnerOf(latest);
+  if (
+    firstId === undefined || first === null || first.id !== firstId ||
+    head === null || host === null || head12Of(first.baseCommit) === null
+  ) {
+    return null;
+  }
+  try {
+    return wholePathListOf(await read(latest.worktreePath, first.baseCommit, head, host));
+  } catch {
+    return null;
+  }
+}
+
+/** Whether an unchanged fix round owes its one more slow-gate run and no reported failing file lies in the lane diff. */
+async function unownedSlowRerunAllowed(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  entries: readonly LaneRunJournalEntryRecord[],
+  latest: AttemptRecord,
+  attemptRecords: readonly (AttemptRecord | null)[],
+): Promise<boolean> {
+  const rerun = await unownedSlowRerunOf(ctx, record, entries, latest);
+  if (rerun === null) {
+    return false;
+  }
+  const diff = await laneDiffForReGate(ctx, record, latest, attemptRecords);
+  if (diff === null) {
+    return false;
+  }
+  if (diff === undefined) {
+    return true;
+  }
+  return !rerun.some((report) => isOwnedPath(report.file, diff));
+}
+
 /**
  * The facts the decider reads (K4-4b). Journal-derived and attempt-record
  * fields come from the pure readers; the lane's end is read from the runner
@@ -516,7 +588,8 @@ export async function gatherFacts(ctx: AdvanceStepContext,
   // A round handed only unowned slow-gate failures is re-gated too: the slow gate then runs once more.
   const reGateDriven = fixRoundGateDriven || (
     state === 'collecting' && attempt?.collection?.headUnchanged === true &&
-    (await unownedSlowRerunOf(ctx, record, entries, latest)) !== null
+    latest !== null &&
+    await unownedSlowRerunAllowed(ctx, record, entries, latest, attemptRecords)
   );
   // The worktree read is made exactly once, only for a collecting fix round the
   // gate drove at an unchanged head that has not already been re-gated this
