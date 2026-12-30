@@ -6,6 +6,7 @@
  */
 
 import { containsSecretShape } from '@fleet/shared';
+import { FIRST_TEST_PART_JOB } from '../../domain/gate-phases.js';
 import type { LaneRunGatingView } from '../ports/in/InspectLaneRunsPort.in-port.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
@@ -50,6 +51,13 @@ export function gateProgressEntryFor(input: {
     // The supervisor of a gate sequence (`c900`) is no command; the command it is at is listed beside it.
     if (role.attempt === SEQUENCE_ATTEMPT) {
       continue;
+    }
+    // A part of a split `yarn test` is shown as that command.
+    if (role.index >= FIRST_TEST_PART_JOB) {
+      role.index = input.commandNames.findIndex((name) => name.endsWith(': yarn test'));
+      if (role.index === -1) {
+        return null;
+      }
     }
     if (lowest === null || role.index < lowest.index || (role.index === lowest.index && role.attempt > lowest.attempt)) {
       lowest = role;

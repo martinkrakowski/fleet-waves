@@ -55,6 +55,8 @@ import { sshHostOf } from './HostdExecutor.adapter.js';
 import { GateSlotBudget, readGateSlotCapacity } from './GateSlotBudget.helper.js';
 import { readFailingFiles } from './GateFailingFile.helper.js';
 import type { FailingFiles } from './GateFailingFile.helper.js';
+import { gateEntries, mergedTestResult, restoresBuildOutput } from './GateTestGroups.helper.js';
+import type { GateEntry } from './GateTestGroups.helper.js';
 import { acquireRelayGateLock } from './RelayGateLock.helper.js';
 import {
   DECLARED_VALUE_MAX_BYTES as BATCH_DECLARED_VALUE_MAX_BYTES,
@@ -92,7 +94,7 @@ import type {
 } from '@fleet/evidence-and-acceptance';
 import { MAX_GATE_ARGV_ENTRIES, MAX_GATE_ARG_CHARACTERS, MAX_GATE_COMMANDS, gateCommandPredicateName, isShellTestRunnerArgv } from '../../domain/value-objects/AcceptanceSpec.vo.js';
 import type { GateCommand } from '../../domain/value-objects/AcceptanceSpec.vo.js';
-import { endsBeforeReadOnlySuites, gateCommandsKeepOrder } from '../../domain/gate-phases.js';
+import { gateCommandsKeepOrder } from '../../domain/gate-phases.js';
 import {
   invokesPackageScript,
   isBaseScopedGateCommand,
@@ -241,15 +243,18 @@ const LARGE_HOST_MIN_GATE_SLOTS = 4;
 const GATE_TEST_TIMEOUT_MS = 30_000;
 /** Concurrent turbo tasks of a conducted gate's test command (turbo's default is 10). */
 const GATE_TURBO_CONCURRENCY = 2;
+function isLargeHost(gateSlot: GateSlotConfiguration | undefined): boolean {
+  return gateSlot !== undefined && readGateSlotCapacity(gateSlot.slots) >= LARGE_HOST_MIN_GATE_SLOTS;
+}
+
 /** The environment CI declares for `turbo test` (gate.yml `OCM_IT_REQUIRE`). */
 function ciTestEnvPrefix(gateSlot: GateSlotConfiguration | undefined): readonly string[] {
-  const isLargeHost = gateSlot !== undefined && readGateSlotCapacity(gateSlot.slots) >= LARGE_HOST_MIN_GATE_SLOTS;
   return [
     '/usr/bin/env',
     'OCM_IT_REQUIRE=1',
     // Bound the test fan-out of a conducted gate: vitest workers per run
     // (read by the root vitest config) and turbo's concurrent tasks.
-    'FLEET_V2_TEST_WORKERS=' + String(isLargeHost ? LARGE_HOST_GATE_TEST_WORKERS : GATE_TEST_WORKERS),
+    'FLEET_V2_TEST_WORKERS=' + String(isLargeHost(gateSlot) ? LARGE_HOST_GATE_TEST_WORKERS : GATE_TEST_WORKERS),
     'FLEET_V2_TEST_TIMEOUT_MS=' + String(GATE_TEST_TIMEOUT_MS),
     'TURBO_CONCURRENCY=' + String(GATE_TURBO_CONCURRENCY),
   ];
@@ -2263,8 +2268,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       let staticPhaseStarted = false;
       let testStarted = false;
       let staticUnstarted = false;
-      for (const [index, command] of request.spec.commands.entries()) {
-        const isStatic = isStaticGateCommand(command) || endsBeforeReadOnlySuites(command, request.spec.commands);
+      for (const { index, isStatic } of this.entriesFor(request, gateSlot, early)) {
         if (early.known.has(early.keyHash + '-c' + String(index))) {
           anyStarted = true;
           staticPhaseStarted ||= isStatic;
@@ -2741,6 +2745,18 @@ export class GatePredicateAdapter implements GatePredicatePort {
     };
   }
 
+  /** The jobs of a gate's commands: on a large host, this platform's full test command as groups side by side. */
+  private entriesFor(
+    request: EvaluateGatePredicatesRequest,
+    gateSlot: GateSlotConfiguration | undefined,
+    detached: DetachedGateContext | undefined,
+  ): readonly GateEntry[] {
+    const maySplit = detached !== undefined && request.platformRepository === true && isLargeHost(gateSlot);
+    return gateEntries(request.spec.commands, isStaticGateCommand, maySplit, (index) =>
+      detached?.known.has(detached.keyHash + '-c' + String(index)) === true,
+    );
+  }
+
   /** The commands' results in declared order: sequential with one slot (first non-pass skips the rest); otherwise concurrent, static commands first. */
   private async runCommands(
     executor: CommandExecutorPort,
@@ -2777,8 +2793,9 @@ export class GatePredicateAdapter implements GatePredicatePort {
         ciRunState,
       );
       // The combined 15-minute `yarn build` + `test:e2e` budget needs what the
-      // build actually spent in this gate run.
-      if (invokesPackageScript(command.argv, 'build')) {
+      // build actually spent in this gate run. Putting stored output back is no build: its time, mostly the
+      // wait for a slot, must not shorten the e2e suite.
+      if (invokesPackageScript(command.argv, 'build') && !restoresBuildOutput(command)) {
         ciRunState.buildDurationMs = result.durationMs;
       }
       return result;
@@ -2790,31 +2807,37 @@ export class GatePredicateAdapter implements GatePredicatePort {
       // Static commands start at once, then the rest once every static one passed; the budget decides how
       // many really run. Each predicateForCommand call settles on its own and never throws, so one
       // command's failure or timeout cannot cancel or relabel another's result within its phase.
-      const results: GatePredicateResult[] = new Array<GatePredicateResult>(commands.length);
-      const entries = commands.map((command, index) => ({ command, index, isStatic: isStaticGateCommand(command) || endsBeforeReadOnlySuites(command, commands) }));
-      const runAll = async (selected: typeof entries): Promise<void> => {
+      const entries = this.entriesFor(request, gateSlot, ciRunState.detached);
+      const results = new Map<number, GatePredicateResult>();
+      // One result per declared command: the parts of a split command become one.
+      const declaredResults = (): GatePredicateResult[] =>
+        commands.map((command, declared) => {
+          const own = entries.filter((entry) => entry.declared === declared).map(({ index }) => results.get(index)!);
+          return own.length === 1 ? own[0]! : mergedTestResult(commandName(command, declared), own);
+        });
+      const runAll = async (selected: readonly GateEntry[]): Promise<void> => {
         await Promise.all(
           selected.map(async ({ command, index }) => {
-            results[index] = await runOne(command, index);
+            results.set(index, await runOne(command, index));
           }),
         );
       };
       const staticEntries = entries.filter((entry) => entry.isStatic);
       const testEntries = entries.filter((entry) => !entry.isStatic);
       await runAll(staticEntries);
-      if (staticEntries.every(({ index }) => results[index]!.verdict === 'pass')) {
+      if (staticEntries.every(({ index }) => results.get(index)!.verdict === 'pass')) {
         await runAll(testEntries);
-        return results;
+        return declaredResults();
       }
       // A job journalled by an earlier call is already started: it is still read (never started anew), so a
       // gate with a running job stays pending.
       const detached = ciRunState.detached;
       const started = testEntries.filter(({ index }) => detached?.known.has(detached.keyHash + '-c' + String(index)));
       for (const { command, index } of testEntries) {
-        results[index] = skipped(commandName(command, index), 'command', 'earlier-command');
+        results.set(index, skipped(commandName(command, index), 'command', 'earlier-command'));
       }
       await runAll(started);
-      return results;
+      return declaredResults();
     }
     if (
       gateReason === null &&
@@ -3049,7 +3072,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // Unit GATE1: a command with CI-declared environment or the e2e
     // prerequisite and budget checks always runs; a reused receipt would
     // return before `runCommand` applies them.
-    const mustRun = ciEnvPrefix(command, undefined).length > 0 || isBaseScopedGateCommand(command.argv);
+    const mustRun = restoresBuildOutput(command) || ciEnvPrefix(command, undefined).length > 0 || isBaseScopedGateCommand(command.argv);
     return this.receiptReuse === undefined || mustRun ? null : this.receiptKeyFor(command, name, contextOnce);
   }
 
