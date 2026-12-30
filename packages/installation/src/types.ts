@@ -580,9 +580,10 @@ export interface ConductorPolicy {
    */
   readonly reviewQueueCap?: boolean;
   /**
-   * Whether the conductor may rerun the failed CI jobs of a run once; default false.
-   * Nothing reads it yet. Remove the key before rolling back to a build that does not know it: that
-   * build refuses the whole installation as invalid because of the unknown key.
+   * Whether the live conductor may rerun the failed CI jobs of a run once; default false.
+   * Wired into `AdvanceLaneRunUseCase` and read in `watching-ci` (turning it on changes the conductor
+   * revision). Remove the key before rolling back to a build that does not know it: that build refuses
+   * the whole installation as invalid because of the unknown key.
    */
   readonly ciRerunFailedOnce?: boolean;
   /**
@@ -786,7 +787,7 @@ export interface ResolvedConductorPolicy {
   readonly detachedReviews: boolean;
   /** Whether new starts are capped while too many reviews are unfinished (default false); not read yet. */
   readonly reviewQueueCap: boolean;
-  /** Whether the failed CI jobs of a run may be rerun once (default false); not read yet. */
+  /** Whether the live conductor may rerun the failed CI jobs of a run once (default false). */
   readonly ciRerunFailedOnce: boolean;
   /** Whether an ended run may be started again from its kept work (default false); not read yet. */
   readonly salvageResume: boolean;
