@@ -9,6 +9,8 @@
  */
 
 import {
+  containsSecretShape,
+  isValidHostName,
   listOwnStringKeys,
   readOwnStringDataProperties,
   readPlainRecord,
@@ -112,6 +114,8 @@ export interface OrchestratorSnapshotRun {
   readonly pendingIntent?: OrchestratorSnapshotPendingIntent | 'none' | null;
   /** `'none'` is a known absence; `null` or a missing field is unknown. */
   readonly stopMode?: 'graceful' | 'force' | 'none' | null;
+  /** The full worktree host a `fixing` run waits on for a free lane slot; null otherwise. */
+  readonly waitingHost?: string | null;
   /**
    * The stuck decision, stored when the snapshot is built so that a snapshot
    * that was serialised and read again still carries it. Read back, it is data.
@@ -338,6 +342,7 @@ const OPTIONAL_FACT_FIELDS: readonly string[] = [
   'pathsFree',
   'recordedAtIso',
   'summary',
+  'waitingHost',
 ];
 
 type SnapshotRecord = Readonly<Record<string, unknown>>;
@@ -447,6 +452,37 @@ function redactedIdentifier(value: string, pattern: RegExp): string | null {
     return null;
   }
   return redacted.text;
+}
+
+/**
+ * The accepted waiting-host value: a valid installation host-map key with no
+ * secret shape, whose redacted identifier also stays valid, traversal-free
+ * and secret-free. Anything else reads as absent.
+ */
+function validWaitingHost(value: string): string | null {
+  if (!isValidHostName(value) || containsSecretShape(value)) {
+    return null;
+  }
+  const redacted = redactedIdentifier(value, GENERIC_ID_PATTERN);
+  if (redacted === null || redacted.includes('..') || containsSecretShape(redacted)) {
+    return null;
+  }
+  return redacted;
+}
+
+/** Reads the optional waiting host of one run. A refused value is unknown. */
+function optionalWaitingHost(record: SnapshotRecord): OptionalFact<string | null> {
+  if (!Object.hasOwn(record, 'waitingHost') || record.waitingHost === null) {
+    return { value: null, dropped: 0 };
+  }
+  const value = record.waitingHost;
+  if (typeof value !== 'string') {
+    return { value: null, dropped: 1 };
+  }
+  const validated = validWaitingHost(value);
+  return validated === null
+    ? { value: null, dropped: 1 }
+    : { value: validated, dropped: 0 };
 }
 
 /** A nullable identifier field. An absent value reads as null. */
@@ -960,6 +996,7 @@ function projectRun(item: SnapshotRecord): ItemResult<OrchestratorSnapshotRun> {
   const stageLimitMinutes = optionalBoundedNumber(item, 'stageLimitMinutes');
   const pendingIntent = optionalPendingIntent(item);
   const stopMode = optionalStopMode(item);
+  const waitingHost = optionalWaitingHost(item);
   const dropped = Number(workOrder.dropped)
     + Number(parkReason.dropped)
     + tier.dropped
@@ -968,7 +1005,8 @@ function projectRun(item: SnapshotRecord): ItemResult<OrchestratorSnapshotRun> {
     + minutesSinceActivity.dropped
     + stageLimitMinutes.dropped
     + pendingIntent.dropped
-    + stopMode.dropped;
+    + stopMode.dropped
+    + waitingHost.dropped;
   const value = Object.freeze({
     runId: identity.value.runId,
     workOrderId: workOrder.value,
@@ -984,6 +1022,7 @@ function projectRun(item: SnapshotRecord): ItemResult<OrchestratorSnapshotRun> {
     stageLimitMinutes: stageLimitMinutes.value,
     pendingIntent: pendingIntent.value,
     stopMode: stopMode.value,
+    waitingHost: identity.value.state === 'fixing' ? waitingHost.value : null,
   });
   const withStuck = Object.freeze({ ...value, stuck: stuckOfRecord(value) });
   BUILT_RUNS.add(withStuck);
@@ -1746,6 +1785,12 @@ function stuckOfRecord(record: SnapshotRecord): OrchestratorRunStuck {
   if (!isStoppableState(state)) {
     return 'waiting';
   }
+  if (state === 'fixing') {
+    const waitingHost = readRunFact(record, 'waitingHost');
+    if (typeof waitingHost === 'string' && validWaitingHost(waitingHost) !== null) {
+      return 'waiting';
+    }
+  }
   const minutesInState = readRunFact(record, 'minutesInState');
   const stageLimitMinutes = readRunFact(record, 'stageLimitMinutes');
   const minutesSinceActivity = readRunFact(record, 'minutesSinceActivity');
@@ -1858,9 +1903,14 @@ function renderRunFlag(run: OrchestratorSnapshotRun): string {
 
 /** Renders one run row. In hash mode the running ages become the bands the rules decide on. */
 function renderRun(run: OrchestratorSnapshotRun, forHash: boolean): string {
+  const waitingHost = readRunFact(run as unknown as SnapshotRecord, 'waitingHost');
+  const hostPart =
+    run.state === 'fixing' && typeof waitingHost === 'string' && validWaitingHost(waitingHost) !== null
+      ? ` waiting-for-host=${waitingHost}`
+      : '';
   const inState = forHash ? hashBand(run) : optionalUnknownNumber(run.minutesInState);
   const activity = forHash ? activityBand(run.minutesSinceActivity) : optionalUnknownNumber(run.minutesSinceActivity);
-  return `run id=${run.runId} work-order=${nullableText(run.workOrderId)} state=${run.state} tier=${optionalUnknownNumber(run.tier)} minutes-in-state=${inState} stage-limit-minutes=${optionalUnknownNumber(run.stageLimitMinutes)} minutes-since-activity=${activity} round=${run.round} attempt=${optionalUnknownNumber(run.attemptCount)} pending-intent=${renderPendingIntent(run.pendingIntent)} stop-mode=${optionalUnknownText(run.stopMode)} park-reason=${nullableText(run.parkReason)} owner-hold=${String(run.ownerHold)} pr=${nullableNumber(run.prNumber)} flag=${renderRunFlag(run)}`;
+  return `run id=${run.runId} work-order=${nullableText(run.workOrderId)} state=${run.state}${hostPart} tier=${optionalUnknownNumber(run.tier)} minutes-in-state=${inState} stage-limit-minutes=${optionalUnknownNumber(run.stageLimitMinutes)} minutes-since-activity=${activity} round=${run.round} attempt=${optionalUnknownNumber(run.attemptCount)} pending-intent=${renderPendingIntent(run.pendingIntent)} stop-mode=${optionalUnknownText(run.stopMode)} park-reason=${nullableText(run.parkReason)} owner-hold=${String(run.ownerHold)} pr=${nullableNumber(run.prNumber)} flag=${renderRunFlag(run)}`;
 }
 
 /** Renders the review evidence of one unit. */
