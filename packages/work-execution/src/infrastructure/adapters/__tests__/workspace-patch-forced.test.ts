@@ -22,8 +22,11 @@ async function temp(prefix: string): Promise<string> {
   dirs.add(d);
   return d;
 }
+/** Without git's own background upkeep, whose short-lived files would show up in the object lists the tests compare. */
+const SETTINGS = ['user.name=T', 'user.email=t@t.invalid', 'commit.gpgsign=false', 'maintenance.auto=false', 'gc.auto=0'].flatMap((entry) => ['-c', entry]);
+
 async function git(cwd: string, args: readonly string[]): Promise<string> {
-  const { stdout } = await execFileAsync('git', ['-c', 'user.name=T', '-c', 'user.email=t@t.invalid', '-c', 'commit.gpgsign=false', ...args], {
+  const { stdout } = await execFileAsync('git', [...SETTINGS, ...args], {
     cwd,
     env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' },
   });
