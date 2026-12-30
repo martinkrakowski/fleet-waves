@@ -601,6 +601,8 @@ describe('start result outbox under pressure', () => {
     });
     const wrapped = recordingLauncher({ launch: async () => STARTED }, outbox, onDropped);
     await expect(wrapped.launch(request())).resolves.toEqual(STARTED);
+    // The answer does not wait for a slow disk; the notification comes when the entry is stored.
+    await wrapped.settled();
     expect(onDropped.mock.calls).toEqual([[]]);
     expect(await outbox.list()).toHaveLength(256);
   });
