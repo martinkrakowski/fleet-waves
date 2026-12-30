@@ -89,6 +89,8 @@ describe("LanesClient fixture fallback wiring", () => {
 
 describe("LanesClient last known wiring", () => {
   const client = read("lanes-client.tsx");
+  const row = read("components", "lane-row.tsx");
+  const capacity = read("components", "capacity-card.tsx");
   const css = read("lanes.module.css");
 
   it("takes every lanes value from the shown data", () => {
@@ -124,12 +126,24 @@ describe("LanesClient last known wiring", () => {
     expect(client).toMatch(
       /<RouteChip variant="gap">\s*offline[\s\S]*?\} else if \(shown\.source === "api"\)/,
     );
-    expect(client).toContain("inert={stale}");
     expect(client).toContain("Links are disabled while offline.");
     expect(client).toContain(
       'className={stale ? `${styles.lanes} ${styles.stale}` : styles.lanes}',
     );
     expect(client).toContain("className={stale ? styles.stale : undefined}");
     expect(css).toContain(".stale {");
+  });
+
+  it("keeps offline rows and capacity in the accessibility tree while disabling links", () => {
+    expect(client).not.toContain("inert");
+    expect(client).toMatch(/<LaneRow[\s\S]*?offline=\{stale\}[\s\S]*?\/>/);
+    expect(client).toMatch(/<CapacityCard[\s\S]*?offline=\{stale\}[\s\S]*?\/>/);
+    for (const component of [row, capacity]) {
+      expect(component).toContain('aria-disabled="true"');
+      expect(component).toContain('title="links are disabled while offline"');
+      expect(component).toContain('title="no attempt id recorded"');
+    }
+    expect(row).toContain("offline = false");
+    expect(capacity).toContain("offline = false");
   });
 });

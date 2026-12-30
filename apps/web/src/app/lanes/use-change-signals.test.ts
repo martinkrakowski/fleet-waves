@@ -22,6 +22,7 @@ vi.mock("next/navigation", () => ({
 import {
   CHANGE_SIGNAL_DEBOUNCE_MS,
   CHANGE_SIGNAL_PATH,
+  CHANGE_SIGNAL_STABLE_MS,
   TODO_SIGNAL_KINDS,
   matchesSignalKind,
   parseSignalData,
@@ -263,6 +264,7 @@ describe("change-signal source wiring", () => {
   it("keeps the declared relay path and debounce", () => {
     expect(CHANGE_SIGNAL_PATH).toBe("/live/changes");
     expect(CHANGE_SIGNAL_DEBOUNCE_MS).toBe(250);
+    expect(CHANGE_SIGNAL_STABLE_MS).toBe(10_000);
   });
 });
 
@@ -316,12 +318,18 @@ describe("change-signal stored session", () => {
   function stream(
     status = 200,
     end = false,
-  ): { readonly response: Response; readonly push: (chunk: string) => void } {
+  ): {
+    readonly response: Response;
+    readonly push: (chunk: string) => void;
+    readonly close: () => void;
+  } {
     const encoder = new TextEncoder();
     let push: (chunk: string) => void = () => {};
+    let close: () => void = () => {};
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
         push = (chunk) => controller.enqueue(encoder.encode(chunk));
+        close = () => controller.close();
         if (end) {
           controller.close();
         }
@@ -336,6 +344,7 @@ describe("change-signal stored session", () => {
             : {},
       }),
       push: (chunk) => push(chunk),
+      close: () => close(),
     };
   }
 
@@ -454,5 +463,174 @@ describe("change-signal stored session", () => {
       headers: { [WEB_SESSION_HEADER]: "web-2" },
     });
     expect(FakeEventSource.instances).toHaveLength(0);
+  });
+
+  it("backs off when a live stream opens and drops before becoming stable", async () => {
+    store("web-1");
+    const fetchImpl = vi.fn<typeof fetch>(async () => stream(200, true).response);
+    vi.stubGlobal("fetch", fetchImpl);
+    useChangeSignals();
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(1);
+
+    vi.advanceTimersByTime(1_000);
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(1);
+
+    vi.advanceTimersByTime(1_999);
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    vi.advanceTimersByTime(1);
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+
+    vi.advanceTimersByTime(3_999);
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    vi.advanceTimersByTime(1);
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(4);
+  });
+
+  it("resets backoff after a matching change signal or after the stability window", async () => {
+    store("web-1");
+    const opened: ReturnType<typeof stream>[] = [];
+    const fetchImpl = vi.fn<typeof fetch>(async () => {
+      const next = stream();
+      opened.push(next);
+      return next.response;
+    });
+    vi.stubGlobal("fetch", fetchImpl);
+    useChangeSignals();
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    opened[0]!.close();
+    await settle();
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(1_000);
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+
+    vi.advanceTimersByTime(CHANGE_SIGNAL_STABLE_MS - 1);
+    opened[1]!.close();
+    await settle();
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(1_999);
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    vi.advanceTimersByTime(1);
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+
+    vi.advanceTimersByTime(CHANGE_SIGNAL_STABLE_MS);
+    await settle();
+    opened[2]!.close();
+    await settle();
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(999);
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    vi.advanceTimersByTime(1);
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(4);
+
+    opened[3]!.push('event: change\ndata: {"seq":1,"kind":"attempt","id":null}\n\n');
+    await settle();
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(CHANGE_SIGNAL_DEBOUNCE_MS);
+    expect(effectHarness.refresh).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+    opened[3]!.close();
+    await settle();
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(999);
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(4);
+    vi.advanceTimersByTime(1);
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(5);
+  });
+
+  it("keeps backing off when every open sends a resync and drops, and still refreshes each time", async () => {
+    store("web-1");
+    const opened: ReturnType<typeof stream>[] = [];
+    const fetchImpl = vi.fn<typeof fetch>(async () => {
+      const next = stream();
+      opened.push(next);
+      return next.response;
+    });
+    vi.stubGlobal("fetch", fetchImpl);
+    useChangeSignals();
+    await settle();
+    for (const [index, wait] of [1_000, 2_000, 4_000].entries()) {
+      opened[index]!.push('event: change\ndata: {"seq":1,"kind":"resync","id":null}\n\n');
+      await settle();
+      opened[index]!.close();
+      await settle();
+      vi.advanceTimersByTime(wait - 1);
+      await settle();
+      expect(effectHarness.refresh).toHaveBeenCalledTimes(index + 1);
+      expect(fetchImpl).toHaveBeenCalledTimes(index + 1);
+      vi.advanceTimersByTime(1);
+      await settle();
+      expect(fetchImpl).toHaveBeenCalledTimes(index + 2);
+    }
+  });
+
+  it("does not reset backoff on non-matching or malformed events and clears the stability timer on hide or unmount", async () => {
+    store("web-1");
+    const opened: ReturnType<typeof stream>[] = [];
+    const fetchImpl = vi.fn<typeof fetch>(async () => {
+      const next = stream();
+      opened.push(next);
+      return next.response;
+    });
+    vi.stubGlobal("fetch", fetchImpl);
+    useChangeSignals({ kinds: ["attempt"] });
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    opened[0]!.close();
+    await settle();
+    vi.advanceTimersByTime(1_000);
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+
+    opened[1]!.push("event: change\ndata: not-json\n\n");
+    opened[1]!.push('event: change\ndata: {"seq":1,"kind":"work-order","id":null}\n\n');
+    await settle();
+    expect(effectHarness.refresh).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(1);
+    opened[1]!.close();
+    await settle();
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(1_999);
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    vi.advanceTimersByTime(1);
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(effectHarness.refresh).not.toHaveBeenCalled();
+
+    expect(vi.getTimerCount()).toBe(1);
+    documentStub.visibilityState = "hidden";
+    emitVisibilityChange();
+    expect(vi.getTimerCount()).toBe(0);
+
+    documentStub.visibilityState = "visible";
+    emitVisibilityChange();
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(4);
+    expect(vi.getTimerCount()).toBe(1);
+
+    effectHarness.cleanup?.();
+    effectHarness.cleanup = null;
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(120_000);
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(4);
   });
 });

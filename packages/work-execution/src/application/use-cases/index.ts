@@ -75,6 +75,7 @@ export * from "./ManageDaemonSchedulerUseCase.use-case.js";
 export * from "./ManageReleaseUseCase.use-case.js";
 export * from "./MarkLandingReviewStaleUseCase.use-case.js";
 export * from "./merge-pass/index.js";
+export * from "./own-lane-cleanup.js";
 export * from "./PlanRelaunchUseCase.use-case.js";
 export * from "./PlanWorkUnitsUseCase.use-case.js";
 export * from "./PreflightRunnerPairsUseCase.use-case.js";
