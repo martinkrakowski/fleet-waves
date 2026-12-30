@@ -68,6 +68,9 @@ const HOST_NAME = /^[A-Za-z0-9._-]{1,64}$/;
 /** The only ssh binaries a job may use. */
 const SSH_BINARIES: readonly string[] = ['/usr/bin/ssh', '/bin/ssh'];
 
+/** The only timeout binaries a job may use. */
+const TIMEOUT_BINARIES: readonly string[] = ['/usr/bin/timeout', '/bin/timeout'];
+
 /** Ceiling on any one-line script answer. */
 const SCRIPT_MAX_BYTES = 4096;
 
@@ -236,7 +239,8 @@ echo PRESENT
 printf '%s' "$data"`;
 
 /**
- * Pid read: `NOW <sec>`, `START <sec>` (0 when the meta cannot be read), `PID alive|dead|none`; or `UNKNOWN`.
+ * Pid read: `NOW <sec>`, `START <sec>` (the meta start time, or the directory modification time when meta is absent;
+ * 0 when the start cannot be read), `PID alive|dead|none`; or `UNKNOWN`.
  * `none` is a job that is not up yet: it has no pid file, or its process shows no arguments, as between the
  * pid the wrapper records and the program it becomes. The start grace bounds both.
  */
@@ -245,8 +249,12 @@ now=$(date +%s)
 echo "NOW $now"
 if [ -L "$dir" ] || [ ! -d "$dir" ]; then echo 'START 0'; echo 'PID none'; exit 0; fi
 start=
-read -r start rest < "$dir/meta" 2>/dev/null
-case $start in ''|0*|*[!0-9]*|?????????????) start=0;; esac
+if [ ! -e "$dir/meta" ] && [ ! -L "$dir/meta" ]; then
+  start=$(stat -c %Y -- "$dir" 2>/dev/null)
+elif [ -f "$dir/meta" ] && [ ! -L "$dir/meta" ]; then
+  read -r start rest < "$dir/meta" 2>/dev/null
+fi
+case $start in ''|0*|*[!0-9]*|?????????????*) start=0;; esac
 echo "START $start"
 if [ ! -f "$dir/pid" ] || [ -L "$dir/pid" ]; then echo 'PID none'; exit 0; fi
 pid=$(head -c 12 -- "$dir/pid" 2>/dev/null)
@@ -532,7 +540,7 @@ function launchArgv(
 function timeoutBinOf(line: string): string | null {
   if (!line.startsWith('MADE ')) return null;
   const timeout = line.slice('MADE '.length);
-  return !timeout.includes(' ') && safeAbsolutePath(timeout) ? timeout : null;
+  return TIMEOUT_BINARIES.includes(timeout) ? timeout : null;
 }
 
 /** The answer to a start that cannot go on: `exists` when the job is there all the same, so it is never read as refused. */
