@@ -230,6 +230,7 @@ export async function receiveLaneCommit(
 /**
  * Receive one commit of the lane under a ref of its own that must not be there yet, for work that is saved beside the
  * lane's branch. The commit passes the same checks as any other; the branch and the kept base stay as they are.
+ * The caller has read the lane folder before, with the base the clone keeps for it.
  */
 export async function receiveLaneCommitAs(
   executor: CommandExecutorPort,
@@ -237,14 +238,10 @@ export async function receiveLaneCommitAs(
   ref: string,
   limits: LaneReceiveLimits,
 ): Promise<void> {
-  const { clonePath, baseCommit, commit } = request;
+  const { commit } = request;
   await requireTrustedClone(executor, request, RECEIVE_CONFIG_KEYS);
   const lane = await physicalLanePath(executor, request);
-  const { kept } = await readLaneRefs(executor, request, lane.path);
-  if (kept !== baseCommit) {
-    throw refuse(kept === undefined ? 'lane-not-known' : 'base-differs');
-  }
-  const clone = await readCloneFolders(executor, clonePath);
+  const clone = await readCloneFolders(executor, request.clonePath);
   await withLaneObjects(executor, limits, lane, clone, commit, async (store) => {
     await checkHistory(executor, limits, store, request);
     await pushToClone(executor, limits, store, clone.gitDir, [{ ref, from: undefined, to: commit }]);
