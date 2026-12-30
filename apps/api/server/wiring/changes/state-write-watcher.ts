@@ -4,7 +4,7 @@
 // last-local-write stamps and are never reported as foreign. A changed stamp
 // that is not yet a known local write is held as a suspect and confirmed foreign
 // one tick later, so an adapter's rename-to-emit gap never triggers a resync.
-import { existsSync, promises as fs, statSync } from "node:fs";
+import { promises as fs, statSync } from "node:fs";
 import type { ChangeFeed, FileStamp } from "./change-feed";
 
 export interface StateWriteWatcherOptions {
@@ -48,7 +48,6 @@ export class StateWriteWatcher {
   private started = false;
   private startGeneration = 0;
   private baselinePromise: Promise<void> | null = null;
-  private pendingBaseline: Promise<void> | null = null;
 
   constructor(options: StateWriteWatcherOptions) {
     this.feed = options.feed;
@@ -64,9 +63,6 @@ export class StateWriteWatcher {
   async tick(): Promise<void> {
     if (this.baselinePromise !== null) {
       await this.baselinePromise;
-    }
-    if (this.pendingBaseline !== null) {
-      await this.pendingBaseline;
     }
     const stamps = await Promise.all(
       this.files.map(async (file) => this.stat(file)),
@@ -119,19 +115,14 @@ export class StateWriteWatcher {
       this.scheduleInterval();
       return;
     }
-    const baselineEntries: Promise<void>[] = [];
-    const observedStats: Promise<void>[] = [];
-    for (const file of missing) {
-      const observed = (async () => {
+    const baseline = Promise.all(
+      missing.map(async (file) => {
         const stamp = await this.stat(file);
         if (this.startGeneration === generation && !this.lastObserved.has(file)) {
           this.lastObserved.set(file, stamp);
         }
-      })();
-      observedStats.push(observed);
-      baselineEntries.push(existsSync(file) ? observed : Promise.resolve());
-    }
-    const baseline = Promise.all(baselineEntries)
+      }),
+    )
       .then(() => {
         if (this.started && this.startGeneration === generation) {
           this.scheduleInterval();
@@ -143,20 +134,12 @@ export class StateWriteWatcher {
         }
       });
     this.baselinePromise = baseline;
-    const pending = Promise.all(observedStats).then(() => undefined);
-    this.pendingBaseline = pending;
-    void pending.finally(() => {
-      if (this.pendingBaseline === pending) {
-        this.pendingBaseline = null;
-      }
-    });
   }
 
   stop(): void {
     this.started = false;
     this.startGeneration += 1;
     this.baselinePromise = null;
-    this.pendingBaseline = null;
     if (this.timer !== null) {
       clearInterval(this.timer);
       this.timer = null;

@@ -401,6 +401,45 @@ describe('StateWriteWatcher', () => {
     }
   });
 
+  it('waits for a deferred custom-stat baseline of a missing file before scheduling or ticking', async () => {
+    vi.useFakeTimers();
+    try {
+      const target = path.resolve(path.join(dir, 'missing.json'));
+      let resolveBaseline: ((value: FileStamp | null) => void) | undefined;
+      let calls = 0;
+      const stat = vi.fn((file: string): Promise<FileStamp | null> => {
+        calls += 1;
+        if (calls === 1) {
+          expect(file).toBe(target);
+          return new Promise<FileStamp | null>((resolve) => {
+            resolveBaseline = resolve;
+          });
+        }
+        return Promise.resolve({ mtimeMs: 2, size: 3, ino: 4 });
+      });
+      const feed = new ChangeFeed({ streamId: 'stream' });
+      const watcher = new StateWriteWatcher({
+        feed,
+        files: [target],
+        intervalMs: 100,
+        stat,
+      });
+      watcher.start();
+      expect(stat).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(200);
+      expect(stat).toHaveBeenCalledTimes(1);
+      const manualTick = watcher.tick();
+      await flushMicrotasks();
+      expect(stat).toHaveBeenCalledTimes(1);
+      resolveBaseline?.(null);
+      await manualTick;
+      expect(stat).toHaveBeenCalledTimes(2);
+      watcher.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('start() counts non-ENOENT baseline failures from a custom stat and still baselines other files', async () => {
     const good = path.resolve(path.join(dir, 'good.json'));
     const failing = path.resolve(path.join(dir, 'failing.json'));
