@@ -19,6 +19,7 @@ const files = (bullet: string) => `## Files\n\n- ${bullet}\n`;
 
 const ready = { verdict: 'ready', reason: 'checked', warnings: [] };
 const invalid = { verdict: 'unknown', reason: 'invalid-input', warnings: [] };
+const filesNotOwned = { verdict: 'format', reason: 'files-not-owned', warnings: [] };
 const unreadable = { verdict: 'unknown', reason: 'tree-unreadable', warnings: [] };
 const absent = { verdict: 'stale-facts', reason: 'path-absent', warnings: [] };
 const pastEnd = { verdict: 'stale-facts', reason: 'line-past-end', warnings: [] };
@@ -60,11 +61,86 @@ describe('checkBriefTree paths', () => {
   });
 
   it('takes owned paths from the OWNED line of the notes in place of the Files section', () => {
-    const dispatch = files('`other/b.ts`');
+    const dispatch = files('`src/a.ts`');
     expect(briefTreePaths(dispatch, 'OWNED: ./src/a.ts, , `lib/c.ts`, src/*.ts')).toEqual({
       ok: true,
       paths: ['src/a.ts', 'lib/c.ts', 'src', 'lib'],
     });
+  });
+
+  it('refuses a brief when a path under Files is missing from the notes OWNED list', () => {
+    const dispatch = files('`other/b.ts`');
+    const notes = 'OWNED: src/a.ts';
+    expect(briefTreePaths(dispatch, notes)).toEqual({ ok: false, ...filesNotOwned });
+    expect(check(dispatch, [entry('src/a.ts'), entry('other/b.ts')], notes)).toEqual(filesNotOwned);
+  });
+
+  it('refuses a new path under Files and an empty OWNED line when notes declare OWNED', () => {
+    const added = files('`other/b.ts` (new)');
+    expect(briefTreePaths(added, 'OWNED: src/a.ts')).toEqual({ ok: false, ...filesNotOwned });
+    expect(check(added, [entry('src/a.ts'), entry('src', 'tree', '')], 'OWNED: src/a.ts')).toEqual(filesNotOwned);
+    const empty = files('`other/b.ts`');
+    expect(briefTreePaths(empty, 'OWNED:')).toEqual({ ok: false, ...filesNotOwned });
+    expect(check(empty, [entry('other/b.ts'), entry('other', 'tree', '')], 'OWNED:')).toEqual(filesNotOwned);
+  });
+
+  it('refuses a path under Files when notes OWNED lists only a parent directory', () => {
+    const dispatch = files('`src/a.ts`');
+    const notes = 'OWNED: src';
+    expect(briefTreePaths(dispatch, notes)).toEqual({ ok: false, ...filesNotOwned });
+    expect(check(dispatch, [entry('src/a.ts'), entry('src', 'tree', '')], notes)).toEqual(filesNotOwned);
+  });
+
+  it('accepts when every path under Files is covered by the normalized notes OWNED list', () => {
+    const notes = 'OWNED: src/a.ts, lib/c.ts';
+    expect(briefTreePaths(files('`./src/a.ts`'), 'OWNED: src/a.ts/')).toEqual({
+      ok: true,
+      paths: ['src/a.ts', 'src'],
+    });
+    expect(briefTreePaths(files('`src/a.ts`'), notes)).toEqual({
+      ok: true,
+      paths: ['src/a.ts', 'lib/c.ts', 'src', 'lib'],
+    });
+    expect(check(files('`./src/a.ts`'), [entry('src/a.ts'), entry('src', 'tree', '')], 'OWNED: src/a.ts/')).toEqual(
+      ready,
+    );
+    expect(briefTreePaths('', notes)).toEqual({ ok: true, paths: ['src/a.ts', 'lib/c.ts', 'src', 'lib'] });
+  });
+
+  it('checks every Files heading alias against OWNED and ignores fenced sections', () => {
+    for (const heading of ['Files', 'files:', 'Touch only', 'Owned', 'Owned paths']) {
+      const dispatch = `## ${heading}\n\n- \`other/b.ts\`\n`;
+      const notes = 'OWNED: src/a.ts';
+      expect(briefTreePaths(dispatch, notes)).toEqual({ ok: false, ...filesNotOwned });
+      expect(check(dispatch, [entry('src/a.ts'), entry('other/b.ts')], notes)).toEqual(filesNotOwned);
+    }
+    const fenced = '## Files\n\n```\n- `other/b.ts`\n```\n';
+    expect(briefTreePaths(fenced, 'OWNED: src/a.ts')).toEqual({ ok: true, paths: ['src/a.ts', 'src'] });
+    expect(check(fenced, [entry('src/a.ts'), entry('src', 'tree', '')], 'OWNED: src/a.ts')).toEqual(ready);
+    const fencedNotes = '```\nOWNED: src/a.ts\n```';
+    expect(briefTreePaths(files('`other/b.ts`'), fencedNotes)).toEqual({ ok: true, paths: ['other/b.ts', 'other'] });
+    expect(check(files('`other/b.ts`'), [entry('other/b.ts'), entry('other', 'tree', '')], fencedNotes)).toEqual(
+      ready,
+    );
+  });
+
+  it('keeps invalid-input before files-not-owned and files-not-owned before tree-unreadable', () => {
+    const dispatch = files('`other/b.ts`');
+    const notes = 'OWNED: src/a.ts';
+    for (const bad of [null, undefined, 1, {}, 'x'.repeat(65_537)]) {
+      expect(briefTreePaths(bad, notes)).toEqual({ ok: false, ...invalid });
+      expect(briefTreePaths(dispatch, bad)).toEqual({ ok: false, ...invalid });
+      expect(checkBriefTree({ dispatch, notes, entries: [], extra: bad }, types.isProxy)).toEqual(invalid);
+    }
+    const tooMany = `${readFirst(Array.from({ length: 65 }, (_, i) => `\`f${i}.ts\``).join(' '))}${dispatch}`;
+    expect(briefTreePaths(tooMany, notes)).toEqual({ ok: false, ...invalid });
+    expect(check(tooMany, [], notes)).toEqual(invalid);
+
+    expect(check(dispatch, [], notes)).toEqual(filesNotOwned);
+    expect(check(dispatch, [entry('src/a.ts', 'unreadable', '')], notes)).toEqual(filesNotOwned);
+    expect(
+      check(dispatch, [entry('src/a.ts', 'absent', ''), entry('other/b.ts', 'absent', '')], notes),
+    ).toEqual(filesNotOwned);
   });
 
   it('ignores tokens that cannot name a repository path, in every place a path is read', () => {
