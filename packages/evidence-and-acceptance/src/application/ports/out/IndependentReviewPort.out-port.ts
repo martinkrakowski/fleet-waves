@@ -48,6 +48,8 @@ export const REVIEW_UNAVAILABLE_CODES = [
   'seat-busy', 'review-base-mismatch',
   // The diff or the brief under review could not be read (or was empty): no reviewer was asked.
   'review-input-unreadable',
+  // The CLI reviewer exited non-zero because its provider quota or rate limit was exhausted.
+  'quota-exhausted',
 ] as const;
 export type ReviewUnavailableCode = (typeof REVIEW_UNAVAILABLE_CODES)[number];
 
