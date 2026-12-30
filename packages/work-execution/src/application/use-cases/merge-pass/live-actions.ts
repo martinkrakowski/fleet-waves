@@ -11,6 +11,7 @@
 import type { ForgeRefusalKind } from '../../../domain/coordination-keys.js';
 import { FORGE_REFUSAL_KINDS } from '../../../domain/coordination-keys.js';
 import type {
+  LaneRunGateFailure,
   LaneRunJournalEntryRecord,
   LaneRunJournalOutcome,
   LaneRunJournalRefusal,
@@ -18,9 +19,11 @@ import type {
 import {
   LANE_RUN_JOURNAL_ENTRY_VERSION,
   LANE_RUN_JOURNAL_REFUSALS,
+  LANE_RUN_JOURNAL_SCHEMA_VERSION,
   readLaneRunJournalEntry,
   snapshotLiveJournalEntry,
 } from '../../../domain/lane-run-journal.js';
+import type { PremergeCarry } from '../../../domain/receipt-carry.js';
 import type { MergeKeyRetryProof } from '../../../domain/lane-run-keys.js';
 import { buildMergeKey, head12Of } from '../../../domain/lane-run-keys.js';
 import type { MergeQueueEntryRecord, MergeShadowReason } from '../../../domain/merge-queue-records.js';
@@ -391,14 +394,81 @@ function mintIds(deps: MergeLiveActionDependencies, count: number): readonly str
   return ids;
 }
 
-const COMPARED_ENTRY_FIELDS = [
-  'entryId', 'kind', 'key', 'runId', 'recordedAtIso', 'mode', 'expectedRevision', 'mintedId', 'outcome',
-  'reasonCode', 'detail', 'grantId', 'state',
-] as const;
+function sameCarry(
+  stored: PremergeCarry | null | undefined,
+  submitted: PremergeCarry | null | undefined,
+): boolean {
+  if (stored === undefined || submitted === undefined) {
+    return stored === submitted;
+  }
+  if (stored === null || submitted === null) {
+    return stored === submitted;
+  }
+  return (
+    stored.attemptId === submitted.attemptId &&
+    stored.fromHeadSha === submitted.fromHeadSha &&
+    stored.toHeadSha === submitted.toHeadSha &&
+    stored.mainParentSha === submitted.mainParentSha &&
+    stored.mainRangeBaseSha === submitted.mainRangeBaseSha &&
+    stored.decidedAtIso === submitted.decidedAtIso &&
+    stored.reason === submitted.reason &&
+    stored.changedPaths.length === submitted.changedPaths.length &&
+    stored.changedPaths.every((path, index) => path === submitted.changedPaths[index])
+  );
+}
+
+function sameGateFailure(
+  stored: LaneRunGateFailure | null | undefined,
+  submitted: LaneRunGateFailure | null | undefined,
+): boolean {
+  if (stored === undefined || submitted === undefined) {
+    return stored === submitted;
+  }
+  if (stored === null || submitted === null) {
+    return stored === submitted;
+  }
+  return (
+    stored.name === submitted.name &&
+    stored.exitCode === submitted.exitCode &&
+    stored.cause === submitted.cause &&
+    stored.durationMs === submitted.durationMs &&
+    stored.outputDigest === submitted.outputDigest &&
+    stored.outputTail === submitted.outputTail
+  );
+}
+
+type EntryFieldComparator = (stored: LaneRunJournalEntryRecord, submitted: LaneRunJournalEntryRecord) => boolean;
+
+const ENTRY_FIELD_COMPARATORS = {
+  version: (stored, submitted) => stored.version === submitted.version,
+  entryId: (stored, submitted) => stored.entryId === submitted.entryId,
+  kind: (stored, submitted) => stored.kind === submitted.kind,
+  key: (stored, submitted) => stored.key === submitted.key,
+  runId: (stored, submitted) => stored.runId === submitted.runId,
+  recordedAtIso: (stored, submitted) => stored.recordedAtIso === submitted.recordedAtIso,
+  mode: (stored, submitted) => stored.mode === submitted.mode,
+  expectedRevision: (stored, submitted) => stored.expectedRevision === submitted.expectedRevision,
+  mintedId: (stored, submitted) => stored.mintedId === submitted.mintedId,
+  outcome: (stored, submitted) => stored.outcome === submitted.outcome,
+  reasonCode: (stored, submitted) => stored.reasonCode === submitted.reasonCode,
+  detail: (stored, submitted) => stored.detail === submitted.detail,
+  grantId: (stored, submitted) => stored.grantId === submitted.grantId,
+  state: (stored, submitted) => stored.state === submitted.state,
+  schemaVersion: (stored, submitted) =>
+    (stored.schemaVersion ?? LANE_RUN_JOURNAL_SCHEMA_VERSION) ===
+    (submitted.schemaVersion ?? LANE_RUN_JOURNAL_SCHEMA_VERSION),
+  digest: (stored, submitted) => stored.digest === submitted.digest,
+  reasonKind: (stored, submitted) => stored.reasonKind === submitted.reasonKind,
+  linkedId: (stored, submitted) => stored.linkedId === submitted.linkedId,
+  carry: (stored, submitted) => sameCarry(stored.carry, submitted.carry),
+  gateFailure: (stored, submitted) => sameGateFailure(stored.gateFailure, submitted.gateFailure),
+} satisfies Record<keyof LaneRunJournalEntryRecord, EntryFieldComparator>;
 
 /** Whether the journal's stored copy is the entry we submitted, field for field. */
-function isSameEntry(stored: LaneRunJournalEntryRecord, submitted: LaneRunJournalEntryRecord): boolean {
-  return COMPARED_ENTRY_FIELDS.every((field) => stored[field] === submitted[field]);
+export function isSameEntry(stored: LaneRunJournalEntryRecord, submitted: LaneRunJournalEntryRecord): boolean {
+  return (Object.keys(ENTRY_FIELD_COMPARATORS) as readonly (keyof LaneRunJournalEntryRecord)[]).every((field) =>
+    ENTRY_FIELD_COMPARATORS[field](stored, submitted),
+  );
 }
 
 function isJournalRefusal(value: unknown): value is LaneRunJournalRefusal {
