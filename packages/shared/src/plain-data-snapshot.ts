@@ -387,7 +387,11 @@ function snapRecord(
  * Bounded `for...in` preflight for arrays. It refuses an over-long or
  * non-index own enumerable key before the full own-key list is materialised.
  * Arrays are bounded by `length` (already checked against `maxArrayLength`),
- * not by `maxKeys`, so `seen` is capped at `length` canonical indices.
+ * not by `maxKeys`, so the walk stops after `length + 1` steps.
+ *
+ * Every enumerated key — own or inherited from a polluted prototype — counts
+ * toward that cap, so inherited enumerable keys cannot make the walk unbounded;
+ * inherited keys are still not classified as array keys.
  *
  * A throwing walk falls through to `snapArray`'s `Reflect.ownKeys` loop, which
  * owns the classification and the existing `state.inFlight` path when a lying
@@ -402,8 +406,14 @@ function preflightEnumerableArrayKeys(
   let seen = 0;
   try {
     for (const key in value) {
-      // A polluted prototype's enumerable key is not an own key of the array.
+      // A polluted prototype's enumerable key is not an own key of the array,
+      // but it still counts toward the walk bound so inherited keys cannot make
+      // the walk unbounded.
       if (!Object.prototype.hasOwnProperty.call(value, key)) {
+        seen += 1;
+        if (seen > length) {
+          return refusal('hostile', path);
+        }
         continue;
       }
       // Check length first to keep `too-long` precedence over `not-plain`.

@@ -533,6 +533,39 @@ describe('snapshotPlainData', () => {
       expect(snap).toEqual({ ok: true, value: arr });
     });
 
+    it('bounds the array preflight walk when the prototype has enumerable keys', () => {
+      const keys: string[] = [];
+      const getter = vi.fn(() => 1);
+      try {
+        for (let i = 0; i < 512; i += 1) {
+          const key = `polluted${i}`;
+          keys.push(key);
+          Object.defineProperty(Array.prototype, key, {
+            configurable: true,
+            enumerable: true,
+            get: getter,
+          });
+        }
+        const arr: unknown[] = [];
+        const ownKeysSpy = vi.spyOn(Reflect, 'ownKeys');
+        try {
+          expect(snapshotPlainData(arr, types.isProxy)).toEqual({
+            ok: false,
+            reason: 'hostile',
+            path: null,
+          });
+          expect(ownKeysSpy.mock.calls.every((call) => call[0] !== arr)).toBe(true);
+        } finally {
+          ownKeysSpy.mockRestore();
+        }
+        expect(getter).not.toHaveBeenCalled();
+      } finally {
+        for (const key of keys) {
+          Reflect.deleteProperty(Array.prototype, key);
+        }
+      }
+    });
+
     it('refuses input with more nodes than maxNodes as too-many-nodes', () => {
       const input = { a: { b: { c: 1 } } };
       expect(snapshotPlainData(input, types.isProxy, { maxNodes: 3 })).toEqual({
