@@ -48,6 +48,16 @@ const SWEEP_ARGV = (folder: string, prefix: string): string[] => [
 const BORROW_SCRIPT =
   'printf "%s\\n" "$2" > "$1/objects/info/alternates" || exit 1; if [ -e "$3" ]; then cp -- "$3" "$1/shallow"; fi';
 
+/** The start of the name a lane folder has while its removal reads it once more. */
+export const heldPrefix = (lanePath: string): string => `.fleet-held-${laneKey(lanePath)}-`;
+
+/** The names next to the lane path under which a stopped removal left the lane folder. */
+export async function heldFolders(executor: CommandExecutorPort, { parent, path }: LanePath): Promise<readonly string[]> {
+  const argv = ['find', parent, '-mindepth', '1', '-maxdepth', '1', '-name', `${heldPrefix(path)}*`, '-print'];
+  const listed = await succeed(executor, argv, 'set-aside-read');
+  return listed.split('\n').filter((line) => line !== '').map((line) => line.slice(line.lastIndexOf('/') + 1)).sort();
+}
+
 /** Let the git folder use the clone's objects and know which of its commits have no parents there. */
 export async function borrowHistory(executor: CommandExecutorPort, gitDir: string, clone: CloneFolders): Promise<void> {
   await succeed(executor, ['sh', '-c', BORROW_SCRIPT, 'fleet-borrow', gitDir, clone.objects, clone.shallow], 'borrow');
@@ -234,6 +244,9 @@ export async function createLaneRepository(
       return { outcome: 'already-created' };
     }
     throw refuse('path-exists-other');
+  }
+  if ((await heldFolders(executor, lane)).length > 0) {
+    throw refuse('lane-set-aside');
   }
   if (refs.tip !== undefined && refs.tip !== headCommit) {
     throw refuse(headCommit === undefined ? 'branch-exists' : 'branch-moved');

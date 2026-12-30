@@ -56,7 +56,8 @@ export function ownLaneOf<Port = OwnLaneCleanupPort>(
   };
 }
 
-const REASON = /^[a-z][a-z0-9-]{0,63}$/;
+/** A code, and for a folder that is not at its path the name it has next to it. */
+const REASON = /^(?:[a-z][a-z0-9-]{0,63}|lane-set-aside:\.fleet-held-[0-9a-f-]{1,80})$/;
 /** The code of an answer of the lane repository's port: a refusal as it is, anything else as unknown. */
 export function ownLaneReason(answer: { readonly outcome: unknown; readonly reason?: unknown }): string {
   const code = typeof answer.reason === 'string' && REASON.test(answer.reason) ? answer.reason : 'lane-answer';
