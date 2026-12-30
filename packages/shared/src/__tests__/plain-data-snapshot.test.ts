@@ -533,36 +533,23 @@ describe('snapshotPlainData', () => {
       expect(snap).toEqual({ ok: true, value: arr });
     });
 
-    it('bounds the array preflight walk when the prototype has enumerable keys', () => {
-      const keys: string[] = [];
+    it('accepts plain arrays however many enumerable keys a polluted prototype carries', () => {
+      const keys = Array.from({ length: 512 }, (_, index) => `polluted${index}`);
       const getter = vi.fn(() => 1);
       try {
-        for (let i = 0; i < 512; i += 1) {
-          const key = `polluted${i}`;
-          keys.push(key);
-          Object.defineProperty(Array.prototype, key, {
-            configurable: true,
-            enumerable: true,
-            get: getter,
-          });
+        for (const key of keys) {
+          Object.defineProperty(Array.prototype, key, { configurable: true, enumerable: true, get: getter });
         }
-        const arr: unknown[] = [];
-        const ownKeysSpy = vi.spyOn(Reflect, 'ownKeys');
-        try {
-          expect(snapshotPlainData(arr, types.isProxy)).toEqual({
-            ok: false,
-            reason: 'hostile',
-            path: null,
-          });
-          expect(ownKeysSpy.mock.calls.every((call) => call[0] !== arr)).toBe(true);
-        } finally {
-          ownKeysSpy.mockRestore();
+        for (const arr of [[], [1, 2]]) {
+          const snap = snapshotPlainData(arr, types.isProxy, { maxKeys: 4 });
+          expect(snap.ok && JSON.stringify(snap.value)).toBe(JSON.stringify(arr));
+          expect(snap.ok && Object.keys(snap.value as object)).toEqual(Object.keys(arr));
         }
+        const extra = Object.assign([1], { extra: 1 });
+        expect(snapshotPlainData(extra, types.isProxy)).toEqual({ ok: false, reason: 'not-plain', path: null });
         expect(getter).not.toHaveBeenCalled();
       } finally {
-        for (const key of keys) {
-          Reflect.deleteProperty(Array.prototype, key);
-        }
+        for (const key of keys) Reflect.deleteProperty(Array.prototype, key);
       }
     });
 
@@ -584,46 +571,6 @@ describe('snapshotPlainData', () => {
         }
       } finally {
         delete (Object.prototype as Record<string, unknown>)[key];
-      }
-    });
-
-    it('refuses a prototype carrying more inherited enumerable keys than the key bound', () => {
-      const keys: string[] = [];
-      const pollute = (index: number): void => {
-        const name = `inherited${index}`;
-        keys.push(name);
-        Object.defineProperty(Array.prototype, name, {
-          configurable: true,
-          enumerable: true,
-          value: index,
-        });
-      };
-      try {
-        for (let i = 0; i < 4; i += 1) {
-          pollute(i);
-        }
-        const arr: unknown[] = [1];
-        // Four inherited keys fit the `maxKeys: 4` budget of the walk.
-        expect(snapshotPlainData(arr, types.isProxy, { maxKeys: 4 })).toEqual({
-          ok: true,
-          value: arr,
-        });
-        pollute(4);
-        const ownKeysSpy = vi.spyOn(Reflect, 'ownKeys');
-        try {
-          expect(snapshotPlainData(arr, types.isProxy, { maxKeys: 4 })).toEqual({
-            ok: false,
-            reason: 'hostile',
-            path: null,
-          });
-          expect(ownKeysSpy.mock.calls.every((call) => call[0] !== arr)).toBe(true);
-        } finally {
-          ownKeysSpy.mockRestore();
-        }
-      } finally {
-        for (const key of keys) {
-          Reflect.deleteProperty(Array.prototype, key);
-        }
       }
     });
 

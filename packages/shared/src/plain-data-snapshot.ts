@@ -22,8 +22,7 @@
  * classifies hidden keys (symbols, non-enumerables) and the exact total —
  * detecting those is impossible without enumerating them. (`snapArray` checks
  * its `length` bound and runs a bounded `for...in` walk that refuses over-long
- * or non-index own enumerable keys and stops at a polluted prototype's
- * inherited keys before calling `Reflect.ownKeys`.)
+ * or non-index own enumerable keys before calling `Reflect.ownKeys`.)
  *
  * Refusal paths are bounded by `boundPath`: control characters (including
  * CR, LF, and TAB) are replaced with `?`, and a path longer than
@@ -390,13 +389,9 @@ function snapRecord(
  * Arrays are bounded by `length` (already checked against `maxArrayLength`),
  * not by `maxKeys`, so the own-key walk stops after `length + 1` steps.
  *
- * A polluted prototype contributes inherited enumerable keys to the walk.
- * They are not own keys of the array, so they are never classified as array
- * keys and never refused on their own — but they still cost walk steps, so
- * the walk tolerates at most `maxKeys` of them and treats a prototype that
- * carries more as hostile input. Own keys and inherited keys are counted
- * separately: the own-key count stays bound to `length`, so a dense array
- * longer than `maxKeys` stays accepted.
+ * Own keys come before inherited ones in a `for...in` walk, so the first
+ * inherited key ends it: every own enumerable key has been seen by then, and
+ * keys on a polluted prototype neither refuse the array nor lengthen the walk.
  *
  * A throwing walk falls through to `snapArray`'s `Reflect.ownKeys` loop, which
  * owns the classification and the existing `state.inFlight` path when a lying
@@ -408,19 +403,11 @@ function preflightEnumerableArrayKeys(
   limits: PlainDataLimits,
   path: string | null,
 ): PlainDataSnapshot | null {
-  let ownSeen = 0;
-  let inheritedSeen = 0;
+  let seen = 0;
   try {
     for (const key in value) {
-      // A polluted prototype's enumerable key is not an own key of the array:
-      // it is never classified, but it is counted against the inherited-key
-      // budget so a polluted prototype cannot make the walk unbounded.
       if (!Object.prototype.hasOwnProperty.call(value, key)) {
-        inheritedSeen += 1;
-        if (inheritedSeen > limits.maxKeys) {
-          return refusal('hostile', path);
-        }
-        continue;
+        return null;
       }
       // Check length first to keep `too-long` precedence over `not-plain`.
       if (key.length > limits.maxStringLength) {
@@ -429,8 +416,8 @@ function preflightEnumerableArrayKeys(
       if (!(CANONICAL_INDEX.test(key) && Number(key) < length)) {
         return refusal('not-plain', path);
       }
-      ownSeen += 1;
-      if (ownSeen > length) {
+      seen += 1;
+      if (seen > length) {
         return refusal('hostile', path);
       }
     }
