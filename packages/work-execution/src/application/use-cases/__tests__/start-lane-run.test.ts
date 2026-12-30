@@ -175,6 +175,7 @@ interface HarnessOptions {
   readonly seatCatalog?: StartLaneRunDependencies['seatCatalog'];
   readonly baseBranchCi?: StartLaneRunDependencies['baseBranchCi'];
   readonly reviewFixRounds?: StartLaneRunDependencies['reviewFixRounds'];
+  readonly laneRepository?: StartLaneRunDependencies['laneRepository'];
   /** The `Fix-rounds:` line the prepared brief carried. */
   readonly briefFixRounds?: 1 | 2;
   /** CB33: a persisted capacity journal in this state directory. */
@@ -371,6 +372,7 @@ function makeHarness(options: HarnessOptions = {}) {
     computeDigest: (content) => DIGEST.slice(0, 8) + String(content.length).padStart(56, '0'),
     isProxy: types.isProxy,
     ...(options.reviewFixRounds === undefined ? {} : { reviewFixRounds: options.reviewFixRounds }),
+    get laneRepository() { return options.laneRepository; },
     ...(options.firstPassRotation === undefined ? {} : { firstPassRotation: options.firstPassRotation }),
     ...(options.freeSeatBar === undefined ? {} : { freeSeatBar: options.freeSeatBar }),
     ...(options.budgetResting === undefined ? {} : { budgetResting: options.budgetResting }),
@@ -2455,6 +2457,38 @@ describe('StartLaneRunUseCase', () => {
     expect(await harness.executionJournal.listActiveReservations()).toEqual([]);
     expect(await harness.attemptRepoStore.listAllAttempts()).toEqual([]);
     expect(await harness.runRepoStore.list()).toEqual([]);
+  });
+
+  it('refuses a start that asks for a lane repository of its own before any write or port call', async () => {
+    const harness = makeHarness({ laneRepository: 'own' });
+    expect(await harness.useCase.startLaneRun(requestFixture())).toEqual({
+      outcome: 'refused',
+      reason: 'lane-repository-not-built',
+      detail: "policy.conductor.laneRepository 'own' is not built yet; set it to 'worktree' or remove it",
+    });
+    expect(harness.stepLog).toEqual([]);
+    expect(await harness.executionJournal.listActiveReservations()).toEqual([]);
+    expect(await harness.attemptRepoStore.listAllAttempts()).toEqual([]);
+    expect(await harness.runRepoStore.list()).toEqual([]);
+  });
+
+  it('starts in a worktree when the setting says so and records no lane folder field', async () => {
+    const harness = makeHarness({ laneRepository: 'worktree' });
+    expect(await harness.useCase.startLaneRun(requestFixture())).toMatchObject({ outcome: 'started' });
+    expect(harness.worktreeCalls).toHaveLength(1);
+    const saved = await harness.attemptRepoStore.findAttemptById(ATTEMPT_ID);
+    expect(saved).not.toBeNull();
+    expect(Object.hasOwn(saved!, 'laneFolder')).toBe(false);
+  });
+
+  it('answers a repeated start of a run that has started, whatever the lane repository setting says now', async () => {
+    const options: { laneRepository: 'worktree' | 'own' } = { laneRepository: 'worktree' };
+    const harness = makeHarness(options);
+    const first = await harness.useCase.startLaneRun(requestFixture());
+    expect(first).toMatchObject({ outcome: 'started' });
+    options.laneRepository = 'own';
+    expect(await harness.useCase.startLaneRun(requestFixture())).toEqual(first);
+    expect(harness.worktreeCalls).toHaveLength(1);
   });
 
   it('test 11: an unreadable halt marker refuses fail closed before any write (KA4)', async () => {

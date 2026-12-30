@@ -204,6 +204,11 @@ export interface StartLaneRunDependencies {
    * read, repository call or store write.
    */
   readonly salvageResume?: { readonly enabled: boolean };
+  /**
+   * `policy.conductor.laneRepository`; absent means `worktree`. A start makes worktrees only, so any other value
+   * refuses every new start.
+   */
+  readonly laneRepository?: 'worktree' | 'own';
 }
 
 /** `attempt-` followed by a short, key-safe id; a ULID in production. */
@@ -979,6 +984,18 @@ function buildStartBrief(
     };
   }
   return { ok: true, value: brief };
+}
+
+/** The refusal of a new start while the setting asks for something a start cannot make, or null. */
+function laneRepositoryRefusal(setting: StartLaneRunDependencies['laneRepository']): StartLaneRunResult | null {
+  if (setting === undefined || setting === 'worktree') {
+    return null;
+  }
+  return {
+    outcome: 'refused',
+    reason: 'lane-repository-not-built',
+    detail: "policy.conductor.laneRepository 'own' is not built yet; set it to 'worktree' or remove it",
+  };
 }
 
 export class StartLaneRunUseCase implements StartLaneRunPort {
@@ -1866,7 +1883,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     }
     const existingRun = await deps.runRepo.get(request.runId);
     if (existingRun === null) {
-      return null;
+      return laneRepositoryRefusal(deps.laneRepository);
     }
     if (existingRun.attemptIds[0] === request.attemptId) {
       return await this.startedAfterCompletion(request, existingRun);

@@ -124,6 +124,8 @@ type Hook = (real: () => Promise<unknown>) => unknown;
 
 async function harness(options: {
   runs?: readonly LaneRunRecord[]; entries?: readonly LaneRunJournalEntryRecord[]; without?: 'append' | 'checkout';
+  /** `policy.conductor.laneRepository`, read at each start. */
+  laneRepository?: () => 'worktree' | 'own';
 } = {}) {
   const journal = new LaneRunJournalAdapter();
   const runs = new LaneRunRepositoryAdapter();
@@ -173,6 +175,7 @@ async function harness(options: {
   const deps = {
     isProxy: types.isProxy,
     salvageResume: { enabled: true },
+    get laneRepository() { return options.laneRepository?.(); },
     computeDigest: DIGEST,
     halt: { read: async () => ({ state: 'clear', record: null }) },
     workOrderRepo: { findWorkOrderById: () => at('workOrder', async () => state.workOrder) },
@@ -308,6 +311,18 @@ describe('StartLaneRunUseCase salvage-resume execution', () => {
       ['result', 'completed', 'started', null],
     ]);
     expect(await h.held()).toEqual([ATTEMPT_ID]);
+  });
+
+  it('refuses a new salvage start that asks for a lane repository of its own, and still answers one that has started', async () => {
+    let setting: 'worktree' | 'own' = 'own';
+    const h = await harness({ laneRepository: () => setting });
+    expect(await h.start()).toMatchObject({ outcome: 'refused', reason: 'lane-repository-not-built' });
+    expect((['reserve', 'intent', 'checkout', 'saveAttempt', 'createRun'] as const).map(h.count)).toEqual([0, 0, 0, 0, 0]);
+    setting = 'worktree';
+    expect(await h.start()).toEqual(STARTED);
+    setting = 'own';
+    expect(await h.start()).toEqual(STARTED);
+    expect(h.count('checkout')).toBe(1);
   });
 
   it('omits resumedFromRunId for a non-run conductor branch', async () => {
