@@ -105,11 +105,20 @@ function storedPath(workDir: string, sha: string): string {
   return join(workDir, `result-${sha}.json`);
 }
 
+/**
+ * The validated state of the marker of one stored result: only an absent name
+ * is clear; a file, folder, link or entry that cannot be checked is a mark.
+ */
+function isMarkedVoid(path: string): boolean {
+  return entryAt(`${path}.void`) !== 'absent';
+}
+
 /** The stored result of one release, or `null` when there is none that can be used. It writes nothing. */
 export function readStoredResult(workDir: string, sha: string): StoredResult | null {
   if (!STORED_SHA.test(sha)) return null;
-  if (entryAt(`${storedPath(workDir, sha)}.void`) !== 'absent') return null;
-  const text = readSmallFile(storedPath(workDir, sha), MAX_STORED_BYTES);
+  const path = storedPath(workDir, sha);
+  if (isMarkedVoid(path)) return null;
+  const text = readSmallFile(path, MAX_STORED_BYTES);
   return text === null ? null : decodeStored(text, sha);
 }
 
@@ -148,7 +157,7 @@ function writeStored(workDir: string, stored: StoredResult): boolean {
     writeFileSync(temporary, `${JSON.stringify(stored)}\n`, { mode: 0o600, flag: 'wx' });
     renameSync(temporary, path);
     dropFile(`${path}.void`);
-    return entryAt(`${path}.void`) === 'absent';
+    return !isMarkedVoid(path);
   } catch {
     dropFile(temporary);
     if (!dropFile(path)) {

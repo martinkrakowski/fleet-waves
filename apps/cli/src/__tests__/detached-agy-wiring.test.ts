@@ -302,10 +302,23 @@ describe('when agy lanes run as jobs', () => {
   });
 
   it('passes each listed name that is set, and no other', () => {
-    const listed = Object.fromEntries(AGY_JOB_ENV_NAMES.map((name) => [name, `value of ${name}`]));
+    const listed = Object.fromEntries(AGY_JOB_ENV_NAMES.map((name) => {
+      if (name === 'FLEET_CONFIG_ROOT') return [name, '/srv/fleet-config'];
+      if (name === 'AGY_BIN') return [name, '/usr/local/bin/agy'];
+      return [name, `value of ${name}`];
+    }));
     expect(agyJobEnvironmentOf({ ...listed, ...ON, EXAMPLE_API_KEY: 'x' })).toEqual(listed);
     expect(agyJobEnvironmentOf({ PATH: '/bin', HOME: undefined })).toEqual({ PATH: '/bin' });
     expect(AGY_JOB_ENV_NAMES).not.toContain('FLEET_DETACHED_AGY_LANES');
+  });
+
+  it('drops an unusable config root or agy binary instead of forwarding it', () => {
+    expect(agyJobEnvironmentOf({ FLEET_CONFIG_ROOT: 'relative/root', AGY_BIN: 'agy' })).toEqual({ AGY_BIN: 'agy' });
+    expect(agyJobEnvironmentOf({ FLEET_CONFIG_ROOT: '/srv/../root', AGY_BIN: '../agy' })).toEqual({});
+    expect(agyJobEnvironmentOf({ FLEET_CONFIG_ROOT: '/srv/\u0000root', AGY_BIN: '/usr/bin/agy\n' })).toEqual({});
+    expect(agyJobEnvironmentOf({ FLEET_CONFIG_ROOT: '/srv/fleet-config', AGY_BIN: '/usr/local/bin/agy' })).toEqual({
+      FLEET_CONFIG_ROOT: '/srv/fleet-config', AGY_BIN: '/usr/local/bin/agy',
+    });
   });
 
   it('copies FLEET_CONFIG_ROOT and AGY_BIN into the job environment and omits them when unset', () => {
