@@ -1,10 +1,11 @@
 // The host side of a real lane start: the pinned runner script, the durable record of started jobs, and the one spawn.
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, open, readFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { LaneLauncherConfig } from './config.js';
 import type { LaneLauncherPorts, LaneRunnerExit } from './handlers/lane-launcher.js';
+import { claimName, createJobClaims, nameExists, type JobClaims } from './job-claims.js';
 import { childEnv } from './process-group.js';
 
 /**
@@ -14,27 +15,16 @@ import { childEnv } from './process-group.js';
 const START_MAX_SECONDS = 40;
 const START_GRACE_MS = 10_000;
 const MAX_STDOUT_BYTES = 64 * 1024;
-const RECORD_DIR = 'fleet-lane-starts';
-/** Fixed, so the search path of the agent's service never decides which program names the record's place. */
+const OLD_RECORD_DIR = 'fleet-lane-starts';
+/** Fixed, so the search path of the agent's service never decides which program names the old record's place. */
 const GIT_BINARY = '/usr/bin/git';
 const GIT_TIMEOUT_MS = 10_000;
 
 export interface LaneStartDeps {
   readonly config: LaneLauncherConfig;
+  /** The agent's own state directory, where the record of started jobs lies. */
+  readonly stateDir: string;
   readonly timeoutMs?: number;
-}
-
-function errorCode(error: unknown): unknown {
-  return typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined;
-}
-
-async function syncDirectory(directory: string): Promise<void> {
-  const handle = await open(directory, 'r');
-  try {
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
 }
 
 /**
@@ -52,29 +42,21 @@ function cloneGitDirOf(worktree: string): Promise<string> {
 }
 
 /**
- * One file per job in the clone's git directory, created exclusively and flushed with its directory, so the record
- * outlives this process, the host's restart and the worktree, and any agent that would start the job finds it.
+ * Whether an agent before this version recorded the job, in the clone's git directory. Read only, never written. This
+ * read, `cloneGitDirOf` and the runbook's line about the old place can go once every host has run this version for more
+ * than 30 days, the time a record is kept at least: no job from before can be offered then.
  */
-async function claimJob(worktree: string, jobId: string): Promise<boolean> {
-  const gitDir = await cloneGitDirOf(worktree);
-  const directory = path.join(gitDir, RECORD_DIR);
-  await mkdir(directory, { recursive: true, mode: 0o700 });
-  let handle: Awaited<ReturnType<typeof open>>;
-  try {
-    handle = await open(path.join(directory, createHash('sha256').update(jobId).digest('hex')), 'wx', 0o600);
-  } catch (error) {
-    if (errorCode(error) === 'EEXIST') return false;
-    throw error;
-  }
-  try {
-    await handle.writeFile(`${JSON.stringify({ jobId, at: new Date().toISOString() })}\n`);
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-  await syncDirectory(directory);
-  await syncDirectory(gitDir);
-  return true;
+async function recordedInOldPlace(worktree: string, jobId: string): Promise<boolean> {
+  return nameExists(path.join(await cloneGitDirOf(worktree), OLD_RECORD_DIR, claimName(jobId)));
+}
+
+/**
+ * The agent's own record is asked first: it still answers when the worktree or its git directory is gone. The old
+ * place is asked before the job is recorded, so a start refused because that place cannot be read leaves no record.
+ */
+async function claimJob(claims: JobClaims, worktree: string, jobId: string): Promise<boolean> {
+  if ((await claims.has(jobId)) || (await recordedInOldPlace(worktree, jobId))) return false;
+  return claims.claim(jobId);
 }
 
 /** The fixed names of `childEnv`, the home directory, and the runner script's own settings: no other variable reaches it. */
@@ -119,10 +101,11 @@ function startRunner({ config, timeoutMs }: LaneStartDeps, args: readonly string
 }
 
 export function createLaneStartPorts(deps: LaneStartDeps): LaneLauncherPorts {
+  const claims = createJobClaims({ stateDir: deps.stateDir });
   return {
     scriptVerified: async () =>
       createHash('sha256').update(await readFile(deps.config.runnerScript)).digest('hex') === deps.config.runnerScriptSha256,
-    claimJob: (jobId, worktree) => claimJob(worktree, jobId),
+    claimJob: (jobId, worktree) => claimJob(claims, worktree, jobId),
     startRunner: (args, cwd) => startRunner(deps, args, cwd),
   };
 }

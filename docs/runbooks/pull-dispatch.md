@@ -60,6 +60,24 @@ that set.
 Run the agent as a service that ends only its main process when it stops (for systemd, `KillMode=process`). Otherwise a restart of
 the agent also ends the clients of lanes it started.
 
+## The agent's record of started jobs
+
+Before the agent starts a lane it writes one small file for the job into `lane-starts/` in its state directory. A job with such a
+file is never started again: a repeated offer is answered `unknown` with `lane-start-already-recorded`, also after a restart of the
+agent and after the worktree is gone. An older agent kept these files in `fleet-lane-starts/` in the clone's git directory; that
+place is still read, and nothing is written there. Leave the folder in place while the agent reads it.
+
+The state directory and `lane-starts/` must belong to the agent's user; the first must not be writable for others, and the second is
+closed to them. The agent makes `lane-starts/` and the file `lane-starts.id` beside it at the first start. A record goes when it is
+older than 30 days and 10,000 newer ones exist. Above 50,000 records nothing is started.
+
+Run one agent service per host with one fixed `--state-dir`. To move the state directory, stop the agent and take `lane-starts/` and
+`lane-starts.id` along together. A start is refused with `lane-start-not-recorded` when a record cannot be read or written, or when
+`lane-starts/` was emptied, replaced or moved alone. Put the folder back if you can. If it is lost, stop the agent, set
+`dispatchMode` to `ssh`, wait until no start is on its way and reconcile has settled every `unknown` one, and then remove
+`lane-starts/` and `lane-starts.id` together; the next start makes both again. Nothing on the host can tell a state directory that
+lost both from a new one, so treat a lost state directory the same way.
+
 ## Durable results
 
 `FLEET_RUNNER_DURABLE_OUTCOMES` and `FLEET_HOSTD_RESULT_OUTBOX` are both off by default and on only for exactly `1`. The API and
@@ -168,7 +186,8 @@ Stop using `pull` at once when a worktree ever has two sessions, or when an `unk
 
 ## Never
 
-- Never delete a file in `pull-starts/`, or in `fleet-lane-starts/` in the clone's git directory, to repeat a start. They are what
-  keeps one start from happening twice.
+- Never delete a file in `pull-starts/`, in the agent's `lane-starts/`, or in `fleet-lane-starts/` in the clone's git directory, to
+  repeat a start. They are what keeps one start from happening twice.
+- Never run two agents with different state directories for one host, and never go back to an older agent while a start is on its way.
 - Never start a lane by hand for an attempt whose start is `unknown`.
 - Never put a token on a command line, in a repository file or in the registry.
