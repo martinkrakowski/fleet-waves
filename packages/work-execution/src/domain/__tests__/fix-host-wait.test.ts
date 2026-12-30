@@ -122,13 +122,10 @@ describe('deriveConductorSchedule waitingHost', () => {
       }),
       NOW,
     );
-    expect(free.rows[0]!.waitingHost).toBeUndefined();
-    // A row without a host wait carries no `waitingHost` key at all, so a
-    // schedule that waits for no host keeps its recorded wire shape.
-    expect(Object.hasOwn(free.rows[0]!, 'waitingHost')).toBe(false);
+    expect(free.rows[0]!.waitingHost).toBeNull();
   });
 
-  it('keeps waitingHost absent when cap, overlap, non-fixing state, or unknown host limit applies', () => {
+  it('keeps waitingHost null when cap, overlap, non-fixing state, or unknown host limit applies', () => {
     const traceRecord = {
       passId: 'pass-1',
       nowIso: '2026-10-27T09:59:00.000Z',
@@ -155,6 +152,10 @@ describe('deriveConductorSchedule waitingHost', () => {
     });
     const rowsOf = (schedule: ReturnType<typeof deriveConductorSchedule>) => schedule.rows[0]!;
 
+    // The same run on a host without a place left does wait for that host.
+    const full = deriveConductorSchedule(facts({ ...waitingFixing, hostLaneLimits: new Map([[HOST, 0]]) }), NOW);
+    expect(rowsOf(full).waitingHost).toBe(HOST);
+
     // Cap reached: a second active run beyond the recorded cap.
     const capped = deriveConductorSchedule(
       facts({
@@ -172,7 +173,7 @@ describe('deriveConductorSchedule waitingHost', () => {
       NOW,
     );
     expect(rowsOf(capped).admissionWait).not.toBeNull();
-    expect(rowsOf(capped).waitingHost).toBeUndefined();
+    expect(rowsOf(capped).waitingHost).toBeNull();
 
     // Package overlap: the work order is unreadable, so admission waits on overlap.
     const overlap = deriveConductorSchedule(
@@ -180,7 +181,7 @@ describe('deriveConductorSchedule waitingHost', () => {
       NOW,
     );
     expect(rowsOf(overlap).admissionWait).toBe('package-overlap');
-    expect(rowsOf(overlap).waitingHost).toBeUndefined();
+    expect(rowsOf(overlap).waitingHost).toBeNull();
 
     // Non-fixing state: a running row never carries a host wait.
     const running = deriveConductorSchedule(
@@ -191,11 +192,11 @@ describe('deriveConductorSchedule waitingHost', () => {
       NOW,
     );
     expect(rowsOf(running).placement).toBe('running');
-    expect(rowsOf(running).waitingHost).toBeUndefined();
+    expect(rowsOf(running).waitingHost).toBeNull();
 
     // Missing maps and an unknown host limit.
     const noMaps = deriveConductorSchedule(waitingFixing, NOW);
-    expect(rowsOf(noMaps).waitingHost).toBeUndefined();
+    expect(rowsOf(noMaps).waitingHost).toBeNull();
     const unknownHost = deriveConductorSchedule(
       facts({
         ...waitingFixing,
@@ -204,7 +205,7 @@ describe('deriveConductorSchedule waitingHost', () => {
       }),
       NOW,
     );
-    expect(rowsOf(unknownHost).waitingHost).toBeUndefined();
+    expect(rowsOf(unknownHost).waitingHost).toBeNull();
 
     // Invalid limits: negative, non-integer and NaN all refuse.
     for (const limit of [-1, 1.5, Number.NaN]) {
@@ -216,7 +217,7 @@ describe('deriveConductorSchedule waitingHost', () => {
         }),
         NOW,
       );
-      expect(rowsOf(invalid).waitingHost).toBeUndefined();
+      expect(rowsOf(invalid).waitingHost).toBeNull();
     }
 
     // Invalid run host name: traversal-shaped and reserved names never surface.
@@ -229,7 +230,7 @@ describe('deriveConductorSchedule waitingHost', () => {
         }),
         NOW,
       );
-      expect(rowsOf(invalidName).waitingHost).toBeUndefined();
+      expect(rowsOf(invalidName).waitingHost).toBeNull();
     }
 
     // A held count below the limit is not full.
@@ -240,7 +241,7 @@ describe('deriveConductorSchedule waitingHost', () => {
       }),
       NOW,
     );
-    expect(rowsOf(notFull).waitingHost).toBeUndefined();
+    expect(rowsOf(notFull).waitingHost).toBeNull();
   });
 });
 
@@ -428,6 +429,10 @@ describe('orchestrator snapshot waitingHost', () => {
     expect(rendered).toBe(renderOrchestratorSnapshot(withoutField.snapshot));
     expect(rendered).not.toContain('waiting-for-host');
     expect(rendered).toContain('flag=OVER');
+
+    // Any other optional field that is there without a value stays a dropped fact.
+    const other = build([snapshotRun({ minutesInState: undefined })]);
+    expect(other.ok && other.snapshot.dropped).toBe(1);
 
     // The stuck decision reads the explicit undefined like an omitted host.
     expect(orchestratorRunStuck(snapshotRun({ waitingHost: undefined }), types.isProxy)).toBe('over');

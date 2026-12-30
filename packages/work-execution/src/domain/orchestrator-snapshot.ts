@@ -694,9 +694,8 @@ function prepareItemSnapshot(
         }
         return { kind: 'invalid' };
       }
-      if (property.value === undefined && OPTIONAL_FACT_FIELDS.includes(key)) {
-        // An explicit `undefined` carries no fact: an optional field set to
-        // undefined reads like an omitted one, never like a dropped one.
+      if (property.value === undefined && key === 'waitingHost') {
+        // No host and an omitted host are the same fact. For every other field an `undefined` stays a dropped fact.
         continue;
       }
       const field = snapshotPlainData(property.value, isProxy, ORCHESTRATOR_ITEM_LIMITS);

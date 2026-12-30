@@ -80,7 +80,7 @@ export interface ConductorScheduleRow {
   readonly slot: { readonly hostName: string; readonly slotIndex: number } | null;
   /** For a `waiting` row only: what admission would answer now; never a claim about why the run waits. */
   readonly admissionWait: 'cap' | 'package-overlap' | null;
-  /** The full worktree host whose lane slots are all held while this `fixing` run waits; absent when no host wait applies. */
+  /** The full worktree host whose lane slots are all held while this `fixing` run waits; null when no host wait applies. */
   readonly waitingHost?: string | null;
 }
 
@@ -140,8 +140,8 @@ interface ScheduleRow {
   overlapsWith: readonly string[];
   slot: ConductorScheduleRow['slot'];
   admissionWait: ConductorScheduleRow['admissionWait'];
-  /** The full worktree host whose lane slots are all held; absent when no host wait applies. */
-  waitingHost?: string;
+  /** The full worktree host whose lane slots are all held; null when no host wait applies. */
+  waitingHost: string | null;
 }
 
 /** Bytewise string order; deterministic regardless of locale. */
@@ -277,6 +277,7 @@ function buildRowEntry(run: LaneRunRecord, context: BuildRowContext): RowWithOrd
     overlapsWith: [],
     slot,
     admissionWait: null,
+    waitingHost: null,
   };
   return { row, workOrder };
 }
@@ -552,13 +553,7 @@ export function deriveConductorSchedule(facts: ConductorScheduleFacts, nowIso: s
   }
   const heldCounts = heldCountByHost(heldByAttempt);
   for (const row of rows) {
-    const waitingHost = resolveWaitingHost(row, heldCounts, facts.runHostNames, facts.hostLaneLimits);
-    // The row names a host only while it waits for one; a row without a host
-    // wait carries no `waitingHost` key, so a schedule that waits for no host
-    // keeps the wire shape it had before this field existed.
-    if (waitingHost !== null) {
-      row.waitingHost = waitingHost;
-    }
+    row.waitingHost = resolveWaitingHost(row, heldCounts, facts.runHostNames, facts.hostLaneLimits);
   }
   const queues = groupQueues(rows);
   const hosts = groupHostLanes(heldByAttempt, attemptRunIds);
