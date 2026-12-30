@@ -635,33 +635,32 @@ const RATING_CONDITIONS: ReadonlySet<string> = new Set([
   'Security Rating on New Code',
 ]);
 
+/** The line that opens the section: the marker alone, so running text that mentions it opens nothing. */
+const FAILED_CONDITIONS_LINE = /^Failed conditions:?$/;
+/** The link the quality check puts behind its conditions; nothing after it belongs to the section. */
+const ANALYSIS_LINK_START = '[See analysis details';
 /**
- * One condition entry of a `Failed conditions` section: a bullet, a link whose label is the
- * condition, and at most a requirement note. The whole line must match, so trailing text that
- * names another condition is not read as the rating condition alone.
+ * One condition entry: an optional bullet, an optional icon, a link whose label is the condition, and
+ * at most a requirement note. The whole line must match, so trailing text that names another
+ * condition is not read as the rating condition alone.
  */
-const CONDITION_ENTRY = /^[-*•]?\s*\[([^\]]+)\]\([^()]+\)(?:\s*\(\s*required\b[^()]*\))?$/i;
+const CONDITION_ENTRY = /^(?:[-*•]\s+)?(?:!\[[^\]]*\]\([^()]*\)\s*)?\[([^\]]+)\]\([^()]+\)(?:\s*\(required\b[^()]*\))?$/i;
 
 /**
  * The condition entries of a check run summary's `Failed conditions` section, or null when the summary
- * is missing, has no such section, or holds a line that is not a markdown condition entry.
+ * is missing, does not have exactly one such section, or the section holds a line that is no entry.
  */
 function failedConditionsOf(rawSummary: string | null): readonly string[] | null {
-  if (rawSummary === null || rawSummary === '') {
-    return null;
-  }
-  const at = rawSummary.indexOf('Failed conditions');
-  if (at < 0) {
-    return null;
-  }
-  const afterMarker = rawSummary.slice(at + 'Failed conditions'.length);
-  const firstNewline = afterMarker.indexOf('\n');
-  if (firstNewline < 0) {
+  const lines = (rawSummary ?? '').split('\n').map((line) => line.trim());
+  const at = lines.findIndex((line) => FAILED_CONDITIONS_LINE.test(line));
+  if (at < 0 || lines.slice(at + 1).some((line) => FAILED_CONDITIONS_LINE.test(line))) {
     return null;
   }
   const conditions: string[] = [];
-  for (const line of afterMarker.slice(firstNewline + 1).split('\n')) {
-    const text = line.trim();
+  for (const text of lines.slice(at + 1)) {
+    if (text.startsWith(ANALYSIS_LINK_START)) {
+      break;
+    }
     if (text === '') {
       continue;
     }
@@ -965,7 +964,7 @@ export class CiFailureDetailsAdapter implements CiFailureDetailsPort {
           `repo=${repo}`,
           '-f',
           `oid=${headSha}`,
-          ...(pullRequest === null ? [] : ['-F', `pr:=${pullRequest}`]),
+          ...(pullRequest === null ? [] : ['-F', `pr=${pullRequest}`]),
         ],
         timeoutMs,
       );
