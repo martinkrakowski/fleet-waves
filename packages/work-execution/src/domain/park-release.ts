@@ -392,6 +392,8 @@ export type WorktreeRecreateRefusalReason =
 
 /** The version tag of the `worktree-recreate/v1` journal detail (the intent and the completion). */
 export const WORKTREE_RECREATE_DETAIL_VERSION = 'worktree-recreate/v1';
+/** The detail tag prefix of every recreate record version. */
+const WORKTREE_RECREATE_DETAIL_PREFIX = 'worktree-recreate/';
 /** The tag of a finish claim detail, whatever its version, and the version written here. */
 const FINISH_DETAIL_TAG = 'worktree-recreate-finish';
 export const WORKTREE_RECREATE_FINISH_DETAIL_VERSION = `${FINISH_DETAIL_TAG}/v1`;
@@ -695,19 +697,57 @@ interface RecreateDetailEntry {
   readonly recordedAtIso: unknown;
 }
 
+/** One completed `collect` entry read for recreate state: skip, malformed, or its string detail. */
+type RecreateEntryRead =
+  | { readonly kind: 'skip' }
+  | { readonly kind: 'malformed' }
+  | { readonly kind: 'detail'; readonly detail: string; readonly isCompletionId: boolean };
+
+/**
+ * One entry's recreate reading. A non-record entry, or one whose `action` or
+ * `status` is not a string, is malformed; a different action or status is
+ * skipped. A non-string, non-null `detail` is malformed (the real producer
+ * writes `detail: string | null`, or omits it on legacy entries). A recreate
+ * completion id always pairs with a `worktree-recreate/` detail; without one,
+ * or with a corrupt one, the entry is malformed. Any other completed entry is
+ * skipped, whatever its `detail`.
+ */
+function recreateEntryRead(entry: unknown): RecreateEntryRead {
+  if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+    return { kind: 'malformed' };
+  }
+  const record = entry as Record<string, unknown>;
+  if (typeof record['action'] !== 'string' || typeof record['status'] !== 'string') {
+    return { kind: 'malformed' };
+  }
+  if (record['action'] !== 'collect' || record['status'] !== 'completed') {
+    return { kind: 'skip' };
+  }
+  const detail = record['detail'];
+  if (detail !== undefined && detail !== null && typeof detail !== 'string') {
+    return { kind: 'malformed' };
+  }
+  const id = record['id'];
+  const isCompletionId = typeof id === 'string' && id.includes(':collect:worktree-recreate:completed:');
+  if (typeof detail !== 'string' || !detail.startsWith(WORKTREE_RECREATE_DETAIL_PREFIX)) {
+    return isCompletionId ? { kind: 'malformed' } : { kind: 'skip' };
+  }
+  return { kind: 'detail', detail, isCompletionId };
+}
+
 /** The `worktree-recreate/v1` entries of `items` for `runId` (null: of every run), or null when an entry or detail is corrupt. */
 function recreateDetailEntriesOf(items: readonly unknown[], runId: string | null): readonly RecreateDetailEntry[] | null {
   const entries: RecreateDetailEntry[] = [];
   for (const entry of items) {
-    const read = collectDetailOf(entry, ['completed']);
+    const read = recreateEntryRead(entry);
     if (read.kind === 'malformed') {
       return null;
     }
-    if (read.kind === 'skip' || !read.detail.startsWith(WORKTREE_RECREATE_DETAIL_VERSION + ' ')) {
+    if (read.kind === 'skip') {
       continue;
     }
     const record = parseWorktreeRecreateDetail(read.detail);
-    if (record === null) {
+    if (record === null || (read.isCompletionId && record.phase !== 'completed')) {
       return null;
     }
     if (runId === null || record.runId === runId) {

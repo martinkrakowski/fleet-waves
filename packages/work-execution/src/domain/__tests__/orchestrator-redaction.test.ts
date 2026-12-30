@@ -1211,6 +1211,48 @@ describe('orchestrator redaction', () => {
     }
   });
 
+  it('hides a forty-character opaque run when a slash splits it into shorter mixed pieces', () => {
+    const marker = '[redacted:long-opaque-blob]';
+    const mixed = 'Gh1Jk2Lm3Np4'.repeat(4);
+    const words = 'plain-words-with-no-other-case';
+    const head = 'Gh1Jk2Lm3Np4X';
+    const tail = 'Gh1Jk2Lm3Np4';
+    const shortTail = 'Gh1Jk2Lm3Np';
+    const split = `${head}/${head}/${tail}`;
+    const doubled = `${head}/${head}//${tail}`;
+    const short = `${head}/${head}/${shortTail}`;
+    expect(split).toHaveLength(40);
+    expect(doubled).toHaveLength(41);
+    expect(short).toHaveLength(39);
+    for (const hidden of [split, doubled]) {
+      const result = redactOrchestratorText(`before ${hidden} after`, 4096);
+      expect(result, hidden).toEqual({
+        text: `before ${marker} after`,
+        redactions: 1,
+        truncated: false,
+      });
+      expect(redactOrchestratorText(result.text, 4096), hidden).toEqual({
+        text: result.text,
+        redactions: 0,
+        truncated: false,
+      });
+    }
+    for (const kept of [short, `${words}/${mixed.slice(0, 19)}`]) {
+      expect(redactOrchestratorText(kept, 4096), kept).toEqual({ text: kept, redactions: 0, truncated: false });
+    }
+  });
+
+  it('hides a labelled non-hexadecimal opaque run once and leaves that text unchanged when applied again', () => {
+    const marker = '[redacted:long-opaque-blob]';
+    const commit = 'A1b2C3d4'.repeat(5);
+    const opaque = 'Gh1Jk2Lm3Np4'.repeat(4);
+    const expected = `commit ${commit} head ${marker}`;
+    const result = redactOrchestratorText(`commit ${commit} head ${opaque}`, 4096);
+    expect(result).toEqual({ text: expected, redactions: 1, truncated: false });
+    expect(result.text).not.toContain(opaque);
+    expect(redactOrchestratorText(result.text, 4096)).toEqual({ text: expected, redactions: 0, truncated: false });
+  });
+
   it('ends a joined known id at a whole word', () => {
     const marker = '[redacted:long-opaque-blob]';
     const tail = '-Op8Qr9St0Uv1Wx2Yz3Ab4Cd5';
