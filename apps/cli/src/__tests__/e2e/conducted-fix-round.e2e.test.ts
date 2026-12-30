@@ -13,17 +13,13 @@ import * as path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { drivePasses, SYSTEM_DRIVE_CLOCK, type DriveClock } from './accept-park.js';
 import { startConductedFixture, type ConductedFixture } from './conducted.js';
 
 // Two lane sessions plus a fix round took about 112 s on the lane host; CI runners are slower.
 const TEST_TIMEOUT_MS = 360000;
 /** A fix round adds a prepare, a dispatch, a collect, a gate and two reviews to the happy path. */
 const FIX_ROUND_PASS_BUDGET = 24;
-// A pause between passes lets the lane end and the forge/review fakes answer
-// instead of burning the pass budget on back-to-back waits.
-const PASS_PAUSE_MS = 750;
-/** The run-driving loop's own wall-clock budget inside the scenario bound. */
-const DRIVE_BUDGET_MS = 300000;
 
 const liveFixtures = new Set<ConductedFixture>();
 
@@ -130,37 +126,37 @@ function git(args: readonly string[], cwd: string): string {
 }
 
 /**
- * Drive live passes until the run parks (or the budget runs out), recording
+ * Drive live passes until the run parks (or the pass cap is reached), recording
  * the acceptance receipts once the journal shows `collected`. Answers the
  * number of passes driven.
  */
-async function driveUntilParked(current: ConductedFixture, maxPasses: number): Promise<number> {
-  const deadline = Date.now() + DRIVE_BUDGET_MS;
-  let passes = 0;
-  for (;;) {
-    const run = await runRecordOf(current);
-    if (run !== null && run.parked !== null) {
-      return passes;
-    }
-    if (passes >= maxPasses || Date.now() >= deadline) {
-      throw new Error(
-        `the run did not park within ${maxPasses} passes (${passes} driven, ocm-run: ${await ocmRunTailOf(current)}; journal: ` +
-        `${(await resultReasonCodesOf(current)).join(',')})`,
-      );
-    }
-    const pass = await current.runPass();
-    expect(pass.code).toBe(0);
-    passes += 1;
-    await new Promise((resolve) => setTimeout(resolve, PASS_PAUSE_MS));
-    // Every collected head needs its own acceptance receipts (a fix round
-    // opens a new assessment at the new head); the fixture helper answers
-    // false while the collected head or its assessment is not there yet, so
-    // retrying on each pass is harmless.
-    const entries = await journalOf(current);
-    if (entries.some((entry) => entry.kind === 'result' && entry.reasonCode === 'collected')) {
-      await current.recordAcceptanceReceipts();
-    }
-  }
+async function driveUntilParked(
+  current: ConductedFixture,
+  maxPasses: number,
+  clock: DriveClock = SYSTEM_DRIVE_CLOCK,
+): Promise<number> {
+  return drivePasses({
+    maxPasses,
+    clock,
+    isDone: async () => {
+      const run = await runRecordOf(current);
+      return run !== null && run.parked !== null;
+    },
+    runPass: () => current.runPass(),
+    afterPass: async () => {
+      // Every collected head needs its own acceptance receipts (a fix round
+      // opens a new assessment at the new head); the fixture helper answers
+      // false while the collected head or its assessment is not there yet, so
+      // retrying on each pass is harmless.
+      const entries = await journalOf(current);
+      if (entries.some((entry) => entry.kind === 'result' && entry.reasonCode === 'collected')) {
+        await current.recordAcceptanceReceipts();
+      }
+    },
+    formatExhausted: async (passes) =>
+      `the run did not park within ${maxPasses} passes (${passes} driven, ocm-run: ${await ocmRunTailOf(current)}; journal: ` +
+      `${(await resultReasonCodesOf(current)).join(',')})`,
+  });
 }
 
 /** One flattened argv line per ocm-run call, in call order. */

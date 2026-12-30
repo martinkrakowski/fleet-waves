@@ -14,11 +14,10 @@ import { promises as fs } from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { runCli } from '../../index.js';
+import { drivePasses, SYSTEM_DRIVE_CLOCK, type DriveClock } from './accept-park.js';
 import { startConductedFixture, type ConductedFixture } from './conducted.js';
 
 const TEST_TIMEOUT_MS = 150000;
-const PASS_PAUSE_MS = 750;
-const DRIVE_BUDGET_MS = 120000;
 const PASS_BUDGET = 16;
 
 const liveFixtures = new Set<ConductedFixture>();
@@ -75,60 +74,58 @@ function codesOf(entries: readonly { kind: string; reasonCode: string | null }[]
  * acceptance receipts once the journal shows `collected`. Answers the number
  * of passes driven.
  */
-async function driveUntilAmbiguousOpenPrParked(current: ConductedFixture, maxPasses: number): Promise<number> {
-  const deadline = Date.now() + DRIVE_BUDGET_MS;
+async function driveUntilAmbiguousOpenPrParked(
+  current: ConductedFixture,
+  maxPasses: number,
+  clock: DriveClock = SYSTEM_DRIVE_CLOCK,
+): Promise<number> {
   let receiptsRecorded = false;
-  let passes = 0;
-  for (;;) {
-    const run = await runRecordOf(current);
-    if (
-      run !== null &&
-      run.parked !== null &&
-      run.parked.reason === 'ambiguous' &&
-      run.parked.qualifier === 'open-pr'
-    ) {
-      return passes;
-    }
-    if (passes >= maxPasses || Date.now() >= deadline) {
-      throw new Error(
-        `the run did not park ambiguous open-pr within ${maxPasses} passes (${passes} driven, journal: ${(await resultReasonCodesOf(current)).join(',')})`,
+  return drivePasses({
+    maxPasses,
+    clock,
+    isDone: async () => {
+      const run = await runRecordOf(current);
+      return (
+        run !== null &&
+        run.parked !== null &&
+        run.parked.reason === 'ambiguous' &&
+        run.parked.qualifier === 'open-pr'
       );
-    }
-    const pass = await current.runPass();
-    expect(pass.code).toBe(0);
-    passes += 1;
-    await new Promise((resolve) => setTimeout(resolve, PASS_PAUSE_MS));
-    const entries = await journalOf(current);
-    if (!receiptsRecorded && entries.some((entry) => entry.kind === 'result' && entry.reasonCode === 'collected')) {
-      receiptsRecorded = await current.recordAcceptanceReceipts();
-    }
-  }
+    },
+    runPass: () => current.runPass(),
+    afterPass: async () => {
+      const entries = await journalOf(current);
+      if (!receiptsRecorded && entries.some((entry) => entry.kind === 'result' && entry.reasonCode === 'collected')) {
+        receiptsRecorded = await current.recordAcceptanceReceipts();
+      }
+    },
+    formatExhausted: async (passes) =>
+      `the run did not park ambiguous open-pr within ${maxPasses} passes (${passes} driven, journal: ${(await resultReasonCodesOf(current)).join(',')})`,
+  });
 }
 
 /** Drive live passes until the run is unparked and a `watching-ci` conduct is journalled. */
-async function driveUntilWatchingCi(current: ConductedFixture, maxPasses: number): Promise<number> {
-  const deadline = Date.now() + DRIVE_BUDGET_MS;
-  let passes = 0;
-  for (;;) {
-    const run = await runRecordOf(current);
-    const entries = await journalOf(current);
-    if (
-      run !== null &&
-      run.parked === null &&
-      entries.some((entry) => entry.kind === 'conduct' && entry.state === 'watching-ci')
-    ) {
-      return passes;
-    }
-    if (passes >= maxPasses || Date.now() >= deadline) {
-      throw new Error(
-        `the run did not reach watching-ci within ${maxPasses} passes (${passes} driven, journal: ${(await resultReasonCodesOf(current)).join(',')})`,
+async function driveUntilWatchingCi(
+  current: ConductedFixture,
+  maxPasses: number,
+  clock: DriveClock = SYSTEM_DRIVE_CLOCK,
+): Promise<number> {
+  return drivePasses({
+    maxPasses,
+    clock,
+    isDone: async () => {
+      const run = await runRecordOf(current);
+      const entries = await journalOf(current);
+      return (
+        run !== null &&
+        run.parked === null &&
+        entries.some((entry) => entry.kind === 'conduct' && entry.state === 'watching-ci')
       );
-    }
-    const pass = await current.runPass();
-    expect(pass.code).toBe(0);
-    passes += 1;
-    await new Promise((resolve) => setTimeout(resolve, PASS_PAUSE_MS));
-  }
+    },
+    runPass: () => current.runPass(),
+    formatExhausted: async (passes) =>
+      `the run did not reach watching-ci within ${maxPasses} passes (${passes} driven, journal: ${(await resultReasonCodesOf(current)).join(',')})`,
+  });
 }
 
 describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted ambiguous open-pr resume over ssh (R4a)', () => {

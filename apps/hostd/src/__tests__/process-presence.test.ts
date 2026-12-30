@@ -192,8 +192,12 @@ describe('gate jobs by what is known of their process', () => {
     expect(signals()).toEqual([[-PID, 'SIGKILL']]);
   });
 
-  it('long after the deadline an empty command line without a group of its own is marked, not signalled', async () => {
+  it('long after the deadline an empty command line refuses while its group is live and is marked without signalling once the group is gone', async () => {
     deadlineIn(-100);
+    expect(await poll('empty')).toBe('internal');
+    expect(marked()).toBe(false);
+    expect(signals()).toEqual([]);
+    expect(kill.mock.calls).toContainEqual([-PID, 0]);
     groupMember = false;
     expect(await poll('empty')).toBe('TIMEOUT');
     expect(marked()).toBe(true);

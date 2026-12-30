@@ -15,15 +15,16 @@ import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import {
-  DRIVE_BUDGET_MS,
+  drivePasses,
   expectCodesInOrder,
   HAPPY_PATH_PASS_BUDGET,
   journalOf,
   ocmRunTailOf,
-  PASS_PAUSE_MS,
   resultReasonCodesOf,
   runRecordOf,
+  SYSTEM_DRIVE_CLOCK,
   TEST_TIMEOUT_MS,
+  type DriveClock,
 } from './accept-park.js';
 import { type ConductedFixture } from './conducted.js';
 import { startFixture, stopFixturesAfterEach } from './live-fixtures.js';
@@ -39,38 +40,235 @@ function git(args: readonly string[], cwd: string): string {
 }
 
 /**
- * Drive live passes until the run parks (or the budget runs out), recording
+ * Drive live passes until the run parks (or the pass cap is reached), recording
  * the acceptance receipts once the journal shows `collected`. Answers the
  * number of passes driven.
  */
-async function driveUntilParked(current: ConductedFixture, maxPasses: number): Promise<number> {
-  const deadline = Date.now() + DRIVE_BUDGET_MS;
+async function driveUntilParked(
+  current: ConductedFixture,
+  maxPasses: number,
+  clock: DriveClock = SYSTEM_DRIVE_CLOCK,
+): Promise<number> {
   let receiptsRecorded = false;
-  let passes = 0;
-  for (;;) {
-    const run = await runRecordOf(current);
-    if (run !== null && run.parked !== null) {
-      return passes;
-    }
-    if (passes >= maxPasses || Date.now() >= deadline) {
-      throw new Error(
-        `the run did not park within ${maxPasses} passes (${passes} driven, ocm-run: ${await ocmRunTailOf(current)}; journal: ` +
-        `${(await resultReasonCodesOf(current)).join(',')})`,
+  return drivePasses({
+    maxPasses,
+    clock,
+    isDone: async () => {
+      const run = await runRecordOf(current);
+      return run !== null && run.parked !== null;
+    },
+    runPass: () => current.runPass(),
+    afterPass: async () => {
+      const entries = await journalOf(current);
+      if (
+        !receiptsRecorded &&
+        entries.some((entry) => entry.kind === 'result' && entry.reasonCode === 'collected')
+      ) {
+        receiptsRecorded = await current.recordAcceptanceReceipts();
+      }
+    },
+    formatExhausted: async (passes) =>
+      `the run did not park within ${maxPasses} passes (${passes} driven, ocm-run: ${await ocmRunTailOf(current)}; journal: ` +
+      `${(await resultReasonCodesOf(current)).join(',')})`,
+  });
+}
+
+function fakeDriveClock() {
+  let now = 0;
+  const sleeps: number[] = [];
+  const clock: DriveClock = {
+    nowMs: () => now,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      now += ms;
+    },
+  };
+  return { clock, sleeps };
+}
+
+describe('drivePasses', () => {
+  it('stops as soon as isDone holds without exceeding maxPasses and sleeps once per pass', async () => {
+    const { clock, sleeps } = fakeDriveClock();
+    const afterPass: number[] = [];
+    let passes = 0;
+    let done = false;
+    const driven = await drivePasses({
+      maxPasses: 5,
+      pauseMs: 25,
+      clock,
+      isDone: async () => done,
+      runPass: async () => {
+        passes += 1;
+        if (passes === 2) {
+          done = true;
+        }
+        return { code: 0 };
+      },
+      afterPass: async (passNumber) => {
+        afterPass.push(passNumber);
+      },
+      formatExhausted: () => 'exhausted',
+    });
+    expect(driven).toBe(2);
+    expect(passes).toBe(2);
+    expect(sleeps).toEqual([25, 25]);
+    expect(afterPass).toEqual([1, 2]);
+  });
+
+  it('does not abort early when the injected clock jumps far ahead', async () => {
+    let passes = 0;
+    const sleeps: number[] = [];
+    const clock: DriveClock = {
+      nowMs: () => (passes + 1) * 1_000_000_000,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    };
+    const driven = await drivePasses({
+      maxPasses: 3,
+      pauseMs: 0,
+      clock,
+      isDone: async () => passes >= 3,
+      runPass: async () => {
+        passes += 1;
+        return { code: 0 };
+      },
+      formatExhausted: () => 'exhausted',
+    });
+    expect(driven).toBe(3);
+    expect(sleeps).toEqual([0, 0, 0]);
+  });
+
+  it('throws formatExhausted after maxPasses when isDone stays false', async () => {
+    const { clock, sleeps } = fakeDriveClock();
+    const exhausted: Array<{ passes: number; elapsedMs: number }> = [];
+    await expect(
+      drivePasses({
+        maxPasses: 2,
+        pauseMs: 10,
+        clock,
+        isDone: async () => false,
+        runPass: async () => ({ code: 0 }),
+        formatExhausted: (passes, elapsedMs) => {
+          exhausted.push({ passes, elapsedMs });
+          return `exhausted ${passes} after ${elapsedMs} ms`;
+        },
+      }),
+    ).rejects.toThrow('exhausted 2 after 20 ms');
+    expect(sleeps).toEqual([10, 10]);
+    expect(exhausted).toEqual([{ passes: 2, elapsedMs: 20 }]);
+  });
+
+  it('handles maxPasses zero for both already-done and not-done runs', async () => {
+    const { clock, sleeps } = fakeDriveClock();
+    let runPasses = 0;
+    let afterPasses = 0;
+    const common = {
+      maxPasses: 0,
+      clock,
+      runPass: async () => {
+        runPasses += 1;
+        return { code: 0 };
+      },
+      afterPass: async () => {
+        afterPasses += 1;
+      },
+    };
+    const done = await drivePasses({ ...common, isDone: async () => true, formatExhausted: () => 'exhausted' });
+    expect(done).toBe(0);
+    await expect(
+      drivePasses({
+        ...common,
+        isDone: async () => false,
+        formatExhausted: (passes, elapsedMs) => `exhausted ${passes} after ${elapsedMs} ms`,
+      }),
+    ).rejects.toThrow('exhausted 0 after 0 ms');
+    expect(runPasses).toBe(0);
+    expect(afterPasses).toBe(0);
+    expect(sleeps).toEqual([]);
+  });
+
+  it('fails immediately when a pass returns a non-zero exit code', async () => {
+    const { clock, sleeps } = fakeDriveClock();
+    let runPasses = 0;
+    let afterPasses = 0;
+    await expect(
+      drivePasses({
+        maxPasses: 5,
+        pauseMs: 10,
+        clock,
+        isDone: async () => false,
+        runPass: async () => {
+          runPasses += 1;
+          return { code: runPasses === 1 ? 0 : 3 };
+        },
+        afterPass: async () => {
+          afterPasses += 1;
+        },
+        formatExhausted: () => 'exhausted',
+      }),
+    ).rejects.toThrow('conductor pass 2 exited with code 3');
+    expect(runPasses).toBe(2);
+    expect(afterPasses).toBe(1);
+    expect(sleeps).toEqual([10]);
+  });
+
+  it('refuses invalid maxPasses or pauseMs before running any pass', async () => {
+    const { clock, sleeps } = fakeDriveClock();
+    let callbacks = 0;
+    const common = {
+      clock,
+      isDone: async () => {
+        callbacks += 1;
+        return false;
+      },
+      runPass: async () => {
+        callbacks += 1;
+        return { code: 0 };
+      },
+      formatExhausted: () => 'exhausted',
+    };
+    for (const maxPasses of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(drivePasses({ ...common, maxPasses })).rejects.toThrow(
+        new RangeError(`maxPasses must be a non-negative integer, got ${String(maxPasses)}`),
       );
     }
-    const pass = await current.runPass();
-    expect(pass.code).toBe(0);
-    passes += 1;
-    await new Promise((resolve) => setTimeout(resolve, PASS_PAUSE_MS));
-    const entries = await journalOf(current);
-    if (
-      !receiptsRecorded &&
-      entries.some((entry) => entry.kind === 'result' && entry.reasonCode === 'collected')
-    ) {
-      receiptsRecorded = await current.recordAcceptanceReceipts();
+    for (const pauseMs of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(drivePasses({ ...common, maxPasses: 2, pauseMs })).rejects.toThrow(
+        new RangeError(`pauseMs must be a non-negative finite number, got ${String(pauseMs)}`),
+      );
     }
-  }
-}
+    expect(callbacks).toBe(0);
+    expect(sleeps).toEqual([]);
+  });
+
+  it('clamps non-monotonic or non-finite clock elapsed time to zero in formatExhausted', async () => {
+    const elapsed: number[] = [];
+    for (const later of [-500, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      let reads = 0;
+      const clock: DriveClock = {
+        nowMs: () => {
+          reads += 1;
+          return reads === 1 ? 100 : later;
+        },
+        sleep: async () => {},
+      };
+      await expect(
+        drivePasses({
+          maxPasses: 1,
+          clock,
+          isDone: async () => false,
+          runPass: async () => ({ code: 0 }),
+          formatExhausted: (_passes, elapsedMs) => {
+            elapsed.push(elapsedMs);
+            return `elapsed ${elapsedMs}`;
+          },
+        }),
+      ).rejects.toThrow('elapsed 0');
+    }
+    expect(elapsed).toEqual([0, 0, 0, 0]);
+  });
+});
 
 describe('expectCodesInOrder', () => {
   const expected = ['collected', 'gate-passed', 'review-passed', 'review-passed'];
@@ -244,38 +442,32 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted accept + park over
     // Drive passes until parked; once the attempt is collected, break
     // the fix brief's placement (chmod 0555 on the worktree's `.lane` folder) so the
     // fix round's brief write fails on the host.
-    const deadline = Date.now() + DRIVE_BUDGET_MS;
     let placementFailed = false;
     let reviewFailedPass: number | null = null;
-    let passes = 0;
-    for (;;) {
-      const run = await runRecordOf(current);
-      if (run !== null && run.parked !== null) {
-        break;
-      }
-      if (passes >= TERMINATION_PASS_BUDGET || Date.now() >= deadline) {
-        throw new Error(
-          `the refused fix-prepare did not park within ${TERMINATION_PASS_BUDGET} passes (ocm-run: ${await ocmRunTailOf(current)}) ` +
-          `(${passes} driven, journal: ${(await resultReasonCodesOf(current)).join(',')})`,
-        );
-      }
-      const pass = await current.runPass();
-      expect(pass.code).toBe(0);
-      passes += 1;
-      await new Promise((resolve) => setTimeout(resolve, PASS_PAUSE_MS));
-      const codes = await resultReasonCodesOf(current);
-      // The attempt's brief is already placed once it is collected, and the gate (now detached) can
-      // finish in the same pass as the reviews and the fix prepare, so waiting for `review-passed` could
-      // arrive after the fix prepare. Break the placement as soon as the collection exists.
-      if (!placementFailed && (codes.includes('collected') || codes.includes('review-passed'))) {
-        await current.makeFixPlacementFail();
-        placementFailed = true;
-      }
-      if (reviewFailedPass === null && codes.includes('review-failed')) {
-        reviewFailedPass = passes;
-      }
-    }
-    const parkPass = passes;
+    const parkPass = await drivePasses({
+      maxPasses: TERMINATION_PASS_BUDGET,
+      isDone: async () => {
+        const run = await runRecordOf(current);
+        return run !== null && run.parked !== null;
+      },
+      runPass: () => current.runPass(),
+      afterPass: async (passNumber) => {
+        const codes = await resultReasonCodesOf(current);
+        // The attempt's brief is already placed once it is collected, and the gate (now detached) can
+        // finish in the same pass as the reviews and the fix prepare, so waiting for `review-passed` could
+        // arrive after the fix prepare. Break the placement as soon as the collection exists.
+        if (!placementFailed && (codes.includes('collected') || codes.includes('review-passed'))) {
+          await current.makeFixPlacementFail();
+          placementFailed = true;
+        }
+        if (reviewFailedPass === null && codes.includes('review-failed')) {
+          reviewFailedPass = passNumber;
+        }
+      },
+      formatExhausted: async (passes) =>
+        `the refused fix-prepare did not park within ${TERMINATION_PASS_BUDGET} passes (ocm-run: ${await ocmRunTailOf(current)}) ` +
+        `(${passes} driven, journal: ${(await resultReasonCodesOf(current)).join(',')})`,
+    });
 
     // The journal: review-failed, then exactly one prepare-refused under a
     // round-1 prepare key, then the spent-key park.
@@ -321,7 +513,7 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted accept + park over
 
     // From the review-failed journal entry to the park: at most two passes.
     expect(reviewFailedPass).not.toBeNull();
-    expect(parkPass - (reviewFailedPass as number)).toBeLessThanOrEqual(2);
+    expect(parkPass - (reviewFailedPass as unknown as number)).toBeLessThanOrEqual(2);
   }, TEST_TIMEOUT_MS);
 
   it('scenario 8 (GUX1b): two concurrent fixtures keep private gate job roots and both reach the owner-merge park', async () => {
