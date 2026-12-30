@@ -11,6 +11,7 @@ import {
   ReadWorkBoardUseCase,
   gatherBoardFacts,
   BOARD_SOURCES,
+  DEFAULT_BOARD_POLICY,
 } from '@fleet/work-execution';
 import { OwnerItemsReadAdapter } from '../../../infrastructure/adapters/OwnerItemsReadAdapter.adapter.js';
 import type {
@@ -773,6 +774,17 @@ describe('ReadWorkBoardUseCase', () => {
     });
     const result = await useCase.readWorkBoard({ nowIso: NOW, policy: hostile as never });
     expect((result as { code: string }).code).toBe('invalid-policy');
+  });
+
+  it('keeps default board policy thresholds when policy is an empty object', async () => {
+    const useCase = new ReadWorkBoardUseCase(completeDeps());
+    const result = await useCase.readWorkBoard({ nowIso: NOW, policy: {} });
+    expect(result.outcome).toBe('read');
+    if (result.outcome !== 'read') return;
+    expect(result.board.policy).toEqual(DEFAULT_BOARD_POLICY);
+    expect(result.board.readAtIso).toBe(NOW);
+    expect(result.board.doneCutoffIso).toBe('2026-10-13T10:00:00.000Z');
+    expect(result.board.lanes.some((lane) => lane.key === `${PROJECT_ID}/${PLAN_ID}/A1`)).toBe(true);
   });
 
   it('refuses an invalid slotBudget', async () => {

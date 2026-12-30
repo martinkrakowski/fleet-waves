@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  ACCEPTED_GAPS_HEADING,
+  MAX_ACCEPTED_GAP_LENGTH,
+  MAX_ACCEPTED_GAPS,
   MAX_RESERVED_LINE_LENGTH,
   MAX_RESERVED_OWNED_PATHS,
   MAX_RESERVED_PARTS,
@@ -232,5 +235,81 @@ describe('the reserved scope of a brief', () => {
     });
     expect(scope).toEqual({ reservedParts: ['a part -> UNIT-2'], ownedPaths: ['src/a.ts - injected'] });
     expect(reviewReservedScopeOf(brief('## Deferred', '', '- a -> B'), { ownedPaths: 'src' })?.ownedPaths).toEqual([]);
+  });
+
+  describe('the accepted gaps of a brief', () => {
+    const FIRST_GAP =
+      "`remove` and `pruneEntries` still unlink by path with no second read. `remove` is the reader's confirmation. `pruneEntries` drops the oldest paths it just counted. Only `list`'s expiry branch confirms identity.";
+    const SECOND_GAP =
+      'A crash after a failed directory flush can still lose the directory entry. The answer is `stored` because the name is linked now. The comment says so.';
+
+    it('carries the items of the not-a-finding section in brief order', () => {
+      expect(ACCEPTED_GAPS_HEADING).toBe('## Not a finding');
+      const prose = brief(
+        '## Not a finding',
+        '',
+        `- ${FIRST_GAP}`,
+        `- ${SECOND_GAP}`,
+        '- an   item\twith\u0007spaces',
+        '  that continues on the next line',
+      );
+      expect(reviewReservedScopeOf(prose, MANIFEST)).toEqual({
+        reservedParts: [],
+        ownedPaths: ['src/a.ts', 'src/a.test.ts'],
+        acceptedGaps: [FIRST_GAP, SECOND_GAP, 'an item with spaces that continues on the next line'],
+      });
+    });
+
+    it('leaves out an accepted gap that is too long or holds an invisible character, never cutting it', () => {
+      const atLimit = 'a'.repeat(MAX_ACCEPTED_GAP_LENGTH);
+      const overLimit = 'b'.repeat(MAX_ACCEPTED_GAP_LENGTH + 1);
+      const prose = brief(
+        '## Not a finding',
+        '',
+        '- short one',
+        `- ${atLimit}`,
+        `- ${overLimit}`,
+        '- holds\u200Bone',
+        '- direction\u202Eoverride',
+        '- after one',
+      );
+      expect(reviewReservedScopeOf(prose, MANIFEST)?.acceptedGaps).toEqual(['short one', atLimit, 'after one']);
+    });
+
+    it('carries only the first twelve accepted gaps', () => {
+      const gaps = Array.from({ length: MAX_ACCEPTED_GAPS + 2 }, (_, index) => `- gap ${index}`);
+      const scope = reviewReservedScopeOf(brief('## Not a finding', '', ...gaps), MANIFEST);
+      expect(scope?.acceptedGaps).toEqual(Array.from({ length: MAX_ACCEPTED_GAPS }, (_, index) => `gap ${index}`));
+    });
+
+    it.each([
+      ['nothing', '- nothing'],
+      ['None.', '- None.'],
+      ['n/a', '- n/a'],
+    ])('carries no accepted gap for %s', (_name, item) => {
+      expect(reviewReservedScopeOf(brief('## Not a finding', '', item), MANIFEST)).toBeUndefined();
+    });
+
+    it('carries no accepted gaps from a repeated section, a code fence or a cut brief', () => {
+      const boundary = 'Input-boundary: yes both, the argument vector';
+      const cases = [
+        brief('## Not a finding', '', '- one accepted gap', '', '## Not a finding', '', '- another accepted gap', '', boundary),
+        brief('```text', '## Not a finding', '- a fenced gap', '```', '', boundary),
+        brief('## Not a finding', '', '- a gap of a cut brief', '', '[original brief truncated: 120 bytes omitted; read the brief file in the worktree]', '', boundary),
+      ];
+      for (const prose of cases) {
+        const scope = reviewReservedScopeOf(prose, MANIFEST);
+        expect(scope).not.toHaveProperty('acceptedGaps');
+        expect(scope?.inputBoundary).toBe(boundary);
+      }
+    });
+
+    it('yields an extract for a brief whose only content is an accepted gap', () => {
+      expect(reviewReservedScopeOf('# UNIT-1\n\n## Not a finding\n\n- the only accepted gap\n', MANIFEST)).toEqual({
+        reservedParts: [],
+        ownedPaths: ['src/a.ts', 'src/a.test.ts'],
+        acceptedGaps: ['the only accepted gap'],
+      });
+    });
   });
 });
