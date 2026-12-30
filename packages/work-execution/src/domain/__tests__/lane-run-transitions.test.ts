@@ -432,7 +432,7 @@ describe('graceful drain', () => {
 
   it('drain constants match the plan', () => {
     expect(LANE_RUN_DRAIN_STATES).toEqual(['dispatching', 'running', 'collecting', 'gating']);
-    expect(LANE_RUN_DRAIN_STEPS).toEqual(['collect', 'gate']);
+    expect(LANE_RUN_DRAIN_STEPS).toEqual(['collect', 'receive', 'gate']);
   });
 });
 

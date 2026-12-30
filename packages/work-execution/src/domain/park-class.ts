@@ -9,6 +9,7 @@
  * Pure: no I/O, never throws.
  */
 
+import { LANE_RECEIVE_CONTENT_REFUSALS } from './lane-run-records.js';
 import type { LaneRunStateValue } from './value-objects/LaneRunState.vo.js';
 
 export const LANE_RUN_PARK_CLASSES = [
@@ -68,6 +69,7 @@ export function isOwnedPath(file: string, owned: readonly string[]): boolean {
 }
 
 const REVIEW_STEPS: readonly string[] = ['brief-check', 'code-review'];
+const CONTENT_REFUSALS: readonly string[] = LANE_RECEIVE_CONTENT_REFUSALS;
 const FINDING_PARKS: readonly string[] = ['blocker-after-round-2', 'acceptance-rejected'];
 
 /** The class of a park that needs no finding view, or `undefined` when the findings decide. */
@@ -81,6 +83,9 @@ function parkClassWithoutFinding(input: ParkClassInput): LaneRunParkClass | unde
   }
   if (reason === 'ambiguous' && qualifier !== null && REVIEW_STEPS.includes(qualifier)) {
     return 'transport-busy';
+  }
+  if (reason === 'receive-refused') {
+    return qualifier !== null && CONTENT_REFUSALS.includes(qualifier) ? 'blocker' : 'other';
   }
   return undefined;
 }
