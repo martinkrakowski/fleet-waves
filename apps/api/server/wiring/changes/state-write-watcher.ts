@@ -61,9 +61,7 @@ export class StateWriteWatcher {
   }
 
   async tick(): Promise<void> {
-    if (this.baselinePromise !== null) {
-      await this.baselinePromise;
-    }
+    await this.awaitCurrentBaseline();
     const stamps = await Promise.all(
       this.files.map(async (file) => this.stat(file)),
     );
@@ -143,6 +141,34 @@ export class StateWriteWatcher {
     if (this.timer !== null) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+  }
+
+  /**
+   * Waits for the startup baseline that is current when the samples are taken.
+   * A stop while waiting invalidates the pending baseline and a following start
+   * installs a new one; the wait then continues on the new baseline, so the
+   * samples are compared against that baseline instead of replacing it. A
+   * sample taken under the replaced baseline would become the first
+   * observation and a foreign write made in between would be swallowed.
+   */
+  private async awaitCurrentBaseline(): Promise<void> {
+    for (;;) {
+      const generation = this.startGeneration;
+      const pending = this.baselinePromise;
+      if (pending !== null) {
+        await pending;
+      }
+      if (this.startGeneration === generation) {
+        // The baseline that was awaited is still the current one.
+        return;
+      }
+      if (this.baselinePromise === null) {
+        // The watcher was stopped and no new baseline is pending.
+        return;
+      }
+      // The watcher was stopped and started again: wait for the baseline of
+      // the current start before sampling.
     }
   }
 

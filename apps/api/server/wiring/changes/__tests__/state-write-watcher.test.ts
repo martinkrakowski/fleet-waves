@@ -440,6 +440,76 @@ describe('StateWriteWatcher', () => {
     }
   });
 
+  it('a tick waiting on a startup baseline compares against the baseline of the current start', async () => {
+    const target = path.resolve(path.join(dir, 'attempts.json'));
+    const before: FileStamp = { mtimeMs: 10, size: 1, ino: 100 };
+    const after: FileStamp = { mtimeMs: 20, size: 2, ino: 200 };
+    // The stat calls are the two startup baselines, then the samples of the
+    // ticks. A sample is settled as soon as it appears, so a sample taken
+    // under a replaced baseline is settled before the baseline of the current
+    // start and the foreign write it sees is the one under test.
+    const resolvers: Array<(value: FileStamp | null) => void> = [];
+    const settled = new Set<number>();
+    const stat = vi.fn(
+      (): Promise<FileStamp | null> =>
+        new Promise<FileStamp | null>((resolve) => {
+          resolvers.push(resolve);
+        }),
+    );
+    const feed = new ChangeFeed({ streamId: 'stream' });
+    const watcher = new StateWriteWatcher({
+      feed,
+      files: [target],
+      intervalMs: 60_000,
+      stat,
+    });
+    async function settleSamples(): Promise<void> {
+      for (let index = 0; index < resolvers.length; index += 1) {
+        if (index >= 2 && !settled.has(index)) {
+          settled.add(index);
+          resolvers[index]?.(after);
+        }
+      }
+      await flushMicrotasks();
+    }
+    try {
+      watcher.start();
+      const tickPromise = watcher.tick();
+      await flushMicrotasks();
+
+      // The watcher is stopped and started again while the tick waits for the
+      // first baseline; the second start installs a new baseline.
+      watcher.stop();
+      watcher.start();
+
+      // The first baseline settles with the stamp of the file before the
+      // foreign write.
+      resolvers[0]?.(before);
+      await flushMicrotasks();
+      await settleSamples();
+
+      // The baseline of the current start settles with the same stamp.
+      resolvers[1]?.(before);
+      await flushMicrotasks();
+      await settleSamples();
+      await tickPromise;
+
+      // The next tick confirms the suspect and reports the foreign write.
+      const confirmPromise = watcher.tick();
+      await flushMicrotasks();
+      await settleSamples();
+      await confirmPromise;
+
+      const snapshot = feed.read('stream:0');
+      expect(snapshot.kind).toBe('entries');
+      if (snapshot.kind === 'entries') {
+        expect(snapshot.entries.map((entry) => entry.kind)).toEqual(['resync']);
+      }
+    } finally {
+      watcher.stop();
+    }
+  });
+
   it('start() counts non-ENOENT baseline failures from a custom stat and still baselines other files', async () => {
     const good = path.resolve(path.join(dir, 'good.json'));
     const failing = path.resolve(path.join(dir, 'failing.json'));
