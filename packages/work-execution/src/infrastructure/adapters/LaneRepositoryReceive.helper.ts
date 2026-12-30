@@ -1,5 +1,5 @@
 /**
- * Receiving one commit of a lane into the shared clone.
+ * Receiving one commit of a lane into the shared clone, on top of its last result or in place of it.
  *
  * Git never runs in the lane's repository. `git upload-pack` reads the configuration, `.git` file, alternates,
  * shallow list and links of the repository it serves, and the local transport removes the caller's `GIT_*` settings
@@ -22,33 +22,30 @@
 
 import { randomUUID } from 'node:crypto';
 
-import type { CommandExecutorPort, CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
-import type { ReceiveLaneCommitRequest } from '../../application/ports/out/LaneRepositoryPort.out-port.js';
+import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
+import type { ReceiveLaneCommitRequest, ReplaceLaneCommitRequest } from '../../application/ports/out/LaneRepositoryPort.out-port.js';
 import { CLONE_GIT_CONFIG_PINS, RECORDED_OBJECTS_GIT_ENV_VARS, pinnedLocalGitArgv } from './GitClonePinning.helper.js';
 import { borrowHistory } from './LaneRepositoryCreate.helper.js';
 import {
   LANE_GIT_TIMEOUT_MS,
   LANE_LEFTOVER_MINUTES,
   answered,
-  ask,
+  checkHistory,
   laneKey,
   notKnown,
   objectType,
   physicalLanePath,
   readCloneFolders,
   readLaneRefs,
+  readRefs,
   refuse,
   requireTrustedClone,
+  runLimited,
   succeed,
+  type CloneFolders,
+  type LanePath,
+  type LaneReceiveLimits,
 } from './LaneRepositoryGit.helper.js';
-
-export interface LaneReceiveLimits {
-  /** Most bytes read from the lane's object files. */
-  readonly maxBytes: number;
-  /** Most seconds one step runs on the lane host. */
-  readonly stepSeconds: number;
-}
-export const DEFAULT_LANE_RECEIVE_LIMITS: LaneReceiveLimits = { maxBytes: 256 * 1024 * 1024, stepSeconds: 300 };
 
 /** Settings that change what a push into the clone checks or updates. */
 const RECEIVE_CONFIG_KEYS: readonly RegExp[] = [/^receive\..+$/is, /^transfer\..+$/is];
@@ -95,26 +92,6 @@ const RENAME_SCRIPT = [
   'cd -- "$store" && "$@" index-pack --stdin < "$copy/all.pack" > index-name || exit 1',
 ].join('\n');
 
-/** `timeout` runs on the lane host: ending the connection alone would leave the command running there. */
-function limited(limits: LaneReceiveLimits, argv: readonly string[]): string[] {
-  return ['timeout', '-k', '5', String(limits.stepSeconds), ...argv];
-}
-/** What `timeout` exits with when it ended the command, or had to kill it. */
-const TIMEOUT_EXITS: readonly (number | null)[] = [124, 137];
-
-async function runLimited(
-  executor: CommandExecutorPort,
-  limits: LaneReceiveLimits,
-  argv: readonly string[],
-  what: string,
-): Promise<CommandRunResult> {
-  const run = await answered(executor, limited(limits, argv), what, { timeoutMs: limits.stepSeconds * 1000 + 30_000 });
-  if (TIMEOUT_EXITS.includes(run.exitCode)) {
-    throw notKnown(`${what}-timed-out`);
-  }
-  return run;
-}
-
 async function copyObjects(executor: CommandExecutorPort, limits: LaneReceiveLimits, lanePath: string, store: string): Promise<void> {
   const run = await runLimited(
     executor, limits, ['sh', '-c', COPY_SCRIPT, 'fleet-copy', lanePath, store, String(limits.maxBytes)], 'copy',
@@ -139,54 +116,33 @@ async function nameByContent(executor: CommandExecutorPort, limits: LaneReceiveL
   }
 }
 
-/** The commit must be on top of the base and of the lane's last result, with every object it needs. */
-async function checkHistory(
-  executor: CommandExecutorPort,
-  limits: LaneReceiveLimits,
-  store: string,
-  { baseCommit, commit }: ReceiveLaneCommitRequest,
-  tip: string | undefined,
-): Promise<void> {
-  const contains = (ancestor: string) =>
-    ask(executor, limited(limits, pinnedLocalGitArgv(store, ['merge-base', '--is-ancestor', ancestor, commit])), 'history');
-  if (!(await contains(baseCommit))) {
-    throw refuse('not-on-base');
-  }
-  if (tip !== undefined && !(await contains(tip))) {
-    throw refuse('not-a-fast-forward');
-  }
-  const listed = await runLimited(
-    executor, limits, pinnedLocalGitArgv(store, ['rev-list', '--objects', '--quiet', '--missing=print', commit, `^${baseCommit}`]), 'objects',
-  );
-  if (listed.exitCode !== 0) {
-    throw notKnown('objects-failed');
-  }
-  if (listed.stdout !== '') {
-    throw refuse('incomplete');
-  }
-}
-
 /** The receiving side as one command line of constants: git gives it to a shell, with the clone's path added. */
 const RECEIVE_PACK = [
   'env', 'GIT_NO_LAZY_FETCH=1', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', ...CLONE_GIT_CONFIG_PINS,
   '-c', 'receive.fsckObjects=true', '-c', 'receive.autogc=false', 'receive-pack',
 ].join(' ');
 
-/** Move the branch in the clone from `tip` (or from nothing) to the commit, with its objects. */
+/** One ref of the clone: from the commit it must name now (undefined: it must not exist) to another one. */
+interface RefMove {
+  readonly ref: string;
+  readonly from: string | undefined;
+  readonly to: string;
+}
+
+/** Move the refs in the clone, all of them or none, with the objects they need. */
 async function pushToClone(
   executor: CommandExecutorPort,
   limits: LaneReceiveLimits,
   store: string,
   gitDir: string,
-  request: ReceiveLaneCommitRequest,
-  tip: string | undefined,
+  moves: readonly RefMove[],
 ): Promise<void> {
-  const ref = `refs/heads/${request.branchName}`;
   const run = await runLimited(executor, limits, [
     'env', 'LC_ALL=C', 'GIT_ALLOW_PROTOCOL=file', 'GIT_NO_LAZY_FETCH=1', 'GIT_TERMINAL_PROMPT=0', ...RECORDED_OBJECTS_GIT_ENV_VARS,
     'git', '-C', store, ...CLONE_GIT_CONFIG_PINS,
-    'push', '--porcelain', '--no-verify', '--no-recurse-submodules', '--no-follow-tags', '--no-signed',
-    `--force-with-lease=${ref}:${tip ?? ''}`, `--receive-pack=${RECEIVE_PACK}`, '--', gitDir, `${request.commit}:${ref}`,
+    'push', '--porcelain', '--atomic', '--no-verify', '--no-recurse-submodules', '--no-follow-tags', '--no-signed',
+    ...moves.map(({ ref, from }) => `--force-with-lease=${ref}:${from ?? ''}`), `--receive-pack=${RECEIVE_PACK}`,
+    '--', gitDir, ...moves.map(({ ref, to }) => `${to}:${ref}`),
   ], 'transfer');
   if (run.exitCode === 0) {
     return;
@@ -200,25 +156,18 @@ async function pushToClone(
   throw notKnown('transfer-failed');
 }
 
-export async function receiveLaneCommit(
+/**
+ * Copy the lane's objects, name them by their content and find the commit among them. `work` then gets the repository
+ * that holds them and borrows the clone's history; the repository is gone afterwards.
+ */
+async function withLaneObjects(
   executor: CommandExecutorPort,
-  request: ReceiveLaneCommitRequest,
   limits: LaneReceiveLimits,
-): Promise<{ readonly outcome: 'received' | 'already-received' }> {
-  const { clonePath, baseCommit, commit } = request;
-  await requireTrustedClone(executor, request, RECEIVE_CONFIG_KEYS);
-  const lane = await physicalLanePath(executor, request);
-  const { kept, tip } = await readLaneRefs(executor, request, lane.path);
-  if (kept !== baseCommit) {
-    throw refuse('lane-not-known');
-  }
-  if (commit === baseCommit) {
-    throw refuse('no-new-commit');
-  }
-  if (tip === commit) {
-    return { outcome: 'already-received' };
-  }
-  const clone = await readCloneFolders(executor, clonePath);
+  lane: LanePath,
+  clone: CloneFolders,
+  commit: string,
+  work: (store: string) => Promise<void>,
+): Promise<void> {
   const folder = `${clone.gitDir}/fleet-incoming`;
   const prefix = `${laneKey(lane.path)}-`;
   const id = randomUUID();
@@ -243,13 +192,103 @@ export async function receiveLaneCommit(
       throw refuse(type === null ? 'commit-missing' : 'not-a-commit');
     }
     await borrowHistory(executor, store, clone);
-    await checkHistory(executor, limits, store, request, tip);
-    await pushToClone(executor, limits, store, clone.gitDir, request, tip);
+    await work(store);
   } finally {
     await executor.run(['rm', '-rf', '--', copy], { timeoutMs: LANE_GIT_TIMEOUT_MS }).catch(() => undefined);
   }
+}
+
+export async function receiveLaneCommit(
+  executor: CommandExecutorPort,
+  request: ReceiveLaneCommitRequest,
+  limits: LaneReceiveLimits,
+): Promise<{ readonly outcome: 'received' | 'already-received' }> {
+  const { clonePath, baseCommit, commit } = request;
+  await requireTrustedClone(executor, request, RECEIVE_CONFIG_KEYS);
+  const lane = await physicalLanePath(executor, request);
+  const { branchRef, kept, tip } = await readLaneRefs(executor, request, lane.path);
+  if (kept !== baseCommit) {
+    throw refuse(kept === undefined ? 'lane-not-known' : 'base-differs');
+  }
+  if (commit === baseCommit) {
+    throw refuse('no-new-commit');
+  }
+  if (tip === commit) {
+    return { outcome: 'already-received' };
+  }
+  const clone = await readCloneFolders(executor, clonePath);
+  await withLaneObjects(executor, limits, lane, clone, commit, async (store) => {
+    await checkHistory(executor, limits, store, request, tip);
+    await pushToClone(executor, limits, store, clone.gitDir, [{ ref: branchRef, from: tip, to: commit }]);
+  });
   if ((await readLaneRefs(executor, request, lane.path)).tip !== commit) {
     throw notKnown('branch-not-confirmed');
   }
   return { outcome: 'received' };
+}
+
+/** True: the archive ref names exactly this commit, directly. False: it is not there. Anything else is left alone and refused. */
+async function archiveIsWritten(executor: CommandExecutorPort, clonePath: string, ref: string, commit: string): Promise<boolean> {
+  const refs = await readRefs(executor, clonePath, [ref], 'archive-ref', '%(symref)');
+  if (refs.size === 0) {
+    return false;
+  }
+  if (refs.size !== 1 || refs.get(`${ref} `) !== commit) {
+    throw refuse('archive-ref-taken');
+  }
+  return true;
+}
+
+export async function replaceLaneCommit(
+  executor: CommandExecutorPort,
+  request: ReplaceLaneCommitRequest,
+  limits: LaneReceiveLimits,
+): Promise<{ readonly outcome: 'replaced' | 'already-replaced'; readonly archiveRef: string }> {
+  const { clonePath, baseCommit, replacedCommit, commit, newBaseCommit } = request;
+  await requireTrustedClone(executor, request, RECEIVE_CONFIG_KEYS);
+  const lane = await physicalLanePath(executor, request);
+  const { branchRef, keepRef, kept, tip } = await readLaneRefs(executor, request, lane.path);
+  if (kept !== baseCommit && kept !== newBaseCommit) {
+    throw refuse(kept === undefined ? 'lane-not-known' : 'base-differs');
+  }
+  // The name a saved head gets when the plain one is taken: a run can have more than one replaced commit.
+  const archiveRef = `refs/archive/${request.runId}.${replacedCommit.slice(0, 12)}`;
+  const archived = await archiveIsWritten(executor, clonePath, archiveRef, replacedCommit);
+  // A branch that is at the new commit already was moved by an earlier call only if that call kept the replaced one.
+  if (tip !== replacedCommit && !(tip === commit && archived)) {
+    throw refuse('branch-moved');
+  }
+  if (tip === commit && kept === newBaseCommit) {
+    return { outcome: 'already-replaced', archiveRef };
+  }
+  const baseType = await objectType(executor, clonePath, newBaseCommit, 'base');
+  if (baseType !== 'commit') {
+    throw refuse(baseType === null ? 'base-missing' : 'not-a-commit');
+  }
+  const clone = await readCloneFolders(executor, clonePath);
+  await withLaneObjects(executor, limits, lane, clone, commit, async (store) => {
+    await checkHistory(executor, limits, store, { baseCommit: newBaseCommit, commit });
+    if (!archived) {
+      // The zero id: only a ref that is not there yet is made. The read after it decides.
+      await answered(
+        executor,
+        pinnedLocalGitArgv(clonePath, [
+          'update-ref', '--no-deref', '-m', 'fleet archive before replace', archiveRef, replacedCommit, '0'.repeat(replacedCommit.length),
+        ]),
+        'archive-ref',
+      );
+      if (!(await archiveIsWritten(executor, clonePath, archiveRef, replacedCommit))) {
+        throw notKnown('archive-ref-failed');
+      }
+    }
+    await pushToClone(executor, limits, store, clone.gitDir, [
+      { ref: branchRef, from: tip, to: commit },
+      { ref: keepRef, from: kept, to: newBaseCommit },
+    ]);
+  });
+  const after = await readLaneRefs(executor, request, lane.path);
+  if (after.tip !== commit || after.kept !== newBaseCommit) {
+    throw notKnown('branch-not-confirmed');
+  }
+  return { outcome: 'replaced', archiveRef };
 }
