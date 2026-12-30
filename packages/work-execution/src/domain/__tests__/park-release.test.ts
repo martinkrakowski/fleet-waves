@@ -272,6 +272,8 @@ describe('open recreate intent and finish claims', () => {
     for (const read of [
       openWorktreeRecreateIntentOf([entry(null, completionId, NOW)], fact.runId),
       openWorktreeRecreateIntentOf([entry('collected', completionId, NOW)], fact.runId),
+      openWorktreeRecreateIntentOf([{ ...entry(null, completionId, NOW), detail: undefined }], fact.runId),
+      openWorktreeRecreateIntentOf([entry(completedDetail.replace('/v1', '/v2'), 'collect-1', NOW)], fact.runId),
       openWorktreeRecreateIntentOf([{ ...entry(null, completionId, NOW), detail: 7 }], fact.runId),
       openWorktreeRecreateIntentOf([{ ...entry(null, completionId, NOW), detail: {} }], fact.runId),
       openWorktreeRecreateIntentOf([entry(intentDetail, completionId, NOW)], fact.runId),
