@@ -33,6 +33,7 @@ import {
   resolveRunnerCapabilityProfile,
   runnerHasHostName,
   usageRouteForAttempt,
+  laneClonePathFromProfile,
   type AttemptRecord,
   type AttemptRunnerRecord,
   type CommandExecutorPort,
@@ -42,6 +43,7 @@ import {
   type ForgeActionRequest,
   type ForgeReadAdapter,
   type GhInvocationResult,
+  type LaneClonePathOf,
   type resolveRoleExecutors,
   type UsageRoute,
   type UsageRouteRefusal,
@@ -894,7 +896,15 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
   // null. Taking the first match is order-dependent and forbidden. A
   // malformed or unmatched `brief:` id returns null and is not looked up
   // with findAttemptById.
+  const clonePathOf: LaneClonePathOf =
+    input.profileRead === undefined
+      ? async () => null
+      : laneClonePathFromProfile({
+          findWorkOrderById: (id) => workOrderRepository.findWorkOrderById(id),
+          profileRead: input.profileRead,
+        });
   reviewLocatorRef.locator = new AttemptReviewLocator({
+    clonePathOf,
     findAttempt: (attemptId) => findAttemptForReview(attemptId, attemptRepository, workOrderRepository),
     executorForHost,
     hosts: options?.installation?.hosts,
@@ -908,6 +918,7 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
   // C2': the artifact adapter is built before the workspace adapter so the
   // removal's fail-closed manifest gate reads through the same executors.
   const attemptArtifact = new AttemptArtifactAdapter({
+    receivedCommits: { listAllAttempts: () => attemptRepository.listAllAttempts(), clonePathOf },
     executor: roleExecutors.worktree,
     executorForRecordedHost: (recorded) => executorForHost.executorForRecordedHost(recorded),
   });

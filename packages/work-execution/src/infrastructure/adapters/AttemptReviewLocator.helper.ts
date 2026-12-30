@@ -10,17 +10,27 @@
  * through the named host, which holds the worktree. Legacy attempts (no recorded host name) keep the
  * root-resolved legacy route.
  *
+ * A lane that works in a repository of its own is read in two places: its head and status in its folder, and
+ * everything about a commit in the project's clone, once the clone has received that commit.
+ *
  * The reads are read-only git commands with no external diff or textconv
  * programs, run through the executor the recorded host resolved to. This
  * locator reads no environment variable.
  */
 
-import type { AttemptRecord, AttemptRunnerRecord } from '../../domain/execution-records.js';
+import { laneFolderFormOf, type AttemptRecord, type AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { ReviewTransportError } from '@fleet/evidence-and-acceptance';
-import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
+import type { CommandExecutorPort, CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import { ExecutorForHost } from './ExecutorForHost.helper.js';
-import { RECORDED_OBJECTS_GIT_ENV_VARS } from './GitClonePinning.helper.js';
+import { CLONE_GIT_CONFIG_PINS, RECORDED_OBJECTS_GIT_ENV_VARS } from './GitClonePinning.helper.js';
 import { createBaseTestReader, type BaseTestRunAnswer } from './BaseTestRun.helper.js';
+import {
+  LaneCommitNotReceivedError,
+  assertCloneReadable,
+  cloneWithReceivedCommit,
+  runGitInClone,
+  type LaneClonePathOf,
+} from './ReceivedCommitReads.helper.js';
 import {
   confirmRecordedHost,
   hasRecordedHostName,
@@ -75,7 +85,14 @@ export interface AttemptReviewLocatorOptions {
   readonly gitTimeoutMs?: number; // default 30_000
   /** Opt in to the background base-code test run; the CLI sets this when FLEET_TEST_PROOF is 1. */
   readonly baseTests?: boolean;
+  /** Finds the clone of a lane that works in a repository of its own; without it such a lane's commits are not read. */
+  readonly clonePathOf?: LaneClonePathOf;
 }
+
+/** Runs git where the commits of one attempt are read. */
+type GitRunner = (args: readonly string[]) => Promise<CommandRunResult>;
+/** The runner for reads at one commit; throws typed when the clone has not received it. */
+type CommittedGit = (commit: string) => Promise<GitRunner>;
 
 const GIT_TIMEOUT_MS_DEFAULT = 30_000;
 const DIFF_SHA_PATTERN = /^[0-9a-f]{7,64}$/;
@@ -102,29 +119,58 @@ export class AttemptReviewLocator {
     const worktreePath = attempt.worktreePath;
     const timeoutMs = this.options.gitTimeoutMs ?? GIT_TIMEOUT_MS_DEFAULT;
     const baseCommit = attempt.baseCommit;
+    const own = laneFolderFormOf(attempt) === 'own';
+    const collectedHead = attempt.artifacts?.headCommit;
+    if (own && collectedHead !== undefined) {
+      // Asked first, so that a review of a head the clone does not have is refused by its own name.
+      await this.receivedClone(attempt, collectedHead);
+    }
+    const committedGit: CommittedGit = async (commit) => {
+      if (!own) {
+        return (args) => this.gitInFolder(executor, worktreePath, timeoutMs, args);
+      }
+      const clonePath = await this.receivedClone(attempt, commit);
+      return (args) => runGitInClone(executor, clonePath, commit, args, { timeoutMs, maxBufferBytes: MAX_BUFFER_BYTES });
+    };
+    const gateSlot = this.options.baseTests === true ? resolved.hostSpec?.runner?.gateSlot : undefined;
+    const baseTestsIn = (repositoryPath: string, gitHardening: readonly string[], slot: NonNullable<typeof gateSlot>) =>
+      createBaseTestReader({ executor, worktreePath: repositoryPath, baseCommit, gitHardening, gateSlot: slot });
     return {
       worktreePath,
       baseCommit,
       route: this.routeFor(attempt.runner ?? null),
       readHead: () => this.readHead(executor, worktreePath, timeoutMs),
       readStatus: () => this.readStatus(executor, worktreePath, timeoutMs),
-      readDiff: (fromSha: string, toSha: string) =>
-        this.readDiff(executor, worktreePath, timeoutMs, fromSha, toSha),
-      verifyBase: (baseCommit: string, headSha: string) =>
-        this.verifyBase(executor, worktreePath, timeoutMs, baseCommit, headSha),
+      readDiff: (fromSha: string, toSha: string) => this.readDiff(committedGit, fromSha, toSha),
+      verifyBase: (baseCommit: string, headSha: string) => this.verifyBase(committedGit, baseCommit, headSha),
       reprepare: () => this.reprepare(attemptId),
-      ...(this.options.baseTests === true && resolved.hostSpec?.runner?.gateSlot !== undefined
-        ? {
-            testsPassingOnBase: createBaseTestReader({
-              executor,
-              worktreePath,
-              baseCommit,
-              gitHardening: REVIEW_GIT_HARDENING,
-              gateSlot: resolved.hostSpec.runner.gateSlot,
-            }),
-          }
-        : {}),
+      ...(gateSlot === undefined
+        ? {}
+        : {
+            testsPassingOnBase: own
+              ? async (headSha: string): Promise<BaseTestRunAnswer> => {
+                  try {
+                    const clonePath = await cloneWithReceivedCommit(attempt, headSha, this.options.clonePathOf);
+                    await assertCloneReadable(executor, clonePath, timeoutMs);
+                    return await baseTestsIn(clonePath, CLONE_GIT_CONFIG_PINS, gateSlot)(headSha);
+                  } catch (error) {
+                    const reason = error instanceof LaneCommitNotReceivedError ? 'head-not-received' : 'host-unanswered';
+                    return { state: 'not-judged', reason };
+                  }
+                }
+              : baseTestsIn(worktreePath, REVIEW_GIT_HARDENING, gateSlot),
+          }),
     };
+  }
+
+  /** The clone that received `commit` from the attempt's own repository; every failure is a typed refusal of the review. */
+  private async receivedClone(attempt: AttemptRecord, commit: string): Promise<string> {
+    try {
+      return await cloneWithReceivedCommit(attempt, commit, this.options.clonePathOf);
+    } catch (error) {
+      const reason = error instanceof LaneCommitNotReceivedError ? error.message : 'The clone of the lane is not known';
+      throw new ReviewTransportError(reason, 'review-input-unreadable');
+    }
   }
 
   /** The ocm-run route for a recorded runner: a review and the usage read (KF-15b) dial the same one. */
@@ -183,17 +229,22 @@ export class AttemptReviewLocator {
     return route;
   }
 
-  private async runGit(
+  private gitInFolder(
     executor: CommandExecutorPort,
     worktreePath: string,
     timeoutMs: number,
     args: readonly string[],
-  ): Promise<string | null> {
+  ): Promise<CommandRunResult> {
+    return executor.run(['env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', worktreePath, ...REVIEW_GIT_HARDENING, ...args], {
+      timeoutMs,
+      maxBufferBytes: MAX_BUFFER_BYTES,
+    });
+  }
+
+  /** The output of one git command, or null when it did not succeed. */
+  private async stdoutOf(git: GitRunner, args: readonly string[]): Promise<string | null> {
     try {
-      const result = await executor.run(['env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', worktreePath, ...REVIEW_GIT_HARDENING, ...args], {
-        timeoutMs,
-        maxBufferBytes: MAX_BUFFER_BYTES,
-      });
+      const result = await git(args);
       if (result.exitCode === 0 && result.error === undefined) {
         return result.stdout;
       }
@@ -208,7 +259,7 @@ export class AttemptReviewLocator {
     worktreePath: string,
     timeoutMs: number,
   ): Promise<string | null> {
-    const stdout = await this.runGit(executor, worktreePath, timeoutMs, ['rev-parse', 'HEAD']);
+    const stdout = await this.stdoutOf((args) => this.gitInFolder(executor, worktreePath, timeoutMs, args), ['rev-parse', 'HEAD']);
     if (stdout === null) {
       return null;
     }
@@ -221,7 +272,7 @@ export class AttemptReviewLocator {
     worktreePath: string,
     timeoutMs: number,
   ): Promise<string | null> {
-    return this.runGit(executor, worktreePath, timeoutMs, ['status', '--porcelain=v1']);
+    return this.stdoutOf((args) => this.gitInFolder(executor, worktreePath, timeoutMs, args), ['status', '--porcelain=v1']);
   }
 
   /**
@@ -230,27 +281,23 @@ export class AttemptReviewLocator {
    * own change, so it reads as a mismatch too.
    */
   private async verifyBase(
-    executor: CommandExecutorPort,
-    worktreePath: string,
-    timeoutMs: number,
+    committedGit: CommittedGit,
     baseCommit: string,
     headSha: string,
   ): Promise<boolean | null> {
     if (!DIFF_SHA_PATTERN.test(baseCommit) || !DIFF_SHA_PATTERN.test(headSha)) {
       return false;
     }
+    const git = await committedGit(headSha);
     try {
-      const ancestor = await executor.run(
-        ['env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', worktreePath, ...REVIEW_GIT_HARDENING, 'merge-base', '--is-ancestor', baseCommit, headSha],
-        { timeoutMs, maxBufferBytes: MAX_BUFFER_BYTES },
-      );
+      const ancestor = await git(['merge-base', '--is-ancestor', baseCommit, headSha]);
       if (ancestor.error !== undefined) {
         return null;
       }
       if (ancestor.exitCode !== 0) {
         return ancestor.exitCode === 1 ? false : null;
       }
-      const merges = await this.runGit(executor, worktreePath, timeoutMs, [
+      const merges = await this.stdoutOf(git, [
         'rev-list', '--merges', '--count', `${baseCommit}..${headSha}`,
       ]);
       if (merges === null) {
@@ -277,16 +324,14 @@ export class AttemptReviewLocator {
   }
 
   private async readDiff(
-    executor: CommandExecutorPort,
-    worktreePath: string,
-    timeoutMs: number,
+    committedGit: CommittedGit,
     fromSha: string,
     toSha: string,
   ): Promise<string | null> {
     if (!DIFF_SHA_PATTERN.test(fromSha) || !DIFF_SHA_PATTERN.test(toSha)) {
       return null;
     }
-    return this.runGit(executor, worktreePath, timeoutMs, [
+    return this.stdoutOf(await committedGit(toSha), [
       '-c',
       'core.quotePath=false',
       'diff',
