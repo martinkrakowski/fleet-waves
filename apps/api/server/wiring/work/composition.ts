@@ -56,6 +56,7 @@ import {
   resolveRunnerCapabilityProfile,
   sha256HexDigest,
   usageRouteForAttempt,
+  laneClonePathFromProfile,
   type AcceptanceAssessmentDelegate,
   type AcceptanceEvidenceDelegate,
   type CancelPreparedAttemptRequest,
@@ -695,6 +696,11 @@ export function createConfiguredWorkComposition(
     executorForRecordedHost: (recorded) => executorForHost.executorForRecordedHost(recorded),
   });
   const artifactPort = new AttemptArtifactAdapter({
+    receivedCommits: {
+      listAttemptsByWorktreePath: (folder) => attemptRepo.listAttemptsByWorktreePath(folder),
+      clonePathOf: (attempt) =>
+        laneClonePathFromProfile({ findWorkOrderById: (id) => workOrderRepo.findWorkOrderById(id), profileRead })(attempt),
+    },
     executor: roleExecutors.worktree,
     executorForRecordedHost: (recorded) => executorForHost.executorForRecordedHost(recorded),
   });

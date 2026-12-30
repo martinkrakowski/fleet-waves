@@ -54,6 +54,7 @@ import { inGatePollSource } from './PassPhaseRecorder.adapter.js';
 import type { ExecutorForRecordedHostResult } from './ExecutorForHost.helper.js';
 import { RECORDED_OBJECTS_GIT_ENV_VARS } from './GitClonePinning.helper.js';
 import { artifactMemoHostKey, type PassScopedArtifactMemo } from './PassScopedArtifactMemo.helper.js';
+import { LaneCommitNotReceivedError, cloneForLaneFolder, runGitInClone, type ReceivedCommitSource } from './ReceivedCommitReads.helper.js';
 import { resolveWorktreeTarget, worktreeRootRefusal } from './WorkspaceAdapter.adapter.js';
 import {
   WORKTREE_ROUND_TAGS,
@@ -88,6 +89,11 @@ export interface AttemptArtifactAdapterOptions {
    * bytes. Omitted, every read runs the command.
    */
   readonly passScopedMemo?: PassScopedArtifactMemo;
+  /**
+   * The attempt records and their clones. The reads at a commit of a lane that works in a repository of its own go to
+   * the clone, by its record. Omitted, every read goes to the folder the caller names.
+   */
+  readonly receivedCommits?: ReceivedCommitSource;
 }
 
 /**
@@ -175,6 +181,17 @@ function briefWriteRefusal(label: 'prose' | 'manifest', write: CommandRunResult)
   if (write.exitCode === 0) return null;
   if (write.exitCode === NOT_PLAIN_EXIT || write.exitCode === FOLDER_AT_NAME_EXIT) return LANE_FOLDER_REFUSAL;
   return `Unable to place brief ${label}: ${write.error ?? write.stderr.trim()}`;
+}
+
+/** The output of a git command that succeeded; any other result throws. */
+function gitStdoutOf(result: CommandRunResult, args: readonly string[], place: string): string {
+  if (result.exitCode !== 0) {
+    throw new Error(
+      `git ${args.join(' ')} failed in ${place}: exit ${String(result.exitCode)}` +
+        (result.stderr.trim() !== '' ? `: ${result.stderr.trim()}` : ''),
+    );
+  }
+  return result.stdout;
 }
 
 /** A valid SHA-256 hex digest: 64 lowercase hexadecimal characters. */
@@ -628,13 +645,32 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
         timeoutMs: GIT_TIMEOUT_MS,
       },
     );
-    if (result.exitCode !== 0) {
-      throw new Error(
-        `git ${args.join(' ')} failed in ${worktreePath}: exit ${String(result.exitCode)}` +
-          (result.stderr.trim() !== '' ? `: ${result.stderr.trim()}` : ''),
-      );
+    return gitStdoutOf(result, args, worktreePath);
+  }
+
+  /**
+   * One read at `commit`: in the clone for a lane that works in a repository of its own, else in the folder. Null when
+   * it failed; a commit the clone has not received throws `LaneCommitNotReceivedError`.
+   */
+  private async readAtCommit(
+    worktreePath: string,
+    commit: string,
+    args: readonly string[],
+    recordedHost: AttemptRunnerRecord | null | undefined,
+  ): Promise<string | null> {
+    try {
+      const executor = this.executorFor(recordedHost);
+      const source = this.options?.receivedCommits;
+      const clonePath = source === undefined ? null : await cloneForLaneFolder(source, worktreePath, recordedHost, commit);
+      return clonePath === null
+        ? await this.runGit(worktreePath, args, executor)
+        : gitStdoutOf(await runGitInClone(executor, clonePath, commit, args, { timeoutMs: GIT_TIMEOUT_MS }), args, clonePath);
+    } catch (error) {
+      if (error instanceof LaneCommitNotReceivedError) {
+        throw error;
+      }
+      return null;
     }
-    return result.stdout;
   }
 
   /** Existence of one absolute path in the worktree's filesystem. */
@@ -1568,9 +1604,9 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
 
   /**
    * KF-33a: the worktree-relative paths changed between the two commits.
-   * A non-hex base or head is refused before any command runs; any throw —
-   * including a non-zero git exit — is swallowed as null so callers fail
-   * closed (every finding stays in scope), never rethrow.
+   * A non-hex base or head is refused before any command runs; a failed read —
+   * including a non-zero git exit — is null so callers fail closed (every
+   * finding stays in scope). Only a commit the clone has not received throws.
    */
   async readChangedPaths(
     worktreePath: string,
@@ -1581,21 +1617,19 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
     if (!COMMIT_HEX.test(baseCommit) || !COMMIT_HEX.test(headCommit)) {
       return null;
     }
-    try {
-      const stdout = await this.runGit(
-        worktreePath,
-        ['diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', baseCommit, headCommit, '--'],
-        this.executorFor(recordedHost),
-      );
-      return stdout.split('\0').slice(0, -1);
-    } catch {
-      return null;
-    }
+    const stdout = await this.readAtCommit(
+      worktreePath,
+      headCommit,
+      ['diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', baseCommit, headCommit, '--'],
+      recordedHost,
+    );
+    return stdout === null ? null : stdout.split('\0').slice(0, -1);
   }
 
   /**
    * The lines that differ between the two commits, on the new side. A non-hex commit is refused before any command
-   * runs; a failed command, output over the limit and output that cannot be read whole are null, never a throw.
+   * runs; a failed command, output over the limit and output that cannot be read whole are null. Only a commit the clone has not
+   * received throws.
    */
   async readChangedLineRanges(
     worktreePath: string,
@@ -1606,22 +1640,19 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
     if (!COMMIT_HEX.test(baseCommit) || !COMMIT_HEX.test(headCommit)) {
       return null;
     }
-    try {
-      const stdout = await this.runGit(
-        worktreePath,
-        [
-          'diff', '--unified=0', '--no-color', '--no-renames', '--no-ext-diff', '--no-textconv',
-          '--src-prefix=a/', '--dst-prefix=b/', baseCommit, headCommit, '--',
-        ],
-        this.executorFor(recordedHost),
-      );
-      return changedLineRangesOf(stdout);
-    } catch {
-      return null;
-    }
+    const stdout = await this.readAtCommit(
+      worktreePath,
+      headCommit,
+      [
+        'diff', '--unified=0', '--no-color', '--no-renames', '--no-ext-diff', '--no-textconv',
+        '--src-prefix=a/', '--dst-prefix=b/', baseCommit, headCommit, '--',
+      ],
+      recordedHost,
+    );
+    return stdout === null ? null : changedLineRangesOf(stdout);
   }
 
-  /** The exact tracked paths at a commit (`git ls-tree`); any throw or a non-hex commit is null (fail closed). */
+  /** The exact tracked paths at a commit (`git ls-tree`); a failed read or a non-hex commit is null (fail closed). */
   async readTrackedPaths(
     worktreePath: string,
     headCommit: string,
@@ -1630,19 +1661,16 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
     if (!COMMIT_HEX.test(headCommit)) {
       return null;
     }
-    try {
-      const stdout = await this.runGit(
-        worktreePath,
-        ['ls-tree', '-r', '-z', '--name-only', '--full-tree', headCommit, '--'],
-        this.executorFor(recordedHost),
-      );
-      return stdout.split('\0').slice(0, -1);
-    } catch {
-      return null;
-    }
+    const stdout = await this.readAtCommit(
+      worktreePath,
+      headCommit,
+      ['ls-tree', '-r', '-z', '--name-only', '--full-tree', headCommit, '--'],
+      recordedHost,
+    );
+    return stdout === null ? null : stdout.split('\0').slice(0, -1);
   }
 
-  /** CRI C7: the line count of a tracked file at a commit (`git cat-file blob`); any throw, a non-hex commit or a path with a control character is null. */
+  /** CRI C7: the line count of a tracked file at a commit (`git cat-file blob`); a failed read, a non-hex commit or a path with a control character is null. */
   async readFileLineCount(
     worktreePath: string,
     headCommit: string,
@@ -1652,19 +1680,16 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
     if (!COMMIT_HEX.test(headCommit) || relativePath === '' || relativePath.includes('\0') || relativePath.includes('\n')) {
       return null;
     }
-    try {
-      const stdout = await this.runGit(
-        worktreePath,
-        ['cat-file', 'blob', `${headCommit}:${relativePath}`],
-        this.executorFor(recordedHost),
-      );
-      if (stdout === '') {
-        return 0;
-      }
-      const newlines = stdout.split('\n').length - 1;
-      return stdout.endsWith('\n') ? newlines : newlines + 1;
-    } catch {
-      return null;
+    const stdout = await this.readAtCommit(
+      worktreePath,
+      headCommit,
+      ['cat-file', 'blob', `${headCommit}:${relativePath}`],
+      recordedHost,
+    );
+    if (stdout === null || stdout === '') {
+      return stdout === null ? null : 0;
     }
+    const newlines = stdout.split('\n').length - 1;
+    return stdout.endsWith('\n') ? newlines : newlines + 1;
   }
 }

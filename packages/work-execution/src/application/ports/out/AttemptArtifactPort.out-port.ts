@@ -107,6 +107,11 @@ export type ArtifactManifestRemovalCheckResult =
   | ArtifactManifestVerdict
   | { readonly outcome: 'unknown'; readonly reason: string };
 
+/**
+ * The four reads at a commit (`readChangedPaths`, `readChangedLineRanges`, `readTrackedPaths`, `readFileLineCount`) are
+ * made in the project's clone when the recorded folder is a repository of its own. They then reject with an error named
+ * `LaneCommitNotReceivedError` for a head the clone has not received; it is never null and never an empty answer.
+ */
 export interface AttemptArtifactPort {
   /** Verify candidate paths are ignored before placing anything in the worktree. */
   verifyIgnoredPaths(request: VerifyIgnoredPathsRequest): Promise<VerifyIgnoredPathsResult>;
