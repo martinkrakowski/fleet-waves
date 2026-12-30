@@ -22,6 +22,10 @@
  * (`DuplicateJournalEntryError`) rejects a second concurrent pass before any workspace mutation.
  * Resume and fix rounds also run serialised under the conductor lock.
  *
+ * A lane folder that is a git repository of its own, by the attempt's record, takes the same steps with the calls of
+ * `resume-own-lane.ts` in place of `createWorktreeFromRef`. For such a lane a resume also looks at the folder when there
+ * is no release to make good. When it is gone, a `worktree-released/v1` entry is written first and then recreated.
+ *
  * Never throws: every outbound call runs under a deadline and a `try/catch`,
  * every workspace answer is read once through `snapshotPlainData`, and every
  * failure is a typed refusal.
@@ -39,6 +43,7 @@ import {
   formatWorktreeRecreateFinishDetail,
   isZonedInstant,
   latestWorktreeReleasedFactOf,
+  parkReleaseBranchFor,
   openWorktreeRecreateIntentOf,
   snapshotWorktreeJournal,
   unfinishedWorktreeRecreateOf,
@@ -54,6 +59,8 @@ import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out
 import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
 import { PARK_PATCH_SUFFIX } from './advance-lane-run/park-preserve.js';
+import { finishReplacement, lostLaneEntry, lostOwnLane, placeOwnLane, resumedOwnLane } from './resume-own-lane.js';
+import type { OwnLaneResumePort, ResumedOwnLane } from './resume-own-lane.js';
 
 /**
  * The workspace side of a recreate. Structural and optional until the adapter
@@ -126,10 +133,13 @@ export interface ResumeRecreateWorkspace {
 
 export interface ResumeRecreateDependencies {
   readonly executionJournal: Pick<ExecutionJournalPort, 'listJournalEntriesForAttempt' | 'appendJournalEntry'>;
-  readonly attemptRepo: Pick<AttemptRepositoryPort, 'findAttemptById'>;
+  /** `saveAttempt` records the end of a replacement that a resume finishes for a lane repository. */
+  readonly attemptRepo: Pick<AttemptRepositoryPort, 'findAttemptById'> & Partial<Pick<AttemptRepositoryPort, 'saveAttempt'>>;
   readonly workOrderRepo?: Pick<WorkOrderRepositoryPort, 'findWorkOrderById'>;
   readonly profileRead?: ProjectProfileReadPort;
   readonly workspace?: ResumeRecreateWorkspace;
+  /** Works on the lanes whose record says that they have a repository of their own. Without it they are refused. */
+  readonly laneRepository?: OwnLaneResumePort;
   /** The trusted Proxy detector, passed in by infrastructure. */
   readonly isProxy: IsProxy;
   /** The deadline of one journal or repository read or write. Default 15 s. */
@@ -147,6 +157,8 @@ export interface ResumeRecreateRun {
   readonly runId: string;
   readonly workOrderId: string;
   readonly attemptIds: readonly string[];
+  /** Given by the resume of a parked run, and by nothing else: with the branch of the run's record. */
+  readonly resume?: { readonly branchName: string | undefined };
 }
 
 export type RecreateReleasedWorktreeResult =
@@ -212,18 +224,111 @@ async function recreate(
   }
   const latest = latestWorktreeReleasedFactOf(journal, run.runId);
   if (latest.kind === 'none') {
-    return NOT_RELEASED;
+    return resumeUnreleased(deps, run, journal, null, nowIso);
   }
   if (latest.kind === 'refused') {
     return refuse(latest.reason);
   }
   const fact = latest.fact;
   const gate = recreateStateGate(journal, fact, nowIso);
+  if (gate?.kind === 'not-released') {
+    return resumeUnreleased(deps, run, journal, fact, nowIso);
+  }
   const pass: RecreatePass = { deps, run, fact, nowIso, limit, wsLimit };
   if (gate === null) {
     return beginRecreate(pass);
   }
   return gate.kind === 'finish' ? finishRecreate(pass, journal, gate.intent) : gate;
+}
+
+/**
+ * A run with no release to make good. For a worktree that is the whole answer. A lane repository is looked at when the
+ * run resumes: one that is there must be the recorded one, one that is gone is recorded as released and made again.
+ * `released` is the newest release, which was made good before.
+ */
+async function resumeUnreleased(
+  deps: ResumeRecreateDependencies,
+  run: ResumeRecreateRun,
+  journal: readonly unknown[],
+  released: WorktreeReleasedFact | null,
+  nowIso: string,
+): Promise<RecreateReleasedWorktreeResult> {
+  const limit = deps.storeCallTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
+  const wsLimit = deps.workspaceCallTimeoutMs ?? limit;
+  const attempt = run.resume === undefined ? null : await newestAttempt(deps, run, limit);
+  if (attempt === null || plainRecord(attempt['laneFolder'], deps.isProxy)?.['form'] !== 'own') {
+    return NOT_RELEASED;
+  }
+  const { id, worktreePath } = attempt;
+  const branch = parkReleaseBranchFor(run.runId, run.resume?.branchName);
+  if (!branch.ok || typeof id !== 'string' || typeof worktreePath !== 'string') {
+    return refuse('record-malformed');
+  }
+  const scope = await loadScope(deps, run, { attemptId: id, worktreePath, branchName: branch.branchName }, limit);
+  if (scope.kind === 'refused') {
+    return scope;
+  }
+  const { own, clonePath, branchName, recordedHost } = scope;
+  const readRefHead = deps.workspace?.readRefHead?.bind(deps.workspace);
+  if (own === null || readRefHead === undefined) {
+    return refuse('not-configured');
+  }
+  const found = await lostOwnLane(
+    own, run.runId, { journal, released }, () => readRefHead({ clonePath, branchName, recordedHost }), nowIso, deps.isProxy, throwing(wsLimit),
+  );
+  if (found === 'present') {
+    const finished = await withFinishedReplacement(deps, run, scope, nowIso, limit, wsLimit);
+    return finished.kind === 'refused' ? finished : NOT_RELEASED;
+  }
+  if ('refused' in found) {
+    return refuse(`lane-repository:${found.refused}`);
+  }
+  const entry = lostLaneEntry(own.attempt, found);
+  if (entry === null) {
+    return refuse('record-malformed');
+  }
+  const appended = await call(limit, () => deps.executionJournal.appendJournalEntry(entry));
+  return appended.ok ? beginRecreate({ deps, run, fact: found, nowIso, limit, wsLimit }) : refuse(appended.reason);
+}
+
+/** The run's newest attempt that exists; null also when it cannot be read, which the steps after a resume judge. */
+async function newestAttempt(deps: ResumeRecreateDependencies, run: ResumeRecreateRun, limit: number): Promise<Record<string, unknown> | null> {
+  for (const attemptId of [...run.attemptIds].reverse()) {
+    const found = await call(limit, () => deps.attemptRepo.findAttemptById(attemptId));
+    if (!found.ok) {
+      return null;
+    }
+    if (found.value !== null) {
+      return plainRecord(found.value, deps.isProxy);
+    }
+  }
+  return null;
+}
+
+/** `call` for the steps of a lane repository, which take a call that throws when there is no answer. */
+const throwing = (limit: number) => async <T>(work: () => Promise<T>): Promise<T> => {
+  const called = await call(limit, work);
+  if (!called.ok) {
+    throw new Error(called.reason);
+  }
+  return called.value;
+};
+
+/** The scope once no replacement of the lane's commit is unfinished. Only a resume finishes one. */
+async function withFinishedReplacement(
+  deps: ResumeRecreateDependencies,
+  run: ResumeRecreateRun,
+  scope: Scope,
+  nowIso: string,
+  limit: number,
+  wsLimit: number,
+): Promise<Scope | Refused> {
+  if (scope.own === null) {
+    return scope;
+  }
+  const save = run.resume === undefined ? undefined : deps.attemptRepo.saveAttempt?.bind(deps.attemptRepo);
+  const own = await finishReplacement(scope.own, run.runId, save, nowIso, throwing(wsLimit), throwing(limit));
+  return typeof own === 'string' ? refuse(`lane-repository:${own}`) : { ...scope, own };
 }
 
 /** The first recreate of a release fact: every check, the intent, the workspace steps, the completion. */
@@ -233,7 +338,8 @@ async function beginRecreate(pass: RecreatePass): Promise<RecreateReleasedWorktr
   if (ws === null) {
     return refuse('not-configured');
   }
-  const scope = await loadScope(deps, run, fact, limit);
+  const loaded = await loadScope(deps, run, fact, limit);
+  const scope = loaded.kind === 'refused' ? loaded : await withFinishedReplacement(deps, run, loaded, nowIso, limit, wsLimit);
   if (scope.kind === 'refused') {
     return scope;
   }
@@ -319,7 +425,8 @@ async function finishRecreate(
   if (ws === null) {
     return refuse('not-configured');
   }
-  const scope = await loadScope(deps, run, fact, limit);
+  const loaded = await loadScope(deps, run, fact, limit);
+  const scope = loaded.kind === 'refused' ? loaded : await withFinishedReplacement(deps, run, loaded, nowIso, limit, wsLimit);
   if (scope.kind === 'refused') {
     return scope;
   }
@@ -467,6 +574,10 @@ async function checkRefHead(
   }
   const headSha = head.answer['headSha'];
   if (headSha === null) {
+    if (scope.own !== null && fact.headSha === scope.own.lane.target.baseCommit) {
+      // The clone gets the branch of a lane repository with its first commit, or when the folder is made again.
+      return null;
+    }
     return refuse('ref-missing');
   }
   if (typeof headSha !== 'string') {
@@ -484,10 +595,15 @@ async function mutateWorktree(
   limit: number,
 ): Promise<Refused | null> {
   const { clonePath, worktreeRoot, branchName, recordedHost } = scope;
-  const created = await answerOf(limit, deps.isProxy, () =>
-    ws.createWorktreeFromRef({ clonePath, worktreeRoot, worktreePath: fact.worktreePath, branchName, expectedHead: fact.headSha, recordedHost }),
-  );
-  const createdRefusal = stepRefusal(created, 'recreated', 'recreate-failed');
+  const createdRefusal = scope.own !== null
+    ? await placeOwn(scope.own, fact, true, limit)
+    : stepRefusal(
+        await answerOf(limit, deps.isProxy, () =>
+          ws.createWorktreeFromRef({ clonePath, worktreeRoot, worktreePath: fact.worktreePath, branchName, expectedHead: fact.headSha, recordedHost }),
+        ),
+        'recreated',
+        'recreate-failed',
+      );
   if (createdRefusal !== null) {
     return createdRefusal;
   }
@@ -508,14 +624,23 @@ async function mutateWorktree(
   return stepRefusal(installed, 'installed', 'install-failed');
 }
 
-/** Adopt or create the worktree, repeat the patch and registration idempotently, then install. */
-async function mutateWorktreeAgain(
+/** The lane repository at the release's head; a refusal or null. `clean`: a folder that is there must hold nothing else. */
+async function placeOwn(own: ResumedOwnLane, fact: WorktreeReleasedFact, clean: boolean, limit: number): Promise<Refused | null> {
+  const stopped = await placeOwnLane(own, fact.headSha, clean, throwing(limit));
+  return stopped === null ? null : refuse(`lane-repository:${stopped}`);
+}
+
+/** Adopt the worktree that is there, or create it; a refusal or null. Without a saved patch it must be clean. */
+async function adoptOrCreate(
   deps: ResumeRecreateDependencies,
   ws: ConfiguredWorkspace,
   scope: Scope,
   fact: WorktreeReleasedFact,
   limit: number,
 ): Promise<Refused | null> {
+  if (scope.own !== null) {
+    return placeOwn(scope.own, fact, fact.patchPath === null, limit);
+  }
   const { clonePath, worktreeRoot, branchName, recordedHost } = scope;
   const created = await answerOf(limit, deps.isProxy, () =>
     ws.createWorktreeFromRef({
@@ -532,8 +657,21 @@ async function mutateWorktreeAgain(
   if (createdRefusal !== null) {
     return createdRefusal;
   }
-  if (fact.patchPath === null && !(created.ok && created.answer['clean'] === true)) {
-    return refuse('recreate-failed');
+  return fact.patchPath === null && !(created.ok && created.answer['clean'] === true) ? refuse('recreate-failed') : null;
+}
+
+/** Adopt or create the worktree, repeat the patch and registration idempotently, then install. */
+async function mutateWorktreeAgain(
+  deps: ResumeRecreateDependencies,
+  ws: ConfiguredWorkspace,
+  scope: Scope,
+  fact: WorktreeReleasedFact,
+  limit: number,
+): Promise<Refused | null> {
+  const { recordedHost } = scope;
+  const createdRefusal = await adoptOrCreate(deps, ws, scope, fact, limit);
+  if (createdRefusal !== null) {
+    return createdRefusal;
   }
   const patchPath = fact.patchPath;
   if (patchPath !== null) {
@@ -576,6 +714,8 @@ interface Scope {
   readonly recordedHost: AttemptRunnerRecord;
   readonly attemptBaseCommit: string;
   readonly workOrderId: string;
+  /** Null for a worktree. */
+  readonly own: ResumedOwnLane | null;
 }
 
 /**
@@ -585,7 +725,7 @@ interface Scope {
 async function loadScope(
   deps: ResumeRecreateDependencies,
   run: ResumeRecreateRun,
-  fact: WorktreeReleasedFact,
+  fact: Pick<WorktreeReleasedFact, 'attemptId' | 'worktreePath' | 'branchName'>,
   limit: number,
 ): Promise<Scope | Refused> {
   if (deps.workOrderRepo === undefined || deps.profileRead === undefined) {
@@ -641,8 +781,15 @@ async function loadScope(
   ) {
     return refuse('record-malformed');
   }
+  const own = resumedOwnLane(attempt, deps.laneRepository, {
+    clonePath, worktreeRoot, branchName: fact.branchName, repositoryAddress: view?.['repository'], recordedHost,
+  });
+  if (typeof own === 'string') {
+    return refuse(own);
+  }
   return {
     kind: 'scope',
+    own,
     clonePath,
     worktreeRoot,
     branchName: fact.branchName,
