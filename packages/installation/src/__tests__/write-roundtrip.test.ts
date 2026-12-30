@@ -256,6 +256,7 @@ const fullV2File = {
       reviewQueueCap: true,
       ciRerunFailedOnce: true,
       salvageResume: true,
+      laneRepository: 'own',
       orchestratorTick: {
         mode: 'shadow',
         actEnabled: false,

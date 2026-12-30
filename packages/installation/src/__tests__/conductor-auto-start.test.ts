@@ -96,6 +96,7 @@ const RESOLVED_WITHOUT_CONDUCTOR = {
   reviewQueueCap: false,
   ciRerunFailedOnce: false,
   salvageResume: false,
+  laneRepository: 'worktree',
   orchestratorTick: {
     mode: 'off',
     actEnabled: false,
