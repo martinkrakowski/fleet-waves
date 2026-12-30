@@ -11,6 +11,7 @@ import { LANE_RECEIVE_REFUSALS, type LaneReceiveRefusal, type LaneRunRecord } fr
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import { parkReleaseBranchFor } from '../../../domain/park-release.js';
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
+import { changedNothingSinceBase, keptStopReason } from '../CollectAttemptArtifactsUseCase.use-case.js';
 import { oversizeDetailToPark } from './collect-gate.js';
 import { conductedRunnerOf } from './conducted-host.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
@@ -23,7 +24,7 @@ type ReceivePorts = Required<
 >;
 
 type ReceiveAnswer =
-  | { readonly kind: 'received' }
+  | { readonly kind: 'received'; readonly attempt: AttemptRecord }
   | { readonly kind: 'refused'; readonly refusal: LaneReceiveRefusal }
   | { readonly kind: 'unknown'; readonly detail: string };
 
@@ -64,7 +65,8 @@ export async function performReceive(
 /**
  * The receive body after its intent. Every step of it can be repeated, so the reconcile of an interrupted receive runs
  * it again under the same key: a commit the clone already has is answered the same way, and a record that already names
- * it needs no call. The size check of a collected head runs here because only now the clone can measure it.
+ * it needs no call. Two checks of a collected head run here because only now the clone can answer them: whether a first
+ * round changed anything, and its size.
  */
 export async function runReceiveBody(
   ctx: AdvanceStepContext,
@@ -92,7 +94,7 @@ export async function runReceiveBody(
       : refusedResult(refusal);
   };
   const answer = folder.receivedHead === head
-    ? ({ kind: 'received' } as const)
+    ? ({ kind: 'received', attempt: latest } as const)
     : await receiveHead(ctx, ports, record, latest, folder, head, request.nowIso);
   if (answer.kind === 'refused') {
     // The next pass parks on this result, so a crash in between loses nothing.
@@ -102,7 +104,12 @@ export async function runReceiveBody(
     // Final for its key: another try gets the next retry key.
     return finish('completed', 'receive-unknown', answer.detail);
   }
-  const oversize = await oversizeDetailToPark(ctx, record, gathered, latest, head);
+  if (await changedNothingSinceBase(ctx.deps.artifactPort, answer.attempt, head)) {
+    // The next pass ends the round as it does for any lane whose collection found no result.
+    await recordNoResult(ctx, answer.attempt, request.nowIso);
+    return finish('completed', 'lane-received', null);
+  }
+  const oversize = await oversizeDetailToPark(ctx, record, gathered, answer.attempt, head);
   if (oversize === null) {
     return finish('completed', 'lane-received', null);
   }
@@ -110,6 +117,20 @@ export async function runReceiveBody(
   return journalled.outcome === 'acted'
     ? performPark(ctx, record, 'diff-too-large', null, gathered.facts.state, request)
     : journalled;
+}
+
+/**
+ * Record a first round that changed nothing as collection does. A save that fails is thrown and leaves the intent open:
+ * a result would let the next pass take the round for one with a change.
+ */
+async function recordNoResult(ctx: AdvanceStepContext, attempt: AttemptRecord, nowIso: string): Promise<void> {
+  await ctx.deps.attemptRepo.saveAttempt({
+    ...attempt,
+    outcome: 'no-commit',
+    stopReason: keptStopReason(attempt.stopReason, 'no-commit'),
+    revision: (attempt.revision ?? 0) + 1,
+    updatedAtIso: nowIso,
+  });
 }
 
 /** Receive exactly `head` and record it. The clone is asked only when the lane still stands at that commit. */
@@ -147,18 +168,19 @@ async function receiveHead(
   } catch {
     return unknown('no-answer');
   }
+  const attempt: AttemptRecord = {
+    ...latest,
+    laneFolder: { ...folder, receivedHead: head },
+    revision: (latest.revision ?? 0) + 1,
+    updatedAtIso: nowIso,
+  };
   try {
-    await ctx.deps.attemptRepo.saveAttempt({
-      ...latest,
-      laneFolder: { ...folder, receivedHead: head },
-      revision: (latest.revision ?? 0) + 1,
-      updatedAtIso: nowIso,
-    });
+    await ctx.deps.attemptRepo.saveAttempt(attempt);
   } catch {
     // The clone has the commit; the next try is answered `already-received` and records it.
     return unknown('record-not-saved');
   }
-  return { kind: 'received' };
+  return { kind: 'received', attempt };
 }
 
 /** What the port needs to know, from the run, the attempt and the project's profile; null when any of it is missing. */

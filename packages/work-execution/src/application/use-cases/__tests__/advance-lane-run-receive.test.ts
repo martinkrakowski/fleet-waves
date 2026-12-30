@@ -85,14 +85,14 @@ async function setup(attempts: readonly AttemptRecord[], answers: Answer[] = [RE
   /** What reached a port, in order. */
   const log: string[] = [];
   const requests: ReceiveLaneCommitRequest[] = [];
-  const lane = { head: laneHead, changedLines: 1 };
+  const lane: { head: string; changedLines: number; changedPaths: string[] | null } = { head: laneHead, changedLines: 1, changedPaths: ['src/a.ts'] };
   const deps: Deps = {
     runRepo, runJournal, attemptRepo, newUlid, isProxy: types.isProxy, executionJournal: new ExecutionJournalAdapter(),
     artifactPort: {
       readBriefManifest: async () => MANIFEST,
       readBriefFile: async () => PROSE,
       verifyArtifactManifest: async () => ({ outcome: 'sealed' }) as never,
-      readChangedPaths: async () => { log.push('changed-paths'); return ['src/a.ts']; },
+      readChangedPaths: async (_folder, from, to) => { log.push(`changed-paths ${from.slice(0, 4)}..${to.slice(0, 4)}`); return lane.changedPaths; },
     },
     reconcileAttempt: { reconcileAttempt: async () => { throw new Error('not expected'); } },
     admission: { admit: async () => ({ outcome: 'admitted' }) },
@@ -131,6 +131,7 @@ async function setup(attempts: readonly AttemptRecord[], answers: Answer[] = [RE
     deps, log, requests, lane, runRepo,
     advance: (extra: Partial<AdvanceLaneRunRequest> = {}) =>
       new AdvanceLaneRunUseCase(deps).advanceLaneRun({ runId: RUN, lease: { holderId: 'driver', fence: 1 }, halted: false, nowIso: NOW, ...extra }),
+    attempt: async () => attemptRepo.findAttemptById(attempts.at(-1)!.id),
     folder: async () => (await attemptRepo.findAttemptById(attempts.at(-1)!.id))?.laneFolder,
     parked: async () => (await runRepo.get(RUN))?.parked,
     /** The entries this test's passes wrote, without ids and times. */
@@ -153,7 +154,7 @@ describe('receiving the collected head of a lane repository', () => {
     const run = await ownLane();
     expect(await run.advance()).toEqual(acted('completed', 'lane-received'));
     expect(run.requests).toEqual([TARGET]);
-    expect(run.log).toEqual([`inspect ${PATH}`, 'receive', 'measure aaaa']);
+    expect(run.log).toEqual([`inspect ${PATH}`, 'receive', 'changed-paths bbbb..aaaa', 'measure aaaa']);
     expect(await run.folder()).toEqual({ ...OWN, receivedHead: HEAD });
     expect(await run.advance()).toEqual({ outcome: 'entered', state: 'gating' });
     expect(run.requests).toHaveLength(1);
@@ -191,7 +192,7 @@ describe('receiving the collected head of a lane repository', () => {
     expect(await run.advance()).toMatchObject({ step: 'collect', reasonCode: 'collected' });
     expect(run.log).toEqual([]);
     expect(await run.advance()).toEqual(acted('completed', 'lane-received'));
-    expect(run.log).toEqual([`inspect ${PATH}`, 'receive', 'measure aaaa']);
+    expect(run.log).toEqual([`inspect ${PATH}`, 'receive', 'changed-paths bbbb..aaaa', 'measure aaaa']);
   });
 
   it('receives nothing for a round without a new commit', async () => {
@@ -266,14 +267,108 @@ describe('receiving the collected head of a lane repository', () => {
     expect(await run.advance()).toMatchObject({ outcome: 'parked', reason: 'ambiguous' });
   });
 
-  it('stops asking once every retry key is used', async () => {
+  it('receives the head when the clone answers after more outage parks than one key digit counts', async () => {
+    const outage: Answer = { outcome: 'unknown', reason: 'host-unresolved' };
+    const run = await ownLane([...Array.from({ length: 12 }, () => outage), RECEIVED]);
+    for (let parks = 1; parks <= 4; parks += 1) {
+      for (let tries = 0; tries < 3; tries += 1) {
+        expect(await run.advance()).toMatchObject({ outcome: 'acted', reasonCode: 'receive-unknown' });
+      }
+      expect(await run.advance()).toEqual({ outcome: 'parked', reason: 'ambiguous', qualifier: 'receive' });
+      expect(run.requests).toHaveLength(parks * 3);
+      await run.resume();
+    }
+    expect(await run.advance()).toEqual(acted('completed', 'lane-received', `${KEY}/retry12`));
+    expect(await run.folder()).toEqual({ ...OWN, receivedHead: HEAD });
+    expect(await run.advance()).toEqual({ outcome: 'entered', state: 'gating' });
+  });
+
+  it('asks a hundred times at most for one head, then parks after every resume', async () => {
     const run = await ownLane([{ outcome: 'unknown', reason: 'host-unresolved' }]);
-    for (let parks = 0; parks < 5; parks += 1) {
+    for (let parks = 0; parks < 35; parks += 1) {
       while ((await run.advance()).outcome === 'acted');
       await run.resume();
     }
     expect(await run.advance()).toMatchObject({ outcome: 'parked', reason: 'ambiguous', qualifier: 'receive' });
-    expect(run.requests).toHaveLength(10);
+    expect(run.requests).toHaveLength(100);
+  });
+
+  it.each<[string, Answer, number]>([
+    ['a refusal', { outcome: 'refused', reason: 'too-large' }, 1],
+    ['three unknown answers', { outcome: 'unknown', reason: 'host-unresolved' }, 3],
+  ])('tries again at the first resume after %s when the park was saved and not journalled', async (_name, answer, tries) => {
+    const run = await ownLane([...Array.from({ length: tries }, () => answer), RECEIVED]);
+    for (let index = 0; index < tries; index += 1) {
+      await run.advance();
+    }
+    const journal = run.deps.runJournal;
+    run.deps.runJournal = new Proxy(journal, {
+      get: (target, key) => key === 'append'
+        ? async () => { throw new Error('crash'); }
+        : (Reflect.get(target, key) as () => unknown).bind(target),
+    });
+    await expect(run.advance()).rejects.toThrow('crash');
+    run.deps.runJournal = journal;
+    expect(await run.parked()).toMatchObject({ parkedFrom: 'collecting' });
+    // No resume is taken before the next pass has written the missing entry.
+    await expect(run.resume()).rejects.toThrow();
+    expect(await run.advance()).toEqual({ outcome: 'repaired', state: 'parked' });
+    await run.resume();
+    expect(await run.advance()).toEqual(acted('completed', 'lane-received', `${KEY}/retry${tries}`));
+    expect(run.requests).toHaveLength(tries + 1);
+  });
+
+  it('ends a first round whose commits change nothing as one without a commit, before the gate', async () => {
+    const run = await ownLane();
+    run.lane.changedPaths = [];
+    expect(await run.advance()).toEqual(acted('completed', 'lane-received'));
+    expect(run.log).toEqual([`inspect ${PATH}`, 'receive', 'changed-paths bbbb..aaaa']);
+    expect(await run.attempt()).toMatchObject({
+      state: 'collected', outcome: 'no-commit', stopReason: 'no-commit', artifacts: { commitsSinceBase: [HEAD] },
+      laneFolder: { ...OWN, receivedHead: HEAD },
+    });
+    expect(await run.advance()).toEqual({ outcome: 'entered', state: 'seat-failed' });
+    expect(await run.written()).toEqual([`intent ${KEY}`, `result ${KEY} completed lane-received`, 'conduct seat-failed']);
+  });
+
+  it('keeps the reason a first round stopped for when its commits change nothing', async () => {
+    const run = await setup([attemptOf({ laneFolder: OWN, stopReason: 'length' })]);
+    run.lane.changedPaths = [];
+    await run.advance();
+    expect(await run.attempt()).toMatchObject({ outcome: 'no-commit', stopReason: 'length' });
+    expect(await run.advance()).toEqual({ outcome: 'entered', state: 'seat-failed' });
+  });
+
+  it('goes to the gate when it cannot be read whether the first round changed anything', async () => {
+    const run = await ownLane();
+    run.lane.changedPaths = null;
+    expect(await run.advance()).toEqual(acted('completed', 'lane-received'));
+    expect(await run.attempt()).toMatchObject({ outcome: 'done', stopReason: 'none' });
+    expect(await run.advance()).toEqual({ outcome: 'entered', state: 'gating' });
+  });
+
+  it('finds a first round that changed nothing after a crash between the two saves of its record', async () => {
+    const run = await ownLane();
+    run.lane.changedPaths = [];
+    const { attemptRepo } = run.deps;
+    let saves = 0;
+    run.deps.attemptRepo = new Proxy(attemptRepo, {
+      get: (target, key) => key === 'saveAttempt'
+        ? async (record: AttemptRecord) => {
+          saves += 1;
+          if (saves === 2) {
+            throw new Error('crash');
+          }
+          return target.saveAttempt(record);
+        }
+        : (Reflect.get(target, key) as () => unknown).bind(target),
+    });
+    await expect(run.advance()).rejects.toThrow('crash');
+    expect(await run.attempt()).toMatchObject({ outcome: 'done', laneFolder: { receivedHead: HEAD } });
+    run.deps.attemptRepo = attemptRepo;
+    expect(await run.advance()).toEqual(acted('completed', 'lane-received'));
+    expect(run.requests).toHaveLength(1);
+    expect(await run.advance()).toEqual({ outcome: 'entered', state: 'seat-failed' });
   });
 
   it.each<[string, string, (run: Fixture) => void]>([

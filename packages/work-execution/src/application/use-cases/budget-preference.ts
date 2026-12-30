@@ -5,18 +5,53 @@
  * rests no seat: the hard bars are read elsewhere.
  */
 
+import type { AttemptRecord } from '../../domain/execution-records.js';
 import { budgetRestingSeats } from '../../domain/seat-daily-budget.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { SeatCatalogPort } from '../ports/out/SeatCatalogPort.out-port.js';
 
+export const DEFAULT_BUDGET_ATTEMPT_LOOKUP_TIMEOUT_MS = 5_000;
+export const MAX_BUDGET_ATTEMPT_LOOKUP_TIMEOUT_MS = 60_000;
+const TIMED_OUT = Symbol('budget-attempt-lookup-timed-out');
+
 export type BudgetRestingResolver = () => Promise<readonly string[]>;
+
+function resolveTimeoutMs(timeoutMs: number | undefined): number {
+  if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return DEFAULT_BUDGET_ATTEMPT_LOOKUP_TIMEOUT_MS;
+  }
+  return Math.min(timeoutMs, MAX_BUDGET_ATTEMPT_LOOKUP_TIMEOUT_MS);
+}
+
+async function listAttemptsWithinDeadline(
+  attempts: Pick<AttemptRepositoryPort, 'listAllAttempts'>,
+  timeoutMs: number,
+): Promise<readonly AttemptRecord[] | typeof TIMED_OUT> {
+  const lookup = Promise.resolve().then(() => attempts.listAllAttempts());
+  // A rejection arriving after the deadline has already fired must stay silent.
+  lookup.catch(() => undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<typeof TIMED_OUT>((resolve) => {
+    timer = setTimeout(() => resolve(TIMED_OUT), timeoutMs);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([lookup, deadline]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
 
 /** The seats over their daily request budget at the configured clock, or none when the reads are unusable. */
 export function budgetRestingResolver(deps: {
   readonly seatCatalog?: Pick<SeatCatalogPort, 'readSeatCatalog'>;
   readonly attempts: Pick<AttemptRepositoryPort, 'listAllAttempts'>;
   readonly nowIso: () => string;
+  readonly timeoutMs?: number;
 }): BudgetRestingResolver {
+  const effectiveTimeoutMs = resolveTimeoutMs(deps.timeoutMs);
   return async () => {
     if (deps.seatCatalog === undefined) {
       return [];
@@ -26,11 +61,14 @@ export function budgetRestingResolver(deps: {
       if (read.outcome !== 'ok') {
         return [];
       }
-      const attempts = await deps.attempts.listAllAttempts();
+      const outcome = await listAttemptsWithinDeadline(deps.attempts, effectiveTimeoutMs);
+      if (outcome === TIMED_OUT) {
+        return [];
+      }
       return [
         ...budgetRestingSeats({
           seats: read.catalog.seats ?? [],
-          attempts,
+          attempts: outcome,
           nowIso: deps.nowIso(),
         }).keys(),
       ];

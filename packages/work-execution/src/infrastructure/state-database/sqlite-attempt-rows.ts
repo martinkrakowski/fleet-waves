@@ -129,42 +129,79 @@ function dataVersionOf(answer: unknown): number | null {
   return typeof version === 'number' && Number.isSafeInteger(version) && version >= 0 ? version : null;
 }
 
+/** A recorded folder without slashes at its end, the form in which folders are compared. */
+export function worktreePathKey(worktreePath: unknown): string | null {
+  // An old record can lack the field. It is still listed, and belongs to no folder.
+  if (typeof worktreePath !== 'string') return null;
+  let end = worktreePath.length;
+  while (end > 0 && worktreePath[end - 1] === '/') end -= 1;
+  return worktreePath.slice(0, end);
+}
+
 /** The last full list of one handle, as text, with the two numbers it was read under. */
 interface KeptList {
   readonly dataVersion: number;
   readonly writeCount: number;
   readonly texts: readonly string[];
+  /** The folder key of each text, so that a read of one folder parses only its own records. */
+  readonly folders: readonly (string | null)[];
 }
 
 const KEPT_LISTS = new WeakMap<StateDatabase, KeptList>();
 
 /**
- * Every record, as `readAllAttemptRows` gives them, but the rows are read only after a change: `data_version`
- * moves when another connection commits and `writeCount` when this handle writes. The version is asked in the
- * same transaction as the rows, so both belong to one snapshot. Every caller gets copies. `check` runs first
- * in that transaction, on every call, and refuses the read by throwing.
+ * The list of every record as text, with the records themselves when the rows had to be read. That happens only after a
+ * change: `data_version` moves when another connection commits and `writeCount` when this handle writes. The version is
+ * asked in the same transaction as the rows, so both belong to one snapshot. `check` runs first in that transaction,
+ * on every call, and refuses the read by throwing.
  */
+function currentList(
+  handle: StateDatabase,
+  source: AttemptRowSource,
+  check?: (statements: StateStatements) => void,
+): { readonly list: Pick<KeptList, 'texts' | 'folders'>; readonly records: AttemptRecord[] | null } {
+  const kept = KEPT_LISTS.get(handle);
+  // A read that fails must leave nothing behind.
+  KEPT_LISTS.delete(handle);
+  const { dataVersion, writeCount, records } = handle.read((statements) => {
+    check?.(statements);
+    const version = dataVersionOf(statements.get('PRAGMA data_version'));
+    const writes = handle.writeCount();
+    const unchanged = kept !== undefined && kept.dataVersion === version && kept.writeCount === writes;
+    return { dataVersion: version, writeCount: writes, records: unchanged ? null : readAllAttemptRows(statements, source) };
+  });
+  const lists = records === null
+    ? { texts: kept!.texts, folders: kept!.folders }
+    : {
+        texts: records.map((record) => JSON.stringify(record)),
+        folders: records.map((record) => worktreePathKey(record.worktreePath)),
+      };
+  if (dataVersion !== null) {
+    KEPT_LISTS.set(handle, { dataVersion, writeCount, ...lists });
+  }
+  return { list: lists, records };
+}
+
+/** Every record, as `readAllAttemptRows` gives them; the rows are read only after a change. Every caller gets copies. */
 export function listAllAttemptRows(
   handle: StateDatabase,
   source: AttemptRowSource,
   check?: (statements: StateStatements) => void,
 ): AttemptRecord[] {
-  const kept = KEPT_LISTS.get(handle);
-  // A read that fails must leave nothing behind.
-  KEPT_LISTS.delete(handle);
-  const read = handle.read((statements) => {
-    check?.(statements);
-    const dataVersion = dataVersionOf(statements.get('PRAGMA data_version'));
-    const writeCount = handle.writeCount();
-    const unchanged = kept !== undefined && kept.dataVersion === dataVersion && kept.writeCount === writeCount;
-    return { dataVersion, writeCount, records: unchanged ? null : readAllAttemptRows(statements, source) };
-  });
-  const { dataVersion, writeCount } = read;
-  const texts = read.records === null ? kept!.texts : read.records.map((record) => JSON.stringify(record));
-  if (dataVersion !== null) {
-    KEPT_LISTS.set(handle, { dataVersion, writeCount, texts });
-  }
-  return read.records ?? texts.map((text) => JSON.parse(text) as AttemptRecord);
+  const { list, records } = currentList(handle, source, check);
+  return records ?? list.texts.map((text) => JSON.parse(text) as AttemptRecord);
+}
+
+/** The records of one worktree folder, from the same list. Only these are copied; a row that cannot be read fails it. */
+export function listWorktreeAttemptRows(
+  handle: StateDatabase,
+  worktreePath: string,
+  source: AttemptRowSource,
+  check?: (statements: StateStatements) => void,
+): AttemptRecord[] {
+  const { list } = currentList(handle, source, check);
+  const key = worktreePathKey(worktreePath);
+  return list.texts.filter((_, index) => list.folders[index] === key).map((text) => JSON.parse(text) as AttemptRecord);
 }
 
 /** The records of one work order, in the order the rows were first written. */
