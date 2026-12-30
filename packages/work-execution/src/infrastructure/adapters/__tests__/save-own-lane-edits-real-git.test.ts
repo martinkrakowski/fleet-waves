@@ -1,5 +1,5 @@
 /** The save of a lane's edits when its folder is a git repository of its own: real git, in-memory records. */
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -245,7 +245,8 @@ describe('SaveLaneEditsUseCase with the form of the record', () => {
       writeFileSync(path.join(env.lane, 'new'), 'untracked');
       const run = useCaseFor(env, { laneFolder: { form: 'worktree' } });
       const { laneRecord } = run;
-      const { laneFolder: _form, ...older } = (await laneRecord.attemptRepo.findAttemptById('attempt-1'))!;
+      const older = { ...(await laneRecord.attemptRepo.findAttemptById('attempt-1'))! };
+      Reflect.deleteProperty(older, 'laneFolder');
       const useCase = run.build(
         variant === 'no records' ? { laneRecord: null }
         : variant === 'older record' ? { laneRecord: { ...laneRecord, attemptRepo: { findAttemptById: async () => older } } }
