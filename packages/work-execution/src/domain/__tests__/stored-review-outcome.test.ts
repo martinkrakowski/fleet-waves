@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { buildLaneRunStepKey } from '../lane-run-keys.js';
+import type { LaneRunKeyStep } from '../lane-run-records.js';
 import { laneRunIntentEntry, laneRunResultEntry } from '../lane-run-step-facts.js';
 import type { LaneRunResultReasonCode } from '../lane-run-step-facts.js';
 import { decideStoredReviewOutcome, type StoredReviewRun } from '../stored-review-outcome.js';
@@ -17,7 +18,7 @@ const RECEIPT = {
 };
 
 function run(options: {
-  round?: number; head?: string; step?: 'brief-check' | 'code-review' | 'pre-merge'; requestId?: string;
+  round?: number; head?: string; step?: LaneRunKeyStep; requestId?: string;
   results?: readonly LaneRunResultReasonCode[]; asked?: number; presentRound?: number;
 } = {}): StoredReviewRun {
   const built = buildLaneRunStepKey({
@@ -73,10 +74,15 @@ describe('decideStoredReviewOutcome', () => {
     ['a pre-merge receipt was passed by a step of another kind', { kind: 'pre-merge' }, run()],
     ['a pre-merge receipt has no request id', { kind: 'pre-merge', requestId: null }, run({ step: 'pre-merge' })],
     ['a pre-merge receipt holds a blocker', { kind: 'pre-merge', findings: [{ ...MAJOR, severity: 'blocker' }] }, run({ step: 'pre-merge' })],
-    ['its kind has no scope step', { kind: 'brief-verify' }, run()],
+    ['its kind has no scope step', { kind: 'gate' }, run({ step: 'gate' })],
     ['the journal is empty', {}, { ...run(), entries: [] }],
   ])('keeps it failed when %s', (_name, change, journal) => {
     expect(decideStoredReviewOutcome({ ...RECEIPT, ...change }, journal)).toBe('failed');
+  });
+
+  it('keeps a cleared failure failed when the matching journal step is not a review kind', () => {
+    // The step of the journal is the one the receipt names, but it is no review step at all.
+    expect(decideStoredReviewOutcome({ ...RECEIPT, kind: 'gate' }, run({ step: 'gate' }))).toBe('failed');
   });
 
   it('never lifts what is not a readable failure', () => {
