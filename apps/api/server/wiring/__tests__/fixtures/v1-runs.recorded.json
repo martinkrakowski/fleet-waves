@@ -36,8 +36,7 @@
             "hostName": "sol",
             "slotIndex": 0
           },
-          "admissionWait": null,
-          "waitingHost": null
+          "admissionWait": null
         },
         {
           "runId": "run-01JB0000000000000000000001",
@@ -61,8 +60,7 @@
             "run-01JB0000000000000000000000"
           ],
           "slot": null,
-          "admissionWait": "package-overlap",
-          "waitingHost": null
+          "admissionWait": "package-overlap"
         }
       ],
       "queues": [

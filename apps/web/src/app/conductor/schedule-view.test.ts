@@ -288,13 +288,19 @@ describe("waitingHost on the conductor view", () => {
 
   it("projects rows onto fresh objects and strips extra or reserved keys", () => {
     const value = validEnvelope() as ScheduleEnvelopeShape;
-    value.result.schedule.rows[0].futureField = true;
+    const inputRow = value.result.schedule.rows[0];
+    inputRow.waitingHost = "box-one";
+    inputRow.futureField = true;
     const parsed = parseScheduleEnvelope(value);
     expect(parsed).not.toBeNull();
-    const parsedRow = parsed?.rows[0] as unknown as Record<string, unknown>;
-    expect(Object.hasOwn(parsedRow, "futureField")).toBe(false);
+    const parsedRow = parsed!.rows[0]!;
+    expect(parsedRow).not.toBe(inputRow);
+    expect(parsedRow.waitingHost).toBe("box-one");
+    expect(placementText(parsedRow)).toBe("waiting for a place on box-one");
+    const parsedRecord = parsedRow as unknown as Record<string, unknown>;
+    expect(Object.hasOwn(parsedRecord, "futureField")).toBe(false);
     for (const key of ["__proto__", "constructor", "prototype"]) {
-      expect(Object.hasOwn(parsedRow, key)).toBe(false);
+      expect(Object.hasOwn(parsedRecord, key)).toBe(false);
     }
     expect(
       (Object.prototype as unknown as Record<string, unknown>).polluted,
