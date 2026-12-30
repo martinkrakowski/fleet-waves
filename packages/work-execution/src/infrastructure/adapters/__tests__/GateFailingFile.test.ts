@@ -33,6 +33,13 @@ describe('extractFailingFile (PT1a)', () => {
     );
   });
 
+  it('reads the FAIL line of a workspace whose tests run in named projects', () => {
+    const line = '@fleet/cli:test:  FAIL  |native-packages| src/__tests__/a.test.ts > a > b';
+    expect(extractFailingFile(line, '', WORKTREE, ['yarn', 'test'])).toBe('apps/cli/src/__tests__/a.test.ts');
+    expect(extractFailingFile(' FAIL  |x| /elsewhere/a.test.ts > a', '', WORKTREE, ['yarn', 'test'])).toBeNull();
+    expect(extractFailingFile(' FAIL  |x| y| src/a.test.ts > a', '', WORKTREE, ['yarn', 'test'])).toBeNull();
+  });
+
   it('places the paths of the e2e script, which runs in the cli workspace, and of the hostd workspace', () => {
     const failure = ' FAIL  src/__tests__/e2e/first-run.e2e.test.ts > a > b';
     expect(extractFailingFile(failure, '', WORKTREE, ['yarn', 'test:e2e'], true)).toBe('apps/cli/src/__tests__/e2e/first-run.e2e.test.ts');
