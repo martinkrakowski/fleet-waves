@@ -501,19 +501,28 @@ function parseContextNode(node: RollupNode, rawNode: unknown): ContextFact | nul
   return null;
 }
 
+/** The longest text a schema string holds; a longer check summary or file patch is no malformed answer. */
+const SCHEMA_TEXT_MAX_CHARS = 16_384;
+
+function isLongText(value: unknown): value is string {
+  return typeof value === 'string' && value.length > SCHEMA_TEXT_MAX_CHARS;
+}
+
 /**
  * The node as the strict schema reads it: a non-boolean `isRequired` is the forge not answering
- * whether the check is required, so it reads as null there; every other key stays as it was sent.
+ * whether the check is required, and a summary too long for the schema counts as no summary, so both
+ * read as null there; every other key stays as it was sent.
  */
 function nodeForSchema(node: unknown): unknown {
-  if (!isRecord(node) || !Object.hasOwn(node, 'isRequired')) {
+  if (!isRecord(node)) {
     return node;
   }
-  const answer = node['isRequired'];
-  if (answer === null || typeof answer === 'boolean') {
-    return node;
-  }
-  return { ...node, isRequired: null };
+  const answer = Object.hasOwn(node, 'isRequired') ? node['isRequired'] : null;
+  return {
+    ...node,
+    ...(answer === null || typeof answer === 'boolean' ? {} : { isRequired: null }),
+    ...(isLongText(node['summary']) ? { summary: null } : {}),
+  };
 }
 
 /**
@@ -789,12 +798,19 @@ function changedLinesOfFiles(stdout: string, annotated: ReadonlySet<string>): Ch
   if (Buffer.byteLength(stdout, 'utf8') > MAX_STDOUT_BYTES) {
     return { ok: false };
   }
-  const decoded = PR_FILES_PAGE.decode(safeParse(stdout));
+  const page = safeParse(stdout);
+  if (!Array.isArray(page)) {
+    return { ok: false };
+  }
+  // A patch longer than a schema string is checked as an empty one and read from the page itself.
+  const patches = page.map((entry: unknown) => (isRecord(entry) ? entry['patch'] : undefined));
+  const decoded = PR_FILES_PAGE.decode(page.map((entry: unknown, index) => (isLongText(patches[index]) ? { ...(entry as object), patch: '' } : entry)));
   if (!decoded.ok) {
     return { ok: false };
   }
   const byFile = new Map<string, ReadonlySet<number>>();
-  for (const raw of decoded.value) {
+  for (const [index, raw] of decoded.value.entries()) {
+    const patch = patches[index];
     const filePath = relativePathOf(raw.filename);
     if (filePath === null) {
       return { ok: false };
@@ -805,10 +821,10 @@ function changedLinesOfFiles(stdout: string, annotated: ReadonlySet<string>): Ch
     if (byFile.has(filePath)) {
       return { ok: false };
     }
-    if (typeof raw.patch !== 'string') {
+    if (typeof patch !== 'string') {
       return { ok: false };
     }
-    const added = addedLinesOfPatch(raw.patch);
+    const added = addedLinesOfPatch(patch);
     if (added === null) {
       return { ok: false };
     }

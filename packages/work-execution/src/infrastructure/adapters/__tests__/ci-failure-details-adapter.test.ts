@@ -424,6 +424,24 @@ describe('CiFailureDetailsAdapter', () => {
     expect(await over(page([annotation]), padded(files.stdout))).toBe('unknown');
   });
 
+  it('reads a summary and a patch longer than a schema string', async () => {
+    const annotations = { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: 40, title: 't', message: 'm' }]) };
+    const long = ' long line\n'.repeat(2000);
+    const longPatch = `@@ -1,2000 +1,2001 @@\n${long}@@ -3000,1 +3001,2 @@\n kept\n+added\n`;
+    const over = (line: number, summary: string): Promise<{ failureClass: string; qualityOnChangedLines?: string }> =>
+      prAdapterOver(
+        rollup([sonar({ isRequired: false, summary }), run('review', 'SKIPPED', { summary: long })]),
+        { exitCode: 0, stdout: annotations.stdout.replace('40', String(line)) },
+        prFiles(longPatch),
+      ).readHeadCiFailureDetails({ headSha: HEAD, pullRequestNumber: 7 });
+    expect((await over(3002, RATING_SUMMARY)).qualityOnChangedLines).toBe('some');
+    expect((await over(40, RATING_SUMMARY)).qualityOnChangedLines).toBe('none');
+    // the quality check's own summary: too long proves nothing, and the class stays readable
+    const own = await over(40, `${RATING_SUMMARY}${long}`);
+    expect(own.failureClass).toBe('quality-only');
+    expect(own.qualityOnChangedLines).toBe('unknown');
+  });
+
   it('fails closed to unknown on a rollup answer with an unknown, reserved or cross-kind key and on a malformed node', async () => {
     /** A node with one more key, computed so `__proto__` becomes an own key of the answer. */
     const withKey = (node: Node, key: string): Node => ({ ...node, [key]: 'x' });
