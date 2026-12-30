@@ -23,14 +23,16 @@ const SKIPPED_REVIEW_FINAL_REASONS: ReadonlySet<string> = new Set(['seat-busy', 
  * The `no-receipt` detail tokens that prove the reviewer seat was never
  * reached (U3/F189): the worktree was occupied before dispatch
  * (`seat-busy`), the SSH/HTTP/runner transport failed before reaching a
- * review reply (`transport`), or the workspace base was not the run's
+ * review reply (`transport`), its quota was used up (`quota-exhausted`), or the workspace base was not the run's
  * recorded base so no review ran (`review-base-mismatch`). All are exempt from spending the review-retry
  * budget; `timeout`, `route-no-auth-file` and null are not.
  */
-export const LANE_RUN_REVIEW_UNREACHABLE_DETAILS: ReadonlySet<string> = new Set(['seat-busy', 'transport', 'review-base-mismatch']);
+export const LANE_RUN_REVIEW_UNREACHABLE_DETAILS: ReadonlySet<string> = new Set([
+  'seat-busy', 'transport', 'quota-exhausted', 'review-base-mismatch',
+]);
 
 /** Type guard for `LANE_RUN_REVIEW_UNREACHABLE_DETAILS`. */
-export function isLaneRunReviewUnreachableDetail(detail: string | null | undefined): detail is 'seat-busy' | 'transport' | 'review-base-mismatch' {
+export function isLaneRunReviewUnreachableDetail(detail: string | null | undefined): detail is 'seat-busy' | 'transport' | 'quota-exhausted' | 'review-base-mismatch' {
   return detail !== null && detail !== undefined && LANE_RUN_REVIEW_UNREACHABLE_DETAILS.has(detail);
 }
 
@@ -205,7 +207,7 @@ export function laneRunReviewIntentIgnored(
  * set: falling through on those would be shopping for a reviewer.
  */
 export const LANE_RUN_REVIEW_SEAT_UNAVAILABLE_DETAILS: ReadonlySet<string> = new Set([
-  'seat-busy', 'transport', 'timeout', 'transport-missing', 'seat-none',
+  'seat-busy', 'transport', 'quota-exhausted', 'timeout', 'transport-missing', 'seat-none',
 ]);
 
 /** Unavailable results one seat may give at one head before the next seat is tried (PF7). */
