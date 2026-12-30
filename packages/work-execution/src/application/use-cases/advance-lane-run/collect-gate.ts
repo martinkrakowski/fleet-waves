@@ -303,17 +303,15 @@ export async function runCollectBody(ctx: AdvanceStepContext,
     // line/file limits, parks here, before the gate and the review spend time. Unreadable facts or
     // absent wiring never park (the review refuses later, as today). The facts are read at most once
     // for this collect step; both checks use that one read.
-    const facts = await attemptDiffFactsOnce(ctx, latest, collected.artifacts.headCommit);
-    const oversize = policyOversizeDetailOf(ctx, facts) ?? (await oversizeDetailOf(ctx, record, latest, facts));
+    // A head the clone has not received yet is measured by the receive step.
+    const head = collected.artifacts.headCommit;
+    const oversize = cloneHoldsHead(latest, head) ? await oversizeDetailToPark(ctx, record, gathered, latest, head) : null;
     if (oversize !== null) {
-      const entries = await ctx.deps.runJournal.listForRun(record.runId);
-      if (!wasOversizeHeadResumed(entries, gathered.attemptRecords, collected.artifacts.headCommit)) {
-        const parkRefusal = await appendRunResult(ctx, request, key, 'completed', 'diff-too-large', oversize);
-        if (parkRefusal !== null) {
-          return refusedResult(parkRefusal);
-        }
-        return performPark(ctx, record, 'diff-too-large', null, gathered.facts.state, request);
+      const parkRefusal = await appendRunResult(ctx, request, key, 'completed', 'diff-too-large', oversize);
+      if (parkRefusal !== null) {
+        return refusedResult(parkRefusal);
       }
+      return performPark(ctx, record, 'diff-too-large', null, gathered.facts.state, request);
     }
     return journalCollected(ctx, request, key, decision, collectedDetail);
   }
@@ -322,6 +320,31 @@ export async function runCollectBody(ctx: AdvanceStepContext,
     return refusedResult(resultRefusal);
   }
   return { outcome: 'acted', step: decision.step, key, result: 'refused', reasonCode: 'collect-refused' };
+}
+
+/** Whether the project's clone has `headCommit`: always for a worktree of it, else once it was received. */
+function cloneHoldsHead(attempt: AttemptRecord, headCommit: string): boolean {
+  return attempt.laneFolder?.form !== 'own' || attempt.laneFolder.receivedHead === headCommit;
+}
+
+/**
+ * The journalled detail of a head too large for the policy or for a required reviewer role, or null when it fits, cannot
+ * be measured, or was already parked for its size and resumed. One read of the head's diff facts.
+ */
+export async function oversizeDetailToPark(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+  latest: AttemptRecord,
+  headCommit: string,
+): Promise<string | null> {
+  const facts = await attemptDiffFactsOnce(ctx, latest, headCommit);
+  const oversize = policyOversizeDetailOf(ctx, facts) ?? (await oversizeDetailOf(ctx, record, latest, facts));
+  if (oversize === null) {
+    return null;
+  }
+  const entries = await ctx.deps.runJournal.listForRun(record.runId);
+  return wasOversizeHeadResumed(entries, gathered.attemptRecords, headCommit) ? null : oversize;
 }
 
 /** Journal a within-limits (or already-parked-and-resumed) collect as `collected`. */
@@ -494,7 +517,10 @@ export async function finishCollectSizeDecision(
   if (decision.kind !== 'reconcile' || decision.step !== 'collect' || latest?.state !== 'collected' || latest.artifacts === null) {
     return null;
   }
-  if (wasOversizeHeadResumed(entries, gathered.attemptRecords, latest.artifacts.headCommit)) {
+  if (
+    !cloneHoldsHead(latest, latest.artifacts.headCommit) ||
+    wasOversizeHeadResumed(entries, gathered.attemptRecords, latest.artifacts.headCommit)
+  ) {
     return null;
   }
   const oversize = policyOversizeDetailOf(ctx, await attemptDiffFactsOnce(ctx, latest, latest.artifacts.headCommit));

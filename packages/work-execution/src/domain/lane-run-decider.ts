@@ -43,7 +43,7 @@ import {
   LANE_RUN_STEP_OF_STATE,
 } from './lane-run-transitions.js';
 import type { LaneRunFailureCause, RunStopMode } from './lane-run-transitions.js';
-import type { LaneRunMergeEnqueueFact } from './lane-run-step-facts.js';
+import type { LaneRunMergeEnqueueFact, LaneRunReceiveFact } from './lane-run-step-facts.js';
 import { isUncertainStep } from './lane-run-uncertain.js';
 import { premergeCarryMatches } from './receipt-carry.js';
 import { isPhantomGuardState } from './phantom-run-guard.js';
@@ -349,6 +349,9 @@ export const GATE_CONGESTION_MAX_RETRIES = 6;
 /** Maximum automatic gate retries for an unknown (neither pass nor fail) read (GU1); below LANE_RUN_MAX_RETRY. */
 export const GATE_UNKNOWN_MAX_RETRIES = 1;
 
+/** Receives without a usable answer before the run parks; a resume starts the count again. */
+export const RECEIVE_MAX_UNKNOWNS = 3;
+
 export { CI_UNKNOWN_MAX_READS, CI_UNKNOWN_MIN_WINDOW_MS } from './lane-run-records.js';
 
 /** PT1d: passes with no free review seat before parking `review-seat-unavailable`. */
@@ -495,6 +498,8 @@ export interface LaneRunAttemptFact {
     readonly manifest: 'sealed' | 'missing' | 'mismatch';
     readonly headUnchanged: boolean;
   } | null;
+  /** Only while the project's clone still has to receive this attempt's collected head. */
+  readonly receive?: LaneRunReceiveFact;
 }
 
 /** A review of one kind at the current head (§3.4). */
@@ -1452,6 +1457,24 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
     return prepareAct(record.round, facts.implementerSeat.seatIndex);
   };
 
+  /** Nothing reads a collected head from the project's clone before the clone has received it. */
+  const receiveRules = (attempt: LaneRunAttemptFact, receive: LaneRunReceiveFact): LaneRunDecision => {
+    if (receive.refusal !== null) {
+      return park('receive-refused', receive.refusal);
+    }
+    if (receive.unknowns >= RECEIVE_MAX_UNKNOWNS || receive.issued > LANE_RUN_MAX_RETRY) {
+      return park('ambiguous', 'receive');
+    }
+    return act({
+      step: 'receive',
+      round: attempt.round,
+      seatIndex: attempt.seatIndex,
+      head12: facts.head12,
+      retry: receive.issued === 0 ? null : receive.issued,
+      attemptOrdinal: record.attemptIds.indexOf(attempt.attemptId) + 1,
+    });
+  };
+
   const collectingRules = (): LaneRunDecision => {
     const attempt = facts.attempt;
     if (attempt === null) {
@@ -1472,6 +1495,9 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
     }
     if (attempt.collection.commits === 0) {
       return enter('seat-failed');
+    }
+    if (attempt.receive !== undefined && attempt.collection.manifest === 'sealed') {
+      return receiveRules(attempt, attempt.receive);
     }
     if (attempt.collection.headUnchanged) {
       // GD1: an unsealed collection still parks first even on an unchanged
@@ -2192,13 +2218,13 @@ export function evaluateGlobalLaneRunGuards(
     }
 
     // G3a: an unread intent without a result is reconciled first, in any state —
-    // except under a halt, where a collect or gate reconcile would re-run its act
-    // body (an edit-only commit, a collect, a gate on the lane host, an accept, which runs or reads
+    // except under a halt, where a collect, receive or gate reconcile would re-run its act
+    // body (an edit-only commit, a collect, a receive, a gate on the lane host, an accept, which runs or reads
     // the slow suites and can accept the head; §3.7): the
     // halt rules' decision (G4b/G6) applies instead. Prepare, dispatch, stop and
     // cancel reconciles stay as they are under halt (read-only or record-only).
     if (facts.pendingIntent !== null && facts.pendingIntent.reconciliation === 'unread') {
-      if (facts.halted && (facts.pendingIntent.step === 'collect' || facts.pendingIntent.step === 'gate' || facts.pendingIntent.step === 'accept' || facts.pendingIntent.step === 'premerge' || facts.pendingIntent.step === 'merge-enqueue')) {
+      if (facts.halted && (facts.pendingIntent.step === 'collect' || facts.pendingIntent.step === 'receive' || facts.pendingIntent.step === 'gate' || facts.pendingIntent.step === 'accept' || facts.pendingIntent.step === 'premerge' || facts.pendingIntent.step === 'merge-enqueue')) {
         if (facts.state === 'parked') {
           return wait('parked');
         }
@@ -2716,9 +2742,9 @@ const CREDIT_HOLD_ENTER_STATES: readonly LaneRunStateValue[] = ['dispatching', '
 function drainsUnderCreditHold(decision: LaneRunDecision, state: LaneRunStateValue): boolean {
   switch (decision.kind) {
     case 'act':
-      return decision.step === 'stop' || decision.step === 'collect';
+      return decision.step === 'stop' || decision.step === 'collect' || decision.step === 'receive';
     case 'reconcile':
-      return decision.step === 'collect';
+      return decision.step === 'collect' || decision.step === 'receive';
     case 'cancel':
       return true;
     case 'enter':
