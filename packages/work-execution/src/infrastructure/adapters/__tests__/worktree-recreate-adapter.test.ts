@@ -1024,25 +1024,44 @@ describe('host, config and post-add verification', () => {
     expect((await workspaceOver(local()).readRefHead({ clonePath: env.clone, branchName: BRANCH, recordedHost: HOST })).outcome).toBe('unknown');
   });
   const okRun = (stdout: string): CommandRunResult => ({ exitCode: 0, signal: null, stdout, stderr: '' });
-  it('refuses head-mismatch when git reports the add done but the new worktree HEAD differs', async () => {
-    const env = setup();
-    const rec = new Recording(new LocalExecutor(), (argv) => {
-      if (argv.includes('add')) return okRun('');
-      if (argv.includes('--verify') && argv.includes('HEAD')) return okRun('e'.repeat(40) + '\n');
-      if (argv.includes('symbolic-ref')) return okRun('refs/heads/' + BRANCH + '\n');
-      return null;
-    });
-    expect(await workspaceOver(rec).createWorktreeFromRef(req(env))).toEqual({ outcome: 'refused', reason: 'head-mismatch' });
-  });
-  it('refuses branch-mismatch when the new worktree sits on another branch', async () => {
-    const env = setup();
-    const rec = new Recording(new LocalExecutor(), (argv) => {
-      if (argv.includes('add')) return okRun('');
-      if (argv.includes('--verify') && argv.includes('HEAD')) return okRun(env.head + '\n');
-      if (argv.includes('symbolic-ref')) return okRun('refs/heads/other\n');
-      return null;
-    });
-    expect(await workspaceOver(rec).createWorktreeFromRef(req(env))).toEqual({ outcome: 'refused', reason: 'branch-mismatch' });
+  it('answers unknown when the add exits 0 but the new worktree head or branch does not match', async () => {
+    const NEW_BRANCH = 'fleet/run-new-01ARZ3NDEKTSV4RRFFQ69G5FAV';
+    const cases: ReadonlyArray<{ readonly stub: readonly string[]; readonly stdout: string; readonly reason: string }> = [
+      { stub: ['--verify', 'HEAD'], stdout: 'e'.repeat(40) + '\n', reason: 'head-mismatch' },
+      { stub: ['symbolic-ref'], stdout: 'refs/heads/other\n', reason: 'branch-mismatch' },
+    ];
+    for (const mismatch of cases) {
+      const fromRefEnv = setup();
+      const fromRef = new Recording(new LocalExecutor(), (argv) => {
+        if (argv.includes('add')) return okRun('');
+        if (mismatch.stub.every((part) => argv.includes(part))) return okRun(mismatch.stdout);
+        if (argv.includes('--verify') && argv.includes('HEAD')) return okRun(fromRefEnv.head + '\n');
+        if (argv.includes('symbolic-ref')) return okRun('refs/heads/' + BRANCH + '\n');
+        return null;
+      });
+      expect(await workspaceOver(fromRef).createWorktreeFromRef(req(fromRefEnv))).toEqual({
+        outcome: 'unknown',
+        reason: mismatch.reason,
+      });
+      const newBranchEnv = setup();
+      const onNewBranch = new Recording(new LocalExecutor(), (argv) => {
+        if (argv.includes('add')) return okRun('');
+        if (mismatch.stub.every((part) => argv.includes(part))) return okRun(mismatch.stdout);
+        if (argv.includes('--verify') && argv.includes('HEAD')) return okRun(newBranchEnv.head + '\n');
+        if (argv.includes('symbolic-ref')) return okRun('refs/heads/' + NEW_BRANCH + '\n');
+        return null;
+      });
+      expect(
+        await workspaceOver(onNewBranch).createWorktreeOnNewBranch({
+          clonePath: newBranchEnv.clone,
+          worktreeRoot: newBranchEnv.root,
+          worktreePath: newBranchEnv.worktree,
+          branchName: NEW_BRANCH,
+          startCommit: newBranchEnv.head,
+          recordedHost: { kind: 'opencode', remotePort: null, host: null, hostName: 'h', agent: null, model: null, variant: null },
+        }),
+      ).toEqual({ outcome: 'unknown', reason: mismatch.reason });
+    }
   });
 });
 
