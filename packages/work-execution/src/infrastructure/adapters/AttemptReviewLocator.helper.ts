@@ -72,7 +72,7 @@ export interface AttemptReviewLocatorOptions {
   /** Legacy routing (v1 or no installation), already resolved by the root. */
   readonly legacyRoute?: { readonly remotePort?: number; readonly remoteHost?: string };
   readonly gitTimeoutMs?: number; // default 30_000
-  /** Opt in to the background base-code test run; no caller sets this yet. */
+  /** Opt in to the background base-code test run; the CLI sets this when FLEET_TEST_PROOF is 1. */
   readonly baseTests?: boolean;
 }
 
