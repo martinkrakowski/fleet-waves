@@ -27,6 +27,17 @@
  * does: with this order a held reservation with an absent attempt is
  * exactly a start in progress, which the reaper cannot tell from a crashed
  * one. The prepare notes D7 are K6's and are not placed here.
+ *
+ * A lane folder that is a git repository of its own (`start-own-lane.ts`) has the same steps with the attempt
+ * recorded first: 1 reserve, 2a the `intent-recorded` attempt with the folder's form and base and without a brief,
+ * 2b the folder, 3 the brief, 4 the brief's digest and path on the attempt, 5 the run.
+ *
+ * | Stopped after | What exists | A retry with the same ids | `abandonStart` |
+ * |---|---|---|---|
+ * | 1 reserve | a held reservation | reads the path: nothing there, so the setting decides | releases it |
+ * | 2a attempt | + the attempt, form `own` | the record decides: makes the folder, then 3-5 | cancels the attempt, which releases the reservation |
+ * | 2b folder | + the folder on `fleet/<runId>` at the base | finds it as it was made, then 3-5 | as above; the folder stays |
+ * | 3 brief, 4 attempt | + the brief files | as above; the brief is placed again | as above |
  */
 
 import {
@@ -52,6 +63,7 @@ import {
   seatMatchesAssignment,
   seatSelectionRecord,
 } from '../../domain/seat-selection.js';
+import { makeOwnLane, startLaneFormOf, type StartOwnLanePort } from './start-own-lane.js';
 import { withinBudget } from './budget-preference.js';
 import type { BudgetRestingResolver } from './budget-preference.js';
 import { SeatBarUnreadableError } from './free-seat-eligibility.js';
@@ -109,6 +121,7 @@ import type { PrepareBriefPackageUseCaseRequest } from './PrepareBriefPackageUse
 import { validateStaticBriefRequest } from './PrepareBriefPackageUseCase.use-case.js';
 import { isAcceptanceSpecShellError } from '../../domain/value-objects/AcceptanceSpec.vo.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
+import type { LaneRepositoryTarget } from '../ports/out/LaneRepositoryPort.out-port.js';
 import type { ConductorHaltPort } from '../ports/out/ConductorHaltPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import { CRASHED_START_GRACE_MINUTES } from '../ports/in/InspectLaneRunsPort.in-port.js';
@@ -205,10 +218,12 @@ export interface StartLaneRunDependencies {
    */
   readonly salvageResume?: { readonly enabled: boolean };
   /**
-   * `policy.conductor.laneRepository`; absent means `worktree`. A start makes worktrees only, so any other value
-   * refuses every new start.
+   * `policy.conductor.laneRepository`; absent means `worktree`. Read only while the start has no saved attempt: from
+   * then on the attempt's record names the form of the folder.
    */
   readonly laneRepository?: 'worktree' | 'own';
+  /** Makes a lane's own repository. Without it a new start that asks for one is refused. */
+  readonly laneRepositoryPort?: StartOwnLanePort;
 }
 
 /** `attempt-` followed by a short, key-safe id; a ULID in production. */
@@ -800,6 +815,20 @@ interface PreparedStart {
   readonly briefPackagePath: string;
   /** The brief's own `Fix-rounds:` line, when it has one. */
   readonly fixRoundLimit: LaneRunFixRoundLimit | undefined;
+  /** The attempt as it is saved by now: the one read at step 0, or the one a lane repository's start recorded first. */
+  readonly attempt?: AttemptRecord | null;
+}
+
+/** The seat a brief is placed for. */
+interface BriefSeat {
+  readonly seatIndex: number;
+  readonly modelAssignment: BriefModelAssignment;
+}
+
+/** Step 2's outcome; `recorded` when the attempt had to be recorded before the folder was made. */
+interface StartFolder {
+  readonly baseCommit: string;
+  readonly recorded?: { readonly attempt: AttemptRecord; readonly seat: BriefSeat };
 }
 
 /**
@@ -986,15 +1015,19 @@ function buildStartBrief(
   return { ok: true, value: brief };
 }
 
-/** The refusal of a new start while the setting asks for something a start cannot make, or null. */
-function laneRepositoryRefusal(setting: StartLaneRunDependencies['laneRepository']): StartLaneRunResult | null {
-  if (setting === undefined || setting === 'worktree') {
+/** The refusal of a new start while the setting asks for something this start cannot make, or null. */
+function laneRepositoryRefusal(
+  { laneRepository, laneRepositoryPort }: StartLaneRunDependencies,
+  resumes: boolean,
+): StartLaneRunResult | null {
+  if (laneRepository === undefined || laneRepository === 'worktree' || (laneRepositoryPort !== undefined && !resumes)) {
     return null;
   }
+  const what = resumes ? "a start from an existing branch cannot make policy.conductor.laneRepository 'own' yet" : "policy.conductor.laneRepository 'own' has no port here";
   return {
     outcome: 'refused',
     reason: 'lane-repository-not-built',
-    detail: "policy.conductor.laneRepository 'own' is not built yet; set it to 'worktree' or remove it",
+    detail: `${what}; set it to 'worktree' or remove it`,
   };
 }
 
@@ -1883,7 +1916,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     }
     const existingRun = await deps.runRepo.get(request.runId);
     if (existingRun === null) {
-      const refusal = laneRepositoryRefusal(deps.laneRepository);
+      const refusal = laneRepositoryRefusal(deps, request.resume !== undefined);
       // A start that already holds its slot or has its attempt goes on in the form it began in.
       return refusal === null || (await this.hasBegun(request.attemptId)) ? null : refusal;
     }
@@ -2252,14 +2285,15 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     brief: PrepareBriefPackageRequest,
     reserved: ReservedStart,
   ): Promise<Proceed<PreparedStart>> {
-    const baseCommit = await this.prepareStartWorktree(request, start, reserved);
-    if (!baseCommit.ok) {
-      return baseCommit;
+    const folder = await this.prepareStartFolder(request, start, seat, reserved);
+    if (!folder.ok) {
+      return folder;
     }
+    const { baseCommit, recorded } = folder.value;
     // Step 3: brief (a retry prepares and places again; the files are
     // overwritten and the digest recomputed, which is safe because no
     // attempt names a digest yet).
-    const lane = await this.resolveBriefSeat(request, seat);
+    const lane = recorded === undefined ? await this.resolveBriefSeat(request, seat) : { ok: true as const, value: recorded.seat };
     if (!lane.ok) {
       return lane;
     }
@@ -2273,7 +2307,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       recordedHost: reserved.recordedHost,
       // CB-D2: the frozen manifest names the base tip, so the chain run's
       // accept refuses when the attempt's baseCommit moved off it.
-      baseCommit: baseCommit.value,
+      baseCommit,
       // Unit GATE1: the prepare re-applies (idempotently) the CI-parity
       // augmentation on its private copy before freezing the manifest.
       ciGateParity: start.platformGate,
@@ -2285,21 +2319,23 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     return {
       ok: true,
       value: {
-        baseCommit: baseCommit.value,
+        baseCommit,
         seatIndex: lane.value.seatIndex,
         briefDigest: briefResult.prepared.briefDigest,
         briefPackagePath: briefResult.prepared.prosePath,
         fixRoundLimit: briefResult.prepared.fixRoundLimit,
+        attempt: recorded?.attempt ?? start.attempt,
       },
     };
   }
 
-  /** Step 2: the worktree at the reserved path on the run's branch; returns the base commit it was cut at. */
-  private async prepareStartWorktree(
+  /** Step 2: the lane folder at the reserved path on the run's branch, with the base commit it starts at. */
+  private async prepareStartFolder(
     request: StartLaneRunRequest,
     start: ValidatedStart,
+    seat: FirstPassChoice,
     reserved: ReservedStart,
-  ): Promise<Proceed<string>> {
+  ): Promise<Proceed<StartFolder>> {
     const { profile, baseBranch, attempt } = start;
     const { hostName, worktreePath } = reserved.reservation;
     const clone = profile.clones[hostName];
@@ -2324,6 +2360,18 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     if (baseTip.outcome === 'refused') {
       return { ok: false, result: baseTip.result };
     }
+    const { laneRepository, laneRepositoryPort } = this.deps!;
+    const target: LaneRepositoryTarget = {
+      clonePath: clone.path, worktreeRoot: clone.worktreeRoot, worktreePath, branchName: branchForRun(request.runId),
+      baseCommit: baseTip.tip, repositoryAddress: profile.repository, recordedHost: reserved.recordedHost,
+    };
+    const lane = await startLaneFormOf(laneRepository, laneRepositoryPort, attempt, target);
+    if ('stopped' in lane) {
+      return { ok: false, result: await this.recordIncomplete(request, 'worktree', lane.stopped) };
+    }
+    if (lane.form === 'own') {
+      return await this.recordAndMakeOwnLane(request, start, seat, reserved, target);
+    }
     const prepared = await this.deps!.workspace.prepareLaneWorktree?.({
       clonePath: clone.path,
       worktreePath,
@@ -2346,14 +2394,54 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         ),
       };
     }
-    return { ok: true, value: baseTip.tip };
+    return { ok: true, value: { baseCommit: baseTip.tip } };
+  }
+
+  /**
+   * Step 2 for a lane repository of its own: the attempt is recorded with the form and the base before anything is made
+   * at its path. The seat is settled first, because the record names it and a retry keeps it.
+   */
+  private async recordAndMakeOwnLane(
+    request: StartLaneRunRequest,
+    start: ValidatedStart,
+    choice: FirstPassChoice,
+    reserved: ReservedStart,
+    target: LaneRepositoryTarget,
+  ): Promise<Proceed<StartFolder>> {
+    const { baseCommit } = target;
+    const seat = await this.resolveBriefSeat(request, choice);
+    if (!seat.ok) {
+      return seat;
+    }
+    let attempt = start.attempt;
+    if (attempt === null) {
+      const selectedSeat = start.planValue.getSeats('first-pass')[seat.value.seatIndex];
+      if (selectedSeat === undefined) {
+        return { ok: false, result: await this.recordIncomplete(request, 'attempt', 'attempt-differs') };
+      }
+      attempt = {
+        ...firstAttemptOf(request, start.planValue, seat.value.seatIndex, selectedSeat, reserved, { baseCommit, briefDigest: null, briefPackagePath: null }),
+        laneFolder: { form: 'own', baseCommit, receivedHead: null },
+      };
+      const failed = await this.saveAttemptRecord(request, attempt);
+      if (failed !== null) {
+        return { ok: false, result: failed };
+      }
+    } else if (!isThisStart(attempt, request, target.worktreePath)) {
+      // Nothing is made for a cancelled attempt, nor at another path than the recorded one.
+      return { ok: false, result: await this.releaseAsDiffers(request) };
+    }
+    const stopped = await makeOwnLane(this.deps!.laneRepositoryPort, target);
+    return stopped === null
+      ? { ok: true, value: { baseCommit, recorded: { attempt, seat: seat.value } } }
+      : { ok: false, result: await this.recordIncomplete(request, 'worktree', stopped) };
   }
 
   /** The seat the brief is placed for: the chosen one, or (rotated, no early ticket) the late ticket's. */
   private async resolveBriefSeat(
     request: StartLaneRunRequest,
     seat: FirstPassChoice,
-  ): Promise<Proceed<{ readonly seatIndex: number; readonly modelAssignment: BriefModelAssignment }>> {
+  ): Promise<Proceed<BriefSeat>> {
     if (seat.seatIndex !== undefined) {
       return { ok: true, value: { seatIndex: seat.seatIndex, modelAssignment: seat.modelAssignment } };
     }
@@ -2418,17 +2506,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     prepared: PreparedStart,
     reserved: ReservedStart,
   ): Promise<StartLaneRunResult | null> {
-    const attemptSave = await this.saveFirstAttempt(
-      request,
-      start.attempt,
-      prepared.baseCommit,
-      start.planValue,
-      prepared.seatIndex,
-      reserved.reservation,
-      prepared.briefDigest,
-      prepared.briefPackagePath,
-      reserved.recordedHost,
-    );
+    const attemptSave = await this.saveFirstAttempt(request, start.planValue, prepared, reserved);
     // A saved attempt that differs leaves nothing to dispatch: the slot taken for it is released.
     if (attemptSave?.outcome === 'incomplete' && attemptSave.reason === 'attempt-differs') {
       await this.deps!.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
@@ -3113,15 +3191,11 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
    */
   private async saveFirstAttempt(
     request: StartLaneRunRequest,
-    existing: AttemptRecord | null,
-    baseCommit: string,
     plan: SeatPlan,
-    seatIndex: number,
-    reservation: { hostName: string; hostKind: 'opencode' | 'agy'; worktreePath: string },
-    briefDigest: string,
-    briefPackagePath: string,
-    recordedHost: AttemptRunnerRecord,
+    prepared: PreparedStart,
+    reserved: ReservedStart,
   ): Promise<StartLaneRunResult | null> {
+    const { seatIndex, briefDigest, briefPackagePath, attempt: existing = null } = prepared;
     const selectedSeat = plan.getSeats('first-pass')[seatIndex];
     if (selectedSeat === undefined) {
       return await this.recordIncomplete(request, 'attempt', 'attempt-differs');
@@ -3130,39 +3204,13 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       return await this.reconcileExistingAttempt(
         request,
         existing,
-        reservation,
+        reserved.reservation,
         briefDigest,
         briefPackagePath,
-        recordedHost,
+        reserved.recordedHost,
       );
     }
-    const record: AttemptRecord = {
-      id: request.attemptId,
-      workOrderId: request.brief.workOrderId,
-      kind: 'initial',
-      fixNumber: 0,
-      priorAttemptId: null,
-      worktreePath: reservation.worktreePath,
-      baseCommit,
-      state: 'intent-recorded',
-      outcome: null,
-      briefDigest,
-      briefPackagePath,
-      sessionId: null,
-      completionReceipt: null,
-      artifacts: null,
-      seatPlan: plan.toJSON(),
-      seatSelection: seatSelectionRecord('first-pass', seatIndex, selectedSeat),
-      // `reviewerSeat: null`: dispatch binds its fallback reviewer (K4-5).
-      reviewerSeat: null,
-      // The reservation's recorded host rides the first attempt as `runner`
-      // (KF-10): the frozen-manifest reads before the first dispatch resolve
-      // the reserved host instead of falling back to the local executor.
-      runner: recordedHost,
-      createdAtIso: request.nowIso,
-      updatedAtIso: request.nowIso,
-    };
-    return await this.saveAttemptRecord(request, record);
+    return await this.saveAttemptRecord(request, firstAttemptOf(request, plan, seatIndex, selectedSeat, reserved, prepared));
   }
 
   /** A saved attempt: the same identity is kept (its digest, brief path and runner brought up to date), any other is `attempt-differs`. */
@@ -3174,11 +3222,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     briefPackagePath: string,
     recordedHost: AttemptRunnerRecord,
   ): Promise<StartLaneRunResult | null> {
-    const sameIdentity =
-      existing.state === ('intent-recorded' satisfies AttemptStateValue) &&
-      existing.worktreePath === reservation.worktreePath &&
-      existing.workOrderId === request.brief.workOrderId;
-    if (!sameIdentity) {
+    if (!isThisStart(existing, request, reservation.worktreePath)) {
       return await this.recordIncomplete(request, 'attempt', 'attempt-differs');
     }
     // Saved even when nothing differs: the revision check is what proves the record is still the one read
@@ -3206,6 +3250,52 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     }
     return null;
   }
+}
+
+/** Whether a saved attempt is the undispatched one of this very start. */
+function isThisStart(attempt: AttemptRecord, request: StartLaneRunRequest, worktreePath: string): boolean {
+  return (
+    attempt.state === ('intent-recorded' satisfies AttemptStateValue) &&
+    attempt.worktreePath === worktreePath &&
+    attempt.workOrderId === request.brief.workOrderId
+  );
+}
+
+/** The first attempt's `intent-recorded` record. */
+function firstAttemptOf(
+  request: StartLaneRunRequest,
+  plan: SeatPlan,
+  seatIndex: number,
+  selectedSeat: SeatPlanSeat,
+  { reservation, recordedHost }: ReservedStart,
+  { baseCommit, briefDigest, briefPackagePath }: Pick<AttemptRecord, 'baseCommit' | 'briefDigest' | 'briefPackagePath'>,
+): AttemptRecord {
+  return {
+    id: request.attemptId,
+    workOrderId: request.brief.workOrderId,
+    kind: 'initial',
+    fixNumber: 0,
+    priorAttemptId: null,
+    worktreePath: reservation.worktreePath,
+    baseCommit,
+    state: 'intent-recorded',
+    outcome: null,
+    briefDigest,
+    briefPackagePath,
+    sessionId: null,
+    completionReceipt: null,
+    artifacts: null,
+    seatPlan: plan.toJSON(),
+    seatSelection: seatSelectionRecord('first-pass', seatIndex, selectedSeat),
+    // `reviewerSeat: null`: dispatch binds its fallback reviewer (K4-5).
+    reviewerSeat: null,
+    // The reservation's recorded host rides the first attempt as `runner`
+    // (KF-10): the frozen-manifest reads before the first dispatch resolve
+    // the reserved host instead of falling back to the local executor.
+    runner: recordedHost,
+    createdAtIso: request.nowIso,
+    updatedAtIso: request.nowIso,
+  };
 }
 
 /** The pre-read journal state of one salvage-resume request. */
