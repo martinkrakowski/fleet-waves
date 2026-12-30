@@ -792,49 +792,145 @@ describe("GET /live/tail", () => {
   });
 
   it.each(["__proto__", "constructor", "prototype"])(
-    "answers 401 for the reserved session id %s",
+    "answers 401 without minting for the reserved session id %s",
     async (sessionId) => {
       process.env.FLEET_API_URL = "http://env-api-1";
       process.env.FLEET_WEB_LIVE_SESSION_TOKENS = "1";
-      mockMintScopedSessionToken.mockResolvedValue({ outcome: "unauthenticated" });
+      mockMintScopedSessionToken.mockResolvedValue({ outcome: "minted", token: "tail-token" });
+      mockCreateTailRelay.mockResolvedValue({
+        status: "streaming",
+        body: new ReadableStream<Uint8Array>({ start: (controller) => controller.close() }),
+      });
 
       const res = await GET(
         sameOriginWithSession(sessionId, "http://127.0.0.1:3000/live/tail?attemptId=a1"),
       );
       expect(res.status).toBe(401);
+      expect(res.headers.get("content-type")).toBe("application/json");
       expectNoStore(res);
       await expect(res.json()).resolves.toEqual({ reason: "a live web session is required" });
-      expect(mockMintScopedSessionToken).toHaveBeenCalledWith({
-        webSessionId: sessionId,
-        scope: "tail",
-        apiBaseUrl: "http://env-api-1",
-      });
+      expect(mockMintScopedSessionToken).not.toHaveBeenCalled();
       expect(mockCreateTailRelay).not.toHaveBeenCalled();
       expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
     },
   );
 
-  it("answers 401 for a repeated session header joined into one unknown session", async () => {
+  it("answers 401 without minting for a repeated or comma-containing session header", async () => {
     process.env.FLEET_API_URL = "http://env-api-1";
     process.env.FLEET_WEB_LIVE_SESSION_TOKENS = "1";
-    mockMintScopedSessionToken.mockResolvedValue({ outcome: "unauthenticated" });
-    const request = sameOriginRequest("http://127.0.0.1:3000/live/tail?attemptId=a1");
-    request.headers.append("x-fleet-web-session", "first-session");
-    request.headers.append("x-fleet-web-session", "second-session");
-    expect(request.headers.get("x-fleet-web-session")).toBe("first-session, second-session");
-
-    const res = await GET(request);
-    expect(res.status).toBe(401);
-    expectNoStore(res);
-    await expect(res.json()).resolves.toEqual({ reason: "a live web session is required" });
-    expect(mockMintScopedSessionToken).toHaveBeenCalledWith({
-      webSessionId: "first-session, second-session",
-      scope: "tail",
-      apiBaseUrl: "http://env-api-1",
+    mockMintScopedSessionToken.mockResolvedValue({ outcome: "minted", token: "tail-token" });
+    mockCreateTailRelay.mockResolvedValue({
+      status: "streaming",
+      body: new ReadableStream<Uint8Array>({ start: (controller) => controller.close() }),
     });
-    expect(mockCreateTailRelay).not.toHaveBeenCalled();
-    expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+    const url = "http://127.0.0.1:3000/live/tail?attemptId=a1";
+
+    const repeated = sameOriginRequest(url);
+    repeated.headers.append("x-fleet-web-session", "first-session");
+    repeated.headers.append("x-fleet-web-session", "second-session");
+    expect(repeated.headers.get("x-fleet-web-session")).toBe("first-session, second-session");
+
+    const singleComma = sameOriginWithSession("first-session,second-session", url);
+    expect(singleComma.headers.get("x-fleet-web-session")).toBe("first-session,second-session");
+
+    for (const request of [repeated, singleComma]) {
+      mockMintScopedSessionToken.mockClear();
+      mockCreateTailRelay.mockClear();
+
+      const res = await GET(request);
+      expect(res.status).toBe(401);
+      expect(res.headers.get("content-type")).toBe("application/json");
+      expectNoStore(res);
+      await expect(res.json()).resolves.toEqual({ reason: "a live web session is required" });
+      expect(mockMintScopedSessionToken).not.toHaveBeenCalled();
+      expect(mockCreateTailRelay).not.toHaveBeenCalled();
+      expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+    }
   });
+
+  const HOSTILE_SESSION_INPUTS: readonly [
+    label: string,
+    makeRequest: () => Request,
+    forwarded: string | null,
+  ][] = [
+    [
+      "unexpected header without session",
+      () => {
+        const request = sameOriginRequest("http://127.0.0.1:3000/live/tail?attemptId=a1");
+        request.headers.set("x-fleet-web-session-extra", "valid-session");
+        return request;
+      },
+      null,
+    ],
+    [
+      "comma-containing malformed text",
+      () => sameOriginWithSession('{"bad":1,}', "http://127.0.0.1:3000/live/tail?attemptId=a1"),
+      null,
+    ],
+    [
+      "comma-containing array-like object",
+      () =>
+        sameOriginWithSession(
+          '{"0":"a","length":1}',
+          "http://127.0.0.1:3000/live/tail?attemptId=a1",
+        ),
+      null,
+    ],
+    [
+      "unparseable text",
+      () => sameOriginWithSession("{", "http://127.0.0.1:3000/live/tail?attemptId=a1"),
+      "{",
+    ],
+    [
+      "literal null",
+      () => sameOriginWithSession("null", "http://127.0.0.1:3000/live/tail?attemptId=a1"),
+      "null",
+    ],
+    [
+      "wrong-type number literal",
+      () => sameOriginWithSession("123", "http://127.0.0.1:3000/live/tail?attemptId=a1"),
+      "123",
+    ],
+    [
+      "comma-free array-like object",
+      () => sameOriginWithSession('{"length":1}', "http://127.0.0.1:3000/live/tail?attemptId=a1"),
+      '{"length":1}',
+    ],
+  ];
+
+  it.each(HOSTILE_SESSION_INPUTS)(
+    "answers 401 with no-store and releases the slot for hostile session header input: %s",
+    async (_label, makeRequest, forwarded) => {
+      process.env.FLEET_API_URL = "http://env-api-1";
+      process.env.FLEET_WEB_LIVE_SESSION_TOKENS = "1";
+      mockMintScopedSessionToken.mockResolvedValue(
+        forwarded === null
+          ? { outcome: "minted", token: "tail-token" }
+          : { outcome: "unauthenticated" },
+      );
+      mockCreateTailRelay.mockResolvedValue({
+        status: "streaming",
+        body: new ReadableStream<Uint8Array>({ start: (controller) => controller.close() }),
+      });
+
+      const res = await GET(makeRequest());
+      expect(res.status).toBe(401);
+      expect(res.headers.get("content-type")).toBe("application/json");
+      expectNoStore(res);
+      await expect(res.json()).resolves.toEqual({ reason: "a live web session is required" });
+      if (forwarded === null) {
+        expect(mockMintScopedSessionToken).not.toHaveBeenCalled();
+      } else {
+        expect(mockMintScopedSessionToken).toHaveBeenCalledWith({
+          webSessionId: forwarded,
+          scope: "tail",
+          apiBaseUrl: "http://env-api-1",
+        });
+      }
+      expect(mockCreateTailRelay).not.toHaveBeenCalled();
+      expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+    },
+  );
 
   it("keeps a bad query as 400 and mints nothing when the switch is on", async () => {
     process.env.FLEET_API_URL = "http://env-api-1";

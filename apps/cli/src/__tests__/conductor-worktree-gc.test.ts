@@ -14,6 +14,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { ResolvedConductorReaperPolicy } from '@fleet/installation';
 
 import type { FleetCliRuntime } from '../composition.js';
+import type { ExtraRootHost } from '../conductor-extra-root-gc.js';
 import { types } from 'node:util';
 
 import { readSweepHaltStatus } from '@fleet/work-execution';
@@ -2729,5 +2730,130 @@ describe('the final clean-up of the runs a pass saw merge', () => {
   it('a throwing reap is one code, never a message', async () => {
     const lines = await phase(fakeRuntime({ reap: vi.fn(async () => { throw new Error('secret /srv/path'); }) }), passOf([RUN_A, 'merged']));
     expect(lines).toEqual([{ merged: 1, removed: 0, left: 1, refusedByCode: { 'threw:Error': 1 } }]);
+  });
+});
+
+describe('the final extra-roots batch of a manual sweep', () => {
+  const SHA = 'a'.repeat(40);
+  const EXTRA_ROOTS = {
+    ...REAPER,
+    worktrees: { ...REAPER.worktrees, extraRoots: [{ path: '/srv/wt/app', repository: '/srv/app' }] },
+  } as unknown as ResolvedConductorReaperPolicy;
+
+  /** A host that lists one registered extra root entry; every guard answers clean, merged, idle and free. */
+  function extraHost(): ExtraRootHost & { listed: number; removed: string[] } {
+    const host = {
+      listed: 0,
+      removed: [] as string[],
+      async listWorktrees() {
+        host.listed += 1;
+        return [
+          { path: '/srv/app', head: SHA, branch: 'main', locked: false, prunable: false },
+          { path: '/srv/wt/app/one', head: SHA, branch: 'helper/one', locked: false, prunable: false },
+        ];
+      },
+      async isTrackedClean() { return true; },
+      async isAncestorOfOriginMain() { return true; },
+      async isInRemoteBranch() { return true; },
+      async anyModifiedSince() { return false; },
+      async isCwdOfLiveProcess() { return 'free' as const; },
+      async realPath(path: string) { return path; },
+      async readHead() { return SHA; },
+      async removeWorktree(_repository: string, path: string) { host.removed.push(path); return true; },
+    };
+    return host as ExtraRootHost & { listed: number; removed: string[] };
+  }
+
+  /** A runtime whose conductor records are readable, so the extra-root sweep sees an empty record set. */
+  function runtimeWithRecords(reap: ReturnType<typeof vi.fn>, over: { halt?: unknown } = {}): FleetCliRuntime {
+    const runtime = fakeRuntime(over.halt === undefined ? { reap } : { reap, halt: over.halt }) as unknown as {
+      conductor: Record<string, unknown>;
+      execution?: Record<string, unknown>;
+    };
+    runtime.conductor.laneRunRepository = { list: vi.fn(async () => []) };
+    runtime.execution = {
+      attemptRepository: { listAllAttempts: vi.fn(async () => []) },
+      executionJournal: { listActiveReservations: vi.fn(async () => []) },
+    };
+    return runtime as unknown as FleetCliRuntime;
+  }
+
+  async function claimedGate(dir: string): Promise<WorktreeGcGate> {
+    const gate = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+    expect(await gate.claim(Date.parse(NOW), false, 135_000, true)).toBeNull();
+    return gate;
+  }
+
+  it('runs extraRoots in a final batch with a fresh deadline even when earlier batches spend their budget', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const dir = mkdtempSync(join(tmpdir(), 'gc-extra-final-'));
+    try {
+      const host = extraHost();
+      // The main batch uses up the whole batch budget: its deadline is long past when the main loop ends.
+      const reap = vi.fn(async () => {
+        vi.setSystemTime(Date.now() + 10 * 60_000);
+        return reaped([]);
+      });
+      const summary = await sweepInBatches({
+        runtime: runtimeWithRecords(reap), reaper: EXTRA_ROOTS, nowIso: () => NOW,
+        gate: await claimedGate(dir), extraRootHost: host,
+      });
+      expect(reap).toHaveBeenCalledTimes(1);
+      expect(host.listed).toBe(1);
+      expect(host.removed).toEqual(['/srv/wt/app/one']);
+      expect(summary.extraRoots).toMatchObject({ outcome: 'completed', registered: 1, candidates: 1, removed: 1, capped: false });
+      expect(summary.extraRoots).not.toMatchObject({ outcome: 'skipped', reason: 'deadline' });
+    } finally {
+      vi.useRealTimers();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('skips the final extraRoots batch without removing folders when lease renewal fails or stop was requested', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    // (a) the gate refuses the renewal made right before the final pass
+    const leaseDir = mkdtempSync(join(tmpdir(), 'gc-extra-lease-'));
+    try {
+      const host = extraHost();
+      const reap = vi.fn(async () => reaped([]));
+      const gate = await claimedGate(leaseDir);
+      let mainDone = false;
+      const realRenew = WorktreeGcGate.prototype.renew;
+      const realRecord = WorktreeGcGate.prototype.recordProgress;
+      vi.spyOn(gate, 'recordProgress').mockImplementation(async (nowMs, nextCursor, refusedRunIds, outcomes) => {
+        await realRecord.call(gate, nowMs, nextCursor, refusedRunIds, outcomes);
+        mainDone = true;
+      });
+      vi.spyOn(gate, 'renew').mockImplementation(async (nowMs, leaseMs) => (mainDone ? false : realRenew.call(gate, nowMs, leaseMs)));
+      const summary = await sweepInBatches({
+        runtime: runtimeWithRecords(reap), reaper: EXTRA_ROOTS, nowIso: () => NOW, gate, extraRootHost: host,
+      });
+      expect(reap).toHaveBeenCalledTimes(1);
+      expect(summary.extraRoots).toEqual({ outcome: 'skipped', reason: 'lease-lost' });
+      expect(summary.retrySoon).toBe(true);
+      expect(host.listed).toBe(0);
+      expect(host.removed).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+      rmSync(leaseDir, { recursive: true, force: true });
+    }
+    // (b) the command was signalled after the main batch: the final pass never starts
+    const stopDir = mkdtempSync(join(tmpdir(), 'gc-extra-stop-'));
+    try {
+      const host = extraHost();
+      const reap = vi.fn(async () => reaped([]));
+      const summary = await sweepInBatches({
+        runtime: runtimeWithRecords(reap), reaper: EXTRA_ROOTS, nowIso: () => NOW,
+        gate: await claimedGate(stopDir), extraRootHost: host,
+        shouldStop: () => reap.mock.calls.length > 0,
+      });
+      expect(reap).toHaveBeenCalledTimes(1);
+      expect(summary.extraRoots).toBeUndefined();
+      expect(host.listed).toBe(0);
+      expect(host.removed).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+      rmSync(stopDir, { recursive: true, force: true });
+    }
   });
 });
