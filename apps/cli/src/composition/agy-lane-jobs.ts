@@ -58,7 +58,9 @@ export const AGY_JOB_ENV_NAMES: readonly string[] = [
   'XDG_RUNTIME_DIR',
   'DBUS_SESSION_BUS_ADDRESS',
   'FLEET_INSTALLATION_FILE',
+  'FLEET_CONFIG_ROOT',
   'FLEET_AGY_RUN_BIN',
+  'AGY_BIN',
   'FLEET_RUNNER_AGENT',
   'FLEET_RUNNER_MODEL',
   'FLEET_RUNNER_VARIANT',
@@ -82,7 +84,7 @@ export function agyJobEnvironmentOf(env: Environment): Record<string, string> {
 const GUARD_CHECK_SECONDS = AGY_GUARD_TIMEOUT_MS / 1000;
 /** Time for copying the worktree out and the edits back. */
 const COPY_SECONDS = 60;
-/** What a stop waits beyond the settle time and one guard check. */
+/** What a stop waits beyond the settle time, one guard check and the copies. */
 const STOP_MARGIN_SECONDS = 10;
 
 /**
@@ -167,7 +169,7 @@ export function withAgyLaneJobs<Inner>(wrap: WrapRunner<Inner>, input: AgyLaneJo
       jobs,
       startsJobs,
       reserveSeconds: reserveSecondsOf(settleSeconds),
-      stopWaitSeconds: settleSeconds + GUARD_CHECK_SECONDS + STOP_MARGIN_SECONDS,
+      stopWaitSeconds: settleSeconds + GUARD_CHECK_SECONDS + COPY_SECONDS + STOP_MARGIN_SECONDS,
       resolveAttempt: input.resolveAttempt,
     });
   };

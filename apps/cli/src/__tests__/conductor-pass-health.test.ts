@@ -161,6 +161,42 @@ describe('verdicts', () => {
     expect(real.doc).toMatchObject({ outcome: 'unhealthy', reason: 'recent-pass-failures', failedCount: 1, excludedCount: 1 });
   });
 
+  it('a streak of driver-lease-refused records is unknown, including at the window edge, and a real failure beside one stays unhealthy', async () => {
+    const refused = (minutes: number, id = `pass-stored-${minutes}`) => ({
+      ...rec('failed', minutes, id),
+      reasonCode: 'driver-lease-refused',
+    });
+    const only = await run([], withStore(listed([refused(1), refused(2), refused(3)])));
+    expect(only.code).toBe(1);
+    expect(only.doc).toEqual({
+      outcome: 'unknown',
+      reason: 'no-recent-pass',
+      checkedAt: NOW,
+      recentCount: 0,
+      okCount: 0,
+      failedCount: 0,
+      excludedCount: 3,
+      newestOutcome: null,
+      newestAgeSeconds: null,
+    });
+    const mixed = await run([], withStore(listed([refused(1), rec('failed', 2)])));
+    expect(mixed.code).toBe(1);
+    expect(mixed.doc).toMatchObject({
+      outcome: 'unhealthy',
+      reason: 'recent-pass-failures',
+      failedCount: 1,
+      excludedCount: 1,
+      newestOutcome: 'failed',
+      newestAgeSeconds: 120,
+    });
+    const edge = await run([], withStore(listed([refused(30)])));
+    expect(edge.code).toBe(1);
+    expect(edge.doc).toMatchObject({ outcome: 'unknown', reason: 'no-recent-pass', excludedCount: 1, failedCount: 0 });
+    const stale = await run([], withStore(listed([refused(31)])));
+    expect(stale.code).toBe(1);
+    expect(stale.doc).toMatchObject({ outcome: 'unknown', reason: 'no-recent-pass', excludedCount: 0, failedCount: 0 });
+  });
+
   it('applies the window: a stale-only store never reads healthy, and the boundary minute is inside', async () => {
     expect((await run(['--max-age-minutes', '30'], withStore(listed([rec('ok', 30)])))).doc).toMatchObject({ outcome: 'healthy' });
     expect((await run(['--max-age-minutes', '30'], withStore(listed([rec('ok', 31)])))).doc).toMatchObject({
