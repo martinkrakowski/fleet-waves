@@ -87,7 +87,7 @@ function readLaneDispatchSetup(options: PullAgentOptions, config: ConfigLoadResu
         ? (options.shadowLauncher ?? createShadowLaneLauncher())
         : createLaneLauncher({
             allowedModels: new Set(laneLauncher.allowedModels),
-            ports: createLaneStartPorts({ config: laneLauncher }),
+            ports: createLaneStartPorts({ config: laneLauncher, stateDir: path.resolve(options.stateDir) }),
           });
     if (!(registeredRepositories instanceof Set) || typeof launcher.launch !== 'function') return undefined;
     return { registeredRepositories, launcher };
