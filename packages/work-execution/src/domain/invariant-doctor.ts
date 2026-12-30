@@ -92,6 +92,7 @@ export const INVARIANT_GLOSSARY: Readonly<Record<InvariantId, string>> = Object.
   INV22: 'Checks the stored advisories for one stuck too long in its state; fails when an advisory has been open without acknowledgement for more than the configured minutes, or acting for more than its own limit without recovering, usually a condition no one answered or a playbook run that never settled; acknowledged, recovered and stale advisories never count.',
   INV23: 'Checks the scheduled jobs of the hosts against the list the operator keeps; fails when a job keeps failing, only skips, is on or off against the list, runs without being listed or needs a job that is off, and is unknown when the list cannot be read or a listed host was not checked.',
   INV24: 'Checks the approved work orders that nothing will start; fails at once for one whose prerequisite can never finish, and after the configured minutes for one whose prerequisites all merged but that no run picked up, usually a stopped prerequisite with no successor or a start that was missed.',
+  INV25: 'Checks the recent review results for reviewer silence; fails when any review-stage reviewer seat — brief-check or code-review, not a pre-merge reviewer — has at least 5 unanswered attempts over at least 15 minutes across at least 2 runs, usually a seat that never picked the review up or a runner that kept returning it busy.',
 });
 
 /** What a failure of each check may be answered with. Anything else becomes an escalation. */
@@ -119,6 +120,7 @@ export const INVARIANT_ALLOWED_ACTIONS: Readonly<Record<InvariantId, readonly Do
   INV22: Object.freeze(['none'] as const),
   INV23: Object.freeze(['none'] as const),
   INV24: Object.freeze(['none'] as const),
+  INV25: Object.freeze(['none'] as const),
 });
 
 /** The evidence marker the sentinel puts on a check that has been blind (unknown) for many runs. */
