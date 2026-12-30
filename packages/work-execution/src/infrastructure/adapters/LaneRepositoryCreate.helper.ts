@@ -11,7 +11,7 @@
 import { randomUUID } from 'node:crypto';
 
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
-import type { LaneRepositoryTarget } from '../../application/ports/out/LaneRepositoryPort.out-port.js';
+import type { CreateLaneRepositoryRequest, LaneRepositoryTarget } from '../../application/ports/out/LaneRepositoryPort.out-port.js';
 import { STATUS_NESTED_GIT_ARG } from '@fleet/hostd-protocol';
 import { checkCloneConfigTrusted, nestedRepositoryState, pinnedLocalGitArgv } from './GitClonePinning.helper.js';
 import {
@@ -19,6 +19,7 @@ import {
   LANE_LEFTOVER_MINUTES,
   answered,
   ask,
+  checkHistory,
   laneKey,
   notKnown,
   objectType,
@@ -32,6 +33,7 @@ import {
   succeed,
   type CloneFolders,
   type LanePath,
+  type LaneReceiveLimits,
 } from './LaneRepositoryGit.helper.js';
 
 const CHECKOUT_TIMEOUT_MS = 300_000;
@@ -58,11 +60,14 @@ const OWN_REPOSITORY_SCRIPT =
   'for p in HEAD config index objects/info/alternates; do [ ! -L ".git/$p" ] && [ -f ".git/$p" ] || exit 1; done; ' +
   '[ "$(cat .git/objects/info/alternates)" = "$2" ] || exit 1';
 
+/** The commit the lane's branch starts at. */
+const startOf = (target: CreateLaneRepositoryRequest): string => target.headCommit ?? target.baseCommit;
+
 /** Whether the folder is this lane's repository as it was made: nothing committed, changed or added since. */
 async function isAsMade(
   executor: CommandExecutorPort,
   path: string,
-  target: LaneRepositoryTarget,
+  target: CreateLaneRepositoryRequest,
   clone: CloneFolders,
 ): Promise<boolean> {
   if (!(await ask(executor, ['sh', '-c', OWN_REPOSITORY_SCRIPT, 'fleet-own', path, clone.objects], 'lane-folder'))) {
@@ -79,7 +84,7 @@ async function isAsMade(
   if (
     refs.size !== 2 ||
     refs.get(MAIN_REF) !== target.baseCommit ||
-    refs.get(`refs/heads/${target.branchName}`) !== target.baseCommit
+    refs.get(`refs/heads/${target.branchName}`) !== startOf(target)
   ) {
     return false;
   }
@@ -122,7 +127,7 @@ async function copyCommitter(executor: CommandExecutorPort, clonePath: string, l
 async function build(
   executor: CommandExecutorPort,
   staging: LanePath,
-  target: LaneRepositoryTarget,
+  target: CreateLaneRepositoryRequest,
   clone: CloneFolders,
 ): Promise<void> {
   const { baseCommit, branchName } = target;
@@ -139,7 +144,7 @@ async function build(
   await succeed(executor, pinnedLocalGitArgv(staging.path, ['remote', 'add', '--', 'origin', target.repositoryAddress]), 'origin');
   await copyCommitter(executor, target.clonePath, staging.path);
   await succeed(executor, pinnedLocalGitArgv(staging.path, ['update-ref', '--stdin']), 'refs', {
-    input: `create ${MAIN_REF} ${baseCommit}\ncreate refs/heads/${branchName} ${baseCommit}\n`,
+    input: `create ${MAIN_REF} ${baseCommit}\ncreate refs/heads/${branchName} ${startOf(target)}\n`,
   });
   await succeed(
     executor,
@@ -156,7 +161,7 @@ async function build(
 async function buildAndPlace(
   executor: CommandExecutorPort,
   lane: LanePath,
-  target: LaneRepositoryTarget,
+  target: CreateLaneRepositoryRequest,
   clone: CloneFolders,
 ): Promise<void> {
   const prefix = `.fleet-new-${laneKey(lane.path)}-`;
@@ -178,40 +183,60 @@ async function buildAndPlace(
   }
 }
 
+/** The head the lane starts at must be a commit of the clone on top of the base, with every object it needs. */
+async function checkHead(
+  executor: CommandExecutorPort,
+  target: CreateLaneRepositoryRequest,
+  headCommit: string,
+  limits: LaneReceiveLimits,
+): Promise<void> {
+  const type = await objectType(executor, target.clonePath, headCommit, 'head');
+  if (type !== 'commit') {
+    throw refuse(type === null ? 'head-missing' : 'not-a-commit');
+  }
+  await checkHistory(executor, limits, target.clonePath, { baseCommit: target.baseCommit, commit: headCommit });
+}
+
 export async function createLaneRepository(
   executor: CommandExecutorPort,
-  target: LaneRepositoryTarget,
+  target: CreateLaneRepositoryRequest,
+  limits: LaneReceiveLimits,
 ): Promise<{ readonly outcome: 'created' | 'already-created' }> {
+  const { clonePath, baseCommit, headCommit } = target;
   await requireTrustedClone(executor, target);
   const lane = await physicalLanePath(executor, target);
-  const clone = await readCloneFolders(executor, target.clonePath);
-  const type = await objectType(executor, target.clonePath, target.baseCommit, 'base');
+  const clone = await readCloneFolders(executor, clonePath);
+  const type = await objectType(executor, clonePath, baseCommit, 'base');
   if (type !== 'commit') {
     throw refuse(type === null ? 'base-missing' : 'not-a-commit');
   }
+  if (headCommit !== undefined) {
+    await checkHead(executor, target, headCommit, limits);
+  }
   const refs = await readLaneRefs(executor, target, lane.path);
+  // Without a head the branch must not exist in the clone; with one it is there, or is made there, at that head.
   if (!(await pathIsFree(executor, lane.path))) {
-    if (refs.kept === target.baseCommit && (await isAsMade(executor, lane.path, target, clone))) {
+    if (refs.kept === baseCommit && refs.tip === headCommit && (await isAsMade(executor, lane.path, target, clone))) {
       return { outcome: 'already-created' };
     }
     throw refuse('path-exists-other');
   }
-  if (refs.tip !== undefined) {
-    throw refuse('branch-exists');
+  if (refs.tip !== undefined && refs.tip !== headCommit) {
+    throw refuse(headCommit === undefined ? 'branch-exists' : 'branch-moved');
   }
   if (refs.usedElsewhere) {
     throw refuse('branch-in-use');
   }
-  if (refs.kept !== undefined && refs.kept !== target.baseCommit) {
+  if (refs.kept !== undefined && refs.kept !== baseCommit) {
     throw refuse('base-differs');
   }
-  if (refs.kept === undefined) {
-    // The only write to the clone. The zero id: only a ref that is not there yet is made.
-    await succeed(
-      executor,
-      pinnedLocalGitArgv(target.clonePath, ['update-ref', refs.keepRef, target.baseCommit, '0'.repeat(target.baseCommit.length)]),
-      'keep-base',
-    );
+  // The only writes to the clone. `create` makes only a ref that is not there yet, and both are made or none.
+  const missing = [
+    ...(refs.kept === undefined ? [`create ${refs.keepRef} ${baseCommit}\n`] : []),
+    ...(headCommit !== undefined && refs.tip === undefined ? [`create ${refs.branchRef} ${headCommit}\n`] : []),
+  ];
+  if (missing.length > 0) {
+    await succeed(executor, pinnedLocalGitArgv(clonePath, ['update-ref', '--stdin']), 'keep-base', { input: missing.join('') });
   }
   await buildAndPlace(executor, lane, target, clone);
   return { outcome: 'created' };

@@ -158,16 +158,17 @@ export async function objectType(
   return type;
 }
 
-/** The refs below the patterns, by name. */
+/** The refs below the patterns, by name; with `extra`, by name, a space and that field. */
 export async function readRefs(
   executor: CommandExecutorPort,
   repositoryPath: string,
   patterns: readonly string[],
   what: string,
+  extra?: string,
 ): Promise<Map<string, string>> {
   const run = await answered(
     executor,
-    pinnedLocalGitArgv(repositoryPath, ['for-each-ref', '--format=%(objectname) %(refname)', ...patterns]),
+    pinnedLocalGitArgv(repositoryPath, ['for-each-ref', `--format=%(objectname) %(refname)${extra === undefined ? '' : ` ${extra}`}`, ...patterns]),
     what,
   );
   // A ref that cannot be read is left out of the list and named on stderr.
@@ -188,12 +189,13 @@ export function laneKey(lanePath: string): string {
 }
 
 export interface LaneRefs {
+  readonly branchRef: string;
   /** The ref that keeps the lane's base commit, and the commit it names now. */
   readonly keepRef: string;
   readonly kept: string | undefined;
   /** Whether another lane folder keeps a base commit for the same branch. */
   readonly usedElsewhere: boolean;
-  /** The branch in the clone, once a result was received. */
+  /** The commit the branch names in the clone, once a result was received or the lane was made at a head. */
   readonly tip: string | undefined;
 }
 
@@ -203,5 +205,61 @@ export async function readLaneRefs(executor: CommandExecutorPort, target: LaneRe
   const keepRef = folder + laneKey(lanePath);
   const refs = await readRefs(executor, target.clonePath, [branchRef, folder], 'clone-refs');
   const others = [...refs.keys()].filter((ref) => ref.startsWith(folder) && !ref.slice(folder.length).includes('/') && ref !== keepRef);
-  return { keepRef, kept: refs.get(keepRef), usedElsewhere: others.length > 0, tip: refs.get(branchRef) };
+  return { branchRef, keepRef, kept: refs.get(keepRef), usedElsewhere: others.length > 0, tip: refs.get(branchRef) };
+}
+
+/** The limits of one receive, and of every walk over a history. */
+export interface LaneReceiveLimits {
+  /** Most bytes read from the lane's object files. */
+  readonly maxBytes: number;
+  /** Most seconds one step runs on the lane host. */
+  readonly stepSeconds: number;
+}
+export const DEFAULT_LANE_RECEIVE_LIMITS: LaneReceiveLimits = { maxBytes: 256 * 1024 * 1024, stepSeconds: 300 };
+
+/** `timeout` runs on the lane host: ending the connection alone would leave the command running there. */
+function limited(limits: LaneReceiveLimits, argv: readonly string[]): string[] {
+  return ['timeout', '-k', '5', String(limits.stepSeconds), ...argv];
+}
+/** What `timeout` exits with when it ended the command, or had to kill it. */
+const TIMEOUT_EXITS: readonly (number | null)[] = [124, 137];
+
+export async function runLimited(
+  executor: CommandExecutorPort,
+  limits: LaneReceiveLimits,
+  argv: readonly string[],
+  what: string,
+): Promise<CommandRunResult> {
+  const run = await answered(executor, limited(limits, argv), what, { timeoutMs: limits.stepSeconds * 1000 + 30_000 });
+  if (TIMEOUT_EXITS.includes(run.exitCode)) {
+    throw notKnown(`${what}-timed-out`);
+  }
+  return run;
+}
+
+/** The commit must be on top of the base and of the lane's last result, with every object it needs. */
+export async function checkHistory(
+  executor: CommandExecutorPort,
+  limits: LaneReceiveLimits,
+  repositoryPath: string,
+  { baseCommit, commit }: { readonly baseCommit: string; readonly commit: string },
+  tip?: string,
+): Promise<void> {
+  const contains = (ancestor: string) =>
+    ask(executor, limited(limits, pinnedLocalGitArgv(repositoryPath, ['merge-base', '--is-ancestor', ancestor, commit])), 'history');
+  if (!(await contains(baseCommit))) {
+    throw refuse('not-on-base');
+  }
+  if (tip !== undefined && !(await contains(tip))) {
+    throw refuse('not-a-fast-forward');
+  }
+  const listed = await runLimited(
+    executor, limits, pinnedLocalGitArgv(repositoryPath, ['rev-list', '--objects', '--quiet', '--missing=print', commit, `^${baseCommit}`]), 'objects',
+  );
+  if (listed.exitCode !== 0) {
+    throw notKnown('objects-failed');
+  }
+  if (listed.stdout !== '') {
+    throw refuse('incomplete');
+  }
 }
