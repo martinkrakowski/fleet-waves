@@ -51,6 +51,20 @@ export interface ReplaceLaneCommitRequest extends LaneRepositoryTarget {
   readonly newBaseCommit: string;
 }
 
+/** What is at a lane's path now. */
+export type LaneFolderNow =
+  | { readonly outcome: 'missing' }
+  | {
+      /** The repository the request names, and no other. */
+      readonly outcome: 'present';
+      /** Full id of the commit the lane is at. */
+      readonly head: string;
+      /** `null` when no branch is checked out. */
+      readonly branch: string | null;
+      /** Nothing is changed, staged or added since `head`, and no other repository lies inside. */
+      readonly clean: boolean;
+    };
+
 export type LaneRepositoryFailure =
   | { readonly outcome: 'refused'; readonly reason: LaneRepositoryRefusal }
   | { readonly outcome: 'unknown'; readonly reason: string };
@@ -114,10 +128,17 @@ export interface LaneRepositoryPort {
    *
    * With `headCommit` the clone's branch is made at that commit in the same step, or must be exactly there. The caller
    * records that commit as the last received one: the next result has to contain it.
+   *
+   * The lane gets the clone's local ignore list (`info/exclude`) as it is at this moment. Lines that the clone's list
+   * gets later do not reach the lane, and the lane stays a known folder. Once a line of the lane's list is gone from
+   * the clone's list, the folder is answered with `lane-config-untrusted`.
    */
   createLaneRepository(
     request: CreateLaneRepositoryRequest,
   ): Promise<{ readonly outcome: 'created' | 'already-created' } | LaneRepositoryFailure>;
+
+  /** What is at the lane's path. Changes nothing. Anything but the repository the request names is refused. */
+  readLaneFolder(request: LaneRepositoryTarget): Promise<LaneFolderNow | LaneRepositoryFailure>;
 
   /** Receive one commit of the lane into the clone, under the lane's branch. The lane folder is not trusted. */
   receiveLaneCommit(

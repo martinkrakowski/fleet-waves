@@ -63,6 +63,8 @@ export interface WorktreePoolProjectConfig {
 }
 
 export interface WorktreePoolAdapterOptions {
+  /** `policy.conductor.laneRepository` of the host. The pool makes worktrees only, so `own` is refused at once. */
+  readonly laneRepository: 'worktree' | 'own';
   /** The executor of the recorded host, or null when the host is not confirmed. */
   readonly executorFor: (host: AttemptRunnerRecord) => CommandExecutorPort | null;
   /** Projects by id. */
@@ -161,6 +163,9 @@ export class WorktreePoolAdapter implements WorktreePoolPort {
   private readonly now: () => number;
 
   public constructor(options: WorktreePoolAdapterOptions) {
+    if (options.laneRepository !== 'worktree') {
+      throw new Error("the worktree pool makes worktrees only and cannot be used with policy.conductor.laneRepository 'own'");
+    }
     this.options = options;
     this.maxEntries = clampInt(options.maxEntries, DEFAULT_MAX_ENTRIES, 1, HARD_MAX_ENTRIES);
     this.now = options.now ?? Date.now;

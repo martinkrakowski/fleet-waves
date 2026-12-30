@@ -16,7 +16,7 @@ import { normaliseRepositoryUrl } from './GitClonePinning.helper.js';
 import { createLaneRepository } from './LaneRepositoryCreate.helper.js';
 import { DEFAULT_LANE_RECEIVE_LIMITS, LaneRepositoryStop, notKnown, refuse, type LaneReceiveLimits } from './LaneRepositoryGit.helper.js';
 import { receiveLaneCommit, replaceLaneCommit } from './LaneRepositoryReceive.helper.js';
-import { releaseLaneBase, secureLaneWork } from './LaneRepositoryRemove.helper.js';
+import { readLaneFolderNow, releaseLaneBase, secureLaneWork } from './LaneRepositoryRemove.helper.js';
 import { isCleanAbsolutePath } from './WorktreeRecreateAdapter.adapter.js';
 
 export interface LaneRepositoryAdapterOptions {
@@ -60,6 +60,10 @@ export class LaneRepositoryAdapter implements LaneRepositoryPort {
       }
       return createLaneRepository(executor, request, this.limits);
     });
+  }
+
+  readLaneFolder(request: LaneRepositoryTarget) {
+    return this.answer(request, (executor) => readLaneFolderNow(executor, request));
   }
 
   receiveLaneCommit(request: ReceiveLaneCommitRequest) {

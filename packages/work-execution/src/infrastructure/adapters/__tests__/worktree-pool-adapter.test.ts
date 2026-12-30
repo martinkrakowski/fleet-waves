@@ -122,6 +122,7 @@ class FakeHost implements CommandExecutorPort {
 
 function make(host: FakeHost, extra: Record<string, unknown> = {}) {
   return new WorktreePoolAdapter({
+    laneRepository: 'worktree',
     executorFor: () => host,
     projects: { proj: { repositoryPath: REPO, poolRoot: ROOT, targetSize: 2 } },
     now: () => host.clock,
@@ -256,28 +257,35 @@ describe('WorktreePoolAdapter take', () => {
       expect((await adapter.refillAfterMerge(request as never)).outcome).toBe('refused');
     }
     const throwing = new WorktreePoolAdapter({
+      laneRepository: 'worktree',
       executorFor: () => ({ run: () => { throw new Error('boom'); } }),
       projects: { proj: { repositoryPath: REPO, poolRoot: ROOT } },
     });
     expect(await take(throwing)).toEqual({ outcome: 'empty' });
     expect((await throwing.refillAfterMerge({ projectId: 'proj', mergedBaseCommit: BASE, recordedHost: HOST })).outcome).toBe('unknown');
-    const noHost = new WorktreePoolAdapter({ executorFor: () => { throw new Error('x'); }, projects: {} });
+    const noHost = new WorktreePoolAdapter({ laneRepository: 'worktree', executorFor: () => { throw new Error('x'); }, projects: {} });
     expect((await take(noHost)).outcome).toBe('refused');
   });
 
   it('refuses a host the executor resolver does not confirm', async () => {
-    const adapter = new WorktreePoolAdapter({ executorFor: () => null, projects: { proj: { repositoryPath: REPO, poolRoot: ROOT } } });
+    const adapter = new WorktreePoolAdapter({ laneRepository: 'worktree', executorFor: () => null, projects: { proj: { repositoryPath: REPO, poolRoot: ROOT } } });
     expect(await take(adapter)).toEqual({ outcome: 'refused', reason: 'invalid-request' });
   });
 
   it('refuses a configuration whose derived slot path exceeds the record budget', async () => {
-    const long = new WorktreePoolAdapter({ executorFor: () => new FakeHost(), projects: { ['p'.repeat(64)]: { repositoryPath: REPO, poolRoot: `/${'a'.repeat(199)}` } } });
+    const long = new WorktreePoolAdapter({ laneRepository: 'worktree', executorFor: () => new FakeHost(), projects: { ['p'.repeat(64)]: { repositoryPath: REPO, poolRoot: `/${'a'.repeat(199)}` } } });
     expect(await long.take({ projectId: 'p'.repeat(64), baseCommit: BASE, recordedHost: HOST })).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+  });
+
+  it("is not made when lanes have a repository of their own, and says why", () => {
+    expect(() => make(new FakeHost(), { laneRepository: 'own' })).toThrow(
+      "the worktree pool makes worktrees only and cannot be used with policy.conductor.laneRepository 'own'",
+    );
   });
 
   it('refuses unsafe configured paths', async () => {
     for (const poolRoot of ['rel', '/a/../b', '/a//b', '/a/b/', '/a\\b']) {
-      const adapter = new WorktreePoolAdapter({ executorFor: () => new FakeHost(), projects: { proj: { repositoryPath: REPO, poolRoot } } });
+      const adapter = new WorktreePoolAdapter({ laneRepository: 'worktree', executorFor: () => new FakeHost(), projects: { proj: { repositoryPath: REPO, poolRoot } } });
       expect((await take(adapter)).outcome).toBe('refused');
     }
   });
@@ -362,6 +370,7 @@ describe('WorktreePoolAdapter resetToBase', () => {
     const host = new FakeHost();
     host.add(1);
     const adapter = new WorktreePoolAdapter({
+      laneRepository: 'worktree',
       executorFor: () => host,
       projects: { proj: { repositoryPath: REPO, poolRoot: ROOT, prepare: [(p) => ['yarn', '--cwd', p, 'install']] } },
       now: () => host.clock,
@@ -574,7 +583,7 @@ describe('WorktreePoolAdapter refillAfterMerge', () => {
   it('never serves a half-built entry: a failed prepare removes the tree, a timed-out one keeps its guard', async () => {
     const host = new FakeHost();
     const config = { repositoryPath: REPO, poolRoot: ROOT, targetSize: 1, prepare: [(p: string) => ['yarn', p]] };
-    const adapter = new WorktreePoolAdapter({ executorFor: () => host, projects: { proj: config }, now: () => host.clock });
+    const adapter = new WorktreePoolAdapter({ laneRepository: 'worktree', executorFor: () => host, projects: { proj: config }, now: () => host.clock });
     host.override = (t) => (t[0] === 'yarn' ? FAIL() : undefined);
     expect((await adapter.refillAfterMerge({ projectId: 'proj', mergedBaseCommit: BASE, recordedHost: HOST })).outcome).toBe('unknown');
     expect(host.worktrees.size).toBe(0);
