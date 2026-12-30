@@ -400,7 +400,7 @@ describe('WB2c deriveLaneWaits', () => {
         },
       });
       expect(() => deriveLaneWaits(proxy, REF_A)).not.toThrow();
-      expect(deriveLaneWaits(proxy, REF_A).ok).toBe(false);
+      expect(deriveLaneWaits(proxy, REF_A)).toEqual({ ok: false, reason: 'invalid-board' });
 
       const refProxy = new Proxy(REF_A, {
         get() {
