@@ -79,17 +79,18 @@ function kindRequest(kind: (typeof OCM_KINDS)[number], text: { brief: string; su
 }
 
 describe('REVIEW_KNOWN_FALSE_POSITIVES (RVP1)', () => {
-  it('is exactly the four fixed lines', () => {
+  it('is exactly the five fixed lines', () => {
     expect(REVIEW_KNOWN_FALSE_POSITIVES).toBe(
       'Known false positive (a fixed reviewer rule, not part of the change under review):\n' +
         'In JavaScript, `$` without the `m` flag matches only at the very end of the input. It does not match before a final newline: /^a$/.test("a\\n") is false. (Python and PCRE differ; with the `m` flag `$` does match before a newline.)\n' +
         'So never report that an exact end-anchored literal pattern, such as /^a$/ or /^foo$/, accepts a trailing newline merely for lacking the `m` flag: that one claim is false. Do report a pattern whose own quantifier or character class consumes the newline before `$`, such as /^[^/]+$/.test("name\\n") or /^[\\s\\S]+$/.test("a\\n") (both true without `m`): state the exact input string and the flags that prove it.\n' +
+        "In a unified diff, any text after the closing `@@` of a hunk header is Git's truncated function-context hint, never code on that line: do not report syntax errors, missing braces, or truncated identifiers from it.\n" +
         'A generated barrel (`src/domain/index.ts`) outside the owned files of the brief is wired by the orchestrator: never report a missing re-export there. Report an edit to it only if the brief did not own it.',
     );
   });
 
-  it('is 924 bytes of ASCII and holds no untrusted marker opener', () => {
-    expect(Buffer.byteLength(REVIEW_KNOWN_FALSE_POSITIVES, 'utf8')).toBe(924);
+  it('is 1138 bytes of ASCII and holds no untrusted marker opener', () => {
+    expect(Buffer.byteLength(REVIEW_KNOWN_FALSE_POSITIVES, 'utf8')).toBe(1138);
     expect([...REVIEW_KNOWN_FALSE_POSITIVES].every((c) => c === '\n' || (c >= ' ' && c <= '~'))).toBe(true);
     expect(REVIEW_KNOWN_FALSE_POSITIVES).not.toContain('<<<');
   });
@@ -295,8 +296,8 @@ describe('a prompt that carries no brief never asks about one (RVCHECK-1)', () =
 
   it('without a brief the barrel rule needs no ownership and still lets a defect through', () => {
     const lines = reviewKnownFalsePositives(false).split('\n');
-    expect(lines.slice(0, 3)).toEqual(REVIEW_KNOWN_FALSE_POSITIVES.split('\n').slice(0, 3));
-    expect(lines.slice(3)).toEqual([
+    expect(lines.slice(0, 4)).toEqual(REVIEW_KNOWN_FALSE_POSITIVES.split('\n').slice(0, 4));
+    expect(lines.slice(4)).toEqual([
       'A generated barrel (`src/domain/index.ts`) may be wired by the orchestrator: never report a missing re-export there, nor the mere fact that the change edits it. Do report a defect inside such an edit.',
     ]);
   });
