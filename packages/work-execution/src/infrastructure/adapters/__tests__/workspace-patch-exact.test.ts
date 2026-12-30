@@ -108,8 +108,10 @@ describe('WorkspaceAdapter.verifySavedPatchExact', () => {
     const { repo, patch, adapter } = await dirtyRepo();
     await fs.writeFile(path.join(repo, 'a.txt'), 'one\ntwo\nthree\n');
     expect(await adapter.verifySavedPatch({ worktreePath: repo, patchPath: patch })).toBe(false);
+    expect(await adapter.verifySavedPatchExact({ worktreePath: repo, patchPath: patch })).toBe(false);
     await fs.writeFile(path.join(repo, 'b.txt'), 'new\n');
     await fs.writeFile(path.join(repo, 'a.txt'), 'one\ntwo\n');
+    expect(await adapter.verifySavedPatch({ worktreePath: repo, patchPath: patch })).toBe(true);
     expect(await adapter.verifySavedPatchExact({ worktreePath: repo, patchPath: patch })).toBe(false);
   });
 
