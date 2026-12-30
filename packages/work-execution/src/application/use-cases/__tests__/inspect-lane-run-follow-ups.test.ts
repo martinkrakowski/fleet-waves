@@ -4,7 +4,12 @@ import { describe, expect, it } from 'vitest';
 import type { AttemptRecord } from '../../../domain/execution-records.js';
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import { buildLaneRunStepKey } from '../../../domain/lane-run-keys.js';
-import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
+import {
+  laneRunConductEntry,
+  laneRunIntentEntry,
+  laneRunResultEntry,
+  type LaneRunResultReasonCode,
+} from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { ConductorDriverLeaseAdapter } from '../../../infrastructure/adapters/ConductorDriverLeaseAdapter.adapter.js';
 import { ConductorHaltAdapter } from '../../../infrastructure/adapters/ConductorHaltAdapter.adapter.js';
@@ -27,6 +32,8 @@ interface Options {
   /** `unreviewed`: the record of a further attempt, which no review names. */
   readonly failing?: 'attempt' | 'receipt' | 'unreviewed';
   readonly unwired?: boolean;
+  readonly reasonCode?: LaneRunResultReasonCode;
+  readonly detail?: string | null;
 }
 
 /** A run with one code review per round; each list holds the follow-ups of that round's review. */
@@ -53,9 +60,11 @@ async function statusOver(rounds: readonly (readonly ReviewRequestFinding[])[], 
     if (!built.ok) {
       throw new Error(built.error);
     }
-    const detail = findings.length > 0 ? 'follow-up-findings' : null;
+    const reasonCode: LaneRunResultReasonCode = options.reasonCode ?? 'review-passed';
+    const defaultDetail = findings.length > 0 ? 'follow-up-findings' : null;
+    const detail = options.detail === undefined ? defaultDetail : options.detail;
     await runJournal.append(laneRunIntentEntry(entryId(), RUN_ID, built.key, `review-${round}`, NOW));
-    await runJournal.append(laneRunResultEntry(entryId(), RUN_ID, built.key, 'completed', 'review-passed', NOW, detail));
+    await runJournal.append(laneRunResultEntry(entryId(), RUN_ID, built.key, 'completed', reasonCode, NOW, detail));
   }
   await runJournal.append(laneRunConductEntry(entryId(), RUN_ID, options.state ?? 'accepting', NOW));
   const reads: string[] = [];
@@ -110,9 +119,33 @@ describe('the follow-ups in the run status', () => {
     expect(run.followUpFindings).toEqual({
       total: 2, complete: true, findings: [kept('f-1'), kept('f-2', { filePath: null, line: null })],
     });
-    for (const options of [{}, { unwired: true }]) {
-      const without = await (await statusOver([options.unwired === true ? [kept('f-1')] : []], options)).one();
-      expect(without).not.toHaveProperty('followUpFindings');
+    const empty = await (await statusOver([[]])).one();
+    expect(empty).not.toHaveProperty('followUpFindings');
+    const unwired = await (await statusOver([[kept('f-1')]], { unwired: true })).one();
+    expect(unwired.hasFollowUps).toBe(true);
+    expect(unwired).not.toHaveProperty('followUpFindings');
+  });
+
+  it('omits hasFollowUps when the journal lacks a review-passed follow-up detail', async () => {
+    const empty = await statusOver([[]], { detail: null });
+    expect(await empty.one()).not.toHaveProperty('hasFollowUps');
+    expect(await empty.one()).not.toHaveProperty('followUpFindings');
+    for (const unwired of [false, true]) {
+      const noRounds = await statusOver([[]], { detail: null, unwired });
+      expect(await noRounds.one(), `one unwired=${unwired}`).not.toHaveProperty('hasFollowUps');
+      expect(await noRounds.one(), `one unwired=${unwired}`).not.toHaveProperty('followUpFindings');
+      expect(await noRounds.all(), `all unwired=${unwired}`).not.toHaveProperty('hasFollowUps');
+      expect(await noRounds.all(), `all unwired=${unwired}`).not.toHaveProperty('followUpFindings');
+    }
+    for (const options of [
+      { reasonCode: 'review-failed', detail: 'follow-up-findings' },
+      { reasonCode: 'review-passed', detail: 'prior-verdict-missing' },
+    ] as const) {
+      const harness = await statusOver([[kept('f-1')]], { ...options, unwired: true });
+      expect(await harness.one(), options.reasonCode).not.toHaveProperty('hasFollowUps');
+      expect(await harness.one(), options.reasonCode).not.toHaveProperty('followUpFindings');
+      expect(await harness.all(), options.reasonCode).not.toHaveProperty('hasFollowUps');
+      expect(await harness.all(), options.reasonCode).not.toHaveProperty('followUpFindings');
     }
   });
 

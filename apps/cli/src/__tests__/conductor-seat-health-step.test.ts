@@ -6,7 +6,12 @@ import { join } from 'node:path';
 
 import type { FleetInstallation } from '@fleet/installation';
 import type { AttemptRecord, SeatCatalogSeat } from '@fleet/work-execution';
-import { SeatProbeAdapter, seatHealthAttentionKind, sha256HexDigest } from '@fleet/work-execution';
+import {
+  PREFLIGHT_PROBE_TIMEOUT_MS,
+  SeatProbeAdapter,
+  seatHealthAttentionKind,
+  sha256HexDigest,
+} from '@fleet/work-execution';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const probeDeps = vi.hoisted(() => [] as { seats: () => unknown; raise: (body: unknown) => Promise<unknown> }[]);
@@ -26,7 +31,7 @@ vi.mock('@fleet/work-execution', async (importOriginal) => {
 });
 
 import { createFleetCliRuntime } from '../composition.js';
-import { createSeatHealthStep, seatHealthStepOf } from '../conductor-seat-health.js';
+import { createSeatHealthStep, SEAT_HEALTH_STEP_LIMIT_MS, seatHealthStepOf } from '../conductor-seat-health.js';
 
 const NOW = '2026-12-16T10:00:00.000Z';
 const KEY = 'alpha|opencode@local';
@@ -113,6 +118,31 @@ describe('the conductor pass seat-health step', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     rmSync(stateDir, { recursive: true, force: true });
+  });
+
+  it('bounds the default seat-health step limit below the 30-second preflight hook', async () => {
+    expect(SEAT_HEALTH_STEP_LIMIT_MS).toBe(20_000);
+    expect(30_000 - SEAT_HEALTH_STEP_LIMIT_MS).toBeGreaterThanOrEqual(PREFLIGHT_PROBE_TIMEOUT_MS);
+    vi.useFakeTimers();
+    try {
+      let settled = false;
+      const step = createSeatHealthStep({
+        refresh: async () => new Promise<never>(() => undefined),
+        probe: vi.fn(async () => ({ outcome: 'none' as const, notices: 'settled' as const })),
+        raise: vi.fn(),
+        attentionProjectId: async () => 'project',
+      });
+      const pending = step(NOW).then(() => {
+        settled = true;
+      });
+      await vi.advanceTimersByTimeAsync(SEAT_HEALTH_STEP_LIMIT_MS - 1);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toBe(true);
+      await pending;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('refreshes before probing', async () => {

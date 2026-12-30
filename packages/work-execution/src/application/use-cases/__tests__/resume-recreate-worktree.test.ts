@@ -686,16 +686,22 @@ describe('recreateReleasedWorktree', () => {
     expect(separate.recreateDetails().filter((detail) => detail.includes('phase=completed'))).toEqual([]);
   });
 
-  it('finishes at most three times, and never twice at once', async () => {
+  /** Counts `appendJournalEntry` calls so a refusal can be tied to the exact guard. */
+  function withAppendCounter(journal: MemExecutionJournal): { readonly calls: () => number; readonly reset: () => void } {
+    let count = 0;
+    const append = journal.appendJournalEntry.bind(journal);
+    journal.appendJournalEntry = async (entry) => {
+      count += 1;
+      return append(entry);
+    };
+    return { calls: () => count, reset: () => { count = 0; } };
+  }
+
+  it('refuses a fourth finish attempt after three finish claims even once the minimum age elapsed', async () => {
     const intent = intentEntry();
     const journal = new MemExecutionJournal([releaseEntry(), intent]);
-    const hours = [
-      '2026-10-27T11:02:00.000Z',
-      '2026-10-27T12:02:00.000Z',
-      '2026-10-27T13:02:00.000Z',
-      '2026-10-27T14:02:00.000Z',
-    ];
-    for (const at of hours.slice(0, 3)) {
+    const counter = withAppendCounter(journal);
+    for (const at of ['2026-10-27T11:02:00.000Z', '2026-10-27T12:02:00.000Z', '2026-10-27T13:02:00.000Z']) {
       const failing = workspaceFake({ install: { outcome: 'refused', reason: 'npm failed' } });
       expect(await recreateReleasedWorktree(depsFor({ journal, workspace: failing.ws }), RUN, at)).toEqual({
         kind: 'refused',
@@ -704,27 +710,83 @@ describe('recreateReleasedWorktree', () => {
     }
     expect(journal.finishClaimIds()).toHaveLength(3);
 
+    counter.reset();
     const fourth = workspaceFake({ create: { outcome: 'recreated', clean: true } });
-    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: fourth.ws }), RUN, hours[3]!)).toEqual({
+    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: fourth.ws }), RUN, '2026-10-27T14:02:00.000Z')).toEqual({
       kind: 'refused',
       reason: 'recreate-intent-unfinished',
     });
     expect(fourth.calls).toEqual([]);
+    expect(counter.calls()).toBe(0);
+  });
 
-    const tooSoon = workspaceFake();
-    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: tooSoon.ws }), RUN, '2026-10-27T14:01:00.000Z')).toEqual({
+  it('enforces the 60-minute minimum age between finish claims while tries remain', async () => {
+    const intent = intentEntry();
+    const journal = new MemExecutionJournal([releaseEntry(), intent, claimEntry(1, '2026-10-27T11:02:00.000Z', intent)]);
+    const counter = withAppendCounter(journal);
+
+    const tooSoon = workspaceFake({ create: { outcome: 'recreated', clean: true } });
+    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: tooSoon.ws }), RUN, '2026-10-27T12:01:59.000Z')).toEqual({
       kind: 'refused',
       reason: 'recreate-intent-unfinished',
     });
     expect(tooSoon.calls).toEqual([]);
+    expect(counter.calls()).toBe(0);
 
-    const duplicate = new MemExecutionJournal([releaseEntry(), intent, claimEntry(1, '2026-10-27T11:02:00.000Z', intent)]);
-    const concurrent = workspaceFake();
-    expect(await recreateReleasedWorktree(depsFor({ journal: duplicate, workspace: concurrent.ws }), RUN, FINISH_NOW)).toEqual({
+    counter.reset();
+    const onTime = workspaceFake({ create: { outcome: 'recreated', clean: true } });
+    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: onTime.ws }), RUN, '2026-10-27T12:02:00.000Z')).toEqual({
+      kind: 'recreated',
+      fact: FACT,
+    });
+    expect(journal.finishClaimIds()).toEqual([
+      recreateEntryId('intent', FACT) + ':finish:1',
+      recreateEntryId('intent', FACT) + ':finish:2',
+    ]);
+    expect(counter.calls()).toBe(2);
+  });
+
+  it('refuses a concurrent second in-flight finish on duplicate claim without calling the workspace', async () => {
+    const journal = new MemExecutionJournal([releaseEntry(), intentEntry()]);
+    const preClaim = journal.entries.slice();
+    const counter = withAppendCounter(journal);
+    let releaseCreate: () => void = () => undefined;
+    const createGate = new Promise<void>((done) => {
+      releaseCreate = done;
+    });
+    let enteredCreate: () => void = () => undefined;
+    const createEntered = new Promise<void>((done) => {
+      enteredCreate = done;
+    });
+    const first = workspaceFake();
+    const firstWs: ResumeRecreateWorkspace = {
+      ...first.ws,
+      createWorktreeFromRef: async (request) => {
+        enteredCreate();
+        await createGate;
+        return first.ws.createWorktreeFromRef!(request);
+      },
+    };
+    const pending = recreateReleasedWorktree(depsFor({ journal, workspace: firstWs }), RUN, FINISH_NOW);
+    await createEntered;
+    expect(journal.finishClaimIds()).toEqual([recreateEntryId('intent', FACT) + ':finish:1']);
+
+    counter.reset();
+    const preClaimJournal = {
+      listJournalEntriesForAttempt: async (attemptId: string) => preClaim.filter((entry) => entry.attemptId === attemptId),
+      appendJournalEntry: journal.appendJournalEntry.bind(journal),
+    } as unknown as MemExecutionJournal;
+    const second = workspaceFake({ create: { outcome: 'recreated', clean: true } });
+    expect(await recreateReleasedWorktree(depsFor({ journal: preClaimJournal, workspace: second.ws }), RUN, FINISH_NOW)).toEqual({
       kind: 'refused',
       reason: 'recreate-intent-unfinished',
     });
-    expect(concurrent.calls).toEqual([]);
+    expect(second.calls).toEqual([]);
+    expect(counter.calls()).toBe(1);
+
+    releaseCreate();
+    await expect(pending).resolves.toEqual({ kind: 'recreated', fact: FACT });
+    expect(journal.finishClaimIds()).toEqual([recreateEntryId('intent', FACT) + ':finish:1']);
   });
 
   it('refuses a tree that is not clean when the release has no patch', async () => {
