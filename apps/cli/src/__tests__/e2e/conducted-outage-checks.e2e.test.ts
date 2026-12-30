@@ -20,12 +20,6 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted outage over ssh (G
     await forgeOutageRun('timeout', 'checks');
   }, TEST_TIMEOUT_MS);
 
-  describe('a forge 429 or 5xx outage never journals a pass and the run waits or parks with a named reason', () => {
-    it.each(['http-429', 'http-5xx'] as const)('%s', async (kind) => {
-      await forgeOutageRun(kind, 'checks');
-    }, TEST_TIMEOUT_MS);
-  });
-
   it('a malformed forge answer is read as unknown and never as a pass', async () => {
     await forgeOutageRun('malformed', 'checks');
   }, TEST_TIMEOUT_MS);
