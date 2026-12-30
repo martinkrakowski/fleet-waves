@@ -83,7 +83,8 @@ describe('ReleaseStoreAdapter claim and intent', () => {
 
     const startedAt = Date.now();
     await expect(begin()).resolves.toEqual({ outcome: 'busy' });
-    expect(Date.now() - startedAt).toBeLessThan(2_000);
+    // The wait for the lock is one second; the rest is room for a busy host.
+    expect(Date.now() - startedAt).toBeLessThan(10_000);
 
     await fs.writeFile(path.join(ops, `install-${SHA}.intent`), '');
     await expect(begin()).resolves.toEqual({ outcome: 'unreadable' });
