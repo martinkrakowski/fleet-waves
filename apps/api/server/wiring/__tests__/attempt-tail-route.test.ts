@@ -317,4 +317,28 @@ describe("GET /v1/attempts/:id/tail", () => {
     for (const controller of openRequests) controller.abort();
     await vi.waitFor(() => expect(openTailStreamCount()).toBe(0));
   });
+
+  it("releases the attempt tail stream slot exactly once across overlapping disconnect and stream end", async () => {
+    await seed([null, null]);
+    const first = get("/v1/attempts/att-1/tail").catch((): "left" => "left");
+    await vi.waitFor(() => expect(openTailStreamCount()).toBe(1));
+    // Both teardown paths at once: the client disconnects while the stream
+    // itself ends because the composition it streams from is replaced.
+    configureWorkComposition(null);
+    for (const controller of openRequests) controller.abort();
+    await first;
+    await vi.waitFor(() => expect(openTailStreamCount()).toBe(0));
+
+    // The slot is fully back: with a cap of one the next stream is accepted,
+    // and its own disconnect returns the count to zero exactly once.
+    compose({});
+    setTailStreamMaxOpenForTests(1);
+    const second = await get("/v1/attempts/att-1/tail");
+    expect(second.status).toBe(200);
+    expect(openTailStreamCount()).toBe(1);
+    await readLines(second, 2);
+    for (const controller of openRequests) controller.abort();
+    await second.text().catch(() => "left");
+    await vi.waitFor(() => expect(openTailStreamCount()).toBe(0));
+  });
 });
