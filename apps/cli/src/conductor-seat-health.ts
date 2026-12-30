@@ -209,8 +209,11 @@ export async function seatHealthCommand(
 // refresh or a probe that throws or hangs ends the step's wait, never the pass.
 // ---------------------------------------------------------------------------
 
-/** The step's one limit for the refresh and the probe together. */
-export const SEAT_HEALTH_STEP_LIMIT_MS = 30_000;
+/**
+ * The step's one limit for the refresh and the probe together; kept below the 30-second preflight hook so a
+ * hanging step still leaves room for the runner preflight that follows it.
+ */
+export const SEAT_HEALTH_STEP_LIMIT_MS = 20_000;
 
 export interface SeatHealthStepDependencies {
   readonly refresh: (request: RefreshSeatHealthRequest) => Promise<RefreshSeatHealthResult>;
