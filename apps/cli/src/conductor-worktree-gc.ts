@@ -775,10 +775,17 @@ async function raiseOverdueAttention(runtime: FleetCliRuntime, overdue: readonly
  * One item per project for the lane repositories that stay because no record matches them, raised at most once a day
  * and not by every job. Never throws; a failure is retried by the next hourly job.
  */
-async function raiseUnrecordedAttention(runtime: FleetCliRuntime, own: WorktreeGcOwnLanes, nowMs: number): Promise<void> {
+async function raiseUnrecordedAttention(
+  { runtime, nowIso, shouldStop }: Pick<Parameters<typeof sweepInBatches>[0], 'runtime' | 'nowIso' | 'shouldStop'>,
+  orphans: WorktreeGcSummary['orphanWorktrees'],
+): Promise<void> {
+  if (orphans?.outcome !== 'completed' || orphans.own === undefined || shouldStop?.() === true) {
+    return;
+  }
+  const nowMs = Date.parse(nowIso());
   const { listAttentionItems, recordAttentionItem } = runtime.coordination;
   const kind = WORKTREE_GC_UNRECORDED_ATTENTION_KIND;
-  for (const [projectId, count] of Object.entries(own.unrecorded).slice(0, WORKTREE_GC_MAX_ATTENTION_ITEMS)) {
+  for (const [projectId, count] of Object.entries(orphans.own.unrecorded).slice(0, WORKTREE_GC_MAX_ATTENTION_ITEMS)) {
     try {
       const { items } = await withTimeout(listAttentionItems.listAttentionItems({ projectId, kind }), WORKTREE_GC_CALL_TIMEOUT_MS);
       if (items.some(({ item }) => nowMs - Date.parse(item.lastRaisedAtIso) < WORKTREE_GC_UNRECORDED_EVERY_MS)) {
@@ -2032,10 +2039,7 @@ export async function sweepInBatches(input: {
   if (total?.overdue !== undefined && input.shouldStop?.() !== true) {
     await raiseOverdueAttention(input.runtime, total.overdue);
   }
-  const orphans = total?.orphanWorktrees;
-  if (orphans?.outcome === 'completed' && orphans.own !== undefined && input.shouldStop?.() !== true) {
-    await raiseUnrecordedAttention(input.runtime, orphans.own, Date.parse(input.nowIso()));
-  }
+  await raiseUnrecordedAttention(input, total?.orphanWorktrees);
   return (
     total ?? {
       dryRun: false,

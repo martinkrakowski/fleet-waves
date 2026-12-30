@@ -3,7 +3,7 @@ import { existsSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node
 import * as path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
-import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-records.js';
+import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import type { ReapZombiesResult } from '../../../application/ports/in/ReapZombiesPort.in-port.js';
 import { ReapZombiesUseCase, type ReapZombiesDependencies } from '../../../application/use-cases/ReapZombiesUseCase.use-case.js';
 import { InMemoryReaperFindingRepositoryAdapter } from '../InMemoryReaperFindingRepositoryAdapter.adapter.js';

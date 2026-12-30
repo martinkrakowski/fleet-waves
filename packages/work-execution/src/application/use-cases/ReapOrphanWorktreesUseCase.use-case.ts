@@ -47,7 +47,7 @@ import type {
   ReapOrphanWorktreesRequest,
   ReapOrphanWorktreesResult,
 } from '../ports/in/ReapOrphanWorktreesPort.in-port.js';
-import type { LaneRepositoryPort } from '../ports/out/LaneRepositoryPort.out-port.js';
+import type { LaneRepositoryPort, RemoveStaleReceivesRequest } from '../ports/out/LaneRepositoryPort.out-port.js';
 import { keptOwnLanes, ownLaneRecords, type KeptOwnLane, type KeptOwnLanesPort } from './kept-own-lanes.js';
 import { OWN_LANE_CALL_TIMEOUT_MS, ownLaneReason, releaseOwnLane, secureOwnLane } from './own-lane-cleanup.js';
 
@@ -619,14 +619,14 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
     for (const path of unlisted) {
       const lane = lanes.get(path);
       const folder = { path, name: lastSegment(path), branch: lane?.branchName ?? null };
-      if (lane === undefined) {
-        if (withoutRecord.has(path)) name(path, 'no-record');
-        else if (records.has(path)) name(path, 'no-base');
-      } else if (HELPER_PREFIX_RE.test(folder.name) || ownedByLive(live, folder)) {
-        name(path, 'owned');
-      } else {
-        name(path, 'ended');
-        candidates.push({ ...folder, head: null, locked: false, prunable: false, own: lane });
+      if (lane !== undefined) {
+        const owned = HELPER_PREFIX_RE.test(folder.name) || ownedByLive(live, folder);
+        name(path, owned ? 'owned' : 'ended');
+        if (!owned) candidates.push({ ...folder, head: null, locked: false, prunable: false, own: lane });
+      } else if (withoutRecord.has(path)) {
+        name(path, 'no-record');
+      } else if (records.has(path)) {
+        name(path, 'no-base');
       }
     }
     for (const { branchName, worktreePath } of kept.unrecorded) {
@@ -634,13 +634,19 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
         own.basesKept.push({ projectId, branchName, reason: 'no-record' });
       }
     }
-    for (const { attempt, branchName, lane } of kept.lanes) {
+    if (!readOnly) {
       // An open lane keeps its base, folder or not: a resume makes the folder again from it.
-      const closedMs = Date.parse(attempt.updatedAtIso);
-      if (readOnly || folders.has(attempt.worktreePath) || live.openPaths.has(attempt.worktreePath) || !(closedMs <= closedBeforeMs)) {
-        continue;
-      }
-      // Refused while anything is at the path, so a folder that the listing does not reach is safe here.
+      const gone = kept.lanes.filter(({ attempt: { worktreePath, updatedAtIso } }) =>
+        !folders.has(worktreePath) && !live.openPaths.has(worktreePath) && Date.parse(updatedAtIso) <= closedBeforeMs);
+      await this.releaseGoneBases(gone, projectId, own);
+    }
+    await this.removeStaleReceives(port, { clonePath: clone.path, repositoryAddress, recordedHost, dryRun: readOnly }, own);
+    return { folders, candidates };
+  }
+
+  /** Refused while anything is at the path, so a folder that the listing does not reach is safe here. */
+  private async releaseGoneBases(lanes: readonly KeptOwnLane[], projectId: string, own: MutableOwn): Promise<void> {
+    for (const { branchName, lane } of lanes) {
       const reason = await releaseOwnLane(lane, this.ownLaneCall);
       if (reason === null) {
         own.basesReleased += 1;
@@ -648,17 +654,24 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
         own.basesKept.push({ projectId, branchName, reason });
       }
     }
-    if (typeof repositoryAddress === 'string') {
-      try {
-        const swept = await this.ownLaneCall(() =>
-          port.removeStaleReceives({ clonePath: clone.path, repositoryAddress, recordedHost, dryRun: readOnly }));
-        if (swept.outcome === 'removed') own.staleReceives += swept.count;
-        else own.problems.push(ownLaneReason(swept));
-      } catch {
-        own.problems.push('unknown:stale-receives');
-      }
+  }
+
+  private async removeStaleReceives(
+    port: LaneRepositorySweepPort,
+    request: Omit<RemoveStaleReceivesRequest, 'repositoryAddress'> & { readonly repositoryAddress: unknown },
+    own: MutableOwn,
+  ): Promise<void> {
+    const { repositoryAddress } = request;
+    if (typeof repositoryAddress !== 'string') {
+      return;
     }
-    return { folders, candidates };
+    try {
+      const swept = await this.ownLaneCall(() => port.removeStaleReceives({ ...request, repositoryAddress }));
+      if (swept.outcome === 'removed') own.staleReceives += swept.count;
+      else own.problems.push(ownLaneReason(swept));
+    } catch {
+      own.problems.push('unknown:stale-receives');
+    }
   }
 
   private hostBlock(hostName: string): AttemptRunnerRecord {
