@@ -145,7 +145,8 @@ function withoutCarriageReturn(line: string): string {
 
 /**
  * Splits a chunk of whole lines at its line feeds. Null when the last line is
- * unterminated or any line is longer than the redactor reads.
+ * unterminated. A line longer than the redactor's line bound is returned as it
+ * was read; the redaction step replaces it with the fixed dropped sign.
  */
 function splitWholeLines(chunk: string): readonly string[] | null {
   if (chunk === '') {
@@ -154,17 +155,66 @@ function splitWholeLines(chunk: string): readonly string[] | null {
   if (!chunk.endsWith('\n')) {
     return null;
   }
-  const lines = chunk.slice(0, -1).split('\n').map(withoutCarriageReturn);
-  if (lines.some((line) => line.length > WATCH_BUFFER_LIMITS.maxLineChars)) {
-    return null;
+  return chunk.slice(0, -1).split('\n').map(withoutCarriageReturn);
+}
+
+/**
+ * The fixed line written in place of one source line longer than the line
+ * bound. No fragment of the dropped line is ever written. Exported for the
+ * step that calls the planner and skips such a line itself.
+ */
+export const WATCH_LINE_DROPPED_SIGN = '[watch line dropped: too long]';
+
+/**
+ * The overlap between the windows an over-long line is read in, so a private
+ * key marker is never split between two windows. A marker is at most 80
+ * characters long, so each one is whole in at least one window.
+ */
+export const PEM_CONTEXT_OVERLAP_CHARS = 128;
+
+/**
+ * Reads the private key context of one whole line longer than the redactor's
+ * line bound. `redactInPemContext` scans only the first `maxLineChars`
+ * characters of its line, so the line is walked in overlapping windows that
+ * keep every header, footer and marker whole; each window is at most the
+ * line bound, so the redactor never truncates one. A key header anywhere in
+ * the line that no later key footer closes opens the context for the lines
+ * after the line; a footer as the last marker closes it; a line without any
+ * key marker leaves the context as it was. A window the redaction refuses
+ * counts as open: what that part of the line held is unknown.
+ *
+ * The answer is exact for a whole line. For a line read in pieces it is exact
+ * only when the last `PEM_CONTEXT_OVERLAP_CHARS` characters of one piece
+ * stand in front of the next, so a marker split across the boundary is still
+ * read whole.
+ *
+ * Cost bound: `O(line length * P)` over the `P` registry rules.
+ */
+export function pemContextAfterOverlongLine(line: string, inPem: boolean): boolean {
+  let state = inPem;
+  let start = 0;
+  while (start < line.length) {
+    const end = Math.min(line.length, start + WATCH_BUFFER_LIMITS.maxLineChars);
+    const result = redactInPemContext(line.slice(start, end), state);
+    if (!result.ok) {
+      return true;
+    }
+    state = result.inPem;
+    if (end >= line.length) {
+      break;
+    }
+    start = end - PEM_CONTEXT_OVERLAP_CHARS;
   }
-  return lines;
+  return state;
 }
 
 /**
  * Redacts every line in the private key context of the lines before it. A
  * refused line is left out and counted, and the context counts as open after
- * it, because what the line held is unknown.
+ * it, because what the line held is unknown. A line longer than the
+ * redactor's line bound is never written: it is replaced by the fixed sign,
+ * and the whole line is still read for the context, so a key header past the
+ * bound opens the block for the lines that follow.
  *
  * Cost bound: `O(characters of the chunk * P)`, `P` the number of registry
  * rules.
@@ -174,6 +224,11 @@ function redactLines(lines: readonly string[], inPem: boolean): RedactedLines {
   let dropped = 0;
   let currentPem = inPem;
   for (const line of lines) {
+    if (line.length > WATCH_BUFFER_LIMITS.maxLineChars) {
+      currentPem = pemContextAfterOverlongLine(line, currentPem);
+      redacted.push(WATCH_LINE_DROPPED_SIGN);
+      continue;
+    }
     const result = redactInPemContext(line, currentPem);
     if (!result.ok) {
       dropped += 1;
@@ -241,8 +296,10 @@ function capLines(lines: readonly string[], written: number, capBytes: number): 
  * Plans one append to `<stateDir>/watch-logs/<runId>.log`.
  *
  * The function is total: malformed, hostile or missing input produces
- * `{ ok: false, reason: 'invalid-input' }` and never throws. A chunk with an
- * unterminated or over-long line is refused whole, also when the log is full.
+ * `{ ok: false, reason: 'invalid-input' }` and never throws. A chunk whose
+ * last line is unterminated is refused whole, also when the log is full; a
+ * line longer than the line bound is not refused, but replaced by the fixed
+ * dropped sign.
  */
 export function planWatchLogAppend(input: unknown, isProxy: IsProxy): WatchLogAppendPlanResult {
   try {
