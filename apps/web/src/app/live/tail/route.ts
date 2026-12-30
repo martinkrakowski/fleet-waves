@@ -218,12 +218,19 @@ function refuse(status: number, payload: unknown): Response {
 }
 
 /**
- * The live session id from the request header: missing, empty or longer than
- * 256 characters is a typed null refusal, before any token is minted.
+ * The live session id from the request header: missing, empty, longer than
+ * 256 characters, comma-containing or reserved is a typed null refusal,
+ * before any token is minted.
  */
 function readTailSessionHeader(request: Request): string | null {
   const header = request.headers.get(WEB_SESSION_HEADER);
-  if (typeof header !== "string" || header.length === 0 || header.length > MAX_SESSION_ID_LENGTH) {
+  if (
+    typeof header !== "string" ||
+    header.length === 0 ||
+    header.length > MAX_SESSION_ID_LENGTH ||
+    header.includes(",") ||
+    RESERVED_KEYS.has(header)
+  ) {
     return null;
   }
   return header;
