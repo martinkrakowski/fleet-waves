@@ -44,6 +44,14 @@ export class ObservationEnvelope {
         };
       }
     }
+    // A dot segment is dropped by a URL, so such an id would name another path.
+    const observationId = candidate.observationId?.trim() ?? '';
+    if (observationId === '.' || observationId === '..') {
+      return {
+        success: false,
+        error: new Error('ObservationEnvelope observationId must not be a dot segment'),
+      };
+    }
     if (candidate.sourceAttemptId !== null && typeof candidate.sourceAttemptId !== 'string') {
       return {
         success: false,
