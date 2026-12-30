@@ -13,6 +13,7 @@
 import { types } from 'node:util';
 import {
   LaneArchiveAdapter,
+  LaneRepositoryAdapter,
   ParkedWorktreeRemoteAdapter,
   ReleaseParkedWorktreesUseCase,
   WorktreeRecreateAdapter,
@@ -51,6 +52,7 @@ export function buildWorktreeRelease(input: WorktreeReleaseInput): ReleaseParked
     }),
     // Null is the policy's explicit "no lane archive".
     laneArchive: input.laneArchive,
+    laneRepository: new LaneRepositoryAdapter({ executorForRecordedHost: input.executorForRecordedHost }),
     // Wired with or without an archive: a release that stops after taking edits out puts them back.
     savedEdits: new WorktreeRecreateAdapter({ executorForRecordedHost: input.executorForRecordedHost }),
     isProxy: types.isProxy,

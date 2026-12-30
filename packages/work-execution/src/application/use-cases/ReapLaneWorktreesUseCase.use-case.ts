@@ -61,6 +61,15 @@ import type { RunnerForAttemptPort } from '../ports/out/RunnerForAttemptPort.out
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
 import type { WorkspacePort } from '../ports/out/WorkspacePort.out-port.js';
 import { conductedRunnerOf } from './advance-lane-run/conducted-host.js';
+import {
+  OWN_LANE_CALL_TIMEOUT_MS,
+  ownLaneOf,
+  ownLaneReason,
+  releaseOwnLane,
+  secureOwnLane,
+  type OwnLane,
+  type OwnLaneCleanupPort,
+} from './own-lane-cleanup.js';
 import { simpleDeterministicHexDigest } from './PrepareBriefPackageUseCase.use-case.js';
 import { journalsForRuns, type RunJournalRunReads } from './run-journal-reads.js';
 import type {
@@ -117,6 +126,8 @@ export interface ReapLaneWorktreesDependencies {
    * "no lane archive"; left out by mistake, a stopped run's worktree is kept as `not-configured`.
    */
   readonly laneArchive: LaneArchivePort | null;
+  /** Needed for an attempt whose record names a repository of its own; absent, its folder is kept as `not-configured`. */
+  readonly laneRepository?: OwnLaneCleanupPort;
   /** The open-PR check the grace reap requires: absent refuses the grace reap `not-configured`. */
   readonly forgeRead?: Pick<ForgeReadPort, 'listOpenPullRequestHeads'>;
   /** C2': the deadline of one outbound store/journal/workspace call. Default 15 s. */
@@ -371,6 +382,17 @@ async function withBudget<T>(promise: Promise<T>, timeoutMs: number): Promise<T>
       clearTimeout(timer);
     }
   }
+}
+
+/** Whether an inspection of a lane repository answers that something is at its path: every answer that names the folder. */
+function ownLaneIsThere(raw: unknown): boolean {
+  const snap = snapshotPlainDataRecord(raw);
+  const reason = typeof snap?.['reason'] === 'string' ? snap['reason'] : '';
+  return (
+    snap?.['outcome'] === 'inspected' ||
+    (snap?.['outcome'] === 'refused' && !['lane-folder-missing', 'invalid-request', 'clone-config-untrusted'].includes(reason)) ||
+    (snap?.['outcome'] === 'unknown' && reason.startsWith('lane-'))
+  );
 }
 
 function isTerminalRun(state: LaneRunStateValue): boolean {
@@ -743,6 +765,21 @@ async function overdueProjectOf(params: {
     if (clone.kind !== 'ok') {
       return null;
     }
+    const own = ownLaneOf(latest, deps.laneRepository, ownLanePlace(clone.clone, run.runId, recordedHost));
+    if (own.kind !== 'worktree') {
+      // The clone does not list it, so the folder itself is asked. Without the port nothing is known about it.
+      const inspect = deps.workspace?.inspectWorktreeForRemoval;
+      if (own.kind === 'refused' || inspect === undefined) {
+        return null;
+      }
+      const seen: unknown = await withBudget(
+        inspect.call(deps.workspace, {
+          repositoryRoot: clone.clone.path, worktreePath: latest.worktreePath, defaultRef: 'origin/main', recordedHost, laneRepository: own.lane.target,
+        }),
+        budget,
+      );
+      return ownLaneIsThere(seen) ? workOrder.projectId : null;
+    }
     const key = `${clone.clone.path}\0${recordedHost.hostName ?? ''}`;
     let present = presentPathsByClone.get(key);
     if (present === undefined) {
@@ -974,6 +1011,7 @@ function readProfileClone(rawProfile: unknown, hostName: string): ProfileCloneRe
         path: cloneSnap['path'],
         worktreeRoot: cloneSnap['worktreeRoot'],
         forgeRepository: parseForgeRepository(profileSnap['repository']),
+        repositoryAddress: profileSnap['repository'],
       },
     };
   } catch {
@@ -1078,7 +1116,20 @@ type CloneRecord = {
   readonly worktreeRoot: string;
   /** The forge repository the profile names (owner and name), or null when it cannot be told. */
   readonly forgeRepository: { readonly owner: string; readonly repo: string } | null;
+  /** The project's repository as the profile records it, unread. */
+  readonly repositoryAddress: unknown;
 };
+
+/** Where a run's lane folder is, for `ownLaneOf`. */
+function ownLanePlace(clone: CloneRecord, runId: string, recordedHost: AttemptRunnerRecord): Parameters<typeof ownLaneOf>[2] {
+  return {
+    clonePath: clone.path,
+    worktreeRoot: clone.worktreeRoot,
+    branchName: branchForRun(runId),
+    repositoryAddress: clone.repositoryAddress,
+    recordedHost,
+  };
+}
 
 /**
  * The `owner/repo` of a profile's repository string, strictly: `owner/repo`, `https://github.com/owner/repo(.git)`
@@ -1534,6 +1585,8 @@ interface ReapCandidateWorktreeParams {
   readonly listedPathsByClone: Map<string, ClonePathListing>;
   /** One sweep's whole-journal view, loaded once (a read, so a dry run loads it too) at the first candidate. */
   readonly journalIndex: SweepJournalIndex;
+  /** Set when the attempt's record says that the folder is a repository of its own. */
+  readonly ownLane?: OwnLane;
 }
 
 /**
@@ -1594,10 +1647,10 @@ async function appendCleanupFact(
 }
 
 async function reapWithEntries(
-  params: ReapCandidateWorktreeParams,
+  candidate: ReapCandidateWorktreeParams,
   priorEntries: readonly ActionJournalEntryRecord[],
 ): Promise<void> {
-  const { deps, run, latestAttempt, dryRun, removed, alreadyRemoved, refused } = params;
+  const { deps, run, latestAttempt, dryRun, removed, alreadyRemoved, refused } = candidate;
   // Keyed idempotence first: a repeat reap of an already-reaped attempt is
   // `alreadyRemoved`, never a second removal and never a manifest refusal.
   if (hasCompletedRemovalMarker(priorEntries, run.runId)) {
@@ -1609,7 +1662,14 @@ async function reapWithEntries(
     refused.push({ runId: run.runId, reason: 'not-configured' });
     return;
   }
-  if (await listingShowsWorktreeGone(params, workspace)) {
+  const own = ownLaneOf(latestAttempt, deps.laneRepository, ownLanePlace(candidate.clone, run.runId, candidate.recordedHost));
+  if (own.kind === 'refused') {
+    refused.push({ runId: run.runId, reason: own.reason });
+    return;
+  }
+  const params: ReapCandidateWorktreeParams = own.kind === 'own' ? { ...candidate, ownLane: own.lane } : candidate;
+  // The clone does not list a repository of its own, so its absence there says nothing.
+  if (own.kind === 'worktree' && (await listingShowsWorktreeGone(params, workspace))) {
     return;
   }
   const firstReady = await inspectRemovableWorktree(params, workspace, params.isMerged);
@@ -1617,6 +1677,14 @@ async function reapWithEntries(
     return;
   }
   let ready: ReadyWorktree = firstReady;
+  if (own.kind === 'own') {
+    // Everything below reads the lane's commits in the clone.
+    const unsecured = await secureOwnLane(own.lane, ready.head, dryRun, ownLaneCall(params));
+    if (unsecured !== null) {
+      refused.push({ runId: run.runId, reason: unsecured });
+      return;
+    }
+  }
   const archiveNote = await checkArchiveStep(params, workspace, ready);
   if (archiveNote === null) {
     return;
@@ -1659,6 +1727,16 @@ async function reapWithEntries(
   await removeWorktreeAndRecord(params, workspace, ready, manifest, archiveNote + laneNote, savedPatchPath);
 }
 
+/** The request field that names a lane repository; empty for a worktree, so its requests stay as they are. */
+function laneRepositoryOf({ ownLane }: ReapCandidateWorktreeParams): { readonly laneRepository?: OwnLane['target'] } {
+  return ownLane === undefined ? {} : { laneRepository: ownLane.target };
+}
+
+/** One call that works on a lane repository, under its own deadline. */
+function ownLaneCall({ deps }: ReapCandidateWorktreeParams): <T>(work: () => Promise<T>) => Promise<T> {
+  return (work) => withBudget(work(), deps.storeCallTimeoutMs ?? OWN_LANE_CALL_TIMEOUT_MS);
+}
+
 /**
  * With a lane archive configured, save and prove a stopped run's full state; the worktree may go only then. Returns
  * the journal note, '' when there is nothing to do (no archive, or a merged run), or null when a refusal was reported.
@@ -1689,6 +1767,7 @@ async function archiveStoppedLane(params: ReapCandidateWorktreeParams, head: str
         briefPath: latestAttempt.briefPackagePath ?? null,
         nowIso,
         recordedHost,
+        ...laneRepositoryOf(params),
       }),
       deps.storeCallTimeoutMs ?? DEFAULT_LANE_ARCHIVE_CALL_TIMEOUT_MS,
     );
@@ -1946,7 +2025,7 @@ async function listingShowsWorktreeGone(
   params: ReapCandidateWorktreeParams,
   workspace: ConfiguredReapWorkspace,
 ): Promise<boolean> {
-  const { deps, run, latestAttempt, clone, dryRun, nowIso, budget, alreadyRemoved, journalFailed, journalIndex } = params;
+  const { latestAttempt, clone } = params;
   if (typeof workspace.listWorktrees !== 'function') {
     return false;
   }
@@ -1959,6 +2038,13 @@ async function listingShowsWorktreeGone(
   ) {
     return false;
   }
+  await recordGoneWorktree(params);
+  return true;
+}
+
+/** Reports a worktree that is gone as already removed, and journals it. */
+async function recordGoneWorktree(params: ReapCandidateWorktreeParams): Promise<void> {
+  const { deps, run, latestAttempt, dryRun, nowIso, budget, alreadyRemoved, journalFailed, journalIndex } = params;
   // The worktree is gone. Record it under the same keyed marker a removal
   // writes (no path in the detail), so later sweeps skip it before any read.
   // A dry run appends nothing to the journal.
@@ -1982,7 +2068,19 @@ async function listingShowsWorktreeGone(
     });
   }
   alreadyRemoved.push({ runId: run.runId });
-  return true;
+}
+
+/**
+ * The end of a lane repository whose folder is gone: the clone keeps nothing for it any more, and only then is it
+ * recorded, so a release that did not happen is tried again by the next pass.
+ */
+async function finishGoneOwnLane(params: ReapCandidateWorktreeParams, lane: OwnLane): Promise<void> {
+  const kept = params.dryRun ? null : await releaseOwnLane(lane, ownLaneCall(params));
+  if (kept !== null) {
+    params.refused.push({ runId: params.run.runId, reason: kept });
+    return;
+  }
+  await recordGoneWorktree(params);
 }
 
 /** The first refusal code the inspected facts call for, or null when the worktree is clean, unlocked and quiet. */
@@ -2027,12 +2125,24 @@ async function inspectRemovableWorktree(
         worktreePath: latestAttempt.worktreePath,
         defaultRef: 'origin/main',
         recordedHost,
+        ...laneRepositoryOf(params),
       }),
       budget,
     );
   } catch {
     refused.push({ runId: run.runId, reason: 'unknown:inspect-threw' });
     return null;
+  }
+  if (params.ownLane !== undefined) {
+    const answer = snapshotPlainDataRecord(rawInspect);
+    if (answer?.['outcome'] === 'refused' && answer['reason'] === 'lane-folder-missing') {
+      await finishGoneOwnLane(params, params.ownLane);
+      return null;
+    }
+    if (answer?.['outcome'] === 'refused') {
+      refused.push({ runId: run.runId, reason: ownLaneReason({ outcome: 'refused', reason: answer['reason'] }) });
+      return null;
+    }
   }
   const inspect = readInspectResult(rawInspect);
   if (inspect.kind === 'unknown') {
@@ -2121,6 +2231,11 @@ async function checkArchiveStep(
   }
   const verdict = archiveVerdict(readOutcomeOf(rawArchive), rawArchive, dryRun, mayArchive);
   if (verdict.kind === 'refuse') {
+    if (params.ownLane !== undefined && verdict.reason === 'archive-refused') {
+      // Only a dry run comes here: a real one has received the head before it asks.
+      refused.push({ runId: run.runId, reason: 'lane-not-received' });
+      return null;
+    }
     if (verdict.reason === 'unpublished-work-recent') {
       return graceReapStep(params, workspace, ready);
     }
@@ -2392,7 +2507,7 @@ async function removeWorktreeAndRecord(
   archiveNote: string,
   savedPatchPath?: string,
 ): Promise<void> {
-  const { deps, run, latestAttempt, clone, recordedHost, nowIso, budget, removed, refused, journalFailed, journalIndex } =
+  const { deps, run, latestAttempt, clone, recordedHost, nowIso, budget, removed, refused, journalFailed, journalIndex, ownLane } =
     params;
   // The call keeps the workspace as its receiver: extracting the method
   // would lose `this`, and the adapter reads `this.options`.
@@ -2408,8 +2523,9 @@ async function removeWorktreeAndRecord(
         expectedLastActivityIso: ready.lastActivityIso,
         recordedHost,
         manifest: resolution.manifest,
+        ...laneRepositoryOf(params),
       }),
-      budget,
+      ownLane === undefined ? budget : (deps.storeCallTimeoutMs ?? OWN_LANE_CALL_TIMEOUT_MS),
     );
   } catch {
     // A call cut short before the removal (or after it, ambiguously) leaves
@@ -2417,8 +2533,14 @@ async function removeWorktreeAndRecord(
     refused.push({ runId: run.runId, reason: 'unknown:remove-threw' });
     return;
   }
-  const result = readRemoveResult(rawResult);
+  const result = readRemoveResult(rawResult, ownLane !== undefined);
   if (result.kind === 'removed') {
+    const kept = ownLane === undefined ? null : await releaseOwnLane(ownLane, ownLaneCall(params));
+    if (kept !== null) {
+      // Not journalled: the next pass finds the folder gone and releases what the clone still keeps.
+      refused.push({ runId: run.runId, reason: kept });
+      return;
+    }
     const failureReason = await recordRemovalJournalEntry(
       deps,
       latestAttempt,
@@ -2599,7 +2721,7 @@ type RemoveRead =
   | { readonly kind: 'unknown' };
 
 /** The removal answer: only a declared refusal or a removal with a real tip is reported as such. */
-function readRemoveResult(raw: unknown): RemoveRead {
+function readRemoveResult(raw: unknown, ownLane: boolean): RemoveRead {
   try {
     const snap = snapshotPlainDataRecord(raw);
     if (snap === null) {
@@ -2611,6 +2733,9 @@ function readRemoveResult(raw: unknown): RemoveRead {
     }
     if (outcome === 'refused' && typeof reason === 'string' && DECLARED_REMOVE_REFUSALS.has(reason)) {
       return { kind: 'refused', reason };
+    }
+    if (outcome === 'refused' && ownLane) {
+      return { kind: 'refused', reason: ownLaneReason({ outcome, reason }) };
     }
     return { kind: 'unknown' };
   } catch {

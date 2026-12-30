@@ -791,7 +791,10 @@ function retryResumeArgsOf(flags: StartFlags): string {
   for (const flag of RESUME_FLAGS) {
     const value = flags[RESUME_FLAG_FIELDS[flag]];
     if (value !== undefined) {
-      args += ` --${flag} ${containsSecretShape(value) ? `<${flag}>` : value}`;
+      // The placeholder is built on its own: a template literal inside another
+      // one is a nested literal, and the static analysis counts it as a smell.
+      const shown = containsSecretShape(value) ? `<${flag}>` : value;
+      args += ` --${flag} ${shown}`;
     }
   }
   return args;
@@ -1000,6 +1003,12 @@ async function startCommand(
     ...(resume === null ? {} : { resume }),
   });
   if (result.outcome === 'incomplete') {
+    // The retry command and its optional flag are built before the print: the
+    // printed template must not hold another template, or the static analysis
+    // counts it as a smell.
+    const maxActiveRuns =
+      flags.maxActiveRuns !== undefined && flags.maxActiveRuns !== 1 ? ` --max-active-runs ${flags.maxActiveRuns}` : '';
+    const retry = `conductor start --brief-request ${flags.briefRequest} --tier ${flags.tier} --run-id ${result.runId} --attempt-id ${result.attemptId}${maxActiveRuns}${retryResumeArgsOf(flags)}`;
     io.stdout(
       `${JSON.stringify({
         outcome: 'incomplete',
@@ -1007,7 +1016,7 @@ async function startCommand(
         attemptId: result.attemptId,
         step: result.step,
         reason: result.reason,
-        retry: `conductor start --brief-request ${flags.briefRequest} --tier ${flags.tier} --run-id ${result.runId} --attempt-id ${result.attemptId}${flags.maxActiveRuns !== undefined && flags.maxActiveRuns !== 1 ? ` --max-active-runs ${flags.maxActiveRuns}` : ''}${retryResumeArgsOf(flags)}`,
+        retry,
       })}\n`,
     );
     await raiseStartIncompleteAttention(runtime, brief, result, nowIsoOf(options), io);
@@ -2398,10 +2407,15 @@ async function streamDryRunStoreFile(sourceFile: FileHandle, destination: string
   const destinationFile = await fsOpen(destination, 'wx');
   try {
     if (stat.size > 0) {
-      await pipeline(
-        sourceFile.createReadStream({ start: 0, end: stat.size - 1 }),
-        destinationFile.createWriteStream(),
-      );
+      const sourceStream = sourceFile.createReadStream({ start: 0, end: stat.size - 1 });
+      const destinationStream = destinationFile.createWriteStream();
+      await pipeline(sourceStream, destinationStream);
+      // A stream that ends at an early end of file resolves cleanly, so the
+      // copied counts are the only witness of a source that shrank after the
+      // inspection: the copy is refused unless it moved every inspected byte.
+      if (sourceStream.bytesRead !== stat.size || destinationStream.bytesWritten !== stat.size) {
+        throw new Error('the dry-run state store source shrank during copy');
+      }
     }
   } finally {
     await destinationFile.close();
