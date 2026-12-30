@@ -239,6 +239,23 @@ async function archiveIsWritten(executor: CommandExecutorPort, clonePath: string
   return true;
 }
 
+/**
+ * Move the kept base in a clone whose branch is at the new commit already. The clone checked the objects of that commit
+ * when it took them, so the lane folder is not needed and not read. The base moves only while the branch and the archive
+ * ref still name what was read. Whether it moved is decided by the read after it, so its exit code is not looked at.
+ */
+async function moveKeptBase(
+  executor: CommandExecutorPort,
+  clonePath: string,
+  move: { readonly keepRef: string; readonly from: string; readonly to: string },
+  unchanged: ReadonlyArray<readonly [ref: string, commit: string]>,
+): Promise<void> {
+  const lines = [...unchanged.map(([ref, commit]) => `verify ${ref} ${commit}`), `update ${move.keepRef} ${move.to} ${move.from}`];
+  await answered(
+    executor, pinnedLocalGitArgv(clonePath, ['update-ref', '--no-deref', '--stdin']), 'keep-ref', { input: `${lines.join('\n')}\n` },
+  );
+}
+
 export async function replaceLaneCommit(
   executor: CommandExecutorPort,
   request: ReplaceLaneCommitRequest,
@@ -265,27 +282,32 @@ export async function replaceLaneCommit(
   if (baseType !== 'commit') {
     throw refuse(baseType === null ? 'base-missing' : 'not-a-commit');
   }
-  const clone = await readCloneFolders(executor, clonePath);
-  await withLaneObjects(executor, limits, lane, clone, commit, async (store) => {
-    await checkHistory(executor, limits, store, { baseCommit: newBaseCommit, commit });
-    if (!archived) {
-      // The zero id: only a ref that is not there yet is made. The read after it decides.
-      await answered(
-        executor,
-        pinnedLocalGitArgv(clonePath, [
-          'update-ref', '--no-deref', '-m', 'fleet archive before replace', archiveRef, replacedCommit, '0'.repeat(replacedCommit.length),
-        ]),
-        'archive-ref',
-      );
-      if (!(await archiveIsWritten(executor, clonePath, archiveRef, replacedCommit))) {
-        throw notKnown('archive-ref-failed');
+  if (tip === commit) {
+    await checkHistory(executor, limits, clonePath, { baseCommit: newBaseCommit, commit });
+    await moveKeptBase(executor, clonePath, { keepRef, from: kept, to: newBaseCommit }, [[branchRef, commit], [archiveRef, replacedCommit]]);
+  } else {
+    const clone = await readCloneFolders(executor, clonePath);
+    await withLaneObjects(executor, limits, lane, clone, commit, async (store) => {
+      await checkHistory(executor, limits, store, { baseCommit: newBaseCommit, commit });
+      if (!archived) {
+        // The zero id: only a ref that is not there yet is made. The read after it decides.
+        await answered(
+          executor,
+          pinnedLocalGitArgv(clonePath, [
+            'update-ref', '--no-deref', '-m', 'fleet archive before replace', archiveRef, replacedCommit, '0'.repeat(replacedCommit.length),
+          ]),
+          'archive-ref',
+        );
+        if (!(await archiveIsWritten(executor, clonePath, archiveRef, replacedCommit))) {
+          throw notKnown('archive-ref-failed');
+        }
       }
-    }
-    await pushToClone(executor, limits, store, clone.gitDir, [
-      { ref: branchRef, from: tip, to: commit },
-      { ref: keepRef, from: kept, to: newBaseCommit },
-    ]);
-  });
+      await pushToClone(executor, limits, store, clone.gitDir, [
+        { ref: branchRef, from: tip, to: commit },
+        { ref: keepRef, from: kept, to: newBaseCommit },
+      ]);
+    });
+  }
   const after = await readLaneRefs(executor, request, lane.path);
   if (after.tip !== commit || after.kept !== newBaseCommit) {
     throw notKnown('branch-not-confirmed');
