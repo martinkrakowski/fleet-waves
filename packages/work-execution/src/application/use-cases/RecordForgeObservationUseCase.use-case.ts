@@ -9,10 +9,11 @@
  * revision and travels with every owner-item update. A sync that was overtaken
  * between its save and its updates would leave an older state behind, so after
  * the updates it reads the stored observation again and applies a newer one
- * whose merge has a durable record. A named pull request is stored as the
- * observation's sole entry under the same compare-and-set before it is applied,
- * so a sync that reads the same pull request in between cannot write its own
- * older state back and an unread pull request is not shown as freshly read.
+ * whose merge has a durable record. A named pull request is folded into the
+ * stored observation and saved under the same compare-and-set before it is
+ * applied, so a sync that reads the same pull request in between cannot write
+ * its own older state back. The pull requests the named read did not see keep
+ * their place in the stored observation.
  *
  * It opens no owner item: a merge item exists because somebody waits for that
  * merge, and only the owner-item rules close or reopen it.
@@ -290,7 +291,7 @@ async function syncOnePullRequest(
     account.problems.add('observation-not-saved');
     return;
   }
-  const observation = createObservation(deps, target, readAtIso, foldedPullRequests(stored, read, readAtIso));
+  const observation = createObservation(deps, target, readAtIso, foldedPullRequests(stored, read));
   if (observation === null) {
     account.problems.add('observation-refused');
     return;
@@ -306,8 +307,8 @@ async function syncOnePullRequest(
     return;
   }
   if (saved.outcome === 'conflict') {
-    // Another observation was stored first, so this named read was not applied.
-    account.problems.add('observation-conflict');
+    // Another observation was stored first: this named read was not applied, and the
+    // stored observation and the owner item stay as they were.
     return;
   }
   if (saved.outcome === 'refused') {
@@ -318,22 +319,21 @@ async function syncOnePullRequest(
 }
 
 /**
- * The observation for a named read holds only that pull request, so the new read time
- * never presents other stored pull requests as freshly observed. When the named entry
- * is already stored, its title is kept; its CI state is kept only while the head is the
- * same, because a new head has not been tested yet.
+ * The named pull request is folded into the stored observation: the other stored pull
+ * requests keep their place and their values, and the named one is replaced in place or
+ * appended. When the named entry is already stored, its title is kept; its CI state is
+ * kept only while the head is the same, because a new head has not been tested yet.
+ * Nothing was stored, or the stored observation is not a read: the named read is the
+ * whole observation.
  */
 function foldedPullRequests(
   stored: ForgeObservationRecord | null,
   read: ForgeObservationPullRequestRecord,
-  readAtIso: string,
 ): readonly ForgeObservationPullRequestRecord[] {
-  if (stored === null || stored.outcome !== 'read' || stored.readAtIso > readAtIso) {
-    return [read];
-  }
+  if (stored === null || stored.outcome !== 'read') return [read];
   const previous = stored.pullRequests.find((entry) => entry.number === read.number);
-  if (previous === undefined) return [read];
-  return [{
+  if (previous === undefined) return [...stored.pullRequests, read];
+  const folded: ForgeObservationPullRequestRecord = {
     number: read.number,
     state: read.state,
     headSha: read.headSha,
@@ -343,7 +343,8 @@ function foldedPullRequests(
     mergedAtIso: read.mergedAtIso,
     closedAtIso: read.closedAtIso,
     ciState: read.headSha === previous.headSha ? previous.ciState : 'unknown',
-  }];
+  };
+  return stored.pullRequests.map((entry) => (entry.number === read.number ? folded : entry));
 }
 
 function createObservation(

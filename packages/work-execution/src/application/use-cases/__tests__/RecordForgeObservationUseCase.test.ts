@@ -381,14 +381,13 @@ describe('RecordForgeObservationUseCase', () => {
     });
     const older = forge([], [pull(3, 'closed')]);
     expect(await stale.sync(older.port, T1).execute({ pr: { repository: REPO, number: 3 } })).toEqual({
-      outcome: 'unavailable',
-      reason: 'sync-incomplete',
-      repositories: [report({ problems: ['observation-conflict'] })],
+      outcome: 'recorded',
+      repositories: [report()],
     });
     expect(await stale.item()).toMatchObject({ state: 'closed', resolution: { kind: 'merged', observedAtIso: T2 } });
   });
 
-  it('reads only the named pull request and stores it as the sole observation entry', async () => {
+  it('reads only the named pull request and keeps the other stored pull requests', async () => {
     const home = installation();
     await home.waitForMerge(1);
     expect(await home.sync(forge([pull(1, 'open'), pull(2, 'open')]).port, T1).execute({})).toEqual({
@@ -414,15 +413,33 @@ describe('RecordForgeObservationUseCase', () => {
     expect(observed).toEqual([2]);
     const stored = await home.observations.findObservation(PROJECT, REPO);
     expect(stored?.readAtIso).toBe(T2);
-    // An unread stored pull request is not carried into the newer read time.
-    expect(stored?.pullRequests).toHaveLength(1);
-    expect(stored?.pullRequests[0]).toMatchObject({ number: 2, state: 'merged', title: 'change 2', ciState: 'passed', mergedAtIso: MERGED_AT });
+    // The stored pull request the named read did not see keeps its place and its values.
+    expect(stored?.pullRequests).toHaveLength(2);
+    expect(stored?.pullRequests[0]).toMatchObject({ number: 1, state: 'open', title: 'change 1', ciState: 'passed' });
+    expect(stored?.pullRequests[1]).toMatchObject({ number: 2, state: 'merged', title: 'change 2', ciState: 'passed', mergedAtIso: MERGED_AT });
     expect(await home.item('item-1')).toMatchObject({ state: 'open', resolution: null });
     expect(await home.sync(source.port, T3).execute({ pr: { repository: REPO, number: 9 } })).toMatchObject({
       outcome: 'unavailable',
       repositories: [{ problems: ['pull-request-not-found'] }],
     });
     expect((await home.observations.findObservation(PROJECT, REPO))?.readAtIso).toBe(T2);
+  });
+
+  it('appends a named pull request to the stored pull requests in order', async () => {
+    const home = installation();
+    expect(await home.sync(forge([pull(1, 'open'), pull(2, 'open')]).port, T1).execute({})).toEqual({
+      outcome: 'recorded',
+      repositories: [report({ pullRequests: 2 })],
+    });
+    expect(await home.sync(forge([], [pull(3, 'open')]).port, T2).execute({ pr: { repository: REPO, number: 3 } })).toEqual({
+      outcome: 'recorded',
+      repositories: [report()],
+    });
+    const stored = await home.observations.findObservation(PROJECT, REPO);
+    expect(stored?.readAtIso).toBe(T2);
+    expect(stored?.pullRequests.map(({ number, state }) => [number, state])).toEqual([[1, 'open'], [2, 'open'], [3, 'open']]);
+    // The appended entry is the named read itself: it carries no title and no CI state.
+    expect(stored?.pullRequests[2]).toMatchObject({ title: null, ciState: 'unknown' });
   });
 
   it('clears the stored CI state when a named read sees a new head', async () => {
@@ -439,7 +456,7 @@ describe('RecordForgeObservationUseCase', () => {
     ]);
   });
 
-  it('reports a same-time named read conflict without applying the skipped read', async () => {
+  it('keeps the stored observation when a same-time named read conflicts', async () => {
     const home = installation();
     await home.waitForMerge(3);
     expect(await home.sync(forge([], [pull(2, 'open')]).port, T2).execute({
@@ -447,9 +464,8 @@ describe('RecordForgeObservationUseCase', () => {
     })).toEqual({ outcome: 'recorded', repositories: [report()] });
     const source = forge([], [pull(3, 'open')]);
     expect(await home.sync(source.port, T2).execute({ pr: { repository: REPO, number: 3 } })).toEqual({
-      outcome: 'unavailable',
-      reason: 'sync-incomplete',
-      repositories: [report({ problems: ['observation-conflict'] })],
+      outcome: 'recorded',
+      repositories: [report()],
     });
     const stored = await home.observations.findObservation(PROJECT, REPO);
     expect(stored?.readAtIso).toBe(T2);
@@ -511,7 +527,7 @@ describe('RecordForgeObservationUseCase', () => {
     });
     expect(await home.observations.findObservation(PROJECT, REPO)).toEqual(stored);
     expect(await home.item()).toMatchObject({ state: 'open', resolution: null });
-    // A conflict leaves the stored observation and the item as they were and is reported.
+    // A conflict leaves the stored observation and the item as they were and is no problem.
     const conflict = await home.sync(source.port, T2, {
       observations: {
         findObservation: (projectId, repository) => home.observations.findObservation(projectId, repository),
@@ -519,9 +535,8 @@ describe('RecordForgeObservationUseCase', () => {
       },
     }).execute({ pr: { repository: REPO, number: 3 } });
     expect(conflict).toEqual({
-      outcome: 'unavailable',
-      reason: 'sync-incomplete',
-      repositories: [report({ problems: ['observation-conflict'] })],
+      outcome: 'recorded',
+      repositories: [report()],
     });
     expect(await home.observations.findObservation(PROJECT, REPO)).toEqual(stored);
     expect(await home.item()).toMatchObject({ state: 'open', resolution: null });
