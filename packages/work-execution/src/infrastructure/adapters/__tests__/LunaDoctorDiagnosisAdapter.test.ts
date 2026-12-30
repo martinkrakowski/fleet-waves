@@ -6,7 +6,7 @@
 
 import { types } from 'node:util';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { buildDoctorEvidenceBundle, DOCTOR_NEXT_CHECKS } from '../../../domain/invariant-doctor.js';
 import {
@@ -305,6 +305,24 @@ describe('createFetchDoctorGenerate', () => {
     for (const baseURL of ['http://user:pass@127.0.0.1/v1', 'file:///etc', 'nonsense']) {
       const generate = createFetchDoctorGenerate({ baseURL, model: 'm', schemaEnforcement: 'json-object', fetchImpl: async () => reply('{}') });
       await expect(generate({ system: '', prompt: '', abortSignal })).rejects.toThrow('invalid-config');
+    }
+  });
+
+  it('refuses non-loopback http baseURL without calling fetch', async () => {
+    const fetchImpl = vi.fn(async () => reply(JSON.stringify(ANSWER)));
+    for (const baseURL of ['http://example.com:8080/v1', 'http://10.0.0.5:8080/v1', 'http://localhost.example.com/v1']) {
+      const generate = createFetchDoctorGenerate({ baseURL, model: 'm', schemaEnforcement: 'json-object', fetchImpl });
+      await expect(generate({ system: '', prompt: '', abortSignal })).rejects.toThrow('invalid-config');
+    }
+    expect(fetchImpl).toHaveBeenCalledTimes(0);
+  });
+
+  it('allows https and loopback http baseURL values', async () => {
+    for (const baseURL of ['https://proxy.example.com/v1', 'http://127.0.0.1:4099/v1', 'http://[::1]:4099/v1', 'http://localhost:4099/v1']) {
+      const fetchImpl = vi.fn(async () => reply(JSON.stringify(ANSWER)));
+      const generate = createFetchDoctorGenerate({ baseURL, model: 'm', schemaEnforcement: 'json-object', fetchImpl });
+      expect(await generate({ system: '', prompt: '', abortSignal })).toEqual({ object: ANSWER });
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
     }
   });
 });
