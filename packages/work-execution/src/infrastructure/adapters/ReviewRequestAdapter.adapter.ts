@@ -71,6 +71,8 @@ import { parseChainName } from '../../domain/chain-records.js';
 import { LANE_RUN_JOURNAL_REASON_CODE_PATTERN } from '../../domain/lane-run-journal.js';
 import {
   INVISIBLE_CHARACTER,
+  MAX_ACCEPTED_GAP_LENGTH,
+  MAX_ACCEPTED_GAPS,
   MAX_RESERVED_LINE_LENGTH,
   MAX_RESERVED_OWNED_PATHS,
   MAX_RESERVED_PARTS,
@@ -411,15 +413,15 @@ const MAX_FOLLOW_UP_FINDINGS_READ = 999;
 const MAX_RE_REVIEW_FINDINGS = 50;
 const MAX_RE_REVIEW_SUMMARY_LENGTH = 2000;
 
-/** A copy of a list of at most `max` one-line entries within the extract's own limits; null for anything else. */
-function readReservedLines(source: unknown, key: string, max: number): string[] | null {
+/** A copy of a list of at most `max` one-line entries of at most `maxLength` characters; null for anything else. */
+function readReservedLines(source: unknown, key: string, max: number, maxLength: number): string[] | null {
   const read = ownProperty(source, key);
   if (read === undefined || read === 'unreadable' || !Array.isArray(read.value) || read.value.length > max) {
     return null;
   }
   const lines: unknown[] = Array.from(read.value);
   return lines.every(
-    (line): line is string => typeof line === 'string' && line.length <= MAX_RESERVED_LINE_LENGTH && !/\p{Cc}/u.test(line),
+    (line): line is string => typeof line === 'string' && line.length <= maxLength && !/\p{Cc}/u.test(line),
   )
     ? lines
     : null;
@@ -440,8 +442,11 @@ function readReservedText(source: unknown, key: string, max: number): string | u
  * when they are an own data property holding a string within its limit
  * (`MAX_RESERVED_LINE_LENGTH`, `MAX_REVIEW_BOUNDED_BYTES_LENGTH`,
  * `MAX_REVIEW_GOAL_LENGTH`) without control characters, and the bounded bytes
- * line without invisible ones; anything else drops that field and keeps the
- * rest of the scope. Any other own key is ignored, never copied.
+ * line without invisible ones; the accepted gaps are copied only when they are
+ * an own data property holding a real array of 1 to `MAX_ACCEPTED_GAPS`
+ * strings within `MAX_ACCEPTED_GAP_LENGTH` characters without control or
+ * invisible characters. Anything else drops that field and keeps the rest of
+ * the scope. Any other own key is ignored, never copied.
  */
 function readReservedScope(value: unknown): ReviewReservedScope | undefined {
   try {
@@ -449,8 +454,8 @@ function readReservedScope(value: unknown): ReviewReservedScope | undefined {
       return undefined;
     }
     // One more than the limit: the last line may count the entries left out.
-    const reservedParts = readReservedLines(value, 'reservedParts', MAX_RESERVED_PARTS + 1);
-    const ownedPaths = readReservedLines(value, 'ownedPaths', MAX_RESERVED_OWNED_PATHS + 1);
+    const reservedParts = readReservedLines(value, 'reservedParts', MAX_RESERVED_PARTS + 1, MAX_RESERVED_LINE_LENGTH);
+    const ownedPaths = readReservedLines(value, 'ownedPaths', MAX_RESERVED_OWNED_PATHS + 1, MAX_RESERVED_LINE_LENGTH);
     if (reservedParts === null || ownedPaths === null) {
       return undefined;
     }
@@ -458,12 +463,18 @@ function readReservedScope(value: unknown): ReviewReservedScope | undefined {
     const line = readReservedText(value, 'boundedBytes', MAX_REVIEW_BOUNDED_BYTES_LENGTH);
     const boundedBytes = line !== undefined && INVISIBLE_CHARACTER.test(line) ? undefined : line;
     const goal = readReservedText(value, 'goal', MAX_REVIEW_GOAL_LENGTH);
+    const gapsRead = readReservedLines(value, 'acceptedGaps', MAX_ACCEPTED_GAPS, MAX_ACCEPTED_GAP_LENGTH);
+    const acceptedGaps =
+      gapsRead === null || gapsRead.length === 0 || gapsRead.some((gap) => INVISIBLE_CHARACTER.test(gap))
+        ? undefined
+        : gapsRead;
     return {
       reservedParts,
       ownedPaths,
       ...(inputBoundary !== undefined ? { inputBoundary } : {}),
       ...(boundedBytes !== undefined ? { boundedBytes } : {}),
       ...(goal !== undefined ? { goal } : {}),
+      ...(acceptedGaps !== undefined ? { acceptedGaps } : {}),
     };
   } catch {
     return undefined;
