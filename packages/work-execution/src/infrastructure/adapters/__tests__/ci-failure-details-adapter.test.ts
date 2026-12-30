@@ -332,6 +332,55 @@ describe('CiFailureDetailsAdapter', () => {
     expect(withoutPr.qualityOnChangedLines).toBeUndefined();
     expect(withoutPr.qualityCheckRequired).toBeUndefined();
   });
+
+  it('fails closed on strict annotation and file payloads, unsafe hunk and annotation lines, duplicate entries and throws', async () => {
+    const files = prFiles(DIFF_ADDING_40_TO_42);
+    const over = (
+      annotationPage: { exitCode: number; stdout: string },
+      filePage = files,
+    ): Promise<{ failureClass: string; qualityOnChangedLines?: string; qualityCheckRequired?: boolean | 'unknown' }> =>
+      prAdapterOver(rollup([run('ci', 'SUCCESS'), sonar({ isRequired: false, summary: RATING_SUMMARY })]), annotationPage, filePage, []).readHeadCiFailureDetails({
+        headSha: HEAD,
+        pullRequestNumber: 7,
+      });
+    for (const annotation of [
+      { path: 'src/foo.ts', start_line: 10, extra: true },
+      { path: 'src/foo.ts', start_line: 10, constructor: 'x' },
+      { path: 'src/foo.ts', start_line: Number.MAX_SAFE_INTEGER + 1 },
+    ]) {
+      const page = { exitCode: 0, stdout: JSON.stringify([annotation]) };
+      expect((await over(page)).qualityOnChangedLines, JSON.stringify(annotation)).toBe('unknown');
+    }
+    for (const filePage of [
+      { exitCode: 0, stdout: JSON.stringify([{ filename: '../escape.ts', patch: DIFF_ADDING_40_TO_42 }]) },
+      { exitCode: 0, stdout: JSON.stringify([{ filename: 'src/foo.ts', patch: DIFF_ADDING_40_TO_42, unexpected: 1 }]) },
+      { exitCode: 0, stdout: JSON.stringify([{ filename: 'src/foo.ts', patch: DIFF_ADDING_40_TO_42 }, { filename: 'src/foo.ts' }]) },
+      { exitCode: 0, stdout: JSON.stringify([{ filename: 'src/foo.ts', patch: '@@ -39,2 +9007199254740992,1 @@\n+far\n' }]) },
+    ]) {
+      const annotations = { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: 10, title: 't', message: 'm' }]) };
+      expect((await over(annotations, filePage)).qualityOnChangedLines).toBe('unknown');
+    }
+    const hugeRange = {
+      exitCode: 0,
+      stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: 1, end_line: Number.MAX_SAFE_INTEGER, title: 't', message: 'm' }]),
+    };
+    expect((await over(hugeRange)).qualityOnChangedLines).toBe('some');
+    const failing = new CiFailureDetailsAdapter({
+      owner: 'o',
+      repo: 'r',
+      runGh: async (args) => {
+        if (args.includes('graphql')) return { ...rollup([run('ci', 'SUCCESS'), sonar({ isRequired: false, summary: RATING_SUMMARY })]), stderr: '' };
+        throw new Error('network');
+      },
+    });
+    expect(await failing.readHeadCiFailureDetails({ headSha: HEAD, pullRequestNumber: 7 })).toEqual({
+      headSha: HEAD,
+      failureClass: 'quality-only',
+      issues: [],
+      qualityOnChangedLines: 'unknown',
+      qualityCheckRequired: 'unknown',
+    });
+  });
 });
 
 describe('ciIssueFindingsOf', () => {

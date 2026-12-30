@@ -143,6 +143,59 @@ const RERUN_GATE_JOBS = createCodec(
   { isProxy: types.isProxy },
 );
 
+/** One check-run annotation entry: exact known fields, strict types, and no reserved keys. */
+const ANNOTATION_PAGE = createCodec(
+  'ci-failure-annotations',
+  {
+    kind: 'array',
+    maxItems: PAGE_SIZE - 1,
+    items: {
+      kind: 'object',
+      exact: true,
+      fields: {
+        path: { kind: 'string' },
+        start_line: { kind: 'integer', min: 1 },
+        end_line: { optional: { kind: 'nullable', of: { kind: 'integer', min: 1 } } },
+        start_column: { optional: { kind: 'nullable', of: { kind: 'integer', min: 0 } } },
+        end_column: { optional: { kind: 'nullable', of: { kind: 'integer', min: 0 } } },
+        annotation_level: { optional: { kind: 'string' } },
+        message: { optional: { kind: 'string' } },
+        title: { optional: { kind: 'nullable', of: { kind: 'string' } } },
+        raw_details: { optional: { kind: 'nullable', of: { kind: 'string' } } },
+        blob_href: { optional: { kind: 'string' } },
+      },
+    },
+  },
+  { isProxy: types.isProxy },
+);
+
+/** One pull-request file entry: exact known fields, strict types, and no reserved keys. */
+const PR_FILES_PAGE = createCodec(
+  'ci-failure-pull-request-files',
+  {
+    kind: 'array',
+    maxItems: PAGE_SIZE - 1,
+    items: {
+      kind: 'object',
+      exact: true,
+      fields: {
+        filename: { kind: 'string' },
+        patch: { optional: { kind: 'nullable', of: { kind: 'string' } } },
+        previous_filename: { optional: { kind: 'nullable', of: { kind: 'string' } } },
+        sha: { optional: { kind: 'string' } },
+        status: { optional: { kind: 'string' } },
+        additions: { optional: { kind: 'integer', min: 0 } },
+        deletions: { optional: { kind: 'integer', min: 0 } },
+        changes: { optional: { kind: 'integer', min: 0 } },
+        blob_url: { optional: { kind: 'string' } },
+        raw_url: { optional: { kind: 'string' } },
+        contents_url: { optional: { kind: 'string' } },
+      },
+    },
+  },
+  { isProxy: types.isProxy },
+);
+
 interface RerunRunFact {
   readonly id: number;
   readonly attempt: number;
@@ -167,7 +220,7 @@ function safeParse(text: string): unknown {
  * or holds an ended run without a conclusion.
  */
 function rerunRunsOf(stdout: string, headSha: string, repository: string): readonly RerunRunFact[] | null {
-  if (stdout.length > MAX_STDOUT_BYTES) {
+  if (Buffer.byteLength(stdout, 'utf8') > MAX_STDOUT_BYTES) {
     return null;
   }
   const decoded = RERUN_GATE_RUNS.decode(safeParse(stdout));
@@ -190,7 +243,7 @@ function rerunRunsOf(stdout: string, headSha: string, repository: string): reado
 
 /** The jobs of the run's latest attempt, or null when the list is unreadable, incomplete or of another head. */
 function rerunJobsOf(stdout: string, headSha: string): readonly RerunJobFact[] | null {
-  if (stdout.length > MAX_STDOUT_BYTES) {
+  if (Buffer.byteLength(stdout, 'utf8') > MAX_STDOUT_BYTES) {
     return null;
   }
   const decoded = RERUN_GATE_JOBS.decode(safeParse(stdout));
@@ -258,7 +311,7 @@ type ContextRead = { readonly ok: true; readonly contexts: readonly ContextFact[
 
 /** The validated `statusCheckRollup.contexts.nodes` of one untruncated, error-free response, or null. */
 function extractRollupContextNodes(stdout: string): readonly unknown[] | null {
-  if (stdout.length > MAX_STDOUT_BYTES) {
+  if (Buffer.byteLength(stdout, 'utf8') > MAX_STDOUT_BYTES) {
     return null;
   }
   let root: unknown;
@@ -351,7 +404,7 @@ function contextsOf(stdout: string): ContextRead {
 }
 
 function issuesOfAnnotations(stdout: string, room: number): readonly CiQualityIssue[] {
-  if (stdout.length > MAX_STDOUT_BYTES) {
+  if (Buffer.byteLength(stdout, 'utf8') > MAX_STDOUT_BYTES) {
     return [];
   }
   let root: unknown;
@@ -496,40 +549,43 @@ type AnnotationPlacementRead = { readonly ok: false } | { readonly ok: true; rea
  * `start_line` of at least 1.
  */
 function annotationPlacementsOf(stdout: string): AnnotationPlacementRead {
-  if (stdout.length > MAX_STDOUT_BYTES) {
+  if (Buffer.byteLength(stdout, 'utf8') > MAX_STDOUT_BYTES) {
     return { ok: false };
   }
-  const root = safeParse(stdout);
-  if (!Array.isArray(root) || root.length >= PAGE_SIZE) {
+  const decoded = ANNOTATION_PAGE.decode(safeParse(stdout));
+  if (!decoded.ok) {
     return { ok: false };
   }
   const placements: PlacedAnnotation[] = [];
-  for (const raw of root) {
-    if (!isRecord(raw)) {
-      return { ok: false };
-    }
+  for (const raw of decoded.value) {
     const filePath = relativePathOf(raw.path);
     if (filePath === null) {
       return { ok: false };
     }
     const startLine = raw.start_line;
-    if (typeof startLine !== 'number' || !Number.isSafeInteger(startLine) || startLine < 1) {
-      return { ok: false };
-    }
-    let endLine = startLine;
     const rawEnd = raw.end_line;
-    if (rawEnd !== undefined && rawEnd !== null) {
-      if (typeof rawEnd !== 'number' || !Number.isSafeInteger(rawEnd)) {
-        return { ok: false };
-      }
-      endLine = rawEnd >= startLine ? rawEnd : startLine;
-    }
+    const endLine = rawEnd !== undefined && rawEnd !== null && rawEnd >= startLine ? rawEnd : startLine;
     placements.push({ filePath, startLine, endLine });
   }
   return { ok: true, annotations: placements };
 }
 
 const HUNK_PATTERN = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/;
+
+/** Parses a hunk header's new-side start and optional count, or null when either is not a safe integer. */
+function hunkStartOf(match: RegExpExecArray): number | null {
+  const start = Number(match[1]);
+  if (!Number.isSafeInteger(start) || start < 1) {
+    return null;
+  }
+  if (match[2] !== undefined) {
+    const count = Number(match[2]);
+    if (!Number.isSafeInteger(count) || count < 0) {
+      return null;
+    }
+  }
+  return start;
+}
 
 /** The new-side lines a unified diff hunk walk records as added, or null when a hunk header is unparseable. */
 function addedLinesOfPatch(patch: string): ReadonlySet<number> | null {
@@ -538,18 +594,25 @@ function addedLinesOfPatch(patch: string): ReadonlySet<number> | null {
   for (const text of patch.split('\n')) {
     if (text.startsWith('@@')) {
       const hunk = HUNK_PATTERN.exec(text);
-      if (hunk === null) {
+      const start = hunk === null ? null : hunkStartOf(hunk);
+      if (start === null) {
         return null;
       }
-      line = Number(hunk[1]);
+      line = start;
     } else if (line === 0) {
       continue; // file header lines before the first hunk
     } else if (text.startsWith('+')) {
+      if (!Number.isSafeInteger(line)) {
+        return null;
+      }
       added.add(line);
       line += 1;
     } else if (text.startsWith('-')) {
       continue; // old-side lines do not move the new-side counter
     } else if (text.startsWith(' ')) {
+      if (!Number.isSafeInteger(line)) {
+        return null;
+      }
       line += 1;
     }
   }
@@ -560,24 +623,28 @@ type ChangedLinesRead = { readonly ok: false } | { readonly ok: true; readonly b
 
 /**
  * The added new-side lines of the pull request's changed files. Not ok when the page is unreadable,
- * truncated, not an array, or an annotated file's entry has no string `patch` or an unparseable hunk.
+ * truncated, not an array, holds an invalid filename, or an annotated file's entry has no string
+ * `patch`, an unparseable hunk or appears more than once.
  */
 function changedLinesOfFiles(stdout: string, annotated: ReadonlySet<string>): ChangedLinesRead {
-  if (stdout.length > MAX_STDOUT_BYTES) {
+  if (Buffer.byteLength(stdout, 'utf8') > MAX_STDOUT_BYTES) {
     return { ok: false };
   }
-  const root = safeParse(stdout);
-  if (!Array.isArray(root) || root.length >= PAGE_SIZE) {
+  const decoded = PR_FILES_PAGE.decode(safeParse(stdout));
+  if (!decoded.ok) {
     return { ok: false };
   }
   const byFile = new Map<string, ReadonlySet<number>>();
-  for (const raw of root) {
-    if (!isRecord(raw)) {
+  for (const raw of decoded.value) {
+    const filePath = relativePathOf(raw.filename);
+    if (filePath === null) {
       return { ok: false };
     }
-    const filePath = relativePathOf(raw.filename);
-    if (filePath === null || !annotated.has(filePath) || byFile.has(filePath)) {
+    if (!annotated.has(filePath)) {
       continue; // only an annotated file's own entry carries the patch that matters
+    }
+    if (byFile.has(filePath)) {
+      return { ok: false };
     }
     if (typeof raw.patch !== 'string') {
       return { ok: false };
@@ -598,8 +665,8 @@ function annotationHitsAddedLine(annotations: readonly PlacedAnnotation[], byFil
     if (added === undefined) {
       continue;
     }
-    for (let line = annotation.startLine; line <= annotation.endLine; line += 1) {
-      if (added.has(line)) {
+    for (const line of added) {
+      if (line >= annotation.startLine && line <= annotation.endLine) {
         return true;
       }
     }
@@ -724,6 +791,7 @@ export class CiFailureDetailsAdapter implements CiFailureDetailsPort {
     const slugs = this.options.qualityAppSlugs ?? DEFAULT_QUALITY_APP_SLUGS;
     const isQuality = (context: ContextFact): boolean =>
       context.kind === 'check-run' && (names.includes(context.name) || (context.appSlug !== '' && slugs.includes(context.appSlug)));
+    let classified: { readonly classification: 'quality-only' | 'pending'; readonly issues: readonly CiQualityIssue[] } | null = null;
     try {
       const listed = await runGh(
         [
@@ -753,10 +821,12 @@ export class CiFailureDetailsAdapter implements CiFailureDetailsPort {
         return { headSha, failureClass: classification, issues: [] };
       }
       const failedQuality = read.contexts.filter((context) => context.failed && isQuality(context));
+      classified = { classification, issues: [] };
       const issues =
         classification === 'pending'
           ? []
           : await collectQualityIssues(read.contexts.filter((context) => context.failed), runGh, owner, repo, timeoutMs);
+      classified = { classification, issues };
       if (!asksAboutPullRequest) {
         return { headSha, failureClass: classification, issues };
       }
@@ -766,6 +836,15 @@ export class CiFailureDetailsAdapter implements CiFailureDetailsPort {
       const qualityOnChangedLines = await qualityOnChangedLinesOf(failedQuality, runGh, owner, repo, pullRequest, timeoutMs);
       return { headSha, failureClass: classification, issues, qualityOnChangedLines, qualityCheckRequired: qualityCheckRequiredOf(failedQuality) };
     } catch {
+      if (classified !== null && asksAboutPullRequest) {
+        return {
+          headSha,
+          failureClass: classified.classification,
+          issues: classified.issues,
+          qualityOnChangedLines: 'unknown',
+          qualityCheckRequired: 'unknown',
+        };
+      }
       return unknown;
     }
   }
