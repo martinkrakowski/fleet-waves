@@ -62,6 +62,8 @@ export interface AdvisoryStoreAdapterOptions {
   readonly maxBytes?: number;
   readonly maxRecords?: number;
   readonly readOnly?: boolean;
+  /** Refuse an absent state or sentinel directory instead of treating it as an empty store. */
+  readonly requireDirectory?: boolean;
   /** The runtime's Proxy detector; injected so domain validation never defaults to a lying detector. */
   readonly isProxy?: IsProxy;
 }
@@ -134,6 +136,7 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
   private readonly maxBytes: number;
   private readonly maxRecords: number;
   private readonly readOnly: boolean;
+  private readonly requireDirectory: boolean;
   private readonly isProxy: IsProxy;
   private memoryRecords: readonly AdvisoryConditionRecord[] = Object.freeze([]);
   private memoryRevision = 0;
@@ -145,6 +148,7 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
     this.maxBytes = boundedPositive(options.maxBytes, DEFAULT_MAX_BYTES);
     this.maxRecords = boundedPositive(options.maxRecords, DEFAULT_MAX_RECORDS, MAX_RECORDS_LIMIT);
     this.readOnly = options.readOnly === true;
+    this.requireDirectory = options.requireDirectory === true;
     this.isProxy = options.isProxy ?? types.isProxy;
   }
 
@@ -190,7 +194,11 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
     }
 
     const write = async (): Promise<AdvisoryStoreSaveResult> => {
-      if ((await this.directoryState()) === 'unsafe' || !(await this.safeTarget(this.lockPath()))) {
+      const dirError = await this.directoryRefusal();
+      if (dirError === 'missing-directory') {
+        return { outcome: 'refused', reasonCode: 'missing-directory' };
+      }
+      if (dirError === 'unsafe-directory' || !(await this.safeTarget(this.lockPath()))) {
         return { outcome: 'refused', reasonCode: 'unsafe-target' };
       }
       const current = await this.loadFromDisk();
@@ -238,7 +246,11 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
 
     // Nothing below `stateDir` may be a link, for the lock either: check before the lock is
     // created or opened (the lock helper would otherwise follow a linked directory).
-    if ((await this.directoryState()) === 'unsafe' || !(await this.safeTarget(this.lockPath()))) {
+    const dirError = await this.directoryRefusal();
+    if (dirError === 'missing-directory') {
+      return { outcome: 'refused', reasonCode: 'missing-directory' };
+    }
+    if (dirError === 'unsafe-directory' || !(await this.safeTarget(this.lockPath()))) {
       return { outcome: 'refused', reasonCode: 'unsafe-target' };
     }
     try {
@@ -256,12 +268,19 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
 
   private async loadFromDisk(): Promise<AdvisoryStoreLoadResult> {
     let bytes: Buffer;
-    if ((await this.directoryState()) === 'unsafe') {
-      return { outcome: 'unreadable', reasonCode: 'unsafe-directory' };
+    const dirError = await this.directoryRefusal();
+    if (dirError !== null) {
+      return { outcome: 'unreadable', reasonCode: dirError };
     }
     try {
       const read = await readBoundedStoreBytes(this.targetPath(), this.maxBytes);
       if (read.status === 'missing') {
+        if (this.requireDirectory) {
+          const dirErrorAfterRead = await this.directoryRefusal();
+          if (dirErrorAfterRead !== null) {
+            return { outcome: 'unreadable', reasonCode: dirErrorAfterRead };
+          }
+        }
         return { outcome: 'loaded', records: Object.freeze([]) as readonly AdvisoryConditionRecord[], revision: 0 };
       }
       if (read.status === 'not-regular-file') {
@@ -392,6 +411,14 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
     const directory = join(this.stateDir as string, 'sentinel');
     await mkdir(directory, { recursive: true, mode: 0o700 });
     await chmod(directory, 0o700);
+  }
+
+  /** Refuse an unsafe directory, or an absent one when the caller requires the directory to exist. */
+  private async directoryRefusal(): Promise<'unsafe-directory' | 'missing-directory' | null> {
+    const state = await this.directoryState();
+    if (state === 'unsafe') return 'unsafe-directory';
+    if (state === 'absent' && this.requireDirectory) return 'missing-directory';
+    return null;
   }
 
   /** The `sentinel` directory below the state directory: absent, a real directory, or unsafe (a link or not a directory). */

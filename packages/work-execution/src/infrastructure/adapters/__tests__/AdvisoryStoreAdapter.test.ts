@@ -388,4 +388,73 @@ describe('AdvisoryStoreAdapter', () => {
     expect(results.filter((r) => r.outcome === 'saved')).toHaveLength(1);
     expect(results.filter((r) => r.outcome === 'conflict' || r.outcome === 'refused')).toHaveLength(1);
   });
+
+  it('refuses missing state or sentinel directory as unreadable when requireDirectory is set and loads empty when the directory exists', async () => {
+    // An in-memory store has no directory to require.
+    expect(await new AdvisoryStoreAdapter({ requireDirectory: true }).load()).toEqual({
+      outcome: 'loaded',
+      records: [],
+      revision: 0,
+    });
+
+    for (const lockHeld of [false, true]) {
+      const absentStateDir = join(dir(), 'absent-state');
+      expect(await new AdvisoryStoreAdapter({ stateDir: absentStateDir, readOnly: true, requireDirectory: true }).load()).toEqual({
+        outcome: 'unreadable',
+        reasonCode: 'missing-directory',
+      });
+      expect(await new AdvisoryStoreAdapter({ stateDir: absentStateDir, requireDirectory: true, lockHeld }).save([condition()], 'absent')).toEqual({
+        outcome: 'refused',
+        reasonCode: 'missing-directory',
+      });
+      expect(existsSync(absentStateDir)).toBe(false);
+
+      const absentSentinelDir = dir();
+      expect(await new AdvisoryStoreAdapter({ stateDir: absentSentinelDir, readOnly: true, requireDirectory: true }).load()).toEqual({
+        outcome: 'unreadable',
+        reasonCode: 'missing-directory',
+      });
+      expect(await new AdvisoryStoreAdapter({ stateDir: absentSentinelDir, requireDirectory: true, lockHeld }).save([condition()], 'absent')).toEqual({
+        outcome: 'refused',
+        reasonCode: 'missing-directory',
+      });
+      expect(readdirSync(absentSentinelDir)).toEqual([]);
+    }
+
+    const readOnlyDir = join(dir(), 'absent-read-only');
+    expect(await new AdvisoryStoreAdapter({ stateDir: readOnlyDir, readOnly: true, requireDirectory: true }).save([condition()], 'absent')).toEqual({
+      outcome: 'refused',
+      reasonCode: 'read-only',
+    });
+    expect(existsSync(readOnlyDir)).toBe(false);
+
+    const presentDir = dir();
+    mkdirSync(join(presentDir, 'sentinel'), { recursive: true });
+    const present = new AdvisoryStoreAdapter({ stateDir: presentDir, readOnly: true, requireDirectory: true });
+    expect(await present.load()).toEqual({ outcome: 'loaded', records: [], revision: 0 });
+    expect(readdirSync(join(presentDir, 'sentinel'))).toEqual([]);
+
+    const linkedDir = dir();
+    const outside = dir();
+    symlinkSync(outside, join(linkedDir, 'sentinel'));
+    expect(await new AdvisoryStoreAdapter({ stateDir: linkedDir, readOnly: true, requireDirectory: true }).load()).toEqual({
+      outcome: 'unreadable',
+      reasonCode: 'unsafe-directory',
+    });
+    for (const lockHeld of [false, true]) {
+      expect(await new AdvisoryStoreAdapter({ stateDir: linkedDir, requireDirectory: true, lockHeld }).save([condition()], 'absent')).toEqual({
+        outcome: 'refused',
+        reasonCode: 'unsafe-target',
+      });
+    }
+    expect(readdirSync(outside)).toEqual([]);
+
+    const fileState = join(dir(), 'state-file');
+    writeFileSync(fileState, 'kept');
+    expect(await new AdvisoryStoreAdapter({ stateDir: fileState, readOnly: true, requireDirectory: true }).load()).toEqual({
+      outcome: 'unreadable',
+      reasonCode: 'unsafe-directory',
+    });
+    expect(readFileSync(fileState, 'utf8')).toBe('kept');
+  });
 });
