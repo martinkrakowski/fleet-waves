@@ -73,6 +73,7 @@ function harness(journal: CutoverJournalPort = new CutoverJournalAdapter()): Har
     },
     laneSave: { saveLaneEdits: async (request) => { events.push('save'); saves.push(request); return state.save; } },
     journal: recording,
+    laneRecord: null,
     mintEntryId: () => `01HZ${String((counter += 1)).padStart(22, '0')}`,
   };
   return { useCase: new SaveLaneEditsUseCase(deps), journal, events, state, saves };
@@ -85,6 +86,7 @@ function withoutRunnerMethod(): SaveLaneEditsUseCase {
     runner: {},
     laneSave: { saveLaneEdits: async () => saved() },
     journal: h.journal,
+    laneRecord: null,
     mintEntryId: () => '01HZ0000000000000000000001',
   });
 }
@@ -244,6 +246,7 @@ describe('SaveLaneEditsUseCase', () => {
         runner: { inspectWorktreeRun: async () => { runnerCalls += 1; return { state: 'running', sessionId: 'ses-1' }; } },
         laneSave: { saveLaneEdits: async () => { saveCalls += 1; return saved(); } },
         journal: new CutoverJournalAdapter({ stateDir: dir }),
+        laneRecord: null,
         mintEntryId: () => '01HZ0000000000000000000001',
       });
       const request = { ...validRequest(), worktreePath: worktree, clonePath: worktree, baseCommit };

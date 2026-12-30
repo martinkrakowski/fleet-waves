@@ -42,10 +42,16 @@ import type {
   LaneEditSaveRequest,
   LaneEditSaveResult,
 } from '../../application/ports/out/LaneEditSavePort.out-port.js';
+import type { LaneRepositoryTarget } from '../../application/ports/out/LaneRepositoryPort.out-port.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
+import { targetIsValid } from './LaneRepositoryAdapter.adapter.js';
+import { DEFAULT_LANE_RECEIVE_LIMITS, LaneRepositoryStop, type LaneReceiveLimits } from './LaneRepositoryGit.helper.js';
+import { receiveLaneCommitAs } from './LaneRepositoryReceive.helper.js';
+import { readLaneFolder } from './LaneRepositoryRemove.helper.js';
 
 export interface LaneEditSaveAdapterOptions {
   readonly executorForRecordedHost?: (recordedHost: AttemptRunnerRecord) => CommandExecutorPort | null;
+  readonly receiveLimits?: LaneReceiveLimits;
 }
 
 const GIT_TIMEOUT_MS = 20_000;
@@ -123,6 +129,16 @@ class Stop extends Error {
 const refuse = (reason: LaneEditSaveRefusalCode): Stop => new Stop({ outcome: 'refused', reason });
 const unknown = (reason: string): Stop => new Stop({ outcome: 'unknown', reason });
 
+/** The folder must be exactly the lane repository the request names. Nothing is written before that. */
+async function requireLaneRepository(executor: CommandExecutorPort, target: LaneRepositoryTarget): Promise<void> {
+  try {
+    if ((await readLaneFolder(executor, target)) !== null) return;
+  } catch (error: unknown) {
+    if (!(error instanceof LaneRepositoryStop) || error.answer.outcome === 'unknown') throw unknown('lane-repository-unread');
+  }
+  throw refuse('worktree-not-in-clone');
+}
+
 interface Ran {
   readonly exitCode: number;
   readonly stdout: string;
@@ -148,7 +164,7 @@ export class LaneEditSaveAdapter implements LaneEditSavePort {
 
   private async save(request: LaneEditSaveRequest): Promise<LaneEditSaveResult> {
     if (typeof request !== 'object' || request === null) throw refuse('invalid-request');
-    const { recordedHost, clonePath: clone, worktreePath: worktree, saveRef, commitMessage } = request;
+    const { recordedHost, clonePath: clone, worktreePath: worktree, saveRef, commitMessage, laneRepository: lane } = request;
     if (!isAbsolute(clone) || !isAbsolute(worktree)) throw refuse('invalid-request');
     // A message with a path separator or a long token-shaped run is refused, never sent.
     if (typeof commitMessage !== 'string' || !MESSAGE_PATTERN.test(commitMessage) || SECRET_SHAPED_RUN.test(commitMessage)) {
@@ -160,6 +176,9 @@ export class LaneEditSaveAdapter implements LaneEditSavePort {
     const hostName = recordedHost?.hostName;
     if (recordedHost === null || recordedHost === undefined || typeof hostName !== 'string' || hostName.trim() === '') {
       throw refuse('no-recorded-host');
+    }
+    if (lane !== undefined && (!targetIsValid(lane) || lane.clonePath !== clone || lane.worktreePath !== worktree)) {
+      throw refuse('invalid-request');
     }
     const executor = this.resolveExecutor(recordedHost);
 
@@ -201,9 +220,10 @@ export class LaneEditSaveAdapter implements LaneEditSavePort {
       if ((await run(['rm', '-f', '--', index])).exitCode !== 0) throw unknown('index-cleanup-failed');
     };
 
+    if (lane !== undefined) await requireLaneRepository(executor, lane);
     const cloneCommon = await commonDir(clone);
     const worktreeCommon = await commonDir(worktree);
-    if (cloneCommon !== worktreeCommon) throw refuse('worktree-not-in-clone');
+    if (lane === undefined ? cloneCommon !== worktreeCommon : worktreeCommon !== `${worktree}/.git`) throw refuse('worktree-not-in-clone');
 
     // `GIT_ATTR_SOURCE` is honoured only from git 2.40; an older git would ignore it
     // silently and run a lane-written `.gitattributes` clean filter. Refuse instead.
@@ -288,13 +308,16 @@ export class LaneEditSaveAdapter implements LaneEditSavePort {
     if (existing.exitCode !== 1) throw refuse('unreadable-tree');
 
     const commitId = await readId(
-      clone,
+      // The objects of a lane repository are in its own store until the clone has received the commit.
+      lane === undefined ? clone : worktree,
       ['commit-tree', worktreeTree, ...(parent === null ? [] : ['-p', parent]), '-m', commitMessage],
       IDENTITY_ENV,
     );
     // The all-zeros old value refuses to overwrite a ref created by a concurrent save.
-    const written = await run(git(clone, ['update-ref', saveRef, commitId, '0'.repeat(commitId.length)]));
-    if (written.exitCode !== 0) {
+    const written = lane === undefined
+      ? (await run(git(clone, ['update-ref', saveRef, commitId, '0'.repeat(commitId.length)]))).exitCode === 0
+      : await this.receive(executor, lane, commitId, saveRef);
+    if (!written) {
       // A concurrent save created or moved the ref: re-read it and report, never overwrite.
       const concurrent = await run(git(clone, ['rev-parse', '--verify', '--quiet', `${saveRef}^{commit}`]));
       if (concurrent.exitCode !== 0 || !OBJECT_ID.test(concurrent.stdout)) throw refuse('unreadable-tree');
@@ -308,8 +331,23 @@ export class LaneEditSaveAdapter implements LaneEditSavePort {
         worktreeTreeDigest: worktreeTree,
       };
     }
+    if (lane !== undefined && (await readId(clone, ['rev-parse', '--verify', '--quiet', `${saveRef}^{commit}`])) !== commitId) {
+      throw unknown('save-not-confirmed');
+    }
     const treeDigest = await readId(clone, ['rev-parse', '--verify', '--quiet', `${saveRef}^{tree}`]);
     return { outcome: 'saved', saveRef, commitId, treeDigest, worktreeTreeDigest: worktreeTree };
+  }
+
+  /** Receive the commit into the clone under the save ref; false when that ref is there already. */
+  private async receive(executor: CommandExecutorPort, lane: LaneRepositoryTarget, commit: string, saveRef: string): Promise<boolean> {
+    try {
+      await receiveLaneCommitAs(executor, { ...lane, commit }, saveRef, this.options?.receiveLimits ?? DEFAULT_LANE_RECEIVE_LIMITS);
+      return true;
+    } catch (error: unknown) {
+      if (!(error instanceof LaneRepositoryStop) || error.answer.outcome === 'unknown') throw unknown('lane-commit-not-received');
+      if (error.answer.reason === 'branch-not-updated') return false;
+      throw refuse('lane-commit-refused');
+    }
   }
 
   private resolveExecutor(recordedHost: AttemptRunnerRecord): CommandExecutorPort {
