@@ -21,6 +21,7 @@ import {
 } from '../state-database/store-marker.js';
 import { ensureWorkExecutionSchema, StateSchemaRefusedError } from '../state-database/work-execution-schema.js';
 import {
+  withFileLock,
   buildStateFileDescriptor,
   describeJsonlProjection,
   describeRecordGlob,
@@ -517,6 +518,43 @@ export async function inspectAttemptStoreMarker(stateDir: string): Promise<Attem
   if (read.status === 'not-regular-file') return ATTEMPT_STORE_UNREADABLE;
   if (read.status === 'too-large') return ATTEMPT_STORE_NONE;
   return inspectAttemptStoreBytes(read.bytes);
+}
+
+/** The token one holder of `attempts.json.lock` carries across its whole critical section. */
+export interface AttemptStoreLock {
+  readonly stateDir: string;
+}
+
+/** The directory each live lock was registered for, resolved once at registration. */
+const attemptStoreLocks = new WeakMap<AttemptStoreLock, string>();
+
+/** True only for a lock this process is currently holding for exactly this state directory. */
+export function isAttemptStoreLockHeld(lock: AttemptStoreLock | undefined, stateDir: string): boolean {
+  if (lock === undefined) return false;
+  return attemptStoreLocks.get(lock) === resolve(stateDir);
+}
+
+/**
+ * Takes `attempts.json.lock`, inspects the marker under it and runs `work` with the
+ * lock still held, handing it the inspection and the lock itself. The lock token is
+ * registered for the whole of `work` and unregistered before the lock file is
+ * released, so a `heldLock` passed onward (to `rollbackAttemptStoreToFile`) is
+ * provably this process's own live lock and no one else's. A failure to acquire
+ * the lock rejects before `work` ever runs.
+ */
+export async function withAttemptStoreMarkerLock<T>(
+  stateDir: string,
+  work: (marker: AttemptStoreMarkerInspection, lock: AttemptStoreLock) => Promise<T>,
+): Promise<T> {
+  const lock: AttemptStoreLock = { stateDir };
+  return await withFileLock(join(stateDir, 'attempts.json.lock'), async () => {
+    attemptStoreLocks.set(lock, resolve(stateDir));
+    try {
+      return await work(await inspectAttemptStoreMarker(stateDir), lock);
+    } finally {
+      attemptStoreLocks.delete(lock);
+    }
+  });
 }
 
 const MOVED_CHECK_BUSY_TIMEOUT_MS = 5_000;

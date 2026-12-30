@@ -14,7 +14,13 @@ export interface MergeQueueView {
   }[];
 }
 
+/** The query a list caller passes: the repository query plus the optional all-bases flag. */
+export interface ListMergeQueueQuery extends MergeQueueListQuery {
+  /** When true, chain-based entries follow the main queue order instead of being dropped. */
+  readonly allBases?: boolean;
+}
+
 /** List merge-queue entries live-first in queue order with the head per repository named. */
 export interface ListMergeQueuePort {
-  list(query: MergeQueueListQuery): Promise<MergeQueueView>;
+  list(query: ListMergeQueueQuery): Promise<MergeQueueView>;
 }
