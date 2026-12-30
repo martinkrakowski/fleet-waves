@@ -824,7 +824,8 @@ async function titlesAddedByChange(
  * undefined when it cannot answer, when nothing had to run, and for a brief
  * check, whose call only starts the run early. The report is read against the
  * resolved review base, so a stale workspace base is never used for it and
- * a base that cannot be resolved leaves the report out.
+ * a base that cannot be resolved reports the tests as not judged, without
+ * reading a diff.
  */
 async function testsOnBaseFor(
   location: ReviewLocation,
@@ -849,7 +850,7 @@ async function testsOnBaseFor(
   }
   const base = await resolveReviewBase(location, request.candidateHeadSha);
   if (base === null) {
-    return undefined;
+    return { notJudged: 'unreadable' };
   }
   const titles = await titlesAddedByChange(location, base, request, answer.passing);
   return titles === null ? { notJudged: 'diff-unreadable' } : { passing: titles };

@@ -438,7 +438,8 @@ describe('the tests-on-base report of the router', () => {
     // No diff was read at all: the report never ran.
     expect(refused.diffCalls).toEqual([]);
 
-    // A workspace whose second check passes lets the review run; the report is still left out.
+    // A workspace whose second check passes lets the review run; the report
+    // says the tests could not be judged rather than being silently skipped.
     let checks = 0;
     const checked = makeFixture({
       answer: judged(['pins the base behaviour']),
@@ -450,8 +451,9 @@ describe('the tests-on-base report of the router', () => {
     const { prompt, result } = await runReview(checked, request);
     // One read: the transport's own. The report never adds one.
     expect(checked.diffCalls).toEqual([['base-sha', request.candidateHeadSha]]);
-    expect(prompt).not.toContain(TESTS_ON_BASE_RULE);
-    expect(prompt).not.toContain('could not be judged:');
+    expect(prompt).toContain(TESTS_ON_BASE_RULE);
+    expect(prompt).toContain('could not be judged: unreadable.');
+    expect(prompt).not.toContain('Passes without the change:');
     expect(prompt).not.toContain('forged from the request');
     expect(result.result).toBe('pass');
   });
