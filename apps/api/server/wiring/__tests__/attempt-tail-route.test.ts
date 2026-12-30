@@ -321,22 +321,29 @@ describe("GET /v1/attempts/:id/tail", () => {
 
   it("releases the attempt tail stream slot exactly once across overlapping disconnect and stream end", async () => {
     await seed([null, null]);
-    let first: Promise<Response | "left">;
+    const first = get("/v1/attempts/att-1/tail");
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     try {
-      first = get("/v1/attempts/att-1/tail").catch((): "left" => "left");
       await vi.waitFor(() => expect(openTailStreamCount()).toBe(1));
-      // Let the stream's own liveness poll end the stream because its
-      // composition was replaced, then disconnect the client before that
-      // teardown has settled, so both teardown paths reach the same stream.
+      // The client disconnects while the stream is still open. The server has
+      // not seen that disconnect yet, so the stream's own liveness poll below
+      // ends the same stream while the disconnect is still in flight: both
+      // teardown paths reach one stream.
+      for (const controller of openRequests) controller.abort();
       configureWorkComposition(null);
       vi.advanceTimersByTime(TAIL_STREAM_POLL_MS);
+      // The stream's own end released the one slot the open stream held.
+      expect(openTailStreamCount()).toBe(0);
     } finally {
       vi.useRealTimers();
     }
-    for (const controller of openRequests) controller.abort();
-    await first;
-    await vi.waitFor(() => expect(openTailStreamCount()).toBe(0));
+    // The client left while the stream was open, so its body ends in the
+    // abort and not in a complete response.
+    await expect(first.then((response) => response.text())).rejects.toThrow();
+    // The disconnect that was in flight lands on the closed stream and must
+    // not release that slot a second time.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(openTailStreamCount()).toBe(0);
 
     // The slot is fully back: with a cap of one the next stream is accepted,
     // and its own disconnect returns the count to zero exactly once.
