@@ -25,6 +25,7 @@ import {
   openTailStreamCount,
   setTailStreamMaxOpenForTests,
   TAIL_STREAM_MAX_OPEN,
+  TAIL_STREAM_POLL_MS,
 } from "../tail/tail-stream";
 import { setActiveApiToken } from "../token";
 import {
@@ -320,11 +321,19 @@ describe("GET /v1/attempts/:id/tail", () => {
 
   it("releases the attempt tail stream slot exactly once across overlapping disconnect and stream end", async () => {
     await seed([null, null]);
-    const first = get("/v1/attempts/att-1/tail").catch((): "left" => "left");
-    await vi.waitFor(() => expect(openTailStreamCount()).toBe(1));
-    // Both teardown paths at once: the client disconnects while the stream
-    // itself ends because the composition it streams from is replaced.
-    configureWorkComposition(null);
+    let first: Promise<Response | "left">;
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      first = get("/v1/attempts/att-1/tail").catch((): "left" => "left");
+      await vi.waitFor(() => expect(openTailStreamCount()).toBe(1));
+      // Let the stream's own liveness poll end the stream because its
+      // composition was replaced, then disconnect the client before that
+      // teardown has settled, so both teardown paths reach the same stream.
+      configureWorkComposition(null);
+      vi.advanceTimersByTime(TAIL_STREAM_POLL_MS);
+    } finally {
+      vi.useRealTimers();
+    }
     for (const controller of openRequests) controller.abort();
     await first;
     await vi.waitFor(() => expect(openTailStreamCount()).toBe(0));
