@@ -102,6 +102,7 @@ describe("the project's own repository", () => {
       const env = setup();
       const rec = new Recording((argv) => {
         if (argv.includes('--get-all') && argv.includes('remote.origin.url')) return ok(origin + '\0');
+        if (argv.includes('--get-url')) return ok(origin + '\n');
         return argv.includes('push') ? ok('') : null;
       });
       const adapter = adapterFor(env, rec, { repository: 'https://host.example/o/r' });

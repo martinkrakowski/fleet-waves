@@ -1,3 +1,7 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { types } from 'node:util';
 import { describe, expect, it } from 'vitest';
 
@@ -69,13 +73,14 @@ const isUrlRead = (argv: readonly string[]): boolean => argv.join('\0') === URL_
 
 const REFUSED = { outcome: 'refused', reason: 'clone-config-untrusted', keys: ['remote.origin.url'] };
 
-/** An adapter whose executor answers the URL read through `urlAnswer` and records every call. */
-function harness(urlAnswer: () => CommandRunResult) {
+/** An adapter whose executor answers the URL read through `urlAnswer`, and the address in use through `inUse` or the same. */
+function harness(urlAnswer: () => CommandRunResult, inUse?: () => CommandRunResult) {
   const calls: { argv: string[]; options: CommandRunOptions | undefined }[] = [];
   const executor: CommandExecutorPort = {
     async run(argv, options) {
       calls.push({ argv: [...argv], options });
       if (isUrlRead(argv)) return urlAnswer();
+      if (argv.includes('--get-url')) return inUse?.() ?? ok(urlAnswer().stdout.replace(/\0$/, '\n'));
       if (argv.includes('ls-remote')) return ok(`${TIP}\trefs/heads/main\n`);
       if (argv[0] === 'test' || argv.includes('rev-parse')) return failed(1);
       return ok();
@@ -170,6 +175,37 @@ describe('start path origin URL check', () => {
       .toEqual({ outcome: 'resolved', tip: TIP });
     await expectBothStop(() => urls('git@forge.example:srv/git/repo'), REFUSED, '/srv/git/repo');
     await expectBothStop(() => urls('/forge.example/atlas/repo'), REFUSED);
+  });
+
+  it.each([
+    ['another repository', ok('https://other.example/atlas/repo.git\n'), REFUSED],
+    ['no address', ok('\n'), REFUSED],
+    ['a failed read', failed(128), { outcome: 'unknown' }],
+  ])('stops when git answers %s as the address in use', async (_, answer, expected) => {
+    const { adapter, calls } = harness(() => urls('https://forge.example/atlas/repo.git'), () => answer);
+    expect(await adapter.prepareLaneWorktree!(request)).toEqual(expected);
+    expect(await adapter.resolveBaseTip!(tipRequest)).toEqual(expected);
+    expect(calls).toHaveLength(6);
+  });
+
+  it.each([
+    ['another repository', 'https://other.example/', REFUSED],
+    ['the ssh form of the same repository', 'git@forge.example:', { outcome: 'trusted' }],
+  ])('judges a rewrite in the user configuration to %s with real git', async (_, target, expected) => {
+    const root = mkdtempSync(path.join(tmpdir(), 'origin-in-use-'));
+    try {
+      const env = { PATH: process.env['PATH'], GIT_CONFIG_GLOBAL: path.join(root, 'user'), GIT_CONFIG_NOSYSTEM: '1' };
+      const git = (...args: string[]): string => execFileSync('git', args, { env, encoding: 'utf8' });
+      git('init', '-q', root);
+      git('-C', root, 'remote', 'add', 'origin', 'https://forge.example/atlas/repo.git');
+      git('config', '--global', `url.${target}.insteadOf`, 'https://forge.example/');
+      const executor: CommandExecutorPort = {
+        run: async (argv) => ok(execFileSync(argv[0]!, argv.slice(1), { env, encoding: 'utf8' })),
+      };
+      expect(await checkCloneConfigTrusted(executor, root, 10_000, 'https://forge.example/atlas/repo')).toEqual(expected);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('does not read the URL when no repository is expected', async () => {

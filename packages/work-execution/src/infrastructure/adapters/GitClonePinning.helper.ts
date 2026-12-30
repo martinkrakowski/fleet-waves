@@ -197,8 +197,29 @@ async function checkOriginUrl(
   const urls = run.stdout.replace(/\0$/, '').split('\0');
   const expected = normaliseRepositoryUrl(expectedRepository);
   return urls.length === 1 && expected !== null && normaliseRepositoryUrl(urls[0]!) === expected
-    ? { outcome: 'trusted' }
+    ? await checkOriginInUse(executor, clonePath, timeoutMs, expected)
     : ORIGIN_URL_REFUSED;
+}
+
+/**
+ * The address git really uses for `origin`: `url.<base>.insteadOf` of the
+ * user's or the host's configuration can differ from the configured one. A
+ * rewrite to another form of the same repository stays trusted. No network.
+ */
+async function checkOriginInUse(
+  executor: CommandExecutorPort,
+  clonePath: string,
+  timeoutMs: number,
+  expected: string,
+): Promise<CloneConfigCheck> {
+  const run = await executor.run(
+    pinnedLocalGitArgv(clonePath, ['ls-remote', '--get-url', 'origin']),
+    { timeoutMs, maxBufferBytes: CONFIG_READ_MAX_BUFFER_BYTES },
+  );
+  if (run.exitCode !== 0 || run.error !== undefined) {
+    return { outcome: 'unknown' };
+  }
+  return normaliseRepositoryUrl(run.stdout.replace(/\n$/, '')) === expected ? { outcome: 'trusted' } : ORIGIN_URL_REFUSED;
 }
 
 /**
