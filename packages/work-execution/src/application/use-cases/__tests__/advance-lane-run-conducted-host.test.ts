@@ -760,3 +760,22 @@ describe('a fix round inherits the prior host and dispatches through it (Q2a-2)'
     expect(harness.dispatchRequests).toHaveLength(1);
   });
 });
+
+describe('the next seat of a failed attempt keeps its lane folder', () => {
+  it('copies the lane folder field, and adds nothing when there is none', async () => {
+    const own = { form: 'own', baseCommit: 'b'.repeat(40), receivedHead: 'c'.repeat(40) } as const;
+    for (const laneFolder of [own, undefined]) {
+      const failed = attemptFixture({
+        state: 'cancelled', stopReason: 'rate-limited', ...(laneFolder === undefined ? {} : { laneFolder }),
+      });
+      const harness = await makeHarness(runRecord(), [failed]);
+      await conduct(harness, 'seat-failed', NOW);
+      expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', reasonCode: 'prepared' });
+      const attemptId = (await harness.runRepo.get(RUN_ID))?.attemptIds[1];
+      const next = await harness.attemptRepo.findAttemptById(attemptId as string);
+      expect(next).toMatchObject({ kind: 'initial', priorAttemptId: failed.id });
+      expect(next!.laneFolder).toEqual(laneFolder);
+      expect(Object.hasOwn(next!, 'laneFolder')).toBe(laneFolder !== undefined);
+    }
+  });
+});

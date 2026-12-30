@@ -283,3 +283,22 @@ describe('PrepareFixAttemptUseCase fixNumber per run', () => {
     expect(withoutRun.saveCalls()).toBe(0);
   });
 });
+
+describe('PrepareFixAttemptUseCase lane folder', () => {
+  it('keeps the lane folder field of the prior attempt, and adds nothing when there is none', async () => {
+    const own = { form: 'own', baseCommit: 'b'.repeat(40), receivedHead: 'c'.repeat(40) } as const;
+    for (const laneFolder of [own, undefined]) {
+      const attemptRepo = makeAttemptRepo([attempt(laneFolder === undefined ? {} : { laneFolder })]);
+      const runRepo = makeRunRepo([runWith('run-1', ['attempt-0'])]);
+      const useCase = new PrepareFixAttemptUseCase({ attemptRepo, runRepo });
+
+      const result = await useCase.prepareFixAttempt(request('attempt-1', 'attempt-0'));
+
+      expect(result.outcome).toBe('prepared');
+      const fix = attemptRepo.attempts.get('attempt-1');
+      expect(fix?.kind).toBe('fix');
+      expect(fix?.laneFolder).toEqual(laneFolder);
+      expect(Object.hasOwn(fix!, 'laneFolder')).toBe(laneFolder !== undefined);
+    }
+  });
+});

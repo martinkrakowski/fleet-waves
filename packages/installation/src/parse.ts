@@ -32,6 +32,7 @@ import type {
   ConductorReviewFixRoundsPolicy,
   ConductorWorkOrdersPolicy,
   ConductorPremergeMode,
+  ConductorLaneRepository,
   ConductorSlowSuites,
   ConductorReaperArchivePolicy,
   ConductorReaperDiskPolicy,
@@ -3080,6 +3081,18 @@ function readConductorSlowSuites(record: JsonObject, errors: string[]): Conducto
   return value;
 }
 
+function readConductorLaneRepository(record: JsonObject, errors: string[]): ConductorLaneRepository | undefined {
+  if (!Object.hasOwn(record, 'laneRepository')) {
+    return undefined;
+  }
+  const value = record.laneRepository;
+  if (value !== 'worktree' && value !== 'own') {
+    errors.push('policy.conductor.laneRepository: must be one of worktree, own');
+    return undefined;
+  }
+  return value;
+}
+
 function parseConductorRepairs(
   reaper: JsonObject,
   errors: string[],
@@ -3872,6 +3885,7 @@ function parseConductorPolicy(
   const salvageResume = Object.hasOwn(value, 'salvageResume')
     ? readRequiredBoolean(value, 'salvageResume', 'policy.conductor.salvageResume', errors)
     : undefined;
+  const laneRepository = readConductorLaneRepository(value, errors);
   const orchestratorTick = parseConductorOrchestratorTick(value, seats, hosts, errors);
   const reaper = parseConductorReaper(value, errors);
   refuseUnsafeLaneArchive(reaper, hosts, errors);
@@ -3901,6 +3915,7 @@ function parseConductorPolicy(
     ...(reviewQueueCap !== undefined ? { reviewQueueCap } : {}),
     ...(ciRerunFailedOnce !== undefined ? { ciRerunFailedOnce } : {}),
     ...(salvageResume !== undefined ? { salvageResume } : {}),
+    ...(laneRepository !== undefined ? { laneRepository } : {}),
     ...(orchestratorTick !== undefined ? { orchestratorTick } : {}),
     ...(reaper !== undefined ? { reaper } : {}),
     ...(reviewFixRounds !== undefined ? { reviewFixRounds } : {}),
