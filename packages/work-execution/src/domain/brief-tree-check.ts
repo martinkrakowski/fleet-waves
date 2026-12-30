@@ -32,10 +32,11 @@ export interface BriefTreeInput {
 export type BriefTreeWarning = 'citation-outside-range';
 
 export interface BriefTreeVerdict {
-  readonly verdict: 'ready' | 'stale-facts' | 'unknown';
+  readonly verdict: 'ready' | 'stale-facts' | 'format' | 'unknown';
   readonly reason:
     | 'checked'
     | 'citation-outside-range'
+    | 'files-not-owned'
     | 'path-absent'
     | 'line-past-end'
     | 'tree-unreadable'
@@ -64,6 +65,7 @@ function result(
 }
 
 const INVALID = result('unknown', 'invalid-input');
+const FILES_NOT_OWNED = result('format', 'files-not-owned');
 const UNREADABLE = result('unknown', 'tree-unreadable');
 const PATH_ABSENT = result('stale-facts', 'path-absent');
 const PAST_END = result('stale-facts', 'line-past-end');
@@ -106,8 +108,12 @@ interface Citation {
   readonly symbol: string;
 }
 
-interface Parsed {
+interface OwnedPaths {
   readonly owned: readonly string[];
+  readonly hasUnownedFile: boolean;
+}
+
+interface Parsed extends OwnedPaths {
   readonly readFirst: readonly string[];
   readonly added: ReadonlySet<string>;
   readonly refs: readonly LineRef[];
@@ -259,12 +265,14 @@ function citationOf(line: string, refs: readonly LineRef[]): Citation | null {
   return isFillerOnly(between) ? { path: ref.path, from: ref.from, to: ref.to, symbol: symbol[1] ?? '' } : null;
 }
 
-function readOwned(dispatch: readonly string[], notes: readonly string[]): readonly string[] {
+function readOwned(dispatch: readonly string[], notes: readonly string[]): OwnedPaths {
+  const files = sectionLines(dispatch, FILES_HEADING).flatMap(backtickedPaths);
   const listed = ownedLine(notes);
-  if (listed !== null) {
-    return listed;
+  if (listed === null) {
+    return { owned: files, hasUnownedFile: false };
   }
-  return sectionLines(dispatch, FILES_HEADING).flatMap(backtickedPaths);
+  const allowed = new Set(listed);
+  return { owned: listed, hasUnownedFile: files.some((path) => !allowed.has(path)) };
 }
 
 function parseTexts(dispatchText: string, notesText: string): Parsed {
@@ -280,7 +288,7 @@ function parseTexts(dispatchText: string, notesText: string): Parsed {
     if (citation !== null) citations.push(citation);
   }
   return {
-    owned: readOwned(dispatch, notes),
+    ...readOwned(dispatch, notes),
     readFirst: sectionLines(dispatch, READ_FIRST_HEADING).flatMap(backtickedPaths),
     added: new Set(added),
     refs,
@@ -307,9 +315,16 @@ function isBoundedText(value: unknown): value is string {
 
 /** The paths to read for the two texts, or the verdict when the texts themselves are not usable. */
 export function briefTreePaths(dispatch: unknown, notes: unknown): BriefTreePaths {
-  const paths = isBoundedText(dispatch) && isBoundedText(notes) ? neededPaths(parseTexts(dispatch, notes)) : null;
-  return paths === null
-    ? Object.freeze({ ok: false, ...INVALID })
+  if (!isBoundedText(dispatch) || !isBoundedText(notes)) {
+    return Object.freeze({ ok: false, ...INVALID });
+  }
+  const parsed = parseTexts(dispatch, notes);
+  const paths = neededPaths(parsed);
+  if (paths === null) {
+    return Object.freeze({ ok: false, ...INVALID });
+  }
+  return parsed.hasUnownedFile
+    ? Object.freeze({ ok: false, ...FILES_NOT_OWNED })
     : Object.freeze({ ok: true, paths: Object.freeze(paths) });
 }
 
@@ -508,8 +523,9 @@ function pickVerdict(parsed: Parsed, entries: Entries): BriefTreeVerdict {
 
 /**
  * The verdict for `{ dispatch, notes, entries }`, first match wins: a refused or misshapen input is
- * `unknown`/`invalid-input`; a needed path without a usable entry is `unknown`; an absent path, then a line past the
- * end of a file, is `stale-facts`; otherwise `ready`, with a warning when a cited symbol lies outside its range.
+ * `unknown`/`invalid-input`; a `Files` path missing from the notes' `OWNED:` line is `format`/`files-not-owned`;
+ * a needed path without a usable entry is `unknown`; an absent path, then a line past the end of a file, is
+ * `stale-facts`; otherwise `ready`, with a warning when a cited symbol lies outside its range.
  */
 export function checkBriefTree(input: unknown, isProxy?: IsProxy): BriefTreeVerdict {
   const read = readInput(input, isProxy);
@@ -517,5 +533,8 @@ export function checkBriefTree(input: unknown, isProxy?: IsProxy): BriefTreeVerd
     return INVALID;
   }
   const parsed = parseTexts(read.dispatch, read.notes);
-  return neededPaths(parsed) === null ? INVALID : pickVerdict(parsed, read.entries);
+  if (neededPaths(parsed) === null) {
+    return INVALID;
+  }
+  return parsed.hasUnownedFile ? FILES_NOT_OWNED : pickVerdict(parsed, read.entries);
 }
