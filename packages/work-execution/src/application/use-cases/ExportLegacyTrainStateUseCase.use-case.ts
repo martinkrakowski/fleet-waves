@@ -166,7 +166,7 @@ export class ExportLegacyTrainStateUseCase implements ExportLegacyTrainStatePort
 
     let view: unknown;
     try {
-      view = await this.deps.listMergeQueue.list({ repository, deadlineIso });
+      view = await this.deps.listMergeQueue.list({ repository, deadlineIso, allBases: true });
     } catch (error) {
       const name = (error as { name?: unknown } | null)?.name;
       if (name === 'MergeQueueDeadlineError') {
