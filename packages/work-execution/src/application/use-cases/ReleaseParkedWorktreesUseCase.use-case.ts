@@ -83,6 +83,15 @@ import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
 import type { WorkspacePort } from '../ports/out/WorkspacePort.out-port.js';
 import { conductedRunnerOf } from './advance-lane-run/conducted-host.js';
+import {
+  OWN_LANE_CALL_TIMEOUT_MS,
+  ownLaneOf,
+  ownLaneReason,
+  releaseOwnLane,
+  secureOwnLane,
+  type OwnLane,
+  type OwnLaneCleanupPort,
+} from './own-lane-cleanup.js';
 import { PARK_PATCH_SUFFIX } from './advance-lane-run/park-preserve.js';
 import type { ResumeRecreateWorkspace } from './resume-recreate-worktree.js';
 
@@ -124,6 +133,8 @@ export interface ReleaseParkedWorktreesDependencies {
    * the edits are taken out by the reverse patch. Left out by mistake, every release refuses `not-configured`.
    */
   readonly laneArchive: LaneArchivePort | null;
+  /** Needed for an attempt whose record names a repository of its own; absent, its folder is kept. */
+  readonly laneRepository?: OwnLaneCleanupPort;
   /** Needed with a lane archive or a dirty worktree: takes a saved patch's edits out and puts them back. */
   readonly savedEdits?: SavedEdits;
   /** The trusted Proxy detector (`util.types.isProxy`), passed in by infrastructure. */
@@ -190,6 +201,7 @@ type Verdict =
   | { readonly kind: 'skipped'; readonly reason: WorktreeReleaseSkipReason };
 
 const refuse = (reason: WorktreeReleaseRefusalReason): Verdict => ({ kind: 'refused', reason });
+const refuseLane = (why: string): Verdict => refuse(`lane-repository:${why}`);
 const skip = (reason: WorktreeReleaseSkipReason): Verdict => ({ kind: 'skipped', reason });
 
 type Called<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly reason: 'timeout' | 'store-unreadable' };
@@ -205,7 +217,7 @@ interface Inspected {
   readonly lastActivityIso: string | null;
 }
 
-type Inspection = { readonly kind: 'inspected'; readonly facts: Inspected } | { readonly kind: 'gone' } | { readonly kind: 'unknown' };
+type Inspection = { readonly kind: 'inspected'; readonly facts: Inspected } | { readonly kind: 'gone' } | { readonly kind: 'unknown'; readonly laneReason?: string };
 
 interface RunContext {
   readonly run: LaneRunRecord;
@@ -218,7 +230,13 @@ interface RunContext {
   readonly defaultBranch: string | null;
   readonly parkedAtIso: string;
   readonly nowIso: string;
+  /** Set when the attempt's record says that the folder is a repository of its own. */
+  readonly ownLane?: OwnLane;
 }
+
+/** The request field that names a lane repository; empty for a worktree, so its requests stay as they are. */
+const laneRepositoryOf = ({ ownLane }: RunContext): { readonly laneRepository?: OwnLane['target'] } =>
+  ownLane === undefined ? {} : { laneRepository: ownLane.target };
 
 export class ReleaseParkedWorktreesUseCase {
   private stopRequested = false;
@@ -445,9 +463,16 @@ export class ReleaseParkedWorktreesUseCase {
     if (typeof clonePath !== 'string' || !clonePath.startsWith('/') || typeof worktreeRoot !== 'string' || !worktreeRoot.startsWith('/')) {
       return { kind: 'verdict', verdict: refuse('record-malformed') };
     }
+    const own = ownLaneOf(attempt, deps.laneRepository, {
+      clonePath, worktreeRoot, branchName: branch.branchName, repositoryAddress: this.record(profile.value)?.['repository'], recordedHost,
+    });
+    if (own.kind === 'refused') {
+      return { kind: 'verdict', verdict: refuse(own.reason) };
+    }
     return {
       kind: 'ready',
       context: {
+        ...(own.kind === 'own' ? { ownLane: own.lane } : {}),
         run,
         attempt,
         recordedHost,
@@ -535,6 +560,13 @@ export class ReleaseParkedWorktreesUseCase {
     const first = await this.inspect(context);
     // With the archive switched off again too: a release begun while it was on may have left the worktree without its edits.
     if (!dryRun) {
+      if (first.kind === 'gone' && context.ownLane !== undefined) {
+        // Every sweep asks again, so a release that did not happen after a removal is made up for here.
+        const kept = await releaseOwnLane(context.ownLane, ownLaneCall);
+        if (kept !== null) {
+          return refuseLane(kept);
+        }
+      }
       const earlier = await this.settleEarlierRelease(context, first);
       if (earlier !== null) {
         return earlier;
@@ -544,7 +576,7 @@ export class ReleaseParkedWorktreesUseCase {
       return skip('already-gone');
     }
     if (first.kind === 'unknown') {
-      return refuse('store-unreadable');
+      return first.laneReason === undefined ? refuse('store-unreadable') : refuseLane(first.laneReason);
     }
     const before = this.refusalOf(first.facts, branchName);
     if (before !== null) {
@@ -565,6 +597,13 @@ export class ReleaseParkedWorktreesUseCase {
         workspace.verifySavedPatchExact === undefined)
     ) {
       return refuse('not-configured');
+    }
+    if (context.ownLane !== undefined) {
+      // Everything below reads the lane's commits in the clone.
+      const unsecured = await secureOwnLane(context.ownLane, head, dryRun, ownLaneCall);
+      if (unsecured !== null) {
+        return refuseLane(unsecured);
+      }
     }
     if (dryRun) {
       return skip('dry-run');
@@ -611,6 +650,10 @@ export class ReleaseParkedWorktreesUseCase {
       return failure;
     }
     if (await this.journalFact(context, fact)) {
+      if (context.ownLane !== undefined) {
+        // After the fact, which a resume needs. When it does not happen, the next sweep finds the folder gone and asks again.
+        await releaseOwnLane(context.ownLane, ownLaneCall);
+      }
       return { kind: 'released', fact };
     }
     // The tree is gone and the branch is pushed: name them, so the fact can be written by hand.
@@ -705,7 +748,9 @@ export class ReleaseParkedWorktreesUseCase {
         expectedLastActivityIso: lastActivityIso,
         recordedHost,
         manifest: { kind: 'force-unsealed', attemptId: attempt.id, approvalReference: ARCHIVE_REF_APPROVAL },
+        ...laneRepositoryOf(context),
       }),
+      context.ownLane === undefined ? undefined : OWN_LANE_CALL_TIMEOUT_MS,
     );
     if (!removed.ok) {
       return refuse('remove-unknown');
@@ -807,11 +852,17 @@ export class ReleaseParkedWorktreesUseCase {
         worktreePath: context.attempt.worktreePath,
         defaultRef: 'origin/main',
         recordedHost: context.recordedHost,
+        ...laneRepositoryOf(context),
       }),
     );
     const result = raw.ok ? this.record(raw.value) : null;
     if (result === null) {
       return { kind: 'unknown' };
+    }
+    if (context.ownLane !== undefined && (result['outcome'] === 'refused' || result['outcome'] === 'unknown')) {
+      return result['reason'] === 'lane-folder-missing'
+        ? { kind: 'gone' }
+        : { kind: 'unknown', laneReason: ownLaneReason({ outcome: result['outcome'], reason: result['reason'] }) };
     }
     if (result['outcome'] === 'refused') {
       return result['reason'] === 'not-a-linked-worktree' ? { kind: 'gone' } : { kind: 'unknown' };
@@ -907,6 +958,7 @@ export class ReleaseParkedWorktreesUseCase {
         restore: { patchPath },
         nowIso: context.nowIso,
         recordedHost: context.recordedHost,
+        ...laneRepositoryOf(context),
       }),
     );
     const answer = raw.ok ? this.record(raw.value) : null;
@@ -1073,9 +1125,8 @@ export class ReleaseParkedWorktreesUseCase {
   }
 
   /** One outbound call under the deadline; a throw or a timeout is a typed failure. */
-  private async call<T>(fn: () => Promise<T>): Promise<Called<T>> {
+  private async call<T>(fn: () => Promise<T>, limit = this.deps.storeCallTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS): Promise<Called<T>> {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const limit = this.deps.storeCallTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
     const deadline = new Promise<typeof TIMED_OUT>((resolve) => {
       timer = setTimeout(() => resolve(TIMED_OUT), limit);
     });
@@ -1103,6 +1154,19 @@ export class ReleaseParkedWorktreesUseCase {
   private list(raw: unknown, max: number): readonly unknown[] | null {
     const snap = snapshotPlainData(raw, this.deps.isProxy, { maxArrayLength: max, maxNodes: 2_000_000 });
     return snap.ok && Array.isArray(snap.value) ? (snap.value as readonly unknown[]) : null;
+  }
+}
+
+/** One call that works on a lane repository, under the deadline of these calls. */
+async function ownLaneCall<T>(work: () => Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('timeout')), OWN_LANE_CALL_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([work(), late]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
