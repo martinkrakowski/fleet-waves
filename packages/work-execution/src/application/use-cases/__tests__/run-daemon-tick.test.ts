@@ -1319,41 +1319,45 @@ describe('RunDaemonTickUseCase deadlines', () => {
     vi.useRealTimers();
   });
 
-  it('times out a hung job pass shortly after the tick deadline, releases its lease, and records job-timed-out', async () => {
+  it('does not release the job lease when runOneJob times out waiting for job.pass', async () => {
     vi.useFakeTimers();
     const h = makeHarness();
-    h.mergePass.runMergePass = () => never<RunMergePassResult>();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    let rejectPass: ((reason: unknown) => void) | undefined;
+    h.mergePass.runMergePass = () =>
+      new Promise<RunMergePassResult>((_resolve, reject) => {
+        rejectPass = reject;
+      });
 
-    const seen = watch(h.run());
-    await vi.advanceTimersByTimeAsync(46_999);
-    expect(seen.result).toBeNull();
-    await vi.advanceTimersByTimeAsync(1);
+    try {
+      const seen = watch(h.run());
+      await vi.advanceTimersByTimeAsync(46_999);
+      expect(seen.result).toBeNull();
+      await vi.advanceTimersByTimeAsync(1);
 
-    expect(seen.result).toMatchObject({ outcome: 'completed', exitCode: 1, tickId: TICK_A });
-    expect(seen.result?.jobs.map((job) => [job.outcome, job.reasonCode])).toEqual([
-      ['refused', 'job-timed-out'],
-      ['budget-exhausted', null],
-    ]);
-    expect(h.lease.releases.map((release) => release.scope)).toEqual([`merge/${DIGEST_A}`]);
-    expect(h.status.writes).toHaveLength(1);
-    expect(vi.getTimerCount()).toBe(0);
+      expect(seen.result).toMatchObject({ outcome: 'completed', exitCode: 1, tickId: TICK_A });
+      expect(seen.result?.jobs.map((job) => [job.outcome, job.reasonCode])).toEqual([
+        ['refused', 'job-timed-out'],
+        ['budget-exhausted', null],
+      ]);
+      // The lease stays held until it naturally expires; a next tick must not
+      // take the same scope while the timed-out pass may still be running.
+      expect(h.lease.releases).toHaveLength(0);
+
+      // A late rejection from the still-pending pass must not be an unhandled rejection.
+      rejectPass?.(new Error('late pass failure'));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(unhandled).toEqual([]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 
-  it('keeps job-timed-out and finishes the tick when lease release also hangs', async () => {
-    vi.useFakeTimers();
-    const h = makeHarness();
-    h.mergePass.runMergePass = () => never<RunMergePassResult>();
-    h.lease.release = () => never<DaemonLeaseResult>();
-
-    const seen = watch(h.run());
-    await vi.advanceTimersByTimeAsync(48_999);
-    expect(seen.result).toBeNull();
-    await vi.advanceTimersByTimeAsync(1);
-
-    expect(seen.result).toMatchObject({ outcome: 'completed', exitCode: 1 });
-    expect(seen.result?.jobs[0]).toMatchObject({ outcome: 'refused', reasonCode: 'job-timed-out' });
-    expect(h.status.writes).toHaveLength(1);
-  });
 
   it('records lease-release-failed when a finished job cannot release its lease in time', async () => {
     vi.useFakeTimers();
@@ -1364,6 +1368,27 @@ describe('RunDaemonTickUseCase deadlines', () => {
     await vi.advanceTimersByTimeAsync(2_000);
 
     expect(seen.result?.jobs[0]).toMatchObject({ outcome: 'refused', reasonCode: 'lease-release-failed' });
+  });
+
+  it('releases the job lease when job.pass finishes or throws before the timeout', async () => {
+    vi.useFakeTimers();
+    const h = makeHarness();
+    h.mergePass.runMergePass = (request) =>
+      request.repoDigest === DIGEST_A
+        ? Promise.reject(new Error('merge pass exploded'))
+        : Promise.resolve({ outcome: 'completed', reasonCode: null, entries: [] });
+
+    const result = await h.run();
+
+    expect(result.jobs.map((job) => [job.outcome, job.reasonCode])).toEqual([
+      ['refused', 'job-failed'],
+      ['completed', null],
+    ]);
+    expect(h.lease.releases.map((release) => [release.scope, release.fence])).toEqual([
+      [`merge/${DIGEST_A}`, 1],
+      [`merge/${DIGEST_B}`, 1],
+    ]);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('refuses with tick-timed-out when a port call hangs past the outer tick deadline', async () => {
