@@ -1084,25 +1084,35 @@ async function resumeFixture(options: {
   readonly withRecreate?: boolean;
   readonly park?: LaneRunParkRecord;
   readonly order?: string[];
+  /** The run's branch, and the port of a lane whose folder is a repository of its own and was never released. */
+  readonly ownLane?: { readonly branchName: string; readonly port: ResumeRecreateDependencies['laneRepository'] };
 }): Promise<ResumeFixture> {
   const repo = new LaneRunRepositoryAdapter();
   const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
-  expect((await repo.create(runRecord())).outcome).toBe('saved');
+  const branch = options.ownLane === undefined ? {} : { branchName: options.ownLane.branchName };
+  expect((await repo.create(runRecord(branch))).outcome).toBe('saved');
   expect((await repo.acquireLease(RUN_ID, { holderId: HOLDER, observedFence: 0, leaseUntilIso: LEASE_UNTIL, nowIso: NOW })).outcome).toBe('saved');
   expect(
     (
       await repo.save(
-        runRecord({ parked: options.park ?? REFRESH_PARK, parkCount: 1, revision: 2, lease: { holderId: HOLDER, fence: 1, leaseUntilIso: LEASE_UNTIL } }),
+        runRecord({ ...branch, parked: options.park ?? REFRESH_PARK, parkCount: 1, revision: 2, lease: { holderId: HOLDER, fence: 1, leaseUntilIso: LEASE_UNTIL } }),
         { holderId: HOLDER, fence: 1, nowIso: NOW },
       )
     ).outcome,
   ).toBe('saved');
   expect((await journal.append(laneRunConductEntry(newUlid(), RUN_ID, options.state ?? 'parked', NOW))).outcome).toBe('appended');
-  const executionJournal = new MemExecutionJournal([releaseEntry()]);
+  const executionJournal = new MemExecutionJournal(options.ownLane === undefined ? [releaseEntry()] : []);
   const { ws, calls } = workspaceFake();
   const refreshes: unknown[] = [];
   const workspace = options.workspace ?? ws;
-  const recreate = options.withRecreate === false ? undefined : depsFor({ journal: executionJournal, workspace });
+  const recreate = options.withRecreate === false ? undefined : {
+    ...depsFor({
+      journal: executionJournal,
+      workspace,
+      ...(options.ownLane === undefined ? {} : { attempt: attemptRecord({ laneFolder: { form: 'own', baseCommit: BASE_COMMIT, receivedHead: HEAD } }) }),
+    }),
+    ...(options.ownLane === undefined ? {} : { laneRepository: options.ownLane.port }),
+  };
   const resume = new ResumeLaneRunUseCase({
     runRepo: repo,
     runJournal: journal,
@@ -1163,6 +1173,29 @@ describe('ResumeLaneRunUseCase recreates a released worktree before resuming', (
     expect(await applyResume(fx)).toEqual({ outcome: 'resumed', to: 'ready', key: RESUME_KEY });
     expect(calls).toEqual(['resolveContainedPath', 'resolveContainedPath', 'readRefHead', 'createWorktreeFromRef', 'applySavedPatch', 'registerForcedFiles', 'installWorktreeDependencies']);
     expect(fx.refreshes).toHaveLength(1);
+  });
+
+  it("asks for an own lane repository under the branch of the run's record, and keeps the resume pending when it is refused", async () => {
+    const asked: unknown[] = [];
+    const none = async () => ({ outcome: 'unknown', reason: 'not-asked' }) as const;
+    const fx = await resumeFixture({
+      park: { ...REFRESH_PARK, reason: 'seat-plan-exhausted' },
+      ownLane: {
+        branchName: 'fleet/named',
+        port: {
+          readLaneFolder: async (target) => { asked.push(target); return { outcome: 'refused', reason: 'lane-config-untrusted' }; },
+          createLaneRepository: none,
+          replaceLaneCommit: none,
+        },
+      },
+    });
+    await seedResume(fx);
+
+    expect(await applyResume(fx)).toEqual({ outcome: 'refused', key: RESUME_KEY, reason: 'lane-repository:lane-config-untrusted' });
+    expect(asked).toEqual([
+      { clonePath: CLONE, worktreeRoot: ROOT, worktreePath: WT, branchName: 'fleet/named', baseCommit: BASE_COMMIT, repositoryAddress: 'example/repo', recordedHost: RUNNER },
+    ]);
+    expect(await resultsOf(fx)).toEqual([]);
   });
 
   it('parks the resume with ref-missing and leaves the intent pending', async () => {

@@ -390,7 +390,9 @@ export type WorktreeRecreateRefusalReason =
   | 'recreate-failed'
   | 'recreate-intent-unfinished'
   /** A release of this worktree was begun and has not ended: the next clean-up sweep settles it. */
-  | 'release-unfinished';
+  | 'release-unfinished'
+  /** A lane folder with a repository of its own is not what the record names, or cannot be made again: the reason. */
+  | `lane-repository:${string}`;
 
 /** The version tag of the `worktree-recreate/v1` journal detail (the intent and the completion). */
 export const WORKTREE_RECREATE_DETAIL_VERSION = 'worktree-recreate/v1';

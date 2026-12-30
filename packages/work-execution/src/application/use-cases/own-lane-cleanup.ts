@@ -11,22 +11,22 @@ export type OwnLaneCleanupPort = Pick<LaneRepositoryPort, 'secureLaneWork' | 're
 export const OWN_LANE_CALL_TIMEOUT_MS = 330_000;
 
 /** A lane folder with a repository of its own, as its attempt records it, and the port that works on it. */
-export interface OwnLane {
-  readonly port: OwnLaneCleanupPort;
+export interface OwnLane<Port = OwnLaneCleanupPort> {
+  readonly port: Port;
   readonly target: LaneRepositoryTarget;
   /** The base commit of a replacement the record has not finished: the clone may keep this one already. */
   readonly nextBaseCommit: string | null;
 }
 
-export type OwnLaneRead =
+export type OwnLaneRead<Port = OwnLaneCleanupPort> =
   | { readonly kind: 'worktree' }
-  | { readonly kind: 'own'; readonly lane: OwnLane }
+  | { readonly kind: 'own'; readonly lane: OwnLane<Port> }
   | { readonly kind: 'refused'; readonly reason: 'not-configured' | 'record-malformed' };
 
 /** What the attempt's record says about its folder, with what the port needs to know to work on it. */
-export function ownLaneOf(
+export function ownLaneOf<Port = OwnLaneCleanupPort>(
   attempt: Pick<AttemptRecord, 'laneFolder' | 'worktreePath'>,
-  port: OwnLaneCleanupPort | undefined,
+  port: Port | undefined,
   place: {
     readonly clonePath: string;
     readonly worktreeRoot: string;
@@ -34,7 +34,7 @@ export function ownLaneOf(
     readonly repositoryAddress: unknown;
     readonly recordedHost: AttemptRunnerRecord;
   },
-): OwnLaneRead {
+): OwnLaneRead<Port> {
   const folder = attempt.laneFolder;
   if (folder === undefined || folder.form === 'worktree') {
     return { kind: 'worktree' };
