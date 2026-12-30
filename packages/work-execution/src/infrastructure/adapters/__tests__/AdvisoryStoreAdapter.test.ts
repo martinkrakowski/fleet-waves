@@ -7,7 +7,7 @@
 import { existsSync, mkdirSync, readdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { AdvisoryCondition } from '../../../domain/advisory-condition.js';
 import { withFileLock } from '../file-store.js';
@@ -43,6 +43,7 @@ describe('AdvisoryStoreAdapter', () => {
   const dirs: string[] = [];
 
   afterEach(() => {
+    vi.restoreAllMocks();
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
 
@@ -456,5 +457,33 @@ describe('AdvisoryStoreAdapter', () => {
       reasonCode: 'unsafe-directory',
     });
     expect(readFileSync(fileState, 'utf8')).toBe('kept');
+  });
+
+  it('refuses a save when the required sentinel directory disappears before the lock is taken', async () => {
+    for (const lockHeld of [false, true]) {
+      const stateDir = dir();
+      const sentinelDir = join(stateDir, 'sentinel');
+      mkdirSync(sentinelDir, { recursive: true });
+      const adapter = new AdvisoryStoreAdapter({ stateDir, requireDirectory: true, lockHeld });
+      const internals = adapter as unknown as {
+        sentinelIdentity: () => Promise<{ dev: number; ino: number; birthtimeMs: number } | null>;
+      };
+      const original = internals.sentinelIdentity.bind(adapter);
+      let removed = false;
+      vi.spyOn(internals, 'sentinelIdentity').mockImplementation(async () => {
+        const identity = await original();
+        if (!removed) {
+          removed = true;
+          rmSync(sentinelDir, { recursive: true, force: true });
+        }
+        return identity;
+      });
+      expect(await adapter.save([condition()], 'absent')).toEqual({
+        outcome: 'refused',
+        reasonCode: 'missing-directory',
+      });
+      expect(existsSync(join(sentinelDir, 'advisories.json'))).toBe(false);
+      vi.restoreAllMocks();
+    }
   });
 });

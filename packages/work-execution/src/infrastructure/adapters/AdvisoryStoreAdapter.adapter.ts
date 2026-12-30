@@ -43,6 +43,11 @@ const DEFAULT_MAX_RECORDS = 512;
 const DEFAULT_LOCK_TIMEOUT_MS = 2_000;
 const MAX_RECORDS_LIMIT = 10_000;
 const POLLUTING_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
+interface DirectoryIdentity {
+  readonly dev: number;
+  readonly ino: number;
+  readonly birthtimeMs: number;
+}
 const HOSTILE_SNAPSHOT_REASONS: readonly string[] = [
   'proxy',
   'accessor',
@@ -193,6 +198,7 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
       return { outcome: 'saved', revision: this.memoryRevision };
     }
 
+    let lockIdentity: DirectoryIdentity | null = null;
     const write = async (): Promise<AdvisoryStoreSaveResult> => {
       const dirError = await this.directoryRefusal();
       if (dirError === 'missing-directory') {
@@ -200,6 +206,9 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
       }
       if (dirError === 'unsafe-directory' || !(await this.safeTarget(this.lockPath()))) {
         return { outcome: 'refused', reasonCode: 'unsafe-target' };
+      }
+      if (lockIdentity !== null && !(await this.unchangedDirectory(lockIdentity))) {
+        return { outcome: 'refused', reasonCode: 'missing-directory' };
       }
       const current = await this.loadFromDisk();
       if (current.outcome === 'unreadable') {
@@ -252,6 +261,13 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
     }
     if (dirError === 'unsafe-directory' || !(await this.safeTarget(this.lockPath()))) {
       return { outcome: 'refused', reasonCode: 'unsafe-target' };
+    }
+    if (this.requireDirectory) {
+      lockIdentity = await this.sentinelIdentity();
+      if (lockIdentity === null) {
+        const changed = await this.directoryRefusal();
+        return { outcome: 'refused', reasonCode: changed === 'unsafe-directory' ? 'unsafe-target' : 'missing-directory' };
+      }
     }
     try {
       if (this.lockHeld) {
@@ -419,6 +435,27 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
     if (state === 'unsafe') return 'unsafe-directory';
     if (state === 'absent' && this.requireDirectory) return 'missing-directory';
     return null;
+  }
+
+  /** Identity of the current real `sentinel` directory, or null when it is absent or unsafe. */
+  private async sentinelIdentity(): Promise<DirectoryIdentity | null> {
+    try {
+      const stat = await lstat(join(this.stateDir as string, 'sentinel'));
+      if (!stat.isDirectory() || stat.isSymbolicLink()) return null;
+      return { dev: stat.dev, ino: stat.ino, birthtimeMs: stat.birthtimeMs };
+    } catch {
+      return null;
+    }
+  }
+
+  private async unchangedDirectory(expected: DirectoryIdentity): Promise<boolean> {
+    const current = await this.sentinelIdentity();
+    return (
+      current !== null &&
+      current.dev === expected.dev &&
+      current.ino === expected.ino &&
+      current.birthtimeMs === expected.birthtimeMs
+    );
   }
 
   /** The `sentinel` directory below the state directory: absent, a real directory, or unsafe (a link or not a directory). */
