@@ -233,6 +233,25 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
     }
   }
 
+  /**
+   * `rev-parse` exits 1 for a branch that is not there and for one it cannot read or whose commit is gone.
+   * `show-ref --exists` exits 2 for the first alone. A git older than 2.43 lacks the option (exit 129) and
+   * cannot tell: the branch counts as absent there, and git itself still refuses to make one over it.
+   */
+  private async refAbsent(
+    executor: CommandExecutorPort,
+    clonePath: string,
+    branchName: string,
+  ): Promise<{ readonly outcome: 'read'; readonly headSha: null } | Unknown> {
+    const run = await executor.run(pinnedLocalGitArgv(clonePath, ['show-ref', '--exists', 'refs/heads/' + branchName]), {
+      timeoutMs: GIT_TIMEOUT_MS,
+    });
+    if (unanswered(run)) {
+      return unknown('read-failed');
+    }
+    return run.exitCode === 2 || run.exitCode === 129 ? { outcome: 'read', headSha: null } : unknown('ref-unreadable');
+  }
+
   private async refHead(
     executor: CommandExecutorPort,
     clonePath: string,
@@ -246,7 +265,7 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
       return unknown('read-failed');
     }
     if (run.exitCode === 1) {
-      return { outcome: 'read', headSha: null };
+      return await this.refAbsent(executor, clonePath, branchName);
     }
     const sha = run.stdout.trim();
     return run.exitCode === 0 && COMMIT_SHA.test(sha) ? { outcome: 'read', headSha: sha } : unknown('read-failed');
