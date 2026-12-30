@@ -381,6 +381,61 @@ describe('CiFailureDetailsAdapter', () => {
       qualityCheckRequired: 'unknown',
     });
   });
+
+  it('fails closed to unknown on a rollup answer with an unknown, reserved or cross-kind key and on a malformed node', async () => {
+    /** A node with one more key, computed so `__proto__` becomes an own key of the answer. */
+    const withKey = (node: Node, key: string): Node => ({ ...node, [key]: 'x' });
+    const classOf = async (node: Node): Promise<string> =>
+      (await adapterOver(rollup([node])).readHeadCiFailureDetails({ headSha: HEAD })).failureClass;
+    // an unknown key in a projected node
+    expect(await classOf(withKey(sonar(), 'extra'))).toBe('unknown');
+    // a reserved key in a projected node
+    expect(await classOf(withKey(sonar(), '__proto__'))).toBe('unknown');
+    expect(await classOf(withKey(sonar(), 'constructor'))).toBe('unknown');
+    expect(await classOf(withKey(sonar(), 'prototype'))).toBe('unknown');
+    // a key of the other kind of node
+    expect(await classOf(withKey(sonar(), 'state'))).toBe('unknown');
+    expect(await classOf(withKey({ __typename: 'StatusContext', context: 'legacy/ci', state: 'SUCCESS' }, 'name'))).toBe('unknown');
+    // a wrong type in a projected field
+    expect(await classOf({ ...sonar(), name: 7 })).toBe('unknown');
+    expect(await classOf({ ...sonar(), checkSuite: { app: { slug: 7 } } })).toBe('unknown');
+    // an unknown key in the answer itself
+    const page = JSON.parse(rollup([sonar()]).stdout) as Node;
+    expect(await adapterOver({ exitCode: 0, stdout: JSON.stringify({ ...page, extra: 1 }) }).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
+    // an unknown key in a level of the answer
+    const levels = ['data', 'repository', 'object', 'statusCheckRollup', 'contexts', 'pageInfo'];
+    for (const level of levels) {
+      const broken = JSON.parse(rollup([sonar()]).stdout) as Node;
+      let holder: Node = broken;
+      for (const key of levels) {
+        holder = holder[key] as Node;
+        if (key === level) {
+          holder['extra'] = 1;
+          break;
+        }
+      }
+      expect(await adapterOver({ exitCode: 0, stdout: JSON.stringify(broken) }).readHeadCiFailureDetails({ headSha: HEAD }), level).toEqual(unknown());
+    }
+  });
+
+  it('fails closed to qualityOnChangedLines unknown on a trailing condition text, an oversized old-side hunk number and a patch without a hunk header', async () => {
+    const annotations = { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: 10, title: 't', message: 'm' }]) };
+    const over = async (summary: string, filePage: { exitCode: number; stdout: string }): Promise<string | undefined> =>
+      (await prAdapterOver(rollup([run('ci', 'SUCCESS'), sonar({ isRequired: false, summary })]), annotations, filePage).readHeadCiFailureDetails({
+        headSha: HEAD,
+        pullRequestNumber: 7,
+      })).qualityOnChangedLines;
+    // a rating entry whose line carries another condition behind it
+    const trailing =
+      'Quality gate failed.\nFailed conditions:\n* [B Maintainability Rating on New Code](https://example.invalid/project) (required ≥ A) 12.5% Duplicated Lines on New Code\n';
+    expect(await over(trailing, prFiles(DIFF_ADDING_40_TO_42))).toBe('unknown');
+    // an old-side hunk number beyond the safe integers
+    expect(await over(RATING_SUMMARY, prFiles('@@ -9007199254740992,2 +39,5 @@\n kept\n+forty\n'))).toBe('unknown');
+    // a patch that names no hunk at all
+    expect(await over(RATING_SUMMARY, prFiles('not a diff at all\n'))).toBe('unknown');
+    // the same patch with a well-formed header still reads its added lines
+    expect(await over(RATING_SUMMARY, prFiles(DIFF_ADDING_40_TO_42))).toBe('none');
+  });
 });
 
 describe('ciIssueFindingsOf', () => {

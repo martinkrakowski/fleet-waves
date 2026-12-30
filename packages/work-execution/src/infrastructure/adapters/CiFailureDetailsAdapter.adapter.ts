@@ -14,7 +14,9 @@
  * request added; `none` needs rating-only failed conditions, complete annotations, complete patches and no overlap,
  * and every doubt reads `unknown`.
  * Output is bounded, control, bidi and zero-width characters are stripped, nothing is executed, and
- * credentials stay in the host-bound `runGh` delegate.
+ * credentials stay in the host-bound `runGh` delegate. The rollup answer is read through a strict
+ * schema: an unknown key, a reserved key, a wrong type, a missing field or a second page is refused
+ * instead of half-read.
  */
 
 import { types } from 'node:util';
@@ -196,6 +198,92 @@ const PR_FILES_PAGE = createCodec(
   { isProxy: types.isProxy },
 );
 
+/**
+ * The app of a check run's suite, read strictly: the suite holds exactly `app` and the app exactly
+ * `slug`, so an unknown key, a reserved key or a wrong type is refused instead of half-read.
+ */
+const CHECK_SUITE_APP = createCodec(
+  'ci-failure-check-suite-app',
+  {
+    kind: 'object',
+    exact: true,
+    fields: {
+      app: {
+        optional: {
+          kind: 'nullable',
+          of: {
+            kind: 'object',
+            exact: true,
+            fields: { slug: { optional: { kind: 'nullable', of: { kind: 'string' } } } },
+          },
+        },
+      },
+    },
+  },
+  { isProxy: types.isProxy },
+);
+
+/**
+ * One rollup node: the projected fields of a check run or a status context, and nothing else, so an
+ * unknown key, a reserved key, a wrong type or a missing field is refused instead of half-read. The
+ * suite's own shape is read by `CHECK_SUITE_APP`, which the shared schema depth cannot hold here.
+ */
+const ROLLUP_NODES = createCodec(
+  'ci-failure-rollup-nodes',
+  {
+    kind: 'array',
+    maxItems: PAGE_SIZE - 1,
+    items: {
+      kind: 'object',
+      exact: true,
+      fields: {
+        __typename: { kind: 'enum', values: ['CheckRun', 'StatusContext'] },
+        databaseId: { optional: { kind: 'nullable', of: { kind: 'integer' } } },
+        name: { optional: { kind: 'string' } },
+        status: { optional: { kind: 'string' } },
+        conclusion: { optional: { kind: 'nullable', of: { kind: 'string' } } },
+        title: { optional: { kind: 'nullable', of: { kind: 'string' } } },
+        summary: { optional: { kind: 'nullable', of: { kind: 'string' } } },
+        isRequired: { optional: { kind: 'nullable', of: { kind: 'boolean' } } },
+        context: { optional: { kind: 'string' } },
+        state: { optional: { kind: 'string' } },
+        checkSuite: { optional: { kind: 'nullable', of: { kind: 'open-object', fields: {} } } },
+      },
+    },
+  },
+  { isProxy: types.isProxy },
+);
+
+/** One rollup node as the strict node schema decoded it. */
+interface RollupNode {
+  readonly __typename: 'CheckRun' | 'StatusContext';
+  readonly databaseId?: number | null;
+  readonly name?: string;
+  readonly status?: string;
+  readonly conclusion?: string | null;
+  readonly title?: string | null;
+  readonly summary?: string | null;
+  readonly isRequired?: boolean | null;
+  readonly context?: string;
+  readonly state?: string;
+  readonly checkSuite?: Record<string, never> | null;
+}
+
+/** The keys a check run node may carry; every other key belongs to another kind of node. */
+const CHECK_RUN_KEYS: ReadonlySet<string> = new Set([
+  '__typename',
+  'databaseId',
+  'name',
+  'status',
+  'conclusion',
+  'title',
+  'summary',
+  'isRequired',
+  'checkSuite',
+]);
+/** The keys a status context node may carry; every other key belongs to another kind of node. */
+const STATUS_CONTEXT_KEYS: ReadonlySet<string> = new Set(['__typename', 'context', 'state']);
+
 interface RerunRunFact {
   readonly id: number;
   readonly attempt: number;
@@ -309,92 +397,149 @@ interface ContextFact {
 
 type ContextRead = { readonly ok: true; readonly contexts: readonly ContextFact[] } | { readonly ok: false };
 
-/** The validated `statusCheckRollup.contexts.nodes` of one untruncated, error-free response, or null. */
-function extractRollupContextNodes(stdout: string): readonly unknown[] | null {
-  if (Buffer.byteLength(stdout, 'utf8') > MAX_STDOUT_BYTES) {
+/**
+ * The value of a plain record at `key`, when the record carries only `keys`; null when the record is
+ * not plain, carries another key (a reserved one included), or has no such key.
+ */
+function strictFieldOf(value: unknown, keys: readonly string[], key: string): unknown {
+  if (!isRecord(value)) {
     return null;
   }
-  let root: unknown;
-  try {
-    root = JSON.parse(stdout);
-  } catch {
-    return null;
+  for (const name of Object.keys(value)) {
+    if (!keys.includes(name)) {
+      return null;
+    }
   }
-  // A response carrying `errors`, even with partial data, is not a read.
-  if (isRecord(root) && 'errors' in root) {
-    return null;
-  }
-  const data = isRecord(root) ? root.data : undefined;
-  const repository = isRecord(data) ? data.repository : undefined;
-  const object = isRecord(repository) ? repository.object : undefined;
-  const rollup = isRecord(object) ? object.statusCheckRollup : undefined;
-  const contexts = isRecord(rollup) ? rollup.contexts : undefined;
-  if (!isRecord(contexts) || !Array.isArray(contexts.nodes)) {
-    return null;
-  }
-  const pageInfo = contexts.pageInfo;
-  if (!isRecord(pageInfo) || pageInfo.hasNextPage !== false || contexts.nodes.length >= PAGE_SIZE) {
-    return null;
-  }
-  return contexts.nodes as unknown[];
+  return Object.hasOwn(value, key) ? value[key] : null;
 }
 
-function parseStatusContext(raw: Record<string, unknown>): ContextFact | null {
-  if (typeof raw.context !== 'string' || typeof raw.state !== 'string') {
+/**
+ * The `statusCheckRollup.contexts.nodes` of the answer, or null when a level of the answer is not the
+ * plain record it must be, carries a key it must not, or the page is not the last one. The chain below
+ * is the shape of the answer: data → repository → object → statusCheckRollup → contexts → pageInfo and
+ * nodes. The envelope is walked level by level: the shared schema depth does not reach the nesting of
+ * a GraphQL answer.
+ */
+function rollupNodesOf(root: unknown): readonly unknown[] | null {
+  const data = strictFieldOf(root, ['data'], 'data');
+  const repository = strictFieldOf(data, ['repository'], 'repository');
+  const object = strictFieldOf(repository, ['object'], 'object');
+  const rollup = strictFieldOf(object, ['oid', 'statusCheckRollup'], 'statusCheckRollup');
+  const contexts = strictFieldOf(rollup, ['contexts'], 'contexts');
+  const pageInfo = strictFieldOf(contexts, ['pageInfo', 'nodes'], 'pageInfo');
+  const nodes = strictFieldOf(contexts, ['pageInfo', 'nodes'], 'nodes');
+  const hasNextPage = strictFieldOf(pageInfo, ['hasNextPage'], 'hasNextPage');
+  if (hasNextPage !== false || !Array.isArray(nodes)) {
     return null;
   }
-  const ok = raw.state === 'SUCCESS';
-  return { kind: 'status', id: null, name: raw.context, appSlug: '', complete: ok, running: RUNNING_STATUS_STATES.has(raw.state), passing: ok, failed: false, skipped: false, red: RED_STATUS_STATES.has(raw.state), title: '', summary: '', rawSummary: null, required: null };
+  return nodes;
 }
 
-function parseCheckRun(raw: Record<string, unknown>): ContextFact | null {
-  if (typeof raw.name !== 'string' || typeof raw.status !== 'string') {
+/** The app slug of a check run's suite, or null when the suite is not readable as it must be. */
+function appSlugOf(node: RollupNode, rawNode: unknown): string | null {
+  if (node.checkSuite === undefined || node.checkSuite === null) {
+    return '';
+  }
+  const suite = isRecord(rawNode) ? rawNode['checkSuite'] : undefined;
+  const decoded = CHECK_SUITE_APP.decode(suite);
+  if (!decoded.ok) {
     return null;
   }
-  const complete = raw.status === 'COMPLETED';
-  const conclusion = typeof raw.conclusion === 'string' ? raw.conclusion : '';
-  const suite = isRecord(raw.checkSuite) ? raw.checkSuite : {};
-  const app = isRecord(suite.app) ? suite.app : {};
+  const slug = decoded.value.app?.slug;
+  return typeof slug === 'string' ? slug : '';
+}
+
+/** Whether a node carries only the keys its own kind may carry; another kind's key is malformed. */
+function onlyKeysOf(node: RollupNode, allowed: ReadonlySet<string>): boolean {
+  return Object.keys(node).every((key) => allowed.has(key));
+}
+
+function parseStatusContext(node: RollupNode): ContextFact | null {
+  if (!onlyKeysOf(node, STATUS_CONTEXT_KEYS) || typeof node.context !== 'string' || typeof node.state !== 'string') {
+    return null;
+  }
+  const ok = node.state === 'SUCCESS';
+  return { kind: 'status', id: null, name: node.context, appSlug: '', complete: ok, running: RUNNING_STATUS_STATES.has(node.state), passing: ok, failed: false, skipped: false, red: RED_STATUS_STATES.has(node.state), title: '', summary: '', rawSummary: null, required: null };
+}
+
+function parseCheckRun(node: RollupNode, rawNode: unknown): ContextFact | null {
+  if (!onlyKeysOf(node, CHECK_RUN_KEYS) || typeof node.name !== 'string' || typeof node.status !== 'string') {
+    return null;
+  }
+  const appSlug = appSlugOf(node, rawNode);
+  if (appSlug === null) {
+    return null;
+  }
+  const complete = node.status === 'COMPLETED';
+  const conclusion = typeof node.conclusion === 'string' ? node.conclusion : '';
   return {
     kind: 'check-run',
-    id: typeof raw.databaseId === 'number' && Number.isSafeInteger(raw.databaseId) ? raw.databaseId : null,
-    name: raw.name,
-    appSlug: typeof app.slug === 'string' ? app.slug : '',
+    id: typeof node.databaseId === 'number' ? node.databaseId : null,
+    name: node.name,
+    appSlug,
     complete,
-    running: RUNNING_CHECK_STATUSES.has(raw.status),
+    running: RUNNING_CHECK_STATUSES.has(node.status),
     passing: complete && PASSING_CONCLUSIONS.has(conclusion),
     failed: complete && conclusion === 'FAILURE',
     skipped: complete && conclusion === 'SKIPPED',
     red: complete && !NOT_RED_CHECK_CONCLUSIONS.has(conclusion),
-    title: cleanText(raw.title, MAX_TEXT_CHARS),
-    summary: cleanText(raw.summary, MAX_TEXT_CHARS),
-    rawSummary: typeof raw.summary === 'string' ? raw.summary : null,
-    required: typeof raw.isRequired === 'boolean' ? raw.isRequired : null,
+    title: cleanText(node.title, MAX_TEXT_CHARS),
+    summary: cleanText(node.summary, MAX_TEXT_CHARS),
+    rawSummary: typeof node.summary === 'string' ? node.summary : null,
+    required: typeof node.isRequired === 'boolean' ? node.isRequired : null,
   };
 }
 
 /** One rollup node as a `ContextFact`, or null when it is not a readable status context or check run. */
-function parseContextNode(raw: unknown): ContextFact | null {
-  if (!isRecord(raw)) {
-    return null;
+function parseContextNode(node: RollupNode, rawNode: unknown): ContextFact | null {
+  if (node.__typename === 'StatusContext') {
+    return parseStatusContext(node);
   }
-  if (raw.__typename === 'StatusContext') {
-    return parseStatusContext(raw);
-  }
-  if (raw.__typename === 'CheckRun') {
-    return parseCheckRun(raw);
+  if (node.__typename === 'CheckRun') {
+    return parseCheckRun(node, rawNode);
   }
   return null;
 }
 
+/**
+ * The node as the strict schema reads it: a non-boolean `isRequired` is the forge not answering
+ * whether the check is required, so it reads as null there; every other key stays as it was sent.
+ */
+function nodeForSchema(node: unknown): unknown {
+  if (!isRecord(node) || !Object.hasOwn(node, 'isRequired')) {
+    return node;
+  }
+  const answer = node['isRequired'];
+  if (answer === null || typeof answer === 'boolean') {
+    return node;
+  }
+  return { ...node, isRequired: null };
+}
+
+/**
+ * The contexts of one untruncated, error-free answer, every node read through the strict node schema;
+ * not ok when the answer is unreadable, truncated, or holds a node that is not a readable context.
+ */
 function contextsOf(stdout: string): ContextRead {
-  const nodes = extractRollupContextNodes(stdout);
-  if (nodes === null) {
+  if (Buffer.byteLength(stdout, 'utf8') > MAX_STDOUT_BYTES) {
+    return { ok: false };
+  }
+  const rawNodes = rollupNodesOf(safeParse(stdout));
+  if (rawNodes === null) {
+    return { ok: false };
+  }
+  const decoded = ROLLUP_NODES.decode(rawNodes.map(nodeForSchema));
+  if (!decoded.ok) {
     return { ok: false };
   }
   const facts: ContextFact[] = [];
-  for (const raw of nodes) {
-    const fact = parseContextNode(raw);
+  for (let index = 0; index < decoded.value.length; index += 1) {
+    const node = decoded.value[index];
+    const rawNode = rawNodes[index];
+    if (node === undefined || rawNode === undefined) {
+      return { ok: false };
+    }
+    const fact = parseContextNode(node, rawNode);
     if (fact === null) {
       return { ok: false };
     }
@@ -491,6 +636,13 @@ const RATING_CONDITIONS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * One condition entry of a `Failed conditions` section: a bullet, a link whose label is the
+ * condition, and at most a requirement note. The whole line must match, so trailing text that
+ * names another condition is not read as the rating condition alone.
+ */
+const CONDITION_ENTRY = /^[-*•]?\s*\[([^\]]+)\]\([^()]+\)(?:\s*\(\s*required\b[^()]*\))?$/i;
+
+/**
  * The condition entries of a check run summary's `Failed conditions` section, or null when the summary
  * is missing, has no such section, or holds a line that is not a markdown condition entry.
  */
@@ -513,7 +665,7 @@ function failedConditionsOf(rawSummary: string | null): readonly string[] | null
     if (text === '') {
       continue;
     }
-    const entry = /^[-*•]?\s*\[([^\]]+)\]\([^)]*\)/.exec(text);
+    const entry = CONDITION_ENTRY.exec(text);
     if (entry === null) {
       return null;
     }
@@ -570,27 +722,34 @@ function annotationPlacementsOf(stdout: string): AnnotationPlacementRead {
   return { ok: true, annotations: placements };
 }
 
-const HUNK_PATTERN = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/;
+const HUNK_PATTERN = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 
-/** Parses a hunk header's new-side start and optional count, or null when either is not a safe integer. */
+/**
+ * The new-side start line of a unified diff hunk header, or null when a number of the header is not a
+ * safe integer, or when the new side does not start at a line of at least 1.
+ */
 function hunkStartOf(match: RegExpExecArray): number | null {
-  const start = Number(match[1]);
-  if (!Number.isSafeInteger(start) || start < 1) {
+  const oldStart = Number(match[1]);
+  const oldCount = match[2] === undefined ? 0 : Number(match[2]);
+  const newStart = Number(match[3]);
+  const newCount = match[4] === undefined ? 1 : Number(match[4]);
+  if (!Number.isSafeInteger(oldStart) || oldStart < 0 || !Number.isSafeInteger(oldCount) || oldCount < 0) {
     return null;
   }
-  if (match[2] !== undefined) {
-    const count = Number(match[2]);
-    if (!Number.isSafeInteger(count) || count < 0) {
-      return null;
-    }
+  if (!Number.isSafeInteger(newStart) || newStart < 1 || !Number.isSafeInteger(newCount) || newCount < 0) {
+    return null;
   }
-  return start;
+  return newStart;
 }
 
-/** The new-side lines a unified diff hunk walk records as added, or null when a hunk header is unparseable. */
+/**
+ * The new-side lines a unified diff hunk walk records as added, or null when a hunk header is
+ * unparseable or the patch names no hunk at all.
+ */
 function addedLinesOfPatch(patch: string): ReadonlySet<number> | null {
   const added = new Set<number>();
   let line = 0;
+  let hunks = 0;
   for (const text of patch.split('\n')) {
     if (text.startsWith('@@')) {
       const hunk = HUNK_PATTERN.exec(text);
@@ -599,6 +758,7 @@ function addedLinesOfPatch(patch: string): ReadonlySet<number> | null {
         return null;
       }
       line = start;
+      hunks += 1;
     } else if (line === 0) {
       continue; // file header lines before the first hunk
     } else if (text.startsWith('+')) {
@@ -616,7 +776,7 @@ function addedLinesOfPatch(patch: string): ReadonlySet<number> | null {
       line += 1;
     }
   }
-  return added;
+  return hunks > 0 ? added : null;
 }
 
 type ChangedLinesRead = { readonly ok: false } | { readonly ok: true; readonly byFile: ReadonlyMap<string, ReadonlySet<number>> };
