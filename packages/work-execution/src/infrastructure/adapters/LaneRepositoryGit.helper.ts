@@ -8,6 +8,7 @@ import type {
   CommandRunResult,
 } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type {
+  LaneRepositoryClone,
   LaneRepositoryFailure,
   LaneRepositoryRefusal,
   LaneRepositoryTarget,
@@ -22,7 +23,7 @@ export const LANE_LEFTOVER_MINUTES = 120;
 /** What ssh exits with when the connection fails; the command may or may not have run. */
 const SSH_FAILURE_EXIT = 255;
 /** The refs in the clone that keep the base commits of its lane repositories. */
-const LANE_BASE_REFS = 'refs/fleet/lane-base';
+export const LANE_BASE_REFS = 'refs/fleet/lane-base';
 
 /** Ends an operation with its answer. Caught by the adapter, never seen outside it. */
 export class LaneRepositoryStop extends Error {
@@ -77,7 +78,7 @@ export function pathIsFree(executor: CommandExecutorPort, path: string): Promise
 
 export async function requireTrustedClone(
   executor: CommandExecutorPort,
-  target: LaneRepositoryTarget,
+  target: LaneRepositoryClone,
   extraKeyPatterns: readonly RegExp[] = [],
 ): Promise<void> {
   const config = await checkCloneConfigTrusted(

@@ -200,6 +200,21 @@ describe('inspecting a lane repository for its removal', () => {
     expect(await inspect(env)).toEqual({ outcome: 'refused', reason: 'lane-config-untrusted' });
   });
 
+  it('judges whether the head is on the default branch by the branch the clone has now', async () => {
+    const env = await withLane();
+    const head = commitFile(env.lane, 'work', 'work');
+    const onDefault = async () => {
+      const read = await inspect(env);
+      return read.outcome === 'inspected' ? read.facts.headOnDefault : read;
+    };
+    // The clone does not have the commit yet, so it cannot tell.
+    expect(await onDefault()).toBeNull();
+    await secure(env);
+    expect(await onDefault()).toBe(false);
+    git(env.clone, 'update-ref', 'refs/remotes/origin/main', head);
+    expect(await onDefault()).toBe(true);
+  });
+
   it('answers a detached head as no branch', async () => {
     const env = await securedLane();
     git(env.lane, 'checkout', '-q', '--detach');

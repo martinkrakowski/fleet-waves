@@ -26,6 +26,27 @@ export interface LaneRepositoryTarget {
   readonly recordedHost: AttemptRunnerRecord;
 }
 
+/** A project's shared clone on one host, for a question about all of its lanes. */
+export type LaneRepositoryClone = Pick<LaneRepositoryTarget, 'clonePath' | 'repositoryAddress' | 'recordedHost'>;
+
+export interface ListLaneBasesRequest extends LaneRepositoryClone {
+  /** The lane folders to look for. A clone keeps no path, only a name made from it. */
+  readonly worktreePaths: readonly string[];
+}
+
+export interface RemoveStaleReceivesRequest extends LaneRepositoryClone {
+  /** Count only. */
+  readonly dryRun: boolean;
+}
+
+/** The base commit a clone keeps for one lane folder, from the moment it is made until `releaseLaneBase`. */
+export interface KeptLaneBase {
+  readonly branchName: string;
+  readonly baseCommit: string;
+  /** Which of the requested folders it is kept for; `null` when for none of them. */
+  readonly worktreePath: string | null;
+}
+
 export interface CreateLaneRepositoryRequest extends LaneRepositoryTarget {
   /**
    * Full id of the commit the lane's branch starts at, for work that goes on or for a folder that was lost. The clone
@@ -189,4 +210,17 @@ export interface LaneRepositoryPort {
   releaseLaneBase(
     request: LaneRepositoryTarget,
   ): Promise<{ readonly outcome: 'released' | 'already-released' } | LaneRepositoryFailure>;
+
+  /** Every base commit the clone keeps for a lane folder. Changes nothing and looks at no lane folder. */
+  listLaneBases(
+    request: ListLaneBasesRequest,
+  ): Promise<{ readonly outcome: 'listed'; readonly bases: readonly KeptLaneBase[] } | LaneRepositoryFailure>;
+
+  /**
+   * Remove the folders that a receive made in the clone's git folder and never came back to delete. The clock of one
+   * starts at the last entry the receive made in it; it runs for longer than all steps of a receive may take together.
+   */
+  removeStaleReceives(
+    request: RemoveStaleReceivesRequest,
+  ): Promise<{ readonly outcome: 'removed'; readonly count: number } | LaneRepositoryFailure>;
 }
