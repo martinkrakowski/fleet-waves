@@ -483,6 +483,43 @@ describe('AdvisoryStoreAdapter', () => {
         reasonCode: 'missing-directory',
       });
       expect(existsSync(join(sentinelDir, 'advisories.json'))).toBe(false);
+      // The lock helper creates the directory it locks in, so the refusal must leave the
+      // directory gone: neither the store file nor a lock file, nor the directory itself.
+      expect(existsSync(sentinelDir)).toBe(false);
+      expect(existsSync(join(sentinelDir, 'doctor.lock'))).toBe(false);
+      expect(readdirSync(stateDir)).toEqual([]);
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('removes the sentinel directory the lock helper recreated when it disappeared between the last check and the lock', async () => {
+    for (const lockHeld of [false, true]) {
+      const stateDir = dir();
+      const sentinelDir = join(stateDir, 'sentinel');
+      mkdirSync(sentinelDir, { recursive: true });
+      const adapter = new AdvisoryStoreAdapter({ stateDir, requireDirectory: true, lockHeld });
+      const internals = adapter as unknown as {
+        sentinelIdentity: () => Promise<{ dev: number; ino: number; birthtimeMs: number } | null>;
+      };
+      const original = internals.sentinelIdentity.bind(adapter);
+      let calls = 0;
+      vi.spyOn(internals, 'sentinelIdentity').mockImplementation(async () => {
+        calls += 1;
+        const identity = await original();
+        // The directory disappears after the last check that saw it and before the lock
+        // helper creates the directory it locks in.
+        if (calls === 2) {
+          rmSync(sentinelDir, { recursive: true, force: true });
+        }
+        return identity;
+      });
+      expect(await adapter.save([condition()], 'absent')).toEqual({
+        outcome: 'refused',
+        reasonCode: 'missing-directory',
+      });
+      expect(existsSync(sentinelDir)).toBe(false);
+      expect(existsSync(join(sentinelDir, 'doctor.lock'))).toBe(false);
+      expect(readdirSync(stateDir)).toEqual([]);
       vi.restoreAllMocks();
     }
   });

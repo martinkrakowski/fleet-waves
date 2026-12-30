@@ -8,9 +8,14 @@
  * compare-and-swap behaviour. `lockHeld` is for a caller that already owns the doctor's lock;
  * it never acquires the lock a second time. Reads never create a directory or a lock file, and
  * no refusal carries file bytes, a path or an input value.
+ *
+ * With `requireDirectory` a save refuses a missing state or sentinel directory and leaves the
+ * disk as it found it: the lock helper creates the directory it locks in, so the directory is
+ * checked before the lock is taken and an empty directory the helper created for a refused save
+ * is removed again.
  */
 
-import { chmod, lstat, mkdir } from 'node:fs/promises';
+import { chmod, lstat, mkdir, rmdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { types } from 'node:util';
 
@@ -75,6 +80,11 @@ export interface AdvisoryStoreAdapterOptions {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Two identities name the same directory only when the filesystem says so. */
+function sameIdentity(left: DirectoryIdentity, right: DirectoryIdentity): boolean {
+  return left.dev === right.dev && left.ino === right.ino && left.birthtimeMs === right.birthtimeMs;
 }
 
 function boundedPositive(value: number | undefined, fallback: number, maximum = Number.MAX_SAFE_INTEGER): number {
@@ -265,15 +275,27 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
     if (this.requireDirectory) {
       lockIdentity = await this.sentinelIdentity();
       if (lockIdentity === null) {
-        const changed = await this.directoryRefusal();
-        return { outcome: 'refused', reasonCode: changed === 'unsafe-directory' ? 'unsafe-target' : 'missing-directory' };
+        return { outcome: 'refused', reasonCode: await this.changedDirectoryReason() };
       }
     }
     try {
+      // The lock helper creates the directory it locks in, so the sentinel directory is
+      // checked once more here, as late as possible: a save that refuses a missing
+      // directory must not leave behind the directory the helper would create for it.
+      if (lockIdentity !== null && !(await this.unchangedDirectory(lockIdentity))) {
+        return { outcome: 'refused', reasonCode: await this.changedDirectoryReason() };
+      }
       if (this.lockHeld) {
         return await write();
       }
-      return await withFileLock(this.lockPath(), write, { timeoutMs: this.lockTimeoutMs });
+      const result = await withFileLock(this.lockPath(), write, { timeoutMs: this.lockTimeoutMs });
+      if (this.requireDirectory && result.outcome === 'refused' && result.reasonCode === 'missing-directory') {
+        // The helper created the directory it locks in after the check above found it
+        // gone. The refusal removes the empty directory the helper left behind, so a
+        // refused save still creates nothing.
+        await this.removeRecreatedSentinelDirectory(lockIdentity);
+      }
+      return result;
     } catch (error: unknown) {
       if (error instanceof FileLockTimeoutError) {
         return { outcome: 'refused', reasonCode: 'lock-timeout' };
@@ -437,6 +459,12 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
     return null;
   }
 
+  /** The reason a save is refused when the sentinel directory is not the one that was checked. */
+  private async changedDirectoryReason(): Promise<'unsafe-target' | 'missing-directory'> {
+    const changed = await this.directoryRefusal();
+    return changed === 'unsafe-directory' ? 'unsafe-target' : 'missing-directory';
+  }
+
   /** Identity of the current real `sentinel` directory, or null when it is absent or unsafe. */
   private async sentinelIdentity(): Promise<DirectoryIdentity | null> {
     try {
@@ -450,12 +478,24 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
 
   private async unchangedDirectory(expected: DirectoryIdentity): Promise<boolean> {
     const current = await this.sentinelIdentity();
-    return (
-      current !== null &&
-      current.dev === expected.dev &&
-      current.ino === expected.ino &&
-      current.birthtimeMs === expected.birthtimeMs
-    );
+    return current !== null && sameIdentity(current, expected);
+  }
+
+  /**
+   * Remove an empty `sentinel` directory that the lock helper created after the directory was
+   * found missing: the helper creates the directory it locks in, and a refusal must leave the
+   * store as empty as it found it. The removal never recurses, so a directory that holds
+   * anything, and the directory that was checked, are left to their owner.
+   */
+  private async removeRecreatedSentinelDirectory(expected: DirectoryIdentity | null): Promise<void> {
+    if (expected === null) return;
+    const current = await this.sentinelIdentity();
+    if (current === null || sameIdentity(current, expected)) return;
+    try {
+      await rmdir(join(this.stateDir as string, 'sentinel'));
+    } catch {
+      // The directory holds something now, or it is gone: it stays as it is.
+    }
   }
 
   /** The `sentinel` directory below the state directory: absent, a real directory, or unsafe (a link or not a directory). */
