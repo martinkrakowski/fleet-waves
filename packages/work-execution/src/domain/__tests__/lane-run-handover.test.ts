@@ -1852,6 +1852,70 @@ describe('renderHandoverBrief minor section', () => {
     expect(withMinor.numberedFixes).toEqual(without.numberedFixes);
   });
 
+  it('keeps the longest prefix of minor lines that fits under the 60 KiB brief cap', () => {
+    const blocker = finding({ severity: 'blocker', filePath: 'src/g.ts', line: 1, summary: 'blocker' });
+    const minors = ['m1', 'm2', 'm3', 'm4'].map((name) =>
+      finding({ severity: 'minor', filePath: `src/${name}.ts`, line: 1, summary: `minor ${name}` }));
+    const render = (brief: string, withMinors: readonly number[]) =>
+      renderHandoverBrief(input({
+        findings: [blocker, ...withMinors.map((index) => minors[index])],
+        originalBrief: brief,
+      }));
+
+    // The 2048-byte section cap is not the active limit: all four minors fit in the section.
+    const withAll = render('a', [0, 1, 2, 3]);
+    if (!withAll.ok) {
+      throw new Error('expected an ok render');
+    }
+    expect(utf8ByteLength(sectionTextOf(withAll.text))).toBeLessThanOrEqual(2048);
+
+    // Measure exactly how many bytes each extra minor line adds over the blocker-only render.
+    const base = render('a', []);
+    const with2 = render('a', [0, 1]);
+    const with3 = render('a', [0, 1, 2]);
+    if (!base.ok || !with2.ok || !with3.ok) {
+      throw new Error('expected an ok render');
+    }
+    const baseBytes = utf8ByteLength(base.text);
+    const add2 = utf8ByteLength(with2.text) - baseBytes;
+    const add3 = utf8ByteLength(with3.text) - baseBytes;
+    expect(add3).toBeGreaterThan(add2);
+
+    // Pad the original brief so the render without minors has exact room for 2 minors.
+    const padLen = 1 + (MAX_HANDOVER_BRIEF_BYTES - baseBytes - add2);
+    const paddedBrief = 'a '.repeat(Math.floor(padLen / 2)) + (padLen % 2 === 1 ? 'a' : '');
+    const without = render(paddedBrief, []);
+    if (!without.ok) {
+      throw new Error('expected an ok render');
+    }
+    expect(utf8ByteLength(without.text)).toBe(MAX_HANDOVER_BRIEF_BYTES - add2);
+    expect(originalBriefOf(without.text)).toBe(paddedBrief);
+
+    const padded = render(paddedBrief, [0, 1, 2, 3]);
+    if (!padded.ok) {
+      throw new Error('expected an ok render');
+    }
+    expect(utf8ByteLength(padded.text)).toBe(MAX_HANDOVER_BRIEF_BYTES);
+    expect(fenceUnderHeading(padded.text)).toEqual([
+      '- [minor] src/m1.ts:1 — minor m1',
+      '- [minor] src/m2.ts:1 — minor m2',
+    ]);
+    expect(padded.text).not.toContain('src/m3.ts');
+    expect(padded.text).not.toContain('src/m4.ts');
+    expect(originalBriefOf(padded.text)).toBe(paddedBrief);
+    expect(padded.numberedFixes).toEqual(without.numberedFixes);
+
+    // One byte less of room keeps only the first minor line.
+    const tighterBrief = 'a '.repeat(Math.floor((padLen + 1) / 2)) + ((padLen + 1) % 2 === 1 ? 'a' : '');
+    const tighter = render(tighterBrief, [0, 1, 2, 3]);
+    if (!tighter.ok) {
+      throw new Error('expected an ok render');
+    }
+    expect(utf8ByteLength(tighter.text)).toBeLessThanOrEqual(MAX_HANDOVER_BRIEF_BYTES);
+    expect(fenceUnderHeading(tighter.text)).toEqual(['- [minor] src/m1.ts:1 — minor m1']);
+    expect(tighter.text).not.toContain('src/m2.ts');
+  });
+
   it('writes no minor when the numbered list is already cut', () => {
     const findings = [
       ...Array.from({ length: 25 }, (_, index) =>
