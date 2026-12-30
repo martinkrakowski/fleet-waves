@@ -514,8 +514,34 @@ describe('a lane git folder', () => {
     const other = looseObject(env.lane, hashObject(env.lane, 'blob', 'evil'));
     rmSync(file);
     cpSync(other, file);
-    expect((await receive(env, head)).outcome).toBe('unknown');
+    expect(await receive(env, head)).toEqual({ outcome: 'refused', reason: 'incomplete' });
     expect(received(env)).toBeNull();
+  });
+});
+
+/** Puts the content of one object into the file of another name, as a lane could. */
+function forge(env: Env, name: string, content: string): void {
+  const from = looseObject(env.lane, hashObject(env.lane, 'commit', content));
+  mkdirSync(path.dirname(looseObject(env.lane, name)), { recursive: true });
+  cpSync(from, looseObject(env.lane, name));
+}
+describe('an object file named after a commit of the clone', () => {
+  it.each(['base', 'last result'] as const)('does not make a commit look as if it were on the %s', async (missing) => {
+    const env = await withLane();
+    let last = env.base;
+    if (missing === 'last result') {
+      last = commitFile(env.lane, 'work', 'work');
+      expect(await receive(env, last)).toEqual({ outcome: 'received' });
+    }
+    const parent = missing === 'base' ? [] : ['-p', env.base];
+    const tree = git(env.clone, 'rev-parse', `${env.base}^{tree}`);
+    const beside = git(env.clone, 'commit-tree', tree, ...parent, '-m', 'beside');
+    forge(env, beside, `tree ${tree}\nparent ${last}\nauthor a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000\n\nforged\n`);
+    const head = hashObject(
+      env.lane, 'commit', `tree ${tree}\nparent ${beside}\nauthor a <a@b> 2 +0000\ncommitter a <a@b> 2 +0000\n\nm\n`,
+    );
+    expect(await receive(env, head)).toEqual({ outcome: 'refused', reason: missing === 'base' ? 'not-on-base' : 'not-a-fast-forward' });
+    expect(received(env)).toBe(missing === 'base' ? null : last);
   });
 });
 

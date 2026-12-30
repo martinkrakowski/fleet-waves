@@ -5,7 +5,12 @@
  * shallow list and links of the repository it serves, and the local transport removes the caller's `GIT_*` settings
  * from its environment (`git rev-parse --local-env-vars` lists them), so pins on the caller's side do not reach it.
  * Instead only the lane's object files are copied, by a stream with a size limit, into a repository made here. That
- * one has our configuration, no hooks and no refs, and borrows from the clone alone.
+ * one has our configuration, no hooks and no refs.
+ *
+ * Git finds an object by the name of its file or by a pack's index, and does not compute that name again when it walks
+ * a history. So the copy is never asked about the history: all its objects are packed and indexed into a second
+ * repository made here, and `git index-pack` names each one by its content. Only that second repository borrows from the
+ * clone, so there one name means one content.
  *
  * From there the commit is PUSHED into the clone. `git fetch` with `fsckObjects` leaves refused objects in the store,
  * and a second fetch then accepts them (git-config, `transfer.fsckObjects`). `git receive-pack` keeps what it
@@ -76,6 +81,20 @@ const COPY_SCRIPT = [
   'mkdir -p info pack',
 ].join('\n');
 
+/**
+ * Stores every object of the repository "$1" in the empty repository "$2" under the name its content has. The rest of
+ * the arguments is the git command to use. Nothing here depends on an object being good: it is only read and named.
+ */
+const RENAME_SCRIPT = [
+  'umask 077',
+  'copy=$1; store=$2; shift 2',
+  'cd -- "$copy" || exit 1',
+  `"$@" cat-file --batch-all-objects --unordered --buffer --batch-check='%(objectname)' > ids || exit 1`,
+  '[ -s ids ] || exit 0',
+  '"$@" pack-objects --stdout --quiet --window=0 < ids > all.pack || exit 1',
+  'cd -- "$store" && "$@" index-pack --stdin < "$copy/all.pack" > index-name || exit 1',
+].join('\n');
+
 /** `timeout` runs on the lane host: ending the connection alone would leave the command running there. */
 function limited(limits: LaneReceiveLimits, argv: readonly string[]): string[] {
   return ['timeout', '-k', '5', String(limits.stepSeconds), ...argv];
@@ -108,6 +127,15 @@ async function copyObjects(executor: CommandExecutorPort, limits: LaneReceiveLim
   }
   if (run.exitCode !== 0) {
     throw notKnown('copy-failed');
+  }
+}
+
+async function nameByContent(executor: CommandExecutorPort, limits: LaneReceiveLimits, copy: string, store: string): Promise<void> {
+  const run = await runLimited(
+    executor, limits, ['sh', '-c', RENAME_SCRIPT, 'fleet-rename', copy, store, ...pinnedLocalGitArgv('.', [])], 'objects-read',
+  );
+  if (run.exitCode !== 0) {
+    throw notKnown('objects-read-failed');
   }
 }
 
@@ -194,17 +222,21 @@ export async function receiveLaneCommit(
   const folder = `${clone.gitDir}/fleet-incoming`;
   const prefix = `${laneKey(lane.path)}-`;
   const id = randomUUID();
-  const store = `${folder}/${prefix}${id}`;
+  const copy = `${folder}/${prefix}${id}`;
+  const store = `${copy}/named`;
   try {
     await succeed(executor, ['sh', '-c', STORE_SCRIPT, 'fleet-store', folder, prefix, id, String(LANE_LEFTOVER_MINUTES)], 'store');
-    await succeed(
-      executor,
-      pinnedLocalGitArgv(folder, [
-        'init', '--quiet', '--bare', '--template=', `--object-format=${commit.length === 64 ? 'sha256' : 'sha1'}`, '--', store,
-      ]),
-      'store',
-    );
-    await copyObjects(executor, limits, lane.path, store);
+    for (const repository of [copy, store]) {
+      await succeed(
+        executor,
+        pinnedLocalGitArgv(folder, [
+          'init', '--quiet', '--bare', '--template=', `--object-format=${commit.length === 64 ? 'sha256' : 'sha1'}`, '--', repository,
+        ]),
+        'store',
+      );
+    }
+    await copyObjects(executor, limits, lane.path, copy);
+    await nameByContent(executor, limits, copy, store);
     // Asked before anything is borrowed, so a commit that only the clone has is not taken for the lane's.
     const type = await objectType(executor, store, commit, 'commit');
     if (type !== 'commit') {
@@ -214,7 +246,7 @@ export async function receiveLaneCommit(
     await checkHistory(executor, limits, store, request, tip);
     await pushToClone(executor, limits, store, clone.gitDir, request, tip);
   } finally {
-    await executor.run(['rm', '-rf', '--', store], { timeoutMs: LANE_GIT_TIMEOUT_MS }).catch(() => undefined);
+    await executor.run(['rm', '-rf', '--', copy], { timeoutMs: LANE_GIT_TIMEOUT_MS }).catch(() => undefined);
   }
   if ((await readLaneRefs(executor, request, lane.path)).tip !== commit) {
     throw notKnown('branch-not-confirmed');
