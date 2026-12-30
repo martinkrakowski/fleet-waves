@@ -30,10 +30,12 @@ import {
   laneRunRecordedSeatAdvance,
   laneRunRefusedStep,
   laneRunSeatEscalated,
+  laneRunReceiveFact,
   laneRunStoppedHead,
   laneRunStopsIssued,
   laneRunTimedOut,
 } from '../../../domain/lane-run-step-facts.js';
+import type { LaneRunReceiveFact } from '../../../domain/lane-run-step-facts.js';
 import { buildLaneRunStepKey, head12Of } from '../../../domain/lane-run-keys.js';
 import { readBoundedDenseArray, readDataProperty } from '../../../domain/plain-record-reads.js';
 import { attemptStartHead, isStoppedWithReceipt } from '../../../domain/stopped-attempt.js';
@@ -338,6 +340,18 @@ export async function attemptFactOf(
   };
 }
 
+/** What the journal says about receiving the attempt's collected head, or null when its clone needs nothing from it. */
+function receiveFactOf(
+  record: LaneRunRecord, entries: readonly LaneRunJournalEntryRecord[], latest: AttemptRecord,
+): LaneRunReceiveFact | null {
+  const head = latest.artifacts?.headCommit ?? null;
+  const head12 = head12Of(head);
+  if (latest.state !== 'collected' || latest.laneFolder?.form !== 'own' || head12 === null || latest.laneFolder.receivedHead === head) {
+    return null;
+  }
+  return laneRunReceiveFact(entries, record.runId, record.attemptIds.indexOf(latest.id) + 1, head12);
+}
+
 /** The longest lane diff the re-gate decision reads; a longer list counts as unreadable. */
 const MAX_LANE_DIFF_PATHS = 10_000;
 
@@ -502,11 +516,17 @@ export async function gatherFacts(ctx: AdvanceStepContext,
           deadlineIso,
         );
   const collection = readAttempt?.collection ?? null;
-  const baseAttempt: LaneRunAttemptFact | null =
+  const receive = state === 'collecting' && latest !== null ? receiveFactOf(record, entries, latest) : null;
+  let baseAttempt = readAttempt;
+  if (readAttempt !== null && receive !== null) {
+    // Whether the round changed anything is read once the head is received.
+    baseAttempt = { ...readAttempt, receive };
+  } else if (
     state === 'collecting' && readAttempt !== null && collection !== null && latest !== null &&
     (await fixCommitChangedNothing(ctx, latest, prior))
-      ? { ...readAttempt, collection: { ...collection, headUnchanged: true } }
-      : readAttempt;
+  ) {
+    baseAttempt = { ...readAttempt, collection: { ...collection, headUnchanged: true } };
+  }
 
   // CB42: a running fix attempt past the no-progress cap with no new commit.
   const noProgress =

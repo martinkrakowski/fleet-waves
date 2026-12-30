@@ -48,6 +48,7 @@ import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.o
 import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
+import type { LaneRepositoryPort } from '../ports/out/LaneRepositoryPort.out-port.js';
 import type { WorkspacePort } from '../ports/out/WorkspacePort.out-port.js';
 import { SeatBarUnreadableError } from './free-seat-eligibility.js';
 import type { FreeSeatBarResolver, SeatBarRole } from './free-seat-eligibility.js';
@@ -118,6 +119,7 @@ import {
 } from './advance-lane-run/prepare-dispatch.js';
 import { abandonAmbiguousIntentForStop, performAbandonGate, performCancel, performStop } from './advance-lane-run/stop-cancel.js';
 import { finishCollectSizeDecision, performCollect, performGate } from './advance-lane-run/collect-gate.js';
+import { performReceive } from './advance-lane-run/receive.js';
 import { performReconcile } from './advance-lane-run/reconcile.js';
 import { performReview, reconcileReview, startCodeReviewBesideBriefCheck } from './advance-lane-run/review-fix.js';
 import { performAccept, performOpenPr, performPush } from './advance-lane-run/merge.js';
@@ -382,6 +384,11 @@ export interface AdvanceLaneRunDependencies {
    * absent → a round of a run that has published is not collected.
    */
   readonly publishedHead?: Pick<WorkspacePort, 'keepPublishedHead'>;
+  /**
+   * Receives the collected head of a lane repository of its own into the project's clone (with `worktreeInspect`,
+   * `workOrderRepo` and `profileRead`); absent → such a run goes no further than its collection.
+   */
+  readonly laneRepository?: Pick<LaneRepositoryPort, 'receiveLaneCommit'>;
   /**
    * GD2: the evidence archive a fix handover reads a failed gate's archived
    * output tail from (read-only); absent → the handover renders without the
@@ -709,6 +716,9 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
       }
       if (decision.step === 'collect') {
         return performCollect(this.ctx, record, gathered, decision, request);
+      }
+      if (decision.step === 'receive') {
+        return performReceive(this.ctx, record, gathered, decision, request);
       }
       if (decision.step === 'gate') {
         return performGate(this.ctx, record, gathered, decision, request);

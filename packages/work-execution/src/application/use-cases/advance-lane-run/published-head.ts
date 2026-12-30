@@ -1,8 +1,8 @@
 /** The published head of a run at collection: a round adds to it, and an amended commit is rebuilt on top of it. */
 import type { AdvanceLaneRunRequest } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
-import type { AttemptRecord } from '../../../domain/execution-records.js';
+import { laneFolderFormOf, type AttemptRecord } from '../../../domain/execution-records.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
-import { laneRunPublishedHead, PUBLISHED_HEAD_REPLACED_DETAIL } from '../../../domain/lane-run-step-facts.js';
+import { laneRunPublishedHead, OWN_LANE_NOT_REBUILT, PUBLISHED_HEAD_REPLACED_DETAIL } from '../../../domain/lane-run-step-facts.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 
 /** The detail of a collection whose head could not be compared with the published one. */
@@ -16,7 +16,7 @@ export type PublishedHeadCheck =
   /** The amended commit was rebuilt as a new commit on the published head. */
   | { readonly kind: 'rebuilt' }
   /** The round's head does not contain the published head and was left as it is. */
-  | { readonly kind: 'refused'; readonly detail: typeof PUBLISHED_HEAD_REPLACED_DETAIL }
+  | { readonly kind: 'refused'; readonly detail: typeof PUBLISHED_HEAD_REPLACED_DETAIL | typeof OWN_LANE_NOT_REBUILT }
   /** The comparison or the rebuild has no answer. */
   | { readonly kind: 'unknown'; readonly detail: typeof PUBLISHED_HEAD_UNREADABLE_DETAIL };
 
@@ -92,6 +92,10 @@ export async function keepPublishedHead(
     }
     if (compared.outcome === 'error') {
       return UNREADABLE;
+    }
+    if (compared.outcome === 'amended' && laneFolderFormOf(latest) === 'own') {
+      // A rebuilt commit would have to replace the received one in the clone, which no step does yet.
+      return { kind: 'refused', detail: OWN_LANE_NOT_REBUILT };
     }
     const branch = compared.outcome === 'amended' && published.settled
       ? await publishedBranchOf(ctx, record, publishedHead)

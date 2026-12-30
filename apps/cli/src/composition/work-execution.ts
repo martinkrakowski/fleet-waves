@@ -17,6 +17,7 @@ import { autoMergeSettingsFromLoad } from '../auto-merge-settings.js';
 import { buildWorktreeRecreate } from './worktree-recreate.js';
 
 import {
+  LaneRepositoryAdapter,
   WorktreeRecreateAdapter,
   AcceptanceAssessmentAdapter,
   AcceptanceEvidenceAdapter,
@@ -1146,6 +1147,9 @@ export function composeExecution(input: ComposeExecutionInput) {
     ...(readLateStart === undefined ? {} : { readLateStart }),
     workspace,
     savedEdits: new WorktreeRecreateAdapter({
+      executorForRecordedHost: (recorded) => executorForHost.executorForRecordedHost(recorded),
+    }),
+    laneRepository: new LaneRepositoryAdapter({
       executorForRecordedHost: (recorded) => executorForHost.executorForRecordedHost(recorded),
     }),
     runner,
