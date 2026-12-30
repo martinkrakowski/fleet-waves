@@ -133,6 +133,23 @@ export const TESTS_ON_BASE_RULE = [
 /** The kinds that judge the change without its brief. */
 const KINDS_WITH_RESERVED_SCOPE: readonly unknown[] = ['code-review', 'pre-merge'] satisfies readonly ReviewKind[];
 
+/**
+ * The scope without its optional extracts: the reserved parts, the owned
+ * paths, the input boundary line, the bounded bytes line, the goal, the
+ * accepted gaps and the tests-on-base report all go, and the tier 2
+ * questions stay. A scope that asks no tier 2 question holds nothing but
+ * extracts, so it goes entirely and the answer is `undefined`.
+ *
+ * Pure: a transport that has to fit its prompt under a byte limit drops the
+ * extracts first and keeps the questions, and drops the questions only when
+ * the prompt is still over the limit with no extract left.
+ */
+export function reservedScopeWithoutExtracts(
+  scope: ReviewReservedScope | undefined,
+): ReviewReservedScope | undefined {
+  return scope?.tier === 2 ? { reservedParts: [], ownedPaths: [], tier: 2 } : undefined;
+}
+
 /** Whether a review of this kind is told the reserved scope. */
 export function carriesReservedScope(kind: unknown): boolean {
   return KINDS_WITH_RESERVED_SCOPE.includes(kind);
@@ -152,18 +169,22 @@ export function carriesReservedScope(kind: unknown): boolean {
  * section. The tests-on-base report, when the scope carries one, adds
  * `TESTS_ON_BASE_RULE` and the report fenced as data, bounded by its own limits
  * (at most 20 titles, each at most 200 characters, each on one line).
- * When the scope names tier 2, `TIER_TWO_QUESTIONS`
- * is pushed last, so a transport that drops the scope to fit its prompt limit
- * drops the questions with it; the tests-on-base report is dropped with the
- * scope too, on purpose.
+ * When the scope names tier 2, `TIER_TWO_QUESTIONS` is pushed last. A
+ * transport whose prompt is over its byte limit drops the optional extracts
+ * first — the reserved parts, the owned paths, the input boundary line, the
+ * bounded bytes line, the goal, the accepted gaps and the tests-on-base
+ * report — and keeps `TIER_TWO_QUESTIONS`; it drops the questions only when
+ * the prompt is still over the limit with no extract left. The tests-on-base
+ * report is dropped with the extracts, on purpose.
  *
  * Prompt size: these sections stand outside `REVIEW_PROMPT_FRAMING_RESERVE_BYTES`,
  * as the reserved-parts section always has; that constant covers a prompt
  * without a scope. They are bounded by the extract's own limits (the line at
  * most `MAX_RESERVED_LINE_LENGTH` characters, the bounded bytes line at most `MAX_REVIEW_BOUNDED_BYTES_LENGTH`, the goal at most `MAX_REVIEW_GOAL_LENGTH`) and by the length of the rules and of `TIER_TWO_QUESTIONS`
  * (at most 900 characters). A prompt within that length of the limit can lose
- * the fix diff or the scope with the questions, as any longer extract does
- * today; the limits do not change.
+ * the fix diff or the extracts, and the questions with them when even the bare
+ * prompt does not fit, as any longer extract does today; the limits do not
+ * change.
  */
 export function reservedScopeSections(
   request: { readonly kind?: ReviewKind; readonly reservedScope?: ReviewReservedScope },

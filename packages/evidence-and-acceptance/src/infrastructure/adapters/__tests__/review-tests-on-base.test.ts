@@ -13,7 +13,11 @@ import type { RunIndependentReviewRequest } from '../../../application/ports/out
 import { MUTATION_DIFF_MAX_LENGTH } from '../../../domain/mutation-proof.js';
 import { TESTS_ON_BASE_REASONS, TESTS_ON_BASE_RULE } from '../../../domain/review-reserved-scope.js';
 import type { IndependentReviewTransportResult } from '../IndependentReviewAdapter.adapter.js';
-import { createOcmReviewTransport, type OcmReviewTransportSpawn } from '../OcmReviewTransport.adapter.js';
+import {
+  createOcmReviewTransport,
+  ReviewTransportError,
+  type OcmReviewTransportSpawn,
+} from '../OcmReviewTransport.adapter.js';
 import {
   createReviewTransportRouter,
   TESTS_ON_BASE_TIMEOUT_MS,
@@ -101,6 +105,10 @@ interface FixtureOptions {
   readonly readDiff?: (fromSha: string, toSha: string) => Promise<string | null>;
   /** The head of the worktree; absent is the candidate head of `BASE_REQUEST`. */
   readonly head?: string;
+  /** Whether the workspace is based on the recorded base; absent models a location without the check. */
+  readonly verifyBase?: (baseCommit: string, headSha: string) => Promise<boolean | null>;
+  /** Re-prepares the workspace after a mismatch; absent models a location without it. */
+  readonly reprepare?: (headSha: string) => Promise<string | null>;
 }
 
 interface Fixture {
@@ -123,6 +131,8 @@ function makeFixture(options: FixtureOptions = {}): Fixture {
       return readDiff(fromSha, toSha);
     },
     ...(options.answer !== undefined ? { testsPassingOnBase: options.answer } : {}),
+    ...(options.verifyBase !== undefined ? { verifyBase: options.verifyBase } : {}),
+    ...(options.reprepare !== undefined ? { reprepare: options.reprepare } : {}),
   };
   return { location, diffCalls };
 }
@@ -385,6 +395,65 @@ describe('the tests-on-base report of the router', () => {
     // Also when the location has nothing of its own to say.
     const methodless = (await runReview(makeFixture(), request)).prompt;
     expect(methodless).toBe((await runReview(makeFixture(), { ...request, reservedScope: SCOPE })).prompt);
+  });
+
+  it('resolves the review base before reading the tests-on-base diff and uses the reprepared base', async () => {
+    // The workspace is not based on the recorded base; the re-prepared one is.
+    const fixture = makeFixture({
+      answer: judged(['pins the base behaviour']),
+      verifyBase: async (baseCommit) => baseCommit === 'reprepared-sha',
+      reprepare: async () => 'reprepared-sha',
+    });
+    const { prompt, result } = await runReview(fixture, {
+      ...BASE_REQUEST,
+      kind: 'code-review',
+      reservedScope: SCOPE,
+    });
+    // The report's own read and the transport's own read both use the re-prepared base.
+    expect(fixture.diffCalls).toEqual([
+      ['reprepared-sha', BASE_REQUEST.candidateHeadSha],
+      ['reprepared-sha', BASE_REQUEST.candidateHeadSha],
+    ]);
+    expect(prompt).toContain('Passes without the change:\n- pins the base behaviour\n');
+    expect(result.result).toBe('pass');
+  });
+
+  it('skips the tests-on-base report without reading a diff when the review base resolves to null', async () => {
+    const request: RunIndependentReviewRequest = {
+      ...BASE_REQUEST,
+      kind: 'code-review',
+      reservedScope: { ...SCOPE, testsOnBase: { passing: ['forged from the request'] } },
+    };
+    // The workspace base does not verify and cannot be re-prepared: the review base is null.
+    const refused = makeFixture({
+      answer: judged(['pins the base behaviour']),
+      verifyBase: async () => false,
+    });
+    const thrown = await runReview(refused, request).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(thrown).toBeInstanceOf(ReviewTransportError);
+    expect((thrown as ReviewTransportError).code).toBe('review-base-mismatch');
+    // No diff was read at all: the report never ran.
+    expect(refused.diffCalls).toEqual([]);
+
+    // A workspace whose second check passes lets the review run; the report is still left out.
+    let checks = 0;
+    const checked = makeFixture({
+      answer: judged(['pins the base behaviour']),
+      verifyBase: async () => {
+        checks += 1;
+        return checks > 1;
+      },
+    });
+    const { prompt, result } = await runReview(checked, request);
+    // One read: the transport's own. The report never adds one.
+    expect(checked.diffCalls).toEqual([['base-sha', request.candidateHeadSha]]);
+    expect(prompt).not.toContain(TESTS_ON_BASE_RULE);
+    expect(prompt).not.toContain('could not be judged:');
+    expect(prompt).not.toContain('forged from the request');
+    expect(result.result).toBe('pass');
   });
 
   it('asks nothing of a kind that is not told and of a review without a kind', async () => {

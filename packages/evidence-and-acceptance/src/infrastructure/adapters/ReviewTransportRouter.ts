@@ -35,6 +35,7 @@ import type { ReviewFallbackCode } from '../../domain/evidence-records.js';
 import { isSameModelFamily, underlyingModelFamily } from '../../domain/entities/ReviewReceipt.js';
 import { partitionDiff } from '../../domain/mutation-proof.js';
 import type { ReviewReservedScope } from '../../domain/review-reserved-scope.js';
+import { resolveReviewBase } from './ReviewBaseGuard.js';
 import { isProxy } from 'node:util/types';
 import type { OcmReviewTransportOptions, OcmReviewTransportSpawn } from './OcmReviewTransport.adapter.js';
 import { describeApiReviewConfigProblem, isApiReviewConfigProblemCode } from './ApiReviewSettings.js';
@@ -786,17 +787,18 @@ function oneReportLine(title: string): string {
 
 /**
  * The passing titles the change itself added, from the one read of the diff
- * against the recorded base: at most 20, each cut at 200 characters. A diff
+ * against the resolved base: at most 20, each cut at 200 characters. A diff
  * that cannot be read or split is null — not judged with `diff-unreadable`.
  */
 async function titlesAddedByChange(
   location: ReviewLocation,
+  base: string,
   request: RunIndependentReviewRequest,
   passing: readonly string[],
 ): Promise<readonly string[] | null> {
   let diff: unknown = null;
   try {
-    diff = await location.readDiff(location.baseCommit, request.candidateHeadSha);
+    diff = await location.readDiff(base, request.candidateHeadSha);
   } catch {
     diff = null;
   }
@@ -820,7 +822,9 @@ async function titlesAddedByChange(
 /**
  * What the location's own answer adds to the prompt of a change review:
  * undefined when it cannot answer, when nothing had to run, and for a brief
- * check, whose call only starts the run early.
+ * check, whose call only starts the run early. The report is read against the
+ * resolved review base, so a stale workspace base is never used for it and
+ * a base that cannot be resolved leaves the report out.
  */
 async function testsOnBaseFor(
   location: ReviewLocation,
@@ -843,7 +847,11 @@ async function testsOnBaseFor(
   if (answer.state === 'not-judged') {
     return { notJudged: answer.reason };
   }
-  const titles = await titlesAddedByChange(location, request, answer.passing);
+  const base = await resolveReviewBase(location, request.candidateHeadSha);
+  if (base === null) {
+    return undefined;
+  }
+  const titles = await titlesAddedByChange(location, base, request, answer.passing);
   return titles === null ? { notJudged: 'diff-unreadable' } : { passing: titles };
 }
 
