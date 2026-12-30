@@ -4,7 +4,7 @@
  * does (no absolute path, no `..`, bounded, secret-free), or null when no
  * file could be determined. Recognised shapes, in this order:
  *
- *  1. vitest: ` FAIL  <path> > suite > test`;
+ *  1. vitest: ` FAIL  <path> > suite > test`, or ` FAIL  |<project>| <path> > ...` in a workspace with projects;
  *  2. vitest stack frames: ` ❯ <path>:<line>:<col>`;
  *  3. tsc: `<path>(<line>,<col>): error TS...`;
  *  4. eslint (stylish): a bare `<path>` header line followed by `  <l>:<c>  error ...`.
@@ -30,7 +30,7 @@ const SCAN_LIMIT_CHARS = 1_000_000;
 const ANSI = /\u001b\[[0-9;]*[A-Za-z]/g;
 
 const EXT = '(?:[cm]?[jt]sx?|json|mjs|cjs)';
-const VITEST_FAIL = new RegExp(`^\\s*FAIL\\s+(\\S+\\.${EXT})(?:\\s|$)`);
+const VITEST_FAIL = new RegExp(`^\\s*FAIL\\s+(?:\\|[^|\\s]{1,100}\\|\\s+)?(\\S+\\.${EXT})(?:\\s|$)`);
 const VITEST_FRAME = new RegExp(`^\\s*[❯>]\\s+(\\S+\\.${EXT}):\\d+(?::\\d+)?`);
 const TSC_ERROR = new RegExp(`^(\\S+\\.${EXT})\\(\\d+,\\d+\\):\\s+error\\s+TS\\d+`);
 const ESLINT_HEADER = new RegExp(`^(\\S+\\.${EXT})\\s*$`);
