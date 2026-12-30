@@ -67,6 +67,8 @@ function prepareScript(l: Layout): CommandRunResult[] {
     completed(), // test ! -L parent (the mkdir runs for real)
     completed(),
     completed(`${REPOSITORY}\0`),
+    completed(`${REPOSITORY}\n`), // remote get-url --all
+    completed(`${REPOSITORY}\n`), // remote get-url --push --all
     completed(), // fetch
     completed(`${COMMIT}\n`),
     completed(), // test -e scratch: exists
