@@ -1014,6 +1014,25 @@ describe('GatePredicateAdapter gate slot (KF-30b)', () => {
     expect(prefixed).toContain('FLEET_V2_GATE_WAIT_MAX_SECONDS=30');
   });
 
+  it('caps the slot wait of the e2e command at a third of its own 15-minute budget', async () => {
+    const { adapter, executor } = makeAdapter(
+      (argv) => (argv[0] === 'sh' ? { exitCode: 0 } : happyGit(argv)),
+      {},
+      { outcome: 'clean' },
+      HOST_SPEC,
+    );
+    const commands = [{ argv: ['yarn', 'test:bin'] }, { argv: ['yarn', 'test:e2e'] }];
+    await adapter.evaluateGatePredicates({ ...REQUEST, spec: { ...REQUEST.spec, commands } });
+    const waitOf = (script: string) =>
+      executor.argvRecords
+        .find((argv) => argv.includes(GATE_SLOT_PATH) && argv.includes(script))
+        ?.find((entry) => entry.startsWith('FLEET_V2_GATE_WAIT_MAX_SECONDS='));
+    expect([waitOf('test:bin'), waitOf('test:e2e')]).toEqual([
+      'FLEET_V2_GATE_WAIT_MAX_SECONDS=600',
+      'FLEET_V2_GATE_WAIT_MAX_SECONDS=300',
+    ]);
+  });
+
   it('maps exit 75 with the fixed stderr line to unknown, detail gate slot wait limit reached', async () => {
     const { adapter } = makeAdapter(
       (argv) =>
