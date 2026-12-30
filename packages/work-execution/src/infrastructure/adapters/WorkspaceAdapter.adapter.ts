@@ -1328,7 +1328,9 @@ async function openScratchObjects(
  * and `verifySavedPatchExact` compares it with a saved patch, so the two can
  * never differ in argv or configuration. The caller owns `tempPath`
  * (move or remove it); the scratch folder holding the temporary index and its
- * objects is always removed here, and the clone's store is never written.
+ * objects is removed here: the removal is attempted once, and a failed
+ * removal leaves that folder on disk without deleting `tempPath`. The clone's
+ * store is never written.
  */
 async function generateWorktreeDiff(
   executor: CommandExecutorPort,
@@ -1383,11 +1385,7 @@ async function generateWorktreeDiff(
     indexGit('diff', '--cached', '--binary', '--no-ext-diff', '--no-textconv', '--no-color', 'HEAD', `--output=${tempPath}`),
     { timeoutMs: GIT_TIMEOUT_MS },
   );
-  const scratchRemoval = await executor.run(['rm', '-rf', '--', scratch], { timeoutMs: GIT_TIMEOUT_MS });
-  if (scratchRemoval.exitCode !== 0 || scratchRemoval.error !== undefined) {
-    await executor.run(['rm', '-f', tempPath], { timeoutMs: GIT_TIMEOUT_MS });
-    return { outcome: 'git-refused' };
-  }
+  await executor.run(['rm', '-rf', '--', scratch], { timeoutMs: GIT_TIMEOUT_MS });
   if (diffRun.exitCode !== 0 || diffRun.error !== undefined) {
     await executor.run(['rm', '-f', tempPath], { timeoutMs: GIT_TIMEOUT_MS });
     return { outcome: 'git-refused' };
