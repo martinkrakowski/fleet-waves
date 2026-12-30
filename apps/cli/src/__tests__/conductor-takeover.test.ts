@@ -1076,8 +1076,8 @@ describe('conductor takeover --yes', () => {
   });
 
   it.each([
-    'invalid-request', 'protected-branch', 'clone-config-untrusted', 'outside-worktree-root', 'path-exists',
-    'commit-missing', 'not-a-commit', 'branch-exists', 'git-refused',
+    'invalid-request', 'protected-branch', 'clone-config-untrusted', 'outside-worktree-root',
+    'commit-missing', 'not-a-commit', 'git-refused',
   ])('prints a refusal of the workspace under its own name and writes no handover: %s', async (reason) => {
     await withFolder(async (stateDir, handover) => {
       const current = setup();
@@ -1090,8 +1090,8 @@ describe('conductor takeover --yes', () => {
   });
 
   it.each([
-    ['refused', 'head-mismatch', 'refused', 'head-mismatch'],
-    ['refused', 'branch-mismatch', 'refused', 'branch-mismatch'],
+    ['refused', 'head-mismatch', 'unknown', 'head-mismatch'],
+    ['refused', 'branch-mismatch', 'unknown', 'branch-mismatch'],
     ['refused', 'a-new-reason', 'unknown', 'create-refusal-unrecognised'],
     ['unknown', 'worktree-add-unanswered', 'unknown', 'worktree-add-unanswered'],
     ['thrown', '', 'unknown', 'create-failed'],
@@ -1104,14 +1104,49 @@ describe('conductor takeover --yes', () => {
       });
       const answer = await prepare(current, stateDir, handover);
       expect(answer.code).toBe(1);
-      expect(answer.document).toMatchObject({
+      expect(answer.document).toEqual({
         outcome,
         reason,
         host: 'lane-host',
         branchName: 'takeover/feature-x-00000001',
         worktreePath: '/worktrees/project/takeover-feature-x-00000001',
+        nextSteps: [
+          'Look at /worktrees/project/takeover-feature-x-00000001 on lane-host first: the worktree or its branch may have been made.',
+          "git -C '/clone/project' worktree list",
+          "git -C '/clone/project' branch --list 'takeover/feature-x-00000001'",
+        ],
       });
-      expect(answer.document.nextSteps[0]).toContain('Look at /worktrees/project/takeover-feature-x-00000001 on lane-host first');
+      expect(existsSync(handover)).toBe(false);
+    });
+  });
+
+  it.each(['path-exists', 'branch-exists'] as const)('includes the handover and the next steps when the path or the branch already exists: %s', async (reason) => {
+    await withFolder(async (stateDir, handover) => {
+      const current = setup();
+      current.createWorktreeOnNewBranch.mockResolvedValue({ outcome: 'refused', reason });
+      const answer = await prepare(current, stateDir, handover);
+      expect(answer.code).toBe(1);
+      expect(Object.keys(answer.document).sort()).toEqual([
+        'branchName', 'handover', 'host', 'nextSteps', 'outcome', 'reason', 'worktreePath',
+      ]);
+      expect(answer.document).toEqual({
+        outcome: 'refused',
+        reason,
+        host: 'lane-host',
+        branchName: 'takeover/feature-x-00000001',
+        worktreePath: '/worktrees/project/takeover-feature-x-00000001',
+        nextSteps: [
+          'Look at /worktrees/project/takeover-feature-x-00000001 on lane-host first: the worktree or its branch may have been made.',
+          "git -C '/clone/project' worktree list",
+          "git -C '/clone/project' branch --list 'takeover/feature-x-00000001'",
+        ],
+        handover: expect.any(String),
+      });
+      expect(answer.document.handover.startsWith('Work order: wo-takeover\n')).toBe(true);
+      expect(answer.document.handover).toContain('The second attempt still fails its boundary check.');
+      expect(answer.document.handover).toContain(LOCAL_NOTE);
+      expect(answer.document.nextSteps.join('\n')).not.toContain('yarn install');
+      expect(answer.document.nextSteps.join('\n')).not.toContain('The new worktree is on');
       expect(existsSync(handover)).toBe(false);
     });
   });
