@@ -43,9 +43,14 @@ export const LANE_RUN_MAX_SEAT_INDEX = 999;
 export const LANE_RUN_MAX_RETRY = 9;
 /** CB43: a review step's retry segment runs to 99, so a long reviewer outage spends no more keys than the run has. */
 export const LANE_RUN_MAX_REVIEW_RETRY = 99;
-const REVIEW_KEY_STEPS: readonly string[] = ['brief-check', 'code-review', 'pre-merge'];
+/** The same for a receive: every resume gives a head new tries, so a long outage of the lane host does not use them up. */
+export const LANE_RUN_MAX_RECEIVE_RETRY = 99;
+const LONG_RETRY_STEPS: ReadonlyMap<string, number> = new Map([
+  ['brief-check', LANE_RUN_MAX_REVIEW_RETRY], ['code-review', LANE_RUN_MAX_REVIEW_RETRY], ['pre-merge', LANE_RUN_MAX_REVIEW_RETRY],
+  ['receive', LANE_RUN_MAX_RECEIVE_RETRY],
+]);
 function maxRetryOf(step: string): number {
-  return REVIEW_KEY_STEPS.includes(step) ? LANE_RUN_MAX_REVIEW_RETRY : LANE_RUN_MAX_RETRY;
+  return LONG_RETRY_STEPS.get(step) ?? LANE_RUN_MAX_RETRY;
 }
 export const LANE_RUN_MAX_PARK_ORDINAL = 9999;
 export const REQUEST_ID_PATTERN = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/; // the O1b-1 ULID
@@ -237,9 +242,7 @@ function stepKeyError(parts: LaneRunStepKeyParts): string | null {
     return 'LaneRun key head does not match its step';
   }
   if (retry !== null && (!Number.isInteger(retry) || retry < 1 || retry > maxRetryOf(step))) {
-    return REVIEW_KEY_STEPS.includes(step)
-      ? 'LaneRun key retry must be an integer from 1 to 99'
-      : 'LaneRun key retry must be an integer from 1 to 9';
+    return `LaneRun key retry must be an integer from 1 to ${maxRetryOf(step)}`;
   }
   // A `push` publishes an already collected head and is idempotent for it; an operator-abandoned push intent
   // whose PR still shows another head may take exactly one proof-gated retry key (`/retry1`). Every other one-way step stays retry-free.

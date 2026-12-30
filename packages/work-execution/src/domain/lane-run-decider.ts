@@ -13,6 +13,7 @@ import {
   buildLaneRunStepKey,
   laneRunMergeEnqueueKey,
   laneRunPremergeKey,
+  LANE_RUN_MAX_RECEIVE_RETRY,
   LANE_RUN_MAX_RETRY,
   parseLaneRunKey,
 } from './lane-run-keys.js';
@@ -1462,7 +1463,7 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
     if (receive.refusal !== null) {
       return park('receive-refused', receive.refusal);
     }
-    if (receive.unknowns >= RECEIVE_MAX_UNKNOWNS || receive.issued > LANE_RUN_MAX_RETRY) {
+    if (receive.unknowns >= RECEIVE_MAX_UNKNOWNS || receive.issued > LANE_RUN_MAX_RECEIVE_RETRY) {
       return park('ambiguous', 'receive');
     }
     return act({
