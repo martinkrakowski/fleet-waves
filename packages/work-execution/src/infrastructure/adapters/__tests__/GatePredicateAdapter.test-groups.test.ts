@@ -180,6 +180,17 @@ describe('the full test command as groups', () => {
     );
   });
 
+  it('gives the e2e suite its whole time however long the restore waited for a slot', async () => {
+    const g = gate();
+    await g.call();
+    g.host.ends.set('c50', { code: 0, seconds: 1000 });
+    expect(await g.call()).toBe('pending');
+    expect(g.roles()).toContain('c' + String(SLOW.findIndex(({ argv }) => argv[1] === 'test:e2e')));
+
+    g.end([...OTHERS, ...GROUPS]);
+    expect(await g.call()).toMatchObject(SLOW.map(() => ({ verdict: 'pass' })));
+  });
+
   it('starts nothing after a restore that failed', async () => {
     const g = gate();
     g.end(['c50'], 1);

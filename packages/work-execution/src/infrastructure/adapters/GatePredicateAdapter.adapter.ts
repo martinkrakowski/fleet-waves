@@ -2793,8 +2793,9 @@ export class GatePredicateAdapter implements GatePredicatePort {
         ciRunState,
       );
       // The combined 15-minute `yarn build` + `test:e2e` budget needs what the
-      // build actually spent in this gate run.
-      if (invokesPackageScript(command.argv, 'build')) {
+      // build actually spent in this gate run. Putting stored output back is no build: its time, mostly the
+      // wait for a slot, must not shorten the e2e suite.
+      if (invokesPackageScript(command.argv, 'build') && !restoresBuildOutput(command)) {
         ciRunState.buildDurationMs = result.durationMs;
       }
       return result;
