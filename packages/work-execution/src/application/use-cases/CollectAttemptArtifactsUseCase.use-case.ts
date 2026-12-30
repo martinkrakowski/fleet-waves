@@ -367,9 +367,10 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
  * revert): there is nothing to gate or review, so it is a no-commit result. The recorded commit list stays as read.
  * A fix attempt is judged against its prior's head by the conductor instead. A port that cannot compare, a failed
  * read and a throw are never "nothing changed".
+ * For a lane that works in a repository of its own the receive step asks again, once the clone has the head.
  */
-async function changedNothingSinceBase(
-  port: AttemptArtifactPort,
+export async function changedNothingSinceBase(
+  port: Pick<AttemptArtifactPort, 'readChangedPaths'>,
   attempt: AttemptRecord,
   headCommit: string,
 ): Promise<boolean> {
@@ -385,7 +386,7 @@ async function changedNothingSinceBase(
 }
 
 /** A recorded reason other than `none` wins over the one collection computes. */
-function keptStopReason(recorded: StopReasonValue | null | undefined, computed: StopReasonValue): StopReasonValue {
+export function keptStopReason(recorded: StopReasonValue | null | undefined, computed: StopReasonValue): StopReasonValue {
   return recorded !== undefined && recorded !== null && recorded !== 'none' ? recorded : computed;
 }
 

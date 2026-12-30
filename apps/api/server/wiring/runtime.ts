@@ -26,9 +26,13 @@ import {
   consumptionId,
   defaultOcmRunPath,
   forgeActionScope,
+  laneClonePathFromProfile,
   observationEventKind,
+  ProjectProfileReadAdapter,
   resolveRoleExecutors,
+  WorkOrderRepositoryAdapter,
   type AttemptOwnerDecisionDelegate as WorkAttemptOwnerDecisionDelegate,
+  type LaneClonePathOf,
   type OwnerDecisionDelegate as WorkOwnerDecisionDelegate,
 } from "@fleet/work-execution";
 import {
@@ -172,6 +176,7 @@ function buildReviewTransport(
   installation: FleetInstallation | undefined,
   reviewSpawn: OcmReviewTransportSpawn | undefined,
   env: Record<string, string | undefined>,
+  clonePathOf: LaneClonePathOf,
 ) {
   let model: ReturnType<typeof requireValidInstallationModel> | undefined;
   if (installation !== undefined) {
@@ -192,6 +197,7 @@ function buildReviewTransport(
   const attempts = new AttemptRepositoryAdapter({ stateDir });
   const locator = new AttemptReviewLocator({
     findAttempt: (id) => attempts.findAttemptById(id),
+    clonePathOf,
     executorForHost,
     hosts: installation?.hosts,
     legacyRoute: {
@@ -317,11 +323,16 @@ export function configureFleetApiRuntime(options?: FleetApiRuntimeOptions | null
     // frozen brief package, never from a request body or worktree file.
     readAttemptOwnerDecisionReferences: (request) => readOwnerDecisionReferencesFromAttempt(attemptLookup, request),
   };
+  const reviewWorkOrders = new WorkOrderRepositoryAdapter({ stateDir, readOnly: true });
   const runReview = buildReviewTransport(
     stateDir,
     installation,
     options?.reviewSpawn,
     options?.env ?? process.env,
+    laneClonePathFromProfile({
+      findWorkOrderById: (id) => reviewWorkOrders.findWorkOrderById(id),
+      profileRead: new ProjectProfileReadAdapter({ inspect: async (request) => operator.inspectProjectProfile.execute(request) }),
+    }),
   );
   const evidence = createConfiguredEvidenceUseCases(
     {

@@ -344,6 +344,87 @@ describe('a replace that is disturbed', () => {
     }
   });
 
+  /** The clone as a call leaves it that stopped after the branch moved and before the kept base did. */
+  async function halfMoved(): Promise<Rebuilt> {
+    const env = await rebuilt();
+    git(env.clone, 'fetch', '-q', env.lane, env.head);
+    git(env.clone, 'update-ref', archiveRefOf(env.old), env.old);
+    git(env.clone, 'update-ref', BRANCH_REF, env.head);
+    return env;
+  }
+  const lanes: ReadonlyArray<readonly [string, (env: Rebuilt) => void]> = [
+    ['is gone', ({ lane }) => { rmSync(lane, { recursive: true }); }],
+    ['does not have the new commit any more', ({ lane, head }) => { rmSync(looseObject(lane, head)); }],
+    ['is no repository any more', ({ lane }) => { rmSync(path.join(lane, '.git'), { recursive: true }); }],
+  ];
+  it.each(lanes)('is finished from the clone alone when its branch has moved and the lane folder %s', async (_, change) => {
+    const env = await halfMoved();
+    change(env);
+    expect(await replace(env)).toEqual(replacedBy(env));
+    expectReplaced(env);
+    expect(await replace(env)).toEqual(replacedBy(env, 'already-replaced'));
+  });
+
+  it('is not finished without the lane folder while the branch is still at the old commit', async () => {
+    const env = await rebuilt();
+    git(env.clone, 'fetch', '-q', env.lane, env.head);
+    git(env.clone, 'update-ref', archiveRefOf(env.old), env.old);
+    rmSync(env.lane, { recursive: true });
+    expect((await replace(env)).outcome).toBe('unknown');
+    expect([received(env), keptBase(env)]).toEqual([env.old, env.base]);
+  });
+
+  const halfRefusals: ReadonlyArray<readonly [string, string, (env: Rebuilt) => Partial<ReturnType<typeof requestOf>>]> = [
+    ['the new base is not part of the commit', 'not-on-base', (env) => ({ newBaseCommit: cloneCommit(env, env.newBase, 'beside') })],
+    ['the clone does not have the new base', 'base-missing', () => ({ newBaseCommit: '1'.repeat(40) })],
+    ['a file of the commit is gone from the clone', 'incomplete', ({ clone, head }) => {
+      rmSync(looseObject(clone, git(clone, 'rev-parse', `${head}:work`)));
+      return {};
+    }],
+    ['the old commit was not kept', 'branch-moved', ({ clone, old }) => { git(clone, 'update-ref', '-d', archiveRefOf(old)); return {}; }],
+    ['the clone is configured to run something', 'clone-config-untrusted', ({ clone }) => { git(clone, 'config', 'core.pager', 'cat'); return {}; }],
+  ];
+  it.each(halfRefusals)('is not finished from the clone when %s', async (_, reason, change) => {
+    const env = await halfMoved();
+    expect(await replace(env, change(env))).toEqual(refused(reason));
+    expect([received(env), keptBase(env)]).toEqual([env.head, env.base]);
+  });
+
+  /** Runs `act` just before the kept base moves in the clone. */
+  const beforeKeep = (act: () => unknown): CommandExecutorPort => ({
+    run: async (argv, options) => {
+      if (argv.includes('update-ref')) act();
+      return new LocalExecutor().run(argv, options);
+    },
+  });
+
+  it('does not move the kept base in the clone when a ref it relies on moves in the meantime', async () => {
+    for (const [ref, to] of [[BRANCH_REF, 'base'], ['archive', 'base'], ['keep', 'old']] as const) {
+      const env = await halfMoved();
+      const keepRef = git(env.clone, 'for-each-ref', '--format=%(refname)', 'refs/fleet/lane-base');
+      const name = { archive: archiveRefOf(env.old), keep: keepRef, [BRANCH_REF]: BRANCH_REF }[ref]!;
+      const answer = await replace(env, {}, beforeKeep(() => git(env.clone, 'update-ref', name, env[to])));
+      expect(answer, ref).toEqual({ outcome: 'unknown', reason: 'branch-not-confirmed' });
+      expect(keptBase(env), ref).toBe(ref === 'keep' ? env.old : env.base);
+    }
+  });
+
+  it('gives the same answer when another call moves the kept base first, and after each stop', async () => {
+    const env = await halfMoved();
+    const keepRef = git(env.clone, 'for-each-ref', '--format=%(refname)', 'refs/fleet/lane-base');
+    expect(await replace(env, {}, beforeKeep(() => git(env.clone, 'update-ref', keepRef, env.newBase)))).toEqual(replacedBy(env));
+    const counter = new StoppingExecutor(Number.POSITIVE_INFINITY);
+    git(env.clone, 'update-ref', keepRef, env.base);
+    rmSync(env.lane, { recursive: true });
+    await replace(env, {}, counter);
+    for (let stopAt = 1; stopAt <= counter.calls; stopAt += 1) {
+      git(env.clone, 'update-ref', keepRef, env.base);
+      expect((await replace(env, {}, new StoppingExecutor(stopAt))).outcome, `call ${stopAt}`).toBe('unknown');
+      expect((await replace(env)).outcome, `call ${stopAt}`).toMatch(/replaced$/);
+      expectReplaced(env, `call ${stopAt}`);
+    }
+  }, 60_000);
+
   it('keeps the old commit before anything moves, wherever a call stops, and the next call finishes it', async () => {
     const env = await rebuilt();
     const counter = new StoppingExecutor(Number.POSITIVE_INFINITY);
