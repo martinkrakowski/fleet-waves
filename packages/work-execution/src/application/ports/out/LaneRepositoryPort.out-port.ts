@@ -110,6 +110,13 @@ export type LaneRepositoryRefusal =
   | 'branch-not-updated'
   /** The lane folder is still there, or one is being made for it, so its base commit is still needed. */
   | 'lane-still-there'
+  /**
+   * Nothing is at the lane's path, but a removal that stopped left the folder next to it under a name of its own.
+   * `releaseLaneBase` puts it back.
+   */
+  | 'lane-set-aside'
+  /** The folder was no longer as it had been read when its removal looked once more. It is back at its path. */
+  | 'lane-changed'
   /** Nothing is at the lane's path. */
   | 'lane-folder-missing'
   /** The lane's settings could make git run something, name another repository, or hide new files. */
@@ -167,13 +174,17 @@ export interface LaneRepositoryPort {
 
   /**
    * The step before the lane folder is removed: the clone's branch names the lane's head, `commit`, and nothing the
-   * lane committed under another name is missing from the clone. Receives the head when the clone does not have it; a
+   * lane keeps under another name is missing from the clone, what it fetched from elsewhere included. Receives the head when the clone does not have it; a
    * lane without a commit gets its branch at the base commit. Uncommitted files are not looked at. Can be repeated.
    */
   secureLaneWork(request: ReceiveLaneCommitRequest): Promise<{ readonly outcome: 'secured' } | LaneRepositoryFailure>;
 
   /**
    * Once the lane folder is gone, remove what stopped calls left beside it, then the ref that keeps the base commit.
+   *
+   * A folder that a stopped removal only set aside is not gone: it is put back to the lane's path, and the answer is
+   * `lane-still-there`. When that fails the answer is unknown with the reason `lane-set-aside:<name>`: nothing was
+   * deleted, and the folder is next to the lane's path under that name, unless it never left the path. A removal that cannot put it back answers the same.
    */
   releaseLaneBase(
     request: LaneRepositoryTarget,

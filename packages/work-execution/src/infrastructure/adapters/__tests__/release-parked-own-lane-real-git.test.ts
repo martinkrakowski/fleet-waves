@@ -1,5 +1,5 @@
 /** The parked release with a folder that is a git repository of its own: real git, in-memory stores. */
-import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
 import { types } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
@@ -10,6 +10,7 @@ import {
 } from '../../../application/use-cases/ReleaseParkedWorktreesUseCase.use-case.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import { WorktreeRecreateAdapter } from '../WorktreeRecreateAdapter.adapter.js';
+import { laneKey } from '../LaneRepositoryGit.helper.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import { commitFile, git } from './lane-repository-fixture.js';
 import { OWN_BRANCH, RUN, inHours, ownLane, storesFor, watching, type LaneFolder, type OwnLaneEnv } from './own-lane-cleanup-fixture.js';
@@ -138,6 +139,20 @@ describe('the parked release with a repository of its own', () => {
     expect(await parked(env, { deps: { laneRepository: failing } }).release()).toEqual(refusedAs('lane-repository:unknown:release-failed'));
     expect(await stores.release()).toEqual(skippedAs('already-gone'));
     expect(env.keptBases()).toBe('');
+  });
+
+  it('puts a folder back that a stopped removal set aside, and releases it in the sweep after', async () => {
+    const env = await ownLane();
+    const name = `.fleet-held-${laneKey(env.lane)}-x`;
+    renameSync(env.lane, path.join(env.target.worktreeRoot, name));
+    const { release, entries } = parked(env);
+    expect(await release(true)).toEqual(refusedAs('lane-repository:lane-set-aside'));
+    expect(readdirSync(env.target.worktreeRoot)).toEqual([name]);
+    expect(await release()).toEqual(refusedAs('lane-repository:lane-still-there'));
+    expect(readdirSync(env.target.worktreeRoot)).toEqual(['lane-1']);
+    expect(entries).toEqual([]);
+    expect(await release()).toMatchObject({ released: [{ runId: RUN }], refused: [] });
+    expect(readdirSync(env.target.worktreeRoot)).toEqual([]);
   });
 
   it('puts the edits back when the removal is refused', async () => {
