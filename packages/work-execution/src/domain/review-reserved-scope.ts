@@ -1,13 +1,15 @@
 /**
  * What a code review or a pre-merge review is told about the brief: the parts
  * the brief reserves for other units, the files it owns, its one input
- * boundary line, its one bounded bytes line and its goal. Nothing else of the brief is passed on, so the review stays
- * independent of it.
+ * boundary line, its one bounded bytes line, its goal and the decisions in its
+ * `## Not a finding` section. Nothing else of the brief is passed on, so the
+ * review stays independent of it.
  *
  * The brief marks the parts with one section, `## Deferred`, holding one list
  * item per part (`- <part> -> <unit>`). A brief may also leave work out in a
- * sentence of its `## Goal`, so that section is carried too. A brief with none
- * of these yields no extract and the review runs without one. The caller passes the digest-verified frozen brief, never lane output.
+ * sentence of its `## Goal`, or accept gaps in its `## Not a finding` section,
+ * so those sections are carried too. A brief with none of these yields no
+ * extract and the review runs without one. The caller passes the digest-verified frozen brief, never lane output.
  */
 
 import { isTruncatedOriginalBrief } from './lane-run-handover.js';
@@ -42,10 +44,20 @@ export interface ReviewReservedScope {
    * reason it is absent when a fix-round handover cut the brief itself.
    */
   readonly goal?: string;
+  /**
+   * The list items of the one `## Not a finding` section, outside code fences,
+   * on one line each and in brief order. An item over `MAX_ACCEPTED_GAP_LENGTH`
+   * characters or holding an invisible character is left out whole, never cut.
+   * Absent when no item is left, when the section occurs more than once, or
+   * when a fix-round handover cut the brief itself.
+   */
+  readonly acceptedGaps?: readonly string[];
 }
 
 /** The heading that opens the reserved parts; the section ends at the next heading of its level or above. */
 export const RESERVED_PARTS_HEADING = '## Deferred';
+/** The heading that opens the decisions a brief has already made. */
+export const ACCEPTED_GAPS_HEADING = '## Not a finding';
 /** The heading that opens the goal; the section ends at the next heading of its level or above. */
 export const GOAL_HEADING = '## Goal';
 /** The heading that opens the hostile-input rules; the section ends at the next heading of its level or above. */
@@ -58,6 +70,8 @@ export const INVISIBLE_CHARACTER = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/u;
 export const MAX_REVIEW_GOAL_LENGTH = 2000;
 export const MAX_RESERVED_PARTS = 10;
 export const MAX_RESERVED_OWNED_PATHS = 20;
+export const MAX_ACCEPTED_GAPS = 12;
+export const MAX_ACCEPTED_GAP_LENGTH = 400;
 /** Characters of one line of the extract; a longer one is cut. */
 export const MAX_RESERVED_LINE_LENGTH = 200;
 
@@ -114,23 +128,53 @@ function linesOutsideFences(prose: string, visit: (line: string) => void): void 
   }
 }
 
-/** The list items of the `## Deferred` section, outside code fences; an indented line continues its item. */
-function reservedPartsOf(prose: string): readonly string[] {
-  const parts: string[] = [];
+/** The list items of one headed section, outside code fences; an indented line continues its item. */
+function sectionItemsOf(prose: string, heading: string): { readonly items: readonly string[]; readonly sections: number } {
+  const items: string[] = [];
+  let sections = 0;
   let inSection = false;
   linesOutsideFences(prose, (line) => {
     if (SECTION_HEADING.test(line)) {
-      inSection = line.trimEnd() === RESERVED_PARTS_HEADING;
+      inSection = line.trimEnd() === heading;
+      sections += inSection ? 1 : 0;
     } else if (inSection) {
       const item = LIST_ITEM.exec(line)?.[1];
       if (item !== undefined) {
-        parts.push(item);
-      } else if (/^\s+\S/.test(line) && parts.length > 0) {
-        parts.push(`${parts.pop()} ${line.trim()}`);
+        items.push(item);
+      } else if (/^\s+\S/.test(line) && items.length > 0) {
+        items.push(`${items.pop()} ${line.trim()}`);
       }
     }
   });
-  return parts.filter((part) => !NO_PART.test(part.trim()));
+  return { items, sections };
+}
+
+/** The list items of the `## Deferred` section. */
+function reservedPartsOf(prose: string): readonly string[] {
+  return sectionItemsOf(prose, RESERVED_PARTS_HEADING).items.filter((part) => !NO_PART.test(part.trim()));
+}
+
+/** The accepted gaps of the one `## Not a finding` section, or undefined (see `ReviewReservedScope.acceptedGaps`). */
+function acceptedGapsOf(prose: string): readonly string[] | undefined {
+  if (isTruncatedOriginalBrief(prose)) {
+    return undefined;
+  }
+  const { items, sections } = sectionItemsOf(prose, ACCEPTED_GAPS_HEADING);
+  if (sections !== 1) {
+    return undefined;
+  }
+  const gaps: string[] = [];
+  for (const item of items) {
+    const gap = item.replace(/[\s\p{Cc}]+/gu, ' ').trim();
+    if (gap === '' || NO_PART.test(gap) || gap.length > MAX_ACCEPTED_GAP_LENGTH || INVISIBLE_CHARACTER.test(gap)) {
+      continue;
+    }
+    gaps.push(gap);
+    if (gaps.length === MAX_ACCEPTED_GAPS) {
+      break;
+    }
+  }
+  return gaps.length > 0 ? gaps : undefined;
 }
 
 /**
@@ -222,7 +266,10 @@ function goalOf(prose: string): string | undefined {
   return sections !== 1 || goal === '' || goal.length > MAX_REVIEW_GOAL_LENGTH ? undefined : goal;
 }
 
-/** The extract of a verified brief, or undefined when the brief has no reserved part, boundary line, bounded bytes line or goal. */
+/**
+ * The extract of a verified brief, or undefined when the brief has no reserved
+ * part, boundary line, bounded bytes line, goal or accepted gap.
+ */
 export function reviewReservedScopeOf(
   prose: string,
   manifest: Readonly<Record<string, unknown>>,
@@ -231,7 +278,14 @@ export function reviewReservedScopeOf(
   const inputBoundary = inputBoundaryOf(prose);
   const boundedBytes = boundedBytesOf(prose);
   const goal = goalOf(prose);
-  if (parts.length === 0 && inputBoundary === undefined && boundedBytes === undefined && goal === undefined) {
+  const acceptedGaps = acceptedGapsOf(prose);
+  if (
+    parts.length === 0 &&
+    inputBoundary === undefined &&
+    boundedBytes === undefined &&
+    goal === undefined &&
+    acceptedGaps === undefined
+  ) {
     return undefined;
   }
   const declared = manifest.ownedPaths;
@@ -242,5 +296,6 @@ export function reviewReservedScopeOf(
     ...(inputBoundary !== undefined ? { inputBoundary } : {}),
     ...(boundedBytes !== undefined ? { boundedBytes } : {}),
     ...(goal !== undefined ? { goal } : {}),
+    ...(acceptedGaps !== undefined ? { acceptedGaps } : {}),
   };
 }

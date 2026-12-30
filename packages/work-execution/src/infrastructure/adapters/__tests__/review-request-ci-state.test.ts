@@ -34,6 +34,7 @@ import { CiStateAdapter } from '../CiStateAdapter.adapter.js';
 import { ReviewRequestAdapter } from '../ReviewRequestAdapter.adapter.js';
 import { sha256HexDigest } from '../AttemptArtifactAdapter.adapter.js';
 import { computeBriefPackageDigest } from '../../../domain/value-objects/BriefPackage.vo.js';
+import { MAX_ACCEPTED_GAP_LENGTH, MAX_ACCEPTED_GAPS } from '../../../domain/review-reserved-scope.js';
 
 const ASSESSMENT_ID = 'assessment-attempt-example-1';
 const HEAD = '0000000000000000000000000000000000000000';
@@ -228,6 +229,43 @@ describe('ReviewRequestAdapter.requestReview', () => {
       for (const boundedBytes of [null, 7, ['a'], 'b'.repeat(501), 'a\nb', 'a\u200Bb', 'a\u202Eb']) {
         expect((await forwarded('code-review', { ...WITH_BOUNDARY, boundedBytes })).reservedScope).toEqual(WITH_BOUNDARY);
       }
+    });
+
+    it('forwards the accepted gaps of a request and drops only that field when it is malformed', async () => {
+      const gaps = [
+        '__proto__',
+        'constructor',
+        'prototype',
+        'a'.repeat(MAX_ACCEPTED_GAP_LENGTH),
+        ...Array.from({ length: MAX_ACCEPTED_GAPS - 4 }, (_, index) => `gap ${index}`),
+      ];
+      const withGaps = { ...WITH_BOUNDARY, acceptedGaps: gaps };
+      for (const kind of ['code-review', 'pre-merge'] as const) {
+        const request = await forwarded(kind, withGaps);
+        expect(request.reservedScope).toEqual(withGaps);
+        expect(request.reservedScope?.acceptedGaps).not.toBe(gaps);
+      }
+      const holey: unknown[] = ['a'];
+      holey[2] = 'c';
+      const malformed: readonly unknown[] = [
+        null,
+        7,
+        'a list',
+        { 0: 'a', length: 1 },
+        [],
+        Array.from({ length: MAX_ACCEPTED_GAPS + 1 }, () => 'a'),
+        ['a', 7],
+        holey,
+        ['a'.repeat(MAX_ACCEPTED_GAP_LENGTH + 1)],
+        ['a\nb'],
+        ['a\u0007b'],
+        ['a\u200Bb'],
+        ['a\u202Eb'],
+      ];
+      for (const acceptedGaps of malformed) {
+        expect((await forwarded('code-review', { ...WITH_BOUNDARY, acceptedGaps })).reservedScope).toEqual(WITH_BOUNDARY);
+      }
+      expect((await forwarded('code-review', { ...WITH_BOUNDARY, acceptedGaps: undefined })).reservedScope).toEqual(WITH_BOUNDARY);
     });
 
     it('drops a malformed input boundary and keeps the rest of the scope', async () => {
