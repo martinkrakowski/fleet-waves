@@ -21,7 +21,8 @@
  * enumerable string keys reaches the single `Reflect.ownKeys` read that
  * classifies hidden keys (symbols, non-enumerables) and the exact total —
  * detecting those is impossible without enumerating them. (`snapArray` checks
- * its `length` bound before its `Reflect.ownKeys` call.)
+ * its `length` bound and runs a bounded `for...in` walk that refuses over-long
+ * or non-index own enumerable keys before calling `Reflect.ownKeys`.)
  *
  * Refusal paths are bounded by `boundPath`: control characters (including
  * CR, LF, and TAB) are replaced with `?`, and a path longer than
@@ -382,6 +383,50 @@ function snapRecord(
   return { ok: true, value: out };
 }
 
+/**
+ * Bounded `for...in` preflight for arrays. It refuses an over-long or
+ * non-index own enumerable key before the full own-key list is materialised.
+ * Arrays are bounded by `length` (already checked against `maxArrayLength`),
+ * not by `maxKeys`, so the own-key walk stops after `length + 1` steps.
+ *
+ * Own keys come before inherited ones in a `for...in` walk, so the first
+ * inherited key ends it: every own enumerable key has been seen by then, and
+ * keys on a polluted prototype neither refuse the array nor lengthen the walk.
+ *
+ * A throwing walk falls through to `snapArray`'s `Reflect.ownKeys` loop, which
+ * owns the classification and the existing `state.inFlight` path when a lying
+ * detector let a hostile Proxy through.
+ */
+function preflightEnumerableArrayKeys(
+  value: object,
+  length: number,
+  limits: PlainDataLimits,
+  path: string | null,
+): PlainDataSnapshot | null {
+  let seen = 0;
+  try {
+    for (const key in value) {
+      if (!Object.prototype.hasOwnProperty.call(value, key)) {
+        return null;
+      }
+      // Check length first to keep `too-long` precedence over `not-plain`.
+      if (key.length > limits.maxStringLength) {
+        return refusal('too-long', path);
+      }
+      if (!(CANONICAL_INDEX.test(key) && Number(key) < length)) {
+        return refusal('not-plain', path);
+      }
+      seen += 1;
+      if (seen > length) {
+        return refusal('hostile', path);
+      }
+    }
+  } catch {
+    // Fall through to the full own-key read; it owns the classification.
+  }
+  return null;
+}
+
 function snapArray(
   value: object,
   isProxy: IsProxy,
@@ -408,6 +453,12 @@ function snapArray(
   // large dense array is refused without ever allocating or walking its keys.
   if (length > limits.maxArrayLength) {
     return refusal('too-many-items', path);
+  }
+  // The bounded enumerable walk refuses over-long and non-index keys before
+  // any own-key list is materialised; hidden keys still need `Reflect.ownKeys`.
+  const preflight = preflightEnumerableArrayKeys(value, length, limits, path);
+  if (preflight !== null) {
+    return preflight;
   }
   const keys = Reflect.ownKeys(value);
   for (const key of keys) {

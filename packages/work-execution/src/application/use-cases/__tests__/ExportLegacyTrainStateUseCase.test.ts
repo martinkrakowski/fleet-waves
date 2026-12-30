@@ -1,4 +1,9 @@
 // Lane CO5b: read-only rollback export of the merge queue as legacy documents.
+import { createHash } from 'node:crypto';
+import { promises as fs } from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 
 import { parseLegacyTrainQueue } from '../../../domain/legacy-train-queue.js';
@@ -46,12 +51,12 @@ function entry(
 }
 
 class FakeListMergeQueue implements ListMergeQueuePort {
-  calls: { repository?: { owner: string; repo: string }; deadlineIso: string }[] = [];
+  calls: { repository?: { owner: string; repo: string }; deadlineIso: string; allBases?: boolean }[] = [];
 
   constructor(private readonly result: MergeQueueView | Error) {}
 
-  async list(query: { repository?: { owner: string; repo: string }; deadlineIso: string }): Promise<MergeQueueView> {
-    this.calls.push({ repository: query.repository, deadlineIso: query.deadlineIso });
+  async list(query: { repository?: { owner: string; repo: string }; deadlineIso: string; allBases?: boolean }): Promise<MergeQueueView> {
+    this.calls.push({ repository: query.repository, deadlineIso: query.deadlineIso, ...(query.allBases !== undefined ? { allBases: query.allBases } : {}) });
     if (this.result instanceof Error) {
       return Promise.reject(this.result);
     }
@@ -103,7 +108,7 @@ describe('ExportLegacyTrainStateUseCase', () => {
 
     expect(result).toEqual({ outcome: 'exported', queueDocument: `42 ${HEAD_A} main`, parkedDocument: `7 ${HEAD_B} main` });
     expect(Object.keys(result)).toEqual(['outcome', 'queueDocument', 'parkedDocument']);
-    expect(listPort.calls).toEqual([{ repository: REPO, deadlineIso: FIXED_DEADLINE }]);
+    expect(listPort.calls).toEqual([{ repository: REPO, deadlineIso: FIXED_DEADLINE, allBases: true }]);
 
     const queueParsed = parseLegacyTrainQueue(result.outcome === 'exported' ? result.queueDocument : '');
     expect(queueParsed.ok).toBe(true);
@@ -399,5 +404,159 @@ describe('ExportLegacyTrainStateUseCase', () => {
     expect(stored[0].entryId).toBe(ulid(1));
     expect(stored[0].state).toBe('queued');
     expect(isMergeQueueEntryLive(stored[0])).toBe(true);
+  });
+
+  /** The stored v2 record shape of `merge-queue.json`, seeded directly on disk. */
+  function v2Record(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      version: 2,
+      entryId: '01JB0000000000000000000001',
+      repository: { ...REPO },
+      repoDigest: '0123456789ab',
+      pullRequest: 42,
+      headOid: HEAD_A,
+      state: 'queued',
+      reason: null,
+      attempt: 0,
+      notBeforeIso: null,
+      enqueuedAtIso: '2026-11-01T10:00:00.000Z',
+      enqueuedBy: 'conductor',
+      supersedes: null,
+      runId: null,
+      attemptId: null,
+      workOrderId: null,
+      tier: 2,
+      verifiedHeadOid: null,
+      verifiedBy: null,
+      policyRevision: null,
+      premergeReceiptHeadOid: null,
+      veto: null,
+      mergeCommitOid: null,
+      mergedAtIso: null,
+      revision: 1,
+      baseBranch: 'chain/example',
+      ...overrides,
+    };
+  }
+
+  it('exports chain-based queued and parked entries through a real merge queue without mixing them into main queue order', async () => {
+    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-export-legacy-'));
+    try {
+      const digest = createHash('sha256').update('fleet/v2', 'utf8').digest('hex').slice(0, 12);
+      const mainEntry = v2Record({
+        entryId: ulid(11),
+        repoDigest: digest,
+        pullRequest: 42,
+        headOid: HEAD_A,
+        baseBranch: 'main',
+        enqueuedAtIso: '2026-11-01T10:00:00.000Z',
+      });
+      const chainParked = v2Record({
+        entryId: ulid(12),
+        repoDigest: digest,
+        pullRequest: 9,
+        headOid: HEAD_B,
+        state: 'parked',
+        reason: 'conflict',
+        enqueuedAtIso: '2026-11-01T10:01:00.000Z',
+      });
+      const chainQueued = v2Record({
+        entryId: ulid(13),
+        repoDigest: digest,
+        pullRequest: 7,
+        headOid: '0123456789abcdef0123456789abcdef01234569',
+        enqueuedAtIso: '2026-11-01T10:02:00.000Z',
+      });
+      await fs.writeFile(
+        path.join(stateDir, 'merge-queue.json'),
+        JSON.stringify([chainQueued, chainParked, mainEntry]),
+      );
+      const queue = new MergeQueueRepositoryAdapter({ stateDir, readOnly: true });
+      const listMergeQueue = new ListMergeQueueUseCase({ queue });
+      const useCase = makeUseCase(listMergeQueue, () => new Date().toISOString());
+
+      const result = await useCase.exportLegacyTrainState(repositoryRequest);
+
+      expect(result).toEqual({
+        outcome: 'exported',
+        queueDocument: `42 ${HEAD_A} main\n7 ${'0123456789abcdef0123456789abcdef01234569'} chain/example`,
+        parkedDocument: `9 ${HEAD_B} chain/example`,
+      });
+      if (result.outcome === 'exported') {
+        const parsed = parseLegacyTrainQueue(result.queueDocument);
+        expect(parsed.ok).toBe(true);
+        if (parsed.ok) {
+          expect(parsed.lines.map((line) => (line.ok ? line.entry.base : null))).toEqual([
+            'main',
+            'chain/example',
+          ]);
+        }
+      }
+
+      // A broken clock still refuses exactly as before: the export never
+      // leaks `allBases` into a deadline refusal through the real adapter.
+      const pastClock = makeUseCase(listMergeQueue, () => '2020-01-01T00:00:00.000Z');
+      const refused = await pastClock.exportLegacyTrainState(repositoryRequest);
+      expectRefusal(refused, { outcome: 'refused', reason: 'invalid-deadline' });
+    } finally {
+      await fs.rm(stateDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('keeps default merge queue listing restricted to main while allBases appends chain entries partitioned by base', async () => {
+    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-export-legacy-'));
+    try {
+      const digest = createHash('sha256').update('fleet/v2', 'utf8').digest('hex').slice(0, 12);
+      const mainEntry = v2Record({
+        entryId: ulid(11),
+        repoDigest: digest,
+        pullRequest: 42,
+        headOid: HEAD_A,
+        baseBranch: 'main',
+        enqueuedAtIso: '2026-11-01T10:00:00.000Z',
+      });
+      const chainB = v2Record({
+        entryId: ulid(12),
+        repoDigest: digest,
+        pullRequest: 9,
+        headOid: HEAD_B,
+        baseBranch: 'chain/zeta',
+        enqueuedAtIso: '2026-11-01T10:01:00.000Z',
+      });
+      const chainA = v2Record({
+        entryId: ulid(13),
+        repoDigest: digest,
+        pullRequest: 7,
+        headOid: '0123456789abcdef0123456789abcdef01234569',
+        baseBranch: 'chain/alpha',
+        enqueuedAtIso: '2026-11-01T10:02:00.000Z',
+      });
+      await fs.writeFile(
+        path.join(stateDir, 'merge-queue.json'),
+        JSON.stringify([chainB, mainEntry, chainA]),
+      );
+      const queue = new MergeQueueRepositoryAdapter({ stateDir, readOnly: true });
+      const listMergeQueue = new ListMergeQueueUseCase({ queue });
+      const deadlineIso = new Date(Date.now() + 60_000).toISOString();
+
+      const mainOnly = await listMergeQueue.list({ repository: REPO, deadlineIso });
+      expect(mainOnly.entries.map((entry) => entry.entryId)).toEqual([ulid(11)]);
+      expect(mainOnly.heads).toEqual([
+        { repository: REPO, headEntryId: ulid(11) },
+      ]);
+
+      const allBases = await listMergeQueue.list({ repository: REPO, deadlineIso, allBases: true });
+      expect(allBases.entries.map((entry) => entry.entryId)).toEqual([
+        ulid(11),
+        ulid(13),
+        ulid(12),
+      ]);
+      // The main head is unchanged: chain entries never claim it.
+      expect(allBases.heads).toEqual([
+        { repository: REPO, headEntryId: ulid(11) },
+      ]);
+    } finally {
+      await fs.rm(stateDir, { recursive: true, force: true }).catch(() => {});
+    }
   });
 });
