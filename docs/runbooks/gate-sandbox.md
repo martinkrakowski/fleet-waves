@@ -1,6 +1,6 @@
 # Runbook: gate-sandbox
 
-*Status: built, used by nothing. Nothing in this repository starts it, and merging it changes no host.*
+*Status: a host uses it when `runner.gateSlot.path` in its installation file names an installed copy. Merging a change here changes no installed copy: an administrator replaces that by hand, see [Replacing the installed copy](#replacing-the-installed-copy).*
 
 `bin/gate-sandbox` is a wrapper that runs one acceptance command in a restricted file, process and network view. It takes a check slot, as `bin/gate-slot` does, and runs the command inside [bubblewrap](https://github.com/containers/bubblewrap).
 
@@ -10,7 +10,7 @@ Every command runs without a network, also the package install. See [Network](#n
 
 A caller needs only this section. The caller and its standard input, output and error streams are trusted: the command gets these three streams as they are, whatever they lead to.
 
-**Call.** `gate-sandbox <command> [args...]`, with the worktree as the current folder. The worktree must be a linked git worktree (its `.git` is a file) and a direct child of a folder on a `worktrees` line.
+**Call.** `gate-sandbox <command> [args...]`, with the worktree as the current folder. The worktree must be a direct child of a folder on a `worktrees` line, and either a linked git worktree (its `.git` is a file) or a [worktree with its own repository](#a-worktree-with-its-own-repository).
 
 **Folders in, read-only.** The `ro` paths.
 
@@ -33,7 +33,7 @@ The worktree's `.git` file is writable like the rest of the worktree, but it is 
 | Code | Meaning |
 |---|---|
 | the command's own | The command ran and ended. 128 plus the signal when a signal ended it |
-| 75, and the last line on stderr is `gate-slot: no slot within the wait limit` | No result: no slot was free, or the limits could not be set, or the command never started, or the view ended without reporting a result, or the worktree's `.git` file changed. Except for a busy host, the line before it starts with `gate-sandbox:` and gives the reason |
+| 75, and the last line on stderr is `gate-slot: no slot within the wait limit` | No result: no slot was free, or the limits could not be set, or the command never started, or the view ended without reporting a result, or the worktree's `.git` file or folder changed. Except for a busy host, the line before it starts with `gate-sandbox:` and gives the reason |
 | 2 | Called without a command |
 
 Treat the 75 case as "unknown, try again a limited number of times". A wrong configuration also gives it, and repeating does not help then: read the reason. A 75 without that last line is the command's own code.
@@ -45,6 +45,21 @@ Three codes can come from outside the command, without the line above:
 - 126 or 127: the installed wrapper was removed or changed while it waited for a slot.
 
 **Start and end.** Before every command the same view is started once as a trial. The trial also checks that a command given by name exists on the configured path. The wrapper stays the parent and holds the slot until the command has ended. When the wrapper ends, every process in the view ends. One gap remains: a wrapper ended by `KILL` in the instant between starting bubblewrap and bubblewrap asking to end with it leaves the command running, without a slot, until it is done.
+
+## A worktree with its own repository
+
+Its `.git` is a folder. The wrapper accepts it only when all of this holds, and otherwise gives the 75 line with the reason:
+
+- The configuration has the line `objects`, which names the clone's `objects` folder. The worktree is never asked where the clone is.
+- `.git` is a real folder. It and everything in it are plain files and folders of the user who runs the check, at most 100000 of them and 1 GiB together.
+- It has `HEAD`, `config`, `objects` and `refs`, and no `commondir`, `gitdir`, `modules`, `worktrees` or `core.worktree` setting. So it is not part of another repository and serves no other folder.
+- `objects/info/alternates` has exactly one line, and that is the path of the `objects` line, letter for letter.
+
+**What the command sees.** The clone's `objects` folder, read-only. `ro` and `rw` lines that name the clone's `.git` folder or something in it are left out for such a worktree. A listed folder above it is refused, because it would show the whole clone. The worktree is writable, but its `.git` folder is read-only, as the git data of a linked worktree is: git can read, and a command that stages, commits or changes a setting fails with its own code.
+
+**What is compared.** Everything in the worktree's `.git` folder: names, kinds, modes, owners and contents, before the trial start, after it and after the command. Times are left out, because reading and refreshing change them. The comparison is needed next to the read-only view, because a file in `.git` can have a second name elsewhere in the worktree, and because a process outside the view can still write there. No list of important files has to be kept up to date, since nothing is left out. The clone's objects are not compared, as for a linked worktree: the command sees them read-only and the worktree holds no second name of them.
+
+A difference gives the 75 line instead of a result. The wrapper repairs nothing: look at the folder before git is used in it again.
 
 ## Configuration
 
@@ -62,6 +77,7 @@ One entry per line, a word and its value. Lines that start with `#` are comments
 | `processes <number>` | The most processes and threads for one check, from 64 to 16384. Needed |
 | `ro <path>` | A file or folder to show read-only. A link is shown as the same link; list its target too. Its target is read once, so a later change of the link changes nothing in the view |
 | `rw <path>` | A file or folder to show writable |
+| `objects <folder>` | The `objects` folder of the clone. Needed for worktrees with their own repository only; it changes nothing for linked worktrees. At most one |
 | `install <command>` | The exact install command. It runs without a network, from the packages in the cache |
 | `env <name>` | Pass this variable on when the caller has it |
 | `set <name> <value>` | Set this variable |
@@ -96,6 +112,7 @@ ro /opt/node
 ro /srv/work/corepack
 ro /srv/work/yarn-cache
 ro /srv/work/clone/.git
+objects /srv/work/clone/.git/objects
 rw /srv/work/clone/.turbo/cache
 install yarn install --immutable
 env LANG
@@ -216,10 +233,27 @@ A listed path that was moved, deleted or replaced by a link is refused, and it i
 
 A read-only path that became a link is shown as that link, without its target, so the view may start and the tools then report missing files.
 
+## Replacing the installed copy
+
+The callers start the wrapper in the same way before and after a change of it, so the installed copy and the release of the platform can be replaced in either order:
+
+- An older copy with a newer release: linked worktrees work as before. A worktree with its own repository gets the 75 line, never a result.
+- A newer copy with an older release: linked worktrees work as before, and no other form is started.
+
+The configuration has an order, because a copy that does not know the word `objects` refuses every check:
+
+1. Run the test of the new copy by hand, see [Tests](#tests), and compare the new copy with `scripts/gate-sandbox-hash.txt`. Nothing compares an installed copy by itself.
+2. The administrator replaces the installed copy in one step: write it next to the old one, then rename it. A check that is waiting for its slot at that moment goes on with the new copy.
+3. Add the line `objects`.
+4. Only then let lanes start with their own repository.
+
+To go back, end the lanes with their own repository, remove the line `objects`, and only then install the older copy.
+
 ## Known gaps
 
 - The checks judge themselves. A command can still print or return whatever it likes about its own worktree.
 - A caller that starts the check from another folder than the worktree is refused.
+- One line `objects` serves one clone. Worktrees of a second clone on the same host can only be linked ones.
 - Commands that write to the clone's `.git`, use the user's service manager or a container service do not work inside the view.
 - Two tests need the user's service manager and skip in the view, each with a line that starts with `SKIP`: the tests of the real view in `tests/gate-sandbox.test.sh`, and one test of the detached lane jobs in `packages/work-execution`. Run them outside the view when a change touches what they cover.
 - A command cannot raise its own limits, because the host mounts the control groups with `nsdelegate`, as systemd does. The tests of the real view check this; the wrapper does not, so run them on every host before the installation.
