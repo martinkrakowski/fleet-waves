@@ -53,6 +53,8 @@ import type { ForgeReadPort } from '../ports/out/ForgeReadPort.out-port.js';
 import type { WorkspacePort } from '../ports/out/WorkspacePort.out-port.js';
 import { pathUnderPrefix } from '../../domain/lane-diff-check.js';
 import { snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
+import { keptOwnLanes, ownLaneRecords, type KeptOwnLane, type KeptOwnLanesPort } from './kept-own-lanes.js';
+import { releaseOwnLane, secureOwnLane } from './own-lane-cleanup.js';
 import { attemptManifestCoordinates } from '../../domain/artifact-manifest.js';
 import type {
   ReaperFindingRepositoryPort,
@@ -120,6 +122,8 @@ export interface ReaperProjectProfileView {
   readonly projectId: string;
   readonly status: 'active' | 'retired';
   readonly defaultBranch: string | null;
+  /** Its address; needed only to work on lane repositories. */
+  readonly repository?: string | null;
   readonly clones: Readonly<Record<string, { readonly path: string; readonly worktreeRoot: string }>>;
 }
 
@@ -164,6 +168,8 @@ export interface ReapZombiesDependencies {
     'listWorktrees' | 'inspectWorktreeForRemoval' | 'readFilesystemSpace'
   > &
     Partial<Pick<WorkspacePort, 'removeWorktree'>>;
+  /** Absent: folders that are lane repositories are not read, as git lists no such folder. */
+  readonly laneRepository?: KeptOwnLanesPort;
   /** Absent: no enumeration of the active profiles' clones. */
   readonly profiles?: ReaperProjectProfilesPort;
   /** The host holding a homed host's worktrees: a homed host's clone entry is never read under its own name. */
@@ -228,7 +234,7 @@ interface SettleContext {
   /** Every worktree subject the list answered this pass. */
   readonly listedSubjects: ReadonlySet<string>;
   /** The clone/path per classified subject, for the merged-worktree repair. */
-  readonly targetsBySubject: ReadonlyMap<string, { readonly clone: CloneRef; readonly worktreePath: string; readonly lastActivityMs: number }>;
+  readonly targetsBySubject: ReadonlyMap<string, MergedWorktreeTarget>;
 }
 
 /**
@@ -274,6 +280,8 @@ interface MergedWorktreeTarget {
   readonly clone: CloneRef;
   readonly worktreePath: string;
   readonly lastActivityMs: number;
+  /** Set when the folder is a lane repository. */
+  readonly own?: KeptOwnLane;
 }
 
 /** The re-check result under the hold when every fresh fact still holds. */
@@ -309,7 +317,7 @@ interface WorktreeBuild {
   /** Every valid worktree subject the list answered, for the settle sweep (KW4b'). */
   readonly listedSubjects: Set<string>;
   /** The clone and path per classified subject, for the merged-worktree repair (KW4b'). */
-  readonly targetsBySubject: Map<string, { readonly clone: CloneRef; readonly worktreePath: string; readonly lastActivityMs: number }>;
+  readonly targetsBySubject: Map<string, MergedWorktreeTarget>;
   /** The run-store read outcome for the `noLiveRecord` fact. */
   readonly runs: RunsRead;
   /** False once any worktree or disk read of this pass failed: nothing may be closed. */
@@ -324,6 +332,15 @@ interface CloneRef {
   readonly worktreeRoot: string;
   readonly defaultRef: string;
   readonly recordedHost: AttemptRunnerRecord;
+  readonly repositoryAddress: unknown;
+}
+
+/** The inspection's answers that mean the folder is no longer there: for a worktree, and for a lane repository. */
+const GONE_REASONS: ReadonlySet<string> = new Set(['not-a-linked-worktree', 'lane-folder-missing']);
+
+/** The request field that names a lane repository; empty for a worktree, so its requests stay as they are. */
+function laneRepositoryOf(own: KeptOwnLane | undefined): { readonly laneRepository?: KeptOwnLane['lane']['target'] } {
+  return own === undefined ? {} : { laneRepository: own.lane.target };
 }
 
 /** The (ref, kind) a stale-attention subject names: the pass's map first, else parse it; a bare id is the legacy form. */
@@ -809,7 +826,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
       busySubjects: gather === null ? new Set<string>() : gather.busySubjects,
       gatherRan: gather !== null,
       listedSubjects: gather === null ? new Set<string>() : gather.listedSubjects,
-      targetsBySubject: gather === null ? new Map<string, { clone: CloneRef; worktreePath: string; lastActivityMs: number }>() : gather.targetsBySubject,
+      targetsBySubject: gather === null ? new Map<string, MergedWorktreeTarget>() : gather.targetsBySubject,
     };
 
     // 6. Raise or refresh attention (skipped when the attention read failed).
@@ -1089,7 +1106,8 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
       if (listed === null) {
         continue;
       }
-      for (const worktreePath of listed) {
+      const ownLanes = await this.listOwnLanes(build, wk, clone, facts.attempts ?? []);
+      for (const worktreePath of [...listed, ...ownLanes.keys()]) {
         const subject = this.subjectOf(clone, worktreePath, computeDigest);
         if (subject === null) {
           pushBounded(build.unknown, { subject: '', kind: 'merged-worktree', reason: 'digest-invalid' });
@@ -1104,7 +1122,8 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
         wk.digestByPath.set(subject, worktreePath);
         wk.listedSubjects.add(subject);
         await this.buildWorktreeObservation(
-          build, wk, projectId, clone, worktreePath, subject, facts, nowMs, graceMs, policy, journalCache, runJournalCache, forgeRead, workspace,
+          build, wk, projectId, clone, worktreePath, ownLanes.get(worktreePath), subject, facts, nowMs, graceMs, policy, journalCache,
+          runJournalCache, forgeRead, workspace,
         );
       }
     }
@@ -1239,6 +1258,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
           worktreeRoot: clone.worktreeRoot,
           defaultRef,
           recordedHost: cloneHostBlock(hostName),
+          repositoryAddress: readField(profile, 'repository'),
         });
       }
     }
@@ -1288,6 +1308,42 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     }
     return paths;
   }
+
+  /**
+   * The folders of one clone that are lane repositories by their record, which git does not list. Only those the clone
+   * keeps a base commit for: that names the branch, and it goes when the folder does. Nothing is asked while no record
+   * names one.
+   */
+  private async listOwnLanes(
+    build: ObservationBuild,
+    wk: WorktreeBuild,
+    clone: CloneRef,
+    attempts: readonly AttemptRecord[],
+  ): Promise<ReadonlyMap<string, KeptOwnLane>> {
+    const { laneRepository, worktreeHostOf } = this.deps;
+    const records = laneRepository === undefined ? null : ownLaneRecords(attempts, clone, worktreeHostOf);
+    if (laneRepository === undefined || records === null || records.size === 0) {
+      return new Map();
+    }
+    const kept = await keptOwnLanes(laneRepository, clone, records, [], this.ownLaneCall(build.budget));
+    if (kept.kind === 'unknown') {
+      wk.readsComplete = false;
+      pushBounded(build.unknown, { subject: '', reason: 'lane-bases-unreadable' });
+      return new Map();
+    }
+    return new Map(kept.lanes.map((lane) => [lane.attempt.worktreePath, lane]));
+  }
+
+  /** One call of the lane repository's port under the pass budget; it throws when it was not answered in time. */
+  private readonly ownLaneCall =
+    (budget: PassBudget) =>
+    async <T>(work: () => Promise<T>): Promise<T> => {
+      const attempted = await budget.boundedCall(work);
+      if (!attempted.ok) {
+        throw new Error('lane call not answered');
+      }
+      return attempted.value;
+    };
 
   /** D1: the subject is a 12-hex digest of the clone and the worktree; null when the digest is unusable. */
   private subjectOf(clone: CloneRef, worktreePath: string, computeDigest: (text: string) => string): string | null {
@@ -1370,6 +1426,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     projectId: string,
     clone: CloneRef,
     worktreePath: string,
+    own: KeptOwnLane | undefined,
     subject: string,
     facts: PassFacts,
     nowMs: number,
@@ -1380,7 +1437,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     forgeRead: ReaperForgeReadPort | undefined,
     workspace: NonNullable<ReapZombiesDependencies['workspace']>,
   ): Promise<void> {
-    const facts0 = await this.inspectWorktree(build, wk, clone, worktreePath, subject, workspace);
+    const facts0 = await this.inspectWorktree(build, wk, clone, worktreePath, own, subject, workspace);
     if (facts0 === null) {
       return;
     }
@@ -1390,6 +1447,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
       clone,
       worktreePath,
       lastActivityMs: lastActivityMs ?? Number.POSITIVE_INFINITY,
+      ...(own === undefined ? {} : { own }),
     });
     const ten = await this.deriveWorktreeFacts(
       build, clone, worktreePath, subject, facts0, facts, nowMs, graceMs, policy, journalCache, runJournalCache, wk.runs, build.budget,
@@ -1418,6 +1476,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     wk: WorktreeBuild,
     clone: CloneRef,
     worktreePath: string,
+    own: KeptOwnLane | undefined,
     subject: string,
     workspace: NonNullable<ReapZombiesDependencies['workspace']>,
   ): Promise<WorktreeRemovalFacts | null> {
@@ -1435,6 +1494,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
         worktreePath,
         defaultRef: clone.defaultRef,
         recordedHost: clone.recordedHost,
+        ...laneRepositoryOf(own),
       }),
     );
     if (!attempted.ok) {
@@ -2067,7 +2127,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
         return repairView(key, finding, 'refused', refusal);
       }
       const inspected = await this.inspectWorktreeUnderHold(ctx.budget, target);
-      if (inspected !== null && inspected.outcome === 'refused' && inspected.reason === 'not-a-linked-worktree') {
+      if (inspected !== null && inspected.outcome === 'refused' && GONE_REASONS.has(inspected.reason)) {
         const journaled = await this.journalResult(
           key, ctx.nowIso, 'reconciled', null, ctx.unknown, finding.subject, finding.kind,
         );
@@ -2133,6 +2193,11 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
       const sealed = this.resolveSealedManifest(recheck.namingAttempts);
       if (sealed === null) {
         return repairView(key, finding, 'skipped', 'manifest-unsealed');
+      }
+      const unsecured = target.own === undefined ? null : await secureOwnLane(target.own.lane, recheck.head, false, this.ownLaneCall(ctx.budget));
+      if (unsecured !== null) {
+        // Before the intent, so the next pass tries again.
+        return repairView(key, finding, 'skipped', unsecured.replace(':', '-'));
       }
       const appended = await this.appendIntent(key, ctx.nowIso, intentMintedId, ctx.unknown, finding.subject, finding.kind);
       if (appended === 'duplicate-key') {
@@ -2484,6 +2549,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
         worktreePath: target.worktreePath,
         defaultRef: target.clone.defaultRef,
         recordedHost: target.clone.recordedHost,
+        ...laneRepositoryOf(target.own),
       }),
     );
     if (!attempted.ok) {
@@ -2719,6 +2785,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
           manifestPath: sealed.manifestPath,
           expectedManifestSha256: sealed.expectedManifestSha256,
         },
+        ...laneRepositoryOf(target.own),
       }),
     );
     if (!attempted.ok) {
@@ -2726,6 +2793,10 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     }
     const result = attempted.value;
     if (result.outcome === 'removed') {
+      if (target.own !== undefined) {
+        // Not done here, the pass over folders without a run does it: it looks for bases whose folder is gone.
+        await releaseOwnLane(target.own.lane, this.ownLaneCall(budget));
+      }
       return 'removed';
     }
     if (result.outcome === 'refused') {
