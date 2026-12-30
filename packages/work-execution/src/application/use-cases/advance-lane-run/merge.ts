@@ -949,44 +949,175 @@ async function confirmedMergedPrOf(
   latest: AttemptRecord,
   forge: ForgeReadPort,
 ): Promise<AcceptanceFacts['pr']> {
+  const read = await confirmedMergedPrReadOf(ctx, record, latest, forge);
+  return read.kind === 'confirmed' ? read.pr : null;
+}
+
+/**
+ * RMD-24: the merged-PR read's four answers. `confirmed` is one confirmed merged pull request; `none` is a usable
+ * list without any merge of the run's own branch and base; `unwired` is a port without the list method; `unknown` is
+ * an answer that could not be read (no pass time, an unavailable or throwing list, or an unreadable candidate).
+ */
+type ConfirmedMergedPrRead =
+  | { readonly kind: 'confirmed'; readonly pr: NonNullable<AcceptanceFacts['pr']> }
+  | { readonly kind: 'none' }
+  | { readonly kind: 'unwired' }
+  | { readonly kind: 'unknown' };
+
+/**
+ * RMD-24: the merged-PR read behind `confirmedMergedPrOf`, never throwing. Every matching candidate in the list
+ * (oldest first) is confirmed by one read of its number; a merge carrying the lane head wins at once, while a
+ * confirmed merge that does not carry it is kept only as a fallback so a later candidate carrying the head is not
+ * shadowed. An unreadable sibling candidate (`unknown`) outranks the fallback: it could have carried the head, so
+ * neither a stop nor a park may rest on the fallback.
+ */
+async function confirmedMergedPrReadOf(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  latest: AttemptRecord,
+  forge: ForgeReadPort,
+): Promise<ConfirmedMergedPrRead> {
   try {
+    if (forge.listMergedPullRequestsSince === undefined) {
+      return { kind: 'unwired' };
+    }
     const nowMs = passTimeMsOf(ctx);
     if (nowMs === null) {
-      return null;
+      return { kind: 'unknown' };
     }
     const pending = mergedListOf(forge, nowMs);
     const list = pending === null ? null : await pending;
-    if (list === null || list.outcome !== 'listed') {
-      return null;
+    if (list === null) {
+      return { kind: 'unwired' };
+    }
+    if (list.outcome !== 'listed') {
+      return { kind: 'unknown' };
     }
     const branch = branchRefOf(record, latest).branchName;
     const base = resolveLaneRunBaseBranch(record);
-    const candidate = list.pullRequests.find(
+    const candidates = list.pullRequests.filter(
       (entry) => entry.headRef === branch && entry.baseRefName === base && (record.prNumber === null || entry.number === record.prNumber),
     );
-    if (candidate === undefined) {
-      return null;
+    if (candidates.length === 0) {
+      return { kind: 'none' };
     }
-    // The one confirmation read: a merged PR of this repository (never a fork's same-named branch) at the run's own
-    // branch and base. Anything else is no signal.
-    const read = await forge.readPullRequest({ ref: { kind: 'number', number: candidate.number } });
-    if (read.outcome !== 'found') {
-      return null;
+    // The confirmation read of each candidate: a merged PR of this repository (never a fork's same-named branch) at
+    // the run's own branch and base. Anything else is no signal.
+    const collectedHead = await collectedHeadOf(ctx, latest);
+    let fallbackConfirmed: NonNullable<AcceptanceFacts['pr']> | null = null;
+    let sawUnknown = false;
+    for (const candidate of candidates) {
+      let read: ReadPullRequestResult | null = null;
+      try {
+        read = await forge.readPullRequest({ ref: { kind: 'number', number: candidate.number } });
+      } catch {
+        read = null;
+      }
+      if (read === null || read.outcome !== 'found') {
+        sawUnknown = true;
+        continue;
+      }
+      const pull = read.pullRequest;
+      const head12 = head12Of(pull.headSha);
+      const confirmed =
+        pull.state === 'merged' && pull.headRef === branch && pull.baseRef === base && pull.isCrossRepository === false &&
+        pull.number === candidate.number;
+      if (!confirmed) {
+        continue;
+      }
+      if (head12 === null) {
+        sawUnknown = true;
+        continue;
+      }
+      const carry = await carryOf(ctx.deps.forgeAncestry, collectedHead, pull.headSha);
+      const confirmedPr: NonNullable<AcceptanceFacts['pr']> = { state: 'merged', head12, headSha: pull.headSha, baseRef: pull.baseRef, containsLaneHead: carry === 'carried', mergedConfirmed: true, carry };
+      if (carry === 'carried') {
+        return { kind: 'confirmed', pr: confirmedPr };
+      }
+      fallbackConfirmed = confirmedPr;
     }
-    const pull = read.pullRequest;
-    const headSha = pull.headSha;
-    const head12 = head12Of(headSha);
-    const confirmed =
-      pull.state === 'merged' && pull.headRef === branch && pull.baseRef === base && pull.isCrossRepository === false &&
-      pull.number === candidate.number;
-    if (!confirmed || head12 === null) {
-      return null;
+    if (sawUnknown) {
+      return { kind: 'unknown' };
     }
-    const carry = await carryOf(ctx.deps.forgeAncestry, await collectedHeadOf(ctx, latest), headSha);
-    return { state: 'merged', head12, headSha, baseRef: pull.baseRef, containsLaneHead: carry === 'carried', mergedConfirmed: true, carry };
+    return fallbackConfirmed !== null ? { kind: 'confirmed', pr: fallbackConfirmed } : { kind: 'none' };
   } catch {
-    return null;
+    return { kind: 'unknown' };
   }
+}
+
+/**
+ * The close confirmation: this pass's own read, at the run's own branch and
+ * base, of a close old enough that no undo is expected. Nothing prevents a
+ * reopen at any age, so before the decider may end the run on that snapshot
+ * a second read must confirm that the very same pull request is still
+ * closed; a reopen, another pull request or any other answer leaves the
+ * fact unconfirmed. Anything else leaves the fact absent and the rules as
+ * today.
+ */
+async function confirmClosedPrOf(
+  ctx: AdvanceStepContext,
+  forge: ForgeReadPort,
+  ref: PullRequestRef,
+  prRead: PrReadResult,
+  head12: string | null,
+  latest: AttemptRecord,
+  state: LaneRunStateValue,
+  entries: readonly LaneRunJournalEntryRecord[],
+  record: LaneRunRecord,
+): Promise<AcceptanceFacts['pr']> {
+  const nowMs = passTimeMsOf(ctx);
+  const readPull = prRead.pr;
+  const branchName = branchRefOf(record, latest).branchName;
+  const baseBranch = resolveLaneRunBaseBranch(record);
+  const closedCandidate =
+    readPull !== null &&
+    readPull.state === 'closed' &&
+    nowMs !== null &&
+    prRead.snapshot !== null &&
+    closedConfirmedOf(prRead.snapshot, nowMs, branchName, baseBranch);
+  if (!closedCandidate || !closedStopIsPending(state, entries, record, head12)) {
+    return readPull;
+  }
+  const freshRead = await prFactOf(forge, confirmRefOf(ref, prRead.snapshot), head12, latest.artifacts?.headCommit ?? null, ctx.deps.forgeAncestry, baseBranch);
+  if (freshRead.pr === null) {
+    return readPull;
+  }
+  if (
+    freshRead.pr.state === 'closed' &&
+    freshRead.snapshot !== null &&
+    samePullRequest(prRead.snapshot, freshRead.snapshot) &&
+    closedConfirmedOf(freshRead.snapshot, nowMs, branchName, baseBranch)
+  ) {
+    return { ...freshRead.pr, closedConfirmed: true };
+  }
+  return freshRead.pr;
+}
+
+/**
+ * RMD-24: the branch-closed resolution. The merged list is read before any close is confirmed: a confirmed merge
+ * of the run's own branch and base wins outright (the decider ends `merged` on a carried head or parks for a person,
+ * never `stopped`), an unreadable answer leaves the close unconfirmed so the merging run keeps reconciling, and only
+ * a list without such a merge falls through to the close-confirming read.
+ */
+async function branchClosedPrOf(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  latest: AttemptRecord,
+  state: LaneRunStateValue,
+  entries: readonly LaneRunJournalEntryRecord[],
+  head12: string | null,
+  ref: PullRequestRef,
+  prRead: PrReadResult,
+  forge: ForgeReadPort,
+): Promise<AcceptanceFacts['pr']> {
+  const mergedRead = await confirmedMergedPrReadOf(ctx, record, latest, forge);
+  if (mergedRead.kind === 'confirmed') {
+    return mergedRead.pr;
+  }
+  if (mergedRead.kind === 'unknown') {
+    return prRead.pr;
+  }
+  return confirmClosedPrOf(ctx, forge, ref, prRead, head12, latest, state, entries, record);
 }
 
 /**
@@ -1305,43 +1436,17 @@ export async function acceptanceFactsOf(
       resolveLaneRunBaseBranch(record),
     );
     pr = prRead.pr;
-    // The close confirmation: this pass's own read, at the run's own branch and
-    // base, of a close old enough that no undo is expected. Nothing prevents a
-    // reopen at any age, so before the decider may end the run on that snapshot
-    // a second read must confirm that the very same pull request is still
-    // closed; a reopen, another pull request or any other answer leaves the
-    // fact unconfirmed. Anything else leaves the fact absent and the rules as
-    // today.
-    const nowMs = passTimeMsOf(ctx);
-    const readPull = prRead.pr;
-    const branchName = branchRefOf(record, latest).branchName;
-    const baseBranch = resolveLaneRunBaseBranch(record);
-    const closedCandidate =
-      readPull !== null &&
-      readPull.state === 'closed' &&
-      nowMs !== null &&
-      prRead.snapshot !== null &&
-      closedConfirmedOf(prRead.snapshot, nowMs, branchName, baseBranch);
-    if (closedCandidate && closedStopIsPending(state, entries, record, head12)) {
-      const freshRead = await prFactOf(
-        ctx.deps.forgeRead,
-        confirmRefOf(ref, prRead.snapshot),
-        head12,
-        latest.artifacts.headCommit,
-        ctx.deps.forgeAncestry,
-        baseBranch,
-      );
-      if (freshRead.pr !== null) {
-        pr = freshRead.pr;
-        if (
-          freshRead.pr.state === 'closed' &&
-          freshRead.snapshot !== null &&
-          samePullRequest(prRead.snapshot, freshRead.snapshot) &&
-          closedConfirmedOf(freshRead.snapshot, nowMs, branchName, baseBranch)
-        ) {
-          pr = { ...freshRead.pr, closedConfirmed: true };
-        }
-      }
+    // RMD-24: a branch read without a recorded pull request number returns the forge's
+    // newest pull request on the branch, which can be a newer closed one shadowing an
+    // earlier merge of the same branch. Before any close is confirmed, the merged list
+    // is consulted; only a list without a merge of the run's own branch and base lets
+    // the close-confirming read run.
+    const branchClosed =
+      ref.kind === 'branch' && record.prNumber === null && prRead.pr !== null && prRead.pr.state === 'closed';
+    if (branchClosed) {
+      pr = await branchClosedPrOf(ctx, record, latest, state, entries, head12, ref, prRead, ctx.deps.forgeRead);
+    } else {
+      pr = await confirmClosedPrOf(ctx, ctx.deps.forgeRead, ref, prRead, head12, latest, state, entries, record);
     }
   }
   // CG1: any parked run, with or without a recorded PR number, reads its PR —
