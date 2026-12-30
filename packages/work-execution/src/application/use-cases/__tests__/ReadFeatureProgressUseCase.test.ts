@@ -629,6 +629,31 @@ describe('ReadFeatureProgressUseCase', () => {
     expect(progress.featureSets[0].percentDone).toBe(0);
   });
 
+  it('prefers a direct lane id over an earlier alias when classifying rollup lanes', async () => {
+    const counts = { merged: 0, inFlight: 0, parked: 0, queued: 1, excluded: 0, rollup: 1, totalCounted: 1 };
+    // An earlier rollup lane aliasing a later normal lane.
+    const rollupFirst = plan(PROJECT_A, PLAN_A, { id: 'alpha', title: 'Alpha' }, [], [
+      { ...planLane('R1', [], ['A1']), rollupOf: true },
+      planLane('A1'),
+    ]);
+    const first = await readProgress(fixture({ profiles: [profile(PROJECT_A, REPO_A)], plans: [rollupFirst] }).deps, [PROJECT_A]);
+    expect(first.featureSets).toHaveLength(1);
+    expect(first.featureSets[0].counts).toEqual(counts);
+    expect(first.featureSets[0].status).toBe('ready');
+    expect(first.featureSets[0].percentDone).toBe(0);
+
+    // An earlier normal lane aliasing a later rollup lane.
+    const normalFirst = plan(PROJECT_A, PLAN_A, { id: 'alpha', title: 'Alpha' }, [], [
+      { ...planLane('L1', [], ['R1']), rollupOf: false },
+      { ...planLane('R1'), rollupOf: true },
+    ]);
+    const second = await readProgress(fixture({ profiles: [profile(PROJECT_A, REPO_A)], plans: [normalFirst] }).deps, [PROJECT_A]);
+    expect(second.featureSets).toHaveLength(1);
+    expect(second.featureSets[0].counts).toEqual(counts);
+    expect(second.featureSets[0].status).toBe('ready');
+    expect(second.featureSets[0].percentDone).toBe(0);
+  });
+
   it('does not count another project\'s linked merge in a shared repository as unlinked', async () => {
     const { deps } = fixture({
       profiles: [profile(PROJECT_A, SHARED_REPO), profile(PROJECT_B, SHARED_REPO)],

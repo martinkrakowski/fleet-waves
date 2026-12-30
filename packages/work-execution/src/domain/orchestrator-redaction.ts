@@ -40,7 +40,9 @@
  * more hexadecimal digits is hidden, one of letters only included, except a
  * labelled forty-digit commit id and the payload of a known id. A run of 40 or
  * more characters is hidden when a piece of it holds an upper-case letter, a
- * lower-case letter and a digit; the known ids inside it stay readable.
+ * lower-case letter and a digit; a run of 40 or more characters whose every
+ * piece between the slashes holds those three is hidden too. The known ids
+ * inside a run stay readable.
  */
 
 /** One named redaction rule. The pattern is cloned before use, so its state is never shared. */
@@ -1335,6 +1337,8 @@ function assignmentStep(rule: OrchestratorRedactionRule, text: string, match: Ru
 const MAX_RULE_LOOKBACK = 64;
 /** The shortest piece of an opaque run that can hide the rest of the run. */
 const MIN_OPAQUE_PIECE_LENGTH = 20;
+/** The shortest run whose every piece between the slashes is mixed that can hide the run. */
+const MIN_OPAQUE_RUN_LENGTH = 40;
 
 /** A commit-id label directly before a forty-digit value, within the look-back bound. */
 const COMMIT_LABEL_PATTERN =
@@ -1446,20 +1450,36 @@ function knownIdRanges(value: string): readonly KnownIdRange[] {
   return kept;
 }
 
+/** Whether one piece holds an upper-case letter, a lower-case letter and a digit. */
+function isMixedPiece(piece: string): boolean {
+  return /[A-Z]/.test(piece) && /[a-z]/.test(piece) && /[0-9]/.test(piece);
+}
+
 /** Whether one piece split at the known ids and at `/` is opaque enough to hide the run. */
 function isOpaquePiece(piece: string): boolean {
-  return (
-    piece.length >= MIN_OPAQUE_PIECE_LENGTH &&
-    /[A-Z]/.test(piece) &&
-    /[a-z]/.test(piece) &&
-    /[0-9]/.test(piece)
-  );
+  return piece.length >= MIN_OPAQUE_PIECE_LENGTH && isMixedPiece(piece);
+}
+
+/**
+ * Whether one gap between the known ids hides the run: a piece of twenty characters that
+ * mixes cases and digits, or a run of forty characters whose every piece between the
+ * slashes mixes cases and digits. A gap of slashes alone has no piece and stays.
+ */
+function isOpaqueGap(gap: string): boolean {
+  const pieces = gap.split('/');
+  if (pieces.some(isOpaquePiece)) return true;
+  if (gap.length < MIN_OPAQUE_RUN_LENGTH) return false;
+  const filled = pieces.filter((piece) => piece.length > 0);
+  return filled.length > 0 && filled.every(isMixedPiece);
 }
 
 /**
  * Decides what one long-opaque match does. A labelled forty-digit commit id and
  * the runs with no opaque piece stay; otherwise every gap between the known ids
- * is replaced with this rule's marker and the known ids are kept.
+ * is replaced with this rule's marker and the known ids are kept. A gap is opaque
+ * when one of its pieces holds an upper-case letter, a lower-case letter and a
+ * digit, or when the gap is forty characters long and every piece between its
+ * slashes holds those three.
  */
 function longOpaqueStep(rule: OrchestratorRedactionRule, text: string, match: RuleMatch): RuleStep {
   const value = text.slice(match.start, match.end);
@@ -1474,7 +1494,7 @@ function longOpaqueStep(rule: OrchestratorRedactionRule, text: string, match: Ru
     cursor = range.end;
   }
   gaps.push(value.slice(cursor));
-  if (!gaps.some((gap) => gap.split('/').some(isOpaquePiece))) {
+  if (!gaps.some(isOpaqueGap)) {
     return { kind: 'skip', next: match.end };
   }
 
