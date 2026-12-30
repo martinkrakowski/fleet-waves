@@ -13,7 +13,7 @@ import { join } from 'node:path';
 
 const NATIVE_PACKAGES = /\/(?:packages|apps)\/[^/]+\/dist\//;
 const TEST_FILES = '**/*.{test,spec}.?(c|m)[jt]s?(x)';
-const MOCK_CALL = /\b(?:vi|vitest)\s*\.\s*(?:mock|doMock)\b/g;
+const MOCK_CALL = /\b(?:vi|vitest)\s*(?:\??\.|(?:\?\.\s*)?\[\s*['"`])\s*(?:mock|doMock)\b/g;
 /** A module of this app, or a workspace package: the app's own transformed code imports it, so its mock applies. */
 const OWN_MODULE = /^\s*\(\s*['"`](?:\.{1,2}\/|@fleet(?:-waves)?\/)/;
 
