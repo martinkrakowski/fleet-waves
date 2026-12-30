@@ -470,12 +470,18 @@ function validWaitingHost(value: string): string | null {
   return redacted;
 }
 
-/** Reads the optional waiting host of one run. A refused value is unknown. */
+/**
+ * Reads the optional waiting host of one run. An omitted, undefined or null
+ * value reads as no host; a refused value is unknown.
+ */
 function optionalWaitingHost(record: SnapshotRecord): OptionalFact<string | null> {
-  if (!Object.hasOwn(record, 'waitingHost') || record.waitingHost === null) {
+  if (!Object.hasOwn(record, 'waitingHost')) {
     return { value: null, dropped: 0 };
   }
   const value = record.waitingHost;
+  if (value === undefined || value === null) {
+    return { value: null, dropped: 0 };
+  }
   if (typeof value !== 'string') {
     return { value: null, dropped: 1 };
   }
@@ -687,6 +693,11 @@ function prepareItemSnapshot(
           continue;
         }
         return { kind: 'invalid' };
+      }
+      if (property.value === undefined && OPTIONAL_FACT_FIELDS.includes(key)) {
+        // An explicit `undefined` carries no fact: an optional field set to
+        // undefined reads like an omitted one, never like a dropped one.
+        continue;
       }
       const field = snapshotPlainData(property.value, isProxy, ORCHESTRATOR_ITEM_LIMITS);
       if (!field.ok || containsPollutingKey(field.value, 0)) {

@@ -122,10 +122,13 @@ describe('deriveConductorSchedule waitingHost', () => {
       }),
       NOW,
     );
-    expect(free.rows[0]!.waitingHost).toBeNull();
+    expect(free.rows[0]!.waitingHost).toBeUndefined();
+    // A row without a host wait carries no `waitingHost` key at all, so a
+    // schedule that waits for no host keeps its recorded wire shape.
+    expect(Object.hasOwn(free.rows[0]!, 'waitingHost')).toBe(false);
   });
 
-  it('keeps waitingHost null when cap, overlap, non-fixing state, or unknown host limit applies', () => {
+  it('keeps waitingHost absent when cap, overlap, non-fixing state, or unknown host limit applies', () => {
     const traceRecord = {
       passId: 'pass-1',
       nowIso: '2026-10-27T09:59:00.000Z',
@@ -169,7 +172,7 @@ describe('deriveConductorSchedule waitingHost', () => {
       NOW,
     );
     expect(rowsOf(capped).admissionWait).not.toBeNull();
-    expect(rowsOf(capped).waitingHost).toBeNull();
+    expect(rowsOf(capped).waitingHost).toBeUndefined();
 
     // Package overlap: the work order is unreadable, so admission waits on overlap.
     const overlap = deriveConductorSchedule(
@@ -177,7 +180,7 @@ describe('deriveConductorSchedule waitingHost', () => {
       NOW,
     );
     expect(rowsOf(overlap).admissionWait).toBe('package-overlap');
-    expect(rowsOf(overlap).waitingHost).toBeNull();
+    expect(rowsOf(overlap).waitingHost).toBeUndefined();
 
     // Non-fixing state: a running row never carries a host wait.
     const running = deriveConductorSchedule(
@@ -188,11 +191,11 @@ describe('deriveConductorSchedule waitingHost', () => {
       NOW,
     );
     expect(rowsOf(running).placement).toBe('running');
-    expect(rowsOf(running).waitingHost).toBeNull();
+    expect(rowsOf(running).waitingHost).toBeUndefined();
 
     // Missing maps and an unknown host limit.
     const noMaps = deriveConductorSchedule(waitingFixing, NOW);
-    expect(rowsOf(noMaps).waitingHost).toBeNull();
+    expect(rowsOf(noMaps).waitingHost).toBeUndefined();
     const unknownHost = deriveConductorSchedule(
       facts({
         ...waitingFixing,
@@ -201,7 +204,7 @@ describe('deriveConductorSchedule waitingHost', () => {
       }),
       NOW,
     );
-    expect(rowsOf(unknownHost).waitingHost).toBeNull();
+    expect(rowsOf(unknownHost).waitingHost).toBeUndefined();
 
     // Invalid limits: negative, non-integer and NaN all refuse.
     for (const limit of [-1, 1.5, Number.NaN]) {
@@ -213,7 +216,7 @@ describe('deriveConductorSchedule waitingHost', () => {
         }),
         NOW,
       );
-      expect(rowsOf(invalid).waitingHost).toBeNull();
+      expect(rowsOf(invalid).waitingHost).toBeUndefined();
     }
 
     // Invalid run host name: traversal-shaped and reserved names never surface.
@@ -226,7 +229,7 @@ describe('deriveConductorSchedule waitingHost', () => {
         }),
         NOW,
       );
-      expect(rowsOf(invalidName).waitingHost).toBeNull();
+      expect(rowsOf(invalidName).waitingHost).toBeUndefined();
     }
 
     // A held count below the limit is not full.
@@ -237,7 +240,7 @@ describe('deriveConductorSchedule waitingHost', () => {
       }),
       NOW,
     );
-    expect(rowsOf(notFull).waitingHost).toBeNull();
+    expect(rowsOf(notFull).waitingHost).toBeUndefined();
   });
 });
 
@@ -404,5 +407,29 @@ describe('orchestrator snapshot waitingHost', () => {
     });
     expect(orchestratorRunStuck(stuckAccessorRun, types.isProxy)).toBe('over');
     expect(stuckGetterCalls).toBe(0);
+  });
+
+  it('reads an explicit undefined waitingHost as an omitted host and counts no dropped fact', () => {
+    const result = build([snapshotRun({ waitingHost: undefined })]);
+    if (!result.ok) {
+      throw new Error('fixture must build');
+    }
+    // An explicit `undefined` carries no host: it is not a malformed fact, so
+    // no field is dropped and the run reads exactly like one without the field.
+    expect(result.snapshot.dropped).toBe(0);
+    expect(result.snapshot.runs[0]!.waitingHost).toBeNull();
+    expect(result.snapshot.runs[0]!.stuck).toBe('over');
+
+    const withoutField = build([snapshotRun()]);
+    if (!withoutField.ok) {
+      throw new Error('fixture must build');
+    }
+    const rendered = renderOrchestratorSnapshot(result.snapshot);
+    expect(rendered).toBe(renderOrchestratorSnapshot(withoutField.snapshot));
+    expect(rendered).not.toContain('waiting-for-host');
+    expect(rendered).toContain('flag=OVER');
+
+    // The stuck decision reads the explicit undefined like an omitted host.
+    expect(orchestratorRunStuck(snapshotRun({ waitingHost: undefined }), types.isProxy)).toBe('over');
   });
 });
