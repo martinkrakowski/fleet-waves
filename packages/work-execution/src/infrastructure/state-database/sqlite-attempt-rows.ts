@@ -130,7 +130,9 @@ function dataVersionOf(answer: unknown): number | null {
 }
 
 /** A recorded folder without slashes at its end, the form in which folders are compared. */
-export function worktreePathKey(worktreePath: string): string {
+export function worktreePathKey(worktreePath: unknown): string | null {
+  // An old record can lack the field. It is still listed, and belongs to no folder.
+  if (typeof worktreePath !== 'string') return null;
   let end = worktreePath.length;
   while (end > 0 && worktreePath[end - 1] === '/') end -= 1;
   return worktreePath.slice(0, end);
@@ -142,7 +144,7 @@ interface KeptList {
   readonly writeCount: number;
   readonly texts: readonly string[];
   /** The folder key of each text, so that a read of one folder parses only its own records. */
-  readonly folders: readonly string[];
+  readonly folders: readonly (string | null)[];
 }
 
 const KEPT_LISTS = new WeakMap<StateDatabase, KeptList>();

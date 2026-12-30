@@ -88,6 +88,27 @@ describe.each(forms.slice(1))('one read of a folder from %s', (_, create) => {
 });
 
 describe('a folder read', () => {
+  it.each(['file', 'database'])('passes over a record without a folder, which the full list still gives (%s)', async (form) => {
+    const { worktreePath: _none, ...bare } = record('old', '');
+    const text = JSON.stringify(bare);
+    let repository: AttemptRepositoryAdapter;
+    if (form === 'file') {
+      const stateDir = newDir();
+      writeFileSync(join(stateDir, 'attempts.json'), `[${text}]`, { mode: 0o600 });
+      repository = new AttemptRepositoryAdapter({ stateDir });
+    } else {
+      const database = openDatabase();
+      database.handle.write((statements) => {
+        statements.run('INSERT INTO attempt (id, work_order_id, revision, body) VALUES (?, ?, 0, ?)', 'old', bare.workOrderId, text);
+      });
+      repository = new AttemptRepositoryAdapter({ database });
+    }
+    expect(await repository.listAllAttempts()).toHaveLength(1);
+    await repository.saveAttempt(record('a', '/work/lane'));
+    expect((await repository.listAttemptsByWorktreePath('/work/lane')).map(({ id }) => id)).toEqual(['a']);
+    expect(await repository.listAllAttempts()).toHaveLength(2);
+  });
+
   it('gives copies that a caller can change without changing the next read', async () => {
     const repository = new AttemptRepositoryAdapter({ stateDir: newDir() });
     await repository.saveAttempt(record('a', '/work/lane'));
