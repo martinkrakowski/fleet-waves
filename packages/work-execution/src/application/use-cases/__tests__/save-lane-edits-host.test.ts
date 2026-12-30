@@ -26,6 +26,7 @@ async function save(recordedHost: typeof HOST | null, answer: WorktreeRunState) 
       },
     },
     journal: new CutoverJournalAdapter(),
+    laneRecord: null,
     mintEntryId: () => '01HZ0000000000000000000001',
   });
   const result = await useCase.execute({
