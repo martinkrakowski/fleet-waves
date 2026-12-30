@@ -7,7 +7,15 @@ import type { AttemptRecord, CollectedAttemptArtifacts } from '../../../domain/e
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import { laneRunConductEntry, laneRunIntentEntry } from '../../../domain/lane-run-step-facts.js';
-import type { PullRequestRef, ReadPullRequestResult } from '../../ports/out/ForgeReadPort.out-port.js';
+import type {
+  ForgeReadPort,
+  ListMergedPullRequestsSinceRequest,
+  ListMergedPullRequestsSinceResult,
+  MergedPullRequestSinceSummary,
+  PullRequestRef,
+  ReadPullRequestRequest,
+  ReadPullRequestResult,
+} from '../../ports/out/ForgeReadPort.out-port.js';
 import type { StopAttemptRequest } from '../../ports/in/StopAttemptPort.in-port.js';
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
@@ -104,8 +112,8 @@ function collectedAttempt(): AttemptRecord {
   };
 }
 
-function runRecord(): LaneRunRecord {
-  const result = LaneRun.create({ ...BASE_RECORD });
+function runRecord(prNumber: number | null = null): LaneRunRecord {
+  const result = LaneRun.create({ ...BASE_RECORD, prNumber });
   expect(result.success).toBe(true);
   if (!result.success) {
     throw new Error('fixture must be a valid LaneRun record');
@@ -125,16 +133,95 @@ function closedRead(overrides: Record<string, unknown> = {}): ReadPullRequestRes
   };
 }
 
+/** A merged pull request of the run's own branch and base, inside the 24-hour merged-list window. */
+function mergedSummary(
+  number: number,
+  headRefOid: string,
+  mergedAtIso: string,
+  headRef: string = 'wt-example-1',
+): MergedPullRequestSinceSummary {
+  return { number, headRef, headRefOid, baseRefName: 'main', mergedAtIso };
+}
+
+/** The confirmation read of one merged candidate: a same-repository merged snapshot on the run's branch and base. */
+function mergedRead(number: number, headSha: string, mergedAtIso: string, overrides: Record<string, unknown> = {}): ReadPullRequestResult {
+  return {
+    outcome: 'found',
+    pullRequest: {
+      number, state: 'merged', mergeState: 'clean', headSha, headRef: 'wt-example-1', isCrossRepository: false,
+      headRepositoryOwner: 'example-owner', baseRef: 'main', mergedAtIso, closedAtIso: null, mergeCommitSha: 'b'.repeat(40),
+      ...overrides,
+    },
+  };
+}
+
 async function makeWorld(options: {
   read?: ReadPullRequestResult | 'throw';
   reads?: readonly (ReadPullRequestResult | 'throw')[];
   readByRef?: (ref: PullRequestRef) => ReadPullRequestResult | 'throw';
+  prNumber?: number;
+  mergedSummaries?: readonly MergedPullRequestSinceSummary[];
+  mergedList?: 'unavailable' | 'throw';
+  ancestryAnswers?: 'answered-false' | 'unavailable' | 'throw';
 } = {}) {
   const runRepo = new LaneRunRepositoryAdapter();
   const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const attemptRepo = new AttemptRepositoryAdapter();
-  const stats = { reads: [] as ReadPullRequestResult[], refs: [] as PullRequestRef[], stops: [] as StopAttemptRequest[] };
+  const stats = {
+    reads: [] as ReadPullRequestResult[],
+    refs: [] as PullRequestRef[],
+    stops: [] as StopAttemptRequest[],
+    mergedSinceIsos: [] as string[],
+    mergedListLimits: [] as (number | undefined)[],
+    ancestryAsks: [] as { ancestorSha: string; descendantSha: string }[],
+  };
   let readIndex = 0;
+  const forgeRead: ForgeReadPort = {
+    readPullRequest: async (request: ReadPullRequestRequest) => {
+      const queued = options.reads?.[readIndex] ?? options.read ?? closedRead();
+      const read = options.readByRef === undefined ? queued : options.readByRef(request.ref);
+      readIndex += 1;
+      stats.refs.push(request.ref);
+      if (read === 'throw') {
+        stats.reads.push({ outcome: 'unavailable', reason: 'thrown' });
+        throw new Error('forge unavailable');
+      }
+      stats.reads.push(read);
+      return read;
+    },
+    isConfigured: () => true,
+    listOpenPullRequestsByBase: async () => ({ outcome: 'unavailable' as const, reason: 'not-used' }),
+  };
+  if (options.mergedSummaries !== undefined || options.mergedList !== undefined) {
+    forgeRead.listMergedPullRequestsSince = async (request: ListMergedPullRequestsSinceRequest): Promise<ListMergedPullRequestsSinceResult> => {
+      stats.mergedSinceIsos.push(request.sinceIso);
+      stats.mergedListLimits.push(request.limit);
+      if (options.mergedList === 'throw') {
+        throw new Error('forge unavailable');
+      }
+      if (options.mergedList === 'unavailable') {
+        return { outcome: 'unavailable', reason: 'unreadable-pull-requests' };
+      }
+      // The window cutoff: a summary merged before the requested `sinceIso` is outside the list.
+      const summaries = (options.mergedSummaries ?? []).filter((entry) => Date.parse(entry.mergedAtIso) >= Date.parse(request.sinceIso));
+      return { outcome: 'listed', pullRequests: summaries };
+    };
+  }
+  const forgeAncestry =
+    options.ancestryAnswers === undefined
+      ? undefined
+      : {
+          containsCommit: async (request: { ancestorSha: string; descendantSha: string }) => {
+            stats.ancestryAsks.push(request);
+            if (options.ancestryAnswers === 'throw') {
+              throw new Error('forge unavailable');
+            }
+            if (options.ancestryAnswers === 'unavailable') {
+              return { outcome: 'unavailable' as const, reason: 'not used' };
+            }
+            return { outcome: 'answered' as const, contains: false };
+          },
+        };
   const deps: AdvanceLaneRunDependencies = {
     runRepo, runJournal, attemptRepo, executionJournal: new ExecutionJournalAdapter(),
     artifactPort: { readBriefManifest: async () => null, verifyArtifactManifest: async () => ({ outcome: 'missing' }) as never },
@@ -144,22 +231,8 @@ async function makeWorld(options: {
       let minted = 0;
       return () => '01JB00000000000000000000' + String((minted += 1)).padStart(2, '0');
     })(),
-    forgeRead: {
-      readPullRequest: async (request) => {
-        const queued = options.reads?.[readIndex] ?? options.read ?? closedRead();
-        const read = options.readByRef === undefined ? queued : options.readByRef(request.ref);
-        readIndex += 1;
-        stats.refs.push(request.ref);
-        if (read === 'throw') {
-          stats.reads.push({ outcome: 'unavailable', reason: 'thrown' });
-          throw new Error('forge unavailable');
-        }
-        stats.reads.push(read);
-        return read;
-      },
-      isConfigured: () => true,
-      listOpenPullRequestsByBase: async () => ({ outcome: 'unavailable' as const, reason: 'not-used' }),
-    },
+    forgeRead,
+    forgeAncestry,
     stopAttempt: {
       stopAttempt: async (request) => {
         stats.stops.push(request);
@@ -170,14 +243,14 @@ async function makeWorld(options: {
       },
     },
   };
-  return { runRepo, runJournal, attemptRepo, stats, deps };
+  return { runRepo, runJournal, attemptRepo, stats, deps, prNumber: options.prNumber ?? null };
 }
 
 type World = Awaited<ReturnType<typeof makeWorld>>;
 
 /** One run in `merging` whose collected attempt holds the head and whose `premerge` intent has no result yet. */
 async function addMergingRunWithOpenPremerge(world: World): Promise<string> {
-  expect((await world.runRepo.create(runRecord())).outcome).toBe('saved');
+  expect((await world.runRepo.create(runRecord(world.prNumber))).outcome).toBe('saved');
   expect(
     (await world.runRepo.acquireLease(RUN_ID, { holderId: HOLDER, observedFence: 0, leaseUntilIso: LEASE_UNTIL, nowIso: NOW })).outcome,
   ).toBe('saved');
@@ -288,5 +361,160 @@ describe('a merging run whose pull request was closed unmerged', () => {
     const result = await advance(world);
     expect(world.stats.reads).toHaveLength(1);
     expect(result).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+  });
+
+  // A branch read without a recorded pull request number returns the forge's newest
+  // pull request on the branch; a newer closed one must not shadow an earlier merge
+  // of the same branch that the merged list can still confirm.
+  it('enters merged instead of stopped when a branch read sees a newer closed pull request after an earlier merged pull request', async () => {
+    const world = await makeWorld({
+      readByRef: (ref) => (ref.kind === 'branch' ? closedRead() : mergedRead(7, COMMIT, OLD_CLOSE)),
+      mergedSummaries: [mergedSummary(7, COMMIT, OLD_CLOSE)],
+    });
+    await addMergingRunWithOpenPremerge(world);
+    expect(await advance(world)).toMatchObject({ outcome: 'entered', state: 'merged' });
+    expect(world.stats.stops).toEqual([]);
+    expect(world.stats.mergedSinceIsos).toEqual(['2026-10-26T10:01:00.000Z']);
+    expect(world.stats.mergedListLimits).toEqual([200]);
+  });
+
+  it('enters merged when an older merged pull request on the branch lacks the lane head and a later merged pull request carries it', async () => {
+    const world = await makeWorld({
+      readByRef: (ref) => {
+        if (ref.kind === 'branch') {
+          return closedRead();
+        }
+        return ref.number === 6 ? mergedRead(6, 'd'.repeat(40), '2026-10-27T09:00:00.000Z') : mergedRead(7, COMMIT, OLD_CLOSE);
+      },
+      mergedSummaries: [mergedSummary(6, 'd'.repeat(40), '2026-10-27T09:00:00.000Z'), mergedSummary(7, COMMIT, OLD_CLOSE)],
+      ancestryAnswers: 'answered-false',
+    });
+    await addMergingRunWithOpenPremerge(world);
+    expect(await advance(world)).toMatchObject({ outcome: 'entered', state: 'merged' });
+    expect(world.stats.stops).toEqual([]);
+    expect(world.stats.refs).toEqual([
+      { kind: 'branch', branchName: 'wt-example-1' },
+      { kind: 'number', number: 6 },
+      { kind: 'number', number: 7 },
+    ]);
+  });
+
+  it('parks ambiguous merge instead of stopping when an earlier merged pull request on the branch does not carry the lane head', async () => {
+    const world = await makeWorld({
+      readByRef: (ref) => (ref.kind === 'branch' ? closedRead() : mergedRead(6, 'd'.repeat(40), '2026-10-27T09:00:00.000Z')),
+      mergedSummaries: [mergedSummary(6, 'd'.repeat(40), '2026-10-27T09:00:00.000Z')],
+      ancestryAnswers: 'answered-false',
+    });
+    await addMergingRunWithOpenPremerge(world);
+    expect(await advance(world)).toMatchObject({ outcome: 'parked', reason: 'ambiguous', qualifier: 'merge' });
+    expect(world.stats.stops).toEqual([]);
+  });
+
+  it('keeps reconciling when the merged pull request list or its confirmation read is unavailable or throws', async () => {
+    const listUnavailable = await makeWorld({ mergedList: 'unavailable' });
+    await addMergingRunWithOpenPremerge(listUnavailable);
+    expect(await advance(listUnavailable)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+    expect(listUnavailable.stats.reads).toHaveLength(1);
+    expect(listUnavailable.stats.mergedSinceIsos).toHaveLength(1);
+
+    const listThrows = await makeWorld({ mergedList: 'throw' });
+    await addMergingRunWithOpenPremerge(listThrows);
+    expect(await advance(listThrows)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+    expect(listThrows.stats.reads).toHaveLength(1);
+    expect(listThrows.stats.mergedSinceIsos).toHaveLength(1);
+
+    for (const candidateRead of [
+      'throw' as const,
+      { outcome: 'unavailable', reason: 'unreadable-pull-request' } as const,
+    ]) {
+      const candidateUnreadable = await makeWorld({
+        readByRef: (ref) => (ref.kind === 'branch' ? closedRead() : candidateRead),
+        mergedSummaries: [mergedSummary(7, COMMIT, OLD_CLOSE)],
+      });
+      await addMergingRunWithOpenPremerge(candidateUnreadable);
+      expect(await advance(candidateUnreadable)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+      expect(candidateUnreadable.stats.refs).toEqual([
+        { kind: 'branch', branchName: 'wt-example-1' },
+        { kind: 'number', number: 7 },
+      ]);
+    }
+  });
+
+  it('re-reads the merged pull request list before stopping when an empty list was memoized', async () => {
+    const summaries: MergedPullRequestSinceSummary[] = [];
+    const world = await makeWorld({
+      readByRef: (ref) =>
+        ref.kind === 'branch'
+          ? closedRead({ closedAtIso: '2026-10-27T09:56:30.000Z' })
+          : mergedRead(7, COMMIT, OLD_CLOSE),
+      mergedSummaries: summaries,
+    });
+    await addMergingRunWithOpenPremerge(world);
+    expect(await advance(world)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+    summaries.push(mergedSummary(7, COMMIT, OLD_CLOSE));
+    expect(await advance(world, '2026-10-27T10:01:30.000Z')).toMatchObject({ outcome: 'entered', state: 'merged' });
+    expect(world.stats.stops).toEqual([]);
+    expect(world.stats.mergedSinceIsos).toEqual(['2026-10-26T10:01:00.000Z', '2026-10-26T10:01:30.000Z']);
+  });
+
+  it('still confirms a close and stops when a merged candidate read is not found', async () => {
+    const world = await makeWorld({
+      readByRef: (ref) => {
+        if (ref.kind === 'branch') {
+          return closedRead();
+        }
+        return ref.number === 7 ? { outcome: 'not-found' } : closedRead();
+      },
+      mergedSummaries: [mergedSummary(7, COMMIT, OLD_CLOSE)],
+    });
+    await addMergingRunWithOpenPremerge(world);
+    expect(await advance(world)).toMatchObject({ outcome: 'entered', state: 'stopped' });
+    expect(world.stats.refs).toEqual([
+      { kind: 'branch', branchName: 'wt-example-1' },
+      { kind: 'number', number: 7 },
+      { kind: 'number', number: 9 },
+    ]);
+  });
+
+  it('still confirms a close and stops when the merged pull request list has no same-repository merge for the branch', async () => {
+    const world = await makeWorld({
+      readByRef: (ref) => {
+        if (ref.kind === 'branch') {
+          return closedRead();
+        }
+        if (ref.number === 6) {
+          return mergedRead(6, 'd'.repeat(40), '2026-10-27T09:00:00.000Z', { isCrossRepository: true });
+        }
+        return closedRead();
+      },
+      mergedSummaries: [
+        mergedSummary(8, 'e'.repeat(40), '2026-10-27T09:30:00.000Z', 'other-branch'),
+        mergedSummary(6, 'd'.repeat(40), '2026-10-27T09:00:00.000Z'),
+      ],
+    });
+    await addMergingRunWithOpenPremerge(world);
+    expect(await advance(world)).toMatchObject({ outcome: 'entered', state: 'stopped' });
+    expect(world.stats.refs).toEqual([
+      { kind: 'branch', branchName: 'wt-example-1' },
+      { kind: 'number', number: 6 },
+      { kind: 'number', number: 9 },
+    ]);
+    expect(world.stats.stops).toEqual([]);
+  });
+
+  it('does not consult the merged pull request list when a pull request number is stored on the run', async () => {
+    const world = await makeWorld({
+      prNumber: 9,
+      read: closedRead(),
+      mergedSummaries: [mergedSummary(7, COMMIT, OLD_CLOSE)],
+    });
+    await addMergingRunWithOpenPremerge(world);
+    expect(await advance(world)).toMatchObject({ outcome: 'entered', state: 'stopped' });
+    expect(world.stats.mergedSinceIsos).toEqual([]);
+    expect(world.stats.reads).toHaveLength(2);
+    expect(world.stats.refs).toEqual([
+      { kind: 'number', number: 9 },
+      { kind: 'number', number: 9 },
+    ]);
   });
 });
