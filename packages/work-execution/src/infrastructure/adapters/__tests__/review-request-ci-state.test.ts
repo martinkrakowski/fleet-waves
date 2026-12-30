@@ -34,7 +34,7 @@ import { CiStateAdapter } from '../CiStateAdapter.adapter.js';
 import { ReviewRequestAdapter } from '../ReviewRequestAdapter.adapter.js';
 import { sha256HexDigest } from '../AttemptArtifactAdapter.adapter.js';
 import { computeBriefPackageDigest } from '../../../domain/value-objects/BriefPackage.vo.js';
-import { MAX_ACCEPTED_GAP_LENGTH, MAX_ACCEPTED_GAPS } from '../../../domain/review-reserved-scope.js';
+import { MAX_ACCEPTED_GAP_LENGTH, MAX_ACCEPTED_GAPS, MAX_REVIEW_GOAL_LENGTH } from '../../../domain/review-reserved-scope.js';
 
 const ASSESSMENT_ID = 'assessment-attempt-example-1';
 const HEAD = '0000000000000000000000000000000000000000';
@@ -215,10 +215,10 @@ describe('ReviewRequestAdapter.requestReview', () => {
     });
 
     it('copies a bounded goal, and drops a malformed one without the rest of the scope', async () => {
-      const withGoal = { ...WITH_BOUNDARY, goal: 'g'.repeat(2000) };
+      const withGoal = { ...WITH_BOUNDARY, goal: 'g'.repeat(MAX_REVIEW_GOAL_LENGTH) };
       expect((await forwarded('code-review', withGoal)).reservedScope).toEqual(withGoal);
       expect((await forwarded('pre-merge', withGoal)).reservedScope).toEqual(withGoal);
-      for (const goal of [null, 7, ['a'], 'g'.repeat(2001), 'a\nb']) {
+      for (const goal of [null, 7, ['a'], 'g'.repeat(MAX_REVIEW_GOAL_LENGTH + 1), 'a\nb']) {
         expect((await forwarded('code-review', { ...WITH_BOUNDARY, goal })).reservedScope).toEqual(WITH_BOUNDARY);
       }
     });
