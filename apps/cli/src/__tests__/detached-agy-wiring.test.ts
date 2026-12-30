@@ -254,7 +254,7 @@ describe('when agy lanes run as jobs', () => {
     }
   });
 
-  it('gives a stop the settle time and one guard check to end', async () => {
+  it('gives a stop the settle time, one guard check and the copy allowance to end', async () => {
     const answers: Record<string, string> = {
       'fleet-agy-job-stop': 'REQUESTED\n',
       'fleet-agy-job-result-read': 'NORESULT\n',
@@ -266,8 +266,8 @@ describe('when agy lanes run as jobs', () => {
     };
     vi.useFakeTimers();
     for (const [guard, seconds] of [
-      [undefined, 150],
-      [{ sshAlias: 'guard-ssh', command: '/opt/guard --check-hashes' }, 130],
+      [undefined, 210],
+      [{ sshAlias: 'guard-ssh', command: '/opt/guard --check-hashes' }, 190],
     ] as const) {
       const { dispatch } = compose({ env: ON, ...(guard === undefined ? {} : { guard }) });
       let answer: unknown;
@@ -306,6 +306,18 @@ describe('when agy lanes run as jobs', () => {
     expect(agyJobEnvironmentOf({ ...listed, ...ON, EXAMPLE_API_KEY: 'x' })).toEqual(listed);
     expect(agyJobEnvironmentOf({ PATH: '/bin', HOME: undefined })).toEqual({ PATH: '/bin' });
     expect(AGY_JOB_ENV_NAMES).not.toContain('FLEET_DETACHED_AGY_LANES');
+  });
+
+  it('copies FLEET_CONFIG_ROOT and AGY_BIN into the job environment and omits them when unset', () => {
+    expect(agyJobEnvironmentOf({
+      FLEET_CONFIG_ROOT: '/srv/fleet-config',
+      AGY_BIN: '/usr/local/bin/agy',
+      EXAMPLE_API_KEY: 'x',
+      FLEET_DETACHED_AGY_LANES: '1',
+    })).toEqual({ FLEET_CONFIG_ROOT: '/srv/fleet-config', AGY_BIN: '/usr/local/bin/agy' });
+    expect(agyJobEnvironmentOf({ FLEET_CONFIG_ROOT: '', AGY_BIN: '' })).toEqual({ FLEET_CONFIG_ROOT: '', AGY_BIN: '' });
+    expect(agyJobEnvironmentOf({ PATH: '/bin' })).toEqual({ PATH: '/bin' });
+    expect(agyJobEnvironmentOf({})).toEqual({});
   });
 });
 
@@ -389,7 +401,14 @@ describe.skipIf(process.platform !== 'linux')('an agy lane as a job in a real sh
 
   it('passes only the listed variables to a job, never the switch', async () => {
     const { dispatch } = compose({
-      env: { ...ON, EXAMPLE_API_KEY: 'not-for-a-job', XDG_RUNTIME_DIR: '/run/example', FLEET_AGY_RUN_BIN: '/opt/agy-run' },
+      env: {
+        ...ON,
+        EXAMPLE_API_KEY: 'not-for-a-job',
+        XDG_RUNTIME_DIR: '/run/example',
+        FLEET_AGY_RUN_BIN: '/opt/agy-run',
+        FLEET_CONFIG_ROOT: '/srv/fleet-config',
+        AGY_BIN: '/usr/local/bin/agy',
+      },
     });
     await dispatch.startSession(REQUEST);
     letJobEnd();
@@ -400,7 +419,11 @@ describe.skipIf(process.platform !== 'linux')('an agy lane as a job in a real sh
     }));
     // The shells of the launcher set these by themselves.
     for (const name of ['PWD', 'OLDPWD', 'SHLVL', '_']) env.delete(name);
-    expect([...env.keys()].sort()).toEqual(['FLEET_AGY_RUN_BIN', 'HOME', 'PATH', 'XDG_RUNTIME_DIR']);
+    expect([...env.keys()].sort()).toEqual([
+      'AGY_BIN', 'FLEET_AGY_RUN_BIN', 'FLEET_CONFIG_ROOT', 'HOME', 'PATH', 'XDG_RUNTIME_DIR',
+    ]);
+    expect(env.get('FLEET_CONFIG_ROOT')).toBe('/srv/fleet-config');
+    expect(env.get('AGY_BIN')).toBe('/usr/local/bin/agy');
     expect(env.get('XDG_RUNTIME_DIR')).toBe('/run/example');
     expect(env.get('PATH')?.startsWith(`${jobsRoot}/${JOB_ID}/bin:`)).toBe(true);
   });

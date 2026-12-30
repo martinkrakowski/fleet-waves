@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import {
-  existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync,
-  symlinkSync, writeFileSync,
+  constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync,
+  rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -34,6 +34,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.mocked(rmSync).mockRestore();
+  vi.mocked(openSync).mockRestore();
   vi.mocked(readFileSync).mockRestore();
   rmSync(workDir, { recursive: true, force: true });
 });
@@ -252,6 +253,73 @@ describe('the stored result of a release', () => {
     });
     expect(settle(unable())).toMatchObject({ outcome: 'unavailable', stored: false, unables: 0 });
     expect(readStoredResult(workDir, SHA)).toBeNull();
+  });
+
+  it('returns none when a failed store cannot remove or empty the previous file or the void marker is a symlink, and reads the next successful store', () => {
+    const markerPath = `${storedPath()}.void`;
+    const realOpen = vi.mocked(openSync).getMockImplementation() as typeof openSync | undefined;
+    try {
+      expect(settle(runResult())).toMatchObject({ stored: true });
+      expect(reusedDocument(readStoredResult(workDir, SHA))).toMatchObject({ outcome: 'completed', reused: true, result: 'pass' });
+      const before = readFileSync(storedPath(), 'utf8');
+
+      writeFileSync(temporaryPath(), 'in the way');
+      vi.mocked(rmSync).mockImplementation(() => {
+        throw new Error('refused');
+      });
+      vi.mocked(openSync).mockImplementation(((...args: Parameters<typeof openSync>) => {
+        const flags = args[1];
+        if (typeof flags === 'number' && (flags & constants.O_TRUNC) !== 0) throw new Error('refused');
+        return realOpen?.(...args);
+      }) as typeof openSync);
+
+      expect(settle(fail())).toMatchObject({ outcome: 'rejected', reason: 'gate-failed', stored: false, unables: 0 });
+      expect(readFileSync(storedPath(), 'utf8')).toBe(before);
+      const marker = lstatSync(markerPath);
+      expect(marker.isFile()).toBe(true);
+      expect(marker.isSymbolicLink()).toBe(false);
+      expect(marker.mode & 0o777).toBe(0o600);
+      vi.mocked(openSync).mockClear();
+      expect(readStoredResult(workDir, SHA)).toBeNull();
+      expect(openSync).not.toHaveBeenCalled();
+      expect(reusedDocument(readStoredResult(workDir, SHA))).toBeNull();
+    } finally {
+      vi.mocked(rmSync).mockRestore();
+      vi.mocked(openSync).mockRestore();
+      if (existsSync(temporaryPath())) rmSync(temporaryPath());
+    }
+
+    expect(settle(runResult())).toMatchObject({ stored: true });
+    expect(isThere(markerPath)).toBe(false);
+    expect(readStoredResult(workDir, SHA)).toMatchObject({ result: 'pass', unables: 0 });
+    expect(reusedDocument(readStoredResult(workDir, SHA))).not.toBeNull();
+    const before = readFileSync(storedPath(), 'utf8');
+
+    // A marker that was only emptied still hides the new result, and the new bytes stay.
+    writeFileSync(markerPath, '');
+    const realRm = vi.mocked(rmSync).getMockImplementation() as typeof rmSync | undefined;
+    vi.mocked(rmSync).mockImplementation(((...args: Parameters<typeof rmSync>) => {
+      if (args[0] === markerPath) throw new Error('refused');
+      return realRm?.(...args);
+    }) as typeof rmSync);
+    try {
+      expect(settle(runResult())).toMatchObject({ stored: false });
+      expect(readStoredResult(workDir, SHA)).toBeNull();
+      expect(readFileSync(markerPath, 'utf8')).toBe('');
+      expect(readFileSync(storedPath(), 'utf8')).toBe(before);
+    } finally {
+      vi.mocked(rmSync).mockRestore();
+    }
+    rmSync(markerPath);
+
+    // A symlink marker hides the result without opening the result file.
+    const elsewhere = join(workDir, 'elsewhere.json');
+    writeFileSync(elsewhere, before);
+    symlinkSync(elsewhere, markerPath);
+    vi.mocked(openSync).mockClear();
+    expect(readStoredResult(workDir, SHA)).toBeNull();
+    expect(readFileSync(storedPath(), 'utf8')).toBe(before);
+    expect(vi.mocked(openSync).mock.calls.some(([path]) => path === storedPath())).toBe(false);
   });
 });
 
