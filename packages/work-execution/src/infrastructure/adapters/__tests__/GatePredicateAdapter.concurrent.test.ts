@@ -89,7 +89,7 @@ class RecordingExecutor implements CommandExecutorPort {
     if (argv[0] === 'test') {
       return { exitCode: 0, signal: null, stdout: '', stderr: '' };
     }
-    if (argv[0] === 'git') {
+    if (argv.includes('git')) {
       if (this.gitThrows) {
         throw new Error('git transport crashed');
       }
@@ -754,7 +754,7 @@ describe('GatePredicateAdapter static commands before tests', () => {
     async run(argv: readonly string[]): Promise<CommandRunResult> {
       const ok = (stdout: string): CommandRunResult => ({ exitCode: 0, signal: null, stdout, stderr: '' });
       if (argv[0] === 'test') return ok('');
-      if (argv[0] === 'git') {
+      if (argv.includes('git')) {
         return ok(argv.includes('--verify') ? TREE + '\n' : argv.includes('rev-parse') ? HEAD + '\n' : argv.includes('rev-list') ? '2\n' : '');
       }
       const joined = argv.join(' ');

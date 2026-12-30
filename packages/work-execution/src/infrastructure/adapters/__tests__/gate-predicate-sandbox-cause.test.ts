@@ -42,7 +42,7 @@ async function commandResult(
   setup: Setup = {},
 ): Promise<GatePredicateResult> {
   const executor: CommandExecutorPort = {
-    run: async (argv, options) => (argv[0] === 'git' ? git(argv) : answer(argv, options?.input)),
+    run: async (argv, options) => (argv.includes('git') ? git(argv) : answer(argv, options?.input)),
   };
   const { slotPath = '/gate-slot', detached = false } = setup;
   let now = NOW;

@@ -32,7 +32,7 @@ class FakeHost implements CommandExecutorPort {
   private readonly keys = new Map<string, string>();
 
   async run(argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> {
-    if (argv[0] === 'git') return ok(argv.includes('rev-parse') ? HEAD + '\n' : argv.includes('rev-list') ? '1\n' : '');
+    if (argv.includes('git')) return ok(argv.includes('rev-parse') ? HEAD + '\n' : argv.includes('rev-list') ? '1\n' : '');
     if (argv[0] === 'tail') {
       const [ref, stream] = argv[argv.length - 1]!.split('/').slice(-2) as [string, 'stdout' | 'stderr'];
       return ok(this.ends.get(ref.slice(PREFIX.length))?.[stream] ?? '');
