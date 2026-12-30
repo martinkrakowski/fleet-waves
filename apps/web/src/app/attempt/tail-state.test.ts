@@ -507,7 +507,6 @@ describe("tail pane stream", () => {
     const phases = (): unknown[] =>
       react.held.mock.calls.flatMap(([held]) => (typeof held === "number" ? [] : [held.stream.phase]));
     sources[0]?.onopen?.();
-    const [open] = phases();
     sources[0]?.onerror?.();
     sources[0]?.onerror?.();
     // Only the pane's clock runs; no retry of its own waits.
@@ -516,9 +515,9 @@ describe("tail pane stream", () => {
     setTab("visible");
     vi.advanceTimersByTime(300_000);
     expect(sources.map(({ closed }) => closed)).toEqual([false]);
-    expect(phases().slice(1)).not.toContain(open);
+    expect(phases()).toEqual(["open", "offline", "offline"]);
     sources[0]?.onopen?.();
-    expect(phases().at(-1)).toBe(open);
+    expect(phases()).toEqual(["open", "offline", "offline", "open"]);
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
