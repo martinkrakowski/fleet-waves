@@ -330,6 +330,87 @@ describe('ReviewReceipt transport and fallback fields', () => {
       expect(ReviewReceipt.create(lying).error?.message).toBe('ReviewReceipt has an invalid transport');
       expect(() => ReviewReceipt.fromRecord(lying)).toThrow('ReviewReceipt has an invalid transport');
     });
+
+    it('refuses a stateful Proxy that flips reviewerModel between destructuring and validation', () => {
+      const record = baseRecord({ implementerModel: 'model-a', reviewerModel: 'model-a' });
+      let reads = 0;
+      const shifting = new Proxy(record, {
+        get(target, key, receiver) {
+          if (key === 'reviewerModel') {
+            reads += 1;
+            // The snapshot read sees 'model-a'; every later read would see a
+            // distinct-family model, so only a double-read bug accepts it.
+            return reads === 1 ? 'model-a' : 'reviewer-b';
+          }
+          return Reflect.get(target, key, receiver);
+        },
+      });
+      const created = ReviewReceipt.create(shifting);
+      expect(created.success).toBe(false);
+    });
+
+    /** An object whose field `key` answers `first` once and `later` on every read after that. */
+    const shiftingField = <T extends object>(target: T, key: keyof T, first: unknown, later: unknown): T => {
+      let reads = 0;
+      return new Proxy(target, {
+        get(object, name, receiver) {
+          if (name !== String(key)) return Reflect.get(object, name, receiver);
+          reads += 1;
+          return reads === 1 ? first : later;
+        },
+      });
+    };
+
+    it('stores the finding it validated when a finding or the list answers differently later', () => {
+      const finding = baseRecord().findings[0]!;
+      const stored = ReviewReceipt.create(baseRecord({ findings: [shiftingField(finding, 'summary', 'first', '')] }));
+      expect(stored.value?.getFindings()).toEqual([{ ...finding, summary: 'first' }]);
+      const list = shiftingField([finding], 0, finding, { ...finding, severity: 'none' });
+      expect(ReviewReceipt.create(baseRecord({ findings: list })).value?.getFindings()).toEqual([finding]);
+      const invalidFirst = shiftingField([finding], 0, { ...finding, severity: 'none' }, finding);
+      expect(ReviewReceipt.create(baseRecord({ findings: invalidFirst })).success).toBe(false);
+    });
+
+    it('stores the subject it validated when a field of it answers differently later', () => {
+      const record = baseRecord();
+      const subject = {
+        kind: 'attempt' as const, projectId: record.projectId, attemptId: record.attemptId, chainName: null,
+        integrationHeadSha: null, briefPackageDigest: null, baseCommit: null,
+      };
+      const shifting = new Proxy(subject, {
+        get: (target, name, receiver) => (name === 'attemptId' ? 'attempt-of-another' : Reflect.get(target, name, receiver)),
+      });
+      expect(ReviewReceipt.create(baseRecord({ subject: shifting })).value?.toRecord().subject).toEqual(subject);
+    });
+
+    it('refuses an unknown field or invalid result even when a Proxy alters later reads', () => {
+      const record = baseRecord({ result: 'pass' });
+      let reads = 0;
+      const shifting = new Proxy(record, {
+        get(target, key, receiver) {
+          if (key === 'result') {
+            reads += 1;
+            // The snapshot read sees the invalid value; every later read
+            // would see the valid one.
+            return reads === 1 ? 'invalid-value' : 'pass';
+          }
+          return Reflect.get(target, key, receiver);
+        },
+      });
+      expect(ReviewReceipt.create(shifting).success).toBe(false);
+      const smuggled = new Proxy(baseRecord({ result: 'pass' }), {
+        ownKeys(target) {
+          return [...Reflect.ownKeys(target), 'rogueField'];
+        },
+        getOwnPropertyDescriptor(target, key) {
+          if (key === 'rogueField') {
+            return { value: 'x', configurable: true, enumerable: true, writable: true };
+          }
+          return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+      });
+      expect(ReviewReceipt.create(smuggled).success).toBe(false);
+    });
   });
 });
 
