@@ -174,7 +174,6 @@ describe('expireOpenSpawnRuns', () => {
   const stubborn = ['-c', 'trap "" TERM; echo ready; while :; do sleep 0.05; done'];
 
   it('ends every open run as a timeout, a TERM-ignoring child included, and leaves later runs alone', async () => {
-    const startedAt = Date.now();
     const open = [
       runSpawnOutcome('/bin/sleep', ['30'], { timeoutMs: 30_000 }),
       runSpawnOutcome('/bin/sh', stubborn, { timeoutMs: 30_000, killGraceMs: 200 }),
@@ -184,10 +183,19 @@ describe('expireOpenSpawnRuns', () => {
     expireOpenSpawnRuns();
     const later = runSpawnOutcome('/bin/sh', ['-c', 'sleep 0.3; echo done'], { timeoutMs: 10_000 });
     const [plain, ignoring] = await Promise.all(open);
-    expect(plain).toMatchObject({ exitCode: null, signal: 'SIGTERM', error: expect.stringContaining('timeout') });
-    expect(ignoring).toMatchObject({ exitCode: null, signal: 'SIGKILL', stdout: 'ready\n', error: expect.stringContaining('timeout') });
+    // The runs were ended by the call, not by their own 30-second timeout.
+    expect(plain).toMatchObject({
+      exitCode: null,
+      signal: 'SIGTERM',
+      error: expect.stringContaining('ended before its 30000ms timeout'),
+    });
+    expect(ignoring).toMatchObject({
+      exitCode: null,
+      signal: 'SIGKILL',
+      stdout: 'ready\n',
+      error: expect.stringContaining('ended before its 30000ms timeout'),
+    });
     expect(await later).toEqual({ exitCode: 0, signal: null, stdout: 'done\n', stderr: '' });
-    expect(Date.now() - startedAt).toBeLessThan(5_000);
   });
 });
 
@@ -212,26 +220,33 @@ describe('runSpawnOutcome stdio held open', () => {
       'process.stdout.write(String(holder.pid));',
       'setInterval(() => {}, 1000);',
     ].join('');
-    const startedAt = Date.now();
-
     const outcome = await runSpawnOutcome(process.execPath, ['-e', script], {
       timeoutMs: 1_000,
       killGraceMs: 100,
     });
-    const elapsed = Date.now() - startedAt;
     const holderPid = Number(outcome.stdout);
-    if (Number.isInteger(holderPid) && holderPid > 0) {
-      try {
-        process.kill(holderPid, 'SIGKILL');
-      } catch {
-        // The descendant already exited.
+    // The descendant still holds the inherited stdio open: the run settled on
+    // the drain deadline, not on the descendant's exit.
+    let stillAlive = false;
+    try {
+      process.kill(holderPid, 0);
+      stillAlive = true;
+    } catch {
+      stillAlive = false;
+    } finally {
+      if (Number.isInteger(holderPid) && holderPid > 0) {
+        try {
+          process.kill(holderPid, 'SIGKILL');
+        } catch {
+          // The descendant already exited.
+        }
       }
     }
 
     expect(holderPid).toBeGreaterThan(0);
+    expect(stillAlive).toBe(true);
     expect(outcome.exitCode).toBeNull();
     expect(outcome.error).toContain('timeout');
-    expect(elapsed).toBeLessThan(5_000);
   });
 });
 

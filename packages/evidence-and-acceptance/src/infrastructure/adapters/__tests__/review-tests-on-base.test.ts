@@ -64,6 +64,29 @@ const DIFF = [
   "+  it('follows the added rule', () => {});",
 ].join('\n');
 
+/** A diff whose test part adds no quoted title, so no passing title can match it. */
+const DIFF_WITHOUT_QUOTED_TITLES = [
+  'diff --git a/src/rule.ts b/src/rule.ts',
+  '--- a/src/rule.ts',
+  '+++ b/src/rule.ts',
+  '-old',
+  '+new',
+  'diff --git a/src/rule.test.ts b/src/rule.test.ts',
+  '--- a/src/rule.test.ts',
+  '+++ b/src/rule.test.ts',
+  '-  expect(1).toBe(1);',
+  '+  expect(2).toBe(2);',
+].join('\n');
+
+/** A diff that changes no test file at all. */
+const DIFF_WITHOUT_TEST_FILE = [
+  'diff --git a/src/rule.ts b/src/rule.ts',
+  '--- a/src/rule.ts',
+  '+++ b/src/rule.ts',
+  '-old',
+  '+new',
+].join('\n');
+
 const PASS_FIXTURE =
   '{"type":"step_start","part":{"type":"step-start"}}\n' +
   '{"type":"text","part":{"type":"text","text":"```json\\n{\\"verdict\\":\\"PASS\\",\\"findings\\":[]}\\n```\\n"}}\n' +
@@ -188,11 +211,23 @@ vi.mock('@fleet/shared', async () => import(new URL('../../../../../shared/src/i
 
 /** The real location method; its host prints the given texts, one for each command, and then fails. */
 async function realAnswer(...stdout: readonly string[]): Promise<(headSha: string) => Promise<unknown>> {
+  return realAnswerRecording([], ...stdout);
+}
+
+/**
+ * The same method, with every argv it passed to the executor recorded in
+ * `executed`, so that the commands it really ran are visible.
+ */
+async function realAnswerRecording(
+  executed: string[][],
+  ...stdout: readonly string[]
+): Promise<(headSha: string) => Promise<unknown>> {
   const { createBaseTestReader } = (await import(PRODUCER_URL.href)) as Producer;
   let calls = 0;
   return createBaseTestReader({
     executor: {
-      run: async () => {
+      run: async (argv: readonly string[]) => {
+        executed.push([...argv]);
         const text = stdout[calls];
         calls += 1;
         return { exitCode: text === undefined ? 255 : 0, signal: null, stdout: text ?? '', stderr: '' };
@@ -398,11 +433,14 @@ describe('the tests-on-base report of the router', () => {
   });
 
   it('reports no changed test when the judged list is empty and the diff adds no quoted title', async () => {
-    const fixture = makeFixture({ answer: judged([]) });
-    const { prompt, result } = await runReview(fixture, { ...BASE_REQUEST, kind: 'code-review', reservedScope: SCOPE });
-    expect(prompt).toContain('No changed test was seen to pass without the change.');
-    expect(prompt).not.toContain('Passes without the change:');
-    expect(result.result).toBe('pass');
+    // The diff adds no quoted title, so no passing title can be one the change added.
+    for (const answer of [judged([]), judged(['pins the base behaviour'])]) {
+      const fixture = makeFixture({ answer, readDiff: async () => DIFF_WITHOUT_QUOTED_TITLES });
+      const { prompt, result } = await runReview(fixture, { ...BASE_REQUEST, kind: 'code-review', reservedScope: SCOPE });
+      expect(prompt).toContain('No changed test was seen to pass without the change.');
+      expect(prompt).not.toContain('Passes without the change:');
+      expect(result.result).toBe('pass');
+    }
   });
 
   it('passes a not-judged reason of the location through, and a word outside the fixed list reads as unknown', async () => {
@@ -470,8 +508,19 @@ describe('the tests-on-base report of the router', () => {
     });
 
     it('adds nothing when no test file changed', async () => {
-      const prompt = await promptFor(await realAnswer('NONE\n', ''));
-      expect(prompt).toBe(await runTransportDirectly(makeFixture({ head }), request));
+      const executed: string[][] = [];
+      const answer = await realAnswerRecording(executed, 'NONE\n', 'src/rule.ts\0');
+      const fixture = makeFixture({ answer, head, readDiff: async () => DIFF_WITHOUT_TEST_FILE });
+      const { prompt, result } = await runReview(fixture, request);
+      // The real reader ran: it read the recorded job and listed the changed
+      // files, and started nothing, because no changed file was a test.
+      expect(executed.map((argv) => argv[3])).toEqual(['fleet-base-tests-read', 'fleet-base-tests-names']);
+      // One read: the transport's own. The report never adds one.
+      expect(fixture.diffCalls).toEqual([['base-sha', head]]);
+      expect(prompt).toBe(
+        await runTransportDirectly(makeFixture({ head, readDiff: async () => DIFF_WITHOUT_TEST_FILE }), request),
+      );
+      expect(result.result).toBe('pass');
     });
 
     it('prints every reason the location answers as its own word', async () => {
