@@ -590,8 +590,19 @@ const MAX_QUOTA_STDERR_SCAN_CHARS = 16_384;
  * prefixed HTTP 429 status. Bare numbers are never matched: line numbers, pids
  * and byte counts are not quota failures.
  */
-const QUOTA_EXHAUSTED_STDERR_PATTERN =
-  /(?:http(?:\/\d(?:\.\d)?)?|status(?:[ _-]?code)?|code|error)"?[=: ]+429\b|\bresource[_ -]exhausted\b|\b(?:insufficient[_ -]?quota|quota[_ -]?(?:exceeded|exhausted|limit)|out of quota)\b|\brate[_ -]?limit(?:ed)?\b|\btoo many requests\b|\busage exceeded\b/i;
+const QUOTA_EXHAUSTED_STDERR_PATTERNS: readonly RegExp[] = [
+  /(?:http|status|code|error)"?[=: ]+429\b/i,
+  /http\/\d(?:\.\d)?"?[=: ]+429\b/i,
+  /\bresource[_ -]exhausted\b/i,
+  /\binsufficient[_ -]?quota\b/i,
+  /\bquota[_ -]?(?:exceeded|exhausted|limit)\b/i,
+  /\brate[_ -]?limit(?:ed|[_ -](?:exceeded|error|reached))?\b/i,
+  /\b(?:out of quota|too many requests|usage exceeded)\b/i,
+];
+
+function namesExhaustedQuota(text: string): boolean {
+  return QUOTA_EXHAUSTED_STDERR_PATTERNS.some((pattern) => pattern.test(text));
+}
 
 /** Match quota text only in the head and tail windows of a bounded stderr. */
 function isQuotaExhaustedStderr(stderr: string | null): boolean {
@@ -599,11 +610,11 @@ function isQuotaExhaustedStderr(stderr: string | null): boolean {
     return false;
   }
   if (stderr.length <= MAX_QUOTA_STDERR_SCAN_CHARS) {
-    return QUOTA_EXHAUSTED_STDERR_PATTERN.test(stderr);
+    return namesExhaustedQuota(stderr);
   }
   return (
-    QUOTA_EXHAUSTED_STDERR_PATTERN.test(stderr.slice(0, MAX_TRANSPORT_STDERR_BYTES)) ||
-    QUOTA_EXHAUSTED_STDERR_PATTERN.test(stderr.slice(-MAX_QUOTA_STDERR_SCAN_CHARS))
+    namesExhaustedQuota(stderr.slice(0, MAX_TRANSPORT_STDERR_BYTES)) ||
+    namesExhaustedQuota(stderr.slice(-MAX_QUOTA_STDERR_SCAN_CHARS))
   );
 }
 
