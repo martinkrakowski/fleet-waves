@@ -21,7 +21,7 @@ const DELETE_TIMEOUT_MS = 300_000;
 /** The end of the name of a ref that keeps a base: the branch, and the name made from the folder's path. */
 const KEPT_BASE = /^\/(.+)\/([0-9a-f]{32})$/;
 /** The names `receiveLaneCommit` gives its folders: the lane's key and a random id. */
-const RECEIVE_FOLDER = String.raw`.*/[0-9a-f]{32}-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}`;
+const RECEIVE_FOLDER = '.*/[0-9a-f]{32}-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}';
 
 export async function listLaneBases(
   executor: CommandExecutorPort,
