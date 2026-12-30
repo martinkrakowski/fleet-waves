@@ -23,7 +23,7 @@ const attempt = {
 };
 
 describe('the parked-worktree release without a lane archive', () => {
-  it('a release wired without an archive can put saved edits back', async () => {
+  it('a release wired without an archive can put saved edits back and work on a lane repository', async () => {
     const useCase = buildWorktreeRelease({
       runRepo: { list: async () => [run], get: async () => run },
       runJournal: { listForRun: async () => [laneRunConductEntry('01JB0000000000000000000002', RUN, 'parked', PARKED_AT)] },
@@ -56,5 +56,8 @@ describe('the parked-worktree release without a lane archive', () => {
     const { savedEdits } = (useCase as unknown as { deps: { savedEdits?: Record<string, unknown> } }).deps;
     expect(typeof savedEdits?.['applySavedPatch']).toBe('function');
     expect(typeof savedEdits?.['revertSavedPatch']).toBe('function');
+    const { laneRepository } = (useCase as unknown as { deps: { laneRepository?: Record<string, unknown> } }).deps;
+    expect(typeof laneRepository?.['secureLaneWork']).toBe('function');
+    expect(typeof laneRepository?.['releaseLaneBase']).toBe('function');
   });
 });
