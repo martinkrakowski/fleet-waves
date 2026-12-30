@@ -35,11 +35,13 @@ vi.mock('../ssh-binary.js', () => ({
 }));
 
 import type { FleetInstallation, ForgeSectionV2 } from '@fleet/installation';
-import type { AttemptRunnerRecord } from '@fleet/work-execution';
+import { SshExecutor, type AttemptRunnerRecord } from '@fleet/work-execution';
 
 import { createFleetCliRuntime } from '../composition.js';
+import { fetchCommitArgs } from '../composition/lane-push-source.js';
 
 const WORKTREE_PATH = '/nonexistent/remote/worktree';
+const CLONE_PATH = '/srv/fleet/clone';
 const EXPECTED_HEAD = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const OTHER_HEAD = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 const BRANCH = 'feat/lane-1';
@@ -116,10 +118,25 @@ async function saveAttempt(
     updatedAtIso: '2026-10-31T00:00:00Z',
     status: 'active',
     defaultBranch: null,
-    clones: {},
+    clones: { 'lane-host': { path: CLONE_PATH, worktreeRoot: '/srv/fleet/worktrees' } },
     gateProcedures: [],
     defaultAllowedPathPrefixes: [],
     lastProbe: null,
+  });
+  await runtime.execution.workOrderRepository.saveWorkOrder({
+    id: 'wo-1',
+    projectId: 'proj-1',
+    taskId: 'task-1',
+    laneId: 'lane-1',
+    repository: 'https://github.com/example/repo',
+    baseCommit: EXPECTED_HEAD,
+    ownedPaths: ['src'],
+    policyRevision: 'pol-1',
+    prerequisiteWorkOrderIds: [],
+    state: 'approved',
+    revision: 0,
+    createdAtIso: '2026-10-31T00:00:00Z',
+    updatedAtIso: '2026-10-31T00:00:00Z',
   });
   await runtime.execution.attemptRepository.saveAttempt({
     id: 'att-sec-1b-1',
@@ -161,10 +178,18 @@ describe('forge head verification resolves the recorded host through the helper'
     // The legacy route reads FLEET_WORKTREE_SSH_HOST when no host is configured; keep the shell's value out.
     vi.stubEnv('FLEET_WORKTREE_SSH_HOST', '');
     vi.stubEnv('FLEET_FORGE_PUSH_ORIGIN', '');
+    // The questions asked on the worktree's host: the folder is a worktree of the recorded clone.
+    vi.spyOn(SshExecutor.prototype, 'run').mockImplementation(async (argv) => ({
+      exitCode: 0,
+      signal: null,
+      stdout: argv.includes('--git-common-dir') ? `\n${CLONE_PATH}/.git\n` : '',
+      stderr: '',
+    }));
   });
 
   afterEach(() => {
     vi.unstubAllEnvs();
+    vi.restoreAllMocks();
   });
 
   it('refuses an alias-only record whose alias matches no installation host (fails before the change)', async () => {
@@ -244,13 +269,7 @@ describe('forge head verification resolves the recorded host through the helper'
       ],
       [
         'git',
-        [
-          'fetch',
-          '--force',
-          '--',
-          `lane.example:${WORKTREE_PATH}`,
-          `${EXPECTED_HEAD}:refs/heads/${BRANCH}`,
-        ],
+        fetchCommitArgs(`lane.example:${CLONE_PATH}`, EXPECTED_HEAD, BRANCH),
         expect.any(Function),
       ],
       [
@@ -471,13 +490,7 @@ describe('forge head verification resolves the recorded host through the helper'
       ],
       [
         'git',
-        [
-          'fetch',
-          '--force',
-          '--',
-          `lane.example:${WORKTREE_PATH}`,
-          `${EXPECTED_HEAD}:refs/heads/${BRANCH}`,
-        ],
+        fetchCommitArgs(`lane.example:${CLONE_PATH}`, EXPECTED_HEAD, BRANCH),
         expect.any(Function),
       ],
       [

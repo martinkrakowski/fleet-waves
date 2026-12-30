@@ -1585,6 +1585,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     runGitCommand,
     issuePolicyForgeGrantUseCase,
     issueMergeGrantUseCase,
+    profileRead,
   });
 
   // CO24f: the attempt facts live behind the execution stack's repositories,

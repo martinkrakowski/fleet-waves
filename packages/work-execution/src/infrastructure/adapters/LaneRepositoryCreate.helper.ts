@@ -1,0 +1,238 @@
+/**
+ * Making a lane repository.
+ *
+ * It is built in a folder of its own next to the lane path, under a name nothing else uses, checked there, and then
+ * renamed. A rename is one step, so whatever is at the lane path is either complete or not from here.
+ *
+ * The lane repository borrows the clone's objects (`objects/info/alternates`) and, when the clone is shallow, its
+ * list of commits without parents; without that list git reports the borrowed history as damaged.
+ */
+
+import { randomUUID } from 'node:crypto';
+
+import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
+import type { LaneRepositoryTarget } from '../../application/ports/out/LaneRepositoryPort.out-port.js';
+import { STATUS_NESTED_GIT_ARG } from '@fleet/hostd-protocol';
+import { checkCloneConfigTrusted, nestedRepositoryState, pinnedLocalGitArgv } from './GitClonePinning.helper.js';
+import {
+  LANE_GIT_TIMEOUT_MS,
+  LANE_LEFTOVER_MINUTES,
+  answered,
+  ask,
+  laneKey,
+  notKnown,
+  objectType,
+  pathIsFree,
+  physicalLanePath,
+  readCloneFolders,
+  readLaneRefs,
+  readRefs,
+  refuse,
+  requireTrustedClone,
+  succeed,
+  type CloneFolders,
+  type LanePath,
+} from './LaneRepositoryGit.helper.js';
+
+const CHECKOUT_TIMEOUT_MS = 300_000;
+const MAIN_REF = 'refs/remotes/origin/main';
+const COMMITTER_KEYS = '^(user|author|committer)\\.(name|email)$';
+
+/** Leftovers of stopped calls for the same lane. `find` does not follow links. */
+const SWEEP_ARGV = (folder: string, prefix: string): string[] => [
+  'find', folder, '-mindepth', '1', '-maxdepth', '1', '-name', `${prefix}*`, '-mmin', `+${LANE_LEFTOVER_MINUTES}`,
+  '-exec', 'rm', '-rf', '--', '{}', '+',
+];
+const BORROW_SCRIPT =
+  'printf "%s\\n" "$2" > "$1/objects/info/alternates" || exit 1; if [ -e "$3" ]; then cp -- "$3" "$1/shallow"; fi';
+
+/** Let the git folder use the clone's objects and know which of its commits have no parents there. */
+export async function borrowHistory(executor: CommandExecutorPort, gitDir: string, clone: CloneFolders): Promise<void> {
+  await succeed(executor, ['sh', '-c', BORROW_SCRIPT, 'fleet-borrow', gitDir, clone.objects, clone.shallow], 'borrow');
+}
+
+/** Exit 0: `.git` and its parts are plain, and exactly the clone's objects are borrowed. */
+const OWN_REPOSITORY_SCRIPT =
+  'cd -P -- "$1" && [ "$(pwd -P)" = "$1" ] && [ ! -L .git ] && [ -d .git ] || exit 1; ' +
+  'for p in objects refs objects/info; do [ ! -L ".git/$p" ] && [ -d ".git/$p" ] || exit 1; done; ' +
+  'for p in HEAD config index objects/info/alternates; do [ ! -L ".git/$p" ] && [ -f ".git/$p" ] || exit 1; done; ' +
+  '[ "$(cat .git/objects/info/alternates)" = "$2" ] || exit 1';
+
+/** Whether the folder is this lane's repository as it was made: nothing committed, changed or added since. */
+async function isAsMade(
+  executor: CommandExecutorPort,
+  path: string,
+  target: LaneRepositoryTarget,
+  clone: CloneFolders,
+): Promise<boolean> {
+  if (!(await ask(executor, ['sh', '-c', OWN_REPOSITORY_SCRIPT, 'fleet-own', path, clone.objects], 'lane-folder'))) {
+    return false;
+  }
+  const config = await checkCloneConfigTrusted(executor, path, LANE_GIT_TIMEOUT_MS, target.repositoryAddress);
+  if (config.outcome === 'unknown') {
+    throw notKnown('lane-config-unread');
+  }
+  if (config.outcome === 'refused') {
+    return false;
+  }
+  const refs = await readRefs(executor, path, [], 'lane-refs');
+  if (
+    refs.size !== 2 ||
+    refs.get(MAIN_REF) !== target.baseCommit ||
+    refs.get(`refs/heads/${target.branchName}`) !== target.baseCommit
+  ) {
+    return false;
+  }
+  const head = await answered(executor, pinnedLocalGitArgv(path, ['symbolic-ref', '-q', 'HEAD']), 'lane-head');
+  if (head.exitCode !== 0 || head.stdout !== `refs/heads/${target.branchName}\n`) {
+    return false;
+  }
+  const nested = await nestedRepositoryState(executor, path, LANE_GIT_TIMEOUT_MS);
+  if (nested === 'unknown') {
+    throw notKnown('lane-index-unread');
+  }
+  const status = await succeed(
+    executor,
+    pinnedLocalGitArgv(path, ['--no-optional-locks', 'status', '--porcelain', '--untracked-files=all', STATUS_NESTED_GIT_ARG]),
+    'lane-status',
+  );
+  return nested === 'absent' && status === '';
+}
+
+/** The committer settings the clone carries itself; those of the user or the host reach the lane as before. */
+async function copyCommitter(executor: CommandExecutorPort, clonePath: string, lanePath: string): Promise<void> {
+  const read = await answered(
+    executor, pinnedLocalGitArgv(clonePath, ['config', '-z', '--local', '--get-regexp', COMMITTER_KEYS]), 'committer',
+  );
+  // Exit 1: the clone has none.
+  if (read.exitCode !== 0 && read.exitCode !== 1) {
+    throw notKnown('committer-failed');
+  }
+  for (const entry of read.stdout.split('\0').filter((line) => line !== '')) {
+    const cut = entry.indexOf('\n');
+    if (cut > 0) {
+      await succeed(
+        executor, pinnedLocalGitArgv(lanePath, ['config', '--local', '--', entry.slice(0, cut), entry.slice(cut + 1)]), 'committer',
+      );
+    }
+  }
+}
+
+/** Build the repository in `staging`. */
+async function build(
+  executor: CommandExecutorPort,
+  staging: LanePath,
+  target: LaneRepositoryTarget,
+  clone: CloneFolders,
+): Promise<void> {
+  const { baseCommit, branchName } = target;
+  await succeed(
+    executor,
+    // An empty template: no hooks and no other files of the host.
+    pinnedLocalGitArgv(staging.parent, [
+      'init', '--quiet', '--template=', `--object-format=${baseCommit.length === 64 ? 'sha256' : 'sha1'}`,
+      `--initial-branch=${branchName}`, '--', staging.path,
+    ]),
+    'init',
+  );
+  await borrowHistory(executor, `${staging.path}/.git`, clone);
+  await succeed(executor, pinnedLocalGitArgv(staging.path, ['remote', 'add', '--', 'origin', target.repositoryAddress]), 'origin');
+  await copyCommitter(executor, target.clonePath, staging.path);
+  await succeed(executor, pinnedLocalGitArgv(staging.path, ['update-ref', '--stdin']), 'refs', {
+    input: `create ${MAIN_REF} ${baseCommit}\ncreate refs/heads/${branchName} ${baseCommit}\n`,
+  });
+  await succeed(
+    executor,
+    pinnedLocalGitArgv(staging.path, ['checkout', '--quiet', '--force', '--no-recurse-submodules', branchName, '--']),
+    'checkout',
+    { timeoutMs: CHECKOUT_TIMEOUT_MS },
+  );
+  if (!(await isAsMade(executor, staging.path, target, clone))) {
+    throw notKnown('checkout-not-clean');
+  }
+}
+
+/** Build next to the lane path, then put the result there in one step. */
+async function buildAndPlace(
+  executor: CommandExecutorPort,
+  lane: LanePath,
+  target: LaneRepositoryTarget,
+  clone: CloneFolders,
+): Promise<void> {
+  const prefix = `.fleet-new-${laneKey(lane.path)}-`;
+  await succeed(executor, SWEEP_ARGV(lane.parent, prefix), 'sweep');
+  const name = prefix + randomUUID();
+  const staging: LanePath = { parent: lane.parent, name, path: `${lane.parent}/${name}` };
+  let placed = false;
+  try {
+    await build(executor, staging, target, clone);
+    // -T: an existing folder is never moved into, and one with content is never replaced.
+    placed = (await answered(executor, ['mv', '-T', '--', staging.path, lane.path], 'place')).exitCode === 0;
+  } finally {
+    if (!placed) {
+      await executor.run(['rm', '-rf', '--', staging.path], { timeoutMs: LANE_GIT_TIMEOUT_MS }).catch(() => undefined);
+    }
+  }
+  if (!placed) {
+    throw (await pathIsFree(executor, lane.path)) ? notKnown('place-failed') : refuse('path-exists-other');
+  }
+}
+
+export async function createLaneRepository(
+  executor: CommandExecutorPort,
+  target: LaneRepositoryTarget,
+): Promise<{ readonly outcome: 'created' | 'already-created' }> {
+  await requireTrustedClone(executor, target);
+  const lane = await physicalLanePath(executor, target);
+  const clone = await readCloneFolders(executor, target.clonePath);
+  const type = await objectType(executor, target.clonePath, target.baseCommit, 'base');
+  if (type !== 'commit') {
+    throw refuse(type === null ? 'base-missing' : 'not-a-commit');
+  }
+  const refs = await readLaneRefs(executor, target, lane.path);
+  if (!(await pathIsFree(executor, lane.path))) {
+    if (refs.kept === target.baseCommit && (await isAsMade(executor, lane.path, target, clone))) {
+      return { outcome: 'already-created' };
+    }
+    throw refuse('path-exists-other');
+  }
+  if (refs.tip !== undefined) {
+    throw refuse('branch-exists');
+  }
+  if (refs.usedElsewhere) {
+    throw refuse('branch-in-use');
+  }
+  if (refs.kept !== undefined && refs.kept !== target.baseCommit) {
+    throw refuse('base-differs');
+  }
+  if (refs.kept === undefined) {
+    // The only write to the clone. The zero id: only a ref that is not there yet is made.
+    await succeed(
+      executor,
+      pinnedLocalGitArgv(target.clonePath, ['update-ref', refs.keepRef, target.baseCommit, '0'.repeat(target.baseCommit.length)]),
+      'keep-base',
+    );
+  }
+  await buildAndPlace(executor, lane, target, clone);
+  return { outcome: 'created' };
+}
+
+export async function releaseLaneBase(
+  executor: CommandExecutorPort,
+  target: LaneRepositoryTarget,
+): Promise<{ readonly outcome: 'released' | 'already-released' }> {
+  await requireTrustedClone(executor, target);
+  const lane = await physicalLanePath(executor, target);
+  if (!(await pathIsFree(executor, lane.path))) {
+    throw refuse('lane-still-there');
+  }
+  const { keepRef, kept } = await readLaneRefs(executor, target, lane.path);
+  if (kept === undefined) {
+    return { outcome: 'already-released' };
+  }
+  if (kept !== target.baseCommit) {
+    throw refuse('base-differs');
+  }
+  await succeed(executor, pinnedLocalGitArgv(target.clonePath, ['update-ref', '-d', keepRef, kept]), 'release-base');
+  return { outcome: 'released' };
+}

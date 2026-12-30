@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import type { CommandExecutorPort, GhInvocationResult } from '@fleet/work-execution';
-import { isSafeSshHost, noteForgeCall, sshHostOf } from '@fleet/work-execution';
+import { RECORDED_OBJECTS_GIT_ENV_VARS, isSafeSshHost, noteForgeCall, sshHostOf } from '@fleet/work-execution';
 import { GH_BINARY_CANDIDATES, resolveGhBinary } from '../gh-binary.js';
 import { SSH_BINARY_CANDIDATES, resolveSshBinary } from '../ssh-binary.js';
 
@@ -234,6 +234,14 @@ const GIT_COMMAND_TIMEOUT_MS = 120_000;
 /** The ssh command git uses when the environment names none. */
 const GIT_NON_INTERACTIVE_SSH_COMMAND = 'ssh -o BatchMode=yes -o ConnectTimeout=15';
 
+/** Every commit is read as it was recorded: no replace refs and no grafts of the local repository. */
+const RECORDED_OBJECTS_ENV: Readonly<Record<string, string>> = Object.fromEntries(
+  RECORDED_OBJECTS_GIT_ENV_VARS.map((setting) => {
+    const cut = setting.indexOf('=');
+    return [setting.slice(0, cut), setting.slice(cut + 1)];
+  }),
+);
+
 /**
  * Run one local git command, resolving with stdout or rejecting on failure.
  * The command is bounded by a timeout and never prompts: terminal prompts are
@@ -248,7 +256,7 @@ export function runGitCommand(
   } = {},
 ): Promise<string> {
   const base = options.env ?? process.env;
-  const env: NodeJS.ProcessEnv = { ...base, GIT_TERMINAL_PROMPT: '0' };
+  const env: NodeJS.ProcessEnv = { ...base, ...RECORDED_OBJECTS_ENV, GIT_TERMINAL_PROMPT: '0' };
   if (base.GIT_SSH_COMMAND === undefined) {
     env.GIT_SSH_COMMAND = options.sshCommand ?? GIT_NON_INTERACTIVE_SSH_COMMAND;
   }

@@ -9,9 +9,11 @@ import {
   type CommandRunResult,
   type ExecutorForHost,
   type ForgeActionRequest,
+  type WorkOrderRecord,
 } from '@fleet/work-execution';
 
 import type { RecordedHeadRoute } from '../composition.js';
+import { fetchCommitArgs } from './lane-push-source.js';
 import {
   assertSafeBranchName,
   assertUsableRelayPath,
@@ -48,6 +50,7 @@ const BRANCH = 'fleet/run-7';
 const BARE = '/srv/relay/proj.git';
 const SSH_ALIAS = 'lane-ssh';
 const CONTAINER_WORKTREE = '/container/clone/wt';
+const CLONE = '/srv/projects/clone';
 
 const AGY_RUNNER: AttemptRunnerRecord = {
   kind: 'agy',
@@ -104,6 +107,12 @@ function makeAttempt(id: string, runner: AttemptRunnerRecord | null, withHandoff
   };
 }
 
+const WORK_ORDER = {
+  id: 'wo-1', projectId: 'proj-1', taskId: 't-1', laneId: 'lane-1', repository: 'repo', baseCommit: '0'.repeat(40),
+  ownedPaths: ['src'], policyRevision: 'pol-1', prerequisiteWorkOrderIds: [], state: 'approved', revision: 0,
+  createdAtIso: '2026-12-01T10:00:00Z', updatedAtIso: '2026-12-01T10:00:00Z',
+} as WorkOrderRecord;
+
 function runResult(overrides: Partial<CommandRunResult> = {}): CommandRunResult {
   return { exitCode: 0, signal: null, stdout: `${HEAD_A}\n`, stderr: '', ...overrides };
 }
@@ -113,6 +122,18 @@ function makeExecutor(
 ): CommandExecutorPort & { run: ReturnType<typeof vi.fn> } {
   const run = vi.fn(async () => (typeof result === 'function' ? await result() : result));
   return { run } as unknown as CommandExecutorPort & { run: ReturnType<typeof vi.fn> };
+}
+
+/** Answers the questions a push asks on the worktree's host: the folder is a worktree of the clone. */
+function cloneExecutor(): ReturnType<typeof makeExecutor> {
+  const run = vi.fn(async (argv: readonly string[]) =>
+    runResult({ stdout: argv.includes('--git-common-dir') ? `\n${CLONE}/.git\n` : '' }));
+  return { run } as unknown as ReturnType<typeof makeExecutor>;
+}
+
+/** The commit is fetched by its id from the clone, never from the lane folder. */
+function fetchFromClone(alias: string): string[] {
+  return fetchCommitArgs(`${alias}:${CLONE}`, HEAD_A, BRANCH);
 }
 
 function request(kind: ForgeActionRequest['kind'], overrides: Partial<ForgeActionRequest> = {}, attemptId = 'att-1'): ForgeActionRequest {
@@ -152,6 +173,7 @@ function directHarness(options: {
   readonly relayExecutor?: ReturnType<typeof makeExecutor>;
   readonly resolution?: (recorded: unknown) => unknown;
   readonly worktreeSshHost?: string;
+  readonly clonePath?: string;
 }): DirectHarness {
   const relayExecutor = options.relayExecutor ?? makeExecutor();
   const executorForRecordedHost = vi.fn(
@@ -175,6 +197,7 @@ function directHarness(options: {
     readGitHeadLocally,
     runGitCommand,
     ...(options.resolveRelayTarget === undefined ? {} : { resolveRelayTarget: options.resolveRelayTarget }),
+    ...(options.clonePath === undefined ? {} : { resolveLaneClone: async () => options.clonePath ?? null }),
   });
   return {
     verify,
@@ -197,6 +220,7 @@ function expectNoContainerTouch(harness: DirectHarness): void {
 interface ComposedHarness {
   readonly forgeAction: ReturnType<typeof composeExecutionHosts>['forgeAction'];
   readonly attemptRepository: ReturnType<typeof composeExecutionHosts>['attemptRepository'];
+  readonly workOrderRepository: ReturnType<typeof composeExecutionHosts>['workOrderRepository'];
   readonly relayExecutor: ReturnType<typeof makeExecutor>;
   readonly runGitCommand: ReturnType<typeof vi.fn>;
   readonly runGh: ReturnType<typeof vi.fn>;
@@ -242,12 +266,16 @@ function composedHarness(options: {
     readGitHead,
     headRouteForExecutor: () => options.route ?? { route: 'ssh', alias: SSH_ALIAS },
     runGitCommand,
+    profileRead: {
+      readProjectProfile: async () => ({ clones: { 'agy-lanes': { path: CLONE, worktreeRoot: '/container' } } }) as never,
+    },
     ...(options.resolveRelayTarget === undefined ? {} : { resolveRelayTarget: options.resolveRelayTarget }),
   };
   const composed = composeExecutionHosts(input);
   return {
     forgeAction: composed.forgeAction,
     attemptRepository: composed.attemptRepository,
+    workOrderRepository: composed.workOrderRepository,
     relayExecutor,
     runGitCommand,
     runGh,
@@ -714,7 +742,8 @@ describe('agy relay head verification and push', () => {
 
   it('an agy attempt whose worktree another host holds verifies HEAD there and pushes it', async () => {
     const attempt = makeAttempt('att-1', AGY_RUNNER, false);
-    const composed = composedHarness({});
+    const composed = composedHarness({ relayExecutor: cloneExecutor() });
+    await composed.workOrderRepository.saveWorkOrder(WORK_ORDER);
     hostMock.resolve = () => ({
       ok: true,
       executor: composed.relayExecutor,
@@ -727,9 +756,8 @@ describe('agy relay head verification and push', () => {
 
     expect(result).toEqual({ outcome: 'executed', pullRequestNumber: 12, headSha: HEAD_A });
     expect(composed.readGitHeadOverSsh).toHaveBeenCalledWith(CONTAINER_WORKTREE, SSH_ALIAS);
-    expect(composed.relayExecutor.run).not.toHaveBeenCalled();
     expect(composed.runGitCommand.mock.calls).toEqual([
-      [['fetch', '--force', '--', `${SSH_ALIAS}:${CONTAINER_WORKTREE}`, `${HEAD_A}:refs/heads/${BRANCH}`]],
+      [fetchFromClone(SSH_ALIAS)],
       [['push', '-f', 'origin', `${HEAD_A}:refs/heads/${BRANCH}`]],
     ]);
   });
@@ -780,21 +808,24 @@ describe('agy relay head verification and push', () => {
     expect(composed.runGh).not.toHaveBeenCalled();
   });
 
-  it('opencode and legacy attempts keep existing worktree head check and seed behaviour unchanged', async () => {
+  it('opencode and legacy attempts check HEAD in the worktree and push from the clone', async () => {
     const opencodeAttempt = makeAttempt('att-1', LANE_HOST, false);
     const resolveRelayTarget = vi.fn(() => relayOf());
-    const opencode = directHarness({ attempt: opencodeAttempt, resolveRelayTarget });
+    const opencode = directHarness({
+      attempt: opencodeAttempt, resolveRelayTarget, relayExecutor: cloneExecutor(), clonePath: CLONE,
+    });
     await expect(opencode.verify(BRANCH, request('push-and-open-pr'))).resolves.toBe(HEAD_A);
     expect(resolveRelayTarget).not.toHaveBeenCalled();
     expect(opencode.executorForRecordedHost).toHaveBeenCalledWith(LANE_HOST);
-    expect(opencode.relayExecutor.run).not.toHaveBeenCalled();
     expect(opencode.readGitHeadOverSsh).toHaveBeenCalledWith(CONTAINER_WORKTREE, SSH_ALIAS);
     expect(opencode.runGitCommand.mock.calls).toEqual([
-      [['fetch', '--force', '--', `${SSH_ALIAS}:${CONTAINER_WORKTREE}`, `${HEAD_A}:refs/heads/${BRANCH}`]],
+      [fetchFromClone(SSH_ALIAS)],
       [['push', '-f', 'origin', `${HEAD_A}:refs/heads/${BRANCH}`]],
     ]);
 
-    const opencodeToPr = directHarness({ attempt: opencodeAttempt });
+    const opencodeToPr = directHarness({
+      attempt: opencodeAttempt, relayExecutor: cloneExecutor(), clonePath: CLONE,
+    });
     await expect(opencodeToPr.verify(BRANCH, request('push-to-pr'))).resolves.toBe(HEAD_A);
     expect(opencodeToPr.runGitCommand.mock.calls[1]).toEqual([['push', 'origin', `${HEAD_A}:refs/heads/${BRANCH}`]]);
 
@@ -812,16 +843,35 @@ describe('agy relay head verification and push', () => {
       attempt: legacyAttempt,
       worktreeSshHost: 'legacy-host',
       resolveRelayTarget,
-      resolution: () => ({ ok: true, executor: makeExecutor() }),
+      clonePath: CLONE,
+      resolution: () => ({ ok: true, executor: cloneExecutor() }),
     });
     await expect(legacy.verify(BRANCH, request('push-and-open-pr'))).resolves.toBe(HEAD_A);
     expect(resolveRelayTarget).not.toHaveBeenCalled();
     expect(legacy.executorForRecordedHost).toHaveBeenCalledWith(null);
     expect(legacy.readGitHead).toHaveBeenCalledWith(CONTAINER_WORKTREE, 'legacy-host');
     expect(legacy.runGitCommand.mock.calls).toEqual([
-      [['fetch', '--force', '--', `legacy-host:${CONTAINER_WORKTREE}`, `${HEAD_A}:refs/heads/${BRANCH}`]],
+      [fetchFromClone('legacy-host')],
       [['push', '-f', 'origin', `${HEAD_A}:refs/heads/${BRANCH}`]],
     ]);
+  });
+});
+
+describe('push from the clone', () => {
+  it('pushes nothing when no clone is recorded for the attempt', async () => {
+    const harness = directHarness({ attempt: makeAttempt('att-1', LANE_HOST, false), relayExecutor: cloneExecutor() });
+    await expect(harness.verify(BRANCH, request('push-and-open-pr'))).rejects.toThrow('no clone is recorded');
+    expect(harness.runGitCommand).not.toHaveBeenCalled();
+  });
+
+  it('pushes nothing over an unsafe ssh host and asks that host nothing', async () => {
+    const harness = directHarness({
+      attempt: makeAttempt('att-1', LANE_HOST, false), relayExecutor: cloneExecutor(), clonePath: CLONE,
+      route: { route: 'ssh', alias: '-oProxyCommand=x' },
+    });
+    await expect(harness.verify(BRANCH, request('push-and-open-pr'))).rejects.toThrow('unsafe SSH host');
+    expect(harness.relayExecutor.run).not.toHaveBeenCalled();
+    expect(harness.runGitCommand).not.toHaveBeenCalled();
   });
 });
 

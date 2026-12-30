@@ -10,7 +10,7 @@ import { types } from 'node:util';
 
 import { describe, expect, it } from 'vitest';
 
-import { performMergeLiveAction } from '../merge-pass/live-actions.js';
+import { isSameEntry, performMergeLiveAction } from '../merge-pass/live-actions.js';
 import type { MergeLiveActionDependencies, MergeLiveActionRequest } from '../merge-pass/live-actions.js';
 import type { LaneRunJournalAppendResult, LaneRunJournalPort } from '../../ports/out/LaneRunJournalPort.out-port.js';
 import type {
@@ -23,9 +23,17 @@ import type {
   MergeContextSnapshot,
   ReadForgeMergeResult,
 } from '../../ports/out/ForgeMergeReadPort.out-port.js';
-import type { LaneRunJournalEntryRecord, LaneRunJournalOutcome } from '../../../domain/lane-run-journal.js';
-import { LANE_RUN_JOURNAL_ENTRY_VERSION } from '../../../domain/lane-run-journal.js';
+import type {
+  LaneRunGateFailure,
+  LaneRunJournalEntryRecord,
+  LaneRunJournalOutcome,
+} from '../../../domain/lane-run-journal.js';
+import {
+  LANE_RUN_JOURNAL_ENTRY_VERSION,
+  LANE_RUN_JOURNAL_SCHEMA_VERSION,
+} from '../../../domain/lane-run-journal.js';
 import { prepareLaneRunJournalAppend } from '../../../domain/lane-run-journal.js';
+import type { PremergeCarry } from '../../../domain/receipt-carry.js';
 import type { MergeQueueEntryRecord } from '../../../domain/merge-queue-records.js';
 import { MERGE_QUEUE_ENTRY_VERSION } from '../../../domain/merge-queue-records.js';
 
@@ -680,6 +688,132 @@ describe('performMergeLiveAction never throws and never acts twice (DT9b fix rou
     const result = await performMergeLiveAction(deps, makeRequest());
     expect(result).toEqual({ outcome: 'unavailable', journalKey: KEY_MERGE_PR, reasonCode: 'journal-unavailable' });
     expect(forgeAction.requests).toHaveLength(0);
+  });
+
+  it('fails closed when the journal returns an entry differing in digest, reasonKind, linkedId, carry, or gateFailure', async () => {
+    const cases: readonly {
+      readonly append: 1 | 2;
+      readonly patch: Record<string, unknown>;
+      readonly forgeCalls: number;
+    }[] = [
+      { append: 1, patch: { digest: 'd'.repeat(64) }, forgeCalls: 0 },
+      { append: 1, patch: { digest: null }, forgeCalls: 0 },
+      { append: 1, patch: { carry: null }, forgeCalls: 0 },
+      { append: 2, patch: { reasonKind: 'other' }, forgeCalls: 1 },
+      { append: 2, patch: { linkedId: '01JB00000000000000000000ZZ' }, forgeCalls: 1 },
+      { append: 2, patch: { gateFailure: null }, forgeCalls: 1 },
+    ];
+    for (const testCase of cases) {
+      const { journal, forgeAction, deps } = build();
+      const realAppend = journal.append.bind(journal);
+      let appends = 0;
+      journal.append = async (entry) => {
+        appends += 1;
+        const answer = await realAppend(entry);
+        return appends === testCase.append && answer.outcome === 'appended'
+          ? { outcome: 'appended', entry: { ...answer.entry, ...testCase.patch } }
+          : answer;
+      };
+      expect(await performMergeLiveAction(deps, makeRequest())).toEqual({
+        outcome: 'unavailable',
+        journalKey: KEY_MERGE_PR,
+        reasonCode: 'journal-unavailable',
+      });
+      expect(forgeAction.requests).toHaveLength(testCase.forgeCalls);
+    }
+  });
+
+  it('compares every journal entry field including digest, carry, gateFailure, and stamped schemaVersion', async () => {
+    const baseIntent = (): LaneRunJournalEntryRecord => ({
+      version: LANE_RUN_JOURNAL_ENTRY_VERSION,
+      entryId: '01JB00000000000000000000AA',
+      kind: 'intent',
+      key: KEY_MERGE_PR,
+      runId: null,
+      recordedAtIso: NOW_ISO,
+      mode: null,
+      expectedRevision: null,
+      mintedId: '01JB00000000000000000000AB',
+      outcome: null,
+      reasonCode: null,
+      detail: null,
+      grantId: null,
+      state: null,
+    });
+    const baseResult = (): LaneRunJournalEntryRecord => ({
+      ...baseIntent(),
+      kind: 'result',
+      mintedId: null,
+      outcome: 'completed',
+      grantId: GRANT_ID,
+    });
+    const carry = (): PremergeCarry => ({
+      attemptId: 'attempt-example-1',
+      fromHeadSha: HEAD,
+      toHeadSha: OTHER_HEAD,
+      mainParentSha: HEAD,
+      mainRangeBaseSha: OTHER_HEAD,
+      changedPaths: ['packages/a.ts', 'packages/b.ts'],
+      decidedAtIso: NOW_ISO,
+      reason: 'base-merge-clean',
+    });
+    const gateFailure = (): LaneRunGateFailure => ({
+      name: 'command 1: yarn test',
+      exitCode: 1,
+      cause: null,
+      durationMs: 12,
+      outputDigest: 'e'.repeat(64),
+      outputTail: 'failed',
+    });
+
+    expect(isSameEntry(baseIntent(), baseIntent())).toBe(true);
+    expect(isSameEntry({ ...baseIntent(), digest: 'd'.repeat(64) }, baseIntent())).toBe(false);
+    expect(isSameEntry({ ...baseResult(), reasonKind: 'other' }, baseResult())).toBe(false);
+    expect(isSameEntry({ ...baseResult(), linkedId: '01JB00000000000000000000ZZ' }, baseResult())).toBe(false);
+    expect(isSameEntry({ ...baseIntent(), carry: carry() }, baseIntent())).toBe(false);
+    expect(isSameEntry({ ...baseIntent(), carry: null }, baseIntent())).toBe(false);
+    expect(isSameEntry({ ...baseIntent(), carry: carry() }, { ...baseIntent(), carry: { ...carry(), toHeadSha: HEAD } })).toBe(false);
+    expect(isSameEntry(
+      { ...baseIntent(), carry: carry() },
+      { ...baseIntent(), carry: { ...carry(), changedPaths: ['packages/a.ts'] } },
+    )).toBe(false);
+    expect(isSameEntry(
+      { ...baseIntent(), carry: carry() },
+      { ...baseIntent(), carry: { ...carry(), changedPaths: ['packages/a.ts', 'packages/c.ts'] } },
+    )).toBe(false);
+    expect(isSameEntry({ ...baseIntent(), carry: carry() }, { ...baseIntent(), carry: { ...carry() } })).toBe(true);
+    expect(isSameEntry({ ...baseResult(), gateFailure: gateFailure() }, baseResult())).toBe(false);
+    expect(isSameEntry({ ...baseResult(), gateFailure: null }, baseResult())).toBe(false);
+    expect(isSameEntry(
+      { ...baseResult(), gateFailure: gateFailure() },
+      { ...baseResult(), gateFailure: { ...gateFailure(), exitCode: 0 } },
+    )).toBe(false);
+    expect(isSameEntry(
+      { ...baseResult(), gateFailure: gateFailure() },
+      { ...baseResult(), gateFailure: { ...gateFailure(), outputTail: 'other' } },
+    )).toBe(false);
+    expect(isSameEntry(
+      { ...baseResult(), gateFailure: gateFailure() },
+      { ...baseResult(), gateFailure: { ...gateFailure() } },
+    )).toBe(true);
+    expect(isSameEntry({ ...baseIntent(), schemaVersion: 2 }, baseIntent())).toBe(false);
+    expect(isSameEntry({ ...baseIntent(), schemaVersion: LANE_RUN_JOURNAL_SCHEMA_VERSION }, baseIntent())).toBe(true);
+    expect(isSameEntry(baseIntent(), { ...baseIntent(), schemaVersion: LANE_RUN_JOURNAL_SCHEMA_VERSION })).toBe(true);
+
+    const { journal, deps } = build();
+    const realAppend = journal.append.bind(journal);
+    journal.append = async (entry) => {
+      const answer = await realAppend(entry);
+      return answer.outcome === 'appended'
+        ? { outcome: 'appended', entry: { ...answer.entry, schemaVersion: LANE_RUN_JOURNAL_SCHEMA_VERSION } }
+        : answer;
+    };
+    expect(await performMergeLiveAction(deps, makeRequest())).toEqual({
+      outcome: 'acted',
+      journalKey: KEY_MERGE_PR,
+      actionId: '01JB0000000000000000000000',
+      headSha: HEAD,
+    });
   });
 
   it('reports an unknown journal refusal reason as unavailable, inside the declared outcome type', async () => {
