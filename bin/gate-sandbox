@@ -114,9 +114,9 @@ add_mount() {
 # whole_number <text> <least> <most>
 whole_number() { [[ $1 =~ ^[1-9][0-9]{0,8}$ ]] && (( $1 >= $2 && $1 <= $3 )); }
 
-slot='' view_path='' scratch='' memory='' processes=''
+slot='' view_path='' scratch='' memory='' processes='' objects=''
 trees=() lines=() install=() mounts=() settings=() pins=() shown=()
-pinned='' group=''
+pinned='' group='' repository='' git_fd='' why=''
 
 read_config() {
   local word rest name plain
@@ -131,6 +131,10 @@ read_config() {
       processes) processes=$rest ;;
       worktrees) trees+=("$rest") ;;
       ro | rw) lines+=("$word $rest") ;;
+      objects)
+        [[ -z $objects ]] || refuse "$CONFIG has more than one line objects"
+        objects=$rest
+        ;;
       install) read -ra install <<< "$rest" ;;
       env | set)
         name=${rest%% *}
@@ -179,14 +183,57 @@ slot_ready() {
 }
 
 # The worktree is the current folder and must be a direct child of a listed folder. Its .git file
-# must exist, but what that file says decides nothing here.
+# must exist, but what that file says decides nothing here. A .git folder makes it a worktree with a
+# repository of its own, which needs the line objects; own_repository checks it once the slot is held.
 find_worktree() {
   local r
   tree=$(pwd -P) || refuse 'the current folder is not readable'
   for r in "${trees[@]}"; do
     [[ ${tree%/*} != "$r" ]] || { plain_path worktree "$tree"; [[ -f $tree/.git && ! -L $tree/.git ]] && return; }
+    [[ ${tree%/*} != "$r" || ! -d $tree/.git || -L $tree/.git ]] || { repository=own; break; }
   done
-  refuse 'the current folder is not a linked worktree directly below a listed folder'
+  [[ -n $repository ]] || refuse 'the current folder is not a linked worktree directly below a listed folder'
+  [[ -n $objects ]] || refuse "$CONFIG needs a line objects for a worktree with its own repository"
+  plain_path objects "$objects"
+  [[ $objects == /*/objects ]] || refuse 'objects: not the objects folder of a clone'
+}
+
+# own_state <file> <owner>: writes one digest of the worktree's whole .git folder: the name, kind,
+# mode, owner and content of everything in it, but no times. Fails, with the reason in `why`, unless
+# it is the opened folder and holds only files and folders of that owner, within a fixed size.
+own_state() {
+  local at=/proc/$$/fd/$tree_fd/.git
+  why='is not the folder that was opened'
+  [[ ! -L $at && $at -ef /proc/$$/fd/$git_fd ]] || return 1
+  why=$(find "$at/" -printf '%y %U %s\n' 2>/dev/null | awk -v owner="$2" '
+    $1 != "f" && $1 != "d" { print "holds something other than files and folders"; exit }
+    $2 != owner { print "holds something of another user"; exit }
+    { bytes += $3 }
+    NR > 100000 || bytes > 1073741824 { print "is too large"; exit }') || why=${why:-is not readable}
+  [[ -z $why ]] || return 1
+  why='is not readable'
+  # tar follows no link and waits on no pipe. Its variable could leave files out.
+  TAR_OPTIONS='' tar --create --file=- --directory="$at" --format=gnu --sort=name --numeric-owner \
+    --mtime=@0 --hard-dereference . 2>/dev/null | sha256sum > "$own/$1"
+}
+
+# own_repository: refuses unless the .git folder is a complete repository for this folder alone, that
+# borrows from the configured objects folder only. Its own list is compared and never followed.
+own_repository() {
+  local part at=/proc/$$/fd/$tree_fd/.git not='the .git folder of the worktree is not a repository of its own:'
+  own_state git.first "$EUID" || refuse "the .git folder of the worktree $why"
+  for part in commondir gitdir modules worktrees; do
+    [[ ! -e $at/$part ]] || refuse "$not $part"
+  done
+  for part in HEAD config; do [[ -f $at/$part ]] || refuse "$not no $part"; done
+  for part in objects refs; do [[ -d $at/$part ]] || refuse "$not no $part"; done
+  ! grep -qiE '(^|\])[[:space:]]*worktree[[:space:]]*(=|$)' "$at/config" || refuse "$not core.worktree"
+  at+=/objects/info/alternates
+  [[ -f $at ]] || refuse 'the .git folder of the worktree borrows no objects'
+  [[ $(wc -l < "$at") == 1 && -z $(tail -c 1 "$at") ]] ||
+    refuse 'the .git folder of the worktree does not borrow from exactly one folder'
+  printf '%s\n' "$objects" | cmp -s - "$at" ||
+    refuse 'the .git folder of the worktree borrows from another folder than the line objects'
 }
 
 [[ $# -gt 0 ]] || { echo 'usage: gate-sandbox <command> [args...]' >&2; exit 2; }
@@ -215,11 +262,27 @@ shift
   settings+=(--setenv YARN_ENABLE_NETWORK 0 --setenv YARN_ENABLE_TELEMETRY 0)
 for line in ${lines[@]+"${lines[@]}"}; do
   read -r mode path <<< "$line"
+  # Of the clone's .git folder, a worktree with its own repository sees the objects only.
+  [[ -z $repository ]] || ! within "$path" "${objects%/objects}" || continue
   add_mount "$mode" "$path"
 done
+if [[ -n $repository ]]; then # last, so that no listed folder can lie above it unnoticed
+  [[ ! -L $objects ]] || refuse "$objects is a link"
+  add_mount ro "$objects"
+  [[ -d /proc/$$/fd/$pinned ]] || refuse "$objects is not a folder"
+fi
 pin "$tree"
 tree_fd=$pinned
 pins+=("$tree_fd")
+tree_mounts=(--bind-fd "$tree_fd" "$tree")
+if [[ -n $repository ]]; then
+  # A folder can be shown read-only inside the worktree, a file cannot: for a folder bubblewrap makes
+  # nothing where a link leads, and it ends when the place does not hold the opened folder afterwards.
+  pin "$tree/.git"
+  git_fd=$pinned
+  pins+=("$git_fd")
+  tree_mounts+=(--ro-bind-fd "$git_fd" "$tree/.git")
+fi
 
 [[ -x $BWRAP ]] || refuse 'bubblewrap is not installed'
 [[ -x $BUSCTL ]] || refuse 'busctl is not installed'
@@ -290,8 +353,17 @@ read_git() {
   dd if="/proc/$$/fd/$tree_fd/.git" of="$own/$1" iflag=nofollow,nonblock bs=4096 count=1 status=none 2>/dev/null &&
     [[ $(stat -c %s -- "$own/$1") -lt 4096 ]]
 }
-same_git() { read_git git.now && cmp -s -- "$own/git.first" "$own/git.now"; }
-read_git git.first || refuse 'the .git file of the worktree is not readable'
+same_git() {
+  if [[ -n $repository ]]; then own_state git.now "$EUID"; else read_git git.now; fi &&
+    cmp -s -- "$own/git.first" "$own/git.now"
+}
+git_is=file
+if [[ -n $repository ]]; then
+  git_is=folder
+  own_repository
+else
+  read_git git.first || refuse 'the .git file of the worktree is not readable'
+fi
 pin "$own/tmp"
 pins+=("$pinned")
 mounts=(--bind-fd "$pinned" /tmp ${mounts[@]+"${mounts[@]}"})
@@ -311,7 +383,7 @@ view=(
   --setenv FLEET_V2_GATE_SLOT "${FLEET_V2_GATE_SLOT:-}"
   --proc /proc --dev /dev
   "${mounts[@]}"
-  --bind-fd "$tree_fd" "$tree"
+  "${tree_mounts[@]}"
   --remount-ro / --chdir "$tree"
   --json-status-fd 3
 )
@@ -339,7 +411,7 @@ limit
 # configured path does not hold is a fault of the view, not of the worktree.
 ( enter /bin/sh -c 'case $1 in */*) ;; *) command -v -- "$1" >/dev/null || { echo "gate-sandbox: $1 is not in the view" >&2; exit 1; } ;; esac' sh "$1" ) </dev/null >/dev/null ||
   refuse 'the trial start failed'
-same_git || refuse 'the .git file of the worktree changed before the command'
+same_git || refuse "the .git $git_is of the worktree changed before the command"
 : > "$own/status" || refuse 'no temporary folder'
 
 # Job control gives the child default signal handling; a plain background job would ignore INT.
@@ -352,5 +424,5 @@ child=''
 tell_limits
 [[ $(< "$own/status") =~ \"exit-code\":\ *([0-9]+) ]] || refuse "the sandbox ended without a result (code $code)"
 code=${BASH_REMATCH[1]}
-same_git || refuse "the .git file of the worktree changed while the command ran (code $code)"
+same_git || refuse "the .git $git_is of the worktree changed while the command ran (code $code)"
 exit "$code"
