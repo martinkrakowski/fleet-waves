@@ -257,6 +257,18 @@ describe('the resume of a run whose own lane repository was not released', () =>
     expect(await run.resume(7)).toEqual(refusedAs('lane-repository:lane-work-missing'));
   });
 
+  it.each([
+    ['cannot be read', 'store-unreadable', async () => { throw new Error('store'); }],
+    ['is not a plain record', 'record-malformed', async () => new Proxy({}, {})],
+  ])('is refused when the newest round %s', async (_name, reason, findAttemptById) => {
+    const env = await receivedLane();
+    const run = parkedRun(env, env.head);
+    lost(env);
+    const attemptRepo = { ...run.deps.attemptRepo, findAttemptById } as unknown as ResumeRecreateDependencies['attemptRepo'];
+    expect(await run.resume(5, { ...run.deps, attemptRepo })).toEqual(refusedAs(reason));
+    expect([existsSync(env.lane), run.entries]).toEqual([false, []]);
+  });
+
   const PREPARED = { state: 'intent-recorded', artifacts: null } as const;
   const collectedAt = (run: OwnLaneEnv, head: string) => ({ ...storesFor(run, { state: 'parked' }).attempt.artifacts!, headCommit: head });
   type Lane = OwnLaneEnv & { head: string };
