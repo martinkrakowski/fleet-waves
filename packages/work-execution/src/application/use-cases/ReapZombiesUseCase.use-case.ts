@@ -199,6 +199,12 @@ const MAX_SUMMARY_LENGTH = 1024;
 const DEFAULT_GRACE_MINUTES = 5;
 const MINUTE_MS = 60_000;
 const TERMINAL_ATTEMPT_STATES = new Set(['ended', 'collected', 'cancelled']);
+
+/**
+ * The dead-attempt retry bound: one initial reconcile plus this many minus one
+ * `ambiguous` retries; past it the finding waits for a person.
+ */
+const MAX_DEAD_ATTEMPT_AMBIGUOUS_RESULTS = 3;
 /** §3.10.4: the per-pass removal cap default and its maximum. */
 const DEFAULT_MAX_REMOVALS_PER_PASS = 10;
 /** §3.10.4: the pass budget default (seconds). */
@@ -2866,7 +2872,10 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     }
 
     if (entries.some((entry) => entry.kind === 'intent')) {
-      return await this.recoverDeadAttempt(key, nowIso, finding, unknown);
+      const ambiguousCount = entries.filter(
+        (entry) => entry.kind === 'result' && entry.outcome === 'ambiguous',
+      ).length;
+      return await this.recoverDeadAttempt(key, nowIso, finding, unknown, ambiguousCount);
     }
 
     const appended = await this.appendIntent(key, nowIso, findingId, unknown, finding.subject, finding.kind);
@@ -2892,13 +2901,16 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     nowIso: string,
     finding: ReaperFinding,
     unknown: ReaperUnknownView[],
+    ambiguousCount: number,
   ): Promise<ReaperRepairView> {
     // Recovery: the previous pass acted and crashed before its result.
+    let attemptReadFailed = false;
     let attempt: AttemptRecord | null;
     try {
       attempt = await this.deps.attemptRepo.findAttemptById(finding.subject);
     } catch {
       unknown.push({ subject: finding.subject, kind: finding.kind, reason: 'attempts-unreadable' });
+      attemptReadFailed = true;
       attempt = null;
     }
     if (attempt !== null && TERMINAL_ATTEMPT_STATES.has(attempt.state)) {
@@ -2908,13 +2920,49 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
       }
       return { key, kind: finding.kind, subject: finding.subject, outcome: 'reconciled' };
     }
-    return {
-      key,
-      kind: finding.kind,
-      subject: finding.subject,
-      outcome: 'skipped',
-      reasonCode: 'intent-without-result',
-    };
+    // A crash between the intent and any result: the previous pass may still
+    // be running, so recovery only records, never retries.
+    if (ambiguousCount === 0) {
+      return {
+        key,
+        kind: finding.kind,
+        subject: finding.subject,
+        outcome: 'skipped',
+        reasonCode: 'intent-without-result',
+      };
+    }
+    // A failing attempt read is unknown, and unknown is never acted on.
+    if (attemptReadFailed) {
+      return {
+        key,
+        kind: finding.kind,
+        subject: finding.subject,
+        outcome: 'skipped',
+        reasonCode: 'attempts-unreadable',
+      };
+    }
+    // The retry budget is spent: no write per pass, the finding and its
+    // attention item stay open for a person.
+    if (ambiguousCount >= MAX_DEAD_ATTEMPT_AMBIGUOUS_RESULTS) {
+      return {
+        key,
+        kind: finding.kind,
+        subject: finding.subject,
+        outcome: 'skipped',
+        reasonCode: 'ambiguous-retries-exhausted',
+      };
+    }
+    if (!this.keepGoing()) {
+      return {
+        key,
+        kind: finding.kind,
+        subject: finding.subject,
+        outcome: 'skipped',
+        reasonCode: 'abandoned',
+      };
+    }
+    // A bounded retry under the existing key: no second intent is appended.
+    return await this.actDeadAttempt(key, nowIso, finding, unknown, true);
   }
 
   /** The act step of a dead-attempt repair: the record-only reconcile and its journaled result. */
@@ -2923,6 +2971,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     nowIso: string,
     finding: ReaperFinding,
     unknown: ReaperUnknownView[],
+    isRetry = false,
   ): Promise<ReaperRepairView> {
     // Act: record-only reconcile of the dead attempt.
     let outcome: ReconcileAttemptResult;
@@ -2930,6 +2979,11 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
       outcome = await this.deps.reconcile.reconcileAttempt({ attemptId: finding.subject, nowIso });
     } catch {
       unknown.push({ subject: finding.subject, kind: finding.kind, reason: 'reconcile-unknown' });
+      if (isRetry) {
+        // A repeated throw consumes the retry budget instead of retrying
+        // forever: the ambiguous result is journaled under the same key.
+        await this.journalResult(key, nowIso, 'ambiguous', 'reconcile-unknown', unknown, finding.subject, finding.kind);
+      }
       return { key, kind: finding.kind, subject: finding.subject, outcome: 'skipped', reasonCode: 'reconcile-unknown' };
     }
 

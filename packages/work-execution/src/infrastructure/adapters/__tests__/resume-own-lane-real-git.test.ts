@@ -22,6 +22,8 @@ type Own = Extract<NonNullable<AttemptRecord['laneFolder']>, { form: 'own' }>;
 interface Options {
   readonly attempt?: Partial<AttemptRecord>;
   readonly folder?: Partial<Own>;
+  /** Earlier rounds in the same folder. */
+  readonly earlier?: readonly (Partial<AttemptRecord> & { readonly id: string })[];
   readonly executor?: CommandExecutorPort;
   readonly deps?: Partial<ResumeRecreateDependencies>;
 }
@@ -37,7 +39,10 @@ function parkedRun(env: OwnLaneEnv, collected: string | null, options: Options =
   };
   if (attempt.laneFolder === undefined) Reflect.deleteProperty(attempt, 'laneFolder');
   const attemptRepo = {
-    findAttemptById: async (id: string) => (id === attempt.id ? attempt : null),
+    findAttemptById: async (id: string) => {
+      const earlier = options.earlier?.find((round) => round.id === id);
+      return id === attempt.id ? attempt : earlier === undefined ? null : { ...attempt, priorAttemptId: null, ...earlier };
+    },
     listAttemptsByWorkOrder: async () => [attempt],
     saveAttempt: async (record: AttemptRecord) => {
       expect(record.revision).toBe((attempt.revision ?? 0) + 1);
@@ -250,6 +255,58 @@ describe('the resume of a run whose own lane repository was not released', () =>
     lost(env);
     // The commit of the check above is received and was never collected.
     expect(await run.resume(7)).toEqual(refusedAs('lane-repository:lane-work-missing'));
+  });
+
+  it.each([
+    ['cannot be read', 'store-unreadable', async () => { throw new Error('store'); }],
+    ['is not a plain record', 'record-malformed', async () => new Proxy({}, {})],
+  ])('is refused when the newest round %s', async (_name, reason, findAttemptById) => {
+    const env = await receivedLane();
+    const run = parkedRun(env, env.head);
+    lost(env);
+    const attemptRepo = { ...run.deps.attemptRepo, findAttemptById } as unknown as ResumeRecreateDependencies['attemptRepo'];
+    expect(await run.resume(5, { ...run.deps, attemptRepo })).toEqual(refusedAs(reason));
+    expect([existsSync(env.lane), run.entries]).toEqual([false, []]);
+  });
+
+  const PREPARED = { state: 'intent-recorded', artifacts: null } as const;
+  const collectedAt = (run: OwnLaneEnv, head: string) => ({ ...storesFor(run, { state: 'parked' }).attempt.artifacts!, headCommit: head });
+  type Lane = OwnLaneEnv & { head: string };
+
+  it.each([
+    ['was collected at the received commit', (env: Lane) => [{ id: 'a0', state: 'collected', artifacts: collectedAt(env, env.head) }]],
+    ['was only prepared, after one that was collected', (env: Lane) => [
+      { id: 'a0', ...PREPARED, priorAttemptId: 'b0' }, { id: 'b0', state: 'collected', artifacts: collectedAt(env, env.head) },
+    ]],
+    ['worked in another folder', () => [{ id: 'a0', state: 'cancelled', artifacts: null, worktreePath: '/another/folder' }]],
+  ] as const)('makes a folder that is gone again when the round before the prepared one %s', async (_name, earlier) => {
+    const env = await receivedLane();
+    const run = parkedRun(env, null, {
+      folder: { receivedHead: env.head }, attempt: { ...PREPARED, priorAttemptId: 'a0' }, earlier: earlier(env) as Options['earlier'],
+    });
+    lost(env);
+    expect(await run.resume()).toMatchObject({ kind: 'recreated', fact: { headSha: env.head } });
+  });
+
+  it.each([
+    ['was stopped and never collected', () => [{ id: 'a0', state: 'cancelled', artifacts: null }]],
+    ['was only prepared, after one that was stopped', () => [
+      { id: 'a0', ...PREPARED, priorAttemptId: 'b0' }, { id: 'b0', state: 'cancelled', artifacts: null },
+    ]],
+    ['was collected at a commit that the clone does not have', (env: Lane) => [
+      { id: 'a0', state: 'collected', artifacts: collectedAt(env, '1'.repeat(40)) },
+    ]],
+    ['is not on record', () => []],
+    ['began at another commit', () => [{ id: 'a0', ...PREPARED, resumedFromHead: '1'.repeat(40) }]],
+    ['names itself as the one before', () => [{ id: 'a0', ...PREPARED, priorAttemptId: 'a0' }]],
+  ] as const)('does not make a folder that is gone again when the round before the prepared one %s', async (_name, earlier) => {
+    const env = await receivedLane();
+    const run = parkedRun(env, null, {
+      folder: { receivedHead: env.head }, attempt: { ...PREPARED, priorAttemptId: 'a0' }, earlier: earlier(env) as Options['earlier'],
+    });
+    lost(env);
+    expect(await run.resume()).toEqual(refusedAs('lane-repository:lane-work-missing'));
+    expect([existsSync(env.lane), run.entries]).toEqual([false, []]);
   });
 
   it('makes the folder of a lane that never had a commit again, although the clone has no branch', async () => {

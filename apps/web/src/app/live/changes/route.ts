@@ -39,14 +39,26 @@ function jsonRefusal(status: number, payload: unknown): Response {
 
 const MAX_RELAY_LIFETIME_MS = 30 * 60 * 1000;
 const MAX_SESSION_ID_LENGTH = 256;
+const RESERVED_SESSION_IDS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
 
 /**
- * The live session id from the request header: a missing, empty or oversized
- * header is a typed null refusal, before any token is minted.
+ * The live session id from the request header: a missing, empty, oversized,
+ * comma-containing or reserved header is a typed null refusal, before any
+ * token is minted.
  */
 function readLiveSessionHeader(request: Request): string | null {
   const header = request.headers.get(WEB_SESSION_HEADER);
-  if (typeof header !== "string" || header.length === 0 || header.length > MAX_SESSION_ID_LENGTH) {
+  if (
+    typeof header !== "string" ||
+    header.length === 0 ||
+    header.length > MAX_SESSION_ID_LENGTH ||
+    header.includes(",") ||
+    RESERVED_SESSION_IDS.has(header)
+  ) {
     return null;
   }
   return header;
