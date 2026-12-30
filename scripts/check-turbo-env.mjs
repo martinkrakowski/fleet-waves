@@ -92,6 +92,11 @@ const RUNTIME_ONLY = new Set([
   "FLEET_DOCTOR_PROJECT_ID",
   // Address of the owner-alert channel, read once at the alerts CLI boundary (apps/cli/src/alerts.ts); no build or test output depends on it.
   "FLEET_ALERTS_NTFY_ENDPOINT",
+  // What the owner alerts watch (apps/cli/src/alerts.ts): two operator file paths and one on/off value, read per tick;
+  // no build or test output depends on them.
+  "FLEET_ALERTS_RELEASE_RESULT_FILE",
+  "FLEET_ALERTS_AGY_ACTIVITY_PATH",
+  "FLEET_ALERTS_AGY_EXPECTED_ON",
   // Operator probe configuration for `fleet-v2 sentinel invariants` (apps/cli/src/sentinel.ts): read once at the CLI
   // boundary to locate the worktree clone and filesystem; they change no build or test output, so they are not task inputs.
   // The host gate-slot settings `bin/gate-slot` reads, read once when the sentinel is composed (apps/cli/src/sentinel.ts) so the
