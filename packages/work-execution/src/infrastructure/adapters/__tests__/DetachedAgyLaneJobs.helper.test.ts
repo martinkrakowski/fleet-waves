@@ -872,6 +872,17 @@ describe('DetachedAgyLaneJobs', { timeout: 30_000 }, () => {
     expect(await readOf()).toEqual({ outcome: 'unknown' });
   });
 
+  it('reads unknown when meta does not name the job directory', async () => {
+    const dir = writeJobDir('agy-job-att-1-r0');
+    const now = Math.floor(Date.now() / 1000);
+    for (const meta of [`${now} wrong-job\n`, `${now}\n`, `${now} agy-job-att-1-r0 extra\n`, 'wrong-job\n', `${now} agy-job-att-1-r0`]) {
+      writeFileSync(join(dir, 'meta'), meta);
+      expect(await readOf()).toEqual({ outcome: 'unknown' });
+    }
+    writeFileSync(join(dir, 'meta'), `${now} agy-job-att-1-r0\n`);
+    expect(await readOf()).toEqual({ outcome: 'running' });
+  });
+
   it('uses the job directory modification time for the start grace when meta is missing', async () => {
     const dir = writeJobDir('agy-job-att-1-r0');
     rmSync(join(dir, 'meta'));
