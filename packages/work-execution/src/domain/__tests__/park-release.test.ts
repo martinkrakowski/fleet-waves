@@ -24,6 +24,7 @@ import {
   parseWorktreeReleasedDetail,
   unfinishedWorktreeRecreateOf,
   worktreeRecreateFinishClaimsOf,
+  worktreeRecreateStateOfItems,
 } from '../park-release.js';
 import type { WorktreeReleasedFact } from '../park-release.js';
 
@@ -264,6 +265,34 @@ describe('open recreate intent and finish claims', () => {
     expect(openWorktreeRecreateIntentOf(done, fact.runId)).toEqual({ kind: 'none' });
     expect(unfinishedWorktreeRecreateOf(done, fact.runId)).toBe(false);
     expect(openWorktreeRecreateIntentOf([], fact.runId)).toEqual({ kind: 'none' });
+  });
+
+  it('refuses a completed collect with a recreate completion id or non-string detail as record-malformed', () => {
+    const completionId = fact.attemptId + ':collect:worktree-recreate:completed:1';
+    for (const read of [
+      openWorktreeRecreateIntentOf([entry(null, completionId, NOW)], fact.runId),
+      openWorktreeRecreateIntentOf([entry('collected', completionId, NOW)], fact.runId),
+      openWorktreeRecreateIntentOf([{ ...entry(null, completionId, NOW), detail: 7 }], fact.runId),
+      openWorktreeRecreateIntentOf([{ ...entry(null, completionId, NOW), detail: {} }], fact.runId),
+      openWorktreeRecreateIntentOf([entry(intentDetail, completionId, NOW)], fact.runId),
+      openWorktreeRecreateIntentOf([entry('worktree-recreate/v1', completionId, NOW)], fact.runId),
+      openWorktreeRecreateIntentOf([entry(completedDetail.replace('/v1', '/v2'), completionId, NOW)], fact.runId),
+      openWorktreeRecreateIntentOf([{ ...entry(intentDetail, intentId, intentAt), detail: 7 }], fact.runId),
+    ]) {
+      expect(read).toEqual({ kind: 'refused', reason: 'record-malformed' });
+    }
+    expect(unfinishedWorktreeRecreateOf([entry(null, completionId, NOW)], fact.runId)).toBe('refused');
+    expect(unfinishedWorktreeRecreateOf([{ ...entry(intentDetail, intentId, intentAt), detail: 7 }], fact.runId)).toBe('refused');
+    const stateFact = { ...fact };
+    const journal = [entry(null, completionId, NOW)];
+    expect(unfinishedWorktreeRecreateOf(journal, fact.runId)).toBe('refused');
+    expect(worktreeRecreateStateOfItems(journal, stateFact)).toBe('refused');
+    expect(worktreeRecreateFinishClaimsOf(journal, intent)).toEqual({ kind: 'refused', reason: 'record-malformed' });
+    // Ordinary completed collect entries with no recreate detail stay skipped.
+    for (const filler of [entry(null, 'collect-1', NOW), entry('collected', 'filler-0', NOW)]) {
+      expect(openWorktreeRecreateIntentOf([filler], fact.runId)).toEqual({ kind: 'none' });
+      expect(worktreeRecreateFinishClaimsOf([filler], intent)).toEqual({ kind: 'none' });
+    }
   });
 
   it('refuses two open intents, an unreadable entry time and a corrupt record', () => {

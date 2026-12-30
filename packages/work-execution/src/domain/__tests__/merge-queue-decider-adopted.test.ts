@@ -92,9 +92,30 @@ describe('adopted carry step', () => {
     expect(decideMergeStep(updateEntry(), facts({ ...unknown, carryWaitingSinceIso: over }), policy(), NOW)).toMatchObject({ kind: 'park', reason: 'carry-evidence-timeout', backoff: false });
   });
 
-  it('waits forever for an unknown carry that names no waiting-since (today)', () => {
-    const decision = decideMergeStep(updateEntry(), facts({ ...MISSING, premergeCarry: { status: 'unknown' } }), policy(), NOW);
-    expect(decision).toEqual({ kind: 'wait', reason: 'premerge-carry-unknown' });
+  it('bounds an unknown carry wait by headObservedAtIso when carryWaitingSinceIso is absent or null', () => {
+    for (const queueEntry of [entry({ enqueuedBy: 'adopt' }), updateEntry()]) {
+      for (const carryWaitingSinceIso of [undefined, null]) {
+        const unknown = {
+          ...MISSING,
+          premergeCarry: { status: 'unknown' },
+          adopted: true,
+          ...(carryWaitingSinceIso === null ? { carryWaitingSinceIso } : {}),
+        };
+        const within = { ...unknown, headObservedAtIso: minutesAgo(MERGE_ADOPTED_CARRY_WAIT_MINUTES) };
+        expect(decideMergeStep(queueEntry, facts(within), policy(), NOW)).toEqual({ kind: 'wait', reason: 'premerge-carry-unknown' });
+        const past = { ...unknown, headObservedAtIso: minutesAgo(MERGE_ADOPTED_CARRY_WAIT_MINUTES, 1) };
+        expect(decideMergeStep(queueEntry, facts(past), policy(), NOW)).toEqual({
+          kind: 'park', reason: 'carry-evidence-timeout', detail: null, backoff: false, notBeforeIso: null, nextAttempt: queueEntry.attempt,
+        });
+      }
+    }
+    const recent = {
+      ...MISSING, premergeCarry: { status: 'unknown' }, adopted: true,
+      headObservedAtIso: minutesAgo(600), carryWaitingSinceIso: minutesAgo(MERGE_ADOPTED_CARRY_WAIT_MINUTES),
+    };
+    expect(decideMergeStep(updateEntry(), facts(recent), policy(), NOW)).toEqual({ kind: 'wait', reason: 'premerge-carry-unknown' });
+    const over = { ...recent, carryWaitingSinceIso: minutesAgo(MERGE_ADOPTED_CARRY_WAIT_MINUTES, 1) };
+    expect(decideMergeStep(updateEntry(), facts(over), policy(), NOW)).toMatchObject({ kind: 'park', reason: 'carry-evidence-timeout', backoff: false });
   });
 
   it('acts premerge-carry with a null receipt for an adopted entry below Tier 2, and only when adopted', () => {

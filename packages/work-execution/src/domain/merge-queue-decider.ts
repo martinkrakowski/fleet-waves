@@ -946,8 +946,8 @@ function carryStep(
   }
   const carry = facts.premergeCarry;
   if (carry.status === 'unknown') {
-    const since = facts.carryWaitingSinceIso;
-    if (typeof since === 'string' && nowMs - Date.parse(since) > MERGE_ADOPTED_CARRY_WAIT_MINUTES * 60_000) {
+    const since = typeof facts.carryWaitingSinceIso === 'string' ? facts.carryWaitingSinceIso : facts.headObservedAtIso;
+    if (nowMs - Date.parse(since) > MERGE_ADOPTED_CARRY_WAIT_MINUTES * 60_000) {
       return parkNoBackoff(entry, 'carry-evidence-timeout', null);
     }
     return waitDecision('premerge-carry-unknown');
