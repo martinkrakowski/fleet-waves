@@ -81,7 +81,8 @@ function installation() {
   const links = new LanePlanRepositoryAdapter();
   const itemRepo = new OwnerItemRepositoryAdapter();
   const clock = { nowIso: () => CREATED };
-  const recordItem = new RecordOwnerItemUseCase({ itemRepo, clock, ids: { newItemId: () => 'item-1' } });
+  let itemCount = 0;
+  const recordItem = new RecordOwnerItemUseCase({ itemRepo, clock, ids: { newItemId: () => `item-${(itemCount += 1)}` } });
   const resolveItem = new ResolveOwnerItemUseCase({
     itemRepo,
     clock,
@@ -105,15 +106,16 @@ function installation() {
     mergeRecords,
     ownerItems,
     sync,
-    /** Somebody waits for the owner to merge pull request `number`. */
+    /** Somebody waits for the owner to merge pull request `number`; the item id is returned. */
     waitForMerge: async (number: number) => {
       const recorded = await recordItem.recordOwnerItem(
         { projectId: PROJECT, kind: 'merge', subject: null, refs: [{ kind: 'pr', repository: REPO, number }], blocks: [] },
         'example-actor',
       );
       expect(recorded.outcome).toBe('recorded');
+      return `item-${itemCount}`;
     },
-    item: async () => (await itemRepo.get('item-1'))?.item ?? null,
+    item: async (id = 'item-1') => (await itemRepo.get(id))?.item ?? null,
     link: (number: number) =>
       links.savePullRequestLink({ version: 1, repository: REPO, number, projectId: PROJECT, planId: 'plan-1', laneId: `lane-${number}`, source: 'cli', linkedAtIso: CREATED }),
   };
@@ -384,26 +386,119 @@ describe('RecordForgeObservationUseCase', () => {
     expect(await stale.item()).toMatchObject({ state: 'closed', resolution: { kind: 'merged', observedAtIso: T2 } });
   });
 
-  it('reads only the named pull request and leaves the repository observation as it was', async () => {
+  it('reads only the named pull request and stores it in the repository observation', async () => {
     const home = installation();
-    await home.sync(forge([pull(1, 'open'), pull(2, 'open')]).port, T1).execute({});
+    await home.waitForMerge(1);
+    expect(await home.sync(forge([pull(1, 'open'), pull(2, 'open')]).port, T1).execute({})).toEqual({
+      outcome: 'recorded',
+      repositories: [report({ pullRequests: 2 })],
+    });
     const source = forge([], [pull(2, 'merged')]);
-    expect(await home.sync(source.port, T2).execute({ pr: { repository: REPO.toUpperCase(), number: 2 } })).toEqual({
+    const observed: number[] = [];
+    const result = await home.sync(source.port, T2, {
+      ownerItems: {
+        observePullRequest: async (request: ObservePullRequestItemRequest) => {
+          observed.push(request.number);
+          return home.ownerItems.observePullRequest(request);
+        },
+      },
+    }).execute({ pr: { repository: REPO.toUpperCase(), number: 2 } });
+    expect(result).toEqual({
       outcome: 'recorded',
       repositories: [report({ mergeRecords: 1 })],
     });
     expect(source.listings).toEqual([]);
+    // Only the named pull request reaches the owner items; the stored list is not applied.
+    expect(observed).toEqual([2]);
     const stored = await home.observations.findObservation(PROJECT, REPO);
-    expect(stored?.readAtIso).toBe(T1);
+    expect(stored?.readAtIso).toBe(T2);
     expect(stored?.pullRequests).toHaveLength(2);
+    expect(stored?.pullRequests[0]).toMatchObject({ number: 1, state: 'open', title: 'change 1', ciState: 'passed' });
+    expect(stored?.pullRequests[1]).toMatchObject({ number: 2, state: 'merged', title: 'change 2', ciState: 'passed', mergedAtIso: MERGED_AT });
+    expect(await home.item('item-1')).toMatchObject({ state: 'open', resolution: null });
     expect(await home.sync(source.port, T3).execute({ pr: { repository: REPO, number: 9 } })).toMatchObject({
       outcome: 'unavailable',
       repositories: [{ problems: ['pull-request-not-found'] }],
     });
+    expect((await home.observations.findObservation(PROJECT, REPO))?.readAtIso).toBe(T2);
   });
 
-  /** A sync that saw pull request 3 closed at T1 and stops after its save, before its owner-item update. */
-  async function overtakenSync(home: ReturnType<typeof installation>, request: object = {}) {
+  it('keeps the stored observation and the item when a named read cannot be saved', async () => {
+    const home = installation();
+    await home.waitForMerge(3);
+    await home.sync(forge([pull(3, 'open')]).port, T1).execute({});
+    const stored = await home.observations.findObservation(PROJECT, REPO);
+    const source = forge([], [pull(3, 'closed')]);
+    const refusals: readonly (readonly [string, Partial<RecordForgeObservationDependencies>])[] = [
+      [
+        'observation-not-saved',
+        {
+          observations: {
+            findObservation: async () => Promise.reject(new Error('unreadable')),
+            saveObservation: (request) => home.observations.saveObservation(request),
+          },
+        },
+      ],
+      [
+        'observation-refused',
+        {
+          observations: {
+            findObservation: (projectId, repository) => home.observations.findObservation(projectId, repository),
+            saveObservation: async () => ({ outcome: 'refused', code: 'read-only' }),
+          },
+        },
+      ],
+      [
+        'observation-not-saved',
+        {
+          observations: {
+            findObservation: (projectId, repository) => home.observations.findObservation(projectId, repository),
+            saveObservation: async () => Promise.reject(new Error('unreadable')),
+          },
+        },
+      ],
+    ];
+    for (const [problem, more] of refusals) {
+      const result = await home.sync(source.port, T2, more).execute({ pr: { repository: REPO, number: 3 } });
+      expect(result, problem).toMatchObject({
+        outcome: 'unavailable',
+        repositories: [{ pullRequests: 1, mergeRecords: 0, ownerItems: 0, problems: [problem] }],
+      });
+      expect(await home.observations.findObservation(PROJECT, REPO), problem).toEqual(stored);
+      expect(await home.item(), problem).toMatchObject({ state: 'open', resolution: null });
+    }
+    // A read that the observation cannot hold is refused before anything is written.
+    const unreadable = await home.sync(forge([], [pull(3, 'closed', 'not a commit')]).port, T2).execute({
+      pr: { repository: REPO, number: 3 },
+    });
+    expect(unreadable).toMatchObject({
+      outcome: 'unavailable',
+      repositories: [{ pullRequests: 1, mergeRecords: 0, ownerItems: 0, problems: ['observation-refused'] }],
+    });
+    expect(await home.observations.findObservation(PROJECT, REPO)).toEqual(stored);
+    expect(await home.item()).toMatchObject({ state: 'open', resolution: null });
+    // A conflict leaves the stored observation and the item as they were.
+    const conflict = await home.sync(source.port, T2, {
+      observations: {
+        findObservation: (projectId, repository) => home.observations.findObservation(projectId, repository),
+        saveObservation: async () => ({ outcome: 'conflict', currentReadAtIso: T2 }),
+      },
+    }).execute({ pr: { repository: REPO, number: 3 } });
+    expect(conflict).toEqual({ outcome: 'recorded', repositories: [report()] });
+    expect(await home.observations.findObservation(PROJECT, REPO)).toEqual(stored);
+    expect(await home.item()).toMatchObject({ state: 'open', resolution: null });
+  });
+
+  /**
+   * A sync that saw pull request 3 in `state` at `atIso` and stops after its save, before
+   * its owner-item update.
+   */
+  async function overtakenSync(
+    home: ReturnType<typeof installation>,
+    request: object = {},
+    state: State = 'closed',
+    atIso: string = T1,
+  ) {
     let resume = (): void => undefined;
     const resumed = new Promise<void>((resolve) => { resume = resolve; });
     let reached = (): void => undefined;
@@ -417,11 +512,31 @@ describe('RecordForgeObservationUseCase', () => {
       }
       return home.ownerItems.observePullRequest(update);
     };
-    const closed = pull(3, 'closed');
-    const result = home.sync(forge([closed], [closed]).port, T1, { ownerItems: { observePullRequest } }).execute(request);
+    const seen = pull(3, state);
+    const result = home.sync(forge([seen], [seen]).port, atIso, { ownerItems: { observePullRequest } }).execute(request);
     await paused;
     return { resume, result };
   }
+
+  it('keeps a pull request open when a named sync lands during a full sync', async () => {
+    const home = installation();
+    await home.waitForMerge(3);
+    const stale = await overtakenSync(home);
+    const named = forge([], [pull(3, 'open')]);
+    expect(await home.sync(named.port, T2).execute({ pr: { repository: REPO, number: 3 } })).toEqual({
+      outcome: 'recorded',
+      repositories: [report()],
+    });
+    expect(named.listings).toEqual([]);
+    stale.resume();
+    expect(await stale.result).toMatchObject({ outcome: 'recorded', repositories: [{ ownerItems: 2 }] });
+    const item = await home.item();
+    expect(item).toMatchObject({ state: 'open', resolution: null });
+    expect(item?.history.map(({ event, atIso }) => [event, atIso])).toEqual([['opened', CREATED], ['closed', T1], ['reopened', T2]]);
+    const stored = await home.observations.findObservation(PROJECT, REPO);
+    expect(stored?.readAtIso).toBe(T2);
+    expect(stored?.pullRequests).toEqual([expect.objectContaining({ number: 3, state: 'open' })]);
+  });
 
   it('ends on the newest observation when a newer sync ran between the save and the owner-item update', async () => {
     for (const request of [{}, { pr: { repository: REPO, number: 3 } }]) {
@@ -457,15 +572,19 @@ describe('RecordForgeObservationUseCase', () => {
     expect(await home.sync(forge([], [pull(3, 'closed')]).port, earlier).execute({ pr: { repository: REPO, number: 3 } })).toMatchObject({
       outcome: 'recorded', repositories: [{ ownerItems: 1 }],
     });
+    expect(await home.item()).toMatchObject({ state: 'closed', resolution: { kind: 'pr-closed', observedAtIso: earlier } });
+
+    // The explicit open saves its observation before it updates the owner item, so a newer
+    // sync stores the merged state in between; the open then reads that newer state.
+    const stale = await overtakenSync(home, { pr: { repository: REPO, number: 3 } }, 'open', T1);
     const failing = { observePullRequest: async () => Promise.reject(new Error('temporary')) };
     expect(await home.sync(forge([pull(3, 'merged')]).port, T2, { ownerItems: failing }).execute({})).toMatchObject({
       outcome: 'unavailable', repositories: [{ mergeRecords: 1, problems: ['owner-item-not-updated'] }],
     });
     expect(await home.item()).toMatchObject({ state: 'closed', resolution: { kind: 'pr-closed', observedAtIso: earlier } });
 
-    expect(await home.sync(forge([], [pull(3, 'open')]).port, T1).execute({ pr: { repository: REPO, number: 3 } })).toEqual({
-      outcome: 'recorded', repositories: [report({ ownerItems: 2 })],
-    });
+    stale.resume();
+    expect(await stale.result).toEqual({ outcome: 'recorded', repositories: [report({ ownerItems: 2 })] });
     expect(await home.item()).toMatchObject({ state: 'closed', resolution: { kind: 'merged', observedAtIso: T2 } });
     expect((await home.item())?.history.map(({ event }) => event)).toEqual(['opened', 'closed', 'reopened', 'closed']);
   });
