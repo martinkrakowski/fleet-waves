@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { promises as fs, renameSync, symlinkSync } from 'node:fs';
+import { closeSync, openSync, promises as fs, renameSync, symlinkSync } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -697,4 +697,36 @@ describe('readUnitFacts', () => {
     expect(facts.units[0]!.held).toBe(true);
     expect(facts.units[1]!.held).toBe(true);
   });
+
+  it('reads held as true at 65536 brief entries and null once the brief folder exceeds 65536 entries', async () => {
+    const briefs = path.join(root, 'briefs');
+    await fs.mkdir(briefs);
+    await fs.writeFile(path.join(briefs, 'lane-a.dispatch.md'), DISPATCH);
+    await fs.writeFile(path.join(briefs, 'lane-a.notes.md'), notesText({ tier: '1' }));
+    await fs.writeFile(path.join(briefs, 'lane-a.HELD'), '');
+    try {
+      for (let i = 0; i < 65_533; i++) {
+        closeSync(openSync(path.join(briefs, `e-${i}`), 'wx'));
+      }
+      const atCap = await readUnitFacts({
+        ...EMPTY_INPUT,
+        dir: root,
+        lanes: [laneOf({ lane: 'lane-a' })],
+        sha256: sha256Of,
+      });
+      expect(atCap.units[0]!.held).toBe(true);
+      expect(atCap.units[0]!.briefFiles).toBe(true);
+      closeSync(openSync(path.join(briefs, 'e-65533'), 'wx'));
+      const overCap = await readUnitFacts({
+        ...EMPTY_INPUT,
+        dir: root,
+        lanes: [laneOf({ lane: 'lane-a' })],
+        sha256: sha256Of,
+      });
+      expect(overCap.units[0]!.held).toBe(null);
+      expect(overCap.units[0]!.briefFiles).toBe(true);
+    } finally {
+      await fs.rm(briefs, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
