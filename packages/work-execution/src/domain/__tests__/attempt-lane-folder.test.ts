@@ -15,6 +15,7 @@ import { inheritedLaneFolder, laneFolderFormOf, type AttemptRecord, type LaneFol
 const BASE = 'a1b2c3d4'.repeat(5);
 const HEAD = '0f1e2d3c'.repeat(5);
 const OWN: LaneFolderRecord = { form: 'own', baseCommit: BASE, receivedHead: HEAD };
+const REPLACING = { replacedCommit: HEAD, commit: 'e'.repeat(40), newBaseCommit: 'f'.repeat(40) };
 
 /** The key order is the one a stored record has, so the text of a saved record can be compared. */
 function attempt(overrides: Partial<AttemptRecord> = {}): AttemptRecord {
@@ -56,6 +57,13 @@ const BAD_BLOCKS: readonly unknown[] = [
   { form: 'own', baseCommit: BASE.toUpperCase(), receivedHead: null },
   { form: 'own', baseCommit: BASE, receivedHead: '' },
   { form: 'own', baseCommit: BASE, receivedHead: HEAD.slice(1) },
+  // A replacement that is there has all three commits.
+  { ...OWN, replacing: null },
+  { ...OWN, replacing: HEAD },
+  { ...OWN, replacing: {} },
+  { ...OWN, replacing: { ...REPLACING, replacedCommit: undefined } },
+  { ...OWN, replacing: { ...REPLACING, commit: 'main' } },
+  { ...OWN, replacing: { ...REPLACING, newBaseCommit: BASE.slice(1) } },
 ];
 
 describe('attempt lane folder', () => {
@@ -93,6 +101,7 @@ describe('attempt lane folder', () => {
       { form: 'own', baseCommit: BASE, receivedHead: null },
       OWN,
       { form: 'own', baseCommit: 'c'.repeat(64), receivedHead: 'd'.repeat(64) },
+      { ...OWN, replacing: REPLACING },
     ];
     const all = stores();
     for (const [index, laneFolder] of blocks.entries()) {
@@ -150,8 +159,15 @@ describe('attempt lane folder', () => {
     }
   });
 
+  it('leaves the replacement out of a record that has none', () => {
+    const read = readAttemptRecord(attempt({ laneFolder: OWN }));
+    expect(read.ok && Object.keys(read.record.laneFolder ?? {})).toEqual(['form', 'baseCommit', 'receivedHead']);
+  });
+
   it('hands the field to a following attempt only when the source has it', () => {
-    expect(inheritedLaneFolder(attempt({ laneFolder: OWN }))).toEqual({ laneFolder: OWN });
+    for (const laneFolder of [OWN, { ...OWN, replacing: REPLACING }]) {
+      expect(inheritedLaneFolder(attempt({ laneFolder }))).toEqual({ laneFolder });
+    }
     expect(Object.keys(inheritedLaneFolder(attempt()))).toEqual([]);
   });
 });

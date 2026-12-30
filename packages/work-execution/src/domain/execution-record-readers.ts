@@ -44,6 +44,7 @@ import {
   type CollectedAttemptArtifacts,
   type CommandCompletionReceipt,
   type LaneFolderRecord,
+  type LaneReplacementRecord,
 } from './execution-records.js';
 import { isSafeLaneBranchName } from './lane-run-records.js';
 import { Attempt } from './entities/Attempt.js';
@@ -719,6 +720,19 @@ function readLaneFolder(value: unknown): LaneFolderRecord {
     form: 'own',
     baseCommit: readLaneCommit(snap.baseCommit),
     receivedHead: snap.receivedHead === null ? null : readLaneCommit(snap.receivedHead),
+    ...(snap.replacing === undefined ? {} : { replacing: readLaneReplacement(snap.replacing) }),
+  };
+}
+
+function readLaneReplacement(value: unknown): LaneReplacementRecord {
+  const snap = snapshotPlainDataRecord(value);
+  if (snap === null) {
+    malformed();
+  }
+  return {
+    replacedCommit: readLaneCommit(snap.replacedCommit),
+    commit: readLaneCommit(snap.commit),
+    newBaseCommit: readLaneCommit(snap.newBaseCommit),
   };
 }
 

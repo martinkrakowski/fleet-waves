@@ -2854,6 +2854,9 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
     expect(await reasonsOf(parked("step-refused", "/etc/some/path"))).toBe(
       "step-refused",
     );
+    expect(await reasonsOf(parked("receive-refused", "not-on-base"))).toBe(
+      "receive-refused.not-on-base",
+    );
     expect(await reasonsOf(parked("free text /home/x"))).toBe("unknown");
     expect(await reasonsOf(null)).toBeNull();
   });

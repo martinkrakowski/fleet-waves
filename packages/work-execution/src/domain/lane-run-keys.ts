@@ -680,8 +680,15 @@ function parseStepKeySegments(segments: string[], key: string): ParsedLaneRunKey
       return null;
     }
   } else if (LANE_RUN_KEY_ATTEMPT_RULE[step] === 'required') {
-    if (segments.length !== 5 || !SEAT_INDEX_TEXT_PATTERN.test(segments[3])) {
+    if (segments.length > 6 || segments.length < 5 || !SEAT_INDEX_TEXT_PATTERN.test(segments[3])) {
       return null;
+    }
+    // Only `receive` may carry a retry here; the builder below refuses one on a one-way step.
+    if (segments.length === 6) {
+      if (!RETRY_SEGMENT_PATTERN.test(segments[5])) {
+        return null;
+      }
+      retry = Number(segments[5].slice(5));
     }
     seatIndex = Number(segments[3]);
     const tail = segments[4];

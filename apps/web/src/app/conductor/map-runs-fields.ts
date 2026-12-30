@@ -30,6 +30,7 @@ export type RunKeyStep =
   | "dispatch"
   | "stop"
   | "collect"
+  | "receive"
   | "gate"
   | "brief-check"
   | "code-review"
@@ -150,6 +151,7 @@ export const PARK_REASONS: readonly string[] = [
   "intent-key-spent",
   "second-review-unavailable",
   "diff-too-large",
+  "receive-refused",
 ];
 export const KEY_KINDS: readonly string[] = [
   "step",
@@ -164,6 +166,7 @@ export const KEY_STEPS: readonly string[] = [
   "dispatch",
   "stop",
   "collect",
+  "receive",
   "gate",
   "brief-check",
   "code-review",

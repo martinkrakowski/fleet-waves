@@ -36,6 +36,17 @@ describe('classifyPark (PT1a)', () => {
     expect(classifyPark({ reason: 'ambiguous', qualifier: 'brief-check', parkedFrom: 'brief-check' })).toBe('transport-busy');
   });
 
+  it('a head that was not received is a blocker only when the refusal is about what the lane made', () => {
+    const classOf = (qualifier: string) => classifyPark({ reason: 'receive-refused', qualifier, parkedFrom: 'collecting' });
+    for (const refusal of ['lane-head-moved', 'not-on-base', 'not-a-fast-forward', 'objects-refused', 'too-large']) {
+      expect(classOf(refusal), refusal).toBe('blocker');
+    }
+    for (const refusal of ['clone-config-untrusted', 'branch-not-updated', 'replace-unfinished', 'other', 'unlisted']) {
+      expect(classOf(refusal), refusal).toBe('other');
+    }
+    expect(classifyPark({ reason: 'ambiguous', qualifier: 'receive', parkedFrom: 'collecting' })).toBe('other');
+  });
+
   it('minor-only-fail: every unresolved finding is minor or nit', () => {
     expect(
       classifyPark({

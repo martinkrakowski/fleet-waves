@@ -19,7 +19,7 @@ import { snapshotPlainData } from '@fleet/shared';
 import type { IsProxy } from '@fleet/shared';
 
 import { FAILING_TEST_EXCERPT_MAX, FAILING_TEST_NAME_MAX, screenedLine } from './gate-failure-report.js';
-import { LANE_RUN_KEY_STEPS } from './lane-run-records.js';
+import { LANE_RECEIVE_REFUSALS, LANE_RUN_KEY_STEPS } from './lane-run-records.js';
 import { LANE_RUN_REVIEW_INPUT_UNREADABLE_DETAIL, LANE_RUN_REVIEW_UNUSABLE_DETAILS } from './lane-run-review-facts.js';
 import { isNonFinalLaneRunOutcome } from './lane-run-journal.js';
 import type { LaneRunJournalEntryRecord } from './lane-run-journal.js';
@@ -54,7 +54,7 @@ export const PARK_CAUSE_REASON_CODES: readonly string[] = [
   'dispatch-refused', 'runner-refused', 'dispatch-inputs-unreadable', 'prepare-refused',
   'review-failed', 'review-refused', 'review-no-receipt', 'review-unknown',
   'gate-failed', 'gate-unknown', 'acceptance-rejected', 'acceptance-unknown',
-  'diff-too-large', 'ci-failed',
+  'diff-too-large', 'ci-failed', 'receive-refused', 'receive-unknown',
   'grant-refused', 'forge-refused', 'forge-ambiguous', 'merge-enqueue-refused', 'premerge-failure',
   'observed-not-done', 'unobservable',
 ];
@@ -81,6 +81,7 @@ export const ACCEPTANCE_REFUSAL_DETAILS: readonly string[] = [
 /** `completed` results that still name a failure; every other `completed` result is a success and is never a cause. */
 const COMPLETED_FAILURE_CODES: readonly string[] = [
   'review-failed', 'review-unknown', 'review-no-receipt', 'gate-failed', 'acceptance-rejected', 'diff-too-large', 'premerge-failure',
+  'receive-unknown',
 ];
 
 /** Closed codes for a provider refusal of a runner start: the one list, read by the runner adapter and by the park causes. */
@@ -106,7 +107,9 @@ const DETAIL_TOKENS: readonly string[] = [
   'command-not-found', 'gate-record-unwritable', 'gate-failures-exhausted',
   'diff-check-outside-owned-paths', 'diff-check-outside-allowed-paths',
   // collect
-  'manifest-unreadable', 'digest-mismatch', 'published-head-replaced', 'published-head-unreadable',
+  'manifest-unreadable', 'digest-mismatch', 'published-head-replaced', 'published-head-unreadable', 'own-lane-not-rebuilt',
+  // receive
+  ...LANE_RECEIVE_REFUSALS,
   // the edit-only commit's closed refusals
   'attempt-missing', 'not-ended', 'no-allowed-prefixes', 'brief-changed', 'diff-findings',
   'head-moved', 'detached-head', 'ref-moved', 'outside-allowed-paths', 'merge-state-present',
@@ -124,7 +127,7 @@ const DETAIL_NO_RESUME: readonly string[] = [
 
 /** Reason codes of a transient failure, where a resume may succeed; every other code, `other` included, reads false. */
 const RESUME_HELPS_CODES: readonly string[] = [
-  'review-failed', 'review-unknown', 'review-refused', 'gate-failed', 'gate-unknown', 'acceptance-unknown',
+  'review-failed', 'review-unknown', 'review-refused', 'gate-failed', 'gate-unknown', 'acceptance-unknown', 'receive-unknown',
 ];
 
 export interface ParkCause {

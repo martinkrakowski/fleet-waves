@@ -32,6 +32,7 @@ import {
   type LaneRunJournalEntryRecord,
 } from "../../domain/lane-run-journal.js";
 import {
+  LANE_RECEIVE_REFUSALS,
   LANE_RUN_KEY_STEPS,
   LANE_RUN_PARK_REASONS,
   RUN_STOP_REFUSAL_KINDS,
@@ -413,6 +414,7 @@ const KNOWN_PARK_REASONS: readonly string[] = LANE_RUN_PARK_REASONS;
 const KNOWN_PARK_QUALIFIERS: readonly string[] = [
   ...(LANE_RUN_KEY_STEPS as readonly string[]),
   ...RUN_STOP_REFUSAL_KINDS,
+  ...LANE_RECEIVE_REFUSALS,
 ];
 
 /**
