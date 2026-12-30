@@ -47,9 +47,11 @@ import {
 } from './file-store.js';
 import {
   listAllAttemptRows,
+  listWorktreeAttemptRows,
   readAttemptRow,
   readAttemptStoreStamp,
   readWorkOrderAttemptRows,
+  worktreePathKey,
   writeAttemptRow,
   type AttemptRowSource,
   type AttemptStoreStamp,
@@ -813,6 +815,19 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
       .filter((record) => record.workOrderId === workOrderId)
       .map((record) => detach(snapshot, record))
       .sort(byCreation);
+  }
+
+  /** The attempts recorded for one worktree folder, newest state first. Only these are copied, never the whole store. */
+  async listAttemptsByWorktreePath(worktreePath: string): Promise<readonly AttemptRecord[]> {
+    const { database, snapshot } = await this.readSource();
+    if (database !== undefined) {
+      return listWorktreeAttemptRows(database.handle, worktreePath, rowSource(database), database.check).sort(byNewestUpdate);
+    }
+    const key = worktreePathKey(worktreePath);
+    const matches = [...(snapshot?.records ?? this.inMemoryRecords).values()].filter(
+      (record) => worktreePathKey(record.worktreePath) === key,
+    );
+    return matches.map((record) => (snapshot === undefined ? copyHandoff(record) : detach(snapshot, record))).sort(byNewestUpdate);
   }
 
   async listAllAttempts(): Promise<readonly AttemptRecord[]> {
