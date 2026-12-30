@@ -368,7 +368,7 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
     if (add.exitCode !== 0) {
       return refused('git-refused');
     }
-    return await this.verifyNewWorktree(executor, worktreePath, branchName, expectedHead, 'recreated');
+    return await this.verifyNewWorktree(executor, worktreePath, branchName, expectedHead, 'recreated', 'unknown');
   }
 
   /** The existing path must be a linked worktree of this clone, not reached through a link. Only reads. */
@@ -386,7 +386,7 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
       return foreign;
     }
     const checked = await this.checkWorktree(executor, worktreePath);
-    return checked ?? (await this.verifyNewWorktree(executor, worktreePath, branchName, expectedHead, 'recreated'));
+    return checked ?? (await this.verifyNewWorktree(executor, worktreePath, branchName, expectedHead, 'recreated', 'refused'));
   }
 
   /** The worktree's shared git folder must be the clone's. For a linked worktree git prints it as an absolute path. */
@@ -459,7 +459,7 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
         const left = await this.refHead(executor, clonePath, branchName);
         return left.outcome === 'read' && left.headSha === null ? refused('git-refused') : unknown('worktree-add-incomplete');
       }
-      return await this.verifyNewWorktree(executor, worktreePath, branchName, startCommit, 'created');
+      return await this.verifyNewWorktree(executor, worktreePath, branchName, startCommit, 'created', 'unknown');
     } catch {
       return unknown('create-failed');
     }
@@ -566,6 +566,7 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
     branchName: string,
     expectedHead: string,
     outcome: O,
+    mismatch: 'refused' | 'unknown',
   ): Promise<{ readonly outcome: O } | Refused | Unknown> {
     const head = await executor.run(pinnedLocalGitArgv(worktreePath, ['rev-parse', '--verify', 'HEAD']), { timeoutMs: GIT_TIMEOUT_MS });
     if (unanswered(head) || head.exitCode !== 0) {
@@ -576,12 +577,13 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
     if (unanswered(branch) || (branch.exitCode !== 0 && branch.exitCode !== 1)) {
       return unknown('verify-unanswered');
     }
+    const mismatched = mismatch === 'unknown' ? unknown : refused;
     if (head.stdout.trim() !== expectedHead) {
-      return refused('head-mismatch');
+      return mismatched('head-mismatch');
     }
     return branch.exitCode === 0 && branch.stdout.trim() === 'refs/heads/' + branchName
       ? { outcome }
-      : refused('branch-mismatch');
+      : mismatched('branch-mismatch');
   }
 
   /** The worktree must be a trusted git toplevel at exactly its physical path. */
