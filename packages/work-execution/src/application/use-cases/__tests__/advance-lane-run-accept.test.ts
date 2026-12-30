@@ -1983,6 +1983,9 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
 
   it('does not re-gate an unchanged fix round for an unowned slow-gate failure when the lane diff is unreadable or includes a reported file', async () => {
     const unreadable: readonly [string, (harness: Harness) => Promise<void>][] = [
+      ['not wired', async (harness) => {
+        delete (harness.deps.artifactPort as { readChangedPaths?: unknown }).readChangedPaths;
+      }],
       ['null', async (harness) => { wireChangedPaths(harness, null); }],
       ['empty', async (harness) => { wireChangedPaths(harness, []); }],
       ['throwing', async (harness) => { wireChangedPaths(harness, 'throw'); }],
@@ -2090,6 +2093,7 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
       verifyArtifactManifest: async () => ({ outcome: 'sealed' }) as never,
       readBriefFile: async () => PROSE,
       readBriefManifest: async () => raw,
+      readChangedPaths: async () => ['packages/mine/src/other.ts'],
     };
     const acceptance = new RequestAttemptAcceptanceUseCase({
       attemptRepo: harness.attemptRepo,
