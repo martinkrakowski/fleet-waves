@@ -148,12 +148,16 @@ describe.skipIf(process.platform === 'win32')('runSpawnOutcome process group ter
 });
 
 describe('runSpawnOutcome kill grace', () => {
+  // The shell answers once the signal is ignored; the budget leaves a loaded machine time to get there.
+  const TERM_IGNORING = ['-c', 'trap "" TERM; echo ready; while :; do sleep 0.05; done'];
+
   it('honors an explicit killGraceMs between the SIGTERM and the SIGKILL', async () => {
     const outcome = await runSpawnOutcome(
       '/bin/sh',
-      ['-c', 'trap "" TERM; while :; do sleep 0.05; done'],
-      { timeoutMs: 20, killGraceMs: 20 },
+      TERM_IGNORING,
+      { timeoutMs: 1_000, killGraceMs: 20 },
     );
+    expect(outcome.stdout).toBe('ready\n');
     expect(outcome.exitCode).toBeNull();
     expect(outcome.signal).toBe('SIGKILL');
     expect(outcome.error).toContain('timeout');
@@ -162,9 +166,10 @@ describe('runSpawnOutcome kill grace', () => {
   it('still terminates a TERM-ignoring child under the default grace', async () => {
     const outcome = await runSpawnOutcome(
       '/bin/sh',
-      ['-c', 'trap "" TERM; while :; do sleep 0.05; done'],
-      { timeoutMs: 20 },
+      TERM_IGNORING,
+      { timeoutMs: 1_000 },
     );
+    expect(outcome.stdout).toBe('ready\n');
     expect(outcome.exitCode).toBeNull();
     expect(outcome.signal).toBe('SIGKILL');
   });
