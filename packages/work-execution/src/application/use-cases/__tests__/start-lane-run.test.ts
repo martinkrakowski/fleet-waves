@@ -2491,6 +2491,26 @@ describe('StartLaneRunUseCase', () => {
     expect(harness.worktreeCalls).toHaveLength(1);
   });
 
+  it.each(['worktree', 'attempt', 'run'])(
+    'finishes a start that stopped at the %s step although the setting asks for an own lane repository by then',
+    async (step) => {
+      const options: { laneRepository: 'worktree' | 'own' } = { laneRepository: 'worktree' };
+      const harness = makeHarness(options);
+      if (step === 'worktree') {
+        harness.setWorktreeAnswers([{ outcome: 'unknown' }]);
+      } else if (step === 'attempt') {
+        harness.failNextAttemptSave();
+      } else {
+        harness.failNextRunCreate();
+      }
+      expect(await harness.useCase.startLaneRun(requestFixture())).toMatchObject({ outcome: 'incomplete', step });
+      options.laneRepository = 'own';
+      expect(await harness.useCase.startLaneRun(requestFixture({ nowIso: LATER }))).toMatchObject({ outcome: 'started' });
+      expect(harness.capacityCalls).toHaveLength(1);
+      expect(await harness.attemptRepoStore.listAllAttempts()).toHaveLength(1);
+    },
+  );
+
   it('test 11: an unreadable halt marker refuses fail closed before any write (KA4)', async () => {
     // The real adapter over a real temp state directory whose marker bytes no
     // record parses (the state-files.test.ts unreadable pattern): read()

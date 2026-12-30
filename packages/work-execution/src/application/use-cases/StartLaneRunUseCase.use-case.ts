@@ -1883,12 +1883,22 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     }
     const existingRun = await deps.runRepo.get(request.runId);
     if (existingRun === null) {
-      return laneRepositoryRefusal(deps.laneRepository);
+      const refusal = laneRepositoryRefusal(deps.laneRepository);
+      // A start that already holds its slot or has its attempt goes on in the form it began in.
+      return refusal === null || (await this.hasBegun(request.attemptId)) ? null : refusal;
     }
     if (existingRun.attemptIds[0] === request.attemptId) {
       return await this.startedAfterCompletion(request, existingRun);
     }
     return { outcome: 'refused', reason: 'run-exists' };
+  }
+
+  /** Whether an earlier call of this start left a reservation or an attempt behind. */
+  private async hasBegun(attemptId: string): Promise<boolean> {
+    return (
+      (await this.heldReservationFor(attemptId)) !== null ||
+      (await this.deps!.attemptRepo.findAttemptById(attemptId)) !== null
+    );
   }
 
   /** The work order the start names, when it exists, is open and no other run is active for it. */
