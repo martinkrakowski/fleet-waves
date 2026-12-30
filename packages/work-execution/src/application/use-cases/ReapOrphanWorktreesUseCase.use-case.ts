@@ -19,13 +19,17 @@
  *     branch command, no prune).
  * Unregistered directories and plain files under the root are only counted.
  *
+ * Folders that are git repositories of their own (`kept-own-lanes.ts`) join at step 2 once their record is closed. Their
+ * work is received into the clone before step 5, and the removal is the guarded one of the lane reaper. While no attempt
+ * has such a folder, nothing about them is asked.
+ *
  * Every answer from a store or the workspace is read once, through a bounded
  * dense-array or plain-record snapshot, and every outbound call runs under a
  * deadline: an unreadable, malformed or late answer is a typed outcome or a
  * per-worktree `unknown`, and never a removal.
  */
 
-import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
+import type { AttemptRecord, AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { listClonesOnce } from '../../domain/homed-clones.js';
 import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
 import { isCalendarDateTime, readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
@@ -36,11 +40,16 @@ import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.o
 import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
 import type { WorkspacePort } from '../ports/out/WorkspacePort.out-port.js';
 import type {
+  OwnLaneFolderView,
+  OwnLaneOrphans,
   ReapOrphanWorktreesCounts,
   ReapOrphanWorktreesPort,
   ReapOrphanWorktreesRequest,
   ReapOrphanWorktreesResult,
 } from '../ports/in/ReapOrphanWorktreesPort.in-port.js';
+import type { LaneRepositoryPort } from '../ports/out/LaneRepositoryPort.out-port.js';
+import { keptOwnLanes, ownLaneRecords, type KeptOwnLane, type KeptOwnLanesPort } from './kept-own-lanes.js';
+import { OWN_LANE_CALL_TIMEOUT_MS, ownLaneReason, releaseOwnLane, secureOwnLane } from './own-lane-cleanup.js';
 
 /** The reads and workspace calls the sweep needs; narrowed so composition supplies only what it has. */
 export interface ReapOrphanWorktreesDependencies {
@@ -62,7 +71,10 @@ export interface ReapOrphanWorktreesDependencies {
     | 'inspectWorktreeForRemoval'
     | 'archiveWorktreeHead'
     | 'removeOrphanWorktree'
-  >;
+  > &
+    Partial<Pick<WorkspacePort, 'removeWorktree'>>;
+  /** Absent: folders that are lane repositories are left alone and counted as unregistered. */
+  readonly laneRepository?: KeptOwnLanesPort & Pick<LaneRepositoryPort, 'removeStaleReceives'>;
   /**
    * The routing block that names a clone's host for the workspace's calls. The
    * composition root fills in the alias and runner port the installation
@@ -96,6 +108,8 @@ const MAX_WORKTREES_PER_CLONE = 20_000;
 const MAX_ROOT_ENTRIES_PER_CLONE = 50_000;
 const MAX_IN_PROGRESS = 64;
 const MAX_PATH_CHARS = 4_096;
+/** Stands for the archive ref or the default branch that was proven to hold the head just before. */
+const ARCHIVE_REF_APPROVAL = 'archive-ref';
 const COMMIT_HEX_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 /** Names that mark a helper's worktree or a fleet-internal one: never touched. */
@@ -209,6 +223,19 @@ function isHelperBranch(branch: string | null): boolean {
 interface LiveSet {
   readonly paths: ReadonlySet<string>;
   readonly names: ReadonlySet<string>;
+  /** Every attempt, when one of them has a lane repository; otherwise none. */
+  readonly attempts: readonly AttemptRecord[];
+  /** Paths that an attempt still open, or a reservation, names. Unlike `paths` without those of ended runs. */
+  readonly openPaths: ReadonlySet<string>;
+}
+
+type LaneRepositorySweepPort = NonNullable<ReapOrphanWorktreesDependencies['laneRepository']>;
+type MutableOwn = { folders: OwnLaneFolderView[]; basesReleased: number; basesKept: OwnLaneOrphans['basesKept'][number][]; staleReceives: number; problems: string[] };
+
+/** One clone's lane repositories: the folders by path, and which of them are candidates for a removal. */
+interface CloneOwnLanes {
+  readonly folders: ReadonlySet<string>;
+  readonly candidates: readonly RegisteredWorktree[];
 }
 
 type ReadFailure = 'store-unreadable' | 'record-malformed' | 'timeout';
@@ -236,6 +263,8 @@ interface Clone {
   readonly worktreeRoot: string;
   readonly hostName: string;
   readonly defaultRef: string;
+  readonly projectId: string;
+  readonly repositoryAddress: unknown;
 }
 
 /** One worktree directly under a root, as the workspace lists it. */
@@ -246,6 +275,8 @@ interface RegisteredWorktree {
   readonly branch: string | null;
   readonly locked: boolean;
   readonly prunable: boolean;
+  /** Set for a lane repository, which git does not list. */
+  readonly own?: KeptOwnLane;
 }
 
 /** One worktree's removal facts, read once. */
@@ -406,12 +437,24 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
     const counts = newCounts();
     const wouldRemove: string[] = [];
     const removedPaths: string[] = [];
+    const own: MutableOwn = { folders: [], basesReleased: 0, basesKept: [], staleReceives: 0, problems: [] };
+    const { laneRepository } = this.deps;
+    const asksForOwn = laneRepository !== undefined && live.value.attempts.length > 0;
 
     for (const { clone, worktrees, entries } of listings) {
       counts.clones += 1;
       const registeredPaths = new Set(worktrees.map((w) => w.path));
+      let ownLanes: CloneOwnLanes = { folders: new Set(), candidates: [] };
+      if (asksForOwn) {
+        const dirs = entries.filter(({ kind }) => kind === 'dir').map(({ name }) => `${clone.worktreeRoot}/${name}`);
+        const unlisted = dirs.filter((path) => !registeredPaths.has(path));
+        const renewed = req.dryRun || req.renew === null ? null : await this.guarded(req.renew, budget);
+        const leaseHeld = renewed === null || (renewed.ok && renewed.value === true);
+        ownLanes = await this.sweepOwnLanes(laneRepository, clone, live.value, unlisted, own, nowMs - req.retentionMs, req.dryRun || !leaseHeld);
+      }
       for (const entry of entries) {
-        if (registeredPaths.has(`${clone.worktreeRoot}/${entry.name}`)) {
+        const path = `${clone.worktreeRoot}/${entry.name}`;
+        if (registeredPaths.has(path) || ownLanes.folders.has(path)) {
           continue;
         }
         if (entry.kind === 'dir') {
@@ -437,6 +480,7 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
           candidates.push(worktree);
         }
       }
+      candidates.push(...ownLanes.candidates);
 
       for (let offset = 0; offset < candidates.length; offset += INSPECT_CONCURRENCY) {
         if (expired()) {
@@ -500,7 +544,7 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
               continue;
             }
           }
-          const decided = await this.archiveAndRemove(clone, worktree, facts, req.dryRun, budget, expired);
+          const decided = await this.archiveAndRemove(clone, worktree, facts, req.dryRun, budget, expired, own);
           if (decided === 'timeout') {
             // An unanswered destructive call may still be running: nothing further is started.
             return { outcome: 'unknown', reason: 'removal-timeout', removedPaths };
@@ -533,7 +577,88 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
       counts: hostsFailed === 0 ? counts : { ...counts, hostsFailed },
       wouldRemove,
       removedPaths,
+      ...(asksForOwn ? { own } : {}),
     };
+  }
+
+  /** One call that works on a lane repository, under its own deadline. */
+  private readonly ownLaneCall = <T>(work: () => Promise<T>): Promise<T> =>
+    withBudget(work(), this.deps.storeCallTimeoutMs ?? OWN_LANE_CALL_TIMEOUT_MS);
+
+  /**
+   * One clone's lane repositories: names the folders, releases the bases whose folder is gone and whose record closed
+   * before `closedBeforeMs`, and deletes what stopped receives left. Folders are only named here; `candidates` are judged
+   * together with the clone's worktrees.
+   */
+  private async sweepOwnLanes(
+    port: LaneRepositorySweepPort,
+    clone: Clone,
+    live: LiveSet,
+    unlisted: readonly string[],
+    own: MutableOwn,
+    closedBeforeMs: number,
+    readOnly: boolean,
+  ): Promise<CloneOwnLanes> {
+    const { projectId, repositoryAddress } = clone;
+    const recordedHost = this.hostBlock(clone.hostName);
+    const records = ownLaneRecords(live.attempts, clone, this.deps.worktreeHostOf);
+    const kept = await keptOwnLanes(port, { ...clone, clonePath: clone.path, recordedHost }, records, unlisted, this.ownLaneCall);
+    const folders = new Set<string>();
+    const candidates: RegisteredWorktree[] = [];
+    const name = (path: string, state: OwnLaneFolderView['state']): void => {
+      folders.add(path);
+      own.folders.push({ projectId, path, state });
+    };
+    if (kept.kind === 'unknown') {
+      own.problems.push(kept.reason);
+      unlisted.filter((path) => records.has(path)).forEach((path) => name(path, 'unread'));
+      return { folders, candidates };
+    }
+    const lanes = new Map(kept.lanes.map((lane) => [lane.attempt.worktreePath, lane]));
+    const withoutRecord = new Set(kept.unrecorded.map(({ worktreePath }) => worktreePath));
+    for (const path of unlisted) {
+      const lane = lanes.get(path);
+      const folder = { path, name: lastSegment(path), branch: lane?.branchName ?? null };
+      if (lane === undefined) {
+        if (withoutRecord.has(path)) name(path, 'no-record');
+        else if (records.has(path)) name(path, 'no-base');
+      } else if (HELPER_PREFIX_RE.test(folder.name) || ownedByLive(live, folder)) {
+        name(path, 'owned');
+      } else {
+        name(path, 'ended');
+        candidates.push({ ...folder, head: null, locked: false, prunable: false, own: lane });
+      }
+    }
+    for (const { branchName, worktreePath } of kept.unrecorded) {
+      if (worktreePath === null || !folders.has(worktreePath)) {
+        own.basesKept.push({ projectId, branchName, reason: 'no-record' });
+      }
+    }
+    for (const { attempt, branchName, lane } of kept.lanes) {
+      // An open lane keeps its base, folder or not: a resume makes the folder again from it.
+      const closedMs = Date.parse(attempt.updatedAtIso);
+      if (readOnly || folders.has(attempt.worktreePath) || live.openPaths.has(attempt.worktreePath) || !(closedMs <= closedBeforeMs)) {
+        continue;
+      }
+      // Refused while anything is at the path, so a folder that the listing does not reach is safe here.
+      const reason = await releaseOwnLane(lane, this.ownLaneCall);
+      if (reason === null) {
+        own.basesReleased += 1;
+      } else {
+        own.basesKept.push({ projectId, branchName, reason });
+      }
+    }
+    if (typeof repositoryAddress === 'string') {
+      try {
+        const swept = await this.ownLaneCall(() =>
+          port.removeStaleReceives({ clonePath: clone.path, repositoryAddress, recordedHost, dryRun: readOnly }));
+        if (swept.outcome === 'removed') own.staleReceives += swept.count;
+        else own.problems.push(ownLaneReason(swept));
+      } catch {
+        own.problems.push('unknown:stale-receives');
+      }
+    }
+    return { folders, candidates };
   }
 
   private hostBlock(hostName: string): AttemptRunnerRecord {
@@ -603,6 +728,8 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
         seen.add(key);
         const branch = typeof defaultBranch === 'string' && defaultBranch !== '' ? defaultBranch : 'main';
         clones.push({
+          projectId: profile['projectId'],
+          repositoryAddress: profile['repository'],
           path: clone.path,
           worktreeRoot: clone.worktreeRoot,
           hostName,
@@ -691,6 +818,8 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
     if (attempts === null) {
       return { ok: false, reason: 'store-unreadable' };
     }
+    const openPaths = new Set<string>();
+    let someOwn = false;
     for (const item of attempts.array) {
       const attempt = snapshotPlainDataRecord(item);
       if (
@@ -700,12 +829,15 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
       ) {
         return { ok: false, reason: 'record-malformed' };
       }
-      if (
-        !runAttemptIds.has(attempt['id']) &&
+      someOwn ||= snapshotPlainDataRecord(attempt['laneFolder'])?.['form'] === 'own';
+      const closed =
         typeof attempt['workOrderId'] === 'string' &&
         closedWorkOrders.has(attempt['workOrderId']) &&
-        (attempt['state'] === 'collected' || attempt['state'] === 'cancelled')
-      ) {
+        (attempt['state'] === 'collected' || attempt['state'] === 'cancelled');
+      if (!closed) {
+        openPaths.add(attempt['worktreePath']);
+      }
+      if (!runAttemptIds.has(attempt['id']) && closed) {
         // Collected or cancelled (an `ended` attempt's artifacts are not sealed yet), its work order takes no
         // further dispatch, and no run lists it: nothing owns this worktree through it.
         continue;
@@ -735,9 +867,10 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
         return { ok: false, reason: 'record-malformed' };
       }
       paths.add(worktreePath);
+      openPaths.add(worktreePath);
       names.add(lastSegment(worktreePath));
     }
-    return { ok: true, value: { paths, names } };
+    return { ok: true, value: { paths, names, openPaths, attempts: someOwn ? (attempts.array as readonly AttemptRecord[]) : [] } };
   }
 
   /** One clone's registered worktrees directly under its root, and the entries under that root. */
@@ -841,6 +974,7 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
           worktreePath: worktree.path,
           defaultRef: 'origin/main',
           recordedHost: this.hostBlock(clone.hostName),
+          ...laneRepositoryOf(worktree),
         }),
       budget,
     );
@@ -866,9 +1000,19 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
     dryRun: boolean,
     budget: number,
     expired: () => boolean,
+    own: MutableOwn,
   ): Promise<'eligible' | 'removed' | 'refused' | 'unknown' | 'deferred' | 'timeout'> {
     const workspace = this.deps.workspace as NonNullable<ReapOrphanWorktreesDependencies['workspace']>;
     const recordedHost = this.hostBlock(clone.hostName);
+    const lane = worktree.own;
+    if (lane !== undefined) {
+      // Everything below reads the lane's commits in the clone.
+      const unsecured = await secureOwnLane(lane.lane, facts.head, dryRun, this.ownLaneCall);
+      if (unsecured !== null) {
+        own.problems.push(unsecured);
+        return unsecured.startsWith('unknown:') ? 'unknown' : 'refused';
+      }
+    }
     const archiveCall = await this.guarded(
       () =>
         (workspace.archiveWorktreeHead as NonNullable<WorkspacePort['archiveWorktreeHead']>).call(workspace, {
@@ -902,19 +1046,26 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
     if (expired()) {
       return 'deferred';
     }
+    const removal = {
+      repositoryRoot: clone.path,
+      worktreeRoot: clone.worktreeRoot,
+      worktreePath: worktree.path,
+      expectedHead: facts.head,
+      expectedBranch: facts.branch,
+      expectedLastActivityIso: facts.activityIso,
+      recordedHost,
+    };
     const removeCall = await this.guarded(
-      () =>
-        (workspace.removeOrphanWorktree as NonNullable<WorkspacePort['removeOrphanWorktree']>).call(workspace, {
-          repositoryRoot: clone.path,
-          worktreeRoot: clone.worktreeRoot,
-          worktreePath: worktree.path,
-          expectedHead: facts.head,
-          expectedBranch: facts.branch as string,
-          expectedLastActivityIso: facts.activityIso,
-          recordedHost,
-        }),
+      (): Promise<unknown> =>
+        lane === undefined
+          ? (workspace.removeOrphanWorktree as NonNullable<WorkspacePort['removeOrphanWorktree']>).call(workspace, removal)
+          : (workspace.removeWorktree as NonNullable<WorkspacePort['removeWorktree']>).call(workspace, {
+              ...removal,
+              manifest: { kind: 'force-unsealed', attemptId: lane.attempt.id, approvalReference: ARCHIVE_REF_APPROVAL },
+              ...laneRepositoryOf(worktree),
+            }),
       // A removal runs git over ssh and may legitimately outlast an ordinary read.
-      budget * 6,
+      lane === undefined ? budget * 6 : (this.deps.storeCallTimeoutMs ?? OWN_LANE_CALL_TIMEOUT_MS),
     );
     if (!removeCall.ok) {
       return removeCall.failure === 'timeout' ? 'timeout' : 'unknown';
@@ -924,10 +1075,23 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
       return 'unknown';
     }
     if (result['outcome'] === 'removed') {
+      const kept = lane === undefined ? null : await releaseOwnLane(lane.lane, this.ownLaneCall);
+      if (lane !== undefined && kept !== null) {
+        // The next pass finds the folder gone and asks again.
+        own.basesKept.push({ projectId: clone.projectId, branchName: lane.branchName, reason: kept });
+      }
       return 'removed';
+    }
+    if (lane !== undefined) {
+      own.problems.push(ownLaneReason({ outcome: result['outcome'], reason: result['reason'] }));
     }
     return result['outcome'] === 'refused' ? 'refused' : 'unknown';
   }
+}
+
+/** The request field that names a lane repository; empty for a worktree, so its requests stay as they are. */
+function laneRepositoryOf({ own }: RegisteredWorktree): { readonly laneRepository?: KeptOwnLane['lane']['target'] } {
+  return own === undefined ? {} : { laneRepository: own.lane.target };
 }
 
 /** The routing block for a registered clone's calls: it names the clone's host, never a local fallback. */

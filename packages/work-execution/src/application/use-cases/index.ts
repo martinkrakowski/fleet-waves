@@ -57,6 +57,7 @@ export * from "./JudgeDoneEvidenceUseCase.use-case.js";
 export * from "./LabelLaneRunParkUseCase.use-case.js";
 export * from "./LandChainUseCase.use-case.js";
 export * from "./LifecycleStatusUseCase.use-case.js";
+export * from "./kept-own-lanes.js";
 export * from "./ListAttemptJournalUseCase.use-case.js";
 export * from "./ListAttemptsUseCase.use-case.js";
 export * from "./ListConductorPassesUseCase.use-case.js";
