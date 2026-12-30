@@ -791,7 +791,10 @@ function retryResumeArgsOf(flags: StartFlags): string {
   for (const flag of RESUME_FLAGS) {
     const value = flags[RESUME_FLAG_FIELDS[flag]];
     if (value !== undefined) {
-      args += ` --${flag} ${containsSecretShape(value) ? `<${flag}>` : value}`;
+      // The placeholder is built on its own: a template literal inside another
+      // one is a nested literal, and the static analysis counts it as a smell.
+      const shown = containsSecretShape(value) ? `<${flag}>` : value;
+      args += ` --${flag} ${shown}`;
     }
   }
   return args;
@@ -1000,6 +1003,12 @@ async function startCommand(
     ...(resume === null ? {} : { resume }),
   });
   if (result.outcome === 'incomplete') {
+    // The retry command and its optional flag are built before the print: the
+    // printed template must not hold another template, or the static analysis
+    // counts it as a smell.
+    const maxActiveRuns =
+      flags.maxActiveRuns !== undefined && flags.maxActiveRuns !== 1 ? ` --max-active-runs ${flags.maxActiveRuns}` : '';
+    const retry = `conductor start --brief-request ${flags.briefRequest} --tier ${flags.tier} --run-id ${result.runId} --attempt-id ${result.attemptId}${maxActiveRuns}${retryResumeArgsOf(flags)}`;
     io.stdout(
       `${JSON.stringify({
         outcome: 'incomplete',
@@ -1007,7 +1016,7 @@ async function startCommand(
         attemptId: result.attemptId,
         step: result.step,
         reason: result.reason,
-        retry: `conductor start --brief-request ${flags.briefRequest} --tier ${flags.tier} --run-id ${result.runId} --attempt-id ${result.attemptId}${flags.maxActiveRuns !== undefined && flags.maxActiveRuns !== 1 ? ` --max-active-runs ${flags.maxActiveRuns}` : ''}${retryResumeArgsOf(flags)}`,
+        retry,
       })}\n`,
     );
     await raiseStartIncompleteAttention(runtime, brief, result, nowIsoOf(options), io);

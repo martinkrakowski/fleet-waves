@@ -545,7 +545,7 @@ describe('conductor run --dry-run copies a moved attempt store', { timeout: 60_0
     expect(result.stderr).not.toContain(dir);
     expect(dryRunScratchDirs()).toEqual(scratchBefore);
     // The source stays as it was: the refusal is the copy's, and it opened nothing.
-    expect(readFileSync(join(dir, DATABASE)).length).toBe(0);
+    expect(readFileSync(join(dir, DATABASE))).toHaveLength(0);
   });
 
   it('a dry run stops with the copy message when the source holds a hot rollback journal', async () => {
