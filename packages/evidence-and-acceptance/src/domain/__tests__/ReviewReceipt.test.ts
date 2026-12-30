@@ -349,6 +349,40 @@ describe('ReviewReceipt transport and fallback fields', () => {
       expect(created.success).toBe(false);
     });
 
+    /** An object whose field `key` answers `first` once and `later` on every read after that. */
+    const shiftingField = <T extends object>(target: T, key: keyof T, first: unknown, later: unknown): T => {
+      let reads = 0;
+      return new Proxy(target, {
+        get(object, name, receiver) {
+          if (name !== String(key)) return Reflect.get(object, name, receiver);
+          reads += 1;
+          return reads === 1 ? first : later;
+        },
+      });
+    };
+
+    it('stores the finding it validated when a finding or the list answers differently later', () => {
+      const finding = baseRecord().findings[0]!;
+      const stored = ReviewReceipt.create(baseRecord({ findings: [shiftingField(finding, 'summary', 'first', '')] }));
+      expect(stored.value?.getFindings()).toEqual([{ ...finding, summary: 'first' }]);
+      const list = shiftingField([finding], 0, finding, { ...finding, severity: 'none' });
+      expect(ReviewReceipt.create(baseRecord({ findings: list })).value?.getFindings()).toEqual([finding]);
+      const invalidFirst = shiftingField([finding], 0, { ...finding, severity: 'none' }, finding);
+      expect(ReviewReceipt.create(baseRecord({ findings: invalidFirst })).success).toBe(false);
+    });
+
+    it('stores the subject it validated when a field of it answers differently later', () => {
+      const record = baseRecord();
+      const subject = {
+        kind: 'attempt' as const, projectId: record.projectId, attemptId: record.attemptId, chainName: null,
+        integrationHeadSha: null, briefPackageDigest: null, baseCommit: null,
+      };
+      const shifting = new Proxy(subject, {
+        get: (target, name, receiver) => (name === 'attemptId' ? 'attempt-of-another' : Reflect.get(target, name, receiver)),
+      });
+      expect(ReviewReceipt.create(baseRecord({ subject: shifting })).value?.toRecord().subject).toEqual(subject);
+    });
+
     it('refuses an unknown field or invalid result even when a Proxy alters later reads', () => {
       const record = baseRecord({ result: 'pass' });
       let reads = 0;

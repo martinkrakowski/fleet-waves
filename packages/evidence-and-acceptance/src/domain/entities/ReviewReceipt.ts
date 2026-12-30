@@ -162,23 +162,46 @@ function isValidFinding(finding: unknown): boolean {
 }
 
 /**
- * Every slot of `findings` is a valid finding: a sparse array (a hole, an
- * inherited index) is invalid before iteration, so a hole can never read as
- * `undefined` and slip past a check.
+ * The valid findings of `findings`, each field read exactly once into a copy, or null when a slot is not
+ * a valid finding. A sparse array (a hole, an inherited index) is refused slot by slot, so a hole can
+ * never read as `undefined` and slip past a check.
  */
-function findingsAreValid(findings: unknown): boolean {
+function findingsSnapshotOf(findings: unknown): readonly ReviewFindingRecord[] | null {
   if (!Array.isArray(findings)) {
-    return false;
+    return null;
   }
-  for (let index = 0; index < findings.length; index += 1) {
+  const copies: ReviewFindingRecord[] = [];
+  const count = findings.length;
+  for (let index = 0; index < count; index += 1) {
     if (!Object.prototype.hasOwnProperty.call(findings, index)) {
-      return false;
+      return null;
     }
-    if (!isValidFinding(findings[index])) {
-      return false;
+    const finding: unknown = findings[index];
+    if (typeof finding !== 'object' || finding === null) {
+      return null;
     }
+    const copy = { ...finding };
+    if (!isValidFinding(copy)) {
+      return null;
+    }
+    copies.push(copy as ReviewFindingRecord);
   }
-  return true;
+  return copies;
+}
+
+/**
+ * A copy of the subject's own data fields, each read exactly once. An accessor is left out, so the
+ * subject reads as missing that field; a value that is no object stays as it is and is refused later.
+ */
+function subjectSnapshotOf(subject: ReceiptSubject): ReceiptSubject {
+  if (typeof subject !== 'object' || subject === null) {
+    return subject;
+  }
+  const fields = Object.keys(subject).flatMap((key) => {
+    const field = Object.getOwnPropertyDescriptor(subject, key);
+    return field !== undefined && 'value' in field ? [[key, field.value as unknown] as const] : [];
+  });
+  return Object.fromEntries(fields) as unknown as ReceiptSubject;
 }
 
 /**
@@ -290,8 +313,15 @@ export class ReviewReceipt {
       }
       // The whole of `props` is read exactly once, here: a non-throwing Proxy
       // may return a different value on every read, so validation and storage
-      // must observe the same snapshot, `rest` plus the four locals.
-      const { unknownReason, transport, fallbackFrom, fallbackCode, ...rest } = props;
+      // must observe the same snapshot, `rest` plus the four locals. The
+      // findings and the subject are copied the same way, field by field.
+      const { unknownReason, transport, fallbackFrom, fallbackCode, ...given } = props;
+      const findings = findingsSnapshotOf(given.findings);
+      const rest = {
+        ...given,
+        findings: findings ?? [],
+        ...(given.subject === undefined ? {} : { subject: subjectSnapshotOf(given.subject) }),
+      };
       if (
         !isNonEmptyTrimmedString(rest.id) ||
         !isNonEmptyTrimmedString(rest.assessmentId) ||
@@ -336,7 +366,7 @@ export class ReviewReceipt {
           ),
         };
       }
-      if (!findingsAreValid(rest.findings)) {
+      if (findings === null) {
         return {
           success: false,
           error: new Error('ReviewReceipt contains an invalid finding'),
@@ -399,7 +429,7 @@ export class ReviewReceipt {
       };
       return {
         success: true,
-        value: new ReviewReceipt({ ...storedProps, findings: [...storedProps.findings] }),
+        value: new ReviewReceipt(storedProps),
       };
     } catch {
       return {
