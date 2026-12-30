@@ -6,18 +6,27 @@
  * index, the working tree, the branch or any remote, and read back the ref's
  * tree digest beside the worktree's. An existing save ref with the same tree
  * is already saved and one with another tree is refused; an unreadable tree or
- * no recorded host is refused, never a guess. It pushes nothing and holds no
- * credential; results carry ids, codes and digests only.
+ * no recorded host is refused, never a guess. It pushes nothing to a remote and
+ * holds no credential; results carry ids, codes and digests only.
+ *
+ * With `laneRepository` the lane folder is a git repository of its own. The tree
+ * and the commit are made there, and the clone receives the commit under the save
+ * ref with the checks of every other commit of such a lane. The answer is `saved`
+ * only for a commit read back in the clone.
  */
 
 import type { AttemptRunnerRecord } from '../../../domain/execution-records.js';
+import type { LaneRepositoryTarget } from './LaneRepositoryPort.out-port.js';
 
 export type LaneEditSaveRefusalCode =
   | 'invalid-request'
   | 'no-recorded-host'
   | 'host-not-routable'
   | 'unreadable-tree'
+  /** The folder is no worktree of the clone, or not the lane repository the request names. */
   | 'worktree-not-in-clone'
+  /** The clone refused the commit of a lane repository, for example because it is too large or not on its base. */
+  | 'lane-commit-refused'
   | 'save-ref-conflict'
   | 'save-ref-invalid'
   | 'digest-mismatch';
@@ -32,6 +41,8 @@ export interface LaneEditSaveRequest {
   readonly saveRef: string;
   /** Fixed text: no path, no secret-shaped text. */
   readonly commitMessage: string;
+  /** The lane as its attempt's record names it, when that says the folder is a repository of its own. */
+  readonly laneRepository?: LaneRepositoryTarget;
 }
 
 export type LaneEditSaveResult =

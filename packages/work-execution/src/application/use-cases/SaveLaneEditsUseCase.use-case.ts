@@ -24,12 +24,15 @@ import type { CutoverJournalEntry, CutoverJournalPort } from '../ports/out/Cutov
 import type { ExecutionRunnerPort } from '../ports/out/ExecutionRunnerPort.out-port.js';
 import type { LaneDiffCheckPort } from '../ports/out/LaneDiffCheckPort.out-port.js';
 import type { LaneEditSavePort } from '../ports/out/LaneEditSavePort.out-port.js';
+import { recordedOwnLane, type RecordedOwnLane, type RecordedOwnLaneDependencies } from './recorded-own-lane.js';
 
 export interface SaveLaneEditsDependencies {
   readonly diffCheck: Pick<LaneDiffCheckPort, 'checkLaneDiff'>;
   readonly runner: Pick<ExecutionRunnerPort, 'inspectWorktreeRun'>;
   readonly laneSave: Pick<LaneEditSavePort, 'saveLaneEdits'>;
   readonly journal: Pick<CutoverJournalPort, 'append' | 'listByKeyPrefix'>;
+  /** What says whether the lane has a repository of its own. Null: every lane is taken for a worktree. */
+  readonly laneRecord: RecordedOwnLaneDependencies | null;
   /** A ULID for each journal entry. */
   readonly mintEntryId: () => string;
 }
@@ -139,6 +142,11 @@ export class SaveLaneEditsUseCase {
     const saveRef = `refs/fleet/saved/${name}`;
     const first = await this.readJournal(journalPrefix, journalKey, saveRef, planDigest, laneId);
     if (first.done) return first.result;
+    // Before anything is journalled, so that a store that cannot be read now does not decide the save for good.
+    const lane: RecordedOwnLane = this.deps.laneRecord === null
+      ? { kind: 'worktree' }
+      : await recordedOwnLane(this.deps.laneRecord, request.attemptId);
+    if (lane.kind === 'incomplete') return refused('save-refused', { reason: 'lane-record-incomplete' });
 
     // The diff check runs before the runner inspect so a secret-shaped or
     // out-of-prefix finding refuses the save without waking the runner at all.
@@ -163,7 +171,10 @@ export class SaveLaneEditsUseCase {
     try {
       const { recordedHost, clonePath, worktreePath } = request;
       const commitMessage = `fleet-v2 lane save ${planDigest.slice(0, 12)}`;
-      saved = await this.deps.laneSave.saveLaneEdits({ recordedHost, clonePath, worktreePath, saveRef, commitMessage });
+      saved = await this.deps.laneSave.saveLaneEdits({
+        recordedHost, clonePath, worktreePath, saveRef, commitMessage,
+        ...(lane.kind === 'own' ? { laneRepository: lane.target } : {}),
+      });
     } catch {
       saved = { outcome: 'unknown', reason: 'save-failed' } as const;
     }

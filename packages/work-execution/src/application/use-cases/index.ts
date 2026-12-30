@@ -110,6 +110,7 @@ export * from "./ReconcileAttemptUseCase.use-case.js";
 export * from "./ReconcileOrphanPullRequestsUseCase.use-case.js";
 export * from "./record-attempt-usage.js";
 export * from "./RecordBriefReadUseCase.use-case.js";
+export * from "./recorded-own-lane.js";
 export * from "./RecordForgeObservationUseCase.use-case.js";
 export * from "./RecordHostThrottleShadowUseCase.use-case.js";
 export * from "./RecordSeatCallUseCase.use-case.js";
