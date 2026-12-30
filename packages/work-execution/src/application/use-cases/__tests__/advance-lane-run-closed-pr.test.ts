@@ -423,15 +423,56 @@ describe('a merging run whose pull request was closed unmerged', () => {
     expect(listThrows.stats.reads).toHaveLength(1);
     expect(listThrows.stats.mergedSinceIsos).toHaveLength(1);
 
-    const candidateThrows = await makeWorld({
-      readByRef: (ref) => (ref.kind === 'branch' ? closedRead() : 'throw'),
+    for (const candidateRead of [
+      'throw' as const,
+      { outcome: 'unavailable', reason: 'unreadable-pull-request' } as const,
+    ]) {
+      const candidateUnreadable = await makeWorld({
+        readByRef: (ref) => (ref.kind === 'branch' ? closedRead() : candidateRead),
+        mergedSummaries: [mergedSummary(7, COMMIT, OLD_CLOSE)],
+      });
+      await addMergingRunWithOpenPremerge(candidateUnreadable);
+      expect(await advance(candidateUnreadable)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+      expect(candidateUnreadable.stats.refs).toEqual([
+        { kind: 'branch', branchName: 'wt-example-1' },
+        { kind: 'number', number: 7 },
+      ]);
+    }
+  });
+
+  it('re-reads the merged pull request list before stopping when an empty list was memoized', async () => {
+    const summaries: MergedPullRequestSinceSummary[] = [];
+    const world = await makeWorld({
+      readByRef: (ref) =>
+        ref.kind === 'branch'
+          ? closedRead({ closedAtIso: '2026-10-27T09:56:30.000Z' })
+          : mergedRead(7, COMMIT, OLD_CLOSE),
+      mergedSummaries: summaries,
+    });
+    await addMergingRunWithOpenPremerge(world);
+    expect(await advance(world)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+    summaries.push(mergedSummary(7, COMMIT, OLD_CLOSE));
+    expect(await advance(world, '2026-10-27T10:01:30.000Z')).toMatchObject({ outcome: 'entered', state: 'merged' });
+    expect(world.stats.stops).toEqual([]);
+    expect(world.stats.mergedSinceIsos).toEqual(['2026-10-26T10:01:00.000Z', '2026-10-26T10:01:30.000Z']);
+  });
+
+  it('still confirms a close and stops when a merged candidate read is not found', async () => {
+    const world = await makeWorld({
+      readByRef: (ref) => {
+        if (ref.kind === 'branch') {
+          return closedRead();
+        }
+        return ref.number === 7 ? { outcome: 'not-found' } : closedRead();
+      },
       mergedSummaries: [mergedSummary(7, COMMIT, OLD_CLOSE)],
     });
-    await addMergingRunWithOpenPremerge(candidateThrows);
-    expect(await advance(candidateThrows)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
-    expect(candidateThrows.stats.refs).toEqual([
+    await addMergingRunWithOpenPremerge(world);
+    expect(await advance(world)).toMatchObject({ outcome: 'entered', state: 'stopped' });
+    expect(world.stats.refs).toEqual([
       { kind: 'branch', branchName: 'wt-example-1' },
       { kind: 'number', number: 7 },
+      { kind: 'number', number: 9 },
     ]);
   });
 

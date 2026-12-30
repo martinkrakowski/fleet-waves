@@ -873,13 +873,13 @@ function closedStopIsPending(
  * One memoized list read per forge object per minute of pass time (a pass time before the memo's renews it); an
  * unavailable or throwing read is no signal, never an empty list.
  */
-function mergedListOf(forge: ForgeReadPort, nowMs: number): Promise<MergedCandidates> | null {
+function mergedListOf(forge: ForgeReadPort, nowMs: number, fresh: boolean = false): Promise<MergedCandidates> | null {
   const list = forge.listMergedPullRequestsSince;
   if (list === undefined) {
     return null;
   }
   const memo = mergedListMemo.get(forge);
-  if (memo !== undefined && nowMs >= memo.atMs && nowMs - memo.atMs < MERGED_LIST_MEMO_MS) {
+  if (!fresh && memo !== undefined && nowMs >= memo.atMs && nowMs - memo.atMs < MERGED_LIST_MEMO_MS) {
     return memo.read;
   }
   const read = Promise.resolve()
@@ -976,6 +976,7 @@ async function confirmedMergedPrReadOf(
   record: LaneRunRecord,
   latest: AttemptRecord,
   forge: ForgeReadPort,
+  freshList: boolean = false,
 ): Promise<ConfirmedMergedPrRead> {
   try {
     if (forge.listMergedPullRequestsSince === undefined) {
@@ -985,7 +986,7 @@ async function confirmedMergedPrReadOf(
     if (nowMs === null) {
       return { kind: 'unknown' };
     }
-    const pending = mergedListOf(forge, nowMs);
+    const pending = mergedListOf(forge, nowMs, freshList);
     const list = pending === null ? null : await pending;
     if (list === null) {
       return { kind: 'unwired' };
@@ -1013,8 +1014,11 @@ async function confirmedMergedPrReadOf(
       } catch {
         read = null;
       }
-      if (read === null || read.outcome !== 'found') {
+      if (read === null || read.outcome === 'unavailable') {
         sawUnknown = true;
+        continue;
+      }
+      if (read.outcome === 'not-found') {
         continue;
       }
       const pull = read.pullRequest;
@@ -1110,7 +1114,7 @@ async function branchClosedPrOf(
   prRead: PrReadResult,
   forge: ForgeReadPort,
 ): Promise<AcceptanceFacts['pr']> {
-  const mergedRead = await confirmedMergedPrReadOf(ctx, record, latest, forge);
+  const mergedRead = await confirmedMergedPrReadOf(ctx, record, latest, forge, true);
   if (mergedRead.kind === 'confirmed') {
     return mergedRead.pr;
   }
