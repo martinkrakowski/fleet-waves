@@ -4484,7 +4484,7 @@ export class WorkspaceAdapter implements WorkspacePort {
       const folder = await readLaneFolder(executor, laneRepository);
       return folder === null
         ? { outcome: 'refused', reason: 'lane-folder-missing' }
-        : await this.readRemovalFacts(executor, laneFolderEntry(folder), worktreePath, defaultRef);
+        : await this.readRemovalFacts(executor, laneFolderEntry(folder), worktreePath, defaultRef, repositoryRoot);
     } catch (error) {
       return error instanceof LaneRepositoryStop ? error.answer : { outcome: 'unknown', reason: 'worktree inspection failed' };
     }
@@ -4535,13 +4535,15 @@ export class WorkspaceAdapter implements WorkspacePort {
     entry: ListedWorktreeEntry,
     worktreePath: string,
     defaultRef: string,
+    /** Where the default branch is up to date: a lane repository has only the one it was made with. */
+    history = worktreePath,
   ): Promise<InspectWorktreeForRemovalResult> {
     // 6. Facts from the entry.
     const { head, branch, locked } = entry;
     const detached = branch === null;
 
     // 7. Ancestor answer against the default branch.
-    const headOnDefault = await this.readHeadOnDefault(executor, worktreePath, head, defaultRef);
+    const headOnDefault = await this.readHeadOnDefault(executor, history, head, defaultRef);
 
     // 8. Status counts.
     const statusResult = await this.readWorktreeStatus(executor, worktreePath, true);
