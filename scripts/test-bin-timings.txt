@@ -25,7 +25,9 @@ tests/kill-worktree-tree.test.sh 13 13
 tests/lane-diff-check-owned-paths.test.sh 4 4
 tests/lane-diff-check-lint-suppression.test.sh 2 2
 tests/lane-diff-check.test.sh 43 43
-tests/ocm-run.test.sh 187 187
+tests/ocm-run-no-route.test.sh 132 132
+tests/ocm-run-refusals.test.sh 87 87
+tests/ocm-run.test.sh 55 55
 tests/s1-replay.test.sh 1 1
 tests/seams.test.sh 1 1
 tests/shell-interpreter.test.sh 2 2

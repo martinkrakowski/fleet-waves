@@ -230,27 +230,37 @@ const GIT_TIMEOUT_MS = 60 * 1000;
 const E2E_JOB_BUDGET_MS = 15 * 60 * 1000;
 /** Vitest workers a conducted gate's test command may start; intentionally lowered to 3 to avoid worker oversubscription on the runner host. */
 const GATE_TEST_WORKERS = 3;
+/**
+ * Vitest workers per turbo task on a large host. With two tasks at once that is twelve workers for one
+ * command, which stays inside the memory one gate slot allows; three tasks at once did not.
+ */
+const LARGE_HOST_GATE_TEST_WORKERS = 6;
+/** A host that declares at least this many gate slots is large; a smaller or undeclared one keeps the low cap. */
+const LARGE_HOST_MIN_GATE_SLOTS = 4;
 /** Vitest test and hook timeout of a conducted gate's test command; concurrent gates make real-git and subprocess tests slow past the 5000 ms default. */
 const GATE_TEST_TIMEOUT_MS = 30_000;
 /** Concurrent turbo tasks of a conducted gate's test command (turbo's default is 10). */
 const GATE_TURBO_CONCURRENCY = 2;
 /** The environment CI declares for `turbo test` (gate.yml `OCM_IT_REQUIRE`). */
-const CI_TEST_ENV_PREFIX: readonly string[] = [
-  '/usr/bin/env',
-  'OCM_IT_REQUIRE=1',
-  // Bound the test fan-out of a conducted gate: vitest workers per run
-  // (read by the root vitest config) and turbo's concurrent tasks.
-  'FLEET_V2_TEST_WORKERS=' + String(GATE_TEST_WORKERS),
-  'FLEET_V2_TEST_TIMEOUT_MS=' + String(GATE_TEST_TIMEOUT_MS),
-  'TURBO_CONCURRENCY=' + String(GATE_TURBO_CONCURRENCY),
-];
+function ciTestEnvPrefix(gateSlot: GateSlotConfiguration | undefined): readonly string[] {
+  const isLargeHost = gateSlot !== undefined && readGateSlotCapacity(gateSlot.slots) >= LARGE_HOST_MIN_GATE_SLOTS;
+  return [
+    '/usr/bin/env',
+    'OCM_IT_REQUIRE=1',
+    // Bound the test fan-out of a conducted gate: vitest workers per run
+    // (read by the root vitest config) and turbo's concurrent tasks.
+    'FLEET_V2_TEST_WORKERS=' + String(isLargeHost ? LARGE_HOST_GATE_TEST_WORKERS : GATE_TEST_WORKERS),
+    'FLEET_V2_TEST_TIMEOUT_MS=' + String(GATE_TEST_TIMEOUT_MS),
+    'TURBO_CONCURRENCY=' + String(GATE_TURBO_CONCURRENCY),
+  ];
+}
 /** The environment CI declares for the e2e conductor scenarios (`CI`, `FLEET_E2E_SSH`). */
 const CI_E2E_ENV_PREFIX: readonly string[] = [
   '/usr/bin/env',
   'CI=true',
   'FLEET_E2E_SSH=1',
-  // As CI's e2e job: the scenarios mostly wait, so one worker for each of the eight long files.
-  'FLEET_V2_TEST_WORKERS=8',
+  // The scenarios mostly wait, so one worker for each of the ten long files.
+  'FLEET_V2_TEST_WORKERS=10',
 ];
 /**
  * How many shell test files run at once (read by `scripts/test-bin.sh`; CI spreads the files over four
@@ -279,12 +289,12 @@ const E2E_BUDGET_CONSUMED_DETAIL =
  * so both the local and the ssh transport carry it without widening either
  * executor's environment allow-list and without leaking any credential.
  */
-function ciEnvPrefix(command: GateCommand): readonly string[] {
+function ciEnvPrefix(command: GateCommand, gateSlot: GateSlotConfiguration | undefined): readonly string[] {
   if (invokesPackageScript(command.argv, 'test:e2e')) {
     return CI_E2E_ENV_PREFIX;
   }
   if (invokesPackageScript(command.argv, 'test')) {
-    return CI_TEST_ENV_PREFIX;
+    return ciTestEnvPrefix(gateSlot);
   }
   return [];
 }
@@ -3039,7 +3049,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // Unit GATE1: a command with CI-declared environment or the e2e
     // prerequisite and budget checks always runs; a reused receipt would
     // return before `runCommand` applies them.
-    const mustRun = ciEnvPrefix(command).length > 0 || isBaseScopedGateCommand(command.argv);
+    const mustRun = ciEnvPrefix(command, undefined).length > 0 || isBaseScopedGateCommand(command.argv);
     return this.receiptReuse === undefined || mustRun ? null : this.receiptKeyFor(command, name, contextOnce);
   }
 
@@ -3498,7 +3508,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       worktreePath,
       gateSlot,
       [
-        ...(invokesPackageScript(command.argv, 'test:bin') ? GATE_SHELL_TEST_ENV_PREFIX : ciEnvPrefix(command)),
+        ...(invokesPackageScript(command.argv, 'test:bin') ? GATE_SHELL_TEST_ENV_PREFIX : ciEnvPrefix(command, gateSlot)),
         ...command.argv,
         ...baseScopedArgs(command, baseCommit),
       ],

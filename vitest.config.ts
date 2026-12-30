@@ -19,11 +19,14 @@ import { resolve } from 'node:path';
 import { defineConfig } from 'vitest/config';
 
 import { watchesE2eScenarios } from './vitest.config.e2e-watch.ts';
+import { nativePackageProjects } from './vitest.config.native-packages.ts';
 import { resolveTestTimeoutMs } from './vitest.timeout.ts';
 import { resolveTestWorkers } from './vitest.workers.ts';
 
 const runsFromRepositoryRoot = () =>
   realpathSync(process.cwd()) === realpathSync(import.meta.dirname);
+
+const runsFromCli = () => realpathSync(process.cwd()) === realpathSync(resolve(import.meta.dirname, 'apps/cli'));
 
 const maxWorkers = resolveTestWorkers(process.env);
 
@@ -45,6 +48,13 @@ const e2eWatch = watchesE2eScenarios(process.env, process.argv)
       setupFiles: [resolve(import.meta.dirname, 'vitest.config.e2e-record.ts')],
     }
   : {};
+
+// Vitest 4's default exclude no longer lists dist, so a bare `vitest run` in a
+// workspace would also run the compiled `dist/**/*.test.js` copies.
+const workspaceExclude = ['**/node_modules/**', '**/dist/**', '**/.git/**'];
+
+// The global setups run once, for the whole run; each project gets the rest.
+const { globalSetup: e2eGlobalSetup, ...e2eProjectConfig } = { globalSetup: [globalTmpSetup], ...e2eWatch };
 
 export default defineConfig(
   runsFromRepositoryRoot()
@@ -82,10 +92,16 @@ export default defineConfig(
           },
         },
       }
-    : {
-        ...compiledJsx,
-        // Vitest 4's default exclude no longer lists dist, so a bare `vitest run` in a
-        // workspace would also run the compiled `dist/**/*.test.js` copies.
-        test: { globalSetup: [globalTmpSetup], maxWorkers, exclude: ['**/node_modules/**', '**/dist/**', '**/.git/**'], ...timeoutConfig, ...e2eWatch },
-      },
+    : runsFromCli()
+      ? {
+          test: {
+            globalSetup: e2eGlobalSetup,
+            maxWorkers,
+            projects: nativePackageProjects(process.cwd(), workspaceExclude, { ...timeoutConfig, ...e2eProjectConfig }),
+          },
+        }
+      : {
+          ...compiledJsx,
+          test: { globalSetup: [globalTmpSetup], maxWorkers, exclude: workspaceExclude, ...timeoutConfig, ...e2eWatch },
+        },
 );

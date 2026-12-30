@@ -174,10 +174,10 @@ describe('GatePredicateAdapter CI parity (GATE1)', () => {
     const withPrefix = (argv: readonly string[]): string => {
       const joined = argv.join(' ');
       if (joined === 'yarn test') {
-        return '/usr/bin/env OCM_IT_REQUIRE=1 FLEET_V2_TEST_WORKERS=3 FLEET_V2_TEST_TIMEOUT_MS=30000 TURBO_CONCURRENCY=2 yarn test';
+        return '/usr/bin/env OCM_IT_REQUIRE=1 FLEET_V2_TEST_WORKERS=6 FLEET_V2_TEST_TIMEOUT_MS=30000 TURBO_CONCURRENCY=2 yarn test';
       }
       if (joined === 'yarn test:e2e') {
-        return '/usr/bin/env CI=true FLEET_E2E_SSH=1 FLEET_V2_TEST_WORKERS=8 yarn test:e2e';
+        return '/usr/bin/env CI=true FLEET_E2E_SSH=1 FLEET_V2_TEST_WORKERS=10 yarn test:e2e';
       }
       if (joined === 'yarn test:bin') {
         return '/usr/bin/env FLEET_TEST_BIN_JOBS=6 yarn test:bin';
@@ -264,12 +264,27 @@ describe('GatePredicateAdapter CI parity (GATE1)', () => {
     expect(testLine).toBe('/usr/bin/env OCM_IT_REQUIRE=1 FLEET_V2_TEST_WORKERS=3 FLEET_V2_TEST_TIMEOUT_MS=30000 TURBO_CONCURRENCY=2 yarn test');
   });
 
+  it.each([
+    [undefined, 3],
+    [1, 3],
+    [2, 3],
+    [3, 3],
+    [4, 6],
+    [7, 6],
+  ])('gives the full test command its worker cap by the gate slots the host declares: %s slots, %s workers', async (slots, workers) => {
+    const executor = new RecordingExecutor();
+    commandResultsOf(await makeAdapter(executor, slots).evaluateGatePredicates(parityRequest()));
+    expect(executor.started.filter((line) => line.endsWith('yarn test'))).toEqual([
+      `/usr/bin/env OCM_IT_REQUIRE=1 FLEET_V2_TEST_WORKERS=${workers} FLEET_V2_TEST_TIMEOUT_MS=30000 TURBO_CONCURRENCY=2 yarn test`,
+    ]);
+  });
+
   it('carries CI=true and FLEET_E2E_SSH=1 for the test:e2e command in the argv', async () => {
     const executor = new RecordingExecutor();
     const adapter = makeAdapter(executor, 1);
     commandResultsOf(await adapter.evaluateGatePredicates(parityRequest()));
     const e2eLine = executor.started.find((line) => line.endsWith('yarn test:e2e'));
-    expect(e2eLine).toBe('/usr/bin/env CI=true FLEET_E2E_SSH=1 FLEET_V2_TEST_WORKERS=8 yarn test:e2e');
+    expect(e2eLine).toBe('/usr/bin/env CI=true FLEET_E2E_SSH=1 FLEET_V2_TEST_WORKERS=10 yarn test:e2e');
   });
 
   it('leaves the other parity commands without a CI env prefix', async () => {
