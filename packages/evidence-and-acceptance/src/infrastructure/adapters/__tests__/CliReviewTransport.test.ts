@@ -4,7 +4,10 @@ import { access, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import type { RunIndependentReviewRequest } from '../../../application/ports/out/IndependentReviewPort.out-port.js';
+import type {
+  ReviewTransportDiagnostic,
+  RunIndependentReviewRequest,
+} from '../../../application/ports/out/IndependentReviewPort.out-port.js';
 import { BRIEF_INPUT_RULE, UNTRUSTED_INPUT_RULE } from '../../../domain/untrusted-input.js';
 import type { IndependentReviewTransportResult } from '../IndependentReviewAdapter.adapter.js';
 import { IndependentReviewAdapter } from '../IndependentReviewAdapter.adapter.js';
@@ -1224,6 +1227,353 @@ describe('CliReviewTransport', () => {
       const result = await transport({ ...AGY_REQUEST, kind: 'code-review' });
 
       expect(result.result).toBe('fail');
+    });
+
+    const captureAgyReviewTransportError = async (
+      transport: Harness['transport'],
+    ): Promise<ReviewTransportError> => {
+      let failure: unknown;
+      try {
+        await transport(AGY_REQUEST);
+      } catch (error) {
+        failure = error;
+      }
+      expect(failure).toBeInstanceOf(ReviewTransportError);
+      return failure as ReviewTransportError;
+    };
+
+    const cappedStderr = (stderr: string): string =>
+      Buffer.from(stderr, 'utf8').subarray(0, MAX_TRANSPORT_STDERR_BYTES).toString('utf8');
+
+    const quotaTransportDiagnostic = (
+      stderr: string | null,
+      stdoutEmpty = true,
+      exitCode: number | null = 1,
+    ): ReviewTransportDiagnostic => ({
+      exitCode,
+      timedOut: false,
+      stderr: stderr === null ? null : cappedStderr(stderr),
+      stdoutEmpty,
+    });
+
+    it('classifies an agy review 429 or resource-exhausted stderr as quota-exhausted and removes the scratch dir', async () => {
+      const quotaStderrs = [
+        'HTTP 429 Too Many Requests',
+        'http/1.1 429',
+        'status_code: 429',
+        'error=429 for model',
+        '{"error":{"code":429,"message":"rate limit"}}',
+        'RESOURCE_EXHAUSTED: provider quota reached',
+        'insufficient_quota',
+        'quota exceeded for the seat',
+        'out of quota',
+        'rate-limited: slow down',
+        'too many requests',
+        'usage exceeded',
+      ];
+      for (const stderr of quotaStderrs) {
+        let spawnedFile = '';
+        const spawn: CliReviewSpawn = async (file) => {
+          spawnedFile = file;
+          return { exitCode: 1, signal: null, stdout: '', stderr };
+        };
+        const { transport, scratchDirs } = buildAgyHarness({ spawn });
+
+        const failure = await captureAgyReviewTransportError(transport);
+
+        expect(spawnedFile).toBe('agy');
+        expect(failure.code).toBe('quota-exhausted');
+        expect(failure.message).toBe('reviewer CLI failed with exit code 1: quota exhausted');
+        expect(failure.diagnostic).toEqual(quotaTransportDiagnostic(stderr));
+        expect(scratchDirs).toHaveLength(1);
+        for (const dir of scratchDirs) {
+          await expect(access(dir)).rejects.toThrow();
+        }
+      }
+    });
+
+    it('surfaces quota-exhausted through IndependentReviewAdapter for an agy review without leaking stderr or paths', async () => {
+      const secret = ['sk-', 'ex', 'ample', '0123456789abcdef'].join('');
+      const secretPath = '/private/client/secret.txt';
+      const stderr = `HTTP 429 RESOURCE_EXHAUSTED for ${secret} at ${secretPath}`;
+      const spawn: CliReviewSpawn = async () => ({ exitCode: 1, signal: null, stdout: '', stderr });
+      const { transport, scratchDirs } = buildAgyHarness({ spawn });
+      const adapter = new IndependentReviewAdapter({ runReview: transport });
+
+      const result = await adapter.runIndependentReview(AGY_REQUEST);
+
+      expect(result.outcome).toBe('unavailable');
+      if (result.outcome === 'unavailable') {
+        expect(result.code).toBe('quota-exhausted');
+        expect(result.reason).toBe('reviewer CLI failed with exit code 1: quota exhausted');
+        expect(result.reason).not.toContain(secret);
+        expect(result.reason).not.toContain(secretPath);
+        expect(result.diagnostic).toEqual(quotaTransportDiagnostic(stderr));
+      }
+      expect(scratchDirs).toHaveLength(1);
+      for (const dir of scratchDirs) {
+        await expect(access(dir)).rejects.toThrow();
+      }
+    });
+
+    it('keeps timeout precedence over quota-exhausted when a timed-out agy review also prints 429 on stderr', async () => {
+      const stderr = 'HTTP 429 RESOURCE_EXHAUSTED while waiting for the model';
+      const spawn: CliReviewSpawn = async () => ({
+        exitCode: 1,
+        signal: 'SIGTERM',
+        stdout: '',
+        stderr,
+        error: 'command exceeded its 1ms timeout and its process tree was killed',
+      });
+      const { transport } = buildAgyHarness({ spawn });
+
+      const failure = await captureAgyReviewTransportError(transport);
+
+      expect(failure.code).toBe('timeout');
+      expect(failure.message).toBe('reviewer CLI failed with exit code 1 after a timeout');
+      expect(failure.diagnostic).toEqual({
+        exitCode: 1,
+        timedOut: true,
+        stderr,
+        stdoutEmpty: true,
+      });
+
+      const adapter = new IndependentReviewAdapter({
+        runReview: buildAgyHarness({ spawn }).transport,
+      });
+      const result = await adapter.runIndependentReview(AGY_REQUEST);
+
+      expect(result).toEqual({
+        outcome: 'unavailable',
+        code: 'timeout',
+        reason: 'reviewer CLI failed with exit code 1 after a timeout',
+        diagnostic: { exitCode: 1, timedOut: true, stderr, stdoutEmpty: true },
+      });
+    });
+
+    it('ignores quota text on stdout and bare 429 numbers on stderr, keeping code transport', async () => {
+      const cases: ReadonlyArray<{ readonly stdout: string; readonly stderr: string }> = [
+        {
+          stdout: 'HTTP 429 RESOURCE_EXHAUSTED\nquota exceeded\n',
+          stderr: '',
+        },
+        {
+          stdout: agyStdout('HTTP 429 RESOURCE_EXHAUSTED\nquota exceeded\n'),
+          stderr: 'line 429 of a.txt failed',
+        },
+        { stdout: '', stderr: 'src/a.ts:429' },
+        { stdout: '', stderr: 'pid 429 killed' },
+        { stdout: '', stderr: '429 bytes' },
+      ];
+      for (const { stdout, stderr } of cases) {
+        const spawn: CliReviewSpawn = async () => ({ exitCode: 1, signal: null, stdout, stderr });
+        const { transport, scratchDirs } = buildAgyHarness({ spawn });
+
+        const failure = await captureAgyReviewTransportError(transport);
+
+        expect(failure.code).toBe('transport');
+        expect(failure.message).toBe('reviewer CLI failed with exit code 1');
+        expect(failure.diagnostic).toEqual(
+          quotaTransportDiagnostic(stderr === '' ? null : stderr, stdout === ''),
+        );
+        expect(scratchDirs).toHaveLength(1);
+        for (const dir of scratchDirs) {
+          await expect(access(dir)).rejects.toThrow();
+        }
+      }
+    });
+
+    it('bounds quota stderr scanning to the head and tail windows on oversized stderr', async () => {
+      const filler = 'x'.repeat(20_000);
+      const head = 'HTTP 429 Too Many Requests\n';
+      const tail = 'RESOURCE_EXHAUSTED\n';
+      const cases: ReadonlyArray<{
+        readonly stderr: string;
+        readonly code: 'quota-exhausted' | 'transport';
+      }> = [
+        { stderr: head + filler + '\n' + tail, code: 'quota-exhausted' },
+        { stderr: filler + '\n' + tail, code: 'quota-exhausted' },
+        {
+          stderr: 'a'.repeat(MAX_TRANSPORT_STDERR_BYTES) + 'HTTP 429 RESOURCE_EXHAUSTED' + 'b'.repeat(20_000),
+          code: 'transport',
+        },
+        {
+          stderr: 'a'.repeat(1000) + 'HTTP 429 RESOURCE_EXHAUSTED' + 'b'.repeat(1000),
+          code: 'quota-exhausted',
+        },
+      ];
+      for (const { stderr, code } of cases) {
+        const spawn: CliReviewSpawn = async () => ({ exitCode: 1, signal: null, stdout: '', stderr });
+        const { transport } = buildAgyHarness({ spawn });
+
+        const failure = await captureAgyReviewTransportError(transport);
+
+        expect(failure.code).toBe(code);
+        expect(failure.message).toBe(
+          code === 'quota-exhausted'
+            ? 'reviewer CLI failed with exit code 1: quota exhausted'
+            : 'reviewer CLI failed with exit code 1',
+        );
+        expect(failure.diagnostic).toEqual(quotaTransportDiagnostic(stderr));
+        expect(Buffer.byteLength(failure.diagnostic?.stderr ?? '', 'utf8')).toBeLessThanOrEqual(
+          MAX_TRANSPORT_STDERR_BYTES,
+        );
+      }
+    });
+
+    it('still passes an exit-0 agy review even when stderr mentions a transient 429', async () => {
+      const spawn: CliReviewSpawn = async () => ({
+        exitCode: 0,
+        signal: null,
+        stdout: agyStdout(AGY_PASS),
+        stderr: 'HTTP 429 RESOURCE_EXHAUSTED transient warning',
+      });
+      const { transport } = buildAgyHarness({ spawn });
+
+      const result = await transport(AGY_REQUEST);
+
+      expect(result.result).toBe('pass');
+      expect(result.findings).toHaveLength(1);
+    });
+
+    it('returns typed unavailable results through IndependentReviewAdapter for hostile stderr and outcome shapes', async () => {
+      const stderrCases: ReadonlyArray<{
+        readonly label: string;
+        readonly stderr: string;
+        readonly code: 'quota-exhausted' | 'transport';
+      }> = [
+        { label: 'truncated JSON without a marker', stderr: '{"error":', code: 'transport' },
+        { label: 'truncated JSON with a marker', stderr: '{"error":{"code":429,', code: 'quota-exhausted' },
+        { label: 'JSON missing the code field', stderr: '{"error":{}}', code: 'transport' },
+        { label: 'literal null', stderr: 'null', code: 'transport' },
+        { label: 'null code', stderr: '{"error":{"code":null}}', code: 'transport' },
+        { label: 'wrong-type code', stderr: '{"error":{"code":"not-a-number"}}', code: 'transport' },
+        { label: 'boolean code', stderr: '{"code":false}', code: 'transport' },
+        {
+          label: 'extra keys without a marker',
+          stderr: '{"error":{"message":"failed"},"extra":"value"}',
+          code: 'transport',
+        },
+        { label: 'extra keys with a marker', stderr: '{"error":{"code":429},"extra":"x"}', code: 'quota-exhausted' },
+        {
+          label: 'reserved keys',
+          stderr: '{"__proto__":{"polluted":true},"constructor":"x","prototype":"y"}',
+          code: 'transport',
+        },
+        { label: 'array-like JSON', stderr: '{"0":"failed","length":1}', code: 'transport' },
+      ];
+      for (const { label, stderr, code } of stderrCases) {
+        const spawn: CliReviewSpawn = async () => ({ exitCode: 1, signal: null, stdout: '', stderr });
+        const result = await new IndependentReviewAdapter({
+          runReview: buildAgyHarness({ spawn }).transport,
+        }).runIndependentReview(AGY_REQUEST);
+
+        expect(result.outcome, label).toBe('unavailable');
+        if (result.outcome === 'unavailable') {
+          expect(result.code, label).toBe(code);
+          expect(result.reason, label).toBe(
+            code === 'quota-exhausted'
+              ? 'reviewer CLI failed with exit code 1: quota exhausted'
+              : 'reviewer CLI failed with exit code 1',
+          );
+          expect(result.diagnostic, label).toEqual(quotaTransportDiagnostic(stderr));
+        }
+      }
+      expect((Object.prototype as Record<string, unknown>).polluted).toBeUndefined();
+
+      const nullStderrDiagnostic: ReviewTransportDiagnostic = {
+        exitCode: 1,
+        timedOut: false,
+        stderr: null,
+        stdoutEmpty: true,
+      };
+      const outcomeCases: ReadonlyArray<{
+        readonly label: string;
+        readonly outcome: SpawnRunOutcome;
+        readonly reason: string;
+        readonly diagnostic: ReviewTransportDiagnostic;
+      }> = [
+        {
+          label: 'stderr omitted',
+          outcome: { exitCode: 1, signal: null, stdout: '' } as unknown as SpawnRunOutcome,
+          reason: 'reviewer CLI failed with exit code 1',
+          diagnostic: nullStderrDiagnostic,
+        },
+        {
+          label: 'stderr null',
+          outcome: { exitCode: 1, signal: null, stdout: '', stderr: null } as unknown as SpawnRunOutcome,
+          reason: 'reviewer CLI failed with exit code 1',
+          diagnostic: nullStderrDiagnostic,
+        },
+        {
+          label: 'stderr number',
+          outcome: { exitCode: 1, signal: null, stdout: '', stderr: 429 } as unknown as SpawnRunOutcome,
+          reason: 'reviewer CLI failed with exit code 1',
+          diagnostic: nullStderrDiagnostic,
+        },
+        {
+          label: 'stderr object',
+          outcome: { exitCode: 1, signal: null, stdout: '', stderr: { text: 'HTTP 429' } } as unknown as SpawnRunOutcome,
+          reason: 'reviewer CLI failed with exit code 1',
+          diagnostic: nullStderrDiagnostic,
+        },
+        {
+          label: 'throwing stderr getter',
+          outcome: {
+            exitCode: 1,
+            signal: null,
+            stdout: '',
+            get stderr(): string {
+              throw new Error('stderr getter failed');
+            },
+          } as unknown as SpawnRunOutcome,
+          reason: 'reviewer CLI failed with exit code 1',
+          diagnostic: nullStderrDiagnostic,
+        },
+        {
+          label: 'extra outcome keys',
+          outcome: {
+            exitCode: 1,
+            signal: null,
+            stdout: '',
+            stderr: '',
+            quotaExhausted: true,
+            code: 'quota-exhausted',
+          } as unknown as SpawnRunOutcome,
+          reason: 'reviewer CLI failed with exit code 1',
+          diagnostic: nullStderrDiagnostic,
+        },
+        {
+          label: 'array-like stderr',
+          outcome: {
+            exitCode: 1,
+            signal: null,
+            stdout: '',
+            stderr: { 0: 'HTTP 429 RESOURCE_EXHAUSTED', length: 1 },
+          } as unknown as SpawnRunOutcome,
+          reason: 'reviewer CLI failed with exit code 1',
+          diagnostic: nullStderrDiagnostic,
+        },
+        {
+          label: 'array-like outcome',
+          outcome: { 0: 'HTTP 429', length: 1 } as unknown as SpawnRunOutcome,
+          reason: 'reviewer CLI failed with exit code null',
+          diagnostic: { exitCode: null, timedOut: false, stderr: null, stdoutEmpty: null },
+        },
+      ];
+      for (const { label, outcome, reason, diagnostic } of outcomeCases) {
+        const spawn: CliReviewSpawn = async () => outcome;
+        const result = await new IndependentReviewAdapter({
+          runReview: buildAgyHarness({ spawn }).transport,
+        }).runIndependentReview(AGY_REQUEST);
+
+        expect(result.outcome, label).toBe('unavailable');
+        if (result.outcome === 'unavailable') {
+          expect(result.code, label).toBe('transport');
+          expect(result.reason, label).toBe(reason);
+          expect(result.diagnostic, label).toEqual(diagnostic);
+        }
+      }
     });
 
     it('the env allow-list is unchanged for agy', async () => {

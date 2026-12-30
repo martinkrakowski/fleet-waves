@@ -583,6 +583,43 @@ function cliTransportDiagnostic(snapshot: CliSpawnOutcomeSnapshot): ReviewTransp
   };
 }
 
+/** The bound on the tail window of a quota stderr scan, in characters. */
+const MAX_QUOTA_STDERR_SCAN_CHARS = 16_384;
+/**
+ * A bounded linear-time scan of stderr for an exhausted reviewer quota or a
+ * prefixed HTTP 429 status. Bare numbers are never matched: line numbers, pids
+ * and byte counts are not quota failures.
+ */
+const QUOTA_EXHAUSTED_STDERR_PATTERN =
+  /(?:http(?:\/\d(?:\.\d)?)?|status(?:[ _-]?code)?|code|error)"?[=: ]+429\b|\bresource[_ -]exhausted\b|\b(?:insufficient[_ -]?quota|quota[_ -]?(?:exceeded|exhausted|limit)|out of quota)\b|\brate[_ -]?limit(?:ed)?\b|\btoo many requests\b|\busage exceeded\b/i;
+
+/** Match quota text only in the head and tail windows of a bounded stderr. */
+function isQuotaExhaustedStderr(stderr: string | null): boolean {
+  if (stderr === null || stderr === '') {
+    return false;
+  }
+  if (stderr.length <= MAX_QUOTA_STDERR_SCAN_CHARS) {
+    return QUOTA_EXHAUSTED_STDERR_PATTERN.test(stderr);
+  }
+  return (
+    QUOTA_EXHAUSTED_STDERR_PATTERN.test(stderr.slice(0, MAX_TRANSPORT_STDERR_BYTES)) ||
+    QUOTA_EXHAUSTED_STDERR_PATTERN.test(stderr.slice(-MAX_QUOTA_STDERR_SCAN_CHARS))
+  );
+}
+
+/** A timeout always wins over an exhausted quota; stdout is never inspected. */
+function classifyCliFailureCode(
+  snapshot: CliSpawnOutcomeSnapshot,
+): 'timeout' | 'quota-exhausted' | 'transport' {
+  if (snapshot.timedOut === true) {
+    return 'timeout';
+  }
+  if (isQuotaExhaustedStderr(snapshot.stderr)) {
+    return 'quota-exhausted';
+  }
+  return 'transport';
+}
+
 /**
  * The failure message of a failed CLI review: metadata only. The stderr and
  * the spawn error text never travel here — a failed CLI may put a path or a
@@ -590,10 +627,16 @@ function cliTransportDiagnostic(snapshot: CliSpawnOutcomeSnapshot): ReviewTransp
  * review (RV4). The bounded diagnostic carries the stderr instead, and the
  * downstream screen scrubs it before it is archived.
  */
-function cliFailureMessage(snapshot: CliSpawnOutcomeSnapshot): string {
+function cliFailureMessage(
+  snapshot: CliSpawnOutcomeSnapshot,
+  failureCode: 'timeout' | 'quota-exhausted' | 'transport',
+): string {
   const code = String(snapshot.exitCode);
-  if (snapshot.timedOut) {
+  if (failureCode === 'timeout') {
     return `reviewer CLI failed with exit code ${code} after a timeout`;
+  }
+  if (failureCode === 'quota-exhausted') {
+    return `reviewer CLI failed with exit code ${code}: quota exhausted`;
   }
   return `reviewer CLI failed with exit code ${code}`;
 }
@@ -606,12 +649,13 @@ function parseAndValidateOutcomeText(
   kind: RunIndependentReviewRequest['kind'],
 ): string {
   const snapshot = snapshotSpawnOutcome(outcome);
-  // A non-zero exit is a failed review; a timeout-shaped failure is a
-  // `timeout`, anything else a `transport` failure.
+  // A non-zero exit is a failed review; a timeout wins, then an exhausted
+  // quota on stderr, and anything else is a `transport` failure.
   if (snapshot.exitCode !== 0) {
+    const failureCode = classifyCliFailureCode(snapshot);
     throw new ReviewTransportError(
-      cliFailureMessage(snapshot),
-      snapshot.timedOut ? 'timeout' : 'transport',
+      cliFailureMessage(snapshot, failureCode),
+      failureCode,
       cliTransportDiagnostic(snapshot),
     );
   }
