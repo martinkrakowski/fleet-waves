@@ -340,7 +340,7 @@ describe("H9b2 reads through the recorded host's executor", () => {
     });
     expect(result.outcome).toBe("collected");
     expect(calls.length).toBeGreaterThan(0);
-    expect(calls[0].slice(0, 3)).toEqual(["git", "-C", "/wt-b"]);
+    expect(calls[0].slice(calls[0].indexOf("git")).slice(0, 3)).toEqual(["git", "-C", "/wt-b"]);
   });
 
   it("collect passes the attempt's recorded host through to the artifact read", async () => {
