@@ -15,6 +15,7 @@ import type { BriefDependsCheckAnswer } from '../../domain/brief-depends-check.j
 import { compareBriefIntent } from '../../domain/brief-intent.js';
 import {
   changedModulesOf,
+  namesRealCommandRun,
   realCommandWarnings,
   requiredTestTitlesOf,
   unlistedTestWarnings,
@@ -309,7 +310,7 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
       const owned = briefOwnedPaths(dispatch, notes);
       const titles = requiredTestTitlesOf(dispatch);
       const reference = seen.commitUnreadable ? [] : await this.referenceWarnings(request, owned);
-      if (titles === null || titles.length === 0) {
+      if (titles === null || titles.length === 0 || titles.some(namesRealCommandRun)) {
         return reference;
       }
       const entries = await this.commandEntries(request, owned, seen);
