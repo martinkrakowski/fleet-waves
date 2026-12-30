@@ -74,13 +74,13 @@ const isUrlRead = (argv: readonly string[]): boolean => argv.join('\0') === URL_
 const REFUSED = { outcome: 'refused', reason: 'clone-config-untrusted', keys: ['remote.origin.url'] };
 
 /** An adapter whose executor answers the URL read through `urlAnswer`, and the address in use through `inUse` or the same. */
-function harness(urlAnswer: () => CommandRunResult, inUse?: () => CommandRunResult) {
+function harness(urlAnswer: () => CommandRunResult, inUse?: (push: boolean) => CommandRunResult | undefined) {
   const calls: { argv: string[]; options: CommandRunOptions | undefined }[] = [];
   const executor: CommandExecutorPort = {
     async run(argv, options) {
       calls.push({ argv: [...argv], options });
       if (isUrlRead(argv)) return urlAnswer();
-      if (argv.includes('--get-url')) return inUse?.() ?? ok(urlAnswer().stdout.replace(/\0$/, '\n'));
+      if (argv.includes('get-url')) return inUse?.(argv.includes('--push')) ?? ok(urlAnswer().stdout.replace(/\0$/, '\n'));
       if (argv.includes('ls-remote')) return ok(`${TIP}\trefs/heads/main\n`);
       if (argv[0] === 'test' || argv.includes('rev-parse')) return failed(1);
       return ok();
@@ -188,17 +188,29 @@ describe('start path origin URL check', () => {
     expect(calls).toHaveLength(6);
   });
 
+  it('stops when only the push address is another repository', async () => {
+    const { adapter } = harness(
+      () => urls('https://forge.example/atlas/repo.git'),
+      (push) => (push ? ok('https://other.example/atlas/repo.git\n') : undefined),
+    );
+    expect(await adapter.prepareLaneWorktree!(request)).toEqual(REFUSED);
+    expect(await adapter.resolveBaseTip!(tipRequest)).toEqual(REFUSED);
+  });
+
   it.each([
-    ['another repository', 'https://other.example/', REFUSED],
-    ['the ssh form of the same repository', 'git@forge.example:', { outcome: 'trusted' }],
-  ])('judges a rewrite in the user configuration to %s with real git', async (_, target, expected) => {
+    ['a rewrite to another repository', 'url.https://other.example/.insteadOf', 'https://forge.example/', REFUSED],
+    ['a rewrite of pushes to another repository', 'url.https://other.example/.pushInsteadOf', 'https://forge.example/', REFUSED],
+    ['a push address of another repository', 'remote.origin.pushurl', 'https://other.example/atlas/repo.git', REFUSED],
+    ['a second address', 'remote.origin.url', 'https://other.example/atlas/repo.git', REFUSED],
+    ['a rewrite to the ssh form of the same repository', 'url.git@forge.example:.insteadOf', 'https://forge.example/', { outcome: 'trusted' }],
+  ])('judges %s in the user configuration with real git', async (_, key, value, expected) => {
     const root = mkdtempSync(path.join(tmpdir(), 'origin-in-use-'));
     try {
       const env = { PATH: process.env['PATH'], GIT_CONFIG_GLOBAL: path.join(root, 'user'), GIT_CONFIG_NOSYSTEM: '1' };
       const git = (...args: string[]): string => execFileSync('git', args, { env, encoding: 'utf8' });
       git('init', '-q', root);
       git('-C', root, 'remote', 'add', 'origin', 'https://forge.example/atlas/repo.git');
-      git('config', '--global', `url.${target}.insteadOf`, 'https://forge.example/');
+      git('config', '--global', key, value);
       const executor: CommandExecutorPort = {
         run: async (argv) => ok(execFileSync(argv[0]!, argv.slice(1), { env, encoding: 'utf8' })),
       };

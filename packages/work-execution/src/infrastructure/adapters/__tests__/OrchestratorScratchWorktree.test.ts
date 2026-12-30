@@ -80,7 +80,7 @@ function rootScript(): ScriptedResult[] {
 }
 
 function trustedCloneScript(): ScriptedResult[] {
-  return [completed(), completed(`${REPOSITORY}\0`), completed(`${REPOSITORY}\n`)];
+  return [completed(), completed(`${REPOSITORY}\0`), completed(`${REPOSITORY}\n`), completed(`${REPOSITORY}\n`)];
 }
 
 function freshScript(overrides: {
@@ -284,7 +284,8 @@ describe('OrchestratorScratchWorktree', () => {
       ['test', '!', '-L', PARENT_DIR],
       pinnedLocalGitArgv(CLONE_DIR, ['config', '-z', '--local', '--includes', '--name-only', '--list']),
       pinnedLocalGitArgv(CLONE_DIR, ['config', '-z', '--local', '--includes', '--get-all', 'remote.origin.url']),
-      pinnedLocalGitArgv(CLONE_DIR, ['ls-remote', '--get-url', 'origin']),
+      pinnedLocalGitArgv(CLONE_DIR, ['remote', 'get-url', '--all', 'origin']),
+      pinnedLocalGitArgv(CLONE_DIR, ['remote', 'get-url', '--push', '--all', 'origin']),
       pinnedRemoteGitArgv(CLONE_DIR, 'fetch', ['origin', 'main']),
       pinnedLocalGitArgv(CLONE_DIR, ['rev-parse', '--verify', 'origin/main^{commit}']),
       ['test', '-e', SCRATCH_DIR],
@@ -295,9 +296,9 @@ describe('OrchestratorScratchWorktree', () => {
       ['chmod', '600', '--', MARKER_PATH],
       pinnedLocalGitArgv(SCRATCH_DIR, ['check-ignore', '-q', '.lane/brief.md']),
     ]);
-    const add = executor.calls[12];
+    const add = executor.calls[13];
     expect(add?.argv).not.toContain('--force');
-    const marker = executor.calls[15];
+    const marker = executor.calls[16];
     expect(marker?.input).toBe(MARKER);
     expect(marker?.argv).not.toContain(MARKER);
   });

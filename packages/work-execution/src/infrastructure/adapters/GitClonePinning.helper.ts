@@ -202,9 +202,10 @@ async function checkOriginUrl(
 }
 
 /**
- * The address git really uses for `origin`: `url.<base>.insteadOf` of the
- * user's or the host's configuration can differ from the configured one. A
- * rewrite to another form of the same repository stays trusted. No network.
+ * The addresses git really uses for `origin`, to fetch and to push: the user's
+ * or the host's configuration can rewrite the configured one or add others
+ * (`insteadOf`, `pushInsteadOf`, `pushurl`, `url`). A rewrite to another form
+ * of the same repository stays trusted. No network.
  */
 async function checkOriginInUse(
   executor: CommandExecutorPort,
@@ -212,14 +213,20 @@ async function checkOriginInUse(
   timeoutMs: number,
   expected: string,
 ): Promise<CloneConfigCheck> {
-  const run = await executor.run(
-    pinnedLocalGitArgv(clonePath, ['ls-remote', '--get-url', 'origin']),
-    { timeoutMs, maxBufferBytes: CONFIG_READ_MAX_BUFFER_BYTES },
-  );
-  if (run.exitCode !== 0 || run.error !== undefined) {
-    return { outcome: 'unknown' };
+  for (const direction of [[], ['--push']]) {
+    const run = await executor.run(
+      pinnedLocalGitArgv(clonePath, ['remote', 'get-url', ...direction, '--all', 'origin']),
+      { timeoutMs, maxBufferBytes: CONFIG_READ_MAX_BUFFER_BYTES },
+    );
+    if (run.exitCode !== 0 || run.error !== undefined) {
+      return { outcome: 'unknown' };
+    }
+    const addresses = run.stdout.replace(/\n$/, '').split('\n');
+    if (addresses.length !== 1 || normaliseRepositoryUrl(addresses[0]!) !== expected) {
+      return ORIGIN_URL_REFUSED;
+    }
   }
-  return normaliseRepositoryUrl(run.stdout.replace(/\n$/, '')) === expected ? { outcome: 'trusted' } : ORIGIN_URL_REFUSED;
+  return { outcome: 'trusted' };
 }
 
 /**
