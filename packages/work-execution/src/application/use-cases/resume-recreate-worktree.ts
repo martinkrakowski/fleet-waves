@@ -33,7 +33,7 @@
 
 import { snapshotPlainData } from '@fleet/shared';
 import type { IsProxy } from '@fleet/shared';
-import type { ActionJournalEntryRecord, AttemptRunnerRecord } from '../../domain/execution-records.js';
+import type { ActionJournalEntryRecord, AttemptRecord, AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { runnerHasHostName } from '../../domain/execution-records.js';
 import {
   PARK_RELEASE_MAX_PATCH_SIBLINGS,
@@ -273,8 +273,17 @@ async function resumeUnreleased(
   if (own === null || readRefHead === undefined) {
     return refuse('not-configured');
   }
+  const readRound = async (attemptId: string) => {
+    const round = await throwing(limit)(() => deps.attemptRepo.findAttemptById(attemptId));
+    const plain = round === null ? null : plainRecord(round, deps.isProxy);
+    if (round !== null && plain === null) {
+      throw new Error('record-malformed');
+    }
+    return plain as AttemptRecord | null;
+  };
   const found = await lostOwnLane(
-    own, run.runId, { journal, released }, () => readRefHead({ clonePath, branchName, recordedHost }), nowIso, deps.isProxy, throwing(wsLimit),
+    own, run.runId, { journal, released }, () => readRefHead({ clonePath, branchName, recordedHost }), readRound, nowIso, deps.isProxy,
+    throwing(wsLimit),
   );
   if (found === 'present') {
     const finished = await withFinishedReplacement(deps, run, scope, nowIso, limit, wsLimit);
