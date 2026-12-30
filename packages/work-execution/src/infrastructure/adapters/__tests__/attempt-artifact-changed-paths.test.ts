@@ -7,6 +7,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { RECORDED_OBJECTS_GIT_ENV_VARS } from '../GitClonePinning.helper.js';
 
 import { AttemptArtifactAdapter } from '../AttemptArtifactAdapter.adapter.js';
 import type {
@@ -53,7 +54,7 @@ describe('AttemptArtifactAdapter.readChangedPaths (KF-33a)', () => {
     expect(paths).toEqual(['src/a.ts', 'a path with spaces.txt', 'packages/b/c.ts']);
     expect(calls).toHaveLength(1);
     expect(calls[0].argv).toEqual([
-      'git', '-C', WORKTREE, ...HARDENING,
+      'env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', WORKTREE, ...HARDENING,
       'diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', BASE, HEAD, '--',
     ]);
   });
@@ -124,7 +125,7 @@ describe('AttemptArtifactAdapter.readTrackedPaths', () => {
     const adapter = new AttemptArtifactAdapter({ executor });
     expect(await adapter.readTrackedPaths!(WORKTREE, HEAD)).toEqual(['src/a.ts', 'docs/b c.md']);
     expect(calls[0].argv).toEqual([
-      'git', '-C', WORKTREE, ...HARDENING,
+      'env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', WORKTREE, ...HARDENING,
       'ls-tree', '-r', '-z', '--name-only', '--full-tree', HEAD, '--',
     ]);
   });
@@ -142,7 +143,7 @@ describe('AttemptArtifactAdapter.readFileLineCount (CRI C7)', () => {
   it('runs one hardened cat-file of head:path and counts lines, with or without a final newline', async () => {
     const withNewline = fakeExecutor(() => ({ stdout: 'a\nb\nc\n' }));
     expect(await new AttemptArtifactAdapter({ executor: withNewline.executor }).readFileLineCount!(WORKTREE, HEAD, 'src/a.ts')).toBe(3);
-    expect(withNewline.calls[0].argv).toEqual(['git', '-C', WORKTREE, ...HARDENING, 'cat-file', 'blob', `${HEAD}:src/a.ts`]);
+    expect(withNewline.calls[0].argv).toEqual(['env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', WORKTREE, ...HARDENING, 'cat-file', 'blob', `${HEAD}:src/a.ts`]);
     const without = fakeExecutor(() => ({ stdout: 'a\nb' }));
     expect(await new AttemptArtifactAdapter({ executor: without.executor }).readFileLineCount!(WORKTREE, HEAD, 'src/a.ts')).toBe(2);
     const empty = fakeExecutor(() => ({ stdout: '' }));

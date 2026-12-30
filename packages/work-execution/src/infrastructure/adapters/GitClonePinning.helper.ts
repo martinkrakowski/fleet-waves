@@ -46,10 +46,19 @@ export const CLONE_REMOTE_GIT_ENV_VARS = [
   'GIT_TERMINAL_PROMPT=0',
 ] as const;
 
+/**
+ * Git then reads every commit as it was recorded: no replace refs and no grafts, both of which live in the clone.
+ * The path never exists; an existing file, even an empty one, makes every call print a hint.
+ */
+export const RECORDED_OBJECTS_GIT_ENV_VARS = [
+  'GIT_NO_REPLACE_OBJECTS=1',
+  'GIT_GRAFT_FILE=/nonexistent/fleet-v2-no-grafts',
+] as const;
+
 /** One local git call, pinned. */
 export function pinnedLocalGitArgv(repoOrWorktreePath: string, gitArgs: readonly string[]): string[] {
   return [
-    'env', ...CLONE_LOCAL_GIT_ENV_VARS,
+    'env', ...CLONE_LOCAL_GIT_ENV_VARS, ...RECORDED_OBJECTS_GIT_ENV_VARS,
     'git', '-C', repoOrWorktreePath, ...CLONE_GIT_CONFIG_PINS, ...gitArgs,
   ];
 }
@@ -65,7 +74,7 @@ export function pinnedRemoteGitArgv(
   trailingArgs: readonly string[],
 ): string[] {
   return [
-    'env', ...CLONE_REMOTE_GIT_ENV_VARS,
+    'env', ...CLONE_REMOTE_GIT_ENV_VARS, ...RECORDED_OBJECTS_GIT_ENV_VARS,
     'git', '-C', repoPath, ...CLONE_GIT_CONFIG_PINS,
     subcommand,
     ...(subcommand === 'push'
