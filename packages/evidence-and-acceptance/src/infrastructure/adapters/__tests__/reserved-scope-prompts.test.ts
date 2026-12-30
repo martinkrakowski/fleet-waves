@@ -449,7 +449,7 @@ describe('a diff that nearly fills the prompt', () => {
     const diff = line.repeat(Math.floor(Math.min(cap - framing, MAX_OCM_EMBEDDED_DIFF_BYTES) / line.length));
     const bare = await review(transport, request, diff);
     expect(bare.result.result).toBe('pass');
-    const wide = { reservedParts: Array.from({ length: 10 }, () => 'p'.repeat(200)), ownedPaths: Array.from({ length: 20 }, () => 'q'.repeat(200)), goal: 'g'.repeat(2000) };
+    const wide = { reservedParts: Array.from({ length: 10 }, () => 'p'.repeat(200)), ownedPaths: Array.from({ length: 20 }, () => 'q'.repeat(200)), goal: 'g'.repeat(12_000) };
     const { prompt, result } = await review(transport, makeConformanceRequest({ reservedScope: wide }), diff);
     expect(result.result).toBe('pass');
     expect(prompt).toBe(bare.prompt);
