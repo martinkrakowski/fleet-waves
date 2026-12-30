@@ -54,6 +54,7 @@ describe('the local ignore list of a lane repository', () => {
     ['gets more lines, in any order', 'later\n*.log\n# note\n.lane/\n', null],
     ['loses a line', '.lane/\n', 'lane-config-untrusted'],
     ['has another line in place of one', '.lane/\n*.logs\n', 'lane-config-untrusted'],
+    ['has a line that matches one only as a pattern', '.lane/\n.*\n', 'lane-config-untrusted'],
     ['is emptied', '', 'lane-config-untrusted'],
     ['takes files out again', '.lane/\n*.log\n!kept.log\n', 'lane-config-untrusted'],
   ])('a lane made earlier, when the list of the clone %s', async (_name, later, refusal) => {
@@ -98,6 +99,16 @@ describe('what is at the path of a lane', () => {
     const env = await withLane();
     change(env);
     expect(await read(env)).toEqual(present(env, { clean: false }));
+  });
+
+  it('is not clean with another repository that is part of the commit', async () => {
+    const env = await withLane();
+    git(env.lane, 'init', '-q', 'inner');
+    commitFile(path.join(env.lane, 'inner'), 'a', 'a');
+    git(env.lane, 'add', 'inner');
+    git(env.lane, 'commit', '-q', '-m', 'inner');
+    expect(git(env.lane, 'status', '--porcelain')).toBe('');
+    expect(await read(env)).toEqual(present(env, { head: git(env.lane, 'rev-parse', 'HEAD'), clean: false }));
   });
 
   it.each([
