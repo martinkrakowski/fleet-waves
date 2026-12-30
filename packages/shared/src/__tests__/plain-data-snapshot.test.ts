@@ -392,12 +392,186 @@ describe('snapshotPlainData', () => {
       });
     });
 
+    it('still refuses hidden symbol and non-enumerable extra keys on an array after the bounded walk', () => {
+      const withSymbol: unknown[] = [1];
+      Object.defineProperty(withSymbol, Symbol('s'), { enumerable: true, value: 4 });
+      expect(snapshotPlainData(withSymbol, types.isProxy)).toEqual({
+        ok: false,
+        reason: 'symbol-key',
+        path: null,
+      });
+
+      const withHidden: unknown[] = [1];
+      Object.defineProperty(withHidden, 'hidden', { enumerable: false, value: 3 });
+      expect(snapshotPlainData(withHidden, types.isProxy)).toEqual({
+        ok: false,
+        reason: 'not-plain',
+        path: null,
+      });
+
+      const overLongKey = 'exactly-sixteen';
+      const withHiddenOverLong: unknown[] = [1];
+      Object.defineProperty(withHiddenOverLong, overLongKey, { enumerable: false, value: 3 });
+      const hiddenOverLongSnap = snapshotPlainData(withHiddenOverLong, types.isProxy, {
+        maxStringLength: 8,
+      });
+      expect(hiddenOverLongSnap).toEqual({ ok: false, reason: 'too-long', path: null });
+      expect(JSON.stringify(hiddenOverLongSnap)).not.toContain(overLongKey);
+
+      const withHiddenIndex: unknown[] = [1];
+      Object.defineProperty(withHiddenIndex, 0, { enumerable: false, value: 1 });
+      expect(snapshotPlainData(withHiddenIndex, types.isProxy)).toEqual({
+        ok: false,
+        reason: 'not-enumerable',
+        path: '[0]',
+      });
+    });
+
     it('refuses an array longer than maxArrayLength as too-many-items', () => {
       expect(snapshotPlainData([1, 2, 3], types.isProxy, { maxArrayLength: 2 })).toEqual({
         ok: false,
         reason: 'too-many-items',
         path: null,
       });
+    });
+
+    it('refuses an array with many custom enumerable keys without calling Reflect.ownKeys', () => {
+      const arr: unknown[] = [1];
+      for (let i = 0; i < 512; i += 1) {
+        Object.defineProperty(arr, `k${i}`, { enumerable: true, value: i });
+      }
+      const ownKeysSpy = vi.spyOn(Reflect, 'ownKeys');
+      try {
+        expect(snapshotPlainData(arr, types.isProxy)).toEqual({
+          ok: false,
+          reason: 'not-plain',
+          path: null,
+        });
+        expect(snapshotPlainData({ items: arr }, types.isProxy)).toEqual({
+          ok: false,
+          reason: 'not-plain',
+          path: 'items',
+        });
+        expect(ownKeysSpy.mock.calls.every((call) => call[0] !== arr)).toBe(true);
+      } finally {
+        ownKeysSpy.mockRestore();
+      }
+
+      for (const badKey of ['01', '-1', '4294967295']) {
+        const invalid: unknown[] = [1];
+        Object.defineProperty(invalid, badKey, { enumerable: true, value: 1 });
+        const spy = vi.spyOn(Reflect, 'ownKeys');
+        try {
+          expect(snapshotPlainData(invalid, types.isProxy)).toEqual({
+            ok: false,
+            reason: 'not-plain',
+            path: null,
+          });
+          expect(spy.mock.calls.every((call) => call[0] !== invalid)).toBe(true);
+        } finally {
+          spy.mockRestore();
+        }
+      }
+    });
+
+    it('refuses an array with many getter-backed custom keys without invoking getters or Reflect.ownKeys', () => {
+      const getter = vi.fn(() => 1);
+      const arr: unknown[] = [1];
+      for (let i = 0; i < 50_000; i += 1) {
+        Object.defineProperty(arr, `k${i}`, {
+          enumerable: true,
+          get: getter,
+        });
+      }
+      const ownKeysSpy = vi.spyOn(Reflect, 'ownKeys');
+      try {
+        expect(snapshotPlainData(arr, types.isProxy)).toEqual({
+          ok: false,
+          reason: 'not-plain',
+          path: null,
+        });
+        expect(getter).not.toHaveBeenCalled();
+        expect(ownKeysSpy.mock.calls.every((call) => call[0] !== arr)).toBe(true);
+      } finally {
+        ownKeysSpy.mockRestore();
+      }
+    });
+
+    it('refuses an over-long enumerable array key during the bounded walk without calling Reflect.ownKeys', () => {
+      const overLongKey = 'exactly-sixteen';
+      const arr: unknown[] = [1, 2, 3];
+      Object.defineProperty(arr, overLongKey, { enumerable: true, value: 1 });
+      const ownKeysSpy = vi.spyOn(Reflect, 'ownKeys');
+      try {
+        const snap = snapshotPlainData(arr, types.isProxy, { maxStringLength: 8 });
+        expect(snap).toEqual({ ok: false, reason: 'too-long', path: null });
+        expect(JSON.stringify(snap)).not.toContain(overLongKey);
+        expect(ownKeysSpy.mock.calls.every((call) => call[0] !== arr)).toBe(true);
+      } finally {
+        ownKeysSpy.mockRestore();
+      }
+
+      const boundaryKey = 'k0000007';
+      const boundary: unknown[] = [1];
+      Object.defineProperty(boundary, boundaryKey, { enumerable: true, value: 1 });
+      const spy = vi.spyOn(Reflect, 'ownKeys');
+      try {
+        expect(snapshotPlainData(boundary, types.isProxy, { maxStringLength: 8 })).toEqual({
+          ok: false,
+          reason: 'not-plain',
+          path: null,
+        });
+        expect(spy.mock.calls.every((call) => call[0] !== boundary)).toBe(true);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('still accepts a dense array longer than maxKeys when within maxArrayLength', () => {
+      const arr = Array.from({ length: 20 }, (_, i) => i);
+      const snap = snapshotPlainData(arr, types.isProxy, { maxKeys: 4, maxArrayLength: 32 });
+      expect(snap).toEqual({ ok: true, value: arr });
+    });
+
+    it('accepts plain arrays however many enumerable keys a polluted prototype carries', () => {
+      const keys = Array.from({ length: 512 }, (_, index) => `polluted${index}`);
+      const getter = vi.fn(() => 1);
+      try {
+        for (const key of keys) {
+          Object.defineProperty(Array.prototype, key, { configurable: true, enumerable: true, get: getter });
+        }
+        for (const arr of [[], [1, 2]]) {
+          const snap = snapshotPlainData(arr, types.isProxy, { maxKeys: 4 });
+          expect(snap.ok && JSON.stringify(snap.value)).toBe(JSON.stringify(arr));
+          expect(snap.ok && Object.keys(snap.value as object)).toEqual(Object.keys(arr));
+        }
+        const extra = Object.assign([1], { extra: 1 });
+        expect(snapshotPlainData(extra, types.isProxy)).toEqual({ ok: false, reason: 'not-plain', path: null });
+        expect(getter).not.toHaveBeenCalled();
+      } finally {
+        for (const key of keys) Reflect.deleteProperty(Array.prototype, key);
+      }
+    });
+
+    it('tolerates an inherited enumerable prototype key on an array without copying it', () => {
+      const key = 'inheritedKey';
+      Object.defineProperty(Object.prototype, key, {
+        value: 'inherited',
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+      try {
+        const arr: unknown[] = [1, 2];
+        const snap = snapshotPlainData(arr, types.isProxy);
+        expect(snap).toEqual({ ok: true, value: arr });
+        expect(snap.ok).toBe(true);
+        if (snap.ok) {
+          expect(Object.hasOwn(snap.value as object, key)).toBe(false);
+        }
+      } finally {
+        delete (Object.prototype as Record<string, unknown>)[key];
+      }
     });
 
     it('refuses input with more nodes than maxNodes as too-many-nodes', () => {

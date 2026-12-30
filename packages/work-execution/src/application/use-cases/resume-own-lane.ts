@@ -28,6 +28,8 @@ export interface ResumedOwnLane {
 
 /** Runs one call under the caller's deadline and throws when it does not answer in time. */
 type Call = <T>(work: () => Promise<T>) => Promise<T>;
+/** One attempt as it is stored, or null when there is none. Throws when it cannot be read. */
+type ReadRound = (attemptId: string) => Promise<AttemptRecord | null>;
 /** Null when the step is done, or the reason why the resume is refused. */
 type Stopped = string | null;
 
@@ -156,6 +158,43 @@ function completeHead(attempt: AttemptRecord, tip: string | null): { readonly he
   return complete ? { head } : 'lane-work-missing';
 }
 
+/** More rounds than any run has. */
+const MAX_ROUNDS = 256;
+
+/**
+ * True when every earlier round in the folder handed its work over. A round that is only prepared says nothing about
+ * the round before it: that one may have been stopped with commits that were in the folder and nowhere else. The walk
+ * goes back over the prepared rounds to the first one that was collected, and that must be the clone's commit.
+ */
+async function roundsHandedOver(newest: AttemptRecord, head: string, readRound: ReadRound): Promise<boolean> {
+  let round = newest;
+  for (let count = 0; count < MAX_ROUNDS; count += 1) {
+    const collected = round.artifacts?.headCommit;
+    if (collected !== undefined) {
+      return collected === head;
+    }
+    if (round.state !== 'intent-recorded') {
+      return false;
+    }
+    const { priorAttemptId } = round;
+    if (priorAttemptId === null) {
+      const { resumedFromHead } = round;
+      return resumedFromHead === undefined || resumedFromHead === head;
+    }
+    const prior = await readRound(priorAttemptId);
+    if (prior === null) {
+      return false;
+    }
+    if (prior.worktreePath !== newest.worktreePath) {
+      // Another folder's round: what this one began with is all there is.
+      const { resumedFromHead } = round;
+      return resumedFromHead === undefined || resumedFromHead === head;
+    }
+    round = prior;
+  }
+  return false;
+}
+
 /**
  * For a run without a release to make good: `present` when its folder is there and is the recorded one, the fact that
  * stands for a release when the folder is gone and the clone has everything the lane is known to have committed, or the
@@ -166,6 +205,7 @@ export async function lostOwnLane(
   runId: string,
   { journal, released }: { readonly journal: readonly unknown[]; readonly released: WorktreeReleasedFact | null },
   readTip: () => Promise<unknown>,
+  readRound: ReadRound,
   nowIso: string,
   isProxy: IsProxy,
   call: Call,
@@ -189,6 +229,15 @@ export async function lostOwnLane(
   const complete = completeHead(attempt, tip);
   if (typeof complete === 'string') {
     return { refused: complete };
+  }
+  try {
+    // The commit of a replacement is checked against the collected one above.
+    const replacing = attempt.laneFolder?.form === 'own' && attempt.laneFolder.replacing !== undefined;
+    if (!replacing && !(await roundsHandedOver(attempt, complete.head, readRound))) {
+      return { refused: 'lane-work-missing' };
+    }
+  } catch {
+    return { refused: 'unknown:lane-rounds' };
   }
   // The folder held edits of this round that are in a saved patch. Whether that patch is the newest state is not known.
   const saved = (released?.attemptId === attempt.id && released.patchPath !== null) || (journal as readonly Partial<ActionJournalEntryRecord>[]).some(

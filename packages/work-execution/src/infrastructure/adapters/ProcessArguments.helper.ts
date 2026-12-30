@@ -16,7 +16,7 @@
 export const NAMES_ARGUMENT_FUNCTION = String.raw`names_argument() {
   [ -r "/proc/$1/cmdline" ] || return 1
   shown=$(tr "\000" "\n" 2>/dev/null < "/proc/$1/cmdline"; printf x)
-  if [ "$shown" != x ]; then printf "%s\n" "$shown" | grep -qxF -- "$2"; return; fi
+  if [ "$shown" != x ]; then printf "%s\n" "$shown" | grep -qxF -- "$2" 2>/dev/null && return 0; return 1; fi
   case $(sed -n '$s/.*) //p' "/proc/$1/stat" 2>/dev/null) in ''|[ZXx]*) return 1;; esac
   return 2
 }

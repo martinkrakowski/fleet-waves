@@ -598,6 +598,18 @@ describe('DetachedAgyLaneJobs', { timeout: 30_000 }, () => {
     expect(await readAgyLaneJob(table, optionsWith(sleeper()), { attemptId: 'att-1', dispatchRevision: 0 })).toEqual({ outcome: 'ended-without-result' });
   });
 
+  it('treats a grep error on a non-empty command line as ended instead of starting', async () => {
+    writeJobDir('agy-job-att-1-r0', { pid: '4242' });
+    const bin = join(base, 'grep-bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'grep'), '#!/bin/sh\nexit 2\n', { mode: 0o700 });
+    const table = withProcessTable(executor, base, 4242, { args: ['sleep', '60'], state: 'S' });
+    const options = optionsWith(sleeper(), { env: { PATH: `${bin}:/usr/bin:/bin` } });
+    expect(await readAgyLaneJob(table, options, { attemptId: 'att-1', dispatchRevision: 0 })).toEqual({ outcome: 'ended-without-result' });
+    const noArgs = withProcessTable(executor, base, 4242, { args: [], state: 'R' });
+    expect(await readAgyLaneJob(noArgs, optionsWith(sleeper()), { attemptId: 'att-1', dispatchRevision: 0 })).toEqual({ outcome: 'running' });
+  });
+
   it('records a stop request only for a job without a result', async () => {
     const options = optionsWith(sleeper());
     expect((await startAgyLaneJob(executor, options, startOf())).outcome).toBe('started');
@@ -802,6 +814,39 @@ describe('DetachedAgyLaneJobs', { timeout: 30_000 }, () => {
     expect(await startAgyLaneJob(padded, options, startOf())).toEqual({ outcome: 'unknown' });
   });
 
+  it('accepts only /usr/bin/timeout or /bin/timeout from the prepare answer', async () => {
+    const runWith = (made: string) => {
+      const executed: string[] = [];
+      const timeouts: string[] = [];
+      const stub: CommandExecutorPort = {
+        run: async (argv) => {
+          const script = argv[3];
+          executed.push(script ?? '');
+          if (script === 'fleet-agy-job-prepare') return { exitCode: 0, signal: null, stdout: `MADE ${made}\n`, stderr: '' };
+          if (argv[0] === join(jobDir(), 'bin', 'ssh')) return { exitCode: 0, signal: null, stdout: 'controlmaster false\n', stderr: '' };
+          if (script === 'fleet-agy-job-launch') {
+            timeouts.push(argv[argv.indexOf('fleet-agy-job') + 3] ?? '');
+            return { exitCode: 0, signal: null, stdout: 'STARTED\n', stderr: '' };
+          }
+          return { exitCode: 1, signal: null, stdout: '', stderr: '' };
+        },
+      };
+      return { stub, executed, timeouts };
+    };
+    for (const made of ['/usr/local/bin/timeout', '/bin/sh', '/usr/bin/../bin/timeout']) {
+      const { stub, executed } = runWith(made);
+      expect(await startAgyLaneJob(stub, optionsWith(sleeper()), startOf())).toEqual({ outcome: 'unknown' });
+      expect(executed).toEqual(['fleet-agy-job-prepare']);
+    }
+    for (const made of ['/usr/bin/timeout', '/bin/timeout']) {
+      const { stub, timeouts } = runWith(made);
+      expect(await startAgyLaneJob(stub, optionsWith(sleeper()), startOf())).toEqual({
+        outcome: 'started', id: 'agy-job-att-1-r0', directory: jobDir(),
+      });
+      expect(timeouts).toEqual([made]);
+    }
+  });
+
   it('answers unknown when a script answer is over its buffer', async () => {
     writeJobDir('agy-job-att-1-r0', { result: RESULT_TEXT });
     const answer = join(base, 'answer');
@@ -824,6 +869,52 @@ describe('DetachedAgyLaneJobs', { timeout: 30_000 }, () => {
     rmSync(jobDir());
     const dir = writeJobDir('agy-job-att-1-r0');
     chmodSync(join(dir, 'meta'), 0o000);
+    expect(await readOf()).toEqual({ outcome: 'unknown' });
+  });
+
+  it('reads unknown when meta does not name the job directory', async () => {
+    const dir = writeJobDir('agy-job-att-1-r0');
+    const now = Math.floor(Date.now() / 1000);
+    for (const meta of [`${now} wrong-job\n`, `${now}\n`, `${now} agy-job-att-1-r0 extra\n`, 'wrong-job\n', `${now} agy-job-att-1-r0`]) {
+      writeFileSync(join(dir, 'meta'), meta);
+      expect(await readOf()).toEqual({ outcome: 'unknown' });
+    }
+    writeFileSync(join(dir, 'meta'), `${now} agy-job-att-1-r0\n`);
+    expect(await readOf()).toEqual({ outcome: 'running' });
+  });
+
+  it('reads unknown when meta carries trailing data', async () => {
+    const dir = writeJobDir('agy-job-att-1-r0');
+    const now = Math.floor(Date.now() / 1000);
+    // Trailing data is refused whether its own line ends at the newline or at the end of the file.
+    for (const meta of [
+      `${now} agy-job-att-1-r0\nextra\n`,
+      `${now} agy-job-att-1-r0\nextra`,
+      `${now} agy-job-att-1-r0\n `,
+      `${now} agy-job-att-1-r0\n\n`,
+      `${now} agy-job-att-1-r0 \n`,
+      ` ${now} agy-job-att-1-r0\n`,
+      `${now}  agy-job-att-1-r0\n`,
+      `${now} agy-job-att-1-r0\n${'x'.repeat(300)}`,
+    ]) {
+      writeFileSync(join(dir, 'meta'), meta);
+      expect(await readOf()).toEqual({ outcome: 'unknown' });
+    }
+    // The same meta without trailing data is the one line the start writes, and it reads as running.
+    writeFileSync(join(dir, 'meta'), `${now} agy-job-att-1-r0\n`);
+    expect(await readOf()).toEqual({ outcome: 'running' });
+  });
+
+  it('uses the job directory modification time for the start grace when meta is missing', async () => {
+    const dir = writeJobDir('agy-job-att-1-r0');
+    rmSync(join(dir, 'meta'));
+    expect(await readOf()).toEqual({ outcome: 'running' });
+    const past = new Date(Date.now() - 31_000);
+    utimesSync(dir, past, past);
+    expect(await readOf()).toEqual({ outcome: 'ended-without-result' });
+    const target = join(base, 'meta-target');
+    writeFileSync(target, `${Math.floor(Date.now() / 1000)} agy-job-att-1-r0\n`);
+    symlinkSync(target, join(dir, 'meta'));
     expect(await readOf()).toEqual({ outcome: 'unknown' });
   });
 

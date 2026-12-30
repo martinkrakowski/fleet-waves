@@ -33,7 +33,7 @@
 
 import { snapshotPlainData } from '@fleet/shared';
 import type { IsProxy } from '@fleet/shared';
-import type { ActionJournalEntryRecord, AttemptRunnerRecord } from '../../domain/execution-records.js';
+import type { ActionJournalEntryRecord, AttemptRecord, AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { runnerHasHostName } from '../../domain/execution-records.js';
 import {
   PARK_RELEASE_MAX_PATCH_SIBLINGS,
@@ -255,7 +255,12 @@ async function resumeUnreleased(
 ): Promise<RecreateReleasedWorktreeResult> {
   const limit = deps.storeCallTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
   const wsLimit = deps.workspaceCallTimeoutMs ?? limit;
-  const attempt = run.resume === undefined ? null : await newestAttempt(deps, run, limit);
+  const newest = run.resume === undefined ? null : await newestAttempt(deps, run, limit);
+  if (newest?.kind === 'refused') {
+    // Nothing is known about the form of the lane's folder then.
+    return newest;
+  }
+  const attempt = newest?.record ?? null;
   if (attempt === null || plainRecord(attempt['laneFolder'], deps.isProxy)?.['form'] !== 'own') {
     return NOT_RELEASED;
   }
@@ -273,8 +278,17 @@ async function resumeUnreleased(
   if (own === null || readRefHead === undefined) {
     return refuse('not-configured');
   }
+  const readRound = async (attemptId: string) => {
+    const round = await throwing(limit)(() => deps.attemptRepo.findAttemptById(attemptId));
+    const plain = round === null ? null : plainRecord(round, deps.isProxy);
+    if (round !== null && plain === null) {
+      throw new Error('record-malformed');
+    }
+    return plain as AttemptRecord | null;
+  };
   const found = await lostOwnLane(
-    own, run.runId, { journal, released }, () => readRefHead({ clonePath, branchName, recordedHost }), nowIso, deps.isProxy, throwing(wsLimit),
+    own, run.runId, { journal, released }, () => readRefHead({ clonePath, branchName, recordedHost }), readRound, nowIso, deps.isProxy,
+    throwing(wsLimit),
   );
   if (found === 'present') {
     const finished = await withFinishedReplacement(deps, run, scope, nowIso, limit, wsLimit);
@@ -292,14 +306,19 @@ async function resumeUnreleased(
 }
 
 /** The run's newest attempt that exists; null also when it cannot be read, which the steps after a resume judge. */
-async function newestAttempt(deps: ResumeRecreateDependencies, run: ResumeRecreateRun, limit: number): Promise<Record<string, unknown> | null> {
+async function newestAttempt(
+  deps: ResumeRecreateDependencies,
+  run: ResumeRecreateRun,
+  limit: number,
+): Promise<{ readonly kind: 'read'; readonly record: Record<string, unknown> } | Refused | null> {
   for (const attemptId of [...run.attemptIds].reverse()) {
     const found = await call(limit, () => deps.attemptRepo.findAttemptById(attemptId));
     if (!found.ok) {
-      return null;
+      return refuse(found.reason);
     }
     if (found.value !== null) {
-      return plainRecord(found.value, deps.isProxy);
+      const record = plainRecord(found.value, deps.isProxy);
+      return record === null ? refuse('record-malformed') : { kind: 'read', record };
     }
   }
   return null;
