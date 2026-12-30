@@ -466,6 +466,45 @@ describe('foldStoresAroundSwap with a long backup and the driver lease', () => {
     expect(storeRowMode(throwingDir)).toEqual({ mode: 'database' });
   });
 
+  it('refuses when an in-flight renewal answers false as the backup completes', async () => {
+    const stateDir = await switchedStateDir();
+    const root = releaseRoot();
+    writeCapabilities(root, INCAPABLE, VALID_CAPABILITIES);
+    let settleRenewal: ((stillHeld: boolean) => void) | undefined;
+    let startedRenewal = false;
+    const renewLease = (): Promise<boolean> => {
+      startedRenewal = true;
+      return new Promise((resolve) => {
+        settleRenewal = resolve;
+      });
+    };
+    const backupDatabase = async () => {
+      while (!startedRenewal) {
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      }
+      setTimeout(() => settleRenewal?.(false), 1);
+      return {
+        outcome: 'backed-up' as const,
+        name: 'work-execution-20260201T000000Z.db',
+        records: 2,
+        removed: 0,
+        notRemoved: 0,
+        unfinished: 0,
+        retentionSkipped: false,
+      };
+    };
+    let ran = false;
+    const result = await foldStoresAroundSwap(stateDir, root, {
+      backupDatabase,
+      backupLeaseRenewIntervalMs: 5,
+    })(async () => {
+      ran = true;
+      return 'swapped';
+    }, { targetSha: INCAPABLE, leaseHolderId: HOLDER, renewLease });
+    expect(result).toEqual({ ok: false });
+    expect(ran).toBe(false);
+  });
+
   it('refuses an unusable backup lease renewal interval without folding or running the work', async () => {
     const stateDir = await switchedStateDir();
     const tail = path.join(stateDir, 'run-journal.json.tail');
@@ -601,15 +640,15 @@ describe('foldStoresAroundSwap finishing an interrupted rollback', () => {
     // all `unreadable`.
     const generation = await readAttemptStoreMarker(missing);
     expect(generation).toMatch(/^[0-9a-f]{32}$/);
-    await expect(readAttemptStoreDatabaseMode(missing, 'not-a-generation')).resolves.toBe('unreadable');
-    await expect(readAttemptStoreDatabaseMode(missing, generation as string)).resolves.toBe('unreadable');
+    expect(readAttemptStoreDatabaseMode(missing, 'not-a-generation')).toBe('unreadable');
+    expect(readAttemptStoreDatabaseMode(missing, generation as string)).toBe('unreadable');
     const unreadable = await switchedStateDir();
     const unreadableGeneration = await readAttemptStoreMarker(unreadable);
     const databaseFile = path.join(unreadable, 'work-execution.db');
     chmodSync(databaseFile, 0o644);
-    await expect(readAttemptStoreDatabaseMode(unreadable, unreadableGeneration as string)).resolves.toBe('unreadable');
+    expect(readAttemptStoreDatabaseMode(unreadable, unreadableGeneration as string)).toBe('unreadable');
     chmodSync(databaseFile, 0o600);
     writeFileSync(databaseFile, 'this is not a database file'.repeat(40));
-    await expect(readAttemptStoreDatabaseMode(unreadable, unreadableGeneration as string)).resolves.toBe('unreadable');
+    expect(readAttemptStoreDatabaseMode(unreadable, unreadableGeneration as string)).toBe('unreadable');
   });
 });

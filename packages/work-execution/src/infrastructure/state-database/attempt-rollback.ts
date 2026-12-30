@@ -301,10 +301,10 @@ const READ_STATE =
  * generation differs from the marker's, an unknown mode, a malformed
  * `generation` argument — answers `unreadable`. Never throws.
  */
-export async function readAttemptStoreDatabaseMode(
+export function readAttemptStoreDatabaseMode(
   stateDir: string,
   generation: string,
-): Promise<AttemptStoreDatabaseMode> {
+): AttemptStoreDatabaseMode {
   try {
     if (!GENERATION_PATTERN.test(generation)) return 'unreadable';
     const status = lstatSync(databasePath(stateDir), { throwIfNoEntry: false });

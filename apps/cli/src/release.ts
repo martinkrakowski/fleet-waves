@@ -106,10 +106,11 @@ async function backupWithLeaseRenewal(
     }, intervalMs);
     timer.unref();
   };
+  let backedUp = false;
   try {
     arm();
     const backup = await backupDatabase({ stateDir, nowIso: new Date().toISOString() });
-    return backup.outcome === 'backed-up' && !leaseLost;
+    backedUp = backup.outcome === 'backed-up';
   } catch {
     return false;
   } finally {
@@ -117,6 +118,12 @@ async function backupWithLeaseRenewal(
     clearTimeout(timer);
     await inflight;
   }
+  if (!backedUp || leaseLost) return false;
+  if (renewLease !== undefined) {
+    const stillHeld = await renewLease().catch(() => false);
+    if (!stillHeld) return false;
+  }
+  return true;
 }
 
 /**
@@ -145,13 +152,9 @@ async function foldAttemptStoreAroundSwap(
     if (!(await backupWithLeaseRenewal(stateDir, context.renewLease, intervalMs, backupDatabase))) {
       return false;
     }
-    if (context.renewLease !== undefined) {
-      const stillHeld = await context.renewLease().catch(() => false);
-      if (!stillHeld) return false;
-    }
     const readable =
       SHA_PATTERN.test(targetSha) && readsMovedAttempts(join(root, targetSha), MOVED_ATTEMPTS_SCHEMA_VERSION);
-    const mode = await readAttemptStoreDatabaseMode(stateDir, marker.generation);
+    const mode = readAttemptStoreDatabaseMode(stateDir, marker.generation);
     if (mode === 'unreadable') return false;
     if (mode === 'database' && readable) return true;
     const rolledBack = await rollbackAttemptStoreToFile(stateDir, {
