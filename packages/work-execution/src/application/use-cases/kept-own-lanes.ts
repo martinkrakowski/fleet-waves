@@ -7,7 +7,8 @@ import type { AttemptRecord, AttemptRunnerRecord } from '../../domain/execution-
 import type { LaneRepositoryPort } from '../ports/out/LaneRepositoryPort.out-port.js';
 import { ownLaneOf, ownLaneReason, type OwnLane, type OwnLaneCleanupPort } from './own-lane-cleanup.js';
 
-export type KeptOwnLanesPort = OwnLaneCleanupPort & Pick<LaneRepositoryPort, 'listLaneBases'>;
+export type LaneBaseListPort = Pick<LaneRepositoryPort, 'listLaneBases'>;
+export type KeptOwnLanesPort = OwnLaneCleanupPort & LaneBaseListPort;
 
 /** One clone, on the host that holds its lane folders. */
 export interface OwnLaneClone {
@@ -19,15 +20,15 @@ export interface OwnLaneClone {
 }
 
 /** A base commit the clone keeps for a lane folder that a record names. */
-export interface KeptOwnLane {
+export interface KeptOwnLane<Port = OwnLaneCleanupPort> {
   readonly attempt: AttemptRecord;
   readonly branchName: string;
-  readonly lane: OwnLane;
+  readonly lane: OwnLane<Port>;
 }
 
-export interface KeptOwnLanes {
+export interface KeptOwnLanes<Port = OwnLaneCleanupPort> {
   readonly kind: 'listed';
-  readonly lanes: readonly KeptOwnLane[];
+  readonly lanes: readonly KeptOwnLane<Port>[];
   /** Bases kept for a folder that no record calls a lane repository; the path only when it was one of `folders`. */
   readonly unrecorded: readonly { readonly branchName: string; readonly worktreePath: string | null }[];
 }
@@ -53,18 +54,18 @@ export function ownLaneRecords(
 }
 
 /** What the clone keeps for its lanes, matched with the records. `folders` are paths to recognise without a record. */
-export async function keptOwnLanes(
-  port: KeptOwnLanesPort,
+export async function keptOwnLanes<Port extends LaneBaseListPort>(
+  port: Port,
   clone: OwnLaneClone,
   records: ReadonlyMap<string, AttemptRecord>,
   folders: readonly string[],
   call: <T>(work: () => Promise<T>) => Promise<T>,
-): Promise<KeptOwnLanes | { readonly kind: 'unknown'; readonly reason: string }> {
+): Promise<KeptOwnLanes<Port> | { readonly kind: 'unknown'; readonly reason: string }> {
   const { clonePath, worktreeRoot, repositoryAddress, recordedHost } = clone;
   if (typeof repositoryAddress !== 'string') {
     return { kind: 'unknown', reason: 'record-malformed' };
   }
-  let listed: Awaited<ReturnType<KeptOwnLanesPort['listLaneBases']>>;
+  let listed: Awaited<ReturnType<LaneBaseListPort['listLaneBases']>>;
   try {
     const worktreePaths = [...new Set([...records.keys(), ...folders])];
     listed = await call(() => port.listLaneBases({ clonePath, repositoryAddress, recordedHost, worktreePaths }));
@@ -74,7 +75,7 @@ export async function keptOwnLanes(
   if (listed.outcome !== 'listed') {
     return { kind: 'unknown', reason: ownLaneReason(listed) };
   }
-  const lanes: KeptOwnLane[] = [];
+  const lanes: KeptOwnLane<Port>[] = [];
   const unrecorded: { readonly branchName: string; readonly worktreePath: string | null }[] = [];
   for (const { branchName, worktreePath } of listed.bases) {
     const attempt = worktreePath === null ? undefined : records.get(worktreePath);
