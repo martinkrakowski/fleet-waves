@@ -2,8 +2,19 @@
   "name": "@fleet-waves/contracts",
   "version": "0.1.0",
   "license": "Apache-2.0",
-  "private": true,
+  "description": "What a client of the Fleet Waves /v1 API may rely on: scopes, routes and response parsers, without dependencies.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/martinkrakowski/fleet-waves.git",
+    "directory": "packages/contracts"
+  },
+  "homepage": "https://github.com/martinkrakowski/fleet-waves/tree/main/packages/contracts#readme",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "type": "module",
+  "sideEffects": false,
   "exports": {
     "./api": {
       "types": "./dist/api.d.ts",
@@ -23,7 +34,8 @@
     "build": "tsc",
     "lint": "eslint src --ext .ts",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run --passWithNoTests --exclude '**/dist/**'"
+    "test": "vitest run --passWithNoTests --exclude '**/dist/**'",
+    "prepublishOnly": "tsc"
   },
   "devDependencies": {
     "@eslint/js": "^9.0.0",
