@@ -259,8 +259,8 @@ const CI_E2E_ENV_PREFIX: readonly string[] = [
   '/usr/bin/env',
   'CI=true',
   'FLEET_E2E_SSH=1',
-  // As CI's e2e job: the scenarios mostly wait, so one worker for each of the eight long files.
-  'FLEET_V2_TEST_WORKERS=8',
+  // The scenarios mostly wait, so one worker for each of the ten long files.
+  'FLEET_V2_TEST_WORKERS=10',
 ];
 /**
  * How many shell test files run at once (read by `scripts/test-bin.sh`; CI spreads the files over four
