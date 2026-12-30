@@ -95,7 +95,7 @@ echo "\$n" > "$T/calls"
 echo "\$\$" > "$T/stand-in.pid"
 printf '%s\n' "\$@" > "$T/args.\$n"
 [ "\$(cat "$T/fail-at" 2>/dev/null)" != "\$n" ] || { echo 'stand-in: cannot start' >&2; exit 1; }
-if [ "\$(cat "$T/swap-git-at" 2>/dev/null)" = "\$n" ]; then mv "$T/trees/one/.git" "$T/git.saved"; ln -s "$T/private/created" "$T/trees/one/.git"; fi
+if [ "\$(cat "$T/swap-git-at" 2>/dev/null)" = "\$n" ]; then mv .git "$T/git.saved"; ln -s "$T/private/created" .git; fi
 # bubblewrap closes only what it is told to show. Any other open object would reach the command.
 for fd in /proc/\$\$/fd/*; do
   [ -e "\$fd" ] || continue
@@ -109,6 +109,8 @@ fd=\$(grep -x -B1 "$T/cache" "$T/args.\$n" | head -n 1)
 [ -z "\$fd" ] || cat "/proc/self/fd/\$fd/name" > "$T/seen.\$n" 2>/dev/null
 fd=\$(grep -x -B1 "$T/trees/one" "$T/args.\$n" | head -n 1)
 [ -z "\$fd" ] || readlink "/proc/self/fd/\$fd" > "$T/tree.\$n"
+fd=\$(grep -x -B1 "$T/trees/own/.git" "$T/args.\$n" | head -n 1)
+[ -z "\$fd" ] || readlink "/proc/self/fd/\$fd" > "$T/git.\$n"
 if [ -e "$T/hold-trial" ]; then : > "$T/trial-up"; while [ -d "$T" ] && [ -e "$T/hold-trial" ]; do sleep 0.1; done; fi
 if [ -e "$T/swap" ]; then rm "$T/swap"; mv "$T/cache" "$T/cache.old"; ln -s private "$T/cache"; mv "$T/trees/one" "$T/trees/moved"; ln -s ../private "$T/trees/one"; fi
 while [ "\$1" != -- ]; do shift; done
@@ -489,6 +491,133 @@ check 'a listed variable is passed on, an unset one is not, and a set one is set
   '[ "$(grep -x -A1 GATE_SANDBOX_TEST_MARK "$T/args.2" | tail -n 1)" = kept ] && [ "$(grep -x -A1 ANSWER "$T/args.2" | tail -n 1)" = "4 2" ] && ! grep -q TEST_NONE "$T/args.2"'
 conf
 
+# --- a worktree with a repository of its own, with real git ----------------------------------
+# It borrows the objects of the clone $T/source. $T/other is a second clone.
+own_repo() { # <folder> <clone>
+  git init -q "$1" && printf '%s\n' "$2/.git/objects" > "$1/.git/objects/info/alternates" &&
+    git -C "$1" update-ref refs/heads/lane "$(git -C "$2" rev-parse HEAD)" &&
+    git -C "$1" symbolic-ref HEAD refs/heads/lane && git -C "$1" reset -q --hard
+}
+own=$T/trees/own
+new_own() { # what a test left at the place is moved aside; the clean-up at the end removes it
+  aside=$((${aside:-0} + 1))
+  mkdir -p "$T/aside"
+  [ ! -e "$own" ] || mv "$own" "$T/aside/$aside"
+  own_repo "$own" "$T/source"
+}
+own_conf() { conf "ro $T/source/.git" "objects $T/source/.git/objects" "$@"; }
+have_git=no
+if command -v git >/dev/null 2>&1; then have_git=yes; else echo 'SKIP gate-sandbox: the tests of a worktree with its own repository, git is missing'; fi
+if [ "$have_git" = yes ]; then
+  for c in source other; do
+    git init -q "$T/$c"; echo "$c" > "$T/$c/file"; git -C "$T/$c" add file
+    git -C "$T/$c" -c user.name=t -c user.email=t@example.invalid commit -q -m "first of $c"
+  done
+  # A linked worktree: the new line of the configuration must not change anything for it.
+  conf "ro $T/source/.git"; run mark; [ "$rc" -eq 0 ] || bad 'the linked worktree did not run'
+  cp "$T/args.1" "$T/before.1"; cp "$T/args.2" "$T/before.2"; own_conf; run mark
+  check 'the line objects changes nothing in the view of a linked worktree' \
+    '[ "$rc" -eq 0 ] && [ ! -s "$T/err" ] && cmp "$T/before.1" "$T/args.1" && cmp "$T/before.2" "$T/args.2"'
+  new_own; at=$own
+  shown_as() { head_of "$T/args.2" | grep -x -B2 -e "$1" | head -n 1; } # <path>: the option that shows it
+  run mark
+  check 'a worktree with its own repository runs' '[ "$rc" -eq 0 ] && [ -e "$T/ran" ] && [ ! -s "$T/err" ]'
+  check 'the objects of the clone are shown read-only, and nothing else of its .git folder' \
+    '[ "$(shown_as "$T/source/.git/objects")" = --ro-bind-fd ] && [ "$(head_of "$T/args.2" | grep -c "^$T/source")" -eq 1 ]'
+  check 'its .git folder is shown read-only, after the worktree' \
+    '[ "$(shown_as "$own/.git")" = --ro-bind-fd ] && [ "$(shown_as "$own")" = --bind-fd ] && [ "$(head_of "$T/args.2" | grep -x -e "$own" -e "$own/.git" | head -n 2 | tr "\n" " ")" = "$own $own/.git " ]'
+  check 'no open object is handed over for it that the view does not show' '[ ! -s "$T/leaks" ]'
+  check 'its opened .git folder is handed over in both starts' '[ "$(cat "$T/git.1" "$T/git.2")" = "$own/.git
+$own/.git" ]'
+  own_conf "rw $T/source/.git/refs"; run mark
+  check 'a writable line inside the .git folder of the clone is left out too' '[ "$rc" -eq 0 ] && [ "$(head_of "$T/args.2" | grep -c "^$T/source")" -eq 1 ]'
+  own_conf
+  not_own() { # <title> <words of the reason>: the worktree as it is now is refused before any start
+    run mark; want=$2
+    check "own repository, refused: $1" 'refused && [ ! -e "$T/calls" ] && [ "$(tail -n 2 "$T/err" | head -n 1 | grep -cF -- "gate-sandbox: $want")" -eq 1 ]'
+    new_own
+  }
+  list=$own/.git/objects/info/alternates
+  mv "$list" "$T/list.away"; not_own 'no borrowed objects' 'the .git folder of the worktree borrows no objects'
+  : > "$list"; not_own 'an empty list of borrowed objects' 'the .git folder of the worktree does not borrow from exactly one folder'
+  echo "$T/other/.git/objects" >> "$list"; not_own 'two borrowed folders' 'the .git folder of the worktree does not borrow from exactly one folder'
+  echo >> "$list"; not_own 'a second, empty line' 'the .git folder of the worktree does not borrow from exactly one folder'
+  printf '%s' "$T/source/.git/objects" > "$list"; not_own 'a line without an end' 'the .git folder of the worktree does not borrow from exactly one folder'
+  echo "$T/other/.git/objects" > "$list"; not_own 'the objects of another clone' 'the .git folder of the worktree borrows from another folder'
+  echo "$T/source/.git/objects/" > "$list"; not_own 'another spelling of the folder' 'the .git folder of the worktree borrows from another folder'
+  echo ../../../../source/.git/objects > "$list"; not_own 'a relative folder' 'the .git folder of the worktree borrows from another folder'
+  cp "$list" "$T/list"; ln -sf "$T/list" "$list"; not_own 'a linked list' 'the .git folder of the worktree holds something other than files and folders'
+  mv "$own/.git/objects" "$T/objects.moved"; ln -s "$T/objects.moved" "$own/.git/objects"; not_own 'a linked objects folder' 'the .git folder of the worktree holds something other than files and folders'
+  mkfifo "$own/.git/pipe"; not_own 'a pipe' 'the .git folder of the worktree holds something other than files and folders'
+  mv "$own/.git" "$T/moved.git"; ln -s "$T/moved.git" "$own/.git"; not_own 'a link to a .git folder' 'the current folder is not a linked worktree'
+  for f in commondir gitdir modules worktrees; do
+    echo ../other > "$own/.git/$f"; not_own "a $f entry" "the .git folder of the worktree is not a repository of its own: $f"
+  done
+  git -C "$own" config core.worktree "$T/other"; not_own 'a repository for another folder' 'the .git folder of the worktree is not a repository of its own: core.worktree'
+  echo '[core] worktree = /elsewhere' >> "$own/.git/config"; not_own 'the same in one line' 'the .git folder of the worktree is not a repository of its own: core.worktree'
+  for f in HEAD config objects refs; do
+    mv "$own/.git/$f" "$T/away.$f"; not_own "no $f" "the .git folder of the worktree is not a repository of its own: no $f"
+  done
+  if [ "$me" -ne 0 ]; then
+    chmod 0 "$own/.git/config"; not_own 'a file that cannot be read' 'the .git folder of the worktree is not readable'
+  fi
+  truncate -s 2G "$own/.git/big"; not_own 'a very large .git folder' 'the .git folder of the worktree is too large'
+  conf "ro $T/source/.git"; not_own 'a configuration without the line objects' "$CONF needs a line objects"
+  conf 'objects /srv/../objects'; not_own 'objects with ..' 'objects: not a plain absolute path'
+  conf "objects $T/source/.git"; not_own 'a line objects that names another folder' 'objects: not the objects folder'
+  conf "objects $T/none/objects"; echo "$T/none/objects" > "$list"; not_own 'a missing objects folder' "$T/none/objects does not exist"
+  ln -s "$T/source" "$T/alias-clone"; conf "objects $T/alias-clone/.git/objects"; echo "$T/alias-clone/.git/objects" > "$list"
+  not_own 'an objects folder reached through a link' "$T/alias-clone/.git/objects is reached through a link"
+  conf "ro $T/source" "objects $T/source/.git/objects"; not_own 'a listed folder that shows the whole clone' "$T/source/.git/objects lies below the listed"
+  own_conf "objects $T/other/.git/objects"; not_own 'two lines objects' "$CONF has more than one line objects"
+  own_conf
+  own_owner() { # <owner>: the shipped check of the .git folder, for a user with that number
+    /bin/bash -c 'set -o pipefail; eval "$(sed -n "/^own_state()/,/^}/p" "$1")"
+      own=$3; exec {tree_fd}<"$4" {git_fd}<"$4/.git"; own_state state "$2" || echo "$why"' x "$SCRIPT" "$1" "$T" "$own"
+  }
+  check 'a .git folder of another owner is refused by the same check' \
+    '[ -z "$(own_owner "$me")" ] && [ "$(own_owner "$((me + 1))")" = "holds something of another user" ]'
+
+  # What a command does to the .git folder. The stand-in does not protect it, so the comparison must notice.
+  changed() { # <title> <shell command>
+    run sh -c "$2"
+    check "own repository, no result after: $1" 'refused && grep -qF ".git folder of the worktree changed while the command ran (code 0)" "$T/err"'
+    new_own
+  }
+  changed 'a changed setting' 'git config core.fsmonitor /bin/true'
+  changed 'a new hook' 'mkdir -p .git/hooks; echo true > .git/hooks/extra'
+  changed 'a new empty folder' 'mkdir .git/extra'
+  changed 'another mode' 'chmod 755 .git/config'
+  changed 'a staged file' 'echo new > new; git add new'
+  changed 'a flag in the index that hides a change' 'git update-index --assume-unchanged file'
+  changed 'another branch' 'git symbolic-ref HEAD refs/heads/elsewhere'
+  changed 'a new object' 'echo more | git hash-object -w --stdin'
+  changed 'another list of borrowed objects' "echo $T/other/.git/objects > .git/objects/info/alternates"
+  changed 'a removed file' 'mv .git/HEAD head'
+  changed 'a new pipe' 'mkfifo .git/pipe'
+  changed 'a new socket' 'python3 -I -c "import socket; socket.socket(socket.AF_UNIX).bind(\".git/s\")"'
+  changed 'a file filled beyond the limit' 'truncate -s 2G .git/big'
+  changed 'a change through a second name of a file' 'ln .git/config twin; echo "# x" >> twin'
+  changed 'a .git folder replaced by a link to the same content' 'mv .git same; ln -s same .git'
+  changed 'a .git folder replaced by a copy' 'cp -a .git copy; mv .git same; mv copy .git'
+  changed 'a .git folder replaced by a file' 'mv .git same; echo "gitdir: same" > .git'
+  run sh -c 'touch -d 2001-01-01 .git/config .git; echo x > file; git --no-optional-locks status --porcelain; exit 7'
+  check 'own repository: changed work and new times are no change of the .git folder' '[ "$rc" -eq 7 ] && [ "$(cat "$T/out")" = " M file" ]'
+  new_own
+  TAR_OPTIONS=--exclude=config; export TAR_OPTIONS
+  changed 'a changed setting, with a variable of the caller that would hide it' 'echo "# x" >> .git/config'
+  unset TAR_OPTIONS
+  for n in 1 2; do
+    echo $n > "$T/swap-git-at"; run mark
+    ran=no; [ ! -e "$T/ran" ] || ran=yes; rm -f "$T/ran" "$T/swap-git-at"
+    check "a .git folder swapped for a link in start $n gives 75 and creates nothing outside" \
+      'refused && [ ! -e "$T/private/created" ] && [ -L "$at/.git" ]'
+    [ $n = 2 ] || check 'a .git folder swapped before the command stops it from running' '[ $ran = no ]'
+    mv "$T/git.saved" "$T/aside/saved.$n"; new_own
+  done
+  at=$T/trees/one; conf
+fi
+
 # --- the real view --------------------------------------------------------------------------
 real=yes
 # The view needs the service manager of the user as well, with both controllers in its hands. A
@@ -624,6 +753,31 @@ FORKS
     git -C "$T/clone" worktree add -q "$T/trees/one" -b one
     run git status --porcelain --branch
     check 'real: git reads a linked worktree through the listed .git folder' '[ "$rc" -eq 0 ] && [ "$(cat "$T/out")" = "## one" ]'
+
+    at=$own; own_conf; new_own
+    run sh -c 'git log --format=%s && touch file && git status --porcelain --branch && git diff --exit-code'
+    check 'real: git reads an own repository and the borrowed history, and that is no change' '[ "$rc" -eq 0 ] && [ "$(tr "\n" , < "$T/out")" = "first of source,## lane," ]'
+    run sh -c 'ls -A "$1/source"; ls -A "$1/source/.git"' x "$T"
+    check 'real: of the clone only the objects are there' '[ "$(tr "\n" " " < "$T/out")" = ".git objects " ]'
+    for f in "$own/.git/config" "$own/.git/new" "$T/source/.git/objects/new"; do
+      run sh -c 'echo mark-of-test >> "$1" || exit 9' x "$f"
+      check "real: a command cannot write ${f#"$T"}, and its own code stays" '[ "$rc" -eq 9 ] && ! grep -qs mark-of-test "$f"'
+    done
+    run sh -c 'mv .git moved; git rev-parse HEAD'
+    check 'real: a command cannot move the .git folder' '[ "$rc" -eq 0 ] && [ "$(cat "$T/out")" = "$(git -C "$own" rev-parse HEAD)" ]'
+    ln "$own/.git/config" "$own/twin"
+    run sh -c 'echo "# x" >> twin'
+    check 'real: a change through a second name of a file gives no result' 'refused && grep -qF "folder of the worktree changed" "$T/err"'
+    n=0
+    for to in "$T/private/created" "/oldroot$T/private/created" "$T/private"; do
+      new_own; n=$((n + 1)); before=$(ls -A "$T/private")
+      printf '#!/bin/sh\nif [ -e "%s/swap" ]; then rm "%s/swap"; mv "%s/.git" "%s/aside/git.%s"; ln -s "%s" "%s/.git"; fi\nexec /usr/bin/bwrap "$@"\n' \
+        "$T" "$T" "$own" "$T" "$n" "$to" "$own" > "$T/lib/swapper"
+      copy "$W" "$me" "$T/lib/swapper"; : > "$T/swap"; run mark
+      check "real: a link in place of the .git folder runs nothing and creates nothing outside ($n)" \
+        'refused && [ -L "$own/.git" ] && [ "$(ls -A "$T/private")" = "$before" ]'
+    done
+    copy "$W" "$me" /usr/bin/bwrap; new_own; at=$T/trees/one; conf
   fi
 fi
 
