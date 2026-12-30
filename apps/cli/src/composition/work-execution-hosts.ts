@@ -48,6 +48,7 @@ import {
   forgeActionPushesBranch,
   isSafeAbsolutePath,
   type ExecutionRunnerPort,
+  type ProjectProfileReadPort,
 } from '@fleet/work-execution';
 import type { FleetInstallationModel } from '@fleet/installation';
 import type {
@@ -63,6 +64,12 @@ import type {
   readGitHeadOverSsh,
   RecordedHeadRoute,
 } from '../composition.js';
+import {
+  assertLaneWorktreeOfClone,
+  fetchCommitArgs,
+  laneCloneFromProfile,
+  type LaneCloneResolver,
+} from './lane-push-source.js';
 import { withAgyLaneJobs } from './agy-lane-jobs.js';
 
 /** The host-side bare relay an agy attempt's branch is verified and pushed from. */
@@ -129,6 +136,8 @@ export interface ComposeExecutionHostsInput {
   readonly issueMergeGrantUseCase?: IssueMergeGrantUseCase;
   /** Where an agy attempt's bare relay is recorded; absent refuses every agy forge head check. */
   readonly resolveRelayTarget?: RelayTargetResolver;
+  /** Where a project's clones are recorded; absent refuses every push that reads from a lane's host. */
+  readonly profileRead?: Pick<ProjectProfileReadPort, 'readProjectProfile'>;
 }
 
 /**
@@ -481,11 +490,45 @@ export interface VerifyHeadDeps {
   readonly readGitHead: typeof readGitHead;
   readonly runGitCommand: (args: readonly string[]) => Promise<string>;
   readonly resolveRelayTarget?: RelayTargetResolver;
+  /** Finds the clone a push reads from; without it nothing is pushed from a lane's host. */
+  readonly resolveLaneClone?: LaneCloneResolver;
 }
 
-/** The recorded route's ssh alias, or null for a local (or absent) route. */
-function recordedSshAliasOf(recordedRoute: RecordedHeadRoute | null): string | null {
-  return recordedRoute !== null && recordedRoute.route === 'ssh' ? recordedRoute.alias : null;
+/**
+ * The host a push reads the commit from: an ssh alias, `null` for this
+ * machine, or `undefined` when the branch needs no push from here. `gh pr
+ * create` (and `push-to-pr`) needs the branch on origin, so a worktree on
+ * another host always is pushed, a recorded local one with the push-origin
+ * flag, and a legacy record when its worktree is not on this machine.
+ */
+function pushSourceHost(
+  recordedRoute: RecordedHeadRoute | null,
+  attempt: AttemptRecord,
+  worktreeSshHost: string | undefined,
+): string | null | undefined {
+  if (recordedRoute === null) {
+    return worktreeSshHost !== undefined && !existsSync(attempt.worktreePath) ? worktreeSshHost : undefined;
+  }
+  if (recordedRoute.route === 'ssh') {
+    return recordedRoute.alias;
+  }
+  return process.env.FLEET_FORGE_PUSH_ORIGIN === '1' ? null : undefined;
+}
+
+/** The names a project's clone may be recorded under for the worktree's host; none for a legacy record. */
+function worktreeHostNames(
+  recorded: AttemptRunnerRecord | null,
+  resolution: Extract<ExecutorForRecordedHostResult, { ok: true }>,
+  hosts: Readonly<Record<string, unknown>> | undefined,
+): string[] {
+  if (resolution.hostSpec === undefined) {
+    return [];
+  }
+  // A record with only an alias resolved to a host whose name is its key in the installation.
+  const resolvedName = Object.entries(hosts ?? {}).find(([, spec]) => spec === resolution.hostSpec)?.[0];
+  return [recorded?.hostName?.trim(), resolution.worktreeHostName, resolvedName].filter(
+    (name): name is string => name !== undefined && name !== '',
+  );
 }
 
 /**
@@ -514,77 +557,43 @@ export function assertUsableWorktreePath(path: string): void {
   }
 }
 
-/**
- * Fetch the verified branch head across from a worktree on another host and
- * push it to origin. An unsafe ssh host refuses before any git command runs.
- */
-export async function fetchAndPushBranchFromSshHost(
-  sshHost: string,
-  worktreePath: () => string,
-  branchRef: string,
-  pushArgs: readonly string[],
-  runGitCommand: (args: readonly string[]) => Promise<string>,
-): Promise<void> {
-  if (!isSafeSshHost(sshHost)) {
-    throw new Error(`Refusing to fetch from unsafe SSH host: '${sshHost}'`);
-  }
-  // The worktree path is read only after the host is accepted, so a changing
-  // or throwing getter can never run ahead of the refusal.
-  const path = worktreePath();
-  assertUsableWorktreePath(path);
-  await runGitCommand(['fetch', '--force', '--', `${sshHost}:${path}`, branchRef]);
-  await runGitCommand(pushArgs);
+/** Where the recorded commit is fetched from, and the executor of the host that holds it. */
+interface LanePushSource {
+  /** Set when the clone is on another host. */
+  readonly sshHost: string | null;
+  readonly executor: CommandExecutorPort;
+  readonly hostNames: readonly string[];
 }
 
 /**
- * A worktree that lives on another host has its branch only on that host's
- * repository; `gh pr create` (and `push-to-pr`, which updates an existing
- * PR's branch) needs the branch on origin, so the verified head is fetched
- * across and pushed before the PR is opened. Only the recorded-ssh, recorded
- * local with the push-origin flag, and legacy-ssh paths seed; every other
- * shape seeds nothing.
+ * Fetch the verified commit from the project's clone on the worktree's host
+ * and push it to origin. The lane folder only has to be a worktree of that
+ * clone; nothing is fetched from it. An unsafe ssh host refuses before any
+ * command runs.
  */
-async function seedOriginIfNeeded(input: {
-  readonly shouldSeedOrigin: boolean;
-  readonly recordedResolved: boolean;
-  readonly recordedSshAlias: string | null;
-  readonly worktreeSshHost: string | undefined;
-  /** Read lazily: never touched before the seeding gate or the host refusal. */
-  readonly worktreePath: () => string;
-  readonly branchRef: string;
-  readonly pushArgs: readonly string[];
-} & Pick<VerifyHeadDeps, 'runGitCommand'>): Promise<void> {
-  const {
-    shouldSeedOrigin,
-    recordedResolved,
-    recordedSshAlias,
-    worktreeSshHost,
-    worktreePath,
-    branchRef,
-    pushArgs,
-    runGitCommand,
-  } = input;
-  if (!shouldSeedOrigin) {
-    return;
+async function pushRecordedCommit(
+  input: {
+    readonly attempt: AttemptRecord;
+    readonly source: LanePushSource;
+    readonly head: string;
+    readonly branchName: string;
+    readonly pushArgs: readonly string[];
+  } & Pick<VerifyHeadDeps, 'runGitCommand' | 'resolveLaneClone'>,
+): Promise<void> {
+  const { attempt, source, head, branchName, pushArgs, runGitCommand, resolveLaneClone } = input;
+  if (source.sshHost !== null && !isSafeSshHost(source.sshHost)) {
+    throw new Error(`Refusing to fetch from unsafe SSH host: '${source.sshHost}'`);
   }
-  if (recordedSshAlias !== null) {
-    await fetchAndPushBranchFromSshHost(recordedSshAlias, worktreePath, branchRef, pushArgs, runGitCommand);
-    return;
+  const { worktreePath } = attempt;
+  assertUsableWorktreePath(worktreePath);
+  const clonePath = (await resolveLaneClone?.(attempt, source.hostNames)) ?? null;
+  if (clonePath === null) {
+    throw new Error(`Refusing to push ${attempt.id}: no clone is recorded for its project on its host`);
   }
-  if (recordedResolved && process.env.FLEET_FORGE_PUSH_ORIGIN === '1') {
-    // A recorded local host: the worktree lives on this machine, so the
-    // orchestrator fetches from the worktree path itself.
-    const localPath = worktreePath();
-    assertUsableWorktreePath(localPath);
-    await runGitCommand(['fetch', '--force', '--', localPath, branchRef]);
-    await runGitCommand(pushArgs);
-    return;
-  }
-  if (!recordedResolved && worktreeSshHost !== undefined && !existsSync(worktreePath())) {
-    // Legacy record: today's fetch across the configured worktree ssh host,
-    // unchanged.
-    await fetchAndPushBranchFromSshHost(worktreeSshHost, worktreePath, branchRef, pushArgs, runGitCommand);
-  }
+  await assertLaneWorktreeOfClone(source.executor, clonePath, worktreePath);
+  const from = source.sshHost === null ? clonePath : `${source.sshHost}:${clonePath}`;
+  await runGitCommand(fetchCommitArgs(from, head, branchName));
+  await runGitCommand(pushArgs);
 }
 
 const HEX_40_PATTERN = /^[0-9a-f]{40}$/;
@@ -765,6 +774,8 @@ export function createVerifyCurrentHeadSha(deps: {
   readonly headRouteForExecutor: typeof headRouteForExecutor;
   /** Whether another host holds this record's worktree; absent means none does. */
   readonly isWorktreeHeldElsewhere?: (recorded: AttemptRunnerRecord) => boolean;
+  /** The installation's hosts by name. */
+  readonly installationHosts?: Readonly<Record<string, unknown>>;
 } & VerifyHeadDeps): (branchName: string, request: ForgeActionRequest) => Promise<string> {
   return async (branchName, request) => {
     const attempt = await deps.attemptRepository.findAttemptById(request.attemptId);
@@ -810,26 +821,25 @@ export function createVerifyCurrentHeadSha(deps: {
       request.kind === 'push-to-pr'
         ? ['push', 'origin', branchRef]
         : ['push', '-f', 'origin', branchRef];
-    const recordedSshAlias = recordedSshAliasOf(recordedRoute);
-    const recordedWantsSeed = recordedResolved
-      ? recordedSshAlias !== null || process.env.FLEET_FORGE_PUSH_ORIGIN === '1'
-      : null;
-    const shouldSeedOrigin =
-      forgeActionPushesBranch(request.kind) &&
-      head === request.expectedHeadSha &&
-      (recordedWantsSeed !== null
-        ? recordedWantsSeed
-        : deps.worktreeSshHost !== undefined || process.env.FLEET_FORGE_PUSH_ORIGIN === '1');
-    await seedOriginIfNeeded({
-      shouldSeedOrigin,
-      recordedResolved,
-      recordedSshAlias,
-      worktreeSshHost: deps.worktreeSshHost,
-      worktreePath: () => attempt.worktreePath,
-      branchRef,
-      pushArgs,
-      runGitCommand: deps.runGitCommand,
-    });
+    if (head !== request.expectedHeadSha) {
+      return head;
+    }
+    const sshHost = pushSourceHost(recordedRoute, attempt, deps.worktreeSshHost);
+    if (sshHost !== undefined) {
+      await pushRecordedCommit({
+        attempt,
+        source: {
+          sshHost,
+          executor: recordedResolution.executor,
+          hostNames: worktreeHostNames(recorded, recordedResolution, deps.installationHosts),
+        },
+        head,
+        branchName,
+        pushArgs,
+        runGitCommand: deps.runGitCommand,
+        resolveLaneClone: deps.resolveLaneClone,
+      });
+    }
     return head;
   };
 }
@@ -1033,6 +1043,15 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
         readGitHead,
         runGitCommand,
         resolveRelayTarget,
+        installationHosts: options?.installation?.hosts,
+        ...(input.profileRead === undefined
+          ? {}
+          : {
+              resolveLaneClone: laneCloneFromProfile({
+                findWorkOrderById: (id) => workOrderRepository.findWorkOrderById(id),
+                profileRead: input.profileRead,
+              }),
+            }),
       }),
     pullRequestRead: forgeRead,
     ...(forgeGithubSection !== undefined

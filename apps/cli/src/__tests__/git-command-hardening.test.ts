@@ -1,13 +1,12 @@
 // Git commands run by the CLI are time-bounded, never prompt, and are never
 // handed a worktree path that git could read as an option.
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect } from 'vitest';
 
 import { runGitCommand } from '../composition.js';
-import {
-  assertUsableWorktreePath,
-  fetchAndPushBranchFromSshHost,
-} from '../composition/work-execution-hosts.js';
+import { fetchCommitArgs } from '../composition/lane-push-source.js';
+import { assertUsableWorktreePath } from '../composition/work-execution-hosts.js';
 
+const HEAD = 'a'.repeat(40);
 const REFUSAL = 'Refusing to fetch from unusable worktree path';
 const UNUSABLE_PATHS = ['', '/srv/work\0tree', '-/srv/worktree', '--upload-pack=x'];
 const PRINT_ENV = ['-c', 'alias.env=!printenv GIT_TERMINAL_PROMPT GIT_SSH_COMMAND', 'env'];
@@ -32,16 +31,6 @@ describe('runGitCommand', () => {
 });
 
 describe('worktree path validation', () => {
-  it('fetchAndPushBranchFromSshHost rejects empty, NUL, and leading-dash worktree paths before calling runGitCommand', async () => {
-    const run = vi.fn(async () => '');
-    for (const path of UNUSABLE_PATHS) {
-      await expect(
-        fetchAndPushBranchFromSshHost('lane-host', () => path, 'a:refs/heads/b', ['push'], run),
-      ).rejects.toThrow(REFUSAL);
-    }
-    expect(run).not.toHaveBeenCalled();
-  });
-
   it('assertUsableWorktreePath rejects empty, NUL and leading-dash paths', () => {
     for (const path of UNUSABLE_PATHS) {
       expect(() => assertUsableWorktreePath(path)).toThrow(REFUSAL);
@@ -49,21 +38,11 @@ describe('worktree path validation', () => {
     expect(() => assertUsableWorktreePath('/srv/work-tree')).not.toThrow();
   });
 
-  it('fetchAndPushBranchFromSshHost passes --force before -- and the remote ref', async () => {
-    const calls: string[][] = [];
-    await fetchAndPushBranchFromSshHost(
-      'lane-host',
-      () => '/srv/worktree',
-      'a:refs/heads/b',
-      ['push', 'origin', 'a:refs/heads/b'],
-      async (args) => {
-        calls.push([...args]);
-        return '';
-      },
-    );
-    expect(calls).toEqual([
-      ['fetch', '--force', '--', 'lane-host:/srv/worktree', 'a:refs/heads/b'],
-      ['push', 'origin', 'a:refs/heads/b'],
-    ]);
+  it('fetchCommitArgs puts every option before -- and refuses a head that is not a full commit id', () => {
+    const args = fetchCommitArgs('lane-host:/srv/clone', HEAD, 'b');
+    expect(args.slice(args.indexOf('--'))).toEqual(['--', 'lane-host:/srv/clone', `${HEAD}:refs/heads/b`]);
+    for (const head of ['HEAD', '', HEAD.slice(1), `-${HEAD.slice(1)}`]) {
+      expect(() => fetchCommitArgs('lane-host:/srv/clone', head, 'b')).toThrow('not a full commit id');
+    }
   });
 });
