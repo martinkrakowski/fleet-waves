@@ -3,10 +3,13 @@
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type {
   CreateLaneRepositoryRequest,
+  LaneRepositoryClone,
   LaneRepositoryFailure,
   LaneRepositoryPort,
   LaneRepositoryTarget,
+  ListLaneBasesRequest,
   ReceiveLaneCommitRequest,
+  RemoveStaleReceivesRequest,
   ReplaceLaneCommitRequest,
 } from '../../application/ports/out/LaneRepositoryPort.out-port.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
@@ -15,6 +18,7 @@ import type { ExecutorForRecordedHostResult } from './ExecutorForHost.helper.js'
 import { normaliseRepositoryUrl } from './GitClonePinning.helper.js';
 import { createLaneRepository } from './LaneRepositoryCreate.helper.js';
 import { DEFAULT_LANE_RECEIVE_LIMITS, LaneRepositoryStop, notKnown, refuse, type LaneReceiveLimits } from './LaneRepositoryGit.helper.js';
+import { listLaneBases, removeStaleReceives } from './LaneRepositoryKept.helper.js';
 import { receiveLaneCommit, replaceLaneCommit } from './LaneRepositoryReceive.helper.js';
 import { readLaneFolderNow, releaseLaneBase, secureLaneWork } from './LaneRepositoryRemove.helper.js';
 import { isCleanAbsolutePath } from './WorktreeRecreateAdapter.adapter.js';
@@ -44,11 +48,16 @@ export function targetIsValid(target: LaneRepositoryTarget): boolean {
     isSafeParkBranchName(branchName) &&
     !isProtectedParkBranchName(branchName) &&
     isCommitId(baseCommit, baseCommit) &&
-    typeof repositoryAddress === 'string' &&
-    normaliseRepositoryUrl(repositoryAddress) !== null &&
-    !HOLDS_PASSWORD.test(repositoryAddress)
+    addressIsValid(repositoryAddress)
   );
 }
+
+function addressIsValid(address: unknown): boolean {
+  return typeof address === 'string' && normaliseRepositoryUrl(address) !== null && !HOLDS_PASSWORD.test(address);
+}
+
+const cloneIsValid = ({ clonePath, repositoryAddress }: LaneRepositoryClone): boolean =>
+  isCleanAbsolutePath(clonePath) && addressIsValid(repositoryAddress);
 
 export class LaneRepositoryAdapter implements LaneRepositoryPort {
   constructor(private readonly options: LaneRepositoryAdapterOptions) {}
@@ -59,11 +68,11 @@ export class LaneRepositoryAdapter implements LaneRepositoryPort {
         throw refuse('invalid-request');
       }
       return createLaneRepository(executor, request, this.limits);
-    });
+    }, targetIsValid);
   }
 
   readLaneFolder(request: LaneRepositoryTarget) {
-    return this.answer(request, (executor) => readLaneFolderNow(executor, request));
+    return this.answer(request, (executor) => readLaneFolderNow(executor, request), targetIsValid);
   }
 
   receiveLaneCommit(request: ReceiveLaneCommitRequest) {
@@ -72,7 +81,7 @@ export class LaneRepositoryAdapter implements LaneRepositoryPort {
         throw refuse('invalid-request');
       }
       return receiveLaneCommit(executor, request, this.limits);
-    });
+    }, targetIsValid);
   }
 
   replaceLaneCommit(request: ReplaceLaneCommitRequest) {
@@ -92,7 +101,7 @@ export class LaneRepositoryAdapter implements LaneRepositoryPort {
         throw refuse('no-new-commit');
       }
       return replaceLaneCommit(executor, request, this.limits);
-    });
+    }, targetIsValid);
   }
 
   secureLaneWork(request: ReceiveLaneCommitRequest) {
@@ -101,23 +110,33 @@ export class LaneRepositoryAdapter implements LaneRepositoryPort {
         throw refuse('invalid-request');
       }
       return secureLaneWork(executor, request, this.limits);
-    });
+    }, targetIsValid);
   }
 
   releaseLaneBase(request: LaneRepositoryTarget) {
-    return this.answer(request, (executor) => releaseLaneBase(executor, request));
+    return this.answer(request, (executor) => releaseLaneBase(executor, request), targetIsValid);
+  }
+
+  listLaneBases(request: ListLaneBasesRequest) {
+    return this.answer(request, (executor) => listLaneBases(executor, request, request.worktreePaths), cloneIsValid);
+  }
+
+  removeStaleReceives(request: RemoveStaleReceivesRequest) {
+    // Only an explicit false deletes.
+    return this.answer(request, (executor) => removeStaleReceives(executor, request, request.dryRun !== false), cloneIsValid);
   }
 
   private get limits(): LaneReceiveLimits {
     return this.options.receiveLimits ?? DEFAULT_LANE_RECEIVE_LIMITS;
   }
 
-  private async answer<T>(
-    request: LaneRepositoryTarget,
+  private async answer<T, R extends LaneRepositoryClone>(
+    request: R,
     work: (executor: CommandExecutorPort) => Promise<T>,
+    isValid: (request: R) => boolean,
   ): Promise<T | LaneRepositoryFailure> {
     try {
-      if (!targetIsValid(request)) {
+      if (!isValid(request)) {
         throw refuse('invalid-request');
       }
       const resolved = this.options.executorForRecordedHost(request.recordedHost);

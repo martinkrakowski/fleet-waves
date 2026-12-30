@@ -29,10 +29,12 @@ const MAX_MAX_AGE_MINUTES = 10_080;
 const DEFAULT_READ_TIMEOUT_MS = 10_000;
 /**
  * Reason codes of failures a manual `conductor run --live` records without the driver having failed:
- * another process held the driver lease, the invocation was misused, or the conductor is disabled.
- * They are counted apart and never as a driver pass or a driver failure.
+ * another process held the driver lease, a renewal of the lease was refused, the invocation was misused,
+ * or the conductor is disabled. They are counted apart and never as a driver pass or a driver failure.
  */
-const NON_DRIVER_REASON_CODES: ReadonlySet<string> = new Set(['driver-lease-held', 'usage-error', 'conductor-disabled']);
+const NON_DRIVER_REASON_CODES: ReadonlySet<string> = new Set([
+  'driver-lease-held', 'driver-lease-refused', 'usage-error', 'conductor-disabled',
+]);
 
 /** Test seams; production defaults are a read-only store under the state directory and the system clock. */
 export interface PassHealthOptions {

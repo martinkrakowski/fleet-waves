@@ -105,23 +105,53 @@ function storedPath(workDir: string, sha: string): string {
   return join(workDir, `result-${sha}.json`);
 }
 
-/** The stored result of one release, or `null` when there is none that can be used. It writes nothing. */
-export function readStoredResult(workDir: string, sha: string): StoredResult | null {
-  if (!STORED_SHA.test(sha)) return null;
-  const text = readSmallFile(storedPath(workDir, sha), MAX_STORED_BYTES);
-  return text === null ? null : decodeStored(text, sha);
+/**
+ * The validated state of the marker of one stored result: only an absent name
+ * is clear; a file, folder, link or entry that cannot be checked is a mark.
+ */
+function isMarkedVoid(path: string): boolean {
+  return entryAt(`${path}.void`) !== 'absent';
 }
 
-/** Removes a file; one that cannot be removed is emptied, and an empty file is no result. */
-function dropFile(path: string): void {
+/**
+ * The stored result of one release, or `null` when there is none that can be used. It writes nothing.
+ *
+ * The marker is looked for before the result file is opened and once more after
+ * it was read: another process may mark a failed replacement while the file is
+ * read, and a result that was marked void is never reused.
+ */
+export function readStoredResult(workDir: string, sha: string): StoredResult | null {
+  if (!STORED_SHA.test(sha)) return null;
+  const path = storedPath(workDir, sha);
+  if (isMarkedVoid(path)) return null;
+  const text = readSmallFile(path, MAX_STORED_BYTES);
+  if (text === null) return null;
+  if (isMarkedVoid(path)) return null;
+  return decodeStored(text, sha);
+}
+
+/** Removes a file; one that cannot be removed is emptied. True only when it is gone or empty. */
+function dropFile(path: string): boolean {
   try {
     rmSync(path, { force: true });
+    return true;
   } catch {
     try {
       closeSync(openSync(path, constants.O_WRONLY | constants.O_TRUNC | constants.O_NOFOLLOW | constants.O_NONBLOCK));
+      return true;
     } catch {
-      // The caller reads again what is left.
+      return false;
     }
+  }
+}
+
+/** Marks a stored result void without following a link; an occupied name is already a mark. */
+function markVoid(path: string): void {
+  try {
+    const { O_CREAT, O_EXCL, O_WRONLY, O_NOFOLLOW, O_NONBLOCK } = constants;
+    closeSync(openSync(`${path}.void`, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_NONBLOCK, 0o600));
+  } catch {
+    // EEXIST or ELOOP means the name is occupied; any other error is also left alone.
   }
 }
 
@@ -134,10 +164,13 @@ function writeStored(workDir: string, stored: StoredResult): boolean {
     if (decodeStored(JSON.stringify(stored), stored.sha) === null) throw new Error('it would read as none');
     writeFileSync(temporary, `${JSON.stringify(stored)}\n`, { mode: 0o600, flag: 'wx' });
     renameSync(temporary, path);
-    return true;
+    dropFile(`${path}.void`);
+    return !isMarkedVoid(path);
   } catch {
     dropFile(temporary);
-    dropFile(path);
+    if (!dropFile(path)) {
+      markVoid(path);
+    }
     return false;
   }
 }

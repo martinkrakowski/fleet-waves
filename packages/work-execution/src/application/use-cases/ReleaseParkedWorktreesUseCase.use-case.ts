@@ -560,8 +560,10 @@ export class ReleaseParkedWorktreesUseCase {
     const first = await this.inspect(context);
     // With the archive switched off again too: a release begun while it was on may have left the worktree without its edits.
     if (!dryRun) {
-      if (first.kind === 'gone' && context.ownLane !== undefined) {
-        // Every sweep asks again, so a release that did not happen after a removal is made up for here.
+      const setAside = first.kind === 'unknown' && first.laneReason === 'lane-set-aside';
+      if ((first.kind === 'gone' || setAside) && context.ownLane !== undefined) {
+        // Every sweep asks again, so a release that did not happen after a removal is made up for here. The same call
+        // puts a folder back that a stopped removal set aside; the next sweep then finds it at its path.
         const kept = await releaseOwnLane(context.ownLane, ownLaneCall);
         if (kept !== null) {
           return refuseLane(kept);
