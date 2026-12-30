@@ -170,6 +170,21 @@ describe('a lane that works in a repository of its own', () => {
     expect(await artifacts.readChangedPaths(env.lane, head, fixed, runner)).toEqual(['work.txt']);
   });
 
+  it('is asked only for its own received heads when an earlier lane had the same path', async () => {
+    const { env, head } = await laneWithWork();
+    await receive(env, head);
+    const at = (day: number) => `2026-10-0${day}T00:00:00.000Z`;
+    const earlier = attemptOf(env, ownFolder(env, head), { id: 'att-0', workOrderId: 'wo-0', createdAtIso: at(1) });
+    const worktree = attemptOf(env, undefined, { id: 'att-w', workOrderId: 'wo-w', createdAtIso: at(2) });
+    const first = attemptOf(env, ownFolder(env, null), { createdAtIso: at(3) });
+    const ask = (records: readonly AttemptRecord[]) => readersOf(env, records).artifacts.readTrackedPaths(env.lane, head, runner);
+    await expect(ask([earlier, worktree, first])).rejects.toMatchObject(NOT_RECEIVED);
+    const received = attemptOf(env, ownFolder(env, head), { createdAtIso: at(3) });
+    const second = attemptOf(env, ownFolder(env, env.base), { id: 'att-2', createdAtIso: at(4) });
+    moveLaneAway(env);
+    expect(await ask([earlier, received, worktree, second])).toContain('work.txt');
+  });
+
   it('is never read in its folder when the clone is unknown, untrusted or without the commit', async () => {
     const { env, head } = await laneWithWork();
     const records = [attemptOf(env, ownFolder(env, head))];
@@ -255,6 +270,30 @@ describe('a lane that works in a worktree', () => {
     ]);
     expect(plain.calls.slice(7).map((argv) => argv.at(3))).toEqual(['fleet-base-tests-read', 'fleet-base-tests-names', 'git', 'git']);
     expect(plain.calls.slice(9)).toEqual([[...pins, 'rev-parse', 'HEAD'], [...pins, 'status', '--porcelain=v1']]);
+  });
+
+  it('is read in its folder when an earlier lane at the same path had a repository of its own', async () => {
+    const { env, head } = await laneWithWork();
+    const before = attemptOf(env, ownFolder(env, head), { id: 'att-0', workOrderId: 'wo-0', createdAtIso: '2026-10-01T00:00:00.000Z' });
+    const now = attemptOf(env, undefined, { createdAtIso: '2026-10-02T00:00:00.000Z' });
+    // The list starts with the record that was changed last, which need not be the newest attempt.
+    for (const records of [[before, now], [now, before]]) {
+      const { calls, executor } = recorder();
+      const { artifacts } = readersOf(env, records, executor, async () => { throw new Error('asked for a clone'); });
+      expect(await artifacts.readTrackedPaths(env.lane, head, runner)).toContain('work.txt');
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toContain(env.lane);
+    }
+  });
+
+  it('is read in its folder without a recorded host when a lane of another host had the same path', async () => {
+    const { env, head } = await laneWithWork();
+    const records = [attemptOf(env, ownFolder(env, head), { id: 'att-0' })];
+    for (const recordedHost of [null, undefined, { ...runner, hostName: null } as unknown as AttemptRunnerRecord]) {
+      const { calls, executor } = recorder();
+      expect(await readersOf(env, records, executor).artifacts.readTrackedPaths(env.lane, head, recordedHost)).toContain('work.txt');
+      expect(calls.map((argv) => argv.includes(env.lane))).toEqual([true]);
+    }
   });
 
   it('is not read when the attempt records cannot be listed', async () => {
