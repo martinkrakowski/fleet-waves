@@ -565,18 +565,43 @@ describe('deriveFeatureProgress', () => {
   });
 
   it('shows only the selected projects, every project for null, and no row for an empty selection', () => {
+    const merged = mergedLaneFacts(['A1']);
     const input = facts({
-      plans: [plan(), { ...plan({ id: 'other', title: 'Other' }), projectId: 'other-project' }],
+      ...merged,
+      plans: [
+        plan(),
+        { ...plan({ id: 'other', title: 'Other' }), projectId: 'other-project', lanes: [lane('B1'), lane('B2')] },
+      ],
     });
     const rowsFor = (options: Parameters<typeof deriveFeatureProgress>[4]) => {
       const result = derive(input, { options });
       if (!result.ok) throw new Error('unexpected refusal: ' + result.reason);
-      return result.progress.featureSets.map((row) => row.featureSetId);
+      return {
+        complete: result.progress.complete,
+        rows: result.progress.featureSets.map(({ featureSetId, status, percentDone, counts }) => ({
+          featureSetId,
+          status,
+          percentDone,
+          counts,
+        })),
+      };
     };
-    expect(rowsFor({})).toEqual(['other', 'web']);
-    expect(rowsFor({ projectIds: null })).toEqual(['other', 'web']);
-    expect(rowsFor({ projectIds: ['other-project'] })).toEqual(['other']);
-    expect(rowsFor({ projectIds: [] })).toEqual([]);
+    const webRow = {
+      featureSetId: 'web',
+      status: 'ready',
+      percentDone: 25,
+      counts: { merged: 1, inFlight: 0, parked: 0, queued: 3, excluded: 0, rollup: 0, totalCounted: 4 },
+    };
+    const otherRow = {
+      featureSetId: 'other',
+      status: 'ready',
+      percentDone: 0,
+      counts: { merged: 0, inFlight: 0, parked: 0, queued: 2, excluded: 0, rollup: 0, totalCounted: 2 },
+    };
+    expect(rowsFor({})).toEqual({ complete: true, rows: [otherRow, webRow] });
+    expect(rowsFor({ projectIds: null })).toEqual({ complete: true, rows: [otherRow, webRow] });
+    expect(rowsFor({ projectIds: ['other-project'] })).toEqual({ complete: true, rows: [otherRow] });
+    expect(rowsFor({ projectIds: [] })).toEqual({ complete: true, rows: [] });
   });
 
   it('refuses a project selection that is not a list of strings with hostile-facts', () => {

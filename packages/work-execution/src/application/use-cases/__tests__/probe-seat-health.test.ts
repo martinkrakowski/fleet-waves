@@ -64,6 +64,7 @@ interface Setup {
   readonly marks?: readonly SeatHealthMark[];
   readonly cleared?: readonly SeatHealthClearedKey[];
   readonly open?: readonly string[];
+  readonly refuseDuplicateRaise?: boolean;
   readonly seats?: () => readonly SeatCatalogSeat[] | null;
   readonly answer?: ProbeSeatKeyResult;
   readonly digest?: (text: string) => string;
@@ -74,7 +75,7 @@ class World {
   revision = 7;
   marks: readonly SeatHealthMark[];
   cleared: readonly SeatHealthClearedKey[];
-  readonly open: Map<string, string>;
+  open: [string, string][];
   readonly trace: Step[] = [];
   readonly probed: ProbeSeatKeyRequest[] = [];
   /** `lastProbeAtIso` of every mark as stored when a probe began. */
@@ -88,7 +89,7 @@ class World {
   constructor(private readonly setup: Setup = {}) {
     this.marks = setup.marks ?? [];
     this.cleared = setup.cleared ?? [];
-    this.open = new Map((setup.open ?? []).map((key) => [kindOf(key), 'open']));
+    this.open = (setup.open ?? []).map((key) => [kindOf(key), 'open']);
   }
 
   get markedKinds(): string[] {
@@ -96,7 +97,11 @@ class World {
   }
 
   get openKinds(): string[] {
-    return [...this.open.keys()].sort();
+    return this.open.map(([kind]) => kind).sort();
+  }
+
+  closeOpen(kind: string): void {
+    this.open = this.open.filter(([held]) => held !== kind);
   }
 
   /** Another writer's save: always on the state as it is. */
@@ -173,15 +178,27 @@ class World {
         this.call<SeatHealthNoticeResult>(
           'raise',
           () => {
-            this.open.set(body.kind, body.summary);
-            return { outcome: 'raised' };
+            const existing = this.open.find(([kind]) => kind === body.kind);
+            if (existing === undefined) {
+              this.open.push([body.kind, body.summary]);
+              return { outcome: 'raised' };
+            }
+            if (this.setup.refuseDuplicateRaise === true) {
+              return { outcome: 'refused', reason: 'conflict' };
+            }
+            existing[1] = body.summary;
+            return { outcome: 'refreshed' };
           },
           refusal,
         ),
       resolve: (kind: string) =>
         this.call<SeatHealthNoticeResult>(
           'resolve',
-          () => ({ outcome: this.open.delete(kind) ? 'resolved' : 'not-found' }),
+          () => {
+            const before = this.open.length;
+            this.closeOpen(kind);
+            return { outcome: this.open.length < before ? 'resolved' : 'not-found' };
+          },
           refusal,
         ),
     });
@@ -337,6 +354,21 @@ describe('ProbeSeatHealthUseCase', () => {
     expect(world.openKinds).toEqual(kindsOf([AGY_KEY]));
   });
 
+  it('reports a refused second raise of the same notice kind as unsettled', async () => {
+    const preOpened = new World({ marks: [mark(AGY_KEY)], open: [AGY_KEY], refuseDuplicateRaise: true });
+    await expect(preOpened.run()).resolves.toEqual({ outcome: 'none', notices: 'unsettled' });
+    expect(preOpened.open).toEqual([[kindOf(AGY_KEY), 'open']]);
+
+    const colliding = new World({
+      marks: [mark(AGY_KEY), mark(SEATLESS_KEY)],
+      digest: () => 'abcdef01',
+      refuseDuplicateRaise: true,
+    });
+    await expect(colliding.run()).resolves.toEqual({ outcome: 'none', notices: 'unsettled' });
+    expect(colliding.open).toHaveLength(1);
+    expect(colliding.open[0]![0]).toBe(seatHealthAttentionKind('abcdef01'));
+  });
+
   it('reports a clear that was stored although the save reported a failure', async () => {
     const world = new World({ marks: [mark(KEY)] });
     let saves = 0;
@@ -382,7 +414,7 @@ describe('ProbeSeatHealthUseCase', () => {
       marks: world.marks.filter(({ key }) => key !== KEY),
       cleared: [...world.cleared.filter(({ key }) => key !== KEY), { key: KEY, clearedAtIso: NOW }],
     });
-    if (!isCutOff) world.open.delete(kindOf(KEY));
+    if (!isCutOff) world.closeOpen(kindOf(KEY));
   };
   const markAgain = (world: World, extra: Partial<SeatHealthMark>): void => {
     const current = world.marks.find(({ key }) => key === KEY);
