@@ -197,8 +197,36 @@ async function checkOriginUrl(
   const urls = run.stdout.replace(/\0$/, '').split('\0');
   const expected = normaliseRepositoryUrl(expectedRepository);
   return urls.length === 1 && expected !== null && normaliseRepositoryUrl(urls[0]!) === expected
-    ? { outcome: 'trusted' }
+    ? await checkOriginInUse(executor, clonePath, timeoutMs, expected)
     : ORIGIN_URL_REFUSED;
+}
+
+/**
+ * The addresses git really uses for `origin`, to fetch and to push: the user's
+ * or the host's configuration can rewrite the configured one or add others
+ * (`insteadOf`, `pushInsteadOf`, `pushurl`, `url`). A rewrite to another form
+ * of the same repository stays trusted. No network.
+ */
+async function checkOriginInUse(
+  executor: CommandExecutorPort,
+  clonePath: string,
+  timeoutMs: number,
+  expected: string,
+): Promise<CloneConfigCheck> {
+  for (const direction of [[], ['--push']]) {
+    const run = await executor.run(
+      pinnedLocalGitArgv(clonePath, ['remote', 'get-url', ...direction, '--all', 'origin']),
+      { timeoutMs, maxBufferBytes: CONFIG_READ_MAX_BUFFER_BYTES },
+    );
+    if (run.exitCode !== 0 || run.error !== undefined) {
+      return { outcome: 'unknown' };
+    }
+    const addresses = run.stdout.replace(/\n$/, '').split('\n');
+    if (addresses.length !== 1 || normaliseRepositoryUrl(addresses[0]!) !== expected) {
+      return ORIGIN_URL_REFUSED;
+    }
+  }
+  return { outcome: 'trusted' };
 }
 
 /**
