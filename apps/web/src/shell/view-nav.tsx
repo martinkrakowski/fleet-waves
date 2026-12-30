@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { closeDrawer } from "./drawer";
 
 // "sample" marks views that show sample data only; Lanes, Projects, Attempt and Questions read the API when configured.
 const VIEWS = [
@@ -171,6 +172,7 @@ export function ViewNav({
             <Link
               key={view.href}
               href={view.href}
+              onClick={() => closeDrawer(document.body)}
               className="sidebar-link"
               data-tooltip={name}
               aria-label={name}

@@ -53,6 +53,9 @@ export async function borrowHistory(executor: CommandExecutorPort, gitDir: strin
   await succeed(executor, ['sh', '-c', BORROW_SCRIPT, 'fleet-borrow', gitDir, clone.objects, clone.shallow], 'borrow');
 }
 
+/** The template is empty, so the lane has no list of its own yet. A clone without a list gives none. */
+const IGNORE_LIST_SCRIPT = '[ -e "$2/info/exclude" ] || exit 0; mkdir -p -- "$1/info" && cat -- "$2/info/exclude" > "$1/info/exclude"';
+
 /** Exit 0: `.git` and its parts are plain, and exactly the clone's objects are borrowed. */
 const OWN_REPOSITORY_SCRIPT =
   'cd -P -- "$1" && [ "$(pwd -P)" = "$1" ] && [ ! -L .git ] && [ -d .git ] || exit 1; ' +
@@ -67,6 +70,20 @@ export function borrowsExactly(executor: CommandExecutorPort, path: string, obje
 
 /** The commit the lane's branch starts at. */
 const startOf = (target: CreateLaneRepositoryRequest): string => target.headCommit ?? target.baseCommit;
+
+/** Whether nothing is changed, staged or added in the folder, and no other repository lies inside. */
+export async function isUnchanged(executor: CommandExecutorPort, path: string): Promise<boolean> {
+  const nested = await nestedRepositoryState(executor, path, LANE_GIT_TIMEOUT_MS);
+  if (nested === 'unknown') {
+    throw notKnown('lane-index-unread');
+  }
+  const status = await succeed(
+    executor,
+    pinnedLocalGitArgv(path, ['--no-optional-locks', 'status', '--porcelain', '--untracked-files=all', STATUS_NESTED_GIT_ARG]),
+    'lane-status',
+  );
+  return nested === 'absent' && status === '';
+}
 
 /** Whether the folder is this lane's repository as it was made: nothing committed, changed or added since. */
 async function isAsMade(
@@ -97,16 +114,7 @@ async function isAsMade(
   if (head.exitCode !== 0 || head.stdout !== `refs/heads/${target.branchName}\n`) {
     return false;
   }
-  const nested = await nestedRepositoryState(executor, path, LANE_GIT_TIMEOUT_MS);
-  if (nested === 'unknown') {
-    throw notKnown('lane-index-unread');
-  }
-  const status = await succeed(
-    executor,
-    pinnedLocalGitArgv(path, ['--no-optional-locks', 'status', '--porcelain', '--untracked-files=all', STATUS_NESTED_GIT_ARG]),
-    'lane-status',
-  );
-  return nested === 'absent' && status === '';
+  return isUnchanged(executor, path);
 }
 
 /** The committer settings the clone carries itself; those of the user or the host reach the lane as before. */
@@ -146,6 +154,7 @@ async function build(
     'init',
   );
   await borrowHistory(executor, `${staging.path}/.git`, clone);
+  await succeed(executor, ['sh', '-c', IGNORE_LIST_SCRIPT, 'fleet-ignore', `${staging.path}/.git`, clone.gitDir], 'ignore-list');
   await succeed(executor, pinnedLocalGitArgv(staging.path, ['remote', 'add', '--', 'origin', target.repositoryAddress]), 'origin');
   await copyCommitter(executor, target.clonePath, staging.path);
   await succeed(executor, pinnedLocalGitArgv(staging.path, ['update-ref', '--stdin']), 'refs', {
