@@ -307,8 +307,9 @@ async function syncOnePullRequest(
     return;
   }
   if (saved.outcome === 'conflict') {
-    // Another observation was stored first: this named read was not applied, and the
-    // stored observation and the owner item stay as they were.
+    // Another observation was stored first: the stored observation and the owner item stay as they
+    // were, and the report says that this read was not applied, as a full sync does.
+    account.problems.add('observation-conflict');
     return;
   }
   if (saved.outcome === 'refused') {
