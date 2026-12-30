@@ -75,6 +75,7 @@ describe('pinned argv builders', () => {
   it('builds a local call with the local environment and the three config pins', () => {
     expect(pinnedLocalGitArgv('/x', ['status'])).toEqual([
       'env', 'GIT_ALLOW_PROTOCOL=none', 'GIT_NO_LAZY_FETCH=1', 'GIT_TERMINAL_PROMPT=0',
+      'GIT_NO_REPLACE_OBJECTS=1', 'GIT_GRAFT_FILE=/nonexistent/fleet-v2-no-grafts',
       'git', '-C', '/x',
       '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.sshCommand=ssh',
       'status',
@@ -86,6 +87,7 @@ describe('pinned argv builders', () => {
     const fetchArgv = pinnedRemoteGitArgv('/x', 'fetch', ['--quiet', 'origin']);
     expect(fetchArgv).toEqual([
       'env', 'GIT_ALLOW_PROTOCOL=file:https:ssh', 'GIT_NO_LAZY_FETCH=1', 'GIT_TERMINAL_PROMPT=0',
+      'GIT_NO_REPLACE_OBJECTS=1', 'GIT_GRAFT_FILE=/nonexistent/fleet-v2-no-grafts',
       'git', '-C', '/x',
       '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.sshCommand=ssh',
       'fetch', '--upload-pack=git-upload-pack', '--no-auto-maintenance', '--no-recurse-submodules',
@@ -100,6 +102,7 @@ describe('pinned argv builders', () => {
     const push = pinnedRemoteGitArgv('/x', 'push', ['origin', 'a'.repeat(40) + ':refs/heads/fleet/run-1']);
     expect(push).toEqual([
       'env', 'GIT_ALLOW_PROTOCOL=file:https:ssh', 'GIT_NO_LAZY_FETCH=1', 'GIT_TERMINAL_PROMPT=0',
+      'GIT_NO_REPLACE_OBJECTS=1', 'GIT_GRAFT_FILE=/nonexistent/fleet-v2-no-grafts',
       'git', '-C', '/x',
       '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.sshCommand=ssh',
       'push', '--receive-pack=git-receive-pack', '--no-verify', '--no-recurse-submodules', '--no-follow-tags', '--no-signed',

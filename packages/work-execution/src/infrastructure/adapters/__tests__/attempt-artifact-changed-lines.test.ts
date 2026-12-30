@@ -147,7 +147,7 @@ describe('AttemptArtifactAdapter.readChangedLineRanges', () => {
     expect(configured.calls).toEqual([]);
     expect(recorded.calls).toEqual([
       [
-        'git', '-C', WORKTREE, '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
+        'git', '-C', WORKTREE, '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '--no-replace-objects',
         'diff', '--unified=0', '--no-color', '--no-renames', '--no-ext-diff', '--no-textconv',
         '--src-prefix=a/', '--dst-prefix=b/', BASE, HEAD, '--',
       ],

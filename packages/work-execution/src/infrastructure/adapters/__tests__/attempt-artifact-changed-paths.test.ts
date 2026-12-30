@@ -40,7 +40,7 @@ function fakeExecutor(respond: (call: RunCall, index: number) => Partial<Command
 const WORKTREE = '/tmp/opencode/wo-example-1/wt-example-1';
 const BASE = 'a'.repeat(40);
 const HEAD = 'b'.repeat(40);
-const HARDENING = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null'];
+const HARDENING = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '--no-replace-objects'];
 
 describe('AttemptArtifactAdapter.readChangedPaths (KF-33a)', () => {
   it('runs one hardened NUL-separated name-only diff and parses the paths', async () => {

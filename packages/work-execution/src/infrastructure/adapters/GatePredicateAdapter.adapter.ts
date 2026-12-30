@@ -423,6 +423,8 @@ const GIT_HARDENING: readonly string[] = [
   'core.fsmonitor=false',
   '-c',
   'core.hooksPath=/dev/null',
+  // Read every commit as it was recorded, whatever replace refs the clone holds.
+  '--no-replace-objects',
 ];
 
 /**

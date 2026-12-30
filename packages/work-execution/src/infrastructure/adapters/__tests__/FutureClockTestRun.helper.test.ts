@@ -29,7 +29,7 @@ class ScriptedExecutor implements CommandExecutorPort {
   ) {}
   public async run(argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> {
     this.calls.push({ argv, options });
-    if (argv[0] !== 'git' || argv[3] !== 'status') {
+    if (argv[0] !== 'git' || argv[4] !== 'status') {
       const result = this.results[this.resultCalls];
       this.resultCalls += 1;
       if (result === undefined) throw new Error('the scripted executor has no result left');
@@ -213,10 +213,10 @@ describe('runFutureClockTests', () => {
     const options = { worktreePath: WORKTREE, baseCommit: BASE_COMMIT, headCommit: HEAD_COMMIT, enabled: true };
     const before = new ScriptedExecutor([changedNames([TEST_FILE]), passing, passing], [WORKTREE_DIRTY]);
     expect(await runFutureClockTests({ executor: before, ...options })).toEqual({ state: 'not-judged', reason: 'worktree-changed' });
-    expect(before.calls.map((call) => call.argv[3])).toEqual(['diff', 'status']);
+    expect(before.calls.map((call) => call.argv[call.argv[0] === 'git' ? 4 : 3])).toEqual(['diff', 'status']);
     const moved = new ScriptedExecutor([changedNames([TEST_FILE]), passing, passing], [WORKTREE_CLEAN, WORKTREE_DIRTY]);
     expect(await runFutureClockTests({ executor: moved, ...options })).toEqual({ state: 'not-judged', reason: 'worktree-changed' });
-    expect(moved.calls.map((call) => call.argv[3])).toEqual(['diff', 'status', 'fleet-future-clock', 'status']);
+    expect(moved.calls.map((call) => call.argv[call.argv[0] === 'git' ? 4 : 3])).toEqual(['diff', 'status', 'fleet-future-clock', 'status']);
     const otherCommit = { ...WORKTREE_CLEAN, stdout: `# branch.oid ${BASE_COMMIT}\0# branch.head main\0` };
     const committed = new ScriptedExecutor([changedNames([TEST_FILE]), passing, passing], [WORKTREE_CLEAN, otherCommit]);
     expect(await runFutureClockTests({ executor: committed, ...options })).toEqual({ state: 'not-judged', reason: 'worktree-changed' });
