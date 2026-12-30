@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -442,6 +443,29 @@ describe('runPullAgent shadow lane.dispatch', () => {
     expect(launch).not.toHaveBeenCalled();
     await runOneJob('lane.dispatch', { ...extra, env: { FLEET_PULL_SHADOW: '1' } }, startJob);
     expect(launch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ jobId: 'attempt-1.p1', worktree }));
+  });
+
+  it('records a started job in its own state directory, so the next agent there does not start it again', async () => {
+    const root = path.join(await realpath(dir), 'started-lanes');
+    const worktree = path.join(root, 'a');
+    await mkdir(path.join(worktree, '.lane'), { recursive: true });
+    await writeFile(path.join(worktree, '.lane', 'brief.md'), 'brief');
+    execFileSync('git', ['init', '-q', worktree]);
+    const runnerScript = path.join(dir, 'real-runner');
+    const text = '#!/bin/sh\necho run >> runs\necho "session started: ses_1 (detached)"\n';
+    await writeFile(runnerScript, text, { mode: 0o700 });
+    const runnerScriptSha256 = createHash('sha256').update(text).digest('hex');
+    const started = path.join(dir, 'started.json');
+    await writeFile(started, JSON.stringify({ worktreeRoots: [root], laneLauncher: { runnerScript, runnerScriptSha256, remotePort: 4166, allowedModels: [LANE_ARGS.seat.model] } }));
+    // With the audit log given by the test, nothing else makes the state directory.
+    await mkdir(path.join(dir, 'started-state'), { mode: 0o700 });
+    const extra = { env: {}, configPath: started, stateDir: path.join(dir, 'started-state'), registeredRepositories: new Set(['org/repo']) };
+    const startJob = { ...LANE_ARGS, worktree, attemptId: 'attempt-1', jobId: 'attempt-1.p1' };
+
+    await runOneJob('lane.dispatch', extra, startJob);
+    await runOneJob('lane.dispatch', extra, startJob);
+    expect(await readFile(path.join(worktree, 'runs'), 'utf8')).toBe('run\n');
+    expect(await readdir(path.join(dir, 'started-state', 'lane-starts'))).toContain(createHash('sha256').update('attempt-1.p1').digest('hex'));
   });
 
   it('stdio bin handler map has no lane.dispatch', () => {
