@@ -207,7 +207,7 @@ describe('a merging run whose pull request was closed unmerged', () => {
     await addMergingRunWithOpenPremerge(world);
     const result = await advance(world);
     expect(world.stats.reads).toHaveLength(2);
-    expect(result).not.toMatchObject({ outcome: 'entered', state: 'stopped' });
+    expect(result).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
   });
 
   it('confirms the close on the very pull request the first read found', async () => {
@@ -229,7 +229,7 @@ describe('a merging run whose pull request was closed unmerged', () => {
     await addMergingRunWithOpenPremerge(world);
     const result = await advance(world);
     expect(world.stats.reads).toHaveLength(2);
-    expect(result).not.toMatchObject({ outcome: 'entered', state: 'stopped' });
+    expect(result).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
   });
 
   it('keeps reconciling when the confirming read answers about another pull request', async () => {
@@ -237,7 +237,25 @@ describe('a merging run whose pull request was closed unmerged', () => {
     await addMergingRunWithOpenPremerge(world);
     const result = await advance(world);
     expect(world.stats.reads).toHaveLength(2);
-    expect(result).not.toMatchObject({ outcome: 'entered', state: 'stopped' });
+    expect(result).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+  });
+
+  it('confirms a close exactly five minutes old and keeps waiting when one millisecond younger', async () => {
+    const world = await makeWorld({ read: closedRead({ closedAtIso: '2026-10-27T09:56:00.000Z' }) });
+    await addMergingRunWithOpenPremerge(world);
+    expect(await advance(world)).toEqual({ outcome: 'entered', state: 'stopped' });
+    expect(world.stats.reads).toHaveLength(2);
+    expect(world.stats.refs).toEqual([
+      { kind: 'branch', branchName: 'wt-example-1' },
+      { kind: 'number', number: 9 },
+    ]);
+    expect(world.stats.stops).toEqual([]);
+
+    const younger = await makeWorld({ read: closedRead({ closedAtIso: '2026-10-27T09:56:00.001Z' }) });
+    await addMergingRunWithOpenPremerge(younger);
+    expect(await advance(younger)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+    expect(younger.stats.reads).toHaveLength(1);
+    expect(younger.stats.stops).toEqual([]);
   });
 
   it('keeps reconciling while the close is young or its time is unreadable', async () => {
@@ -246,7 +264,7 @@ describe('a merging run whose pull request was closed unmerged', () => {
       await addMergingRunWithOpenPremerge(world);
       const result = await advance(world);
       expect(world.stats.reads).toHaveLength(1);
-      expect(result).not.toMatchObject({ outcome: 'entered', state: 'stopped' });
+      expect(result).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
     }
   });
 
@@ -258,7 +276,9 @@ describe('a merging run whose pull request was closed unmerged', () => {
     ]) {
       const world = await makeWorld({ read });
       await addMergingRunWithOpenPremerge(world);
-      expect(await advance(world)).not.toMatchObject({ outcome: 'entered', state: 'stopped' });
+      const result = await advance(world);
+      expect(world.stats.reads).toHaveLength(1);
+      expect(result).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
     }
   });
 
@@ -267,6 +287,6 @@ describe('a merging run whose pull request was closed unmerged', () => {
     await addMergingRunWithOpenPremerge(world);
     const result = await advance(world);
     expect(world.stats.reads).toHaveLength(1);
-    expect(result.outcome).not.toBe('entered');
+    expect(result).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
   });
 });
