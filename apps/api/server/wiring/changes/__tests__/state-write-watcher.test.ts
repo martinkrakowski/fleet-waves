@@ -69,6 +69,12 @@ describe('StateWriteWatcher', () => {
     return { mtimeMs: s.mtimeMs, size: s.size, ino: s.ino };
   }
 
+  async function flushMicrotasks(): Promise<void> {
+    for (let i = 0; i < 10; i += 1) {
+      await Promise.resolve();
+    }
+  }
+
   it('the first tick on an existing file gives no resync', async () => {
     const target = path.resolve(path.join(dir, 'attempts.json'));
     await fs.writeFile(target, JSON.stringify([]), 'utf8');
@@ -315,6 +321,240 @@ describe('StateWriteWatcher', () => {
       expect(tickSpy).toHaveBeenCalledTimes(2);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('start() baselines watched files with a custom stat before scheduling the interval', async () => {
+    const target = path.resolve(path.join(dir, 'attempts.json'));
+    await fs.writeFile(target, JSON.stringify([]), 'utf8');
+    vi.useFakeTimers();
+    try {
+      const stamp: FileStamp = { mtimeMs: 1, size: 2, ino: 3 };
+      let resolveBaseline: ((value: FileStamp) => void) | undefined;
+      const stat = vi.fn(
+        () =>
+          new Promise<FileStamp>((resolve) => {
+            resolveBaseline = resolve;
+          }),
+      );
+      const feed = new ChangeFeed({ streamId: 'stream' });
+      const watcher = new StateWriteWatcher({
+        feed,
+        files: [target],
+        intervalMs: 100,
+        stat,
+      });
+      const tickSpy = vi.spyOn(watcher, 'tick').mockResolvedValue(undefined);
+      watcher.start();
+      expect(stat).toHaveBeenCalledTimes(1);
+      expect(stat).toHaveBeenCalledWith(target);
+      vi.advanceTimersByTime(200);
+      expect(tickSpy).not.toHaveBeenCalled();
+      resolveBaseline?.(stamp);
+      await flushMicrotasks();
+      vi.advanceTimersByTime(200);
+      expect(tickSpy).toHaveBeenCalledTimes(2);
+      watcher.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('start() with a custom stat is idempotent and stop() before baseline settles schedules no interval', async () => {
+    vi.useFakeTimers();
+    try {
+      const target = path.resolve(path.join(dir, 'attempts.json'));
+      let resolveFirst: ((value: FileStamp) => void) | undefined;
+      const stat = vi
+        .fn<() => Promise<FileStamp>>()
+        .mockImplementationOnce(
+          () =>
+            new Promise<FileStamp>((resolve) => {
+              resolveFirst = resolve;
+            }),
+        )
+        .mockResolvedValueOnce({ mtimeMs: 2, size: 3, ino: 4 });
+      const feed = new ChangeFeed({ streamId: 'stream' });
+      const watcher = new StateWriteWatcher({
+        feed,
+        files: [target],
+        intervalMs: 100,
+        stat,
+      });
+      const tickSpy = vi.spyOn(watcher, 'tick').mockResolvedValue(undefined);
+      watcher.start();
+      watcher.start();
+      expect(stat).toHaveBeenCalledTimes(1);
+      watcher.stop();
+      resolveFirst?.({ mtimeMs: 1, size: 2, ino: 3 });
+      await flushMicrotasks();
+      vi.advanceTimersByTime(200);
+      expect(tickSpy).not.toHaveBeenCalled();
+      watcher.start();
+      expect(stat).toHaveBeenCalledTimes(2);
+      await flushMicrotasks();
+      vi.advanceTimersByTime(200);
+      expect(tickSpy).toHaveBeenCalledTimes(2);
+      watcher.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('waits for a deferred custom-stat baseline of a missing file before scheduling or ticking', async () => {
+    vi.useFakeTimers();
+    try {
+      const target = path.resolve(path.join(dir, 'missing.json'));
+      let resolveBaseline: ((value: FileStamp | null) => void) | undefined;
+      let calls = 0;
+      const stat = vi.fn((file: string): Promise<FileStamp | null> => {
+        calls += 1;
+        if (calls === 1) {
+          expect(file).toBe(target);
+          return new Promise<FileStamp | null>((resolve) => {
+            resolveBaseline = resolve;
+          });
+        }
+        return Promise.resolve({ mtimeMs: 2, size: 3, ino: 4 });
+      });
+      const feed = new ChangeFeed({ streamId: 'stream' });
+      const watcher = new StateWriteWatcher({
+        feed,
+        files: [target],
+        intervalMs: 100,
+        stat,
+      });
+      watcher.start();
+      expect(stat).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(200);
+      expect(stat).toHaveBeenCalledTimes(1);
+      const manualTick = watcher.tick();
+      await flushMicrotasks();
+      expect(stat).toHaveBeenCalledTimes(1);
+      resolveBaseline?.(null);
+      await manualTick;
+      expect(stat).toHaveBeenCalledTimes(2);
+      watcher.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a tick waiting on a startup baseline compares against the baseline of the current start', async () => {
+    const target = path.resolve(path.join(dir, 'attempts.json'));
+    const before: FileStamp = { mtimeMs: 10, size: 1, ino: 100 };
+    const after: FileStamp = { mtimeMs: 20, size: 2, ino: 200 };
+    // The stat calls are the two startup baselines, then the samples of the
+    // ticks. A sample is settled as soon as it appears, so a sample taken
+    // under a replaced baseline is settled before the baseline of the current
+    // start and the foreign write it sees is the one under test.
+    const resolvers: Array<(value: FileStamp | null) => void> = [];
+    const settled = new Set<number>();
+    const stat = vi.fn(
+      (): Promise<FileStamp | null> =>
+        new Promise<FileStamp | null>((resolve) => {
+          resolvers.push(resolve);
+        }),
+    );
+    const feed = new ChangeFeed({ streamId: 'stream' });
+    const watcher = new StateWriteWatcher({
+      feed,
+      files: [target],
+      intervalMs: 60_000,
+      stat,
+    });
+    async function settleSamples(): Promise<void> {
+      for (let index = 0; index < resolvers.length; index += 1) {
+        if (index >= 2 && !settled.has(index)) {
+          settled.add(index);
+          resolvers[index]?.(after);
+        }
+      }
+      await flushMicrotasks();
+    }
+    try {
+      watcher.start();
+      const tickPromise = watcher.tick();
+      await flushMicrotasks();
+
+      // The watcher is stopped and started again while the tick waits for the
+      // first baseline; the second start installs a new baseline.
+      watcher.stop();
+      watcher.start();
+
+      // The first baseline settles with the stamp of the file before the
+      // foreign write.
+      resolvers[0]?.(before);
+      await flushMicrotasks();
+      await settleSamples();
+
+      // The baseline of the current start settles with the same stamp.
+      resolvers[1]?.(before);
+      await flushMicrotasks();
+      await settleSamples();
+      await tickPromise;
+
+      // The next tick confirms the suspect and reports the foreign write.
+      const confirmPromise = watcher.tick();
+      await flushMicrotasks();
+      await settleSamples();
+      await confirmPromise;
+
+      const snapshot = feed.read('stream:0');
+      expect(snapshot.kind).toBe('entries');
+      if (snapshot.kind === 'entries') {
+        expect(snapshot.entries.map((entry) => entry.kind)).toEqual(['resync']);
+      }
+    } finally {
+      watcher.stop();
+    }
+  });
+
+  it('start() counts non-ENOENT baseline failures from a custom stat and still baselines other files', async () => {
+    const good = path.resolve(path.join(dir, 'good.json'));
+    const failing = path.resolve(path.join(dir, 'failing.json'));
+    const missing = path.resolve(path.join(dir, 'missing.json'));
+    await fs.writeFile(good, '[]', 'utf8');
+    await fs.writeFile(failing, '[]', 'utf8');
+    let phase: 'baseline' | 'tick' = 'baseline';
+    const stat = vi.fn(async (file: string): Promise<FileStamp | null> => {
+      if (phase === 'baseline' && file === failing) {
+        throw new Error('custom stat failed');
+      }
+      if (phase === 'baseline' && file === missing) {
+        throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      }
+      try {
+        const s = await fs.stat(file);
+        return { mtimeMs: s.mtimeMs, size: s.size, ino: s.ino };
+      } catch (error: unknown) {
+        if ((error as { code?: string }).code === 'ENOENT') {
+          return null;
+        }
+        throw error;
+      }
+    });
+    const feed = new ChangeFeed({ streamId: 'stream' });
+    const watcher = new StateWriteWatcher({
+      feed,
+      files: [good, failing, missing],
+      intervalMs: 60_000,
+      stat,
+    });
+    try {
+      watcher.start();
+      await flushMicrotasks();
+      expect(watcher.statFailures).toBe(1);
+      phase = 'tick';
+      await watcher.tick();
+      await watcher.tick();
+      const snapshot = feed.read('stream:0');
+      expect(snapshot.kind).toBe('entries');
+      if (snapshot.kind === 'entries') {
+        expect(snapshot.entries.map((entry) => entry.kind)).toEqual(['resync']);
+      }
+    } finally {
+      watcher.stop();
     }
   });
 });

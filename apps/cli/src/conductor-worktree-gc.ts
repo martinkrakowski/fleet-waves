@@ -273,6 +273,8 @@ export interface WorktreeGcInput {
   readonly skipGateJobs?: boolean;
   /** True for every batch after the first of a manual sweep: the release and extra-root passes run once per command. */
   readonly skipParkedRelease?: boolean;
+  /** True for every batch of a manual sweep: the extra-root pass runs once, in the final batch with a fresh deadline. */
+  readonly skipExtraRoots?: boolean;
   /**
    * True for the driver's own sweep while the lane archive is on: archiving parked lanes takes seconds each, so it is
    * left to the hourly job and never lengthens a pass.
@@ -630,7 +632,7 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
   // The opt-in extra roots: worktrees outside the conductor pool, removed only when every guard holds.
   let extraRoots: ExtraRootsSummary | WorktreeGcSkippedPass | null = null;
   const extraConfigured = reaper.worktrees.extraRoots ?? [];
-  if (reaper.enabled && extraConfigured.length > 0 && input.skipParkedRelease !== true) {
+  if (reaper.enabled && extraConfigured.length > 0 && input.skipExtraRoots !== true) {
     const skipped = reapUnfinished ? skip('reap-unfinished') : await skippedPass(input);
     const spent = removedSoFar + removedByIdle + (orphanWorktrees?.outcome === 'completed' ? orphanWorktrees.removed : 0);
     const bound = input.maxRemovals === undefined ? undefined : Math.max(0, input.maxRemovals - spent);
@@ -1969,6 +1971,39 @@ function mergeOutcomes(
 export const WORKTREE_GC_MANUAL_BATCH_MS = 120_000;
 
 /**
+ * The input of the final extra-root batch: no removal carried over, a fresh
+ * deadline (the full batch budget again), and a renew that stops when the
+ * command was signalled and otherwise renews the gate's lease.
+ */
+function finalExtraRootsBatchInput(
+  input: {
+    readonly runtime: FleetCliRuntime;
+    readonly reaper: ResolvedConductorReaperPolicy;
+    readonly nowIso: () => string;
+    readonly gate: WorktreeGcGate;
+    readonly shouldStop?: () => boolean;
+    readonly extraRootHost?: ExtraRootHost;
+  },
+  leaseMs: number,
+): WorktreeGcInput {
+  return {
+    runtime: input.runtime,
+    reaper: input.reaper,
+    nowIso: input.nowIso(),
+    dryRun: false,
+    maxRemovals: WORKTREE_GC_MAX_REMOVALS,
+    deadlineAtMs: Date.now() + WORKTREE_GC_MANUAL_BATCH_MS - WORKTREE_GC_PRE_DEADLINE_MS,
+    ...(input.extraRootHost === undefined ? {} : { extraRootHost: input.extraRootHost }),
+    renew: async () => {
+      if (input.shouldStop?.() === true) {
+        return false;
+      }
+      return input.gate.renew(Date.parse(input.nowIso()), leaseMs);
+    },
+  };
+}
+
+/**
  * A live manual sweep in bounded batches: the lease is renewed before every
  * batch (and lasts only one batch plus a call timeout), and the loop stops
  * the moment the lease is gone, so a long backlog never outlives its lease.
@@ -1981,6 +2016,8 @@ export async function sweepInBatches(input: {
   readonly maxBatches?: number;
   /** GCW4: true once the command was signalled; no further batch or candidate starts. */
   readonly shouldStop?: () => boolean;
+  /** The extra-root pass's host (git, /proc, filesystem); tests only; production uses the real one. */
+  readonly extraRootHost?: ExtraRootHost;
 }): Promise<WorktreeGcSummary> {
   const leaseMs = WORKTREE_GC_MANUAL_BATCH_MS + WORKTREE_GC_CALL_TIMEOUT_MS;
   let total: WorktreeGcSummary | null = null;
@@ -1999,10 +2036,13 @@ export async function sweepInBatches(input: {
       dryRun: false,
       maxRemovals: WORKTREE_GC_MAX_REMOVALS,
       skipParkedRelease: batch > 0,
+      // The extra roots run once, after the main loop, so an earlier batch cannot spend their turn.
+      skipExtraRoots: true,
       // One gate-job sweep per command, so what a command removes is bounded however many batches it runs.
       skipGateJobs: total !== null && total.gateJobs !== null && total.gateJobs.outcome !== 'skipped',
       gateJobsFirst: true,
       gateJobMaxRemovals: GATE_JOB_GC_COMMAND_MAX_REMOVALS,
+      ...(input.extraRootHost === undefined ? {} : { extraRootHost: input.extraRootHost }),
       renewFor: async (ms) => (input.shouldStop?.() === true ? false : input.gate.renew(Date.parse(input.nowIso()), ms)),
       deadlineAtMs: Date.now() + WORKTREE_GC_MANUAL_BATCH_MS - WORKTREE_GC_PRE_DEADLINE_MS,
       skipRunIds: [...new Set([...memoSkips, ...(total?.refusedRunIds ?? [])])].slice(0, 4096),
@@ -2035,6 +2075,31 @@ export async function sweepInBatches(input: {
       break;
     }
     cursor = next;
+  }
+  // The extra roots: one final pass with a fresh deadline, so the earlier batches cannot spend their turn. It runs
+  // only when the main sweep completed a removal batch under a lease the gate still renews.
+  const totalAfterMain = total;
+  const extraRootsConfigured =
+    input.reaper.enabled && (input.reaper.worktrees.extraRoots ?? []).length > 0;
+  if (
+    extraRootsConfigured &&
+    totalAfterMain !== null &&
+    totalAfterMain.runWorktrees.outcome === 'reaped' &&
+    !leaseLost &&
+    input.shouldStop?.() !== true
+  ) {
+    const extraRoots = (await input.gate.renew(Date.parse(input.nowIso()), leaseMs))
+      ? await sweepExtraRootsPass(finalExtraRootsBatchInput(input, leaseMs), WORKTREE_GC_MAX_REMOVALS)
+      : ({ outcome: 'skipped', reason: 'lease-lost' } as const);
+    const needsRetry =
+      extraRoots.outcome === 'unknown' ||
+      extraRoots.outcome === 'skipped' ||
+      (extraRoots.outcome === 'completed' && extraRoots.capped);
+    total = {
+      ...totalAfterMain,
+      extraRoots,
+      ...(needsRetry ? { retrySoon: true } : {}),
+    };
   }
   if (total?.overdue !== undefined && input.shouldStop?.() !== true) {
     await raiseOverdueAttention(input.runtime, total.overdue);
