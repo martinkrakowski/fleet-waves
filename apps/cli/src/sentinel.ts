@@ -1141,7 +1141,7 @@ export function composeSentinelRun(
   const advisoryStore =
     stateDir === undefined || stateDir.trim() === ''
       ? undefined
-      : new AdvisoryStoreAdapter({ stateDir, readOnly: true });
+      : new AdvisoryStoreAdapter({ stateDir, readOnly: true, requireDirectory: true });
   const nowMs = (): number => Date.now();
   const passNowMs = (): number => (options.now === undefined ? Date.now() : Date.parse(options.now()));
   const unavailable = { unavailable: true } as const;

@@ -62,6 +62,11 @@ export interface AdvisoryStoreAdapterOptions {
   readonly maxBytes?: number;
   readonly maxRecords?: number;
   readonly readOnly?: boolean;
+  /**
+   * Read an absent state or sentinel directory as `missing-directory`, not as an empty store. Such a store is
+   * read-only: a save would have to create the directory it asks for.
+   */
+  readonly requireDirectory?: boolean;
   /** The runtime's Proxy detector; injected so domain validation never defaults to a lying detector. */
   readonly isProxy?: IsProxy;
 }
@@ -134,6 +139,7 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
   private readonly maxBytes: number;
   private readonly maxRecords: number;
   private readonly readOnly: boolean;
+  private readonly requireDirectory: boolean;
   private readonly isProxy: IsProxy;
   private memoryRecords: readonly AdvisoryConditionRecord[] = Object.freeze([]);
   private memoryRevision = 0;
@@ -144,7 +150,8 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
     this.lockTimeoutMs = boundedPositive(options.lockTimeoutMs, DEFAULT_LOCK_TIMEOUT_MS);
     this.maxBytes = boundedPositive(options.maxBytes, DEFAULT_MAX_BYTES);
     this.maxRecords = boundedPositive(options.maxRecords, DEFAULT_MAX_RECORDS, MAX_RECORDS_LIMIT);
-    this.readOnly = options.readOnly === true;
+    this.requireDirectory = options.requireDirectory === true;
+    this.readOnly = options.readOnly === true || this.requireDirectory;
     this.isProxy = options.isProxy ?? types.isProxy;
   }
 
@@ -256,12 +263,18 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
 
   private async loadFromDisk(): Promise<AdvisoryStoreLoadResult> {
     let bytes: Buffer;
-    if ((await this.directoryState()) === 'unsafe') {
-      return { outcome: 'unreadable', reasonCode: 'unsafe-directory' };
+    const refusal = await this.directoryRefusal();
+    if (refusal !== null) {
+      return { outcome: 'unreadable', reasonCode: refusal };
     }
     try {
       const read = await readBoundedStoreBytes(this.targetPath(), this.maxBytes);
       if (read.status === 'missing') {
+        // The directory may have gone between the check and the read.
+        const gone = this.requireDirectory ? await this.directoryRefusal() : null;
+        if (gone !== null) {
+          return { outcome: 'unreadable', reasonCode: gone };
+        }
         return { outcome: 'loaded', records: Object.freeze([]) as readonly AdvisoryConditionRecord[], revision: 0 };
       }
       if (read.status === 'not-regular-file') {
@@ -392,6 +405,13 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
     const directory = join(this.stateDir as string, 'sentinel');
     await mkdir(directory, { recursive: true, mode: 0o700 });
     await chmod(directory, 0o700);
+  }
+
+  /** Why the directory cannot be read: unsafe, or absent when the caller requires it. */
+  private async directoryRefusal(): Promise<'unsafe-directory' | 'missing-directory' | null> {
+    const state = await this.directoryState();
+    if (state === 'unsafe') return 'unsafe-directory';
+    return state === 'absent' && this.requireDirectory ? 'missing-directory' : null;
   }
 
   /** The `sentinel` directory below the state directory: absent, a real directory, or unsafe (a link or not a directory). */
