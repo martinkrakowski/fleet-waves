@@ -54,6 +54,13 @@ describe('gate progress', () => {
     expect(gateProgressEntryFor({ prefix: P0, jobRefs: ['hash-c900'], commandNames: NAMES })).toBeNull();
   });
 
+  it('shows the parts of a split test command as that command', () => {
+    const names = ['command 1: scan', 'command 2: yarn test', 'command 3: yarn test:bin'];
+    expect(progress(P0, ['h-c51', 'h-c53'], names).detail).toBe('1 3 command%202%3A%20yarn%20test');
+    expect(progress(P0, ['h-c152', 'h-c2'], names).detail).toBe('1 3 command%202%3A%20yarn%20test 1');
+    expect(gateProgressEntryFor({ prefix: P0, jobRefs: ['h-c51'], commandNames: NAMES })).toBeNull();
+  });
+
   it('shows "command 4 of 5" when three of five commands are done', () => {
     const e = progress(P0, ['hash-c3'], NAMES, '2026-12-11T11:11:11.000Z');
     expect(e.id).toBe(`${P0}progress:3`);

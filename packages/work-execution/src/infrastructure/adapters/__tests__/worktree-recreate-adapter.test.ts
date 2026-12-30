@@ -90,6 +90,32 @@ describe('readRefHead', () => {
     const ws = workspaceOver(new Recording(new LocalExecutor(), (argv) => (argv.includes('rev-parse') ? failed : null)));
     expect((await ws.readRefHead({ clonePath: env.clone, branchName: BRANCH, recordedHost: HOST })).outcome).toBe('unknown');
   });
+  const refFile = (env: Env): string => path.join(env.clone, '.git', 'refs', 'heads', BRANCH);
+  const damages: ReadonlyArray<readonly [string, (env: Env) => void]> = [
+    ['is empty', (env) => writeFileSync(refFile(env), '')],
+    ['holds no commit id', (env) => writeFileSync(refFile(env), 'garbage\n')],
+    ['cannot be read', (env) => chmodSync(refFile(env), 0o000)],
+    ['names a commit the clone does not have', (env) => writeFileSync(refFile(env), '1'.repeat(40) + '\n')],
+  ];
+  it.each(damages)('answers unknown, not absent, for a branch whose file %s', async (_, damage) => {
+    const env = setup();
+    damage(env);
+    const ws = workspaceOver(local());
+    expect(await ws.readRefHead({ clonePath: env.clone, branchName: BRANCH, recordedHost: HOST })).toEqual({ outcome: 'unknown', reason: 'ref-unreadable' });
+    const recreated = await ws.createWorktreeFromRef({
+      clonePath: env.clone, worktreeRoot: env.root, worktreePath: env.worktree, branchName: BRANCH, expectedHead: env.head, recordedHost: HOST,
+    });
+    expect(recreated).toEqual({ outcome: 'unknown', reason: 'ref-unreadable' });
+    expect(existsSync(env.worktree)).toBe(false);
+  });
+  it.each([
+    ['still calls a branch absent when git is too old to tell', { ...failed, exitCode: 129, error: undefined }, { outcome: 'read', headSha: null }],
+    ['answers unknown when the second question gets no answer', failed, { outcome: 'unknown', reason: 'read-failed' }],
+  ])('%s', async (_, second, expected) => {
+    const env = setup();
+    const ws = workspaceOver(new Recording(new LocalExecutor(), (argv) => (argv.includes('show-ref') ? second : null)));
+    expect(await ws.readRefHead({ clonePath: env.clone, branchName: 'fleet/run-gone', recordedHost: HOST })).toEqual(expected);
+  });
   it('refuses an unsafe branch or relative clone with no command run', async () => {
     const rec = local();
     const ws = workspaceOver(rec);
