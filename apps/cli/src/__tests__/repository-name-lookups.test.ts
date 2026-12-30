@@ -167,6 +167,16 @@ describe('repository name lookups', () => {
     expect(findShadowGrantRepositoryEntry([nonShadow], repository)).toBeUndefined();
   });
 
+  it('picks a shadow earlier entry beside a non-shadow current entry in either order', () => {
+    const earlier = entry(OWNER, EARLIER_REPO);
+    const nonShadow = entry(OWNER, CURRENT_REPO, { shadow: false });
+    const repository = { owner: OWNER, repo: CURRENT_REPO };
+    // The shadow filter runs before the name selection: the non-shadow current
+    // entry is no coverage source, so the earlier shadow entry is what answers.
+    expect(findShadowGrantRepositoryEntry([earlier, nonShadow], repository)?.repo).toBe(EARLIER_REPO);
+    expect(findShadowGrantRepositoryEntry([nonShadow, earlier], repository)?.repo).toBe(EARLIER_REPO);
+  });
+
   it('an unlisted repository is still refused', async () => {
     const unlisted = entry('someone-else', 'another-repo', { landAdoption: 'shadow' });
     const repository = { owner: OWNER, repo: CURRENT_REPO };
@@ -192,6 +202,27 @@ describe('repository name lookups', () => {
 
     for (const lookAlike of lookAlikes) {
       const land = await runLand([lookAlike]);
+      expect(land.json).toEqual({ outcome: 'refused', reason: 'land-adoption-off', wrote: false });
+
+      expect(await attestationCiRule(makeRuntime([lookAlike]))).toEqual({ mustPass: ['gate'] });
+
+      const decide = await runDecide([lookAlike], `${OWNER}/${CURRENT_REPO}`);
+      expect(decide.result).toEqual({ outcome: 'refused', reasonCode: 'repository-not-configured', journalKey: null });
+
+      expect(findShadowGrantRepositoryEntry([lookAlike], repository)).toBeUndefined();
+    }
+  });
+
+  it('refuses look-alike names of the earlier repository name', async () => {
+    const lookAlikes = [
+      entry(OWNER, 'fleet-v22', { landAdoption: 'shadow' }),
+      entry(`${OWNER}i`, EARLIER_REPO, { landAdoption: 'shadow' }),
+    ];
+    const repository = { owner: OWNER, repo: CURRENT_REPO };
+
+    for (const lookAlike of lookAlikes) {
+      const land = await runLand([lookAlike]);
+      expect(land.code).toBe(1);
       expect(land.json).toEqual({ outcome: 'refused', reason: 'land-adoption-off', wrote: false });
 
       expect(await attestationCiRule(makeRuntime([lookAlike]))).toEqual({ mustPass: ['gate'] });
