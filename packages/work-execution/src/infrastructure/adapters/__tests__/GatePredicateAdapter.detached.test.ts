@@ -144,7 +144,7 @@ class HybridExecutor implements CommandExecutorPort {
       return answer;
     }
     if (argv[0] === 'test') return ok('');
-    if (argv[0] === 'git') {
+    if (argv.includes('git')) {
       this.gitCalls += 1;
       if (argv.includes('rev-parse') && argv.includes('HEAD') && this.headQueue.length > 0) {
         return ok((this.headQueue.shift() as string) + '\n');
@@ -482,7 +482,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     let failGit = false;
     executor = Object.assign(real, {
       run: async (argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> => {
-        if (failGit && argv[0] === 'git') {
+        if (failGit && argv.includes('git')) {
           return { exitCode: 255, signal: null, stdout: '', stderr: 'ssh: connection reset' };
         }
         return HybridExecutor.prototype.run.call(real, argv, options);

@@ -7,6 +7,7 @@
  */
 
 import { createHash, createHmac } from 'node:crypto';
+import { RECORDED_OBJECTS_GIT_ENV_VARS } from '../GitClonePinning.helper.js';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
@@ -436,8 +437,10 @@ describe("GatePredicateAdapter", () => {
     expect(executor.argvRecords.filter((argv) => argv[0] === 'sh')).toEqual([
       ['sh', '-c', 'cd -- "$1" && shift && exec "$@"', 'fleet-gate', WORKTREE, 'corepack', 'yarn', 'build'],
     ]);
-    for (const argv of executor.argvRecords.filter((record) => record[0] === 'git')) {
-      expect(argv.slice(0, 7)).toEqual([
+    for (const argv of executor.argvRecords.filter((record) => record.includes('git'))) {
+      expect(argv.slice(0, 1 + RECORDED_OBJECTS_GIT_ENV_VARS.length + 7)).toEqual([
+        'env',
+        ...RECORDED_OBJECTS_GIT_ENV_VARS,
         'git',
         '-C',
         WORKTREE,
@@ -2316,9 +2319,8 @@ describe('GatePredicateAdapter owned paths and expected artifacts (OWN1b)', () =
     expect(
       executor.argvRecords.some(
         (argv) =>
-          argv[0] === "git" &&
-          argv[1] === "-C" &&
-          argv[2] === detachedWorktreePath &&
+          argv.includes("git") &&
+          argv[argv.indexOf("-C") + 1] === detachedWorktreePath &&
           argv.includes("rev-parse") &&
           argv.includes("HEAD"),
       ),
@@ -2326,9 +2328,8 @@ describe('GatePredicateAdapter owned paths and expected artifacts (OWN1b)', () =
     expect(
       executor.argvRecords.some(
         (argv) =>
-          argv[0] === "git" &&
-          argv[1] === "-C" &&
-          argv[2] === detachedWorktreePath &&
+          argv.includes("git") &&
+          argv[argv.indexOf("-C") + 1] === detachedWorktreePath &&
           argv.includes("merge-base"),
       ),
     ).toBe(true);

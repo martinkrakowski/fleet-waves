@@ -54,7 +54,7 @@ class FakeHost implements CommandExecutorPort {
   }
 
   async run(argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> {
-    if (argv[0] === 'git') {
+    if (argv.includes('git')) {
       if (argv.includes('rev-parse')) return ok(HEAD + '\n');
       if (argv.includes('rev-list')) return ok('1\n');
       return ok('');

@@ -206,7 +206,7 @@ describe('GatePredicateAdapter environment install tail (CB1b)', () => {
 
     const crashing: CommandExecutorPort = {
       async run(argv: readonly string[]): Promise<CommandRunResult> {
-        if (argv[0] === 'git') {
+        if (argv.includes('git')) {
           return { exitCode: 0, signal: null, stdout: '', stderr: '', ...happyGit(argv) };
         }
         if (argv[0] === 'test') {
@@ -254,7 +254,7 @@ describe('GatePredicateAdapter environment install tail (CB1b)', () => {
   it('throwing stdout getter does not crash install tail', async () => {
     const hostile: CommandExecutorPort = {
       async run(argv: readonly string[]): Promise<CommandRunResult> {
-        if (argv[0] === 'git') {
+        if (argv.includes('git')) {
           return { exitCode: 0, signal: null, stdout: '', stderr: '', ...happyGit(argv) };
         }
         if (argv[0] === 'test') {
