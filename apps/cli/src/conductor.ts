@@ -2398,10 +2398,15 @@ async function streamDryRunStoreFile(sourceFile: FileHandle, destination: string
   const destinationFile = await fsOpen(destination, 'wx');
   try {
     if (stat.size > 0) {
-      await pipeline(
-        sourceFile.createReadStream({ start: 0, end: stat.size - 1 }),
-        destinationFile.createWriteStream(),
-      );
+      const sourceStream = sourceFile.createReadStream({ start: 0, end: stat.size - 1 });
+      const destinationStream = destinationFile.createWriteStream();
+      await pipeline(sourceStream, destinationStream);
+      // A stream that ends at an early end of file resolves cleanly, so the
+      // copied counts are the only witness of a source that shrank after the
+      // inspection: the copy is refused unless it moved every inspected byte.
+      if (sourceStream.bytesRead !== stat.size || destinationStream.bytesWritten !== stat.size) {
+        throw new Error('the dry-run state store source shrank during copy');
+      }
     }
   } finally {
     await destinationFile.close();
