@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
+import { ROUTES, routeFor } from "../../shell/route-facts";
 import {
   MAX_FRAME_BYTES,
   parseTailFrame,
@@ -206,7 +207,25 @@ describe("Console page wiring", () => {
     const entry = viewNav.slice(consoleIndex, viewNav.indexOf("},", consoleIndex));
     expect(entry).toContain('label: "Console"');
     expect(entry).toContain("sample: false");
-    expect(topbar).toContain('{ href: "/console", label: "Console" }');
+    const routeConductorIndex = ROUTES.findIndex(({ href }) => href === "/conductor");
+    const routeConsoleIndex = ROUTES.findIndex(({ href }) => href === "/console");
+    const routeSeatsIndex = ROUTES.findIndex(({ href }) => href === "/seats");
+    expect(routeConductorIndex).toBeGreaterThan(-1);
+    expect(routeConsoleIndex).toBeGreaterThan(routeConductorIndex);
+    expect(routeSeatsIndex).toBeGreaterThan(routeConsoleIndex);
+    expect(routeConsoleIndex + 1).toBe(routeSeatsIndex);
+    expect(ROUTES[routeConsoleIndex]).toEqual({
+      href: "/console",
+      label: "Console",
+      sample: false,
+    });
+    expect(routeFor("/console")).toEqual({
+      href: "/console",
+      label: "Console",
+      sample: false,
+    });
+    expect(topbar).toMatch(/^import\s*\{[^}]*\brouteFor\b[^}]*\}\s*from\s*"\.\/route-facts";$/m);
+    expect(topbar).toContain("routeFor(pathname)");
   });
 });
 

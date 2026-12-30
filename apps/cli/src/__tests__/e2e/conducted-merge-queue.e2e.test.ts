@@ -6,7 +6,7 @@ import { promises as fs } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 import {
-  DRIVE_BUDGET_MS,
+  drivePasses,
   expectCodesInOrder,
   HAPPY_PATH_PASS_BUDGET,
   journalOf,
@@ -14,7 +14,9 @@ import {
   PASS_PAUSE_MS,
   resultReasonCodesOf,
   runRecordOf,
+  SYSTEM_DRIVE_CLOCK,
   TEST_TIMEOUT_MS,
+  type DriveClock,
 } from './accept-park.js';
 import { type ConductedFixture } from './conducted.js';
 import { startFixture, stopFixturesAfterEach } from './live-fixtures.js';
@@ -22,7 +24,7 @@ import { startFixture, stopFixturesAfterEach } from './live-fixtures.js';
 stopFixturesAfterEach();
 
 /**
- * Drive live passes until `done()` holds (or the budget runs out), recording the
+ * Drive live passes until `done()` holds (or the pass cap is reached), recording the
  * acceptance receipts once the journal shows `collected`. Answers the passes driven.
  */
 async function driveUntil(
@@ -30,32 +32,27 @@ async function driveUntil(
   maxPasses: number,
   what: string,
   done: () => Promise<boolean>,
+  clock: DriveClock = SYSTEM_DRIVE_CLOCK,
 ): Promise<number> {
-  const deadline = Date.now() + DRIVE_BUDGET_MS;
   let receiptsRecorded = false;
-  let passes = 0;
-  for (;;) {
-    if (await done()) {
-      return passes;
-    }
-    if (passes >= maxPasses || Date.now() >= deadline) {
-      throw new Error(
-        `${what} did not happen within ${maxPasses} passes (${passes} driven, ocm-run: ${await ocmRunTailOf(current)}; journal: ` +
-        `${(await resultReasonCodesOf(current)).join(',')})`,
-      );
-    }
-    const pass = await current.runPass();
-    expect(pass.code).toBe(0);
-    passes += 1;
-    await new Promise((resolve) => setTimeout(resolve, PASS_PAUSE_MS));
-    const entries = await journalOf(current);
-    if (
-      !receiptsRecorded &&
-      entries.some((entry) => entry.kind === 'result' && entry.reasonCode === 'collected')
-    ) {
-      receiptsRecorded = await current.recordAcceptanceReceipts();
-    }
-  }
+  return drivePasses({
+    maxPasses,
+    clock,
+    isDone: done,
+    runPass: () => current.runPass(),
+    afterPass: async () => {
+      const entries = await journalOf(current);
+      if (
+        !receiptsRecorded &&
+        entries.some((entry) => entry.kind === 'result' && entry.reasonCode === 'collected')
+      ) {
+        receiptsRecorded = await current.recordAcceptanceReceipts();
+      }
+    },
+    formatExhausted: async (passes) =>
+      `${what} did not happen within ${maxPasses} passes (${passes} driven, ocm-run: ${await ocmRunTailOf(current)}; journal: ` +
+      `${(await resultReasonCodesOf(current)).join(',')})`,
+  });
 }
 
 /** True once the run has journalled its merge-enqueue intent (the hand-off to the queue). */
@@ -69,8 +66,8 @@ async function conductStatesOf(current: ConductedFixture): Promise<readonly stri
   return entries.filter((entry) => entry.kind === 'conduct').map((entry) => entry.state as string);
 }
 
-async function queueEntriesOf(current: ConductedFixture) {
-  const deadlineIso = new Date(Date.now() + 60_000).toISOString();
+async function queueEntriesOf(current: ConductedFixture, clock: DriveClock = SYSTEM_DRIVE_CLOCK) {
+  const deadlineIso = new Date(clock.nowMs() + 60_000).toISOString();
   return current.runtime.execution.mergeQueueRepository.listMergeEntries({ deadlineIso });
 }
 
@@ -98,7 +95,7 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted accept + park over
     for (let waited = 0; waited < 2; waited += 1) {
       const pass = await current.runPass();
       expect(pass.code).toBe(0);
-      await new Promise((resolve) => setTimeout(resolve, PASS_PAUSE_MS));
+      await SYSTEM_DRIVE_CLOCK.sleep(PASS_PAUSE_MS);
     }
     expect(await queueEntriesOf(current)).toHaveLength(1);
     expect((await runRecordOf(current))!.parked).toBeNull();
@@ -118,7 +115,7 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted accept + park over
     for (let waited = 0; waited < 2; waited += 1) {
       const pass = await current.runPass();
       expect(pass.code).toBe(0);
-      await new Promise((resolve) => setTimeout(resolve, PASS_PAUSE_MS));
+      await SYSTEM_DRIVE_CLOCK.sleep(PASS_PAUSE_MS);
     }
     expect(await conductStatesOf(current)).not.toContain('merged');
     // The forge then reads the PR merged and the run ends.
