@@ -104,6 +104,36 @@ describe('ReleaseStoreAdapter marker durability', () => {
     expect((await fs.stat(opMarker)).mode & 0o777).toBe(0o600);
   });
 
+  /** A filesystem whose `open` wraps `sync`, failing once per matching `r+` temp sync. */
+  function failingTempSyncFs(
+    matches: (dir: string, base: string) => boolean,
+  ): { readonly fs: Partial<ReleaseStoreFs>; readonly failures: { count: number } } {
+    const failures = { count: 0 };
+    return {
+      fs: {
+        open: async (target, flags, mode) => {
+          const handle = await fs.open(target, flags, mode);
+          return new Proxy(handle, {
+            get(object, property) {
+              if (property === 'sync') {
+                return async () => {
+                  if (String(flags) === 'r+' && matches(path.dirname(String(target)), path.basename(String(target)))) {
+                    failures.count += 1;
+                    throw new Error('forced temp sync failure');
+                  }
+                  await object.sync();
+                };
+              }
+              const value: unknown = Reflect.get(object, property);
+              return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(object) : value;
+            },
+          });
+        },
+      },
+      failures,
+    };
+  }
+
   it('keeps the previous marker when the new one cannot be synced', async () => {
     await verified(adapter, root, 'a', 1);
     await verified(adapter, root, 'b', 2);
@@ -112,34 +142,121 @@ describe('ReleaseStoreAdapter marker durability', () => {
     const markerPath = path.join(root, '.release-ops', 'current-op.json');
     const previous = await fs.readFile(markerPath, 'utf8');
     const opsDir = path.join(root, '.release-ops');
-    const failingSync: Partial<ReleaseStoreFs> = {
-      open: async (target, flags, mode) => {
-        const handle = await fs.open(target, flags, mode);
-        return new Proxy(handle, {
-          get(object, property) {
-            if (property === 'sync') {
-              return async () => {
-                if (
-                  String(flags) === 'r+' &&
-                  path.dirname(String(target)) === opsDir &&
-                  path.basename(String(target)).startsWith('.current-op.json.')
-                ) {
-                  throw new Error('forced temp sync failure');
-                }
-                await object.sync();
-              };
-            }
-            const value: unknown = Reflect.get(object, property);
-            return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(object) : value;
-          },
-        });
-      },
-    };
+    const { fs: failingSync, failures } = failingTempSyncFs(
+      (dir, base) => dir === opsDir && base.startsWith('.current-op.json.'),
+    );
     const failing = new ReleaseStoreAdapter(failingSync);
     expect(await failing.repoint({ root, sha: B })).toEqual({ outcome: 'unreadable' });
+    expect(failures.count).toBe(1);
     expect(await fs.readFile(markerPath, 'utf8')).toBe(previous);
     expect(await adapter.readLastCurrentOp({ root })).toEqual({ outcome: 'read', sha: A, opId });
     expect(await fs.readlink(path.join(root, 'current'))).toBe(A);
+    expect((await fs.readdir(opsDir)).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+    expect((await fs.readdir(root)).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+  });
+
+  it('keeps previous bytes and removes temp files when markVerified, intent, or driver binding sync fails', async () => {
+    const prepared = await adapter.prepare({ root, sha: A });
+    if (prepared.outcome !== 'prepared') {
+      throw new Error(`prepare refused for ${A}`);
+    }
+    const entry = path.join(prepared.buildDir, 'apps', 'cli', 'dist');
+    await fs.mkdir(entry, { recursive: true });
+    await fs.writeFile(path.join(entry, 'bin.js'), '// cli\n');
+    const verifiedSync = failingTempSyncFs(
+      (dir, base) => dir === prepared.buildDir && /^\.\.fleet-release-verified\..+\.tmp$/.test(base),
+    );
+    expect(
+      await new ReleaseStoreAdapter(verifiedSync.fs).markVerified({
+        root,
+        sha: A,
+        buildId: prepared.buildId,
+        builtAtIso: at(1),
+      }),
+    ).toEqual({ outcome: 'unreadable' });
+    expect(verifiedSync.failures.count).toBe(1);
+    await expect(fs.lstat(path.join(root, A))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(fs.lstat(path.join(prepared.buildDir, '.fleet-release-verified'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect((await fs.readdir(prepared.buildDir)).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+
+    const opsDir = path.join(root, '.release-ops');
+    const intentPath = path.join(opsDir, `install-${A}.intent`);
+    const isFreshIntentTemp = (dir: string, base: string): boolean =>
+      dir === opsDir && base.startsWith(`install-${A}.intent.`) && base.endsWith('.tmp');
+    const freshSync = failingTempSyncFs(isFreshIntentTemp);
+    expect(
+      await new ReleaseStoreAdapter(freshSync.fs).beginOperation({
+        root,
+        action: 'install',
+        sha: A,
+        opId: 'a'.repeat(32),
+        nowIso: '2026-11-01T09:00:00.000Z',
+      }),
+    ).toEqual({ outcome: 'unreadable' });
+    expect(freshSync.failures.count).toBe(1);
+    await expect(fs.lstat(intentPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect((await fs.readdir(opsDir)).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+
+    const opId = 'b'.repeat(32);
+    expect(
+      await adapter.beginOperation({
+        root,
+        action: 'install',
+        sha: A,
+        opId,
+        nowIso: '2026-11-01T09:00:00.000Z',
+      }),
+    ).toEqual({ outcome: 'started', opId });
+    const previousIntent = await fs.readFile(intentPath, 'utf8');
+    expect(previousIntent).toBe(
+      `{"version":1,"opId":"${opId}","action":"install","sha":"${A}","createdAtIso":"2026-11-01T09:00:00.000Z","repointed":false}`,
+    );
+    const repointedSync = failingTempSyncFs(
+      (dir, base) => dir === opsDir && base.startsWith(`.install-${A}.intent.`) && base.endsWith('.tmp'),
+    );
+    expect(
+      await new ReleaseStoreAdapter(repointedSync.fs).markRepointed({ root, action: 'install', sha: A, opId }),
+    ).toEqual({ outcome: 'unreadable' });
+    expect(repointedSync.failures.count).toBe(1);
+    expect(await fs.readFile(intentPath, 'utf8')).toBe(previousIntent);
+    expect((await fs.readdir(opsDir)).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+
+    const resumedSync = failingTempSyncFs(isFreshIntentTemp);
+    expect(
+      await new ReleaseStoreAdapter(resumedSync.fs).beginOperation({
+        root,
+        action: 'install',
+        sha: A,
+        opId,
+        nowIso: '2026-11-01T09:00:00.000Z',
+      }),
+    ).toEqual({ outcome: 'unreadable' });
+    expect(resumedSync.failures.count).toBe(1);
+    expect(await fs.readFile(intentPath, 'utf8')).toBe(previousIntent);
+    expect((await fs.readdir(opsDir)).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+
+    const isDriverTemp = (dir: string, base: string): boolean =>
+      dir === root && base.startsWith('.release-driver.') && base.endsWith('.tmp');
+    const freshDriver = failingTempSyncFs(isDriverTemp);
+    expect(
+      await new ReleaseStoreAdapter(freshDriver.fs).bindDriver({ root, stateDir: '/var/state/first' }),
+    ).toEqual({ outcome: 'unreadable' });
+    expect(freshDriver.failures.count).toBe(1);
+    expect(await adapter.readDriverBinding({ root })).toEqual({ outcome: 'unbound' });
+    expect((await fs.readdir(root)).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+
+    expect(await adapter.bindDriver({ root, stateDir: '/var/state/first' })).toEqual({
+      outcome: 'bound',
+      stateDir: '/var/state/first',
+    });
+    const existingDriver = failingTempSyncFs(isDriverTemp);
+    expect(
+      await new ReleaseStoreAdapter(existingDriver.fs).bindDriver({ root, stateDir: '/var/state/second' }),
+    ).toEqual({ outcome: 'unreadable' });
+    expect(existingDriver.failures.count).toBe(1);
+    expect(await fs.readFile(path.join(root, '.release-driver'), 'utf8')).toBe('/var/state/first');
+    expect(await adapter.readDriverBinding({ root })).toEqual({ outcome: 'bound', stateDir: '/var/state/first' });
+    expect((await fs.readdir(root)).filter((name) => name.endsWith('.tmp'))).toEqual([]);
   });
 
   it('restores the previous marker when the directory sync fails', async () => {
