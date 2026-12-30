@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -78,7 +78,8 @@ describe('the sentinel advisory age reading', () => {
     expect(unconfigured.advisoryAge).toEqual({ unavailable: true });
 
     const stateDir = dir();
-    expect((await snapshotOf(stateDir)).advisoryAge).toEqual([]);
+    expect((await snapshotOf(stateDir)).advisoryAge).toEqual({ unavailable: true });
+    expect(existsSync(join(stateDir, 'sentinel'))).toBe(false);
     mkdirSync(join(stateDir, 'sentinel'), { recursive: true });
     const storePath = join(stateDir, 'sentinel', 'advisories.json');
     writeFileSync(storePath, 'not json');
@@ -88,7 +89,30 @@ describe('the sentinel advisory age reading', () => {
     expect(snapshot.advisoryAge).toEqual({ unavailable: true });
     expect(snapshot.advisoryAge).not.toEqual([]);
     expect(readFileSync(storePath, 'utf8')).toBe('not json');
-    expect(readdirSync(join(stateDir, 'sentinel'))).not.toContain('doctor.lock');
+    expect(readdirSync(join(stateDir, 'sentinel'))).toEqual(['advisories.json']);
+  });
+
+  it('returns unavailable when stateDir or sentinel directory is missing and empty only when sentinel directory exists', async () => {
+    expect((await snapshotOf(undefined)).advisoryAge).toEqual({ unavailable: true });
+
+    const absentStateDir = join(dir(), 'absent-state');
+    expect((await snapshotOf(absentStateDir)).advisoryAge).toEqual({ unavailable: true });
+    expect(existsSync(join(absentStateDir, 'sentinel'))).toBe(false);
+
+    const stateDir = dir();
+    expect((await snapshotOf(stateDir)).advisoryAge).toEqual({ unavailable: true });
+    expect(readdirSync(stateDir)).not.toContain('sentinel');
+
+    const sentinelDir = join(stateDir, 'sentinel');
+    mkdirSync(sentinelDir, { recursive: true });
+    expect((await snapshotOf(stateDir)).advisoryAge).toEqual([]);
+    expect(readdirSync(sentinelDir)).toEqual([]);
+
+    const storePath = join(sentinelDir, 'advisories.json');
+    writeFileSync(storePath, 'not json');
+    expect((await snapshotOf(stateDir)).advisoryAge).toEqual({ unavailable: true });
+    expect(readFileSync(storePath, 'utf8')).toBe('not json');
+    expect(readdirSync(sentinelDir)).toEqual(['advisories.json']);
   });
 
   it('the sentinel command feeds the stored advisories to the snapshot', async () => {
