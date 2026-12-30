@@ -9,6 +9,7 @@
  */
 
 import type { LaneRunKeyVia } from '../../../domain/lane-run-keys.js';
+import type { OWN_LANE_NOT_REBUILT } from '../../../domain/lane-run-step-facts.js';
 import type { WorktreeRecreateRefusalReason } from '../../../domain/park-release.js';
 import type { LaneRunResumeRefusal, ParkEscalationTransitionRefusal } from '../../../domain/lane-run-transitions.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
@@ -40,7 +41,7 @@ export interface ApplyPendingResumeRequest {
 export type ApplyPendingResumeResult =
   | { readonly outcome: 'none' }
   | { readonly outcome: 'resumed'; readonly to: LaneRunStateValue; readonly key: string }
-  | { readonly outcome: 'refused'; readonly key: string | null; readonly reason: LaneRunResumeRefusal | ParkEscalationTransitionRefusal | 'save-refused' | 'journal-refused' | 'invalid-request' | 'run-not-found' | 'forge-ambiguous' | 'resume-path-busy' | WorktreeRecreateRefusalReason };
+  | { readonly outcome: 'refused'; readonly key: string | null; readonly reason: LaneRunResumeRefusal | ParkEscalationTransitionRefusal | 'save-refused' | 'journal-refused' | 'invalid-request' | 'run-not-found' | 'forge-ambiguous' | 'resume-path-busy' | typeof OWN_LANE_NOT_REBUILT | WorktreeRecreateRefusalReason };
 
 export interface ResumeLaneRunPort {
   requestResume(request: RequestResumeRequest): Promise<RequestResumeResult>;

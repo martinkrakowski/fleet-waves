@@ -11,6 +11,7 @@ import { appendConduct, appendRunIntent, appendRunResult, intentMintedIdOf, refu
 import { conductDispatching } from './prepare-dispatch.js';
 import { preserveStoppedWorktree, stopTimeoutDetailOf } from './stop-cancel.js';
 import { gatePreCheck, runCollectBody, runGateBody } from './collect-gate.js';
+import { runReceiveBody } from './receive.js';
 import { reconcileReview } from './review-fix.js';
 import { keyRecordedSeat } from './fix-seat-key.js';
 import { reconcileAccept, reconcileMerge, reconcilePrPush } from './merge.js';
@@ -70,6 +71,9 @@ export async function performReconcile(ctx: AdvanceStepContext,
   }
   if (decision.step === 'collect') {
     return reconcileCollect(ctx, record, gathered, decision, request);
+  }
+  if (decision.step === 'receive') {
+    return runReceiveBody(ctx, record, gathered, decision, request);
   }
   if (decision.step === 'gate') {
     return reconcileGate(ctx, record, gathered, decision, request);

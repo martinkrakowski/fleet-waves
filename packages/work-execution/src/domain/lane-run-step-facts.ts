@@ -11,8 +11,8 @@ import type { LaneRunGateFailure, LaneRunJournalEntryRecord, LaneRunJournalOutco
 import { LANE_RUN_JOURNAL_ENTRY_VERSION } from './lane-run-journal.js';
 import { LANE_RUN_MAX_RETRY, buildLaneRunStepKey, parseLaneRunKey } from './lane-run-keys.js';
 import type { ParsedLaneRunKey } from './lane-run-keys.js';
-import { LANE_RUN_ID_PATTERN, LANE_RUN_MAX_ROUND } from './lane-run-records.js';
-import type { LaneRunKeyStep } from './lane-run-records.js';
+import { LANE_RECEIVE_REFUSALS, LANE_RUN_ID_PATTERN, LANE_RUN_MAX_ROUND } from './lane-run-records.js';
+import type { LaneReceiveRefusal, LaneRunKeyStep } from './lane-run-records.js';
 import { SEAT_ESCALATION_MODE } from './park-escalation.js';
 import type { ParkEscalationMode } from './park-escalation.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from './plain-record-reads.js';
@@ -20,6 +20,9 @@ import { snapshotPlainData } from '@fleet/shared';
 import type { LaneRunStateValue } from './value-objects/LaneRunState.vo.js';
 import type { PremergeCarry } from './receipt-carry.js';
 import type { SeatFailureOutcome } from './seat-selection.js';
+
+/** Why the branch of a lane repository of its own is not rebuilt on another head. */
+export const OWN_LANE_NOT_REBUILT = 'own-lane-not-rebuilt' as const;
 
 /** The fixed reason code of the result that closes an ambiguous pending intent an operator stop or resume abandoned (F171). */
 export const LANE_RUN_INTENT_ABANDONED_REASON_CODE = 'intent-abandoned-by-operator' as const;
@@ -70,6 +73,10 @@ export const LANE_RUN_RESULT_REASON_CODES = [
   'escalation-refused', // a park's seat escalation was refused before it started (the refusal reason is the detail)
   'provider-refused', // a runner start was refused by the provider on a park-label key (the detail is the closed provider code)
   'diff-too-large', // the collected head's review prompt exceeds what every seat of a required reviewer role can take (the detail names the sizes)
+  'lane-received', // the project's clone has the collected head of a lane repository of its own
+  'receive-refused', // it was not received (the detail is the LaneReceiveRefusal)
+  'receive-unknown', // no usable answer; final for its key, another try gets the next retry key (the detail names the read)
+  OWN_LANE_NOT_REBUILT, // a resume would rebuild the branch of a lane repository of its own, which no step does yet
   'seat-plan-refreshed', // an operator refreshed a parked run's remaining seats (the detail names the old and new plan digests)
 ] as const;
 export type LaneRunResultReasonCode = (typeof LANE_RUN_RESULT_REASON_CODES)[number];
@@ -279,6 +286,45 @@ export function laneRunStopsIssued(entries: readonly LaneRunJournalEntryRecord[]
     }
   }
   return count;
+}
+
+/** What the journal says about receiving one collected head. A park starts the count of the answers again. */
+export interface LaneRunReceiveFact {
+  /** Receive intents for this attempt and head: the next one's retry ordinal. */
+  readonly issued: number;
+  /** The refusal the next pass parks on. */
+  readonly refusal: LaneReceiveRefusal | null;
+  readonly unknowns: number;
+}
+
+export function laneRunReceiveFact(
+  entries: readonly LaneRunJournalEntryRecord[], runId: string, attemptOrdinal: number, head12: string,
+): LaneRunReceiveFact {
+  let issued = 0;
+  let refusal: LaneReceiveRefusal | null = null;
+  let unknowns = 0;
+  for (const entry of entries) {
+    if (entry.runId !== runId) {
+      continue;
+    }
+    if (entry.kind === 'conduct' && entry.state === 'parked') {
+      refusal = null;
+      unknowns = 0;
+      continue;
+    }
+    const parsed = entry.key === null ? null : parseLaneRunKey(entry.key);
+    if (parsed?.kind !== 'step' || parsed.step !== 'receive' || parsed.attemptOrdinal !== attemptOrdinal || parsed.head12 !== head12) {
+      continue;
+    }
+    if (entry.kind === 'intent') {
+      issued += 1;
+    } else if (entry.reasonCode === 'receive-refused') {
+      refusal = LANE_RECEIVE_REFUSALS.find((known) => known === entry.detail) ?? 'other';
+    } else if (entry.reasonCode === 'receive-unknown') {
+      unknowns += 1;
+    }
+  }
+  return { issued, refusal, unknowns };
 }
 
 /** CB42: the detail of a `stop-timeout` result for a fix seat ended at the no-progress cap. */
@@ -1455,7 +1501,9 @@ const COLLECT_MANIFEST_UNREADABLE_DETAIL = 'manifest-unreadable';
 export const PUBLISHED_HEAD_REPLACED_DETAIL = 'published-head-replaced';
 
 /** The collect refusals another collection can cure: the manifest is readable again, or the branch was put right. */
-const COLLECT_RETRY_DETAILS: ReadonlySet<unknown> = new Set([COLLECT_MANIFEST_UNREADABLE_DETAIL, PUBLISHED_HEAD_REPLACED_DETAIL]);
+const COLLECT_RETRY_DETAILS: ReadonlySet<unknown> = new Set([
+  COLLECT_MANIFEST_UNREADABLE_DETAIL, PUBLISHED_HEAD_REPLACED_DETAIL, OWN_LANE_NOT_REBUILT,
+]);
 
 const COLLECT_RETRY_SNAPSHOT_LIMITS = {
   maxDepth: 8,

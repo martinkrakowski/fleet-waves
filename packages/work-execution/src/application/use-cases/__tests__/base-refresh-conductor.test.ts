@@ -620,6 +620,16 @@ describe('ResumeLaneRunUseCase base-refresh resume', () => {
     }
   });
 
+  it('refuses the refresh of a lane that works in a repository of its own before anything is written', async () => {
+    const laneFolder = { form: 'own', baseCommit: BASE_COMMIT, receivedHead: HEAD_COMMIT } as const;
+    const fx = await resumeFlow({ attempt: { ...collectedAttempt(), laneFolder } });
+    await seedPendingResume(fx);
+    expect(await apply(fx)).toEqual({ outcome: 'refused', key: RESUME_KEY, reason: 'own-lane-not-rebuilt' });
+    expect(fx.refreshRequests).toEqual([]);
+    expect((await fx.repo.get(RUN_ID))?.parked).toMatchObject({ reason: 'base-refresh-needed' });
+    expect(await resultsOf(fx)).toEqual([expect.objectContaining({ outcome: 'refused', reasonCode: 'own-lane-not-rebuilt' })]);
+  });
+
   it('settles a refused refresh as final and an unanswered refresh as retryable', async () => {
     const refused = await resumeFlow({ refresh: { outcome: 'refused', reason: 'head-moved' } });
     await seedPendingResume(refused);

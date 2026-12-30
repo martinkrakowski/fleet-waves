@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { types } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import type { AttemptRecord } from '../../../../domain/execution-records.js';
+import type { AttemptRecord, LaneFolderRecord } from '../../../../domain/execution-records.js';
 import { LaneRun } from '../../../../domain/entities/LaneRun.js';
 import { buildLaneRunStepKey } from '../../../../domain/lane-run-keys.js';
 import type { LaneRunJournalOutcome } from '../../../../domain/lane-run-journal.js';
@@ -84,7 +84,7 @@ function stepKey(step: 'open-pr' | 'push', round: number, head: string): string 
 }
 
 /** Two published rounds and the ended third one, whose seat has not committed yet. */
-async function setup() {
+async function setup(laneFolder?: LaneFolderRecord) {
   const root = mkdtempSync(join(tmpdir(), 'published-head-'));
   roots.push(root);
   const remote = join(root, 'remote.git');
@@ -108,6 +108,7 @@ async function setup() {
     runner: RUNNER, seatPlan: { version: 1, 'first-pass': [SEAT], fix: [SEAT], review: [] },
     seatSelection: { role: index === 1 ? 'first-pass' : 'fix', seatIndex: 0, seatId: 'fx-1', model: 'model-1', tool: 'opencode', variant: null, agent: null },
     stopReason: 'none', createdAtIso: NOW, updatedAtIso: NOW,
+    ...(laneFolder === undefined ? {} : { laneFolder }),
   });
   const run = LaneRun.create({
     version: 1, runId: RUN_ID, workOrderId: 'wo-1', tier: 2, seatPlanRef: 'a'.repeat(64),
@@ -224,6 +225,24 @@ describe('collecting a round of a run that has published', () => {
     expect(git(lane.remote, 'rev-parse', BRANCH)).toBe(lane.second);
     git(lane.worktree, 'push', '--quiet', lane.remote, BRANCH);
     expect(git(lane.remote, 'rev-parse', BRANCH)).toBe(head);
+  }, 30_000);
+
+  it('does not rebuild an amended commit of a lane that works in a repository of its own', async () => {
+    const lane = await setup({ form: 'own', baseCommit: 'c'.repeat(40), receivedHead: null });
+    const amended = commit(lane.worktree, 'third\n', '--amend');
+    const recorded = recordingAdapter();
+    lane.deps.publishedHead = recorded.adapter;
+    expect(await lane.advance()).toMatchObject(REFUSED);
+    expect(await lane.collectDetail()).toBe('own-lane-not-rebuilt');
+    expect([lane.headOf(), await lane.collectedHead()]).toEqual([amended, undefined]);
+    expect(recorded.writes()).toEqual([]);
+    expect(await lane.advance()).toMatchObject({ outcome: 'parked', reason: 'step-refused', qualifier: 'collect' });
+
+    const entries = await lane.runJournal.listForRun(RUN_ID);
+    expect(parkCausesOf(entries, RUN_ID, 2, types.isProxy).causes[0]).toMatchObject({
+      step: 'collect', reasonCode: 'collect-refused', detail: 'own-lane-not-rebuilt',
+    });
+    expect(planCollectManifestRetry(entries, RUN_ID, 2, types.isProxy)).toMatchObject({ kind: 'mint', retry: 1 });
   }, 30_000);
 
   it('collects a new commit as it is and asks the forge nothing', async () => {
