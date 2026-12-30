@@ -566,6 +566,67 @@ describe('snapshotPlainData', () => {
       }
     });
 
+    it('tolerates an inherited enumerable prototype key on an array without copying it', () => {
+      const key = 'inheritedKey';
+      Object.defineProperty(Object.prototype, key, {
+        value: 'inherited',
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+      try {
+        const arr: unknown[] = [1, 2];
+        const snap = snapshotPlainData(arr, types.isProxy);
+        expect(snap).toEqual({ ok: true, value: arr });
+        expect(snap.ok).toBe(true);
+        if (snap.ok) {
+          expect(Object.hasOwn(snap.value as object, key)).toBe(false);
+        }
+      } finally {
+        delete (Object.prototype as Record<string, unknown>)[key];
+      }
+    });
+
+    it('refuses a prototype carrying more inherited enumerable keys than the key bound', () => {
+      const keys: string[] = [];
+      const pollute = (index: number): void => {
+        const name = `inherited${index}`;
+        keys.push(name);
+        Object.defineProperty(Array.prototype, name, {
+          configurable: true,
+          enumerable: true,
+          value: index,
+        });
+      };
+      try {
+        for (let i = 0; i < 4; i += 1) {
+          pollute(i);
+        }
+        const arr: unknown[] = [1];
+        // Four inherited keys fit the `maxKeys: 4` budget of the walk.
+        expect(snapshotPlainData(arr, types.isProxy, { maxKeys: 4 })).toEqual({
+          ok: true,
+          value: arr,
+        });
+        pollute(4);
+        const ownKeysSpy = vi.spyOn(Reflect, 'ownKeys');
+        try {
+          expect(snapshotPlainData(arr, types.isProxy, { maxKeys: 4 })).toEqual({
+            ok: false,
+            reason: 'hostile',
+            path: null,
+          });
+          expect(ownKeysSpy.mock.calls.every((call) => call[0] !== arr)).toBe(true);
+        } finally {
+          ownKeysSpy.mockRestore();
+        }
+      } finally {
+        for (const key of keys) {
+          Reflect.deleteProperty(Array.prototype, key);
+        }
+      }
+    });
+
     it('refuses input with more nodes than maxNodes as too-many-nodes', () => {
       const input = { a: { b: { c: 1 } } };
       expect(snapshotPlainData(input, types.isProxy, { maxNodes: 3 })).toEqual({
