@@ -307,6 +307,7 @@ describe('GET /v1/changes', () => {
   ) {
     vi.useFakeTimers();
     const tick = vi.spyOn(StateWriteWatcher.prototype, 'tick');
+    const start = vi.spyOn(StateWriteWatcher.prototype, 'start');
     // Exactly one tick starts per interval, and its file reads end before the next one.
     const runTicks: RunTicks = async (count) => {
       for (let done = 0; done < count; done += 1) {
@@ -320,11 +321,15 @@ describe('GET /v1/changes', () => {
       const stateDir = await makeTempDir();
       setActiveApiToken(TOKEN);
       configureFleetApiRuntime({ stateDir });
+      // The interval begins once the files are read for the start-up baseline, and those reads take real time.
+      expect(start).toHaveBeenCalledTimes(1);
+      await (start.mock.contexts[0] as unknown as { baselinePromise: Promise<void> | null }).baselinePromise;
       await run(stateDir, getChangeFeed()!, runTicks);
     } finally {
       configureFleetApiRuntime(null);
       setActiveApiToken(null);
       tick.mockRestore();
+      start.mockRestore();
       vi.useRealTimers();
     }
   }
@@ -332,7 +337,6 @@ describe('GET /v1/changes', () => {
   it('a foreign write to the plan store becomes a resync', async () => {
     await withFakeWatcherClock(async (stateDir, feed, runTicks) => {
       const cursor = `${feed.streamId}:${feed.headSeq}`;
-      // The first tick is the baseline the foreign write is compared with.
       await runTicks(1);
       await writeFile(join(stateDir, 'lane-plans.json'), '{}\n');
       await runTicks(TICKS_AFTER_WRITE);
@@ -365,6 +369,15 @@ describe('GET /v1/changes', () => {
       });
     });
   }
+
+  it('a foreign write before the first tick becomes a resync', async () => {
+    await withFakeWatcherClock(async (stateDir, feed, runTicks) => {
+      const cursor = `${feed.streamId}:${feed.headSeq}`;
+      await writeFile(join(stateDir, 'lane-plans.json'), '{}\n');
+      await runTicks(TICKS_AFTER_WRITE);
+      expect(kindsSince(feed, cursor)).toEqual(['resync']);
+    });
+  });
 
   it('a plan saved by this process gives a plan entry and no resync', async () => {
     await withFakeWatcherClock(async (_stateDir, feed, runTicks) => {
