@@ -1223,6 +1223,11 @@ export function composeSentinelRun(
         ms,
       );
     },
+    // What the records call a lane repository; the probe counts those that the clone still keeps a base commit for.
+    ownLanePaths: async () =>
+      attemptRepo === undefined
+        ? []
+        : (await attemptRepo.listAllAttempts()).filter((attempt) => attempt.laneFolder?.form === 'own').map(({ worktreePath }) => worktreePath),
     creditBalance: (ms) => readInvariantCredit(options.creditTransport ?? creditTransportFrom(env), ms),
     seatStats: async (ms) => (attemptRepo === undefined ? unavailable : readInvariantSeatStats(attemptRepo, nowMs(), 60, ms)),
     // INV11: the timed passes of the conductor-passes ring, oldest first; an unreadable ring is unknown, never a pass.
