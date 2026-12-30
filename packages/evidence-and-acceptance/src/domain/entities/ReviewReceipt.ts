@@ -162,23 +162,36 @@ function isValidFinding(finding: unknown): boolean {
 }
 
 /**
- * Every slot of `findings` is a valid finding: a sparse array (a hole, an
- * inherited index) is invalid before iteration, so a hole can never read as
- * `undefined` and slip past a check.
+ * The valid findings of `findings`, each field read exactly once into a copy, or null when a slot is not
+ * a valid finding. A sparse array (a hole, an inherited index) is refused slot by slot, so a hole can
+ * never read as `undefined` and slip past a check.
  */
-function findingsAreValid(findings: unknown): boolean {
+function findingsSnapshotOf(findings: unknown): readonly ReviewFindingRecord[] | null {
   if (!Array.isArray(findings)) {
-    return false;
+    return null;
   }
-  for (let index = 0; index < findings.length; index += 1) {
+  const copies: ReviewFindingRecord[] = [];
+  const count = findings.length;
+  for (let index = 0; index < count; index += 1) {
     if (!Object.prototype.hasOwnProperty.call(findings, index)) {
-      return false;
+      return null;
     }
-    if (!isValidFinding(findings[index])) {
-      return false;
+    const finding: unknown = findings[index];
+    if (typeof finding !== 'object' || finding === null) {
+      return null;
     }
+    const copy = { ...finding };
+    if (!isValidFinding(copy)) {
+      return null;
+    }
+    copies.push(copy as ReviewFindingRecord);
   }
-  return true;
+  return copies;
+}
+
+/** The subject as its one reading gives it; an unreadable one becomes an empty subject, which the later check refuses. */
+function subjectSnapshotOf(subject: ReceiptSubject): ReceiptSubject {
+  return receiptSubjectOf({ subject }) ?? ({} as ReceiptSubject);
 }
 
 /**
@@ -288,21 +301,28 @@ export class ReviewReceipt {
           error: new Error('Invalid ReviewReceipt props'),
         };
       }
-      // The optional transport fields are read exactly once, here: a
-      // non-throwing Proxy may return a different value on every read, so
-      // validation and storage must observe the same snapshot.
-      const { unknownReason, transport, fallbackFrom, fallbackCode, ...rest } = props;
+      // The whole of `props` is read exactly once, here: a non-throwing Proxy
+      // may return a different value on every read, so validation and storage
+      // must observe the same snapshot, `rest` plus the four locals. The
+      // findings and the subject are copied the same way, field by field.
+      const { unknownReason, transport, fallbackFrom, fallbackCode, ...given } = props;
+      const findings = findingsSnapshotOf(given.findings);
+      const rest = {
+        ...given,
+        findings: findings ?? [],
+        ...(given.subject === undefined ? {} : { subject: subjectSnapshotOf(given.subject) }),
+      };
       if (
-        !isNonEmptyTrimmedString(props.id) ||
-        !isNonEmptyTrimmedString(props.assessmentId) ||
-        !isNonEmptyTrimmedString(props.projectId) ||
-        !isNonEmptyTrimmedString(props.attemptId) ||
-        !isNonEmptyTrimmedString(props.candidateHeadSha) ||
-        !isNonEmptyTrimmedString(props.reviewerModel) ||
-        !isNonEmptyTrimmedString(props.implementerModel) ||
-        !isNonEmptyTrimmedString(props.evidenceRef) ||
-        !isNonEmptyTrimmedString(props.policyRevision) ||
-        !isNonEmptyTrimmedString(props.completedAtIso)
+        !isNonEmptyTrimmedString(rest.id) ||
+        !isNonEmptyTrimmedString(rest.assessmentId) ||
+        !isNonEmptyTrimmedString(rest.projectId) ||
+        !isNonEmptyTrimmedString(rest.attemptId) ||
+        !isNonEmptyTrimmedString(rest.candidateHeadSha) ||
+        !isNonEmptyTrimmedString(rest.reviewerModel) ||
+        !isNonEmptyTrimmedString(rest.implementerModel) ||
+        !isNonEmptyTrimmedString(rest.evidenceRef) ||
+        !isNonEmptyTrimmedString(rest.policyRevision) ||
+        !isNonEmptyTrimmedString(rest.completedAtIso)
       ) {
         return {
           success: false,
@@ -311,13 +331,13 @@ export class ReviewReceipt {
           ),
         };
       }
-      if (typeof props.result !== 'string' || !EVIDENCE_RESULTS.includes(props.result)) {
+      if (typeof rest.result !== 'string' || !EVIDENCE_RESULTS.includes(rest.result)) {
         return {
           success: false,
-          error: new Error(`ReviewReceipt has an invalid result: ${String(props.result)}`),
+          error: new Error(`ReviewReceipt has an invalid result: ${String(rest.result)}`),
         };
       }
-      if (typeof props.readOnlyVerified !== 'boolean') {
+      if (typeof rest.readOnlyVerified !== 'boolean') {
         return {
           success: false,
           error: new Error('ReviewReceipt requires a boolean readOnlyVerified'),
@@ -326,17 +346,17 @@ export class ReviewReceipt {
       // The reviewer's underlying model differs from the implementer's; a
       // provider change alone is insufficient.
       if (isSameModelFamily(
-        underlyingModelFamily(props.reviewerModel),
-        underlyingModelFamily(props.implementerModel),
+        underlyingModelFamily(rest.reviewerModel),
+        underlyingModelFamily(rest.implementerModel),
       )) {
         return {
           success: false,
           error: new Error(
-            `ReviewReceipt requires a reviewer distinct from the implementer: ${props.reviewerModel} and ${props.implementerModel} share the same underlying model`,
+            `ReviewReceipt requires a reviewer distinct from the implementer: ${rest.reviewerModel} and ${rest.implementerModel} share the same underlying model`,
           ),
         };
       }
-      if (!findingsAreValid(props.findings)) {
+      if (findings === null) {
         return {
           success: false,
           error: new Error('ReviewReceipt contains an invalid finding'),
@@ -345,7 +365,7 @@ export class ReviewReceipt {
       if (
         unknownReason !== undefined &&
         (!(REVIEW_UNKNOWN_REASONS as readonly string[]).includes(unknownReason) ||
-          props.result !== 'unknown')
+          rest.result !== 'unknown')
       ) {
         return {
           success: false,
@@ -354,7 +374,7 @@ export class ReviewReceipt {
       }
       // CB35: an explicit allowlist of receipt fields. Any other key, free text above all, is refused
       // rather than stored, so a caller cannot persist data under a name the record does not declare.
-      for (const key of Object.keys(props)) {
+      for (const key of Object.keys(rest)) {
         if (!REVIEW_RECEIPT_FIELDS.has(key)) {
           return {
             success: false,
@@ -364,23 +384,23 @@ export class ReviewReceipt {
           };
         }
       }
-      const unreadableLength: unknown = props.unreadableLength;
-      const unreadableSha256: unknown = props.unreadableSha256;
+      const unreadableLength: unknown = rest.unreadableLength;
+      const unreadableSha256: unknown = rest.unreadableSha256;
       if (
         (unreadableLength !== undefined &&
           (typeof unreadableLength !== 'number' || !Number.isSafeInteger(unreadableLength) || unreadableLength < 0)) ||
         (unreadableSha256 !== undefined &&
           (typeof unreadableSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(unreadableSha256))) ||
-        ((unreadableLength !== undefined || unreadableSha256 !== undefined) && props.result !== 'unknown')
+        ((unreadableLength !== undefined || unreadableSha256 !== undefined) && rest.result !== 'unknown')
       ) {
         return { success: false, error: new Error('ReviewReceipt has an invalid unreadable digest') };
       }
       // REVCAPTURE-1: the diagnostics are re-read strictly and stored as that copy, only on an unknown receipt.
-      const diagnostics = props.diagnostics === undefined ? undefined : readReviewDiagnostics(props.diagnostics);
-      if (props.diagnostics !== undefined && (diagnostics === null || props.result !== 'unknown')) {
+      const diagnostics = rest.diagnostics === undefined ? undefined : readReviewDiagnostics(rest.diagnostics);
+      if (rest.diagnostics !== undefined && (diagnostics === null || rest.result !== 'unknown')) {
         return { success: false, error: new Error('ReviewReceipt has invalid diagnostics') };
       }
-      const optionalFieldsError = checkOptionalFields(props, transport, fallbackFrom, fallbackCode);
+      const optionalFieldsError = checkOptionalFields(rest, transport, fallbackFrom, fallbackCode);
       if (optionalFieldsError !== null) {
         return { success: false, error: new Error(optionalFieldsError) };
       }
@@ -399,7 +419,7 @@ export class ReviewReceipt {
       };
       return {
         success: true,
-        value: new ReviewReceipt({ ...storedProps, findings: [...storedProps.findings] }),
+        value: new ReviewReceipt(storedProps),
       };
     } catch {
       return {
