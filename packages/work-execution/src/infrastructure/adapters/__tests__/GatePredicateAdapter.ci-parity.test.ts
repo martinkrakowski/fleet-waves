@@ -3,6 +3,7 @@
 // environment in the argv, and fails the e2e command closed on missing host
 // prerequisites or an already-consumed combined 15-minute build + e2e budget.
 
+import { CI_PARITY_SLOW_ARGV } from '../../../domain/gate-phases.js';
 import { describe, expect, it } from 'vitest';
 
 import { GatePredicateAdapter } from '../GatePredicateAdapter.adapter.js';
@@ -176,7 +177,10 @@ describe('GatePredicateAdapter CI parity (GATE1)', () => {
         return '/usr/bin/env OCM_IT_REQUIRE=1 FLEET_V2_TEST_WORKERS=3 FLEET_V2_TEST_TIMEOUT_MS=30000 TURBO_CONCURRENCY=2 yarn test';
       }
       if (joined === 'yarn test:e2e') {
-        return '/usr/bin/env CI=true FLEET_E2E_SSH=1 yarn test:e2e';
+        return '/usr/bin/env CI=true FLEET_E2E_SSH=1 FLEET_V2_TEST_WORKERS=8 yarn test:e2e';
+      }
+      if (joined === 'yarn test:bin') {
+        return '/usr/bin/env FLEET_TEST_BIN_JOBS=6 yarn test:bin';
       }
       // The base-scoped Sonar-parity scripts run over the lane's own changes since its base commit.
       if (isBaseScopedGateCommand(argv)) {
@@ -188,6 +192,52 @@ describe('GatePredicateAdapter CI parity (GATE1)', () => {
     expect(executor.started).toContain('node scripts/check-duplication.mjs --base ' + BASE);
     expect(executor.started).toContain('node scripts/check-matcherless-expect.mjs --base ' + BASE);
     expect(results.every((result) => result.verdict === 'pass')).toBe(true);
+  });
+
+  /** Runs the bare second phase and reports, for every command that started, what was running at that moment. */
+  const secondPhase = async (slots: number, behaviours: Readonly<Record<string, Behaviour>> = {}) => {
+    const besideAtStart: Record<string, readonly string[]> = {};
+    const running = new Set<string>();
+    class Overlap extends RecordingExecutor {
+      override async run(argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> {
+        const name = commandArgvOf(argv).find((entry) => /^(test|test:bin|test:e2e|scripts\/.*)$/.test(entry));
+        if (argv[0] === 'test' || argv[0] === 'git' || name === undefined) {
+          return super.run(argv, options);
+        }
+        besideAtStart[name] = [...running].sort();
+        running.add(name);
+        try {
+          return await super.run(argv, options);
+        } finally {
+          running.delete(name);
+        }
+      }
+    }
+    const executor = new Overlap(behaviours);
+    const commands = CI_PARITY_SLOW_ARGV.map((argv) => ({ argv: [...argv] }));
+    const results = commandResultsOf(
+      await makeAdapter(executor, slots).evaluateGatePredicates({
+        ...parityRequest(),
+        spec: { commitRequired: true, diffCheck: true, commands },
+      }),
+    );
+    return { besideAtStart, verdicts: results.map((result) => result.verdict) };
+  };
+
+  it('starts the shell and e2e suites of the second phase together, only after yarn test has ended', async () => {
+    const { besideAtStart, verdicts } = await secondPhase(7, { 'yarn test': { delayMs: 25 }, 'yarn test:bin': { delayMs: 25 } });
+    expect(verdicts).toEqual(['pass', 'pass', 'pass', 'pass']);
+    expect(besideAtStart['test:bin']).toEqual([]);
+    expect(besideAtStart['test:e2e']).toEqual(['test:bin']);
+  });
+
+  it('starts neither suite when yarn test fails, and runs one command at a time with one slot', async () => {
+    const failed = await secondPhase(7, { 'yarn test': { exitCode: 1 } });
+    expect(failed.verdicts).toEqual(['pass', 'fail', 'skipped', 'skipped']);
+    expect(Object.keys(failed.besideAtStart)).not.toContain('test:bin');
+    const single = await secondPhase(1);
+    expect(single.verdicts).toEqual(['pass', 'pass', 'pass', 'pass']);
+    expect(Object.values(single.besideAtStart)).toEqual([[], [], [], []]);
   });
 
   it('runs a non-parity set concurrently as before', async () => {
@@ -219,7 +269,7 @@ describe('GatePredicateAdapter CI parity (GATE1)', () => {
     const adapter = makeAdapter(executor, 1);
     commandResultsOf(await adapter.evaluateGatePredicates(parityRequest()));
     const e2eLine = executor.started.find((line) => line.endsWith('yarn test:e2e'));
-    expect(e2eLine).toBe('/usr/bin/env CI=true FLEET_E2E_SSH=1 yarn test:e2e');
+    expect(e2eLine).toBe('/usr/bin/env CI=true FLEET_E2E_SSH=1 FLEET_V2_TEST_WORKERS=8 yarn test:e2e');
   });
 
   it('leaves the other parity commands without a CI env prefix', async () => {
@@ -313,6 +363,8 @@ describe('GatePredicateAdapter CI parity (GATE1)', () => {
     const adapter = makeAdapter(executor, 1, { receiptReuse: hitAlways });
     const results = commandResultsOf(await adapter.evaluateGatePredicates(parityRequest()));
     expect(executor.started).toContain('/usr/bin/env OCM_IT_REQUIRE=1 FLEET_V2_TEST_WORKERS=3 FLEET_V2_TEST_TIMEOUT_MS=30000 TURBO_CONCURRENCY=2 yarn test');
+    // The number of shell test files at once changes no result, so that command's receipt stays reusable.
+    expect(executor.started.some((line) => line.endsWith('yarn test:bin'))).toBe(false);
     const e2e = results[results.length - 1];
     expect(e2e.verdict).toBe('fail');
     expect(e2e.detail).toContain('e2e prerequisites missing');

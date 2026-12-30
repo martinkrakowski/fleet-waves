@@ -8,6 +8,9 @@ import {
   gatePhaseIndexes,
   isCiOrderedGatePhaseCommandList,
   planGatePhases,
+  CI_PARITY_LOCAL_ARGV,
+  endsBeforeReadOnlySuites,
+  gateCommandsKeepOrder,
 } from '../gate-phases.js';
 
 const cmd = (...argv: string[]) => ({ argv });
@@ -116,5 +119,35 @@ describe('planGatePhases with the slow suites taken from CI', () => {
 
   it('keeps a suite with arguments local: CI does not run that command', () => {
     expect(planGatePhases([cmd('yarn', 'build'), cmd('yarn', 'test', '--filter=x')], true)).toEqual({ kind: 'single' });
+  });
+});
+
+describe('the order inside the second phase', () => {
+  const list = (argvs: readonly (readonly string[])[]) => argvs.map((argv) => ({ argv: [...argv] }));
+
+  it('ends everything but the shell and e2e suites before those two start', () => {
+    const slow = list(CI_PARITY_SLOW_ARGV);
+    expect(gateCommandsKeepOrder(slow)).toBe(false);
+    expect(slow.filter((command) => !endsBeforeReadOnlySuites(command, slow)).map((command) => command.argv.join(' '))).toEqual([
+      'yarn test:bin',
+      'yarn test:e2e',
+    ]);
+  });
+
+  it('keeps the strict order of every other parity list, and changes nothing for a list of its own', () => {
+    for (const argvs of [
+      [...CI_PARITY_FAST_ARGV, ...CI_PARITY_SLOW_ARGV],
+      CI_PARITY_FAST_ARGV,
+      CI_PARITY_LOCAL_ARGV,
+      [...CI_PARITY_SLOW_ARGV, ['yarn', 'build']],
+      [...CI_PARITY_SLOW_ARGV, ['yarn', 'turbo', 'run', 'test', '--filter=@fleet/cli']],
+    ]) {
+      const commands = list(argvs);
+      expect(gateCommandsKeepOrder(commands)).toBe(true);
+      expect(commands.some((command) => endsBeforeReadOnlySuites(command, commands))).toBe(false);
+    }
+    const own = list([['yarn', 'test'], ['yarn', 'test:bin']]);
+    expect(gateCommandsKeepOrder(own)).toBe(false);
+    expect(own.some((command) => endsBeforeReadOnlySuites(command, own))).toBe(false);
   });
 });
