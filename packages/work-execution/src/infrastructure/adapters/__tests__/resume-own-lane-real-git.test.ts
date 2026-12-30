@@ -10,6 +10,7 @@ import {
   recreateReleasedWorktree, type ResumeRecreateDependencies, type ResumeRecreateWorkspace,
 } from '../../../application/use-cases/resume-recreate-worktree.js';
 import type { ActionJournalEntryRecord, AttemptRecord } from '../../../domain/execution-records.js';
+import { formatWorktreeReleasedDetail } from '../../../domain/park-release.js';
 import { WorktreeRecreateAdapter } from '../WorktreeRecreateAdapter.adapter.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import { adapter, commitFile, git } from './lane-repository-fixture.js';
@@ -197,6 +198,16 @@ describe('the resume of a run whose own lane repository was released', () => {
     expect(await run.resume(7)).toEqual(refusedAs('lane-repository:lane-not-clean'));
     expect(readFileSync(path.join(env.lane, 'new'), 'utf8')).toBe('kept');
   });
+
+  it('makes nothing when it is not known what is at the path of the lane', async () => {
+    const env = await receivedLane();
+    const run = parkedRun(env, env.head);
+    await run.release();
+    const createLaneRepository = vi.fn();
+    const unread = { ...bound(run.deps), readLaneFolder: async () => ({ outcome: 'unknown', reason: 'unread' }) as const, createLaneRepository };
+    expect(await run.resume(5, { ...run.deps, laneRepository: unread })).toEqual(refusedAs('lane-repository:unknown:unread'));
+    expect(createLaneRepository).not.toHaveBeenCalled();
+  });
 });
 
 /** The three calls of the port, as plain functions. */
@@ -253,6 +264,8 @@ describe('the resume of a run whose own lane repository was not released', () =>
   it.each([
     ['a collected commit that the clone never received', 'lane-work-missing', (env: OwnLaneEnv) => parkedRun(env, '1'.repeat(40))],
     ['a round that ran and was not collected', 'lane-work-missing', (env: OwnLaneEnv) => parkedRun(env, null, { attempt: { state: 'ended' } })],
+    ['a round that ran on a received commit and was not collected', 'lane-work-missing', (env: OwnLaneEnv & { head: string }) =>
+      parkedRun(env, null, { attempt: { state: 'ended' }, folder: { receivedHead: env.head } })],
     ['edits that were saved when the run parked', 'lane-edits-saved', (env: OwnLaneEnv & { head: string }) => {
       const run = parkedRun(env, env.head);
       run.entries.push({
@@ -364,6 +377,19 @@ describe('a replacement of the received commit that a stopped run left unfinishe
     const before = env.run.folder();
     expect(await env.run.resume()).toEqual(refusedAs('lane-repository:replace-unfinished'));
     expect([refsOf(env), env.run.folder(), env.run.entries]).toEqual([refs, before, []]);
+  });
+
+  it('is not finished by a fix round', async () => {
+    const env = await rebuilt();
+    const fact = { runId: RUN, attemptId: 'attempt-1', worktreePath: env.lane, branchName: OWN_BRANCH, headSha: env.head, patchPath: null, releasedAtIso: inHours(3) };
+    env.run.entries.push({
+      id: 'attempt-1:collect:1', attemptId: 'attempt-1', workOrderId: 'wo-a', action: 'collect', baseCommit: env.base, recordedAtIso: inHours(3),
+      status: 'completed', sessionId: null, detail: formatWorktreeReleasedDetail(fact),
+    } satisfies ActionJournalEntryRecord);
+    const refs = refsOf(env);
+    const before = env.run.folder();
+    expect(await env.run.fixRound()).toEqual(refusedAs('lane-repository:replace-unfinished'));
+    expect([refsOf(env), env.run.folder()]).toEqual([refs, before]);
   });
 
   it('keeps the resume refused, with the reason, when the clone refuses it', async () => {
