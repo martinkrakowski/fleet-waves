@@ -45,6 +45,8 @@ describe('mocksBeyondOwnModules', () => {
     ["vi.mock(/* why */ '../a.js');"],
     ["vi['doMock']('node:child_process', factory);"],
     ["vi?.mock('node:fs');"],
+    ["vi /* why */ .mock('node:child_process', factory);"],
+    ["const { mock: replace } = vi; replace('node:fs');"],
     ["vi.mock('../a.js'); vi.mock('node:fs');"],
   ])('keeps transformed packages for %j', (source) => {
     expect(config.mocksBeyondOwnModules(source)).toBe(true);
