@@ -22,9 +22,14 @@ import {
   inspectAttemptStoreMarker,
   LaneRunJournalAdapter,
   openStateDatabase,
+  readAttemptStoreDatabaseMode,
+  readAttemptStoreMarker,
+  rollbackAttemptStoreToFile,
   startAttemptShadow,
   switchAttemptStoreToDatabase,
+  withAttemptStoreMarkerLock,
   withFileLock,
+  type AttemptStoreLock,
 } from '@fleet/work-execution';
 
 import { foldStoresAroundSwap } from '../release.js';
@@ -161,8 +166,7 @@ function storeRowMode(stateDir: string): unknown {
   }
 }
 
-const attemptsText = (stateDir: string): string => readFileSync(path.join(stateDir, 'attempts.json'), 'utf8');
-const backups = (stateDir: string): string[] => {
+const attemptsText = (stateDir: string): string => readFileSync(path.join(stateDir, 'attempts.json'), 'utf8');const backups = (stateDir: string): string[] => {
   try {
     return readdirSync(path.join(stateDir, 'backups'));
   } catch (error: unknown) {
@@ -264,7 +268,9 @@ describe('foldStoresAroundSwap with a moved attempt store', () => {
     expect(backups(stateDir)).toHaveLength(1);
   });
 
-  it('switches back before the repoint for a target without a readable capability file', async () => {
+  // Thirteen capability variants, each with a full shadow start, switch, backup
+  // and rollback; the whole row takes a few seconds, so it gets a longer timeout.
+  it('switches back before the repoint for a target without a readable capability file', { timeout: 30_000 }, async () => {
     const invalidCapabilities: readonly (readonly [string, string | Buffer | null])[] = [
       ['missing file', null],
       ['malformed json', 'not json'],
@@ -379,5 +385,231 @@ describe('foldStoresAroundSwap with a moved attempt store', () => {
       'a-2',
     ]);
     expect(backups(stateDir)).toHaveLength(1);
+  });
+});
+
+/** Runs one write against the state database's `store_state` table, for test setup only. */
+function updateRow(stateDir: string, sql: string, ...values: unknown[]): void {
+  const handle = openStateDatabase({ filePath: path.join(stateDir, 'work-execution.db'), create: false });
+  try {
+    handle.write((statements) => statements.run(sql, ...values));
+  } finally {
+    handle.close();
+  }
+}
+
+describe('foldStoresAroundSwap with a long backup and the driver lease', () => {
+  const slowBackupDatabase = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    return {
+      outcome: 'backed-up' as const,
+      name: 'work-execution-20260201T000000Z.db',
+      records: 2,
+      removed: 0,
+      notRemoved: 0,
+      unfinished: 0,
+      retentionSkipped: false,
+    };
+  };
+  const backupOptions = { backupDatabase: slowBackupDatabase, backupLeaseRenewIntervalMs: 20 };
+
+  it('renews the driver lease while the state database backup runs and refuses if the lease is lost', async () => {
+    const stateDir = await switchedStateDir();
+    const root = releaseRoot();
+    writeCapabilities(root, INCAPABLE, VALID_CAPABILITIES);
+    const renewals: boolean[] = [];
+    const renewLease = async (): Promise<boolean> => {
+      const answer = true;
+      renewals.push(answer);
+      return answer;
+    };
+    let ran = false;
+    const result = await foldStoresAroundSwap(stateDir, root, backupOptions)(async () => {
+      ran = true;
+      return 'swapped';
+    }, { targetSha: INCAPABLE, leaseHolderId: HOLDER, renewLease });
+    expect(result).toEqual({ ok: true, value: 'swapped' });
+    expect(ran).toBe(true);
+    // Renewals during the backup (at least one timer fired) and the one more after it.
+    expect(renewals.length).toBeGreaterThanOrEqual(2);
+    expect(renewals.every((answer) => answer === true)).toBe(true);
+    // The target can read the store, so it is kept in the database.
+    expect(storeRowMode(stateDir)).toEqual({ mode: 'database' });
+
+    // A lease that is reported lost during the backup refuses the swap: neither
+    // the rollback nor the work runs, and the store stays where it was.
+    const lostDir = await switchedStateDir();
+    const markerBefore = attemptsText(lostDir);
+    let lostRan = false;
+    const lost = await foldStoresAroundSwap(lostDir, root, backupOptions)(async () => {
+      lostRan = true;
+      return 'swapped';
+    }, { targetSha: INCAPABLE, leaseHolderId: HOLDER, renewLease: async () => false });
+    expect(lost).toEqual({ ok: false });
+    expect(lostRan).toBe(false);
+    expect(attemptsText(lostDir)).toBe(markerBefore);
+    expect(storeRowMode(lostDir)).toEqual({ mode: 'database' });
+
+    // A renewal that throws stands for a lost lease too.
+    const throwingDir = await switchedStateDir();
+    const throwing = await foldStoresAroundSwap(throwingDir, root, backupOptions)(
+      async () => 'swapped',
+      {
+        targetSha: INCAPABLE,
+        leaseHolderId: HOLDER,
+        renewLease: async () => {
+          throw new Error('lease store went away');
+        },
+      },
+    );
+    expect(throwing).toEqual({ ok: false });
+    expect(storeRowMode(throwingDir)).toEqual({ mode: 'database' });
+  });
+
+  it('refuses an unusable backup lease renewal interval without folding or running the work', async () => {
+    const stateDir = await switchedStateDir();
+    const tail = path.join(stateDir, 'run-journal.json.tail');
+    await new LaneRunJournalAdapter({ stateDir, tailAppend: true }).append(journalEntry(1));
+    let ran = false;
+    const refused = await foldStoresAroundSwap(stateDir, releaseRoot(), { backupLeaseRenewIntervalMs: 0 })(
+      async () => {
+        ran = true;
+        return 'swapped';
+      },
+      holdContext(),
+    );
+    expect(refused).toEqual({ ok: false });
+    expect(ran).toBe(false);
+    await expect(fs.stat(tail)).resolves.toBeTruthy();
+  });
+});
+
+describe('foldStoresAroundSwap with a concurrent marker writer', () => {
+  it('waits for attempts.json.lock before inspecting the marker so a concurrent marker write cannot slip past', async () => {
+    const stateDir = await switchedStateDir();
+    const root = releaseRoot();
+    // The target can read the store, so an unlocked inspection of the marker
+    // that was there BEFORE the writer would keep the database and pass.
+    writeCapabilities(root, CAPABLE, VALID_CAPABILITIES);
+    const damaged = '[{"schemaVersion":"database","database":"work-execution.db","store":"attempts"}]';
+
+    // A lock token that was never registered, one registered for another
+    // directory, and one whose hold has already ended are all refused before
+    // the rollback reads or writes anything.
+    const other = mkdtempSync(path.join(tmpdir(), 'fleet-release-other-'));
+    dirs.push(other);
+    await expect(
+      rollbackAttemptStoreToFile(stateDir, { heldLock: { stateDir }, heldByHolderId: HOLDER }),
+    ).resolves.toEqual({ ok: false, reason: 'invalid-options' });
+    await expect(
+      rollbackAttemptStoreToFile(stateDir, { heldLock: { stateDir: other }, heldByHolderId: HOLDER }),
+    ).resolves.toEqual({ ok: false, reason: 'invalid-options' });
+    let stale: AttemptStoreLock | undefined;
+    await withAttemptStoreMarkerLock(stateDir, async (_marker, lock) => {
+      stale = lock;
+    });
+    expect(stale).toBeDefined();
+    await expect(
+      rollbackAttemptStoreToFile(stateDir, { heldLock: stale as AttemptStoreLock, heldByHolderId: HOLDER }),
+    ).resolves.toEqual({ ok: false, reason: 'invalid-options' });
+    expect(storeRowMode(stateDir)).toEqual({ mode: 'database' });
+
+    // A writer that holds attempts.json.lock while it rewrites the marker: the
+    // swap waits for that lock and so inspects what the writer left behind,
+    // never the marker that was there before it.
+    const writer = withFileLock(path.join(stateDir, 'attempts.json.lock'), async () => {
+      // Long enough that an unlocked inspection would run its whole backup and
+      // answer while the writer still holds the lock.
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 600);
+      });
+      await fs.writeFile(path.join(stateDir, 'attempts.json'), damaged);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    let ran = false;
+    const result = await foldStoresAroundSwap(stateDir, root)(async () => {
+      ran = true;
+      return 'swapped';
+    }, holdContext(CAPABLE));
+    expect(result).toEqual({ ok: false });
+    expect(ran).toBe(false);
+    await writer;
+    expect(attemptsText(stateDir)).toBe(damaged);
+    expect(storeRowMode(stateDir)).toEqual({ mode: 'database' });
+    expect(backups(stateDir)).toEqual([]);
+  });
+});
+
+describe('foldStoresAroundSwap finishing an interrupted rollback', () => {
+  it('finishes rolling back to attempts.json when store_state mode is already shadow even for a capable target', async () => {
+    const stateDir = await switchedStateDir();
+    const root = releaseRoot();
+    writeCapabilities(root, CAPABLE, VALID_CAPABILITIES);
+    // An interrupted rollback: the marker is still in place, but the row already
+    // says `shadow` under the marker's own generation.
+    updateRow(stateDir, "UPDATE store_state SET mode = 'shadow', changed_at = ? WHERE store = 'attempts'", NOW);
+    let ran = false;
+    const result = await foldStoresAroundSwap(stateDir, root)(async () => {
+      ran = true;
+      return 'swapped';
+    }, holdContext(CAPABLE));
+    expect(result).toEqual({ ok: true, value: 'swapped' });
+    expect(ran).toBe(true);
+    expect((JSON.parse(attemptsText(stateDir)) as { id: string }[]).map((entry) => entry.id).sort()).toEqual([
+      'a-1',
+      'a-2',
+    ]);
+    expect(storeRowMode(stateDir)).toEqual({ mode: 'shadow' });
+    expect(backups(stateDir)).toHaveLength(1);
+  });
+
+  it('refuses the swap when store_state is unreadable or its generation differs for a capable target', async () => {
+    const root = releaseRoot();
+    writeCapabilities(root, CAPABLE, VALID_CAPABILITIES);
+
+    // No `store_state` row at all: the backup succeeds, the mode read refuses.
+    const missing = await switchedStateDir();
+    const missingMarker = attemptsText(missing);
+    updateRow(missing, "DELETE FROM store_state WHERE store = 'attempts'");
+    let ran = false;
+    const refused = await foldStoresAroundSwap(missing, root)(async () => {
+      ran = true;
+      return 'swapped';
+    }, holdContext(CAPABLE));
+    expect(refused).toEqual({ ok: false });
+    expect(ran).toBe(false);
+    expect(attemptsText(missing)).toBe(missingMarker);
+    expect(storeRowMode(missing)).toBeUndefined();
+    expect(backups(missing)).toHaveLength(1);
+
+    // A row whose generation is not the marker's is the same refusal.
+    const differs = await switchedStateDir();
+    const differsMarker = attemptsText(differs);
+    updateRow(differs, 'UPDATE store_state SET generation = ?', 'f'.repeat(32));
+    let differsRan = false;
+    const differsResult = await foldStoresAroundSwap(differs, root)(async () => {
+      differsRan = true;
+      return 'swapped';
+    }, holdContext(CAPABLE));
+    expect(differsResult).toEqual({ ok: false });
+    expect(differsRan).toBe(false);
+    expect(attemptsText(differs)).toBe(differsMarker); // the marker file is untouched
+    expect(backups(differs)).toHaveLength(1);
+
+    // The mode read itself is read-only and never throws: a malformed
+    // generation argument, a missing row and an unreadable database file are
+    // all `unreadable`.
+    const generation = await readAttemptStoreMarker(missing);
+    expect(generation).toMatch(/^[0-9a-f]{32}$/);
+    await expect(readAttemptStoreDatabaseMode(missing, 'not-a-generation')).resolves.toBe('unreadable');
+    await expect(readAttemptStoreDatabaseMode(missing, generation as string)).resolves.toBe('unreadable');
+    const unreadable = await switchedStateDir();
+    const unreadableGeneration = await readAttemptStoreMarker(unreadable);
+    const databaseFile = path.join(unreadable, 'work-execution.db');
+    chmodSync(databaseFile, 0o644);
+    await expect(readAttemptStoreDatabaseMode(unreadable, unreadableGeneration as string)).resolves.toBe('unreadable');
+    chmodSync(databaseFile, 0o600);
+    writeFileSync(databaseFile, 'this is not a database file'.repeat(40));
+    await expect(readAttemptStoreDatabaseMode(unreadable, unreadableGeneration as string)).resolves.toBe('unreadable');
   });
 });

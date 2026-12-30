@@ -17,11 +17,15 @@ import {
   LaneRunJournalAdapter,
   ActionAuthorizationAdapter,
   backupStateDatabase,
-  inspectAttemptStoreMarker,
+  readAttemptStoreDatabaseMode,
   rollbackAttemptStoreToFile,
+  withAttemptStoreMarkerLock,
   ConductorDriverLeaseAdapter,
   LocalExecutor,
   ManageReleaseUseCase,
+  type AttemptStoreLock,
+  type AttemptStoreMarkerInspection,
+  type HoldRunJournal,
   type ManageReleaseDependencies,
   ReleaseStoreAdapter,
   consumptionId,
@@ -47,27 +51,113 @@ import { readsMovedAttempts } from './release-state-capabilities.js';
 /** The only version `ensureWorkExecutionSchema` creates or accepts; the package exports no constant for it. */
 const MOVED_ATTEMPTS_SCHEMA_VERSION = 1;
 
+/** How often the driver lease is renewed while a state database backup runs; the backup may take minutes. */
+const BACKUP_LEASE_RENEW_INTERVAL_MS = 30_000;
+
+/** The hold context the use case passes in: the target sha, the lease holder, and the lease renewal. */
+type SwapHoldContext = Parameters<HoldRunJournal>[1];
+
+/** Test and caller seam for where the state database backup comes from. */
+type BackupDatabase = typeof backupStateDatabase;
+
+/** The `foldStoresAroundSwap` options: how the backup's lease renewal is paced, and where the backup comes from. */
+export interface FoldStoresAroundSwapOptions {
+  /** The interval between lease renewals while the backup runs; defaults to `BACKUP_LEASE_RENEW_INTERVAL_MS`. */
+  readonly backupLeaseRenewIntervalMs?: number;
+  /** Replacement for `backupStateDatabase`, for tests only. */
+  readonly backupDatabase?: BackupDatabase;
+}
+
+/**
+ * Makes the checked state database backup while renewing the driver lease every
+ * `intervalMs`, since the backup can take minutes and the lease only 120 s.
+ * Renewals are chained one-shot timers that re-arm only after the previous one
+ * settled, stop as soon as the lease is reported lost, and never overlap
+ * `work()` or outlive the hold. `false` when the lease was lost, when a
+ * renewal fails after the backup, or when the backup itself failed.
+ */
+async function backupWithLeaseRenewal(
+  stateDir: string,
+  renewLease: (() => Promise<boolean>) | undefined,
+  intervalMs: number,
+  backupDatabase: BackupDatabase,
+): Promise<boolean> {
+  let leaseLost = false;
+  let stopped = false;
+  let inflight: Promise<void> | undefined;
+  let timer: NodeJS.Timeout | undefined;
+  const arm = (): void => {
+    if (stopped || renewLease === undefined || leaseLost) return;
+    timer = setTimeout(() => {
+      const pending = (async () => {
+        try {
+          if (!(await renewLease())) {
+            leaseLost = true;
+          }
+        } catch {
+          leaseLost = true;
+        }
+      })();
+      inflight = pending;
+      void pending.then(() => {
+        if (inflight === pending) inflight = undefined;
+        if (!stopped) arm();
+      });
+    }, intervalMs);
+    timer.unref();
+  };
+  try {
+    arm();
+    const backup = await backupDatabase({ stateDir, nowIso: new Date().toISOString() });
+    return backup.outcome === 'backed-up' && !leaseLost;
+  } catch {
+    return false;
+  } finally {
+    stopped = true;
+    clearTimeout(timer);
+    await inflight;
+  }
+}
+
 /**
  * Brings a moved attempt store back to `attempts.json` before a build that cannot
- * read it takes over, after making a checked backup. Answering `false` refuses
- * the swap; nothing here throws.
+ * read it takes over, after making a checked backup — all under the caller's
+ * `attempts.json.lock` (the marker was already inspected under it). A store left
+ * by an interrupted rollback (`store_state` in `shadow` for the marker's own
+ * generation) is finished even for a build that could read it, since a shadow
+ * row can serve nothing. Answering `false` refuses the swap; nothing here throws.
  */
 async function foldAttemptStoreAroundSwap(
   stateDir: string,
   root: string,
-  targetSha: string,
-  leaseHolderId: string,
+  context: SwapHoldContext,
+  marker: AttemptStoreMarkerInspection,
+  heldLock: AttemptStoreLock,
+  options?: FoldStoresAroundSwapOptions,
 ): Promise<boolean> {
+  const { targetSha, leaseHolderId } = context;
   try {
-    const marker = await inspectAttemptStoreMarker(stateDir);
     if (marker.kind === 'none') return true;
     if (marker.kind === 'unreadable') return false;
-    const backup = await backupStateDatabase({ stateDir, nowIso: new Date().toISOString() });
-    if (backup.outcome !== 'backed-up') return false;
+    const intervalMs = options?.backupLeaseRenewIntervalMs ?? BACKUP_LEASE_RENEW_INTERVAL_MS;
+    if (!Number.isSafeInteger(intervalMs) || intervalMs <= 0) return false;
+    const backupDatabase = options?.backupDatabase ?? backupStateDatabase;
+    if (!(await backupWithLeaseRenewal(stateDir, context.renewLease, intervalMs, backupDatabase))) {
+      return false;
+    }
+    if (context.renewLease !== undefined) {
+      const stillHeld = await context.renewLease().catch(() => false);
+      if (!stillHeld) return false;
+    }
     const readable =
       SHA_PATTERN.test(targetSha) && readsMovedAttempts(join(root, targetSha), MOVED_ATTEMPTS_SCHEMA_VERSION);
-    if (readable) return true;
-    const rolledBack = await rollbackAttemptStoreToFile(stateDir, { heldByHolderId: leaseHolderId });
+    const mode = await readAttemptStoreDatabaseMode(stateDir, marker.generation);
+    if (mode === 'unreadable') return false;
+    if (mode === 'database' && readable) return true;
+    const rolledBack = await rollbackAttemptStoreToFile(stateDir, {
+      heldByHolderId: leaseHolderId,
+      heldLock,
+    });
     return rolledBack.ok;
   } catch {
     return false;
@@ -76,22 +166,44 @@ async function foldAttemptStoreAroundSwap(
 
 /**
  * The release swap's store hold: folds the run journal's pending tail, then the assessments store's pending
- * delta, and runs `work` with BOTH locks held (nested, always in this order: run journal, then assessments).
- * Before `work`, a moved attempt store is backed up and written back to JSON when the target build cannot
- * read it. `{ ok: false }` when either fold or the switch back fails: `work` never ran and the swap is refused.
+ * delta, then takes `attempts.json.lock` (always in this order: run journal, assessments, attempts) and runs
+ * `work` with ALL THREE locks held. Under the attempts lock, a moved attempt store is backed up — with the
+ * driver lease renewed while the backup runs — and written back to JSON when the target build cannot read it
+ * or when the store's own row already says an earlier rollback was interrupted. `{ ok: false }` when either
+ * fold, the attempts lock or the switch back failed: `work` never ran and the swap is refused.
  */
 export function foldStoresAroundSwap(
   stateDir: string,
   root: string,
+  options?: FoldStoresAroundSwapOptions,
 ): NonNullable<ReleaseCommandDependencies['withRunJournalFolded']> {
-  return (work, { targetSha, leaseHolderId }) =>
-    new LaneRunJournalAdapter({ stateDir })
+  return (work, context) => {
+    const intervalMs = options?.backupLeaseRenewIntervalMs ?? BACKUP_LEASE_RENEW_INTERVAL_MS;
+    if (!Number.isSafeInteger(intervalMs) || intervalMs <= 0) {
+      return Promise.resolve({ ok: false as const });
+    }
+    return new LaneRunJournalAdapter({ stateDir })
       .withTailFolded(async () => {
+        let enteredMarkerLock = false;
         const folded = await new EvidenceAssessmentRepositoryAdapter({ stateDir }).withDeltaFolded(async () => {
-          if (!(await foldAttemptStoreAroundSwap(stateDir, root, targetSha, leaseHolderId))) {
-            throw new StoreFoldFailed();
+          try {
+            return await withAttemptStoreMarkerLock(stateDir, async (marker, heldLock) => {
+              enteredMarkerLock = true;
+              if (
+                !(await foldAttemptStoreAroundSwap(stateDir, root, context, marker, heldLock, options))
+              ) {
+                throw new StoreFoldFailed();
+              }
+              return await work();
+            });
+          } catch (error) {
+            // A lock-acquisition failure (before the callback ran) is a fold failure; anything the
+            // callback itself threw, including StoreFoldFailed and a work() error, keeps its own meaning.
+            if (!enteredMarkerLock && !(error instanceof StoreFoldFailed)) {
+              throw new StoreFoldFailed();
+            }
+            throw error;
           }
-          return work();
         });
         if (!folded.ok) {
           throw new StoreFoldFailed();
@@ -104,6 +216,7 @@ export function foldStoresAroundSwap(
         }
         throw error;
       });
+  };
 }
 
 /** Internal: a keyed store's fold or the attempt store's switch back failed; the swap is refused. */

@@ -31,9 +31,11 @@ import {
   withFileLock,
   writeBytesAtomically,
 } from '../adapters/file-store.js';
+import { isAttemptStoreLockHeld, type AttemptStoreLock } from '../adapters/state-files.js';
+import { installSqliteWarningFilter, loadNodeSqlite } from './node-sqlite.js';
 import { StateDatabaseRefusedError } from './open-state-connection.js';
 import { readAllAttemptRows, type AttemptRowSource } from './sqlite-attempt-rows.js';
-import { openStateDatabase, type StateDatabase, type StateStatements } from './state-database.js';
+import { openStateDatabase, stateDatabaseOver, type StateDatabase, type StateStatements } from './state-database.js';
 import { readStoreMarker, STATE_DATABASE_FILE_NAME, STORE_MARKER_MAX_BYTES } from './store-marker.js';
 import { ensureWorkExecutionSchema, StateSchemaRefusedError } from './work-execution-schema.js';
 
@@ -47,6 +49,15 @@ export interface RollbackAttemptStoreOptions {
    * by exactly this holder does not refuse the rollback. Any other live lease does.
    */
   readonly heldByHolderId?: string;
+  /**
+   * A lock the caller already holds over `attempts.json.lock` for this same
+   * state directory (`withAttemptStoreMarkerLock`'s token). When set, it is
+   * re-verified at entry and again right before the transaction, and the lock
+   * file is never re-acquired: the caller's lock stays the only one. A lock
+   * that is not this process's live one for this directory is refused as
+   * `invalid-options` before anything is read or written.
+   */
+  readonly heldLock?: AttemptStoreLock;
   /** Test seam: runs last inside the transaction. A throw from any seam stands for a crash there. */
   readonly beforeDatabaseCommit?: () => void;
   /** Test seam: runs between the database update and the write of the file. */
@@ -250,15 +261,78 @@ export async function rollbackAttemptStoreToFile(
     return { ok: false, reason: 'invalid-options' };
   }
   try {
+    if (options.heldLock !== undefined && !isAttemptStoreLockHeld(options.heldLock, stateDir)) {
+      return { ok: false, reason: 'invalid-options' };
+    }
     // Both are asked before the lock is taken, because taking it would create a missing directory.
     await assertDriverStopped(stateDir, nowIso, options.heldByHolderId);
     if (lstatSync(attemptsPath(stateDir), { throwIfNoEntry: false }) === undefined) {
       return { ok: false, reason: 'not-switched' };
+    }
+    if (options.heldLock !== undefined && !isAttemptStoreLockHeld(options.heldLock, stateDir)) {
+      return { ok: false, reason: 'invalid-options' };
+    }
+    if (options.heldLock !== undefined) {
+      return await rollbackUnderLock({ stateDir, nowIso, maxBytes, options });
     }
     return await withFileLock(path.join(stateDir, 'attempts.json.lock'), () =>
       rollbackUnderLock({ stateDir, nowIso, maxBytes, options }),
     );
   } catch (error) {
     return { ok: false, reason: reasonOf(error) };
+  }
+}
+
+/** What the `store_state` row of a marker's database says about the attempt store. */
+export type AttemptStoreDatabaseMode = 'database' | 'shadow' | 'unreadable';
+
+const GENERATION_PATTERN = /^[0-9a-f]{32}$/;
+const MODE_READ_BUSY_TIMEOUT_MS = 5_000;
+const REQUIRED_DATABASE_MODE = 0o600;
+
+const READ_STATE =
+  'SELECT substr(mode, 1, 16) AS mode, substr(generation, 1, 33) AS generation FROM store_state WHERE store = ?';
+
+/**
+ * Reads the attempt store's `store_state` mode for the generation a marker
+ * names, strictly read-only: nothing is created, written or schema-migrated
+ * here, and every failure — a missing, non-regular, empty or wrongly
+ * permissioned database, a version-0 or otherwise unreadable one, a row whose
+ * generation differs from the marker's, an unknown mode, a malformed
+ * `generation` argument — answers `unreadable`. Never throws.
+ */
+export async function readAttemptStoreDatabaseMode(
+  stateDir: string,
+  generation: string,
+): Promise<AttemptStoreDatabaseMode> {
+  try {
+    if (!GENERATION_PATTERN.test(generation)) return 'unreadable';
+    const status = lstatSync(databasePath(stateDir), { throwIfNoEntry: false });
+    if (status === undefined || !status.isFile() || status.size === 0) return 'unreadable';
+    if ((status.mode & 0o7777) !== REQUIRED_DATABASE_MODE) return 'unreadable';
+    installSqliteWarningFilter();
+    const sqlite = loadNodeSqlite();
+    if (sqlite === null) return 'unreadable';
+    const connection = new sqlite.DatabaseSync(databasePath(stateDir), {
+      readOnly: true,
+      timeout: MODE_READ_BUSY_TIMEOUT_MS,
+    });
+    try {
+      const database = stateDatabaseOver(connection, databasePath(stateDir));
+      const version = database.read((statements) => statements.get('PRAGMA user_version'));
+      if ((version as { user_version?: unknown } | undefined)?.user_version === 0) return 'unreadable';
+      // With a version set this only reads; it never writes the schema.
+      ensureWorkExecutionSchema(database);
+      const row = database.read((statements) =>
+        statements.get(READ_STATE, 'attempts'),
+      ) as { mode?: unknown; generation?: unknown } | undefined;
+      if (row?.generation !== generation) return 'unreadable';
+      if (row.mode === 'database' || row.mode === 'shadow') return row.mode;
+      return 'unreadable';
+    } finally {
+      connection.close();
+    }
+  } catch {
+    return 'unreadable';
   }
 }
