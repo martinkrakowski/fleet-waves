@@ -13,9 +13,9 @@ import { randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
-import type { LaneRepositoryTarget, ReceiveLaneCommitRequest } from '../../application/ports/out/LaneRepositoryPort.out-port.js';
+import type { LaneFolderNow, LaneRepositoryTarget, ReceiveLaneCommitRequest } from '../../application/ports/out/LaneRepositoryPort.out-port.js';
 import { checkCloneConfigTrusted, pinnedLocalGitArgv } from './GitClonePinning.helper.js';
-import { borrowsExactly } from './LaneRepositoryCreate.helper.js';
+import { borrowsExactly, isUnchanged } from './LaneRepositoryCreate.helper.js';
 import {
   LANE_GIT_TIMEOUT_MS,
   LANE_LEFTOVER_MINUTES,
@@ -48,7 +48,8 @@ const HOLDS_OTHER_REPOSITORIES = 40;
 const HIDES_FILES = 41;
 /**
  * Exit 0: no other working folder or nested repository keeps its history in "$1", and its local ignore list hides no new
- * file, or has the same lines as the clone's list "$2", which hides them in the clone's worktrees too.
+ * file that the clone's list "$2" does not hide in the clone's worktrees too: both have the same lines, or every line of
+ * the lane's list is in the clone's list and neither has a line that takes files out again (`!`).
  */
 const NOTHING_ELSE_SCRIPT = [
   'cd -- "$1/.git" || exit 1',
@@ -58,7 +59,10 @@ const NOTHING_ELSE_SCRIPT = [
   `lines() { grep -vE '^[[:space:]]*(#|$)' -- "$1"; [ "$?" -le 1 ]; }`,
   'own=$(lines info/exclude) || exit 1',
   '[ -n "$own" ] || exit 0',
-  `[ -f "$2" ] && clone=$(lines "$2") && [ "$own" = "$clone" ] || exit ${HIDES_FILES}`,
+  `[ -f "$2" ] && clone=$(lines "$2") || exit ${HIDES_FILES}`,
+  '[ "$own" != "$clone" ] || exit 0',
+  `if printf '%s\\n%s\\n' "$own" "$clone" | grep -q '^!'; then exit ${HIDES_FILES}; fi`,
+  `more=$(printf '%s\\n' "$own" | grep -vxF -e "$clone"); [ "$?" -eq 1 ] && [ -z "$more" ] || exit ${HIDES_FILES}`,
 ].join('\n');
 
 const NOT_THE_FOLDER = 40;
@@ -138,6 +142,14 @@ export async function readLaneFolder(executor: CommandExecutorPort, target: Lane
     branch: branch.exitCode === 0 ? branch.stdout.trim().replace(/^refs\/heads\//, '') : null,
     head: head.trim(),
   };
+}
+
+/** What is at the lane path, for a caller that goes on with the folder or makes it again. */
+export async function readLaneFolderNow(executor: CommandExecutorPort, target: LaneRepositoryTarget): Promise<LaneFolderNow> {
+  const folder = await readLaneFolder(executor, target);
+  return folder === null
+    ? { outcome: 'missing' }
+    : { outcome: 'present', head: folder.head, branch: folder.branch, clean: await isUnchanged(executor, folder.lane.path) };
 }
 
 /** The clone's branch is at the lane's head, and a clone ref reaches every commit the lane keeps under another name. */
