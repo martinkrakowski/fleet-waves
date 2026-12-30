@@ -1,0 +1,430 @@
+/** Ending a lane repository, with real git: securing its work in the clone, removing the folder, releasing the base. */
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import * as path from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+
+import type { CommandExecutorPort } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
+import type { RemoveWorktreeRequest } from '../../../application/ports/out/WorkspacePort.out-port.js';
+import type { AttemptRunnerRecord } from '../../../domain/execution-records.js';
+import { laneKey } from '../LaneRepositoryGit.helper.js';
+import { LocalExecutor } from '../LocalExecutor.adapter.js';
+import { WorkspaceAdapter } from '../WorkspaceAdapter.adapter.js';
+import { BRANCH, StoppingExecutor, adapter, commitFile, git, received, withLane, type Env } from './lane-repository-fixture.js';
+
+vi.setConfig({ testTimeout: 60_000 });
+
+const HOST: AttemptRunnerRecord = {
+  kind: 'opencode', remotePort: 4166, host: 'lane-host', hostName: 'lane-host', agent: null, model: null, variant: null,
+};
+const FORCED = { kind: 'force-unsealed', attemptId: 'attempt-1', approvalReference: 'archive-ref' } as const;
+
+const workspace = (executor: CommandExecutorPort = new LocalExecutor()) =>
+  new WorkspaceAdapter({ executorForRecordedHost: () => ({ ok: true, executor }) });
+const targetFor = (env: Env) => ({ ...env.target, recordedHost: HOST });
+const headOf = (env: Env) => git(env.lane, 'rev-parse', 'HEAD');
+const secure = (env: Env, commit = headOf(env)) => adapter().secureLaneWork({ ...targetFor(env), commit });
+const inspect = (env: Env, executor?: CommandExecutorPort) =>
+  workspace(executor).inspectWorktreeForRemoval({
+    repositoryRoot: env.clone, worktreePath: env.lane, defaultRef: 'origin/main', recordedHost: HOST, laneRepository: targetFor(env),
+  });
+const activity = async (env: Env): Promise<string | null> => {
+  const read = await inspect(env);
+  return read.outcome === 'inspected' ? read.facts.lastActivity.iso : null;
+};
+function removal(env: Env, expectedHead: string, expectedLastActivityIso: string | null) {
+  return {
+    repositoryRoot: env.clone, worktreeRoot: env.target.worktreeRoot, worktreePath: env.lane, expectedHead, expectedBranch: BRANCH,
+    expectedLastActivityIso, recordedHost: HOST, manifest: FORCED, laneRepository: targetFor(env),
+  };
+}
+async function remove(env: Env, executor?: CommandExecutorPort) {
+  const head = headOf(env);
+  return workspace(executor).removeWorktree(removal(env, head, await activity(env)));
+}
+/** The same request with one field left out. */
+function without(request: RemoveWorktreeRequest, field: 'manifest' | 'laneRepository'): RemoveWorktreeRequest {
+  const rest = { ...request };
+  Reflect.deleteProperty(rest, field);
+  return rest;
+}
+/** Refs of the clone that keep a lane's base commit. */
+const keptBases = (env: Env) => git(env.clone, 'for-each-ref', '--format=%(refname)', 'refs/fleet/lane-base');
+const besides = (env: Env) => readdirSync(env.target.worktreeRoot);
+/** A lane with one commit that the clone has. */
+async function securedLane(): Promise<Env & { readonly head: string }> {
+  const env = await withLane();
+  const head = commitFile(env.lane, 'work', 'work');
+  expect(await secure(env)).toEqual({ outcome: 'secured' });
+  return { ...env, head };
+}
+
+describe('securing the work of a lane repository', () => {
+  it('receives a head the clone lacks, and answers the same when it is asked again', async () => {
+    const env = await withLane();
+    const head = commitFile(env.lane, 'work', 'work');
+    expect(received(env)).toBeNull();
+    expect(await secure(env)).toEqual({ outcome: 'secured' });
+    expect(received(env)).toBe(head);
+    expect(await secure(env)).toEqual({ outcome: 'secured' });
+    expect(existsSync(env.lane)).toBe(true);
+  });
+
+  it('keeps the branch of a lane without a commit, at its base', async () => {
+    const env = await withLane();
+    expect(await secure(env)).toEqual({ outcome: 'secured' });
+    expect(received(env)).toBe(env.base);
+  });
+
+  it('refuses a head the lane is no longer at, and receives nothing', async () => {
+    const env = await withLane();
+    const named = commitFile(env.lane, 'work', 'work');
+    commitFile(env.lane, 'later', 'later');
+    expect(await secure(env, named)).toEqual({ outcome: 'refused', reason: 'lane-head-moved' });
+    expect(received(env)).toBeNull();
+  });
+
+  it('refuses a head behind the last received commit, and leaves the branch where it is', async () => {
+    const env = await securedLane();
+    commitFile(env.lane, 'second', 'second');
+    await secure(env);
+    const tip = received(env);
+    git(env.lane, 'reset', '-q', '--hard', env.head);
+    expect(await secure(env)).toEqual({ outcome: 'refused', reason: 'not-a-fast-forward' });
+    git(env.lane, 'reset', '-q', '--hard', env.base);
+    expect(await secure(env)).toEqual({ outcome: 'refused', reason: 'lane-not-received' });
+    expect(received(env)).toBe(tip);
+  });
+
+  it.each([
+    ['another branch', (env: Env) => { git(env.lane, 'checkout', '-q', '-b', 'aside'); commitFile(env.lane, 'aside', 'aside'); git(env.lane, 'checkout', '-q', BRANCH); }],
+    ['a stash', (env: Env) => { writeFileSync(path.join(env.lane, 'one'), 'changed'); git(env.lane, 'stash', '-q'); }],
+    ['a tag on a file', (env: Env) => { git(env.lane, 'tag', 'file', git(env.lane, 'hash-object', '-w', '--stdin', '--path', 'x')); }],
+  ])('refuses while the lane keeps work under %s that the clone lacks', async (_name, make) => {
+    const env = await withLane();
+    make(env);
+    expect(await secure(env)).toEqual({ outcome: 'refused', reason: 'lane-holds-other-work' });
+  });
+
+  it('accepts another branch whose commits are part of what the clone received', async () => {
+    const env = await withLane();
+    commitFile(env.lane, 'work', 'work');
+    git(env.lane, 'branch', 'backup');
+    git(env.lane, 'branch', 'start', env.base);
+    commitFile(env.lane, 'more', 'more');
+    expect(await secure(env)).toEqual({ outcome: 'secured' });
+  });
+
+  it('refuses a commit that the clone holds only under a ref it keeps for a lane', async () => {
+    const env = await withLane();
+    git(env.lane, 'checkout', '-q', '-b', 'aside');
+    const aside = commitFile(env.lane, 'aside', 'aside');
+    git(env.lane, 'checkout', '-q', BRANCH);
+    git(env.clone, 'fetch', '-q', env.lane, `${aside}:refs/fleet/lane-base/other`);
+    expect(await secure(env)).toEqual({ outcome: 'refused', reason: 'lane-holds-other-work' });
+  });
+
+  it('refuses a commit that only an object without a ref of the clone holds', async () => {
+    const env = await withLane();
+    git(env.lane, 'checkout', '-q', '-b', 'aside');
+    const aside = commitFile(env.lane, 'aside', 'aside');
+    git(env.lane, 'checkout', '-q', BRANCH);
+    git(env.clone, 'fetch', '-q', '--no-write-fetch-head', env.lane, aside);
+    expect(git(env.clone, 'cat-file', '-t', aside)).toBe('commit');
+    expect(await secure(env)).toEqual({ outcome: 'refused', reason: 'lane-holds-other-work' });
+  });
+});
+
+describe('inspecting a lane repository for its removal', () => {
+  it('answers the facts of the folder, and the same settings and files are there afterwards', async () => {
+    const env = await securedLane();
+    writeFileSync(path.join(env.lane, 'new'), 'new');
+    writeFileSync(path.join(env.lane, 'one'), 'changed');
+    const config = readFileSync(path.join(env.lane, '.git', 'config'), 'utf8');
+    const read = await inspect(env);
+    expect(read).toMatchObject({
+      outcome: 'inspected',
+      facts: {
+        path: env.lane, head: env.head, branch: BRANCH, detached: false, headOnDefault: false, locked: false,
+        status: { tracked: 1, untracked: 1, unmerged: 0 }, inProgressOperations: [], processInside: false, lastActivity: { unknown: false },
+      },
+    });
+    expect(readFileSync(path.join(env.lane, '.git', 'config'), 'utf8')).toBe(config);
+  });
+
+  it('accepts a local list that hides only what the same list of the clone hides', async () => {
+    const env = await withLane();
+    const list = (repository: string, content: string) => {
+      mkdirSync(path.join(repository, '.git/info'), { recursive: true });
+      writeFileSync(path.join(repository, '.git/info/exclude'), content);
+    };
+    writeFileSync(path.join(env.lane, 'notes'), '');
+    list(env.clone, '# the clone\nnotes\n');
+    list(env.lane, '\nnotes\n');
+    expect(await inspect(env)).toMatchObject({ outcome: 'inspected', facts: { status: { untracked: 0 } } });
+    list(env.lane, 'notes\nmore\n');
+    expect(await inspect(env)).toEqual({ outcome: 'refused', reason: 'lane-config-untrusted' });
+  });
+
+  it('answers a detached head as no branch', async () => {
+    const env = await securedLane();
+    git(env.lane, 'checkout', '-q', '--detach');
+    expect(await inspect(env)).toMatchObject({ outcome: 'inspected', facts: { branch: null, detached: true, head: env.head } });
+  });
+
+  it('answers a folder that is not there as missing', async () => {
+    const env = await withLane();
+    rmSync(env.lane, { recursive: true });
+    expect(await inspect(env)).toEqual({ outcome: 'refused', reason: 'lane-folder-missing' });
+  });
+
+  it.each([
+    ['a plain folder', 'not-a-lane-repository', (env: Env) => { rmSync(env.lane, { recursive: true }); mkdirSync(env.lane); writeFileSync(path.join(env.lane, 'kept'), ''); }],
+    ['a half-made repository', 'not-a-lane-repository', (env: Env) => rmSync(path.join(env.lane, '.git', 'HEAD'))],
+    ['a repository that borrows from elsewhere', 'not-a-lane-repository', (env: Env) => writeFileSync(path.join(env.lane, '.git/objects/info/alternates'), `${env.root}/origin/.git/objects\n`)],
+    ['a link to the lane folder', 'not-a-lane-repository', (env: Env) => { renameSync(env.lane, `${env.lane}-real`); symlinkSync(`${env.lane}-real`, env.lane); }],
+    ['settings that name a helper', 'lane-config-untrusted', (env: Env) => { git(env.lane, 'config', 'core.fsmonitor', '/bin/false'); }],
+    ['settings that hide new files', 'lane-config-untrusted', (env: Env) => { git(env.lane, 'config', 'core.excludesFile', '/dev/null'); }],
+    ['a local list that hides new files', 'lane-config-untrusted', (env: Env) => { mkdirSync(path.join(env.lane, '.git/info'), { recursive: true }); writeFileSync(path.join(env.lane, '.git/info/exclude'), '# note\n*.txt\n'); }],
+    ['a further working folder', 'lane-holds-other-work', (env: Env) => { git(env.lane, 'worktree', 'add', '-q', '-b', 'second', path.join(env.root, 'second')); }],
+    ['a base commit the clone keeps differently', 'base-differs', (env: Env) => { git(env.clone, 'update-ref', keptBases(env), `${env.base}~1`); }],
+    ['no base commit kept in the clone', 'lane-not-known', (env: Env) => { git(env.clone, 'update-ref', '-d', keptBases(env)); }],
+  ])('refuses %s and leaves it as it is', async (_name, reason, change) => {
+    const env = await withLane();
+    change(env);
+    const before = readdirSync(env.lane).sort((a, b) => a.localeCompare(b));
+    expect(await inspect(env)).toEqual({ outcome: 'refused', reason });
+    expect(await workspace().removeWorktree(removal(env, env.base, '2026-12-30T00:00:00.000Z'))).toEqual({ outcome: 'refused', reason });
+    expect(readdirSync(env.lane).sort((a, b) => a.localeCompare(b))).toEqual(before);
+  });
+
+  it('refuses a lane path that is reached through a link', async () => {
+    const env = await withLane();
+    symlinkSync(env.target.worktreeRoot, path.join(env.root, 'alias'));
+    const aliased = { ...env, lane: path.join(env.root, 'alias', 'lane-1') };
+    const target = { ...env.target, worktreeRoot: path.join(env.root, 'alias'), worktreePath: aliased.lane };
+    expect(await inspect({ ...aliased, target })).toEqual({ outcome: 'refused', reason: 'outside-worktree-root' });
+  });
+
+  it('answers unknown for a head that cannot be read', async () => {
+    const env = await withLane();
+    writeFileSync(path.join(env.lane, '.git', 'HEAD'), 'ref: refs/heads/none\n');
+    expect(await inspect(env)).toEqual({ outcome: 'unknown', reason: 'lane-head-failed' });
+  });
+});
+
+describe('removing a lane repository', () => {
+  it('removes a clean folder whose work the clone holds, and nothing else', async () => {
+    const env = await securedLane();
+    mkdirSync(path.join(env.target.worktreeRoot, 'neighbour'));
+    expect(await remove(env)).toEqual({ outcome: 'removed', branchTip: env.head });
+    expect(besides(env)).toEqual(['neighbour']);
+    expect(received(env)).toBe(env.head);
+    expect(git(env.clone, 'show', `${BRANCH}:work`)).toBe('work');
+    expect(keptBases(env)).not.toBe('');
+  });
+
+  it('deletes a link inside the folder and not what it points to', async () => {
+    const env = await withLane();
+    const outside = path.join(env.root, 'outside');
+    mkdirSync(outside);
+    writeFileSync(path.join(outside, 'kept'), 'kept');
+    symlinkSync(outside, path.join(env.lane, 'link'));
+    git(env.lane, 'add', 'link');
+    git(env.lane, 'commit', '-q', '-m', 'link');
+    await secure(env);
+    expect(await remove(env)).toMatchObject({ outcome: 'removed' });
+    expect(readFileSync(path.join(outside, 'kept'), 'utf8')).toBe('kept');
+  });
+
+  it('refuses while the clone lacks the last commit', async () => {
+    const env = await securedLane();
+    commitFile(env.lane, 'later', 'later');
+    expect(await remove(env)).toEqual({ outcome: 'refused', reason: 'lane-not-received' });
+    expect(existsSync(path.join(env.lane, 'later'))).toBe(true);
+  });
+
+  it('refuses while a stash holds work the clone lacks', async () => {
+    const env = await securedLane();
+    writeFileSync(path.join(env.lane, 'one'), 'changed');
+    git(env.lane, 'stash', '-q');
+    expect(await remove(env)).toEqual({ outcome: 'refused', reason: 'lane-holds-other-work' });
+  });
+
+  it.each([
+    ['an uncommitted change', 'dirty', (env: Env) => writeFileSync(path.join(env.lane, 'one'), 'changed')],
+    ['an untracked file', 'dirty', (env: Env) => writeFileSync(path.join(env.lane, 'new'), 'new')],
+    ['an operation in progress', 'busy', (env: Env) => writeFileSync(path.join(env.lane, '.git', 'MERGE_HEAD'), `${env.base}\n`)],
+    ['another branch checked out', 'branch-mismatch', (env: Env) => { git(env.lane, 'checkout', '-q', '-b', 'other'); }],
+    ['no branch checked out', 'detached', (env: Env) => { git(env.lane, 'checkout', '-q', '--detach'); }],
+  ])('refuses %s as it does for a worktree', async (_name, reason, change) => {
+    const env = await securedLane();
+    change(env);
+    expect(await remove(env)).toEqual({ outcome: 'refused', reason });
+    expect(existsSync(env.lane)).toBe(true);
+  });
+
+  it('refuses a file git ignores that was written after the caller read the folder', async () => {
+    const env = await withLane();
+    commitFile(env.lane, '.gitignore', 'ignored\n');
+    await secure(env);
+    const read = await activity(env);
+    writeFileSync(path.join(env.lane, 'ignored'), 'late');
+    const later = new Date(Date.parse(read!) + 5_000.5);
+    utimesSync(path.join(env.lane, 'ignored'), later, later);
+    expect(await workspace().removeWorktree(removal(env, headOf(env), read))).toEqual({ outcome: 'refused', reason: 'busy' });
+    expect(existsSync(env.lane)).toBe(true);
+  });
+
+  it('refuses while a process works inside the folder', async () => {
+    const env = await securedLane();
+    const child = spawn('sleep', ['60'], { cwd: env.lane, stdio: 'ignore' });
+    const ended = once(child, 'exit');
+    try {
+      await once(child, 'spawn');
+      expect(await remove(env)).toEqual({ outcome: 'refused', reason: 'busy' });
+    } finally {
+      child.kill();
+      await ended;
+    }
+    expect(await remove(env)).toMatchObject({ outcome: 'removed' });
+  });
+
+  it('still asks for the collected artifacts', async () => {
+    const env = await securedLane();
+    const request = { ...removal(env, env.head, await activity(env)), manifest: { kind: 'uncollected' } as const };
+    expect(await workspace().removeWorktree(request)).toEqual({ outcome: 'refused', reason: 'artifacts not collected' });
+    expect(existsSync(env.lane)).toBe(true);
+  });
+
+  it.each([
+    ['a plain folder', (at: string) => mkdirSync(at)],
+    ['another repository', (at: string, env: Env) => { git(env.root, 'clone', '-q', '--shared', env.clone, at); writeFileSync(path.join(at, '.git/objects/info/alternates'), '/elsewhere\n'); }],
+  ])('leaves %s that took the place of the lane between the checks and the removal', async (_name, replace) => {
+    const env = await securedLane();
+    const real = new LocalExecutor();
+    const swapping: CommandExecutorPort = {
+      run: (argv, options) => {
+        if (argv.includes('fleet-delete')) {
+          renameSync(env.lane, path.join(env.root, 'moved'));
+          replace(env.lane, env);
+          writeFileSync(path.join(env.lane, 'kept'), 'kept');
+        }
+        return real.run(argv, options);
+      },
+    };
+    expect(await remove(env, swapping)).toEqual({ outcome: 'refused', reason: 'not-a-lane-repository' });
+    expect(readFileSync(path.join(env.lane, 'kept'), 'utf8')).toBe('kept');
+  });
+
+  it('stopped after any one of its commands, loses no work and can be repeated to the same end', async () => {
+    const whole = await securedLane();
+    const counting = new StoppingExecutor(Number.POSITIVE_INFINITY);
+    const read = await activity(whole);
+    expect(await workspace(counting).removeWorktree(removal(whole, whole.head, read))).toMatchObject({ outcome: 'removed' });
+    expect(counting.calls).toBeGreaterThan(10);
+    const env = await securedLane();
+    const seen = await activity(env);
+    for (let stopAt = 1; stopAt <= counting.calls; stopAt += 1) {
+      const answer = await workspace(new StoppingExecutor(stopAt)).removeWorktree(removal(env, env.head, seen));
+      expect(received(env)).toBe(env.head);
+      if (existsSync(env.lane)) {
+        expect(answer.outcome).not.toBe('removed');
+        // Without the lock git writes nothing into the folder, so it stays as quiet as it was.
+        expect(git(env.lane, '--no-optional-locks', 'status', '--porcelain')).toBe('');
+        expect(headOf(env)).toBe(env.head);
+      }
+    }
+    expect(existsSync(env.lane)).toBe(false);
+    expect(await adapter().releaseLaneBase(targetFor(env))).toEqual({ outcome: 'released' });
+    expect(besides(env)).toEqual([]);
+  }, 180_000);
+
+  it('answers partial when some of the folder cannot be deleted, and the release finishes it', async () => {
+    const env = await withLane();
+    commitFile(env.lane, '.gitignore', 'held\n');
+    await secure(env);
+    mkdirSync(path.join(env.lane, 'held'));
+    writeFileSync(path.join(env.lane, 'held', 'file'), '');
+    chmodSync(path.join(env.lane, 'held'), 0o555);
+    const answer = await remove(env);
+    const left = besides(env);
+    const held = path.join(env.target.worktreeRoot, left[0]!, 'held');
+    try {
+      expect(answer).toEqual({ outcome: 'partial', detail: 'directory-present' });
+      expect(left).toEqual([expect.stringMatching(new RegExp(`^\\.fleet-gone-${laneKey(env.lane)}-`))]);
+      expect(await inspect(env)).toEqual({ outcome: 'refused', reason: 'lane-folder-missing' });
+      expect(await adapter().releaseLaneBase(targetFor(env))).toEqual({ outcome: 'unknown', reason: 'leftovers-failed' });
+      expect(keptBases(env)).not.toBe('');
+    } finally {
+      chmodSync(held, 0o755);
+    }
+    expect(await adapter().releaseLaneBase(targetFor(env))).toEqual({ outcome: 'released' });
+    expect(besides(env)).toEqual([]);
+  });
+
+  it('refuses a request whose lane repository names another folder, clone, root or branch, with no command run', async () => {
+    const env = await securedLane();
+    const run = vi.fn();
+    const good = removal(env, env.head, '2026-12-30T00:00:00.000Z');
+    for (const other of [
+      { worktreePath: `${env.lane}-2` }, { clonePath: env.root }, { worktreeRoot: env.root }, { branchName: 'fleet/run-2' }, { baseCommit: 'main' },
+    ]) {
+      const laneRepository = { ...good.laneRepository, ...other };
+      expect(await workspace({ run }).removeWorktree({ ...good, laneRepository })).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    }
+    expect(await workspace({ run }).removeWorktree({ ...good, laneRepository: null as never })).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    expect(await workspace({ run }).removeOrphanWorktree(without(good, 'manifest'))).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it('is never removed by a request that does not name the lane repository', async () => {
+    const env = await securedLane();
+    const asWorktree = without(removal(env, env.head, await activity(env)), 'laneRepository');
+    expect(await workspace().removeWorktree(asWorktree)).toEqual({ outcome: 'refused', reason: 'not-a-linked-worktree' });
+    expect(await workspace().removeOrphanWorktree(without(asWorktree, 'manifest'))).toEqual({ outcome: 'refused', reason: 'not-a-linked-worktree' });
+    expect(existsSync(env.lane)).toBe(true);
+  });
+});
+
+describe('releasing the base of a lane repository', () => {
+  const leftover = (env: Env, kind: 'new' | 'gone', minutesOld: number, key = laneKey(env.lane)): string => {
+    const folder = path.join(env.target.worktreeRoot, `.fleet-${kind}-${key}-x`);
+    mkdirSync(folder);
+    writeFileSync(path.join(folder, 'file'), '');
+    const at = new Date(Date.now() - minutesOld * 60_000);
+    utimesSync(folder, at, at);
+    return folder;
+  };
+
+  it('releases only the ref of the recorded lane, and answers the same when it is asked again', async () => {
+    const env = await withLane();
+    const second = { ...targetFor(env), worktreePath: path.join(env.target.worktreeRoot, 'lane-2'), branchName: 'fleet/run-2' };
+    expect(await adapter().createLaneRepository(second)).toEqual({ outcome: 'created' });
+    rmSync(env.lane, { recursive: true });
+    expect(await adapter().releaseLaneBase(targetFor(env))).toEqual({ outcome: 'released' });
+    expect(keptBases(env)).toBe(`refs/fleet/lane-base/fleet/run-2/${laneKey(second.worktreePath)}`);
+    expect(await adapter().releaseLaneBase(targetFor(env))).toEqual({ outcome: 'already-released' });
+    expect(lstatSync(second.worktreePath).isDirectory()).toBe(true);
+  });
+
+  it('deletes what stopped calls for this lane left, and nothing of another lane', async () => {
+    const env = await withLane();
+    rmSync(env.lane, { recursive: true });
+    const other = leftover(env, 'gone', 500, laneKey('/another/lane'));
+    leftover(env, 'gone', 0);
+    leftover(env, 'new', 500);
+    expect(await adapter().releaseLaneBase(targetFor(env))).toEqual({ outcome: 'released' });
+    expect(besides(env)).toEqual([path.basename(other)]);
+  });
+
+  it('keeps the ref while a folder for the lane may still be in the making', async () => {
+    const env = await withLane();
+    rmSync(env.lane, { recursive: true });
+    const young = leftover(env, 'new', 1);
+    expect(await adapter().releaseLaneBase(targetFor(env))).toEqual({ outcome: 'refused', reason: 'lane-still-there' });
+    expect(existsSync(young)).toBe(true);
+    expect(keptBases(env)).not.toBe('');
+  });
+});

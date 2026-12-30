@@ -110,7 +110,11 @@ import type {
   WorktreeStatusCounts,
 } from '../../application/ports/out/WorkspacePort.out-port.js';
 import { snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
+import type { LaneRepositoryTarget } from '../../application/ports/out/LaneRepositoryPort.out-port.js';
 import { AttemptArtifactAdapter } from './AttemptArtifactAdapter.adapter.js';
+import { targetIsValid } from './LaneRepositoryAdapter.adapter.js';
+import { LaneRepositoryStop } from './LaneRepositoryGit.helper.js';
+import { deleteLaneFolder, readLaneFolder, requireSecured, type LaneFolder } from './LaneRepositoryRemove.helper.js';
 import {
   worktreeRootRefusal,
   BASE_COMMIT_PATTERN,
@@ -452,6 +456,31 @@ function removalActivityExecutor(executor: CommandExecutorPort): CommandExecutor
       });
     },
   };
+}
+
+/**
+ * The lane repository a removal request names, undefined when it names none, or null when it is malformed or does not
+ * name the same clone and folder as the request itself.
+ */
+function requestedLaneRepository(
+  raw: unknown,
+  same: { readonly clonePath: string; readonly worktreePath: string; readonly worktreeRoot?: string; readonly branchName?: string },
+): LaneRepositoryTarget | null | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  try {
+    const target = snapshotPlainDataRecord(raw) as unknown as LaneRepositoryTarget | null;
+    const agrees = target !== null && Object.entries(same).every(([key, value]) => target[key as keyof typeof same] === value);
+    return agrees && targetIsValid(target) ? target : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The clone's list entry a worktree would have, for a lane repository: git has no lock for it. */
+function laneFolderEntry({ lane, head, branch }: LaneFolder): ListedWorktreeEntry {
+  return { path: lane.path, head, branch, locked: false, prunable: false };
 }
 
 const CWD_PERMISSION_DENIED_LINE = /^find: [\u2018'`"]?\/proc\/\d+\/cwd[\u2019'`"]?: Permission denied$/;
@@ -3641,6 +3670,15 @@ export class WorkspaceAdapter implements WorkspacePort {
     if (!removeWorktreeManifestIsValid(snapshotted.manifest)) {
       return { outcome: 'refused', reason: 'invalid-request' };
     }
+    const laneRepository = requestedLaneRepository(snapshotted.laneRepository, {
+      clonePath: snapshotted.repositoryRoot,
+      worktreeRoot: snapshotted.worktreeRoot,
+      worktreePath: snapshotted.worktreePath,
+      branchName: snapshotted.expectedBranch,
+    });
+    if (laneRepository === null) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
 
     // 2. The removal runs on the recorded host's executor and nowhere else.
     const executor = this.recordedHostExecutor(snapshotted.recordedHost);
@@ -3648,9 +3686,11 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'unknown', reason: 'no executor for the recorded host' };
     }
     try {
-      return await this.removeCheckedListedWorktree(snapshotted, executor);
-    } catch {
-      return { outcome: 'unknown', reason: 'the removal did not report' };
+      return laneRepository === undefined
+        ? await this.removeCheckedListedWorktree(snapshotted, executor)
+        : await this.removeCheckedLaneFolder(snapshotted, laneRepository, executor);
+    } catch (error) {
+      return error instanceof LaneRepositoryStop ? error.answer : { outcome: 'unknown', reason: 'the removal did not report' };
     }
   }
 
@@ -3665,7 +3705,7 @@ export class WorkspaceAdapter implements WorkspacePort {
    */
   async removeOrphanWorktree(request: RemoveOrphanWorktreeRequest): Promise<RemoveOrphanWorktreeResult> {
     const snapshotted = snapshotRemoveWorktreeRequest(request);
-    if (snapshotted === null || Object.hasOwn(snapshotted, 'manifest')) {
+    if (snapshotted === null || Object.hasOwn(snapshotted, 'manifest') || Object.hasOwn(snapshotted, 'laneRepository')) {
       return { outcome: 'refused', reason: 'invalid-request' };
     }
     const gated: RemoveWorktreeRequest = { ...snapshotted, manifest: { kind: 'uncollected' } };
@@ -3745,6 +3785,29 @@ export class WorkspaceAdapter implements WorkspacePort {
   }
 
   /**
+   * `removeWorktree` for a lane repository: the folder is the one the request names and the clone holds its work, then
+   * the same guards as for a worktree, then the folder is deleted.
+   */
+  private async removeCheckedLaneFolder(
+    request: RemoveWorktreeRequest,
+    laneRepository: LaneRepositoryTarget,
+    executor: CommandExecutorPort,
+  ): Promise<RemoveWorktreeResult> {
+    const folder = await readLaneFolder(executor, laneRepository);
+    if (folder === null) {
+      return { outcome: 'refused', reason: 'lane-folder-missing' };
+    }
+    await requireSecured(executor, laneRepository, folder, request.expectedHead);
+    const stopped = await this.removalGuards(request, laneFolderEntry(folder), executor, false);
+    if (stopped !== null) {
+      return stopped;
+    }
+    return (await deleteLaneFolder(executor, folder))
+      ? { outcome: 'removed', branchTip: folder.head }
+      : { outcome: 'partial', detail: 'directory-present' };
+  }
+
+  /**
    * Steps 3–6 of `removeWorktree` on a resolved executor: find the worktree in
    * the clone's list, re-read HEAD, branch, status, lock, in-progress
    * operations and the bounded file walk through the same executor, then
@@ -3757,8 +3820,7 @@ export class WorkspaceAdapter implements WorkspacePort {
     /** GCU3: an orphan has no attempt and no manifest; every git and activity guard still runs. */
     skipManifest = false,
   ): Promise<RemoveWorktreeResult> {
-    const { repositoryRoot, worktreeRoot, worktreePath, expectedHead, expectedBranch, expectedLastActivityIso } =
-      request;
+    const { repositoryRoot, worktreeRoot, worktreePath, expectedHead } = request;
 
     // 3. Containment and the listed facts. C2': the git reads run hardened.
     const listRun = await runRemovalGitRead(executor, repositoryRoot, [
@@ -3815,6 +3877,71 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'refused', reason: 'path-refused' };
     }
 
+    const stopped = await this.removalGuards(request, entry, executor, skipManifest);
+    if (stopped !== null) {
+      return stopped;
+    }
+
+    // 5. Remove: the clone pins, and no flags on `worktree remove` itself.
+    const removeRun = await executor.run(
+      pinnedLocalGitArgv(repositoryRoot, ['worktree', 'remove', worktreePath]),
+      { timeoutMs: GIT_TIMEOUT_MS, maxBufferBytes: REMOVAL_READ_MAX_BUFFER_BYTES },
+    );
+    if (removeRun.exitCode === null || removeRun.error !== undefined) {
+      return { outcome: 'unknown', reason: 'the remove did not report an exit code' };
+    }
+    if (removeRun.exitCode !== 0) {
+      return { outcome: 'refused', reason: 'git-refused' };
+    }
+
+    // 6. Post-conditions, only after exit 0.
+    const existsRun = await executor.run(['test', '-e', worktreePath], {
+      timeoutMs: PROBE_TIMEOUT_MS,
+      maxBufferBytes: REMOVAL_READ_MAX_BUFFER_BYTES,
+    });
+    // `test -e` answers 1 when the directory is gone; a missing exit code, a
+    // reported error or any other exit is an unanswered probe, never a proof
+    // of removal.
+    if (existsRun.exitCode === null || existsRun.error !== undefined) {
+      return { outcome: 'unknown', reason: 'the existence probe did not report an exit code' };
+    }
+    if (existsRun.exitCode === 0) {
+      return { outcome: 'partial', detail: 'directory-present' };
+    }
+    if (existsRun.exitCode !== 1) {
+      return { outcome: 'unknown', reason: 'the existence probe failed' };
+    }
+    const relistRun = await runRemovalGitRead(executor, repositoryRoot, [
+      'worktree',
+      'list',
+      '--porcelain',
+    ]);
+    // A failed or unparseable relist cannot confirm that the administrative
+    // entry is gone, so it must not be reported as `removed`.
+    if (relistRun.exitCode === null || relistRun.error !== undefined) {
+      return { outcome: 'unknown', reason: 'the post-removal worktree list did not report an exit code' };
+    }
+    if (relistRun.exitCode !== 0) {
+      return { outcome: 'unknown', reason: 'the post-removal worktree list failed' };
+    }
+    const relisted = parseWorktreeList(relistRun.stdout);
+    if (relisted === null) {
+      return { outcome: 'unknown', reason: 'the post-removal worktree list output could not be parsed' };
+    }
+    if (listedWorktreeAt(relisted, entry.path) !== null) {
+      return { outcome: 'partial', detail: 'admin-entry-present' };
+    }
+    return { outcome: 'removed', branchTip: expectedHead };
+  }
+
+  /** Step 4 of `removeWorktree`, up to the last read before the removal itself; null when every guard holds. */
+  private async removalGuards(
+    request: RemoveWorktreeRequest,
+    entry: ListedWorktreeEntry,
+    executor: CommandExecutorPort,
+    skipManifest: boolean,
+  ): Promise<RemoveWorktreeResult | null> {
+    const { worktreePath, expectedHead, expectedBranch, expectedLastActivityIso } = request;
     // 4. Re-read the facts, in this order, through the same executor.
     //    HEAD first: a moved HEAD refuses before anything else is read.
     const headRun = await runRemovalGitRead(executor, worktreePath, ['rev-parse', 'HEAD']);
@@ -3924,56 +4051,7 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'refused', reason: 'busy' };
     }
 
-    // 5. Remove: the clone pins, and no flags on `worktree remove` itself.
-    const removeRun = await executor.run(
-      pinnedLocalGitArgv(repositoryRoot, ['worktree', 'remove', worktreePath]),
-      { timeoutMs: GIT_TIMEOUT_MS, maxBufferBytes: REMOVAL_READ_MAX_BUFFER_BYTES },
-    );
-    if (removeRun.exitCode === null || removeRun.error !== undefined) {
-      return { outcome: 'unknown', reason: 'the remove did not report an exit code' };
-    }
-    if (removeRun.exitCode !== 0) {
-      return { outcome: 'refused', reason: 'git-refused' };
-    }
-
-    // 6. Post-conditions, only after exit 0.
-    const existsRun = await executor.run(['test', '-e', worktreePath], {
-      timeoutMs: PROBE_TIMEOUT_MS,
-      maxBufferBytes: REMOVAL_READ_MAX_BUFFER_BYTES,
-    });
-    // `test -e` answers 1 when the directory is gone; a missing exit code, a
-    // reported error or any other exit is an unanswered probe, never a proof
-    // of removal.
-    if (existsRun.exitCode === null || existsRun.error !== undefined) {
-      return { outcome: 'unknown', reason: 'the existence probe did not report an exit code' };
-    }
-    if (existsRun.exitCode === 0) {
-      return { outcome: 'partial', detail: 'directory-present' };
-    }
-    if (existsRun.exitCode !== 1) {
-      return { outcome: 'unknown', reason: 'the existence probe failed' };
-    }
-    const relistRun = await runRemovalGitRead(executor, repositoryRoot, [
-      'worktree',
-      'list',
-      '--porcelain',
-    ]);
-    // A failed or unparseable relist cannot confirm that the administrative
-    // entry is gone, so it must not be reported as `removed`.
-    if (relistRun.exitCode === null || relistRun.error !== undefined) {
-      return { outcome: 'unknown', reason: 'the post-removal worktree list did not report an exit code' };
-    }
-    if (relistRun.exitCode !== 0) {
-      return { outcome: 'unknown', reason: 'the post-removal worktree list failed' };
-    }
-    const relisted = parseWorktreeList(relistRun.stdout);
-    if (relisted === null) {
-      return { outcome: 'unknown', reason: 'the post-removal worktree list output could not be parsed' };
-    }
-    if (listedWorktreeAt(relisted, entry.path) !== null) {
-      return { outcome: 'partial', detail: 'admin-entry-present' };
-    }
-    return { outcome: 'removed', branchTip: head };
+    return null;
   }
 
   /**
@@ -4385,6 +4463,10 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'refused', reason: 'invalid-request' };
     }
     const { repositoryRoot, worktreePath, defaultRef } = snapshotted;
+    const laneRepository = requestedLaneRepository(snapshotted.laneRepository, { clonePath: repositoryRoot, worktreePath });
+    if (laneRepository === null) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
 
     // 2. The read runs on the recorded host's executor; an unresolvable host
     //    is unknown — nothing is known to have been read.
@@ -4396,14 +4478,20 @@ export class WorkspaceAdapter implements WorkspacePort {
     }
 
     try {
-      return await this.inspectListedWorktree(executor, repositoryRoot, worktreePath, defaultRef);
-    } catch {
-      return { outcome: 'unknown', reason: 'worktree inspection failed' };
+      if (laneRepository === undefined) {
+        return await this.inspectListedWorktree(executor, repositoryRoot, worktreePath, defaultRef);
+      }
+      const folder = await readLaneFolder(executor, laneRepository);
+      return folder === null
+        ? { outcome: 'refused', reason: 'lane-folder-missing' }
+        : await this.readRemovalFacts(executor, laneFolderEntry(folder), worktreePath, defaultRef);
+    } catch (error) {
+      return error instanceof LaneRepositoryStop ? error.answer : { outcome: 'unknown', reason: 'worktree inspection failed' };
     }
   }
 
   /**
-   * Steps 3–11 of `inspectWorktreeForRemoval` on a resolved executor. Every
+   * Steps 3–5 of `inspectWorktreeForRemoval` on a resolved executor. Every
    * git read runs hardened (no network, no lazy fetch, no hooks, no
    * fsmonitor, bounded output); the outer try/catch stays in
    * `inspectWorktreeForRemoval` and answers `unknown` on any throw.
@@ -4438,7 +4526,16 @@ export class WorkspaceAdapter implements WorkspacePort {
     if (entry === null) {
       return { outcome: 'refused', reason: 'not-a-linked-worktree' };
     }
+    return this.readRemovalFacts(executor, entry, worktreePath, defaultRef);
+  }
 
+  /** Steps 6–11 of `inspectWorktreeForRemoval`: the facts of the folder that was found. */
+  private async readRemovalFacts(
+    executor: CommandExecutorPort,
+    entry: ListedWorktreeEntry,
+    worktreePath: string,
+    defaultRef: string,
+  ): Promise<InspectWorktreeForRemovalResult> {
     // 6. Facts from the entry.
     const { head, branch, locked } = entry;
     const detached = branch === null;
