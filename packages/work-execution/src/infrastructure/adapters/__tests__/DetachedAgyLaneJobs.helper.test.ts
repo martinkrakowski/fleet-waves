@@ -883,6 +883,19 @@ describe('DetachedAgyLaneJobs', { timeout: 30_000 }, () => {
     expect(await readOf()).toEqual({ outcome: 'running' });
   });
 
+  it('reads unknown when meta carries trailing data', async () => {
+    const dir = writeJobDir('agy-job-att-1-r0');
+    const now = Math.floor(Date.now() / 1000);
+    // Trailing data is refused whether its own line ends at the newline or at the end of the file.
+    for (const meta of [`${now} agy-job-att-1-r0\nextra\n`, `${now} agy-job-att-1-r0\nextra`]) {
+      writeFileSync(join(dir, 'meta'), meta);
+      expect(await readOf()).toEqual({ outcome: 'unknown' });
+    }
+    // The same meta without trailing data is the one line the start writes, and it reads as running.
+    writeFileSync(join(dir, 'meta'), `${now} agy-job-att-1-r0\n`);
+    expect(await readOf()).toEqual({ outcome: 'running' });
+  });
+
   it('uses the job directory modification time for the start grace when meta is missing', async () => {
     const dir = writeJobDir('agy-job-att-1-r0');
     rmSync(join(dir, 'meta'));
