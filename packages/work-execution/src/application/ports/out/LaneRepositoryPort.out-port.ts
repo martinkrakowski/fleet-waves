@@ -26,9 +26,29 @@ export interface LaneRepositoryTarget {
   readonly recordedHost: AttemptRunnerRecord;
 }
 
+export interface CreateLaneRepositoryRequest extends LaneRepositoryTarget {
+  /**
+   * Full id of the commit the lane's branch starts at, for work that goes on or for a folder that was lost. The clone
+   * holds it, and it contains the base commit. Absent: the branch starts at the base commit.
+   */
+  readonly headCommit?: string;
+}
+
 export interface ReceiveLaneCommitRequest extends LaneRepositoryTarget {
   /** Full id of the one commit to receive. */
   readonly commit: string;
+}
+
+/** `baseCommit` is the base the lane has had until now. */
+export interface ReplaceLaneCommitRequest extends LaneRepositoryTarget {
+  /** The run the lane belongs to; the replaced commit is kept as `refs/archive/<runId>.<first 12 characters>`. */
+  readonly runId: string;
+  /** Full id of the commit the clone's branch is at: the last received one, or the head the lane was made at. */
+  readonly replacedCommit: string;
+  /** Full id of the commit that takes its place. It need not contain the replaced one. */
+  readonly commit: string;
+  /** Full id of the base `commit` is built on. The clone holds it. It may be the base the lane has had. */
+  readonly newBaseCommit: string;
 }
 
 export type LaneRepositoryFailure =
@@ -41,12 +61,18 @@ export type LaneRepositoryRefusal =
   | 'outside-worktree-root'
   /** The clone does not hold the base commit. */
   | 'base-missing'
+  /** The clone does not hold the commit the lane is to start at. */
+  | 'head-missing'
   | 'not-a-commit'
-  /** The clone already has the branch. */
+  /** The clone already has the branch, and no head was named. */
   | 'branch-exists'
+  /** The clone's branch is not at the commit the caller named. */
+  | 'branch-moved'
+  /** The archive ref for the replaced commit names something else. It is left as it is. */
+  | 'archive-ref-taken'
   /** Another lane folder uses the branch. */
   | 'branch-in-use'
-  /** This lane folder was made for another base commit. */
+  /** The clone keeps another base commit for this lane folder: it was made for that one, or was moved to it. */
   | 'base-differs'
   /** Something else, or a lane that has already worked, is at the path. It is left as it is. */
   | 'path-exists-other'
@@ -75,15 +101,38 @@ export interface LaneRepositoryPort {
   /**
    * Make the lane's repository. It appears at its path complete or not at all, so a call can be repeated after a
    * crash. The clone gains one ref that keeps the base commit; `releaseLaneBase` removes it.
+   *
+   * With `headCommit` the clone's branch is made at that commit in the same step, or must be exactly there. The caller
+   * records that commit as the last received one: the next result has to contain it.
    */
   createLaneRepository(
-    request: LaneRepositoryTarget,
+    request: CreateLaneRepositoryRequest,
   ): Promise<{ readonly outcome: 'created' | 'already-created' } | LaneRepositoryFailure>;
 
   /** Receive one commit of the lane into the clone, under the lane's branch. The lane folder is not trusted. */
   receiveLaneCommit(
     request: ReceiveLaneCommitRequest,
   ): Promise<{ readonly outcome: 'received' | 'already-received' } | LaneRepositoryFailure>;
+
+  /**
+   * Receive a commit of the lane in place of the last received one, for a branch that was rebuilt. The new commit
+   * passes the same checks as any other, on the new base. Then the replaced commit is kept under its archive ref, and
+   * then the branch and the kept base commit move together, only from exactly the named commits.
+   *
+   * What the caller writes into the attempt record, and when:
+   *  1. Before the call: the intent, that is `replacedCommit`, `commit` and `newBaseCommit`, next to the unchanged base
+   *     commit and last received commit.
+   *  2. After `replaced` or `already-replaced`, in one write: the base commit becomes `newBaseCommit`, the last received
+   *     commit becomes `commit`, and the intent is removed. Later calls name the new base commit.
+   *
+   * A record that still has the intent after a crash means the call may or may not have moved the branch. The caller
+   * repeats it with the same values: `already-replaced` when it had, otherwise it is done now. After any `unknown` it
+   * does the same. A `refused` moved nothing; at most the archive ref was written, which a repeated call uses again.
+   * Without the intent, `base-differs` from `receiveLaneCommit` is the sign of a move that the record does not have.
+   */
+  replaceLaneCommit(
+    request: ReplaceLaneCommitRequest,
+  ): Promise<{ readonly outcome: 'replaced' | 'already-replaced'; readonly archiveRef: string } | LaneRepositoryFailure>;
 
   /** Remove the ref that keeps the base commit, once the lane folder is gone. */
   releaseLaneBase(

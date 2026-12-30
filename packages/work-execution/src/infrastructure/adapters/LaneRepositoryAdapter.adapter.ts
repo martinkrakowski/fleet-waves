@@ -2,18 +2,20 @@
 
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type {
+  CreateLaneRepositoryRequest,
   LaneRepositoryFailure,
   LaneRepositoryPort,
   LaneRepositoryTarget,
   ReceiveLaneCommitRequest,
+  ReplaceLaneCommitRequest,
 } from '../../application/ports/out/LaneRepositoryPort.out-port.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { isProtectedParkBranchName, isSafeParkBranchName } from '../../domain/park-release.js';
 import type { ExecutorForRecordedHostResult } from './ExecutorForHost.helper.js';
 import { normaliseRepositoryUrl } from './GitClonePinning.helper.js';
 import { createLaneRepository, releaseLaneBase } from './LaneRepositoryCreate.helper.js';
-import { LaneRepositoryStop, notKnown, refuse } from './LaneRepositoryGit.helper.js';
-import { DEFAULT_LANE_RECEIVE_LIMITS, receiveLaneCommit, type LaneReceiveLimits } from './LaneRepositoryReceive.helper.js';
+import { DEFAULT_LANE_RECEIVE_LIMITS, LaneRepositoryStop, notKnown, refuse, type LaneReceiveLimits } from './LaneRepositoryGit.helper.js';
+import { receiveLaneCommit, replaceLaneCommit } from './LaneRepositoryReceive.helper.js';
 import { isCleanAbsolutePath } from './WorktreeRecreateAdapter.adapter.js';
 
 export interface LaneRepositoryAdapterOptions {
@@ -22,8 +24,15 @@ export interface LaneRepositoryAdapterOptions {
 }
 
 const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+/** The run id becomes part of a ref name. */
+const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** An address with a password would end up in the lane's configuration. */
 const HOLDS_PASSWORD = /^[a-z]+:\/\/[^/@]*:[^/]*@/i;
+
+/** A full commit id of the same kind as the base commit's. */
+function isCommitId(value: unknown, baseCommit: string): boolean {
+  return typeof value === 'string' && COMMIT_ID.test(value) && value.length === baseCommit.length;
+}
 
 function targetIsValid(target: LaneRepositoryTarget): boolean {
   const { clonePath, worktreeRoot, worktreePath, branchName, baseCommit, repositoryAddress } = target;
@@ -32,8 +41,7 @@ function targetIsValid(target: LaneRepositoryTarget): boolean {
     worktreePath.startsWith(`${worktreeRoot}/`) &&
     isSafeParkBranchName(branchName) &&
     !isProtectedParkBranchName(branchName) &&
-    typeof baseCommit === 'string' &&
-    COMMIT_ID.test(baseCommit) &&
+    isCommitId(baseCommit, baseCommit) &&
     typeof repositoryAddress === 'string' &&
     normaliseRepositoryUrl(repositoryAddress) !== null &&
     !HOLDS_PASSWORD.test(repositoryAddress)
@@ -43,21 +51,50 @@ function targetIsValid(target: LaneRepositoryTarget): boolean {
 export class LaneRepositoryAdapter implements LaneRepositoryPort {
   constructor(private readonly options: LaneRepositoryAdapterOptions) {}
 
-  createLaneRepository(request: LaneRepositoryTarget) {
-    return this.answer(request, (executor) => createLaneRepository(executor, request));
+  createLaneRepository(request: CreateLaneRepositoryRequest) {
+    return this.answer(request, (executor) => {
+      if (request.headCommit !== undefined && !isCommitId(request.headCommit, request.baseCommit)) {
+        throw refuse('invalid-request');
+      }
+      return createLaneRepository(executor, request, this.limits);
+    });
   }
 
   receiveLaneCommit(request: ReceiveLaneCommitRequest) {
     return this.answer(request, (executor) => {
-      if (typeof request.commit !== 'string' || !COMMIT_ID.test(request.commit) || request.commit.length !== request.baseCommit.length) {
+      if (!isCommitId(request.commit, request.baseCommit)) {
         throw refuse('invalid-request');
       }
-      return receiveLaneCommit(executor, request, this.options.receiveLimits ?? DEFAULT_LANE_RECEIVE_LIMITS);
+      return receiveLaneCommit(executor, request, this.limits);
+    });
+  }
+
+  replaceLaneCommit(request: ReplaceLaneCommitRequest) {
+    return this.answer(request, (executor) => {
+      const { runId, baseCommit, replacedCommit, commit, newBaseCommit } = request;
+      if (
+        ![replacedCommit, commit, newBaseCommit].every((id) => isCommitId(id, baseCommit)) ||
+        commit === replacedCommit ||
+        typeof runId !== 'string' ||
+        !RUN_ID.test(runId) ||
+        runId.includes('..') ||
+        runId.endsWith('.')
+      ) {
+        throw refuse('invalid-request');
+      }
+      if (commit === newBaseCommit) {
+        throw refuse('no-new-commit');
+      }
+      return replaceLaneCommit(executor, request, this.limits);
     });
   }
 
   releaseLaneBase(request: LaneRepositoryTarget) {
     return this.answer(request, (executor) => releaseLaneBase(executor, request));
+  }
+
+  private get limits(): LaneReceiveLimits {
+    return this.options.receiveLimits ?? DEFAULT_LANE_RECEIVE_LIMITS;
   }
 
   private async answer<T>(
