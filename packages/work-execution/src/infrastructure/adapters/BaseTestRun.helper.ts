@@ -14,6 +14,7 @@
  * used afterwards. The reader never throws.
  */
 
+import { RECORDED_OBJECTS_GIT_ENV_VARS } from './GitClonePinning.helper.js';
 import { types } from 'node:util';
 
 import { createCodec } from '@fleet/shared';
@@ -120,10 +121,13 @@ fi
 printf 'AGE %d\n' "$age"
 `;
 
+/** Read every commit as it was recorded; the values hold no character the shell treats specially. */
+const RECORDED_OBJECTS_SH = 'env ' + RECORDED_OBJECTS_GIT_ENV_VARS.join(' ');
+
 /** Command 2: the changed paths between the two commits, NUL-separated. */
-const BASE_TEST_NAMES_SCRIPT = String.raw`wt=$1; b=$2; h=$3
+export const BASE_TEST_NAMES_SCRIPT = String.raw`wt=$1; b=$2; h=$3
 shift 3
-git -C "$wt" "$@" diff --name-only -z --no-renames --diff-filter=AM "$b" "$h"
+${RECORDED_OBJECTS_SH} git -C "$wt" "$@" diff --name-only -z --no-renames --diff-filter=AM "$b" "$h"
 `;
 
 /**
@@ -232,7 +236,7 @@ cd -- "$work" || exit 3
 exec >"$tmp/log" 2>&1
 clean() { env -i PATH="$PATH" HOME="$HOME" ${"$"}{LANG:+"LANG=$LANG"} TMPDIR="$tmp/tmp" "$@"; }
 unpack() {
-  GIT_LITERAL_PATHSPECS=1 git --git-dir="$common" -c core.fsmonitor=false -c core.hooksPath=/dev/null archive "$@" > "$tmp/tree.tar" || return 1
+  GIT_LITERAL_PATHSPECS=1 ${RECORDED_OBJECTS_SH} git --git-dir="$common" -c core.fsmonitor=false -c core.hooksPath=/dev/null archive "$@" > "$tmp/tree.tar" || return 1
   tar -xf "$tmp/tree.tar" || return 1
   rm -f -- "$tmp/tree.tar"
 }

@@ -65,6 +65,7 @@ import {
   nestedRepositoryState,
   CLONE_GIT_CONFIG_PINS,
   CLONE_LOCAL_GIT_ENV_VARS,
+  RECORDED_OBJECTS_GIT_ENV_VARS,
   pinnedRemoteGitArgv,
 } from './GitClonePinning.helper.js';
 import { hostVerbsOf } from './HostVerbs.helper.js';
@@ -334,6 +335,7 @@ function ancestryGitArgv(worktreePath: string, argv: readonly string[]): string[
 const REMOVAL_GIT_READ_PREFIX = [
   'env',
   ...CLONE_LOCAL_GIT_ENV_VARS,
+  ...RECORDED_OBJECTS_GIT_ENV_VARS,
   'git',
   '--no-optional-locks',
   ...CLONE_GIT_CONFIG_PINS,
@@ -1365,6 +1367,7 @@ async function generateWorktreeDiff(
   const indexGit = (...args: readonly string[]): string[] => [
     'env',
     ...CLONE_LOCAL_GIT_ENV_VARS,
+    ...RECORDED_OBJECTS_GIT_ENV_VARS,
     `GIT_INDEX_FILE=${path.join(scratch, 'index')}`,
     `GIT_OBJECT_DIRECTORY=${objects}`,
     `GIT_ALTERNATE_OBJECT_DIRECTORIES=${alternate}`,

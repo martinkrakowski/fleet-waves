@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { CLONE_GIT_CONFIG_PINS, CLONE_LOCAL_GIT_ENV_VARS } from '../GitClonePinning.helper.js';
+import { CLONE_GIT_CONFIG_PINS, CLONE_LOCAL_GIT_ENV_VARS, RECORDED_OBJECTS_GIT_ENV_VARS } from '../GitClonePinning.helper.js';
 
 import {
   WorkspaceAdapter,
@@ -110,8 +110,8 @@ describe('WorkspaceAdapter commitLaneOutput', () => {
       'config', 'rev-parse', 'symbolic-ref', 'rev-parse', 'rev-parse', 'rev-parse', 'add', 'write-tree', 'rev-parse', 'diff-tree', 'commit-tree', 'update-ref',
     ]);
     for (const argv of recorded) {
-      expect(argv.slice(0, 1 + CLONE_LOCAL_GIT_ENV_VARS.length + 3 + CLONE_GIT_CONFIG_PINS.length)).toEqual([
-        'env', ...CLONE_LOCAL_GIT_ENV_VARS, 'git', '-C', WORKTREE, ...CLONE_GIT_CONFIG_PINS,
+      expect(argv.slice(0, 1 + CLONE_LOCAL_GIT_ENV_VARS.length + RECORDED_OBJECTS_GIT_ENV_VARS.length + 3 + CLONE_GIT_CONFIG_PINS.length)).toEqual([
+        'env', ...CLONE_LOCAL_GIT_ENV_VARS, ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', WORKTREE, ...CLONE_GIT_CONFIG_PINS,
       ]);
       if (subcommandOf(argv) !== 'config') {
         expect(argv.slice(argv.indexOf(WORKTREE) + 1 + CLONE_GIT_CONFIG_PINS.length)).toEqual(
