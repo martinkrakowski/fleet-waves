@@ -2110,7 +2110,7 @@ describe('review cause codes reach the run journal (RV2)', () => {
     });
   }
 
-  for (const code of ['timeout', 'transport'] as const) {
+  for (const code of ['timeout', 'transport', 'quota-exhausted'] as const) {
     it(`journals an unavailable review with code '${code}' without echoing the hostile reason`, async () => {
       const harness = await makeHarness(runRecord(), [collectedAttempt()]);
       await conduct(harness, 'brief-check', NOW);
@@ -2122,13 +2122,13 @@ describe('review cause codes reach the run journal (RV2)', () => {
           code,
         })),
       });
-      // U3: transport proves the seat was never reached and journals seat-busy;
+      // U3: transport and quota-exhausted prove the seat gave no review and journal seat-busy;
       // timeout means the seat ran to timeout and still journals review-no-receipt.
       // AB-TP4B: a transport (unreachable) no-receipt answers `waiting`
       // `review-seat-unavailable` and records the backoff retry state.
-      const reasonCode = code === 'transport' ? 'seat-busy' : 'review-no-receipt';
+      const reasonCode = code === 'timeout' ? 'review-no-receipt' : 'seat-busy';
       const result = await advance(harness);
-      if (code === 'transport') {
+      if (code !== 'timeout') {
         expect(result).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
       } else {
         expect(result).toEqual({
