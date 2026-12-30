@@ -477,6 +477,9 @@ export type ConductorPremergeMode = 'human-gate' | 'auto-attest';
 
 export type ConductorSlowSuites = 'local' | 'ci';
 
+/** What a new lane works in: a worktree of the project's clone, or a git repository of its own. */
+export type ConductorLaneRepository = 'worktree' | 'own';
+
 /** The configured orchestrator-tick mode. Act is additionally gated by `actEnabled`. */
 export type ConductorOrchestratorTickMode = 'off' | 'shadow' | 'act';
 
@@ -592,6 +595,13 @@ export interface ConductorPolicy {
    * build refuses the whole installation as invalid because of the unknown key.
    */
   readonly salvageResume?: boolean;
+  /**
+   * What a new lane works in: `worktree` (default) is a worktree of the project's clone, with `own` each lane gets
+   * its own git repository. `own` is not built yet: every new start is refused while it is set. Remove the key
+   * before rolling back to a build that does not know it: that build refuses the whole installation as invalid
+   * because of the unknown key.
+   */
+  readonly laneRepository?: ConductorLaneRepository;
   readonly orchestratorTick?: ConductorOrchestratorTickPolicy;
   readonly reaper?: ConductorReaperPolicy;
   /** C2: how the conductor treats approved work orders that never get a run. */
@@ -791,6 +801,8 @@ export interface ResolvedConductorPolicy {
   readonly ciRerunFailedOnce: boolean;
   /** Whether an ended run may be started again from its kept work (default false); not read yet. */
   readonly salvageResume: boolean;
+  /** What a new lane works in (default `worktree`); `own` refuses every new start until it is built. */
+  readonly laneRepository: ConductorLaneRepository;
   readonly orchestratorTick: ResolvedConductorOrchestratorTickPolicy;
   readonly reaper: ResolvedConductorReaperPolicy;
   readonly workOrders: ResolvedConductorWorkOrdersPolicy;
