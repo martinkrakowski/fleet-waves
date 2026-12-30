@@ -461,7 +461,7 @@ describe('GatePredicateAdapter worktree environment', () => {
     const hostile: CommandExecutorPort = {
       run: async (argv: readonly string[]) => {
         executor.argvRecords.push([...argv]);
-        if (argv[0] === 'git') {
+        if (argv.includes('git')) {
           return { exitCode: 0, signal: null, stdout: '', stderr: '', ...happyGit(argv) };
         }
         if (argv[0] === 'test') {
@@ -543,7 +543,7 @@ describe('GatePredicateAdapter hostile command results and requests', () => {
     const hostile: CommandExecutorPort = {
       run: async (argv: readonly string[]) => {
         executor.argvRecords.push([...argv]);
-        if (argv[0] === 'git') {
+        if (argv.includes('git')) {
           return { exitCode: 0, signal: null, stdout: '', stderr: '', ...happyGit(argv) };
         }
         if (argv[0] === 'test') {
@@ -722,7 +722,7 @@ describe('GatePredicateAdapter install tail and receipt deferral (CB1b)', () => 
 
     const crashing: CommandExecutorPort = {
       async run(argv: readonly string[]): Promise<CommandRunResult> {
-        if (argv[0] === 'git') {
+        if (argv.includes('git')) {
           return { exitCode: 0, signal: null, stdout: '', stderr: '', ...happyGit(argv) };
         }
         if (argv[0] === 'test') {
@@ -784,7 +784,7 @@ describe('GatePredicateAdapter install tail and receipt deferral (CB1b)', () => 
   it('throwing stdout getter does not crash install tail', async () => {
     const hostile: CommandExecutorPort = {
       async run(argv: readonly string[]): Promise<CommandRunResult> {
-        if (argv[0] === 'git') {
+        if (argv.includes('git')) {
           return { exitCode: 0, signal: null, stdout: '', stderr: '', ...happyGit(argv) };
         }
         if (argv[0] === 'test') {

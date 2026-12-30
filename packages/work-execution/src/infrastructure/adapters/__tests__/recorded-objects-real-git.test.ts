@@ -11,8 +11,10 @@ import { AttemptReviewLocator } from '../AttemptReviewLocator.helper.js';
 import { BASE_TEST_INNER_SCRIPT, BASE_TEST_NAMES_SCRIPT } from '../BaseTestRun.helper.js';
 import { ExecutorForHost } from '../ExecutorForHost.helper.js';
 import { RECORDED_OBJECTS_GIT_ENV_VARS } from '../GitClonePinning.helper.js';
+import { readGateReceiptInputsBatched } from '../GatePredicateAdapter.adapter.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import { WorkspaceAdapter } from '../WorkspaceAdapter.adapter.js';
+import { WorktreeProbeCache } from '../WorktreeProbeBatch.helper.js';
 
 const roots: string[] = [];
 afterAll(() => {
@@ -73,6 +75,14 @@ describe.each(disguises)('a clone with %s', (_, disguise) => {
     disguise(env);
     const adapter = new AttemptArtifactAdapter({ executor: new LocalExecutor() });
     expect(await adapter.readChangedPaths(env.clone, env.base, env.head)).toEqual(['a.txt']);
+  });
+
+  it('gives the gate receipt the recorded tree of the lane commit', async () => {
+    const env = setup();
+    const recorded = git(env.clone, 'rev-parse', `${env.head}^{tree}`);
+    disguise(env);
+    const inputs = await readGateReceiptInputsBatched(new LocalExecutor(), env.clone, env.head, 'h', new WorktreeProbeCache(), () => 0);
+    expect(inputs.treeHash).toBe(recorded);
   });
 });
 

@@ -21,6 +21,7 @@
 
 import { MAX_ARTIFACT_MANIFEST_CHARS } from '../../domain/artifact-manifest.js';
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
+import { RECORDED_OBJECTS_GIT_ENV_VARS } from './GitClonePinning.helper.js';
 import { parseBatchOutput, type BatchRecord } from './LaneDiffCheckBatch.helper.js';
 
 /** Largest `turbo.json` read; a bigger file is unreadable, as in the per-call path. */
@@ -76,7 +77,7 @@ export const WORKTREE_ROUND_SCRIPT: string =
   PREAMBLE +
   String.raw`W=$1; FL=$2; XL=$3; XT=$4; LD=$5; TG=$6; CR=$7
 case $FL in *t*)
-  g() { git -C "$W" -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@" </dev/null; }
+  g() { env ${RECORDED_OBJECTS_GIT_ENV_VARS.join(' ')} git -C "$W" -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@" </dev/null; }
   if [ "$CR" != - ]; then g rev-parse --verify --quiet "$CR^{tree}" > "$T/tr" 2>/dev/null; rc=$?; else : > "$T/tr"; rc=1; fi
   emit TR "$rc" "$T/tr"
   g rev-parse --verify --quiet HEAD > "$T/hd" 2>/dev/null; hrc=$?
