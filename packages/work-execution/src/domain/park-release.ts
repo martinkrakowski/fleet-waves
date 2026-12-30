@@ -72,7 +72,9 @@ export type WorktreeReleaseRefusalReason =
   | 'remove-unknown'
   | 'journal-failed'
   | 'protected-branch'
-  | 'stopped';
+  | 'stopped'
+  /** The lane folder is a git repository of its own and stays; the part after the colon says why. */
+  | `lane-repository:${string}`;
 
 /** Why a parked run was left alone without a refusal. */
 export type WorktreeReleaseSkipReason =

@@ -10,6 +10,7 @@
 
 import type { AttemptRunnerRecord } from '../../../domain/execution-records.js';
 import type { BaseBranchValue } from '../../../domain/base-branch.js';
+import type { LaneRepositoryRefusal, LaneRepositoryTarget } from './LaneRepositoryPort.out-port.js';
 
 export interface WorktreeInspectionRequest {
   readonly worktreePath: string;
@@ -318,6 +319,12 @@ export interface RemoveWorktreeRequest {
    * every git and activity guard.
    */
   readonly manifest: RemoveWorktreeManifestCheck;
+  /**
+   * Present when the attempt's record says that the folder is a git repository of its own; it names the same clone,
+   * root, folder and branch as the fields above. Every guard above still runs. In place of the clone's worktree list
+   * the folder must be the repository this names, and the clone must hold the lane's work (`secureLaneWork`).
+   */
+  readonly laneRepository?: LaneRepositoryTarget;
 }
 
 /**
@@ -363,7 +370,8 @@ export type RemoveWorktreeRefusal =
 export type RemoveWorktreeResult =
   /** Removed; `branchTip` is the HEAD the removal answered. The branch is kept. */
   | { readonly outcome: 'removed'; readonly branchTip: string }
-  | { readonly outcome: 'refused'; readonly reason: RemoveWorktreeRefusal }
+  /** A `LaneRepositoryRefusal` answers only a request with `laneRepository`. */
+  | { readonly outcome: 'refused'; readonly reason: RemoveWorktreeRefusal | LaneRepositoryRefusal }
   /** The command ran, but the directory or its administrative entry is still there. */
   | { readonly outcome: 'partial'; readonly detail: 'directory-present' | 'admin-entry-present' }
   /** The executor did not answer: the worktree may or may not be removed. */
@@ -558,6 +566,8 @@ export interface InspectWorktreeForRemovalRequest {
   readonly defaultRef: string;
   /** The attempt's recorded runner block: the read runs on that host's executor. */
   readonly recordedHost?: AttemptRunnerRecord | null;
+  /** Present when the attempt's record says that the folder is a git repository of its own, see `RemoveWorktreeRequest`. */
+  readonly laneRepository?: LaneRepositoryTarget;
 }
 
 /** One worktree's porcelain status, counted. Ignored paths are never counted. */
@@ -603,7 +613,8 @@ export interface WorktreeRemovalFacts {
 
 export type InspectWorktreeForRemovalResult =
   | { readonly outcome: 'inspected'; readonly facts: WorktreeRemovalFacts }
-  | { readonly outcome: 'refused'; readonly reason: 'invalid-request' | 'not-a-linked-worktree' }
+  /** A `LaneRepositoryRefusal` answers only a request with `laneRepository`; `lane-folder-missing` means it is gone. */
+  | { readonly outcome: 'refused'; readonly reason: 'invalid-request' | 'not-a-linked-worktree' | LaneRepositoryRefusal }
   | { readonly outcome: 'unknown'; readonly reason: string };
 
 /**
@@ -705,12 +716,12 @@ export type ListWorktreeRootEntriesResult =
 
 /**
  * GCU3: the request to remove one registered worktree no run owns. It carries
- * every field of `RemoveWorktreeRequest` except the sealed-artifact manifest:
+ * every field of `RemoveWorktreeRequest` except the lane repository and the sealed-artifact manifest:
  * an orphan has no attempt and therefore no manifest. Every other guard (the
  * path containment, HEAD, branch, clean, lock, in-progress and bounded
  * activity re-reads) is the same as `removeWorktree`'s.
  */
-export type RemoveOrphanWorktreeRequest = Omit<RemoveWorktreeRequest, 'manifest'>;
+export type RemoveOrphanWorktreeRequest = Omit<RemoveWorktreeRequest, 'manifest' | 'laneRepository'>;
 
 /** The same answers as `removeWorktree`; the manifest refusals cannot occur here. */
 export type RemoveOrphanWorktreeResult = RemoveWorktreeResult;

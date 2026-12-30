@@ -530,6 +530,24 @@ describe('conductor run --dry-run copies a moved attempt store', { timeout: 60_0
     expect(readFileSync(join(dir, DATABASE), 'utf8')).toBe('not a database '.repeat(600));
   });
 
+  it('a dry run stops with the copy message when the database is empty', async () => {
+    const runtime = createFleetCliRuntime({ stateDir: dir, runSubprocess: throwingRunSubprocess });
+    await seedSwitchedState(runtime, dir);
+    await seedRun(runtime);
+    writeFileSync(join(dir, DATABASE), '', { mode: 0o600 });
+    const scratchBefore = dryRunScratchDirs();
+
+    const result = await runDryRun(runtime, { stateDir: dir, sleep: async () => undefined });
+
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr.split('\n')[0]).toBe(COPY_REFUSED);
+    expect(result.stderr).not.toContain(dir);
+    expect(dryRunScratchDirs()).toEqual(scratchBefore);
+    // The source stays as it was: the refusal is the copy's, and it opened nothing.
+    expect(readFileSync(join(dir, DATABASE))).toHaveLength(0);
+  });
+
   it('a dry run stops with the copy message when the source holds a hot rollback journal', async () => {
     const runtime = createFleetCliRuntime({ stateDir: dir, runSubprocess: throwingRunSubprocess });
     await seedSwitchedState(runtime, dir);
