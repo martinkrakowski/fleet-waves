@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ScheduleRowView, ScheduleView } from "./map-schedule";
+import { parseScheduleEnvelope } from "./map-schedule";
 import {
   canRequestForceStop,
   canRequestGracefulStop,
@@ -183,3 +184,233 @@ describe("filterRows", () => {
     expect(filterRows(rows, "all").length).toBe(4);
   });
 });
+
+/** A runtime-assembled credential-shaped sample (a `jwt` shape), never a literal in source. */
+const SECRET_SHAPED_HOST = [
+  "eyJ",
+  "AAAAAAAAAA",
+  ".",
+  "BBBBBBBBBB",
+  ".",
+  "CCCCCCCCCC",
+].join("");
+
+describe("waitingHost on the conductor view", () => {
+  it("shows waiting for a place on the host for a waiting fix round and keeps neutral fallback otherwise", () => {
+    expect(
+      placementText(
+        row({
+          placement: "waiting",
+          state: "fixing",
+          waitingHost: "box-one",
+        }),
+      ),
+    ).toBe("waiting for a place on box-one");
+    expect(
+      placementText(
+        row({ placement: "waiting", state: "fixing", waitingHost: null }),
+      ),
+    ).toBe("waiting (reason recorded per pass once traces exist)");
+    expect(placementText(row({ placement: "waiting", state: "fixing" }))).toBe(
+      "waiting (reason recorded per pass once traces exist)",
+    );
+    expect(
+      placementText(row({ placement: "waiting", state: "fixing", waitingHost: "" })),
+    ).toBe("waiting (reason recorded per pass once traces exist)");
+    expect(
+      placementText(
+        row({ placement: "running", state: "fixing", waitingHost: "box-one" }),
+      ),
+    ).toBe("running");
+    expect(
+      placementText(
+        row({
+          placement: "waiting",
+          state: "running",
+          waitingHost: "box-one",
+        }),
+      ),
+    ).toBe("waiting (reason recorded per pass once traces exist)");
+    expect(
+      placementText(
+        row({
+          placement: "waiting",
+          state: "fixing",
+          waitingHost: "box-one",
+          admissionWait: "cap",
+        }),
+      ),
+    ).toBe("admission wait (cap)");
+  });
+
+  it("parses optional waitingHost on schedule rows and refuses malformed, dot-dot, or secret-shaped values", () => {
+    const envelope = validEnvelope();
+    const withHost = (waitingHost: unknown): unknown => {
+      const value = structuredClone(envelope) as ScheduleEnvelopeShape;
+      value.result.schedule.rows[0].waitingHost = waitingHost;
+      return value;
+    };
+    expect(parseScheduleEnvelope(withHost("box-one"))?.rows[0].waitingHost).toBe(
+      "box-one",
+    );
+    expect(parseScheduleEnvelope(withHost(null))?.rows[0].waitingHost).toBeNull();
+    expect(parseScheduleEnvelope(envelope)?.rows[0].waitingHost).toBeNull();
+    for (const waitingHost of [
+      "",
+      " box-one",
+      "box-one ",
+      "box/one",
+      "box..one",
+      "constructor",
+      "prototype",
+      "__proto__",
+      "a\u0000b",
+      "x".repeat(129),
+      SECRET_SHAPED_HOST,
+      7,
+      true,
+      ["box-one"],
+      { host: "box-one" },
+      { 0: "box-one", length: 1 },
+      JSON.parse('{"__proto__": {"x": 1}}'),
+    ]) {
+      expect(parseScheduleEnvelope(withHost(waitingHost))).toBeNull();
+    }
+  });
+
+  it("keeps old API responses valid when no waitingHost field exists", () => {
+    const value = validEnvelope() as ScheduleEnvelopeShape;
+    delete value.result.schedule.rows[0].waitingHost;
+    const parsed = parseScheduleEnvelope(value);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.rows[0].waitingHost).toBeNull();
+  });
+
+  it("projects rows onto fresh objects and strips extra or reserved keys", () => {
+    const value = validEnvelope() as ScheduleEnvelopeShape;
+    const inputRow = value.result.schedule.rows[0];
+    inputRow.waitingHost = "box-one";
+    inputRow.futureField = true;
+    const parsed = parseScheduleEnvelope(value);
+    expect(parsed).not.toBeNull();
+    const parsedRow = parsed!.rows[0]!;
+    expect(parsedRow).not.toBe(inputRow);
+    expect(parsedRow.waitingHost).toBe("box-one");
+    expect(placementText(parsedRow)).toBe("waiting for a place on box-one");
+    const parsedRecord = parsedRow as unknown as Record<string, unknown>;
+    expect(Object.hasOwn(parsedRecord, "futureField")).toBe(false);
+    for (const key of ["__proto__", "constructor", "prototype"]) {
+      expect(Object.hasOwn(parsedRecord, key)).toBe(false);
+    }
+    expect(
+      (Object.prototype as unknown as Record<string, unknown>).polluted,
+    ).toBeUndefined();
+  });
+
+  it.each([
+    ["unparsed text", "{", undefined],
+    ["null root", null, undefined],
+    ["non-OK code", "NOT_OK", undefined],
+    ["missing required row field", "ok", "runId"],
+    ["missing required envelope field", "ok", "truncated"],
+    ["null row", "ok", "nullRow"],
+    ["wrong row type", "ok", "rowsNotArray"],
+    ["array-like rows", "ok", "rowsArrayLike"],
+    ["oversized waitingHost", "ok", "oversizedHost"],
+    ["reserved-key root", "ok", "reservedRootKey"],
+  ] as const)(
+    "enforces typed refusal and exact-key projection on hostile schedule envelope input (%s)",
+    (_label, variant, mutation) => {
+      const envelope = validEnvelope() as {
+        result: { schedule: { rows: Record<string, unknown>[] } };
+      };
+      let value: unknown = envelope;
+      if (variant === "NOT_OK") {
+        value = { ...envelope, code: "NOT_OK" };
+      } else if (variant === "{") {
+        value = "{";
+      } else if (variant === null) {
+        value = null;
+      }
+      if (mutation !== undefined) {
+        const shape = structuredClone(value) as Record<string, unknown>;
+        const result = shape.result as Record<string, unknown>;
+        const schedule = result.schedule as Record<string, unknown>;
+        if (mutation === "runId") {
+          delete (schedule.rows as Record<string, unknown>[])[0].runId;
+        } else if (mutation === "truncated") {
+          delete result.truncated;
+        } else if (mutation === "nullRow") {
+          (schedule.rows as unknown[])[0] = null;
+        } else if (mutation === "rowsNotArray") {
+          schedule.rows = "not-an-array";
+        } else if (mutation === "rowsArrayLike") {
+          schedule.rows = { 0: envelope.result.schedule.rows[0], length: 1 };
+        } else if (mutation === "oversizedHost") {
+          (schedule.rows as Record<string, unknown>[])[0].waitingHost = "x".repeat(200);
+        }
+        value = shape;
+      }
+      if (mutation === "reservedRootKey") {
+        const shape = value as Record<string, unknown>;
+        Object.defineProperty(shape, "__proto__", {
+          enumerable: true,
+          value: { polluted: true },
+        });
+        const parsed = parseScheduleEnvelope(shape);
+        expect(parsed).not.toBeNull();
+        expect(Object.hasOwn(parsed as object, "__proto__")).toBe(false);
+        expect((Object.prototype as unknown as Record<string, unknown>).polluted).toBeUndefined();
+        return;
+      }
+      expect(parseScheduleEnvelope(value)).toBeNull();
+    },
+  );
+});
+
+interface ScheduleEnvelopeShape {
+  result: {
+    schedule: { rows: Record<string, unknown>[] };
+  };
+}
+
+function validEnvelope(): unknown {
+  return {
+    code: "OK",
+    result: {
+      outcome: "listed",
+      truncated: false,
+      sessionStarts: [],
+      schedule: {
+        observedAtIso: "2026-10-20T09:05:00.000Z",
+        halt: "clear",
+        driverLeaseLapsed: null,
+        trace: "none",
+        rows: [
+          {
+            runId: "run-1",
+            workOrderId: "wo-1",
+            tier: 2,
+            state: "fixing",
+            round: 1,
+            placement: "waiting",
+            pendingStep: null,
+            park: null,
+            leaseLapsed: false,
+            packageKeys: ["packages/a"],
+            workOrderUnreadable: false,
+            overlapsWith: [],
+            slot: null,
+            admissionWait: null,
+            revision: 1,
+            stopMode: null,
+            stopRequestedAtIso: null,
+          },
+        ],
+        hosts: [],
+        admission: { active: 0, inFlight: 0, maxActiveRuns: null },
+        caps: null,
+      },
+    },
+  };
+}
