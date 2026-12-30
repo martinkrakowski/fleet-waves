@@ -189,19 +189,9 @@ function findingsSnapshotOf(findings: unknown): readonly ReviewFindingRecord[] |
   return copies;
 }
 
-/**
- * A copy of the subject's own data fields, each read exactly once. An accessor is left out, so the
- * subject reads as missing that field; a value that is no object stays as it is and is refused later.
- */
+/** The subject as its one reading gives it; an unreadable one becomes an empty subject, which the later check refuses. */
 function subjectSnapshotOf(subject: ReceiptSubject): ReceiptSubject {
-  if (typeof subject !== 'object' || subject === null) {
-    return subject;
-  }
-  const fields = Object.keys(subject).flatMap((key) => {
-    const field = Object.getOwnPropertyDescriptor(subject, key);
-    return field !== undefined && 'value' in field ? [[key, field.value as unknown] as const] : [];
-  });
-  return Object.fromEntries(fields) as unknown as ReceiptSubject;
+  return receiptSubjectOf({ subject }) ?? ({} as ReceiptSubject);
 }
 
 /**
