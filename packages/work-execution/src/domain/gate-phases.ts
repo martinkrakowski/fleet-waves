@@ -191,3 +191,11 @@ export function gateCommandsKeepOrder(commands: readonly GateCommand[]): boolean
 export function endsBeforeReadOnlySuites(command: GateCommand, commands: readonly GateCommand[]): boolean {
   return isSecondPhase(commands) && !READ_ONLY_SUITE_ARGV.some((argv) => gateArgvEquals(command.argv, argv));
 }
+
+/** First job number of the parts of a split `yarn test`: above every command index, below the retry step of 100. */
+export const FIRST_TEST_PART_JOB = 50;
+
+/** Whether a command is the full `yarn test` of a list that is exactly the second phase. */
+export function isWholeTestCommandOfSecondPhase(command: GateCommand, commands: readonly GateCommand[]): boolean {
+  return isSecondPhase(commands) && gateArgvEquals(command.argv, ['yarn', 'test']);
+}
