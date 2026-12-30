@@ -1793,18 +1793,22 @@ describe('orchestrator proposal policy', () => {
       expect(codes(stopOn({ ...notStuck, ...unknownFacts }))).toEqual(['facts-unknown']);
       expect(codes(stopOn({ ...active, ...unknownFacts }))).toEqual(['facts-unknown']);
       const caps = { ...DEFAULT_ORCHESTRATOR_TICK_CAPS, stop: 1 };
+      const THIRD_RUN_ID = `run-${'E'.repeat(26)}`;
+      const FOURTH_RUN_ID = `run-${'F'.repeat(26)}`;
       expect(codes(evaluate(
-        [stop(RUN_ID), stop(RUN_ID), stop(SECOND_RUN_ID)],
+        [stop(RUN_ID), stop(SECOND_RUN_ID), stop(SECOND_RUN_ID), stop(THIRD_RUN_ID), stop(FOURTH_RUN_ID)],
         {
           snapshot: snapshot({
             runs: [
-              run(notStuck),
-              run({ runId: SECOND_RUN_ID, workOrderId: 'wo-fleet-v2-lane-z-n1', ...active }),
+              run(),
+              run({ runId: SECOND_RUN_ID, workOrderId: 'wo-fleet-v2-lane-y-n1', ...notStuck }),
+              run({ runId: THIRD_RUN_ID, workOrderId: 'wo-fleet-v2-lane-z-n1', ...active }),
+              run({ runId: FOURTH_RUN_ID, workOrderId: 'wo-fleet-v2-lane-w-n1' }),
             ],
           }),
           caps,
         },
-      ))).toEqual(['not-stuck', 'not-stuck', 'run-active']);
+      ))).toEqual(['accepted', 'not-stuck', 'not-stuck', 'run-active', 'cap-exceeded']);
       expect(codes(evaluate(
         [stop(RUN_ID), stop(RUN_ID), stop(SECOND_RUN_ID)],
         {
