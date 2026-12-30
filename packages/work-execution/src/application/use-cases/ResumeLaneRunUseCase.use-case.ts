@@ -32,6 +32,7 @@ import {
   laneRunIntentEntry,
   laneRunResultEntry,
   laneRunSeatEscalated,
+  OWN_LANE_NOT_REBUILT,
   planCollectManifestRetry,
   planGateFailedRetry,
 } from '../../domain/lane-run-step-facts.js';
@@ -800,6 +801,17 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
     return this.conductAndSaveResume(record, pending, facts, resumeDetail, snapshot, retryKey);
   }
 
+  /** Whether the latest attempt works in a repository of its own; an attempt that cannot be read is judged by what follows. */
+  private async isOwnLane(record: LaneRunRecord): Promise<boolean> {
+    const attemptId = record.attemptIds.at(-1);
+    try {
+      const attempt = attemptId === undefined ? null : await this.deps.attemptRepo?.findAttemptById?.(attemptId);
+      return attempt?.laneFolder?.form === 'own';
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * BASE1b: the latest attempt's worktree, base and collected head as plain
    * data, for the refresh; null when anything is unwired, missing or not a
@@ -866,6 +878,11 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
     if (!check.ok) {
       await this.appendResult(runId, firstKey, 'refused', check.reason, nowIso);
       return { outcome: 'refused', key: firstKey, reason: check.reason };
+    }
+    if (await this.isOwnLane(record)) {
+      // The refreshed branch would have to replace the received one in the clone, which no step does yet.
+      await this.appendResult(runId, firstKey, 'refused', OWN_LANE_NOT_REBUILT, nowIso);
+      return { outcome: 'refused', key: firstKey, reason: OWN_LANE_NOT_REBUILT };
     }
     const recreateRefusal = await this.recreateForResume(record, nowIso);
     if (recreateRefusal !== null) {

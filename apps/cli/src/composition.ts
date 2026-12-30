@@ -124,6 +124,7 @@ import {
   AdoptLaneUseCase,
   ApplyRelaunchUseCase,
   LaneDiffCheckAdapter,
+  type LaneRepositoryAdapter,
   LaneEditSaveAdapter,
   ProcessTreeTerminationAdapter,
   SaveLaneEditsUseCase,
@@ -952,6 +953,8 @@ export interface FleetCliRuntime {
     readonly workspace: WorkspaceAdapter;
     /** Reads and reverse-applies saved worktree patches on the attempt's recorded host. */
     readonly savedEdits: WorktreeRecreateAdapter;
+    /** The repositories of lanes that do not work in a worktree of the project's clone. */
+    readonly laneRepository: LaneRepositoryAdapter;
     /** PF2: the batched worktree existence probe the conductor pass's phantom-run guard uses. */
     readonly worktreeExistence: WorktreeExistenceAdapter;
     /** C4: the command executor of a named lane-runner host. */
