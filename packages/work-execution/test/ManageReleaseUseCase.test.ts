@@ -2485,11 +2485,53 @@ describe('run journal fold held across the repoint (CB4)', () => {
     });
 
     expect(contexts).toEqual([
-      { targetSha: A, leaseHolderId: swapHolder },
-      { targetSha: B, leaseHolderId: rollbackHolder },
+      { targetSha: A, leaseHolderId: swapHolder, renewLease: expect.any(Function) },
+      { targetSha: B, leaseHolderId: rollbackHolder, renewLease: expect.any(Function) },
     ]);
     expect(swapHolder).toMatch(new RegExp(`^release-swap-${A}-`));
     expect(rollbackHolder).toMatch(new RegExp(`^release-rollback-${B}-`));
+  });
+
+  it('renews the driver lease through the hold callback and refuses driver-lease-live if the lease is lost', async () => {
+    // First, a hold that renews while it waits: the renewLease the context carries
+    // reaches the real lease and keeps it, and the repoint still lands.
+    const renewalContexts: unknown[] = [];
+    const renewing = granted(SWAP, A, {
+      store: new FakeStore([build('a', 1), build('b', 2), build('c', 3)], C),
+      withRunJournalFolded: async (work, context) => {
+        renewalContexts.push(context);
+        expect(await context.renewLease?.()).toBe(true);
+        return { ok: true, value: await work() };
+      },
+    });
+    expect(await manage(renewing.useCase, applyRequest({ action: 'swap', sha: A, source: null }))).toMatchObject({
+      outcome: 'applied',
+      current: A,
+    });
+    expect(renewing.lease.events).toContain('renew 1');
+
+    // Then, a hold whose lease is taken over while it waits: the hold reports the
+    // failure and the use case refuses the LEASE loss, not a fold failure.
+    const lost = granted(SWAP, A, {
+      store: new FakeStore([build('a', 1), build('b', 2), build('c', 3)], C),
+      withRunJournalFolded: async (work, context) => {
+        expect(await context.renewLease?.()).toBe(true);
+        // Another driver takes the lease over mid-hold.
+        lost.lease.held = {
+          version: 1,
+          holderId: 'another-driver',
+          fence: 9,
+          leaseUntilIso: '2026-11-06T10:05:00.000Z',
+        };
+        expect(await context.renewLease?.()).toBe(false);
+        return { ok: false as const };
+      },
+    });
+    expect(await manage(lost.useCase, applyRequest({ action: 'swap', sha: A, source: null }))).toEqual({
+      outcome: 'refused',
+      reason: 'driver-lease-live',
+    });
+    expect(lost.store.current).toBe(C);
   });
 
   it('gives two runs for the same target different lease holders', async () => {

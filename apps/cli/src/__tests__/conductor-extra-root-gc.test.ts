@@ -608,8 +608,11 @@ describe('sweepWorktrees wiring of the extra roots', () => {
     const host = fakeHost();
     const off = { ...withRoots, enabled: false } as ResolvedConductorReaperPolicy;
     expect((await sweepWorktrees({ runtime: runtime(), reaper: off, nowIso: NOW, dryRun: false, extraRootHost: host })).extraRoots).toBeUndefined();
-    const later = await sweepWorktrees({ runtime: runtime(), reaper: withRoots, nowIso: NOW, dryRun: false, skipParkedRelease: true, extraRootHost: host });
+    const later = await sweepWorktrees({ runtime: runtime(), reaper: withRoots, nowIso: NOW, dryRun: false, skipExtraRoots: true, extraRootHost: host });
     expect(later.extraRoots).toBeUndefined();
+    // A direct caller (including a --dry-run one) that only skips the parked release still runs the extra roots.
+    const direct = await sweepWorktrees({ runtime: runtime(), reaper: withRoots, nowIso: NOW, dryRun: false, skipParkedRelease: true, extraRootHost: fakeHost({ list: [base] }) });
+    expect(direct.extraRoots).toMatchObject({ outcome: 'completed', registered: 0 });
     expect(host.removed).toEqual([]);
   });
 });

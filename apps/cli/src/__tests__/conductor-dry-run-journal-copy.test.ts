@@ -7,7 +7,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { promises as fs, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { promises as fs, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
@@ -105,11 +105,12 @@ function trackStreamedHandles(prototype: FileHandle): { sources: FileHandle[]; d
 }
 
 /** Record every descriptor that is inspected with `fstat`, including one refused before it is streamed. */
-function trackInspectedHandles(prototype: FileHandle): FileHandle[] {
+function trackInspectedHandles(prototype: FileHandle, onInspect?: () => void): FileHandle[] {
   const inspected: FileHandle[] = [];
   const stat = prototype.stat as (...args: unknown[]) => Promise<unknown>;
   vi.spyOn(prototype, 'stat').mockImplementation(function (this: FileHandle, ...args: unknown[]) {
     inspected.push(this);
+    onInspect?.();
     return stat.apply(this, args);
   } as never);
   return inspected;
@@ -587,6 +588,62 @@ describe('conductor run --dry-run copies state stores safely', { timeout: 30_000
       expect(await hashTree(dir)).toEqual(before);
     },
   );
+
+  it('refuses when the scratch destination file already exists', async () => {
+    await fs.writeFile(path.join(dir, 'reservations.json'), largeStoreText(), 'utf8');
+    const before = await hashTree(dir);
+    const prototype = await fileHandlePrototype(dir);
+    const tracked = trackStreamedHandles(prototype);
+    // The first inspected descriptor is the store's source: before the copy's
+    // exclusive open runs, a file already sits at the scratch destination.
+    let precreated = false;
+    const inspected = trackInspectedHandles(prototype, () => {
+      if (precreated) return;
+      precreated = true;
+      const [scratch] = dryRunScratchDirs();
+      writeFileSync(path.join(tmpdir(), scratch!, 'reservations.json'), 'seed\n');
+    });
+    const runtime = createFleetCliRuntime({ stateDir: dir, runSubprocess: throwingRunSubprocess });
+
+    const result = await runDryRun(runtime, { stateDir: dir, sleep: async () => undefined });
+
+    expect(precreated).toBe(true);
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr.split('\n')[0]).toBe(COPY_REFUSED);
+    expect(result.stderr).not.toContain(dir);
+    expect(tracked.destinations).toEqual([]);
+    expect(inspected.map((handle) => handle.fd)).toEqual([-1]);
+    expect(dryRunScratchDirs()).toEqual([]);
+    expect(await hashTree(dir)).toEqual(before);
+  });
+
+  it('refuses when a store file shrinks below its inspected size during the copy', async () => {
+    const storePath = path.join(dir, 'reservations.json');
+    await fs.writeFile(storePath, largeStoreText(), 'utf8');
+    const prototype = await fileHandlePrototype(dir);
+    const tracked = trackStreamedHandles(prototype);
+    // The shrink lands on the store's own first read, after the copy has
+    // inspected its size: the stream ends cleanly at the early end of file,
+    // so only the copied byte count can catch it — and the shrunken text is
+    // valid JSON, so the store reader would never refuse it either.
+    beforeHandleCall(prototype, 'read', async (call) => {
+      if (call === 1) {
+        await fs.writeFile(storePath, '[]\n', 'utf8');
+      }
+    });
+    const runtime = createFleetCliRuntime({ stateDir: dir, runSubprocess: throwingRunSubprocess });
+
+    const result = await runDryRun(runtime, { stateDir: dir, sleep: async () => undefined });
+
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr.split('\n')[0]).toBe(COPY_REFUSED);
+    expect(result.stderr).not.toContain(dir);
+    expect(tracked.sources.map((handle) => handle.fd)).toEqual([-1]);
+    expect(tracked.destinations.map((handle) => handle.fd)).toEqual([-1]);
+    expect(dryRunScratchDirs()).toEqual([]);
+  });
 
   it.each([
     ['text that does not parse', '{"half":', 'not valid JSON'],
