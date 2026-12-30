@@ -324,15 +324,44 @@ describe('AdmitBriefUseCase real command', () => {
   it('leaves the verdict and the stored record as they are', async () => {
     const control = withRunner('export {};\n');
     const without = await control.useCase.execute(plain);
+    expect(without).not.toHaveProperty('warnings');
     const warned = withRunner(runnerText);
     const result = await warned.useCase.execute(plain);
     expect(result.verdict).toBe(without.verdict);
     expect(result.reason).toBe(without.reason);
     expect(result.digest).toBe(without.digest);
+    expect(result.warnings).toEqual([`real-command-not-tested: ${RUNNER}`]);
     expect(await recordsOf(warned.store)).toEqual(await recordsOf(control.store));
     expect(await recordsOf(warned.store)).toEqual([
       expect.not.objectContaining({ warnings: expect.anything() }),
     ]);
+  });
+
+  it('skips owned-file reads on a stored record when a title names a run of the real command', async () => {
+    const read: PinnedCommitReadPort = {
+      ...commitRead(),
+      readText: vi.fn(async ({ path }: { path: string }) =>
+        path === RUNNER ? { status: 'read' as const, text: runnerText } : { status: 'read' as const, text: 'export {};\n' }),
+      readKind: vi.fn(async () => 'tree' as const),
+      findTestTitles: vi.fn(async () => ({ status: 'read' as const, titles: [] })),
+      mergedUnitOrder: vi.fn(async () => ({ status: 'read' as const, order: null })),
+      findReferencingTests: vi.fn(async () => ({
+        status: 'read' as const,
+        paths: ['packages/x/test/old.test.ts'],
+      })),
+    };
+    const { useCase, save } = setup({ commitRead: read });
+    const brief = titled('runs the real command');
+    const first = await useCase.execute(brief);
+    expect(first.warnings).toEqual(['test-not-listed: packages/x/test/old.test.ts']);
+    expect(save).toHaveBeenCalledTimes(1);
+    vi.mocked(read.readText).mockClear();
+    vi.mocked(read.readKind).mockClear();
+    const second = await useCase.execute(brief);
+    expect(second).toEqual(first);
+    expect(read.readText).not.toHaveBeenCalled();
+    expect(read.readKind).not.toHaveBeenCalled();
+    expect(read.findReferencingTests).toHaveBeenCalledTimes(2);
   });
 
   it('gives the same warnings when the verdict was stored earlier', async () => {
@@ -558,6 +587,35 @@ describe('AdmitBriefUseCase work on base', () => {
         warnings: ['work-on-base-check-unreadable'],
       });
       expect(await recordsOf(store)).toEqual([{ digest: first.digest, base: BASE, verdict: 'ready', reason: 'admitted' }]);
+    }
+  });
+
+  it('answers unknown and keeps the stored ready record when recheck receives a malformed merged order', async () => {
+    const malformed: readonly unknown[] = [
+      null,
+      { status: 'read' },
+      { status: 'read', order: '' },
+      { status: 'read', order: 42 },
+    ];
+    for (const answer of malformed) {
+      const mergedUnitOrder = vi.fn(async (): Promise<PinnedMergedOrderRead> => ({ status: 'read', order: null }));
+      const read: PinnedCommitReadPort = { ...commitRead(), mergedUnitOrder };
+      const { useCase, store, save } = setup({ commitRead: read });
+      const first = await useCase.execute(idOnly);
+      expect(first).toMatchObject({ outcome: 'ready', verdict: 'ready', reason: 'admitted' });
+      mergedUnitOrder.mockResolvedValue(answer as unknown as PinnedMergedOrderRead);
+      expect(await useCase.execute(idOnly)).toEqual({
+        outcome: 'unknown',
+        verdict: 'unknown',
+        reason: 'check-unknown',
+        digest: first.digest,
+        base: BASE,
+        warnings: ['work-on-base-check-unreadable'],
+      });
+      expect(save).toHaveBeenCalledTimes(1);
+      expect(await recordsOf(store)).toEqual([
+        { digest: first.digest, base: BASE, verdict: 'ready', reason: 'admitted' },
+      ]);
     }
   });
 

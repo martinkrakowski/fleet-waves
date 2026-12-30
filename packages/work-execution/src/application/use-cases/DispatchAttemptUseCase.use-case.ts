@@ -318,23 +318,17 @@ export function withStartUsage(
 }
 
 /** Drop the dispatch-owned fields from a base record before re-applying this start's. */
-function dropDispatchOwnedFields(record: AttemptRecord, includeSeat: boolean): AttemptRecord {
+function dropDispatchOwnedFields(record: AttemptRecord): AttemptRecord {
   const {
     dispatchedTimeLimitSeconds: _staleLimit,
     adoptedHeadCommit: _staleHead,
-    ...withoutDispatchOwned
-  } = record;
-  void _staleLimit;
-  void _staleHead;
-  if (!includeSeat) {
-    return withoutDispatchOwned;
-  }
-  const {
     seatPlan: _stalePlan,
     seatSelection: _staleSelection,
     seatOverride: _staleOverride,
     ...withoutSeat
-  } = withoutDispatchOwned;
+  } = record;
+  void _staleLimit;
+  void _staleHead;
   void _stalePlan;
   void _staleSelection;
   void _staleOverride;
@@ -342,11 +336,7 @@ function dropDispatchOwnedFields(record: AttemptRecord, includeSeat: boolean): A
 }
 
 /** Re-apply this start's optional dispatch fields from the running record. */
-function withDispatchOwnedFields(
-  base: AttemptRecord,
-  runningAttempt: AttemptRecord,
-  includeSeat: boolean,
-): AttemptRecord {
+function withDispatchOwnedFields(base: AttemptRecord, runningAttempt: AttemptRecord): AttemptRecord {
   return {
     ...base,
     ...(runningAttempt.dispatchedTimeLimitSeconds !== undefined
@@ -355,7 +345,7 @@ function withDispatchOwnedFields(
     ...(runningAttempt.adoptedHeadCommit !== undefined
       ? { adoptedHeadCommit: runningAttempt.adoptedHeadCommit }
       : {}),
-    ...(includeSeat ? seatFieldsOf(runningAttempt) : {}),
+    ...seatFieldsOf(runningAttempt),
   };
 }
 
@@ -1916,7 +1906,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         const rebuilt = withStartUsage(
           withDispatchOwnedFields(
             {
-              ...dropDispatchOwnedFields(base, true),
+              ...dropDispatchOwnedFields(base),
               revision: nextAttemptRevision(base),
               state: 'running',
               sessionId,
@@ -1924,7 +1914,6 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
               updatedAtIso: nowIso,
             },
             runningAttempt,
-            true,
           ),
           runningAttempt.agyRunUsage,
         );
@@ -1960,14 +1949,13 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         const preserved = withStartUsage(
           withDispatchOwnedFields(
             {
-              ...dropDispatchOwnedFields(fresh, true),
+              ...dropDispatchOwnedFields(fresh),
               sessionId,
               runner: runnerValue,
               revision: nextAttemptRevision(fresh),
               updatedAtIso: nowIso,
             },
             runningAttempt,
-            true,
           ),
           runningAttempt.agyRunUsage,
         );
