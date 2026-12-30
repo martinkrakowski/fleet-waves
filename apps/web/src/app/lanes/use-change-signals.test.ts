@@ -537,10 +537,10 @@ describe("change-signal stored session", () => {
     await settle();
     expect(fetchImpl).toHaveBeenCalledTimes(4);
 
-    opened[3]!.push('event: change\ndata: {"seq":1,"kind":"resync","id":null}\n\n');
+    opened[3]!.push('event: change\ndata: {"seq":1,"kind":"attempt","id":null}\n\n');
     await settle();
     expect(vi.getTimerCount()).toBe(1);
-    vi.advanceTimersByTime(0);
+    vi.advanceTimersByTime(CHANGE_SIGNAL_DEBOUNCE_MS);
     expect(effectHarness.refresh).toHaveBeenCalledTimes(1);
     expect(vi.getTimerCount()).toBe(0);
     opened[3]!.close();
@@ -552,6 +552,32 @@ describe("change-signal stored session", () => {
     vi.advanceTimersByTime(1);
     await settle();
     expect(fetchImpl).toHaveBeenCalledTimes(5);
+  });
+
+  it("keeps backing off when every open sends a resync and drops, and still refreshes each time", async () => {
+    store("web-1");
+    const opened: ReturnType<typeof stream>[] = [];
+    const fetchImpl = vi.fn<typeof fetch>(async () => {
+      const next = stream();
+      opened.push(next);
+      return next.response;
+    });
+    vi.stubGlobal("fetch", fetchImpl);
+    useChangeSignals();
+    await settle();
+    for (const [index, wait] of [1_000, 2_000, 4_000].entries()) {
+      opened[index]!.push('event: change\ndata: {"seq":1,"kind":"resync","id":null}\n\n');
+      await settle();
+      opened[index]!.close();
+      await settle();
+      vi.advanceTimersByTime(wait - 1);
+      await settle();
+      expect(effectHarness.refresh).toHaveBeenCalledTimes(index + 1);
+      expect(fetchImpl).toHaveBeenCalledTimes(index + 1);
+      vi.advanceTimersByTime(1);
+      await settle();
+      expect(fetchImpl).toHaveBeenCalledTimes(index + 2);
+    }
   });
 
   it("does not reset backoff on non-matching or malformed events and clears the stability timer on hide or unmount", async () => {

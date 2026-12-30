@@ -208,8 +208,12 @@ export function useChangeSignals(options?: unknown): void {
         onEvent: (event) => {
           const signal = parseSignalData(event.data);
           if (signal !== null && matchesSignalKind(signal, kinds)) {
-            stableTimer = clearWindowTimer(stableTimer);
-            retrySchedule.opened();
+            // The server sends a resync at every open, so it proves nothing
+            // about the stream: only a real change resets the retry wait early.
+            if (signal.kind !== "resync") {
+              stableTimer = clearWindowTimer(stableTimer);
+              retrySchedule.opened();
+            }
             scheduleRefresh(refreshDelayMs(signal.kind));
           }
         },
