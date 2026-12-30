@@ -240,7 +240,7 @@ printf '%s' "$data"`;
 
 /**
  * Pid read: `NOW <sec>`, `START <sec>` (the meta start time, or the directory modification time when meta is absent;
- * 0 when the start cannot be read, or the meta is not one line naming this job directory), `PID alive|dead|none`; or `UNKNOWN`.
+ * 0 when the start cannot be read, or the meta is not exactly the line the start writes), `PID alive|dead|none`; or `UNKNOWN`.
  * `none` is a job that is not up yet: it has no pid file, or its process shows no arguments, as between the
  * pid the wrapper records and the program it becomes. The start grace bounds both.
  */
@@ -252,7 +252,10 @@ start=
 if [ ! -e "$dir/meta" ] && [ ! -L "$dir/meta" ]; then
   start=$(stat -c %Y -- "$dir" 2>/dev/null)
 elif [ -f "$dir/meta" ] && [ ! -L "$dir/meta" ]; then
-  if ! { read -r start rest && [ "$rest" = "${'$'}{dir##*/}" ] && { rest=; if read -r rest; then false; else [ -z "$rest" ]; fi; }; } < "$dir/meta" 2>/dev/null; then start=; fi
+  shown=$(head -c 256 -- "$dir/meta" 2>/dev/null; printf x)
+  start=${'$'}{shown%% *}
+  [ "$shown" = "$start ${'$'}{dir##*/}
+x" ] || start=
 fi
 case $start in ''|0*|*[!0-9]*|?????????????*) start=0;; esac
 echo "START $start"

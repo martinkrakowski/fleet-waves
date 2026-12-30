@@ -887,7 +887,16 @@ describe('DetachedAgyLaneJobs', { timeout: 30_000 }, () => {
     const dir = writeJobDir('agy-job-att-1-r0');
     const now = Math.floor(Date.now() / 1000);
     // Trailing data is refused whether its own line ends at the newline or at the end of the file.
-    for (const meta of [`${now} agy-job-att-1-r0\nextra\n`, `${now} agy-job-att-1-r0\nextra`]) {
+    for (const meta of [
+      `${now} agy-job-att-1-r0\nextra\n`,
+      `${now} agy-job-att-1-r0\nextra`,
+      `${now} agy-job-att-1-r0\n `,
+      `${now} agy-job-att-1-r0\n\n`,
+      `${now} agy-job-att-1-r0 \n`,
+      ` ${now} agy-job-att-1-r0\n`,
+      `${now}  agy-job-att-1-r0\n`,
+      `${now} agy-job-att-1-r0\n${'x'.repeat(300)}`,
+    ]) {
       writeFileSync(join(dir, 'meta'), meta);
       expect(await readOf()).toEqual({ outcome: 'unknown' });
     }
