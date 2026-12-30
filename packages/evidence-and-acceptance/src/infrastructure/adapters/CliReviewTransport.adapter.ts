@@ -22,6 +22,7 @@ import type {
   RunIndependentReviewRequest,
 } from '../../application/ports/out/IndependentReviewPort.out-port.js';
 import { chunkLongLines, longLineNoteFor } from '../../domain/review-input.js';
+import { reservedScopeWithoutExtracts } from '../../domain/review-reserved-scope.js';
 import { kindInstructionSections } from './review-prompt-builder.js';
 import { readReviewDiff, resolveReviewBase } from './ReviewBaseGuard.js';
 import { UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
@@ -445,15 +446,22 @@ function buildAndValidateCliPrompt(
     // prompt starts with the no-shell preamble; the grok prompt is unchanged.
     return isAgy ? `${AGY_NO_SHELL_PREAMBLE}\n\n${basePrompt}` : basePrompt;
   };
+  const overCap = (text: string): boolean => Buffer.byteLength(text, 'utf8') > maxPromptBytes;
   // The fix diff, the reserved scope and the left-out-work rule are extra context: they never push a prompt over the cap.
   let prompt = promptWith(fixDiff);
-  if (fixDiff !== null && Buffer.byteLength(prompt, 'utf8') > maxPromptBytes) {
+  if (fixDiff !== null && overCap(prompt)) {
     prompt = promptWith(null);
   }
-  if (request.reservedScope !== undefined && Buffer.byteLength(prompt, 'utf8') > maxPromptBytes) {
+  // The optional extracts go first, so a tier 2 review keeps its questions.
+  const scopeWithoutExtracts = reservedScopeWithoutExtracts(request.reservedScope);
+  if (request.reservedScope !== undefined && overCap(prompt)) {
+    prompt = promptWith(null, { ...request, reservedScope: scopeWithoutExtracts });
+  }
+  // The questions go only when the prompt is still over the cap with no extract left.
+  if (scopeWithoutExtracts !== undefined && overCap(prompt)) {
     prompt = promptWith(null, { ...request, reservedScope: undefined });
   }
-  if (request.kind === 'brief-check' && Buffer.byteLength(prompt, 'utf8') > maxPromptBytes) {
+  if (request.kind === 'brief-check' && overCap(prompt)) {
     prompt = promptWith(null, request, false);
   }
   const bytes = Buffer.byteLength(prompt, 'utf8');
