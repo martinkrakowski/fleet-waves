@@ -73,6 +73,7 @@ function fakeExecutor(failPrepare = false): FakeExecutor {
       if (argv.includes('symbolic-ref')) return ok(1);
       if (argv.includes('rev-parse') && argv.includes('--verify')) return ok(0, COMMIT);
       if (argv.includes('config') && argv.includes('remote.origin.url')) return ok(0, `${REPO_URL}\0`);
+      if (argv.includes('--get-url')) return ok(0, `${REPO_URL}\n`);
       if (argv[0] === 'mktemp') {
         const tmpdirArg = argv.find((part) => part.startsWith('--tmpdir=')) ?? '';
         return ok(0, `${tmpdirArg.slice('--tmpdir='.length)}/snapshot.md.tmp-12345678`);

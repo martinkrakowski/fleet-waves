@@ -209,7 +209,7 @@ describe('readRemoteBranchHead', () => {
   it('accepts exactly one line for exactly this ref', async () => {
     const env = setup();
     const sha = 'a'.repeat(40);
-    const lsRemote = (stdout: string) => over(new Recording((argv) => (argv.includes('ls-remote') ? ok(stdout) : null)));
+    const lsRemote = (stdout: string) => over(new Recording((argv) => (argv.includes('ls-remote') && !argv.includes('--get-url') ? ok(stdout) : null)));
     expect(await read(lsRemote(sha + '\trefs/heads/' + BRANCH + '\n'), env)).toEqual({ outcome: 'read', headSha: sha });
     for (const bad of [
       '',
@@ -224,7 +224,7 @@ describe('readRemoteBranchHead', () => {
   it('treats exit 2 as absent and any other failure as unknown', async () => {
     const env = setup();
     const withExit = (code: number | null) =>
-      over(new Recording((argv) => (argv.includes('ls-remote') ? (code === null ? { exitCode: null, signal: null, stdout: '', stderr: '', error: 'x' } : ok('', code)) : null)));
+      over(new Recording((argv) => (argv.includes('ls-remote') && !argv.includes('--get-url') ? (code === null ? { exitCode: null, signal: null, stdout: '', stderr: '', error: 'x' } : ok('', code)) : null)));
     expect(await read(withExit(2), env)).toEqual({ outcome: 'read', headSha: null });
     expect((await read(withExit(128), env)).outcome).toBe('unknown');
     expect((await read(withExit(null), env)).outcome).toBe('unknown');
