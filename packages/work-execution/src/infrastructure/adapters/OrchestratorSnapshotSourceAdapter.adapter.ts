@@ -947,7 +947,7 @@ type OpenReleasePeek = Extract<ReleaseOpenOperationPeek, { readonly outcome: "op
 
 type ParsedReleasePeek =
   | { readonly kind: "none" }
-  | { readonly kind: "open"; readonly peek: OpenReleasePeek }
+  | { readonly kind: "open"; readonly openedAtIso: string | null }
   | { readonly kind: "unreadable" };
 
 function isOpenPeek(peek: unknown): peek is OpenReleasePeek {
@@ -969,7 +969,11 @@ async function readReleasePeek(
       return { kind: "none" };
     }
     if (isOpenPeek(peek)) {
-      return { kind: "open", peek };
+      const openedAtIso: unknown = peek.openedAtIso;
+      return {
+        kind: "open",
+        openedAtIso: typeof openedAtIso === "string" ? openedAtIso : null,
+      };
     }
   } catch {
     return { kind: "unreadable" };
@@ -979,15 +983,15 @@ async function readReleasePeek(
 
 function openPeekAgeMinutes(
   takenAt: string,
-  peek: OpenReleasePeek,
+  openedAtIso: string | null,
 ): number | null {
-  if (!isZonedIsoDateTime(peek.openedAtIso)) {
+  if (openedAtIso === null || !isZonedIsoDateTime(openedAtIso)) {
     return null;
   }
   const nowMs = Date.parse(takenAt);
   return elapsedMinutes(
     Number.isFinite(nowMs) ? nowMs : null,
-    Date.parse(peek.openedAtIso),
+    Date.parse(openedAtIso),
   );
 }
 
@@ -1014,7 +1018,7 @@ async function readReleaseFact(
       continue;
     }
     openFound = true;
-    const age = openPeekAgeMinutes(takenAt, result.peek);
+    const age = openPeekAgeMinutes(takenAt, result.openedAtIso);
     if (age === null) {
       ageUnknown = true;
     } else if (age > oldest) {
