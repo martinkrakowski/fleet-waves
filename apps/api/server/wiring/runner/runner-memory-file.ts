@@ -17,6 +17,7 @@
 // must not act on a memory whose save answered false, and must be correct when a later load returns it.
 import { randomBytes } from "node:crypto";
 import {
+  chmodSync,
   closeSync,
   constants,
   fchmodSync,
@@ -525,7 +526,18 @@ export function createRunnerMemoryFile(options: RunnerMemoryFileOptions): Runner
     if (prepared) {
       return;
     }
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const created = mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (created !== undefined) {
+      const stats = lstatSync(dir);
+      if (
+        !stats.isDirectory() ||
+        (typeof process.getuid === "function" && stats.uid !== process.getuid()) ||
+        (stats.mode & 0o077) !== 0
+      ) {
+        throw new Error("private directory required");
+      }
+      chmodSync(dir, 0o700);
+    }
     closeQuietly(openPrivateDirectory(dir));
     flushDirectory(stateDir);
     removeLeftovers(dir);
