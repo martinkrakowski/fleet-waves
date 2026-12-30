@@ -218,13 +218,16 @@ describe('GatePredicateAdapter gate view start failure', () => {
 
   it('never puts secret-shaped wrapper text into the detail', async () => {
     const [head, tail] = ['ghp' + '_' + 'A1b2C3d4E5', 'F6g7H8i9J0k1L2'];
+    const prefix = 'bad value ' + 'word '.repeat(20);
+    expect(prefix.length).toBe(110);
+    expect(prefix.length + (head + tail).length).toBe(138);
     const shaped = [
       head + tail,
       `${head}\u001b[0m${tail}`,
       `${head}\u0000${tail}`,
-      // Behind the length limit of the detail, and across it.
+      // Behind the length limit of the detail, and across it (first 10 chars of head inside the 120-char cut).
       'word '.repeat(60) + head + tail,
-      'word '.repeat(23) + head + tail,
+      'word '.repeat(20) + head + tail,
     ];
     for (const text of shaped) {
       expect((await withStderr(refusal(` bad value ${text} given`))).detail).toBe(BARE);

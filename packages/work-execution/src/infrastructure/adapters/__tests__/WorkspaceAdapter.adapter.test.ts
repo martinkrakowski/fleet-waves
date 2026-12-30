@@ -247,6 +247,40 @@ describe('WorkspaceAdapter preserveWorktreeEdits (Finding 4)', () => {
       expect(result.patchBytes).toBe(17);
     }
   });
+
+  it('leaves an unexpected scratch folder untouched and removes the patch temp when mktemp -d uses another parent', async () => {
+    const executedCommands: string[][] = [];
+    const executor = makeExecutor(async (argv) => {
+      executedCommands.push([...argv]);
+      const cmd = argv.join(' ');
+      if (cmd.includes('test -e /patch/target.patch') || cmd.includes('test -L /patch/target.patch')) {
+        return { exitCode: 1, stdout: '', stderr: '' };
+      }
+      if (cmd.includes('pwd -P')) {
+        return { exitCode: 0, stdout: `${argv[4] ?? ''}\n`, stderr: '' };
+      }
+      if (cmd.includes('mktemp -d')) {
+        return { exitCode: 0, stdout: '/elsewhere/.fleet-index.123456\n', stderr: '' };
+      }
+      if (cmd.includes('mktemp')) {
+        return { exitCode: 0, stdout: '/patch/.fleet-patch.123456\n', stderr: '' };
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    });
+
+    const adapter = new WorkspaceAdapter({ executor });
+    const result = await adapter.preserveWorktreeEdits({
+      worktreePath: '/var/lane/wt',
+      patchPath: '/patch/target.patch',
+    });
+
+    expect(result).toEqual({ outcome: 'refused', reason: 'git-refused' });
+    expect(executedCommands).toContainEqual(['mktemp', '-d', '/patch/.fleet-index.XXXXXX']);
+    expect(executedCommands.some((c) => c.join(' ').includes('/elsewhere/.fleet-index.123456'))).toBe(false);
+    expect(executedCommands).toContainEqual(['rm', '-f', '/patch/.fleet-patch.123456']);
+    expect(executedCommands.some((c) => c.includes('mkdir'))).toBe(false);
+    expect(executedCommands.some((c) => c.includes('rev-parse') && c.includes('--git-common-dir'))).toBe(false);
+  });
 });
 
 describe('WorkspaceAdapter verifySavedPatch', () => {
