@@ -40,6 +40,7 @@ function healthySnapshot(): Record<string, unknown> {
     scheduledJobs: { jobs: 2, hostsUnread: 0, hostsNotChecked: [], settling: 0, findingCount: 0, findings: [] },
     strandedWorkOrders: [],
     advisoryAge: [],
+    reviewerSilence: [],
     legacyRootWrites: { armed: true, markerIso: '2026-12-01T00:00:00.000Z', checkedRoots: 2, violations: [] },
   };
 }

@@ -1,5 +1,5 @@
 /**
- * Pure sentinel invariant checks (INV1..INV19 and INV21..INV24). One typed snapshot of probe
+ * Pure sentinel invariant checks (INV1..INV19 and INV21..INV25). One typed snapshot of probe
  * readings goes in, one typed result per check comes out, always in `INVARIANT_IDS` order.
  * No port, no I/O, no clock read (`nowIso` is passed in), no randomness, never
  * an exception. A reading that is missing, unavailable or malformed is never
@@ -15,6 +15,7 @@ import type { IsProxy, PlainDataLimits } from "@fleet/shared";
 import { isZonedIsoDateTime } from "./conductor-halt.js";
 import { ID_TOKEN_PATTERN } from "./held-work-order.js";
 import type { ReviewerSilenceSummary } from "./reviewer-silence.js";
+import { REVIEWER_SILENCE_THRESHOLDS, isReviewerSeatSilent } from "./reviewer-silence.js";
 import { PHANTOM_GRACE_MINUTES_BOUNDS, PHANTOM_GRACE_MINUTES_DEFAULT, decidePhantomRun } from "./phantom-run-guard.js";
 
 export const INVARIANT_IDS = [
@@ -42,6 +43,7 @@ export const INVARIANT_IDS = [
   // INV20 is taken by a check that is planned or under review.
   "INV23",
   "INV24",
+  "INV25",
 ] as const;
 export type InvariantId = (typeof INVARIANT_IDS)[number];
 
@@ -377,6 +379,7 @@ const PROBE_KEYS: Readonly<Record<InvariantId, string>> = {
   INV22: "advisoryAge",
   INV23: "scheduledJobs",
   INV24: "strandedWorkOrders",
+  INV25: "reviewerSilence",
 };
 
 type Rec = Readonly<Record<string, unknown>>;
@@ -434,6 +437,11 @@ function own(rec: Rec, key: string): unknown {
 
 function isNonNegInt(v: unknown): v is number {
   return typeof v === "number" && Number.isInteger(v) && v >= 0;
+}
+
+/** A non-negative integer that survives exact arithmetic, per the summary's own reading. */
+function isNonNegSafeInt(v: unknown): v is number {
+  return isNonNegInt(v) && v <= Number.MAX_SAFE_INTEGER;
 }
 
 function isNonNegFinite(v: unknown): v is number {
@@ -1380,6 +1388,66 @@ function inv24(p: unknown, t: Thresholds, nowMs: number): Outcome {
   };
 }
 
+/** INV25: the reviewer-silence summary of one reviewer seat, exactly these four fields. */
+const REVIEWER_SILENCE_ROW_KEYS: readonly string[] = ["seat", "noAnswer", "spanMinutes", "runs"];
+/** One review window holds far fewer reviewer seats than this; the cap is a hostile-input bound. */
+const REVIEWER_SILENCE_MAX_ROWS = 256;
+const REVIEWER_SILENCE_MAX_SEAT_LENGTH = 256;
+
+interface ReviewerSilenceRow {
+  readonly seat: string;
+  readonly noAnswer: number;
+  readonly spanMinutes: number;
+  readonly runs: number;
+}
+
+function reviewerSilenceRow(raw: unknown): ReviewerSilenceRow | null {
+  if (!isRec(raw) || Object.keys(raw).some((key) => !REVIEWER_SILENCE_ROW_KEYS.includes(key))) {
+    return null;
+  }
+  const seat = own(raw, "seat");
+  const noAnswer = own(raw, "noAnswer");
+  const spanMinutes = own(raw, "spanMinutes");
+  const runs = own(raw, "runs");
+  if (typeof seat !== "string" || seat.trim() === "" || seat.length > REVIEWER_SILENCE_MAX_SEAT_LENGTH) {
+    return null;
+  }
+  if (!isNonNegSafeInt(noAnswer) || !isNonNegSafeInt(spanMinutes) || !isNonNegSafeInt(runs)) {
+    return null;
+  }
+  // The summary of a seat that was never asked (noAnswer 0) carries nothing, and a streak
+  // shorter than two attempts has no span to measure. Any unanswered attempt belongs to at
+  // least one run, and a streak cannot touch more runs than attempts.
+  if (noAnswer === 0 && (runs !== 0 || spanMinutes !== 0)) return null;
+  if (noAnswer > 0 && (runs < 1 || runs > noAnswer)) return null;
+  if (noAnswer < 2 && spanMinutes !== 0) return null;
+  return { seat, noAnswer, spanMinutes, runs };
+}
+
+/**
+ * INV25: reviewer silence on the review stage. A seat is silent when its trailing unanswered
+ * streak reaches the configured attempt, span and run thresholds together. One malformed row
+ * makes the whole reading unknown. The evidence is counts only: seat ids and run ids are
+ * never echoed.
+ */
+function inv25(p: unknown): Outcome {
+  if (!Array.isArray(p) || p.length > REVIEWER_SILENCE_MAX_ROWS) return MALFORMED;
+  let silent = 0;
+  for (const raw of p as unknown[]) {
+    const row = reviewerSilenceRow(raw);
+    if (row === null) return MALFORMED;
+    if (isReviewerSeatSilent(row)) silent += 1;
+  }
+  const thresholdLines = [
+    `minNoAnswer=${REVIEWER_SILENCE_THRESHOLDS.minNoAnswer}`,
+    `minSpanMin=${REVIEWER_SILENCE_THRESHOLDS.minSpanMinutes}`,
+    `minRuns=${REVIEWER_SILENCE_THRESHOLDS.minRuns}`,
+  ];
+  const countLines = [`silentSeats=${silent}`, `seats=${p.length}`];
+  const evidence = silent > 0 ? ["check=reviewer-silence", ...countLines] : countLines;
+  return { verdict: silent > 0 ? "fail" : "ok", evidence: [...evidence, ...thresholdLines] };
+}
+
 function readThresholds(raw: unknown): Thresholds | null {
   if (raw === undefined) return DEFAULT_INVARIANT_THRESHOLDS;
   if (!isRec(raw)) return null;
@@ -1635,6 +1703,9 @@ export function evaluateInvariants(
             break;
           case "INV24":
             outcome = inv24(probe, t, nowMs);
+            break;
+          case "INV25":
+            outcome = inv25(probe);
             break;
         }
       }
