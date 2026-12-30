@@ -1,5 +1,5 @@
 /** What a clone keeps for lane repositories, with real git: the kept base commits, and what stopped receives left. */
-import { existsSync, mkdirSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, lutimesSync, mkdirSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -67,7 +67,10 @@ describe('removing what stopped receives left', () => {
     const outside = path.join(env.root, 'outside');
     mkdirSync(outside);
     writeFileSync(path.join(outside, 'kept'), '');
-    symlinkSync(outside, path.join(incoming(env), `${laneKey('/link')}-${ID}`));
+    const link = path.join(incoming(env), `${laneKey('/link')}-${ID}`);
+    symlinkSync(outside, link);
+    const old = new Date(Date.now() - 125 * 60_000);
+    lutimesSync(link, old, old);
     const before = readdirSync(incoming(env));
     expect(await adapter().removeStaleReceives({ ...cloneOf(env), dryRun: true })).toEqual({ outcome: 'removed', count: 1 });
     expect(readdirSync(incoming(env))).toEqual(before);
