@@ -164,14 +164,30 @@ export function isCiOrderedGatePhaseCommandList(commands: readonly GateCommand[]
   );
 }
 
-/**
- * Whether the commands may run at the same time, as CI's jobs do. The order inside the parity set exists
- * because the later commands read what `yarn build` writes. A list of slow commands only is the second
- * phase: the build ended in the first one, so nothing in the list waits for another.
- */
-export function gateCommandsMayOverlap(commands: readonly GateCommand[]): boolean {
+/** The suites of the second phase that only read the build output, so they may run beside each other. */
+const READ_ONLY_SUITE_ARGV: readonly (readonly string[])[] = [
+  ['yarn', 'test:bin'],
+  ['yarn', 'test:e2e'],
+];
+
+/** Whether the list is exactly the slow half of the parity set: the build ended in the phase before it. */
+function isSecondPhase(commands: readonly GateCommand[]): boolean {
   return (
-    !isCiOrderedGatePhaseCommandList(commands) ||
-    commands.every((command) => classifyGateCommandPhase(command.argv) === 'slow')
+    commands.length === CI_PARITY_SLOW_ARGV.length &&
+    CI_PARITY_SLOW_ARGV.every((argv, index) => gateArgvEquals(commands[index].argv, argv))
   );
+}
+
+/** Whether a command list must run strictly one after another: every CI-ordered list except the bare second phase. */
+export function gateCommandsKeepOrder(commands: readonly GateCommand[]): boolean {
+  return isCiOrderedGatePhaseCommandList(commands) && !isSecondPhase(commands);
+}
+
+/**
+ * Whether a command of the second phase must end before the read-only suites start. `yarn test` puts stored
+ * build output back into the checkout when it starts, so no other suite may read that output meanwhile.
+ * False for every other command list.
+ */
+export function endsBeforeReadOnlySuites(command: GateCommand, commands: readonly GateCommand[]): boolean {
+  return isSecondPhase(commands) && !READ_ONLY_SUITE_ARGV.some((argv) => gateArgvEquals(command.argv, argv));
 }

@@ -92,7 +92,7 @@ import type {
 } from '@fleet/evidence-and-acceptance';
 import { MAX_GATE_ARGV_ENTRIES, MAX_GATE_ARG_CHARACTERS, MAX_GATE_COMMANDS, gateCommandPredicateName, isShellTestRunnerArgv } from '../../domain/value-objects/AcceptanceSpec.vo.js';
 import type { GateCommand } from '../../domain/value-objects/AcceptanceSpec.vo.js';
-import { gateCommandsMayOverlap } from '../../domain/gate-phases.js';
+import { endsBeforeReadOnlySuites, gateCommandsKeepOrder } from '../../domain/gate-phases.js';
 import {
   invokesPackageScript,
   isBaseScopedGateCommand,
@@ -2243,7 +2243,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // H52: an ordered (sequential) command set starts its jobs one at a time, so "all started" is
     // rarely true mid-gate. In that mode a still-running journalled job blocks every later command, so
     // the poll alone decides pending; the predicates run once no job runs.
-    const sequentialSet = budget.capacity === 1 || !gateCommandsMayOverlap(request.spec.commands);
+    const sequentialSet = budget.capacity === 1 || gateCommandsKeepOrder(request.spec.commands);
     let allStarted = false;
     if (early !== undefined && request.spec.commands.length > 0) {
       allStarted = true;
@@ -2254,7 +2254,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       let testStarted = false;
       let staticUnstarted = false;
       for (const [index, command] of request.spec.commands.entries()) {
-        const isStatic = isStaticGateCommand(command);
+        const isStatic = isStaticGateCommand(command) || endsBeforeReadOnlySuites(command, request.spec.commands);
         if (early.known.has(early.keyHash + '-c' + String(index))) {
           anyStarted = true;
           staticPhaseStarted ||= isStatic;
@@ -2748,8 +2748,9 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // before typecheck, lint, lint:arch, sync:check, test, test:bin and
     // test:e2e start, because those commands race on the shared generated
     // outputs (`dist/**`, `.next/**`, `.output/**`, `.nitro/**`) that CI runs
-    // as ordered steps. The second phase holds only suites that read them, so it may overlap.
-    const sequential = budget.capacity === 1 || !gateCommandsMayOverlap(commands);
+    // as ordered steps. In the second phase only the suites that just
+    // read them run at the same time, after `yarn test`.
+    const sequential = budget.capacity === 1 || gateCommandsKeepOrder(commands);
     const runOne = async (
       command: GateCommand,
       index: number,
@@ -2780,7 +2781,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       // many really run. Each predicateForCommand call settles on its own and never throws, so one
       // command's failure or timeout cannot cancel or relabel another's result within its phase.
       const results: GatePredicateResult[] = new Array<GatePredicateResult>(commands.length);
-      const entries = commands.map((command, index) => ({ command, index, isStatic: isStaticGateCommand(command) }));
+      const entries = commands.map((command, index) => ({ command, index, isStatic: isStaticGateCommand(command) || endsBeforeReadOnlySuites(command, commands) }));
       const runAll = async (selected: typeof entries): Promise<void> => {
         await Promise.all(
           selected.map(async ({ command, index }) => {

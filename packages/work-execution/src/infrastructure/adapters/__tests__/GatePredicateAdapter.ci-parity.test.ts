@@ -3,7 +3,7 @@
 // environment in the argv, and fails the e2e command closed on missing host
 // prerequisites or an already-consumed combined 15-minute build + e2e budget.
 
-import { classifyGateCommandPhase } from '../../../domain/gate-phases.js';
+import { CI_PARITY_SLOW_ARGV } from '../../../domain/gate-phases.js';
 import { describe, expect, it } from 'vitest';
 
 import { GatePredicateAdapter } from '../GatePredicateAdapter.adapter.js';
@@ -194,25 +194,50 @@ describe('GatePredicateAdapter CI parity (GATE1)', () => {
     expect(results.every((result) => result.verdict === 'pass')).toBe(true);
   });
 
-  it('runs the suites of the second phase side by side within the declared slots, and in order with one slot', async () => {
-    const slow = CI_PARITY_GATE_ARGV.filter((argv) => classifyGateCommandPhase(argv) === 'slow');
-    const request: EvaluateGatePredicatesRequest = {
-      ...parityRequest(),
-      spec: { commitRequired: true, diffCheck: true, commands: slow.map((argv) => ({ argv: [...argv] })) },
-    };
-    const delayed = { delayMs: 20 };
-    const outcomes = { 'yarn test': delayed, 'yarn test:bin': { ...delayed, exitCode: 1 }, 'yarn test:e2e': delayed };
-    for (const [slots, peak, verdicts] of [
-      [7, 3, ['pass', 'pass', 'fail', 'pass']],
-      [2, 2, ['pass', 'pass', 'fail', 'pass']],
-      [1, 1, ['pass', 'pass', 'fail', 'skipped']],
-    ] as const) {
-      const executor = new RecordingExecutor(outcomes);
-      const results = commandResultsOf(await makeAdapter(executor, slots).evaluateGatePredicates(request));
-      expect(executor.peak).toBeGreaterThanOrEqual(peak);
-      expect(executor.peak).toBeLessThanOrEqual(slots);
-      expect(results.map((result) => result.verdict)).toEqual(verdicts);
+  /** Runs the bare second phase and reports, for every command that started, what was running at that moment. */
+  const secondPhase = async (slots: number, behaviours: Readonly<Record<string, Behaviour>> = {}) => {
+    const besideAtStart: Record<string, readonly string[]> = {};
+    const running = new Set<string>();
+    class Overlap extends RecordingExecutor {
+      override async run(argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> {
+        const name = commandArgvOf(argv).find((entry) => /^(test|test:bin|test:e2e|scripts\/.*)$/.test(entry));
+        if (argv[0] === 'test' || argv[0] === 'git' || name === undefined) {
+          return super.run(argv, options);
+        }
+        besideAtStart[name] = [...running].sort();
+        running.add(name);
+        try {
+          return await super.run(argv, options);
+        } finally {
+          running.delete(name);
+        }
+      }
     }
+    const executor = new Overlap(behaviours);
+    const commands = CI_PARITY_SLOW_ARGV.map((argv) => ({ argv: [...argv] }));
+    const results = commandResultsOf(
+      await makeAdapter(executor, slots).evaluateGatePredicates({
+        ...parityRequest(),
+        spec: { commitRequired: true, diffCheck: true, commands },
+      }),
+    );
+    return { besideAtStart, verdicts: results.map((result) => result.verdict) };
+  };
+
+  it('starts the shell and e2e suites of the second phase together, only after yarn test has ended', async () => {
+    const { besideAtStart, verdicts } = await secondPhase(7, { 'yarn test': { delayMs: 25 }, 'yarn test:bin': { delayMs: 25 } });
+    expect(verdicts).toEqual(['pass', 'pass', 'pass', 'pass']);
+    expect(besideAtStart['test:bin']).toEqual([]);
+    expect(besideAtStart['test:e2e']).toEqual(['test:bin']);
+  });
+
+  it('starts neither suite when yarn test fails, and runs one command at a time with one slot', async () => {
+    const failed = await secondPhase(7, { 'yarn test': { exitCode: 1 } });
+    expect(failed.verdicts).toEqual(['pass', 'fail', 'skipped', 'skipped']);
+    expect(Object.keys(failed.besideAtStart)).not.toContain('test:bin');
+    const single = await secondPhase(1);
+    expect(single.verdicts).toEqual(['pass', 'pass', 'pass', 'pass']);
+    expect(Object.values(single.besideAtStart)).toEqual([[], [], [], []]);
   });
 
   it('runs a non-parity set concurrently as before', async () => {
