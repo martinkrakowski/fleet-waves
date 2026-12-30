@@ -22,7 +22,7 @@ import type {
   SourceReading,
 } from './work-board-facts.js';
 import { DEFAULT_BOARD_POLICY } from './work-board-facts.js';
-import { deriveWorkBoard } from './work-board.js';
+import { deriveWorkBoard, resolveLaneAlias } from './work-board.js';
 import type { BoardLaneCard, WorkBoard } from './work-board.js';
 
 export const FEATURE_PROGRESS_SCHEMA_VERSION = 1 as const;
@@ -215,7 +215,8 @@ function compareRows(a: FeatureProgressRow, b: FeatureProgressRow): number {
 }
 
 function planLaneOf(ref: Extract<LaneRef, { kind: 'plan' }>, plan: BoardPlanFact): BoardPlannedLaneFact | null {
-  return plan.lanes.find((lane) => lane.laneId === ref.laneId || lane.aliases.includes(ref.laneId)) ?? null;
+  const found = resolveLaneAlias(plan.lanes, ref.laneId);
+  return found.outcome === 'resolved' ? found.lane : null;
 }
 
 /**
