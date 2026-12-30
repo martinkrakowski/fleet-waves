@@ -2049,6 +2049,12 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
       },
     }),
     journal: cutoverJournal,
+    laneRecord: {
+      attemptRepo: attemptRepository,
+      runRepo: conductor.laneRunRepository,
+      workOrderRepo: workOrderRepository,
+      profileRead: conductor.profileRead,
+    },
     mintEntryId: daemon.newUlid,
   });
   const applyRelaunch = new ApplyRelaunchUseCase({

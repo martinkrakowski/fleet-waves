@@ -227,6 +227,27 @@ export async function receiveLaneCommit(
   return { outcome: 'received' };
 }
 
+/**
+ * Receive one commit of the lane under a ref of its own that must not be there yet, for work that is saved beside the
+ * lane's branch. The commit passes the same checks as any other; the branch and the kept base stay as they are.
+ * The caller has read the lane folder before, with the base the clone keeps for it.
+ */
+export async function receiveLaneCommitAs(
+  executor: CommandExecutorPort,
+  request: ReceiveLaneCommitRequest,
+  ref: string,
+  limits: LaneReceiveLimits,
+): Promise<void> {
+  const { commit } = request;
+  await requireTrustedClone(executor, request, RECEIVE_CONFIG_KEYS);
+  const lane = await physicalLanePath(executor, request);
+  const clone = await readCloneFolders(executor, request.clonePath);
+  await withLaneObjects(executor, limits, lane, clone, commit, async (store) => {
+    await checkHistory(executor, limits, store, request);
+    await pushToClone(executor, limits, store, clone.gitDir, [{ ref, from: undefined, to: commit }]);
+  });
+}
+
 /** True: the archive ref names exactly this commit, directly. False: it is not there. Anything else is left alone and refused. */
 async function archiveIsWritten(executor: CommandExecutorPort, clonePath: string, ref: string, commit: string): Promise<boolean> {
   const refs = await readRefs(executor, clonePath, [ref], 'archive-ref', '%(symref)');
