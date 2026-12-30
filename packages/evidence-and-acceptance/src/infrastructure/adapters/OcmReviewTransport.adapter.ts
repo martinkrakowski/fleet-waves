@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 
 import { boundedFixDiff } from '../../domain/review-rereview.js';
+import { reservedScopeWithoutExtracts } from '../../domain/review-reserved-scope.js';
 import { readReviewDiff, resolveReviewBase } from './ReviewBaseGuard.js';
 import type { FindingSeverity, ReviewFindingRecord, ReviewUnknownReason } from '../../domain/evidence-records.js';
 import { isWholeValuePlaceholder } from '../../domain/placeholder-evidence.js';
@@ -1703,6 +1704,39 @@ function buildReviewOutcome(
   };
 }
 
+/**
+ * The prompt of one review, bounded by the single-argument limit. The fix
+ * diff goes first, then the optional extracts of the reserved scope (the
+ * reserved parts, the owned paths, the input boundary line, the bounded
+ * bytes line, the goal, the accepted gaps and the tests-on-base report) while
+ * the tier 2 questions stay, and the questions go only when the prompt is
+ * still over the limit with no extract left. The left-out-work rule of a
+ * brief check goes last, as it always did.
+ */
+function buildBoundedOcmPrompt(
+  request: RunIndependentReviewRequest,
+  nonce: string,
+  embeddedDiff: string | null,
+  fixDiff: string | null,
+): string {
+  const overCap = (prompt: string): boolean => Buffer.byteLength(prompt, 'utf8') > MAX_OCM_PROMPT_BYTES;
+  let prompt = buildReviewPrompt(request, nonce, embeddedDiff, undefined, fixDiff);
+  if (fixDiff !== null && overCap(prompt)) {
+    prompt = buildReviewPrompt(request, nonce, embeddedDiff);
+  }
+  const scopeWithoutExtracts = reservedScopeWithoutExtracts(request.reservedScope);
+  if (request.reservedScope !== undefined && overCap(prompt)) {
+    prompt = buildReviewPrompt({ ...request, reservedScope: scopeWithoutExtracts }, nonce, embeddedDiff);
+  }
+  if (scopeWithoutExtracts !== undefined && overCap(prompt)) {
+    prompt = buildReviewPrompt({ ...request, reservedScope: undefined }, nonce, embeddedDiff);
+  }
+  if (request.kind === 'brief-check' && overCap(prompt)) {
+    prompt = buildReviewPrompt(request, nonce, embeddedDiff, undefined, null, false);
+  }
+  return prompt;
+}
+
 export function createOcmReviewTransport(
   options: OcmReviewTransportOptions,
 ): (request: RunIndependentReviewRequest) => Promise<IndependentReviewTransportResult> {
@@ -1740,17 +1774,7 @@ export function createOcmReviewTransport(
         fixDiff = null;
       }
     }
-    let prompt = buildReviewPrompt(request, nonce, diffOutcome.embeddedDiff, undefined, fixDiff);
-    // The fix diff, the reserved scope and the left-out-work rule are extra context: they never push a prompt over the cap.
-    if (fixDiff !== null && Buffer.byteLength(prompt, 'utf8') > MAX_OCM_PROMPT_BYTES) {
-      prompt = buildReviewPrompt(request, nonce, diffOutcome.embeddedDiff);
-    }
-    if (request.reservedScope !== undefined && Buffer.byteLength(prompt, 'utf8') > MAX_OCM_PROMPT_BYTES) {
-      prompt = buildReviewPrompt({ ...request, reservedScope: undefined }, nonce, diffOutcome.embeddedDiff);
-    }
-    if (request.kind === 'brief-check' && Buffer.byteLength(prompt, 'utf8') > MAX_OCM_PROMPT_BYTES) {
-      prompt = buildReviewPrompt(request, nonce, diffOutcome.embeddedDiff, undefined, null, false);
-    }
+    const prompt = buildBoundedOcmPrompt(request, nonce, diffOutcome.embeddedDiff, fixDiff);
     // The prompt travels as one argv element; Linux caps a single argument at
     // 131,072 bytes, and a larger prompt makes the spawn report E2BIG as a
     // child `error` event — classified as `transport-failed`, which is

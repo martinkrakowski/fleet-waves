@@ -71,7 +71,8 @@ export type StartLaneRunResult =
       /**
        * Set with `no-project-host`: names the project and `hosts.<name>.runner.projects`. Set with
        * `no-seat-plan` when the brief names another plan than the saved attempt froze, or that attempt
-       * has no plan or no seat of it (abandon the start, then start with new ids).
+       * has no plan or no seat of it (abandon the start, then start with new ids). Set with
+       * `lane-repository-not-built`: names the setting to change.
        */
       readonly detail?: string;
     }
@@ -118,6 +119,8 @@ export type StartLaneRunRefusal =
   /** The saved attempt of these ids could not be read; nothing was written, retry with the same ids. */
   | 'attempt-unreadable'
   | 'halted'
+  /** `policy.conductor.laneRepository` asks for a lane repository of its own, which no start can make yet. */
+  | 'lane-repository-not-built'
   /** Salvage-resume: the branch to resume from is not a conductor-owned branch. */
   | 'branch-not-conductor'
   /** Salvage-resume: the branch to resume from is held by another run. */

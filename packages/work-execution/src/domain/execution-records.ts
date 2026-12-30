@@ -658,6 +658,20 @@ export interface AttemptSeatPlanRefreshRecord {
   readonly from: SeatPlanProps;
 }
 
+/**
+ * What an attempt's lane folder is: a worktree of the project's clone, or a git repository of its own. An own
+ * repository also names the commit its history is borrowed up to and the last commit the clone received from it.
+ */
+export type LaneFolderRecord =
+  | { readonly form: 'worktree' }
+  | {
+      readonly form: 'own';
+      /** Full commit id. It may differ from the attempt's `baseCommit`, for example after a base refresh. */
+      readonly baseCommit: string;
+      /** Full commit id; `null` until the clone has received a commit. */
+      readonly receivedHead: string | null;
+    };
+
 /** Serializable record of one dispatch or one fresh fix session. */
 export interface AttemptRecord {
   /** Record schema version on disk (Q5a, D6); absent reads as 1. */
@@ -751,6 +765,8 @@ export interface AttemptRecord {
    * records written before the field existed. Both stay valid.
    */
   readonly handoff?: AttemptHandoffRecord | null;
+  /** What the lane folder at `worktreePath` is, fixed when the attempt is recorded. Absent means a worktree. */
+  readonly laneFolder?: LaneFolderRecord;
   readonly createdAtIso: string;
   readonly updatedAtIso: string;
 }
@@ -761,6 +777,16 @@ export interface AttemptRecord {
  */
 export function resumedHeadOf(record: AttemptRecord): unknown {
   return Object.hasOwn(record, 'resumedFromHead') ? record.resumedFromHead : undefined;
+}
+
+/** The form of the attempt's lane folder; an absent field means a worktree. */
+export function laneFolderFormOf(record: Pick<AttemptRecord, 'laneFolder'>): LaneFolderRecord['form'] {
+  return record.laneFolder === undefined ? 'worktree' : record.laneFolder.form;
+}
+
+/** The lane folder field of an attempt that works on in the same folder; empty when the source has none. */
+export function inheritedLaneFolder(source: Pick<AttemptRecord, 'laneFolder'>): Pick<AttemptRecord, 'laneFolder'> {
+  return source.laneFolder === undefined ? {} : { laneFolder: source.laneFolder };
 }
 
 /** One physical slot held for one attempt until the attempt ends. */

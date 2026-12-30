@@ -204,6 +204,11 @@ export interface StartLaneRunDependencies {
    * read, repository call or store write.
    */
   readonly salvageResume?: { readonly enabled: boolean };
+  /**
+   * `policy.conductor.laneRepository`; absent means `worktree`. A start makes worktrees only, so any other value
+   * refuses every new start.
+   */
+  readonly laneRepository?: 'worktree' | 'own';
 }
 
 /** `attempt-` followed by a short, key-safe id; a ULID in production. */
@@ -979,6 +984,18 @@ function buildStartBrief(
     };
   }
   return { ok: true, value: brief };
+}
+
+/** The refusal of a new start while the setting asks for something a start cannot make, or null. */
+function laneRepositoryRefusal(setting: StartLaneRunDependencies['laneRepository']): StartLaneRunResult | null {
+  if (setting === undefined || setting === 'worktree') {
+    return null;
+  }
+  return {
+    outcome: 'refused',
+    reason: 'lane-repository-not-built',
+    detail: "policy.conductor.laneRepository 'own' is not built yet; set it to 'worktree' or remove it",
+  };
 }
 
 export class StartLaneRunUseCase implements StartLaneRunPort {
@@ -1866,12 +1883,22 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     }
     const existingRun = await deps.runRepo.get(request.runId);
     if (existingRun === null) {
-      return null;
+      const refusal = laneRepositoryRefusal(deps.laneRepository);
+      // A start that already holds its slot or has its attempt goes on in the form it began in.
+      return refusal === null || (await this.hasBegun(request.attemptId)) ? null : refusal;
     }
     if (existingRun.attemptIds[0] === request.attemptId) {
       return await this.startedAfterCompletion(request, existingRun);
     }
     return { outcome: 'refused', reason: 'run-exists' };
+  }
+
+  /** Whether an earlier call of this start left a reservation or an attempt behind. */
+  private async hasBegun(attemptId: string): Promise<boolean> {
+    return (
+      (await this.heldReservationFor(attemptId)) !== null ||
+      (await this.deps!.attemptRepo.findAttemptById(attemptId)) !== null
+    );
   }
 
   /** The work order the start names, when it exists, is open and no other run is active for it. */

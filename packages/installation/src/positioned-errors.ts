@@ -208,6 +208,7 @@ const FIXED_RULES: ReadonlySet<string> = new Set([
   'must be one of collector, phoenix',
   'must be one of human-gate, auto-attest',
   'must be one of local, ci',
+  'must be one of worktree, own',
   'must be one of off, on',
   'must be one of off, shadow, act',
   'must be one of off, shadow, live',
