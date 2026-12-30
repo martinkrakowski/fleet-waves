@@ -101,7 +101,7 @@ class ScriptedExecutor implements CommandExecutorPort {
       return { exitCode: 127, signal: null, stdout: '', stderr: 'not found' };
     }
     const head = argv[0] ?? '';
-    if (head === 'git') {
+    if (argv.includes('git')) {
       if (argv.includes('--verify')) {
         return ok(this.treeHash + '\n');
       }
