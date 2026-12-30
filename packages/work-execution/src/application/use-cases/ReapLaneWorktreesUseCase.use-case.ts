@@ -2135,7 +2135,9 @@ async function inspectRemovableWorktree(
   }
   if (params.ownLane !== undefined) {
     const answer = snapshotPlainDataRecord(rawInspect);
-    if (answer?.['outcome'] === 'refused' && answer['reason'] === 'lane-folder-missing') {
+    // A folder that a stopped removal set aside is put back by the same call; until then nothing is recorded as gone.
+    const setAside = answer?.['reason'] === 'lane-set-aside' && !params.dryRun;
+    if (answer?.['outcome'] === 'refused' && (answer['reason'] === 'lane-folder-missing' || setAside)) {
       await finishGoneOwnLane(params, params.ownLane);
       return null;
     }
@@ -2571,7 +2573,7 @@ async function removeWorktreeAndRecord(
   } else {
     // `partial`, `unknown` or an unrecognised answer: the worktree may or may
     // not be removed. Reported as refused so the exit code says unresolved.
-    refused.push({ runId: run.runId, reason: 'unknown:remove-answer' });
+    refused.push({ runId: run.runId, reason: result.reason ?? 'unknown:remove-answer' });
   }
 }
 
@@ -2718,7 +2720,7 @@ function readInspectResult(raw: unknown): InspectRead {
 type RemoveRead =
   | { readonly kind: 'removed'; readonly branchTip: string }
   | { readonly kind: 'refused'; readonly reason: string }
-  | { readonly kind: 'unknown' };
+  | { readonly kind: 'unknown'; readonly reason?: string };
 
 /** The removal answer: only a declared refusal or a removal with a real tip is reported as such. */
 function readRemoveResult(raw: unknown, ownLane: boolean): RemoveRead {
@@ -2737,7 +2739,10 @@ function readRemoveResult(raw: unknown, ownLane: boolean): RemoveRead {
     if (outcome === 'refused' && ownLane) {
       return { kind: 'refused', reason: ownLaneReason({ outcome, reason }) };
     }
-    return { kind: 'unknown' };
+    // The one unknown answer that says where the folder is.
+    return ownLane && typeof reason === 'string' && reason.startsWith('lane-set-aside:')
+      ? { kind: 'unknown', reason: ownLaneReason({ outcome, reason }) }
+      : { kind: 'unknown' };
   } catch {
     return { kind: 'unknown' };
   }
