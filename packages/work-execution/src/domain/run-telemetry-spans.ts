@@ -111,6 +111,7 @@ const STEP_SPAN_KINDS: Readonly<Record<LaneRunKeyStep, TelemetrySpanKind>> = Obj
   dispatch: 'CHAIN',
   stop: 'CHAIN',
   collect: 'CHAIN',
+  receive: 'CHAIN',
   reconcile: 'CHAIN',
   gate: 'GUARDRAIL',
   'brief-check': 'EVALUATOR',
@@ -128,7 +129,7 @@ const STEP_SPAN_KINDS: Readonly<Record<LaneRunKeyStep, TelemetrySpanKind>> = Obj
 
 /** The steps whose span hangs under the round span; the rest hang under the root (plan §3.1). */
 const ROUND_STEPS: readonly LaneRunKeyStep[] = [
-  'prepare', 'dispatch', 'collect', 'reconcile', 'stop', 'gate', 'brief-check', 'code-review', 'pre-merge',
+  'prepare', 'dispatch', 'collect', 'receive', 'reconcile', 'stop', 'gate', 'brief-check', 'code-review', 'pre-merge',
 ];
 
 /** The states in which an attempt is terminal and its spans may be emitted (plan §3.1). */

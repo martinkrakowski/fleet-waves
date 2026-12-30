@@ -193,6 +193,8 @@ describe('validators', () => {
     ['ambiguous', 'dispatch', true],
     ['step-refused', 'merge', true],
     ['stop-refused', 'runner-refused', true],
+    ['receive-refused', 'not-on-base', true],
+    ['receive-refused', 'runner-refused', false],
     ['stop-refused', 'dispatch', false],
     ['ambiguous', 'runner-refused', false],
     ['halted', 'dispatch', false],

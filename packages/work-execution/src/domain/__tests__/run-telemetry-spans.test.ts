@@ -365,6 +365,18 @@ describe('laneRunSpans (OT1b-1)', () => {
     );
   });
 
+  it('gives a receive step a span of its own in its round', () => {
+    entryCounter = 0;
+    const key = `${RUN_ID}/r0/receive/0/a1@${HEAD12}`;
+    const result = laneRunSpans(hmac, factsOf([
+      stepIntent(COLLECT_KEY, 1), stepResult(COLLECT_KEY, 2), stepIntent(key, 3), stepResult(key, 4),
+    ]));
+    const root = runTraceRoot(RUN_ID) as NonNullable<ReturnType<typeof runTraceRoot>>;
+    const receive = spanNamed(result.spans, 'receive');
+    expect(receive?.spanId).toBe(telemetrySpanId(hmac, root, journalKeyIdentity(asInput(key)) as never));
+    expect(receive?.parentSpanId).toBe(spanNamed(result.spans, 'collect')?.parentSpanId);
+  });
+
   it('derives the stop-request span id from the §3.4 table, built independently', () => {
     entryCounter = 0;
     const journal = [stepIntent(STOP_KEY, 1), conductOf('stopped', 2)];

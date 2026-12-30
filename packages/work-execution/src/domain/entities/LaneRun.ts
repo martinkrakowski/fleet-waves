@@ -22,6 +22,7 @@ import { BASE_BRANCH_INVALID_MESSAGE, parseBaseBranch } from '../base-branch.js'
 import type { BaseBranchValue } from '../base-branch.js';
 import { LANE_RUN_MAX_PARK_ORDINAL, LANE_RUN_MAX_SEAT_INDEX } from '../lane-run-keys.js';
 import {
+  LANE_RECEIVE_REFUSALS,
   LANE_RUN_ID_PATTERN,
   LANE_RUN_KEY_STEPS,
   LANE_RUN_MAX_ATTEMPTS,
@@ -41,6 +42,7 @@ import {
   parseLaneRunProvenance,
 } from '../lane-run-records.js';
 import type {
+  LaneReceiveRefusal,
   LaneRunKeyStep,
   LaneRunLeaseRecord,
   LaneRunParkReason,
@@ -1052,6 +1054,10 @@ function parkedSnapshotError(snapshot: Record<string, unknown> | null): string |
     }
   } else if (qualifierRule === 'step') {
     if (typeof qualifier !== 'string' || !LANE_RUN_KEY_STEPS.includes(qualifier as LaneRunKeyStep)) {
+      return 'LaneRun parked qualifier does not match its reason';
+    }
+  } else if (qualifierRule === 'receive-refusal') {
+    if (typeof qualifier !== 'string' || !LANE_RECEIVE_REFUSALS.includes(qualifier as LaneReceiveRefusal)) {
       return 'LaneRun parked qualifier does not match its reason';
     }
   } else if (typeof qualifier !== 'string' || !RUN_STOP_REFUSAL_KINDS.includes(qualifier as RunStopRefusalKind)) {

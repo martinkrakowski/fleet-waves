@@ -670,7 +670,19 @@ export type LaneFolderRecord =
       readonly baseCommit: string;
       /** Full commit id; `null` until the clone has received a commit. */
       readonly receivedHead: string | null;
+      /** A replacement of the received commit, recorded before it starts; absent when none is under way. */
+      readonly replacing?: LaneReplacementRecord;
     };
+
+/** What a replacement needs to be repeated after a crash: three full commit ids. */
+export interface LaneReplacementRecord {
+  /** The received commit that is replaced. */
+  readonly replacedCommit: string;
+  /** The rebuilt commit that takes its place. */
+  readonly commit: string;
+  /** The base the rebuilt commit stands on. */
+  readonly newBaseCommit: string;
+}
 
 /** Serializable record of one dispatch or one fresh fix session. */
 export interface AttemptRecord {
