@@ -185,7 +185,6 @@ export function LanesClient({
             {rows.length > 0 ? (
               <ul
                 className={stale ? `${styles.lanes} ${styles.stale}` : styles.lanes}
-                inert={stale}
               >
                 {rows.map((a) => (
                   <LaneRow
@@ -197,6 +196,7 @@ export function LanesClient({
                     onSelect={() =>
                       setSelectedId((cur) => (cur === a.id ? null : a.id))
                     }
+                    offline={stale}
                   />
                 ))}
               </ul>
@@ -221,11 +221,12 @@ export function LanesClient({
           role="region"
           aria-label="Attention"
         >
-          <div className={stale ? styles.stale : undefined} inert={stale}>
+          <div className={stale ? styles.stale : undefined}>
             <CapacityCard
               heldAttempts={heldAttempts}
               pendingAttempts={pendingAttempts}
               capacity={shown.capacity}
+              offline={stale}
             />
           </div>
           <OptimizerView plan={plan} />

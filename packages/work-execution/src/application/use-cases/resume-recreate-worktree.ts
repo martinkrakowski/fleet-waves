@@ -255,7 +255,12 @@ async function resumeUnreleased(
 ): Promise<RecreateReleasedWorktreeResult> {
   const limit = deps.storeCallTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
   const wsLimit = deps.workspaceCallTimeoutMs ?? limit;
-  const attempt = run.resume === undefined ? null : await newestAttempt(deps, run, limit);
+  const newest = run.resume === undefined ? null : await newestAttempt(deps, run, limit);
+  if (newest?.kind === 'refused') {
+    // Nothing is known about the form of the lane's folder then.
+    return newest;
+  }
+  const attempt = newest?.record ?? null;
   if (attempt === null || plainRecord(attempt['laneFolder'], deps.isProxy)?.['form'] !== 'own') {
     return NOT_RELEASED;
   }
@@ -301,14 +306,19 @@ async function resumeUnreleased(
 }
 
 /** The run's newest attempt that exists; null also when it cannot be read, which the steps after a resume judge. */
-async function newestAttempt(deps: ResumeRecreateDependencies, run: ResumeRecreateRun, limit: number): Promise<Record<string, unknown> | null> {
+async function newestAttempt(
+  deps: ResumeRecreateDependencies,
+  run: ResumeRecreateRun,
+  limit: number,
+): Promise<{ readonly kind: 'read'; readonly record: Record<string, unknown> } | Refused | null> {
   for (const attemptId of [...run.attemptIds].reverse()) {
     const found = await call(limit, () => deps.attemptRepo.findAttemptById(attemptId));
     if (!found.ok) {
-      return null;
+      return refuse(found.reason);
     }
     if (found.value !== null) {
-      return plainRecord(found.value, deps.isProxy);
+      const record = plainRecord(found.value, deps.isProxy);
+      return record === null ? refuse('record-malformed') : { kind: 'read', record };
     }
   }
   return null;
