@@ -12,7 +12,7 @@ import { BOARD_SOURCES } from '../../../domain/work-board-facts.js';
 import { ProjectProfileReadAdapter } from '../../../infrastructure/adapters/ProjectProfileReadAdapter.adapter.js';
 import { DEFAULT_PLAIN_DATA_LIMITS } from '@fleet/shared';
 import type { ReadBoardLaneResult } from '../../ports/in/ReadBoardLanePort.in-port.js';
-import type { SourceReading } from '../../../domain/work-board-facts.js';
+import type { SourceReading, LaneRef } from '../../../domain/work-board-facts.js';
 import type { LanePlanRecord } from '../../../domain/lane-plan-records.js';
 import type { AttemptRecord, CapacityReservationRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import type { MergeRecordRecord } from '../../../domain/entities/MergeRecord.js';
@@ -965,6 +965,82 @@ describe('ReadBoardLaneUseCase', () => {
       expectRefused(await countedUseCase.readBoardLane({ ref: FULL_A1, nowIso: NOW, policy } as never), 'invalid-request');
     }
     expect(calls()).toEqual({});
+  });
+
+  it('treats an empty policy override object as no override', async () => {
+    const useCase = new ReadBoardLaneUseCase(deps());
+    const withEmpty = expectRead(await useCase.readBoardLane({ ref: FULL_A3, nowIso: NOW, policy: {} }));
+    const without = expectRead(await useCase.readBoardLane({ ref: FULL_A3, nowIso: NOW }));
+    expect(withEmpty.boardLane.card).toEqual(without.boardLane.card);
+    expect(withEmpty.boardLane.sources).toEqual(without.boardLane.sources);
+    expect(withEmpty.boardLane.waits?.guards).toEqual(without.boardLane.waits?.guards);
+  });
+
+  it('refuses an invalid installation policy even when a valid request override is supplied', async () => {
+    const invalidBase = { forgeStaleMinutes: 0, declarationTtlMinutes: 15, doneWindowDays: 14 } as never;
+    const useCase = new ReadBoardLaneUseCase(deps({ policy: invalidBase }));
+    // A partial override fills only the fields it names; the invalid base
+    // threshold stays in the resolved policy and the read still refuses.
+    const withOverride = await useCase.readBoardLane({ ref: FULL_A1, nowIso: NOW, policy: { declarationTtlMinutes: 30 } });
+    expectRefused(withOverride, 'invalid-request');
+    if (withOverride.outcome === 'refused') {
+      expect(withOverride.reason).toBe('board policy is invalid');
+    }
+    // The same installation without any override refuses too, with the
+    // domain's own invalid-board code instead of the request check's.
+    const withoutOverride = await useCase.readBoardLane({ ref: FULL_A1, nowIso: NOW });
+    expectRefused(withoutOverride, 'invalid-board');
+  });
+
+  it('handles a planRef colliding with an after entry and scans lanes per entry id', async () => {
+    const a1Ref: LaneRef = { kind: 'plan', projectId: PROJECT_ID, planId: PLAN_ID, laneId: 'A1' };
+    const a2Ref: LaneRef = { ...a1Ref, laneId: 'A2' };
+    // The work order's planRef creates the A1 card, and A1's own after entry
+    // names that same lane: the card waits on itself.
+    const collisionPlan: LanePlanRecord = {
+      ...PLAN_RECORD,
+      lanes: [
+        planLane('A1', { after: [{ projectId: PROJECT_ID, planId: PLAN_ID, laneId: 'A1' }] }),
+        planLane('A2', { after: [{ projectId: PROJECT_ID, planId: PLAN_ID, laneId: 'A1' }] }),
+      ],
+    };
+    const shared = deps({
+      plans: { ...deps().plans, listLanePlans: async () => [collisionPlan] },
+      workOrders: {
+        listWorkOrdersByProject: async () => [
+          { ...WORK_ORDER_RECORD, id: 'wo-self', laneId: 'A1', planRef: { projectId: PROJECT_ID, planId: PLAN_ID, laneId: 'A1' } },
+        ],
+      },
+      attempts: { listAllAttempts: async () => [] },
+      executionJournal: { listActiveReservations: async () => [] },
+    });
+    const useCase = new ReadBoardLaneUseCase(shared);
+    const self = expectRead(await useCase.readBoardLane({ ref: FULL_A1, nowIso: NOW })).boardLane;
+    expect(self.card.placement).toBe('queued');
+    // One row per after entry: the colliding entry produces exactly one
+    // after row whose subject is the card's own reference.
+    const selfAfterRows = (self.waits?.guards ?? []).filter((row) => row.reason === 'after-not-done');
+    expect(selfAfterRows).toHaveLength(1);
+    expect(selfAfterRows[0].subject).toMatchObject({ kind: 'lane', lane: { ref: a1Ref } });
+    // The chain walk ends at the recorded cycle, never recursing.
+    expect(self.waits?.chains).toHaveLength(1);
+    expect(self.waits?.chains[0].head).toEqual({ kind: 'cycle', path: [a1Ref, a1Ref] });
+    const selfCycleRows = (self.waits?.guards ?? []).filter((row) => row.reason === 'cycle-in-records');
+    expect(selfCycleRows).toHaveLength(1);
+    expect(selfCycleRows[0].subject).toEqual({ kind: 'cycle', path: [a1Ref, a1Ref] });
+    // Unblocks: one entry per lane ref the scan names, no duplicates.
+    expect(self.unblocks.map((glance) => glance.ref)).toEqual([a1Ref, a2Ref]);
+    // The dependent lane scans per entry id too: one after row naming A1,
+    // the cycle recorded once per distinct cycle path, no duplicate waits.
+    const dependent = expectRead(await useCase.readBoardLane({ ref: `${PROJECT_ID}/${PLAN_ID}/A2`, nowIso: NOW })).boardLane;
+    const dependentAfterRows = (dependent.waits?.guards ?? []).filter((row) => row.reason === 'after-not-done');
+    expect(dependentAfterRows).toHaveLength(1);
+    expect(dependentAfterRows[0].subject).toMatchObject({ kind: 'lane', lane: { ref: a1Ref } });
+    expect(dependent.waits?.chains).toHaveLength(1);
+    expect(dependent.waits?.chains[0].head).toEqual({ kind: 'cycle', path: [a1Ref, a1Ref] });
+    const dependentCycleRows = (dependent.waits?.guards ?? []).filter((row) => row.reason === 'cycle-in-records');
+    expect(dependentCycleRows).toHaveLength(1);
+    expect(dependentCycleRows[0].subject).toEqual({ kind: 'cycle', path: [a1Ref, a1Ref] });
   });
 
   it('throws a named error without dependencies', async () => {
