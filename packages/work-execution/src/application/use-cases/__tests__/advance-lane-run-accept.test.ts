@@ -1925,6 +1925,119 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
     expect(requests).toHaveLength(0);
   });
 
+  async function collectingUnchangedHarness(
+    options: { readonly runner?: AttemptRecord['runner'] } = {},
+  ): Promise<Harness> {
+    const harness = await makeHarness(
+      runRecord({ round: 1, attemptIds: ['attempt-example-1', 'attempt-fx-1'] }),
+      [
+        collectedAttempt(),
+        collectedAttempt({
+          id: 'attempt-fx-1',
+          kind: 'fix',
+          fixNumber: 1,
+          priorAttemptId: 'attempt-example-1',
+          ...(options.runner === undefined ? {} : { runner: options.runner }),
+        }),
+      ],
+    );
+    Object.assign(harness.deps, {
+      gatePhases: true,
+      workOrderRepo: { findWorkOrderById: async () => ({ ownedPaths: ['packages/mine/src'] }) },
+      worktreeInspect: {
+        inspectWorktree: async () => ({ uncommittedPaths: [], untrackedPaths: [], checkedOutCommit: COMMIT }),
+      },
+    });
+    (harness.deps.artifactPort as { verifyArtifactManifest?: unknown }).verifyArtifactManifest = async () => ({
+      outcome: 'sealed',
+    });
+    await storeSlowPredicate(harness, 0, 'fail', [UNOWNED], { attemptId: 'attempt-example-1' });
+    await appendIntent(harness, acceptKey(), null, NOW);
+    await appendResult(harness, acceptKey(), 'completed', 'acceptance-rejected', NOW, 'slow-gate');
+    const prepare = stepKey({ round: 1, step: 'prepare', seatIndex: 0, attemptOrdinal: 2, head12: null });
+    await appendIntent(harness, prepare, 'attempt-fx-1', NOW);
+    await appendResult(harness, prepare, 'completed', 'prepared', NOW);
+    await conduct(harness, 'collecting', NOW);
+    return harness;
+  }
+
+  function patchFirstAttempt(
+    harness: Harness,
+    change: (stored: AttemptRecord) => AttemptRecord | null,
+    options: { readonly once?: boolean } = {},
+  ): void {
+    const repo = harness.deps.attemptRepo;
+    const find = repo.findAttemptById.bind(repo);
+    let calls = 0;
+    repo.findAttemptById = async (id) => {
+      if (id === 'attempt-example-1') {
+        calls += 1;
+      }
+      const stored = await find(id);
+      if (id !== 'attempt-example-1' || stored === null) {
+        return stored;
+      }
+      return options.once === true && calls > 1 ? stored : change(stored);
+    };
+  }
+
+  it('does not re-gate an unchanged fix round for an unowned slow-gate failure when the lane diff is unreadable or includes a reported file', async () => {
+    const unreadable: readonly [string, (harness: Harness) => Promise<void>][] = [
+      ['null', async (harness) => { wireChangedPaths(harness, null); }],
+      ['empty', async (harness) => { wireChangedPaths(harness, []); }],
+      ['throwing', async (harness) => { wireChangedPaths(harness, 'throw'); }],
+      ['unscreened path', async (harness) => { wireChangedPaths(harness, ['../escape.ts']); }],
+      ['sparse array', async (harness) => {
+        wireChangedPaths(harness, Object.assign(new Array<string>(2), { 0: 'packages/mine/src/other.ts' }));
+      }],
+      ['too many paths', async (harness) => {
+        wireChangedPaths(harness, Array.from({ length: 10_001 }, (_, index) => `docs/${String(index)}.md`));
+      }],
+      ['missing first attempt', async (harness) => {
+        wireChangedPaths(harness, ['packages/mine/src/other.ts']);
+        patchFirstAttempt(harness, () => null, { once: true });
+      }],
+      ['mismatched first attempt', async (harness) => {
+        wireChangedPaths(harness, ['packages/mine/src/other.ts']);
+        patchFirstAttempt(harness, (stored) => ({ ...stored, id: 'attempt-example-9' }), { once: true });
+      }],
+      ['short first base commit', async (harness) => {
+        wireChangedPaths(harness, ['packages/mine/src/other.ts']);
+        patchFirstAttempt(harness, (stored) => ({ ...stored, baseCommit: 'abc' }));
+      }],
+      ['reported file in diff', async (harness) => { wireChangedPaths(harness, [UNOWNED]); }],
+      ['diff naming both files', async (harness) => {
+        wireChangedPaths(harness, ['packages/mine/src/other.ts', UNOWNED]);
+      }],
+    ];
+    for (const [name, wire] of unreadable) {
+      const harness = await collectingUnchangedHarness();
+      await wire(harness);
+      const result = await advance(harness);
+      expect(result, name).not.toEqual({ outcome: 'entered', state: 'gating' });
+      expect(result, name).toMatchObject({ outcome: 'parked', qualifier: null });
+    }
+
+    const noRunner = await collectingUnchangedHarness({ runner: null });
+    wireChangedPaths(noRunner, ['packages/mine/src/other.ts']);
+    const noRunnerResult = await advance(noRunner);
+    expect(noRunnerResult).not.toEqual({ outcome: 'entered', state: 'gating' });
+    expect(noRunnerResult).toMatchObject({ outcome: 'parked', qualifier: null });
+  });
+
+  it('re-gates an unchanged fix round for an unowned slow-gate failure when the lane diff is readable and excludes every reported file', async () => {
+    const readable: readonly (readonly string[])[] = [
+      ['packages/mine/src/other.ts'],
+      Array.from({ length: 10_000 }, (_, index) => `docs/${String(index)}.md`),
+    ];
+    for (const diff of readable) {
+      const harness = await collectingUnchangedHarness();
+      const calls = wireChangedPaths(harness, diff);
+      expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'gating' });
+      expect(calls).toHaveLength(1);
+    }
+  });
+
   it('gives no second run when the latest attempt records no head', async () => {
     const harness = await unchangedFixHarness(UNOWNED);
     const latest = { ...collectedAttempt({ id: 'attempt-fx-1', kind: 'fix', priorAttemptId: 'attempt-example-1' }), artifacts: null };
