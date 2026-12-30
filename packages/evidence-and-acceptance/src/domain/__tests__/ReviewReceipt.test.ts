@@ -330,6 +330,53 @@ describe('ReviewReceipt transport and fallback fields', () => {
       expect(ReviewReceipt.create(lying).error?.message).toBe('ReviewReceipt has an invalid transport');
       expect(() => ReviewReceipt.fromRecord(lying)).toThrow('ReviewReceipt has an invalid transport');
     });
+
+    it('refuses a stateful Proxy that flips reviewerModel between destructuring and validation', () => {
+      const record = baseRecord({ implementerModel: 'model-a', reviewerModel: 'model-a' });
+      let reads = 0;
+      const shifting = new Proxy(record, {
+        get(target, key, receiver) {
+          if (key === 'reviewerModel') {
+            reads += 1;
+            // The snapshot read sees 'model-a'; every later read would see a
+            // distinct-family model, so only a double-read bug accepts it.
+            return reads === 1 ? 'model-a' : 'reviewer-b';
+          }
+          return Reflect.get(target, key, receiver);
+        },
+      });
+      const created = ReviewReceipt.create(shifting);
+      expect(created.success).toBe(false);
+    });
+
+    it('refuses an unknown field or invalid result even when a Proxy alters later reads', () => {
+      const record = baseRecord({ result: 'pass' });
+      let reads = 0;
+      const shifting = new Proxy(record, {
+        get(target, key, receiver) {
+          if (key === 'result') {
+            reads += 1;
+            // The snapshot read sees the invalid value; every later read
+            // would see the valid one.
+            return reads === 1 ? 'invalid-value' : 'pass';
+          }
+          return Reflect.get(target, key, receiver);
+        },
+      });
+      expect(ReviewReceipt.create(shifting).success).toBe(false);
+      const smuggled = new Proxy(baseRecord({ result: 'pass' }), {
+        ownKeys(target) {
+          return [...Reflect.ownKeys(target), 'rogueField'];
+        },
+        getOwnPropertyDescriptor(target, key) {
+          if (key === 'rogueField') {
+            return { value: 'x', configurable: true, enumerable: true, writable: true };
+          }
+          return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+      });
+      expect(ReviewReceipt.create(smuggled).success).toBe(false);
+    });
   });
 });
 
