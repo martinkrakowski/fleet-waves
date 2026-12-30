@@ -391,136 +391,51 @@ describe('AdvisoryStoreAdapter', () => {
   });
 
   it('refuses missing state or sentinel directory as unreadable when requireDirectory is set and loads empty when the directory exists', async () => {
+    const reader = (stateDir: string) => new AdvisoryStoreAdapter({ stateDir, requireDirectory: true });
     // An in-memory store has no directory to require.
-    expect(await new AdvisoryStoreAdapter({ requireDirectory: true }).load()).toEqual({
-      outcome: 'loaded',
-      records: [],
-      revision: 0,
-    });
+    expect(await new AdvisoryStoreAdapter({ requireDirectory: true }).load()).toEqual({ outcome: 'loaded', records: [], revision: 0 });
 
-    for (const lockHeld of [false, true]) {
-      const absentStateDir = join(dir(), 'absent-state');
-      expect(await new AdvisoryStoreAdapter({ stateDir: absentStateDir, readOnly: true, requireDirectory: true }).load()).toEqual({
-        outcome: 'unreadable',
-        reasonCode: 'missing-directory',
-      });
-      expect(await new AdvisoryStoreAdapter({ stateDir: absentStateDir, requireDirectory: true, lockHeld }).save([condition()], 'absent')).toEqual({
-        outcome: 'refused',
-        reasonCode: 'missing-directory',
-      });
-      expect(existsSync(absentStateDir)).toBe(false);
+    const absentState = join(dir(), 'absent-state');
+    expect(await reader(absentState).load()).toEqual({ outcome: 'unreadable', reasonCode: 'missing-directory' });
+    expect(existsSync(absentState)).toBe(false);
 
-      const absentSentinelDir = dir();
-      expect(await new AdvisoryStoreAdapter({ stateDir: absentSentinelDir, readOnly: true, requireDirectory: true }).load()).toEqual({
-        outcome: 'unreadable',
-        reasonCode: 'missing-directory',
-      });
-      expect(await new AdvisoryStoreAdapter({ stateDir: absentSentinelDir, requireDirectory: true, lockHeld }).save([condition()], 'absent')).toEqual({
-        outcome: 'refused',
-        reasonCode: 'missing-directory',
-      });
-      expect(readdirSync(absentSentinelDir)).toEqual([]);
-    }
+    const absentSentinel = dir();
+    expect(await reader(absentSentinel).load()).toEqual({ outcome: 'unreadable', reasonCode: 'missing-directory' });
+    expect(readdirSync(absentSentinel)).toEqual([]);
 
-    const readOnlyDir = join(dir(), 'absent-read-only');
-    expect(await new AdvisoryStoreAdapter({ stateDir: readOnlyDir, readOnly: true, requireDirectory: true }).save([condition()], 'absent')).toEqual({
-      outcome: 'refused',
-      reasonCode: 'read-only',
-    });
-    expect(existsSync(readOnlyDir)).toBe(false);
+    const present = dir();
+    mkdirSync(join(present, 'sentinel'));
+    expect(await reader(present).load()).toEqual({ outcome: 'loaded', records: [], revision: 0 });
+    expect(readdirSync(join(present, 'sentinel'))).toEqual([]);
 
-    const presentDir = dir();
-    mkdirSync(join(presentDir, 'sentinel'), { recursive: true });
-    const present = new AdvisoryStoreAdapter({ stateDir: presentDir, readOnly: true, requireDirectory: true });
-    expect(await present.load()).toEqual({ outcome: 'loaded', records: [], revision: 0 });
-    expect(readdirSync(join(presentDir, 'sentinel'))).toEqual([]);
-
-    const linkedDir = dir();
-    const outside = dir();
-    symlinkSync(outside, join(linkedDir, 'sentinel'));
-    expect(await new AdvisoryStoreAdapter({ stateDir: linkedDir, readOnly: true, requireDirectory: true }).load()).toEqual({
-      outcome: 'unreadable',
-      reasonCode: 'unsafe-directory',
-    });
-    for (const lockHeld of [false, true]) {
-      expect(await new AdvisoryStoreAdapter({ stateDir: linkedDir, requireDirectory: true, lockHeld }).save([condition()], 'absent')).toEqual({
-        outcome: 'refused',
-        reasonCode: 'unsafe-target',
-      });
-    }
-    expect(readdirSync(outside)).toEqual([]);
-
-    const fileState = join(dir(), 'state-file');
-    writeFileSync(fileState, 'kept');
-    expect(await new AdvisoryStoreAdapter({ stateDir: fileState, readOnly: true, requireDirectory: true }).load()).toEqual({
-      outcome: 'unreadable',
-      reasonCode: 'unsafe-directory',
-    });
-    expect(readFileSync(fileState, 'utf8')).toBe('kept');
+    const linked = dir();
+    symlinkSync(dir(), join(linked, 'sentinel'));
+    expect(await reader(linked).load()).toEqual({ outcome: 'unreadable', reasonCode: 'unsafe-directory' });
   });
 
-  it('refuses a save when the required sentinel directory disappears before the lock is taken', async () => {
-    for (const lockHeld of [false, true]) {
-      const stateDir = dir();
-      const sentinelDir = join(stateDir, 'sentinel');
-      mkdirSync(sentinelDir, { recursive: true });
-      const adapter = new AdvisoryStoreAdapter({ stateDir, requireDirectory: true, lockHeld });
-      const internals = adapter as unknown as {
-        sentinelIdentity: () => Promise<{ dev: number; ino: number; birthtimeMs: number } | null>;
-      };
-      const original = internals.sentinelIdentity.bind(adapter);
-      let removed = false;
-      vi.spyOn(internals, 'sentinelIdentity').mockImplementation(async () => {
-        const identity = await original();
-        if (!removed) {
-          removed = true;
-          rmSync(sentinelDir, { recursive: true, force: true });
-        }
-        return identity;
-      });
-      expect(await adapter.save([condition()], 'absent')).toEqual({
-        outcome: 'refused',
-        reasonCode: 'missing-directory',
-      });
-      expect(existsSync(join(sentinelDir, 'advisories.json'))).toBe(false);
-      // The lock helper creates the directory it locks in, so the refusal must leave the
-      // directory gone: neither the store file nor a lock file, nor the directory itself.
-      expect(existsSync(sentinelDir)).toBe(false);
-      expect(existsSync(join(sentinelDir, 'doctor.lock'))).toBe(false);
-      expect(readdirSync(stateDir)).toEqual([]);
-      vi.restoreAllMocks();
-    }
+  it('reports a required directory that disappears between the check and the read', async () => {
+    const stateDir = dir();
+    mkdirSync(join(stateDir, 'sentinel'));
+    const adapter = new AdvisoryStoreAdapter({ stateDir, requireDirectory: true });
+    const internals = adapter as unknown as { directoryState: () => Promise<string> };
+    const original = internals.directoryState.bind(adapter);
+    vi.spyOn(internals, 'directoryState').mockImplementationOnce(async () => {
+      const state = await original();
+      rmSync(join(stateDir, 'sentinel'), { recursive: true });
+      return state;
+    });
+    expect(await adapter.load()).toEqual({ outcome: 'unreadable', reasonCode: 'missing-directory' });
   });
 
-  it('removes the sentinel directory the lock helper recreated when it disappeared between the last check and the lock', async () => {
+  it('is read-only when it requires the directory, whether the directory exists or not', async () => {
     for (const lockHeld of [false, true]) {
       const stateDir = dir();
-      const sentinelDir = join(stateDir, 'sentinel');
-      mkdirSync(sentinelDir, { recursive: true });
       const adapter = new AdvisoryStoreAdapter({ stateDir, requireDirectory: true, lockHeld });
-      const internals = adapter as unknown as {
-        sentinelIdentity: () => Promise<{ dev: number; ino: number; birthtimeMs: number } | null>;
-      };
-      const original = internals.sentinelIdentity.bind(adapter);
-      let calls = 0;
-      vi.spyOn(internals, 'sentinelIdentity').mockImplementation(async () => {
-        calls += 1;
-        const identity = await original();
-        // The directory disappears after the last check that saw it and before the lock
-        // helper creates the directory it locks in.
-        if (calls === 2) {
-          rmSync(sentinelDir, { recursive: true, force: true });
-        }
-        return identity;
-      });
-      expect(await adapter.save([condition()], 'absent')).toEqual({
-        outcome: 'refused',
-        reasonCode: 'missing-directory',
-      });
-      expect(existsSync(sentinelDir)).toBe(false);
-      expect(existsSync(join(sentinelDir, 'doctor.lock'))).toBe(false);
+      expect(await adapter.save([condition()], 'absent')).toEqual({ outcome: 'refused', reasonCode: 'read-only' });
       expect(readdirSync(stateDir)).toEqual([]);
-      vi.restoreAllMocks();
+      mkdirSync(join(stateDir, 'sentinel'));
+      expect(await adapter.save([condition()], 'absent')).toEqual({ outcome: 'refused', reasonCode: 'read-only' });
+      expect(readdirSync(join(stateDir, 'sentinel'))).toEqual([]);
     }
   });
 });
