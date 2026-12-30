@@ -86,3 +86,22 @@ describe("View nav P12 sample labels", () => {
     expect(viewNav).toContain("openTodos !== null");
   });
 });
+
+/**
+ * The `<Link>` opening tag up to `{view.icon}`; it cannot stop at the first
+ * `>` because `() =>` contains one.
+ */
+function navLinkTag(viewNav: string): string {
+  const start = viewNav.indexOf("<Link");
+  const end = viewNav.indexOf("{view.icon}", start);
+  return start >= 0 && end > start ? viewNav.slice(start, end) : "";
+}
+
+describe("View nav mobile drawer", () => {
+  it("closes the mobile drawer when a view link is clicked", () => {
+    const viewNav = read(SHELL_DIR, "view-nav.tsx");
+    expect(viewNav).toContain('import { closeDrawer } from "./drawer"');
+    expect(navLinkTag(viewNav)).toContain("onClick={() => closeDrawer(document.body)}");
+    expect(viewNav).not.toContain("AlertBox");
+  });
+});

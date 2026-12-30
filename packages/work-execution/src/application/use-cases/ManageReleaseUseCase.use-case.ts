@@ -232,7 +232,17 @@ import type {
 /** Folds the run journal's tail, then runs `work` with its lock held; `{ ok: false }` when the fold failed. */
 export type HoldRunJournal = <T>(
   work: () => Promise<T>,
-  context: { readonly targetSha: string; readonly leaseHolderId: string },
+  context: {
+    readonly targetSha: string;
+    readonly leaseHolderId: string;
+    /**
+     * Renews this run's driver lease while the hold is waiting on long work
+     * that happens before `work` itself (a state database backup): `true` when
+     * this run still holds the lease, `false` when it lost it or when `work` is
+     * already running. A call that throws stands for a lost lease too.
+     */
+    readonly renewLease?: () => Promise<boolean>;
+  },
 ) => Promise<{ readonly ok: true; readonly value: T } | { readonly ok: false }>;
 
 export interface ManageReleaseDependencies {
@@ -889,11 +899,11 @@ export class ManageReleaseUseCase implements ManageReleasePort {
       };
       let mutateRefusal: ManageReleaseRefusal | null;
       if (holdJournal !== undefined && !alreadyAtTarget) {
-        const heldJournal = await holdJournal(mutate, { targetSha: target, leaseHolderId: held.holderId });
-        if (!heldJournal.ok) {
-          return { refusal: 'run-journal-compaction-failed' };
+        const under = await this.mutationUnderHold(holdJournal, held, target, mutate);
+        if (!under.ok) {
+          return { refusal: under.refusal };
         }
-        mutateRefusal = heldJournal.value;
+        mutateRefusal = under.value;
       } else {
         mutateRefusal = await mutate();
       }
@@ -932,6 +942,59 @@ export class ManageReleaseUseCase implements ManageReleasePort {
       }
     } finally {
       await this.releaseLease(held);
+    }
+  }
+
+  /**
+   * Runs the repoint's mutation under a journal hold, supplying the hold's
+   * `renewLease`: a renewal is answered only while the hold is waiting and
+   * `work` (the mutation itself) is not yet running, and a lost or failing
+   * renewal marks the lease lost for the whole hold. A hold that answers
+   * `{ ok: false }` is then the lease loss (`driver-lease-live`) when the
+   * lease went away under it, or the ordinary compaction failure otherwise —
+   * the caller must be able to tell a takeover from a folded tail that
+   * could not be written.
+   */
+  private async mutationUnderHold(
+    holdJournal: HoldRunJournal,
+    held: HeldLease,
+    target: string,
+    mutate: () => Promise<ManageReleaseRefusal | null>,
+  ): Promise<
+    | { readonly ok: true; readonly value: ManageReleaseRefusal | null }
+    | { readonly ok: false; readonly refusal: ManageReleaseRefusal }
+  > {
+    let holdActive = true;
+    let leaseLostDuringHold = false;
+    const renewLease = async (): Promise<boolean> => {
+      if (!holdActive) return false;
+      try {
+        const stillHeld = await this.stillHolds(held);
+        if (!stillHeld) {
+          leaseLostDuringHold = true;
+        }
+        return stillHeld;
+      } catch {
+        leaseLostDuringHold = true;
+        return false;
+      }
+    };
+    const runMutate = async (): Promise<ManageReleaseRefusal | null> => {
+      holdActive = false;
+      return await mutate();
+    };
+    try {
+      const heldJournal = await holdJournal(runMutate, {
+        targetSha: target,
+        leaseHolderId: held.holderId,
+        renewLease,
+      });
+      if (!heldJournal.ok) {
+        return { ok: false, refusal: leaseLostDuringHold ? 'driver-lease-live' : 'run-journal-compaction-failed' };
+      }
+      return { ok: true, value: heldJournal.value };
+    } finally {
+      holdActive = false;
     }
   }
 
