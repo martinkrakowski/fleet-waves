@@ -123,6 +123,8 @@ const GIT_READ_PREFIX = [
   'GIT_ALLOW_PROTOCOL=none',
   'GIT_NO_LAZY_FETCH=1',
   'GIT_TERMINAL_PROMPT=0',
+  'GIT_NO_REPLACE_OBJECTS=1',
+  'GIT_GRAFT_FILE=/nonexistent/fleet-v2-no-grafts',
   'git',
   '--no-optional-locks',
   '-c',

@@ -191,7 +191,7 @@ function parseWorktreeStatus(stdout: string, headCommit: string): boolean {
 }
 async function checkWorktree(run: CommandRunner, worktreePath: string, headCommit: string, timeoutMs: number): Promise<string | null> {
   const result = await run(
-    ['git', '-C', worktreePath, '--no-replace-objects', 'status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all'],
+    ['git', '-C', worktreePath, 'status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all'],
     { timeoutMs, maxBufferBytes: MAX_FILE_NAMES_BYTES },
   );
   if (result === null) return 'host-unanswered';
@@ -234,7 +234,7 @@ export async function runFutureClockTests(options: FutureClockTestRunOptions): P
       }
     };
     const names = await run(
-      ['git', '-C', options.worktreePath, '--no-replace-objects', 'diff', '--name-only', '-z', '--no-renames', '--diff-filter=AM', options.baseCommit, options.headCommit],
+      ['git', '-C', options.worktreePath, 'diff', '--name-only', '-z', '--no-renames', '--diff-filter=AM', options.baseCommit, options.headCommit],
       { timeoutMs, maxBufferBytes: MAX_FILE_NAMES_BYTES + 1 },
     );
     if (names === null) return { state: 'not-judged', reason: 'host-unanswered' };

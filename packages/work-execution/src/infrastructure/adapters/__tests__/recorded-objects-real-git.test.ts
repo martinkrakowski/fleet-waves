@@ -8,7 +8,9 @@ import { afterAll, describe, expect, it } from 'vitest';
 import type { AttemptRecord } from '../../../domain/execution-records.js';
 import { AttemptArtifactAdapter } from '../AttemptArtifactAdapter.adapter.js';
 import { AttemptReviewLocator } from '../AttemptReviewLocator.helper.js';
+import { BASE_TEST_INNER_SCRIPT, BASE_TEST_NAMES_SCRIPT } from '../BaseTestRun.helper.js';
 import { ExecutorForHost } from '../ExecutorForHost.helper.js';
+import { RECORDED_OBJECTS_GIT_ENV_VARS } from '../GitClonePinning.helper.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import { WorkspaceAdapter } from '../WorkspaceAdapter.adapter.js';
 
@@ -71,6 +73,25 @@ describe.each(disguises)('a clone with %s', (_, disguise) => {
     disguise(env);
     const adapter = new AttemptArtifactAdapter({ executor: new LocalExecutor() });
     expect(await adapter.readChangedPaths(env.clone, env.base, env.head)).toEqual(['a.txt']);
+  });
+});
+
+describe('the check whether a head is already on the default branch', () => {
+  it('answers unpublished for a head that only a grafts file puts there', async () => {
+    const env = setup();
+    writeFileSync(path.join(env.clone, '.git', 'info', 'grafts'), `${env.base} ${env.head}\n${env.head}\n`);
+    const answer = await new WorkspaceAdapter({ executor: new LocalExecutor() }).archiveWorktreeHead({
+      repositoryRoot: env.clone, runId: 'run-1', head: env.head, defaultRef: 'main', writeRef: false, recordedHost: null as never,
+    });
+    expect(answer).toEqual({ outcome: 'unpublished' });
+  });
+});
+
+describe('the scripts of the base test run', () => {
+  it('run every read of a commit with the shared settings', () => {
+    const settings = ['env', ...RECORDED_OBJECTS_GIT_ENV_VARS].join(' ');
+    expect(BASE_TEST_INNER_SCRIPT).toContain(`${settings} git --git-dir="$common"`);
+    expect(BASE_TEST_NAMES_SCRIPT).toContain(`${settings} git -C "$wt" "$@" diff`);
   });
 });
 

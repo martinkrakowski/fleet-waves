@@ -52,6 +52,7 @@ import { snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
 import { inGatePollSource } from './PassPhaseRecorder.adapter.js';
 import type { ExecutorForRecordedHostResult } from './ExecutorForHost.helper.js';
+import { RECORDED_OBJECTS_GIT_ENV_VARS } from './GitClonePinning.helper.js';
 import { artifactMemoHostKey, type PassScopedArtifactMemo } from './PassScopedArtifactMemo.helper.js';
 import { resolveWorktreeTarget, worktreeRootRefusal } from './WorkspaceAdapter.adapter.js';
 import {
@@ -346,8 +347,6 @@ const GIT_HARDENING: readonly string[] = [
   'core.fsmonitor=false',
   '-c',
   'core.hooksPath=/dev/null',
-  // Read every commit as it was recorded, whatever replace refs the clone holds.
-  '--no-replace-objects',
 ];
 
 /** Cryptographic SHA-256 hex digest injected by production composition roots. */
@@ -624,7 +623,7 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
     executor: CommandExecutorPort,
   ): Promise<string> {
     const result = await executor.run(
-      ['git', '-C', worktreePath, ...GIT_HARDENING, ...args],
+      ['env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', worktreePath, ...GIT_HARDENING, ...args],
       {
         timeoutMs: GIT_TIMEOUT_MS,
       },

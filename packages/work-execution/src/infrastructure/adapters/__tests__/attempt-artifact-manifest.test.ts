@@ -73,7 +73,7 @@ function makeFake(overrides: Record<string, Partial<CommandRunResult>> = {}): {
       return override;
     }
     switch (call.argv[0]) {
-      case "git":
+      case "env":
         return call.argv.includes("rev-parse") ? { stdout: "head111\n" } : {};
       case "realpath":
         return { stdout: call.argv[call.argv.length - 1] + "\n" };
@@ -226,10 +226,10 @@ describe("AttemptArtifactAdapter artifact manifest (fake executor)", () => {
       artifactPaths: ["docs/a.md"],
     });
     expect(sealed.outcome).toBe("sealed");
-    const gitCalls = fake.calls.filter((c) => c.argv[0] === "git");
+    const gitCalls = fake.calls.filter((c) => c.argv.includes("git"));
     expect(gitCalls).toHaveLength(5);
     for (const call of gitCalls) {
-      expect(call.argv.slice(0, 7)).toEqual([
+      expect(call.argv.slice(call.argv.indexOf("git")).slice(0, 7)).toEqual([
         "git",
         "-C",
         "/wt",

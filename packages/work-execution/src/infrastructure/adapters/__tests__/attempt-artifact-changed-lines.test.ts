@@ -3,6 +3,7 @@
  * temporary repositories; the refusals run over a recording fake executor.
  */
 import { execFileSync } from 'node:child_process';
+import { RECORDED_OBJECTS_GIT_ENV_VARS } from '../GitClonePinning.helper.js';
 import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -147,7 +148,8 @@ describe('AttemptArtifactAdapter.readChangedLineRanges', () => {
     expect(configured.calls).toEqual([]);
     expect(recorded.calls).toEqual([
       [
-        'git', '-C', WORKTREE, '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '--no-replace-objects',
+        'env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 
+        'git', '-C', WORKTREE, '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
         'diff', '--unified=0', '--no-color', '--no-renames', '--no-ext-diff', '--no-textconv',
         '--src-prefix=a/', '--dst-prefix=b/', BASE, HEAD, '--',
       ],
