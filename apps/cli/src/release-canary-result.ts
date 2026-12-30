@@ -113,13 +113,21 @@ function isMarkedVoid(path: string): boolean {
   return entryAt(`${path}.void`) !== 'absent';
 }
 
-/** The stored result of one release, or `null` when there is none that can be used. It writes nothing. */
+/**
+ * The stored result of one release, or `null` when there is none that can be used. It writes nothing.
+ *
+ * The marker is looked for before the result file is opened and once more after
+ * it was read: another process may mark a failed replacement while the file is
+ * read, and a result that was marked void is never reused.
+ */
 export function readStoredResult(workDir: string, sha: string): StoredResult | null {
   if (!STORED_SHA.test(sha)) return null;
   const path = storedPath(workDir, sha);
   if (isMarkedVoid(path)) return null;
   const text = readSmallFile(path, MAX_STORED_BYTES);
-  return text === null ? null : decodeStored(text, sha);
+  if (text === null) return null;
+  if (isMarkedVoid(path)) return null;
+  return decodeStored(text, sha);
 }
 
 /** Removes a file; one that cannot be removed is emptied. True only when it is gone or empty. */

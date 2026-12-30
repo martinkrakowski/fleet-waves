@@ -321,6 +321,28 @@ describe('the stored result of a release', () => {
     expect(readFileSync(storedPath(), 'utf8')).toBe(before);
     expect(vi.mocked(openSync).mock.calls.some(([path]) => path === storedPath())).toBe(false);
   });
+
+  it('does not reuse a result that is marked void while it is read', () => {
+    const markerPath = `${storedPath()}.void`;
+    expect(settle(runResult())).toMatchObject({ stored: true });
+    const before = readFileSync(storedPath(), 'utf8');
+    const realOpen = vi.mocked(openSync).getMockImplementation() as typeof openSync | undefined;
+    vi.mocked(openSync).mockImplementation(((...args: Parameters<typeof openSync>) => {
+      // Another process marks the failed replacement between the check and the open of the result file.
+      if (String(args[0]) === storedPath()) writeFileSync(markerPath, '');
+      return realOpen?.(...args);
+    }) as typeof openSync);
+    try {
+      expect(readStoredResult(workDir, SHA)).toBeNull();
+      expect(reusedDocument(readStoredResult(workDir, SHA))).toBeNull();
+    } finally {
+      vi.mocked(openSync).mockRestore();
+    }
+    expect(readFileSync(storedPath(), 'utf8')).toBe(before);
+    expect(isThere(markerPath)).toBe(true);
+    // The marker alone keeps the result from being read again.
+    expect(readStoredResult(workDir, SHA)).toBeNull();
+  });
 });
 
 describe('the token files of earlier runs', () => {

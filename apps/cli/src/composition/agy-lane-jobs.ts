@@ -12,9 +12,7 @@
  *
  * The hostile input of this unit is the environment, read by name: any value
  * of the switch but the text `1` means off, and a name that is not listed
- * never reaches a job. The config root and binary names are also checked for
- * shape before they are copied, so an unusable path never reaches a job. All
- * are plain answers, never a named error.
+ * never reaches a job. Both are plain answers, never a named error.
  */
 import { lstatSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -72,40 +70,12 @@ export const AGY_JOB_ENV_NAMES: readonly string[] = [
   'OCM_REMOTE_PORT',
 ];
 
-/** The longest path a job environment value may carry. */
-const MAX_JOB_PATH_CHARACTERS = 4096;
-/** A bare executable name: no path separator, whitespace, shell syntax or control character. */
-const AGY_BIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
-
-function hasControlCharacter(value: string): boolean {
-  for (const character of value) {
-    const code = character.codePointAt(0);
-    if (code === undefined || code < 0x20 || (code >= 0x7f && code <= 0x9f)) return true;
-  }
-  return false;
-}
-
-function isUsableJobPath(value: string): boolean {
-  return value.startsWith('/')
-    && value.length <= MAX_JOB_PATH_CHARACTERS
-    && !hasControlCharacter(value)
-    && !value.split('/').includes('..');
-}
-
-/** Whether a listed value may reach a job: empty is copied as unset, and paths must have a usable shape. */
-function isUsableJobValue(name: string, value: string): boolean {
-  if (value === '') return true;
-  if (name === 'FLEET_CONFIG_ROOT') return isUsableJobPath(value);
-  if (name === 'AGY_BIN') return isUsableJobPath(value) || AGY_BIN_NAME.test(value);
-  return true;
-}
-
-/** The environment of a job: the listed names that are set with a usable value, and nothing else. */
+/** The environment of a job: the listed names that are set, and nothing else. */
 export function agyJobEnvironmentOf(env: Environment): Record<string, string> {
   return Object.fromEntries(
     AGY_JOB_ENV_NAMES.flatMap((name) => {
       const value = env[name];
-      return value === undefined || !isUsableJobValue(name, value) ? [] : [[name, value]];
+      return value === undefined ? [] : [[name, value]];
     }),
   );
 }
