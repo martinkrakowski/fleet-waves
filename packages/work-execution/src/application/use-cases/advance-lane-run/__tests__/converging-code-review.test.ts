@@ -4,6 +4,17 @@
  * same situation with the switch off shows what the review does without the rule.
  */
 
+import {
+  EvidenceAssessment,
+  EvidenceAssessmentRepositoryAdapter,
+  InspectAcceptanceEvidenceUseCase,
+  OpenEvidenceAssessmentUseCase,
+  RecordFindingDispositionUseCase,
+  assessmentIdForAttempt,
+  type ReviewFindingRecord,
+  type ReviewKind,
+  type ReviewReceiptRecord,
+} from '@fleet/evidence-and-acceptance';
 import { describe, expect, it } from 'vitest';
 
 import type { AttemptRecord } from '../../../../domain/execution-records.js';
@@ -17,6 +28,8 @@ import { sha256HexDigest } from '../../../../infrastructure/adapters/AttemptArti
 import { ExecutionJournalAdapter } from '../../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { LaneRunRepositoryAdapter } from '../../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
+import { ReviewAssessmentAdapter } from '../../../../infrastructure/adapters/ReviewAssessmentAdapter.adapter.js';
+import { ReviewRequestAdapter } from '../../../../infrastructure/adapters/ReviewRequestAdapter.adapter.js';
 import type { PrepareFixAttemptRequest } from '../../../ports/in/PrepareFixAttemptPort.in-port.js';
 import type {
   RecordOutOfScopeRequest,
@@ -62,9 +75,9 @@ const MANIFEST = JSON.stringify({
 
 type Step = 'brief-check' | 'code-review' | 'accept';
 
-function keyOf(step: Step, round: number, head: string = HEADS[round]!): string {
+function keyOf(step: Step, round: number, head: string = HEADS[round]!, retry: number | null = null): string {
   const built = buildLaneRunStepKey({
-    runId: RUN_ID, round, step, seatIndex: 0, attemptOrdinal: null, head12: head.slice(0, 12), retry: null,
+    runId: RUN_ID, round, step, seatIndex: 0, attemptOrdinal: null, head12: head.slice(0, 12), retry,
   });
   if (!built.ok) {
     throw new Error('fixture must build a key');
@@ -124,6 +137,23 @@ const TAGGED: ReviewRequestFinding = {
 const finding = (over: Partial<ReviewRequestFinding>): ReviewRequestFinding => ({ ...TAGGED, findingId: 'rcpt-new:f-2', ...over });
 /** An untagged major in a file the fix did not touch: the re-review scope keeps it for later, the converging rule does not. */
 const UNTAGGED_ELSEWHERE = finding({ summary: 'the helper is hard to read', filePath: 'src/other.ts', line: 4 });
+/** Four tagged majors on lines the fix did not touch: only the rule's limit of three tells them apart. */
+const TAGGED_ONE: ReviewRequestFinding = {
+  findingId: 'rcpt-new:t-1', severity: 'major', summary: '[earlier:robustness] the first helper has no ceiling',
+  filePath: 'src/a.ts', line: 20,
+};
+const TAGGED_TWO: ReviewRequestFinding = {
+  findingId: 'rcpt-new:t-2', severity: 'major', summary: '[earlier:test] the second branch has no example',
+  filePath: 'src/a.ts', line: 30,
+};
+const TAGGED_THREE: ReviewRequestFinding = {
+  findingId: 'rcpt-new:t-3', severity: 'major', summary: '[earlier:clarity] the third name is not obvious',
+  filePath: 'src/a.ts', line: 40,
+};
+const TAGGED_FOUR: ReviewRequestFinding = {
+  findingId: 'rcpt-new:t-4', severity: 'major', summary: '[earlier:robustness] the fourth value is not checked',
+  filePath: 'src/a.ts', line: 50,
+};
 
 interface Options {
   readonly on?: boolean;
@@ -140,14 +170,26 @@ interface Options {
   /** The model of a later review of the first head that this run did not ask for. */
   readonly foreignReviewBy?: string;
   readonly artifacts?: Partial<AdvanceLaneRunDependencies['artifactPort']>;
+  /** The receipts are stored in the real in-memory evidence store and read back from it. */
+  readonly realStore?: boolean;
 }
 
 async function harnessOf(options: Options = {}) {
   const round = options.round ?? 1;
   const heads = options.heads ?? HEADS;
+  const real = options.realStore === true;
   const runRepo = new LaneRunRepositoryAdapter();
   const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const attemptRepo = new AttemptRepositoryAdapter();
+  // The real in-memory evidence stack: a receipt is stored in the assessment of its attempt and read back from it.
+  const assessments = new EvidenceAssessmentRepositoryAdapter();
+  const open = new OpenEvidenceAssessmentUseCase({ repo: assessments });
+  const inspector = new InspectAcceptanceEvidenceUseCase({ repo: assessments });
+  const dispositions = new RecordFindingDispositionUseCase({ repo: assessments });
+  const receipts = new ReviewRequestAdapter({
+    recordFindingDisposition: (request) => dispositions.recordFindingDisposition(request),
+    inspectAcceptanceEvidence: (request) => inspector.inspectAcceptanceEvidence(request),
+  });
   let minted = 0;
   const newUlid = (): string => `01JB00000000000000000000${String(minted++).padStart(2, '0')}`;
   const attempts = heads.slice(0, round + 1).map((head, index) => attemptOf(index, head, options.requestedModel ?? MODEL));
@@ -188,17 +230,89 @@ async function harnessOf(options: Options = {}) {
     /** A stopped process: the result of the step never reaches the journal. */
     stopBeforeResult: false,
   };
-  const review = (request: ReviewRequest): ReviewReceiptSummary => {
+  /** The assessment of an attempt, opened when it is not there yet. */
+  const ensureAssessment = async (owner: string, head: string): Promise<void> => {
+    await open.openEvidenceAssessment({
+      attemptId: owner, projectId: 'project-1', candidateHeadSha: head, policyRevision: 'policy-1',
+      implementerModel: 'model-1', requiredChecks: ['check-1'], nowIso: LATER,
+    });
+  };
+  /** A receipt stored in the assessment of its attempt, as the evidence store keeps it. */
+  const appendReceipt = async (record: ReviewReceiptRecord): Promise<void> => {
+    if ((await assessments.findAssessmentById(record.assessmentId)) === null) {
+      await ensureAssessment(record.attemptId, record.candidateHeadSha);
+    }
+    const aggregate = EvidenceAssessment.fromRecord((await assessments.findAssessmentById(record.assessmentId))!);
+    aggregate.appendReviewReceipt(record, LATER);
+    await assessments.saveAssessment(aggregate.toRecord());
+  };
+  /** The findings of a receipt, as the evidence store keeps them. */
+  const findingsOf = (findings: readonly ReviewRequestFinding[]): ReviewFindingRecord[] =>
+    findings.map((finding) => ({
+      findingId: finding.findingId,
+      severity: finding.severity,
+      summary: finding.summary,
+      filePath: finding.filePath,
+      line: finding.line,
+      state: 'unresolved',
+      dispositionReason: null,
+      dispositionEvidenceRef: null,
+    }));
+  /** The stored receipt of a review, as the evidence store keeps it. */
+  const receiptRecordOf = (input: {
+    readonly id: string;
+    readonly attemptId: string;
+    readonly head: string;
+    readonly kind: ReviewKind;
+    readonly requestId: string;
+    readonly reviewerModel: string;
+    readonly implementerModel: string;
+    readonly policyRevision: string;
+    readonly findings: readonly ReviewRequestFinding[];
+    readonly failed: boolean;
+  }): ReviewReceiptRecord => ({
+    id: input.id,
+    assessmentId: assessmentIdForAttempt(input.attemptId),
+    projectId: 'project-1',
+    attemptId: input.attemptId,
+    candidateHeadSha: input.head,
+    reviewerModel: input.reviewerModel,
+    implementerModel: input.implementerModel,
+    readOnlyVerified: true,
+    result: input.failed ? 'fail' : 'pass',
+    findings: findingsOf(input.findings),
+    evidenceRef: 'ref',
+    policyRevision: input.policyRevision,
+    completedAtIso: LATER,
+    kind: input.kind,
+    requestId: input.requestId,
+  });
+  const review = async (request: ReviewRequest): Promise<ReviewReceiptSummary> => {
+    const reviewerModel = fakes.receiptModel ?? request.reviewerModel;
     const receipt: ReviewReceiptSummary = {
       receiptId: `rcpt-${stored.length}`,
       requestId: request.requestId,
       kind: request.kind,
-      reviewerModel: fakes.receiptModel ?? request.reviewerModel,
+      reviewerModel,
       candidateHeadSha: request.candidateHeadSha,
       verdict: fakes.findings.some(({ severity }) => severity === 'blocker' || severity === 'major') ? 'failed' : 'passed',
       findings: fakes.findings,
     };
     stored.push({ attemptId: request.attemptId, receipt });
+    if (real) {
+      await appendReceipt(receiptRecordOf({
+        id: `rcpt-${request.requestId}`,
+        attemptId: request.attemptId,
+        head: request.candidateHeadSha,
+        kind: request.kind,
+        requestId: request.requestId,
+        reviewerModel,
+        implementerModel: request.implementerModel,
+        policyRevision: request.policyRevision,
+        findings: fakes.findings,
+        failed: receipt.verdict === 'failed',
+      }));
+    }
     return receipt;
   };
   const append = runJournal.append.bind(runJournal);
@@ -240,7 +354,9 @@ async function harnessOf(options: Options = {}) {
     newUlid,
     computeDigest: sha256HexDigest,
     sameModelFamily: (left, right) => left === right,
-    reviewAssessment: { openReviewAssessment: async () => ({ outcome: 'open' }) },
+    reviewAssessment: real
+      ? new ReviewAssessmentAdapter({ openEvidenceAssessment: (request) => open.openEvidenceAssessment(request) })
+      : { openReviewAssessment: async () => ({ outcome: 'open' }) },
     workOrderRepo: {
       findWorkOrderById: async () => ({
         id: 'wo-1',
@@ -261,13 +377,19 @@ async function harnessOf(options: Options = {}) {
     reviewRequest: {
       requestReview: async (request) => {
         requests.push(request);
-        return { outcome: 'receipt', receipt: review(request) };
+        return { outcome: 'receipt', receipt: await review(request) };
       },
       findReviewReceipt: async (request) => {
+        if (real) {
+          return receipts.findReviewReceipt(request);
+        }
         const found = stored.find(({ attemptId: owner, receipt }) => owner === request.attemptId && receipt.requestId === request.requestId);
         return found === undefined ? { outcome: 'not-found' } : { outcome: 'found', receipt: found.receipt };
       },
       findLatestReceiptOfKind: async (request) => {
+        if (real) {
+          return receipts.findLatestReceiptOfKind(request);
+        }
         const found = [...stored].reverse().find(
           ({ attemptId: owner, receipt }) =>
             owner === request.attemptId && receipt.kind === request.kind && receipt.candidateHeadSha === request.candidateHeadSha,
@@ -276,7 +398,8 @@ async function harnessOf(options: Options = {}) {
       },
       recordOutOfScope: async (request) => {
         recorded.push(request);
-        return fakes.record(request);
+        const answered = await fakes.record(request);
+        return real && answered.outcome === 'recorded' ? receipts.recordOutOfScope(request) : answered;
       },
     },
     prepareFixAttempt: {
@@ -304,37 +427,53 @@ async function harnessOf(options: Options = {}) {
   const journal = async (entry: Parameters<typeof append>[0]): Promise<void> => {
     expect((await append(entry)).outcome).toBe('appended');
   };
-  const receiptAt = (at: number, kind: 'brief-check' | 'code-review', requestId: string, over: Partial<ReviewReceiptSummary>) =>
+  const receiptAt = async (at: number, kind: 'brief-check' | 'code-review', requestId: string, over: Partial<ReviewReceiptSummary>): Promise<void> => {
+    const owner = attemptId(at);
+    const head = heads[at]!;
+    const findings = over.findings ?? [];
+    if (real) {
+      await ensureAssessment(owner, head);
+      await appendReceipt(receiptRecordOf({
+        id: `rcpt-${requestId}`,
+        attemptId: owner,
+        head,
+        kind,
+        requestId,
+        reviewerModel: over.reviewerModel ?? MODEL,
+        implementerModel: 'model-1',
+        policyRevision: 'policy-1',
+        findings,
+        failed: (over.verdict ?? 'passed') === 'failed',
+      }));
+      return;
+    }
     stored.push({
-      attemptId: attemptId(at),
+      attemptId: owner,
       receipt: {
         receiptId: `rcpt-${requestId}`,
         requestId,
         kind,
         reviewerModel: MODEL,
-        candidateHeadSha: heads[at]!,
+        candidateHeadSha: head,
         verdict: 'passed',
         findings: [],
         ...over,
       },
     });
+  };
   const reviewed = async (step: 'brief-check' | 'code-review', at: number, findings: readonly ReviewRequestFinding[], reason: 'review-passed' | 'review-failed') => {
     const requestId = `review-${step}-${at}`;
     const key = keyOf(step, at, heads[at]);
     await journal(laneRunIntentEntry(newUlid(), RUN_ID, key, requestId, NOW));
     await journal(laneRunResultEntry(newUlid(), RUN_ID, key, 'completed', reason, NOW));
-    receiptAt(at, step, requestId, { verdict: findings.length > 0 ? 'failed' : 'passed', findings });
+    await receiptAt(at, step, requestId, { verdict: findings.length > 0 ? 'failed' : 'passed', findings });
   };
   if (options.briefCheck !== false) {
     await reviewed('brief-check', 0, [], 'review-passed');
   }
   await reviewed('code-review', 0, [PRIOR], 'review-failed');
   if (options.foreignReviewBy !== undefined) {
-    receiptAt(0, 'code-review', 'review-of-another-run', { reviewerModel: options.foreignReviewBy });
-  }
-  if (round === 2) {
-    // Round 1 kept one finding for later. The store gives receipts back without the state of a finding.
-    await reviewed('code-review', 1, [RESOLVED, TAGGED], 'review-passed');
+    await receiptAt(0, 'code-review', 'review-of-another-run', { reviewerModel: options.foreignReviewBy });
   }
   const state = options.state ?? 'code-review';
   await journal(laneRunConductEntry(newUlid(), RUN_ID, state, NOW));
@@ -342,20 +481,31 @@ async function harnessOf(options: Options = {}) {
     await journal(laneRunIntentEntry(newUlid(), RUN_ID, keyOf('accept', round), null, NOW));
     await journal(laneRunResultEntry(newUlid(), RUN_ID, keyOf('accept', round), 'completed', 'accepted', NOW));
   }
+  /** The outcome, reason and detail of the code review of one round, as journalled. */
+  const verdictAt = async (at: number, retry: number | null = null) => {
+    const results = (await runJournal.listForKey(keyOf('code-review', at, heads[at]!, retry))).filter((entry) => entry.kind === 'result');
+    return results.map(({ reasonCode, detail }) => [reasonCode, detail]);
+  };
   return {
     fakes,
     requests,
     recorded,
     fixes,
+    attempts,
+    runRepo,
+    runJournal,
+    attemptRepo,
+    assessments,
+    receipts,
+    newUlid,
     /** The detached job records its receipt. */
-    finishJob: () => review(requests[0]!),
+    finishJob: async () => review(requests[0]!),
     /** The outcome, reason and detail of the code review of this round, as journalled. */
-    verdict: async () => {
-      const results = (await runJournal.listForKey(keyOf('code-review', round, heads[round]))).filter((entry) => entry.kind === 'result');
-      return results.map(({ reasonCode, detail }) => [reasonCode, detail]);
-    },
-    advance: () =>
-      new AdvanceLaneRunUseCase(deps).advanceLaneRun({ runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, halted: false, nowIso: LATER }),
+    verdict: async (retry: number | null = null) => verdictAt(round, retry),
+    verdictAt,
+    advance: (over?: { readonly on?: boolean }) =>
+      new AdvanceLaneRunUseCase(over === undefined ? deps : { ...deps, convergingReviews: over.on })
+        .advanceLaneRun({ runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, halted: false, nowIso: LATER }),
   };
 }
 
@@ -477,6 +627,39 @@ describe('a converging code review', () => {
     expect([...silent.recorded, ...tagged.recorded]).toEqual([]);
   });
 
+  it('blocks every major on a retry key when more than three follow-ups are tagged', async () => {
+    // Three tagged majors may wait for a later round.
+    const three = await reviewedWith({ on: true }, { findings: [] });
+    expect(await three.verdict()).toEqual([['review-unknown', 'prior-verdict-missing']]);
+    three.fakes.findings = [RESOLVED, TAGGED_ONE, TAGGED_TWO, TAGGED_THREE];
+    expect(await three.advance()).toMatchObject({
+      outcome: 'acted',
+      step: 'code-review',
+      key: keyOf('code-review', 1, HEADS[1], 1),
+      reasonCode: 'review-passed',
+      detail: 'follow-up-findings',
+    });
+    expect(await three.verdict(1)).toEqual(KEPT);
+    expect(three.recorded).toEqual([followUpOf(TAGGED_ONE.findingId, TAGGED_TWO.findingId, TAGGED_THREE.findingId)]);
+
+    // A fourth one blocks them all: nothing is kept for later.
+    const four = await reviewedWith({ on: true }, { findings: [] });
+    expect(await four.verdict()).toEqual([['review-unknown', 'prior-verdict-missing']]);
+    four.fakes.findings = [RESOLVED, TAGGED_ONE, TAGGED_TWO, TAGGED_THREE, TAGGED_FOUR];
+    expect(await four.advance()).toMatchObject({
+      outcome: 'acted',
+      step: 'code-review',
+      key: keyOf('code-review', 1, HEADS[1], 1),
+      reasonCode: 'review-failed',
+    });
+    expect(await four.verdict(1)).toEqual(FAILED);
+    expect(four.recorded).toEqual([]);
+    const handover = (await handoverOf(four)).join('\n');
+    for (const finding of [TAGGED_ONE, TAGGED_TWO, TAGGED_THREE, TAGGED_FOUR]) {
+      expect(handover).toContain(finding.summary);
+    }
+  });
+
   it('judges a run without a complete first round as today', async () => {
     await expectAsToday({ briefCheck: false });
   });
@@ -520,7 +703,7 @@ describe('a converging code review', () => {
     // The same through the reconcile, which reads the asked model from the seat of the key.
     for (const [requestedModel, receiptModel] of [[MODEL, OTHER_MODEL], [OTHER_MODEL, MODEL]]) {
       const detached = await reviewedWith({ on: true, detached: true, requestedModel }, { receiptModel });
-      detached.finishJob();
+      await detached.finishJob();
       await detached.advance();
       expect(await detached.verdict()).toEqual(FAILED);
       expect(detached.recorded).toEqual([]);
@@ -558,14 +741,46 @@ describe('a converging code review', () => {
   });
 
   it('a finding kept for later is asked about again in the next round', async () => {
-    const harness = await reviewedWith({ on: true, round: 2 }, { findings: [] });
-    expect(harness.requests[0]!.reReview).toMatchObject({
+    // The real evidence store: the receipt of round 1 and the follow-up it records are read back from it.
+    const harness = await harnessOf({ on: true, realStore: true });
+    await harness.advance();
+    expect(await harness.verdict()).toEqual(KEPT);
+    expect(harness.recorded).toEqual([followUpOf(TAGGED.findingId)]);
+    const receipt = await harness.receipts.findReviewReceipt({
+      attemptId: attemptId(1), requestId: harness.requests[0]!.requestId, candidateHeadSha: HEADS[1],
+    });
+    expect(receipt).toMatchObject({
+      outcome: 'found',
+      receipt: expect.objectContaining({ clearedByScope: true, followUpFindingIds: [TAGGED.findingId] }),
+    });
+    const assessment = (await harness.assessments.findAssessmentById(assessmentIdForAttempt(attemptId(1))))!;
+    const kept = assessment.reviewReceipts.flatMap((stored) => stored.findings)
+      .find((finding) => finding.findingId === TAGGED.findingId)!;
+    expect(kept).toMatchObject({
+      state: 'out-of-scope',
+      dispositionEvidenceRef: 'followup:' + HEADS[1].slice(0, 12),
+    });
+
+    // The run collects another head and asks again.
+    const third = attemptOf(2, HEADS[2], MODEL);
+    harness.attempts.push(third);
+    await harness.attemptRepo.saveAttempt(third);
+    const record = (await harness.runRepo.get(RUN_ID))!;
+    const saved = await harness.runRepo.save(
+      { ...record, round: 2, attemptIds: [...record.attemptIds, third.id], revision: record.revision + 1 },
+      { holderId: HOLDER, fence: 1, nowIso: LATER },
+    );
+    expect(saved.outcome).toBe('saved');
+    expect((await harness.runJournal.append(laneRunConductEntry(harness.newUlid(), RUN_ID, 'code-review', LATER))).outcome).toBe('appended');
+    harness.fakes.findings = [];
+    await harness.advance();
+    expect(harness.requests[1]!.reReview).toMatchObject({
       fixBaseSha: HEADS[1],
       priorFindings: [{ findingId: TAGGED.findingId, summary: TAGGED.summary }],
       converging: true,
     });
     // It got no answer, so the review is no pass.
-    expect(await harness.verdict()).toEqual([['review-unknown', 'prior-verdict-missing']]);
+    expect(await harness.verdictAt(2)).toEqual([['review-unknown', 'prior-verdict-missing']]);
   });
 
   it('a reconciled review gets the same verdict as a live one', async () => {
@@ -592,7 +807,7 @@ describe('a converging code review', () => {
     const harness = await reviewedWith({ on: true, detached: true });
     expect(harness.requests[0]!.reReview?.converging).toBe(true);
     expect(await harness.verdict()).toEqual([]);
-    harness.finishJob();
+    await harness.finishJob();
     harness.fakes.stopBeforeResult = true;
     await harness.advance().catch(() => undefined);
     expect(harness.recorded).toEqual([followUpOf(TAGGED.findingId)]);
@@ -602,6 +817,32 @@ describe('a converging code review', () => {
     expect(await harness.verdict()).toEqual(KEPT);
     expect(harness.recorded).toEqual([followUpOf(TAGGED.findingId), followUpOf(TAGGED.findingId)]);
     expect(harness.requests).toHaveLength(1);
+  });
+
+  it('reconciles under the ordinary re-review rule when convergingReviews is turned off before reconcile', async () => {
+    const cases: readonly {
+      readonly findings: readonly ReviewRequestFinding[];
+      readonly expected: readonly (readonly (string | null)[])[];
+      readonly recorded: readonly RecordOutOfScopeRequest[];
+    }[] = [
+      { findings: [RESOLVED, TAGGED], expected: FAILED, recorded: [] },
+      {
+        findings: [RESOLVED, UNTAGGED_ELSEWHERE],
+        expected: KEPT,
+        recorded: [followUpOf(UNTAGGED_ELSEWHERE.findingId)],
+      },
+    ];
+    for (const { findings, expected, recorded } of cases) {
+      const harness = await reviewedWith({ on: true, detached: true }, { findings });
+      expect(harness.requests[0]!.reReview?.converging).toBe(true);
+      expect(await harness.verdict()).toEqual([]);
+      await harness.finishJob();
+      // The switch is off when the receipt is reconciled, so the ordinary rule judges it.
+      await harness.advance({ on: false });
+      expect(harness.requests).toHaveLength(1);
+      expect(await harness.verdict()).toEqual(expected);
+      expect(harness.recorded).toEqual(recorded);
+    }
   });
 
   it('a pre-merge request never carries a re-review', async () => {
