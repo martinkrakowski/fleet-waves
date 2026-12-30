@@ -9,6 +9,7 @@
 
 import { resolveLaneRunBaseBranch } from './base-branch.js';
 import type { BaseBranchValue } from './base-branch.js';
+import { isValidHostName } from '@fleet/shared';
 import { laneRunJournalPendingIntent, laneRunJournalState, laneRunJournalStopFacts } from './lane-run-journal.js';
 import type { LaneRunJournalEntryRecord } from './lane-run-journal.js';
 import { laneRunPackageKeys, laneRunOwnedPathsOverlap } from './lane-run-packages.js';
@@ -44,6 +45,10 @@ export interface ConductorScheduleFacts {
   readonly attemptWorkOrderIds: ReadonlyMap<string, string>;
   /** Work orders by id; an absent order is flagged, never guessed. */
   readonly workOrders: ReadonlyMap<string, WorkOrderRecord>;
+  /** run id → its pinned worktree host name; absent: the host wait is never derived. */
+  readonly runHostNames?: ReadonlyMap<string, string>;
+  /** host name → its lane limit; absent entries refuse the host wait. */
+  readonly hostLaneLimits?: ReadonlyMap<string, number>;
   /** The newest pass trace as read; absent or null: none recorded. */
   readonly latestTrace?: ConductorPassTraceRead | null;
 }
@@ -75,6 +80,8 @@ export interface ConductorScheduleRow {
   readonly slot: { readonly hostName: string; readonly slotIndex: number } | null;
   /** For a `waiting` row only: what admission would answer now; never a claim about why the run waits. */
   readonly admissionWait: 'cap' | 'package-overlap' | null;
+  /** The full worktree host whose lane slots are all held while this `fixing` run waits; null when no host wait applies. */
+  readonly waitingHost?: string | null;
 }
 
 export interface ConductorScheduleHostLane {
@@ -133,6 +140,8 @@ interface ScheduleRow {
   overlapsWith: readonly string[];
   slot: ConductorScheduleRow['slot'];
   admissionWait: ConductorScheduleRow['admissionWait'];
+  /** The full worktree host whose lane slots are all held; null when no host wait applies. */
+  waitingHost: string | null;
 }
 
 /** Bytewise string order; deterministic regardless of locale. */
@@ -268,6 +277,7 @@ function buildRowEntry(run: LaneRunRecord, context: BuildRowContext): RowWithOrd
     overlapsWith: [],
     slot,
     admissionWait: null,
+    waitingHost: null,
   };
   return { row, workOrder };
 }
@@ -425,6 +435,42 @@ function computeAdmissionWait(
   return null;
 }
 
+/** Held reservations per host key (host name, else host id), matching `groupHostLanes`. */
+function heldCountByHost(heldByAttempt: ReadonlyMap<string, CapacityReservationRecord>): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const reservation of heldByAttempt.values()) {
+    const hostKey = reservation.hostName ?? reservation.hostId;
+    counts.set(hostKey, (counts.get(hostKey) ?? 0) + 1);
+  }
+  return counts;
+}
+
+/**
+ * The full worktree host a waiting `fixing` run is pinned to, or null. Only a
+ * valid host name with a known, non-negative integer lane limit whose held
+ * reservations already fill that limit is reported; everything else waits for
+ * a different reason (or none derived here) and stays null.
+ */
+function resolveWaitingHost(
+  row: ScheduleRow,
+  heldCounts: ReadonlyMap<string, number>,
+  runHostNames: ReadonlyMap<string, string> | undefined,
+  hostLaneLimits: ReadonlyMap<string, number> | undefined,
+): string | null {
+  if (row.placement !== 'waiting' || row.state !== 'fixing' || row.admissionWait !== null) {
+    return null;
+  }
+  const hostName = runHostNames?.get(row.runId);
+  if (typeof hostName !== 'string' || !isValidHostName(hostName)) {
+    return null;
+  }
+  const limit = hostLaneLimits?.get(hostName);
+  if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 0) {
+    return null;
+  }
+  return (heldCounts.get(hostName) ?? 0) >= limit ? hostName : null;
+}
+
 function byHostName(
   left: { hostName: string },
   right: { hostName: string },
@@ -504,6 +550,10 @@ export function deriveConductorSchedule(facts: ConductorScheduleFacts, nowIso: s
   for (const entry of entries) {
     const { row, workOrder } = entry;
     row.admissionWait = computeAdmissionWait(row, workOrder, activeEntries, inFlightOrders, capReached);
+  }
+  const heldCounts = heldCountByHost(heldByAttempt);
+  for (const row of rows) {
+    row.waitingHost = resolveWaitingHost(row, heldCounts, facts.runHostNames, facts.hostLaneLimits);
   }
   const queues = groupQueues(rows);
   const hosts = groupHostLanes(heldByAttempt, attemptRunIds);
