@@ -1,6 +1,10 @@
 # @fleet-waves/contracts
 
-What a client of the Fleet Waves `/v1` API may rely on. No dependencies.
+What a client of the Fleet Waves `/v1` API may rely on. No dependencies. ES modules only.
+
+```sh
+npm install @fleet-waves/contracts
+```
 
 - `@fleet-waves/contracts/api`: the scopes, the promised routes with their scope, and parsers for the response envelope
   and for the `result` of each promised route. A parser returns a new object with only the promised fields, or `null`
@@ -12,3 +16,12 @@ What a client of the Fleet Waves `/v1` API may rely on. No dependencies.
 
 A field that the package does not know is ignored, so a newer server does not break an older client. Removing or
 narrowing anything is a new major version; a new route or optional field is a minor one.
+
+```ts
+import { parseEnvelope, parseRunsResult } from '@fleet-waves/contracts/api';
+
+const envelope = parseEnvelope(JSON.parse(text));
+const runs = envelope === null ? null : parseRunsResult(envelope.result);
+```
+
+Licensed under Apache-2.0, see `LICENSE`. The rest of the repository has another licence.

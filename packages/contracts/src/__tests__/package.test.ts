@@ -13,6 +13,13 @@ const packed = execFileSync('yarn', ['pack', '--dry-run', '--json'], { cwd: ROOT
   .flatMap((line) => (JSON.parse(line) as { location?: string }).location ?? []);
 
 describe('the packed package', () => {
+  it('can be published for everyone, on the public registry and with its own licence', () => {
+    expect(manifest).not.toHaveProperty('private');
+    expect(manifest['publishConfig']).toEqual({ access: 'public', registry: 'https://registry.npmjs.org/' });
+    expect(manifest['license']).toBe('Apache-2.0');
+    expect(readFileSync(`${ROOT}LICENSE`, 'utf8')).toContain('Apache License');
+  });
+
   it('has no dependency', () => {
     for (const field of ['dependencies', 'peerDependencies', 'optionalDependencies', 'bundleDependencies']) {
       expect(manifest[field], field).toBeUndefined();
