@@ -1983,9 +1983,6 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
 
   it('does not re-gate an unchanged fix round for an unowned slow-gate failure when the lane diff is unreadable or includes a reported file', async () => {
     const unreadable: readonly [string, (harness: Harness) => Promise<void>][] = [
-      ['not wired', async (harness) => {
-        delete (harness.deps.artifactPort as { readChangedPaths?: unknown }).readChangedPaths;
-      }],
       ['null', async (harness) => { wireChangedPaths(harness, null); }],
       ['empty', async (harness) => { wireChangedPaths(harness, []); }],
       ['throwing', async (harness) => { wireChangedPaths(harness, 'throw'); }],
@@ -2039,6 +2036,14 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
       expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'gating' });
       expect(calls).toHaveLength(1);
     }
+  });
+
+  it('re-gates an unchanged fix round for an unowned slow-gate failure when the artifact port has no lane-diff reader', async () => {
+    // A port that cannot read the lane diff says nothing about it, so no reported file can be shown to be the lane's
+    // own change: the re-gate stands, as the slow-gate retry does when the diff is not wired either.
+    const harness = await collectingUnchangedHarness();
+    expect((harness.deps.artifactPort as { readChangedPaths?: unknown }).readChangedPaths).toBeUndefined();
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'gating' });
   });
 
   it('gives no second run when the latest attempt records no head', async () => {

@@ -355,18 +355,18 @@ function wholePathListOf(answer: unknown): readonly string[] | null {
 
 /**
  * The lane's whole diff between the run's first attempt's base and the latest attempt's head, read through the
- * latest attempt's recorded host. Null when `readChangedPaths` is not wired, or anything of it is missing,
- * malformed or cannot be read.
+ * latest attempt's recorded host. Undefined when `readChangedPaths` is not wired; null when anything of it is
+ * missing, malformed or cannot be read.
  */
 async function laneDiffForReGate(
   ctx: AdvanceStepContext,
   record: LaneRunRecord,
   latest: AttemptRecord,
   attemptRecords: readonly (AttemptRecord | null)[],
-): Promise<readonly string[] | null> {
+): Promise<readonly string[] | null | undefined> {
   const port = ctx.deps.artifactPort;
   if (port.readChangedPaths === undefined) {
-    return null;
+    return undefined;
   }
   const read = port.readChangedPaths.bind(port);
   const firstId = record.attemptIds[0];
@@ -401,6 +401,9 @@ async function unownedSlowRerunAllowed(
   const diff = await laneDiffForReGate(ctx, record, latest, attemptRecords);
   if (diff === null) {
     return false;
+  }
+  if (diff === undefined) {
+    return true;
   }
   return !rerun.some((report) => isOwnedPath(report.file, diff));
 }
