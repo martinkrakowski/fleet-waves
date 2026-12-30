@@ -66,10 +66,11 @@ describe('resolveTestTimeoutMs', () => {
 });
 
 describe('shared timeout wiring', () => {
-  it('has the root vitest config apply the setting in both branches', () => {
+  it('has the root vitest config apply the setting in every branch: the root run, the command-line app, any other workspace', () => {
     const config = readFileSync(rootPath('vitest.config.ts'), 'utf8');
     expect(config).toContain('resolveTestTimeoutMs(process.env)');
-    expect(config.match(/\.\.\.timeoutConfig/g)).toHaveLength(2);
+    expect(config.match(/\.\.\.timeoutConfig/g)).toHaveLength(3);
+    expect(config).toContain('nativePackageProjects(process.cwd(), workspaceExclude, { ...timeoutConfig, ...e2eProjectConfig })');
   });
 
   it('declares the variable to turbo test tasks', () => {

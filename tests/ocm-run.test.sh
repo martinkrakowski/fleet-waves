@@ -6,8 +6,16 @@
 # The FIRST checks prove those three guards and stop the file if one is missing.
 # Run it as `sh`, `dash` or `zsh tests/ocm-run.test.sh`. The script under test runs under OCM_TEST_SH
 # (default sh; dash passes too; the script is not meant to be run with zsh).
+#
+# The slowest checks run as files of their own, so that they can run beside the others: OCM_TEST_PART
+# names the part this run covers. Without it this file covers `main`; tests/ocm-run-refusals.test.sh and
+# tests/ocm-run-no-route.test.sh run the other two, and `OCM_TEST_PART=all sh tests/ocm-run.test.sh` runs
+# everything. A check outside `if in_part ...` runs in every part.
 set -u
 [ -n "${ZSH_VERSION:-}" ] && emulate sh # an unmatched glob must stay a word, as in sh
+PART=${OCM_TEST_PART:-main}
+case $PART in main | refusals | no-route | all) ;; *) echo "OCM_TEST_PART: no such part"; exit 1 ;; esac
+in_part() { [ "$PART" = "$1" ] || [ "$PART" = all ]; }
 here=$(cd "$(dirname "$0")/.." && pwd)
 SCRIPT=${OCM_TEST_SCRIPT:-$here/bin/ocm-run}
 RUNSH=${OCM_TEST_SH:-sh}
@@ -589,6 +597,12 @@ kill_fake_clients() {
   done
 }
 clear_all() { kill_fake_clients; rm -rf "$T/proc"; rm -f "$T/sessions"/* "$T/usage"/* "$T/usage-broken" "$T/broken" "$T/broken-once" "$T/active-seq" "$T/broken-json" "$T/locked-once" "$T/seq" "$T/html-shell" "$T/v2-bad-info" "$T/v2-unknown-shape" "$T/v2-session-fail" "$T/auth-required" "$T/lsof-pid" "$T/ps-cmd" "$T/ps-cmd"-* "$T/client-dir" "$T/racepid" "$T/slow-create" "$T/create-go" "$T/start-gate" "$T/end-gate" "$T/clock" "$T/on-sleep"-* "$T/swapped" "$T/locked-hang" "$T/wait-event" "$T/event-written" "$T/hide-n" "$T/interrupt-mode" "$T/broken-after-interrupt" "$T/second-read-busy" "$T/second-read-broken" "$T/post-reads" "$T/forged.log" "$T/tmp"/*; : > "$T/aborts"; : > "$T/interrupts"; : > "$T/args.log"; : > "$T/http.log"; : > "$T/ssh.log"; : > "$T/curl.args.log"; : > "$T/curl.stdin"; }
+# For the two parts about a refused start, 8b and 8c.
+refuse_setup() { clear_all; mkdir -p "$T/tmp"; : > "$T/wait-event"; }
+refuse_run() { # env... -- args : runs --detach, output in $T/out and $T/err
+  run "$@" > "$T/out" 2> "$T/err"; rc=$?
+}
+only_line() { [ "$(wc -l < "$T/out" | tr -d ' ')" = 1 ] && [ "$(cat "$T/out")" = "$1" ]; }
 
 # --- 0. the guards
 check "guard: the server on the test port is the fake" '[ "$(curl -s -m 3 http://127.0.0.1:$P/__who)" = fake-opencode-server ]'
@@ -596,6 +610,7 @@ check "guard: opencode on the test PATH is the fake" '[ "$(PATH="$T/bin:$PATH" c
 check "guard: nothing listens on the remote port, and the ssh alias does not resolve" '! nc -z 127.0.0.1 $R 2>/dev/null && ! ssh -G ocm-test-host-that-does-not-exist 2>/dev/null | grep -q "^hostname m$"'
 [ "$fails" = 0 ] || { echo "a guard is missing: stopping before any other check"; exit 1; }
 
+if in_part main; then
 # --- 1. unchanged behaviour
 out=$(run -- --check 2>&1); rc=$?
 check "--check: ok and exit 0" '[ "$rc" = 0 ] && echo "$out" | grep -q "ocm-run: ok"'
@@ -1330,18 +1345,15 @@ check "a log given a second name before the retry is refused and keeps its conte
 clear_all
 run OCM_RETRY_SLEEP=x -- --dir "$D" "p" > "$T/out" 2>&1; rc=$?
 check "OCM_RETRY_SLEEP is checked without --detach too" '[ "$rc" = 2 ] && grep -q "OCM_RETRY_SLEEP must be a whole number" "$T/out" && ! grep -q "^POST /api/session$" "$T/http.log" && [ ! -s "$T/args.log" ]'
+fi
 
+if in_part refusals; then
+touch "$T/v2"
 # --- 8b. SEATHLTH-1: a structured provider error of THIS session, before it lists, ends --detach at once.
 # The fake client writes the error line to the detached log (its stdout) and waits; "wait-event" makes the
 # poll's first read come after that line. Rules: exit 76 and the single line "start-refused: <code>" only
 # when the last status read succeeds and does not list the session; a listed session is "started" (exit 0);
 # an unreadable status is exit 1 with no such line; the caller's own -s id is never aborted.
-mkdir -p "$T/tmp"
-refuse_setup() { clear_all; mkdir -p "$T/tmp"; : > "$T/wait-event"; }
-refuse_run() { # env... -- args : runs --detach, output in $T/out and $T/err
-  run "$@" > "$T/out" 2> "$T/err"; rc=$?
-}
-only_line() { [ "$(wc -l < "$T/out" | tr -d ' ')" = 1 ] && [ "$(cat "$T/out")" = "$1" ]; }
 
 refuse_setup
 refuse_run FAKE_ERROR=billing402 -- --detach --dir "$D" "p"
@@ -1410,7 +1422,10 @@ check "an own -s id with a billing error never gives 76 or start-refused: exit 1
 refuse_setup; printf 'idle\n%s\n' "$D" > "$T/sessions/ses_http9"; printf '1' > "$T/hide-n"
 refuse_run FAKE_ERROR=billing402 FAKE_ERROR_BUSY=1 -- --detach --dir "$D" -s ses_http9 "p"
 check "an own -s id that lists after the error is reported started, never refused, and is never aborted" '[ "$rc" = 0 ] && only_line "session started: ses_http9 (detached)" && [ ! -s "$T/interrupts" ]'
+fi
 
+if in_part no-route; then
+touch "$T/v2"
 # --- 8c. A client that has ENDED, whose whole log is one complete "no route" error line of this session, with
 # at most the client's own version warning before it, did no work: exit 76 with "start-refused: model-missing". Everything else keeps the budget's answer (exit 1).
 no_refusal() { [ "$rc" = 1 ] && [ ! -s "$T/out" ] && ! grep -q "start-refused" "$T/err"; }
@@ -1452,7 +1467,9 @@ sum=$( (command -v sha256sum >/dev/null 2>&1 && sha256sum "$here/bin/ocm-run" ||
 read -r want pinjunk < "$here/scripts/ocm-run-hash.txt"
 check "the pin file matches the changed launcher" '[ -n "$want" ] && [ "$sum" = "$want" ]'
 clear_all
+fi
 
+if in_part main; then
 # --- 9. KF-15: --usage <id> prints the session body and its message list, one JSON line each
 clear_all; touch "$T/v2"; : > "$T/http.log"
 printf '{"data":{"id":"ses_U1","cost":0.0079,\n  "tokens":{"input":25563,"output":3775,"reasoning":4494,"cache":{"read":246651,"write":0}},\n  "time":{"created":1793313007225,"updated":1793313077884},"agent":"lane","model":{"id":"minimax/minimax-m3.1-flash","providerID":"openrouter"}}}\n' > "$T/usage/ses_U1"
@@ -1574,6 +1591,7 @@ check "--help after a complete option is still help" '[ "$rc" = 0 ] && echo "$ou
 live
 out=$(run -- --abort --dir "$D" 2>&1); rc=$?
 check "--abort on its own still stops the running session" '[ "$rc" = 0 ] && [ ! -f "$T/sessions/ses_live" ]'
+fi
 
 check "no fake server, client or pause waited in vain" '[ ! -s "$T/late" ] || { cat "$T/late"; false; }'
 
