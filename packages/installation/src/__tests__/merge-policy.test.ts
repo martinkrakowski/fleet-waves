@@ -840,10 +840,55 @@ describe('findMergeRepository', () => {
     ]);
   });
 
+  it('mixed case and a .git suffix match via repository normalization', () => {
+    const repositories = resolvedRepos({ repos: { 'example-owner/example-repo': earlierEntry } });
+    for (const target of [
+      'Example-Owner/Example-Repo',
+      'example-owner/example-repo.git',
+      'Example-Owner/Example-Repo.GIT',
+    ]) {
+      expect(findMergeRepository(repositories, target)).toMatchObject({
+        repositoryKey: 'example-owner/example-repo',
+        projectId: 'project-a',
+      });
+    }
+    const reversed = resolvedRepos({ repos: { 'Example-Owner/Example-Repo.git': earlierEntry } });
+    expect(findMergeRepository(reversed, 'example-owner/example-repo')).toMatchObject({
+      repositoryKey: 'Example-Owner/Example-Repo.git',
+      projectId: 'project-a',
+    });
+    const both = resolvedRepos({
+      repos: {
+        'example-owner/example-repo': earlierEntry,
+        'Example-Owner/Example-Repo': currentEntry,
+      },
+    });
+    expect(findMergeRepository(both, 'example-owner/example-repo')).toMatchObject({
+      repositoryKey: 'example-owner/example-repo',
+      projectId: 'project-a',
+    });
+    expect(findMergeRepository(both, 'Example-Owner/Example-Repo')).toMatchObject({
+      repositoryKey: 'Example-Owner/Example-Repo',
+      projectId: 'project-b',
+    });
+  });
+
   it('a look-alike name finds nothing', () => {
     const repositories = resolvedRepos({ repos: { 'martinkrakowski/fleet-waves': earlierEntry } });
     expect(findMergeRepository(repositories, 'martinkrakowskii/fleet-waves')).toBeUndefined();
     expect(findMergeRepository(repositories, 'martinkrakowski/fleet-wavess')).toBeUndefined();
+  });
+
+  it('a foreign owner of the same repository name finds nothing', () => {
+    const repositories = resolvedRepos({ repos: { 'example-owner/example-repo': earlierEntry } });
+    expect(findMergeRepository(repositories, 'other-owner/example-repo')).toBeUndefined();
+    expect(findMergeRepository(repositories, 'Other-Owner/Example-Repo.git')).toBeUndefined();
+    const aliased = resolvedRepos({ repos: { 'other-owner/fleet-v2': earlierEntry } });
+    expect(findMergeRepository(aliased, 'other-owner/fleet-waves')).toBeUndefined();
+    expect(findMergeRepository(aliased, 'other-owner/fleet-v2.git')).toMatchObject({
+      repositoryKey: 'other-owner/fleet-v2',
+      projectId: 'project-a',
+    });
   });
 
   it('a malformed target finds nothing', () => {

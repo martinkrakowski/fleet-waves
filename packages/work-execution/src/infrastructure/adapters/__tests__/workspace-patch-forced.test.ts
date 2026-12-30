@@ -506,16 +506,41 @@ describe('the scratch object directory of a saved patch', () => {
     expect(await fs.readdir(l.patches)).toEqual([]);
   });
 
-  it('refuses when removing the scratch folder fails', async () => {
+  it('keeps a finished diff when scratch removal fails and drops the temp file when the diff failed', async () => {
     const l = await lane();
     await write(l.repo, 'a.txt', 'two\n');
     l.rec.override = (argv) =>
       argv[0] === 'rm' && argv[1] === '-rf' && argv[2] === '--'
         ? { exitCode: 1, signal: null, stdout: '', stderr: 'rm failed' }
         : null;
-    expect(await save(l)).toMatchObject({ outcome: 'refused', reason: 'git-refused' });
+    const preserved = await save(l);
+    expect(preserved).toMatchObject({ outcome: 'preserved', patchPath: l.patch });
+    if (preserved.outcome !== 'preserved') return;
+    expect(preserved.patchBytes).toBeGreaterThan(0);
+    expect(await read(await restored(l), 'a.txt')).toBe('two\n');
     expect(await scratchFolders(l.patches)).toHaveLength(1);
-    expect(await tempFiles(l.patches)).toEqual([]);
+    expect(l.rec.commands.some((argv) => argv[0] === 'mv' && argv.includes('-n') && argv.includes(l.patch))).toBe(true);
+    expect(l.rec.commands.some((argv) => argv[0] === 'rm' && argv.some((word) => word.includes('.fleet-patch.')))).toBe(false);
+
+    const failed = await lane();
+    await write(failed.repo, 'a.txt', 'two\n');
+    failed.rec.override = (argv) => {
+      if (argv[0] === 'rm' && argv[1] === '-rf' && argv[2] === '--') {
+        return { exitCode: 1, signal: null, stdout: '', stderr: 'rm failed' };
+      }
+      if (argv.includes('diff') && argv.includes('--cached')) {
+        return { exitCode: 1, signal: null, stdout: '', stderr: 'diff failed' };
+      }
+      return null;
+    };
+    expect(await save(failed)).toMatchObject({ outcome: 'refused', reason: 'git-refused' });
+    expect(await scratchFolders(failed.patches)).toHaveLength(1);
+    expect(await tempFiles(failed.patches)).toEqual([]);
+    expect(
+      failed.rec.commands.some(
+        (argv) => argv[0] === 'rm' && argv.includes('-f') && argv.some((word) => word.includes('.fleet-patch.')),
+      ),
+    ).toBe(true);
   });
 
   it('removes nothing when the scratch folder name is not one it asked for', async () => {

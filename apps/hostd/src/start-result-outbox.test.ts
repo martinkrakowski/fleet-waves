@@ -1,5 +1,20 @@
 import { createHash } from 'node:crypto';
-import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  link,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  stat,
+  symlink,
+  unlink,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -12,6 +27,50 @@ import {
   type StartResultInput,
 } from './start-result-outbox.js';
 
+/**
+ * Two doubles on `node:fs/promises`, both off until a test turns them on, so every other test in this file uses the
+ * real module. The first one fails the flush of a directory that is opened for reading; the second one swaps a file
+ * for another one when the file is closed for the first time, which is the moment between the reading of an entry
+ * and the removal of an expired one.
+ */
+const doubles = vi.hoisted(() => ({
+  /** The directory whose flush fails, or nothing when no flush fails. */
+  failFlushPath: undefined as string | undefined,
+  /** How many flushes failed. */
+  failedFlushes: 0,
+  /** The swaps to run on the first close of their file. */
+  swaps: [] as Array<{ path: string; done: boolean; run: () => Promise<void> }>,
+}));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    open: async (...args: Parameters<typeof actual.open>) => {
+      const handle = await actual.open(...args);
+      const target = String(args[0]);
+      if (args[1] === 'r' && target === doubles.failFlushPath) {
+        handle.sync = async () => {
+          doubles.failedFlushes += 1;
+          throw Object.assign(new Error('directory flush blocked by the test double'), { code: 'EIO' });
+        };
+      }
+      const close = handle.close.bind(handle);
+      handle.close = async () => {
+        for (const swap of doubles.swaps) {
+          if (!swap.done && swap.path === target) {
+            swap.done = true;
+            await swap.run();
+            break;
+          }
+        }
+        await close();
+      };
+      return handle;
+    },
+  };
+});
+
 const DAY = 24 * 60 * 60 * 1000;
 const STARTED = { outcome: 'started', sessionId: 'ses_abc123', reason: null } as const;
 const REFUSED = { outcome: 'refused', sessionId: null, reason: 'lane-start-refused' } as const;
@@ -20,6 +79,9 @@ let dir = '';
 
 beforeEach(async () => {
   dir = await mkdtemp(path.join(tmpdir(), 'start-result-outbox-'));
+  doubles.failFlushPath = undefined;
+  doubles.failedFlushes = 0;
+  doubles.swaps = [];
 });
 
 afterEach(async () => {
@@ -48,6 +110,17 @@ const entryOf = (jobId: string, at: number, over: Partial<StartResultEntry> = {}
   result: STARTED,
   ...over,
 });
+
+/** The bytes of a stored answer, as the outbox writes them. */
+const textOf = (jobId: string, at: number): string => JSON.stringify(entryOf(jobId, at));
+
+/** Puts the same bytes under the name again, but with another inode, so it is not the file that was read. */
+const replaceInode = async (filePath: string, bytes: string): Promise<void> => {
+  const staged = path.join(dir, `staged-${path.basename(filePath)}`);
+  await writeFile(staged, bytes, { mode: 0o600 });
+  await chmod(staged, 0o600);
+  await rename(staged, filePath);
+};
 
 const request = (over: Partial<LaneDispatchLaunchRequest> = {}): LaneDispatchLaunchRequest => ({
   repository: 'org/repo',
@@ -118,6 +191,41 @@ describe('start result outbox', () => {
     await expect(outbox.put(input('job-1', { result: STARTED }))).resolves.toEqual({ state: 'stored', dropped: 0 });
     await expect(outbox.put(input('job-1', { result: REFUSED }))).resolves.toEqual({ state: 'exists', dropped: 0 });
     await expect(outbox.list()).resolves.toEqual([entryOf('job-1', 5000)]);
+  });
+
+  it('returns stored when the entry is linked and only the directory flush fails', async () => {
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 5000, maxEntries: 1 });
+    await expect(outbox.put(input('job-keep'))).resolves.toEqual({ state: 'stored', dropped: 0 });
+    doubles.failFlushPath = outboxDir();
+    try {
+      await expect(outbox.put(input('job-new'))).resolves.toEqual({ state: 'stored', dropped: 1 });
+    } finally {
+      doubles.failFlushPath = undefined;
+    }
+    expect(doubles.failedFlushes).toBeGreaterThan(0);
+    await expect(lstat(entryPath('job-keep'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(JSON.parse(await readFile(entryPath('job-new'), 'utf8'))).toEqual({
+      v: 1,
+      jobId: 'job-new',
+      leaseId: 'job-new.l1',
+      epoch: 1,
+      at: 5000,
+      result: { outcome: 'started', sessionId: 'ses_abc123', reason: null },
+    });
+    await expect(outbox.put(input('job-new', { result: REFUSED }))).resolves.toEqual({ state: 'exists', dropped: 0 });
+    await expect(outbox.list()).resolves.toEqual([entryOf('job-new', 5000)]);
+  });
+
+  it('returns failed when the parent directory flush fails before the entry is linked', async () => {
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 5000 });
+    doubles.failFlushPath = path.dirname(outboxDir());
+    try {
+      await expect(outbox.put(input('job-1'))).resolves.toEqual({ state: 'failed', dropped: 0 });
+    } finally {
+      doubles.failFlushPath = undefined;
+    }
+    expect(doubles.failedFlushes).toBeGreaterThan(0);
+    expect(await filesIn()).toEqual([]);
   });
 
   it('stores the result of a job whose name is taken by a file that is no answer of it', async () => {
@@ -261,6 +369,57 @@ describe('start result outbox', () => {
     expect(listed.map((entry) => entry.jobId)).toEqual(['job-boundary', 'job-a', 'job-c', 'job-b']);
     await expect(lstat(entryPath('job-old'))).rejects.toMatchObject({ code: 'ENOENT' });
     await expect(lstat(entryPath('job-boundary'))).resolves.toBeDefined();
+  });
+
+  it('removes an expired file that is still the one read, and keeps one that was replaced or rewritten', async () => {
+    const expiredAt = 10 * DAY - DAY - 1;
+    const youngAt = 10 * DAY - 1000;
+    await writeRaw(entryName('job-untouched'), textOf('job-untouched', expiredAt));
+    await writeRaw(entryName('job-rewritten'), textOf('job-rewritten', expiredAt));
+    await writeRaw(entryName('job-replaced'), textOf('job-replaced', expiredAt));
+    await writeRaw(entryName('job-young'), textOf('job-young', youngAt));
+    doubles.swaps.push({
+      path: entryPath('job-rewritten'),
+      done: false,
+      run: async () => {
+        await writeFile(entryPath('job-rewritten'), textOf('job-rewritten', 10 * DAY));
+      },
+    });
+    doubles.swaps.push({
+      path: entryPath('job-replaced'),
+      done: false,
+      run: async () => {
+        await replaceInode(entryPath('job-replaced'), textOf('job-replaced', expiredAt));
+      },
+    });
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 10 * DAY });
+    await expect(outbox.list()).resolves.toEqual([entryOf('job-young', youngAt)]);
+    await expect(lstat(entryPath('job-untouched'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(JSON.parse(await readFile(entryPath('job-rewritten'), 'utf8'))).toEqual(entryOf('job-rewritten', 10 * DAY));
+    await expect(lstat(entryPath('job-replaced'))).resolves.toBeDefined();
+    const listed = await outbox.list();
+    expect(listed.map((entry) => entry.jobId).sort()).toEqual(['job-rewritten', 'job-young']);
+    await expect(lstat(entryPath('job-replaced'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('does not unlink an expired entry when the confirming read fails', async () => {
+    const expiredAt = 10 * DAY - DAY - 1;
+    await writeRaw(entryName('job-linked'), textOf('job-linked', expiredAt));
+    const target = path.join(dir, 'target.json');
+    await writeFile(target, 'untouched');
+    doubles.swaps.push({
+      path: entryPath('job-linked'),
+      done: false,
+      run: async () => {
+        await unlink(entryPath('job-linked'));
+        await symlink(target, entryPath('job-linked'));
+      },
+    });
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 10 * DAY });
+    await expect(outbox.list()).resolves.toEqual([]);
+    await expect(lstat(entryPath('job-linked'))).resolves.toBeDefined();
+    expect((await lstat(entryPath('job-linked'))).isSymbolicLink()).toBe(true);
+    expect(await readFile(target, 'utf8')).toBe('untouched');
   });
 
   it('waits for a start in progress and for nothing else', async () => {

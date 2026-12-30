@@ -512,6 +512,17 @@ const SIGNATURE_PROJECTIONS: Readonly<Record<InvariantId, (evidence: readonly st
     const codes = evidence.flatMap((line) => line.match(/(?<==)(?:dead-prerequisite|never-started)$/) ?? []);
     return [...counts, ...[...new Set(codes)].sort((a, b) => Number(a > b) - Number(a < b))];
   },
+  // `check=reviewer-silence` and `silentSeats=<n>`: the marker and the count bucket; the seat
+  // total and the thresholds are jitter, and no seat id is ever echoed.
+  INV25: (evidence) => {
+    const tokens: string[] = [];
+    for (const line of evidence) {
+      if (line === 'check=reviewer-silence') tokens.push(line);
+      const match = line.match(/^silentSeats=(\d+)$/);
+      if (match) tokens.push(`silentSeats${bucketDigitRun(match[1] ?? '0')}`);
+    }
+    return tokens;
+  },
 });
 
 /**
