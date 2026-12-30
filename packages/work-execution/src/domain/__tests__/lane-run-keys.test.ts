@@ -119,14 +119,17 @@ describe('key builders', () => {
 
   it('reads a receive key with its attempt, head and retry back, and a retry on no one-way attempt step', () => {
     const parts: LaneRunStepKeyParts = {
-      runId: RUN_ID, round: 1, step: 'receive', seatIndex: 0, attemptOrdinal: 2, head12: HEAD12, retry: 9,
+      runId: RUN_ID, round: 1, step: 'receive', seatIndex: 0, attemptOrdinal: 2, head12: HEAD12, retry: 99,
     };
-    const key = `${RUN_ID}/r1/receive/0/a2@${HEAD12}/retry9`;
+    const key = `${RUN_ID}/r1/receive/0/a2@${HEAD12}/retry99`;
     expect(buildLaneRunStepKey(parts)).toEqual({ ok: true, key });
     expect(parseLaneRunKey(key)).toEqual({ kind: 'step', ...parts });
     expect(buildLaneRunStepKey({ ...parts, head12: null }).ok).toBe(false);
+    expect(buildLaneRunStepKey({ ...parts, retry: 100 })).toEqual({ ok: false, error: 'LaneRun key retry must be an integer from 1 to 99' });
+    expect(buildLaneRunStepKey({ ...parts, step: 'collect', head12: null, retry: 10 })).toEqual({ ok: false, error: 'LaneRun key retry must be an integer from 1 to 9' });
     for (const bad of [
-      `${RUN_ID}/r1/receive/0/a2/retry9`, `${key}/retry9`, `${RUN_ID}/r1/receive/0/a2@${HEAD12}/retry10`,
+      `${RUN_ID}/r1/receive/0/a2/retry9`, `${key}/retry9`, `${RUN_ID}/r1/receive/0/a2@${HEAD12}/retry100`,
+      `${RUN_ID}/r1/collect/0/a2/retry10`,
       `${RUN_ID}/r1/receive/0/a2@${HEAD12}/x`, `${RUN_ID}/r1/dispatch/0/a2/retry1`,
     ]) {
       expect(parseLaneRunKey(bad), bad).toBeNull();

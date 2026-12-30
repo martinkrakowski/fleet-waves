@@ -64,24 +64,28 @@ export async function cloneWithReceivedCommit(
 }
 
 /**
- * The same for a caller that names a folder and no attempt; null when no record says that the folder is a repository of
- * its own. The rounds of one lane share the folder and each keeps the head received from it, so any of them can match.
+ * The same for a caller that names a folder and no attempt; null when the folder is not a repository of its own. A path
+ * can be used again, so the newest attempt made for it on this host says what it is. The rounds of one lane share the
+ * folder and each keeps the head received from it, so any round of that attempt's work order can match. A caller
+ * without a host name is answered from records without one.
  */
 export async function cloneForLaneFolder(
   source: ReceivedCommitSource, worktreePath: string, recordedHost: AttemptRunnerRecord | null | undefined, commit: string,
 ): Promise<string | null> {
   const hostName = recordedHost?.hostName ?? null;
-  const own = (await source.listAttemptsByWorktreePath(worktreePath)).filter((attempt) => {
-    const attemptHost = attempt.runner?.hostName ?? null;
-    return (
-      laneFolderFormOf(attempt) === 'own' &&
-      (hostName === null || attemptHost === null || hostName === attemptHost)
-    );
-  });
-  const [first] = own;
-  return first === undefined
-    ? null
-    : cloneWithReceivedCommit(own.find((attempt) => hasReceived(attempt, commit)) ?? first, commit, source.clonePathOf);
+  const here = (await source.listAttemptsByWorktreePath(worktreePath)).filter(
+    (attempt) => (attempt.runner?.hostName ?? null) === hostName,
+  );
+  const [first, ...others] = here;
+  if (first === undefined) {
+    return null;
+  }
+  const newest = others.reduce((latest, attempt) => (attempt.createdAtIso > latest.createdAtIso ? attempt : latest), first);
+  if (laneFolderFormOf(newest) !== 'own') {
+    return null;
+  }
+  const round = here.find((attempt) => attempt.workOrderId === newest.workOrderId && hasReceived(attempt, commit));
+  return cloneWithReceivedCommit(round ?? newest, commit, source.clonePathOf);
 }
 
 /** Throws unless the clone's own configuration can be read and holds nothing that could make git run or reach something. */
