@@ -14,8 +14,8 @@ import { join } from 'node:path';
 const NATIVE_PACKAGES = /\/(?:packages|apps)\/[^/]+\/dist\//;
 const TEST_FILES = '**/*.{test,spec}.?(c|m)[jt]s?(x)';
 const MOCK_WORD = /\b(?:mock|doMock)\b/g;
-/** What may follow the word: the record of a mock function, or a mock of an own module, which applies as before. */
-const HARMLESS_USE = /^(?:\.(?:calls|results|lastCall|instances|contexts|invocationCallOrder|settledResults)\b|\(\s*['"`](?:\.{1,2}\/|@fleet(?:-waves)?\/))/;
+/** What may follow the word: the record of a mock function, or a mock of an own module, which applies as before (no path into another package). */
+const HARMLESS_USE = /^(?:\.(?:calls|results|lastCall|instances|contexts|invocationCallOrder|settledResults)\b|\(\s*['"`](?![^'"`]*(?:node_modules|dist|packages)\/)(?:\.{1,2}\/|@fleet(?:-waves)?\/))/;
 
 /** Whether a test file may replace a module that a workspace package imports too: any other use of the word counts. */
 export function mocksBeyondOwnModules(source: string): boolean {
