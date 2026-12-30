@@ -20,8 +20,8 @@ import { promises as fs, lstatSync, statSync } from 'node:fs';
 import * as path from 'node:path';
 
 import type { AttemptKind, AttemptRecord, AttemptRunnerRecord, RunnerKind } from '../../domain/execution-records.js';
-import { ATTEMPT_RECORD_SCHEMA_VERSION, readAttemptHandoff, resumedHeadOf } from '../../domain/execution-records.js';
-import { readStoredAgyRunFields, readStoredSeatSelection } from '../../domain/execution-record-readers.js';
+import { ATTEMPT_RECORD_SCHEMA_VERSION, laneFolderFormOf, readAttemptHandoff, resumedHeadOf } from '../../domain/execution-records.js';
+import { isStoredLaneFolder, readStoredAgyRunFields, readStoredSeatSelection } from '../../domain/execution-record-readers.js';
 import {
   AttemptRevisionConflictError,
   type AttemptRepositoryPort,
@@ -107,17 +107,22 @@ const immutableAttemptIdentityFields = [
   'resumedFromHead',
   'worktreePath',
   'baseCommit',
+  'laneFolder',
 ] as const;
 
 type AttemptIdentityField = (typeof immutableAttemptIdentityFields)[number];
 
 /**
  * The value of one identity field, read as the record carries it. The resumed
- * head is an own key of the record: a record without one carries no head.
+ * head is an own key of the record: a record without one carries no head. Of the
+ * lane folder only the form is fixed; its commits move on as the lane works.
  */
 function identityValue(record: AttemptRecord, field: AttemptIdentityField): unknown {
   if (field === 'resumedFromHead') {
     return resumedHeadOf(record);
+  }
+  if (field === 'laneFolder') {
+    return laneFolderFormOf(record);
   }
   return record[field];
 }
@@ -313,6 +318,7 @@ const OPTIONAL_KEY_RULES: readonly (readonly [string, FieldRule])[] = [
   ['artifacts', isObjectOrNull],
   ['usage', isObjectOrNull],
   ['runner', isObjectOrNull],
+  ['laneFolder', isStoredLaneFolder],
 ];
 
 /** The identity rule coupling `resumedFromHead` to a fix attempt with a null prior. */

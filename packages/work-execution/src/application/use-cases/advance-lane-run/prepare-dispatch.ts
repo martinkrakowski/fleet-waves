@@ -3,7 +3,7 @@ import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in
 import type { DispatchAttemptResult } from '../../ports/in/DispatchAttemptPort.in-port.js';
 import { AttemptRevisionConflictError } from '../../ports/out/AttemptRepositoryPort.out-port.js';
 import type { PreserveWorktreeEditsResult } from '../../ports/out/WorkspacePort.out-port.js';
-import { parseSeatTool, type AttemptRecord, type AttemptRunnerRecord, type AttemptSeatOverrideRecord, type AttemptSeatSelectionRecord } from '../../../domain/execution-records.js';
+import { inheritedLaneFolder, parseSeatTool, type AttemptRecord, type AttemptRunnerRecord, type AttemptSeatOverrideRecord, type AttemptSeatSelectionRecord } from '../../../domain/execution-records.js';
 import {
   DEFAULT_DISPATCH_STAGGER_MS,
   dispatchEndpointFactsOf,
@@ -158,6 +158,7 @@ export async function performPrepare(ctx: AdvanceStepContext,
     ...(resumedFix && source.resumedFromHead !== undefined ? { resumedFromHead: source.resumedFromHead } : {}),
     worktreePath: source.worktreePath,
     baseCommit: source.baseCommit,
+    ...inheritedLaneFolder(source),
     state: 'intent-recorded',
     outcome: null,
     revision: 0,

@@ -1565,6 +1565,7 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     reviewQueueCap: false,
     ciRerunFailedOnce: false,
     salvageResume: false,
+    laneRepository: 'worktree',
     orchestratorTick: freshDefaultConductorOrchestratorTick(),
     reaper: freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),
@@ -1705,6 +1706,10 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
   if (Object.hasOwn(block, 'salvageResume') && typeof salvageResume !== 'boolean') {
     return freshDefaultConductorPolicy();
   }
+  const laneRepository = Object.hasOwn(block, 'laneRepository') ? readOwnDataProperty(block, 'laneRepository') : 'worktree';
+  if (laneRepository !== 'worktree' && laneRepository !== 'own') {
+    return freshDefaultConductorPolicy();
+  }
   const orchestratorTick = readResolvedConductorOrchestratorTick(block);
   if (orchestratorTick === undefined) {
     return freshDefaultConductorPolicy();
@@ -1818,6 +1823,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     reviewQueueCap: reviewQueueCap === true,
     ciRerunFailedOnce: ciRerunFailedOnce === true,
     salvageResume: salvageResume === true,
+    laneRepository,
     orchestratorTick,
     reaper: reaper ?? freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: approvedTtlMinutes ?? DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),

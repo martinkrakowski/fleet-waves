@@ -104,8 +104,14 @@ const CREATE_REFUSAL_REASONS = [
 
 export type TakeoverCreateRefusalReason = (typeof CREATE_REFUSAL_REASONS)[number];
 
-/** The refusals that come after git added the worktree, so there is something to look at. */
-const REFUSED_AFTER_ADD: ReadonlySet<string> = new Set<TakeoverCreateRefusalReason>(['head-mismatch', 'branch-mismatch']);
+/** The create refusal reasons that are not answered as the bare refused member of `TakeoverPrepareResult`. */
+type ExcludeTakeoverCreateRefusal = Exclude<
+  TakeoverCreateRefusalReason,
+  'path-exists' | 'branch-exists' | 'head-mismatch' | 'branch-mismatch'
+>;
+
+/** The refusals that mean the worktree's path or branch was already there, so the handover is still needed. */
+const REFUSED_WITH_HANDOVER: ReadonlySet<TakeoverCreateRefusalReason> = new Set(['path-exists', 'branch-exists']);
 
 export interface TakeoverAttemptPlan {
   readonly attemptId: string;
@@ -171,7 +177,8 @@ export type TakeoverPrepareResult =
   | ({ readonly outcome: 'prepared'; readonly handoverPath: string; readonly handoverWritten: boolean } & TakeoverPlan)
   | Exclude<TakeoverPlanResult, { readonly outcome: 'planned' }>
   | { readonly outcome: 'refused'; readonly reason: 'driver-lease-live' | 'run-changed' }
-  | ({ readonly outcome: 'refused'; readonly reason: TakeoverCreateRefusalReason } & Partial<TakeoverLookFirst>)
+  | ({ readonly outcome: 'refused'; readonly reason: ExcludeTakeoverCreateRefusal } & Partial<TakeoverLookFirst>)
+  | ({ readonly outcome: 'refused'; readonly reason: 'path-exists' | 'branch-exists'; readonly handover: string } & TakeoverLookFirst)
   | ({ readonly outcome: 'unknown'; readonly reason: string } & TakeoverLookFirst);
 
 type ReadFact<T> =
@@ -865,9 +872,16 @@ async function createWorktree(
   if (known === undefined) {
     return { outcome: 'unknown', reason: 'create-refusal-unrecognised', ...lookFirst(plan) };
   }
-  return REFUSED_AFTER_ADD.has(known)
-    ? { outcome, reason: known, ...lookFirst(plan) }
-    : { outcome, reason: known };
+  if (known === 'head-mismatch' || known === 'branch-mismatch') {
+    // git added the worktree, so the state is not the refused one; it is only not the one asked for.
+    return { outcome: 'unknown', reason: known, ...lookFirst(plan) };
+  }
+  if (REFUSED_WITH_HANDOVER.has(known)) {
+    // The path or the branch may have been made by an earlier step; the install steps would be wrong.
+    return { outcome, reason: known, handover: plan.handover, ...lookFirst(plan) };
+  }
+  // `find` does not narrow, so the four reasons handled above are named out here.
+  return { outcome, reason: known as ExcludeTakeoverCreateRefusal };
 }
 
 type GuardedCreation = { readonly created: TakeoverPlan } | { readonly stopped: TakeoverPrepareResult };

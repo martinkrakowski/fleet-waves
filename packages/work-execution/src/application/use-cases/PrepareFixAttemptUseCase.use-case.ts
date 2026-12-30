@@ -13,7 +13,7 @@
 
 import type { AttemptRecord, RunnerKind } from '../../domain/execution-records.js';
 import { resumedFixHeadOf } from '../../domain/stopped-attempt.js';
-import { parseSeatTool, runnerHasHostName } from '../../domain/execution-records.js';
+import { inheritedLaneFolder, parseSeatTool, runnerHasHostName } from '../../domain/execution-records.js';
 import { historyEntryOf, seatSelectionRecord, selectSeat } from '../../domain/seat-selection.js';
 import type { FreeSeatBarResolver } from './free-seat-eligibility.js';
 import type { BudgetRestingResolver } from './budget-preference.js';
@@ -531,6 +531,7 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
       priorAttemptId: prior.id,
       worktreePath: prior.worktreePath,
       baseCommit: prior.baseCommit,
+      ...inheritedLaneFolder(prior),
       state: 'intent-recorded',
       outcome: null,
       briefDigest: request.briefDigest ?? null,
