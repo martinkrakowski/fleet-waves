@@ -13,6 +13,14 @@ import { createRetrySchedule } from "./offline-state";
 
 export const CHANGE_SIGNAL_PATH = "/live/changes";
 export const CHANGE_SIGNAL_DEBOUNCE_MS = 250;
+export const CHANGE_SIGNAL_STABLE_MS = 10_000;
+
+function clearWindowTimer(timer: number | null): null {
+  if (timer !== null) {
+    window.clearTimeout(timer);
+  }
+  return null;
+}
 
 const SIGNAL_KEYS = ["seq", "kind", "id"] as const;
 
@@ -154,6 +162,7 @@ export function useChangeSignals(options?: unknown): void {
 
     let source: LiveStreamHandle | null = null;
     let refreshTimer: number | null = null;
+    let stableTimer: number | null = null;
 
     const retrySchedule = createRetrySchedule(
       (run, delayMs) => window.setTimeout(run, delayMs),
@@ -161,9 +170,7 @@ export function useChangeSignals(options?: unknown): void {
     );
 
     const scheduleRefresh = (delay: number) => {
-      if (refreshTimer !== null) {
-        window.clearTimeout(refreshTimer);
-      }
+      refreshTimer = clearWindowTimer(refreshTimer);
       refreshTimer = window.setTimeout(() => {
         refreshTimer = null;
         router.refresh();
@@ -171,6 +178,7 @@ export function useChangeSignals(options?: unknown): void {
     };
 
     const closeSource = () => {
+      stableTimer = clearWindowTimer(stableTimer);
       if (source !== null) {
         source.close();
         source = null;
@@ -200,11 +208,17 @@ export function useChangeSignals(options?: unknown): void {
         onEvent: (event) => {
           const signal = parseSignalData(event.data);
           if (signal !== null && matchesSignalKind(signal, kinds)) {
+            stableTimer = clearWindowTimer(stableTimer);
+            retrySchedule.opened();
             scheduleRefresh(refreshDelayMs(signal.kind));
           }
         },
         onOpen: () => {
-          retrySchedule.opened();
+          stableTimer = clearWindowTimer(stableTimer);
+          stableTimer = window.setTimeout(() => {
+            stableTimer = null;
+            retrySchedule.opened();
+          }, CHANGE_SIGNAL_STABLE_MS);
         },
         onFailure: (reason) => {
           closeSource();
@@ -230,9 +244,7 @@ export function useChangeSignals(options?: unknown): void {
     return () => {
       document.removeEventListener("visibilitychange", onVisibilityChange);
       retrySchedule.cancel();
-      if (refreshTimer !== null) {
-        window.clearTimeout(refreshTimer);
-      }
+      refreshTimer = clearWindowTimer(refreshTimer);
       closeSource();
     };
   }, [router, enabled, kindsKey]);

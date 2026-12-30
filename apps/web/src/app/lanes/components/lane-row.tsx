@@ -1,5 +1,6 @@
 "use client";
 
+import type { ReactNode } from "react";
 import Link from "next/link";
 import { Badge, Chip } from "@fleet/ui";
 import type { AttemptSummary, WorkOrderSummary } from "../fixture";
@@ -30,10 +31,41 @@ export interface LaneRowProps {
   attempts: AttemptSummary[];
   selected: boolean;
   onSelect: () => void;
+  offline?: boolean;
 }
 
 function toInput(a: AttemptSummary): UsageInput {
   return { runner: a.recordedRunner ?? null, usage: a.recordedUsage ?? null };
+}
+
+function openAction(href: string | null, offline: boolean): ReactNode {
+  if (href === null) {
+    return (
+      <span
+        className={styles.openLink}
+        aria-disabled="true"
+        title="no attempt id recorded"
+      >
+        no live view
+      </span>
+    );
+  }
+  if (offline) {
+    return (
+      <span
+        className={styles.openLink}
+        aria-disabled="true"
+        title="links are disabled while offline"
+      >
+        Open
+      </span>
+    );
+  }
+  return (
+    <Link className={styles.openLink} href={href}>
+      Open
+    </Link>
+  );
 }
 
 export function LaneRow({
@@ -41,7 +73,8 @@ export function LaneRow({
   workOrders,
   attempts,
   selected,
-  onSelect
+  onSelect,
+  offline = false
 }: LaneRowProps) {
   const [word, note] = summary(attempt);
   const wo = woOf(attempt, workOrders);
@@ -103,19 +136,7 @@ export function LaneRow({
             </span>
           ) : null}
         </button>
-        {href !== null ? (
-          <Link className={styles.openLink} href={href}>
-            Open
-          </Link>
-        ) : (
-          <span
-            className={styles.openLink}
-            aria-disabled="true"
-            title="no attempt id recorded"
-          >
-            no live view
-          </span>
-        )}
+        {openAction(href, offline)}
       </div>
       {selected ? (
         <div className={`${styles.laneMore} ${styles.mono}`}>
@@ -127,7 +148,16 @@ export function LaneRow({
                 sumUsage(attemptsOf(attempt.wo, attempts).map(toInput)),
               )}
               {" · counted over the listed attempts "}
-              <Link href={workOrderHref(attempt.wo)}>timeline</Link>
+              {offline ? (
+                <span
+                  aria-disabled="true"
+                  title="links are disabled while offline"
+                >
+                  timeline
+                </span>
+              ) : (
+                <Link href={workOrderHref(attempt.wo)}>timeline</Link>
+              )}
             </span>
           ) : null}
         </div>
