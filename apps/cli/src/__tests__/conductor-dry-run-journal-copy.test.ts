@@ -105,11 +105,12 @@ function trackStreamedHandles(prototype: FileHandle): { sources: FileHandle[]; d
 }
 
 /** Record every descriptor that is inspected with `fstat`, including one refused before it is streamed. */
-function trackInspectedHandles(prototype: FileHandle): FileHandle[] {
+function trackInspectedHandles(prototype: FileHandle, onInspect?: () => void): FileHandle[] {
   const inspected: FileHandle[] = [];
   const stat = prototype.stat as (...args: unknown[]) => Promise<unknown>;
   vi.spyOn(prototype, 'stat').mockImplementation(function (this: FileHandle, ...args: unknown[]) {
     inspected.push(this);
+    onInspect?.();
     return stat.apply(this, args);
   } as never);
   return inspected;
@@ -595,18 +596,13 @@ describe('conductor run --dry-run copies state stores safely', { timeout: 30_000
     const tracked = trackStreamedHandles(prototype);
     // The first inspected descriptor is the store's source: before the copy's
     // exclusive open runs, a file already sits at the scratch destination.
-    const inspected: FileHandle[] = [];
     let precreated = false;
-    const stat = prototype.stat as (...args: unknown[]) => Promise<unknown>;
-    vi.spyOn(prototype, 'stat').mockImplementation(async function (this: FileHandle, ...args: unknown[]) {
-      inspected.push(this);
-      if (!precreated) {
-        precreated = true;
-        const [scratch] = dryRunScratchDirs();
-        writeFileSync(path.join(tmpdir(), scratch!, 'reservations.json'), 'seed\n');
-      }
-      return stat.apply(this, args);
-    } as never);
+    const inspected = trackInspectedHandles(prototype, () => {
+      if (precreated) return;
+      precreated = true;
+      const [scratch] = dryRunScratchDirs();
+      writeFileSync(path.join(tmpdir(), scratch!, 'reservations.json'), 'seed\n');
+    });
     const runtime = createFleetCliRuntime({ stateDir: dir, runSubprocess: throwingRunSubprocess });
 
     const result = await runDryRun(runtime, { stateDir: dir, sleep: async () => undefined });
