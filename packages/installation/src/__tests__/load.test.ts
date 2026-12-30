@@ -346,6 +346,7 @@ describe('loadInstallation', () => {
       '/ctrl\u0007char',
       '/tmp/root\n',
       '/tmp/\u0085root',
+      '/tmp/\u0000root',
     ]) {
       const result = loadInstallation({ cwd, env: { FLEET_CONFIG_ROOT: invalidRoot } });
       expect(result).toEqual({
@@ -402,6 +403,97 @@ describe('loadInstallation', () => {
     expect(() =>
       resolveInstallationFile(undefined, { FLEET_CONFIG_ROOT: '/tmp/\u0085root' }, makeTempDirectory()),
     ).toThrow('FLEET_CONFIG_ROOT: must be an absolute path no longer than 4096 characters');
+    expect(() =>
+      resolveInstallationFile(undefined, { FLEET_CONFIG_ROOT: '/tmp/\u0000root' }, makeTempDirectory()),
+    ).toThrow('FLEET_CONFIG_ROOT: must be an absolute path no longer than 4096 characters');
+  });
+
+  it('an explicit installation file wins even when the config root is invalid', () => {
+    const directory = makeTempDirectory();
+    mkdirSync(join(directory, 'installation'));
+    writeInstallationFile(
+      join(directory, 'installation'),
+      JSON.stringify({ schemaVersion: 2, hosts: {} }),
+    );
+    const explicitFile = writeInstallationFile(directory, JSON.stringify({ schemaVersion: 1 }));
+    const environmentDirectory = makeTempDirectory();
+    const environmentFile = writeInstallationFile(
+      environmentDirectory,
+      JSON.stringify({ schemaVersion: 1 }),
+    );
+    const expected = {
+      status: 'loaded',
+      file: environmentFile,
+      installation: { schemaVersion: 1 },
+      model: { schemaVersion: 2, hosts: {} },
+      warnings: [],
+    };
+    for (const invalidRoot of ['relative/root', '/tmp/\u0000root']) {
+      expect(resolveInstallationFile(explicitFile, { FLEET_CONFIG_ROOT: invalidRoot }, directory)).toBe(
+        explicitFile,
+      );
+      expect(
+        loadInstallation({ file: explicitFile, cwd: directory, env: { FLEET_CONFIG_ROOT: invalidRoot } }),
+      ).toEqual({ ...expected, file: explicitFile });
+      const env: Record<string, string | undefined> = {
+        FLEET_CONFIG_ROOT: invalidRoot,
+        FLEET_INSTALLATION_FILE: environmentFile,
+      };
+      expect(resolveInstallationFile(undefined, env, directory)).toBe(environmentFile);
+      expect(loadInstallation({ cwd: directory, env })).toEqual(expected);
+    }
+  });
+
+  it('a config root of 4096 characters is accepted and 4097 characters is refused', () => {
+    const root4096 = `/${'a'.repeat(4095)}`;
+    const root4097 = `/${'a'.repeat(4096)}`;
+    const expectedFile = join(root4096, 'fleet.json');
+    const error = 'FLEET_CONFIG_ROOT: must be an absolute path no longer than 4096 characters';
+    const cwd = makeTempDirectory();
+    expect(resolveInstallationFile(undefined, { FLEET_CONFIG_ROOT: root4096 }, cwd)).toBe(expectedFile);
+    expect(() => resolveInstallationFile(undefined, { FLEET_CONFIG_ROOT: root4097 }, cwd)).toThrow(
+      error,
+    );
+
+    const requested: string[] = [];
+    const open = (path: string): number => {
+      requested.push(path);
+      throw Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' });
+    };
+    expect(loadInstallation({ cwd, env: { FLEET_CONFIG_ROOT: root4096 }, seam: { open } })).toEqual({
+      status: 'absent',
+      installation: { schemaVersion: 1 },
+      model: { schemaVersion: 2, hosts: {} },
+      warnings: [],
+    });
+    expect(requested).toEqual([expectedFile]);
+
+    requested.length = 0;
+    expect(loadInstallation({ cwd, env: { FLEET_CONFIG_ROOT: root4097 }, seam: { open } })).toEqual({
+      status: 'invalid',
+      file: 'FLEET_CONFIG_ROOT',
+      errors: [error],
+    });
+    expect(requested).toEqual([]);
+  });
+
+  it('a whitespace-only config root is ignored', () => {
+    for (const blank of ['   ', '\t  ']) {
+      const directory = makeTempDirectory();
+      mkdirSync(join(directory, 'installation'));
+      const file = writeInstallationFile(
+        join(directory, 'installation'),
+        JSON.stringify({ schemaVersion: 1 }),
+      );
+      expect(resolveInstallationFile(undefined, { FLEET_CONFIG_ROOT: blank }, directory)).toBe(file);
+      expect(loadInstallation({ cwd: directory, env: { FLEET_CONFIG_ROOT: blank } })).toEqual({
+        status: 'loaded',
+        file,
+        installation: { schemaVersion: 1 },
+        model: { schemaVersion: 2, hosts: {} },
+        warnings: [],
+      });
+    }
   });
 
   it('loads a valid full file', () => {
