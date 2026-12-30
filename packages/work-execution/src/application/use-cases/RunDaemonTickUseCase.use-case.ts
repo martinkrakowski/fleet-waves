@@ -751,6 +751,9 @@ function isValidJobFilter(value: unknown): value is readonly string[] | undefine
 async function withTimeout<T>(work: Promise<T>, ms: number, onTimeout: () => T): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
+    // A rejection after the race has already settled through the timer is
+    // absorbed here: the losing branch of the race must never be unhandled.
+    void work.catch(() => undefined);
     return await Promise.race([
       work,
       new Promise<T>((resolve) => {
@@ -1148,12 +1151,14 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
     }
 
     let outcome: DaemonJobOutcome;
+    let timedOut = false;
     try {
       const remainingMs = Math.max(1, Date.parse(ctx.deadlineIso) - Date.parse(ctx.clock())) + JOB_DEADLINE_GRACE_MS;
       outcome = await withTimeout<DaemonJobOutcome>(
         job.pass({ nowIso: startedAtIso, deadlineIso: ctx.deadlineIso }).then(normalizeJobOutcome),
         remainingMs,
         () => {
+          timedOut = true;
           ctx.state.budgetSpent = true;
           return { outcome: 'refused', reasonCode: 'job-timed-out' };
         },
@@ -1161,11 +1166,16 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
     } catch {
       outcome = { outcome: 'refused', reasonCode: 'job-failed' };
     }
-    const released = await this.releaseLease(ctx, job.leaseScope, taken.fence);
-    if (!released && outcome.outcome !== 'refused') {
-      // The pass ran but its lease may still be held (or had lapsed): surface it.
-      outcome = { outcome: 'refused', reasonCode: 'lease-release-failed' };
+    if (!timedOut) {
+      const released = await this.releaseLease(ctx, job.leaseScope, taken.fence);
+      if (!released && outcome.outcome !== 'refused') {
+        // The pass ran but its lease may still be held (or had lapsed): surface it.
+        outcome = { outcome: 'refused', reasonCode: 'lease-release-failed' };
+      }
     }
+    // On a timeout the lease stays held until it naturally expires: releasing
+    // would let a next tick take the same scope while the timed-out pass may
+    // still be running.
     const journalled = job instanceof MergePassJob ? job.journalled : [];
     return this.run(parsed, outcome, taken.fence, startedAtIso, ctx.clock(), journalled);
   }
@@ -1231,9 +1241,11 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
   }
 
   /**
-   * The release always runs, whatever the budget: it is the tick's own
-   * bookkeeping and a lease left behind would block the next tick. False when
-   * the port refuses, fails or does not answer in time.
+   * The release runs for every job that settled under its deadline (completing,
+   * refusing or throwing): it is the tick's own bookkeeping and a lease left
+   * behind would block the next tick. A timed-out pass skips it, so its lease
+   * stays held until it naturally expires. False when the port refuses, fails
+   * or does not answer in time.
    */
   private async releaseLease(ctx: TickContext, scope: string, fence: number): Promise<boolean> {
     try {
