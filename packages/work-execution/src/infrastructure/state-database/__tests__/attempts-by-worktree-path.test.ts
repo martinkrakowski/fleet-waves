@@ -89,8 +89,9 @@ describe.each(forms.slice(1))('one read of a folder from %s', (_, create) => {
 
 describe('a folder read', () => {
   it.each(['file', 'database'])('passes over a record without a folder, which the full list still gives (%s)', async (form) => {
-    const { worktreePath: _none, ...bare } = record('old', '');
+    const bare = { ...record('old', ''), worktreePath: undefined };
     const text = JSON.stringify(bare);
+    expect(text).not.toContain('worktreePath');
     let repository: AttemptRepositoryAdapter;
     if (form === 'file') {
       const stateDir = newDir();
