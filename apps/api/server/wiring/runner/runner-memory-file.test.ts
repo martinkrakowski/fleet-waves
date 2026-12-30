@@ -38,6 +38,7 @@ import {
 type Step = "mode" | "write" | "flush" | "close" | "rename";
 const seam = vi.hoisted(() => ({
   steps: [] as string[],
+  chmodCalls: [] as Array<{ path: string; mode: number }>,
   failAt: 0,
   before: null as (() => void) | null,
   /** The error that opening or reading the memory file itself meets. */
@@ -86,7 +87,11 @@ vi.mock("node:fs", async (importOriginal) => {
     seam.openError !== null && String(path).endsWith("memory.json") ? refuse(seam.openError) : actual.openSync(path, flags, mode);
   const readSync = ((fd: number, buffer: Buffer, offset: number, length: number, position: number | null) =>
     seam.readError === null ? actual.readSync(fd, buffer, offset, length, position) : refuse(seam.readError)) as typeof actual.readSync;
-  return { ...actual, openSync, readSync, fchmodSync, writeSync, fsyncSync, closeSync, renameSync };
+  const chmodSync: typeof actual.chmodSync = (path, mode) => {
+    seam.chmodCalls.push({ path: String(path), mode: Number(mode) });
+    actual.chmodSync(path, mode);
+  };
+  return { ...actual, openSync, readSync, chmodSync, fchmodSync, writeSync, fsyncSync, closeSync, renameSync };
 });
 
 /** What a save does once its directory is prepared. */
@@ -156,6 +161,7 @@ function failing<T>(position: number, run: () => T): T {
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "runner-memory-"));
   seam.steps = [];
+  seam.chmodCalls = [];
   seam.failAt = 0;
   seam.before = null;
   seam.openError = null;
@@ -353,6 +359,45 @@ describe("createRunnerMemoryFile", () => {
     }
     expect(file.save(validFile())).toBe(true);
     expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: false });
+  });
+
+  it("creates runner-state with mode 0o700 under a restrictive umask without altering existing directories", () => {
+    const file = adapter();
+    const umask = process.umask(0o477);
+    try {
+      expect(file.save(validFile())).toBe(true);
+    } finally {
+      process.umask(umask);
+    }
+    expect(lstatSync(memoryDir()).mode & 0o777).toBe(0o700);
+    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: false });
+
+    const before = rawFile();
+    for (const mode of [0o750, 0o701]) {
+      chmodSync(memoryDir(), mode);
+      seam.chmodCalls = [];
+      expect(adapter().load()).toEqual({ ok: false });
+      expect(adapter().save(emptyRunnerMemory())).toBe(false);
+      expect(seam.chmodCalls.filter((call) => call.path === memoryDir())).toEqual([]);
+      expect(lstatSync(memoryDir()).mode & 0o777).toBe(mode);
+      expect(rawFile()).toBe(before);
+    }
+
+    rmSync(memoryDir(), { recursive: true, force: true });
+    const outside = join(dir, "outside");
+    mkdirSync(outside, { mode: 0o700 });
+    writeFileSync(join(outside, "keep"), "x", { mode: 0o600 });
+    symlinkSync(outside, memoryDir());
+    seam.chmodCalls = [];
+    expect(adapter().load()).toEqual({ ok: false });
+    expect(adapter().save(emptyRunnerMemory())).toBe(false);
+    expect(seam.chmodCalls.filter((call) => call.path === memoryDir() || call.path === outside)).toEqual([]);
+    expect(lstatSync(memoryDir()).isSymbolicLink()).toBe(true);
+    expect(readdirSync(outside)).toEqual(["keep"]);
+
+    rmSync(memoryDir());
+    mkdirSync(memoryDir(), { mode: 0o700 });
+    chmodSync(memoryDir(), 0o700);
   });
 
   it("uses no directory that is a link or that others can enter", () => {
