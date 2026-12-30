@@ -676,6 +676,95 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
     }
   });
 
+  it("reads openedAtIso once inside the release peek guard and reports a throwing getter as unreadable", async () => {
+    for (const openAction of RELEASE_ACTIONS) {
+      let reads = 0;
+      const peek = openPeek();
+      Object.defineProperty(peek, "openedAtIso", {
+        enumerable: true,
+        get() {
+          reads += 1;
+          throw new Error("unreadable timestamp");
+        },
+      });
+      const input = await new SnapshotAdapterFactory()
+        .build({
+          releaseStore: releaseStore((action) =>
+            action === openAction ? peek : { outcome: "none" },
+          ),
+          releaseRoot: RELEASE_ROOT,
+        })
+        .read();
+      const operations = snapshotOperations(input);
+
+      expect(operations.releaseRunning, openAction).toBeNull();
+      expect(releaseNotesOf(operations.notes), openAction).toEqual([
+        "fact-unreadable:release",
+      ]);
+      expect(reads, openAction).toBe(1);
+    }
+
+    let reads = 0;
+    const changing = openPeek();
+    Object.defineProperty(changing, "openedAtIso", {
+      enumerable: true,
+      get() {
+        reads += 1;
+        if (reads === 1) {
+          return isoMinutesBefore(15);
+        }
+        throw new Error("changed timestamp");
+      },
+    });
+    const input = await new SnapshotAdapterFactory()
+      .build({
+        releaseStore: releaseStore((action) =>
+          action === "rollback" ? changing : { outcome: "none" },
+        ),
+        releaseRoot: RELEASE_ROOT,
+      })
+      .read();
+    const operations = snapshotOperations(input);
+
+    expect(operations.releaseRunning).toBeNull();
+    expect(releaseNotesOf(operations.notes)).toEqual(["release-open:15"]);
+    expect(reads).toBe(1);
+  });
+
+  it("keeps an open release at fifty-nine minutes fifty-nine seconds open rather than stale", async () => {
+    const cases: readonly [string, string][] = [
+      ["2026-12-18T11:00:01.000Z", "release-open:59"],
+      ["2026-12-18T11:00:00.000Z", "release-stale:60"],
+    ];
+    for (const [openedAtIso, note] of cases) {
+      const input = await new SnapshotAdapterFactory()
+        .build({
+          releaseStore: releaseStore(() => openPeek(openedAtIso)),
+          releaseRoot: RELEASE_ROOT,
+        })
+        .read();
+      const operations = snapshotOperations(input);
+
+      expect(operations.releaseRunning, openedAtIso).toBeNull();
+      expect(releaseNotesOf(operations.notes), openedAtIso).toEqual([note]);
+    }
+  });
+
+  it("treats an empty releaseRoot as an unwired release source without peeking", async () => {
+    const peek = vi.fn(async () => ({ outcome: "none" as const }));
+    const input = await new SnapshotAdapterFactory()
+      .build({
+        releaseStore: { peekAnyOpenOperation: peek },
+        releaseRoot: "",
+      })
+      .read();
+    const operations = snapshotOperations(input);
+
+    expect(operations.releaseRunning).toBeNull();
+    expect(releaseNotesOf(operations.notes)).toEqual(["port-unwired:release"]);
+    expect(peek).not.toHaveBeenCalled();
+  });
+
   it("notes an open release under sixty minutes as open and an older one as stale", async () => {
     const cases: readonly [number, string][] = [
       [0, "release-open:0"],
