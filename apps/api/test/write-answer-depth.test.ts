@@ -149,6 +149,7 @@ const attempt: Filled<AttemptRecord> = {
   ownerDecisionReferences: ["decision-1"],
   fanOutRole: "candidate",
   fanOutBranch: "lane/att-1",
+  laneFolder: { form: "own", baseCommit: HEAD, receivedHead: HEAD },
   handoff: {
     laneHost: runner,
     laneWorktreePath: "/worktrees/att-1",

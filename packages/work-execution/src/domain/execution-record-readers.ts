@@ -43,6 +43,7 @@ import {
   type CapacityReservationRecord,
   type CollectedAttemptArtifacts,
   type CommandCompletionReceipt,
+  type LaneFolderRecord,
 } from './execution-records.js';
 import { isSafeLaneBranchName } from './lane-run-records.js';
 import { Attempt } from './entities/Attempt.js';
@@ -696,6 +697,41 @@ export function readStoredSeatSelection(value: unknown): StoredSeatSelectionRead
   }
 }
 
+const LANE_COMMIT_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+function readLaneCommit(value: unknown): string {
+  if (typeof value !== 'string' || !LANE_COMMIT_PATTERN.test(value)) {
+    malformed();
+  }
+  return value;
+}
+
+/** The lane folder block. An unknown form, or an own repository without its commits, is malformed, never a worktree. */
+function readLaneFolder(value: unknown): LaneFolderRecord {
+  const snap = snapshotPlainDataRecord(value);
+  if (snap?.form === 'worktree') {
+    return { form: 'worktree' };
+  }
+  if (snap?.form !== 'own') {
+    malformed();
+  }
+  return {
+    form: 'own',
+    baseCommit: readLaneCommit(snap.baseCommit),
+    receivedHead: snap.receivedHead === null ? null : readLaneCommit(snap.receivedHead),
+  };
+}
+
+/** Whether a stored value is a lane folder block, under the same rules as `readAttemptRecord`. Never throws. */
+export function isStoredLaneFolder(value: unknown): boolean {
+  try {
+    readLaneFolder(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** The seat override block: null, or a plain data record with declared override fields. */
 function readAttemptSeatOverride(value: unknown): AttemptSeatOverrideRecord | null {
   if (value === null) {
@@ -877,6 +913,7 @@ interface AttemptOptionalFields {
   fanOutRole?: AttemptFanOutRole;
   fanOutBranch?: string;
   handoff?: AttemptHandoffRecord | null;
+  laneFolder?: LaneFolderRecord;
 }
 
 function readOptionalNonNegativeSafeInt(value: unknown): number | undefined {
@@ -933,6 +970,9 @@ function assignAttemptRecordFields(snap: Record<string, unknown>): AttemptOption
   }
   if (snap.seatPlanRefresh !== undefined) {
     out.seatPlanRefresh = readAttemptSeatPlanRefresh(snap.seatPlanRefresh);
+  }
+  if (Object.hasOwn(snap, 'laneFolder')) {
+    out.laneFolder = readLaneFolder(snap.laneFolder);
   }
   if (snap.handoff !== undefined) {
     const handoffRead = readAttemptHandoff(snap.handoff);

@@ -1183,6 +1183,26 @@ describe('policy.conductor.slowSuites', () => {
   });
 });
 
+describe('policy.conductor.laneRepository', () => {
+  it('defaults to worktree and keeps the default conductor revision; own changes it', () => {
+    const revisionOf = (conductor: object) => conductorRevision(resolveConductorPolicy({ conductor } as never));
+    expect(DEFAULT_CONDUCTOR_POLICY.laneRepository).toBe('worktree');
+    expect(resolveConductorPolicy({ conductor: { enabled: true } } as never).laneRepository).toBe('worktree');
+    expect(revisionOf({ enabled: true, laneRepository: 'worktree' })).toBe(revisionOf({ enabled: true }));
+    const parsed = parseV2Fixture(withConductor({ enabled: true, laneRepository: 'own' }));
+    expect(resolveConductorPolicy(parsed.policy).laneRepository).toBe('own');
+    expect(revisionOf({ enabled: true, laneRepository: 'own' })).not.toBe(revisionOf({ enabled: true }));
+  });
+
+  it('refuses any other value, and resolves a malformed one to the default policy', () => {
+    for (const laneRepository of ['OWN', 'clone', '', true, null, ['own'], { form: 'own' }]) {
+      const result = parseInstallation(withConductor({ enabled: true, laneRepository }));
+      expect(result.ok ? [] : result.errors).toEqual(['policy.conductor.laneRepository: must be one of worktree, own']);
+      expect(resolveConductorPolicy({ conductor: { enabled: true, laneRepository } } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
+    }
+  });
+});
+
 describe('policy.conductor.autoStart', () => {
   const revisionOf = (conductor: object) => conductorRevision(resolveConductorPolicy({ conductor } as never));
   const canonicalOf = (conductor: object) => canonicalConductorJson(resolveConductorPolicy({ conductor } as never));
