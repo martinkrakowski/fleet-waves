@@ -41,6 +41,7 @@ export const GET_ROUTE_PATTERNS: readonly string[] = [
   "/v1/work-orders/:id/seats",
   "/v1/coordination",
   "/v1/attention",
+  "/v1/progress",
   "/v1/capabilities",
   "/v1/snapshots",
   "/v1/telemetry/status",

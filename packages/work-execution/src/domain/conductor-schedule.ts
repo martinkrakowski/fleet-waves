@@ -9,7 +9,7 @@
 
 import { resolveLaneRunBaseBranch } from './base-branch.js';
 import type { BaseBranchValue } from './base-branch.js';
-import { isValidHostName } from '@fleet/shared';
+import { containsSecretShape, isValidHostName } from '@fleet/shared';
 import { laneRunJournalPendingIntent, laneRunJournalState, laneRunJournalStopFacts } from './lane-run-journal.js';
 import type { LaneRunJournalEntryRecord } from './lane-run-journal.js';
 import { laneRunPackageKeys, laneRunOwnedPathsOverlap } from './lane-run-packages.js';
@@ -435,11 +435,17 @@ function computeAdmissionWait(
   return null;
 }
 
+/** The host key a reservation counts under: the exact non-blank host name, else the host id. */
+function reservationHostKey(reservation: CapacityReservationRecord): string {
+  const { hostName, hostId } = reservation;
+  return typeof hostName === 'string' && hostName.trim() !== '' ? hostName : hostId;
+}
+
 /** Held reservations per host key (host name, else host id), matching `groupHostLanes`. */
 function heldCountByHost(heldByAttempt: ReadonlyMap<string, CapacityReservationRecord>): Map<string, number> {
   const counts = new Map<string, number>();
   for (const reservation of heldByAttempt.values()) {
-    const hostKey = reservation.hostName ?? reservation.hostId;
+    const hostKey = reservationHostKey(reservation);
     counts.set(hostKey, (counts.get(hostKey) ?? 0) + 1);
   }
   return counts;
@@ -447,9 +453,9 @@ function heldCountByHost(heldByAttempt: ReadonlyMap<string, CapacityReservationR
 
 /**
  * The full worktree host a waiting `fixing` run is pinned to, or null. Only a
- * valid host name with a known, non-negative integer lane limit whose held
- * reservations already fill that limit is reported; everything else waits for
- * a different reason (or none derived here) and stays null.
+ * valid, non-secret-shaped host name with a known positive integer lane limit
+ * whose held reservations already fill that limit is reported; everything else
+ * waits for a different reason (or none derived here) and stays null.
  */
 function resolveWaitingHost(
   row: ScheduleRow,
@@ -461,11 +467,11 @@ function resolveWaitingHost(
     return null;
   }
   const hostName = runHostNames?.get(row.runId);
-  if (typeof hostName !== 'string' || !isValidHostName(hostName)) {
+  if (typeof hostName !== 'string' || !isValidHostName(hostName) || containsSecretShape(hostName)) {
     return null;
   }
   const limit = hostLaneLimits?.get(hostName);
-  if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 0) {
+  if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1) {
     return null;
   }
   return (heldCounts.get(hostName) ?? 0) >= limit ? hostName : null;
@@ -484,8 +490,8 @@ function groupHostLanes(
 ): ConductorScheduleHostLane[] {
   const hostMap = new Map<string, { hostName: string; slots: { slotIndex: number; runId: string | null }[] }>();
   for (const reservation of heldByAttempt.values()) {
-    const { attemptId, slotIndex, hostName, hostId } = reservation;
-    const hostKey = hostName ?? hostId;
+    const { attemptId, slotIndex } = reservation;
+    const hostKey = reservationHostKey(reservation);
     let lane = hostMap.get(hostKey);
     if (lane === undefined) {
       lane = { hostName: hostKey, slots: [] };

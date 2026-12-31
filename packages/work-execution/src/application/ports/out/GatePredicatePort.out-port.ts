@@ -41,7 +41,9 @@ export type GatePredicateVerdict = 'pass' | 'fail' | 'unknown' | 'skipped' | 'no
  * a source error. `lint-arch-timeout` is a `lint:arch` command whose
  * executor reports the typed `errorCode: 'timeout'` — the architecture
  * budget, not a finding. `sandbox-start-failed` is a check environment that
- * could not start, so the command never ran.
+ * could not start, so the command never ran. `git-folder-changed` is a check
+ * whose worktree `.git` folder changed while it ran (exit 75 with the check
+ * wrapper's own fixed last stderr line): no result, and never repeated.
  */
 export type GatePredicateCause =
   | 'gate-slot-wait-limit'
@@ -49,7 +51,8 @@ export type GatePredicateCause =
   | 'environment-not-installed'
   | 'missing-generated-types'
   | 'lint-arch-timeout'
-  | 'sandbox-start-failed';
+  | 'sandbox-start-failed'
+  | 'git-folder-changed';
 
 export interface GatePredicateResult {
   /** 'commit', 'diff-check', or 'command <n>: <argv joined by spaces, cut to 120 characters>'. */

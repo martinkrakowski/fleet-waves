@@ -83,6 +83,9 @@ import {
 } from "@fleet/work-execution";
 import type {
   LaneRunJournalEntryRecord,
+  ReadFeatureProgressDependencies,
+  ReadFeatureProgressRequest,
+  ReadFeatureProgressResult,
   ReadWorkBoardRequest,
   ReadWorkBoardResult,
 } from "@fleet/work-execution";
@@ -115,6 +118,7 @@ import {
   PrepareFixAttemptUseCase,
   PreparePullRequestFeedbackFixUseCase,
   PreviewSeatSelectionUseCase,
+  ReadFeatureProgressUseCase,
   ReadOrchestratorTicksUseCase,
   ReadOwnerTodoUseCase,
   ReadReaperSummaryUseCase,
@@ -257,6 +261,8 @@ export interface WorkComposition {
   readonly mergeRecordRepo: MergeRecordRepositoryAdapter;
   /** The composed read-only board; no route reads it yet. */
   readonly readWorkBoard: ReadWorkBoardUseCase;
+  /** GET /v1/progress: the read-only feature-progress view. */
+  readonly readFeatureProgress: ReadFeatureProgressUseCase;
   /** The read-only lane-plan instance the board reads; exposed for later reads. */
   readonly lanePlanReadOnlyRepo: LanePlanRepositoryAdapter;
 }
@@ -458,6 +464,25 @@ class ScopedReadWorkBoardUseCase extends ReadWorkBoardUseCase {
   }
 }
 
+/**
+ * The feature-progress read with the same per-pass journal scope as the board:
+ * it shares the board's run-state resolver, so each read runs in its own pass.
+ */
+class ScopedReadFeatureProgressUseCase extends ReadFeatureProgressUseCase {
+  constructor(
+    deps: ReadFeatureProgressDependencies | undefined,
+    private readonly scope: AsyncLocalStorage<BoardPassScope>,
+  ) {
+    super(deps);
+  }
+
+  override async readFeatureProgress(
+    request: ReadFeatureProgressRequest,
+  ): Promise<ReadFeatureProgressResult> {
+    return this.scope.run({ journalByRun: null }, () => super.readFeatureProgress(request));
+  }
+}
+
 function unconfiguredWorkComposition(): WorkComposition {
   return {
     registerWorkOrder: new RegisterWorkOrderUseCase(),
@@ -516,6 +541,7 @@ function unconfiguredWorkComposition(): WorkComposition {
     lanePlanRepo: new LanePlanRepositoryAdapter(),
     mergeRecordRepo: new MergeRecordRepositoryAdapter(),
     readWorkBoard: new ReadWorkBoardUseCase(),
+    readFeatureProgress: new ReadFeatureProgressUseCase(),
     lanePlanReadOnlyRepo: new LanePlanRepositoryAdapter({ readOnly: true }),
   };
 }
@@ -925,6 +951,23 @@ export function createConfiguredWorkComposition(
     ? new ReaperFindingRepositoryAdapter({ stateDir: stateDir as string })
     : new InMemoryReaperFindingRepositoryAdapter();
 
+  const boardReadDependencies = {
+    plans: readOnlyLanePlanRepo,
+    workOrders: readOnlyWorkOrderRepo,
+    attempts: readOnlyAttemptRepo,
+    executionJournal: readOnlyExecutionJournal,
+    merges: readOnlyMergeRecordRepo,
+    profiles: profileRead,
+    runs: boardRunStore,
+    runStates: boardRunStates,
+    declarations: readOnlyDeclarationRepo,
+    briefReads: readOnlyBriefReadRepo,
+    ownerItems: new OwnerItemsReadAdapter(crossContext?.ownerItemsRead, () =>
+      new Date().toISOString(),
+    ),
+    forgeObservations: () => readOnlyForgeObservationRepo.listObservations(),
+  };
+
   return {
     installation: options?.installation,
     ...(runnerHost !== undefined ? { runnerHost } : {}),
@@ -932,23 +975,9 @@ export function createConfiguredWorkComposition(
     lanePlanRepo,
     mergeRecordRepo,
     lanePlanReadOnlyRepo: readOnlyLanePlanRepo,
-    readWorkBoard: new ScopedReadWorkBoardUseCase(
-      {
-        plans: readOnlyLanePlanRepo,
-        workOrders: readOnlyWorkOrderRepo,
-        attempts: readOnlyAttemptRepo,
-        executionJournal: readOnlyExecutionJournal,
-        merges: readOnlyMergeRecordRepo,
-        profiles: profileRead,
-        runs: boardRunStore,
-        runStates: boardRunStates,
-        declarations: readOnlyDeclarationRepo,
-        briefReads: readOnlyBriefReadRepo,
-        ownerItems: new OwnerItemsReadAdapter(crossContext?.ownerItemsRead, () =>
-          new Date().toISOString(),
-        ),
-        forgeObservations: () => readOnlyForgeObservationRepo.listObservations(),
-      },
+    readWorkBoard: new ScopedReadWorkBoardUseCase(boardReadDependencies, boardPassScope),
+    readFeatureProgress: new ScopedReadFeatureProgressUseCase(
+      { ...boardReadDependencies, isProxy: types.isProxy },
       boardPassScope,
     ),
     probeProject: new ProbeProjectUseCase({
