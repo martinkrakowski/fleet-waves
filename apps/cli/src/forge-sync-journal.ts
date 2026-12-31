@@ -4,6 +4,12 @@
  * repositories and problems it touched. A missing file means the sync never
  * ran. A link, an oversized file, unparsable text or any other shape throws,
  * so the tick fails closed instead of reading the forge.
+ *
+ * The journal holds the time of the last run, so a write that arrives out of
+ * order must not replace a newer run with an older one. A stored time the
+ * clock has not reached is the other case: the clock was set back, and the
+ * tick's own time then replaces it, so the next tick waits for the interval
+ * again instead of reading the forge on every tick until the clock catches up.
  */
 
 import { constants as fsConstants, promises as fs } from 'node:fs';
@@ -25,6 +31,16 @@ export interface ForgeSyncJournalEntry {
   readonly outcome: ForgeSyncJournalOutcome;
   readonly repositoryCount: number;
   readonly problemCount: number;
+}
+
+/** How a journal write reads the clock; the clock decides which time stays. */
+export interface ForgeSyncJournalWriteOptions {
+  /**
+   * The clock as it reads when the write happens. A stored time ahead of it
+   * means the clock was set back, so the tick's own time replaces the stored
+   * one. Absent means the system clock.
+   */
+  readonly nowIso?: string;
 }
 
 const FORGE_SYNC_JOURNAL_SCHEMA = {
@@ -114,22 +130,46 @@ export async function readForgeSyncJournal(
   };
 }
 
-/** Store one journal entry atomically under the journal's file lock. */
+/** The clock as it reads now; an unusable system clock reads as no instant. */
+function systemClock(): string {
+  try {
+    return new Date().toISOString();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * True when the stored time is the run that must stay in the journal: it is
+ * newer than the time being written and the clock has already reached it, so
+ * an older write arrived last. A stored time the clock has not reached means
+ * the clock was set back; the tick's own time then replaces it. A clock that
+ * cannot be read proves no rollback, so the stored time stays.
+ */
+function keepsStoredTime(storedMs: number, entryMs: number, nowMs: number): boolean {
+  if (!Number.isFinite(storedMs) || !Number.isFinite(entryMs)) return false;
+  if (storedMs <= entryMs) return false;
+  if (!Number.isFinite(nowMs)) return true;
+  return storedMs <= nowMs;
+}
+
+/**
+ * Store one journal entry atomically under the journal's file lock. The entry
+ * replaces the stored one unless the stored time is the later run; see
+ * {@link keepsStoredTime} for the clock rule.
+ */
 export async function writeForgeSyncJournal(
   stateDir: string,
   entry: ForgeSyncJournalEntry,
+  options: ForgeSyncJournalWriteOptions = {},
 ): Promise<void> {
   const filePath = journalPath(stateDir);
   await withFileLock(`${filePath}.lock`, async () => {
     const current = await readForgeSyncJournal(stateDir);
-    const currentMs = current === null ? undefined : Date.parse(current.atIso);
+    const currentMs = current === null ? Number.NaN : Date.parse(current.atIso);
     const entryMs = Date.parse(entry.atIso);
-    if (
-      currentMs !== undefined &&
-      Number.isFinite(currentMs) &&
-      Number.isFinite(entryMs) &&
-      currentMs > entryMs
-    ) {
+    const nowMs = Date.parse(options.nowIso ?? systemClock());
+    if (keepsStoredTime(currentMs, entryMs, nowMs)) {
       return;
     }
     await writeJsonAtomically(filePath, {

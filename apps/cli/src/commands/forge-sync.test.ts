@@ -313,6 +313,44 @@ describe('forge sync', () => {
     expect(requests).toHaveLength(2);
   });
 
+  it('forge sync --if-due reads the forge once when the clock was set back and skips the next tick', async () => {
+    const { runtime, requests } = periodicRuntime(CLEAR_HALT);
+    const journalFile = join(stateDir, 'forge-sync-journal.json');
+    // The clock was set back: the journal holds a time the current clock has not reached.
+    const ahead = '2099-01-01T00:00:00.000Z';
+    writeFileSync(
+      journalFile,
+      JSON.stringify({
+        schemaVersion: 1,
+        atIso: ahead,
+        outcome: 'recorded',
+        repositoryCount: 1,
+        problemCount: 0,
+      }),
+    );
+    const argv = ['--state-dir', stateDir, 'forge', 'sync', '--if-due', '--interval-minutes', '60'];
+    const first = await run(argv, runtime);
+    expect(first.code, first.stdout).toBe(0);
+    expect(JSON.parse(first.stdout)).toMatchObject({
+      outcome: 'ran',
+      reason: null,
+      syncOutcome: 'recorded',
+    });
+    expect(requests).toHaveLength(1);
+    const stored = JSON.parse(readFileSync(journalFile, 'utf8')) as Record<string, unknown>;
+    expect(Date.parse(String(stored.atIso))).toBeLessThan(Date.parse(ahead));
+    expect(Date.parse(String(stored.atIso))).toBeGreaterThan(Date.now() - 60_000);
+
+    const second = await run(argv, runtime);
+    expect(second.code, second.stdout).toBe(0);
+    expect(JSON.parse(second.stdout)).toMatchObject({
+      outcome: 'skipped',
+      reason: 'not-due',
+      syncOutcome: null,
+    });
+    expect(requests).toHaveLength(1);
+  });
+
   it('forge sync --if-due makes no forge call while the conductor is halted or its marker cannot be read', async () => {
     const cases: readonly {
       readonly label: string;
@@ -497,10 +535,23 @@ describe('forge sync', () => {
       problemCount: 0,
     };
     const older = { ...newer, atIso: '2026-12-30T09:00:00.000Z', repositoryCount: 1 };
-    await writeForgeSyncJournal(stateDir, older);
-    await writeForgeSyncJournal(stateDir, newer);
-    await writeForgeSyncJournal(stateDir, older);
+    await writeForgeSyncJournal(stateDir, older, { nowIso: '2026-12-30T09:00:00.000Z' });
+    await writeForgeSyncJournal(stateDir, newer, { nowIso: '2026-12-30T10:00:00.000Z' });
+    await writeForgeSyncJournal(stateDir, older, { nowIso: '2026-12-30T11:00:00.000Z' });
     expect(await readForgeSyncJournal(stateDir)).toEqual(newer);
+  });
+
+  it('forge sync journal replaces a stored time the clock has not reached when the clock was set back', async () => {
+    const ahead = {
+      atIso: '2026-12-30T11:00:00.000Z',
+      outcome: 'recorded' as const,
+      repositoryCount: 3,
+      problemCount: 0,
+    };
+    const afterRollback = { ...ahead, atIso: '2026-12-30T09:00:00.000Z', repositoryCount: 1 };
+    await writeForgeSyncJournal(stateDir, ahead, { nowIso: '2026-12-30T11:00:00.000Z' });
+    await writeForgeSyncJournal(stateDir, afterRollback, { nowIso: '2026-12-30T09:00:00.000Z' });
+    expect(await readForgeSyncJournal(stateDir)).toEqual(afterRollback);
   });
 
   it('forge sync --if-due refuses malformed flags before reading an invalid installation', async () => {
