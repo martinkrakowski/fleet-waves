@@ -207,6 +207,26 @@ describe('orchestrator snapshot scoped unit facts and release peeks', () => {
     expect(unitB!.ready).toBe(false);
   });
 
+  it('rejects a work-order row whose planRef is explicitly null', async () => {
+    const scope = { projectId: 'proj-a', planId: 'plan-1', laneId: 'lane-a' };
+    const row = {
+      ...approvedOrderOf('wo-fleet-v2-lane-a-001', scope, ['packages/a']),
+      planRef: null,
+    } as unknown as WorkOrderRecord;
+    const input = await adapterOf({
+      operatorDir: tempDir,
+      lanePlans: {
+        listLanePlans: async () => [planOf(scope.projectId, scope.planId, scope.laneId)],
+      },
+      workOrderRepo: { listWorkOrdersByProject: async () => [row] },
+      forgeRead: {
+        listOpenPullRequestsByBase: async () => ({ outcome: 'listed', pullRequests: [] }),
+        readPullRequestChangedFiles: async () => ({ outcome: 'found', files: [] }),
+      },
+    }).read();
+    expect(releaseOperationsOf(input).notes).toContain('fact-unreadable:workOrderRepo');
+  });
+
   it('treats a hanging release peek as an unreadable release fact after the timeout', async () => {
     vi.useFakeTimers();
     const pending = new Promise<ReleaseOpenOperationPeek>(() => undefined);

@@ -1122,7 +1122,7 @@ function workOrderFactsOf(value: unknown): WorkOrderFacts | null {
   }
   const rawPlanRef = ownDataProperty(value, "planRef");
   let planRef: WorkOrderFacts["planRef"] = null;
-  if (rawPlanRef !== undefined && rawPlanRef !== null) {
+  if (rawPlanRef !== undefined) {
     if (!isRecord(rawPlanRef)) {
       return null;
     }

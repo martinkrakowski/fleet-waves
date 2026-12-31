@@ -446,8 +446,7 @@ function strictOwnerOf(
     (lane) =>
       lane.projectId === ref.projectId &&
       lane.planId === ref.planId &&
-      lane.lane === ref.laneId &&
-      orderPrefixMatches(order.id, lane.lane),
+      lane.lane === ref.laneId,
   );
   return match === undefined ? null : laneKeyOf(match);
 }
@@ -644,7 +643,7 @@ async function scopedMissingUnit(
   }
   const missing: Subdirectory = { state: 'missing' };
   const unit = await unitFactsOf(lane, missing, missing, [], context);
-  return { ...unit, held: null, approvedOrder: null, pathsFree: null };
+  return { ...unit, held: null, pathsFree: null };
 }
 
 interface LaneGroup {

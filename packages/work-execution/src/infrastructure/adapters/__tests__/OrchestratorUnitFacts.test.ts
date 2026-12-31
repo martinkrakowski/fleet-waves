@@ -889,4 +889,31 @@ describe('readUnitFacts', () => {
     expect(cleanFlat.units[0]!.title).toBe(null);
     expect(cleanFlat.units[1]!.briefFiles).toBe(false);
   });
+
+  it('attributes an order by its exact plan reference even when its id lacks the lane prefix', async () => {
+    const scope = { projectId: 'proj-a', planId: 'plan-1' };
+    const scopedBriefs = path.join(root, 'briefs', scope.projectId, scope.planId);
+    await fs.mkdir(scopedBriefs, { recursive: true });
+    await fs.writeFile(path.join(scopedBriefs, 'lane-shared.dispatch.md'), DISPATCH);
+    await fs.writeFile(
+      path.join(scopedBriefs, 'lane-shared.notes.md'),
+      notesText({ title: 'Scoped title', tier: '1', depends: 'none', owned: 'packages/a' }),
+    );
+    const facts = await readUnitFacts({
+      dir: root,
+      lanes: [{ ...scope, lane: 'lane-shared', planTier: 1, merged: false }],
+      approvedOrders: [
+        {
+          id: 'wo-unrelated-id-001',
+          ownedPaths: ['packages/b'],
+          planRef: { ...scope, laneId: 'lane-shared' },
+        },
+      ],
+      openPullRequestFiles: [],
+      sha256: sha256Of,
+    });
+    expect(facts.units).toHaveLength(1);
+    expect(facts.units[0]!.approvedOrder).toBe(true);
+    expect(facts.units[0]!.pathsFree).toBe(true);
+  });
 });
