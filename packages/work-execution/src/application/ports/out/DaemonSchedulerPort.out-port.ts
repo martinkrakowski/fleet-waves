@@ -14,6 +14,13 @@ export type DaemonSchedulerReadCode =
 export type DaemonSchedulerWriteCode = 'written' | 'unchanged' | 'unreadable';
 export type DaemonSchedulerRemoveCode = 'absent' | 'unreadable';
 
+/**
+ * Why the unit directory's lock could not be taken for a change: the wait ran
+ * out (`lock-timeout`) or the lock was refused outright (`lock-refused`). Keys
+ * only — never a raw OS error message, path or stack.
+ */
+export type DaemonSchedulerLockRefusalReason = 'lock-timeout' | 'lock-refused';
+
 /** The two fixed user-scope unit file names (CO6). */
 export const DAEMON_SERVICE_UNIT_KEY = 'fleet-v2-daemon.service';
 export const DAEMON_TIMER_UNIT_KEY = 'fleet-v2-daemon.timer';
@@ -66,6 +73,8 @@ export interface DaemonSchedulerWriteResult {
     readonly service: DaemonSchedulerWriteCode;
     readonly timer: DaemonSchedulerWriteCode;
   };
+  /** Present only when the unit directory's lock could not be taken. */
+  readonly lockRefusalReason?: DaemonSchedulerLockRefusalReason;
 }
 
 export interface DaemonSchedulerRemoveResult {
@@ -79,6 +88,8 @@ export interface DaemonSchedulerRemoveResult {
     readonly service: DaemonSchedulerRemoveCode;
     readonly timer: DaemonSchedulerRemoveCode;
   };
+  /** Present only when the unit directory's lock could not be taken. */
+  readonly lockRefusalReason?: DaemonSchedulerLockRefusalReason;
 }
 
 export interface DaemonSchedulerPort {
