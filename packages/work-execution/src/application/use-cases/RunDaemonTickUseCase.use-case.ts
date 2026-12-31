@@ -1156,7 +1156,7 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
     let outcome: DaemonJobOutcome;
     let timedOut = false;
     try {
-      const remainingMs = Math.max(1, Date.parse(ctx.deadlineIso) - Date.parse(ctx.clock())) + JOB_DEADLINE_GRACE_MS;
+      const remainingMs = this.jobTimeoutMs(ctx, taken.leaseUntilIso);
       outcome = await withTimeout<DaemonJobOutcome>(
         job.pass({ nowIso: startedAtIso, deadlineIso: ctx.deadlineIso }).then(normalizeJobOutcome),
         remainingMs,
@@ -1186,6 +1186,17 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
     return this.run(parsed, outcome, taken.fence, startedAtIso, ctx.clock(), journalled);
   }
 
+  /**
+   * The pass timeout: the deadline plus its grace, but never past the point
+   * where a timed-out pass could no longer renew its still-held lease.
+   */
+  private jobTimeoutMs(ctx: TickContext, leaseUntilIso: string): number {
+    const nowIso = ctx.clock();
+    const deadlineMs = Math.max(1, Date.parse(ctx.deadlineIso) - Date.parse(nowIso)) + JOB_DEADLINE_GRACE_MS;
+    const leaseMs = Date.parse(leaseUntilIso) - Date.parse(nowIso) - LEASE_RELEASE_TIMEOUT_MS;
+    return Math.max(1, Math.min(deadlineMs, leaseMs));
+  }
+
   /** D-DT9: a call whose remaining time is under 2 s is not started. */
   private hasBudget(ctx: TickContext, nowIso: string): boolean {
     if (ctx.state.budgetSpent) {
@@ -1203,7 +1214,10 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
     ctx: TickContext,
     scope: string,
     startedAtIso: string,
-  ): Promise<{ readonly ok: true; readonly fence: number } | { readonly ok: false; readonly outcome: DaemonJobOutcome }> {
+  ): Promise<
+    | { readonly ok: true; readonly fence: number; readonly leaseUntilIso: string }
+    | { readonly ok: false; readonly outcome: DaemonJobOutcome }
+  > {
     const leaseUntilIso = new Date(
       Date.parse(startedAtIso) + Math.min(LANE_RUN_LEASE_MAX_MS, (ctx.request.budgetSeconds + 10) * 1000),
     ).toISOString();
@@ -1236,7 +1250,7 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
       answer = { kind: 'may-have-written' };
     }
     if (answer.kind === 'held') {
-      return { ok: true, fence: decision.lease.fence };
+      return { ok: true, fence: decision.lease.fence, leaseUntilIso };
     }
     if (answer.kind === 'not-written') {
       return { ok: false, outcome: answer.outcome };

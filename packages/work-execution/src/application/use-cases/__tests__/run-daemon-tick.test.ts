@@ -137,6 +137,9 @@ class FakeLease implements Pick<DaemonLeasePort, 'acquire' | 'renew' | 'release'
       return { outcome: 'refused', reason: this.renewRefusal };
     }
     const existing = this.records.get(request.scope);
+    if (existing && Date.parse(request.nowIso) >= Date.parse(existing.leaseUntilIso)) {
+      return { outcome: 'refused', reason: 'lease-expired' };
+    }
     const lease: DaemonLeaseRecord = {
       version: DAEMON_RECORD_VERSION,
       scope: request.scope,
@@ -1417,6 +1420,28 @@ describe('RunDaemonTickUseCase deadlines', () => {
     expect(heldMs).toBeGreaterThanOrEqual(90_000);
     expect(heldMs).toBeLessThanOrEqual(LANE_RUN_LEASE_MAX_MS);
     expect(Date.parse(h.lease.renews[0].leaseUntilIso)).toBeGreaterThan(Date.parse(startedAtIso) + 60_000);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('renews a full-budget job lease before the original lease expires', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const startedAtIso = new Date().toISOString();
+    const h = makeHarness({ nowFn: () => new Date().toISOString() });
+    h.mergePass.runMergePass = () => never<RunMergePassResult>();
+
+    const seen = watch(h.run({ repositories: [repoRef(DIGEST_A)], budgetSeconds: 600 }));
+    await vi.advanceTimersByTimeAsync(600_000);
+
+    expect(seen.result?.jobs.map((job) => [job.outcome, job.reasonCode])).toEqual([
+      ['refused', 'job-timed-out'],
+    ]);
+    expect(h.lease.releases).toHaveLength(0);
+    expect(h.lease.renews).toHaveLength(1);
+    const originalLeaseUntilIso = h.lease.acquires[0].leaseUntilIso;
+    expect(Date.parse(h.lease.renews[0].nowIso)).toBeLessThan(Date.parse(originalLeaseUntilIso));
+    expect(h.lease.records.get(`merge/${DIGEST_A}`)?.leaseUntilIso).toBe(h.lease.renews[0].leaseUntilIso);
+    expect(Date.parse(h.lease.renews[0].leaseUntilIso)).toBeGreaterThan(Date.parse(startedAtIso) + 660_000);
     expect(vi.getTimerCount()).toBe(0);
   });
 
