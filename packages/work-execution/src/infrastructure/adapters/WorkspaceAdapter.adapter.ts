@@ -1330,7 +1330,7 @@ async function openScratchObjects(
   readonly scratch: string;
   readonly objects: string;
   readonly alternate: string;
-  /** The git folder lies in the folder itself, so it is not a linked worktree. */
+  /** Git uses one git folder here, so it is not a linked worktree. */
   readonly ownRepository: boolean;
 } | null> {
   const scratchTemplate = path.join(physicalParent, '.fleet-index.XXXXXX');
@@ -1347,14 +1347,15 @@ async function openScratchObjects(
     return null;
   };
   const store = await executor.run(
-    pinnedLocalGitArgv(worktreePath, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
+    pinnedLocalGitArgv(worktreePath, ['rev-parse', '--path-format=absolute', '--git-common-dir', '--git-dir']),
     { timeoutMs: GIT_TIMEOUT_MS },
   );
   if (store.exitCode !== 0 || store.error !== undefined) {
     return discard();
   }
-  const commonDir = parseOneAbsolutePath(store.stdout);
-  if (commonDir === null) {
+  const lines = typeof store.stdout === 'string' ? stripFinalLineFeed(store.stdout).split('\n') : [];
+  const [commonDir = null, gitDir] = lines.map(parseOneAbsolutePath);
+  if (commonDir === null || gitDir === null || lines.length > 2) {
     return discard();
   }
   const objects = path.join(scratch, 'objects');
@@ -1362,9 +1363,8 @@ async function openScratchObjects(
   if (mkdir.exitCode !== 0 || mkdir.error !== undefined) {
     return discard();
   }
-  // Compared by name: git answers with every link above the folder resolved.
-  const ownRepository =
-    path.basename(commonDir) === '.git' && path.basename(path.dirname(commonDir)) === path.basename(worktreePath);
+  // Only a linked worktree has a git folder apart from the shared one, wherever either of them lies.
+  const ownRepository = gitDir === undefined || gitDir === commonDir;
   return { scratch, objects, alternate: quoteAlternateObjects(path.join(commonDir, 'objects')), ownRepository };
 }
 

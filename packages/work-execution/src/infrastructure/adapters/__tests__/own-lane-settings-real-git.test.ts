@@ -117,6 +117,9 @@ const SETTINGS: Record<string, { readonly set: (lane: Lane, run: string) => void
   'git folder set aside': {
     set: (l, run) => { git(l.lane, 'config', 'filter.x.clean', `${run}; cat`); setGitFolderAside(l); }, control: (l) => { git(l.lane, 'diff', '--name-status'); },
   },
+  'nested repository, git folder set aside': {
+    set: (l, run) => { nestedRepository(l, run); setGitFolderAside(l); }, control: (l) => { git(l.lane, 'status'); },
+  },
   'committed nested repository': {
     set: (l, run) => { nestedRepository(l, run); git(l.lane, 'commit', '-q', '-m', 'nested'); }, control: (l) => { git(l.lane, 'status'); },
   },
