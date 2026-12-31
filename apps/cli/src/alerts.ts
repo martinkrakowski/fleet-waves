@@ -370,13 +370,14 @@ async function tickCommand(io: CliIo, json: boolean, options: AlertsCliOptions):
 async function statusCommand(io: CliIo, json: boolean, options: AlertsCliOptions): Promise<number> {
   const { stateDir, env = process.env } = options;
   if (stateDir === undefined) return refusal(io, json, 'state-dir-missing');
-  const read = await new OwnerAlertStateFileAdapter({ stateDir }).read();
+  const read = await new OwnerAlertStateFileAdapter({ stateDir, readOnly: true }).read();
   if (read.outcome !== 'ok') return refusal(io, json, 'state-unreadable');
   const state = read.state;
   const endpointConfigured = envValue(env, 'FLEET_ALERTS_NTFY_ENDPOINT') !== undefined;
   const tokenFileConfigured = envValue(env, 'FLEET_ALERTS_NTFY_TOKEN_FILE') !== undefined;
   const ntfyConfigured = endpointConfigured && tokenFileConfigured;
-  const alertsEnabled = resolvedAlertsPolicy(options)?.enabled ?? null;
+  const policy = resolvedAlertsPolicy(options);
+  const alertsEnabled = policy?.enabled ?? null;
   const liveness = livenessSettings(env);
   const watched = {
     train: liveness.trainStateDir !== undefined,
@@ -385,7 +386,8 @@ async function statusCommand(io: CliIo, json: boolean, options: AlertsCliOptions
   };
   const activeTopics = OWNER_ALERT_TOPICS.filter((topic) => state.planState.topics[topic].active);
   const result = {
-    outcome: 'ok',
+    outcome: policy === null ? 'refused' : 'ok',
+    ...(policy === null ? { reason: 'installation-invalid' } : {}),
     alertsEnabled,
     ntfyEndpointConfigured: endpointConfigured,
     ntfyTokenFileConfigured: tokenFileConfigured,
