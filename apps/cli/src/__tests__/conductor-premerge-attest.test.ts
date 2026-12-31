@@ -475,6 +475,40 @@ describe('conductor premerge attest refusals (exit 1)', () => {
     }
   });
 
+  it('refuses merge-conflict when pull request is in conflict with base', async () => {
+    const { runtime, calls } = makeRuntime({
+      pullRequest: {
+        outcome: 'found',
+        pullRequest: { number: 7, headSha: HEAD, state: 'open', mergeState: 'blocked', conflicted: true },
+      },
+      ci: ciNotGreen.ci,
+    });
+    const { code, io } = await runAttest(runtime, ['--run', RUN_ID, '--yes']);
+    expect(code).toBe(1);
+    expect(lastOut(io)).toEqual({ outcome: 'refused', reason: 'merge-conflict', runId: RUN_ID });
+    expect(calls.recordedReceipts).toHaveLength(0);
+  });
+
+  it('keeps ci-not-green when conflict state is unknown or false', async () => {
+    const conflictFacts: readonly Record<string, unknown>[] = [
+      { mergeState: 'blocked', conflicted: false },
+      { mergeState: 'blocked' },
+    ];
+    for (const facts of conflictFacts) {
+      const { runtime, calls } = makeRuntime({
+        pullRequest: {
+          outcome: 'found',
+          pullRequest: { number: 7, headSha: HEAD, state: 'open', ...facts },
+        },
+        ci: ciNotGreen.ci,
+      });
+      const { code, io } = await runAttest(runtime, ['--run', RUN_ID, '--yes']);
+      expect(code).toBe(1);
+      expect(lastOut(io)).toEqual({ outcome: 'refused', reason: 'ci-not-green', runId: RUN_ID });
+      expect(calls.recordedReceipts).toHaveLength(0);
+    }
+  });
+
   it('never invokes a getter while snapshotting a getter-backed run', async () => {
     let getterRuns = 0;
     const hostile = Object.defineProperty({}, 'tier', {

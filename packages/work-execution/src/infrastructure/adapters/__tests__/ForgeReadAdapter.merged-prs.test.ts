@@ -280,6 +280,62 @@ describe('listMergedPullRequests: refusal paths', () => {
   });
 });
 
+describe('readPullRequest merge-conflict facts', () => {
+  function prViewJson(fields: Record<string, unknown>): string {
+    return JSON.stringify({
+      baseRefName: 'main',
+      closedAt: null,
+      headRefName: 'fleet/run-example',
+      headRefOid: 'a'.repeat(40),
+      mergeCommit: null,
+      mergedAt: null,
+      isCrossRepository: false,
+      headRepositoryOwner: { login: 'fleet' },
+      number: 7,
+      state: 'OPEN',
+      ...fields,
+    });
+  }
+
+  function adapterAnswering(stdout: string): ForgeReadAdapter {
+    return makeAdapter({ runGh: async () => ok(stdout) });
+  }
+
+  it('returns mergeState blocked and conflicted true when gh reports DIRTY', async () => {
+    const result = await adapterAnswering(prViewJson({ mergeStateStatus: 'DIRTY' })).readPullRequest({
+      ref: { kind: 'number', number: 7 },
+    });
+    expect(result).toMatchObject({ outcome: 'found', pullRequest: { mergeState: 'blocked', conflicted: true } });
+  });
+
+  it('returns conflicted false for CLEAN and BLOCKED', async () => {
+    for (const [status, mergeState] of [
+      ['CLEAN', 'clean'],
+      ['BLOCKED', 'blocked'],
+    ] as const) {
+      const result = await adapterAnswering(prViewJson({ mergeStateStatus: status })).readPullRequest({
+        ref: { kind: 'number', number: 7 },
+      });
+      expect(result, status).toMatchObject({ outcome: 'found', pullRequest: { mergeState, conflicted: false } });
+    }
+  });
+
+  it('returns conflicted undefined when mergeStateStatus is UNKNOWN or absent', async () => {
+    for (const [label, fields] of [
+      ['UNKNOWN', { mergeStateStatus: 'UNKNOWN' }],
+      ['absent', {}],
+    ] as const) {
+      const result = await adapterAnswering(prViewJson(fields)).readPullRequest({
+        ref: { kind: 'number', number: 7 },
+      });
+      expect(result, label).toMatchObject({ outcome: 'found', pullRequest: { mergeState: 'unknown' } });
+      if (result.outcome === 'found') {
+        expect(result.pullRequest.conflicted, label).toBeUndefined();
+      }
+    }
+  });
+});
+
 describe('parseMergedPullRequestsPage', () => {
   it('fails a page whose pageInfo is missing or inconsistent', () => {
     const broken = JSON.stringify({

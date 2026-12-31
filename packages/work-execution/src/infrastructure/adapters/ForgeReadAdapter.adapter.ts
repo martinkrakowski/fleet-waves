@@ -156,6 +156,13 @@ export function parseMergeStateStatus(value: unknown): PullRequestSnapshot['merg
   return 'unknown';
 }
 
+/** DIRTY → true, CLEAN/BEHIND/BLOCKED/UNSTABLE → false, anything else or absent → undefined. */
+function parseMergeConflictStatus(value: unknown): boolean | undefined {
+  if (value === 'DIRTY') return true;
+  if (value === 'CLEAN' || value === 'BEHIND' || value === 'BLOCKED' || value === 'UNSTABLE') return false;
+  return undefined;
+}
+
 function parseHex40(value: unknown): string | null {
   return typeof value === 'string' && HEX_40.test(value) ? value : null;
 }
@@ -216,6 +223,7 @@ export function parsePullRequestView(stdout: string, ref: PullRequestRef): ReadP
   const closedAtIso = parseTimestamp(record.closedAt);
   const mergeCommitSha = parseMergeCommit(record.mergeCommit);
   const mergeState = parseMergeStateStatus(record.mergeStateStatus);
+  const conflicted = parseMergeConflictStatus(record.mergeStateStatus);
   const isCrossRepository = typeof record.isCrossRepository === 'boolean' ? record.isCrossRepository : null;
   const headRepositoryOwner = parseHeadRepositoryOwner(record.headRepositoryOwner);
   if (
@@ -249,6 +257,7 @@ export function parsePullRequestView(stdout: string, ref: PullRequestRef): ReadP
     number,
     state,
     mergeState,
+    ...(conflicted === undefined ? {} : { conflicted }),
     headSha,
     headRef,
     baseRef,
