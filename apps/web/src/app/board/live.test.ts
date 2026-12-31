@@ -511,6 +511,25 @@ describe("loadBoardData", () => {
     }
   });
 
+  it("does not call a board stale for a source that is not set up", async () => {
+    const staleWith = async (reason: string | undefined, complete: boolean) => {
+      const sources = boardSources().map((source) =>
+        source.source === "attention" && reason !== undefined
+          ? { ...source, readAtIso: null, status: "not-read", reason }
+          : source,
+      );
+      const { client } = composedClient(() =>
+        boardEnvelope({ ...validBoard(), complete, sources }),
+      );
+      const result = await loadBoardData(client);
+      return result.status === "listed" ? result.stale : result.reason;
+    };
+    expect(await staleWith("not-configured", false)).toBe(false);
+    expect(await staleWith("unavailable", false)).toBe(true);
+    expect(await staleWith(undefined, false)).toBe(true);
+    expect(await staleWith(undefined, true)).toBe(false);
+  });
+
   it("returns not-read when reader is absent, fallback is returned, payload is malformed, route refuses, or read throws", async () => {
     expectNotRead(
       await loadBoardData(fakeClient()),

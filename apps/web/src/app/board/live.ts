@@ -559,6 +559,16 @@ function readEnvelope(raw: unknown): ParsedEnvelope {
   return readResult(envelope.result);
 }
 
+/**
+ * A source that could not be read makes the board stale. One that is not set up does not: it would do so
+ * for ever. The page names it from `sources` all the same.
+ */
+function isStale(board: BoardViewData): boolean {
+  const unread = board.sources.filter((source) => source.status !== "read");
+  if (unread.length === 0) return !board.complete;
+  return unread.some((source) => source.reason !== "not-configured");
+}
+
 /** Never throws: a failing client or an unreadable answer is `not-read`. */
 export async function loadBoardData(
   client: FleetWebApiClient,
@@ -590,8 +600,5 @@ export async function loadBoardData(
     return { status: "not-read", reason: parsed.reason };
   }
   const board = parsed.board;
-  const stale =
-    board.complete === false ||
-    board.sources.some((source) => source.status !== "read");
-  return { status: "listed", data: board, stale };
+  return { status: "listed", data: board, stale: isStale(board) };
 }
