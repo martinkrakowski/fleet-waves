@@ -852,6 +852,8 @@ export interface FleetCliRuntime {
   readonly coordination: {
     readonly projectProfileRepository: ProjectProfileRepositoryAdapter;
     readonly coordinationRequestRepository: CoordinationRequestRepositoryAdapter;
+    /** The read-only instance `coordination grants-status` lists from; undefined without a state directory. */
+    readonly coordinationRequestReadRepository: CoordinationRequestRepositoryAdapter | undefined;
     readonly orchestratorSessionRepository: OrchestratorSessionRepositoryAdapter;
     readonly decisionTransport: DecisionTransportAdapter;
     readonly observationPublication: ObservationPublicationAdapter;
