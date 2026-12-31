@@ -28,12 +28,15 @@ const request: AdmitBriefRequest = {
   batchIds: [],
 };
 
-function commitRead(): PinnedCommitReadPort {
+function commitRead(withReferences = true): PinnedCommitReadPort {
   return {
     readText: vi.fn(async ({ path }) =>
       path === 'src' ? { status: 'unreadable' as const } : { status: 'read' as const, text: 'export {};\n' }),
     readKind: vi.fn(async () => 'tree' as const),
     commitMentionsToken: vi.fn(async () => 'mentioned' as const),
+    ...(withReferences
+      ? { findReferencingTests: vi.fn(async () => ({ status: 'read' as const, paths: [] })) }
+      : {}),
   };
 }
 
@@ -422,6 +425,14 @@ describe('AdmitBriefUseCase test references', () => {
     expect(find).toHaveBeenCalledTimes(1);
   });
 
+  it('adds no warning when the read port has no reference reader', async () => {
+    const plain = await setup().useCase.execute(owning);
+    const { useCase } = setup({ commitRead: commitRead(false) });
+    const result = await useCase.execute(owning);
+    expect(result).toEqual(plain);
+    expect(result).not.toHaveProperty('warnings');
+  });
+
   it('does not search when the pinned commit answers for no path', async () => {
     const find = vi.fn(async () => ({ status: 'unreadable' as const }));
     const { useCase } = setup({
@@ -758,6 +769,59 @@ describe('AdmitBriefUseCase work on base', () => {
       throw new Error('expected reported findings');
     }
     expect(admitted.warnings).toEqual(report.findings);
+  });
+
+  it('returns existing unlisted-test warnings in testWarnings from reportWorkOnBase without changing outcome or findings', async () => {
+    const dispatch = [
+      '# Work on base',
+      'DEPENDS: none',
+      '## Files',
+      '- `packages/x/src/thing.ts`',
+      '## Required Test Titles',
+      '- `alpha behaviour holds`',
+    ].join('\n');
+    const findTestTitles = vi.fn(async () => ({ status: 'read' as const, titles: [] }));
+    const unlisted = 'packages/x/test/old.test.ts';
+    const withFound = (findReferencingTests: NonNullable<PinnedCommitReadPort['findReferencingTests']>) =>
+      setup({ commitRead: { ...commitRead(), findTestTitles, findReferencingTests } }).useCase;
+
+    const reported = await withFound(vi.fn(async () => ({ status: 'read' as const, paths: [unlisted] })))
+      .reportWorkOnBase(reportRequest(dispatch));
+    expect(reported).toEqual({
+      outcome: 'reported',
+      findings: [],
+      testWarnings: [`test-not-listed: ${unlisted}`],
+    });
+
+    const unreadable = await withFound(vi.fn(async () => ({ status: 'unreadable' as const })))
+      .reportWorkOnBase(reportRequest(dispatch));
+    expect(unreadable).toEqual({
+      outcome: 'reported',
+      findings: [],
+      testWarnings: ['test-reference-check-unreadable'],
+    });
+
+    const throwing = await withFound(vi.fn(async () => {
+      throw new Error('git failed');
+    })).reportWorkOnBase(reportRequest(dispatch));
+    expect(throwing).toEqual({
+      outcome: 'reported',
+      findings: [],
+      testWarnings: ['test-reference-check-unreadable'],
+    });
+
+    const absent = await setup({ commitRead: { ...commitRead(false), findTestTitles } })
+      .useCase.reportWorkOnBase(reportRequest(dispatch));
+    expect(absent).toEqual({
+      outcome: 'reported',
+      findings: [],
+      testWarnings: ['test-reference-check-unreadable'],
+    });
+
+    const noWarnings = await withFound(vi.fn(async () => ({ status: 'read' as const, paths: [] })))
+      .reportWorkOnBase(reportRequest(dispatch));
+    expect(noWarnings).toEqual({ outcome: 'reported', findings: [] });
+    expect(noWarnings).not.toHaveProperty('testWarnings');
   });
 
   it('calls the base readers as methods of the read port', async () => {
