@@ -30,12 +30,16 @@ const SETTLE_RESERVE = 5000;
 type ReadScript =
   | { readonly kind: 'finished'; readonly code: number }
   | { readonly kind: 'running' }
+  /** One answer per read; the last one repeats. */
+  | { readonly kind: 'in-turn'; readonly reads: readonly ReadScript[] }
   | { readonly kind: 'unreachable' }
   | { readonly kind: 'throws' }
   | { readonly kind: 'hangs' }
   | { readonly kind: 'badmac'; readonly code: number }
   | { readonly kind: 'malformed' }
   | { readonly kind: 'died' };
+
+const FINISHED: ReadScript = { kind: 'finished', code: 0 };
 
 const ok = (stdout: string): CommandRunResult => ({ exitCode: 0, signal: null, stdout, stderr: '' });
 const failed = (): CommandRunResult => ({ exitCode: 1, signal: null, stdout: '', stderr: '' });
@@ -83,7 +87,12 @@ class FakeHost implements CommandExecutorPort {
       return running;
     }
     this.reads.push(this.suffixOf(jobRef));
-    const script = this.scripts.get(this.suffixOf(jobRef)) ?? this.defaultRead;
+    const suffix = this.suffixOf(jobRef);
+    let script = this.scripts.get(suffix) ?? this.defaultRead;
+    if (script.kind === 'in-turn') {
+      const read = this.reads.filter((ref) => ref === suffix).length;
+      script = script.reads[Math.min(read, script.reads.length) - 1] ?? this.defaultRead;
+    }
     switch (script.kind) {
       case 'running':
         return running;
@@ -106,6 +115,8 @@ class FakeHost implements CommandExecutorPort {
           .digest('hex');
         return ok(`FINISHED ${T0} ${ended} ${script.code} ${ended} ${mac}\n`);
       }
+      case 'in-turn':
+        throw new Error('a script in turn holds no other one');
     }
   }
 }
@@ -222,29 +233,94 @@ describe('GatePredicateAdapter settle (GATESETTLE)', () => {
     expect(h.host.reads).toEqual(['c0', 'c1', 'c2']);
   });
 
+  it('a short command is waited for only until a read finds it finished, not for the whole window', async () => {
+    const h = harness({ gateSettleMs: 10000 });
+    h.host.scripts.set('c1', { kind: 'in-turn', reads: [{ kind: 'running' }, { kind: 'running' }, FINISHED] });
+    const results = evaluated(await h.adapter.evaluateGatePredicates(h.request(commandsOf(3))));
+    expect(results.filter((r) => r.kind === 'command').map((r) => r.verdict)).toEqual(['pass', 'pass', 'pass']);
+    expect(h.host.reads).toEqual(['c0', 'c1', 'c1', 'c1', 'c2']);
+    expect(h.sleeps.map((s) => s.ms)).toEqual([1000, 1000, 1000, 2000, 1000]);
+  });
+
+  it('a command found finished by the last read of the window is used in the same call', async () => {
+    const h = harness({ gateSettleMs: 10000 });
+    const running = Array.from({ length: 4 }, (): ReadScript => ({ kind: 'running' }));
+    h.host.scripts.set('c0', { kind: 'in-turn', reads: [...running, FINISHED] });
+    const results = evaluated(await h.adapter.evaluateGatePredicates(h.request(commandsOf(1))));
+    expect(results.filter((r) => r.kind === 'command').map((r) => r.verdict)).toEqual(['pass']);
+    expect(h.sleeps.map((s) => s.ms)).toEqual([1000, 1000, 2000, 2000, 4000]);
+  });
+
+  it.each([['unreachable'], ['throws'], ['malformed']] as const)(
+    'a read that ends as "%s" during the window means not finished yet, and a later read still counts',
+    async (kind) => {
+      const h = harness({ gateSettleMs: 10000 });
+      h.host.scripts.set('c0', { kind: 'in-turn', reads: [{ kind }, FINISHED] });
+      const results = evaluated(await h.adapter.evaluateGatePredicates(h.request(commandsOf(1))));
+      expect(results.filter((r) => r.kind === 'command').map((r) => r.verdict)).toEqual(['pass']);
+      expect(h.host.reads).toEqual(['c0', 'c0']);
+    },
+  );
+
+  it('a rest of the window too short for a sleep of its own is added to the last sleep', async () => {
+    const h = harness({ gateSettleMs: 6400 });
+    h.host.scripts.set('c0', { kind: 'running' });
+    const result = await h.adapter.evaluateGatePredicates(h.request(commandsOf(1)));
+    expect(pendingJobs(result).map((j) => j.jobRef)).toEqual([ref('c0')]);
+    expect(h.sleeps.map((s) => s.ms)).toEqual([1000, 1000, 2000, 2400]);
+  });
+
+  it('the time slow reads take counts in the settle window', async () => {
+    const h = harness({ gateSettleMs: 10000 });
+    h.host.scripts.set('c0', { kind: 'running' });
+    const run = h.host.run.bind(h.host);
+    h.host.run = async (argv, options) => {
+      if (argv[0] === 'sh' && argv[3] === 'fleet-gate-poll' && argv[6] === 'read') h.clock.now += 4000;
+      return run(argv, options);
+    };
+    const result = await h.adapter.evaluateGatePredicates(h.request(commandsOf(1)));
+    expect(pendingJobs(result).map((j) => j.jobRef)).toEqual([ref('c0')]);
+    expect(h.host.reads).toEqual(['c0', 'c0']);
+  });
+
+  it('a clock that stands still cannot lengthen the settle past its window', async () => {
+    const slept: number[] = [];
+    const h = harness({
+      gateSettleMs: 10000,
+      gateSleep: async (ms) => {
+        slept.push(ms);
+        if (slept.length > 50) throw new Error('the settle does not end');
+      },
+    });
+    h.host.scripts.set('c0', { kind: 'running' });
+    const result = await h.adapter.evaluateGatePredicates(h.request(commandsOf(1)));
+    expect(pendingJobs(result).map((j) => j.jobRef)).toEqual([ref('c0')]);
+    expect(slept).toEqual([1000, 1000, 2000, 2000, 4000]);
+  });
+
   it('a long command still returns pending after one bounded settle and nothing after it starts', async () => {
     const h = harness({ gateSettleMs: 10000 });
     h.host.scripts.set('c1', { kind: 'running' });
     const result = await h.adapter.evaluateGatePredicates(h.request(commandsOf(3)));
     expect(pendingJobs(result).map((j) => j.jobRef)).toEqual([ref('c1')]);
     expect(h.host.starts).toEqual(['c0', 'c1']);
-    expect(h.host.reads).toEqual(['c0', 'c1']);
-    expect(h.sleeps).toHaveLength(2);
+    expect(h.host.reads).toEqual(['c0', 'c1', 'c1', 'c1', 'c1', 'c1']);
+    expect(h.sleeps.map((s) => s.ms)).toEqual([1000, 1000, 1000, 2000, 2000, 4000]);
   });
 
   it('the settle sleep never exceeds the time left before the pass deadline', async () => {
     const h = harness({ gateSettleMs: 10000, gatePassBudgetMs: 12000 });
     const deadline = BASE_TIME + 12000;
+    h.host.scripts.set('c0', { kind: 'running' });
     const result = await h.adapter.evaluateGatePredicates(h.request(commandsOf(3)));
-    expect(pendingJobs(result).map((j) => j.jobRef)).toEqual([ref('c1')]);
-    expect(h.sleeps).toHaveLength(1);
+    expect(pendingJobs(result).map((j) => j.jobRef)).toEqual([ref('c0')]);
     for (const s of h.sleeps) {
       expect(s.ms).toBeLessThanOrEqual(deadline - s.at - SETTLE_RESERVE);
     }
-    expect(h.sleeps[0]?.ms).toBe(7000);
-    expect(h.clock.now).toBeLessThanOrEqual(deadline);
-    expect(h.host.starts).toEqual(['c0', 'c1']);
-    expect(h.host.reads).toEqual(['c0']);
+    expect(h.sleeps.map((s) => s.ms)).toEqual([1000, 1000, 2000, 2000, 1000]);
+    expect(h.clock.now).toBe(deadline - SETTLE_RESERVE);
+    expect(h.host.starts).toEqual(['c0']);
+    expect(h.host.reads).toHaveLength(5);
   });
 
   it.each([[0], [Number.NaN], [-1], ['10000']])(
@@ -398,47 +474,47 @@ describe('GatePredicateAdapter settle (GATESETTLE)', () => {
     expect(h.host.reads).toEqual(['c0']);
   });
 
-  it('the default sleep is a real timer: the read happens only after gateSettleMs elapses', async () => {
+  it('the default sleep is a real timer: the first read happens only after a whole second', async () => {
     vi.useFakeTimers();
     const h = harness({ gateSettleMs: 10000, defaultSleep: true });
     const pending = h.adapter.evaluateGatePredicates(h.request(commandsOf(1)));
     for (let i = 0; i < 50 && h.host.starts.length === 0; i += 1) {
       await vi.advanceTimersByTimeAsync(0);
     }
-    await vi.advanceTimersByTimeAsync(9000);
+    await vi.advanceTimersByTimeAsync(999);
     expect(h.host.starts).toEqual(['c0']);
     expect(h.host.reads).toHaveLength(0);
-    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(1);
     const results = evaluated(await pending);
     expect(results.filter((r) => r.kind === 'command').map((r) => r.verdict)).toEqual(['pass']);
     expect(h.host.reads).toEqual(['c0']);
   });
 
-  it('an unreachable settle read leaves the started job pending', async () => {
+  it('a job unreachable for the whole settle leaves the started job pending', async () => {
     const h = harness();
     h.host.scripts.set('c0', { kind: 'unreachable' });
     const result = await h.adapter.evaluateGatePredicates(h.request(commandsOf(3)));
     expect(pendingJobs(result).map((j) => j.jobRef)).toEqual([ref('c0')]);
     expect(h.host.starts).toEqual(['c0']);
-    expect(h.sleeps).toHaveLength(1);
+    expect(h.sleeps.reduce((sum, s) => sum + s.ms, 0)).toBe(10000);
   });
 
-  it('a throwing settle read leaves the started job pending', async () => {
+  it('reads that throw for the whole settle leave the started job pending', async () => {
     const h = harness();
     h.host.scripts.set('c0', { kind: 'throws' });
     const result = await h.adapter.evaluateGatePredicates(h.request(commandsOf(3)));
     expect(pendingJobs(result).map((j) => j.jobRef)).toEqual([ref('c0')]);
     expect(h.host.starts).toEqual(['c0']);
-    expect(h.sleeps).toHaveLength(1);
+    expect(h.sleeps.reduce((sum, s) => sum + s.ms, 0)).toBe(10000);
   });
 
-  it('a malformed settle read leaves the started job pending', async () => {
+  it('malformed reads for the whole settle leave the started job pending', async () => {
     const h = harness();
     h.host.scripts.set('c0', { kind: 'malformed' });
     const result = await h.adapter.evaluateGatePredicates(h.request(commandsOf(3)));
     expect(pendingJobs(result).map((j) => j.jobRef)).toEqual([ref('c0')]);
     expect(h.host.starts).toEqual(['c0']);
-    expect(h.sleeps).toHaveLength(1);
+    expect(h.sleeps.reduce((sum, s) => sum + s.ms, 0)).toBe(10000);
   });
 
   it('an unauthenticated finished settle read yields unknown, not pass', async () => {

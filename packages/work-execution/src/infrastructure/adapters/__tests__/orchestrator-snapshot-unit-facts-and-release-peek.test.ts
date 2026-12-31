@@ -114,8 +114,18 @@ function approvedOrderOf(
 }
 
 /** Flush pending microtasks while fake timers are active. */
-async function flushTasks(): Promise<void> {
-  for (let index = 0; index < 20; index += 1) {
+/** Taken before any test fakes the timers. */
+const realSetTimeout = globalThis.setTimeout;
+
+/**
+ * Let real file reads finish until the stand-in was called; the fake clock stays where it is. A
+ * fixed number of turns is not enough on a busy host.
+ */
+async function untilCalled(standIn: { readonly mock: { readonly calls: readonly unknown[] } }): Promise<void> {
+  for (let turn = 0; turn < 2_000 && standIn.mock.calls.length === 0; turn += 1) {
+    await new Promise<void>((resolve) => {
+      realSetTimeout(resolve, 5);
+    });
     await vi.advanceTimersByTimeAsync(0);
   }
 }
@@ -235,7 +245,7 @@ describe('orchestrator snapshot scoped unit facts and release peeks', () => {
       releaseStore: { peekAnyOpenOperation: peek },
       releaseRoot: RELEASE_ROOT,
     }).read();
-    await flushTasks();
+    await untilCalled(peek);
     expect(peek).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(RELEASE_PEEK_TIMEOUT_MS);
     const timedOut = await reading;
@@ -278,7 +288,7 @@ describe('orchestrator snapshot scoped unit facts and release peeks', () => {
       readdir: readdir as unknown as ReleaseStoreFs['readdir'],
     });
     const dirReading = hangingDir.peekAnyOpenOperation({ root: tempDir, action: 'install' });
-    await flushTasks();
+    await untilCalled(readdir);
     expect(readdir).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(RELEASE_STORE_PEEK_TIMEOUT_MS);
     expect(await dirReading).toEqual({ outcome: 'unreadable' });
@@ -290,7 +300,7 @@ describe('orchestrator snapshot scoped unit facts and release peeks', () => {
       readFile: readFile as unknown as ReleaseStoreFs['readFile'],
     });
     const textReading = hangingText.peekAnyOpenOperation({ root: tempDir, action: 'install' });
-    await flushTasks();
+    await untilCalled(readFile);
     expect(readFile).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(RELEASE_STORE_PEEK_TIMEOUT_MS);
     expect(await textReading).toEqual({ outcome: 'unreadable' });
