@@ -619,6 +619,42 @@ describe('forge sync', () => {
     });
   });
 
+  it('forge sync --if-due remembers an attempt whose journal write failed on the next invocation', async () => {
+    const journalFile = join(stateDir, 'forge-sync-journal.json');
+    const dueJournal = JSON.stringify({
+      schemaVersion: 1,
+      atIso: '2020-01-01T00:00:00.000Z',
+      outcome: 'recorded',
+      repositoryCount: 1,
+      problemCount: 0,
+    });
+    writeFileSync(journalFile, dueJournal);
+    const requests: RecordForgeObservationRequest[] = [];
+    const recordForgeObservation = async (request: RecordForgeObservationRequest) => {
+      requests.push(request);
+      // Make the journal unreadable for the write after the forge was read.
+      rmSync(journalFile, { recursive: true, force: true });
+      mkdirSync(journalFile);
+      return { outcome: 'recorded', repositories: [] };
+    };
+    const runtime = {
+      execution: { recordForgeObservation: { recordForgeObservation } },
+      conductor: { halt: { read: CLEAR_HALT } },
+    } as unknown as FleetCliRuntime;
+
+    const first = await forgeSyncIfDue({ ifDue: true }, runtime, { stateDir });
+    expect(first).toMatchObject({ outcome: 'refused', reason: 'journal-write-failed' });
+    expect(requests).toHaveLength(1);
+
+    // The old journal still says the tick is due, but the remembered attempt
+    // stands in for the failed journal write on the next invocation.
+    rmSync(journalFile, { recursive: true, force: true });
+    writeFileSync(journalFile, dueJournal);
+    const second = await forgeSyncIfDue({ ifDue: true }, runtime, { stateDir });
+    expect(second).toMatchObject({ outcome: 'skipped', reason: 'not-due', syncOutcome: null });
+    expect(requests).toHaveLength(1);
+  });
+
   it('forge sync journal keeps the newer run time when an older write arrives last', async () => {
     const newer = {
       atIso: '2026-12-30T10:00:00.000Z',

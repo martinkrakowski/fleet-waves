@@ -5,6 +5,7 @@ import {
   MAX_FORGE_SYNC_MINUTES,
   PLAN_PROJECT_ID_PATTERN,
   RunPeriodicForgeSyncUseCase,
+  decidePeriodicForgeSync,
   pullRequestRefError,
   type PeriodicForgeSyncHaltState,
   type RecordForgeObservationRequest,
@@ -140,6 +141,14 @@ export interface ForgeSyncIfDueOptions {
 }
 
 /**
+ * The time of a tick's own forge read when its journal write failed, per state
+ * directory. The use case remembers its attempt for its own lifetime; a later
+ * invocation builds a fresh use case, so the attempt is kept here until a tick
+ * writes its journal.
+ */
+const rememberedForgeSyncAttempts = new Map<string, string>();
+
+/**
  * One tick of the periodic forge sync behind `forge sync --if-due`: reads the
  * forge only when the journal says the interval elapsed and the conductor is
  * clear, and holds the journal lock from before that read until the journal
@@ -173,9 +182,30 @@ export async function forgeSyncIfDue(
       const useCase = new RunPeriodicForgeSyncUseCase({
         forgeSync: recorder,
         readHaltState: async () => await readSyncHaltState(runtime),
-        readLastRunAtIso: async () => (await readForgeSyncJournal(stateDir))?.atIso ?? null,
+        readLastRunAtIso: async () => {
+          const journalAtIso = (await readForgeSyncJournal(stateDir))?.atIso ?? null;
+          const rememberedAtIso = rememberedForgeSyncAttempts.get(stateDir);
+          if (
+            rememberedAtIso !== undefined &&
+            decidePeriodicForgeSync({
+              haltState: 'clear',
+              nowIso: nowIso(),
+              lastRunAtIso: rememberedAtIso,
+              intervalMinutes: request.intervalMinutes,
+            }).action === 'skip'
+          ) {
+            return rememberedAtIso;
+          }
+          return journalAtIso;
+        },
         recordSyncJournal: async (entry) => {
-          await writeLocked(entry, { nowIso: nowIso() });
+          try {
+            await writeLocked(entry, { nowIso: nowIso() });
+            rememberedForgeSyncAttempts.delete(stateDir);
+          } catch (error: unknown) {
+            rememberedForgeSyncAttempts.set(stateDir, entry.atIso);
+            throw error;
+          }
         },
         nowIso,
       });
