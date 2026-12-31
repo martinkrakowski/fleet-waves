@@ -353,6 +353,15 @@
   },
   {
     "method": "GET",
+    "path": "/v1/plans",
+    "envelope": [
+      "operationId",
+      "code",
+      "result"
+    ]
+  },
+  {
+    "method": "GET",
     "path": "/v1/progress",
     "envelope": [
       "operationId",
