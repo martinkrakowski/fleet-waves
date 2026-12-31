@@ -17,10 +17,35 @@
  * legacy process, and a live legacy process outranks a held lease. A caller
  * that wants to switch drivers acts only on `clear`.
  *
+ * ## The readings are tied to a stable state
+ *
+ * The lease and the legacy probe are read twice and the two readings must
+ * agree. A free lease is reported only when both readings saw the very same
+ * lease record; a lease that changed between the readings (one was taken,
+ * released or renewed) is `unknown`, never `clear`. A reading that cannot be
+ * established at all is `unknown` as well.
+ *
+ * Every probe is followed by a lease read, and the last thing the preflight
+ * does is a lease read. A driver that starts while a probe runs takes the
+ * driver lease, so the lease read that follows the probe sees it and the
+ * verdict is `lease-held` rather than `clear`.
+ *
+ * ## What a `clear` verdict proves
+ *
+ * `clear` is a reading of the state at the last observation, not a promise
+ * about the future. A driver that starts after that last observation is not
+ * seen by this use case. That window is closed by the takeover itself: the
+ * caller claims the driver lease by CAS on the fence this preflight observed
+ * (`lease.fence`, 0 when no lease was ever taken) before it writes, and a
+ * driver that starts in the window takes the lease, moves the fence, and the
+ * claim is refused. A lease this preflight saw as lapsed cannot come back to
+ * life by itself either: the lease rules refuse to renew a lapsed lease.
+ *
  * The preflight is strictly read-only: it reads the lease, the probe and the
  * backlog, and writes nothing.
  */
 
+import { readConductorDriverLease } from '../../domain/lane-run-lease.js';
 import type { ConductorDriverLeaseRecord } from '../../domain/lane-run-lease.js';
 import type { ConductorDriverLeasePort } from '../ports/out/ConductorDriverLeasePort.out-port.js';
 import type {
@@ -42,6 +67,13 @@ export interface DriverTakeoverLeaseFact {
   readonly status: DriverTakeoverLeaseStatus;
   readonly holderId: string | null;
   readonly leaseUntilIso: string | null;
+  /**
+   * The fence of the lease record this preflight observed, 0 when no lease
+   * was ever taken and null when the lease could not be read. A takeover
+   * claims the driver lease by CAS on this fence, so a driver that takes the
+   * lease after the last observation moves it and the claim is refused.
+   */
+  readonly fence: number | null;
 }
 
 /** The legacy probe as the preflight reports it. */
@@ -78,6 +110,13 @@ const UNKNOWN_LEASE: DriverTakeoverLeaseFact = Object.freeze({
   status: 'unknown',
   holderId: null,
   leaseUntilIso: null,
+  fence: null,
+});
+const NO_LEASE: DriverTakeoverLeaseFact = Object.freeze({
+  status: 'none',
+  holderId: null,
+  leaseUntilIso: null,
+  fence: 0,
 });
 const UNKNOWN_LEGACY: DriverTakeoverLegacyFact = Object.freeze({
   status: 'unknown',
@@ -109,17 +148,23 @@ export function decideDriverTakeoverPreflight(facts: DriverTakeoverFacts): Drive
   return 'clear';
 }
 
-/** A lease record the preflight can read: a holder and a lease end, both strings. */
-function isReadableLeaseRecord(value: unknown): value is ConductorDriverLeaseRecord {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
-  const record = value as { readonly holderId?: unknown; readonly leaseUntilIso?: unknown };
-  return typeof record.holderId === 'string' && typeof record.leaseUntilIso === 'string';
+/** True when two readings saw exactly the same lease. */
+function sameLeaseFact(first: DriverTakeoverLeaseFact, second: DriverTakeoverLeaseFact): boolean {
+  return (
+    first.status === second.status &&
+    first.holderId === second.holderId &&
+    first.leaseUntilIso === second.leaseUntilIso &&
+    first.fence === second.fence
+  );
 }
 
 /**
- * Two lease readings of one preflight merged fail-closed: any unknown or held
- * reading outranks a clean one, so a lease renewed between the readings is
- * still seen as held and never hidden.
+ * Two lease readings of one preflight merged fail-closed: a lease that was
+ * held in either reading is held, and a lease that changed between the
+ * readings (taken, released or renewed) is unknown, never free. Only two
+ * readings that saw the same lease record report that lease, so a lease that
+ * appeared or moved while the preflight ran can never leave a `clear`
+ * verdict behind.
  */
 function mergeLeaseFacts(
   first: DriverTakeoverLeaseFact,
@@ -128,9 +173,8 @@ function mergeLeaseFacts(
   if (first.status === 'unknown' || second.status === 'unknown') return UNKNOWN_LEASE;
   if (first.status === 'held') return first;
   if (second.status === 'held') return second;
-  if (first.status === 'expired') return first;
-  if (second.status === 'expired') return second;
-  return { status: 'none', holderId: null, leaseUntilIso: null };
+  if (sameLeaseFact(first, second)) return first;
+  return UNKNOWN_LEASE;
 }
 
 /** One legacy probe observation: the probe result and the reported fact. */
@@ -142,7 +186,9 @@ interface LegacyObservation {
 /**
  * Two legacy probe observations of one preflight merged fail-closed: any
  * unknown or live observation outranks a clear one, so a driver started
- * between the observations is still seen and never hidden.
+ * between the observations is still seen and never hidden. The reported count
+ * is the highest count either observation saw, so the merged fact never
+ * claims fewer processes than were seen.
  */
 function mergeLegacyObservations(first: LegacyObservation, second: LegacyObservation): LegacyObservation {
   if (first.fact.status === 'unknown' || second.fact.status === 'unknown') {
@@ -161,17 +207,21 @@ export class DriverTakeoverPreflightUseCase {
   constructor(private readonly deps: DriverTakeoverPreflightDependencies) {}
 
   /**
-   * Read the three facts and decide; never throws, never writes. The lease
-   * and the legacy probe are read again after the backlog read and both pairs
-   * are merged fail-closed, so a lease renewed or a driver started between
-   * the readings cannot leave the verdict clear.
+   * Read the facts and decide; never throws, never writes.
+   *
+   * The order is the point: every probe is followed by a lease read and the
+   * last observation of the whole preflight is a lease read, so a driver that
+   * starts while a probe runs is seen by the lease read that follows it. The
+   * two lease readings and the two probe readings are merged fail-closed, so
+   * a lease or a driver that changed while the preflight ran leaves a `held`,
+   * `live` or `unknown` verdict and never a `clear` one.
    */
   async execute(): Promise<DriverTakeoverPreflightResult> {
-    const firstLease = await this.readLease();
     const firstLegacy = await this.probeLegacyDriver();
+    const firstLease = await this.readLease();
     const pendingRequests = await this.countPendingRequests();
-    const secondLease = await this.readLease();
     const secondLegacy = await this.probeLegacyDriver();
+    const secondLease = await this.readLease();
     const lease = mergeLeaseFacts(firstLease, secondLease);
     const legacy = mergeLegacyObservations(firstLegacy, secondLegacy);
     const verdict = decideDriverTakeoverPreflight({
@@ -197,14 +247,24 @@ export class DriverTakeoverPreflightUseCase {
     // A clock that cannot be read decides nothing: the lease state is unknown
     // then, with or without a lease record.
     if (nowIso === null) return UNKNOWN_LEASE;
-    if (record === null) return { status: 'none', holderId: null, leaseUntilIso: null };
-    if (!isReadableLeaseRecord(record)) return UNKNOWN_LEASE;
-    const leaseUntilMs = Date.parse(record.leaseUntilIso);
+    if (record === null) return NO_LEASE;
+    // The lease record is read by the shared domain reader: exactly the four
+    // keys, version 1, a valid holder id, a positive fence and a zoned ISO
+    // end. A record with a missing, extra or reserved key, a wrong type or an
+    // unparsable time is unknown, never an expired lease.
+    const parsed = readConductorDriverLease(record);
+    if (!parsed.ok) return UNKNOWN_LEASE;
+    const leaseUntilMs = Date.parse(parsed.record.leaseUntilIso);
     const nowMs = Date.parse(nowIso);
     // A timestamp that does not parse is unknown, never an expired lease.
     if (Number.isNaN(leaseUntilMs) || Number.isNaN(nowMs)) return UNKNOWN_LEASE;
     const status = leaseUntilMs > nowMs ? 'held' : 'expired';
-    return { status, holderId: record.holderId, leaseUntilIso: record.leaseUntilIso };
+    return {
+      status,
+      holderId: parsed.record.holderId,
+      leaseUntilIso: parsed.record.leaseUntilIso,
+      fence: parsed.record.fence,
+    };
   }
 
   /** The current time, or null when it cannot be read or does not parse. */
