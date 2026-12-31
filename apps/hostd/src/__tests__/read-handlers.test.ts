@@ -433,6 +433,7 @@ describe('gate.list handler', () => {
     const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);', jobDir], { stdio: 'ignore' });
     const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
     const clock = vi.spyOn(Date, 'now');
+    let killCalls: typeof kill.mock.calls = [];
     try {
       writeFileSync(path.join(jobDir, 'pid'), `${child.pid}\n`);
       const list = createGateListHandler({ config: configFor([], root) });
@@ -456,14 +457,17 @@ describe('gate.list handler', () => {
       expect(entries(past)).toEqual([
         { jobRef: `${p}-c1`, state: 'timed-out', start: deadline - 100, deadline, runId: 'run-1' },
       ]);
+      process.kill(process.pid, 0);
     } finally {
       clock.mockRestore();
+      killCalls = [...kill.mock.calls];
       kill.mockRestore();
       child.kill('SIGKILL');
     }
     expect(existsSync(path.join(jobDir, 'timed-out'))).toBe(false);
     // Nothing but an existence probe: no group is signalled and no process gets a signal.
-    expect(kill.mock.calls.filter(([pid, signal]) => pid < 0 || (signal !== undefined && signal !== 0))).toEqual([]);
+    expect(killCalls).toContainEqual([process.pid, 0]);
+    expect(killCalls.filter(([pid, signal]) => pid < 0 || (signal !== undefined && signal !== 0))).toEqual([]);
   });
 
   it('past the deadline gate.list keeps finished, lost, and skipped entries intact', async () => {
