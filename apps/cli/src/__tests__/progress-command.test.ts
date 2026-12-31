@@ -2,7 +2,7 @@
 // command path through `runCli`, and the typed result on stdout. Every test
 // asserts both the exit code and the output, so a constant or identity stub
 // cannot pass.
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -30,6 +30,7 @@ const WORK_ORDER_ID = 'wo-example-1';
 const dirs: string[] = [];
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   while (dirs.length > 0) {
     rmSync(dirs.pop()!, { recursive: true, force: true });
   }
@@ -257,7 +258,22 @@ describe('fleet-v2 progress', () => {
     const read = await cli(['--state-dir', stateDir, 'progress', '--project', 'project-a', '--now', NOW, '--json'], runtime);
     expect(read.code).toBe(0);
     expect(JSON.parse(read.stdout).outcome).toBe('read');
+    expect(read.stdout).toContain('plan-a');
     expect(snapshotFiles(stateDir)).toEqual(before);
+  });
+
+  it('progress --help exits 0 while the installation file is invalid', async () => {
+    const stateDir = tempStateDir();
+    const bad = join(stateDir, 'invalid-installation.json');
+    writeFileSync(bad, '{ definitely not json');
+    vi.stubEnv('FLEET_INSTALLATION_FILE', bad);
+    for (const argv of [['progress', '--help'], ['progress', '-h'], ['progress', 'help']]) {
+      const help = await cli(argv);
+      expect(help.code, argv.join(' ')).toBe(0);
+      expect(help.stdout, argv.join(' ')).toContain('Usage: fleet-v2 progress');
+      expect(help.stderr, argv.join(' ')).toBe('');
+      expect(help.stdout, argv.join(' ')).not.toContain('installation invalid');
+    }
   });
 
   it('defaults to every project profile ordered by display name and truncates at 100', async () => {

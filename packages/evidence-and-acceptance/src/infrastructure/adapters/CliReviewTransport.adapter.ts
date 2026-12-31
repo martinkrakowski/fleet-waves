@@ -22,7 +22,7 @@ import type {
   RunIndependentReviewRequest,
 } from '../../application/ports/out/IndependentReviewPort.out-port.js';
 import { chunkLongLines, longLineNoteFor } from '../../domain/review-input.js';
-import { reservedScopeWithoutExtracts } from '../../domain/review-reserved-scope.js';
+import { reservedScopeWithoutExtracts, reservedScopeWithoutGoal } from '../../domain/review-reserved-scope.js';
 import { kindInstructionSections } from './review-prompt-builder.js';
 import { readReviewDiff, resolveReviewBase } from './ReviewBaseGuard.js';
 import { UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
@@ -507,18 +507,25 @@ function buildAndValidateCliPrompt(
     return isAgy ? `${AGY_NO_SHELL_PREAMBLE}\n\n${basePrompt}` : basePrompt;
   };
   const overCap = (text: string): boolean => Buffer.byteLength(text, 'utf8') > maxPromptBytes;
-  // The fix diff, the reserved scope and the left-out-work rule are extra context: they never push a prompt over the cap.
+  // The goal, the fix diff, the reserved scope and the left-out-work rule are
+  // extra context: they never push a prompt over the cap.
+  let scope = request.reservedScope;
   let prompt = promptWith(fixDiff);
-  if (fixDiff !== null && overCap(prompt)) {
-    prompt = promptWith(null);
+  // The goal goes first and alone, while the fix diff and the other extracts stay.
+  if (overCap(prompt) && scope?.goal !== undefined) {
+    scope = reservedScopeWithoutGoal(scope);
+    prompt = promptWith(fixDiff, { ...request, reservedScope: scope });
   }
-  // The optional extracts go first, so a tier 2 review keeps its questions.
-  const scopeWithoutExtracts = reservedScopeWithoutExtracts(request.reservedScope);
-  if (request.reservedScope !== undefined && overCap(prompt)) {
+  if (overCap(prompt) && fixDiff !== null) {
+    prompt = promptWith(null, { ...request, reservedScope: scope });
+  }
+  // The optional extracts go next, so a tier 2 review keeps its questions.
+  const scopeWithoutExtracts = reservedScopeWithoutExtracts(scope);
+  if (overCap(prompt) && scope !== undefined) {
     prompt = promptWith(null, { ...request, reservedScope: scopeWithoutExtracts });
   }
   // The questions go only when the prompt is still over the cap with no extract left.
-  if (scopeWithoutExtracts !== undefined && overCap(prompt)) {
+  if (overCap(prompt) && scopeWithoutExtracts !== undefined) {
     prompt = promptWith(null, { ...request, reservedScope: undefined });
   }
   if (request.kind === 'brief-check' && overCap(prompt)) {

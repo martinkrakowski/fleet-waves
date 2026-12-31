@@ -40,6 +40,7 @@ import type {
 import type { SessionStartGate } from '../../../ports/in/AdvanceLaneRunPort.in-port.js';
 import { AdvanceLaneRunUseCase, type AdvanceLaneRunDependencies } from '../../AdvanceLaneRunUseCase.use-case.js';
 import { MAX_READ_RECEIPT_FINDINGS } from '../review-fix.js';
+import { SessionStartSpacing } from '../session-start-gate.js';
 
 const RUN_ID = 'run-01JB0000000000000000000000';
 const NOW = '2026-10-27T10:00:00.000Z';
@@ -124,11 +125,20 @@ interface HarnessOptions {
   readonly priorFindings?: number;
   /** Minutes of an unreachable reviewer before the run parks; the default window when absent. */
   readonly windowMinutes?: number;
+  /** `policy.conductor.codeReviewBesideBriefCheck`. */
+  readonly beside?: boolean;
+  /** The tools of the two review seats; `opencode` for both when absent. */
+  readonly reviewTools?: readonly [string, string];
 }
 
 async function harnessOf(options: HarnessOptions = {}) {
   const round = options.priorFindings === undefined ? 0 : 1;
-  const attempts = round === 0 ? [attemptAt('attempt-1', HEAD_A)] : [attemptAt('attempt-1', HEAD_A), attemptAt('attempt-2', HEAD_B)];
+  const { reviewTools } = options;
+  const attempts = (round === 0 ? [attemptAt('attempt-1', HEAD_A)] : [attemptAt('attempt-1', HEAD_A), attemptAt('attempt-2', HEAD_B)])
+    .map((attempt): AttemptRecord => reviewTools === undefined ? attempt : {
+      ...attempt,
+      seatPlan: { ...attempt.seatPlan!, review: attempt.seatPlan!.review.map((seat, index) => ({ ...seat, tool: reviewTools[index]! })) },
+    });
   const head = round === 0 ? HEAD_A : HEAD_B;
   const runRepo = new LaneRunRepositoryAdapter();
   const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
@@ -171,7 +181,7 @@ async function harnessOf(options: HarnessOptions = {}) {
   const fakes = {
     reserve: async (): Promise<ReviewJobReserveResult> => ({ outcome: 'reserved' }),
     start: async (_job: ReviewJob): Promise<ReviewJobStartResult> => ({ outcome: 'started', ...TIMES }),
-    status: async (): Promise<ReviewJobStatusResult> => ({ state: 'running', ...TIMES }),
+    status: async (_requestId: string): Promise<ReviewJobStatusResult> => ({ state: 'running', ...TIMES }),
     /** Each receipt read takes the next answer; the last one stays. */
     receipts: [async () => ({ outcome: 'not-found' })] as ((request: FindReviewReceiptRequest) => Promise<FindReviewReceiptResult>)[],
     review: async (_request: ReviewRequest): Promise<ReviewRequestResult> => ({ outcome: 'unknown', reason: 'delegate-failed' }),
@@ -255,6 +265,9 @@ async function harnessOf(options: HarnessOptions = {}) {
       },
     },
     ...(options.detached === undefined ? {} : { detachedReviews: options.detached }),
+    ...(options.beside === undefined
+      ? {}
+      : { codeReviewBesideBriefCheck: options.beside, evaluateAttemptGate: { evaluateAttemptGate: async () => ({ verdict: 'pending' }) as never } }),
     ...(options.windowMinutes === undefined ? {} : { reviewSeatUnavailableWindowMinutes: options.windowMinutes }),
     ...(options.jobs === false
       ? {}
@@ -270,7 +283,7 @@ async function harnessOf(options: HarnessOptions = {}) {
             },
             status: async ({ requestId }) => {
               statusReads.push(requestId);
-              return fakes.status();
+              return fakes.status(requestId);
             },
           },
         }),
@@ -307,14 +320,14 @@ async function harnessOf(options: HarnessOptions = {}) {
       }
       await journal({ ...laneRunIntentEntry(newUlid(), RUN_ID, built.key, null, NOW), mode, expectedRevision: 1 });
     },
-    advance: async (nowIso = LATER, startGate?: SessionStartGate) => {
+    advance: async (nowIso = LATER, startGate?: SessionStartGate, halted = false) => {
       const held = (await runRepo.get(RUN_ID))!.lease!;
       const until = new Date(Date.parse(nowIso) + 5 * 60_000).toISOString();
       if (Date.parse(held.leaseUntilIso) <= Date.parse(nowIso)) {
         await runRepo.acquireLease(RUN_ID, { holderId: HOLDER, observedFence: held.fence, leaseUntilIso: until, nowIso });
       }
       const { fence } = (await runRepo.get(RUN_ID))!.lease!;
-      return new AdvanceLaneRunUseCase(deps).advanceLaneRun({ runId: RUN_ID, lease: { holderId: HOLDER, fence }, halted: false, nowIso, ...(startGate === undefined ? {} : { startGate }) });
+      return new AdvanceLaneRunUseCase(deps).advanceLaneRun({ runId: RUN_ID, lease: { holderId: HOLDER, fence }, halted, nowIso, ...(startGate === undefined ? {} : { startGate }) });
     },
   };
 }
@@ -737,6 +750,165 @@ describe('detached reviews', () => {
         harness.fakes.status = finished(exit);
         expect(await harness.advance()).toMatchObject({ outcome });
       }
+    });
+  });
+
+  describe('the code review beside a running brief check (policy.conductor.codeReviewBesideBriefCheck)', () => {
+    const BESIDE = { detached: true, beside: true, reviewTools: ['api', 'api'] } as const;
+    const kindsOf = (harness: Harness): string[] => harness.started.map((job) => job.kind);
+    const statesOf = async (harness: Harness) => (await harness.entries()).flatMap((entry) => (entry.kind === 'conduct' ? [entry.state] : []));
+    const reasonsOf = async (harness: Harness) =>
+      (await harness.entries()).flatMap((entry) => (entry.kind === 'result' ? [`${entry.key} ${entry.reasonCode}`] : []));
+
+    /** Ends the reviews of the named kinds with these verdicts; the others keep running. */
+    function answer(harness: Harness, verdicts: Partial<Record<ReviewStep, Verdict>>): void {
+      harness.fakes.receipts = [
+        async (request) => {
+          const kind = harness.started.find((job) => job.requestId === request.requestId)?.kind as ReviewStep;
+          const verdict = verdicts[kind];
+          return verdict === undefined
+            ? { outcome: 'not-found' }
+            : receiptAnswer(kind, verdict, verdict === 'failed' ? [finding('src/a.ts')] : [])(request);
+        },
+      ];
+    }
+
+    it.each(['gating', 'brief-check'] as const)('starts the code review in the step that starts the brief check (%s), and neither twice', async (state) => {
+      const harness = await harnessOf({ ...BESIDE, state });
+      await harness.advance(NOW);
+      expect(kindsOf(harness)).toEqual(['brief-check', 'code-review']);
+      expect(harness.reserved.map(({ requestId }) => requestId)).toEqual(harness.started.map(({ requestId }) => requestId));
+      await expectNothingWritten(harness, async () => {
+        expect(await harness.advance(at(60))).toEqual(PENDING);
+        expect(await harness.advance(at(120))).toEqual(PENDING);
+      });
+      expect(harness.started).toHaveLength(2);
+      expect(harness.inline).toEqual([]);
+    });
+
+    it.each([
+      ['without the key', { ...BESIDE, beside: false }],
+      ['with two seats that open their session in the worktree', { ...BESIDE, reviewTools: ['opencode', 'opencode'] }],
+    ] as const)('starts only the brief check %s', async (_label, options) => {
+      const harness = await harnessOf({ ...options, state: 'gating' });
+      await harness.advance(NOW);
+      await harness.advance(at(60));
+      expect(kindsOf(harness)).toEqual(['brief-check']);
+    });
+
+    it('starts the code review in a later step when no slot was free, while the brief check still runs', async () => {
+      const harness = await harnessOf({ ...BESIDE, state: 'gating' });
+      const { reserve } = harness.fakes;
+      harness.fakes.reserve = async () => (harness.started.length === 0 ? { outcome: 'reserved' } : { outcome: 'full' });
+      await harness.advance(NOW);
+      expect(await harness.advance(at(60))).toEqual(PENDING);
+      expect(kindsOf(harness)).toEqual(['brief-check']);
+      harness.fakes.reserve = reserve;
+      expect(await harness.advance(at(120))).toEqual(PENDING);
+      expect(kindsOf(harness)).toEqual(['brief-check', 'code-review']);
+    });
+
+    it('waits for no session start beside a running brief check and takes the next free one', async () => {
+      const harness = await harnessOf({ ...BESIDE, state: 'gating' });
+      harness.deps = { ...harness.deps, sleep: async () => { throw new Error('the step must not wait'); } };
+      const gate = new SessionStartSpacing(20_000, null);
+      await harness.advance(NOW, gate);
+      await harness.advance(at(10), gate);
+      expect(kindsOf(harness)).toEqual(['brief-check']);
+      await harness.advance(at(20), gate);
+      expect(kindsOf(harness)).toEqual(['brief-check', 'code-review']);
+    });
+
+    it('starts nothing beside a brief check that itself waits for a slot', async () => {
+      const harness = await harnessOf({ ...BESIDE, state: 'gating' });
+      harness.fakes.reserve = async () => ({ outcome: 'full' });
+      await harness.advance(NOW);
+      expect(harness.reserved).toHaveLength(1);
+      expect(harness.started).toEqual([]);
+    });
+
+    it('a brief check that fails waits for its code review, and one fix round carries both', async () => {
+      const harness = await harnessOf({ ...BESIDE, state: 'brief-check' });
+      await harness.advance(NOW);
+      answer(harness, { 'brief-check': 'failed' });
+      expect(await harness.advance(at(60))).toEqual(PENDING);
+      answer(harness, { 'brief-check': 'failed', 'code-review': 'failed' });
+      await harness.advance(at(120));
+      await harness.advance(at(180));
+      expect((await reasonsOf(harness)).sort()).toEqual([`${keyOf('brief-check')} review-failed`, `${keyOf('code-review')} review-failed`]);
+      expect(await harness.advance(at(240))).toEqual({ outcome: 'entered', state: 'fixing' });
+      expect(harness.started).toHaveLength(2);
+    });
+
+    it.each(['gating', 'brief-check'] as const)('two worktree seats: the code review starts in the step that reads the failed brief check (%s)', async (state) => {
+      const harness = await harnessOf({ ...BESIDE, reviewTools: ['opencode', 'opencode'], state });
+      await harness.advance(NOW);
+      answer(harness, { 'brief-check': 'failed' });
+      expect(await harness.advance(at(60))).toMatchObject({ outcome: 'acted', step: 'brief-check', reasonCode: 'review-failed' });
+      expect(kindsOf(harness)).toEqual(['brief-check', 'code-review']);
+      expect(await harness.advance(at(120))).toEqual(PENDING);
+    });
+
+    it('a passed code review never lets the run go on without a passed brief check', async () => {
+      for (const briefCheck of ['failed', undefined] as const) {
+        const harness = await harnessOf({ ...BESIDE, state: 'brief-check' });
+        await harness.advance(NOW);
+        answer(harness, { 'code-review': 'passed', ...(briefCheck === undefined ? {} : { 'brief-check': briefCheck }) });
+        for (let step = 1; step <= 4 && !(await statesOf(harness)).includes('fixing'); step += 1) {
+          await harness.advance(at(step * 60));
+        }
+        expect(await statesOf(harness)).toEqual(briefCheck === 'failed' ? ['brief-check', 'fixing'] : ['brief-check']);
+        expect(harness.started).toHaveLength(2);
+      }
+    });
+
+    it('both passed: the run goes through its code-review state to accepting without another review', async () => {
+      const harness = await harnessOf({ ...BESIDE, state: 'brief-check' });
+      await harness.advance(NOW);
+      answer(harness, { 'brief-check': 'passed', 'code-review': 'passed' });
+      for (let step = 1; step <= 4; step += 1) {
+        await harness.advance(at(step * 60));
+      }
+      expect(await statesOf(harness)).toEqual(['brief-check', 'code-review', 'accepting']);
+      expect(harness.started).toHaveLength(2);
+    });
+
+    it('a code review whose job died is not asked again beside the brief check, and does not park the run', async () => {
+      const harness = await harnessOf({ ...BESIDE, state: 'brief-check', windowMinutes: 1 });
+      await harness.advance(NOW);
+      await harness.saveRecord({
+        reviewTransportRetry: { step: 'code-review', head12: HEAD_A.slice(0, 12), count: 3, nextRetryAtIso: NOW, firstBusyAtIso: NOW },
+      });
+      const code = harness.started[1]!.requestId;
+      harness.fakes.status = async (requestId) => ({ state: requestId === code ? 'died' : 'running', ...TIMES });
+      expect(await harness.advance(at(600))).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
+      expect(await harness.advance(at(660))).toEqual(PENDING);
+      expect(harness.started).toHaveLength(2);
+      expect((await harness.record()).parked).toBeNull();
+    });
+
+    it('starts nothing beside a brief check whose retry waits for a slot', async () => {
+      const harness = await harnessOf({ ...BESIDE, state: 'brief-check' });
+      harness.fakes.reserve = async () => (harness.started.length === 0 ? { outcome: 'reserved' } : { outcome: 'full' });
+      await harness.advance(NOW);
+      harness.fakes.status = finished({ kind: 'no-receipt', reason: 'review-unavailable', detail: null });
+      expect(await harness.advance(at(60))).toMatchObject({ outcome: 'acted', reasonCode: 'review-no-receipt' });
+      const asked = harness.reserved.length;
+      expect(await harness.advance(at(120))).toEqual(PENDING);
+      expect(harness.reserved).toHaveLength(asked + 1);
+      expect(kindsOf(harness)).toEqual(['brief-check']);
+    });
+
+    it.each(['force', 'graceful', 'halt'] as const)('starts no code review in a run under a %s', async (mode) => {
+      const harness = await harnessOf({ ...BESIDE, state: 'gating' });
+      harness.fakes.reserve = async () => (harness.started.length === 0 ? { outcome: 'reserved' } : { outcome: 'full' });
+      await harness.advance(NOW);
+      harness.fakes.reserve = async () => ({ outcome: 'reserved' });
+      if (mode !== 'halt') {
+        await harness.requestStop(mode);
+      }
+      await harness.advance(at(60), undefined, mode === 'halt');
+      expect(kindsOf(harness)).toEqual(['brief-check']);
     });
   });
 

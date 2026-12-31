@@ -93,7 +93,7 @@ import { workOrderCommands } from './commands/work-order.js';
 import { briefCommands } from './commands/brief.js';
 import { capacityCommands } from './commands/capacity.js';
 import { attemptCommands } from './commands/attempt.js';
-import { forgeCommands } from './commands/forge.js';
+import { forgeCommands, forgeSyncIfDue, decodeForgeSyncIfDue } from './commands/forge.js';
 import { evidenceCommands } from './commands/evidence.js';
 import { knowledgeCommands } from './commands/knowledge.js';
 import { coordinationCommands } from './commands/coordination.js';
@@ -106,7 +106,7 @@ import { releaseCommands } from './release.js';
 import { cutoverCommands } from './commands/cutover.js';
 import { scorecardCommands } from './commands/scorecard.js';
 import { spendCommands } from './commands/spend.js';
-import { progressCommand } from './commands/progress.js';
+import { progressCommand, progressHelpRequested, PROGRESS_HELP } from './commands/progress.js';
 import { laneCommand } from './commands/lane.js';
 import { tuiCommand, type TuiCommandOptions } from './tui/command.js';
 import { todoCommand, type TodoCliOptions } from './todo.js';
@@ -299,8 +299,8 @@ const EXACT_PAYLOAD_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
   'questions expire': new Set(),
   'questions acknowledge': new Set(['positional', 'by']),
   'questions wait': new Set(['positional', 'max', 'interval']),
-  // `forge sync` reads exactly these two flags; the handler decodes them.
-  'forge sync': new Set(['project', 'pr']),
+  // `forge sync` reads exactly these flags; the handler decodes them.
+  'forge sync': new Set(['project', 'pr', 'ifDue', 'intervalMinutes']),
   'coordination grants-status': new Set(['project', 'warnDays', 'nowIso']),
 };
 
@@ -536,6 +536,19 @@ function canaryExitCode(result: object, outcome: string): number {
   const code = 'signalExitCode' in result ? result.signalExitCode : null;
   if (code === 129 || code === 130 || code === 143) return code;
   return SUCCESS_OUTCOMES.has(outcome) ? 0 : 1;
+}
+
+/** `forge sync --if-due`: a skip that is not due or halted completes, as does a recorded run; all else is 1. */
+function forgeSyncIfDueExitCode(result: unknown): number {
+  if (typeof result !== 'object' || result === null) return 1;
+  const { outcome, reason, syncOutcome } = result as {
+    readonly outcome?: unknown;
+    readonly reason?: unknown;
+    readonly syncOutcome?: unknown;
+  };
+  if (outcome === 'skipped' && (reason === 'not-due' || reason === 'halted')) return 0;
+  if (outcome === 'ran' && syncOutcome === 'recorded') return 0;
+  return 1;
 }
 
 /**
@@ -1332,7 +1345,7 @@ Commands:
   attempt dispatch|reconcile|stop|collect|usage|fix|next-seat|accept|auto-merge|cancel-prepared|explain
   forge execute
   forge threads list|reply|resolve --repository owner/repo --pull-request-number <n> [--thread-id <id>] [--body-file <path>] [--yes]
-  forge sync [--project <id>] [--pr <owner/repo>#<n>]
+  forge sync [--project <id>] [--pr <owner/repo>#<n>] [--if-due] [--interval-minutes <n>]
   evidence request-verification|record-verification|request-review|record-review|disposition|assess|inspect
   knowledge capture-notes|check-claim|decide|publish|propose-context|select-context|candidates|record-reuse|supersede
   decisions report --consumer knowledge-ranking
@@ -1621,6 +1634,12 @@ export async function runCli(
         stateDir: sentinelOptions?.stateDir ?? stateDir,
       });
     }
+    // `progress --help` needs no runtime: answer it before composing one, so an
+    // invalid installation file cannot turn a help request into a usage error.
+    if (group === 'progress' && progressHelpRequested(restArgv.slice(1))) {
+      io.stdout(`${PROGRESS_HELP}\n`);
+      return 0;
+    }
     // The alerts group composes only the alert state store, attention store and ntfy adapter;
     // it never composes the runtime or takes the conductor driver lock.
     if (group === 'alerts') {
@@ -1716,6 +1735,18 @@ export async function runCli(
     if (tableCommand === null) {
       return 2;
     }
+    // `forge sync` parses and validates its flags before composing the runtime,
+    // so a malformed option is a usage error that reads neither the installation
+    // nor the state.
+    let forgeSyncPayload: Payload | undefined;
+    if (group === 'forge' && tableCommand?.subcommand === 'sync') {
+      const payload = parseFlags(tableCommand.rest);
+      refuseUnknownKeys('forge sync', payload);
+      if (Object.hasOwn(payload, 'ifDue') || Object.hasOwn(payload, 'intervalMinutes')) {
+        decodeForgeSyncIfDue(payload);
+      }
+      forgeSyncPayload = payload;
+    }
     // Composing a runtime creates a missing state directory, so this read-only
     // listing refuses one before anything is composed.
     if (
@@ -1810,7 +1841,7 @@ export async function runCli(
       (group === 'cutover' && subcommand === 'shadow') ||
       (group === 'forge' && subcommand === 'threads') ||
       (group === 'owner-items' && (subcommand === 'resolve' || subcommand === 'withdraw'));
-    const payload = parseFlags(rest, {
+    const payload = forgeSyncPayload ?? parseFlags(rest, {
       allowPositional,
       rejectDuplicateFlags: group === 'scorecard',
       singleJson: group === 'questions',
@@ -1832,6 +1863,17 @@ export async function runCli(
       const result = await withdrawOwnerItem(payload, activeRuntime, io, ownerItemsOptions ?? {});
       io.stdout(`${JSON.stringify(result)}\n`);
       return exitCodeForResult(result, group, subcommand);
+    }
+    // `forge sync --if-due` is intercepted before the table handler so it can
+    // run the periodic tick with the state directory and its own exit codes.
+    if (
+      group === 'forge' &&
+      subcommand === 'sync' &&
+      (Object.hasOwn(payload, 'ifDue') || Object.hasOwn(payload, 'intervalMinutes'))
+    ) {
+      const result = await forgeSyncIfDue(payload, activeRuntime, { stateDir });
+      io.stdout(`${JSON.stringify(result)}\n`);
+      return forgeSyncIfDueExitCode(result);
     }
     const result = await handler(payload, activeRuntime, io);
     // Line-oriented outputs (`knowledge candidates`, `decisions report`)
