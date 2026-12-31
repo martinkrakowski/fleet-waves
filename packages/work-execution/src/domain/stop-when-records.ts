@@ -33,7 +33,6 @@ export interface StopWhenRecord {
   readonly createdAtIso: string;
   readonly firedAtIso: string | null;
   readonly claimedAtIso?: string | null;
-  readonly claimExpiresAtIso?: string;
 }
 
 export type StopWhenReadResult =
@@ -159,12 +158,11 @@ function isValidFiredAt(state: StopWhenState, firedAtIso: unknown): boolean {
 /** Never throws: exact keys, valid target and condition, safe id, states and timestamps. */
 export function readStopWhenRecord(raw: unknown): StopWhenReadResult {
   try {
-    const exact = readExactDataRecord(raw, RECORD_KEYS, ['claimedAtIso', 'claimExpiresAtIso']);
+    const exact = readExactDataRecord(raw, RECORD_KEYS, ['claimedAtIso']);
     if (exact === null) {
       return {
         ok: false,
-        reason:
-          'StopWhen record must have the seven required fields and only optional claim fields',
+        reason: 'StopWhen record must have the seven required fields and only an optional claimedAtIso',
       };
     }
     if (exact.version !== 1) {
@@ -194,18 +192,6 @@ export function readStopWhenRecord(raw: unknown): StopWhenReadResult {
     if (hasClaim && exact.claimedAtIso !== null && !isZonedIsoDateTime(exact.claimedAtIso)) {
       return { ok: false, reason: 'StopWhen claimedAtIso must be null or a zoned ISO time' };
     }
-    const hasClaimExpiry = Object.hasOwn(exact, 'claimExpiresAtIso');
-    if (hasClaimExpiry) {
-      if (typeof exact.claimedAtIso !== 'string') {
-        return {
-          ok: false,
-          reason: 'StopWhen claimExpiresAtIso requires a claimedAtIso time',
-        };
-      }
-      if (!isZonedIsoDateTime(exact.claimExpiresAtIso)) {
-        return { ok: false, reason: 'StopWhen claimExpiresAtIso must be a zoned ISO time' };
-      }
-    }
     return {
       ok: true,
       record: {
@@ -217,7 +203,6 @@ export function readStopWhenRecord(raw: unknown): StopWhenReadResult {
         createdAtIso: exact.createdAtIso,
         firedAtIso: exact.firedAtIso as string | null,
         ...(hasClaim ? { claimedAtIso: exact.claimedAtIso as string | null } : {}),
-        ...(hasClaimExpiry ? { claimExpiresAtIso: exact.claimExpiresAtIso as string } : {}),
       },
     };
   } catch {

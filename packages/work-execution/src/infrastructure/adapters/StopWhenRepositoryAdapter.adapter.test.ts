@@ -57,11 +57,19 @@ function storedFile(dir: string): string {
   return join(dir, 'stop-when.json');
 }
 
+function claimsFile(dir: string): string {
+  return join(dir, 'stop-when-claims.json');
+}
+
 const T0 = '2026-12-31T10:00:00.000Z';
 const isoAt = (offsetMs: number): string => new Date(Date.parse(T0) + offsetMs).toISOString();
 
 function rawStoredRecords(dir: string): Record<string, unknown>[] {
   return JSON.parse(readFileSync(storedFile(dir), 'utf8')) as Record<string, unknown>[];
+}
+
+function rawStoredLeases(dir: string): Record<string, unknown>[] {
+  return JSON.parse(readFileSync(claimsFile(dir), 'utf8')) as Record<string, unknown>[];
 }
 
 describe('StopWhenRepositoryAdapter', () => {
@@ -155,6 +163,7 @@ describe('StopWhenRepositoryAdapter', () => {
       reason: 'read-only',
     });
     expect(existsSync(storedFile(readOnlyDir))).toBe(false);
+    expect(existsSync(claimsFile(readOnlyDir))).toBe(false);
     expect(existsSync(`${storedFile(readOnlyDir)}.lock`)).toBe(false);
 
     // A read-only adapter still reads what a writable one persisted.
@@ -294,8 +303,13 @@ describe('StopWhenRepositoryAdapter', () => {
     expect(saved).toHaveLength(1);
     expect(saved[0]).toEqual({ outcome: 'saved', record: { ...rule, claimedAtIso: T0 } });
     expect(refused).toEqual([{ outcome: 'refused', reason: 'already-claimed' }]);
-    expect(rawStoredRecords(dir)).toEqual([
-      { ...rule, claimedAtIso: T0, claimExpiresAtIso: isoAt(DEFAULT_STOP_WHEN_CLAIM_TTL_MS) },
+    expect(rawStoredRecords(dir)).toEqual([{ ...rule, claimedAtIso: T0 }]);
+    expect(rawStoredLeases(dir)).toEqual([
+      {
+        id: 'stop-race',
+        claimedAtIso: T0,
+        expiresAtIso: isoAt(DEFAULT_STOP_WHEN_CLAIM_TTL_MS),
+      },
     ]);
 
     const ttl = DEFAULT_STOP_WHEN_CLAIM_TTL_MS;
@@ -342,6 +356,13 @@ describe('StopWhenRepositoryAdapter', () => {
     expect(
       await adapter.claim('stop-ttl', T0, MAX_STOP_WHEN_CLAIM_TTL_MS),
     ).toEqual({ outcome: 'saved', record: { ...rule, claimedAtIso: T0 } });
+    expect(rawStoredLeases(dir)).toEqual([
+      {
+        id: 'stop-ttl',
+        claimedAtIso: T0,
+        expiresAtIso: isoAt(MAX_STOP_WHEN_CLAIM_TTL_MS),
+      },
+    ]);
 
     expect(await adapter.claim('stop-ttl', isoAt(1), 1)).toEqual({
       outcome: 'refused',
@@ -356,6 +377,47 @@ describe('StopWhenRepositoryAdapter', () => {
       outcome: 'saved',
       record: { ...rule, claimedAtIso: recoveredAt },
     });
+    expect(rawStoredLeases(dir)).toEqual([
+      {
+        id: 'stop-ttl',
+        claimedAtIso: recoveredAt,
+        expiresAtIso: isoAt(MAX_STOP_WHEN_CLAIM_TTL_MS + 1),
+      },
+    ]);
+  });
+
+  it('holds a claim whose window is unknown for the longest window a claim may have', async () => {
+    const dir = tempDir();
+    const rule = pendingRecord('stop-unknown-window');
+    // A store written before claim windows were remembered: the rule carries
+    // the claim time and nothing else, so its window cannot be known.
+    writeFileSync(storedFile(dir), JSON.stringify([{ ...rule, claimedAtIso: T0 }]));
+    const adapter = new StopWhenRepositoryAdapter({ stateDir: dir });
+
+    expect(await adapter.claim('stop-unknown-window', isoAt(1), 1)).toEqual({
+      outcome: 'refused',
+      reason: 'already-claimed',
+    });
+    expect(
+      await adapter.claim('stop-unknown-window', isoAt(MAX_STOP_WHEN_CLAIM_TTL_MS - 1), 1),
+    ).toEqual({
+      outcome: 'refused',
+      reason: 'already-claimed',
+    });
+    expect(rawStoredRecords(dir)).toEqual([{ ...rule, claimedAtIso: T0 }]);
+
+    const recoveredAt = isoAt(MAX_STOP_WHEN_CLAIM_TTL_MS);
+    expect(await adapter.claim('stop-unknown-window', recoveredAt, 1)).toEqual({
+      outcome: 'saved',
+      record: { ...rule, claimedAtIso: recoveredAt },
+    });
+    expect(rawStoredLeases(dir)).toEqual([
+      {
+        id: 'stop-unknown-window',
+        claimedAtIso: recoveredAt,
+        expiresAtIso: isoAt(MAX_STOP_WHEN_CLAIM_TTL_MS + 1),
+      },
+    ]);
   });
 
   it('does not persist a null claimedAtIso when adding an unclaimed record', async () => {
@@ -370,6 +432,7 @@ describe('StopWhenRepositoryAdapter', () => {
     }
     expect(Object.hasOwn(rawStoredRecords(dir)[0], 'claimedAtIso')).toBe(false);
     expect(Object.hasOwn(rawStoredRecords(dir)[0], 'claimExpiresAtIso')).toBe(false);
+    expect(existsSync(claimsFile(dir))).toBe(false);
     expect(await adapter.list()).toEqual([rule]);
   });
 
@@ -395,6 +458,7 @@ describe('StopWhenRepositoryAdapter', () => {
       record: rule,
     });
     expect(Object.hasOwn(rawStoredRecords(dir)[0], 'claimedAtIso')).toBe(false);
+    expect(rawStoredLeases(dir)).toEqual([]);
     expect(await adapter.claim('stop-release', T0)).toEqual({
       outcome: 'saved',
       record: { ...rule, claimedAtIso: T0 },
@@ -409,6 +473,39 @@ describe('StopWhenRepositoryAdapter', () => {
         T0,
       ),
     ).toEqual({ outcome: 'refused', reason: 'read-only' });
+  });
+
+  it('refuses to release a claim of a terminal rule or of a rule without one', async () => {
+    const dir = tempDir();
+    const adapter = new StopWhenRepositoryAdapter({ stateDir: dir });
+    const rule = pendingRecord('stop-release-refused');
+    expect(await adapter.add(rule)).toEqual({ outcome: 'saved', record: rule });
+
+    // A rule without a claim holds nothing to release.
+    expect(await adapter.releaseClaim('stop-release-refused', T0)).toEqual({
+      outcome: 'refused',
+      reason: 'already-claimed',
+    });
+
+    const nullClaimDir = tempDir();
+    const nullClaimAdapter = new StopWhenRepositoryAdapter({ stateDir: nullClaimDir });
+    writeFileSync(
+      storedFile(nullClaimDir),
+      JSON.stringify([{ ...rule, claimedAtIso: null }]),
+    );
+    expect(await nullClaimAdapter.releaseClaim('stop-release-refused', T0)).toEqual({
+      outcome: 'refused',
+      reason: 'already-claimed',
+    });
+
+    expect(await adapter.markFired('stop-release-refused', T0)).toEqual({
+      outcome: 'saved',
+      record: { ...rule, state: 'fired', firedAtIso: T0 },
+    });
+    expect(await adapter.releaseClaim('stop-release-refused', T0)).toEqual({
+      outcome: 'refused',
+      reason: 'already-terminal',
+    });
   });
 
   it('guards cancel on a live claim while markFired always clears the claim key', async () => {
@@ -442,6 +539,7 @@ describe('StopWhenRepositoryAdapter', () => {
       record: { ...rule, state: 'fired', firedAtIso: firedAt },
     });
     expect(Object.hasOwn(rawStoredRecords(dir)[0], 'claimedAtIso')).toBe(false);
+    expect(rawStoredLeases(dir)).toEqual([]);
 
     const cancelDir = tempDir();
     const cancelAdapter = new StopWhenRepositoryAdapter({ stateDir: cancelDir });
@@ -454,6 +552,32 @@ describe('StopWhenRepositoryAdapter', () => {
       await cancelAdapter.cancel('stop-terminal', isoAt(DEFAULT_STOP_WHEN_CLAIM_TTL_MS)),
     ).toEqual({ outcome: 'saved', record: { ...rule, state: 'cancelled' } });
     expect(Object.hasOwn(rawStoredRecords(cancelDir)[0], 'claimedAtIso')).toBe(false);
+    expect(rawStoredLeases(cancelDir)).toEqual([]);
+  });
+
+  it('cancels a claimed rule once the claim is the default window old', async () => {
+    const dir = tempDir();
+    const adapter = new StopWhenRepositoryAdapter({ stateDir: dir });
+    const rule = pendingRecord('stop-cancel-old');
+    expect(await adapter.add(rule)).toEqual({ outcome: 'saved', record: rule });
+    expect(await adapter.claim('stop-cancel-old', T0, MAX_STOP_WHEN_CLAIM_TTL_MS)).toEqual({
+      outcome: 'saved',
+      record: { ...rule, claimedAtIso: T0 },
+    });
+
+    // The claim holds for a whole day, but it may be cancelled once it is the
+    // default five-minute window old.
+    expect(
+      await adapter.cancel('stop-cancel-old', isoAt(DEFAULT_STOP_WHEN_CLAIM_TTL_MS - 1)),
+    ).toEqual({
+      outcome: 'refused',
+      reason: 'already-claimed',
+    });
+    expect(
+      await adapter.cancel('stop-cancel-old', isoAt(DEFAULT_STOP_WHEN_CLAIM_TTL_MS)),
+    ).toEqual({ outcome: 'saved', record: { ...rule, state: 'cancelled' } });
+    expect(Object.hasOwn(rawStoredRecords(dir)[0], 'claimedAtIso')).toBe(false);
+    expect(rawStoredLeases(dir)).toEqual([]);
   });
 
   it('refuses claim on terminal, unknown, read-only, and invalid inputs', async () => {

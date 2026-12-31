@@ -191,6 +191,18 @@ describe('StopWhen record validation', () => {
     expect(zonedClaim.ok).toBe(true);
     if (zonedClaim.ok) {
       expect(zonedClaim.record.claimedAtIso).toBe('2026-12-31T11:00:00+02:00');
+      // The record holds exactly the seven required fields and the optional
+      // claim time: the window a claim holds is not part of the record.
+      expect(Object.keys(zonedClaim.record).sort()).toEqual([
+        'claimedAtIso',
+        'condition',
+        'createdAtIso',
+        'firedAtIso',
+        'id',
+        'state',
+        'target',
+        'version',
+      ]);
     }
 
     const invalidClaims: unknown[] = [
@@ -210,25 +222,22 @@ describe('StopWhen record validation', () => {
       expect(result.ok).toBe(false);
     }
 
-    const withExpiry = readStopWhenRecord(
+    // A ninth key is refused, whatever it holds: a claim window never rides in
+    // the record, and a window that ends before the claim starts is no window
+    // at all.
+    const extraKeys: unknown[] = [
+      validDriverRecord({ claimExpiresAtIso: '2026-12-31T10:05:00.000Z' }),
       validDriverRecord({
         claimedAtIso: '2026-12-31T10:00:00.000Z',
         claimExpiresAtIso: '2026-12-31T10:05:00.000Z',
       }),
-    );
-    expect(withExpiry.ok).toBe(true);
-    if (withExpiry.ok) {
-      expect(withExpiry.record.claimExpiresAtIso).toBe('2026-12-31T10:05:00.000Z');
-    }
-    const invalidExpiries: unknown[] = [
-      validDriverRecord({ claimExpiresAtIso: '2026-12-31T10:05:00.000Z' }),
-      validDriverRecord({ claimedAtIso: null, claimExpiresAtIso: '2026-12-31T10:05:00.000Z' }),
       validDriverRecord({
         claimedAtIso: '2026-12-31T10:00:00.000Z',
-        claimExpiresAtIso: 'not-a-time',
+        claimExpiresAtIso: '2026-12-31T09:00:00.000Z',
       }),
+      validDriverRecord({ claimedAtIso: null, claimExpiresAtIso: '2026-12-31T10:05:00.000Z' }),
     ];
-    for (const input of invalidExpiries) {
+    for (const input of extraKeys) {
       expect(readStopWhenRecord(input).ok).toBe(false);
     }
   });
