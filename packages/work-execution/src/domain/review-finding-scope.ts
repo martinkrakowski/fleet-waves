@@ -1,10 +1,14 @@
 /**
  * KF-33a: the pure scope rule for a fix round's review findings. A finding is
  * in scope when it names no file (a general finding) or its file is one of the
- * paths the lane changed between the run's base and the prior attempt's head.
- * Fail closed: an unreadable changed-path set (null) keeps every finding in
- * scope, exactly as before the rule existed. Pure: no reads, no throws.
+ * paths the lane changed between the run's base and the prior attempt's head,
+ * or a path the work order owns, changed or not.
+ * Fail closed: an unreadable changed-path or owned-path set (null) keeps every
+ * finding in scope. Pure: no reads, no throws.
  */
+
+import { ownedRootOf } from './lane-run-packages.js';
+import { isOwnedPath } from './park-class.js';
 
 /** A finding as the scope rule sees it: it may name no file at all. */
 interface ScopedFinding {
@@ -67,11 +71,37 @@ export function normalisedRepoPathOf(filePath: string, worktreePath: string | nu
 }
 
 /**
+ * The literal files and directories the owned paths name, or null when that is not known: no list, an empty
+ * one, or an entry that is not a plain path with at most a trailing `/*` or `/**` (another wildcard, a dot segment).
+ */
+function ownedRootsOf(ownedPaths: readonly string[] | null): readonly string[] | null {
+  if (ownedPaths === null || ownedPaths.length === 0) {
+    return null;
+  }
+  const roots: string[] = [];
+  for (const ownedPath of ownedPaths) {
+    const root = ownedRootOf(ownedPath);
+    if (
+      root === null ||
+      root.includes('*') ||
+      /[^/*]\*+$/u.test(ownedPath.trim()) ||
+      root.split('/').some((segment) => segment === '.' || segment === '..')
+    ) {
+      return null;
+    }
+    roots.push(root);
+  }
+  return roots;
+}
+
+/**
  * Partition findings into in-scope and out-of-scope against the changed-path
  * set, preserving order in both lists. `changedPaths === null` (the set could
- * not be read) puts every finding in scope. Each finding path is normalised
+ * not be read) puts every finding in scope, and so does an unknown
+ * `ownedPaths` (null, empty, or an entry that names no literal root). A finding
+ * on an owned path is in scope whether or not the lane changed it. Each finding path is normalised
  * against the prior attempt's `worktreePath` (when given) before comparing;
- * only an exact match counts — a path that is merely a prefix of a changed
+ * only an exact match with a changed path counts — a path that is merely a prefix of a changed
  * path is out of scope. A path that stays unrecognised after normalising
  * (empty, absolute, with a `..` segment, carrying a `:` or `//`, an interior
  * `./` segment, or ending in `,`, `.` or `;`) stays in scope: unknown
@@ -82,10 +112,12 @@ export function normalisedRepoPathOf(filePath: string, worktreePath: string | nu
 export function partitionFindingsByScope<T extends ScopedFinding>(
   findings: readonly T[],
   changedPaths: readonly string[] | null,
+  ownedPaths: readonly string[] | null,
   worktreePath: string | null = null,
   trackedPaths?: readonly string[] | null,
 ): { readonly inScope: readonly T[]; readonly outOfScope: readonly T[] } {
-  if (changedPaths === null) {
+  const ownedRoots = ownedRootsOf(ownedPaths);
+  if (changedPaths === null || ownedRoots === null) {
     return { inScope: [...findings], outOfScope: [] };
   }
   if (trackedPaths === null) {
@@ -104,6 +136,7 @@ export function partitionFindingsByScope<T extends ScopedFinding>(
     // Structural: out of scope only when the path is an exact tracked file (when the set is given).
     if (
       changed.has(normalised) ||
+      isOwnedPath(normalised, ownedRoots) ||
       isUnrecognisedPath(normalised) ||
       normalised.includes('#') ||
       (tracked !== null && !tracked.has(normalised))

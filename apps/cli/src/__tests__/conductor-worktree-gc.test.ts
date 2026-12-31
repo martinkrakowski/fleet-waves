@@ -2980,4 +2980,54 @@ describe('the final extra-roots batch of a manual sweep', () => {
       rmSync(stopDir, { recursive: true, force: true });
     }
   });
+
+  it('skips the final extra-root pass and asks for a retry when the last batch did not finish', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const dir = mkdtempSync(join(tmpdir(), 'gc-extra-unfinished-'));
+    try {
+      const host = extraHost();
+      // The first batch finishes with a next cursor; the second one throws, so its removals may still be running
+      // while the merged total keeps the first batch's `reaped`.
+      const reap = vi.fn()
+        .mockResolvedValueOnce({ ...reaped([]), nextCursor: 'cursor-1' })
+        .mockImplementationOnce(() => Promise.reject(new Error('call timed out')));
+      const summary = await sweepInBatches({
+        runtime: runtimeWithRecords(reap), reaper: EXTRA_ROOTS, nowIso: () => NOW,
+        gate: await claimedGate(dir), extraRootHost: host,
+      });
+      expect(reap).toHaveBeenCalledTimes(2);
+      expect(summary.runWorktrees.outcome).toBe('reaped');
+      expect(summary.extraRoots).toEqual({ outcome: 'skipped', reason: 'reap-unfinished' });
+      expect(summary.retrySoon).toBe(true);
+      expect(host.listed).toBe(0);
+      expect(host.removed).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('still runs the final extra-root pass when every batch finished', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const dir = mkdtempSync(join(tmpdir(), 'gc-extra-two-batches-'));
+    try {
+      const host = extraHost();
+      const reap = vi.fn()
+        .mockResolvedValueOnce({ ...reaped([]), nextCursor: 'cursor-1' })
+        .mockResolvedValueOnce(reaped([]));
+      const summary = await sweepInBatches({
+        runtime: runtimeWithRecords(reap), reaper: EXTRA_ROOTS, nowIso: () => NOW,
+        gate: await claimedGate(dir), extraRootHost: host,
+      });
+      expect(reap).toHaveBeenCalledTimes(2);
+      expect(summary.runWorktrees.outcome).toBe('reaped');
+      expect(summary.extraRoots).toMatchObject({ outcome: 'completed', registered: 1, candidates: 1, removed: 1, capped: false });
+      expect(summary.retrySoon).not.toBe(true);
+      expect(host.listed).toBe(1);
+      expect(host.removed).toEqual(['/srv/wt/app/one']);
+    } finally {
+      vi.useRealTimers();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
