@@ -19,7 +19,7 @@ import { WorkspaceAdapter } from '../WorkspaceAdapter.adapter.js';
 import {
   CLONE_GIT_CONFIG_PINS,
   CLONE_LOCAL_GIT_ENV_VARS,
-  RECORDED_OBJECTS_GIT_ENV_VARS,
+  AS_RECORDED_GIT_ENV_VARS,
 } from '../GitClonePinning.helper.js';
 import {
   inspectWorktreeViaVerb,
@@ -92,7 +92,7 @@ describe('WorkspaceAdapter.inspectWorktree over the worktree.inspect verb', () =
     const calls: string[][] = [];
     const adapter = new WorkspaceAdapter({ executor: { run: sshRun(calls) } as CommandExecutorPort });
     const inspection = await adapter.inspectWorktree(request);
-    const pinned = ['env', ...CLONE_LOCAL_GIT_ENV_VARS, ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', ROOT, ...CLONE_GIT_CONFIG_PINS];
+    const pinned = ['env', ...CLONE_LOCAL_GIT_ENV_VARS, ...AS_RECORDED_GIT_ENV_VARS, 'git', '-C', ROOT, ...CLONE_GIT_CONFIG_PINS];
     expect(calls.slice(0, 4)).toEqual([
       [...pinned, 'config', '-z', '--local', '--includes', '--name-only', '--list'],
       [...pinned, 'ls-files', '-z', '--stage'],
@@ -326,7 +326,7 @@ describe('WorkspaceAdapter.inspectWorktree over the worktree.inspect verb', () =
     const inspection = await adapter.inspectWorktree(request);
     expect(inspection.checkedOutCommit).toBe(HEAD);
     const gitCalls = calls.filter((argv) => argv.includes('git') && !argv.includes('config'));
-    const pinned = ['env', ...CLONE_LOCAL_GIT_ENV_VARS, ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', ROOT, ...CLONE_GIT_CONFIG_PINS];
+    const pinned = ['env', ...CLONE_LOCAL_GIT_ENV_VARS, ...AS_RECORDED_GIT_ENV_VARS, 'git', '-C', ROOT, ...CLONE_GIT_CONFIG_PINS];
     expect(gitCalls).toEqual([
       [...pinned, 'ls-files', '-z', '--stage'],
       [...pinned, 'rev-parse', 'HEAD'],

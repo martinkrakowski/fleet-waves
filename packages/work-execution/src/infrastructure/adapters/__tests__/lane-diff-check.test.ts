@@ -492,13 +492,15 @@ describe("LaneDiffCheckAdapter", () => {
     for (const argv of gitArgvs) {
       // The hardened overrides travel inside the argv, so they reach a
       // remote git that never sees the executor's environment.
-      expect(argv.slice(0, 4)).toEqual([
+      expect(argv.slice(0, 6)).toEqual([
         "env",
         "GIT_NO_REPLACE_OBJECTS=1",
         expect.stringMatching(/^GIT_GRAFT_FILE=\/nonexistent\//),
+        "GIT_NO_LAZY_FETCH=1",
+        "GIT_ALLOW_PROTOCOL=none",
         "git",
       ]);
-      expect(argv.slice(4, 7)).toEqual(["--no-replace-objects", "-C", repo]);
+      expect(argv.slice(6, 9)).toEqual(["--no-replace-objects", "-C", repo]);
     }
     for (const argv of catArgvs) {
       expect(argv[0]).toBe("cat");
@@ -1130,10 +1132,12 @@ describe("LaneDiffCheckAdapter", () => {
       const gitArgvs = argvs.filter((argv) => argv[0] === "env");
       expect(gitArgvs.length).toBeGreaterThan(0);
       for (const argv of gitArgvs) {
-        expect(argv.slice(0, 4)).toEqual([
+        expect(argv.slice(0, 6)).toEqual([
           "env",
           "GIT_NO_REPLACE_OBJECTS=1",
           expect.stringMatching(/^GIT_GRAFT_FILE=\/nonexistent\//),
+          "GIT_NO_LAZY_FETCH=1",
+          "GIT_ALLOW_PROTOCOL=none",
           "git",
         ]);
       }

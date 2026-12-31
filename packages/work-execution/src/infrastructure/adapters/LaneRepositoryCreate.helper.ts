@@ -11,9 +11,9 @@
 import { randomUUID } from 'node:crypto';
 
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
-import type { CreateLaneRepositoryRequest } from '../../application/ports/out/LaneRepositoryPort.out-port.js';
+import type { CreateLaneRepositoryRequest, LaneRepositoryTarget } from '../../application/ports/out/LaneRepositoryPort.out-port.js';
 import { STATUS_NESTED_GIT_ARG } from '@fleet/hostd-protocol';
-import { checkCloneConfigTrusted, nestedRepositoryState, pinnedLocalGitArgv, pinnedRemoteGitArgv } from './GitClonePinning.helper.js';
+import { checkCloneConfigTrusted, nestedRepositoryState, ownGitFolderArgv, pinnedLocalGitArgv, pinnedRemoteGitArgv } from './GitClonePinning.helper.js';
 import {
   LANE_GIT_TIMEOUT_MS,
   LANE_LEFTOVER_MINUTES,
@@ -78,9 +78,10 @@ const OWN_REPOSITORY_SCRIPT =
   'for p in HEAD config index objects/info/alternates; do [ ! -L ".git/$p" ] && [ -f ".git/$p" ] || exit 1; done; ' +
   '[ "$(cat .git/objects/info/alternates)" = "$2" ] || exit 1';
 
-/** Whether the folder is a repository made here, with plain parts, that borrows from exactly this object folder. */
-export function borrowsExactly(executor: CommandExecutorPort, path: string, objects: string): Promise<boolean> {
-  return ask(executor, ['sh', '-c', OWN_REPOSITORY_SCRIPT, 'fleet-own', path, objects], 'lane-folder');
+/** Whether the folder is a repository made here, with plain parts, that git uses and that borrows from exactly this object folder. */
+export async function borrowsExactly(executor: CommandExecutorPort, path: string, objects: string): Promise<boolean> {
+  return (await ask(executor, ['sh', '-c', OWN_REPOSITORY_SCRIPT, 'fleet-own', path, objects], 'lane-folder'))
+    && ask(executor, ownGitFolderArgv(path), 'lane-folder');
 }
 
 /** The commit the lane's branch starts at. */
@@ -186,6 +187,18 @@ async function build(
   }
 }
 
+/** Make the ref that keeps the base commit again when it is gone. Another call may do the same at the same time. */
+export async function keepLaneBase(executor: CommandExecutorPort, target: LaneRepositoryTarget, lanePath: string): Promise<void> {
+  const { keepRef, kept } = await readLaneRefs(executor, target, lanePath);
+  if (kept === undefined) {
+    const input = `create ${keepRef} ${target.baseCommit}\n`;
+    await answered(executor, pinnedLocalGitArgv(target.clonePath, ['update-ref', '--stdin']), 'keep-base', { input });
+  }
+  if (kept !== target.baseCommit && (await readLaneRefs(executor, target, lanePath)).kept !== target.baseCommit) {
+    throw notKnown('base-not-kept');
+  }
+}
+
 /** Build next to the lane path, then put the result there in one step. */
 async function buildAndPlace(
   executor: CommandExecutorPort,
@@ -200,6 +213,8 @@ async function buildAndPlace(
   let placed = false;
   try {
     await build(executor, staging, target, clone);
+    // A release that began before `staging` was there may have removed the ref since.
+    await keepLaneBase(executor, target, lane.path);
     // -T: an existing folder is never moved into, and one with content is never replaced.
     placed = (await answered(executor, ['mv', '-T', '--', staging.path, lane.path], 'place')).exitCode === 0;
   } finally {

@@ -388,7 +388,7 @@ export interface AdvanceLaneRunDependencies {
    * Receives the collected head of a lane repository of its own into the project's clone (with `worktreeInspect`,
    * `workOrderRepo` and `profileRead`); absent → such a run goes no further than its collection.
    */
-  readonly laneRepository?: Pick<LaneRepositoryPort, 'receiveLaneCommit'>;
+  readonly laneRepository?: Pick<LaneRepositoryPort, 'receiveLaneCommit' | 'readLaneFolder'>;
   /**
    * GD2: the evidence archive a fix handover reads a failed gate's archived
    * output tail from (read-only); absent → the handover renders without the
@@ -464,6 +464,10 @@ function requestShapeError(request: AdvanceLaneRunRequest): AdvanceLaneRunRefusa
     if (haltedNow !== undefined && typeof haltedNow !== 'function') {
       return 'invalid-request';
     }
+    const currentNowIso = read('currentNowIso');
+    if (currentNowIso !== undefined && typeof currentNowIso !== 'function') {
+      return 'invalid-request';
+    }
     const phantom = read('worktreePhantom');
     if (phantom !== undefined && typeof phantom !== 'boolean') {
       return 'invalid-request';
@@ -504,7 +508,14 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
     if (invalid !== null) {
       return { outcome: 'refused', reason: invalid };
     }
-    const record = await this.deps.runRepo.get(request.runId);
+    // A run record that cannot be read leaves the run's facts unknown: the pass waits for them
+    // instead of ending, so a stop that is pending still lands on a later pass.
+    let record: LaneRunRecord | null;
+    try {
+      record = await this.deps.runRepo.get(request.runId);
+    } catch {
+      return { outcome: 'waiting', reason: 'facts-inconsistent' };
+    }
     if (record === null) {
       return { outcome: 'refused', reason: 'run-not-found' };
     }
@@ -519,7 +530,14 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
       return { outcome: 'refused', reason: leaseRefusal };
     }
 
-    const entries = await this.deps.runJournal.listForRun(request.runId);
+    // The same for the journal: an unreadable one never reads as "nothing is pending", and only this
+    // run waits, not every run of the pass.
+    let entries: Awaited<ReturnType<typeof this.deps.runJournal.listForRun>>;
+    try {
+      entries = await this.deps.runJournal.listForRun(request.runId);
+    } catch {
+      return { outcome: 'waiting', reason: 'facts-inconsistent' };
+    }
     const journalState = laneRunJournalState(entries, request.runId);
     const parkedConducts = laneRunParkedConductCount(entries, request.runId);
 
@@ -596,7 +614,12 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
       // stale revision or its write is refused once as `save-refused`. One
       // read, no other behaviour change; the same refusal as a vanished run
       // above.
-      const fresh = await this.deps.runRepo.get(request.runId);
+      let fresh: LaneRunRecord | null;
+      try {
+        fresh = await this.deps.runRepo.get(request.runId);
+      } catch {
+        return { outcome: 'waiting', reason: 'facts-inconsistent' };
+      }
       if (fresh === null) {
         return { outcome: 'refused', reason: 'run-not-found' };
       }

@@ -12,9 +12,11 @@ import { createCodec, decodeJsonDocument, parseIsoInstantMs } from '@fleet/share
 
 import {
   SEAT_HEALTH_MAX_CLEARED,
+  SEAT_HEALTH_MAX_DAILY_PROBE_COUNT,
   SEAT_HEALTH_MAX_MARKS,
   type SeatHealthClearedKey,
   type SeatHealthLoadResult,
+  type SeatHealthMark,
   type SeatHealthSaveResult,
   type SeatHealthState,
   type SeatHealthStorePort,
@@ -50,6 +52,9 @@ const STATE = createCodec(
             markedAtIso: INSTANT,
             code: { kind: 'enum', values: PROVIDER_REFUSAL_CODES },
             lastProbeAtIso: { kind: 'nullable', of: INSTANT },
+            dailyProbeCount: {
+              optional: { kind: 'integer', min: 1, max: SEAT_HEALTH_MAX_DAILY_PROBE_COUNT },
+            },
           },
         },
       },
@@ -78,13 +83,16 @@ function hasDistinctSeatKeys(entries: readonly { readonly key: string }[]): bool
   return entries.every((entry) => isSeatKey(entry.key)) && new Set(entries.map((entry) => entry.key)).size === entries.length;
 }
 
-/** What the schema cannot say: real seat keys, one entry per key and list, and readable times. */
+/** What the schema cannot say: real seat keys, one entry per key and list, readable times and a probed count. */
 function isSound(state: SeatHealthState): boolean {
   return (
     hasDistinctSeatKeys(state.marks) &&
     hasDistinctSeatKeys(state.cleared) &&
     state.marks.every(
-      (mark) => isInstant(mark.markedAtIso) && (mark.lastProbeAtIso === null || isInstant(mark.lastProbeAtIso)),
+      (mark) =>
+        isInstant(mark.markedAtIso) &&
+        (mark.lastProbeAtIso === null || isInstant(mark.lastProbeAtIso)) &&
+        (mark.dailyProbeCount === undefined || mark.lastProbeAtIso !== null),
     ) &&
     state.cleared.every((entry) => isInstant(entry.clearedAtIso))
   );
@@ -132,14 +140,71 @@ function lastCleared(cleared: readonly SeatHealthClearedKey[]): SeatHealthCleare
     .map((held) => held.entry);
 }
 
+const BASE_MARK_FIELDS = ['code', 'key', 'lastProbeAtIso', 'markedAtIso'];
+const MARK_FIELDS = [...BASE_MARK_FIELDS, 'dailyProbeCount'].sort((left, right) => left.localeCompare(right));
+
+function hasExactFields(mark: SeatHealthMark, expected: readonly string[]): boolean {
+  const fields = Object.keys(mark).sort((left, right) => left.localeCompare(right));
+  return fields.length === expected.length && fields.every((field, index) => field === expected[index]);
+}
+
+function isProbeCount(count: number | undefined, lastProbeAtIso: string | null): boolean {
+  if (count === undefined) {
+    return true;
+  }
+  return (
+    lastProbeAtIso !== null &&
+    Number.isSafeInteger(count) &&
+    count >= 1 &&
+    count <= SEAT_HEALTH_MAX_DAILY_PROBE_COUNT
+  );
+}
+
+/** The storeable shape of one mark beyond what the codec enforces on a bounded list. */
+function isStoreableMark(mark: SeatHealthMark): boolean {
+  return (
+    hasExactFields(mark, mark.dailyProbeCount === undefined ? BASE_MARK_FIELDS : MARK_FIELDS) &&
+    isSeatKey(mark.key) &&
+    isInstant(mark.markedAtIso) &&
+    (mark.lastProbeAtIso === null || isInstant(mark.lastProbeAtIso)) &&
+    isProbeCount(mark.dailyProbeCount, mark.lastProbeAtIso) &&
+    (PROVIDER_REFUSAL_CODES as readonly string[]).includes(mark.code)
+  );
+}
+
+/**
+ * Every given mark must be storeable, then the newest `SEAT_HEALTH_MAX_MARKS` by `markedAtIso`
+ * and input index survive in their original relative order; `null` when any mark is invalid.
+ */
+function boundedMarks(marks: readonly SeatHealthMark[]): SeatHealthMark[] | null {
+  const ordered: { readonly mark: SeatHealthMark; readonly index: number; readonly atMs: number }[] = [];
+  const seen = new Set<string>();
+  for (const [index, mark] of marks.entries()) {
+    const atMs = parseIsoInstantMs(mark.markedAtIso);
+    if (atMs === null || seen.has(mark.key) || !isStoreableMark(mark)) {
+      return null;
+    }
+    seen.add(mark.key);
+    ordered.push({ mark, index, atMs });
+  }
+  if (ordered.length <= SEAT_HEALTH_MAX_MARKS) {
+    return [...marks];
+  }
+  ordered.sort((left, right) => left.atMs - right.atMs || left.index - right.index);
+  const kept = ordered.slice(-SEAT_HEALTH_MAX_MARKS);
+  kept.sort((left, right) => left.index - right.index);
+  return kept.map(({ mark }) => mark);
+}
+
 /** The exact bytes of the next state, or `null` when a later load would refuse them. */
 function encodeNext(revision: number, next: Pick<SeatHealthState, 'marks' | 'cleared'>): Buffer | null {
   try {
+    const marks = boundedMarks(next.marks);
     const cleared = lastCleared(next.cleared);
-    if (cleared === null) {
+    if (marks === null || cleared === null) {
       return null;
     }
-    const state: SeatHealthState = { version: STORE_VERSION, revision, marks: next.marks, cleared };
+    const state: SeatHealthState = { version: STORE_VERSION, revision, marks, cleared };
     const bytes = Buffer.from(JSON.stringify(state), 'utf8');
     return decodeState(bytes).outcome === 'ok' ? bytes : null;
   } catch {

@@ -4,10 +4,11 @@ import * as path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type {
-  SeatHealthClearedKey,
-  SeatHealthMark,
-  SeatHealthState,
+import {
+  SEAT_HEALTH_MAX_DAILY_PROBE_COUNT,
+  type SeatHealthClearedKey,
+  type SeatHealthMark,
+  type SeatHealthState,
 } from '../../../application/ports/out/SeatHealthStorePort.out-port.js';
 import { inspectSeatHealthStore, SeatHealthStoreAdapter } from '../SeatHealthStoreAdapter.adapter.js';
 
@@ -76,6 +77,43 @@ describe('SeatHealthStoreAdapter', () => {
   it('reads a missing file as none marked', async () => {
     expect(await store.load()).toEqual({ outcome: 'ok', state: EMPTY });
     expect(await fs.readdir(stateDir)).toEqual([]);
+  });
+
+  it('accepts marks with or without dailyProbeCount and round-trips boundary counts', async () => {
+    const legacyText =
+      '{"version":1,"revision":3,"marks":[{"key":"acme|opencode@host-1","markedAtIso":"2026-03-01T12:00:00.000Z","code":"provider-billing","lastProbeAtIso":null}],"cleared":[{"key":"acme|agy@host-1","clearedAtIso":"2026-03-01T12:00:00.000Z"}]}';
+    const probedText =
+      '{"version":1,"revision":4,"marks":[{"key":"acme|opencode@host-1","markedAtIso":"2026-03-01T12:00:00.000Z","code":"provider-billing","lastProbeAtIso":"2026-03-01T12:05:00.000Z","dailyProbeCount":1}],"cleared":[{"key":"acme|agy@host-1","clearedAtIso":"2026-03-01T12:00:00.000Z"}]}';
+    await fs.writeFile(file, legacyText);
+    expect(await store.load()).toEqual({
+      outcome: 'ok',
+      state: { version: 1, revision: 3, marks: [mark(1)], cleared: [clearedAt(1)] },
+    });
+    expect(inspectSeatHealthStore(Buffer.from(legacyText))).toEqual({ status: 'ok', recordCount: 1 });
+
+    await fs.writeFile(file, probedText);
+    expect(await store.load()).toEqual({
+      outcome: 'ok',
+      state: {
+        version: 1,
+        revision: 4,
+        marks: [mark(1, { lastProbeAtIso: T1, dailyProbeCount: 1 })],
+        cleared: [clearedAt(1)],
+      },
+    });
+    expect(inspectSeatHealthStore(Buffer.from(probedText))).toEqual({ status: 'ok', recordCount: 1 });
+
+    for (const [index, count] of [1, SEAT_HEALTH_MAX_DAILY_PROBE_COUNT].entries()) {
+      const marks = [mark(1, { lastProbeAtIso: T1, dailyProbeCount: count }), mark(2)];
+      const cleared = [clearedAt(1)];
+      const expectedRevision = 5 + index;
+      expect(await store.save(expectedRevision - 1, { marks, cleared })).toEqual({ outcome: 'saved' });
+      expect(await store.load()).toEqual({
+        outcome: 'ok',
+        state: { version: 1, revision: expectedRevision, marks, cleared },
+      });
+      expect(await readText()).toBe(JSON.stringify({ version: 1, revision: expectedRevision, marks, cleared }));
+    }
   });
 
   it('refuses a stale revision on save', async () => {
@@ -178,12 +216,92 @@ describe('SeatHealthStoreAdapter', () => {
     }
   });
 
+  const probedMark = (count: unknown): SeatHealthMark =>
+    mark(1, { lastProbeAtIso: T1, dailyProbeCount: count as number });
+  const probedRecord = { version: 1, revision: 4, marks: [probedMark(1)], cleared: [clearedAt(1)] };
+  const asText = (value: unknown): string => JSON.stringify(value);
+  const omit = (record: object, name: string): object =>
+    Object.fromEntries(Object.entries(record).filter(([key]) => key !== name));
+  const expectInvalidSave = async (next: Pick<SeatHealthState, 'marks' | 'cleared'>): Promise<void> => {
+    expect(await store.save(0, next)).toEqual({ outcome: 'refused', reason: 'invalid' });
+    expect(await fs.readdir(stateDir)).toEqual([]);
+  };
+
+  const refuse = (text: string, outcome: 'unreadable' | 'unknown-version' = 'unreadable') => () =>
+    expectRefusedText(text, outcome);
+  const withCount = (count: unknown): string => asText({ ...probedRecord, marks: [probedMark(count)] });
+  const refuseSave = (count: unknown): (() => Promise<void>) => () =>
+    expectInvalidSave({ marks: [probedMark(count)], cleared: [] });
+  const probedText = asText(probedRecord);
+
+  const hostileDailyCount: readonly (readonly [string, () => Promise<void>])[] = [
+    ['oversized probed text', refuse(probedText.padEnd(MAX_BYTES + 1, ' '))],
+    ['malformed JSON', refuse('{"version":1')],
+    ['missing root field', refuse(asText(omit(probedRecord, 'marks')))],
+    ['missing mark field', refuse(asText({ ...probedRecord, marks: [omit(probedMark(1), 'code')] }))],
+    ['null root field', refuse(asText({ ...probedRecord, revision: null }))],
+    ['null dailyProbeCount', refuse(withCount(null))],
+    ['string dailyProbeCount', refuse(withCount('1'))],
+    ['boolean dailyProbeCount', refuse(withCount(true))],
+    ['object dailyProbeCount', refuse(withCount({}))],
+    ['zero dailyProbeCount', refuse(withCount(0))],
+    ['negative dailyProbeCount', refuse(withCount(-1))],
+    ['fractional dailyProbeCount', refuse(withCount(1.5))],
+    ['dailyProbeCount above bound', refuse(withCount(SEAT_HEALTH_MAX_DAILY_PROBE_COUNT + 1))],
+    ['dailyProbeCount on an unprobed mark', refuse(asText({ ...VALID, marks: [mark(1, { dailyProbeCount: 1 })] }))],
+    ['unknown root key', refuse(asText({ ...probedRecord, extra: 1 }))],
+    ['unknown mark key', refuse(asText({ ...probedRecord, marks: [{ ...probedMark(1), extra: 1 }] }))],
+    ...['__proto__', 'constructor', 'prototype'].flatMap((name) => [
+      [`reserved root key ${name}`, refuse(probedText.replace('{', `{"${name}":{},`))],
+      [
+        `reserved mark key ${name}`,
+        refuse(probedText.replace('"marks":[{', `"marks":[{"${name}":{},`)),
+      ],
+    ] as const),
+    ['array-like root', refuse(asText({ 0: probedRecord, length: 1 }))],
+    ['array-like mark', refuse(asText({ ...probedRecord, marks: [{ 0: probedMark(1), length: 1 }] }))],
+    ['array-like marks', refuse(asText({ ...probedRecord, marks: { 0: probedMark(1), length: 1 } }))],
+    ['array-like cleared', refuse(asText({ ...probedRecord, cleared: { 0: clearedAt(1), length: 1 } }))],
+    ['array-like dailyProbeCount', refuse(withCount({ 0: 1, length: 1 }))],
+    ['unknown version with a count', refuse(asText({ ...probedRecord, version: 2 }), 'unknown-version')],
+    ['invalid save count zero', refuseSave(0)],
+    ['invalid save count above bound', refuseSave(SEAT_HEALTH_MAX_DAILY_PROBE_COUNT + 1)],
+    ['invalid save fractional count', refuseSave(1.5)],
+    ['invalid save string count', refuseSave('1')],
+    ['invalid save null count', refuseSave(null)],
+    ['invalid save unprobed count', () => expectInvalidSave({ marks: [mark(1, { dailyProbeCount: 1 })], cleared: [] })],
+    [
+      'invalid save extra field with count',
+      () => expectInvalidSave({ marks: [{ ...probedMark(1), extra: 1 } as SeatHealthMark], cleared: [] }),
+    ],
+    [
+      'save above the byte cap with counts',
+      () =>
+        expectInvalidSave({
+          marks: range(128).map((n) =>
+            mark(n, {
+              key: `acme|opencode@${String(n).padStart(242, 'h')}`,
+              lastProbeAtIso: T1,
+              dailyProbeCount: SEAT_HEALTH_MAX_DAILY_PROBE_COUNT,
+            }),
+          ),
+          cleared: range(64).map((n) => ({ key: `acme|agy@${String(n).padStart(242, 'h')}`, clearedAtIso: T0 })),
+        }),
+    ],
+  ];
+
+  it.each(hostileDailyCount)(
+    'refuses hostile or invalid dailyProbeCount seat-health.json input (%s)',
+    async (_name, check) => {
+      await check();
+    },
+  );
+
   it('refuses lists it could not read back and writes nothing', async () => {
     const wide = (n: number): string => `acme|opencode@${String(n).padStart(242, 'h')}`;
     const invalid = [
       { marks: [mark(1, { key: 'no key' })], cleared: [] },
       { marks: [mark(1), mark(1)], cleared: [] },
-      { marks: range(129).map((n) => mark(n)), cleared: [] },
       { marks: [], cleared: [clearedAt(1, 'today')] },
       { marks: [], cleared: [{ key: 'no key', clearedAtIso: T0 }] },
       {
@@ -196,6 +314,47 @@ describe('SeatHealthStoreAdapter', () => {
     }
     expect(await fs.readdir(stateDir)).toEqual([]);
     expect(await store.save(0, { marks: range(128).map((n) => mark(n)), cleared: [] })).toEqual({ outcome: 'saved' });
+  });
+
+  it('keeps the newest 128 marks and drops the oldest so a longer list still saves', async () => {
+    const at = (n: number) => mark(n, { markedAtIso: later(n) });
+    const replace = (marks: SeatHealthMark[], index: number, patch: object): SeatHealthMark[] =>
+      marks.map((held, position) => (position === index ? ({ ...held, ...patch } as SeatHealthMark) : held));
+    const increasing = range(129).map(at);
+    const invalid = [
+      replace(increasing, 128, { code: 'other' }),
+      replace(increasing, 0, { code: 'other' }),
+      replace(increasing, 128, { extra: 1 }),
+      replace(increasing, 0, { extra: 1 }),
+      replace(increasing, 128, { key: 'no key' }),
+      replace(increasing, 0, { key: 'no key' }),
+      replace(increasing, 128, { markedAtIso: 'today' }),
+      replace(increasing, 0, { markedAtIso: 'today' }),
+      replace(increasing, 128, { key: mark(127).key }),
+      replace(increasing, 0, { key: mark(1).key }),
+    ];
+    for (const marks of invalid) {
+      expect(await store.save(0, { marks, cleared: [] })).toEqual({ outcome: 'refused', reason: 'invalid' });
+      expect(await fs.readdir(stateDir)).toEqual([]);
+    }
+
+    const ordered = range(128).map((n) => mark(n));
+    expect(await store.save(0, { marks: ordered, cleared: [] })).toEqual({ outcome: 'saved' });
+    expect(await store.load()).toMatchObject({ outcome: 'ok', state: { revision: 1, marks: ordered } });
+
+    expect(await store.save(1, { marks: increasing, cleared: [] })).toEqual({ outcome: 'saved' });
+    expect(await store.load()).toMatchObject({ outcome: 'ok', state: { revision: 2, marks: increasing.slice(1) } });
+
+    const earlier = replace(increasing, 100, { markedAtIso: later(-1) });
+    expect(await store.save(2, { marks: earlier, cleared: [] })).toEqual({ outcome: 'saved' });
+    expect(await store.load()).toMatchObject({
+      outcome: 'ok',
+      state: { revision: 3, marks: [...increasing.slice(0, 100), ...increasing.slice(101)] },
+    });
+
+    const tied = replace(increasing, 0, { markedAtIso: later(1) });
+    expect(await store.save(3, { marks: tied, cleared: [] })).toEqual({ outcome: 'saved' });
+    expect(await store.load()).toMatchObject({ outcome: 'ok', state: { revision: 4, marks: increasing.slice(1) } });
   });
 
   it('keeps the last entry given for a cleared key and drops the oldest keys above 64', async () => {

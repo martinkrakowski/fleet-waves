@@ -7,10 +7,14 @@
  * committed, pushed or pulled.
  */
 
+import type { LaneFolderRecord } from "../../../domain/execution-records.js";
+
 /** One home worktree and the copy of it on the agy host. */
 export interface AgyEditTransferRequest {
   /** Absolute root of the worktree on the home host. */
   readonly homeWorktreePath: string;
+  /** What the attempt's record says the home folder is; absent when there is no record. */
+  readonly laneFolder?: LaneFolderRecord["form"];
   /** Absolute path of the copy: one 32-hex name directly under the agy root. */
   readonly containerPath: string;
 }
@@ -28,6 +32,7 @@ export interface AgyEditCopyRequest {
 /** Reason a seed was refused. */
 export type AgyEditSeedRefusal =
   | "invalid-path"
+  | "home-unreadable"
   | "home-dirty"
   | "destination-exists"
   | "brief-unreadable"
@@ -37,6 +42,7 @@ export type AgyEditSeedRefusal =
 /** Reason a collect was refused; the home worktree and its index were not written. */
 export type AgyEditCollectRefusal =
   | "invalid-path"
+  | "home-unreadable"
   | "home-moved"
   | "forbidden-path"
   | "forbidden-mode"

@@ -3,7 +3,8 @@
  *
  * `git worktree remove` knows nothing about a repository of its own, so the folder is removed here. It is first set
  * aside under a name only this lane uses, and what decided its removal is read once more there. When all of it is as it
- * was, the folder gets a second name and is deleted under that one; otherwise it goes back to the lane path. So the lane
+ * was, and no file has been touched since that reading began, the folder gets a second name and is deleted under that
+ * one; otherwise it goes back to the lane path. So the lane
  * path holds the whole folder or nothing, and the name of what a stopped removal left behind tells what it is:
  * `releaseLaneBase` puts a folder that was set aside back, and deletes one that has the second name.
  *
@@ -68,6 +69,20 @@ const NOTHING_ELSE_SCRIPT = [
 
 const NOT_THE_FOLDER = 40;
 const NOT_MOVED = 41;
+const TOUCHED = 42;
+/**
+ * `state <folder>` prints one line for everything below the folder: name, kind, inode, size and the time of the last
+ * change, which no program can set. It runs no git and reads no file. A folder that cannot be listed has no state.
+ */
+const STATE_FUNCTION = [
+  'state() {',
+  `  sum=$({ { find "$1" -mindepth 1 -printf '%P %y %i %s %C@\\0' || echo unread >&3; } | LC_ALL=C sort -z | sha256sum; } 3>&1)`,
+  '  case $sum in *unread*) return 1 ;; esac',
+  `  printf '%s\n' "$sum"`,
+  '}',
+].join('\n');
+/** Prints the state of the folder "$2" in "$1". */
+const STATE_SCRIPT = [STATE_FUNCTION, 'cd -P -- "$1" && state "./$2"'].join('\n');
 /** Moves the lane folder "$2" in "$1" to "$3". It must still borrow from "$4". */
 const SET_ASIDE_SCRIPT = [
   `cd -P -- "$1" && [ "$(pwd -P)" = "$1" ] || exit ${NOT_THE_FOLDER}`,
@@ -75,9 +90,11 @@ const SET_ASIDE_SCRIPT = [
   `[ "$(cat "$2/.git/objects/info/alternates")" = "$4" ] || exit ${NOT_THE_FOLDER}`,
   `mv -T -- "$2" "$3" || exit ${NOT_MOVED}`,
 ].join('\n');
-/** Moves the folder "$2" in "$1" to "$3" and deletes it there. */
+/** Moves the folder "$2" in "$1" to "$3" and deletes it there, if it still has the state "$4". */
 const DELETE_SCRIPT = [
+  STATE_FUNCTION,
   `cd -P -- "$1" && [ "$(pwd -P)" = "$1" ] || exit ${NOT_THE_FOLDER}`,
+  `[ "$(state "./$2")" = "$4" ] || exit ${TOUCHED}`,
   `mv -T -- "$2" "$3" || exit ${NOT_MOVED}`,
   'rm -rf --one-file-system -- "$3"',
 ].join('\n');
@@ -86,6 +103,25 @@ const PUT_BACK_SCRIPT = [
   `cd -P -- "$1" && [ "$(pwd -P)" = "$1" ] || exit ${NOT_THE_FOLDER}`,
   '[ -e "$2" ] || [ -L "$2" ] || exit 0',
   `[ ! -e "$3" ] && [ ! -L "$3" ] && mv -T -- "$2" "$3" || exit ${NOT_MOVED}`,
+].join('\n');
+
+const LANE_AGAIN = 40;
+/**
+ * Removes the ref "$5" while it names "$6", and makes it again when a folder for the lane is there by then: at its path
+ * "$1/$2", or next to it in the making ("$3") or set aside ("$4"). One command does both, so a caller that ends in
+ * between leaves no folder without its base. The rest of the arguments is the git command to use.
+ */
+const RELEASE_SCRIPT = [
+  'cd -P -- "$1" || exit 1',
+  'name=$2; new=$3; held=$4; ref=$5; base=$6; shift 6',
+  '"$@" update-ref -d "$ref" "$base" || exit 1',
+  // In this order: a folder in the making moves to the path. What cannot be listed counts as there.
+  `beside=$(find . -mindepth 1 -maxdepth 1 '(' -name "$new*" -o -name "$held*" ')' -print) || beside=unread`,
+  'if [ -z "$beside" ] && [ ! -e "$name" ] && [ ! -L "$name" ]; then exit 0; fi',
+  // The making of the folder may have made the ref already: only what it names afterwards counts.
+  `"$@" update-ref "$ref" "$base" '' 2>/dev/null`,
+  `[ "$("$@" rev-parse --verify --quiet "$ref")" = "$base" ] && exit ${LANE_AGAIN}`,
+  'exit 1',
 ].join('\n');
 
 /** The names a lane folder has while it is being deleted, and while it is being made. */
@@ -286,6 +322,7 @@ export async function deleteLaneFolder(executor: CommandExecutorPort, folder: La
   const id = randomUUID();
   const held = heldPrefix(lane.path) + id;
   const gone = gonePrefix(lane.path) + id;
+  let state: string;
   try {
     const moved = await answered(executor, ['sh', '-c', SET_ASIDE_SCRIPT, 'fleet-set-aside', lane.parent, lane.name, held, borrowed], 'set-aside');
     if (moved.exitCode === NOT_THE_FOLDER) {
@@ -294,12 +331,18 @@ export async function deleteLaneFolder(executor: CommandExecutorPort, folder: La
     if (moved.exitCode !== 0) {
       throw notKnown('set-aside-failed');
     }
+    // Taken before the folder is read, so that a change during the reading counts as well.
+    state = (await succeed(executor, ['sh', '-c', STATE_SCRIPT, 'fleet-state', lane.parent, held], 'lane-state', { timeoutMs: DELETE_TIMEOUT_MS })).trim();
     await requireAsBefore(executor, folder, `${lane.parent}/${held}`);
   } catch (error) {
     await putBack(executor, lane, held);
     throw error;
   }
-  const run = await answered(executor, ['sh', '-c', DELETE_SCRIPT, 'fleet-delete', lane.parent, held, gone], 'delete', { timeoutMs: DELETE_TIMEOUT_MS });
+  const run = await answered(executor, ['sh', '-c', DELETE_SCRIPT, 'fleet-delete', lane.parent, held, gone, state], 'delete', { timeoutMs: DELETE_TIMEOUT_MS });
+  if (run.exitCode === TOUCHED) {
+    await putBack(executor, lane, held);
+    throw refuse('lane-changed');
+  }
   if (run.exitCode === NOT_THE_FOLDER || run.exitCode === NOT_MOVED) {
     await putBack(executor, lane, held);
     throw notKnown('delete-failed');
@@ -349,6 +392,16 @@ export async function releaseLaneBase(
   if (kept !== target.baseCommit) {
     throw refuse('base-differs');
   }
-  await succeed(executor, pinnedLocalGitArgv(target.clonePath, ['update-ref', '-d', keepRef, kept]), 'release-base');
+  // Making the folder asks for the ref once its files are next to the path, so one of the two sees what the other did.
+  const release = await answered(executor, [
+    'sh', '-c', RELEASE_SCRIPT, 'fleet-release', lane.parent, lane.name, newPrefix(lane.path), heldPrefix(lane.path), keepRef, kept,
+    ...pinnedLocalGitArgv(target.clonePath, []),
+  ], 'release-base');
+  if (release.exitCode === LANE_AGAIN) {
+    throw refuse('lane-still-there');
+  }
+  if (release.exitCode !== 0) {
+    throw notKnown('release-base-failed');
+  }
   return { outcome: 'released' };
 }

@@ -25,7 +25,7 @@
  * park. The commit exists only on the lane's local branch.
  */
 
-import type { AttemptRecord } from '../../domain/execution-records.js';
+import { laneFolderFormOf, type AttemptRecord } from '../../domain/execution-records.js';
 import { resumedFixHeadOf } from '../../domain/stopped-attempt.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
@@ -630,6 +630,7 @@ export class CommitEditOnlyAttemptUseCase {
     try {
       diffVerdict = await diffCheck.checkLaneDiff({
         worktreePath: attempt.worktreePath,
+        laneFolder: laneFolderFormOf(attempt),
         baseCommit: attempt.baseCommit,
         allowedPathPrefixes,
         ownedPaths,
@@ -689,6 +690,7 @@ export class CommitEditOnlyAttemptUseCase {
           return readLaneDiffOutcome(
             await diffCheck.checkLaneDiff({
               worktreePath: attempt.worktreePath,
+              laneFolder: laneFolderFormOf(attempt),
               baseCommit: attempt.baseCommit,
               allowedPathPrefixes,
               ownedPaths,

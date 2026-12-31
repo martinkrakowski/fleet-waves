@@ -104,7 +104,7 @@ import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { DetachedGateJobs, gateJobKeyHash, type BatchJobStatusResult, type DetachedPollRequest, type DetachedPollResult } from './DetachedGateJobs.helper.js';
 import type { DetachedGateJobsOptions } from './DetachedGateJobs.helper.js';
 import { SEQUENCE_DEADLINE_SLACK_SECONDS, sequenceSupervisorRef } from './GateSequence.helper.js';
-import { RECORDED_OBJECTS_GIT_ENV_VARS } from './GitClonePinning.helper.js';
+import { RECORDED_OBJECTS_GIT_ENV_VARS, ownRepositoryIsReadable } from './GitClonePinning.helper.js';
 import { hostVerbsOf } from './HostVerbs.helper.js';
 import type { GateJobRecord } from '../../application/ports/out/GatePredicatePort.out-port.js';
 
@@ -151,8 +151,9 @@ export interface GatePredicateAdapterOptions {
   /** Host state root and ptrace-scope file for the detached jobs; tests only. */
   readonly detachedGateJobOptions?: DetachedGateJobsOptions;
   /**
-   * GATESETTLE: how long a freshly started detached command is waited for before one read of its job.
-   * A finished answer is used in the same call, so short commands do not cost a conductor pass each.
+   * GATESETTLE: how long a freshly started detached command is waited for at most; its job is read a few times
+   * meanwhile. A finished answer is used in the same call as soon as a read gives it, so short commands do not
+   * cost a conductor pass each.
    * Default 10000. A value that is not a finite number >= 0 means 0 (settle off); clamped to at most 30000.
    */
   readonly gateSettleMs?: number;
@@ -416,9 +417,29 @@ const MAX_SETTLE_STARTS_PER_PASS = 8;
 const SETTLE_READ_RESERVE_MS = 5000;
 /** GATESETTLE: a settle sleep shorter than this is not worth taking. */
 const MIN_SETTLE_SLEEP_MS = 500;
+/**
+ * GATESETTLE: the sleeps between the reads of one settle; the last one repeats in a longer window. Each read is one
+ * command on the host, so a command that has not ended soon is asked about less often.
+ */
+const SETTLE_SLEEP_STEPS_MS: readonly number[] = [1000, 1000, 2000, 2000, 4000];
 const DEFAULT_GATE_SETTLE_MS = 10000;
 const MAX_GATE_SETTLE_MS = 30000;
 const DEFAULT_GATE_PASS_BUDGET_MS = 180000;
+
+/** `work`'s answer, or null when it takes longer than `ms`; a rejection after that is never left unhandled. */
+async function withinMs<T>(work: Promise<T>, ms: number): Promise<T | null> {
+  work.catch(() => undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), Math.max(0, ms));
+  });
+  try {
+    return await Promise.race([work, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** Yarn's marker that the worktree's dependencies are installed (node-modules linker). */
 const YARN_STATE_FILE = join('node_modules', '.yarn-state.yml');
 const YARN_INSTALL_ARGV: readonly string[] = ['yarn', 'install', '--immutable'];
@@ -1867,6 +1888,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     return {
       attemptId: request.attemptId,
       worktreePath,
+      laneFolder: 'worktree',
       runner: relay.runner,
       baseCommit: request.baseCommit,
       candidateHeadSha: request.candidateHeadSha,
@@ -2605,10 +2627,11 @@ export class GatePredicateAdapter implements GatePredicatePort {
   }
 
   /**
-   * GATESETTLE: after a start answered `running`, sleep briefly and read the job once. Returns the answer only
-   * when it is `done` (the poll has verified the MAC); anything else, a throw, or a read that outlasts the
-   * reserve returns null so the start's `running` answer stands. The sleep is clamped to the call's remaining
-   * budget minus the reserve; the read is raced against a real timer of at most the reserve. A hung read stops
+   * GATESETTLE: after a start answered `running`, sleep and read the job in turn (`SETTLE_SLEEP_STEPS_MS`) until a
+   * read answers `done` (the poll has verified the MAC) or the window ends. Any other answer or a throw means "not
+   * finished yet"; at the end of the window, or when a read outlasts the reserve, null lets the start's `running`
+   * answer stand. The window is clamped to the call's remaining budget minus the reserve, and the time the reads
+   * take counts in it; each read is raced against a real timer of at most the reserve. An unfinished settle stops
    * every further settle of this call. Calls `jobs.poll` directly: it never touches `polledThisPass`, which
    * holds known jobs only.
    */
@@ -2619,46 +2642,55 @@ export class GatePredicateAdapter implements GatePredicatePort {
     if (this.gateSettleMs === 0 || detached.settleStarts >= MAX_SETTLE_STARTS_PER_PASS) {
       return null;
     }
-    const sleepMs = Math.min(
-      this.gateSettleMs,
-      detached.passDeadlineMs - this.nowMs() - SETTLE_READ_RESERVE_MS,
-    );
-    if (!(sleepMs >= MIN_SETTLE_SLEEP_MS)) {
+    const startedMs = this.nowMs();
+    const windowMs = Math.min(this.gateSettleMs, detached.passDeadlineMs - startedMs - SETTLE_READ_RESERVE_MS);
+    if (!(windowMs >= MIN_SETTLE_SLEEP_MS)) {
       return null;
     }
     detached.settleStarts += 1;
-    const timers: ReturnType<typeof setTimeout>[] = [];
     const stop = (): null => {
       detached.settleStarts = MAX_SETTLE_STARTS_PER_PASS;
       return null;
     };
-    const raceTimer = (ms: number): Promise<null> =>
-      new Promise<null>((resolve) => {
-        timers.push(setTimeout(() => resolve(null), Math.max(0, ms)));
-      });
-    try {
+    let sleptMs = 0;
+    for (let turn = 0; ; turn += 1) {
+      // The sleeps are summed as well, so a clock that stands still or steps back cannot lengthen the window.
+      const leftMs = windowMs - Math.max(sleptMs, this.nowMs() - startedMs);
+      if (!(leftMs >= MIN_SETTLE_SLEEP_MS)) {
+        return stop();
+      }
+      const stepMs = SETTLE_SLEEP_STEPS_MS[Math.min(turn, SETTLE_SLEEP_STEPS_MS.length - 1)]!;
+      // A rest too short for a sleep of its own is added to this one.
+      const sleepMs = leftMs - stepMs < MIN_SETTLE_SLEEP_MS ? leftMs : stepMs;
+      sleptMs += sleepMs;
       // The sleep itself is raced against the time left, so a sleep that never resolves cannot hang the call.
-      const slept = this.gateSleep(sleepMs).then(() => true as const);
-      slept.catch(() => undefined);
-      const sleepOutcome = await Promise.race([slept, raceTimer(detached.passDeadlineMs - this.nowMs())]);
-      if (sleepOutcome === null || this.nowMs() >= detached.passDeadlineMs) {
+      let slept: true | null;
+      try {
+        slept = await withinMs(
+          this.gateSleep(sleepMs).then(() => true as const),
+          detached.passDeadlineMs - this.nowMs(),
+        );
+      } catch {
+        return null;
+      }
+      if (slept === null || this.nowMs() >= detached.passDeadlineMs) {
         return stop();
       }
-      const readBudgetMs = Math.min(SETTLE_READ_RESERVE_MS, detached.passDeadlineMs - this.nowMs());
-      const read = detached.jobs.poll({ ...request, mode: 'read' });
-      // A read that rejects after losing the race must not surface as an unhandled rejection.
-      read.catch(() => undefined);
-      const answer = await Promise.race([read, raceTimer(readBudgetMs)]);
+      let answer: DetachedPollResult | null;
+      try {
+        answer = await withinMs(
+          detached.jobs.poll({ ...request, mode: 'read' }),
+          Math.min(SETTLE_READ_RESERVE_MS, detached.passDeadlineMs - this.nowMs()),
+        );
+      } catch {
+        continue;
+      }
       // A read that completes after the deadline is never accepted.
-      if (answer === null || answer.state !== 'done' || this.nowMs() > detached.passDeadlineMs) {
+      if (answer === null || this.nowMs() > detached.passDeadlineMs) {
         return stop();
       }
-      return answer;
-    } catch {
-      return null;
-    } finally {
-      for (const timer of timers) {
-        clearTimeout(timer);
+      if (answer.state === 'done') {
+        return answer;
       }
     }
   }
@@ -3432,6 +3464,11 @@ export class GatePredicateAdapter implements GatePredicatePort {
       return fail('invalid base or candidate commit');
     }
 
+    // The status below reads the files with the settings of the folder, which are the lane's when the repository is.
+    if (request.laneFolder === 'own' && !(await ownRepositoryIsReadable(executor, request.worktreePath, GIT_TIMEOUT_MS))) {
+      return unknown('the lane repository could not be read safely');
+    }
+
     const revParse = await this.runGit(executor, request.worktreePath, ['rev-parse', 'HEAD']);
     if (gitFailed(revParse)) {
       return unknown('git rev-parse did not complete');
@@ -3520,6 +3557,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
         await inCurrentPhase('diff-check', async () =>
           await laneDiffCheck.checkLaneDiff({
             worktreePath: request.worktreePath,
+            ...(request.laneFolder !== undefined ? { laneFolder: request.laneFolder } : {}),
             baseCommit: request.baseCommit,
             allowedPathPrefixes: request.allowedPathPrefixes,
             ...(lists.ownedPaths !== undefined ? { ownedPaths: lists.ownedPaths } : {}),

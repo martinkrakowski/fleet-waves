@@ -550,6 +550,72 @@ describe('sweepWorktrees', () => {
   });
 });
 
+describe('the idle-worktree pass counts its unknowns by reason code', () => {
+  it('counts idle-worktree unknowns by reason code in summary and decision', async () => {
+    let call = 0;
+    const zombies = vi.fn(async () => {
+      call += 1;
+      if (call === 1) {
+        return {
+          outcome: 'completed',
+          findings: [],
+          attention: [],
+          repairs: [],
+          worktrees: [],
+          unknown: [
+            { subject: 'w1', reason: 'git-failed' },
+            { subject: 'w2', reason: 'stat-failed' },
+            { subject: 'w3', reason: 'git-failed' },
+          ],
+        };
+      }
+      throw new Error('boom');
+    });
+    const summary = await sweepWorktrees({
+      runtime: fakeRuntime({ zombies }),
+      reaper: REAPER,
+      nowIso: NOW,
+      dryRun: false,
+    });
+    const idle = summary.idleWorktrees;
+    if (idle === null || 'outcome' in idle) {
+      throw new Error('expected the idle pass to have run');
+    }
+    expect(idle.unknown).toBe(4);
+    expect(idle.unknownByCode).toEqual({ 'git-failed': 2, 'stat-failed': 1, 'reap-threw:Error': 1 });
+    expect(Object.values(idle.unknownByCode ?? {}).reduce((sum, count) => sum + count, 0)).toBe(idle.unknown);
+    const decision = decisionOfSummary(summary);
+    if (decision.decision !== 'ran') {
+      throw new Error(`expected a ran decision, got ${decision.decision}`);
+    }
+    expect(decision.idle).toEqual({ repaired: 0, unknown: 4, unknownByCode: { 'git-failed': 2, 'stat-failed': 1, 'reap-threw:Error': 1 } });
+  });
+
+  it('omits unknownByCode when idle-worktree sweep records zero unknowns', async () => {
+    const zombies = vi.fn(async () => ({
+      outcome: 'completed', findings: [], attention: [], repairs: [], worktrees: [], unknown: [],
+    }));
+    const summary = await sweepWorktrees({
+      runtime: fakeRuntime({ zombies }),
+      reaper: REAPER,
+      nowIso: NOW,
+      dryRun: false,
+    });
+    const idle = summary.idleWorktrees;
+    if (idle === null || 'outcome' in idle) {
+      throw new Error('expected the idle pass to have run');
+    }
+    expect(idle.unknown).toBe(0);
+    expect(idle.unknownByCode).toBeUndefined();
+    expect(summary.idleWorktrees).toStrictEqual({ projects: 2, reported: 0, repaired: 0, unknown: 0 });
+    const decision = decisionOfSummary(summary);
+    if (decision.decision !== 'ran') {
+      throw new Error(`expected a ran decision, got ${decision.decision}`);
+    }
+    expect(decision.idle).toStrictEqual({ repaired: 0, unknown: 0 });
+  });
+});
+
 describe('global bound and terminal detection', () => {
   it('the idle pass gets only what the terminal pass left of the cap, and is skipped at zero', async () => {
     const zombies = vi.fn(async () => ({
@@ -2624,6 +2690,64 @@ describe('finished runs whose folder is overdue', () => {
     const dry = await sweepWorktrees({ runtime: runtime as unknown as FleetCliRuntime, reaper: OFF, nowIso: NOW, dryRun: true });
     expect(dry.overdue).toEqual([overdueRun('a', 'dirty')]);
     expect(record).not.toHaveBeenCalled();
+  });
+});
+
+describe('lane repositories without a record', () => {
+  const HOUR = 60 * 60 * 1000;
+  const folder = (projectId: string, state: string) => ({ projectId, path: `/wt/${state}`, state });
+  const own = {
+    folders: [folder('p1', 'no-record'), folder('p1', 'no-base'), folder('p1', 'ended'), folder('p2', 'owned'), folder('p2', 'unread')],
+    basesReleased: 2, staleReceives: 3, problems: ['lane-holds-other-work'],
+    basesKept: [{ projectId: 'p1', branchName: 'b', reason: 'no-record' }, { projectId: 'p2', branchName: 'c', reason: 'lane-still-there' }],
+  };
+  /** One hourly job against an attention store that keeps one item per project, as the real one does. */
+  async function hourlyJob(items: Record<string, unknown>[], nowMs: number, found: object | undefined, list?: () => Promise<never>) {
+    const dir = mkdtempSync(join(tmpdir(), 'gc-own-'));
+    try {
+      const record = vi.fn(async (body: { projectId: string }) => {
+        items.splice(0, items.length, ...items.filter((item) => item['projectId'] !== body.projectId), { ...body, lastRaisedAtIso: new Date(nowMs).toISOString() });
+        return { outcome: 'raised' };
+      });
+      const orphans = { outcome: 'completed', dryRun: false, capped: false, wouldRemove: [], removedPaths: [], ...(found === undefined ? {} : { own: found }), counts: { registered: 0, liveReferenced: 0, eligible: 0, removed: 0, refused: 0, unknown: 0 } };
+      const runtime = fakeRuntime({ reap: vi.fn(async () => ({ ...reaped([]), skipped: [] })) }) as unknown as { coordination: Record<string, unknown>; conductor: Record<string, unknown> };
+      runtime.conductor.reapOrphanWorktrees = { reapOrphanWorktrees: async () => orphans };
+      runtime.coordination.recordAttentionItem = { recordAttentionItem: record };
+      runtime.coordination.listAttentionItems = {
+        listAttentionItems: list ?? (async ({ projectId, kind }: { projectId: string; kind: string }) => ({ items: items.filter((item) => item['projectId'] === projectId && item['kind'] === kind).map((item) => ({ item, revision: 1 })) })),
+      };
+      const gate = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+      expect(await gate.claim(nowMs, false, 60_000, true)).toBeNull();
+      const summary = await sweepInBatches({ runtime: runtime as unknown as FleetCliRuntime, reaper: REAPER, nowIso: () => new Date(nowMs).toISOString(), gate });
+      await gate.release();
+      return { summary, record };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it('raises one item per project that has any, once a day and not with every job', async () => {
+    const items: Record<string, unknown>[] = [];
+    const start = Date.parse(NOW);
+    const first = await hourlyJob(items, start, own);
+    expect(first.summary.orphanWorktrees).toMatchObject({
+      own: { folders: 5, basesReleased: 2, staleReceives: 3, unrecorded: { p1: 3 }, problems: { 'lane-holds-other-work': 1, 'lane-still-there': 1 } },
+    });
+    expect(first.record.mock.calls).toEqual([[{
+      projectId: 'p1', kind: 'worktree-gc-unrecorded', subject: { kind: 'project', ref: 'p1' }, workOrderId: null,
+      summary: '3 lane repositories or their base commits have no record that matches, so nothing removes them; list them with: conductor worktrees orphans',
+    }, 'conductor']]);
+    expect((await hourlyJob(items, start + 23 * HOUR, own)).record).not.toHaveBeenCalled();
+    expect((await hourlyJob(items, start + 24 * HOUR, own)).record).toHaveBeenCalledTimes(1);
+  });
+
+  it('raises nothing when there is none, and does not fail when the items cannot be read', async () => {
+    const none = await hourlyJob([], Date.parse(NOW), undefined);
+    expect(none.record).not.toHaveBeenCalled();
+    expect(none.summary.orphanWorktrees).not.toHaveProperty('own');
+    const unread = await hourlyJob([], Date.parse(NOW), own, () => Promise.reject(new Error('down')));
+    expect(unread.record).not.toHaveBeenCalled();
+    expect(unread.summary.orphanWorktrees).toMatchObject({ outcome: 'completed' });
   });
 });
 

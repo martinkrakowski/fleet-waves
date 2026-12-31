@@ -4,7 +4,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 
@@ -59,9 +59,9 @@ function compose(attempt: AttemptRecord, profileRead: ComposeExecutionHostsInput
     ...(profileRead === undefined ? {} : { profileRead }),
   });
   vi.spyOn(composed.attemptRepository, 'findAttemptById').mockResolvedValue(attempt);
-  vi.spyOn(composed.attemptRepository, 'listAttemptsByWorktreePath').mockImplementation(async (folder) => (folder === LANE ? [attempt] : []));
+  vi.spyOn(composed.attemptRepository, 'listAttemptsByWorktreePath').mockImplementation(async (folder) => (folder === attempt.worktreePath ? [attempt] : []));
   vi.spyOn(composed.workOrderRepository, 'findWorkOrderById').mockResolvedValue({ projectId: 'p-1' } as never);
-  return { artifacts: composed.attemptArtifact, locator: reviewLocatorRef.locator! };
+  return { artifacts: composed.attemptArtifact, workspace: composed.workspace, locator: reviewLocatorRef.locator! };
 }
 
 function ownAttempt(baseCommit: string, receivedHead: string): AttemptRecord {
@@ -82,6 +82,23 @@ describe('the composed reads of a lane that works in a repository of its own', (
     expect(await (await locator.locate('att-1')).readDiff(base, head)).toContain('+b.txt');
     expect(readProjectProfile).toHaveBeenCalledWith('p-1');
     await expect(artifacts.readTrackedPaths(LANE, base, attempt.runner)).rejects.toMatchObject({ name: 'LaneCommitNotReceivedError' });
+  });
+
+  it('save no edits of such a lane when its git folder is not in its place', async () => {
+    const { clone: lane, base, head } = cloneWithWork();
+    writeFileSync(path.join(lane, 'a.txt'), 'changed\n');
+    const aside = `${lane}-aside`;
+    const patchPath = `${lane}-patch`;
+    folders.push(aside, patchPath);
+    renameSync(path.join(lane, '.git'), aside);
+    writeFileSync(path.join(lane, '.git'), `gitdir: ${aside}\n`);
+    const attempt = { ...ownAttempt(base, head), worktreePath: lane } as AttemptRecord;
+    const { workspace } = compose(attempt, undefined);
+    const request = { worktreePath: lane, patchPath, recordedHost: attempt.runner };
+    expect(await workspace.preserveWorktreeEdits(request)).toEqual({ outcome: 'refused', reason: 'git-refused' });
+    expect(existsSync(patchPath)).toBe(false);
+    const worktreeAttempt: AttemptRecord = { ...attempt, laneFolder: undefined };
+    expect(await compose(worktreeAttempt, undefined).workspace.preserveWorktreeEdits(request)).toMatchObject({ outcome: 'preserved' });
   });
 
   it('answer nothing without the project profiles', async () => {

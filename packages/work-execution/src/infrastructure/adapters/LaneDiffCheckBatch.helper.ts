@@ -3,7 +3,7 @@
  *
  * The per-call form issues one command (one `ssh` over the ssh executor) per
  * git call: hundreds per evaluation. The batched form runs the same commands
- * with the same hardening (`env GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=<never>
+ * with the same hardening (`env GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=none GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=<never>
  * git --no-replace-objects -C <worktree> <pinned config>`) inside ONE fixed
  * `sh -c` script per round and returns every raw result as a line-oriented
  * record stream; all decisions stay in the adapter. Two rounds exist because
@@ -16,28 +16,60 @@
  * Content is carried base64-encoded so no byte can forge a record.
  */
 
+import { NO_FETCH_GIT_ENV_VARS } from './GitClonePinning.helper.js';
 import { posixQuote } from './SshExecutor.adapter.js';
 
 /** A graft path that never exists (see LaneDiffCheckAdapter). */
 const GRAFT_NEVER = '/nonexistent/fleet-v2-lane-diff-check-no-grafts';
+
+/**
+ * A folder that is not recorded as a worktree is read without what its own settings add: a lane can write all of it,
+ * so nothing found there shows that its settings are those of the clone. A lane recorded as a repository of its own
+ * must have its git folder in its place, and git must use that one alone. Every filter driver is then switched off by
+ * name, and a repository checked out inside is not entered. A driver name or a path that cannot be passed on safely, and
+ * a checked out inner repository, end the round without an answer.
+ */
+const OWN_REPOSITORY = String.raw`X=; S=
+if [ "$F" = own ]; then
+  d=$(cd -P -- "$W" && pwd -P) && [ ! -L "$W/.git" ] && [ -d "$W/.git" ] || exit 5
+  [ "$(g rev-parse --path-format=absolute --git-dir --git-common-dir 2>/dev/null)" = "$(printf '%s/.git\n%s/.git' "$d" "$d")" ] || exit 5
+fi
+if [ "$F" != worktree ]; then
+  g config -z --includes --name-only --get-regexp '^filter\..*\.(clean|smudge|process)$' >"$T/f" 2>/dev/null
+  [ "$?" -le 1 ] || exit 5
+  tr '\0' '\n' <"$T/f" >"$T/l" && sed 's/^filter\.//; s/\.[^.]*$//' "$T/l" >"$T/n" && sort -u "$T/n" >"$T/d" || exit 5
+  while IFS= read -r d; do
+    case $d in ''|*[!A-Za-z0-9_.-]*) exit 5 ;; esac
+    X="$X -c filter.$d.clean= -c filter.$d.smudge= -c filter.$d.process= -c filter.$d.required=false"
+  done <"$T/d"
+  g ls-files -s -z >"$T/f" 2>/dev/null || exit 5
+  tr '\n\0' '\001\n' <"$T/f" >"$T/l" && sed -n "s/^160000 [^$(printf '\t')]*$(printf '\t')//p" "$T/l" >"$T/d" || exit 5
+  while IFS= read -r d; do
+    case $d in *"$(printf '\001')"*) exit 5 ;; esac
+    if [ -e "$W/$d/.git" ] || [ -L "$W/$d/.git" ]; then exit 5; fi
+  done <"$T/d"
+  S=--ignore-submodules=dirty
+fi
+`;
 
 /** A worktree file larger than this is an unreadable path, like the per-call cap. */
 const MAX_FILE_BYTES = 64 * 1024 * 1024;
 
 function preamble(configArgs: readonly string[]): string {
   const config = configArgs.map(posixQuote).join(' ');
-  return String.raw`W=$1; MODE=$2
+  return String.raw`W=$1; MODE=$2; F=$5
 T=$(mktemp -d) || exit 3
 trap 'rm -rf "$T"' EXIT
-g() { env GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=${posixQuote(GRAFT_NEVER)} git --no-replace-objects -C "$W" ${config} "$@" </dev/null; }
-gi() { env GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=${posixQuote(GRAFT_NEVER)} git --no-replace-objects -C "$W" ${config} "$@"; }
+g() { env ${NO_FETCH_GIT_ENV_VARS.join(' ')} GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=${posixQuote(GRAFT_NEVER)} git --no-replace-objects -C "$W" ${config} $X "$@" </dev/null; }
+gi() { env ${NO_FETCH_GIT_ENV_VARS.join(' ')} GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=${posixQuote(GRAFT_NEVER)} git --no-replace-objects -C "$W" ${config} $X "$@"; }
 emit() { sz=$(wc -c < "$3") || exit 4; sz=$((sz + 0)); base64 < "$3" > "$T/e1" || exit 4; tr -d '\n' < "$T/e1" > "$T/e2" || exit 4; printf '%s %s %s ' "$1" "$2" "$sz" || exit 4; cat "$T/e2" || exit 4; printf '\n' || exit 4; }
-`;
+${OWN_REPOSITORY}`;
 }
 
 /**
  * Round 1: `$1` worktree, `$2` mode (`trusted`|`off`), `$3` diff revision
- * (the base commit, or `HEAD`), `$4` the base commit (trusted mode only).
+ * (the base commit, or `HEAD`), `$4` the base commit (trusted mode only),
+ * `$5` the recorded form of the folder (`worktree`, `own`, or `-`).
  * Records: `BT <tree id|->`, then `<TAG> <rc> - <bytes> <b64>` for the status, the
  * name-status against the revision, the cached name-status and the two
  * config key lists, then `END`.
@@ -57,8 +89,8 @@ if [ "$MODE" = trusted ]; then
   fi
 fi
 printf 'BT %s\n' "$BT"
-g status --porcelain=v1 -z --untracked-files=all >"$T/o" 2>/dev/null; emit ST "$? -" "$T/o"
-g diff --no-color --no-renames --name-status -z --src-prefix=a/ --dst-prefix=b/ "$REV" >"$T/o" 2>/dev/null; emit NS "$? -" "$T/o"
+g status --porcelain=v1 -z --untracked-files=all $S >"$T/o" 2>/dev/null; emit ST "$? -" "$T/o"
+g diff --no-color --no-renames --name-status -z --src-prefix=a/ --dst-prefix=b/ $S "$REV" >"$T/o" 2>/dev/null; emit NS "$? -" "$T/o"
 g diff --cached --no-color --no-renames --name-status -z >"$T/o" 2>/dev/null; emit CN "$? -" "$T/o"
 g config -z --local --includes --name-only --list >"$T/o" 2>/dev/null; emit CL "$? -" "$T/o"
 g config -z --worktree --includes --name-only --list >"$T/o" 2>/dev/null; emit CW "$? -" "$T/o"
@@ -70,7 +102,7 @@ exit 0
 
 /**
  * Round 2: `$1` worktree, `$2` mode, `$3` base commit, `$4` verified base
- * tree id or `-`; stdin is one `<flags>TAB<path>` line per path (flag `w`:
+ * tree id or `-`, `$5` as in round 1; stdin is one `<flags>TAB<path>` line per path (flag `w`:
  * read the worktree copy, `i`: read the index blob and the base blob).
  * Records, keyed by the 1-based line number n:
  * `W n <link 0|1> <read rc> <b64>`, `I n <probe rc> <read rc> <b64>`,

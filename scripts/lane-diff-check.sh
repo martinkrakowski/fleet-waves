@@ -52,13 +52,18 @@
 #
 #   lane-diff-check.sh <worktree> [--base <ref>] [--brief <file>] [--strict-brief]
 #                      [--allow-protected <extended regex>] [--quiet]
-#                      [--owned-paths <file> [--expected-artifacts <file>]]
+#                      [--owned-paths <file> [--expected-artifacts <file>]] [--clone <path>]
 # --owned-paths / --expected-artifacts name files with one literal entry per line (never globs).
 # With --owned-paths, a reviewed path that is not under an owned entry (segment-safe, case-sensitive),
 # not exactly an expected artifact and not a generated barrel of an owned path is reported as
 # outside-owned-paths; an unreadable or malformed list (blank or whitespace-only line, carriage
 # return, __proto__, constructor, prototype) refuses every reviewed path. Same semantics as the
 # TypeScript domain's decodeOwnedList and normalizePrefix. Omitted: the rule is inactive.
+# --clone names the clone that the worktree belongs to. A lane can write everything in its folder, so the folder
+# cannot show whose git settings are read there; the clone can, when it lists the folder as a worktree and git uses
+# that clone's git folder in it. Such a worktree is read with the settings of its clone. Every other folder, and
+# every folder without --clone, is read as a repository of its own: nothing is fetched, and a repository checked out
+# inside it refuses. This cannot see what a lane that may write the clone changed there.
 # --base defaults to origin/main when it exists, else the working tree is compared with HEAD only.
 # Pass the recorded base commit sha: only a sha enables the base-line allowance.
 # Exit: 0 clean; 1 at least one finding; 2 usage or not a git worktree.
@@ -82,6 +87,7 @@ strict=0
 allow=''
 quiet=0
 rules=''
+clone=''
 owned_file=''; owned_set=0; expected_file=''; expected_set=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -92,6 +98,7 @@ while [ "$#" -gt 0 ]; do
     --quiet) quiet=1 ;;
     --owned-paths) [ "$#" -ge 2 ] || { echo "lane-diff-check: --owned-paths needs a value" >&2; exit 2; }; owned_file=$2; owned_set=1; shift ;;
     --expected-artifacts) [ "$#" -ge 2 ] || { echo "lane-diff-check: --expected-artifacts needs a value" >&2; exit 2; }; expected_file=$2; expected_set=1; shift ;;
+    --clone) [ "$#" -ge 2 ] && [ -d "$2" ] || { echo "lane-diff-check: --clone needs the folder of a clone" >&2; exit 2; }; clone=$(CDPATH= cd -P -- "$2" && pwd -P) || exit 2; shift ;;
     --rules) [ "$#" -ge 2 ] || { echo "lane-diff-check: --rules needs a value" >&2; exit 2; }; rules=$2; shift ;;
     -h | --help) sed -n '2,25p' "$0"; exit 0 ;;
     -*) echo "lane-diff-check: unknown option $1" >&2; exit 2 ;;
@@ -170,7 +177,7 @@ for re in "$ROOT_CI" "$ANY_CI" "$NM_EXEMPT_CI" "$BUILD_EXEMPT_CI" "$ALLOW_CI"; d
   printf 'x\n' | grep -Eiq -- "$re"
   [ "$?" -ne 2 ] || { echo "lane-diff-check: a rule in $RULE_FILE is not a valid pattern" >&2; exit 2; }
 done
-[ -n "$wt" ] || { echo "usage: lane-diff-check.sh <worktree> [--base <ref>] [--brief <file>] [--strict-brief] [--allow-protected <regex>] [--quiet] [--rules <table>] [--owned-paths <file> [--expected-artifacts <file>]]" >&2; exit 2; }
+[ -n "$wt" ] || { echo "usage: lane-diff-check.sh <worktree> [--base <ref>] [--brief <file>] [--strict-brief] [--allow-protected <regex>] [--quiet] [--rules <table>] [--owned-paths <file> [--expected-artifacts <file>]] [--clone <path>]" >&2; exit 2; }
 [ -d "$wt" ] || { echo "lane-diff-check: $wt is not a directory" >&2; exit 2; }
 # A lane can write refs/replace/* or a grafts file in the shared clone. Every git call below reads
 # only the real objects, so neither the diff nor the base-line allowance can be redirected.
@@ -180,9 +187,31 @@ GIT_NO_REPLACE_OBJECTS=1
 GIT_GRAFT_FILE=/nonexistent/fleet-v2-lane-diff-check-no-grafts
 export GIT_NO_REPLACE_OBJECTS GIT_GRAFT_FILE
 cd "$wt" || exit 2
-git rev-parse --show-toplevel >/dev/null 2>&1 || { echo "lane-diff-check: $wt is not a git worktree" >&2; exit 2; }
-top=$(git rev-parse --show-toplevel) || exit 2
+own_git() { env GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=none git "$@"; }
+top=$(own_git rev-parse --show-toplevel 2>/dev/null) || { echo "lane-diff-check: $wt is not a git worktree" >&2; exit 2; }
 cd "$top" || exit 2
+# The git folder $2 (--git-dir or --git-common-dir) that git uses in folder $1, without links.
+git_folder() { (CDPATH= cd -- "$1" && d=$(own_git rev-parse "$2" 2>/dev/null) && [ -n "$d" ] && CDPATH= cd -P -- "$d" && pwd -P); }
+# The clone lists this folder as a worktree, and git reads that clone's settings here.
+is_worktree_of_clone() {
+  [ -n "$clone" ] || return 1
+  here=$(pwd -P) && shared=$(git_folder . --git-common-dir) && private=$(git_folder . --git-dir) || return 1
+  [ "$shared" != "$private" ] && [ "$shared" = "$(git_folder "$clone" --git-common-dir)" ] || return 1
+  listed=$(own_git -C "$clone" worktree list --porcelain 2>/dev/null) || return 1
+  printf '%s\n' "$listed" | grep -Fxq -- "worktree $here"
+}
+OWN=0
+if ! is_worktree_of_clone; then
+  OWN=1
+  GIT_NO_LAZY_FETCH=1
+  GIT_ALLOW_PROTOCOL=none
+  export GIT_NO_LAZY_FETCH GIT_ALLOW_PROTOCOL
+  [ -z "$clone" ] || echo "lane-diff-check: --clone does not list this folder as its worktree; read as a repository of its own" >&2
+  # Names only. Exit 1 of git config: no such key.
+  partial=$(own_git config --includes --name-only --get-regexp '^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$' 2>/dev/null)
+  [ "$?" -le 1 ] || { echo "lane-diff-check: the git config could not be read" >&2; exit 2; }
+  [ -z "$partial" ] || echo "lane-diff-check: this is a partial clone and nothing is fetched here; a check that needs a missing object refuses. Fetch the objects first, or check a worktree of the clone with --clone" >&2
+fi
 if [ -n "$brief" ]; then
   [ -f "$brief" ] || { echo "lane-diff-check: no brief at $brief" >&2; exit 2; }
 fi
@@ -412,12 +441,25 @@ has_head() {
   [ "$?" = 1 ] || refuse "could not read HEAD"
   return 1
 }
+# A repository checked out inside would be read with that one's settings, so it is not entered and leaves
+# this check without an answer.
+INNER=''
+if [ "$OWN" = 1 ]; then
+  INNER=--ignore-submodules=dirty
+  g ls-files -s -z > "$T/entries" || refuse "could not list changed files"
+  tr '\n\0' '\001\n' < "$T/entries" > "$T/entry-lines" &&
+    sed -n "s/^160000 [^$(printf '\t')]*$(printf '\t')//p" "$T/entry-lines" > "$T/inner" || refuse "could not list changed files"
+  while IFS= read -r p; do
+    case "$p" in *"$(printf '\001')"*) refuse "a changed file name contains a newline; refusing" ;; esac
+    if [ -e "$p/.git" ] || [ -L "$p/.git" ]; then refuse "a repository is checked out inside this one; for a worktree, name its clone with --clone"; fi
+  done < "$T/inner"
+fi
 collect() {
   if has_head; then
     if [ -n "$base" ]; then
       g diff --no-renames --name-only -z "$base...HEAD" 2>/dev/null || g diff --no-renames --name-only -z "$base" HEAD || return 1
     fi
-    g diff --no-renames --name-only -z HEAD || return 1
+    g diff --no-renames --name-only -z $INNER HEAD || return 1
   else
     # Unborn HEAD: everything staged is new.
     g diff --cached --no-renames --name-only -z || return 1

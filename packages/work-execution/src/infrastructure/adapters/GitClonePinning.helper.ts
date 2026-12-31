@@ -46,19 +46,26 @@ export const CLONE_REMOTE_GIT_ENV_VARS = [
   'GIT_TERMINAL_PROMPT=0',
 ] as const;
 
+/** Git then fetches nothing: an object that is missing stays missing. */
+export const NO_FETCH_GIT_ENV_VARS = ['GIT_NO_LAZY_FETCH=1', 'GIT_ALLOW_PROTOCOL=none'] as const;
+
 /**
  * Git then reads every commit as it was recorded: no replace refs and no grafts, both of which live in the clone.
- * The path never exists; an existing file, even an empty one, makes every call print a hint.
+ * The path never exists; an existing file, even an empty one, makes every call print a hint. Only for a call that
+ * says itself what it may fetch.
  */
-export const RECORDED_OBJECTS_GIT_ENV_VARS = [
+export const AS_RECORDED_GIT_ENV_VARS = [
   'GIT_NO_REPLACE_OBJECTS=1',
   'GIT_GRAFT_FILE=/nonexistent/fleet-v2-no-grafts',
 ] as const;
 
+/** Environment of every read of recorded objects: as they were recorded, and nothing is fetched for one that is missing. */
+export const RECORDED_OBJECTS_GIT_ENV_VARS = [...NO_FETCH_GIT_ENV_VARS, ...AS_RECORDED_GIT_ENV_VARS] as const;
+
 /** One local git call, pinned. */
 export function pinnedLocalGitArgv(repoOrWorktreePath: string, gitArgs: readonly string[]): string[] {
   return [
-    'env', ...CLONE_LOCAL_GIT_ENV_VARS, ...RECORDED_OBJECTS_GIT_ENV_VARS,
+    'env', ...CLONE_LOCAL_GIT_ENV_VARS, ...AS_RECORDED_GIT_ENV_VARS,
     'git', '-C', repoOrWorktreePath, ...CLONE_GIT_CONFIG_PINS, ...gitArgs,
   ];
 }
@@ -74,7 +81,7 @@ export function pinnedRemoteGitArgv(
   trailingArgs: readonly string[],
 ): string[] {
   return [
-    'env', ...CLONE_REMOTE_GIT_ENV_VARS, ...RECORDED_OBJECTS_GIT_ENV_VARS,
+    'env', ...CLONE_REMOTE_GIT_ENV_VARS, ...AS_RECORDED_GIT_ENV_VARS,
     'git', '-C', repoPath, ...CLONE_GIT_CONFIG_PINS,
     subcommand,
     ...(subcommand === 'push'
@@ -94,6 +101,12 @@ export const CLONE_UNTRUSTED_PUSH_CONFIG_KEY_PATTERNS: readonly RegExp[] = [
   /^remote\..+\.(pushurl|push|mirror)$/is,
   /^push\.pushoption$/is,
 ];
+
+/**
+ * Keys of a partial clone, which fetches what it does not hold. Refused with the shared set, which names the
+ * promisor key of a remote; kept here because a host agent answers under the shared rules by their number.
+ */
+const PARTIAL_CLONE_KEY_PATTERNS: readonly RegExp[] = [/^extensions\.partialclone$/is, /^remote\..+\.partialclonefilter$/is];
 
 /** Cap on the captured configuration listing. */
 const CONFIG_READ_MAX_BUFFER_BYTES = 1_048_576;
@@ -252,7 +265,7 @@ export async function checkCloneConfigTrusted(
     if (run.exitCode === null || run.error !== undefined || run.exitCode !== 0) {
       return { outcome: 'unknown' };
     }
-    const keys = findUntrustedCloneConfigKeys(run.stdout, extraKeyPatterns);
+    const keys = findUntrustedCloneConfigKeys(run.stdout, [...PARTIAL_CLONE_KEY_PATTERNS, ...extraKeyPatterns]);
     if (keys.length > 0) {
       return { outcome: 'refused', reason: 'clone-config-untrusted', keys };
     }
@@ -262,6 +275,55 @@ export async function checkCloneConfigTrusted(
   } catch {
     return { outcome: 'unknown' };
   }
+}
+
+/**
+ * Exit 0: `.git` in the folder is a real folder, and it is the one that git uses there, alone. Git passes over a folder
+ * that is empty or is no repository, and goes on in the folders above; a `commondir` file sends it to another one.
+ */
+const OWN_GIT_FOLDER_SCRIPT = [
+  'cd -P -- "$1" && here=$(pwd -P) && [ ! -L .git ] && [ -d .git ] || exit 1',
+  'shift; used=$("$@" 2>/dev/null) || exit 1',
+  `[ "$used" = "$(printf '%s/.git\\n%s/.git' "$here" "$here")" ] || exit 1`,
+].join('\n');
+
+/** The question whether git uses the folder's own `.git` and nothing else: exit 0 is yes, 1 is no. */
+export function ownGitFolderArgv(worktreePath: string): string[] {
+  return [
+    'sh', '-c', OWN_GIT_FOLDER_SCRIPT, 'fleet-git-folder', worktreePath,
+    ...pinnedLocalGitArgv(worktreePath, ['rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir']),
+  ];
+}
+
+/**
+ * Whether the git folder of a lane that is recorded as a repository of its own is in its place and is the one git uses.
+ * With anything else there, git would read another repository. False also when that could not be read.
+ */
+export async function hasOwnGitFolder(executor: CommandExecutorPort, worktreePath: string, timeoutMs: number): Promise<boolean> {
+  try {
+    const run = await executor.run(ownGitFolderArgv(worktreePath), { timeoutMs });
+    return run.exitCode === 0 && run.error === undefined;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether git may read the files of a lane that is a repository of its own: its git folder is in its place, its
+ * settings are trusted and no repository is checked out inside it. False also when that could not be read.
+ */
+export async function ownRepositoryIsReadable(
+  executor: CommandExecutorPort,
+  worktreePath: string,
+  timeoutMs: number,
+): Promise<boolean> {
+  return (await hasOwnGitFolder(executor, worktreePath, timeoutMs)) && (await filesAreReadable(executor, worktreePath, timeoutMs));
+}
+
+/** The settings are trusted and no repository is checked out inside: for a folder whose form is not recorded. */
+export async function filesAreReadable(executor: CommandExecutorPort, worktreePath: string, timeoutMs: number): Promise<boolean> {
+  const config = await checkCloneConfigTrusted(executor, worktreePath, timeoutMs);
+  return config.outcome === 'trusted' && (await nestedRepositoryState(executor, worktreePath, timeoutMs)) === 'absent';
 }
 
 /**

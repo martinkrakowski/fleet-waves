@@ -22,7 +22,13 @@ import type {
 import type { LaneRunStopKeyMode } from '../../domain/lane-run-keys.js';
 import { LANE_RUN_KEY_ATTEMPT_RULE, LANE_RUN_KEY_HEAD_RULE } from '../../domain/lane-run-records.js';
 import type { LaneRunKeyStep } from '../../domain/lane-run-records.js';
-import { FileLockTimeoutError, StateFileUnreadableError, withFileLock } from './file-store.js';
+import {
+  FileLockTimeoutError,
+  StateFileUnknownVersionError,
+  StateFileUnreadableError,
+  StateFileUnreadableReadOnlyError,
+  withFileLock,
+} from './file-store.js';
 import {
   LaneRunJournalAdapter,
   RUN_JOURNAL_DEFAULT_LOCK_WAIT_MS,
@@ -101,6 +107,39 @@ function resultEntry(key: string, outcome: LaneRunJournalOutcome): LaneRunJourna
 
 function conductEntry(): LaneRunJournalEntryRecord {
   return baseEntry('conduct', { runId: RUN_ID, state: 'running' });
+}
+
+function conductFor(
+  runId: string,
+  state: LaneRunJournalEntryRecord['state'],
+  recordedAtIso: string,
+): LaneRunJournalEntryRecord {
+  return baseEntry('conduct', { runId, state, recordedAtIso });
+}
+
+function stepIntentFor(
+  runId: string,
+  step: LaneRunKeyStep,
+  recordedAtIso: string,
+): LaneRunJournalEntryRecord {
+  const built = buildLaneRunStepKey({
+    runId,
+    round: 0,
+    step,
+    seatIndex: 0,
+    attemptOrdinal: LANE_RUN_KEY_ATTEMPT_RULE[step] === 'required' ? 1 : null,
+    head12: LANE_RUN_KEY_HEAD_RULE[step] === 'required' ? '0123456789ab' : null,
+    retry: null,
+  });
+  if (!built.ok) {
+    throw new Error(built.error);
+  }
+  return baseEntry('intent', {
+    key: built.key,
+    runId,
+    mintedId: nextUlid(),
+    recordedAtIso,
+  });
 }
 
 function stopIntent(mode: LaneRunStopKeyMode, via: LaneRunKeyVia = 'web'): LaneRunJournalEntryRecord {
@@ -513,6 +552,132 @@ describe('LaneRunJournalAdapter', () => {
       } finally {
         readSpy.mockRestore();
       }
+    });
+  });
+
+  describe('readRunStates (one-pass run-state projection)', () => {
+    it('projects the last conduct state and latest entry timestamp per run without copying entries', async () => {
+      for (const mode of ['memory', 'file'] as const) {
+        const adapter = adapterFor(mode);
+        const runA = `run-${nextUlid()}`;
+        const runB = `run-${nextUlid()}`;
+        const runC = `run-${nextUlid()}`;
+        const entries = [
+          conductFor(runA, 'running', '2026-12-20T07:00:00.000Z'),
+          conductFor(runA, 'collecting', '2026-12-20T07:10:00.000Z'),
+          stepIntentFor(runA, 'collect', '2026-12-20T07:20:00.000Z'),
+          stepIntentFor(runB, 'dispatch', '2026-12-20T07:30:00.000Z'),
+        ];
+        for (const entry of entries) {
+          await adapter.append(entry);
+        }
+
+        const states = await adapter.readRunStates([
+          runA,
+          runB,
+          runC,
+          runA,
+          123 as unknown as string,
+          null as unknown as string,
+        ]);
+        expect([...states.keys()].sort()).toEqual([runA, runB].sort());
+        expect(states.get(runA)).toEqual({
+          state: 'collecting',
+          updatedAtIso: '2026-12-20T07:20:00.000Z',
+        });
+        expect(states.get(runB)).toEqual({
+          state: 'ready',
+          updatedAtIso: '2026-12-20T07:30:00.000Z',
+        });
+        expect(states.has(runC)).toBe(false);
+      }
+    });
+
+    it('returns fresh summaries; mutating a summary does not affect later reads', async () => {
+      for (const mode of ['memory', 'file'] as const) {
+        const adapter = adapterFor(mode);
+        await adapter.append(conductFor(RUN_ID, 'running', '2026-12-20T07:00:00.000Z'));
+
+        const first = await adapter.readRunStates([RUN_ID]);
+        const summary = first.get(RUN_ID) as { state: string; updatedAtIso: string };
+        summary.state = 'stopped';
+        summary.updatedAtIso = '2026-12-20T07:59:00.000Z';
+
+        const second = await adapter.readRunStates([RUN_ID]);
+        expect(second.get(RUN_ID)).toEqual({
+          state: 'running',
+          updatedAtIso: '2026-12-20T07:00:00.000Z',
+        });
+      }
+    });
+
+    it('reads the backing file once for readRunStates and reuses the read cache on a warm scan', async () => {
+      const writer = new LaneRunJournalAdapter({ stateDir: tempDir });
+      const otherRun = `run-${nextUlid()}`;
+      await writer.append(conductFor(RUN_ID, 'running', '2026-12-20T07:00:00.000Z'));
+      await writer.append(conductFor(otherRun, 'collecting', '2026-12-20T07:05:00.000Z'));
+
+      const reader = new LaneRunJournalAdapter({
+        stateDir: tempDir,
+        readOnly: true,
+        nowMs: () => Date.now() + 60_000,
+      });
+      const readSpy = vi.spyOn(
+        reader as unknown as { readEntriesFromDisk: (target: string) => Promise<LaneRunJournalEntryRecord[]> },
+        'readEntriesFromDisk',
+      );
+      try {
+        const first = await reader.readRunStates([RUN_ID, otherRun]);
+        expect(readSpy).toHaveBeenCalledTimes(1);
+        expect(first.get(RUN_ID)).toEqual({
+          state: 'running',
+          updatedAtIso: '2026-12-20T07:00:00.000Z',
+        });
+        expect(first.get(otherRun)).toEqual({
+          state: 'collecting',
+          updatedAtIso: '2026-12-20T07:05:00.000Z',
+        });
+
+        const second = await reader.readRunStates([otherRun]);
+        expect(readSpy).toHaveBeenCalledTimes(1);
+        expect(second.get(otherRun)).toEqual({
+          state: 'collecting',
+          updatedAtIso: '2026-12-20T07:05:00.000Z',
+        });
+      } finally {
+        readSpy.mockRestore();
+      }
+    });
+
+    it('returns an empty map for a missing journal and creates no file', async () => {
+      const adapter = new LaneRunJournalAdapter({ stateDir: tempDir, readOnly: true });
+      const states = await adapter.readRunStates([RUN_ID]);
+      expect(states.size).toBe(0);
+      expect(await fs.readdir(tempDir)).toEqual([]);
+    });
+
+    it('rejects an unreadable journal on readRunStates even when no run ids are requested', async () => {
+      const file = path.join(tempDir, 'run-journal.json');
+      await fs.writeFile(file, '{ not json', 'utf8');
+      const adapter = new LaneRunJournalAdapter({ stateDir: tempDir, readOnly: true });
+
+      await expect(adapter.readRunStates([])).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+      await expect(adapter.readRunStates([RUN_ID])).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+      expect(await fs.readFile(file, 'utf8')).toBe('{ not json');
+      expect(await fs.readdir(tempDir)).toEqual(['run-journal.json']);
+    });
+
+    it('rejects an unknown schema version on readRunStates without quarantining', async () => {
+      const file = path.join(tempDir, 'run-journal.json');
+      const body = JSON.stringify([
+        { ...conductFor(RUN_ID, 'running', '2026-12-20T07:00:00.000Z'), schemaVersion: 99 },
+      ]);
+      await fs.writeFile(file, body, 'utf8');
+      const adapter = new LaneRunJournalAdapter({ stateDir: tempDir, readOnly: true });
+
+      await expect(adapter.readRunStates([])).rejects.toBeInstanceOf(StateFileUnknownVersionError);
+      expect(await fs.readFile(file, 'utf8')).toBe(body);
+      expect(await fs.readdir(tempDir)).toEqual(['run-journal.json']);
     });
   });
 });

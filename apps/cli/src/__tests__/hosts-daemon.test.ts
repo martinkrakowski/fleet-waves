@@ -7,7 +7,15 @@
  * enable/linger hints, and that no path or rendered text crosses output.
  */
 
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 
@@ -680,5 +688,175 @@ describe("fleet-v2 hosts daemon", () => {
     expect(stderr).toContain(
       "installation.daemon.shadow: shadow-intake-unreadable\n",
     );
+  });
+
+  // ------------------------------------------------------------------
+  // --unit driver: the oneshot conductor driver pass pair
+  // ------------------------------------------------------------------
+
+  it("hosts daemon install, show, and uninstall support --unit driver without touching daemon units", async () => {
+    const dir = makeTempDir();
+    const file = path.join(dir, "fleet.json");
+    const unitDir = path.join(dir, "units");
+    mkdirSync(unitDir);
+    const handWritten = path.join(unitDir, "fleet-v2-driver.service");
+    const handWrittenText = "[Unit]\nDescription=operator-written driver\n";
+    writeFileSync(handWritten, handWrittenText, "utf8");
+    const serviceFile = path.join(unitDir, "fleet-v2-driver-pass.service");
+    const timerFile = path.join(unitDir, "fleet-v2-driver-pass.timer");
+    const daemonService = path.join(unitDir, "fleet-v2-daemon.service");
+    const daemonTimer = path.join(unitDir, "fleet-v2-daemon.timer");
+    // Shadow is enabled in policy while daemon.shadow is absent: the daemon
+    // pair would refuse, but managing the driver pair never reads it.
+    writeJsonFile(file, {
+      ...validV2,
+      daemon: { ...daemon, unitDir },
+      policy: policyWithShadowRepo,
+    });
+    const run = async (argv: readonly string[]) => {
+      const { io, stdout, stderr } = mockIo();
+      const code = await hostsCommand(["daemon", ...argv], io, {
+        installationFile: file,
+      });
+      return { code, stdout: stdout.join(""), stderr: stderr.join("") };
+    };
+
+    const dry = await run([
+      "install",
+      "--scheduler",
+      "systemd",
+      "--unit",
+      "driver",
+    ]);
+    expect(dry.code).toBe(0);
+    expect(dry.stderr).toBe("");
+    expect(dry.stdout).toContain("fleet-v2-driver-pass.service would-write\n");
+    expect(dry.stdout).toContain("fleet-v2-driver-pass.timer would-write\n");
+    expect(dry.stdout).toContain(
+      "enable: systemctl --user enable fleet-v2-driver-pass.timer\n",
+    );
+    expect(dry.stdout).toContain("linger: loginctl enable-linger\n");
+    expect(dry.stdout).not.toContain(dir);
+    expect(existsSync(serviceFile)).toBe(false);
+    expect(existsSync(timerFile)).toBe(false);
+    expect(readFileSync(handWritten, "utf8")).toBe(handWrittenText);
+
+    const installed = await run([
+      "install",
+      "--scheduler",
+      "systemd",
+      "--unit=driver",
+      "--apply",
+    ]);
+    expect(installed.code).toBe(0);
+    expect(installed.stderr).toBe("");
+    expect(installed.stdout).toContain("fleet-v2-driver-pass.service written\n");
+    expect(installed.stdout).toContain("fleet-v2-driver-pass.timer written\n");
+    expect(installed.stdout).not.toContain("fleet-v2-daemon");
+    expect(installed.stdout).not.toContain(dir);
+    const serviceText = readFileSync(serviceFile, "utf8");
+    expect(serviceText).toContain(
+      `ExecStart=${daemon.nodePath} ${daemon.cliPath} --state-dir ${daemon.stateDir} conductor run --live --once`,
+    );
+    expect(serviceText).toContain("Type=oneshot");
+    expect(readFileSync(timerFile, "utf8")).toContain(
+      "Unit=fleet-v2-driver-pass.service",
+    );
+    expect(existsSync(daemonService)).toBe(false);
+    expect(existsSync(daemonTimer)).toBe(false);
+    expect(readFileSync(handWritten, "utf8")).toBe(handWrittenText);
+
+    const shown = await run([
+      "show",
+      "--scheduler",
+      "systemd",
+      "--unit",
+      "driver",
+    ]);
+    expect(shown.code).toBe(0);
+    expect(shown.stderr).toBe("");
+    expect(shown.stdout).toBe(
+      "fleet-v2-driver-pass.service unchanged\n" +
+        "fleet-v2-driver-pass.timer unchanged\n",
+    );
+    expect(shown.stdout).not.toContain("enable:");
+    expect(shown.stdout).not.toContain("ExecStart");
+    expect(shown.stdout).not.toContain(dir);
+    expect(readFileSync(serviceFile, "utf8")).toBe(serviceText);
+
+    const removed = await run([
+      "uninstall",
+      "--scheduler",
+      "systemd",
+      "--unit",
+      "driver",
+      "--apply",
+    ]);
+    expect(removed.code).toBe(0);
+    expect(removed.stderr).toBe("");
+    expect(removed.stdout).toBe(
+      "fleet-v2-driver-pass.service absent\n" +
+        "fleet-v2-driver-pass.timer absent\n",
+    );
+    expect(existsSync(serviceFile)).toBe(false);
+    expect(existsSync(timerFile)).toBe(false);
+    expect(existsSync(daemonService)).toBe(false);
+    expect(existsSync(daemonTimer)).toBe(false);
+    expect(readFileSync(handWritten, "utf8")).toBe(handWrittenText);
+  });
+
+  it("hosts daemon refuses missing or invalid --unit values with exit code 2", async () => {
+    const dir = makeTempDir();
+    const file = path.join(dir, "fleet.json");
+    const unitDir = path.join(dir, "units");
+    mkdirSync(unitDir);
+    writeJsonFile(file, { ...validV2, daemon: { ...daemon, unitDir } });
+    const cases: ReadonlyArray<{
+      readonly argv: readonly string[];
+      readonly error: string;
+    }> = [
+      {
+        argv: ["install", "--scheduler", "systemd", "--unit"],
+        error: "--unit requires a value\n",
+      },
+      {
+        argv: ["install", "--scheduler", "systemd", "--unit", "--apply"],
+        error: "--unit requires a value\n",
+      },
+      {
+        argv: ["install", "--scheduler", "systemd", "--unit", "foo"],
+        error: "hosts daemon --unit must be daemon or driver\n",
+      },
+      {
+        argv: ["install", "--scheduler", "systemd", "--unit=prototype"],
+        error: "hosts daemon --unit must be daemon or driver\n",
+      },
+      {
+        argv: ["install", "--scheduler", "systemd", "--unit=__proto__"],
+        error: "hosts daemon --unit must be daemon or driver\n",
+      },
+      {
+        argv: ["install", "--scheduler", "systemd", "--unit=constructor"],
+        error: "hosts daemon --unit must be daemon or driver\n",
+      },
+      {
+        argv: ["install", "--scheduler", "systemd", "--unit="],
+        error: "hosts daemon --unit must be daemon or driver\n",
+      },
+    ];
+    for (const sample of cases) {
+      const { io, stdout, stderr } = mockIo();
+      const code = await hostsCommand(["daemon", ...sample.argv], io, {
+        installationFile: file,
+      });
+      expect(code).toBe(2);
+      expect(stdout.join("")).toBe("");
+      expect(stderr.join("")).toContain(sample.error);
+      expect(stderr.join("")).toContain(
+        "daemon install|show|uninstall --scheduler systemd [--unit daemon|driver] [--apply]",
+      );
+      expect(stderr.join("")).not.toContain(dir);
+    }
+    expect(readdirSync(unitDir)).toEqual([]);
   });
 });

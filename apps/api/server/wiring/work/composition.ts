@@ -42,6 +42,7 @@ import {
   ProjectProfileReadAdapter,
   RunnerForAttemptAdapter,
   SeatCatalogAdapter,
+  SeatHealthStoreAdapter,
   SeatObservationRepositoryAdapter,
   SeatTicketRepositoryAdapter,
   SpendLedgerFileAdapter,
@@ -79,10 +80,9 @@ import {
   AuthorityEventJournalAdapter,
   type AuthorityEventSinkPort,
   worktreeHostNameOf,
-  laneRunJournalState,
 } from "@fleet/work-execution";
 import type {
-  LaneRunJournalEntryRecord,
+  LaneRunJournalStateSummary,
   ReadFeatureProgressDependencies,
   ReadFeatureProgressRequest,
   ReadFeatureProgressResult,
@@ -96,6 +96,7 @@ import {
   resolveLiveTailContent,
   resolveSeatsPolicy,
   type FleetInstallation,
+  type FleetInstallationModel,
 } from "@fleet/installation";
 import {
   CancelPreparedAttemptUseCase,
@@ -443,7 +444,36 @@ const API_STOP_AUTHORITY_CONTEXT: StopAuthorityEventContext = {
  * own async context.
  */
 interface BoardPassScope {
-  journalByRun: ReadonlyMap<string, readonly LaneRunJournalEntryRecord[]> | null;
+  runStates: ReadonlyMap<string, LaneRunJournalStateSummary> | null;
+}
+
+/**
+ * How long one board pass waits for its run-journal read. A store that never
+ * answers must not hold the pass open: the read is given up and the runs
+ * source reads as unavailable.
+ */
+export const BOARD_RUN_JOURNAL_READ_TIMEOUT_MS = 15_000;
+
+/**
+ * The read's own answer, or a rejection once it runs past the deadline. The
+ * timer is always cleared, and the losing promise's later rejection is handled
+ * by the race, so nothing is left dangling.
+ */
+async function withJournalReadDeadline<T>(
+  timeoutMs: number,
+  read: () => Promise<T>,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("board run-journal read timed out")), timeoutMs);
+  });
+  try {
+    return await Promise.race([read(), deadline]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
 }
 
 /**
@@ -460,7 +490,7 @@ class ScopedReadWorkBoardUseCase extends ReadWorkBoardUseCase {
   }
 
   override async readWorkBoard(request?: ReadWorkBoardRequest): Promise<ReadWorkBoardResult> {
-    return this.scope.run({ journalByRun: null }, () => super.readWorkBoard(request));
+    return this.scope.run({ runStates: null }, () => super.readWorkBoard(request));
   }
 }
 
@@ -479,8 +509,23 @@ class ScopedReadFeatureProgressUseCase extends ReadFeatureProgressUseCase {
   override async readFeatureProgress(
     request: ReadFeatureProgressRequest,
   ): Promise<ReadFeatureProgressResult> {
-    return this.scope.run({ journalByRun: null }, () => super.readFeatureProgress(request));
+    return this.scope.run({ runStates: null }, () => super.readFeatureProgress(request));
   }
+}
+
+function hostLaneLimitsOf(
+  hosts: FleetInstallationModel["hosts"] | undefined,
+): Readonly<Record<string, number | undefined>> | undefined {
+  const limits: Record<string, number | undefined> = {};
+  let count = 0;
+  for (const [name, host] of Object.entries(hosts ?? {})) {
+    if (host.runner === undefined) {
+      continue;
+    }
+    limits[name] = host.runner.maxLanes;
+    count += 1;
+  }
+  return count === 0 ? undefined : limits;
 }
 
 function unconfiguredWorkComposition(): WorkComposition {
@@ -704,6 +749,13 @@ export function createConfiguredWorkComposition(
           },
         ],
   );
+  // The hosts an opencode lane may run on: a seat whose credential key is
+  // marked is skipped only when the mark holds on every one of them. A host
+  // that runs another tool, or holds another role, is no lane host.
+  const opencodeLaneHostNames = Object.entries(installationModel?.hosts ?? {})
+    .filter(([, { roles, runner }]) => roles.includes("lane-runner") && runner?.kind === "opencode")
+    .map(([name]) => name);
+  const hostLaneLimits = hostLaneLimitsOf(installationModel?.hosts);
   const seatCostClasses = new Map(
     (installationModel?.seats ?? []).flatMap((seat) =>
       seat.costClass === undefined ? [] : [[seat.id, seat.costClass] as const],
@@ -718,6 +770,7 @@ export function createConfiguredWorkComposition(
     legacyExecutor: roleExecutors.worktree,
   });
   const workspace = new WorkspaceAdapter({
+    laneRecords: attemptRepo,
     executor: roleExecutors.worktree,
     executorForRecordedHost: (recorded) => executorForHost.executorForRecordedHost(recorded),
   });
@@ -860,6 +913,17 @@ export function createConfiguredWorkComposition(
         },
       };
 
+  // The seats whose credential key is marked on every opencode lane host are
+  // held back when the installation asks for it. The marks are advisory: they
+  // are read, never written, and only a durable state directory holds the
+  // store. Without one the fix path keeps every seat.
+  const seatHealth = hasDurableStateDir
+    ? {
+        enabled: seatsPolicy.skipUnhealthySeatKeys,
+        load: () => new SeatHealthStoreAdapter({ stateDir: stateDir as string }).load(),
+        hosts: opencodeLaneHostNames,
+      }
+    : undefined;
   const guardedPrepareFixAttempt = withPendingFixLimit(
     new PrepareFixAttemptUseCase({
       attemptRepo,
@@ -869,6 +933,7 @@ export function createConfiguredWorkComposition(
         freeSeatBar: freeSeatBarResolver({ workOrderRepo, profileRead, seatCatalog }),
         seatCatalog,
         attempts: attemptRepo,
+        ...(seatHealth === undefined ? {} : { health: seatHealth }),
         nowIso: () => new Date().toISOString(),
       }),
     }),
@@ -907,10 +972,12 @@ export function createConfiguredWorkComposition(
 
   // The board's run projections read the journal once per board pass, never
   // per run (a real store holds thousands of runs and entries): `list` reads
-  // the runs and then the whole journal with one `listForRuns` over the run
+  // the runs and then the whole journal with one `readRunStates` over the run
   // ids, and the resolver looks that map up. A run without an entry answers
   // null; a failed journal read rejects `list`, so the runs source reads as
   // not-read instead of reading as complete.
+  // The journal read has a deadline: a store that never answers marks the
+  // runs source unavailable instead of holding the whole pass open.
   // The map belongs to the pass that read it, so it travels in that pass's own
   // async context: two concurrent passes would otherwise overwrite one map
   // between the per-run awaits, and the first pass would read the second's run
@@ -919,32 +986,18 @@ export function createConfiguredWorkComposition(
   const boardRunStore = {
     list: async () => {
       const records = await laneRunRepo.list();
-      if (records.length === 0) {
-        // `listForRuns([])` answers without opening the store; this read
-        // rejects on an unreadable journal, and a missing file reads as empty.
-        await laneRunJournal.listForRun("");
-      }
-      const journalByRun = await laneRunJournal.listForRuns(
-        records.map((record) => record.runId),
+      const runStates = await withJournalReadDeadline(BOARD_RUN_JOURNAL_READ_TIMEOUT_MS, () =>
+        laneRunJournal.readRunStates(records.map((record) => record.runId)),
       );
       const pass = boardPassScope.getStore();
       if (pass !== undefined) {
-        pass.journalByRun = journalByRun;
+        pass.runStates = runStates;
       }
       return records;
     },
   };
-  const boardRunStates = async (runId: string) => {
-    const entries = boardPassScope.getStore()?.journalByRun?.get(runId);
-    if (entries === undefined || entries.length === 0) {
-      return null;
-    }
-    const last = entries[entries.length - 1];
-    return {
-      state: laneRunJournalState(entries, runId),
-      updatedAtIso: last.recordedAtIso,
-    };
-  };
+  const boardRunStates = async (runId: string) =>
+    boardPassScope.getStore()?.runStates?.get(runId) ?? null;
 
   // Both reaper reads share one findings adapter; the store has no read-only mode to ask for.
   const reaperFindings = hasDurableStateDir
@@ -1034,6 +1087,7 @@ export function createConfiguredWorkComposition(
       executionJournal: readOnlyExecutionJournal,
       workOrderRepo: readOnlyWorkOrderRepo,
       passTrace: conductorPassTrace,
+      ...(hostLaneLimits === undefined ? {} : { hostLaneLimits }),
     }),
     laneRunReads: new LaneRunBoardReads({
       runRepo: laneRunRepo,
@@ -1044,6 +1098,7 @@ export function createConfiguredWorkComposition(
       executionJournal: readOnlyExecutionJournal,
       workOrderRepo: readOnlyWorkOrderRepo,
       passTrace: conductorPassTrace,
+      ...(hostLaneLimits === undefined ? {} : { hostLaneLimits }),
     }),
     watchLaneRun: new WatchLaneRunUseCase({ streamTail, isProxy: types.isProxy }),
     listConductorPasses: new ListConductorPassesUseCase({ passTrace: conductorPassTrace }),
