@@ -67,7 +67,7 @@ import type {
   RecordedHeadRoute,
 } from '../composition.js';
 import {
-  assertLaneWorktreeOfClone,
+  assertCloneHoldsLaneHead,
   fetchCommitArgs,
   laneCloneFromProfile,
   type LaneCloneResolver,
@@ -569,8 +569,8 @@ interface LanePushSource {
 
 /**
  * Fetch the verified commit from the project's clone on the worktree's host
- * and push it to origin. The lane folder only has to be a worktree of that
- * clone; nothing is fetched from it. An unsafe ssh host refuses before any
+ * and push it to origin. The clone only has to hold what the lane made;
+ * nothing is fetched from the lane folder. An unsafe ssh host refuses before any
  * command runs.
  */
 async function pushRecordedCommit(
@@ -586,13 +586,12 @@ async function pushRecordedCommit(
   if (source.sshHost !== null && !isSafeSshHost(source.sshHost)) {
     throw new Error(`Refusing to fetch from unsafe SSH host: '${source.sshHost}'`);
   }
-  const { worktreePath } = attempt;
-  assertUsableWorktreePath(worktreePath);
+  assertUsableWorktreePath(attempt.worktreePath);
   const clonePath = (await resolveLaneClone?.(attempt, source.hostNames)) ?? null;
   if (clonePath === null) {
     throw new Error(`Refusing to push ${attempt.id}: no clone is recorded for its project on its host`);
   }
-  await assertLaneWorktreeOfClone(source.executor, clonePath, worktreePath);
+  await assertCloneHoldsLaneHead(source.executor, clonePath, attempt, head);
   const from = source.sshHost === null ? clonePath : `${source.sshHost}:${clonePath}`;
   await runGitCommand(fetchCommitArgs(from, head, branchName));
   await runGitCommand(pushArgs);
@@ -926,6 +925,7 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
     executor: roleExecutors.worktree,
     executorForRecordedHost: (recorded) => executorForHost.executorForRecordedHost(recorded),
     checkArtifactManifest: (request) => attemptArtifact.checkArtifactManifestForRemoval(request),
+    laneRecords: attemptRepository,
   });
   // Wraps the reviewed `ocm-run` runner subprocess. The bundled repository
   // script is the default; the worktree locator is resolved from the recorded

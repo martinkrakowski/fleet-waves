@@ -24,6 +24,7 @@ import {
 import { createCoordinationReaders, type CoordinationReaders } from "./api/coordination";
 import { createEvidenceReaders, type EvidenceReaders } from "./api/evidence";
 import { createOrchestratorReaders, type OrchestratorReaders } from "./api/orchestrators";
+import { createProgressReaders, type ProgressReaders } from "./api/progress";
 import { createProjectReaders, type ProjectReaders } from "./api/projects";
 import { createReaperReaders, type ReaperReaders } from "./api/reaper";
 import { createRunReaders, type RunReaders } from "./api/runs";
@@ -64,7 +65,8 @@ export type FleetWebApiClient = WorkOrderReaders &
   OrchestratorReaders &
   SeatReaders &
   SettingsReaders &
-  TodoReaders;
+  TodoReaders &
+  ProgressReaders;
 
 export function readWebClientApiToken(tokenFile?: string): string | null {
   if (typeof window !== "undefined") {
@@ -138,5 +140,6 @@ export function createFleetWebApiClient(
     ...createSeatReaders(read),
     ...createSettingsReaders(readText),
     ...createTodoReaders(read),
+    ...createProgressReaders(read),
   };
 }

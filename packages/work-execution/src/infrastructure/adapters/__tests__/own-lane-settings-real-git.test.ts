@@ -1,6 +1,6 @@
 /** A lane repository has git settings of its own. Everything that runs git in it from outside, with real git. */
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -12,8 +12,9 @@ import { ownRepositoryIsReadable } from '../GitClonePinning.helper.js';
 import { LaneDiffCheckAdapter } from '../LaneDiffCheckAdapter.adapter.js';
 import { LaneEditSaveAdapter } from '../LaneEditSaveAdapter.adapter.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
+import { WorkspaceAdapter } from '../WorkspaceAdapter.adapter.js';
 import { looseObject, adapter, commitFile, git } from './lane-repository-fixture.js';
-import { LANE_HOST, RUN, ownLane, storesFor, type OwnLaneEnv } from './own-lane-cleanup-fixture.js';
+import { LANE_HOST, RUN, ownLane, storesFor, watching, type OwnLaneEnv } from './own-lane-cleanup-fixture.js';
 
 vi.setConfig({ testTimeout: 120_000 });
 afterEach(() => { vi.unstubAllEnvs(); });
@@ -38,6 +39,31 @@ function nestedRepository(l: Lane, run: string): void {
 function setGitFolderAside(l: Pick<Lane, 'root' | 'lane'>): void {
   renameSync(path.join(l.lane, '.git'), path.join(l.root, 'aside'));
   writeFileSync(path.join(l.lane, '.git'), `gitdir: ${path.join(l.root, 'aside')}\n`);
+}
+
+/** The same, but git finds two folders, its own and a shared one, as it does in a real linked worktree. */
+function linkGitFolderByHand(l: Pick<Lane, 'root' | 'lane'>): void {
+  const [shared, own] = [path.join(l.root, 'aside'), path.join(l.root, 'aside/worktrees/lane')];
+  setGitFolderAside(l);
+  mkdirSync(own, { recursive: true });
+  for (const name of ['HEAD', 'index']) cpSync(path.join(shared, name), path.join(own, name));
+  writeFileSync(path.join(own, 'commondir'), '../..\n');
+  writeFileSync(path.join(own, 'gitdir'), `${path.join(l.lane, '.git')}\n`);
+  writeFileSync(path.join(l.lane, '.git'), `gitdir: ${own}\n`);
+}
+
+/** The git folder stays in its place and names another one as the shared folder. */
+function shareGitFolder(l: Pick<Lane, 'root' | 'lane'>): void {
+  cpSync(path.join(l.lane, '.git'), path.join(l.root, 'shared'), { recursive: true });
+  writeFileSync(path.join(l.lane, '.git/commondir'), `${path.join(l.root, 'shared')}\n`);
+}
+
+/** An ignore file that only the index knows, of which the content is missing: asking for ignored paths reads it. */
+function missingIgnoreFile(l: Lane): void {
+  commitFile(l.lane, '.gitignore', '.lane/\n');
+  git(l.lane, 'update-index', '--skip-worktree', '.gitignore');
+  rmSync(path.join(l.lane, '.gitignore'));
+  rmSync(looseObject(l.lane, git(l.lane, 'rev-parse', 'HEAD:.gitignore')), { force: true });
 }
 
 /** Each writes the file `mark` as soon as git gives one of the lane's settings an effect. `control` is a plain git call that does. */
@@ -117,6 +143,12 @@ const SETTINGS: Record<string, { readonly set: (lane: Lane, run: string) => void
   'git folder set aside': {
     set: (l, run) => { git(l.lane, 'config', 'filter.x.clean', `${run}; cat`); setGitFolderAside(l); }, control: (l) => { git(l.lane, 'diff', '--name-status'); },
   },
+  'nested repository, git folder linked by hand': {
+    set: (l, run) => { nestedRepository(l, run); linkGitFolderByHand(l); }, control: (l) => { git(l.lane, 'status'); },
+  },
+  'nested repository, git folder shared': {
+    set: (l, run) => { nestedRepository(l, run); shareGitFolder(l); }, control: (l) => { git(l.lane, 'status'); },
+  },
   'nested repository, git folder set aside': {
     set: (l, run) => { nestedRepository(l, run); setGitFolderAside(l); }, control: (l) => { git(l.lane, 'status'); },
   },
@@ -143,7 +175,9 @@ async function laneWith(setting: string): Promise<Lane> {
 
 const local = new LocalExecutor();
 const executorForHost = { executorForRecordedHost: () => ({ ok: true as const, executor: local, hostSpec: undefined }) };
-const workspaceOf = (l: Lane) => storesFor(l).workspace;
+const workspaceOf = (l: Lane) => new WorkspaceAdapter({
+  ...executorForHost, laneRecords: { listAttemptsByWorktreePath: async (folder) => (folder === l.lane ? [storesFor(l).attempt] : []) },
+});
 const place = (l: Lane) => ({ worktreePath: l.lane, recordedHost: LANE_HOST });
 const locate = (l: Lane) => new AttemptReviewLocator({
   findAttempt: async () => ({ ...storesFor(l).attempt, artifacts: null, laneFolder: { form: 'own' as const, baseCommit: l.base, receivedHead: l.head } }),
@@ -295,6 +329,8 @@ describe('settings of a lane repository', () => {
     const check = (laneFolder: 'worktree' | undefined) =>
       new LaneDiffCheckAdapter(local).checkLaneDiff({ ...diffRequest(lane), laneFolder, worktreePath: linked, allowedPathPrefixes: ['two'] });
     expect(await check('worktree')).toEqual({ outcome: 'clean' });
+    // A new time on the file makes git read it again: the check before may have noted it as unchanged.
+    utimesSync(path.join(linked, 'one'), new Date(), new Date(Date.now() + 5_000));
     // Without a record nothing shows that the settings are those of the clone, so the filter is switched off.
     expect(await check(undefined)).toMatchObject({ outcome: 'findings', findings: [{ path: 'one', rule: 'outside-allowed-paths' }] });
   });
@@ -306,6 +342,73 @@ describe('settings of a lane repository', () => {
     git(lane.lane, 'config', 'filter.x.clean', `echo x >> ${lane.mark}; cat`);
     expect(await gate(lane)).toMatchObject({ verdict: 'unknown', detail: 'the lane repository could not be read safely' });
     expect(existsSync(lane.mark)).toBe(false);
+  });
+
+  it('asks for ignored paths without a fetch, whatever the ignore file is', async () => {
+    const lane = await laneWith('fetch from a named remote');
+    // The remote of that lane stays; its commit comes back, so that only the ignore file is missing.
+    const whole = await laneWith('aliases');
+    for (const key of ['core.repositoryFormatVersion', 'extensions.partialClone', 'remote.x.url']) {
+      git(whole.lane, 'config', key, git(lane.lane, 'config', key));
+    }
+    missingIgnoreFile(whole);
+    const asked = () => {
+      try { git(whole.lane, 'check-ignore', '-q', '--', '.lane/brief.md'); } catch { /* the helper fails */ }
+    };
+    rmSync(lane.mark, { force: true });
+    asked();
+    expect(existsSync(lane.mark)).toBe(true);
+    rmSync(lane.mark);
+    await artifacts().sealArtifactManifest({ ...place(whole), attemptId: 'attempt-1', artifactPaths: ['one'] } as never).catch(() => undefined);
+    expect(existsSync(lane.mark)).toBe(false);
+  });
+
+  it.each([
+    ['set aside', setGitFolderAside], ['linked by hand', linkGitFolderByHand], ['shared', shareGitFolder],
+  ] as const)('saves and compares no edits of a lane whose git folder is %s', async (_, change) => {
+    const lane = await laneWith('aliases');
+    const saved = path.join(lane.root, 'before');
+    const workspace = workspaceOf(lane);
+    expect(await workspace.preserveWorktreeEdits({ ...place(lane), patchPath: saved })).toMatchObject({ outcome: 'preserved' });
+    expect(await workspace.verifySavedPatchExact({ ...place(lane), patchPath: saved })).toBe(true);
+    change(lane);
+    expect(await workspace.preserveWorktreeEdits({ ...place(lane), patchPath: path.join(lane.root, 'after') })).toEqual({ outcome: 'refused', reason: 'git-refused' });
+    expect(existsSync(path.join(lane.root, 'after'))).toBe(false);
+    expect(await workspace.verifySavedPatchExact({ ...place(lane), patchPath: saved })).toBe(false);
+  });
+
+  it('saves nothing when the records of the lane cannot be read', async () => {
+    const lane = await laneWith('aliases');
+    const { executor, commands } = watching();
+    const workspace = new WorkspaceAdapter({ executor, laneRecords: { listAttemptsByWorktreePath: async () => { throw new Error('unreadable'); } } });
+    const patchPath = path.join(lane.root, 'patch');
+    expect(await workspace.preserveWorktreeEdits({ ...place(lane), patchPath })).toMatchObject({ outcome: 'error' });
+    expect(existsSync(patchPath)).toBe(false);
+    expect(commands.filter((argv) => argv.includes('git'))).toEqual([]);
+  });
+
+  it('runs the same commands in a linked worktree with its record as without one', async () => {
+    const lane = await laneWith('aliases');
+    const linked = path.join(lane.root, 'linked');
+    git(lane.clone, 'worktree', 'add', '-q', '--detach', linked, lane.base);
+    nestedRepository({ ...lane, lane: linked }, `echo x >> ${lane.mark}`);
+    writeFileSync(path.join(linked, 'one'), 'ONE');
+    const run = async (records: readonly unknown[] | null) => {
+      const { executor, commands } = watching();
+      const workspace = new WorkspaceAdapter({
+        executor, ...(records === null ? {} : { laneRecords: { listAttemptsByWorktreePath: async () => records as never } }),
+      });
+      const request = { worktreePath: linked, recordedHost: LANE_HOST, patchPath: path.join(lane.root, 'linked.patch') };
+      const answers = [
+        await workspace.preserveWorktreeEdits(request), await workspace.verifySavedPatch(request), await workspace.verifySavedPatchExact(request),
+      ];
+      const patch = readFileSync(request.patchPath, 'utf8');
+      rmSync(request.patchPath);
+      return { answers, patch, commands: commands.map((argv) => argv.map((word) => word.replace(/(\.fleet-(?:patch|index)\.)[A-Za-z0-9]{6}(?=\/|"|$)/, '$1'))) };
+    };
+    const before = await run(null);
+    expect(before.answers).toEqual([expect.objectContaining({ outcome: 'preserved' }), true, true]);
+    expect(await run([{ ...storesFor(lane, { laneFolder: null }).attempt, worktreePath: linked }])).toEqual(before);
   });
 
   it('gives no answer for a lane that has no git folder in its place', async () => {

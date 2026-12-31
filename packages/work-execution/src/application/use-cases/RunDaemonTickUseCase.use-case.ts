@@ -92,15 +92,21 @@ const MAX_JOB_FILTER_ITEMS = 64;
 const MAX_JOB_ID_LENGTH = 64;
 /** The largest delay a timer holds; a longer one would fire at once. */
 const MAX_TIMER_MS = 2_147_483_647;
-/** The shortest time the outer deadline leaves a tick, and the allowance past it for closing bookkeeping. */
+/** The shortest time the outer deadline leaves a tick. */
 const TICK_MIN_RUN_MS = 1_000;
-const TICK_DEADLINE_GRACE_MS = 5_000;
-/** How long one lease release may take before it counts as not released. */
-const LEASE_RELEASE_TIMEOUT_MS = 2_000;
-/** How long a timed-out job's lease is held past the timeout instant, outlasting the next tick. */
-const TIMED_OUT_LEASE_HOLD_MS = 90_000;
 /** How long a job may run past the tick deadline so its own budget outcome is reported first. */
 const JOB_DEADLINE_GRACE_MS = 2_000;
+/** How long one lease release may take before it counts as not released.
+ * `DaemonLeaseAdapter.release` performs a locked atomic write + `fsync` +
+ * directory `fsync`, which can exceed 2 s under concurrent I/O load; 5 s
+ * keeps that headroom while staying well within `budgetSeconds`. */
+const LEASE_RELEASE_TIMEOUT_MS = 5_000;
+/** The closing margin past the job grace and a timed-out lease renewal. */
+const TICK_CLOSING_MARGIN_MS = 1_000;
+/** The allowance past the tick deadline: the job grace and one timed-out lease renewal, plus closing margin. */
+const TICK_DEADLINE_GRACE_MS = JOB_DEADLINE_GRACE_MS + LEASE_RELEASE_TIMEOUT_MS + TICK_CLOSING_MARGIN_MS;
+/** How long a timed-out job's lease is held past the timeout instant, outlasting the next tick. */
+const TIMED_OUT_LEASE_HOLD_MS = 90_000;
 const MAX_INTERVAL_SECONDS = 3_600;
 const MAX_SETTLE_SECONDS = 600;
 
@@ -1193,7 +1199,7 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
    * next tick would take the scope while the pass still runs. At the longest
    * budget (600 s) the lease window is the longest lease (600 s) and lapses
    * before the deadline's grace (602 s) ends, so the lease expiry wins: the
-   * pass times out at 598 s, while its lease is still held.
+   * pass times out at 595 s, while its lease is still held.
    */
   private jobTimeoutMs(ctx: TickContext, leaseUntilIso: string): number {
     const nowIso = ctx.clock();

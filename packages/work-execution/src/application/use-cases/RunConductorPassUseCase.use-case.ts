@@ -1978,6 +1978,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
               isConductorHalted(await this.deps.halt.read()) ||
               (await isKillallHalted(this.deps.killallHalt, this.proxyDetector())),
             nowIso: stepNowIso,
+            currentNowIso: () => this.nowIso(),
             startGate: ctx.startGate,
             ...(ctx.phantomRunIds.has(record.runId) ? { worktreePhantom: true } : {}),
           }),

@@ -17,6 +17,7 @@ import {
   isMergeSafeId,
   readMergeQueueEntryRecord,
   sameMergeQueueIdentity,
+  settleMergeQueueEntry,
   compareMergeQueueEntries,
 } from './merge-queue-records.js';
 import type {
@@ -595,14 +596,13 @@ function applied(
   append: MergeQueueEntryRecord | null,
   replace?: MergeQueueEntryRecord,
 ): MergeTransitionDecision {
-  const nextEntries = entries.map((other) => {
+  const replaced = entries.map((other) => {
     if (other.entryId === target.entryId) {
       return record;
     }
     return replace !== undefined && other.entryId === replace.entryId ? replace : other;
   });
-  if (append !== null) {
-    nextEntries.push(append);
-  }
-  return { outcome: 'applied', entries: nextEntries, record, successor };
+  const settled = record.state === 'dropped' || record.state === 'superseded';
+  const placed = settled ? settleMergeQueueEntry(replaced, record) : replaced;
+  return { outcome: 'applied', entries: append === null ? placed : [...placed, append], record, successor };
 }
