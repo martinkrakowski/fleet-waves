@@ -972,7 +972,7 @@ function parseForgeSection(
 }
 
 /** The review tools the review transport router dispatches (D1A). */
-const REVIEWER_TOOLS: readonly ReviewerTool[] = ['opencode', 'api', 'grok', 'agy'];
+const REVIEWER_TOOLS: readonly ReviewerTool[] = ['opencode', 'api', 'grok', 'agy', 'claude'];
 
 function parseReviewerSection(
   value: JsonObject,

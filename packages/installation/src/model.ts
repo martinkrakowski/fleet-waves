@@ -33,7 +33,7 @@ import type { RunnerAvailability } from './types.js';
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 
 /** The review tools the review transport router dispatches (D1A). */
-const REVIEWER_TOOLS: readonly ReviewerTool[] = ['opencode', 'api', 'grok', 'agy'];
+const REVIEWER_TOOLS: readonly ReviewerTool[] = ['opencode', 'api', 'grok', 'agy', 'claude'];
 
 /**
  * Warning recorded in the load result when a v1 file still carries the
