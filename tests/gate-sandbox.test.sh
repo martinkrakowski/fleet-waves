@@ -575,10 +575,34 @@ $own/.git" ]'
   own_conf
   own_owner() { # <owner>: the shipped check of the .git folder, for a user with that number
     /bin/bash -c 'set -o pipefail; eval "$(sed -n "/^own_state()/,/^}/p" "$1")"
-      own=$3; exec {tree_fd}<"$4" {git_fd}<"$4/.git"; own_state state "$2" || echo "$why"' x "$SCRIPT" "$1" "$T" "$own"
+      patience=0; exec {tree_fd}<"$4" {git_fd}<"$4/.git"; own_state "$2" || echo "$why"' x "$SCRIPT" "$1" '' "$own"
   }
   check 'a .git folder of another owner is refused by the same check' \
     '[ -z "$(own_owner "$me")" ] && [ "$(own_owner "$((me + 1))")" = "holds something of another user" ]'
+
+  # The commands of the runbook, as they stand there.
+  RUNBOOK=$here/docs/runbooks/gate-sandbox.md
+  step_objects() { # step 3c, with this copy and this configuration
+    sed -n '/^OWN=/,/^```$/p' "$RUNBOOK" | sed '$d' > "$T/step"
+    (TREE=$T/trees/one CLONE=$T/source BIN=$W FLEET_V2_GATE_LOCK_DIR=$T/locks; export FLEET_V2_GATE_LOCK_DIR; . "$T/step") > "$T/out" 2> "$T/err" </dev/null
+    said=$(tr '\n' ' ' < "$T/out")
+  }
+  commit=$(git -C "$T/source" rev-parse HEAD)
+  step_objects
+  check 'the step of the runbook proves the line objects and leaves no folder' '[ "$said" = "$commit $commit code 0 " ] && [ ! -e "$T/trees/gate-sandbox-objects" ]'
+  conf "objects $T/other/.git/objects"; step_objects; own_conf
+  check 'the step of the runbook fails for the objects of another clone and leaves no folder' \
+    '[ "$said" = "$commit code 75 " ] && grep -qF "borrows from another folder" "$T/err" && [ ! -e "$T/trees/gate-sandbox-objects" ]'
+  step_copies() { # step 2a
+    sed -n 's/^| 2a | `\([^`]*\)`.*/\1/p' "$RUNBOOK" > "$T/step"
+    (BIN=$T/copies/bin CONF=$T/copies/conf; sudo() { "$@"; }; . "$T/step") > "$T/out" 2> "$T/err"
+  }
+  mkdir "$T/copies"; echo old > "$T/copies/bin"; echo old > "$T/copies/conf"; step_copies
+  check 'the step of the runbook keeps a copy of both files' '[ ! -s "$T/out" ] && cmp "$T/copies/bin" "$T/copies/bin.before" && cmp "$T/copies/conf" "$T/copies/conf.before"'
+  for f in bin conf; do
+    rm -f "$T/copies"/*.before; echo old > "$T/copies/$f.before"; echo new > "$T/copies/bin"; echo new > "$T/copies/conf"; step_copies
+    check "the step of the runbook does not overwrite an earlier copy ($f)" '[ "$(cat "$T/out")" = stop ] && [ "$(cat "$T/copies"/*.before | sort -u)" = old ]'
+  done
 
   # What a command does to the .git folder. The stand-in does not protect it, so the comparison must notice.
   # The last line is another one than that of a busy host, which a caller answers with a repeat.
@@ -659,6 +683,18 @@ $own/.git" ]'
   setting filter.x.clean filter '[filter "x"]\n\tclean = /elsewhere\n'
   setting filter.x.process filter '[Filter.x]\n\tprocess = /elsewhere\n'
   setting core.x.hookspath core.hooksPath '[core.x]\n\thooksPath = /elsewhere\n' # git has no such setting; it is refused as well
+  setting diff.x.command 'diff.<driver>.command' '[diff "x"]\n\tcommand = /elsewhere\n'
+  setting diff.x.textconv 'diff.<driver>.textconv' '[Diff "x"] TextConv = /elsewhere\n'
+  setting merge.x.driver 'merge.<driver>.driver' '[merge "x"]\n\tdriver = /elsewhere\n'
+  setting core.pager core.pager '[core]\n\tpager = /elsewhere\n'
+  setting pager.log pager '[pager]\n\tlog = /elsewhere\n'
+  setting core.editor core.editor '[core]\n\teditor = /elsewhere\n'
+  setting core.attributesfile core.attributesFile '[core]\n\tattributesFile = /elsewhere\n'
+  setting core.askpass core.askPass '[core]\n\taskPass = /elsewhere\n'
+  setting credential.helper credential.helper '[credential]\n\thelper = /elsewhere\n'
+  setting credential.https://example.invalid.helper credential.helper '[credential "https://example.invalid"]\n\thelper = /elsewhere\n'
+  setting gpg.program gpg.program '[gpg]\n\tprogram = /elsewhere\n'
+  setting gpg.ssh.program gpg.program '[gpg "ssh"]\n\tprogram = /elsewhere\n'
   setting diff.external diff.external '[diff]\n\texternal = /elsewhere\n'
   setting alias.x 'alias that starts a program' '[alias]\n\tx = !/elsewhere\n'
   setting alias.x 'alias that starts a program' '[Alias] x = "" "!/elsewhere"\n'
@@ -670,6 +706,7 @@ $own/.git" ]'
     printf "$2" >> "$own/.git/config"; not_own "$1" 'the .git folder of the worktree has a config that cannot be read with certainty'
   }
   unclear 'a value that goes on in the next line' '[user]\n\tname = a\\\n[core]\n'
+  unclear 'a value that goes on after an escaped backslash' '[user]\n\tname = a\\\\\\\n[core]\n'
   unclear 'a header that is not closed' '[core\n'
   unclear 'a header with an unknown sign' '[co_re]\n'
   unclear 'a name with an unknown sign' '[core]\n\thooks_path = x\n'
@@ -686,9 +723,32 @@ $own/.git" ]'
   git -C "$T/made" config --local -- user.email t@example.invalid
   cp "$T/made/.git/config" "$own/.git/config"; run mark
   check 'own repository: the configuration of a new one is accepted' '[ "$rc" -eq 0 ] && [ -e "$T/ran" ] && grep -q objectformat "$own/.git/config"'
-  printf '# [include]\n; hooksPath = x\n\n[branch "a \\"]b"]\n\tremote = origin\n[alias]\n\tst = status !x\n[diff "x"]\n\tbinary\n[core]\n\tpager = cat' >> "$own/.git/config"
+  printf '# [include]\n; hooksPath = x\n\n[branch "a \\"]b"]\n\tremote = origin\n[alias]\n\tst = status !x\n[diff "x"]\n\tbinary\n[merge "x"]\n\tname = x\n[gpg]\n\tformat = ssh\n[core]\n\tabbrev = 12' >> "$own/.git/config"
   run mark; check 'own repository: other settings and comments are accepted' '[ "$rc" -eq 0 ] && [ -e "$T/ran" ]'
   new_own
+  for v in 'a\\' '\\' 'a\\\\'; do
+    printf '[user]\n\tname = %s\n[core]\n\thooksPath = /elsewhere\n' "$v" >> "$own/.git/config"
+    not_own "a refused setting after the value $v" 'the .git folder of the worktree has a setting that is not accepted: core.hooksPath'
+    printf '[user]\n\tname = %s\n' "$v" >> "$own/.git/config"; run mark
+    check "own repository: the value $v ends in its own line and is accepted" '[ "$rc" -eq 0 ] && [ -e "$T/ran" ] && git config -f "$own/.git/config" user.name >/dev/null'
+    new_own
+  done
+  # Only the folder objects itself may hold files with a second name.
+  tab=$(printf '\t')
+  for f in ' objects/x' "${tab}objects/x" 'objects /x' 'x/objects/x'; do
+    mkdir -p "$own/.git/${f%/*}"; : > "$own/.git/$f"; ln "$own/.git/$f" "$own/twin"
+    not_own "a second name of '$f'" 'the .git folder of the worktree holds a file that has a second name'
+  done
+
+  # The digest is kept in no file, so a private folder that takes no new file is no change.
+  if [ "$me" -ne 0 ]; then
+    run sh -c "chmod 400 $T/scratch/gate-sandbox.*/*; chmod 500 $T/scratch/gate-sandbox.*"
+    check 'own repository: a private folder that cannot be written is no change of the .git folder' '[ "$rc" -eq 0 ] && [ ! -s "$T/err" ]'
+  fi
+  copy_with() { sed "$1" "$W" > "$T/lib/view-waits"; chmod 755 "$T/lib/view-waits"; } # <sed script>: another copy
+  copy_with 's|^  exec 3>"$own/status"|  exec 3>"${full:-$own/status}"|; s|^: > "$own/status" .*|&\nfull=/dev/full|'
+  (cd "$at" && FLEET_V2_GATE_LOCK_DIR=$T/locks "$T/lib/view-waits" true) > "$T/out" 2> "$T/err" </dev/null; rc=$?
+  rm -f "$T/ran"; check 'own repository: a full scratch folder gives the slot line' 'refused && grep -qF "ended without a result" "$T/err"'
 
   # A change is told before a view that failed, because a caller repeats after the latter.
   echo 1 > "$T/swap-git-at"; echo 1 > "$T/fail-at"; run mark; mv "$T/git.saved" "$T/aside/failed.1"; new_own
@@ -701,24 +761,57 @@ $own/.git" ]'
   echo 2 > "$T/fail-at"; run mark; rm -f "$T/fail-at"
   check 'own repository: a view without a result alone gives the slot line' 'refused && grep -qF "ended without a result" "$T/err"'
 
-  # A stop during the last comparison. This copy of the wrapper waits there, so that the test can hit it.
-  sed "s|^same_git() {|&\n  [ -z \"\$ended\" ] \|\| { : > $T/comparing; while [ -e $T/hold-compare ]; do sleep 0.1; done; }|" "$W" > "$T/lib/view-waits"
-  chmod 755 "$T/lib/view-waits"
-  stopped() { # <command>: TERM arrives during the comparison after it
-    rm -f "$T/comparing"; : > "$T/hold-compare"
-    (cd "$at" && FLEET_V2_GATE_LOCK_DIR=$T/locks exec "$T/lib/view-waits" sh -c "$1") > "$T/out" 2> "$T/err" </dev/null &
+  # A stop. The copy of the wrapper waits in the last comparison, so that the test can hit it there.
+  signalled() { # <signal> <file that says it is time> <file that holds it> <program> <command>
+    rm -f "$2" "$T/ran" "$T/calls"; : > "$3"
+    (cd "$at" && FLEET_V2_GATE_LOCK_DIR=$T/locks exec "$4" sh -c "$5") > "$T/out" 2> "$T/err" </dev/null &
     pid=$!
-    wait_for '[ -e "$T/comparing" ]'
-    if tr '\0' ' ' < "/proc/$pid/cmdline" | grep -qF "$T/lib/view-waits"; then kill -s TERM "$pid"; else bad 'the recorded process is not the wrapper'; fi
-    rm "$T/hold-compare"
+    wait_for "[ -e '$2' ]"
+    [ -z "$from_outside" ] || (cd "$at" && sh -c "$from_outside")
+    if tr '\0' ' ' < "/proc/$pid/cmdline" | grep -qF "$4"; then kill -s "$1" "$pid"; else bad 'the recorded process is not the wrapper'; fi
+    [ "$3" = "$T/hold-command" ] || rm "$3"
     wait "$pid"
     rc=$?
+    rm -f "$3"
   }
+  from_outside=''
+  copy_with "s|^same_git() {|&\n  [ -z \"\$ended\" ] \|\| { : > $T/comparing; while [ -e $T/hold-compare ]; do sleep 0.1; done; }|"
+  stopped() { signalled TERM "$T/comparing" "$T/hold-compare" "$T/lib/view-waits" "$1"; }
   stopped true
   check 'TERM during the last comparison says so' \
     'refused && grep -qF "stopped after the command ended, during the last comparison" "$T/err" && ! grep -qF "before the command started" "$T/err"'
   stopped 'echo "# x" >> .git/config'
   check 'TERM during the last comparison of a changed .git folder gives the line of the change' 'no_result && [ -z "$(ls -A "$T/scratch")" ]'
+  new_own
+  hold=": > $T/command-up; while [ -e $T/hold-command ]; do sleep 0.1; done"
+  for sig in TERM:143 HUP:129; do # a background process of this shell ignores INT, so that one cannot be tested
+    want=${sig#*:}; sig=${sig%:*}
+    signalled $sig "$T/command-up" "$T/hold-command" "$W" "$hold"
+    check "own repository: $sig while the command runs gives $want when nothing changed" '[ "$rc" -eq "$want" ] && [ ! -s "$T/err" ] && [ -z "$(ls -A "$T/scratch")" ]'
+    signalled $sig "$T/command-up" "$T/hold-command" "$W" "echo '# x' >> .git/config; $hold"
+    check "own repository: $sig while the command runs gives the line of a change" \
+      'no_result && grep -qF ".git folder of the worktree changed while the command ran" "$T/err" && [ -z "$(ls -A "$T/scratch")" ]'
+    new_own
+  done
+  signalled TERM "$T/trial-up" "$T/hold-trial" "$W" ": > $T/ran"
+  check 'own repository: TERM during the trial start gives the slot line when nothing changed' 'refused && [ "$(cat "$T/calls")" = 1 ] && grep -qF "stopped before the command started" "$T/err"'
+  from_outside='echo "# x" >> .git/config'
+  signalled TERM "$T/trial-up" "$T/hold-trial" "$W" ": > $T/ran"
+  check 'own repository: TERM during the trial start gives the line of a change' 'no_result && [ ! -e "$T/ran" ] && grep -qF "changed before the command" "$T/err"'
+  new_own
+  # Between the two: this copy waits after the trial start and its comparison.
+  copy_with "s|^: > \"\$own/status\" .*|&\n: > $T/between; while [ -e $T/hold-between ]; do sleep 0.1; done|"
+  signalled TERM "$T/between" "$T/hold-between" "$T/lib/view-waits" ": > $T/ran"
+  check 'own repository: TERM between the trial start and the command gives the line of a change' 'no_result && [ ! -e "$T/ran" ] && grep -qF "changed before the command" "$T/err"'
+  new_own
+  # A reading that does not end: tar waits here, and timeout ends it.
+  from_outside=": > $T/slow-tar"
+  printf '#!/bin/sh\n[ ! -e "%s/slow-tar" ] || exec sleep 60\nexec /usr/bin/env tar "$@"\n' "$T" > "$T/lib/tar"; chmod +x "$T/lib/tar"
+  copy_with "s|\" tar --create|\" $T/lib/tar --create|; s|^  patience=5|  patience=1|"
+  signalled TERM "$T/command-up" "$T/hold-command" "$T/lib/view-waits" "$hold"
+  check 'own repository: a stop does not wait for a comparison without an end, and does not take it as unchanged' \
+    'no_result && grep -qF "could not be compared, it was not read within 1 seconds" "$T/err"'
+  from_outside=''; rm "$T/slow-tar"
   new_own
   at=$T/trees/one; conf
 fi
@@ -862,6 +955,8 @@ FORKS
     at=$own; own_conf; new_own
     run sh -c 'git log --format=%s && touch file && git status --porcelain --branch && git diff --exit-code'
     check 'real: git reads an own repository and the borrowed history, and that is no change' '[ "$rc" -eq 0 ] && [ "$(tr "\n" , < "$T/out")" = "first of source,## lane," ]'
+    step_objects
+    check 'real: the step of the runbook proves the line objects' '[ "$said" = "$commit $commit code 0 " ] && [ ! -e "$T/trees/gate-sandbox-objects" ]'
     run sh -c 'ls -A "$1/source"; ls -A "$1/source/.git"' x "$T"
     check 'real: of the clone only the objects are there' '[ "$(tr "\n" " " < "$T/out")" = ".git objects " ]'
     for f in "$own/.git/config" "$own/.git/new" "$T/source/.git/objects/new"; do
@@ -882,6 +977,14 @@ FORKS
     wait "$pid"
     rc=$?
     check 'real: a change from outside while the command runs gives no result and not the slot line' 'no_result && grep -qF "changed while the command ran (code 0)" "$T/err"'
+    rm -f "$own/up"
+    (cd "$at" && FLEET_V2_GATE_LOCK_DIR=$T/locks exec "$W" sh -c ': > up; sleep 987; :') > "$T/out" 2> "$T/err" </dev/null &
+    pid=$!
+    wait_for '[ -e "$own/up" ]'; echo '# x' >> "$own/.git/config"
+    if tr '\0' ' ' < "/proc/$pid/cmdline" | grep -qF "$T/lib/view"; then kill -s TERM "$pid"; else bad 'the recorded process is not the wrapper'; fi
+    wait "$pid"
+    rc=$?
+    check 'real: TERM after a change from outside gives the line of the change' 'no_result && [ -z "$(ls -A "$T/scratch")" ]'
     n=0
     for to in "$T/private/created" "/oldroot$T/private/created" "$T/private"; do
       new_own; n=$((n + 1)); before=$(ls -A "$T/private")
