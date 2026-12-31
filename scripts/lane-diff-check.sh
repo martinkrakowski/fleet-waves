@@ -443,7 +443,8 @@ INNER=''
 if [ "$OWN" = 1 ]; then
   INNER=--ignore-submodules=dirty
   g ls-files -s -z > "$T/entries" || refuse "could not list changed files"
-  tr '\n\0' '\001\n' < "$T/entries" | sed -n "s/^160000 [^$(printf '\t')]*$(printf '\t')//p" > "$T/inner"
+  tr '\n\0' '\001\n' < "$T/entries" > "$T/entry-lines" &&
+    sed -n "s/^160000 [^$(printf '\t')]*$(printf '\t')//p" "$T/entry-lines" > "$T/inner" || refuse "could not list changed files"
   while IFS= read -r p; do
     case "$p" in *"$(printf '\001')"*) refuse "a changed file name contains a newline; refusing" ;; esac
     if [ -e "$p/.git" ] || [ -L "$p/.git" ]; then refuse "a repository is checked out inside this one; for a worktree, name its clone with --clone"; fi

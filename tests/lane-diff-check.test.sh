@@ -999,6 +999,15 @@ check 'a copied worktree entry changes nothing' '[ "$(rc)" = 2 ] && [ ! -e "$T/m
 echo "gitdir: $C/.git/worktrees/linked" > "$T/lane/.git"
 run "$T/lane" --base "$cbase" --clone "$C"
 check 'the entry of another worktree changes nothing' '[ "$(rc)" = 2 ] && [ ! -e "$T/mark" ]'
+# The list of what is checked out inside goes through tr and sed; each fails here only for that list.
+mkdir "$T/tr" "$T/sed"
+printf '#!/bin/sh\n[ "$1" != "%s" ] || exit 1\nexec %s "$@"\n' '\\n\\0' "$(command -v tr)" > "$T/tr/tr"
+printf '#!/bin/sh\ncase "$2" in *160000*) exit 1 ;; esac\nexec %s "$@"\n' "$(command -v sed)" > "$T/sed/sed"
+chmod +x "$T/tr/tr" "$T/sed/sed"
+for tool in tr sed; do
+  PATH=$T/$tool:$PATH run "$T/linked" --base "$cbase"
+  check "a failed $tool refuses instead of skipping what is checked out inside" '[ "$(rc)" = 2 ] && grep -q "could not list changed files" "$T/e"'
+done
 run "$T/linked" --clone "$T/none"; check 'a --clone that is not there is a usage error (2)' '[ "$(rc)" = 2 ]'
 cd "$R" || exit 1
 

@@ -240,6 +240,17 @@ describe('settings of a lane repository', () => {
     expect(await PLACES['the reads of a review']!(lane)).toEqual([lane.head, ' M one\n']);
   });
 
+  it.each(['clean filter', 'nested repository'])('gives no answer when the list of settings to switch off is lost: %s', async (setting) => {
+    const lane = await laneWith(setting);
+    const bin = path.join(lane.root, 'bin');
+    mkdirSync(bin);
+    writeFileSync(path.join(bin, 'tr'), '#!/bin/sh\nexit 1\n');
+    chmodSync(path.join(bin, 'tr'), 0o755);
+    vi.stubEnv('PATH', `${bin}:${process.env['PATH']}`);
+    expect(await PLACES['the diff check']!(lane)).toMatchObject({ outcome: 'error' });
+    expect(existsSync(lane.mark)).toBe(false);
+  });
+
   it('gives no answer for a filter whose name cannot be passed on', async () => {
     const lane = await laneWith('clean filter');
     git(lane.lane, 'config', 'filter.a b.clean', 'cat');

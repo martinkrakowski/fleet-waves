@@ -34,13 +34,13 @@ if [ "$F" = own ]; then [ ! -L "$W/.git" ] && [ -d "$W/.git" ] || exit 5; fi
 if [ "$F" != worktree ]; then
   g config -z --includes --name-only --get-regexp '^filter\..*\.(clean|smudge|process)$' >"$T/f" 2>/dev/null
   [ "$?" -le 1 ] || exit 5
-  tr '\0' '\n' <"$T/f" | sed 's/^filter\.//; s/\.[^.]*$//' | sort -u >"$T/d" || exit 5
+  tr '\0' '\n' <"$T/f" >"$T/l" && sed 's/^filter\.//; s/\.[^.]*$//' "$T/l" >"$T/n" && sort -u "$T/n" >"$T/d" || exit 5
   while IFS= read -r d; do
     case $d in ''|*[!A-Za-z0-9_.-]*) exit 5 ;; esac
     X="$X -c filter.$d.clean= -c filter.$d.smudge= -c filter.$d.process= -c filter.$d.required=false"
   done <"$T/d"
   g ls-files -s -z >"$T/f" 2>/dev/null || exit 5
-  tr '\n\0' '\001\n' <"$T/f" | sed -n "s/^160000 [^$(printf '\t')]*$(printf '\t')//p" >"$T/d" || exit 5
+  tr '\n\0' '\001\n' <"$T/f" >"$T/l" && sed -n "s/^160000 [^$(printf '\t')]*$(printf '\t')//p" "$T/l" >"$T/d" || exit 5
   while IFS= read -r d; do
     case $d in *"$(printf '\001')"*) exit 5 ;; esac
     if [ -e "$W/$d/.git" ] || [ -L "$W/$d/.git" ]; then exit 5; fi
