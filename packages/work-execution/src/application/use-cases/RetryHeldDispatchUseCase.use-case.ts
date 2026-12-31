@@ -159,11 +159,13 @@ export class RetryHeldDispatchUseCase {
       tally.skipped += 1;
       return;
     }
+    // One attempt per work order and pass: a second row of the same unit waits, also after a failure.
+    localActive.add(entry.workOrderId);
     if (decision.action === 'raise-attention') {
       await this.raise(entry, tally);
       return;
     }
-    const outcome = await this.reissue(entry, mainSha, localActive);
+    const outcome = await this.reissue(entry, mainSha);
     if (outcome === 'queued') tally.reissued += 1;
     else if (outcome === 'failed') tally.failed += 1;
     else tally.skipped += 1;
@@ -197,7 +199,7 @@ export class RetryHeldDispatchUseCase {
     }
   }
 
-  private async reissue(entry: HeldDispatchEntry, mainSha: string, localActive: Set<string>): Promise<ReissueOutcome> {
+  private async reissue(entry: HeldDispatchEntry, mainSha: string): Promise<ReissueOutcome> {
     let fresh: unknown;
     try {
       fresh = this.deps.mintRequestId();
@@ -216,12 +218,10 @@ export class RetryHeldDispatchUseCase {
         briefPath: entry.briefPath,
         projectId: entry.projectId,
       });
-      localActive.add(entry.workOrderId);
       if (answer === 'queued') return 'queued';
       if (answer === 'already-queued' || answer === 'refused') return 'skipped';
       return 'failed';
     } catch {
-      localActive.add(entry.workOrderId);
       return 'failed';
     }
   }

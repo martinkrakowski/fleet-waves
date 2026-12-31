@@ -326,6 +326,21 @@ describe('RetryHeldDispatchUseCase', () => {
     expect(h.reissueRequest.mock.calls[0][0].workOrderId).toBe('wo-2');
   });
 
+  it('tries a work order once per pass, also after a failed attempt', async () => {
+    const rows = [held({ requestId: 'req-1' }), held({ requestId: 'req-2' })];
+    const mint = harness({ held: rows, mint: () => { throw new Error('entropy unavailable'); } });
+    expect(await mint.useCase.execute()).toMatchObject({ failed: 1, skipped: 1, reissued: 0 });
+    expect(mint.mintRequestId).toHaveBeenCalledTimes(1);
+
+    const attention = harness({
+      held: rows,
+      validate: async () => 'mismatch',
+      attention: async () => { throw new Error('attention store unavailable'); },
+    });
+    expect(await attention.useCase.execute()).toMatchObject({ failed: 1, skipped: 1, attentionRaised: 0 });
+    expect(attention.raiseAttention).toHaveBeenCalledTimes(1);
+  });
+
   it('counts non-queued reissue answers as skipped and a throwing attention as failed', async () => {
     const h = harness({
       held: [
