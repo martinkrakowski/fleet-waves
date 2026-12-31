@@ -8,6 +8,10 @@
  * only reported. Unpublished work is archived under `refs/archive/*` and read
  * back before any removal; the branch is kept. Every unreadable answer is a
  * typed outcome, never a removal.
+ *
+ * A folder that is a git repository of its own is not registered. It is told by the attempts' records and by the base
+ * commit the clone keeps for it, and reported apart. It is removed under the same conditions as a worktree, and only
+ * when its record is found, names it as such, and its work order is merged or stopped.
  */
 
 export interface ReapOrphanWorktreesRequest {
@@ -40,7 +44,7 @@ export interface ReapOrphanWorktreesCounts {
   readonly registered: number;
   /** Names starting with a helper prefix: never touched. */
   readonly helperPrefixed: number;
-  /** Directories under a root that git does not list: reported only. */
+  /** Directories under a root that git does not list and that are no lane repository: reported only. */
   readonly unregisteredDirs: number;
   /** Non-directory entries under a root: reported only. */
   readonly nonDirFiles: number;
@@ -63,6 +67,34 @@ export interface ReapOrphanWorktreesCounts {
   readonly unknown: number;
 }
 
+/**
+ * A lane folder that is a git repository of its own. `owned`: a run, an open attempt or a reservation names it.
+ * `ended`: its record is found and closed, so it is judged like a registered orphan. `no-record`: the clone keeps a base
+ * commit for it and no record names it. `no-base`: a record names it and the clone keeps nothing for it. `unread`: what
+ * the clone keeps could not be read. The last three stay for a person.
+ */
+export interface OwnLaneFolderView {
+  readonly projectId: string;
+  readonly path: string;
+  readonly state: 'owned' | 'ended' | 'no-record' | 'no-base' | 'unread';
+}
+
+/** What a pass found of lane repositories, over all scanned clones. */
+export interface OwnLaneOrphans {
+  readonly folders: readonly OwnLaneFolderView[];
+  /**
+   * Base commits released: the folder is gone, and the work order is merged or stopped. The clock is the retention
+   * period; it starts at the last write to the attempt's record.
+   */
+  readonly basesReleased: number;
+  /** Base commits that stay although their folder is gone, by branch, with the reason; `no-record` stays for a person. */
+  readonly basesKept: readonly { readonly projectId: string; readonly branchName: string; readonly reason: string }[];
+  /** Folders of stopped receives deleted (a dry run: that would be). */
+  readonly staleReceives: number;
+  /** Why something could not be read or deleted, by code. */
+  readonly problems: readonly string[];
+}
+
 export type ReapOrphanWorktreesResult =
   | {
       readonly outcome: 'completed';
@@ -73,6 +105,8 @@ export type ReapOrphanWorktreesResult =
       /** Eligible worktree paths (dry run only; empty on a live run). */
       readonly wouldRemove: readonly string[];
       readonly removedPaths: readonly string[];
+      /** Absent while no attempt's record names a lane repository. */
+      readonly own?: OwnLaneOrphans;
     }
   | { readonly outcome: 'refused'; readonly reason: 'invalid-request' }
   | {
