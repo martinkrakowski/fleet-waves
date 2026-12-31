@@ -329,6 +329,41 @@ describe('AdvanceLaneRunUseCase force stop over an unread gate intent', () => {
     expect(results).toHaveLength(1);
   });
 
+  it('returns a typed wait when opening run or journal reads throw before a force stop', async () => {
+    const harness = await gatingWithUnreadGate('force');
+    const realGet = harness.deps.runRepo.get.bind(harness.deps.runRepo);
+    const realListForRun = harness.deps.runJournal.listForRun.bind(harness.deps.runJournal);
+    let throwOnGet = true;
+    let throwOnList = true;
+    harness.deps.runRepo.get = async (runId) => {
+      if (throwOnGet) {
+        throw new Error('run store unreadable');
+      }
+      return realGet(runId);
+    };
+    harness.deps.runJournal.listForRun = async (runId) => {
+      if (throwOnList) {
+        throw new Error('journal store unreadable');
+      }
+      return realListForRun(runId);
+    };
+
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'facts-inconsistent' });
+    throwOnGet = false;
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'facts-inconsistent' });
+    throwOnList = false;
+
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted',
+      step: 'gate',
+      key: gateKey(),
+      result: 'overtaken',
+      reasonCode: 'gate-abandoned-on-stop',
+    });
+    expect(harness.gateRequests).toHaveLength(0);
+    expect(harness.stopRequests).toHaveLength(0);
+  });
+
   it('journal append refusal during performAbandonGate returns refused', async () => {
     const harness = await gatingWithUnreadGate('force', true);
 

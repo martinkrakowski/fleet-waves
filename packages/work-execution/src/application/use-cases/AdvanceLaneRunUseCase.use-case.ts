@@ -91,7 +91,7 @@ import type { SameModelFamily } from '../../domain/seat-selection.js';
 import type { PremergeMode } from '../../domain/lane-run-transitions.js';
 import { checkLeaseHeld } from '../../domain/lane-run-lease.js';
 import type { LeaseRefusal } from '../../domain/lane-run-lease.js';
-import { laneRunJournalState } from '../../domain/lane-run-journal.js';
+import { laneRunJournalState, type LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import type { SavedEditsSteps } from './advance-lane-run/take-edits-out.js';
 import type { MergeTrainPartnerOptions } from './advance-lane-run/merge-train-partner.js';
 import { laneRunParkedConductCount } from '../../domain/lane-run-step-facts.js';
@@ -508,7 +508,12 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
     if (invalid !== null) {
       return { outcome: 'refused', reason: invalid };
     }
-    const record = await this.deps.runRepo.get(request.runId);
+    let record: LaneRunRecord | null;
+    try {
+      record = await this.deps.runRepo.get(request.runId);
+    } catch {
+      return { outcome: 'waiting', reason: 'facts-inconsistent' };
+    }
     if (record === null) {
       return { outcome: 'refused', reason: 'run-not-found' };
     }
@@ -523,7 +528,12 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
       return { outcome: 'refused', reason: leaseRefusal };
     }
 
-    const entries = await this.deps.runJournal.listForRun(request.runId);
+    let entries: readonly LaneRunJournalEntryRecord[];
+    try {
+      entries = await this.deps.runJournal.listForRun(request.runId);
+    } catch {
+      return { outcome: 'waiting', reason: 'facts-inconsistent' };
+    }
     const journalState = laneRunJournalState(entries, request.runId);
     const parkedConducts = laneRunParkedConductCount(entries, request.runId);
 
@@ -600,7 +610,12 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
       // stale revision or its write is refused once as `save-refused`. One
       // read, no other behaviour change; the same refusal as a vanished run
       // above.
-      const fresh = await this.deps.runRepo.get(request.runId);
+      let fresh: LaneRunRecord | null;
+      try {
+        fresh = await this.deps.runRepo.get(request.runId);
+      } catch {
+        return { outcome: 'waiting', reason: 'facts-inconsistent' };
+      }
       if (fresh === null) {
         return { outcome: 'refused', reason: 'run-not-found' };
       }
