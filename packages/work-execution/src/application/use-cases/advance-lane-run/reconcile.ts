@@ -12,7 +12,7 @@ import { conductDispatching } from './prepare-dispatch.js';
 import { preserveStoppedWorktree, stopTimeoutDetailOf } from './stop-cancel.js';
 import { gatePreCheck, runCollectBody, runGateBody } from './collect-gate.js';
 import { runReceiveBody } from './receive.js';
-import { reconcileReview } from './review-fix.js';
+import { reconcileReview, startCodeReviewBesideDetachedBriefCheck } from './review-fix.js';
 import { keyRecordedSeat } from './fix-seat-key.js';
 import { reconcileAccept, reconcileMerge, reconcilePrPush } from './merge.js';
 import { reconcileMergeEnqueue } from './merge-enqueue.js';
@@ -79,7 +79,11 @@ export async function performReconcile(ctx: AdvanceStepContext,
     return reconcileGate(ctx, record, gathered, decision, request);
   }
   if (decision.step === 'brief-check' || decision.step === 'code-review') {
-    return reconcileReview(ctx, record, gathered, decision, request);
+    const reviewed = await reconcileReview(ctx, record, gathered, decision, request);
+    if (decision.step === 'brief-check') {
+      await startCodeReviewBesideDetachedBriefCheck(ctx, gathered, request, reviewed);
+    }
+    return reviewed;
   }
   if (decision.step === 'park') {
     return reconcileParkEscalation(ctx, record, gathered, decision, request);

@@ -4,15 +4,25 @@
  * tested beside its use case.
  */
 
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ForgeListedPullRequest, RecordForgeObservationRequest } from '@fleet/work-execution';
 
-import { forgeCommands } from './forge.js';
+import { forgeCommands, forgeSyncIfDue } from './forge.js';
 import { CliUsageError, type Payload } from './payload.js';
+import { readForgeSyncJournal, writeForgeSyncJournal } from '../forge-sync-journal.js';
 import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
 import { runCli, type CliIo } from '../index.js';
 
@@ -20,7 +30,7 @@ const PROJECT = 'project-a';
 const REPOSITORY = 'example-org/repository-a';
 const MERGED_AT = '2026-12-01T09:00:00.000Z';
 
-async function run(argv: readonly string[], runtime: FleetCliRuntime) {
+async function run(argv: readonly string[], runtime?: FleetCliRuntime) {
   const stdout: string[] = [];
   const stderr: string[] = [];
   const io: CliIo = { stdout: (text) => void stdout.push(text), stderr: (text) => void stderr.push(text) };
@@ -39,6 +49,45 @@ function recording(result: object = { outcome: 'recorded', repositories: [] }) {
   return { runtime, requests };
 }
 
+/** A runtime with a recording forge and a halt reader that counts its calls. */
+function periodicRuntime(
+  read: () => Promise<unknown>,
+  result: object = {
+    outcome: 'recorded',
+    repositories: [
+      {
+        projectId: PROJECT,
+        repository: REPOSITORY,
+        pullRequests: 2,
+        mergeRecords: 1,
+        ownerItems: 0,
+        problems: [],
+      },
+    ],
+  },
+) {
+  const requests: RecordForgeObservationRequest[] = [];
+  let haltReads = 0;
+  const recordForgeObservation = async (request: RecordForgeObservationRequest) => {
+    requests.push(request);
+    return result;
+  };
+  const runtime = {
+    execution: { recordForgeObservation: { recordForgeObservation } },
+    conductor: {
+      halt: {
+        read: async () => {
+          haltReads += 1;
+          return await read();
+        },
+      },
+    },
+  } as unknown as FleetCliRuntime;
+  return { runtime, requests, haltReads: () => haltReads };
+}
+
+const CLEAR_HALT = async () => ({ state: 'clear', record: null });
+
 describe('forge sync', () => {
   let stateDir: string;
 
@@ -47,6 +96,7 @@ describe('forge sync', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     rmSync(stateDir, { recursive: true, force: true });
   });
 
@@ -224,9 +274,318 @@ describe('forge sync', () => {
     }
   });
 
+  it('forge sync --if-due reads the forge once, stores the time and skips the next call inside the interval', async () => {
+    const { runtime, requests } = periodicRuntime(CLEAR_HALT);
+    const journalFile = join(stateDir, 'forge-sync-journal.json');
+    const argv = ['--state-dir', stateDir, 'forge', 'sync', '--if-due', '--interval-minutes', '60'];
+    const first = await run(argv, runtime);
+    expect(first.code, first.stdout).toBe(0);
+    expect(JSON.parse(first.stdout)).toMatchObject({
+      outcome: 'ran',
+      reason: null,
+      syncOutcome: 'recorded',
+      repositoryCount: 1,
+      problemCount: 0,
+    });
+    expect(requests).toHaveLength(1);
+    const stored = JSON.parse(readFileSync(journalFile, 'utf8')) as Record<string, unknown>;
+    expect(stored).toMatchObject({
+      schemaVersion: 1,
+      outcome: 'recorded',
+      repositoryCount: 1,
+      problemCount: 0,
+    });
+    expect(Number.isNaN(Date.parse(String(stored.atIso)))).toBe(false);
+
+    const second = await run(argv, runtime);
+    expect(second.code, second.stdout).toBe(0);
+    expect(JSON.parse(second.stdout)).toMatchObject({
+      outcome: 'skipped',
+      reason: 'not-due',
+      syncOutcome: null,
+    });
+    expect(requests).toHaveLength(1);
+
+    writeFileSync(journalFile, JSON.stringify({ ...stored, atIso: '2020-01-01T00:00:00.000Z' }));
+    const third = await run(argv, runtime);
+    expect(third.code, third.stdout).toBe(0);
+    expect(JSON.parse(third.stdout)).toMatchObject({ outcome: 'ran', syncOutcome: 'recorded' });
+    expect(requests).toHaveLength(2);
+  });
+
+  it('forge sync --if-due reads the forge once when the clock was set back and skips the next tick', async () => {
+    const { runtime, requests } = periodicRuntime(CLEAR_HALT);
+    const journalFile = join(stateDir, 'forge-sync-journal.json');
+    // The clock was set back: the journal holds a time the current clock has not reached.
+    const ahead = '2099-01-01T00:00:00.000Z';
+    writeFileSync(
+      journalFile,
+      JSON.stringify({
+        schemaVersion: 1,
+        atIso: ahead,
+        outcome: 'recorded',
+        repositoryCount: 1,
+        problemCount: 0,
+      }),
+    );
+    const argv = ['--state-dir', stateDir, 'forge', 'sync', '--if-due', '--interval-minutes', '60'];
+    const first = await run(argv, runtime);
+    expect(first.code, first.stdout).toBe(0);
+    expect(JSON.parse(first.stdout)).toMatchObject({
+      outcome: 'ran',
+      reason: null,
+      syncOutcome: 'recorded',
+    });
+    expect(requests).toHaveLength(1);
+    const stored = JSON.parse(readFileSync(journalFile, 'utf8')) as Record<string, unknown>;
+    expect(Date.parse(String(stored.atIso))).toBeLessThan(Date.parse(ahead));
+    expect(Date.parse(String(stored.atIso))).toBeGreaterThan(Date.now() - 60_000);
+
+    const second = await run(argv, runtime);
+    expect(second.code, second.stdout).toBe(0);
+    expect(JSON.parse(second.stdout)).toMatchObject({
+      outcome: 'skipped',
+      reason: 'not-due',
+      syncOutcome: null,
+    });
+    expect(requests).toHaveLength(1);
+  });
+
+  it('forge sync --if-due makes no forge call while the conductor is halted or its marker cannot be read', async () => {
+    const cases: readonly {
+      readonly label: string;
+      readonly read: () => Promise<unknown>;
+      readonly code: number;
+      readonly reason: string;
+    }[] = [
+      {
+        label: 'halted',
+        read: async () => ({ state: 'halted', record: { version: 1, halted: true, changedAtIso: '2026-12-30T09:00:00.000Z' } }),
+        code: 0,
+        reason: 'halted',
+      },
+      {
+        label: 'unreadable',
+        read: async () => ({ state: 'unreadable' }),
+        code: 1,
+        reason: 'halt-unknown',
+      },
+      {
+        label: 'throw',
+        read: async () => {
+          throw new Error('halt marker could not be read');
+        },
+        code: 1,
+        reason: 'halt-unknown',
+      },
+    ];
+    const journalFile = join(stateDir, 'forge-sync-journal.json');
+    for (const scenario of cases) {
+      const { runtime, requests } = periodicRuntime(scenario.read);
+      const result = await run(['--state-dir', stateDir, 'forge', 'sync', '--if-due'], runtime);
+      expect(result.code, scenario.label).toBe(scenario.code);
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        outcome: 'skipped',
+        reason: scenario.reason,
+        syncOutcome: null,
+      });
+      expect(requests, scenario.label).toEqual([]);
+      expect(existsSync(journalFile), scenario.label).toBe(false);
+    }
+  });
+
+  it('forge sync --if-due refuses an unreadable, oversized, linked or malformed journal and leaves its bytes unchanged', async () => {
+    const journalFile = join(stateDir, 'forge-sync-journal.json');
+    const valid = JSON.stringify({
+      schemaVersion: 1,
+      atIso: '2026-12-30T09:00:00.000Z',
+      outcome: 'recorded',
+      repositoryCount: 1,
+      problemCount: 0,
+    });
+    const expectRefused = async (label: string) => {
+      const { runtime, requests } = periodicRuntime(CLEAR_HALT);
+      const result = await run(['--state-dir', stateDir, 'forge', 'sync', '--if-due'], runtime);
+      expect(result.code, label).toBe(1);
+      expect(JSON.parse(result.stdout), label).toEqual({
+        outcome: 'refused',
+        reason: 'journal-unreadable',
+        syncOutcome: null,
+        repositoryCount: 0,
+        problemCount: 0,
+      });
+      expect(requests, label).toEqual([]);
+    };
+
+    mkdirSync(journalFile);
+    await expectRefused('unreadable');
+    expect(lstatSync(journalFile).isDirectory()).toBe(true);
+    rmSync(journalFile, { recursive: true, force: true });
+
+    const oversized = Buffer.from('x'.repeat(4097), 'utf8');
+    writeFileSync(journalFile, oversized);
+    await expectRefused('oversized');
+    expect(readFileSync(journalFile).equals(oversized)).toBe(true);
+    rmSync(journalFile);
+
+    const target = join(stateDir, 'journal-target.json');
+    writeFileSync(target, valid);
+    symlinkSync(target, journalFile);
+    await expectRefused('linked');
+    expect(lstatSync(journalFile).isSymbolicLink()).toBe(true);
+    expect(readFileSync(target, 'utf8')).toBe(valid);
+    rmSync(journalFile);
+
+    const malformed = [
+      'not json',
+      'null',
+      '[]',
+      '{"schemaVersion":1,"atIso":"2026-12-30T09:00:00.000Z","outcome":"recorded","repositoryCount":1}',
+      '{"schemaVersion":1,"atIso":"2026-12-30T09:00:00.000Z","outcome":"recorded","repositoryCount":1,"problemCount":0,"extra":true}',
+      '{"schemaVersion":1,"atIso":"not-an-instant","outcome":"recorded","repositoryCount":0,"problemCount":0}',
+      '{"schemaVersion":1,"atIso":"2026-12-30T09:00:00.000Z","outcome":"done","repositoryCount":0,"problemCount":0}',
+      '{"schemaVersion":1,"atIso":"2026-12-30T09:00:00.000Z","outcome":"recorded","repositoryCount":-1,"problemCount":0}',
+      '{"schemaVersion":1,"atIso":"2026-12-30T09:00:00.000Z","outcome":"recorded","repositoryCount":0,"problemCount":1.5}',
+      '{"schemaVersion":2,"atIso":"2026-12-30T09:00:00.000Z","outcome":"recorded","repositoryCount":0,"problemCount":0}',
+      '{"schemaVersion":1,"atIso":"2026-12-30T09:00:00.000Z","outcome":"recorded","repositoryCount":0,"problemCount":0,"__proto__":{}}',
+      '{"schemaVersion":1,"atIso":"2026-12-30T09:00:00.000Z","outcome":"recorded","repositoryCount":0,"problemCount":0,"constructor":{}}',
+      '{"schemaVersion":1,"atIso":"2026-12-30T09:00:00.000Z","outcome":"recorded","repositoryCount":0,"problemCount":0,"prototype":{}}',
+    ];
+    for (const text of malformed) {
+      writeFileSync(journalFile, text);
+      await expectRefused(text);
+      expect(readFileSync(journalFile, 'utf8')).toBe(text);
+    }
+  });
+
+  it('forge sync --if-due exits 2 with --project, --pr, a value or an interval outside 1 to 1440 and reads nothing', async () => {
+    const { runtime, requests, haltReads } = periodicRuntime(CLEAR_HALT);
+    const journalFile = join(stateDir, 'forge-sync-journal.json');
+    const cases: readonly (readonly string[])[] = [
+      ['--if-due', '--project', 'secret-project-value'],
+      ['--if-due', '--pr', 'secret-org/repository#7'],
+      ['--if-due=yes'],
+      ['--if-due', 'false'],
+      ['--json', '{"ifDue":false}'],
+      ['--json', '{"ifDue":true,"project":"secret-project-value"}'],
+      ['--interval-minutes', '10'],
+      ['--json', '{"intervalMinutes":"10"}'],
+      ['--if-due', '--interval-minutes', '0'],
+      ['--if-due', '--interval-minutes', '1441'],
+      ['--if-due', '--interval-minutes', '99999'],
+      ['--if-due', '--interval-minutes', '1.5'],
+      ['--if-due', '--interval-minutes', 'ten'],
+      ['--if-due', '--interval-minutes'],
+      ['--if-due', '--interval-minutes='],
+      ['--json', '{"ifDue":true,"intervalMinutes":10}'],
+      ['--if-due', '--unknown', 'secret-unknown-value'],
+    ];
+    for (const flags of cases) {
+      const result = await run(['--state-dir', stateDir, 'forge', 'sync', ...flags], runtime);
+      expect(result.code, flags.join(' ')).toBe(2);
+      expect(result.stdout, flags.join(' ')).toBe('');
+      expect(result.stderr, flags.join(' ')).not.toBe('');
+      expect(result.stderr, flags.join(' ')).not.toContain(stateDir);
+      for (const value of ['secret-project-value', 'secret-org', '99999', 'secret-unknown-value']) {
+        expect(result.stderr, flags.join(' ')).not.toContain(value);
+      }
+    }
+    expect(requests).toEqual([]);
+    expect(haltReads()).toBe(0);
+    expect(existsSync(journalFile)).toBe(false);
+  });
+
+  it('forge sync without --if-due neither reads nor writes the journal', async () => {
+    const { runtime, requests } = recording();
+    const journalFile = join(stateDir, 'forge-sync-journal.json');
+    expect(existsSync(journalFile)).toBe(false);
+    const first = await run(['--state-dir', stateDir, 'forge', 'sync', '--project', PROJECT], runtime);
+    expect(first.code, first.stdout).toBe(0);
+    expect(requests).toHaveLength(1);
+    expect(existsSync(journalFile)).toBe(false);
+
+    const malformed = '{"schemaVersion":';
+    writeFileSync(journalFile, malformed);
+    const second = await run(['--state-dir', stateDir, 'forge', 'sync'], runtime);
+    expect(second.code, second.stdout).toBe(0);
+    expect(requests).toHaveLength(2);
+    expect(readFileSync(journalFile, 'utf8')).toBe(malformed);
+  });
+
+  it('forge sync --if-due takes its clock after the halt and journal preflight', async () => {
+    let haltFinishedAt = 0;
+    const { runtime, requests } = periodicRuntime(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      haltFinishedAt = Date.now();
+      return { state: 'clear', record: null };
+    });
+    const result = await forgeSyncIfDue({ ifDue: true }, runtime, { stateDir });
+    expect(result).toMatchObject({ outcome: 'ran', syncOutcome: 'recorded' });
+    expect(requests).toHaveLength(1);
+    const stored = await readForgeSyncJournal(stateDir);
+    expect(stored).not.toBeNull();
+    expect(Date.parse(stored!.atIso)).toBeGreaterThanOrEqual(haltFinishedAt);
+  });
+
+  it('forge sync journal keeps the newer run time when an older write arrives last', async () => {
+    const newer = {
+      atIso: '2026-12-30T10:00:00.000Z',
+      outcome: 'recorded' as const,
+      repositoryCount: 2,
+      problemCount: 0,
+    };
+    const older = { ...newer, atIso: '2026-12-30T09:00:00.000Z', repositoryCount: 1 };
+    await writeForgeSyncJournal(stateDir, older, { nowIso: '2026-12-30T09:00:00.000Z' });
+    await writeForgeSyncJournal(stateDir, newer, { nowIso: '2026-12-30T10:00:00.000Z' });
+    await writeForgeSyncJournal(stateDir, older, { nowIso: '2026-12-30T11:00:00.000Z' });
+    expect(await readForgeSyncJournal(stateDir)).toEqual(newer);
+  });
+
+  it('forge sync journal replaces a stored time the clock has not reached when the clock was set back', async () => {
+    const ahead = {
+      atIso: '2026-12-30T11:00:00.000Z',
+      outcome: 'recorded' as const,
+      repositoryCount: 3,
+      problemCount: 0,
+    };
+    const afterRollback = { ...ahead, atIso: '2026-12-30T09:00:00.000Z', repositoryCount: 1 };
+    await writeForgeSyncJournal(stateDir, ahead, { nowIso: '2026-12-30T11:00:00.000Z' });
+    await writeForgeSyncJournal(stateDir, afterRollback, { nowIso: '2026-12-30T09:00:00.000Z' });
+    expect(await readForgeSyncJournal(stateDir)).toEqual(afterRollback);
+  });
+
+  it('forge sync --if-due refuses malformed flags before reading an invalid installation', async () => {
+    const bad = join(stateDir, 'invalid-installation.json');
+    writeFileSync(bad, '{ definitely not json');
+    vi.stubEnv('FLEET_INSTALLATION_FILE', bad);
+    const cases: readonly (readonly string[])[] = [
+      ['--if-due', '--project', 'secret-project-value'],
+      ['--if-due', '--pr', 'secret-org/repository#7'],
+      ['--if-due=yes'],
+      ['--json', '{"ifDue":false}'],
+      ['--interval-minutes', '10'],
+      ['--if-due', '--interval-minutes', '0'],
+      ['--if-due', '--interval-minutes', '1441'],
+      ['--if-due', '--interval-minutes', 'ten'],
+      ['--if-due', '--unknown', 'secret-unknown-value'],
+      ['--json', '{"ifDue":'],
+    ];
+    for (const flags of cases) {
+      const result = await run(['--state-dir', stateDir, 'forge', 'sync', ...flags]);
+      expect(result.code, flags.join(' ')).toBe(2);
+      expect(result.stdout, flags.join(' ')).toBe('');
+      expect(result.stderr, flags.join(' ')).not.toBe('');
+      expect(result.stderr, flags.join(' ')).not.toContain('installation invalid');
+      expect(result.stderr, flags.join(' ')).not.toContain(stateDir);
+      expect(existsSync(join(stateDir, 'forge-sync-journal.json')), flags.join(' ')).toBe(false);
+    }
+  });
+
   it('the help lists the forge sync command', async () => {
     const { code, stdout } = await run(['--help'], recording().runtime);
     expect(code).toBe(0);
-    expect(stdout).toContain('forge sync [--project <id>] [--pr <owner/repo>#<n>]');
+    expect(stdout).toContain(
+      'forge sync [--project <id>] [--pr <owner/repo>#<n>] [--if-due] [--interval-minutes <n>]',
+    );
   });
 });

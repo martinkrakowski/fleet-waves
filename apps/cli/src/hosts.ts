@@ -2128,6 +2128,36 @@ function readDaemonFlagValue(
 }
 
 /**
+ * Read one `--scheduler` or `--unit` option of `hosts daemon`, refusing its
+ * second occurrence even with the same value: a repeated option names two
+ * targets, and the command must fail closed instead of acting on one of them.
+ */
+function readDaemonOption(
+  tokens: readonly string[],
+  index: number,
+  inlineValue: string | undefined,
+  flag: string,
+  current: string | undefined,
+):
+  | { readonly ok: true; readonly value: string; readonly nextIndex: number }
+  | { readonly ok: false; readonly error: string } {
+  if (current !== undefined) {
+    return {
+      ok: false,
+      error: `--${flag} must be given only once\n${HOSTS_HELP}`,
+    };
+  }
+  const parsed = readDaemonFlagValue(tokens, index, inlineValue);
+  if (parsed === undefined) {
+    return {
+      ok: false,
+      error: `--${flag} requires a value\n${HOSTS_HELP}`,
+    };
+  }
+  return { ok: true, value: parsed.value, nextIndex: parsed.nextIndex };
+}
+
+/**
  * Parse one `hosts daemon` invocation. `--scheduler` is required and must be
  * `systemd`; `--unit` defaults to `daemon` and is strictly `daemon|driver`;
  * `--apply` is refused on show. Every problem is a usage message.
@@ -2164,12 +2194,15 @@ function parseDaemonArgs(tokens: readonly string[]): ParsedDaemonArgs {
       continue;
     }
     if (flag === "scheduler" || flag === "unit") {
-      const parsed = readDaemonFlagValue(tokens, index, inlineValue);
-      if (parsed === undefined) {
-        return {
-          ok: false,
-          error: `--${flag} requires a value\n${HOSTS_HELP}`,
-        };
+      const parsed = readDaemonOption(
+        tokens,
+        index,
+        inlineValue,
+        flag,
+        flag === "scheduler" ? scheduler : unit,
+      );
+      if (!parsed.ok) {
+        return { ok: false, error: parsed.error };
       }
       if (flag === "scheduler") {
         scheduler = parsed.value;
