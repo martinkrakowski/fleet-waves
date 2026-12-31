@@ -253,6 +253,14 @@ function tick(h: Harness, argv: readonly string[] = ['daemon', 'tick']) {
   return run(h.runtime, argv);
 }
 
+/** Asserts a tick's exit code and prints the tick's own output on failure. */
+function expectTickExit(
+  result: { readonly code: number; readonly out: string; readonly err: string },
+  expected: number,
+): void {
+  expect(result.code, `tick exited ${result.code}; stdout=${result.out}; stderr=${result.err}`).toBe(expected);
+}
+
 function lastJson(out: string): Record<string, unknown> {
   const lines = out.trim().split('\n');
   return JSON.parse(lines[lines.length - 1]) as Record<string, unknown>;
@@ -383,7 +391,7 @@ describe('S2 shadow park-reasons e2e (narrowed per owner decision 2026-11-17)', 
 
     const result = await tick(h);
 
-    expect(result.code).toBe(0);
+    expectTickExit(result, 0);
     expectParked(h.stateDir, 1, 'checks', {
       attempt: 1,
       notBeforeIso: computeMergeBackoffIso(NOW, 0),
@@ -400,7 +408,7 @@ describe('S2 shadow park-reasons e2e (narrowed per owner decision 2026-11-17)', 
 
     const result = await tick(h);
 
-    expect(result.code).toBe(0);
+    expectTickExit(result, 0);
     expect(entryFor(h.stateDir, 1)).toMatchObject({
       state: 'queued',
       reason: null,
@@ -418,7 +426,7 @@ describe('S2 shadow park-reasons e2e (narrowed per owner decision 2026-11-17)', 
 
     const result = await tick(h);
 
-    expect(result.code).toBe(0);
+    expectTickExit(result, 0);
     expectParked(h.stateDir, 1, 'threads', { attempt: 0, notBeforeIso: null });
   });
 
@@ -451,7 +459,7 @@ describe('S2 shadow park-reasons e2e (narrowed per owner decision 2026-11-17)', 
 
     const result = await tick(h);
 
-    expect(result.code).toBe(0);
+    expectTickExit(result, 0);
     expectParked(h.stateDir, 1, 'update-refused', { attempt: 0, notBeforeIso: null });
   });
 
@@ -481,7 +489,7 @@ describe('S2 shadow park-reasons e2e (narrowed per owner decision 2026-11-17)', 
 
     const result = await tick(h);
 
-    expect(result.code).toBe(0);
+    expectTickExit(result, 0);
     expectParked(h.stateDir, 1, 'update-churn', { attempt: 0, notBeforeIso: null });
   });
 
@@ -491,7 +499,7 @@ describe('S2 shadow park-reasons e2e (narrowed per owner decision 2026-11-17)', 
 
     const result = await tick(h);
 
-    expect(result.code).toBe(0);
+    expectTickExit(result, 0);
     expectParked(h.stateDir, 1, 'owner-merge', { notBeforeIso: null });
     // The owner gate held: no merge intent was journalled, silently or otherwise.
     expect(await h.runtime.conductor.laneRunJournal.listForKey(journalKey('merge-pr'))).toHaveLength(0);
@@ -514,7 +522,7 @@ describe('S2 shadow park-reasons e2e (narrowed per owner decision 2026-11-17)', 
 
     const result = await tick(h);
 
-    expect(result.code).toBe(0);
+    expectTickExit(result, 0);
     expectParked(h.stateDir, 1, 'checks');
     const sibling = await h.runtime.conductor.laneRunJournal.listForKey(journalKey('merge-pr', 2, siblingHead));
     expect(sibling.map((entry) => entry.kind)).toEqual(['intent', 'result']);
@@ -540,7 +548,7 @@ describe('S2 shadow park-reasons e2e (narrowed per owner decision 2026-11-17)', 
 
     const result = await tick(h);
 
-    expect(result.code).toBe(0);
+    expectTickExit(result, 0);
     expect(entryFor(h.stateDir, 1)).toMatchObject({ state: 'queued', reason: null });
     expect(await h.runtime.conductor.laneRunJournal.listForKey(journalKey('merge-pr', 1))).toHaveLength(0);
     const sibling = await h.runtime.conductor.laneRunJournal.listForKey(journalKey('merge-pr', 2, siblingHead));
@@ -555,7 +563,7 @@ describe('S2 shadow park-reasons e2e (narrowed per owner decision 2026-11-17)', 
 
     const result = await tick(h);
 
-    expect(result.code).toBe(0);
+    expectTickExit(result, 0);
     const journal = await h.runtime.conductor.laneRunJournal.listForKey(journalKey('merge-pr'));
     expect(journal.map((entry) => entry.kind)).toEqual(['intent', 'result']);
     expect(journal[1]).toMatchObject({ outcome: 'dry-run', reasonCode: 'would-merge' });
@@ -795,7 +803,7 @@ describe('S2 refusal paths fail closed', () => {
 
     const result = await run(runtime, ['daemon', 'tick', '--budget-seconds', '10']);
 
-    expect(result.code).toBe(0);
+    expectTickExit(result, 0);
     expect(mergePassJob(lastJson(result.out))).toMatchObject({ outcome: 'budget-exhausted' });
     expect(stub.calls.filter((call) => call.args[1] === 'graphql')).toHaveLength(0);
     expect(entryFor(stateDir, 1)).toMatchObject({ state: 'queued', reason: null });
@@ -824,7 +832,7 @@ describe('S2 refusal paths fail closed', () => {
 
     const result = await run(runtime, ['daemon', 'tick', '--budget-seconds', '10']);
 
-    expect(result.code).toBe(0);
+    expectTickExit(result, 0);
     expect(mergePassJob(lastJson(result.out)).outcome).not.toBe('budget-exhausted');
     expect(stub.calls.filter((call) => call.args[1] === 'graphql').length).toBeGreaterThan(0);
   });
