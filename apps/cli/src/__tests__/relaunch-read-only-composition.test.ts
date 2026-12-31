@@ -52,6 +52,11 @@ function adapters(): BuiltAdapter[] {
 const unusedWorkspace = { listWorktrees: async () => ({ outcome: 'unknown' as const, reason: 'unused' }) };
 const unusedRunnerForAttempt = { runnerForAttempt: () => ({ ok: false as const, reason: 'unused' }) };
 
+const NO_LANE_REPOSITORIES = {
+  laneRepository: { listLaneBases: () => Promise.reject(new Error('not asked')), readLaneFolder: () => Promise.reject(new Error('not asked')) },
+  repositoryAddressOf: () => Promise.reject(new Error('not asked')),
+};
+
 describe('composeReadOnlyRelaunch (architecture)', () => {
   beforeEach(() => {
     built.length = 0;
@@ -62,6 +67,7 @@ describe('composeReadOnlyRelaunch (architecture)', () => {
     roots.push(stateDir);
 
     const composed = composeReadOnlyRelaunch({
+      ...NO_LANE_REPOSITORIES,
       stateDir,
       workspace: unusedWorkspace,
       runnerForAttempt: unusedRunnerForAttempt,
@@ -96,6 +102,7 @@ describe('composeReadOnlyRelaunch (architecture)', () => {
 
   it('also builds read-only without a state directory (in-memory, disposable)', () => {
     composeReadOnlyRelaunch({
+      ...NO_LANE_REPOSITORIES,
       workspace: unusedWorkspace,
       runnerForAttempt: unusedRunnerForAttempt,
       computeDigest: sha256HexDigest,
