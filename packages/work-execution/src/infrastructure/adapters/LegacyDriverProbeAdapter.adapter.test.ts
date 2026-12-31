@@ -89,36 +89,42 @@ describe('LegacyDriverProbeAdapter', () => {
     const thrown = new LegacyDriverProbeAdapter({
       executor: new ScriptedExecutor(() => new Error('spawn failed')),
       processPattern: PATTERN,
+      lockPath: LOCK_PATH,
     });
     expect(await thrown.probe()).toEqual({ outcome: 'unknown', reason: 'probe-failed' });
 
     const timedOut = new LegacyDriverProbeAdapter({
       executor: executorFor({ pgrep: { exitCode: null, stdout: '' } }),
       processPattern: PATTERN,
+      lockPath: LOCK_PATH,
     });
     expect(await timedOut.probe()).toEqual({ outcome: 'unknown', reason: 'probe-failed' });
 
     const failed = new LegacyDriverProbeAdapter({
       executor: executorFor({ pgrep: { exitCode: 2, stdout: '' } }),
       processPattern: PATTERN,
+      lockPath: LOCK_PATH,
     });
     expect(await failed.probe()).toEqual({ outcome: 'unknown', reason: 'probe-failed' });
 
     const unparsable = new LegacyDriverProbeAdapter({
       executor: executorFor({ pgrep: { exitCode: 0, stdout: '4321\nnot-a-pid\n' } }),
       processPattern: PATTERN,
+      lockPath: LOCK_PATH,
     });
     expect(await unparsable.probe()).toEqual({ outcome: 'unknown', reason: 'unparsable-output' });
 
     const whitespaceOnly = new LegacyDriverProbeAdapter({
       executor: executorFor({ pgrep: { exitCode: 0, stdout: ' \n' } }),
       processPattern: PATTERN,
+      lockPath: LOCK_PATH,
     });
     expect(await whitespaceOnly.probe()).toEqual({ outcome: 'unknown', reason: 'unparsable-output' });
 
     const zeroPid = new LegacyDriverProbeAdapter({
       executor: executorFor({ pgrep: { exitCode: 0, stdout: '0\n' } }),
       processPattern: PATTERN,
+      lockPath: LOCK_PATH,
     });
     expect(await zeroPid.probe()).toEqual({ outcome: 'unknown', reason: 'unparsable-output' });
 
@@ -185,13 +191,13 @@ describe('LegacyDriverProbeAdapter', () => {
   it('returns unknown without running a command for an unusable process pattern', async () => {
     const executor = executorFor({ pgrep: { exitCode: 0, stdout: '' } });
 
-    const tooLong = new LegacyDriverProbeAdapter({ executor, processPattern: 'x'.repeat(129) });
+    const tooLong = new LegacyDriverProbeAdapter({ executor, processPattern: 'x'.repeat(129), lockPath: LOCK_PATH });
     expect(await tooLong.probe()).toEqual({ outcome: 'unknown', reason: 'invalid-pattern' });
 
-    const withNewline = new LegacyDriverProbeAdapter({ executor, processPattern: 'driver\nrm -rf /' });
+    const withNewline = new LegacyDriverProbeAdapter({ executor, processPattern: 'driver\nrm -rf /', lockPath: LOCK_PATH });
     expect(await withNewline.probe()).toEqual({ outcome: 'unknown', reason: 'invalid-pattern' });
 
-    const empty = new LegacyDriverProbeAdapter({ executor, processPattern: '' });
+    const empty = new LegacyDriverProbeAdapter({ executor, processPattern: '', lockPath: LOCK_PATH });
     expect(await empty.probe()).toEqual({ outcome: 'unknown', reason: 'invalid-pattern' });
 
     expect(executor.calls).toEqual([]);
