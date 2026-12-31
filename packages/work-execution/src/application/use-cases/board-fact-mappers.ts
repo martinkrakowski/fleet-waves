@@ -44,6 +44,7 @@ import {
   BOARD_OWNER_ITEM_KINDS,
   BOARD_PR_STATES,
   isAllowedDeclarationOutcome,
+  isBoardReviewResult,
   isDeclarationStep,
   type BoardAttemptFact,
   type BoardBriefReadFact,
@@ -64,10 +65,12 @@ import {
   type BoardPullRequestLinkFact,
   type BoardReservationFact,
   type BoardReviewCountsFact,
+  type BoardReviewResult,
   type BoardRunFact,
   type BoardWorkOrderFact,
   type LaneRef,
 } from '../../domain/work-board-facts.js';
+import { decideStoredReviewOutcome } from '../../domain/stored-review-outcome.js';
 import { PLANNED_LANE_STATUS_VALUES } from '../../domain/work-board-facts.js';
 
 /** Why one record could not be mapped to its fact. */
@@ -772,27 +775,52 @@ export function mapBriefReadToFact(record: unknown): FactMapping<BoardBriefReadF
   }
 }
 
-const REVIEW_KIND_ORDER = ['brief-check', 'code-review', 'pre-merge'] as const;
+const REVIEW_KINDS = ['brief-check', 'code-review', 'pre-merge'] as const;
 
-/** The rank of a review kind in the tie-break order; -1 for an unknown kind. */
-function reviewKindRank(kind: unknown): number {
-  return (REVIEW_KIND_ORDER as readonly string[]).indexOf(kind as string);
+/** Structural check: `true` for a known review kind token, `false` otherwise. */
+function isReviewKind(value: unknown): value is (typeof REVIEW_KINDS)[number] {
+  return typeof value === 'string' && (REVIEW_KINDS as readonly string[]).includes(value);
 }
 
 /** One validated review projection: only the fields the fact reads. */
 interface ValidatedReviewProjection {
-  readonly rank: number;
+  readonly kind: string;
+  /** The stored word, read by the rule every other reader of stored reviews uses. */
+  readonly outcome: BoardReviewResult;
   readonly findings: { readonly blocker: number; readonly major: number; readonly minor: number; readonly nit: number };
   readonly completedAtIso: string;
+}
+
+const RESULT_OF_OUTCOME = { passed: 'pass', failed: 'fail', unknown: 'unknown' } as const;
+
+/**
+ * What a stored result means, by `decideStoredReviewOutcome`: a `fail` with only minor findings
+ * passed, a `pass` with a blocking finding failed. The read has no journal, so a failed review
+ * that its scope cleared stays failed. Only which severities occur matters, so one finding of
+ * each stands for its count.
+ */
+function outcomeOfStored(
+  word: BoardReviewResult,
+  findings: ValidatedReviewProjection['findings'],
+): BoardReviewResult {
+  if (word !== 'pass' && word !== 'fail') return word;
+  const severities = (['blocker', 'major', 'minor', 'nit'] as const)
+    .filter((severity) => findings[severity] > 0)
+    .map((severity) => ({ severity }));
+  const verdict = word === 'pass' ? 'passed' : 'failed';
+  return RESULT_OF_OUTCOME[
+    decideStoredReviewOutcome({ verdict, findings: severities }, { runId: '', round: 0, entries: [] })
+  ];
 }
 
 function reviewProjectionOf(value: unknown): ValidatedReviewProjection | null {
   if (!isPlainObject(value)) return null;
   const kind = field(value, 'kind');
+  const result = field(value, 'result');
   const findings = field(value, 'findings');
   const completedAtIso = field(value, 'completedAtIso');
-  const rank = reviewKindRank(kind.value);
-  if (rank < 0) return null;
+  if (!isReviewKind(kind.value)) return null;
+  if (!result.present || !isBoardReviewResult(result.value)) return null;
   if (!isPlainObject(findings.value)) return null;
   const blocker = field(findings.value, 'blocker');
   const major = field(findings.value, 'major');
@@ -806,25 +834,62 @@ function reviewProjectionOf(value: unknown): ValidatedReviewProjection | null {
     return null;
   }
   if (!isCanonicalIso(completedAtIso.value)) return null;
+  const counts = {
+    blocker: blocker.value as number,
+    major: major.value as number,
+    minor: minor.value as number,
+    nit: nit.value as number,
+  };
   return {
-    rank,
-    findings: {
-      blocker: blocker.value as number,
-      major: major.value as number,
-      minor: minor.value as number,
-      nit: nit.value as number,
-    },
+    kind: kind.value,
+    outcome: outcomeOfStored(result.value, counts),
+    findings: counts,
     completedAtIso: completedAtIso.value,
   };
 }
 
+/** How strongly a result decides what the board shows; a higher one hides a lower one. */
+const REVIEW_RESULT_WEIGHT: Readonly<Record<BoardReviewResult, number>> = {
+  'not-applicable': 0,
+  pass: 1,
+  pending: 2,
+  unknown: 3,
+  fail: 4,
+};
+
+/**
+ * The receipt the board shows for one head. The reviews of a head are of several kinds and by
+ * several reviewers, and the read port does not name the reviewer, so a failed review is never
+ * hidden by a later passing one: the last `fail` wins. Without one, the last receipt of each kind
+ * counts (a repeated review replaces an unanswered one), the least favourable result wins, and
+ * among equal results the last stored receipt.
+ */
+function decisiveReview(
+  stored: readonly ValidatedReviewProjection[],
+): ValidatedReviewProjection | null {
+  const lastFail = stored.filter((review) => review.outcome === 'fail').at(-1);
+  if (lastFail !== undefined) return lastFail;
+  const lastOfKind = new Map(stored.map((review) => [review.kind, review]));
+  let decisive: ValidatedReviewProjection | null = null;
+  for (const review of stored) {
+    if (lastOfKind.get(review.kind) !== review) continue;
+    if (
+      decisive === null ||
+      REVIEW_RESULT_WEIGHT[review.outcome] >= REVIEW_RESULT_WEIGHT[decisive.outcome]
+    ) {
+      decisive = review;
+    }
+  }
+  return decisive;
+}
+
 /**
  * `mapReviewReceiptsToFact`: one receipt read at one head to the board's
- * review-counts fact. The head is the one the read was made at; the latest
- * projection by `completedAtIso` across all kinds wins, ties broken by kind
- * order `brief-check`, `code-review`, `pre-merge`. `outcome: 'none'` (or an
- * empty review list) maps to a `null` fact; an `unavailable` outcome is a
- * shape failure the gatherer reports on `review-evidence` alone.
+ * review-counts fact, the one `decisiveReview` picks. The head is the one the
+ * read was made at. Stored order counts, never the completion time: the read
+ * port lists the receipts in the order the evidence store recorded them. `outcome: 'none'` (or an empty review
+ * list) maps to a `null` fact; an `unavailable` outcome is a shape failure
+ * the gatherer reports on `review-evidence` alone.
  */
 export function mapReviewReceiptsToFact(
   record: unknown,
@@ -844,30 +909,26 @@ export function mapReviewReceiptsToFact(
     if (outcome.value !== 'found') return fail('invalid-field-type');
     const review = field(record, 'review');
     if (!review.present || !Array.isArray(review.value)) return fail('invalid-field-type');
-    let latest: ValidatedReviewProjection | null = null;
+    const stored: ValidatedReviewProjection[] = [];
     for (const entry of review.value as unknown[]) {
       const projection = reviewProjectionOf(entry);
       if (projection === null) return fail('invalid-field-type');
-      if (
-        latest === null ||
-        projection.completedAtIso > latest.completedAtIso ||
-        (projection.completedAtIso === latest.completedAtIso && projection.rank < latest.rank)
-      ) {
-        latest = projection;
-      }
+      stored.push(projection);
     }
-    if (latest === null) {
+    const shown = decisiveReview(stored);
+    if (shown === null) {
       return { ok: true, fact: null };
     }
     return {
       ok: true,
       fact: {
         headSha,
-        blocker: latest.findings.blocker,
-        major: latest.findings.major,
-        minor: latest.findings.minor,
-        nit: latest.findings.nit,
-        readAtIso: latest.completedAtIso,
+        result: shown.outcome,
+        blocker: shown.findings.blocker,
+        major: shown.findings.major,
+        minor: shown.findings.minor,
+        nit: shown.findings.nit,
+        readAtIso: shown.completedAtIso,
       },
     };
   } catch {

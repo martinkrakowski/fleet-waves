@@ -1464,7 +1464,7 @@ describe('RunDaemonTickUseCase deadlines', () => {
     const cases = [
       { name: 'throws', extraMs: 0 },
       { name: 'refused', extraMs: 0 },
-      { name: 'slow', extraMs: 2_000 },
+      { name: 'slow', extraMs: 5_000 },
     ] as const;
 
     for (const testCase of cases) {
@@ -1511,7 +1511,7 @@ describe('RunDaemonTickUseCase deadlines', () => {
     h.lease.release = () => never<DaemonLeaseResult>();
 
     const seen = watch(h.run({ repositories: [repoRef(DIGEST_A)] }));
-    await vi.advanceTimersByTimeAsync(2_000);
+    await vi.advanceTimersByTimeAsync(5_000);
 
     expect(seen.result?.jobs[0]).toMatchObject({ outcome: 'refused', reasonCode: 'lease-release-failed' });
   });
@@ -1543,7 +1543,7 @@ describe('RunDaemonTickUseCase deadlines', () => {
     h.status.read = () => never<DaemonStatusFileRead>();
 
     const seen = watch(h.run());
-    await vi.advanceTimersByTimeAsync(49_999);
+    await vi.advanceTimersByTimeAsync(52_999);
     expect(seen.result).toBeNull();
     await vi.advanceTimersByTimeAsync(1);
 

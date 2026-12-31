@@ -22,8 +22,9 @@ import { fileURLToPath } from 'node:url';
 import type { FleetInstallationModel } from '@fleet/installation';
 import {
   AGY_GUARD_TIMEOUT_MS,
-  AGY_RUN_TIMEOUT_MARGIN_SECONDS,
+  AGY_LANE_JOB_COPY_SECONDS,
   DetachedAgyRunner,
+  agyLaneJobReserveSeconds,
   LocalExecutor,
   readAgyLaneJob,
   requestAgyLaneJobStop,
@@ -82,19 +83,8 @@ export function agyJobEnvironmentOf(env: Environment): Record<string, string> {
 
 /** The time limit of one guard check. */
 const GUARD_CHECK_SECONDS = AGY_GUARD_TIMEOUT_MS / 1000;
-/** Time for copying the worktree out and the edits back. */
-const COPY_SECONDS = 60;
 /** What a stop waits beyond the settle time, one guard check and the copies. */
 const STOP_MARGIN_SECONDS = 10;
-
-/**
- * What a lane leaves of the attempt's time limit for the end of its job: the
- * margin a run may take past its own limit, the settle time, the last guard
- * check and the copies. The caller's deadline stays the attempt's own limit.
- */
-function reserveSecondsOf(settleSeconds: number): number {
-  return AGY_RUN_TIMEOUT_MARGIN_SECONDS + settleSeconds + GUARD_CHECK_SECONDS + COPY_SECONDS;
-}
 
 /** Whether the folder is there; one that cannot be checked counts as present. */
 function mayExist(path: string): boolean {
@@ -168,8 +158,9 @@ export function withAgyLaneJobs<Inner>(wrap: WrapRunner<Inner>, input: AgyLaneJo
       hostName,
       jobs,
       startsJobs,
-      reserveSeconds: reserveSecondsOf(settleSeconds),
-      stopWaitSeconds: settleSeconds + GUARD_CHECK_SECONDS + COPY_SECONDS + STOP_MARGIN_SECONDS,
+      reserveSeconds: agyLaneJobReserveSeconds(settleSeconds),
+      stopWaitSeconds:
+        settleSeconds + GUARD_CHECK_SECONDS + AGY_LANE_JOB_COPY_SECONDS + STOP_MARGIN_SECONDS,
       resolveAttempt: input.resolveAttempt,
     });
   };
