@@ -91,7 +91,7 @@ import type { SameModelFamily } from '../../domain/seat-selection.js';
 import type { PremergeMode } from '../../domain/lane-run-transitions.js';
 import { checkLeaseHeld } from '../../domain/lane-run-lease.js';
 import type { LeaseRefusal } from '../../domain/lane-run-lease.js';
-import { laneRunJournalState, type LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
+import { laneRunJournalState } from '../../domain/lane-run-journal.js';
 import type { SavedEditsSteps } from './advance-lane-run/take-edits-out.js';
 import type { MergeTrainPartnerOptions } from './advance-lane-run/merge-train-partner.js';
 import { laneRunParkedConductCount } from '../../domain/lane-run-step-facts.js';
@@ -508,6 +508,8 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
     if (invalid !== null) {
       return { outcome: 'refused', reason: invalid };
     }
+    // A run record that cannot be read leaves the run's facts unknown: the pass waits for them
+    // instead of ending, so a stop that is pending still lands on a later pass.
     let record: LaneRunRecord | null;
     try {
       record = await this.deps.runRepo.get(request.runId);
@@ -528,12 +530,9 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
       return { outcome: 'refused', reason: leaseRefusal };
     }
 
-    let entries: readonly LaneRunJournalEntryRecord[];
-    try {
-      entries = await this.deps.runJournal.listForRun(request.runId);
-    } catch {
-      return { outcome: 'waiting', reason: 'facts-inconsistent' };
-    }
+    // A journal that cannot be read ends the pass before any decision: the journal is the record of
+    // what the pass may act on, and an unreadable one never reads as "nothing is pending".
+    const entries = await this.deps.runJournal.listForRun(request.runId);
     const journalState = laneRunJournalState(entries, request.runId);
     const parkedConducts = laneRunParkedConductCount(entries, request.runId);
 
