@@ -268,7 +268,9 @@ async function syncRepository(
 /**
  * One named pull request: it is folded into the stored observation and saved under the
  * store's compare-and-set before it is applied, so a sync that runs in between cannot
- * write an older state back over the state this read saw.
+ * write an older state back over the state this read saw. Two stored states are decided
+ * before that fold: a stored merge is final, and a stored listing that failed stays
+ * visible while the named read is applied on its own.
  */
 async function syncOnePullRequest(
   deps: RecordForgeObservationDependencies,
@@ -289,6 +291,13 @@ async function syncOnePullRequest(
     stored = await deps.observations.findObservation(target.projectId, target.repository);
   } catch {
     account.problems.add('observation-not-saved');
+    return;
+  }
+  if (storedMergeIsFinal(stored, read)) {
+    return;
+  }
+  if (storedListingFailed(stored)) {
+    await applyReadOverFailedListing(deps, target, stored, read, readAtIso, account);
     return;
   }
   const observation = createObservation(deps, target, readAtIso, foldedPullRequests(stored, read));
@@ -320,12 +329,59 @@ async function syncOnePullRequest(
 }
 
 /**
+ * The stored observation holds the named pull request as merged: a merge is final, so a
+ * read that says open or closed leaves the stored entry exactly as it is.
+ */
+function storedMergeIsFinal(
+  stored: ForgeObservationRecord | null,
+  read: ForgeObservationPullRequestRecord,
+): boolean {
+  if (stored === null || stored.outcome !== 'read') return false;
+  const previous = stored.pullRequests.find((entry) => entry.number === read.number);
+  if (previous === undefined || previous.state !== 'merged') return false;
+  return read.state === 'open' || read.state === 'closed';
+}
+
+/** The stored observation is a listing that failed: one named read does not replace it. */
+function storedListingFailed(
+  stored: ForgeObservationRecord | null,
+): stored is ForgeObservationRecord & { readonly outcome: 'unavailable' } {
+  return stored !== null && stored.outcome === 'unavailable';
+}
+
+/**
+ * A stored listing that failed stays visible: the named read does not replace it with a
+ * whole read observation. A newer read is applied on its own; an older one conflicts with
+ * the stored observation and is not applied at all.
+ *
+ * A full sync, in this process or another, may store a newer observation before this read
+ * is applied. That needs no further check: the forge never reopens a merged pull request,
+ * so a merge this read saw stays true whatever is stored later, and its record is
+ * create-if-absent. An open or closed state is corrected by `updateOwnerItems`, which
+ * reads the stored observation again and applies a newer one on top.
+ */
+async function applyReadOverFailedListing(
+  deps: RecordForgeObservationDependencies,
+  target: Target,
+  stored: ForgeObservationRecord,
+  read: ForgeObservationPullRequestRecord,
+  readAtIso: string,
+  account: SyncAccount,
+): Promise<void> {
+  if (readAtIso <= stored.readAtIso) {
+    account.problems.add('observation-conflict');
+    return;
+  }
+  await applyPullRequests(deps, target, [read], readAtIso, account);
+}
+
+/**
  * The named pull request is folded into the stored observation: the other stored pull
  * requests keep their place and their values, and the named one is replaced in place or
  * appended. When the named entry is already stored, its title is kept; its CI state is
  * kept only while the head is the same, because a new head has not been tested yet.
- * Nothing was stored, or the stored observation is not a read: the named read is the
- * whole observation.
+ * Nothing was stored: the named read is the whole observation. A stored merge that the
+ * read contradicts and a stored listing that failed are decided before this fold.
  */
 function foldedPullRequests(
   stored: ForgeObservationRecord | null,

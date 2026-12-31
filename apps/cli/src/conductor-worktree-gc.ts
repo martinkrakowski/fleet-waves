@@ -2074,6 +2074,9 @@ export async function sweepInBatches(input: {
   const leaseMs = WORKTREE_GC_MANUAL_BATCH_MS + WORKTREE_GC_CALL_TIMEOUT_MS;
   let total: WorktreeGcSummary | null = null;
   let leaseLost = false;
+  // The LAST batch decides whether the extra roots may run: a merged total keeps an earlier `reaped`, but the
+  // last batch's removals may still be running, so its own outcome is the one that must say `reaped`.
+  let lastBatchReaped = false;
   // Resume where the last sweep stopped, and keep skipping what it refused.
   let cursor: string | null = input.gate.currentCursor();
   const memoSkips = input.gate.skipList(Date.parse(input.nowIso()));
@@ -2112,6 +2115,7 @@ export async function sweepInBatches(input: {
     });
     total = mergeBatches(total, summary);
     const reaped = summary.runWorktrees;
+    lastBatchReaped = reaped.outcome === 'reaped';
     if (leaseLost || reaped.outcome !== 'reaped') {
       break;
     }
@@ -2129,7 +2133,9 @@ export async function sweepInBatches(input: {
     cursor = next;
   }
   // The extra roots: one final pass with a fresh deadline, so the earlier batches cannot spend their turn. It runs
-  // only when the main sweep completed a removal batch under a lease the gate still renews.
+  // only when the LAST batch of the main sweep completed under a lease the gate still renews; a merged total that
+  // says `reaped` is not enough, because that total keeps an earlier batch's answer while the last batch's
+  // removals may still be running.
   const totalAfterMain = total;
   const extraRootsConfigured =
     input.reaper.enabled && (input.reaper.worktrees.extraRoots ?? []).length > 0;
@@ -2140,18 +2146,27 @@ export async function sweepInBatches(input: {
     !leaseLost &&
     input.shouldStop?.() !== true
   ) {
-    const extraRoots = (await input.gate.renew(Date.parse(input.nowIso()), leaseMs))
-      ? await sweepExtraRootsPass(finalExtraRootsBatchInput(input, leaseMs), WORKTREE_GC_MAX_REMOVALS)
-      : ({ outcome: 'skipped', reason: 'lease-lost' } as const);
-    const needsRetry =
-      extraRoots.outcome === 'unknown' ||
-      extraRoots.outcome === 'skipped' ||
-      (extraRoots.outcome === 'completed' && extraRoots.capped);
-    total = {
-      ...totalAfterMain,
-      extraRoots,
-      ...(needsRetry ? { retrySoon: true } : {}),
-    };
+    if (!lastBatchReaped) {
+      // The last batch may still be removing: a pass beside it could touch the same worktrees, so it waits.
+      total = {
+        ...totalAfterMain,
+        extraRoots: { outcome: 'skipped', reason: 'reap-unfinished' },
+        retrySoon: true,
+      };
+    } else {
+      const extraRoots = (await input.gate.renew(Date.parse(input.nowIso()), leaseMs))
+        ? await sweepExtraRootsPass(finalExtraRootsBatchInput(input, leaseMs), WORKTREE_GC_MAX_REMOVALS)
+        : ({ outcome: 'skipped', reason: 'lease-lost' } as const);
+      const needsRetry =
+        extraRoots.outcome === 'unknown' ||
+        extraRoots.outcome === 'skipped' ||
+        (extraRoots.outcome === 'completed' && extraRoots.capped);
+      total = {
+        ...totalAfterMain,
+        extraRoots,
+        ...(needsRetry ? { retrySoon: true } : {}),
+      };
+    }
   }
   if (total?.overdue !== undefined && input.shouldStop?.() !== true) {
     await raiseOverdueAttention(input.runtime, total.overdue);
