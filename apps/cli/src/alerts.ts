@@ -58,9 +58,8 @@ const UNREADABLE: OwnerAlertSignalReadResult = {
 const PARK_KIND = 'conductor-park';
 const STALL_KIND = 'conductor-stall';
 const PREMERGE_WAIT_KIND = 'conductor-premerge-wait';
-const CREDIT_LOW_KIND = 'invariant-doctor-inv4';
-const CREDIT_WARNING_KIND = 'credit-warning-low';
-const CREDIT_HALT_KINDS: readonly string[] = ['credit-floor-halted', 'credit-floor-config-invalid'];
+const CREDIT_LOW_KINDS: ReadonlySet<string> = new Set(['invariant-doctor-inv4', 'credit-warning-low']);
+const CREDIT_HALT_KINDS: ReadonlySet<string> = new Set(['credit-floor-halted', 'credit-floor-config-invalid']);
 const REVIEWER_SILENT_KIND = 'invariant-doctor-inv25';
 const FAILURE_KIND = 'alert-delivery-failing';
 const DEFAULT_PROJECT_ID = 'fleet-v2';
@@ -182,8 +181,8 @@ function signalsOf(rows: readonly OpenRow[], nowMs: number, watchCreditHalt: boo
   const stallAges = new Map<string, number>();
   let signoffCount = 0;
   let signoffOldest = 0;
-  let creditLow = false;
-  let creditHalted = false;
+  const creditLow = rows.some((row) => CREDIT_LOW_KINDS.has(row.kind));
+  const creditHalted = watchCreditHalt && rows.some((row) => CREDIT_HALT_KINDS.has(row.kind));
   let reviewerSilent = false;
   for (const row of rows) {
     if (row.kind === PARK_KIND && row.subjectKind === 'run') {
@@ -193,10 +192,6 @@ function signalsOf(rows: readonly OpenRow[], nowMs: number, watchCreditHalt: boo
     } else if (row.kind === PREMERGE_WAIT_KIND) {
       signoffCount += 1;
       signoffOldest = Math.max(signoffOldest, ageMinutesAt(row.lastMs, nowMs));
-    } else if (row.kind === CREDIT_LOW_KIND || row.kind === CREDIT_WARNING_KIND) {
-      creditLow = true;
-    } else if (watchCreditHalt && CREDIT_HALT_KINDS.includes(row.kind)) {
-      creditHalted = true;
     } else if (row.kind === REVIEWER_SILENT_KIND) {
       reviewerSilent = true;
     }

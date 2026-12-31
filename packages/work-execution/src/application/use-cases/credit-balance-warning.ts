@@ -51,7 +51,8 @@ export class CreditBalanceWarning {
     }
     const { warnUsd } = warning;
     const valid = Number.isFinite(warnUsd) && warnUsd > floor.minUsd && warnUsd <= MAX_WARN_USD;
-    const next = !valid ? CONFIG_INVALID : usd < warnUsd ? LOW : 'good';
+    const level = usd < warnUsd ? LOW : 'good';
+    const next = valid ? level : CONFIG_INVALID;
     if (this.settled === next) {
       return;
     }
