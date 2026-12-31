@@ -5,9 +5,9 @@
  * `GET /v1/progress` once with one `projectIds` parameter per active id. A
  * fixture project-list fallback is never turned into fabricated ids: the view
  * is `not-read` with a reason. A valid read with no rows is `empty`, and a
- * partial read is `listed` with `stale` set when the view is incomplete or any
- * row carries a `notRead` entry. A payload without any source reading is
- * refused as malformed: a missing required source is never read as fresh.
+ * partial read is `listed` with `stale` set when the view is incomplete, any
+ * row carries a `notRead` entry, or a source the numbers need is missing or
+ * unread. An unread source the numbers do not need leaves the view fresh.
  */
 
 import {
@@ -69,6 +69,24 @@ export type ProgressData =
     }
   | { readonly view: "empty"; readonly stale: boolean }
   | { readonly view: "not-read"; readonly reason: string };
+
+/**
+ * The sources the numbers need: `FEATURE_PROGRESS_REQUIRED_SOURCES` of the
+ * work-execution domain, which `apps/web` may not import. The API answers one
+ * reading for each of them, read or not.
+ */
+const REQUIRED_PROGRESS_SOURCES: readonly string[] = [
+  "plans",
+  "work-orders",
+  "attempts",
+  "runs",
+  "declarations",
+  "pr-links",
+  "merge-records",
+  "owner-items",
+  "questions",
+  "project-profiles",
+];
 
 const MAX_PROJECT_IDS = 100;
 const MAX_SOURCES = 256;
@@ -313,10 +331,6 @@ function readProgress(raw: unknown): ProgressViewData | null {
   if (typeof progress.complete !== "boolean") return null;
   const sources = readSources(progress.sources);
   if (sources === null) return null;
-  // The view's `sources` carry the reading of every source the numbers need,
-  // so an empty list means a required source is missing: such a payload is
-  // refused instead of being read as a fresh view of the installation.
-  if (sources.length === 0) return null;
   const rows = snapshotPlainArray(progress.featureSets, MAX_ARRAY_LENGTH);
   if (rows === null) return null;
   const featureSets: ProgressRow[] = [];
@@ -329,11 +343,22 @@ function readProgress(raw: unknown): ProgressViewData | null {
     schemaVersion: 1,
     readAtIso: progress.readAtIso,
     sources,
-    complete:
-      progress.complete &&
-      sources.every((source) => source.status === "read"),
+    complete: progress.complete,
     featureSets,
   };
+}
+
+/** Every reading of every required source is present and `read`. */
+function requiredSourcesRead(
+  sources: readonly ProgressSourceReading[],
+): boolean {
+  return REQUIRED_PROGRESS_SOURCES.every((required) => {
+    const readings = sources.filter((reading) => reading.source === required);
+    return (
+      readings.length > 0 &&
+      readings.every((reading) => reading.status === "read")
+    );
+  });
 }
 
 function readEnvelope(raw: unknown): EnvelopeRead {
@@ -415,6 +440,7 @@ export async function loadProgressData(
   const progress = parsed.progress;
   const stale =
     !progress.complete ||
+    !requiredSourcesRead(progress.sources) ||
     progress.featureSets.some((row) => row.notRead.length > 0);
   if (progress.featureSets.length === 0) {
     return { view: "empty", stale };

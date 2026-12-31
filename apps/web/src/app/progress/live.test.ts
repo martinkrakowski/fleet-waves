@@ -53,6 +53,22 @@ function validSource(): JsonRecord {
   };
 }
 
+/** One `read` reading per source the numbers need, as the API answers. */
+function validSources(): JsonRecord[] {
+  return [
+    "plans",
+    "work-orders",
+    "attempts",
+    "runs",
+    "declarations",
+    "pr-links",
+    "merge-records",
+    "owner-items",
+    "questions",
+    "project-profiles",
+  ].map((source) => ({ ...validSource(), source }));
+}
+
 function notReadSource(): JsonRecord {
   return {
     source: "work-orders",
@@ -97,7 +113,7 @@ function progressEnvelope(progress?: JsonRecord): JsonRecord {
       progress: progress ?? {
         schemaVersion: 1,
         readAtIso: "2026-11-02T09:00:00.000Z",
-        sources: [validSource()],
+        sources: validSources(),
         complete: true,
         featureSets: [validRow()],
       },
@@ -109,7 +125,7 @@ function validProgress(): JsonRecord {
   return {
     schemaVersion: 1,
     readAtIso: "2026-11-02T09:00:00.000Z",
-    sources: [validSource()],
+    sources: validSources(),
     complete: true,
     featureSets: [validRow()],
   };
@@ -254,7 +270,7 @@ describe("loadProgressData", () => {
       expect(listed.progress).toEqual({
         schemaVersion: 1,
         readAtIso: "2026-11-02T09:00:00.000Z",
-        sources: [{ ...validSource(), reason: null }],
+        sources: validSources().map((source) => ({ ...source, reason: null })),
         complete: true,
         featureSets: [
           {
@@ -448,21 +464,52 @@ describe("loadProgressData", () => {
     );
   });
 
-  it("refuses a progress view without any source reading instead of reporting it as fresh", async () => {
-    const client = fakeClient({
-      projectList: { source: "api", data: projectListEnvelope(["proj-a"]) },
-      progress: {
-        source: "api",
-        data: progressEnvelope({
-          ...validProgress(),
-          sources: [],
-          complete: true,
-          featureSets: [validRow()],
-        }),
-      },
+  it("marks a view stale when a source the numbers need is missing or unread, and only then", async () => {
+    const staleFor = async (
+      sources: JsonRecord[],
+      featureSets: JsonRecord[],
+    ): Promise<unknown> => {
+      const { client } = fakeClient({
+        projectList: { source: "api", data: projectListEnvelope(["proj-a"]) },
+        progress: {
+          source: "api",
+          data: progressEnvelope({
+            ...validProgress(),
+            sources,
+            complete: true,
+            featureSets,
+          }),
+        },
+      });
+      const data = await loadProgressData(client);
+      return data.view === "not-read" ? data : [data.view, data.stale];
+    };
+    const unread = (source: string): JsonRecord => ({
+      ...notReadSource(),
+      source,
     });
-    expectNotRead(await loadProgressData(client.client), PROGRESS_SHAPE_REASON);
-    expect(client.progressCalls()).toBe(1);
+
+    expect(await staleFor([], [validRow()])).toEqual(["listed", true]);
+    expect(await staleFor([], [])).toEqual(["empty", true]);
+    for (const required of validSources()) {
+      const name = String(required.source);
+      const others = validSources().filter((one) => one.source !== name);
+      expect(await staleFor(others, [validRow()]), name).toEqual([
+        "listed",
+        true,
+      ]);
+      expect(
+        await staleFor([...others, unread(name)], [validRow()]),
+        name,
+      ).toEqual(["listed", true]);
+      expect(
+        await staleFor([...validSources(), unread(name)], [validRow()]),
+        name,
+      ).toEqual(["listed", true]);
+    }
+    expect(
+      await staleFor([...validSources(), unread("attention")], [validRow()]),
+    ).toEqual(["listed", false]);
   });
 
   it("returns empty without calling fetchProgress for an empty live active project list", async () => {
