@@ -49,6 +49,7 @@ import {
   writeDecodedFile,
   type TransferSteps,
 } from "./AgyTransfer.helper.js";
+import { ownRepositoryIsReadable } from "./GitClonePinning.helper.js";
 import { hardenedGitArgv } from "./LaneDiffCheckAdapter.adapter.js";
 
 /** Cap of the patch brought back from the copy. */
@@ -358,9 +359,14 @@ export class AgyEditTransferAdapter implements AgyEditTransferPort {
     // A git directory also has an empty prefix, so the answer must say it is a work tree too.
     const answer = await this.exec(
       this.home,
-      hardenedGitArgv(homeWorktreePath, ["rev-parse", "--is-inside-work-tree", "--show-prefix"]),
+      hardenedGitArgv(homeWorktreePath, ["rev-parse", "--is-inside-work-tree", "--show-prefix", "--git-dir"]),
     );
-    if (answer.exitCode !== 0 || answer.stdout.trim() !== "true") return refuse("invalid-path");
+    const [inside, prefix, gitDir] = answer.stdout.split("\n");
+    if (answer.exitCode !== 0 || inside !== "true" || prefix !== "") return refuse("invalid-path");
+    // Only a repository of its own answers with this name; it is read when its own settings are trusted.
+    if (gitDir === ".git" && !(await ownRepositoryIsReadable(this.home, homeWorktreePath, HANDOFF_TIMEOUT_MS))) {
+      return refuse("home-unreadable");
+    }
   }
 
   private async headTree(homeWorktreePath: string): Promise<string> {

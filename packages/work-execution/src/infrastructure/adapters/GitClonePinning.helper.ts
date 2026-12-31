@@ -265,6 +265,19 @@ export async function checkCloneConfigTrusted(
 }
 
 /**
+ * Whether git may read the files of a lane that is a repository of its own: its settings are trusted and no
+ * repository is checked out inside it. False also when that could not be read.
+ */
+export async function ownRepositoryIsReadable(
+  executor: CommandExecutorPort,
+  worktreePath: string,
+  timeoutMs: number,
+): Promise<boolean> {
+  const config = await checkCloneConfigTrusted(executor, worktreePath, timeoutMs);
+  return config.outcome === 'trusted' && (await nestedRepositoryState(executor, worktreePath, timeoutMs)) === 'absent';
+}
+
+/**
  * Whether a nested repository recorded in the worktree's index is checked out.
  * Its changes are not part of a status read with `STATUS_NESTED_GIT_ARG`, so
  * only `absent` lets a caller call the worktree clean. `unknown` means the

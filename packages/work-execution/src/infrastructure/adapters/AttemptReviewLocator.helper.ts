@@ -22,7 +22,7 @@ import { laneFolderFormOf, type AttemptRecord, type AttemptRunnerRecord } from '
 import { ReviewTransportError } from '@fleet/evidence-and-acceptance';
 import type { CommandExecutorPort, CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import { ExecutorForHost } from './ExecutorForHost.helper.js';
-import { CLONE_GIT_CONFIG_PINS, RECORDED_OBJECTS_GIT_ENV_VARS } from './GitClonePinning.helper.js';
+import { CLONE_GIT_CONFIG_PINS, RECORDED_OBJECTS_GIT_ENV_VARS, ownRepositoryIsReadable } from './GitClonePinning.helper.js';
 import { createBaseTestReader, type BaseTestRunAnswer } from './BaseTestRun.helper.js';
 import {
   LaneCommitNotReceivedError,
@@ -140,7 +140,10 @@ export class AttemptReviewLocator {
       baseCommit,
       route: this.routeFor(attempt.runner ?? null),
       readHead: () => this.readHead(executor, worktreePath, timeoutMs),
-      readStatus: () => this.readStatus(executor, worktreePath, timeoutMs),
+      readStatus: async () =>
+        own && !(await ownRepositoryIsReadable(executor, worktreePath, timeoutMs))
+          ? null
+          : this.readStatus(executor, worktreePath, timeoutMs),
       readDiff: (fromSha: string, toSha: string) => this.readDiff(committedGit, fromSha, toSha),
       verifyBase: (baseCommit: string, headSha: string) => this.verifyBase(committedGit, baseCommit, headSha),
       reprepare: () => this.reprepare(attemptId),

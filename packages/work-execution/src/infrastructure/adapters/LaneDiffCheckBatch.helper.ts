@@ -21,6 +21,32 @@ import { posixQuote } from './SshExecutor.adapter.js';
 /** A graft path that never exists (see LaneDiffCheckAdapter). */
 const GRAFT_NEVER = '/nonexistent/fleet-v2-lane-diff-check-no-grafts';
 
+/**
+ * A folder with a git folder of its own (never a linked worktree, whose `.git` is a file) is read without what its own
+ * settings add: every filter driver is switched off by name, nothing is fetched, and a repository checked out inside
+ * it is not entered. A driver name or a path that cannot be passed on safely, and a checked out inner repository,
+ * end the round without an answer.
+ */
+const OWN_REPOSITORY = String.raw`X=; S=
+if [ -d "$W/.git" ]; then
+  export GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=none
+  g config -z --includes --name-only --get-regexp '^filter\..*\.(clean|smudge|process)$' >"$T/f" 2>/dev/null
+  [ "$?" -le 1 ] || exit 5
+  tr '\0' '\n' <"$T/f" | sed 's/^filter\.//; s/\.[^.]*$//' | sort -u >"$T/d" || exit 5
+  while IFS= read -r d; do
+    case $d in ''|*[!A-Za-z0-9_.-]*) exit 5 ;; esac
+    X="$X -c filter.$d.clean= -c filter.$d.smudge= -c filter.$d.process= -c filter.$d.required=false"
+  done <"$T/d"
+  g ls-files -s -z >"$T/f" 2>/dev/null || exit 5
+  tr '\n\0' '\001\n' <"$T/f" | sed -n "s/^160000 [^$(printf '\t')]*$(printf '\t')//p" >"$T/d" || exit 5
+  while IFS= read -r d; do
+    case $d in *"$(printf '\001')"*) exit 5 ;; esac
+    if [ -e "$W/$d/.git" ] || [ -L "$W/$d/.git" ]; then exit 5; fi
+  done <"$T/d"
+  S=--ignore-submodules=dirty
+fi
+`;
+
 /** A worktree file larger than this is an unreadable path, like the per-call cap. */
 const MAX_FILE_BYTES = 64 * 1024 * 1024;
 
@@ -29,10 +55,10 @@ function preamble(configArgs: readonly string[]): string {
   return String.raw`W=$1; MODE=$2
 T=$(mktemp -d) || exit 3
 trap 'rm -rf "$T"' EXIT
-g() { env GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=${posixQuote(GRAFT_NEVER)} git --no-replace-objects -C "$W" ${config} "$@" </dev/null; }
-gi() { env GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=${posixQuote(GRAFT_NEVER)} git --no-replace-objects -C "$W" ${config} "$@"; }
+g() { env GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=${posixQuote(GRAFT_NEVER)} git --no-replace-objects -C "$W" ${config} $X "$@" </dev/null; }
+gi() { env GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=${posixQuote(GRAFT_NEVER)} git --no-replace-objects -C "$W" ${config} $X "$@"; }
 emit() { sz=$(wc -c < "$3") || exit 4; sz=$((sz + 0)); base64 < "$3" > "$T/e1" || exit 4; tr -d '\n' < "$T/e1" > "$T/e2" || exit 4; printf '%s %s %s ' "$1" "$2" "$sz" || exit 4; cat "$T/e2" || exit 4; printf '\n' || exit 4; }
-`;
+${OWN_REPOSITORY}`;
 }
 
 /**
@@ -57,8 +83,8 @@ if [ "$MODE" = trusted ]; then
   fi
 fi
 printf 'BT %s\n' "$BT"
-g status --porcelain=v1 -z --untracked-files=all >"$T/o" 2>/dev/null; emit ST "$? -" "$T/o"
-g diff --no-color --no-renames --name-status -z --src-prefix=a/ --dst-prefix=b/ "$REV" >"$T/o" 2>/dev/null; emit NS "$? -" "$T/o"
+g status --porcelain=v1 -z --untracked-files=all $S >"$T/o" 2>/dev/null; emit ST "$? -" "$T/o"
+g diff --no-color --no-renames --name-status -z --src-prefix=a/ --dst-prefix=b/ $S "$REV" >"$T/o" 2>/dev/null; emit NS "$? -" "$T/o"
 g diff --cached --no-color --no-renames --name-status -z >"$T/o" 2>/dev/null; emit CN "$? -" "$T/o"
 g config -z --local --includes --name-only --list >"$T/o" 2>/dev/null; emit CL "$? -" "$T/o"
 g config -z --worktree --includes --name-only --list >"$T/o" 2>/dev/null; emit CW "$? -" "$T/o"

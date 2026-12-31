@@ -1,0 +1,234 @@
+/** A lane repository has git settings of its own. Everything that runs git in it from outside, with real git. */
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import * as path from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+
+import { AgyEditTransferAdapter } from '../AgyEditTransferAdapter.adapter.js';
+import { AttemptArtifactAdapter } from '../AttemptArtifactAdapter.adapter.js';
+import { AttemptReviewLocator } from '../AttemptReviewLocator.helper.js';
+import { LaneDiffCheckAdapter } from '../LaneDiffCheckAdapter.adapter.js';
+import { LaneEditSaveAdapter } from '../LaneEditSaveAdapter.adapter.js';
+import { LocalExecutor } from '../LocalExecutor.adapter.js';
+import { looseObject, adapter, commitFile, git } from './lane-repository-fixture.js';
+import { LANE_HOST, RUN, ownLane, storesFor, type OwnLaneEnv } from './own-lane-cleanup-fixture.js';
+
+vi.setConfig({ testTimeout: 120_000 });
+
+type Lane = OwnLaneEnv & { readonly head: string; readonly mark: string };
+const SCRIPT = path.resolve(import.meta.dirname, '../../../../../../scripts/lane-diff-check.sh');
+
+/** A repository inside the lane, in its index, with a changed file that is read through a filter of its own. */
+function nestedRepository(l: Lane, run: string): void {
+  const nested = path.join(l.lane, 'nested');
+  mkdirSync(nested);
+  git(nested, 'init', '-q');
+  commitFile(nested, '.gitattributes', '* filter=y\n');
+  commitFile(nested, 'file', 'file');
+  git(l.lane, 'add', 'nested');
+  git(nested, 'config', 'filter.y.clean', `${run}; cat`);
+  writeFileSync(path.join(nested, 'file'), 'FILE');
+  utimesSync(path.join(nested, 'file'), new Date(), new Date(Date.now() + 5_000));
+}
+
+/** Each writes the file `mark` as soon as git gives one of the lane's settings an effect. `control` is a plain git call that does. */
+const SETTINGS: Record<string, { readonly set: (lane: Lane, run: string) => void; readonly control: (lane: Lane) => void }> = {
+  fsmonitor: { set: (l, run) => { git(l.lane, 'config', 'core.fsmonitor', run); }, control: (l) => { git(l.lane, 'status'); } },
+  hooks: {
+    set: (l, run) => {
+      const folder = path.join(l.root, 'hooks');
+      for (const at of [folder, path.join(l.lane, '.git/hooks')]) {
+        mkdirSync(at, { recursive: true });
+        for (const name of ['post-index-change', 'reference-transaction', 'pre-commit', 'post-commit', 'post-checkout']) {
+          writeFileSync(path.join(at, name), `#!/bin/sh\n${run}\nexit 0\n`);
+          chmodSync(path.join(at, name), 0o755);
+        }
+      }
+      git(l.lane, 'config', 'core.hooksPath', folder);
+    },
+    control: (l) => { git(l.lane, 'update-ref', 'refs/x', 'HEAD'); git(l.lane, 'update-ref', '-d', 'refs/x'); },
+  },
+  'clean filter': { set: (l, run) => { git(l.lane, 'config', 'filter.x.clean', `${run}; cat`); }, control: (l) => { git(l.lane, 'diff', '--name-status'); } },
+  'filter process': { set: (l, run) => { git(l.lane, 'config', 'filter.x.process', `${run}; false`); }, control: (l) => { try { git(l.lane, 'diff', '--name-status'); } catch { /* it gives no answer */ } } },
+  'smudge filter': { set: (l, run) => { git(l.lane, 'config', 'filter.x.smudge', `${run}; cat`); }, control: (l) => { git(l.lane, 'checkout', '-f', 'HEAD', '--', 'one'); writeFileSync(path.join(l.lane, 'one'), 'ONE'); } },
+  'included file': {
+    set: (l, run) => {
+      writeFileSync(path.join(l.root, 'more'), `[core]\n\tfsmonitor = "${run}"\n[filter "x"]\n\tclean = "${run}; cat"\n`);
+      git(l.lane, 'config', 'include.path', path.join(l.root, 'more'));
+    },
+    control: (l) => { git(l.lane, 'status'); },
+  },
+  'external diff': { set: (l, run) => { git(l.lane, 'config', 'diff.external', run); git(l.lane, 'config', 'diff.x.command', run); }, control: (l) => { git(l.lane, 'diff'); } },
+  textconv: { set: (l, run) => { git(l.lane, 'config', 'diff.x.textconv', `${run}; cat`); }, control: (l) => { git(l.lane, 'diff'); } },
+  signature: {
+    set: (l, run) => {
+      const program = path.join(l.root, 'sign');
+      writeFileSync(program, `#!/bin/sh\n${run}\nexit 1\n`);
+      chmodSync(program, 0o755);
+      git(l.lane, 'config', 'gpg.program', program);
+      git(l.lane, 'config', 'commit.gpgSign', 'true');
+      git(l.lane, 'config', 'log.showSignature', 'true');
+    },
+    control: (l) => { try { git(l.lane, 'commit', '--allow-empty', '-m', 'x'); } catch { /* the program fails */ } },
+  },
+  aliases: {
+    set: (l, run) => { for (const name of ['st', 'status', 'diff', 'rev-parse', 'log']) git(l.lane, 'config', `alias.${name}`, `!${run}`); },
+    control: (l) => { git(l.lane, 'st'); },
+  },
+  'fetch of a missing object': {
+    set: (l, run) => {
+      const helper = path.join(l.root, 'fetch');
+      writeFileSync(helper, `#!/bin/sh\n${run}\nexit 1\n`);
+      chmodSync(helper, 0o755);
+      for (const [key, value] of [
+        ['core.repositoryFormatVersion', '1'], ['extensions.partialClone', 'origin'], ['remote.origin.promisor', 'true'],
+        ['remote.origin.url', 'ssh://host.invalid/x'], ['core.sshCommand', helper], ['ssh.variant', 'simple'],
+      ] as const) git(l.lane, 'config', key, value);
+      rmSync(looseObject(l.lane, git(l.lane, 'rev-parse', 'HEAD^{tree}')), { force: true });
+      rmSync(path.join(l.lane, '.git/index'));
+    },
+    control: (l) => { try { git(l.lane, 'status'); } catch { /* no such host */ } },
+  },
+  'nested repository': { set: (l, run) => { nestedRepository(l, run); }, control: (l) => { git(l.lane, 'status'); } },
+  'committed nested repository': {
+    set: (l, run) => { nestedRepository(l, run); git(l.lane, 'commit', '-q', '-m', 'nested'); }, control: (l) => { git(l.lane, 'status'); },
+  },
+};
+
+async function laneWith(setting: string): Promise<Lane> {
+  const env = await ownLane();
+  writeFileSync(path.join(env.lane, 'package.json'), '{}');
+  mkdirSync(path.join(env.lane, 'src'));
+  writeFileSync(path.join(env.lane, 'src/a.test.ts'), 'a');
+  git(env.lane, 'add', '-A');
+  writeFileSync(path.join(env.lane, '.gitattributes'), '* filter=x diff=x\n');
+  commitFile(env.lane, '.gitattributes', '* filter=x diff=x\n');
+  // As long as before and newer: only its content tells that it changed.
+  writeFileSync(path.join(env.lane, 'one'), 'ONE');
+  utimesSync(path.join(env.lane, 'one'), new Date(), new Date(Date.now() + 5_000));
+  const lane = { ...env, head: '', mark: path.join(env.root, 'mark') };
+  SETTINGS[setting]!.set(lane, `echo x >> ${lane.mark}`);
+  return { ...lane, head: git(env.lane, 'rev-parse', 'HEAD') };
+}
+
+const local = new LocalExecutor();
+const executorForHost = { executorForRecordedHost: () => ({ ok: true as const, executor: local, hostSpec: undefined }) };
+const workspaceOf = (l: Lane) => storesFor(l).workspace;
+const place = (l: Lane) => ({ worktreePath: l.lane, recordedHost: LANE_HOST });
+const locate = (l: Lane) => new AttemptReviewLocator({
+  findAttempt: async () => ({ ...storesFor(l).attempt, artifacts: null, laneFolder: { form: 'own' as const, baseCommit: l.base, receivedHead: l.head } }),
+  executorForHost: executorForHost as never, clonePathOf: async () => l.clone,
+}).locate('attempt-1');
+const artifacts = () => new AttemptArtifactAdapter({ executorForRecordedHost: executorForHost.executorForRecordedHost } as never);
+const diffRequest = (l: Lane) => ({ worktreePath: l.lane, baseCommit: l.base, allowedPathPrefixes: ['one'] });
+const transfer = (l: Lane) => {
+  mkdirSync(path.join(l.root, 'temp'), { recursive: true });
+  mkdirSync(path.join(l.root, 'agy'), { recursive: true });
+  return new AgyEditTransferAdapter({ home: local, agy: local, homeTempDir: path.join(l.root, 'temp'), agyRoot: path.join(l.root, 'agy') });
+};
+
+const PLACES: Record<string, (l: Lane) => Promise<unknown>> = {
+  'reading the folder': (l) => adapter().readLaneFolder(l.target),
+  'making it again': (l) => adapter().createLaneRepository(l.target),
+  'receiving a commit': (l) => adapter().receiveLaneCommit({ ...l.target, commit: l.head }),
+  'securing its work': (l) => adapter().secureLaneWork({ ...l.target, commit: l.head }),
+  'saving its edits': (l) => new LaneEditSaveAdapter(local).saveLaneEdits({
+    recordedHost: LANE_HOST, clonePath: l.clone, worktreePath: l.lane, saveRef: 'refs/fleet/saved/x', commitMessage: 'save', laneRepository: l.target,
+  }),
+  'the diff check': (l) => new LaneDiffCheckAdapter(local).checkLaneDiff(diffRequest(l)),
+  'the diff check of the commits': (l) => new LaneDiffCheckAdapter(local).checkLaneDiffCommitRange({ ...diffRequest(l), headCommit: l.head }),
+  'the diff check without a base': (l) => new LaneDiffCheckAdapter(local).checkLaneDiffBaselineOff(diffRequest(l)),
+  'the diff check of the script': async (l) => {
+    try { execFileSync('sh', [SCRIPT, l.lane, '--base', l.base], { stdio: 'pipe' }); } catch { /* findings */ }
+  },
+  'inspecting the attempt': (l) => workspaceOf(l).inspectWorktree({ ...place(l), baseCommit: l.base, expectedArtifactPaths: [] }),
+  'inspecting for a removal': (l) => workspaceOf(l).inspectWorktreeForRemoval({
+    repositoryRoot: l.clone, worktreePath: l.lane, defaultRef: 'origin/main', recordedHost: LANE_HOST, laneRepository: l.target,
+  }),
+  // As the commit step does it: nothing is committed when the diff check gave no answer.
+  'the commit of an edit-only lane': async (l) => (await new LaneDiffCheckAdapter(local).checkLaneDiff(diffRequest(l))).outcome !== 'error' &&
+    workspaceOf(l).commitLaneOutput({
+      ...place(l), attemptId: 'attempt-1', implementerModel: 'model', expectedHead: l.head, allowedPathPrefixes: ['one'],
+    }),
+  'refreshing from main': (l) => workspaceOf(l).refreshFromMain({ ...place(l), oldBaseCommit: l.base, headCommit: l.head }),
+  'preserving edits': (l) => workspaceOf(l).preserveWorktreeEdits({ ...place(l), patchPath: path.join(l.root, 'patch') }),
+  'resetting': (l) => workspaceOf(l).resetWorktreeToHead(place(l)),
+  'removing new files': (l) => workspaceOf(l).removeUntrackedFiles(place(l)),
+  'archiving': async (l) => {
+    await adapter().receiveLaneCommit({ ...l.target, commit: l.head });
+    git(l.clone, 'update-ref', 'refs/remotes/origin/main', l.base);
+    return storesFor(l).laneArchive.archiveLane({
+      runId: RUN, workOrderId: 'wo-a', attemptId: 'attempt-1', parkedReason: null, repositoryRoot: l.clone, worktreeRoot: l.target.worktreeRoot,
+      worktreePath: l.lane, expectedHead: l.head, briefPath: null, nowIso: '2026-12-30T00:00:00.000Z', recordedHost: LANE_HOST,
+      laneRepository: { ...l.target, recordedHost: LANE_HOST },
+    });
+  },
+  'collecting artifacts': (l) => artifacts().collectCompletedAttemptArtifacts({
+    ...place(l), attemptId: 'attempt-1', baseCommit: l.base, expectedArtifactPaths: ['one'], completionReceipt: { attemptId: 'attempt-1' } as never,
+  }),
+  'the reads of a review': async (l) => { const at = await locate(l); return [await at.readHead(), await at.readStatus()]; },
+  'sending an edit-only lane': (l) => transfer(l).seed({ homeWorktreePath: l.lane, containerPath: path.join(l.root, 'agy', 'a'.repeat(32)) }),
+};
+
+/** After these the lane is another one, so the next place gets a new lane. */
+const CHANGING = new Set(['the commit of an edit-only lane', 'refreshing from main', 'resetting', 'removing new files']);
+
+/** Every place, each on a lane with `setting`; `mark` is gone before each. */
+async function eachPlace(setting: string, visit: (name: string, answer: () => Promise<unknown>, lane: Lane) => Promise<void>): Promise<void> {
+  let lane: Lane | null = null;
+  for (const [name, run] of Object.entries(PLACES)) {
+    const current: Lane = lane ?? (await laneWith(setting));
+    rmSync(current.mark, { force: true });
+    await visit(name, async () => run(current), current);
+    lane = CHANGING.has(name) ? null : current;
+  }
+}
+
+describe('settings of a lane repository', () => {
+  it.each(Object.keys(SETTINGS))('%s: git itself follows them', async (setting) => {
+    const lane = await laneWith(setting);
+    rmSync(lane.mark, { force: true });
+    SETTINGS[setting]!.control(lane);
+    expect(existsSync(lane.mark)).toBe(true);
+  });
+
+  it.each(Object.keys(SETTINGS))('%s: have no effect on what is done with the lane from outside', async (setting) => {
+    const followed: string[] = [];
+    await eachPlace(setting, async (name, answer, lane) => {
+      // A refusal or a failed read is fine here: only the effect of the setting counts.
+      await answer().catch(() => undefined);
+      if (existsSync(lane.mark)) followed.push(name);
+    });
+    expect(followed).toEqual([]);
+  });
+
+  it('gives an answer at every place when the settings are only names for git commands', async () => {
+    await eachPlace('aliases', async (name, answer) => { expect(await answer(), name).not.toBeNull(); });
+  });
+
+  it('answers the diff check, the review and the commits of a lane whose filter is switched off', async () => {
+    const lane = await laneWith('clean filter');
+    expect(await PLACES['the diff check']!(lane)).toMatchObject({ outcome: 'findings', findings: expect.arrayContaining([{ path: '.gitattributes', rule: 'outside-allowed-paths' }]) });
+    expect(await PLACES['the diff check of the commits']!(lane)).toMatchObject({ outcome: 'findings' });
+    git(lane.lane, 'config', '--remove-section', 'filter.x');
+    expect(await PLACES['the reads of a review']!(lane)).toEqual([lane.head, ' M one\n']);
+  });
+
+  it('gives no answer for a filter whose name cannot be passed on', async () => {
+    const lane = await laneWith('clean filter');
+    git(lane.lane, 'config', 'filter.a b.clean', 'cat');
+    expect(await PLACES['the diff check']!(lane)).toMatchObject({ outcome: 'error' });
+    expect(existsSync(lane.mark)).toBe(false);
+  });
+
+  it('reads a linked worktree with the settings of its clone, as before', async () => {
+    const lane = await laneWith('fsmonitor');
+    const linked = path.join(lane.root, 'linked');
+    git(lane.clone, 'worktree', 'add', '-q', '--detach', linked, lane.base);
+    git(lane.clone, 'config', 'filter.x.clean', 'tr A-Z a-z');
+    writeFileSync(path.join(lane.clone, '.git/info/attributes'), '* filter=x\n');
+    writeFileSync(path.join(linked, 'one'), 'ONE');
+    const answer = await new LaneDiffCheckAdapter(local).checkLaneDiff({ ...diffRequest(lane), worktreePath: linked, allowedPathPrefixes: ['two'] });
+    expect(answer).toEqual({ outcome: 'clean' });
+  });
+});

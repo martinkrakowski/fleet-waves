@@ -28,6 +28,7 @@ export interface AgyEditCopyRequest {
 /** Reason a seed was refused. */
 export type AgyEditSeedRefusal =
   | "invalid-path"
+  | "home-unreadable"
   | "home-dirty"
   | "destination-exists"
   | "brief-unreadable"
@@ -37,6 +38,7 @@ export type AgyEditSeedRefusal =
 /** Reason a collect was refused; the home worktree and its index were not written. */
 export type AgyEditCollectRefusal =
   | "invalid-path"
+  | "home-unreadable"
   | "home-moved"
   | "forbidden-path"
   | "forbidden-mode"

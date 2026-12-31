@@ -183,6 +183,12 @@ cd "$wt" || exit 2
 git rev-parse --show-toplevel >/dev/null 2>&1 || { echo "lane-diff-check: $wt is not a git worktree" >&2; exit 2; }
 top=$(git rev-parse --show-toplevel) || exit 2
 cd "$top" || exit 2
+# A folder with a git folder of its own, never a linked worktree: nothing is fetched into it.
+if [ -d .git ]; then
+  GIT_NO_LAZY_FETCH=1
+  GIT_ALLOW_PROTOCOL=none
+  export GIT_NO_LAZY_FETCH GIT_ALLOW_PROTOCOL
+fi
 if [ -n "$brief" ]; then
   [ -f "$brief" ] || { echo "lane-diff-check: no brief at $brief" >&2; exit 2; }
 fi
@@ -412,12 +418,24 @@ has_head() {
   [ "$?" = 1 ] || refuse "could not read HEAD"
   return 1
 }
+# A folder with a git folder of its own, never a linked worktree: a repository checked out inside it
+# would be read with that one's settings, so it is not entered and leaves this check without an answer.
+INNER=''
+if [ -d .git ]; then
+  INNER=--ignore-submodules=dirty
+  g ls-files -s -z > "$T/entries" || refuse "could not list changed files"
+  tr '\n\0' '\001\n' < "$T/entries" | sed -n "s/^160000 [^$(printf '\t')]*$(printf '\t')//p" > "$T/inner"
+  while IFS= read -r p; do
+    case "$p" in *"$(printf '\001')"*) refuse "a changed file name contains a newline; refusing" ;; esac
+    if [ -e "$p/.git" ] || [ -L "$p/.git" ]; then refuse "a repository is checked out inside this one"; fi
+  done < "$T/inner"
+fi
 collect() {
   if has_head; then
     if [ -n "$base" ]; then
       g diff --no-renames --name-only -z "$base...HEAD" 2>/dev/null || g diff --no-renames --name-only -z "$base" HEAD || return 1
     fi
-    g diff --no-renames --name-only -z HEAD || return 1
+    g diff --no-renames --name-only -z $INNER HEAD || return 1
   else
     # Unborn HEAD: everything staged is new.
     g diff --cached --no-renames --name-only -z || return 1

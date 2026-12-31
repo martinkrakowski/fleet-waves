@@ -1216,13 +1216,14 @@ async function readOwnIndex(
  * Stage the worktree as it stands into the temporary index: HEAD, `add -A`, then by name the ignored files that were
  * added by force, which only the worktree's own index knows (it is read, never written). A path that HEAD holds is
  * not one of them, since `add -A` dropped it because no file is there, and neither is a path that is gone, so nothing
- * below a folder is added by name. False when git does not answer or refuses, or when adding by name took in anything
- * but those paths.
+ * below a folder is added by name. False when git does not answer or refuses, when adding by name took in anything
+ * but those paths, or when `ownRepository` (the folder, when it is no linked worktree) holds a checked out repository.
  */
 async function stageWorktree(
   executor: CommandExecutorPort,
   indexGit: (...args: readonly string[]) => string[],
   ownGit: (...args: readonly string[]) => string[],
+  ownRepository: string | null,
 ): Promise<boolean> {
   const succeeds = async (argv: readonly string[], input?: string): Promise<boolean> => {
     const run = await executor.run(argv, { timeoutMs: GIT_TIMEOUT_MS, ...(input === undefined ? {} : { input }) });
@@ -1230,6 +1231,12 @@ async function stageWorktree(
   };
   if (!(await succeeds(indexGit('read-tree', 'HEAD')))) {
     return false;
+  }
+  // Staging would read a repository checked out inside this one with that one's settings.
+  for (const git of ownRepository === null ? [] : [indexGit, ownGit]) {
+    if ((await nestedRepositoryState(executor, ownRepository!, GIT_TIMEOUT_MS, (_, args) => git(...args))) !== 'absent') {
+      return false;
+    }
   }
   const committed = await readIndexPaths(executor, indexGit('ls-files', '-z'));
   if (committed === null || !(await succeeds(indexGit('add', '-A', '--', '.')))) {
@@ -1319,7 +1326,13 @@ async function openScratchObjects(
   executor: CommandExecutorPort,
   physicalParent: string,
   worktreePath: string,
-): Promise<{ readonly scratch: string; readonly objects: string; readonly alternate: string } | null> {
+): Promise<{
+  readonly scratch: string;
+  readonly objects: string;
+  readonly alternate: string;
+  /** The git folder lies in the folder itself, so it is not a linked worktree. */
+  readonly ownRepository: boolean;
+} | null> {
   const scratchTemplate = path.join(physicalParent, '.fleet-index.XXXXXX');
   const created = await executor.run(['mktemp', '-d', scratchTemplate], { timeoutMs: GIT_TIMEOUT_MS });
   if (created.exitCode !== 0 || created.error !== undefined) {
@@ -1349,7 +1362,10 @@ async function openScratchObjects(
   if (mkdir.exitCode !== 0 || mkdir.error !== undefined) {
     return discard();
   }
-  return { scratch, objects, alternate: quoteAlternateObjects(path.join(commonDir, 'objects')) };
+  // Compared by name: git answers with every link above the folder resolved.
+  const ownRepository =
+    path.basename(commonDir) === '.git' && path.basename(path.dirname(commonDir)) === path.basename(worktreePath);
+  return { scratch, objects, alternate: quoteAlternateObjects(path.join(commonDir, 'objects')), ownRepository };
 }
 
 /**
@@ -1388,7 +1404,7 @@ async function generateWorktreeDiff(
     await executor.run(['rm', '-f', tempPath], { timeoutMs: GIT_TIMEOUT_MS });
     return { outcome: 'git-refused' };
   }
-  const { scratch, objects, alternate } = scratchSetup;
+  const { scratch, objects, alternate, ownRepository } = scratchSetup;
   const filterOverrides = await collectFilterDriverOverrides(executor, worktreePath);
   if (filterOverrides === null) {
     return refuseAfterScratch(executor, scratch, tempPath);
@@ -1410,7 +1426,7 @@ async function generateWorktreeDiff(
   ];
   const ownGit = (...args: readonly string[]): string[] =>
     pinnedLocalGitArgv(worktreePath, [...RECOVERY_GIT_CONFIG, ...filterOverrides, ...args]);
-  if (!(await stageWorktree(executor, indexGit, ownGit))) {
+  if (!(await stageWorktree(executor, indexGit, ownGit, ownRepository ? worktreePath : null))) {
     return refuseAfterScratch(executor, scratch, tempPath);
   }
   const diffRun = await executor.run(
