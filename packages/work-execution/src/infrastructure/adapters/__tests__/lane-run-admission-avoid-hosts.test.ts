@@ -63,7 +63,7 @@ function workOrderFixture(): WorkOrderRecord {
 }
 
 interface HarnessOptions {
-  /** IH1b: whether a host's tunnel is up; absent means every host is up. */
+  /** Whether a host's tunnel is up; absent means every host is up. */
   readonly isHostUp?: (hostName: string) => boolean;
   /** The reserve's answer per call; the first candidate host is reserved by default. */
   readonly reserveAnswer?: (
