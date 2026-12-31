@@ -14,6 +14,8 @@ import type {
 } from '../../application/ports/out/StopWhenRepositoryPort.out-port.js';
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
 import {
+  DEFAULT_STOP_WHEN_CLAIM_TTL_MS,
+  MAX_STOP_WHEN_CLAIM_TTL_MS,
   MAX_STOP_WHEN_RECORDS,
   readStopWhenRecord,
   type StopWhenCondition,
@@ -58,6 +60,19 @@ function sameCondition(left: StopWhenCondition, right: StopWhenCondition): boole
 function parseRecord(raw: unknown): StopWhenRecord | undefined {
   const result = readStopWhenRecord(raw);
   return result.ok ? result.record : undefined;
+}
+
+/** A copy with the optional claimedAtIso key absent, keeping the v1 stored format. */
+function withoutClaimKey(record: StopWhenRecord): StopWhenRecord {
+  return {
+    version: record.version,
+    id: record.id,
+    target: record.target,
+    condition: record.condition,
+    state: record.state,
+    createdAtIso: record.createdAtIso,
+    firedAtIso: record.firedAtIso,
+  };
 }
 
 function hasDuplicateIds(records: readonly StopWhenRecord[]): boolean {
@@ -157,6 +172,43 @@ export class StopWhenRepositoryAdapter implements StopWhenRepositoryPort {
     });
   }
 
+  async claim(
+    id: string,
+    nowIso: string,
+    claimTtlMs: number = DEFAULT_STOP_WHEN_CLAIM_TTL_MS,
+  ): Promise<StopWhenWriteResult> {
+    if (this.readOnly) {
+      return { outcome: 'refused', reason: 'read-only' };
+    }
+    if (
+      !isZonedIsoDateTime(nowIso) ||
+      !Number.isSafeInteger(claimTtlMs) ||
+      claimTtlMs < 1 ||
+      claimTtlMs > MAX_STOP_WHEN_CLAIM_TTL_MS
+    ) {
+      return { outcome: 'refused', reason: 'invalid-record' };
+    }
+    return this.transitionPending(id, (current) => {
+      const claimedAtIso = current.claimedAtIso;
+      if (claimedAtIso != null && Date.parse(nowIso) - Date.parse(claimedAtIso) < claimTtlMs) {
+        return { refusal: 'already-claimed' };
+      }
+      return { updated: { ...current, claimedAtIso: nowIso } };
+    });
+  }
+
+  async releaseClaim(id: string, claimedAtIso: string): Promise<StopWhenWriteResult> {
+    if (this.readOnly) {
+      return { outcome: 'refused', reason: 'read-only' };
+    }
+    return this.transitionPending(id, (current) => {
+      if (current.claimedAtIso !== claimedAtIso) {
+        return { refusal: 'already-claimed' };
+      }
+      return { updated: withoutClaimKey(current) };
+    });
+  }
+
   async markFired(id: string, firedAtIso: string): Promise<StopWhenWriteResult> {
     if (this.readOnly) {
       return { outcome: 'refused', reason: 'read-only' };
@@ -164,25 +216,42 @@ export class StopWhenRepositoryAdapter implements StopWhenRepositoryPort {
     if (!isZonedIsoDateTime(firedAtIso)) {
       return { outcome: 'refused', reason: 'invalid-record' };
     }
-    return this.transitionPending(id, (current) => ({ ...current, state: 'fired', firedAtIso }));
+    return this.transitionPending(id, (current) => ({
+      updated: withoutClaimKey({ ...current, state: 'fired', firedAtIso }),
+    }));
   }
 
-  async cancel(id: string): Promise<StopWhenWriteResult> {
+  async cancel(id: string, nowIso?: string): Promise<StopWhenWriteResult> {
     if (this.readOnly) {
       return { outcome: 'refused', reason: 'read-only' };
     }
-    return this.transitionPending(id, (current) => ({ ...current, state: 'cancelled' }));
+    if (nowIso !== undefined && !isZonedIsoDateTime(nowIso)) {
+      return { outcome: 'refused', reason: 'invalid-record' };
+    }
+    return this.transitionPending(id, (current) => {
+      const claimedAtIso = current.claimedAtIso;
+      if (
+        claimedAtIso != null &&
+        (nowIso === undefined ||
+          Date.parse(nowIso) - Date.parse(claimedAtIso) < DEFAULT_STOP_WHEN_CLAIM_TTL_MS)
+      ) {
+        return { refusal: 'already-claimed' };
+      }
+      return { updated: withoutClaimKey({ ...current, state: 'cancelled' }) };
+    });
   }
 
   /**
-   * The one pending-to-terminal transition both writes share: an unknown id is
+   * The one locked pending-record transition all writes share: an unknown id is
    * `not-found`, a record that already fired or was cancelled is
-   * `already-terminal`, and the file is rewritten under the lock in every other
-   * case.
+   * `already-terminal`, a refused transition writes nothing, and any saved
+   * record is committed under the lock.
    */
   private async transitionPending(
     id: string,
-    next: (current: StopWhenRecord) => StopWhenRecord,
+    next: (current: StopWhenRecord) =>
+      | { readonly updated: StopWhenRecord }
+      | { readonly refusal: 'already-claimed' },
   ): Promise<StopWhenWriteResult> {
     return this.withWriteLock(async () => {
       const records = await this.readRecordsFromDisk();
@@ -194,10 +263,15 @@ export class StopWhenRepositoryAdapter implements StopWhenRepositoryPort {
       if (current.state !== 'pending') {
         return { outcome: 'refused', reason: 'already-terminal' };
       }
-      const updated = next(current);
-      const nextRecords = records.map((record, position) => (position === index ? updated : record));
+      const applied = next(current);
+      if ('refusal' in applied) {
+        return { outcome: 'refused', reason: applied.refusal };
+      }
+      const nextRecords = records.map((record, position) =>
+        position === index ? applied.updated : record,
+      );
       await writeJsonAtomically(this.target, nextRecords);
-      return { outcome: 'saved', record: updated };
+      return { outcome: 'saved', record: applied.updated };
     });
   }
 

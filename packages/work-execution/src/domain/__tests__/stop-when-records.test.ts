@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
-import { MAX_STOP_WHEN_RECORDS, readStopWhenRecord } from '../stop-when-records.js';
+import {
+  DEFAULT_STOP_WHEN_CLAIM_TTL_MS,
+  MAX_STOP_WHEN_CLAIM_TTL_MS,
+  MAX_STOP_WHEN_RECORDS,
+  readStopWhenRecord,
+} from '../stop-when-records.js';
 
 function validDriverRecord(over: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -160,5 +165,49 @@ describe('StopWhen record validation', () => {
       },
     });
     expect(readStopWhenRecord(hostile).ok).toBe(false);
+  });
+
+  it('accepts legacy records without claimedAtIso and validates an optional claimedAtIso', () => {
+    expect(DEFAULT_STOP_WHEN_CLAIM_TTL_MS).toBe(5 * 60_000);
+    expect(MAX_STOP_WHEN_CLAIM_TTL_MS).toBe(24 * 60 * 60_000);
+
+    const legacy = validDriverRecord();
+    expect(Object.hasOwn(legacy, 'claimedAtIso')).toBe(false);
+    const legacyRead = readStopWhenRecord(legacy);
+    expect(legacyRead.ok).toBe(true);
+    if (legacyRead.ok) {
+      expect(Object.hasOwn(legacyRead.record, 'claimedAtIso')).toBe(false);
+    }
+
+    const nullClaim = readStopWhenRecord(validDriverRecord({ claimedAtIso: null }));
+    expect(nullClaim.ok).toBe(true);
+    if (nullClaim.ok) {
+      expect(nullClaim.record.claimedAtIso).toBeNull();
+    }
+
+    const zonedClaim = readStopWhenRecord(
+      validDriverRecord({ claimedAtIso: '2026-12-31T11:00:00+02:00' }),
+    );
+    expect(zonedClaim.ok).toBe(true);
+    if (zonedClaim.ok) {
+      expect(zonedClaim.record.claimedAtIso).toBe('2026-12-31T11:00:00+02:00');
+    }
+
+    const invalidClaims: unknown[] = [
+      '2026-12-31T10:00:00',
+      'not-a-time',
+      '2026-02-31T10:00:00.000Z',
+      '',
+      0,
+      12345,
+      true,
+      {},
+      [],
+      undefined,
+    ];
+    for (const claimedAtIso of invalidClaims) {
+      const result = readStopWhenRecord(validDriverRecord({ claimedAtIso }));
+      expect(result.ok).toBe(false);
+    }
   });
 });
