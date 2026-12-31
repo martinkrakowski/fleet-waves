@@ -607,7 +607,7 @@ describe('mapReviewReceiptsToFact', () => {
     const stored = mapReviewReceiptsToFact({
       outcome: 'found',
       verification: [],
-      review: [review('brief-check', NOW, 0, 'fail'), review('code-review', EARLIER, 1, 'pass')],
+      review: [review('brief-check', NOW, 0, 'pass'), review('code-review', EARLIER, 1, 'pass')],
     }, 'f'.repeat(40));
     expect(stored).toEqual({
       ok: true,
@@ -621,6 +621,25 @@ describe('mapReviewReceiptsToFact', () => {
         readAtIso: EARLIER,
       },
     });
+  });
+
+  it('never hides a failed or unanswered review behind a later passing one', () => {
+    const shown = (...rows: ReturnType<typeof review>[]) => {
+      const mapped = mapReviewReceiptsToFact({ outcome: 'found', verification: [], review: rows }, 'f'.repeat(40));
+      return mapped.ok && mapped.fact !== null ? [mapped.fact.result, mapped.fact.blocker] : mapped;
+    };
+    const failed = review('code-review', EARLIER, 2, 'fail');
+    // Another kind, and the same kind by a reviewer the read does not name.
+    expect(shown(failed, review('pre-merge', NOW, 0))).toEqual(['fail', 2]);
+    expect(shown(failed, review('code-review', NOW, 0))).toEqual(['fail', 2]);
+    expect(shown(failed, review('pre-merge', NOW, 3, 'fail'), review('brief-check', NOW))).toEqual(['fail', 3]);
+    for (const open of ['unknown', 'pending']) {
+      const unanswered = review('code-review', EARLIER, 0, open);
+      expect(shown(unanswered, review('pre-merge', NOW, 1))).toEqual([open, 0]);
+      // The repeated review of the same kind answers it.
+      expect(shown(unanswered, review('code-review', NOW, 1))).toEqual(['pass', 1]);
+    }
+    expect(shown(review('brief-check', EARLIER, 1), review('pre-merge', NOW, 0, 'not-applicable'))).toEqual(['pass', 1]);
   });
 
   it('refuses a review receipt projection with a missing, wrong-typed, unrecognized, or throwing result', () => {

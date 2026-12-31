@@ -777,12 +777,13 @@ export function mapBriefReadToFact(record: unknown): FactMapping<BoardBriefReadF
 const REVIEW_KINDS = ['brief-check', 'code-review', 'pre-merge'] as const;
 
 /** Structural check: `true` for a known review kind token, `false` otherwise. */
-function isReviewKind(value: unknown): boolean {
+function isReviewKind(value: unknown): value is (typeof REVIEW_KINDS)[number] {
   return typeof value === 'string' && (REVIEW_KINDS as readonly string[]).includes(value);
 }
 
 /** One validated review projection: only the fields the fact reads. */
 interface ValidatedReviewProjection {
+  readonly kind: string;
   readonly result: BoardReviewResult;
   readonly findings: { readonly blocker: number; readonly major: number; readonly minor: number; readonly nit: number };
   readonly completedAtIso: string;
@@ -810,6 +811,7 @@ function reviewProjectionOf(value: unknown): ValidatedReviewProjection | null {
   }
   if (!isCanonicalIso(completedAtIso.value)) return null;
   return {
+    kind: kind.value,
     result: result.value,
     findings: {
       blocker: blocker.value as number,
@@ -821,12 +823,46 @@ function reviewProjectionOf(value: unknown): ValidatedReviewProjection | null {
   };
 }
 
+/** How strongly a result decides what the board shows; a higher one hides a lower one. */
+const REVIEW_RESULT_WEIGHT: Readonly<Record<BoardReviewResult, number>> = {
+  'not-applicable': 0,
+  pass: 1,
+  pending: 2,
+  unknown: 3,
+  fail: 4,
+};
+
+/**
+ * The receipt the board shows for one head. The reviews of a head are of several kinds and by
+ * several reviewers, and the read port does not name the reviewer, so a failed review is never
+ * hidden by a later passing one: the last `fail` wins. Without one, the last receipt of each kind
+ * counts (a repeated review replaces an unanswered one), the least favourable result wins, and
+ * among equal results the last stored receipt.
+ */
+function decisiveReview(
+  stored: readonly ValidatedReviewProjection[],
+): ValidatedReviewProjection | null {
+  const lastFail = stored.filter((review) => review.result === 'fail').at(-1);
+  if (lastFail !== undefined) return lastFail;
+  const lastOfKind = new Map(stored.map((review) => [review.kind, review]));
+  let decisive: ValidatedReviewProjection | null = null;
+  for (const review of stored) {
+    if (lastOfKind.get(review.kind) !== review) continue;
+    if (
+      decisive === null ||
+      REVIEW_RESULT_WEIGHT[review.result] >= REVIEW_RESULT_WEIGHT[decisive.result]
+    ) {
+      decisive = review;
+    }
+  }
+  return decisive;
+}
+
 /**
  * `mapReviewReceiptsToFact`: one receipt read at one head to the board's
- * review-counts fact. The head is the one the read was made at; the last
- * receipt in stored order wins, because the read port lists the receipts in
- * the order the evidence store recorded them and never re-sorts them (so
- * completion times can run backwards). `outcome: 'none'` (or an empty review
+ * review-counts fact, the one `decisiveReview` picks. The head is the one the
+ * read was made at. Stored order counts, never the completion time: the read
+ * port lists the receipts in the order the evidence store recorded them. `outcome: 'none'` (or an empty review
  * list) maps to a `null` fact; an `unavailable` outcome is a shape failure
  * the gatherer reports on `review-evidence` alone.
  */
@@ -848,25 +884,26 @@ export function mapReviewReceiptsToFact(
     if (outcome.value !== 'found') return fail('invalid-field-type');
     const review = field(record, 'review');
     if (!review.present || !Array.isArray(review.value)) return fail('invalid-field-type');
-    let latest: ValidatedReviewProjection | null = null;
+    const stored: ValidatedReviewProjection[] = [];
     for (const entry of review.value as unknown[]) {
       const projection = reviewProjectionOf(entry);
       if (projection === null) return fail('invalid-field-type');
-      latest = projection;
+      stored.push(projection);
     }
-    if (latest === null) {
+    const shown = decisiveReview(stored);
+    if (shown === null) {
       return { ok: true, fact: null };
     }
     return {
       ok: true,
       fact: {
         headSha,
-        result: latest.result,
-        blocker: latest.findings.blocker,
-        major: latest.findings.major,
-        minor: latest.findings.minor,
-        nit: latest.findings.nit,
-        readAtIso: latest.completedAtIso,
+        result: shown.result,
+        blocker: shown.findings.blocker,
+        major: shown.findings.major,
+        minor: shown.findings.minor,
+        nit: shown.findings.nit,
+        readAtIso: shown.completedAtIso,
       },
     };
   } catch {

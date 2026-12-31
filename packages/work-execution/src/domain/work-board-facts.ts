@@ -294,10 +294,10 @@ export function isBoardReviewResult(value: unknown): value is BoardReviewResult 
   return typeof value === 'string' && (BOARD_REVIEW_RESULTS as readonly string[]).includes(value);
 }
 
-/** The result and finding counts of the latest review receipt at a head (AcceptanceEvidencePort, WB6). */
+/** The result and finding counts of the review receipt that decides at a head (AcceptanceEvidencePort, WB6). */
 export interface BoardReviewCountsFact {
   readonly headSha: string;
-  /** The latest receipt's result; absent on a fact recorded before the result was carried. */
+  /** That receipt's result; absent on a fact recorded before the result was carried. */
   readonly result?: BoardReviewResult;
   readonly blocker: number;
   readonly major: number;
