@@ -1,5 +1,5 @@
 /**
- * Single-turn CLI review transport (grok, agy).
+ * Single-turn CLI review transport (grok, agy, claude).
  *
  * Runs on the machine running fleet-v2, so the change under review is
  * embedded in the prompt and wrapped as untrusted, never read from disk.
@@ -95,10 +95,24 @@ export const AGY_REVIEW_ARGV_TEMPLATE: readonly string[] = [
  */
 export const AGY_NO_SHELL_PREAMBLE = 'Read files only with your file-reading tool; run no shell command.';
 
+/**
+ * Reviewer with no tool, no settings, hooks, plugins or MCP servers:
+ * `--tools ''` grants no tool, `--restricted` ignores settings files,
+ * `--safe-mode` loads no instruction files, hooks or plugins and
+ * `--strict-mcp-config` no MCP server. `--output-format json` wraps the reply
+ * and `readClaudeReviewReply` below unwraps it.
+ */
+export const CLAUDE_REVIEW_ARGV_TEMPLATE: readonly string[] = [
+  'claude', '--print', '{prompt}', '--model', '{model}',
+  '--permission-mode', 'plan', '--restricted', '--safe-mode', '--strict-mcp-config',
+  '--no-session-persistence', '--tools', '', '--output-format', 'json',
+];
+
 /** Seat tools with a single-turn CLI review transport, by seat `tool`. */
 export const CLI_REVIEW_ARGV_TEMPLATES: Readonly<Record<string, readonly string[]>> = {
   agy: AGY_REVIEW_ARGV_TEMPLATE,
   grok: GROK_REVIEW_ARGV_TEMPLATE,
+  claude: CLAUDE_REVIEW_ARGV_TEMPLATE,
 };
 
 /** Host variables a CLI reviewer may inherit: its own sign-in lives under HOME. No API-key variable. */
@@ -218,6 +232,14 @@ export function substituteReviewArgv(
 ): string[] {
   if (!MODEL_PATTERN.test(model)) {
     throw new Error(`invalid reviewer model: "${model}"`);
+  }
+  if (template[0] === 'claude') {
+    const fixed =
+      template.length === CLAUDE_REVIEW_ARGV_TEMPLATE.length &&
+      template.every((element, index) => element === CLAUDE_REVIEW_ARGV_TEMPLATE[index]);
+    if (!fixed) {
+      throw new Error('review argv template for claude must be the fixed one');
+    }
   }
   if (template.includes('--dangerously-skip-permissions') || template.includes('--yolo')) {
     throw new Error('review argv template must not carry --dangerously-skip-permissions or --yolo');
@@ -347,30 +369,55 @@ interface JsonReplyWrapper {
   readonly [field: string]: unknown;
 }
 
-/**
- * Both CLI reviewers run with `--output-format json`, so stdout is a wrapper
- * object; the reply text lives in a documented field (`response` for agy,
- * `text` for grok). Unparsable JSON, a non-object, a missing field or an
- * EMPTY value is the same failed-review outcome the empty-answer path
- * returns, never a clean verdict.
- */
-function readJsonReplyField(stdout: string, field: string): string {
+const EMPTY_CLI_RESPONSE = 'reviewer CLI returned an empty response';
+
+/** Parse one JSON object from stdout, or null when stdout is not an object. */
+function parseJsonReplyObject(stdout: string | null): JsonReplyWrapper | null {
+  if (stdout === null) {
+    return null;
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(stdout);
   } catch {
-    throw new Error('reviewer CLI returned an empty response');
+    return null;
   }
-  // `JSON.parse` also yields null, numbers and arrays: only an object with a
-  // non-blank string field is a reply.
-  if (typeof parsed !== 'object' || parsed === null) {
-    throw new Error('reviewer CLI returned an empty response');
+  // `JSON.parse` also yields null, numbers and arrays: only a non-array object is a wrapper.
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return null;
   }
-  const value = (parsed as JsonReplyWrapper)[field];
+  return parsed as JsonReplyWrapper;
+}
+
+/** Read one exact own field: extra keys are allowed, reserved keys have no effect. */
+function hasOwnFieldValue(parsed: JsonReplyWrapper, field: string, expected: unknown): boolean {
+  return Object.hasOwn(parsed, field) && parsed[field] === expected;
+}
+
+/**
+ * CLI reviewers run with `--output-format json`, so stdout is a wrapper
+ * object; the reply text lives in a documented field (`response` for agy,
+ * `text` for grok, `result` for claude). Unparsable JSON, a non-object, a
+ * missing field or an EMPTY value is the same failed-review outcome the
+ * empty-answer path returns, never a clean verdict.
+ */
+function readJsonReplyFieldFrom(parsed: JsonReplyWrapper, field: string): string {
+  if (!Object.hasOwn(parsed, field)) {
+    throw new Error(EMPTY_CLI_RESPONSE);
+  }
+  const value = parsed[field];
   if (typeof value !== 'string' || value.trim() === '') {
-    throw new Error('reviewer CLI returned an empty response');
+    throw new Error(EMPTY_CLI_RESPONSE);
   }
   return value;
+}
+
+function readJsonReplyField(stdout: string, field: string): string {
+  const parsed = parseJsonReplyObject(stdout);
+  if (parsed === null) {
+    throw new Error(EMPTY_CLI_RESPONSE);
+  }
+  return readJsonReplyFieldFrom(parsed, field);
 }
 
 /** agy's reply text lives in the `response` field (AGY_TOOL's recorded output shape). */
@@ -381,6 +428,19 @@ function readAgyReviewReply(stdout: string): string {
 /** grok's reply text lives in the `text` field (`--output-format json`). */
 function readGrokReviewReply(stdout: string): string {
   return readJsonReplyField(stdout, 'text');
+}
+
+/**
+ * claude's reply text lives in `result`, and counts only when `type` is
+ * `'result'` and `is_error` is exactly `false`. `subtype` says `success` in an
+ * error answer too, so it is never inspected.
+ */
+function readClaudeReviewReply(stdout: string): string {
+  const parsed = parseJsonReplyObject(stdout);
+  if (parsed === null || !hasOwnFieldValue(parsed, 'type', 'result') || !hasOwnFieldValue(parsed, 'is_error', false)) {
+    throw new Error(EMPTY_CLI_RESPONSE);
+  }
+  return readJsonReplyFieldFrom(parsed, 'result');
 }
 
 /**
@@ -434,11 +494,11 @@ function buildAndValidateCliPrompt(
   request: RunIndependentReviewRequest,
   diff: string,
   fixDiff: string | null = null,
-): { prompt: string; isAgy: boolean; isGrok: boolean } {
+): { prompt: string; program: string } {
   const nonce = (options.makeNonce ?? defaultNonce)();
-  // The tool is the template's program, so a copied template is still agy or grok.
-  const isAgy = options.argvTemplate[0] === 'agy';
-  const isGrok = options.argvTemplate[0] === 'grok';
+  // The tool is the template's program, so a copied template is still the same tool.
+  const program = options.argvTemplate[0];
+  const isAgy = program === 'agy';
   const maxPromptBytes = options.maxPromptBytes ?? MAX_CLI_PROMPT_BYTES;
   const promptWith = (fix: string | null, from: RunIndependentReviewRequest = request, withScopeRule = true): string => {
     const basePrompt = buildEmbeddedReviewPrompt(from, diff, nonce, fix, withScopeRule);
@@ -470,7 +530,7 @@ function buildAndValidateCliPrompt(
     const maxText = String(maxPromptBytes);
     throw new Error(`diff too large for a single-turn CLI review: ${bytesText} bytes exceeds ${maxText}`);
   }
-  return { prompt, isAgy, isGrok };
+  return { prompt, program };
 }
 
 /**
@@ -494,16 +554,19 @@ async function prepareScratchLayout(
 }
 
 /**
- * Both CLI reviewers run with `--output-format json`: unwrap the wrapper and
+ * The CLI reviewers run with `--output-format json`: unwrap the wrapper and
  * take the reply text from the documented field (`response` for agy, `text`
- * for grok).
+ * for grok, `result` for claude).
  */
-function unwrapCliStdout(stdout: string, isAgy: boolean, isGrok: boolean): string {
-  if (isAgy) {
+function unwrapCliStdout(stdout: string, program: string): string {
+  if (program === 'agy') {
     return readAgyReviewReply(stdout);
   }
-  if (isGrok) {
+  if (program === 'grok') {
     return readGrokReviewReply(stdout);
+  }
+  if (program === 'claude') {
+    return readClaudeReviewReply(stdout);
   }
   return stdout;
 }
@@ -626,12 +689,32 @@ function isQuotaExhaustedStderr(stderr: string | null): boolean {
   );
 }
 
-/** A timeout always wins over an exhausted quota; stdout is never inspected. */
+/**
+ * claude writes its error to stdout: a failed answer with `type` `'result'`,
+ * `is_error` exactly `true` and `api_error_status` exactly 429 is an exhausted
+ * quota. Only own fields are read, so extra keys and reserved keys have no
+ * effect; stdout text is never carried into the error message or diagnostic.
+ */
+function isClaudeQuotaExhaustedStdout(stdout: string | null): boolean {
+  const parsed = parseJsonReplyObject(stdout);
+  return (
+    parsed !== null &&
+    hasOwnFieldValue(parsed, 'type', 'result') &&
+    hasOwnFieldValue(parsed, 'is_error', true) &&
+    hasOwnFieldValue(parsed, 'api_error_status', 429)
+  );
+}
+
+/** A timeout always wins over an exhausted quota; claude's stdout is inspected only for its fixed 429 shape. */
 function classifyCliFailureCode(
   snapshot: CliSpawnOutcomeSnapshot,
+  program: string,
 ): 'timeout' | 'quota-exhausted' | 'transport' {
   if (snapshot.timedOut === true) {
     return 'timeout';
+  }
+  if (program === 'claude' && snapshot.exitCode !== 0 && isClaudeQuotaExhaustedStdout(snapshot.stdout)) {
+    return 'quota-exhausted';
   }
   if (isQuotaExhaustedStderr(snapshot.stderr)) {
     return 'quota-exhausted';
@@ -663,15 +746,14 @@ function cliFailureMessage(
 /** Steps 7 and 8: a failed command, an empty answer or a one-line manual answer is a failed review, never a pass. */
 function parseAndValidateOutcomeText(
   outcome: SpawnRunOutcome,
-  isAgy: boolean,
-  isGrok: boolean,
+  program: string,
   kind: RunIndependentReviewRequest['kind'],
 ): string {
   const snapshot = snapshotSpawnOutcome(outcome);
   // A non-zero exit is a failed review; a timeout wins, then an exhausted
-  // quota on stderr, and anything else is a `transport` failure.
+  // quota (stderr, or claude's fixed stdout shape), and anything else is a `transport` failure.
   if (snapshot.exitCode !== 0) {
-    const failureCode = classifyCliFailureCode(snapshot);
+    const failureCode = classifyCliFailureCode(snapshot, program);
     throw new ReviewTransportError(
       cliFailureMessage(snapshot, failureCode),
       failureCode,
@@ -679,7 +761,7 @@ function parseAndValidateOutcomeText(
     );
   }
 
-  const text = unwrapCliStdout(snapshot.stdout ?? '', isAgy, isGrok);
+  const text = unwrapCliStdout(snapshot.stdout ?? '', program);
   const nonBlankLines = text.split(/\r?\n/).filter((line) => line.trim() !== '');
   if (nonBlankLines.length === 0) {
     throw new Error('reviewer CLI returned an empty response');
@@ -753,7 +835,7 @@ export function createCliReviewTransport(
         fixDiff = null;
       }
     }
-    const { prompt, isAgy, isGrok } = buildAndValidateCliPrompt(options, request, diff, fixDiff);
+    const { prompt, program } = buildAndValidateCliPrompt(options, request, diff, fixDiff);
 
     // 6. Prepare the scratch layout, then substitute the fixed argv template.
     const scratch = await (options.makeScratchDir ?? defaultMakeScratchDir)();
@@ -772,7 +854,7 @@ export function createCliReviewTransport(
       const leftovers = await readdir(cwd);
       const scratchUntouched = leftovers.length === 0;
 
-      const text = parseAndValidateOutcomeText(outcome, isAgy, isGrok, request.kind);
+      const text = parseAndValidateOutcomeText(outcome, program, request.kind);
       const readOnlyVerified = await verifyReadOnlyState(
         options.location,
         request.candidateHeadSha,

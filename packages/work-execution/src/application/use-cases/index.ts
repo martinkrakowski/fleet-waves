@@ -38,6 +38,7 @@ export * from "./DispatchAttemptUseCase.use-case.js";
 export * from "./DriverTakeoverPreflightUseCase.use-case.js";
 export * from "./DropHeldWorkOrderUseCase.use-case.js";
 export * from "./EnqueueMergeUseCase.use-case.js";
+export * from "./EvaluateStopWhenUseCase.use-case.js";
 export * from "./ExecuteAuthorizedForgeActionUseCase.use-case.js";
 export * from "./ExpireApprovedWorkOrdersUseCase.use-case.js";
 export * from "./ExportLegacyTrainStateUseCase.use-case.js";

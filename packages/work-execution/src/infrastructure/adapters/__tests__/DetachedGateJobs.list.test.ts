@@ -1,6 +1,7 @@
 // The read-only job listing against a real local shell (job directories written by hand) and against
 // scripted executors for every failure path. A listing never reports a partial or guessed list.
 
+import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,6 +13,7 @@ import { LocalExecutor } from '../LocalExecutor.adapter.js';
 
 const RUN_A = 'a'.repeat(64);
 const RUN_B = 'b'.repeat(64);
+const FUTURE = Math.floor(Date.now() / 1000) + 3600;
 
 function job(root: string, ref: string, meta: string | null, extra: Record<string, string> = {}): void {
   const dir = join(root, ref);
@@ -52,21 +54,62 @@ describe('DetachedGateJobs.listJobs against a real shell', () => {
   });
 
   it('parses running, finished, timed-out, died and lost jobs', async () => {
-    job(root, 'run-ref-0', `100 400 ${RUN_A}\n`, { pid: `${process.pid}\n` });
+    job(root, 'run-ref-0', `100 ${FUTURE} ${RUN_A}\n`, { pid: `${process.pid}\n` });
     job(root, 'fin-ref-0', `100 400 ${RUN_B}\n`, { exit: '0 200 mac\n' });
     job(root, 'tmo-ref-0', `100 400 ${RUN_A}\n`, { 'timed-out': '' });
-    job(root, 'ded-ref-0', `100 400 ${RUN_B}\n`, { pid: '999999999\n' });
+    job(root, 'ded-ref-0', `100 ${FUTURE} ${RUN_B}\n`, { pid: '999999999\n' });
     job(root, 'lst-ref-0', null);
     const list = await new DetachedGateJobs(new LocalExecutor(), { root }).listJobs();
     expect(list.ok).toBe(true);
     if (!list.ok) return;
     const byRef = Object.fromEntries(list.jobs.map((j) => [j.jobRef, j]));
-    expect(byRef['run-ref-0']).toEqual({ jobRef: 'run-ref-0', state: 'running', startedAtSec: 100, deadlineSec: 400, runId: RUN_A });
+    expect(byRef['run-ref-0']).toEqual({ jobRef: 'run-ref-0', state: 'running', startedAtSec: 100, deadlineSec: FUTURE, runId: RUN_A });
     expect(byRef['fin-ref-0']?.state).toBe('finished');
     expect(byRef['tmo-ref-0']?.state).toBe('timed-out');
     expect(byRef['ded-ref-0']?.state).toBe('died');
     expect(byRef['lst-ref-0']).toMatchObject({ state: 'lost', runId: null });
     expect(list.jobs).toHaveLength(5);
+  });
+
+  it('lists a job past its deadline as timed out while its process is still there', async () => {
+    job(root, 'tmo-ref-0', `100 200 ${RUN_A}\n`, { pid: `${process.pid}\n` });
+    const list = await new DetachedGateJobs(new LocalExecutor(), { root }).listJobs();
+    expect(list.ok).toBe(true);
+    if (!list.ok) return;
+    expect(list.jobs).toEqual([{ jobRef: 'tmo-ref-0', state: 'timed-out', startedAtSec: 100, deadlineSec: 200, runId: RUN_A }]);
+  });
+
+  it('lists a job before its deadline by its process', async () => {
+    job(root, 'run-ref-0', `100 ${FUTURE} ${RUN_A}\n`, { pid: `${process.pid}\n` });
+    job(root, 'ded-ref-0', `100 ${FUTURE} ${RUN_B}\n`, { pid: '999999999\n' });
+    const list = await new DetachedGateJobs(new LocalExecutor(), { root }).listJobs();
+    expect(list.ok).toBe(true);
+    if (!list.ok) return;
+    const byRef = Object.fromEntries(list.jobs.map((j) => [j.jobRef, j]));
+    expect(byRef['run-ref-0']).toEqual({ jobRef: 'run-ref-0', state: 'running', startedAtSec: 100, deadlineSec: FUTURE, runId: RUN_A });
+    expect(byRef['ded-ref-0']?.state).toBe('died');
+  });
+
+  it('lists a job with an unreadable deadline by its process without an error', async () => {
+    let script = '';
+    const stub: CommandExecutorPort = {
+      run: async (argv) => {
+        script = argv[2] as string;
+        return ok('') as CommandRunResult;
+      },
+    };
+    await new DetachedGateJobs(stub, { root }).listJobs();
+    job(root, 'bad-ref-0', `100 x ${RUN_A}\n`);
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], { stdio: 'ignore' });
+    try {
+      writeFileSync(join(root, 'bad-ref-0', 'pid'), `${child.pid}\n`);
+      const res = await new LocalExecutor().run(['sh', '-c', script, 'fleet-gate-list', root]);
+      expect(res.exitCode).toBe(0);
+      expect(res.stderr).toBe('');
+      expect(res.stdout.trim()).toBe(`JOB bad-ref-0 running 100 x ${RUN_A}`);
+    } finally {
+      child.kill('SIGKILL');
+    }
   });
 
   it('lists a job whose meta carries no run id with a null run id', async () => {
@@ -76,7 +119,7 @@ describe('DetachedGateJobs.listJobs against a real shell', () => {
   });
 
   it('never changes the job directories', async () => {
-    job(root, 'run-ref-0', `100 400 ${RUN_A}\n`, { pid: '999999999\n' });
+    job(root, 'run-ref-0', `100 ${FUTURE} ${RUN_A}\n`, { pid: '999999999\n' });
     await new DetachedGateJobs(new LocalExecutor(), { root }).listJobs();
     const again = await new DetachedGateJobs(new LocalExecutor(), { root }).listJobs();
     expect(again.ok && again.jobs[0]?.state).toBe('died');
