@@ -34,12 +34,17 @@ import {
   decideMergeEnqueue,
   decideMergeDrop,
   decideMergeRetry,
+  pruneTerminalMergeQueueEntries,
 } from '../../domain/merge-queue-operations.js';
 import { decideMergeTransition } from '../../domain/merge-pass-transitions.js';
 import type { MergeTransitionDecision } from '../../domain/merge-pass-transitions.js';
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
 import type { MergeQueueEntryRecord } from '../../domain/merge-queue-records.js';
-import { isMergeQueueEntryLive, readMergeQueueEntryRecord } from '../../domain/merge-queue-records.js';
+import {
+  MERGE_QUEUE_ORDER_CAP,
+  isMergeQueueEntryLive,
+  readMergeQueueEntryRecord,
+} from '../../domain/merge-queue-records.js';
 import {
   assertStoreWritable,
   inspectRecordListBytes,
@@ -283,7 +288,9 @@ export class MergeQueueRepositoryAdapter implements MergeQueueRepositoryPort {
       enqueuedAtIso,
       repoDigest,
     };
-    return this.mutate((current) => decideMergeEnqueue(current, input));
+    return this.mutate((current) =>
+      decideMergeEnqueue(this.prePruned(current), input),
+    );
   }
 
   async dropMergeEntry(command: MergeQueueDropCommand): Promise<MergeDropDecision> {
@@ -291,7 +298,7 @@ export class MergeQueueRepositoryAdapter implements MergeQueueRepositoryPort {
     if (deadlineRefusal !== null) {
       return deadlineRefusal;
     }
-    return this.mutate((current) => decideMergeDrop(current, command.entryId));
+    return this.mutate((current) => decideMergeDrop(this.prePruned(current), command.entryId));
   }
 
   async retryMergeEntry(command: MergeQueueRetryCommand): Promise<MergeRetryDecision> {
@@ -300,7 +307,7 @@ export class MergeQueueRepositoryAdapter implements MergeQueueRepositoryPort {
       return deadlineRefusal;
     }
     return this.mutate((current) =>
-      decideMergeRetry(current, command.entryId, {
+      decideMergeRetry(this.prePruned(current, command.entryId), command.entryId, {
         entryId: command.retryEntryId,
         enqueuedAtIso: command.enqueuedAtIso,
       }),
@@ -312,14 +319,32 @@ export class MergeQueueRepositoryAdapter implements MergeQueueRepositoryPort {
     if (deadlineRefusal !== null) {
       return deadlineRefusal;
     }
-    return this.mutate((current) =>
-      decideMergeTransition(current, {
+    return this.mutate((current) => {
+      const decision = decideMergeTransition(this.prePruned(current, command.entryId), {
         entryId: command.entryId,
         expectedRevision: command.expectedRevision,
         next: command.next,
         successor: command.successor,
-      }),
-    );
+      });
+      if (decision.outcome !== 'applied' || decision.entries.length <= MERGE_QUEUE_ORDER_CAP) {
+        return decision;
+      }
+      const bounded = pruneTerminalMergeQueueEntries(decision.entries, MERGE_QUEUE_ORDER_CAP, command.entryId);
+      if (bounded.length > MERGE_QUEUE_ORDER_CAP) {
+        return { outcome: 'refused', reason: 'invalid-record' };
+      }
+      return { ...decision, entries: bounded };
+    });
+  }
+
+  /** Recover a pre-existing over-cap list inside the mutation lock, never on reads. */
+  private prePruned(
+    current: readonly MergeQueueEntryRecord[],
+    preserveEntryId?: string,
+  ): readonly MergeQueueEntryRecord[] {
+    return current.length > MERGE_QUEUE_ORDER_CAP
+      ? pruneTerminalMergeQueueEntries(current, MERGE_QUEUE_ORDER_CAP, preserveEntryId)
+      : current;
   }
 
   /**
