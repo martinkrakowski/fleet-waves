@@ -552,6 +552,16 @@ describe('LaneRunBoardReads card id and label screening', () => {
 });
 
 describe('LaneRunBoardReads.readRun', () => {
+  it('shows the changed .git folder of a gate-infrastructure park as its detail', async () => {
+    const h = makeHarness();
+    await h.laneRunRepository.create(runRecord({ parked: { reason: 'gate-infrastructure', qualifier: null, parkedFrom: 'gating', questionId: null }, parkCount: 1 }));
+    const gate = buildLaneRunStepKey({ runId: RUN_ID, round: 0, step: 'gate', seatIndex: 0, attemptOrdinal: null, head12: '0123456789ab', retry: null });
+    if (!gate.ok) throw new Error('fixture key');
+    await h.laneRunJournal.append(laneRunIntentEntry(ENTRY_1, RUN_ID, gate.key, null, NOW));
+    await h.laneRunJournal.append(laneRunResultEntry(ENTRY_2, RUN_ID, gate.key, 'completed', 'gate-run-refused', NOW, 'git-folder-changed-before-the-command'));
+    expect(await h.reads.readRun({ runId: RUN_ID, nowIso: NOW })).toMatchObject({ run: { parkDetail: 'git-folder-changed-before-the-command' } });
+  });
+
   it('lists a run with its bounded journal and halt/driver facts', async () => {
     const h = makeHarness();
     await h.laneRunRepository.create(runRecord());

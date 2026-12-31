@@ -126,6 +126,14 @@ describe('autoParkLabel', () => {
     expect(autoParkLabel({ reason: 'acceptance-rejected', citationCleared: true })).toBe('false-positive');
   });
 
+  it('labels a gate-infrastructure park only when the .git folder changed, with a label no operator sets', () => {
+    expect(autoParkLabel({ reason: 'gate-infrastructure', citationCleared: false, gitFolderChanged: true })).toBe('git-folder-changed');
+    expect(autoParkLabel({ reason: 'gate-infrastructure', citationCleared: false })).toBeNull();
+    expect(autoParkLabel({ reason: 'ambiguous', citationCleared: false, gitFolderChanged: true })).toBeNull();
+    expect(parseParkLabel('git-folder-changed')).toBe('git-folder-changed');
+    expect(parseOperatorParkLabel('git-folder-changed')).toBeNull();
+  });
+
   it('robustness is a code label, never an operator label', () => {
     expect(parseParkLabel('robustness')).toBe('robustness');
     expect(parseOperatorParkLabel('robustness')).toBeNull();

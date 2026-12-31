@@ -23,6 +23,7 @@ import { preserveParkedWorktree } from './park-preserve.js';
 import { classifyPark } from '../../../domain/park-class.js';
 import { decideStoredReviewOutcome, type StoredReviewRun } from '../../../domain/stored-review-outcome.js';
 import { buildLaneRunStepKey, laneRunParkLabelKey, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
+import { gitFolderChangeOf } from '../../../domain/git-folder-change.js';
 import type { ParkDetailCode } from '../../../domain/park-label.js';
 import { autoParkLabel, citationClearedAtLatestReviewHead, escalationRefusalOf, parkDetailCodeOf, parkLabelOf, seatParkCountOf } from '../../../domain/park-label.js';
 import { CI_UNREADABLE_COUNT_CAP, ciUnreadableCountOf, laneRunFixRoundLimitOf, resolveLaneRunProvenance } from '../../../domain/lane-run-records.js';
@@ -786,6 +787,7 @@ export async function recordAutoParkLabel(
       citationCleared: citationClearedAtLatestReviewHead(entries, request.runId),
       priorSeatParks: seatParkCountOf(entries, request.runId, reason),
       ...(ctx.deps.maxSeatParks === undefined ? {} : { maxSeatParks: ctx.deps.maxSeatParks }),
+      gitFolderChanged: gitFolderChangeOf(entries, request.runId) !== null,
     });
     if (label === null) {
       return;

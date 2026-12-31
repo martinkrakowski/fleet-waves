@@ -80,6 +80,8 @@ export type EvaluateAttemptGateResult =
        * failed; `prior-run-ineligible`: the stored predecessor grants no run.
        */
       readonly refused?: 'failures-exhausted' | 'prior-run-ineligible';
+      /** The check wrapper's reason when the worktree's `.git` folder changed: it wins over every other result. */
+      readonly gitFolderChanged?: string;
     };
 
 export interface EvaluateAttemptGatePort {
