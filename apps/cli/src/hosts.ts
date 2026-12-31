@@ -59,9 +59,11 @@ import {
   resolveMergePolicy,
   screenErrorLine,
   screenHostKey,
+  type DaemonSection,
   type FleetInstallation,
   type HostRole,
   type HostSection,
+  type ResolvedMergeRepositoryPolicy,
   type RunnerCapabilityDeclaration,
 } from "@fleet/installation";
 import {
@@ -71,7 +73,9 @@ import {
   ManageDaemonSchedulerUseCase,
   resolveInstallationHostForRole,
   SystemdUserSchedulerAdapter,
+  type DaemonSchedulerFacts,
   type DaemonSchedulerPort,
+  type DaemonSchedulerUnit,
 } from "@fleet/work-execution";
 
 import { formatDoctorLine, type CliIo } from "./index.js";
@@ -131,7 +135,7 @@ A schema version 1 file is converted to v2 on the first write.
   rename <old> <new> [--yes]  renames one host key, prints the screened
                                current key, works when the loader refuses
                                that key, keeps the entry
-  daemon install|show|uninstall --scheduler systemd [--apply]
+  daemon install|show|uninstall --scheduler systemd [--unit daemon|driver] [--apply]
                                render the daemon tick's user-scope scheduler
                                units (systemd service and timer); install
                                prints the enable and linger commands, and
@@ -2092,6 +2096,7 @@ type DaemonAction = "install" | "show" | "uninstall";
 interface DaemonCommandArgs {
   readonly action: DaemonAction;
   readonly apply: boolean;
+  readonly unit: DaemonSchedulerUnit;
 }
 
 type ParsedDaemonArgs =
@@ -2099,9 +2104,33 @@ type ParsedDaemonArgs =
   | { readonly ok: true; readonly help: false; readonly args: DaemonCommandArgs }
   | { readonly ok: false; readonly error: string };
 
+/** The closed set of scheduler unit pairs `hosts daemon` manages. */
+function isDaemonSchedulerUnit(
+  value: string | undefined,
+): value is DaemonSchedulerUnit {
+  return value === "daemon" || value === "driver";
+}
+
+/** Read one `--flag value` or `--flag=value` pair, refusing a missing value. */
+function readDaemonFlagValue(
+  tokens: readonly string[],
+  index: number,
+  inlineValue: string | undefined,
+): { readonly value: string; readonly nextIndex: number } | undefined {
+  if (inlineValue !== undefined) {
+    return { value: inlineValue, nextIndex: index };
+  }
+  const next = tokens[index + 1];
+  if (next === undefined || next.startsWith("--")) {
+    return undefined;
+  }
+  return { value: next, nextIndex: index + 1 };
+}
+
 /**
  * Parse one `hosts daemon` invocation. `--scheduler` is required and must be
- * `systemd`; `--apply` is refused on show. Every problem is a usage message.
+ * `systemd`; `--unit` defaults to `daemon` and is strictly `daemon|driver`;
+ * `--apply` is refused on show. Every problem is a usage message.
  */
 function parseDaemonArgs(tokens: readonly string[]): ParsedDaemonArgs {
   if (isHelpToken(tokens[0] ?? "")) {
@@ -2115,6 +2144,7 @@ function parseDaemonArgs(tokens: readonly string[]): ParsedDaemonArgs {
     };
   }
   let scheduler: string | undefined;
+  let unit: string | undefined;
   let apply = false;
   for (let index = 1; index < tokens.length; index += 1) {
     const token = tokens[index];
@@ -2133,20 +2163,20 @@ function parseDaemonArgs(tokens: readonly string[]): ParsedDaemonArgs {
       apply = true;
       continue;
     }
-    if (flag === "scheduler") {
-      let value = inlineValue;
-      if (value === undefined) {
-        const next = tokens[index + 1];
-        if (next === undefined || next.startsWith("--")) {
-          return {
-            ok: false,
-            error: `--scheduler requires a value\n${HOSTS_HELP}`,
-          };
-        }
-        value = next;
-        index += 1;
+    if (flag === "scheduler" || flag === "unit") {
+      const parsed = readDaemonFlagValue(tokens, index, inlineValue);
+      if (parsed === undefined) {
+        return {
+          ok: false,
+          error: `--${flag} requires a value\n${HOSTS_HELP}`,
+        };
       }
-      scheduler = value;
+      if (flag === "scheduler") {
+        scheduler = parsed.value;
+      } else {
+        unit = parsed.value;
+      }
+      index = parsed.nextIndex;
       continue;
     }
     return {
@@ -2154,6 +2184,16 @@ function parseDaemonArgs(tokens: readonly string[]): ParsedDaemonArgs {
       error: `Unknown hosts daemon option: --${flag}\n${HOSTS_HELP}`,
     };
   }
+  return finishDaemonArgs(action, scheduler, unit, apply);
+}
+
+/** Validate the collected daemon options and build the typed command args. */
+function finishDaemonArgs(
+  action: DaemonAction,
+  scheduler: string | undefined,
+  unit: string | undefined,
+  apply: boolean,
+): ParsedDaemonArgs {
   if (scheduler === undefined) {
     return {
       ok: false,
@@ -2166,13 +2206,63 @@ function parseDaemonArgs(tokens: readonly string[]): ParsedDaemonArgs {
       error: `hosts daemon --scheduler must be systemd\n${HOSTS_HELP}`,
     };
   }
+  if (unit !== undefined && !isDaemonSchedulerUnit(unit)) {
+    return {
+      ok: false,
+      error: `hosts daemon --unit must be daemon or driver\n${HOSTS_HELP}`,
+    };
+  }
   if (action === "show" && apply) {
     return {
       ok: false,
       error: `hosts daemon show does not take --apply\n${HOSTS_HELP}`,
     };
   }
-  return { ok: true, help: false, args: { action, apply } };
+  return {
+    ok: true,
+    help: false,
+    args: { action, apply, unit: isDaemonSchedulerUnit(unit) ? unit : "daemon" },
+  };
+}
+
+/**
+ * Resolve the shadow intake facts from the installation's merge policy and
+ * `daemon.shadow`. The `driver` pair never calls this: shadow intake belongs
+ * to the `daemon` pair only.
+ */
+function resolveDaemonShadow(
+  daemon: DaemonSection,
+  repositories: readonly ResolvedMergeRepositoryPolicy[],
+):
+  | { readonly ok: true; readonly shadow: DaemonSchedulerFacts["shadow"] }
+  | { readonly ok: false; readonly error: string } {
+  const shadowEntries = repositories.filter((entry) => entry.shadow === true);
+  if (shadowEntries.length > 1) {
+    return {
+      ok: false,
+      error:
+        "installation.policy.merge.repos: at most one shadow repository is supported\n",
+    };
+  }
+  if (shadowEntries.length === 0) {
+    return { ok: true, shadow: undefined };
+  }
+  const legacyStateDir = daemon.shadow?.legacyStateDir;
+  if (legacyStateDir === undefined) {
+    return {
+      ok: false,
+      error: "installation.daemon.shadow: required when shadow is enabled\n",
+    };
+  }
+  const entry = shadowEntries[0]!;
+  return {
+    ok: true,
+    shadow: {
+      repository: entry.repositoryKey,
+      legacyStateDir,
+      projectId: entry.projectId,
+    },
+  };
 }
 
 /**
@@ -2226,35 +2316,20 @@ async function daemonCommand(
   }
   // OD7a1: the shadow intake repository comes from the resolved merge policy,
   // never from CLI flags; `resolveMergePolicy` defaults `shadow` to true, so
-  // an entry omitting the key counts.
-  const shadowEntries = resolvedPolicy.repositories.filter(
-    (entry) => entry.shadow === true,
-  );
-  if (shadowEntries.length > 1) {
-    out.stderr(
-      "installation.policy.merge.repos: at most one shadow repository is supported\n",
+  // an entry omitting the key counts. The driver pair has no shadow intake.
+  let shadow: DaemonSchedulerFacts["shadow"];
+  if (args.unit === "driver") {
+    shadow = undefined;
+  } else {
+    const resolvedShadow = resolveDaemonShadow(
+      daemon,
+      resolvedPolicy.repositories,
     );
-    return 1;
-  }
-  let shadow: {
-    readonly repository: string;
-    readonly legacyStateDir: string;
-    readonly projectId: string;
-  } | undefined;
-  if (shadowEntries.length === 1) {
-    const legacyStateDir = daemon.shadow?.legacyStateDir;
-    if (legacyStateDir === undefined) {
-      out.stderr(
-        "installation.daemon.shadow: required when shadow is enabled\n",
-      );
+    if (!resolvedShadow.ok) {
+      out.stderr(resolvedShadow.error);
       return 1;
     }
-    const entry = shadowEntries[0]!;
-    shadow = {
-      repository: entry.repositoryKey,
-      legacyStateDir,
-      projectId: entry.projectId,
-    };
+    shadow = resolvedShadow.shadow;
   }
   const scheduler =
     options.scheduler ??
@@ -2263,6 +2338,7 @@ async function daemonCommand(
   const result = await useCase.execute({
     action: args.action,
     apply: args.apply,
+    unit: args.unit,
     daemon:
       shadow === undefined
         ? { ...daemon, shadow: undefined }
