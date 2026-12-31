@@ -33,41 +33,56 @@ registerHooks({
   },
 });
 void (async () => {
-  const { positionedErrors } = await import(workerData.module);
-  parentPort.postMessage(positionedErrors(workerData.raw, workerData.errors));
+  const load = (name) => import(new URL(name, workerData.folder).href);
+  const { positionedErrors } = await load('./positioned-errors.ts');
+  const { parseInstallation } = await load('./parse.ts');
+  const { checkInstallationModel } = await load('./load.ts');
+  const parsed = parseInstallation(workerData.raw);
+  const errors = parsed.ok ? checkInstallationModel(parsed.installation).errors : parsed.errors;
+  const answers = positionedErrors(workerData.raw, errors);
+  parentPort.postMessage({
+    errors: errors.length,
+    answers: answers.length,
+    unknown: answers.filter((answer) => answer.endsWith(': not valid')).length,
+  });
 })();
 `;
+
+/** How many errors the worker found, how many answers it got and how many of those are the closed default. */
+type Counts = { readonly errors: number; readonly answers: number; readonly unknown: number };
 
 /**
  * Run positionedErrors in its own worker under a hard deadline: synchronous
  * code that runs away blocks only the worker, which the deadline terminates so
- * the test fails instead of passing or hanging the runner.
+ * the test fails instead of passing or hanging the runner. The worker finds the
+ * errors itself and answers with counts: a list of long lines takes gigabytes
+ * once it is copied from one thread to the other.
  */
-function positionedErrorsWithin(raw: unknown, errors: readonly string[], deadlineMs: number): Promise<string[]> {
+function positionedErrorsWithin(raw: unknown, deadlineMs: number): Promise<Counts> {
   const worker = new Worker(WORKER_SOURCE, {
     eval: true,
-    workerData: { module: new URL('./positioned-errors.ts', import.meta.url).href, raw, errors },
+    workerData: { folder: new URL('./', import.meta.url).href, raw },
     execArgv: ['--no-warnings'],
   });
   return new Promise((resolve, reject) => {
     let settled = false;
-    const finish = (error?: Error, answers?: string[]): void => {
+    const finish = (error?: Error, counts?: Counts): void => {
       if (settled) {
         return;
       }
       settled = true;
       clearTimeout(timer);
       void worker.terminate();
-      if (error === undefined) {
-        resolve(answers ?? []);
+      if (counts === undefined) {
+        reject(error ?? new Error('positionedErrors gave no counts'));
       } else {
-        reject(error);
+        resolve(counts);
       }
     };
     const timer = setTimeout(() => {
       finish(new Error(`positionedErrors did not finish within ${deadlineMs} ms`));
     }, deadlineMs);
-    worker.once('message', (answers: string[]) => finish(undefined, answers));
+    worker.once('message', (counts: Counts) => finish(undefined, counts));
     worker.once('error', (error: Error) => finish(error));
     worker.once('exit', (code: number) => {
       if (code !== 0) {
@@ -487,10 +502,10 @@ describe('positionedErrors', () => {
     const candidate = { schemaVersion: 2, hosts };
     expect(JSON.stringify(candidate).length).toBeGreaterThan(200 * 1024);
     expect(JSON.stringify(candidate).length).toBeLessThanOrEqual(256 * 1024);
-    const errors = errorsOf(candidate);
-    expect(errors.length).toBeGreaterThan(10_000);
-    const answers = await positionedErrorsWithin(candidate, errors, 15_000);
-    expect(answers.filter((answer) => answer.endsWith(': not valid'))).toEqual([]);
+    const { errors, answers, unknown } = await positionedErrorsWithin(candidate, 15_000);
+    expect(errors).toBeGreaterThan(10_000);
+    expect(answers).toBe(errors);
+    expect(unknown).toBe(0);
   }, 30_000);
 
   /** Shapes whose cost would grow with name length times errors; the worker deadline bounds a runaway regression. */
@@ -513,10 +528,9 @@ describe('positionedErrors', () => {
     const candidate = example('multi-machine');
     shape(candidate);
     expect(JSON.stringify(candidate).length).toBeLessThanOrEqual(256 * 1024);
-    const errors = errorsOf(candidate);
-    expect(errors.length).toBeGreaterThan(30_000);
-    const answers = await positionedErrorsWithin(candidate, errors, 30_000);
-    expect(answers).toHaveLength(errors.length);
+    const { errors, answers } = await positionedErrorsWithin(candidate, 30_000);
+    expect(errors).toBeGreaterThan(30_000);
+    expect(answers).toBe(errors);
   }, 60_000);
 
   it('answers the recognised path for a name that thousands of places share', () => {
