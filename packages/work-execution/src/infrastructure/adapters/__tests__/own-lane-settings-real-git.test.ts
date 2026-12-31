@@ -2,11 +2,12 @@
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { AgyEditTransferAdapter } from '../AgyEditTransferAdapter.adapter.js';
 import { AttemptArtifactAdapter } from '../AttemptArtifactAdapter.adapter.js';
 import { AttemptReviewLocator } from '../AttemptReviewLocator.helper.js';
+import { ownRepositoryIsReadable } from '../GitClonePinning.helper.js';
 import { LaneDiffCheckAdapter } from '../LaneDiffCheckAdapter.adapter.js';
 import { LaneEditSaveAdapter } from '../LaneEditSaveAdapter.adapter.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
@@ -14,6 +15,7 @@ import { looseObject, adapter, commitFile, git } from './lane-repository-fixture
 import { LANE_HOST, RUN, ownLane, storesFor, type OwnLaneEnv } from './own-lane-cleanup-fixture.js';
 
 vi.setConfig({ testTimeout: 120_000 });
+afterEach(() => { vi.unstubAllEnvs(); });
 
 type Lane = OwnLaneEnv & { readonly head: string; readonly mark: string };
 const SCRIPT = path.resolve(import.meta.dirname, '../../../../../../scripts/lane-diff-check.sh');
@@ -88,6 +90,21 @@ const SETTINGS: Record<string, { readonly set: (lane: Lane, run: string) => void
       rmSync(path.join(l.lane, '.git/index'));
     },
     control: (l) => { try { git(l.lane, 'status'); } catch { /* no such host */ } },
+  },
+  // No key names a program here: the remote's address alone picks the helper that git looks for in PATH.
+  'fetch from a named remote': {
+    set: (l, run) => {
+      const bin = path.join(l.root, 'bin');
+      mkdirSync(bin);
+      writeFileSync(path.join(bin, 'git-remote-mark'), `#!/bin/sh\n${run}\nexit 1\n`);
+      chmodSync(path.join(bin, 'git-remote-mark'), 0o755);
+      vi.stubEnv('PATH', `${bin}:${process.env['PATH']}`);
+      for (const [key, value] of [['core.repositoryFormatVersion', '1'], ['extensions.partialClone', 'x'], ['remote.x.url', 'mark::x']] as const) {
+        git(l.lane, 'config', key, value);
+      }
+      rmSync(looseObject(l.lane, git(l.lane, 'rev-parse', 'HEAD')), { force: true });
+    },
+    control: (l) => { try { git(l.lane, 'status'); } catch { /* the helper fails */ } },
   },
   'nested repository': { set: (l, run) => { nestedRepository(l, run); }, control: (l) => { git(l.lane, 'status'); } },
   'committed nested repository': {
@@ -219,6 +236,13 @@ describe('settings of a lane repository', () => {
     git(lane.lane, 'config', 'filter.a b.clean', 'cat');
     expect(await PLACES['the diff check']!(lane)).toMatchObject({ outcome: 'error' });
     expect(existsSync(lane.mark)).toBe(false);
+  });
+
+  it.each(['extensions.partialClone', 'remote.x.partialCloneFilter', 'remote.x.promisor'])('does not trust a lane with the key %s', async (key) => {
+    const lane = await laneWith('aliases');
+    expect(await ownRepositoryIsReadable(local, lane.lane, 30_000)).toBe(true);
+    git(lane.lane, 'config', key, 'true');
+    expect(await ownRepositoryIsReadable(local, lane.lane, 30_000)).toBe(false);
   });
 
   it('reads a linked worktree with the settings of its clone, as before', async () => {

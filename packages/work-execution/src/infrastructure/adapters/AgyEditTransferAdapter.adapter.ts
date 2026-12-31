@@ -50,7 +50,7 @@ import {
   type TransferSteps,
 } from "./AgyTransfer.helper.js";
 import { ownRepositoryIsReadable } from "./GitClonePinning.helper.js";
-import { hardenedGitArgv } from "./LaneDiffCheckAdapter.adapter.js";
+import { fromLocalBundle, hardenedGitArgv } from "./LaneDiffCheckAdapter.adapter.js";
 
 /** Cap of the patch brought back from the copy. */
 export const MAX_EDIT_PATCH_BYTES = 4 * 1024 * 1024;
@@ -420,7 +420,7 @@ export class AgyEditTransferAdapter implements AgyEditTransferPort {
     });
     const bundlePath = `${agyDir}/seed.bundle`;
     await writeDecodedFile(this.steps, this.agy, `${agyDir}/seed.b64`, bundlePath, base64);
-    const fetched = await this.exec(this.agy, intoRepo(["fetch", "--quiet", bundlePath, `${ref}:${SEED_BRANCH}`]));
+    const fetched = await this.exec(this.agy, fromLocalBundle(intoRepo(["fetch", "--quiet", bundlePath, `${ref}:${SEED_BRANCH}`])));
     if (fetched.exitCode !== 0) return refuse("bundle-rejected");
   }
 

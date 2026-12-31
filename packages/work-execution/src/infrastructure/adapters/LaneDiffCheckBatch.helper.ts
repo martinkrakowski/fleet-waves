@@ -3,7 +3,7 @@
  *
  * The per-call form issues one command (one `ssh` over the ssh executor) per
  * git call: hundreds per evaluation. The batched form runs the same commands
- * with the same hardening (`env GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=<never>
+ * with the same hardening (`env GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=none GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=<never>
  * git --no-replace-objects -C <worktree> <pinned config>`) inside ONE fixed
  * `sh -c` script per round and returns every raw result as a line-oriented
  * record stream; all decisions stay in the adapter. Two rounds exist because
@@ -16,6 +16,7 @@
  * Content is carried base64-encoded so no byte can forge a record.
  */
 
+import { NO_FETCH_GIT_ENV_VARS } from './GitClonePinning.helper.js';
 import { posixQuote } from './SshExecutor.adapter.js';
 
 /** A graft path that never exists (see LaneDiffCheckAdapter). */
@@ -23,13 +24,11 @@ const GRAFT_NEVER = '/nonexistent/fleet-v2-lane-diff-check-no-grafts';
 
 /**
  * A folder with a git folder of its own (never a linked worktree, whose `.git` is a file) is read without what its own
- * settings add: every filter driver is switched off by name, nothing is fetched, and a repository checked out inside
- * it is not entered. A driver name or a path that cannot be passed on safely, and a checked out inner repository,
+ * settings add: every filter driver is switched off by name, and a repository checked out inside it is not entered. A driver name or a path that cannot be passed on safely, and a checked out inner repository,
  * end the round without an answer.
  */
 const OWN_REPOSITORY = String.raw`X=; S=
 if [ -d "$W/.git" ]; then
-  export GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=none
   g config -z --includes --name-only --get-regexp '^filter\..*\.(clean|smudge|process)$' >"$T/f" 2>/dev/null
   [ "$?" -le 1 ] || exit 5
   tr '\0' '\n' <"$T/f" | sed 's/^filter\.//; s/\.[^.]*$//' | sort -u >"$T/d" || exit 5
@@ -55,8 +54,8 @@ function preamble(configArgs: readonly string[]): string {
   return String.raw`W=$1; MODE=$2
 T=$(mktemp -d) || exit 3
 trap 'rm -rf "$T"' EXIT
-g() { env GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=${posixQuote(GRAFT_NEVER)} git --no-replace-objects -C "$W" ${config} $X "$@" </dev/null; }
-gi() { env GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=${posixQuote(GRAFT_NEVER)} git --no-replace-objects -C "$W" ${config} $X "$@"; }
+g() { env ${NO_FETCH_GIT_ENV_VARS.join(' ')} GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=${posixQuote(GRAFT_NEVER)} git --no-replace-objects -C "$W" ${config} $X "$@" </dev/null; }
+gi() { env ${NO_FETCH_GIT_ENV_VARS.join(' ')} GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=${posixQuote(GRAFT_NEVER)} git --no-replace-objects -C "$W" ${config} $X "$@"; }
 emit() { sz=$(wc -c < "$3") || exit 4; sz=$((sz + 0)); base64 < "$3" > "$T/e1" || exit 4; tr -d '\n' < "$T/e1" > "$T/e2" || exit 4; printf '%s %s %s ' "$1" "$2" "$sz" || exit 4; cat "$T/e2" || exit 4; printf '\n' || exit 4; }
 ${OWN_REPOSITORY}`;
 }

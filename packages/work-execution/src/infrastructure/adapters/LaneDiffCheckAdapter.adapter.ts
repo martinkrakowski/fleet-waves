@@ -52,6 +52,7 @@ import type {
 } from "../../domain/lane-diff-check.js";
 import { checkLaneDiff } from "../../domain/lane-diff-check.js";
 import { LANE_DIFF_SECRET_PATTERNS } from "@fleet/shared";
+import { NO_FETCH_GIT_ENV_VARS } from "./GitClonePinning.helper.js";
 import {
   parseBatchOutput,
   roundOneScript,
@@ -128,7 +129,7 @@ const GIT_GRAFT_FILE_NEVER =
 
 /**
  * The full hardened git argv for one command: the replace-ref and grafts
- * overrides, `--no-replace-objects`, `-C <worktree>`, then the pinned config.
+ * overrides, no fetch of any kind, `--no-replace-objects`, `-C <worktree>`, then the pinned config.
  * Shared by the worktree scan and the per-commit range scan, so both run git
  * with exactly the same flags and environment.
  */
@@ -137,6 +138,7 @@ export function hardenedGitArgv(worktreePath: string, argv: readonly string[]): 
     "env",
     "GIT_NO_REPLACE_OBJECTS=1",
     `GIT_GRAFT_FILE=${GIT_GRAFT_FILE_NEVER}`,
+    ...NO_FETCH_GIT_ENV_VARS,
     "git",
     "--no-replace-objects",
     "-C",
@@ -146,10 +148,10 @@ export function hardenedGitArgv(worktreePath: string, argv: readonly string[]): 
   ];
 }
 
-/** Added to a read in a repository of its own, which could otherwise name a place to fetch from. */
-export const OWN_REPOSITORY_ENV = ["GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=none"] as const;
-
-type RangeScan = LaneDiffCommitRangeRequest & { readonly environment: readonly string[] };
+/** A `hardenedGitArgv` command that fetches from a bundle file on its own host, which git counts as the file protocol. */
+export function fromLocalBundle(argv: readonly string[]): string[] {
+  return argv.map((word) => (word === "GIT_ALLOW_PROTOCOL=none" ? "GIT_ALLOW_PROTOCOL=file" : word));
+}
 
 /** SN2: at most this many commits are scanned in one adoption range. */
 export const MAX_RANGE_COMMITS = 50;
@@ -1100,13 +1102,7 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
     ) {
       return { outcome: "error", reason: "invalid-range-commit" };
     }
-    // Only a repository of its own has a git folder here: nothing may be fetched into it for a commit that is missing.
-    const probe = await this.commandExecutor.run(["test", "-d", `${request.worktreePath}/.git`], {});
-    if (probe.error !== undefined || (probe.exitCode !== 0 && probe.exitCode !== 1)) {
-      return { outcome: "error", reason: "lane diff check: could not read the worktree" };
-    }
-    const range: RangeScan = { ...request, environment: probe.exitCode === 0 ? OWN_REPOSITORY_ENV : [] };
-    const list = await this.rangeGit(range, [
+    const list = await this.rangeGit(request.worktreePath, [
       "rev-list",
       "--reverse",
       "--parents",
@@ -1124,20 +1120,19 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
       if (ids.length !== 2 || !RANGE_COMMIT_PATTERN.test(ids[0]) || !RANGE_COMMIT_PATTERN.test(ids[1])) {
         return { outcome: "error", reason: "lane diff check: a commit in the range is not a plain single-parent commit" };
       }
-      const verdict = await this.scanRangeCommit(range, ids[0], ids[1], budget);
+      const verdict = await this.scanRangeCommit(request, ids[0], ids[1], budget);
       if (verdict.outcome !== "clean") return verdict;
     }
     return { outcome: "clean" };
   }
 
   private async rangeGit(
-    { worktreePath, environment }: RangeScan,
+    worktreePath: string,
     argv: readonly string[],
     maxBufferBytes?: number,
   ): Promise<CommandOutcome> {
-    const [env, ...git] = hardenedGitArgv(worktreePath, argv);
     const run = await this.commandExecutor.run(
-      [env, ...environment, ...git],
+      hardenedGitArgv(worktreePath, argv),
       {
         cwd: worktreePath,
         ...(maxBufferBytes !== undefined ? { maxBufferBytes } : {}),
@@ -1156,7 +1151,7 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
 
   /** The content lines of every non-deleted path one commit changed. */
   private async rangeCommitContent(
-    request: RangeScan,
+    request: LaneDiffCommitRangeRequest,
     commit: string,
     changed: Map<string, LaneDiffChangedPath>,
     budget: { bytes: number },
@@ -1165,7 +1160,7 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
     for (const entry of changed.values()) {
       if (entry.status === "deleted") continue;
       const blob = await this.rangeGit(
-        request,
+        request.worktreePath,
         ["cat-file", "blob", `${commit}:${entry.path}`],
         MAX_SCAN_BUFFER_BYTES,
       );
@@ -1183,12 +1178,12 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
 
   /** Scan one commit's own diff against its first parent. */
   private async scanRangeCommit(
-    request: RangeScan,
+    request: LaneDiffCommitRangeRequest,
     commit: string,
     parent: string,
     budget: { bytes: number },
   ): Promise<LaneDiffCommitRangeResult> {
-    const names = await this.rangeGit(request, [
+    const names = await this.rangeGit(request.worktreePath, [
       "diff",
       "--no-color",
       "--no-renames",

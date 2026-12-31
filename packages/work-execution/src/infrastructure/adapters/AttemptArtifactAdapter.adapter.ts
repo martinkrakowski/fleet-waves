@@ -699,6 +699,8 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
   ): Promise<boolean> {
     const result = await executor.run(
       [
+        'env',
+        ...RECORDED_OBJECTS_GIT_ENV_VARS,
         'git',
         '-C',
         worktreePath,
