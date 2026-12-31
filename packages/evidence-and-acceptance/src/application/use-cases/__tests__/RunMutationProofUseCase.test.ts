@@ -4,6 +4,7 @@ import { MUTATION_DIFF_MAX_LENGTH } from '../../../domain/mutation-proof.js';
 import type {
   MutationProofDiffRead,
   MutationProofPort,
+  MutationProofRevertedRunRead,
   MutationProofRunRead,
 } from '../../ports/out/MutationProofPort.out-port.js';
 import {
@@ -65,7 +66,7 @@ interface RevertedCall {
 class StubMutationProofPort implements MutationProofPort {
   diffRead: MutationProofDiffRead | Error = { ok: true, diff: SOURCE_DIFF + TEST_DIFF };
   baselineRead: MutationProofRunRead | Error = { ok: true, run: { result: 'pass', testCount: 3 } };
-  revertedRead: MutationProofRunRead | Error = { ok: true, run: { result: 'fail', testCount: 3 } };
+  revertedRead: MutationProofRevertedRunRead | Error = { ok: true, run: { result: 'fail', testCount: 3 } };
   readonly diffCalls: DiffCall[] = [];
   readonly baselineCalls: BaselineCall[] = [];
   readonly revertedCalls: RevertedCall[] = [];
@@ -86,7 +87,7 @@ class StubMutationProofPort implements MutationProofPort {
     return this.baselineRead;
   }
 
-  async runRevertedTests(request: RevertedCall): Promise<MutationProofRunRead> {
+  async runRevertedTests(request: RevertedCall): Promise<MutationProofRevertedRunRead> {
     this.revertedCalls.push(request);
     if (this.revertedRead instanceof Error) {
       throw this.revertedRead;
@@ -378,7 +379,7 @@ describe('RunMutationProofUseCase', () => {
 
   it('returns mutated-run-failed when runRevertedTests refuses', async () => {
     const port = new StubMutationProofPort();
-    port.revertedRead = { ok: false, reason: 'workspace unavailable' };
+    port.revertedRead = { ok: false, reason: 'run-refused' };
     const useCase = new RunMutationProofUseCase({ port });
 
     const result = await useCase.runMutationProof(request());
@@ -495,7 +496,7 @@ describe('RunMutationProofUseCase', () => {
 
   it('returns mutated-run-failed when the reverted read carries no run', async () => {
     const port = new StubMutationProofPort();
-    port.revertedRead = { ok: true, run: null } as unknown as MutationProofRunRead;
+    port.revertedRead = { ok: true, run: null } as unknown as MutationProofRevertedRunRead;
     const useCase = new RunMutationProofUseCase({ port });
 
     const result = await useCase.runMutationProof(request());
@@ -503,6 +504,91 @@ describe('RunMutationProofUseCase', () => {
     expect(result.verdict).toBe('inconclusive');
     expect(result.reason).toBe('mutated-run-failed');
     expect(result.mutated).toBeNull();
+  });
+
+  it.each([
+    ['an error', { result: 'error', testCount: 3 }, 'mutated-run-broke'],
+    ['a timeout', { result: 'timeout', testCount: 3 }, 'mutated-run-broke'],
+    ['a failure without an executed test', { result: 'fail', testCount: 0 }, 'no-tests-selected'],
+  ] as const)('never proves when the reverted run reports %s', async (_title, run, reason) => {
+    const port = new StubMutationProofPort();
+    port.revertedRead = { ok: true, run };
+    const useCase = new RunMutationProofUseCase({ port });
+
+    const result = await useCase.runMutationProof(request());
+
+    expect(result.verdict).toBe('inconclusive');
+    expect(result.reason).toBe(reason);
+    expect(result.mutated).toEqual(run);
+  });
+
+  it.each([
+    ['an unknown result', { result: 'crashed', testCount: 3 }],
+    ['a fractional test count', { result: 'fail', testCount: 1.5 }],
+    ['a negative test count', { result: 'fail', testCount: -1 }],
+  ])('reads a run with %s as a failed step, never as proof', async (_title, run) => {
+    const read = { ok: true, run } as unknown as MutationProofRunRead;
+    const onBaseline = new StubMutationProofPort();
+    onBaseline.baselineRead = read;
+    const onReverted = new StubMutationProofPort();
+    onReverted.revertedRead = read as MutationProofRevertedRunRead;
+
+    const baseline = await new RunMutationProofUseCase({ port: onBaseline }).runMutationProof(request());
+    const reverted = await new RunMutationProofUseCase({ port: onReverted }).runMutationProof(request());
+
+    expect(baseline).toMatchObject({
+      verdict: 'inconclusive',
+      reason: 'baseline-run-failed',
+      baseline: null,
+    });
+    expect(onBaseline.revertedCalls).toHaveLength(0);
+    expect(reverted).toMatchObject({
+      verdict: 'inconclusive',
+      reason: 'mutated-run-failed',
+      mutated: null,
+    });
+  });
+
+  it('returns mutated-run-failed without a run when the source patch does not revert', async () => {
+    const port = new StubMutationProofPort();
+    port.revertedRead = { ok: false, reason: 'source-patch-not-reverted' };
+    const useCase = new RunMutationProofUseCase({ port });
+
+    const result = await useCase.runMutationProof(request());
+
+    expect(result.verdict).toBe('inconclusive');
+    expect(result.reason).toBe('mutated-run-failed');
+    expect(result.mutated).toBeNull();
+  });
+
+  it.each([
+    ['diffRead', 'diff-read-failed'],
+    ['baselineRead', 'baseline-run-failed'],
+    ['revertedRead', 'mutated-run-failed'],
+  ] as const)('refuses a truthy non-boolean ok in %s', async (step, reason) => {
+    const port = new StubMutationProofPort();
+    Object.assign(port, { [step]: { ...port[step], ok: 'yes' } });
+    const useCase = new RunMutationProofUseCase({ port });
+
+    const result = await useCase.runMutationProof(request());
+
+    expect(result.verdict).toBe('inconclusive');
+    expect(result.reason).toBe(reason);
+  });
+
+  it('returns copies of the runs with the declared fields only', async () => {
+    const baselineRun = { result: 'pass', testCount: 3, log: 'extra' } as const;
+    const revertedRun = { result: 'fail', testCount: 3, log: 'extra' } as const;
+    const port = new StubMutationProofPort();
+    port.baselineRead = { ok: true, run: baselineRun };
+    port.revertedRead = { ok: true, run: revertedRun };
+    const useCase = new RunMutationProofUseCase({ port });
+
+    const result = await useCase.runMutationProof(request());
+
+    expect(result.verdict).toBe('proves');
+    expect(result.baseline).toEqual({ result: 'pass', testCount: 3 });
+    expect(result.mutated).toEqual({ result: 'fail', testCount: 3 });
   });
 
   it('never runs the reverted tests when the port refuses a baseline for a changed diff', async () => {

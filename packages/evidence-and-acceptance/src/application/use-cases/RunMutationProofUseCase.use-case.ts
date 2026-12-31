@@ -104,6 +104,15 @@ function readRequest(input: unknown): RunMutationProofRequest | null {
   }
 }
 
+/** A checked copy of a run's declared fields, or null when either is not usable. */
+function readRun(run: MutationProofTestRun): MutationProofTestRun | null {
+  const { result, testCount } = run;
+  if (result !== 'pass' && result !== 'fail' && result !== 'error' && result !== 'timeout') {
+    return null;
+  }
+  return Number.isSafeInteger(testCount) && testCount >= 0 ? { result, testCount } : null;
+}
+
 interface FailureDetails {
   readonly sourceSections?: number;
   readonly binarySourceSections?: number;
@@ -168,7 +177,7 @@ export class RunMutationProofUseCase {
         worktreePath,
         baseCommit,
       });
-      if (diffRead === null || typeof diffRead !== 'object' || !diffRead.ok) {
+      if (diffRead === null || typeof diffRead !== 'object' || diffRead.ok !== true) {
         return inconclusive('diff-read-failed');
       }
       const diff = diffRead.diff;
@@ -207,22 +216,23 @@ export class RunMutationProofUseCase {
         diff,
         testCommand,
       });
-      if (baselineRead === null || typeof baselineRead !== 'object' || !baselineRead.ok) {
+      if (baselineRead === null || typeof baselineRead !== 'object' || baselineRead.ok !== true) {
         return inconclusive('baseline-run-failed', { sourceSections, binarySourceSections });
       }
-      baseline = baselineRead.run;
-      const testCount =
-        Number.isSafeInteger(baseline.testCount) && baseline.testCount > 0 ? baseline.testCount : 0;
-      if (baseline.result !== 'pass' || testCount === 0) {
+      baseline = readRun(baselineRead.run);
+      if (baseline === null) {
+        return inconclusive('baseline-run-failed', { sourceSections, binarySourceSections });
+      }
+      if (baseline.result !== 'pass' || baseline.testCount === 0) {
         return {
           mode: 'shadow',
           ...judgeMutation(
             sourceSections,
             binarySourceSections,
             baseline.result,
-            testCount,
+            baseline.testCount,
             baseline.result,
-            testCount,
+            baseline.testCount,
           ),
           sourceSections,
           binarySourceSections,
@@ -239,14 +249,21 @@ export class RunMutationProofUseCase {
         sourcePatch: partitioned.sourcePatch,
         testCommand,
       });
-      if (mutatedRead === null || typeof mutatedRead !== 'object' || !mutatedRead.ok) {
+      if (mutatedRead === null || typeof mutatedRead !== 'object' || mutatedRead.ok !== true) {
         return inconclusive('mutated-run-failed', {
           sourceSections,
           binarySourceSections,
           baseline,
         });
       }
-      const mutated: MutationProofTestRun = mutatedRead.run;
+      const mutated = readRun(mutatedRead.run);
+      if (mutated === null) {
+        return inconclusive('mutated-run-failed', {
+          sourceSections,
+          binarySourceSections,
+          baseline,
+        });
+      }
 
       return {
         mode: 'shadow',

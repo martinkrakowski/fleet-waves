@@ -17,8 +17,20 @@
 
 import type { MutationRunResult } from '../../../domain/mutation-proof.js';
 
+/** One finished attempt to run the test command. */
 export interface MutationProofTestRun {
+  /**
+   * - `pass`: the test runner completed and reported no failed test.
+   * - `fail`: the test runner completed and reported at least one failed test.
+   * - `error`: anything else that ended, such as a build or load error, a crash
+   *   or a report that cannot be read. A non-zero exit alone is never `fail`.
+   * - `timeout`: the run was stopped at its time limit.
+   */
   readonly result: MutationRunResult;
+  /**
+   * The number of tests really executed, passed and failed; skipped or only
+   * collected tests do not count. 0 when none ran or the number is not known.
+   */
   readonly testCount: number;
 }
 
@@ -29,6 +41,15 @@ export type MutationProofDiffRead =
 export type MutationProofRunRead =
   | { readonly ok: true; readonly run: MutationProofTestRun }
   | { readonly ok: false; readonly reason: string };
+
+/**
+ * A reverted run, or why there is none. `source-patch-not-reverted`: the patch
+ * did not revert cleanly and completely, so no test was started.
+ * `run-refused`: every other reason, such as a changed worktree.
+ */
+export type MutationProofRevertedRunRead =
+  | { readonly ok: true; readonly run: MutationProofTestRun }
+  | { readonly ok: false; readonly reason: 'source-patch-not-reverted' | 'run-refused' };
 
 export interface MutationProofPort {
   /**
@@ -52,6 +73,9 @@ export interface MutationProofPort {
    * Run the tests in a private copy whose content is exactly `diff` on
    * `baseCommit`, after reverting `sourcePatch` there.
    *
+   * A patch that does not revert cleanly and completely is answered with
+   * `source-patch-not-reverted`, never with a run of a partly reverted copy.
+   *
    * `sourcePatch` is the text source part of `diff`. A binary source edit has
    * no patch to revert and stays in place.
    */
@@ -61,5 +85,5 @@ export interface MutationProofPort {
     readonly diff: string;
     readonly sourcePatch: string;
     readonly testCommand: readonly string[];
-  }): Promise<MutationProofRunRead>;
+  }): Promise<MutationProofRevertedRunRead>;
 }
