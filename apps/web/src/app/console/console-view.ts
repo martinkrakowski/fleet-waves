@@ -588,7 +588,7 @@ export type ConsoleAction =
       readonly target: { readonly type: "attempt"; readonly id: string } | null;
     }
   | { readonly type: "reopened" }
-  | { readonly type: "tail-row" }
+  | { readonly type: "tail-row"; readonly attemptId?: string }
   | { readonly type: "malformed-frame" }
   | { readonly type: "follow"; readonly following: boolean };
 
@@ -651,6 +651,29 @@ function reduceControl(
   return { ...state, runs: { ...state.runs, [id]: runState } };
 }
 
+/**
+ * The `runs` record without one unavailable target, or `runs` itself when
+ * nothing may be cleared: an id left out, an id the page does not follow, or a
+ * target that already reads `ended` or still `running`. An own entry is taken
+ * out through `Object.fromEntries`, so inherited keys stay untouched.
+ */
+function clearUnavailableRun(
+  runs: Readonly<Record<string, TargetRunState>>,
+  id: string | undefined,
+  targets: readonly string[],
+): Readonly<Record<string, TargetRunState>> {
+  if (
+    id === undefined ||
+    !targets.includes(id) ||
+    recordedRunState(runs, id) !== "unavailable"
+  ) {
+    return runs;
+  }
+  return Object.fromEntries(
+    Object.entries(runs).filter(([key]) => key !== id),
+  );
+}
+
 /** What a connection reports; without a configured API there is none. */
 const CONNECTION_ACTIONS: ReadonlySet<ConsoleAction["type"]> = new Set([
   "connect",
@@ -699,7 +722,11 @@ function applyAction(
         newLines: action.following ? 0 : state.newLines,
       };
     case "tail-row":
-      return state.following ? state : { ...state, newLines: state.newLines + 1 };
+      return {
+        ...state,
+        runs: clearUnavailableRun(state.runs, action.attemptId, targets),
+        newLines: state.following ? state.newLines : state.newLines + 1,
+      };
     case "malformed-frame":
       return { ...state, malformedFrames: state.malformedFrames + 1 };
     case "control":

@@ -36,6 +36,7 @@ import {
   type TailBuffer,
   type TailControlFrame,
   type TailEventFrame,
+  type TailRow,
 } from "../../console/console-view";
 import {
   deriveTailPaneState,
@@ -62,6 +63,95 @@ const PHASE_WORDS: Readonly<Record<TailPanePhase, string>> = {
 interface TailSession {
   stream: ConsoleState;
   buffer: TailBuffer;
+}
+
+/**
+ * The controls of the attempt that a reopened source may only be repeating. A
+ * control carries no number, so its place among the rows tells: `here` follows
+ * the old row repeated last, `trailing` follows the attempt's last row. Each
+ * held control accounts for one repetition; any other one is shown.
+ */
+interface ControlReplay {
+  here: TailControlFrame[];
+  trailing: TailControlFrame[];
+}
+
+/** Both are controls of the same target. */
+function isSameControl(held: TailControlFrame, frame: TailControlFrame): boolean {
+  return (
+    held.control === frame.control &&
+    held.reason === frame.reason &&
+    (held.target?.id ?? null) === (frame.target?.id ?? null)
+  );
+}
+
+function isRowOf(row: TailRow, id: string): row is TailEventFrame {
+  return row.type === "tail" && row.attemptId === id;
+}
+
+/** The attempt's controls after the row at `index`, up to its next row. */
+function controlsAfter(
+  rows: readonly TailRow[],
+  id: string,
+  index: number,
+): TailControlFrame[] {
+  const controls: TailControlFrame[] = [];
+  for (const row of rows.slice(index + 1)) {
+    if (isRowOf(row, id)) {
+      break;
+    }
+    if (row.type === "control" && (row.target === null || row.target.id === id)) {
+      controls.push(row);
+    }
+  }
+  return controls;
+}
+
+/** The replay of a stream that was dropped: what it may only repeat. */
+function startControlReplay(
+  rows: readonly TailRow[],
+  id: string,
+): ControlReplay {
+  const last = rows.findLastIndex((row) => isRowOf(row, id));
+  return { here: [], trailing: controlsAfter(rows, id, last) };
+}
+
+/** Moves the replay to the old row just repeated. */
+function followControlReplay(
+  replay: ControlReplay | null,
+  rows: readonly TailRow[],
+  frame: TailEventFrame,
+): void {
+  if (replay === null) {
+    return;
+  }
+  const isRepeated = (row: TailRow): boolean =>
+    isRowOf(row, frame.attemptId) &&
+    row.source === frame.source &&
+    row.seq === frame.seq;
+  const index = rows.findLastIndex(isRepeated);
+  if (index === -1) {
+    // The repeated row is gone from the view, so nothing is held against it.
+    replay.here = [];
+    replay.trailing = [];
+    return;
+  }
+  // What follows the last row is already counted as trailing.
+  const isLast = index === rows.findLastIndex((row) => isRowOf(row, frame.attemptId));
+  replay.here = isLast ? [] : controlsAfter(rows, frame.attemptId, index);
+}
+
+/** Consumes the first held control equal to the frame; false when none is held. */
+function takeSameControl(
+  controls: TailControlFrame[],
+  frame: TailControlFrame,
+): boolean {
+  const index = controls.findIndex((held) => isSameControl(held, frame));
+  if (index === -1) {
+    return false;
+  }
+  controls.splice(index, 1);
+  return true;
 }
 
 export interface LiveTailPaneProps {
@@ -108,6 +198,10 @@ export function LiveTailPane({
     let dropped = false;
     // Without a stored session the browser's own event source runs the stream.
     let native = false;
+    // Held only from a drop until the attempt's first new row, so a reopened
+    // source's repeated controls are not shown twice. Null on the first
+    // connection, where every control is new.
+    let replay: ControlReplay | null = null;
 
     const dispatch = (action: ConsoleAction): void => {
       session.current.stream = reduceConsoleState(
@@ -121,11 +215,17 @@ export function LiveTailPane({
       setHeld({ stream: current.stream, buffer: current.buffer });
     };
     const takeControl = (frame: TailControlFrame): void => {
-      session.current.buffer = appendTailEvent(
-        session.current.buffer,
-        frame,
-        [attemptId],
-      );
+      const repeated =
+        replay !== null &&
+        (takeSameControl(replay.here, frame) ||
+          takeSameControl(replay.trailing, frame));
+      if (!repeated) {
+        session.current.buffer = appendTailEvent(
+          session.current.buffer,
+          frame,
+          [attemptId],
+        );
+      }
       dispatch({
         type: "control",
         control: frame.control,
@@ -144,16 +244,18 @@ export function LiveTailPane({
         return;
       }
       if (!isNewSequence(session.current.buffer, frame)) {
+        followControlReplay(replay, session.current.buffer.rows, frame);
         return;
       }
+      // A new row, not a mere open, shows that the stream works again.
+      replay = null;
       session.current.buffer = appendTailEvent(
         session.current.buffer,
         frame,
         [attemptId],
       );
-      dispatch({ type: "tail-row" });
+      dispatch({ type: "tail-row", attemptId: frame.attemptId });
       publish();
-      // A new row, not a mere open, shows that the stream works again.
       retrySchedule.opened();
     };
     const onFrame = (event: LiveStreamEvent): void => {
@@ -175,6 +277,7 @@ export function LiveTailPane({
     const handleOpen = (): void => {
       // A source that comes back after a drop counts only once it is reopened.
       if (dropped) {
+        replay = startControlReplay(session.current.buffer.rows, attemptId);
         dispatch({ type: "reopened" });
         dropped = false;
       }
@@ -183,6 +286,7 @@ export function LiveTailPane({
     };
     const handleFailure = (reason: LiveStreamFailure): void => {
       dropped = true;
+      replay = startControlReplay(session.current.buffer.rows, attemptId);
       dispatch({ type: "stream-dropped" });
       publish();
       if (native) {
@@ -196,7 +300,14 @@ export function LiveTailPane({
     function openStream(): void {
       const sessionId = readStoredWebSessionId();
       const url = buildTailStreamUrl([attemptId], cursor);
-      if (url === null || (sessionId === null && typeof EventSource === "undefined")) {
+      if (
+        url === null ||
+        (sessionId === null && typeof EventSource === "undefined")
+      ) {
+        // Nothing can be opened, so nothing may read as connecting.
+        dropped = true;
+        dispatch({ type: "stream-dropped" });
+        publish();
         return;
       }
       native = sessionId === null;
@@ -229,6 +340,7 @@ export function LiveTailPane({
         if (inner !== null) {
           closeCurrent();
           dropped = true;
+          replay = startControlReplay(session.current.buffer.rows, attemptId);
           dispatch({ type: "stream-dropped" });
           publish();
         }
@@ -236,6 +348,7 @@ export function LiveTailPane({
       }
       retrySchedule.cancel();
       closeCurrent();
+      replay = startControlReplay(session.current.buffer.rows, attemptId);
       openStream();
     }
     document.addEventListener("visibilitychange", onVisibilityChange);

@@ -6,6 +6,7 @@ import type { JsonObject } from '@fleet/hostd-protocol';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { loadConfig, type ConfigLoadResult } from '../config.js';
 import { createGateListHandler, createGatePollHandler } from '../handlers/gate-read.js';
+import type { ProcessReader } from '../handlers/process-presence.js';
 import { createWorktreeInspectHandler } from '../handlers/worktree-inspect.js';
 import { probeWorktreePath, resolveConfinedWorktree } from '../paths.js';
 import type { VerbHandlerOutcome } from '../session.js';
@@ -391,19 +392,26 @@ describe('gate.list handler', () => {
   }
 
   it('returns entries with lowercase state filtered by key-hash prefix', async () => {
+    // A process that has ended: any fixed number can belong to a living process of the machine.
+    const ended: ProcessReader = {
+      probe: () => { throw Object.assign(new Error('no such process'), { code: 'ESRCH' }); },
+      commandLine: () => null,
+      stat: () => '',
+    };
+    const listing = createGateListHandler({ config: configFor([], stateRoot), processReader: ended });
     const p1 = 'a1b2c3d4e5f6a7b8c9d0e1f2';
     const p2 = 'f2e1d0c9b8a7f6e5d4c3b2a1';
     job(`${p1}-c1`, { meta: `10 ${FUTURE} run-1\n`, pid: '1234\n' });
     job(`${p1}-c2`, { meta: '11 21\n', 'timed-out': '' });
     job(`${p2}-install`, { meta: '12 22 -\n', exit: '0 99 macmac\n' });
     job('not-a-job', { meta: '13 23\n' });
-    const outcome = await handler.handle({ prefixes: [p1] });
+    const outcome = await listing.handle({ prefixes: [p1] });
     fail(outcome);
     expect(outcome.result['entries']).toEqual([
       { jobRef: `${p1}-c1`, state: 'died', start: 10, deadline: FUTURE, runId: 'run-1' },
       { jobRef: `${p1}-c2`, state: 'timed-out', start: 11, deadline: 21, runId: null },
     ]);
-    const all = await handler.handle({ prefixes: [] });
+    const all = await listing.handle({ prefixes: [] });
     fail(all);
     const refs = (all.result['entries'] as Array<{ jobRef: string }>).map((entry) => entry.jobRef);
     expect(refs).toContain(`${p1}-c1`);
