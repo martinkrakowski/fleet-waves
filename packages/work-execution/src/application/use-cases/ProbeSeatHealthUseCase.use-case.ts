@@ -33,7 +33,22 @@ import type {
 /** Minutes a probed key rests before it may be probed again. */
 const PROBE_COOLDOWN_MINUTES = 5;
 const COOLDOWN_MS = PROBE_COOLDOWN_MINUTES * 60_000;
+/** Probes one key may start per UTC day before it rests until the next day. */
+export const PROBE_MAX_PER_KEY_PER_DAY = 24;
 const PROBE_TOOL = 'opencode';
+
+function utcDayOf(timeMs: number): string {
+  return new Date(timeMs).toISOString().slice(0, 10);
+}
+
+/** Probes already counted on the UTC day of `nowMs`; zero on a later day or an unprobed mark. */
+function probesOnDay(mark: SeatHealthMark, lastProbeMs: number | null, nowMs: number): number {
+  if (lastProbeMs === null || (lastProbeMs < nowMs && utcDayOf(lastProbeMs) !== utcDayOf(nowMs))) {
+    return 0;
+  }
+  const count = mark.dailyProbeCount;
+  return count !== undefined && Number.isSafeInteger(count) && count > 0 ? count : 0;
+}
 
 /** The attention body of one marked key: identifiers, the project as subject, a short summary. */
 export interface SeatHealthAttentionBody {
@@ -120,7 +135,7 @@ interface Candidate {
   readonly lastProbeMs: number | null;
 }
 
-/** The marks a probe may try: opencode keys an active catalogue seat builds, outside the cooldown. */
+/** The marks a probe may try: opencode keys an active catalogue seat builds, outside the cooldown and daily cap. */
 function candidatesOf(
   state: SeatHealthState,
   seats: readonly SeatCatalogSeat[],
@@ -140,6 +155,9 @@ function candidatesOf(
     const lastProbeMs = parseIsoInstantMs(mark.lastProbeAtIso ?? '');
     // Either way: a time ahead of a clock that was set back must not rest the key until then.
     if (lastProbeMs !== null && Math.abs(nowMs - lastProbeMs) < COOLDOWN_MS) {
+      continue;
+    }
+    if (probesOnDay(mark, lastProbeMs, nowMs) >= PROBE_MAX_PER_KEY_PER_DAY) {
       continue;
     }
     candidates.push({ mark, seat, parts, lastProbeMs });
@@ -207,12 +225,15 @@ export class ProbeSeatHealthUseCase implements ProbeSeatHealthPort {
       return refused('catalog-unreadable', notices);
     }
     const nowMs = parseIsoInstantMs(nowIso);
-    const chosen = nowMs === null ? null : oldestOf(candidatesOf(state, seats, nowMs, nowIso));
+    if (nowMs === null) {
+      return { outcome: 'none', notices };
+    }
+    const chosen = oldestOf(candidatesOf(state, seats, nowMs, nowIso));
     if (chosen === null) {
       return { outcome: 'none', notices };
     }
     const settledRevision = notices === 'settled' ? state.revision : null;
-    const saved = await this.saveProbeTime(state, chosen.mark.key, nowIso);
+    const saved = await this.saveProbeTime(state, chosen.mark.key, nowIso, nowMs);
     if (saved !== 'saved') {
       return refused(saved, (await this.settle(known, settledRevision)).notices);
     }
@@ -298,11 +319,19 @@ export class ProbeSeatHealthUseCase implements ProbeSeatHealthPort {
     }
   }
 
-  /** The probe time goes first, so a crash cannot probe the key in a loop. */
-  private async saveProbeTime(state: SeatHealthState, key: string, nowIso: string): Promise<Saved> {
-    const marks = state.marks.map((mark) =>
-      mark.key === key ? { ...mark, lastProbeAtIso: nowIso } : mark,
-    );
+  /** The probe time and its daily count go first, so a crash cannot probe the key in a loop. */
+  private async saveProbeTime(state: SeatHealthState, key: string, nowIso: string, nowMs: number): Promise<Saved> {
+    const marks = state.marks.map((mark) => {
+      if (mark.key !== key) {
+        return mark;
+      }
+      const lastProbeMs = parseIsoInstantMs(mark.lastProbeAtIso ?? '');
+      return {
+        ...mark,
+        lastProbeAtIso: nowIso,
+        dailyProbeCount: probesOnDay(mark, lastProbeMs, nowMs) + 1,
+      };
+    });
     return this.save(state.revision, { marks, cleared: state.cleared });
   }
 
