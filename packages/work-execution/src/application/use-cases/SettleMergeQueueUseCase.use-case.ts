@@ -72,20 +72,20 @@ function isOptionalStringOrNull(value: unknown): value is string | null | undefi
 /**
  * The three fields a settlement rests on, and the live head as the sign of a whole answer. The forge
  * adapter decodes and bounds the rest of its answer; nothing else of it is read here, so nothing else
- * can move a row. Anything off-contract is `unread` and changes nothing.
+ * can move a row. An answer for an unknown pull request is not `ok`, so its row stays. Anything off-contract is `unread` and changes nothing.
  */
 function observationOf(answer: unknown): MergeQueuePrObservation {
   if (!isRecord(answer) || answer['outcome'] !== 'ok' || !isMergeHex40(answer['liveHeadSha'])) {
     return { kind: 'unread' };
   }
-  const { prState, mergeCommitOid, mergedAtIso } = answer;
+  const { prState, liveHeadSha: headOid, mergeCommitOid, mergedAtIso } = answer;
   if (prState === 'closed' || prState === 'open') {
     return { kind: prState };
   }
   if (prState !== 'merged' || !isOptionalStringOrNull(mergeCommitOid) || !isOptionalStringOrNull(mergedAtIso)) {
     return { kind: 'unread' };
   }
-  return { kind: 'merged', mergeCommitOid: mergeCommitOid ?? null, mergedAtIso: mergedAtIso ?? null };
+  return { kind: 'merged', headOid: headOid as string, mergeCommitOid: mergeCommitOid ?? null, mergedAtIso: mergedAtIso ?? null };
 }
 
 export class SettleMergeQueueUseCase {

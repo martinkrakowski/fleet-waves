@@ -22,7 +22,13 @@ export const DEFAULT_SETTLE_READS_PER_PASS = 5;
 export const MAX_SETTLE_READS_PER_PASS = 20;
 
 export type MergeQueuePrObservation =
-  | { readonly kind: 'merged'; readonly mergeCommitOid: string | null; readonly mergedAtIso: string | null }
+  | {
+      readonly kind: 'merged';
+      /** The head that was merged: a row for another head is never recorded as merged. */
+      readonly headOid: string;
+      readonly mergeCommitOid: string | null;
+      readonly mergedAtIso: string | null;
+    }
   | { readonly kind: 'closed' }
   | { readonly kind: 'open' }
   | { readonly kind: 'unread' };
@@ -96,6 +102,13 @@ export function selectLiveEntriesForSettlement(
   }
 }
 
+function dropped(record: MergeQueueEntryRecord): MergeQueueSettlementDecision {
+  const built = buildDroppedEntry(record, 'closed');
+  return built.ok
+    ? { action: 'settle', nextRecord: built.record, targetState: 'dropped' }
+    : { action: 'keep', reason: 'invalid-entry' };
+}
+
 /** Decide whether one validated live row moves to `merged` or `dropped`, or stays untouched. */
 export function decideLiveQueueSettlement(
   entry: MergeQueueEntryRecord,
@@ -119,15 +132,18 @@ export function decideLiveQueueSettlement(
         return { action: 'keep', reason: 'open' };
       case 'unread':
         return { action: 'keep', reason: 'unread' };
-      case 'closed': {
-        const built = buildDroppedEntry(record, 'closed');
-        return built.ok
-          ? { action: 'settle', nextRecord: built.record, targetState: 'dropped' }
-          : { action: 'keep', reason: 'invalid-entry' };
-      }
+      case 'closed':
+        return dropped(record);
       case 'merged': {
         if (!isMergeHex40(observation.mergeCommitOid) || !isZonedIsoDateTime(observation.mergedAtIso)) {
           return { action: 'keep', reason: 'missing-merge-audit' };
+        }
+        if (!isMergeHex40(observation.headOid)) {
+          return { action: 'keep', reason: 'unread' };
+        }
+        if (observation.headOid !== record.headOid) {
+          // The pull request is finished, but this row's head is not what was merged.
+          return dropped(record);
         }
         const built = buildExternallyMergedEntry(
           record,

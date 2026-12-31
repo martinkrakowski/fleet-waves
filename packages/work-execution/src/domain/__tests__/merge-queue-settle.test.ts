@@ -53,6 +53,7 @@ function entry(overrides: Partial<MergeQueueEntryRecord> = {}): MergeQueueEntryR
 
 const mergedObservation: MergeQueuePrObservation = {
   kind: 'merged',
+  headOid: HEAD,
   mergeCommitOid: MERGE_OID,
   mergedAtIso: MERGED_AT,
 };
@@ -97,11 +98,11 @@ describe('live merge-queue settlement decider', () => {
     expect(decideLiveQueueSettlement(live, { kind: 'unread' }, isProxy)).toEqual({ action: 'keep', reason: 'unread' });
 
     const incomplete: MergeQueuePrObservation[] = [
-      { kind: 'merged', mergeCommitOid: null, mergedAtIso: MERGED_AT },
-      { kind: 'merged', mergeCommitOid: MERGE_OID, mergedAtIso: null },
-      { kind: 'merged', mergeCommitOid: 'short', mergedAtIso: MERGED_AT },
-      { kind: 'merged', mergeCommitOid: MERGE_OID, mergedAtIso: '2026-11-01 11:00:00' },
-      { kind: 'merged', mergeCommitOid: null, mergedAtIso: null },
+      { kind: 'merged', headOid: HEAD, mergeCommitOid: null, mergedAtIso: MERGED_AT },
+      { kind: 'merged', headOid: HEAD, mergeCommitOid: MERGE_OID, mergedAtIso: null },
+      { kind: 'merged', headOid: HEAD, mergeCommitOid: 'short', mergedAtIso: MERGED_AT },
+      { kind: 'merged', headOid: HEAD, mergeCommitOid: MERGE_OID, mergedAtIso: '2026-11-01 11:00:00' },
+      { kind: 'merged', headOid: HEAD, mergeCommitOid: null, mergedAtIso: null },
     ];
     for (const observation of incomplete) {
       expect(decideLiveQueueSettlement(live, observation, isProxy)).toEqual({
@@ -146,6 +147,17 @@ describe('live merge-queue settlement decider', () => {
         reason: 'invalid-entry',
       });
     }
+  });
+
+  it('never records a merge for a row whose head is not the one that was merged', () => {
+    const live = entry({ state: 'ready', revision: 4 });
+    const otherHead = { kind: 'merged', headOid: 'b'.repeat(40), mergeCommitOid: MERGE_OID, mergedAtIso: MERGED_AT } as const;
+    expect(decideLiveQueueSettlement(live, otherHead, isProxy)).toEqual({
+      action: 'settle',
+      targetState: 'dropped',
+      nextRecord: { ...live, state: 'dropped', reason: 'closed', revision: 5 },
+    });
+    expect(decideLiveQueueSettlement(live, { ...otherHead, headOid: 'short' }, isProxy)).toEqual({ action: 'keep', reason: 'unread' });
   });
 
   it('selects oldest live entries deterministically up to the per-pass cap', () => {
