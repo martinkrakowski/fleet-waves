@@ -49,7 +49,7 @@ import type { WorkspacePort } from '../../application/ports/out/WorkspacePort.ou
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
 import type { ExecutorForRecordedHostResult } from './ExecutorForHost.helper.js';
-import { CLONE_GIT_CONFIG_PINS, CLONE_LOCAL_GIT_ENV_VARS, RECORDED_OBJECTS_GIT_ENV_VARS } from './GitClonePinning.helper.js';
+import { CLONE_GIT_CONFIG_PINS, CLONE_LOCAL_GIT_ENV_VARS, RECORDED_OBJECTS_GIT_ENV_VARS, nestedRepositoryState } from './GitClonePinning.helper.js';
 import { judgeLaneArchiveRoot } from './LaneArchiveRoot.helper.js';
 import { targetIsValid } from './LaneRepositoryAdapter.adapter.js';
 import { LaneRepositoryStop } from './LaneRepositoryGit.helper.js';
@@ -349,6 +349,13 @@ class LaneArchiveRun {
     const { worktreePath } = this.request;
     const env = this.scratchEnv(indexName);
     await this.gitOk(worktreePath, ['read-tree', 'HEAD'], 'read-tree', env);
+    if (this.request.laneRepository !== undefined) {
+      // Every later step would read a repository checked out inside this one with that one's settings.
+      const inner = await nestedRepositoryState(this.executor, worktreePath, COMMAND_TIMEOUT_MS, (_, args) => this.gitArgv(worktreePath, args, env));
+      if (inner !== 'absent') {
+        throw inner === 'present' ? refused('nested-repository') : unknown('nested-repository');
+      }
+    }
     await this.boundPending(env);
     await this.gitOk(worktreePath, ['add', '-A', '--', '.'], 'add', env);
     const inIndex = await this.gitOk(worktreePath, ['ls-files', '-z'], 'list-index');

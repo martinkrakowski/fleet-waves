@@ -13,12 +13,18 @@ import type {
   LaneDiffFinding,
   LaneDiffSecretPattern,
 } from "../../../domain/lane-diff-check.js";
+import type { LaneFolderRecord } from "../../../domain/execution-records.js";
 
 export type { LaneDiffFinding, LaneDiffSecretPattern };
 
 export interface LaneDiffCheckRequest {
   /** The disposable worktree to check. */
   readonly worktreePath: string;
+  /**
+   * What the attempt's record says the folder is; nothing in the folder can say it. An `own` folder without a git
+   * folder of its own gives no answer. Absent when there is no record: read with the care of an `own` folder.
+   */
+  readonly laneFolder?: LaneFolderRecord["form"];
   /** The commit the worktree is compared against (the dispatch base). */
   readonly baseCommit: string;
   /** The frozen brief's allowed path prefixes. */
