@@ -4,6 +4,7 @@ import {
   DEFAULT_GRANT_WARN_DAYS,
   MAX_GRANT_WARN_DAYS,
   evaluateGrantExpiries,
+  readStandingGrantSummaries,
   validateStandingGrantSummary,
 } from '../grant-expiry.js';
 import type {
@@ -282,7 +283,7 @@ describe('evaluateGrantExpiries', () => {
     });
   });
 
-  it('validates a standing grant summary before malformed records reach the evaluator', () => {
+  it('the repository port validates a standing grant summary before malformed records reach the evaluator', () => {
     const valid = grant();
     const validation = validateStandingGrantSummary(valid);
 
@@ -317,6 +318,33 @@ describe('evaluateGrantExpiries', () => {
       NOW,
     );
     expect(evaluation.rows.map((row) => row.grantId)).toEqual(['g-1']);
+  });
+
+  it('hands the evaluator only the summaries the repository port read and validated', () => {
+    const records = [
+      grant({ grantId: 'g-1' }),
+      { ...grant({ grantId: 'g-2' }), scope: 42 },
+      { ...grant({ grantId: 'g-3' }), revoked: 'yes' },
+      null,
+      'not-a-grant',
+    ];
+
+    const summaries = readStandingGrantSummaries(records);
+
+    expect(summaries.map((summary) => summary.grantId)).toEqual(['g-1']);
+    const evaluation = evaluateGrantExpiries(summaries, NOW);
+    expect(evaluation.rows.map((row) => row.grantId)).toEqual(['g-1']);
+  });
+
+  it('never runs a getter on a record the repository port reads', () => {
+    const getter = vi.fn(() => 'g-1');
+    const record: Record<string, unknown> = { ...grant() };
+    Object.defineProperty(record, 'grantId', { enumerable: true, get: getter });
+
+    const validation = validateStandingGrantSummary(record);
+
+    expect(validation).toEqual({ ok: false, code: 'standing-grant-invalid-grant-id' });
+    expect(getter).not.toHaveBeenCalled();
   });
 
   it('carries no key path or key material in a row or a notice', () => {
