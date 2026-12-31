@@ -23,7 +23,7 @@ import {
   reaperRepairKey,
   requestKey,
 } from '../../../domain/lane-run-keys.js';
-import type { AttemptRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
+import type { AttemptRecord, CapacityReservationRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import { LANE_RUN_STOP_KEY_MODES } from '../../../domain/lane-run-keys.js';
 import { ConductorDriverLeaseUnreadableError } from '../../ports/out/ConductorDriverLeasePort.out-port.js';
 import { StateFileUnknownVersionError } from '../../../infrastructure/adapters/file-store.js';
@@ -380,6 +380,64 @@ describe('LaneRunBoardReads.readBoard', () => {
     expect(result.sessionStarts).toHaveLength(1);
     expect(result.truncated).toBe(false);
     expect(result.runsTruncated).toBe(false);
+  });
+
+  it('populates waitingHost in LaneRunBoardReads when a fixing run host is full', async () => {
+    const HOST = 'box-one';
+    const OTHER_WO_ID = 'wo-other-repo';
+    const h = makeHarness({ hostLaneLimits: new Map([[HOST, 1]]) });
+    await h.laneRunRepository.create(runRecord());
+    await h.laneRunJournal.append(laneRunConductEntry(ENTRY_1, RUN_ID, 'fixing', NOW));
+    await h.workOrderRepo.saveWorkOrder(WORK_ORDER);
+    await h.workOrderRepo.saveWorkOrder({
+      ...WORK_ORDER,
+      id: OTHER_WO_ID,
+      repository: 'other/repo',
+      ownedPaths: ['packages/z'],
+    });
+    const runner = {
+      kind: 'opencode' as const,
+      remotePort: 4166,
+      host: null,
+      hostName: HOST,
+      agent: 'lane',
+      model: 'm-1',
+      variant: null,
+    };
+    await h.attemptRepo.saveAttempt(attemptRecord(ATTEMPT_ID, { runner }));
+    await h.attemptRepo.saveAttempt(
+      attemptRecord(ATTEMPT_ID_2, { workOrderId: OTHER_WO_ID, runner: { ...runner, hostName: null } }),
+    );
+    const reservation: CapacityReservationRecord = {
+      id: 'res-held-other',
+      attemptId: ATTEMPT_ID_2,
+      hostId: `${HOST}-h`,
+      slotIndex: 0,
+      held: true,
+      seatTool: 'opencode',
+      hostName: HOST,
+      hostKind: 'opencode',
+      transport: 'ssh',
+      sshAlias: null,
+      port: 4166,
+      worktreePath: null,
+      reservedAtIso: NOW,
+      releasedAtIso: null,
+    };
+    await h.executionJournal.saveCapacityReservation(reservation);
+
+    const result = await h.reads.readBoard({ nowIso: NOW });
+    expect(result.outcome).toBe('listed');
+    if (result.outcome !== 'listed') {
+      return;
+    }
+    expect(result.schedule.rows[0]).toMatchObject({
+      runId: RUN_ID,
+      placement: 'waiting',
+      state: 'fixing',
+      admissionWait: null,
+      waitingHost: HOST,
+    });
   });
 
   it('projects an interrupted intent without a final result as pendingIntent unread or ambiguous', async () => {
