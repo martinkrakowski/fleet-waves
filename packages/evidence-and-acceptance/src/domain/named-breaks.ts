@@ -236,10 +236,210 @@ function validateEntry(value: unknown): { ok: true; spec: NamedBreakSpec } | Nam
   };
 }
 
+const JSON_MAX_DEPTH = 64;
+
+interface JsonCursor {
+  readonly text: string;
+  index: number;
+}
+
+type JsonValueParse =
+  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: false };
+
+const JSON_PARSE_FAILURE = { ok: false } as const;
+
+function skipJsonWhitespace(cursor: JsonCursor): void {
+  while (cursor.index < cursor.text.length) {
+    const char = cursor.text[cursor.index];
+    if (char === ' ' || char === '\t' || char === '\n' || char === '\r') {
+      cursor.index += 1;
+    } else {
+      return;
+    }
+  }
+}
+
+function parseJsonString(cursor: JsonCursor): { ok: true; value: string } | { ok: false } {
+  const { text } = cursor;
+  if (text[cursor.index] !== '"') {
+    return JSON_PARSE_FAILURE;
+  }
+  cursor.index += 1;
+  let value = '';
+  while (cursor.index < text.length) {
+    const char = text[cursor.index];
+    if (char === '"') {
+      cursor.index += 1;
+      return { ok: true, value };
+    }
+    if (char.charCodeAt(0) < 0x20) {
+      return JSON_PARSE_FAILURE;
+    }
+    if (char !== '\\') {
+      value += char;
+      cursor.index += 1;
+      continue;
+    }
+    cursor.index += 1;
+    const escape = text[cursor.index];
+    if (escape === undefined) {
+      return JSON_PARSE_FAILURE;
+    }
+    cursor.index += 1;
+    switch (escape) {
+      case '"':
+      case '\\':
+      case '/':
+        value += escape;
+        break;
+      case 'b':
+        value += '\b';
+        break;
+      case 'f':
+        value += '\f';
+        break;
+      case 'n':
+        value += '\n';
+        break;
+      case 'r':
+        value += '\r';
+        break;
+      case 't':
+        value += '\t';
+        break;
+      case 'u': {
+        const hex = text.slice(cursor.index, cursor.index + 4);
+        if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
+          return JSON_PARSE_FAILURE;
+        }
+        value += String.fromCharCode(parseInt(hex, 16));
+        cursor.index += 4;
+        break;
+      }
+      default:
+        return JSON_PARSE_FAILURE;
+    }
+  }
+  return JSON_PARSE_FAILURE;
+}
+
+function parseJsonNumber(cursor: JsonCursor): { ok: true; value: number } | { ok: false } {
+  const match = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/.exec(
+    cursor.text.slice(cursor.index),
+  );
+  if (match === null) {
+    return JSON_PARSE_FAILURE;
+  }
+  cursor.index += match[0].length;
+  return { ok: true, value: Number(match[0]) };
+}
+
+function parseJsonValue(cursor: JsonCursor, depth: number): JsonValueParse {
+  if (depth > JSON_MAX_DEPTH) {
+    return JSON_PARSE_FAILURE;
+  }
+  const { text } = cursor;
+  const char = text[cursor.index];
+  if (char === '"') {
+    return parseJsonString(cursor);
+  }
+  if (char === '-' || (char !== undefined && char >= '0' && char <= '9')) {
+    return parseJsonNumber(cursor);
+  }
+  if (char === '{') {
+    cursor.index += 1;
+    const object = Object.create(null) as Record<string, unknown>;
+    skipJsonWhitespace(cursor);
+    if (text[cursor.index] === '}') {
+      cursor.index += 1;
+      return { ok: true, value: object };
+    }
+    for (;;) {
+      skipJsonWhitespace(cursor);
+      const key = parseJsonString(cursor);
+      if (!key.ok) {
+        return JSON_PARSE_FAILURE;
+      }
+      skipJsonWhitespace(cursor);
+      if (text[cursor.index] !== ':') {
+        return JSON_PARSE_FAILURE;
+      }
+      cursor.index += 1;
+      skipJsonWhitespace(cursor);
+      const value = parseJsonValue(cursor, depth + 1);
+      if (!value.ok) {
+        return JSON_PARSE_FAILURE;
+      }
+      object[key.value] = value.value;
+      skipJsonWhitespace(cursor);
+      const separator = text[cursor.index];
+      if (separator === '}') {
+        cursor.index += 1;
+        return { ok: true, value: object };
+      }
+      if (separator !== ',') {
+        return JSON_PARSE_FAILURE;
+      }
+      cursor.index += 1;
+    }
+  }
+  if (char === '[') {
+    cursor.index += 1;
+    const array: unknown[] = [];
+    skipJsonWhitespace(cursor);
+    if (text[cursor.index] === ']') {
+      cursor.index += 1;
+      return { ok: true, value: array };
+    }
+    for (;;) {
+      skipJsonWhitespace(cursor);
+      const value = parseJsonValue(cursor, depth + 1);
+      if (!value.ok) {
+        return JSON_PARSE_FAILURE;
+      }
+      array.push(value.value);
+      skipJsonWhitespace(cursor);
+      const separator = text[cursor.index];
+      if (separator === ']') {
+        cursor.index += 1;
+        return { ok: true, value: array };
+      }
+      if (separator !== ',') {
+        return JSON_PARSE_FAILURE;
+      }
+      cursor.index += 1;
+    }
+  }
+  if (text.startsWith('true', cursor.index)) {
+    cursor.index += 4;
+    return { ok: true, value: true };
+  }
+  if (text.startsWith('false', cursor.index)) {
+    cursor.index += 5;
+    return { ok: true, value: false };
+  }
+  if (text.startsWith('null', cursor.index)) {
+    cursor.index += 4;
+    return { ok: true, value: null };
+  }
+  return JSON_PARSE_FAILURE;
+}
+
 function parseJsonArray(body: string): NamedBreakParseResult {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(body);
+    const cursor: JsonCursor = { text: body, index: 0 };
+    skipJsonWhitespace(cursor);
+    const result = parseJsonValue(cursor, 0);
+    if (!result.ok) {
+      return INVALID_JSON;
+    }
+    skipJsonWhitespace(cursor);
+    if (cursor.index !== body.length) {
+      return INVALID_JSON;
+    }
+    parsed = result.value;
   } catch {
     return INVALID_JSON;
   }
