@@ -20,6 +20,10 @@ import {
   MergeVerificationAdapter,
   ChainAttentionAdapter,
   ChainRepositoryAdapter,
+  ConductorDriverLeaseAdapter,
+  DriverTakeoverPreflightUseCase,
+  LegacyDriverProbeAdapter,
+  LocalExecutor,
   RefreshChainsUseCase,
   RunDaemonTickUseCase,
   TrainHealthAttentionAdapter,
@@ -32,10 +36,12 @@ import {
   computeCallBudget,
   isZonedIsoDateTime,
   mergeQueueRepositoryDigest,
+  type CommandExecutorPort,
   type DaemonRepositoryRef,
   type GhForgeMergeReadAdapter,
   type GhInvocationResult,
   type InspectDaemonStatusPort,
+  type LegacyDriverProbePort,
   type MergePolicyAnswer,
   type MergePolicyPort,
   type MergePolicySource,
@@ -55,9 +61,59 @@ import {
   type FleetInstallationModel,
   type LoadResult,
 } from '@fleet/installation';
+import {
+  ORCHESTRATOR_REQUEST_STATES,
+  OrchestratorRequestRepositoryAdapter,
+  type OrchestratorRequestState,
+} from '@fleet/operator-coordination';
 
 import { ReplanDigestJob, type ProposeReplanDryRunPort } from '../daemon/replan-digest-job.js';
 import type { FleetCliRuntime, FleetCliRuntimeOptions } from '../composition.js';
+
+/** The pending (non-terminal) orchestrator request states counted by the takeover preflight. */
+const PENDING_ORCHESTRATOR_REQUEST_STATES: readonly OrchestratorRequestState[] = ORCHESTRATOR_REQUEST_STATES.filter(
+  (state) => state === 'queued' || state === 'claimed' || state === 'cancel-requested' || state === 'deferred',
+);
+
+export interface CreateDriverTakeoverPreflightInput {
+  readonly stateDir: string;
+  readonly processPattern: string;
+  readonly lockPath: string;
+  readonly nowIso: () => string;
+  readonly executor?: CommandExecutorPort;
+  readonly legacyProbe?: LegacyDriverProbePort;
+  readonly countPendingRequests?: () => Promise<number>;
+}
+
+/**
+ * Read-only driver-takeover preflight composition: every state store is opened
+ * with `readOnly: true` so the check never creates, prepares to write or
+ * quarantines a file, and the legacy probe runs only bounded read commands.
+ */
+export function createDriverTakeoverPreflight(
+  input: CreateDriverTakeoverPreflightInput,
+): DriverTakeoverPreflightUseCase {
+  const { stateDir, processPattern, lockPath, nowIso } = input;
+  const lease = new ConductorDriverLeaseAdapter({ stateDir, readOnly: true });
+  const legacyProbe =
+    input.legacyProbe ??
+    new LegacyDriverProbeAdapter({
+      executor: input.executor ?? new LocalExecutor(),
+      processPattern,
+      lockPath,
+    });
+  const countPendingRequests =
+    input.countPendingRequests ??
+    (async (): Promise<number> => {
+      const requests = new OrchestratorRequestRepositoryAdapter({ stateDir, readOnly: true });
+      const result = await requests.list({ states: PENDING_ORCHESTRATOR_REQUEST_STATES });
+      if (result.outcome !== 'ok' || result.truncated === true) {
+        throw new Error('pending-requests-unavailable');
+      }
+      return result.requests.length;
+    });
+  return new DriverTakeoverPreflightUseCase({ lease, legacyProbe, countPendingRequests, nowIso });
+}
 
 /** The `gh api rate_limit` probe's normal timeout (plan §3.1); the tick deadline can only shorten it. */
 export const FORGE_PROBE_TIMEOUT_MS = 10_000;
@@ -102,6 +158,8 @@ export interface ComposeDaemonInput {
 }
 
 export interface ComposedDaemon {
+  /** The state directory the stores persist under; absent in in-memory mode. */
+  readonly stateDir: string | undefined;
   /** True when the stores persist under a state directory. */
   readonly durable: boolean;
   readonly mergePolicy: MergePolicyPort;
@@ -471,6 +529,7 @@ export function composeDaemon(input: ComposeDaemonInput): ComposedDaemon {
   });
 
   return {
+    stateDir,
     durable,
     mergePolicy,
     pause,
