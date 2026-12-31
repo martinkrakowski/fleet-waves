@@ -1,5 +1,5 @@
 /**
- * DriverTakeoverPreflightUseCase proves, before the platform switches to the
+ * DriverTakeoverPreflightUseCase checks, before the platform switches to the
  * oneshot driver scheduler, that no legacy conductor driver is still in the
  * way: no legacy driver process runs, its lock file is not held and no driver
  * lease of the state directory is still held.
@@ -30,7 +30,11 @@
  * driver lease, so the lease read that follows the probe sees it and the
  * verdict is `lease-held` rather than `clear`.
  *
- * ## What a `clear` verdict proves
+ * ## What a `clear` verdict means
+ *
+ * It holds for the place the legacy probe runs in: the same host, PID namespace
+ * and user as the legacy driver. A driver elsewhere is seen only by its lease,
+ * and a lapsed lease does not say that its holder is gone.
  *
  * `clear` is a reading of the state at the last observation, not a promise
  * about the future. A driver that starts after that last observation is not
@@ -41,8 +45,8 @@
  * claim is refused. A lease this preflight saw as lapsed cannot come back to
  * life by itself either: the lease rules refuse to renew a lapsed lease.
  *
- * The preflight is strictly read-only: it reads the lease, the probe and the
- * backlog, and writes nothing.
+ * The preflight writes nothing itself. The caller hands in a lease adapter opened
+ * read-only, and readers that end by themselves.
  */
 
 import { readConductorDriverLease } from '../../domain/lane-run-lease.js';

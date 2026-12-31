@@ -20,6 +20,14 @@
  * mount), and a wrong match only ever says "held". A row that cannot be read
  * at all is unknown, never "free".
  *
+ * What it can see: the processes and the kernel lock rows of the host, the PID
+ * namespace and the user the executor's commands run in, and only a lock taken
+ * with `flock` or `fcntl`. A driver on another host or in another container, or
+ * one hidden from this user, looks like no driver. Whoever wires the adapter
+ * has to run it where the legacy driver runs, as the same user. The lock file
+ * is always named: its `stat` and the lock table must both be readable, so a
+ * command channel that does not work never reads as "no process".
+ *
  * Nothing but the count and the flag leaves the adapter: no PID, no path, no
  * command line and no stderr text is returned, logged or printed.
  */
@@ -38,8 +46,8 @@ export interface LegacyDriverProbeAdapterOptions {
   readonly executor: CommandExecutorPort;
   /** The pattern `pgrep -f` matches against; it is passed as one argv word. */
   readonly processPattern: string;
-  /** The legacy driver lock file; its lock state is probed when one is named. */
-  readonly lockPath?: string;
+  /** The legacy driver lock file. */
+  readonly lockPath: string;
   /** The wall-clock budget of every command of one probe. */
   readonly timeoutMs?: number;
 }
@@ -175,11 +183,9 @@ export class LegacyDriverProbeAdapter implements LegacyDriverProbePort {
     return countPidLines(run.stdout);
   }
 
-  /** Whether the named lock file is held; false when no lock file is named. */
+  /** Whether the lock file is held. */
   private async probeLock(): Promise<ProbeStep<boolean>> {
-    const lockPath = this.options.lockPath;
-    if (lockPath === undefined) return { ok: true, value: false };
-    const inode = await this.readInode(lockPath);
+    const inode = await this.readInode(this.options.lockPath);
     if (inode === null) return { ok: false, reason: 'lock-probe-failed' };
     const table = await this.readLockTable();
     if (table === null) return { ok: false, reason: 'lock-probe-failed' };

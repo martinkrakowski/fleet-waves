@@ -8,6 +8,9 @@
  * reason for an answer that could not be established. A caller must read
  * `unknown` as "not proven clear" and never as "clear".
  *
+ * It answers for the place the probe runs in (host, PID namespace, user), not
+ * for other hosts or containers.
+ *
  * Nothing but the count and the flag crosses the port: no process command
  * line, no PID, no path and no stderr text.
  */
