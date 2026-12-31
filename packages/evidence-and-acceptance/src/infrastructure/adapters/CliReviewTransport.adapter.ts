@@ -468,7 +468,10 @@ function buildAndValidateCliPrompt(
   if (bytes > maxPromptBytes) {
     const bytesText = String(bytes);
     const maxText = String(maxPromptBytes);
-    throw new Error(`diff too large for a single-turn CLI review: ${bytesText} bytes exceeds ${maxText}`);
+    throw new ReviewTransportError(
+      `diff too large for a single-turn CLI review: ${bytesText} bytes exceeds ${maxText}`,
+      'review-input-unreadable',
+    );
   }
   return { prompt, isAgy, isGrok };
 }

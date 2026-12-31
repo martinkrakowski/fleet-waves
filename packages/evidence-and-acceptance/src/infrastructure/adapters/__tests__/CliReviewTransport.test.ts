@@ -410,9 +410,91 @@ describe('CliReviewTransport', () => {
 
     it('prompt over the max byte cap', async () => {
       const { transport, spawnCalls, scratchDirs } = buildHarness({ maxPromptBytes: 100 });
-      await expect(transport(BASE_REQUEST)).rejects.toThrow(/diff too large for a single-turn CLI review/);
+      const failure = await captureReviewTransportError(transport);
+      expect(failure.code).toBe('review-input-unreadable');
+      expect(failure.message).toMatch(/diff too large for a single-turn CLI review/);
       expect(spawnCalls).toHaveLength(0);
       expect(scratchDirs).toHaveLength(0);
+    });
+
+    it('prompt at exact max byte cap spawns and one byte over refuses with review-input-unreadable', async () => {
+      const { transport: baseline, capturedPrompts } = buildHarness();
+      await baseline(BASE_REQUEST);
+      const exactBytes = Buffer.byteLength(capturedPrompts[0] ?? '', 'utf8');
+      expect(exactBytes).toBeGreaterThan(0);
+
+      const atCap = buildHarness({ maxPromptBytes: exactBytes });
+      expect((await atCap.transport(BASE_REQUEST)).result).toBe('pass');
+      expect(atCap.spawnCalls).toHaveLength(1);
+      expect(atCap.scratchDirs).toHaveLength(1);
+
+      const overCap = buildHarness({ maxPromptBytes: exactBytes - 1 });
+      const failure = await captureReviewTransportError(overCap.transport);
+      expect(failure.code).toBe('review-input-unreadable');
+      expect(failure.message).toBe(
+        `diff too large for a single-turn CLI review: ${exactBytes} bytes exceeds ${exactBytes - 1}`,
+      );
+      expect(overCap.spawnCalls).toHaveLength(0);
+      expect(overCap.scratchDirs).toHaveLength(0);
+    });
+
+    it('multi-byte UTF-8 prompt over max byte cap refuses with review-input-unreadable', async () => {
+      const location = makeLocation({ readDiff: async () => `${DIFF}+${'日'.repeat(500)}\n` });
+      const { transport: baseline, capturedPrompts } = buildHarness({ location });
+      await baseline(BASE_REQUEST);
+      const prompt = capturedPrompts[0] ?? '';
+      const maxPromptBytes = prompt.length;
+      const bytes = Buffer.byteLength(prompt, 'utf8');
+      expect(bytes).toBeGreaterThan(maxPromptBytes);
+
+      const { transport, spawnCalls, scratchDirs } = buildHarness({ location, maxPromptBytes });
+      const failure = await captureReviewTransportError(transport);
+      expect(failure.code).toBe('review-input-unreadable');
+      expect(failure.message).toBe(
+        `diff too large for a single-turn CLI review: ${bytes} bytes exceeds ${maxPromptBytes}`,
+      );
+      expect(spawnCalls).toHaveLength(0);
+      expect(scratchDirs).toHaveLength(0);
+    });
+
+    it('over-cap agy and conductor prompts refuse with review-input-unreadable before scratch dir or spawn', async () => {
+      const variants = [
+        { argvTemplate: GROK_REVIEW_ARGV_TEMPLATE, model: BASE_REQUEST.reviewerModel },
+        { argvTemplate: AGY_REVIEW_ARGV_TEMPLATE, model: 'example-provider/argon-4' },
+      ];
+      const requests: RunIndependentReviewRequest[] = [
+        BASE_REQUEST,
+        { ...BASE_REQUEST, kind: 'brief-check', briefText: '1. Check it.' },
+        { ...BASE_REQUEST, kind: 'code-review' },
+        { ...BASE_REQUEST, kind: 'pre-merge' },
+      ];
+      for (const variant of variants) {
+        for (const base of requests) {
+          const request = { ...base, reviewerModel: variant.model };
+          const { transport: baseline, capturedPrompts } = buildHarness(variant);
+          await baseline(request);
+          const exactBytes = Buffer.byteLength(capturedPrompts[0] ?? '', 'utf8');
+
+          const { transport, spawnCalls, scratchDirs } = buildHarness({
+            ...variant,
+            maxPromptBytes: exactBytes - 1,
+          });
+          let failure: unknown;
+          try {
+            await transport(request);
+          } catch (error) {
+            failure = error;
+          }
+          expect(failure).toBeInstanceOf(ReviewTransportError);
+          const typed = failure as ReviewTransportError;
+          expect(typed.code).toBe('review-input-unreadable');
+          expect(typed.message).toBe(
+            `diff too large for a single-turn CLI review: ${exactBytes} bytes exceeds ${exactBytes - 1}`,
+          );
+          expect(spawnCalls).toHaveLength(0);
+          expect(scratchDirs).toHaveLength(0);
+        }
+      }
     });
   });
 
@@ -858,6 +940,30 @@ describe('CliReviewTransport', () => {
     if (result.outcome === 'unavailable') {
       expect(result.reason).toContain('reviewer model mismatch');
     }
+  });
+
+  it('through IndependentReviewAdapter an over-cap CLI prompt is unavailable with code review-input-unreadable', async () => {
+    const { transport: baseline, capturedPrompts } = buildHarness();
+    await baseline(BASE_REQUEST);
+    const exactBytes = Buffer.byteLength(capturedPrompts[0] ?? '', 'utf8');
+    const { transport, spawnCalls, scratchDirs } = buildHarness({ maxPromptBytes: exactBytes - 1 });
+    const adapter = new IndependentReviewAdapter({ runReview: transport });
+
+    const result = await adapter.runIndependentReview(BASE_REQUEST);
+
+    expect(result).toEqual({
+      outcome: 'unavailable',
+      reason: `diff too large for a single-turn CLI review: ${exactBytes} bytes exceeds ${exactBytes - 1}`,
+      code: 'review-input-unreadable',
+      diagnostic: {
+        exitCode: null,
+        timedOut: false,
+        stderr: 'ReviewTransportError: spawn threw',
+        stdoutEmpty: null,
+      },
+    });
+    expect(spawnCalls).toHaveLength(0);
+    expect(scratchDirs).toHaveLength(0);
   });
 
   it('through IndependentReviewAdapter a one-line answer is unavailable with the one-line reason', async () => {
