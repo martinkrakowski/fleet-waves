@@ -23,8 +23,25 @@ const BASE = 'a'.repeat(40);
 const HEAD = 'b'.repeat(40);
 const HARDENING = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null'];
 
+/** The identity every git call carries, so no commit depends on the host's git config. */
+const GIT_IDENTITY = [
+  '-c', 'user.name=Tester',
+  '-c', 'user.email=tester@example.com',
+  '-c', 'commit.gpgsign=false',
+  '-c', 'user.useConfigOnly=true',
+];
+
+/** The git environment of the fixture repositories: no host config, no inherited git variables. */
+const GIT_ENV: Readonly<Record<string, string>> = {
+  PATH: process.env['PATH'] ?? '/usr/bin:/bin',
+  HOME: process.env['HOME'] ?? os.tmpdir(),
+  TMPDIR: process.env['TMPDIR'] ?? os.tmpdir(),
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_SYSTEM: '/dev/null',
+};
+
 async function git(executor: LocalExecutor, cwd: string, ...args: string[]): Promise<string> {
-  const result = await executor.run(['git', ...args], { cwd });
+  const result = await executor.run(['git', ...GIT_IDENTITY, ...args], { cwd, env: GIT_ENV });
   if (result.exitCode !== 0) {
     throw new Error(`git ${args.join(' ')} failed: ${result.stderr.trim()}`);
   }
@@ -41,15 +58,11 @@ describe('AttemptArtifactAdapter.readChangedPaths', () => {
       await fs.mkdir(subDir);
       await fs.mkdir(superDir);
       await git(executor, subDir, 'init', '-q');
-      await git(executor, subDir, 'config', 'user.email', 'tester@example.com');
-      await git(executor, subDir, 'config', 'user.name', 'Tester');
       await fs.writeFile(join(subDir, 'a.txt'), 'one\n');
       await git(executor, subDir, 'add', 'a.txt');
       await git(executor, subDir, 'commit', '-qm', 'initial');
 
       await git(executor, superDir, 'init', '-q');
-      await git(executor, superDir, 'config', 'user.email', 'tester@example.com');
-      await git(executor, superDir, 'config', 'user.name', 'Tester');
       await fs.writeFile(join(superDir, 'top.txt'), 'top\n');
       await git(executor, superDir, 'add', 'top.txt');
       await git(executor, superDir, 'commit', '-qm', 'base');
