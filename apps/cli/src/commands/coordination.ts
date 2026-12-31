@@ -6,6 +6,8 @@ import { join } from 'node:path';
 
 import {
   COORDINATION_KINDS,
+  DEFAULT_GRANT_WARN_DAYS,
+  MAX_GRANT_WARN_DAYS,
   RELEASE_GRANT_DIGEST_PREFIX,
   SHADOW_IMPORT_ACTION_SCOPE,
   SHADOW_IMPORT_DIGEST_PREFIX,
@@ -24,10 +26,16 @@ import {
   shadowImportDigestPayload,
   buildPreSignShadowImportPlan,
   buildSignableDecisionFields,
+  evaluateGrantExpiries,
   parseSignDecisionInput,
 } from '@fleet/operator-coordination';
 import { forgeActionScope } from '@fleet/work-execution';
-import type { AttentionItemState, RequestScopedDecisionResult } from '@fleet/operator-coordination';
+import type {
+  AttentionItemState,
+  CoordinationRequestRecord,
+  RequestScopedDecisionResult,
+  StandingGrantSummary,
+} from '@fleet/operator-coordination';
 import {
   str,
   optStr,
@@ -265,6 +273,43 @@ export const coordinationCommands: Readonly<Record<string, CommandHandler>> = {
       rt.coordination.inspectOutstandingCoordination.inspectOutstandingCoordination({
         projectId: optStr(p, 'projectId'),
       }),
+    // SX27: the read-only standing-grant listing. It reads the coordination
+    // request store, judges every standing grant against a clock with the
+    // pure expiry evaluator and prints grant metadata only — never a key
+    // path, a private key or a signature — and it writes nothing at all.
+    'grants-status': async (p, rt) => {
+      const projectId = readGrantsStatusProject(p);
+      const warnDays = readGrantsStatusWarnDays(p);
+      const evaluatedAtIso = readGrantsStatusNowIso(p);
+      const repository = rt.coordination.coordinationRequestReadRepository;
+      if (repository === undefined) {
+        return { outcome: 'refused', reason: 'state-dir-required' };
+      }
+      let read: Awaited<ReturnType<typeof repository.readRequests>>;
+      try {
+        read = await repository.readRequests(projectId);
+      } catch {
+        // A store that cannot be read is refused, never reported as "no
+        // grants": an empty list would read as a clean slate.
+        return { outcome: 'refused', reason: 'store-unreadable' };
+      }
+      const { summaries, unreadableCount } = collectStandingGrants(read.records);
+      const evaluation = evaluateGrantExpiries(summaries, evaluatedAtIso, warnDays);
+      if (evaluation.problem !== null) {
+        return { outcome: 'refused', reason: evaluation.problem };
+      }
+      return {
+        outcome: 'listed',
+        // A fresh installation has no store file until its first request is
+        // saved; `absent` tells it from a store that holds no grant.
+        store: read.store,
+        evaluatedAtIso,
+        warnDays,
+        unreadableCount: evaluation.unreadableCount + unreadableCount,
+        rows: evaluation.rows,
+        notices: evaluation.notices,
+      };
+    },
     'revoke-grant': async (p, rt) =>
       rt.coordination.requestScopedDecision.revokeOwnerGrant({
         grantId: optStr(p, 'grantId') ?? str(p, 'grant-id'),
@@ -344,6 +389,172 @@ export const coordinationCommands: Readonly<Record<string, CommandHandler>> = {
       };
     },
 };
+
+/**
+ * The standing-grant states that still permit something: `approved`,
+ * `executing` and `expired` are listed as standing grants.
+ */
+const STANDING_GRANT_STATES: ReadonlySet<string> = new Set([
+  'approved',
+  'executing',
+  'expired',
+]);
+
+/**
+ * The states whose grant permits nothing any more: `declined`, `cancelled`
+ * and `completed` are listed as revoked.
+ */
+const REVOKED_GRANT_STATES: ReadonlySet<string> = new Set([
+  'declined',
+  'cancelled',
+  'completed',
+]);
+
+/**
+ * The states that are no standing grant yet: `proposed` and
+ * `awaiting-decision` are left out of the listing.
+ */
+const PENDING_GRANT_STATES: ReadonlySet<string> = new Set([
+  'proposed',
+  'awaiting-decision',
+]);
+
+/** How one stored request's state reads as a standing grant. */
+type GrantStateReading = 'standing' | 'revoked' | 'skipped' | 'unreadable';
+
+/**
+ * How a stored request's state reads as a standing grant. The closed set of
+ * coordination states is the domain's; `unknown` and anything outside it are
+ * no readable state, so they are counted instead of being mapped.
+ */
+function readGrantState(state: unknown): GrantStateReading {
+  if (typeof state !== 'string') return 'unreadable';
+  if (STANDING_GRANT_STATES.has(state)) return 'standing';
+  if (REVOKED_GRANT_STATES.has(state)) return 'revoked';
+  if (PENDING_GRANT_STATES.has(state)) return 'skipped';
+  return 'unreadable';
+}
+
+/**
+ * The project the standing-grant listing is narrowed to, or undefined for
+ * every project. A given id is trimmed and must be a plain project id; a
+ * hostile one is a usage error, refused before the store is read.
+ *
+ * The value is read as text and never coerced into it: a project id is a
+ * string, and a boolean or a number under `--project` is a wrong input type,
+ * not an id to be spelled out. Such a value is refused instead of naming the
+ * project "true", which would list the wrong grants as if they were asked
+ * for.
+ */
+function readGrantsStatusProject(p: Payload): string | undefined {
+  const given = p.project;
+  if (given === undefined) return undefined;
+  if (typeof given !== 'string') {
+    throw new CliUsageError("grants-status: '--project' must be a text value");
+  }
+  const projectId = given.trim();
+  if (!CAPABILITY_GRANT_PROJECT_ID_PATTERN.test(projectId)) {
+    throw new CliUsageError(
+      "grants-status: '--project' must be a project id (letters, digits, . _ -) with no padding",
+    );
+  }
+  return projectId;
+}
+
+/**
+ * The warning window of the standing-grant listing: the default when the flag
+ * is absent, and a strict integer from 1 to `MAX_GRANT_WARN_DAYS` otherwise,
+ * written as a plain decimal without spaces, sign or leading zeros.
+ * A malformed or out-of-range value is a usage error, refused before the
+ * store is read.
+ */
+function readGrantsStatusWarnDays(p: Payload): number {
+  const given = p.warnDays;
+  if (given === undefined) return DEFAULT_GRANT_WARN_DAYS;
+  const warnDays =
+    typeof given === 'number'
+      ? given
+      : typeof given === 'string' && /^[1-9][0-9]{0,2}$/.test(given)
+        ? Number(given)
+        : Number.NaN;
+  if (!Number.isSafeInteger(warnDays) || warnDays < 1 || warnDays > MAX_GRANT_WARN_DAYS) {
+    throw new CliUsageError(
+      `grants-status: '--warn-days' must be an integer from 1 to ${MAX_GRANT_WARN_DAYS}`,
+    );
+  }
+  return warnDays;
+}
+
+/**
+ * The instant the standing grants are judged at: the caller's when it gives
+ * one, the clock otherwise. A malformed instant is a usage error, refused
+ * before the store is read.
+ */
+function readGrantsStatusNowIso(p: Payload): string {
+  const given = optStr(p, 'nowIso');
+  if (given === undefined) {
+    if (p.nowIso === undefined) return new Date().toISOString();
+    throw new CliUsageError(
+      "grants-status: '--now-iso' must be a strict ISO-8601 UTC instant",
+    );
+  }
+  if (!isStrictIsoInstant(given)) {
+    throw new CliUsageError(
+      "grants-status: '--now-iso' must be a strict ISO-8601 UTC instant",
+    );
+  }
+  return given;
+}
+
+/**
+ * The standing grants a list of stored requests holds, and how many records
+ * were no standing grant at all.
+ *
+ * A record is a standing grant when it carries a grant id and its shadow
+ * import coordinates. `approved`, `executing` and `expired` still permit
+ * something; `declined`, `cancelled` and `completed` permit nothing any more
+ * and are listed as revoked; `proposed` and `awaiting-decision` are standing
+ * grants not yet and are left out. A record that is no object, or one whose
+ * state is `unknown` — or outside the closed set of coordination states — is
+ * counted as unreadable instead, so a damaged record never reads as "no
+ * grants".
+ */
+function collectStandingGrants(
+  records: readonly unknown[],
+): {
+  readonly summaries: readonly StandingGrantSummary[];
+  readonly unreadableCount: number;
+} {
+  const summaries: StandingGrantSummary[] = [];
+  let unreadableCount = 0;
+  for (const raw of records) {
+    if (raw === null || typeof raw !== 'object') {
+      unreadableCount += 1;
+      continue;
+    }
+    const record = raw as CoordinationRequestRecord;
+    const grant = record.shadowImportGrant;
+    if (record.grantId === null || grant === undefined) continue;
+    if (grant === null || typeof grant !== 'object') {
+      unreadableCount += 1;
+      continue;
+    }
+    const state = readGrantState(record.state);
+    if (state === 'skipped') continue;
+    if (state === 'unreadable') {
+      unreadableCount += 1;
+      continue;
+    }
+    summaries.push({
+      grantId: record.grantId,
+      scope: record.actionScope,
+      projectId: record.projectId,
+      expiresAtIso: grant.expiresAtIso,
+      revoked: state === 'revoked',
+    });
+  }
+  return { summaries, unreadableCount };
+}
 
 /**
  * The standing shadow import grant's request-decision entry. The request id

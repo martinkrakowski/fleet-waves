@@ -297,6 +297,17 @@ describe('SystemdUserSchedulerAdapter', () => {
     expect(existsSync(missing)).toBe(false);
   });
 
+  it('leaves lockRefusalReason undefined when the unit dir is unusable before locking', async () => {
+    const dir = makeTempDir();
+    const missing = path.join(dir, 'missing-units');
+    const adapter = new SystemdUserSchedulerAdapter({ unitDir: missing });
+    // The lock was never attempted, so there is no refusal reason to report.
+    expect((await adapter.write({ service: SERVICE_TEXT, timer: TIMER_TEXT })).lockRefusalReason)
+      .toBeUndefined();
+    expect((await adapter.remove()).lockRefusalReason).toBeUndefined();
+    expect(existsSync(missing)).toBe(false);
+  });
+
   it('returns unreadable for all 6 units when unitDir is missing or a symlink (OD7a2)', async () => {
     const dir = makeTempDir();
     const missing = path.join(dir, 'missing-units');
@@ -650,12 +661,64 @@ describe('SystemdUserSchedulerAdapter', () => {
           timer: TIMER_TEXT,
           unit: 'driver',
         }),
-      ).resolves.toEqual({ service: 'unreadable', timer: 'unreadable' });
+      ).resolves.toEqual({
+        service: 'unreadable',
+        timer: 'unreadable',
+        lockRefusalReason: 'lock-timeout',
+      });
+      await expect(adapter.remove('driver')).resolves.toEqual({
+        service: 'unreadable',
+        timer: 'unreadable',
+        lockRefusalReason: 'lock-timeout',
+      });
       // Nothing was written: the pair is never half a pair.
       expect(existsSync(path.join(dir, DRIVER_SERVICE_UNIT_KEY))).toBe(false);
       expect(existsSync(path.join(dir, DRIVER_TIMER_UNIT_KEY))).toBe(false);
     } finally {
       holder.stop();
+    }
+  });
+
+  it('answers lock-refused when the lock path cannot be created at all', async () => {
+    const dir = makeTempDir();
+    const lockPath = path.join(dir, SCHEDULER_LOCK_FILE);
+    // The lock file cannot be created at all: the open is refused outright —
+    // not waited for — and the unit files stay untouched. A permission error is
+    // injected rather than set with chmod so the test also holds for root.
+    const realOpen = fsPromises.open.bind(fsPromises);
+    const open = vi.spyOn(fsPromises, 'open').mockImplementation(((
+      target: Parameters<typeof fsPromises.open>[0],
+      ...rest: unknown[]
+    ) => {
+      if (String(target) === lockPath) {
+        const error = new Error('permission denied') as NodeJS.ErrnoException;
+        error.code = 'EACCES';
+        return Promise.reject(error);
+      }
+      return (realOpen as (...args: unknown[]) => Promise<unknown>)(target, ...rest);
+    }) as never);
+    const adapter = new SystemdUserSchedulerAdapter({ unitDir: dir, lockTimeoutMs: 60_000 });
+    try {
+      await expect(
+        adapter.write({
+          service: SERVICE_TEXT,
+          timer: TIMER_TEXT,
+          unit: 'driver',
+        }),
+      ).resolves.toEqual({
+        service: 'unreadable',
+        timer: 'unreadable',
+        lockRefusalReason: 'lock-refused',
+      });
+      await expect(adapter.remove('driver')).resolves.toEqual({
+        service: 'unreadable',
+        timer: 'unreadable',
+        lockRefusalReason: 'lock-refused',
+      });
+      expect(existsSync(path.join(dir, DRIVER_SERVICE_UNIT_KEY))).toBe(false);
+      expect(existsSync(path.join(dir, DRIVER_TIMER_UNIT_KEY))).toBe(false);
+    } finally {
+      open.mockRestore();
     }
   });
 
@@ -672,7 +735,11 @@ describe('SystemdUserSchedulerAdapter', () => {
       const second = adapter.write(pair);
       await delay(100);
       rmSync(dir, { recursive: true, force: true });
-      const unreadable = { service: 'unreadable', timer: 'unreadable' };
+      const unreadable = {
+        service: 'unreadable',
+        timer: 'unreadable',
+        lockRefusalReason: 'lock-refused',
+      };
       await expect(first).resolves.toEqual(unreadable);
       await expect(second).resolves.toEqual(unreadable);
       expect(existsSync(dir)).toBe(false);

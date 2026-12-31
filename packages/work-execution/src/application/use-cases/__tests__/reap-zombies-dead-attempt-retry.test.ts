@@ -2,6 +2,10 @@
 // results, against the real journal store: repeated `ambiguous` results are
 // allowed under one reaper key, the retry budget is three results, and past
 // it the repair writes nothing and waits for a person.
+//
+// An `active` answer is a clear one: the session still works, so it is
+// journaled once as an ambiguous result with its own reason code, it does not
+// spend the retry budget, and a retry appends nothing.
 import { describe, expect, it } from 'vitest';
 
 import type { AttemptRecord } from '../../../domain/execution-records.js';
@@ -91,6 +95,15 @@ const SESSION_GONE: RunnerSessionStatus = {
   artifactsCollected: false,
 };
 
+/** The runner status that says the session still works. */
+const SESSION_ACTIVE: Omit<RunnerSessionStatus, 'settledStart'> = {
+  runnerReachable: 'reachable',
+  workspacePreparation: 'prepared',
+  workerCommand: 'active',
+  completionReceipt: null,
+  artifactsCollected: false,
+};
+
 function makeRunner(): ExecutionRunnerPort {
   return {
     describeCapabilities: () => ({
@@ -118,6 +131,22 @@ function makeReconcile(script: ReconcileAttemptResult[] = []): ReconcileAttemptP
       const next = script[index] ?? { outcome: 'ended', attempt: attemptFixture(request.attemptId), receipt: receiptFor(request.attemptId) };
       index += 1;
       return Promise.resolve(next);
+    },
+  };
+}
+
+/** A reconcile that always answers that the session is still working. */
+function makeAlwaysActiveReconcile(): ReconcileAttemptPort & { calls: string[] } {
+  const calls: string[] = [];
+  return {
+    calls,
+    reconcileAttempt: (request: { attemptId: string }) => {
+      calls.push(request.attemptId);
+      return Promise.resolve({
+        outcome: 'active',
+        attempt: attemptFixture(request.attemptId),
+        status: SESSION_ACTIVE,
+      });
     },
   };
 }
@@ -418,5 +447,83 @@ describe('dead-attempt ambiguous retry bound', () => {
     entries = await harness.journal.listForKey(key);
     expect(entries).toHaveLength(4);
     expect(throwingReconcile.calls).toEqual(['att-1', 'att-1']);
+  });
+});
+
+describe('dead-attempt active answer', () => {
+  it('keeps reconciling a dead attempt past three active answers and completes it when the session ends', async () => {
+    const harness = await baseHarness();
+    harness.reconcile = makeReconcile([
+      { outcome: 'active', attempt: attemptFixture('att-1'), status: SESSION_ACTIVE },
+      { outcome: 'active', attempt: attemptFixture('att-1'), status: SESSION_ACTIVE },
+      { outcome: 'active', attempt: attemptFixture('att-1'), status: SESSION_ACTIVE },
+      { outcome: 'active', attempt: attemptFixture('att-1'), status: SESSION_ACTIVE },
+    ]);
+    const key = keyOf(harness.findingId);
+
+    // The first act journals the active answer and stays ambiguous.
+    const first = await runPass(harness);
+    expect(first.repairs[0]).toMatchObject({ key, outcome: 'ambiguous', reasonCode: 'attempt-active' });
+
+    // Three more active answers do not spend the retry budget.
+    for (const minute of ['10', '20', '30']) {
+      const pass = await runPass(harness, { nowIso: `2026-11-06T12:${minute}:00.000Z` });
+      expect(pass.repairs[0]).toMatchObject({ key, outcome: 'ambiguous', reasonCode: 'attempt-active' });
+    }
+    expect(harness.reconcile.calls).toEqual(['att-1', 'att-1', 'att-1', 'att-1']);
+
+    // The session ends: the repair completes on the next pass.
+    const fifth = await runPass(harness, { nowIso: '2026-11-06T12:40:00.000Z' });
+    expect(fifth.repairs[0]).toMatchObject({ key, outcome: 'completed' });
+    expect(harness.reconcile.calls).toHaveLength(5);
+
+    const entries = await harness.journal.listForKey(key);
+    expect(entries.map((entry) => entry.kind)).toEqual(['intent', 'result', 'result']);
+    expect(entries.map((entry) => entry.outcome)).toEqual([null, 'ambiguous', 'completed']);
+    expect(entries[1]?.reasonCode).toBe('attempt-active');
+  });
+
+  it('writes one intent and one result however often the answer is active', async () => {
+    const harness = await baseHarness();
+    harness.reconcile = makeAlwaysActiveReconcile();
+    const key = keyOf(harness.findingId);
+
+    await runPass(harness);
+    await runPass(harness, { nowIso: '2026-11-06T12:10:00.000Z' });
+    await runPass(harness, { nowIso: '2026-11-06T12:20:00.000Z' });
+
+    // Every pass reconciles, but only the first one journals its answer.
+    expect(harness.reconcile.calls).toEqual(['att-1', 'att-1', 'att-1']);
+    const entries = await harness.journal.listForKey(key);
+    expect(entries.map((entry) => entry.kind)).toEqual(['intent', 'result']);
+    expect(entries[1]).toMatchObject({ outcome: 'ambiguous', reasonCode: 'attempt-active' });
+  });
+
+  it('still stops after three ambiguous answers that are not active', async () => {
+    const harness = await baseHarness();
+    const key = keyOf(harness.findingId);
+    // An earlier active answer is not a spent retry: the other answers are.
+    await seedIntent(harness.journal, key, harness.findingId);
+    await seedAmbiguous(harness.journal, key, 'attempt-active');
+    harness.reconcile = makeReconcile([
+      { outcome: 'unknown', attempt: attemptFixture('att-1'), reason: 'runner-unreachable' },
+      { outcome: 'unknown', attempt: attemptFixture('att-1'), reason: 'runner-unreachable' },
+      { outcome: 'not-found', attemptId: 'att-1' },
+    ]);
+
+    await runPass(harness);
+    await runPass(harness, { nowIso: '2026-11-06T12:10:00.000Z' });
+    await runPass(harness, { nowIso: '2026-11-06T12:20:00.000Z' });
+    expect(harness.reconcile.calls).toEqual(['att-1', 'att-1', 'att-1']);
+
+    const fourth = await runPass(harness, { nowIso: '2026-11-06T12:30:00.000Z' });
+    expect(fourth.repairs[0]).toMatchObject({ key, outcome: 'skipped', reasonCode: 'ambiguous-retries-exhausted' });
+
+    const entries = await harness.journal.listForKey(key);
+    const ambiguous = entries.filter((entry) => entry.kind === 'result' && entry.outcome === 'ambiguous');
+    expect(ambiguous).toHaveLength(4);
+    expect(ambiguous.filter((entry) => entry.reasonCode === 'attempt-active')).toHaveLength(1);
+    // The budget counted the three answers that are not active.
+    expect(ambiguous.filter((entry) => entry.reasonCode !== 'attempt-active')).toHaveLength(3);
   });
 });
