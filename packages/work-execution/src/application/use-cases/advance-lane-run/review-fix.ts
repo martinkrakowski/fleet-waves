@@ -1820,10 +1820,17 @@ async function startReviewInFlight(
 
 const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** The time now, never before the step's own; the step's own when no later one can be read. */
+function currentIsoOf(request: AdvanceLaneRunRequest): string {
+  const current = request.currentNowIso?.();
+  return current !== undefined && Date.parse(current) > Date.parse(request.nowIso) ? current : request.nowIso;
+}
+
 /**
  * The session start of the second review of one step. The first review took the run's turn, so the
  * second waits for its own (the same spacing as every session start) and then goes on without the
- * gate, because its turn is already spent. Null when the turn is still refused: nothing starts.
+ * gate, because its turn is already spent. The first review may have run longer than the spacing, so
+ * the turn is asked for with the time now, not with the time the step began. Null when the turn is still refused: nothing starts.
  */
 async function secondReviewStartOf(
   ctx: AdvanceStepContext,
@@ -1833,12 +1840,13 @@ async function secondReviewStartOf(
   if (startGate === undefined) {
     return request;
   }
-  const asked = startGate.tryStart(request.runId, request.nowIso);
+  const askedIso = currentIsoOf(request);
+  const asked = startGate.tryStart(request.runId, askedIso);
   if (asked.ok) {
     return admitted;
   }
   await (ctx.deps.sleep ?? defaultSleep)(asked.retryAfterMs);
-  const turnIso = new Date(Date.parse(request.nowIso) + asked.retryAfterMs).toISOString();
+  const turnIso = new Date(Date.parse(askedIso) + asked.retryAfterMs).toISOString();
   return startGate.tryStart(request.runId, turnIso).ok ? admitted : null;
 }
 
