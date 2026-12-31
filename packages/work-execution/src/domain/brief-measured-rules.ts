@@ -180,14 +180,12 @@ function checkDependsUnresolved({ briefDepends, notesDepends, resolvedUnitIds }:
 
 /** Whether one command segment runs whole-repository or dependents-wide tests. */
 function runsWideTest(tokens: readonly string[]): boolean {
-  const [launcher, first] = tokens;
-  // A `yarn workspace <name> ...` command is scoped to one package, never wide.
-  if (launcher === 'yarn' && first === 'workspace') {
-    return false;
-  }
-  const rest = launcher === 'yarn' || launcher === 'npx' ? tokens.slice(1) : tokens;
+  const launcher = tokens[0];
+  const { rest, inWorkspace } = stripLauncher(tokens);
   const [program, subcommand, task] = rest;
-  if (launcher === 'yarn' && (program === 'test' || program === 'test:bin' || program === 'test:e2e')) {
+  // A `yarn workspace <name> test ...` command is scoped to one package, never wide; a Turbo task run from a
+  // workspace still runs across the repository and its dependents.
+  if (!inWorkspace && launcher === 'yarn' && (program === 'test' || program === 'test:bin' || program === 'test:e2e')) {
     return true;
   }
   return program === 'turbo' && subcommand === 'run' && task === 'test';

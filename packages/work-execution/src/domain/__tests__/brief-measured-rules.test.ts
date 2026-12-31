@@ -208,6 +208,7 @@ describe('checkMeasuredBriefRules', () => {
       'turbo run test',
       "npx turbo run test --filter='...[origin/main]'",
       'yarn turbo run test --filter=...[origin/main]',
+      'yarn workspace @fleet/cli turbo run test --filter=...[origin/main]',
       'yarn build && yarn test',
       'yarn lint; yarn test:e2e',
     ];
