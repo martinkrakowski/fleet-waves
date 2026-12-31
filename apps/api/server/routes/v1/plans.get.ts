@@ -4,6 +4,15 @@ import { workComposition } from "../../wiring/work/composition";
 import { errorEnvelope, newOperationId, successEnvelope } from "../../wiring/operator/errors";
 import { readQueryRecord } from "../../wiring/http-input";
 
+const QUERY_NAMES: ReadonlySet<string> = new Set(["projectId"]);
+
+// The names as sent: the query parser and `readQueryRecord` drop some of them.
+function hasUnknownQueryName(path: string): boolean {
+  const start = path.indexOf("?");
+  const query = start === -1 ? "" : path.slice(start + 1);
+  return [...new URLSearchParams(query).keys()].some((name) => !QUERY_NAMES.has(name));
+}
+
 /**
  * GET /v1/plans: the read-only lane plans. `projectId` is the only accepted
  * query key; anything else is refused here before the repository is read.
@@ -13,7 +22,7 @@ export default defineEventHandler(async (event: H3Event) => {
   try {
     const query = readQueryRecord(event);
     const keys = Object.keys(query);
-    if (keys.some((key) => key !== "projectId")) {
+    if (hasUnknownQueryName(event.path) || keys.some((key) => !QUERY_NAMES.has(key))) {
       return successEnvelope(operationId, {
         outcome: "refused",
         code: "invalid-request",

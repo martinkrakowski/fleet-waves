@@ -162,14 +162,19 @@ describe("GET /v1/plans route", () => {
   });
 
   it("refuses unknown query keys and invalid or repeated projectId", async () => {
-    const unknownKey = await get("/v1/plans?planId=plan-a");
-    expect(unknownKey.status).toBe(200);
-    expect(unknownKey.body.code).toBe("OK");
-    expect(unknownKey.body.result).toEqual({
-      outcome: "refused",
-      code: "invalid-request",
-      reason: "only projectId is accepted",
-    });
+    for (const path of [
+      "/v1/plans?planId=plan-a",
+      "/v1/plans?nowIso=2000-01-01T00:00:00.000Z",
+    ]) {
+      const unknownKey = await get(path);
+      expect(unknownKey.status).toBe(200);
+      expect(unknownKey.body.code).toBe("OK");
+      expect(unknownKey.body.result).toEqual({
+        outcome: "refused",
+        code: "invalid-request",
+        reason: "only projectId is accepted",
+      });
+    }
 
     for (const path of [
       "/v1/plans?projectId=",
