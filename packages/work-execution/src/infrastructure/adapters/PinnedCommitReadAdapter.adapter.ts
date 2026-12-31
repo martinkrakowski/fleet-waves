@@ -144,7 +144,7 @@ function wholeWordPattern(token: string): string {
 
 /** The order id pattern shared by the git search and the line matcher. */
 function orderIdPattern(id: string): string {
-  return `wo-[a-z0-9-]+-${escapePattern(id.toLowerCase())}-[0-9]{4}[A-Za-z0-9-]*`;
+  return `wo-fleet-v2-${escapePattern(id.toLowerCase())}-[0-9]{4}[A-Za-z0-9-]*`;
 }
 
 /** An anchored `Fleet work order <order>` line for the unit id. */
@@ -453,6 +453,10 @@ export class PinnedCommitReadAdapter implements PinnedCommitReadPort {
     );
     // `grep` exits 1 when nothing matched.
     if (run === null || run.error !== undefined || (run.exitCode !== 0 && run.exitCode !== 1)) {
+      return null;
+    }
+    // `grep` skips a blob it cannot read and names it on stderr only, so any message leaves the answer open.
+    if (run.stderr !== '') {
       return null;
     }
     return run.stdout
