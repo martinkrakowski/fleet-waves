@@ -1,4 +1,5 @@
 import {
+  promises as fsPromises,
   existsSync,
   lstatSync,
   mkdtempSync,
@@ -10,7 +11,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   MAX_STOP_WHEN_RECORDS,
@@ -197,6 +198,31 @@ describe('StopWhenRepositoryAdapter', () => {
     });
     expect(lstatSync(storedFile(linkDir)).isSymbolicLink()).toBe(true);
     expect(readFileSync(targetFile).equals(targetBytes)).toBe(true);
+  });
+
+  it('throws a typed unreadable error when the store read fails with a filesystem error', async () => {
+    const dir = tempDir();
+    writeFileSync(storedFile(dir), JSON.stringify([pendingRecord('stop-io')]));
+    const denied = Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    const lstat = vi.spyOn(fsPromises, 'lstat').mockRejectedValue(denied);
+    try {
+      const adapter = new StopWhenRepositoryAdapter({ stateDir: dir });
+      await expect(adapter.list()).rejects.toMatchObject({
+        name: 'StateFileUnreadableError',
+        detail: 'read failed (EACCES)',
+      });
+      await expect(adapter.add(pendingRecord('stop-io-2'))).rejects.toMatchObject({
+        name: 'StateFileUnreadableError',
+        detail: 'read failed (EACCES)',
+      });
+      const readOnly = new StopWhenRepositoryAdapter({ stateDir: dir, readOnly: true });
+      await expect(readOnly.list()).rejects.toMatchObject({
+        name: 'StateFileUnreadableReadOnlyError',
+        detail: 'read failed (EACCES)',
+      });
+    } finally {
+      lstat.mockRestore();
+    }
   });
 
   it('drops the oldest finished record at the limit and refuses only when every record is pending', async () => {

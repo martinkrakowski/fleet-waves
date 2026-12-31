@@ -28,6 +28,7 @@ import {
   rejectUnreadableStateFile,
   withFileLock,
   writeJsonAtomically,
+  type BoundedStoreReadResult,
 } from './file-store.js';
 
 const STOP_WHEN_FILE = 'stop-when.json';
@@ -86,6 +87,14 @@ function oldestFinishedIndex(records: readonly StopWhenRecord[]): number {
     }
   }
   return oldestIndex;
+}
+
+function errorCode(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null || !('code' in error)) {
+    return undefined;
+  }
+  const code = (error as { code?: unknown }).code;
+  return typeof code === 'string' ? code : undefined;
 }
 
 function applyAdd(
@@ -198,7 +207,17 @@ export class StopWhenRepositoryAdapter implements StopWhenRepositoryPort {
   }
 
   private async readRecordsFromDisk(): Promise<readonly StopWhenRecord[]> {
-    const read = await readBoundedStoreBytes(this.target, STOP_WHEN_MAX_BYTES);
+    let read: BoundedStoreReadResult;
+    try {
+      read = await readBoundedStoreBytes(this.target, STOP_WHEN_MAX_BYTES);
+    } catch (error: unknown) {
+      const code = errorCode(error);
+      const detail = code === undefined ? 'read failed' : `read failed (${code})`;
+      if (this.readOnly) {
+        throw new StateFileUnreadableReadOnlyError(this.target, detail);
+      }
+      throw new StateFileUnreadableError(this.target, null, detail, error, undefined, false);
+    }
     if (read.status === 'missing') {
       return [];
     }
