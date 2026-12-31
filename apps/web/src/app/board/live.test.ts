@@ -382,44 +382,23 @@ describe("loadBoardData", () => {
     expect(inFlight).toBeDefined();
     expect(inFlight.placement).toBe("in-flight");
     expect(inFlight.stepText).toBe("first pass running");
-    expect(inFlight.round).toBe(0);
-    expect(inFlight.seat).toEqual({
-      role: "implementer",
-      model: "model-x",
-      source: "attempt",
-    });
     expect(inFlight.badges).toEqual([{ kind: "owner-item" }]);
-    expect(inFlight.pullRequests[0]).toMatchObject({
-      repository: "acme/app",
-      number: 12,
-      state: "open",
-    });
-    expect(inFlight.reviewCounts).toMatchObject({
-      headSha: "c".repeat(40),
-      major: 1,
-    });
+    expect(Object.keys(inFlight).sort()).toEqual([
+      "badges",
+      "key",
+      "label",
+      "placement",
+      "projectId",
+      "stepText",
+      "tier",
+    ]);
 
     const waiting = result.data.lanesByKey["proj-a/plan-a/L3"];
     expect(waiting.placement).toBe("waiting");
-    expect(waiting.waitingOn).toEqual([
-      {
-        origin: "owner-item",
-        id: "oi-1",
-        kind: "decision",
-        subject: "Choose the approach",
-        sinceIso: "2026-12-20T06:00:00.000Z",
-      },
-    ]);
     expect(waiting.badges).toEqual([{ kind: "owner-item" }]);
 
     const done = result.data.lanesByKey["proj-a/plan-a/L4"];
     expect(done.placement).toBe("done");
-    expect(done.done).toMatchObject({
-      via: "merge-record",
-      repository: "acme/app",
-      number: 7,
-      merger: "fleet",
-    });
 
     expect(result.data.columns.done.hiddenByWindow).toBe(2);
     expect(result.data.columns.done.entries).toEqual([

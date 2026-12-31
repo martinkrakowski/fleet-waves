@@ -10,7 +10,6 @@
 import type { BoardQueryParams } from "../../lib/api/board";
 import type { FleetWebApiClient } from "../../lib/api-client";
 import {
-  MAX_ARRAY_LENGTH,
   snapshotPlainArray,
   snapshotPlainRecord,
 } from "../../lib/plain-snapshot";
@@ -33,11 +32,6 @@ const WORK_BOARD_KEYS = [
   "lanes",
   "columns",
   "ownerItems",
-] as const;
-const POLICY_KEYS = [
-  "forgeStaleMinutes",
-  "declarationTtlMinutes",
-  "doneWindowDays",
 ] as const;
 const SOURCE_KEYS = [
   "source",
@@ -74,53 +68,6 @@ const LANE_KEYS = [
   "firstBlocker",
   "summary",
 ] as const;
-const PLAN_REF_KEYS = ["kind", "projectId", "planId", "laneId"] as const;
-const WORK_ORDER_REF_KEYS = [
-  "kind",
-  "projectId",
-  "workOrderId",
-] as const;
-const DONE_MERGE_KEYS = [
-  "via",
-  "repository",
-  "number",
-  "headSha",
-  "mergedAtIso",
-  "firstSeenAtIso",
-  "merger",
-] as const;
-const DONE_WORK_ORDER_KEYS = [
-  "via",
-  "workOrderId",
-  "recordedAtIso",
-] as const;
-const OWNER_REASON_KEYS = [
-  "origin",
-  "id",
-  "kind",
-  "subject",
-  "sinceIso",
-] as const;
-const SEAT_KEYS = ["role", "model", "source"] as const;
-const REVIEW_COUNTS_KEYS = [
-  "headSha",
-  "result",
-  "blocker",
-  "major",
-  "minor",
-  "nit",
-  "readAtIso",
-] as const;
-const PR_STATUS_KEYS = [
-  "repository",
-  "number",
-  "state",
-  "source",
-  "asOfIso",
-  "ciState",
-  "title",
-  "stale",
-] as const;
 const BADGE_KEYS = [
   "kind",
   "attemptId",
@@ -147,7 +94,6 @@ const BADGE_KEYS = [
   "declaredAtIso",
   "lapsed",
 ] as const;
-const WAIT_COUNTS_KEYS = ["blocked", "unknown", "clear"] as const;
 const COLUMNS_KEYS = [
   "done",
   "waiting",
@@ -197,102 +143,19 @@ export interface BoardSourceReading {
   readonly reason: string | null;
 }
 
-export type BoardLaneRefView =
-  | {
-      readonly kind: "plan";
-      readonly projectId: string;
-      readonly planId: string;
-      readonly laneId: string;
-    }
-  | {
-      readonly kind: "work-order";
-      readonly projectId: string;
-      readonly workOrderId: string;
-    };
-
-export type BoardDoneFactView =
-  | {
-      readonly via: "merge-record";
-      readonly repository: string;
-      readonly number: number;
-      readonly headSha: string;
-      readonly mergedAtIso: string;
-      readonly firstSeenAtIso: string;
-      readonly merger: string;
-    }
-  | {
-      readonly via: "work-order";
-      readonly workOrderId: string;
-      readonly recordedAtIso: string;
-    };
-
-export interface BoardOwnerReasonView {
-  readonly origin: string;
-  readonly id: string;
-  readonly kind: string;
-  readonly subject: string | null;
-  readonly sinceIso: string;
-}
-
-export interface BoardSeatView {
-  readonly role: string | null;
-  readonly model: string | null;
-  readonly source: string;
-}
-
-export interface BoardReviewCountsView {
-  readonly headSha: string;
-  readonly result?: string;
-  readonly blocker: number;
-  readonly major: number;
-  readonly minor: number;
-  readonly nit: number;
-  readonly readAtIso: string;
-}
-
-export interface BoardPrStatusView {
-  readonly repository: string;
-  readonly number: number;
-  readonly state: string;
-  readonly source: string;
-  readonly asOfIso: string | null;
-  readonly ciState: string | null;
-  readonly title: string | null;
-  readonly stale: boolean;
-}
-
 export interface BoardBadgeView {
   readonly kind: string;
 }
 
+/** The fields of a lane the page shows; the rest of a card is not decoded. */
 export interface BoardLaneView {
   readonly key: string;
-  readonly ref: BoardLaneRefView;
   readonly label: string;
   readonly projectId: string;
-  readonly planId: string | null;
-  readonly planStatus: string;
   readonly tier: 0 | 1 | 2 | null;
-  readonly scope: string | null;
-  readonly packages: readonly string[];
-  readonly workOrderIds: readonly string[];
-  readonly started: boolean;
   readonly placement: string;
-  readonly done: BoardDoneFactView | null;
-  readonly waitingOn: readonly BoardOwnerReasonView[];
-  readonly notRead: readonly BoardSourceReading[];
   readonly stepText: string | null;
-  readonly seat: BoardSeatView | null;
-  readonly round: number | null;
-  readonly pullRequests: readonly BoardPrStatusView[];
-  readonly reviewCounts: BoardReviewCountsView | null;
   readonly badges: readonly BoardBadgeView[];
-  readonly waitCounts: {
-    readonly blocked: number;
-    readonly unknown: number;
-    readonly clear: number;
-  };
-  readonly summary: string;
 }
 
 export type BoardDoneEntryView =
@@ -372,11 +235,8 @@ function isCount(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-function readStrings(
-  raw: unknown,
-  maxLength: number = MAX_ARRAY_LENGTH,
-): string[] | null {
-  const items = snapshotPlainArray(raw, maxLength);
+function readStrings(raw: unknown): string[] | null {
+  const items = snapshotPlainArray(raw, MAX_BOARD_LANES);
   if (items === null) return null;
   const strings: string[] = [];
   for (const item of items) {
@@ -393,22 +253,14 @@ function readSource(raw: unknown): BoardSourceReading | null {
   if (!isNullableString(source.repository)) return null;
   if (!isNullableString(source.readAtIso)) return null;
   if (source.status !== "read" && source.status !== "not-read") return null;
-  if (source.reason === undefined || source.reason === null) {
-    return {
-      source: source.source,
-      repository: source.repository,
-      readAtIso: source.readAtIso,
-      status: source.status,
-      reason: null,
-    };
-  }
-  if (!isString(source.reason)) return null;
+  const reason = source.reason ?? null;
+  if (!isNullableString(reason)) return null;
   return {
     source: source.source,
     repository: source.repository,
     readAtIso: source.readAtIso,
     status: source.status,
-    reason: source.reason,
+    reason,
   };
 }
 
@@ -422,188 +274,6 @@ function readSourceList(raw: unknown): BoardSourceReading[] | null {
     sources.push(source);
   }
   return sources;
-}
-
-function readLaneRef(raw: unknown): BoardLaneRefView | null {
-  const plan = snapshotPlainRecord(raw, PLAN_REF_KEYS);
-  if (
-    plan !== null &&
-    plan.kind === "plan" &&
-    isString(plan.projectId) &&
-    isString(plan.planId) &&
-    isString(plan.laneId)
-  ) {
-    return {
-      kind: "plan",
-      projectId: plan.projectId,
-      planId: plan.planId,
-      laneId: plan.laneId,
-    };
-  }
-  const workOrder = snapshotPlainRecord(raw, WORK_ORDER_REF_KEYS);
-  if (
-    workOrder !== null &&
-    workOrder.kind === "work-order" &&
-    isString(workOrder.projectId) &&
-    isString(workOrder.workOrderId)
-  ) {
-    return {
-      kind: "work-order",
-      projectId: workOrder.projectId,
-      workOrderId: workOrder.workOrderId,
-    };
-  }
-  return null;
-}
-
-function readDoneFact(raw: unknown): BoardDoneFactView | null {
-  const merge = snapshotPlainRecord(raw, DONE_MERGE_KEYS);
-  if (merge !== null && merge.via === "merge-record") {
-    if (
-      !isString(merge.repository) ||
-      !isCount(merge.number) ||
-      !isString(merge.headSha) ||
-      !isString(merge.mergedAtIso) ||
-      !isString(merge.firstSeenAtIso) ||
-      !isString(merge.merger)
-    ) {
-      return null;
-    }
-    return {
-      via: "merge-record",
-      repository: merge.repository,
-      number: merge.number,
-      headSha: merge.headSha,
-      mergedAtIso: merge.mergedAtIso,
-      firstSeenAtIso: merge.firstSeenAtIso,
-      merger: merge.merger,
-    };
-  }
-  const workOrder = snapshotPlainRecord(raw, DONE_WORK_ORDER_KEYS);
-  if (
-    workOrder !== null &&
-    workOrder.via === "work-order" &&
-    isString(workOrder.workOrderId) &&
-    isString(workOrder.recordedAtIso)
-  ) {
-    return {
-      via: "work-order",
-      workOrderId: workOrder.workOrderId,
-      recordedAtIso: workOrder.recordedAtIso,
-    };
-  }
-  return null;
-}
-
-function readOwnerReason(raw: unknown): BoardOwnerReasonView | null {
-  const reason = snapshotPlainRecord(raw, OWNER_REASON_KEYS);
-  if (
-    reason === null ||
-    !isString(reason.origin) ||
-    !isString(reason.id) ||
-    !isString(reason.kind) ||
-    !isNullableString(reason.subject) ||
-    !isString(reason.sinceIso)
-  ) {
-    return null;
-  }
-  return {
-    origin: reason.origin,
-    id: reason.id,
-    kind: reason.kind,
-    subject: reason.subject,
-    sinceIso: reason.sinceIso,
-  };
-}
-
-function readOwnerReasons(raw: unknown): BoardOwnerReasonView[] | null {
-  const items = snapshotPlainArray(raw);
-  if (items === null) return null;
-  const reasons: BoardOwnerReasonView[] = [];
-  for (const item of items) {
-    const reason = readOwnerReason(item);
-    if (reason === null) return null;
-    reasons.push(reason);
-  }
-  return reasons;
-}
-
-function readSeat(raw: unknown): BoardSeatView | null {
-  const seat = snapshotPlainRecord(raw, SEAT_KEYS);
-  if (
-    seat === null ||
-    !isNullableString(seat.role) ||
-    !isNullableString(seat.model) ||
-    !isString(seat.source)
-  ) {
-    return null;
-  }
-  return { role: seat.role, model: seat.model, source: seat.source };
-}
-
-function readReviewCounts(raw: unknown): BoardReviewCountsView | null {
-  const counts = snapshotPlainRecord(raw, REVIEW_COUNTS_KEYS);
-  if (
-    counts === null ||
-    !isString(counts.headSha) ||
-    !isCount(counts.blocker) ||
-    !isCount(counts.major) ||
-    !isCount(counts.minor) ||
-    !isCount(counts.nit) ||
-    !isString(counts.readAtIso)
-  ) {
-    return null;
-  }
-  const base = {
-    headSha: counts.headSha,
-    blocker: counts.blocker,
-    major: counts.major,
-    minor: counts.minor,
-    nit: counts.nit,
-    readAtIso: counts.readAtIso,
-  };
-  if (counts.result === undefined) return base;
-  if (!isString(counts.result)) return null;
-  return { ...base, result: counts.result };
-}
-
-function readPrStatus(raw: unknown): BoardPrStatusView | null {
-  const pr = snapshotPlainRecord(raw, PR_STATUS_KEYS);
-  if (
-    pr === null ||
-    !isString(pr.repository) ||
-    !isCount(pr.number) ||
-    !isString(pr.state) ||
-    !isString(pr.source) ||
-    !isNullableString(pr.asOfIso) ||
-    !isNullableString(pr.ciState) ||
-    !isNullableString(pr.title) ||
-    typeof pr.stale !== "boolean"
-  ) {
-    return null;
-  }
-  return {
-    repository: pr.repository,
-    number: pr.number,
-    state: pr.state,
-    source: pr.source,
-    asOfIso: pr.asOfIso,
-    ciState: pr.ciState,
-    title: pr.title,
-    stale: pr.stale,
-  };
-}
-
-function readPrStatuses(raw: unknown): BoardPrStatusView[] | null {
-  const items = snapshotPlainArray(raw);
-  if (items === null) return null;
-  const statuses: BoardPrStatusView[] = [];
-  for (const item of items) {
-    const status = readPrStatus(item);
-    if (status === null) return null;
-    statuses.push(status);
-  }
-  return statuses;
 }
 
 function readBadge(raw: unknown): BoardBadgeView | null {
@@ -624,23 +294,6 @@ function readBadges(raw: unknown): BoardBadgeView[] | null {
   return badges;
 }
 
-function readWaitCounts(raw: unknown): BoardLaneView["waitCounts"] | null {
-  const counts = snapshotPlainRecord(raw, WAIT_COUNTS_KEYS);
-  if (
-    counts === null ||
-    !isCount(counts.blocked) ||
-    !isCount(counts.unknown) ||
-    !isCount(counts.clear)
-  ) {
-    return null;
-  }
-  return {
-    blocked: counts.blocked,
-    unknown: counts.unknown,
-    clear: counts.clear,
-  };
-}
-
 function readTier(value: unknown): 0 | 1 | 2 | null | undefined {
   if (value === null || value === 0 || value === 1 || value === 2) {
     return value;
@@ -652,85 +305,26 @@ function readLaneCard(raw: unknown): BoardLaneView | null {
   const card = snapshotPlainRecord(raw, LANE_KEYS);
   if (card === null) return null;
   const tier = readTier(card.tier);
-  if (tier === undefined) return null;
+  const badges = readBadges(card.badges);
   if (
+    tier === undefined ||
+    badges === null ||
     !isString(card.key) ||
     !isString(card.label) ||
     !isString(card.projectId) ||
-    !isNullableString(card.planId) ||
-    !isString(card.planStatus) ||
-    !isNullableString(card.scope) ||
-    typeof card.started !== "boolean" ||
     !isString(card.placement) ||
-    !isNullableString(card.stepText) ||
-    !isString(card.summary)
+    !isNullableString(card.stepText)
   ) {
     return null;
-  }
-  const ref = readLaneRef(card.ref);
-  const packages = readStrings(card.packages);
-  const workOrderIds = readStrings(card.workOrderIds);
-  const waitingOn = readOwnerReasons(card.waitingOn);
-  const notRead = readSourceList(card.notRead);
-  const pullRequests = readPrStatuses(card.pullRequests);
-  const badges = readBadges(card.badges);
-  const waitCounts = readWaitCounts(card.waitCounts);
-  if (
-    ref === null ||
-    packages === null ||
-    workOrderIds === null ||
-    waitingOn === null ||
-    notRead === null ||
-    pullRequests === null ||
-    badges === null ||
-    waitCounts === null
-  ) {
-    return null;
-  }
-  let done: BoardDoneFactView | null = null;
-  if (card.done !== null) {
-    done = readDoneFact(card.done);
-    if (done === null) return null;
-  }
-  let seat: BoardSeatView | null = null;
-  if (card.seat !== null) {
-    seat = readSeat(card.seat);
-    if (seat === null) return null;
-  }
-  let reviewCounts: BoardReviewCountsView | null = null;
-  if (card.reviewCounts !== null) {
-    reviewCounts = readReviewCounts(card.reviewCounts);
-    if (reviewCounts === null) return null;
-  }
-  let round: number | null = null;
-  if (card.round !== null) {
-    if (!isCount(card.round)) return null;
-    round = card.round;
   }
   return {
     key: card.key,
-    ref,
     label: card.label,
     projectId: card.projectId,
-    planId: card.planId,
-    planStatus: card.planStatus,
     tier,
-    scope: card.scope,
-    packages,
-    workOrderIds,
-    started: card.started,
     placement: card.placement,
-    done,
-    waitingOn,
-    notRead,
     stepText: card.stepText,
-    seat,
-    round,
-    pullRequests,
-    reviewCounts,
     badges,
-    waitCounts,
-    summary: card.summary,
   };
 }
 
@@ -839,8 +433,8 @@ function readColumns(raw: unknown): BoardViewData["columns"] | null {
   }
   const doneEntries = readDoneEntries(done.entries);
   const waitingEntries = readWaitingEntries(waiting.entries);
-  const inFlightKeys = readStrings(inFlight.keys, MAX_BOARD_LANES);
-  const queuedKeys = readStrings(queued.keys, MAX_BOARD_LANES);
+  const inFlightKeys = readStrings(inFlight.keys);
+  const queuedKeys = readStrings(queued.keys);
   if (
     doneEntries === null ||
     waitingEntries === null ||
@@ -896,16 +490,6 @@ function readOwnerItems(raw: unknown): BoardOwnerEntryView[] | null {
   return entries;
 }
 
-function readPolicy(raw: unknown): boolean {
-  const policy = snapshotPlainRecord(raw, POLICY_KEYS);
-  return (
-    policy !== null &&
-    isCount(policy.forgeStaleMinutes) &&
-    isCount(policy.declarationTtlMinutes) &&
-    isCount(policy.doneWindowDays)
-  );
-}
-
 function readBoard(raw: unknown): BoardViewData | null {
   const board = snapshotPlainRecord(raw, WORK_BOARD_KEYS);
   if (board === null) return null;
@@ -913,8 +497,7 @@ function readBoard(raw: unknown): BoardViewData | null {
     board.schemaVersion !== 2 ||
     !isString(board.readAtIso) ||
     !isString(board.doneCutoffIso) ||
-    typeof board.complete !== "boolean" ||
-    !readPolicy(board.policy)
+    typeof board.complete !== "boolean"
   ) {
     return null;
   }
