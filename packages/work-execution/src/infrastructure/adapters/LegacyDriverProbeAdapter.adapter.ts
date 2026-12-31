@@ -81,9 +81,15 @@ function isValidPattern(pattern: unknown): pattern is string {
   return !/[\0\n\r]/.test(pattern);
 }
 
-/** The non-empty lines of a command output. */
+/**
+ * The lines of a command output without trimming or dropping padding: only one
+ * final newline terminator is ignored, so a whitespace-only or padded line stays
+ * visible to the strict validators and fails them.
+ */
 function outputLines(text: string): string[] {
-  return text.split('\n').map((line) => line.trim()).filter((line) => line !== '');
+  if (text === '') return [];
+  const body = text.endsWith('\n') ? text.slice(0, -1) : text;
+  return body.split('\n');
 }
 
 /** The inode a decimal digit string names; null when it names no number. */
@@ -104,13 +110,15 @@ function readRun(result: CommandRunResult | null): RawRun | null {
   return { exitCode, stdout: result.stdout };
 }
 
-/** The count of `pgrep` output lines, when every one of them is a PID. */
+/** The count of `pgrep` output lines, when every one of them is a positive PID. */
 function countPidLines(stdout: string): ProbeStep<number> {
   const rows = outputLines(stdout);
+  if (rows.length === 0) return { ok: false, reason: 'unparsable-output' };
   let count = 0;
   for (const row of rows) {
     if (!PID_LINE.test(row)) return { ok: false, reason: 'unparsable-output' };
-    if (!Number.isSafeInteger(Number(row))) return { ok: false, reason: 'unparsable-output' };
+    const pid = Number(row);
+    if (!Number.isSafeInteger(pid) || pid <= 0) return { ok: false, reason: 'unparsable-output' };
     count += 1;
   }
   return { ok: true, value: count };

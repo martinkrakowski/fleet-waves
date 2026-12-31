@@ -162,4 +162,28 @@ describe('DriverTakeoverPreflightUseCase', () => {
     expect(unreadableNow.verdict).toBe('unknown');
     expect(unreadableNow.lease.status).toBe('unknown');
   });
+
+  it('stays fail-closed when the lease is renewed or a legacy driver starts mid-preflight', async () => {
+    let leaseReads = 0;
+    const renewed = await build({
+      lease: async () => {
+        leaseReads += 1;
+        if (leaseReads === 1) return { version: 1, holderId: HOLDER, fence: 1, leaseUntilIso: EARLIER };
+        return { version: 1, holderId: HOLDER, fence: 2, leaseUntilIso: LATER };
+      },
+    }).execute();
+    expect(renewed.verdict).toBe('lease-held');
+    expect(renewed.lease).toEqual({ status: 'held', holderId: HOLDER, leaseUntilIso: LATER });
+
+    let probeReads = 0;
+    const started = await build({
+      probe: async () => {
+        probeReads += 1;
+        if (probeReads === 1) return { outcome: 'ok', liveProcessCount: 0, lockHeld: false };
+        return { outcome: 'ok', liveProcessCount: 1, lockHeld: false };
+      },
+    }).execute();
+    expect(started.verdict).toBe('legacy-live');
+    expect(started.legacy).toEqual({ status: 'live', liveProcessCount: 1, lockHeld: false });
+  });
 });

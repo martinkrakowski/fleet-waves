@@ -116,14 +116,64 @@ function isReadableLeaseRecord(value: unknown): value is ConductorDriverLeaseRec
   return typeof record.holderId === 'string' && typeof record.leaseUntilIso === 'string';
 }
 
+/**
+ * Two lease readings of one preflight merged fail-closed: any unknown or held
+ * reading outranks a clean one, so a lease renewed between the readings is
+ * still seen as held and never hidden.
+ */
+function mergeLeaseFacts(
+  first: DriverTakeoverLeaseFact,
+  second: DriverTakeoverLeaseFact,
+): DriverTakeoverLeaseFact {
+  if (first.status === 'unknown' || second.status === 'unknown') return UNKNOWN_LEASE;
+  if (first.status === 'held') return first;
+  if (second.status === 'held') return second;
+  if (first.status === 'expired') return first;
+  if (second.status === 'expired') return second;
+  return { status: 'none', holderId: null, leaseUntilIso: null };
+}
+
+/** One legacy probe observation: the probe result and the reported fact. */
+interface LegacyObservation {
+  readonly probe: LegacyDriverProbeResult;
+  readonly fact: DriverTakeoverLegacyFact;
+}
+
+/**
+ * Two legacy probe observations of one preflight merged fail-closed: any
+ * unknown or live observation outranks a clear one, so a driver started
+ * between the observations is still seen and never hidden.
+ */
+function mergeLegacyObservations(first: LegacyObservation, second: LegacyObservation): LegacyObservation {
+  if (first.fact.status === 'unknown' || second.fact.status === 'unknown') {
+    return { probe: UNKNOWN_PROBE, fact: UNKNOWN_LEGACY };
+  }
+  const liveProcessCount = Math.max(first.fact.liveProcessCount ?? 0, second.fact.liveProcessCount ?? 0);
+  const lockHeld = first.fact.lockHeld === true || second.fact.lockHeld === true;
+  const status = liveProcessCount > 0 || lockHeld ? 'live' : 'clear';
+  return {
+    probe: { outcome: 'ok', liveProcessCount, lockHeld },
+    fact: { status, liveProcessCount, lockHeld },
+  };
+}
+
 export class DriverTakeoverPreflightUseCase {
   constructor(private readonly deps: DriverTakeoverPreflightDependencies) {}
 
-  /** Read the three facts and decide; never throws, never writes. */
+  /**
+   * Read the three facts and decide; never throws, never writes. The lease
+   * and the legacy probe are read again after the backlog read and both pairs
+   * are merged fail-closed, so a lease renewed or a driver started between
+   * the readings cannot leave the verdict clear.
+   */
   async execute(): Promise<DriverTakeoverPreflightResult> {
-    const lease = await this.readLease();
-    const legacy = await this.probeLegacyDriver();
+    const firstLease = await this.readLease();
+    const firstLegacy = await this.probeLegacyDriver();
     const pendingRequests = await this.countPendingRequests();
+    const secondLease = await this.readLease();
+    const secondLegacy = await this.probeLegacyDriver();
+    const lease = mergeLeaseFacts(firstLease, secondLease);
+    const legacy = mergeLegacyObservations(firstLegacy, secondLegacy);
     const verdict = decideDriverTakeoverPreflight({
       lease,
       legacyProbe: legacy.probe,
@@ -169,10 +219,7 @@ export class DriverTakeoverPreflightUseCase {
   }
 
   /** The legacy driver probe; unknown when it cannot be established. */
-  private async probeLegacyDriver(): Promise<{
-    readonly probe: LegacyDriverProbeResult;
-    readonly fact: DriverTakeoverLegacyFact;
-  }> {
+  private async probeLegacyDriver(): Promise<LegacyObservation> {
     let result: LegacyDriverProbeResult;
     try {
       result = await this.deps.legacyProbe.probe();

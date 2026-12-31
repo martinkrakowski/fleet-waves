@@ -109,6 +109,29 @@ describe('LegacyDriverProbeAdapter', () => {
       processPattern: PATTERN,
     });
     expect(await unparsable.probe()).toEqual({ outcome: 'unknown', reason: 'unparsable-output' });
+
+    const whitespaceOnly = new LegacyDriverProbeAdapter({
+      executor: executorFor({ pgrep: { exitCode: 0, stdout: ' \n' } }),
+      processPattern: PATTERN,
+    });
+    expect(await whitespaceOnly.probe()).toEqual({ outcome: 'unknown', reason: 'unparsable-output' });
+
+    const zeroPid = new LegacyDriverProbeAdapter({
+      executor: executorFor({ pgrep: { exitCode: 0, stdout: '0\n' } }),
+      processPattern: PATTERN,
+    });
+    expect(await zeroPid.probe()).toEqual({ outcome: 'unknown', reason: 'unparsable-output' });
+
+    const paddedStat = new LegacyDriverProbeAdapter({
+      executor: executorFor({
+        pgrep: { exitCode: 1, stdout: '' },
+        stat: { exitCode: 0, stdout: ' 1455855 \n' },
+        cat: { exitCode: 0, stdout: '' },
+      }),
+      processPattern: PATTERN,
+      lockPath: LOCK_PATH,
+    });
+    expect(await paddedStat.probe()).toEqual({ outcome: 'unknown', reason: 'lock-probe-failed' });
   });
 
   it('finds a held lock by its inode without taking the lock or running flock', async () => {
