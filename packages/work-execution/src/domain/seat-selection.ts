@@ -218,18 +218,20 @@ export function selectSeat(input: {
   const seenReasons = new Set<StopReasonValue>();
   let lastIndex = -1;
   for (const entry of input.history) {
+    // A stored index outside the plan (negative, fractional, too large) is ignored, never trusted.
+    if (
+      entry.seatIndex === null ||
+      !Number.isInteger(entry.seatIndex) ||
+      entry.seatIndex < 0 ||
+      entry.seatIndex >= seats.length
+    ) {
+      continue;
+    }
     seenReasons.add(entry.stopReason);
     if (entry.model !== null && MODEL_REFUSAL_CLASSES.includes(entry.stopReason)) {
       refusedModels.set(entry.model.trim(), entry.stopReason);
     }
-    // A stored index outside the plan (negative, fractional, too large) is ignored, never trusted.
-    if (
-      entry.role === input.role &&
-      entry.seatIndex !== null &&
-      Number.isInteger(entry.seatIndex) &&
-      entry.seatIndex >= 0 &&
-      entry.seatIndex < seats.length
-    ) {
+    if (entry.role === input.role) {
       lastIndex = entry.seatIndex;
       if (input.role === 'first-pass' && entry.stopReason === 'no-commit') {
         noOp.add(entry.seatIndex);

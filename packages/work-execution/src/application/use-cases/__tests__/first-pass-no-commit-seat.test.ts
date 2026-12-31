@@ -175,6 +175,31 @@ describe('zero-commit first-pass seats', () => {
         ineligibleSeatIds: ['free-a'],
       });
       expect(withInvalid).toEqual(withoutHistory);
+      const withRefusedModel = selectSeat({
+        plan: MIXED_PLAN,
+        role: 'first-pass',
+        history: [{ ...firstPassHistory(seatIndex), stopReason: 'rate-limited' }],
+        ineligibleSeatIds: ['free-a'],
+      });
+      expect(withRefusedModel).toEqual(withoutHistory);
+    }
+
+    const fallbackPlan = SeatPlan.create({
+      version: 1,
+      'first-pass': [
+        { id: 'paid-a', model: 'model-a', tool: 'opencode' },
+        { id: 'fallback-a', model: 'model-fallback', tool: 'opencode', on: ['rate-limited'] },
+      ],
+      fix: [{ id: 'fix-a', model: 'model-fa', tool: 'opencode' }],
+      review: [{ id: 'rv-1', model: 'review-x', tool: 'review-cli' }],
+    }).value!;
+    for (const seatIndex of [-1, 0.5, 2, 99]) {
+      const withInvalidTrigger = selectSeat({
+        plan: fallbackPlan,
+        role: 'first-pass',
+        history: [{ ...firstPassHistory(seatIndex), stopReason: 'rate-limited' }],
+      });
+      expect(withInvalidTrigger).toMatchObject({ ok: true, role: 'first-pass', seatIndex: 0 });
     }
 
     expect(
