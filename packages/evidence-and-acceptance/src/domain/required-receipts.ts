@@ -45,6 +45,8 @@ function rule(
   return { tier, kind, isChainHead, required };
 }
 
+// A combination the table does not name is not configured: it requires the deep
+// seat rather than nothing, so an omission can never read as a satisfied receipt.
 export const DEFAULT_RECEIPT_POLICY: readonly ReceiptPolicyRule[] = [
   rule(0, 'brief-check', false, []),
   rule(0, 'brief-check', true, []),
@@ -53,9 +55,7 @@ export const DEFAULT_RECEIPT_POLICY: readonly ReceiptPolicyRule[] = [
   rule(0, 'pre-merge', false, []),
   rule(0, 'pre-merge', true, []),
   rule(1, 'brief-check', false, [{ kind: 'brief-check', seatClass: 'standard' }]),
-  rule(1, 'brief-check', true, [{ kind: 'brief-check', seatClass: 'standard' }]),
   rule(1, 'code-review', false, [{ kind: 'code-review', seatClass: 'standard' }]),
-  rule(1, 'code-review', true, [{ kind: 'code-review', seatClass: 'standard' }]),
   rule(1, 'pre-merge', false, [{ kind: 'pre-merge', seatClass: 'standard' }]),
   rule(1, 'pre-merge', true, [{ kind: 'pre-merge', seatClass: 'standard' }]),
   rule(2, 'brief-check', false, [{ kind: 'brief-check', seatClass: 'deep' }]),
@@ -73,39 +73,8 @@ function specKey(spec: RequiredReceiptSpec): string {
   return `${spec.kind}\u0000${spec.seatClass}`;
 }
 
-export function requiredReceipts(
-  tier: ReviewTier,
-  kind: ReviewReceiptKind,
-  isChainHead: boolean,
-  policy: readonly ReceiptPolicyRule[] = DEFAULT_RECEIPT_POLICY,
-): readonly RequiredReceiptSpec[] {
-  if (!Array.isArray(policy)) {
-    return [{ kind, seatClass: 'deep' }];
-  }
-  const seen = new Set<string>();
-  const required: RequiredReceiptSpec[] = [];
-  let matched = false;
-  for (const entry of policy) {
-    if (
-      entry === null ||
-      typeof entry !== 'object' ||
-      entry.tier !== tier ||
-      entry.kind !== kind ||
-      entry.isChainHead !== isChainHead ||
-      !Array.isArray(entry.required)
-    ) {
-      continue;
-    }
-    matched = true;
-    for (const spec of entry.required) {
-      const key = specKey(spec);
-      if (!seen.has(key)) {
-        seen.add(key);
-        required.push({ kind: spec.kind, seatClass: spec.seatClass });
-      }
-    }
-  }
-  return matched ? required : [{ kind, seatClass: 'deep' }];
+function failClosed(kind: ReviewReceiptKind): readonly RequiredReceiptSpec[] {
+  return [{ kind, seatClass: 'deep' }];
 }
 
 function isStringRecord(value: unknown, fields: readonly string[]): boolean {
@@ -120,19 +89,86 @@ function isStringField(value: unknown): boolean {
   return typeof value === 'string';
 }
 
+function isSpec(value: unknown): value is RequiredReceiptSpec {
+  return isStringRecord(value, ['kind', 'seatClass']);
+}
+
+// A hole in a list reads as undefined when the list is walked, and no field
+// check can see it, so the density of a list is checked before its entries.
+function isDenseList(list: readonly unknown[]): boolean {
+  for (let index = 0; index < list.length; index += 1) {
+    if (list[index] === undefined) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function ruleMatches(
+  entry: unknown,
+  tier: ReviewTier,
+  kind: ReviewReceiptKind,
+  isChainHead: boolean,
+): entry is ReceiptPolicyRule {
+  if (entry === null || typeof entry !== 'object') {
+    return false;
+  }
+  const candidate = entry as Partial<ReceiptPolicyRule>;
+  return (
+    candidate.tier === tier &&
+    candidate.kind === kind &&
+    candidate.isChainHead === isChainHead &&
+    Array.isArray(candidate.required)
+  );
+}
+
+export function requiredReceipts(
+  tier: ReviewTier,
+  kind: ReviewReceiptKind,
+  isChainHead: boolean,
+  policy: readonly ReceiptPolicyRule[] = DEFAULT_RECEIPT_POLICY,
+): readonly RequiredReceiptSpec[] {
+  if (!Array.isArray(policy)) {
+    return failClosed(kind);
+  }
+  const seen = new Set<string>();
+  const required: RequiredReceiptSpec[] = [];
+  let matched = false;
+  for (const entry of policy) {
+    if (!ruleMatches(entry, tier, kind, isChainHead)) {
+      continue;
+    }
+    matched = true;
+    for (const spec of entry.required) {
+      if (!isSpec(spec)) {
+        return failClosed(kind);
+      }
+      const key = specKey(spec);
+      if (!seen.has(key)) {
+        seen.add(key);
+        required.push({ kind: spec.kind, seatClass: spec.seatClass });
+      }
+    }
+  }
+  return matched ? required : failClosed(kind);
+}
+
 function specsValid(required: unknown): required is readonly RequiredReceiptSpec[] {
   if (!Array.isArray(required)) {
     return false;
   }
-  return required.every((spec) => isStringRecord(spec, ['kind', 'seatClass']));
+  return isDenseList(required) && required.every(isSpec);
 }
 
 function receiptsValid(receipts: unknown): receipts is readonly ObservedReviewReceipt[] {
   if (!Array.isArray(receipts)) {
     return false;
   }
-  return receipts.every((receipt) =>
-    isStringRecord(receipt, ['kind', 'seatClass', 'headSha', 'verdict']),
+  return (
+    isDenseList(receipts) &&
+    receipts.every((receipt) =>
+      isStringRecord(receipt, ['kind', 'seatClass', 'headSha', 'verdict']),
+    )
   );
 }
 
@@ -140,10 +176,8 @@ function copyMissing(required: unknown): readonly RequiredReceiptSpec[] {
   if (!Array.isArray(required)) {
     return [];
   }
-  return required.filter((spec) => isStringRecord(spec, ['kind', 'seatClass'])).map((spec) => {
-    const typed = spec as RequiredReceiptSpec;
-    return { kind: typed.kind, seatClass: typed.seatClass };
-  });
+  const list = required as readonly unknown[];
+  return list.filter(isSpec).map((spec) => ({ kind: spec.kind, seatClass: spec.seatClass }));
 }
 
 function verdictIsFailure(receipt: ObservedReviewReceipt): boolean {

@@ -24,7 +24,7 @@ function receipt(overrides: Partial<ObservedReviewReceipt> = {}): ObservedReview
   };
 }
 
-const CASES: ReadonlyArray<{
+const CONFIGURED_CASES: ReadonlyArray<{
   readonly tier: ReviewTier;
   readonly kind: ReviewReceiptKind;
   readonly isChainHead: boolean;
@@ -44,20 +44,8 @@ const CASES: ReadonlyArray<{
   },
   {
     tier: 1,
-    kind: 'brief-check',
-    isChainHead: true,
-    expected: [{ kind: 'brief-check', seatClass: 'standard' }],
-  },
-  {
-    tier: 1,
     kind: 'code-review',
     isChainHead: false,
-    expected: [{ kind: 'code-review', seatClass: 'standard' }],
-  },
-  {
-    tier: 1,
-    kind: 'code-review',
-    isChainHead: true,
     expected: [{ kind: 'code-review', seatClass: 'standard' }],
   },
   {
@@ -113,12 +101,34 @@ const CASES: ReadonlyArray<{
   },
 ];
 
+// The table names no tier-1 chain-head brief-check or code-review rule, so those
+// combinations are unconfigured and fail closed rather than borrowing a rule
+// that the table states for the non-chain case only.
+const UNCONFIGURED_CASES: ReadonlyArray<{
+  readonly tier: ReviewTier;
+  readonly kind: ReviewReceiptKind;
+  readonly isChainHead: boolean;
+}> = [
+  { tier: 1, kind: 'brief-check', isChainHead: true },
+  { tier: 1, kind: 'code-review', isChainHead: true },
+];
+
 describe('requiredReceipts', () => {
   it('returns required receipt specs per tier, kind, and chain-head and fails closed when unconfigured', () => {
-    for (const entry of CASES) {
+    for (const entry of CONFIGURED_CASES) {
       expect(requiredReceipts(entry.tier, entry.kind, entry.isChainHead)).toEqual(entry.expected);
     }
     expect(DEFAULT_RECEIPT_POLICY.length).toBeGreaterThan(0);
+
+    for (const entry of UNCONFIGURED_CASES) {
+      expect(requiredReceipts(entry.tier, entry.kind, entry.isChainHead)).toEqual([
+        { kind: entry.kind, seatClass: 'deep' },
+      ]);
+    }
+    const tierOneChainHead = DEFAULT_RECEIPT_POLICY.filter(
+      (rule) => rule.tier === 1 && rule.isChainHead,
+    );
+    expect(tierOneChainHead.map((rule) => rule.kind)).toEqual(['pre-merge']);
 
     const missing = requiredReceipts(2, 'code-review', true, []);
     expect(missing).toEqual([{ kind: 'code-review', seatClass: 'deep' }]);
@@ -139,6 +149,32 @@ describe('requiredReceipts', () => {
     ];
     expect(requiredReceipts(2, 'code-review', false, custom)).toEqual([
       { kind: 'code-review', seatClass: 'standard' },
+      { kind: 'code-review', seatClass: 'deep' },
+    ]);
+
+    const malformedRule = [
+      {
+        tier: 2 as const,
+        kind: 'code-review' as const,
+        isChainHead: false,
+        required: [{ kind: 'code-review' } as unknown as RequiredReceiptSpec],
+      },
+    ];
+    expect(requiredReceipts(2, 'code-review', false, malformedRule)).toEqual([
+      { kind: 'code-review', seatClass: 'deep' },
+    ]);
+
+    const sparseRuleList: RequiredReceiptSpec[] = [];
+    sparseRuleList[1] = { kind: 'code-review', seatClass: 'standard' };
+    const sparseRule = [
+      {
+        tier: 2 as const,
+        kind: 'code-review' as const,
+        isChainHead: false,
+        required: sparseRuleList,
+      },
+    ];
+    expect(requiredReceipts(2, 'code-review', false, sparseRule)).toEqual([
       { kind: 'code-review', seatClass: 'deep' },
     ]);
   });
@@ -281,5 +317,43 @@ describe('requiredReceipts', () => {
       missing: [{ kind: 'code-review', seatClass: 'standard' }],
       reason: 'missing-receipts',
     });
+  });
+
+  it('refuses a sparse required or receipt list as invalid input instead of throwing', () => {
+    const standard: readonly RequiredReceiptSpec[] = [{ kind: 'code-review', seatClass: 'standard' }];
+
+    const sparseRequired: unknown[] = [];
+    sparseRequired[1] = { kind: 'code-review', seatClass: 'standard' };
+    const sparseRequiredResult = evaluateRequiredReceipts(
+      sparseRequired as unknown as readonly RequiredReceiptSpec[],
+      [receipt()],
+      HEAD,
+    );
+    expect(sparseRequiredResult).toEqual({
+      satisfied: false,
+      missing: [{ kind: 'code-review', seatClass: 'standard' }],
+      reason: 'invalid-input',
+    });
+
+    const sparseReceipts: unknown[] = [];
+    sparseReceipts[1] = receipt();
+    const sparseReceiptsResult = evaluateRequiredReceipts(
+      standard,
+      sparseReceipts as unknown as readonly ObservedReviewReceipt[],
+      HEAD,
+    );
+    expect(sparseReceiptsResult).toEqual({
+      satisfied: false,
+      missing: standard,
+      reason: 'invalid-input',
+    });
+
+    expect(() =>
+      evaluateRequiredReceipts(
+        sparseRequired as unknown as readonly RequiredReceiptSpec[],
+        sparseReceipts as unknown as readonly ObservedReviewReceipt[],
+        HEAD,
+      ),
+    ).not.toThrow();
   });
 });
