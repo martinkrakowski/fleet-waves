@@ -1373,6 +1373,17 @@ export class ExecutionRunnerAdapter implements ExecutionRunnerPort {
       };
     }
     if (result.exitCode === 0) {
+      const scan = scanStatusText(result.stdout);
+      if (scan.truncated) {
+        return { ids: [], reason: 'status exit 0 output exceeds the scan bound', confirmedEmpty: false };
+      }
+      if (scan.ids.length > 0) {
+        return {
+          ids: scan.ids,
+          reason: `status exit 0 listed ${scan.ids.length} sessions (${scan.ids.join(', ')})`,
+          confirmedEmpty: false,
+        };
+      }
       return { ids: [], reason: 'status reports nothing running', confirmedEmpty: true };
     }
     return {

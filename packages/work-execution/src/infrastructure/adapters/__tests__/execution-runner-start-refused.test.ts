@@ -98,6 +98,12 @@ describe("ExecutionRunnerAdapter: the start-refused line of the process's own st
     expect(providerCodeOf(result)).toBeNull();
     const listed = await startWith(answer, { exitCode: 3, stdout: 'ses_other1\n', stderr: '' });
     expect(listed.outcome).toBe('unknown');
+    const listedOnZero = await startWith(answer, {
+      exitCode: 0,
+      stdout: 'ocm-run: running in /tmp/fleet-test-worktree:\nses_other1\n',
+      stderr: '',
+    });
+    expect(listedOnZero.outcome).toBe('unknown');
     const unreadable = await startWith(answer, { exitCode: 1, stdout: '', stderr: '' });
     expect(unreadable.outcome).toBe('unknown');
 
