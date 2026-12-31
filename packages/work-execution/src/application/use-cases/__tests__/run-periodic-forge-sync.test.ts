@@ -178,6 +178,23 @@ describe('RunPeriodicForgeSyncUseCase', () => {
     expect(tick.calls).toHaveLength(1);
   });
 
+  it('waits for the interval since its own last attempt when the journal holds an older time', async () => {
+    const tick = harness({ lastRunAtIso: '2026-12-30T09:00:00.000Z' });
+    const first = await tick.useCase.execute({ intervalMinutes: 10 });
+    expect(first.outcome).toBe('ran');
+    expect(tick.calls).toHaveLength(1);
+
+    const second = await tick.useCase.execute({ intervalMinutes: 10 });
+    expect(second).toEqual({
+      outcome: 'skipped',
+      reason: 'not-due',
+      syncOutcome: null,
+      repositoryCount: 0,
+      problemCount: 0,
+    });
+    expect(tick.calls).toHaveLength(1);
+  });
+
   it('skips while the halt state is unknown', async () => {
     const unknown = harness({ haltState: 'unknown' });
     const skipped = await unknown.useCase.execute({});
