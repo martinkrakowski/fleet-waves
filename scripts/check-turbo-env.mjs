@@ -237,10 +237,6 @@ const CREDENTIAL = new Set([
   "GITHUB_TOKEN",
   "XAI_API_KEY",
   "OPENROUTER_API_KEY",
-  // The claude CLI's own key variables: the review transport tests plant them to
-  // prove that no key reaches the reviewer subprocess; never a task input.
-  "ANTHROPIC_API_KEY",
-  "CLAUDE_CODE_OAUTH_TOKEN",
   "OPENCODE_AUTH_FILE",
   "FLEET_API_TOKEN_FILE",
   // Path to the credential of a service that names its callers: read once at API start; never a task input.

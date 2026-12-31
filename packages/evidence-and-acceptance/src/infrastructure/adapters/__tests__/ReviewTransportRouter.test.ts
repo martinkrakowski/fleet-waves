@@ -986,10 +986,7 @@ describe('ReviewTransportRouter', () => {
         env: Readonly<Record<string, string>> | undefined;
       }> = [];
       let ocmCalled = false;
-      // The planted key variable is read by name, so the reviewed-read scanner
-      // sees it and scripts/check-turbo-env.mjs lists it as a credential.
-      const savedKey = process.env.ANTHROPIC_API_KEY;
-      process.env.ANTHROPIC_API_KEY = 'planted';
+      vi.stubEnv('ANTHROPIC_API_KEY', 'planted');
       try {
         const router = createReviewTransportRouter({
           seats: [claudeSeat],
@@ -1047,11 +1044,7 @@ describe('ReviewTransportRouter', () => {
         expect(result.result).toBe('pass');
         expect(result.readOnlyVerified).toBe(true);
       } finally {
-        if (savedKey === undefined) {
-          delete process.env.ANTHROPIC_API_KEY;
-        } else {
-          process.env.ANTHROPIC_API_KEY = savedKey;
-        }
+        vi.unstubAllEnvs();
       }
     });
   });
