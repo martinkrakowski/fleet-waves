@@ -976,8 +976,9 @@ export function createConfiguredWorkComposition(
   // ids, and the resolver looks that map up. A run without an entry answers
   // null; a failed journal read rejects `list`, so the runs source reads as
   // not-read instead of reading as complete.
-  // The journal read has a deadline: a store that never answers marks the
-  // runs source unavailable instead of holding the whole pass open.
+  // The run list and the journal read share one deadline: a store that never
+  // answers marks the runs source unavailable instead of holding the whole
+  // pass open.
   // The map belongs to the pass that read it, so it travels in that pass's own
   // async context: two concurrent passes would otherwise overwrite one map
   // between the per-run awaits, and the first pass would read the second's run
@@ -985,9 +986,15 @@ export function createConfiguredWorkComposition(
   const boardPassScope = new AsyncLocalStorage<BoardPassScope>();
   const boardRunStore = {
     list: async () => {
-      const records = await laneRunRepo.list();
-      const runStates = await withJournalReadDeadline(BOARD_RUN_JOURNAL_READ_TIMEOUT_MS, () =>
-        laneRunJournal.readRunStates(records.map((record) => record.runId)),
+      const { records, runStates } = await withJournalReadDeadline(
+        BOARD_RUN_JOURNAL_READ_TIMEOUT_MS,
+        async () => {
+          const listed = await laneRunRepo.list();
+          const states = await laneRunJournal.readRunStates(
+            listed.map((record) => record.runId),
+          );
+          return { records: listed, runStates: states };
+        },
       );
       const pass = boardPassScope.getStore();
       if (pass !== undefined) {

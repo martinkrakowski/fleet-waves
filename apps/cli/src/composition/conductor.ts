@@ -22,6 +22,7 @@ import {
   ConductorDriverLeaseAdapter,
   ConductorHaltAdapter,
   ConductorPassTraceAdapter,
+  AGY_LANE_JOB_DEFAULT_LAUNCHER,
   DetachedReviewJobAdapter,
   ExecutionJournalAdapter,
   GateFailingFileAdapter,
@@ -211,6 +212,9 @@ export const REVIEW_JOB_ENV_NAMES: readonly string[] = [
   'LC_ALL',
   'TMPDIR',
   'SSH_AUTH_SOCK',
+  // For the launcher only, which finds the user's service manager with them; the job itself does not see them.
+  'XDG_RUNTIME_DIR',
+  'DBUS_SESSION_BUS_ADDRESS',
   'FLEET_INSTALLATION_FILE',
   'FLEET_REVIEW_API_BASE_URL',
   'FLEET_REVIEW_API_SCHEMA',
@@ -238,7 +242,8 @@ export function reviewJobEnvironmentOf(env: Readonly<Record<string, string | und
 
 /**
  * The advance's detached-review dependencies: none unless `policy.conductor.detachedReviews` is on and the
- * state directory is durable, so reviews run inline. The job runs this build's own CLI on this host.
+ * state directory is durable, so reviews run inline. The job runs this build's own CLI on this host, in a process
+ * scope of its own, so that a restart of the conductor's service does not end a running review.
  */
 export function detachedReviewWiringOf(
   installation: FleetInstallation | undefined,
@@ -255,6 +260,7 @@ export function detachedReviewWiringOf(
       root: join(stateDir, 'review-jobs'),
       cliArgv: [process.execPath, fileURLToPath(new URL('../bin.js', import.meta.url)), '--state-dir', stateDir],
       env: reviewJobEnvironmentOf(env),
+      launcherArgv: AGY_LANE_JOB_DEFAULT_LAUNCHER,
     }),
   };
 }
