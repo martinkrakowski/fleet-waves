@@ -408,7 +408,7 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
     return this.keep(built.record);
   }
 
-  /** A stored `ready` record stands unless a merged order carries its unit id; an unreadable answer changes no record. */
+  /** A stored `ready` record stands unless a merged order carries its unit id; an unread answer is stored as `unknown`. */
   private async recheckReady(
     request: AdmitBriefRequest,
     record: BriefAdmissionRecord,
@@ -420,7 +420,8 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
       return stored(record);
     }
     if (verdict === 'unknown') {
-      return Object.freeze({ ...unknown('check-unknown'), digest, base });
+      const built = buildAdmissionRecord({ digest, base, verdict: 'unknown', reason: 'check-unknown' }, this.deps.isProxy);
+      return built.ok ? this.keep(built.record) : INVALID;
     }
     const built = buildAdmissionRecord({ digest, base, verdict, reason: 'check-done' }, this.deps.isProxy);
     return built.ok ? this.keep(built.record) : INVALID;
