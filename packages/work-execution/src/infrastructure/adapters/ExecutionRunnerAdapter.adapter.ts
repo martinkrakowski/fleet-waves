@@ -984,16 +984,22 @@ export async function readDetachedStartLogIn(
 /** The one fixed line a launcher prints on its own stdout when it refuses a start. */
 const START_REFUSED_PREFIX = 'start-refused: ';
 
+/** The refusal codes a refused start may carry: the closed provider codes and a model the runner cannot resolve. */
+export type StartRefusalCode = ProviderRefusalCode | 'model-missing';
+
+/** The closed list `classifyStartRefusal` accepts; `PROVIDER_REFUSAL_CODES` itself stays untouched. */
+const START_REFUSAL_CODES: readonly StartRefusalCode[] = [...PROVIDER_REFUSAL_CODES, 'model-missing'];
+
 /**
- * The provider code of a refused start, read from the start process's own
+ * The typed code of a refused start, read from the start process's own
  * stdout: the exit code 76 and the one fixed line `start-refused: <code>`.
  * The stdout, trimmed, must be exactly that one line — another text, a second
  * line or a repeated line is not a refusal — and the code must be one of the
- * closed provider codes. The line and the exit code must agree: a launcher
+ * closed start-refusal codes. The line and the exit code must agree: a launcher
  * that prints the line with another exit code is not trusted, and the line on
  * stderr is never read at all.
  */
-export function classifyStartRefusal(answer: StartAnswer): ProviderRefusalCode | null {
+export function classifyStartRefusal(answer: StartAnswer): StartRefusalCode | null {
   if (answer.exitCode !== 76 || typeof answer.stdout !== 'string') {
     return null;
   }
@@ -1002,7 +1008,7 @@ export function classifyStartRefusal(answer: StartAnswer): ProviderRefusalCode |
     return null;
   }
   const code = trimmed.slice(START_REFUSED_PREFIX.length);
-  return PROVIDER_REFUSAL_CODES.find((candidate) => candidate === code) ?? null;
+  return START_REFUSAL_CODES.find((candidate) => candidate === code) ?? null;
 }
 
 /**

@@ -236,6 +236,24 @@ describe('SaveLaneEditsUseCase with the form of the record', () => {
     expect(await run.execute()).toMatchObject({ outcome: 'saved' });
   });
 
+  it.each<[string, (env: OwnLaneEnv) => void, object]>([
+    ['is another repository', (env) => {
+      rmSync(env.lane, { recursive: true });
+      git(env.root, 'clone', '-q', env.clone, env.lane);
+    }, { outcome: 'refused', reason: 'save-refused', detail: { reason: 'worktree-not-in-clone' } }],
+    ['is gone', (env) => rmSync(env.lane, { recursive: true }), { outcome: 'refused', reason: 'save-refused', detail: { reason: 'worktree-not-in-clone' } }],
+    ['cannot be told, because the clone does not answer', (env) => rmSync(env.clone, { recursive: true }), { outcome: 'unknown', reason: 'save-unknown' }],
+  ])('checks no difference and journals nothing when the folder %s', async (_name, change, answer) => {
+    const env = await editedLane();
+    change(env);
+    const run = useCaseFor(env);
+    const checked: unknown[] = [];
+    const useCase = run.build({ diffCheck: { checkLaneDiff: async (request) => { checked.push(request); return { outcome: 'clean' }; } } });
+    expect(await useCase.execute(run.request)).toEqual(answer);
+    expect(checked).toEqual([]);
+    expect(await run.journal.listByKeyPrefix('relaunch/')).toEqual({ outcome: 'listed', entries: [] });
+  });
+
   it('runs the same commands for a worktree with and without the records', async () => {
     const shapes: string[][] = [];
     for (const variant of ['no records', 'worktree', 'older record', 'no attempt']) {

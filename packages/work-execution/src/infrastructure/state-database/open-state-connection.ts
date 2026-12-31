@@ -75,6 +75,8 @@ export interface OpenStateConnectionOptions {
   readonly filePath: string;
   readonly create: boolean;
   readonly busyTimeoutMs?: number;
+  /** Never writes: the journal mode stays as it is, and a hot rollback journal is refused, not replayed. */
+  readonly readOnly?: boolean;
 }
 
 /** Optional replacements for the module loader and version reader, for refusal tests only. */
@@ -106,6 +108,12 @@ function assertOptions(options: OpenStateConnectionOptions): number {
   }
   if (typeof options.create !== 'boolean') {
     throw new TypeError('create must be a boolean');
+  }
+  if (options.readOnly !== undefined && typeof options.readOnly !== 'boolean') {
+    throw new TypeError('readOnly must be a boolean');
+  }
+  if (options.readOnly === true && options.create) {
+    throw new TypeError('readOnly cannot be combined with create');
   }
   const timeout = options.busyTimeoutMs === undefined ? DEFAULT_BUSY_TIMEOUT_MS : options.busyTimeoutMs;
   if (!Number.isInteger(timeout) || timeout < 0 || timeout > MAX_BUSY_TIMEOUT_MS) {
@@ -228,9 +236,10 @@ function openConnection(
   filePath: string,
   timeoutMs: number,
   fd: number,
+  readOnly: boolean,
 ): DatabaseSync {
   const url = pathToFileURL(anchoredPath(fd));
-  url.search = 'mode=rw';
+  url.search = readOnly ? 'mode=ro' : 'mode=rw';
   try {
     return new sqlite.DatabaseSync(url, { timeout: timeoutMs });
   } catch (error) {
@@ -285,15 +294,16 @@ function closeQuietly(connection: DatabaseSync | undefined): void {
 
 /**
  * Opens one state database with fixed settings: a regular mode-600 file opened as a `file:` URL
- * with `?mode=rw`, WAL journal mode and full synchronisation. Throws `StateDatabaseRefusedError`
- * with a `reason` for every named refusal; nothing is repaired, renamed or deleted.
+ * with `?mode=rw`, WAL journal mode and full synchronisation. With `readOnly` the URL says `?mode=ro`
+ * and no journal setting is touched. Throws `StateDatabaseRefusedError` with a `reason` for every
+ * named refusal; nothing is repaired, renamed or deleted.
  */
 export function openStateConnection(
   options: OpenStateConnectionOptions,
   deps?: StateDatabaseDeps,
 ): DatabaseSync {
   const timeoutMs = assertOptions(options);
-  const { filePath, create } = options;
+  const { filePath, create, readOnly = false } = options;
   const sqlite = (deps?.loadSqlite ?? defaultLoadSqlite)();
   if (sqlite === null) throw refuse('sqlite-missing', filePath);
   checkVersion(sqlite, deps?.readVersion ?? readSqliteVersion, filePath);
@@ -302,7 +312,7 @@ export function openStateConnection(
 
   let connection: DatabaseSync;
   try {
-    connection = openConnection(sqlite, filePath, timeoutMs, fd);
+    connection = openConnection(sqlite, filePath, timeoutMs, fd, readOnly);
   } catch (error) {
     closeFdQuietly(fd);
     throw error;
@@ -311,7 +321,7 @@ export function openStateConnection(
 
   try {
     checkSchemaVersion(connection, filePath);
-    configureJournal(connection, filePath, timeoutMs);
+    if (!readOnly) configureJournal(connection, filePath, timeoutMs);
     return connection;
   } catch (error) {
     closeQuietly(connection);
