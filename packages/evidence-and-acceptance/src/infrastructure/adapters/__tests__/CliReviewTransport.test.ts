@@ -2021,6 +2021,9 @@ describe('the claude single-turn CLI review transport', () => {
   });
 
   it('takes a claude reply only from an answer that is no error', async () => {
+    // Break-and-restore proof: dropping the `is_error === false` check in
+    // readClaudeReviewReply lets an error answer with `subtype: 'success'` and a
+    // PASS-shaped `result` through as a passing review, and this test fails.
     const answer = {
       type: 'result',
       subtype: 'success',
