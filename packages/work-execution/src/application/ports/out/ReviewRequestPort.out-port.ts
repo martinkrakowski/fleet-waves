@@ -118,6 +118,9 @@ export interface ReviewRequestFinding {
   readonly state?: string;
 }
 
+/** Shared findings bound for one `brief-verify` receipt, at both the adapter and use-case boundaries. */
+export const MAX_BRIEF_REVIEW_FINDINGS = 1024;
+
 export interface ReviewReceiptSummary {
   readonly receiptId: string;
   readonly requestId: string;

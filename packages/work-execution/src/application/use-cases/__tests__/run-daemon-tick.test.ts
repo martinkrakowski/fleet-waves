@@ -37,7 +37,12 @@ import type { ConductorHaltState } from '../../../domain/conductor-halt.js';
 import type { DaemonEventRecord } from '../../../domain/daemon-events.js';
 import type { MergeQueueEntryRecord } from '../../../domain/merge-queue-records.js';
 import type { MergeRepoPolicy } from '../../../domain/merge-queue-decider.js';
-import type { LeaseAcquireRequest, LeaseHoldRequest } from '../../../domain/lane-run-lease.js';
+import {
+  LANE_RUN_LEASE_MAX_MS,
+  type LeaseAcquireRequest,
+  type LeaseHoldRequest,
+  type LeaseRenewRequest,
+} from '../../../domain/lane-run-lease.js';
 
 const TICK_A = `tick-0${'1'.repeat(25)}`;
 const DIGEST_A = '00000000000a';
@@ -86,11 +91,15 @@ class FakeStatus implements Pick<DaemonStatusPort, 'read' | 'write'> {
   }
 }
 
-class FakeLease implements Pick<DaemonLeasePort, 'acquire' | 'release' | 'read'> {
+class FakeLease implements Pick<DaemonLeasePort, 'acquire' | 'renew' | 'release' | 'read'> {
   readonly records = new Map<string, DaemonLeaseRecord>();
   readonly acquires: (LeaseAcquireRequest & { scope: string })[] = [];
+  readonly renews: (LeaseRenewRequest & { scope: string })[] = [];
   readonly releases: (LeaseHoldRequest & { scope: string })[] = [];
   refusalReason: string | null = null;
+  renewRefusal: string | null = null;
+  throwOnRenew = false;
+  hangOnRenew = false;
   releaseRefusal: string | null = null;
   throwOnReadScope: string | null = null;
   async read(scope: string): Promise<DaemonLeaseRecord | null> {
@@ -114,6 +123,31 @@ class FakeLease implements Pick<DaemonLeasePort, 'acquire' | 'release' | 'read'>
       leaseUntilIso: request.leaseUntilIso,
     };
     this.records.set(request.scope, lease);
+    return { outcome: 'ok', lease };
+  }
+  async renew(request: LeaseRenewRequest & { scope: string }): Promise<DaemonLeaseResult> {
+    this.renews.push(request);
+    if (this.throwOnRenew) {
+      throw new Error('lease renew exploded');
+    }
+    if (this.hangOnRenew) {
+      return never<DaemonLeaseResult>();
+    }
+    if (this.renewRefusal !== null) {
+      return { outcome: 'refused', reason: this.renewRefusal };
+    }
+    const existing = this.records.get(request.scope);
+    if (existing && Date.parse(request.nowIso) >= Date.parse(existing.leaseUntilIso)) {
+      return { outcome: 'refused', reason: 'lease-expired' };
+    }
+    const lease: DaemonLeaseRecord = {
+      version: DAEMON_RECORD_VERSION,
+      scope: request.scope,
+      holderId: request.holderId,
+      fence: request.fence,
+      leaseUntilIso: request.leaseUntilIso,
+    };
+    this.records.set(request.scope, existing ? { ...existing, ...lease } : lease);
     return { outcome: 'ok', lease };
   }
   async release(request: LeaseHoldRequest & { scope: string }): Promise<DaemonLeaseResult> {
@@ -1358,6 +1392,118 @@ describe('RunDaemonTickUseCase deadlines', () => {
     }
   });
 
+  it('renews the job lease past the next tick from timeout time when runOneJob times out', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const startedAtIso = new Date().toISOString();
+    const h = makeHarness({ nowFn: () => new Date().toISOString() });
+    h.mergePass.runMergePass = () => never<RunMergePassResult>();
+
+    const seen = watch(h.run({ repositories: [repoRef(DIGEST_A)] }));
+    await vi.advanceTimersByTimeAsync(46_999);
+    expect(seen.result).toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+
+    const timedOutAtIso = new Date(Date.parse(startedAtIso) + 47_000).toISOString();
+    expect(seen.result?.jobs.map((job) => [job.outcome, job.reasonCode])).toEqual([
+      ['refused', 'job-timed-out'],
+    ]);
+    expect(h.lease.releases).toHaveLength(0);
+    expect(h.lease.renews).toHaveLength(1);
+    expect(h.lease.renews[0]).toMatchObject({
+      scope: `merge/${DIGEST_A}`,
+      holderId: TICK_A,
+      fence: 1,
+      nowIso: timedOutAtIso,
+    });
+    // The pass timed out while its lease was still held, so the renewal found
+    // that lease and moved its expiry past the next tick.
+    expect(Date.parse(timedOutAtIso)).toBeLessThan(Date.parse(h.lease.acquires[0].leaseUntilIso));
+    const heldMs = Date.parse(h.lease.renews[0].leaseUntilIso) - Date.parse(timedOutAtIso);
+    expect(heldMs).toBeGreaterThanOrEqual(90_000);
+    expect(heldMs).toBeLessThanOrEqual(LANE_RUN_LEASE_MAX_MS);
+    expect(Date.parse(h.lease.renews[0].leaseUntilIso)).toBeGreaterThan(Date.parse(startedAtIso) + 60_000);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('times a full-budget job out before its lease expires and renews the lease past the next tick', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const startedAtIso = new Date().toISOString();
+    const h = makeHarness({ nowFn: () => new Date().toISOString() });
+    h.mergePass.runMergePass = () => never<RunMergePassResult>();
+
+    const seen = watch(h.run({ repositories: [repoRef(DIGEST_A)], budgetSeconds: 600 }));
+
+    // The longest lease a holder may take is 600 s, so the job lease lapses
+    // before the deadline's grace (602 s) ends: the pass must time out while
+    // its lease is still held, and the tick must have settled by the moment
+    // the original lease would have expired.
+    await vi.advanceTimersByTimeAsync(LANE_RUN_LEASE_MAX_MS);
+
+    expect(seen.result?.jobs.map((job) => [job.outcome, job.reasonCode])).toEqual([
+      ['refused', 'job-timed-out'],
+    ]);
+    expect(h.lease.releases).toHaveLength(0);
+    expect(h.lease.renews).toHaveLength(1);
+    const originalLeaseUntilIso = h.lease.acquires[0].leaseUntilIso;
+    expect(Date.parse(originalLeaseUntilIso) - Date.parse(startedAtIso)).toBe(LANE_RUN_LEASE_MAX_MS);
+    const timedOutAtMs = Date.parse(h.lease.renews[0].nowIso);
+    expect(timedOutAtMs).toBeLessThan(Date.parse(originalLeaseUntilIso));
+    // The pass times out one lease call before the lease lapses, so the
+    // renewal still finds the lease held.
+    expect(Date.parse(originalLeaseUntilIso) - timedOutAtMs).toBeGreaterThanOrEqual(2_000);
+    expect(h.lease.records.get(`merge/${DIGEST_A}`)?.leaseUntilIso).toBe(h.lease.renews[0].leaseUntilIso);
+    const renewedMs = Date.parse(h.lease.renews[0].leaseUntilIso) - timedOutAtMs;
+    expect(renewedMs).toBeGreaterThan(60_000);
+    expect(renewedMs).toBeLessThanOrEqual(LANE_RUN_LEASE_MAX_MS);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps job-timed-out outcome and never releases the lease when timeout lease renewal fails or throws', async () => {
+    const cases = [
+      { name: 'throws', extraMs: 0 },
+      { name: 'refused', extraMs: 0 },
+      { name: 'slow', extraMs: 2_000 },
+    ] as const;
+
+    for (const testCase of cases) {
+      vi.useFakeTimers();
+      vi.setSystemTime(NOW);
+      const h = makeHarness({ nowFn: () => new Date().toISOString() });
+      h.mergePass.runMergePass = () => never<RunMergePassResult>();
+      if (testCase.name === 'throws') {
+        h.lease.throwOnRenew = true;
+      } else if (testCase.name === 'refused') {
+        h.lease.renewRefusal = 'io-error';
+      } else {
+        h.lease.hangOnRenew = true;
+      }
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown): void => {
+        unhandled.push(reason);
+      };
+      process.on('unhandledRejection', onUnhandled);
+
+      try {
+        const seen = watch(h.run({ repositories: [repoRef(DIGEST_A)] }));
+        await vi.advanceTimersByTimeAsync(46_999);
+        expect(seen.result).toBeNull();
+        await vi.advanceTimersByTimeAsync(1 + testCase.extraMs);
+
+        expect(seen.result?.jobs.map((job) => [job.outcome, job.reasonCode])).toEqual([
+          ['refused', 'job-timed-out'],
+        ]);
+        expect(h.lease.renews).toHaveLength(1);
+        expect(h.lease.releases).toHaveLength(0);
+        expect(unhandled).toEqual([]);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+        vi.useRealTimers();
+      }
+    }
+  });
 
   it('records lease-release-failed when a finished job cannot release its lease in time', async () => {
     vi.useFakeTimers();

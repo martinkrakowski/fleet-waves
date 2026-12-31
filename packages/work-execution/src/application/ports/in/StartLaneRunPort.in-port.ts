@@ -119,7 +119,7 @@ export type StartLaneRunRefusal =
   /** The saved attempt of these ids could not be read; nothing was written, retry with the same ids. */
   | 'attempt-unreadable'
   | 'halted'
-  /** `policy.conductor.laneRepository` asks for a lane repository of its own, which no start can make yet. */
+  /** `policy.conductor.laneRepository` asks for a lane repository of its own, which this start cannot make: it starts from an existing branch. */
   | 'lane-repository-not-built'
   /** Salvage-resume: the branch to resume from is not a conductor-owned branch. */
   | 'branch-not-conductor'
