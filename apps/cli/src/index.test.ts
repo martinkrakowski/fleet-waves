@@ -100,6 +100,7 @@ describe('CLI installation wiring', () => {
           'capabilities',
           'capabilities-grant',
           'consume-auth',
+          'grants-status',
           'outstanding',
           'publish-observation',
           'register-profile',
