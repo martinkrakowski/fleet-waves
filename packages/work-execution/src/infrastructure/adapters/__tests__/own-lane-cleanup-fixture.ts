@@ -75,10 +75,7 @@ export function storesFor(
   } as unknown as LaneRunRecord;
   const entries: ActionJournalEntryRecord[] = [];
   const executorForRecordedHost = () => ({ ok: true as const, executor });
-  const workspace = new WorkspaceAdapter({
-    executorForRecordedHost, checkArtifactManifest: async () => ({ outcome: 'sealed' }) as never,
-    laneRecords: { listAttemptsByWorktreePath: async (folder) => (folder === attempt.worktreePath ? [attempt] : []) },
-  });
+  const workspace = new WorkspaceAdapter({ executorForRecordedHost, checkArtifactManifest: async () => ({ outcome: 'sealed' }) as never });
   const laneArchive = new LaneArchiveAdapter({
     archiveRoot: path.join(env.root, 'archive'), executorForRecordedHost, workspace: workspace as never,
   });

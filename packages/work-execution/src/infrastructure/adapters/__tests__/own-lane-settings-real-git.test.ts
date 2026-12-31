@@ -175,7 +175,9 @@ async function laneWith(setting: string): Promise<Lane> {
 
 const local = new LocalExecutor();
 const executorForHost = { executorForRecordedHost: () => ({ ok: true as const, executor: local, hostSpec: undefined }) };
-const workspaceOf = (l: Lane) => storesFor(l).workspace;
+const workspaceOf = (l: Lane) => new WorkspaceAdapter({
+  ...executorForHost, laneRecords: { listAttemptsByWorktreePath: async (folder) => (folder === l.lane ? [storesFor(l).attempt] : []) },
+});
 const place = (l: Lane) => ({ worktreePath: l.lane, recordedHost: LANE_HOST });
 const locate = (l: Lane) => new AttemptReviewLocator({
   findAttempt: async () => ({ ...storesFor(l).attempt, artifacts: null, laneFolder: { form: 'own' as const, baseCommit: l.base, receivedHead: l.head } }),
