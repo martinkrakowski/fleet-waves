@@ -52,6 +52,7 @@ import type {
 } from "../../domain/lane-diff-check.js";
 import { checkLaneDiff } from "../../domain/lane-diff-check.js";
 import { LANE_DIFF_SECRET_PATTERNS } from "@fleet/shared";
+import { NO_FETCH_GIT_ENV_VARS, hasOwnGitFolder } from "./GitClonePinning.helper.js";
 import {
   parseBatchOutput,
   roundOneScript,
@@ -128,7 +129,7 @@ const GIT_GRAFT_FILE_NEVER =
 
 /**
  * The full hardened git argv for one command: the replace-ref and grafts
- * overrides, `--no-replace-objects`, `-C <worktree>`, then the pinned config.
+ * overrides, no fetch of any kind, `--no-replace-objects`, `-C <worktree>`, then the pinned config.
  * Shared by the worktree scan and the per-commit range scan, so both run git
  * with exactly the same flags and environment.
  */
@@ -137,6 +138,7 @@ export function hardenedGitArgv(worktreePath: string, argv: readonly string[]): 
     "env",
     "GIT_NO_REPLACE_OBJECTS=1",
     `GIT_GRAFT_FILE=${GIT_GRAFT_FILE_NEVER}`,
+    ...NO_FETCH_GIT_ENV_VARS,
     "git",
     "--no-replace-objects",
     "-C",
@@ -144,6 +146,11 @@ export function hardenedGitArgv(worktreePath: string, argv: readonly string[]): 
     ...GIT_CONFIG_ARGS,
     ...argv,
   ];
+}
+
+/** A `hardenedGitArgv` command that fetches from a bundle file on its own host, which git counts as the file protocol. */
+export function fromLocalBundle(argv: readonly string[]): string[] {
+  return argv.map((word) => (word === "GIT_ALLOW_PROTOCOL=none" ? "GIT_ALLOW_PROTOCOL=file" : word));
 }
 
 /** SN2: at most this many commits are scanned in one adoption range. */
@@ -248,7 +255,8 @@ export interface LaneDiffCheckAdapterOptions {
    * How the worktree scan reaches git. `batched` (the default) runs one
    * fixed script per round, two commands in all, so an ssh executor pays two
    * round trips per evaluation; `per-call` is the original one command per
-   * git call, kept as the reference the batched form is tested against.
+   * git call, kept as the reference the batched form is tested against. It gives no
+   * answer for a lane that is a repository of its own.
    */
   readonly strategy?: "batched" | "per-call";
 }
@@ -277,13 +285,15 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
     return this.runScan(request, "trusted");
   }
 
-  private runScan(
+  private async runScan(
     request: LaneDiffCheckRequest,
     mode: "trusted" | "off",
   ): Promise<LaneDiffCheckResult> {
-    return this.options?.strategy === "per-call"
-      ? this.runScanPerCall(request, mode)
-      : this.runScanBatched(request, mode);
+    if (this.options?.strategy !== "per-call") return this.runScanBatched(request, mode);
+    if (request.laneFolder === "own") {
+      return { outcome: "error", reason: "lane diff check: a lane repository of its own is read by the batched form only" };
+    }
+    return this.runScanPerCall(request, mode);
   }
 
   /**
@@ -847,6 +857,7 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
         mode,
         trusted ? request.baseCommit : "HEAD",
         trusted ? request.baseCommit : "-",
+        request.laneFolder ?? "-",
       ],
       ROUND_ONE_TAGS,
       ROUND_ONE_FIELD_COUNTS,
@@ -926,6 +937,7 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
           mode,
           trusted ? request.baseCommit : "-",
           baseTreeId ?? "-",
+          request.laneFolder ?? "-",
         ],
         ROUND_TWO_TAGS,
         ROUND_TWO_FIELD_COUNTS,
@@ -1094,6 +1106,9 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
       !RANGE_COMMIT_PATTERN.test(request.headCommit)
     ) {
       return { outcome: "error", reason: "invalid-range-commit" };
+    }
+    if (request.laneFolder === "own" && !(await hasOwnGitFolder(this.commandExecutor, request.worktreePath, ROUND_ONE_TIMEOUT_MS))) {
+      return { outcome: "error", reason: "lane diff check: the lane has no git folder of its own" };
     }
     const list = await this.rangeGit(request.worktreePath, [
       "rev-list",

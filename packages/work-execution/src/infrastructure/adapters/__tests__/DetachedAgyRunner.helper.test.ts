@@ -22,6 +22,7 @@ import {
 } from "../../../domain/agy-lane-job.js";
 import {
   DetachedAgyRunner,
+  agyLaneJobReserveSeconds,
   type DetachedAgyLaneJobFunctions,
 } from "../DetachedAgyRunner.helper.js";
 
@@ -214,7 +215,7 @@ function harness(
     hostName: "agy-lanes",
     jobs,
     startsJobs: options.startsJobs ?? true,
-    reserveSeconds: options.reserveSeconds ?? 320,
+    reserveSeconds: options.reserveSeconds ?? agyLaneJobReserveSeconds(20),
     stopWaitSeconds: options.stopWaitSeconds ?? 5,
     ...(options.noResolver ? {} : { resolveAttempt }),
     sleep,
@@ -320,22 +321,33 @@ describe("starting a job", () => {
   });
 
   it("leaves time inside the limit for the checks after the run", async () => {
-    const h = harness({ reserveSeconds: 320 });
+    const h = harness();
     await h.runner.startSession({ ...REQUEST, timeLimitSeconds: 2700 });
     const input = h.jobs.startAgyLaneJob.mock.calls[0][0];
-    expect(input.request.start.timeLimitSeconds).toBe(2380);
+    expect(input.request.start.timeLimitSeconds).toBe(2700 - agyLaneJobReserveSeconds(20));
     expect(input.hardLimitSeconds).toBe(3300);
+    const withoutSettle = harness({ reserveSeconds: agyLaneJobReserveSeconds(0) });
+    await withoutSettle.runner.startSession({ ...REQUEST, timeLimitSeconds: 2700 });
+    expect(
+      withoutSettle.jobs.startAgyLaneJob.mock.calls[0][0].request.start.timeLimitSeconds,
+    ).toBe(2700 - 300);
+    const defaultRequest = harness();
+    await defaultRequest.runner.startSession(REQUEST);
+    expect(
+      defaultRequest.jobs.startAgyLaneJob.mock.calls[0][0].request.start.timeLimitSeconds,
+    ).toBe(600 - 320);
   });
 
   it("gives a job a whole minute when the limit allows it and never more than the request", async () => {
-    const h = harness({ reserveSeconds: 320 });
+    const h = harness();
+    const reserveSeconds = agyLaneJobReserveSeconds(20);
     const expected = [
       [1, 1],
       [50, 50],
       [60, 60],
       [61, 60],
-      [380, 60],
-      [381, 61],
+      [reserveSeconds + 60, 60],
+      [reserveSeconds + 61, 61],
     ] as const;
     for (const [index, [requested, given]] of expected.entries()) {
       await h.runner.startSession({ ...REQUEST, timeLimitSeconds: requested });
@@ -343,6 +355,38 @@ describe("starting a job", () => {
       expect(input.request.start.timeLimitSeconds).toBe(given);
       expect(input.hardLimitSeconds).toBe(requested + 600);
     }
+  });
+
+  it("refuses a job start when reserveSeconds is not a non-negative whole number", async () => {
+    for (const reserveSeconds of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      -1,
+      1.5,
+      Number.MAX_SAFE_INTEGER + 1,
+    ] as const) {
+      const h = harness({ reserveSeconds });
+      const answer = await h.runner.startSession(REQUEST);
+      expect(answer).toEqual({
+        outcome: "refused",
+        reason:
+          "The reserve time of an agy lane job must be a non-negative whole number of seconds",
+      });
+      expect(h.jobs.startAgyLaneJob).not.toHaveBeenCalled();
+    }
+    const zero = harness({ reserveSeconds: 0 });
+    await zero.runner.startSession(REQUEST);
+    expect(zero.jobs.startAgyLaneJob.mock.calls[0][0].request.start.timeLimitSeconds).toBe(
+      REQUEST.timeLimitSeconds,
+    );
+    const notJobs = harness({
+      startsJobs: false,
+      reserveSeconds: Number.NaN,
+    });
+    await notJobs.runner.startSession(REQUEST);
+    expect(notJobs.inner.startSession).toHaveBeenCalledTimes(1);
+    expect(notJobs.jobs.startAgyLaneJob).not.toHaveBeenCalled();
   });
 
   it("puts the dispatch number into the request, so that it names the job itself", async () => {

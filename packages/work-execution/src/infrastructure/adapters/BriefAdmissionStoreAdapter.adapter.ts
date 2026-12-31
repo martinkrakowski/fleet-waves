@@ -80,8 +80,11 @@ function parseRecords(bytes: Buffer): Records | null {
   return records;
 }
 
-/** The first decision stays, except that `ready` gives way to `done-evidence`: work found merged is never admitted again. */
+/** The first decision stays, except that a held `ready` gives way to `unknown` and to `done-evidence`. */
 function keepsHeld(held: BriefAdmissionRecord, next: BriefAdmissionRecord): boolean {
+  if (held.verdict === 'ready' && next.verdict === 'unknown') {
+    return false;
+  }
   return next.verdict === 'unknown'
     || (held.verdict !== 'unknown' && !(held.verdict === 'ready' && next.verdict === 'done-evidence'));
 }

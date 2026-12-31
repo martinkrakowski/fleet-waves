@@ -30,6 +30,8 @@ interface Setup {
   readonly local?: unknown;
   readonly remote?: unknown;
   readonly waiting?: number;
+  /** What is at the lane's path when the attempt's record calls it a repository of its own. */
+  readonly own?: object;
 }
 
 function setup(over: Setup = {}) {
@@ -44,18 +46,20 @@ function setup(over: Setup = {}) {
   const listForRuns = vi.fn(async (ids: readonly string[]) => new Map(ids.map((runId) => [runId, [
     { version: 1, entryId: 'e1', runId, kind: 'conduct', key: null, state: 'parked', recordedAtIso: '2026-01-01T10:00:00.000Z' },
   ]])));
+  const readLaneFolder = vi.fn(async () => over.own);
   const runtime = {
     execution: {
-      workOrderRepository: { listWorkOrdersByProject: async () => [order('wo-a'), ...(over.dependent ? [order('wo-c', ['wo-a'])] : [])] },
+      workOrderRepository: { findWorkOrderById: async () => order('wo-a'), listWorkOrdersByProject: async () => [order('wo-a'), ...(over.dependent ? [order('wo-c', ['wo-a'])] : [])] },
       heldWorkOrderRepository: { listHeldWorkOrders: async () => over.held ?? { outcome: 'ok', records: Array.from({ length: over.waiting ?? 1 }, () => waiting) } },
       executionJournal: { listActiveReservations: async () => [] },
-      attemptRepository: { findAttemptById: async () => ({ worktreePath: '/w', baseCommit: BASE, runner: { hostName: 'h' }, artifacts: over.artifacts ?? { headCommit: HEAD, commitsSinceBase: [HEAD] } }) },
+      attemptRepository: { findAttemptById: async () => ({ id: 'attempt-1', workOrderId: 'wo-a', ...(over.own === undefined ? {} : { laneFolder: { form: 'own', baseCommit: BASE, receivedHead: null } }), worktreePath: '/w', baseCommit: BASE, runner: { hostName: 'h' }, artifacts: over.artifacts ?? { headCommit: HEAD, commitsSinceBase: [HEAD] } }) },
       forgeRead: {
         readBaseBranchCiState: async () => over.base ?? { outcome: 'found', baseBranch: 'main', headSha: MAIN },
         containsCommit,
         listMergedPullRequestsSince: async () => over.listed ?? { outcome: 'listed', pullRequests: [{ number: 7, headRef: 'x', headRefOid: HEAD, baseRefName: 'main', ...over.pullRequest }] },
         readPullRequestChangedFiles: async () => over.files ?? { outcome: 'found', files: ['src/a.ts'] },
       },
+      laneRepository: { readLaneFolder },
       workspace: {
         inspectWorktree: async () => ({ checkedOutCommit: HEAD, uncommittedPaths: [], untrackedPaths: [], ...over.worktree }),
         listWorktrees: async () => over.local ?? { outcome: 'listed', worktrees: runIds.map((runId) => ({ path: '/w', head: HEAD, branch: `fleet/${runId}`, locked: false, prunable: false })) },
@@ -66,11 +70,11 @@ function setup(over: Setup = {}) {
           runId, workOrderId: 'wo-a', attemptIds: ['attempt-0', 'attempt-1'], parked: { reason: 'gate-unrelated' },
         })) },
       laneRunJournal: { listForRuns },
-      profileRead: { readProjectProfile: async () => ({ clones: { h: { path: '/clone' } } }) },
+      profileRead: { readProjectProfile: async () => ({ repository: 'https://github.com/o/r.git', clones: { h: { path: '/clone', worktreeRoot: '/' } } }) },
       readRemoteBranchHead,
     },
   } as unknown as FleetCliRuntime;
-  return { runtime, containsCommit, listForRuns, readRemoteBranchHead };
+  return { runtime, containsCommit, listForRuns, readRemoteBranchHead, readLaneFolder };
 }
 
 async function status(runtime: FleetCliRuntime, extra: readonly string[] = []) {
@@ -125,6 +129,38 @@ describe('conductor status --parked-holds', () => {
     const { document } = await status(setup({ dependent: true, ...over }).runtime);
     expect(document.parkedHolds[0]).toMatchObject({ runId: RUN, landed });
     expect(Object.keys(document.parkedHolds[0]).filter((key) => key.startsWith('close'))).toEqual([]);
+  });
+
+  describe('with a lane that is a repository of its own, which git does not list', () => {
+    const PRESENT = { outcome: 'present', head: HEAD, branch: BRANCH, clean: true };
+    const notAWorktree = { local: { outcome: 'listed', worktrees: [] }, worktree: { checkedOutCommit: MAIN, uncommittedPaths: ['x'] } };
+
+    it('reads the folder its record names', async () => {
+      const { runtime, readLaneFolder } = setup({ ...notAWorktree, own: PRESENT });
+      expect((await status(runtime)).document.parkedHolds[0]).toMatchObject({ landed: 'yes', closeCommand: `fleet-v2 conductor stop ${RUN}` });
+      expect(readLaneFolder).toHaveBeenCalledWith({
+        clonePath: '/clone', worktreeRoot: '/', worktreePath: '/w', branchName: BRANCH, baseCommit: BASE,
+        repositoryAddress: 'https://github.com/o/r.git', recordedHost: { hostName: 'h' },
+      });
+    });
+
+    it.each([
+      ['no', 'it has edits', { ...PRESENT, clean: false }],
+      ['unknown', 'it has another commit', { ...PRESENT, head: MAIN }],
+      ['unknown', 'it has another branch', { ...PRESENT, branch: 'other' }],
+      ['unknown', 'it is gone', { outcome: 'missing' }],
+      ['unknown', 'it is refused', { outcome: 'refused', reason: 'lane-config-untrusted' }],
+    ])('says landed %s when %s', async (landed, _name, own) => {
+      const row = (await status(setup({ own }).runtime)).document.parkedHolds[0];
+      expect(row).toMatchObject({ runId: RUN, landed });
+      expect(row).not.toHaveProperty('closeCommand');
+    });
+
+    it('is not asked about for a worktree', async () => {
+      const { runtime, readLaneFolder } = setup();
+      await status(runtime);
+      expect(readLaneFolder).not.toHaveBeenCalled();
+    });
   });
 
   it.each(['containsCommit', 'readBaseBranchCiState', 'listMergedPullRequestsSince', 'readPullRequestChangedFiles'])(

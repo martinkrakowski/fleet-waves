@@ -8,7 +8,7 @@
 
 import type { CommandExecutorPort, CommandRunOptions, CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { ProjectProfileReadPort } from '../../application/ports/out/ProjectProfileReadPort.out-port.js';
-import { laneFolderFormOf, type AttemptRecord, type AttemptRunnerRecord } from '../../domain/execution-records.js';
+import { laneFolderFormOf, type AttemptRecord, type AttemptRunnerRecord, type LaneFolderRecord } from '../../domain/execution-records.js';
 import { checkCloneConfigTrusted, pinnedLocalGitArgv } from './GitClonePinning.helper.js';
 import { isCleanAbsolutePath } from './WorktreeRecreateAdapter.adapter.js';
 
@@ -23,9 +23,12 @@ export class LaneCommitNotReceivedError extends Error {
 /** The path of the clone that receives the attempt's commits, or null when it is not known. */
 export type LaneClonePathOf = (attempt: AttemptRecord) => Promise<string | null>;
 
-export interface ReceivedCommitSource {
+export interface LaneFolderRecordSource {
   /** The records of one folder. It runs for every read at a commit, so it must not copy the whole store. */
   listAttemptsByWorktreePath(worktreePath: string): Promise<readonly AttemptRecord[]>;
+}
+
+export interface ReceivedCommitSource extends LaneFolderRecordSource {
   readonly clonePathOf: LaneClonePathOf;
 }
 
@@ -64,26 +67,43 @@ export async function cloneWithReceivedCommit(
 }
 
 /**
- * The same for a caller that names a folder and no attempt; null when the folder is not a repository of its own. A path
- * can be used again, so the newest attempt made for it on this host says what it is. The rounds of one lane share the
- * folder and each keeps the head received from it, so any round of that attempt's work order can match. A caller
- * without a host name is answered from records without one.
+ * The attempts recorded for a folder on this host, and the newest of them: a path can be used again, so that one says
+ * what the folder is. A caller without a host name is answered from records without one. Null when there is no record.
  */
-export async function cloneForLaneFolder(
-  source: ReceivedCommitSource, worktreePath: string, recordedHost: AttemptRunnerRecord | null | undefined, commit: string,
-): Promise<string | null> {
+async function recordsOfFolder(
+  source: LaneFolderRecordSource, worktreePath: string, recordedHost: AttemptRunnerRecord | null | undefined,
+): Promise<{ readonly here: readonly AttemptRecord[]; readonly newest: AttemptRecord } | null> {
   const hostName = recordedHost?.hostName ?? null;
   const here = (await source.listAttemptsByWorktreePath(worktreePath)).filter(
     (attempt) => (attempt.runner?.hostName ?? null) === hostName,
   );
   const [first, ...others] = here;
-  if (first === undefined) {
+  return first === undefined
+    ? null
+    : { here, newest: others.reduce((latest, attempt) => (attempt.createdAtIso > latest.createdAtIso ? attempt : latest), first) };
+}
+
+/** The recorded form of a folder on this host, or null when no attempt is recorded for it. A failed read throws. */
+export async function recordedFormOfFolder(
+  source: LaneFolderRecordSource, worktreePath: string, recordedHost: AttemptRunnerRecord | null | undefined,
+): Promise<LaneFolderRecord['form'] | null> {
+  const records = await recordsOfFolder(source, worktreePath, recordedHost);
+  return records === null ? null : laneFolderFormOf(records.newest);
+}
+
+/**
+ * The same for a caller that names a folder and no attempt; null when the folder is not a repository of its own. The
+ * rounds of one lane share the folder and each keeps the head received from it, so any round of that attempt's work
+ * order can match.
+ */
+export async function cloneForLaneFolder(
+  source: ReceivedCommitSource, worktreePath: string, recordedHost: AttemptRunnerRecord | null | undefined, commit: string,
+): Promise<string | null> {
+  const records = await recordsOfFolder(source, worktreePath, recordedHost);
+  if (records === null || laneFolderFormOf(records.newest) !== 'own') {
     return null;
   }
-  const newest = others.reduce((latest, attempt) => (attempt.createdAtIso > latest.createdAtIso ? attempt : latest), first);
-  if (laneFolderFormOf(newest) !== 'own') {
-    return null;
-  }
+  const { here, newest } = records;
   const round = here.find((attempt) => attempt.workOrderId === newest.workOrderId && hasReceived(attempt, commit));
   return cloneWithReceivedCommit(round ?? newest, commit, source.clonePathOf);
 }

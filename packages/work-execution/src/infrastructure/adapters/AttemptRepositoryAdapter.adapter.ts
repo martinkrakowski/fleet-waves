@@ -149,14 +149,14 @@ function assertSwitched(statements: StateStatements, generation: string): void {
 }
 
 /** Opens an existing database that already holds a schema; a reader never creates a file or a table. */
-function openMovedDatabase(filePath: string): StateDatabase {
+function openMovedDatabase(filePath: string, readOnly: boolean): StateDatabase {
   // An empty file is refused before it is opened, because opening it would write its header.
   if (statSync(filePath, { throwIfNoEntry: false })?.size === 0) {
     throw new StateStoreMovedRefusedError('database-empty');
   }
   let handle: StateDatabase;
   try {
-    handle = openStateDatabase({ filePath, create: false });
+    handle = openStateDatabase({ filePath, create: false, readOnly });
   } catch (error) {
     if (error instanceof StateDatabaseRefusedError && error.reason === 'file-missing') {
       throw new StateStoreMovedRefusedError('database-missing');
@@ -176,34 +176,37 @@ function openMovedDatabase(filePath: string): StateDatabase {
   return handle;
 }
 
-/** One handle per state directory and generation, shared by every adapter of the process. */
+/**
+ * One handle per state directory, generation and access, shared by every adapter of the process with that
+ * access: a read-only adapter never reads through a writable handle.
+ */
 const MOVED_DATABASES = new Map<string, { readonly identity: string; readonly handle: StateDatabase }>();
 
 /**
  * The kept handle, as long as the path still names the file it was opened on. A removed file is refused and a
  * replaced one is opened again: a save through the old handle would reach a file that nothing reads.
  */
-function liveHandle(filePath: string, generation: string): StateDatabase {
-  const key = JSON.stringify([filePath, generation]);
+function liveHandle(filePath: string, generation: string, readOnly: boolean): StateDatabase {
+  const key = JSON.stringify([filePath, generation, readOnly]);
   const status = lstatSync(filePath, { throwIfNoEntry: false, bigint: true });
   const identity = `${status?.dev}:${status?.ino}`;
   const kept = MOVED_DATABASES.get(key);
   if (kept?.identity === identity) return kept.handle;
   MOVED_DATABASES.delete(key);
   kept?.handle.close();
-  const handle = openMovedDatabase(filePath);
+  const handle = openMovedDatabase(filePath, readOnly);
   MOVED_DATABASES.set(key, { identity, handle });
   return handle;
 }
 
-function movedDatabase(stateDir: string, generation: string): AttemptDatabase {
+function movedDatabase(stateDir: string, generation: string, readOnly: boolean): AttemptDatabase {
   const filePath = path.resolve(stateDir, STATE_DATABASE_FILE_NAME);
   return {
     filePath,
     check: (statements) => assertSwitched(statements, generation),
     // Resolved at each use, so that no `await` lies between looking at the file and the transaction.
     get handle() {
-      return liveHandle(filePath, generation);
+      return liveHandle(filePath, generation, readOnly);
     },
   };
 }
@@ -229,22 +232,27 @@ function rowSource(database: AttemptDatabase): AttemptRowSource {
 
 export type AttemptStoreStampResult = AttemptStoreStamp | null | undefined;
 
+/** The time one `attemptStoreStamp` call has for opening and reading together. */
 const STAMP_BUSY_TIMEOUT_MS = 250;
 
 /**
  * The attempt table's change token when `attempts.json` is a marker, `undefined` when it is not,
- * and `null` when the marker names a database that cannot be read. A dedicated connection keeps
- * the wait for a lock within the tick's budget.
+ * and `null` when the marker names a database that cannot be read or was not read in time. A dedicated
+ * read-only connection keeps the wait for a lock within the tick's budget: it waits only for what is left of it.
  */
 export async function attemptStoreStamp(stateDir: string): Promise<AttemptStoreStampResult> {
   const generation = await markerGenerationAt(path.join(stateDir, 'attempts.json'));
   if (generation === undefined) return undefined;
   const filePath = path.resolve(stateDir, STATE_DATABASE_FILE_NAME);
-  const status = lstatSync(filePath, { throwIfNoEntry: false });
-  if (status === undefined || !status.isFile() || status.size === 0) return null;
+  const deadlineAtMs = Date.now() + STAMP_BUSY_TIMEOUT_MS;
   let handle: StateDatabase | undefined;
   try {
-    handle = openStateDatabase({ filePath, create: false, busyTimeoutMs: STAMP_BUSY_TIMEOUT_MS });
+    const status = lstatSync(filePath, { throwIfNoEntry: false });
+    if (status === undefined || !status.isFile() || status.size === 0) return null;
+    const remaining = deadlineAtMs - Date.now();
+    if (remaining <= 0) return null;
+    handle = openStateDatabase({ filePath, create: false, readOnly: true, busyTimeoutMs: remaining });
+    if (Date.now() >= deadlineAtMs) return null;
     return handle.read((statements) => readAttemptStoreStamp(statements));
   } catch {
     return null;
@@ -591,6 +599,11 @@ interface ParsedSnapshot {
   readonly movedTo?: string;
   /** Each record's JSON text, made on first use, so a copy is one small parse. */
   readonly texts: Map<string, string>;
+  /**
+   * The snapshot of the bytes the file held before these. A read that began before a save and ends after it holds
+   * those older bytes: it uses their snapshot, neither parsing them again nor dropping the newer one. One step only.
+   */
+  previous?: ParsedSnapshot;
 }
 /**
  * The last parsed `attempts.json` per file, keyed by the exact bytes it was parsed from. The map is shared and never
@@ -598,6 +611,51 @@ interface ParsedSnapshot {
  */
 const PARSED_SNAPSHOTS = new Map<string, ParsedSnapshot>();
 const PARSED_SNAPSHOT_LIMIT = 4;
+
+/**
+ * Keeps `snapshot` as the last parsed one of `target`, with the one before it, and drops the oldest files past the
+ * limit.
+ */
+function keepSnapshot(target: string, snapshot: ParsedSnapshot): void {
+  const previous = PARSED_SNAPSHOTS.get(target);
+  if (previous !== undefined) {
+    delete previous.previous;
+    snapshot.previous = previous;
+  }
+  PARSED_SNAPSHOTS.delete(target);
+  PARSED_SNAPSHOTS.set(target, snapshot);
+  while (PARSED_SNAPSHOTS.size > PARSED_SNAPSHOT_LIMIT) {
+    const oldest = PARSED_SNAPSHOTS.keys().next().value;
+    if (oldest === undefined) break;
+    PARSED_SNAPSHOTS.delete(oldest);
+  }
+}
+
+/** The kept snapshot of exactly these bytes, or `undefined`. */
+function snapshotOf(target: string, bytes: Buffer): ParsedSnapshot | undefined {
+  const last = PARSED_SNAPSHOTS.get(target);
+  return [last, last?.previous].find((snapshot) => snapshot?.bytes.equals(bytes) === true);
+}
+
+/**
+ * Keeps what a save wrote as the parsed snapshot of exactly those bytes, so the next read does not parse the whole
+ * file again. Only the saved record changed, so only it goes through the reader. It carries no file identity: the
+ * next read still reads the file and compares every byte, and a write of any other process is parsed as before.
+ */
+function keepSavedSnapshot(
+  target: string,
+  bytes: Buffer,
+  previous: ParsedSnapshot,
+  records: Map<string, AttemptRecord>,
+  saved: AttemptRecord,
+): void {
+  const read = parseVersionedAttemptStateRecord(jsonForm(saved));
+  if (read.status !== 'ok') return;
+  records.set(saved.id, read.record);
+  const texts = new Map(previous.texts);
+  texts.delete(saved.id);
+  keepSnapshot(target, { bytes, records, texts });
+}
 
 /** A copy a caller may mutate without reaching the shared snapshot. */
 function detach(snapshot: ParsedSnapshot, record: AttemptRecord): AttemptRecord {
@@ -684,7 +742,7 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
 
     const stateFile = path.resolve(target);
     const saveToMoved = (generation: string): AttemptStoreTokens =>
-      saveToDatabase(movedDatabase(stateDir, generation), record, guardExisting);
+      saveToDatabase(movedDatabase(stateDir, generation, false), record, guardExisting);
     const movedBeforeLock = await markerGenerationAt(target);
     if (movedBeforeLock !== undefined) {
       const moved = saveToMoved(movedBeforeLock);
@@ -727,6 +785,7 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
         throw new Error(`attempts.json would exceed ${this.maxBytes} bytes: attempt ${record.id} was not saved`);
       }
       await timeStateWrite('attempts', () => writeBytesAtomically(target, bytes));
+      keepSavedSnapshot(target, bytes, current, records, saved);
       try {
         const stat = await fs.stat(target);
         written = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino };
@@ -776,7 +835,8 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
       return { database: this.options?.database };
     }
     const snapshot = await this.readRecordsFromDisk(path.join(stateDir, 'attempts.json'));
-    return snapshot.movedTo === undefined ? { snapshot } : { database: movedDatabase(stateDir, snapshot.movedTo) };
+    if (snapshot.movedTo === undefined) return { snapshot };
+    return { database: movedDatabase(stateDir, snapshot.movedTo, this.options?.readOnly === true) };
   }
 
   async findAttemptById(attemptId: string): Promise<AttemptRecord | null> {
@@ -891,8 +951,8 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
       if (marker.kind === 'marker') {
         return { bytes: buffer, records: map, texts: new Map(), movedTo: marker.generation };
       }
-      const snapshot = PARSED_SNAPSHOTS.get(target);
-      if (snapshot !== undefined && snapshot.bytes.equals(buffer)) {
+      const snapshot = snapshotOf(target, buffer);
+      if (snapshot !== undefined) {
         snapshot.identity = identity;
         snapshot.settled = settled;
         return snapshot;
@@ -908,13 +968,7 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
         map.set(item.id, item);
       }
       const parsed: ParsedSnapshot = { bytes: buffer, identity, settled, records: map, texts: new Map() };
-      PARSED_SNAPSHOTS.delete(target);
-      PARSED_SNAPSHOTS.set(target, parsed);
-      while (PARSED_SNAPSHOTS.size > PARSED_SNAPSHOT_LIMIT) {
-        const oldest = PARSED_SNAPSHOTS.keys().next().value;
-        if (oldest === undefined) break;
-        PARSED_SNAPSHOTS.delete(oldest);
-      }
+      keepSnapshot(target, parsed);
       return parsed;
     } finally {
       finishRead();
