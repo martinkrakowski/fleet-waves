@@ -235,6 +235,15 @@ describe('a no-commit fix round after a review-driven abandon (GAR1)', () => {
   });
 });
 
+it('a .git folder that changed during a check parks before the fix round of a failed review', () => {
+  const facts = (gitFolderChanged: boolean) => baseFacts({
+    state: 'gating', gate: 'unknown', codeReview: { ...passed, verdict: 'failed' },
+    gateUnknown: { retry: 0, operatorAbandoned: false, refused: true, ...(gitFolderChanged ? { gitFolderChanged: true as const } : {}) },
+  });
+  expect(nextLaneRunAction(record(), facts(true), NOW)).toMatchObject({ kind: 'park', reason: 'gate-infrastructure', qualifier: null });
+  expect(nextLaneRunAction(record(), facts(false), NOW)).toEqual({ kind: 'enter', to: 'fixing' });
+});
+
 describe('lane run decider: a failed slow gate phase after the reviews passed (GATEPHASE)', () => {
   const rejected = (overrides: Partial<LaneRunFacts> = {}) =>
     baseFacts({ state: 'accepting', gate: 'passed', briefCheck: passed, codeReview: passed, acceptance: 'rejected', acceptanceRejection: 'slow-gate', ...overrides });

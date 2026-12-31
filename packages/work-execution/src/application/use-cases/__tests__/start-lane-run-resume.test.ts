@@ -172,10 +172,13 @@ async function harness(options: {
       : { outcome: 'refused', reason: 'reserve-refused' };
   };
   let minted = 0;
+  const unasked = async (): Promise<never> => expect.fail('the lane repository port was asked');
   const deps = {
     isProxy: types.isProxy,
     salvageResume: { enabled: true },
     get laneRepository() { return options.laneRepository?.(); },
+    // A start from an existing branch asks this port nothing.
+    laneRepositoryPort: { readLaneFolder: unasked, createLaneRepository: unasked },
     computeDigest: DIGEST,
     halt: { read: async () => ({ state: 'clear', record: null }) },
     workOrderRepo: { findWorkOrderById: () => at('workOrder', async () => state.workOrder) },
@@ -316,13 +319,26 @@ describe('StartLaneRunUseCase salvage-resume execution', () => {
   it('refuses a new salvage start that asks for a lane repository of its own, and still answers one that has started', async () => {
     let setting: 'worktree' | 'own' = 'own';
     const h = await harness({ laneRepository: () => setting });
-    expect(await h.start()).toMatchObject({ outcome: 'refused', reason: 'lane-repository-not-built' });
+    expect(await h.start()).toEqual({
+      outcome: 'refused', reason: 'lane-repository-not-built',
+      detail: "a start from an existing branch cannot make policy.conductor.laneRepository 'own' yet; set it to 'worktree' or remove it",
+    });
     expect((['reserve', 'intent', 'checkout', 'saveAttempt', 'createRun'] as const).map(h.count)).toEqual([0, 0, 0, 0, 0]);
     setting = 'worktree';
     expect(await h.start()).toEqual(STARTED);
     setting = 'own';
     expect(await h.start()).toEqual(STARTED);
     expect(h.count('checkout')).toBe(1);
+  });
+
+  it.each(['checkout', 'brief', 'saveAttempt', 'createRun'] as const)('goes on in its worktree when the setting asks for a lane repository after a stop at %s', async (step) => {
+    let setting: 'worktree' | 'own' = 'worktree';
+    const h = await harness({ laneRepository: () => setting });
+    h.once[step] = () => { throw new Error('stopped'); };
+    expect(await h.start()).toMatchObject({ outcome: 'incomplete' });
+    setting = 'own';
+    expect(await h.start()).toEqual(STARTED);
+    expect(Object.hasOwn((await h.attempts.findAttemptById(ATTEMPT_ID)) ?? { laneFolder: null }, 'laneFolder')).toBe(false);
   });
 
   it('omits resumedFromRunId for a non-run conductor branch', async () => {

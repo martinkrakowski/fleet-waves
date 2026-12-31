@@ -252,7 +252,7 @@ async function realAnswerRecording(
 
 /** What the host prints for a finished run whose one report holds these results. */
 const finished = (...assertionResults: ReadonlyArray<{ readonly title: string; readonly status: string }>): string =>
-  `DONE 1\n${JSON.stringify({ testResults: [{ assertionResults }] })}\n`;
+  `DONE 1\0${JSON.stringify({ testResults: [{ assertionResults }] })}\0`;
 
 /** Every reason word the source of the real location method can answer. */
 function reasonsInProducerSource(): readonly string[] {
@@ -605,7 +605,7 @@ describe('the tests-on-base report of the router', () => {
         ['install-failed', ['WORD install-failed\n']],
         ['build-failed', ['WORD build-failed\n']],
         ['no-tests-ran', [finished()]],
-        ['report-unreadable', ['DONE 1\nno report\n']],
+        ['report-unreadable', ['DONE 1\0no report\0']],
         ['files-unsupported', ['NONE\n', '/absolute.test.ts\0']],
         ['host-unanswered', []],
         ['commits-unsupported', [], 'no-full-sha'],

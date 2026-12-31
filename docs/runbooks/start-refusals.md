@@ -9,7 +9,7 @@ These tables are not complete. The closed lists are `StartLaneRunRefusal` in `pa
 | Code | When it happens | Result |
 |---|---|---|
 | `halted` | The conductor's halt marker reads halted or cannot be read | `{ "outcome": "refused", "reason": "halted" }`, before anything is written. |
-| `lane-repository-not-built` | `policy.conductor.laneRepository` is `own`, which is not built yet | `{ "outcome": "refused", "reason": "lane-repository-not-built" }` with a `detail`, before anything is written. Set the key to `worktree` or remove it. Runs already started go on. |
+| `lane-repository-not-built` | `policy.conductor.laneRepository` is `own` and the start names an existing branch (`--from-branch`), which cannot make a lane repository yet | `{ "outcome": "refused", "reason": "lane-repository-not-built" }` with a `detail`, before anything is written. Set the key to `worktree` for this start. Runs already started go on in the form they have. |
 | `work-order-not-open` | The work order is in a terminal state | `{ "outcome": "refused", "reason": "work-order-not-open" }` |
 | `run-active-for-work-order` | Another run of the same work order has not ended | `{ "outcome": "refused", "reason": "run-active-for-work-order" }` |
 | `no-capacity` | The global cap (`--max-active-runs`, default `1`, at most `64`) or the project's `maxConcurrentLanes` is reached, no host has a free slot, or every candidate host is draining or absent. At a start also: every candidate host is quarantined. A host with a down tunnel is not a cause: `conductor start` runs no tunnel and reads every host as up, and a later admission does not check it. | `{ "outcome": "no-capacity" }`. No new reservation is held. A later attempt of a started run waits (`admission`); it does not park. |

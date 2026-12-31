@@ -56,7 +56,7 @@ import type {
 } from '../../ports/out/ReviewRequestPort.out-port.js';
 import type { LaneRunParkRequest } from '../../ports/out/LaneRunParkNoticePort.out-port.js';
 import type { HeadCiStateRead, ReadHeadCiStateRequest } from '../../ports/out/CiStatePort.out-port.js';
-import type { CiFailureDetailsPort, HeadCiFailureDetails } from '../../ports/out/CiFailureDetailsPort.out-port.js';
+import type { CiFailureDetailsPort, HeadCiFailureDetails, ReadHeadCiFailureDetailsRequest } from '../../ports/out/CiFailureDetailsPort.out-port.js';
 import type {
   PrepareFixAttemptRequest,
   PrepareFixAttemptResult,
@@ -4536,7 +4536,7 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
     expect(harness.fixRequests[0]!.numberedFixes.some((fix) => fix.includes('typescript:S3776'))).toBe(true);
   });
 
-  it('a second CI failure after the CI-fix round parks ci-failed-no-rounds and reads nothing more', async () => {
+  it('a second CI failure after the CI-fix round parks ci-failed-no-rounds after reading the details once more', async () => {
     const { harness, detailReads } = await spentRoundsHarness(SONAR_ISSUES);
     // The CI-fix round already ran for an earlier head of this run.
     const earlier = ciKeyAtRound(2, 'b'.repeat(12));
@@ -4545,7 +4545,7 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
 
     expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'ci-failed-no-rounds', qualifier: null });
     expect(harness.fixRequests).toHaveLength(0);
-    expect(detailReads).toEqual([]);
+    expect(detailReads).toEqual([COMMIT_A]);
   });
 
   it('a test failure (not a quality check) keeps today\'s park with the rounds spent', async () => {
@@ -4572,14 +4572,21 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
     }
   });
 
-  it('running checks hold a run only while it has a CI-fix budget', async () => {
+  it('running checks hold a run only while it has a CI-fix budget or an unchanged non-required quality check', async () => {
     const running: HeadCiFailureDetails = { headSha: COMMIT_A, failureClass: 'pending', issues: [] };
     const held = await spentRoundsHarness(running, { ciFixRounds: 1 });
     expect(await advance(held.harness)).toEqual({ outcome: 'waiting', reason: 'ci-pending' });
     expect(held.detailReads).toEqual([COMMIT_A]);
     const { harness, detailReads } = await spentRoundsHarness(running, { ciFixRounds: 0 });
     expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'ci-failed-no-rounds' });
-    expect(detailReads).toEqual([]);
+    expect(detailReads).toEqual([COMMIT_A]);
+
+    const unchanged: HeadCiFailureDetails = {
+      ...running, qualityOnChangedLines: 'none', qualityCheckRequired: false,
+    };
+    const passing = await spentRoundsHarness(unchanged, { ciFixRounds: 0 });
+    expect(await advance(passing.harness)).toEqual({ outcome: 'waiting', reason: 'ci-pending' });
+    expect(passing.detailReads).toEqual([COMMIT_A]);
   });
 
   /** Minutes after the run began to watch CI (`NOW`), as the pass clock. */
@@ -4661,13 +4668,104 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
   it('the budget comes from the wiring: 0 turns the round off, 2 allows a second one', async () => {
     const off = await spentRoundsHarness(SONAR_ISSUES, { ciFixRounds: 0 });
     expect(await advance(off.harness)).toEqual({ outcome: 'parked', reason: 'ci-failed-no-rounds', qualifier: null });
-    expect(off.detailReads).toEqual([]);
+    expect(off.detailReads).toEqual([COMMIT_A]);
 
     const two = await spentRoundsHarness(SONAR_ISSUES, { ciFixRounds: 2 });
     const earlier = ciKeyAtRound(2, 'b'.repeat(12));
     await appendIntent(two.harness, earlier, null, NOW);
     await appendResult(two.harness, earlier, 'refused', 'ci-failed', NOW);
     expect(await advance(two.harness)).toMatchObject({ outcome: 'acted', step: 'ci', result: 'refused', reasonCode: 'ci-failed' });
+  });
+
+  /** A round-0 run watching a failed CI at its collected head, with a pull request. */
+  async function roundZeroHarness(
+    details: HeadCiFailureDetails | null,
+    wiring: { readonly ciFixRounds?: number } = {},
+  ): Promise<{ readonly harness: Harness; readonly detailReads: ReadHeadCiFailureDetailsRequest[] }> {
+    const harness = await makeHarness(runRecord({ prNumber: 7 }), [collectedAttempt()], { wireParkNotice: true });
+    const accept = acceptKeyAt(HEAD12_A);
+    await appendIntent(harness, accept, null, NOW);
+    await appendResult(harness, accept, 'completed', 'accepted', NOW);
+    harness.setCiAnswer({ headSha: COMMIT_A, state: 'failed', reason: 'read' });
+    await conduct(harness, 'watching-ci', NOW);
+    const detailReads: ReadHeadCiFailureDetailsRequest[] = [];
+    const port: CiFailureDetailsPort = {
+      readHeadCiFailureDetails: async (request) => {
+        detailReads.push(request);
+        return details ?? { headSha: request.headSha, failureClass: 'unknown', issues: [] };
+      },
+    };
+    Object.assign(harness.deps, { ciFailureDetails: port, ...wiring });
+    return { harness, detailReads };
+  }
+
+  const UNCHANGED_PASS: HeadCiFailureDetails = {
+    headSha: COMMIT_A,
+    failureClass: 'quality-only',
+    issues: [],
+    qualityOnChangedLines: 'none',
+    qualityCheckRequired: false,
+  };
+
+  it('reads the ci failure details with the pull request number in round 0 and passes only a non-required check without findings on changed lines', async () => {
+    const { harness, detailReads } = await roundZeroHarness(UNCHANGED_PASS);
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'merging' });
+    expect(detailReads).toEqual([{ headSha: COMMIT_A, pullRequestNumber: 7 }]);
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    // The state entry names the state; the plain reason rides a keyed result of its own, because
+    // the journal carries a detail only on a result.
+    expect(entries.filter((entry) => entry.kind === 'conduct' && entry.state === 'merging'))
+      .toEqual([expect.objectContaining({ detail: null })]);
+    expect(entries.filter((entry) => entry.kind === 'result' && entry.detail === 'quality-check-no-findings-on-changed-lines'))
+      .toEqual([expect.objectContaining({ outcome: 'completed', reasonCode: null })]);
+    expect(harness.fixRequests).toHaveLength(0);
+    expect(harness.parkNoticeRequests).toHaveLength(0);
+  });
+
+  it('passes an unchanged non-required quality check in the last round even with no CI-fix budget', async () => {
+    const { harness, detailReads } = await spentRoundsHarness(UNCHANGED_PASS, { ciFixRounds: 0 });
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'merging' });
+    expect(detailReads).toEqual([COMMIT_A]);
+  });
+
+  it('parks an unchanged non-required quality check when the merge queue already dropped the head', async () => {
+    const { harness } = await spentRoundsHarness(UNCHANGED_PASS);
+    const enqueue = `${RUN_ID}/r2/merge-enqueue@${HEAD12_A}`;
+    await appendIntent(harness, enqueue, null, NOW);
+    await appendResult(harness, enqueue, 'completed', 'merge-dropped', NOW, 'checks');
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'ci-failed-no-rounds', qualifier: null });
+  });
+
+  it('starts an ordinary round-0 ci fix round when quality findings hit changed lines or another check failed', async () => {
+    for (const details of [
+      { ...UNCHANGED_PASS, qualityOnChangedLines: 'some' as const, qualityCheckRequired: true },
+      { ...UNCHANGED_PASS, qualityCheckRequired: true },
+      { ...UNCHANGED_PASS, qualityCheckRequired: 'unknown' as const },
+      { headSha: COMMIT_A, failureClass: 'other' as const, issues: [] },
+      { headSha: COMMIT_A, failureClass: 'unknown' as const, issues: [] },
+    ]) {
+      const { harness, detailReads } = await roundZeroHarness(details);
+      expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'ci', key: ciKeyAtRound(0), reasonCode: 'ci-failed' });
+      expect(detailReads).toEqual([{ headSha: COMMIT_A, pullRequestNumber: 7 }]);
+    }
+  });
+
+  it('waits in round 0 while other checks still run after a non-required quality check fails with no findings on changed lines', async () => {
+    const { harness } = await roundZeroHarness({ ...UNCHANGED_PASS, failureClass: 'pending' });
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'ci-pending' });
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'ci-pending' });
+  });
+
+  it('keeps today\'s ordinary round-0 failure when the failure details are unreadable or the port is unwired', async () => {
+    const thrown = await roundZeroHarness(null);
+    Object.assign(thrown.harness.deps, {
+      ciFailureDetails: { readHeadCiFailureDetails: async () => { throw new Error('forge down'); } },
+    });
+    expect(await advance(thrown.harness)).toMatchObject({ outcome: 'acted', step: 'ci', key: ciKeyAtRound(0) });
+
+    const unwired = await roundZeroHarness(UNCHANGED_PASS);
+    Object.assign(unwired.harness.deps, { ciFailureDetails: undefined });
+    expect(await advance(unwired.harness)).toMatchObject({ outcome: 'acted', step: 'ci', key: ciKeyAtRound(0) });
   });
 });
 

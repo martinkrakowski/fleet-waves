@@ -78,6 +78,10 @@ export function mergedTestResult(name: string, results: readonly GatePredicateRe
   }
   const durationMs = restore.durationMs + Math.max(...groups.map((group) => group.durationMs));
   const failed = results.filter((result) => result.verdict === 'fail');
+  const changed = results.find((result) => result.cause === 'git-folder-changed');
+  if (changed !== undefined) {
+    return { ...changed, name, durationMs };
+  }
   const decisive =
     failed[0] ??
     results.find((result) => result.verdict === 'unknown') ??

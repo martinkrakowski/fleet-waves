@@ -1,6 +1,6 @@
 # Runbook: gate-sandbox
 
-*Status: built, used by nothing. Nothing in this repository starts it, and merging it changes no host.*
+*Status: a host uses it when `runner.gateSlot.path` in its installation file names an installed copy. Merging a change here changes no installed copy: an administrator replaces that by hand, see [Replacing the installed copy](#replacing-the-installed-copy).*
 
 `bin/gate-sandbox` is a wrapper that runs one acceptance command in a restricted file, process and network view. It takes a check slot, as `bin/gate-slot` does, and runs the command inside [bubblewrap](https://github.com/containers/bubblewrap).
 
@@ -10,7 +10,7 @@ Every command runs without a network, also the package install. See [Network](#n
 
 A caller needs only this section. The caller and its standard input, output and error streams are trusted: the command gets these three streams as they are, whatever they lead to.
 
-**Call.** `gate-sandbox <command> [args...]`, with the worktree as the current folder. The worktree must be a linked git worktree (its `.git` is a file) and a direct child of a folder on a `worktrees` line.
+**Call.** `gate-sandbox <command> [args...]`, with the worktree as the current folder. The worktree must be a direct child of a folder on a `worktrees` line, and either a linked git worktree (its `.git` is a file) or a [worktree with its own repository](#a-worktree-with-its-own-repository).
 
 **Folders in, read-only.** The `ro` paths.
 
@@ -34,17 +34,38 @@ The worktree's `.git` file is writable like the rest of the worktree, but it is 
 |---|---|
 | the command's own | The command ran and ended. 128 plus the signal when a signal ended it |
 | 75, and the last line on stderr is `gate-slot: no slot within the wait limit` | No result: no slot was free, or the limits could not be set, or the command never started, or the view ended without reporting a result, or the worktree's `.git` file changed. Except for a busy host, the line before it starts with `gate-sandbox:` and gives the reason |
+| 75, and the last line on stderr is `gate-sandbox: no result, look at the .git folder before the next check` | No result: the `.git` folder of a [worktree with its own repository](#a-worktree-with-its-own-repository) changed during the check, or could not be compared after a stop. The line before it says when, and why if there is a more exact reason. Do not repeat the check before somebody has looked |
 | 2 | Called without a command |
 
-Treat the 75 case as "unknown, try again a limited number of times". A wrong configuration also gives it, and repeating does not help then: read the reason. A 75 without that last line is the command's own code.
+Treat the first 75 case as "unknown, try again a limited number of times". A wrong configuration also gives it, and repeating does not help then: read the reason. A 75 without one of these two last lines is the command's own code.
+
+A release of the platform that does not know the second last line neither repeats that check nor takes it as passed, and shows it as a failed command with `exit 75` and these two lines at the end of its output.
 
 Three codes can come from outside the command, without the line above:
 
-- 143, 130 or 129: the wrapper was ended by TERM, INT or HUP while it waited for a slot or while the command ran. A signal between the two, before the command started, gives the 75 line.
+- 143, 130 or 129: the wrapper was ended by TERM, INT or HUP while it waited for a slot or while the command ran. A signal between the two, before the command started, gives the 75 line. For a worktree with its own repository, the `.git` folder is compared before the wrapper ends, whenever the signal came: a change gives 75 with the line of the change. Without a change the codes are the ones above, and a signal after the command ended, during the last comparison, gives the slot line with the reason `stopped after the command ended`. After a signal each of the two readings of the comparison ends after five seconds at most; a folder that was not read by then is not taken as unchanged and gives the line of the change too.
 - 2: the slot program found a setup error that the wrapper did not find first. The wrapper checks its settings, `flock` and the lock folder before it calls it.
 - 126 or 127: the installed wrapper was removed or changed while it waited for a slot.
 
 **Start and end.** Before every command the same view is started once as a trial. The trial also checks that a command given by name exists on the configured path. The wrapper stays the parent and holds the slot until the command has ended. When the wrapper ends, every process in the view ends. One gap remains: a wrapper ended by `KILL` in the instant between starting bubblewrap and bubblewrap asking to end with it leaves the command running, without a slot, until it is done.
+
+## A worktree with its own repository
+
+Its `.git` is a folder. The wrapper accepts it only when all of this holds, and otherwise gives the 75 line with the reason:
+
+- The configuration has the line `objects`, which names the clone's `objects` folder. The worktree is never asked where the clone is.
+- `.git` is a real folder. It and everything in it are plain files and folders of the user who runs the check, at most 100000 of them and 1 GiB together.
+- It has `HEAD`, `config`, `objects` and `refs`, and no `commondir`, `gitdir`, `modules`, `worktrees`, `config.worktree` or `core.worktree` setting. So it is not part of another repository and serves no other folder.
+- No file in it has a second name (a hard link), except files below `objects`. Neither the platform nor git gives other files one. `git clone` of the worktree on the same disk does it for the object files, so these are accepted; `objects/info/alternates` is not one of them.
+- Its `config` has none of these settings: `include`, `includeIf`, `extensions.worktreeConfig`, `core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, `core.pager`, `core.editor`, `core.attributesFile`, `core.askPass`, `pager.*`, `credential.helper` (also for one address), `gpg.program` (also `gpg.<format>.program`), `filter.*`, `diff.external`, `diff.<driver>.command`, `diff.<driver>.textconv`, `merge.<driver>.driver`, or an alias that starts a program (its value begins with `!`). They lead to files or programs that the comparison below does not cover. The settings that the platform writes for a new worktree are accepted, and so is every other setting.
+- Its `config` can be read line by line: at most 64 KiB, only headers, settings and comments in the usual form, no value that goes on in the next line (it ends in an odd number of backslashes), no carriage return or other control character. The wrapper reads the file itself and does not ask git. The reason gives the number of the first line it cannot read.
+- `objects/info/alternates` has exactly one line, and that is the path of the `objects` line, letter for letter.
+
+**What the command sees.** The clone's `objects` folder, read-only. `ro` and `rw` lines that name the clone's `.git` folder or something in it are left out for such a worktree. A listed folder above it is refused, because it would show the whole clone. The worktree is writable, but its `.git` folder is read-only, as the git data of a linked worktree is: git can read, and a command that stages, commits or changes a setting fails with its own code.
+
+**What is compared.** Everything in the worktree's `.git` folder: names, kinds, modes, owners and contents, before the trial start, after it and after the command. Times are left out, because reading and refreshing change them. The result of a reading is kept in memory, so a full scratch folder is never taken for a change. The comparison is needed next to the read-only view, because an object file can have a second name elsewhere in the worktree, and because a process outside the view can still write there. No list of important files has to be kept up to date, since nothing is left out. The clone's objects are not compared, as for a linked worktree: the command sees them read-only and the worktree holds no second name of them.
+
+A difference gives 75 with the last line `gate-sandbox: no result, look at the .git folder before the next check`. It is not the line of a busy host, because a caller repeats a check after that one, and the repeated check would start from the changed folder. The wrapper repairs nothing: look at the folder before git is used in it again.
 
 ## Configuration
 
@@ -62,6 +83,7 @@ One entry per line, a word and its value. Lines that start with `#` are comments
 | `processes <number>` | The most processes and threads for one check, from 64 to 16384. Needed |
 | `ro <path>` | A file or folder to show read-only. A link is shown as the same link; list its target too. Its target is read once, so a later change of the link changes nothing in the view |
 | `rw <path>` | A file or folder to show writable |
+| `objects <folder>` | The `objects` folder of the clone. Needed for worktrees with their own repository only; it changes nothing for linked worktrees. At most one |
 | `install <command>` | The exact install command. It runs without a network, from the packages in the cache |
 | `env <name>` | Pass this variable on when the caller has it |
 | `set <name> <value>` | Set this variable |
@@ -96,6 +118,7 @@ ro /opt/node
 ro /srv/work/corepack
 ro /srv/work/yarn-cache
 ro /srv/work/clone/.git
+objects /srv/work/clone/.git/objects
 rw /srv/work/clone/.turbo/cache
 install yarn install --immutable
 env LANG
@@ -216,10 +239,76 @@ A listed path that was moved, deleted or replaced by a link is refused, and it i
 
 A read-only path that became a link is shown as that link, without its target, so the view may start and the tools then report missing files.
 
+## Replacing the installed copy
+
+The callers start the wrapper in the same way before and after a change of it, so the installed copy and the release of the platform can be replaced in either order:
+
+- An older copy with a newer release: linked worktrees work as before. A worktree with its own repository gets the 75 line, never a result.
+- A newer copy with an older release: linked worktrees work as before, and no other form is started.
+
+The configuration has an order, because a copy that does not know the word `objects` refuses every check:
+
+1. Run the test of the new copy by hand, see [Tests](#tests), and compare the new copy with `scripts/gate-sandbox-hash.txt`. Nothing compares an installed copy by itself.
+2. The administrator replaces the installed copy in one step: write it next to the old one, then rename it. A check that is waiting for its slot at that moment goes on with the new copy.
+3. Add the line `objects`.
+4. Only then let lanes start with their own repository.
+
+To go back, end the lanes with their own repository, remove the line `objects`, and only then install the older copy.
+
+### The commands
+
+Run them on the host, in one shell, as the user who runs the checks. Replace the three values in `<...>`: a clean checkout of the main branch, a linked worktree directly below a `worktrees` folder, and the clone. Stop at the first step that does not show what it should.
+
+```sh
+NEW=<checkout>; TREE=<linked worktree>; CLONE=<clone>
+BIN=/usr/local/libexec/fleet-v2/gate-sandbox; CONF=/etc/fleet-v2/gate-sandbox.conf
+```
+
+| Step | Command | It worked when |
+|---|---|---|
+| 1a | `(cd "$NEW" && sha256sum -c scripts/gate-sandbox-hash.txt)` | it prints `bin/gate-sandbox: OK` |
+| 1b | `sh "$NEW/tests/gate-sandbox.test.sh" > ~/gate-sandbox-test.log; tail -n 1 ~/gate-sandbox-test.log` | it prints `gate-sandbox: all tests passed` |
+| 2a | `if [ -e "$BIN.before" ]; then echo stop; elif [ -e "$CONF.before" ]; then echo stop; else sudo cp -p "$BIN" "$BIN.before" && sudo cp -p "$CONF" "$CONF.before"; fi` | it does not print `stop`, and `cmp "$BIN" "$BIN.before" && cmp "$CONF" "$CONF.before"` prints nothing |
+| 2b | `sudo install -o root -g root -m 0755 "$NEW/bin/gate-sandbox" "$BIN.new"` | `cmp "$NEW/bin/gate-sandbox" "$BIN.new"` prints nothing |
+| 2c | `sudo mv -fT "$BIN.new" "$BIN"` | `stat -c '%U %a' "$BIN"` prints `root 755`, and `sha256sum "$BIN"` the number in `scripts/gate-sandbox-hash.txt` |
+| 2d | `(cd "$TREE" && "$BIN" true; echo "code $?")` | it prints `code 0` and nothing else |
+| 3a | `sudo cp -p "$CONF" "$CONF.new" && sudo sh -c 'echo "objects $1/.git/objects" >> "$2"' x "$CLONE" "$CONF.new"` | `diff "$CONF" "$CONF.new"` shows this one new line only |
+| 3b | `sudo mv -fT "$CONF.new" "$CONF"` | `stat -c '%U %a' "$CONF"` prints `root 644`, and step 2d still prints `code 0` |
+| 3c | the commands below the table | they print the same commit id twice, then `code 0` |
+
+When the configuration has a line `objects` already, leave out steps 3a and 3b, but not 3c.
+
+Step 2a prints `stop` when a copy with the name `.before` exists already. It belongs to an earlier replacement, or to a first try of this one, and may be the only copy of the version to go back to. Do not overwrite it. Compare it with the installed file (`cmp`). When both `.before` files equal the installed files, go on with step 2b. When the installed file is the new one already (`cmp "$NEW/bin/gate-sandbox" "$BIN"` prints nothing), this is a first try that stopped after step 2c: keep both `.before` files, they are the way back, and go on with step 2d. Only when the installed file is neither of the two do the `.before` files belong to an earlier replacement: give each one that exists a name with its date, `sudo mv -nT "$BIN.before" "$BIN.before-$(date -r "$BIN.before" +%F)"`, the same with `$CONF`, and do step 2a again.
+
+Step 3c proves the value of `objects` itself, which no linked worktree uses. It makes a small repository of its own in a new folder next to the linked worktree, reads a commit of the clone through it in the view, and removes the folder:
+
+```sh
+OWN=$(dirname "$TREE")/gate-sandbox-objects
+mkdir "$OWN" && {
+  git init -q --template= --object-format="$(git -C "$CLONE" rev-parse --show-object-format)" "$OWN"
+  echo "$CLONE/.git/objects" > "$OWN/.git/objects/info/alternates"
+  git -C "$CLONE" rev-parse HEAD
+  (cd "$OWN" && "$BIN" git rev-parse --verify "$(git -C "$CLONE" rev-parse HEAD)^{commit}"; echo "code $?")
+  rm -rf -- "$OWN"
+}
+```
+
+`borrows from another folder` means that the line `objects` does not name the objects folder of this clone. `File exists` means that the folder is left from an earlier try: look at it and remove it. It is not a worktree of the clone, so remove it also when the step fails.
+
+To go back, after the last lane with its own repository has ended:
+
+| Step | Command | It worked when |
+|---|---|---|
+| 1 | `sudo cp -p "$CONF" "$CONF.new" && sudo sed -i '/^objects /d' "$CONF.new" && sudo mv -fT "$CONF.new" "$CONF"` | `grep -c '^objects ' "$CONF"` prints `0`, and step 2d above prints `code 0` |
+| 2 | `sudo cp -p "$BIN.before" "$BIN.new" && sudo mv -fT "$BIN.new" "$BIN"` | `cmp "$BIN" "$BIN.before"` prints nothing, and step 2d above prints `code 0` |
+
+When the older copy knows the word `objects` and the line was there before, step 1 of going back is not needed.
+
 ## Known gaps
 
 - The checks judge themselves. A command can still print or return whatever it likes about its own worktree.
 - A caller that starts the check from another folder than the worktree is refused.
+- One line `objects` serves one clone. Worktrees of a second clone on the same host can only be linked ones.
 - Commands that write to the clone's `.git`, use the user's service manager or a container service do not work inside the view.
 - Two tests need the user's service manager and skip in the view, each with a line that starts with `SKIP`: the tests of the real view in `tests/gate-sandbox.test.sh`, and one test of the detached lane jobs in `packages/work-execution`. Run them outside the view when a change touches what they cover.
 - A command cannot raise its own limits, because the host mounts the control groups with `nsdelegate`, as systemd does. The tests of the real view check this; the wrapper does not, so run them on every host before the installation.

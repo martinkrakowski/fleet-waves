@@ -22,6 +22,14 @@ export function placementText(row: ScheduleRowView): string {
   if (row.placement === "parked") {
     return row.park === null ? "parked" : `parked · ${row.park.reason}`;
   }
+  if (
+    row.placement === "waiting" &&
+    row.state === "fixing" &&
+    typeof row.waitingHost === "string" &&
+    row.waitingHost.length > 0
+  ) {
+    return `waiting for a place on ${row.waitingHost}`;
+  }
   return "waiting (reason recorded per pass once traces exist)";
 }
 

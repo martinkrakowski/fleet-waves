@@ -1,4 +1,4 @@
-import { promises as fs } from 'node:fs';
+import { constants as fsConstants, promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -222,15 +222,99 @@ describe('LaneRunJournalAdapter read cache (STATUSCOST1b)', () => {
     }
   });
 
-  it('reads through a symlink uncached so a replaced target is always seen', async () => {
+  it('refuses a symlinked run journal without reading or quarantining in cached, uncached, writable, and read-only modes', async () => {
     const real = path.join(dir, 'real.json');
-    await writeJsonAtomically(real, [entry(RUN_A)]);
+    const first = entry(RUN_A);
+    await writeJsonAtomically(real, [first]);
+    const untouched = await fs.readFile(real, 'utf8');
     await fs.symlink(real, file);
-    const adapter = cached();
-    expect(await adapter.listAll()).toHaveLength(1);
-    await writeJsonAtomically(real, [entry(RUN_A), entry(RUN_B)]);
-    expect(await adapter.listAll()).toHaveLength(2);
-    expect(await diskReads(async () => { await adapter.listAll(); await adapter.listAll(); })).toBe(2);
+    // A pending tail exercises the combined-size check's snapshot stat as well.
+    await fs.writeFile(
+      `${file}.tail`,
+      `${JSON.stringify({ tailVersion: 1, baseCount: 1, baseLastEntryId: first.entryId })}\n`,
+    );
+    const readFileSpy = vi.spyOn(fs, 'readFile');
+    const statSpy = vi.spyOn(fs, 'stat');
+    const openSpy = vi.spyOn(fs, 'open');
+    try {
+      for (const readCache of [true, false]) {
+        for (const readOnly of [false, true]) {
+          const adapter = cached({ readOnly, ...(readCache ? {} : { readCache: false }) });
+          await expect(adapter.listAll()).rejects.toBeInstanceOf(
+            readOnly ? StateFileUnreadableReadOnlyError : StateFileUnreadableError,
+          );
+          await expect(adapter.listAll()).rejects.toMatchObject({ detail: 'not a regular file' });
+          if (!readOnly) {
+            await expect(adapter.append(entry(RUN_B))).rejects.toMatchObject({
+              quarantinePath: null,
+              detail: 'not a regular file',
+            });
+          }
+        }
+      }
+      expect(readFileSpy.mock.calls.filter(([target]) => String(target) === file || String(target) === real)).toEqual([]);
+      expect(statSpy.mock.calls.filter(([target]) => String(target) === file)).toEqual([]);
+      expect(
+        openSpy.mock.calls.every(([target, flags]) =>
+          String(target) !== file || (Number(flags) & fsConstants.O_NOFOLLOW) !== 0,
+        ),
+      ).toBe(true);
+    } finally {
+      readFileSpy.mockRestore();
+      statSpy.mockRestore();
+      openSpy.mockRestore();
+    }
+    expect((await fs.readdir(dir)).includes('quarantine')).toBe(false);
+    expect(await fs.readFile(real, 'utf8')).toBe(untouched);
+  });
+
+  it('refuses a dangling symlink and a directory at the run journal path without treating them as empty', async () => {
+    await fs.symlink(path.join(dir, 'missing.json'), file);
+    for (const readOnly of [false, true]) {
+      const adapter = cached({ readOnly });
+      await expect(adapter.listAll()).rejects.toBeInstanceOf(
+        readOnly ? StateFileUnreadableReadOnlyError : StateFileUnreadableError,
+      );
+      await expect(adapter.listAll()).rejects.toMatchObject({ detail: 'not a regular file' });
+    }
+    expect((await fs.readdir(dir)).includes('quarantine')).toBe(false);
+
+    await fs.rm(file);
+    await fs.mkdir(file);
+    for (const readCache of [true, false]) {
+      for (const readOnly of [false, true]) {
+        const adapter = cached({ readOnly, ...(readCache ? {} : { readCache: false }) });
+        await expect(adapter.listAll()).rejects.toBeInstanceOf(
+          readOnly ? StateFileUnreadableReadOnlyError : StateFileUnreadableError,
+        );
+        await expect(adapter.listAll()).rejects.toMatchObject({ detail: 'not a regular file' });
+      }
+    }
+    expect((await fs.readdir(dir)).includes('quarantine')).toBe(false);
+  });
+
+  it('reads an oversized regular run journal uncached from its opened handle without following a symlink', async () => {
+    const body = `${JSON.stringify([entry(RUN_A)])}\n`;
+    await writeBytesAtomically(file, Buffer.concat([Buffer.from(body), Buffer.alloc(64, ' ')]));
+    const adapter = new LaneRunJournalAdapter({ stateDir: dir, nowMs: LATER, maxFileBytes: body.length });
+    const readFileSpy = vi.spyOn(fs, 'readFile');
+    const openSpy = vi.spyOn(fs, 'open');
+    try {
+      const reads = await diskReads(async () => {
+        expect(await adapter.listAll()).toHaveLength(1);
+        expect(await adapter.listAll()).toHaveLength(1);
+      });
+      expect(reads).toBe(2);
+      expect(readFileSpy).not.toHaveBeenCalled();
+      expect(
+        openSpy.mock.calls.every(([target, flags]) =>
+          String(target) !== file || (Number(flags) & fsConstants.O_NOFOLLOW) !== 0,
+        ),
+      ).toBe(true);
+    } finally {
+      readFileSpy.mockRestore();
+      openSpy.mockRestore();
+    }
   });
 
   it('keeps at most four snapshots', async () => {
