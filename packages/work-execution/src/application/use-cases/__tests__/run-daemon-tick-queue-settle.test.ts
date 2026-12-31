@@ -27,7 +27,7 @@ import type { ConductorHaltState } from '../../../domain/conductor-halt.js';
 import type { DaemonEventRecord } from '../../../domain/daemon-events.js';
 import type { MergeQueueEntryRecord } from '../../../domain/merge-queue-records.js';
 import type { MergeRepoPolicy } from '../../../domain/merge-queue-decider.js';
-import type { LeaseAcquireRequest, LeaseHoldRequest } from '../../../domain/lane-run-lease.js';
+import type { LeaseAcquireRequest, LeaseHoldRequest, LeaseRenewRequest } from '../../../domain/lane-run-lease.js';
 
 const TICK_A = `tick-0${'1'.repeat(25)}`;
 const DIGEST_A = '00000000000a';
@@ -71,8 +71,10 @@ class FakeStatus implements Pick<DaemonStatusPort, 'read' | 'write'> {
   }
 }
 
-class FakeLease implements Pick<DaemonLeasePort, 'acquire' | 'release' | 'read'> {
+class FakeLease implements Pick<DaemonLeasePort, 'acquire' | 'release' | 'read' | 'renew'> {
   readonly records = new Map<string, DaemonLeaseRecord>();
+  readonly releases: (LeaseHoldRequest & { scope: string })[] = [];
+  readonly renewals: (LeaseRenewRequest & { scope: string })[] = [];
   async read(scope: string): Promise<DaemonLeaseRecord | null> {
     return this.records.get(scope) ?? null;
   }
@@ -89,6 +91,7 @@ class FakeLease implements Pick<DaemonLeasePort, 'acquire' | 'release' | 'read'>
     return { outcome: 'ok', lease };
   }
   async release(request: LeaseHoldRequest & { scope: string }): Promise<DaemonLeaseResult> {
+    this.releases.push(request);
     const existing = this.records.get(request.scope);
     return {
       outcome: 'ok',
@@ -100,6 +103,18 @@ class FakeLease implements Pick<DaemonLeasePort, 'acquire' | 'release' | 'read'>
         leaseUntilIso: request.nowIso,
       },
     };
+  }
+  async renew(request: LeaseRenewRequest & { scope: string }): Promise<DaemonLeaseResult> {
+    this.renewals.push(request);
+    const lease: DaemonLeaseRecord = {
+      version: DAEMON_RECORD_VERSION,
+      scope: request.scope,
+      holderId: request.holderId,
+      fence: request.fence,
+      leaseUntilIso: request.leaseUntilIso,
+    };
+    this.records.set(request.scope, lease);
+    return { outcome: 'ok', lease };
   }
 }
 
@@ -174,6 +189,7 @@ class FakeSettle {
 interface Harness {
   readonly status: FakeStatus;
   readonly events: FakeEvents;
+  readonly lease: FakeLease;
   readonly mergePass: FakeMergePass;
   readonly journal: FakeJournal;
   readonly settle: FakeSettle | null;
@@ -253,7 +269,16 @@ function makeHarness(
       deadlineIso: DEADLINE,
       ...requestOverrides,
     });
-  return { status, events, mergePass, journal, settle: overrides.settle ?? null, clock: overrides.clock ?? nowFn, run };
+  return {
+    status,
+    events,
+    lease,
+    mergePass,
+    journal,
+    settle: overrides.settle ?? null,
+    clock: overrides.clock ?? nowFn,
+    run,
+  };
 }
 
 function journalledEntry(): RunMergePassResult['entries'][number] {
@@ -423,6 +448,27 @@ describe('merge-pass queue settlement', () => {
       { repository: { owner: 'fleet', repo: 'v2-a' }, deadlineIso: '2026-11-01T12:00:02.000Z' },
     ]);
     expectJournalled(tickHarness.events.events);
+  });
+
+  it('keeps the lease held while a settlement that timed out may still write', async () => {
+    const settle = new FakeSettle();
+    settle.neverAnswers = true;
+    const h = makeHarness({ settle, mergePassResult: completedPass() });
+    const result = await h.run({ deadlineIso: '2026-11-01T12:00:02.000Z' });
+    expect(result.exitCode).toBe(0);
+    expect(result.status?.jobs[0]).toMatchObject({ outcome: 'completed', reasonCode: 'queue-settle-refused' });
+    // The settlement is still running and may still write a queue transition,
+    // so the lease is held and extended, never released.
+    expect(h.lease.releases).toHaveLength(0);
+    expect(h.lease.renewals).toHaveLength(1);
+    expect(h.lease.renewals[0].scope).toBe(`merge/${DIGEST_A}`);
+    expect(h.lease.renewals[0].holderId).toBe(TICK_A);
+
+    // A settlement that answered leaves the lease release as it was.
+    const answered = makeHarness({ settle: new FakeSettle(), mergePassResult: completedPass() });
+    await answered.run();
+    expect(answered.lease.releases).toHaveLength(1);
+    expect(answered.lease.renewals).toHaveLength(0);
   });
 
   it('does not settle while the merge pass reports a halt', async () => {

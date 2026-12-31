@@ -401,7 +401,8 @@ function validStatusRecord(value: unknown): DaemonStatusRecord | null {
   return read.ok ? read.record : null;
 }
 
-const SETTLEMENT_REFUSED = Object.freeze({ outcome: 'refused' });
+/** The marker the settlement race answers with when the call did not come back in time. */
+const SETTLEMENT_TIMEOUT = Symbol('settlement-timeout');
 
 /** True when any entry of a merge pass reports a halt or the killall train pause. */
 function mergePassHalted(result: RunMergePassResult): boolean {
@@ -449,20 +450,34 @@ function settlementWindow(
   }
 }
 
+/** The settlement's answer: the reason code it calls for and whether the call is still running. */
+interface SettlementOutcome {
+  readonly reasonCode: string | null;
+  /**
+   * True when the call did not answer before its window: it is still running
+   * and may yet write a queue transition, so the job's lease must stay held.
+   */
+  readonly inFlight: boolean;
+}
+
 /**
  * One bounded settlement call after a completed merge pass, under the job's
  * existing lease. Never throws; a refusal, a malformed or late answer yields
  * `queue-settle-refused`, and an unreadable deadline yields no reason code.
+ * A call that does not answer before its window is left running (it cannot be
+ * cancelled), so the answer says that it is still in flight: the caller keeps
+ * the lease, and a queue transition it may still write cannot land after the
+ * lease was released.
  */
 async function settleQueueForPass(
   settle: Pick<SettleMergeQueueUseCase, 'settleMergeQueue'>,
   repository: DaemonRepositoryRef,
   jobDeadlineIso: string,
   clock: () => string,
-): Promise<string | null> {
+): Promise<SettlementOutcome> {
   const window = settlementWindow(jobDeadlineIso, clock);
   if (window === null) {
-    return null;
+    return { reasonCode: null, inFlight: false };
   }
   try {
     const answer: unknown = await withTimeout<unknown>(
@@ -471,17 +486,21 @@ async function settleQueueForPass(
         deadlineIso: window.deadlineIso,
       }),
       window.waitMs,
-      () => SETTLEMENT_REFUSED,
+      () => SETTLEMENT_TIMEOUT,
     );
-    return settlementReasonCode(answer);
+    if (answer === SETTLEMENT_TIMEOUT) {
+      return { reasonCode: 'queue-settle-refused', inFlight: true };
+    }
+    return { reasonCode: settlementReasonCode(answer), inFlight: false };
   } catch {
-    return 'queue-settle-refused';
+    return { reasonCode: 'queue-settle-refused', inFlight: false };
   }
 }
 
 /** One merge-pass job instance: wraps the merge pass for one repository. */
 class MergePassJob implements DaemonJobPort {
   private reported: readonly JournalledKey[] = [];
+  private settlementRunning = false;
 
   constructor(
     private readonly repository: DaemonRepositoryRef,
@@ -497,8 +516,17 @@ class MergePassJob implements DaemonJobPort {
     return this.reported;
   }
 
+  /**
+   * True when the last pass left a settlement call running: it may still write
+   * a queue transition, so the lease of this job must not be released.
+   */
+  get settlementInFlight(): boolean {
+    return this.settlementRunning;
+  }
+
   async pass(request: DaemonJobPassRequest): Promise<DaemonJobOutcome> {
     this.reported = [];
+    this.settlementRunning = false;
     const result = await this.mergePass.runMergePass({
       repository: { owner: this.repository.owner, repo: this.repository.repo },
       repoDigest: this.repository.repoDigest,
@@ -516,13 +544,14 @@ class MergePassJob implements DaemonJobPort {
     ) {
       return outcome;
     }
-    const reasonCode = await settleQueueForPass(
+    const settlement = await settleQueueForPass(
       this.settleMergeQueue,
       this.repository,
       request.deadlineIso,
       this.clock,
     );
-    return reasonCode === null ? outcome : { ...outcome, reasonCode };
+    this.settlementRunning = settlement.inFlight;
+    return settlement.reasonCode === null ? outcome : { ...outcome, reasonCode: settlement.reasonCode };
   }
 }
 
@@ -1304,6 +1333,12 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
     if (timedOut) {
       const timedOutAtIso = ctx.clock();
       await this.extendTimedOutLease(ctx, job.leaseScope, taken.fence, timedOutAtIso);
+    } else if (job instanceof MergePassJob && job.settlementInFlight) {
+      // A settlement that did not answer in time is still running and may
+      // still write a queue transition: the lease is held (and extended) instead
+      // of released, so no other tick can act on this repository while that
+      // write lands.
+      await this.extendTimedOutLease(ctx, job.leaseScope, taken.fence, ctx.clock());
     } else {
       const released = await this.releaseLease(ctx, job.leaseScope, taken.fence);
       if (!released && outcome.outcome !== 'refused') {
@@ -1442,11 +1477,11 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
   }
 
   /**
-   * On a timeout, renew the held lease from the timeout instant so it outlasts
-   * the next tick: the renewed lease is held for at least the next tick's
-   * spacing and never longer than the longest lease. A missing, refusing,
-   * throwing or slow renew is swallowed: the original lease stays held and is
-   * never released.
+   * On a timeout — of the pass itself or of a settlement that is still running
+   * — renew the held lease from the timeout instant so it outlasts the next
+   * tick: the renewed lease is held for at least the next tick's spacing and
+   * never longer than the longest lease. A missing, refusing, throwing or slow
+   * renew is swallowed: the original lease stays held and is never released.
    */
   private async extendTimedOutLease(
     ctx: TickContext,
