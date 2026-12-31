@@ -329,19 +329,34 @@ describe("tail pane lines", () => {
     expect(lines[MAX_TAIL_EVENTS - 1]).toBe("line 249");
   });
 
-  it("keeps every line of a multi-line event and the earlier events", () => {
-    const text = Array.from({ length: 201 }, (_unused, index) =>
-      `multi ${index}`,
-    ).join("\n");
-    const rows = [
+  it("caps expanded multi-line events at the last two hundred lines", () => {
+    const multi = (count: number): string =>
+      Array.from({ length: count }, (_unused, index) => `multi ${index}`).join(
+        "\n",
+      );
+    // Exactly the bound: every line stays, the earlier one included.
+    const exact = tailPaneLines([
       eventFrame({ seq: 1, text: "earlier" }),
-      eventFrame({ seq: 2, text }),
-    ];
-    const lines = tailPaneLines(rows);
-    expect(lines[0]).toBe("earlier");
-    expect(lines).toHaveLength(202);
-    expect(lines[1]).toBe("multi 0");
-    expect(lines[lines.length - 1]).toBe("multi 200");
+      eventFrame({ seq: 2, text: multi(MAX_TAIL_EVENTS - 1) }),
+    ]);
+    expect(exact).toHaveLength(MAX_TAIL_EVENTS);
+    expect(exact[0]).toBe("earlier");
+    expect(exact[MAX_TAIL_EVENTS - 1]).toBe(`multi ${MAX_TAIL_EVENTS - 2}`);
+    // One row's expansion past the bound: the oldest lines are dropped, not
+    // the newest. Earlier plus 201 expanded lines reads as the last two hundred.
+    const over = tailPaneLines([
+      eventFrame({ seq: 1, text: "earlier" }),
+      eventFrame({ seq: 2, text: multi(201) }),
+    ]);
+    expect(over).toHaveLength(MAX_TAIL_EVENTS);
+    expect(over[0]).toBe("multi 1");
+    expect(over[MAX_TAIL_EVENTS - 1]).toBe("multi 200");
+    // A withheld text stays one refused line, whatever it held.
+    const withheld = tailPaneLines([
+      eventFrame({ redaction: "redacted", text: "secret one\nsecret two" }),
+    ]);
+    expect(withheld).toEqual(["#1 message · text withheld"]);
+    expect(withheld.join("\n")).not.toContain("secret");
   });
 
   it("never shows a withheld text", () => {
@@ -396,7 +411,7 @@ describe("tail pane wiring", () => {
   it("counts a refused frame and a new row in the stream's own words", () => {
     expect(pane).toContain('dispatch({ type: "malformed-frame" })');
     expect(pane).toMatch(
-      /if \(!isNewSequence\(session\.current\.buffer, frame\)\) \{\s*return;\s*\}[\s\S]*?dispatch\(\{ type: "tail-row" \}\);/,
+      /if \(!isNewSequence\(session\.current\.buffer, frame\)\) \{\s*followControlReplay\(replay, session\.current\.buffer\.rows, frame\);\s*return;\s*\}[\s\S]*?dispatch\(\{ type: "tail-row", attemptId: frame\.attemptId \}\);/,
     );
   });
 
@@ -604,5 +619,193 @@ describe("tail pane stream", () => {
     setTab("hidden");
     setTab("visible");
     expect(sources.map(({ url }) => url)).toEqual([`${PATH}&after=cursor-1`]);
+  });
+
+  const snapshots = (): {
+    stream: ConsoleState;
+    buffer: { rows: readonly TailRow[] };
+  }[] =>
+    react.held.mock.calls.flatMap(([held]) =>
+      typeof held === "number"
+        ? []
+        : [held as { stream: ConsoleState; buffer: { rows: readonly TailRow[] } }],
+    );
+  const lastSnapshot = (): {
+    stream: ConsoleState;
+    buffer: { rows: readonly TailRow[] };
+  } | undefined => snapshots().at(-1);
+  const panePhaseOf = (): string => {
+    const snap = lastSnapshot();
+    return deriveTailPaneState({
+      attemptId: ATTEMPT,
+      rows: snap?.buffer.rows ?? [],
+      stream: snap?.stream ?? streamOf(),
+      recordedState: null,
+      nowMs: Date.now(),
+    }).phase;
+  };
+  const freshRowData = (seq: number): string =>
+    JSON.stringify({
+      schemaVersion: 1,
+      source: { attemptId: ATTEMPT, kind: "runner" },
+      seq,
+      at: new Date().toISOString(),
+      kind: "message",
+      summary: {},
+      redaction: "none",
+      text: "line",
+    });
+  const controlBody = (control: string, reason: string): string =>
+    JSON.stringify({
+      control,
+      reason,
+      target: { type: "attempt", id: ATTEMPT },
+    });
+  type FrameSink = { listeners: Map<string, (event: unknown) => void> };
+  const sendTail = (sink: FrameSink, data: string): void =>
+    sink.listeners.get("tail")?.({ type: "tail", data, lastEventId: "" });
+  const sendControl = (sink: FrameSink, control: string, reason: string): void =>
+    sink.listeners.get("control")?.({
+      type: "control",
+      data: controlBody(control, reason),
+      lastEventId: "",
+    });
+  const sse = (frames: readonly (readonly [string, string])[]): Response =>
+    new Response(
+      frames.map(([event, data]) => `event: ${event}\ndata: ${data}\n\n`).join(""),
+      { headers: { "content-type": "text/event-stream" } },
+    );
+
+  it("marks the pane unavailable when the tail stream cannot be opened", () => {
+    // A refused attempt id builds no url and opens no stream.
+    LiveTailPane({ attemptId: "not an id", recordedState: null, onCopied: () => {} });
+    expect(sources).toHaveLength(0);
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(lastSnapshot()?.stream.phase).toBe("offline");
+    expect(panePhaseOf()).toBe("unavailable");
+    unmount();
+    // Without a stored session and without EventSource nothing opens either.
+    vi.stubGlobal("EventSource", undefined);
+    store(null);
+    mount();
+    expect(sources).toHaveLength(0);
+    expect(fetchImpl).not.toHaveBeenCalled();
+    // Only the pane's own clock waits; no retry timer was scheduled.
+    expect(vi.getTimerCount()).toBe(1);
+    expect(lastSnapshot()?.stream.phase).toBe("offline");
+    const paneState = deriveTailPaneState({
+      attemptId: ATTEMPT,
+      rows: lastSnapshot()?.buffer.rows ?? [],
+      stream: lastSnapshot()!.stream,
+      recordedState: null,
+      nowMs: Date.now(),
+    });
+    expect(paneState.phase).toBe("unavailable");
+    expect(tailPaneCommands(paneState, ATTEMPT)).toEqual([]);
+  });
+
+  it("returns to running when new tail events arrive after an unavailable control", () => {
+    store(null);
+    mount();
+    const first = sources[0]!;
+    first.onopen?.();
+    sendTail(first, rowData(1));
+    expect(lastSnapshot()?.stream.phase).toBe("open");
+    sendControl(first, "unavailable", "stream-closed");
+    expect(lastSnapshot()?.stream.phase).toBe("unavailable");
+    expect(panePhaseOf()).toBe("unavailable");
+    // A repeated row and a foreign one never clear it.
+    sendTail(first, rowData(1));
+    const foreign = JSON.parse(rowData(2)) as Record<string, unknown>;
+    foreign.source = { attemptId: "other-1", kind: "runner" };
+    sendTail(first, JSON.stringify(foreign));
+    expect(lastSnapshot()?.stream.phase).toBe("unavailable");
+    // A new row of the attempt does.
+    sendTail(first, freshRowData(2));
+    expect(lastSnapshot()?.stream.phase).toBe("open");
+    expect(panePhaseOf()).toBe("running");
+    // While the connection is offline a row clears the run, but the pane
+    // still cannot observe.
+    first.onerror?.();
+    sendTail(first, freshRowData(3));
+    expect(lastSnapshot()?.stream.phase).toBe("offline");
+    expect(panePhaseOf()).toBe("unavailable");
+  });
+
+  it("ignores repeated control frames after a reconnect without hiding new ones", async () => {
+    store("web-1");
+    fetchImpl.mockResolvedValueOnce(
+      sse([
+        ["tail", rowData(1)],
+        ["control", controlBody("unavailable", "stream-closed")],
+      ]),
+    );
+    fetchImpl.mockResolvedValueOnce(
+      sse([
+        ["tail", rowData(1)],
+        ["control", controlBody("unavailable", "stream-closed")],
+        ["control", controlBody("unavailable", "stream-failed")],
+      ]),
+    );
+    mount();
+    await settle();
+    expect(lastSnapshot()?.buffer.rows).toHaveLength(2);
+    // The stream ends and a retry reopens it one second later.
+    vi.advanceTimersByTime(1_000);
+    await settle();
+    // The repeated row and control are shown once; the new control is shown.
+    const rows = lastSnapshot()?.buffer.rows ?? [];
+    expect(rows).toHaveLength(3);
+    const controls = rows.filter((row) => row.type === "control");
+    expect(controls.map((row) => (row as TailControlFrame).reason)).toEqual([
+      "stream-closed",
+      "stream-failed",
+    ]);
+    expect(panePhaseOf()).toBe("unavailable");
+  });
+
+  it("shows a held control again once the repeated row left the view", async () => {
+    store("web-1");
+    const bigRow = (seq: number): string =>
+      JSON.stringify({
+        schemaVersion: 1,
+        source: { attemptId: ATTEMPT, kind: "runner" },
+        seq,
+        at: EVENT_AT,
+        kind: "message",
+        summary: {},
+        redaction: "none",
+        text: "y".repeat(60_000),
+      });
+    fetchImpl.mockResolvedValueOnce(
+      sse([
+        ["tail", bigRow(1)],
+        ["tail", bigRow(2)],
+        ["tail", bigRow(3)],
+        ["tail", bigRow(4)],
+        ["tail", bigRow(5)],
+        ["control", controlBody("unavailable", "stream-closed")],
+      ]),
+    );
+    fetchImpl.mockResolvedValueOnce(
+      sse([
+        ["tail", bigRow(1)],
+        ["control", controlBody("unavailable", "stream-closed")],
+      ]),
+    );
+    mount();
+    await settle();
+    // The text bound evicted the oldest row behind one dropped marker.
+    const rows = lastSnapshot()?.buffer.rows ?? [];
+    expect(rows).toHaveLength(6);
+    expect(rows[0]).toEqual({ type: "dropped" });
+    vi.advanceTimersByTime(1_000);
+    await settle();
+    // The repeated row is gone from the view, so the held control is shown.
+    const after = lastSnapshot()?.buffer.rows ?? [];
+    expect(after).toHaveLength(7);
+    expect((after[after.length - 1] as TailControlFrame).reason).toBe(
+      "stream-closed",
+    );
   });
 });

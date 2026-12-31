@@ -358,7 +358,7 @@ describe('GET /v1/changes', () => {
     });
   });
 
-  for (const file of ['pull-request-links.json', 'lane-declarations.json', 'brief-reads.json']) {
+  for (const file of ['pull-request-links.json', 'lane-declarations.json', 'brief-reads.json', 'forge-observations.json']) {
     it(`a foreign write to ${file} becomes a resync`, async () => {
       await withFakeWatcherClock(async (stateDir, feed, runTicks) => {
         const cursor = `${feed.streamId}:${feed.headSeq}`;

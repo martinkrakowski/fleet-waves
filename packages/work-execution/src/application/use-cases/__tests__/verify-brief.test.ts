@@ -797,9 +797,34 @@ describe('VerifyBriefUseCase', () => {
     );
     expect(few.outcome).toBe('verified');
     const most = await verifyReviewedWith(
-      (digest) => receiptFor(digest, 'passed', Array.from({ length: 999 }, () => ({ severity: 'minor' }))),
+      (digest) => receiptFor(digest, 'passed', Array.from({ length: 1024 }, () => ({ severity: 'minor' }))),
     );
     expect(most.outcome).toBe('verified');
+  });
+
+  it('accepts up to MAX_BRIEF_REVIEW_FINDINGS findings on a brief-verify receipt and rejects one past the bound', async () => {
+    const minors = (count: number): Record<string, unknown>[] =>
+      Array.from({ length: count }, () => ({ severity: 'minor' }));
+    const expectedVerified = {
+      outcome: 'verified',
+      workOrderId: WORK_ORDER_ID,
+      attemptId: ATTEMPT_ID,
+      briefDigest: expect.any(String),
+      verificationKey: expect.any(String),
+    };
+    expect(await verifyReviewedWith((digest) => receiptFor(digest, 'passed', minors(1000)))).toEqual(expectedVerified);
+
+    const atBound = minors(1024);
+    expect(await verifyReviewedWith((digest) => receiptFor(digest, 'passed', atBound))).toEqual(expectedVerified);
+
+    const withMajorAtLast = [...minors(1023), { severity: 'major' }];
+    expect(await verifyReviewedWith((digest) => receiptFor(digest, 'passed', withMajorAtLast))).toEqual({
+      outcome: 'refused', reason: 'review-failed', detail: null,
+    });
+
+    expect(await verifyReviewedWith((digest) => receiptFor(digest, 'passed', minors(1025)))).toEqual({
+      outcome: 'unverified', reason: 'review-unverified', detail: 'receipt-mismatch',
+    });
   });
 
   it('a failed brief review with minors only is still refused', async () => {
@@ -829,7 +854,7 @@ describe('VerifyBriefUseCase', () => {
       ['an array-like object with an enormous length', { 0: minor, length: Number.MAX_SAFE_INTEGER }],
       ['an inherited severity', [Object.create({ severity: 'minor' })]],
       ['a severity set through __proto__', [JSON.parse('{"__proto__":{"severity":"minor"}}')]],
-      ['more than 999 findings', Array.from({ length: 1000 }, () => minor)],
+      ['more than 1024 findings', Array.from({ length: 1025 }, () => minor)],
     ];
     const unreadable = { outcome: 'unverified', reason: 'review-unverified', detail: 'receipt-mismatch' };
     for (const [name, findings] of cases) {

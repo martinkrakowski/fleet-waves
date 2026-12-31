@@ -257,6 +257,12 @@ export class WavesHttpClient {
     const cleanPath = path.startsWith('/') ? path : `/${path}`;
     const endpointUrl = new URL(`${basePath}${cleanPath}`, parsedBase.origin);
 
+    // A path can resolve to another origin (a protocol-relative path, for one).
+    // The bearer token never leaves the base origin.
+    if (endpointUrl.origin !== parsedBase.origin) {
+      throw new Error('Waves request path escaped base origin');
+    }
+
     const headers: Record<string, string> = {
       authorization: `Bearer ${token}`,
       accept: 'application/json',

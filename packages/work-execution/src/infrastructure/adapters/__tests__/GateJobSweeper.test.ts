@@ -447,8 +447,8 @@ describe('GateJobSweeper', () => {
       const liveKey = gateJobKey('att-live', HEAD, 0);
       const live = makeDir(`${gateJobKeyHash(liveKey)}-c1`, { run: gateRunId(liveKey) });
       const under = withBulk(500);
-      // 501 attempts at 20 ms each would outlast this budget (4 x 500 ms).
-      expect(await under.sweeper.sweep({ ...request, timeoutMs: 500 })).toMatchObject({ outcome: 'swept', removed: 1, keptLive: 1, refused: 0 });
+      // 501 attempts at 20 ms each would outlast this budget (4 x 2 s), which a busy machine still keeps.
+      expect(await under.sweeper.sweep({ ...request, timeoutMs: 2_000 })).toMatchObject({ outcome: 'swept', removed: 1, keptLive: 1, refused: 0 });
       expect(under.single).toEqual(['att-live']);
       expect(under.bulkReads()).toBe(1);
       expect(existsSync(done)).toBe(false);

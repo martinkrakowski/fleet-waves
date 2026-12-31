@@ -11,9 +11,9 @@
 import { randomUUID } from 'node:crypto';
 
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
-import type { CreateLaneRepositoryRequest } from '../../application/ports/out/LaneRepositoryPort.out-port.js';
+import type { CreateLaneRepositoryRequest, LaneRepositoryTarget } from '../../application/ports/out/LaneRepositoryPort.out-port.js';
 import { STATUS_NESTED_GIT_ARG } from '@fleet/hostd-protocol';
-import { checkCloneConfigTrusted, nestedRepositoryState, pinnedLocalGitArgv } from './GitClonePinning.helper.js';
+import { checkCloneConfigTrusted, nestedRepositoryState, pinnedLocalGitArgv, pinnedRemoteGitArgv } from './GitClonePinning.helper.js';
 import {
   LANE_GIT_TIMEOUT_MS,
   LANE_LEFTOVER_MINUTES,
@@ -37,6 +37,7 @@ import {
 } from './LaneRepositoryGit.helper.js';
 
 const CHECKOUT_TIMEOUT_MS = 300_000;
+const FETCH_TIMEOUT_MS = 120_000;
 const MAIN_REF = 'refs/remotes/origin/main';
 const COMMITTER_KEYS = '^(user|author|committer)\\.(name|email)$';
 
@@ -185,6 +186,18 @@ async function build(
   }
 }
 
+/** Make the ref that keeps the base commit again when it is gone. Another call may do the same at the same time. */
+export async function keepLaneBase(executor: CommandExecutorPort, target: LaneRepositoryTarget, lanePath: string): Promise<void> {
+  const { keepRef, kept } = await readLaneRefs(executor, target, lanePath);
+  if (kept === undefined) {
+    const input = `create ${keepRef} ${target.baseCommit}\n`;
+    await answered(executor, pinnedLocalGitArgv(target.clonePath, ['update-ref', '--stdin']), 'keep-base', { input });
+  }
+  if (kept !== target.baseCommit && (await readLaneRefs(executor, target, lanePath)).kept !== target.baseCommit) {
+    throw notKnown('base-not-kept');
+  }
+}
+
 /** Build next to the lane path, then put the result there in one step. */
 async function buildAndPlace(
   executor: CommandExecutorPort,
@@ -199,6 +212,8 @@ async function buildAndPlace(
   let placed = false;
   try {
     await build(executor, staging, target, clone);
+    // A release that began before `staging` was there may have removed the ref since.
+    await keepLaneBase(executor, target, lane.path);
     // -T: an existing folder is never moved into, and one with content is never replaced.
     placed = (await answered(executor, ['mv', '-T', '--', staging.path, lane.path], 'place')).exitCode === 0;
   } finally {
@@ -223,6 +238,19 @@ async function checkHead(
     throw refuse(type === null ? 'head-missing' : 'not-a-commit');
   }
   await checkHistory(executor, limits, target.clonePath, { baseCommit: target.baseCommit, commit: headCommit });
+}
+
+/**
+ * What the base commit is in the clone. The caller may have read it from the forge only, so a clone that does not have
+ * it fetches its own `origin` once, as it does for a worktree. A fetch that fails leaves the answer as it was.
+ */
+async function baseTypeOf(executor: CommandExecutorPort, { clonePath, baseCommit }: CreateLaneRepositoryRequest): Promise<string | null> {
+  const type = await objectType(executor, clonePath, baseCommit, 'base');
+  if (type !== null) {
+    return type;
+  }
+  await answered(executor, pinnedRemoteGitArgv(clonePath, 'fetch', ['--quiet', 'origin']), 'base-fetch', { timeoutMs: FETCH_TIMEOUT_MS });
+  return objectType(executor, clonePath, baseCommit, 'base');
 }
 
 /** The clone must not hold another state of the lane's branch or base than the one the lane starts with. */
@@ -250,7 +278,7 @@ export async function createLaneRepository(
   await requireTrustedClone(executor, target);
   const lane = await physicalLanePath(executor, target);
   const clone = await readCloneFolders(executor, clonePath);
-  const type = await objectType(executor, clonePath, baseCommit, 'base');
+  const type = await baseTypeOf(executor, target);
   if (type !== 'commit') {
     throw refuse(type === null ? 'base-missing' : 'not-a-commit');
   }
@@ -269,7 +297,7 @@ export async function createLaneRepository(
     throw refuse('lane-set-aside');
   }
   requireUsableRefs(refs, target);
-  // The only writes to the clone. `create` makes only a ref that is not there yet, and both are made or none.
+  // The only refs written to the clone, but for those of a fetch. `create` makes only a ref that is not there yet, and both are made or none.
   const missing = [
     ...(refs.kept === undefined ? [`create ${refs.keepRef} ${baseCommit}\n`] : []),
     ...(headCommit !== undefined && refs.tip === undefined ? [`create ${refs.branchRef} ${headCommit}\n`] : []),

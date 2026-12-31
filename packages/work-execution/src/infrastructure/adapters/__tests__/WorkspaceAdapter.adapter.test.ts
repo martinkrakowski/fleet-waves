@@ -281,6 +281,103 @@ describe('WorkspaceAdapter preserveWorktreeEdits (Finding 4)', () => {
     expect(executedCommands.some((c) => c.includes('mkdir'))).toBe(false);
     expect(executedCommands.some((c) => c.includes('rev-parse') && c.includes('--git-common-dir'))).toBe(false);
   });
+
+  it('refuses preserveWorktreeEdits when containment check fails or throws or patchPath is a directory', async () => {
+    const modes = ['physical-path-fails', 'physical-path-throws', 'patch-path-is-directory'] as const;
+    for (const mode of modes) {
+      const executedCommands: string[][] = [];
+      const executor = makeExecutor(async (argv) => {
+        executedCommands.push([...argv]);
+        const cmd = argv.join(' ');
+        if (cmd.includes('pwd -P')) {
+          if (mode === 'physical-path-fails') {
+            return { exitCode: 1, stdout: '', stderr: 'cannot enter' };
+          }
+          if (mode === 'physical-path-throws') {
+            throw new Error('boom');
+          }
+          return { exitCode: 0, stdout: `${argv[4] ?? ''}\n`, stderr: '' };
+        }
+        if (mode === 'patch-path-is-directory') {
+          if (cmd.includes('test -e /patch/dir')) return { exitCode: 0, stdout: '', stderr: '' };
+          if (cmd.includes('test -L /patch/dir')) return { exitCode: 1, stdout: '', stderr: '' };
+          if (cmd.includes('test -f /patch/dir')) return { exitCode: 1, stdout: '', stderr: '' };
+          if (cmd.includes('test -s /patch/dir')) return { exitCode: 1, stdout: '', stderr: '' };
+        }
+        return { exitCode: 0, stdout: '', stderr: '' };
+      });
+
+      const adapter = new WorkspaceAdapter({ executor });
+      const result = await adapter.preserveWorktreeEdits({
+        worktreePath: '/var/lane/wt',
+        patchPath: mode === 'patch-path-is-directory' ? '/patch/dir' : '/patch/target.patch',
+      });
+
+      expect(result).toEqual({
+        outcome: 'refused',
+        reason: mode === 'patch-path-is-directory' ? 'git-refused' : 'invalid-request',
+      });
+      // Nothing is written or mutated: no temp file, no move, no removal, no git write.
+      expect(executedCommands.some((c) => c[0] === 'mktemp')).toBe(false);
+      expect(executedCommands.some((c) => c[0] === 'mv')).toBe(false);
+      expect(executedCommands.some((c) => c[0] === 'rm')).toBe(false);
+      expect(executedCommands.some((c) => c[0] === 'mkdir')).toBe(false);
+      expect(executedCommands.some((c) => isGit(c) && c.includes('diff'))).toBe(false);
+      expect(executedCommands.some((c) => isGit(c) && c.includes('apply'))).toBe(false);
+    }
+  });
+
+  it('preserves edits when worktreePath has a trailing space and patchPath is outside the worktree', async () => {
+    const worktreePath = '/var/lane/wt ';
+    const executedCommands: string[][] = [];
+    const executor = makeExecutor(async (argv) => {
+      executedCommands.push([...argv]);
+      const cmd = argv.join(' ');
+      if (cmd.includes('test -e /patch/target.patch') || cmd.includes('test -L /patch/target.patch')) {
+        return { exitCode: 1, stdout: '', stderr: '' };
+      }
+      if (cmd.includes('pwd -P')) {
+        return { exitCode: 0, stdout: `${argv[4] ?? ''}\n`, stderr: '' };
+      }
+      if (cmd.includes('mktemp -d')) {
+        return { exitCode: 0, stdout: '/patch/.fleet-index.123456\n', stderr: '' };
+      }
+      if (cmd.includes('rev-parse --path-format=absolute --git-common-dir')) {
+        return { exitCode: 0, stdout: '/patch/repo/.git\n', stderr: '' };
+      }
+      if (cmd.includes('mktemp')) {
+        return { exitCode: 0, stdout: '/patch/.fleet-patch.123456\n', stderr: '' };
+      }
+      if (cmd.includes('test -s /patch/.fleet-patch.123456')) {
+        return { exitCode: 0, stdout: '', stderr: '' };
+      }
+      if (cmd.includes('mv -n /patch/.fleet-patch.123456 /patch/target.patch')) {
+        return { exitCode: 0, stdout: '', stderr: '' };
+      }
+      if (cmd.includes('test -e /patch/.fleet-patch.123456')) {
+        return { exitCode: 1, stdout: '', stderr: '' };
+      }
+      if (cmd.includes('apply --check -R /patch/target.patch')) {
+        return { exitCode: 0, stdout: '', stderr: '' };
+      }
+      if (cmd.includes('wc -c /patch/target.patch')) {
+        return { exitCode: 0, stdout: '17 /patch/target.patch\n', stderr: '' };
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    });
+
+    const adapter = new WorkspaceAdapter({ executor });
+    const result = await adapter.preserveWorktreeEdits({
+      worktreePath,
+      patchPath: '/patch/target.patch',
+    });
+
+    expect(result).toEqual({ outcome: 'preserved', patchPath: '/patch/target.patch', patchBytes: 17 });
+    // The trailing space travels the command boundary intact: the worktree is
+    // addressed exactly as given, never silently trimmed into another path.
+    expect(executedCommands.some((c) => c.includes(worktreePath))).toBe(true);
+    expect(executedCommands.some((c) => c.includes('/var/lane/wt/'))).toBe(false);
+  });
 });
 
 describe('WorkspaceAdapter verifySavedPatch', () => {

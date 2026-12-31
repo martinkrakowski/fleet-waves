@@ -7,6 +7,8 @@
  * ignored (the API may add fields).
  */
 
+import { containsSecretShape, isValidHostName } from "@fleet/shared";
+
 import { isRecord } from "../../lib/attempt-wire";
 
 export type Placement = "running" | "waiting" | "parked" | "halted";
@@ -40,6 +42,7 @@ export interface ScheduleRowView {
   readonly revision: number;
   readonly stopMode: StopMode | null;
   readonly stopRequestedAtIso: string | null;
+  readonly waitingHost?: string | null;
 }
 
 export interface ScheduleHostView {
@@ -248,6 +251,24 @@ function parseStopMode(value: unknown): StopMode | null | undefined {
   return undefined;
 }
 
+/**
+ * The optional waiting host of one row. `undefined` (an old API response) and
+ * `null` read as null; a valid, secret-free host-map key reads as itself; any
+ * other value refuses the whole row.
+ */
+function parseWaitingHost(value: unknown): string | null | undefined {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  if (isValidHostName(value) && !containsSecretShape(value)) {
+    return value;
+  }
+  return undefined;
+}
+
 function parseStopFields(value: Record<string, unknown>): {
   revision: number;
   stopMode: StopMode | null;
@@ -307,6 +328,10 @@ function parseRow(value: unknown): ScheduleRowView | null {
   if (admissionWait === undefined) {
     return null;
   }
+  const waitingHost = parseWaitingHost(value.waitingHost);
+  if (waitingHost === undefined) {
+    return null;
+  }
   return {
     runId: base.runId,
     workOrderId: base.workOrderId,
@@ -325,6 +350,7 @@ function parseRow(value: unknown): ScheduleRowView | null {
     revision: stop.revision,
     stopMode: stop.stopMode,
     stopRequestedAtIso: stop.stopRequestedAtIso,
+    waitingHost,
   };
 }
 

@@ -9,6 +9,7 @@ import {
   defaultWavesRequest,
   type WavesRequestFn,
 } from '../WavesHttpClient.adapter.js';
+import { ObservationEnvelope } from '../../../domain/value-objects/ObservationEnvelope.vo.js';
 
 describe('WavesHttpClient', () => {
   let tempDir: string;
@@ -266,6 +267,22 @@ describe('WavesHttpClient', () => {
     });
   });
 
+  describe('request path origin boundary', () => {
+    it('refuses a protocol-relative path that resolves outside the Waves base origin', async () => {
+      const mockRequest = vi.fn<WavesRequestFn>();
+      const client = new WavesHttpClient({
+        baseUrl: 'https://waves.example.com',
+        tokenFile: tokenFilePath,
+        request: mockRequest,
+      });
+
+      await expect(client.get('//other.example.net/steal')).rejects.toThrow(
+        'Waves request path escaped base origin',
+      );
+      expect(mockRequest).not.toHaveBeenCalled();
+    });
+  });
+
   describe('defensive token scrubbing and error handling', () => {
     it('scrubs token from server response body echoing the bearer token', async () => {
       const mockRequest: WavesRequestFn = async () => ({
@@ -490,5 +507,33 @@ describe('WavesHttpClient', () => {
       await vi.advanceTimersByTimeAsync(15000);
       await assertion;
     });
+  });
+});
+
+describe('ObservationEnvelope observationId boundary', () => {
+  const validProps = {
+    projectId: 'project-1',
+    eventKind: 'probe',
+    sourceAttemptId: null,
+    payloadSummary: 'payload summary',
+    recordedAtIso: '2026-12-30T10:00:00.000Z',
+  };
+
+  it('refuses an ObservationEnvelope observationId that is only a dot segment', () => {
+    for (const observationId of ['.', '..', ' .. ']) {
+      const result = ObservationEnvelope.create({ ...validProps, observationId });
+
+      expect(result.success).toBe(false);
+      expect(result.error?.message).toBe(
+        'ObservationEnvelope observationId must not be a dot segment',
+      );
+    }
+
+    for (const observationId of ['obs-01ABC', 'a/b', 'v1..2']) {
+      const result = ObservationEnvelope.create({ ...validProps, observationId });
+
+      expect(result.success).toBe(true);
+      expect(result.value?.getObservationId()).toBe(observationId);
+    }
   });
 });
