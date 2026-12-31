@@ -19,6 +19,7 @@ import type {
   BoardPolicy,
   BoardProjectFact,
   BoardPullRequestLinkFact,
+  BoardReviewResult,
   BoardRunFact,
   BoardWorkOrderFact,
   LaneRef,
@@ -663,6 +664,66 @@ describe('S5/S6 seat, round, PR list and review counts', () => {
     });
     const a1 = board.lanes.find((l) => l.key === A1_KEY);
     expect(a1?.reviewCounts).toEqual({ headSha: 'sha-two', blocker: 0, major: 1, minor: 3, nit: 1, readAtIso: '2026-10-27T09:35:00.000Z' });
+  });
+
+  it('reviewCounts copies the latest review result for the latest attempt head', () => {
+    const board = boardOf({
+      workOrders: [wo('wo-example-1')],
+      attempts: [attempt('attempt-example-1', { state: 'ended', headCommit: 'sha-one' })],
+      reviewCounts: [{ headSha: 'sha-one', result: 'fail', blocker: 1, major: 0, minor: 0, nit: 0, readAtIso: '2026-10-27T09:35:00.000Z' }],
+    });
+    const a1 = board.lanes.find((l) => l.key === A1_KEY);
+    expect(a1?.reviewCounts).toEqual({
+      headSha: 'sha-one',
+      result: 'fail',
+      blocker: 1,
+      major: 0,
+      minor: 0,
+      nit: 0,
+      readAtIso: '2026-10-27T09:35:00.000Z',
+    });
+  });
+
+  it('reviewCounts omits an absent result and normalizes an unrecognized runtime result to unknown', () => {
+    const board = boardOf({
+      workOrders: [wo('wo-example-1')],
+      attempts: [attempt('attempt-example-1', { state: 'ended', headCommit: 'sha-one' })],
+      reviewCounts: [{ headSha: 'sha-one', blocker: 0, major: 0, minor: 0, nit: 0, readAtIso: '2026-10-27T09:35:00.000Z' }],
+    });
+    const a1 = board.lanes.find((l) => l.key === A1_KEY);
+    expect(a1?.reviewCounts).toEqual({
+      headSha: 'sha-one',
+      blocker: 0,
+      major: 0,
+      minor: 0,
+      nit: 0,
+      readAtIso: '2026-10-27T09:35:00.000Z',
+    });
+    expect(Object.hasOwn(a1?.reviewCounts ?? {}, 'result')).toBe(false);
+
+    const unrecognized = boardOf({
+      workOrders: [wo('wo-example-1')],
+      attempts: [attempt('attempt-example-1', { state: 'ended', headCommit: 'sha-one' })],
+      reviewCounts: [{
+        headSha: 'sha-one',
+        result: 'passed' as unknown as BoardReviewResult,
+        blocker: 0,
+        major: 0,
+        minor: 0,
+        nit: 0,
+        readAtIso: '2026-10-27T09:35:00.000Z',
+      }],
+    });
+    const a2 = unrecognized.lanes.find((l) => l.key === A1_KEY);
+    expect(a2?.reviewCounts).toEqual({
+      headSha: 'sha-one',
+      result: 'unknown',
+      blocker: 0,
+      major: 0,
+      minor: 0,
+      nit: 0,
+      readAtIso: '2026-10-27T09:35:00.000Z',
+    });
   });
 
   it('review-evidence not read gives null reviewCounts and names it in notRead', () => {
