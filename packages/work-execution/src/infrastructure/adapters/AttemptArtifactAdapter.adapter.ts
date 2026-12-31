@@ -366,6 +366,11 @@ const GIT_HARDENING: readonly string[] = [
   'core.hooksPath=/dev/null',
 ];
 
+/** Every git command this adapter runs in a lane folder: pinned, and nothing is fetched for an object that is missing. */
+function folderGitArgv(worktreePath: string, args: readonly string[]): string[] {
+  return ['env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', worktreePath, ...GIT_HARDENING, ...args];
+}
+
 /** Cryptographic SHA-256 hex digest injected by production composition roots. */
 export function sha256HexDigest(content: string): string {
   return createHash('sha256').update(content, 'utf8').digest('hex');
@@ -640,7 +645,7 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
     executor: CommandExecutorPort,
   ): Promise<string> {
     const result = await executor.run(
-      ['env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', worktreePath, ...GIT_HARDENING, ...args],
+      folderGitArgv(worktreePath, args),
       {
         timeoutMs: GIT_TIMEOUT_MS,
       },
@@ -698,16 +703,7 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
     executor: CommandExecutorPort = this.executorFor(),
   ): Promise<boolean> {
     const result = await executor.run(
-      [
-        'git',
-        '-C',
-        worktreePath,
-        ...GIT_HARDENING,
-        'check-ignore',
-        '-q',
-        '--',
-        candidatePath,
-      ],
+      folderGitArgv(worktreePath, ['check-ignore', '-q', '--', candidatePath]),
       { timeoutMs: GIT_TIMEOUT_MS },
     );
     if (result.exitCode === 0) return true;

@@ -11,6 +11,10 @@ import { types } from 'node:util';
  * in-memory; no forge, no subprocess, no network.
  */
 
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 
 import type { AttemptRecord, CollectedAttemptArtifacts, WorkOrderRecord } from '../../../domain/execution-records.js';
@@ -21,6 +25,7 @@ import { buildLaneRunStepKey, laneRunMergeEnqueueKey, laneRunPremergeKey, laneRu
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
 import type { MergeQueueEnqueueCommand, MergeQueueListQuery } from '../../ports/out/MergeQueueRepositoryPort.out-port.js';
 import type { MergeEnqueueDecision } from '../../../domain/merge-queue-operations.js';
+import { MERGE_QUEUE_ORDER_CAP } from '../../../domain/merge-queue-records.js';
 import type { MergeQueueEntryRecord } from '../../../domain/merge-queue-records.js';
 import type {
   LaneRunParkNoticeResult,
@@ -1042,6 +1047,26 @@ describe('AdvanceLaneRunUseCase merge-enqueue (KS7b)', () => {
     expect(JSON.stringify(await journalOf(harness))).not.toContain('/home/secret');
   });
 
+  it('a queue-full refusal leaves the intent open and the next advance retries under the same entry id until enqueue succeeds', async () => {
+    const harness = await queueHarness();
+    harness.setEnqueueAnswer({ outcome: 'refused', reason: 'queue-full' });
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'merge-train' });
+    expect(await resultsOf(harness, enqueueKey())).toEqual([]);
+    expect((await harness.runRepo.get(RUN_ID))?.parked).toBeNull();
+    const intents = (await journalOf(harness)).filter((entry) => entry.kind === 'intent' && entry.key === enqueueKey());
+    expect(intents).toHaveLength(1);
+    expect(intents[0]!.mintedId).toBe(harness.enqueueRequests[0]!.entryId);
+
+    harness.setEnqueueAnswer(undefined);
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'merge-train' });
+    expect(harness.enqueueRequests).toHaveLength(2);
+    expect(harness.enqueueRequests[1]!.entryId).toBe(harness.enqueueRequests[0]!.entryId);
+    expect(harness.queue).toHaveLength(1);
+    expect(harness.queue[0]!.entryId).toBe(harness.enqueueRequests[0]!.entryId);
+    expect(await resultsOf(harness, enqueueKey())).toEqual([]);
+    expect((await harness.runRepo.get(RUN_ID))?.parked).toBeNull();
+  });
+
   it('a typed enqueue refusal journals a refused result with a closed token and parks step-refused merge-enqueue', async () => {
     const harness = await queueHarness();
     harness.setEnqueueAnswer({ outcome: 'refused', reason: 'invalid-head' });
@@ -1377,6 +1402,99 @@ describe('AdvanceLaneRunUseCase merge-enqueue (KS7b)', () => {
     expect(await run()).toMatchObject({ outcome: 'acted', reasonCode: 'merge-dropped', detail: 'operator-dropped' });
     expect(await run()).toEqual({ outcome: 'parked', reason: 'step-refused', qualifier: 'merge-enqueue' });
     expect(await queue.listMergeEntries({ deadlineIso: new Date(Date.now() + 60_000).toISOString() })).toHaveLength(1);
+  });
+
+  // Each test reads and validates a full queue file several times; the limit only stops a hang.
+  describe('over a queue file at its row cap', { timeout: 60_000 }, () => {
+    const HOUR_LATER = '2026-10-27T11:01:00.000Z';
+    const TWO_HOURS_LATER = '2026-10-27T12:01:00.000Z';
+    const future = () => new Date(Date.now() + 60_000).toISOString();
+    const rowId = (ordinal: number) => '01JC' + String(ordinal).padStart(22, '0');
+
+    /**
+     * The run's own row is queued first; a second row is queued an hour later and dropped at once.
+     * Rows merged after that fill the file to the cap, so the next enqueue removes one terminal
+     * row. The run's row is still live when this returns.
+     */
+    async function queueAtCap(stateDir: string) {
+      const harness = await queueHarness();
+      const queue = new MergeQueueRepositoryAdapter({ stateDir });
+      const real = new EnqueueMergeUseCase({ isProxy: types.isProxy, queue });
+      const runEnqueues: string[] = [];
+      const deps: AdvanceLaneRunDependencies = {
+        ...harness.deps,
+        enqueueMerge: {
+          enqueue: (request) => {
+            runEnqueues.push(request.entryId as string);
+            return real.enqueue({ ...request, deadlineIso: future() });
+          },
+        },
+        mergeQueue: { listMergeEntries: (query) => queue.listMergeEntries({ ...query, deadlineIso: future() }) },
+      };
+      const run = () => new AdvanceLaneRunUseCase(deps).advanceLaneRun({
+        runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, halted: false, nowIso: LATER,
+      });
+      const enqueueOther = (ordinal: number, enqueuedAtIso: string) => real.enqueue({
+        repository: REPOSITORY, pullRequest: 90_000 + ordinal, headOid: COMMIT, tier: 2, enqueuedBy: 'cli', runId: null,
+        entryId: rowId(90_000 + ordinal), successorEntryId: rowId(95_000 + ordinal), enqueuedAtIso, deadlineIso: future(),
+      });
+      const list = () => queue.listMergeEntries({ deadlineIso: future() });
+
+      expect(await run()).toEqual({ outcome: 'waiting', reason: 'merge-train' });
+      const own = (await list())[0]!;
+      const filler = Array.from({ length: MERGE_QUEUE_ORDER_CAP - 2 }, (_, index) => ({
+        ...own, entryId: rowId(index), pullRequest: 1_000 + index, runId: null, enqueuedAtIso: NOW,
+        state: 'merged', mergeCommitOid: MOVED_COMMIT, mergedAtIso: '2026-10-27T11:31:00.000Z',
+      }));
+      await writeFile(join(stateDir, 'merge-queue.json'), JSON.stringify([...filler, own]), 'utf8');
+      expect((await enqueueOther(1, HOUR_LATER)).outcome).toBe('created');
+      expect((await queue.dropMergeEntry({ entryId: rowId(90_001), deadlineIso: future() })).outcome).toBe('dropped');
+      expect(await list()).toHaveLength(MERGE_QUEUE_ORDER_CAP);
+      return { queue, own, run, runEnqueues, enqueueOther, list };
+    }
+
+    async function withStateDir(body: (stateDir: string) => Promise<void>): Promise<void> {
+      const stateDir = await mkdtemp(join(tmpdir(), 'fleet-merge-queue-cap-'));
+      try {
+        await body(stateDir);
+      } finally {
+        await rm(stateDir, { recursive: true, force: true });
+      }
+    }
+
+    it('a drop of a long-waiting entry survives the next enqueue: the run reads the drop and does not enqueue again', async () => {
+      await withStateDir(async (stateDir) => {
+        const { queue, own, run, runEnqueues, enqueueOther, list } = await queueAtCap(stateDir);
+        expect((await queue.dropMergeEntry({ entryId: own.entryId, deadlineIso: future() })).outcome).toBe('dropped');
+        expect((await enqueueOther(2, TWO_HOURS_LATER)).outcome).toBe('created');
+        const terminal = (await list()).filter((entry) => entry.state === 'dropped');
+        expect(terminal.map((entry) => entry.entryId)).toEqual([own.entryId]);
+
+        expect(await run()).toMatchObject({ outcome: 'acted', reasonCode: 'merge-dropped', detail: 'operator-dropped' });
+        expect(runEnqueues).toEqual([own.entryId]);
+        expect(await list()).toHaveLength(MERGE_QUEUE_ORDER_CAP);
+      });
+    });
+
+    it('a merged entry survives the next enqueue while an older terminal entry exists: the waiting run reads the merge', async () => {
+      await withStateDir(async (stateDir) => {
+        const { queue, own, run, runEnqueues, enqueueOther, list } = await queueAtCap(stateDir);
+        const merged = await queue.applyMergeTransition({
+          entryId: own.entryId,
+          expectedRevision: own.revision,
+          next: { ...own, state: 'merged', mergeCommitOid: MOVED_COMMIT, mergedAtIso: TWO_HOURS_LATER, revision: own.revision + 1 },
+          successor: null,
+          deadlineIso: future(),
+        });
+        expect(merged.outcome).toBe('applied');
+        expect((await enqueueOther(2, TWO_HOURS_LATER)).outcome).toBe('created');
+        const terminal = (await list()).filter((entry) => entry.entryId === own.entryId || entry.state === 'dropped');
+        expect(terminal.map((entry) => entry.entryId)).toEqual([own.entryId]);
+
+        expect(await run()).toMatchObject({ outcome: 'acted', reasonCode: 'merged' });
+        expect(runEnqueues).toEqual([own.entryId]);
+      });
+    });
   });
 
   it('a journal written before KS7b still replays: the old one-way merge key parses and its intent reconciles', async () => {

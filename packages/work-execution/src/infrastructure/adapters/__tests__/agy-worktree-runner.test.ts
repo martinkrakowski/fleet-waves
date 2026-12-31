@@ -18,6 +18,7 @@ import {
   newAgyCopyState,
   type AgyCopyRunner,
   type AgyCopyState,
+  type AgyWorktreeRunnerAdapterOptions,
 } from '../AgyWorktreeRunnerAdapter.adapter.js';
 import { RunnerForAttemptAdapter } from '../RunnerForAttemptAdapter.adapter.js';
 
@@ -57,7 +58,7 @@ const session = { ...ref, sessionId: 'conv-1' };
 const stop = { ...session, gracePeriodSeconds: 1 };
 const abort = { ...ref, gracePeriodSeconds: 1 };
 
-function harness(options: { copies?: AgyCopyState; present?: boolean } = {}) {
+function harness(options: { copies?: AgyCopyState; present?: boolean; resolveAttempt?: AgyWorktreeRunnerAdapterOptions['resolveAttempt'] } = {}) {
   let present = options.present ?? false;
   const transfer = {
     seed: vi.fn<AgyEditTransferPort['seed']>(async () => {
@@ -106,6 +107,7 @@ function harness(options: { copies?: AgyCopyState; present?: boolean } = {}) {
     transfer,
     agyRoot: ROOT,
     ...(options.copies !== undefined ? { copies: options.copies } : {}),
+    ...(options.resolveAttempt !== undefined ? { resolveAttempt: options.resolveAttempt } : {}),
   });
   return { runner, inner, transfer };
 }
@@ -123,6 +125,22 @@ function holdStart(inner: ReturnType<typeof harness>['inner']) {
 }
 
 describe('AgyWorktreeRunnerAdapter start', () => {
+  it.each([
+    ['worktree', undefined],
+    ['own', { form: 'own', baseCommit: 'b'.repeat(40), receivedHead: null }],
+  ] as const)('names the recorded form of the home folder to both transfers: %s', async (laneFolder, recorded) => {
+    const { runner, transfer } = harness({ resolveAttempt: async () => ({ laneFolder: recorded }) as unknown as AttemptRecord });
+    await expect(runner.startSession(request)).resolves.toEqual(STARTED);
+    expect(transfer.seed).toHaveBeenCalledWith(expect.objectContaining({ laneFolder }));
+    expect(transfer.collect).toHaveBeenCalledWith(expect.objectContaining({ laneFolder }));
+  });
+
+  it('makes no copy when the recorded attempt cannot be read', async () => {
+    const { runner, transfer } = harness({ resolveAttempt: async () => { throw new Error('store'); } });
+    await expect(runner.startSession(request)).resolves.toEqual({ outcome: 'refused', reason: 'The recorded attempt could not be read' });
+    expect(transfer.seed).not.toHaveBeenCalled();
+  });
+
   it('runs agy on a copy, collects the edits and removes the copy', async () => {
     const { runner, inner, transfer } = harness();
 

@@ -373,8 +373,8 @@ export interface FixRoundSpent {
  * collected no commit (`no-commit`), was ended at the no-progress cap (`seat-no-progress`), or was
  * cancelled `runner-unavailable` / `runner-refused`. A transient failure placed before the run's
  * latest resume no longer counts. Each seat is tried at most once per round.
- * Empty for any role but `fix`: a first-pass seat is skipped only for an empty result
- * (`emptyResultFirstPassSeatIndexesOf`).
+ * Empty for any role but `fix`: a first-pass seat is skipped only when it ended without commits
+ * (`spentFirstPassSeatIndexesOf`).
  */
 export function fixRoundSpentOf(
   attemptRecords: readonly (AttemptRecord | null)[],
@@ -425,25 +425,33 @@ export function noOpFixSeatIndexesOf(
 }
 
 /**
- * The first-pass seats whose collected result changed nothing although they committed (an outcome of `no-commit` with
- * a commit list): they answered that there is nothing to do, so asking them again cannot help. Each such seat is
- * tried once, which ends the rotation at the end of the plan. A seat that made no commit at all may be tried again.
+ * The first-pass seats whose attempt ended without a commit (outcome `no-commit` or stop reason
+ * `no-commit`): they made no progress, so asking them again cannot help. Each such seat is tried
+ * once, which ends the rotation at the end of the plan. A legacy record without either field is not
+ * spent.
  */
-function emptyResultFirstPassSeatIndexesOf(attemptRecords: readonly (AttemptRecord | null)[]): number[] {
-  const empty = new Set<number>();
+function spentFirstPassSeatIndexesOf(attemptRecords: readonly (AttemptRecord | null)[]): number[] {
+  const spent = new Set<number>();
   for (const attempt of attemptRecords) {
-    const seat = attempt?.seatSelection;
+    if (attempt === null) {
+      continue;
+    }
+    const seat = attempt.seatSelection;
+    const endedWithoutCommit = attempt.outcome === 'no-commit' || stopReasonOf(attempt) === 'no-commit';
     if (
-      seat?.role === 'first-pass' && typeof seat.seatIndex === 'number' &&
-      attempt?.outcome === 'no-commit' && (attempt.artifacts?.commitsSinceBase.length ?? 0) > 0
+      seat?.role === 'first-pass' &&
+      typeof seat.seatIndex === 'number' &&
+      Number.isInteger(seat.seatIndex) &&
+      seat.seatIndex >= 0 &&
+      endedWithoutCommit
     ) {
-      empty.add(seat.seatIndex);
+      spent.add(seat.seatIndex);
     }
   }
-  return [...empty].sort((left, right) => left - right);
+  return [...spent].sort((left, right) => left - right);
 }
 
-/** The seats of `role` that no new attempt may re-pick: the round's spent fix seats, or the first-pass seats with an empty result. */
+/** The seats of `role` that no new attempt may re-pick: the round's spent fix seats, or the spent first-pass seats. */
 export function spentImplementerSeatIndexesOf(
   role: ImplementerSeatRole,
   attemptRecords: readonly (AttemptRecord | null)[],
@@ -452,7 +460,7 @@ export function spentImplementerSeatIndexesOf(
   round: number | undefined,
 ): number[] {
   if (role === 'first-pass') {
-    return emptyResultFirstPassSeatIndexesOf(attemptRecords);
+    return spentFirstPassSeatIndexesOf(attemptRecords);
   }
   return round === undefined ? [] : noOpFixSeatIndexesOf(attemptRecords, entries, runId, round);
 }

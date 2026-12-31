@@ -32,6 +32,8 @@ interface Options {
   /** `unreviewed`: the record of a further attempt, which no review names. */
   readonly failing?: 'attempt' | 'receipt' | 'unreviewed';
   readonly unwired?: boolean;
+  /** No attempt reader at all: the follow-up view stays unwired too. */
+  readonly noAttemptRepo?: boolean;
   readonly reasonCode?: LaneRunResultReasonCode;
   readonly detail?: string | null;
 }
@@ -73,7 +75,7 @@ async function statusOver(rounds: readonly (readonly ReviewRequestFinding[])[], 
     runJournal,
     halt: new ConductorHaltAdapter(),
     driverLease: new ConductorDriverLeaseAdapter(),
-    attemptRepo: {
+    attemptRepo: options.noAttemptRepo === true ? undefined : {
       findAttemptById: async (id) => {
         reads.push(id);
         if ((options.failing === 'attempt' && id === 'attempt-0') || id === 'attempt-9') {
@@ -122,7 +124,7 @@ describe('the follow-ups in the run status', () => {
     const empty = await (await statusOver([[]])).one();
     expect(empty).not.toHaveProperty('followUpFindings');
     const unwired = await (await statusOver([[kept('f-1')]], { unwired: true })).one();
-    expect(unwired.hasFollowUps).toBe(true);
+    expect(unwired).not.toHaveProperty('hasFollowUps');
     expect(unwired).not.toHaveProperty('followUpFindings');
   });
 
@@ -154,6 +156,45 @@ describe('the follow-ups in the run status', () => {
     expect(six.followUpFindings).toEqual({ total: 6, complete: true, findings: many(6) });
     const over = await (await statusOver([many(51)])).one();
     expect(over.followUpFindings).toEqual({ total: 51, complete: true, findings: many(50) });
+  });
+
+  it('keeps the major when a follow-up id is both minor and major and marks a minor-only follow-up incomplete', async () => {
+    const minorThenMajor = [
+      kept('f-1', { severity: 'minor' }),
+      kept('f-1', { severity: 'major', summary: 'text of f-1 major' }),
+    ];
+    const run = await (await statusOver([minorThenMajor])).one();
+    expect(run.followUpFindings).toEqual({
+      total: 1, complete: true,
+      findings: [kept('f-1', { severity: 'major', summary: 'text of f-1 major' })],
+    });
+    // A kept id backed only by a minor never reads as a complete empty list.
+    const minorOnly = await (await statusOver([[kept('f-1', { severity: 'minor' })]])).one();
+    expect(minorOnly.followUpFindings).toEqual({ total: 0, complete: false, findings: [] });
+    expect(minorOnly.hasFollowUps).toBe(true);
+  });
+
+  it('gives distinct synthesized ids to multiple out-of-pattern follow-up ids', async () => {
+    const run = await (await statusOver([
+      [kept('a b', { severity: 'major' }), kept('c/d', { severity: 'major' })],
+    ])).one();
+    expect(run.followUpFindings).toEqual({
+      total: 2, complete: true,
+      findings: [
+        { findingId: 'finding-1', severity: 'major', summary: 'text of a b', filePath: 'src/a.ts', line: 3 },
+        { findingId: 'finding-2', severity: 'major', summary: 'text of c/d', filePath: 'src/a.ts', line: 3 },
+      ],
+    });
+  });
+
+  it('omits hasFollowUps and followUpFindings when the follow-up reader is unwired', async () => {
+    for (const options of [{ unwired: true }, { noAttemptRepo: true }] as const) {
+      const harness = await statusOver([[kept('f-1')]], options);
+      expect(await harness.one(), JSON.stringify(options)).not.toHaveProperty('hasFollowUps');
+      expect(await harness.one(), JSON.stringify(options)).not.toHaveProperty('followUpFindings');
+      expect(await harness.all(), JSON.stringify(options)).not.toHaveProperty('hasFollowUps');
+      expect(await harness.all(), JSON.stringify(options)).not.toHaveProperty('followUpFindings');
+    }
   });
 
   it('the status of all runs carries only the flag', async () => {

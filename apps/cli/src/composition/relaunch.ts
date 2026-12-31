@@ -21,6 +21,7 @@ import {
   PlanRelaunchUseCase,
   RelaunchPlanRepositoryAdapter,
   WorkOrderRepositoryAdapter,
+  type LaneRepositoryAdapter,
   type RunnerForAttemptPort,
   type WorkspaceAdapter,
 } from '@fleet/work-execution';
@@ -31,6 +32,10 @@ export interface ComposeReadOnlyRelaunchInput {
   readonly stateDir?: string;
   /** Lists worktrees only (`git worktree list`); writes nothing locally. */
   readonly workspace: Pick<WorkspaceAdapter, 'listWorktrees'>;
+  /** Reads what a clone keeps for lane repositories, and one such folder; writes nothing. */
+  readonly laneRepository: Pick<LaneRepositoryAdapter, 'listLaneBases' | 'readLaneFolder'>;
+  /** The address in the project's profile, from a read-only store. */
+  readonly repositoryAddressOf: (projectId: string) => Promise<string | null>;
   /** Resolves the runner whose `--status` read answers; writes nothing locally. */
   readonly runnerForAttempt: RunnerForAttemptPort;
   readonly computeDigest: (text: string) => string;
@@ -78,6 +83,8 @@ export function composeReadOnlyRelaunch(input: ComposeReadOnlyRelaunchInput) {
     runRepo,
     attemptRepo,
     workspace,
+    laneRepository: input.laneRepository,
+    repositoryAddressOf: input.repositoryAddressOf,
     halt,
     driverLease,
     runnerForAttempt,

@@ -17,7 +17,7 @@
  */
 
 import type { CheckCoverage } from '@fleet/evidence-and-acceptance';
-import type { AttemptRunnerRecord } from '../../../domain/execution-records.js';
+import type { AttemptRunnerRecord, LaneFolderRecord } from '../../../domain/execution-records.js';
 import type { AcceptanceSpecProps } from '../../../domain/value-objects/AcceptanceSpec.vo.js';
 
 export type GatePredicateKind = 'commit' | 'diff-check' | 'command';
@@ -138,6 +138,8 @@ export interface GateRelayTarget {
 export interface EvaluateGatePredicatesRequest {
   readonly attemptId: string;
   readonly worktreePath: string;
+  /** What the attempt's record says the folder is; absent when there is no record. */
+  readonly laneFolder?: LaneFolderRecord['form'];
   readonly runner: AttemptRunnerRecord | null;
   /** The relay host and trusted paths for an agy gate; absent for an ordinary opencode gate. */
   readonly relay?: GateRelayTarget;

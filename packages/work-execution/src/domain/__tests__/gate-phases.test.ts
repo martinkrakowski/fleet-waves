@@ -38,8 +38,61 @@ describe('classifyGateCommandPhase (GATEPHASE1)', () => {
   it('leaves an argv with no classification unclassified', () => {
     expect(classifyGateCommandPhase(['make', 'all'])).toBeUndefined();
     expect(classifyGateCommandPhase(['node', 'scripts/other.mjs'])).toBeUndefined();
-    expect(classifyGateCommandPhase(['yarn', 'workspace', 'x', 'test'])).toBeUndefined();
+    expect(classifyGateCommandPhase(['yarn', 'workspace', 'x', 'custom'])).toBeUndefined();
     expect(classifyGateCommandPhase([])).toBeUndefined();
+  });
+
+  it('puts named test file invocations in the fast phase and keeps whole-package and whole-repository suites slow', () => {
+    for (const argv of [
+      ['yarn', 'test', 'src/foo.test.ts'],
+      ['yarn', 'run', 'test', 'src/foo.spec.tsx'],
+      ['yarn', 'test', '--', 'src/foo.test.ts'],
+      ['yarn', 'test', 'src/a.test.ts', 'src/b.spec.ts'],
+      ['corepack', 'yarn', 'test', 'src/foo.test.ts'],
+      ['npm', 'test', 'src/foo.test.ts'],
+      ['pnpm', 'test', 'src/foo.test.js'],
+      ['bun', 'test', 'src/foo.test.mts'],
+      ['yarn', 'workspace', 'x', 'test', 'src/foo.test.ts'],
+      ['yarn', 'workspace', 'x', 'run', 'test', 'src/foo.test.ts'],
+      ['yarn', '--cwd', 'packages/work-execution', 'test', 'src/foo.test.ts'],
+      ['yarn', '--cwd=packages/work-execution', 'test', 'src/foo.test.ts'],
+      ['corepack', 'yarn', '--cwd', 'packages/work-execution', 'run', 'test', 'src/foo.spec.ts'],
+    ]) {
+      expect(classifyGateCommandPhase(argv)).toBe('fast');
+    }
+    for (const argv of [
+      ['yarn', 'test'],
+      ['yarn', 'run', 'test'],
+      ['corepack', 'yarn', 'test'],
+      ['npm', 'test'],
+      ['pnpm', 'test'],
+      ['bun', 'test'],
+      ['yarn', 'workspace', 'x', 'test'],
+      ['yarn', 'workspace', 'x', 'run', 'test'],
+      ['yarn', '--cwd', 'packages/work-execution', 'test'],
+      ['yarn', '--cwd=packages/work-execution', 'test'],
+      ['yarn', 'test:bin'],
+      ['yarn', 'test:e2e'],
+      ['yarn', 'workspace', 'x', 'test:bin'],
+      ['yarn', '--cwd', 'packages/work-execution', 'test:e2e'],
+      ['yarn', 'turbo', 'run', 'test'],
+      ['turbo', 'test'],
+      ['yarn', 'turbo', 'run', 'test', '--filter=@fleet/cli'],
+      ['yarn', 'test', '--filter=foo'],
+      ['yarn', 'test', 'src/foo.test.ts', '--exclude'],
+      ['yarn', 'test', '--', '--filter=foo'],
+      ['yarn', 'test', '--'],
+      ['yarn', 'test', 'src/domain'],
+      ['yarn', 'test', 'src/foo.ts'],
+      ['yarn', 'test', '*.test.ts'],
+      ['yarn', 'test', 'src/*.test.ts'],
+      ['yarn', 'test', 'src/{a,b}.test.ts'],
+      ['yarn', 'test', 'src/a?.test.ts'],
+      ['yarn', 'test', '.test.ts'],
+      ['yarn', 'workspace', 'x', 'test', 'src/.test.ts'],
+    ]) {
+      expect(classifyGateCommandPhase(argv), argv.join(' ')).toBe('slow');
+    }
   });
 });
 
@@ -80,6 +133,16 @@ describe('planGatePhases (GATEPHASE1)', () => {
   it('keeps an unclassified command in phase one so it still runs before review', () => {
     const plan = planGatePhases([cmd('make', 'all'), cmd('yarn', 'test')]);
     expect(plan).toEqual({ kind: 'two-phase', fast: [0], slow: [1] });
+  });
+
+  it('splits a command list with a named test file and a whole-package suite into fast and slow phases', () => {
+    const plan = planGatePhases([
+      cmd('yarn', 'build'),
+      cmd('yarn', 'test', 'src/foo.test.ts'),
+      cmd('yarn', 'workspace', 'x', 'test'),
+      cmd('yarn', '--cwd', 'packages/x', 'test', 'src/bar.spec.ts'),
+    ]);
+    expect(plan).toEqual({ kind: 'two-phase', fast: [0, 1, 3], slow: [2] });
   });
 
   it('answers every index for a single plan and for the whole gate', () => {

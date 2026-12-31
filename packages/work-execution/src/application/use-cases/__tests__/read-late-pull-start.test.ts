@@ -1,6 +1,8 @@
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -374,5 +376,51 @@ describe('read a late pull start', () => {
     await expect(throwingFactory(current)).resolves.toBeNull();
     await expect(reader({ ...current, dispatchRevision: undefined })).resolves.toBeNull();
     await expect(validControl()).resolves.toMatchObject({ outcome: 'started' });
+  });
+
+  it('refuses a symlinked or non-directory pull-starts folder on intent write, read, and outcome write', async () => {
+    const folder = join(directory, 'pull-starts');
+    const target = join(directory, 'elsewhere');
+    const absent = join(directory, 'absent');
+    const job = jobOf(attemptOf(unique('folder')));
+    const outcome = { outcome: 'started', reason: null, sessionId: 'ses-1', at: OLD_AT } as const;
+    const stored = `${JSON.stringify({ ...job, at: OLD_AT })}\n`;
+    mkdirSync(target);
+    writeFileSync(join(target, `${job.jobId}.json`), stored);
+    const cases: readonly (readonly [string, () => void])[] = [
+      ['a link to a folder', () => symlinkSync(target, folder)],
+      ['a dangling link', () => symlinkSync(absent, folder)],
+      ['a regular file', () => writeFileSync(folder, 'a file')],
+    ];
+    for (const [name, prepare] of cases) {
+      prepare();
+      // One job that the link target already holds, and one that it does not.
+      await expect(ledger.recordIntent(job, OLD_AT), name).resolves.toBe('failed');
+      await expect(ledger.recordIntent({ ...job, jobId: 'other.p0' }, OLD_AT), name).resolves.toBe('failed');
+      await expect(ledger.readIntent(job.jobId), name).resolves.toBeNull();
+      await expect(ledger.recordOutcome(job.jobId, outcome), name).resolves.toBe(false);
+      expect(readdirSync(target), name).toEqual([`${job.jobId}.json`]);
+      expect(existsSync(absent), name).toBe(false);
+      rmSync(folder);
+    }
+
+    await expect(ledger.recordIntent(job, OLD_AT)).resolves.toBe('recorded');
+    await expect(ledger.recordIntent(job, OLD_AT)).resolves.toBe('exists');
+    await expect(ledger.recordOutcome(job.jobId, outcome)).resolves.toBe(true);
+    await expect(ledger.readIntent(job.jobId)).resolves.toEqual({ ...job, at: OLD_AT });
+  });
+
+  it('rejects non-integer and negative timeoutSeconds at write with failed instead of writing an unreadable intent', async () => {
+    const job = jobOf(attemptOf(unique('timeout')));
+    const invalid = [-1, 0.5, 600.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1];
+    for (const timeoutSeconds of invalid) {
+      await expect(ledger.recordIntent({ ...job, timeoutSeconds }, OLD_AT), String(timeoutSeconds)).resolves.toBe('failed');
+    }
+    // The other fields are held to the same rule as on reading.
+    await expect(ledger.recordIntent({ ...job, epoch: 0 }, OLD_AT)).resolves.toBe('failed');
+    expect(existsSync(join(directory, 'pull-starts'))).toBe(false);
+
+    await expect(ledger.recordIntent({ ...job, timeoutSeconds: 0 }, OLD_AT)).resolves.toBe('recorded');
+    await expect(ledger.readIntent(job.jobId)).resolves.toEqual({ ...job, timeoutSeconds: 0, at: OLD_AT });
   });
 });

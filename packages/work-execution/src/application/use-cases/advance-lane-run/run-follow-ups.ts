@@ -91,12 +91,16 @@ const isBlocking = ({ severity }: ReviewRequestFinding): boolean => severity ===
 
 /**
  * Whether the receipt and the journal tell the same about follow-ups. A receipt names none both when it has none and
- * when the store could not read them, so the journal is the second source.
+ * when the store could not read them, so the journal is the second source. Every named id must be backed by a
+ * blocking finding of the same receipt: a name held only by a minor (or by no finding) is not a kept follow-up.
  */
 function agreesWithJournal(receipt: ReviewReceiptSummary, { keptSome, mayHaveKept }: JournalledAnswer): boolean {
-  const namesSome = (receipt.followUpFindingIds ?? []).length > 0;
+  const named = receipt.followUpFindingIds ?? [];
+  const namesSome = named.length > 0;
   if (keptSome || namesSome) {
-    return namesSome && (keptSome || mayHaveKept);
+    const backed = (id: string): boolean =>
+      receipt.findings.some((finding) => finding.findingId === id && isBlocking(finding));
+    return namesSome && (keptSome || mayHaveKept) && named.every(backed);
   }
   // Without a verdict on an earlier remark, a blocking one that is not named was kept or could not be read.
   return !mayHaveKept || !receipt.findings.some(isBlocking);
@@ -117,14 +121,14 @@ function isRaisedAgain(receipts: readonly ReviewReceiptSummary[], index: number,
   );
 }
 
-/** The follow-ups of these receipts, oldest first, each id once and none that is open in another review. */
+/** The follow-ups of these receipts, oldest first, each id once, blocking only and none that is open in another review. */
 function followUpsOf(receipts: readonly ReviewReceiptSummary[]): ReviewRequestFinding[] {
   const findings = new Map<string, ReviewRequestFinding>();
   for (const [index, receipt] of receipts.entries()) {
     const kept = new Set(receipt.followUpFindingIds);
     for (const finding of receipt.findings) {
       const { findingId } = finding;
-      if (kept.has(findingId) && !findings.has(findingId) && !isRaisedAgain(receipts, index, findingId)) {
+      if (isBlocking(finding) && kept.has(findingId) && !findings.has(findingId) && !isRaisedAgain(receipts, index, findingId)) {
         findings.set(findingId, finding);
       }
     }

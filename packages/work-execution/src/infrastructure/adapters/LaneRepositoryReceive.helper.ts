@@ -24,7 +24,7 @@ import { randomUUID } from 'node:crypto';
 
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { ReceiveLaneCommitRequest, ReplaceLaneCommitRequest } from '../../application/ports/out/LaneRepositoryPort.out-port.js';
-import { CLONE_GIT_CONFIG_PINS, RECORDED_OBJECTS_GIT_ENV_VARS, pinnedLocalGitArgv } from './GitClonePinning.helper.js';
+import { CLONE_GIT_CONFIG_PINS, AS_RECORDED_GIT_ENV_VARS, pinnedLocalGitArgv } from './GitClonePinning.helper.js';
 import { borrowHistory } from './LaneRepositoryCreate.helper.js';
 import {
   LANE_GIT_TIMEOUT_MS,
@@ -118,7 +118,7 @@ async function nameByContent(executor: CommandExecutorPort, limits: LaneReceiveL
 
 /** The receiving side as one command line of constants: git gives it to a shell, with the clone's path added. */
 const RECEIVE_PACK = [
-  'env', 'GIT_NO_LAZY_FETCH=1', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', ...CLONE_GIT_CONFIG_PINS,
+  'env', 'GIT_NO_LAZY_FETCH=1', ...AS_RECORDED_GIT_ENV_VARS, 'git', ...CLONE_GIT_CONFIG_PINS,
   '-c', 'receive.fsckObjects=true', '-c', 'receive.autogc=false', 'receive-pack',
 ].join(' ');
 
@@ -138,7 +138,7 @@ async function pushToClone(
   moves: readonly RefMove[],
 ): Promise<void> {
   const run = await runLimited(executor, limits, [
-    'env', 'LC_ALL=C', 'GIT_ALLOW_PROTOCOL=file', 'GIT_NO_LAZY_FETCH=1', 'GIT_TERMINAL_PROMPT=0', ...RECORDED_OBJECTS_GIT_ENV_VARS,
+    'env', 'LC_ALL=C', 'GIT_ALLOW_PROTOCOL=file', 'GIT_NO_LAZY_FETCH=1', 'GIT_TERMINAL_PROMPT=0', ...AS_RECORDED_GIT_ENV_VARS,
     'git', '-C', store, ...CLONE_GIT_CONFIG_PINS,
     'push', '--porcelain', '--atomic', '--no-verify', '--no-recurse-submodules', '--no-follow-tags', '--no-signed',
     ...moves.map(({ ref, from }) => `--force-with-lease=${ref}:${from ?? ''}`), `--receive-pack=${RECEIVE_PACK}`,
