@@ -291,6 +291,25 @@ describe('coordination grants-status (SX27)', () => {
     expect(asked).toEqual([]);
   });
 
+  it('refuses a project that is not a text value', async () => {
+    const { runtime, asked } = runtimeOver([grant({ projectId: 'true' })]);
+
+    // A boolean (or a number) under `--project` is a wrong input type, not the
+    // project named "true": it is refused instead of narrowing the listing to
+    // a project the caller never named.
+    await expect(grantsStatus({ project: true }, runtime)).rejects.toThrow(
+      /'--project' must be a text value/,
+    );
+    await expect(grantsStatus({ project: false }, runtime)).rejects.toThrow(CliUsageError);
+    await expect(grantsStatus({ project: 7 }, runtime)).rejects.toThrow(CliUsageError);
+    await expect(grantsStatus({ project: null }, runtime)).rejects.toThrow(CliUsageError);
+    await expect(grantsStatus({ project: ['proj-1'] }, runtime)).rejects.toThrow(CliUsageError);
+    await expect(grantsStatus({ project: { id: 'proj-1' } }, runtime)).rejects.toThrow(CliUsageError);
+
+    // A refused flag never reaches the store.
+    expect(asked).toEqual([]);
+  });
+
   it('refuses an unreadable store instead of listing no grants', async () => {
     const runtime = {
       coordination: {

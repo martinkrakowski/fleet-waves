@@ -435,14 +435,18 @@ function readGrantState(state: unknown): GrantStateReading {
  * The project the standing-grant listing is narrowed to, or undefined for
  * every project. A given id is trimmed and must be a plain project id; a
  * hostile one is a usage error, refused before the store is read.
+ *
+ * The value is read as text and never coerced into it: a project id is a
+ * string, and a boolean or a number under `--project` is a wrong input type,
+ * not an id to be spelled out. Such a value is refused instead of naming the
+ * project "true", which would list the wrong grants as if they were asked
+ * for.
  */
 function readGrantsStatusProject(p: Payload): string | undefined {
-  const given = optStr(p, 'project');
-  if (given === undefined) {
-    if (p.project === undefined) return undefined;
-    throw new CliUsageError(
-      "grants-status: '--project' must be a project id (letters, digits, . _ -) with no padding",
-    );
+  const given = p.project;
+  if (given === undefined) return undefined;
+  if (typeof given !== 'string') {
+    throw new CliUsageError("grants-status: '--project' must be a text value");
   }
   const projectId = given.trim();
   if (!CAPABILITY_GRANT_PROJECT_ID_PATTERN.test(projectId)) {
