@@ -44,6 +44,7 @@ import { parseIsoInstantMs } from '@fleet/shared';
 
 import { isCalendarDateTime, readExactPlainRecord } from '../../domain/plain-record-reads.js';
 import { FileLockTimeoutError, withFileLock } from './file-store.js';
+import { runWithinDeadline } from './OrchestratorModelDeadline.helper.js';
 
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
 const STAGING_PREFIX = '.staging-';
@@ -96,6 +97,8 @@ const OP_ID_PATTERN = /^[0-9a-f]{32}$/;
 const CLAIM_STALE_MS = 2 * 60 * 60 * 1000;
 /** The longest a caller waits for its turn at a claim before it reports busy. */
 const CLAIM_LOCK_TIMEOUT_MS = 1_000;
+/** The absolute timeout of one read-only peek of an open operation. */
+export const RELEASE_STORE_PEEK_TIMEOUT_MS = 5_000;
 
 type CurrentRead = { readonly ok: true; readonly sha: string | null } | { readonly ok: false };
 type BuildsRead = { readonly ok: true; readonly builds: readonly ReleaseBuildRecord[] } | { readonly ok: false };
@@ -107,7 +110,7 @@ type BuildsRead = { readonly ok: true; readonly builds: readonly ReleaseBuildRec
  */
 export type ReleaseStoreFs = Pick<
   typeof fs,
-  'lstat' | 'readdir' | 'readlink' | 'readFile' | 'writeFile' | 'mkdir' | 'symlink' | 'rename' | 'rm' | 'open' | 'link'
+  'lstat' | 'readdir' | 'readlink' | 'readFile' | 'writeFile' | 'chmod' | 'mkdir' | 'symlink' | 'rename' | 'rm' | 'open' | 'link'
 >;
 
 /** What a repoint set out to link, and what `current` held before it. */
@@ -542,12 +545,19 @@ export class ReleaseStoreAdapter implements ReleaseStorePort {
     readonly action: 'install' | 'swap' | 'rollback';
   }): Promise<ReleaseOpenOperationPeek> {
     const opsDir = path.join(input.root, OPS_DIR);
-    let entries: Dirent[];
+    const endAtMs = Date.now() + RELEASE_STORE_PEEK_TIMEOUT_MS;
+    let directory;
     try {
-      entries = await fs.readdir(opsDir, { withFileTypes: true });
+      directory = await runWithinDeadline(endAtMs, () =>
+        this.fsOps.readdir(opsDir, { withFileTypes: true }),
+      );
     } catch (error) {
       return isErrno(error, 'ENOENT') ? { outcome: 'none' } : { outcome: 'unreadable' };
     }
+    if (directory.kind === 'expired') {
+      return { outcome: 'unreadable' };
+    }
+    const entries: Dirent[] = directory.value;
     const prefix = `${input.action}-`;
     const matches = entries.filter(
       (entry) => entry.isFile() && entry.name.startsWith(prefix) && entry.name.endsWith('.intent'),
@@ -559,8 +569,13 @@ export class ReleaseStoreAdapter implements ReleaseStorePort {
       return { outcome: 'unreadable' };
     }
     try {
-      const text = await readSmall(path.join(opsDir, matches[0].name));
-      const parsed = parseOpIdAndSha(text, input.action);
+      const textWait = await runWithinDeadline(endAtMs, () =>
+        readSmall(path.join(opsDir, matches[0].name), this.fsOps),
+      );
+      if (textWait.kind === 'expired') {
+        return { outcome: 'unreadable' };
+      }
+      const parsed = parseOpIdAndSha(textWait.value, input.action);
       return parsed === null
         ? { outcome: 'unreadable' }
         : { outcome: 'open', opId: parsed.opId, sha: parsed.sha, repointed: parsed.repointed, openedAtIso: parsed.openedAtIso };
@@ -883,7 +898,8 @@ function parseIntentRecord(
 async function createWhole(file: string, content: string, ops: ReleaseStoreFs): Promise<void> {
   const staged = `${file}.${randomBytes(8).toString('hex')}.tmp`;
   try {
-    await ops.writeFile(staged, content, { flag: 'wx' });
+    await ops.writeFile(staged, content, { flag: 'wx', mode: 0o600 });
+    await ops.chmod(staged, 0o600);
     await syncPath(staged, 'r+', ops);
     await ops.link(staged, file);
   } finally {
@@ -1183,6 +1199,7 @@ async function writeAtomically(
   const temp = path.join(dir, `.${name}.${randomSuffix()}.tmp`);
   try {
     await ops.writeFile(temp, content, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    await ops.chmod(temp, 0o600);
     await syncPath(temp, 'r+', ops);
     await ops.rename(temp, path.join(dir, name));
   } catch (error) {

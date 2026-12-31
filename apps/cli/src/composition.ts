@@ -52,6 +52,7 @@ import type { RemoteBranchHeadRead } from './composition/worktree-release.js';
 import { composeDaemon, type ComposedDaemon } from './composition/daemon.js';
 import { newUlid } from './ulid.js';
 import { composeTelemetry, type TelemetryConfiguredState, type TelemetryPolicyView } from './composition/telemetry.js';
+import { readFeatureProgressOf } from './composition/progress.js';
 
 import {
   AcceptanceAssessmentAdapter,
@@ -240,6 +241,8 @@ import {
   type LatePullStartReader,
   type ExecutorForRecordedHostResult,
   OwnerItemsReadAdapter,
+  ProjectProfileReadAdapter,
+  ReadFeatureProgressUseCase,
   ReadOwnerTodoUseCase,
   listClonesOnce,
   worktreeHostNameOf,
@@ -1112,6 +1115,8 @@ export interface FleetCliRuntime {
     readonly recordSeatObservation: RecordSeatObservationUseCase;
     /** The owner to-do read model behind `todo`; it writes nothing. */
     readonly readOwnerTodo: ReadOwnerTodoUseCase;
+    /** The read-only feature-progress read behind `progress`; it writes nothing. */
+    readonly readFeatureProgress: ReadFeatureProgressUseCase;
   };
   readonly conductor: {
     readonly laneRunRepository: LaneRunRepositoryAdapter;
@@ -2568,6 +2573,25 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
       exportLegacyTrainState: new ExportLegacyTrainStateUseCase({
         listMergeQueue: execution.listMergeQueue,
         nowIso: () => new Date().toISOString(),
+      }),
+      // The read-only feature-progress read. The CLI's composed profile read
+      // binds no profile list yet (no board read exists here), so this fresh
+      // read-only adapter carries both the single read and the active list.
+      readFeatureProgress: readFeatureProgressOf({
+        stateDir,
+        profileRead: new ProjectProfileReadAdapter({
+          inspect: (req) => coordination.inspectProjectProfile.execute(req),
+          list: (req) => coordination.listProjectProfilesReadOnly.listProjectProfiles(req),
+        }),
+        ownerItems: new OwnerItemsReadAdapter(
+          {
+            listOwnerItems: (request) => coordination.listOwnerItemsReadOnly.listOwnerItems(request),
+            listOwnerQuestions: (request) =>
+              coordination.listOwnerQuestionsReadOnly.listOwnerQuestions(request),
+          },
+          () => new Date().toISOString(),
+          { isProxy: types.isProxy },
+        ),
       }),
     },
     conductor: orphanPullRequests === undefined ? conductor : { ...conductor, orphanPullRequests },
