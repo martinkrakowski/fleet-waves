@@ -172,6 +172,8 @@ export async function performEnter(ctx: AdvanceStepContext,
   from: LaneRunStateValue,
   to: LaneRunStateValue,
   request: AdvanceLaneRunRequest,
+  /** The plain reason of the state entry, journalled beside it; absent for every other enter. */
+  detail?: string,
 ): Promise<AdvanceLaneRunResult> {
   const settledOpenPr =
     record.parked !== null &&
@@ -217,6 +219,10 @@ export async function performEnter(ctx: AdvanceStepContext,
     if (!saved.ok) {
       return { outcome: 'refused', reason: saved.reason };
     }
+  }
+  if (detail !== undefined) {
+    // The plain reason of the state entry, journalled beside it.
+    await recordStateEntryReason(ctx, request, detail);
   }
   return { outcome: 'entered', state: to };
 }
@@ -1033,6 +1039,34 @@ export async function appendConduct(ctx: AdvanceStepContext,
   );
   return appended.outcome === 'appended' ? { ok: true }
     : { ok: false, reason: 'journal-refused', journalRefusal: appended.reason, detail: appended.detail };
+}
+
+/**
+ * The plain reason of a state entry, journalled beside it.
+ *
+ * The run journal carries a plain detail only on a result: the conduct entry that names the
+ * state entered has no detail slot, and the journal's own rules live outside this unit. So the
+ * reason rides a keyed result of its own — the way the platform already records a plain fact
+ * about a run (the park label, the provider refusal, the escalation refusal), on a fresh note
+ * key of the run. Best effort: a refused or throwing write never fails the state entry.
+ */
+async function recordStateEntryReason(
+  ctx: AdvanceStepContext,
+  request: AdvanceLaneRunRequest,
+  detail: string,
+): Promise<void> {
+  try {
+    const built = laneRunParkLabelKey(request.runId, ctx.deps.newUlid());
+    if (!built.ok) {
+      return;
+    }
+    if ((await appendRunIntent(ctx, request, built.key, null)) !== null) {
+      return;
+    }
+    await appendRunResult(ctx, request, built.key, 'completed', null, detail);
+  } catch {
+    // The reason is advisory: the state entry stands without it.
+  }
 }
 
 export async function saveOrRefuse(ctx: AdvanceStepContext, next: LaneRunRecord, request: AdvanceLaneRunRequest): Promise<WriteOutcome> {
