@@ -566,6 +566,24 @@ describe('evaluateAttemptGate (EvaluateAttemptGatePort)', () => {
     expect(result).toMatchObject({ verdict: 'unknown', congested: true });
   });
 
+  it('a changed .git folder wins over an earlier fail, and the stored rows give the same answer', async () => {
+    const command = { name: 'command 1: corepack yarn build', kind: 'command', exitCode: 75, durationMs: 1 } as const;
+    const gate = new FakeGatePredicatePort({
+      outcome: 'evaluated',
+      results: [
+        { ...PASS_RESULTS[0], verdict: 'fail', detail: 'head is not the candidate' },
+        PASS_RESULTS[1],
+        { ...command, verdict: 'unknown', detail: 'the .git folder of the worktree changed while the command ran', cause: 'git-folder-changed' },
+      ],
+    });
+    const useCase = new RequestAttemptAcceptanceUseCase(makeDeps({ gate }).deps);
+    const first = await useCase.evaluateAttemptGate(gateRequest());
+    expect(first).toMatchObject({ verdict: 'unknown', gitFolderChanged: 'the .git folder of the worktree changed while the command ran' });
+    expect(first).not.toHaveProperty('congested');
+    expect(await useCase.evaluateAttemptGate(gateRequest())).toEqual(first);
+    expect(gate.requests).toHaveLength(1);
+  });
+
   it('returns failed when a congestion coexists with a fail', async () => {
     const gate = new FakeGatePredicatePort({
       outcome: 'evaluated',

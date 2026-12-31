@@ -196,6 +196,18 @@ describe('InspectLaneRunsUseCase parkDetail: latest head only (CX7a)', () => {
 });
 
 describe('InspectLaneRunsUseCase parkDetail: ambiguous gate (GATERETRY1)', () => {
+  it('shows a changed .git folder of a gate-infrastructure park, and no other detail of one', async () => {
+    const record = runRecord({
+      parked: { reason: 'gate-infrastructure', qualifier: null, parkedFrom: 'gating', questionId: null },
+      parkCount: 1,
+    });
+    const key = gateKey(0, '0123456789ab');
+    const changed = await inspectView(record, [resultPair(0, key, 'completed', 'gate-run-refused', 'git-folder-changed-before-the-command')]);
+    expect(changed.parkDetail).toBe('git-folder-changed-before-the-command');
+    const other = await inspectView(record, [resultPair(0, key, 'completed', 'gate-failed', 'command-not-found')]);
+    expect(other.parkDetail ?? null).toBeNull();
+  });
+
   it('shows the ambiguous gate result detail of an ambiguous/gate park', async () => {
     const record = runRecord({
       parked: { reason: 'ambiguous', qualifier: 'gate', parkedFrom: 'gating', questionId: null },
