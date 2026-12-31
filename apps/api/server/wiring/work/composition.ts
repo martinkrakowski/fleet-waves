@@ -96,6 +96,7 @@ import {
   resolveLiveTailContent,
   resolveSeatsPolicy,
   type FleetInstallation,
+  type FleetInstallationModel,
 } from "@fleet/installation";
 import {
   CancelPreparedAttemptUseCase,
@@ -483,6 +484,21 @@ class ScopedReadFeatureProgressUseCase extends ReadFeatureProgressUseCase {
   }
 }
 
+function hostLaneLimitsOf(
+  hosts: FleetInstallationModel["hosts"] | undefined,
+): Readonly<Record<string, number | undefined>> | undefined {
+  const limits: Record<string, number | undefined> = {};
+  let count = 0;
+  for (const [name, host] of Object.entries(hosts ?? {})) {
+    if (host.runner === undefined) {
+      continue;
+    }
+    limits[name] = host.runner.maxLanes;
+    count += 1;
+  }
+  return count === 0 ? undefined : limits;
+}
+
 function unconfiguredWorkComposition(): WorkComposition {
   return {
     registerWorkOrder: new RegisterWorkOrderUseCase(),
@@ -704,6 +720,7 @@ export function createConfiguredWorkComposition(
           },
         ],
   );
+  const hostLaneLimits = hostLaneLimitsOf(installationModel?.hosts);
   const seatCostClasses = new Map(
     (installationModel?.seats ?? []).flatMap((seat) =>
       seat.costClass === undefined ? [] : [[seat.id, seat.costClass] as const],
@@ -1034,6 +1051,7 @@ export function createConfiguredWorkComposition(
       executionJournal: readOnlyExecutionJournal,
       workOrderRepo: readOnlyWorkOrderRepo,
       passTrace: conductorPassTrace,
+      ...(hostLaneLimits === undefined ? {} : { hostLaneLimits }),
     }),
     laneRunReads: new LaneRunBoardReads({
       runRepo: laneRunRepo,
@@ -1044,6 +1062,7 @@ export function createConfiguredWorkComposition(
       executionJournal: readOnlyExecutionJournal,
       workOrderRepo: readOnlyWorkOrderRepo,
       passTrace: conductorPassTrace,
+      ...(hostLaneLimits === undefined ? {} : { hostLaneLimits }),
     }),
     watchLaneRun: new WatchLaneRunUseCase({ streamTail, isProxy: types.isProxy }),
     listConductorPasses: new ListConductorPassesUseCase({ passTrace: conductorPassTrace }),
