@@ -257,7 +257,7 @@ describe('a lane that works in a worktree', () => {
       attemptOf(env, ownFolder(env, head), { id: 'att-3', runner: elsewhere }),
     ])).toEqual(plain);
 
-    const pins = ['env', 'GIT_NO_REPLACE_OBJECTS=1', 'GIT_GRAFT_FILE=/nonexistent/fleet-v2-no-grafts', 'git', '-C', env.lane, '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null'];
+    const pins = ['env', 'GIT_NO_LAZY_FETCH=1', 'GIT_ALLOW_PROTOCOL=none', 'GIT_NO_REPLACE_OBJECTS=1', 'GIT_GRAFT_FILE=/nonexistent/fleet-v2-no-grafts', 'git', '-C', env.lane, '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null'];
     const range = [env.base, head, '--'];
     expect(plain.calls.slice(0, 7)).toEqual([
       [...pins, 'diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', ...range],
@@ -268,7 +268,7 @@ describe('a lane that works in a worktree', () => {
       [...pins, 'merge-base', '--is-ancestor', env.base, head],
       [...pins, 'rev-list', '--merges', '--count', `${env.base}..${head}`],
     ]);
-    expect(plain.calls.slice(7).map((argv) => argv.at(3))).toEqual(['fleet-base-tests-read', 'fleet-base-tests-names', 'git', 'git']);
+    expect(plain.calls.slice(7).map((argv) => argv.find((word) => word === 'git' || word.startsWith('fleet-')))).toEqual(['fleet-base-tests-read', 'fleet-base-tests-names', 'git', 'git']);
     expect(plain.calls.slice(9)).toEqual([[...pins, 'rev-parse', 'HEAD'], [...pins, 'status', '--porcelain=v1']]);
   });
 

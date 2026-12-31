@@ -31,7 +31,7 @@ import type {
   WorktreeRunState,
 } from "../../application/ports/out/ExecutionRunnerPort.out-port.js";
 import type { AgyGuardCheckRecord } from "../../domain/agy-guard-check.js";
-import type { AttemptRecord, AttemptRunnerRecord } from "../../domain/execution-records.js";
+import { laneFolderFormOf, type AttemptRecord, type AttemptRunnerRecord } from "../../domain/execution-records.js";
 import {
   isSafeAgyWorktreePath,
   readPlainRequest,
@@ -133,7 +133,17 @@ export class AgyWorktreeRunnerAdapter implements ExecutionRunnerPort {
     if (leftover !== null) return leftover;
     if (start.stopped) return { outcome: "refused", reason: STOPPED_REASON };
 
-    const paths = { homeWorktreePath: request.worktreePath, containerPath };
+    let attempt: AttemptRecord | null | undefined;
+    try {
+      attempt = await this.options.resolveAttempt?.(request.attemptId);
+    } catch {
+      return { outcome: "refused", reason: LOOKUP_FAILED_REASON };
+    }
+    const paths = {
+      homeWorktreePath: request.worktreePath,
+      containerPath,
+      ...(attempt == null ? {} : { laneFolder: laneFolderFormOf(attempt) }),
+    };
     const seed = await this.options.transfer.seed(paths);
     if (seed.status !== "seeded") {
       // A copy that was already there is not this start's to remove.

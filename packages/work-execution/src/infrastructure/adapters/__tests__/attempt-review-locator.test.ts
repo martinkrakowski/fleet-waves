@@ -346,7 +346,7 @@ describe('AttemptReviewLocator', () => {
     const location = await locator.locate('att-1');
     await expect(location.readHead()).resolves.toBe('abc…');
     expect(calls[0]).toEqual(['env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', WORKTREE, ...REVIEW_GIT_HARDENING, 'rev-parse', 'HEAD']);
-    expect(calls[0]?.length).toBe(12);
+    expect(calls[0]?.length).toBe(14);
 
     const failing = fakeLegacyExecutor(() => ({ exitCode: 1 }));
     const failingLocator = makeLocator({

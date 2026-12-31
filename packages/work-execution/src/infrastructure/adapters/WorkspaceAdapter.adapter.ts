@@ -65,7 +65,7 @@ import {
   nestedRepositoryState,
   CLONE_GIT_CONFIG_PINS,
   CLONE_LOCAL_GIT_ENV_VARS,
-  RECORDED_OBJECTS_GIT_ENV_VARS,
+  AS_RECORDED_GIT_ENV_VARS,
   pinnedRemoteGitArgv,
 } from './GitClonePinning.helper.js';
 import { hostVerbsOf } from './HostVerbs.helper.js';
@@ -339,7 +339,7 @@ function ancestryGitArgv(worktreePath: string, argv: readonly string[]): string[
 const REMOVAL_GIT_READ_PREFIX = [
   'env',
   ...CLONE_LOCAL_GIT_ENV_VARS,
-  ...RECORDED_OBJECTS_GIT_ENV_VARS,
+  ...AS_RECORDED_GIT_ENV_VARS,
   'git',
   '--no-optional-locks',
   ...CLONE_GIT_CONFIG_PINS,
@@ -1216,13 +1216,14 @@ async function readOwnIndex(
  * Stage the worktree as it stands into the temporary index: HEAD, `add -A`, then by name the ignored files that were
  * added by force, which only the worktree's own index knows (it is read, never written). A path that HEAD holds is
  * not one of them, since `add -A` dropped it because no file is there, and neither is a path that is gone, so nothing
- * below a folder is added by name. False when git does not answer or refuses, or when adding by name took in anything
- * but those paths.
+ * below a folder is added by name. False when git does not answer or refuses, when adding by name took in anything
+ * but those paths, or when `ownRepository` (the folder, when it is no linked worktree) holds a checked out repository.
  */
 async function stageWorktree(
   executor: CommandExecutorPort,
   indexGit: (...args: readonly string[]) => string[],
   ownGit: (...args: readonly string[]) => string[],
+  ownRepository: string | null,
 ): Promise<boolean> {
   const succeeds = async (argv: readonly string[], input?: string): Promise<boolean> => {
     const run = await executor.run(argv, { timeoutMs: GIT_TIMEOUT_MS, ...(input === undefined ? {} : { input }) });
@@ -1230,6 +1231,12 @@ async function stageWorktree(
   };
   if (!(await succeeds(indexGit('read-tree', 'HEAD')))) {
     return false;
+  }
+  // Staging would read a repository checked out inside this one with that one's settings.
+  for (const git of ownRepository === null ? [] : [indexGit, ownGit]) {
+    if ((await nestedRepositoryState(executor, ownRepository!, GIT_TIMEOUT_MS, (_, args) => git(...args))) !== 'absent') {
+      return false;
+    }
   }
   const committed = await readIndexPaths(executor, indexGit('ls-files', '-z'));
   if (committed === null || !(await succeeds(indexGit('add', '-A', '--', '.')))) {
@@ -1319,7 +1326,13 @@ async function openScratchObjects(
   executor: CommandExecutorPort,
   physicalParent: string,
   worktreePath: string,
-): Promise<{ readonly scratch: string; readonly objects: string; readonly alternate: string } | null> {
+): Promise<{
+  readonly scratch: string;
+  readonly objects: string;
+  readonly alternate: string;
+  /** Git uses one git folder here, so it is not a linked worktree. */
+  readonly ownRepository: boolean;
+} | null> {
   const scratchTemplate = path.join(physicalParent, '.fleet-index.XXXXXX');
   const created = await executor.run(['mktemp', '-d', scratchTemplate], { timeoutMs: GIT_TIMEOUT_MS });
   if (created.exitCode !== 0 || created.error !== undefined) {
@@ -1334,14 +1347,15 @@ async function openScratchObjects(
     return null;
   };
   const store = await executor.run(
-    pinnedLocalGitArgv(worktreePath, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
+    pinnedLocalGitArgv(worktreePath, ['rev-parse', '--path-format=absolute', '--git-common-dir', '--git-dir']),
     { timeoutMs: GIT_TIMEOUT_MS },
   );
   if (store.exitCode !== 0 || store.error !== undefined) {
     return discard();
   }
-  const commonDir = parseOneAbsolutePath(store.stdout);
-  if (commonDir === null) {
+  const lines = typeof store.stdout === 'string' ? stripFinalLineFeed(store.stdout).split('\n') : [];
+  const [commonDir = null, gitDir] = lines.map(parseOneAbsolutePath);
+  if (commonDir === null || gitDir === null || lines.length > 2) {
     return discard();
   }
   const objects = path.join(scratch, 'objects');
@@ -1349,7 +1363,9 @@ async function openScratchObjects(
   if (mkdir.exitCode !== 0 || mkdir.error !== undefined) {
     return discard();
   }
-  return { scratch, objects, alternate: quoteAlternateObjects(path.join(commonDir, 'objects')) };
+  // Only a linked worktree has a git folder apart from the shared one, wherever either of them lies.
+  const ownRepository = gitDir === undefined || gitDir === commonDir;
+  return { scratch, objects, alternate: quoteAlternateObjects(path.join(commonDir, 'objects')), ownRepository };
 }
 
 /**
@@ -1388,7 +1404,7 @@ async function generateWorktreeDiff(
     await executor.run(['rm', '-f', tempPath], { timeoutMs: GIT_TIMEOUT_MS });
     return { outcome: 'git-refused' };
   }
-  const { scratch, objects, alternate } = scratchSetup;
+  const { scratch, objects, alternate, ownRepository } = scratchSetup;
   const filterOverrides = await collectFilterDriverOverrides(executor, worktreePath);
   if (filterOverrides === null) {
     return refuseAfterScratch(executor, scratch, tempPath);
@@ -1396,7 +1412,7 @@ async function generateWorktreeDiff(
   const indexGit = (...args: readonly string[]): string[] => [
     'env',
     ...CLONE_LOCAL_GIT_ENV_VARS,
-    ...RECORDED_OBJECTS_GIT_ENV_VARS,
+    ...AS_RECORDED_GIT_ENV_VARS,
     `GIT_INDEX_FILE=${path.join(scratch, 'index')}`,
     `GIT_OBJECT_DIRECTORY=${objects}`,
     `GIT_ALTERNATE_OBJECT_DIRECTORIES=${alternate}`,
@@ -1410,7 +1426,7 @@ async function generateWorktreeDiff(
   ];
   const ownGit = (...args: readonly string[]): string[] =>
     pinnedLocalGitArgv(worktreePath, [...RECOVERY_GIT_CONFIG, ...filterOverrides, ...args]);
-  if (!(await stageWorktree(executor, indexGit, ownGit))) {
+  if (!(await stageWorktree(executor, indexGit, ownGit, ownRepository ? worktreePath : null))) {
     return refuseAfterScratch(executor, scratch, tempPath);
   }
   const diffRun = await executor.run(

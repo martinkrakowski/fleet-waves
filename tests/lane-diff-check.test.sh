@@ -964,6 +964,64 @@ git checkout -q --orphan unborn; git rm -q -f had.ts
 run "$V"; check 'an unborn branch is still reviewed (0)' '[ "$(rc)" = 0 ]'
 FAIL_ARGS="show-ref --verify --quiet refs/heads/unborn" PATH=$T/stubs:$PATH run "$V"
 check 'a failed lookup of the branch is not an unborn branch (2)' '[ "$(rc)" = 2 ] && grep -q "could not read HEAD" "$T/e"'
+
+echo '# whose settings are read: the clone named by --clone decides, never the folder'
+G="git -c user.email=t@example.invalid -c user.name=t -c commit.gpgsign=false"
+# $1 holds a commit with a repository checked out inside, whose own filter writes the file $T/mark.
+nested_in() {
+  mkdir "$1/inner" && cd "$1/inner" && git init -q . && echo '* filter=y' > .gitattributes && echo file > file &&
+    git add . && $G commit -qm inner && git config filter.y.clean "echo x >> $T/mark; cat" &&
+    cd "$1" && git -c advice.addEmbeddedRepo=false add inner 2>/dev/null && $G commit -qm nested && echo FILE > inner/file && touch -t 203001010000 inner/file
+}
+C=$T/clone; git init -q "$C" && cd "$C" && echo a > a && git add a && $G commit -qm one
+cbase=$(git rev-parse HEAD)
+git worktree add -q -b linked "$T/linked" && nested_in "$T/linked"
+git init -q "$T/lane" && cd "$T/lane" && git fetch -q "$C" "$cbase" && git reset -q --hard FETCH_HEAD && nested_in "$T/lane"
+rm -f "$T/mark"
+run "$T/linked" --base "$cbase" --clone "$C"
+check 'a worktree of the named clone is read as before' '[ "$(rc)" = 0 ] && [ -s "$T/mark" ] && [ ! -s "$T/e" ]'
+rm -f "$T/mark"
+run "$T/linked" --base "$cbase"
+check 'without --clone a worktree is not entered further and refuses (2)' '[ "$(rc)" = 2 ] && [ ! -e "$T/mark" ] && grep -q "name its clone with --clone" "$T/e"'
+run "$T/lane" --base "$cbase" --clone "$C"
+check 'a repository of its own is protected' '[ "$(rc)" = 2 ] && [ ! -e "$T/mark" ] && grep -q "does not list this folder" "$T/e"'
+mv "$T/lane/.git" "$T/lane-git" && echo "gitdir: $T/lane-git" > "$T/lane/.git"
+for with in '' "--clone $C"; do
+  run "$T/lane" --base "$cbase" $with
+  check "a git folder set aside changes nothing ($with)" '[ "$(rc)" = 2 ] && [ ! -e "$T/mark" ]'
+done
+# The folder can copy every file that a linked worktree has; the clone still does not list it.
+mkdir -p "$T/lane-git/worktrees/w" && cp "$T/lane-git/HEAD" "$T/lane-git/index" "$T/lane-git/worktrees/w/"
+echo ../.. > "$T/lane-git/worktrees/w/commondir"; echo "$T/lane/.git" > "$T/lane-git/worktrees/w/gitdir"
+echo "gitdir: $T/lane-git/worktrees/w" > "$T/lane/.git"
+run "$T/lane" --base "$cbase" --clone "$C"
+check 'a copied worktree entry changes nothing' '[ "$(rc)" = 2 ] && [ ! -e "$T/mark" ]'
+echo "gitdir: $C/.git/worktrees/linked" > "$T/lane/.git"
+run "$T/lane" --base "$cbase" --clone "$C"
+check 'the entry of another worktree changes nothing' '[ "$(rc)" = 2 ] && [ ! -e "$T/mark" ]'
+# The list of what is checked out inside goes through tr and sed; each fails here only for that list.
+mkdir "$T/tr" "$T/sed"
+printf '#!/bin/sh\n[ "$1" != "%s" ] || exit 1\nexec %s "$@"\n' '\\n\\0' "$(command -v tr)" > "$T/tr/tr"
+printf '#!/bin/sh\ncase "$2" in *160000*) exit 1 ;; esac\nexec %s "$@"\n' "$(command -v sed)" > "$T/sed/sed"
+chmod +x "$T/tr/tr" "$T/sed/sed"
+for tool in tr sed; do
+  PATH=$T/$tool:$PATH run "$T/linked" --base "$cbase"
+  check "a failed $tool refuses instead of skipping what is checked out inside" '[ "$(rc)" = 2 ] && grep -q "could not list changed files" "$T/e"'
+done
+# A partial clone: the first version of the changed file is not in it.
+S=$T/source; git init -q "$S" && cd "$S" && git config uploadpack.allowFilter true && git config uploadpack.allowAnySHA1InWant true &&
+  echo one > a && git add a && $G commit -qm one && pbase=$(git rev-parse HEAD) && blob=$(git rev-parse HEAD:a) && echo two > a && $G commit -qam two
+P=$T/partial; git clone -q --filter=blob:none "file://$S" "$P" && git -C "$P" worktree add -q --detach "$T/partial-linked"
+missing() { GIT_NO_LAZY_FETCH=1 git -C "$P" cat-file -e "$blob" 2>/dev/null; [ "$?" != 0 ]; }
+echo two > "$P/b"; echo two > "$T/partial-linked/b"
+run "$P" --base "$pbase"
+check 'a partial clone is said to be one, and nothing is fetched' 'missing && grep -q "this is a partial clone and nothing is fetched here" "$T/e"'
+run "$T/partial-linked" --base "$pbase" --clone "$P"
+check 'a worktree of a partial clone is read as before, without a message' '[ "$(rc)" = 0 ] && [ ! -s "$T/e" ]'
+git -C "$P" cat-file -e "$blob"
+run "$P" --base "$pbase"
+check 'a partial clone that has the objects is checked (0)' '[ "$(rc)" = 0 ] && grep -q "2 file(s) reviewed" "$T/o"'
+run "$T/linked" --clone "$T/none"; check 'a --clone that is not there is a usage error (2)' '[ "$(rc)" = 2 ]'
 cd "$R" || exit 1
 
 echo
