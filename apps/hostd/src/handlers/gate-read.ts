@@ -270,8 +270,14 @@ interface ListJob {
   readonly runId: string | null;
 }
 
-/** The listed state, or `null` when a state file is refused (the entry is skipped). */
-function listState(jobDir: string, reader: ProcessReader): string | null {
+/**
+ * The listed state, or `null` when a state file is refused (the entry is skipped).
+ *
+ * The deadline is applied as the poll applies it: a job that is past its deadline is `timed-out` even
+ * while its process is still there. The listing only reads: it never writes the `timed-out` marker and
+ * never signals a process.
+ */
+function listState(jobDir: string, meta: GateMeta, reader: ProcessReader): string | null {
   const timed = presence(`${jobDir}/timed-out`);
   if (timed === 'error') return 'lost';
   if (timed === 'present') return 'timed-out';
@@ -280,6 +286,7 @@ function listState(jobDir: string, reader: ProcessReader): string | null {
   if (exit === 'present') return 'finished';
   const pidRead = parsePid(jobDir);
   if (!pidRead.ok) return pidRead.refused ? null : 'lost';
+  if (Date.now() / 1000 >= meta.deadline) return 'timed-out';
   if (pidRead.pid !== null && processPresence(pidRead.pid, jobDir, reader) !== 'gone') return 'running';
   return 'died';
 }
@@ -297,7 +304,7 @@ function isJobDirectory(jobDir: string): boolean {
 function readListJob(jobRef: string, jobDir: string, reader: ProcessReader): ListJob | null {
   const meta = readGateMeta(jobDir);
   if (!meta.ok) return meta.refused ? null : { jobRef, state: 'lost', start: 0, deadline: 0, runId: null };
-  const state = listState(jobDir, reader);
+  const state = listState(jobDir, meta.meta, reader);
   if (state === null) return null;
   return { jobRef, state, start: meta.meta.start, deadline: meta.meta.deadline, runId: meta.meta.runId };
 }
@@ -345,7 +352,8 @@ function scanJobs(
  * (listed or skipped) — the cap applies during the scan, not after filtering
  * and sorting — and also once more than `GATE_LIST_MAX_TOTAL_ENTRIES` names
  * of any kind have been read. `truncated` says that a further entry was left
- * unread, `skipped` counts the matching names left out.
+ * unread, `skipped` counts the matching names left out. A job past its
+ * deadline is listed as `timed-out`, as the poll reports it.
  */
 export function createGateListHandler(options: GateReadOptions): { handle(args: unknown): Promise<VerbHandlerOutcome> } {
   const limits: GateListLimits = {
