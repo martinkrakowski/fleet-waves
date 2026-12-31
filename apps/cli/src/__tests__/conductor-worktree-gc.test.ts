@@ -550,6 +550,72 @@ describe('sweepWorktrees', () => {
   });
 });
 
+describe('the idle-worktree pass counts its unknowns by reason code', () => {
+  it('counts idle-worktree unknowns by reason code in summary and decision', async () => {
+    let call = 0;
+    const zombies = vi.fn(async () => {
+      call += 1;
+      if (call === 1) {
+        return {
+          outcome: 'completed',
+          findings: [],
+          attention: [],
+          repairs: [],
+          worktrees: [],
+          unknown: [
+            { subject: 'w1', reason: 'git-failed' },
+            { subject: 'w2', reason: 'stat-failed' },
+            { subject: 'w3', reason: 'git-failed' },
+          ],
+        };
+      }
+      throw new Error('boom');
+    });
+    const summary = await sweepWorktrees({
+      runtime: fakeRuntime({ zombies }),
+      reaper: REAPER,
+      nowIso: NOW,
+      dryRun: false,
+    });
+    const idle = summary.idleWorktrees;
+    if (idle === null || 'outcome' in idle) {
+      throw new Error('expected the idle pass to have run');
+    }
+    expect(idle.unknown).toBe(4);
+    expect(idle.unknownByCode).toEqual({ 'git-failed': 2, 'stat-failed': 1, 'reap-threw:Error': 1 });
+    expect(Object.values(idle.unknownByCode ?? {}).reduce((sum, count) => sum + count, 0)).toBe(idle.unknown);
+    const decision = decisionOfSummary(summary);
+    if (decision.decision !== 'ran') {
+      throw new Error(`expected a ran decision, got ${decision.decision}`);
+    }
+    expect(decision.idle).toEqual({ repaired: 0, unknown: 4, unknownByCode: { 'git-failed': 2, 'stat-failed': 1, 'reap-threw:Error': 1 } });
+  });
+
+  it('omits unknownByCode when idle-worktree sweep records zero unknowns', async () => {
+    const zombies = vi.fn(async () => ({
+      outcome: 'completed', findings: [], attention: [], repairs: [], worktrees: [], unknown: [],
+    }));
+    const summary = await sweepWorktrees({
+      runtime: fakeRuntime({ zombies }),
+      reaper: REAPER,
+      nowIso: NOW,
+      dryRun: false,
+    });
+    const idle = summary.idleWorktrees;
+    if (idle === null || 'outcome' in idle) {
+      throw new Error('expected the idle pass to have run');
+    }
+    expect(idle.unknown).toBe(0);
+    expect(idle.unknownByCode).toBeUndefined();
+    expect(summary.idleWorktrees).toStrictEqual({ projects: 2, reported: 0, repaired: 0, unknown: 0 });
+    const decision = decisionOfSummary(summary);
+    if (decision.decision !== 'ran') {
+      throw new Error(`expected a ran decision, got ${decision.decision}`);
+    }
+    expect(decision.idle).toStrictEqual({ repaired: 0, unknown: 0 });
+  });
+});
+
 describe('global bound and terminal detection', () => {
   it('the idle pass gets only what the terminal pass left of the cap, and is skipped at zero', async () => {
     const zombies = vi.fn(async () => ({
