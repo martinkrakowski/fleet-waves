@@ -964,6 +964,42 @@ git checkout -q --orphan unborn; git rm -q -f had.ts
 run "$V"; check 'an unborn branch is still reviewed (0)' '[ "$(rc)" = 0 ]'
 FAIL_ARGS="show-ref --verify --quiet refs/heads/unborn" PATH=$T/stubs:$PATH run "$V"
 check 'a failed lookup of the branch is not an unborn branch (2)' '[ "$(rc)" = 2 ] && grep -q "could not read HEAD" "$T/e"'
+
+echo '# whose settings are read: the clone named by --clone decides, never the folder'
+G="git -c user.email=t@example.invalid -c user.name=t -c commit.gpgsign=false"
+# $1 holds a commit with a repository checked out inside, whose own filter writes the file $T/mark.
+nested_in() {
+  mkdir "$1/inner" && cd "$1/inner" && git init -q . && echo '* filter=y' > .gitattributes && echo file > file &&
+    git add . && $G commit -qm inner && git config filter.y.clean "echo x >> $T/mark; cat" &&
+    cd "$1" && git -c advice.addEmbeddedRepo=false add inner 2>/dev/null && $G commit -qm nested && echo FILE > inner/file && touch -t 203001010000 inner/file
+}
+C=$T/clone; git init -q "$C" && cd "$C" && echo a > a && git add a && $G commit -qm one
+cbase=$(git rev-parse HEAD)
+git worktree add -q -b linked "$T/linked" && nested_in "$T/linked"
+git init -q "$T/lane" && cd "$T/lane" && git fetch -q "$C" "$cbase" && git reset -q --hard FETCH_HEAD && nested_in "$T/lane"
+rm -f "$T/mark"
+run "$T/linked" --base "$cbase" --clone "$C"
+check 'a worktree of the named clone is read as before' '[ "$(rc)" = 0 ] && [ -s "$T/mark" ] && [ ! -s "$T/e" ]'
+rm -f "$T/mark"
+run "$T/linked" --base "$cbase"
+check 'without --clone a worktree is not entered further and refuses (2)' '[ "$(rc)" = 2 ] && [ ! -e "$T/mark" ] && grep -q "name its clone with --clone" "$T/e"'
+run "$T/lane" --base "$cbase" --clone "$C"
+check 'a repository of its own is protected' '[ "$(rc)" = 2 ] && [ ! -e "$T/mark" ] && grep -q "does not list this folder" "$T/e"'
+mv "$T/lane/.git" "$T/lane-git" && echo "gitdir: $T/lane-git" > "$T/lane/.git"
+for with in '' "--clone $C"; do
+  run "$T/lane" --base "$cbase" $with
+  check "a git folder set aside changes nothing ($with)" '[ "$(rc)" = 2 ] && [ ! -e "$T/mark" ]'
+done
+# The folder can copy every file that a linked worktree has; the clone still does not list it.
+mkdir -p "$T/lane-git/worktrees/w" && cp "$T/lane-git/HEAD" "$T/lane-git/index" "$T/lane-git/worktrees/w/"
+echo ../.. > "$T/lane-git/worktrees/w/commondir"; echo "$T/lane/.git" > "$T/lane-git/worktrees/w/gitdir"
+echo "gitdir: $T/lane-git/worktrees/w" > "$T/lane/.git"
+run "$T/lane" --base "$cbase" --clone "$C"
+check 'a copied worktree entry changes nothing' '[ "$(rc)" = 2 ] && [ ! -e "$T/mark" ]'
+echo "gitdir: $C/.git/worktrees/linked" > "$T/lane/.git"
+run "$T/lane" --base "$cbase" --clone "$C"
+check 'the entry of another worktree changes nothing' '[ "$(rc)" = 2 ] && [ ! -e "$T/mark" ]'
+run "$T/linked" --clone "$T/none"; check 'a --clone that is not there is a usage error (2)' '[ "$(rc)" = 2 ]'
 cd "$R" || exit 1
 
 echo
