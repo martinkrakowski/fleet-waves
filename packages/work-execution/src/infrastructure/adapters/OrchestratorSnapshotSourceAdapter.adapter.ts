@@ -66,6 +66,7 @@ import {
   TIMING_STAGES,
   type TimingStage,
 } from "../../domain/stage-timings.js";
+import { runWithinDeadline } from "./OrchestratorModelDeadline.helper.js";
 import {
   comparablePaths,
   readUnitFacts,
@@ -84,6 +85,8 @@ const MAX_OPEN_PULL_REQUESTS = 1000;
 const MAX_PULL_REQUESTS_WITH_FILES = 30;
 /** The timeout of one pull request's changed-file read. */
 const PULL_REQUEST_FILES_TIMEOUT_MS = 10_000;
+/** The absolute timeout of a snapshot's release peek, shared by all release actions. */
+export const RELEASE_PEEK_TIMEOUT_MS = 5_000;
 const MAX_LABELS_PER_PULL_REQUEST = 64;
 const MAX_PLANS = 1000;
 const MAX_LANES_PER_PLAN = 300;
@@ -249,6 +252,8 @@ interface UnitSourceFacts {
 
 /** One plan lane with the input the unit-facts helper reads it with. */
 interface PlanLane {
+  readonly projectId: string;
+  readonly planId: string;
   readonly record: PlannedLaneRecord;
   readonly input: OrchestratorUnitFactsLane;
 }
@@ -544,8 +549,12 @@ function planLanesOf(plans: readonly LanePlanRecord[]): readonly PlanLane[] {
         }
       }
       lanes.push({
+        projectId: plan.projectId,
+        planId: plan.planId,
         record: lane,
         input: {
+          projectId: plan.projectId,
+          planId: plan.planId,
           lane: lane.laneId,
           planTier: planTierOf(lane.tier),
           merged: lane.mergedPr !== null,
@@ -651,13 +660,36 @@ function mapUnits(
     }
   }
 
+  const factsByKey = new Map<string, OrchestratorUnitFactsUnit | null>();
+  if (facts !== null) {
+    for (let index = 0; index < lanes.length; index += 1) {
+      const planLane = lanes[index]!;
+      const key = planLaneKey(
+        planLane.projectId,
+        planLane.planId,
+        planLane.record.laneId,
+      );
+      const unit = facts[index] ?? null;
+      if (factsByKey.has(key)) {
+        factsByKey.set(key, null);
+      } else {
+        factsByKey.set(key, unit);
+      }
+    }
+  }
+
   const units: OrchestratorSnapshotUnit[] = [];
-  for (let index = 0; index < lanes.length; index += 1) {
-    const lane = lanes[index]!.record;
+  for (const planLane of lanes) {
+    const lane = planLane.record;
     if (lane.status === "dropped" || lane.mergedPr !== null) {
       continue;
     }
-    const unitFacts = facts === null ? null : facts[index] ?? null;
+    const key = planLaneKey(
+      planLane.projectId,
+      planLane.planId,
+      lane.laneId,
+    );
+    const unitFacts = facts === null ? null : factsByKey.get(key) ?? null;
     units.push(mapUnit(lane, unitFacts, afterRefsResolved(lane, lanesByRef)));
   }
   return orderedUnits(units);
@@ -964,9 +996,16 @@ async function readReleasePeek(
   store: Pick<ReleaseStorePort, "peekAnyOpenOperation">,
   root: string,
   action: (typeof RELEASE_ACTIONS)[number],
+  endAtMs: number,
 ): Promise<ParsedReleasePeek> {
   try {
-    const peek: unknown = await store.peekAnyOpenOperation({ root, action });
+    const wait = await runWithinDeadline(endAtMs, () =>
+      store.peekAnyOpenOperation({ root, action }),
+    );
+    if (wait.kind === "expired") {
+      return { kind: "unreadable" };
+    }
+    const peek: unknown = wait.value;
     if (isNonePeek(peek)) {
       return { kind: "none" };
     }
@@ -1010,8 +1049,9 @@ async function readReleaseFact(
   let ageUnknown = false;
   let openFound = false;
   let oldest = 0;
+  const endAtMs = Date.now() + RELEASE_PEEK_TIMEOUT_MS;
   for (const action of RELEASE_ACTIONS) {
-    const result = await readReleasePeek(source.store, source.root, action);
+    const result = await readReleasePeek(source.store, source.root, action, endAtMs);
     if (result.kind === "none") {
       continue;
     }
@@ -1046,6 +1086,7 @@ interface WorkOrderFacts {
   readonly state: WorkOrderStateValue;
   readonly updatedAtIso: unknown;
   readonly ownedPaths: readonly string[] | null;
+  readonly planRef?: { readonly projectId: string; readonly planId: string; readonly laneId: string } | null;
 }
 
 /** A list of plain strings, or null when the value is not such a list. */
@@ -1079,11 +1120,33 @@ function workOrderFactsOf(value: unknown): WorkOrderFacts | null {
   ) {
     return null;
   }
+  const rawPlanRef = ownDataProperty(value, "planRef");
+  let planRef: WorkOrderFacts["planRef"] = null;
+  if (rawPlanRef !== undefined && rawPlanRef !== null) {
+    if (!isRecord(rawPlanRef)) {
+      return null;
+    }
+    const projectId = ownDataProperty(rawPlanRef, "projectId");
+    const planId = ownDataProperty(rawPlanRef, "planId");
+    const laneId = ownDataProperty(rawPlanRef, "laneId");
+    if (
+      typeof projectId !== "string" ||
+      projectId.length === 0 ||
+      typeof planId !== "string" ||
+      planId.length === 0 ||
+      typeof laneId !== "string" ||
+      laneId.length === 0
+    ) {
+      return null;
+    }
+    planRef = { projectId, planId, laneId };
+  }
   return {
     id,
     state: state as WorkOrderStateValue,
     updatedAtIso: ownDataProperty(value, "updatedAtIso"),
     ownedPaths: stringListOf(ownDataProperty(value, "ownedPaths")),
+    planRef,
   };
 }
 
@@ -1103,7 +1166,11 @@ function activeOrdersOf(
     if (order.state === "merged" || order.state === "stopped") {
       continue;
     }
-    orders.push({ id: order.id, ownedPaths: comparablePaths(order.ownedPaths ?? []) });
+    orders.push({
+      id: order.id,
+      ownedPaths: comparablePaths(order.ownedPaths ?? []),
+      planRef: order.planRef,
+    });
   }
   return orders;
 }

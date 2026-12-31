@@ -42,7 +42,11 @@ import { constants, existsSync, realpathSync } from 'node:fs';
 import { open, opendir, type FileHandle } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 
-import { PLANNED_LANE_ID_PATTERN } from '../../domain/lane-plan-records.js';
+import {
+  PLAN_ID_PATTERN,
+  PLAN_PROJECT_ID_PATTERN,
+  PLANNED_LANE_ID_PATTERN,
+} from '../../domain/lane-plan-records.js';
 
 /** The fixed prefix an approved work-order id carries (`orchestrator-policy.ts` uses the same). */
 const WORK_ORDER_PREFIX = 'wo-fleet-v2-';
@@ -60,8 +64,10 @@ const DESCRIPTOR_PATHS_SUPPORTED = process.platform === 'linux' && existsSync(DE
 /** A directory is opened read-only, as a directory, and never through a link. */
 const DIRECTORY_FLAGS = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 
-/** One lane of the caller's plan input. */
+/** One lane of the caller's plan input; `projectId` and `planId` scope its brief and order facts. */
 export interface OrchestratorUnitFactsLane {
+  readonly projectId?: string;
+  readonly planId?: string;
   readonly lane: string;
   readonly planTier: 0 | 1 | 2 | null;
   readonly merged: boolean;
@@ -71,6 +77,7 @@ export interface OrchestratorUnitFactsLane {
 export interface OrchestratorUnitFactsOrder {
   readonly id: string;
   readonly ownedPaths: readonly string[] | null;
+  readonly planRef?: { readonly projectId: string; readonly planId: string; readonly laneId: string } | null;
 }
 
 /** Everything `readUnitFacts` accepts; nothing else is read. */
@@ -84,6 +91,8 @@ export interface OrchestratorUnitFactsInput {
 
 /** The facts of one lane. Null means unknown, never a pass. */
 export interface OrchestratorUnitFactsUnit {
+  readonly projectId?: string;
+  readonly planId?: string;
   readonly lane: string;
   readonly title: string | null;
   readonly tierText: string | null;
@@ -388,14 +397,29 @@ function digestOf(bytes: Uint8Array, sha256: (bytes: Uint8Array) => string): str
   }
 }
 
-/** Any known unmerged dependency wins; a dependency that names no input lane is unknown. */
-function dependenciesMergedFact(facts: NotesFacts, lanes: readonly OrchestratorUnitFactsLane[]): boolean | null {
+/** The scoped key of one lane; ids never contain `/`, so it splits back exactly. */
+function laneKeyOf(lane: OrchestratorUnitFactsLane): string {
+  return `${lane.projectId ?? ''}/${lane.planId ?? ''}/${lane.lane}`;
+}
+
+/** Any known unmerged dependency wins; a dependency outside this plan is unknown. */
+function dependenciesMergedFact(
+  facts: NotesFacts,
+  context: ReadContext,
+  projectId: string | undefined,
+  planId: string | undefined,
+): boolean | null {
   if (facts.depends === null) return null;
   const ids = facts.depends.filter((id) => id !== 'none');
   if (ids.length === 0) return true;
   let unlisted = false;
   for (const id of ids) {
-    const entry = lanes.find((lane) => lane.lane === id);
+    const entry = context.lanes.find(
+      (lane) =>
+        lane.lane === id &&
+        (projectId === undefined || lane.projectId === projectId) &&
+        (planId === undefined || lane.planId === planId),
+    );
     if (entry === undefined) unlisted = true;
     else if (!entry.merged) return false;
   }
@@ -409,19 +433,72 @@ function tier2Fact(facts: NotesFacts | null, planTier: 0 | 1 | 2 | null): boolea
   return tier === 2 || tier !== planTier;
 }
 
-/** A longer lane name owns an order it also fits, so a short lane never blocks on it. */
+function orderPrefixMatches(orderId: string, lane: string): boolean {
+  return orderId.startsWith(`${WORK_ORDER_PREFIX}${lane.toLowerCase()}-`);
+}
+
+function strictOwnerOf(
+  lanes: readonly OrchestratorUnitFactsLane[],
+  order: OrchestratorUnitFactsOrder,
+  ref: { readonly projectId: string; readonly planId: string; readonly laneId: string },
+): string | null {
+  const match = lanes.find(
+    (lane) =>
+      lane.projectId === ref.projectId &&
+      lane.planId === ref.planId &&
+      lane.lane === ref.laneId &&
+      orderPrefixMatches(order.id, lane.lane),
+  );
+  return match === undefined ? null : laneKeyOf(match);
+}
+
+/** A longer unique lane name owns an order it also fits, so a short lane never blocks on it. */
+function prefixOwnerOf(
+  lanes: readonly OrchestratorUnitFactsLane[],
+  counts: ReadonlyMap<string, number>,
+  orderId: string,
+): string | null {
+  let best: OrchestratorUnitFactsLane | null = null;
+  for (const lane of lanes) {
+    if (counts.get(lane.lane) !== 1) continue;
+    const longer = best === null || lane.lane.length > best.lane.length;
+    if (longer && orderPrefixMatches(orderId, lane.lane)) best = lane;
+  }
+  return best === null ? null : laneKeyOf(best);
+}
+
+/** Each order's owning lane key; an order with a planRef is attributed strictly. */
 function orderOwnerLanes(
   lanes: readonly OrchestratorUnitFactsLane[],
   orders: readonly OrchestratorUnitFactsOrder[],
 ): readonly (string | null)[] {
+  const counts = new Map<string, number>();
+  for (const lane of lanes) counts.set(lane.lane, (counts.get(lane.lane) ?? 0) + 1);
   return orders.map((order) => {
-    let best: string | null = null;
-    for (const lane of lanes) {
-      const longer = best === null || lane.lane.length > best.length;
-      if (longer && order.id.startsWith(`${WORK_ORDER_PREFIX}${lane.lane.toLowerCase()}-`)) best = lane.lane;
+    if (order.planRef !== undefined && order.planRef !== null) {
+      return strictOwnerOf(lanes, order, order.planRef);
     }
-    return best;
+    return prefixOwnerOf(lanes, counts, order.id);
   });
+}
+
+/** Colliding lane keys that an order without a planRef cannot safely attribute. */
+function ambiguousLaneKeys(
+  lanes: readonly OrchestratorUnitFactsLane[],
+  orders: readonly OrchestratorUnitFactsOrder[],
+  counts: ReadonlyMap<string, number>,
+): ReadonlySet<string> {
+  const keys = new Set<string>();
+  for (const lane of lanes) {
+    if (counts.get(lane.lane) === 1) continue;
+    const unscoped = orders.some(
+      (order) =>
+        (order.planRef === undefined || order.planRef === null) &&
+        orderPrefixMatches(order.id, lane.lane),
+    );
+    if (unscoped) keys.add(laneKeyOf(lane));
+  }
+  return keys;
 }
 
 function pathsOverlap(one: string, other: string): boolean {
@@ -431,7 +508,7 @@ function pathsOverlap(one: string, other: string): boolean {
 /** No owned path may overlap another lane's order paths or an open pull request file. */
 function pathsFreeFact(
   owned: readonly string[] | null,
-  lane: string,
+  laneKey: string,
   orders: readonly OrchestratorUnitFactsOrder[] | null,
   ownerships: readonly (string | null)[] | null,
   pullRequestFiles: readonly string[] | null,
@@ -440,7 +517,7 @@ function pathsFreeFact(
   if (orders.some((order) => order.ownedPaths === null)) return null;
   const others: string[] = [];
   orders.forEach((order, index) => {
-    if (ownerships[index] !== lane) others.push(...(order.ownedPaths as readonly string[]));
+    if (ownerships[index] !== laneKey) others.push(...(order.ownedPaths as readonly string[]));
   });
   const obstacles = [...others, ...pullRequestFiles];
   return owned.some((own) => obstacles.some((other) => pathsOverlap(own, other))) ? false : true;
@@ -456,52 +533,179 @@ function briefFilesFact(dispatch: FileRead, notes: FileRead): boolean | null {
   return dispatch.kind === 'ok' && notes.kind === 'ok';
 }
 
-/** One lane's unit; a lane outside the allowed form reads nothing at all. */
+/** All-null disk facts, keeping the caller's identity and merged flag. */
+function unknownUnit(lane: OrchestratorUnitFactsLane): OrchestratorUnitFactsUnit {
+  return {
+    projectId: lane.projectId,
+    planId: lane.planId,
+    lane: lane.lane,
+    title: null,
+    tierText: null,
+    tier2: null,
+    briefFiles: null,
+    held: null,
+    reviewed: null,
+    merged: lane.merged,
+    dependenciesMerged: null,
+    approvedOrder: null,
+    pathsFree: null,
+  };
+}
+
+/** The shared facts of one `readUnitFacts` call. */
+interface ReadContext {
+  readonly lanes: readonly OrchestratorUnitFactsLane[];
+  readonly laneNameCounts: ReadonlyMap<string, number>;
+  readonly flatBriefs: Subdirectory;
+  readonly flatReceipts: Subdirectory;
+  readonly flatBriefNames: readonly string[] | null;
+  readonly orders: readonly OrchestratorUnitFactsOrder[] | null;
+  readonly ownerships: readonly (string | null)[] | null;
+  readonly ambiguousKeys: ReadonlySet<string>;
+  readonly pullRequestFiles: readonly string[] | null;
+  readonly sha256: (bytes: Uint8Array) => string;
+}
+
+/** One lane's unit; every file is read through the pinned handles given here. */
 async function unitFactsOf(
   laneInput: OrchestratorUnitFactsLane,
-  lanes: readonly OrchestratorUnitFactsLane[],
   briefs: Subdirectory,
   receipts: Subdirectory,
   briefNames: readonly string[] | null,
-  orders: readonly OrchestratorUnitFactsOrder[] | null,
-  ownerships: readonly (string | null)[] | null,
-  pullRequestFiles: readonly string[] | null,
-  sha256: (bytes: Uint8Array) => string,
+  context: ReadContext,
 ): Promise<OrchestratorUnitFactsUnit> {
   const { lane, merged } = laneInput;
-  if (!PLANNED_LANE_ID_PATTERN.test(lane)) {
-    return {
-      lane,
-      title: null,
-      tierText: null,
-      tier2: null,
-      briefFiles: null,
-      held: null,
-      reviewed: null,
-      merged,
-      dependenciesMerged: null,
-      approvedOrder: null,
-      pathsFree: null,
-    };
-  }
   const dispatch = await readInSubdirectory(briefs, `${lane}.dispatch.md`, MAX_FILE_BYTES);
   const notes = await readInSubdirectory(briefs, `${lane}.notes.md`, MAX_FILE_BYTES);
   const receipt = await readInSubdirectory(receipts, `${lane}.receipt`, MAX_FILE_BYTES);
   const notesFacts = notes.kind === 'ok' ? parseNotesFacts(notes.record.text) : null;
-  const approvedOrder = orders === null || ownerships === null ? null : ownerships.some((owner) => owner === lane);
+  const key = laneKeyOf(laneInput);
+  const shared = context.ambiguousKeys.has(key);
   return {
+    projectId: laneInput.projectId,
+    planId: laneInput.planId,
     lane,
     title: notesFacts === null ? null : notesFacts.title,
     tierText: notesFacts === null ? null : notesFacts.tierText,
     tier2: tier2Fact(notesFacts, laneInput.planTier),
     briefFiles: briefFilesFact(dispatch, notes),
     held: heldFact(briefNames, lane),
-    reviewed: reviewedFact(receipt, dispatch, notes, lane, sha256),
+    reviewed: reviewedFact(receipt, dispatch, notes, lane, context.sha256),
     merged,
-    dependenciesMerged: notesFacts === null ? null : dependenciesMergedFact(notesFacts, lanes),
-    approvedOrder,
-    pathsFree: pathsFreeFact(notesFacts === null ? null : notesFacts.owned, lane, orders, ownerships, pullRequestFiles),
+    dependenciesMerged:
+      notesFacts === null
+        ? null
+        : dependenciesMergedFact(notesFacts, context, laneInput.projectId, laneInput.planId),
+    approvedOrder: shared || context.orders === null || context.ownerships === null
+      ? null
+      : context.ownerships.some((owner) => owner === key),
+    pathsFree: shared
+      ? null
+      : pathsFreeFact(notesFacts === null ? null : notesFacts.owned, key, context.orders, context.ownerships, context.pullRequestFiles),
   };
+}
+
+/** A scoped folder, opened level by level through pinned parent handles. */
+async function openScopedSubdirectory(
+  parent: Subdirectory,
+  projectId: string,
+  planId: string,
+): Promise<Subdirectory> {
+  if (parent.state !== 'ok') return parent;
+  const project = await openSubdirectory(parent.directory, projectId);
+  if (project.state !== 'ok') return project;
+  try {
+    return await openSubdirectory(project.directory, planId);
+  } finally {
+    await closeSubdirectory(project);
+  }
+}
+
+function hasFlatBriefFor(names: readonly string[], lane: string): boolean {
+  return names.some(
+    (name) =>
+      name === `${lane}.dispatch.md` ||
+      name === `${lane}.notes.md` ||
+      name === `${lane}.HELD` ||
+      name.startsWith(`${lane}.HOLD-`),
+  );
+}
+
+/** A shared lane with a missing scoped folder never reads the ambiguous flat folder. */
+async function scopedMissingUnit(
+  lane: OrchestratorUnitFactsLane,
+  context: ReadContext,
+): Promise<OrchestratorUnitFactsUnit> {
+  if ((context.laneNameCounts.get(lane.lane) ?? 0) === 1) {
+    return unitFactsOf(lane, context.flatBriefs, context.flatReceipts, context.flatBriefNames, context);
+  }
+  if (context.flatBriefNames === null || hasFlatBriefFor(context.flatBriefNames, lane.lane)) {
+    return unknownUnit(lane);
+  }
+  const missing: Subdirectory = { state: 'missing' };
+  const unit = await unitFactsOf(lane, missing, missing, [], context);
+  return { ...unit, held: null, approvedOrder: null, pathsFree: null };
+}
+
+interface LaneGroup {
+  readonly projectId: string | undefined;
+  readonly planId: string | undefined;
+  readonly indices: number[];
+}
+
+/** Scoped groups in their first-seen order; each lane keeps its original index. */
+function laneGroupsOf(lanes: readonly OrchestratorUnitFactsLane[]): readonly LaneGroup[] {
+  const groups: LaneGroup[] = [];
+  const byScope = new Map<string, LaneGroup>();
+  lanes.forEach((lane, index) => {
+    const scope = `${lane.projectId ?? ''}/${lane.planId ?? ''}`;
+    let group = byScope.get(scope);
+    if (group === undefined) {
+      group = { projectId: lane.projectId, planId: lane.planId, indices: [] };
+      byScope.set(scope, group);
+      groups.push(group);
+    }
+    group.indices.push(index);
+  });
+  return groups;
+}
+
+/** Reads one scope's lanes with at most two pinned child folders open at a time. */
+async function readGroup(
+  group: LaneGroup,
+  units: (OrchestratorUnitFactsUnit | null)[],
+  context: ReadContext,
+): Promise<void> {
+  if (group.projectId === undefined || group.planId === undefined) {
+    for (const index of group.indices) {
+      units[index] = await unitFactsOf(
+        context.lanes[index]!,
+        context.flatBriefs,
+        context.flatReceipts,
+        context.flatBriefNames,
+        context,
+      );
+    }
+    return;
+  }
+  const briefs = await openScopedSubdirectory(context.flatBriefs, group.projectId, group.planId);
+  const receipts = await openScopedSubdirectory(context.flatReceipts, group.projectId, group.planId);
+  try {
+    const scopedNames = briefs.state === 'ok' ? await listBriefNames(briefs.directory.base) : null;
+    for (const index of group.indices) {
+      const lane = context.lanes[index]!;
+      if (briefs.state === 'refused') {
+        units[index] = unknownUnit(lane);
+      } else if (briefs.state === 'ok') {
+        units[index] = await unitFactsOf(lane, briefs, receipts, scopedNames, context);
+      } else {
+        units[index] = await scopedMissingUnit(lane, context);
+      }
+    }
+  } finally {
+    await closeSubdirectory(briefs);
+    await closeSubdirectory(receipts);
+  }
 }
 
 /** Closes a pinned child folder; a folder that was never opened holds nothing. */
@@ -510,39 +714,65 @@ async function closeSubdirectory(subdirectory: Subdirectory): Promise<void> {
   await subdirectory.directory.handle.close().catch(() => undefined);
 }
 
+function validInputs(lanes: readonly OrchestratorUnitFactsLane[]): boolean {
+  const keys = new Set<string>();
+  for (const lane of lanes) {
+    const scoped = lane.projectId !== undefined || lane.planId !== undefined;
+    if (scoped && (lane.projectId === undefined || lane.planId === undefined)) return false;
+    if (
+      scoped &&
+      (!PLAN_PROJECT_ID_PATTERN.test(lane.projectId as string) || !PLAN_ID_PATTERN.test(lane.planId as string))
+    ) {
+      return false;
+    }
+    if (!PLANNED_LANE_ID_PATTERN.test(lane.lane)) return false;
+    const key = laneKeyOf(lane);
+    if (keys.has(key)) return false;
+    keys.add(key);
+  }
+  return true;
+}
+
 /**
  * Reads one operator tick directory into the unit facts. It never throws and
  * never writes: what cannot be read is `null`, and `merged` and
  * `approvedOrder` still come from the input when the directory is unusable.
  */
 export async function readUnitFacts(input: OrchestratorUnitFactsInput): Promise<OrchestratorUnitFacts> {
+  if (!validInputs(input.lanes)) {
+    return { dayState: null, units: input.lanes.map(unknownUnit) };
+  }
   const root = await openTickDirectory(input.dir);
-  const briefs = root === null ? REFUSED_SUBDIRECTORY : await openSubdirectory(root, 'briefs');
-  const receipts = root === null ? REFUSED_SUBDIRECTORY : await openSubdirectory(root, 'fable-receipts');
+  const flatBriefs = root === null ? REFUSED_SUBDIRECTORY : await openSubdirectory(root, 'briefs');
+  const flatReceipts = root === null ? REFUSED_SUBDIRECTORY : await openSubdirectory(root, 'fable-receipts');
   try {
-    const briefNames = briefs.state === 'ok' ? await listBriefNames(briefs.directory.base) : null;
+    const flatBriefNames = flatBriefs.state === 'ok' ? await listBriefNames(flatBriefs.directory.base) : null;
     const dayState = root === null ? null : await dayStateOf(root.base);
     const ownerships = input.approvedOrders === null ? null : orderOwnerLanes(input.lanes, input.approvedOrders);
-    const units: OrchestratorUnitFactsUnit[] = [];
-    for (const lane of input.lanes) {
-      units.push(
-        await unitFactsOf(
-          lane,
-          input.lanes,
-          briefs,
-          receipts,
-          briefNames,
-          input.approvedOrders,
-          ownerships,
-          input.openPullRequestFiles,
-          input.sha256,
-        ),
-      );
+    const laneNameCounts = new Map<string, number>();
+    for (const lane of input.lanes) laneNameCounts.set(lane.lane, (laneNameCounts.get(lane.lane) ?? 0) + 1);
+    const context: ReadContext = {
+      lanes: input.lanes,
+      laneNameCounts,
+      flatBriefs,
+      flatReceipts,
+      flatBriefNames,
+      orders: input.approvedOrders,
+      ownerships,
+      ambiguousKeys: input.approvedOrders === null
+        ? new Set<string>()
+        : ambiguousLaneKeys(input.lanes, input.approvedOrders, laneNameCounts),
+      pullRequestFiles: input.openPullRequestFiles,
+      sha256: input.sha256,
+    };
+    const units: (OrchestratorUnitFactsUnit | null)[] = new Array(input.lanes.length).fill(null);
+    for (const group of laneGroupsOf(input.lanes)) {
+      await readGroup(group, units, context);
     }
-    return { dayState, units };
+    return { dayState, units: units.map((unit, index) => unit ?? unknownUnit(input.lanes[index]!)) };
   } finally {
-    await closeSubdirectory(briefs);
-    await closeSubdirectory(receipts);
+    await closeSubdirectory(flatBriefs);
+    await closeSubdirectory(flatReceipts);
     if (root !== null) await root.handle.close().catch(() => undefined);
   }
 }
