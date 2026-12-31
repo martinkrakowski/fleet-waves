@@ -22,6 +22,9 @@ const MILLISECONDS_PER_DAY = 86_400_000;
 /** The longest timestamp a caller may hand in; a longer one is not a timestamp. */
 const MAX_TIMESTAMP_LENGTH = 64;
 
+/** An ISO time that names its zone; without one it would be read in the zone of the host. */
+const ZONED_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
+
 /** One standing grant, as the repository hands it over. */
 export interface StandingGrantSummary {
   readonly grantId: string;
@@ -29,6 +32,62 @@ export interface StandingGrantSummary {
   readonly projectId: string | null;
   readonly expiresAtIso: string;
   readonly revoked: boolean;
+}
+
+/** Why a value is not a standing-grant summary. */
+export type StandingGrantSummaryErrorCode =
+  | 'standing-grant-not-object'
+  | 'standing-grant-invalid-grant-id'
+  | 'standing-grant-invalid-scope'
+  | 'standing-grant-invalid-project-id'
+  | 'standing-grant-invalid-expires-at'
+  | 'standing-grant-invalid-revoked';
+
+/** The outcome of validating one standing-grant summary. */
+export type StandingGrantSummaryValidation =
+  | { readonly ok: true; readonly value: StandingGrantSummary }
+  | { readonly ok: false; readonly code: StandingGrantSummaryErrorCode };
+
+function invalidSummary(code: StandingGrantSummaryErrorCode): StandingGrantSummaryValidation {
+  return { ok: false, code };
+}
+
+function isNonEmptyText(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+/**
+ * Validate a standing-grant summary before it reaches the evaluator: a plain
+ * record with the declared field types, never throwing on malformed input.
+ * The expiry stays a string here so an unparsable one can still be classified
+ * as `invalid` by the evaluator.
+ */
+export function validateStandingGrantSummary(raw: unknown): StandingGrantSummaryValidation {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return invalidSummary('standing-grant-not-object');
+  }
+  try {
+    const record = raw as Record<string, unknown>;
+    const { grantId, scope, projectId, expiresAtIso, revoked } = record;
+    if (!isNonEmptyText(grantId)) {
+      return invalidSummary('standing-grant-invalid-grant-id');
+    }
+    if (!isNonEmptyText(scope)) {
+      return invalidSummary('standing-grant-invalid-scope');
+    }
+    if (projectId !== null && !isNonEmptyText(projectId)) {
+      return invalidSummary('standing-grant-invalid-project-id');
+    }
+    if (typeof expiresAtIso !== 'string') {
+      return invalidSummary('standing-grant-invalid-expires-at');
+    }
+    if (typeof revoked !== 'boolean') {
+      return invalidSummary('standing-grant-invalid-revoked');
+    }
+    return { ok: true, value: { grantId, scope, projectId, expiresAtIso, revoked } };
+  } catch {
+    return invalidSummary('standing-grant-not-object');
+  }
 }
 
 /** What one grant says about the clock. */
@@ -95,9 +154,14 @@ interface GrantReading {
   readonly notice: GrantExpiryNotice | null;
 }
 
-/** The milliseconds of a timestamp, or null when it is not one. */
+/** The milliseconds of a timestamp that names its zone, or null when it is not one. */
 function parseTimestampMs(value: unknown): number | null {
-  if (typeof value !== 'string' || value.length === 0 || value.length > MAX_TIMESTAMP_LENGTH) {
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value.length > MAX_TIMESTAMP_LENGTH ||
+    !ZONED_TIMESTAMP_PATTERN.test(value)
+  ) {
     return null;
   }
   const parsed = Date.parse(value);
@@ -218,10 +282,11 @@ export function evaluateGrantExpiries(
   const readings = new Map<string, GrantReading>();
   const candidates: readonly StandingGrantSummary[] = Array.isArray(grants) ? grants : [];
   for (const grant of candidates) {
-    if (typeof grant !== 'object' || grant === null) {
+    const validated = validateStandingGrantSummary(grant);
+    if (!validated.ok) {
       continue;
     }
-    const reading = readGrant(factsOf(grant), nowMs, warnDays);
+    const reading = readGrant(factsOf(validated.value), nowMs, warnDays);
     const current = readings.get(reading.grantId);
     if (current === undefined || strongerReading(reading, current)) {
       readings.set(reading.grantId, reading);

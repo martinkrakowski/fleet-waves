@@ -4,6 +4,7 @@ import {
   DEFAULT_GRANT_WARN_DAYS,
   MAX_GRANT_WARN_DAYS,
   evaluateGrantExpiries,
+  validateStandingGrantSummary,
 } from '../grant-expiry.js';
 import type {
   GrantExpiryStatus,
@@ -255,13 +256,67 @@ describe('evaluateGrantExpiries', () => {
   it('reads no clock of its own: the time comes in through nowIso', () => {
     const grants = [grant({ grantId: 'g-1', expiresAtIso: '2027-01-05T00:00:00.000Z' })];
     const expected = evaluateGrantExpiries(grants, NOW);
-    const wallClock = vi.spyOn(Date, 'now').mockReturnValue(0);
+    vi.useFakeTimers();
 
     try {
+      vi.setSystemTime(new Date('2000-01-01T00:00:00.000Z'));
       expect(evaluateGrantExpiries(grants, NOW)).toEqual(expected);
     } finally {
-      wallClock.mockRestore();
+      vi.useRealTimers();
     }
+  });
+
+  it('rejects timestamps that name no zone instead of reading the host zone', () => {
+    const zoned = grant({ grantId: 'g-zoned', expiresAtIso: '2027-01-07T00:00:00Z' });
+    const unzoned = grant({ grantId: 'g-unzoned', expiresAtIso: '2027-01-07T00:00:00' });
+    const evaluation = evaluateGrantExpiries([zoned, unzoned], NOW);
+
+    expect(evaluation.problem).toBeNull();
+    expect(rowById(evaluation.rows, 'g-zoned')?.status).toBe('expiring');
+    expect(rowById(evaluation.rows, 'g-unzoned')?.status).toBe('invalid');
+    expect(evaluation.notices.map((notice) => notice.grantId)).toEqual(['g-zoned']);
+    expect(evaluateGrantExpiries([zoned], '2026-12-31T00:00:00')).toEqual({
+      problem: 'invalid-clock',
+      rows: [],
+      notices: [],
+    });
+  });
+
+  it('validates a standing grant summary before malformed records reach the evaluator', () => {
+    const valid = grant();
+    const validation = validateStandingGrantSummary(valid);
+
+    expect(validation).toEqual({ ok: true, value: valid });
+    expect(validateStandingGrantSummary(null)).toEqual({
+      ok: false,
+      code: 'standing-grant-not-object',
+    });
+    expect(validateStandingGrantSummary({ ...valid, grantId: '' })).toEqual({
+      ok: false,
+      code: 'standing-grant-invalid-grant-id',
+    });
+    expect(validateStandingGrantSummary({ ...valid, scope: 42 })).toEqual({
+      ok: false,
+      code: 'standing-grant-invalid-scope',
+    });
+    expect(validateStandingGrantSummary({ ...valid, projectId: 7 })).toEqual({
+      ok: false,
+      code: 'standing-grant-invalid-project-id',
+    });
+    expect(validateStandingGrantSummary({ ...valid, expiresAtIso: 123 })).toEqual({
+      ok: false,
+      code: 'standing-grant-invalid-expires-at',
+    });
+    expect(validateStandingGrantSummary({ ...valid, revoked: 'yes' })).toEqual({
+      ok: false,
+      code: 'standing-grant-invalid-revoked',
+    });
+
+    const evaluation = evaluateGrantExpiries(
+      [valid, { ...valid, grantId: 'g-malformed', scope: undefined } as unknown as StandingGrantSummary],
+      NOW,
+    );
+    expect(evaluation.rows.map((row) => row.grantId)).toEqual(['g-1']);
   });
 
   it('carries no key path or key material in a row or a notice', () => {
