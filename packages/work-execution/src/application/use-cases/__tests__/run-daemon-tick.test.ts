@@ -1416,6 +1416,9 @@ describe('RunDaemonTickUseCase deadlines', () => {
       fence: 1,
       nowIso: timedOutAtIso,
     });
+    // The pass timed out while its lease was still held, so the renewal found
+    // that lease and moved its expiry past the next tick.
+    expect(Date.parse(timedOutAtIso)).toBeLessThan(Date.parse(h.lease.acquires[0].leaseUntilIso));
     const heldMs = Date.parse(h.lease.renews[0].leaseUntilIso) - Date.parse(timedOutAtIso);
     expect(heldMs).toBeGreaterThanOrEqual(90_000);
     expect(heldMs).toBeLessThanOrEqual(LANE_RUN_LEASE_MAX_MS);
@@ -1423,7 +1426,7 @@ describe('RunDaemonTickUseCase deadlines', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('renews a full-budget job lease before the original lease expires', async () => {
+  it('times a full-budget job out before its lease expires and renews the lease past the next tick', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
     const startedAtIso = new Date().toISOString();
@@ -1431,7 +1434,12 @@ describe('RunDaemonTickUseCase deadlines', () => {
     h.mergePass.runMergePass = () => never<RunMergePassResult>();
 
     const seen = watch(h.run({ repositories: [repoRef(DIGEST_A)], budgetSeconds: 600 }));
-    await vi.advanceTimersByTimeAsync(600_000);
+
+    // The longest lease a holder may take is 600 s, so the job lease lapses
+    // before the deadline's grace (602 s) ends: the pass must time out while
+    // its lease is still held, and the tick must have settled by the moment
+    // the original lease would have expired.
+    await vi.advanceTimersByTimeAsync(LANE_RUN_LEASE_MAX_MS);
 
     expect(seen.result?.jobs.map((job) => [job.outcome, job.reasonCode])).toEqual([
       ['refused', 'job-timed-out'],
@@ -1439,9 +1447,16 @@ describe('RunDaemonTickUseCase deadlines', () => {
     expect(h.lease.releases).toHaveLength(0);
     expect(h.lease.renews).toHaveLength(1);
     const originalLeaseUntilIso = h.lease.acquires[0].leaseUntilIso;
-    expect(Date.parse(h.lease.renews[0].nowIso)).toBeLessThan(Date.parse(originalLeaseUntilIso));
+    expect(Date.parse(originalLeaseUntilIso) - Date.parse(startedAtIso)).toBe(LANE_RUN_LEASE_MAX_MS);
+    const timedOutAtMs = Date.parse(h.lease.renews[0].nowIso);
+    expect(timedOutAtMs).toBeLessThan(Date.parse(originalLeaseUntilIso));
+    // The pass times out one lease call before the lease lapses, so the
+    // renewal still finds the lease held.
+    expect(Date.parse(originalLeaseUntilIso) - timedOutAtMs).toBeGreaterThanOrEqual(2_000);
     expect(h.lease.records.get(`merge/${DIGEST_A}`)?.leaseUntilIso).toBe(h.lease.renews[0].leaseUntilIso);
-    expect(Date.parse(h.lease.renews[0].leaseUntilIso)).toBeGreaterThan(Date.parse(startedAtIso) + 660_000);
+    const renewedMs = Date.parse(h.lease.renews[0].leaseUntilIso) - timedOutAtMs;
+    expect(renewedMs).toBeGreaterThan(60_000);
+    expect(renewedMs).toBeLessThanOrEqual(LANE_RUN_LEASE_MAX_MS);
     expect(vi.getTimerCount()).toBe(0);
   });
 
