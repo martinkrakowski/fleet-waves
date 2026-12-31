@@ -179,7 +179,7 @@ describe("AttemptArtifactAdapter artifact manifest (fake executor)", () => {
   });
 
   it("refuses when the manifest paths are not gitignored and never tees", async () => {
-    const fake = makeFake({ env: { exitCode: 1 } });
+    const fake = makeFake({ git: { exitCode: 1 } });
     const result = await sealWith(fake, ["docs/a.md"]);
     expect(result.outcome).toBe("refused");
     if (result.outcome !== "refused") return;
