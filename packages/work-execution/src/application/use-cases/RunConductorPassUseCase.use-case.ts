@@ -56,7 +56,6 @@ import type {
   RunConductorPassResult,
 } from '../ports/in/RunConductorPassPort.in-port.js';
 import type { ConductorDriverLeasePort } from '../ports/out/ConductorDriverLeasePort.out-port.js';
-import type { ConductorHaltPort } from '../ports/out/ConductorHaltPort.out-port.js';
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
 import type { ReapOrphanReservationsPort } from '../ports/in/ReapOrphanReservationsPort.in-port.js';
 import type { ReconcileOrphanPullRequestsPort } from '../ports/in/ReconcileOrphanPullRequestsPort.in-port.js';
@@ -79,6 +78,13 @@ import { DEFAULT_STALL_THRESHOLDS } from '../../domain/stall-rules.js';
 import { ConductorDriverLeaseKeeper, holdConductorLease } from './conductor-driver-lease-keeper.js';
 import { ConductorDriverLeaseRenewal, type ConductorLeaseTimers } from './conductor-driver-lease-renewal.js';
 import { isKillallHalted, isRequiredPassHalted } from './chain-pass-halt.js';
+import {
+  haltForWorkWithoutModel,
+  holdsOnlyNewModelWork,
+  isNewModelWorkHaltedNow,
+  type ScopedConductorHalt,
+} from './conductor-halt-scope.js';
+import { NEW_MODEL_WORK_SCOPE, type ConductorHaltScope } from '../../domain/new-model-work-hold.js';
 import type { IsProxy } from '@fleet/shared';
 import type { KillallHaltMarkerPort } from '../ports/out/KillallHaltMarkerPort.out-port.js';
 
@@ -247,7 +253,7 @@ export interface RunConductorPassDependencies {
   readonly driverLease: ConductorDriverLeasePort;
   readonly runRepo: Pick<LaneRunRepositoryPort, 'list' | 'acquireLease' | 'renewLease' | 'releaseLease'>;
   readonly runJournal: RunJournalRunReads;
-  readonly halt: Pick<ConductorHaltPort, 'read'> & {
+  readonly halt: ScopedConductorHalt & {
     /** Whether this halt is the credit floor's own; absent reads as no, so every halt stops every action. */
     readonly isCreditHalt?: (state: ConductorHaltState) => Promise<boolean>;
   };
@@ -261,6 +267,8 @@ export interface RunConductorPassDependencies {
    */
   readonly creditFloor?: {
     readonly minUsd: number;
+    /** What the floor's halt and its blocked passes hold; absent holds everything but the drain of running lanes. */
+    readonly haltScope?: ConductorHaltScope;
     readonly readCredit: (
       timeoutMs: number,
     ) => Promise<{ readonly usd: number } | { readonly unavailable: true }>;
@@ -270,7 +278,7 @@ export interface RunConductorPassDependencies {
       readonly write: (count: number) => Promise<void>;
     };
     readonly setHalt: {
-      readonly haltForCredit: (nowIso: string) => Promise<unknown>;
+      readonly haltForCredit: (nowIso: string, scope?: ConductorHaltScope) => Promise<unknown>;
       /** Keeps when a pass was last blocked, for the approved-order limit and `conductor start`. */
       readonly noteCreditBlock: (blocked: boolean, nowIso: string) => Promise<void>;
     };
@@ -583,7 +591,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       floor.minUsd <= 0 ||
       floor.minUsd > 10_000;
     if (invalidFloor) {
-      await floor.setHalt.haltForCredit(passNowIso);
+      await floor.setHalt.haltForCredit(passNowIso, floor.haltScope);
       await this.recordCreditFloorAttention(
         floor,
         'credit-floor-config-invalid',
@@ -610,7 +618,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       return true;
     }
     if (usd < floor.minUsd) {
-      await floor.setHalt.haltForCredit(passNowIso);
+      await floor.setHalt.haltForCredit(passNowIso, floor.haltScope);
       await this.recordCreditFloorAttention(
         floor,
         'credit-floor-halted',
@@ -1786,6 +1794,14 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     }
   }
 
+  /** Whether the halt in force, the floor's block of this pass included, holds new model work only. */
+  private async holdsOnlyNewModelWork(state: ConductorHaltState, ctx: AdvanceRunContext): Promise<boolean> {
+    return await holdsOnlyNewModelWork(this.deps.halt, state, {
+      blocked: ctx.creditHaltedForPass,
+      scope: this.deps.creditFloor?.haltScope,
+    });
+  }
+
   /** The pass clock, read fresh before each step; production real time, tests a fake. */
   private nowIso(): string {
     return this.deps.now?.() ?? new Date().toISOString();
@@ -1867,10 +1883,12 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         leaseUntilIso: runHeld.lease.leaseUntilIso,
       };
       // While the credit floor holds, a requested resume stays pending: the first pass after the hold applies it.
-      let resumeHeld = ctx.creditHaltedForPass;
+      // A hold of new model work only applies it: the resumed run waits by itself where it needs a model.
+      let resumeHeld = ctx.creditHaltedForPass && this.deps.creditFloor?.haltScope !== NEW_MODEL_WORK_SCOPE;
       if (!resumeHeld) {
         const haltState = await ctx.timings.measure('halt-read', async () => await this.deps.halt.read());
-        resumeHeld = await ctx.timings.measure('halt-read', async () => await this.isCreditHalt(haltState));
+        resumeHeld = await ctx.timings.measure('halt-read', async () =>
+          (await this.isCreditHalt(haltState)) && !(await this.holdsOnlyNewModelWork(haltState, ctx)));
       }
       // A set or unreadable stop-everything marker holds it too: resuming a parked run can rebuild a worktree and fetch.
       resumeHeld ||=
@@ -1957,9 +1975,14 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         const haltState = await ctx.timings.measure('halt-read', async () => await this.deps.halt.read());
         const markerHalted = isConductorHalted(haltState);
         const haltedNow = markerHalted || stepKillallHalted || ctx.creditHaltedForPass;
+        const newModelWorkHeld =
+          haltedNow &&
+          !stepKillallHalted &&
+          (await ctx.timings.measure('halt-read', async () => await this.holdsOnlyNewModelWork(haltState, ctx)));
         // Any halt but the credit floor's own stops everything, also when both are in force.
         const creditHold =
           haltedNow &&
+          !newModelWorkHeld &&
           !stepKillallHalted &&
           (!markerHalted ||
             (await ctx.timings.measure('halt-read', async () => await this.isCreditHalt(haltState))));
@@ -1972,10 +1995,14 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
           await this.deps.advance.advanceLaneRun({
             runId: record.runId,
             lease: { holderId: lease.holderId, fence: lease.fence },
-            halted: haltedNow,
+            halted: haltedNow && !newModelWorkHeld,
             ...(creditHold ? { creditHold: true } : {}),
+            ...(newModelWorkHeld ? { newModelWorkHeld: true } : {}),
+            ...(this.deps.halt.haltScope === undefined
+              ? {}
+              : { newModelWorkHeldNow: async () => await isNewModelWorkHaltedNow(this.deps.halt) }),
             haltedNow: async () =>
-              isConductorHalted(await this.deps.halt.read()) ||
+              isConductorHalted(await haltForWorkWithoutModel(this.deps.halt).read()) ||
               (await isKillallHalted(this.deps.killallHalt, this.proxyDetector())),
             nowIso: stepNowIso,
             currentNowIso: () => this.nowIso(),

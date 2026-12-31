@@ -117,6 +117,7 @@ export * from "./merge-queue-records.js";
 export * from "./merge-queue-settle.js";
 export * from "./merge-train-candidate.js";
 export * from "./merged-prerequisite.js";
+export * from "./new-model-work-hold.js";
 export * from "./orchestrator-policy.js";
 export * from "./orchestrator-proposal.js";
 export * from "./orchestrator-redaction.js";
