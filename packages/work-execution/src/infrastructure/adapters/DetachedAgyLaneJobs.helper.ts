@@ -2,7 +2,7 @@
  * One agy job as a directory on the orchestrator host, in the pattern of the
  * detached review job: an atomic private job directory, the request staged in
  * a 0600 file and read on stdin with its SHA-256 on the command line, and a
- * result written by rename. Nothing calls this yet, by design.
+ * result written by rename.
  *
  * Three things differ from the review job. The job runs inside a process
  * scope of its own (the launcher argv, `systemd-run --user --scope` by
