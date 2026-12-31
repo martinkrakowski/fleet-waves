@@ -365,7 +365,7 @@ async function harnessOf(options: Options = {}) {
         laneId: 'lane-1',
         repository: 'example/repo',
         baseCommit: BASE,
-        ownedPaths: [],
+        ownedPaths: ['src/mine.ts'],
         policyRevision: 'policy-1',
         prerequisiteWorkOrderIds: [],
         state: 'reviewing',

@@ -10,9 +10,9 @@
  * base commit. Only `<stem>.intent.json`, `.prompt.md` and `.answer.md` are
  * written (plus a short-lived `.intent.json.lock`), inside the briefs directory. The intent also records a
  * hash of the request (prompt, model, variant, agent, base commit); a repeat returns the recorded answer only
- * when that hash matches, otherwise the old answer is removed and the seat runs again. A cut-short session
- * leaves its intent and no answer, so the next call after its claim lapsed re-runs. A secret-shaped seat answer
- * is returned but never recorded.
+ * when that hash matches, otherwise the old answer is removed and the seat runs again. A seat that ends without
+ * a usable answer releases its claim so the next seat runs at once; a timeout whose process may still be running
+ * keeps its claim until its claim window lapses. A secret-shaped seat answer is returned but never recorded.
  *
  * The intent also names its claim (a random id) and that claim's own window. A stem's files are judged and
  * changed only under its lock, and a session writes or removes them only while the intent still has its id.
@@ -718,8 +718,16 @@ export class BriefAuthoringAdapter implements BriefAuthoringPort {
       return settledResult(claim);
     }
     const pinned = await this.checkPinnedCheckout(executor, request);
-    if (pinned !== null) return unavailable(pinned);
+    if (pinned !== null) {
+      await this.releaseClaim(base, claim.claimId);
+      return unavailable(pinned);
+    }
     return this.runSeat(executor, { request, base, claimId: claim.claimId, argv, timeoutMs, maxAnswerBytes });
+  }
+
+  /** Remove the prompt and intent of this call's own claim; a failed release never changes the caller's reason. */
+  private async releaseClaim(base: string, claimId: string): Promise<void> {
+    await whileClaimed(base, claimId, () => discardSession(base));
   }
 
   /** Write the prompt, run the seat, validate its output and record the answer. */
@@ -735,6 +743,10 @@ export class BriefAuthoringAdapter implements BriefAuthoringPort {
     }).catch(() => null);
     const refusal = classifySeatRun(run, maxAnswerBytes);
     if (refusal !== null || run === null) {
+      // A timed-out run whose command may still be alive holds its claim until the window lapses.
+      if (run === null || run.errorCode !== 'timeout' || run.commandEnded === true) {
+        await this.releaseClaim(base, claimId);
+      }
       return unavailable(refusal ?? 'session-failed');
     }
     // A secret-shaped answer is handed back for the caller to refuse, never

@@ -215,15 +215,38 @@ describe('readStartLaneRunResumeRequest', () => {
         reason: 'invalid-request',
       });
     }
+  });
 
-    // A SHA-256 (64-hex) commit id is accepted for fromHead.
-    const sha256Request = validRequest();
-    const sha256Head = '0123456789abcdef'.repeat(4);
-    (sha256Request.resume as Record<string, unknown>).fromHead = sha256Head;
-    const readSha256 = readStartLaneRunResumeRequest(sha256Request, isProxy);
-    expect(readSha256.ok).toBe(true);
-    if (readSha256.ok) {
-      expect(readSha256.resume.fromHead).toBe(sha256Head);
+  it('refuses a 64-character hex fromHead as invalid-request', () => {
+    const request = validRequest();
+    (request.resume as Record<string, unknown>).fromHead = '0123456789abcdef'.repeat(4);
+    expect(readStartLaneRunResumeRequest(request, isProxy)).toEqual({
+      ok: false,
+      reason: 'invalid-request',
+    });
+  });
+
+  it('refuses non-hex, 39-character, 41-character, and uppercase fromHead strings', () => {
+    const refused = { ok: false, reason: 'invalid-request' };
+    const malformed: readonly (readonly [string, string])[] = [
+      ['39 hex characters', 'a'.repeat(39)],
+      ['41 hex characters', 'a'.repeat(41)],
+      ['40 non-hex characters', 'g'.repeat(40)],
+      ['40 uppercase hex characters', 'A'.repeat(40)],
+    ];
+    for (const [name, fromHead] of malformed) {
+      const request = validRequest();
+      (request.resume as Record<string, unknown>).fromHead = fromHead;
+      expect(readStartLaneRunResumeRequest(request, isProxy), name).toEqual(refused);
+    }
+
+    // The exact 40 lowercase hex characters are accepted.
+    const exact = validRequest();
+    (exact.resume as Record<string, unknown>).fromHead = 'a'.repeat(40);
+    const read = readStartLaneRunResumeRequest(exact, isProxy);
+    expect(read.ok).toBe(true);
+    if (read.ok) {
+      expect(read.resume.fromHead).toBe('a'.repeat(40));
     }
   });
 
@@ -617,6 +640,68 @@ describe('decideStartResumeJournalState', () => {
     }
   });
 
+  it('treats an uncertain start-resume result as non-final alone and resolved when followed by completed', () => {
+    const digest = digestFixture();
+    const key0 = startResumeKey(0, digest);
+    const mintedId = 'req:' + digest.requestDigest;
+    const openIntent = entry(key0, 'intent', { runId: RUN_ID, mintedId });
+
+    // An uncertain result alone is not final: the key stays open.
+    const uncertainOnly = new Map<string, readonly LaneRunJournalEntryRecord[]>([
+      [key0, [openIntent, entry(key0, 'result', { outcome: 'uncertain' })]],
+    ]);
+    expect(decideStartResumeJournalState(journalInput(uncertainOnly, [], digest))).toEqual({
+      decision: 'same-open',
+      key: key0,
+      ordinal: 0,
+    });
+
+    // A completed result after it resolves the key.
+    const uncertainThenCompleted = new Map<string, readonly LaneRunJournalEntryRecord[]>([
+      [key0, [
+        openIntent,
+        entry(key0, 'result', { outcome: 'uncertain' }),
+        entry(key0, 'result', { outcome: 'completed' }),
+      ]],
+    ]);
+    expect(decideStartResumeJournalState(journalInput(uncertainThenCompleted, [], digest))).toEqual({
+      decision: 'same-completed',
+      key: key0,
+      ordinal: 0,
+    });
+  });
+
+  it('decides conflict when a final start-resume result is followed by another result', () => {
+    const digest = digestFixture();
+    const key0 = startResumeKey(0, digest);
+    const mintedId = 'req:' + digest.requestDigest;
+    const openIntent = entry(key0, 'intent', { runId: RUN_ID, mintedId });
+    const conflict = { decision: 'conflict' } as const;
+
+    // One final result resolves the key.
+    const completedOnly = new Map<string, readonly LaneRunJournalEntryRecord[]>([
+      [key0, [openIntent, entry(key0, 'result', { outcome: 'completed' })]],
+    ]);
+    expect(decideStartResumeJournalState(journalInput(completedOnly, [], digest))).toEqual({
+      decision: 'same-completed',
+      key: key0,
+      ordinal: 0,
+    });
+
+    // A second final result, and a non-final result after a final one, are
+    // both damaged: the key's outcome is no longer a single readable fact.
+    for (const second of ['completed', 'refused', 'uncertain'] as const) {
+      const entries = new Map<string, readonly LaneRunJournalEntryRecord[]>([
+        [key0, [
+          openIntent,
+          entry(key0, 'result', { outcome: 'completed' }),
+          entry(key0, 'result', { outcome: second }),
+        ]],
+      ]);
+      expect(decideStartResumeJournalState(journalInput(entries, [], digest)), second).toEqual(conflict);
+    }
+  });
+
   it('decides conflict for changed runId, changed digest, or damaged start-resume entries', () => {
     const digest = digestFixture();
     const key0 = startResumeKey(0, digest);
@@ -831,6 +916,18 @@ describe('findOpenStartResumeKeysForRun', () => {
     expect(findOpenStartResumeKeysForRun([
       ...ambiguousEntries,
       entry(ambiguousKey, 'result', { outcome: 'completed' }),
+    ])).toEqual([]);
+
+    // The same for an uncertain (non-final) result.
+    const uncertainKey = startResumeKey(3, digest);
+    const uncertainEntries: readonly LaneRunJournalEntryRecord[] = [
+      entry(uncertainKey, 'intent', { runId: RUN_ID, mintedId: 'req:' + digest.requestDigest }),
+      entry(uncertainKey, 'result', { outcome: 'uncertain' }),
+    ];
+    expect(findOpenStartResumeKeysForRun(uncertainEntries)).toEqual([uncertainKey]);
+    expect(findOpenStartResumeKeysForRun([
+      ...uncertainEntries,
+      entry(uncertainKey, 'result', { outcome: 'completed' }),
     ])).toEqual([]);
 
     expect(findOpenStartResumeKeysForRun([])).toEqual([]);
