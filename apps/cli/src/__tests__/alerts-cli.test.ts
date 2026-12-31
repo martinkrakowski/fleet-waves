@@ -211,7 +211,7 @@ describe('fleet-v2 alerts commands', () => {
       item({ itemId: 'park-2', kind: 'conductor-park', subject: { kind: 'run', ref: 'run-2' }, firstRaisedAtIso: minutesAgo(95), lastRaisedAtIso: minutesAgo(95) }),
     ]);
 
-    const reading = await attentionSignalReader(repo, PROJECT).readSignals(NOW);
+    const reading = await attentionSignalReader(repo).readSignals(NOW);
     expect(reading).toEqual({ outcome: 'ok', signals: { runsStopped: { count: 2, oldestAgeMinutes: 120 } } });
 
     const delivery = new FakeDelivery();
@@ -231,14 +231,14 @@ describe('fleet-v2 alerts commands', () => {
       item({ itemId: 'park-a', kind: 'conductor-park', subject: { kind: 'run', ref: 'run-a' }, firstRaisedAtIso: minutesAgo(500), lastRaisedAtIso: minutesAgo(100) }),
       item({ itemId: 'stall-a', kind: 'conductor-stall', subject: { kind: 'run', ref: 'run-a' }, firstRaisedAtIso: minutesAgo(450), lastRaisedAtIso: minutesAgo(1) }),
     ]);
-    expect(await attentionSignalReader(parked, PROJECT).readSignals(NOW)).toEqual({
+    expect(await attentionSignalReader(parked).readSignals(NOW)).toEqual({
       outcome: 'ok', signals: { runsStopped: { count: 1, oldestAgeMinutes: 100 } },
     });
 
     const stalled = await seed(join(dir, 'stalled'), [
       item({ itemId: 'stall-b', kind: 'conductor-stall', subject: { kind: 'run', ref: 'run-b' }, firstRaisedAtIso: minutesAgo(240), lastRaisedAtIso: minutesAgo(1) }),
     ]);
-    expect(await attentionSignalReader(stalled, PROJECT).readSignals(NOW)).toEqual({
+    expect(await attentionSignalReader(stalled).readSignals(NOW)).toEqual({
       outcome: 'ok', signals: { runsStopped: { count: 1, oldestAgeMinutes: 240 } },
     });
   });
@@ -255,7 +255,7 @@ describe('fleet-v2 alerts commands', () => {
       item({ itemId: 'silent-1', kind: 'invariant-doctor-inv25', subject: { kind: 'project', ref: PROJECT } }),
     ]);
 
-    expect(await attentionSignalReader(repo, PROJECT).readSignals(NOW)).toEqual({
+    expect(await attentionSignalReader(repo).readSignals(NOW)).toEqual({
       outcome: 'ok',
       signals: {
         signoffWaiting: { count: 1, oldestAgeMinutes: 75 },
@@ -305,52 +305,22 @@ describe('fleet-v2 alerts commands', () => {
     assertSecretFree(JSON.stringify(attention), dir);
   });
 
-  it('counts open items and the delivery-failure item of one project only', async () => {
+  it('raises the owner alert for an open item of another project', async () => {
     const dir = state.make();
-    const parkOf = (projectId: string, itemId: string, ref: string) =>
-      item({ itemId, projectId, kind: 'conductor-park', subject: { kind: 'run', ref }, firstRaisedAtIso: minutesAgo(200), lastRaisedAtIso: minutesAgo(200) });
     const repo = await seed(dir, [
-      parkOf('project-a', 'park-a', 'run-a'),
-      parkOf('project-b', 'park-b', 'run-b'),
-      item({ itemId: 'failing-b', projectId: 'project-b', kind: 'alert-delivery-failing', subject: { kind: 'project', ref: 'project-b' } }),
+      item({ itemId: 'park-other', projectId: 'project-other', kind: 'conductor-park', subject: { kind: 'run', ref: 'run-1' }, firstRaisedAtIso: minutesAgo(200), lastRaisedAtIso: minutesAgo(200) }),
     ]);
-    for (const projectId of ['project-a', 'project-b']) {
-      expect(await attentionSignalReader(repo, projectId).readSignals(NOW)).toEqual({
-        outcome: 'ok', signals: { runsStopped: { count: 1, oldestAgeMinutes: 200 } },
+    for (const project of [{}, { FLEET_DOCTOR_PROJECT_ID: 'project-example' }]) {
+      const delivery = new FakeDelivery();
+      const stateDir = state.make();
+      const tick = await runAlerts(['tick', '--json'], {
+        stateDir, env: { ...ntfyEnv(stateDir), ...project }, loadInstallation: () => installWithAlerts(true, stateDir),
+        attentionItemRepo: repo, delivery, now: () => NOW,
       });
+      expect(tick.code).toBe(0);
+      expect(delivery.messages).toHaveLength(1);
+      expect(delivery.messages[0].body).toContain('1 run has stopped');
     }
-
-    const opts: AlertsCliOptions = {
-      stateDir: dir, env: { ...ntfyEnv(dir), FLEET_DOCTOR_PROJECT_ID: 'project-a' },
-      loadInstallation: () => installWithAlerts(true, dir), attentionItemRepo: repo,
-    };
-    const failing = async () =>
-      (await repo.list({ state: 'open', kind: 'alert-delivery-failing' })).map(({ item: { projectId, subject } }) => ({ projectId, subject }));
-    const failureOf = (projectId: string) => ({ projectId, subject: { kind: 'project', ref: projectId } });
-
-    const down = new FakeDelivery({ outcome: 'unavailable', reason: 'unreachable', code: 'unreachable' });
-    for (const minutes of [0, -6, -17]) {
-      await runAlerts(['tick', '--json'], { ...opts, delivery: down, now: () => minutesAgo(minutes) });
-    }
-    expect(down.messages).toHaveLength(3);
-    expect(down.messages[0].body).toContain('1 run has stopped');
-    expect(down.messages[0].body).not.toContain('2 runs');
-    expect(await failing()).toHaveLength(2);
-    expect(await failing()).toEqual(expect.arrayContaining([failureOf('project-a'), failureOf('project-b')]));
-
-    const up = new FakeDelivery();
-    await runAlerts(['tick', '--json'], { ...opts, delivery: up, now: () => minutesAgo(-37) });
-    expect(up.messages).toHaveLength(1);
-    expect(await failing()).toEqual([failureOf('project-b')]);
-
-    // A list that throws, and a row of this project that cannot be read, are never a clear reading.
-    const unreadable = { outcome: 'unreadable', unreadableSources: ['attention-items'] };
-    expect(await attentionSignalReader(new FailingAttentionRepo(), 'project-a').readSignals(NOW)).toEqual(unreadable);
-    const malformed = new FailingAttentionRepo();
-    malformed.list = async () => [
-      { revision: 1, item: { ...parkOf('project-a', 'park-c', 'run-c'), lastRaisedAtIso: 'not-a-time' } },
-    ];
-    expect(await attentionSignalReader(malformed, 'project-a').readSignals(NOW)).toEqual(unreadable);
   });
 
   it('refuses enabled tick when ntfy endpoint or token file is missing', async () => {
@@ -439,14 +409,14 @@ describe('fleet-v2 alerts commands', () => {
   });
 
   it('returns unreadable signal source when attention store throws', async () => {
-    const reading = await attentionSignalReader(new FailingAttentionRepo(), PROJECT).readSignals(NOW);
+    const reading = await attentionSignalReader(new FailingAttentionRepo()).readSignals(NOW);
     expect(reading).toEqual({ outcome: 'unreadable', unreadableSources: ['attention-items'] });
 
     const dir = state.make();
     mkdirSync(join(dir, 'alerts'), { recursive: true });
     writeFileSync(join(dir, 'attention-items.json'), '{not json');
     const realRepo = new AttentionItemRepositoryAdapter({ stateDir: dir });
-    expect(await attentionSignalReader(realRepo, PROJECT).readSignals(NOW)).toEqual({
+    expect(await attentionSignalReader(realRepo).readSignals(NOW)).toEqual({
       outcome: 'unreadable', unreadableSources: ['attention-items'],
     });
   });
@@ -546,7 +516,7 @@ describe('fleet-v2 alerts commands', () => {
     }
     mkdirSync(join(dir, 'oversized'), { recursive: true });
     writeFileSync(join(dir, 'oversized', 'attention-items.json'), JSON.stringify(rows));
-    expect(await attentionSignalReader(new AttentionItemRepositoryAdapter({ stateDir: join(dir, 'oversized') }), PROJECT).readSignals(NOW)).toEqual({
+    expect(await attentionSignalReader(new AttentionItemRepositoryAdapter({ stateDir: join(dir, 'oversized') })).readSignals(NOW)).toEqual({
       outcome: 'unreadable', unreadableSources: ['attention-items'],
     });
 
@@ -557,10 +527,10 @@ describe('fleet-v2 alerts commands', () => {
       item: { ...item({ itemId: 'bad', kind: 'conductor-park' }), lastRaisedAtIso: 'not-a-time' },
     }]));
     const badTime = new AttentionItemRepositoryAdapter({ stateDir: badTimeDir });
-    expect(await attentionSignalReader(badTime, PROJECT).readSignals(NOW)).toEqual({
+    expect(await attentionSignalReader(badTime).readSignals(NOW)).toEqual({
       outcome: 'unreadable', unreadableSources: ['attention-items'],
     });
-    expect(await attentionSignalReader(badTime, PROJECT).readSignals('not-a-time')).toEqual({
+    expect(await attentionSignalReader(badTime).readSignals('not-a-time')).toEqual({
       outcome: 'unreadable', unreadableSources: ['attention-items'],
     });
 
