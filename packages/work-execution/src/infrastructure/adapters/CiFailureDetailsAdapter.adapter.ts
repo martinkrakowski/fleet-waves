@@ -14,7 +14,8 @@
  * When the request names a positive-integer pull request and the class is `quality-only` or `pending`, the answer
  * also says whether a failing quality check is required there, and whether its annotations hit lines the pull
  * request added; `none` needs rating-only failed conditions, complete annotations, complete patches and no overlap,
- * and every doubt reads `unknown`.
+ * `none` and `some` need the pull request to still have the head that was asked about, and every doubt reads
+ * `unknown`.
  * Output is bounded, control, bidi and zero-width characters are stripped, nothing is executed, and
  * credentials stay in the host-bound `runGh` delegate. The rollup answer is read through a strict
  * schema: an unknown key, a reserved key, a wrong type, a missing field or a second page is refused
@@ -56,6 +57,8 @@ const DEFAULT_QUALITY_NAMES: readonly string[] = ['SonarCloud Code Analysis'];
 const DEFAULT_QUALITY_APP_SLUGS: readonly string[] = ['sonarqubecloud', 'sonarcloud'];
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_STDOUT_BYTES = 1_048_576;
+/** The head answer is one commit id: more bytes than that are refused before the text is matched. */
+const MAX_HEAD_BYTES = 128;
 const MAX_TEXT_CHARS = 300;
 const MAX_RULE_CHARS = 80;
 const MAX_PATH_CHARS = 300;
@@ -777,13 +780,20 @@ function annotationPlacementsOf(stdout: string): AnnotationPlacementRead {
 
 const HUNK_PATTERN = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 
+interface HunkRange {
+  readonly start: number;
+  readonly oldCount: number;
+  readonly newCount: number;
+}
+
 /**
- * The new-side start line of a unified diff hunk header, or null when a number of the header is not a
- * safe integer, or when the new side does not start at a line of at least 1.
+ * The parsed unified diff hunk header, or null when a number of the header is not a safe integer or
+ * when the new side does not start at a line of at least 1. A count the header leaves out is one
+ * line, as the unified diff format reads it.
  */
-function hunkStartOf(match: RegExpExecArray): number | null {
+function hunkRangeOf(match: RegExpExecArray): HunkRange | null {
   const oldStart = Number(match[1]);
-  const oldCount = match[2] === undefined ? 0 : Number(match[2]);
+  const oldCount = match[2] === undefined ? 1 : Number(match[2]);
   const newStart = Number(match[3]);
   const newCount = match[4] === undefined ? 1 : Number(match[4]);
   if (!Number.isSafeInteger(oldStart) || oldStart < 0 || !Number.isSafeInteger(oldCount) || oldCount < 0) {
@@ -792,44 +802,76 @@ function hunkStartOf(match: RegExpExecArray): number | null {
   if (!Number.isSafeInteger(newStart) || newStart < 1 || !Number.isSafeInteger(newCount) || newCount < 0) {
     return null;
   }
-  return newStart;
+  return { start: newStart, oldCount, newCount };
 }
 
 /**
  * The new-side lines a unified diff hunk walk records as added, or null when a hunk header is
- * unparseable or the patch names no hunk at all.
+ * unparseable, a hunk does not contain the lines its header declares, the patch names no hunk at
+ * all, or a line inside a hunk cannot be read. Inside a hunk a line carries one of the four markers
+ * (`+`, `-`, a space or a backslash); the empty text after the patch's final line feed is the end of
+ * the patch, but any other line leaves the walk unable to number the lines after it, so the patch is
+ * not read at all.
  */
 function addedLinesOfPatch(patch: string): ReadonlySet<number> | null {
   const added = new Set<number>();
   let line = 0;
   let hunks = 0;
-  for (const text of patch.split('\n')) {
+  let oldLeft = 0;
+  let newLeft = 0;
+  let inHunk = false;
+  const texts = patch.split('\n');
+  for (const [index, text] of texts.entries()) {
     if (text.startsWith('@@')) {
+      if (inHunk && (oldLeft !== 0 || newLeft !== 0)) {
+        return null; // the previous hunk ended before the line counts its header declares
+      }
       const hunk = HUNK_PATTERN.exec(text);
-      const start = hunk === null ? null : hunkStartOf(hunk);
-      if (start === null) {
+      const range = hunk === null ? null : hunkRangeOf(hunk);
+      if (range === null) {
         return null;
       }
-      line = start;
+      line = range.start;
+      oldLeft = range.oldCount;
+      newLeft = range.newCount;
+      inHunk = true;
       hunks += 1;
-    } else if (line === 0) {
+    } else if (!inHunk) {
       continue; // file header lines before the first hunk
+    } else if (text === '') {
+      if (index !== texts.length - 1) {
+        return null; // an empty line inside a hunk: the lines after it cannot be numbered
+      }
+      continue; // the empty text after the patch's final line feed
     } else if (text.startsWith('+')) {
-      if (!Number.isSafeInteger(line)) {
+      if (!Number.isSafeInteger(line) || newLeft <= 0) {
         return null;
       }
       added.add(line);
       line += 1;
+      newLeft -= 1;
     } else if (text.startsWith('-')) {
-      continue; // old-side lines do not move the new-side counter
+      if (oldLeft <= 0) {
+        return null;
+      }
+      oldLeft -= 1; // old-side lines do not move the new-side counter
     } else if (text.startsWith(' ')) {
-      if (!Number.isSafeInteger(line)) {
+      if (!Number.isSafeInteger(line) || oldLeft <= 0 || newLeft <= 0) {
         return null;
       }
       line += 1;
+      oldLeft -= 1;
+      newLeft -= 1;
+    } else if (text.startsWith('\\')) {
+      continue; // the no-newline marker of the line above it
+    } else {
+      return null; // a line inside a hunk that carries no marker
     }
   }
-  return hunks > 0 ? added : null;
+  if (hunks === 0 || oldLeft !== 0 || newLeft !== 0) {
+    return null;
+  }
+  return added;
 }
 
 type ChangedLinesRead = { readonly ok: false } | { readonly ok: true; readonly byFile: ReadonlyMap<string, ReadonlySet<number>> };
@@ -895,9 +937,43 @@ function annotationHitsAddedLine(annotations: readonly PlacedAnnotation[], byFil
 }
 
 /**
+ * The commit id one answer names, or null when the text is not one commit id: the answer is one line,
+ * and a line that is not 40 lowercase hex characters names no commit. An answer that is not text at
+ * all names no commit either, and never leaves this reader as an error.
+ */
+function headShaOf(stdout: unknown): string | null {
+  if (typeof stdout !== 'string' || Buffer.byteLength(stdout, 'utf8') > MAX_HEAD_BYTES) {
+    return null;
+  }
+  const text = stdout.endsWith('\n') ? stdout.slice(0, -1) : stdout;
+  return HEAD_PATTERN.test(text) ? text : null;
+}
+
+/**
+ * The head the pull request has now, or null when the forge refuses the call or answers with
+ * anything but one commit id.
+ */
+async function readPullRequestHead(
+  runGh: (args: readonly string[], timeoutMs?: number) => Promise<GhInvocationResult>,
+  owner: string,
+  repo: string,
+  pullRequestNumber: number,
+  timeoutMs: number,
+): Promise<string | null> {
+  try {
+    const answer = await runGh(['api', `repos/${owner}/${repo}/pulls/${pullRequestNumber}`, '--jq', '.head.sha'], timeoutMs);
+    return answer.exitCode === 0 ? headShaOf(answer.stdout) : null;
+  } catch {
+    return null; // a throw is settled here so the caller's other fields stay as they were
+  }
+}
+
+/**
  * Whether any failing quality check annotates a line the pull request changed. `none` only when every
  * failing run's summary names rating conditions alone and no complete annotation page overlaps a
- * complete patch page; every doubt reads `unknown`.
+ * complete patch page; `some` only when such an overlap is there. Both need the pull request to still
+ * have the head that was asked about, because the changed files belong to the head the pull request has
+ * now; every doubt reads `unknown`.
  */
 async function qualityOnChangedLinesOf(
   failedRuns: readonly ContextFact[],
@@ -905,6 +981,7 @@ async function qualityOnChangedLinesOf(
   owner: string,
   repo: string,
   pullRequestNumber: number,
+  headSha: string,
   timeoutMs: number,
 ): Promise<QualityOnChangedLines> {
   if (failedRuns.length === 0) {
@@ -935,10 +1012,15 @@ async function qualityOnChangedLinesOf(
   if (!changed.ok) {
     return 'unknown';
   }
-  if (annotationHitsAddedLine(placements, changed.byFile)) {
-    return 'some';
+  const overlap = annotationHitsAddedLine(placements, changed.byFile);
+  if (!overlap && !ratingOnly) {
+    return 'unknown'; // the answer is unknown anyway, so the head is not asked for
   }
-  return ratingOnly ? 'none' : 'unknown';
+  const head = await readPullRequestHead(runGh, owner, repo, pullRequestNumber, timeoutMs);
+  if (head !== headSha) {
+    return 'unknown';
+  }
+  return overlap ? 'some' : 'none';
 }
 
 /** Whether any failing quality check is required on the pull request; `unknown` when one did not answer. */
@@ -1038,7 +1120,7 @@ export class CiFailureDetailsAdapter implements CiFailureDetailsPort {
       if (pullRequest === null) {
         return { headSha, failureClass: classification, issues, qualityOnChangedLines: 'unknown', qualityCheckRequired: 'unknown' };
       }
-      const qualityOnChangedLines = await qualityOnChangedLinesOf(failedQuality, runGh, owner, repo, pullRequest, timeoutMs);
+      const qualityOnChangedLines = await qualityOnChangedLinesOf(failedQuality, runGh, owner, repo, pullRequest, headSha, timeoutMs);
       return { headSha, failureClass: classification, issues, qualityOnChangedLines, qualityCheckRequired: qualityCheckRequiredOf(failedQuality) };
     } catch {
       if (classified !== null && asksAboutPullRequest) {
