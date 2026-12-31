@@ -145,15 +145,9 @@ export function reservedScopeWithoutGoal(
   if (scope === undefined) {
     return undefined;
   }
-  return {
-    reservedParts: scope.reservedParts,
-    ownedPaths: scope.ownedPaths,
-    ...(scope.inputBoundary !== undefined ? { inputBoundary: scope.inputBoundary } : {}),
-    ...(scope.boundedBytes !== undefined ? { boundedBytes: scope.boundedBytes } : {}),
-    ...(scope.acceptedGaps !== undefined ? { acceptedGaps: scope.acceptedGaps } : {}),
-    ...(scope.testsOnBase !== undefined ? { testsOnBase: scope.testsOnBase } : {}),
-    ...(scope.tier !== undefined ? { tier: scope.tier } : {}),
-  };
+  const rest: { -readonly [Key in keyof ReviewReservedScope]: ReviewReservedScope[Key] } = { ...scope };
+  delete rest.goal;
+  return rest;
 }
 
 /**
@@ -173,52 +167,9 @@ export function reservedScopeWithoutExtracts(
   return scope?.tier === 2 ? { reservedParts: [], ownedPaths: [], tier: 2 } : undefined;
 }
 
-function isStringList(value: unknown): value is readonly string[] {
-  return Array.isArray(value) && value.every((entry) => typeof entry === 'string');
-}
-
-function isOptionalString(value: unknown): boolean {
-  return value === undefined || typeof value === 'string';
-}
-
-function isTestsOnBaseReport(value: unknown): boolean {
-  if (value === undefined) {
-    return true;
-  }
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const report = value as Record<string, unknown>;
-  return 'passing' in report ? isStringList(report.passing) : typeof report.notJudged === 'string';
-}
-
-function isReviewReservedScope(value: unknown): value is ReviewReservedScope {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const scope = value as Record<string, unknown>;
-  return (
-    isStringList(scope.reservedParts) &&
-    isStringList(scope.ownedPaths) &&
-    isOptionalString(scope.inputBoundary) &&
-    isOptionalString(scope.boundedBytes) &&
-    isOptionalString(scope.goal) &&
-    (scope.acceptedGaps === undefined || isStringList(scope.acceptedGaps)) &&
-    isTestsOnBaseReport(scope.testsOnBase) &&
-    (scope.tier === undefined || scope.tier === 2)
-  );
-}
-
-/**
- * Whether a review of this kind is told the reserved scope. When a scope is
- * given, it must have the declared shape: a malformed scope is refused rather
- * than rendered.
- */
-export function carriesReservedScope(kind: unknown, scope?: unknown): boolean {
-  if (!KINDS_WITH_RESERVED_SCOPE.includes(kind)) {
-    return false;
-  }
-  return scope === undefined || isReviewReservedScope(scope);
+/** Whether a review of this kind is told the reserved scope. */
+export function carriesReservedScope(kind: unknown): boolean {
+  return KINDS_WITH_RESERVED_SCOPE.includes(kind);
 }
 
 /**
@@ -260,7 +211,7 @@ export function reservedScopeSections(
   nonce: string,
 ): readonly string[] {
   const scope = request.reservedScope;
-  if (scope === undefined || !carriesReservedScope(request.kind, scope)) {
+  if (scope === undefined || !carriesReservedScope(request.kind)) {
     return [];
   }
   const sections: string[] = [];
