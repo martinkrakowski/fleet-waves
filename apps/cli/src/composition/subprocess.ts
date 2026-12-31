@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import type { CommandExecutorPort, GhInvocationResult } from '@fleet/work-execution';
-import { RECORDED_OBJECTS_GIT_ENV_VARS, isSafeSshHost, noteForgeCall, sshHostOf } from '@fleet/work-execution';
+import { AS_RECORDED_GIT_ENV_VARS, isSafeSshHost, noteForgeCall, sshHostOf } from '@fleet/work-execution';
 import { GH_BINARY_CANDIDATES, resolveGhBinary } from '../gh-binary.js';
 import { SSH_BINARY_CANDIDATES, resolveSshBinary } from '../ssh-binary.js';
 
@@ -234,9 +234,9 @@ const GIT_COMMAND_TIMEOUT_MS = 120_000;
 /** The ssh command git uses when the environment names none. */
 const GIT_NON_INTERACTIVE_SSH_COMMAND = 'ssh -o BatchMode=yes -o ConnectTimeout=15';
 
-/** Every commit is read as it was recorded: no replace refs and no grafts of the local repository. */
+/** Every commit is read as it was recorded. The command may fetch or push, so its protocols stay as they are. */
 const RECORDED_OBJECTS_ENV: Readonly<Record<string, string>> = Object.fromEntries(
-  RECORDED_OBJECTS_GIT_ENV_VARS.map((setting) => {
+  AS_RECORDED_GIT_ENV_VARS.map((setting) => {
     const cut = setting.indexOf('=');
     return [setting.slice(0, cut), setting.slice(cut + 1)];
   }),
