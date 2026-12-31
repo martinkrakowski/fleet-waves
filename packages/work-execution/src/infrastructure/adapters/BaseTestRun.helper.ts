@@ -198,7 +198,13 @@ const BASE_TEST_START_SCRIPT = String.raw`script=$1
 shift
 ` + STATE_ROOT_SH + ABS_PATH_SH + String.raw`root=$state/fleet-v2/base-tests
 umask 077
-common=$(git -C "$3" -c core.fsmonitor=false -c core.hooksPath=/dev/null rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || { printf 'FAILED\n'; exit 0; }
+nl='
+'
+raw=$(git -C "$3" -c core.fsmonitor=false -c core.hooksPath=/dev/null rev-parse --path-format=absolute --git-common-dir 2>/dev/null && printf 'x') || { printf 'FAILED\n'; exit 0; }
+common=${"$"}{raw%x}
+case $common in *"$nl") ;; *) printf 'FAILED\n'; exit 0;; esac
+common=${"$"}{common%"$nl"}
+case $common in *"$nl"*) printf 'FAILED\n'; exit 0;; esac
 abs_path "$common" || { printf 'FAILED\n'; exit 0; }
 [ -d "$common" ] || { printf 'FAILED\n'; exit 0; }
 mkdir -p -- "$root" 2>/dev/null || { printf 'FAILED\n'; exit 0; }
@@ -516,8 +522,15 @@ function decodeSuite(suite: unknown): readonly TestResult[] | null {
   return results;
 }
 
-/** Decode one report line; null when unreadable. */
+/**
+ * Decode one report line; null when unreadable. The transport decodes host
+ * bytes with replacement, so a replacement character in a report may stand
+ * for invalid UTF-8 anywhere, also in a field the reader ignores.
+ */
 function decodeReport(line: string): readonly TestResult[] | null {
+  if (line.includes('\uFFFD')) {
+    return null;
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(line);

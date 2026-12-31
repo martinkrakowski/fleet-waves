@@ -83,6 +83,7 @@ find . -name node_modules -prune -o -type f '(' -name '*.test.ts' -o -name '*.te
 {
   printf '{"success":true,'
   if [ -f "$HOME/large-report" ]; then printf '"pad":"'; head -c 9000000 /dev/zero | tr '\\0' x; printf '",'; fi
+  if [ -f "$HOME/invalid-utf8" ]; then printf '"ignored":"bad\\377",'; fi
   printf '"testResults":['
   while IFS= read -r f; do
     selected=
@@ -157,6 +158,8 @@ interface HarnessOptions {
   readonly baseTests?: Readonly<Record<string, string>>;
   /** The runner writes a report with a raw line break inside a JSON string. */
   readonly rawLineBreak?: boolean;
+  /** The runner writes invalid UTF-8 bytes in an ignored report field. */
+  readonly invalidUtf8?: boolean;
   /** The host's git answers every command but `rev-parse --git-common-dir`. */
   readonly gitWithoutCommonDir?: boolean;
 }
@@ -215,6 +218,7 @@ function makeHarness(options: HarnessOptions = {}): Harness {
   if (options.noSlot === 76) writeFileSync(join(root, 'no-slot-76'), '');
   if (options.hold === true) writeFileSync(join(root, 'hold'), '');
   if (options.rawLineBreak === true) writeFileSync(join(root, 'raw-line-break'), '');
+  if (options.invalidUtf8 === true) writeFileSync(join(root, 'invalid-utf8'), '');
   if (options.gitWithoutCommonDir === true) {
     const realGit = sh(root, 'command -v git');
     scriptAt(join(binDir, 'git'), `case " $* " in
@@ -664,6 +668,19 @@ describe('BaseTestRun.helper', () => {
     const reports = join(h.resultDir(h.head), 'reports');
     const raw = readFileSync(join(reports, readdirSync(reports)[0] ?? ''), 'utf8');
     expect(raw).toContain('"title":"a title\nwith a raw break"');
+    const withRawBreak = (breakCharacter: string): string =>
+      `{"testResults":[{"assertionResults":[{"title":"a title${breakCharacter}with a raw break","status":"passed"}]}]}`;
+    const { reader } = readerWith([done(withRawBreak('\r'))]);
+    await expect(reader('b'.repeat(40))).resolves.toEqual({ state: 'not-judged', reason: 'report-unreadable' });
+  }, 20_000);
+
+  it('refuses a report with invalid UTF-8 in an ignored field', async () => {
+    const h = makeHarness({ invalidUtf8: true });
+    await h.reader(h.head);
+    expect(await ended(h)).toEqual({ state: 'not-judged', reason: 'report-unreadable' });
+    const reports = join(h.resultDir(h.head), 'reports');
+    const raw = readFileSync(join(reports, readdirSync(reports)[0] ?? ''));
+    expect(raw.includes(0xff)).toBe(true);
   }, 20_000);
 
   it('deletes no lost-job folder outside the recorded temporary base or without a recorded base', async () => {
@@ -673,8 +690,9 @@ describe('BaseTestRun.helper', () => {
     const outside = join(h.root, 'outside', 'fleet-base-tests.aaaaaa');
     const nested = join(h.gateTmp, 'nested', 'fleet-base-tests.bbbbbb');
     const linked = join(h.gateTmp, 'fleet-base-tests.cccccc');
+    const dotdot = join(h.gateTmp, '..', 'fleet-base-tests.dddddd');
     const target = join(h.gateTmp, 'link-target');
-    for (const folder of [outside, nested, target]) {
+    for (const folder of [outside, nested, dotdot, target]) {
       mkdirSync(folder, { recursive: true });
     }
     symlinkSync(target, linked);
@@ -682,6 +700,7 @@ describe('BaseTestRun.helper', () => {
       ['a folder outside the recorded base', outside, h.gateTmp],
       ['a folder nested in the recorded base', nested, h.gateTmp],
       ['a symlink', linked, h.gateTmp],
+      ['a path containing ..', dotdot, h.gateTmp],
       ['a recorded base that is not the base of the host', outside, join(h.root, 'other-base')],
       ['no recorded base at all', outside, null],
     ];
@@ -771,13 +790,15 @@ describe('BaseTestRun.helper hostile input', () => {
       await expect(reader('b'.repeat(40))).resolves.toEqual({ state: 'not-judged', reason: 'report-unreadable' });
     }
     // A title with an escaped line break and a pretty-printed report stay accepted.
-    const pretty = JSON.stringify(
-      { testResults: [{ assertionResults: [{ title: 'a title\nwith a break', status: 'passed' }] }] },
-      null,
-      2,
-    );
-    const { reader } = readerWith([done(pretty)]);
-    await expect(reader('b'.repeat(40))).resolves.toEqual({ state: 'judged', passing: ['a title\nwith a break'] });
+    for (const title of ['a title\nwith a break', 'a title\rwith a break']) {
+      const pretty = JSON.stringify(
+        { testResults: [{ assertionResults: [{ title, status: 'passed' }] }] },
+        null,
+        2,
+      );
+      const { reader } = readerWith([done(pretty)]);
+      await expect(reader('b'.repeat(40))).resolves.toEqual({ state: 'judged', passing: [title] });
+    }
   });
 
   it.each([
@@ -793,9 +814,33 @@ describe('BaseTestRun.helper hostile input', () => {
       `DONE 1\0${JSON.stringify({ testResults: [{ assertionResults: [{ title: 'kept title', status: 'p'.repeat(65) }] }] })}\0`,
       { state: 'not-judged', reason: 'report-unreadable' },
     ],
-    ['a missing field', 'DONE 1\0{"testResults":[{"assertionResults":[{"status":"passed"}]}]}\0', { state: 'not-judged', reason: 'report-unreadable' }],
-    ['a null field', 'DONE 1\0{"testResults":[{"assertionResults":[{"title":null,"status":"passed"}]}]}\0', { state: 'not-judged', reason: 'report-unreadable' }],
-    ['a wrong field type', 'DONE 1\0{"testResults":[{"assertionResults":[{"title":5,"status":"passed"}]}]}\0', { state: 'not-judged', reason: 'report-unreadable' }],
+    [
+      'a replacement character from invalid UTF-8 in an ignored field',
+      'DONE 1\0{"ignored":"\uFFFD","testResults":[{"assertionResults":[{"title":"kept title","status":"passed"}]}]}\0',
+      { state: 'not-judged', reason: 'report-unreadable' },
+    ],
+    ['a missing title field', 'DONE 1\0{"testResults":[{"assertionResults":[{"status":"passed"}]}]}\0', { state: 'not-judged', reason: 'report-unreadable' }],
+    ['a missing status field', 'DONE 1\0{"testResults":[{"assertionResults":[{"title":"kept title"}]}]}\0', { state: 'not-judged', reason: 'report-unreadable' }],
+    ['a missing testResults field', 'DONE 1\0{"assertionResults":[]}\0', { state: 'not-judged', reason: 'report-unreadable' }],
+    ['a missing assertionResults field', 'DONE 1\0{"testResults":[{"status":"passed"}]}\0', { state: 'not-judged', reason: 'report-unreadable' }],
+    ['a null title field', 'DONE 1\0{"testResults":[{"assertionResults":[{"title":null,"status":"passed"}]}]}\0', { state: 'not-judged', reason: 'report-unreadable' }],
+    ['a null status field', 'DONE 1\0{"testResults":[{"assertionResults":[{"title":"kept title","status":null}]}]}\0', { state: 'not-judged', reason: 'report-unreadable' }],
+    ['a null testResults field', 'DONE 1\0{"testResults":null}\0', { state: 'not-judged', reason: 'report-unreadable' }],
+    ['a null assertionResults field', 'DONE 1\0{"testResults":[{"assertionResults":null}]}\0', { state: 'not-judged', reason: 'report-unreadable' }],
+    ['a wrong title type', 'DONE 1\0{"testResults":[{"assertionResults":[{"title":5,"status":"passed"}]}]}\0', { state: 'not-judged', reason: 'report-unreadable' }],
+    ['a wrong status type', 'DONE 1\0{"testResults":[{"assertionResults":[{"title":"kept title","status":5}]}]}\0', { state: 'not-judged', reason: 'report-unreadable' }],
+    ['a wrong testResults type', 'DONE 1\0{"testResults":{"assertionResults":[]}}\0', { state: 'not-judged', reason: 'report-unreadable' }],
+    ['a wrong assertionResults type', 'DONE 1\0{"testResults":[{"assertionResults":{"0":{"title":"kept title","status":"passed"}}}]}\0', { state: 'not-judged', reason: 'report-unreadable' }],
+    ['a string report root', 'DONE 1\0"report"\0', { state: 'not-judged', reason: 'report-unreadable' }],
+    ['a number report root', 'DONE 1\0' + '7\0', { state: 'not-judged', reason: 'report-unreadable' }],
+    ['an array report root', 'DONE 1\0[]\0', { state: 'not-judged', reason: 'report-unreadable' }],
+    ['a null report root', 'DONE 1\0null\0', { state: 'not-judged', reason: 'report-unreadable' }],
+    ['a null suite entry', 'DONE 1\0{"testResults":[null]}\0', { state: 'not-judged', reason: 'report-unreadable' }],
+    ['a string suite entry', 'DONE 1\0{"testResults":["suite"]}\0', { state: 'not-judged', reason: 'report-unreadable' }],
+    ['an array suite entry', 'DONE 1\0{"testResults":[[]]}\0', { state: 'not-judged', reason: 'report-unreadable' }],
+    ['a null assertion entry', 'DONE 1\0{"testResults":[{"assertionResults":[null]}]}\0', { state: 'not-judged', reason: 'report-unreadable' }],
+    ['a string assertion entry', 'DONE 1\0{"testResults":[{"assertionResults":["assertion"]}]}\0', { state: 'not-judged', reason: 'report-unreadable' }],
+    ['an array assertion entry', 'DONE 1\0{"testResults":[{"assertionResults":[[]]}]}\0', { state: 'not-judged', reason: 'report-unreadable' }],
     [
       'an array-like report root beside the valid fields',
       'DONE 1\0{"0":1,"length":1,"testResults":[{"assertionResults":[{"title":"kept title","status":"passed"}]}]}\0',
@@ -812,13 +857,28 @@ describe('BaseTestRun.helper hostile input', () => {
       { state: 'not-judged', reason: 'report-unreadable' },
     ],
     [
-      'a reserved key that replaces a required key',
+      'a __proto__ key that replaces a required key',
       'DONE 1\0{"__proto__":{"testResults":[{"assertionResults":[{"title":"kept title","status":"passed"}]}]}}\0',
       { state: 'not-judged', reason: 'report-unreadable' },
     ],
     [
-      'a reserved key beside the valid fields',
-      'DONE 1\0{"__proto__":{"polluted":true},"testResults":[{"assertionResults":[{"title":"kept title","status":"passed","constructor":{"polluted":true}}]}]}\0',
+      'a constructor key that replaces a required key',
+      'DONE 1\0{"constructor":{"testResults":[{"assertionResults":[{"title":"kept title","status":"passed"}]}]}}\0',
+      { state: 'not-judged', reason: 'report-unreadable' },
+    ],
+    [
+      'a prototype key that replaces a required key',
+      'DONE 1\0{"prototype":{"testResults":[{"assertionResults":[{"title":"kept title","status":"passed"}]}]}}\0',
+      { state: 'not-judged', reason: 'report-unreadable' },
+    ],
+    [
+      'a reserved key that replaces an assertion field',
+      'DONE 1\0{"testResults":[{"assertionResults":[{"constructor":"kept title","status":"passed"}]}]}\0',
+      { state: 'not-judged', reason: 'report-unreadable' },
+    ],
+    [
+      'reserved keys beside the valid fields',
+      'DONE 1\0{"__proto__":{"polluted":true},"constructor":{"polluted":true},"prototype":{"polluted":true},"testResults":[{"__proto__":{"polluted":true},"constructor":{"polluted":true},"prototype":{"polluted":true},"assertionResults":[{"title":"kept title","status":"passed","__proto__":{"polluted":true},"constructor":{"polluted":true},"prototype":{"polluted":true}}]}]}\0',
       { state: 'judged', passing: ['kept title'] },
     ],
   ])('decodes hostile read stdout and report shapes with typed results: %s', async (_name, stdout, expected) => {
