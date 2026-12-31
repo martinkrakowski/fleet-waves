@@ -255,7 +255,7 @@ export interface ReviewRequestPort {
   findLatestReceiptOfKind(request: FindLatestReceiptOfKindRequest): Promise<FindLatestReceiptOfKindResult>;
   /**
    * KF-33b2: record `out-of-scope` dispositions for the receipt-scoped finding
-   * ids a failed review raised on files the lane never changed. Optional: a
+   * ids a failed review raised on files the lane neither changed nor owns. Optional: a
    * port without it never records, and every finding keeps blocking.
    */
   recordOutOfScope?(request: RecordOutOfScopeRequest): Promise<RecordOutOfScopeResult>;
