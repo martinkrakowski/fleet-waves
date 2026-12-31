@@ -2912,6 +2912,26 @@ describe('the code review beside the brief check (policy.conductor.codeReviewBes
     expect(slept).toEqual([20_000]);
   });
 
+  it.each([
+    ['longer than the spacing: the code review starts without a wait', 45_000, []],
+    ['shorter than the spacing: the code review waits only for what is left of it', 5_000, [15_000]],
+    ['with a clock that stepped back: the code review waits the whole spacing', -5_000, [20_000]],
+  ] as const)('on: a brief check %s', async (_title, briefCheckMs, waits) => {
+    const { harness, asked } = await besideRun({ 'brief-check': 'failed', 'code-review': 'failed' }, { on: true });
+    const slept: number[] = [];
+    (harness.deps as { sleep?: (ms: number) => Promise<void> }).sleep = async (ms) => {
+      slept.push(ms);
+    };
+    const currentNowIso = (): string =>
+      new Date(Date.parse(LATER) + (asked.length === 0 ? 0 : briefCheckMs)).toISOString();
+
+    expect(
+      await advance(harness, { nowIso: LATER, currentNowIso, startGate: new SessionStartSpacing(20_000, null) }),
+    ).toEqual(GATE_PENDING);
+    expect(asked).toEqual([BRIEF_AT_HEAD, CODE_AT_HEAD]);
+    expect(slept).toEqual(waits);
+  });
+
   it('on: a session start refused again after the wait starts no code review', async () => {
     const { harness, asked } = await besideRun({ 'brief-check': 'failed', 'code-review': 'failed' }, { on: true });
     (harness.deps as { sleep?: (ms: number) => Promise<void> }).sleep = async () => undefined;
