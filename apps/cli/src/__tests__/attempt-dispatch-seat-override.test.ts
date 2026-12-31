@@ -111,4 +111,72 @@ describe('attempt dispatch seat override shape', () => {
     expect([code, result.outcome]).toEqual([0, 'started']);
     expect(result.attempt).toMatchObject({ seatOverride: { ...override, variant: 'high' } });
   });
+
+  it('refuses a date-only, unzoned, second-less, or impossible-calendar seat override expiry and leaves the state directory unchanged', async () => {
+    const { request, dispatch, stateFiles } = await prepare('expiry-shape');
+    const before = stateFiles();
+    const invalid = [
+      '2099-01-01',
+      '2099-01-01T00:00:00',
+      '2099-01-01T00:00Z',
+      ' 2099-01-01T00:00:00Z ',
+      '2099-01-01T00:00:00.1234567890Z',
+      'Jan 1, 2099',
+      '2099-02-30T00:00:00Z',
+      '2100-02-29T00:00:00Z',
+    ];
+
+    for (const expiresAtIso of invalid) {
+      const seatOverride = { ...override, expiresAtIso };
+      const { code, result } = await dispatch(['--json', JSON.stringify({ ...request, seatOverride })]);
+
+      expect(code, expiresAtIso).toBe(1);
+      expect(result, expiresAtIso).toEqual({
+        outcome: 'refused',
+        reason: 'Seat override expiresAtIso must be a calendar-valid zoned ISO-8601 instant',
+      });
+    }
+    expect(stateFiles()).toEqual(before);
+  });
+
+  it('accepts a zoned seat override expiry with Z, numeric offset, or leap day and refuses expiry at or before now', async () => {
+    for (const [name, expiresAtIso] of [
+      ['expiry-z', '2099-01-01T00:00:00Z'],
+      ['expiry-offset', '2099-01-01T00:00:00+05:30'],
+      ['expiry-leap', '2096-02-29T12:00:00Z'],
+    ] as const) {
+      const { request, dispatch } = await prepare(name);
+      const seatOverride = { ...override, expiresAtIso };
+      const { code, result } = await dispatch(['--json', JSON.stringify({ ...request, seatOverride })]);
+
+      expect([code, result.outcome], expiresAtIso).toEqual([0, 'started']);
+    }
+
+    const { request, dispatch } = await prepare('expiry-past');
+    const nowIso = '2026-10-15T10:00:00.000Z';
+    for (const expiresAtIso of ['2026-10-15T10:00:00Z', '2020-01-01T00:00:00Z']) {
+      const seatOverride = { ...override, expiresAtIso };
+      const { code, result } = await dispatch(['--json', JSON.stringify({ ...request, nowIso, seatOverride })]);
+
+      expect(code, expiresAtIso).toBe(1);
+      expect(result, expiresAtIso).toEqual({
+        outcome: 'refused',
+        reason: `Seat override expired at ${expiresAtIso}`,
+      });
+    }
+
+    // An expiry at or before now that names no zone is refused by the shape
+    // rule, which runs before the expiry rule.
+    const unzoned = '2020-01-01T00:00:00';
+    const { code, result } = await dispatch([
+      '--json',
+      JSON.stringify({ ...request, nowIso, seatOverride: { ...override, expiresAtIso: unzoned } }),
+    ]);
+
+    expect(code).toBe(1);
+    expect(result).toEqual({
+      outcome: 'refused',
+      reason: 'Seat override expiresAtIso must be a calendar-valid zoned ISO-8601 instant',
+    });
+  });
 });

@@ -2627,6 +2627,64 @@ describe('finished runs whose folder is overdue', () => {
   });
 });
 
+describe('lane repositories without a record', () => {
+  const HOUR = 60 * 60 * 1000;
+  const folder = (projectId: string, state: string) => ({ projectId, path: `/wt/${state}`, state });
+  const own = {
+    folders: [folder('p1', 'no-record'), folder('p1', 'no-base'), folder('p1', 'ended'), folder('p2', 'owned'), folder('p2', 'unread')],
+    basesReleased: 2, staleReceives: 3, problems: ['lane-holds-other-work'],
+    basesKept: [{ projectId: 'p1', branchName: 'b', reason: 'no-record' }, { projectId: 'p2', branchName: 'c', reason: 'lane-still-there' }],
+  };
+  /** One hourly job against an attention store that keeps one item per project, as the real one does. */
+  async function hourlyJob(items: Record<string, unknown>[], nowMs: number, found: object | undefined, list?: () => Promise<never>) {
+    const dir = mkdtempSync(join(tmpdir(), 'gc-own-'));
+    try {
+      const record = vi.fn(async (body: { projectId: string }) => {
+        items.splice(0, items.length, ...items.filter((item) => item['projectId'] !== body.projectId), { ...body, lastRaisedAtIso: new Date(nowMs).toISOString() });
+        return { outcome: 'raised' };
+      });
+      const orphans = { outcome: 'completed', dryRun: false, capped: false, wouldRemove: [], removedPaths: [], ...(found === undefined ? {} : { own: found }), counts: { registered: 0, liveReferenced: 0, eligible: 0, removed: 0, refused: 0, unknown: 0 } };
+      const runtime = fakeRuntime({ reap: vi.fn(async () => ({ ...reaped([]), skipped: [] })) }) as unknown as { coordination: Record<string, unknown>; conductor: Record<string, unknown> };
+      runtime.conductor.reapOrphanWorktrees = { reapOrphanWorktrees: async () => orphans };
+      runtime.coordination.recordAttentionItem = { recordAttentionItem: record };
+      runtime.coordination.listAttentionItems = {
+        listAttentionItems: list ?? (async ({ projectId, kind }: { projectId: string; kind: string }) => ({ items: items.filter((item) => item['projectId'] === projectId && item['kind'] === kind).map((item) => ({ item, revision: 1 })) })),
+      };
+      const gate = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+      expect(await gate.claim(nowMs, false, 60_000, true)).toBeNull();
+      const summary = await sweepInBatches({ runtime: runtime as unknown as FleetCliRuntime, reaper: REAPER, nowIso: () => new Date(nowMs).toISOString(), gate });
+      await gate.release();
+      return { summary, record };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it('raises one item per project that has any, once a day and not with every job', async () => {
+    const items: Record<string, unknown>[] = [];
+    const start = Date.parse(NOW);
+    const first = await hourlyJob(items, start, own);
+    expect(first.summary.orphanWorktrees).toMatchObject({
+      own: { folders: 5, basesReleased: 2, staleReceives: 3, unrecorded: { p1: 3 }, problems: { 'lane-holds-other-work': 1, 'lane-still-there': 1 } },
+    });
+    expect(first.record.mock.calls).toEqual([[{
+      projectId: 'p1', kind: 'worktree-gc-unrecorded', subject: { kind: 'project', ref: 'p1' }, workOrderId: null,
+      summary: '3 lane repositories or their base commits have no record that matches, so nothing removes them; list them with: conductor worktrees orphans',
+    }, 'conductor']]);
+    expect((await hourlyJob(items, start + 23 * HOUR, own)).record).not.toHaveBeenCalled();
+    expect((await hourlyJob(items, start + 24 * HOUR, own)).record).toHaveBeenCalledTimes(1);
+  });
+
+  it('raises nothing when there is none, and does not fail when the items cannot be read', async () => {
+    const none = await hourlyJob([], Date.parse(NOW), undefined);
+    expect(none.record).not.toHaveBeenCalled();
+    expect(none.summary.orphanWorktrees).not.toHaveProperty('own');
+    const unread = await hourlyJob([], Date.parse(NOW), own, () => Promise.reject(new Error('down')));
+    expect(unread.record).not.toHaveBeenCalled();
+    expect(unread.summary.orphanWorktrees).toMatchObject({ outcome: 'completed' });
+  });
+});
+
 describe('the final clean-up of the runs a pass saw merge', () => {
   const RUN_A = 'run-01JB000000000000000000000A';
   const RUN_B = 'run-01JB000000000000000000000B';

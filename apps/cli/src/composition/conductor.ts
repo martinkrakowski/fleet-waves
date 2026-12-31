@@ -731,6 +731,7 @@ export function composeConductor(input: ComposeConductorInput) {
         },
       },
       workspace,
+      laneRepository: new LaneRepositoryAdapter({ executorForRecordedHost }),
       // The recorded-host resolver confirms the alias and runner port against the installation.
       recordedHostFor: (hostName) => recordedHostRecord(installation, hostName),
       worktreeHostOf: (hostName) =>
@@ -780,6 +781,7 @@ export function composeConductor(input: ComposeConductorInput) {
       reaperFindings: reaperFindingRepository,
       newId: conductorNewUlid,
       workspace,
+      laneRepository: new LaneRepositoryAdapter({ executorForRecordedHost }),
       profiles: {
         listProjectProfiles: (request: { readonly status?: 'active' | 'retired' }) =>
           coordination.listProjectProfiles.listProjectProfiles(request),

@@ -21,6 +21,11 @@
  * absent from the installation routes no read and is counted as an unknown
  * listing, never read on the local executor.
  *
+ * git lists no lane folder that is a repository of its own. Such a lane comes
+ * from its record and the base commit the clone keeps for it, and is listed
+ * when its folder is there. One that cannot be read counts as an unknown
+ * listing. While no record names one, nothing about them is asked.
+ *
  * Risk flags are counts only; worktree paths appear in the local CLI output
  * only. It writes nothing, journals nothing and mutates no worktree, and it
  * never throws on a read: unreadable records refuse the inventory, an
@@ -53,6 +58,8 @@ import type {
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ListedWorktree, WorkspacePort } from '../ports/out/WorkspacePort.out-port.js';
+import type { LaneRepositoryPort } from '../ports/out/LaneRepositoryPort.out-port.js';
+import { keptOwnLanes, ownLaneRecords, type LaneBaseListPort } from './kept-own-lanes.js';
 import type { ConductorHaltPort } from '../ports/out/ConductorHaltPort.out-port.js';
 import type { ConductorDriverLeasePort } from '../ports/out/ConductorDriverLeasePort.out-port.js';
 import type { RunnerForAttemptPort } from '../ports/out/RunnerForAttemptPort.out-port.js';
@@ -72,6 +79,10 @@ export interface InventoryRelaunchDependencies {
   readonly stateAvailable?: () => Promise<boolean>;
   /** The host holding a homed host's worktrees: its recorded attempts own lanes listed on that host. */
   readonly worktreeHostOf?: (hostName: string) => string | undefined;
+  /** Reads lane folders that are repositories of their own. Absent: a clone with such a record counts as unknown. */
+  readonly laneRepository?: LaneBaseListPort & Pick<LaneRepositoryPort, 'readLaneFolder'>;
+  /** The address of a project's repository, which a lane repository is checked against. */
+  readonly repositoryAddressOf?: (projectId: string) => Promise<string | null>;
   /** The digest used for an unrecorded worktree's lane id (12 hex of the path's digest). */
   readonly computeDigest: (text: string) => string;
 }
@@ -273,7 +284,7 @@ export class InventoryRelaunchUseCase implements InventoryRelaunchPort {
     const clones = request.clones.filter(
       (clone) => request.hostName === null || clone.hostName === request.hostName,
     );
-    const listing = await this.readListings(clones);
+    const listing = await this.readListings(clones, attempts);
     const listedLanes = listing.lanes;
 
     // 4. One row per listed lane, claimed by a record only where nothing
@@ -315,7 +326,7 @@ export class InventoryRelaunchUseCase implements InventoryRelaunchPort {
   }
 
   /** Read every requested clone's listing; a clone whose host is absent from the installation is never read. */
-  private async readListings(clones: readonly RelaunchCloneRef[]): Promise<CloneListing> {
+  private async readListings(clones: readonly RelaunchCloneRef[], attempts: readonly AttemptRecord[]): Promise<CloneListing> {
     const cloneCounts = new Map<string, number>();
     const listedCounts = new Map<string, number>();
     const unknownCounts = new Map<string, number>();
@@ -332,8 +343,11 @@ export class InventoryRelaunchUseCase implements InventoryRelaunchPort {
         increment(unknownCounts, clone.hostName);
         continue;
       }
-      increment(listedCounts, clone.hostName, listed.length);
-      for (const entry of listed) {
+      const own = await this.listLaneRepositories(clone, cloneHost, attempts);
+      if (own.unread > 0) increment(unknownCounts, clone.hostName, own.unread);
+      const entries = [...listed, ...own.entries];
+      increment(listedCounts, clone.hostName, entries.length);
+      for (const entry of entries) {
         // The clone's own main checkout is not a lane; only worktrees under
         // the clone's worktree root count.
         const key = `${clone.hostName}\u0000${entry.path}`;
@@ -360,6 +374,36 @@ export class InventoryRelaunchUseCase implements InventoryRelaunchPort {
     } catch {
       return null;
     }
+  }
+
+  /** The clone's lanes that are repositories of their own and still there, and how many of them could not be read. */
+  private async listLaneRepositories(
+    clone: RelaunchCloneRef,
+    recordedHost: AttemptRunnerRecord,
+    attempts: readonly AttemptRecord[],
+  ): Promise<{ readonly entries: readonly ListedWorktree[]; readonly unread: number }> {
+    const records = ownLaneRecords(attempts, clone, this.deps?.worktreeHostOf);
+    if (records.size === 0) return { entries: [], unread: 0 };
+    const port = this.deps?.laneRepository;
+    if (port === undefined) return { entries: [], unread: 1 };
+    const entries: ListedWorktree[] = [];
+    let unread = 0;
+    try {
+      const repositoryAddress = await this.deps?.repositoryAddressOf?.(clone.projectId);
+      const kept = await keptOwnLanes(port, { ...clone, repositoryAddress, recordedHost }, records, [], (work) => work());
+      if (kept.kind === 'unknown') return { entries: [], unread: 1 };
+      for (const { attempt, lane } of kept.lanes) {
+        const now = await port.readLaneFolder(lane.target);
+        if (now.outcome === 'present') {
+          entries.push({ path: attempt.worktreePath, head: now.head, branch: now.branch, locked: false, prunable: false });
+        } else if (now.outcome !== 'missing') {
+          unread += 1;
+        }
+      }
+    } catch {
+      unread += 1;
+    }
+    return { entries, unread };
   }
 
   /**

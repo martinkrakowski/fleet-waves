@@ -113,6 +113,7 @@ async function setup(attempts: readonly AttemptRecord[], answers: Answer[] = [RE
       },
     },
     laneRepository: {
+      readLaneFolder: async () => { throw new Error('not expected'); },
       receiveLaneCommit: async (request) => {
         log.push('receive');
         requests.push(request);
@@ -372,9 +373,9 @@ describe('receiving the collected head of a lane repository', () => {
   });
 
   it.each<[string, string, (run: Fixture) => void]>([
-    ['the clone gives no answer', 'no-answer', ({ deps }) => { deps.laneRepository = { receiveLaneCommit: async () => { throw new Error('x'); } }; }],
+    ['the clone gives no answer', 'no-answer', ({ deps }) => { deps.laneRepository = { ...deps.laneRepository!, receiveLaneCommit: async () => { throw new Error('x'); } }; }],
     ['the reason is free text', 'other', ({ deps }) => {
-      deps.laneRepository = { receiveLaneCommit: async () => ({ outcome: 'unknown', reason: 'Fatal: /srv/clone' }) };
+      deps.laneRepository = { ...deps.laneRepository!, receiveLaneCommit: async () => ({ outcome: 'unknown', reason: 'Fatal: /srv/clone' }) };
     }],
     ['the lane folder cannot be read', 'head-unreadable', ({ deps }) => {
       deps.worktreeInspect = { inspectWorktree: async () => { throw new Error('x'); } } as never;

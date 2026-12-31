@@ -20,6 +20,7 @@ async function save(recordedHost: typeof HOST | null, answer: WorktreeRunState) 
       },
     },
     laneSave: {
+      proveLaneRepository: async () => { throw new Error('not expected'); },
       saveLaneEdits: async () => {
         saves += 1;
         return { outcome: 'refused', reason: 'nothing-to-save' } as never;
