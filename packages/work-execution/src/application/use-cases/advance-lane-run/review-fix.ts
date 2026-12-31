@@ -22,7 +22,7 @@ import type { ReviewJobExit, ReviewJobPort, ReviewJobStatusResult } from '../../
 import type { AttemptRecord, AttemptRunnerRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import type { HandoverFinding, RenderHandoverBriefInput } from '../../../domain/lane-run-handover.js';
 import { withoutEditOnlyInstruction } from '../../../domain/edit-only-instruction.js';
-import { ciIssueFindingsOf, isRenderableHandoverPath, originalBriefOf, renderHandoverBrief } from '../../../domain/lane-run-handover.js';
+import { ciIssueFindingsOf, MAX_CI_ISSUE_FINDINGS, isRenderableHandoverPath, originalBriefOf, renderHandoverBrief } from '../../../domain/lane-run-handover.js';
 import { diffCheckRefusalOf } from '../../../domain/lane-diff-check.js';
 import { fixProofCommandsOf } from '../../../domain/fix-proof-commands.js';
 import type { FixProofCommands } from '../../../domain/fix-proof-commands.js';
@@ -469,6 +469,20 @@ async function changedPathsOf(
   }
 }
 
+/**
+ * The owned paths of the attempt's work order, for the scope rule: a finding on one of them is in scope, changed
+ * or not. An unwired store, a missing order, a malformed list or a throw is null (unknown), which keeps every
+ * finding in scope. Never throws.
+ */
+async function ownedPathsOf(ctx: AdvanceStepContext, attempt: AttemptRecord): Promise<readonly string[] | null> {
+  try {
+    const owned: unknown = (await ctx.deps.workOrderRepo?.findWorkOrderById(attempt.workOrderId))?.ownedPaths;
+    return Array.isArray(owned) && owned.every((path) => typeof path === 'string') ? (owned as string[]) : null;
+  } catch {
+    return null;
+  }
+}
+
 /** One out-of-scope recording through the port; false on any refusal or throw. */
 async function recordOutOfScopeFindings(
   ctx: AdvanceStepContext,
@@ -493,8 +507,8 @@ async function recordOutOfScopeFindings(
  * findings only; the receipt's `minor`/`nit` findings never block and are
  * never dispositioned. An unknown changed set or no out-of-scope blocking
  * finding leaves the `review-failed` mapping unchanged. When every blocking
- * finding is out of scope and the dispositions are recorded through the port,
- * the receipt journals `review-passed` with the fixed detail
+ * finding is out of scope (on a file the lane neither changed nor owns) and the
+ * dispositions are recorded through the port, the receipt journals `review-passed` with the fixed detail
  * `minor-only-findings` when in-scope minors remain on the receipt, else
  * `out-of-scope-findings` — a `refused` recording keeps `review-failed` (fail
  * closed). The detail is a fixed token; reviewer text is never copied into the
@@ -516,6 +530,7 @@ async function reviewScopeDispositionOf(
   const partition = partitionFindingsByScope(
     blocking.map((finding) => ({ findingId: finding.findingId, filePath: finding.filePath })),
     changed,
+    await ownedPathsOf(ctx, latest),
     latest.worktreePath,
     await trackedPathsOf(ctx, latest, head),
   );
@@ -2319,7 +2334,7 @@ function handoverFindingsOf(receipt: {
 }
 
 /**
- * Filter findings by finding state and lane changed-path scope. Drops any
+ * Filter findings by finding state and lane scope (the paths it changed or owns). Drops any
  * finding whose state is `out-of-scope`, and delegates the rest to the
  * domain scope partition.
  */
@@ -2332,7 +2347,7 @@ async function inScopeFindingsOf<T extends ReviewRequestFinding>(
 ): Promise<readonly T[]> {
   const active = findings.filter((finding) => finding.state !== 'out-of-scope');
   const tracked = await trackedPathsOf(ctx, prior, headCommit);
-  return partitionFindingsByScope(active, changedPaths, prior.worktreePath, tracked).inScope;
+  return partitionFindingsByScope(active, changedPaths, await ownedPathsOf(ctx, prior), prior.worktreePath, tracked).inScope;
 }
 
 /**
@@ -3288,28 +3303,31 @@ async function fixPrepareGateReviewFindingsStep(
 }
 
 /**
- * CB41: the CI-fix round's brief lists the forge's quality issues (rule, file, line, message) read at the
- * failed head through `CiFailureDetailsPort`. Bounded, screened text that is rendered as data and never
- * executed. Only the CI-fix round reads the forge; an unwired port, a throw or an empty list adds nothing,
- * and the brief keeps its bare `ci-failed` fix.
+ * CB41: the brief of every fix round a CI failure opened lists what failed at that head, read through
+ * `CiFailureDetailsPort`: the quality issues (rule, file, line, message) and the names of the other failed checks.
+ * The issues take the places first, but one name always keeps a place; the renderer orders the list by file.
+ * Bounded, screened text that is rendered as data and never executed. An unwired port, a throw, an answer for
+ * another head or an empty one adds nothing, and the brief keeps its bare `ci-failed` fix.
  */
 async function fixPrepareCiIssuesStep(
   shared: FixPrepareWired,
   context: FixPrepareContext,
 ): Promise<readonly HandoverFinding[]> {
   const port = shared.ctx.deps.ciFailureDetails;
-  if (
-    port === undefined ||
-    shared.gathered.facts.ciFixRound !== true ||
-    context.failure.reasonCode !== 'ci-failed' ||
-    !isArtifactBearing(context.prior)
-  ) {
+  if (port === undefined || context.failure.reasonCode !== 'ci-failed' || !isArtifactBearing(context.prior)) {
     return [];
   }
   const headSha = context.prior.artifacts.headCommit;
   try {
-    const details = await port.readHeadCiFailureDetails({ headSha });
-    return details.headSha === headSha ? ciIssueFindingsOf(details.issues) : [];
+    const details = await port.readHeadCiFailureDetails({ headSha, forFixRound: true });
+    if (details.headSha !== headSha) {
+      return [];
+    }
+    const failedChecks = (details.failedChecks ?? []).map((name) => (
+      { rule: name, filePath: null, line: null, message: 'this check failed' }
+    ));
+    const issues = details.issues.slice(0, MAX_CI_ISSUE_FINDINGS - Math.min(failedChecks.length, 1));
+    return ciIssueFindingsOf([...issues, ...failedChecks]);
   } catch {
     return [];
   }

@@ -45,6 +45,7 @@ const PROSE = '# Task\n\nExample.\n';
 const MANIFEST = JSON.stringify({ acceptanceChecks: ['check-1'], acceptanceSpec: { commands: [{ argv: ['corepack', 'yarn', 'test'] }] } });
 const CHANGED_FILE = 'packages/mine/src/changed.ts';
 const UNCHANGED_FILE = 'packages/other/src/unchanged.ts';
+const OWNED_UNCHANGED_FILE = 'packages/mine/src/unchanged.ts';
 
 type Found = Pick<ReviewReceiptRecord['findings'][number], 'severity' | 'filePath'>;
 const OUTSIDE: Found = { severity: 'major', filePath: UNCHANGED_FILE };
@@ -154,7 +155,7 @@ async function mergingRun(options: Options) {
     artifactPort: {
       readChangedPaths: async () => (options.scopeUnreadable === true ? null : [CHANGED_FILE]),
       readFileLineCount: async () => 100,
-      readTrackedPaths: async () => [CHANGED_FILE, UNCHANGED_FILE],
+      readTrackedPaths: async () => [CHANGED_FILE, UNCHANGED_FILE, OWNED_UNCHANGED_FILE],
       readBriefManifest: async () => MANIFEST,
       readBriefFile: async () => PROSE,
       verifyArtifactManifest: async () => ({ outcome: 'sealed' }),
@@ -268,6 +269,7 @@ describe('the premerge status after a failed pre-merge review whose findings are
 
   it.each<[string, Omit<Options, 'found'>, readonly Found[], string]>([
     ['one finding is in scope', {}, [OUTSIDE, { severity: 'major', filePath: CHANGED_FILE }], 'review-failed'],
+    ['a finding is on an owned file the lane did not change', {}, [OUTSIDE, { severity: 'major', filePath: OWNED_UNCHANGED_FILE }], 'review-failed'],
     ['a finding names no file', {}, [{ severity: 'major', filePath: null }], 'review-failed'],
     ['the lane\'s changed files cannot be read', { scopeUnreadable: true }, [OUTSIDE], 'review-failed'],
     ['the store refuses the scope record', { recordRefused: true }, [OUTSIDE], 'review-failed'],

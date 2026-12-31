@@ -8,6 +8,8 @@
  * cancelled, stale, timed-out or unreadable context, a failing status context, a truncated page or a context
  * not on the allowlist reads `unknown` (a complete failed non-allowlisted check run reads `other`), and either
  * parks as before.
+ * A read for a fix round lists what failed so far whatever the class: the issues of the failed quality
+ * checks and the names of the other red checks, both from the same rollup, also while other checks still run.
  * `rerunFailedJobsOnce` is the one write: it asks the forge to rerun the failed jobs of a completed first attempt.
  * When the request names a positive-integer pull request and the class is `quality-only` or `pending`, the answer
  * also says whether a failing quality check is required there, and whether its annotations hit lines the pull
@@ -26,6 +28,7 @@ import { createCodec } from '@fleet/shared';
 import type { GhInvocationResult } from './ForgeActionAdapter.adapter.js';
 import { isValidRepositorySegment } from './gh-repository-ref.js';
 import {
+  MAX_CI_FAILED_CHECKS,
   MAX_CI_QUALITY_ISSUES,
   type CiFailureClass,
   type CiFailureDetailsPort,
@@ -637,6 +640,48 @@ async function collectQualityIssues(
   return issues.slice(0, MAX_CI_QUALITY_ISSUES);
 }
 
+/** The rollup contexts of one head, asked with the pull request number when there is one; a refused call is not ok. */
+async function readRollup(
+  runGh: (args: readonly string[], timeoutMs?: number) => Promise<GhInvocationResult>,
+  owner: string,
+  repo: string,
+  headSha: string,
+  pullRequest: number | null,
+  timeoutMs: number,
+): Promise<ContextRead> {
+  const query = pullRequest === null ? CONTEXTS_QUERY : CONTEXTS_QUERY_WITH_PR;
+  const listed = await runGh(
+    [
+      'api', 'graphql', '-f', `query=${query}`, '-f', `owner=${owner}`, '-f', `repo=${repo}`, '-f', `oid=${headSha}`,
+      ...(pullRequest === null ? [] : ['-F', `pr=${pullRequest}`]),
+    ],
+    timeoutMs,
+  );
+  return listed.exitCode === 0 ? contextsOf(listed.stdout) : { ok: false };
+}
+
+/** The same calls, but a throw reads as a refused call, so what was already read is kept. */
+function refusingOnThrow(
+  runGh: (args: readonly string[], timeoutMs?: number) => Promise<GhInvocationResult>,
+): (args: readonly string[], timeoutMs?: number) => Promise<GhInvocationResult> {
+  return async (args, timeoutMs) => {
+    try {
+      return await runGh(args, timeoutMs);
+    } catch {
+      return { exitCode: 1, stdout: '', stderr: '' };
+    }
+  };
+}
+
+/** The names of the red contexts that are not a failed quality check: cleaned, without repeats, bounded; no field when there is none. */
+function failedChecksField(contexts: readonly ContextFact[], isQuality: (context: ContextFact) => boolean): { readonly failedChecks?: readonly string[] } {
+  const names = contexts
+    .filter((context) => context.red && !(context.failed && isQuality(context)))
+    .map((context) => cleanText(context.name, MAX_RULE_CHARS))
+    .filter((name) => name !== '');
+  return names.length > 0 ? { failedChecks: [...new Set(names)].slice(0, MAX_CI_FAILED_CHECKS) } : {};
+}
+
 /** The only failed conditions that rate the pull request's new code without annotating a line. */
 const RATING_CONDITIONS: ReadonlySet<string> = new Set([
   'Maintainability Rating on New Code',
@@ -952,7 +997,7 @@ async function rerunFirstAttempt(
 export class CiFailureDetailsAdapter implements CiFailureDetailsPort {
   constructor(private readonly options: CiFailureDetailsAdapterOptions = {}) {}
 
-  async readHeadCiFailureDetails({ headSha, pullRequestNumber }: ReadHeadCiFailureDetailsRequest): Promise<HeadCiFailureDetails> {
+  async readHeadCiFailureDetails({ headSha, pullRequestNumber, forFixRound }: ReadHeadCiFailureDetailsRequest): Promise<HeadCiFailureDetails> {
     const unknown: HeadCiFailureDetails = { headSha, failureClass: 'unknown', issues: [] };
     const { owner, repo, runGh } = this.options;
     if (!HEAD_PATTERN.test(headSha) || runGh === undefined || !isValidRepositorySegment(owner) || !isValidRepositorySegment(repo)) {
@@ -968,39 +1013,24 @@ export class CiFailureDetailsAdapter implements CiFailureDetailsPort {
       context.kind === 'check-run' && (names.includes(context.name) || (context.appSlug !== '' && slugs.includes(context.appSlug)));
     let classified: { readonly classification: 'quality-only' | 'pending'; readonly issues: readonly CiQualityIssue[] } | null = null;
     try {
-      const listed = await runGh(
-        [
-          'api',
-          'graphql',
-          '-f',
-          `query=${pullRequest === null ? CONTEXTS_QUERY : CONTEXTS_QUERY_WITH_PR}`,
-          '-f',
-          `owner=${owner}`,
-          '-f',
-          `repo=${repo}`,
-          '-f',
-          `oid=${headSha}`,
-          ...(pullRequest === null ? [] : ['-F', `pr=${pullRequest}`]),
-        ],
-        timeoutMs,
-      );
-      if (listed.exitCode !== 0) {
-        return unknown;
-      }
-      const read = contextsOf(listed.stdout);
+      const read = await readRollup(runGh, owner, repo, headSha, pullRequest, timeoutMs);
       if (!read.ok) {
         return unknown;
       }
       const classification = classifyContexts(read.contexts, isQuality);
+      const failedQuality = read.contexts.filter((context) => context.failed && isQuality(context));
+      if (forFixRound === true) {
+        const issues = await collectQualityIssues(failedQuality, refusingOnThrow(runGh), owner, repo, timeoutMs);
+        return { headSha, failureClass: classification, issues, ...failedChecksField(read.contexts, isQuality) };
+      }
       if (classification !== 'quality-only' && classification !== 'pending') {
         return { headSha, failureClass: classification, issues: [] };
       }
-      const failedQuality = read.contexts.filter((context) => context.failed && isQuality(context));
       classified = { classification, issues: [] };
       const issues =
         classification === 'pending'
           ? []
-          : await collectQualityIssues(read.contexts.filter((context) => context.failed), runGh, owner, repo, timeoutMs);
+          : await collectQualityIssues(failedQuality, runGh, owner, repo, timeoutMs);
       classified = { classification, issues };
       if (!asksAboutPullRequest) {
         return { headSha, failureClass: classification, issues };
