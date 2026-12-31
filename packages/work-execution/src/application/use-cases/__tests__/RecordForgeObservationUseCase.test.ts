@@ -352,7 +352,7 @@ describe('RecordForgeObservationUseCase', () => {
     }
   });
 
-  it('leaves a final merge item alone, and reports an older named read, against the real installation', async () => {
+  it('leaves a final merge item alone for a later and for an older read, against the real installation', async () => {
     const closedFirst = installation();
     await closedFirst.waitForMerge(3);
     expect(await closedFirst.sync(forge([pull(3, 'closed')]).port, T1).execute({})).toMatchObject({
@@ -380,11 +380,137 @@ describe('RecordForgeObservationUseCase', () => {
       outcome: 'recorded', repositories: [{ mergeRecords: 1, ownerItems: 1 }],
     });
     const older = forge([], [pull(3, 'closed')]);
-    expect(await stale.sync(older.port, T1).execute({ pr: { repository: REPO, number: 3 } })).toMatchObject({
-      outcome: 'unavailable',
-      repositories: [{ mergeRecords: 0, ownerItems: 0, problems: ['observation-conflict'] }],
+    expect(await stale.sync(older.port, T1).execute({ pr: { repository: REPO, number: 3 } })).toEqual({
+      outcome: 'recorded',
+      repositories: [report()],
     });
     expect(await stale.item()).toMatchObject({ state: 'closed', resolution: { kind: 'merged', observedAtIso: T2 } });
+  });
+
+  it('keeps a stored merged pull request when a later named read says open or closed', async () => {
+    const home = installation();
+    await home.waitForMerge(3);
+    expect(await home.sync(forge([pull(3, 'merged')]).port, T1).execute({})).toMatchObject({
+      outcome: 'recorded', repositories: [{ mergeRecords: 1, ownerItems: 1 }],
+    });
+    const stored = await home.observations.findObservation(PROJECT, REPO);
+    expect(stored?.pullRequests).toEqual([expect.objectContaining({ number: 3, state: 'merged' })]);
+
+    for (const state of ['open', 'closed'] as const) {
+      const source = forge([], [pull(3, state)]);
+      const result = await home.sync(source.port, T2).execute({ pr: { repository: REPO, number: 3 } });
+      expect(result, state).toEqual({ outcome: 'recorded', repositories: [report()] });
+      expect(source.reads).toEqual([3]);
+    }
+    // The stored merge stays exactly as it is, and the read reached nothing else.
+    expect(await home.observations.findObservation(PROJECT, REPO)).toEqual(stored);
+    expect(await home.mergeRecords.listMergeRecords()).toEqual([
+      expect.objectContaining({ number: 3, mergedAtIso: MERGED_AT, firstSeenAtIso: T1 }),
+    ]);
+    expect(await home.item()).toMatchObject({ state: 'closed', resolution: { kind: 'merged', observedAtIso: T1 } });
+  });
+
+  it('leaves an unavailable observation in place and still applies the named read', async () => {
+    const home = installation();
+    await home.waitForMerge(3);
+    expect(await home.sync(forge('unavailable').port, T1).execute({})).toMatchObject({
+      outcome: 'unavailable', repositories: [{ problems: ['forge-read-unavailable'] }],
+    });
+    const stored = await home.observations.findObservation(PROJECT, REPO);
+    expect(stored).toMatchObject({ outcome: 'unavailable', readAtIso: T1, pullRequests: [] });
+
+    const source = forge([], [pull(3, 'merged')]);
+    expect(await home.sync(source.port, T2).execute({ pr: { repository: REPO, number: 3 } })).toEqual({
+      outcome: 'recorded', repositories: [report({ mergeRecords: 1, ownerItems: 1 })],
+    });
+    // The failed listing stays visible; the next full sync replaces it.
+    expect(await home.observations.findObservation(PROJECT, REPO)).toEqual(stored);
+    expect(await home.mergeRecords.findMergeRecord(REPO, 3)).toMatchObject({ mergedAtIso: MERGED_AT });
+    expect(await home.item()).toMatchObject({ state: 'closed', resolution: { kind: 'merged', observedAtIso: T2 } });
+
+    const older = installation();
+    await older.waitForMerge(3);
+    await older.sync(forge('unavailable').port, T2).execute({});
+    const olderStored = await older.observations.findObservation(PROJECT, REPO);
+    expect(await older.sync(forge([], [pull(3, 'merged')]).port, T1).execute({ pr: { repository: REPO, number: 3 } })).toEqual({
+      outcome: 'unavailable',
+      reason: 'sync-incomplete',
+      repositories: [report({ problems: ['observation-conflict'] })],
+    });
+    expect(await older.observations.findObservation(PROJECT, REPO)).toEqual(olderStored);
+    expect(await older.mergeRecords.listMergeRecords()).toEqual([]);
+    expect(await older.item()).toMatchObject({ state: 'open', resolution: null });
+  });
+
+  it.each([
+    ['open', { mergeRecords: 1, ownerItems: 1 }],
+    ['merged', { mergeRecords: 0, ownerItems: 0 }],
+  ] as const)('keeps the merge a named read saw when a full sync stores %s before it is applied', async (state, counts) => {
+    const home = installation();
+    await home.waitForMerge(3);
+    await home.sync(forge('unavailable').port, T1).execute({});
+    let raced = false;
+    const observations = {
+      findObservation: async (projectId: string, repository: string) => {
+        const found = await home.observations.findObservation(projectId, repository);
+        if (!raced) {
+          // The named read holds the failed listing; the full sync finishes before the read is applied.
+          raced = true;
+          await home.sync(forge([pull(3, state)]).port, T3).execute({});
+        }
+        return found;
+      },
+      saveObservation: (request: Parameters<typeof home.observations.saveObservation>[0]) =>
+        home.observations.saveObservation(request),
+    };
+    const named = home.sync(forge([], [pull(3, 'merged')]).port, T2, { observations });
+    expect(await named.execute({ pr: { repository: REPO, number: 3 } })).toEqual({
+      outcome: 'recorded', repositories: [report(counts)],
+    });
+    expect(raced).toBe(true);
+    expect(await home.observations.findObservation(PROJECT, REPO)).toMatchObject({ readAtIso: T3, outcome: 'read' });
+    expect(await home.mergeRecords.listMergeRecords()).toEqual([
+      expect.objectContaining({ number: 3, mergedAtIso: MERGED_AT }),
+    ]);
+    expect(await home.item()).toMatchObject({ state: 'closed', resolution: { kind: 'merged' } });
+  });
+
+  it('applies the newer stored state after an older open read over an unavailable listing', async () => {
+    const home = installation();
+    await home.waitForMerge(3);
+    await home.sync(forge('unavailable').port, T1).execute({});
+    let raced = false;
+    const ownerItems = {
+      observePullRequest: async (request: ObservePullRequestItemRequest) => {
+        if (!raced) {
+          raced = true;
+          // The full sync has stored its observation but has not reached the owner items yet.
+          const notYet = { observePullRequest: async () => ({ outcome: 'unchanged' as const }) };
+          await home.sync(forge([pull(3, 'merged')]).port, T3, { ownerItems: notYet }).execute({});
+        }
+        return home.ownerItems.observePullRequest(request);
+      },
+    };
+    const named = home.sync(forge([], [pull(3, 'open')]).port, T2, { ownerItems });
+    expect(await named.execute({ pr: { repository: REPO, number: 3 } })).toEqual({
+      outcome: 'recorded', repositories: [report({ ownerItems: 1 })],
+    });
+    expect(await home.item()).toMatchObject({ state: 'closed', resolution: { kind: 'merged', observedAtIso: T3 } });
+  });
+
+  it('stores the named read as the whole observation when nothing was stored', async () => {
+    const home = installation();
+    const source = forge([], [pull(3, 'open')]);
+    expect(await home.sync(source.port, T1).execute({ pr: { repository: REPO, number: 3 } })).toEqual({
+      outcome: 'recorded', repositories: [report()],
+    });
+    const stored = await home.observations.findObservation(PROJECT, REPO);
+    expect(stored).toMatchObject({ readAtIso: T1, outcome: 'read' });
+    // The named read is the whole observation: it carries no title and no CI state.
+    expect(stored?.pullRequests).toEqual([
+      expect.objectContaining({ number: 3, state: 'open', title: null, ciState: 'unknown' }),
+    ]);
+    expect(source.listings).toEqual([]);
   });
 
   it('reads only the named pull request and keeps the other stored pull requests', async () => {

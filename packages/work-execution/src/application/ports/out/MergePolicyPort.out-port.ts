@@ -53,6 +53,8 @@ export interface MergePolicyDaemonSettings {
   readonly stallAfterMinutes?: number;
   /** PT1b1: `policy.daemon.autoResumeMax` (0..32); absent on a source resolved before PT1b1. */
   readonly autoResumeMax?: number;
+  /** Only `live` opts in to settling the merge queue after a completed merge pass; absent means off. */
+  readonly settleMergeQueue?: 'live';
 }
 
 /** What the installation seam hands the adapter; the adapter re-validates it before trusting it. */

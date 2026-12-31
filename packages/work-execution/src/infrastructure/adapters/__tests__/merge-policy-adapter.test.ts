@@ -117,6 +117,24 @@ describe('MergePolicyAdapter', () => {
     expect(absent.outcome === 'known' && 'autoResumeMax' in absent.daemon).toBe(false);
   });
 
+  it('accepts an optional settle mode and reads an unusable one as off', async () => {
+    const daemon = { intervalSeconds: 60, budgetSeconds: 45, settleSeconds: 20, chainRefresh: 'shadow' };
+    const live = await adapterFor(() => resolved({ daemon: { ...daemon, settleMergeQueue: 'live' } })).readMergePolicy();
+    expect(live).toMatchObject({ outcome: 'known', daemon: { settleMergeQueue: 'live' } });
+    for (const bad of ['off', 'shadow', 'LIVE', '', null, true, 1, {}, []]) {
+      const answer = await adapterFor(() => resolved({ daemon: { ...daemon, settleMergeQueue: bad } })).readMergePolicy();
+      expect(answer.outcome).toBe('known');
+      if (answer.outcome === 'known') {
+        expect(Object.hasOwn(answer.daemon, 'settleMergeQueue')).toBe(false);
+      }
+    }
+    const absent = await adapterFor(() => resolved()).readMergePolicy();
+    expect(absent.outcome === 'known' && 'settleMergeQueue' in absent.daemon).toBe(false);
+    expect(
+      await adapterFor(() => resolved({ daemon: { ...daemon, settleMergeQueue: 'live', unexpected: true } })).readMergePolicy(),
+    ).toEqual(installationInvalid);
+  });
+
   it('readMergePolicy answers known with zero repositories when none is configured', async () => {
     const answer = await adapterFor(() => resolved({ repositories: [] })).readMergePolicy();
     expect(answer).toMatchObject({ outcome: 'known', repositories: [] });
