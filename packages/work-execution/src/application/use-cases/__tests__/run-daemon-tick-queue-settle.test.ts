@@ -463,6 +463,7 @@ describe('merge-pass queue settlement', () => {
     expect(h.lease.renewals).toHaveLength(1);
     expect(h.lease.renewals[0].scope).toBe(`merge/${DIGEST_A}`);
     expect(h.lease.renewals[0].holderId).toBe(TICK_A);
+    expect(Date.parse(h.lease.renewals[0].leaseUntilIso) - Date.parse(NOW)).toBeGreaterThanOrEqual(90_000);
 
     // A settlement that answered leaves the lease release as it was.
     const answered = makeHarness({ settle: new FakeSettle(), mergePassResult: completedPass() });

@@ -465,9 +465,12 @@ interface SettlementOutcome {
  * existing lease. Never throws; a refusal, a malformed or late answer yields
  * `queue-settle-refused`, and an unreadable deadline yields no reason code.
  * A call that does not answer before its window is left running (it cannot be
- * cancelled), so the answer says that it is still in flight: the caller keeps
- * the lease, and a queue transition it may still write cannot land after the
- * lease was released.
+ * cancelled), so the answer says that it is still in flight and the caller
+ * keeps the lease, as it does for a merge pass that timed out.
+ * The hold only avoids overlapping work; a late write is safe without it. The
+ * queue store starts no transition after the request deadline, waits a bounded
+ * time for its file lock, and compares the row's revision inside that lock: a
+ * row that anyone else moved in the meantime stays as they left it.
  */
 async function settleQueueForPass(
   settle: Pick<SettleMergeQueueUseCase, 'settleMergeQueue'>,
@@ -1334,10 +1337,9 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
       const timedOutAtIso = ctx.clock();
       await this.extendTimedOutLease(ctx, job.leaseScope, taken.fence, timedOutAtIso);
     } else if (job instanceof MergePassJob && job.settlementInFlight) {
-      // A settlement that did not answer in time is still running and may
-      // still write a queue transition: the lease is held (and extended) instead
-      // of released, so no other tick can act on this repository while that
-      // write lands.
+      // A settlement that did not answer in time may still write one queue
+      // transition: hold the lease for the usual time after a timeout. A write
+      // later than that is still decided by the store's revision check.
       await this.extendTimedOutLease(ctx, job.leaseScope, taken.fence, ctx.clock());
     } else {
       const released = await this.releaseLease(ctx, job.leaseScope, taken.fence);
