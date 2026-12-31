@@ -235,6 +235,7 @@ export * from "./StallAttentionAdapter.adapter.js";
 export * from "./state-files.js";
 export * from "./StatusPublication.helper.js";
 export * from "./StatusRebuildSource.helper.js";
+export * from "./StopWhenRepositoryAdapter.adapter.js";
 export * from "./SystemdUserConductorSupervisorAdapter.adapter.js";
 export * from "./SystemdUserSchedulerAdapter.adapter.js";
 export * from "./TelemetryDispositionAdapter.adapter.js";
