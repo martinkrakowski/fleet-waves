@@ -57,7 +57,10 @@ interface Setup {
   readonly load?: () => Promise<SeatHealthLoadResult>;
   readonly saved?: () => Promise<SeatHealthSaveResult>;
   readonly listAll?: 'per-attempt-only' | 'absent' | 'throws';
+  readonly listAttempts?: 'throws';
   readonly attemptReads?: 'throw';
+  readonly throwingAttemptIds?: readonly string[];
+  readonly throwingJournalAttemptIds?: readonly string[];
 }
 
 function setUp(setup: Setup) {
@@ -67,25 +70,32 @@ function setUp(setup: Setup) {
   const load = vi.fn(setup.load ?? (async (): Promise<SeatHealthLoadResult> => ({ outcome: 'ok', state })));
   const save = vi.fn(async (_revision: number, _next: Pick<SeatHealthState, 'marks' | 'cleared'>): Promise<SeatHealthSaveResult> =>
     setup.saved === undefined ? { outcome: 'saved' } : setup.saved());
-  const listJournalEntriesForAttempt = vi.fn(async (id: string) => entries.filter((entry) => entry.attemptId === id));
+  const listJournalEntriesForAttempt = vi.fn(async (id: string) => {
+    if (setup.throwingJournalAttemptIds?.includes(id)) throw new Error('journal');
+    return entries.filter((entry) => entry.attemptId === id);
+  });
   const listAllJournalEntries = async () => {
     if (setup.listAll === 'throws') throw new Error('journal');
     return setup.listAll === 'per-attempt-only'
       ? ({ outcome: 'per-attempt-only' } as const)
       : ({ outcome: 'listed', entries } as const);
   };
+  const findAttemptById = vi.fn(async (id: string): Promise<AttemptRecord | null> => {
+    if (setup.attemptReads === 'throw' || setup.throwingAttemptIds?.includes(id)) throw new Error('attempts');
+    return attempts.find((entry) => entry.id === id) ?? null;
+  });
   const useCase = new RefreshSeatHealthUseCase({
     store: { load, save },
     journal: { listJournalEntriesForAttempt, ...(setup.listAll === 'absent' ? {} : { listAllJournalEntries }) },
     attempts: {
-      findAttemptById: async (id) => {
-        if (setup.attemptReads === 'throw') throw new Error('attempts');
-        return attempts.find((entry) => entry.id === id) ?? null;
+      findAttemptById,
+      listAllAttempts: async () => {
+        if (setup.listAttempts === 'throws') throw new Error('attempts');
+        return attempts;
       },
-      listAllAttempts: async () => attempts,
     },
   });
-  return { refresh: (nowIso = NOW) => useCase.refresh({ nowIso }), save, listJournalEntriesForAttempt };
+  return { refresh: (nowIso = NOW) => useCase.refresh({ nowIso }), save, listJournalEntriesForAttempt, findAttemptById };
 }
 
 const twoRefusals = [refusal('one', 20), refusal('two', 5)];
@@ -198,11 +208,78 @@ describe('RefreshSeatHealthUseCase', () => {
     }
   });
 
+  it('saves a new mark when the stored marks are already at the cap', async () => {
+    const afterNow = new Date(Date.parse(NOW) + 1000).toISOString();
+    const existing = Array.from({ length: 128 }, (_, index) =>
+      mark(`other|opencode@host-${String(index).padStart(3, '0')}`, { markedAtIso: afterNow }),
+    );
+    const run = setUp({ entries: twoRefusals, state: { marks: existing } });
+    expect(await run.refresh()).toEqual({ outcome: 'marked', added: [KEY] });
+    expect(run.save).toHaveBeenCalledTimes(1);
+    const [revision, next] = run.save.mock.calls[0]!;
+    expect(revision).toBe(REVISION);
+    expect(next.marks).toHaveLength(128);
+    expect(next.cleared).toEqual([]);
+    expect(next.marks).toContainEqual({ key: KEY, markedAtIso: NOW, code: 'provider-billing', lastProbeAtIso: null });
+    expect(next.marks.map(({ key }) => key)).not.toContain(existing[0]!.key);
+    expect(next.marks.map(({ key }) => key)).toContain(existing[127]!.key);
+
+    const keys = Array.from({ length: 129 }, (_, index) => `p${String(index).padStart(3, '0')}|opencode@host-a`);
+    const many = keys.map((_, index) =>
+      attempt(`a-${index}`, runnerOf({ model: `p${String(index).padStart(3, '0')}/one` })),
+    );
+    const manyRun = setUp({ attempts: many, entries: many.flatMap(({ id }) => [refusal(id, 5), refusal(id, 10)]) });
+    expect(await manyRun.refresh()).toEqual({ outcome: 'marked', added: keys.slice(1) });
+    expect(manyRun.save).toHaveBeenCalledTimes(1);
+    expect(manyRun.save.mock.calls[0]![1].marks.map(({ key }) => key)).toEqual(keys.slice(1));
+  });
+
+  it('marks the other keys when one attempt cannot be read', async () => {
+    const otherKey = 'other|opencode@host-a';
+    const attempts = [attempt('bad'), attempt('good', runnerOf({ model: 'other/one' }))];
+    const entries = [refusal('bad', 20), refusal('good', 20), refusal('good', 5)];
+
+    const throwingRead = setUp({ entries, attempts, throwingAttemptIds: ['bad'] });
+    expect(await throwingRead.refresh()).toEqual({ outcome: 'marked', added: [otherKey] });
+    expect(throwingRead.save).toHaveBeenCalledTimes(1);
+    expect(throwingRead.findAttemptById.mock.calls).toEqual([['bad'], ['good']]);
+
+    const throwingJournal = setUp({
+      listAll: 'per-attempt-only',
+      entries,
+      attempts,
+      throwingJournalAttemptIds: ['bad'],
+    });
+    expect(await throwingJournal.refresh()).toEqual({ outcome: 'marked', added: [otherKey] });
+    expect(throwingJournal.save).toHaveBeenCalledTimes(1);
+
+    // One unreadable attempt next to one readable one stays unchanged, not unreadable.
+    const alone = setUp({ entries: [refusal('bad', 20), refusal('good', 5)], attempts, throwingAttemptIds: ['bad'] });
+    expect(await alone.refresh()).toEqual({ outcome: 'unchanged', added: [] });
+    expect(alone.save).not.toHaveBeenCalled();
+    const aloneJournal = setUp({
+      listAll: 'per-attempt-only',
+      entries: [refusal('bad', 20)],
+      attempts,
+      throwingJournalAttemptIds: ['bad'],
+    });
+    expect(await aloneJournal.refresh()).toEqual({ outcome: 'unchanged', added: [] });
+    expect(aloneJournal.save).not.toHaveBeenCalled();
+    expect(aloneJournal.findAttemptById).not.toHaveBeenCalled();
+  });
+
   it('reports an unreadable journal and marks nothing', async () => {
-    for (const setup of [{ listAll: 'throws' }, { attemptReads: 'throw' }] as const) {
+    const setups: Setup[] = [
+      { listAll: 'throws' },
+      { attemptReads: 'throw' },
+      { listAll: 'per-attempt-only', listAttempts: 'throws' },
+      { listAll: 'per-attempt-only', throwingJournalAttemptIds: ['one', 'two'] },
+      { listAll: 'absent', throwingJournalAttemptIds: ['one', 'two'] },
+    ];
+    for (const setup of setups) {
       const run = setUp({ ...setup, entries: twoRefusals });
-      expect(await run.refresh()).toEqual({ outcome: 'refused', reason: 'journal-unreadable' });
-      expect(run.save).not.toHaveBeenCalled();
+      expect(await run.refresh(), JSON.stringify(setup)).toEqual({ outcome: 'refused', reason: 'journal-unreadable' });
+      expect(run.save, JSON.stringify(setup)).not.toHaveBeenCalled();
     }
   });
 

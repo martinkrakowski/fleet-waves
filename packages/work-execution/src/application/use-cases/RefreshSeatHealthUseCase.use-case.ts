@@ -13,6 +13,7 @@ import {
   unhealthyKeysOf,
   type SeatRefusal,
 } from '../../domain/seat-health.js';
+import { SEAT_HEALTH_MAX_MARKS } from '../ports/out/SeatHealthStorePort.out-port.js';
 import type {
   RefreshSeatHealthPort,
   RefreshSeatHealthRefusalReason,
@@ -44,6 +45,28 @@ export interface RefreshSeatHealthDependencies {
 }
 
 const refused = (reason: RefreshSeatHealthRefusalReason): RefreshSeatHealthResult => ({ outcome: 'refused', reason });
+
+/** One attempt whose read threw: distinct from a known absence, never cached as `null`. */
+const UNREADABLE = Symbol('unreadable-attempt');
+
+/** New marks take precedence over stored ones; at most the cap survive, in their original relative order. */
+function cappedMarks(
+  existing: readonly SeatHealthMark[],
+  added: readonly SeatHealthMark[],
+): SeatHealthMark[] {
+  if (existing.length + added.length <= SEAT_HEALTH_MAX_MARKS) {
+    return [...existing, ...added];
+  }
+  const keptAdded = added.slice(-SEAT_HEALTH_MAX_MARKS);
+  const room = SEAT_HEALTH_MAX_MARKS - keptAdded.length;
+  const keptExisting = existing
+    .map((mark, index) => ({ mark, index, atMs: parseIsoInstantMs(mark.markedAtIso) ?? Number.NEGATIVE_INFINITY }))
+    .sort((left, right) => left.atMs - right.atMs || left.index - right.index)
+    .slice(-room)
+    .sort((left, right) => left.index - right.index)
+    .map(({ mark }) => mark);
+  return [...keptExisting, ...keptAdded];
+}
 
 function countedCodeOf(entry: ActionJournalEntryRecord): CountedCode | null {
   if (entry.action !== 'dispatch' || entry.status !== 'refused') {
@@ -89,9 +112,11 @@ export class RefreshSeatHealthUseCase implements RefreshSeatHealthPort {
     const marks = added.map(
       (key): SeatHealthMark => ({ key, markedAtIso: nowIso, code: newestCodeOf(refusals, key), lastProbeAtIso: null }),
     );
-    const saved = await this.save(state, [...state.marks, ...marks]);
+    const kept = cappedMarks(state.marks, marks);
+    const saved = await this.save(state, kept);
     if (saved.outcome === 'saved') {
-      return { outcome: 'marked', added };
+      const keys = new Set(kept.map((mark) => mark.key));
+      return { outcome: 'marked', added: added.filter((key) => keys.has(key)) };
     }
     return refused(saved.reason === 'stale' ? 'stale' : 'write-failed');
   }
@@ -113,26 +138,37 @@ export class RefreshSeatHealthUseCase implements RefreshSeatHealthPort {
     }
   }
 
-  /** The counted refusals of the window, each under the key of the seat that was asked. Throws on an unreadable read. */
+  /** The counted refusals of the window, each under the key of the seat that was asked. Throws when all needed reads fail. */
   private async refusalsUpTo(nowIso: string): Promise<CountedRefusal[]> {
     const nowMs = parseIsoInstantMs(nowIso);
     if (nowMs === null) {
       return [];
     }
-    const keyByAttempt = new Map<string, string | null>();
+    const keyByAttempt = new Map<string, string | null | typeof UNREADABLE>();
     const refusals: CountedRefusal[] = [];
+    let readAttempts = 0;
+    let failedAttempts = 0;
     for (const entry of await this.entriesUpTo(nowMs)) {
       const code = countedCodeOf(entry);
       if (code === null || !isInWindow(entry.recordedAtIso, nowMs)) {
         continue;
       }
       if (!keyByAttempt.has(entry.attemptId)) {
-        keyByAttempt.set(entry.attemptId, await this.keyOfAttempt(entry.attemptId));
+        try {
+          keyByAttempt.set(entry.attemptId, await this.keyOfAttempt(entry.attemptId));
+          readAttempts += 1;
+        } catch {
+          keyByAttempt.set(entry.attemptId, UNREADABLE);
+          failedAttempts += 1;
+        }
       }
       const key = keyByAttempt.get(entry.attemptId) ?? null;
-      if (key !== null) {
+      if (key !== null && key !== UNREADABLE) {
         refusals.push({ key, code, atIso: entry.recordedAtIso });
       }
+    }
+    if (readAttempts === 0 && failedAttempts > 0) {
+      throw new Error('journal-unreadable');
     }
     return refusals;
   }
@@ -144,10 +180,20 @@ export class RefreshSeatHealthUseCase implements RefreshSeatHealthPort {
       return listed.entries;
     }
     const entries: ActionJournalEntryRecord[] = [];
+    let readAttempts = 0;
+    let failedAttempts = 0;
     for (const attempt of await this.deps.attempts.listAllAttempts()) {
       if (isInWindow(attempt.updatedAtIso, nowMs)) {
-        entries.push(...(await this.deps.journal.listJournalEntriesForAttempt(attempt.id)));
+        try {
+          entries.push(...(await this.deps.journal.listJournalEntriesForAttempt(attempt.id)));
+          readAttempts += 1;
+        } catch {
+          failedAttempts += 1;
+        }
       }
+    }
+    if (readAttempts === 0 && failedAttempts > 0) {
+      throw new Error('journal-unreadable');
     }
     return entries;
   }

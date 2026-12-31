@@ -13,6 +13,7 @@
 
 import { parseIsoInstantMs } from '@fleet/shared';
 
+import { isSeatInactive } from '../../domain/seat-availability.js';
 import { seatCredentialKeyOf, seatHealthAttentionKind } from '../../domain/seat-health.js';
 import type { SeatCatalogSeat } from '../../domain/seat-selection.js';
 import type {
@@ -98,13 +99,16 @@ function partsOfKey(key: string): KeyParts | null {
   return { provider: key.slice(0, bar), tool: key.slice(bar + 1, at), host: key.slice(at + 1) };
 }
 
-/** The catalogue seat that builds the key on its own host, or `null` when none does. */
+/** The active catalogue seat that builds the key on its own host, or `null` when none does. */
 function seatBuildingKey(
   seats: readonly SeatCatalogSeat[],
   host: string,
   key: string,
+  nowIso: string,
 ): SeatCatalogSeat | null {
-  return seats.find((candidate) => seatCredentialKeyOf(candidate, host) === key) ?? null;
+  return (
+    seats.find((candidate) => !isSeatInactive(candidate, nowIso) && seatCredentialKeyOf(candidate, host) === key) ?? null
+  );
 }
 
 /** One mark a probe may try, with its seat and when it was last probed. */
@@ -116,15 +120,20 @@ interface Candidate {
   readonly lastProbeMs: number | null;
 }
 
-/** The marks a probe may try: opencode keys a catalogue seat builds, outside the cooldown. */
-function candidatesOf(state: SeatHealthState, seats: readonly SeatCatalogSeat[], nowMs: number): Candidate[] {
+/** The marks a probe may try: opencode keys an active catalogue seat builds, outside the cooldown. */
+function candidatesOf(
+  state: SeatHealthState,
+  seats: readonly SeatCatalogSeat[],
+  nowMs: number,
+  nowIso: string,
+): Candidate[] {
   const candidates: Candidate[] = [];
   for (const mark of state.marks) {
     const parts = partsOfKey(mark.key);
     if (parts === null || parts.tool !== PROBE_TOOL) {
       continue;
     }
-    const seat = seatBuildingKey(seats, parts.host, mark.key);
+    const seat = seatBuildingKey(seats, parts.host, mark.key, nowIso);
     if (seat === null) {
       continue;
     }
@@ -168,6 +177,22 @@ async function isAccepted(call: () => Promise<SeatHealthNoticeResult>): Promise<
   }
 }
 
+/** True when this call's clear is already in the store under the given time. */
+function hasClear(state: SeatHealthState, key: string, nowIso: string): boolean {
+  return state.cleared.some((entry) => entry.key === key && entry.clearedAtIso === nowIso);
+}
+
+/** True when the stored mark is still the chosen one, with the probe time this call wrote. */
+function isOwnMark(state: SeatHealthState, chosen: SeatHealthMark, nowIso: string): boolean {
+  const mark = state.marks.find((entry) => entry.key === chosen.key);
+  return (
+    mark !== undefined &&
+    mark.markedAtIso === chosen.markedAtIso &&
+    mark.code === chosen.code &&
+    mark.lastProbeAtIso === nowIso
+  );
+}
+
 export class ProbeSeatHealthUseCase implements ProbeSeatHealthPort {
   constructor(private readonly deps: ProbeSeatHealthDependencies) {}
 
@@ -183,7 +208,7 @@ export class ProbeSeatHealthUseCase implements ProbeSeatHealthPort {
       return refused('catalog-unreadable', notices);
     }
     const nowMs = parseIsoInstantMs(nowIso);
-    const chosen = nowMs === null ? null : oldestOf(candidatesOf(state, seats, nowMs));
+    const chosen = nowMs === null ? null : oldestOf(candidatesOf(state, seats, nowMs, nowIso));
     if (chosen === null) {
       return { outcome: 'none', notices };
     }
@@ -195,7 +220,7 @@ export class ProbeSeatHealthUseCase implements ProbeSeatHealthPort {
     // The save went through on the revision read, so the next one is this call's own.
     const ownRevision = state.revision + 1;
     const answer = await this.runProbe(chosen);
-    const isCleared = answer.outcome === 'started' && (await this.clear(chosen.mark.key, ownRevision, nowIso));
+    const isCleared = answer.outcome === 'started' && (await this.clear(chosen, nowIso));
     const last = await this.settle(known, settledRevision === null ? null : ownRevision);
     return { outcome: isCleared ? 'cleared' : 'probed', key: chosen.mark.key, notices: last.notices };
   }
@@ -297,25 +322,56 @@ export class ProbeSeatHealthUseCase implements ProbeSeatHealthPort {
   }
 
   /**
-   * Removes the mark, only on the revision this call saved itself: a mark cleared and set again
-   * meanwhile can look the same, and it must stay. True when the store holds the clear.
+   * Removes the mark after a started probe, retrying through revisions other writers advanced.
+   * True when the store holds this call's clear.
    */
-  private async clear(key: string, ownRevision: number, nowIso: string): Promise<boolean> {
-    const state = await this.loadState();
-    if (state?.revision !== ownRevision) {
-      return false;
+  private async clear(chosen: Candidate, nowIso: string): Promise<boolean> {
+    const { key } = chosen.mark;
+    for (let round = 0; round < MAX_SETTLE_ROUNDS; round += 1) {
+      const state = await this.loadState();
+      if (state === null) {
+        return false;
+      }
+      const isCleared = hasClear(state, key, nowIso);
+      const mark = state.marks.find((entry) => entry.key === key);
+      if (mark === undefined) {
+        return isCleared;
+      }
+      // A mark cleared and set again meanwhile can look the same, and it must stay.
+      if (isCleared || !isOwnMark(state, chosen.mark, nowIso)) {
+        return false;
+      }
+      const marks = state.marks.filter((entry) => entry.key !== key);
+      const cleared = [...state.cleared, { key, clearedAtIso: nowIso }];
+      const saved = await this.save(state.revision, { marks, cleared });
+      if (saved === 'saved') {
+        return true;
+      }
+      if (saved === 'stale') {
+        continue;
+      }
+      // A save reported as failed may have been stored.
+      const after = await this.loadState();
+      return after !== null && after.marks.every((entry) => entry.key !== key) && hasClear(after, key, nowIso);
     }
-    const marks = state.marks.filter((mark) => mark.key !== key);
-    const cleared = [...state.cleared, { key, clearedAtIso: nowIso }];
-    if ((await this.save(ownRevision, { marks, cleared })) === 'saved') {
-      return true;
+    await this.restore(chosen, nowIso);
+    return false;
+  }
+
+  /** Puts the earlier probe time back when every clear save lost the revision, so the key is not cooled down. */
+  private async restore(chosen: Candidate, nowIso: string): Promise<void> {
+    const { key } = chosen.mark;
+    for (let round = 0; round < MAX_SETTLE_ROUNDS; round += 1) {
+      const state = await this.loadState();
+      if (state === null || hasClear(state, key, nowIso) || !isOwnMark(state, chosen.mark, nowIso)) {
+        return;
+      }
+      const marks = state.marks.map((mark) =>
+        mark.key === key ? { ...mark, lastProbeAtIso: chosen.mark.lastProbeAtIso } : mark,
+      );
+      if ((await this.save(state.revision, { marks, cleared: state.cleared })) !== 'stale') {
+        return;
+      }
     }
-    // A save reported as failed may have been stored.
-    const after = await this.loadState();
-    return (
-      after !== null &&
-      after.marks.every((mark) => mark.key !== key) &&
-      after.cleared.some((entry) => entry.key === key && entry.clearedAtIso === nowIso)
-    );
   }
 }
