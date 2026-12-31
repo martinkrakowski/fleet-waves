@@ -179,7 +179,7 @@ export interface StartLaneRunDependencies {
    */
   readonly budgetResting?: BudgetRestingResolver;
   /**
-   * SEATHLTH-8: the hosts a seat must not start on when it is reserved afresh.
+   * The hosts a seat must not start on when it is reserved afresh.
    * Asked in `reserveAfresh` only, so a reservation that is already held asks
    * nothing. Absent, a throw, or an answer that is empty: no host is avoided,
    * and the request carries no `avoidHosts` — the choice is as before.
@@ -786,7 +786,7 @@ interface FirstPassChoice {
   readonly firstPassSeats: readonly SeatPlanSeat[];
 }
 
-/** The seat a fresh reservation is for: the chosen seat's model and the seat tool it starts under (SEATHLTH-8). */
+/** The seat a fresh reservation is for: the chosen seat's model and the seat tool it starts under. */
 interface ReserveSeatRef {
   readonly model: string;
   readonly tool: 'opencode' | 'agy';
@@ -3117,9 +3117,9 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
   }
 
   /**
-   * SEATHLTH-8: the hosts the seat is reserved away from, asked in
-   * `reserveAfresh` only. A throw, an absent dependency or an answer that is
-   * empty or not an array is no avoidance, so the request stays as before.
+   * The hosts the seat is reserved away from, asked in `reserveAfresh` only.
+   * A throw, an absent dependency or an answer that is empty or not an array
+   * is no avoidance, so the request stays as before.
    */
   private async avoidedHostsOf(seat: ReserveSeatRef): Promise<{ readonly avoidHosts?: readonly string[] }> {
     const avoidHostsFor = this.deps?.avoidHostsFor;
