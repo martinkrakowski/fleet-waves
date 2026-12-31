@@ -1,6 +1,5 @@
 import { spawn } from 'node:child_process';
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -682,10 +681,23 @@ describe('SystemdUserSchedulerAdapter', () => {
 
   it('answers lock-refused when the lock path cannot be created at all', async () => {
     const dir = makeTempDir();
-    // A unit directory the process cannot write to: creating the lock file is
-    // refused outright — not waited for — and the unit files stay untouched.
+    const lockPath = path.join(dir, SCHEDULER_LOCK_FILE);
+    // The lock file cannot be created at all: the open is refused outright —
+    // not waited for — and the unit files stay untouched. A permission error is
+    // injected rather than set with chmod so the test also holds for root.
+    const realOpen = fsPromises.open.bind(fsPromises);
+    const open = vi.spyOn(fsPromises, 'open').mockImplementation(((
+      target: Parameters<typeof fsPromises.open>[0],
+      ...rest: unknown[]
+    ) => {
+      if (String(target) === lockPath) {
+        const error = new Error('permission denied') as NodeJS.ErrnoException;
+        error.code = 'EACCES';
+        return Promise.reject(error);
+      }
+      return (realOpen as (...args: unknown[]) => Promise<unknown>)(target, ...rest);
+    }) as never);
     const adapter = new SystemdUserSchedulerAdapter({ unitDir: dir, lockTimeoutMs: 60_000 });
-    chmodSync(dir, 0o500);
     try {
       await expect(
         adapter.write({
@@ -706,7 +718,7 @@ describe('SystemdUserSchedulerAdapter', () => {
       expect(existsSync(path.join(dir, DRIVER_SERVICE_UNIT_KEY))).toBe(false);
       expect(existsSync(path.join(dir, DRIVER_TIMER_UNIT_KEY))).toBe(false);
     } finally {
-      chmodSync(dir, 0o700);
+      open.mockRestore();
     }
   });
 

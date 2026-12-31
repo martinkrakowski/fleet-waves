@@ -281,13 +281,21 @@ export class SystemdUserSchedulerAdapter implements DaemonSchedulerPort {
       return unreadable();
     }
     return serializeUnitDir(this.options.unitDir, async () => {
+      let operationStarted = false;
       try {
-        return await withFileLock(this.lockPath(), operation, {
+        return await withFileLock(this.lockPath(), async () => {
+          operationStarted = true;
+          return operation();
+        }, {
           timeoutMs: this.options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS,
           // A unit directory removed since the check above stays removed.
           createParent: false,
         });
       } catch (error) {
+        // An error thrown by the operation itself is not a lock refusal.
+        if (operationStarted) {
+          throw error;
+        }
         // The lock was not taken: the unit files stay untouched and the pair
         // answers unreadable, never half a pair. The refusal is typed — a
         // wait that ran out versus a lock refused outright — and never carries
