@@ -596,8 +596,8 @@ type SeatRun = Awaited<ReturnType<CommandExecutorPort['run']>>;
 /** The refusal code for a seat run that did not produce a usable answer, or null. */
 function classifySeatRun(run: SeatRun | null, maxAnswerBytes: number): BriefAuthorSessionUnavailable | null {
   if (run === null) return 'session-failed';
+  if (run.errorCode === 'timeout' || run.errorCode === 'max-buffer') return 'session-timeout';
   if (run.error !== undefined) {
-    if (run.errorCode === 'timeout' || run.errorCode === 'max-buffer') return 'session-timeout';
     return /timeout|maxBufferBytes/.test(run.error) ? 'session-timeout' : 'session-failed';
   }
   if (run.exitCode !== 0) return 'session-failed';

@@ -315,6 +315,24 @@ describe('BriefAuthoringAdapter seat session', () => {
     expect(await fs.readFile(intentPath, 'utf8')).toBe(intent);
   });
 
+  it('a typed timeout or overrun code without an error description keeps its claim', async () => {
+    for (const errorCode of ['timeout', 'max-buffer'] as const) {
+      const s = await setup();
+      s.executor.seat = {
+        exitCode: null, signal: 'SIGKILL', stdout: '', stderr: '', errorCode,
+      };
+      expect(await adapterFor(s.executor).authorBriefSession(s.request))
+        .toEqual({ outcome: 'unavailable', reason: 'session-timeout' });
+      const intentPath = path.join(s.briefsDir, `${STEM}.intent.json`);
+      const intent = await fs.readFile(intentPath, 'utf8');
+      const next = new FakeExecutor();
+      expect(await adapterFor(next).authorBriefSession(s.request))
+        .toEqual({ outcome: 'unavailable', reason: 'session-failed' });
+      expect(next.seatCalls).toHaveLength(0);
+      expect(await fs.readFile(intentPath, 'utf8')).toBe(intent);
+    }
+  });
+
   it('the pinned-commit check runs git with no network, no hooks and no lazy fetch', async () => {
     const s = await setup();
     await adapterFor(s.executor).authorBriefSession(s.request);
