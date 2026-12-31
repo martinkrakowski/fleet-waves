@@ -85,6 +85,31 @@ describe("View nav P12 sample labels", () => {
     expect(viewNav).toContain("sidebar-badge");
     expect(viewNav).toContain("openTodos !== null");
   });
+
+  it("places Progress directly after Projects in the rail and route facts", () => {
+    const projectsIndex = viewNav.indexOf('href: "/projects"');
+    const progressIndex = viewNav.indexOf('href: "/progress"');
+    const attemptIndex = viewNav.indexOf('href: "/attempt"');
+    expect(projectsIndex).toBeGreaterThan(-1);
+    expect(progressIndex).toBeGreaterThan(projectsIndex);
+    expect(attemptIndex).toBeGreaterThan(progressIndex);
+    expect(viewNav.slice(projectsIndex + 1, progressIndex)).not.toContain('href: "');
+    expect(viewNav.slice(progressIndex + 1, attemptIndex)).not.toContain('href: "');
+    expect(entryText(viewNav, "/progress")).toContain("sample: false");
+
+    const routes = read(SHELL_DIR, "route-facts.ts");
+    const routeProjects = routes.indexOf('href: "/projects"');
+    const routeProgress = routes.indexOf('href: "/progress"');
+    const routeAttempt = routes.indexOf('href: "/attempt"');
+    expect(routeProjects).toBeGreaterThan(-1);
+    expect(routeProgress).toBeGreaterThan(routeProjects);
+    expect(routeAttempt).toBeGreaterThan(routeProgress);
+    expect(routes.slice(routeProjects + 1, routeProgress)).not.toContain('href: "');
+    expect(routes.slice(routeProgress + 1, routeAttempt)).not.toContain('href: "');
+    expect(routes.slice(routeProgress, routes.indexOf("},", routeProgress))).toContain(
+      "sample: false",
+    );
+  });
 });
 
 /**
