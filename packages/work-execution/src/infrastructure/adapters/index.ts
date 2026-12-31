@@ -33,6 +33,7 @@ export * from "./BaseTestRun.helper.js";
 export * from "./brief-notes-reader.js";
 export * from "./BriefAdmissionStoreAdapter.adapter.js";
 export * from "./BriefAuthoringAdapter.adapter.js";
+export * from "./BriefAuthorSeatChain.js";
 export * from "./BriefKnowledgeAdapter.adapter.js";
 export * from "./BriefReadRepositoryAdapter.adapter.js";
 export * from "./ChainAttentionAdapter.adapter.js";
