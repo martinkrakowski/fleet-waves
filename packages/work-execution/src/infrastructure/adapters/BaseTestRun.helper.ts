@@ -63,6 +63,41 @@ const RESULT_WORDS: readonly string[] = [
 /** The state root snippet every host command uses, so all of them agree on one folder. */
 const STATE_ROOT_SH = 'state=$XDG_STATE_HOME\n[ -n "$state" ] || state=$HOME/.local/state\n';
 
+/**
+ * A path the shell may use: absolute and on one line. Every command that
+ * reads a path from the host asks this one check, so no two of them differ.
+ */
+const ABS_PATH_SH = String.raw`abs_path() {
+  case $1 in
+    /*) ;;
+    *) return 1;;
+  esac
+  [ "$(printf '%s' "$1" | wc -l)" -eq 0 ] || return 1
+  return 0
+}
+`;
+
+/**
+ * The temporary base of the host, without its trailing slashes, and the check
+ * that it may be used: absolute, on one line, and without an empty or dotted
+ * path segment. The base is the one the operator configured, so every command
+ * of a run agrees on one folder and a path under it can be told apart from
+ * every other path.
+ */
+const TMP_BASE_SH = String.raw`tmpbase=$FLEET_V2_GATE_TMPDIR
+[ -n "$tmpbase" ] || tmpbase=$TMPDIR
+[ -n "$tmpbase" ] || tmpbase=/tmp
+while [ "$tmpbase" != / ] && [ "${"$"}{tmpbase%/}" != "$tmpbase" ]; do tmpbase=${"$"}{tmpbase%/}; done
+tmp_base_ok() {
+  abs_path "$1" || return 1
+  [ "$1" != / ] || return 1
+  case $1 in
+    *//*|*/.|*/./*|*/..|*/../*) return 1;;
+  esac
+  return 0
+}
+`;
+
 /** Delete the private folder `$tmp`, also when a test left a closed folder in it. */
 const CLEANUP_SH = String.raw`cleanup() {
   [ -n "$tmp" ] || return 0
@@ -75,11 +110,15 @@ const CLEANUP_SH = String.raw`cleanup() {
 
 /**
  * Command 1: read the recorded word or the reports, once, in one bounded call.
- * For a lost job it also deletes, in the background, the private folder which
- * that job recorded: the exact path, once, and never one found by a search.
+ * The reports travel between NUL bytes, so every byte the runner wrote reaches
+ * the reader. For a lost job it also deletes, in the background, the private
+ * folder which that job recorded: the exact path, once, and never one found by
+ * a search. The folder is deleted only when it is a direct child of the
+ * temporary base the job recorded, so no folder outside that base, and no
+ * folder of a job that recorded no base, is ever removed.
  */
 export const BASE_TEST_READ_SCRIPT = String.raw`
-` + STATE_ROOT_SH + String.raw`tmp=
+` + STATE_ROOT_SH + ABS_PATH_SH + TMP_BASE_SH + String.raw`tmp=
 ` + CLEANUP_SH + String.raw`dir=$state/fleet-v2/base-tests/$1-$2
 [ -d "$dir" ] || { printf 'NONE\n'; exit 0; }
 if [ -f "$dir/word" ]; then
@@ -94,13 +133,13 @@ if [ -f "$dir/word" ]; then
   for f in "$dir"/reports/*; do
     [ -f "$f" ] && [ ! -L "$f" ] || continue
     n=$((n + 1))
-    [ "$n" -le 64 ] || { printf 'DONE 65\n'; exit 0; }
+    [ "$n" -le 64 ] || { printf 'DONE 65\0'; exit 0; }
   done
-  printf 'DONE %d\n' "$n"
+  printf 'DONE %d\0' "$n"
   for f in "$dir"/reports/*; do
     [ -f "$f" ] && [ ! -L "$f" ] || continue
-    tr -d '\r\n' < "$f"
-    printf '\n'
+    cat -- "$f"
+    printf '\0'
   done
   exit 0
 fi
@@ -111,12 +150,29 @@ case $started in ''|*[!0-9]*) started=$(stat -c %Y -- "$dir" 2>/dev/null) ;; esa
 case $started in ''|*[!0-9]*) printf 'AGE unknown\n'; exit 0;; esac
 age=$((now - started))
 [ "$age" -lt 0 ] && age=0
-if [ "$age" -gt "$3" ] && mv -- "$dir/private" "$dir/private.lost" 2>/dev/null; then
+if [ "$age" -gt "$3" ] && [ -f "$dir/private" ] && [ ! -L "$dir/private" ] && mv -- "$dir/private" "$dir/private.lost" 2>/dev/null; then
+  tmp=
   IFS= read -r tmp < "$dir/private.lost"
-  case $tmp in
-    */../*) ;;
-    /*/fleet-base-tests.??????) (trap '' HUP; cleanup) </dev/null >/dev/null 2>&1 & ;;
-  esac
+  recbase=
+  if [ -f "$dir/tmpbase" ] && [ ! -L "$dir/tmpbase" ]; then
+    IFS= read -r recbase < "$dir/tmpbase"
+  fi
+  parent=${"$"}{tmp%/*}
+  base=${"$"}{tmp##*/}
+  suffix=${"$"}{base#fleet-base-tests.}
+  removable=no
+  if [ "$recbase" = "$tmpbase" ] && tmp_base_ok "$recbase" && [ "$parent" = "$recbase" ]; then
+    case $base in
+      fleet-base-tests.??????)
+        case $suffix in
+          *[!A-Za-z0-9._-]*) ;;
+          *) removable=yes;;
+        esac;;
+    esac
+  fi
+  if [ "$removable" = yes ] && [ -d "$tmp" ] && [ ! -L "$tmp" ]; then
+    (trap '' HUP; cleanup) </dev/null >/dev/null 2>&1 &
+  fi
 fi
 printf 'AGE %d\n' "$age"
 `;
@@ -133,28 +189,36 @@ ${RECORDED_OBJECTS_SH} git -C "$wt" "$@" diff --name-only -z --no-renames --diff
 /**
  * Command 3: create the result folder as the atomic lock and, only for the
  * winner, start the constant outer script detached with all streams closed. A
- * folder that cannot be made and does not exist either is a failed setup.
+ * folder that cannot be made and does not exist either is a failed setup. The
+ * common git directory is resolved before any folder exists, so a worktree
+ * whose git directory cannot be read leaves no folder behind and starts no
+ * job.
  */
 const BASE_TEST_START_SCRIPT = String.raw`script=$1
 shift
-` + STATE_ROOT_SH + String.raw`root=$state/fleet-v2/base-tests
+` + STATE_ROOT_SH + ABS_PATH_SH + String.raw`root=$state/fleet-v2/base-tests
 umask 077
+common=$(git -C "$3" -c core.fsmonitor=false -c core.hooksPath=/dev/null rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || { printf 'FAILED\n'; exit 0; }
+abs_path "$common" || { printf 'FAILED\n'; exit 0; }
+[ -d "$common" ] || { printf 'FAILED\n'; exit 0; }
 mkdir -p -- "$root" 2>/dev/null || { printf 'FAILED\n'; exit 0; }
 dir=$root/$1-$2
 if ! mkdir -m 700 -- "$dir" 2>/dev/null; then
   if [ -d "$dir" ]; then printf 'RUNNING\n'; else printf 'FAILED\n'; fi
   exit 0
 fi
-setsid sh -c "$script" fleet-base-test-run "$@" </dev/null >/dev/null 2>&1 &
+setsid sh -c "$script" fleet-base-test-run "$1" "$2" "$common" "$4" "$5" "$6" "$7" "$8" </dev/null >/dev/null 2>&1 &
 printf 'STARTED\n'
 `;
 
 /**
- * The outer job script. Positional arguments: base, head, worktree, gate-slot
- * path, slots, changed files, inner script, most bytes of reports to keep. It works from `/`, resolves the
- * common git dir once, creates the private folder with `mktemp -d`, takes one
- * host-wide lock and one gate slot, bounds the inner work to 1500 seconds from
- * the moment the slot is taken, and writes one result word by rename.
+ * The outer job script. Positional arguments: base, head, the resolved common
+ * git directory, gate-slot path, slots, changed files, inner script, most bytes
+ * of reports to keep. It works from `/`, creates the private folder with
+ * `mktemp -d` under the temporary base of the host and records that base
+ * beside the private path, takes one host-wide lock and one gate slot, bounds
+ * the inner work to 1500 seconds from the moment the slot is taken, and writes
+ * one result word by rename.
  *
  * The `started` file is written first; without it the age is that of the folder.
  * Every end that this script sees gets a word, and only then is the private
@@ -164,7 +228,7 @@ printf 'STARTED\n'
  * the folder is deleted.
  */
 export const BASE_TEST_OUTER_SCRIPT = String.raw`
-` + STATE_ROOT_SH + String.raw`root=$state/fleet-v2/base-tests
+` + STATE_ROOT_SH + ABS_PATH_SH + TMP_BASE_SH + String.raw`root=$state/fleet-v2/base-tests
 dir=$root/$1-$2
 tmp=
 job=
@@ -185,13 +249,13 @@ stop() {
 trap stop HUP INT TERM
 date +%s > "$dir/started.tmp" && mv -f -- "$dir/started.tmp" "$dir/started"
 cd / || end setup-failed
-common=$(git -C "$3" rev-parse --path-format=absolute --git-common-dir)
-[ -n "$common" ] || end setup-failed
-tmpbase=$FLEET_V2_GATE_TMPDIR
-[ -n "$tmpbase" ] || tmpbase=$TMPDIR
-[ -n "$tmpbase" ] || tmpbase=/tmp
+common=$3
+abs_path "$common" || end setup-failed
+[ -d "$common" ] || end setup-failed
+tmp_base_ok "$tmpbase" || end setup-failed
 tmp=$(mktemp -d "$tmpbase/fleet-base-tests.XXXXXX") || end setup-failed
-printf '%s\n' "$tmp" > "$dir/private"
+printf '%s\n' "$tmpbase" > "$dir/tmpbase.tmp" && mv -f -- "$dir/tmpbase.tmp" "$dir/tmpbase" || end setup-failed
+printf '%s\n' "$tmp" > "$dir/private.tmp" && mv -f -- "$dir/private.tmp" "$dir/private" || end setup-failed
 mkdir -p -- "$dir/reports" || end setup-failed
 flock -o -w 600 -E 76 "$root/host.lock" env FLEET_V2_GATE_SLOTS="$5" FLEET_V2_GATE_WAIT_MAX_SECONDS=600 "$4" timeout -k 10 1500 sh -c "$7" fleet-base-test-inner "$common" "$1" "$2" "$tmp" "$6" "$dir" "$8" 2>"$dir/stderr" &
 job=$!
@@ -221,7 +285,9 @@ cleanup
  * by a part of the path, so the test files of the base are deleted before those
  * of the head come in (their snapshots stay): only a changed test can then run.
  * `./` keeps a name that starts with a dash from being read as an option. The
- * reports are cut one byte over their limit, so that the reader still refuses them.
+ * reports are cut one byte over their limit, so that the reader still refuses
+ * them. Every byte of a report is kept as the runner wrote it: a line break
+ * inside a report is the reader's business, never the shell's.
  */
 export const BASE_TEST_INNER_SCRIPT = String.raw`exec 9>&-
 set -f
@@ -271,7 +337,7 @@ for ws in $wss; do
   cd -- "$work/$ws" || exit 3
   clean "$work/node_modules/.bin/vitest" run --reporter=json --outputFile="$tmp/report-$i.json" --maxWorkers=2 --coverage.enabled=false $files
   [ -s "$tmp/report-$i.json" ] || exit 3
-  tr -d '\r\n' < "$tmp/report-$i.json" | head -c "$left" > "$tmp/report-$i.line" || exit 3
+  head -c "$left" < "$tmp/report-$i.json" > "$tmp/report-$i.line" || exit 3
   left=$((left - $(wc -c < "$tmp/report-$i.line")))
   mv -f -- "$tmp/report-$i.line" "$res/reports/report-$i.json" || exit 3
 done
@@ -281,6 +347,8 @@ exit 0
 /**
  * The two keys that are read of one assertion. The codec sees nothing else of
  * the report, so a field that belongs to the reporter never changes the answer.
+ * A status holds no line break: the reader reads it as one line, and a report
+ * that says otherwise is not a report of a test run.
  */
 const ASSERTION_CODEC = createCodec(
   'base-test-assertion-v1',
@@ -289,7 +357,7 @@ const ASSERTION_CODEC = createCodec(
     exact: true,
     fields: {
       title: { kind: 'string', maxLength: 16_384 },
-      status: { kind: 'string', maxLength: 64 },
+      status: { kind: 'string', maxLength: 64, pattern: '[^\\r\\n]*' },
     },
   },
   { isProxy: types.isProxy },
@@ -312,10 +380,43 @@ function isTransportOk(run: CommandRunResult): boolean {
 }
 
 /**
+ * The finished run: the count, then every report between NUL bytes. A report
+ * that holds a NUL of its own, a missing trailing NUL, a count that does not
+ * match the number of reports, more reports than the host may send and more
+ * bytes than the reader may hold are all `unreadable`.
+ */
+function parseDoneOutcome(stdout: string): ReadOutcome {
+  const parts = stdout.split('\0');
+  if (parts.pop() !== '') {
+    return { kind: 'unreadable' };
+  }
+  const done = /^DONE (\d{1,3})$/.exec(parts[0] ?? '');
+  if (done === null) {
+    return { kind: 'unreadable' };
+  }
+  const count = Number(done[1]);
+  if (count > MAX_REPORTS || parts.length !== count + 1) {
+    return { kind: 'unreadable' };
+  }
+  const reports = parts.slice(1);
+  let bytes = 0;
+  for (const report of reports) {
+    bytes += Buffer.byteLength(report);
+    if (bytes > MAX_REPORT_BYTES) {
+      return { kind: 'unreadable' };
+    }
+  }
+  return { kind: 'done', reports };
+}
+
+/**
  * The read answer, decoded once at the boundary. Never throws; any unknown
  * shape, extra line, count mismatch or overlong answer is `unreadable`.
  */
 function parseReadOutcome(stdout: string): ReadOutcome {
+  if (stdout.startsWith('DONE ')) {
+    return parseDoneOutcome(stdout);
+  }
   const lines = stdout.split('\n');
   if (lines.pop() !== '') {
     return { kind: 'unreadable' };
@@ -339,23 +440,7 @@ function parseReadOutcome(stdout: string): ReadOutcome {
       ? { kind: 'word', word }
       : { kind: 'unreadable' };
   }
-  const done = /^DONE (\d{1,3})$/.exec(head);
-  if (done === null) {
-    return { kind: 'unreadable' };
-  }
-  const count = Number(done[1]);
-  if (count > MAX_REPORTS || lines.length !== count + 1) {
-    return { kind: 'unreadable' };
-  }
-  const reports = lines.slice(1);
-  let bytes = 0;
-  for (const report of reports) {
-    bytes += Buffer.byteLength(report);
-    if (bytes > MAX_REPORT_BYTES) {
-      return { kind: 'unreadable' };
-    }
-  }
-  return { kind: 'done', reports };
+  return { kind: 'unreadable' };
 }
 
 /**
@@ -389,9 +474,27 @@ function changedTestFiles(stdout: string): readonly string[] | null {
   return kept.length <= MAX_TEST_FILES ? kept : null;
 }
 
+/** The own key of an array-like object: `0`, `1`, ... and nothing else. */
+const NUMERIC_KEY = /^(?:0|[1-9]\d*)$/;
+
+/**
+ * An object that carries an own `length` key beside numeric own keys: an
+ * array in disguise, which the reporter never writes and the reader never
+ * trusts where an object is declared.
+ */
+function isArrayLike(value: object): boolean {
+  if (!Object.hasOwn(value, 'length')) {
+    return false;
+  }
+  return Object.keys(value).some((key) => NUMERIC_KEY.test(key));
+}
+
 /** A parsed-text object: `JSON.parse` yields plain objects and arrays only. */
 function isTextObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  return !isArrayLike(value);
 }
 
 /** Decode one suite; null when `assertionResults` or one of its entries is not what the reporter writes. */
