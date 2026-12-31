@@ -6,7 +6,7 @@
 import { resolveLaneRunBaseBranch } from './base-branch.js';
 import type { BaseBranchValue } from './base-branch.js';
 import { isPlainText, parseTimeMs } from './work-board-facts.js';
-import { isAllowedDeclarationOutcome, isDeclarationStep } from './work-board-facts.js';
+import { isAllowedDeclarationOutcome, isBoardReviewResult, isDeclarationStep } from './work-board-facts.js';
 import type {
   BoardAttemptFact,
   BoardDeclarationFact,
@@ -19,6 +19,7 @@ import type {
   BoardPolicy,
   BoardPullRequestLinkFact,
   BoardReviewCountsFact,
+  BoardReviewResult,
   BoardRunFact,
   BoardCiState,
   SourceReading,
@@ -115,6 +116,8 @@ export type BoardBadge =
 
 export interface BoardReviewCounts {
   readonly headSha: string;
+  /** The latest review receipt's result; absent when the fact carried none. */
+  readonly result?: BoardReviewResult;
   readonly blocker: number;
   readonly major: number;
   readonly minor: number;
@@ -483,6 +486,12 @@ function latestAttemptWithHead(attempts: readonly BoardAttemptFact[]): BoardAtte
   return best;
 }
 
+/** The review result of a fact: absent stays absent; an unrecognised runtime value reads as unknown. */
+function reviewResultOf(result: BoardReviewResult | undefined): BoardReviewResult | undefined {
+  if (result === undefined) return undefined;
+  return isBoardReviewResult(result) ? result : 'unknown';
+}
+
 /** S6: the latest review counts at the latest attempt's head; null when review-evidence was not read. */
 export function laneReviewCounts(
   inFlight: boolean,
@@ -502,7 +511,7 @@ export function laneReviewCounts(
     if (best === null || compareIsoDesc(count.readAtIso, best.readAtIso) > 0) best = count;
   }
   if (best === null) return null;
-  return {
+  const base: BoardReviewCounts = {
     headSha: best.headSha,
     blocker: best.blocker,
     major: best.major,
@@ -510,6 +519,8 @@ export function laneReviewCounts(
     nit: best.nit,
     readAtIso: best.readAtIso,
   };
+  const result = reviewResultOf(best.result);
+  return result === undefined ? base : { ...base, result };
 }
 
 export interface BoardOwnerEntryLike {

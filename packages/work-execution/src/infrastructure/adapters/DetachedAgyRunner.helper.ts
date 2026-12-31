@@ -7,7 +7,7 @@
  * straight to the inner runner, but a job that already exists is still read
  * and stopped, so that turning jobs off never loses an open one. While a job
  * is alive the inner runner is never asked: it knows nothing of the job's
- * copy and would remove it. Nothing uses the class yet, on purpose.
+ * copy and would remove it.
  *
  * The job's time limit is the request's own minus `reserveSeconds`, at least
  * sixty seconds but never more than the request's own, so the checks after the
@@ -62,7 +62,8 @@ import type {
 import type { AgyGuardCheckRecord } from "../../domain/agy-guard-check.js";
 import type { AttemptRecord } from "../../domain/execution-records.js";
 import { validateRecordedHost } from "../../domain/relaunch-plan-validation.js";
-import { readPlainRequest, unknownStatus } from "./AgyRunnerAdapter.adapter.js";
+import { readPlainRequest, unknownStatus, AGY_RUN_TIMEOUT_MARGIN_SECONDS } from "./AgyRunnerAdapter.adapter.js";
+import { AGY_GUARD_TIMEOUT_MS } from "./AgyGuardAdapter.adapter.js";
 
 /**
  * The start input of a job: the job helper's own input, plus the hard limit
@@ -97,7 +98,11 @@ export interface DetachedAgyRunnerOptions {
   readonly jobs: DetachedAgyLaneJobFunctions;
   /** Whether a start starts a job; false starts through the inner runner. */
   readonly startsJobs: boolean;
-  /** Seconds taken out of the request's time limit for the checks after the run. */
+  /**
+   * Seconds taken out of the request's time limit for the checks after the
+   * run. A value that is not a non-negative whole number of seconds refuses
+   * a job start.
+   */
   readonly reserveSeconds: number;
   /**
    * How long a stop reads the job every second before it gives up. Never longer than the longest settle time
@@ -144,6 +149,25 @@ const LOOKUP_FAILED_REASON = "The recorded attempt could not be read";
 const STOP_UNRESOLVED_REASON =
   "Worktree directory not resolved for the agy lane stop";
 const NOT_A_LANE_WORKTREE_REASON = "Not an agy lane worktree";
+const BAD_RESERVE_REASON =
+  "The reserve time of an agy lane job must be a non-negative whole number of seconds";
+
+/** Seconds for copying the worktree out and the edits back. */
+export const AGY_LANE_JOB_COPY_SECONDS = 60;
+
+/**
+ * What a lane leaves of the attempt's time limit for the end of its job: the
+ * margin a run may take past its own limit, the settle time, the last guard
+ * check and the copies. The caller's deadline stays the attempt's own limit.
+ */
+export function agyLaneJobReserveSeconds(settleSeconds: number): number {
+  return (
+    AGY_RUN_TIMEOUT_MARGIN_SECONDS +
+    settleSeconds +
+    AGY_GUARD_TIMEOUT_MS / 1000 +
+    AGY_LANE_JOB_COPY_SECONDS
+  );
+}
 
 /** One stop request a job stop can be asked with, beside the job it names. */
 interface JobStopRequest {
@@ -212,6 +236,9 @@ export class DetachedAgyRunner implements ExecutionRunnerPort {
     const id = agyLaneJobId(request.attemptId, dispatchRevision);
     if (id === null) {
       return { outcome: "refused", reason: BAD_ATTEMPT_REASON };
+    }
+    if (!isNonNegativeSafeInteger(this.options.reserveSeconds)) {
+      return { outcome: "refused", reason: BAD_RESERVE_REASON };
     }
     const timeLimitSeconds = Math.min(
       request.timeLimitSeconds,
