@@ -567,12 +567,54 @@ describe('releasing the base of a lane repository', () => {
     };
   };
 
+  /** The command that removes the ref of a kept base. */
+  const removesTheRef = (argv: readonly string[]) => argv.join(' ').includes('update-ref -d');
+
+  it('keeps the base of a folder that is made again, also when the release ends with the command that removes the ref', async () => {
+    const env = await withLane();
+    const kept = keptBases(env);
+    rmSync(env.lane, { recursive: true });
+    const real = new LocalExecutor();
+    const stopping: CommandExecutorPort = {
+      run: async (argv, options) => {
+        if (!removesTheRef(argv)) return real.run(argv, options);
+        expect(await adapter().createLaneRepository(targetFor(env))).toEqual({ outcome: 'created' });
+        await real.run(argv, options);
+        // Nothing runs after it: the answer is lost, and so is the caller.
+        stopping.run = async () => { throw new Error('stopped'); };
+        throw new Error('stopped');
+      },
+    };
+    expect(await adapter(stopping).releaseLaneBase(targetFor(env))).toMatchObject({ outcome: 'unknown' });
+    expect(keptBases(env)).toBe(kept);
+    const head = commitFile(env.lane, 'work', 'work');
+    expect(await secure(env)).toEqual({ outcome: 'secured' });
+    expect(received(env)).toBe(head);
+  });
+
+  it('keeps the base when the lane path cannot be looked at after the ref was removed', async () => {
+    const env = await withLane();
+    const kept = keptBases(env);
+    rmSync(env.lane, { recursive: true });
+    const bin = path.join(env.root, 'bin');
+    mkdirSync(bin);
+    writeFileSync(path.join(bin, 'find'), '#!/bin/sh\nexit 1\n');
+    chmodSync(path.join(bin, 'find'), 0o755);
+    const real = new LocalExecutor();
+    const blind: CommandExecutorPort = {
+      run: (argv, options) => real.run(removesTheRef(argv) ? ['env', `PATH=${bin}:${process.env['PATH']}`, ...argv] : argv, options),
+    };
+    expect(await adapter(blind).releaseLaneBase(targetFor(env))).toEqual({ outcome: 'refused', reason: 'lane-still-there' });
+    expect(keptBases(env)).toBe(kept);
+    expect(await adapter().releaseLaneBase(targetFor(env))).toEqual({ outcome: 'released' });
+  });
+
   it('keeps the base of a folder that is made again while it is being released', async () => {
     const env = await withLane();
     const kept = keptBases(env);
     rmSync(env.lane, { recursive: true });
     const again = beforeCommand(
-      (argv) => argv.includes('update-ref') && argv.includes('-d'),
+      removesTheRef,
       async () => expect(await adapter().createLaneRepository(targetFor(env))).toEqual({ outcome: 'created' }),
     );
     expect(await adapter(again).releaseLaneBase(targetFor(env))).toEqual({ outcome: 'refused', reason: 'lane-still-there' });

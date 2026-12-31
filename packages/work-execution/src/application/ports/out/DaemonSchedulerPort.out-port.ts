@@ -26,6 +26,10 @@ export const SHADOW_INTAKE_TIMER_UNIT_KEY = 'fleet-v2-shadow-intake.timer';
 export const SHADOW_RECORD_DAY_SERVICE_UNIT_KEY = 'fleet-v2-shadow-record-day.service';
 export const SHADOW_RECORD_DAY_TIMER_UNIT_KEY = 'fleet-v2-shadow-record-day.timer';
 
+/** The two fixed oneshot conductor driver pass unit file names. */
+export const DRIVER_SERVICE_UNIT_KEY = 'fleet-v2-driver-pass.service';
+export const DRIVER_TIMER_UNIT_KEY = 'fleet-v2-driver-pass.timer';
+
 /** The rendered text of the two fixed units, service then timer. */
 export interface DaemonSchedulerRendered {
   readonly service: string;
@@ -34,6 +38,8 @@ export interface DaemonSchedulerRendered {
   readonly shadowIntake?: { readonly service: string; readonly timer: string };
   /** The shadow record-day pair, present only when shadow is rendered (OD7a2). */
   readonly shadowRecordDay?: { readonly service: string; readonly timer: string };
+  /** Which pair the render carries; omitted means the `daemon` pair. */
+  readonly unit?: 'daemon' | 'driver';
 }
 
 export interface DaemonSchedulerReadResult {
@@ -78,5 +84,5 @@ export interface DaemonSchedulerRemoveResult {
 export interface DaemonSchedulerPort {
   read(input: DaemonSchedulerRendered): Promise<DaemonSchedulerReadResult>;
   write(input: DaemonSchedulerRendered): Promise<DaemonSchedulerWriteResult>;
-  remove(): Promise<DaemonSchedulerRemoveResult>;
+  remove(unit?: 'daemon' | 'driver'): Promise<DaemonSchedulerRemoveResult>;
 }
