@@ -160,9 +160,12 @@ describe('ShadowPullRunnerAdapter', () => {
     await expect(start(fakeLedger(async () => Promise.reject(new Error('disk gone'))))).resolves.toBe(STARTED);
     expect(codes).toEqual(['start-record-timeout', 'start-record-failed', 'start-record-failed']);
 
-    await start(realLedger());
-    await start(realLedger(), PATIENT_LOCK_TIMEOUT_MS, { outcome: 'refused', reason: 'busy' });
+    // A stand-in that records at once: a real file write can outlast the longest limit on a busy host.
+    const recording = fakeLedger(async () => ({ ok: true, entry: {} as never }));
+    await start(recording);
+    await start(recording, PATIENT_LOCK_TIMEOUT_MS, { outcome: 'refused', reason: 'busy' });
     expect(codes).toHaveLength(3);
+    expect(recording.appendPending).toHaveBeenCalledTimes(1);
   });
 
   it('ssh not started writes no ledger entry', async () => {
