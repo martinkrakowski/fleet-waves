@@ -205,6 +205,12 @@ const TERMINAL_ATTEMPT_STATES = new Set(['ended', 'collected', 'cancelled']);
  * `ambiguous` retries; past it the finding waits for a person.
  */
 const MAX_DEAD_ATTEMPT_AMBIGUOUS_RESULTS = 3;
+/**
+ * The reason code of an ambiguous result that says the attempt is still
+ * active: the session works, so the answer is clear and it does not spend
+ * the retry budget.
+ */
+const DEAD_ATTEMPT_ACTIVE_REASON = 'attempt-active';
 /** §3.10.4: the per-pass removal cap default and its maximum. */
 const DEFAULT_MAX_REMOVALS_PER_PASS = 10;
 /** §3.10.4: the pass budget default (seconds). */
@@ -2872,10 +2878,22 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     }
 
     if (entries.some((entry) => entry.kind === 'intent')) {
-      const ambiguousCount = entries.filter(
+      const ambiguousResults = entries.filter(
         (entry) => entry.kind === 'result' && entry.outcome === 'ambiguous',
+      );
+      // An active answer is a clear one: it does not spend the retry budget,
+      // so it is counted apart from the answers that do.
+      const budgetedCount = ambiguousResults.filter(
+        (entry) => entry.reasonCode !== DEAD_ATTEMPT_ACTIVE_REASON,
       ).length;
-      return await this.recoverDeadAttempt(key, nowIso, finding, unknown, ambiguousCount);
+      return await this.recoverDeadAttempt(
+        key,
+        nowIso,
+        finding,
+        unknown,
+        ambiguousResults.length,
+        budgetedCount,
+      );
     }
 
     const appended = await this.appendIntent(key, nowIso, findingId, unknown, finding.subject, finding.kind);
@@ -2902,6 +2920,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     finding: ReaperFinding,
     unknown: ReaperUnknownView[],
     ambiguousCount: number,
+    budgetedCount: number,
   ): Promise<ReaperRepairView> {
     // Recovery: the previous pass acted and crashed before its result.
     let attemptReadFailed = false;
@@ -2943,7 +2962,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     }
     // The retry budget is spent: no write per pass, the finding and its
     // attention item stay open for a person.
-    if (ambiguousCount >= MAX_DEAD_ATTEMPT_AMBIGUOUS_RESULTS) {
+    if (budgetedCount >= MAX_DEAD_ATTEMPT_AMBIGUOUS_RESULTS) {
       return {
         key,
         kind: finding.kind,
@@ -3008,12 +3027,57 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
         ...(reasonCode !== null ? { reasonCode } : {}),
       };
     }
-    // 'active', 'unknown' and 'not-found' stay ambiguous and the finding stays reported.
+    if (outcome.outcome === 'active') {
+      return await this.reportActiveAttempt(key, nowIso, finding, unknown, isRetry);
+    }
+    // 'unknown' and 'not-found' stay ambiguous and the finding stays reported.
     const journaled = await this.journalResult(key, nowIso, 'ambiguous', null, unknown, finding.subject, finding.kind);
     if (!journaled) {
       return { key, kind: finding.kind, subject: finding.subject, outcome: 'skipped', reasonCode: 'result-unwritten' };
     }
     return { key, kind: finding.kind, subject: finding.subject, outcome: 'ambiguous' };
+  }
+
+  /**
+   * An active answer is a clear one: the session still works, so the repair
+   * stays ambiguous and does not spend the retry budget. The answer is
+   * journaled once, by the first act only, so that a later pass may try
+   * again; a retry appends nothing.
+   */
+  private async reportActiveAttempt(
+    key: string,
+    nowIso: string,
+    finding: ReaperFinding,
+    unknown: ReaperUnknownView[],
+    isRetry: boolean,
+  ): Promise<ReaperRepairView> {
+    if (!isRetry) {
+      const journaled = await this.journalResult(
+        key,
+        nowIso,
+        'ambiguous',
+        DEAD_ATTEMPT_ACTIVE_REASON,
+        unknown,
+        finding.subject,
+        finding.kind,
+      );
+      if (!journaled) {
+        return {
+          key,
+          kind: finding.kind,
+          subject: finding.subject,
+          outcome: 'skipped',
+          reasonCode: 'result-unwritten',
+        };
+      }
+    }
+    return {
+      key,
+      kind: finding.kind,
+      subject: finding.subject,
+      outcome: 'ambiguous',
+      reasonCode: DEAD_ATTEMPT_ACTIVE_REASON,
+    };
   }
 
   /**
