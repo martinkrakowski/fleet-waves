@@ -297,8 +297,17 @@ function isBoundedText(value: string | undefined, maxLength: number): value is s
   return value !== undefined && value.length > 0 && value.length <= maxLength && !CONTROL_CHARACTER.test(value);
 }
 
-/** True for a pattern that compiles and matches none of the texts of this command's own process line. */
+/**
+ * A backslash before a letter or a digit: `\d` or `\w` here, but a plain `d` or something else to the POSIX
+ * extended expressions of `pgrep`, so the check below would judge another pattern than the one that is searched.
+ */
+const ENGINE_DEPENDENT_ESCAPE = /\\[A-Za-z0-9]/;
+
+/** True for a pattern both engines read alike that compiles and matches none of the texts of this command's own process line. */
 function isUsableProcessPattern(pattern: string, ownTexts: readonly string[]): boolean {
+  if (ENGINE_DEPENDENT_ESCAPE.test(pattern)) {
+    return false;
+  }
   try {
     const regex = new RegExp(pattern);
     return !ownTexts.some((text) => regex.test(text));

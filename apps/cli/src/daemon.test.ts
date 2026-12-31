@@ -2267,7 +2267,7 @@ describe('daemon takeover-check', () => {
     expect(readdirSync(stateDir)).toEqual([]);
   });
 
-  it('runs through runCli with the = flag form and --json, and prints the same one JSON line', async () => {
+  it('runs through runCli with the = flag form and --json, and prints one JSON line', async () => {
     const stateDir = tempDir();
     const out: string[] = [];
     const io: CliIo = { stdout: (text) => out.push(text), stderr: () => undefined };
@@ -2414,6 +2414,8 @@ describe('daemon takeover-check', () => {
       ['a pattern with a newline', flag('[d]rive\nruns', LOCK)],
       ['a pattern with a NUL', flag('[d]rive\0runs', LOCK)],
       ['a pattern that matches its own text', flag('drive-runs.sh', LOCK)],
+      ['a pattern with an escape pgrep reads as a plain letter', flag('drive-runs-v\\d+', LOCK)],
+      ['a pattern with such an escape in a set', flag('drive-runs-v[\\d]', LOCK)],
       ['an anchored pattern that matches only its own text', flag('^.{6}$', LOCK)],
       ['a pattern that matches the subcommand', flag('[t]akeover-check', LOCK)],
       ['a pattern that matches the lock path', flag('[f]leet/driver', LOCK)],

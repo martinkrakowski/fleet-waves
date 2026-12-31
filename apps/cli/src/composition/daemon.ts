@@ -169,8 +169,6 @@ export interface ComposeDaemonInput {
 }
 
 export interface ComposedDaemon {
-  /** The state directory the stores persist under; absent in in-memory mode. */
-  readonly stateDir: string | undefined;
   /** True when the stores persist under a state directory. */
   readonly durable: boolean;
   readonly mergePolicy: MergePolicyPort;
@@ -540,7 +538,6 @@ export function composeDaemon(input: ComposeDaemonInput): ComposedDaemon {
   });
 
   return {
-    stateDir,
     durable,
     mergePolicy,
     pause,
