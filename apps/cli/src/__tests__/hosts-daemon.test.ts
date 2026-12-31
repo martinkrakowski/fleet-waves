@@ -859,4 +859,165 @@ describe("fleet-v2 hosts daemon", () => {
     }
     expect(readdirSync(unitDir)).toEqual([]);
   });
+
+  // ------------------------------------------------------------------
+  // Repeated options must fail closed
+  // ------------------------------------------------------------------
+
+  it("hosts daemon refuses a repeated --unit or --scheduler in every form and changes nothing", async () => {
+    const dir = makeTempDir();
+    const file = path.join(dir, "fleet.json");
+    const unitDir = path.join(dir, "units");
+    mkdirSync(unitDir);
+    const daemonService = path.join(unitDir, "fleet-v2-daemon.service");
+    const daemonTimer = path.join(unitDir, "fleet-v2-daemon.timer");
+    const daemonServiceText = "[Unit]\nDescription=existing daemon service\n";
+    const daemonTimerText = "[Unit]\nDescription=existing daemon timer\n";
+    writeFileSync(daemonService, daemonServiceText, "utf8");
+    writeFileSync(daemonTimer, daemonTimerText, "utf8");
+    writeJsonFile(file, { ...validV2, daemon: { ...daemon, unitDir } });
+    const cases: ReadonlyArray<{ readonly argv: readonly string[]; readonly error: string }> = [
+      {
+        argv: ["uninstall", "--scheduler", "systemd", "--unit", "driver", "--unit", "daemon", "--apply"],
+        error: "--unit must be given only once\n",
+      },
+      {
+        argv: ["uninstall", "--scheduler", "systemd", "--unit=driver", "--unit", "daemon", "--apply"],
+        error: "--unit must be given only once\n",
+      },
+      {
+        argv: ["uninstall", "--scheduler", "systemd", "--unit", "driver", "--unit=daemon", "--apply"],
+        error: "--unit must be given only once\n",
+      },
+      {
+        argv: ["uninstall", "--scheduler", "systemd", "--unit", "driver", "--unit", "driver", "--apply"],
+        error: "--unit must be given only once\n",
+      },
+      {
+        argv: ["install", "--scheduler", "systemd", "--scheduler=systemd"],
+        error: "--scheduler must be given only once\n",
+      },
+      {
+        argv: ["show", "--scheduler=systemd", "--scheduler", "systemd"],
+        error: "--scheduler must be given only once\n",
+      },
+    ];
+    for (const sample of cases) {
+      const { io, stdout, stderr } = mockIo();
+      const code = await hostsCommand(["daemon", ...sample.argv], io, {
+        installationFile: file,
+      });
+      expect(code).toBe(2);
+      expect(stdout.join("")).toBe("");
+      expect(stderr.join("")).toContain(sample.error);
+      expect(stderr.join("")).toContain(
+        "daemon install|show|uninstall --scheduler systemd [--unit daemon|driver] [--apply]",
+      );
+      expect(stderr.join("")).not.toContain(dir);
+      expect(readFileSync(daemonService, "utf8")).toBe(daemonServiceText);
+      expect(readFileSync(daemonTimer, "utf8")).toBe(daemonTimerText);
+    }
+    const { io, stdout, stderr } = mockIo();
+    const helpCode = await hostsCommand(
+      ["daemon", "install", "--help", "--unit", "driver", "--unit", "daemon"],
+      io,
+      { installationFile: file },
+    );
+    expect(helpCode).toBe(0);
+    expect(stdout.join("")).toContain("Usage: fleet-v2 hosts");
+    expect(stderr.join("")).toBe("");
+  });
+
+  it("hosts daemon accepts a repeated --apply", async () => {
+    const dir = makeTempDir();
+    const file = path.join(dir, "fleet.json");
+    writeJsonFile(file, { ...validV2, daemon });
+    const { code, stdout, calls } = await runDaemon(
+      ["install", "--scheduler", "systemd", "--apply", "--apply"],
+      file,
+      { write: { service: "written", timer: "written" } },
+    );
+    expect(code).toBe(0);
+    expect(stdout).toContain("fleet-v2-daemon.service written\n");
+    expect(calls).toEqual(["write"]);
+  });
+
+  it("hosts daemon with --apply and a refused --unit leaves existing unit files unchanged", async () => {
+    const dir = makeTempDir();
+    const file = path.join(dir, "fleet.json");
+    const unitDir = path.join(dir, "units");
+    mkdirSync(unitDir);
+    const daemonService = path.join(unitDir, "fleet-v2-daemon.service");
+    const daemonTimer = path.join(unitDir, "fleet-v2-daemon.timer");
+    const daemonServiceText = "[Unit]\nDescription=existing daemon service\n";
+    const daemonTimerText = "[Unit]\nDescription=existing daemon timer\n";
+    writeFileSync(daemonService, daemonServiceText, "utf8");
+    writeFileSync(daemonTimer, daemonTimerText, "utf8");
+    writeJsonFile(file, { ...validV2, daemon: { ...daemon, unitDir } });
+    const cases: ReadonlyArray<{ readonly argv: readonly string[]; readonly error: string }> = [
+      {
+        argv: ["install", "--scheduler", "systemd", "--unit", "foo", "--apply"],
+        error: "hosts daemon --unit must be daemon or driver\n",
+      },
+      {
+        argv: ["install", "--scheduler", "systemd", "--unit=", "--apply"],
+        error: "hosts daemon --unit must be daemon or driver\n",
+      },
+      {
+        argv: ["install", "--scheduler", "systemd", "--unit", "--apply"],
+        error: "--unit requires a value\n",
+      },
+      {
+        argv: ["uninstall", "--scheduler", "systemd", "--unit=prototype", "--apply"],
+        error: "hosts daemon --unit must be daemon or driver\n",
+      },
+    ];
+    for (const sample of cases) {
+      const { io, stdout, stderr } = mockIo();
+      const code = await hostsCommand(["daemon", ...sample.argv], io, {
+        installationFile: file,
+      });
+      expect(code).toBe(2);
+      expect(stdout.join("")).toBe("");
+      expect(stderr.join("")).toContain(sample.error);
+      expect(readFileSync(daemonService, "utf8")).toBe(daemonServiceText);
+      expect(readFileSync(daemonTimer, "utf8")).toBe(daemonTimerText);
+      expect(existsSync(path.join(unitDir, "fleet-v2-driver-pass.service"))).toBe(false);
+      expect(existsSync(path.join(unitDir, "fleet-v2-driver-pass.timer"))).toBe(false);
+    }
+  });
+
+  it("hosts daemon uninstall --unit driver --apply removes the driver pair and leaves an existing daemon pair unchanged", async () => {
+    const dir = makeTempDir();
+    const file = path.join(dir, "fleet.json");
+    const unitDir = path.join(dir, "units");
+    mkdirSync(unitDir);
+    const driverService = path.join(unitDir, "fleet-v2-driver-pass.service");
+    const driverTimer = path.join(unitDir, "fleet-v2-driver-pass.timer");
+    writeFileSync(driverService, "[Unit]\nDescription=driver service\n", "utf8");
+    writeFileSync(driverTimer, "[Unit]\nDescription=driver timer\n", "utf8");
+    const daemonService = path.join(unitDir, "fleet-v2-daemon.service");
+    const daemonTimer = path.join(unitDir, "fleet-v2-daemon.timer");
+    const daemonServiceText = "[Unit]\nDescription=existing daemon service\n";
+    const daemonTimerText = "[Unit]\nDescription=existing daemon timer\n";
+    writeFileSync(daemonService, daemonServiceText, "utf8");
+    writeFileSync(daemonTimer, daemonTimerText, "utf8");
+    writeJsonFile(file, { ...validV2, daemon: { ...daemon, unitDir } });
+    const { io, stdout, stderr } = mockIo();
+    const code = await hostsCommand(
+      ["daemon", "uninstall", "--scheduler", "systemd", "--unit", "driver", "--apply"],
+      io,
+      { installationFile: file },
+    );
+    expect(code).toBe(0);
+    expect(stderr.join("")).toBe("");
+    expect(stdout.join("")).toBe(
+      "fleet-v2-driver-pass.service absent\n" +
+        "fleet-v2-driver-pass.timer absent\n",
+    );
+    expect(existsSync(driverService)).toBe(false);
+    expect(existsSync(driverTimer)).toBe(false);
+    expect(readFileSync(daemonService, "utf8")).toBe(daemonServiceText);
+    expect(readFileSync(daemonTimer, "utf8")).toBe(daemonTimerText);
+  });
 });
