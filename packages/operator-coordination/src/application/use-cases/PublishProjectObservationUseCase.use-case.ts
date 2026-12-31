@@ -21,8 +21,28 @@ export interface PublishProjectObservationDependencies {
   readonly publicationPort: ObservationPublicationPort;
 }
 
+const MISSING_FIELDS_REASON =
+  'an observation requires observationId, projectId, eventKind and payloadSummary';
+const SOURCE_ATTEMPT_REASON =
+  'an observation requires sourceAttemptId to be null or an attempt id';
+const UNPUBLISHABLE_OBSERVATION_ID_REASON =
+  'an observation requires a publishable observationId';
+
 function isFilled(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
+}
+
+function deliveryGap(reason: string): PublishProjectObservationResult {
+  return { outcome: 'delivery-gap', observationId: '', reason };
+}
+
+function hasRequiredObservationFields(request: PublishProjectObservationRequest): boolean {
+  return (
+    isFilled(request.observationId) &&
+    isFilled(request.projectId) &&
+    isFilled(request.eventKind) &&
+    isFilled(request.payloadSummary)
+  );
 }
 
 export class PublishProjectObservationUseCase implements PublishProjectObservationPort {
@@ -39,30 +59,17 @@ export class PublishProjectObservationUseCase implements PublishProjectObservati
     if (!this.deps) {
       throw new Error('Not implemented: PublishProjectObservationUseCase');
     }
-    // A configured runtime still refuses a missing request object instead of
-    // inventing one; the HTTP boundary always supplies an object body.
+    // A configured runtime reports an incomplete request as a delivery gap
+    // instead of inventing a request or claiming the station is unimplemented.
     if (typeof input !== 'object' || input === null) {
-      throw new Error('Not implemented: PublishProjectObservationUseCase');
+      return deliveryGap(MISSING_FIELDS_REASON);
     }
     const request = input as PublishProjectObservationRequest;
-    if (Object.keys(request).length === 0) {
-      // The HTTP boundary's empty body object: the gap is reported and stays
-      // visible, never reported as an unimplemented station.
-      return {
-        outcome: 'delivery-gap',
-        observationId: '',
-        reason:
-          'an observation requires observationId, projectId, eventKind and payloadSummary',
-      };
+    if (!hasRequiredObservationFields(request)) {
+      return deliveryGap(MISSING_FIELDS_REASON);
     }
-    if (
-      !isFilled(request.observationId) ||
-      !isFilled(request.projectId) ||
-      !isFilled(request.eventKind) ||
-      !isFilled(request.payloadSummary) ||
-      (request.sourceAttemptId !== null && !isFilled(request.sourceAttemptId))
-    ) {
-      throw new Error('Not implemented: PublishProjectObservationUseCase');
+    if (request.sourceAttemptId !== null && !isFilled(request.sourceAttemptId)) {
+      return deliveryGap(SOURCE_ATTEMPT_REASON);
     }
     // The composition root supplies the clock; no authority depends on it here.
     const recordedAtIso = isFilled(request.nowIso) ? request.nowIso : new Date().toISOString();
@@ -76,7 +83,7 @@ export class PublishProjectObservationUseCase implements PublishProjectObservati
       recordedAtIso,
     });
     if (!created.success || created.value === undefined) {
-      throw new Error('Not implemented: PublishProjectObservationUseCase');
+      return deliveryGap(UNPUBLISHABLE_OBSERVATION_ID_REASON);
     }
     const envelope = created.value.getProps();
     const outcome = await this.deps.publicationPort.publishObservationSnapshot(envelope);
