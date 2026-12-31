@@ -33,13 +33,15 @@ function isNotFound(error: unknown): boolean {
  * Read one record-list store. With `readOnly` the unreadable path never
  * quarantines (a read-only command must never write): the exact bytes stay
  * untouched and the typed `StateFileUnreadableReadOnlyError` answers instead.
- * The default quarantining read is unchanged.
+ * The default quarantining read is unchanged. `onAbsent` is called when there is
+ * no file, so a caller can tell known absence from an existing empty list.
  */
 export async function readRecordList<T>(
   path: string,
   adapterName: string,
   parseRecord: (raw: unknown) => T | undefined,
   readOnly = false,
+  onAbsent?: () => void,
 ): Promise<T[]> {
   let buffer: Buffer;
   try {
@@ -53,6 +55,7 @@ export async function readRecordList<T>(
     buffer = await fs.readFile(path);
   } catch (error: unknown) {
     if (isNotFound(error)) {
+      onAbsent?.();
       return [];
     }
     if (error instanceof StateFileUnreadableReadOnlyError) {

@@ -8,5 +8,6 @@ export * from "./EvidenceAssessmentRepositoryPort.out-port.js";
 export * from "./EvidenceSeatPolicyPort.out-port.js";
 export * from "./ForgeEvidencePort.out-port.js";
 export * from "./IndependentReviewPort.out-port.js";
+export * from "./MutationProofPort.out-port.js";
 export * from "./OwnerDecisionPort.out-port.js";
 export * from "./VerificationExecutorPort.out-port.js";

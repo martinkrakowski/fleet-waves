@@ -4,6 +4,14 @@
  * refuse a corrupt or invalid file instead of treating it as empty. Writes are
  * serialized with the shared file lock and committed by an atomic temp-file,
  * fsync and rename.
+ *
+ * A rule carries exactly the seven required fields and the optional claim time,
+ * so the window a claim holds cannot live in the record itself. The window is
+ * remembered beside the rules in `<stateDir>/stop-when-claims.json`: one lease
+ * per claimed rule, naming the rule, the moment the claim was taken and the
+ * moment it ends. A rule whose claim carries no lease (a store written before
+ * leases existed) is held for the longest window a claim may have, so a retry
+ * with a shorter window never takes an active claim over.
  */
 
 import { join } from 'node:path';
@@ -13,7 +21,10 @@ import type {
   StopWhenWriteResult,
 } from '../../application/ports/out/StopWhenRepositoryPort.out-port.js';
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
+import { readExactPlainRecord } from '../../domain/plain-record-reads.js';
 import {
+  DEFAULT_STOP_WHEN_CLAIM_TTL_MS,
+  MAX_STOP_WHEN_CLAIM_TTL_MS,
   MAX_STOP_WHEN_RECORDS,
   readStopWhenRecord,
   type StopWhenCondition,
@@ -32,7 +43,22 @@ import {
 } from './file-store.js';
 
 const STOP_WHEN_FILE = 'stop-when.json';
+const STOP_WHEN_CLAIMS_FILE = 'stop-when-claims.json';
 const STOP_WHEN_MAX_BYTES = 1024 * 1024;
+
+/**
+ * One remembered claim: the rule it holds, the moment it was taken and the
+ * moment it ends. The lease names the same claim time as the rule, so a lease
+ * left behind by an earlier claim never covers a newer one.
+ */
+interface StopWhenClaimLease {
+  readonly id: string;
+  readonly claimedAtIso: string;
+  readonly expiresAtIso: string;
+}
+
+const LEASE_KEYS = ['id', 'claimedAtIso', 'expiresAtIso'] as const;
+const MAX_LEASE_ID_LENGTH = 128;
 
 export interface StopWhenRepositoryAdapterOptions {
   readonly stateDir: string;
@@ -60,13 +86,122 @@ function parseRecord(raw: unknown): StopWhenRecord | undefined {
   return result.ok ? result.record : undefined;
 }
 
+/** A copy with the optional claim keys absent, keeping the v1 stored format. */
+function withoutClaimKey(record: StopWhenRecord): StopWhenRecord {
+  return {
+    version: record.version,
+    id: record.id,
+    target: record.target,
+    condition: record.condition,
+    state: record.state,
+    createdAtIso: record.createdAtIso,
+    firedAtIso: record.firedAtIso,
+  };
+}
+
+/** A record without a live claim is stored without any claim key. */
+function withoutNullClaim(record: StopWhenRecord): StopWhenRecord {
+  return typeof record.claimedAtIso === 'string' ? record : withoutClaimKey(record);
+}
+
+/** A lease is exact: the rule it holds, the moment it was taken and the moment it ends. */
+function parseClaimLease(raw: unknown): StopWhenClaimLease | undefined {
+  const exact = readExactPlainRecord(raw, LEASE_KEYS);
+  if (exact === null) {
+    return undefined;
+  }
+  const { id, claimedAtIso, expiresAtIso } = exact;
+  if (typeof id !== 'string' || id.length === 0 || id.length > MAX_LEASE_ID_LENGTH) {
+    return undefined;
+  }
+  if (!isZonedIsoDateTime(claimedAtIso) || !isZonedIsoDateTime(expiresAtIso)) {
+    return undefined;
+  }
+  // A lease holds for at least one millisecond: a window of zero or less would
+  // let the next evaluator take an active claim over at once.
+  if (Date.parse(expiresAtIso) <= Date.parse(claimedAtIso)) {
+    return undefined;
+  }
+  return { id, claimedAtIso, expiresAtIso };
+}
+
+/** The lease of one rule, but only while it still covers the claim the rule carries. */
+function leaseFor(
+  leases: readonly StopWhenClaimLease[],
+  record: StopWhenRecord,
+): StopWhenClaimLease | undefined {
+  const lease = leases.find((entry) => entry.id === record.id);
+  if (lease === undefined || lease.claimedAtIso !== record.claimedAtIso) {
+    return undefined;
+  }
+  return lease;
+}
+
+/**
+ * True when the claim of `record` may be taken over at `nowMs`: a remembered
+ * lease ends at its own expiry, and a claim whose window is unknown is held
+ * for the longest window a claim may have, so a retry that asks for a shorter
+ * window never takes an active claim over.
+ */
+function claimMayBeTakenOver(
+  record: StopWhenRecord,
+  lease: StopWhenClaimLease | undefined,
+  nowMs: number,
+): boolean {
+  const claimedAtIso = record.claimedAtIso;
+  if (claimedAtIso == null) {
+    return true;
+  }
+  if (lease !== undefined) {
+    return nowMs >= Date.parse(lease.expiresAtIso);
+  }
+  return nowMs - Date.parse(claimedAtIso) >= MAX_STOP_WHEN_CLAIM_TTL_MS;
+}
+
+/** The leases of the rules that still exist, in a stable order. */
+function leasesOf(
+  records: readonly StopWhenRecord[],
+  leases: readonly StopWhenClaimLease[],
+): readonly StopWhenClaimLease[] {
+  const ids = new Set(records.map((record) => record.id));
+  return leases
+    .filter((lease) => ids.has(lease.id))
+    .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+}
+
+/** True when two lease lists name the same claims with the same windows. */
+function sameLeases(
+  left: readonly StopWhenClaimLease[],
+  right: readonly StopWhenClaimLease[],
+): boolean {
+  if (left.length !== right.length) {
+    return false;
+  }
+  return left.every(
+    (lease, index) =>
+      lease.id === right[index]?.id &&
+      lease.claimedAtIso === right[index]?.claimedAtIso &&
+      lease.expiresAtIso === right[index]?.expiresAtIso,
+  );
+}
+
 function hasDuplicateIds(records: readonly StopWhenRecord[]): boolean {
+  return hasDuplicateId(records, (record) => record.id);
+}
+
+function hasDuplicateLeaseIds(leases: readonly StopWhenClaimLease[]): boolean {
+  return hasDuplicateId(leases, (lease) => lease.id);
+}
+
+/** True when two entries of a list share one id. */
+function hasDuplicateId<T>(entries: readonly T[], idOf: (entry: T) => string): boolean {
   const ids = new Set<string>();
-  for (const record of records) {
-    if (ids.has(record.id)) {
+  for (const entry of entries) {
+    const id = idOf(entry);
+    if (ids.has(id)) {
       return true;
     }
-    ids.add(record.id);
+    ids.add(id);
   }
   return false;
 }
@@ -124,10 +259,12 @@ function applyAdd(
 
 export class StopWhenRepositoryAdapter implements StopWhenRepositoryPort {
   private readonly target: string;
+  private readonly claimsTarget: string;
   private readonly readOnly: boolean;
 
   constructor(options: StopWhenRepositoryAdapterOptions) {
     this.target = join(options.stateDir, STOP_WHEN_FILE);
+    this.claimsTarget = join(options.stateDir, STOP_WHEN_CLAIMS_FILE);
     this.readOnly = options.readOnly === true;
   }
 
@@ -143,17 +280,70 @@ export class StopWhenRepositoryAdapter implements StopWhenRepositoryPort {
     if (!parsed.ok) {
       return { outcome: 'refused', reason: 'invalid-record' };
     }
-    const valid = parsed.record;
+    const valid = withoutNullClaim(parsed.record);
     return this.withWriteLock(async () => {
       const records = await this.readRecordsFromDisk();
+      const leases = await this.readLeasesFromDisk();
       const applied = applyAdd(records, valid);
       if (applied === null) {
         return { outcome: 'refused', reason: 'invalid-record' };
       }
+      const nextRecords = applied.next ?? records;
+      // A rule that the store dropped takes its lease with it.
+      await this.writeLeases(leasesOf(nextRecords, leases), leases);
       if (applied.next !== undefined) {
         await writeJsonAtomically(this.target, applied.next);
       }
       return applied.result;
+    });
+  }
+
+  async claim(
+    id: string,
+    nowIso: string,
+    claimTtlMs: number = DEFAULT_STOP_WHEN_CLAIM_TTL_MS,
+  ): Promise<StopWhenWriteResult> {
+    if (this.readOnly) {
+      return { outcome: 'refused', reason: 'read-only' };
+    }
+    if (
+      !isZonedIsoDateTime(nowIso) ||
+      !Number.isSafeInteger(claimTtlMs) ||
+      claimTtlMs < 1 ||
+      claimTtlMs > MAX_STOP_WHEN_CLAIM_TTL_MS
+    ) {
+      return { outcome: 'refused', reason: 'invalid-record' };
+    }
+    const nowMs = Date.parse(nowIso);
+    return this.transitionPending(id, (current, leases) => {
+      // The claim is taken over only when the window it was given has passed,
+      // never when the retry asks for a shorter one.
+      if (!claimMayBeTakenOver(current, leaseFor(leases, current), nowMs)) {
+        return { refusal: 'already-claimed' };
+      }
+      const expiresAtIso = new Date(nowMs + claimTtlMs).toISOString();
+      return {
+        updated: { ...current, claimedAtIso: nowIso },
+        leases: [...leases.filter((lease) => lease.id !== id), { id, claimedAtIso: nowIso, expiresAtIso }],
+      };
+    });
+  }
+
+  async releaseClaim(id: string, claimedAtIso: string): Promise<StopWhenWriteResult> {
+    if (this.readOnly) {
+      return { outcome: 'refused', reason: 'read-only' };
+    }
+    if (!isZonedIsoDateTime(claimedAtIso)) {
+      return { outcome: 'refused', reason: 'invalid-record' };
+    }
+    return this.transitionPending(id, (current, leases) => {
+      if (current.claimedAtIso !== claimedAtIso) {
+        return { refusal: 'already-claimed' };
+      }
+      return {
+        updated: withoutClaimKey(current),
+        leases: leases.filter((lease) => lease.id !== id),
+      };
     });
   }
 
@@ -164,28 +354,54 @@ export class StopWhenRepositoryAdapter implements StopWhenRepositoryPort {
     if (!isZonedIsoDateTime(firedAtIso)) {
       return { outcome: 'refused', reason: 'invalid-record' };
     }
-    return this.transitionPending(id, (current) => ({ ...current, state: 'fired', firedAtIso }));
+    return this.transitionPending(id, (current, leases) => ({
+      updated: withoutClaimKey({ ...current, state: 'fired', firedAtIso }),
+      leases: leases.filter((lease) => lease.id !== id),
+    }));
   }
 
-  async cancel(id: string): Promise<StopWhenWriteResult> {
+  async cancel(id: string, nowIso?: string): Promise<StopWhenWriteResult> {
     if (this.readOnly) {
       return { outcome: 'refused', reason: 'read-only' };
     }
-    return this.transitionPending(id, (current) => ({ ...current, state: 'cancelled' }));
+    if (nowIso !== undefined && !isZonedIsoDateTime(nowIso)) {
+      return { outcome: 'refused', reason: 'invalid-record' };
+    }
+    return this.transitionPending(id, (current, leases) => {
+      const claimedAtIso = current.claimedAtIso;
+      if (claimedAtIso != null) {
+        // The claim may be cancelled once it is at least the default five-minute
+        // window old, whatever window the claim itself was given.
+        const ageMs = nowIso === undefined ? -1 : Date.parse(nowIso) - Date.parse(claimedAtIso);
+        if (ageMs < DEFAULT_STOP_WHEN_CLAIM_TTL_MS) {
+          return { refusal: 'already-claimed' };
+        }
+      }
+      return {
+        updated: withoutClaimKey({ ...current, state: 'cancelled' }),
+        leases: leases.filter((lease) => lease.id !== id),
+      };
+    });
   }
 
   /**
-   * The one pending-to-terminal transition both writes share: an unknown id is
+   * The one locked pending-record transition all writes share: an unknown id is
    * `not-found`, a record that already fired or was cancelled is
-   * `already-terminal`, and the file is rewritten under the lock in every other
-   * case.
+   * `already-terminal`, a refused transition writes nothing, and any saved
+   * record and its remembered claim window are committed under the lock.
    */
   private async transitionPending(
     id: string,
-    next: (current: StopWhenRecord) => StopWhenRecord,
+    next: (
+      current: StopWhenRecord,
+      leases: readonly StopWhenClaimLease[],
+    ) =>
+      | { readonly updated: StopWhenRecord; readonly leases?: readonly StopWhenClaimLease[] }
+      | { readonly refusal: 'already-claimed' },
   ): Promise<StopWhenWriteResult> {
     return this.withWriteLock(async () => {
       const records = await this.readRecordsFromDisk();
+      const leases = await this.readLeasesFromDisk();
       const index = records.findIndex((record) => record.id === id);
       if (index < 0) {
         return { outcome: 'refused', reason: 'not-found' };
@@ -194,10 +410,19 @@ export class StopWhenRepositoryAdapter implements StopWhenRepositoryPort {
       if (current.state !== 'pending') {
         return { outcome: 'refused', reason: 'already-terminal' };
       }
-      const updated = next(current);
-      const nextRecords = records.map((record, position) => (position === index ? updated : record));
+      const applied = next(current, leases);
+      if ('refusal' in applied) {
+        return { outcome: 'refused', reason: applied.refusal };
+      }
+      const nextRecords = records.map((record, position) =>
+        position === index ? applied.updated : record,
+      );
+      // The leases are written first: a lease without its rule is inert, while a
+      // rule whose claim was never remembered would hold the claim for the
+      // longest window instead of the one it was given.
+      await this.writeLeases(leasesOf(nextRecords, applied.leases ?? leases), leases);
       await writeJsonAtomically(this.target, nextRecords);
-      return { outcome: 'saved', record: updated };
+      return { outcome: 'saved', record: applied.updated };
     });
   }
 
@@ -205,48 +430,90 @@ export class StopWhenRepositoryAdapter implements StopWhenRepositoryPort {
     return withFileLock(`${this.target}.lock`, fn);
   }
 
+  /** Write the remembered claim windows when they changed; a store without claims keeps no file. */
+  private async writeLeases(
+    next: readonly StopWhenClaimLease[],
+    current: readonly StopWhenClaimLease[],
+  ): Promise<void> {
+    if (sameLeases(next, current)) {
+      return;
+    }
+    await writeJsonAtomically(this.claimsTarget, next);
+  }
+
   private async readRecordsFromDisk(): Promise<readonly StopWhenRecord[]> {
+    let recordsSeen = 0;
+    let limitExceeded = false;
+    return this.readBoundedList(
+      this.target,
+      (raw) => {
+        recordsSeen += 1;
+        if (recordsSeen > MAX_STOP_WHEN_RECORDS) {
+          limitExceeded = true;
+          return undefined;
+        }
+        return parseRecord(raw);
+      },
+      {
+        detail: (detail) => (limitExceeded ? 'too many StopWhen records' : detail),
+        findListError: (records) =>
+          hasDuplicateIds(records) ? 'duplicate StopWhen id' : undefined,
+      },
+    );
+  }
+
+  private async readLeasesFromDisk(): Promise<readonly StopWhenClaimLease[]> {
+    return this.readBoundedList(this.claimsTarget, parseClaimLease, {
+      findListError: (leases) =>
+        hasDuplicateLeaseIds(leases) ? 'duplicate StopWhen claim id' : undefined,
+    });
+  }
+
+  /**
+   * Read one bounded JSON record list: a missing file is empty, and a corrupt
+   * or unreadable file is refused instead of treated as empty.
+   */
+  private async readBoundedList<T>(
+    target: string,
+    parse: (raw: unknown) => T | undefined,
+    options?: {
+      readonly detail?: (inspectionDetail: string) => string;
+      readonly findListError?: (records: readonly T[]) => string | undefined;
+    },
+  ): Promise<readonly T[]> {
     let read: BoundedStoreReadResult;
     try {
-      read = await readBoundedStoreBytes(this.target, STOP_WHEN_MAX_BYTES);
+      read = await readBoundedStoreBytes(target, STOP_WHEN_MAX_BYTES);
     } catch (error: unknown) {
       const code = errorCode(error);
-      const detail = code === undefined ? 'read failed' : `read failed (${code})`;
+      const detailText = code === undefined ? 'read failed' : `read failed (${code})`;
       if (this.readOnly) {
-        throw new StateFileUnreadableReadOnlyError(this.target, detail);
+        throw new StateFileUnreadableReadOnlyError(target, detailText);
       }
-      throw new StateFileUnreadableError(this.target, null, detail, error, undefined, false);
+      throw new StateFileUnreadableError(target, null, detailText, error, undefined, false);
     }
     if (read.status === 'missing') {
       return [];
     }
     if (read.status !== 'ok') {
-      const detail =
+      const detailText =
         read.status === 'too-large'
           ? `exceeds ${STOP_WHEN_MAX_BYTES} bytes`
           : 'not a regular file';
       if (this.readOnly) {
-        throw new StateFileUnreadableReadOnlyError(this.target, detail);
+        throw new StateFileUnreadableReadOnlyError(target, detailText);
       }
-      throw new StateFileUnreadableError(this.target, null, detail, undefined, undefined, false);
+      throw new StateFileUnreadableError(target, null, detailText, undefined, undefined, false);
     }
     const buffer = read.bytes;
-    let recordsSeen = 0;
-    let limitExceeded = false;
-    const inspection = inspectRecordListBytes(buffer, (raw) => {
-      recordsSeen += 1;
-      if (recordsSeen > MAX_STOP_WHEN_RECORDS) {
-        limitExceeded = true;
-        return undefined;
-      }
-      return parseRecord(raw);
-    });
+    const inspection = inspectRecordListBytes(buffer, parse);
     if (inspection.status === 'unreadable') {
-      const detail = limitExceeded ? 'too many StopWhen records' : inspection.detail;
-      return rejectUnreadableStateFile(this.target, detail, buffer, this.readOnly);
+      const detailText = options?.detail?.(inspection.detail) ?? inspection.detail;
+      return rejectUnreadableStateFile(target, detailText, buffer, this.readOnly);
     }
-    if (hasDuplicateIds(inspection.records)) {
-      return rejectUnreadableStateFile(this.target, 'duplicate StopWhen id', buffer, this.readOnly);
+    const listError = options?.findListError?.(inspection.records);
+    if (listError !== undefined) {
+      return rejectUnreadableStateFile(target, listError, buffer, this.readOnly);
     }
     return inspection.records;
   }

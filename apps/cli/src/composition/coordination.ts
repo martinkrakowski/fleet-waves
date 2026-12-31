@@ -126,6 +126,12 @@ export function composeCoordination(input: ComposeCoordinationInput) {
     readOnly: true,
   });
   const coordinationRequestRepository = new CoordinationRequestRepositoryAdapter({ stateDir });
+  // `coordination grants-status` reads through a read-only instance, so a damaged file is left as it
+  // is. Without a state directory there is no store to list, and the command refuses.
+  const coordinationRequestReadRepository =
+    stateDir === undefined || stateDir.trim().length === 0
+      ? undefined
+      : new CoordinationRequestRepositoryAdapter({ stateDir, readOnly: true });
   // O9: the conductor's orchestrator session store; the no-op change signal is
   // correct (sessions are never announced to the change feed).
   const orchestratorSessionRepository = new OrchestratorSessionRepositoryAdapter({ stateDir });
@@ -214,6 +220,7 @@ export function composeCoordination(input: ComposeCoordinationInput) {
   const coordination = {
     projectProfileRepository,
     coordinationRequestRepository,
+    coordinationRequestReadRepository,
     orchestratorSessionRepository,
     decisionTransport,
     observationPublication,
