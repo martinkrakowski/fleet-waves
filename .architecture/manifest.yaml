@@ -504,6 +504,7 @@ bounded_contexts:
           - SyncPlanDecisionsUseCase
           - DriverTakeoverPreflightUseCase
           - SettleMergeQueueUseCase
+          - RunPeriodicForgeSyncUseCase
         ports:
           in:
             - RegisterWorkOrderPort
