@@ -760,6 +760,51 @@ describe('AdmitBriefUseCase work on base', () => {
     expect(admitted.warnings).toEqual(report.findings);
   });
 
+  it('returns existing unlisted-test warnings in testWarnings from reportWorkOnBase without changing outcome or findings', async () => {
+    const dispatch = [
+      '# Work on base',
+      'DEPENDS: none',
+      '## Files',
+      '- `packages/x/src/thing.ts`',
+      '## Required Test Titles',
+      '- `alpha behaviour holds`',
+    ].join('\n');
+    const findTestTitles = vi.fn(async () => ({ status: 'read' as const, titles: [] }));
+    const unlisted = 'packages/x/test/old.test.ts';
+    const withFound = (findReferencingTests: NonNullable<PinnedCommitReadPort['findReferencingTests']>) =>
+      setup({ commitRead: { ...commitRead(), findTestTitles, findReferencingTests } }).useCase;
+
+    const reported = await withFound(vi.fn(async () => ({ status: 'read' as const, paths: [unlisted] })))
+      .reportWorkOnBase(reportRequest(dispatch));
+    expect(reported).toEqual({
+      outcome: 'reported',
+      findings: [],
+      testWarnings: [`test-not-listed: ${unlisted}`],
+    });
+
+    const unreadable = await withFound(vi.fn(async () => ({ status: 'unreadable' as const })))
+      .reportWorkOnBase(reportRequest(dispatch));
+    expect(unreadable).toEqual({
+      outcome: 'reported',
+      findings: [],
+      testWarnings: ['test-reference-check-unreadable'],
+    });
+
+    const throwing = await withFound(vi.fn(async () => {
+      throw new Error('git failed');
+    })).reportWorkOnBase(reportRequest(dispatch));
+    expect(throwing).toEqual({
+      outcome: 'reported',
+      findings: [],
+      testWarnings: ['test-reference-check-unreadable'],
+    });
+
+    const noWarnings = await withFound(vi.fn(async () => ({ status: 'read' as const, paths: [] })))
+      .reportWorkOnBase(reportRequest(dispatch));
+    expect(noWarnings).toEqual({ outcome: 'reported', findings: [] });
+    expect(noWarnings).not.toHaveProperty('testWarnings');
+  });
+
   it('calls the base readers as methods of the read port', async () => {
     const read: PinnedCommitReadPort & { label: string } = {
       ...commitRead(),

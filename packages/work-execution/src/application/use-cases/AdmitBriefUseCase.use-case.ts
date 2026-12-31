@@ -225,7 +225,20 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
     if (findings === null || namesNothingToCheck(request.dispatch)) {
       return REPORT_UNREADABLE;
     }
-    return Object.freeze({ outcome: 'reported', findings: Object.freeze([...findings]) });
+    const frozenFindings = Object.freeze([...findings]);
+    const testWarnings = await this.reportTestWarnings(request);
+    return testWarnings.length === 0
+      ? Object.freeze({ outcome: 'reported', findings: frozenFindings })
+      : Object.freeze({ outcome: 'reported', findings: frozenFindings, testWarnings: Object.freeze([...testWarnings]) });
+  }
+
+  /** Never throws; an unreadable search is advisory and never changes the reported outcome or findings. */
+  private async reportTestWarnings(request: ReportWorkOnBaseRequest): Promise<readonly string[]> {
+    try {
+      return await this.referenceWarnings(request, briefOwnedPaths(request.dispatch, ''));
+    } catch {
+      return ['test-reference-check-unreadable'];
+    }
   }
 
   /** Never throws, reads no store; null when a check that was asked for could not be read. */
@@ -321,7 +334,10 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
   }
 
   /** Existing tests of the owned modules that the brief does not own. */
-  private async referenceWarnings(request: AdmitBriefRequest, owned: readonly string[]): Promise<readonly string[]> {
+  private async referenceWarnings(
+    request: Pick<ReportWorkOnBaseRequest, 'repositoryPath' | 'baseCommit'>,
+    owned: readonly string[],
+  ): Promise<readonly string[]> {
     const modules = changedModulesOf(owned);
     if (modules.length === 0 || this.deps.commitRead.findReferencingTests === undefined) {
       return [];
