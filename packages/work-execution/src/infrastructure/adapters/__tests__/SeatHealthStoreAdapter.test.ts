@@ -88,6 +88,46 @@ describe('SeatHealthStoreAdapter', () => {
     expect(await fs.readdir(stateDir)).toEqual(['.seat-health.json.seen']);
   });
 
+  it('writes the marker before the store file, so a crash before the marker stores nothing', async () => {
+    const realWrite = fs.writeFile.bind(fs);
+    vi.spyOn(fs, 'writeFile').mockImplementation(async (target, data, options) => {
+      if (String(target).endsWith('.seat-health.json.seen')) {
+        throw new Error('the marker could not be written');
+      }
+      return realWrite(target, data, options);
+    });
+
+    expect(await store.save(0, { marks: [mark(1)], cleared: [] })).toEqual({ outcome: 'refused', reason: 'write-failed' });
+    expect(await fs.readdir(stateDir)).toEqual([]);
+    expect(await store.load()).toEqual({ outcome: 'ok', state: EMPTY });
+
+    vi.restoreAllMocks();
+    expect(await store.save(0, { marks: [mark(1)], cleared: [] })).toEqual({ outcome: 'saved' });
+    expect(await store.load()).toEqual({
+      outcome: 'ok',
+      state: { version: 1, revision: 1, marks: [mark(1)], cleared: [] },
+    });
+  });
+
+  it('leaves no marker when the first save fails before the file is written', async () => {
+    vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('disk full'));
+    expect(await store.save(0, { marks: [mark(1)], cleared: [] })).toEqual({ outcome: 'refused', reason: 'write-failed' });
+    expect(await fs.readdir(stateDir)).toEqual([]);
+    expect(await store.load()).toEqual({ outcome: 'ok', state: EMPTY });
+  });
+
+  it('keeps the marker when a later save fails, so a store that goes missing stays unreadable', async () => {
+    expect(await store.save(0, { marks: [mark(1)], cleared: [] })).toEqual({ outcome: 'saved' });
+    const before = await readText();
+    vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('disk full'));
+    expect(await store.save(1, NEXT)).toEqual({ outcome: 'refused', reason: 'write-failed' });
+    expect(await readText()).toBe(before);
+    expect((await fs.readdir(stateDir)).sort()).toEqual(['.seat-health.json.seen', 'seat-health.json']);
+
+    await fs.rm(file);
+    expect(await store.load()).toEqual({ outcome: 'unreadable' });
+  });
+
   it('accepts marks with or without dailyProbeCount and round-trips boundary counts', async () => {
     const legacyText =
       '{"version":1,"revision":3,"marks":[{"key":"acme|opencode@host-1","markedAtIso":"2026-03-01T12:00:00.000Z","code":"provider-billing","lastProbeAtIso":null}],"cleared":[{"key":"acme|agy@host-1","clearedAtIso":"2026-03-01T12:00:00.000Z"}]}';

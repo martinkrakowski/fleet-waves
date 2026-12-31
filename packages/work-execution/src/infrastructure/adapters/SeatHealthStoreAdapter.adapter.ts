@@ -4,6 +4,10 @@
  * revision it loaded, so none overwrites another. The file is read bounded and
  * without following a link, and decoded once through the schema below; a file
  * that cannot be read, or has another version, is never replaced.
+ *
+ * A marker beside the file says that a save has stored it, so a store that later
+ * goes missing is unreadable and never an empty one. The marker is written before
+ * the file, so a crash can never leave a stored file without it.
  */
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
@@ -27,6 +31,8 @@ import { isSeatKey, SEAT_KEY_MAX_LENGTH } from '../../domain/seat-health.js';
 import { readBoundedStoreBytes, withFileLock, writeBytesAtomically, type StateFileInspection } from './file-store.js';
 
 const STORE_FILE = 'seat-health.json';
+/** Beside the store file: it says that a save has stored the file. */
+const SEEN_MARKER_FILE = `.${STORE_FILE}.seen`;
 const STORE_VERSION = 1;
 const MAX_STORE_BYTES = 64 * 1024;
 
@@ -232,7 +238,7 @@ export class SeatHealthStoreAdapter implements SeatHealthStorePort {
       throw new TypeError('SeatHealthStoreAdapter requires a non-blank stateDir string');
     }
     this.filePath = path.join(options.stateDir, STORE_FILE);
-    this.seenPath = path.join(options.stateDir, `.${STORE_FILE}.seen`);
+    this.seenPath = path.join(options.stateDir, SEEN_MARKER_FILE);
   }
 
   async load(): Promise<SeatHealthLoadResult> {
@@ -255,6 +261,32 @@ export class SeatHealthStoreAdapter implements SeatHealthStorePort {
     } catch (error: unknown) {
       return (error as { code?: string }).code !== 'ENOENT';
     }
+  }
+
+  /**
+   * Records that a save may store the file. The marker is written before the file itself, so a
+   * crash between the two leaves a marker without a store: a store that is missing then reads as
+   * unreadable, never as an empty one. The store's own directory sync carries the marker with it.
+   */
+  private async markSeen(): Promise<void> {
+    try {
+      await fs.writeFile(this.seenPath, '', { flag: 'wx', mode: 0o600 });
+    } catch (error: unknown) {
+      if ((error as { code?: string }).code !== 'EEXIST') {
+        throw error;
+      }
+    }
+  }
+
+  /** Takes the marker back when the store file is not there: no save ever stored one. */
+  private async unmarkSeenWithoutStoreFile(): Promise<void> {
+    try {
+      await fs.access(this.filePath);
+      return;
+    } catch {
+      // The store file is missing, so the write stored nothing.
+    }
+    await fs.rm(this.seenPath, { force: true }).catch(() => undefined);
   }
 
   async save(
@@ -283,8 +315,15 @@ export class SeatHealthStoreAdapter implements SeatHealthStorePort {
     if (bytes === null) {
       return refused('invalid');
     }
-    await writeBytesAtomically(this.filePath, bytes);
-    await fs.writeFile(this.seenPath, '', { flag: 'a' });
+    // The marker comes first: a crash before it leaves no store file, and a crash after it leaves a
+    // marker without a store, which reads as unreadable and never as an empty store.
+    await this.markSeen();
+    try {
+      await writeBytesAtomically(this.filePath, bytes);
+    } catch (error: unknown) {
+      await this.unmarkSeenWithoutStoreFile();
+      throw error;
+    }
     return { outcome: 'saved' };
   }
 }

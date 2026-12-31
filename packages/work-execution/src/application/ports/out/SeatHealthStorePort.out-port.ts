@@ -51,7 +51,10 @@ export type SeatHealthSaveResult =
   | { readonly outcome: 'refused'; readonly reason: 'stale' | 'invalid' | 'unreadable' | 'write-failed' };
 
 export interface SeatHealthStorePort {
-  /** A file that was never saved is `ok` with revision 0 and empty lists; one that vanished is unreadable. */
+  /**
+   * A file that was never saved is `ok` with revision 0 and empty lists; one that vanished after a
+   * save was started is unreadable, never empty.
+   */
   load(): Promise<SeatHealthLoadResult>;
   /**
    * Replaces both lists when the stored revision is `expectedRevision`; the store
