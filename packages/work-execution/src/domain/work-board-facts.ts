@@ -285,9 +285,20 @@ export interface BoardQuestionFact {
   readonly answer: { readonly shape: 'accept' | 'reject' | 'answer'; readonly hasOption: boolean; readonly hasText: boolean } | null;
 }
 
-/** Finding counts of the latest review receipt at a head (AcceptanceEvidencePort, WB6). */
+/** The result a review receipt can carry; the closed list of the receipt read port. */
+export const BOARD_REVIEW_RESULTS = ['pending', 'pass', 'fail', 'unknown', 'not-applicable'] as const;
+export type BoardReviewResult = (typeof BOARD_REVIEW_RESULTS)[number];
+
+/** Structural check: `true` for a known review result token, `false` otherwise. */
+export function isBoardReviewResult(value: unknown): value is BoardReviewResult {
+  return typeof value === 'string' && (BOARD_REVIEW_RESULTS as readonly string[]).includes(value);
+}
+
+/** The result and finding counts of the review receipt that decides at a head (AcceptanceEvidencePort, WB6). */
 export interface BoardReviewCountsFact {
   readonly headSha: string;
+  /** That receipt's result, read by the rule for stored reviews; absent on a fact recorded before the result was carried. */
+  readonly result?: BoardReviewResult;
   readonly blocker: number;
   readonly major: number;
   readonly minor: number;
