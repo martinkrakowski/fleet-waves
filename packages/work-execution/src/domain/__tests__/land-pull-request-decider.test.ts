@@ -66,6 +66,7 @@ describe('decideLandPullRequest', () => {
       ['invalid tier label', facts({ labels: ['tier:3'] }), 'invalid-tier-label'],
       ['empty tier label', facts({ labels: ['tier:'] }), 'invalid-tier-label'],
       ['padded tier label', facts({ labels: ['tier:02'] }), 'invalid-tier-label'],
+      ['tier label with a line break', facts({ labels: ['tier:2\n'] }), 'missing-tier-label'],
       ['suffixed tier label', facts({ labels: ['tier:2-ready'] }), 'invalid-tier-label'],
       ['no receipt judgement', facts({ receiptCheck: null }), 'missing-receipt'],
       ['unknown receipt outcome', facts({ receiptCheck: receipt({ outcome: 'unknown' }) }), 'missing-receipt'],
