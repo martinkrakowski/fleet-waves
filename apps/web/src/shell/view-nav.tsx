@@ -29,6 +29,17 @@ const VIEWS = [
     ),
   },
   {
+    href: "/progress",
+    label: "Progress",
+    sample: false,
+    icon: (
+      <svg className="ic" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M4 18h16" />
+        <path d="M7 14l4-4 3 3 5-6" />
+      </svg>
+    ),
+  },
+  {
     href: "/attempt",
     label: "Attempt",
     sample: false,
