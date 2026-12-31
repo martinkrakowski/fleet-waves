@@ -1,8 +1,8 @@
 /**
- * Unit tests for SEATHLTH-8: `StartLaneRunUseCase` with the optional
- * `avoidHostsFor` dependency — asked in `reserveAfresh` only, its answer
- * passed down as the request's `avoidHosts`, and left out whole when the
- * dependency is absent, throws or answers empty. The capacity port is a real
+ * Unit tests for `StartLaneRunUseCase` with the optional `avoidHostsFor`
+ * dependency — asked in `reserveAfresh` only, its answer passed down as the
+ * request's `avoidHosts`, and left out whole when the dependency is absent,
+ * throws or answers empty. The capacity port is a real
  * `LaneRunAdmissionAdapter` over in-memory stores with a recording reserve
  * fake, so the end-to-end host choice is observed. No runner, no subprocess,
  * no network.
@@ -145,9 +145,9 @@ const CANDIDATE_HOSTS: ReserveExecutionCapacityCandidateHost[] = HOST_NAMES.map(
 }));
 
 interface HarnessOptions {
-  /** SEATHLTH-8: the hosts the seat is reserved away from. */
+  /** The hosts the seat is reserved away from. */
   readonly avoidHostsFor?: StartLaneRunDependencies['avoidHostsFor'];
-  /** IH1b: whether a host's tunnel is up; absent means every host is up. */
+  /** Whether a host's tunnel is up; absent means every host is up. */
   readonly isHostUp?: (hostName: string) => boolean;
   /** The reserve's answer per call; the first candidate host is reserved by default. */
   readonly reserveAnswer?: (request: ReserveExecutionCapacityRequest, callIndex: number) => Promise<ReserveExecutionCapacityResult>;
@@ -298,7 +298,7 @@ function makeHarness(options: HarnessOptions = {}) {
     ...(avoidHostsFor === undefined ? {} : { avoidHostsFor }),
   });
 
-  return { useCase, reserveCalls, avoidHostsCalls };
+  return { useCase, executionJournal, reserveCalls, avoidHostsCalls };
 }
 
 function reservationOn(hostName: string, request: ReserveExecutionCapacityRequest): ReserveExecutionCapacityResult {
@@ -321,7 +321,7 @@ function reservationOn(hostName: string, request: ReserveExecutionCapacityReques
   return { outcome: 'reserved' as const, reservation };
 }
 
-describe('StartLaneRunUseCase avoidHostsFor (SEATHLTH-8)', () => {
+describe('StartLaneRunUseCase avoidHostsFor', () => {
   it('prefers an unmarked host among those that pass the rules', async () => {
     const harness = makeHarness({ avoidHostsFor: async () => [MARKED_HOST] });
     const result = await harness.useCase.startLaneRun(requestFixture());
@@ -365,6 +365,38 @@ describe('StartLaneRunUseCase avoidHostsFor (SEATHLTH-8)', () => {
     expect(harness.reserveCalls).toHaveLength(2);
     expect(harness.reserveCalls[0]?.candidateHosts?.map((host) => host.name)).toEqual([UNMARKED_HOST, THIRD_HOST]);
     expect(harness.reserveCalls[1]?.candidateHosts?.map((host) => host.name)).toEqual([MARKED_HOST]);
+  });
+
+  it('does not call avoidHostsFor when a reservation is already held', async () => {
+    const harness = makeHarness({ avoidHostsFor: async () => [MARKED_HOST] });
+    await harness.executionJournal.saveCapacityReservation({
+      id: 'res-held-1',
+      attemptId: ATTEMPT_ID,
+      hostId: MARKED_HOST,
+      slotIndex: 0,
+      held: true,
+      seatTool: 'opencode',
+      hostName: MARKED_HOST,
+      hostKind: 'opencode',
+      transport: 'local',
+      sshAlias: null,
+      port: 41001,
+      worktreePath: WORKTREE_PATH,
+      reservedAtIso: NOW,
+      releasedAtIso: null,
+    });
+
+    const result = await harness.useCase.startLaneRun(requestFixture());
+
+    // The held reservation is reused, so no host is chosen afresh: the
+    // dependency that names the avoided hosts is never asked.
+    expect(result).toMatchObject({
+      outcome: 'started',
+      hostName: MARKED_HOST,
+      worktreePath: WORKTREE_PATH,
+    });
+    expect(harness.avoidHostsCalls).toEqual([]);
+    expect(harness.reserveCalls).toEqual([]);
   });
 
   it('chooses as today when avoidHosts is absent, malformed or unreadable', async () => {
