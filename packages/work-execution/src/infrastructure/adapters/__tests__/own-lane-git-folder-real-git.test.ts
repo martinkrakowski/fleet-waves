@@ -66,6 +66,32 @@ describe.each(Object.keys(DAMAGE))('a lane repository with a git folder that is 
     expect(git(lane.outer, 'ls-files', '-s')).toBe(index);
   });
 
+  it('is not compared with a published head', async () => {
+    const lane = await laneBelowRepository(damage);
+    const request = { ...place(lane), publishedHead: lane.outerHead, attemptId: 'attempt-1', rebuildOnBranch: null };
+    expect(await workspaceOf(lane).keepPublishedHead(request)).toEqual({ outcome: 'error', reason: 'the lane has no git folder of its own' });
+  });
+
+  it('gives no answer whether one commit descends from another', async () => {
+    const lane = await laneBelowRepository(damage);
+    git(lane.outer, 'commit', '-q', '--allow-empty', '-m', 'next');
+    const request = { ...place(lane), ancestorCommit: lane.outerHead, descendantCommit: git(lane.outer, 'rev-parse', 'HEAD') };
+    expect(await workspaceOf(lane).isStrictDescendant(request)).toEqual({ outcome: 'unknown', reason: 'the lane has no git folder of its own' });
+  });
+
+  it('is not refreshed from main', async () => {
+    const lane = await laneBelowRepository(damage);
+    writeFileSync(path.join(lane.outer, '.git/info/exclude'), '*\n');
+    git(lane.outer, 'checkout', '-q', '--', 'lane-1/work');
+    git(lane.outer, 'update-ref', 'refs/remotes/origin/main', lane.base);
+    const { executor, commands } = watching();
+    const workspace = new WorkspaceAdapter({ executor, laneRecords: { listAttemptsByWorktreePath: async () => [storesFor(lane).attempt] } });
+    const request = { ...place(lane), oldBaseCommit: lane.outerHead, headCommit: lane.outerHead };
+    expect(await workspace.refreshFromMain(request)).toEqual({ outcome: 'refused', reason: 'git-refused' });
+    expect(commands.filter((argv) => argv.includes('fetch'))).toEqual([]);
+    expect(git(lane.outer, 'rev-parse', 'HEAD')).toBe(lane.outerHead);
+  });
+
   it('gives no answer for its patch, its diff check and its folder', async () => {
     const lane = await laneBelowRepository(damage);
     expect(await workspaceOf(lane).preserveWorktreeEdits({ ...place(lane), patchPath: path.join(lane.root, 'patch') })).toEqual({ outcome: 'refused', reason: 'git-refused' });
@@ -88,8 +114,13 @@ describe('a lane repository below another repository', () => {
     const workspace = workspaceOf(lane);
     expect(await workspace.inspectWorktree({ ...place(lane), baseCommit: lane.base, expectedArtifactPaths: [] })).toMatchObject({ checkedOutCommit: lane.laneHead });
     expect(await adapter().readLaneFolder(lane.target)).toMatchObject({ outcome: 'present', head: lane.laneHead });
+    expect(await workspace.isStrictDescendant({ ...place(lane), ancestorCommit: lane.base, descendantCommit: lane.laneHead })).toEqual({ outcome: 'strict-descendant' });
+    expect(await workspace.keepPublishedHead({ ...place(lane), publishedHead: lane.base, attemptId: 'attempt-1', rebuildOnBranch: null })).toEqual({ outcome: 'contained' });
     expect(await workspace.removeUntrackedFiles(place(lane))).toEqual({ outcome: 'removed' });
     expect(await workspace.resetWorktreeToHead(place(lane))).toEqual({ outcome: 'reset', headCommit: lane.laneHead });
+    // The clone holds the received commits, so the branch of such a lane is never rebuilt on main.
+    expect(await workspace.refreshFromMain({ ...place(lane), oldBaseCommit: lane.base, headCommit: lane.laneHead })).toEqual({ outcome: 'refused', reason: 'git-refused' });
+    expect(git(lane.lane, 'rev-parse', 'HEAD')).toBe(lane.laneHead);
     expect(edits(lane)).toEqual(['work', false]);
   });
 
@@ -109,14 +140,17 @@ describe('a lane repository below another repository', () => {
       writeFileSync(path.join(linked, 'new'), 'new');
       const answers = [
         await workspace.inspectWorktree({ ...at, baseCommit: lane.base, expectedArtifactPaths: [] }),
+        await workspace.isStrictDescendant({ ...at, ancestorCommit: lane.outerHead, descendantCommit: lane.base }),
+        await workspace.keepPublishedHead({ ...at, publishedHead: lane.base, attemptId: 'attempt-1', rebuildOnBranch: null }),
         await workspace.removeUntrackedFiles(at),
         await workspace.resetWorktreeToHead(at),
+        await workspace.refreshFromMain({ ...at, oldBaseCommit: lane.base, headCommit: lane.base }),
         await workspace.commitLaneOutput({ ...at, attemptId: 'attempt-1', implementerModel: 'model', expectedHead: lane.base, allowedPathPrefixes: ['one'] }),
       ];
       return { answers, commands };
     };
     const before = await run(null);
-    expect(before.answers).toMatchObject([{ checkedOutCommit: lane.base }, { outcome: 'removed' }, { outcome: 'reset' }, { outcome: 'nothing-to-commit' }]);
+    expect(before.answers).toMatchObject([{ checkedOutCommit: lane.base }, { outcome: 'unknown' }, { outcome: 'contained' }, { outcome: 'removed' }, { outcome: 'reset' }, { outcome: 'refreshed', newHeadCommit: lane.base }, { outcome: 'nothing-to-commit' }]);
     expect(await run([{ ...storesFor(lane, { laneFolder: null }).attempt, worktreePath: linked }])).toEqual(before);
   });
 });

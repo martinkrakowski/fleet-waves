@@ -2003,6 +2003,9 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'unknown', reason: `the probe's executor could not be resolved: ${String(error)}` };
     }
     try {
+      if (await this.lacksOwnGitFolder(executor, snap)) {
+        return { outcome: 'unknown', reason: 'the lane has no git folder of its own' };
+      }
       for (const commit of [ancestorCommit, descendantCommit]) {
         const type = await executor.run(ancestryGitArgv(worktreePath, ['cat-file', '-t', commit]), {
           timeoutMs: GIT_TIMEOUT_MS,
@@ -2085,6 +2088,9 @@ export class WorkspaceAdapter implements WorkspacePort {
     }
     try {
       const executor = this.executorFor(request.recordedHost);
+      if (await this.lacksOwnGitFolder(executor, request)) {
+        return { outcome: 'error', reason: 'the lane has no git folder of its own' };
+      }
       const compared = await this.comparePublishedHead(executor, worktreePath, publishedHead);
       if (compared.outcome !== 'amended') {
         return compared;
@@ -2981,6 +2987,14 @@ export class WorkspaceAdapter implements WorkspacePort {
     const configRefusal = await refreshConfigRefusal(executor, worktreePath);
     if (configRefusal !== null) {
       return configRefusal;
+    }
+    // The clone holds what it received from a lane repository, and no step replaces that by a branch rebuilt on main.
+    try {
+      if ((await this.recordedFormOf(snap)) === 'own') {
+        return { outcome: 'refused', reason: 'git-refused' };
+      }
+    } catch {
+      return { outcome: 'unknown', reason: 'the attempt records could not be read' };
     }
     const git = async (
       args: readonly string[],
