@@ -4712,9 +4712,12 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
     expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'merging' });
     expect(detailReads).toEqual([{ headSha: COMMIT_A, pullRequestNumber: 7 }]);
     const entries = await harness.runJournal.listForRun(RUN_ID);
+    // The state entry names the state; the plain reason rides a keyed result of its own, because
+    // the journal carries a detail only on a result.
     expect(entries.filter((entry) => entry.kind === 'conduct' && entry.state === 'merging'))
-      .toEqual([expect.objectContaining({ detail: 'quality-check-no-findings-on-changed-lines' })]);
-    expect(entries.filter((entry) => entry.kind !== 'conduct' && entry.detail === 'quality-check-no-findings-on-changed-lines')).toHaveLength(0);
+      .toEqual([expect.objectContaining({ detail: null })]);
+    expect(entries.filter((entry) => entry.kind === 'result' && entry.detail === 'quality-check-no-findings-on-changed-lines'))
+      .toEqual([expect.objectContaining({ outcome: 'completed', reasonCode: null })]);
     expect(harness.fixRequests).toHaveLength(0);
     expect(harness.parkNoticeRequests).toHaveLength(0);
   });

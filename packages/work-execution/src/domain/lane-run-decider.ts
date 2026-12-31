@@ -534,6 +534,13 @@ export interface LaneRunReviewFact {
   readonly inputUnreadable?: number;
 }
 
+/**
+ * The plain reason of a state entry that skips the CI-fix rounds: the failing non-required
+ * quality check has no findings on the pull request's changed lines. A fixed token, like every
+ * other reason the journal carries.
+ */
+export const QUALITY_CHECK_NO_FINDINGS_ON_CHANGED_LINES = 'quality-check-no-findings-on-changed-lines';
+
 export interface LaneRunFacts {
   /** Projected state; `parked` exactly when `record.parked` is set (K1b). */
   readonly state: LaneRunStateValue;
@@ -715,7 +722,10 @@ export interface LaneRunFacts {
    * absent reads as false, so a test failure or an unreadable failure keeps the park.
    */
   readonly ciFixAvailable?: boolean;
-  /** A non-required quality check failed with no findings on the pull request's changed lines: enter `merging`. */
+  /**
+   * A non-required quality check failed with no findings on the pull request's changed lines: the
+   * run enters `merging` instead of a CI-fix round. Set only in `watching-ci`; absent reads as false.
+   */
   readonly ciQualityUnchangedPass?: boolean;
   /** CB41: as `ciFixAvailable`, but other checks of the head still run, so the choice waits for them; absent reads as false. */
   readonly ciFixPending?: boolean;
@@ -805,7 +815,9 @@ export type LaneRunDecision =
   | { readonly kind: 'reconcile'; readonly step: LaneRunKeyStep; readonly key: string }
   | { readonly kind: 'cancel'; readonly key: string; readonly attemptId: string; readonly round: number;
       readonly seatIndex: number; readonly retry: number | null }
-  | { readonly kind: 'enter'; readonly to: LaneRunStateValue; readonly detail?: string }
+  | { readonly kind: 'enter'; readonly to: LaneRunStateValue;
+      /** The plain reason of the state entry, journalled beside it; absent when the entry needs no reason. */
+      readonly detail?: string }
   | { readonly kind: 'park'; readonly reason: LaneRunParkReason; readonly qualifier: string | null;
       readonly parkedFrom: LaneRunStateValue; readonly reasonCode?: 'uncertain';
       /** A fixed code that says more than the reason; journalled beside the park, never on the run record. */
@@ -1968,7 +1980,8 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
       return enter('merging');
     }
     if (facts.ciQualityUnchangedPass === true) {
-      return { kind: 'enter', to: 'merging', detail: 'quality-check-no-findings-on-changed-lines' };
+      // The quality check is not required and has no findings on the changed lines: the run merges.
+      return { kind: 'enter', to: 'merging', detail: QUALITY_CHECK_NO_FINDINGS_ON_CHANGED_LINES };
     }
     const outcome = afterLaneRunFailure(record.round, 'ci', fixRoundLimit);
     // CB41: a quality failure beside still-running checks waits for them in every round, up to the same limit.

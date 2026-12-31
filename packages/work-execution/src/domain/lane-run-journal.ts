@@ -85,9 +85,9 @@ export interface LaneRunJournalEntryRecord {
   /** A result: an optional typed reason token. Other kinds: null. */
   readonly reasonCode: string | null;
   /**
-   * A result or a conduct: an optional fixed reason detail (KF-14a), validated
-   * against `LANE_RUN_JOURNAL_REASON_CODE_PATTERN` when non-null — a free-text
-   * detail is refused like a bad reason code. An intent: null.
+   * A result: an optional fixed reason detail (KF-14a), validated against
+   * `LANE_RUN_JOURNAL_REASON_CODE_PATTERN` when non-null — a free-text detail
+   * is refused like a bad reason code. Other kinds: null.
    */
   readonly detail: string | null;
   /** A result: the policy grant the action consumed, if any (§3.9.1: a consumed grant is named, never reused). Other kinds: null. */
@@ -599,8 +599,8 @@ function entryDetailError(snapshot: Record<string, unknown>, present: boolean): 
   if (detail === null) {
     return null;
   }
-  // A result or a conduct carries a detail, like a reason code (KF-14a, review).
-  if (snapshot.kind === 'intent') {
+  // Only a result carries a detail, like a reason code (KF-14a, review).
+  if (snapshot.kind !== 'result') {
     return 'LaneRunJournal detail must be null on an intent or conduct entry';
   }
   // The existing token pattern or a declared base branch (`main` or
