@@ -12,6 +12,7 @@ import { createCodec, decodeJsonDocument, parseIsoInstantMs } from '@fleet/share
 
 import {
   SEAT_HEALTH_MAX_CLEARED,
+  SEAT_HEALTH_MAX_DAILY_PROBE_COUNT,
   SEAT_HEALTH_MAX_MARKS,
   type SeatHealthClearedKey,
   type SeatHealthLoadResult,
@@ -51,6 +52,9 @@ const STATE = createCodec(
             markedAtIso: INSTANT,
             code: { kind: 'enum', values: PROVIDER_REFUSAL_CODES },
             lastProbeAtIso: { kind: 'nullable', of: INSTANT },
+            dailyProbeCount: {
+              optional: { kind: 'integer', min: 1, max: SEAT_HEALTH_MAX_DAILY_PROBE_COUNT },
+            },
           },
         },
       },
@@ -79,13 +83,16 @@ function hasDistinctSeatKeys(entries: readonly { readonly key: string }[]): bool
   return entries.every((entry) => isSeatKey(entry.key)) && new Set(entries.map((entry) => entry.key)).size === entries.length;
 }
 
-/** What the schema cannot say: real seat keys, one entry per key and list, and readable times. */
+/** What the schema cannot say: real seat keys, one entry per key and list, readable times and a probed count. */
 function isSound(state: SeatHealthState): boolean {
   return (
     hasDistinctSeatKeys(state.marks) &&
     hasDistinctSeatKeys(state.cleared) &&
     state.marks.every(
-      (mark) => isInstant(mark.markedAtIso) && (mark.lastProbeAtIso === null || isInstant(mark.lastProbeAtIso)),
+      (mark) =>
+        isInstant(mark.markedAtIso) &&
+        (mark.lastProbeAtIso === null || isInstant(mark.lastProbeAtIso)) &&
+        (mark.dailyProbeCount === undefined || mark.lastProbeAtIso !== null),
     ) &&
     state.cleared.every((entry) => isInstant(entry.clearedAtIso))
   );
@@ -133,17 +140,34 @@ function lastCleared(cleared: readonly SeatHealthClearedKey[]): SeatHealthCleare
     .map((held) => held.entry);
 }
 
-const MARK_FIELDS = ['code', 'key', 'lastProbeAtIso', 'markedAtIso'];
+const BASE_MARK_FIELDS = ['code', 'key', 'lastProbeAtIso', 'markedAtIso'];
+const MARK_FIELDS = [...BASE_MARK_FIELDS, 'dailyProbeCount'].sort((left, right) => left.localeCompare(right));
+
+function hasExactFields(mark: SeatHealthMark, expected: readonly string[]): boolean {
+  const fields = Object.keys(mark).sort((left, right) => left.localeCompare(right));
+  return fields.length === expected.length && fields.every((field, index) => field === expected[index]);
+}
+
+function isProbeCount(count: number | undefined, lastProbeAtIso: string | null): boolean {
+  if (count === undefined) {
+    return true;
+  }
+  return (
+    lastProbeAtIso !== null &&
+    Number.isSafeInteger(count) &&
+    count >= 1 &&
+    count <= SEAT_HEALTH_MAX_DAILY_PROBE_COUNT
+  );
+}
 
 /** The storeable shape of one mark beyond what the codec enforces on a bounded list. */
 function isStoreableMark(mark: SeatHealthMark): boolean {
-  const fields = Object.keys(mark).sort((left, right) => left.localeCompare(right));
   return (
-    fields.length === MARK_FIELDS.length &&
-    fields.every((field, index) => field === MARK_FIELDS[index]) &&
+    hasExactFields(mark, mark.dailyProbeCount === undefined ? BASE_MARK_FIELDS : MARK_FIELDS) &&
     isSeatKey(mark.key) &&
     isInstant(mark.markedAtIso) &&
     (mark.lastProbeAtIso === null || isInstant(mark.lastProbeAtIso)) &&
+    isProbeCount(mark.dailyProbeCount, mark.lastProbeAtIso) &&
     (PROVIDER_REFUSAL_CODES as readonly string[]).includes(mark.code)
   );
 }
