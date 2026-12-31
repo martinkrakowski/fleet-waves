@@ -34,8 +34,15 @@ export type GatePhase = 'fast' | 'slow';
 /** The phase a gate request asks for: one phase, or the whole gate (`all`). */
 export type GatePhaseRequest = GatePhase | 'all';
 
-/** Root package scripts that are slow: the full suites and the e2e scenarios. */
-const SLOW_PACKAGE_SCRIPTS: readonly string[] = ['test', 'test:bin', 'test:e2e'];
+/** Root package scripts that are unconditionally slow: the shell tests and the e2e scenarios. */
+const SLOW_PACKAGE_SCRIPTS: readonly string[] = ['test:bin', 'test:e2e'];
+
+/** Package runners whose direct `test` script may name test files. */
+const DIRECT_PACKAGE_RUNNERS: readonly string[] = ['yarn', 'npm', 'pnpm', 'bun'];
+
+/** A test file argument: no glob, a non-empty stem and a recognised test extension. */
+const TEST_FILE_ARGUMENT = /(?:^|\/)[^/]+\.(?:test|spec)\.[cm]?[jt]sx?$/;
+const GLOB_CHARACTERS = /[*?[\]{}]/;
 
 /** Repository check scripts that are slow: the duplication scan over the lane's own changes. */
 const SLOW_NODE_SCRIPTS: readonly string[] = ['scripts/check-duplication.mjs'];
@@ -57,11 +64,66 @@ const FAST_NODE_SCRIPTS: readonly string[] = [
   'scripts/check-matcherless-expect.mjs',
 ];
 
+function isOptionValue(value: string | undefined): value is string {
+  return value !== undefined && value.length > 0 && !value.startsWith('-');
+}
+
+interface PackageScriptInvocation {
+  readonly script: string;
+  readonly args: readonly string[];
+}
+
+/**
+ * The direct package-runner script invocation and its trailing arguments, or
+ * null when argv is not a direct runner. Accepts an optional `corepack` front,
+ * optional `workspace <pkg>` or `--cwd <dir>` / `--cwd=<dir>`, and an optional
+ * `run` before the script name.
+ */
+function packageScriptInvocation(argv: readonly string[]): PackageScriptInvocation | null {
+  let cursor = argv[0] === 'corepack' && DIRECT_PACKAGE_RUNNERS.includes(argv[1] ?? '') ? 1 : 0;
+  if (!DIRECT_PACKAGE_RUNNERS.includes(argv[cursor] ?? '')) {
+    return null;
+  }
+  cursor += 1;
+  for (;;) {
+    if (argv[cursor] === 'workspace' && isOptionValue(argv[cursor + 1])) {
+      cursor += 2;
+      continue;
+    }
+    if (argv[cursor] === '--cwd' && isOptionValue(argv[cursor + 1])) {
+      cursor += 2;
+      continue;
+    }
+    if (argv[cursor]?.startsWith('--cwd=') && isOptionValue(argv[cursor]?.slice(6))) {
+      cursor += 1;
+      continue;
+    }
+    break;
+  }
+  if (argv[cursor] === 'run') {
+    cursor += 1;
+  }
+  const script = argv[cursor];
+  return script === undefined ? null : { script, args: argv.slice(cursor + 1) };
+}
+
+function isNamedTestFileArgument(arg: string): boolean {
+  return !arg.startsWith('-') && !GLOB_CHARACTERS.test(arg) && TEST_FILE_ARGUMENT.test(arg);
+}
+
+/** A direct `test` invocation is fast only when every trailing argument names a test file. */
+function namedTestFilesPhase(args: readonly string[]): GatePhase {
+  const files = args[0] === '--' ? args.slice(1) : args;
+  const allNamedTestFiles = files.length > 0 && files.every(isNamedTestFileArgument);
+  return allNamedTestFiles ? 'fast' : 'slow';
+}
+
 /**
  * The phase of one command argv, or `undefined` when it has no
- * classification. A `yarn test` with a `--filter` narrowing is still `test`.
- * A `node` script is matched by its script path (argument 1); extra
- * arguments (such as the gate's `--base`) do not change the class.
+ * classification. A `yarn test` with named test files is fast; a suite with no
+ * files or with flags, globs, directories or other arguments is slow. A `node`
+ * script is matched by its script path (argument 1); extra arguments (such as
+ * the gate's `--base`) do not change the class.
  */
 export function classifyGateCommandPhase(argv: readonly string[]): GatePhase | undefined {
   if (argv[0] === 'node' && typeof argv[1] === 'string') {
@@ -69,8 +131,13 @@ export function classifyGateCommandPhase(argv: readonly string[]): GatePhase | u
     if (FAST_NODE_SCRIPTS.includes(argv[1])) return 'fast';
     return undefined;
   }
-  // The slow scripts are tested first: `test:bin` must never be read as another script.
-  if (SLOW_PACKAGE_SCRIPTS.some((script) => invokesPackageScript(argv, script))) return 'slow';
+  const invocation = packageScriptInvocation(argv);
+  if (invocation !== null) {
+    if (SLOW_PACKAGE_SCRIPTS.includes(invocation.script)) return 'slow';
+    if (invocation.script === 'test') return namedTestFilesPhase(invocation.args);
+  }
+  // Any remaining package-runner chain that runs `test` (such as `turbo test`) is a whole suite.
+  if (invokesPackageScript(argv, 'test')) return 'slow';
   if (FAST_PACKAGE_SCRIPTS.some((script) => invokesPackageScript(argv, script))) return 'fast';
   return undefined;
 }
