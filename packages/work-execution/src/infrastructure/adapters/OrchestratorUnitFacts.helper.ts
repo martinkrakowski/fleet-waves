@@ -775,8 +775,12 @@ function isValidOrder(value: unknown): boolean {
 
 /** A hole in the list is a missing order, never an absent one; the whole list is then unknown. */
 function validOrders(orders: unknown): orders is readonly OrchestratorUnitFactsOrder[] {
-  if (!Array.isArray(orders) || !isDenseList(orders)) return false;
-  return orders.every(isValidOrder);
+  try {
+    return Array.isArray(orders) && isDenseList(orders) && orders.every(isValidOrder);
+  } catch {
+    // A field that cannot be read makes its order, and so the list, unknown.
+    return false;
+  }
 }
 
 function validInputs(lanes: readonly OrchestratorUnitFactsLane[]): boolean {

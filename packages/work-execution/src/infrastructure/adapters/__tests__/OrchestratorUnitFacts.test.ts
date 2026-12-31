@@ -1037,6 +1037,25 @@ describe('readUnitFacts', () => {
     expect(facts.units[0]!.pathsFree).toBe(null);
   });
 
+  it('reads an order whose fields throw as unknown facts', async () => {
+    await writeBriefs('lane-a', DISPATCH, notesText({ title: 'Readable unit', tier: '1', depends: 'none', owned: 'packages/a' }));
+    const throwing = {
+      get id(): string {
+        throw new Error('unreadable');
+      },
+      ownedPaths: ['packages/b'],
+    };
+    const facts = await readUnitFacts({
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' })],
+      approvedOrders: [throwing],
+      openPullRequestFiles: [],
+      sha256: sha256Of,
+    });
+    expect(facts.units[0]!.approvedOrder).toBe(null);
+    expect(facts.units[0]!.pathsFree).toBe(null);
+  });
+
   it('reads an order without comparable owned paths as unknown facts', async () => {
     await writeBriefs('lane-a', DISPATCH, notesText({ title: 'Readable unit', tier: '1', depends: 'none', owned: 'packages/a' }));
     const sparsePaths: unknown[] = [];
