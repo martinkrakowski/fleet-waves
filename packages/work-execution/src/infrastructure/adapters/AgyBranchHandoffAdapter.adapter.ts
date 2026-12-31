@@ -40,7 +40,7 @@ import {
   writeDecodedFile,
   type TransferSteps,
 } from "./AgyTransfer.helper.js";
-import { hardenedGitArgv } from "./LaneDiffCheckAdapter.adapter.js";
+import { fromLocalBundle, hardenedGitArgv } from "./LaneDiffCheckAdapter.adapter.js";
 
 /** Default cap of the seed bundle; a full-history seed of fleet-v2 is about 38 MiB. */
 export const DEFAULT_SEED_MAX_BUNDLE_BYTES = 40 * 1024 * 1024;
@@ -419,7 +419,7 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
     if (init.exitCode !== 0) return unknown("transport");
     const fetched = await this.exec(
       this.agy,
-      hardenedGitArgv(workClone, ["fetch", "--quiet", agyBundlePath, `${ref}:${ref}`]),
+      fromLocalBundle(hardenedGitArgv(workClone, ["fetch", "--quiet", agyBundlePath, `${ref}:${ref}`])),
     );
     if (fetched.exitCode !== 0) return refuse("bundle-rejected");
     const checkout = await this.exec(

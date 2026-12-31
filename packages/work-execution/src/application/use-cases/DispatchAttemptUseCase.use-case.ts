@@ -20,7 +20,7 @@ import type {
   AttemptSeatOverrideRecord,
   RunnerKind,
 } from '../../domain/execution-records.js';
-import { parseSeatTool } from '../../domain/execution-records.js';
+import { laneFolderFormOf, parseSeatTool } from '../../domain/execution-records.js';
 import {
   readRequestedSeatOverride,
   readStoredSeatOverride,
@@ -849,6 +849,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         expectedCheckout,
         adoptedHead,
         parsedManifest,
+        recordedAttempt,
       );
       if (adoptionRefusal !== null) {
         return adoptionRefusal;
@@ -1635,6 +1636,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     expectedCheckout: string,
     adoptedHead: string,
     parsedManifest: Record<string, unknown>,
+    recordedAttempt: AttemptRecord | null,
   ): Promise<DispatchAttemptResult | null> {
     const densePrefixes = readBoundedDenseArray(parsedManifest['allowedPathPrefixes'], ADOPTION_PREFIX_CAP);
     if (
@@ -1684,6 +1686,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     const notAdopted = `The lane diff check could not run for attempt ${request.attemptId}; the strict-descendant head was not adopted`;
     const scanRequest = {
       worktreePath: request.worktreePath,
+      ...(recordedAttempt === null ? {} : { laneFolder: laneFolderFormOf(recordedAttempt) }),
       baseCommit: expectedCheckout,
       allowedPathPrefixes: densePrefixes.array as readonly string[],
       ...(ownedPaths !== undefined ? { ownedPaths } : {}),
