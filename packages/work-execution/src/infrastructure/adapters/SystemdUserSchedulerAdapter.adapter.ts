@@ -36,11 +36,12 @@ import type {
   DaemonSchedulerRendered,
   DaemonSchedulerRemoveCode,
   DaemonSchedulerRemoveResult,
+  DaemonSchedulerLockRefusalReason,
   DaemonSchedulerWriteCode,
   DaemonSchedulerWriteResult,
 } from '../../application/ports/out/DaemonSchedulerPort.out-port.js';
 
-import { withFileLock } from './file-store.js';
+import { FileLockTimeoutError, withFileLock } from './file-store.js';
 
 export interface SystemdUserSchedulerAdapterOptions {
   readonly unitDir: string;
@@ -177,7 +178,7 @@ export class SystemdUserSchedulerAdapter implements DaemonSchedulerPort {
   async write(input: DaemonSchedulerRendered): Promise<DaemonSchedulerWriteResult> {
     return this.exclusive(
       () => this.writeUnlocked(input),
-      () => unreadableAll(input),
+      (lockRefusalReason) => unreadableAll(input, lockRefusalReason),
     );
   }
 
@@ -259,7 +260,7 @@ export class SystemdUserSchedulerAdapter implements DaemonSchedulerPort {
   ): Promise<DaemonSchedulerRemoveResult> {
     return this.exclusive(
       () => this.removeUnlocked(unit),
-      () => unreadableRemove(unit),
+      (lockRefusalReason) => unreadableRemove(unit, lockRefusalReason),
     );
   }
 
@@ -273,9 +274,10 @@ export class SystemdUserSchedulerAdapter implements DaemonSchedulerPort {
    */
   private async exclusive<T>(
     operation: () => Promise<T>,
-    unreadable: () => T,
+    unreadable: (lockRefusalReason?: DaemonSchedulerLockRefusalReason) => T,
   ): Promise<T> {
     if (!(await isUsableUnitDir(this.options.unitDir))) {
+      // The lock was never attempted, so there is no refusal reason.
       return unreadable();
     }
     return serializeUnitDir(this.options.unitDir, async () => {
@@ -285,10 +287,14 @@ export class SystemdUserSchedulerAdapter implements DaemonSchedulerPort {
           // A unit directory removed since the check above stays removed.
           createParent: false,
         });
-      } catch {
+      } catch (error) {
         // The lock was not taken: the unit files stay untouched and the pair
-        // answers unreadable, never half a pair.
-        return unreadable();
+        // answers unreadable, never half a pair. The refusal is typed — a
+        // wait that ran out versus a lock refused outright — and never carries
+        // the raw error, its message, a path or a stack.
+        return unreadable(
+          error instanceof FileLockTimeoutError ? 'lock-timeout' : 'lock-refused',
+        );
       }
     });
   }
@@ -355,11 +361,15 @@ export class SystemdUserSchedulerAdapter implements DaemonSchedulerPort {
 }
 
 /** The all-unreadable result shaped by the rendered input's own pairs (OD7a2). */
-function unreadableAll(input: DaemonSchedulerRendered): {
+function unreadableAll(
+  input: DaemonSchedulerRendered,
+  lockRefusalReason?: DaemonSchedulerLockRefusalReason,
+): {
   readonly service: 'unreadable';
   readonly timer: 'unreadable';
   readonly shadowIntake?: { readonly service: 'unreadable'; readonly timer: 'unreadable' };
   readonly shadowRecordDay?: { readonly service: 'unreadable'; readonly timer: 'unreadable' };
+  readonly lockRefusalReason?: DaemonSchedulerLockRefusalReason;
 } {
   return {
     service: 'unreadable',
@@ -370,6 +380,7 @@ function unreadableAll(input: DaemonSchedulerRendered): {
     ...(input.shadowRecordDay === undefined
       ? {}
       : { shadowRecordDay: { service: 'unreadable', timer: 'unreadable' } }),
+    ...(lockRefusalReason === undefined ? {} : { lockRefusalReason }),
   };
 }
 
@@ -377,15 +388,23 @@ function unreadableAll(input: DaemonSchedulerRendered): {
  * The all-unreadable removal result of one unit's own shape: the driver pair
  * has no shadow pairs, the daemon pair has both.
  */
-function unreadableRemove(unit?: 'daemon' | 'driver'): DaemonSchedulerRemoveResult {
+function unreadableRemove(
+  unit?: 'daemon' | 'driver',
+  lockRefusalReason?: DaemonSchedulerLockRefusalReason,
+): DaemonSchedulerRemoveResult {
   if (unit === 'driver') {
-    return { service: 'unreadable', timer: 'unreadable' };
+    return {
+      service: 'unreadable',
+      timer: 'unreadable',
+      ...(lockRefusalReason === undefined ? {} : { lockRefusalReason }),
+    };
   }
   return {
     service: 'unreadable',
     timer: 'unreadable',
     shadowIntake: { service: 'unreadable', timer: 'unreadable' },
     shadowRecordDay: { service: 'unreadable', timer: 'unreadable' },
+    ...(lockRefusalReason === undefined ? {} : { lockRefusalReason }),
   };
 }
 
