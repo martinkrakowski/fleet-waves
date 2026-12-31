@@ -100,21 +100,6 @@ function readSyncReport(result: RecordForgeObservationResult): SyncReport {
   return { syncOutcome: 'refused', repositoryCount: 0, problemCount: 1 };
 }
 
-/**
- * The later of this instance's own last attempt and the journal's last run.
- * An unreadable journal time wins over a readable one, because the schedule
- * refuses a last run it cannot read.
- */
-function laterRunAtIso(attemptAtIso: string | null, journalAtIso: string | null): string | null {
-  if (journalAtIso === null) return attemptAtIso;
-  if (attemptAtIso === null) return journalAtIso;
-  const journalMs = Date.parse(journalAtIso);
-  if (Number.isNaN(journalMs)) return journalAtIso;
-  const attemptMs = Date.parse(attemptAtIso);
-  if (Number.isNaN(attemptMs)) return attemptAtIso;
-  return attemptMs >= journalMs ? attemptAtIso : journalAtIso;
-}
-
 export class RunPeriodicForgeSyncUseCase {
   /** The time of this instance's own last attempt; it stands in for the journal. */
   private lastAttemptAtIso: string | null = null;
@@ -138,12 +123,14 @@ export class RunPeriodicForgeSyncUseCase {
     if (!journal.ok) return refused('journal-unreadable');
     const nowIso = this.readClock();
 
-    const decision = decidePeriodicForgeSync({
-      haltState,
-      nowIso,
-      lastRunAtIso: laterRunAtIso(this.lastAttemptAtIso, journal.lastRunAtIso),
-      intervalMinutes: request.intervalMinutes ?? DEFAULT_FORGE_SYNC_MINUTES,
-    });
+    // Both times must allow the run. The later one alone would not do: a journal
+    // time ahead of a clock that was set back is due at every tick, and with a
+    // journal that cannot be written it would stay so.
+    const intervalMinutes = request.intervalMinutes ?? DEFAULT_FORGE_SYNC_MINUTES;
+    const decide = (lastRunAtIso: string | null) =>
+      decidePeriodicForgeSync({ haltState, nowIso, lastRunAtIso, intervalMinutes });
+    const byOwnAttempt = decide(this.lastAttemptAtIso);
+    const decision = byOwnAttempt.action === 'skip' ? byOwnAttempt : decide(journal.lastRunAtIso);
     if (decision.action === 'skip') {
       return skipped(decision.reason);
     }

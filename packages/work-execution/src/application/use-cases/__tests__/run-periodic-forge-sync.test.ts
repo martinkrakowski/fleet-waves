@@ -271,6 +271,18 @@ describe('RunPeriodicForgeSyncUseCase', () => {
     expect(delayed.calls).toHaveLength(1);
   });
 
+  it('reads once per interval when the clock was set back and the journal cannot be written', async () => {
+    let clock = '2026-12-30T08:00:00.000Z';
+    const tick = harness({ now: () => clock, lastRunAtIso: NOW, journalThrows: true });
+    expect((await tick.useCase.execute({ intervalMinutes: 10 })).reason).toBe('journal-write-failed');
+    clock = '2026-12-30T08:01:00.000Z';
+    expect((await tick.useCase.execute({ intervalMinutes: 10 })).reason).toBe('not-due');
+    expect(tick.calls).toHaveLength(1);
+    clock = '2026-12-30T08:10:00.000Z';
+    expect((await tick.useCase.execute({ intervalMinutes: 10 })).reason).toBe('journal-write-failed');
+    expect(tick.calls).toHaveLength(2);
+  });
+
   it('skips a tick while the one before still reads the forge, and runs again afterwards', async () => {
     const journal: string[] = [];
     let clock = '2026-12-30T10:00:00.000Z';
