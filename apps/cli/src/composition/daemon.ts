@@ -1,12 +1,13 @@
 /**
  * Daemon composition (lane DT10b): builds the stores, the merge pass, the tick
  * and status use cases and the deadline-guarded forge probe behind
- * `fleet-v2 daemon tick|status|pause|resume`. Called by the CLI composition
- * root; it performs no I/O at construction and runs no `git` subprocess (every
+ * `fleet-v2 daemon tick|status|pause|resume`, and the read-only preflight behind
+ * `daemon takeover-check`. Called by the CLI composition root; it performs no I/O at construction and runs no `git` subprocess (every
  * forge read and the probe go through the injected `gh` runner, an argument
  * array without a shell).
  */
 import { newUlid } from '../ulid.js';
+import { promises as fs } from 'node:fs';
 import { types } from 'node:util';
 
 import {
@@ -41,7 +42,6 @@ import {
   type GhForgeMergeReadAdapter,
   type GhInvocationResult,
   type InspectDaemonStatusPort,
-  type LegacyDriverProbePort,
   type MergePolicyAnswer,
   type MergePolicyPort,
   type MergePolicySource,
@@ -62,7 +62,6 @@ import {
   type LoadResult,
 } from '@fleet/installation';
 import {
-  ORCHESTRATOR_REQUEST_STATES,
   OrchestratorRequestRepositoryAdapter,
   type OrchestratorRequestState,
 } from '@fleet/operator-coordination';
@@ -70,49 +69,61 @@ import {
 import { ReplanDigestJob, type ProposeReplanDryRunPort } from '../daemon/replan-digest-job.js';
 import type { FleetCliRuntime, FleetCliRuntimeOptions } from '../composition.js';
 
-/** The pending (non-terminal) orchestrator request states counted by the takeover preflight. */
-const PENDING_ORCHESTRATOR_REQUEST_STATES: readonly OrchestratorRequestState[] = ORCHESTRATOR_REQUEST_STATES.filter(
-  (state) => state === 'queued' || state === 'claimed' || state === 'cancel-requested' || state === 'deferred',
-);
+/** The states of a request that has not ended, counted by the takeover preflight. */
+const PENDING_ORCHESTRATOR_REQUEST_STATES: readonly OrchestratorRequestState[] = [
+  'queued',
+  'claimed',
+  'cancel-requested',
+  'deferred',
+];
 
 export interface CreateDriverTakeoverPreflightInput {
   readonly stateDir: string;
   readonly processPattern: string;
   readonly lockPath: string;
   readonly nowIso: () => string;
+  /** Runs the probe's read commands; this host's executor when absent. */
   readonly executor?: CommandExecutorPort;
-  readonly legacyProbe?: LegacyDriverProbePort;
-  readonly countPendingRequests?: () => Promise<number>;
 }
 
 /**
- * Read-only driver-takeover preflight composition: every state store is opened
- * with `readOnly: true` so the check never creates, prepares to write or
- * quarantines a file, and the legacy probe runs only bounded read commands.
+ * The read-only driver takeover preflight: both stores are opened with
+ * `readOnly: true`, so nothing is created, locked or quarantined, and the
+ * legacy probe runs only its bounded read commands.
+ *
+ * A lease file that is absent means "no lease" only inside a state directory
+ * that is there: a missing directory fails the lease read, which makes the
+ * verdict `unknown`.
  */
 export function createDriverTakeoverPreflight(
   input: CreateDriverTakeoverPreflightInput,
-): DriverTakeoverPreflightUseCase {
+): Pick<DriverTakeoverPreflightUseCase, 'execute'> {
   const { stateDir, processPattern, lockPath, nowIso } = input;
-  const lease = new ConductorDriverLeaseAdapter({ stateDir, readOnly: true });
-  const legacyProbe =
-    input.legacyProbe ??
-    new LegacyDriverProbeAdapter({
+  const leaseStore = new ConductorDriverLeaseAdapter({ stateDir, readOnly: true });
+  const requests = new OrchestratorRequestRepositoryAdapter({ stateDir, readOnly: true });
+  return new DriverTakeoverPreflightUseCase({
+    lease: {
+      read: async () => {
+        if (!(await fs.stat(stateDir)).isDirectory()) {
+          throw new Error('state-dir-unavailable');
+        }
+        return await leaseStore.read();
+      },
+    },
+    legacyProbe: new LegacyDriverProbeAdapter({
       executor: input.executor ?? new LocalExecutor(),
       processPattern,
       lockPath,
-    });
-  const countPendingRequests =
-    input.countPendingRequests ??
-    (async (): Promise<number> => {
-      const requests = new OrchestratorRequestRepositoryAdapter({ stateDir, readOnly: true });
+    }),
+    countPendingRequests: async () => {
       const result = await requests.list({ states: PENDING_ORCHESTRATOR_REQUEST_STATES });
-      if (result.outcome !== 'ok' || result.truncated === true) {
+      if (result.outcome !== 'ok' || result.truncated) {
         throw new Error('pending-requests-unavailable');
       }
       return result.requests.length;
-    });
-  return new DriverTakeoverPreflightUseCase({ lease, legacyProbe, countPendingRequests, nowIso });
+    },
+    nowIso,
+  });
 }
 
 /** The `gh api rate_limit` probe's normal timeout (plan §3.1); the tick deadline can only shorten it. */
