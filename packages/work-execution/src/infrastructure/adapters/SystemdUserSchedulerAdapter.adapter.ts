@@ -8,7 +8,7 @@
  * `unitDir` renamed into place; equal bytes are unchanged and not rewritten.
  *
  * One unit directory is changed by one operation at a time: an in-process
- * queue orders the callers of this process, and a lock file in the unit
+ * queue orders the callers of this process, and for a change a lock file in the unit
  * directory keeps a second process — a second CLI run — out until the pair is
  * whole. Without that second lock a concurrent install and uninstall could
  * interleave their writes and removals and leave a timer without its service
@@ -97,10 +97,8 @@ export class SystemdUserSchedulerAdapter implements DaemonSchedulerPort {
   constructor(private readonly options: SystemdUserSchedulerAdapterOptions) {}
 
   async read(input: DaemonSchedulerRendered): Promise<DaemonSchedulerReadResult> {
-    return this.exclusive(
-      () => this.readUnlocked(input),
-      () => unreadableAll(input),
-    );
+    // A read changes nothing, so it leaves no lock file and never waits for another process.
+    return serializeUnitDir(this.options.unitDir, () => this.readUnlocked(input));
   }
 
   private async readUnlocked(
@@ -284,6 +282,8 @@ export class SystemdUserSchedulerAdapter implements DaemonSchedulerPort {
       try {
         return await withFileLock(this.lockPath(), operation, {
           timeoutMs: this.options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS,
+          // A unit directory removed since the check above stays removed.
+          createParent: false,
         });
       } catch {
         // The lock was not taken: the unit files stay untouched and the pair

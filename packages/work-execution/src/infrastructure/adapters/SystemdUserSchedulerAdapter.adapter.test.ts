@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   promises as fsPromises,
   readFileSync,
@@ -653,6 +654,45 @@ describe('SystemdUserSchedulerAdapter', () => {
       // Nothing was written: the pair is never half a pair.
       expect(existsSync(path.join(dir, DRIVER_SERVICE_UNIT_KEY))).toBe(false);
       expect(existsSync(path.join(dir, DRIVER_TIMER_UNIT_KEY))).toBe(false);
+    } finally {
+      holder.stop();
+    }
+  });
+
+  it('never recreates a unit directory removed while an operation waits', async () => {
+    const dir = path.join(makeTempDir(), 'units');
+    mkdirSync(dir);
+    const holder = startLockHolder(dir);
+    try {
+      await waitForFile(holder.readyPath);
+      const adapter = new SystemdUserSchedulerAdapter({ unitDir: dir });
+      const pair = { service: SERVICE_TEXT, timer: TIMER_TEXT, unit: 'driver' } as const;
+      // The first waits for the holder's lock; the second has passed its own check and waits behind it.
+      const first = adapter.write(pair);
+      const second = adapter.write(pair);
+      await delay(100);
+      rmSync(dir, { recursive: true, force: true });
+      const unreadable = { service: 'unreadable', timer: 'unreadable' };
+      await expect(first).resolves.toEqual(unreadable);
+      await expect(second).resolves.toEqual(unreadable);
+      expect(existsSync(dir)).toBe(false);
+    } finally {
+      mkdirSync(dir, { recursive: true });
+      holder.stop();
+    }
+  });
+
+  it('reads without a lock file and without waiting for another process', async () => {
+    const dir = makeTempDir();
+    const adapter = new SystemdUserSchedulerAdapter({ unitDir: dir, lockTimeoutMs: 60_000 });
+    const pair = { service: SERVICE_TEXT, timer: TIMER_TEXT, unit: 'driver' } as const;
+    await adapter.write(pair);
+    const holder = startLockHolder(dir);
+    try {
+      await waitForFile(holder.readyPath);
+      const held = readFileSync(path.join(dir, SCHEDULER_LOCK_FILE), 'utf8');
+      await expect(adapter.read(pair)).resolves.toEqual({ service: 'unchanged', timer: 'unchanged' });
+      expect(readFileSync(path.join(dir, SCHEDULER_LOCK_FILE), 'utf8')).toBe(held);
     } finally {
       holder.stop();
     }
