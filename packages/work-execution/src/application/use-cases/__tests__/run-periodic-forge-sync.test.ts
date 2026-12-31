@@ -1,0 +1,234 @@
+import { describe, expect, it } from 'vitest';
+
+import type { PeriodicForgeSyncHaltState } from '../../../domain/periodic-forge-sync.js';
+import type {
+  ForgeRepositorySync,
+  RecordForgeObservationResult,
+} from '../../ports/in/RecordForgeObservationPort.in-port.js';
+import {
+  RunPeriodicForgeSyncUseCase,
+  type RunPeriodicForgeSyncDependencies,
+  type RunPeriodicForgeSyncJournalEntry,
+} from '../RunPeriodicForgeSyncUseCase.use-case.js';
+
+const NOW = '2026-12-30T10:00:00.000Z';
+const ELEVEN_MINUTES_AGO = '2026-12-30T09:49:00.000Z';
+
+function repository(projectId: string, problems: ForgeRepositorySync['problems'] = []): ForgeRepositorySync {
+  return {
+    projectId,
+    repository: `example-org/${projectId}`,
+    pullRequests: 2,
+    mergeRecords: 1,
+    ownerItems: 0,
+    problems,
+  };
+}
+
+interface HarnessOptions {
+  readonly now?: string;
+  readonly haltState?: PeriodicForgeSyncHaltState;
+  readonly lastRunAtIso?: string | null;
+  /** The forge's answer, or `throws` for a forge that fails. */
+  readonly result?: RecordForgeObservationResult | 'throws';
+  readonly journalThrows?: boolean;
+  readonly haltStateThrows?: boolean;
+  readonly lastRunThrows?: boolean;
+}
+
+interface Harness {
+  readonly useCase: RunPeriodicForgeSyncUseCase;
+  /** Every request the tick sent to the forge. */
+  readonly calls: unknown[];
+  /** Every journal entry the tick wrote. */
+  readonly journal: RunPeriodicForgeSyncJournalEntry[];
+}
+
+function harness(options: HarnessOptions = {}): Harness {
+  const calls: unknown[] = [];
+  const journal: RunPeriodicForgeSyncJournalEntry[] = [];
+  const result: RecordForgeObservationResult | 'throws' = options.result ?? {
+    outcome: 'recorded',
+    repositories: [repository('project-a')],
+  };
+  const dependencies: RunPeriodicForgeSyncDependencies = {
+    forgeSync: {
+      recordForgeObservation: async (request) => {
+        calls.push(request);
+        if (result === 'throws') throw new Error('the forge could not be read');
+        return result;
+      },
+    },
+    readHaltState: async () => {
+      if (options.haltStateThrows) throw new Error('the halt marker could not be read');
+      return options.haltState ?? 'clear';
+    },
+    readLastRunAtIso: async () => {
+      if (options.lastRunThrows) throw new Error('the sync journal could not be read');
+      return options.lastRunAtIso ?? null;
+    },
+    recordSyncJournal: async (entry) => {
+      journal.push(entry);
+      if (options.journalThrows) throw new Error('the sync journal could not be written');
+    },
+    nowIso: () => options.now ?? NOW,
+  };
+  return { useCase: new RunPeriodicForgeSyncUseCase(dependencies), calls, journal };
+}
+
+describe('RunPeriodicForgeSyncUseCase', () => {
+  it('runs forge sync when due, journals the outcome, and skips while halted without calling the forge', async () => {
+    const due = harness();
+    const ran = await due.useCase.execute({});
+    expect(ran).toEqual({
+      outcome: 'ran',
+      reason: null,
+      syncOutcome: 'recorded',
+      repositoryCount: 1,
+      problemCount: 0,
+    });
+    expect(due.calls).toEqual([{}]);
+    expect(due.journal).toEqual([
+      { atIso: NOW, outcome: 'recorded', repositoryCount: 1, problemCount: 0 },
+    ]);
+
+    const halted = harness({ haltState: 'halted' });
+    const skipped = await halted.useCase.execute({});
+    expect(skipped).toEqual({
+      outcome: 'skipped',
+      reason: 'halted',
+      syncOutcome: null,
+      repositoryCount: 0,
+      problemCount: 0,
+    });
+    expect(halted.calls).toHaveLength(0);
+    expect(halted.journal).toHaveLength(0);
+  });
+
+  it('records unavailable and thrown forge sync outcomes without throwing', async () => {
+    const unavailable = harness({
+      result: {
+        outcome: 'unavailable',
+        reason: 'sync-incomplete',
+        repositories: [repository('project-a', ['forge-read-unavailable']), repository('project-b')],
+      },
+    });
+    const reported = await unavailable.useCase.execute({});
+    expect(reported).toEqual({
+      outcome: 'ran',
+      reason: null,
+      syncOutcome: 'unavailable',
+      repositoryCount: 2,
+      problemCount: 1,
+    });
+    expect(unavailable.journal).toEqual([
+      { atIso: NOW, outcome: 'unavailable', repositoryCount: 2, problemCount: 1 },
+    ]);
+
+    const refused = harness({
+      result: { outcome: 'refused', reason: 'profiles-unreadable' },
+    });
+    const notRead = await refused.useCase.execute({});
+    expect(notRead).toEqual({
+      outcome: 'ran',
+      reason: null,
+      syncOutcome: 'refused',
+      repositoryCount: 0,
+      problemCount: 1,
+    });
+
+    const thrown = harness({ result: 'throws' });
+    const failed = await thrown.useCase.execute({});
+    expect(failed).toEqual({
+      outcome: 'ran',
+      reason: null,
+      syncOutcome: 'threw',
+      repositoryCount: 0,
+      problemCount: 1,
+    });
+    expect(thrown.journal).toEqual([
+      { atIso: NOW, outcome: 'threw', repositoryCount: 0, problemCount: 1 },
+    ]);
+  });
+
+  it('waits for the interval after a sync whose journal entry could not be written', async () => {
+    const tick = harness({ journalThrows: true });
+    const first = await tick.useCase.execute({ intervalMinutes: 10 });
+    expect(first).toEqual({
+      outcome: 'refused',
+      reason: 'journal-write-failed',
+      syncOutcome: 'recorded',
+      repositoryCount: 1,
+      problemCount: 0,
+    });
+    expect(tick.calls).toHaveLength(1);
+
+    const second = await tick.useCase.execute({ intervalMinutes: 10 });
+    expect(second).toEqual({
+      outcome: 'skipped',
+      reason: 'not-due',
+      syncOutcome: null,
+      repositoryCount: 0,
+      problemCount: 0,
+    });
+    expect(tick.calls).toHaveLength(1);
+  });
+
+  it('skips while the halt state is unknown', async () => {
+    const unknown = harness({ haltState: 'unknown' });
+    const skipped = await unknown.useCase.execute({});
+    expect(skipped).toEqual({
+      outcome: 'skipped',
+      reason: 'halt-unknown',
+      syncOutcome: null,
+      repositoryCount: 0,
+      problemCount: 0,
+    });
+    expect(unknown.calls).toHaveLength(0);
+  });
+
+  it('treats a halt state it cannot read as unknown', async () => {
+    const unreadable = harness({ haltStateThrows: true });
+    const skipped = await unreadable.useCase.execute({});
+    expect(skipped).toEqual({
+      outcome: 'skipped',
+      reason: 'halt-unknown',
+      syncOutcome: null,
+      repositoryCount: 0,
+      problemCount: 0,
+    });
+    expect(unreadable.calls).toHaveLength(0);
+  });
+
+  it('refuses the tick when the journal of the last run cannot be read', async () => {
+    const unreadable = harness({ lastRunThrows: true });
+    const refused = await unreadable.useCase.execute({});
+    expect(refused).toEqual({
+      outcome: 'refused',
+      reason: 'journal-unreadable',
+      syncOutcome: null,
+      repositoryCount: 0,
+      problemCount: 0,
+    });
+    expect(unreadable.calls).toHaveLength(0);
+    expect(unreadable.journal).toHaveLength(0);
+  });
+
+  it('runs again once the interval has passed since the journaled run', async () => {
+    const tick = harness({ lastRunAtIso: ELEVEN_MINUTES_AGO });
+    const ran = await tick.useCase.execute({ intervalMinutes: 10 });
+    expect(ran.outcome).toBe('ran');
+    expect(tick.calls).toHaveLength(1);
+
+    const notDue = harness({ lastRunAtIso: ELEVEN_MINUTES_AGO });
+    const skipped = await notDue.useCase.execute({ intervalMinutes: 30 });
+    expect(skipped).toEqual({
+      outcome: 'skipped',
+      reason: 'not-due',
+      syncOutcome: null,
+      repositoryCount: 0,
+      problemCount: 0,
+    });
+    expect(notDue.calls).toHaveLength(0);
+  });
+});

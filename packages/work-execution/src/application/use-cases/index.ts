@@ -140,6 +140,7 @@ export * from "./RunDaemonTickUseCase.use-case.js";
 export * from "./RunInvariantChecksUseCase.use-case.js";
 export * from "./RunMergePassUseCase.use-case.js";
 export * from "./RunOrchestratorTickUseCase.use-case.js";
+export * from "./RunPeriodicForgeSyncUseCase.use-case.js";
 export * from "./SaveLaneEditsUseCase.use-case.js";
 export * from "./seat-bar.js";
 export * from "./shadow-day/index.js";
