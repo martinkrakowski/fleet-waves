@@ -640,6 +640,26 @@ async function collectQualityIssues(
   return issues.slice(0, MAX_CI_QUALITY_ISSUES);
 }
 
+/** The rollup contexts of one head, asked with the pull request number when there is one; a refused call is not ok. */
+async function readRollup(
+  runGh: (args: readonly string[], timeoutMs?: number) => Promise<GhInvocationResult>,
+  owner: string,
+  repo: string,
+  headSha: string,
+  pullRequest: number | null,
+  timeoutMs: number,
+): Promise<ContextRead> {
+  const query = pullRequest === null ? CONTEXTS_QUERY : CONTEXTS_QUERY_WITH_PR;
+  const listed = await runGh(
+    [
+      'api', 'graphql', '-f', `query=${query}`, '-f', `owner=${owner}`, '-f', `repo=${repo}`, '-f', `oid=${headSha}`,
+      ...(pullRequest === null ? [] : ['-F', `pr=${pullRequest}`]),
+    ],
+    timeoutMs,
+  );
+  return listed.exitCode === 0 ? contextsOf(listed.stdout) : { ok: false };
+}
+
 /** The names of the red contexts that are not a failed quality check: cleaned, without repeats, bounded. */
 function failedCheckNamesOf(contexts: readonly ContextFact[], isQuality: (context: ContextFact) => boolean): readonly string[] {
   const names = contexts
@@ -980,26 +1000,7 @@ export class CiFailureDetailsAdapter implements CiFailureDetailsPort {
       context.kind === 'check-run' && (names.includes(context.name) || (context.appSlug !== '' && slugs.includes(context.appSlug)));
     let classified: { readonly classification: 'quality-only' | 'pending'; readonly issues: readonly CiQualityIssue[] } | null = null;
     try {
-      const listed = await runGh(
-        [
-          'api',
-          'graphql',
-          '-f',
-          `query=${pullRequest === null ? CONTEXTS_QUERY : CONTEXTS_QUERY_WITH_PR}`,
-          '-f',
-          `owner=${owner}`,
-          '-f',
-          `repo=${repo}`,
-          '-f',
-          `oid=${headSha}`,
-          ...(pullRequest === null ? [] : ['-F', `pr=${pullRequest}`]),
-        ],
-        timeoutMs,
-      );
-      if (listed.exitCode !== 0) {
-        return unknown;
-      }
-      const read = contextsOf(listed.stdout);
+      const read = await readRollup(runGh, owner, repo, headSha, pullRequest, timeoutMs);
       if (!read.ok) {
         return unknown;
       }
