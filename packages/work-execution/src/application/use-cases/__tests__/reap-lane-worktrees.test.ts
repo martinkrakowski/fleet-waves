@@ -1901,7 +1901,9 @@ describe('ReapLaneWorktreesUseCase', () => {
           name.startsWith('ReapLaneWorktrees') ||
           name.startsWith('ReapZombies') ||
           // parked-run release after a verified push and patch (owner decision 2026-12-11; third remover, reviewed)
-          name.startsWith('ReleaseParkedWorktrees');
+          name.startsWith('ReleaseParkedWorktrees') ||
+          // lane repositories only, with a closed record and the work received; worktrees go by removeOrphanWorktree
+          name.startsWith('ReapOrphanWorktrees');
         if (referencesRemoveWorktree && !allowedRemoveWorktreeCallers) {
           offenders.push(`${name} (removeWorktree)`);
         }

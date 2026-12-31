@@ -6,6 +6,8 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { CommandExecutorPort } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { StartLaneRunRequest } from '../../../application/ports/in/StartLaneRunPort.in-port.js';
+import { ReapLaneWorktreesUseCase } from '../../../application/use-cases/ReapLaneWorktreesUseCase.use-case.js';
+import { ReapOrphanWorktreesUseCase } from '../../../application/use-cases/ReapOrphanWorktreesUseCase.use-case.js';
 import { CancelPreparedAttemptUseCase } from '../../../application/use-cases/CancelPreparedAttemptUseCase.use-case.js';
 import { StartLaneRunUseCase, type StartLaneRunDependencies } from '../../../application/use-cases/StartLaneRunUseCase.use-case.js';
 import type { AttemptRecord, AttemptRunnerRecord } from '../../../domain/execution-records.js';
@@ -308,6 +310,43 @@ describe('a start with a lane repository of its own', () => {
     const commit = git(h.lane, 'rev-parse', 'HEAD');
     expect(await h.laneRepositoryPort.receiveLaneCommit({ ...h.target, branchName: BRANCH, recordedHost, commit })).toEqual({ outcome: 'received' });
     expect(git(h.clone, 'rev-parse', `refs/heads/${BRANCH}`)).toBe(commit);
+  });
+});
+
+describe('a start with a lane repository that never got its run', () => {
+  /** Both passes that remove lane folders, 60 days later, over the stores of the start; the work order is closed. */
+  async function cleanUp(h: Harness) {
+    const nowIso = '2027-02-28T10:00:00.000Z';
+    const workOrder = { id: 'wo-a', projectId: 'project-a', state: 'stopped' };
+    const profile = {
+      projectId: 'project-a', status: 'active', repository: h.target.repositoryAddress, gateProcedures: [], revision: 1,
+      clones: { [HOST.hostName]: { path: h.clone, worktreeRoot: h.target.worktreeRoot } },
+    };
+    const stores = {
+      runRepo: h.runs, runJournal: { listForRun: async () => [], listForRuns: async () => new Map() }, executionJournal: h.slots, workspace: h.workspace,
+      attemptRepo: h.attempts, workOrderRepo: { findWorkOrderById: async () => workOrder, listWorkOrdersByProject: async () => [workOrder] },
+      profileRead: { readProjectProfile: async () => profile, listActiveProfiles: async () => [profile] },
+      runnerForAttempt: { runnerForAttempt: () => ({ ok: true, runner: { inspectWorktreeRun: async () => ({ state: 'idle' }) } }) },
+      laneArchive: null, laneRepository: h.laneRepositoryPort,
+    } as never;
+    return [
+      await new ReapLaneWorktreesUseCase(stores).reapLaneWorktrees({ dryRun: false, archiveUncollected: true, nowIso }),
+      await new ReapOrphanWorktreesUseCase(stores).reapOrphanWorktrees({ dryRun: false, retentionHours: 1, nowIso }),
+    ];
+  }
+
+  it('keeps its folder and its base however long it waits, and can go on', async () => {
+    const h = harness();
+    h.now.stop = { step: 'run', when: 'before' };
+    expect(await h.start()).toMatchObject({ outcome: 'incomplete', step: 'run' });
+    const kept = git(h.clone, 'for-each-ref', 'refs/fleet');
+    expect(await cleanUp(h)).toEqual([expect.objectContaining({ outcome: 'reaped' }), expect.objectContaining({ outcome: 'completed' })]);
+    expect(h.folders()).toEqual(['lane-1']);
+    expect(h.form()).toBe('own');
+    expect(kept).not.toBe('');
+    expect(git(h.clone, 'for-each-ref', 'refs/fleet')).toBe(kept);
+    expect(await h.start()).toMatchObject(STARTED);
+    await expectStarted(h, 'own');
   });
 });
 

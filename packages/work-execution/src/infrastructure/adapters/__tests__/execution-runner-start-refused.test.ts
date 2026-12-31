@@ -94,12 +94,44 @@ describe("ExecutionRunnerAdapter: the start-refused line of the process's own st
   it('reads a model-missing refusal as a start that did not happen, unless the status lists a session', async () => {
     const answer = { exitCode: 76, stdout: 'start-refused: model-missing\n', stderr: ABORT_LINE };
     const result = await startWith(answer);
-    expect(result.outcome).toBe('runner-unavailable');
+    expect(result).toEqual({ outcome: 'runner-unavailable', reason: 'model-missing' });
     expect(providerCodeOf(result)).toBeNull();
     const listed = await startWith(answer, { exitCode: 3, stdout: 'ses_other1\n', stderr: '' });
     expect(listed.outcome).toBe('unknown');
     const unreadable = await startWith(answer, { exitCode: 1, stdout: '', stderr: '' });
     expect(unreadable.outcome).toBe('unknown');
+
+    const onStderr = await startWith({
+      exitCode: 76,
+      stdout: '',
+      stderr: 'start-refused: model-missing\n',
+    });
+    expect(onStderr.outcome).toBe('unknown');
+    expect(onStderr.outcome === 'unknown' ? onStderr.reason : '').not.toBe('model-missing');
+
+    const repeated = await startWith({
+      exitCode: 76,
+      stdout: 'start-refused: model-missing\nstart-refused: model-missing\n',
+      stderr: ABORT_LINE,
+    });
+    expect(repeated.outcome).toBe('runner-unavailable');
+    expect(repeated.outcome === 'runner-unavailable' ? repeated.reason : '').not.toBe('model-missing');
+
+    const extraText = await startWith({
+      exitCode: 76,
+      stdout: 'start-refused: model-missing extra\n',
+      stderr: ABORT_LINE,
+    });
+    expect(extraText.outcome).toBe('runner-unavailable');
+    expect(extraText.outcome === 'runner-unavailable' ? extraText.reason : '').not.toBe('model-missing');
+
+    const wrongExit = await startWith({
+      exitCode: 75,
+      stdout: 'start-refused: model-missing\n',
+      stderr: ABORT_LINE,
+    });
+    expect(wrongExit.outcome).toBe('blocked');
+    expect(wrongExit.outcome === 'blocked' ? wrongExit.reason : '').not.toBe('model-missing');
   });
 
   it('reads the refusal in the largest output the launcher line scan can cover', async () => {
