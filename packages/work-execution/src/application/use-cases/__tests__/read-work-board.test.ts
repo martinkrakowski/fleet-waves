@@ -401,7 +401,7 @@ describe('gatherBoardFacts', () => {
     expect(facts.ownerItems).toEqual([ownerItem()]);
     expect(facts.questions).toEqual([question()]);
     expect(facts.reviewCounts).toEqual([
-      { headSha: 'd'.repeat(40), blocker: 0, major: 1, minor: 0, nit: 0, readAtIso: NOW },
+      { headSha: 'd'.repeat(40), result: 'fail', blocker: 0, major: 1, minor: 0, nit: 0, readAtIso: NOW },
     ]);
     expect(facts.reservations).toEqual([{ attemptId: 'att-1', held: true }]);
     expect(facts.briefReads).toHaveLength(1);

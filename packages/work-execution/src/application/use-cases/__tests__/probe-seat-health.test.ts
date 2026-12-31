@@ -226,6 +226,78 @@ describe('ProbeSeatHealthUseCase', () => {
     expect(world.openKinds).toEqual([]);
   });
 
+  it('retries a clear after the revision changes and does not cool down a discarded success', async () => {
+    const other = mark(OTHER_KEY);
+    const first = new World({ marks: [mark(KEY)] });
+    let saves = 0;
+    first.fault = (step) => {
+      saves += step === 'save' ? 1 : 0;
+      return step === 'save' && saves === 2
+        ? { before: (at) => at.write({ marks: [...at.marks, other] }) }
+        : undefined;
+    };
+    await expect(first.run()).resolves.toEqual({ outcome: 'cleared', key: KEY, notices: 'settled' });
+    expect(first.marks).toEqual([other]);
+    expect(first.cleared).toEqual([{ key: KEY, clearedAtIso: NOW }]);
+
+    const before = minutesAgo(10);
+    const second = new World({ marks: [mark(KEY, { lastProbeAtIso: before })] });
+    let secondSaves = 0;
+    second.fault = (step) => {
+      secondSaves += step === 'save' ? 1 : 0;
+      // The probe-time save is the first; the next three clear saves lose the revision.
+      return step === 'save' && secondSaves >= 2 && secondSaves <= 4
+        ? { before: (at) => at.write({}) }
+        : undefined;
+    };
+    await expect(second.run()).resolves.toEqual({ outcome: 'probed', key: KEY, notices: 'settled' });
+    expect(second.marks).toEqual([mark(KEY, { lastProbeAtIso: before })]);
+    expect(second.cleared).toEqual([]);
+    await second.run();
+    expect(second.probed).toHaveLength(2);
+
+    const unknown = new World({ marks: [mark(KEY)], answer: { outcome: 'unknown' } });
+    await expect(unknown.run()).resolves.toEqual({ outcome: 'probed', key: KEY, notices: 'settled' });
+    expect(unknown.marks).toEqual([mark(KEY, { lastProbeAtIso: NOW })]);
+    expect(unknown.cleared).toEqual([]);
+  });
+
+  it('does not probe an inactive catalogue seat, probes it once its until has passed, and still probes a trial seat', async () => {
+    const betaKey = 'beta|opencode@host-a';
+    const active = seat({ id: 's2', model: 'beta/one' });
+    const runWith = (acme: SeatCatalogSeat, bothMarks = false) => {
+      const world = new World({
+        marks: bothMarks ? [mark(KEY), mark(betaKey)] : [mark(KEY)],
+        seats: () => [acme, active],
+      });
+      return world.run().then((result) => ({ world, result }));
+    };
+
+    const inactive = await runWith(seat({ state: 'inactive' }), true);
+    expect(inactive.result).toEqual({ outcome: 'cleared', key: betaKey, notices: 'settled' });
+    expect(inactive.world.probed).toEqual([{ host: 'host-a', model: 'beta/one' }]);
+    expect(inactive.world.openKinds).toEqual(kindsOf([KEY]));
+
+    for (const until of ['2026-12-01T12:00:00.001Z', 'today']) {
+      const { world, result } = await runWith(seat({ state: 'inactive', until }), true);
+      expect(result, until).toEqual({ outcome: 'cleared', key: betaKey, notices: 'settled' });
+      expect(world.probed, until).toEqual([{ host: 'host-a', model: 'beta/one' }]);
+      expect(world.openKinds, until).toEqual(kindsOf([KEY]));
+    }
+
+    for (const until of [NOW, '2026-12-01T11:59:59.999Z']) {
+      const { world, result } = await runWith(seat({ state: 'inactive', until }));
+      expect(result, until).toEqual({ outcome: 'cleared', key: KEY, notices: 'settled' });
+      expect(world.probed, until).toEqual([{ host: 'host-a', model: 'acme/one' }]);
+      expect(world.openKinds, until).toEqual([]);
+    }
+
+    const trial = await runWith(seat({ state: 'trial' }));
+    expect(trial.result).toEqual({ outcome: 'cleared', key: KEY, notices: 'settled' });
+    expect(trial.world.probed).toEqual([{ host: 'host-a', model: 'acme/one' }]);
+    expect(trial.world.openKinds).toEqual([]);
+  });
+
   it('keeps the mark on a refusal, an unknown answer and a throw', async () => {
     const marks = [mark(KEY, { lastProbeAtIso: minutesAgo(10) })];
     const refusing = new World({ marks, answer: { outcome: 'refused', code: 'provider-auth' } });

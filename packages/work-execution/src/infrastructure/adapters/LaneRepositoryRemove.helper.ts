@@ -18,7 +18,7 @@ import { dirname } from 'node:path';
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { LaneFolderNow, LaneRepositoryTarget, ReceiveLaneCommitRequest } from '../../application/ports/out/LaneRepositoryPort.out-port.js';
 import { checkCloneConfigTrusted, pinnedLocalGitArgv } from './GitClonePinning.helper.js';
-import { borrowsExactly, heldFolders, heldPrefix, isUnchanged, keepLaneBase } from './LaneRepositoryCreate.helper.js';
+import { borrowsExactly, heldFolders, heldPrefix, isUnchanged } from './LaneRepositoryCreate.helper.js';
 import {
   LANE_GIT_TIMEOUT_MS,
   LANE_LEFTOVER_MINUTES,
@@ -103,6 +103,25 @@ const PUT_BACK_SCRIPT = [
   `cd -P -- "$1" && [ "$(pwd -P)" = "$1" ] || exit ${NOT_THE_FOLDER}`,
   '[ -e "$2" ] || [ -L "$2" ] || exit 0',
   `[ ! -e "$3" ] && [ ! -L "$3" ] && mv -T -- "$2" "$3" || exit ${NOT_MOVED}`,
+].join('\n');
+
+const LANE_AGAIN = 40;
+/**
+ * Removes the ref "$5" while it names "$6", and makes it again when a folder for the lane is there by then: at its path
+ * "$1/$2", or next to it in the making ("$3") or set aside ("$4"). One command does both, so a caller that ends in
+ * between leaves no folder without its base. The rest of the arguments is the git command to use.
+ */
+const RELEASE_SCRIPT = [
+  'cd -P -- "$1" || exit 1',
+  'name=$2; new=$3; held=$4; ref=$5; base=$6; shift 6',
+  '"$@" update-ref -d "$ref" "$base" || exit 1',
+  // In this order: a folder in the making moves to the path. What cannot be listed counts as there.
+  `beside=$(find . -mindepth 1 -maxdepth 1 '(' -name "$new*" -o -name "$held*" ')' -print) || beside=unread`,
+  'if [ -z "$beside" ] && [ ! -e "$name" ] && [ ! -L "$name" ]; then exit 0; fi',
+  // The making of the folder may have made the ref already: only what it names afterwards counts.
+  `"$@" update-ref "$ref" "$base" '' 2>/dev/null`,
+  `[ "$("$@" rev-parse --verify --quiet "$ref")" = "$base" ] && exit ${LANE_AGAIN}`,
+  'exit 1',
 ].join('\n');
 
 /** The names a lane folder has while it is being deleted, and while it is being made. */
@@ -350,13 +369,6 @@ async function sweepLeftovers(executor: CommandExecutorPort, { parent, path }: L
   }
 }
 
-/** Whether a folder for the lane is at its path, or next to it in the making or set aside. */
-async function laneIsThere(executor: CommandExecutorPort, { parent, path }: LanePath): Promise<boolean> {
-  const beside = ['find', parent, '-mindepth', '1', '-maxdepth', '1', '(', '-name', `${newPrefix(path)}*`, '-o', '-name', `${heldPrefix(path)}*`, ')', '-print'];
-  // In this order: a folder in the making moves to the path.
-  return (await succeed(executor, beside, 'lane-again')) !== '' || !(await pathIsFree(executor, path));
-}
-
 export async function releaseLaneBase(
   executor: CommandExecutorPort,
   target: LaneRepositoryTarget,
@@ -380,11 +392,16 @@ export async function releaseLaneBase(
   if (kept !== target.baseCommit) {
     throw refuse('base-differs');
   }
-  await succeed(executor, pinnedLocalGitArgv(target.clonePath, ['update-ref', '-d', keepRef, kept]), 'release-base');
   // Making the folder asks for the ref once its files are next to the path, so one of the two sees what the other did.
-  if (await laneIsThere(executor, lane)) {
-    await keepLaneBase(executor, target, lane.path);
+  const release = await answered(executor, [
+    'sh', '-c', RELEASE_SCRIPT, 'fleet-release', lane.parent, lane.name, newPrefix(lane.path), heldPrefix(lane.path), keepRef, kept,
+    ...pinnedLocalGitArgv(target.clonePath, []),
+  ], 'release-base');
+  if (release.exitCode === LANE_AGAIN) {
     throw refuse('lane-still-there');
+  }
+  if (release.exitCode !== 0) {
+    throw notKnown('release-base-failed');
   }
   return { outcome: 'released' };
 }
