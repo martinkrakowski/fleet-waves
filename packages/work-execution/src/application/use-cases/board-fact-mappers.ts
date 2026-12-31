@@ -70,6 +70,7 @@ import {
   type BoardWorkOrderFact,
   type LaneRef,
 } from '../../domain/work-board-facts.js';
+import { decideStoredReviewOutcome } from '../../domain/stored-review-outcome.js';
 import { PLANNED_LANE_STATUS_VALUES } from '../../domain/work-board-facts.js';
 
 /** Why one record could not be mapped to its fact. */
@@ -784,9 +785,32 @@ function isReviewKind(value: unknown): value is (typeof REVIEW_KINDS)[number] {
 /** One validated review projection: only the fields the fact reads. */
 interface ValidatedReviewProjection {
   readonly kind: string;
-  readonly result: BoardReviewResult;
+  /** The stored word, read by the rule every other reader of stored reviews uses. */
+  readonly outcome: BoardReviewResult;
   readonly findings: { readonly blocker: number; readonly major: number; readonly minor: number; readonly nit: number };
   readonly completedAtIso: string;
+}
+
+const RESULT_OF_OUTCOME = { passed: 'pass', failed: 'fail', unknown: 'unknown' } as const;
+
+/**
+ * What a stored result means, by `decideStoredReviewOutcome`: a `fail` with only minor findings
+ * passed, a `pass` with a blocking finding failed. The read has no journal, so a failed review
+ * that its scope cleared stays failed. Only which severities occur matters, so one finding of
+ * each stands for its count.
+ */
+function outcomeOfStored(
+  word: BoardReviewResult,
+  findings: ValidatedReviewProjection['findings'],
+): BoardReviewResult {
+  if (word !== 'pass' && word !== 'fail') return word;
+  const severities = (['blocker', 'major', 'minor', 'nit'] as const)
+    .filter((severity) => findings[severity] > 0)
+    .map((severity) => ({ severity }));
+  const verdict = word === 'pass' ? 'passed' : 'failed';
+  return RESULT_OF_OUTCOME[
+    decideStoredReviewOutcome({ verdict, findings: severities }, { runId: '', round: 0, entries: [] })
+  ];
 }
 
 function reviewProjectionOf(value: unknown): ValidatedReviewProjection | null {
@@ -810,15 +834,16 @@ function reviewProjectionOf(value: unknown): ValidatedReviewProjection | null {
     return null;
   }
   if (!isCanonicalIso(completedAtIso.value)) return null;
+  const counts = {
+    blocker: blocker.value as number,
+    major: major.value as number,
+    minor: minor.value as number,
+    nit: nit.value as number,
+  };
   return {
     kind: kind.value,
-    result: result.value,
-    findings: {
-      blocker: blocker.value as number,
-      major: major.value as number,
-      minor: minor.value as number,
-      nit: nit.value as number,
-    },
+    outcome: outcomeOfStored(result.value, counts),
+    findings: counts,
     completedAtIso: completedAtIso.value,
   };
 }
@@ -842,7 +867,7 @@ const REVIEW_RESULT_WEIGHT: Readonly<Record<BoardReviewResult, number>> = {
 function decisiveReview(
   stored: readonly ValidatedReviewProjection[],
 ): ValidatedReviewProjection | null {
-  const lastFail = stored.filter((review) => review.result === 'fail').at(-1);
+  const lastFail = stored.filter((review) => review.outcome === 'fail').at(-1);
   if (lastFail !== undefined) return lastFail;
   const lastOfKind = new Map(stored.map((review) => [review.kind, review]));
   let decisive: ValidatedReviewProjection | null = null;
@@ -850,7 +875,7 @@ function decisiveReview(
     if (lastOfKind.get(review.kind) !== review) continue;
     if (
       decisive === null ||
-      REVIEW_RESULT_WEIGHT[review.result] >= REVIEW_RESULT_WEIGHT[decisive.result]
+      REVIEW_RESULT_WEIGHT[review.outcome] >= REVIEW_RESULT_WEIGHT[decisive.outcome]
     ) {
       decisive = review;
     }
@@ -898,7 +923,7 @@ export function mapReviewReceiptsToFact(
       ok: true,
       fact: {
         headSha,
-        result: shown.result,
+        result: shown.outcome,
         blocker: shown.findings.blocker,
         major: shown.findings.major,
         minor: shown.findings.minor,

@@ -540,7 +540,7 @@ describe('mapReviewReceiptsToFact', () => {
     receiptId: 'r-' + kind,
     kind,
     result,
-    findings: { blocker, major: 1, minor: 2, nit: 3 },
+    findings: { blocker, major: 0, minor: 2, nit: 3 },
     completedAtIso,
   });
 
@@ -556,7 +556,7 @@ describe('mapReviewReceiptsToFact', () => {
         headSha: 'f'.repeat(40),
         result: 'pass',
         blocker: 0,
-        major: 1,
+        major: 0,
         minor: 2,
         nit: 3,
         readAtIso: NOW,
@@ -575,9 +575,9 @@ describe('mapReviewReceiptsToFact', () => {
       ok: true,
       fact: {
         headSha: 'f'.repeat(40),
-        result: 'pass',
+        result: 'fail',
         blocker: 1,
-        major: 1,
+        major: 0,
         minor: 2,
         nit: 3,
         readAtIso: NOW,
@@ -585,7 +585,7 @@ describe('mapReviewReceiptsToFact', () => {
     });
   });
 
-  it('copies every valid review receipt result and takes the last stored receipt even with an earlier completion time', () => {
+  it('reads every valid review receipt result and takes the last stored receipt even with an earlier completion time', () => {
     for (const token of ['pending', 'pass', 'fail', 'unknown', 'not-applicable']) {
       expect(mapReviewReceiptsToFact({
         outcome: 'found',
@@ -595,9 +595,10 @@ describe('mapReviewReceiptsToFact', () => {
         ok: true,
         fact: {
           headSha: 'f'.repeat(40),
-          result: token,
+          // Only minor findings: the rule for stored reviews counts such a fail as passed.
+          result: token === 'fail' ? 'pass' : token,
           blocker: 0,
-          major: 1,
+          major: 0,
           minor: 2,
           nit: 3,
           readAtIso: NOW,
@@ -607,15 +608,15 @@ describe('mapReviewReceiptsToFact', () => {
     const stored = mapReviewReceiptsToFact({
       outcome: 'found',
       verification: [],
-      review: [review('brief-check', NOW, 0, 'pass'), review('code-review', EARLIER, 1, 'pass')],
+      review: [review('brief-check', NOW, 0, 'pass'), review('code-review', EARLIER, 1, 'fail')],
     }, 'f'.repeat(40));
     expect(stored).toEqual({
       ok: true,
       fact: {
         headSha: 'f'.repeat(40),
-        result: 'pass',
+        result: 'fail',
         blocker: 1,
-        major: 1,
+        major: 0,
         minor: 2,
         nit: 3,
         readAtIso: EARLIER,
@@ -635,11 +636,16 @@ describe('mapReviewReceiptsToFact', () => {
     expect(shown(failed, review('pre-merge', NOW, 3, 'fail'), review('brief-check', NOW))).toEqual(['fail', 3]);
     for (const open of ['unknown', 'pending']) {
       const unanswered = review('code-review', EARLIER, 0, open);
-      expect(shown(unanswered, review('pre-merge', NOW, 1))).toEqual([open, 0]);
+      expect(shown(unanswered, review('pre-merge', NOW, 0))).toEqual([open, 0]);
       // The repeated review of the same kind answers it.
-      expect(shown(unanswered, review('code-review', NOW, 1))).toEqual(['pass', 1]);
+      expect(shown(unanswered, review('code-review', NOW, 0))).toEqual(['pass', 0]);
     }
-    expect(shown(review('brief-check', EARLIER, 1), review('pre-merge', NOW, 0, 'not-applicable'))).toEqual(['pass', 1]);
+    expect(shown(review('brief-check', EARLIER, 0), review('pre-merge', NOW, 0, 'not-applicable'))).toEqual(['pass', 0]);
+    // A pass that carries a blocking finding is no pass.
+    expect(shown(review('code-review', EARLIER, 1), review('pre-merge', NOW, 0))).toEqual(['fail', 1]);
+    // A fail without any finding says nothing.
+    const empty = { ...review('code-review', NOW, 0, 'fail'), findings: { blocker: 0, major: 0, minor: 0, nit: 0 } };
+    expect(shown(empty, review('pre-merge', NOW, 0))).toEqual(['unknown', 0]);
   });
 
   it('refuses a review receipt projection with a missing, wrong-typed, unrecognized, or throwing result', () => {

@@ -297,7 +297,7 @@ export function isBoardReviewResult(value: unknown): value is BoardReviewResult 
 /** The result and finding counts of the review receipt that decides at a head (AcceptanceEvidencePort, WB6). */
 export interface BoardReviewCountsFact {
   readonly headSha: string;
-  /** That receipt's result; absent on a fact recorded before the result was carried. */
+  /** That receipt's result, read by the rule for stored reviews; absent on a fact recorded before the result was carried. */
   readonly result?: BoardReviewResult;
   readonly blocker: number;
   readonly major: number;
