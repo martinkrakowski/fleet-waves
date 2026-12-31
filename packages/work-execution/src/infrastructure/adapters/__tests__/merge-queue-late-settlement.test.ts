@@ -68,6 +68,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
   await fs.rm(stateDir, { recursive: true, force: true });
 });
 
@@ -109,6 +110,27 @@ function startSettlement(readForge: () => ReadForgeMergeResult = () => CLOSED): 
   return { result, writing };
 }
 
+/** Watch the attempts to create the lock file; `more(n)` resolves at the n-th attempt from now. */
+function watchLockTries(): { more(count: number): Promise<void> } {
+  let left = 0;
+  let reached: () => void = () => undefined;
+  const open = fs.open.bind(fs);
+  vi.spyOn(fs, 'open').mockImplementation((file, flags, mode) => {
+    if (file === `${queueFile}.lock` && flags === 'wx' && left > 0) {
+      left -= 1;
+      if (left === 0) reached();
+    }
+    return open(file, flags, mode);
+  });
+  return {
+    more: (count) =>
+      new Promise<void>((resolve) => {
+        left = count;
+        reached = resolve;
+      }),
+  };
+}
+
 describe('merge queue settlement that ends late', () => {
   it('leaves a row alone that another writer moved while the settlement waited for the file lock', async () => {
     const moved: MergeQueueEntryRecord = { ...ROW, attempt: 1, revision: 2 };
@@ -143,17 +165,22 @@ describe('merge queue settlement that ends late', () => {
     expect(await storedRows()).toStrictEqual([ROW]);
   });
 
-  it('gives up a transition whose file lock stays taken for ten seconds', async () => {
+  it('gives up a transition once its file lock was taken for ten seconds, and not before', async () => {
     await withFileLock(`${queueFile}.lock`, async () => {
+      const tries = watchLockTries();
       const { result, writing } = startSettlement();
+      let ended = false;
+      void result.then(() => {
+        ended = true;
+      });
+      // The wait is measured from the clock's reading at the moment the transition started.
       await writing;
-      // The wait starts at the clock's present reading once the store has read the boot id.
-      const step = setInterval(() => vi.setSystemTime(Date.now() + 10_000), 50);
-      try {
-        expect(await result).toMatchObject({ checked: 1, settledClosed: 0, writeConflicts: 1 });
-      } finally {
-        clearInterval(step);
-      }
+      vi.setSystemTime(NOW_MS + 9_999);
+      // Of two further tries, the first has judged the elapsed time at this reading.
+      await tries.more(2);
+      expect(ended).toBe(false);
+      vi.setSystemTime(NOW_MS + 10_000);
+      expect(await result).toMatchObject({ checked: 1, settledClosed: 0, writeConflicts: 1 });
     });
     expect(await storedRows()).toStrictEqual([ROW]);
   });

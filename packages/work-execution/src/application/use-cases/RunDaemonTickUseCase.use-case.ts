@@ -82,7 +82,7 @@ import type {
 import type { RunMergePassPort, RunMergePassResult } from '../ports/in/RunMergePassPort.in-port.js';
 import type { RefreshChainsPort, RefreshChainsResult } from '../ports/in/RefreshChainsPort.in-port.js';
 import type { SweepChainsPort, SweepChainsResult } from '../ports/in/SweepChainsPort.in-port.js';
-import { isKillallHalted, isKillallTrainPaused } from './chain-pass-halt.js';
+import { isKillallHalted, isKillallTrainPaused, isTrainStepBlocked } from './chain-pass-halt.js';
 import type { SettleMergeQueueUseCase } from './SettleMergeQueueUseCase.use-case.js';
 
 const REPOSITORY_SEGMENT_PATTERN = /^[A-Za-z0-9_.-]{1,100}$/;
@@ -185,6 +185,8 @@ export interface DaemonJobRegistryDependencies {
   readonly halt?: Pick<ConductorHaltPort, 'read'>;
   /** The registry clock, used to bound a settlement deadline; absent disables settlement. */
   readonly clock?: () => string;
+  /** The halt state a merge pass reads per entry, read afresh for a settlement; absent disables settlement. */
+  readonly isSettlementHalted?: () => Promise<boolean>;
 }
 
 /** One journal key a merge pass reported as journalled, with the queue entry it acts on. */
@@ -401,6 +403,9 @@ function validStatusRecord(value: unknown): DaemonStatusRecord | null {
   return read.ok ? read.record : null;
 }
 
+/** The reason code of a settlement that a halt, a pause or an unreadable halt state stopped. */
+const SETTLEMENT_HALTED = 'queue-settle-halted';
+
 /** The marker the settlement race answers with when the call did not come back in time. */
 const SETTLEMENT_TIMEOUT = Symbol('settlement-timeout');
 
@@ -425,7 +430,7 @@ function settleCount(value: unknown): number {
 /** The reason code a settlement answer calls for; null means no reason code. */
 function settlementReasonCode(answer: unknown): string | null {
   if (!isRecord(answer) || answer['outcome'] === 'refused') {
-    return 'queue-settle-refused';
+    return isRecord(answer) && answer['reasonCode'] === 'halted' ? SETTLEMENT_HALTED : 'queue-settle-refused';
   }
   const settled = settleCount(answer['settledMerged']) + settleCount(answer['settledClosed']);
   return settled > 0 ? `queue-settled-${settled}` : null;
@@ -463,7 +468,8 @@ interface SettlementOutcome {
 /**
  * One bounded settlement call after a completed merge pass, under the job's
  * existing lease. Never throws; a refusal, a malformed or late answer yields
- * `queue-settle-refused`, and an unreadable deadline yields no reason code.
+ * `queue-settle-refused`, a halt or an unreadable halt state yields
+ * `queue-settle-halted`, and an unreadable deadline yields no reason code.
  * A call that does not answer before its window is left running (it cannot be
  * cancelled), so the answer says that it is still in flight and the caller
  * keeps the lease, as it does for a merge pass that timed out.
@@ -477,6 +483,7 @@ async function settleQueueForPass(
   repository: DaemonRepositoryRef,
   jobDeadlineIso: string,
   clock: () => string,
+  isHalted: () => Promise<boolean>,
 ): Promise<SettlementOutcome> {
   const window = settlementWindow(jobDeadlineIso, clock);
   if (window === null) {
@@ -487,6 +494,7 @@ async function settleQueueForPass(
       settle.settleMergeQueue({
         repository: { owner: repository.owner, repo: repository.repo },
         deadlineIso: window.deadlineIso,
+        isHalted,
       }),
       window.waitMs,
       () => SETTLEMENT_TIMEOUT,
@@ -512,6 +520,7 @@ class MergePassJob implements DaemonJobPort {
     readonly leaseScope: string,
     private readonly settleMergeQueue?: Pick<SettleMergeQueueUseCase, 'settleMergeQueue'>,
     private readonly clock?: () => string,
+    private readonly isSettlementHalted?: () => Promise<boolean>,
   ) {}
 
   /** The journal keys the last pass reported as journalled; [] before a pass. */
@@ -543,15 +552,21 @@ class MergePassJob implements DaemonJobPort {
       outcome.outcome !== 'completed' ||
       this.settleMergeQueue === undefined ||
       this.clock === undefined ||
-      mergePassHalted(result)
+      this.isSettlementHalted === undefined
     ) {
       return outcome;
+    }
+    // The entries alone cannot prove that there is no halt: a halted pass may
+    // report none. The settlement therefore reads the halt state itself.
+    if (mergePassHalted(result)) {
+      return { ...outcome, reasonCode: SETTLEMENT_HALTED };
     }
     const settlement = await settleQueueForPass(
       this.settleMergeQueue,
       this.repository,
       request.deadlineIso,
       this.clock,
+      this.isSettlementHalted,
     );
     this.settlementRunning = settlement.inFlight;
     return settlement.reasonCode === null ? outcome : { ...outcome, reasonCode: settlement.reasonCode };
@@ -775,6 +790,7 @@ export class DaemonJobRegistry {
           parsed.leaseScope,
           this.deps.settleMergeQueue,
           this.deps.clock,
+          this.deps.isSettlementHalted,
         ),
       );
     }
@@ -1072,6 +1088,7 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
       ...(this.deps.settleMergeQueue !== undefined ? { settleMergeQueue: this.deps.settleMergeQueue } : {}),
       halt: this.deps.halt,
       clock: () => this.readSettlementClock(),
+      isSettlementHalted: () => isTrainStepBlocked(this.deps, true, this.deps.isProxy),
     }).instances(request.repositories);
     const plan = await this.plan(ctx, jobs);
     await this.settle(ctx, plan.settleDelayMs);

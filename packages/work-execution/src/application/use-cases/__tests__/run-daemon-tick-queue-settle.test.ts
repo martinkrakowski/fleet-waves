@@ -1,6 +1,7 @@
 import { types } from 'node:util';
 import { describe, expect, it } from 'vitest';
 
+import { SettleMergeQueueUseCase } from '../SettleMergeQueueUseCase.use-case.js';
 import { DaemonJobRegistry, RunDaemonTickUseCase } from '../RunDaemonTickUseCase.use-case.js';
 import type { RunDaemonTickDependencies } from '../RunDaemonTickUseCase.use-case.js';
 import type { SettleMergeQueueRequest, SettleMergeQueueResult } from '../SettleMergeQueueUseCase.use-case.js';
@@ -175,7 +176,7 @@ class FakeSettle {
   throwOnCall = false;
   neverAnswers = false;
   async settleMergeQueue(request: SettleMergeQueueRequest): Promise<SettleMergeQueueResult> {
-    this.requests.push(request);
+    this.requests.push({ repository: request.repository, deadlineIso: request.deadlineIso });
     if (this.throwOnCall) {
       throw new Error('settle exploded');
     }
@@ -188,6 +189,7 @@ class FakeSettle {
 
 interface Harness {
   readonly status: FakeStatus;
+  readonly halt: FakeHalt;
   readonly events: FakeEvents;
   readonly lease: FakeLease;
   readonly mergePass: FakeMergePass;
@@ -201,7 +203,8 @@ function makeHarness(
   overrides: {
     readonly nowFn?: () => string;
     readonly mergePassResult?: RunMergePassResult;
-    readonly settle?: FakeSettle | null;
+    readonly settle?: FakeSettle | SettleMergeQueueUseCase | null;
+    readonly killall?: Pick<RunDaemonTickDependencies, 'killallHalt' | 'killallTrainPause'>;
     readonly clock?: () => string;
   } = {},
 ): Harness {
@@ -250,6 +253,7 @@ function makeHarness(
     ...(overrides.settle !== undefined && overrides.settle !== null
       ? { settleMergeQueue: overrides.settle }
       : {}),
+    ...overrides.killall,
     now: nowFn,
     sleep: async () => undefined,
     newUlid: (() => {
@@ -271,11 +275,12 @@ function makeHarness(
     });
   return {
     status,
+    halt,
     events,
     lease,
     mergePass,
     journal,
-    settle: overrides.settle ?? null,
+    settle: overrides.settle instanceof FakeSettle ? overrides.settle : null,
     clock: overrides.clock ?? nowFn,
     run,
   };
@@ -315,6 +320,7 @@ function registryWith(
     mergePass,
     ...(settle !== undefined && settle !== null ? { settleMergeQueue: settle } : {}),
     ...(clock !== undefined ? { clock } : {}),
+    isSettlementHalted: async () => false,
   });
 }
 
@@ -332,6 +338,126 @@ function expectJobEvent(events: readonly DaemonEventRecord[], reasonCode: string
   expect(jobEvent).toBeDefined();
   expect(jobEvent?.reasonCode).toBe(reasonCode);
 }
+
+const HALTED: ConductorHaltState = {
+  state: 'halted',
+  record: { version: 1, halted: true, reason: 'operator stop', changedAtIso: NOW },
+} as unknown as ConductorHaltState;
+const UNREADABLE: ConductorHaltState = { state: 'unreadable' } as ConductorHaltState;
+const PR_HEAD = '0123456789abcdef0123456789abcdef01234567';
+
+/** The real settlement over one queued row whose pull request is closed; `writes` lists its transitions. */
+function closedRowSettlement(onForgeRead: () => void = () => undefined): {
+  readonly settlement: SettleMergeQueueUseCase;
+  readonly reads: string[];
+  readonly writes: string[];
+} {
+  const reads: string[] = [];
+  const writes: string[] = [];
+  const row = {
+    version: 1, entryId: `01JD${'1'.padStart(22, '0')}`, repository: { owner: 'fleet', repo: 'v2-a' },
+    repoDigest: DIGEST_A, pullRequest: 1, headOid: PR_HEAD, state: 'queued', reason: null, attempt: 0,
+    notBeforeIso: null, enqueuedAtIso: '2026-11-01T10:00:00.000Z', enqueuedBy: 'conductor', supersedes: null,
+    runId: null, attemptId: null, workOrderId: null, tier: 2, verifiedHeadOid: null, verifiedBy: null,
+    policyRevision: null, premergeReceiptHeadOid: null, veto: null, mergeCommitOid: null, mergedAtIso: null, revision: 1,
+  } as MergeQueueEntryRecord;
+  const settlement = new SettleMergeQueueUseCase({
+    queue: {
+      listMergeEntries: async () => {
+        reads.push('queue');
+        return [row];
+      },
+      applyMergeTransition: async (command) => {
+        writes.push(command.next.state);
+        return { outcome: 'applied', entries: [command.next], record: command.next, successor: null };
+      },
+    },
+    forge: {
+      readForgeMerge: async () => {
+        onForgeRead();
+        return { outcome: 'ok', prState: 'closed', liveHeadSha: PR_HEAD } as never;
+      },
+    },
+    nowIso: () => NOW,
+    isProxy: types.isProxy,
+  });
+  return { settlement, reads, writes };
+}
+
+const EMPTY_PASS: RunMergePassResult = { outcome: 'completed', reasonCode: null, entries: [] };
+
+async function runWithHaltState(
+  halt: ConductorHaltState,
+  mergePassResult: RunMergePassResult,
+  killall: Pick<RunDaemonTickDependencies, 'killallHalt' | 'killallTrainPause'> = {},
+) {
+  const { settlement, reads, writes } = closedRowSettlement();
+  const h = makeHarness({ settle: settlement, mergePassResult, killall });
+  h.halt.state = halt;
+  const result = await h.run();
+  expect(h.mergePass.requests).toHaveLength(1);
+  return { job: result.status?.jobs[0], reads, writes };
+}
+
+describe('queue settlement and the halt state', () => {
+  it('writes nothing while halted when the merge pass reports no entries', async () => {
+    const { job, reads, writes } = await runWithHaltState(HALTED, EMPTY_PASS);
+    expect(job).toMatchObject({ outcome: 'completed', reasonCode: 'queue-settle-halted' });
+    expect(reads).toHaveLength(0);
+    expect(writes).toHaveLength(0);
+  });
+
+  it('writes nothing while halted when the merge pass reports only unknown run states', async () => {
+    const pass: RunMergePassResult = { ...EMPTY_PASS, entries: [noActionEntry('run-state-unknown')] };
+    const { job, writes } = await runWithHaltState(HALTED, pass);
+    expect(job).toMatchObject({ outcome: 'completed', reasonCode: 'queue-settle-halted' });
+    expect(writes).toHaveLength(0);
+  });
+
+  it('writes nothing when the halt state cannot be read', async () => {
+    const { job, writes } = await runWithHaltState(UNREADABLE, EMPTY_PASS);
+    expect(job).toMatchObject({ outcome: 'completed', reasonCode: 'queue-settle-halted' });
+    expect(writes).toHaveLength(0);
+  });
+
+  it('settles after an empty merge pass when nothing is halted', async () => {
+    const { job, writes } = await runWithHaltState({ state: 'clear', record: null }, EMPTY_PASS);
+    expect(job).toMatchObject({ outcome: 'completed', reasonCode: 'queue-settled-1' });
+    expect(writes).toStrictEqual(['dropped']);
+  });
+
+  it('writes nothing when a halt begins while the settlement reads the forge', async () => {
+    const holder: { halt?: FakeHalt } = {};
+    const { settlement, reads, writes } = closedRowSettlement(() => {
+      if (holder.halt !== undefined) holder.halt.state = HALTED;
+    });
+    const h = makeHarness({ settle: settlement, mergePassResult: EMPTY_PASS });
+    holder.halt = h.halt;
+    const result = await h.run();
+    expect(result.status?.jobs[0]).toMatchObject({ outcome: 'completed', reasonCode: 'queue-settle-halted' });
+    expect(reads).toHaveLength(1);
+    expect(writes).toHaveLength(0);
+  });
+
+  it('writes nothing when a kill-all halt or train pause begins during the merge pass', async () => {
+    for (const marker of ['killallHalt', 'killallTrainPause'] as const) {
+      let active = false;
+      const read = async () => {
+        const state = active ? 'halted' : 'clear';
+        return (marker === 'killallHalt' ? { state } : { status: state }) as never;
+      };
+      const { settlement, writes } = closedRowSettlement();
+      const h = makeHarness({ settle: settlement, mergePassResult: EMPTY_PASS, killall: { [marker]: { read } } });
+      h.mergePass.runMergePass = async () => {
+        active = true;
+        return EMPTY_PASS;
+      };
+      const result = await h.run();
+      expect(result.status?.jobs[0]).toMatchObject({ outcome: 'completed', reasonCode: 'queue-settle-halted' });
+      expect(writes).toHaveLength(0);
+    }
+  });
+});
 
 describe('merge-pass queue settlement', () => {
   it('settles the queue of the same repository after a completed merge pass and records the count', async () => {
@@ -477,7 +603,11 @@ describe('merge-pass queue settlement', () => {
       const settle = new FakeSettle();
       const h = makeHarness({ settle, mergePassResult: { outcome: 'completed', reasonCode: null, entries: [noActionEntry(reasonCode)] } });
       const job = registryWith(h.mergePass, settle, h.clock).instances([repoRef(DIGEST_A)])[0];
-      expect(await job.pass(PASS_REQUEST)).toStrictEqual({ outcome: 'completed', progressed: true });
+      expect(await job.pass(PASS_REQUEST)).toStrictEqual({
+        outcome: 'completed',
+        progressed: true,
+        reasonCode: 'queue-settle-halted',
+      });
       expect(settle.requests).toHaveLength(0);
 
       const tickHarness = makeHarness({
@@ -486,7 +616,7 @@ describe('merge-pass queue settlement', () => {
       });
       const result = await tickHarness.run();
       expect(result.exitCode).toBe(0);
-      expect(result.status?.jobs[0]).toMatchObject({ outcome: 'completed', reasonCode: null });
+      expect(result.status?.jobs[0]).toMatchObject({ outcome: 'completed', reasonCode: 'queue-settle-halted' });
       expect(tickHarness.settle?.requests).toHaveLength(0);
     }
   });
