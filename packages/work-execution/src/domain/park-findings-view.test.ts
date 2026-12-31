@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   boundedFindingsView,
+  causingParkFindingsView,
   isParkFindingView,
   PARK_FINDING_SUMMARY_MAX,
   PARK_FINDINGS_MAX_COUNT,
@@ -262,6 +263,58 @@ describe('boundedFindingsView', () => {
         expect(summaryFor(cleaned)).toBe(cleaned);
       }
     }
+  });
+});
+
+describe('causingParkFindingsView', () => {
+  /** A raw blocking entry; `id` may be out of the bounded id pattern. */
+  function raw(id: unknown, summary: unknown = `summary ${String(id)}`): Record<string, unknown> {
+    return { findingId: id, severity: 'major', summary, filePath: 'src/ex.ts', line: 1 };
+  }
+
+  it('synthesizes distinct non-colliding ids and respects maxCount when redactEach is set', () => {
+    // Ids out of the bounded pattern synthesize distinct finding-N ids.
+    const outOfPattern = causingParkFindingsView(
+      [raw('a b'), raw('c/d'), raw('x'.repeat(129))],
+      { maxCount: 10, redactEach: true },
+    );
+    expect(outOfPattern.map((entry) => entry.findingId)).toEqual(['finding-1', 'finding-2', 'finding-3']);
+    // A synthesized id never collides with a kept valid one.
+    const colliding = causingParkFindingsView([raw('a b'), raw('finding-1')], { redactEach: true });
+    expect(colliding.map((entry) => entry.findingId)).toEqual(['finding-2', 'finding-1']);
+    // maxCount caps the synthesized list.
+    const many = Array.from({ length: 8 }, (_unused, index) => raw(`out of pattern ${index}`));
+    expect(causingParkFindingsView(many, { maxCount: 3, redactEach: true })).toHaveLength(3);
+    // An invalid maxCount falls back to the cap of five, never [] and never a throw.
+    for (const maxCount of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const view = causingParkFindingsView(many, { maxCount, redactEach: true });
+      expect(view, String(maxCount)).toHaveLength(PARK_FINDINGS_MAX_COUNT);
+    }
+    // A secret-shaped or empty summary is redacted per entry, never dropped because another entry bounds.
+    const secret = ['sk', 'live', '0123456789abcdef0123456789abcdef'].join('-');
+    const mixed = causingParkFindingsView(
+      [raw('f-1', `uses ${secret}`), raw('f-2', '')],
+      { redactEach: true },
+    );
+    expect(mixed.map((entry) => entry.findingId)).toEqual(['f-1', 'f-2']);
+    expect(mixed.map((entry) => entry.summary)).toEqual(['redacted blocking finding', 'redacted blocking finding']);
+  });
+
+  it('keeps the one-argument behavior: five bounded entries, unboundable ones dropped when one bounds', () => {
+    const secret = ['sk', 'live', '0123456789abcdef0123456789abcdef'].join('-');
+    const view = causingParkFindingsView([
+      finding({ findingId: 'f-1', severity: 'blocker' }),
+      finding({ findingId: 'f-2', severity: 'major', summary: `uses ${secret}` }),
+      finding({ findingId: 'f-3', severity: 'major', filePath: null, line: null }),
+    ]);
+    expect(view.map((entry) => entry.findingId)).toEqual(['f-1', 'f-3']);
+    // Nothing bounds: every blocking entry is synthesized up to five.
+    const none = causingParkFindingsView([raw(undefined, `uses ${secret}`), raw('c/d')]);
+    expect(none.map((entry) => entry.findingId)).toEqual(['finding-1', 'finding-2']);
+    expect(causingParkFindingsView(null)).toEqual([]);
+    expect(
+      causingParkFindingsView([{ findingId: 'f-1', severity: 'minor', summary: 's', filePath: null, line: null }]),
+    ).toEqual([]);
   });
 });
 
