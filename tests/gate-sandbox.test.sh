@@ -746,7 +746,7 @@ $own/.git" ]'
     check 'own repository: a private folder that cannot be written is no change of the .git folder' '[ "$rc" -eq 0 ] && [ ! -s "$T/err" ]'
   fi
   copy_with() { sed "$1" "$W" > "$T/lib/view-waits"; chmod 755 "$T/lib/view-waits"; } # <sed script>: another copy
-  copy_with 's|^enter() {|&\n  [ ! -e "$own/status" ] \|\| { exec 3>/dev/full; exec "$BWRAP" "${view[@]}" -- "$@"; }|'
+  copy_with 's|^  exec 3>"$own/status"|  exec 3>"${full:-$own/status}"|; s|^: > "$own/status" .*|&\nfull=/dev/full|'
   (cd "$at" && FLEET_V2_GATE_LOCK_DIR=$T/locks "$T/lib/view-waits" true) > "$T/out" 2> "$T/err" </dev/null; rc=$?
   rm -f "$T/ran"; check 'own repository: a full scratch folder gives the slot line' 'refused && grep -qF "ended without a result" "$T/err"'
 
