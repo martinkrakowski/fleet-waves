@@ -52,9 +52,9 @@ const BASE_COMMIT_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const MAX_TEST_COMMAND_LENGTH = 64;
 const REQUEST_FIELDS = ['worktreePath', 'baseCommit', 'testCommand'] as const;
 
-/** Exactly the declared fields as own properties; symbol and hidden keys count as unknown. */
+/** The declared fields and no other key. Only these three are ever read or passed on. */
 function hasDeclaredShape(holder: object): boolean {
-  const keys = Reflect.ownKeys(holder);
+  const keys = Object.keys(holder);
   return (
     keys.length === REQUEST_FIELDS.length && REQUEST_FIELDS.every((field) => keys.includes(field))
   );

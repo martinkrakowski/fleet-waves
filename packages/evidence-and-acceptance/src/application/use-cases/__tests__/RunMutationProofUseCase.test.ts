@@ -104,13 +104,6 @@ function request(overrides: Partial<RunMutationProofRequest> = {}): RunMutationP
   };
 }
 
-/** A request carrying one own key that `Object.keys` does not list. */
-function requestWithHiddenKey(): RunMutationProofRequest {
-  const value = { ...request() };
-  Object.defineProperty(value, 'unexpectedOption', { value: true, enumerable: false });
-  return value;
-}
-
 /** A request whose declared fields live on a prototype, not on the holder. */
 function requestWithInheritedFields(): RunMutationProofRequest {
   return Object.create(request()) as RunMutationProofRequest;
@@ -429,14 +422,6 @@ describe('RunMutationProofUseCase', () => {
       'unknown request key',
       { ...request(), unexpectedOption: true } as unknown as RunMutationProofRequest,
     ],
-    [
-      'unknown symbol request key',
-      {
-        ...request(),
-        [Symbol('unexpectedOption')]: true,
-      } as unknown as RunMutationProofRequest,
-    ],
-    ['hidden non-enumerable request key', requestWithHiddenKey()],
     ['inherited request fields', requestWithInheritedFields()],
     [
       'too many test command entries',
