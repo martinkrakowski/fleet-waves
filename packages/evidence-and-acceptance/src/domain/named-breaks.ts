@@ -1,0 +1,499 @@
+/**
+ * RMD-132: pure parser, source checker and verdict judge for brief-declared
+ * named breaks. A named break replaces one exact `find` snippet in an owned
+ * non-test source file with `replace`, and proves its named test only when the
+ * baseline passed cleanly and the mutated run fails with that named test
+ * failed. Pure: zero I/O, never throws, never echoes untrusted input.
+ */
+
+export const NAMED_BREAK_MAX_ENTRIES = 32;
+export const NAMED_BREAK_MAX_SNIPPET_LENGTH = 4_096;
+export const NAMED_BREAK_MAX_TEXT_LENGTH = 262_144;
+
+export interface NamedBreakSpec {
+  readonly ownedFile: string;
+  readonly find: string;
+  readonly replace: string;
+  readonly testFile: string;
+  readonly testTitle: string;
+}
+
+export type NamedBreakRunStatus = 'pass' | 'fail' | 'error' | 'timeout';
+export type NamedBreakTestOutcome = 'passed' | 'failed' | 'missing';
+
+export interface NamedBreakRunObservation {
+  readonly status: NamedBreakRunStatus;
+  readonly namedTestOutcome: NamedBreakTestOutcome;
+  readonly otherTestsFailed: boolean;
+}
+
+export type NamedBreakVerdict = 'proves' | 'vacuous' | 'inconclusive';
+
+export type NamedBreakReason =
+  | 'named-test-flipped'
+  | 'named-test-still-passed'
+  | 'baseline-not-passed'
+  | 'named-test-missing'
+  | 'run-error'
+  | 'run-timeout'
+  | 'other-test-failed';
+
+export interface NamedBreakJudgement {
+  readonly verdict: NamedBreakVerdict;
+  readonly reason: NamedBreakReason;
+}
+
+export type NamedBreakParseFailure =
+  | 'invalid-input'
+  | 'too-large'
+  | 'too-many-entries'
+  | 'invalid-section'
+  | 'invalid-json'
+  | 'invalid-entry'
+  | 'unknown-key'
+  | 'missing-field'
+  | 'invalid-field'
+  | 'snippet-too-long'
+  | 'invalid-path'
+  | 'invalid-test-file'
+  | 'empty-find-replace'
+  | 'identical-find-replace'
+  | 'control-character';
+
+export type NamedBreakParseResult =
+  | { readonly ok: true; readonly breaks: readonly NamedBreakSpec[] }
+  | { readonly ok: false; readonly reason: NamedBreakParseFailure };
+
+export type NamedBreakSourceFailure = 'file-not-owned' | 'find-not-found' | 'find-ambiguous';
+
+export type NamedBreakSourceResult =
+  | { readonly ok: true; readonly sourceText: string }
+  | { readonly ok: false; readonly reason: NamedBreakSourceFailure };
+
+const EMPTY_BREAKS: NamedBreakParseResult = { ok: true, breaks: [] };
+const INVALID_INPUT: NamedBreakParseResult = { ok: false, reason: 'invalid-input' };
+const TOO_LARGE: NamedBreakParseResult = { ok: false, reason: 'too-large' };
+const TOO_MANY_ENTRIES: NamedBreakParseResult = { ok: false, reason: 'too-many-entries' };
+const INVALID_SECTION: NamedBreakParseResult = { ok: false, reason: 'invalid-section' };
+const INVALID_JSON: NamedBreakParseResult = { ok: false, reason: 'invalid-json' };
+const INVALID_ENTRY: NamedBreakParseResult = { ok: false, reason: 'invalid-entry' };
+const UNKNOWN_KEY: NamedBreakParseResult = { ok: false, reason: 'unknown-key' };
+const MISSING_FIELD: NamedBreakParseResult = { ok: false, reason: 'missing-field' };
+const INVALID_PATH: NamedBreakParseResult = { ok: false, reason: 'invalid-path' };
+const INVALID_TEST_FILE: NamedBreakParseResult = { ok: false, reason: 'invalid-test-file' };
+const EMPTY_FIND_REPLACE: NamedBreakParseResult = { ok: false, reason: 'empty-find-replace' };
+const IDENTICAL_FIND_REPLACE: NamedBreakParseResult = { ok: false, reason: 'identical-find-replace' };
+
+const FILE_NOT_OWNED: NamedBreakSourceResult = { ok: false, reason: 'file-not-owned' };
+const FIND_NOT_FOUND: NamedBreakSourceResult = { ok: false, reason: 'find-not-found' };
+const FIND_AMBIGUOUS: NamedBreakSourceResult = { ok: false, reason: 'find-ambiguous' };
+
+const PROVES: NamedBreakJudgement = { verdict: 'proves', reason: 'named-test-flipped' };
+const VACUOUS: NamedBreakJudgement = { verdict: 'vacuous', reason: 'named-test-still-passed' };
+const BASELINE_NOT_PASSED: NamedBreakJudgement = {
+  verdict: 'inconclusive',
+  reason: 'baseline-not-passed',
+};
+const NAMED_TEST_MISSING: NamedBreakJudgement = {
+  verdict: 'inconclusive',
+  reason: 'named-test-missing',
+};
+const RUN_ERROR: NamedBreakJudgement = { verdict: 'inconclusive', reason: 'run-error' };
+const RUN_TIMEOUT: NamedBreakJudgement = { verdict: 'inconclusive', reason: 'run-timeout' };
+const OTHER_TEST_FAILED: NamedBreakJudgement = {
+  verdict: 'inconclusive',
+  reason: 'other-test-failed',
+};
+
+const REQUIRED_KEYS: readonly string[] = [
+  'ownedFile',
+  'find',
+  'replace',
+  'testFile',
+  'testTitle',
+];
+
+function byteLength(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+function hasControlCharacter(text: string, allowLineBreaks: boolean): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 0) {
+      return true;
+    }
+    if (code < 0x20 || code === 0x7f) {
+      if (allowLineBreaks && (code === 0x0a || code === 0x0d || code === 0x09)) {
+        continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+function isAbsoluteOrParentPath(path: string): boolean {
+  if (path.startsWith('/') || path.startsWith('\\')) {
+    return true;
+  }
+  if (/^[A-Za-z]:/.test(path)) {
+    return true;
+  }
+  for (const segment of path.split('/')) {
+    if (segment === '..') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isTestFilePath(path: string): boolean {
+  return path.endsWith('.test.ts') || path.endsWith('.test.tsx');
+}
+
+function readStringField(
+  record: Record<string, unknown>,
+  key: string,
+  allowLineBreaks: boolean,
+): { ok: true; value: string } | { ok: false; reason: NamedBreakParseFailure } {
+  const value = record[key];
+  if (typeof value !== 'string') {
+    return { ok: false, reason: 'invalid-field' };
+  }
+  if (value.length === 0) {
+    return { ok: false, reason: 'invalid-field' };
+  }
+  if (value.length > NAMED_BREAK_MAX_SNIPPET_LENGTH) {
+    return { ok: false, reason: 'snippet-too-long' };
+  }
+  if (hasControlCharacter(value, allowLineBreaks)) {
+    return { ok: false, reason: 'control-character' };
+  }
+  return { ok: true, value };
+}
+
+function validateEntry(value: unknown): { ok: true; spec: NamedBreakSpec } | NamedBreakParseResult {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return INVALID_ENTRY;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record);
+  for (const key of keys) {
+    if (!REQUIRED_KEYS.includes(key)) {
+      return UNKNOWN_KEY;
+    }
+  }
+  for (const key of REQUIRED_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(record, key)) {
+      return MISSING_FIELD;
+    }
+  }
+  const ownedFile = readStringField(record, 'ownedFile', false);
+  if (!ownedFile.ok) {
+    return { ok: false, reason: ownedFile.reason };
+  }
+  const find = readStringField(record, 'find', true);
+  if (!find.ok) {
+    return { ok: false, reason: find.reason };
+  }
+  const replace = readStringField(record, 'replace', true);
+  if (!replace.ok) {
+    return { ok: false, reason: replace.reason };
+  }
+  const testFile = readStringField(record, 'testFile', false);
+  if (!testFile.ok) {
+    return { ok: false, reason: testFile.reason };
+  }
+  const testTitle = readStringField(record, 'testTitle', true);
+  if (!testTitle.ok) {
+    return { ok: false, reason: testTitle.reason };
+  }
+  if (isAbsoluteOrParentPath(ownedFile.value) || isAbsoluteOrParentPath(testFile.value)) {
+    return INVALID_PATH;
+  }
+  if (isTestFilePath(ownedFile.value)) {
+    return INVALID_TEST_FILE;
+  }
+  if (!isTestFilePath(testFile.value)) {
+    return INVALID_TEST_FILE;
+  }
+  if (find.value.length === 0 || replace.value.length === 0) {
+    return EMPTY_FIND_REPLACE;
+  }
+  if (find.value === replace.value) {
+    return IDENTICAL_FIND_REPLACE;
+  }
+  return {
+    ok: true,
+    spec: {
+      ownedFile: ownedFile.value,
+      find: find.value,
+      replace: replace.value,
+      testFile: testFile.value,
+      testTitle: testTitle.value,
+    },
+  };
+}
+
+function parseJsonArray(body: string): NamedBreakParseResult {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return INVALID_JSON;
+  }
+  if (!Array.isArray(parsed)) {
+    return INVALID_ENTRY;
+  }
+  if (parsed.length > NAMED_BREAK_MAX_ENTRIES) {
+    return TOO_MANY_ENTRIES;
+  }
+  const specs: NamedBreakSpec[] = [];
+  for (const entry of parsed) {
+    const result = validateEntry(entry);
+    if (!result.ok) {
+      return result;
+    }
+    if (!('spec' in result)) {
+      return INVALID_ENTRY;
+    }
+    specs.push(result.spec);
+  }
+  return { ok: true, breaks: specs };
+}
+
+interface FencedBlock {
+  readonly info: string;
+  readonly body: string;
+}
+
+/**
+ * Extract the `## Named breaks` section's fenced blocks. `null` means the
+ * markdown is malformed (unterminated fence or bad heading scan), while an
+ * absent section yields an empty list.
+ */
+function extractSectionBlocks(markdown: string): FencedBlock[] | null {
+  const lines = markdown.split('\n');
+  let inSection = false;
+  let foundSection = false;
+  const blocks: FencedBlock[] = [];
+  let fenceMarker: string | null = null;
+  let fenceInfo = '';
+  let fenceLines: string[] = [];
+
+  for (const rawLine of lines) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (fenceMarker !== null) {
+      const trimmed = line.trim();
+      if (trimmed === fenceMarker) {
+        if (inSection) {
+          blocks.push({ info: fenceInfo, body: fenceLines.join('\n') });
+        }
+        fenceMarker = null;
+        fenceInfo = '';
+        fenceLines = [];
+      } else {
+        fenceLines.push(line);
+      }
+      continue;
+    }
+    if (line.startsWith('```') || line.startsWith('~~~')) {
+      const marker = line.slice(0, 3);
+      const rest = line.slice(3).trim();
+      // Opening fence info must not contain fence characters.
+      if (rest.includes('`') || rest.includes('~')) {
+        return null;
+      }
+      fenceMarker = marker;
+      fenceInfo = rest;
+      fenceLines = [];
+      continue;
+    }
+    if (line.startsWith('## ')) {
+      const heading = line.trimEnd();
+      if (heading === '## Named breaks') {
+        if (foundSection) {
+          return null;
+        }
+        foundSection = true;
+        inSection = true;
+      } else if (inSection) {
+        inSection = false;
+      }
+    } else if (line.startsWith('# ')) {
+      inSection = false;
+    }
+  }
+  if (fenceMarker !== null) {
+    return null;
+  }
+  return blocks;
+}
+
+/**
+ * Parse `## Named breaks` from untrusted markdown. An absent section answers an
+ * empty list; every malformed or unsafe input is a typed refusal that never
+ * echoes the input.
+ */
+export function parseNamedBreaks(markdown: unknown): NamedBreakParseResult {
+  if (typeof markdown !== 'string') {
+    return INVALID_INPUT;
+  }
+  if (markdown.length > NAMED_BREAK_MAX_TEXT_LENGTH) {
+    return TOO_LARGE;
+  }
+  if (byteLength(markdown) > NAMED_BREAK_MAX_TEXT_LENGTH) {
+    return TOO_LARGE;
+  }
+  const blocks = extractSectionBlocks(markdown);
+  if (blocks === null) {
+    return INVALID_SECTION;
+  }
+  if (blocks.length === 0) {
+    return EMPTY_BREAKS;
+  }
+  const namedBlocks = blocks.filter((block) => block.info === 'named-breaks');
+  if (namedBlocks.length === 0) {
+    // The heading was present only if there were blocks or heading detection
+    // said so; distinguish absent section from a section without a block by
+    // re-checking the heading.
+    return hasNamedBreaksHeading(markdown) ? INVALID_SECTION : EMPTY_BREAKS;
+  }
+  if (namedBlocks.length !== 1) {
+    return INVALID_SECTION;
+  }
+  return parseJsonArray(namedBlocks[0].body);
+}
+
+function hasNamedBreaksHeading(markdown: string): boolean {
+  for (const rawLine of markdown.split('\n')) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (line.trimEnd() === '## Named breaks') {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Check a spec against the owned paths and source text. `find` must occur
+ * exactly once (overlapping occurrences count); `replace` is inserted literally
+ * by position.
+ */
+export function checkNamedBreakAgainstSource(
+  spec: NamedBreakSpec,
+  ownedPaths: readonly string[],
+  sourceText: string,
+): NamedBreakSourceResult {
+  if (
+    typeof spec !== 'object' ||
+    spec === null ||
+    typeof spec.ownedFile !== 'string' ||
+    typeof spec.find !== 'string' ||
+    typeof spec.replace !== 'string'
+  ) {
+    return FILE_NOT_OWNED;
+  }
+  if (typeof sourceText !== 'string') {
+    return FIND_NOT_FOUND;
+  }
+  if (!Array.isArray(ownedPaths) || !ownedPaths.includes(spec.ownedFile)) {
+    return FILE_NOT_OWNED;
+  }
+  if (spec.find.length === 0) {
+    return FIND_NOT_FOUND;
+  }
+  const first = sourceText.indexOf(spec.find);
+  if (first === -1) {
+    return FIND_NOT_FOUND;
+  }
+  const second = sourceText.indexOf(spec.find, first + 1);
+  if (second !== -1) {
+    return FIND_AMBIGUOUS;
+  }
+  return {
+    ok: true,
+    sourceText:
+      sourceText.slice(0, first) +
+      spec.replace +
+      sourceText.slice(first + spec.find.length),
+  };
+}
+
+const VALID_STATUS: readonly string[] = ['pass', 'fail', 'error', 'timeout'];
+const VALID_OUTCOME: readonly string[] = ['passed', 'failed', 'missing'];
+
+function isObservation(value: unknown): value is NamedBreakRunObservation {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const record = value as Record<string, unknown>;
+  return (
+    typeof record.status === 'string' &&
+    VALID_STATUS.includes(record.status) &&
+    typeof record.namedTestOutcome === 'string' &&
+    VALID_OUTCOME.includes(record.namedTestOutcome) &&
+    typeof record.otherTestsFailed === 'boolean'
+  );
+}
+
+function judgeBefore(before: NamedBreakRunObservation): NamedBreakJudgement | null {
+  if (before.namedTestOutcome === 'missing') {
+    return NAMED_TEST_MISSING;
+  }
+  if (before.status === 'error') {
+    return RUN_ERROR;
+  }
+  if (before.status === 'timeout') {
+    return RUN_TIMEOUT;
+  }
+  if (
+    before.status !== 'pass' ||
+    before.namedTestOutcome !== 'passed' ||
+    before.otherTestsFailed
+  ) {
+    return BASELINE_NOT_PASSED;
+  }
+  return null;
+}
+
+/**
+ * Judge two runs of one named break. Only a clean baseline pass followed by a
+ * failing run whose named test failed proves the break.
+ */
+export function judgeNamedBreak(
+  before: NamedBreakRunObservation,
+  after: NamedBreakRunObservation,
+): NamedBreakJudgement {
+  if (!isObservation(before) || !isObservation(after)) {
+    return BASELINE_NOT_PASSED;
+  }
+  const beforeFailure = judgeBefore(before);
+  if (beforeFailure !== null) {
+    return beforeFailure;
+  }
+  if (after.namedTestOutcome === 'missing') {
+    return NAMED_TEST_MISSING;
+  }
+  if (after.status === 'error') {
+    return RUN_ERROR;
+  }
+  if (after.status === 'timeout') {
+    return RUN_TIMEOUT;
+  }
+  if (after.namedTestOutcome === 'failed') {
+    if (after.status === 'fail') {
+      return PROVES;
+    }
+    return after.otherTestsFailed ? OTHER_TEST_FAILED : BASELINE_NOT_PASSED;
+  }
+  // The named test passed in the mutated run.
+  if (after.status === 'pass' && !after.otherTestsFailed) {
+    return VACUOUS;
+  }
+  if (after.status === 'fail' && after.otherTestsFailed) {
+    return OTHER_TEST_FAILED;
+  }
+  return OTHER_TEST_FAILED;
+}
