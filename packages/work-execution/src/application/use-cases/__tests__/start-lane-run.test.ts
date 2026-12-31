@@ -30,6 +30,7 @@ import type {
   ResolveBaseTipRequest,
   ResolveBaseTipResult,
 } from '../../ports/out/WorkspacePort.out-port.js';
+import type { LaneRepositoryPort } from '../../ports/out/LaneRepositoryPort.out-port.js';
 import type { WorkspacePort } from '../../ports/out/WorkspacePort.out-port.js';
 import type { PrepareBriefPackageUseCaseRequest } from '../PrepareBriefPackageUseCase.use-case.js';
 import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
@@ -151,7 +152,18 @@ function requestFixture(overrides: Record<string, unknown> = {}) {
   };
 }
 
+/** The answers of the lane repository port; null throws. */
+const LANES: {
+  readonly read: Awaited<ReturnType<LaneRepositoryPort['readLaneFolder']>> | null;
+  readonly create: Awaited<ReturnType<LaneRepositoryPort['createLaneRepository']>> | null;
+} = {
+  read: { outcome: 'missing' },
+  create: { outcome: 'created' },
+};
+
 interface HarnessOptions {
+  /** Absent leaves the start without a port that makes lane repositories. */
+  readonly laneRepositoryPort?: typeof LANES;
   readonly workOrder?: WorkOrderRecord | null;
   readonly profileStatus?: 'active' | 'retired';
   readonly withProfile?: boolean;
@@ -373,6 +385,15 @@ function makeHarness(options: HarnessOptions = {}) {
     isProxy: types.isProxy,
     ...(options.reviewFixRounds === undefined ? {} : { reviewFixRounds: options.reviewFixRounds }),
     get laneRepository() { return options.laneRepository; },
+    ...(options.laneRepositoryPort === undefined ? {} : {
+      laneRepositoryPort: {
+        readLaneFolder: async () => options.laneRepositoryPort!.read ?? Promise.reject(new Error('read')),
+        createLaneRepository: async () => {
+          stepLog.push('lane-repository');
+          return options.laneRepositoryPort!.create ?? Promise.reject(new Error('create'));
+        },
+      },
+    }),
     ...(options.firstPassRotation === undefined ? {} : { firstPassRotation: options.firstPassRotation }),
     ...(options.freeSeatBar === undefined ? {} : { freeSeatBar: options.freeSeatBar }),
     ...(options.budgetResting === undefined ? {} : { budgetResting: options.budgetResting }),
@@ -2459,16 +2480,61 @@ describe('StartLaneRunUseCase', () => {
     expect(await harness.runRepoStore.list()).toEqual([]);
   });
 
-  it('refuses a start that asks for a lane repository of its own before any write or port call', async () => {
+  it('refuses a start that asks for a lane repository of its own where nothing can make one, before any write or port call', async () => {
     const harness = makeHarness({ laneRepository: 'own' });
     expect(await harness.useCase.startLaneRun(requestFixture())).toEqual({
       outcome: 'refused',
       reason: 'lane-repository-not-built',
-      detail: "policy.conductor.laneRepository 'own' is not built yet; set it to 'worktree' or remove it",
+      detail: "policy.conductor.laneRepository 'own' has no port here; set it to 'worktree' or remove it",
     });
     expect(harness.stepLog).toEqual([]);
     expect(await harness.executionJournal.listActiveReservations()).toEqual([]);
     expect(await harness.attemptRepoStore.listAllAttempts()).toEqual([]);
+    expect(await harness.runRepoStore.list()).toEqual([]);
+  });
+
+  it('records the attempt before it makes the lane repository, and makes no worktree', async () => {
+    const harness = makeHarness({ laneRepository: 'own', laneRepositoryPort: LANES });
+    expect(await harness.useCase.startLaneRun(requestFixture())).toMatchObject({ outcome: 'started' });
+    expect(harness.stepLog).toEqual(['reserve', 'attempt', 'lane-repository', 'brief', 'attempt', 'run']);
+    expect(harness.worktreeCalls).toEqual([]);
+    expect(await harness.attemptRepoStore.findAttemptById(ATTEMPT_ID)).toMatchObject({
+      laneFolder: { form: 'own', baseCommit: COMMIT, receivedHead: null }, briefDigest: DIGEST, revision: 1,
+    });
+  });
+
+  it('makes no worktree for a start that only holds its slot when a lane repository is asked for and nothing can make one', async () => {
+    const options: { laneRepository: 'worktree' | 'own' } = { laneRepository: 'worktree' };
+    const harness = makeHarness(options);
+    harness.setWorktreeAnswers([{ outcome: 'unknown' }]);
+    expect(await harness.useCase.startLaneRun(requestFixture())).toMatchObject({ outcome: 'incomplete', step: 'worktree' });
+    options.laneRepository = 'own';
+    expect(await harness.useCase.startLaneRun(requestFixture({ nowIso: LATER }))).toMatchObject({
+      outcome: 'incomplete', step: 'worktree', reason: 'worktree-unknown: not-configured',
+    });
+    expect(harness.worktreeCalls).toHaveLength(1);
+  });
+
+  it.each<[string, Partial<typeof LANES>, string]>([
+    ['the read is refused', { read: { outcome: 'refused', reason: 'clone-config-untrusted' } }, 'worktree-clone-config-untrusted: clone-config-untrusted'],
+    ['the read has no answer', { read: { outcome: 'unknown', reason: 'lane-head' } }, 'worktree-unknown: lane-head'],
+    ['the read throws', { read: null }, 'worktree-unknown: lane-read'],
+    ['a lane is there without a record', { read: { outcome: 'present', head: COMMIT, branch: null, clean: true } }, 'worktree-path-exists-other: lane-without-record'],
+  ])('writes nothing but the reservation when %s', async (_name, answers, reason) => {
+    const harness = makeHarness({ laneRepository: 'own', laneRepositoryPort: { ...LANES, ...answers } });
+    expect(await harness.useCase.startLaneRun(requestFixture())).toMatchObject({ outcome: 'incomplete', step: 'worktree', reason });
+    expect(harness.stepLog).toEqual(['reserve']);
+  });
+
+  it.each<[string, Partial<typeof LANES>, string]>([
+    ['is refused', { create: { outcome: 'refused', reason: 'base-missing' } }, 'worktree-git-refused: base-missing'],
+    ['has a branch in its way', { create: { outcome: 'refused', reason: 'branch-in-use' } }, 'worktree-branch-exists-other: branch-in-use'],
+    ['has no answer', { create: { outcome: 'unknown', reason: 'lane-clone' } }, 'worktree-unknown: lane-clone'],
+    ['throws', { create: null }, 'worktree-unknown: lane-create'],
+  ])('places no brief and makes no worktree when the making %s', async (_name, answers, reason) => {
+    const harness = makeHarness({ laneRepository: 'own', laneRepositoryPort: { ...LANES, ...answers } });
+    expect(await harness.useCase.startLaneRun(requestFixture())).toMatchObject({ outcome: 'incomplete', step: 'worktree', reason });
+    expect(harness.stepLog).toEqual(['reserve', 'attempt', 'lane-repository']);
     expect(await harness.runRepoStore.list()).toEqual([]);
   });
 
@@ -2494,7 +2560,9 @@ describe('StartLaneRunUseCase', () => {
   it.each(['worktree', 'attempt', 'run'])(
     'finishes a start that stopped at the %s step although the setting asks for an own lane repository by then',
     async (step) => {
-      const options: { laneRepository: 'worktree' | 'own' } = { laneRepository: 'worktree' };
+      // The path holds what a worktree start made there, and no lane repository.
+      const laneRepositoryPort = { ...LANES, read: { outcome: 'refused', reason: 'lane-not-known' } as const };
+      const options: { laneRepository: 'worktree' | 'own'; laneRepositoryPort: typeof LANES } = { laneRepository: 'worktree', laneRepositoryPort };
       const harness = makeHarness(options);
       if (step === 'worktree') {
         harness.setWorktreeAnswers([{ outcome: 'unknown' }]);

@@ -9,8 +9,14 @@
  * not on the allowlist reads `unknown` (a complete failed non-allowlisted check run reads `other`), and either
  * parks as before.
  * `rerunFailedJobsOnce` is the one write: it asks the forge to rerun the failed jobs of a completed first attempt.
+ * When the request names a positive-integer pull request and the class is `quality-only` or `pending`, the answer
+ * also says whether a failing quality check is required there, and whether its annotations hit lines the pull
+ * request added; `none` needs rating-only failed conditions, complete annotations, complete patches and no overlap,
+ * and every doubt reads `unknown`.
  * Output is bounded, control, bidi and zero-width characters are stripped, nothing is executed, and
- * credentials stay in the host-bound `runGh` delegate.
+ * credentials stay in the host-bound `runGh` delegate. The rollup answer is read through a strict
+ * schema: an unknown key, a reserved key, a wrong type, a missing field or a second page is refused
+ * instead of half-read.
  */
 
 import { types } from 'node:util';
@@ -25,6 +31,7 @@ import {
   type CiFailureDetailsPort,
   type CiQualityIssue,
   type HeadCiFailureDetails,
+  type QualityOnChangedLines,
   type ReadHeadCiFailureDetailsRequest,
   type RerunFailedJobsOnceRequest,
   type RerunFailedJobsOnceResult,
@@ -54,6 +61,9 @@ const PAGE_SIZE = 100;
 const INVISIBLE_CHARS = /\p{Cf}/gu;
 const CONTEXTS_QUERY =
   'query($owner:String!,$repo:String!,$oid:GitObjectID!){repository(owner:$owner,name:$repo){object(oid:$oid){... on Commit{oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{__typename ... on CheckRun{databaseId name status conclusion title summary checkSuite{app{slug}}} ... on StatusContext{context state}}}}}}}}';
+/** The same rollup read with a pull request number, so each check run also answers whether it is required there. */
+const CONTEXTS_QUERY_WITH_PR =
+  'query($owner:String!,$repo:String!,$oid:GitObjectID!,$pr:Int!){repository(owner:$owner,name:$repo){object(oid:$oid){... on Commit{oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{__typename ... on CheckRun{databaseId name status conclusion title summary isRequired(pullRequestNumber:$pr) checkSuite{app{slug}}} ... on StatusContext{context state}}}}}}}}';
 /** The only completed check run conclusion that counts as passing; skipped and neutral prove nothing. */
 const PASSING_CONCLUSIONS: ReadonlySet<string> = new Set(['SUCCESS']);
 /** The check run statuses and status context states of a check that has not ended. */
@@ -135,6 +145,145 @@ const RERUN_GATE_JOBS = createCodec(
   { isProxy: types.isProxy },
 );
 
+/** One check-run annotation entry: exact known fields, strict types, and no reserved keys. */
+const ANNOTATION_PAGE = createCodec(
+  'ci-failure-annotations',
+  {
+    kind: 'array',
+    maxItems: PAGE_SIZE - 1,
+    items: {
+      kind: 'object',
+      exact: true,
+      fields: {
+        path: { kind: 'string' },
+        start_line: { kind: 'integer', min: 1 },
+        end_line: { optional: { kind: 'nullable', of: { kind: 'integer', min: 1 } } },
+        start_column: { optional: { kind: 'nullable', of: { kind: 'integer', min: 0 } } },
+        end_column: { optional: { kind: 'nullable', of: { kind: 'integer', min: 0 } } },
+        annotation_level: { optional: { kind: 'string' } },
+        message: { optional: { kind: 'string' } },
+        title: { optional: { kind: 'nullable', of: { kind: 'string' } } },
+        raw_details: { optional: { kind: 'nullable', of: { kind: 'string' } } },
+        blob_href: { optional: { kind: 'string' } },
+      },
+    },
+  },
+  { isProxy: types.isProxy },
+);
+
+/** One pull-request file entry: exact known fields, strict types, and no reserved keys. */
+const PR_FILES_PAGE = createCodec(
+  'ci-failure-pull-request-files',
+  {
+    kind: 'array',
+    maxItems: PAGE_SIZE - 1,
+    items: {
+      kind: 'object',
+      exact: true,
+      fields: {
+        filename: { kind: 'string' },
+        patch: { optional: { kind: 'nullable', of: { kind: 'string' } } },
+        previous_filename: { optional: { kind: 'nullable', of: { kind: 'string' } } },
+        sha: { optional: { kind: 'string' } },
+        status: { optional: { kind: 'string' } },
+        additions: { optional: { kind: 'integer', min: 0 } },
+        deletions: { optional: { kind: 'integer', min: 0 } },
+        changes: { optional: { kind: 'integer', min: 0 } },
+        blob_url: { optional: { kind: 'string' } },
+        raw_url: { optional: { kind: 'string' } },
+        contents_url: { optional: { kind: 'string' } },
+      },
+    },
+  },
+  { isProxy: types.isProxy },
+);
+
+/**
+ * The app of a check run's suite, read strictly: the suite holds exactly `app` and the app exactly
+ * `slug`, so an unknown key, a reserved key or a wrong type is refused instead of half-read.
+ */
+const CHECK_SUITE_APP = createCodec(
+  'ci-failure-check-suite-app',
+  {
+    kind: 'object',
+    exact: true,
+    fields: {
+      app: {
+        optional: {
+          kind: 'nullable',
+          of: {
+            kind: 'object',
+            exact: true,
+            fields: { slug: { optional: { kind: 'nullable', of: { kind: 'string' } } } },
+          },
+        },
+      },
+    },
+  },
+  { isProxy: types.isProxy },
+);
+
+/**
+ * One rollup node: the projected fields of a check run or a status context, and nothing else, so an
+ * unknown key, a reserved key, a wrong type or a missing field is refused instead of half-read. The
+ * suite's own shape is read by `CHECK_SUITE_APP`, which the shared schema depth cannot hold here.
+ */
+const ROLLUP_NODES = createCodec(
+  'ci-failure-rollup-nodes',
+  {
+    kind: 'array',
+    maxItems: PAGE_SIZE - 1,
+    items: {
+      kind: 'object',
+      exact: true,
+      fields: {
+        __typename: { kind: 'enum', values: ['CheckRun', 'StatusContext'] },
+        databaseId: { optional: { kind: 'nullable', of: { kind: 'integer' } } },
+        name: { optional: { kind: 'string' } },
+        status: { optional: { kind: 'string' } },
+        conclusion: { optional: { kind: 'nullable', of: { kind: 'string' } } },
+        title: { optional: { kind: 'nullable', of: { kind: 'string' } } },
+        summary: { optional: { kind: 'nullable', of: { kind: 'string' } } },
+        isRequired: { optional: { kind: 'nullable', of: { kind: 'boolean' } } },
+        context: { optional: { kind: 'string' } },
+        state: { optional: { kind: 'string' } },
+        checkSuite: { optional: { kind: 'nullable', of: { kind: 'open-object', fields: {} } } },
+      },
+    },
+  },
+  { isProxy: types.isProxy },
+);
+
+/** One rollup node as the strict node schema decoded it. */
+interface RollupNode {
+  readonly __typename: 'CheckRun' | 'StatusContext';
+  readonly databaseId?: number | null;
+  readonly name?: string;
+  readonly status?: string;
+  readonly conclusion?: string | null;
+  readonly title?: string | null;
+  readonly summary?: string | null;
+  readonly isRequired?: boolean | null;
+  readonly context?: string;
+  readonly state?: string;
+  readonly checkSuite?: Record<string, never> | null;
+}
+
+/** The keys a check run node may carry; every other key belongs to another kind of node. */
+const CHECK_RUN_KEYS: ReadonlySet<string> = new Set([
+  '__typename',
+  'databaseId',
+  'name',
+  'status',
+  'conclusion',
+  'title',
+  'summary',
+  'isRequired',
+  'checkSuite',
+]);
+/** The keys a status context node may carry; every other key belongs to another kind of node. */
+const STATUS_CONTEXT_KEYS: ReadonlySet<string> = new Set(['__typename', 'context', 'state']);
+
 interface RerunRunFact {
   readonly id: number;
   readonly attempt: number;
@@ -159,7 +308,7 @@ function safeParse(text: string): unknown {
  * or holds an ended run without a conclusion.
  */
 function rerunRunsOf(stdout: string, headSha: string, repository: string): readonly RerunRunFact[] | null {
-  if (stdout.length > MAX_STDOUT_BYTES) {
+  if (Buffer.byteLength(stdout, 'utf8') > MAX_STDOUT_BYTES) {
     return null;
   }
   const decoded = RERUN_GATE_RUNS.decode(safeParse(stdout));
@@ -182,7 +331,7 @@ function rerunRunsOf(stdout: string, headSha: string, repository: string): reado
 
 /** The jobs of the run's latest attempt, or null when the list is unreadable, incomplete or of another head. */
 function rerunJobsOf(stdout: string, headSha: string): readonly RerunJobFact[] | null {
-  if (stdout.length > MAX_STDOUT_BYTES) {
+  if (Buffer.byteLength(stdout, 'utf8') > MAX_STDOUT_BYTES) {
     return null;
   }
   const decoded = RERUN_GATE_JOBS.decode(safeParse(stdout));
@@ -240,94 +389,166 @@ interface ContextFact {
   readonly red: boolean;
   readonly title: string;
   readonly summary: string;
+  /** The check run's own summary text exactly as the forge sent it, before cleaning; null when it is not a string. */
+  readonly rawSummary: string | null;
+  /** Whether the forge said this check run is required on the requested pull request; null when it did not answer. */
+  readonly required: boolean | null;
 }
 
 type ContextRead = { readonly ok: true; readonly contexts: readonly ContextFact[] } | { readonly ok: false };
 
-/** The validated `statusCheckRollup.contexts.nodes` of one untruncated, error-free response, or null. */
-function extractRollupContextNodes(stdout: string): readonly unknown[] | null {
-  if (stdout.length > MAX_STDOUT_BYTES) {
+/**
+ * The value of a plain record at `key`, when the record carries only `keys`; null when the record is
+ * not plain, carries another key (a reserved one included), or has no such key.
+ */
+function strictFieldOf(value: unknown, keys: readonly string[], key: string): unknown {
+  if (!isRecord(value)) {
     return null;
   }
-  let root: unknown;
-  try {
-    root = JSON.parse(stdout);
-  } catch {
-    return null;
+  for (const name of Object.keys(value)) {
+    if (!keys.includes(name)) {
+      return null;
+    }
   }
-  // A response carrying `errors`, even with partial data, is not a read.
-  if (isRecord(root) && 'errors' in root) {
-    return null;
-  }
-  const data = isRecord(root) ? root.data : undefined;
-  const repository = isRecord(data) ? data.repository : undefined;
-  const object = isRecord(repository) ? repository.object : undefined;
-  const rollup = isRecord(object) ? object.statusCheckRollup : undefined;
-  const contexts = isRecord(rollup) ? rollup.contexts : undefined;
-  if (!isRecord(contexts) || !Array.isArray(contexts.nodes)) {
-    return null;
-  }
-  const pageInfo = contexts.pageInfo;
-  if (!isRecord(pageInfo) || pageInfo.hasNextPage !== false || contexts.nodes.length >= PAGE_SIZE) {
-    return null;
-  }
-  return contexts.nodes as unknown[];
+  return Object.hasOwn(value, key) ? value[key] : null;
 }
 
-function parseStatusContext(raw: Record<string, unknown>): ContextFact | null {
-  if (typeof raw.context !== 'string' || typeof raw.state !== 'string') {
+/**
+ * The `statusCheckRollup.contexts.nodes` of the answer, or null when a level of the answer is not the
+ * plain record it must be, carries a key it must not, or the page is not the last one. The chain below
+ * is the shape of the answer: data → repository → object → statusCheckRollup → contexts → pageInfo and
+ * nodes. The envelope is walked level by level: the shared schema depth does not reach the nesting of
+ * a GraphQL answer.
+ */
+function rollupNodesOf(root: unknown): readonly unknown[] | null {
+  const data = strictFieldOf(root, ['data'], 'data');
+  const repository = strictFieldOf(data, ['repository'], 'repository');
+  const object = strictFieldOf(repository, ['object'], 'object');
+  const rollup = strictFieldOf(object, ['oid', 'statusCheckRollup'], 'statusCheckRollup');
+  const contexts = strictFieldOf(rollup, ['contexts'], 'contexts');
+  const pageInfo = strictFieldOf(contexts, ['pageInfo', 'nodes'], 'pageInfo');
+  const nodes = strictFieldOf(contexts, ['pageInfo', 'nodes'], 'nodes');
+  const hasNextPage = strictFieldOf(pageInfo, ['hasNextPage'], 'hasNextPage');
+  if (hasNextPage !== false || !Array.isArray(nodes)) {
     return null;
   }
-  const ok = raw.state === 'SUCCESS';
-  return { kind: 'status', id: null, name: raw.context, appSlug: '', complete: ok, running: RUNNING_STATUS_STATES.has(raw.state), passing: ok, failed: false, skipped: false, red: RED_STATUS_STATES.has(raw.state), title: '', summary: '' };
+  return nodes;
 }
 
-function parseCheckRun(raw: Record<string, unknown>): ContextFact | null {
-  if (typeof raw.name !== 'string' || typeof raw.status !== 'string') {
+/** The app slug of a check run's suite, or null when the suite is not readable as it must be. */
+function appSlugOf(node: RollupNode, rawNode: unknown): string | null {
+  if (node.checkSuite === undefined || node.checkSuite === null) {
+    return '';
+  }
+  const suite = isRecord(rawNode) ? rawNode['checkSuite'] : undefined;
+  const decoded = CHECK_SUITE_APP.decode(suite);
+  if (!decoded.ok) {
     return null;
   }
-  const complete = raw.status === 'COMPLETED';
-  const conclusion = typeof raw.conclusion === 'string' ? raw.conclusion : '';
-  const suite = isRecord(raw.checkSuite) ? raw.checkSuite : {};
-  const app = isRecord(suite.app) ? suite.app : {};
+  const slug = decoded.value.app?.slug;
+  return typeof slug === 'string' ? slug : '';
+}
+
+/** Whether a node carries only the keys its own kind may carry; another kind's key is malformed. */
+function onlyKeysOf(node: RollupNode, allowed: ReadonlySet<string>): boolean {
+  return Object.keys(node).every((key) => allowed.has(key));
+}
+
+function parseStatusContext(node: RollupNode): ContextFact | null {
+  if (!onlyKeysOf(node, STATUS_CONTEXT_KEYS) || typeof node.context !== 'string' || typeof node.state !== 'string') {
+    return null;
+  }
+  const ok = node.state === 'SUCCESS';
+  return { kind: 'status', id: null, name: node.context, appSlug: '', complete: ok, running: RUNNING_STATUS_STATES.has(node.state), passing: ok, failed: false, skipped: false, red: RED_STATUS_STATES.has(node.state), title: '', summary: '', rawSummary: null, required: null };
+}
+
+function parseCheckRun(node: RollupNode, rawNode: unknown): ContextFact | null {
+  if (!onlyKeysOf(node, CHECK_RUN_KEYS) || typeof node.name !== 'string' || typeof node.status !== 'string') {
+    return null;
+  }
+  const appSlug = appSlugOf(node, rawNode);
+  if (appSlug === null) {
+    return null;
+  }
+  const complete = node.status === 'COMPLETED';
+  const conclusion = typeof node.conclusion === 'string' ? node.conclusion : '';
   return {
     kind: 'check-run',
-    id: typeof raw.databaseId === 'number' && Number.isSafeInteger(raw.databaseId) ? raw.databaseId : null,
-    name: raw.name,
-    appSlug: typeof app.slug === 'string' ? app.slug : '',
+    id: typeof node.databaseId === 'number' ? node.databaseId : null,
+    name: node.name,
+    appSlug,
     complete,
-    running: RUNNING_CHECK_STATUSES.has(raw.status),
+    running: RUNNING_CHECK_STATUSES.has(node.status),
     passing: complete && PASSING_CONCLUSIONS.has(conclusion),
     failed: complete && conclusion === 'FAILURE',
     skipped: complete && conclusion === 'SKIPPED',
     red: complete && !NOT_RED_CHECK_CONCLUSIONS.has(conclusion),
-    title: cleanText(raw.title, MAX_TEXT_CHARS),
-    summary: cleanText(raw.summary, MAX_TEXT_CHARS),
+    title: cleanText(node.title, MAX_TEXT_CHARS),
+    summary: cleanText(node.summary, MAX_TEXT_CHARS),
+    rawSummary: typeof node.summary === 'string' ? node.summary : null,
+    required: typeof node.isRequired === 'boolean' ? node.isRequired : null,
   };
 }
 
 /** One rollup node as a `ContextFact`, or null when it is not a readable status context or check run. */
-function parseContextNode(raw: unknown): ContextFact | null {
-  if (!isRecord(raw)) {
-    return null;
+function parseContextNode(node: RollupNode, rawNode: unknown): ContextFact | null {
+  if (node.__typename === 'StatusContext') {
+    return parseStatusContext(node);
   }
-  if (raw.__typename === 'StatusContext') {
-    return parseStatusContext(raw);
-  }
-  if (raw.__typename === 'CheckRun') {
-    return parseCheckRun(raw);
+  if (node.__typename === 'CheckRun') {
+    return parseCheckRun(node, rawNode);
   }
   return null;
 }
 
+/** The longest text a schema string holds; a longer check summary or file patch is no malformed answer. */
+const SCHEMA_TEXT_MAX_CHARS = 16_384;
+
+function isLongText(value: unknown): value is string {
+  return typeof value === 'string' && value.length > SCHEMA_TEXT_MAX_CHARS;
+}
+
+/**
+ * The node as the strict schema reads it: a non-boolean `isRequired` is the forge not answering
+ * whether the check is required, and a summary too long for the schema counts as no summary, so both
+ * read as null there; every other key stays as it was sent.
+ */
+function nodeForSchema(node: unknown): unknown {
+  if (!isRecord(node)) {
+    return node;
+  }
+  const answer = Object.hasOwn(node, 'isRequired') ? node['isRequired'] : null;
+  return {
+    ...node,
+    ...(answer === null || typeof answer === 'boolean' ? {} : { isRequired: null }),
+    ...(isLongText(node['summary']) ? { summary: null } : {}),
+  };
+}
+
+/**
+ * The contexts of one untruncated, error-free answer, every node read through the strict node schema;
+ * not ok when the answer is unreadable, truncated, or holds a node that is not a readable context.
+ */
 function contextsOf(stdout: string): ContextRead {
-  const nodes = extractRollupContextNodes(stdout);
-  if (nodes === null) {
+  if (Buffer.byteLength(stdout, 'utf8') > MAX_STDOUT_BYTES) {
+    return { ok: false };
+  }
+  const rawNodes = rollupNodesOf(safeParse(stdout));
+  if (rawNodes === null) {
+    return { ok: false };
+  }
+  const decoded = ROLLUP_NODES.decode(rawNodes.map(nodeForSchema));
+  if (!decoded.ok) {
     return { ok: false };
   }
   const facts: ContextFact[] = [];
-  for (const raw of nodes) {
-    const fact = parseContextNode(raw);
+  for (let index = 0; index < decoded.value.length; index += 1) {
+    const node = decoded.value[index];
+    const rawNode = rawNodes[index];
+    if (node === undefined || rawNode === undefined) {
+      return { ok: false };
+    }
+    const fact = parseContextNode(node, rawNode);
     if (fact === null) {
       return { ok: false };
     }
@@ -337,7 +558,7 @@ function contextsOf(stdout: string): ContextRead {
 }
 
 function issuesOfAnnotations(stdout: string, room: number): readonly CiQualityIssue[] {
-  if (stdout.length > MAX_STDOUT_BYTES) {
+  if (Buffer.byteLength(stdout, 'utf8') > MAX_STDOUT_BYTES) {
     return [];
   }
   let root: unknown;
@@ -416,6 +637,273 @@ async function collectQualityIssues(
   return issues.slice(0, MAX_CI_QUALITY_ISSUES);
 }
 
+/** The only failed conditions that rate the pull request's new code without annotating a line. */
+const RATING_CONDITIONS: ReadonlySet<string> = new Set([
+  'Maintainability Rating on New Code',
+  'Reliability Rating on New Code',
+  'Security Rating on New Code',
+]);
+
+/** The line that opens the section: the marker alone, so running text that mentions it opens nothing. */
+const FAILED_CONDITIONS_LINE = /^Failed conditions:?$/;
+/** The link the quality check puts behind its conditions; nothing after it belongs to the section. */
+const ANALYSIS_LINK_START = '[See analysis details';
+/**
+ * One condition entry: an optional bullet, an optional icon, a link whose label is the condition, and
+ * at most a requirement note. The whole line must match, so trailing text that names another
+ * condition is not read as the rating condition alone.
+ */
+const CONDITION_ENTRY = /^(?:[-*•]\s+)?(?:!\[[^\]]*\]\([^()]*\)\s*)?\[([^\]]+)\]\([^()]+\)(?:\s*\(required\b[^()]*\))?$/i;
+
+/**
+ * The condition entries of a check run summary's `Failed conditions` section, or null when the summary
+ * is missing, does not have exactly one such section, or the section holds a line that is no entry.
+ */
+function failedConditionsOf(rawSummary: string | null): readonly string[] | null {
+  const lines = (rawSummary ?? '').split('\n').map((line) => line.trim());
+  const at = lines.findIndex((line) => FAILED_CONDITIONS_LINE.test(line));
+  if (at < 0 || lines.slice(at + 1).some((line) => FAILED_CONDITIONS_LINE.test(line))) {
+    return null;
+  }
+  const conditions: string[] = [];
+  for (const text of lines.slice(at + 1)) {
+    if (text.startsWith(ANALYSIS_LINK_START)) {
+      break;
+    }
+    if (text === '') {
+      continue;
+    }
+    const entry = CONDITION_ENTRY.exec(text);
+    if (entry === null) {
+      return null;
+    }
+    conditions.push(entry[1].trim());
+  }
+  return conditions.length > 0 ? conditions : null;
+}
+
+/** The condition name without a leading quality grade, so `B Maintainability Rating on New Code` is the rating condition. */
+function conditionNameOf(label: string): string {
+  const graded = /^([A-F])\s+(.+)$/.exec(label);
+  return graded === null ? label : graded[2];
+}
+
+/** True only when every failing quality run fails solely on the three new-code rating conditions. */
+function isRatingOnlySummary(rawSummary: string | null): boolean {
+  const conditions = failedConditionsOf(rawSummary);
+  return conditions !== null && conditions.every((condition) => RATING_CONDITIONS.has(conditionNameOf(condition)));
+}
+
+/** One annotation placed on the pull request's side of a file, with a whole-number line range. */
+interface PlacedAnnotation {
+  readonly filePath: string;
+  readonly startLine: number;
+  readonly endLine: number;
+}
+
+type AnnotationPlacementRead = { readonly ok: false } | { readonly ok: true; readonly annotations: readonly PlacedAnnotation[] };
+
+/**
+ * The annotations of one check run as line-anchored placements. Not ok when the page is unreadable,
+ * truncated, not an array, or holds an entry without a repository-relative path or a whole-number
+ * `start_line` of at least 1.
+ */
+function annotationPlacementsOf(stdout: string): AnnotationPlacementRead {
+  if (Buffer.byteLength(stdout, 'utf8') > MAX_STDOUT_BYTES) {
+    return { ok: false };
+  }
+  const decoded = ANNOTATION_PAGE.decode(safeParse(stdout));
+  if (!decoded.ok) {
+    return { ok: false };
+  }
+  const placements: PlacedAnnotation[] = [];
+  for (const raw of decoded.value) {
+    const filePath = relativePathOf(raw.path);
+    if (filePath === null) {
+      return { ok: false };
+    }
+    const startLine = raw.start_line;
+    const rawEnd = raw.end_line;
+    const endLine = rawEnd !== undefined && rawEnd !== null && rawEnd >= startLine ? rawEnd : startLine;
+    placements.push({ filePath, startLine, endLine });
+  }
+  return { ok: true, annotations: placements };
+}
+
+const HUNK_PATTERN = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+
+/**
+ * The new-side start line of a unified diff hunk header, or null when a number of the header is not a
+ * safe integer, or when the new side does not start at a line of at least 1.
+ */
+function hunkStartOf(match: RegExpExecArray): number | null {
+  const oldStart = Number(match[1]);
+  const oldCount = match[2] === undefined ? 0 : Number(match[2]);
+  const newStart = Number(match[3]);
+  const newCount = match[4] === undefined ? 1 : Number(match[4]);
+  if (!Number.isSafeInteger(oldStart) || oldStart < 0 || !Number.isSafeInteger(oldCount) || oldCount < 0) {
+    return null;
+  }
+  if (!Number.isSafeInteger(newStart) || newStart < 1 || !Number.isSafeInteger(newCount) || newCount < 0) {
+    return null;
+  }
+  return newStart;
+}
+
+/**
+ * The new-side lines a unified diff hunk walk records as added, or null when a hunk header is
+ * unparseable or the patch names no hunk at all.
+ */
+function addedLinesOfPatch(patch: string): ReadonlySet<number> | null {
+  const added = new Set<number>();
+  let line = 0;
+  let hunks = 0;
+  for (const text of patch.split('\n')) {
+    if (text.startsWith('@@')) {
+      const hunk = HUNK_PATTERN.exec(text);
+      const start = hunk === null ? null : hunkStartOf(hunk);
+      if (start === null) {
+        return null;
+      }
+      line = start;
+      hunks += 1;
+    } else if (line === 0) {
+      continue; // file header lines before the first hunk
+    } else if (text.startsWith('+')) {
+      if (!Number.isSafeInteger(line)) {
+        return null;
+      }
+      added.add(line);
+      line += 1;
+    } else if (text.startsWith('-')) {
+      continue; // old-side lines do not move the new-side counter
+    } else if (text.startsWith(' ')) {
+      if (!Number.isSafeInteger(line)) {
+        return null;
+      }
+      line += 1;
+    }
+  }
+  return hunks > 0 ? added : null;
+}
+
+type ChangedLinesRead = { readonly ok: false } | { readonly ok: true; readonly byFile: ReadonlyMap<string, ReadonlySet<number>> };
+
+/**
+ * The added new-side lines of the pull request's changed files. Not ok when the page is unreadable,
+ * truncated, not an array, holds an invalid filename, or an annotated file's entry has no string
+ * `patch`, an unparseable hunk or appears more than once.
+ */
+function changedLinesOfFiles(stdout: string, annotated: ReadonlySet<string>): ChangedLinesRead {
+  if (Buffer.byteLength(stdout, 'utf8') > MAX_STDOUT_BYTES) {
+    return { ok: false };
+  }
+  const page = safeParse(stdout);
+  if (!Array.isArray(page)) {
+    return { ok: false };
+  }
+  // A patch longer than a schema string is checked as an empty one and read from the page itself.
+  const patches = page.map((entry: unknown) => (isRecord(entry) ? entry['patch'] : undefined));
+  const decoded = PR_FILES_PAGE.decode(page.map((entry: unknown, index) => (isLongText(patches[index]) ? { ...(entry as object), patch: '' } : entry)));
+  if (!decoded.ok) {
+    return { ok: false };
+  }
+  const byFile = new Map<string, ReadonlySet<number>>();
+  for (const [index, raw] of decoded.value.entries()) {
+    const patch = patches[index];
+    const filePath = relativePathOf(raw.filename);
+    if (filePath === null) {
+      return { ok: false };
+    }
+    if (!annotated.has(filePath)) {
+      continue; // only an annotated file's own entry carries the patch that matters
+    }
+    if (byFile.has(filePath)) {
+      return { ok: false };
+    }
+    if (typeof patch !== 'string') {
+      return { ok: false };
+    }
+    const added = addedLinesOfPatch(patch);
+    if (added === null) {
+      return { ok: false };
+    }
+    byFile.set(filePath, added);
+  }
+  return { ok: true, byFile };
+}
+
+/** Whether any placed annotation's line range covers an added line of its own file. */
+function annotationHitsAddedLine(annotations: readonly PlacedAnnotation[], byFile: ReadonlyMap<string, ReadonlySet<number>>): boolean {
+  for (const annotation of annotations) {
+    const added = byFile.get(annotation.filePath);
+    if (added === undefined) {
+      continue;
+    }
+    for (const line of added) {
+      if (line >= annotation.startLine && line <= annotation.endLine) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether any failing quality check annotates a line the pull request changed. `none` only when every
+ * failing run's summary names rating conditions alone and no complete annotation page overlaps a
+ * complete patch page; every doubt reads `unknown`.
+ */
+async function qualityOnChangedLinesOf(
+  failedRuns: readonly ContextFact[],
+  runGh: (args: readonly string[], timeoutMs?: number) => Promise<GhInvocationResult>,
+  owner: string,
+  repo: string,
+  pullRequestNumber: number,
+  timeoutMs: number,
+): Promise<QualityOnChangedLines> {
+  if (failedRuns.length === 0) {
+    return 'unknown';
+  }
+  const ratingOnly = failedRuns.every((run) => isRatingOnlySummary(run.rawSummary));
+  const placements: PlacedAnnotation[] = [];
+  for (const run of failedRuns) {
+    if (run.id === null) {
+      return 'unknown';
+    }
+    const annotated = await runGh(['api', `repos/${owner}/${repo}/check-runs/${run.id}/annotations?per_page=${PAGE_SIZE}`], timeoutMs);
+    if (annotated.exitCode !== 0) {
+      return 'unknown';
+    }
+    const read = annotationPlacementsOf(annotated.stdout);
+    if (!read.ok || read.annotations.length === 0) {
+      return 'unknown';
+    }
+    placements.push(...read.annotations);
+  }
+  const files = await runGh(['api', `repos/${owner}/${repo}/pulls/${pullRequestNumber}/files?per_page=${PAGE_SIZE}`], timeoutMs);
+  if (files.exitCode !== 0) {
+    return 'unknown';
+  }
+  const annotatedFiles = new Set(placements.map((placement) => placement.filePath));
+  const changed = changedLinesOfFiles(files.stdout, annotatedFiles);
+  if (!changed.ok) {
+    return 'unknown';
+  }
+  if (annotationHitsAddedLine(placements, changed.byFile)) {
+    return 'some';
+  }
+  return ratingOnly ? 'none' : 'unknown';
+}
+
+/** Whether any failing quality check is required on the pull request; `unknown` when one did not answer. */
+function qualityCheckRequiredOf(failedRuns: readonly ContextFact[]): boolean | 'unknown' {
+  if (failedRuns.some((run) => run.required === true)) {
+    return true;
+  }
+  return failedRuns.every((run) => run.required === false) ? false : 'unknown';
+}
+
 /** One `gh api` call: its text, or null when the forge refused it. A throw is the caller's to settle. */
 type GhApiRead = (args: readonly string[]) => Promise<string | null>;
 
@@ -464,20 +952,36 @@ async function rerunFirstAttempt(
 export class CiFailureDetailsAdapter implements CiFailureDetailsPort {
   constructor(private readonly options: CiFailureDetailsAdapterOptions = {}) {}
 
-  async readHeadCiFailureDetails({ headSha }: ReadHeadCiFailureDetailsRequest): Promise<HeadCiFailureDetails> {
+  async readHeadCiFailureDetails({ headSha, pullRequestNumber }: ReadHeadCiFailureDetailsRequest): Promise<HeadCiFailureDetails> {
     const unknown: HeadCiFailureDetails = { headSha, failureClass: 'unknown', issues: [] };
     const { owner, repo, runGh } = this.options;
     if (!HEAD_PATTERN.test(headSha) || runGh === undefined || !isValidRepositorySegment(owner) || !isValidRepositorySegment(repo)) {
       return unknown;
     }
+    const asksAboutPullRequest = pullRequestNumber !== undefined;
+    const pullRequest =
+      asksAboutPullRequest && Number.isSafeInteger(pullRequestNumber) && pullRequestNumber >= 1 ? pullRequestNumber : null;
     const timeoutMs = this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const names = this.options.qualityCheckNames ?? DEFAULT_QUALITY_NAMES;
     const slugs = this.options.qualityAppSlugs ?? DEFAULT_QUALITY_APP_SLUGS;
     const isQuality = (context: ContextFact): boolean =>
       context.kind === 'check-run' && (names.includes(context.name) || (context.appSlug !== '' && slugs.includes(context.appSlug)));
+    let classified: { readonly classification: 'quality-only' | 'pending'; readonly issues: readonly CiQualityIssue[] } | null = null;
     try {
       const listed = await runGh(
-        ['api', 'graphql', '-f', `query=${CONTEXTS_QUERY}`, '-f', `owner=${owner}`, '-f', `repo=${repo}`, '-f', `oid=${headSha}`],
+        [
+          'api',
+          'graphql',
+          '-f',
+          `query=${pullRequest === null ? CONTEXTS_QUERY : CONTEXTS_QUERY_WITH_PR}`,
+          '-f',
+          `owner=${owner}`,
+          '-f',
+          `repo=${repo}`,
+          '-f',
+          `oid=${headSha}`,
+          ...(pullRequest === null ? [] : ['-F', `pr=${pullRequest}`]),
+        ],
         timeoutMs,
       );
       if (listed.exitCode !== 0) {
@@ -488,12 +992,34 @@ export class CiFailureDetailsAdapter implements CiFailureDetailsPort {
         return unknown;
       }
       const classification = classifyContexts(read.contexts, isQuality);
-      if (classification !== 'quality-only') {
+      if (classification !== 'quality-only' && classification !== 'pending') {
         return { headSha, failureClass: classification, issues: [] };
       }
-      const issues = await collectQualityIssues(read.contexts.filter((context) => context.failed), runGh, owner, repo, timeoutMs);
-      return { headSha, failureClass: 'quality-only', issues };
+      const failedQuality = read.contexts.filter((context) => context.failed && isQuality(context));
+      classified = { classification, issues: [] };
+      const issues =
+        classification === 'pending'
+          ? []
+          : await collectQualityIssues(read.contexts.filter((context) => context.failed), runGh, owner, repo, timeoutMs);
+      classified = { classification, issues };
+      if (!asksAboutPullRequest) {
+        return { headSha, failureClass: classification, issues };
+      }
+      if (pullRequest === null) {
+        return { headSha, failureClass: classification, issues, qualityOnChangedLines: 'unknown', qualityCheckRequired: 'unknown' };
+      }
+      const qualityOnChangedLines = await qualityOnChangedLinesOf(failedQuality, runGh, owner, repo, pullRequest, timeoutMs);
+      return { headSha, failureClass: classification, issues, qualityOnChangedLines, qualityCheckRequired: qualityCheckRequiredOf(failedQuality) };
     } catch {
+      if (classified !== null && asksAboutPullRequest) {
+        return {
+          headSha,
+          failureClass: classified.classification,
+          issues: classified.issues,
+          qualityOnChangedLines: 'unknown',
+          qualityCheckRequired: 'unknown',
+        };
+      }
       return unknown;
     }
   }

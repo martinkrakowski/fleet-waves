@@ -417,6 +417,7 @@ describe("POST /runner/v1/results", () => {
   it("leaves near misses of the path unknown", async () => {
     expect(classifyRunnerPath(PATH)).toBe("result");
     expect(classifyRunnerPath(`${PATH}?x=1`)).toBe("result");
+    expire(grantLaneStart(A).expiresAt);
     const body = resultBody();
     for (const path of [
       "/runner/v1/results/",
@@ -425,13 +426,40 @@ describe("POST /runner/v1/results", () => {
       "/runner/v1/RESULTS",
       "/Runner/v1/results",
       "/runner/v1/results%00",
+      "//runner/v1/results",
+      "///runner/v1/results",
+      "/runner//v1/results",
+      "/runner/v1//results",
     ]) {
       expect(classifyRunnerPath(path), path).toBe("unknown");
       expect(await answer(await post(path, runnerToken, body)), path).toEqual({
         status: 404, text: JSON.stringify(NOT_FOUND), cache: "no-store", contentType: "application/json",
       });
     }
+    expect(store.outcomeOf(JOB_ID)).toEqual({ state: "absent" });
+    expect(classifyRunnerPath("//v1/runners")).toBe("not-runner");
+    expect(classifyRunnerPath("//runners")).toBe("not-runner");
+    const ok = await submit(runnerToken, body);
+    expect(ok).toEqual({ status: 200, text: "{}", cache: "no-store", contentType: "application/json" });
+    expect(outcomeText(JOB_ID)).toEqual({ ok: true, result: START });
+  });
+
+  it("refuses GET and PUT on the results route without storing a result", async () => {
     expire(grantLaneStart(A).expiresAt);
-    expect((await submit(runnerToken, body)).status).toBe(200);
+    const savesBefore = saves;
+    for (const method of ["GET", "PUT"] as const) {
+      const response = await fetch(`${base}${PATH}`, {
+        method,
+        headers: { ...bearer(runnerToken), "content-type": "application/json" },
+        body: method === "GET" ? undefined : resultBody(),
+      });
+      const seen = await answer(response);
+      expect(seen.status, method).toBe(404);
+      expect(seen.cache, method).toBe("no-store");
+    }
+    expect(saves).toBe(savesBefore);
+    expect(store.outcomeOf(JOB_ID)).toEqual({ state: "absent" });
+    expect(await submit(runnerToken, resultBody())).toEqual({ status: 200, text: "{}", cache: "no-store", contentType: "application/json" });
+    expect(outcomeText(JOB_ID)).toEqual({ ok: true, result: START });
   });
 });
