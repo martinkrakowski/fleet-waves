@@ -81,6 +81,7 @@ const PROGRESS_SHAPE_REASON =
 const PROJECT_LIST_SHAPE_REASON =
   "api boundary returned an unexpected project list shape for /v1/projects";
 
+const ENDPOINT_KEYS = ["source", "status", "data", "fallbackReason"] as const;
 const ENVELOPE_KEYS = ["operationId", "code", "result"] as const;
 const RESULT_KEYS = ["outcome", "progress", "reason"] as const;
 const PROGRESS_KEYS = [
@@ -127,8 +128,42 @@ type EnvelopeRead =
   | { readonly kind: "rejected"; readonly reason: string }
   | { readonly kind: "malformed"; readonly reason: string };
 
+type EndpointReadResult =
+  | { readonly kind: "api"; readonly data: unknown }
+  | { readonly kind: "fallback"; readonly reason: string }
+  | { readonly kind: "malformed"; readonly reason: string };
+
 function malformed(): EnvelopeRead {
   return { kind: "malformed", reason: PROGRESS_SHAPE_REASON };
+}
+
+function readEndpointResult(
+  raw: unknown,
+  shapeReason: string,
+): EndpointReadResult {
+  const endpoint = snapshotPlainRecord(raw, ENDPOINT_KEYS);
+  if (endpoint === null) {
+    return { kind: "malformed", reason: shapeReason };
+  }
+  if (endpoint.source !== "api" && endpoint.source !== "fixture-fallback") {
+    return { kind: "malformed", reason: shapeReason };
+  }
+  if (
+    endpoint.status !== null &&
+    (typeof endpoint.status !== "number" || !Number.isFinite(endpoint.status))
+  ) {
+    return { kind: "malformed", reason: shapeReason };
+  }
+  if (!isBoundedNullableString(endpoint.fallbackReason)) {
+    return { kind: "malformed", reason: shapeReason };
+  }
+  if (endpoint.source === "fixture-fallback") {
+    return {
+      kind: "fallback",
+      reason: endpoint.fallbackReason ?? NO_FALLBACK_REASON,
+    };
+  }
+  return { kind: "api", data: endpoint.data };
 }
 
 function isBoundedString(value: unknown): value is string {
@@ -246,6 +281,12 @@ function readFeatureSetRow(raw: unknown): ProgressRow | null {
     counts = readCounts(row.counts);
     if (counts === null) return null;
   }
+  if (
+    row.status === "not-read" &&
+    (row.percentDone !== null || counts !== null)
+  ) {
+    return null;
+  }
   const planIds = readStringArray(row.planIds);
   if (planIds === null) return null;
   const notRead = readSources(row.notRead);
@@ -283,7 +324,9 @@ function readProgress(raw: unknown): ProgressViewData | null {
     schemaVersion: 1,
     readAtIso: progress.readAtIso,
     sources,
-    complete: progress.complete,
+    complete:
+      progress.complete &&
+      sources.every((source) => source.status === "read"),
     featureSets,
   };
 }
@@ -325,13 +368,17 @@ export async function loadProgressData(
   > = createFleetWebApiClient(),
 ): Promise<ProgressData> {
   const projectList = await client.fetchProjectList({ status: "active" }, null);
-  if (projectList.source === "fixture-fallback") {
-    return {
-      view: "not-read",
-      reason: projectList.fallbackReason ?? NO_FALLBACK_REASON,
-    };
+  const projectEndpoint = readEndpointResult(
+    projectList,
+    PROJECT_LIST_SHAPE_REASON,
+  );
+  if (projectEndpoint.kind === "fallback") {
+    return { view: "not-read", reason: projectEndpoint.reason };
   }
-  const projects = parseProjectListEnvelope(projectList.data);
+  if (projectEndpoint.kind === "malformed") {
+    return { view: "not-read", reason: projectEndpoint.reason };
+  }
+  const projects = parseProjectListEnvelope(projectEndpoint.data);
   if (projects === null) {
     return { view: "not-read", reason: PROJECT_LIST_SHAPE_REASON };
   }
@@ -346,13 +393,14 @@ export async function loadProgressData(
     return { view: "not-read", reason: PROGRESS_NOT_CONFIGURED_REASON };
   }
   const endpoint = await fetchProgress(projectIds, null);
-  if (endpoint.source === "fixture-fallback") {
-    return {
-      view: "not-read",
-      reason: endpoint.fallbackReason ?? NO_FALLBACK_REASON,
-    };
+  const progressEndpoint = readEndpointResult(endpoint, PROGRESS_SHAPE_REASON);
+  if (progressEndpoint.kind === "fallback") {
+    return { view: "not-read", reason: progressEndpoint.reason };
   }
-  const parsed = readEnvelope(endpoint.data);
+  if (progressEndpoint.kind === "malformed") {
+    return { view: "not-read", reason: progressEndpoint.reason };
+  }
+  const parsed = readEnvelope(progressEndpoint.data);
   if (parsed.kind === "malformed") {
     return { view: "not-read", reason: parsed.reason };
   }

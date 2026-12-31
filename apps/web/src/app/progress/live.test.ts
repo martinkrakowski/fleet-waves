@@ -319,6 +319,17 @@ describe("loadProgressData", () => {
       view: "empty",
       stale: true,
     });
+
+    answer = progressEnvelope({
+      ...validProgress(),
+      complete: true,
+      sources: [notReadSource()],
+      featureSets: [],
+    });
+    expect(await loadProgressData(client)).toEqual({
+      view: "empty",
+      stale: true,
+    });
   });
 
   it("returns not-read without calling fetchProgress when project list is a fallback, and on rejected or malformed progress envelopes", async () => {
@@ -387,6 +398,30 @@ describe("loadProgressData", () => {
       mutatedProgress((progress) => {
         const row = (progress.featureSets as JsonRecord[])[0];
         row.planIds = [7];
+      }),
+      mutatedProgress((progress) => {
+        progress.featureSets = [
+          {
+            ...validRow(),
+            status: "not-read",
+            percentDone: 50,
+            counts: null,
+            unlinkedMergedCount: null,
+            notRead: [notReadSource()],
+          },
+        ];
+      }),
+      mutatedProgress((progress) => {
+        progress.featureSets = [
+          {
+            ...validRow(),
+            status: "not-read",
+            percentDone: null,
+            counts: validCounts(),
+            unlinkedMergedCount: null,
+            notRead: [notReadSource()],
+          },
+        ];
       }),
     ];
     for (const envelope of malformed) {
@@ -531,6 +566,56 @@ describe("loadProgressData", () => {
     expectNotRead(
       await loadProgressData(hostile.client),
       PROGRESS_SHAPE_REASON,
+    );
+
+    const accessorClient = {
+      fetchProjectList: async <T>(
+        _query: { readonly status?: "active" | "retired" },
+        _fallback: T,
+      ): Promise<LiveEndpointResult<T>> =>
+        ({
+          source: "api",
+          status: 200,
+          data: projectListEnvelope(["proj-a"]) as T,
+          fallbackReason: null,
+        }) as LiveEndpointResult<T>,
+      fetchProgress: async <T>(): Promise<LiveEndpointResult<T>> => {
+        const endpoint = {
+          status: 200,
+          data: progressEnvelope() as T,
+          fallbackReason: null,
+        };
+        Object.defineProperty(endpoint, "source", {
+          enumerable: true,
+          get: () => {
+            throw new Error("getter must not run");
+          },
+        });
+        return endpoint as unknown as LiveEndpointResult<T>;
+      },
+    };
+    expectNotRead(
+      await loadProgressData(accessorClient),
+      PROGRESS_SHAPE_REASON,
+    );
+
+    const throwingProxy = new Proxy(
+      {},
+      {
+        ownKeys: () => {
+          throw new Error("proxy trap");
+        },
+      },
+    );
+    const proxyClient = {
+      fetchProjectList: async <T>(): Promise<LiveEndpointResult<T>> =>
+        throwingProxy as LiveEndpointResult<T>,
+      fetchProgress: async <T>(): Promise<LiveEndpointResult<T>> =>
+        throwingProxy as LiveEndpointResult<T>,
+    };
+    expectNotRead(
+      await loadProgressData(proxyClient),
+      PROJECT_LIST_SHAPE_REASON,
     );
 
     const ungrouped = fakeClient({
