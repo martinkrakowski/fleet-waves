@@ -14,6 +14,8 @@
  * grant id, its scope, its project and its expiry, nothing else.
  */
 
+import { parseIsoInstantMs } from '@fleet/shared';
+
 import { readPlainObjectLoose } from './record-input.js';
 
 /** Days before an expiry at which a grant starts to warn. */
@@ -23,12 +25,6 @@ export const DEFAULT_GRANT_WARN_DAYS = 7;
 export const MAX_GRANT_WARN_DAYS = 90;
 
 const MILLISECONDS_PER_DAY = 86_400_000;
-
-/** The longest timestamp a caller may hand in; a longer one is not a timestamp. */
-const MAX_TIMESTAMP_LENGTH = 64;
-
-/** An ISO time that names its zone; without one it would be read in the zone of the host. */
-const ZONED_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
 
 /** One standing grant, as its record says. */
 export interface StandingGrantSummary {
@@ -43,18 +39,20 @@ function isNonEmptyText(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
 }
 
+/** The plain fields of a record, or none when it is no plain object. */
+function readFields(raw: unknown): Readonly<Record<string, unknown>> {
+  try {
+    return readPlainObjectLoose(raw) ?? {};
+  } catch {
+    return {};
+  }
+}
+
 /**
  * The grant a record holds, or null when it is not one. Accessors are never
  * run. An expiry that is no time stays a grant and is classified `invalid`.
  */
-function readSummary(raw: unknown): StandingGrantSummary | null {
-  let record: Record<string, unknown> | null;
-  try {
-    record = readPlainObjectLoose(raw);
-  } catch {
-    return null;
-  }
-  if (record === null) return null;
+function readSummary(record: Readonly<Record<string, unknown>>): StandingGrantSummary | null {
   const { grantId, scope, projectId, expiresAtIso, revoked } = record;
   if (!isNonEmptyText(grantId) || !isNonEmptyText(scope)) return null;
   if (projectId !== null && !isNonEmptyText(projectId)) return null;
@@ -119,20 +117,6 @@ interface GrantReading {
   readonly notice: GrantExpiryNotice | null;
 }
 
-/** The milliseconds of a timestamp that names its zone, or null when it is not one. */
-function parseTimestampMs(value: unknown): number | null {
-  if (
-    typeof value !== 'string' ||
-    value.length === 0 ||
-    value.length > MAX_TIMESTAMP_LENGTH ||
-    !ZONED_TIMESTAMP_PATTERN.test(value)
-  ) {
-    return null;
-  }
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
 /** The notice of one grant: its key names the kind, the grant and the expiry. */
 function noticeOf(kind: GrantExpiryNotice['kind'], grant: StandingGrantSummary): GrantExpiryNotice {
   return {
@@ -162,7 +146,7 @@ function expiredNotice(
 }
 
 function readingOf(
-  grant: StandingGrantSummary,
+  grant: Omit<StandingGrantSummary, 'revoked'>,
   status: GrantExpiryStatus,
   daysRemaining: number | null,
   notice: GrantExpiryNotice | null,
@@ -187,7 +171,7 @@ function readGrant(
   if (grant.revoked) {
     return readingOf(grant, 'revoked', null, null);
   }
-  const expiresMs = parseTimestampMs(grant.expiresAtIso);
+  const expiresMs = parseIsoInstantMs(grant.expiresAtIso);
   if (expiresMs === null) {
     return readingOf(grant, 'invalid', null, null);
   }
@@ -202,10 +186,18 @@ function readGrant(
   return readingOf(grant, 'active', daysRemaining, null);
 }
 
+function orderText(reading: GrantReading): string {
+  const expiresMs = parseIsoInstantMs(reading.expiresAtIso);
+  const instant = expiresMs === null ? '' : new Date(expiresMs).toISOString();
+  return JSON.stringify([instant, reading.expiresAtIso, reading.scope, reading.projectId]);
+}
+
 /**
  * Whether a reading replaces another one of the same grant: the stronger status
  * wins, and of two readings of the same status the one that carries a notice
  * wins, so a recent lapse is not silenced by an older copy of the same grant.
+ * What is left is decided by the texts themselves, the earlier expiry first, so
+ * the order of the records never changes a row or a notice key.
  */
 function strongerReading(candidate: GrantReading, current: GrantReading): boolean {
   const candidateStrength = STATUS_STRENGTH[candidate.status];
@@ -213,7 +205,10 @@ function strongerReading(candidate: GrantReading, current: GrantReading): boolea
   if (candidateStrength !== currentStrength) {
     return candidateStrength > currentStrength;
   }
-  return candidate.notice !== null && current.notice === null;
+  if ((candidate.notice === null) !== (current.notice === null)) {
+    return candidate.notice !== null;
+  }
+  return orderText(candidate) < orderText(current);
 }
 
 function refused(problem: NonNullable<GrantExpiryEvaluation['problem']>): GrantExpiryEvaluation {
@@ -224,14 +219,15 @@ function refused(problem: NonNullable<GrantExpiryEvaluation['problem']>): GrantE
  * Classify standing grants against a clock and name the owner items they
  * deserve. Pure: no I/O, no clock reads of its own and never throws.
  *
- * A record that is no grant is counted, not judged.
+ * A record that is no grant is counted, not judged. When it names the id of an
+ * intact grant, that grant reads `invalid` unless it is revoked.
  */
 export function evaluateGrantExpiries(
   grants: readonly StandingGrantSummary[],
   nowIso: string,
   warnDays: number = DEFAULT_GRANT_WARN_DAYS,
 ): GrantExpiryEvaluation {
-  const nowMs = parseTimestampMs(nowIso);
+  const nowMs = parseIsoInstantMs(nowIso);
   if (nowMs === null) {
     return refused('invalid-clock');
   }
@@ -243,11 +239,15 @@ export function evaluateGrantExpiries(
   }
 
   const readings = new Map<string, GrantReading>();
+  // An id that a damaged record names too: its intact copy may be the outdated one.
+  const damagedIds = new Set<string>();
   let unreadableCount = 0;
   for (const raw of grants as readonly unknown[]) {
-    const summary = readSummary(raw);
+    const fields = readFields(raw);
+    const summary = readSummary(fields);
     if (summary === null) {
       unreadableCount += 1;
+      if (isNonEmptyText(fields.grantId)) damagedIds.add(fields.grantId);
       continue;
     }
     const reading = readGrant(summary, nowMs, warnDays);
@@ -260,10 +260,12 @@ export function evaluateGrantExpiries(
   const rows: GrantStatusRow[] = [];
   const notices: GrantExpiryNotice[] = [];
   for (const grantId of [...readings.keys()].sort()) {
-    const reading = readings.get(grantId);
-    if (reading === undefined) {
+    const held = readings.get(grantId);
+    if (held === undefined) {
       continue;
     }
+    const damaged = damagedIds.has(grantId) && held.status !== 'revoked';
+    const reading = damaged ? readingOf(held, 'invalid', null, null) : held;
     rows.push({
       grantId: reading.grantId,
       scope: reading.scope,

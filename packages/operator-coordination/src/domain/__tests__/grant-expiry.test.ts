@@ -299,10 +299,10 @@ describe('evaluateGrantExpiries', () => {
       { ...grant(), revoked: 'yes' },
       withGetter,
     ];
-    const evaluation = evaluateGrantExpiries([grant(), ...damaged] as readonly StandingGrantSummary[], NOW);
+    const evaluation = evaluateGrantExpiries([grant({ grantId: 'g-intact' }), ...damaged] as readonly StandingGrantSummary[], NOW);
 
     expect(evaluation.problem).toBeNull();
-    expect(evaluation.rows.map((row) => row.grantId)).toEqual(['g-1']);
+    expect(evaluation.rows.map((row) => [row.grantId, row.status])).toEqual([['g-intact', 'active']]);
     expect(evaluation.unreadableCount).toBe(damaged.length);
     expect(getter).not.toHaveBeenCalled();
     expect(evaluateGrantExpiries({} as unknown as readonly StandingGrantSummary[], NOW)).toEqual({
@@ -311,6 +311,37 @@ describe('evaluateGrantExpiries', () => {
       rows: [],
       notices: [],
     });
+  });
+
+  it('gives the same rows and notices whatever the order of duplicates', () => {
+    const copies = [
+      grant({ expiresAtIso: '2027-01-06T00:00:00.000Z' }),
+      grant({ expiresAtIso: '2027-01-05T00:00:00.000Z', scope: 'forge:z' }),
+      grant({ expiresAtIso: '2027-01-05T00:00:00.000Z', scope: 'forge:a' }),
+      grant({ expiresAtIso: '2027-01-05T01:00:00.000+02:00', scope: 'forge:zoned' }),
+    ];
+    const forward = evaluateGrantExpiries(copies, NOW);
+    expect(forward.notices.map((notice) => notice.key)).toEqual(['grant-expiring:g-1:2027-01-05T01:00:00.000+02:00']);
+    expect(evaluateGrantExpiries([...copies].reverse(), NOW)).toEqual(forward);
+    const sameTime = copies.slice(1, 3);
+    expect(evaluateGrantExpiries(sameTime, NOW).rows[0]?.scope).toBe('forge:a');
+    expect(evaluateGrantExpiries([...sameTime].reverse(), NOW).rows[0]?.scope).toBe('forge:a');
+  });
+
+  it('refuses a calendar date that does not exist', () => {
+    const evaluation = evaluateGrantExpiries([grant({ expiresAtIso: '2027-02-30T00:00:00Z' })], NOW);
+    expect(evaluation.rows[0]?.status).toBe('invalid');
+    expect(evaluateGrantExpiries([grant()], '2027-02-30T00:00:00Z').problem).toBe('invalid-clock');
+  });
+
+  it('never reads a grant as active when a damaged record names the same id', () => {
+    const damaged = { ...grant({ revoked: true }), scope: 42 } as unknown as StandingGrantSummary;
+    for (const copies of [[grant(), damaged], [damaged, grant()]]) {
+      const evaluation = evaluateGrantExpiries(copies, NOW);
+      expect(evaluation.rows.map((row) => row.status)).toEqual(['invalid']);
+      expect(evaluation.unreadableCount).toBe(1);
+    }
+    expect(evaluateGrantExpiries([grant({ revoked: true }), damaged], NOW).rows[0]?.status).toBe('revoked');
   });
 
   it('carries no key path or key material in a row or a notice', () => {
