@@ -9,6 +9,7 @@ import {
   parkedHoldCandidates,
   parkedHoldsOf,
   parseForgeRepositoryCoordinates,
+  recordedOwnLane,
   resolveWorkOrderBaseBranch,
   type AttemptRecord,
   type LaneRunRecord,
@@ -153,7 +154,8 @@ async function carryingPullRequest(
  * Whether `head` is the tip of the run's branch, locally and on the remote. The local tip is the head of the worktree
  * that has the branch checked out, so a detached worktree leaves it unknown. The remote tip is read from the remote:
  * a merged pull request's head does not show a later push. Only when the remote branch is gone does the head of the
- * merged pull request made from that same branch stand for its last tip.
+ * merged pull request made from that same branch stand for its last tip. git lists no lane repository, so for one its
+ * own folder is the local side.
  */
 async function isBranchTip(
   { execution, conductor }: Reads,
@@ -162,6 +164,7 @@ async function isBranchTip(
   attempt: AttemptRecord,
   head: string,
   carrier: MergedPullRequestSinceSummary,
+  own: LaneRepositoryNow | null,
 ): Promise<boolean> {
   const recordedHost = attempt.runner;
   const hostName = recordedHost?.hostName;
@@ -174,8 +177,12 @@ async function isBranchTip(
     return false;
   }
   const branchName = run.branchName ?? `fleet/${run.runId}`;
-  const local = await execution.workspace.listWorktrees({ repositoryRoot, recordedHost });
-  if (local.outcome !== 'listed' || local.worktrees.find((entry) => entry.branch === branchName)?.head !== head) {
+  if (own === null) {
+    const local = await execution.workspace.listWorktrees({ repositoryRoot, recordedHost });
+    if (local.outcome !== 'listed' || local.worktrees.find((entry) => entry.branch === branchName)?.head !== head) {
+      return false;
+    }
+  } else if (own.branch !== branchName || own.head !== head) {
     return false;
   }
   const remote = await conductor.readRemoteBranchHead({ repositoryRoot, branchName, projectId: order.projectId, recordedHost });
@@ -183,6 +190,45 @@ async function isBranchTip(
     return false;
   }
   return remote.headSha === null ? carrier.headRef === branchName : remote.headSha === head;
+}
+
+/** What a worktree has checked out, and whether it has no edits. */
+async function inspected(
+  workspace: Reads['execution']['workspace'],
+  attempt: AttemptRecord,
+): Promise<{ readonly head: string | null; readonly clean: boolean }> {
+  const seen = await workspace.inspectWorktree({
+    worktreePath: attempt.worktreePath,
+    baseCommit: attempt.baseCommit,
+    expectedArtifactPaths: [],
+    recordedHost: attempt.runner ?? null,
+  });
+  return { head: seen.checkedOutCommit, clean: seen.uncommittedPaths.length === 0 && seen.untrackedPaths.length === 0 };
+}
+
+interface LaneRepositoryNow {
+  readonly head: string;
+  readonly branch: string | null;
+  readonly clean: boolean;
+}
+
+/** The lane's folder when its record calls it a repository of its own, null for a worktree. Throws when it is not there to read. */
+async function laneRepositoryNow({ execution, conductor }: Reads, attempt: AttemptRecord): Promise<LaneRepositoryNow | null> {
+  if (attempt.laneFolder?.form !== 'own') {
+    return null;
+  }
+  const recorded = await recordedOwnLane(
+    {
+      attemptRepo: execution.attemptRepository, runRepo: conductor.laneRunRepository,
+      workOrderRepo: execution.workOrderRepository, profileRead: conductor.profileRead,
+    },
+    attempt.id,
+  );
+  const now = recorded.kind === 'own' ? await execution.laneRepository.readLaneFolder(recorded.target) : null;
+  if (now?.outcome !== 'present') {
+    throw new Error('lane repository not read');
+  }
+  return now;
 }
 
 /** Whether all of the run's own work is on the base branch; every doubt is `unknown`. */
@@ -216,20 +262,16 @@ async function landedOf(
       return NO;
     }
     // The collected head can be behind the worktree: a later edit is work that has not landed.
-    const seen = await workspace.inspectWorktree({
-      worktreePath: attempt.worktreePath,
-      baseCommit: attempt.baseCommit,
-      expectedArtifactPaths: [],
-      recordedHost: attempt.runner ?? null,
-    });
-    if (seen.uncommittedPaths.length > 0 || seen.untrackedPaths.length > 0) {
+    const own = await laneRepositoryNow(runtime, attempt);
+    const seen = own ?? (await inspected(workspace, attempt));
+    if (!seen.clean) {
       return NO;
     }
-    if (seen.checkedOutCommit !== head) {
+    if (seen.head !== head) {
       return UNKNOWN;
     }
     const carrier = await carryingPullRequest(runtime, order, head, repository);
-    return carrier !== null && (await isBranchTip(runtime, run, order, attempt, head, carrier))
+    return carrier !== null && (await isBranchTip(runtime, run, order, attempt, head, carrier, own))
       ? { landed: 'yes', pullRequest: carrier.number }
       : UNKNOWN;
   } catch {

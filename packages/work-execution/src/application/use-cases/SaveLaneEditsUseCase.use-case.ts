@@ -4,8 +4,8 @@
  * any abort (cutover plan CO27, §4 step 5, invariants I2 and I7). It never
  * aborts, resets, removes, checks out or pushes anything; it writes only the
  * journal and the save ref. Order: validate, read the keyed journal (a final
- * result is returned as recorded), run the lane diff check, check the runner
- * is idle (unknown is never idle), journal the intent durably, save, verify
+ * result is returned as recorded), prove the folder of a lane with a repository of
+ * its own, run the lane diff check, check the runner is idle (unknown is never idle), journal the intent durably, save, verify
  * the tree digest, journal the result (a failed final append preserves the
  * outcome).
  * `execute` takes `unknown` and never throws.
@@ -29,7 +29,7 @@ import { recordedOwnLane, type RecordedOwnLane, type RecordedOwnLaneDependencies
 export interface SaveLaneEditsDependencies {
   readonly diffCheck: Pick<LaneDiffCheckPort, 'checkLaneDiff'>;
   readonly runner: Pick<ExecutionRunnerPort, 'inspectWorktreeRun'>;
-  readonly laneSave: Pick<LaneEditSavePort, 'saveLaneEdits'>;
+  readonly laneSave: Pick<LaneEditSavePort, 'saveLaneEdits' | 'proveLaneRepository'>;
   readonly journal: Pick<CutoverJournalPort, 'append' | 'listByKeyPrefix'>;
   /** What says whether the lane has a repository of its own. Null: every lane is taken for a worktree. */
   readonly laneRecord: RecordedOwnLaneDependencies | null;
@@ -147,10 +147,16 @@ export class SaveLaneEditsUseCase {
       ? { kind: 'worktree' }
       : await recordedOwnLane(this.deps.laneRecord, request.attemptId);
     if (lane.kind === 'incomplete') return refused('save-refused', { reason: 'lane-record-incomplete' });
+    if (lane.kind === 'own') {
+      const { recordedHost, clonePath, worktreePath } = request;
+      const proof = await this.deps.laneSave.proveLaneRepository({ recordedHost, clonePath, worktreePath, laneRepository: lane.target });
+      if (proof.outcome === 'unknown') return { outcome: 'unknown', reason: 'save-unknown' };
+      if (proof.outcome === 'refused') return refused('save-refused', { reason: proof.reason });
+    }
 
     // The diff check runs before the runner inspect so a secret-shaped or
     // out-of-prefix finding refuses the save without waking the runner at all.
-    const diff = await this.checkDiff(request);
+    const diff = await this.checkDiff(request, lane.kind);
     if (diff !== null) return diff;
     // The runner addresses the worktree by directory: a lane without a recorded attempt
     // is addressed by its lane id; a recovered pass checks again.
@@ -244,11 +250,12 @@ export class SaveLaneEditsUseCase {
     }
   }
 
-  private async checkDiff(request: SaveLaneEditsRequest): Promise<SaveLaneEditsResult | null> {
+  private async checkDiff(request: SaveLaneEditsRequest, laneFolder: 'worktree' | 'own'): Promise<SaveLaneEditsResult | null> {
     try {
       const { policyProtectedPaths, secretPatterns } = request;
       const verdict = await this.deps.diffCheck.checkLaneDiff({
         worktreePath: request.worktreePath,
+        laneFolder,
         baseCommit: request.baseCommit,
         allowedPathPrefixes: request.allowedPathPrefixes,
         ...(policyProtectedPaths ? { policyProtectedPaths } : {}),

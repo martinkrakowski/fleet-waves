@@ -1,8 +1,9 @@
 import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { AttemptRecord } from '../../../domain/execution-records.js';
 import {
@@ -19,6 +20,23 @@ import {
 import { openStateDatabase, type StateDatabase } from '../state-database.js';
 import { formatStoreMarker, readStoreMarker, StateStoreMovedRefusedError } from '../store-marker.js';
 import { ensureWorkExecutionSchema } from '../work-execution-schema.js';
+
+/** Runs before the state database file is looked at or opened, when a test sets it; `node:fs` stays the real one. */
+const beforeCall = vi.hoisted((): { run: ((name: 'lstatSync' | 'openSync') => void) | undefined } => ({ run: undefined }));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const real = await importOriginal<typeof import('node:fs')>();
+  const isDatabase = (file: unknown): boolean => String(file).endsWith('work-execution.db');
+  const lstatSync = (...args: Parameters<typeof real.lstatSync>) => {
+    if (isDatabase(args[0])) beforeCall.run?.('lstatSync');
+    return real.lstatSync(...args);
+  };
+  const openSync = (...args: Parameters<typeof real.openSync>) => {
+    if (isDatabase(args[0])) beforeCall.run?.('openSync');
+    return real.openSync(...args);
+  };
+  return { ...real, lstatSync, openSync };
+});
 
 const GENERATION = '0123456789abcdef0123456789abcdef';
 const OTHER_GENERATION = 'f'.repeat(32);
@@ -321,6 +339,71 @@ describe('the attempt store marker', () => {
     chmodSync(databaseFile(damaged), 0o600);
     writeMarker(damaged);
     expect(await attemptStoreStamp(damaged)).toBeNull();
+  });
+
+  it('attemptStoreStamp returns null instead of throwing when lstatSync fails on an inaccessible state directory', async () => {
+    const dir = stateDir();
+    makeDatabase(dir, { mode: 'database', generation: GENERATION });
+    writeMarker(dir);
+
+    beforeCall.run = (name) => {
+      if (name === 'lstatSync') throw Object.assign(new Error('i/o error'), { code: 'EIO' });
+    };
+    try {
+      await expect(attemptStoreStamp(dir)).resolves.toBeNull();
+    } finally {
+      beforeCall.run = undefined;
+    }
+    await expect(attemptStoreStamp(dir)).resolves.toEqual({ mtimeMs: 0, size: 0, ino: 0 });
+  });
+
+  it('attemptStoreStamp opens nothing and reads nothing once its time is spent', async () => {
+    const dir = stateDir();
+    makeDatabase(dir, { mode: 'database', generation: GENERATION });
+    writeMarker(dir);
+
+    const stampWhenSlow = async (slow: string, elapsedMs: number) => {
+      let nowMs = 1_000_000;
+      const calls: string[] = [];
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+      beforeCall.run = (name) => {
+        calls.push(name);
+        if (name === slow) nowMs += elapsedMs;
+      };
+      try {
+        return { stamp: await attemptStoreStamp(dir), calls };
+      } finally {
+        beforeCall.run = undefined;
+        clock.mockRestore();
+      }
+    };
+    const stamp = { mtimeMs: 0, size: 0, ino: 0 };
+    expect(await stampWhenSlow('lstatSync', 249)).toEqual({ stamp, calls: ['lstatSync', 'openSync'] });
+    expect(await stampWhenSlow('lstatSync', 250)).toEqual({ stamp: null, calls: ['lstatSync'] });
+    expect(await stampWhenSlow('openSync', 249)).toEqual({ stamp, calls: ['lstatSync', 'openSync'] });
+    expect(await stampWhenSlow('openSync', 250)).toEqual({ stamp: null, calls: ['lstatSync', 'openSync'] });
+  });
+
+  it('attemptStoreStamp returns null within the busy timeout budget when the state database is locked', async () => {
+    const dir = stateDir();
+    const handle = makeDatabase(dir, { mode: 'database', generation: GENERATION });
+    writeMarker(dir);
+    handles.splice(handles.indexOf(handle), 1);
+    handle.close();
+
+    const lock = new DatabaseSync(databaseFile(dir));
+    try {
+      // In write-ahead-log mode a writer never blocks a reader, so the lock is taken in rollback-journal mode.
+      lock.exec('PRAGMA journal_mode = DELETE');
+      lock.exec('BEGIN EXCLUSIVE');
+      const startedAt = performance.now();
+      await expect(attemptStoreStamp(dir)).resolves.toBeNull();
+      expect(performance.now() - startedAt).toBeLessThan(2_000);
+      lock.exec('ROLLBACK');
+      await expect(attemptStoreStamp(dir)).resolves.toEqual({ mtimeMs: 0, size: 0, ino: 0 });
+    } finally {
+      lock.close();
+    }
   });
 
   it('the store stamp rejects an answer that is not three non-negative safe integers', () => {

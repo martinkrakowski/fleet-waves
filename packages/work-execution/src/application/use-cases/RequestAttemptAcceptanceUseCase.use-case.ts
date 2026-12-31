@@ -48,7 +48,7 @@ import type { AttemptArtifactPort } from '../ports/out/AttemptArtifactPort.out-p
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
 import { isPlatformRepository } from '../../domain/ci-gate-parity.js';
-import { gateJobKey } from '../../domain/execution-records.js';
+import { gateJobKey, laneFolderFormOf } from '../../domain/execution-records.js';
 import type { AttemptRecord, WorkOrderRecord, ActionJournalEntryRecord } from '../../domain/execution-records.js';
 import { CI_SUITE_WAIT_LIMIT_MINUTES } from '../../domain/lane-run-records.js';
 import { WorkOrder } from '../../domain/entities/WorkOrder.js';
@@ -1751,6 +1751,7 @@ export class RequestAttemptAcceptanceUseCase
           : {}),
         attemptId: id,
         worktreePath: attempt.worktreePath,
+        laneFolder: laneFolderFormOf(attempt),
         runner: attempt.runner ?? null,
         baseCommit: attempt.baseCommit,
         candidateHeadSha,
