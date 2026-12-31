@@ -3,6 +3,8 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, w
 import * as path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
+import { laneKey } from '../LaneRepositoryGit.helper.js';
+import { watching } from './own-lane-cleanup-fixture.js';
 import { BRANCH, StoppingExecutor, adapter, cloneState, commitFile, git, setup, withLane, type Env } from './lane-repository-fixture.js';
 
 vi.setConfig({ testTimeout: 60_000 });
@@ -81,6 +83,17 @@ describe('what is at the path of a lane', () => {
     expect(await read(env)).toEqual({ outcome: 'missing' });
   });
 
+  it('is the lane when its folder is put back while the read looks for it', async () => {
+    const env = await withLane();
+    const held = path.join(env.target.worktreeRoot, `.fleet-held-${laneKey(env.lane)}-x`);
+    renameSync(env.lane, held);
+    const watch = watching(
+      (argv) => argv[0] === 'find' && argv.some((part) => part.startsWith('.fleet-held-')),
+      () => renameSync(held, env.lane),
+    );
+    expect(await adapter(watch.executor).readLaneFolder(env.target)).toEqual(present(env));
+  });
+
   it('is the lane with its head and branch, and the read changes nothing in the clone', async () => {
     const env = await withLane();
     const head = commitFile(env.lane, 'work', 'work');
@@ -132,6 +145,15 @@ describe('what is at the path of a lane', () => {
     const env = await withLane();
     const all = new StoppingExecutor(Number.POSITIVE_INFINITY);
     expect(await adapter(all).readLaneFolder(env.target)).toEqual(present(env));
+    for (let stopAt = 1; stopAt <= all.calls; stopAt += 1) {
+      expect(await adapter(new StoppingExecutor(stopAt)).readLaneFolder(env.target), String(stopAt)).toMatchObject({ outcome: 'unknown' });
+    }
+  });
+
+  it('is unknown, and never missing, when a read of an absent lane gets no answer', async () => {
+    const env = setup();
+    const all = new StoppingExecutor(Number.POSITIVE_INFINITY);
+    expect(await adapter(all).readLaneFolder(env.target)).toEqual({ outcome: 'missing' });
     for (let stopAt = 1; stopAt <= all.calls; stopAt += 1) {
       expect(await adapter(new StoppingExecutor(stopAt)).readLaneFolder(env.target), String(stopAt)).toMatchObject({ outcome: 'unknown' });
     }
