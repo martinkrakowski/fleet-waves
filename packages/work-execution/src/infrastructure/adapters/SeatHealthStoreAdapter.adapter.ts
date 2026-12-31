@@ -5,6 +5,7 @@
  * without following a link, and decoded once through the schema below; a file
  * that cannot be read, or has another version, is never replaced.
  */
+import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { types } from 'node:util';
 
@@ -224,23 +225,35 @@ export interface SeatHealthStoreAdapterOptions {
 
 export class SeatHealthStoreAdapter implements SeatHealthStorePort {
   private readonly filePath: string;
+  private readonly seenPath: string;
 
   constructor(options: SeatHealthStoreAdapterOptions) {
     if (typeof options?.stateDir !== 'string' || options.stateDir.trim().length === 0) {
       throw new TypeError('SeatHealthStoreAdapter requires a non-blank stateDir string');
     }
     this.filePath = path.join(options.stateDir, STORE_FILE);
+    this.seenPath = path.join(options.stateDir, `.${STORE_FILE}.seen`);
   }
 
   async load(): Promise<SeatHealthLoadResult> {
     try {
       const read = await readBoundedStoreBytes(this.filePath, MAX_STORE_BYTES);
       if (read.status === 'missing') {
-        return { outcome: 'ok', state: EMPTY };
+        return (await this.hasBeenSaved()) ? { outcome: 'unreadable' } : { outcome: 'ok', state: EMPTY };
       }
       return read.status === 'ok' ? decodeState(read.bytes) : { outcome: 'unreadable' };
     } catch {
       return { outcome: 'unreadable' };
+    }
+  }
+
+  /** True once a save has stored the file: a missing store after that disappeared, never an empty one. */
+  private async hasBeenSaved(): Promise<boolean> {
+    try {
+      await fs.access(this.seenPath);
+      return true;
+    } catch (error: unknown) {
+      return (error as { code?: string }).code !== 'ENOENT';
     }
   }
 
@@ -271,6 +284,7 @@ export class SeatHealthStoreAdapter implements SeatHealthStorePort {
       return refused('invalid');
     }
     await writeBytesAtomically(this.filePath, bytes);
+    await fs.writeFile(this.seenPath, '', { flag: 'a' });
     return { outcome: 'saved' };
   }
 }

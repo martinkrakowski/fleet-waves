@@ -386,9 +386,21 @@ export class ProbeSeatHealthUseCase implements ProbeSeatHealthPort {
     return false;
   }
 
-  /** Puts the earlier probe time back when every clear save lost the revision, so the key is not cooled down. */
+  /**
+   * Puts the earlier probe time back when every clear save lost the revision, so the key is not
+   * cooled down. Only a probe from the same UTC day is rewound: crossing midnight keeps the new
+   * probe time and its incremented count, so the daily cap stays on the day it belongs to.
+   */
   private async restore(chosen: Candidate, nowIso: string): Promise<void> {
     const { key } = chosen.mark;
+    const nowMs = parseIsoInstantMs(nowIso);
+    if (
+      nowMs === null ||
+      chosen.lastProbeMs === null ||
+      utcDayOf(chosen.lastProbeMs) !== utcDayOf(nowMs)
+    ) {
+      return;
+    }
     for (let round = 0; round < MAX_SETTLE_ROUNDS; round += 1) {
       const state = await this.loadState();
       if (state === null || hasClear(state, key, nowIso) || !isOwnMark(state, chosen.mark, nowIso)) {

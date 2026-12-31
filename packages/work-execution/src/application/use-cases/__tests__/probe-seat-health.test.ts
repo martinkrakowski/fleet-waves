@@ -390,6 +390,51 @@ describe('ProbeSeatHealthUseCase', () => {
     expect(world.marks).toEqual([mark(KEY, { lastProbeAtIso: afterCooldown, dailyProbeCount: 1 })]);
   });
 
+  it('keeps a new-day probe time and count on the new day when failed clears restore the mark', async () => {
+    const yesterday = '2026-11-30T23:50:00.000Z';
+    const world = new World({
+      marks: [mark(KEY, { lastProbeAtIso: yesterday, dailyProbeCount: PROBE_MAX_PER_KEY_PER_DAY })],
+      answer: { outcome: 'started' },
+    });
+    let saves = 0;
+    world.fault = (step) => {
+      saves += step === 'save' ? 1 : 0;
+      return step === 'save' && saves >= 2 && saves <= 4
+        ? { before: (at) => at.write({}) }
+        : undefined;
+    };
+    await expect(world.run(NOW)).resolves.toEqual({ outcome: 'probed', key: KEY, notices: 'settled' });
+    expect(world.marks).toEqual([mark(KEY, { lastProbeAtIso: NOW, dailyProbeCount: 1 })]);
+
+    saves = 0;
+    await expect(world.run(LATER)).resolves.toEqual({ outcome: 'probed', key: KEY, notices: 'settled' });
+    expect(world.marks).toEqual([mark(KEY, { lastProbeAtIso: NOW, dailyProbeCount: 2 })]);
+  });
+
+  it('does not reset a restarted probe count across midnight when failed clears restore the mark', async () => {
+    const midnight = '2026-12-02T00:00:00.000Z';
+    const fiveMinutes = '2026-12-02T00:05:00.000Z';
+    const tenMinutes = '2026-12-02T00:10:00.000Z';
+    const world = new World({
+      marks: [mark(KEY, { lastProbeAtIso: '2026-12-01T23:55:00.000Z', dailyProbeCount: 23 })],
+      answer: { outcome: 'started' },
+    });
+    let saves = 0;
+    world.fault = (step) => {
+      saves += step === 'save' ? 1 : 0;
+      return step === 'save' && saves >= 2 && saves <= 4
+        ? { before: (at) => at.write({}) }
+        : undefined;
+    };
+    for (const now of [midnight, fiveMinutes, tenMinutes]) {
+      saves = 0;
+      await expect(world.run(now)).resolves.toEqual({ outcome: 'probed', key: KEY, notices: 'settled' });
+    }
+    expect(world.marks).toEqual([
+      mark(KEY, { lastProbeAtIso: midnight, dailyProbeCount: 3 }),
+    ]);
+  });
+
   it('keeps the stored daily probe count when the clock moves backwards to the day before', async () => {
     const future = '2026-12-02T00:10:00.000Z';
     const earlierDay = '2026-12-01T23:55:00.000Z';

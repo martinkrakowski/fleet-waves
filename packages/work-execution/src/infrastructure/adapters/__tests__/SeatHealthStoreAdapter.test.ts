@@ -71,12 +71,21 @@ describe('SeatHealthStoreAdapter', () => {
     expect(await store.save(1, { marks: [], cleared })).toEqual({ outcome: 'saved' });
     const reopened = new SeatHealthStoreAdapter({ stateDir });
     expect(await reopened.load()).toEqual({ outcome: 'ok', state: { version: 1, revision: 2, marks: [], cleared } });
-    expect(await fs.readdir(stateDir)).toEqual(['seat-health.json']);
+    expect((await fs.readdir(stateDir)).sort()).toEqual(['.seat-health.json.seen', 'seat-health.json']);
   });
 
   it('reads a missing file as none marked', async () => {
     expect(await store.load()).toEqual({ outcome: 'ok', state: EMPTY });
     expect(await fs.readdir(stateDir)).toEqual([]);
+  });
+
+  it('reads a store file that disappeared after a save as unreadable and refuses to recreate it', async () => {
+    const marks = [mark(1, { lastProbeAtIso: T1, dailyProbeCount: SEAT_HEALTH_MAX_DAILY_PROBE_COUNT })];
+    expect(await store.save(0, { marks, cleared: [] })).toEqual({ outcome: 'saved' });
+    await fs.rm(file);
+    expect(await store.load()).toEqual({ outcome: 'unreadable' });
+    expect(await store.save(0, { marks: [], cleared: [] })).toEqual({ outcome: 'refused', reason: 'unreadable' });
+    expect(await fs.readdir(stateDir)).toEqual(['.seat-health.json.seen']);
   });
 
   it('accepts marks with or without dailyProbeCount and round-trips boundary counts', async () => {
@@ -371,7 +380,7 @@ describe('SeatHealthStoreAdapter', () => {
     vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('disk full'));
     expect(await store.save(1, NEXT)).toEqual({ outcome: 'refused', reason: 'write-failed' });
     expect(await readText()).toBe(before);
-    expect(await fs.readdir(stateDir)).toEqual(['seat-health.json']);
+    expect((await fs.readdir(stateDir)).sort()).toEqual(['.seat-health.json.seen', 'seat-health.json']);
 
     // The lock cannot be created below a regular file.
     const blocked = new SeatHealthStoreAdapter({ stateDir: path.join(file, 'below') });
