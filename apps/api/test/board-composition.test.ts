@@ -17,7 +17,9 @@ import {
   type ChangeSignal,
   type ForgeObservationRecord,
   type LanePlanRecord,
+  laneRunStopKey,
   type LaneRunJournalEntryRecord,
+  type LaneRunJournalStateSummary,
   type LaneRunRecord,
   type MergeRecordRecord,
   type WorkOrderRecord,
@@ -163,26 +165,45 @@ function conductEntry(runId: string, entryId: string, state: string, recordedAtI
   };
 }
 
+function stopIntentEntry(
+  runId: string,
+  entryId: string,
+  recordedAtIso: string,
+): LaneRunJournalEntryRecord {
+  const built = laneRunStopKey(runId, "web");
+  if (!built.ok) {
+    throw new Error(built.error);
+  }
+  return {
+    version: LANE_RUN_JOURNAL_ENTRY_VERSION,
+    entryId,
+    kind: "intent",
+    key: built.key,
+    runId,
+    recordedAtIso,
+    mode: "graceful",
+    expectedRevision: 1,
+    mintedId: null,
+    outcome: null,
+    reasonCode: null,
+    detail: null,
+    grantId: null,
+    state: null,
+  };
+}
+
 /**
- * The journal map one board read gets back: one conduct entry per run, so the
+ * The run-state map one board read gets back: one summary per run, so the
  * read's own run states are known.
  */
-function journalMap(
+function runStateMap(
   runIds: readonly string[],
-  state: string,
-  entryPrefix: string,
-): Map<string, readonly LaneRunJournalEntryRecord[]> {
+  state: LaneRunJournalStateSummary["state"],
+): Map<string, LaneRunJournalStateSummary> {
   return new Map(
-    runIds.map((runId, index) => [
+    runIds.map((runId) => [
       runId,
-      [
-        conductEntry(
-          runId,
-          `01ARZ3NDEKTSV4RRFFQ69G5${entryPrefix}${index}`,
-          state,
-          "2026-12-20T07:30:00.000Z",
-        ),
-      ],
+      { state, updatedAtIso: "2026-12-20T07:30:00.000Z" },
     ]),
   );
 }
@@ -355,6 +376,7 @@ describe("read-only board composition", () => {
         ),
       );
     }
+    const readRunStates = vi.spyOn(LaneRunJournalAdapter.prototype, "readRunStates");
     const listForRuns = vi.spyOn(LaneRunJournalAdapter.prototype, "listForRuns");
     const listForRun = vi.spyOn(LaneRunJournalAdapter.prototype, "listForRun");
     configureFleetApiRuntime({ stateDir: tempDir });
@@ -372,9 +394,55 @@ describe("read-only board composition", () => {
     expect(firstCard?.stepText).toContain("collecting");
     const secondCard = result.board.lanes.find((lane) => lane.workOrderIds.includes("wo-2"));
     expect(secondCard?.stepText).toContain("running");
-    expect(listForRuns).toHaveBeenCalledTimes(1);
-    expect(listForRuns.mock.calls[0]![0]).toEqual(runIds);
+    expect(readRunStates).toHaveBeenCalledTimes(1);
+    expect(readRunStates.mock.calls[0]![0]).toEqual(runIds);
+    expect(listForRuns).not.toHaveBeenCalled();
     expect(listForRun).not.toHaveBeenCalled();
+  });
+
+  it("a board read keeps the last conduct state when a later non-conduct entry follows and marks a run with no journal entries unavailable", async () => {
+    const workOrderRepo = new WorkOrderRepositoryAdapter({ stateDir: tempDir });
+    const runsRepo = new LaneRunRepositoryAdapter({ stateDir: tempDir });
+    const journalRepo = new LaneRunJournalAdapter({ stateDir: tempDir });
+    const runId = "run-01ARZ3NDEKTSV4RRFFQ69G5FC1";
+    await workOrderRepo.saveWorkOrder(workOrder("wo-1"));
+    expect((await runsRepo.create(runRecord(runId, "wo-1"))).outcome).toBe("saved");
+    await journalRepo.append(
+      conductEntry(runId, "01ARZ3NDEKTSV4RRFFQ69G5FC2", "running", "2026-12-20T07:00:00.000Z"),
+    );
+    await journalRepo.append(
+      conductEntry(runId, "01ARZ3NDEKTSV4RRFFQ69G5FC3", "collecting", "2026-12-20T07:10:00.000Z"),
+    );
+    await journalRepo.append(
+      stopIntentEntry(runId, "01ARZ3NDEKTSV4RRFFQ69G5FC4", "2026-12-20T07:20:00.000Z"),
+    );
+    configureFleetApiRuntime({ stateDir: tempDir });
+
+    const firstResult = await board().readWorkBoard({ nowIso: NOW });
+    expect(firstResult.outcome).toBe("read");
+    if (firstResult.outcome !== "read") {
+      return;
+    }
+    expect(readingOf(firstResult.board, "runs").status).toBe("read");
+    const card = firstResult.board.lanes.find((lane) => lane.workOrderIds.includes("wo-1"));
+    expect(card?.stepText ?? "").toContain("collecting");
+
+    const emptyRunId = "run-01ARZ3NDEKTSV4RRFFQ69G5FC5";
+    await workOrderRepo.saveWorkOrder(workOrder("wo-2"));
+    expect((await runsRepo.create(runRecord(emptyRunId, "wo-2"))).outcome).toBe("saved");
+
+    const secondResult = await board().readWorkBoard({ nowIso: NOW });
+    expect(secondResult.outcome).toBe("read");
+    if (secondResult.outcome !== "read") {
+      return;
+    }
+    expect(readingOf(secondResult.board, "runs")).toEqual({
+      source: "runs",
+      repository: null,
+      readAtIso: null,
+      status: "not-read",
+      reason: "unavailable",
+    });
   });
 
   it("a malformed run journal reads as a not-read source without any run and stays in place", async () => {
@@ -404,7 +472,7 @@ describe("read-only board composition", () => {
     expect(readdirSync(tempDir)).toEqual([]);
   });
 
-  it("two concurrent board reads keep their own run journal map", async () => {
+  it("two concurrent board reads keep their own run state map", async () => {
     const workOrderRepo = new WorkOrderRepositoryAdapter({ stateDir: tempDir });
     const runsRepo = new LaneRunRepositoryAdapter({ stateDir: tempDir });
     const runIds = [
@@ -422,16 +490,16 @@ describe("read-only board composition", () => {
     const releaseFirst = deferred();
     const releaseSecond = deferred();
     let journalReads = 0;
-    vi.spyOn(LaneRunJournalAdapter.prototype, "listForRuns").mockImplementation(async () => {
+    vi.spyOn(LaneRunJournalAdapter.prototype, "readRunStates").mockImplementation(async () => {
       journalReads += 1;
       if (journalReads === 1) {
         firstReading.resolve();
         await releaseFirst.promise;
-        return journalMap(runIds, "running", "A");
+        return runStateMap(runIds, "running");
       }
       secondReading.resolve();
       await releaseSecond.promise;
-      return journalMap(runIds, "collecting", "B");
+      return runStateMap(runIds, "collecting");
     });
     configureFleetApiRuntime({ stateDir: tempDir });
     const first = board().readWorkBoard({ nowIso: NOW });
