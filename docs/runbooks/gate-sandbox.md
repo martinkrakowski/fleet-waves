@@ -278,7 +278,7 @@ BIN=/usr/local/libexec/fleet-v2/gate-sandbox; CONF=/etc/fleet-v2/gate-sandbox.co
 
 When the configuration has a line `objects` already, leave out steps 3a and 3b, but not 3c.
 
-Step 2a prints `stop` when a copy with the name `.before` exists already. It belongs to an earlier replacement, or to a first try of this one, and may be the only copy of the version to go back to. Do not overwrite it. Compare it with the installed file (`cmp`). When both `.before` files equal the installed files, go on with step 2b. Otherwise give each one that exists a name with its date, `sudo mv -nT "$BIN.before" "$BIN.before-$(date -r "$BIN.before" +%F)"`, the same with `$CONF`, and do step 2a again.
+Step 2a prints `stop` when a copy with the name `.before` exists already. It belongs to an earlier replacement, or to a first try of this one, and may be the only copy of the version to go back to. Do not overwrite it. Compare it with the installed file (`cmp`). When both `.before` files equal the installed files, go on with step 2b. When the installed file is the new one already (`cmp "$NEW/bin/gate-sandbox" "$BIN"` prints nothing), this is a first try that stopped after step 2c: keep both `.before` files, they are the way back, and go on with step 2d. Only when the installed file is neither of the two do the `.before` files belong to an earlier replacement: give each one that exists a name with its date, `sudo mv -nT "$BIN.before" "$BIN.before-$(date -r "$BIN.before" +%F)"`, the same with `$CONF`, and do step 2a again.
 
 Step 3c proves the value of `objects` itself, which no linked worktree uses. It makes a small repository of its own in a new folder next to the linked worktree, reads a commit of the clone through it in the view, and removes the folder:
 
