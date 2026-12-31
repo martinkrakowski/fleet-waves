@@ -168,6 +168,21 @@ describe('brief on-main', () => {
     }
   });
 
+  it('prints testWarnings from brief on-main with exit code 0 when reported', async () => {
+    const brief = briefFileOf(BRIEF_TEXT);
+    const testWarnings = ['test-not-listed: apps/api/server/wiring/__tests__/changes-route.test.ts'];
+    try {
+      const run = await runOnMain(onMainArgs(brief.path), {
+        result: { outcome: 'reported', findings: [], testWarnings },
+      });
+      expect(run.exitCode).toBe(0);
+      expect(run.stderr).toBe('');
+      expect(JSON.parse(run.stdout)).toEqual({ outcome: 'reported', findings: [], testWarnings });
+    } finally {
+      rmSync(brief.dir, { recursive: true, force: true });
+    }
+  });
+
   it('exits 1 when the base could not be read', async () => {
     const brief = briefFileOf(BRIEF_TEXT);
     try {

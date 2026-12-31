@@ -49,7 +49,12 @@ export interface ReportWorkOnBaseRequest {
 export type ReportWorkOnBaseReason = 'invalid-input' | 'too-long' | 'work-on-base-check-unreadable';
 
 export type ReportWorkOnBaseResult =
-  | { readonly outcome: 'reported'; readonly findings: readonly string[] }
+  | {
+      readonly outcome: 'reported';
+      readonly findings: readonly string[];
+      /** Advisory unlisted-test warnings, absent when there are none. Never changes the outcome or findings. */
+      readonly testWarnings?: readonly string[];
+    }
   | { readonly outcome: 'unknown'; readonly reason: ReportWorkOnBaseReason };
 
 export interface AdmitBriefPort {
