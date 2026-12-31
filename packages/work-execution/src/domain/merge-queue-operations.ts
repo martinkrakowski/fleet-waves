@@ -20,6 +20,7 @@ import {
   orderMergeQueue,
   readMergeQueueEntryRecord,
   sameMergeQueueIdentity,
+  settleMergeQueueEntry,
 } from './merge-queue-records.js';
 import type {
   MergeQueueEnqueuedBy,
@@ -37,7 +38,8 @@ export type MergeEnqueueRefusal =
   | 'invalid-deadline'
   | 'invalid-base'
   | 'halted'
-  | 'adopted-live';
+  | 'adopted-live'
+  | 'queue-full';
 
 export interface MergeEnqueueInput {
   readonly repository: MergeQueueRepositoryRef;
@@ -108,6 +110,95 @@ function isUlid(value: unknown): value is string {
  * over-cap list is refused before any element is read. */
 function isQueueListValid(entries: readonly MergeQueueEntryRecord[]): boolean {
   return Array.isArray(entries) && Number.isSafeInteger(entries.length) && entries.length <= MERGE_QUEUE_ORDER_CAP;
+}
+
+interface TerminalPruneCandidate {
+  readonly index: number;
+  readonly preserved: boolean;
+  readonly settledMs: number;
+}
+
+/** Oldest settled first, the preserved row last; equal times fall back to the place in the list. */
+function compareTerminalCandidates(left: TerminalPruneCandidate, right: TerminalPruneCandidate): number {
+  if (left.preserved !== right.preserved) {
+    return left.preserved ? 1 : -1;
+  }
+  return left.settledMs === right.settledMs ? left.index - right.index : left.settledMs - right.settledMs;
+}
+
+/**
+ * The evictable rows with the time each one settled. A merged row records it. A dropped or
+ * superseded row does not, but it moved to the end of the list when it settled
+ * (`settleMergeQueueEntry`), so it settled no earlier than the newest `enqueuedAtIso` up to and
+ * including its own place: that lower bound stands in. Its own `enqueuedAtIso` would not do,
+ * because a row that waited for long and settled a moment ago would read as the oldest.
+ */
+function terminalPruneCandidates(
+  entries: readonly MergeQueueEntryRecord[],
+  preserveEntryId?: string,
+): TerminalPruneCandidate[] {
+  const candidates: TerminalPruneCandidate[] = [];
+  let newestEnqueuedMs = Number.NEGATIVE_INFINITY;
+  for (let index = 0; index < entries.length; index += 1) {
+    if (!Object.hasOwn(entries, index)) {
+      continue;
+    }
+    const read = readMergeQueueEntryRecord(entries[index]);
+    if (!read.ok) {
+      continue;
+    }
+    const record = read.record;
+    newestEnqueuedMs = Math.max(newestEnqueuedMs, Date.parse(record.enqueuedAtIso));
+    if (isMergeQueueEntryLive(record)) {
+      continue;
+    }
+    candidates.push({
+      index,
+      preserved: preserveEntryId !== undefined && record.entryId === preserveEntryId,
+      settledMs: record.mergedAtIso === null ? newestEnqueuedMs : Date.parse(record.mergedAtIso),
+    });
+  }
+  return candidates;
+}
+
+/**
+ * Deterministic oldest-first eviction of terminal rows when an entry list is
+ * over `maxLength`. Live rows, malformed elements and holes are never evicted;
+ * every surviving element keeps its original shape and relative order.
+ */
+export function pruneTerminalMergeQueueEntries(
+  entries: readonly MergeQueueEntryRecord[],
+  maxLength: number = MERGE_QUEUE_ORDER_CAP,
+  preserveEntryId?: string,
+): readonly MergeQueueEntryRecord[] {
+  try {
+    if (
+      !Array.isArray(entries) ||
+      !Number.isSafeInteger(entries.length) ||
+      !Number.isSafeInteger(maxLength) ||
+      maxLength < 0 ||
+      entries.length <= maxLength
+    ) {
+      return entries;
+    }
+    const candidates = terminalPruneCandidates(entries, preserveEntryId);
+    const evictCount = Math.min(entries.length - maxLength, candidates.length);
+    if (evictCount === 0) {
+      return entries;
+    }
+    candidates.sort(compareTerminalCandidates);
+    const evicted = new Set<number>();
+    for (let i = 0; i < evictCount; i += 1) {
+      evicted.add(candidates[i]!.index);
+    }
+    const result = entries.slice();
+    for (const index of [...evicted].sort((left, right) => right - left)) {
+      result.splice(index, 1);
+    }
+    return result;
+  } catch {
+    return entries;
+  }
 }
 
 /** Read the enqueue input's selected base without invoking any getter.
@@ -254,13 +345,14 @@ function trySupersedeEnqueue(
   if (!supersededRead.ok) {
     return { outcome: 'refused', reason: 'invalid-entry-id' };
   }
-  const next = entries.map((entry) =>
-    entry.entryId === predecessor.entryId ? supersededRead.record : entry,
-  );
-  next.push(successorRead.record);
+  const next = [...settleMergeQueueEntry(entries, supersededRead.record), successorRead.record];
+  const bounded = pruneTerminalMergeQueueEntries(next, MERGE_QUEUE_ORDER_CAP, predecessor.entryId);
+  if (bounded.length > MERGE_QUEUE_ORDER_CAP) {
+    return { outcome: 'refused', reason: 'queue-full' };
+  }
   return {
     outcome: 'supersedes',
-    entries: next,
+    entries: bounded,
     record: successorRead.record,
     supersededEntryId: predecessor.entryId,
   };
@@ -311,7 +403,11 @@ export function decideMergeEnqueue(
     if (!createdRead.ok) {
       return { outcome: 'refused', reason: 'invalid-entry-id' };
     }
-    return { outcome: 'created', entries: [...entries, createdRead.record], record: createdRead.record };
+    const base = pruneTerminalMergeQueueEntries(entries, MERGE_QUEUE_ORDER_CAP - 1);
+    if (base.length >= MERGE_QUEUE_ORDER_CAP) {
+      return { outcome: 'refused', reason: 'queue-full' };
+    }
+    return { outcome: 'created', entries: [...base, createdRead.record], record: createdRead.record };
   } catch {
     return { outcome: 'refused', reason: 'invalid-entry-id' };
   }
@@ -342,10 +438,11 @@ export function decideMergeDrop(
       if (!droppedRead.ok) {
         return { outcome: 'refused', reason: 'unknown-entry' };
       }
-      const next = entries.map((candidate) =>
-        candidate.entryId === entry.entryId ? droppedRead.record : candidate,
-      );
-      return { outcome: 'dropped', entries: next, record: droppedRead.record };
+      return {
+        outcome: 'dropped',
+        entries: settleMergeQueueEntry(entries, droppedRead.record),
+        record: droppedRead.record,
+      };
     }
     return { outcome: 'refused', reason: 'unknown-entry' };
   } catch {
@@ -438,7 +535,11 @@ export function decideMergeRetry(
     if (!read.ok) {
       return { outcome: 'refused', reason: 'invalid-entry' };
     }
-    return { outcome: 'retried', entries: [...entries, read.record], record: read.record };
+    const base = pruneTerminalMergeQueueEntries(entries, MERGE_QUEUE_ORDER_CAP - 1, target.entryId);
+    if (base.length >= MERGE_QUEUE_ORDER_CAP) {
+      return { outcome: 'refused', reason: 'invalid-entry' };
+    }
+    return { outcome: 'retried', entries: [...base, read.record], record: read.record };
   } catch {
     return { outcome: 'refused', reason: 'invalid-entry' };
   }
