@@ -25,6 +25,7 @@ import {
   openTailStreamCount,
   setTailStreamMaxOpenForTests,
   TAIL_STREAM_MAX_OPEN,
+  TAIL_STREAM_POLL_MS,
 } from "../tail/tail-stream";
 import { setActiveApiToken } from "../token";
 import {
@@ -315,6 +316,45 @@ describe("GET /v1/attempts/:id/tail", () => {
     await readLines(await get("/v1/attempts/att-1/tail"), 2);
     expect(openTailStreamCount()).toBe(1);
     for (const controller of openRequests) controller.abort();
+    await vi.waitFor(() => expect(openTailStreamCount()).toBe(0));
+  });
+
+  it("releases the attempt tail stream slot exactly once across overlapping disconnect and stream end", async () => {
+    await seed([null, null]);
+    const first = get("/v1/attempts/att-1/tail");
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      await vi.waitFor(() => expect(openTailStreamCount()).toBe(1));
+      // The client disconnects while the stream is still open. The server has
+      // not seen that disconnect yet, so the stream's own liveness poll below
+      // ends the same stream while the disconnect is still in flight: both
+      // teardown paths reach one stream.
+      for (const controller of openRequests) controller.abort();
+      configureWorkComposition(null);
+      vi.advanceTimersByTime(TAIL_STREAM_POLL_MS);
+      // The stream's own end released the one slot the open stream held.
+      expect(openTailStreamCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+    // The client left while the stream was open, so its body ends in the
+    // abort and not in a complete response.
+    await expect(first.then((response) => response.text())).rejects.toThrow();
+    // The disconnect that was in flight lands on the closed stream and must
+    // not release that slot a second time.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(openTailStreamCount()).toBe(0);
+
+    // The slot is fully back: with a cap of one the next stream is accepted,
+    // and its own disconnect returns the count to zero exactly once.
+    compose({});
+    setTailStreamMaxOpenForTests(1);
+    const second = await get("/v1/attempts/att-1/tail");
+    expect(second.status).toBe(200);
+    expect(openTailStreamCount()).toBe(1);
+    await readLines(second, 2);
+    for (const controller of openRequests) controller.abort();
+    await second.text().catch(() => "left");
     await vi.waitFor(() => expect(openTailStreamCount()).toBe(0));
   });
 });

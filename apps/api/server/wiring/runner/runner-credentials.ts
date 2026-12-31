@@ -102,26 +102,32 @@ export function jobIdOfRunnerPath(rawPath: unknown): string | null {
   return segments[4] ?? null;
 }
 
+/** Whether a path with one or more leading `/` characters sits inside the runner space. */
+function isRunnerSpace(rawPath: string): boolean {
+  let start = 0;
+  while (rawPath.charCodeAt(start) === 47) {
+    start += 1;
+  }
+  if (start === 0) {
+    return false;
+  }
+  const tail = rawPath.slice(start, start + 7).toLowerCase();
+  return tail === "runner" || tail.startsWith("runner/") || tail.startsWith("runner?");
+}
+
 /**
- * Classifies a raw request path. Anything whose lower-cased, query-stripped form is
- * `/runner` or below it belongs to the runner space; inside it only the exact pull
+ * Classifies a raw request path. Anything beginning with one or more `/` characters
+ * followed by `runner` belongs to the runner space; inside it only the exact pull
  * and result paths and well-formed job paths are known, everything else is "unknown".
  */
 export function classifyRunnerPath(rawPath: unknown): RunnerPathClass {
-  if (typeof rawPath !== "string") {
+  if (typeof rawPath !== "string" || !isRunnerSpace(rawPath)) {
     return "not-runner";
   }
   if (rawPath.length > MAX_PATH_LENGTH) {
-    const head = rawPath.slice(0, 16).toLowerCase();
-    return head === "/runner" || head.startsWith("/runner/") || head.startsWith("/runner?")
-      ? "unknown"
-      : "not-runner";
+    return "unknown";
   }
   const path = strippedPath(rawPath);
-  const lower = path.toLowerCase();
-  if (lower !== "/runner" && !lower.startsWith("/runner/")) {
-    return "not-runner";
-  }
   if (hasControlChar(rawPath) || path.includes("%") || path.includes("\\")) {
     return "unknown";
   }
