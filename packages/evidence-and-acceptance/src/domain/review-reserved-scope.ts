@@ -134,15 +134,38 @@ export const TESTS_ON_BASE_RULE = [
 const KINDS_WITH_RESERVED_SCOPE: readonly unknown[] = ['code-review', 'pre-merge'] satisfies readonly ReviewKind[];
 
 /**
+ * The scope without its goal: every other field is unchanged, and `undefined`
+ * stays `undefined`. Pure: a transport that has to fit its prompt under a byte
+ * limit drops the goal first and alone, while the fix diff and the other
+ * extracts stay.
+ */
+export function reservedScopeWithoutGoal(
+  scope: ReviewReservedScope | undefined,
+): ReviewReservedScope | undefined {
+  if (scope === undefined) {
+    return undefined;
+  }
+  return {
+    reservedParts: scope.reservedParts,
+    ownedPaths: scope.ownedPaths,
+    ...(scope.inputBoundary !== undefined ? { inputBoundary: scope.inputBoundary } : {}),
+    ...(scope.boundedBytes !== undefined ? { boundedBytes: scope.boundedBytes } : {}),
+    ...(scope.acceptedGaps !== undefined ? { acceptedGaps: scope.acceptedGaps } : {}),
+    ...(scope.testsOnBase !== undefined ? { testsOnBase: scope.testsOnBase } : {}),
+    ...(scope.tier !== undefined ? { tier: scope.tier } : {}),
+  };
+}
+
+/**
  * The scope without its optional extracts: the reserved parts, the owned
  * paths, the input boundary line, the bounded bytes line, the goal, the
  * accepted gaps and the tests-on-base report all go, and the tier 2
  * questions stay. A scope that asks no tier 2 question holds nothing but
  * extracts, so it goes entirely and the answer is `undefined`.
  *
- * Pure: a transport that has to fit its prompt under a byte limit drops the
- * extracts first and keeps the questions, and drops the questions only when
- * the prompt is still over the limit with no extract left.
+ * Pure: a transport whose prompt is over its byte limit drops the goal first,
+ * then the fix diff, and only then these extracts; it keeps the questions, and
+ * drops them only when the prompt is still over the limit with no extract left.
  */
 export function reservedScopeWithoutExtracts(
   scope: ReviewReservedScope | undefined,
@@ -166,25 +189,28 @@ export function carriesReservedScope(kind: unknown): boolean {
  * The goal, when the brief has one, adds `GOAL_SCOPE_RULE` and the goal with the
  * owned files, fenced as data. The accepted gaps, when the brief has them, add
  * `ACCEPTED_GAPS_RULE` and the gap list fenced as data directly after the goal
- * section. The tests-on-base report, when the scope carries one, adds
- * `TESTS_ON_BASE_RULE` and the report fenced as data, bounded by its own limits
- * (at most 20 titles, each at most 200 characters, each on one line).
+ * section; when neither that section nor the reserved-parts section is present
+ * and the scope owns paths, the same fence ends with `Owned by this change:` and
+ * the owned paths so the gap rule can name an owned file. The tests-on-base
+ * report, when the scope carries one, adds `TESTS_ON_BASE_RULE` and the report
+ * fenced as data, bounded by its own limits (at most 20 titles, each at most
+ * 200 characters, each on one line).
  * When the scope names tier 2, `TIER_TWO_QUESTIONS` is pushed last. A
- * transport whose prompt is over its byte limit drops the optional extracts
- * first — the reserved parts, the owned paths, the input boundary line, the
- * bounded bytes line, the goal, the accepted gaps and the tests-on-base
- * report — and keeps `TIER_TWO_QUESTIONS`; it drops the questions only when
- * the prompt is still over the limit with no extract left. The tests-on-base
- * report is dropped with the extracts, on purpose.
+ * transport whose prompt is over its byte limit drops the goal first, then the
+ * fix diff, and only then the optional extracts — the reserved parts, the
+ * owned paths, the input boundary line, the bounded bytes line, the accepted
+ * gaps and the tests-on-base report — and keeps `TIER_TWO_QUESTIONS`; it drops
+ * the questions only when the prompt is still over the limit with no extract
+ * left. The tests-on-base report is dropped with the extracts, on purpose.
  *
  * Prompt size: these sections stand outside `REVIEW_PROMPT_FRAMING_RESERVE_BYTES`,
  * as the reserved-parts section always has; that constant covers a prompt
  * without a scope. They are bounded by the extract's own limits (the line at
  * most `MAX_RESERVED_LINE_LENGTH` characters, the bounded bytes line at most `MAX_REVIEW_BOUNDED_BYTES_LENGTH`, the goal at most `MAX_REVIEW_GOAL_LENGTH`) and by the length of the rules and of `TIER_TWO_QUESTIONS`
  * (at most 900 characters). A prompt within that length of the limit can lose
- * the fix diff or the extracts, and the questions with them when even the bare
- * prompt does not fit, as any longer extract does today; the limits do not
- * change.
+ * the goal, the fix diff or the extracts, and the questions with them when even
+ * the bare prompt does not fit, as any longer extract does today; the limits do
+ * not change.
  */
 export function reservedScopeSections(
   request: { readonly kind?: ReviewKind; readonly reservedScope?: ReviewReservedScope },
@@ -216,7 +242,13 @@ export function reservedScopeSections(
     sections.push(`${GOAL_SCOPE_RULE}\n${wrapUntrusted({ label: 'goal', text, nonce })}`);
   }
   if (scope.acceptedGaps !== undefined && scope.acceptedGaps.length > 0) {
-    const text = ['Already decided:', ...list(scope.acceptedGaps)].join('\n');
+    const needsOwnedList =
+      scope.reservedParts.length === 0 && scope.goal === undefined && scope.ownedPaths.length > 0;
+    const text = [
+      'Already decided:',
+      ...list(scope.acceptedGaps),
+      ...(needsOwnedList ? ['Owned by this change:', ...list(scope.ownedPaths)] : []),
+    ].join('\n');
     sections.push(`${ACCEPTED_GAPS_RULE}\n${wrapUntrusted({ label: 'accepted gaps', text, nonce })}`);
   }
   if (scope.testsOnBase !== undefined) {
