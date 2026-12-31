@@ -26,6 +26,27 @@ export interface LaneRepositoryTarget {
   readonly recordedHost: AttemptRunnerRecord;
 }
 
+/** A project's shared clone on one host, for a question about all of its lanes. */
+export type LaneRepositoryClone = Pick<LaneRepositoryTarget, 'clonePath' | 'repositoryAddress' | 'recordedHost'>;
+
+export interface ListLaneBasesRequest extends LaneRepositoryClone {
+  /** The lane folders to look for. A clone keeps no path, only a name made from it. */
+  readonly worktreePaths: readonly string[];
+}
+
+export interface RemoveStaleReceivesRequest extends LaneRepositoryClone {
+  /** Count only. */
+  readonly dryRun: boolean;
+}
+
+/** The base commit a clone keeps for one lane folder, from the moment it is made until `releaseLaneBase`. */
+export interface KeptLaneBase {
+  readonly branchName: string;
+  readonly baseCommit: string;
+  /** Which of the requested folders it is kept for; `null` when for none of them. */
+  readonly worktreePath: string | null;
+}
+
 export interface CreateLaneRepositoryRequest extends LaneRepositoryTarget {
   /**
    * Full id of the commit the lane's branch starts at, for work that goes on or for a folder that was lost. The clone
@@ -110,6 +131,13 @@ export type LaneRepositoryRefusal =
   | 'branch-not-updated'
   /** The lane folder is still there, or one is being made for it, so its base commit is still needed. */
   | 'lane-still-there'
+  /**
+   * Nothing is at the lane's path, but a removal that stopped left the folder next to it under a name of its own.
+   * `releaseLaneBase` puts it back.
+   */
+  | 'lane-set-aside'
+  /** The folder was no longer as it had been read when its removal looked once more. It is back at its path. */
+  | 'lane-changed'
   /** Nothing is at the lane's path. */
   | 'lane-folder-missing'
   /** The lane's settings could make git run something, name another repository, or hide new files. */
@@ -167,15 +195,32 @@ export interface LaneRepositoryPort {
 
   /**
    * The step before the lane folder is removed: the clone's branch names the lane's head, `commit`, and nothing the
-   * lane committed under another name is missing from the clone. Receives the head when the clone does not have it; a
+   * lane keeps under another name is missing from the clone, what it fetched from elsewhere included. Receives the head when the clone does not have it; a
    * lane without a commit gets its branch at the base commit. Uncommitted files are not looked at. Can be repeated.
    */
   secureLaneWork(request: ReceiveLaneCommitRequest): Promise<{ readonly outcome: 'secured' } | LaneRepositoryFailure>;
 
   /**
    * Once the lane folder is gone, remove what stopped calls left beside it, then the ref that keeps the base commit.
+   *
+   * A folder that a stopped removal only set aside is not gone: it is put back to the lane's path, and the answer is
+   * `lane-still-there`. When that fails the answer is unknown with the reason `lane-set-aside:<name>`: nothing was
+   * deleted, and the folder is next to the lane's path under that name, unless it never left the path. A removal that cannot put it back answers the same.
    */
   releaseLaneBase(
     request: LaneRepositoryTarget,
   ): Promise<{ readonly outcome: 'released' | 'already-released' } | LaneRepositoryFailure>;
+
+  /** Every base commit the clone keeps for a lane folder. Changes nothing and looks at no lane folder. */
+  listLaneBases(
+    request: ListLaneBasesRequest,
+  ): Promise<{ readonly outcome: 'listed'; readonly bases: readonly KeptLaneBase[] } | LaneRepositoryFailure>;
+
+  /**
+   * Remove the folders that a receive made in the clone's git folder and never came back to delete. The clock of one
+   * starts at the last entry the receive made in it; it runs for longer than all steps of a receive may take together.
+   */
+  removeStaleReceives(
+    request: RemoveStaleReceivesRequest,
+  ): Promise<{ readonly outcome: 'removed'; readonly count: number } | LaneRepositoryFailure>;
 }

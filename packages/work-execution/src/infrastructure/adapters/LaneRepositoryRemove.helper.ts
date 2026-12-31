@@ -1,9 +1,11 @@
 /**
  * Ending a lane repository: what the lane made is in the clone first, then the folder goes, then the kept base commit.
  *
- * `git worktree remove` knows nothing about a repository of its own, so the folder is removed here. It is first renamed
- * to a name only this lane uses and deleted under that name: the lane path holds the whole folder or nothing, and what a
- * stopped removal leaves behind is known by its name and deleted by `releaseLaneBase`.
+ * `git worktree remove` knows nothing about a repository of its own, so the folder is removed here. It is first set
+ * aside under a name only this lane uses, and what decided its removal is read once more there. When all of it is as it
+ * was, the folder gets a second name and is deleted under that one; otherwise it goes back to the lane path. So the lane
+ * path holds the whole folder or nothing, and the name of what a stopped removal left behind tells what it is:
+ * `releaseLaneBase` puts a folder that was set aside back, and deletes one that has the second name.
  *
  * Unlike a receive, reading the state of the folder needs git inside it. So its parts and its settings are checked
  * first, with the same checks as when it was made.
@@ -15,14 +17,13 @@ import { dirname } from 'node:path';
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { LaneFolderNow, LaneRepositoryTarget, ReceiveLaneCommitRequest } from '../../application/ports/out/LaneRepositoryPort.out-port.js';
 import { checkCloneConfigTrusted, pinnedLocalGitArgv } from './GitClonePinning.helper.js';
-import { borrowsExactly, isUnchanged } from './LaneRepositoryCreate.helper.js';
+import { borrowsExactly, heldFolders, heldPrefix, isUnchanged } from './LaneRepositoryCreate.helper.js';
 import {
   LANE_GIT_TIMEOUT_MS,
   LANE_LEFTOVER_MINUTES,
   answered,
   laneKey,
   notKnown,
-  objectType,
   pathIsFree,
   physicalLanePath,
   readCloneFolders,
@@ -41,8 +42,8 @@ const DELETE_TIMEOUT_MS = 300_000;
 const FULL_COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})\n$/;
 /** Settings that hide changed or new files from `git status`. */
 const HIDING_CONFIG_KEYS: readonly RegExp[] = [/^core\.(?:excludesfile|ignorestat)$/is];
-/** More refs than this in one lane folder are not looked at one by one. */
-const MAX_OTHER_REFS = 200;
+/** More commits than this under names of the lane are not looked at. */
+const MAX_NAMED_COMMITS = 20_000;
 
 const HOLDS_OTHER_REPOSITORIES = 40;
 const HIDES_FILES = 41;
@@ -67,13 +68,24 @@ const NOTHING_ELSE_SCRIPT = [
 
 const NOT_THE_FOLDER = 40;
 const NOT_MOVED = 41;
-/** Moves the lane folder "$2" in "$1" to "$3" and deletes it there. It must still borrow from "$4". */
-const DELETE_SCRIPT = [
+/** Moves the lane folder "$2" in "$1" to "$3". It must still borrow from "$4". */
+const SET_ASIDE_SCRIPT = [
   `cd -P -- "$1" && [ "$(pwd -P)" = "$1" ] || exit ${NOT_THE_FOLDER}`,
   `[ ! -L "$2" ] && [ -d "$2" ] && [ ! -L "$2/.git" ] && [ -d "$2/.git" ] || exit ${NOT_THE_FOLDER}`,
   `[ "$(cat "$2/.git/objects/info/alternates")" = "$4" ] || exit ${NOT_THE_FOLDER}`,
   `mv -T -- "$2" "$3" || exit ${NOT_MOVED}`,
+].join('\n');
+/** Moves the folder "$2" in "$1" to "$3" and deletes it there. */
+const DELETE_SCRIPT = [
+  `cd -P -- "$1" && [ "$(pwd -P)" = "$1" ] || exit ${NOT_THE_FOLDER}`,
+  `mv -T -- "$2" "$3" || exit ${NOT_MOVED}`,
   'rm -rf --one-file-system -- "$3"',
+].join('\n');
+/** Moves "$2" in "$1" back to "$3", where nothing may be. Exit 0 as well when "$2" is not there: it was never moved. */
+const PUT_BACK_SCRIPT = [
+  `cd -P -- "$1" && [ "$(pwd -P)" = "$1" ] || exit ${NOT_THE_FOLDER}`,
+  '[ -e "$2" ] || [ -L "$2" ] || exit 0',
+  `[ ! -e "$3" ] && [ ! -L "$3" ] && mv -T -- "$2" "$3" || exit ${NOT_MOVED}`,
 ].join('\n');
 
 /** The names a lane folder has while it is being deleted, and while it is being made. */
@@ -82,6 +94,7 @@ const newPrefix = (lanePath: string): string => `.fleet-new-${laneKey(lanePath)}
 
 /** The lane folder as recorded, with the branch and the commit it is at. */
 export interface LaneFolder {
+  readonly target: LaneRepositoryTarget;
   readonly lane: LanePath;
   /** The clone's object folder, the only one the lane borrows from. */
   readonly borrowed: string;
@@ -89,6 +102,20 @@ export interface LaneFolder {
   /** `null` when no branch is checked out. */
   readonly branch: string | null;
   readonly head: string;
+  /** Every commit or other object the lane keeps under a name, by that name; entries of its stash by their number. */
+  readonly named: ReadonlyMap<string, string>;
+}
+
+/** The refs of the repository at `path`, and with a stash also the entries below its newest one. */
+async function readNamed(executor: CommandExecutorPort, path: string): Promise<ReadonlyMap<string, string>> {
+  const named = await readRefs(executor, path, [], 'lane-refs');
+  if (named.has('refs/stash')) {
+    const listed = await succeed(executor, pinnedLocalGitArgv(path, ['rev-list', '--walk-reflogs', 'refs/stash', '--']), 'lane-stash');
+    for (const [index, id] of listed.split('\n').filter((line) => line !== '').entries()) {
+      named.set(`refs/stash@{${index}}`, id);
+    }
+  }
+  return named;
 }
 
 /**
@@ -102,21 +129,29 @@ export async function readLaneFolder(executor: CommandExecutorPort, target: Lane
     throw refuse('outside-worktree-root');
   }
   if (await pathIsFree(executor, lane.path)) {
+    if ((await heldFolders(executor, lane)).length > 0) {
+      throw refuse('lane-set-aside');
+    }
     return null;
   }
+  return readFolderAt(executor, target, lane, lane.path);
+}
+
+/** `readLaneFolder` for the folder of this lane at `path`: at the lane path, or set aside next to it. */
+async function readFolderAt(executor: CommandExecutorPort, target: LaneRepositoryTarget, lane: LanePath, path: string): Promise<LaneFolder> {
   const refs = await readLaneRefs(executor, target, lane.path);
   if (refs.kept !== target.baseCommit) {
     throw refuse(refs.kept === undefined ? 'lane-not-known' : 'base-differs');
   }
   const { objects } = await readCloneFolders(executor, target.clonePath);
-  if (!(await borrowsExactly(executor, lane.path, objects))) {
+  if (!(await borrowsExactly(executor, path, objects))) {
     throw refuse('not-a-lane-repository');
   }
-  const config = await checkCloneConfigTrusted(executor, lane.path, LANE_GIT_TIMEOUT_MS, target.repositoryAddress, HIDING_CONFIG_KEYS);
+  const config = await checkCloneConfigTrusted(executor, path, LANE_GIT_TIMEOUT_MS, target.repositoryAddress, HIDING_CONFIG_KEYS);
   if (config.outcome === 'unknown') {
     throw notKnown('lane-config-unread');
   }
-  const other = await answered(executor, ['sh', '-c', NOTHING_ELSE_SCRIPT, 'fleet-else', lane.path, `${dirname(objects)}/info/exclude`], 'lane-folder');
+  const other = await answered(executor, ['sh', '-c', NOTHING_ELSE_SCRIPT, 'fleet-else', path, `${dirname(objects)}/info/exclude`], 'lane-folder');
   if (config.outcome === 'refused' || other.exitCode === HIDES_FILES) {
     throw refuse('lane-config-untrusted');
   }
@@ -126,21 +161,23 @@ export async function readLaneFolder(executor: CommandExecutorPort, target: Lane
   if (other.exitCode !== 0) {
     throw notKnown('lane-folder-failed');
   }
-  const branch = await answered(executor, pinnedLocalGitArgv(lane.path, ['symbolic-ref', '-q', 'HEAD']), 'lane-head');
+  const branch = await answered(executor, pinnedLocalGitArgv(path, ['symbolic-ref', '-q', 'HEAD']), 'lane-head');
   // Exit 1: HEAD names a commit and no branch.
   if (branch.exitCode !== 0 && branch.exitCode !== 1) {
     throw notKnown('lane-head-failed');
   }
-  const head = await succeed(executor, pinnedLocalGitArgv(lane.path, ['rev-parse', '--verify', 'HEAD^{commit}']), 'lane-head');
+  const head = await succeed(executor, pinnedLocalGitArgv(path, ['rev-parse', '--verify', 'HEAD^{commit}']), 'lane-head');
   if (!FULL_COMMIT.test(head)) {
     throw notKnown('lane-head-failed');
   }
   return {
+    target,
     lane,
     borrowed: objects,
     refs,
     branch: branch.exitCode === 0 ? branch.stdout.trim().replace(/^refs\/heads\//, '') : null,
     head: head.trim(),
+    named: await readNamed(executor, path),
   };
 }
 
@@ -152,33 +189,38 @@ export async function readLaneFolderNow(executor: CommandExecutorPort, target: L
     : { outcome: 'present', head: folder.head, branch: folder.branch, clean: await isUnchanged(executor, folder.lane.path) };
 }
 
-/** The clone's branch is at the lane's head, and a clone ref reaches every commit the lane keeps under another name. */
+/**
+ * The clone's branch is at the lane's head, and a clone ref reaches every commit the lane keeps under another name. That
+ * includes what the lane fetched: the clone has it too once it has fetched the same.
+ */
 async function requireWorkInClone(executor: CommandExecutorPort, target: LaneRepositoryTarget, folder: LaneFolder): Promise<void> {
-  const { clonePath, branchName } = target;
+  const { clonePath } = target;
   const { tip } = await readLaneRefs(executor, target, folder.lane.path);
   if (tip !== folder.head) {
     throw refuse('lane-not-received');
   }
-  const refs = await readRefs(executor, folder.lane.path, [], 'lane-refs');
-  // What the lane fetched from the project's own repository is not its work.
-  const others = [...refs].filter(([name]) => name !== `refs/heads/${branchName}` && !name.startsWith('refs/remotes/origin/'));
-  const ids = [...new Set(others.map(([, id]) => id))].filter((id) => id !== folder.head);
-  if (ids.length > MAX_OTHER_REFS) {
+  const ids = [...new Set(folder.named.values())].filter((id) => id !== folder.head);
+  if (ids.length === 0) {
+    return;
+  }
+  if (ids.length > MAX_NAMED_COMMITS) {
     throw refuse('lane-holds-other-work');
   }
-  for (const id of ids) {
-    const type = await objectType(executor, clonePath, id, 'other-refs');
-    if (type !== 'commit' && type !== 'tag') {
-      throw refuse('lane-holds-other-work');
-    }
+  const input = `${ids.join('\n')}\n`;
+  const types = await answered(executor, pinnedLocalGitArgv(clonePath, ['cat-file', '--batch-check=%(objectname) %(objecttype)']), 'other-refs', { input });
+  const lines = types.stdout.split('\n').slice(0, -1);
+  // Anything on stderr means that git could not read something it should have.
+  if (types.exitCode !== 0 || types.stderr !== '' || lines.length !== ids.length) {
+    throw notKnown('other-refs-failed');
   }
-  if (ids.length > 0) {
-    const missing = await succeed(
-      executor, pinnedLocalGitArgv(clonePath, ['rev-list', '--max-count=1', ...ids, '--not', '--exclude=refs/fleet/*', '--all']), 'other-refs',
-    );
-    if (missing !== '') {
-      throw refuse('lane-holds-other-work');
-    }
+  if (!lines.every((line, index) => line === `${ids[index]} commit` || line === `${ids[index]} tag`)) {
+    throw refuse('lane-holds-other-work');
+  }
+  const missing = await succeed(
+    executor, pinnedLocalGitArgv(clonePath, ['rev-list', '--max-count=1', '--stdin', '--not', '--exclude=refs/fleet/*', '--all']), 'other-refs', { input },
+  );
+  if (missing !== '') {
+    throw refuse('lane-holds-other-work');
   }
 }
 
@@ -217,24 +259,57 @@ export async function requireSecured(
   await requireWorkInClone(executor, target, folder);
 }
 
-/** False: the folder is gone from the lane path, but some of it is left under its temporary name. */
-export async function deleteLaneFolder(executor: CommandExecutorPort, { lane, borrowed }: LaneFolder): Promise<boolean> {
-  const temporary = `${gonePrefix(lane.path)}${randomUUID()}`;
-  const run = await answered(
-    executor, ['sh', '-c', DELETE_SCRIPT, 'fleet-delete', lane.parent, lane.name, temporary, borrowed], 'delete', { timeoutMs: DELETE_TIMEOUT_MS },
-  );
-  if (run.exitCode === NOT_THE_FOLDER) {
-    throw refuse('not-a-lane-repository');
+/** The folder that was set aside is in every part the one that was read before, and the clone still holds its work. */
+async function requireAsBefore(executor: CommandExecutorPort, folder: LaneFolder, held: string): Promise<void> {
+  const now = await readFolderAt(executor, folder.target, folder.lane, held);
+  if (now.head !== folder.head) {
+    throw refuse('lane-head-moved');
   }
-  if (run.exitCode === NOT_MOVED) {
+  await requireWorkInClone(executor, folder.target, now);
+  const sameNames = now.named.size === folder.named.size && [...now.named].every(([name, id]) => folder.named.get(name) === id);
+  if (now.branch !== folder.branch || !sameNames || !(await isUnchanged(executor, held))) {
+    throw refuse('lane-changed');
+  }
+}
+
+/** Put a folder that was set aside back to the lane path. When that is not known to have happened, the answer names it. */
+async function putBack(executor: CommandExecutorPort, { parent, name }: LanePath, held: string): Promise<void> {
+  const run = await answered(executor, ['sh', '-c', PUT_BACK_SCRIPT, 'fleet-put-back', parent, held, name], 'put-back').catch(() => null);
+  if (run?.exitCode !== 0) {
+    throw notKnown(`lane-set-aside:${held}`);
+  }
+}
+
+/** False: the folder is gone from the lane path, but some of it is left under its temporary name. */
+export async function deleteLaneFolder(executor: CommandExecutorPort, folder: LaneFolder): Promise<boolean> {
+  const { lane, borrowed } = folder;
+  const id = randomUUID();
+  const held = heldPrefix(lane.path) + id;
+  const gone = gonePrefix(lane.path) + id;
+  try {
+    const moved = await answered(executor, ['sh', '-c', SET_ASIDE_SCRIPT, 'fleet-set-aside', lane.parent, lane.name, held, borrowed], 'set-aside');
+    if (moved.exitCode === NOT_THE_FOLDER) {
+      throw refuse('not-a-lane-repository');
+    }
+    if (moved.exitCode !== 0) {
+      throw notKnown('set-aside-failed');
+    }
+    await requireAsBefore(executor, folder, `${lane.parent}/${held}`);
+  } catch (error) {
+    await putBack(executor, lane, held);
+    throw error;
+  }
+  const run = await answered(executor, ['sh', '-c', DELETE_SCRIPT, 'fleet-delete', lane.parent, held, gone], 'delete', { timeoutMs: DELETE_TIMEOUT_MS });
+  if (run.exitCode === NOT_THE_FOLDER || run.exitCode === NOT_MOVED) {
+    await putBack(executor, lane, held);
     throw notKnown('delete-failed');
   }
-  return run.exitCode === 0 && (await pathIsFree(executor, `${lane.parent}/${temporary}`));
+  return run.exitCode === 0 && (await pathIsFree(executor, `${lane.parent}/${gone}`));
 }
 
 /**
- * Delete what stopped calls left beside the lane path. A folder that was being deleted held nothing the clone lacks.
- * One that was being made was never used by the lane; a young one may still be in the making.
+ * Delete what stopped calls left beside the lane path. A folder that was being deleted held nothing the clone lacks:
+ * it had been read once more before it got that name. One that was being made was never used by the lane; a young one may still be in the making.
  */
 async function sweepLeftovers(executor: CommandExecutorPort, { parent, path }: LanePath): Promise<void> {
   const gone = ['-name', `${gonePrefix(path)}*`];
@@ -258,6 +333,12 @@ export async function releaseLaneBase(
   await requireTrustedClone(executor, target);
   const lane = await physicalLanePath(executor, target);
   if (!(await pathIsFree(executor, lane.path))) {
+    throw refuse('lane-still-there');
+  }
+  const [held] = await heldFolders(executor, lane);
+  if (held !== undefined) {
+    // A removal stopped before it had read the folder once more. Back at its path, the folder is judged as any other.
+    await putBack(executor, lane, held);
     throw refuse('lane-still-there');
   }
   await sweepLeftovers(executor, lane);

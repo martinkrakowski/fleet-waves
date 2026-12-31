@@ -3,7 +3,9 @@ import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'no
 import * as path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
+import type { CommandExecutorPort } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import { ReapLaneWorktreesUseCase, type ReapLaneWorktreesDependencies } from '../../../application/use-cases/ReapLaneWorktreesUseCase.use-case.js';
+import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import { adapter, commitFile, git } from './lane-repository-fixture.js';
 import { OWN_BRANCH, RUN, inHours, ownLane, storesFor, watching, type OwnLaneEnv } from './own-lane-cleanup-fixture.js';
 
@@ -171,6 +173,32 @@ describe('the lane reaper with a repository of its own', () => {
     };
     expect(await reap(env, { deps: { laneRepository: { ...port, secureLaneWork } } }, stores)).toMatchObject(refusedAs('lane-holds-other-work'));
     expect(existsSync(env.lane)).toBe(true);
+  });
+
+  it('a removal that stopped after it set the folder aside is settled by the next pass and finished by the one after', async () => {
+    const env = await ownLane();
+    commitFile(env.lane, 'work', 'work');
+    const lost: CommandExecutorPort = {
+      run: async (argv, options) => {
+        if (stopped || argv.includes('fleet-put-back')) throw new Error('stopped');
+        const result = await new LocalExecutor().run(argv, options);
+        stopped = argv.includes('fleet-set-aside');
+        return result;
+      },
+    };
+    let stopped = false;
+    const { refused } = await reap(env, {}, storesFor(env, { executor: lost }));
+    const [name] = readdirSync(env.target.worktreeRoot);
+    expect(name).toMatch(/^\.fleet-held-/);
+    expect(refused).toEqual([{ runId: RUN, reason: `unknown:lane-set-aside:${name}` }]);
+    const stores = storesFor(env);
+    expect(await reap(env, { dryRun: true }, stores)).toMatchObject(refusedAs('lane-set-aside'));
+    expect(readdirSync(env.target.worktreeRoot)).toEqual([name]);
+    expect(await reap(env, {}, stores)).toMatchObject(refusedAs('lane-still-there'));
+    expect(stores.entries).toEqual([]);
+    expect(readFileSync(path.join(env.lane, 'work'), 'utf8')).toBe('work');
+    expect(await reap(env, {}, stores)).toMatchObject({ removed: [{ runId: RUN }], refused: [] });
+    expect(readdirSync(env.target.worktreeRoot)).toEqual([]);
   });
 
   it('a run that was stopped is archived in full from its own repository before the folder goes', async () => {

@@ -19,13 +19,26 @@ export interface CiQualityIssue {
 export interface ReadHeadCiFailureDetailsRequest {
   /** 40 lowercase hex. */
   readonly headSha: string;
+  /**
+   * Optional pull request number. When it is a positive safe integer and the head reads
+   * `quality-only` or `pending`, the answer also carries `qualityOnChangedLines` and
+   * `qualityCheckRequired`; otherwise both stay absent.
+   */
+  readonly pullRequestNumber?: number;
 }
+
+/** Whether any failing quality check annotates a line the pull request changed; `unknown` when unreadable. */
+export type QualityOnChangedLines = 'some' | 'none' | 'unknown';
 
 export interface HeadCiFailureDetails {
   readonly headSha: string;
   readonly failureClass: CiFailureClass;
   /** At most `MAX_CI_QUALITY_ISSUES` issues, in the order the forge listed them. */
   readonly issues: readonly CiQualityIssue[];
+  /** Present only when the request named a pull request and the class is `quality-only` or `pending`. */
+  readonly qualityOnChangedLines?: QualityOnChangedLines;
+  /** Whether any failing quality check is required on that pull request; `unknown` when the forge did not answer. */
+  readonly qualityCheckRequired?: boolean | 'unknown';
 }
 
 export const MAX_CI_QUALITY_ISSUES = 20;

@@ -13,7 +13,7 @@ import { randomUUID } from 'node:crypto';
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { CreateLaneRepositoryRequest } from '../../application/ports/out/LaneRepositoryPort.out-port.js';
 import { STATUS_NESTED_GIT_ARG } from '@fleet/hostd-protocol';
-import { checkCloneConfigTrusted, nestedRepositoryState, pinnedLocalGitArgv } from './GitClonePinning.helper.js';
+import { checkCloneConfigTrusted, nestedRepositoryState, pinnedLocalGitArgv, pinnedRemoteGitArgv } from './GitClonePinning.helper.js';
 import {
   LANE_GIT_TIMEOUT_MS,
   LANE_LEFTOVER_MINUTES,
@@ -37,6 +37,7 @@ import {
 } from './LaneRepositoryGit.helper.js';
 
 const CHECKOUT_TIMEOUT_MS = 300_000;
+const FETCH_TIMEOUT_MS = 120_000;
 const MAIN_REF = 'refs/remotes/origin/main';
 const COMMITTER_KEYS = '^(user|author|committer)\\.(name|email)$';
 
@@ -47,6 +48,20 @@ const SWEEP_ARGV = (folder: string, prefix: string): string[] => [
 ];
 const BORROW_SCRIPT =
   'printf "%s\\n" "$2" > "$1/objects/info/alternates" || exit 1; if [ -e "$3" ]; then cp -- "$3" "$1/shallow"; fi';
+
+/** The start of the name a lane folder has while its removal reads it once more. */
+export const heldPrefix = (lanePath: string): string => `.fleet-held-${laneKey(lanePath)}-`;
+
+/** The names next to the lane path under which a stopped removal left the lane folder. */
+export async function heldFolders(executor: CommandExecutorPort, { parent, path }: LanePath): Promise<readonly string[]> {
+  const argv = ['find', parent, '-mindepth', '1', '-maxdepth', '1', '-name', `${heldPrefix(path)}*`, '-print'];
+  const listed = await succeed(executor, argv, 'set-aside-read');
+  return listed
+    .split('\n')
+    .filter((line) => line !== '')
+    .map((line) => line.slice(line.lastIndexOf('/') + 1))
+    .sort((a, b) => a.localeCompare(b));
+}
 
 /** Let the git folder use the clone's objects and know which of its commits have no parents there. */
 export async function borrowHistory(executor: CommandExecutorPort, gitDir: string, clone: CloneFolders): Promise<void> {
@@ -211,6 +226,35 @@ async function checkHead(
   await checkHistory(executor, limits, target.clonePath, { baseCommit: target.baseCommit, commit: headCommit });
 }
 
+/**
+ * What the base commit is in the clone. The caller may have read it from the forge only, so a clone that does not have
+ * it fetches its own `origin` once, as it does for a worktree. A fetch that fails leaves the answer as it was.
+ */
+async function baseTypeOf(executor: CommandExecutorPort, { clonePath, baseCommit }: CreateLaneRepositoryRequest): Promise<string | null> {
+  const type = await objectType(executor, clonePath, baseCommit, 'base');
+  if (type !== null) {
+    return type;
+  }
+  await answered(executor, pinnedRemoteGitArgv(clonePath, 'fetch', ['--quiet', 'origin']), 'base-fetch', { timeoutMs: FETCH_TIMEOUT_MS });
+  return objectType(executor, clonePath, baseCommit, 'base');
+}
+
+/** The clone must not hold another state of the lane's branch or base than the one the lane starts with. */
+function requireUsableRefs(
+  refs: Awaited<ReturnType<typeof readLaneRefs>>,
+  { baseCommit, headCommit }: CreateLaneRepositoryRequest,
+): void {
+  if (refs.tip !== undefined && refs.tip !== headCommit) {
+    throw refuse(headCommit === undefined ? 'branch-exists' : 'branch-moved');
+  }
+  if (refs.usedElsewhere) {
+    throw refuse('branch-in-use');
+  }
+  if (refs.kept !== undefined && refs.kept !== baseCommit) {
+    throw refuse('base-differs');
+  }
+}
+
 export async function createLaneRepository(
   executor: CommandExecutorPort,
   target: CreateLaneRepositoryRequest,
@@ -220,7 +264,7 @@ export async function createLaneRepository(
   await requireTrustedClone(executor, target);
   const lane = await physicalLanePath(executor, target);
   const clone = await readCloneFolders(executor, clonePath);
-  const type = await objectType(executor, clonePath, baseCommit, 'base');
+  const type = await baseTypeOf(executor, target);
   if (type !== 'commit') {
     throw refuse(type === null ? 'base-missing' : 'not-a-commit');
   }
@@ -235,16 +279,11 @@ export async function createLaneRepository(
     }
     throw refuse('path-exists-other');
   }
-  if (refs.tip !== undefined && refs.tip !== headCommit) {
-    throw refuse(headCommit === undefined ? 'branch-exists' : 'branch-moved');
+  if ((await heldFolders(executor, lane)).length > 0) {
+    throw refuse('lane-set-aside');
   }
-  if (refs.usedElsewhere) {
-    throw refuse('branch-in-use');
-  }
-  if (refs.kept !== undefined && refs.kept !== baseCommit) {
-    throw refuse('base-differs');
-  }
-  // The only writes to the clone. `create` makes only a ref that is not there yet, and both are made or none.
+  requireUsableRefs(refs, target);
+  // The only refs written to the clone, but for those of a fetch. `create` makes only a ref that is not there yet, and both are made or none.
   const missing = [
     ...(refs.kept === undefined ? [`create ${refs.keepRef} ${baseCommit}\n`] : []),
     ...(headCommit !== undefined && refs.tip === undefined ? [`create ${refs.branchRef} ${headCommit}\n`] : []),
