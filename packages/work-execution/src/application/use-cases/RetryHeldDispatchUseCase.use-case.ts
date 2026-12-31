@@ -52,7 +52,10 @@ export interface RetryHeldDispatchDependencies {
    * first call was lost, and a unit that became active or was held for another reason is `refused`.
    */
   readonly reissueRequest: (input: ReissueRequestInput) => Promise<'queued' | 'already-queued' | 'refused'>;
-  /** Raises one item per key and throws when it was not stored. */
+  /**
+   * Raises one item per key, and only while the unit is still held for the moved base; a unit whose hold has
+   * another reason by now gets none. Throws when the item was not stored.
+   */
   readonly raiseAttention: (input: RaiseAttentionInput) => Promise<void>;
   readonly mintRequestId: () => string;
 }
