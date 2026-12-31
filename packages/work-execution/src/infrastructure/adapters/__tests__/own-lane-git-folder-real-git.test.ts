@@ -92,6 +92,25 @@ describe.each(Object.keys(DAMAGE))('a lane repository with a git folder that is 
     expect(git(lane.outer, 'rev-parse', 'HEAD')).toBe(lane.outerHead);
   });
 
+  it('has no saved patch that matches it', async () => {
+    const lane = await laneBelowRepository();
+    const workspace = workspaceOf(lane);
+    const request = { ...place(lane), patchPath: path.join(lane.root, 'patch') };
+    expect(await workspace.preserveWorktreeEdits(request)).toMatchObject({ outcome: 'preserved' });
+    expect(await workspace.verifySavedPatch(request)).toBe(true);
+    expect(await workspace.verifySavedPatchExact(request)).toBe(true);
+    const saved = readFileSync(request.patchPath, 'utf8');
+    DAMAGE[damage]!(path.join(lane.lane, '.git'));
+    const { executor, commands } = watching();
+    const damaged = new WorkspaceAdapter({
+      executor, laneRecords: { listAttemptsByWorktreePath: async () => [storesFor(lane).attempt] },
+    });
+    expect(await damaged.verifySavedPatch(request)).toBe(false);
+    expect(await damaged.verifySavedPatchExact(request)).toBe(false);
+    expect(readFileSync(request.patchPath, 'utf8')).toBe(saved);
+    expect(commands.some((argv) => argv.includes('apply') || argv.includes('cmp'))).toBe(false);
+  });
+
   it('gives no answer for its patch, its diff check and its folder', async () => {
     const lane = await laneBelowRepository(damage);
     expect(await workspaceOf(lane).preserveWorktreeEdits({ ...place(lane), patchPath: path.join(lane.root, 'patch') })).toEqual({ outcome: 'refused', reason: 'git-refused' });

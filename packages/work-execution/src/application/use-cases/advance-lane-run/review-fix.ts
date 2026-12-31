@@ -469,6 +469,20 @@ async function changedPathsOf(
   }
 }
 
+/**
+ * The owned paths of the attempt's work order, for the scope rule: a finding on one of them is in scope, changed
+ * or not. An unwired store, a missing order, a malformed list or a throw is null (unknown), which keeps every
+ * finding in scope. Never throws.
+ */
+async function ownedPathsOf(ctx: AdvanceStepContext, attempt: AttemptRecord): Promise<readonly string[] | null> {
+  try {
+    const owned: unknown = (await ctx.deps.workOrderRepo?.findWorkOrderById(attempt.workOrderId))?.ownedPaths;
+    return Array.isArray(owned) && owned.every((path) => typeof path === 'string') ? (owned as string[]) : null;
+  } catch {
+    return null;
+  }
+}
+
 /** One out-of-scope recording through the port; false on any refusal or throw. */
 async function recordOutOfScopeFindings(
   ctx: AdvanceStepContext,
@@ -493,8 +507,8 @@ async function recordOutOfScopeFindings(
  * findings only; the receipt's `minor`/`nit` findings never block and are
  * never dispositioned. An unknown changed set or no out-of-scope blocking
  * finding leaves the `review-failed` mapping unchanged. When every blocking
- * finding is out of scope and the dispositions are recorded through the port,
- * the receipt journals `review-passed` with the fixed detail
+ * finding is out of scope (on a file the lane neither changed nor owns) and the
+ * dispositions are recorded through the port, the receipt journals `review-passed` with the fixed detail
  * `minor-only-findings` when in-scope minors remain on the receipt, else
  * `out-of-scope-findings` — a `refused` recording keeps `review-failed` (fail
  * closed). The detail is a fixed token; reviewer text is never copied into the
@@ -516,6 +530,7 @@ async function reviewScopeDispositionOf(
   const partition = partitionFindingsByScope(
     blocking.map((finding) => ({ findingId: finding.findingId, filePath: finding.filePath })),
     changed,
+    await ownedPathsOf(ctx, latest),
     latest.worktreePath,
     await trackedPathsOf(ctx, latest, head),
   );
@@ -2319,7 +2334,7 @@ function handoverFindingsOf(receipt: {
 }
 
 /**
- * Filter findings by finding state and lane changed-path scope. Drops any
+ * Filter findings by finding state and lane scope (the paths it changed or owns). Drops any
  * finding whose state is `out-of-scope`, and delegates the rest to the
  * domain scope partition.
  */
@@ -2332,7 +2347,7 @@ async function inScopeFindingsOf<T extends ReviewRequestFinding>(
 ): Promise<readonly T[]> {
   const active = findings.filter((finding) => finding.state !== 'out-of-scope');
   const tracked = await trackedPathsOf(ctx, prior, headCommit);
-  return partitionFindingsByScope(active, changedPaths, prior.worktreePath, tracked).inScope;
+  return partitionFindingsByScope(active, changedPaths, await ownedPathsOf(ctx, prior), prior.worktreePath, tracked).inScope;
 }
 
 /**
