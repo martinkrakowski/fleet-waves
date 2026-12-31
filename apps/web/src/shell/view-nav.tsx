@@ -1,8 +1,106 @@
 "use client";
 
+import type { ReactNode } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { closeDrawer } from "./drawer";
+
+function NavIcon({ children }: { children: ReactNode }) {
+  return (
+    <svg className="ic" viewBox="0 0 24 24" aria-hidden="true">
+      {children}
+    </svg>
+  );
+}
+
+const LanesIcon = () => (
+  <NavIcon>
+    <path d="M4 6h16" />
+    <path d="M4 12h10" />
+    <path d="M4 18h7" />
+  </NavIcon>
+);
+
+const ProjectsIcon = () => (
+  <NavIcon>
+    <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+  </NavIcon>
+);
+
+const ProgressIcon = () => (
+  <NavIcon>
+    <path d="M4 18h16" />
+    <path d="M7 14l4-4 3 3 5-6" />
+  </NavIcon>
+);
+
+const AttemptIcon = () => (
+  <NavIcon>
+    <path d="M8 5v14l11-7z" />
+  </NavIcon>
+);
+
+const TodoIcon = () => (
+  <NavIcon>
+    <path d="M4 6l2 2 4-4" />
+    <path d="M4 12l2 2 4-4" />
+    <path d="M4 18l2 2 4-4" />
+  </NavIcon>
+);
+
+const QuestionsIcon = () => (
+  <NavIcon>
+    <path d="M9 9a3 3 0 1 1 4 2.8c-.6.3-1 .8-1 1.5V14" />
+    <path d="M12 17.5v.01" />
+  </NavIcon>
+);
+
+const ConductorIcon = () => (
+  <NavIcon>
+    <circle cx="12" cy="12" r="8" />
+    <path d="M12 8v4l3 2" />
+  </NavIcon>
+);
+
+const ConsoleIcon = () => (
+  <NavIcon>
+    <path d="M4 5h16v14H4z" />
+    <path d="M7 9l3 3-3 3" />
+    <path d="M12 15h5" />
+  </NavIcon>
+);
+
+const SeatsIcon = () => (
+  <NavIcon>
+    <path d="M6 4v9a3 3 0 0 0 3 3h9" />
+    <path d="M6 16v4" />
+    <path d="M18 16v4" />
+    <path d="M10 9h8" />
+  </NavIcon>
+);
+
+const TokensIcon = () => (
+  <NavIcon>
+    <circle cx="8" cy="12" r="4" />
+    <path d="M12 12h9" />
+    <path d="M17 12v3" />
+    <path d="M20 12v2" />
+  </NavIcon>
+);
+
+const BriefIcon = () => (
+  <NavIcon>
+    <path d="M7 3h7l4 4v14H7z" />
+    <path d="M14 3v4h4" />
+  </NavIcon>
+);
+
+const KnowledgeIcon = () => (
+  <NavIcon>
+    <path d="M12 3a6 6 0 0 1 3.5 10.8V16h-7v-2.2A6 6 0 0 1 12 3z" />
+    <path d="M9.5 19h5" />
+  </NavIcon>
+);
 
 // "sample" marks views that show sample data only; Lanes, Projects, Attempt and Questions read the API when configured.
 const VIEWS = [
@@ -10,138 +108,73 @@ const VIEWS = [
     href: "/lanes",
     label: "Lanes",
     sample: false,
-    icon: (
-      <svg className="ic" viewBox="0 0 24 24" aria-hidden="true">
-        <path d="M4 6h16" />
-        <path d="M4 12h10" />
-        <path d="M4 18h7" />
-      </svg>
-    ),
+    icon: <LanesIcon />,
   },
   {
     href: "/projects",
     label: "Projects",
     sample: false,
-    icon: (
-      <svg className="ic" viewBox="0 0 24 24" aria-hidden="true">
-        <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
-      </svg>
-    ),
+    icon: <ProjectsIcon />,
   },
   {
     href: "/progress",
     label: "Progress",
     sample: false,
-    icon: (
-      <svg className="ic" viewBox="0 0 24 24" aria-hidden="true">
-        <path d="M4 18h16" />
-        <path d="M7 14l4-4 3 3 5-6" />
-      </svg>
-    ),
+    icon: <ProgressIcon />,
   },
   {
     href: "/attempt",
     label: "Attempt",
     sample: false,
-    icon: (
-      <svg className="ic" viewBox="0 0 24 24" aria-hidden="true">
-        <path d="M8 5v14l11-7z" />
-      </svg>
-    ),
+    icon: <AttemptIcon />,
   },
   {
     href: "/todo",
     label: "To-do",
     sample: false,
-    icon: (
-      <svg className="ic" viewBox="0 0 24 24" aria-hidden="true">
-        <path d="M4 6l2 2 4-4" />
-        <path d="M4 12l2 2 4-4" />
-        <path d="M4 18l2 2 4-4" />
-      </svg>
-    ),
+    icon: <TodoIcon />,
   },
   {
     href: "/questions",
     label: "Questions",
     sample: false,
-    icon: (
-      <svg className="ic" viewBox="0 0 24 24" aria-hidden="true">
-        <path d="M9 9a3 3 0 1 1 4 2.8c-.6.3-1 .8-1 1.5V14" />
-        <path d="M12 17.5v.01" />
-      </svg>
-    ),
+    icon: <QuestionsIcon />,
   },
   {
     href: "/conductor",
     label: "Conductor",
     sample: false,
-    icon: (
-      <svg className="ic" viewBox="0 0 24 24" aria-hidden="true">
-        <circle cx="12" cy="12" r="8" />
-        <path d="M12 8v4l3 2" />
-      </svg>
-    ),
+    icon: <ConductorIcon />,
   },
   {
     href: "/console",
     label: "Console",
     sample: false,
-    icon: (
-      <svg className="ic" viewBox="0 0 24 24" aria-hidden="true">
-        <path d="M4 5h16v14H4z" />
-        <path d="M7 9l3 3-3 3" />
-        <path d="M12 15h5" />
-      </svg>
-    ),
+    icon: <ConsoleIcon />,
   },
   {
     href: "/seats",
     label: "Seats",
     sample: false,
-    icon: (
-      <svg className="ic" viewBox="0 0 24 24" aria-hidden="true">
-        <path d="M6 4v9a3 3 0 0 0 3 3h9" />
-        <path d="M6 16v4" />
-        <path d="M18 16v4" />
-        <path d="M10 9h8" />
-      </svg>
-    ),
+    icon: <SeatsIcon />,
   },
   {
     href: "/tokens",
     label: "Tokens",
     sample: false,
-    icon: (
-      <svg className="ic" viewBox="0 0 24 24" aria-hidden="true">
-        <circle cx="8" cy="12" r="4" />
-        <path d="M12 12h9" />
-        <path d="M17 12v3" />
-        <path d="M20 12v2" />
-      </svg>
-    ),
+    icon: <TokensIcon />,
   },
   {
     href: "/brief",
     label: "Brief",
     sample: false,
-    icon: (
-      <svg className="ic" viewBox="0 0 24 24" aria-hidden="true">
-        <path d="M7 3h7l4 4v14H7z" />
-        <path d="M14 3v4h4" />
-      </svg>
-    ),
+    icon: <BriefIcon />,
   },
   {
     href: "/knowledge",
     label: "Knowledge",
     sample: true,
-    icon: (
-      <svg className="ic" viewBox="0 0 24 24" aria-hidden="true">
-        <path d="M12 3a6 6 0 0 1 3.5 10.8V16h-7v-2.2A6 6 0 0 1 12 3z" />
-        <path d="M9.5 19h5" />
-      </svg>
-    ),
+    icon: <KnowledgeIcon />,
   },
 ];
 
