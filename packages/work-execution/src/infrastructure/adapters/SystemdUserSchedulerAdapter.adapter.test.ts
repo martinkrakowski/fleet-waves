@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import {
   existsSync,
   mkdtempSync,
@@ -22,7 +23,10 @@ import {
   SHADOW_RECORD_DAY_SERVICE_UNIT_KEY,
   SHADOW_RECORD_DAY_TIMER_UNIT_KEY,
 } from '../../application/ports/out/DaemonSchedulerPort.out-port.js';
-import { SystemdUserSchedulerAdapter } from './SystemdUserSchedulerAdapter.adapter.js';
+import {
+  SCHEDULER_LOCK_FILE,
+  SystemdUserSchedulerAdapter,
+} from './SystemdUserSchedulerAdapter.adapter.js';
 
 const SERVICE_TEXT = '[Service]\nType=oneshot\n';
 const TIMER_TEXT = '[Timer]\nOnBootSec=60s\n';
@@ -41,6 +45,103 @@ function makeTempDir(): string {
   const directory = mkdtempSync(path.join(tmpdir(), 'fleet-daemon-adapter-'));
   createdDirs.push(directory);
   return directory;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * The child that holds the unit directory's lock: it takes the lock file the
+ * way the shared lock takes one (an exclusive create), names its holder the
+ * way the shared lock names one, and keeps the lock until the release file
+ * appears. Its three arguments are the lock, the ready file and the release
+ * file.
+ */
+const LOCK_HOLDER_SCRIPT = `
+import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { hostname } from 'node:os';
+
+const lockPath = process.argv[1];
+const readyPath = process.argv[2];
+const releasePath = process.argv[3];
+const host = hostname().replace(/[^A-Za-z0-9.]/g, '_').slice(0, 64) || 'host';
+let bootId = '';
+try {
+  bootId = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+} catch {
+  bootId = '';
+}
+const token = JSON.stringify({
+  pid: process.pid,
+  nonce: '0123456789abcdef',
+  time: Date.now(),
+  host,
+  ...(bootId ? { bootId } : {}),
+});
+const handle = openSync(lockPath, 'wx', 0o600);
+writeSync(handle, token);
+closeSync(handle);
+writeFileSync(readyPath, 'ready');
+const timer = setInterval(() => {
+  if (!existsSync(releasePath)) return;
+  clearInterval(timer);
+  try {
+    unlinkSync(lockPath);
+  } catch {
+    // The lock is already gone.
+  }
+  process.exit(0);
+}, 10);
+`;
+
+interface LockHolder {
+  /** The file the child writes once it holds the lock. */
+  readonly readyPath: string;
+  /** Let the child give the lock back. */
+  release(): void;
+  /** Let the child give the lock back and end it. */
+  stop(): void;
+}
+
+/** Start a child process that holds the unit directory's lock. */
+function startLockHolder(dir: string): LockHolder {
+  const readyPath = path.join(dir, 'holder.ready');
+  const releasePath = path.join(dir, 'holder.release');
+  const child = spawn(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      LOCK_HOLDER_SCRIPT,
+      path.join(dir, SCHEDULER_LOCK_FILE),
+      readyPath,
+      releasePath,
+    ],
+    { stdio: ['ignore', 'ignore', 'inherit'] },
+  );
+  const release = (): void => {
+    writeFileSync(releasePath, 'release', 'utf8');
+  };
+  return {
+    readyPath,
+    release,
+    stop: () => {
+      release();
+      child.kill();
+    },
+  };
+}
+
+/** Wait until the child process has taken the lock. */
+async function waitForFile(target: string, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!existsSync(target)) {
+    if (Date.now() > deadline) {
+      throw new Error('the lock holder did not take the lock');
+    }
+    await delay(10);
+  }
 }
 
 describe('SystemdUserSchedulerAdapter', () => {
@@ -489,5 +590,109 @@ describe('SystemdUserSchedulerAdapter', () => {
     }
     expect(existsSync(serviceTarget)).toBe(false);
     expect(existsSync(path.join(dir, DRIVER_TIMER_UNIT_KEY))).toBe(false);
+  });
+
+  it('waits for the lock another process holds before it writes the driver pair', async () => {
+    const dir = makeTempDir();
+    const holder = startLockHolder(dir);
+    try {
+      await waitForFile(holder.readyPath);
+      const adapter = new SystemdUserSchedulerAdapter({ unitDir: dir });
+      let settled = false;
+      const writing = adapter.write({
+        service: SERVICE_TEXT,
+        timer: TIMER_TEXT,
+        unit: 'driver',
+      });
+      void writing.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+        },
+      );
+      // The other process still holds the lock: the pair is not written and
+      // the write has not answered.
+      await delay(200);
+      expect(settled).toBe(false);
+      expect(existsSync(path.join(dir, DRIVER_SERVICE_UNIT_KEY))).toBe(false);
+      expect(existsSync(path.join(dir, DRIVER_TIMER_UNIT_KEY))).toBe(false);
+      // The lock is given back: the write goes on and answers its pair.
+      holder.release();
+      await expect(writing).resolves.toEqual({
+        service: 'written',
+        timer: 'written',
+      });
+      expect(existsSync(path.join(dir, DRIVER_SERVICE_UNIT_KEY))).toBe(true);
+      expect(existsSync(path.join(dir, DRIVER_TIMER_UNIT_KEY))).toBe(true);
+      // The lock is released with the operation: the operator's unit
+      // directory keeps no stray file.
+      expect(existsSync(path.join(dir, SCHEDULER_LOCK_FILE))).toBe(false);
+    } finally {
+      holder.stop();
+    }
+  });
+
+  it('answers unreadable for the pair when another process keeps the lock', async () => {
+    const dir = makeTempDir();
+    const holder = startLockHolder(dir);
+    try {
+      await waitForFile(holder.readyPath);
+      const adapter = new SystemdUserSchedulerAdapter({
+        unitDir: dir,
+        lockTimeoutMs: 250,
+      });
+      await expect(
+        adapter.write({
+          service: SERVICE_TEXT,
+          timer: TIMER_TEXT,
+          unit: 'driver',
+        }),
+      ).resolves.toEqual({ service: 'unreadable', timer: 'unreadable' });
+      // Nothing was written: the pair is never half a pair.
+      expect(existsSync(path.join(dir, DRIVER_SERVICE_UNIT_KEY))).toBe(false);
+      expect(existsSync(path.join(dir, DRIVER_TIMER_UNIT_KEY))).toBe(false);
+    } finally {
+      holder.stop();
+    }
+  });
+
+  it('waits for the lock another process holds before it removes the driver pair', async () => {
+    const dir = makeTempDir();
+    const adapter = new SystemdUserSchedulerAdapter({ unitDir: dir });
+    await adapter.write({
+      service: SERVICE_TEXT,
+      timer: TIMER_TEXT,
+      unit: 'driver',
+    });
+    const holder = startLockHolder(dir);
+    try {
+      await waitForFile(holder.readyPath);
+      let settled = false;
+      const removing = adapter.remove('driver');
+      void removing.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+        },
+      );
+      await delay(200);
+      expect(settled).toBe(false);
+      // The pair is still whole while the other process holds the lock.
+      expect(existsSync(path.join(dir, DRIVER_SERVICE_UNIT_KEY))).toBe(true);
+      expect(existsSync(path.join(dir, DRIVER_TIMER_UNIT_KEY))).toBe(true);
+      holder.release();
+      await expect(removing).resolves.toEqual({
+        service: 'absent',
+        timer: 'absent',
+      });
+      expect(existsSync(path.join(dir, DRIVER_SERVICE_UNIT_KEY))).toBe(false);
+      expect(existsSync(path.join(dir, DRIVER_TIMER_UNIT_KEY))).toBe(false);
+    } finally {
+      holder.stop();
+    }
   });
 });
