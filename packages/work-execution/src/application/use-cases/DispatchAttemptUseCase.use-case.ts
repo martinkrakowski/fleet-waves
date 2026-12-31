@@ -56,7 +56,11 @@ import {
 } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type { ExecutionObservationPort } from '../ports/out/ExecutionObservationPort.out-port.js';
-import type { ExecutionRunnerPort, WorktreeRunRef } from '../ports/out/ExecutionRunnerPort.out-port.js';
+import type {
+  ExecutionRunnerPort,
+  StartRunnerSessionResult,
+  WorktreeRunRef,
+} from '../ports/out/ExecutionRunnerPort.out-port.js';
 import type { ProcessTreeTerminationPort } from '../ports/out/ProcessTreeTerminationPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
 import type {
@@ -70,7 +74,11 @@ import type { SpendBudgetPort } from '../ports/out/SpendBudgetPort.out-port.js';
 import type { LaneDiffCheckPort, LaneDiffCommitRangeResult } from '../ports/out/LaneDiffCheckPort.out-port.js';
 import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
-import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
+import {
+  isCalendarDateTime,
+  readBoundedDenseArray,
+  snapshotPlainDataRecord,
+} from '../../domain/plain-record-reads.js';
 
 export interface DispatchAttemptDependencies {
   readonly workOrderRepo: WorkOrderRepositoryPort;
@@ -436,6 +444,35 @@ function effectiveSeatFields(
   }
   const inherited = tools.brief === 'opencode' ? assignment : {};
   return { agent: override.agent ?? inherited.agent, variant: override.variant ?? inherited.variant };
+}
+
+/** The longest expiry text accepted; the pattern's longest match is 35 characters. */
+const SEAT_OVERRIDE_EXPIRY_MAX_LENGTH = 40;
+const SEAT_OVERRIDE_EXPIRY_PATTERN =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+/** A bounded, zoned ISO-8601 text that names a real calendar instant. */
+function isValidSeatOverrideExpiry(value: string): boolean {
+  return (
+    value.length <= SEAT_OVERRIDE_EXPIRY_MAX_LENGTH
+    && SEAT_OVERRIDE_EXPIRY_PATTERN.test(value)
+    && isCalendarDateTime(value)
+    && !Number.isNaN(Date.parse(value))
+  );
+}
+
+/** The two start outcomes a failed dispatch records: refused or runner-unavailable. */
+type FailedStartResult = Extract<
+  StartRunnerSessionResult,
+  { readonly outcome: 'refused' | 'runner-unavailable' }
+>;
+
+/** The stop reason a failed start records: the runner's own typed reason first. */
+function stopReasonForFailedStart(startResult: FailedStartResult): StopReasonValue {
+  if (startResult.outcome === 'runner-unavailable') {
+    return startResult.reason === 'model-missing' ? 'model-missing' : 'runner-unavailable';
+  }
+  return startResult.reasonClass ?? classifyRunnerRefusal(startResult.reason);
 }
 
 export class DispatchAttemptUseCase implements DispatchAttemptPort {
@@ -957,6 +994,12 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       if (!seatOverride.expiresAtIso || seatOverride.expiresAtIso.trim() === '') {
         return { outcome: 'refused', reason: 'Seat override requires an explicit expiresAtIso timestamp' };
       }
+      if (!isValidSeatOverrideExpiry(seatOverride.expiresAtIso)) {
+        return {
+          outcome: 'refused',
+          reason: 'Seat override expiresAtIso must be a calendar-valid zoned ISO-8601 instant',
+        };
+      }
       const expiresMs = Date.parse(seatOverride.expiresAtIso);
       const nowMs = Date.parse(nowIso);
       if (Number.isNaN(expiresMs) || expiresMs <= nowMs) {
@@ -1330,10 +1373,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       return { outcome: 'blocked', attempt: blockedAttempt, reason: startResult.reason };
     }
 
-    const stopReason: StopReasonValue =
-      startResult.outcome === 'runner-unavailable'
-        ? 'runner-unavailable'
-        : (startResult.reasonClass ?? classifyRunnerRefusal(startResult.reason));
+    const stopReason: StopReasonValue = stopReasonForFailedStart(startResult);
     const cancelledAttempt: AttemptRecord = {
       ...dispatchingAttempt,
       revision: nextAttemptRevision(dispatchingAttempt),
