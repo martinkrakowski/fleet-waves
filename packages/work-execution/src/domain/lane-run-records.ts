@@ -217,7 +217,7 @@ export const LANE_RUN_PARK_REASONS = [
   'second-review-unavailable', // CB21: acceptance needs a second review of a clean large diff and no other eligible reviewer seat exists
   'intent-key-spent',    // CB26: a step's intent key was refused duplicate-key on several consecutive passes; the key can never be re-appended
   'stale-base',          // CRI C6: the reviewer's workspace base is not the run's recorded base on two consecutive reviews of one head
-  'ci-unreadable',       // CB16: the head's CI state read `unknown` on too many consecutive passes; the forge read itself is broken
+  'ci-unreadable',       // CB16: the head's CI state read `unknown` on too many consecutive passes, or the forge named nothing that failed when a CI fix round was prepared
   'diff-too-large',      // a required reviewer role has no seat that can take the collected head's review prompt; parked right after collect
   'receive-refused',     // the collected head was not received into the clone; the qualifier is the LaneReceiveRefusal
 ] as const;

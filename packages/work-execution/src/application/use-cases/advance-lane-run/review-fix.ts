@@ -3303,28 +3303,29 @@ async function fixPrepareGateReviewFindingsStep(
 }
 
 /**
- * CB41: the CI-fix round's brief lists the forge's quality issues (rule, file, line, message) read at the
- * failed head through `CiFailureDetailsPort`. Bounded, screened text that is rendered as data and never
- * executed. Only the CI-fix round reads the forge; an unwired port, a throw or an empty list adds nothing,
- * and the brief keeps its bare `ci-failed` fix.
+ * CB41: the brief of every fix round a CI failure opened lists what failed at that head, read through
+ * `CiFailureDetailsPort`: the quality issues (rule, file, line, message) and the names of the other failed checks.
+ * Bounded, screened text that is rendered as data and never executed. An empty list means the forge named nothing;
+ * null means the question does not arise: the round has another cause, or the port is not wired.
  */
 async function fixPrepareCiIssuesStep(
   shared: FixPrepareWired,
   context: FixPrepareContext,
-): Promise<readonly HandoverFinding[]> {
+): Promise<readonly HandoverFinding[] | null> {
   const port = shared.ctx.deps.ciFailureDetails;
-  if (
-    port === undefined ||
-    shared.gathered.facts.ciFixRound !== true ||
-    context.failure.reasonCode !== 'ci-failed' ||
-    !isArtifactBearing(context.prior)
-  ) {
-    return [];
+  if (port === undefined || context.failure.reasonCode !== 'ci-failed' || !isArtifactBearing(context.prior)) {
+    return null;
   }
   const headSha = context.prior.artifacts.headCommit;
   try {
     const details = await port.readHeadCiFailureDetails({ headSha });
-    return details.headSha === headSha ? ciIssueFindingsOf(details.issues) : [];
+    if (details.headSha !== headSha) {
+      return [];
+    }
+    const failedChecks = (details.failedChecks ?? []).map((name) => (
+      { rule: name, filePath: null, line: null, message: 'this check failed' }
+    ));
+    return ciIssueFindingsOf([...failedChecks, ...details.issues]);
   } catch {
     return [];
   }
@@ -3670,6 +3671,10 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
     return gateFindings.result;
   }
   const ciIssues = await fixPrepareCiIssuesStep(wired, context);
+  if (ciIssues?.length === 0) {
+    // Nothing names what failed, so a round would only spend a seat; a resume reads the forge again.
+    return performPark(wired.ctx, wired.record, 'ci-unreadable', null, wired.gathered.facts.state, wired.request);
+  }
   // A gate failing only in unowned tests gets one round; a second such failure parks.
   const outside = context.failure.source === 'gate' && context.failure.reasonCode !== 'ci-failed'
     ? await outsideOwnedGateOf(wired.ctx, wired.record, context.prior, wired.gathered.attemptRecords)
@@ -3678,7 +3683,7 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
     return parkFailingOutsideOwned(wired.ctx, wired.record, outside.spent, wired.gathered.facts.state, wired.request);
   }
   const findings = relativeWorktreeFindingsOf(
-    [...review.value, ...gateFindings.value, ...ciIssues],
+    [...review.value, ...gateFindings.value, ...(ciIssues ?? [])],
     context.prior.worktreePath,
   );
   const proof = await fixPrepareProofCommandsStep(wired, context, verified.value.manifest, gate.value, findings);

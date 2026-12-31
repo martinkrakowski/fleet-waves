@@ -8,6 +8,8 @@
  * cancelled, stale, timed-out or unreadable context, a failing status context, a truncated page or a context
  * not on the allowlist reads `unknown` (a complete failed non-allowlisted check run reads `other`), and either
  * parks as before.
+ * A read without a pull request number lists what failed so far whatever the class: the issues of the failed quality
+ * checks and the names of the other red checks, both from the same rollup, also while other checks still run.
  * `rerunFailedJobsOnce` is the one write: it asks the forge to rerun the failed jobs of a completed first attempt.
  * When the request names a positive-integer pull request and the class is `quality-only` or `pending`, the answer
  * also says whether a failing quality check is required there, and whether its annotations hit lines the pull
@@ -26,6 +28,7 @@ import { createCodec } from '@fleet/shared';
 import type { GhInvocationResult } from './ForgeActionAdapter.adapter.js';
 import { isValidRepositorySegment } from './gh-repository-ref.js';
 import {
+  MAX_CI_FAILED_CHECKS,
   MAX_CI_QUALITY_ISSUES,
   type CiFailureClass,
   type CiFailureDetailsPort,
@@ -637,6 +640,15 @@ async function collectQualityIssues(
   return issues.slice(0, MAX_CI_QUALITY_ISSUES);
 }
 
+/** The names of the red contexts that are not a failed quality check: cleaned, without repeats, bounded. */
+function failedCheckNamesOf(contexts: readonly ContextFact[], isQuality: (context: ContextFact) => boolean): readonly string[] {
+  const names = contexts
+    .filter((context) => context.red && !(context.failed && isQuality(context)))
+    .map((context) => cleanText(context.name, MAX_RULE_CHARS))
+    .filter((name) => name !== '');
+  return [...new Set(names)].slice(0, MAX_CI_FAILED_CHECKS);
+}
+
 /** The only failed conditions that rate the pull request's new code without annotating a line. */
 const RATING_CONDITIONS: ReadonlySet<string> = new Set([
   'Maintainability Rating on New Code',
@@ -992,26 +1004,28 @@ export class CiFailureDetailsAdapter implements CiFailureDetailsPort {
         return unknown;
       }
       const classification = classifyContexts(read.contexts, isQuality);
+      const failedQuality = read.contexts.filter((context) => context.failed && isQuality(context));
+      if (!asksAboutPullRequest) {
+        const failedChecks = failedCheckNamesOf(read.contexts, isQuality);
+        const issues = await collectQualityIssues(failedQuality, runGh, owner, repo, timeoutMs);
+        return { headSha, failureClass: classification, issues, ...(failedChecks.length > 0 ? { failedChecks } : {}) };
+      }
       if (classification !== 'quality-only' && classification !== 'pending') {
         return { headSha, failureClass: classification, issues: [] };
       }
-      const failedQuality = read.contexts.filter((context) => context.failed && isQuality(context));
       classified = { classification, issues: [] };
       const issues =
         classification === 'pending'
           ? []
-          : await collectQualityIssues(read.contexts.filter((context) => context.failed), runGh, owner, repo, timeoutMs);
+          : await collectQualityIssues(failedQuality, runGh, owner, repo, timeoutMs);
       classified = { classification, issues };
-      if (!asksAboutPullRequest) {
-        return { headSha, failureClass: classification, issues };
-      }
       if (pullRequest === null) {
         return { headSha, failureClass: classification, issues, qualityOnChangedLines: 'unknown', qualityCheckRequired: 'unknown' };
       }
       const qualityOnChangedLines = await qualityOnChangedLinesOf(failedQuality, runGh, owner, repo, pullRequest, timeoutMs);
       return { headSha, failureClass: classification, issues, qualityOnChangedLines, qualityCheckRequired: qualityCheckRequiredOf(failedQuality) };
     } catch {
-      if (classified !== null && asksAboutPullRequest) {
+      if (classified !== null) {
         return {
           headSha,
           failureClass: classified.classification,

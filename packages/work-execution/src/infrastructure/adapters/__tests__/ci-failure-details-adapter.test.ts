@@ -32,6 +32,11 @@ function adapterOver(contexts: { exitCode: number; stdout: string }, annotations
 }
 
 const unknown = (headSha: string = HEAD) => ({ headSha, failureClass: 'unknown', issues: [] });
+const sonarIssue = { rule: SONAR, filePath: null, line: null, message: 'the check failed' };
+/** An unknown class beside a failed quality check, with the names of the other red checks. */
+const unknownNaming = (...failedChecks: string[]) => ({
+  headSha: HEAD, failureClass: 'unknown', issues: [sonarIssue], ...(failedChecks.length > 0 ? { failedChecks } : {}),
+});
 
 describe('CiFailureDetailsAdapter', () => {
   it('lists the annotated issues of a failing allowlisted quality check as quality-only', async () => {
@@ -61,11 +66,39 @@ describe('CiFailureDetailsAdapter', () => {
     expect(details.issues).toEqual([{ rule: 'Quality gate', filePath: null, line: null, message: 'D Reliability Rating on New Code' }]);
   });
 
-  it('a failed test check beside the quality check is other, with no annotation read', async () => {
+  it('a failed test check beside the quality check is other; only a read without a pull request names both', async () => {
     const calls: Call[] = [];
-    const adapter = adapterOver(rollup([run('ci', 'FAILURE'), sonar()]), undefined, calls);
-    expect(await adapter.readHeadCiFailureDetails({ headSha: HEAD })).toEqual({ headSha: HEAD, failureClass: 'other', issues: [] });
+    const adapter = adapterOver(rollup([run('ci', 'FAILURE'), run('ok', 'SUCCESS'), sonar()]), undefined, calls);
+    expect(await adapter.readHeadCiFailureDetails({ headSha: HEAD, pullRequestNumber: 7 })).toEqual({ headSha: HEAD, failureClass: 'other', issues: [] });
     expect(calls).toHaveLength(1);
+    expect(await adapter.readHeadCiFailureDetails({ headSha: HEAD })).toEqual({
+      headSha: HEAD, failureClass: 'other', issues: [sonarIssue], failedChecks: ['ci'],
+    });
+  });
+
+  it('cleans, bounds and de-duplicates the names of the failed checks', async () => {
+    const named = await adapterOver(rollup([run('te\u202Est\n(a)', 'FAILURE'), run('test (a)', 'FAILURE'), run('\u200B', 'FAILURE'), run('n'.repeat(200), 'FAILURE')]))
+      .readHeadCiFailureDetails({ headSha: HEAD });
+    expect(named.failedChecks).toEqual(['test (a)', 'n'.repeat(80)]);
+    const many = await adapterOver(rollup(Array.from({ length: 30 }, (_, index) => run(`job ${index}`, 'FAILURE')))).readHeadCiFailureDetails({ headSha: HEAD });
+    expect(many.failedChecks).toHaveLength(20);
+  });
+
+  it('lists the annotated issues while other checks still run, with the title as the rule', async () => {
+    const path = 'packages/work-execution/src/application/use-cases/ReconcileAttemptUseCase.use-case.ts';
+    const title = 'Extract this nested ternary operation into an independent statement.';
+    const link = (key: string) => `\nSee more on https://sonarcloud.io/project/issues?id=example_project&issues=${key}&open=${key}&pullRequest=7`;
+    const annotation = (line: number, key: string) => ({
+      path, blob_href: `https://github.com/o/r/blob/${HEAD}/${path}`, start_line: line, start_column: null, end_line: line, end_column: null,
+      annotation_level: 'warning', title, message: link(key), raw_details: null,
+    });
+    const annotations = { exitCode: 0, stdout: JSON.stringify([annotation(1305, 'AaLL3FLT4LD1jJyX0dW_'), annotation(1108, 'AaLL3FLT4LD1jJyX0dW-')]) };
+    const details = await adapterOver(rollup([run('check', 'SUCCESS'), run('build', 'SKIPPED'), run('build-test', null), run('e2e', null), sonar()]), annotations)
+      .readHeadCiFailureDetails({ headSha: HEAD });
+    expect(details.failureClass).toBe('pending');
+    const findings = ciIssueFindingsOf(details.issues);
+    expect(findings.map(({ filePath, line }) => [filePath, line])).toEqual([[path, 1305], [path, 1108]]);
+    expect(findings.every(({ summary }) => summary.startsWith(`[${title}] See more on https://sonarcloud.io/`))).toBe(true);
   });
 
   it('a test job merely named like the quality check is not a quality check', async () => {
@@ -73,13 +106,13 @@ describe('CiFailureDetailsAdapter', () => {
     expect((await adapterOver(rollup([run('sonar-tests', 'FAILURE'), sonar()])).readHeadCiFailureDetails({ headSha: HEAD })).failureClass).toBe('other');
   });
 
-  it('a quality failure beside checks that still run is pending, with no annotation read', async () => {
-    const pending = { headSha: HEAD, failureClass: 'pending', issues: [] };
+  it('a quality failure beside checks that still run is pending', async () => {
+    const pending = { headSha: HEAD, failureClass: 'pending', issues: [sonarIssue] };
     for (const status of ['QUEUED', 'IN_PROGRESS', 'WAITING', 'PENDING', 'REQUESTED']) {
       const calls: Call[] = [];
       const adapter = adapterOver(rollup([run('e2e', null, { status }), run('ci', 'SUCCESS'), sonar()]), undefined, calls);
       expect(await adapter.readHeadCiFailureDetails({ headSha: HEAD }), status).toEqual(pending);
-      expect(calls).toHaveLength(1);
+      expect(calls).toHaveLength(2);
     }
     for (const state of ['PENDING', 'EXPECTED']) {
       const waiting = { __typename: 'StatusContext', context: 'legacy/ci', state };
@@ -88,21 +121,24 @@ describe('CiFailureDetailsAdapter', () => {
   });
 
   it('a running check beside a settled one that already rules out quality-only gives unknown', async () => {
-    for (const settled of [run('ci', 'FAILURE'), run('ci', 'CANCELLED'), run('ci', 'NEUTRAL'), { __typename: 'StatusContext', context: 'legacy/ci', state: 'ERROR' }]) {
-      expect(await adapterOver(rollup([run('e2e', null), settled, sonar()])).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
+    for (const [settled, names] of [
+      [run('ci', 'FAILURE'), ['ci']], [run('ci', 'CANCELLED'), ['ci']], [run('ci', 'NEUTRAL'), []],
+      [{ __typename: 'StatusContext', context: 'legacy/ci', state: 'ERROR' }, ['legacy/ci']],
+    ] as const) {
+      expect(await adapterOver(rollup([run('e2e', null), settled, sonar()])).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknownNaming(...names));
     }
     expect(await adapterOver(rollup([run('e2e', null), run('ci', 'SUCCESS')])).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
   });
 
   it('a failing status context or a cancelled test job gives unknown', async () => {
-    expect(await adapterOver(rollup([{ __typename: 'StatusContext', context: 'legacy/ci', state: 'FAILURE' }, sonar()])).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
+    expect(await adapterOver(rollup([{ __typename: 'StatusContext', context: 'legacy/ci', state: 'FAILURE' }, sonar()])).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknownNaming('legacy/ci'));
     for (const conclusion of ['CANCELLED', 'STALE', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE', 'SOMETHING_NEW', null]) {
-      expect(await adapterOver(rollup([run('ci', conclusion, { status: 'COMPLETED' }), sonar()])).readHeadCiFailureDetails({ headSha: HEAD }), String(conclusion)).toEqual(unknown());
+      expect(await adapterOver(rollup([run('ci', conclusion, { status: 'COMPLETED' }), sonar()])).readHeadCiFailureDetails({ headSha: HEAD }), String(conclusion)).toEqual(unknownNaming('ci'));
     }
   });
 
   it('a neutral check beside a failing quality check gives unknown', async () => {
-    expect(await adapterOver(rollup([run('tests', 'NEUTRAL'), sonar()])).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
+    expect(await adapterOver(rollup([run('tests', 'NEUTRAL'), sonar()])).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknownNaming());
   });
 
   it('a completed skipped check beside a failing quality check is quality-only, and only the failing check is listed', async () => {
@@ -132,7 +168,7 @@ describe('CiFailureDetailsAdapter', () => {
   });
 
   it('a skipped conclusion on a check that is not completed gives unknown', async () => {
-    expect(await adapterOver(rollup([run('ci', 'SKIPPED', { status: 'UNRECOGNISED' }), sonar()])).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
+    expect(await adapterOver(rollup([run('ci', 'SKIPPED', { status: 'UNRECOGNISED' }), sonar()])).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknownNaming());
   });
 
   it('parses mixed status contexts and check runs, reading only the failing quality run', async () => {
@@ -160,7 +196,7 @@ describe('CiFailureDetailsAdapter', () => {
     const details = await adapterOver(
       rollup([{ __typename: 'StatusContext', context: 'legacy/ci', state: 'FAILURE' }, sonar()]),
     ).readHeadCiFailureDetails({ headSha: HEAD });
-    expect(details).toEqual(unknown());
+    expect(details).toEqual(unknownNaming('legacy/ci'));
   });
 
   it('falls back to the check summary, then to the fixed message, when title and annotations are empty', async () => {

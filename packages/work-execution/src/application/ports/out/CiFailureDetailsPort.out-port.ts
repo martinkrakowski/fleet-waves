@@ -22,7 +22,8 @@ export interface ReadHeadCiFailureDetailsRequest {
   /**
    * Optional pull request number. When it is a positive safe integer and the head reads
    * `quality-only` or `pending`, the answer also carries `qualityOnChangedLines` and
-   * `qualityCheckRequired`; otherwise both stay absent.
+   * `qualityCheckRequired`; otherwise both stay absent. Without it the read is the one a fix round makes:
+   * it lists what failed so far whatever the class, also while other checks of the head still run.
    */
   readonly pullRequestNumber?: number;
 }
@@ -35,6 +36,11 @@ export interface HeadCiFailureDetails {
   readonly failureClass: CiFailureClass;
   /** At most `MAX_CI_QUALITY_ISSUES` issues, in the order the forge listed them. */
   readonly issues: readonly CiQualityIssue[];
+  /**
+   * The names of the failed checks that `issues` does not cover, at most `MAX_CI_FAILED_CHECKS`, bounded text and
+   * never an instruction. Present only on a read without a pull request number that found one.
+   */
+  readonly failedChecks?: readonly string[];
   /** Present only when the request named a pull request and the class is `quality-only` or `pending`. */
   readonly qualityOnChangedLines?: QualityOnChangedLines;
   /** Whether any failing quality check is required on that pull request; `unknown` when the forge did not answer. */
@@ -42,6 +48,7 @@ export interface HeadCiFailureDetails {
 }
 
 export const MAX_CI_QUALITY_ISSUES = 20;
+export const MAX_CI_FAILED_CHECKS = 20;
 
 /** The failed jobs of the head's required workflow are asked for once, at the exact head. */
 export interface RerunFailedJobsOnceRequest {

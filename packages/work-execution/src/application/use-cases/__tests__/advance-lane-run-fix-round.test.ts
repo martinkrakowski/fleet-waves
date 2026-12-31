@@ -4762,6 +4762,55 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
     }
   });
 
+  /** Advance a round-0 run over its recorded CI failure and into the prepare of its fix round. */
+  async function prepareAfterCiFailure(details: HeadCiFailureDetails) {
+    const built = await roundZeroHarness(details);
+    expect(await advance(built.harness)).toMatchObject({ outcome: 'acted', step: 'ci', key: ciKeyAtRound(0), reasonCode: 'ci-failed' });
+    return { ...built, prepared: await advance(built.harness) };
+  }
+
+  it('the brief of an ordinary fix round lists the quality issues, also while other checks still run', async () => {
+    for (const failureClass of ['quality-only', 'pending'] as const) {
+      const { harness, detailReads, prepared } = await prepareAfterCiFailure({
+        ...SONAR_ISSUES, failureClass, qualityOnChangedLines: 'some', qualityCheckRequired: true,
+      });
+      expect(prepared, failureClass).toMatchObject({ outcome: 'acted', step: 'prepare', key: prepareKey(1, 0, 2), reasonCode: 'prepared' });
+      expect(detailReads.at(-1)).toEqual({ headSha: COMMIT_A });
+      expect(harness.briefRequests[0]!.proseMarkdown).toContain('[major] src/ex.ts:12 — [typescript:S3776] Refactor this function');
+      expect(harness.fixRequests[0]!.numberedFixes.some((fix) => fix.includes('typescript:S3776'))).toBe(true);
+    }
+  });
+
+  it('the brief of an ordinary fix round names the failed checks that are not quality checks', async () => {
+    for (const failureClass of ['other', 'unknown'] as const) {
+      const { harness, prepared } = await prepareAfterCiFailure({
+        headSha: COMMIT_A, failureClass, issues: [], failedChecks: ['build-test', 'tests (cli)'],
+      });
+      expect(prepared, failureClass).toMatchObject({ outcome: 'acted', step: 'prepare', reasonCode: 'prepared' });
+      const prose = harness.briefRequests[0]!.proseMarkdown;
+      expect(prose).toContain('[build-test] this check failed');
+      expect(prose).toContain('[tests (cli)] this check failed');
+    }
+  });
+
+  it('parks instead of preparing a fix round when nothing names what failed, and a resume reads again', async () => {
+    const nothing: HeadCiFailureDetails = { headSha: COMMIT_A, failureClass: 'unknown', issues: [] };
+    const { harness, prepared } = await prepareAfterCiFailure(nothing);
+    expect(prepared).toEqual({ outcome: 'parked', reason: 'ci-unreadable', qualifier: null });
+    expect((await harness.runRepo.get(RUN_ID))?.parked).toMatchObject({ reason: 'ci-unreadable', parkedFrom: 'fixing' });
+    expect(harness.fixRequests).toHaveLength(0);
+    expect(harness.briefRequests).toHaveLength(0);
+    const moved = await prepareAfterCiFailure({ ...SONAR_ISSUES, headSha: 'e'.repeat(40) });
+    expect(moved.prepared).toEqual({ outcome: 'parked', reason: 'ci-unreadable', qualifier: null });
+
+    const run = (await harness.runRepo.get(RUN_ID))!;
+    const lease = { holderId: HOLDER, fence: 1, nowIso: LATER };
+    expect((await harness.deps.runRepo.save({ ...run, parked: null, revision: run.revision + 1 }, lease)).outcome).toBe('saved');
+    await conduct(harness, 'fixing', LATER);
+    Object.assign(harness.deps, { ciFailureDetails: { readHeadCiFailureDetails: async () => SONAR_ISSUES } });
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', reasonCode: 'prepared' });
+  });
+
   it('waits in round 0 while other checks still run after a non-required quality check fails with no findings on changed lines', async () => {
     const { harness } = await roundZeroHarness({ ...UNCHANGED_PASS, failureClass: 'pending' });
     expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'ci-pending' });
