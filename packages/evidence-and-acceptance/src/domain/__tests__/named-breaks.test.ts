@@ -40,6 +40,39 @@ function cleanBefore(overrides: Partial<NamedBreakRunObservation> = {}): NamedBr
   return { status: 'pass', namedTestOutcome: 'passed', otherTestsFailed: false, ...overrides };
 }
 
+/** A two-byte and a three-byte UTF-8 character, for the byte-limit tests. */
+const TWO_BYTE_CHAR = 'é';
+const THREE_BYTE_CHAR = '€';
+
+/** Prose of exactly `bytes` UTF-8 bytes, without touching the code-unit count. */
+function paddingOfBytes(bytes: number): string {
+  if (bytes === 0) {
+    return '';
+  }
+  if (bytes < 2) {
+    throw new Error('paddingOfBytes: at least two bytes are needed');
+  }
+  if (bytes % 2 === 0) {
+    return TWO_BYTE_CHAR.repeat(bytes / 2);
+  }
+  return THREE_BYTE_CHAR + TWO_BYTE_CHAR.repeat((bytes - 3) / 2);
+}
+
+/**
+ * A valid brief whose UTF-8 length is exactly `bytes`: the padding is prose
+ * before the section, so the document still parses when it is small enough.
+ */
+function validDocumentOfBytes(bytes: number): string {
+  const base = markdownWith([spec()]);
+  const heading = '## Named breaks';
+  const at = base.indexOf(heading);
+  // The inserted newline between the padding and the heading costs one byte.
+  const padding = paddingOfBytes(bytes - base.length - 1);
+  const document = `${base.slice(0, at)}${padding}\n${base.slice(at)}`;
+  expect(new TextEncoder().encode(document).length).toBe(bytes);
+  return document;
+}
+
 describe('parseNamedBreaks', () => {
   it('parses valid entries', () => {
     const result = parseNamedBreaks(markdownWith([spec()]));
@@ -56,8 +89,16 @@ describe('parseNamedBreaks', () => {
     expect(parseNamedBreaks('# Brief\n\nNo breaks here.\n')).toEqual({ ok: true, breaks: [] });
   });
 
-  it('answers an empty list for an empty section', () => {
-    expect(parseNamedBreaks('## Named breaks\n\nNothing.\n')).toEqual({ ok: true, breaks: [] });
+  it('refuses an empty section, because only an absent section answers an empty list', () => {
+    expect(parseNamedBreaks('## Named breaks\n\nNothing.\n')).toEqual({
+      ok: false,
+      reason: 'invalid-section',
+    });
+    expect(parseNamedBreaks('## Named breaks\n')).toEqual({ ok: false, reason: 'invalid-section' });
+  });
+
+  it('refuses a section whose block declares no break', () => {
+    expect(parseNamedBreaks(markdownWith([]))).toEqual({ ok: false, reason: 'invalid-section' });
   });
 
   it('refuses a section without a named-breaks block', () => {
@@ -162,6 +203,17 @@ describe('parseNamedBreaks', () => {
   it('refuses oversized input', () => {
     const md = `${'a'.repeat(NAMED_BREAK_MAX_TEXT_LENGTH + 1)}`;
     expect(parseNamedBreaks(md)).toEqual({ ok: false, reason: 'too-large' });
+  });
+
+  it('accepts a valid document of exactly the byte limit', () => {
+    const document = validDocumentOfBytes(NAMED_BREAK_MAX_TEXT_LENGTH);
+    expect(parseNamedBreaks(document)).toEqual({ ok: true, breaks: [spec()] });
+  });
+
+  it('refuses a valid document one byte over the UTF-8 limit', () => {
+    const document = validDocumentOfBytes(NAMED_BREAK_MAX_TEXT_LENGTH + 1);
+    expect(document.length).toBeLessThan(NAMED_BREAK_MAX_TEXT_LENGTH);
+    expect(parseNamedBreaks(document)).toEqual({ ok: false, reason: 'too-large' });
   });
 
   it('refuses non-string input without throwing', () => {

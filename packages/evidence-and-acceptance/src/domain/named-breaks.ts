@@ -446,6 +446,12 @@ function parseJsonArray(body: string): NamedBreakParseResult {
   if (!Array.isArray(parsed)) {
     return INVALID_ENTRY;
   }
+  if (parsed.length === 0) {
+    // A present section declares its breaks. An empty array is a section
+    // without breaks, not a section answering an empty list: only an absent
+    // section may answer one.
+    return INVALID_SECTION;
+  }
   if (parsed.length > NAMED_BREAK_MAX_ENTRIES) {
     return TOO_MANY_ENTRIES;
   }
@@ -468,12 +474,19 @@ interface FencedBlock {
   readonly body: string;
 }
 
+interface SectionScan {
+  /** Whether the markdown carries a `## Named breaks` heading. */
+  readonly found: boolean;
+  /** The fenced blocks inside that section, in document order. */
+  readonly blocks: readonly FencedBlock[];
+}
+
 /**
  * Extract the `## Named breaks` section's fenced blocks. `null` means the
- * markdown is malformed (unterminated fence or bad heading scan), while an
- * absent section yields an empty list.
+ * markdown is malformed (unterminated fence or a repeated heading); a scan
+ * without a section reports `found: false` and no blocks.
  */
-function extractSectionBlocks(markdown: string): FencedBlock[] | null {
+function extractSectionBlocks(markdown: string): SectionScan | null {
   const lines = markdown.split('\n');
   let inSection = false;
   let foundSection = false;
@@ -528,12 +541,14 @@ function extractSectionBlocks(markdown: string): FencedBlock[] | null {
   if (fenceMarker !== null) {
     return null;
   }
-  return blocks;
+  return { found: foundSection, blocks };
 }
 
 /**
- * Parse `## Named breaks` from untrusted markdown. An absent section answers an
- * empty list; every malformed or unsafe input is a typed refusal that never
+ * Parse `## Named breaks` from untrusted markdown. Only an absent section
+ * answers an empty list: a section that is present must hold exactly one
+ * `named-breaks` block declaring at least one break, so an empty section is a
+ * typed refusal like every other malformed or unsafe input. No refusal ever
  * echoes the input.
  */
 export function parseNamedBreaks(markdown: unknown): NamedBreakParseResult {
@@ -546,34 +561,18 @@ export function parseNamedBreaks(markdown: unknown): NamedBreakParseResult {
   if (byteLength(markdown) > NAMED_BREAK_MAX_TEXT_LENGTH) {
     return TOO_LARGE;
   }
-  const blocks = extractSectionBlocks(markdown);
-  if (blocks === null) {
+  const scan = extractSectionBlocks(markdown);
+  if (scan === null) {
     return INVALID_SECTION;
   }
-  if (blocks.length === 0) {
+  if (!scan.found) {
     return EMPTY_BREAKS;
   }
-  const namedBlocks = blocks.filter((block) => block.info === 'named-breaks');
-  if (namedBlocks.length === 0) {
-    // The heading was present only if there were blocks or heading detection
-    // said so; distinguish absent section from a section without a block by
-    // re-checking the heading.
-    return hasNamedBreaksHeading(markdown) ? INVALID_SECTION : EMPTY_BREAKS;
-  }
+  const namedBlocks = scan.blocks.filter((block) => block.info === 'named-breaks');
   if (namedBlocks.length !== 1) {
     return INVALID_SECTION;
   }
   return parseJsonArray(namedBlocks[0].body);
-}
-
-function hasNamedBreaksHeading(markdown: string): boolean {
-  for (const rawLine of markdown.split('\n')) {
-    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
-    if (line.trimEnd() === '## Named breaks') {
-      return true;
-    }
-  }
-  return false;
 }
 
 /**
