@@ -469,8 +469,8 @@ describe('the starting root of an extra-root pass', () => {
     const roots = [ROOT, LIB];
     const summary = completed(await run(host, { roots, nowMs: -1 }));
     expect(summary.roots).toBe(2);
-    expect(host.order).toHaveLength(2);
-    expect(new Set(host.order)).toEqual(new Set([ROOT.repository, LIB.repository]));
+    // Hour -1 of two roots starts at the second one.
+    expect(host.order).toEqual([LIB.repository, ROOT.repository]);
   });
 
   it('keeps the order of a single extra root', async () => {
