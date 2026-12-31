@@ -78,17 +78,20 @@ describe('outbox write safety', () => {
     expect(await written('payloadSummary')).toEqual(['dash', 'slash']);
   });
 
-  it('dot and dot-dot ids get the ~<digest16>.json digest form inside outboxDir', async () => {
-    const observedDir = join(root, 'observed');
+  it('dot and dot-dot notice ids get the ~<digest16>.json digest form inside outboxDir', async () => {
     const relay = new RelayTransportAdapter({ outboxDir });
-    const observations = new ObservationPublicationAdapter({ outboxDir: observedDir });
     for (const id of ['.', '..']) {
       await relay.deliverRelayNotice(notice(id));
-      await observations.publishObservationSnapshot(observation(id));
     }
-    const expected = [digestName('.', '.'), digestName('..', '..')].sort();
-    expect((await readdir(outboxDir)).sort()).toEqual(expected);
-    expect((await readdir(observedDir)).sort()).toEqual(expected);
+    expect((await readdir(outboxDir)).sort()).toEqual([digestName('.', '.'), digestName('..', '..')].sort());
+  });
+
+  it('dot and dot-dot observation ids return delivery-gap and write nothing', async () => {
+    const observations = new ObservationPublicationAdapter({ outboxDir });
+    for (const id of ['.', '..']) {
+      expect((await observations.publishObservationSnapshot(observation(id))).outcome).toBe('delivery-gap');
+    }
+    expect(await readdir(root)).toEqual([]);
   });
 
   it('an over-long safe id is shortened to a prefix and digest', async () => {

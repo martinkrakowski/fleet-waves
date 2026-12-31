@@ -203,6 +203,299 @@ describe('CiFailureDetailsAdapter', () => {
     const throwing = new CiFailureDetailsAdapter({ owner: 'o', repo: 'r', runGh: async () => { throw new Error('boom'); } });
     expect(await throwing.readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
   });
+
+  /** The summary as the quality check writes it: an icon before each condition, a link and an advert behind them. */
+  const summaryOf = (...conditions: readonly string[]): string =>
+    `Failed conditions  \n${conditions.map((name) => `![](https://example.invalid/failed.svg '') [${name}](https://example.invalid/issues?id=p&pullRequest=7&issueStatuses=OPEN,CONFIRMED) (required ≥ A)  \n`).join('')}  \n[See analysis details on SonarQube Cloud](https://example.invalid/dashboard?id=p&pullRequest=7)\n\n##   \n![](https://example.invalid/bulb.svg '') Catch issues before they fail your Quality Gate\n\n`;
+  const RATING_SUMMARY = summaryOf('B Maintainability Rating on New Code');
+  const DUPLICATION_SUMMARY =
+    'Quality gate failed.\nFailed conditions:\n* [12.5% Duplicated Lines on New Code](https://example.invalid/project) (required ≤ 3%)\n';
+  /** A patch whose hunk `@@ -39,2 +39,5 @@` keeps line 39 and adds exactly the new lines 40, 41 and 42. */
+  const DIFF_ADDING_40_TO_42 = '@@ -39,2 +39,5 @@\n kept\n-gone\n+forty\n+forty one\n+forty two\n';
+  const prFiles = (patch: string | null): { exitCode: number; stdout: string } => ({
+    exitCode: 0,
+    stdout: JSON.stringify([{ filename: 'src/foo.ts', ...(patch === null ? {} : { patch }) }]),
+  });
+
+  /** A stub transport that answers the rollup, the annotations and the pull request files pages separately. */
+  function prAdapterOver(
+    contexts: { exitCode: number; stdout: string },
+    annotations: { exitCode: number; stdout: string },
+    files: { exitCode: number; stdout: string },
+    calls: Call[] = [],
+  ): CiFailureDetailsAdapter {
+    return new CiFailureDetailsAdapter({
+      owner: 'o',
+      repo: 'r',
+      runGh: async (args) => {
+        calls.push(args);
+        if (args.includes('graphql')) {
+          return { ...contexts, stderr: '' };
+        }
+        const path = args.find((part) => part.startsWith('repos/')) ?? '';
+        return { ...(path.includes('/annotations') ? annotations : files), stderr: '' };
+      },
+    });
+  }
+
+  it('reports qualityOnChangedLines none and qualityCheckRequired false when every quality annotation lies outside PR changed lines and summary fails only on rating conditions', async () => {
+    const annotations = { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: 10, end_line: 10, title: 't', message: 'm' }]) };
+    const files = prFiles(DIFF_ADDING_40_TO_42);
+    const calls: Call[] = [];
+    const details = await prAdapterOver(
+      rollup([run('ci', 'SUCCESS'), sonar({ isRequired: false, summary: RATING_SUMMARY })]),
+      annotations,
+      files,
+      calls,
+    ).readHeadCiFailureDetails({ headSha: HEAD, pullRequestNumber: 7 });
+    expect(details.failureClass).toBe('quality-only');
+    expect(details.qualityOnChangedLines).toBe('none');
+    expect(details.qualityCheckRequired).toBe(false);
+    expect(calls[0]?.slice(-2)).toEqual(['-F', 'pr=7']);
+    expect(calls.some((call) => call.join(' ').includes('/pulls/7/files'))).toBe(true);
+    const pending = await prAdapterOver(
+      rollup([run('e2e', null), run('ci', 'SUCCESS'), sonar({ isRequired: false, summary: RATING_SUMMARY })]),
+      annotations,
+      files,
+    ).readHeadCiFailureDetails({ headSha: HEAD, pullRequestNumber: 7 });
+    expect(pending.failureClass).toBe('pending');
+    expect(pending.issues).toEqual([]);
+    expect(pending.qualityOnChangedLines).toBe('none');
+    expect(pending.qualityCheckRequired).toBe(false);
+  });
+
+  it('reports qualityOnChangedLines some when a quality annotation hits a line added in the PR diff', async () => {
+    const annotations = { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: 41, title: 't', message: 'm' }]) };
+    const details = await prAdapterOver(
+      rollup([run('ci', 'SUCCESS'), sonar({ isRequired: true, summary: RATING_SUMMARY })]),
+      annotations,
+      prFiles(DIFF_ADDING_40_TO_42),
+    ).readHeadCiFailureDetails({ headSha: HEAD, pullRequestNumber: 7 });
+    expect(details.failureClass).toBe('quality-only');
+    expect(details.qualityOnChangedLines).toBe('some');
+    expect(details.qualityCheckRequired).toBe(true);
+  });
+
+  it('fails closed to qualityOnChangedLines unknown when summary has non-rating failed conditions or annotations or PR files are unreadable, truncated, or unanchored', async () => {
+    const annotations = { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: 10, title: 't', message: 'm' }]) };
+    const files = prFiles(DIFF_ADDING_40_TO_42);
+    const over = (summary: string, annotationPage = annotations, filePage = files): Promise<{ qualityOnChangedLines?: string }> =>
+      prAdapterOver(rollup([run('ci', 'SUCCESS'), sonar({ isRequired: false, summary })]), annotationPage, filePage).readHeadCiFailureDetails({
+        headSha: HEAD,
+        pullRequestNumber: 7,
+      });
+    // (a) a non-rating failed condition
+    expect((await over(DUPLICATION_SUMMARY)).qualityOnChangedLines).toBe('unknown');
+    // (b) an empty summary, and one without a Failed conditions section
+    expect((await over('')).qualityOnChangedLines).toBe('unknown');
+    expect((await over('Quality gate failed for other reasons.')).qualityOnChangedLines).toBe('unknown');
+    // (c) the annotations call exits non-zero
+    expect((await over(RATING_SUMMARY, { exitCode: 1, stdout: '' })).qualityOnChangedLines).toBe('unknown');
+    // (d) the annotations page is empty
+    expect((await over(RATING_SUMMARY, { exitCode: 0, stdout: '[]' })).qualityOnChangedLines).toBe('unknown');
+    // (e) the PR files page has no patch for the annotated file
+    expect((await over(RATING_SUMMARY, annotations, prFiles(null))).qualityOnChangedLines).toBe('unknown');
+    // (f) the annotation is anchored at start_line 0
+    const zeroLine = { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: 0, title: 't', message: 'm' }]) };
+    expect((await over(RATING_SUMMARY, zeroLine)).qualityOnChangedLines).toBe('unknown');
+  });
+
+  it('fails closed to unknown on malformed annotation payloads, wrong types, array-like pages and non-boolean isRequired answers', async () => {
+    const files = prFiles(DIFF_ADDING_40_TO_42);
+    const over = (annotationPage: { exitCode: number; stdout: string }): Promise<{ qualityOnChangedLines?: string; qualityCheckRequired?: boolean | 'unknown' }> =>
+      prAdapterOver(rollup([run('ci', 'SUCCESS'), sonar({ isRequired: 'yes', summary: RATING_SUMMARY })]), annotationPage, files).readHeadCiFailureDetails({
+        headSha: HEAD,
+        pullRequestNumber: 7,
+      });
+    for (const page of [
+      { exitCode: 0, stdout: '{' },
+      { exitCode: 0, stdout: JSON.stringify({ 0: 'array-like', length: 1 }) },
+      { exitCode: 0, stdout: JSON.stringify([{ start_line: 10, title: 't', message: 'm' }]) },
+      { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: '10', title: 't', message: 'm' }]) },
+    ]) {
+      const details = await over(page);
+      expect(details.qualityOnChangedLines).toBe('unknown');
+      expect(details.qualityCheckRequired).toBe('unknown');
+    }
+    // a non-positive or non-integer pull request number fails closed the same way
+    for (const pullRequestNumber of [0, -1, 1.5]) {
+      const details = await prAdapterOver(rollup([sonar({ isRequired: false, summary: RATING_SUMMARY })]), { exitCode: 0, stdout: '[]' }, files).readHeadCiFailureDetails({
+        headSha: HEAD,
+        pullRequestNumber,
+      });
+      expect(details.failureClass).toBe('quality-only');
+      expect(details.qualityOnChangedLines).toBe('unknown');
+      expect(details.qualityCheckRequired).toBe('unknown');
+    }
+    // without a pull request number the answer keeps its old shape
+    const withoutPr = await adapterOver(rollup([sonar({ summary: RATING_SUMMARY })])).readHeadCiFailureDetails({ headSha: HEAD });
+    expect(withoutPr.failureClass).toBe('quality-only');
+    expect(withoutPr.issues).toHaveLength(1);
+    expect(withoutPr.qualityOnChangedLines).toBeUndefined();
+    expect(withoutPr.qualityCheckRequired).toBeUndefined();
+  });
+
+  it('fails closed on strict annotation and file payloads, unsafe hunk and annotation lines, duplicate entries and throws', async () => {
+    const files = prFiles(DIFF_ADDING_40_TO_42);
+    const over = (
+      annotationPage: { exitCode: number; stdout: string },
+      filePage = files,
+    ): Promise<{ failureClass: string; qualityOnChangedLines?: string; qualityCheckRequired?: boolean | 'unknown' }> =>
+      prAdapterOver(rollup([run('ci', 'SUCCESS'), sonar({ isRequired: false, summary: RATING_SUMMARY })]), annotationPage, filePage, []).readHeadCiFailureDetails({
+        headSha: HEAD,
+        pullRequestNumber: 7,
+      });
+    for (const annotation of [
+      { path: 'src/foo.ts', start_line: 10, extra: true },
+      { path: 'src/foo.ts', start_line: 10, constructor: 'x' },
+      { path: 'src/foo.ts', start_line: Number.MAX_SAFE_INTEGER + 1 },
+    ]) {
+      const page = { exitCode: 0, stdout: JSON.stringify([annotation]) };
+      expect((await over(page)).qualityOnChangedLines, JSON.stringify(annotation)).toBe('unknown');
+    }
+    for (const filePage of [
+      { exitCode: 0, stdout: JSON.stringify([{ filename: '../escape.ts', patch: DIFF_ADDING_40_TO_42 }]) },
+      { exitCode: 0, stdout: JSON.stringify([{ filename: 'src/foo.ts', patch: DIFF_ADDING_40_TO_42, unexpected: 1 }]) },
+      { exitCode: 0, stdout: JSON.stringify([{ filename: 'src/foo.ts', patch: DIFF_ADDING_40_TO_42 }, { filename: 'src/foo.ts' }]) },
+      { exitCode: 0, stdout: JSON.stringify([{ filename: 'src/foo.ts', patch: '@@ -39,2 +9007199254740992,1 @@\n+far\n' }]) },
+    ]) {
+      const annotations = { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: 10, title: 't', message: 'm' }]) };
+      expect((await over(annotations, filePage)).qualityOnChangedLines).toBe('unknown');
+    }
+    const hugeRange = {
+      exitCode: 0,
+      stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: 1, end_line: Number.MAX_SAFE_INTEGER, title: 't', message: 'm' }]),
+    };
+    expect((await over(hugeRange)).qualityOnChangedLines).toBe('some');
+    const failing = new CiFailureDetailsAdapter({
+      owner: 'o',
+      repo: 'r',
+      runGh: async (args) => {
+        if (args.includes('graphql')) return { ...rollup([run('ci', 'SUCCESS'), sonar({ isRequired: false, summary: RATING_SUMMARY })]), stderr: '' };
+        throw new Error('network');
+      },
+    });
+    expect(await failing.readHeadCiFailureDetails({ headSha: HEAD, pullRequestNumber: 7 })).toEqual({
+      headSha: HEAD,
+      failureClass: 'quality-only',
+      issues: [],
+      qualityOnChangedLines: 'unknown',
+      qualityCheckRequired: 'unknown',
+    });
+  });
+
+  it('reads the failed conditions section as the quality check writes it and nothing around it', async () => {
+    const annotations = { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: 10, title: 't', message: 'm' }]) };
+    const over = async (summary: string): Promise<string | undefined> =>
+      (await prAdapterOver(rollup([sonar({ isRequired: false, summary })]), annotations, prFiles(DIFF_ADDING_40_TO_42)).readHeadCiFailureDetails({
+        headSha: HEAD,
+        pullRequestNumber: 7,
+      })).qualityOnChangedLines;
+    const entry = '* [B Maintainability Rating on New Code](https://example.invalid/p) (required ≥ A)';
+    expect(await over(summaryOf('D Reliability Rating on New Code', 'C Security Rating on New Code'))).toBe('none');
+    expect(await over(`Quality gate failed.\nFailed conditions:\n${entry}\n`)).toBe('none');
+    expect(await over(summaryOf('B Maintainability Rating on New Code', '12.5% Duplication on New Code'))).toBe('unknown');
+    expect(await over(summaryOf())).toBe('unknown');
+    // the words in running text open no section, and a second section is not guessed at
+    expect(await over(`No Failed conditions were listed.\n${entry}\n`)).toBe('unknown');
+    expect(await over(`Failed conditions\n${entry}\nFailed conditions\n${entry}\n`)).toBe('unknown');
+  });
+
+  it('fails closed to qualityOnChangedLines unknown on a full page and on an oversized answer', async () => {
+    const annotation = { path: 'src/foo.ts', start_line: 41, title: 't', message: 'm' };
+    const page = (value: unknown): { exitCode: number; stdout: string } => ({ exitCode: 0, stdout: JSON.stringify(value) });
+    const files = prFiles(DIFF_ADDING_40_TO_42);
+    const over = async (annotationPage: { exitCode: number; stdout: string }, filePage = files): Promise<string | undefined> =>
+      (await prAdapterOver(rollup([sonar({ isRequired: false, summary: RATING_SUMMARY })]), annotationPage, filePage).readHeadCiFailureDetails({
+        headSha: HEAD,
+        pullRequestNumber: 7,
+      })).qualityOnChangedLines;
+    const manyFiles = (count: number): unknown => [
+      { filename: 'src/foo.ts', patch: DIFF_ADDING_40_TO_42 },
+      ...Array.from({ length: count - 1 }, (_, index) => ({ filename: `src/other-${index}.ts` })),
+    ];
+    expect(await over(page(Array.from({ length: 99 }, () => annotation)))).toBe('some');
+    expect(await over(page(Array.from({ length: 100 }, () => annotation)))).toBe('unknown');
+    expect(await over(page([annotation]), page(manyFiles(99)))).toBe('some');
+    expect(await over(page([annotation]), page(manyFiles(100)))).toBe('unknown');
+    // valid JSON either way: only the size differs
+    const padded = (stdout: string): { exitCode: number; stdout: string } => ({ exitCode: 0, stdout: stdout + ' '.repeat(16 * 1024 * 1024) });
+    expect(await over(padded(page([annotation]).stdout))).toBe('unknown');
+    expect(await over(page([annotation]), padded(files.stdout))).toBe('unknown');
+  });
+
+  it('reads a summary and a patch longer than a schema string', async () => {
+    const annotations = { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: 40, title: 't', message: 'm' }]) };
+    const long = ' long line\n'.repeat(2000);
+    const longPatch = `@@ -1,2000 +1,2001 @@\n${long}@@ -3000,1 +3001,2 @@\n kept\n+added\n`;
+    const over = (line: number, summary: string): Promise<{ failureClass: string; qualityOnChangedLines?: string }> =>
+      prAdapterOver(
+        rollup([sonar({ isRequired: false, summary }), run('review', 'SKIPPED', { summary: long })]),
+        { exitCode: 0, stdout: annotations.stdout.replace('40', String(line)) },
+        prFiles(longPatch),
+      ).readHeadCiFailureDetails({ headSha: HEAD, pullRequestNumber: 7 });
+    expect((await over(3002, RATING_SUMMARY)).qualityOnChangedLines).toBe('some');
+    expect((await over(40, RATING_SUMMARY)).qualityOnChangedLines).toBe('none');
+    // the quality check's own summary: too long proves nothing, and the class stays readable
+    const own = await over(40, `${RATING_SUMMARY}${long}`);
+    expect(own.failureClass).toBe('quality-only');
+    expect(own.qualityOnChangedLines).toBe('unknown');
+  });
+
+  it('fails closed to unknown on a rollup answer with an unknown, reserved or cross-kind key and on a malformed node', async () => {
+    /** A node with one more key, computed so `__proto__` becomes an own key of the answer. */
+    const withKey = (node: Node, key: string): Node => ({ ...node, [key]: 'x' });
+    const classOf = async (node: Node): Promise<string> =>
+      (await adapterOver(rollup([node])).readHeadCiFailureDetails({ headSha: HEAD })).failureClass;
+    // an unknown key in a projected node
+    expect(await classOf(withKey(sonar(), 'extra'))).toBe('unknown');
+    // a reserved key in a projected node
+    expect(await classOf(withKey(sonar(), '__proto__'))).toBe('unknown');
+    expect(await classOf(withKey(sonar(), 'constructor'))).toBe('unknown');
+    expect(await classOf(withKey(sonar(), 'prototype'))).toBe('unknown');
+    // a key of the other kind of node
+    expect(await classOf(withKey(sonar(), 'state'))).toBe('unknown');
+    expect(await classOf(withKey({ __typename: 'StatusContext', context: 'legacy/ci', state: 'SUCCESS' }, 'name'))).toBe('unknown');
+    // a wrong type in a projected field
+    expect(await classOf({ ...sonar(), name: 7 })).toBe('unknown');
+    expect(await classOf({ ...sonar(), checkSuite: { app: { slug: 7 } } })).toBe('unknown');
+    // an unknown key in the answer itself
+    const page = JSON.parse(rollup([sonar()]).stdout) as Node;
+    expect(await adapterOver({ exitCode: 0, stdout: JSON.stringify({ ...page, extra: 1 }) }).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
+    // an unknown key in a level of the answer
+    const levels = ['data', 'repository', 'object', 'statusCheckRollup', 'contexts', 'pageInfo'];
+    for (const level of levels) {
+      const broken = JSON.parse(rollup([sonar()]).stdout) as Node;
+      let holder: Node = broken;
+      for (const key of levels) {
+        holder = holder[key] as Node;
+        if (key === level) {
+          holder['extra'] = 1;
+          break;
+        }
+      }
+      expect(await adapterOver({ exitCode: 0, stdout: JSON.stringify(broken) }).readHeadCiFailureDetails({ headSha: HEAD }), level).toEqual(unknown());
+    }
+  });
+
+  it('fails closed to qualityOnChangedLines unknown on a trailing condition text, an oversized old-side hunk number and a patch without a hunk header', async () => {
+    const annotations = { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: 10, title: 't', message: 'm' }]) };
+    const over = async (summary: string, filePage: { exitCode: number; stdout: string }): Promise<string | undefined> =>
+      (await prAdapterOver(rollup([run('ci', 'SUCCESS'), sonar({ isRequired: false, summary })]), annotations, filePage).readHeadCiFailureDetails({
+        headSha: HEAD,
+        pullRequestNumber: 7,
+      })).qualityOnChangedLines;
+    // a rating entry whose line carries another condition behind it
+    const trailing =
+      'Quality gate failed.\nFailed conditions:\n* [B Maintainability Rating on New Code](https://example.invalid/project) (required ≥ A) 12.5% Duplicated Lines on New Code\n';
+    expect(await over(trailing, prFiles(DIFF_ADDING_40_TO_42))).toBe('unknown');
+    // an old-side hunk number beyond the safe integers
+    expect(await over(RATING_SUMMARY, prFiles('@@ -9007199254740992,2 +39,5 @@\n kept\n+forty\n'))).toBe('unknown');
+    // a patch that names no hunk at all
+    expect(await over(RATING_SUMMARY, prFiles('not a diff at all\n'))).toBe('unknown');
+    // the same patch with a well-formed header still reads its added lines
+    expect(await over(RATING_SUMMARY, prFiles(DIFF_ADDING_40_TO_42))).toBe('none');
+  });
 });
 
 describe('ciIssueFindingsOf', () => {
