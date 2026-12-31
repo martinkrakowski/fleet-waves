@@ -49,6 +49,7 @@ interface Api {
   readonly child: ChildProcess;
   readonly port: number;
   readonly stderr: () => string;
+  readonly stderrDone: Promise<void>;
 }
 async function freePort(): Promise<number> {
   const probe = createServer().listen(0, "127.0.0.1");
@@ -67,10 +68,17 @@ function spawnApiOnPort(env: Record<string, string>, port: number): Api {
   });
   apis.push(child);
   let stderr = "";
-  child.stderr?.on("data", (chunk: Buffer) => {
-    stderr += chunk.toString();
+  const stderrDone = new Promise<void>((resolve) => {
+    if (!child.stderr) {
+      resolve();
+      return;
+    }
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+    child.stderr.once("close", () => resolve());
   });
-  return { child, port, stderr: () => stderr };
+  return { child, port, stderr: () => stderr, stderrDone };
 }
 const ended = (child: ChildProcess): boolean => child.exitCode !== null || child.signalCode !== null;
 type ServingOutcome = { readonly served: true; readonly api: Api } | { readonly served: false; readonly stderr: string };
@@ -78,6 +86,7 @@ async function waitUntilServed(api: Api): Promise<ServingOutcome> {
   const deadline = Date.now() + API_LIMIT_MS;
   while (Date.now() < deadline) {
     if (ended(api.child)) {
+      await api.stderrDone;
       return { served: false, stderr: api.stderr() };
     }
     const status = await fetch(`http://127.0.0.1:${api.port}/health`).then((answer) => answer.status, () => 0);
