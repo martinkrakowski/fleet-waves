@@ -220,9 +220,8 @@ describe('RefreshSeatHealthUseCase', () => {
     expect(revision).toBe(REVISION);
     expect(next.marks).toHaveLength(128);
     expect(next.cleared).toEqual([]);
-    expect(next.marks).toContainEqual({ key: KEY, markedAtIso: NOW, code: 'provider-billing', lastProbeAtIso: null });
-    expect(next.marks.map(({ key }) => key)).not.toContain(existing[0]!.key);
-    expect(next.marks.map(({ key }) => key)).toContain(existing[127]!.key);
+    expect(next.marks[0]).toEqual({ key: KEY, markedAtIso: NOW, code: 'provider-billing', lastProbeAtIso: null });
+    expect(next.marks.map(({ key }) => key)).toEqual([KEY, ...existing.slice(1).map(({ key }) => key)]);
 
     const keys = Array.from({ length: 129 }, (_, index) => `p${String(index).padStart(3, '0')}|opencode@host-a`);
     const many = keys.map((_, index) =>

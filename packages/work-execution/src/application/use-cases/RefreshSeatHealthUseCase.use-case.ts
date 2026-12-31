@@ -68,7 +68,7 @@ function cappedMarks(
           .slice(-room)
           .sort((left, right) => left.index - right.index)
           .map(({ mark }) => mark);
-  return [...keptExisting, ...keptAdded];
+  return [...keptAdded, ...keptExisting];
 }
 
 function countedCodeOf(entry: ActionJournalEntryRecord): CountedCode | null {
