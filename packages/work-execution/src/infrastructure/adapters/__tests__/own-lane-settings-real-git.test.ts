@@ -295,6 +295,8 @@ describe('settings of a lane repository', () => {
     const check = (laneFolder: 'worktree' | undefined) =>
       new LaneDiffCheckAdapter(local).checkLaneDiff({ ...diffRequest(lane), laneFolder, worktreePath: linked, allowedPathPrefixes: ['two'] });
     expect(await check('worktree')).toEqual({ outcome: 'clean' });
+    // A new time on the file makes git read it again: the check before may have noted it as unchanged.
+    utimesSync(path.join(linked, 'one'), new Date(), new Date(Date.now() + 5_000));
     // Without a record nothing shows that the settings are those of the clone, so the filter is switched off.
     expect(await check(undefined)).toMatchObject({ outcome: 'findings', findings: [{ path: 'one', rule: 'outside-allowed-paths' }] });
   });
