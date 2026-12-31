@@ -177,7 +177,7 @@ export class LegacyDriverProbeAdapter implements LegacyDriverProbePort {
     if (run === null) return { ok: false, reason: 'probe-failed' };
     if (run.exitCode === 1) {
       // `pgrep` reports "no process matched" with exit 1 and no output at all.
-      return run.stdout.trim() === '' ? { ok: true, value: 0 } : { ok: false, reason: 'unparsable-output' };
+      return run.stdout === '' ? { ok: true, value: 0 } : { ok: false, reason: 'unparsable-output' };
     }
     if (run.exitCode !== 0) return { ok: false, reason: 'probe-failed' };
     return countPidLines(run.stdout);
