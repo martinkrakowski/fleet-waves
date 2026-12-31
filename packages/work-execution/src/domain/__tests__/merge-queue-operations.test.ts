@@ -5,11 +5,14 @@ import {
   decideMergeDrop,
   decideMergeRetry,
   isSupersedablePredecessor,
+  pruneTerminalMergeQueueEntries,
 } from '../merge-queue-operations.js';
 import type { MergeEnqueueInput } from '../merge-queue-operations.js';
 import {
   MERGE_QUEUE_ENTRY_VERSION,
   MERGE_QUEUE_ENTRY_V2_VERSION,
+  MERGE_QUEUE_ORDER_CAP,
+  isMergeQueueEntryLive,
   orderMergeQueue,
   readMergeQueueEntryRecord,
 } from '../merge-queue-records.js';
@@ -587,5 +590,245 @@ describe('isSupersedablePredecessor', () => {
       },
     });
     expect(isSupersedablePredecessor(makeEntry(), badTarget)).toBe(false);
+  });
+});
+
+const MERGE_OID = '9'.repeat(40);
+const RETRY_AT = '2026-11-01T12:00:00.000Z';
+
+function idOf(ordinal: number): string {
+  return '01JB' + String(ordinal).padStart(22, '0');
+}
+
+function terminalEntry(
+  state: 'merged' | 'dropped' | 'superseded',
+  overrides: Partial<MergeQueueEntryRecord> = {},
+): MergeQueueEntryRecord {
+  const mergeFields =
+    state === 'merged'
+      ? { mergeCommitOid: MERGE_OID, mergedAtIso: '2026-11-20T00:00:00.000Z' }
+      : { mergeCommitOid: null, mergedAtIso: null };
+  return makeEntry({
+    state,
+    reason: state === 'dropped' ? 'operator-dropped' : null,
+    ...mergeFields,
+    ...overrides,
+  });
+}
+
+function liveEntries(count: number, startPullRequest = 100): MergeQueueEntryRecord[] {
+  return Array.from({ length: count }, (_, index) =>
+    makeEntry({
+      pullRequest: startPullRequest + index,
+      enqueuedAtIso: '2026-11-01T10:00:00.000Z',
+    }),
+  );
+}
+
+describe('merge queue cap pruning', () => {
+  it('prunes the oldest terminal entry at the 5000 cap instead of exceeding it on enqueue', () => {
+    const oldest = terminalEntry('dropped', { enqueuedAtIso: '2026-10-01T00:00:00.000Z' });
+    const entries = [...liveEntries(MERGE_QUEUE_ORDER_CAP - 1), oldest];
+    const decision = decideMergeEnqueue(entries, input({ pullRequest: 90000, headOid: HEAD_B }));
+    expect(decision.outcome).toBe('created');
+    if (decision.outcome !== 'created') {
+      return;
+    }
+    expect(decision.entries).toHaveLength(MERGE_QUEUE_ORDER_CAP);
+    expect(decision.entries.some((entry) => entry.entryId === oldest.entryId)).toBe(false);
+    expect(decision.entries[decision.entries.length - 1]).toBe(decision.record);
+    expectAllValid(decision.entries);
+  });
+
+  it('keeps terminal entries untouched below the 5000 cap', () => {
+    const terminals = [
+      terminalEntry('merged', { mergedAtIso: '2026-10-01T00:00:00.000Z' }),
+      terminalEntry('dropped', { enqueuedAtIso: '2026-10-02T00:00:00.000Z' }),
+      terminalEntry('superseded', { enqueuedAtIso: '2026-10-03T00:00:00.000Z' }),
+      terminalEntry('dropped', { enqueuedAtIso: '2026-10-04T00:00:00.000Z' }),
+    ];
+    const live = liveEntries(2);
+    const entries = [...terminals, ...live];
+    const created = decideMergeEnqueue(entries, input({ pullRequest: 90000, headOid: HEAD_B }));
+    expect(created.outcome).toBe('created');
+    if (created.outcome === 'created') {
+      expect(created.entries).toHaveLength(entries.length + 1);
+      expect(created.entries.slice(0, terminals.length)).toEqual(terminals);
+    }
+    const dropped = decideMergeDrop(entries, live[0]!.entryId);
+    expect(dropped.outcome).toBe('dropped');
+    if (dropped.outcome === 'dropped') {
+      expect(dropped.entries).toHaveLength(entries.length);
+      expect(dropped.entries.slice(0, terminals.length)).toEqual(terminals);
+    }
+    const retried = decideMergeRetry(entries, terminals[3]!.entryId, {
+      entryId: nextEntryId(),
+      enqueuedAtIso: RETRY_AT,
+    });
+    expect(retried.outcome).toBe('retried');
+    if (retried.outcome === 'retried') {
+      expect(retried.entries).toHaveLength(entries.length + 1);
+      expect(retried.entries.slice(0, terminals.length)).toEqual(terminals);
+    }
+  });
+
+  it('keeps the most recently merged entry when pruning terminal entries at the cap', () => {
+    const oldMerged = terminalEntry('merged', {
+      enqueuedAtIso: '2026-11-10T00:00:00.000Z',
+      mergedAtIso: '2026-11-12T00:00:00.000Z',
+    });
+    const recentMerged = terminalEntry('merged', {
+      enqueuedAtIso: '2026-10-01T00:00:00.000Z',
+      mergedAtIso: '2026-11-25T00:00:00.000Z',
+    });
+    const entries = [oldMerged, ...liveEntries(MERGE_QUEUE_ORDER_CAP - 2), recentMerged];
+    const decision = decideMergeEnqueue(entries, input({ pullRequest: 90000, headOid: HEAD_B }));
+    expect(decision.outcome).toBe('created');
+    if (decision.outcome !== 'created') {
+      return;
+    }
+    expect(decision.entries).toHaveLength(MERGE_QUEUE_ORDER_CAP);
+    expect(decision.entries.some((entry) => entry.entryId === oldMerged.entryId)).toBe(false);
+    expect(decision.entries.some((entry) => entry.entryId === recentMerged.entryId)).toBe(true);
+    expectAllValid(decision.entries);
+  });
+
+  it('refuses with queue-full when all 5000 entries are live on create', () => {
+    const entries = liveEntries(MERGE_QUEUE_ORDER_CAP);
+    expect(decideMergeEnqueue(entries, input({ pullRequest: 90000, headOid: HEAD_B }))).toEqual({
+      outcome: 'refused',
+      reason: 'queue-full',
+    });
+  });
+
+  it('allows duplicate and supersede at 5000 live entries without exceeding the cap', () => {
+    const entries = liveEntries(MERGE_QUEUE_ORDER_CAP);
+    const duplicate = entries[10]!;
+    const duplicateDecision = decideMergeEnqueue(entries, input({
+      pullRequest: duplicate.pullRequest,
+      headOid: duplicate.headOid,
+    }));
+    expect(duplicateDecision.outcome).toBe('duplicate');
+    if (duplicateDecision.outcome === 'duplicate') {
+      expect(duplicateDecision.entries).toEqual(entries);
+      expect(duplicateDecision.record.entryId).toBe(duplicate.entryId);
+    }
+
+    const predecessor = entries[20]!;
+    const supersedeDecision = decideMergeEnqueue(entries, input({
+      pullRequest: predecessor.pullRequest,
+      headOid: HEAD_B,
+    }));
+    expect(supersedeDecision.outcome).toBe('supersedes');
+    if (supersedeDecision.outcome === 'supersedes') {
+      expect(supersedeDecision.entries).toHaveLength(MERGE_QUEUE_ORDER_CAP);
+      expect(supersedeDecision.entries.some((entry) => entry.entryId === predecessor.entryId)).toBe(false);
+      expect(supersedeDecision.entries.every((entry) => isMergeQueueEntryLive(entry))).toBe(true);
+      expect(supersedeDecision.entries.some((entry) => entry.entryId === supersedeDecision.record.entryId)).toBe(true);
+      expectAllValid(supersedeDecision.entries);
+    }
+  });
+
+  it('prunes an older terminal entry before the superseded predecessor at the cap', () => {
+    const older = terminalEntry('dropped', { enqueuedAtIso: '2026-10-01T00:00:00.000Z' });
+    const live = liveEntries(MERGE_QUEUE_ORDER_CAP - 1);
+    const predecessor = live[20]!;
+    const decision = decideMergeEnqueue([...live, older], input({
+      pullRequest: predecessor.pullRequest,
+      headOid: HEAD_B,
+    }));
+    expect(decision.outcome).toBe('supersedes');
+    if (decision.outcome !== 'supersedes') {
+      return;
+    }
+    expect(decision.entries).toHaveLength(MERGE_QUEUE_ORDER_CAP);
+    expect(decision.entries.some((entry) => entry.entryId === older.entryId)).toBe(false);
+    expect(decision.entries.some((entry) => entry.entryId === predecessor.entryId && entry.state === 'superseded')).toBe(true);
+    expect(decision.entries.some((entry) => entry.entryId === decision.record.entryId)).toBe(true);
+    expectAllValid(decision.entries);
+  });
+
+  it('prunes an older terminal entry before the retried target at the cap and drops the target when it is the only terminal row', () => {
+    const older = terminalEntry('dropped', { enqueuedAtIso: '2026-10-01T00:00:00.000Z' });
+    const target = terminalEntry('dropped', { enqueuedAtIso: '2026-10-02T00:00:00.000Z' });
+    const withOlder = [...liveEntries(MERGE_QUEUE_ORDER_CAP - 2), older, target];
+    const first = decideMergeRetry(withOlder, target.entryId, {
+      entryId: nextEntryId(),
+      enqueuedAtIso: RETRY_AT,
+    });
+    expect(first.outcome).toBe('retried');
+    if (first.outcome === 'retried') {
+      expect(first.entries).toHaveLength(MERGE_QUEUE_ORDER_CAP);
+      expect(first.entries.some((entry) => entry.entryId === older.entryId)).toBe(false);
+      expect(first.entries.some((entry) => entry.entryId === target.entryId)).toBe(true);
+      expectAllValid(first.entries);
+    }
+
+    const targetOnly = [...liveEntries(MERGE_QUEUE_ORDER_CAP - 1), target];
+    const second = decideMergeRetry(targetOnly, target.entryId, {
+      entryId: nextEntryId(),
+      enqueuedAtIso: RETRY_AT,
+    });
+    expect(second.outcome).toBe('retried');
+    if (second.outcome === 'retried') {
+      expect(second.entries).toHaveLength(MERGE_QUEUE_ORDER_CAP);
+      expect(second.entries.some((entry) => entry.entryId === target.entryId)).toBe(false);
+      expect(second.entries.some((entry) => entry.entryId === second.record.entryId)).toBe(true);
+      expectAllValid(second.entries);
+    }
+  });
+
+  it('refuses an entry list longer than 5000 instead of creating', () => {
+    const entries = liveEntries(MERGE_QUEUE_ORDER_CAP + 1);
+    expect(decideMergeEnqueue(entries, input({ pullRequest: 90000, headOid: HEAD_B }))).toEqual({
+      outcome: 'refused',
+      reason: 'invalid-entry-id',
+    });
+    expect(decideMergeDrop(entries, entries[0]!.entryId)).toEqual({ outcome: 'refused', reason: 'unknown-entry' });
+    expect(decideMergeRetry(entries, entries[0]!.entryId, {
+      entryId: nextEntryId(),
+      enqueuedAtIso: RETRY_AT,
+    })).toEqual({ outcome: 'refused', reason: 'unknown-entry' });
+  });
+});
+
+describe('pruneTerminalMergeQueueEntries', () => {
+  it('returns the input unchanged for unsafe limits and never throws', () => {
+    const entries = [terminalEntry('dropped'), liveEntries(1)[0]!];
+    expect(pruneTerminalMergeQueueEntries(entries, MERGE_QUEUE_ORDER_CAP)).toBe(entries);
+    expect(pruneTerminalMergeQueueEntries(entries, -1)).toBe(entries);
+    expect(pruneTerminalMergeQueueEntries(entries, Number.NaN)).toBe(entries);
+    expect(pruneTerminalMergeQueueEntries(entries, 1.5)).toBe(entries);
+    expect(pruneTerminalMergeQueueEntries(null as never, 1)).toBeNull();
+  });
+
+  it('never evicts malformed elements, live entries or array holes', () => {
+    const terminal = terminalEntry('superseded');
+    const live = makeEntry();
+    const malformed = { entryId: 'not-a-record' } as unknown as MergeQueueEntryRecord;
+    const sparse = new Array<MergeQueueEntryRecord>(5);
+    sparse[0] = terminal;
+    sparse[1] = live;
+    sparse[2] = malformed;
+    sparse[4] = terminalEntry('dropped');
+    const pruned = pruneTerminalMergeQueueEntries(sparse, 2);
+    expect(pruned).toHaveLength(3);
+    expect(pruned[0]).toBe(live);
+    expect(pruned[1]).toBe(malformed);
+    expect(Object.hasOwn(pruned, 2)).toBe(false);
+  });
+
+  it('orders eviction by timestamp, entryId and original index, deprioritizing the preserved id', () => {
+    const preserved = terminalEntry('superseded', { entryId: idOf(1), enqueuedAtIso: '2026-10-01T00:00:00.000Z' });
+    const biggerId = terminalEntry('superseded', { entryId: idOf(3), enqueuedAtIso: '2026-11-01T00:00:00.000Z' });
+    const smallerId = terminalEntry('superseded', { entryId: idOf(2), enqueuedAtIso: '2026-11-01T00:00:00.000Z' });
+    const earliest = terminalEntry('dropped', { entryId: idOf(9), enqueuedAtIso: '2026-09-01T00:00:00.000Z' });
+    const live = makeEntry({ entryId: idOf(8) });
+    const pruned = pruneTerminalMergeQueueEntries(
+      [preserved, biggerId, smallerId, earliest, live],
+      2,
+      preserved.entryId,
+    );
+    expect(pruned).toEqual([preserved, live]);
   });
 });

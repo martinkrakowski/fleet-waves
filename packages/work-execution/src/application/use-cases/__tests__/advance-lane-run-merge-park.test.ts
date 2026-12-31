@@ -1042,6 +1042,26 @@ describe('AdvanceLaneRunUseCase merge-enqueue (KS7b)', () => {
     expect(JSON.stringify(await journalOf(harness))).not.toContain('/home/secret');
   });
 
+  it('a queue-full refusal leaves the intent open and the next advance retries under the same entry id until enqueue succeeds', async () => {
+    const harness = await queueHarness();
+    harness.setEnqueueAnswer({ outcome: 'refused', reason: 'queue-full' });
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'merge-train' });
+    expect(await resultsOf(harness, enqueueKey())).toEqual([]);
+    expect((await harness.runRepo.get(RUN_ID))?.parked).toBeNull();
+    const intents = (await journalOf(harness)).filter((entry) => entry.kind === 'intent' && entry.key === enqueueKey());
+    expect(intents).toHaveLength(1);
+    expect(intents[0]!.mintedId).toBe(harness.enqueueRequests[0]!.entryId);
+
+    harness.setEnqueueAnswer(undefined);
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'merge-train' });
+    expect(harness.enqueueRequests).toHaveLength(2);
+    expect(harness.enqueueRequests[1]!.entryId).toBe(harness.enqueueRequests[0]!.entryId);
+    expect(harness.queue).toHaveLength(1);
+    expect(harness.queue[0]!.entryId).toBe(harness.enqueueRequests[0]!.entryId);
+    expect(await resultsOf(harness, enqueueKey())).toEqual([]);
+    expect((await harness.runRepo.get(RUN_ID))?.parked).toBeNull();
+  });
+
   it('a typed enqueue refusal journals a refused result with a closed token and parks step-refused merge-enqueue', async () => {
     const harness = await queueHarness();
     harness.setEnqueueAnswer({ outcome: 'refused', reason: 'invalid-head' });
