@@ -79,10 +79,9 @@ import {
   AuthorityEventJournalAdapter,
   type AuthorityEventSinkPort,
   worktreeHostNameOf,
-  laneRunJournalState,
 } from "@fleet/work-execution";
 import type {
-  LaneRunJournalEntryRecord,
+  LaneRunJournalStateSummary,
   ReadFeatureProgressDependencies,
   ReadFeatureProgressRequest,
   ReadFeatureProgressResult,
@@ -444,7 +443,7 @@ const API_STOP_AUTHORITY_CONTEXT: StopAuthorityEventContext = {
  * own async context.
  */
 interface BoardPassScope {
-  journalByRun: ReadonlyMap<string, readonly LaneRunJournalEntryRecord[]> | null;
+  runStates: ReadonlyMap<string, LaneRunJournalStateSummary> | null;
 }
 
 /**
@@ -461,7 +460,7 @@ class ScopedReadWorkBoardUseCase extends ReadWorkBoardUseCase {
   }
 
   override async readWorkBoard(request?: ReadWorkBoardRequest): Promise<ReadWorkBoardResult> {
-    return this.scope.run({ journalByRun: null }, () => super.readWorkBoard(request));
+    return this.scope.run({ runStates: null }, () => super.readWorkBoard(request));
   }
 }
 
@@ -480,7 +479,7 @@ class ScopedReadFeatureProgressUseCase extends ReadFeatureProgressUseCase {
   override async readFeatureProgress(
     request: ReadFeatureProgressRequest,
   ): Promise<ReadFeatureProgressResult> {
-    return this.scope.run({ journalByRun: null }, () => super.readFeatureProgress(request));
+    return this.scope.run({ runStates: null }, () => super.readFeatureProgress(request));
   }
 }
 
@@ -925,7 +924,7 @@ export function createConfiguredWorkComposition(
 
   // The board's run projections read the journal once per board pass, never
   // per run (a real store holds thousands of runs and entries): `list` reads
-  // the runs and then the whole journal with one `listForRuns` over the run
+  // the runs and then the whole journal with one `readRunStates` over the run
   // ids, and the resolver looks that map up. A run without an entry answers
   // null; a failed journal read rejects `list`, so the runs source reads as
   // not-read instead of reading as complete.
@@ -937,32 +936,18 @@ export function createConfiguredWorkComposition(
   const boardRunStore = {
     list: async () => {
       const records = await laneRunRepo.list();
-      if (records.length === 0) {
-        // `listForRuns([])` answers without opening the store; this read
-        // rejects on an unreadable journal, and a missing file reads as empty.
-        await laneRunJournal.listForRun("");
-      }
-      const journalByRun = await laneRunJournal.listForRuns(
+      const runStates = await laneRunJournal.readRunStates(
         records.map((record) => record.runId),
       );
       const pass = boardPassScope.getStore();
       if (pass !== undefined) {
-        pass.journalByRun = journalByRun;
+        pass.runStates = runStates;
       }
       return records;
     },
   };
-  const boardRunStates = async (runId: string) => {
-    const entries = boardPassScope.getStore()?.journalByRun?.get(runId);
-    if (entries === undefined || entries.length === 0) {
-      return null;
-    }
-    const last = entries[entries.length - 1];
-    return {
-      state: laneRunJournalState(entries, runId),
-      updatedAtIso: last.recordedAtIso,
-    };
-  };
+  const boardRunStates = async (runId: string) =>
+    boardPassScope.getStore()?.runStates?.get(runId) ?? null;
 
   // Both reaper reads share one findings adapter; the store has no read-only mode to ask for.
   const reaperFindings = hasDurableStateDir

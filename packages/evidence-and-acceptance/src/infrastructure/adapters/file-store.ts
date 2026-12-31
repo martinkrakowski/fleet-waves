@@ -27,6 +27,8 @@ export interface LockTakeoverInfo {
 export interface FileLockOptions {
   /** Maximum wait time in milliseconds before timing out. Defaults to 10000ms. */
   readonly timeoutMs?: number;
+  /** `false` never creates the lock's folder: a missing folder then rejects with ENOENT. Defaults to `true`. */
+  readonly createParent?: boolean;
   /** Stale lock threshold in milliseconds (unused, retained for compatibility). */
   readonly staleThresholdMs?: number;
   /**
@@ -455,7 +457,9 @@ export async function withFileLock<T>(
   });
   let lastRefusal: Refusal | undefined;
 
-  await fs.mkdir(path.dirname(lockPath), { recursive: true });
+  if (options?.createParent !== false) {
+    await fs.mkdir(path.dirname(lockPath), { recursive: true });
+  }
 
   while (true) {
     let handle: fs.FileHandle | null = null;
