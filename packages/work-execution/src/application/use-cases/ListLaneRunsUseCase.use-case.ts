@@ -26,7 +26,7 @@ import type { ConductorPassTraceRead } from '../../domain/conductor-pass-trace.j
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
 import { summariseLaneActivity } from '../../domain/lane-run-activity.js';
 import { readPlainRecordWithOptionalKeys } from '../../domain/plain-record-reads.js';
-import { journalsForRuns } from './run-journal-reads.js';
+import { hostLaneLimitMapOf, journalsForRuns, runHostNamesOf } from './run-journal-reads.js';
 
 export interface ListLaneRunsDependencies {
   readonly runRepo: Pick<LaneRunRepositoryPort, 'list'>;
@@ -38,6 +38,8 @@ export interface ListLaneRunsDependencies {
   readonly workOrderRepo: Pick<WorkOrderRepositoryPort, 'listWorkOrdersByProject'>;
   /** VZ5b: optional pass-trace read; absent keeps today's schedule exactly. */
   readonly passTrace?: Pick<ConductorPassTracePort, 'list'>;
+  /** Installation host lane limits; omitted leaves waitingHost null. */
+  readonly hostLaneLimits?: ReadonlyMap<string, number> | Readonly<Record<string, number | undefined>>;
 }
 
 /**
@@ -96,6 +98,10 @@ export class ListLaneRunsUseCase implements ListLaneRunsPort {
     );
 
     const latestTrace = latestTraceOf(traceList);
+    const runHostNames = runHostNamesOf(runs, attempts);
+    const configuredLimits = this.deps.hostLaneLimits;
+    const hostLaneLimits =
+      configuredLimits === undefined ? undefined : hostLaneLimitMapOf(configuredLimits);
 
     const schedule = deriveConductorSchedule(
       {
@@ -110,6 +116,8 @@ export class ListLaneRunsUseCase implements ListLaneRunsPort {
         workOrders: new Map(
           orders.map((order) => [order.id, { repository: order.repository, ownedPaths: order.ownedPaths }]),
         ),
+        runHostNames,
+        ...(hostLaneLimits === undefined ? {} : { hostLaneLimits }),
         ...(latestTrace === undefined ? {} : { latestTrace }),
       },
       request.nowIso,
@@ -126,15 +134,7 @@ export class ListLaneRunsUseCase implements ListLaneRunsPort {
     if (request.activityLimits === undefined) {
       return { outcome: 'listed', schedule, sessionStarts: marks, truncated };
     }
-    const hostNameByAttempt = new Map(attempts.map((attempt) => [attempt.id, attempt.runner?.hostName ?? null]));
-    const hostNameByRunId = new Map<string, string>();
-    for (const run of runs) {
-      const hostName = hostNameByAttempt.get(run.attemptIds.at(-1) ?? '');
-      if (typeof hostName === 'string' && hostName.trim() !== '') {
-        hostNameByRunId.set(run.runId, hostName);
-      }
-    }
-    const activity = summariseLaneActivity({ schedule, hostNameByRunId, laneLimits: request.activityLimits });
+    const activity = summariseLaneActivity({ schedule, hostNameByRunId: runHostNames, laneLimits: request.activityLimits });
     return { outcome: 'listed', schedule, sessionStarts: marks, truncated, activity };
   }
 }

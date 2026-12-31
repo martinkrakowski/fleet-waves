@@ -48,6 +48,7 @@ import type { LaneRunStateValue } from '../../domain/value-objects/LaneRunState.
 import { isLeaseLapsed } from '../../domain/lane-run-lease.js';
 import { resolveLaneRunBaseBranch } from '../../domain/base-branch.js';
 import type { BaseBranchValue } from '../../domain/base-branch.js';
+import { runnerHasHostName } from '../../domain/execution-records.js';
 import type { AttemptRecord } from '../../domain/execution-records.js';
 import type { RunStopMode } from '../../domain/lane-run-transitions.js';
 import { deriveConductorSchedule, deriveSessionStartMarks } from '../../domain/conductor-schedule.js';
@@ -70,6 +71,48 @@ import type { ConductorPassTraceRead } from '../../domain/conductor-pass-trace.j
 import { LIST_LANE_RUNS_SESSION_MARK_LIMIT } from '../ports/in/ListLaneRunsPort.in-port.js';
 
 export type RunJournalRunReads = Pick<LaneRunJournalPort, 'listForRun' | 'listForRuns'>;
+
+/** Each run's latest-attempt host name, when that attempt names a non-empty host. */
+export function runHostNamesOf(
+  runs: readonly LaneRunRecord[],
+  attempts: readonly AttemptRecord[],
+): Map<string, string> {
+  const attemptsById = new Map(attempts.map((attempt) => [attempt.id, attempt]));
+  const hostNames = new Map<string, string>();
+  for (const run of runs) {
+    const latestAttemptId = run.attemptIds.at(-1);
+    if (latestAttemptId === undefined) {
+      continue;
+    }
+    const runner = attemptsById.get(latestAttemptId)?.runner;
+    if (runner === undefined || runner === null || !runnerHasHostName(runner)) {
+      continue;
+    }
+    if (typeof runner.hostName === 'string') {
+      hostNames.set(run.runId, runner.hostName);
+    }
+  }
+  return hostNames;
+}
+
+/** Normalize configured host lane limits; a present entry with an omitted limit counts as 1. */
+export function hostLaneLimitMapOf(
+  limits: ReadonlyMap<string, number> | Readonly<Record<string, number | undefined>>,
+): Map<string, number> {
+  const entries: [string, number | undefined][] = [];
+  if (typeof (limits as ReadonlyMap<string, number>).entries === 'function') {
+    for (const [hostName, limit] of (limits as ReadonlyMap<string, number>).entries()) {
+      entries.push([hostName, limit]);
+    }
+  } else {
+    entries.push(...Object.entries(limits as Readonly<Record<string, number | undefined>>));
+  }
+  const normalized = new Map<string, number>();
+  for (const [hostName, limit] of entries) {
+    normalized.set(hostName, limit === undefined ? 1 : limit);
+  }
+  return normalized;
+}
 
 /** The entries of several runs' journals from as few store reads as the port offers. */
 export async function journalsForRuns(
@@ -248,6 +291,8 @@ export interface LaneRunBoardReadsDependencies {
   readonly executionJournal: Pick<ExecutionJournalPort, 'listActiveReservations'>;
   readonly workOrderRepo: Pick<WorkOrderRepositoryPort, 'listWorkOrdersByProject'>;
   readonly passTrace?: Pick<ConductorPassTracePort, 'list'>;
+  /** Installation host lane limits; omitted leaves waitingHost null. */
+  readonly hostLaneLimits?: ReadonlyMap<string, number> | Readonly<Record<string, number | undefined>>;
   /** Read budget per store read pass; defaults to DEFAULT_LANE_RUN_READ_TIMEOUT_MS. */
   readonly readTimeoutMs?: number;
 }
@@ -1001,6 +1046,10 @@ export class LaneRunBoardReads {
     const latestTrace = latestTraceOf(traceList);
     const attemptWorkOrderIds = new Map(attempts.map((attempt) => [attempt.id, attempt.workOrderId]));
     const workOrders = new Map(orders.map((order) => [order.id, { repository: order.repository, ownedPaths: order.ownedPaths }]));
+    const runHostNames = runHostNamesOf(runs, attempts);
+    const configuredLimits = this.deps?.hostLaneLimits;
+    const hostLaneLimits =
+      configuredLimits === undefined ? undefined : hostLaneLimitMapOf(configuredLimits);
     const derived = deriveConductorSchedule(
       {
         halt: halt.state,
@@ -1013,6 +1062,8 @@ export class LaneRunBoardReads {
         reservations,
         attemptWorkOrderIds,
         workOrders,
+        runHostNames,
+        ...(hostLaneLimits === undefined ? {} : { hostLaneLimits }),
         ...(latestTrace === undefined ? {} : { latestTrace }),
       },
       parsed.nowIso,
