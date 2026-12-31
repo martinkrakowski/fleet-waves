@@ -1105,7 +1105,7 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
     const deps = this.deps!;
     const stopReason: StopReasonValue =
       result.outcome === 'runner-unavailable'
-        ? 'runner-unavailable'
+        ? (result.reason === 'model-missing' ? 'model-missing' : 'runner-unavailable')
         : (result.reasonClass ?? classifyRunnerRefusal(result.reason));
     const checks = withGuardChecksHost(guardChecks, attempt.runner?.hostName ?? null);
     const cancelled: AttemptRecord = {
@@ -1302,7 +1302,7 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
     const deps = this.deps!;
     const stopReason: StopReasonValue =
       late.outcome === 'runner-unavailable'
-        ? 'runner-unavailable'
+        ? (late.reason === 'model-missing' ? 'model-missing' : 'runner-unavailable')
         : (late.reasonClass ?? classifyRunnerRefusal(late.reason));
     const cancelled: AttemptRecord = {
       ...attempt,
