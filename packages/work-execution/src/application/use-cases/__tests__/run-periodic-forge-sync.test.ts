@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { PeriodicForgeSyncHaltState } from '../../../domain/periodic-forge-sync.js';
 import type {
@@ -269,6 +269,49 @@ describe('RunPeriodicForgeSyncUseCase', () => {
       problemCount: 0,
     });
     expect(delayed.calls).toHaveLength(1);
+  });
+
+  it('skips a tick while the one before still reads the forge, and runs again afterwards', async () => {
+    const journal: string[] = [];
+    let clock = '2026-12-30T10:00:00.000Z';
+    let answer: (result: RecordForgeObservationResult) => void = () => undefined;
+    let calls = 0;
+    const useCase = new RunPeriodicForgeSyncUseCase({
+      forgeSync: {
+        recordForgeObservation: () => {
+          calls += 1;
+          return new Promise((resolve) => {
+            answer = resolve;
+          });
+        },
+      },
+      readHaltState: async () => 'clear',
+      readLastRunAtIso: async () => journal.at(-1) ?? null,
+      recordSyncJournal: async (entry) => {
+        journal.push(entry.atIso);
+      },
+      nowIso: () => clock,
+    });
+
+    const slow = useCase.execute({ intervalMinutes: 10 });
+    await vi.waitFor(() => expect(calls).toBe(1));
+    clock = '2026-12-30T10:15:00.000Z';
+    expect(await useCase.execute({ intervalMinutes: 10 })).toEqual({
+      outcome: 'skipped',
+      reason: 'still-running',
+      syncOutcome: null,
+      repositoryCount: 0,
+      problemCount: 0,
+    });
+    expect(calls).toBe(1);
+
+    answer({ outcome: 'recorded', repositories: [] });
+    expect((await slow).outcome).toBe('ran');
+    const next = useCase.execute({ intervalMinutes: 10 });
+    await vi.waitFor(() => expect(calls).toBe(2));
+    answer({ outcome: 'recorded', repositories: [] });
+    expect((await next).outcome).toBe('ran');
+    expect(journal).toEqual(['2026-12-30T10:00:00.000Z', '2026-12-30T10:15:00.000Z']);
   });
 
   it('runs again once the interval has passed since the journaled run', async () => {

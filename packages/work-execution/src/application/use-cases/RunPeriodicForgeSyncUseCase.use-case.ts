@@ -14,6 +14,10 @@
  * The instance remembers the time of its own last attempt, taken just before
  * the forge is read. It stands in for the journal when the journal entry
  * could not be written; without it every tick would read the forge again.
+ *
+ * One instance runs one tick at a time. A forge read may take longer than the
+ * interval, and a second tick would then read the forge beside the first and
+ * leave the older time as the last journal entry, so it is skipped.
  */
 
 import {
@@ -76,6 +80,11 @@ function refused(reason: string): RunPeriodicForgeSyncResult {
   return { outcome: 'refused', reason, syncOutcome: null, repositoryCount: 0, problemCount: 0 };
 }
 
+/** The report of a tick that did not read the forge because it was not its turn. */
+function skipped(reason: string): RunPeriodicForgeSyncResult {
+  return { outcome: 'skipped', reason, syncOutcome: null, repositoryCount: 0, problemCount: 0 };
+}
+
 /** What the forge read: the repositories it touched and the problems it found. */
 function readSyncReport(result: RecordForgeObservationResult): SyncReport {
   if (result.outcome === 'recorded') {
@@ -109,10 +118,21 @@ function laterRunAtIso(attemptAtIso: string | null, journalAtIso: string | null)
 export class RunPeriodicForgeSyncUseCase {
   /** The time of this instance's own last attempt; it stands in for the journal. */
   private lastAttemptAtIso: string | null = null;
+  private running = false;
 
   constructor(private readonly deps: RunPeriodicForgeSyncDependencies) {}
 
   async execute(request: RunPeriodicForgeSyncRequest = {}): Promise<RunPeriodicForgeSyncResult> {
+    if (this.running) return skipped('still-running');
+    this.running = true;
+    try {
+      return await this.tick(request);
+    } finally {
+      this.running = false;
+    }
+  }
+
+  private async tick(request: RunPeriodicForgeSyncRequest): Promise<RunPeriodicForgeSyncResult> {
     const haltState = await this.readHaltState();
     const journal = await this.readJournalLastRunAtIso();
     if (!journal.ok) return refused('journal-unreadable');
@@ -125,13 +145,7 @@ export class RunPeriodicForgeSyncUseCase {
       intervalMinutes: request.intervalMinutes ?? DEFAULT_FORGE_SYNC_MINUTES,
     });
     if (decision.action === 'skip') {
-      return {
-        outcome: 'skipped',
-        reason: decision.reason,
-        syncOutcome: null,
-        repositoryCount: 0,
-        problemCount: 0,
-      };
+      return skipped(decision.reason);
     }
 
     // The attempt is remembered before the forge is read: a journal that could
