@@ -37,7 +37,14 @@ export interface MutationProofPort {
     readonly headCommit: string;
     readonly testCommand: readonly string[];
   }): Promise<MutationProofRunRead>;
-  /** Run reverted tests in an isolated workspace at exactly `headCommit`. */
+  /**
+   * Run reverted tests in an isolated workspace at exactly `headCommit`.
+   *
+   * `sourcePatch` carries the text source sections only: a binary source
+   * section has no patch to revert and stays in place in the isolated
+   * workspace, so a run that fails may be the binary edit rather than the
+   * text change.
+   */
   runRevertedTests(request: {
     readonly worktreePath: string;
     readonly headCommit: string;

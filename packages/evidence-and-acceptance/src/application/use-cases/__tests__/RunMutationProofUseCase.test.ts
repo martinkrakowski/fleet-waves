@@ -103,6 +103,18 @@ function request(overrides: Partial<RunMutationProofRequest> = {}): RunMutationP
   };
 }
 
+/** A request carrying one own key that `Object.keys` does not list. */
+function requestWithHiddenKey(): RunMutationProofRequest {
+  const value = { ...request() };
+  Object.defineProperty(value, 'unexpectedOption', { value: true, enumerable: false });
+  return value;
+}
+
+/** A request whose declared fields live on a prototype, not on the holder. */
+function requestWithInheritedFields(): RunMutationProofRequest {
+  return Object.create(request()) as RunMutationProofRequest;
+}
+
 describe('RunMutationProofUseCase', () => {
   it('returns proves when the reverted test run fails', async () => {
     const port = new StubMutationProofPort();
@@ -197,6 +209,49 @@ describe('RunMutationProofUseCase', () => {
     });
     expect(port.baselineCalls).toHaveLength(0);
     expect(port.revertedCalls).toHaveLength(0);
+  });
+
+  it('never proves when a binary source edit stays in the reverted run', async () => {
+    const port = new StubMutationProofPort();
+    port.diffRead = {
+      ok: true,
+      headCommit: HEAD_COMMIT,
+      diff: SOURCE_DIFF + BINARY_DIFF + TEST_DIFF,
+    };
+    port.baselineRead = { ok: true, run: { result: 'pass', testCount: 3 } };
+    port.revertedRead = { ok: true, run: { result: 'fail', testCount: 3 } };
+    const useCase = new RunMutationProofUseCase({ port });
+
+    const result = await useCase.runMutationProof(request());
+
+    expect(result).toEqual({
+      mode: 'shadow',
+      verdict: 'inconclusive',
+      reason: 'binary-source-not-reverted',
+      sourceSections: 1,
+      binarySourceSections: 1,
+      baseline: { result: 'pass', testCount: 3 },
+      mutated: { result: 'fail', testCount: 3 },
+    });
+    expect(port.revertedCalls).toHaveLength(1);
+  });
+
+  it('reads a binary source edit as inconclusive when the reverted run still passes', async () => {
+    const port = new StubMutationProofPort();
+    port.diffRead = {
+      ok: true,
+      headCommit: HEAD_COMMIT,
+      diff: SOURCE_DIFF + BINARY_DIFF + TEST_DIFF,
+    };
+    port.baselineRead = { ok: true, run: { result: 'pass', testCount: 3 } };
+    port.revertedRead = { ok: true, run: { result: 'pass', testCount: 3 } };
+    const useCase = new RunMutationProofUseCase({ port });
+
+    const result = await useCase.runMutationProof(request());
+
+    expect(result.verdict).toBe('inconclusive');
+    expect(result.reason).toBe('binary-source-not-reverted');
+    expect(result.binarySourceSections).toBe(1);
   });
 
   it('returns baseline-not-green for a red baseline without running the reverted tests', async () => {
@@ -382,6 +437,15 @@ describe('RunMutationProofUseCase', () => {
       'unknown request key',
       { ...request(), unexpectedOption: true } as unknown as RunMutationProofRequest,
     ],
+    [
+      'unknown symbol request key',
+      {
+        ...request(),
+        [Symbol('unexpectedOption')]: true,
+      } as unknown as RunMutationProofRequest,
+    ],
+    ['hidden non-enumerable request key', requestWithHiddenKey()],
+    ['inherited request fields', requestWithInheritedFields()],
     [
       'too many test command entries',
       request({ testCommand: Array.from({ length: 65 }, () => 'arg') }),

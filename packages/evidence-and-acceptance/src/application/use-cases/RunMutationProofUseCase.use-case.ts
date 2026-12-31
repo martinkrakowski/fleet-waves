@@ -5,11 +5,20 @@
  * patch reverted through MutationProofPort, and returns a typed outcome. It
  * never mutates the caller's worktree and never throws: a refused or throwing
  * port step reads as inconclusive with that step's reason.
+ *
+ * The request is read as a whole: it must carry exactly the three declared
+ * fields as its own properties. An unknown key, a symbol key, a hidden key
+ * or an inherited field is an invalid request and reaches no port.
+ *
+ * Only a text-only source diff can prove. A binary source section is never
+ * part of the reverted patch, so a failing reverted run that still carries it
+ * does not isolate the text change and never reads as proof.
  */
 
 import {
   judgeMutation,
   partitionDiff,
+  type MutationJudgement,
   type MutationReason,
   type MutationVerdict,
 } from '../../domain/mutation-proof.js';
@@ -50,6 +59,8 @@ export interface RunMutationProofDependencies {
 const BASE_COMMIT_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const MAX_TEST_COMMAND_LENGTH = 64;
 const MAX_WORKTREE_PATH_LENGTH = 4096;
+/** The declared fields of a request, each of which must be an own property. */
+const REQUEST_FIELDS = ['worktreePath', 'baseCommit', 'testCommand'] as const;
 
 function hasControlCharacter(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {
@@ -79,6 +90,26 @@ function isWorktreePath(value: unknown): value is string {
   return segments.every((segment) => segment !== '' && segment !== '.' && segment !== '..');
 }
 
+/**
+ * Whether the holder carries exactly the declared request fields as its own
+ * properties, and nothing else. `Object.keys` lists enumerable string keys
+ * only, so an unknown symbol key or a hidden key would otherwise reach the
+ * port as if the request were the declared one, and a field inherited from a
+ * prototype is not the declared shape either.
+ */
+function hasDeclaredShape(holder: object): boolean {
+  const names = Object.getOwnPropertyNames(holder);
+  if (names.length !== REQUEST_FIELDS.length) {
+    return false;
+  }
+  for (const field of REQUEST_FIELDS) {
+    if (!names.includes(field)) {
+      return false;
+    }
+  }
+  return Object.getOwnPropertySymbols(holder).length === 0;
+}
+
 /** One bounded read of the request fields, never running a throwing getter outward. */
 function readRequest(input: unknown): RunMutationProofRequest | null {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) {
@@ -90,12 +121,7 @@ function readRequest(input: unknown): RunMutationProofRequest | null {
       readonly baseCommit?: unknown;
       readonly testCommand?: unknown;
     };
-    const keys = Object.keys(candidate);
-    if (
-      keys.some(
-        (key) => key !== 'worktreePath' && key !== 'baseCommit' && key !== 'testCommand',
-      )
-    ) {
+    if (!hasDeclaredShape(candidate)) {
       return null;
     }
     const worktreePath = candidate.worktreePath;
@@ -133,6 +159,22 @@ interface FailureDetails {
   readonly binarySourceSections?: number;
   readonly baseline?: MutationProofTestRun | null;
   readonly mutated?: MutationProofTestRun | null;
+}
+
+/**
+ * A binary source section is never part of the reverted patch, so the reverted
+ * run still carries that edit. Its failure can therefore be the binary edit
+ * rather than the text change, and the text change is not isolated: the run
+ * proves nothing. Only a text-only source diff can prove.
+ */
+function isolateTextChange(
+  judgement: MutationJudgement,
+  binarySourceSections: number,
+): MutationJudgement {
+  if (binarySourceSections > 0 && judgement.verdict === 'proves') {
+    return { verdict: 'inconclusive', reason: 'binary-source-not-reverted' };
+  }
+  return judgement;
 }
 
 function inconclusive(
@@ -283,13 +325,16 @@ export class RunMutationProofUseCase {
 
       return {
         mode: 'shadow',
-        ...judgeMutation(
-          sourceSections,
+        ...isolateTextChange(
+          judgeMutation(
+            sourceSections,
+            binarySourceSections,
+            baseline.result,
+            baseline.testCount,
+            mutated.result,
+            mutated.testCount,
+          ),
           binarySourceSections,
-          baseline.result,
-          baseline.testCount,
-          mutated.result,
-          mutated.testCount,
         ),
         sourceSections,
         binarySourceSections,
