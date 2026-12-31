@@ -4,7 +4,7 @@ import "./nitro-globals.js";
 
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp, createRouter, toNodeListener, type EventHandler } from "h3";
@@ -210,7 +210,8 @@ describe("GET /v1/owner-items route", () => {
     expect(res.body.result?.items).toBeUndefined();
 
     expect(readFileSync(storeFile, "utf8")).toBe(damaged);
-    expect(existsSync(`${storeFile}.quarantined`)).toBe(false);
+    // The writable store would set a copy aside in a folder of its own: nothing may appear beside the file.
+    expect(readdirSync(tempDir, { recursive: true })).toEqual(["owner-items.json"]);
   });
 
   it("returns 403 for a token without the read scope", async () => {

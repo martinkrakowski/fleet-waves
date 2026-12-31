@@ -7,7 +7,8 @@ import { isFleetApiRuntimeConfigured } from "../../../wiring/runtime.js";
 
 /**
  * GET /v1/owner-items: the read-only owner item list. The use case checks the
- * whole request, so every query key and field reaches it and is refused there.
+ * whole request: every query key reaches it and an unknown one is refused
+ * there, except `nowIso`, which the shared query reader drops on every route.
  * The read-only composition never writes or quarantines a damaged store.
  */
 export default defineEventHandler(async (event: H3Event) => {
