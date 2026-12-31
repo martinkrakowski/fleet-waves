@@ -329,6 +329,80 @@ describe('AdvanceLaneRunUseCase force stop over an unread gate intent', () => {
     expect(results).toHaveLength(1);
   });
 
+  it('returns a typed wait when the opening run read throws before a force stop', async () => {
+    const harness = await gatingWithUnreadGate('force');
+    const realGet = harness.deps.runRepo.get.bind(harness.deps.runRepo);
+    let throwOnGet = true;
+    harness.deps.runRepo.get = async (runId) => {
+      if (throwOnGet) {
+        throw new Error('run store unreadable');
+      }
+      return realGet(runId);
+    };
+
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'facts-inconsistent' });
+    throwOnGet = false;
+
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted',
+      step: 'gate',
+      key: gateKey(),
+      result: 'overtaken',
+      reasonCode: 'gate-abandoned-on-stop',
+    });
+    expect(harness.gateRequests).toHaveLength(0);
+    expect(harness.stopRequests).toHaveLength(0);
+  });
+
+  it('returns a typed wait when the opening journal read throws before a force stop', async () => {
+    const harness = await gatingWithUnreadGate('force');
+    const realList = harness.deps.runJournal.listForRun.bind(harness.deps.runJournal);
+    const before = await realList(RUN_ID);
+    harness.deps.runJournal.listForRun = async () => {
+      throw new Error('journal store unreadable');
+    };
+
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'facts-inconsistent' });
+    expect(harness.gateRequests).toHaveLength(0);
+    expect(harness.stopRequests).toHaveLength(0);
+    expect(await realList(RUN_ID)).toEqual(before);
+
+    harness.deps.runJournal.listForRun = realList;
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'gate', reasonCode: 'gate-abandoned-on-stop' });
+  });
+
+  it('returns a typed wait when the post-notice refresh read throws after a park notice', async () => {
+    const harness = await makeHarness(runRecord({
+      parked: { reason: 'halted', qualifier: null, parkedFrom: 'gating', questionId: null },
+      parkCount: 1,
+    }));
+    await conduct(harness, 'parked');
+    let notices = 0;
+    (harness.deps as MutableDeps).parkNotice = {
+      recordParkAttention: async () => {
+        notices += 1;
+        return { outcome: 'recorded' };
+      },
+      askParkQuestion: async () => ({ outcome: 'refused', reason: 'not-asked' }),
+      findParkQuestion: async () => ({ outcome: 'not-found' }),
+    };
+    const realGet = harness.deps.runRepo.get.bind(harness.deps.runRepo);
+    let calls = 0;
+    let throwOnRefresh = true;
+    harness.deps.runRepo.get = async (runId) => {
+      calls += 1;
+      if (calls > 1 && throwOnRefresh) {
+        throw new Error('run store unreadable');
+      }
+      return realGet(runId);
+    };
+
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'facts-inconsistent' });
+    expect(notices).toBe(1);
+    throwOnRefresh = false;
+    expect(await advance(harness)).not.toEqual({ outcome: 'waiting', reason: 'facts-inconsistent' });
+  });
+
   it('journal append refusal during performAbandonGate returns refused', async () => {
     const harness = await gatingWithUnreadGate('force', true);
 

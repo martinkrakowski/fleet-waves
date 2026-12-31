@@ -8,6 +8,7 @@ import type { ProviderRefusalCode } from '../../../domain/park-causes.js';
 
 export const SEAT_HEALTH_MAX_MARKS = 128;
 export const SEAT_HEALTH_MAX_CLEARED = 64;
+export const SEAT_HEALTH_MAX_DAILY_PROBE_COUNT = 10_000;
 
 /** One unhealthy seat key; a key has at most one mark. */
 export interface SeatHealthMark {
@@ -15,6 +16,8 @@ export interface SeatHealthMark {
   readonly markedAtIso: string;
   readonly code: ProviderRefusalCode;
   readonly lastProbeAtIso: string | null;
+  /** Probes started on the UTC day of `lastProbeAtIso`; absent on unprobed or pre-counter records. */
+  readonly dailyProbeCount?: number;
 }
 
 /** When a key was last cleared: refusals up to then no longer count. */

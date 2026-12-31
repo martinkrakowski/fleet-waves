@@ -146,6 +146,7 @@ export * from "./LaneRunStatusIndexAdapter.adapter.js";
 export * from "./LaneScorecardFileAdapter.adapter.js";
 export * from "./LaneStreamTailAdapter.adapter.js";
 export * from "./LaneUsageLogFileAdapter.adapter.js";
+export * from "./LegacyDriverProbeAdapter.adapter.js";
 export * from "./LegacyTrainStateReadAdapter.adapter.js";
 export * from "./LifecycleOperationRepositoryAdapter.adapter.js";
 export * from "./LocalExecutor.adapter.js";
