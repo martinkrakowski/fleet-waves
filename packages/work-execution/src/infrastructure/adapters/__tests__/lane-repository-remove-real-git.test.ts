@@ -12,6 +12,7 @@ import { laneKey } from '../LaneRepositoryGit.helper.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import { WorkspaceAdapter } from '../WorkspaceAdapter.adapter.js';
 import { BRANCH, StoppingExecutor, adapter, commitFile, git, received, withLane, type Env } from './lane-repository-fixture.js';
+import { watching } from './own-lane-cleanup-fixture.js';
 
 vi.setConfig({ testTimeout: 60_000 });
 
@@ -52,6 +53,7 @@ function without(request: RemoveWorktreeRequest, field: 'manifest' | 'laneReposi
 /** Refs of the clone that keep a lane's base commit. */
 const keptBases = (env: Env) => git(env.clone, 'for-each-ref', '--format=%(refname)', 'refs/fleet/lane-base');
 const besides = (env: Env) => readdirSync(env.target.worktreeRoot);
+const listed = (folder: string) => readdirSync(folder).sort((a, b) => a.localeCompare(b));
 /** A lane with one commit that the clone has. */
 async function securedLane(): Promise<Env & { readonly head: string }> {
   const env = await withLane();
@@ -482,6 +484,38 @@ describe('the second look at a lane repository that is being removed', () => {
     expect(files).toContain('work');
   });
 
+  it.each([
+    ['a commit', (at: string) => { commitFile(at, 'late', 'late'); }],
+    ['a stash', (at: string) => { writeFileSync(path.join(at, 'one'), 'late'); git(at, 'stash', '-q'); }],
+    ['a changed file', (at: string) => writeFileSync(path.join(at, 'one'), 'late')],
+    ['a file git ignores', (at: string) => writeFileSync(path.join(at, 'ignored'), 'late')],
+  ])('puts the folder back when %s is made after everything in it was read', async (_name, change) => {
+    const env = await withLane();
+    commitFile(env.lane, '.gitignore', 'ignored\n');
+    await secure(env);
+    let files: string[] = [];
+    const late = watching((argv) => argv.includes('fleet-delete'), () => {
+      const held = path.join(env.target.worktreeRoot, heldIn(env)!);
+      change(held);
+      files = listed(held);
+    });
+    expect(await remove(env, late.executor)).toEqual({ outcome: 'refused', reason: 'lane-changed' });
+    expect(besides(env)).toEqual(['lane-1']);
+    expect(listed(env.lane)).toEqual(files);
+    expect(files).toContain('.gitignore');
+  });
+
+  it('puts the folder back when a commit is made while the folder is read, after its head', async () => {
+    const env = await securedLane();
+    let late = '';
+    const during = watching(
+      (argv) => argv.includes('status') && argv.some((part) => part.includes('.fleet-held-')),
+      () => { late = commitFile(path.join(env.target.worktreeRoot, heldIn(env)!), 'late', 'late'); },
+    );
+    expect(await remove(env, during.executor)).toEqual({ outcome: 'refused', reason: 'lane-changed' });
+    expect(headOf(env)).toBe(late);
+  });
+
   it('names where the folder is when something took its place, and deletes neither', async () => {
     const env = await securedLane();
     const taken = (held: string) => { writeFileSync(path.join(held, 'late'), 'late'); mkdirSync(env.lane); };
@@ -518,6 +552,47 @@ describe('the second look at a lane repository that is being removed', () => {
 });
 
 describe('releasing the base of a lane repository', () => {
+  /** Real commands; `act` runs once, ahead of the first command that `when` accepts. */
+  const beforeCommand = (when: (argv: readonly string[]) => boolean, act: () => Promise<unknown>): CommandExecutorPort => {
+    const real = new LocalExecutor();
+    let done = false;
+    return {
+      run: async (argv, options) => {
+        if (!done && when(argv)) {
+          done = true;
+          await act();
+        }
+        return real.run(argv, options);
+      },
+    };
+  };
+
+  it('keeps the base of a folder that is made again while it is being released', async () => {
+    const env = await withLane();
+    const kept = keptBases(env);
+    rmSync(env.lane, { recursive: true });
+    const again = beforeCommand(
+      (argv) => argv.includes('update-ref') && argv.includes('-d'),
+      async () => expect(await adapter().createLaneRepository(targetFor(env))).toEqual({ outcome: 'created' }),
+    );
+    expect(await adapter(again).releaseLaneBase(targetFor(env))).toEqual({ outcome: 'refused', reason: 'lane-still-there' });
+    expect(keptBases(env)).toBe(kept);
+    expect(await adapter().readLaneFolder(targetFor(env))).toMatchObject({ outcome: 'present', head: env.base, clean: true });
+  });
+
+  it('keeps the base of a folder whose making had started when the release ended', async () => {
+    const env = await withLane();
+    const kept = keptBases(env);
+    rmSync(env.lane, { recursive: true });
+    const released = beforeCommand(
+      (argv) => argv.includes('init'),
+      async () => expect(await adapter().releaseLaneBase(targetFor(env))).toEqual({ outcome: 'released' }),
+    );
+    expect(await adapter(released).createLaneRepository(targetFor(env))).toEqual({ outcome: 'created' });
+    expect(keptBases(env)).toBe(kept);
+    expect(await adapter().readLaneFolder(targetFor(env))).toMatchObject({ outcome: 'present', head: env.base, clean: true });
+  });
+
   const leftover = (env: Env, kind: 'new' | 'gone', minutesOld: number, key = laneKey(env.lane)): string => {
     const folder = path.join(env.target.worktreeRoot, `.fleet-${kind}-${key}-x`);
     mkdirSync(folder);
