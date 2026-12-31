@@ -1,8 +1,8 @@
 /**
  * A tier 2 review keeps its three questions when its prompt is over the byte
- * limit: the transport drops the optional extracts of the reserved scope
- * first, and drops the questions only when the prompt still does not fit
- * without them.
+ * limit: the transport drops the goal of the reserved scope first, then the
+ * fix diff, then the other optional extracts, and drops the questions only
+ * when the prompt still does not fit without them.
  */
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -205,9 +205,14 @@ function reReviewRequest(overrides: Partial<RunIndependentReviewRequest> = {}): 
 }
 
 /**
- * The re-review request whose full prompt (with `scope` and `FIX_DIFF`) is
+ * The re-review request whose full prompt (with `scope` and the fix diff) is
  * `target` bytes, and the diff it embeds. The diff carries as much of the
  * prompt as it may, and the diff summary fills the rest.
+ *
+ * Every measurement carries the fix diff, because the transport embeds it: a
+ * size taken without it would size a prompt that is over the target by the
+ * size of the fix diff, and the case would then measure a prompt the
+ * transport never builds.
  */
 function sizedReReviewRequest(
   measure: PromptMeasurer,
@@ -217,14 +222,20 @@ function sizedReReviewRequest(
 ): { readonly request: RunIndependentReviewRequest; readonly diff: string } {
   const bare = bareRequest();
   const framed = reReviewRequest({ reservedScope: scope });
-  const framing = measure(bare, LINE) - LINE.length;
-  const extra = measure(framed, LINE) - measure(bare, LINE);
+  const framing = measure(bare, LINE, FIX_DIFF) - LINE.length;
+  const extra = measure(framed, LINE, FIX_DIFF) - measure(bare, LINE, FIX_DIFF);
   const diff = diffOf(Math.max(Math.min(target - framing - extra - SUMMARY_ROOM_BYTES, maxDiffBytes), 0));
-  const base = measure(framed, diff);
-  const overhead = measure({ ...framed, diffSummary: 's' }, diff) - base - 1;
+  const base = measure(framed, diff, FIX_DIFF);
+  const overhead = measure({ ...framed, diffSummary: 's' }, diff, FIX_DIFF) - base - 1;
   const padding = target - base - overhead;
   expect(padding).toBeGreaterThanOrEqual(0);
-  return { request: { ...framed, diffSummary: 's'.repeat(padding) }, diff };
+  const request = { ...framed, diffSummary: 's'.repeat(padding) };
+  // The sized prompt is the target with the fix diff in it, and the target
+  // without it once the fix diff is gone: the measurer has to answer for the
+  // fix diff, or the size this case is about is the size of another prompt.
+  expect(measure(request, diff, FIX_DIFF)).toBe(target);
+  expect(measure(request, diff, null)).toBe(target - fixDiffBytes(measure));
+  return { request, diff };
 }
 
 /** The bytes a prompt loses when its scope gives up the goal. */
@@ -302,7 +313,7 @@ describe('the CLI prompt over its byte cap', () => {
     const fix = fixDiffBytes(cliPromptBytes);
     expect(goal - fix).toBeGreaterThan(2 * MARGIN_BYTES);
     const { request, diff } = sizedReReviewRequest(
-      (req, d) => cliPromptBytes(req, d, FIX_DIFF),
+      cliPromptBytes,
       GAP_SCOPE,
       MAX_CLI_PROMPT_BYTES + Math.floor((goal + fix) / 2),
       Number.MAX_SAFE_INTEGER,
@@ -365,7 +376,7 @@ describe('the opencode prompt over its byte cap', () => {
     const fix = fixDiffBytes(ocmPromptBytes);
     expect(goal - fix).toBeGreaterThan(2 * MARGIN_BYTES);
     const { request, diff } = sizedReReviewRequest(
-      (req, d) => ocmPromptBytes(req, d, FIX_DIFF),
+      ocmPromptBytes,
       GAP_SCOPE,
       MAX_OCM_PROMPT_BYTES + Math.floor((goal + fix) / 2),
       MAX_OCM_EMBEDDED_DIFF_BYTES,
@@ -435,7 +446,7 @@ describe('the goal-first drop order', () => {
       const fix = fixDiffBytes(measure);
       expect(fix).toBeGreaterThan(2 * MARGIN_BYTES);
       const { request, diff } = sizedReReviewRequest(
-        (req, d) => measure(req, d, FIX_DIFF),
+        measure,
         GAP_SCOPE,
         cap + goal + Math.floor(fix / 2),
         maxDiffBytes,
