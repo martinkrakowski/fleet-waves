@@ -12,7 +12,8 @@
  * With `laneRepository` the lane folder is a git repository of its own. The tree
  * and the commit are made there, and the clone receives the commit under the save
  * ref with the checks of every other commit of such a lane. The answer is `saved`
- * only for a commit read back in the clone.
+ * only for a commit read back in the clone. `proveLaneRepository` is the question to ask before anything else reads the
+ * folder of such a lane.
  */
 
 import type { AttemptRunnerRecord } from '../../../domain/execution-records.js';
@@ -64,6 +65,15 @@ export type LaneEditSaveResult =
   /** Transport failure or timeout; the save may or may not have happened. */
   | { readonly outcome: 'unknown'; readonly reason: string };
 
+/** The lane folder and the record it has to match. */
+export type LaneRepositoryProofRequest =
+  Pick<LaneEditSaveRequest, 'recordedHost' | 'clonePath' | 'worktreePath'> & { readonly laneRepository: LaneRepositoryTarget };
+
+export type LaneRepositoryProofResult = { readonly outcome: 'proved' } | Exclude<LaneEditSaveResult, { readonly saveRef: string }>;
+
 export interface LaneEditSavePort {
+  /** Whether the folder is exactly the lane repository the request names. Changes nothing. */
+  proveLaneRepository(request: LaneRepositoryProofRequest): Promise<LaneRepositoryProofResult>;
+
   saveLaneEdits(request: LaneEditSaveRequest): Promise<LaneEditSaveResult>;
 }
