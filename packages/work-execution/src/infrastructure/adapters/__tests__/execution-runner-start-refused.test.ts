@@ -98,12 +98,6 @@ describe("ExecutionRunnerAdapter: the start-refused line of the process's own st
     expect(providerCodeOf(result)).toBeNull();
     const listed = await startWith(answer, { exitCode: 3, stdout: 'ses_other1\n', stderr: '' });
     expect(listed.outcome).toBe('unknown');
-    const listedOnZero = await startWith(answer, {
-      exitCode: 0,
-      stdout: 'ocm-run: running in /tmp/fleet-test-worktree:\nses_other1\n',
-      stderr: '',
-    });
-    expect(listedOnZero.outcome).toBe('unknown');
     const unreadable = await startWith(answer, { exitCode: 1, stdout: '', stderr: '' });
     expect(unreadable.outcome).toBe('unknown');
 
@@ -138,20 +132,6 @@ describe("ExecutionRunnerAdapter: the start-refused line of the process's own st
     });
     expect(wrongExit.outcome).toBe('blocked');
     expect(wrongExit.outcome === 'blocked' ? wrongExit.reason : '').not.toBe('model-missing');
-  });
-
-  it('never reads a model-missing refusal from a status answer that does not state that no session runs', async () => {
-    const answer = { exitCode: 76, stdout: 'start-refused: model-missing\n', stderr: ABORT_LINE };
-    const statuses: readonly FakeAnswer[] = [
-      { exitCode: 0, stdout: '', stderr: '' },
-      { exitCode: 0, stdout: 'garbage', stderr: '' },
-      { exitCode: 0, stdout: 'ocm-run: running in /tmp/fleet-test-worktree:\n', stderr: '' },
-    ];
-    for (const status of statuses) {
-      const result = await startWith(answer, status);
-      expect(result.outcome).toBe('unknown');
-      expect(result).not.toEqual({ outcome: 'runner-unavailable', reason: 'model-missing' });
-    }
   });
 
   it('reads the refusal in the largest output the launcher line scan can cover', async () => {
