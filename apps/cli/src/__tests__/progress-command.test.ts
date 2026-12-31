@@ -6,8 +6,9 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import type { ProjectProfileRecord } from '@fleet/operator-coordination';
 import {
   LanePlanRepositoryAdapter,
   LaneRun,
@@ -144,6 +145,30 @@ function runRecord(): LaneRunRecord {
   return result.value.toRecord();
 }
 
+function profileRecord(
+  projectId: string,
+  displayName: string,
+  status: 'active' | 'retired' = 'active',
+): ProjectProfileRecord {
+  return {
+    projectId,
+    displayName,
+    repository: 'owner/repo',
+    designatedDispatcherHost: 'host-a',
+    policyRevision: 'policy-example-1',
+    maxConcurrentLanes: 1,
+    runnerCapabilities: {},
+    revision: 0,
+    updatedAtIso: NOW,
+    status,
+    defaultBranch: null,
+    clones: {},
+    gateProcedures: [],
+    defaultAllowedPathPrefixes: [],
+    lastProbe: null,
+  };
+}
+
 let entryIdCounter = 0;
 function nextEntryId(): string {
   const ordinal = String(entryIdCounter).padStart(22, '0').slice(-22);
@@ -196,15 +221,19 @@ describe('fleet-v2 progress', () => {
     expect(plain.code).toBe(1);
     expect(plain.stdout).toContain('progress was refused: invalid-request');
 
+    const runtime = createFleetCliRuntime({ stateDir });
+    const readFeatureProgress = vi.spyOn(runtime.execution.readFeatureProgress, 'readFeatureProgress');
     for (const argv of [
       ['--state-dir', stateDir, 'progress', '--bogus'],
       ['--state-dir', stateDir, 'progress', '--now'],
       ['--state-dir', stateDir, 'progress', '--now', ''],
+      ['--state-dir', stateDir, 'progress', '--now', '-h'],
       ['--state-dir', stateDir, 'progress', '--json=1'],
       ['--state-dir', stateDir, 'progress', 'stray'],
     ]) {
-      const refused = await cli(argv);
+      const refused = await cli(argv, runtime);
       expect(refused.code).toBe(2);
+      expect(refused.stdout).toBe('');
       expect(refused.stderr).not.toBe('');
     }
 
@@ -212,9 +241,11 @@ describe('fleet-v2 progress', () => {
     for (let index = 0; index <= 100; index += 1) {
       many.push('--project', `p${index}`);
     }
-    const tooMany = await cli(many);
+    const tooMany = await cli(many, runtime);
     expect(tooMany.code).toBe(2);
+    expect(tooMany.stdout).toBe('');
     expect(tooMany.stderr).not.toBe('');
+    expect(readFeatureProgress).not.toHaveBeenCalled();
   });
 
   it('reads the board stores read-only and leaves the state directory unchanged', async () => {
@@ -227,6 +258,43 @@ describe('fleet-v2 progress', () => {
     expect(read.code).toBe(0);
     expect(JSON.parse(read.stdout).outcome).toBe('read');
     expect(snapshotFiles(stateDir)).toEqual(before);
+  });
+
+  it('defaults to every project profile ordered by display name and truncates at 100', async () => {
+    const stateDir = tempStateDir();
+    const runtime = createFleetCliRuntime({ stateDir });
+    const repository = runtime.coordination.projectProfileRepository;
+    for (let index = 0; index <= 100; index += 1) {
+      const projectId = `p${String(index).padStart(3, '0')}`;
+      const displayName = `Name-${String(100 - index).padStart(3, '0')}`;
+      await repository.saveProfile(profileRecord(projectId, displayName, index === 100 ? 'retired' : 'active'));
+    }
+    const readFeatureProgress = vi.spyOn(runtime.execution.readFeatureProgress, 'readFeatureProgress');
+    const read = await cli(['--state-dir', stateDir, 'progress', '--now', NOW, '--json'], runtime);
+    expect(read.code).toBe(0);
+    expect(read.stderr).toContain('1 were left out');
+    expect(readFeatureProgress).toHaveBeenCalledTimes(1);
+    const request = readFeatureProgress.mock.calls[0]?.[0];
+    expect(request?.projectIds).toHaveLength(100);
+    expect(request?.projectIds[0]).toBe('p100');
+    expect(request?.projectIds[1]).toBe('p099');
+    expect(request?.projectIds).not.toContain('p000');
+  });
+
+  it('returns the typed rejected result when the default profile store is unreadable', async () => {
+    const stateDir = tempStateDir();
+    const runtime = createFleetCliRuntime({ stateDir });
+    const list = vi.spyOn(runtime.coordination.listProjectProfilesReadOnly, 'listProjectProfiles');
+    list.mockResolvedValueOnce({ outcome: 'rejected', reason: 'store unreadable' });
+    const json = await cli(['--state-dir', stateDir, 'progress', '--now', NOW, '--json'], runtime);
+    expect(json.code).toBe(1);
+    expect(JSON.parse(json.stdout)).toEqual({ outcome: 'rejected', reason: 'unreadable-facts' });
+    expect(json.stderr).toBe('');
+    list.mockRejectedValueOnce(new Error('store unreadable'));
+    const plain = await cli(['--state-dir', stateDir, 'progress', '--now', NOW], runtime);
+    expect(plain.code).toBe(1);
+    expect(plain.stdout).toContain('progress was refused: unreadable-facts');
+    expect(plain.stderr).toBe('');
   });
 
   it('shows the state of a run from its journal', async () => {

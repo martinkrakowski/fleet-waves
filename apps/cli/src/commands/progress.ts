@@ -9,6 +9,7 @@ import {
   isPlainText,
   READ_FEATURE_PROGRESS_MAX_PROJECTS,
   type FeatureProgressView,
+  type ReadFeatureProgressResult,
 } from '@fleet/work-execution';
 
 import type { FleetCliRuntime } from '../composition.js';
@@ -19,7 +20,7 @@ export const PROGRESS_HELP = `Usage: fleet-v2 progress [--project <id>]... [--no
 
 The read-only feature-progress view: the imported lane plans' feature sets
 with percent done, lane counts and the plans of each set. Without --project
-the ids of every registered active project profile are read, the first 100 by
+the ids of every registered project profile are read, the first 100 by display
 name. It writes nothing and never calls a forge.
 
   --project <id>  only this project's rows (may be repeated, at most 100 ids)
@@ -62,7 +63,7 @@ function parseProgressFlags(argv: readonly string[]): ProgressFlags {
       if (separator === -1) {
         index += 1;
       }
-      if (value === undefined || value === '' || value.startsWith('--')) {
+      if (value === undefined || value === '' || value.startsWith('-')) {
         throw new CliUsageError(`Option ${name} requires a non-empty value`);
       }
       if (name === '--now') {
@@ -117,23 +118,47 @@ function progressText(progress: FeatureProgressView): string {
   return lines.join('\n');
 }
 
-/** All registered active project profiles, the first 100 by name; the leftovers are said on stderr. */
-async function defaultProjectIds(runtime: FleetCliRuntime, io: CliIo): Promise<readonly string[]> {
-  const listed = await runtime.coordination.listProjectProfilesReadOnly.listProjectProfiles({
-    status: 'active',
-  });
-  if (listed.outcome !== 'listed') {
-    throw new Error('the registered project profiles could not be read');
+type DefaultProjectIds =
+  | { readonly ok: true; readonly ids: readonly string[] }
+  | { readonly ok: false };
+
+/** All registered project profiles, the first 100 by display name; the leftovers are said on stderr. */
+async function defaultProjectIds(runtime: FleetCliRuntime, io: CliIo): Promise<DefaultProjectIds> {
+  let listed: Awaited<
+    ReturnType<FleetCliRuntime['coordination']['listProjectProfilesReadOnly']['listProjectProfiles']>
+  >;
+  try {
+    listed = await runtime.coordination.listProjectProfilesReadOnly.listProjectProfiles({});
+  } catch {
+    return { ok: false };
   }
-  const ids = listed.profiles.map((profile) => profile.projectId);
+  if (listed.outcome !== 'listed') {
+    return { ok: false };
+  }
+  const ordered = [...listed.profiles].sort(
+    (left, right) =>
+      left.displayName.localeCompare(right.displayName) ||
+      left.projectId.localeCompare(right.projectId),
+  );
+  const ids = ordered.map((profile) => profile.projectId);
   if (ids.length > READ_FEATURE_PROGRESS_MAX_PROJECTS) {
     const leftOut = ids.length - READ_FEATURE_PROGRESS_MAX_PROJECTS;
     io.stderr(
       `progress shows the first ${READ_FEATURE_PROGRESS_MAX_PROJECTS} project profiles by name; ${leftOut} were left out\n`,
     );
-    return ids.slice(0, READ_FEATURE_PROGRESS_MAX_PROJECTS);
+    return { ok: true, ids: ids.slice(0, READ_FEATURE_PROGRESS_MAX_PROJECTS) };
   }
-  return ids;
+  return { ok: true, ids };
+}
+
+/** Prints one typed result and answers its exit code: 0 for a read, 1 for a rejection. */
+function printResult(result: ReadFeatureProgressResult, json: boolean, io: CliIo): number {
+  if (result.outcome === 'rejected') {
+    io.stdout(json ? `${JSON.stringify(result)}\n` : `progress was refused: ${result.reason}\n`);
+    return 1;
+  }
+  io.stdout(`${json ? JSON.stringify(result) : progressText(result.progress)}\n`);
+  return 0;
 }
 
 export async function progressCommand(
@@ -146,7 +171,16 @@ export async function progressCommand(
     io.stdout(`${PROGRESS_HELP}\n`);
     return 0;
   }
-  const projectIds = flags.projects.length > 0 ? flags.projects : await defaultProjectIds(runtime, io);
+  let projectIds: readonly string[];
+  if (flags.projects.length > 0) {
+    projectIds = flags.projects;
+  } else {
+    const defaults = await defaultProjectIds(runtime, io);
+    if (!defaults.ok) {
+      return printResult({ outcome: 'rejected', reason: 'unreadable-facts' }, flags.json, io);
+    }
+    projectIds = defaults.ids;
+  }
   if (projectIds.length > READ_FEATURE_PROGRESS_MAX_PROJECTS) {
     throw new CliUsageError(
       `progress accepts at most ${READ_FEATURE_PROGRESS_MAX_PROJECTS} --project values`,
@@ -157,10 +191,5 @@ export async function progressCommand(
     nowIso,
     projectIds,
   });
-  if (result.outcome === 'rejected') {
-    io.stdout(flags.json ? `${JSON.stringify(result)}\n` : `progress was refused: ${result.reason}\n`);
-    return 1;
-  }
-  io.stdout(`${flags.json ? JSON.stringify(result) : progressText(result.progress)}\n`);
-  return 0;
+  return printResult(result, flags.json, io);
 }
