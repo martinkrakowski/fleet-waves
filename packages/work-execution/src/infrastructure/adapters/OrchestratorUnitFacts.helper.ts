@@ -29,6 +29,9 @@
  *   65536 entries is not listed further and `held` is `null`.
  * - Schema validation: bytes that are not UTF-8 or hold a NUL give `null`; a
  *   missing notes line gives `null` for its fact. No case throws.
+ * - Approved orders: a list with a hole, or an order with a malformed id, plan
+ *   reference or owned paths, makes the order facts unknown; unknown work is
+ *   never a free path.
  * - Exact keys: an unknown notes key is ignored; any other non-empty receipt
  *   line makes `reviewed` `null`.
  * - Reserved keys (`__proto__`, `constructor`, `prototype`): ignored in notes,
@@ -42,6 +45,7 @@ import { constants, existsSync, realpathSync } from 'node:fs';
 import { open, opendir, type FileHandle } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 
+import { ID_TOKEN_PATTERN } from '../../domain/held-work-order.js';
 import {
   PLAN_ID_PATTERN,
   PLAN_PROJECT_ID_PATTERN,
@@ -73,7 +77,10 @@ export interface OrchestratorUnitFactsLane {
   readonly merged: boolean;
 }
 
-/** One approved order of the caller's input; `ownedPaths` is null when unreadable. */
+/**
+ * One approved order of the caller's input; `ownedPaths` is null when unreadable.
+ * A list of owned paths that is empty, sparse or not comparable is not a usable order.
+ */
 export interface OrchestratorUnitFactsOrder {
   readonly id: string;
   readonly ownedPaths: readonly string[] | null;
@@ -289,13 +296,35 @@ function isPlainPath(path: string): boolean {
   return path.split('/').every((part) => PLAIN_NAME.test(part) && part !== '.' && part !== '..');
 }
 
+/** A dense list holds a value at every index; a hole is missing work, never an absent item. */
+function isDenseList(values: readonly unknown[]): boolean {
+  for (let index = 0; index < values.length; index += 1) {
+    if (!Object.hasOwn(values, index)) return false;
+  }
+  return true;
+}
+
 /**
- * The paths without a trailing slash, or null when the list is empty or one is no plain path inside
- * the repository. The owned paths of a unit and of a work order both pass here before they are compared.
+ * The paths without a trailing slash, or null when the list is empty, sparse or one is no plain path
+ * inside the repository. The owned paths of a unit and of a work order both pass here before they are compared.
  */
 export function comparablePaths(paths: readonly string[]): string[] | null {
+  if (!isDenseList(paths)) return null;
   const bare = paths.map((path) => path.replace(/\/$/, ''));
   return bare.length > 0 && bare.every(isPlainPath) ? bare : null;
+}
+
+/** The comparable paths of one order, or null when its list is empty, sparse or not comparable. */
+function comparableOrderPaths(value: unknown): readonly string[] | null {
+  if (!Array.isArray(value)) return null;
+  const paths: unknown[] = value;
+  if (!isDenseList(paths)) return null;
+  const plain: string[] = [];
+  for (const path of paths) {
+    if (typeof path !== 'string') return null;
+    plain.push(path);
+  }
+  return comparablePaths(plain);
 }
 
 function ownedPathItems(value: string): string[] | null {
@@ -451,19 +480,27 @@ function strictOwnerOf(
   return match === undefined ? null : laneKeyOf(match);
 }
 
-/** A longer unique lane name owns an order it also fits, so a short lane never blocks on it. */
+/** Longest lane name that fits an order id, over all lanes. */
+function longestFittingName(lanes: readonly OrchestratorUnitFactsLane[], orderId: string): string | null {
+  let best: string | null = null;
+  for (const lane of lanes) {
+    if ((best === null || lane.lane.length > best.length) && orderPrefixMatches(orderId, lane.lane)) {
+      best = lane.lane;
+    }
+  }
+  return best;
+}
+
+/** The longest fitting name owns an order only when that name is unique. */
 function prefixOwnerOf(
   lanes: readonly OrchestratorUnitFactsLane[],
   counts: ReadonlyMap<string, number>,
   orderId: string,
 ): string | null {
-  let best: OrchestratorUnitFactsLane | null = null;
-  for (const lane of lanes) {
-    if (counts.get(lane.lane) !== 1) continue;
-    const longer = best === null || lane.lane.length > best.lane.length;
-    if (longer && orderPrefixMatches(orderId, lane.lane)) best = lane;
-  }
-  return best === null ? null : laneKeyOf(best);
+  const name = longestFittingName(lanes, orderId);
+  if (name === null || counts.get(name) !== 1) return null;
+  const owner = lanes.find((lane) => lane.lane === name);
+  return owner === undefined ? null : laneKeyOf(owner);
 }
 
 /** Each order's owning lane key; an order with a planRef is attributed strictly. */
@@ -493,7 +530,7 @@ function ambiguousLaneKeys(
     const unscoped = orders.some(
       (order) =>
         (order.planRef === undefined || order.planRef === null) &&
-        orderPrefixMatches(order.id, lane.lane),
+        longestFittingName(lanes, order.id) === lane.lane,
     );
     if (unscoped) keys.add(laneKeyOf(lane));
   }
@@ -513,11 +550,12 @@ function pathsFreeFact(
   pullRequestFiles: readonly string[] | null,
 ): boolean | null {
   if (owned === null || orders === null || ownerships === null || pullRequestFiles === null) return null;
-  if (orders.some((order) => order.ownedPaths === null)) return null;
   const others: string[] = [];
-  orders.forEach((order, index) => {
-    if (ownerships[index] !== laneKey) others.push(...(order.ownedPaths as readonly string[]));
-  });
+  for (const [index, order] of orders.entries()) {
+    const paths = comparableOrderPaths(order.ownedPaths);
+    if (paths === null) return null;
+    if (ownerships[index] !== laneKey) others.push(...paths);
+  }
   const obstacles = [...others, ...pullRequestFiles];
   return owned.some((own) => obstacles.some((other) => pathsOverlap(own, other))) ? false : true;
 }
@@ -713,6 +751,38 @@ async function closeSubdirectory(subdirectory: Subdirectory): Promise<void> {
   await subdirectory.directory.handle.close().catch(() => undefined);
 }
 
+function isValidPlanRef(value: unknown): boolean {
+  if (value === undefined || value === null) return true;
+  if (typeof value !== 'object' || Array.isArray(value)) return false;
+  const ref = value as Record<string, unknown>;
+  return (
+    typeof ref.projectId === 'string' &&
+    PLAN_PROJECT_ID_PATTERN.test(ref.projectId) &&
+    typeof ref.planId === 'string' &&
+    PLAN_ID_PATTERN.test(ref.planId) &&
+    typeof ref.laneId === 'string' &&
+    PLANNED_LANE_ID_PATTERN.test(ref.laneId)
+  );
+}
+
+function isValidOrder(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const order = value as Record<string, unknown>;
+  if (typeof order.id !== 'string' || !ID_TOKEN_PATTERN.test(order.id)) return false;
+  if (order.ownedPaths !== null && comparableOrderPaths(order.ownedPaths) === null) return false;
+  return isValidPlanRef(order.planRef);
+}
+
+/** A hole in the list is a missing order, never an absent one; the whole list is then unknown. */
+function validOrders(orders: unknown): orders is readonly OrchestratorUnitFactsOrder[] {
+  try {
+    return Array.isArray(orders) && isDenseList(orders) && orders.every(isValidOrder);
+  } catch {
+    // A field that cannot be read makes its order, and so the list, unknown.
+    return false;
+  }
+}
+
 function validInputs(lanes: readonly OrchestratorUnitFactsLane[]): boolean {
   const keys = new Set<string>();
   for (const lane of lanes) {
@@ -747,7 +817,8 @@ export async function readUnitFacts(input: OrchestratorUnitFactsInput): Promise<
   try {
     const flatBriefNames = flatBriefs.state === 'ok' ? await listBriefNames(flatBriefs.directory.base) : null;
     const dayState = root === null ? null : await dayStateOf(root.base);
-    const ownerships = input.approvedOrders === null ? null : orderOwnerLanes(input.lanes, input.approvedOrders);
+    const orders = validOrders(input.approvedOrders) ? input.approvedOrders : null;
+    const ownerships = orders === null ? null : orderOwnerLanes(input.lanes, orders);
     const laneNameCounts = new Map<string, number>();
     for (const lane of input.lanes) laneNameCounts.set(lane.lane, (laneNameCounts.get(lane.lane) ?? 0) + 1);
     const context: ReadContext = {
@@ -756,11 +827,11 @@ export async function readUnitFacts(input: OrchestratorUnitFactsInput): Promise<
       flatBriefs,
       flatReceipts,
       flatBriefNames,
-      orders: input.approvedOrders,
+      orders,
       ownerships,
-      ambiguousKeys: input.approvedOrders === null
+      ambiguousKeys: orders === null
         ? new Set<string>()
-        : ambiguousLaneKeys(input.lanes, input.approvedOrders, laneNameCounts),
+        : ambiguousLaneKeys(input.lanes, orders, laneNameCounts),
       pullRequestFiles: input.openPullRequestFiles,
       sha256: input.sha256,
     };
