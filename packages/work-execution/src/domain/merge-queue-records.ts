@@ -522,6 +522,18 @@ export function isMergeQueueEntryLive(entry: Pick<MergeQueueEntryRecord, 'state'
   }
 }
 
+/**
+ * The list after an entry became `dropped` or `superseded`: its record moves to the end, every
+ * other row keeps its relative order. The record carries no time for either state, so the place
+ * is what tells which of them settled last (`pruneTerminalMergeQueueEntries`).
+ */
+export function settleMergeQueueEntry(
+  entries: readonly MergeQueueEntryRecord[],
+  settled: MergeQueueEntryRecord,
+): readonly MergeQueueEntryRecord[] {
+  return [...entries.filter((entry) => entry.entryId !== settled.entryId), settled];
+}
+
 export function sameMergeQueueIdentity(
   left: Pick<MergeQueueEntryRecord, 'repository' | 'pullRequest' | 'headOid'>,
   right: Pick<MergeQueueEntryRecord, 'repository' | 'pullRequest' | 'headOid'>,

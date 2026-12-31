@@ -640,35 +640,80 @@ describe('merge queue cap pruning', () => {
     expectAllValid(decision.entries);
   });
 
-  it('keeps terminal entries untouched below the 5000 cap', () => {
-    const terminals = [
-      terminalEntry('merged', { mergedAtIso: '2026-10-01T00:00:00.000Z' }),
-      terminalEntry('dropped', { enqueuedAtIso: '2026-10-02T00:00:00.000Z' }),
-      terminalEntry('superseded', { enqueuedAtIso: '2026-10-03T00:00:00.000Z' }),
-      terminalEntry('dropped', { enqueuedAtIso: '2026-10-04T00:00:00.000Z' }),
+  it('keeps every terminal entry up to the 5000 cap and removes only the oldest one past it', () => {
+    const oldest = terminalEntry('merged', { mergedAtIso: '2026-10-01T00:00:00.000Z' });
+    const others = [
+      terminalEntry('dropped', { enqueuedAtIso: '2026-11-02T00:00:00.000Z' }),
+      terminalEntry('superseded', { enqueuedAtIso: '2026-11-03T00:00:00.000Z' }),
     ];
-    const live = liveEntries(2);
-    const entries = [...terminals, ...live];
-    const created = decideMergeEnqueue(entries, input({ pullRequest: 90000, headOid: HEAD_B }));
-    expect(created.outcome).toBe('created');
-    if (created.outcome === 'created') {
-      expect(created.entries).toHaveLength(entries.length + 1);
-      expect(created.entries.slice(0, terminals.length)).toEqual(terminals);
+    const live = liveEntries(MERGE_QUEUE_ORDER_CAP - 4);
+    const entries = [...others, oldest, ...live];
+    const atCap = decideMergeEnqueue(entries, input({ pullRequest: 90000, headOid: HEAD_B }));
+    expect(atCap.outcome).toBe('created');
+    if (atCap.outcome !== 'created') {
+      return;
     }
-    const dropped = decideMergeDrop(entries, live[0]!.entryId);
+    expect(atCap.entries).toEqual([...entries, atCap.record]);
+    expect(atCap.entries).toHaveLength(MERGE_QUEUE_ORDER_CAP);
+    const pastCap = decideMergeEnqueue(atCap.entries, input({
+      pullRequest: 90001,
+      headOid: HEAD_B,
+      entryId: nextEntryId(),
+      successorEntryId: nextEntryId(),
+    }));
+    expect(pastCap.outcome).toBe('created');
+    if (pastCap.outcome !== 'created') {
+      return;
+    }
+    expect(pastCap.entries).toEqual([...others, ...live, atCap.record, pastCap.record]);
+  });
+
+  it('keeps a merged entry while an older dropped one exists and removes it when it is the only terminal entry', () => {
+    const merged = terminalEntry('merged', {
+      enqueuedAtIso: '2026-10-01T00:00:00.000Z',
+      mergedAtIso: '2026-11-25T00:00:00.000Z',
+    });
+    const dropped = terminalEntry('dropped', { enqueuedAtIso: '2026-11-24T00:00:00.000Z' });
+    const first = decideMergeEnqueue(
+      [merged, ...liveEntries(MERGE_QUEUE_ORDER_CAP - 2), dropped],
+      input({ pullRequest: 90000, headOid: HEAD_B }),
+    );
+    expect(first.outcome).toBe('created');
+    if (first.outcome !== 'created') {
+      return;
+    }
+    expect(first.entries.filter((entry) => !isMergeQueueEntryLive(entry))).toEqual([merged]);
+    const second = decideMergeEnqueue(first.entries, input({
+      pullRequest: 90001,
+      headOid: HEAD_B,
+      entryId: nextEntryId(),
+      successorEntryId: nextEntryId(),
+    }));
+    expect(second.outcome).toBe('created');
+    if (second.outcome !== 'created') {
+      return;
+    }
+    expect(second.entries).toHaveLength(MERGE_QUEUE_ORDER_CAP);
+    expect(second.entries.every((entry) => isMergeQueueEntryLive(entry))).toBe(true);
+  });
+
+  it('moves a dropped entry to the end and a superseded one to just before its successor', () => {
+    const [first, second, third] = liveEntries(3) as [MergeQueueEntryRecord, MergeQueueEntryRecord, MergeQueueEntryRecord];
+    const dropped = decideMergeDrop([first, second, third], first.entryId);
     expect(dropped.outcome).toBe('dropped');
     if (dropped.outcome === 'dropped') {
-      expect(dropped.entries).toHaveLength(entries.length);
-      expect(dropped.entries.slice(0, terminals.length)).toEqual(terminals);
+      expect(dropped.entries).toEqual([second, third, dropped.record]);
     }
-    const retried = decideMergeRetry(entries, terminals[3]!.entryId, {
-      entryId: nextEntryId(),
-      enqueuedAtIso: RETRY_AT,
-    });
-    expect(retried.outcome).toBe('retried');
-    if (retried.outcome === 'retried') {
-      expect(retried.entries).toHaveLength(entries.length + 1);
-      expect(retried.entries.slice(0, terminals.length)).toEqual(terminals);
+    const superseded = decideMergeEnqueue([first, second, third], input({
+      pullRequest: second.pullRequest,
+      headOid: HEAD_B,
+    }));
+    expect(superseded.outcome).toBe('supersedes');
+    if (superseded.outcome === 'supersedes') {
+      expect(superseded.entries.map((entry) => entry.entryId)).toEqual([
+        first.entryId, third.entryId, second.entryId, superseded.record.entryId,
+      ]);
+      expect(superseded.record.supersedes).toBe(second.entryId);
     }
   });
 
@@ -818,17 +863,22 @@ describe('pruneTerminalMergeQueueEntries', () => {
     expect(Object.hasOwn(pruned, 2)).toBe(false);
   });
 
-  it('orders eviction by timestamp, entryId and original index, deprioritizing the preserved id', () => {
-    const preserved = terminalEntry('superseded', { entryId: idOf(1), enqueuedAtIso: '2026-10-01T00:00:00.000Z' });
-    const biggerId = terminalEntry('superseded', { entryId: idOf(3), enqueuedAtIso: '2026-11-01T00:00:00.000Z' });
-    const smallerId = terminalEntry('superseded', { entryId: idOf(2), enqueuedAtIso: '2026-11-01T00:00:00.000Z' });
-    const earliest = terminalEntry('dropped', { entryId: idOf(9), enqueuedAtIso: '2026-09-01T00:00:00.000Z' });
-    const live = makeEntry({ entryId: idOf(8) });
-    const pruned = pruneTerminalMergeQueueEntries(
-      [preserved, biggerId, smallerId, earliest, live],
-      2,
-      preserved.entryId,
-    );
-    expect(pruned).toEqual([preserved, live]);
+  it('orders eviction by the newest enqueue time up to each place, then by place, with the preserved id last', () => {
+    const preserved = terminalEntry('superseded', { entryId: idOf(1), enqueuedAtIso: '2026-09-01T00:00:00.000Z' });
+    const earliest = terminalEntry('dropped', { entryId: idOf(9), enqueuedAtIso: '2026-10-01T00:00:00.000Z' });
+    const live = makeEntry({ entryId: idOf(8), enqueuedAtIso: '2026-11-01T00:00:00.000Z' });
+    const firstAfter = terminalEntry('dropped', { entryId: idOf(3), enqueuedAtIso: '2026-10-20T00:00:00.000Z' });
+    const secondAfter = terminalEntry('superseded', { entryId: idOf(2), enqueuedAtIso: '2026-08-01T00:00:00.000Z' });
+    // Merged before the live row was queued, so before the two rows behind that live row settled.
+    const merged = terminalEntry('merged', {
+      entryId: idOf(4), enqueuedAtIso: '2026-10-22T00:00:00.000Z', mergedAtIso: '2026-10-25T00:00:00.000Z',
+    });
+    const entries = [preserved, earliest, merged, live, firstAfter, secondAfter];
+    const prune = (maxLength: number) => pruneTerminalMergeQueueEntries(entries, maxLength, preserved.entryId);
+    expect(prune(5)).toEqual([preserved, merged, live, firstAfter, secondAfter]);
+    expect(prune(4)).toEqual([preserved, live, firstAfter, secondAfter]);
+    expect(prune(3)).toEqual([preserved, live, secondAfter]);
+    expect(prune(2)).toEqual([preserved, live]);
+    expect(prune(1)).toEqual([live]);
   });
 });

@@ -20,6 +20,7 @@ import {
   orderMergeQueue,
   readMergeQueueEntryRecord,
   sameMergeQueueIdentity,
+  settleMergeQueueEntry,
 } from './merge-queue-records.js';
 import type {
   MergeQueueEnqueuedBy,
@@ -114,70 +115,47 @@ function isQueueListValid(entries: readonly MergeQueueEntryRecord[]): boolean {
 interface TerminalPruneCandidate {
   readonly index: number;
   readonly preserved: boolean;
-  readonly sortIso: string;
-  readonly sortMs: number;
-  readonly entryId: string;
+  readonly settledMs: number;
 }
 
-function compareCodeUnits(left: string, right: string): number {
-  if (left < right) {
-    return -1;
-  }
-  if (left > right) {
-    return 1;
-  }
-  return 0;
-}
-
-function compareTimestampMs(left: number, right: number): number {
-  const leftInvalid = Number.isNaN(left);
-  const rightInvalid = Number.isNaN(right);
-  if (leftInvalid || rightInvalid) {
-    if (leftInvalid && rightInvalid) {
-      return 0;
-    }
-    return leftInvalid ? 1 : -1;
-  }
-  return left - right;
-}
-
+/** Oldest settled first, the preserved row last; equal times fall back to the place in the list. */
 function compareTerminalCandidates(left: TerminalPruneCandidate, right: TerminalPruneCandidate): number {
   if (left.preserved !== right.preserved) {
     return left.preserved ? 1 : -1;
   }
-  const ms = compareTimestampMs(left.sortMs, right.sortMs);
-  if (ms !== 0) {
-    return ms;
-  }
-  const iso = compareCodeUnits(left.sortIso, right.sortIso);
-  if (iso !== 0) {
-    return iso;
-  }
-  const id = compareCodeUnits(left.entryId, right.entryId);
-  return id !== 0 ? id : left.index - right.index;
+  return left.settledMs === right.settledMs ? left.index - right.index : left.settledMs - right.settledMs;
 }
 
+/**
+ * The evictable rows with the time each one settled. A merged row records it. A dropped or
+ * superseded row does not, but it moved to the end of the list when it settled
+ * (`settleMergeQueueEntry`), so it settled no earlier than the newest `enqueuedAtIso` up to and
+ * including its own place: that lower bound stands in. Its own `enqueuedAtIso` would not do,
+ * because a row that waited for long and settled a moment ago would read as the oldest.
+ */
 function terminalPruneCandidates(
   entries: readonly MergeQueueEntryRecord[],
   preserveEntryId?: string,
 ): TerminalPruneCandidate[] {
   const candidates: TerminalPruneCandidate[] = [];
+  let newestEnqueuedMs = Number.NEGATIVE_INFINITY;
   for (let index = 0; index < entries.length; index += 1) {
     if (!Object.hasOwn(entries, index)) {
       continue;
     }
     const read = readMergeQueueEntryRecord(entries[index]);
-    if (!read.ok || isMergeQueueEntryLive(read.record)) {
+    if (!read.ok) {
       continue;
     }
     const record = read.record;
-    const sortIso = record.mergedAtIso ?? record.enqueuedAtIso;
+    newestEnqueuedMs = Math.max(newestEnqueuedMs, Date.parse(record.enqueuedAtIso));
+    if (isMergeQueueEntryLive(record)) {
+      continue;
+    }
     candidates.push({
       index,
       preserved: preserveEntryId !== undefined && record.entryId === preserveEntryId,
-      sortIso,
-      sortMs: Date.parse(sortIso),
-      entryId: record.entryId,
+      settledMs: record.mergedAtIso === null ? newestEnqueuedMs : Date.parse(record.mergedAtIso),
     });
   }
   return candidates;
@@ -367,10 +345,7 @@ function trySupersedeEnqueue(
   if (!supersededRead.ok) {
     return { outcome: 'refused', reason: 'invalid-entry-id' };
   }
-  const next = entries.map((entry) =>
-    entry.entryId === predecessor.entryId ? supersededRead.record : entry,
-  );
-  next.push(successorRead.record);
+  const next = [...settleMergeQueueEntry(entries, supersededRead.record), successorRead.record];
   const bounded = pruneTerminalMergeQueueEntries(next, MERGE_QUEUE_ORDER_CAP, predecessor.entryId);
   if (bounded.length > MERGE_QUEUE_ORDER_CAP) {
     return { outcome: 'refused', reason: 'queue-full' };
@@ -463,10 +438,11 @@ export function decideMergeDrop(
       if (!droppedRead.ok) {
         return { outcome: 'refused', reason: 'unknown-entry' };
       }
-      const next = entries.map((candidate) =>
-        candidate.entryId === entry.entryId ? droppedRead.record : candidate,
-      );
-      return { outcome: 'dropped', entries: next, record: droppedRead.record };
+      return {
+        outcome: 'dropped',
+        entries: settleMergeQueueEntry(entries, droppedRead.record),
+        record: droppedRead.record,
+      };
     }
     return { outcome: 'refused', reason: 'unknown-entry' };
   } catch {

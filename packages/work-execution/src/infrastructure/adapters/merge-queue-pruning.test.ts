@@ -111,7 +111,8 @@ async function readQueue(stateDir: string): Promise<MergeQueueEntryRecord[]> {
   return JSON.parse(await readFile(queuePath(stateDir), 'utf8')) as MergeQueueEntryRecord[];
 }
 
-describe('MergeQueueRepositoryAdapter terminal pruning', () => {
+/** Each test reads and validates a full queue file several times; the limit only stops a hang. */
+describe('MergeQueueRepositoryAdapter terminal pruning', { timeout: 60_000 }, () => {
   it('persists at most 5000 entries across enqueue, retry, and superseding transition in MergeQueueRepositoryAdapter', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'fleet-merge-queue-pruning-'));
     try {
@@ -177,7 +178,7 @@ describe('MergeQueueRepositoryAdapter terminal pruning', () => {
         enqueuedAtIso: '2026-10-04T00:00:00.000Z',
         mergedAtIso: '2026-10-05T00:00:00.000Z',
       });
-      const initialBytes = await writeQueue(dir, [...liveEntries(MERGE_QUEUE_ORDER_CAP - 2), older, middle, newest]);
+      const initialBytes = await writeQueue(dir, [older, middle, newest, ...liveEntries(MERGE_QUEUE_ORDER_CAP - 2)]);
 
       const readOnly = new MergeQueueRepositoryAdapter({ stateDir: dir, readOnly: true });
       expect(await readOnly.listMergeEntries({ deadlineIso: deadline() })).toHaveLength(MERGE_QUEUE_ORDER_CAP + 1);
@@ -197,6 +198,32 @@ describe('MergeQueueRepositoryAdapter terminal pruning', () => {
       const refused = await adapter.enqueueMergeEntry(enqueueCommand());
       expect(refused).toEqual({ outcome: 'refused', reason: 'invalid-entry-id' });
       expect(await readFile(queuePath(dir), 'utf8')).toBe(liveBytes);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('drops a live entry of an over-cap file and keeps the dropped row over the older terminal one', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'fleet-merge-queue-drop-'));
+    try {
+      const older = terminalEntry('dropped', { entryId: idOf(1), enqueuedAtIso: '2026-10-01T00:00:00.000Z' });
+      const newer = terminalEntry('dropped', { entryId: idOf(2), enqueuedAtIso: '2026-10-02T00:00:00.000Z' });
+      const target = makeEntry({ entryId: idOf(3) });
+      const recent = liveEntries(MERGE_QUEUE_ORDER_CAP - 2).map((entry) =>
+        terminalEntry('merged', { entryId: entry.entryId, pullRequest: entry.pullRequest }),
+      );
+      await writeQueue(dir, [older, newer, target, ...recent]);
+      const adapter = new MergeQueueRepositoryAdapter({ stateDir: dir });
+
+      const dropped = await adapter.dropMergeEntry({ entryId: target.entryId, deadlineIso: deadline() });
+      expect(dropped.outcome).toBe('dropped');
+      const afterDrop = await readQueue(dir);
+      expect(afterDrop).toEqual([
+        newer,
+        ...recent,
+        { ...target, state: 'dropped', reason: 'operator-dropped', revision: target.revision + 1 },
+      ]);
+      expect(afterDrop).toHaveLength(MERGE_QUEUE_ORDER_CAP);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
