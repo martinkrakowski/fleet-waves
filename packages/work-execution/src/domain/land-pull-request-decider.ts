@@ -58,11 +58,12 @@ function validInput(facts: LandPullRequestFacts): boolean {
   for (const label of facts.labels) {
     if (typeof label !== 'string') return false;
   }
-  return true;
+  // A flag that is missing must not read as done: its step would be left out silently.
+  return typeof facts.premergePostedOnHead === 'boolean' && typeof facts.alreadyEnqueuedOnHead === 'boolean';
 }
 
 function unknownForge(facts: LandPullRequestFacts): boolean {
-  return facts.prState === 'unknown' || facts.liveHeadSha === null || facts.isDraft === null;
+  return facts.prState === 'unknown' || facts.liveHeadSha === null || typeof facts.isDraft !== 'boolean';
 }
 
 function readTierLabel(labels: readonly string[]): TierLabelRead {

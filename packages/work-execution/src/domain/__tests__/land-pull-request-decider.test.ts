@@ -40,6 +40,12 @@ describe('decideLandPullRequest', () => {
       ['unknown pr state', facts({ prState: 'unknown' }), 'forge-unknown'],
       ['null live head', facts({ liveHeadSha: null }), 'forge-unknown'],
       ['null draft flag', facts({ isDraft: null }), 'forge-unknown'],
+      ['missing draft flag', facts({ isDraft: undefined }), 'forge-unknown'],
+      ['missing premerge flag', facts({ premergePostedOnHead: undefined, alreadyEnqueuedOnHead: false }), 'invalid-input'],
+      ['missing queue flag', facts({ alreadyEnqueuedOnHead: undefined }), 'invalid-input'],
+      ['text for a flag', facts({ alreadyEnqueuedOnHead: 'no' as unknown as boolean }), 'invalid-input'],
+      ['closed pr without a head', facts({ prState: 'closed', liveHeadSha: null }), 'forge-unknown'],
+      ['merged pr with a moved head', facts({ prState: 'merged', liveHeadSha: OTHER_HEAD }), 'pr-not-open'],
       [
         'unknown forge before head and label refusals',
         facts({ prState: 'unknown', liveHeadSha: OTHER_HEAD, labels: ['tier:1', 'tier:2'] }),
