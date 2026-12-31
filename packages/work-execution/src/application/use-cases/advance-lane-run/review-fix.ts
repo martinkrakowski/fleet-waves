@@ -22,7 +22,7 @@ import type { ReviewJobExit, ReviewJobPort, ReviewJobStatusResult } from '../../
 import type { AttemptRecord, AttemptRunnerRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import type { HandoverFinding, RenderHandoverBriefInput } from '../../../domain/lane-run-handover.js';
 import { withoutEditOnlyInstruction } from '../../../domain/edit-only-instruction.js';
-import { ciIssueFindingsOf, isRenderableHandoverPath, originalBriefOf, renderHandoverBrief } from '../../../domain/lane-run-handover.js';
+import { ciIssueFindingsOf, MAX_CI_ISSUE_FINDINGS, isRenderableHandoverPath, originalBriefOf, renderHandoverBrief } from '../../../domain/lane-run-handover.js';
 import { diffCheckRefusalOf } from '../../../domain/lane-diff-check.js';
 import { fixProofCommandsOf } from '../../../domain/fix-proof-commands.js';
 import type { FixProofCommands } from '../../../domain/fix-proof-commands.js';
@@ -3303,28 +3303,31 @@ async function fixPrepareGateReviewFindingsStep(
 }
 
 /**
- * CB41: the CI-fix round's brief lists the forge's quality issues (rule, file, line, message) read at the
- * failed head through `CiFailureDetailsPort`. Bounded, screened text that is rendered as data and never
- * executed. Only the CI-fix round reads the forge; an unwired port, a throw or an empty list adds nothing,
- * and the brief keeps its bare `ci-failed` fix.
+ * CB41: the brief of every fix round a CI failure opened lists what failed at that head, read through
+ * `CiFailureDetailsPort`: the quality issues (rule, file, line, message) and the names of the other failed checks.
+ * The issues take the places first, but one name always keeps a place; the renderer orders the list by file.
+ * Bounded, screened text that is rendered as data and never executed. An unwired port, a throw, an answer for
+ * another head or an empty one adds nothing, and the brief keeps its bare `ci-failed` fix.
  */
 async function fixPrepareCiIssuesStep(
   shared: FixPrepareWired,
   context: FixPrepareContext,
 ): Promise<readonly HandoverFinding[]> {
   const port = shared.ctx.deps.ciFailureDetails;
-  if (
-    port === undefined ||
-    shared.gathered.facts.ciFixRound !== true ||
-    context.failure.reasonCode !== 'ci-failed' ||
-    !isArtifactBearing(context.prior)
-  ) {
+  if (port === undefined || context.failure.reasonCode !== 'ci-failed' || !isArtifactBearing(context.prior)) {
     return [];
   }
   const headSha = context.prior.artifacts.headCommit;
   try {
-    const details = await port.readHeadCiFailureDetails({ headSha });
-    return details.headSha === headSha ? ciIssueFindingsOf(details.issues) : [];
+    const details = await port.readHeadCiFailureDetails({ headSha, forFixRound: true });
+    if (details.headSha !== headSha) {
+      return [];
+    }
+    const failedChecks = (details.failedChecks ?? []).map((name) => (
+      { rule: name, filePath: null, line: null, message: 'this check failed' }
+    ));
+    const issues = details.issues.slice(0, MAX_CI_ISSUE_FINDINGS - Math.min(failedChecks.length, 1));
+    return ciIssueFindingsOf([...issues, ...failedChecks]);
   } catch {
     return [];
   }
