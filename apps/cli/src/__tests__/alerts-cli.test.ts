@@ -305,6 +305,24 @@ describe('fleet-v2 alerts commands', () => {
     assertSecretFree(JSON.stringify(attention), dir);
   });
 
+  it('raises the owner alert for an open item of another project', async () => {
+    const dir = state.make();
+    const repo = await seed(dir, [
+      item({ itemId: 'park-other', projectId: 'project-other', kind: 'conductor-park', subject: { kind: 'run', ref: 'run-1' }, firstRaisedAtIso: minutesAgo(200), lastRaisedAtIso: minutesAgo(200) }),
+    ]);
+    for (const project of [{}, { FLEET_DOCTOR_PROJECT_ID: 'project-example' }]) {
+      const delivery = new FakeDelivery();
+      const stateDir = state.make();
+      const tick = await runAlerts(['tick', '--json'], {
+        stateDir, env: { ...ntfyEnv(stateDir), ...project }, loadInstallation: () => installWithAlerts(true, stateDir),
+        attentionItemRepo: repo, delivery, now: () => NOW,
+      });
+      expect(tick.code).toBe(0);
+      expect(delivery.messages).toHaveLength(1);
+      expect(delivery.messages[0].body).toContain('1 run has stopped');
+    }
+  });
+
   it('refuses enabled tick when ntfy endpoint or token file is missing', async () => {
     const dir = state.make();
     const tokenFile = join(dir, TOKEN_BASENAME);

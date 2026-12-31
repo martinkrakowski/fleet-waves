@@ -108,19 +108,31 @@ export function buildCreditFloorOption(
   return { minUsd, readCredit: (timeoutMs) => readInvariantCredit(transport, timeoutMs) };
 }
 
-/** Resolve every open notice the credit floor raised; a refused resolve throws, so the caller tries again. */
-async function resolveCreditFloorItems(runtime: FleetCliRuntime): Promise<void> {
+const CREDIT_NOTICE_UNRESOLVED = 'a credit-floor notice was not resolved';
+
+/**
+ * Resolve every open notice the credit floor raised for its attention project. An unknown project, an unreadable
+ * list and a refused resolve all throw, so the caller tries again.
+ */
+async function resolveCreditFloorItems(
+  runtime: FleetCliRuntime,
+  attentionProjectId: (() => Promise<string | null>) | undefined,
+): Promise<void> {
+  const projectId = (await attentionProjectId?.().catch(() => null)) ?? null;
+  if (projectId === null) {
+    throw new Error(CREDIT_NOTICE_UNRESOLVED);
+  }
   const { listAttentionItems, clearAttentionItem } = runtime.coordination;
-  const { items } = await listAttentionItems.listAttentionItems({ state: 'open' });
+  const { items } = await listAttentionItems.listAttentionItems({ state: 'open', projectId });
   for (const { item } of items) {
-    if (item.kind.startsWith('credit-floor-')) {
+    if (item.projectId === projectId && item.kind.startsWith('credit-floor-')) {
       const result = await clearAttentionItem.clearAttentionItem(
         { action: 'resolve', projectId: item.projectId, kind: item.kind, subject: item.subject, reason: 'resolved' },
         'machine',
         'fleet-v2-conductor',
       );
       if (result.outcome === 'refused') {
-        throw new Error('a credit-floor notice was not resolved');
+        throw new Error(CREDIT_NOTICE_UNRESOLVED);
       }
     }
   }
@@ -846,7 +858,10 @@ export function buildLiveConductorDriver(
               unusableReadings: creditFloorUnusableCount(options.stateDir),
               setHalt: conductor.halt,
               recordAttentionItem: (body, actor) => conductor.recordAttentionItem(body, actor),
-              resolveAttentionItems: () => resolveCreditFloorItems(runtime),
+              // A method, not an arrow: the project is the one this object names when the pass asks.
+              resolveAttentionItems() {
+                return resolveCreditFloorItems(runtime, this.attentionProjectId);
+              },
               attentionProjectId,
             },
           }),

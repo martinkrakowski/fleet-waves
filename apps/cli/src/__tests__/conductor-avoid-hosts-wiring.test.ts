@@ -12,10 +12,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { parseInstallation, type FleetInstallation } from '@fleet/installation';
-import { SeatHealthStoreAdapter, type StartLaneRunDependencies } from '@fleet/work-execution';
+import {
+  SeatHealthStoreAdapter,
+  type ProbeSeatHealthDependencies,
+  type RefreshSeatHealthResult,
+  type StartLaneRunDependencies,
+} from '@fleet/work-execution';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const startDeps = vi.hoisted(() => [] as unknown[]);
+const probeDeps = vi.hoisted(() => [] as unknown[]);
 
 vi.mock('@fleet/work-execution', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@fleet/work-execution')>();
@@ -25,10 +31,17 @@ vi.mock('@fleet/work-execution', async (importOriginal) => {
       startDeps.push(args[0]);
     }
   }
-  return { ...actual, StartLaneRunUseCase: Recorded };
+  class RecordedProbe extends actual.ProbeSeatHealthUseCase {
+    constructor(...args: ConstructorParameters<typeof actual.ProbeSeatHealthUseCase>) {
+      super(...args);
+      probeDeps.push(args[0]);
+    }
+  }
+  return { ...actual, StartLaneRunUseCase: Recorded, ProbeSeatHealthUseCase: RecordedProbe };
 });
 
 import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
+import { createSeatHealthStep, seatHealthStepOf } from '../conductor-seat-health.js';
 import { avoidHostsWiringOf, buildLiveConductorDriver } from '../conductor-wiring.js';
 import { runCli } from '../index.js';
 
@@ -120,11 +133,11 @@ async function storeNotices(runtime: FleetCliRuntime): Promise<readonly unknown[
   return (JSON.parse(out.join('')) as { items: readonly unknown[] }).items;
 }
 
-async function saveProject(runtime: FleetCliRuntime): Promise<void> {
+async function saveProject(runtime: FleetCliRuntime, projectId = 'project-example-1'): Promise<void> {
   await runtime.coordination.projectProfileRepository.saveProfile({
-    projectId: 'project-example-1',
+    projectId,
     displayName: 'Example',
-    repository: 'https://github.com/example/repo',
+    repository: `https://github.com/example/${projectId}`,
     designatedDispatcherHost: FIRST_HOST,
     policyRevision: 'policy-example-1',
     maxConcurrentLanes: 1,
@@ -257,5 +270,79 @@ describe('the conductor avoid-hosts wiring', () => {
     const notices = await storeNotices(runtime);
     expect(notices).toHaveLength(1);
     expect(JSON.stringify(notices)).toContain('The seat-health store could not be read');
+  });
+
+  it('resolves the unreadable seat-health notice only when the refresh read the store', async () => {
+    const calls: string[] = [];
+    let answer: () => Promise<RefreshSeatHealthResult> = async () => ({ outcome: 'unchanged', added: [] });
+    const step = createSeatHealthStep({
+      refresh: () => answer(),
+      probe: async () => ({ outcome: 'none', notices: 'settled' }),
+      raise: async () => void calls.push('raise'),
+      resolveUnreadable: async () => {
+        calls.push('resolve');
+        // A failing resolve never fails the step.
+        throw new Error('example resolve failure');
+      },
+      attentionProjectId: async () => 'project-a',
+    });
+    const callsFor = async (next: () => Promise<RefreshSeatHealthResult>): Promise<readonly string[]> => {
+      calls.length = 0;
+      answer = next;
+      await step(NOW);
+      return [...calls];
+    };
+
+    expect(await callsFor(async () => ({ outcome: 'refused', reason: 'store-unreadable' }))).toEqual(['raise']);
+    for (const reason of ['journal-unreadable', 'stale', 'write-failed'] as const) {
+      expect(await callsFor(async () => ({ outcome: 'refused', reason })), reason).toEqual(['resolve']);
+    }
+    for (const outcome of ['unchanged', 'marked'] as const) {
+      expect(await callsFor(async () => ({ outcome, added: [] })), outcome).toEqual(['resolve']);
+    }
+    expect(await callsFor(() => Promise.reject(new Error('example refresh failure')))).toEqual([]);
+  });
+
+  it("clears the attention project's unreadable seat-health notice after a later readable store and leaves the other project's notice open", async () => {
+    const runtime = runtimeWith(true);
+    await saveProject(runtime, 'project-b');
+    await saveProject(runtime, 'project-a');
+    await runtime.conductor.recordAttentionItem(
+      {
+        projectId: 'project-b',
+        kind: 'seat-health-unreadable',
+        subject: { kind: 'project', ref: 'project-b' },
+        workOrderId: null,
+        summary: 'A notice of another project.',
+      },
+      'fleet-v2-conductor',
+    );
+    const openProjects = async () =>
+      (await runtime.coordination.listAttentionItems.listAttentionItems({ state: 'open', kind: 'seat-health-unreadable' })).items
+        .map(({ item }) => item.projectId)
+        .sort();
+    const store = join(stateDir, 'seat-health.json');
+    writeFileSync(store, UNUSABLE_STORES[0][1]);
+    const driver = buildLiveConductorDriver(runtime, { maxActiveRuns: 1, stateDir });
+    const { preflightRunnerPairs } = (driver.pass as unknown as PassInternals).deps;
+    await preflightRunnerPairs!(NOW);
+    expect(await openProjects()).toEqual(['project-a', 'project-b']);
+
+    writeFileSync(store, JSON.stringify({ version: 1, revision: 0, marks: [], cleared: [] }));
+    // Without a known project nothing is closed, although the store can be read.
+    const unknownProject = [
+      ['no-project', async () => null],
+      ['resolve-unreadable', () => Promise.reject(new Error('example project lookup failure'))],
+    ] as const;
+    for (const [reason, attentionProjectId] of unknownProject) {
+      probeDeps.length = 0;
+      await seatHealthStepOf(runtime, { stateDir, recordAttentionItem: vi.fn(), attentionProjectId })!(NOW);
+      const { resolve } = probeDeps[0] as ProbeSeatHealthDependencies;
+      expect(await resolve('seat-health-unreadable')).toEqual({ outcome: 'refused', reason });
+      expect(await openProjects()).toEqual(['project-a', 'project-b']);
+    }
+
+    await preflightRunnerPairs!(NOW);
+    expect(await openProjects()).toEqual(['project-b']);
   });
 });

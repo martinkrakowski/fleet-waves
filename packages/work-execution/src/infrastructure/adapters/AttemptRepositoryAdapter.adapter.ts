@@ -232,22 +232,27 @@ function rowSource(database: AttemptDatabase): AttemptRowSource {
 
 export type AttemptStoreStampResult = AttemptStoreStamp | null | undefined;
 
+/** The time one `attemptStoreStamp` call has for opening and reading together. */
 const STAMP_BUSY_TIMEOUT_MS = 250;
 
 /**
  * The attempt table's change token when `attempts.json` is a marker, `undefined` when it is not,
- * and `null` when the marker names a database that cannot be read. A dedicated read-only connection
- * keeps the wait for a lock within the tick's budget.
+ * and `null` when the marker names a database that cannot be read or was not read in time. A dedicated
+ * read-only connection keeps the wait for a lock within the tick's budget: it waits only for what is left of it.
  */
 export async function attemptStoreStamp(stateDir: string): Promise<AttemptStoreStampResult> {
   const generation = await markerGenerationAt(path.join(stateDir, 'attempts.json'));
   if (generation === undefined) return undefined;
   const filePath = path.resolve(stateDir, STATE_DATABASE_FILE_NAME);
-  const status = lstatSync(filePath, { throwIfNoEntry: false });
-  if (status === undefined || !status.isFile() || status.size === 0) return null;
+  const deadlineAtMs = Date.now() + STAMP_BUSY_TIMEOUT_MS;
   let handle: StateDatabase | undefined;
   try {
-    handle = openStateDatabase({ filePath, create: false, readOnly: true, busyTimeoutMs: STAMP_BUSY_TIMEOUT_MS });
+    const status = lstatSync(filePath, { throwIfNoEntry: false });
+    if (status === undefined || !status.isFile() || status.size === 0) return null;
+    const remaining = deadlineAtMs - Date.now();
+    if (remaining <= 0) return null;
+    handle = openStateDatabase({ filePath, create: false, readOnly: true, busyTimeoutMs: remaining });
+    if (Date.now() >= deadlineAtMs) return null;
     return handle.read((statements) => readAttemptStoreStamp(statements));
   } catch {
     return null;
