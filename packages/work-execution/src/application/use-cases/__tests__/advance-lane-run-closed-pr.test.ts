@@ -6,7 +6,8 @@ import { describe, expect, it } from 'vitest';
 import type { AttemptRecord, CollectedAttemptArtifacts } from '../../../domain/execution-records.js';
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
-import { laneRunConductEntry, laneRunIntentEntry } from '../../../domain/lane-run-step-facts.js';
+import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
+import { buildLaneRunStepKey, laneRunStopForceKey, laneRunStopKey } from '../../../domain/lane-run-keys.js';
 import type {
   ForgeReadPort,
   ListMergedPullRequestsSinceRequest,
@@ -163,6 +164,8 @@ async function makeWorld(options: {
   mergedSummaries?: readonly MergedPullRequestSinceSummary[];
   mergedList?: 'unavailable' | 'throw';
   ancestryAnswers?: 'answered-false' | 'unavailable' | 'throw';
+  /** The merged head whose ancestry cannot be read while every other one is answered. */
+  unreadableAncestryOf?: string;
 } = {}) {
   const runRepo = new LaneRunRepositoryAdapter();
   const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
@@ -216,7 +219,7 @@ async function makeWorld(options: {
             if (options.ancestryAnswers === 'throw') {
               throw new Error('forge unavailable');
             }
-            if (options.ancestryAnswers === 'unavailable') {
+            if (options.ancestryAnswers === 'unavailable' || request.descendantSha === options.unreadableAncestryOf) {
               return { outcome: 'unavailable' as const, reason: 'not used' };
             }
             return { outcome: 'answered' as const, contains: false };
@@ -260,6 +263,50 @@ async function addMergingRunWithOpenPremerge(world: World): Promise<string> {
     (await world.runJournal.append(laneRunIntentEntry(world.deps.newUlid(), RUN_ID, `${RUN_ID}/r0/premerge@${HEAD12}`, null, NOW))).outcome,
   ).toBe('appended');
   return RUN_ID;
+}
+
+/** One run in `watching-ci` whose collected attempt holds the head and whose acceptance passed at that head. */
+async function addWatchingCiRun(world: World): Promise<string> {
+  expect((await world.runRepo.create(runRecord(world.prNumber))).outcome).toBe('saved');
+  expect(
+    (await world.runRepo.acquireLease(RUN_ID, { holderId: HOLDER, observedFence: 0, leaseUntilIso: LEASE_UNTIL, nowIso: NOW })).outcome,
+  ).toBe('saved');
+  await world.attemptRepo.saveAttempt(collectedAttempt());
+  expect((await world.runJournal.append(laneRunConductEntry(world.deps.newUlid(), RUN_ID, 'watching-ci', NOW))).outcome).toBe('appended');
+  const accept = buildLaneRunStepKey({
+    runId: RUN_ID,
+    round: 0,
+    step: 'accept',
+    seatIndex: 0,
+    attemptOrdinal: null,
+    retry: null,
+    head12: HEAD12,
+  });
+  expect(accept.ok).toBe(true);
+  if (!accept.ok) {
+    throw new Error('fixture must build an accept key');
+  }
+  expect((await world.runJournal.append(laneRunIntentEntry(world.deps.newUlid(), RUN_ID, accept.key, null, NOW))).outcome).toBe('appended');
+  expect(
+    (await world.runJournal.append(laneRunResultEntry(world.deps.newUlid(), RUN_ID, accept.key, 'completed', 'accepted', NOW))).outcome,
+  ).toBe('appended');
+  return RUN_ID;
+}
+
+/** A stop intent on the run: a person asked it to stop. */
+async function addStopIntent(world: World, mode: 'force' | 'graceful'): Promise<void> {
+  const built = mode === 'force' ? laneRunStopForceKey(RUN_ID, 'web') : laneRunStopKey(RUN_ID, 'web');
+  expect(built.ok).toBe(true);
+  if (!built.ok) {
+    throw new Error('fixture must build a stop key');
+  }
+  const entry = {
+    ...laneRunIntentEntry(world.deps.newUlid(), RUN_ID, built.key, null, NOW),
+    mode,
+    // A lease never moves the run's revision, so the stop reads the revision the record was created with.
+    expectedRevision: 1,
+  };
+  expect((await world.runJournal.append(entry)).outcome).toBe('appended');
 }
 
 const advance = (world: World, nowIso: string = LATER) =>
@@ -516,5 +563,79 @@ describe('a merging run whose pull request was closed unmerged', () => {
       { kind: 'number', number: 9 },
       { kind: 'number', number: 9 },
     ]);
+  });
+
+  // A stop a person asked for wins over a merge of another head: the run ends on
+  // the close it confirms, not on the older merge of the same branch.
+  it('follows a requested stop when an older merged pull request does not carry the lane head', async () => {
+    const olderMerge = {
+      readByRef: (ref: PullRequestRef) => {
+        if (ref.kind === 'branch') {
+          return closedRead();
+        }
+        return ref.number === 6 ? mergedRead(6, 'd'.repeat(40), '2026-10-27T09:00:00.000Z') : closedRead();
+      },
+      ancestryAnswers: 'answered-false' as const,
+    };
+    const world = await makeWorld({
+      ...olderMerge,
+      mergedSummaries: [mergedSummary(6, 'd'.repeat(40), '2026-10-27T09:00:00.000Z')],
+    });
+    await addMergingRunWithOpenPremerge(world);
+    await addStopIntent(world, 'force');
+    const withOlderMerge = await advance(world);
+    expect(withOlderMerge).toMatchObject({ outcome: 'entered', state: 'stopped' });
+    expect(withOlderMerge).not.toMatchObject({ outcome: 'parked', qualifier: 'merge' });
+
+    // The same world without that older merge reaches the same outcome.
+    const withoutOlderMerge = await makeWorld({ ...olderMerge, mergedSummaries: [] });
+    await addMergingRunWithOpenPremerge(withoutOlderMerge);
+    await addStopIntent(withoutOlderMerge, 'force');
+    expect(await advance(withoutOlderMerge)).toEqual(withOlderMerge);
+  });
+
+  it('does not stop on request while an older merged pull request may carry the lane head', async () => {
+    const olderHead = 'd'.repeat(40);
+    const newerHead = 'e'.repeat(40);
+    const world = await makeWorld({
+      readByRef: (ref) => {
+        if (ref.kind === 'branch') {
+          return closedRead();
+        }
+        if (ref.number === 6) {
+          return mergedRead(6, olderHead, '2026-10-27T09:00:00.000Z');
+        }
+        return ref.number === 7 ? mergedRead(7, newerHead, OLD_CLOSE) : closedRead();
+      },
+      mergedSummaries: [mergedSummary(6, olderHead, '2026-10-27T09:00:00.000Z'), mergedSummary(7, newerHead, OLD_CLOSE)],
+      ancestryAnswers: 'answered-false',
+      unreadableAncestryOf: olderHead,
+    });
+    await addMergingRunWithOpenPremerge(world);
+    await addStopIntent(world, 'force');
+    expect(await advance(world)).toMatchObject({ outcome: 'parked', qualifier: 'merge' });
+  });
+
+  it('still enters merged with a requested stop when the merged pull request carries the lane head', async () => {
+    const world = await makeWorld({
+      readByRef: (ref) => {
+        if (ref.kind === 'branch') {
+          return closedRead();
+        }
+        return ref.number === 7 ? mergedRead(7, COMMIT, OLD_CLOSE) : closedRead();
+      },
+      mergedSummaries: [mergedSummary(7, COMMIT, OLD_CLOSE)],
+    });
+    await addMergingRunWithOpenPremerge(world);
+    await addStopIntent(world, 'graceful');
+    expect(await advance(world)).toMatchObject({ outcome: 'entered', state: 'merged' });
+  });
+
+  it('reuses the memoized merged pull request list while no stop can follow', async () => {
+    const world = await makeWorld({ read: closedRead(), mergedSummaries: [] });
+    await addWatchingCiRun(world);
+    expect(await advance(world)).toEqual({ outcome: 'waiting', reason: 'ci-unknown' });
+    expect(await advance(world, '2026-10-27T10:01:30.000Z')).toEqual({ outcome: 'waiting', reason: 'ci-unknown' });
+    expect(world.stats.mergedSinceIsos).toHaveLength(1);
   });
 });
