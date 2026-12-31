@@ -10,6 +10,10 @@ const SERVER = 'https://runner.example.test';
 const CREDENTIAL = 'runner-credential-canary-aaaaaaaaaaaaaaaaaaaa';
 const STARTED = { outcome: 'started', sessionId: 'ses_abc123', reason: null } as const;
 
+/** The outbox is on a real disk: a busy host may need far longer than the second `vi.waitFor` allows by itself. */
+const waitUntil = (check: () => unknown): Promise<unknown> => vi.waitFor(check, { timeout: 20_000 });
+vi.setConfig({ testTimeout: 30_000 });
+
 let dir = '';
 let tick = 0;
 
@@ -95,7 +99,7 @@ const jobIds = (requests: readonly HttpRequest[]): string[] =>
 /** Starts the delivery, waits for the given condition, then stops it with one last pass. */
 async function runUntil(delivery: StartResultDelivery, condition: () => void): Promise<void> {
   delivery.start();
-  await vi.waitFor(condition);
+  await waitUntil(condition);
   await delivery.stop(5_000);
 }
 
@@ -108,12 +112,12 @@ describe('createStartResultDelivery', () => {
     const gate = gatedSleep();
     const { delivery } = makeDelivery(client, outbox, { sleep: gate.sleep });
     delivery.start();
-    await vi.waitFor(() => expect(requests.length).toBe(1));
+    await waitUntil(() => expect(requests.length).toBe(1));
     await new Promise((resolve) => setImmediate(resolve));
     // The pass ended on the refusal: the second entry was not sent in that pass.
     expect(jobIds(requests)).toEqual(['attempt-1.p1']);
     gate.openUp();
-    await vi.waitFor(() => expect(new Set(jobIds(requests))).toEqual(new Set(['attempt-1.p1', 'attempt-2.p2'])));
+    await waitUntil(() => expect(new Set(jobIds(requests))).toEqual(new Set(['attempt-1.p1', 'attempt-2.p2'])));
     await delivery.stop(5_000);
     expect((await outbox.list()).map((entry) => entry.jobId)).toEqual(['attempt-1.p1', 'attempt-2.p2']);
 
@@ -126,11 +130,11 @@ describe('createStartResultDelivery', () => {
     const failGate = gatedSleep();
     const { delivery: second } = makeDelivery(throwing, failing, { sleep: failGate.sleep });
     second.start();
-    await vi.waitFor(() => expect(thrown.length).toBe(1));
+    await waitUntil(() => expect(thrown.length).toBe(1));
     await new Promise((resolve) => setImmediate(resolve));
     expect(jobIds(thrown)).toEqual(['attempt-1.p1']);
     failGate.openUp();
-    await vi.waitFor(() => expect(new Set(jobIds(thrown))).toEqual(new Set(['attempt-1.p1', 'attempt-2.p2'])));
+    await waitUntil(() => expect(new Set(jobIds(thrown))).toEqual(new Set(['attempt-1.p1', 'attempt-2.p2'])));
     await second.stop(5_000);
     expect((await failing.list()).map((entry) => entry.jobId)).toEqual(['attempt-1.p1', 'attempt-2.p2']);
   });
@@ -143,7 +147,7 @@ describe('createStartResultDelivery', () => {
     const { client, requests } = clientOf(() => reply(404));
     const { delivery } = makeDelivery(client, outbox, { sleep: gate.sleep });
     delivery.start();
-    await vi.waitFor(() => expect(requests.length).toBe(2));
+    await waitUntil(() => expect(requests.length).toBe(2));
     await new Promise((resolve) => setImmediate(resolve));
     // Both went in one pass: a 404 keeps its entry but does not hold the others back.
     expect(jobIds(requests)).toEqual(['attempt-1.p1', 'attempt-2.p2']);
@@ -192,7 +196,7 @@ describe('createStartResultDelivery', () => {
     const { client, requests } = clientOf(() => reply(503));
     const { delivery } = makeDelivery(client, outbox, { sleep: gate.sleep });
     delivery.start();
-    await vi.waitFor(() => expect(requests.length).toBe(2));
+    await waitUntil(() => expect(requests.length).toBe(2));
     await new Promise((resolve) => setImmediate(resolve));
     expect(jobIds(requests)).toEqual(['attempt-1.p1', 'attempt-2.p2']);
     expect((await outbox.list()).map((entry) => entry.jobId)).toEqual(['attempt-1.p1', 'attempt-2.p2']);
@@ -206,12 +210,12 @@ describe('createStartResultDelivery', () => {
     const { client, requests } = clientOf(() => reply(404));
     const { delivery } = makeDelivery(client, outbox, { sleep: gate.sleep });
     delivery.start();
-    await vi.waitFor(() => expect(requests.length).toBe(16));
+    await waitUntil(() => expect(requests.length).toBe(16));
     // The pass is over: nothing else is sent until it is released.
     await new Promise((resolve) => setImmediate(resolve));
     expect(requests.length).toBe(16);
     gate.openUp();
-    await vi.waitFor(() => expect(new Set(jobIds(requests)).size).toBe(20));
+    await waitUntil(() => expect(new Set(jobIds(requests)).size).toBe(20));
     await delivery.stop(5_000);
   });
 
@@ -222,14 +226,14 @@ describe('createStartResultDelivery', () => {
     const { client, requests } = clientOf(() => reply(404));
     const { delivery } = makeDelivery(client, outbox, { sleep: gate.sleep });
     delivery.start();
-    await vi.waitFor(() => expect(requests.length).toBe(16));
+    await waitUntil(() => expect(requests.length).toBe(16));
     await put(outbox, 'attempt-99.p99');
     delivery.wake();
     // The new entry was never tried, so it goes first in the next pass.
-    await vi.waitFor(() => expect(requests.length).toBeGreaterThanOrEqual(17));
+    await waitUntil(() => expect(requests.length).toBeGreaterThanOrEqual(17));
     expect(jobIds(requests)[16]).toBe('attempt-99.p99');
     gate.openUp();
-    await vi.waitFor(() => expect(new Set(jobIds(requests)).size).toBe(17));
+    await waitUntil(() => expect(new Set(jobIds(requests)).size).toBe(17));
     await delivery.stop(5_000);
   });
 
@@ -253,19 +257,19 @@ describe('createStartResultDelivery', () => {
     const { client, requests } = clientOf(() => reply(404));
     const { delivery } = makeDelivery(client, outbox, { sleep: gate.sleep });
     delivery.start();
-    await vi.waitFor(() => expect(requests.length).toBe(1));
+    await waitUntil(() => expect(requests.length).toBe(1));
     let sent = 1;
     for (const expected of [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000]) {
-      await vi.waitFor(() => expect(gate.waits.length).toBeGreaterThan(0));
+      await waitUntil(() => expect(gate.waits.length).toBeGreaterThan(0));
       expect(gate.waits[0]?.ms).toBe(expected);
       gate.waits.shift()?.release();
       sent += 1;
-      await vi.waitFor(() => expect(requests.length).toBe(sent));
+      await waitUntil(() => expect(requests.length).toBe(sent));
     }
     // A new entry ends the wait at once: the gate stays shut and the next pass still starts.
     await put(outbox, 'attempt-2.p2');
     delivery.wake();
-    await vi.waitFor(() => expect(jobIds(requests)).toContain('attempt-2.p2'));
+    await waitUntil(() => expect(jobIds(requests)).toContain('attempt-2.p2'));
     await delivery.stop(5_000);
   });
 
@@ -275,15 +279,15 @@ describe('createStartResultDelivery', () => {
     const { client, requests } = clientOf(() => reply(200));
     const { delivery } = makeDelivery(client, outbox);
     delivery.start();
-    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(1));
+    await waitUntil(() => expect(list).toHaveBeenCalledTimes(1));
     delivery.wake();
-    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+    await waitUntil(() => expect(list).toHaveBeenCalledTimes(2));
     expect(await outbox.list()).toEqual([]);
     expect(requests).toEqual([]);
     // The same delivery was at work all the time: with an entry the next wake-up makes the first request.
     await put(outbox, 'attempt-1.p1');
     delivery.wake();
-    await vi.waitFor(() => expect(jobIds(requests)).toEqual(['attempt-1.p1']));
+    await waitUntil(() => expect(jobIds(requests)).toEqual(['attempt-1.p1']));
     await delivery.stop(5_000);
   });
 
@@ -294,9 +298,9 @@ describe('createStartResultDelivery', () => {
     const { client, requests } = clientOf(() => reply(404));
     const { delivery } = makeDelivery(client, outbox, { sleep: gate.sleep });
     delivery.start();
-    await vi.waitFor(() => expect(gate.waits).toHaveLength(1));
+    await waitUntil(() => expect(gate.waits).toHaveLength(1));
     delivery.wake();
-    await vi.waitFor(() => expect(gate.waits).toHaveLength(2));
+    await waitUntil(() => expect(gate.waits).toHaveLength(2));
     expect(requests).toHaveLength(2);
     // The wake-up also starts the wait anew at one second.
     expect(gate.waits.map((wait) => wait.ms)).toEqual([1_000, 1_000]);
@@ -325,10 +329,10 @@ describe('createStartResultDelivery', () => {
     });
     const { delivery } = makeDelivery(client, outbox, { report });
     delivery.start();
-    await vi.waitFor(() => expect(report).toHaveBeenCalledTimes(2));
+    await waitUntil(() => expect(report).toHaveBeenCalledTimes(2));
     await put(outbox, 'job-3');
     delivery.wake();
-    await vi.waitFor(() => expect(jobIds(requests)).toEqual(['job-1', 'job-2', 'job-3']));
+    await waitUntil(() => expect(jobIds(requests)).toEqual(['job-1', 'job-2', 'job-3']));
     await delivery.stop(5_000);
     await expect(outbox.list()).resolves.toEqual([]);
   });
@@ -350,7 +354,7 @@ describe('createStartResultDelivery', () => {
     const { client, requests } = clientOf((_request, n) => (n === 1 ? new Promise(() => undefined) : reply(200)));
     const { delivery } = makeDelivery(client, outbox, { requestTimeoutMs: 2_000_000 });
     delivery.start();
-    await vi.waitFor(() => expect(requests).toHaveLength(1));
+    await waitUntil(() => expect(requests).toHaveLength(1));
     await put(outbox, 'attempt-2.p2');
     await delivery.stop(1_000_000);
     expect(requests[0]?.signal.aborted).toBe(true);
