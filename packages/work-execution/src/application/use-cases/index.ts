@@ -132,6 +132,7 @@ export * from "./ReserveExecutionCapacityUseCase.use-case.js";
 export * from "./resume-own-lane.js";
 export * from "./resume-recreate-worktree.js";
 export * from "./ResumeLaneRunUseCase.use-case.js";
+export * from "./RetryHeldDispatchUseCase.use-case.js";
 export * from "./ReviewChainUseCase.use-case.js";
 export * from "./run-journal-reads.js";
 export * from "./RunAttemptEnvironmentUseCase.use-case.js";
