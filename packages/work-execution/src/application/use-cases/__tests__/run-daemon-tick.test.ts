@@ -1464,7 +1464,7 @@ describe('RunDaemonTickUseCase deadlines', () => {
     const cases = [
       { name: 'throws', extraMs: 0 },
       { name: 'refused', extraMs: 0 },
-      { name: 'slow', extraMs: 8_000 },
+      { name: 'slow', extraMs: 5_000 },
     ] as const;
 
     for (const testCase of cases) {
@@ -1486,17 +1486,7 @@ describe('RunDaemonTickUseCase deadlines', () => {
       process.on('unhandledRejection', onUnhandled);
 
       try {
-        const seen = watch(
-          h.run({
-            repositories: [repoRef(DIGEST_A)],
-            // The slow case's timed-out lease renewal gives up after
-            // LEASE_RELEASE_TIMEOUT_MS; a deadline past that window keeps the
-            // outer tick from refusing before the renewal settles.
-            ...(testCase.name === 'slow'
-              ? { deadlineIso: new Date(Date.parse(NOW) + 60_000).toISOString() }
-              : {}),
-          }),
-        );
+        const seen = watch(h.run({ repositories: [repoRef(DIGEST_A)] }));
         await vi.advanceTimersByTimeAsync(46_999);
         expect(seen.result).toBeNull();
         await vi.advanceTimersByTimeAsync(1 + testCase.extraMs);
@@ -1553,7 +1543,7 @@ describe('RunDaemonTickUseCase deadlines', () => {
     h.status.read = () => never<DaemonStatusFileRead>();
 
     const seen = watch(h.run());
-    await vi.advanceTimersByTimeAsync(49_999);
+    await vi.advanceTimersByTimeAsync(52_999);
     expect(seen.result).toBeNull();
     await vi.advanceTimersByTimeAsync(1);
 

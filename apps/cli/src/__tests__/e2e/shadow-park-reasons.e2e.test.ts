@@ -257,8 +257,10 @@ function tick(h: Harness, argv: readonly string[] = ['daemon', 'tick']) {
 function expectTickExit(
   result: { readonly code: number; readonly out: string; readonly err: string },
   expected: number,
+  label?: string,
 ): void {
-  expect(result.code, `tick exited ${result.code}; stdout=${result.out}; stderr=${result.err}`).toBe(expected);
+  const prefix = label === undefined ? '' : `${label}; `;
+  expect(result.code, `${prefix}tick exited ${result.code}; stdout=${result.out}; stderr=${result.err}`).toBe(expected);
 }
 
 function lastJson(out: string): Record<string, unknown> {
@@ -441,7 +443,7 @@ describe('S2 shadow park-reasons e2e (narrowed per owner decision 2026-11-17)', 
 
       const result = await tick(h);
 
-      expect(result.code, label).toBe(0);
+      expectTickExit(result, 0, label);
       // The failure is never read as green: the entry parks with backoff and nothing is journalled.
       expectParked(h.stateDir, 1, 'forge-error', {
         attempt: 1,
@@ -615,7 +617,7 @@ describe('S2 refusal paths fail closed', () => {
 
     // The tick refuses before the merge pass: the reason the seam names is
     // the unreadable installation, and nothing was read from the forge.
-    expect(result.code).toBe(1);
+    expectTickExit(result, 1);
     expect(lastJson(result.out)).toMatchObject({
       outcome: 'refused',
       exitCode: 1,
@@ -641,7 +643,7 @@ describe('S2 refusal paths fail closed', () => {
 
     const result = await tick(h);
 
-    expect(result.code).toBe(1);
+    expectTickExit(result, 1);
     expect(lastJson(result.out)).toMatchObject({
       outcome: 'refused',
       exitCode: 1,
@@ -666,7 +668,7 @@ describe('S2 refusal paths fail closed', () => {
     const missing = harness();
     await enqueue(missing.runtime, 1);
     missing.stub.graphql = () => pullRequestPayload({ withoutPullRequest: true });
-    expect((await tick(missing)).code).toBe(0);
+    expectTickExit(await tick(missing), 0);
     expectParked(missing.stateDir, 1, 'forge-error', {
       attempt: 1,
       notBeforeIso: computeMergeBackoffIso(NOW, 0),
@@ -680,7 +682,7 @@ describe('S2 refusal paths fail closed', () => {
       stdout: '',
       stderr: 'gh: Could not resolve to a PullRequest with the number 1',
     });
-    expect((await tick(notFound)).code).toBe(0);
+    expectTickExit(await tick(notFound), 0);
     expect(entryFor(notFound.stateDir, 1)).toMatchObject({ state: 'queued', reason: null, attempt: 0 });
     expect(await notFound.runtime.conductor.laneRunJournal.listForKey(journalKey('merge-pr'))).toHaveLength(0);
 
@@ -688,7 +690,7 @@ describe('S2 refusal paths fail closed', () => {
     const unknownState = harness();
     await enqueue(unknownState.runtime, 1);
     unknownState.stub.graphql = () => pullRequestPayload({ mergeStateStatus: 'WIBBLE' });
-    expect((await tick(unknownState)).code).toBe(0);
+    expectTickExit(await tick(unknownState), 0);
     expect(entryFor(unknownState.stateDir, 1)).toMatchObject({ state: 'queued', reason: null, attempt: 0 });
   });
 
@@ -700,7 +702,7 @@ describe('S2 refusal paths fail closed', () => {
     const contexts = harness();
     await enqueue(contexts.runtime, 1);
     contexts.stub.graphql = () => pullRequestPayload({ contextsNodesNotArray: true });
-    expect((await tick(contexts)).code).toBe(0);
+    expectTickExit(await tick(contexts), 0);
     expectParked(contexts.stateDir, 1, 'forge-error', {
       attempt: 1,
       notBeforeIso: computeMergeBackoffIso(NOW, 0),
@@ -714,7 +716,7 @@ describe('S2 refusal paths fail closed', () => {
     const threads = harness();
     await enqueue(threads.runtime, 1);
     threads.stub.graphql = () => pullRequestPayload({ threadsNodesNotArray: true });
-    expect((await tick(threads)).code).toBe(0);
+    expectTickExit(await tick(threads), 0);
     expect(entryFor(threads.stateDir, 1)).toMatchObject({ state: 'queued', reason: null, attempt: 0 });
     expect(await threads.runtime.conductor.laneRunJournal.listForKey(journalKey('merge-pr'))).toHaveLength(0);
   });
@@ -727,7 +729,7 @@ describe('S2 refusal paths fail closed', () => {
 
       const result = await tick(h);
 
-      expect(result.code, label).toBe(1);
+      expectTickExit(result, 1, label);
       expect(mergePassJob(lastJson(result.out)), label).toMatchObject({
         outcome: 'refused',
         reasonCode: 'queue-unreadable',
@@ -746,7 +748,7 @@ describe('S2 refusal paths fail closed', () => {
 
       const result = await tick(h);
 
-      expect(result.code, label).toBe(1);
+      expectTickExit(result, 1, label);
       expect(lastJson(result.out), label).toEqual({
         outcome: 'refused',
         exitCode: 1,
@@ -762,7 +764,7 @@ describe('S2 refusal paths fail closed', () => {
       },
     });
     const refused = await tick(clockDown);
-    expect(refused.code).toBe(1);
+    expectTickExit(refused, 1);
     expect(lastJson(refused.out)).toMatchObject({ outcome: 'refused', exitCode: 1, reasonCode: 'invalid-clock' });
 
     // A forge runner that throws mid-pass is a forge-error park, not a crash.
@@ -772,7 +774,7 @@ describe('S2 refusal paths fail closed', () => {
       throw new Error('gh exploded');
     };
     const completed = await tick(forgeDown);
-    expect(completed.code).toBe(0);
+    expectTickExit(completed, 0);
     expectParked(forgeDown.stateDir, 1, 'forge-error', {
       attempt: 1,
       notBeforeIso: computeMergeBackoffIso(NOW, 0),
