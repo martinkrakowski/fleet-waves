@@ -651,10 +651,11 @@ describe('CiFailureDetailsAdapter', () => {
         { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: 40, title: 't', message: 'm' }]) },
         prFiles(patch),
       ).readHeadCiFailureDetails({ headSha: HEAD, pullRequestNumber: 7 })).qualityOnChangedLines;
+    // the header counts fit both hunks, so only the line itself makes them unreadable
     // an empty line inside the hunk: the lines after it cannot be numbered
-    expect(await over('@@ -39,2 +39,5 @@\n kept\n\n+forty\n')).toBe('unknown');
+    expect(await over('@@ -39,1 +39,2 @@\n kept\n\n+forty\n')).toBe('unknown');
     // a line inside the hunk that carries no marker
-    expect(await over('@@ -39,2 +39,5 @@\n kept\nunmarked\n+forty\n')).toBe('unknown');
+    expect(await over('@@ -39,1 +39,2 @@\n kept\nunmarked\n+forty\n')).toBe('unknown');
     // the same hunk without either line reads its added lines
     expect(await over('@@ -39,1 +39,2 @@\n kept\n+forty\n')).toBe('some');
   });

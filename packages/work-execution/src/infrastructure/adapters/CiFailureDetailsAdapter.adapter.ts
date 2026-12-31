@@ -960,16 +960,12 @@ async function readPullRequestHead(
   pullRequestNumber: number,
   timeoutMs: number,
 ): Promise<string | null> {
-  let answer: GhInvocationResult;
   try {
-    answer = await runGh(['api', `repos/${owner}/${repo}/pulls/${pullRequestNumber}`, '--jq', '.head.sha'], timeoutMs);
+    const answer = await runGh(['api', `repos/${owner}/${repo}/pulls/${pullRequestNumber}`, '--jq', '.head.sha'], timeoutMs);
+    return answer.exitCode === 0 ? headShaOf(answer.stdout) : null;
   } catch {
     return null; // a throw is settled here so the caller's other fields stay as they were
   }
-  if (answer.exitCode !== 0) {
-    return null;
-  }
-  return headShaOf(answer.stdout);
 }
 
 /**
