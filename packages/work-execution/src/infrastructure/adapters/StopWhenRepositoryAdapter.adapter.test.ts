@@ -926,7 +926,7 @@ describe('StopWhenRepositoryAdapter', () => {
       id: 'stop-mismatched-lease',
       claimedAtIso: isoAt(1000),
       expiresAtIso: isoAt(1000 + DEFAULT_STOP_WHEN_CLAIM_TTL_MS),
-      token: 'mismatched-token',
+      token: 'mismatched-tok',
     };
     const setup = (): { readonly dir: string; readonly bytes: Buffer } => {
       const dir = tempDir();
@@ -946,7 +946,7 @@ describe('StopWhenRepositoryAdapter', () => {
       outcome: 'refused',
       reason: 'already-claimed',
     });
-    expect(await cancelAdapter.releaseClaim('stop-mismatched-lease', 'mismatched-token')).toEqual({
+    expect(await cancelAdapter.releaseClaim('stop-mismatched-lease', 'mismatched-tok')).toEqual({
       outcome: 'refused',
       reason: 'already-claimed',
     });
@@ -963,7 +963,7 @@ describe('StopWhenRepositoryAdapter', () => {
 
     const claimDir = setup();
     const claimAdapter = new StopWhenRepositoryAdapter({ stateDir: claimDir.dir });
-    expect(await claimAdapter.releaseClaim('stop-mismatched-lease', 'mismatched-token')).toEqual({
+    expect(await claimAdapter.releaseClaim('stop-mismatched-lease', 'mismatched-tok')).toEqual({
       outcome: 'refused',
       reason: 'already-claimed',
     });
