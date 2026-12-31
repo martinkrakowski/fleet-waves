@@ -13,6 +13,8 @@ import { fileURLToPath } from "node:url";
 import { createApp, createRouter, toNodeListener } from "h3";
 import { afterEach, afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import { parseInstallation, type FleetInstallation } from "@fleet/installation";
+
 import {
   AttemptRepositoryAdapter,
   ExecutionJournalAdapter,
@@ -146,6 +148,7 @@ function attemptRecord(
   id: string,
   workOrderId: string,
   worktreePath: string,
+  hostName?: string,
 ): Parameters<AttemptRepositoryAdapter["saveAttempt"]>[0] {
   return {
     id,
@@ -167,6 +170,7 @@ function attemptRecord(
       kind: "opencode",
       remotePort: 4166,
       host: null,
+      ...(hostName === undefined ? {} : { hostName }),
       agent: "lane",
       model: "nvidia/z-ai/glm-5.3",
       variant: null,
@@ -262,6 +266,59 @@ async function seedState(stateDir: string): Promise<void> {
   }
 }
 
+function installationWithHostMaxLanes(maxLanes: number): FleetInstallation {
+  const parsed = parseInstallation({
+    schemaVersion: 2,
+    forge: { mode: "none" },
+    hosts: {
+      sol: {
+        transport: "local",
+        worktreeRoot: "/srv/fleet/sol",
+        roles: ["orchestrator", "lane-runner"],
+        runner: { kind: "opencode", port: 46000, maxLanes },
+      },
+    },
+  });
+  if (!parsed.ok) {
+    throw new Error(
+      `test installation failed to parse: ${JSON.stringify(parsed.errors)}`,
+    );
+  }
+  return parsed.installation;
+}
+
+async function seedFixingState(stateDir: string): Promise<void> {
+  const workOrderRepo = new WorkOrderRepositoryAdapter({ stateDir });
+  const attemptRepo = new AttemptRepositoryAdapter({ stateDir });
+  const journal = new ExecutionJournalAdapter({ stateDir });
+  const laneRunRepo = new LaneRunRepositoryAdapter({ stateDir });
+  const laneRunJournal = new LaneRunJournalAdapter({ stateDir });
+
+  await workOrderRepo.saveWorkOrder(workOrderRecord("wo-fix", ["packages/a/x.ts"]));
+  await workOrderRepo.saveWorkOrder(workOrderRecord("wo-busy", ["packages/z/y.ts"]));
+  await attemptRepo.saveAttempt(
+    attemptRecord("att-fix", "wo-fix", "/tmp/opencode/lanes/att-fix", "sol"),
+  );
+  await attemptRepo.saveAttempt(
+    attemptRecord("att-busy", "wo-busy", "/tmp/opencode/lanes/att-busy"),
+  );
+  await journal.saveCapacityReservation({
+    ...RESERVATION,
+    id: "res-busy",
+    attemptId: "att-busy",
+    hostId: "sol-h",
+    hostName: "sol",
+    worktreePath: "/tmp/opencode/lanes/att-busy",
+  });
+
+  const saved = await laneRunRepo.create(runRecord(RUN_0, "wo-fix", ["att-fix"], null));
+  expect(saved).toMatchObject({ outcome: "saved" });
+  const appended = await laneRunJournal.append(
+    laneRunConductEntry("01JB0000000000000000000005", RUN_0, "fixing", SEED_NOW),
+  );
+  expect(appended).toMatchObject({ outcome: "appended" });
+}
+
 async function callList(): Promise<{ status: number; payload: unknown; text: string }> {
   const response = await fetch(`${apiBaseUrl}/v1/runs`, {
     method: "GET",
@@ -318,8 +375,10 @@ type RunsEnvelope = {
       admission: { active: number; inFlight: number; maxActiveRuns: number | null };
       rows: ReadonlyArray<{
         runId: string;
+        state: string;
         placement: string;
         admissionWait: string | null;
+        waitingHost?: string | null;
         slot: { hostName: string; slotIndex: number } | null;
         overlapsWith: readonly string[];
       }>;
@@ -401,6 +460,45 @@ describe("GET /v1/runs", () => {
       const fileText = await readFile(fixturePath, "utf8");
       expect(body).toEqual(JSON.parse(fileText));
     }
+  });
+
+  it("passes configured hostLaneLimits from installation into runs schedule read", async () => {
+    const stateDir = await makeTempDir();
+    await seedFixingState(stateDir);
+
+    configureWorkComposition(
+      createConfiguredWorkComposition({
+        stateDir,
+        installation: installationWithHostMaxLanes(1),
+      }),
+    );
+    const full = await callList();
+    expect(full.status).toBe(200);
+    const fullEnvelope = full.payload as RunsEnvelope;
+    expect(fullEnvelope.result.schedule.rows[0]).toMatchObject({
+      runId: RUN_0,
+      state: "fixing",
+      placement: "waiting",
+      admissionWait: null,
+      waitingHost: "sol",
+    });
+
+    configureWorkComposition(
+      createConfiguredWorkComposition({
+        stateDir,
+        installation: installationWithHostMaxLanes(2),
+      }),
+    );
+    const free = await callList();
+    expect(free.status).toBe(200);
+    const freeEnvelope = free.payload as RunsEnvelope;
+    expect(freeEnvelope.result.schedule.rows[0]).toMatchObject({
+      runId: RUN_0,
+      state: "fixing",
+      placement: "waiting",
+      admissionWait: null,
+      waitingHost: null,
+    });
   });
 
   it("answers 501 NOT_IMPLEMENTED with the unconfigured composition", async () => {
