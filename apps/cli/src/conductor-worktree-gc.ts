@@ -20,7 +20,7 @@ import { randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 
 import type { ResolvedConductorReaperPolicy } from '@fleet/installation';
-import { LANE_RUN_ID_PATTERN, LANE_RUN_TERMINAL_STATES, type ReaperPolicy } from '@fleet/work-execution';
+import { LANE_RUN_ID_PATTERN, LANE_RUN_TERMINAL_STATES, type OwnLaneOrphans, type ReaperPolicy } from '@fleet/work-execution';
 import type { FleetCliRuntime } from './composition.js';
 import {
   sweepExtraRoots,
@@ -75,6 +75,10 @@ export const WORKTREE_GC_MAX_ATTENTION_ITEMS = 20;
 export const WORKTREE_GC_ATTENTION_KIND = 'worktree-gc-refused';
 /** The one attention item per project that counts its finished runs whose folder is still there after 24 hours. */
 export const WORKTREE_GC_OVERDUE_ATTENTION_KIND = 'worktree-gc-overdue';
+/** The one attention item per project for lane repositories that no record names, so no pass may remove them. */
+export const WORKTREE_GC_UNRECORDED_ATTENTION_KIND = 'worktree-gc-unrecorded';
+/** The earliest that item is raised again. */
+export const WORKTREE_GC_UNRECORDED_EVERY_MS = 24 * 60 * 60 * 1000;
 const ATTENTION_SUMMARY_MAX_CODE_POINTS = 1024;
 const ATTENTION_COMMAND = 'conductor reap --worktrees --force-unsealed';
 
@@ -87,6 +91,16 @@ export interface WorktreeGcRefusalOutcome {
 /** A finished run whose folder is still registered 24 hours after it ended: ids and a code only, never a path. */
 export interface WorktreeGcOverdueRun extends WorktreeGcRefusalOutcome {
   readonly projectId: string;
+}
+
+/** What the orphan pass found of lane repositories: counts, codes and project ids only. */
+export interface WorktreeGcOwnLanes {
+  readonly folders: number;
+  readonly basesReleased: number;
+  readonly staleReceives: number;
+  /** By project: how many folders and kept base commits have no record that matches, so they stay for a person. */
+  readonly unrecorded: Readonly<Record<string, number>>;
+  readonly problems: Readonly<Record<string, number>>;
 }
 
 /** The summary of one sweep: counts and codes only, never a path. */
@@ -138,6 +152,8 @@ export interface WorktreeGcSummary {
     readonly refused: number;
     readonly unknown: number;
     readonly capped: boolean;
+    /** Lane folders that are repositories of their own; absent while no record names one. */
+    readonly own?: WorktreeGcOwnLanes;
   } | { readonly outcome: 'unknown'; readonly reason: string } | WorktreeGcSkippedPass | null;
   /**
    * The extra-root pass (`policy.conductor.reaper.worktrees.extraRoots`): clean entries of merged, closed or pushed
@@ -757,6 +773,38 @@ async function raiseOverdueAttention(runtime: FleetCliRuntime, overdue: readonly
   }
 }
 
+/**
+ * One item per project for the lane repositories that stay because no record matches them, raised at most once a day
+ * and not by every job. Never throws; a failure is retried by the next hourly job.
+ */
+async function raiseUnrecordedAttention(
+  { runtime, nowIso, shouldStop }: Pick<Parameters<typeof sweepInBatches>[0], 'runtime' | 'nowIso' | 'shouldStop'>,
+  orphans: WorktreeGcSummary['orphanWorktrees'],
+): Promise<void> {
+  if (orphans?.outcome !== 'completed' || orphans.own === undefined || shouldStop?.() === true) {
+    return;
+  }
+  const nowMs = Date.parse(nowIso());
+  const { listAttentionItems, recordAttentionItem } = runtime.coordination;
+  const kind = WORKTREE_GC_UNRECORDED_ATTENTION_KIND;
+  for (const [projectId, count] of Object.entries(orphans.own.unrecorded).slice(0, WORKTREE_GC_MAX_ATTENTION_ITEMS)) {
+    try {
+      const { items } = await withTimeout(listAttentionItems.listAttentionItems({ projectId, kind }), WORKTREE_GC_CALL_TIMEOUT_MS);
+      if (items.some(({ item }) => nowMs - Date.parse(item.lastRaisedAtIso) < WORKTREE_GC_UNRECORDED_EVERY_MS)) {
+        continue;
+      }
+      const summary = `${String(count)} lane repositories or their base commits have no record that matches, so nothing removes them; list them with: conductor worktrees orphans`;
+      const subject = { kind: 'project', ref: projectId };
+      await withTimeout(
+        recordAttentionItem.recordAttentionItem({ projectId, kind, subject, workOrderId: null, summary }, 'conductor'),
+        WORKTREE_GC_CALL_TIMEOUT_MS,
+      );
+    } catch {
+      // the next hourly job tries again
+    }
+  }
+}
+
 interface AttentionDeps {
   readonly laneRuns?: { readonly get?: (runId: string) => Promise<{ readonly workOrderId: string; readonly attemptIds: readonly string[] } | null> };
   readonly workOrders?: { readonly findWorkOrderById?: (id: string) => Promise<{ readonly projectId: string } | null> };
@@ -979,6 +1027,22 @@ async function readLaneArchives(
   return { archives, bytes, hostsUnknown };
 }
 
+/** The counts of a pass over lane repositories. */
+function ownLanesOf(own: OwnLaneOrphans): WorktreeGcOwnLanes {
+  const unrecorded = new Map<string, number>();
+  const kept = own.basesKept.filter(({ reason }) => reason === 'no-record');
+  for (const { projectId } of [...own.folders.filter(({ state }) => state === 'no-record' || state === 'no-base'), ...kept]) {
+    unrecorded.set(projectId, (unrecorded.get(projectId) ?? 0) + 1);
+  }
+  return {
+    folders: own.folders.length,
+    basesReleased: own.basesReleased,
+    staleReceives: own.staleReceives,
+    unrecorded: Object.fromEntries(unrecorded),
+    problems: countRefusals([...own.problems.map((reason) => ({ reason })), ...own.basesKept.filter(({ reason }) => reason !== 'no-record')]),
+  };
+}
+
 async function sweepOrphanWorktrees(
   runtime: FleetCliRuntime,
   nowIso: string,
@@ -1018,6 +1082,7 @@ async function sweepOrphanWorktrees(
       refused: result.counts.refused,
       unknown: result.counts.unknown,
       capped: result.capped,
+      ...(result.own === undefined ? {} : { own: ownLanesOf(result.own) }),
     };
   } catch (error) {
     return { outcome: 'unknown', reason: `sweep-threw:${sweepErrorCode(error)}` };
@@ -2039,6 +2104,7 @@ export async function sweepInBatches(input: {
   if (total?.overdue !== undefined && input.shouldStop?.() !== true) {
     await raiseOverdueAttention(input.runtime, total.overdue);
   }
+  await raiseUnrecordedAttention(input, total?.orphanWorktrees);
   return (
     total ?? {
       dryRun: false,
