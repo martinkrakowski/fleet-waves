@@ -464,6 +464,15 @@ describe('the starting root of an extra-root pass', () => {
     expect(host.order).not.toEqual(firstOrder);
   });
 
+  it('visits every extra root once when the clock is before the epoch', async () => {
+    const host = rotatingHost();
+    const roots = [ROOT, LIB];
+    const summary = completed(await run(host, { roots, nowMs: -1 }));
+    expect(summary.roots).toBe(2);
+    expect(host.order).toHaveLength(2);
+    expect(new Set(host.order)).toEqual(new Set([ROOT.repository, LIB.repository]));
+  });
+
   it('keeps the order of a single extra root', async () => {
     const host = rotatingHost();
     const first = completed(await run(host, { nowMs: NOW_MS }));
