@@ -1862,6 +1862,11 @@ export class WorkspaceAdapter implements WorkspacePort {
       throw new Error('Unable to inspect: the clone configuration could not be read');
     }
 
+    // The names above come from whatever repository git finds; for a lane of its own that must be the one in the folder.
+    if (await this.lacksOwnGitFolder(executor, request)) {
+      throw new Error('Unable to inspect: the lane has no git folder of its own');
+    }
+
     const verbs = hostVerbsOf(executor);
     if (verbs === undefined) {
       return this.inspectWorktreeSsh(request, executor);
@@ -2441,6 +2446,13 @@ export class WorkspaceAdapter implements WorkspacePort {
     }
     if (configCheck.outcome === 'unknown') {
       return { outcome: 'error', reason: 'worktree configuration could not be read' };
+    }
+    try {
+      if (await this.lacksOwnGitFolder(executor, request)) {
+        return { outcome: 'error', reason: 'the lane has no git folder of its own' };
+      }
+    } catch {
+      return { outcome: 'error', reason: 'the attempt records could not be read' };
     }
 
     // 3–4. Read HEAD and the checked-out branch.
@@ -3362,6 +3374,16 @@ export class WorkspaceAdapter implements WorkspacePort {
     return source === undefined ? null : recordedFormOfFolder(source, request.worktreePath, request.recordedHost);
   }
 
+  /**
+   * Whether the folder is recorded as a repository of its own and git would not use the one in it, but one further up.
+   * For a linked worktree no command runs. A failed read of the records throws.
+   */
+  private async lacksOwnGitFolder(
+    executor: CommandExecutorPort, request: Pick<VerifySavedPatchRequest, 'worktreePath' | 'recordedHost'>,
+  ): Promise<boolean> {
+    return (await this.recordedFormOf(request)) === 'own' && !(await hasOwnGitFolder(executor, request.worktreePath, GIT_TIMEOUT_MS));
+  }
+
   /** The shared executor, trusted clone, physical patch parent and recorded form for both saved-patch verifications. */
   private async checkedSavedPatch(request: VerifySavedPatchRequest): Promise<{
     readonly executor: CommandExecutorPort;
@@ -3487,6 +3509,9 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'error', reason: 'worktree configuration could not be read' };
     }
     try {
+      if (await this.lacksOwnGitFolder(executor, request)) {
+        return { outcome: 'refused', reason: 'git-refused' };
+      }
       const runGitInWorktree = async (args: readonly string[]): Promise<string> => {
         const result = await executor.run(pinnedLocalGitArgv(request.worktreePath, args), {
           timeoutMs: GIT_TIMEOUT_MS,
@@ -3581,6 +3606,9 @@ export class WorkspaceAdapter implements WorkspacePort {
       }
       if (configCheck.outcome === 'unknown') {
         return { outcome: 'error', reason: 'worktree configuration could not be read' };
+      }
+      if (await this.lacksOwnGitFolder(executor, snap)) {
+        return { outcome: 'refused', reason: 'git-refused' };
       }
       result = await executor.run(
         pinnedLocalGitArgv(snap.worktreePath, [...RECOVERY_GIT_CONFIG, 'clean', '-fd']),
