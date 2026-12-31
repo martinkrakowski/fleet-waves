@@ -224,14 +224,18 @@ export interface SeatHealthStepDependencies {
   readonly timeoutMs?: number;
 }
 
+/** One call of the step. `track` receives the work itself, which may go on after the returned promise settled. */
+export type SeatHealthStep = (nowIso: string, track?: (work: Promise<unknown>) => void) => Promise<void>;
+
 /**
  * The pass's seat-health step: refresh the marks, then probe at most one key. One limit holds for the whole step, so
  * a refresh or a probe that hangs ends the wait, not the pass. While an earlier refresh or probe is still running,
  * the next call skips that part. A call that skips the refresh skips the probe too: the probe would read marks that
  * the skipped refresh has not written yet. The step raises and closes no item of a marked key: the probe use case
- * does that on every call. It returns nothing, so the pass result never changes.
+ * does that on every call. It returns nothing, so the pass result never changes. The work goes to `track` before
+ * the wait starts, so the pass can hold its leases until work that outran the limit has stopped writing.
  */
-export function createSeatHealthStep(deps: SeatHealthStepDependencies): (nowIso: string) => Promise<void> {
+export function createSeatHealthStep(deps: SeatHealthStepDependencies): SeatHealthStep {
   const limitMs = deps.timeoutMs ?? SEAT_HEALTH_STEP_LIMIT_MS;
   let refreshInFlight = false;
   let probeInFlight = false;
@@ -258,7 +262,7 @@ export function createSeatHealthStep(deps: SeatHealthStepDependencies): (nowIso:
     }
   };
 
-  return async (nowIso: string): Promise<void> => {
+  return async (nowIso, track) => {
     let timer: NodeJS.Timeout | undefined;
     const startedAt = Date.now();
     let timedOut = false;
@@ -300,7 +304,13 @@ export function createSeatHealthStep(deps: SeatHealthStepDependencies): (nowIso:
       }
     };
     try {
-      await Promise.race([work().catch(() => undefined), cap]);
+      const running = work().catch(() => undefined);
+      try {
+        track?.(running);
+      } catch {
+        // Tracking is advisory: the step goes on without it.
+      }
+      await Promise.race([running, cap]);
     } finally {
       clearTimeout(timer);
     }
@@ -402,7 +412,7 @@ async function probeSeatsOf(
 export function seatHealthStepOf(
   runtime: FleetCliRuntime,
   wiring: SeatHealthStepWiring,
-): ((nowIso: string) => Promise<void>) | undefined {
+): SeatHealthStep | undefined {
   const stateDir = wiring.stateDir?.trim() ?? '';
   if (stateDir === '' || !resolveSeatsPolicy(runtime.installation?.policy).skipUnhealthySeatKeys) {
     return undefined;
