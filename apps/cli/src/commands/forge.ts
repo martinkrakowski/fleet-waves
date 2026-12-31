@@ -90,7 +90,7 @@ const FORGE_SYNC_IF_DUE_KEYS: ReadonlySet<string> = new Set([
 const FORGE_SYNC_INTERVAL_PATTERN = /^[0-9]{1,4}$/;
 
 /** Decode the periodic tick's closed payload: a bare --if-due and an optional bounded interval. */
-function decodeForgeSyncIfDue(payload: Payload): { readonly intervalMinutes: number } {
+export function decodeForgeSyncIfDue(payload: Payload): { readonly intervalMinutes: number } {
   for (const key of Object.keys(payload)) {
     if (!FORGE_SYNC_IF_DUE_KEYS.has(key)) {
       throw new CliUsageError('forge sync was given an option it does not accept');
@@ -156,7 +156,6 @@ export async function forgeSyncIfDue(
   if (recorder === undefined) {
     return { outcome: 'unavailable', reason: 'forge-sync-not-configured' };
   }
-  const nowIso = options.nowIso ?? new Date().toISOString();
   const useCase = new RunPeriodicForgeSyncUseCase({
     forgeSync: recorder,
     readHaltState: async () => await readSyncHaltState(runtime),
@@ -164,7 +163,7 @@ export async function forgeSyncIfDue(
     recordSyncJournal: async (entry) => {
       await writeForgeSyncJournal(stateDir, entry);
     },
-    nowIso: () => nowIso,
+    nowIso: () => options.nowIso ?? new Date().toISOString(),
   });
   return await useCase.execute({ intervalMinutes: request.intervalMinutes });
 }

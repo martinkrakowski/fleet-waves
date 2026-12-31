@@ -93,7 +93,7 @@ import { workOrderCommands } from './commands/work-order.js';
 import { briefCommands } from './commands/brief.js';
 import { capacityCommands } from './commands/capacity.js';
 import { attemptCommands } from './commands/attempt.js';
-import { forgeCommands, forgeSyncIfDue } from './commands/forge.js';
+import { forgeCommands, forgeSyncIfDue, decodeForgeSyncIfDue } from './commands/forge.js';
 import { evidenceCommands } from './commands/evidence.js';
 import { knowledgeCommands } from './commands/knowledge.js';
 import { coordinationCommands } from './commands/coordination.js';
@@ -1734,6 +1734,18 @@ export async function runCli(
     if (tableCommand === null) {
       return 2;
     }
+    // `forge sync` parses and validates its flags before composing the runtime,
+    // so a malformed option is a usage error that reads neither the installation
+    // nor the state.
+    let forgeSyncPayload: Payload | undefined;
+    if (group === 'forge' && tableCommand?.subcommand === 'sync') {
+      const payload = parseFlags(tableCommand.rest);
+      refuseUnknownKeys('forge sync', payload);
+      if (Object.hasOwn(payload, 'ifDue') || Object.hasOwn(payload, 'intervalMinutes')) {
+        decodeForgeSyncIfDue(payload);
+      }
+      forgeSyncPayload = payload;
+    }
     // An explicitly injected runtime stays authoritative; only a call without
     // one composes a fresh runtime bound to the resolved state directory.
     const activeRuntime = runtime ?? composeInstalledRuntime(stateDir, io);
@@ -1817,7 +1829,7 @@ export async function runCli(
       (group === 'cutover' && subcommand === 'shadow') ||
       (group === 'forge' && subcommand === 'threads') ||
       (group === 'owner-items' && (subcommand === 'resolve' || subcommand === 'withdraw'));
-    const payload = parseFlags(rest, {
+    const payload = forgeSyncPayload ?? parseFlags(rest, {
       allowPositional,
       rejectDuplicateFlags: group === 'scorecard',
       singleJson: group === 'questions',

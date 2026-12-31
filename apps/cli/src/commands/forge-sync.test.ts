@@ -16,12 +16,13 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ForgeListedPullRequest, RecordForgeObservationRequest } from '@fleet/work-execution';
 
-import { forgeCommands } from './forge.js';
+import { forgeCommands, forgeSyncIfDue } from './forge.js';
 import { CliUsageError, type Payload } from './payload.js';
+import { readForgeSyncJournal, writeForgeSyncJournal } from '../forge-sync-journal.js';
 import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
 import { runCli, type CliIo } from '../index.js';
 
@@ -29,7 +30,7 @@ const PROJECT = 'project-a';
 const REPOSITORY = 'example-org/repository-a';
 const MERGED_AT = '2026-12-01T09:00:00.000Z';
 
-async function run(argv: readonly string[], runtime: FleetCliRuntime) {
+async function run(argv: readonly string[], runtime?: FleetCliRuntime) {
   const stdout: string[] = [];
   const stderr: string[] = [];
   const io: CliIo = { stdout: (text) => void stdout.push(text), stderr: (text) => void stderr.push(text) };
@@ -95,6 +96,7 @@ describe('forge sync', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     rmSync(stateDir, { recursive: true, force: true });
   });
 
@@ -472,9 +474,67 @@ describe('forge sync', () => {
     expect(readFileSync(journalFile, 'utf8')).toBe(malformed);
   });
 
+  it('forge sync --if-due takes its clock after the halt and journal preflight', async () => {
+    let haltFinishedAt = 0;
+    const { runtime, requests } = periodicRuntime(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      haltFinishedAt = Date.now();
+      return { state: 'clear', record: null };
+    });
+    const result = await forgeSyncIfDue({ ifDue: true }, runtime, { stateDir });
+    expect(result).toMatchObject({ outcome: 'ran', syncOutcome: 'recorded' });
+    expect(requests).toHaveLength(1);
+    const stored = await readForgeSyncJournal(stateDir);
+    expect(stored).not.toBeNull();
+    expect(Date.parse(stored!.atIso)).toBeGreaterThanOrEqual(haltFinishedAt);
+  });
+
+  it('forge sync journal keeps the newer run time when an older write arrives last', async () => {
+    const newer = {
+      atIso: '2026-12-30T10:00:00.000Z',
+      outcome: 'recorded' as const,
+      repositoryCount: 2,
+      problemCount: 0,
+    };
+    const older = { ...newer, atIso: '2026-12-30T09:00:00.000Z', repositoryCount: 1 };
+    await writeForgeSyncJournal(stateDir, older);
+    await writeForgeSyncJournal(stateDir, newer);
+    await writeForgeSyncJournal(stateDir, older);
+    expect(await readForgeSyncJournal(stateDir)).toEqual(newer);
+  });
+
+  it('forge sync --if-due refuses malformed flags before reading an invalid installation', async () => {
+    const bad = join(stateDir, 'invalid-installation.json');
+    writeFileSync(bad, '{ definitely not json');
+    vi.stubEnv('FLEET_INSTALLATION_FILE', bad);
+    const cases: readonly (readonly string[])[] = [
+      ['--if-due', '--project', 'secret-project-value'],
+      ['--if-due', '--pr', 'secret-org/repository#7'],
+      ['--if-due=yes'],
+      ['--json', '{"ifDue":false}'],
+      ['--interval-minutes', '10'],
+      ['--if-due', '--interval-minutes', '0'],
+      ['--if-due', '--interval-minutes', '1441'],
+      ['--if-due', '--interval-minutes', 'ten'],
+      ['--if-due', '--unknown', 'secret-unknown-value'],
+      ['--json', '{"ifDue":'],
+    ];
+    for (const flags of cases) {
+      const result = await run(['--state-dir', stateDir, 'forge', 'sync', ...flags]);
+      expect(result.code, flags.join(' ')).toBe(2);
+      expect(result.stdout, flags.join(' ')).toBe('');
+      expect(result.stderr, flags.join(' ')).not.toBe('');
+      expect(result.stderr, flags.join(' ')).not.toContain('installation invalid');
+      expect(result.stderr, flags.join(' ')).not.toContain(stateDir);
+      expect(existsSync(join(stateDir, 'forge-sync-journal.json')), flags.join(' ')).toBe(false);
+    }
+  });
+
   it('the help lists the forge sync command', async () => {
     const { code, stdout } = await run(['--help'], recording().runtime);
     expect(code).toBe(0);
-    expect(stdout).toContain('forge sync [--project <id>] [--pr <owner/repo>#<n>]');
+    expect(stdout).toContain(
+      'forge sync [--project <id>] [--pr <owner/repo>#<n>] [--if-due] [--interval-minutes <n>]',
+    );
   });
 });

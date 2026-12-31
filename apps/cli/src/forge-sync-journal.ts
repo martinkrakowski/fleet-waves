@@ -121,6 +121,17 @@ export async function writeForgeSyncJournal(
 ): Promise<void> {
   const filePath = journalPath(stateDir);
   await withFileLock(`${filePath}.lock`, async () => {
+    const current = await readForgeSyncJournal(stateDir);
+    const currentMs = current === null ? undefined : Date.parse(current.atIso);
+    const entryMs = Date.parse(entry.atIso);
+    if (
+      currentMs !== undefined &&
+      Number.isFinite(currentMs) &&
+      Number.isFinite(entryMs) &&
+      currentMs > entryMs
+    ) {
+      return;
+    }
     await writeJsonAtomically(filePath, {
       schemaVersion: 1,
       atIso: entry.atIso,
