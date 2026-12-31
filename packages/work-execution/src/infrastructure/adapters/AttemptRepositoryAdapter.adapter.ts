@@ -599,6 +599,11 @@ interface ParsedSnapshot {
   readonly movedTo?: string;
   /** Each record's JSON text, made on first use, so a copy is one small parse. */
   readonly texts: Map<string, string>;
+  /**
+   * The snapshot of the bytes the file held before these. A read that began before a save and ends after it holds
+   * those older bytes: it uses their snapshot, neither parsing them again nor dropping the newer one. One step only.
+   */
+  previous?: ParsedSnapshot;
 }
 /**
  * The last parsed `attempts.json` per file, keyed by the exact bytes it was parsed from. The map is shared and never
@@ -606,6 +611,51 @@ interface ParsedSnapshot {
  */
 const PARSED_SNAPSHOTS = new Map<string, ParsedSnapshot>();
 const PARSED_SNAPSHOT_LIMIT = 4;
+
+/**
+ * Keeps `snapshot` as the last parsed one of `target`, with the one before it, and drops the oldest files past the
+ * limit.
+ */
+function keepSnapshot(target: string, snapshot: ParsedSnapshot): void {
+  const previous = PARSED_SNAPSHOTS.get(target);
+  if (previous !== undefined) {
+    delete previous.previous;
+    snapshot.previous = previous;
+  }
+  PARSED_SNAPSHOTS.delete(target);
+  PARSED_SNAPSHOTS.set(target, snapshot);
+  while (PARSED_SNAPSHOTS.size > PARSED_SNAPSHOT_LIMIT) {
+    const oldest = PARSED_SNAPSHOTS.keys().next().value;
+    if (oldest === undefined) break;
+    PARSED_SNAPSHOTS.delete(oldest);
+  }
+}
+
+/** The kept snapshot of exactly these bytes, or `undefined`. */
+function snapshotOf(target: string, bytes: Buffer): ParsedSnapshot | undefined {
+  const last = PARSED_SNAPSHOTS.get(target);
+  return [last, last?.previous].find((snapshot) => snapshot?.bytes.equals(bytes) === true);
+}
+
+/**
+ * Keeps what a save wrote as the parsed snapshot of exactly those bytes, so the next read does not parse the whole
+ * file again. Only the saved record changed, so only it goes through the reader. It carries no file identity: the
+ * next read still reads the file and compares every byte, and a write of any other process is parsed as before.
+ */
+function keepSavedSnapshot(
+  target: string,
+  bytes: Buffer,
+  previous: ParsedSnapshot,
+  records: Map<string, AttemptRecord>,
+  saved: AttemptRecord,
+): void {
+  const read = parseVersionedAttemptStateRecord(jsonForm(saved));
+  if (read.status !== 'ok') return;
+  records.set(saved.id, read.record);
+  const texts = new Map(previous.texts);
+  texts.delete(saved.id);
+  keepSnapshot(target, { bytes, records, texts });
+}
 
 /** A copy a caller may mutate without reaching the shared snapshot. */
 function detach(snapshot: ParsedSnapshot, record: AttemptRecord): AttemptRecord {
@@ -735,6 +785,7 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
         throw new Error(`attempts.json would exceed ${this.maxBytes} bytes: attempt ${record.id} was not saved`);
       }
       await timeStateWrite('attempts', () => writeBytesAtomically(target, bytes));
+      keepSavedSnapshot(target, bytes, current, records, saved);
       try {
         const stat = await fs.stat(target);
         written = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino };
@@ -900,8 +951,8 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
       if (marker.kind === 'marker') {
         return { bytes: buffer, records: map, texts: new Map(), movedTo: marker.generation };
       }
-      const snapshot = PARSED_SNAPSHOTS.get(target);
-      if (snapshot !== undefined && snapshot.bytes.equals(buffer)) {
+      const snapshot = snapshotOf(target, buffer);
+      if (snapshot !== undefined) {
         snapshot.identity = identity;
         snapshot.settled = settled;
         return snapshot;
@@ -917,13 +968,7 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
         map.set(item.id, item);
       }
       const parsed: ParsedSnapshot = { bytes: buffer, identity, settled, records: map, texts: new Map() };
-      PARSED_SNAPSHOTS.delete(target);
-      PARSED_SNAPSHOTS.set(target, parsed);
-      while (PARSED_SNAPSHOTS.size > PARSED_SNAPSHOT_LIMIT) {
-        const oldest = PARSED_SNAPSHOTS.keys().next().value;
-        if (oldest === undefined) break;
-        PARSED_SNAPSHOTS.delete(oldest);
-      }
+      keepSnapshot(target, parsed);
       return parsed;
     } finally {
       finishRead();
