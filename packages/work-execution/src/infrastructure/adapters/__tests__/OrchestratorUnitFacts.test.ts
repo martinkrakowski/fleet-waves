@@ -5,7 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { readUnitFacts } from '../OrchestratorUnitFacts.helper.js';
+import { readUnitFacts, type OrchestratorUnitFactsOrder } from '../OrchestratorUnitFacts.helper.js';
 
 let root: string;
 
@@ -997,5 +997,27 @@ describe('readUnitFacts', () => {
     expect(facts.units[0]!.pathsFree).toBe(null);
     expect(facts.units[1]!.approvedOrder).toBe(null);
     expect(facts.units[1]!.pathsFree).toBe(null);
+  });
+
+  it('reads malformed approved orders as unknown facts', async () => {
+    await writeBriefs('lane-a', DISPATCH, notesText({ title: 'Readable unit', tier: '1', depends: 'none', owned: 'packages/a' }));
+    const malformed: readonly unknown[] = [
+      { id: 42, ownedPaths: ['packages/b'] },
+      null,
+      { id: 'wo-fleet-v2-lane-a-001', ownedPaths: 'packages/b' },
+      { id: 'wo-fleet-v2-lane-a-001', ownedPaths: ['packages/b'], planRef: { projectId: 'proj-a', planId: 3, laneId: 'lane-a' } },
+    ];
+    for (const order of malformed) {
+      const facts = await readUnitFacts({
+        dir: root,
+        lanes: [laneOf({ lane: 'lane-a' })],
+        approvedOrders: [order] as unknown as readonly OrchestratorUnitFactsOrder[],
+        openPullRequestFiles: [],
+        sha256: sha256Of,
+      });
+      expect(facts.units[0]!.title).toBe('Readable unit');
+      expect(facts.units[0]!.approvedOrder).toBe(null);
+      expect(facts.units[0]!.pathsFree).toBe(null);
+    }
   });
 });

@@ -42,6 +42,7 @@ import { constants, existsSync, realpathSync } from 'node:fs';
 import { open, opendir, type FileHandle } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 
+import { ID_TOKEN_PATTERN } from '../../domain/held-work-order.js';
 import {
   PLAN_ID_PATTERN,
   PLAN_PROJECT_ID_PATTERN,
@@ -721,6 +722,35 @@ async function closeSubdirectory(subdirectory: Subdirectory): Promise<void> {
   await subdirectory.directory.handle.close().catch(() => undefined);
 }
 
+function isValidPlanRef(value: unknown): boolean {
+  if (value === undefined || value === null) return true;
+  if (typeof value !== 'object' || Array.isArray(value)) return false;
+  const ref = value as Record<string, unknown>;
+  return (
+    typeof ref.projectId === 'string' &&
+    PLAN_PROJECT_ID_PATTERN.test(ref.projectId) &&
+    typeof ref.planId === 'string' &&
+    PLAN_ID_PATTERN.test(ref.planId) &&
+    typeof ref.laneId === 'string' &&
+    PLANNED_LANE_ID_PATTERN.test(ref.laneId)
+  );
+}
+
+function isValidOrder(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const order = value as Record<string, unknown>;
+  if (typeof order.id !== 'string' || !ID_TOKEN_PATTERN.test(order.id)) return false;
+  if (order.ownedPaths !== null) {
+    if (!Array.isArray(order.ownedPaths)) return false;
+    if (!order.ownedPaths.every((owned) => typeof owned === 'string')) return false;
+  }
+  return isValidPlanRef(order.planRef);
+}
+
+function validOrders(orders: unknown): orders is readonly OrchestratorUnitFactsOrder[] {
+  return Array.isArray(orders) && orders.every(isValidOrder);
+}
+
 function validInputs(lanes: readonly OrchestratorUnitFactsLane[]): boolean {
   const keys = new Set<string>();
   for (const lane of lanes) {
@@ -755,7 +785,8 @@ export async function readUnitFacts(input: OrchestratorUnitFactsInput): Promise<
   try {
     const flatBriefNames = flatBriefs.state === 'ok' ? await listBriefNames(flatBriefs.directory.base) : null;
     const dayState = root === null ? null : await dayStateOf(root.base);
-    const ownerships = input.approvedOrders === null ? null : orderOwnerLanes(input.lanes, input.approvedOrders);
+    const orders = validOrders(input.approvedOrders) ? input.approvedOrders : null;
+    const ownerships = orders === null ? null : orderOwnerLanes(input.lanes, orders);
     const laneNameCounts = new Map<string, number>();
     for (const lane of input.lanes) laneNameCounts.set(lane.lane, (laneNameCounts.get(lane.lane) ?? 0) + 1);
     const context: ReadContext = {
@@ -764,11 +795,11 @@ export async function readUnitFacts(input: OrchestratorUnitFactsInput): Promise<
       flatBriefs,
       flatReceipts,
       flatBriefNames,
-      orders: input.approvedOrders,
+      orders,
       ownerships,
-      ambiguousKeys: input.approvedOrders === null
+      ambiguousKeys: orders === null
         ? new Set<string>()
-        : ambiguousLaneKeys(input.lanes, input.approvedOrders, laneNameCounts),
+        : ambiguousLaneKeys(input.lanes, orders, laneNameCounts),
       pullRequestFiles: input.openPullRequestFiles,
       sha256: input.sha256,
     };
