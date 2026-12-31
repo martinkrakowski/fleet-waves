@@ -168,7 +168,11 @@ export async function readLaneFolder(executor: CommandExecutorPort, target: Lane
     if ((await heldFolders(executor, lane)).length > 0) {
       throw refuse('lane-set-aside');
     }
-    return null;
+    // A folder that was set aside may be put back while the read looks for it, so the path is
+    // looked at again before it is called free.
+    if (await pathIsFree(executor, lane.path)) {
+      return null;
+    }
   }
   return readFolderAt(executor, target, lane, lane.path);
 }
