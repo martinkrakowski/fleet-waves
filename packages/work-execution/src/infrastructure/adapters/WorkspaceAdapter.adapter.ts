@@ -50,7 +50,7 @@ import { INSPECTION_STATUS_GIT_ARGS, STATUS_NESTED_GIT_ARG } from '@fleet/hostd-
 import { isSafeSshHost, snapshotPlainData } from '@fleet/shared';
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
-import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
+import type { AttemptRunnerRecord, LaneFolderRecord } from '../../domain/execution-records.js';
 import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
 import { isFixedProtectedPath, pathUnderPrefix } from '../../domain/lane-diff-check.js';
 import { isSyncGeneratedBarrelPath } from '../../domain/lane-run-packages.js';
@@ -63,11 +63,13 @@ import {
   checkCloneConfigTrusted,
   pinnedLocalGitArgv,
   nestedRepositoryState,
+  hasOwnGitFolder,
   CLONE_GIT_CONFIG_PINS,
   CLONE_LOCAL_GIT_ENV_VARS,
   AS_RECORDED_GIT_ENV_VARS,
   pinnedRemoteGitArgv,
 } from './GitClonePinning.helper.js';
+import { recordedFormOfFolder, type LaneFolderRecordSource } from './ReceivedCommitReads.helper.js';
 import { hostVerbsOf } from './HostVerbs.helper.js';
 import { noteShadowMismatch, noteVerbFallback } from './PassPhaseRecorder.adapter.js';
 import {
@@ -255,6 +257,11 @@ export interface WorkspaceAdapterOptions {
    * when `refreshFromMain` meets a replay conflict on barrels alone. Defaults to `yarn sync`.
    */
   readonly barrelRegenerationArgv?: readonly string[];
+  /**
+   * The attempt records, which say whether a lane folder is a repository of its own or a linked worktree. The steps on
+   * saved edits ask them, never the folder. A folder without a record, or without this option, is told by git itself.
+   */
+  readonly laneRecords?: LaneFolderRecordSource;
 }
 
 /** Residue markers a previous attempt may have left in the worktree. */
@@ -1268,6 +1275,9 @@ async function stageWorktree(
 const MAX_ONE_LINE_PATH_BYTES = 4096;
 const SCRATCH_FOLDER_NAME = /^\.fleet-index\.[A-Za-z0-9]{6}$/;
 
+/** The recorded form of a lane folder; null when no attempt is recorded for it. */
+type RecordedLaneForm = LaneFolderRecord['form'] | null;
+
 /** Strip only the final line feed of one command answer; keep trailing spaces. */
 function stripFinalLineFeed(stdout: string): string {
   return stdout.endsWith('\n') ? stdout.slice(0, -1) : stdout;
@@ -1320,17 +1330,19 @@ async function refuseAfterScratch(
 /**
  * Create the scratch folder, verify its name, read the shared object store and
  * create its isolated `objects` folder. Null on any refusal; an unexpected
- * scratch path is never removed or written.
+ * scratch path is never removed or written. A lane recorded as a repository of
+ * its own is refused unless its only git folder is the one in its place.
  */
 async function openScratchObjects(
   executor: CommandExecutorPort,
   physicalParent: string,
   worktreePath: string,
+  recordedForm: RecordedLaneForm,
 ): Promise<{
   readonly scratch: string;
   readonly objects: string;
   readonly alternate: string;
-  /** Git uses one git folder here, so it is not a linked worktree. */
+  /** Recorded as a repository of its own, or git uses one git folder here: not a linked worktree. */
   readonly ownRepository: boolean;
 } | null> {
   const scratchTemplate = path.join(physicalParent, '.fleet-index.XXXXXX');
@@ -1358,13 +1370,20 @@ async function openScratchObjects(
   if (commonDir === null || gitDir === null || lines.length > 2) {
     return discard();
   }
+  const oneGitFolder = gitDir === undefined || gitDir === commonDir;
+  if (recordedForm === 'own') {
+    const physicalRoot = await resolvePhysicalPath(executor, worktreePath, GIT_TIMEOUT_MS);
+    if (physicalRoot === null || !oneGitFolder || commonDir !== path.join(physicalRoot, '.git')) {
+      return discard();
+    }
+  }
   const objects = path.join(scratch, 'objects');
   const mkdir = await executor.run(['mkdir', objects], { timeoutMs: GIT_TIMEOUT_MS });
   if (mkdir.exitCode !== 0 || mkdir.error !== undefined) {
     return discard();
   }
   // Only a linked worktree has a git folder apart from the shared one, wherever either of them lies.
-  const ownRepository = gitDir === undefined || gitDir === commonDir;
+  const ownRepository = recordedForm === 'own' || oneGitFolder;
   return { scratch, objects, alternate: quoteAlternateObjects(path.join(commonDir, 'objects')), ownRepository };
 }
 
@@ -1383,6 +1402,7 @@ async function generateWorktreeDiff(
   executor: CommandExecutorPort,
   physicalParent: string,
   worktreePath: string,
+  recordedForm: RecordedLaneForm,
 ): Promise<{ readonly outcome: 'diff'; readonly tempPath: string; readonly empty: boolean } | { readonly outcome: 'git-refused' }> {
   const mkTemp = await executor.run(
     ['mktemp', path.join(physicalParent, '.fleet-patch.XXXXXX')],
@@ -1399,7 +1419,7 @@ async function generateWorktreeDiff(
   // staged into a TEMPORARY index (the worktree's own index is never touched)
   // and diffed against HEAD from there, so the patch holds the tracked edits
   // and the new files alike before anything resets or cleans the worktree.
-  const scratchSetup = await openScratchObjects(executor, physicalParent, worktreePath);
+  const scratchSetup = await openScratchObjects(executor, physicalParent, worktreePath, recordedForm);
   if (scratchSetup === null) {
     await executor.run(['rm', '-f', tempPath], { timeoutMs: GIT_TIMEOUT_MS });
     return { outcome: 'git-refused' };
@@ -1454,8 +1474,9 @@ export async function writeAndVerifyPatch(
   physicalParent: string,
   patchPath: string,
   worktreePath: string,
+  recordedForm: RecordedLaneForm,
 ): Promise<'preserved' | 'destination-exists' | 'nothing-to-preserve' | 'git-refused'> {
-  const generated = await generateWorktreeDiff(executor, physicalParent, worktreePath);
+  const generated = await generateWorktreeDiff(executor, physicalParent, worktreePath, recordedForm);
   if (generated.outcome !== 'diff') {
     return 'git-refused';
   }
@@ -3296,6 +3317,17 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'refused', reason: savedPatch ? 'destination-exists' : 'git-refused' };
     }
 
+    // 4a. The record says what the folder is; a lane of its own without its git folder in place gets no answer.
+    let recordedForm: RecordedLaneForm;
+    try {
+      recordedForm = await this.recordedFormOf(request);
+    } catch {
+      return { outcome: 'error', reason: 'the attempt records could not be read' };
+    }
+    if (recordedForm === 'own' && !(await hasOwnGitFolder(executor, request.worktreePath, GIT_TIMEOUT_MS))) {
+      return { outcome: 'refused', reason: 'git-refused' };
+    }
+
     // 4b. Read the worktree's own configuration before any git command or temp file.
     const configCheck = await checkCloneConfigTrusted(executor, request.worktreePath, GIT_TIMEOUT_MS);
     if (configCheck.outcome === 'refused') {
@@ -3308,7 +3340,7 @@ export class WorkspaceAdapter implements WorkspacePort {
     // 5-6. Write the binary-safe diff directly via git into a fresh temp file,
     //      move it without clobbering, verify it against the worktree with
     //      `git apply --check -R`, and read the byte count.
-    const writeOutcome = await writeAndVerifyPatch(executor, physicalParent, patchPath, request.worktreePath);
+    const writeOutcome = await writeAndVerifyPatch(executor, physicalParent, patchPath, request.worktreePath, recordedForm);
     if (writeOutcome !== 'preserved') {
       return { outcome: 'refused', reason: writeOutcome };
     }
@@ -3324,10 +3356,18 @@ export class WorkspaceAdapter implements WorkspacePort {
     return { outcome: 'preserved', patchPath, patchBytes };
   }
 
-  /** The shared executor, trusted clone and physical patch parent for both saved-patch verifications. */
-  private async checkedSavedPatch(
-    request: VerifySavedPatchRequest,
-  ): Promise<{ readonly executor: CommandExecutorPort; readonly physicalParent: string } | null> {
+  /** What the attempt records say the lane folder is. A failed read throws. */
+  private async recordedFormOf(request: Pick<VerifySavedPatchRequest, 'worktreePath' | 'recordedHost'>): Promise<RecordedLaneForm> {
+    const source = this.options?.laneRecords;
+    return source === undefined ? null : recordedFormOfFolder(source, request.worktreePath, request.recordedHost);
+  }
+
+  /** The shared executor, trusted clone, physical patch parent and recorded form for both saved-patch verifications. */
+  private async checkedSavedPatch(request: VerifySavedPatchRequest): Promise<{
+    readonly executor: CommandExecutorPort;
+    readonly physicalParent: string;
+    readonly recordedForm: RecordedLaneForm;
+  } | null> {
     if (worktreeRootRefusal(request.worktreePath) !== null) {
       return null;
     }
@@ -3340,6 +3380,10 @@ export class WorkspaceAdapter implements WorkspacePort {
     } catch {
       return null;
     }
+    const recordedForm = await this.recordedFormOf(request);
+    if (recordedForm === 'own' && !(await hasOwnGitFolder(executor, request.worktreePath, GIT_TIMEOUT_MS))) {
+      return null;
+    }
     const configCheck = await checkCloneConfigTrusted(executor, request.worktreePath, GIT_TIMEOUT_MS);
     if (configCheck.outcome !== 'trusted') {
       return null;
@@ -3348,7 +3392,7 @@ export class WorkspaceAdapter implements WorkspacePort {
     if (physicalParent === null) {
       return null;
     }
-    return { executor, physicalParent };
+    return { executor, physicalParent, recordedForm };
   }
 
   /**
@@ -3395,7 +3439,7 @@ export class WorkspaceAdapter implements WorkspacePort {
         return false;
       }
       const executor = checked.executor;
-      const generated = await generateWorktreeDiff(executor, checked.physicalParent, request.worktreePath);
+      const generated = await generateWorktreeDiff(executor, checked.physicalParent, request.worktreePath, checked.recordedForm);
       if (generated.outcome !== 'diff') {
         return false;
       }

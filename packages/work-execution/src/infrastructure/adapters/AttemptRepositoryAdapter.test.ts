@@ -470,8 +470,95 @@ describe('AttemptRepositoryAdapter parsed-snapshot reuse', () => {
       await adapter.listAttemptsByWorkOrder('wo-c');
       await adapter.listAllAttempts();
     }
-    const wholeFileParses = parse.mock.calls.filter(([text]) => typeof text === 'string' && text.startsWith('['));
-    expect(wholeFileParses).toHaveLength(0);
+    expect(parse.mock.calls.filter(([text]) => typeof text === 'string' && text.startsWith('['))).toHaveLength(0);
+  });
+
+  /** How many of the calls parsed a whole store file (a JSON list). */
+  const wholeFileParses = (calls: readonly (readonly unknown[])[]): number =>
+    calls.filter(([text]) => typeof text === 'string' && text.startsWith('[')).length;
+
+  it('does not parse the file again across many saves of its own, each followed by reads', async () => {
+    const adapter = new AttemptRepositoryAdapter({ stateDir: tempDir });
+    const other: AttemptRecord = { ...base, id: 'att-c2' };
+    await adapter.saveAttempt(base);
+    await adapter.saveAttempt(other);
+    const parse = vi.spyOn(JSON, 'parse');
+    for (let revision = 1; revision <= 5; revision += 1) {
+      const updatedAtIso = `2026-10-15T10:00:0${revision}.000Z`;
+      await adapter.saveAttempt({ ...base, revision, updatedAtIso });
+      expect((await adapter.findAttemptById('att-c1'))?.updatedAtIso).toBe(updatedAtIso);
+      expect((await adapter.listAllAttempts()).map((record) => record.id)).toEqual(['att-c1', 'att-c2']);
+    }
+    expect(wholeFileParses(parse.mock.calls)).toBe(0);
+  });
+
+  it('a read that a save overtakes parses nothing again, and the read after it sees the save', async () => {
+    const adapter = new AttemptRepositoryAdapter({ stateDir: tempDir });
+    await adapter.saveAttempt(base);
+    await adapter.findAttemptById('att-c1');
+    const parse = vi.spyOn(JSON, 'parse');
+    let release = (): void => undefined;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let bytesRead = (): void => undefined;
+    const holding = new Promise<void>((resolve) => {
+      bytesRead = resolve;
+    });
+    const realOpen = fs.open.bind(fs);
+    // The read has its bytes when it closes the file; it is held there until the save is done.
+    vi.spyOn(fs, 'open').mockImplementationOnce(async (...args: Parameters<typeof fs.open>) => {
+      const handle = await realOpen(...args);
+      const close = handle.close.bind(handle);
+      handle.close = async () => {
+        await close();
+        bytesRead();
+        await released;
+      };
+      return handle;
+    });
+    const overtaken = adapter.findAttemptById('att-c1');
+    await holding;
+    await adapter.saveAttempt({ ...base, revision: 1, state: 'ended' });
+    release();
+    expect((await overtaken)?.state).toBe('running');
+    expect((await adapter.findAttemptById('att-c1'))?.state).toBe('ended');
+    expect(wholeFileParses(parse.mock.calls)).toBe(0);
+  });
+
+  it('answers after its own save exactly what a fresh parse of the file answers', async () => {
+    const adapter = new AttemptRepositoryAdapter({ stateDir: tempDir });
+    await adapter.saveAttempt({ ...base, id: 'att-c0' });
+    const input = {
+      ...base,
+      stopReason: undefined,
+      runner: { host: 'lane-host', agent: 'lane', model: 'model-example-1' },
+      artifacts: { a: 1 },
+    } as unknown as AttemptRecord;
+    await adapter.saveAttempt(input);
+    (input.artifacts as unknown as { a: number }).a = 99;
+    const kept = await adapter.listAllAttempts();
+    const file = path.join(tempDir, 'attempts.json');
+    const freshDir = path.join(tempDir, 'fresh');
+    await fs.mkdir(freshDir);
+    await fs.copyFile(file, path.join(freshDir, 'attempts.json'));
+    expect(kept).toStrictEqual(await new AttemptRepositoryAdapter({ stateDir: freshDir }).listAllAttempts());
+    expect(kept).toHaveLength(2);
+  });
+
+  it('reads what another process wrote right after its own save, even at the same size', async () => {
+    const adapter = new AttemptRepositoryAdapter({ stateDir: tempDir });
+    const file = path.join(tempDir, 'attempts.json');
+    await adapter.saveAttempt(base);
+    const text = await fs.readFile(file, 'utf8');
+    await fs.writeFile(file, text.replace('10:00:00.000Z",\n    "schema', '10:00:07.000Z",\n    "schema'), 'utf8');
+    expect((await fs.stat(file)).size).toBe(Buffer.byteLength(text, 'utf8'));
+    expect((await adapter.findAttemptById('att-c1'))?.updatedAtIso).toBe('2026-10-15T10:00:07.000Z');
+    // The next save of this process builds on that write, and is refused when it does not.
+    await fs.writeFile(file, text.replace('"revision": 0', '"revision": 4'), 'utf8');
+    await expect(adapter.saveAttempt({ ...base, revision: 1 })).rejects.toBeInstanceOf(AttemptRevisionConflictError);
+    await adapter.saveAttempt({ ...base, revision: 5, state: 'ended' });
+    expect((await adapter.findAttemptById('att-c1'))?.state).toBe('ended');
   });
 
   it('sees an external write between two reads, even one of the same size', async () => {
