@@ -13,7 +13,8 @@
 # Exit codes: the command's own (128 plus the signal when a signal ended it); 2 for a call without
 # a command; and 75 with the slot program's fixed line as the last line on stderr when the command
 # never started or the view ended without reporting a result. That is never a result of the command.
-# The line before it gives the reason. The runbook lists the few codes from outside the command.
+# The line before it gives the reason. A .git folder that changed during the check gives 75 with a last
+# line of its own, see `unchanged`. The runbook lists the few codes from outside the command.
 #
 # -p: bash then ignores BASH_ENV and functions from the environment, which could replace the
 # constants below.
@@ -200,21 +201,66 @@ find_worktree() {
 
 # own_state <file> <owner>: writes one digest of the worktree's whole .git folder: the name, kind,
 # mode, owner and content of everything in it, but no times. Fails, with the reason in `why`, unless
-# it is the opened folder and holds only files and folders of that owner, within a fixed size.
+# it is the opened folder and holds only files and folders of that owner, within a fixed size, and no
+# file with a second name. Git gives its object files one when somebody clones the worktree on the same
+# disk, so below objects only the list of borrowed folders may not have one.
 own_state() {
   local at=/proc/$$/fd/$tree_fd/.git
   why='is not the folder that was opened'
   [[ ! -L $at && $at -ef /proc/$$/fd/$git_fd ]] || return 1
-  why=$(find "$at/" -printf '%y %U %s\n' 2>/dev/null | awk -v owner="$2" '
+  why=$(find "$at/" -printf '%y %U %s %n %P\n' 2>/dev/null | awk -v owner="$2" '
     $1 != "f" && $1 != "d" { print "holds something other than files and folders"; exit }
     $2 != owner { print "holds something of another user"; exit }
+    $1 == "f" && $4 > 1 && ($5 !~ /^objects\// || $5 == "objects/info/alternates") {
+      print "holds a file that has a second name"; exit }
     { bytes += $3 }
     NR > 100000 || bytes > 1073741824 { print "is too large"; exit }') || why=${why:-is not readable}
   [[ -z $why ]] || return 1
   why='is not readable'
   # tar follows no link and waits on no pipe. Its variable could leave files out.
   TAR_OPTIONS='' tar --create --file=- --directory="$at" --format=gnu --sort=name --numeric-owner \
-    --mtime=@0 --hard-dereference . 2>/dev/null | sha256sum > "$own/$1"
+    --mtime=@0 --hard-dereference . 2>/dev/null | sha256sum > "$own/$1" || return 1
+  why=''
+}
+
+# settings_fit <file>: reads a copy of the configuration of a .git folder line by line and fails, with
+# the reason in `why`, at a setting that leads to another file, folder or program. Git is not asked,
+# because it would follow the settings. A line in another form than the usual ones fails too.
+settings_fit() {
+  local line text name section='' n=0 blank=$'[ \t]*' head key program=$'^[ \t"\\]*!'
+  head="^\\[([A-Za-z0-9.-]+)([ "$'\t'"]+\"([^\"\\]|\\\\.)*\")?\\]$blank(.*)\$"
+  key="^([A-Za-z][A-Za-z0-9-]*)$blank(=(.*))?\$"
+  why='has a config that cannot be read with certainty'
+  [[ $(stat -c %s -- "$1") -le 65536 && $(tr -d '\t\n -~\200-\377' < "$1" | wc -c) == 0 ]] || return 1
+  while IFS= read -r line || [[ -n $line ]]; do
+    n=$((n + 1))
+    text=${line#"${line%%[!$' \t']*}"}
+    while [[ $text =~ $head ]]; do # a second header, or a setting, may follow on the same line
+      section=${BASH_REMATCH[1],,} text=${BASH_REMATCH[4]}
+      case ${section%%.*} in
+        include) why='has a setting that is not accepted: include'; return 1 ;;
+        includeif) why='has a setting that is not accepted: includeIf'; return 1 ;;
+      esac
+    done
+    [[ -n $text && $text != ['#;']* ]] || continue
+    # A backslash at the end can join the next line to this one.
+    [[ -n $section && $text != *\\ && $text =~ $key ]] ||
+      { why="has a config that cannot be read with certainty: line $n"; return 1; }
+    name=''
+    case ${section%%.*}.${BASH_REMATCH[1],,} in
+      core.worktree) why='is not a repository of its own: core.worktree'; return 1 ;;
+      core.hookspath) name=core.hooksPath ;;
+      core.fsmonitor) name=core.fsmonitor ;;
+      core.sshcommand) name=core.sshCommand ;;
+      extensions.worktreeconfig) name=extensions.worktreeConfig ;;
+      diff.external) name=diff.external ;;
+      filter.*) name=filter ;;
+      # Quotes and blanks can stand before the mark that makes an alias start a program.
+      alias.*) [[ ! ${BASH_REMATCH[3]} =~ $program ]] || name='alias that starts a program' ;;
+    esac
+    [[ -z $name ]] || { why="has a setting that is not accepted: $name"; return 1; }
+  done < "$1"
+  why=''
 }
 
 # own_repository: refuses unless the .git folder is a complete repository for this folder alone, that
@@ -222,12 +268,13 @@ own_state() {
 own_repository() {
   local part at=/proc/$$/fd/$tree_fd/.git not='the .git folder of the worktree is not a repository of its own:'
   own_state git.first "$EUID" || refuse "the .git folder of the worktree $why"
-  for part in commondir gitdir modules worktrees; do
+  for part in commondir gitdir modules worktrees config.worktree; do
     [[ ! -e $at/$part ]] || refuse "$not $part"
   done
   for part in HEAD config; do [[ -f $at/$part ]] || refuse "$not no $part"; done
   for part in objects refs; do [[ -d $at/$part ]] || refuse "$not no $part"; done
-  ! grep -qiE '(^|\])[[:space:]]*worktree[[:space:]]*(=|$)' "$at/config" || refuse "$not core.worktree"
+  head -c 65537 -- "$at/config" > "$own/config" || refuse 'the .git folder of the worktree is not readable'
+  settings_fit "$own/config" || refuse "the .git folder of the worktree $why"
   at+=/objects/info/alternates
   [[ -f $at ]] || refuse 'the .git folder of the worktree borrows no objects'
   [[ $(wc -l < "$at") == 1 && -z $(tail -c 1 "$at") ]] ||
@@ -295,6 +342,7 @@ done < <(find "$scratch" -maxdepth 1 -type d -name 'gate-sandbox.*' -user "$EUID
 
 own=$(mktemp -d "$scratch/gate-sandbox.XXXXXX") || refuse 'no temporary folder'
 child=''
+ended='' # set once the command has ended, for a worktree with its own repository
 
 # limit: moves this process into a new scope of the user's service manager, which carries the two
 # limits; everything it starts from then on is in there too. This is the request that systemd-run
@@ -334,6 +382,10 @@ tell_limits() {
 
 stop() {
   trap '' TERM INT HUP
+  if [[ -z $child && -n $ended ]]; then
+    unchanged 'while the command ran'
+    refuse 'stopped after the command ended, during the last comparison of the .git folder'
+  fi
   [[ -n $child ]] || refuse 'stopped before the command started'
   kill -s KILL "$child" 2>/dev/null
   wait "$child" 2>/dev/null
@@ -357,9 +409,18 @@ same_git() {
   if [[ -n $repository ]]; then own_state git.now "$EUID"; else read_git git.now; fi &&
     cmp -s -- "$own/git.first" "$own/git.now"
 }
-git_is=file
+# unchanged <when>: ends without a result when the worktree's .git changed. For a .git folder the last
+# line is not the one of a busy host: a caller repeats after that one, and the repeated check would take
+# the changed folder as its starting point.
+unchanged() {
+  same_git && return
+  [[ -n $repository ]] || refuse "the .git file of the worktree changed $1"
+  trap '' TERM INT HUP
+  echo "gate-sandbox: the .git folder of the worktree changed $1${why:+, it $why}" >&2
+  echo 'gate-sandbox: no result, look at the .git folder before the next check' >&2
+  exit 75
+}
 if [[ -n $repository ]]; then
-  git_is=folder
   own_repository
 else
   read_git git.first || refuse 'the .git file of the worktree is not readable'
@@ -409,9 +470,11 @@ limit
 
 # The trial: the same view and limits, once, with a command that only looks the tool up. A tool that the
 # configured path does not hold is a fault of the view, not of the worktree.
-( enter /bin/sh -c 'case $1 in */*) ;; *) command -v -- "$1" >/dev/null || { echo "gate-sandbox: $1 is not in the view" >&2; exit 1; } ;; esac' sh "$1" ) </dev/null >/dev/null ||
+( enter /bin/sh -c 'case $1 in */*) ;; *) command -v -- "$1" >/dev/null || { echo "gate-sandbox: $1 is not in the view" >&2; exit 1; } ;; esac' sh "$1" ) </dev/null >/dev/null || {
+  [[ -z $repository ]] || unchanged 'before the command'
   refuse 'the trial start failed'
-same_git || refuse "the .git $git_is of the worktree changed before the command"
+}
+unchanged 'before the command'
 : > "$own/status" || refuse 'no temporary folder'
 
 # Job control gives the child default signal handling; a plain background job would ignore INT.
@@ -420,9 +483,13 @@ set -m
 child=$!
 wait "$child" 2>/dev/null
 code=$?
+ended=$repository
 child=''
 tell_limits
-[[ $(< "$own/status") =~ \"exit-code\":\ *([0-9]+) ]] || refuse "the sandbox ended without a result (code $code)"
+[[ $(< "$own/status") =~ \"exit-code\":\ *([0-9]+) ]] || {
+  [[ -z $repository ]] || unchanged "while the command ran (code $code)"
+  refuse "the sandbox ended without a result (code $code)"
+}
 code=${BASH_REMATCH[1]}
-same_git || refuse "the .git $git_is of the worktree changed while the command ran (code $code)"
+unchanged "while the command ran (code $code)"
 exit "$code"
