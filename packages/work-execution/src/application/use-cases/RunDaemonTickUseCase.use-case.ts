@@ -97,6 +97,8 @@ const TICK_MIN_RUN_MS = 1_000;
 const TICK_DEADLINE_GRACE_MS = 5_000;
 /** How long one lease release may take before it counts as not released. */
 const LEASE_RELEASE_TIMEOUT_MS = 2_000;
+/** How long a timed-out job's lease is held past the timeout instant, outlasting the next tick. */
+const TIMED_OUT_LEASE_HOLD_MS = 90_000;
 /** How long a job may run past the tick deadline so its own budget outcome is reported first. */
 const JOB_DEADLINE_GRACE_MS = 2_000;
 const MAX_INTERVAL_SECONDS = 3_600;
@@ -116,7 +118,8 @@ export interface RunDaemonTickDependencies {
    * infrastructure); a Proxy port is refused before its traps run. */
   readonly isProxy: IsProxy;
   readonly status: Pick<DaemonStatusPort, 'read' | 'write'>;
-  readonly lease: Pick<DaemonLeasePort, 'acquire' | 'release' | 'read'>;
+  readonly lease: Pick<DaemonLeasePort, 'acquire' | 'release' | 'read'> &
+    Partial<Pick<DaemonLeasePort, 'renew'>>;
   readonly events: Pick<DaemonEventProjectionPort, 'append'>;
   readonly queue: Pick<MergeQueueRepositoryPort, 'listMergeEntries'>;
   readonly forge: Pick<ForgeMergeReadPort, 'isConfigured'>;
@@ -1153,7 +1156,7 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
     let outcome: DaemonJobOutcome;
     let timedOut = false;
     try {
-      const remainingMs = Math.max(1, Date.parse(ctx.deadlineIso) - Date.parse(ctx.clock())) + JOB_DEADLINE_GRACE_MS;
+      const remainingMs = this.jobTimeoutMs(ctx, taken.leaseUntilIso);
       outcome = await withTimeout<DaemonJobOutcome>(
         job.pass({ nowIso: startedAtIso, deadlineIso: ctx.deadlineIso }).then(normalizeJobOutcome),
         remainingMs,
@@ -1166,18 +1169,37 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
     } catch {
       outcome = { outcome: 'refused', reasonCode: 'job-failed' };
     }
-    if (!timedOut) {
+    if (timedOut) {
+      const timedOutAtIso = ctx.clock();
+      await this.extendTimedOutLease(ctx, job.leaseScope, taken.fence, timedOutAtIso);
+    } else {
       const released = await this.releaseLease(ctx, job.leaseScope, taken.fence);
       if (!released && outcome.outcome !== 'refused') {
         // The pass ran but its lease may still be held (or had lapsed): surface it.
         outcome = { outcome: 'refused', reasonCode: 'lease-release-failed' };
       }
     }
-    // On a timeout the lease stays held until it naturally expires: releasing
-    // would let a next tick take the same scope while the timed-out pass may
-    // still be running.
+    // On a timeout the lease is renewed past the next tick: releasing it would
+    // let a next tick take the same scope while the timed-out pass may still
+    // be running.
     const journalled = job instanceof MergePassJob ? job.journalled : [];
     return this.run(parsed, outcome, taken.fence, startedAtIso, ctx.clock(), journalled);
+  }
+
+  /**
+   * The pass timeout: the deadline plus its grace, but never past the job
+   * lease's own expiry less the time one lease call may take. A pass that
+   * timed out only after its lease lapsed could not renew that lease, and the
+   * next tick would take the scope while the pass still runs. At the longest
+   * budget (600 s) the lease window is the longest lease (600 s) and lapses
+   * before the deadline's grace (602 s) ends, so the lease expiry wins: the
+   * pass times out at 598 s, while its lease is still held.
+   */
+  private jobTimeoutMs(ctx: TickContext, leaseUntilIso: string): number {
+    const nowIso = ctx.clock();
+    const deadlineMs = Math.max(1, Date.parse(ctx.deadlineIso) - Date.parse(nowIso)) + JOB_DEADLINE_GRACE_MS;
+    const leaseMs = Date.parse(leaseUntilIso) - Date.parse(nowIso) - LEASE_RELEASE_TIMEOUT_MS;
+    return Math.max(1, Math.min(deadlineMs, leaseMs));
   }
 
   /** D-DT9: a call whose remaining time is under 2 s is not started. */
@@ -1192,15 +1214,26 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
     }).allowed;
   }
 
+  /**
+   * The window a job lease covers: the tick budget plus its grace, never
+   * longer than the longest lease a holder may take. The take and the
+   * timed-out renewal share it, so neither asks for a window the lease rules
+   * refuse and the renewal can never outlive the longest lease.
+   */
+  private jobLeaseWindowMs(ctx: TickContext): number {
+    return Math.min(LANE_RUN_LEASE_MAX_MS, (ctx.request.budgetSeconds + 10) * 1000);
+  }
+
   /** The lease CAS: the domain decides, the port writes; a failing port refuses the job. */
   private async takeLease(
     ctx: TickContext,
     scope: string,
     startedAtIso: string,
-  ): Promise<{ readonly ok: true; readonly fence: number } | { readonly ok: false; readonly outcome: DaemonJobOutcome }> {
-    const leaseUntilIso = new Date(
-      Date.parse(startedAtIso) + Math.min(LANE_RUN_LEASE_MAX_MS, (ctx.request.budgetSeconds + 10) * 1000),
-    ).toISOString();
+  ): Promise<
+    | { readonly ok: true; readonly fence: number; readonly leaseUntilIso: string }
+    | { readonly ok: false; readonly outcome: DaemonJobOutcome }
+  > {
+    const leaseUntilIso = new Date(Date.parse(startedAtIso) + this.jobLeaseWindowMs(ctx)).toISOString();
     const unreadable = { ok: false, outcome: { outcome: 'refused', reasonCode: 'lease-unreadable' } } as const;
     let current: DaemonLeaseRecord | null;
     try {
@@ -1230,7 +1263,7 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
       answer = { kind: 'may-have-written' };
     }
     if (answer.kind === 'held') {
-      return { ok: true, fence: decision.lease.fence };
+      return { ok: true, fence: decision.lease.fence, leaseUntilIso };
     }
     if (answer.kind === 'not-written') {
       return { ok: false, outcome: answer.outcome };
@@ -1265,6 +1298,35 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
       );
     } catch {
       return false;
+    }
+  }
+
+  /**
+   * On a timeout, renew the held lease from the timeout instant so it outlasts
+   * the next tick: the renewed lease is held for at least the next tick's
+   * spacing and never longer than the longest lease. A missing, refusing,
+   * throwing or slow renew is swallowed: the original lease stays held and is
+   * never released.
+   */
+  private async extendTimedOutLease(
+    ctx: TickContext,
+    scope: string,
+    fence: number,
+    timedOutAtIso: string,
+  ): Promise<void> {
+    if (typeof this.deps.lease.renew !== 'function') {
+      return;
+    }
+    const holdMs = Math.max(TIMED_OUT_LEASE_HOLD_MS, this.jobLeaseWindowMs(ctx));
+    const leaseUntilIso = new Date(Date.parse(timedOutAtIso) + holdMs).toISOString();
+    try {
+      await withTimeout<unknown>(
+        this.deps.lease.renew({ scope, holderId: ctx.request.tickId, fence, leaseUntilIso, nowIso: timedOutAtIso }),
+        LEASE_RELEASE_TIMEOUT_MS,
+        () => null,
+      );
+    } catch {
+      // The original lease remains held; never release it on a timeout.
     }
   }
 
