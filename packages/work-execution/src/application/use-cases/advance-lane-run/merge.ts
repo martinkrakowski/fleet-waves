@@ -1042,7 +1042,10 @@ async function confirmedMergedPrReadOf(
       if (carry === 'carried') {
         return { kind: 'confirmed', pr: confirmedPr };
       }
-      fallbackConfirmed = confirmedPr;
+      // A merge that may carry the head is not replaced by one that certainly does not.
+      if (fallbackConfirmed?.carry !== 'unavailable') {
+        fallbackConfirmed = confirmedPr;
+      }
     }
     if (sawUnknown) {
       return { kind: 'unknown' };

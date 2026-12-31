@@ -164,6 +164,8 @@ async function makeWorld(options: {
   mergedSummaries?: readonly MergedPullRequestSinceSummary[];
   mergedList?: 'unavailable' | 'throw';
   ancestryAnswers?: 'answered-false' | 'unavailable' | 'throw';
+  /** The merged head whose ancestry cannot be read while every other one is answered. */
+  unreadableAncestryOf?: string;
 } = {}) {
   const runRepo = new LaneRunRepositoryAdapter();
   const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
@@ -217,7 +219,7 @@ async function makeWorld(options: {
             if (options.ancestryAnswers === 'throw') {
               throw new Error('forge unavailable');
             }
-            if (options.ancestryAnswers === 'unavailable') {
+            if (options.ancestryAnswers === 'unavailable' || request.descendantSha === options.unreadableAncestryOf) {
               return { outcome: 'unavailable' as const, reason: 'not used' };
             }
             return { outcome: 'answered' as const, contains: false };
@@ -590,6 +592,28 @@ describe('a merging run whose pull request was closed unmerged', () => {
     await addMergingRunWithOpenPremerge(withoutOlderMerge);
     await addStopIntent(withoutOlderMerge, 'force');
     expect(await advance(withoutOlderMerge)).toEqual(withOlderMerge);
+  });
+
+  it('does not stop on request while an older merged pull request may carry the lane head', async () => {
+    const olderHead = 'd'.repeat(40);
+    const newerHead = 'e'.repeat(40);
+    const world = await makeWorld({
+      readByRef: (ref) => {
+        if (ref.kind === 'branch') {
+          return closedRead();
+        }
+        if (ref.number === 6) {
+          return mergedRead(6, olderHead, '2026-10-27T09:00:00.000Z');
+        }
+        return ref.number === 7 ? mergedRead(7, newerHead, OLD_CLOSE) : closedRead();
+      },
+      mergedSummaries: [mergedSummary(6, olderHead, '2026-10-27T09:00:00.000Z'), mergedSummary(7, newerHead, OLD_CLOSE)],
+      ancestryAnswers: 'answered-false',
+      unreadableAncestryOf: olderHead,
+    });
+    await addMergingRunWithOpenPremerge(world);
+    await addStopIntent(world, 'force');
+    expect(await advance(world)).toMatchObject({ outcome: 'parked', qualifier: 'merge' });
   });
 
   it('still enters merged with a requested stop when the merged pull request carries the lane head', async () => {
