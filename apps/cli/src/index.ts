@@ -301,6 +301,7 @@ const EXACT_PAYLOAD_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
   'questions wait': new Set(['positional', 'max', 'interval']),
   // `forge sync` reads exactly these flags; the handler decodes them.
   'forge sync': new Set(['project', 'pr', 'ifDue', 'intervalMinutes']),
+  'coordination grants-status': new Set(['project', 'warnDays', 'nowIso']),
 };
 
 /** Refuse a key outside the command's list; the message never echoes the key or a value. */
@@ -1745,6 +1746,17 @@ export async function runCli(
         decodeForgeSyncIfDue(payload);
       }
       forgeSyncPayload = payload;
+    }
+    // Composing a runtime creates a missing state directory, so this read-only
+    // listing refuses one before anything is composed.
+    if (
+      group === 'coordination' &&
+      tableCommand?.subcommand === 'grants-status' &&
+      stateDir !== undefined &&
+      !(existsSync(stateDir) && statSync(stateDir).isDirectory())
+    ) {
+      io.stdout(`${JSON.stringify({ outcome: 'refused', reason: 'state-dir-missing' })}\n`);
+      return 1;
     }
     // An explicitly injected runtime stays authoritative; only a call without
     // one composes a fresh runtime bound to the resolved state directory.

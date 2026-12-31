@@ -71,6 +71,8 @@ const DAEMON_KEYS: readonly string[] = ['intervalSeconds', 'budgetSeconds', 'set
 const STALL_AFTER_KEY = 'stallAfterMinutes';
 /** PT1b1: `autoResumeMax` is optional the same way; an unusable value reads as 2. */
 const AUTO_RESUME_KEY = 'autoResumeMax';
+/** `settleMergeQueue` is optional on the source; present, only `live` opts in. */
+const SETTLE_MERGE_QUEUE_KEY = 'settleMergeQueue';
 /** EV1b: `premergePosterLogin` is optional on the source; present, it must be a valid GitHub login. */
 const PREMERGE_POSTER_LOGIN_KEY = 'premergePosterLogin';
 /** F223B-B2: `landAdoption` is optional on the source; present, it must be off, shadow or live. */
@@ -333,10 +335,13 @@ function readDaemon(value: unknown): MergePolicyDaemonSettings | undefined {
   const stallAfterMinutes = ownValue(value, STALL_AFTER_KEY);
   const hasAutoResume = Object.hasOwn(value, AUTO_RESUME_KEY);
   const autoResumeMax = ownValue(value, AUTO_RESUME_KEY);
+  const hasSettleMergeQueue = Object.hasOwn(value, SETTLE_MERGE_QUEUE_KEY);
+  const settleMergeQueue = ownValue(value, SETTLE_MERGE_QUEUE_KEY);
   const expectedDaemonKeys = [
     ...DAEMON_KEYS,
     ...(hasStallAfter ? [STALL_AFTER_KEY] : []),
     ...(hasAutoResume ? [AUTO_RESUME_KEY] : []),
+    ...(hasSettleMergeQueue ? [SETTLE_MERGE_QUEUE_KEY] : []),
   ];
   if (
     !isIntegerInRange(intervalSeconds, INTERVAL_RANGE) ||
@@ -364,6 +369,7 @@ function readDaemon(value: unknown): MergePolicyDaemonSettings | undefined {
     ...(hasAutoResume
       ? { autoResumeMax: isIntegerInRange(autoResumeMax, AUTO_RESUME_RANGE) ? autoResumeMax : 0 }
       : {}),
+    ...(settleMergeQueue === 'live' ? { settleMergeQueue: 'live' as const } : {}),
   });
 }
 

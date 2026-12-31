@@ -4762,22 +4762,68 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
     }
   });
 
+  /** Advance a round-0 run over its recorded CI failure and into the prepare of its fix round. */
+  async function prepareAfterCiFailure(details: HeadCiFailureDetails) {
+    const built = await roundZeroHarness(details);
+    expect(await advance(built.harness)).toMatchObject({ outcome: 'acted', step: 'ci', key: ciKeyAtRound(0), reasonCode: 'ci-failed' });
+    return { ...built, prepared: await advance(built.harness) };
+  }
+
+  it('the brief of an ordinary fix round lists the quality issues, also while other checks still run', async () => {
+    for (const failureClass of ['quality-only', 'pending'] as const) {
+      const { harness, detailReads, prepared } = await prepareAfterCiFailure({
+        ...SONAR_ISSUES, failureClass, qualityOnChangedLines: 'some', qualityCheckRequired: true,
+      });
+      expect(prepared, failureClass).toMatchObject({ outcome: 'acted', step: 'prepare', key: prepareKey(1, 0, 2), reasonCode: 'prepared' });
+      expect(detailReads.at(-1)).toEqual({ headSha: COMMIT_A, forFixRound: true });
+      expect(harness.briefRequests[0]!.proseMarkdown).toContain('[major] src/ex.ts:12 — [typescript:S3776] Refactor this function');
+      expect(harness.fixRequests[0]!.numberedFixes.some((fix) => fix.includes('typescript:S3776'))).toBe(true);
+    }
+  });
+
+  it('the brief of an ordinary fix round names the failed checks that are not quality checks', async () => {
+    for (const failureClass of ['other', 'unknown'] as const) {
+      const { harness, prepared } = await prepareAfterCiFailure({
+        headSha: COMMIT_A, failureClass, issues: [], failedChecks: ['build-test', 'tests (cli)'],
+      });
+      expect(prepared, failureClass).toMatchObject({ outcome: 'acted', step: 'prepare', reasonCode: 'prepared' });
+      const prose = harness.briefRequests[0]!.proseMarkdown;
+      expect(prose).toContain('[build-test] this check failed');
+      expect(prose).toContain('[tests (cli)] this check failed');
+    }
+  });
+
+  it('quality issues take the places of the list first, and one failed check is still named when they would fill it', async () => {
+    const issues = Array.from({ length: 20 }, (_, index) => ({ rule: `rule-${index}`, filePath: 'src/ex.ts', line: index + 1, message: 'fix it' }));
+    const { harness } = await prepareAfterCiFailure({ headSha: COMMIT_A, failureClass: 'other', issues, failedChecks: ['build-test', 'e2e'] });
+    const fixes = harness.fixRequests[0]!.numberedFixes.join('\n');
+    expect(fixes).toContain('[rule-18] fix it');
+    expect(fixes).not.toContain('[rule-19] fix it');
+    expect(fixes).toContain('[build-test] this check failed');
+    expect(fixes).not.toContain('[e2e] this check failed');
+  });
+
   it('waits in round 0 while other checks still run after a non-required quality check fails with no findings on changed lines', async () => {
     const { harness } = await roundZeroHarness({ ...UNCHANGED_PASS, failureClass: 'pending' });
     expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'ci-pending' });
     expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'ci-pending' });
   });
 
-  it('keeps today\'s ordinary round-0 failure when the failure details are unreadable or the port is unwired', async () => {
-    const thrown = await roundZeroHarness(null);
-    Object.assign(thrown.harness.deps, {
-      ciFailureDetails: { readHeadCiFailureDetails: async () => { throw new Error('forge down'); } },
-    });
-    expect(await advance(thrown.harness)).toMatchObject({ outcome: 'acted', step: 'ci', key: ciKeyAtRound(0) });
-
-    const unwired = await roundZeroHarness(UNCHANGED_PASS);
-    Object.assign(unwired.harness.deps, { ciFailureDetails: undefined });
-    expect(await advance(unwired.harness)).toMatchObject({ outcome: 'acted', step: 'ci', key: ciKeyAtRound(0) });
+  it('keeps today\'s ordinary round-0 fix round with its bare reason when the failure read throws, names nothing, answers for another head or is unwired', async () => {
+    const ports: readonly (readonly [string, CiFailureDetailsPort | undefined])[] = [
+      ['throws', { readHeadCiFailureDetails: async () => { throw new Error('forge down'); } }],
+      ['names nothing', { readHeadCiFailureDetails: async () => ({ headSha: COMMIT_A, failureClass: 'unknown', issues: [] }) }],
+      ['another head', { readHeadCiFailureDetails: async () => ({ ...SONAR_ISSUES, headSha: 'e'.repeat(40), failedChecks: ['build-test'] }) }],
+      ['unwired', undefined],
+    ];
+    for (const [name, ciFailureDetails] of ports) {
+      const { harness } = await roundZeroHarness(null);
+      Object.assign(harness.deps, { ciFailureDetails });
+      expect(await advance(harness), name).toMatchObject({ outcome: 'acted', step: 'ci', key: ciKeyAtRound(0) });
+      expect(await advance(harness), name).toMatchObject({ outcome: 'acted', step: 'prepare', key: prepareKey(1, 0, 2), reasonCode: 'prepared' });
+      expect(harness.fixRequests[0]!.numberedFixes, name).toEqual([expect.stringContaining('[gate] ci-failed')]);
+      expect(harness.parkNoticeRequests, name).toHaveLength(0);
+    }
   });
 });
 
