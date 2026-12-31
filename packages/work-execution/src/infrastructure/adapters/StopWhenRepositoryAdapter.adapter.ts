@@ -164,27 +164,26 @@ export class StopWhenRepositoryAdapter implements StopWhenRepositoryPort {
     if (!isZonedIsoDateTime(firedAtIso)) {
       return { outcome: 'refused', reason: 'invalid-record' };
     }
-    return this.withWriteLock(async () => {
-      const records = await this.readRecordsFromDisk();
-      const index = records.findIndex((record) => record.id === id);
-      if (index < 0) {
-        return { outcome: 'refused', reason: 'not-found' };
-      }
-      const current = records[index];
-      if (current.state !== 'pending') {
-        return { outcome: 'refused', reason: 'already-terminal' };
-      }
-      const updated: StopWhenRecord = { ...current, state: 'fired', firedAtIso };
-      const next = records.map((record, position) => (position === index ? updated : record));
-      await writeJsonAtomically(this.target, next);
-      return { outcome: 'saved', record: updated };
-    });
+    return this.transitionPending(id, (current) => ({ ...current, state: 'fired', firedAtIso }));
   }
 
   async cancel(id: string): Promise<StopWhenWriteResult> {
     if (this.readOnly) {
       return { outcome: 'refused', reason: 'read-only' };
     }
+    return this.transitionPending(id, (current) => ({ ...current, state: 'cancelled' }));
+  }
+
+  /**
+   * The one pending-to-terminal transition both writes share: an unknown id is
+   * `not-found`, a record that already fired or was cancelled is
+   * `already-terminal`, and the file is rewritten under the lock in every other
+   * case.
+   */
+  private async transitionPending(
+    id: string,
+    next: (current: StopWhenRecord) => StopWhenRecord,
+  ): Promise<StopWhenWriteResult> {
     return this.withWriteLock(async () => {
       const records = await this.readRecordsFromDisk();
       const index = records.findIndex((record) => record.id === id);
@@ -195,9 +194,9 @@ export class StopWhenRepositoryAdapter implements StopWhenRepositoryPort {
       if (current.state !== 'pending') {
         return { outcome: 'refused', reason: 'already-terminal' };
       }
-      const updated: StopWhenRecord = { ...current, state: 'cancelled' };
-      const next = records.map((record, position) => (position === index ? updated : record));
-      await writeJsonAtomically(this.target, next);
+      const updated = next(current);
+      const nextRecords = records.map((record, position) => (position === index ? updated : record));
+      await writeJsonAtomically(this.target, nextRecords);
       return { outcome: 'saved', record: updated };
     });
   }
