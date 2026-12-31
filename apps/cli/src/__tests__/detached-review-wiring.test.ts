@@ -70,6 +70,9 @@ describe('detachedReviewWiringOf', () => {
       '--state-dir', STATE_DIR, 'conductor', 'review-job', 'run', '--job',
     ]);
     expect(argv).toContain(`${STATE_DIR}/review-jobs`);
+    // The job gets a process scope of its own, outside the service that starts it.
+    expect(argv).toContain('systemd-run --user --scope --collect --quiet --');
+    expect(REVIEW_JOB_ENV_NAMES).toEqual(expect.arrayContaining(['XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS']));
   });
 
   it('leaves a variable out when the conductor does not have it', async () => {
