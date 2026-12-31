@@ -1505,15 +1505,52 @@ describe('RunDaemonTickUseCase deadlines', () => {
     }
   });
 
+  it('completes a job whose lease release takes longer than two seconds inside the tick budget', async () => {
+    vi.useFakeTimers();
+    const h = makeHarness();
+    h.lease.release = async (request) => {
+      h.lease.releases.push(request);
+      const lease = h.lease.records.get(request.scope);
+      if (lease === undefined) {
+        throw new Error('fixture must acquire the lease before release');
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 10_000));
+      return { outcome: 'ok', lease };
+    };
+
+    const seen = watch(h.run({ repositories: [repoRef(DIGEST_A)] }));
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(seen.result).toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(seen.result).toMatchObject({ outcome: 'completed', exitCode: 0 });
+    expect(seen.result?.jobs).toEqual([expect.objectContaining({ outcome: 'completed' })]);
+    expect(h.lease.records.get(`merge/${DIGEST_A}`)).toEqual({
+      version: 1,
+      scope: `merge/${DIGEST_A}`,
+      holderId: TICK_A,
+      fence: 1,
+      leaseUntilIso: '2026-11-01T12:00:55.000Z',
+    });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('records lease-release-failed when a finished job cannot release its lease in time', async () => {
     vi.useFakeTimers();
     const h = makeHarness();
     h.lease.release = () => never<DaemonLeaseResult>();
 
-    const seen = watch(h.run({ repositories: [repoRef(DIGEST_A)] }));
-    await vi.advanceTimersByTimeAsync(5_000);
+    const seen = watch(h.run());
+    await vi.advanceTimersByTimeAsync(44_999);
+    expect(seen.result).toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
 
-    expect(seen.result?.jobs[0]).toMatchObject({ outcome: 'refused', reasonCode: 'lease-release-failed' });
+    expect(seen.result).toMatchObject({ outcome: 'completed', exitCode: 1 });
+    expect(seen.result?.jobs.map((job) => [job.outcome, job.reasonCode])).toEqual([
+      ['refused', 'lease-release-failed'],
+      ['budget-exhausted', null],
+    ]);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('releases the job lease when job.pass finishes or throws before the timeout', async () => {

@@ -27,7 +27,10 @@ import {
 import type { FenceRefusal, FenceToken } from '../../domain/fence-token.js';
 import { readFenceToken } from '../../domain/fence-token.js';
 import { readExactPlainRecord, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
-import { isTerminalLaneRunState } from '../../domain/value-objects/LaneRunState.vo.js';
+import {
+  isTerminalLaneRunState,
+  type LaneRunStateValue,
+} from '../../domain/value-objects/LaneRunState.vo.js';
 import type {
   LaneRunJournalAppendResult,
   LaneRunJournalPort,
@@ -65,6 +68,11 @@ export const LANE_RUN_JOURNAL_STORE_VERSION_POLICY = assertValidSchemaVersionPol
   writerVersion: LANE_RUN_JOURNAL_SCHEMA_VERSION,
   acceptedVersions: [1],
 });
+
+export interface LaneRunJournalStateSummary {
+  readonly state: LaneRunStateValue;
+  readonly updatedAtIso: string;
+}
 
 export interface LaneRunJournalAdapterOptions {
   /** Directory for file-backed JSON persistence; in-memory only when omitted. */
@@ -309,6 +317,18 @@ function copyEntry(entry: LaneRunJournalEntryRecord): LaneRunJournalEntryRecord 
   return { ...entry, schemaVersion: LANE_RUN_JOURNAL_STORE_VERSION_POLICY.writerVersion };
 }
 
+function updateRunStateSummary(
+  states: Map<string, LaneRunJournalStateSummary>,
+  runId: string,
+  entry: LaneRunJournalEntryRecord,
+): void {
+  const existing = states.get(runId);
+  const state = entry.kind === 'conduct' && entry.state !== null
+    ? entry.state
+    : existing?.state ?? 'ready';
+  states.set(runId, { state, updatedAtIso: entry.recordedAtIso });
+}
+
 /**
  * The versioned run journal reader's record parser, shared with
  * `fleet-v2 state check`: the `schemaVersion` check runs first, then the
@@ -549,6 +569,23 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       }
     }
     return grouped;
+  }
+
+  async readRunStates(
+    runIds: readonly string[],
+  ): Promise<ReadonlyMap<string, LaneRunJournalStateSummary>> {
+    const wanted = new Set(runIds.filter((runId): runId is string => typeof runId === 'string'));
+    const entries = await this.entriesForScan();
+    const states = new Map<string, LaneRunJournalStateSummary>();
+    if (wanted.size === 0) {
+      return states;
+    }
+    for (const entry of entries) {
+      if (typeof entry.runId === 'string' && wanted.has(entry.runId)) {
+        updateRunStateSummary(states, entry.runId, entry);
+      }
+    }
+    return states;
   }
 
   /** One read of the store for a scan: the in-memory list, or one file read. */
