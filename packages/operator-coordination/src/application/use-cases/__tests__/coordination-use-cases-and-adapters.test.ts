@@ -2022,15 +2022,93 @@ describe('PublishProjectObservationUseCase', () => {
   it('refuses an observation it cannot attribute', async () => {
     const adapter = new ObservationPublicationAdapter({ publish: () => undefined });
     const useCase = new PublishProjectObservationUseCase({ publicationPort: adapter });
-    await expect(
-      useCase.execute({ ...observation, payloadSummary: '  ' }),
-    ).rejects.toThrow('Not implemented: PublishProjectObservationUseCase');
-    await expect(useCase.execute(undefined)).rejects.toThrow(
-      'Not implemented: PublishProjectObservationUseCase',
+    const missingFields = {
+      outcome: 'delivery-gap',
+      observationId: '',
+      reason: 'an observation requires observationId, projectId, eventKind and payloadSummary',
+    };
+    await expect(useCase.execute({ ...observation, payloadSummary: '  ' })).resolves.toEqual(
+      missingFields,
     );
+    await expect(useCase.execute(undefined)).resolves.toEqual(missingFields);
     await expect(
       new PublishProjectObservationUseCase().execute(observation),
     ).rejects.toThrow('Not implemented: PublishProjectObservationUseCase');
+  });
+
+  it('answers a delivery gap with a fixed reason for each missing or blank observation field and publishes nothing', async () => {
+    const published: ObservationEnvelopeProps[] = [];
+    const useCase = new PublishProjectObservationUseCase({
+      publicationPort: {
+        publishObservationSnapshot: async (candidate) => {
+          published.push(candidate);
+          return { outcome: 'published' };
+        },
+        listUndeliveredObservations: async () => [],
+      },
+    });
+    const invalidValues: unknown[] = [undefined, '', '   ', null, 42, {}];
+    for (const field of ['observationId', 'projectId', 'eventKind', 'payloadSummary'] as const) {
+      for (const value of invalidValues) {
+        const request: Record<string, unknown> = { ...observation };
+        if (value === undefined) {
+          delete request[field];
+        } else {
+          request[field] = value;
+        }
+        const result = await useCase.execute(request);
+        expect(result).toEqual({
+          outcome: 'delivery-gap',
+          observationId: '',
+          reason: 'an observation requires observationId, projectId, eventKind and payloadSummary',
+        });
+      }
+    }
+    expect(published).toEqual([]);
+  });
+
+  it('answers a delivery gap for a source attempt that is neither null nor an id', async () => {
+    const published: ObservationEnvelopeProps[] = [];
+    const useCase = new PublishProjectObservationUseCase({
+      publicationPort: {
+        publishObservationSnapshot: async (candidate) => {
+          published.push(candidate);
+          return { outcome: 'published' };
+        },
+        listUndeliveredObservations: async () => [],
+      },
+    });
+    for (const sourceAttemptId of [undefined, '', '   ', 42, {}]) {
+      const result = await useCase.execute({ ...observation, sourceAttemptId });
+      expect(result).toEqual({
+        outcome: 'delivery-gap',
+        observationId: '',
+        reason: 'an observation requires sourceAttemptId to be null or an attempt id',
+      });
+    }
+    expect(published).toEqual([]);
+  });
+
+  it('answers a delivery gap for a dot segment observation id and publishes nothing', async () => {
+    const published: ObservationEnvelopeProps[] = [];
+    const useCase = new PublishProjectObservationUseCase({
+      publicationPort: {
+        publishObservationSnapshot: async (candidate) => {
+          published.push(candidate);
+          return { outcome: 'published' };
+        },
+        listUndeliveredObservations: async () => [],
+      },
+    });
+    for (const observationId of ['.', '..', ' . ', ' .. ']) {
+      const result = await useCase.execute({ ...observation, observationId });
+      expect(result).toEqual({
+        outcome: 'delivery-gap',
+        observationId: '',
+        reason: 'an observation requires a publishable observationId',
+      });
+    }
+    expect(published).toEqual([]);
   });
 });
 

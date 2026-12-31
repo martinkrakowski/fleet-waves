@@ -958,7 +958,7 @@ async function confirmedMergedPrOf(
 }
 
 /**
- * RMD-24: the merged-PR read's four answers. `confirmed` is one confirmed merged pull request; `none` is a usable
+ * The merged-PR read's four answers. `confirmed` is one confirmed merged pull request; `none` is a usable
  * list without any merge of the run's own branch and base; `unwired` is a port without the list method; `unknown` is
  * an answer that could not be read (no pass time, an unavailable or throwing list, or an unreadable candidate).
  */
@@ -969,7 +969,7 @@ type ConfirmedMergedPrRead =
   | { readonly kind: 'unknown' };
 
 /**
- * RMD-24: the merged-PR read behind `confirmedMergedPrOf`, never throwing. Every matching candidate in the list
+ * The merged-PR read behind `confirmedMergedPrOf`, never throwing. Every matching candidate in the list
  * (oldest first) is confirmed by one read of its number; a merge carrying the lane head wins at once, while a
  * confirmed merge that does not carry it is kept only as a fallback so a later candidate carrying the head is not
  * shadowed. An unreadable sibling candidate (`unknown`) outranks the fallback: it could have carried the head, so
@@ -1042,7 +1042,10 @@ async function confirmedMergedPrReadOf(
       if (carry === 'carried') {
         return { kind: 'confirmed', pr: confirmedPr };
       }
-      fallbackConfirmed = confirmedPr;
+      // A merge that may carry the head is not replaced by one that certainly does not.
+      if (fallbackConfirmed?.carry !== 'unavailable') {
+        fallbackConfirmed = confirmedPr;
+      }
     }
     if (sawUnknown) {
       return { kind: 'unknown' };
@@ -1102,10 +1105,11 @@ async function confirmClosedPrOf(
 }
 
 /**
- * RMD-24: the branch-closed resolution. The merged list is read before any close is confirmed: a confirmed merge
+ * The branch-closed resolution. The merged list is read before any close is confirmed: a confirmed merge
  * of the run's own branch and base wins outright (the decider ends `merged` on a carried head or parks for a person,
  * never `stopped`), an unreadable answer leaves the close unconfirmed so the merging run keeps reconciling, and only
- * a list without such a merge falls through to the close-confirming read.
+ * a list without such a merge falls through to the close-confirming read. A requested stop wins over a merge of
+ * another head: that merge is not returned, and the close-confirming read decides the run as it would without it.
  */
 async function branchClosedPrOf(
   ctx: AdvanceStepContext,
@@ -1118,12 +1122,19 @@ async function branchClosedPrOf(
   prRead: PrReadResult,
   forge: ForgeReadPort,
 ): Promise<AcceptanceFacts['pr']> {
-  const mergedRead = await confirmedMergedPrReadOf(ctx, record, latest, forge, true);
-  if (mergedRead.kind === 'confirmed') {
-    return mergedRead.pr;
-  }
+  const stopRequested = laneRunJournalStopFacts(entries, record.runId).stopMode !== null;
+  // A fresh list only when a stop can follow: a close that may end the run, or a stop a person asked for.
+  const freshList = closedStopIsPending(state, entries, record, head12) || stopRequested;
+  const mergedRead = await confirmedMergedPrReadOf(ctx, record, latest, forge, freshList);
   if (mergedRead.kind === 'unknown') {
     return prRead.pr;
+  }
+  if (mergedRead.kind === 'confirmed') {
+    // A merge of another head is no answer to a requested stop: the close decides the run.
+    const unrelatedMerge = stopRequested && mergedRead.pr.carry === 'answered-false';
+    if (!unrelatedMerge) {
+      return mergedRead.pr;
+    }
   }
   return confirmClosedPrOf(ctx, forge, ref, prRead, head12, latest, state, entries, record);
 }
@@ -1444,7 +1455,7 @@ export async function acceptanceFactsOf(
       resolveLaneRunBaseBranch(record),
     );
     pr = prRead.pr;
-    // RMD-24: a branch read without a recorded pull request number returns the forge's
+    // A branch read without a recorded pull request number returns the forge's
     // newest pull request on the branch, which can be a newer closed one shadowing an
     // earlier merge of the same branch. Before any close is confirmed, the merged list
     // is consulted; only a list without a merge of the run's own branch and base lets
