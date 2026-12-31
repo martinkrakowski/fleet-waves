@@ -54,6 +54,7 @@ export const GET_ROUTE_PATTERNS: readonly string[] = [
   "/v1/heads/:sha/evidence",
   "/v1/knowledge/candidates",
   "/v1/todo",
+  "/v1/owner-items",
   "/v1/runners",
   "/v1/runner-jobs/:jobId",
   "/v1/orchestrator/ticks",
