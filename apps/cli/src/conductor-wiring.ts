@@ -737,6 +737,7 @@ export function buildLiveConductorDriver(
     // Salvage resume is off unless policy.conductor.salvageResume is true.
     salvageResume: { enabled: policy.salvageResume },
     laneRepository: policy.laneRepository,
+    laneRepositoryPort: execution.laneRepository,
     // The hosts a seat should start on last, from the seat-health marks; behind
     // the switch and a state directory, the start asks nothing without them.
     ...avoidHostsWiringOf(runtime, options.stateDir),

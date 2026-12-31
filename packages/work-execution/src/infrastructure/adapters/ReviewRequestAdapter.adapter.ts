@@ -46,6 +46,7 @@ import {
   receiptSubjectOf,
 } from '@fleet/evidence-and-acceptance';
 import { containsSecretShape, snapshotPlainData } from '@fleet/shared';
+import { MAX_BRIEF_REVIEW_FINDINGS } from '../../application/ports/out/ReviewRequestPort.out-port.js';
 import type {
   FindLatestReceiptOfKindRequest,
   FindLatestReceiptOfKindResult,
@@ -113,13 +114,6 @@ const DIFF_SUMMARY_MAX_BYTES = 2048;
  * `length` again. A longer list is unreadable and is not iterated.
  */
 const MAX_BRIEF_RECEIPTS_READ = 256;
-/**
- * Cost bound for findings on a brief receipt. One operation reads the array's
- * own `length` data descriptor once into a local and refuses a longer list
- * as a mismatch. Density and the copy use that same local. The next operation
- * reads `length` again.
- */
-const MAX_BRIEF_FINDINGS_READ = 1024;
 
 /** A chain subject, validated. */
 interface ChainSubject {
@@ -1201,7 +1195,7 @@ function mapVerdict(result: EvidenceResultValue): ReviewVerdict {
 /**
  * Findings for this summary, length read once. A brief receipt reads `findings`
  * through `ownProperty` (an accessor is a mismatch and the getter never runs)
- * and refuses a list longer than `MAX_BRIEF_FINDINGS_READ`. Any other kind
+ * and refuses a list longer than `MAX_BRIEF_REVIEW_FINDINGS`. Any other kind
  * reads the property directly, capped only by a safe integer. Never caches:
  * the next summary reads `length` again. A brief read never throws; a direct
  * read still throws when the property getter throws, as it did before.
@@ -1212,7 +1206,7 @@ function readReceiptFindings(receipt: ReviewReceiptRecord, kind: ReviewReceiptSu
     if (findings === 'unreadable' || findings === undefined) {
       return null;
     }
-    return readBoundedList(findings.value, MAX_BRIEF_FINDINGS_READ);
+    return readBoundedList(findings.value, MAX_BRIEF_REVIEW_FINDINGS);
   }
   return readBoundedList(receipt.findings, Number.MAX_SAFE_INTEGER);
 }
@@ -1473,7 +1467,7 @@ function matchBriefReceiptsByRequestId(list: BoundedList, requestId: string): Re
  * match at all, or a receipt that is not this brief's receipt is
  * `receipt-mismatch`; a failing summary read is `unreadable`. Cost: constant
  * besides the summary read, linear in the findings array length, capped by
- * `MAX_BRIEF_FINDINGS_READ` (1024). Never throws.
+ * `MAX_BRIEF_REVIEW_FINDINGS` (1024). Never throws.
  */
 function summarizeBriefReceiptMatch(
   matches: readonly ReviewReceiptRecord[],
