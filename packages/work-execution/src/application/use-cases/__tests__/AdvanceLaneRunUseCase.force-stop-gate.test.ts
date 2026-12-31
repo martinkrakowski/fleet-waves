@@ -354,15 +354,21 @@ describe('AdvanceLaneRunUseCase force stop over an unread gate intent', () => {
     expect(harness.stopRequests).toHaveLength(0);
   });
 
-  it('ends the pass when the opening journal read throws, so the run is never read as decided', async () => {
+  it('returns a typed wait when the opening journal read throws before a force stop', async () => {
     const harness = await gatingWithUnreadGate('force');
+    const realList = harness.deps.runJournal.listForRun.bind(harness.deps.runJournal);
+    const before = await realList(RUN_ID);
     harness.deps.runJournal.listForRun = async () => {
       throw new Error('journal store unreadable');
     };
 
-    await expect(advance(harness)).rejects.toThrow('journal store unreadable');
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'facts-inconsistent' });
     expect(harness.gateRequests).toHaveLength(0);
     expect(harness.stopRequests).toHaveLength(0);
+    expect(await realList(RUN_ID)).toEqual(before);
+
+    harness.deps.runJournal.listForRun = realList;
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'gate', reasonCode: 'gate-abandoned-on-stop' });
   });
 
   it('returns a typed wait when the post-notice refresh read throws after a park notice', async () => {

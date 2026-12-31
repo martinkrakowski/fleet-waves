@@ -530,9 +530,14 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
       return { outcome: 'refused', reason: leaseRefusal };
     }
 
-    // A journal that cannot be read ends the pass before any decision: the journal is the record of
-    // what the pass may act on, and an unreadable one never reads as "nothing is pending".
-    const entries = await this.deps.runJournal.listForRun(request.runId);
+    // The same for the journal: an unreadable one never reads as "nothing is pending", and only this
+    // run waits, not every run of the pass.
+    let entries: Awaited<ReturnType<typeof this.deps.runJournal.listForRun>>;
+    try {
+      entries = await this.deps.runJournal.listForRun(request.runId);
+    } catch {
+      return { outcome: 'waiting', reason: 'facts-inconsistent' };
+    }
     const journalState = laneRunJournalState(entries, request.runId);
     const parkedConducts = laneRunParkedConductCount(entries, request.runId);
 
