@@ -5,6 +5,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { routeFor } from "./route-facts";
 
 const SHELL_DIR = join(import.meta.dirname);
 const APP_DIR = join(SHELL_DIR, "..", "app");
@@ -86,27 +87,45 @@ describe("View nav P12 sample labels", () => {
     expect(viewNav).toContain("openTodos !== null");
   });
 
-  it("places Progress directly after Projects in the rail and route facts", () => {
+  it("labels /board as Board in the route facts", () => {
+    expect(routeFor("/board")).toEqual({
+      href: "/board",
+      label: "Board",
+      sample: false,
+    });
+  });
+
+  it("places Progress directly after Projects and Board directly beside Progress in the rail and route facts", () => {
     const projectsIndex = viewNav.indexOf('href: "/projects"');
     const progressIndex = viewNav.indexOf('href: "/progress"');
+    const boardIndex = viewNav.indexOf('href: "/board"');
     const attemptIndex = viewNav.indexOf('href: "/attempt"');
     expect(projectsIndex).toBeGreaterThan(-1);
     expect(progressIndex).toBeGreaterThan(projectsIndex);
-    expect(attemptIndex).toBeGreaterThan(progressIndex);
+    expect(boardIndex).toBeGreaterThan(progressIndex);
+    expect(attemptIndex).toBeGreaterThan(boardIndex);
     expect(viewNav.slice(projectsIndex + 1, progressIndex)).not.toContain('href: "');
-    expect(viewNav.slice(progressIndex + 1, attemptIndex)).not.toContain('href: "');
+    expect(viewNav.slice(progressIndex + 1, boardIndex)).not.toContain('href: "');
+    expect(viewNav.slice(boardIndex + 1, attemptIndex)).not.toContain('href: "');
     expect(entryText(viewNav, "/progress")).toContain("sample: false");
+    expect(entryText(viewNav, "/board")).toContain("sample: false");
 
     const routes = read(SHELL_DIR, "route-facts.ts");
     const routeProjects = routes.indexOf('href: "/projects"');
     const routeProgress = routes.indexOf('href: "/progress"');
+    const routeBoard = routes.indexOf('href: "/board"');
     const routeAttempt = routes.indexOf('href: "/attempt"');
     expect(routeProjects).toBeGreaterThan(-1);
     expect(routeProgress).toBeGreaterThan(routeProjects);
-    expect(routeAttempt).toBeGreaterThan(routeProgress);
+    expect(routeBoard).toBeGreaterThan(routeProgress);
+    expect(routeAttempt).toBeGreaterThan(routeBoard);
     expect(routes.slice(routeProjects + 1, routeProgress)).not.toContain('href: "');
-    expect(routes.slice(routeProgress + 1, routeAttempt)).not.toContain('href: "');
+    expect(routes.slice(routeProgress + 1, routeBoard)).not.toContain('href: "');
+    expect(routes.slice(routeBoard + 1, routeAttempt)).not.toContain('href: "');
     expect(routes.slice(routeProgress, routes.indexOf("},", routeProgress))).toContain(
+      "sample: false",
+    );
+    expect(routes.slice(routeBoard, routes.indexOf("},", routeBoard))).toContain(
       "sample: false",
     );
   });
