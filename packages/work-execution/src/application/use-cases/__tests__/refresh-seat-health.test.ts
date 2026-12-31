@@ -50,6 +50,12 @@ const mark = (key: string, extra: Partial<SeatHealthMark> = {}): SeatHealthMark 
   ...extra,
 });
 
+/** The stored marks that fill the cap, the oldest one first. */
+const storedMarks = (count: number): SeatHealthMark[] =>
+  Array.from({ length: count }, (_, index) =>
+    mark(`other|opencode@host-${String(index).padStart(3, '0')}`, { markedAtIso: minutesAgo(600 - index) }),
+  );
+
 interface Setup {
   readonly entries?: readonly ActionJournalEntryRecord[];
   readonly attempts?: readonly AttemptRecord[];
@@ -219,7 +225,7 @@ describe('RefreshSeatHealthUseCase', () => {
     const [revision, next] = run.save.mock.calls[0]!;
     expect(revision).toBe(REVISION);
     expect(next.marks).toHaveLength(128);
-    expect(next.cleared).toEqual([]);
+    expect(next.cleared).toEqual([{ key: 'other|opencode@host-000', clearedAtIso: NOW }]);
     expect(next.marks[0]).toEqual({ key: KEY, markedAtIso: NOW, code: 'provider-billing', lastProbeAtIso: null });
     expect(next.marks.map(({ key }) => key)).toEqual([KEY, ...existing.slice(1).map(({ key }) => key)]);
 
@@ -240,6 +246,41 @@ describe('RefreshSeatHealthUseCase', () => {
     expect(await withExisting.refresh()).toEqual({ outcome: 'marked', added: keys.slice(1) });
     expect(withExisting.save).toHaveBeenCalledTimes(1);
     expect(withExisting.save.mock.calls[0]![1].marks.map(({ key }) => key)).toEqual(keys.slice(1));
+  });
+
+  it('records a stored mark dropped at the cap as cleared at the pass time', async () => {
+    const run = setUp({ entries: twoRefusals, state: { marks: storedMarks(128) } });
+    expect(await run.refresh()).toEqual({ outcome: 'marked', added: [KEY] });
+    const next = run.save.mock.calls[0]![1];
+    // The oldest stored mark made room for the new one, so its notice has to close.
+    expect(next.cleared).toEqual([{ key: 'other|opencode@host-000', clearedAtIso: NOW }]);
+    expect(next.marks).toHaveLength(128);
+  });
+
+  it('replaces an older cleared entry of a dropped key instead of repeating the key', async () => {
+    const cleared = [
+      { key: 'other|opencode@host-000', clearedAtIso: minutesAgo(120) },
+      { key: 'third|opencode@host-a', clearedAtIso: minutesAgo(90) },
+    ];
+    const run = setUp({ entries: twoRefusals, state: { marks: storedMarks(128), cleared } });
+    expect(await run.refresh()).toEqual({ outcome: 'marked', added: [KEY] });
+    expect(run.save.mock.calls[0]![1].cleared).toEqual([
+      { key: 'third|opencode@host-a', clearedAtIso: minutesAgo(90) },
+      { key: 'other|opencode@host-000', clearedAtIso: NOW },
+    ]);
+  });
+
+  it('saves the cleared list unchanged when no stored mark is dropped', async () => {
+    const cleared = [
+      { key: 'third|opencode@host-a', clearedAtIso: minutesAgo(90) },
+      { key: 'fourth|opencode@host-a', clearedAtIso: minutesAgo(60) },
+    ];
+    const run = setUp({
+      entries: twoRefusals,
+      state: { marks: [mark('other|opencode@host-a')], cleared },
+    });
+    expect(await run.refresh()).toEqual({ outcome: 'marked', added: [KEY] });
+    expect(run.save.mock.calls[0]![1].cleared).toEqual(cleared);
   });
 
   it('marks the other keys when one attempt cannot be read', async () => {

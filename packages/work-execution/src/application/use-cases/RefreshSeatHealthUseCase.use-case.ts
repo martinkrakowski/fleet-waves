@@ -23,6 +23,7 @@ import type {
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type {
+  SeatHealthClearedKey,
   SeatHealthMark,
   SeatHealthSaveResult,
   SeatHealthState,
@@ -71,6 +72,34 @@ function cappedMarks(
   return [...keptAdded, ...keptExisting];
 }
 
+/** The stored marks the cap left out, in the stored order; a new mark that did not fit is none of them. */
+function droppedMarks(
+  existing: readonly SeatHealthMark[],
+  kept: readonly SeatHealthMark[],
+): SeatHealthMark[] {
+  const keptKeys = new Set(kept.map(({ key }) => key));
+  return existing.filter((mark) => !keptKeys.has(mark.key));
+}
+
+/**
+ * The dropped stored marks join the cleared list, so the notice of each one closes. A key already cleared keeps one
+ * entry: the older one is left out and the new one stands at the end.
+ */
+function clearedWith(
+  cleared: readonly SeatHealthClearedKey[],
+  dropped: readonly SeatHealthMark[],
+  nowIso: string,
+): readonly SeatHealthClearedKey[] {
+  if (dropped.length === 0) {
+    return cleared;
+  }
+  const droppedKeys = new Set(dropped.map(({ key }) => key));
+  return [
+    ...cleared.filter((entry) => !droppedKeys.has(entry.key)),
+    ...dropped.map(({ key }) => ({ key, clearedAtIso: nowIso })),
+  ];
+}
+
 function countedCodeOf(entry: ActionJournalEntryRecord): CountedCode | null {
   if (entry.action !== 'dispatch' || entry.status !== 'refused') {
     return null;
@@ -116,7 +145,8 @@ export class RefreshSeatHealthUseCase implements RefreshSeatHealthPort {
       (key): SeatHealthMark => ({ key, markedAtIso: nowIso, code: newestCodeOf(refusals, key), lastProbeAtIso: null }),
     );
     const kept = cappedMarks(state.marks, marks);
-    const saved = await this.save(state, kept);
+    const cleared = clearedWith(state.cleared, droppedMarks(state.marks, kept), nowIso);
+    const saved = await this.save(state, kept, cleared);
     if (saved.outcome === 'saved') {
       const keys = new Set(kept.map((mark) => mark.key));
       return { outcome: 'marked', added: added.filter((key) => keys.has(key)) };
@@ -133,9 +163,13 @@ export class RefreshSeatHealthUseCase implements RefreshSeatHealthPort {
     }
   }
 
-  private async save(state: SeatHealthState, marks: readonly SeatHealthMark[]): Promise<SeatHealthSaveResult> {
+  private async save(
+    state: SeatHealthState,
+    marks: readonly SeatHealthMark[],
+    cleared: readonly SeatHealthClearedKey[],
+  ): Promise<SeatHealthSaveResult> {
     try {
-      return await this.deps.store.save(state.revision, { marks, cleared: state.cleared });
+      return await this.deps.store.save(state.revision, { marks, cleared });
     } catch {
       return { outcome: 'refused', reason: 'write-failed' };
     }
