@@ -210,7 +210,7 @@ export function selectSeat(input: {
   if (seats.length === 0) {
     return { ok: false, reason: 'Seat plan has no ' + input.role + ' seats' };
   }
-  const noOp: ReadonlySet<number> = new Set(input.noOpSeatIndexes ?? []);
+  const noOp = new Set<number>(input.noOpSeatIndexes ?? []);
   const unhealthy = new Set(input.unhealthySeatIds ?? []);
   const ineligible = new Set(input.ineligibleSeatIds ?? []);
   const unavailable = input.unavailable ?? new Map<string, SeatUnavailability>();
@@ -218,11 +218,15 @@ export function selectSeat(input: {
   const seenReasons = new Set<StopReasonValue>();
   let lastIndex = -1;
   for (const entry of input.history) {
+    // The stop reason and the model that stopped with it are lane facts, not seat facts: a
+    // first-pass seat index can lie outside the fix plan's seats, and the refusal still holds for
+    // the rest of the lane (the model is never picked again, the trigger classes still open).
     seenReasons.add(entry.stopReason);
     if (entry.model !== null && MODEL_REFUSAL_CLASSES.includes(entry.stopReason)) {
       refusedModels.set(entry.model.trim(), entry.stopReason);
     }
-    // A stored index outside the plan (negative, fractional, too large) is ignored, never trusted.
+    // A stored index outside the plan (negative, fractional, too large) is ignored, never trusted:
+    // it moves neither the cursor nor the no-progress set.
     if (
       entry.role === input.role &&
       entry.seatIndex !== null &&
@@ -231,11 +235,16 @@ export function selectSeat(input: {
       entry.seatIndex < seats.length
     ) {
       lastIndex = entry.seatIndex;
+      if (input.role === 'first-pass' && entry.stopReason === 'no-commit') {
+        noOp.add(entry.seatIndex);
+      }
     }
   }
   if (isSafeRotationStart(input.rotationStart) && lastIndex === -1) {
-    const eligible = eligibleSeatsForRotation(seats, (seat) =>
-      isImplementerSeatBlocked(seat, unhealthy, refusedModels, unavailable, ineligible),
+    const eligible = eligibleSeatsForRotation(
+      seats,
+      (seat) => isImplementerSeatBlocked(seat, unhealthy, refusedModels, unavailable, ineligible),
+      noOp,
     );
     if (eligible.length > 0) {
       const chosen = eligible[input.rotationStart % eligible.length];

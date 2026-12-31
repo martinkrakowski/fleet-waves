@@ -96,7 +96,8 @@ beforeAll(() => {
     '-q',
     '--allow-empty',
     '-m',
-    'feat: other unit\n\nFleet work order wo-fleet-v2-ui-e7-2026-12-27\nDiscussed with wo-fleet-v2-qa-3-2026-12-27\n',
+    'feat: other unit\n\nFleet work order wo-fleet-v2-ui-e7-2026-12-27\nDiscussed with wo-fleet-v2-qa-3-2026-12-27\n'
+    + 'Fleet work order wo-fleet-v2-ui-wb6x-2026-12-27\n',
   );
   git(
     ...author,
@@ -239,7 +240,10 @@ describe('PinnedCommitReadAdapter.findTestTitles and mergedUnitOrder', () => {
     const orderOf = (id: string) => adapter().mergedUnitOrder({ repositoryPath: repo, commit, id });
     expect(await orderOf('QA-3')).toEqual({ status: 'read', order: null });
     expect(await orderOf('QA-3-B')).toEqual({ status: 'read', order: 'wo-fleet-v2-qa-3-b-2026-12-27' });
-    expect(await orderOf('E7')).toEqual({ status: 'read', order: 'wo-fleet-v2-ui-e7-2026-12-27' });
+    expect(await orderOf('E7')).toEqual({ status: 'read', order: null });
+    expect(await orderOf('UI-E7')).toEqual({ status: 'read', order: 'wo-fleet-v2-ui-e7-2026-12-27' });
+    expect(await orderOf('WB6X')).toEqual({ status: 'read', order: null });
+    expect(await orderOf('UI-WB6X')).toEqual({ status: 'read', order: 'wo-fleet-v2-ui-wb6x-2026-12-27' });
     expect(await orderOf('Ab3')).toEqual({ status: 'read', order: 'wo-fleet-v2-ab3-2026-12-27' });
     expect(await orderOf('ZZ-9')).toEqual({ status: 'read', order: null });
   });
@@ -355,7 +359,42 @@ describe('PinnedCommitReadAdapter.findTestTitles and mergedUnitOrder', () => {
     expect(recorded).toEqual([]);
     expect(await adapter().findTestTitles({ repositoryPath: repo, commit, titles: ['alpha behaviour holds'] }))
       .toEqual({ status: 'read', titles: ['alpha behaviour holds'] });
-    expect(await adapter().mergedUnitOrder({ repositoryPath: repo, commit, id: 'E7' }))
+    expect(await adapter().mergedUnitOrder({ repositoryPath: repo, commit, id: 'UI-E7' }))
       .toEqual({ status: 'read', order: 'wo-fleet-v2-ui-e7-2026-12-27' });
+  });
+
+  it('answers unreadable when importer grep writes to stderr', async () => {
+    const commit = 'a'.repeat(40);
+    const cases: readonly [CommandRunResult, { status: 'unreadable' } | { status: 'read'; paths: readonly string[] }][] = [
+      [
+        { exitCode: 0, signal: null, stdout: `${commit}:packages/x/src/imports.test.ts\0`, stderr: 'unable to read blob\n' },
+        { status: 'unreadable' },
+      ],
+      [
+        { exitCode: 1, signal: null, stdout: '', stderr: 'unable to read blob\n' },
+        { status: 'unreadable' },
+      ],
+      [
+        { exitCode: 1, signal: null, stdout: '', stderr: '' },
+        { status: 'read', paths: [] },
+      ],
+    ];
+    for (const [grep, expected] of cases) {
+      const scripted: CommandExecutorPort = {
+        async run(argv) {
+          if (argv.includes('cat-file')) return COMMIT_TYPE;
+          if (argv.includes('ls-tree')) {
+            return { exitCode: 0, signal: null, stdout: 'packages/x/src/unrelated.ts\0', stderr: '' };
+          }
+          return grep;
+        },
+      };
+      const answer = await new PinnedCommitReadAdapter({ executor: scripted }).findReferencingTests({
+        repositoryPath: '/srv/fleet-v2',
+        commit,
+        modules: [{ name: 'thing.use-case', stem: 'thing', root: 'packages/x' }],
+      });
+      expect(answer).toEqual(expected);
+    }
   });
 });

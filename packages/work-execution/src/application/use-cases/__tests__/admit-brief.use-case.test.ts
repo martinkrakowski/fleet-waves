@@ -595,13 +595,24 @@ describe('AdmitBriefUseCase work on base', () => {
         outcome: 'unknown',
         verdict: 'unknown',
         reason: 'check-unknown',
+        digest: first.digest,
+        base: BASE,
         warnings: ['work-on-base-check-unreadable'],
       });
-      expect(await recordsOf(store)).toEqual([{ digest: first.digest, base: BASE, verdict: 'ready', reason: 'admitted' }]);
+      expect(await recordsOf(store)).toEqual([
+        { digest: first.digest, base: BASE, verdict: 'unknown', reason: 'check-unknown' },
+      ]);
+      if (answer === 'unreadable') {
+        mergedUnitOrder.mockResolvedValue({ status: 'read', order: null });
+        expect(await useCase.execute(idOnly)).toMatchObject({ outcome: 'ready', verdict: 'ready', reason: 'admitted' });
+        expect(await recordsOf(store)).toEqual([
+          { digest: first.digest, base: BASE, verdict: 'ready', reason: 'admitted' },
+        ]);
+      }
     }
   });
 
-  it('answers unknown and keeps the stored ready record when recheck receives a malformed merged order', async () => {
+  it('answers unknown and stores the unknown record when recheck receives a malformed merged order', async () => {
     const malformed: readonly unknown[] = [
       null,
       { status: 'read' },
@@ -623,9 +634,9 @@ describe('AdmitBriefUseCase work on base', () => {
         base: BASE,
         warnings: ['work-on-base-check-unreadable'],
       });
-      expect(save).toHaveBeenCalledTimes(1);
+      expect(save).toHaveBeenCalledTimes(2);
       expect(await recordsOf(store)).toEqual([
-        { digest: first.digest, base: BASE, verdict: 'ready', reason: 'admitted' },
+        { digest: first.digest, base: BASE, verdict: 'unknown', reason: 'check-unknown' },
       ]);
     }
   });

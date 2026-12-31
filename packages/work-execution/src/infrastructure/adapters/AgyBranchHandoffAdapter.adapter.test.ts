@@ -27,7 +27,7 @@ import {
   PYTHON_WRITE_CHUNK_SCRIPT,
   SMALL_MAX_BUFFER_BYTES,
 } from "./AgyBranchHandoffAdapter.adapter.js";
-import { hardenedGitArgv } from "./LaneDiffCheckAdapter.adapter.js";
+import { fromLocalBundle, hardenedGitArgv } from "./LaneDiffCheckAdapter.adapter.js";
 
 const PARENT = "a".repeat(40);
 const NEW_HEAD = "b".repeat(40);
@@ -222,7 +222,7 @@ describe("AgyBranchHandoffAdapter", () => {
     expect(agy.calls[5]?.argv).toEqual(["python3", "-c", PYTHON_MKDIR_SCRIPT, CLONE, "public", "exclusive"]);
     expect(agy.calls[6]?.argv).toEqual(["python3", "-c", PYTHON_MKDIR_SCRIPT, `${AGY_DIR}/clone`, "public", "exclusive"]);
     expect(agy.calls[7]?.argv).toEqual(hardenedGitArgv(AGY_DIR, ["init", "--quiet", `${AGY_DIR}/clone`]));
-    expect(agy.calls[8]?.argv).toEqual(hardenedGitArgv(`${AGY_DIR}/clone`, ["fetch", "--quiet", agyBundle, `${REF}:${REF}`]));
+    expect(agy.calls[8]?.argv).toEqual(fromLocalBundle(hardenedGitArgv(`${AGY_DIR}/clone`, ["fetch", "--quiet", agyBundle, `${REF}:${REF}`])));
     expect(agy.calls[9]?.argv).toEqual(hardenedGitArgv(`${AGY_DIR}/clone`, ["checkout", "--quiet", BRANCH]));
     expect(agy.calls[10]?.argv).toEqual(
       hardenedGitArgv(`${AGY_DIR}/clone`, ["rev-parse", "--verify", "--quiet", `${REF}^{commit}`]),
@@ -838,7 +838,8 @@ describe("AgyBranchHandoffAdapter", () => {
       expect(options).not.toHaveProperty("cwd");
       if (argv[0] === "env") {
         const repo = argv[argv.indexOf("-C") + 1] ?? "";
-        expect(argv).toEqual(hardenedGitArgv(repo, argv.slice(HARDENED_PREFIX_LENGTH)));
+        const git = hardenedGitArgv(repo, argv.slice(HARDENED_PREFIX_LENGTH));
+        expect(argv).toEqual(argv.includes("fetch") ? fromLocalBundle(git) : git);
         expect(argv.slice(HARDENED_PREFIX_LENGTH)).not.toContain("-c");
         continue;
       }

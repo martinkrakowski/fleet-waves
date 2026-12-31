@@ -38,6 +38,9 @@ const saved = (outcome: 'saved' | 'already-saved' = 'saved', worktreeTreeDigest 
   outcome, saveRef: SAVE_REF, commitId: COMMIT, treeDigest: TREE, worktreeTreeDigest,
 });
 
+/** Asked only for a lane with a repository of its own. */
+const proveLaneRepository = async (): Promise<never> => { throw new Error('not expected'); };
+
 interface Harness {
   readonly useCase: SaveLaneEditsUseCase;
   readonly journal: CutoverJournalPort;
@@ -71,7 +74,7 @@ function harness(journal: CutoverJournalPort = new CutoverJournalAdapter()): Har
         return state.runner as WorktreeRunState;
       },
     },
-    laneSave: { saveLaneEdits: async (request) => { events.push('save'); saves.push(request); return state.save; } },
+    laneSave: { proveLaneRepository, saveLaneEdits: async (request) => { events.push('save'); saves.push(request); return state.save; } },
     journal: recording,
     laneRecord: null,
     mintEntryId: () => `01HZ${String((counter += 1)).padStart(22, '0')}`,
@@ -84,7 +87,7 @@ function withoutRunnerMethod(): SaveLaneEditsUseCase {
   return new SaveLaneEditsUseCase({
     diffCheck: { checkLaneDiff: async () => ({ outcome: 'clean' }) },
     runner: {},
-    laneSave: { saveLaneEdits: async () => saved() },
+    laneSave: { proveLaneRepository, saveLaneEdits: async () => saved() },
     journal: h.journal,
     laneRecord: null,
     mintEntryId: () => '01HZ0000000000000000000001',
@@ -244,7 +247,7 @@ describe('SaveLaneEditsUseCase', () => {
       const useCase = new SaveLaneEditsUseCase({
         diffCheck: new LaneDiffCheckAdapter(new LocalExecutor()),
         runner: { inspectWorktreeRun: async () => { runnerCalls += 1; return { state: 'running', sessionId: 'ses-1' }; } },
-        laneSave: { saveLaneEdits: async () => { saveCalls += 1; return saved(); } },
+        laneSave: { proveLaneRepository, saveLaneEdits: async () => { saveCalls += 1; return saved(); } },
         journal: new CutoverJournalAdapter({ stateDir: dir }),
         laneRecord: null,
         mintEntryId: () => '01HZ0000000000000000000001',

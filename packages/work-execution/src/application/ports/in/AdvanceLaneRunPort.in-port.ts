@@ -62,6 +62,11 @@ export interface AdvanceLaneRunRequest {
    */
   readonly haltedNow?: () => Promise<boolean>;
   readonly nowIso: string;
+  /**
+   * The time now, for a step that waited on something slow since `nowIso` was read: the code review that follows
+   * a brief check in one step asks for its session start with it. Absent: `nowIso` counts.
+   */
+  readonly currentNowIso?: () => string;
   /** The session-start gate to consult before a dispatch or review intent; when absent nothing is gated. */
   readonly startGate?: SessionStartGate;
   /**

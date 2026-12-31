@@ -49,7 +49,8 @@ import {
   writeDecodedFile,
   type TransferSteps,
 } from "./AgyTransfer.helper.js";
-import { hardenedGitArgv } from "./LaneDiffCheckAdapter.adapter.js";
+import { filesAreReadable, hasOwnGitFolder } from "./GitClonePinning.helper.js";
+import { fromLocalBundle, hardenedGitArgv } from "./LaneDiffCheckAdapter.adapter.js";
 
 /** Cap of the patch brought back from the copy. */
 export const MAX_EDIT_PATCH_BYTES = 4 * 1024 * 1024;
@@ -353,7 +354,7 @@ export class AgyEditTransferAdapter implements AgyEditTransferPort {
   }
 
   /** The home path must be the root of a worktree, so a patch path means the same path there. */
-  private async requireHomeRoot(homeWorktreePath: string): Promise<void> {
+  private async requireHomeRoot({ homeWorktreePath, laneFolder }: AgyEditTransferRequest): Promise<void> {
     if (!isSafeAbsolutePath(homeWorktreePath)) return refuse("invalid-path");
     // A git directory also has an empty prefix, so the answer must say it is a work tree too.
     const answer = await this.exec(
@@ -361,6 +362,13 @@ export class AgyEditTransferAdapter implements AgyEditTransferPort {
       hardenedGitArgv(homeWorktreePath, ["rev-parse", "--is-inside-work-tree", "--show-prefix"]),
     );
     if (answer.exitCode !== 0 || answer.stdout.trim() !== "true") return refuse("invalid-path");
+    // The record says whose settings git reads here. A worktree has those of its clone; any other folder is read
+    // when its settings are trusted.
+    if (laneFolder === "worktree") return;
+    const readable =
+      (laneFolder !== "own" || (await hasOwnGitFolder(this.home, homeWorktreePath, HANDOFF_TIMEOUT_MS))) &&
+      (await filesAreReadable(this.home, homeWorktreePath, HANDOFF_TIMEOUT_MS));
+    if (!readable) return refuse("home-unreadable");
   }
 
   private async headTree(homeWorktreePath: string): Promise<string> {
@@ -414,7 +422,7 @@ export class AgyEditTransferAdapter implements AgyEditTransferPort {
     });
     const bundlePath = `${agyDir}/seed.bundle`;
     await writeDecodedFile(this.steps, this.agy, `${agyDir}/seed.b64`, bundlePath, base64);
-    const fetched = await this.exec(this.agy, intoRepo(["fetch", "--quiet", bundlePath, `${ref}:${SEED_BRANCH}`]));
+    const fetched = await this.exec(this.agy, fromLocalBundle(intoRepo(["fetch", "--quiet", bundlePath, `${ref}:${SEED_BRANCH}`])));
     if (fetched.exitCode !== 0) return refuse("bundle-rejected");
   }
 
@@ -429,7 +437,7 @@ export class AgyEditTransferAdapter implements AgyEditTransferPort {
   private async runSeed(request: AgyEditTransferRequest, state: CallState): Promise<AgyEditSeedResult> {
     const { homeWorktreePath, containerPath } = request;
     await this.requireCopyPath(containerPath);
-    await this.requireHomeRoot(homeWorktreePath);
+    await this.requireHomeRoot(request);
     const status = await this.must(
       this.home,
       hardenedGitArgv(homeWorktreePath, ["status", "--porcelain", "--untracked-files=normal"]),
@@ -465,7 +473,7 @@ export class AgyEditTransferAdapter implements AgyEditTransferPort {
   private async runCollect(request: AgyEditCollectRequest, state: CallState): Promise<AgyEditCollectResult> {
     const { homeWorktreePath, containerPath, seedTree } = request;
     await this.requireCopyPath(containerPath);
-    await this.requireHomeRoot(homeWorktreePath);
+    await this.requireHomeRoot(request);
     const copy = await this.exec(this.agy, ["test", "-d", containerPath]);
     if (copy.exitCode === 1) return refuse("invalid-path");
     if (copy.exitCode !== 0) return unknown();

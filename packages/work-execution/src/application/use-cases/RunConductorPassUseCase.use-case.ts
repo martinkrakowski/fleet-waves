@@ -377,8 +377,9 @@ export interface RunConductorPassDependencies {
   /**
    * C4: the per-(host, runner) preflight, run once at the start of every pass that is not halted, before any
    * admission, under the same deadline and swallow rules as the held release. Absent: nothing is probed.
+   * The hook hands `track` any work it may stop waiting for: no lease is released before that work settled.
    */
-  readonly preflightRunnerPairs?: (nowIso: string) => Promise<unknown>;
+  readonly preflightRunnerPairs?: (nowIso: string, track?: (work: Promise<unknown>) => void) => Promise<unknown>;
   /** HLD1b3: how long a pass waits for the held release; default 30000, invalid values fall back. */
   readonly releaseHeldDeadlineMs?: number;
   /**
@@ -916,18 +917,30 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     }
   }
 
-  /** Bounded steps that outran their deadline and are still running; each removes itself on settling. */
+  /**
+   * The bounded steps, and the work they handed over, that are still running. Each entry removes itself before it
+   * settles, so whoever awaited it finds it gone.
+   */
   private readonly outrunSteps = new Set<Promise<unknown>>();
 
   /** Track a bounded step so the error path can wait for it; returns the same promise. */
   private trackStep<T>(step: Promise<T>): Promise<T> {
-    const tracked = step.then(
-      () => undefined,
-      () => undefined,
-    );
+    const tracked: Promise<unknown> = step
+      .then(
+        () => undefined,
+        () => undefined,
+      )
+      .finally(() => this.outrunSteps.delete(tracked));
     this.outrunSteps.add(tracked);
-    void tracked.then(() => this.outrunSteps.delete(tracked));
     return step;
+  }
+
+  /** Wait until nothing is tracked, work added during the wait included. */
+  private async drainOutrunSteps(): Promise<true> {
+    while (this.outrunSteps.size > 0) {
+      await Promise.allSettled([...this.outrunSteps]);
+    }
+    return true;
   }
 
   /** True when every tracked step has settled within the bound (30 s), false when one is still running. */
@@ -940,7 +953,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       const timeout = new Promise<boolean>((resolve) => {
         timer = setTimeout(() => resolve(false), 30_000);
       });
-      return await Promise.race([Promise.allSettled([...this.outrunSteps]).then(() => true), timeout]);
+      return await Promise.race([this.drainOutrunSteps(), timeout]);
     } finally {
       if (timer !== undefined) {
         clearTimeout(timer);
@@ -1589,12 +1602,13 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
   private async runBoundedStep(
     kind: ConductorDecideCallKind,
     timings: DecideCallTimer,
-    release: ((nowIso: string) => Promise<unknown>) | undefined,
+    release: ((nowIso: string, track?: (work: Promise<unknown>) => void) => Promise<unknown>) | undefined,
     nowIso: string,
   ): Promise<void> {
     if (release === undefined) {
       return;
     }
+    const track = (work: Promise<unknown>): void => void this.trackStep(Promise.resolve(work));
     const configured = this.deps.releaseHeldDeadlineMs;
     const deadlineMs =
       typeof configured === 'number' && Number.isFinite(configured) && configured > 0 ? configured : 30_000;
@@ -1604,7 +1618,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         timer = setTimeout(resolve, deadlineMs);
       });
       await timings.measure(kind, async () =>
-        await Promise.race([this.trackStep(Promise.resolve(release(nowIso))).then(() => undefined), deadline]),
+        await Promise.race([this.trackStep(Promise.resolve(release(nowIso, track))).then(() => undefined), deadline]),
       );
     } catch {
       // Swallowed on purpose: the release is advisory and the next pass repeats it.
@@ -1964,6 +1978,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
               isConductorHalted(await this.deps.halt.read()) ||
               (await isKillallHalted(this.deps.killallHalt, this.proxyDetector())),
             nowIso: stepNowIso,
+            currentNowIso: () => this.nowIso(),
             startGate: ctx.startGate,
             ...(ctx.phantomRunIds.has(record.runId) ? { worktreePhantom: true } : {}),
           }),

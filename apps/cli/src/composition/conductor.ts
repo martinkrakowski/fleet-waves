@@ -181,6 +181,22 @@ function extraRootPaths(installation: FleetInstallation | undefined): readonly s
   }
 }
 
+/** Configured host lane limits: host name to its runner maxLanes (omitted means 1). */
+function hostLaneLimitsOf(
+  hosts: FleetInstallation['hosts'],
+): Readonly<Record<string, number | undefined>> | undefined {
+  const limits: Record<string, number | undefined> = {};
+  let count = 0;
+  for (const [name, host] of Object.entries(hosts ?? {})) {
+    if (host.runner === undefined) {
+      continue;
+    }
+    limits[name] = host.runner.maxLanes;
+    count += 1;
+  }
+  return count === 0 ? undefined : limits;
+}
+
 /**
  * What a detached review job inherits from the conductor's environment, by name: the host basics, the
  * installation file, and the review and runner settings an inline review reads. The job gets nothing else,
@@ -570,6 +586,7 @@ export function composeConductor(input: ComposeConductorInput) {
     executorForRecordedHost,
     workspace,
   });
+  const hostLaneLimits = hostLaneLimitsOf(installation?.hosts);
   const conductor = {
     stallAfterMinutes,
     laneRunRepository,
@@ -642,6 +659,7 @@ export function composeConductor(input: ComposeConductorInput) {
       executionJournal,
       workOrderRepo: workOrderRepository,
       passTrace: conductorPassTraces,
+      ...(hostLaneLimits === undefined ? {} : { hostLaneLimits }),
     }),
     listConductorPasses: new ListConductorPassesUseCase({ passTrace: conductorPassTraces }),
     labelLaneRunPark: new LabelLaneRunParkUseCase({
@@ -731,6 +749,7 @@ export function composeConductor(input: ComposeConductorInput) {
         },
       },
       workspace,
+      laneRepository: new LaneRepositoryAdapter({ executorForRecordedHost }),
       // The recorded-host resolver confirms the alias and runner port against the installation.
       recordedHostFor: (hostName) => recordedHostRecord(installation, hostName),
       worktreeHostOf: (hostName) =>
@@ -780,6 +799,7 @@ export function composeConductor(input: ComposeConductorInput) {
       reaperFindings: reaperFindingRepository,
       newId: conductorNewUlid,
       workspace,
+      laneRepository: new LaneRepositoryAdapter({ executorForRecordedHost }),
       profiles: {
         listProjectProfiles: (request: { readonly status?: 'active' | 'retired' }) =>
           coordination.listProjectProfiles.listProjectProfiles(request),

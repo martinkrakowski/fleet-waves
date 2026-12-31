@@ -354,9 +354,15 @@ function hasFollowUps(record: LaneRunRecord, entries: readonly LaneRunJournalEnt
   );
 }
 
+/** Whether the follow-up reads are wired: both the attempt reader and the receipt reader must be present. */
+function isFollowUpReaderWired(deps: InspectLaneRunsDependencies): boolean {
+  return deps.attemptRepo !== undefined && deps.reviewReceipts?.findReviewReceipt !== undefined;
+}
+
 /**
  * The follow-ups of one run, or null when it has none or the reads are not wired. A failing read never fails the
- * status; it makes the list incomplete.
+ * status; it makes the list incomplete. A slice that loses any entry during view projection also reads incomplete,
+ * and an empty incomplete read stays visible instead of reporting a complete empty list.
  */
 async function followUpsViewOf(
   deps: InspectLaneRunsDependencies,
@@ -364,33 +370,36 @@ async function followUpsViewOf(
   entries: readonly LaneRunJournalEntryRecord[],
 ): Promise<LaneRunFollowUpsView | null> {
   const { attemptRepo, reviewReceipts } = deps;
-  if (attemptRepo === undefined || reviewReceipts?.findReviewReceipt === undefined) {
+  if (!isFollowUpReaderWired(deps)) {
     return null;
   }
   let attemptsRead = true;
   const attempts: (AttemptRecord | null)[] = [];
   for (const attemptId of record.attemptIds) {
     try {
-      attempts.push(await attemptRepo.findAttemptById(attemptId));
+      attempts.push(await attemptRepo!.findAttemptById(attemptId));
     } catch {
       attemptsRead = false;
       attempts.push(null);
     }
   }
   const { findings, complete } = await runFollowUpsOf({
-    reviewRequest: { findReviewReceipt: (request) => reviewReceipts.findReviewReceipt!(request) },
+    reviewRequest: { findReviewReceipt: (request) => reviewReceipts!.findReviewReceipt!(request) },
     entries,
     attempts,
     runId: record.runId,
   });
-  if (findings.length === 0 && complete && attemptsRead) {
+  const slice = findings.slice(0, FOLLOW_UPS_SHOWN_MAX);
+  // One bounded batch: every entry of the slice is redacted on its own, never dropped because another bounds.
+  const shown = causingParkFindingsView(slice, { maxCount: FOLLOW_UPS_SHOWN_MAX, redactEach: true });
+  const isComplete = complete && attemptsRead && shown.length === slice.length;
+  if (findings.length === 0 && isComplete) {
     return null;
   }
   return {
     total: findings.length,
-    complete: complete && attemptsRead,
-    // One at a time: the view of a list stops at five and leaves out what it cannot bound.
-    findings: findings.slice(0, FOLLOW_UPS_SHOWN_MAX).flatMap((finding) => causingParkFindingsView([finding])),
+    complete: isComplete,
+    findings: shown,
   };
 }
 
@@ -449,7 +458,7 @@ async function statusViewOf(
     escalation: seatEscalationViewOf(record, entries),
     stageSeconds: timings.stageSeconds,
     ...(gating !== null ? { gating } : {}),
-    ...(hasFollowUps(record, entries) ? { hasFollowUps: true as const } : {}),
+    ...(isFollowUpReaderWired(deps) && hasFollowUps(record, entries) ? { hasFollowUps: true as const } : {}),
     ...(followUpFindings !== null ? { followUpFindings } : {}),
   };
 }

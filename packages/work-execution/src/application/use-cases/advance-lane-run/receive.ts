@@ -133,7 +133,10 @@ async function recordNoResult(ctx: AdvanceStepContext, attempt: AttemptRecord, n
   });
 }
 
-/** Receive exactly `head` and record it. The clone is asked only when the lane still stands at that commit. */
+/**
+ * Receive exactly `head` and record it. The clone is asked only when the lane still stands at that commit, or when its
+ * folder is gone: then the clone has the commit from a call that stopped before it was recorded, or gives no answer.
+ */
 async function receiveHead(
   ctx: AdvanceStepContext,
   ports: ReceivePorts,
@@ -151,10 +154,10 @@ async function receiveHead(
     return unknown('target-unreadable');
   }
   const laneHead = await laneHeadOf(ports, latest, target);
-  if (laneHead === null) {
+  if (laneHead === null && !(await laneFolderIsGone(ports, target))) {
     return unknown('head-unreadable');
   }
-  if (laneHead !== head) {
+  if (laneHead !== null && laneHead !== head) {
     return refused('lane-head-moved');
   }
   try {
@@ -211,6 +214,15 @@ async function receiveRequestOf(
     };
   } catch {
     return null;
+  }
+}
+
+/** True only when nothing is at the lane's path and no part of the folder was set aside next to it. */
+async function laneFolderIsGone(ports: ReceivePorts, target: ReceiveLaneCommitRequest): Promise<boolean> {
+  try {
+    return (await ports.laneRepository.readLaneFolder(target)).outcome === 'missing';
+  } catch {
+    return false;
   }
 }
 

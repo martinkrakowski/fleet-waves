@@ -1871,6 +1871,12 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     stateDir,
     stateDirPresentAtStart,
     workspace,
+    laneRepository: execution.laneRepository,
+    repositoryAddressOf: async (projectId) => {
+      const listed = await coordination.listProjectProfilesReadOnly.listProjectProfiles({ status: 'active' });
+      const profile = listed.outcome === 'listed' ? listed.profiles.find((entry) => entry.projectId === projectId) : undefined;
+      return profile?.repository ?? null;
+    },
     runnerForAttempt,
     computeDigest: sha256HexDigest,
     worktreeHostOf: (name) =>
