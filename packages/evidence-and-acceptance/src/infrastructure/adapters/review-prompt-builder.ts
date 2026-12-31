@@ -120,7 +120,7 @@ export function reviewKnownFalsePositives(carriesBrief: boolean): string {
     'So never report that an exact end-anchored literal pattern, such as /^a$/ or /^foo$/, accepts a trailing newline merely for lacking the `m` flag: that one claim is false. Do report a pattern whose own quantifier or character class consumes the newline before `$`, such as /^[^/]+$/.test("name\\n") or /^[\\s\\S]+$/.test("a\\n") (both true without `m`): state the exact input string and the flags that prove it.',
     "In a unified diff, any text after the closing `@@` of a hunk header is Git's truncated function-context hint, never code on that line: do not report syntax errors, missing braces, or truncated identifiers from it.",
     carriesBrief
-      ? 'An `index.ts` that starts with `// @generated` needs no owner: never report a missing re-export there, nor an added export of a file this change adds. Report any other edit to it. Never report a missing `.architecture/manifest.yaml` entry unless the brief owns that file.'
+      ? 'An `index.ts` that starts with `// @generated` needs no owner: never report a missing re-export there, nor an added export of a file this change adds, nor a missing `.architecture/manifest.yaml` entry unless the brief owns it. Report any other index edit.'
       : 'A generated barrel (an `index.ts` that starts with `// @generated`) may be wired by the orchestrator: never report a missing re-export there, nor the mere fact that the change edits it. Do report a defect inside such an edit.',
   ].join('\n');
 }
