@@ -29,6 +29,9 @@
  *   65536 entries is not listed further and `held` is `null`.
  * - Schema validation: bytes that are not UTF-8 or hold a NUL give `null`; a
  *   missing notes line gives `null` for its fact. No case throws.
+ * - Approved orders: a list with a hole, or an order with a malformed id, plan
+ *   reference or owned paths, makes the order facts unknown; unknown work is
+ *   never a free path.
  * - Exact keys: an unknown notes key is ignored; any other non-empty receipt
  *   line makes `reviewed` `null`.
  * - Reserved keys (`__proto__`, `constructor`, `prototype`): ignored in notes,
@@ -74,7 +77,10 @@ export interface OrchestratorUnitFactsLane {
   readonly merged: boolean;
 }
 
-/** One approved order of the caller's input; `ownedPaths` is null when unreadable. */
+/**
+ * One approved order of the caller's input; `ownedPaths` is null when unreadable.
+ * A list of owned paths that is empty, sparse or not comparable is not a usable order.
+ */
 export interface OrchestratorUnitFactsOrder {
   readonly id: string;
   readonly ownedPaths: readonly string[] | null;
@@ -290,13 +296,35 @@ function isPlainPath(path: string): boolean {
   return path.split('/').every((part) => PLAIN_NAME.test(part) && part !== '.' && part !== '..');
 }
 
+/** A dense list holds a value at every index; a hole is missing work, never an absent item. */
+function isDenseList(values: readonly unknown[]): boolean {
+  for (let index = 0; index < values.length; index += 1) {
+    if (!Object.hasOwn(values, index)) return false;
+  }
+  return true;
+}
+
 /**
- * The paths without a trailing slash, or null when the list is empty or one is no plain path inside
- * the repository. The owned paths of a unit and of a work order both pass here before they are compared.
+ * The paths without a trailing slash, or null when the list is empty, sparse or one is no plain path
+ * inside the repository. The owned paths of a unit and of a work order both pass here before they are compared.
  */
 export function comparablePaths(paths: readonly string[]): string[] | null {
+  if (!isDenseList(paths)) return null;
   const bare = paths.map((path) => path.replace(/\/$/, ''));
   return bare.length > 0 && bare.every(isPlainPath) ? bare : null;
+}
+
+/** The comparable paths of one order, or null when its list is empty, sparse or not comparable. */
+function comparableOrderPaths(value: unknown): readonly string[] | null {
+  if (!Array.isArray(value)) return null;
+  const paths: unknown[] = value;
+  if (!isDenseList(paths)) return null;
+  const plain: string[] = [];
+  for (const path of paths) {
+    if (typeof path !== 'string') return null;
+    plain.push(path);
+  }
+  return comparablePaths(plain);
 }
 
 function ownedPathItems(value: string): string[] | null {
@@ -522,11 +550,12 @@ function pathsFreeFact(
   pullRequestFiles: readonly string[] | null,
 ): boolean | null {
   if (owned === null || orders === null || ownerships === null || pullRequestFiles === null) return null;
-  if (orders.some((order) => order.ownedPaths === null)) return null;
   const others: string[] = [];
-  orders.forEach((order, index) => {
-    if (ownerships[index] !== laneKey) others.push(...(order.ownedPaths as readonly string[]));
-  });
+  for (const [index, order] of orders.entries()) {
+    const paths = comparableOrderPaths(order.ownedPaths);
+    if (paths === null) return null;
+    if (ownerships[index] !== laneKey) others.push(...paths);
+  }
   const obstacles = [...others, ...pullRequestFiles];
   return owned.some((own) => obstacles.some((other) => pathsOverlap(own, other))) ? false : true;
 }
@@ -740,15 +769,14 @@ function isValidOrder(value: unknown): boolean {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const order = value as Record<string, unknown>;
   if (typeof order.id !== 'string' || !ID_TOKEN_PATTERN.test(order.id)) return false;
-  if (order.ownedPaths !== null) {
-    if (!Array.isArray(order.ownedPaths)) return false;
-    if (!order.ownedPaths.every((owned) => typeof owned === 'string')) return false;
-  }
+  if (order.ownedPaths !== null && comparableOrderPaths(order.ownedPaths) === null) return false;
   return isValidPlanRef(order.planRef);
 }
 
+/** A hole in the list is a missing order, never an absent one; the whole list is then unknown. */
 function validOrders(orders: unknown): orders is readonly OrchestratorUnitFactsOrder[] {
-  return Array.isArray(orders) && orders.every(isValidOrder);
+  if (!Array.isArray(orders) || !isDenseList(orders)) return false;
+  return orders.every(isValidOrder);
 }
 
 function validInputs(lanes: readonly OrchestratorUnitFactsLane[]): boolean {

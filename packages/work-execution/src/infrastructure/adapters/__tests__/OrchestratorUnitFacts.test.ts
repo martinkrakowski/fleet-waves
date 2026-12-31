@@ -1020,4 +1020,44 @@ describe('readUnitFacts', () => {
       expect(facts.units[0]!.pathsFree).toBe(null);
     }
   });
+
+  it('reads a sparse approved-orders list as unknown facts', async () => {
+    await writeBriefs('lane-a', DISPATCH, notesText({ title: 'Readable unit', tier: '1', depends: 'none', owned: 'packages/a' }));
+    const sparse: unknown[] = [];
+    sparse[1] = { id: 'wo-fleet-v2-lane-a-001', ownedPaths: ['packages/b'] };
+    const facts = await readUnitFacts({
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' })],
+      approvedOrders: sparse as unknown as readonly OrchestratorUnitFactsOrder[],
+      openPullRequestFiles: [],
+      sha256: sha256Of,
+    });
+    expect(facts.units[0]!.title).toBe('Readable unit');
+    expect(facts.units[0]!.approvedOrder).toBe(null);
+    expect(facts.units[0]!.pathsFree).toBe(null);
+  });
+
+  it('reads an order without comparable owned paths as unknown facts', async () => {
+    await writeBriefs('lane-a', DISPATCH, notesText({ title: 'Readable unit', tier: '1', depends: 'none', owned: 'packages/a' }));
+    const sparsePaths: unknown[] = [];
+    sparsePaths[1] = 'packages/b';
+    const unusable: readonly unknown[] = [
+      { id: 'wo-fleet-v2-lane-a-001', ownedPaths: [] },
+      { id: 'wo-fleet-v2-lane-a-001', ownedPaths: ['../outside'] },
+      { id: 'wo-fleet-v2-lane-a-001', ownedPaths: ['packages/a/../b'] },
+      { id: 'wo-fleet-v2-lane-a-001', ownedPaths: sparsePaths },
+    ];
+    for (const order of unusable) {
+      const facts = await readUnitFacts({
+        dir: root,
+        lanes: [laneOf({ lane: 'lane-a' })],
+        approvedOrders: [order] as unknown as readonly OrchestratorUnitFactsOrder[],
+        openPullRequestFiles: [],
+        sha256: sha256Of,
+      });
+      expect(facts.units[0]!.title).toBe('Readable unit');
+      expect(facts.units[0]!.approvedOrder).toBe(null);
+      expect(facts.units[0]!.pathsFree).toBe(null);
+    }
+  });
 });
