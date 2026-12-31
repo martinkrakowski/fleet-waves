@@ -1,9 +1,16 @@
 /**
  * Bounded evaluation of pending stop-when rules. Every pass reads at most
  * `MAX_STOP_WHEN_CHECKS_PER_PASS` pull requests, rotates its starting rule from
- * the clock alone, and fires a target action at most once, only when the forge
- * proves the condition pull request `merged`. An open, closed, unknown or
- * unreadable read leaves the rule pending and unchanged.
+ * the clock alone, and asks for a target action only when the forge proves the
+ * condition pull request `merged`. An open, closed, unknown or unreadable read
+ * leaves the rule pending and unchanged.
+ *
+ * The rule is marked fired after its action was accepted, never before: a
+ * refused action or a crash between the two leaves it pending, and the next
+ * pass asks again. That is safe because a drain and a stop are idempotent
+ * (`already-draining`, `already-stopped`). A rule is read once more right before
+ * its action; a cancel that lands after that read comes too late. The caller
+ * runs one evaluation at a time, under the lease of the conductor daemon.
  */
 
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
