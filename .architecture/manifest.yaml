@@ -421,6 +421,7 @@ bounded_contexts:
           - StartChainUseCase
           - ListMergeQueueUseCase
           - RunMergePassUseCase
+          - SettleMergeQueueUseCase
           - DecideShadowMergeUseCase
           - RunDaemonTickUseCase
           - InspectDaemonStatusUseCase

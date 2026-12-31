@@ -215,6 +215,44 @@ describe('SettleMergeQueueUseCase', () => {
     expect(throwing.queue.entries).toEqual(throwing.rows);
   });
 
+  it('treats off-contract forge answers as unread and changes nothing', async () => {
+    const malformed: unknown[] = [
+      { outcome: 'ok', prState: 'closed' },
+      { outcome: 'ok', prState: 'merged', mergeCommitOid: MERGE_OID, mergedAtIso: MERGED_AT },
+      {
+        outcome: 'ok',
+        prState: 'open',
+        liveHeadSha: HEAD,
+        mergeState: 'clean',
+        contexts: [],
+        unresolvedThreads: -1,
+      },
+      {
+        outcome: 'ok',
+        prState: 'closed',
+        liveHeadSha: HEAD,
+        mergeState: 'clean',
+        contexts: [{ name: 'gate', state: 'SUCCESS', isGreen: 'yes', creatorLogin: null }],
+        unresolvedThreads: 0,
+      },
+    ];
+    for (const answer of malformed) {
+      const scenario = harness({
+        answer: () => answer as ReadForgeMergeResult,
+      });
+      expect(await scenario.useCase.settleMergeQueue(scenario.request)).toEqual({
+        outcome: 'completed',
+        reasonCode: null,
+        ...EMPTY_COUNTS,
+        checked: 3,
+        kept: 3,
+      });
+      expect(scenario.forge.calls.map((call) => call.pullRequestNumber)).toEqual([1, 2, 3]);
+      expect(scenario.queue.transitionCalls).toEqual([]);
+      expect(scenario.queue.entries).toEqual(scenario.rows);
+    }
+  });
+
   it('stops cleanly on budget exhaustion and counts revision conflicts without throwing', async () => {
     const noBudget = harness({ deadlineIso: new Date(TURN_START_MS + 1).toISOString() });
     expect(await noBudget.useCase.settleMergeQueue(noBudget.request)).toEqual({

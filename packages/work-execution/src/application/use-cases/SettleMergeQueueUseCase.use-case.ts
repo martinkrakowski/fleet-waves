@@ -10,7 +10,7 @@ import type { IsProxy } from '@fleet/shared';
 
 import { computeCallBudget } from '../../domain/daemon-tick.js';
 import type { DaemonCallBudgetDecision } from '../../domain/daemon-tick.js';
-import { MERGE_QUEUE_ORDER_CAP } from '../../domain/merge-queue-records.js';
+import { MERGE_QUEUE_ORDER_CAP, isMergeHex40 } from '../../domain/merge-queue-records.js';
 import type { MergeQueueEntryRecord } from '../../domain/merge-queue-records.js';
 import {
   DEFAULT_SETTLE_READS_PER_PASS,
@@ -60,22 +60,66 @@ function emptyCounts(): SettleCounts {
   return { checked: 0, settledMerged: 0, settledClosed: 0, kept: 0, writeConflicts: 0 };
 }
 
-/** Read the closed set of PR states; anything else is `unread` and changes nothing. */
-function observationOf(answer: ReadForgeMergeResult): MergeQueuePrObservation {
-  if (answer === null || typeof answer !== 'object' || answer.outcome !== 'ok') {
+const PR_STATES: readonly unknown[] = ['open', 'merged', 'closed'];
+const MERGE_STATES: readonly unknown[] = ['clean', 'behind', 'blocked', 'unknown'];
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isOptionalStringOrNull(value: unknown): boolean {
+  return value === undefined || value === null || typeof value === 'string';
+}
+
+function isWellFormedContext(value: unknown): boolean {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const createdAtIso = value['createdAtIso'];
+  return (
+    typeof value['name'] === 'string' &&
+    typeof value['state'] === 'string' &&
+    value['state'].length > 0 &&
+    typeof value['isGreen'] === 'boolean' &&
+    (value['creatorLogin'] === null || typeof value['creatorLogin'] === 'string') &&
+    isOptionalStringOrNull(createdAtIso)
+  );
+}
+
+function isWellFormedOkRead(answer: Record<string, unknown>): boolean {
+  const contexts = answer['contexts'];
+  const unresolvedThreads = answer['unresolvedThreads'];
+  return (
+    PR_STATES.includes(answer['prState']) &&
+    isMergeHex40(answer['liveHeadSha']) &&
+    MERGE_STATES.includes(answer['mergeState']) &&
+    isOptionalStringOrNull(answer['mergedAtIso']) &&
+    isOptionalStringOrNull(answer['mergeCommitOid']) &&
+    (answer['baseRef'] === undefined || typeof answer['baseRef'] === 'string') &&
+    Array.isArray(contexts) &&
+    contexts.every(isWellFormedContext) &&
+    (unresolvedThreads === 'unknown' ||
+      (Number.isSafeInteger(unresolvedThreads) && (unresolvedThreads as number) >= 0))
+  );
+}
+
+/** Read the closed set of PR states from a complete answer; anything else is `unread` and changes nothing. */
+function observationOf(answer: unknown): MergeQueuePrObservation {
+  if (!isRecord(answer) || answer['outcome'] !== 'ok' || !isWellFormedOkRead(answer)) {
     return { kind: 'unread' };
   }
-  if (answer.prState === 'merged') {
+  const prState = answer['prState'];
+  if (prState === 'merged') {
     return {
       kind: 'merged',
-      mergeCommitOid: answer.mergeCommitOid ?? null,
-      mergedAtIso: answer.mergedAtIso ?? null,
+      mergeCommitOid: (answer['mergeCommitOid'] as string | null | undefined) ?? null,
+      mergedAtIso: (answer['mergedAtIso'] as string | null | undefined) ?? null,
     };
   }
-  if (answer.prState === 'closed') {
+  if (prState === 'closed') {
     return { kind: 'closed' };
   }
-  if (answer.prState === 'open') {
+  if (prState === 'open') {
     return { kind: 'open' };
   }
   return { kind: 'unread' };
@@ -164,7 +208,7 @@ export class SettleMergeQueueUseCase {
     deadlineIso: string,
   ): Promise<MergeQueuePrObservation> {
     try {
-      const answer = await this.deps.forge.readForgeMerge({
+      const answer: ReadForgeMergeResult = await this.deps.forge.readForgeMerge({
         repository: entry.repository,
         pullRequestNumber: entry.pullRequest,
         headSha: entry.headOid,
@@ -172,6 +216,9 @@ export class SettleMergeQueueUseCase {
         nowIso: this.deps.nowIso(),
         deadlineIso,
       });
+      if (this.deps.isProxy(answer)) {
+        return { kind: 'unread' };
+      }
       return observationOf(answer);
     } catch {
       return { kind: 'unread' };
