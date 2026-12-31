@@ -788,11 +788,12 @@ interface HunkRange {
 
 /**
  * The parsed unified diff hunk header, or null when a number of the header is not a safe integer or
- * when the new side does not start at a line of at least 1.
+ * when the new side does not start at a line of at least 1. A count the header leaves out is one
+ * line, as the unified diff format reads it.
  */
 function hunkRangeOf(match: RegExpExecArray): HunkRange | null {
   const oldStart = Number(match[1]);
-  const oldCount = match[2] === undefined ? 0 : Number(match[2]);
+  const oldCount = match[2] === undefined ? 1 : Number(match[2]);
   const newStart = Number(match[3]);
   const newCount = match[4] === undefined ? 1 : Number(match[4]);
   if (!Number.isSafeInteger(oldStart) || oldStart < 0 || !Number.isSafeInteger(oldCount) || oldCount < 0) {
@@ -937,10 +938,11 @@ function annotationHitsAddedLine(annotations: readonly PlacedAnnotation[], byFil
 
 /**
  * The commit id one answer names, or null when the text is not one commit id: the answer is one line,
- * and a line that is not 40 lowercase hex characters names no commit.
+ * and a line that is not 40 lowercase hex characters names no commit. An answer that is not text at
+ * all names no commit either, and never leaves this reader as an error.
  */
-function headShaOf(stdout: string): string | null {
-  if (Buffer.byteLength(stdout, 'utf8') > MAX_HEAD_BYTES) {
+function headShaOf(stdout: unknown): string | null {
+  if (typeof stdout !== 'string' || Buffer.byteLength(stdout, 'utf8') > MAX_HEAD_BYTES) {
     return null;
   }
   const text = stdout.endsWith('\n') ? stdout.slice(0, -1) : stdout;

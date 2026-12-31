@@ -606,6 +606,19 @@ describe('CiFailureDetailsAdapter', () => {
     expect(await over({ exitCode: 0, stdout: `${HEAD}${' '.repeat(200)}\n` })).toBe('unknown');
   });
 
+  it('answers unknown for a head answer that is not text while keeping qualityCheckRequired', async () => {
+    const details = await prAdapterOver(
+      rollup([run('ci', 'SUCCESS'), sonar({ isRequired: false, summary: RATING_SUMMARY })]),
+      { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: 10, title: 't', message: 'm' }]) },
+      prFiles(DIFF_ADDING_40_TO_42),
+      [],
+      { exitCode: 0, stdout: undefined as unknown as string },
+    ).readHeadCiFailureDetails({ headSha: HEAD, pullRequestNumber: 7 });
+    expect(details.failureClass).toBe('quality-only');
+    expect(details.qualityOnChangedLines).toBe('unknown');
+    expect(details.qualityCheckRequired).toBe(false);
+  });
+
   it('asks for the head once, after the changed files, and never without a pull request number', async () => {
     const annotations = { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: 10, title: 't', message: 'm' }]) };
     const calls: Call[] = [];
@@ -663,6 +676,20 @@ describe('CiFailureDetailsAdapter', () => {
     expect(await over('@@ -39,1 +39,2 @@\n kept\n+forty\n+forty one\n', 9)).toBe('unknown');
     // the complete hunk still reads its added lines
     expect(await over(DIFF_ADDING_40_TO_42, 41)).toBe('some');
+  });
+
+  it('reads a hunk whose header leaves a count out as one line on that side', async () => {
+    const over = async (patch: string, line: number): Promise<string | undefined> =>
+      (await prAdapterOver(
+        rollup([run('ci', 'SUCCESS'), sonar({ isRequired: false, summary: RATING_SUMMARY })]),
+        { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: line, title: 't', message: 'm' }]) },
+        prFiles(patch),
+      ).readHeadCiFailureDetails({ headSha: HEAD, pullRequestNumber: 7 })).qualityOnChangedLines;
+    // one changed line: the format leaves the count of a single line out on both sides
+    expect(await over('@@ -39 +39 @@\n-gone\n+forty\n', 39)).toBe('some');
+    expect(await over('@@ -39 +39 @@\n-gone\n+forty\n', 10)).toBe('none');
+    // the new side alone leaves its count out
+    expect(await over('@@ -39,3 +39 @@\n-one\n-two\n-three\n+four\n', 39)).toBe('some');
   });
 
   it('reads a patch with a final line feed and a no-newline marker as before', async () => {
