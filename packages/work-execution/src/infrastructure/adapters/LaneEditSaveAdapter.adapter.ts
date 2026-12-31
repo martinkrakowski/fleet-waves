@@ -41,6 +41,8 @@ import type {
   LaneEditSaveRefusalCode,
   LaneEditSaveRequest,
   LaneEditSaveResult,
+  LaneRepositoryProofRequest,
+  LaneRepositoryProofResult,
 } from '../../application/ports/out/LaneEditSavePort.out-port.js';
 import type { LaneRepositoryTarget } from '../../application/ports/out/LaneRepositoryPort.out-port.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
@@ -121,13 +123,26 @@ const GIT_CONFIG_ARGS = [
 
 /** Carries a finished result out of a step; internal control flow only. */
 class Stop extends Error {
-  constructor(readonly result: LaneEditSaveResult) {
+  constructor(readonly result: Exclude<LaneEditSaveResult, { readonly saveRef: string }>) {
     super('lane edit save stopped');
   }
 }
 
 const refuse = (reason: LaneEditSaveRefusalCode): Stop => new Stop({ outcome: 'refused', reason });
 const unknown = (reason: string): Stop => new Stop({ outcome: 'unknown', reason });
+
+function requireHost(recordedHost: AttemptRunnerRecord | null | undefined): AttemptRunnerRecord {
+  const hostName = recordedHost?.hostName;
+  if (recordedHost === null || recordedHost === undefined || typeof hostName !== 'string' || hostName.trim() === '') {
+    throw refuse('no-recorded-host');
+  }
+  return recordedHost;
+}
+
+/** The lane must be a valid target for the same folder and clone as the rest of the request. */
+function requireLaneOf({ clonePath, worktreePath }: Pick<LaneEditSaveRequest, 'clonePath' | 'worktreePath'>, lane: LaneRepositoryTarget): void {
+  if (!targetIsValid(lane) || lane.clonePath !== clonePath || lane.worktreePath !== worktreePath) throw refuse('invalid-request');
+}
 
 /** The folder must be exactly the lane repository the request names. Nothing is written before that. */
 async function requireLaneRepository(executor: CommandExecutorPort, target: LaneRepositoryTarget): Promise<void> {
@@ -154,6 +169,17 @@ export class LaneEditSaveAdapter implements LaneEditSavePort {
     private readonly options?: LaneEditSaveAdapterOptions,
   ) {}
 
+  async proveLaneRepository(request: LaneRepositoryProofRequest): Promise<LaneRepositoryProofResult> {
+    try {
+      const { laneRepository } = request;
+      requireLaneOf(request, laneRepository);
+      await requireLaneRepository(this.resolveExecutor(requireHost(request.recordedHost)), laneRepository);
+      return { outcome: 'proved' };
+    } catch (error: unknown) {
+      return error instanceof Stop ? error.result : { outcome: 'unknown', reason: 'lane-repository-unread' };
+    }
+  }
+
   async saveLaneEdits(request: LaneEditSaveRequest): Promise<LaneEditSaveResult> {
     try {
       return await this.save(request);
@@ -173,14 +199,9 @@ export class LaneEditSaveAdapter implements LaneEditSavePort {
     if (typeof saveRef !== 'string' || !SAVE_REF_PATTERN.test(saveRef) || SAVE_REF_FORBIDDEN.test(saveRef)) {
       throw refuse('save-ref-invalid');
     }
-    const hostName = recordedHost?.hostName;
-    if (recordedHost === null || recordedHost === undefined || typeof hostName !== 'string' || hostName.trim() === '') {
-      throw refuse('no-recorded-host');
-    }
-    if (lane !== undefined && (!targetIsValid(lane) || lane.clonePath !== clone || lane.worktreePath !== worktree)) {
-      throw refuse('invalid-request');
-    }
-    const executor = this.resolveExecutor(recordedHost);
+    const host = requireHost(recordedHost);
+    if (lane !== undefined) requireLaneOf(request, lane);
+    const executor = this.resolveExecutor(host);
 
     const run = async (argv: readonly string[]): Promise<Ran> => {
       let result;
