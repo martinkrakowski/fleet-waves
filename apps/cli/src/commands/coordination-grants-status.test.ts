@@ -273,12 +273,16 @@ describe('coordination grants-status (SX27)', () => {
     const { runtime, asked } = runtimeOver([]);
 
     await expect(grantsStatus({ project: 'not a project' }, runtime)).rejects.toThrow(CliUsageError);
+    await expect(grantsStatus({ project: '' }, runtime)).rejects.toThrow(CliUsageError);
+    await expect(grantsStatus({ project: '   ' }, runtime)).rejects.toThrow(CliUsageError);
     await expect(grantsStatus({ project: 'a'.repeat(129) }, runtime)).rejects.toThrow(CliUsageError);
     await expect(grantsStatus({ warnDays: 0 }, runtime)).rejects.toThrow(CliUsageError);
     await expect(grantsStatus({ warnDays: 91 }, runtime)).rejects.toThrow(CliUsageError);
     await expect(grantsStatus({ warnDays: 'abc' }, runtime)).rejects.toThrow(CliUsageError);
     await expect(grantsStatus({ warnDays: '7.5' }, runtime)).rejects.toThrow(CliUsageError);
     await expect(grantsStatus({ nowIso: 'not-an-instant' }, runtime)).rejects.toThrow(CliUsageError);
+    await expect(grantsStatus({ nowIso: '' }, runtime)).rejects.toThrow(CliUsageError);
+    await expect(grantsStatus({ nowIso: '   ' }, runtime)).rejects.toThrow(CliUsageError);
     await expect(grantsStatus({ nowIso: '2026-02-30T00:00:00Z' }, runtime)).rejects.toThrow(
       CliUsageError,
     );

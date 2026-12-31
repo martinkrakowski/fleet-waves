@@ -438,7 +438,12 @@ function readGrantState(state: unknown): GrantStateReading {
  */
 function readGrantsStatusProject(p: Payload): string | undefined {
   const given = optStr(p, 'project');
-  if (given === undefined) return undefined;
+  if (given === undefined) {
+    if (p.project === undefined) return undefined;
+    throw new CliUsageError(
+      "grants-status: '--project' must be a project id (letters, digits, . _ -) with no padding",
+    );
+  }
   const projectId = given.trim();
   if (!CAPABILITY_GRANT_PROJECT_ID_PATTERN.test(projectId)) {
     throw new CliUsageError(
@@ -478,7 +483,12 @@ function readGrantsStatusWarnDays(p: Payload): number {
  */
 function readGrantsStatusNowIso(p: Payload): string {
   const given = optStr(p, 'nowIso');
-  if (given === undefined) return new Date().toISOString();
+  if (given === undefined) {
+    if (p.nowIso === undefined) return new Date().toISOString();
+    throw new CliUsageError(
+      "grants-status: '--now-iso' must be a strict ISO-8601 UTC instant",
+    );
+  }
   if (!isStrictIsoInstant(given)) {
     throw new CliUsageError(
       "grants-status: '--now-iso' must be a strict ISO-8601 UTC instant",
