@@ -13,7 +13,7 @@ import { randomUUID } from 'node:crypto';
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { CreateLaneRepositoryRequest, LaneRepositoryTarget } from '../../application/ports/out/LaneRepositoryPort.out-port.js';
 import { STATUS_NESTED_GIT_ARG } from '@fleet/hostd-protocol';
-import { checkCloneConfigTrusted, nestedRepositoryState, pinnedLocalGitArgv, pinnedRemoteGitArgv } from './GitClonePinning.helper.js';
+import { checkCloneConfigTrusted, nestedRepositoryState, ownGitFolderArgv, pinnedLocalGitArgv, pinnedRemoteGitArgv } from './GitClonePinning.helper.js';
 import {
   LANE_GIT_TIMEOUT_MS,
   LANE_LEFTOVER_MINUTES,
@@ -78,9 +78,10 @@ const OWN_REPOSITORY_SCRIPT =
   'for p in HEAD config index objects/info/alternates; do [ ! -L ".git/$p" ] && [ -f ".git/$p" ] || exit 1; done; ' +
   '[ "$(cat .git/objects/info/alternates)" = "$2" ] || exit 1';
 
-/** Whether the folder is a repository made here, with plain parts, that borrows from exactly this object folder. */
-export function borrowsExactly(executor: CommandExecutorPort, path: string, objects: string): Promise<boolean> {
-  return ask(executor, ['sh', '-c', OWN_REPOSITORY_SCRIPT, 'fleet-own', path, objects], 'lane-folder');
+/** Whether the folder is a repository made here, with plain parts, that git uses and that borrows from exactly this object folder. */
+export async function borrowsExactly(executor: CommandExecutorPort, path: string, objects: string): Promise<boolean> {
+  return (await ask(executor, ['sh', '-c', OWN_REPOSITORY_SCRIPT, 'fleet-own', path, objects], 'lane-folder'))
+    && ask(executor, ownGitFolderArgv(path), 'lane-folder');
 }
 
 /** The commit the lane's branch starts at. */
