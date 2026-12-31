@@ -211,6 +211,7 @@ export * from "./stall-rules.js";
 export * from "./start-incomplete-fact.js";
 export * from "./state-compaction.js";
 export * from "./status-projection.js";
+export * from "./stop-when-records.js";
 export * from "./stopped-attempt.js";
 export * from "./stored-review-outcome.js";
 export * from "./stranded-remedy.js";
