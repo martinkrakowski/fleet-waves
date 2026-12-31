@@ -4712,8 +4712,9 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
     expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'merging' });
     expect(detailReads).toEqual([{ headSha: COMMIT_A, pullRequestNumber: 7 }]);
     const entries = await harness.runJournal.listForRun(RUN_ID);
-    expect(entries.some((entry) => entry.kind === 'conduct' && entry.state === 'merging')).toBe(true);
-    expect(entries.filter((entry) => entry.detail === 'quality-check-no-findings-on-changed-lines')).toHaveLength(1);
+    expect(entries.filter((entry) => entry.kind === 'conduct' && entry.state === 'merging'))
+      .toEqual([expect.objectContaining({ detail: 'quality-check-no-findings-on-changed-lines' })]);
+    expect(entries.filter((entry) => entry.kind !== 'conduct' && entry.detail === 'quality-check-no-findings-on-changed-lines')).toHaveLength(0);
     expect(harness.fixRequests).toHaveLength(0);
     expect(harness.parkNoticeRequests).toHaveLength(0);
   });

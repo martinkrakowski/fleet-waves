@@ -1016,18 +1016,6 @@ export async function intentMintedIdOf(ctx: AdvanceStepContext, key: string): Pr
   return null;
 }
 
-/** Journal a plain detail beside a state entry on a control key of its own, like a park detail; advisory only. */
-async function recordStateEntryDetail(ctx: AdvanceStepContext, request: AdvanceLaneRunRequest, detail: string): Promise<void> {
-  try {
-    const built = laneRunParkLabelKey(request.runId, ctx.deps.newUlid());
-    if (built.ok && (await appendRunIntent(ctx, request, built.key, null)) === null) {
-      await appendRunResult(ctx, request, built.key, 'completed', null, detail);
-    }
-  } catch {
-    // The detail is advisory: the state entry stands without it.
-  }
-}
-
 export async function appendConduct(ctx: AdvanceStepContext,
   request: AdvanceLaneRunRequest,
   state: LaneRunStateValue,
@@ -1039,15 +1027,13 @@ export async function appendConduct(ctx: AdvanceStepContext,
   const fence = lease === null || typeof lease !== 'object'
     ? null
     : fenceTokenOf(lease);
+  const entry = laneRunConductEntry(ctx.deps.newUlid(), request.runId, state, request.nowIso, mode);
   const appended = await ctx.deps.runJournal.append(
-    laneRunConductEntry(ctx.deps.newUlid(), request.runId, state, request.nowIso, mode),
+    detail === undefined ? entry : { ...entry, detail },
     fence ?? undefined,
   );
   if (appended.outcome !== 'appended') {
     return { ok: false, reason: 'journal-refused', journalRefusal: appended.reason, detail: appended.detail };
-  }
-  if (detail !== undefined) {
-    await recordStateEntryDetail(ctx, request, detail);
   }
   return { ok: true };
 }
