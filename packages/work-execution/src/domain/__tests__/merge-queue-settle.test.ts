@@ -7,6 +7,7 @@ import {
   MAX_SETTLE_READS_PER_PASS,
   decideLiveQueueSettlement,
   selectLiveEntriesForSettlement,
+  spreadTurn,
 } from '../merge-queue-settle.js';
 import type { MergeQueuePrObservation } from '../merge-queue-settle.js';
 import { MERGE_QUEUE_ENTRY_VERSION } from '../merge-queue-records.js';
@@ -179,6 +180,16 @@ describe('live merge-queue settlement decider', () => {
     expect(selectLiveEntriesForSettlement(many, 2.9, 0)).toEqual(many.slice(0, 2));
     expect(selectLiveEntriesForSettlement(null as never, 5, 0)).toEqual([]);
     expect(selectLiveEntriesForSettlement('not an array' as never, 5, 0)).toEqual([]);
+  });
+
+  it('spreads clock values so that evenly spaced ones meet every remainder', () => {
+    for (const step of [1, 5, 12, 30, 60, 1440]) {
+      const met = new Set(Array.from({ length: 1_000 }, (_, index) => spreadTurn(29_000_000 + index * step) % 60));
+      expect(met.size).toBe(60);
+    }
+    for (const bad of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(spreadTurn(bad)).toBe(0);
+    }
   });
 
   it('reaches every live row over successive turns when the oldest rows stay open', () => {

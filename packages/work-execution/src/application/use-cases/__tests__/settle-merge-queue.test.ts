@@ -19,7 +19,7 @@ const MERGE_OID = 'fedcba9876543210fedcba9876543210fedcba98';
 const MERGED_AT = '2026-11-01T11:00:00.000Z';
 const isProxy: IsProxy = types.isProxy;
 const ulid = (n: number): string => '01JD' + String(n).padStart(22, '0');
-const TURN_START_MS = 8 * 60_000; // turn 8: a multiple of 8 rows, so the pass starts at the oldest row
+const TURN_START_MS = 2 * 60_000; // this minute's turn is a multiple of 8, so a pass over 8 rows starts at the oldest
 
 function entry(n: number): MergeQueueEntryRecord {
   return {
@@ -219,22 +219,12 @@ describe('SettleMergeQueueUseCase', () => {
     const malformed: unknown[] = [
       { outcome: 'ok', prState: 'closed' },
       { outcome: 'ok', prState: 'merged', mergeCommitOid: MERGE_OID, mergedAtIso: MERGED_AT },
-      {
-        outcome: 'ok',
-        prState: 'open',
-        liveHeadSha: HEAD,
-        mergeState: 'clean',
-        contexts: [],
-        unresolvedThreads: -1,
-      },
-      {
-        outcome: 'ok',
-        prState: 'closed',
-        liveHeadSha: HEAD,
-        mergeState: 'clean',
-        contexts: [{ name: 'gate', state: 'SUCCESS', isGreen: 'yes', creatorLogin: null }],
-        unresolvedThreads: 0,
-      },
+      { ...okResult('closed'), liveHeadSha: 'short' },
+      { ...okResult('closed'), prState: 'CLOSED' },
+      { ...okResult('merged'), mergeCommitOid: MERGE_OID, mergedAtIso: 7 },
+      { ...okResult('merged'), mergeCommitOid: [MERGE_OID], mergedAtIso: MERGED_AT },
+      [okResult('closed')],
+      new Proxy(okResult('closed'), {}),
     ];
     for (const answer of malformed) {
       const scenario = harness({
@@ -250,6 +240,18 @@ describe('SettleMergeQueueUseCase', () => {
       expect(scenario.forge.calls.map((call) => call.pullRequestNumber)).toEqual([1, 2, 3]);
       expect(scenario.queue.transitionCalls).toEqual([]);
       expect(scenario.queue.entries).toEqual(scenario.rows);
+    }
+  });
+
+  it('reads every row in time however far apart the passes come', async () => {
+    for (const minutesApart of [1, 2, 4, 8, 30, 60]) {
+      let nowMs = Date.parse('2026-11-02T00:00:00.000Z');
+      const scenario = harness({ clock: () => new Date(nowMs).toISOString(), deadlineIso: '2027-06-01T00:00:00.000Z' });
+      for (let pass = 0; pass < 40; pass += 1) {
+        await scenario.useCase.settleMergeQueue({ ...scenario.request, maxReadsPerPass: 2 });
+        nowMs += minutesApart * 60_000;
+      }
+      expect(new Set(scenario.forge.calls.map((call) => call.pullRequestNumber)).size).toBe(8);
     }
   });
 

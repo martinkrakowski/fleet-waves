@@ -16,6 +16,7 @@ import {
   DEFAULT_SETTLE_READS_PER_PASS,
   decideLiveQueueSettlement,
   selectLiveEntriesForSettlement,
+  spreadTurn,
 } from '../../domain/merge-queue-settle.js';
 import type { MergeQueuePrObservation, MergeQueueSettlementDecision } from '../../domain/merge-queue-settle.js';
 import type { MergeTransitionDecision } from '../../domain/merge-pass-transitions.js';
@@ -60,69 +61,31 @@ function emptyCounts(): SettleCounts {
   return { checked: 0, settledMerged: 0, settledClosed: 0, kept: 0, writeConflicts: 0 };
 }
 
-const PR_STATES: readonly unknown[] = ['open', 'merged', 'closed'];
-const MERGE_STATES: readonly unknown[] = ['clean', 'behind', 'blocked', 'unknown'];
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function isOptionalStringOrNull(value: unknown): boolean {
+function isOptionalStringOrNull(value: unknown): value is string | null | undefined {
   return value === undefined || value === null || typeof value === 'string';
 }
 
-function isWellFormedContext(value: unknown): boolean {
-  if (!isRecord(value)) {
-    return false;
-  }
-  const createdAtIso = value['createdAtIso'];
-  return (
-    typeof value['name'] === 'string' &&
-    typeof value['state'] === 'string' &&
-    value['state'].length > 0 &&
-    typeof value['isGreen'] === 'boolean' &&
-    (value['creatorLogin'] === null || typeof value['creatorLogin'] === 'string') &&
-    isOptionalStringOrNull(createdAtIso)
-  );
-}
-
-function isWellFormedOkRead(answer: Record<string, unknown>): boolean {
-  const contexts = answer['contexts'];
-  const unresolvedThreads = answer['unresolvedThreads'];
-  return (
-    PR_STATES.includes(answer['prState']) &&
-    isMergeHex40(answer['liveHeadSha']) &&
-    MERGE_STATES.includes(answer['mergeState']) &&
-    isOptionalStringOrNull(answer['mergedAtIso']) &&
-    isOptionalStringOrNull(answer['mergeCommitOid']) &&
-    (answer['baseRef'] === undefined || typeof answer['baseRef'] === 'string') &&
-    Array.isArray(contexts) &&
-    contexts.every(isWellFormedContext) &&
-    (unresolvedThreads === 'unknown' ||
-      (Number.isSafeInteger(unresolvedThreads) && (unresolvedThreads as number) >= 0))
-  );
-}
-
-/** Read the closed set of PR states from a complete answer; anything else is `unread` and changes nothing. */
+/**
+ * The three fields a settlement rests on, and the live head as the sign of a whole answer. The forge
+ * adapter decodes and bounds the rest of its answer; nothing else of it is read here, so nothing else
+ * can move a row. Anything off-contract is `unread` and changes nothing.
+ */
 function observationOf(answer: unknown): MergeQueuePrObservation {
-  if (!isRecord(answer) || answer['outcome'] !== 'ok' || !isWellFormedOkRead(answer)) {
+  if (!isRecord(answer) || answer['outcome'] !== 'ok' || !isMergeHex40(answer['liveHeadSha'])) {
     return { kind: 'unread' };
   }
-  const prState = answer['prState'];
-  if (prState === 'merged') {
-    return {
-      kind: 'merged',
-      mergeCommitOid: (answer['mergeCommitOid'] as string | null | undefined) ?? null,
-      mergedAtIso: (answer['mergedAtIso'] as string | null | undefined) ?? null,
-    };
+  const { prState, mergeCommitOid, mergedAtIso } = answer;
+  if (prState === 'closed' || prState === 'open') {
+    return { kind: prState };
   }
-  if (prState === 'closed') {
-    return { kind: 'closed' };
+  if (prState !== 'merged' || !isOptionalStringOrNull(mergeCommitOid) || !isOptionalStringOrNull(mergedAtIso)) {
+    return { kind: 'unread' };
   }
-  if (prState === 'open') {
-    return { kind: 'open' };
-  }
-  return { kind: 'unread' };
+  return { kind: 'merged', mergeCommitOid: mergeCommitOid ?? null, mergedAtIso: mergedAtIso ?? null };
 }
 
 export class SettleMergeQueueUseCase {
@@ -178,11 +141,10 @@ export class SettleMergeQueueUseCase {
     }
   }
 
-  /** No stored cursor: the minute of the clock alone chooses the starting place. */
+  /** No stored cursor: the minute of the clock alone, spread, chooses the starting place. */
   private turn(): number {
     try {
-      const minutes = Math.floor(Date.parse(this.deps.nowIso()) / MINUTE_MS);
-      return Number.isSafeInteger(minutes) && minutes >= 0 ? minutes : 0;
+      return spreadTurn(Math.floor(Date.parse(this.deps.nowIso()) / MINUTE_MS));
     } catch {
       return 0;
     }

@@ -36,6 +36,20 @@ export type MergeQueueSettlementDecision =
   | { readonly action: 'keep'; readonly reason: 'open' | 'unread' | 'missing-merge-audit' | 'not-live' | 'invalid-entry' };
 
 /**
+ * A clock value spread over 32 bits. The passes come at a fixed distance, and counted straight through,
+ * their turns can meet the same few starting places for ever (every 30 minutes, 5 of 60 rows: two places).
+ */
+export function spreadTurn(clockValue: number): number {
+  if (!Number.isSafeInteger(clockValue) || clockValue < 0) {
+    return 0;
+  }
+  let mixed = (clockValue ^ Math.floor(clockValue / 2 ** 32)) >>> 0;
+  mixed = Math.imul(mixed ^ (mixed >>> 16), 0x45d9f3b) >>> 0;
+  mixed = Math.imul(mixed ^ (mixed >>> 16), 0x45d9f3b) >>> 0;
+  return (mixed ^ (mixed >>> 16)) >>> 0;
+}
+
+/**
  * Select up to `maxReads` oldest live entries, clamped to
  * `MAX_SETTLE_READS_PER_PASS`. The clock-derived `turn` rotates the starting
  * place so open rows do not starve the rows behind them; no cursor is stored.
