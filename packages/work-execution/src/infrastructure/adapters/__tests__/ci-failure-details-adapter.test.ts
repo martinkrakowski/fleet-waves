@@ -68,6 +68,63 @@ describe('CiFailureDetailsAdapter', () => {
     expect(calls).toHaveLength(1);
   });
 
+  const FIX_ROUND = { headSha: HEAD, forFixRound: true } as const;
+  const sonarIssue = { rule: SONAR, filePath: null, line: null, message: 'the check failed' };
+
+  it('a fix round read names the failed quality check and the other red checks, whatever the class', async () => {
+    const status = (state: string) => ({ __typename: 'StatusContext', context: 'legacy/ci', state });
+    for (const [nodes, failureClass, failedChecks] of [
+      [[run('ci', 'FAILURE'), run('ok', 'SUCCESS')], 'other', ['ci']],
+      [[run('ci', 'CANCELLED')], 'unknown', ['ci']],
+      [[run('e2e', null), run('ci', 'FAILURE')], 'unknown', ['ci']],
+      [[status('ERROR')], 'unknown', ['legacy/ci']],
+    ] as const) {
+      expect(await adapterOver(rollup([...nodes, sonar()])).readHeadCiFailureDetails(FIX_ROUND)).toEqual({ headSha: HEAD, failureClass, issues: [sonarIssue], failedChecks });
+    }
+    expect(await adapterOver(rollup([run('ci', 'NEUTRAL'), sonar()])).readHeadCiFailureDetails(FIX_ROUND)).toEqual({ headSha: HEAD, failureClass: 'unknown', issues: [sonarIssue] });
+  });
+
+  it('a fix round read keeps the check names and the headline when the annotation call throws', async () => {
+    const contexts = rollup([run('ci', 'FAILURE'), sonar({ title: 'Gate failed' })]);
+    const adapter = new CiFailureDetailsAdapter({
+      owner: 'o', repo: 'r',
+      runGh: async (args) => {
+        if (!args.includes('graphql')) {
+          throw new Error('forge down');
+        }
+        return { ...contexts, stderr: '' };
+      },
+    });
+    expect(await adapter.readHeadCiFailureDetails(FIX_ROUND)).toEqual({
+      headSha: HEAD, failureClass: 'other', issues: [{ ...sonarIssue, message: 'Gate failed' }], failedChecks: ['ci'],
+    });
+  });
+
+  it('cleans, bounds and de-duplicates the names of the failed checks', async () => {
+    const named = await adapterOver(rollup([run('te\u202Est\n(a)', 'FAILURE'), run('test (a)', 'FAILURE'), run('\u200B', 'FAILURE'), run('n'.repeat(200), 'FAILURE')]))
+      .readHeadCiFailureDetails(FIX_ROUND);
+    expect(named.failedChecks).toEqual(['test (a)', 'n'.repeat(80)]);
+    const many = await adapterOver(rollup(Array.from({ length: 30 }, (_, index) => run(`job ${index}`, 'FAILURE')))).readHeadCiFailureDetails(FIX_ROUND);
+    expect(many.failedChecks).toHaveLength(20);
+  });
+
+  it('a fix round read lists the annotated issues while other checks still run, with the title as the rule', async () => {
+    const path = 'packages/work-execution/src/application/use-cases/ReconcileAttemptUseCase.use-case.ts';
+    const title = 'Extract this nested ternary operation into an independent statement.';
+    const link = (key: string) => `\nSee more on https://sonarcloud.io/project/issues?id=example_project&issues=${key}&open=${key}&pullRequest=7`;
+    const annotation = (line: number, key: string) => ({
+      path, blob_href: `https://github.com/o/r/blob/${HEAD}/${path}`, start_line: line, start_column: null, end_line: line, end_column: null,
+      annotation_level: 'warning', title, message: link(key), raw_details: null,
+    });
+    const annotations = { exitCode: 0, stdout: JSON.stringify([annotation(1305, 'AaLL3FLT4LD1jJyX0dW_'), annotation(1108, 'AaLL3FLT4LD1jJyX0dW-')]) };
+    const details = await adapterOver(rollup([run('check', 'SUCCESS'), run('build', 'SKIPPED'), run('build-test', null), run('e2e', null), sonar()]), annotations)
+      .readHeadCiFailureDetails(FIX_ROUND);
+    expect(details.failureClass).toBe('pending');
+    const findings = ciIssueFindingsOf(details.issues);
+    expect(findings.map(({ filePath, line }) => [filePath, line])).toEqual([[path, 1305], [path, 1108]]);
+    expect(findings.every(({ summary }) => summary.startsWith(`[${title}] See more on https://sonarcloud.io/`))).toBe(true);
+  });
+
   it('a test job merely named like the quality check is not a quality check', async () => {
     expect((await adapterOver(rollup([run('sonar', 'FAILURE')])).readHeadCiFailureDetails({ headSha: HEAD })).failureClass).toBe('other');
     expect((await adapterOver(rollup([run('sonar-tests', 'FAILURE'), sonar()])).readHeadCiFailureDetails({ headSha: HEAD })).failureClass).toBe('other');

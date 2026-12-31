@@ -135,7 +135,7 @@ const WORK_ORDER: WorkOrderRecord = {
   laneId: 'lane-example-1',
   repository: 'example/repo',
   baseCommit: COMMIT_A,
-  ownedPaths: [],
+  ownedPaths: ['src/mine.ts'],
   policyRevision: 'policy-example-1',
   prerequisiteWorkOrderIds: [],
   state: 'reviewing',
@@ -1470,6 +1470,79 @@ describe('AdvanceLaneRunUseCase review acts scope dispositions (KF-33b2)', () =>
       line: 4,
     }));
   }
+
+  describe('a finding on a path the work order owns', () => {
+    const OWNED_FILES = ['apps/cli/src/daemon.ts', 'apps/cli/src/composition/daemon.ts', 'apps/cli/src/daemon.test.ts'];
+    const CHANGED = ['apps/cli/src/composition/daemon.ts'];
+    /** Two majors on an owned file the lane left unchanged, and minors. */
+    const RECORDED: readonly ReviewRequestFinding[] = [
+      { findingId: 'rcpt-1:review-1', severity: 'major', summary: 'the subcommand is not registered', filePath: 'apps/cli/src/daemon.ts', line: 44 },
+      { findingId: 'rcpt-1:review-2', severity: 'major', summary: 'the subcommand has no dispatch', filePath: 'apps/cli/src/daemon.ts', line: 247 },
+      { findingId: 'rcpt-1:review-3', severity: 'minor', summary: 'no test for the help text', filePath: 'apps/cli/src/daemon.test.ts', line: null },
+    ];
+    const NOT_OWNED: ReviewRequestFinding = {
+      findingId: 'rcpt-1:review-4', severity: 'major', summary: 'elsewhere', filePath: 'packages/other/src/a.ts', line: 1,
+    };
+
+    async function reviewed(findings: readonly ReviewRequestFinding[], findWorkOrderById: () => Promise<unknown>) {
+      const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+      await conduct(harness, 'brief-check', NOW);
+      harness.setReviewAnswer(async (request) => ({ outcome: 'receipt', receipt: receiptFor(request, 'failed', findings) }));
+      const calls = wireScope(harness, CHANGED, { outcome: 'recorded' });
+      Object.assign(harness.deps, {
+        artifactPort: { ...harness.deps.artifactPort, readTrackedPaths: async () => [...OWNED_FILES, 'packages/other/src/a.ts'] },
+      });
+      // The review step itself needs the order, so only the reads after the review is answered use the given one.
+      const usual = harness.deps.workOrderRepo!.findWorkOrderById;
+      let answered = false;
+      const request = harness.deps.reviewRequest!.requestReview;
+      Object.assign(harness.deps, {
+        reviewRequest: {
+          ...harness.deps.reviewRequest,
+          requestReview: async (asked: ReviewRequest) => {
+            const answer = await request(asked);
+            answered = true;
+            return answer;
+          },
+        },
+        workOrderRepo: {
+          ...harness.deps.workOrderRepo,
+          findWorkOrderById: async (id: string) => (answered ? findWorkOrderById() : usual(id)),
+        },
+      });
+      return { result: await advance(harness), calls };
+    }
+    const owning = (ownedPaths: readonly string[]) => async () => ({ ...WORK_ORDER, ownedPaths });
+
+    it('fails the review and records nothing when the lane left the owned file unchanged', async () => {
+      const { result, calls } = await reviewed(RECORDED, owning(OWNED_FILES));
+      expect(result).toMatchObject({ outcome: 'acted', step: 'brief-check', reasonCode: 'review-failed' });
+      expect(calls).toHaveLength(0);
+    });
+
+    it('still passes the review when the unchanged files are not owned', async () => {
+      const { result, calls } = await reviewed(RECORDED, owning(CHANGED));
+      expect(result).toMatchObject({ reasonCode: 'review-passed', detail: 'minor-only-findings' });
+      expect(calls.map((call) => call.findingIds)).toEqual([['rcpt-1:review-1', 'rcpt-1:review-2']]);
+    });
+
+    it('fails a mixed review and records only the finding on the file that is not owned', async () => {
+      const { result, calls } = await reviewed([...RECORDED, NOT_OWNED], owning(OWNED_FILES));
+      expect(result).toMatchObject({ reasonCode: 'review-failed' });
+      expect(calls.map((call) => call.findingIds)).toEqual([['rcpt-1:review-4']]);
+    });
+
+    it.each<[string, () => Promise<unknown>]>([
+      ['the order cannot be read', async () => { throw new Error('store exploded'); }],
+      ['the order is missing', async () => null],
+      ['its owned paths are no list', async () => ({ ...WORK_ORDER, ownedPaths: 'apps' })],
+      ['its owned paths are empty', owning([])],
+    ])('fails the review and records nothing when %s', async (_label, read) => {
+      const { result, calls } = await reviewed([NOT_OWNED], read);
+      expect(result).toMatchObject({ reasonCode: 'review-failed' });
+      expect(calls).toHaveLength(0);
+    });
+  });
 
   it('an all-out-of-scope failed review records the dispositions and journals review-passed with the fixed detail', async () => {
     const harness = await makeHarness(runRecord(), [collectedAttempt()]);

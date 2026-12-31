@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { CoordinationRequestRecord } from '../../domain/coordination-records.js';
 import { CoordinationRequestRepositoryAdapter } from './CoordinationRequestRepositoryAdapter.adapter.js';
+import { ReadOnlyStateStoreError, StateFileUnreadableReadOnlyError } from './file-store.js';
 
 describe('CoordinationRequestRepositoryAdapter cross-process safe persistence', () => {
   let tempDir: string;
@@ -110,5 +111,27 @@ describe('CoordinationRequestRepositoryAdapter cross-process safe persistence', 
 
     const contentAfter = await fs.readFile(filePath, 'utf8');
     expect(contentAfter).toBe(corruptContent);
+  });
+
+  it('tells a missing store file from an existing empty one', async () => {
+    const adapter = new CoordinationRequestRepositoryAdapter({ stateDir: tempDir, readOnly: true });
+    expect(await adapter.readRequests()).toEqual({ store: 'absent', records: [] });
+
+    await fs.writeFile(path.join(tempDir, 'coordination-requests.json'), '[]');
+    expect(await adapter.readRequests()).toEqual({ store: 'present', records: [] });
+  });
+
+  it('read-only: refuses a damaged file without a copy and refuses every save', async () => {
+    const file = path.join(tempDir, 'coordination-requests.json');
+    await fs.writeFile(file, '[{');
+    const adapter = new CoordinationRequestRepositoryAdapter({ stateDir: tempDir, readOnly: true });
+
+    await expect(adapter.listRequests()).rejects.toThrow(StateFileUnreadableReadOnlyError);
+    await expect(adapter.saveRequest({} as CoordinationRequestRecord)).rejects.toThrow(
+      ReadOnlyStateStoreError,
+    );
+
+    expect(await fs.readdir(tempDir)).toEqual(['coordination-requests.json']);
+    expect(await fs.readFile(file, 'utf8')).toBe('[{');
   });
 });
