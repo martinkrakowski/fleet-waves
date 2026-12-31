@@ -824,8 +824,8 @@ export function buildLiveConductorDriver(
       // C4: the per-pair preflight runs once at the start of each non-halted pass.
       // Once per pass, before the preflight: a role with no active seat raises its one attention item, and, behind
       // policy.seats.skipUnhealthySeatKeys, the seat marks are refreshed and at most one marked key probed. Both
-      // steps never change the pass result.
-      preflightRunnerPairs: async (nowIso) => {
+      // steps never change the pass result. Seat-health work that outruns its limit stays tracked by the pass.
+      preflightRunnerPairs: async (nowIso, track) => {
         await raiseRolesWithoutSeat({
           turnedOffSeats: execution.turnedOffSeats,
           recordAttentionItem: conductor.recordAttentionItem,
@@ -833,7 +833,7 @@ export function buildLiveConductorDriver(
           nowIso,
         });
         if (seatHealthStep !== undefined) {
-          await seatHealthStep(nowIso);
+          await seatHealthStep(nowIso, track);
         }
         return preflightPairs.preflightRunnerPairs(nowIso);
       },
