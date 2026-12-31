@@ -1580,7 +1580,7 @@ describe('RunDaemonTickUseCase deadlines', () => {
     h.status.read = () => never<DaemonStatusFileRead>();
 
     const seen = watch(h.run());
-    await vi.advanceTimersByTimeAsync(49_999);
+    await vi.advanceTimersByTimeAsync(52_999);
     expect(seen.result).toBeNull();
     await vi.advanceTimersByTimeAsync(1);
 

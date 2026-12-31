@@ -96,8 +96,11 @@ const MAX_TIMER_MS = 2_147_483_647;
 const TICK_MIN_RUN_MS = 1_000;
 /** How long a job may run past the tick deadline so its own budget outcome is reported first. */
 const JOB_DEADLINE_GRACE_MS = 2_000;
-/** The shortest time one lease release may take before it counts as not released. */
-const LEASE_RELEASE_MIN_TIMEOUT_MS = 2_000;
+/** The shortest time one lease release may take before it counts as not released.
+ * `DaemonLeaseAdapter.release` performs a locked atomic write + `fsync` +
+ * directory `fsync`, which can exceed 2 s under concurrent I/O load; with
+ * budget left a release gets all of it. */
+const LEASE_RELEASE_MIN_TIMEOUT_MS = 5_000;
 /** The closing margin past the job grace and a timed-out lease renewal. */
 const TICK_CLOSING_MARGIN_MS = 1_000;
 /** The allowance past the tick deadline: the job grace and one timed-out lease renewal, plus closing margin. */
