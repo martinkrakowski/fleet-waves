@@ -166,7 +166,7 @@ const WORK_ORDER: WorkOrderRecord = {
   laneId: 'lane-example-1',
   repository: 'example/repo',
   baseCommit: COMMIT_A,
-  ownedPaths: [],
+  ownedPaths: ['src/mine.ts'],
   policyRevision: 'policy-example-1',
   prerequisiteWorkOrderIds: [],
   state: 'reviewing',
@@ -2540,6 +2540,18 @@ describe('AdvanceLaneRunUseCase fix-round prepare scopes review findings (KF-33a
     expect(harness.fixRequests[0]?.numberedFixes).toEqual([
       '[blocker] src/ex.ts:4 — blocks the acceptance check',
     ]);
+  });
+
+  it('b3) a major on an owned file the lane left unchanged is handed over, one on a file it does not own is not', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()], { ownedPaths: ['src/ex.ts', 'src/outside.ts'] });
+    await seedReviewFailure(harness, [
+      { findingId: 'finding-8', severity: 'major' as const, summary: 'the command is not registered', filePath: 'src/outside.ts', line: 44 },
+      { findingId: 'finding-9', severity: 'major' as const, summary: 'blocks the acceptance check', filePath: 'src/other.ts', line: 9 },
+    ]);
+    harness.setChangedPaths(['src/ex.ts']);
+
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', result: 'completed', reasonCode: 'prepared' });
+    expect(harness.fixRequests[0]?.numberedFixes).toEqual(['[major] src/outside.ts:44 — the command is not registered']);
   });
 
   it('c) a finding with no filePath stays in the handover', async () => {

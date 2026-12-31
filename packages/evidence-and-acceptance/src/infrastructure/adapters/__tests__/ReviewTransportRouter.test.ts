@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { RunIndependentReviewRequest } from '../../../application/ports/out/IndependentReviewPort.out-port.js';
-import type { CliReviewSpawn } from '../CliReviewTransport.adapter.js';
+import {
+  buildEmbeddedReviewPrompt,
+  CLAUDE_REVIEW_ARGV_TEMPLATE,
+  CLI_REVIEWER_ENV_ALLOWLIST,
+  type CliReviewSpawn,
+} from '../CliReviewTransport.adapter.js';
 import { IndependentReviewAdapter } from '../IndependentReviewAdapter.adapter.js';
 import type { ApiReviewGenerate, ApiReviewTelemetryEvent } from '../ApiReviewTransport.adapter.js';
 import { ReviewTransportError, type OcmReviewTransportSpawn } from '../OcmReviewTransport.adapter.js';
@@ -964,6 +969,83 @@ describe('ReviewTransportRouter', () => {
       expect(cliCalled).toBe(true);
       expect(ocmCalled).toBe(false);
       expect(result.result).toBe('pass');
+    });
+
+    it('sends a claude seat through the single-turn CLI transport', async () => {
+      const model = 'claude-opus-4-6';
+      const claudeSeat: ReviewTransportSeat = { id: 'reviewer', tool: 'claude', model, roles: ['reviewer'] };
+      const claudeRequest: RunIndependentReviewRequest = { ...CLI_REQUEST, reviewerModel: model };
+      const expectedPrompt = buildEmbeddedReviewPrompt(
+        claudeRequest,
+        'diff --git a/a.txt b/a.txt\n-old\n+new\n',
+        'a'.repeat(32),
+      );
+      const recorded: Array<{
+        file: string;
+        args: readonly string[];
+        env: Readonly<Record<string, string>> | undefined;
+      }> = [];
+      let ocmCalled = false;
+      vi.stubEnv('ANTHROPIC_API_KEY', 'planted');
+      try {
+        const router = createReviewTransportRouter({
+          seats: [claudeSeat],
+          chains: { reviewer: [{ seatId: 'reviewer' }] },
+          locate: async () => cliLocation({ kind: 'none', reason: 'cli host' }),
+          ocmRunBin: '/bundled/bin/ocm-run',
+          cliSpawn: async (file, args, options) => {
+            recorded.push({ file, args, env: options.env });
+            return {
+              exitCode: 0,
+              signal: null,
+              stdout: JSON.stringify({
+                type: 'result',
+                subtype: 'success',
+                is_error: false,
+                api_error_status: null,
+                result: CLI_STDOUT,
+              }),
+              stderr: '',
+            };
+          },
+          ocmSpawn: async () => {
+            ocmCalled = true;
+            return { exitCode: 0, stdout: '', stderr: '' };
+          },
+          makeNonce: () => 'a'.repeat(32),
+        });
+
+        const result = await router(claudeRequest);
+
+        expect(CLAUDE_REVIEW_ARGV_TEMPLATE[0]).toBe('claude');
+        expect(recorded).toHaveLength(1);
+        expect(recorded[0].file).toBe('claude');
+        expect(recorded[0].args).toEqual([
+          '--print',
+          expectedPrompt,
+          '--model',
+          model,
+          '--permission-mode',
+          'plan',
+          '--restricted',
+          '--safe-mode',
+          '--strict-mcp-config',
+          '--no-session-persistence',
+          '--tools',
+          '',
+          '--output-format',
+          'json',
+        ]);
+        expect(recorded[0].env).not.toHaveProperty('ANTHROPIC_API_KEY');
+        for (const key of Object.keys(recorded[0].env ?? {})) {
+          expect(CLI_REVIEWER_ENV_ALLOWLIST).toContain(key);
+        }
+        expect(ocmCalled).toBe(false);
+        expect(result.result).toBe('pass');
+        expect(result.readOnlyVerified).toBe(true);
+      } finally {
+        vi.unstubAllEnvs();
+      }
     });
   });
 

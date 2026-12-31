@@ -17,6 +17,7 @@ import * as fs from "node:fs";
 
 import { createEndpointReader } from "./api/transport";
 import { createAttemptReaders, type AttemptReaders } from "./api/attempts";
+import { createBoardReaders, type BoardReaders } from "./api/board";
 import {
   createConductorPassReaders,
   type ConductorPassReaders,
@@ -66,7 +67,8 @@ export type FleetWebApiClient = WorkOrderReaders &
   SeatReaders &
   SettingsReaders &
   TodoReaders &
-  ProgressReaders;
+  ProgressReaders &
+  BoardReaders;
 
 export function readWebClientApiToken(tokenFile?: string): string | null {
   if (typeof window !== "undefined") {
@@ -141,5 +143,6 @@ export function createFleetWebApiClient(
     ...createSettingsReaders(readText),
     ...createTodoReaders(read),
     ...createProgressReaders(read),
+    ...createBoardReaders(read),
   };
 }

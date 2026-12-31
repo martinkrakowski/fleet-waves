@@ -1,8 +1,9 @@
 /**
- * `fleet-v2 daemon tick|status|pause|resume` (lane DT10b, daemon-tick plan
- * §3.1): the operator and scheduler entry points of the merge daemon. `tick`
+ * `fleet-v2 daemon tick|status|pause|resume|takeover-check` (lane DT10b,
+ * daemon-tick plan §3.1): the operator and scheduler entry points of the merge daemon. `tick`
  * runs one bounded tick, `status` reports the last tick's health read-only,
- * `pause` and `resume` write the pause marker.
+ * `pause` and `resume` write the pause marker, `takeover-check` reports read-only
+ * whether another driver or a driver lease is active.
  *
  * Output discipline: stdout and stderr carry ids, fixed reason codes, booleans,
  * timestamps and counts only. A usage error prints a fixed message and the help
@@ -20,11 +21,16 @@ import {
   isDaemonPaused,
   isZonedIsoDateTime,
   parseDaemonJobId,
+  type DriverTakeoverPreflightResult,
 } from '@fleet/work-execution';
 
 import type { CliIo } from './index.js';
 import type { FleetCliRuntime } from './composition.js';
-import { toDaemonRepositoryRefs } from './composition/daemon.js';
+import {
+  createDriverTakeoverPreflight,
+  toDaemonRepositoryRefs,
+  type CreateDriverTakeoverPreflightInput,
+} from './composition/daemon.js';
 
 export const DAEMON_HELP = `Usage: fleet-v2 daemon <subcommand> (state: --state-dir <dir> or FLEET_STATE_DIR)
   daemon tick [--budget-seconds <n>] [--job <id>]...   run one bounded tick
@@ -32,16 +38,26 @@ export const DAEMON_HELP = `Usage: fleet-v2 daemon <subcommand> (state: --state-
   daemon watchdog [--budget-seconds <n>] [--json]         check merge-train health once and raise attention items
   daemon pause                                         pause the daemon
   daemon resume                                        resume the daemon
+  daemon takeover-check --process-pattern <pattern> --lock-path <path> [--json]   check read-only whether a legacy driver or lease is active (pattern must not match itself, e.g. [d]rive-runs)
 Exit codes: 0 completed or healthy, 1 refused, unhealthy or unknown, 2 usage error. When only the audible announcement fails on a healthy train, watchdog exits 0 with a stderr warning.`;
 
 export interface DaemonCliOptions {
   readonly stateDir?: string;
   readonly now?: () => string;
+  /** Builds the `takeover-check` preflight; the read-only composition when absent. */
+  readonly createTakeoverPreflight?: (
+    input: CreateDriverTakeoverPreflightInput,
+  ) => ReturnType<typeof createDriverTakeoverPreflight>;
+  /** This process's own command line as a process listing shows it; read from the process when absent. */
+  readonly ownProcessLine?: string;
 }
 
 const MAX_ARGV = 256;
 const MAX_JOB_FILTER = 64;
-const SUBCOMMANDS: readonly string[] = ['tick', 'status', 'watchdog', 'pause', 'resume'];
+const SUBCOMMANDS: readonly string[] = ['tick', 'status', 'watchdog', 'pause', 'resume', 'takeover-check'];
+const MAX_PROCESS_PATTERN_LENGTH = 128;
+const MAX_LOCK_PATH_LENGTH = 1024;
+const CONTROL_CHARACTER = /\p{Cc}/u;
 const HELP_TOKENS: readonly string[] = ['help', '--help', '-h'];
 const SAFE_REASON_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
@@ -244,11 +260,94 @@ function parseWatchdogArgs(
   return { budgetSeconds, json };
 }
 
+interface ParsedTakeoverArgs {
+  readonly processPattern: string;
+  readonly lockPath: string;
+}
+
+/** The raw `takeover-check` flags, each at most once; null for an unknown, duplicate or incomplete flag. */
+function readTakeoverFlags(args: readonly string[]): ReadonlyMap<string, string> | null {
+  const flags = new Map<string, string>();
+  for (let index = 0; index < args.length; index += 1) {
+    const { name, value } = splitLongFlag(args[index]);
+    if (flags.has(name)) {
+      return null;
+    }
+    if (name === '--json') {
+      if (value !== undefined) {
+        return null;
+      }
+      flags.set(name, '');
+      continue;
+    }
+    if (name !== '--process-pattern' && name !== '--lock-path') {
+      return null;
+    }
+    const flagValue = readFlagValue(args, index, value);
+    if (flagValue === null) {
+      return null;
+    }
+    flags.set(name, flagValue.value);
+    index = flagValue.nextIndex;
+  }
+  return flags;
+}
+
+function isBoundedText(value: string | undefined, maxLength: number): value is string {
+  return value !== undefined && value.length > 0 && value.length <= maxLength && !CONTROL_CHARACTER.test(value);
+}
+
+/**
+ * A backslash before a letter or a digit: `\d` or `\w` here, but a plain `d` or something else to the POSIX
+ * extended expressions of `pgrep`, so the check below would judge another pattern than the one that is searched.
+ */
+const ENGINE_DEPENDENT_ESCAPE = /\\[A-Za-z0-9]/;
+
+/** True for a pattern both engines read alike that compiles and matches none of the texts of this command's own process line. */
+function isUsableProcessPattern(pattern: string, ownTexts: readonly string[]): boolean {
+  if (ENGINE_DEPENDENT_ESCAPE.test(pattern)) {
+    return false;
+  }
+  try {
+    const regex = new RegExp(pattern);
+    return !ownTexts.some((text) => regex.test(text));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Strict `takeover-check` flags; null for any usage error. The probe matches
+ * whole command lines, this command's own included, so a pattern that matches
+ * its own text, these arguments or this process's line is refused: it could
+ * never answer `clear`. `--json` is accepted for symmetry; the answer is
+ * always one JSON line.
+ */
+function parseTakeoverArgs(args: readonly string[], ownProcessLine: string): ParsedTakeoverArgs | null {
+  const flags = readTakeoverFlags(args);
+  const processPattern = flags?.get('--process-pattern');
+  const lockPath = flags?.get('--lock-path');
+  if (!isBoundedText(processPattern, MAX_PROCESS_PATTERN_LENGTH) || !isBoundedText(lockPath, MAX_LOCK_PATH_LENGTH)) {
+    return null;
+  }
+  if (!lockPath.startsWith('/') || lockPath.split('/').includes('..')) {
+    return null;
+  }
+  const ownTexts = [processPattern, `daemon takeover-check ${args.join(' ')}`, ownProcessLine];
+  return isUsableProcessPattern(processPattern, ownTexts) ? { processPattern, lockPath } : null;
+}
+
+/** The command line `pgrep -f` sees for this process. */
+function currentProcessLine(): string {
+  return [process.execPath, ...process.execArgv, ...process.argv.slice(1)].join(' ');
+}
+
 type ParsedDaemonArgs =
   | { readonly kind: 'tick'; readonly tick: ParsedTickArgs }
   | { readonly kind: 'status'; readonly json: boolean }
   | { readonly kind: 'watchdog'; readonly budgetSeconds: number | undefined; readonly json: boolean }
-  | { readonly kind: 'pause' | 'resume' };
+  | { readonly kind: 'pause' | 'resume' }
+  | { readonly kind: 'takeover-check'; readonly takeover: ParsedTakeoverArgs };
 
 /** Checks that need no parsing: an exit code for invalid, empty, help and unknown-subcommand argv, else null. */
 function preflight(argv: readonly string[], io: CliIo): number | null {
@@ -272,7 +371,11 @@ function preflight(argv: readonly string[], io: CliIo): number | null {
 }
 
 /** The subcommand's own strict flags; null for a usage error. */
-function parseSubcommandArgs(subcommand: string, args: readonly string[]): ParsedDaemonArgs | null {
+function parseSubcommandArgs(
+  subcommand: string,
+  args: readonly string[],
+  options?: DaemonCliOptions,
+): ParsedDaemonArgs | null {
   if (subcommand === 'tick') {
     const tick = parseTickArgs(args);
     return tick === null ? null : { kind: 'tick', tick };
@@ -284,6 +387,10 @@ function parseSubcommandArgs(subcommand: string, args: readonly string[]): Parse
   if (subcommand === 'watchdog') {
     const watchdog = parseWatchdogArgs(args);
     return watchdog === null ? null : { kind: 'watchdog', ...watchdog };
+  }
+  if (subcommand === 'takeover-check') {
+    const takeover = parseTakeoverArgs(args, options?.ownProcessLine ?? currentProcessLine());
+    return takeover === null ? null : { kind: 'takeover-check', takeover };
   }
   return args.length > 0 ? null : { kind: subcommand === 'pause' ? 'pause' : 'resume' };
 }
@@ -318,7 +425,7 @@ function createClock(runtime: FleetCliRuntime, options?: DaemonCliOptions): Daem
 }
 
 async function dispatch(
-  parsed: ParsedDaemonArgs,
+  parsed: Exclude<ParsedDaemonArgs, { readonly kind: 'takeover-check' }>,
   io: CliIo,
   runtime: FleetCliRuntime,
   nowIso: string,
@@ -349,10 +456,13 @@ export async function daemonCommand(
     }
     const subcommand = argv[0];
     // Parse before anything else runs, so a usage error never depends on the stores or the clock.
-    const parsed = parseSubcommandArgs(subcommand, argv.slice(1));
+    const parsed = parseSubcommandArgs(subcommand, argv.slice(1), options);
     if (parsed === null) {
       io.stderr(`Invalid daemon ${subcommand} arguments\n${DAEMON_HELP}\n`);
       return 2;
+    }
+    if (parsed.kind === 'takeover-check') {
+      return await runTakeoverCheck(io, parsed.takeover, createClock(runtime, options), options);
     }
     if (parsed.kind !== 'status' && !hasDurableState(runtime, options)) {
       io.stderr(
@@ -371,6 +481,32 @@ export async function daemonCommand(
     io.stderr('daemon command failed\n');
     return 1;
   }
+}
+
+/** One read-only takeover preflight as one JSON line; exit 0 only for `clear`. */
+async function runTakeoverCheck(
+  io: CliIo,
+  takeover: ParsedTakeoverArgs,
+  clock: DaemonClock,
+  options?: DaemonCliOptions,
+): Promise<number> {
+  const stateDir = options?.stateDir;
+  if (stateDir === undefined || stateDir.trim().length === 0) {
+    io.stdout(`${JSON.stringify({ outcome: 'refused', reason: 'state-dir-required' })}\n`);
+    return 1;
+  }
+  let result: DriverTakeoverPreflightResult;
+  try {
+    const createPreflight = options?.createTakeoverPreflight ?? createDriverTakeoverPreflight;
+    // A clock that cannot be read answers no time at all, which the preflight reports as unknown.
+    result = await createPreflight({ ...takeover, stateDir, nowIso: () => clock.readFresh() ?? '' }).execute();
+  } catch {
+    io.stdout(`${JSON.stringify({ outcome: 'checked', verdict: 'unknown', reason: 'preflight-error' })}\n`);
+    return 1;
+  }
+  const { verdict, lease, legacy, pendingRequests } = result;
+  io.stdout(`${JSON.stringify({ outcome: 'checked', verdict, lease, legacy, pendingRequests })}\n`);
+  return verdict === 'clear' ? 0 : 1;
 }
 
 async function runTick(
