@@ -267,8 +267,8 @@ describe('CiFailureDetailsAdapter', () => {
   const RATING_SUMMARY = summaryOf('B Maintainability Rating on New Code');
   const DUPLICATION_SUMMARY =
     'Quality gate failed.\nFailed conditions:\n* [12.5% Duplicated Lines on New Code](https://example.invalid/project) (required ≤ 3%)\n';
-  /** A patch whose hunk `@@ -39,2 +39,5 @@` keeps line 39 and adds exactly the new lines 40, 41 and 42. */
-  const DIFF_ADDING_40_TO_42 = '@@ -39,2 +39,5 @@\n kept\n-gone\n+forty\n+forty one\n+forty two\n';
+  /** A patch whose hunk `@@ -39,2 +39,4 @@` keeps line 39 and adds exactly the new lines 40, 41 and 42. */
+  const DIFF_ADDING_40_TO_42 = '@@ -39,2 +39,4 @@\n kept\n-gone\n+forty\n+forty one\n+forty two\n';
   const prFiles = (patch: string | null): { exitCode: number; stdout: string } => ({
     exitCode: 0,
     stdout: JSON.stringify([{ filename: 'src/foo.ts', ...(patch === null ? {} : { patch }) }]),
@@ -494,7 +494,7 @@ describe('CiFailureDetailsAdapter', () => {
   it('reads a summary and a patch longer than a schema string', async () => {
     const annotations = { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: 40, title: 't', message: 'm' }]) };
     const long = ' long line\n'.repeat(2000);
-    const longPatch = `@@ -1,2000 +1,2001 @@\n${long}@@ -3000,1 +3001,2 @@\n kept\n+added\n`;
+    const longPatch = `@@ -1,2000 +1,2000 @@\n${long}@@ -3000,1 +3001,2 @@\n kept\n+added\n`;
     const over = (line: number, summary: string): Promise<{ failureClass: string; qualityOnChangedLines?: string }> =>
       prAdapterOver(
         rollup([sonar({ isRequired: false, summary }), run('review', 'SKIPPED', { summary: long })]),
@@ -643,7 +643,26 @@ describe('CiFailureDetailsAdapter', () => {
     // a line inside the hunk that carries no marker
     expect(await over('@@ -39,2 +39,5 @@\n kept\nunmarked\n+forty\n')).toBe('unknown');
     // the same hunk without either line reads its added lines
-    expect(await over('@@ -39,2 +39,5 @@\n kept\n+forty\n')).toBe('some');
+    expect(await over('@@ -39,1 +39,2 @@\n kept\n+forty\n')).toBe('some');
+  });
+
+  it('answers unknown when a hunk holds fewer or more lines than its header declares', async () => {
+    const over = async (patch: string, line: number): Promise<string | undefined> =>
+      (await prAdapterOver(
+        rollup([run('ci', 'SUCCESS'), sonar({ isRequired: false, summary: RATING_SUMMARY })]),
+        { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: line, title: 't', message: 'm' }]) },
+        prFiles(patch),
+      ).readHeadCiFailureDetails({ headSha: HEAD, pullRequestNumber: 7 })).qualityOnChangedLines;
+    // three added lines declared, one present: an annotation on an omitted line must not read none
+    const truncated = '@@ -39,2 +39,5 @@\n kept\n-gone\n+forty\n';
+    expect(await over(truncated, 41)).toBe('unknown');
+    expect(await over(truncated, 40)).toBe('unknown');
+    // more old-side lines declared than the hunk holds
+    expect(await over('@@ -39,3 +39,1 @@\n kept\n', 10)).toBe('unknown');
+    // an extra added line beyond the declared counts
+    expect(await over('@@ -39,1 +39,2 @@\n kept\n+forty\n+forty one\n', 9)).toBe('unknown');
+    // the complete hunk still reads its added lines
+    expect(await over(DIFF_ADDING_40_TO_42, 41)).toBe('some');
   });
 
   it('reads a patch with a final line feed and a no-newline marker as before', async () => {
@@ -653,9 +672,32 @@ describe('CiFailureDetailsAdapter', () => {
         { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: line, title: 't', message: 'm' }]) },
         prFiles(patch),
       ).readHeadCiFailureDetails({ headSha: HEAD, pullRequestNumber: 7 })).qualityOnChangedLines;
-    const withMarker = '@@ -39,2 +39,5 @@\n kept\n+forty\n+forty one\n\\ No newline at end of file\n';
+    const withMarker = '@@ -39,1 +39,3 @@\n kept\n+forty\n+forty one\n\\ No newline at end of file\n';
     expect(await over(withMarker, 41)).toBe('some');
     expect(await over(withMarker, 10)).toBe('none');
+  });
+
+  it('answers unknown for a thrown head read while keeping qualityCheckRequired', async () => {
+    const adapter = new CiFailureDetailsAdapter({
+      owner: 'o',
+      repo: 'r',
+      runGh: async (args) => {
+        if (args.includes('graphql')) {
+          return { ...rollup([run('ci', 'SUCCESS'), sonar({ isRequired: false, summary: RATING_SUMMARY })]), stderr: '' };
+        }
+        if (args.some((part) => part.includes('/annotations'))) {
+          return { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: 10, title: 't', message: 'm' }]), stderr: '' };
+        }
+        if (args.some((part) => part.includes('/files'))) {
+          return { ...prFiles(DIFF_ADDING_40_TO_42), stderr: '' };
+        }
+        throw new Error('head read down');
+      },
+    });
+    const details = await adapter.readHeadCiFailureDetails({ headSha: HEAD, pullRequestNumber: 7 });
+    expect(details.failureClass).toBe('quality-only');
+    expect(details.qualityOnChangedLines).toBe('unknown');
+    expect(details.qualityCheckRequired).toBe(false);
   });
 });
 

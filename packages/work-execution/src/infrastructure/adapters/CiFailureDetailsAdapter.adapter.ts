@@ -780,11 +780,17 @@ function annotationPlacementsOf(stdout: string): AnnotationPlacementRead {
 
 const HUNK_PATTERN = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 
+interface HunkRange {
+  readonly start: number;
+  readonly oldCount: number;
+  readonly newCount: number;
+}
+
 /**
- * The new-side start line of a unified diff hunk header, or null when a number of the header is not a
- * safe integer, or when the new side does not start at a line of at least 1.
+ * The parsed unified diff hunk header, or null when a number of the header is not a safe integer or
+ * when the new side does not start at a line of at least 1.
  */
-function hunkStartOf(match: RegExpExecArray): number | null {
+function hunkRangeOf(match: RegExpExecArray): HunkRange | null {
   const oldStart = Number(match[1]);
   const oldCount = match[2] === undefined ? 0 : Number(match[2]);
   const newStart = Number(match[3]);
@@ -795,31 +801,41 @@ function hunkStartOf(match: RegExpExecArray): number | null {
   if (!Number.isSafeInteger(newStart) || newStart < 1 || !Number.isSafeInteger(newCount) || newCount < 0) {
     return null;
   }
-  return newStart;
+  return { start: newStart, oldCount, newCount };
 }
 
 /**
  * The new-side lines a unified diff hunk walk records as added, or null when a hunk header is
- * unparseable, the patch names no hunk at all, or a line inside a hunk cannot be read. Inside a hunk
- * a line carries one of the four markers (`+`, `-`, a space or a backslash); the empty text after the
- * patch's final line feed is the end of the patch, but any other line leaves the walk unable to number
- * the lines after it, so the patch is not read at all.
+ * unparseable, a hunk does not contain the lines its header declares, the patch names no hunk at
+ * all, or a line inside a hunk cannot be read. Inside a hunk a line carries one of the four markers
+ * (`+`, `-`, a space or a backslash); the empty text after the patch's final line feed is the end of
+ * the patch, but any other line leaves the walk unable to number the lines after it, so the patch is
+ * not read at all.
  */
 function addedLinesOfPatch(patch: string): ReadonlySet<number> | null {
   const added = new Set<number>();
   let line = 0;
   let hunks = 0;
+  let oldLeft = 0;
+  let newLeft = 0;
+  let inHunk = false;
   const texts = patch.split('\n');
   for (const [index, text] of texts.entries()) {
     if (text.startsWith('@@')) {
+      if (inHunk && (oldLeft !== 0 || newLeft !== 0)) {
+        return null; // the previous hunk ended before the line counts its header declares
+      }
       const hunk = HUNK_PATTERN.exec(text);
-      const start = hunk === null ? null : hunkStartOf(hunk);
-      if (start === null) {
+      const range = hunk === null ? null : hunkRangeOf(hunk);
+      if (range === null) {
         return null;
       }
-      line = start;
+      line = range.start;
+      oldLeft = range.oldCount;
+      newLeft = range.newCount;
+      inHunk = true;
       hunks += 1;
-    } else if (line === 0) {
+    } else if (!inHunk) {
       continue; // file header lines before the first hunk
     } else if (text === '') {
       if (index !== texts.length - 1) {
@@ -827,25 +843,34 @@ function addedLinesOfPatch(patch: string): ReadonlySet<number> | null {
       }
       continue; // the empty text after the patch's final line feed
     } else if (text.startsWith('+')) {
-      if (!Number.isSafeInteger(line)) {
+      if (!Number.isSafeInteger(line) || newLeft <= 0) {
         return null;
       }
       added.add(line);
       line += 1;
+      newLeft -= 1;
     } else if (text.startsWith('-')) {
-      continue; // old-side lines do not move the new-side counter
+      if (oldLeft <= 0) {
+        return null;
+      }
+      oldLeft -= 1; // old-side lines do not move the new-side counter
     } else if (text.startsWith(' ')) {
-      if (!Number.isSafeInteger(line)) {
+      if (!Number.isSafeInteger(line) || oldLeft <= 0 || newLeft <= 0) {
         return null;
       }
       line += 1;
+      oldLeft -= 1;
+      newLeft -= 1;
     } else if (text.startsWith('\\')) {
       continue; // the no-newline marker of the line above it
     } else {
       return null; // a line inside a hunk that carries no marker
     }
   }
-  return hunks > 0 ? added : null;
+  if (hunks === 0 || oldLeft !== 0 || newLeft !== 0) {
+    return null;
+  }
+  return added;
 }
 
 type ChangedLinesRead = { readonly ok: false } | { readonly ok: true; readonly byFile: ReadonlyMap<string, ReadonlySet<number>> };
@@ -933,7 +958,12 @@ async function readPullRequestHead(
   pullRequestNumber: number,
   timeoutMs: number,
 ): Promise<string | null> {
-  const answer = await runGh(['api', `repos/${owner}/${repo}/pulls/${pullRequestNumber}`, '--jq', '.head.sha'], timeoutMs);
+  let answer: GhInvocationResult;
+  try {
+    answer = await runGh(['api', `repos/${owner}/${repo}/pulls/${pullRequestNumber}`, '--jq', '.head.sha'], timeoutMs);
+  } catch {
+    return null; // a throw is settled here so the caller's other fields stay as they were
+  }
   if (answer.exitCode !== 0) {
     return null;
   }
