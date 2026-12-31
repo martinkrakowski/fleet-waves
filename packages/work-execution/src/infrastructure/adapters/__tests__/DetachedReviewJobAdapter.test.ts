@@ -732,7 +732,7 @@ echo "$g ${born}" > "$7/reviewers.tmp"; mv "$7/reviewers.tmp" "$7/reviewers"; ex
       expect(groupAlive(group)).toBe(false);
     });
 
-    it('past that grace never signals a recorded pid that now belongs to another process', async () => {
+    it('guard: a recorded pid that now belongs to another process is not signalled past that grace either', async () => {
       const group = await deadJobWithReviewer('sleep 30', '1');
       deadlinePassed(180);
       expect((await adapter.status({ requestId: nth(0) })).state).toBe('timeout');
@@ -798,20 +798,68 @@ echo "$g ${born}" > "$7/reviewers.tmp"; mv "$7/reviewers.tmp" "$7/reviewers"; ex
       expect((await startReserved(target, jobOf())).outcome).toBe('started');
       expect(await jobEnvironment()).toContain('LAUNCHED=yes\n');
       expect(readFileSync(log, 'utf8')).toBe('true\nsh\n');
+      expect(existsSync(join(dirOf(), 'no-launcher'))).toBe(false);
+      // A start that finds the job there tries no launcher.
+      expect((await target.start(jobOf())).outcome).toBe('already-running');
+      expect(readFileSync(log, 'utf8')).toBe('true\nsh\n');
       expect(JSON.parse(readFileSync(join(dirOf(), 'stdin.copy'), 'utf8'))).toEqual(requestOf());
       expect((await target.status({ requestId: ID })).state).toBe('running');
     });
 
     it.each([
       ['is missing', () => ['/nonexistent/launcher']],
-      ['fails', () => [fakeCli('failing.sh', 'exit 1')]],
-      ['hangs', () => [fakeCli('hanging.sh', 'exec sleep 60')]],
+      ['fails', () => [fakeCli('failing.sh', '[ "$1" = true ] && exit 1; LAUNCHED=yes exec "$@"')]],
+      ['hangs', () => [fakeCli('hanging.sh', '[ "$1" = true ] && exec sleep 60; LAUNCHED=yes exec "$@"')]],
     ])('starts the job without a launcher that %s', async (_name, launcherOf) => {
       const target = launchedWith(launcherOf());
       expect((await startReserved(target, jobOf())).outcome).toBe('started');
       expect(await jobEnvironment()).not.toContain('LAUNCHED');
+      expect(existsSync(join(dirOf(), 'no-launcher'))).toBe(true);
       expect((await target.status({ requestId: ID })).state).toBe('running');
     }, 30_000);
+
+    /** Rewrites the job's record as if it had been started `seconds` ago. */
+    function startedAgo(seconds: number): void {
+      const start = Math.floor(Date.now() / 1000) - seconds;
+      writeFileSync(join(dirOf(), 'meta'), `${start} ${start + 1860} ${ID} attempt-1 ${HEAD} code-review\n`);
+    }
+
+    it('starts nothing when the launcher works in its trial and then fails', async () => {
+      const target = launchedWith([fakeCli('once.sh', `[ "$1" = true ] && exit 0; echo > ${join(base, 'over')}; exit 1`)]);
+      expect((await startReserved(target, jobOf())).outcome).toBe('started');
+      await until(() => existsSync(join(base, 'over')), (over) => over);
+      expect((await target.status({ requestId: ID })).state).toBe('running');
+      startedAgo(31);
+      expect((await target.status({ requestId: ID })).state).toBe('died');
+      expect(readdirSync(dirOf()).sort()).toEqual(['meta', 'ticket']);
+    });
+
+    // 25 seconds are within the reader's grace of 30: the job gives up first, so none that reads as died can begin.
+    it.each([[25, 'running'], [31, 'died']])('a job that its launcher holds back for %i seconds starts nothing', async (seconds, state) => {
+      const [held, go, over] = ['held', 'go', 'over'].map((name) => join(base, name)) as [string, string, string];
+      const launcher = fakeCli('stalling.sh', `[ "$1" = true ] && exit 0
+echo > ${held}; n=0; while [ ! -e ${go} ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n + 1)); done; "$@"; echo > ${over}`);
+      const target = launchedWith([launcher]);
+      expect((await startReserved(target, jobOf())).outcome).toBe('started');
+      await until(() => existsSync(held), (there) => there);
+      startedAgo(seconds);
+      expect((await target.status({ requestId: ID })).state).toBe(state);
+      writeFileSync(go, '');
+      const pid = join(dirOf(), 'pid');
+      await until(() => existsSync(over) || existsSync(pid), (done) => done);
+      if (existsSync(pid) && !existsSync(over)) await started();
+      expect(existsSync(over)).toBe(true);
+      expect(readdirSync(dirOf()).sort()).toEqual(['meta', 'ticket']);
+      expect((await target.status({ requestId: ID })).state).toBe(state);
+    });
+
+    it('a job that comes up in time after a short wait still runs', async () => {
+      const launcher = fakeCli('slow.sh', `[ "$1" = true ] && exit 0; while [ ! -e ${join(base, 'go')} ]; do sleep 0.1; done; exec "$@"`);
+      expect((await startReserved(launchedWith([launcher]), jobOf())).outcome).toBe('started');
+      startedAgo(5);
+      writeFileSync(join(base, 'go'), '');
+      expect(await jobEnvironment()).toContain('PATH=');
+    });
 
     it('keeps the variables that lead to the service manager from the job', async () => {
       expect((await startReserved(launchedWith(undefined), jobOf())).outcome).toBe('started');

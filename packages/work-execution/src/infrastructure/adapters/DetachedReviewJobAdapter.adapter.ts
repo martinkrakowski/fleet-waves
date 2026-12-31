@@ -57,6 +57,11 @@ import { NAMES_ARGUMENT_FUNCTION } from './ProcessArguments.helper.js';
 const ATTEMPT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const HEAD_PATTERN = /^[0-9a-f]{40}$/;
 const START_GRACE_SECONDS = 30;
+/**
+ * A job that comes up later than this after its recorded start runs nothing. It is shorter than the start grace,
+ * after which a job without a pid reads as died: the margin keeps a job that was given up from beginning.
+ */
+const JOB_START_LIMIT_SECONDS = 20;
 /** How long a reviewer left by a dead job has after TERM: `ocm-run` aborts its server-side session in it. */
 const REVIEWER_TERM_GRACE_SECONDS = 15;
 /** How long after its deadline a dead job still counts as running for a reviewer group that remains. */
@@ -149,7 +154,9 @@ const PID_STATE = END_GROUP + NAMES_ARGUMENT_FUNCTION + String.raw`pid_state() {
  * (split at spaces; empty for none), then the job's argv. The
  * request on stdin is read to its end BEFORE the job is backgrounded (this shell exits once it has answered
  * and an unread request would be cut). A new job moves its ticket into its directory first, so the ticket is
- * used once. The launcher first has to run `true`; one that fails or hangs is left out. The job itself never sees
+ * used once. Before a new job is launched the launcher has to run `true`; one that fails or hangs is left out, which
+ * the empty file `no-launcher` records. The job looks at its recorded start before and after it writes its pid, and
+ * a late one removes the pid and the request and ends (see `JOB_START_LIMIT_SECONDS`). The job itself never sees
  * the two variables the launcher finds the user's service manager with. Prints `RUNNING|EXISTS <start> <deadline>`, `OTHER`, `NOTOOLS`, `NOTICKET` or `ERROR`.
  */
 const START_SCRIPT = READ_LINE + TRUSTED_DIR + READ_ENTRY + String.raw`umask 077
@@ -160,14 +167,16 @@ fail() { cat >/dev/null 2>&1; echo "$1"; exit 0; }
 wrapper='d=$1; secs=$2; tmo=$3; shift 3
 unset XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
 trap '"'"'rm -f -- "$d/request" "$d/request.tmp"'"'"' EXIT
+fresh() { read -r at rest <"$d/meta" && [ "$(date +%s)" -lt $((at + ${String(JOB_START_LIMIT_SECONDS)})) ]; }
+fresh || exit 1
 { echo $$ >"$d/pid.tmp" && mv "$d/pid.tmp" "$d/pid"; } || exit 1
+fresh || { rm -f -- "$d/pid"; exit 1; }
 exec <"$d/request" || exit 1
 rm -f -- "$d/request"
 exec "$tmo" -s KILL "$secs" "$@"'
 tmo=
 for t in /usr/bin/timeout /bin/timeout; do [ -x "$t" ] && { tmo=$t; break; }; done
 [ -n "$tmo" ] || fail NOTOOLS
-if [ -n "$launcher" ] && ! "$tmo" -s KILL ${String(LAUNCHER_PROBE_SECONDS)} $launcher true >/dev/null 2>&1 </dev/null; then launcher=; fi
 mkdir -p -- "$root" 2>/dev/null || fail ERROR
 trusted "$root" || fail ERROR
 if mkdir -m 700 -- "$dir" 2>/dev/null; then
@@ -180,6 +189,9 @@ if mkdir -m 700 -- "$dir" 2>/dev/null; then
   fi
   if ! { cat > "$dir/request.tmp" && mv "$dir/request.tmp" "$dir/request"; }; then
     rm -rf -- "$dir"; echo ERROR; exit 0
+  fi
+  if [ -n "$launcher" ] && ! "$tmo" -s KILL ${String(LAUNCHER_PROBE_SECONDS)} $launcher true >/dev/null 2>&1 </dev/null; then
+    launcher=; : > "$dir/no-launcher"
   fi
   trap - EXIT INT TERM HUP
   setsid $launcher sh -c "$wrapper" fleet-review-job "$dir" "$secs" "$tmo" "$@" >/dev/null 2>&1 </dev/null &
@@ -227,7 +239,7 @@ EOF
   exit 0
 fi
 pid_state "$dir"
-case $deadline in ''|*[!0-9]*) ;; *) if [ "$state" = dead ] || { [ "$state" = none ] && [ "$now" -ge "$deadline" ]; }; then tidy; fi;; esac
+case $start in ''|*[!0-9]*) ;; *) if [ "$state" = dead ] || { [ "$state" = none ] && [ "$now" -ge $((start + ${String(START_GRACE_SECONDS)})) ]; }; then tidy; fi;; esac
 echo "PID $state"`;
 
 /**
