@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { RunIndependentReviewRequest } from '../../../application/ports/out/IndependentReviewPort.out-port.js';
-import { ACCEPTED_GAPS_RULE, BOUNDED_BYTES_RULE, GOAL_SCOPE_RULE, RESERVED_FINDING_PREFIX, RESERVED_SCOPE_RULE, TESTS_ON_BASE_RULE, reservedScopeSections, TIER_TWO_QUESTIONS } from '../../../domain/review-reserved-scope.js';
+import { ACCEPTED_GAPS_RULE, BOUNDED_BYTES_RULE, carriesReservedScope, GOAL_SCOPE_RULE, RESERVED_FINDING_PREFIX, RESERVED_SCOPE_RULE, TESTS_ON_BASE_RULE, reservedScopeSections, TIER_TWO_QUESTIONS } from '../../../domain/review-reserved-scope.js';
 import { BRIEF_SCOPE_RULE, INPUT_BOUNDARY_RULE } from '../../../domain/untrusted-input.js';
 import { AGY_REVIEW_ARGV_TEMPLATE, MAX_CLI_PROMPT_BYTES } from '../CliReviewTransport.adapter.js';
 import { MAX_OCM_EMBEDDED_DIFF_BYTES, MAX_OCM_PROMPT_BYTES } from '../OcmReviewTransport.adapter.js';
@@ -387,6 +387,18 @@ describe.each(TRANSPORTS)('the %s transport', (transport) => {
         expect(tiered.prompt.split(REVIEW_REPLY_CONTRACT)).toHaveLength(2);
       }
     }
+  });
+});
+
+describe('a malformed reserved scope', () => {
+  it('is refused by carriesReservedScope and renders no sections', () => {
+    const malformed = { reservedParts: null, ownedPaths: [] };
+    expect(carriesReservedScope('code-review', malformed)).toBe(false);
+    expect(carriesReservedScope('code-review', { reservedParts: [], ownedPaths: [] })).toBe(true);
+    expect(carriesReservedScope('brief-check', { reservedParts: [], ownedPaths: [] })).toBe(false);
+    const request = { kind: 'code-review' as const, reservedScope: malformed as never };
+    expect(() => reservedScopeSections(request, CONFORMANCE_NONCE)).not.toThrow();
+    expect(reservedScopeSections(request, CONFORMANCE_NONCE)).toEqual([]);
   });
 });
 
