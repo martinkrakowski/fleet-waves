@@ -1879,6 +1879,7 @@ async function secondReviewStartOf(
  * The two run one after the other, never at the same time, because they share the attempt's worktree and
  * its evidence assessment. A brief check without a verdict starts nothing, and a code review that cannot
  * start or gives no verdict counts as nothing: its own state asks for it, as without the key.
+ * A detached brief check has no verdict in the step that starts it: `startCodeReviewBesideDetachedBriefCheck`.
  */
 export async function startCodeReviewBesideBriefCheck(
   ctx: AdvanceStepContext,
@@ -1887,6 +1888,9 @@ export async function startCodeReviewBesideBriefCheck(
   request: AdvanceLaneRunRequest,
   briefCheck: AdvanceLaneRunResult | null,
 ): Promise<void> {
+  if (detachedReviewJobsOf(ctx) !== null) {
+    return startCodeReviewBesideDetachedBriefCheck(ctx, gathered, request, briefCheck);
+  }
   if (
     ctx.deps.codeReviewBesideBriefCheck !== true ||
     briefCheck === null ||
@@ -1905,6 +1909,77 @@ export async function startCodeReviewBesideBriefCheck(
   } catch {
     // As above: a review that cannot start here never changes the step's own result.
   }
+}
+
+/** Whether this result of a brief check is a verdict, passed or failed. */
+function isBriefCheckVerdict(result: AdvanceLaneRunResult): boolean {
+  return (
+    result.outcome === 'acted' && result.step === 'brief-check' &&
+    (result.reasonCode === 'review-passed' || result.reasonCode === 'review-failed')
+  );
+}
+
+/**
+ * The same for detached reviews: the code review starts while the brief check's job runs, in the step that
+ * started the job or in a later one, when no slot or session start was free before. The jobs have processes of
+ * their own, and the evidence assessment takes both receipts in either order. Two `opencode` seats still take
+ * turns, because both would open their session in the attempt's worktree: the code review then starts in the
+ * step that reads the brief check's verdict, as inline.
+ *
+ * It starts at most once for a head: whatever became of it, its own state asks from then on. Nothing starts in
+ * a stopped or halted run, nor after a brief check that passed in its own state, where the code review is next.
+ */
+export async function startCodeReviewBesideDetachedBriefCheck(
+  ctx: AdvanceStepContext,
+  gathered: GatheredLaneRunFacts,
+  request: AdvanceLaneRunRequest,
+  briefCheck: AdvanceLaneRunResult | null,
+): Promise<void> {
+  const { state, stopMode, halted, head12 } = gathered.facts;
+  if (
+    ctx.deps.codeReviewBesideBriefCheck !== true || detachedReviewJobsOf(ctx) === null || briefCheck === null ||
+    (state !== 'gating' && state !== 'brief-check') || stopMode !== null || halted
+  ) {
+    return;
+  }
+  const verdict = isBriefCheckVerdict(briefCheck);
+  const running = briefCheck.outcome === 'waiting' && briefCheck.reason === 'review-pending';
+  if (verdict ? state === 'brief-check' && briefCheck.outcome === 'acted' && briefCheck.reasonCode === 'review-passed' : !running) {
+    return;
+  }
+  try {
+    // Both are read again: the brief check of this step has written to them.
+    const entries = await ctx.deps.runJournal.listForRun(request.runId);
+    const current = await ctx.deps.runRepo.get(request.runId);
+    if (current === null || laneRunReviewGenerationIntentCount(entries, request.runId, 'code-review', head12) > 0) {
+      return;
+    }
+    if (!verdict && !runsBesideBriefCheck(ctx, current, gathered, entries)) {
+      return;
+    }
+    // A later step asks again beside a running brief check, so only the verdict's step waits for its session start.
+    const startOf = verdict ? (own: AdvanceLaneRunRequest) => secondReviewStartOf(ctx, own) : undefined;
+    await startReviewInFlight(ctx, current, gathered, request, 'code-review', startOf);
+  } catch {
+    // As inline: a review that cannot start here never changes the step's own result.
+  }
+}
+
+/** Whether a brief check is pending at the head and the code review's seat needs no turn in the worktree after it. */
+function runsBesideBriefCheck(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+  entries: readonly LaneRunJournalEntryRecord[],
+): boolean {
+  const { facts, latestAttempt, attemptRecords, turnedOffReviewSeats } = gathered;
+  const briefCheck = laneRunReviewFact(entries, record.runId, 'brief-check', facts.head12);
+  const codeReview = reviewSeatOf(ctx, record, 'code-review', entries, attemptRecords, facts.head12, turnedOffReviewSeats);
+  if (latestAttempt === null || briefCheck.verdict !== 'pending' || briefCheck.seatIndex === null || !codeReview.ok) {
+    return false;
+  }
+  const seats = [reviewSeatAt(latestAttempt, briefCheck.seatIndex), reviewSeatAt(latestAttempt, codeReview.seatIndex)];
+  return seats.some((seat) => seat !== undefined && seat.tool !== 'opencode');
 }
 
 /**
@@ -2045,14 +2120,15 @@ async function readDetachedReview(
 }
 
 /**
- * Whether the review of this key was started beside the gate: its intent was journalled while the run was
- * `gating`. The run may have left that state since, so the current one does not tell.
+ * Whether the review of this key was started ahead of its own state: its intent was journalled while the run was
+ * `gating`, or for a code review in `brief-check`. The run may have left that state since, so the current one
+ * does not tell.
  */
-async function reviewStartedBesideGate(ctx: AdvanceStepContext, runId: string, key: string): Promise<boolean> {
+async function reviewStartedAhead(ctx: AdvanceStepContext, runId: string, step: string, key: string): Promise<boolean> {
   const entries = await ctx.deps.runJournal.listForRun(runId);
   const intentAt = entries.findIndex((entry) => entry.kind === 'intent' && entry.key === key);
   const startedIn = entries.slice(0, intentAt).filter((entry) => entry.kind === 'conduct').at(-1);
-  return startedIn?.state === 'gating';
+  return startedIn?.state === 'gating' || (step === 'code-review' && startedIn?.state === 'brief-check');
 }
 
 /** Closes the key of a finished job without a receipt, as `performReview` closes the same outcome inline. */
@@ -2075,9 +2151,9 @@ async function finishDetachedReviewExit(
     retry: review.retry,
   };
   if (exit.kind === 'no-receipt' && isLaneRunReviewUnreachableDetail(exit.detail)) {
-    // A review started beside the gate never parks the run itself: the state's own review does.
-    const besideGate = await reviewStartedBesideGate(ctx, record.runId, review.key);
-    return finishUnreachableReview(ctx, record, gathered, decision, request, head, exit.detail, besideGate);
+    // A review started ahead of its state never parks the run itself: the state's own review does.
+    const ahead = await reviewStartedAhead(ctx, record.runId, review.step, review.key);
+    return finishUnreachableReview(ctx, record, gathered, decision, request, head, exit.detail, ahead);
   }
   if (record.reviewTransportRetry !== undefined && record.reviewTransportRetry !== null) {
     const cleared = await saveOrRefuse(ctx, { ...record, reviewTransportRetry: null, revision: record.revision + 1 }, request);

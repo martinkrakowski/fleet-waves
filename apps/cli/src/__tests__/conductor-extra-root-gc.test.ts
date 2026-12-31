@@ -427,6 +427,63 @@ describe('invalid timestamp', () => {
   });
 });
 
+describe('the starting root of an extra-root pass', () => {
+  const LIB = { path: '/srv/wt/lib', repository: '/srv/lib' };
+  const clone = (path: string): ExtraRootWorktree => ({ path, head: SHA, branch: 'main', locked: false, prunable: false });
+
+  /** A host whose listing answers per repository and records the order the roots were visited. */
+  function rotatingHost(): ExtraRootHost & { removed: string[]; order: string[] } {
+    const order: string[] = [];
+    const base = fakeHost();
+    return {
+      ...base,
+      order,
+      async listWorktrees(repository: string) {
+        order.push(repository);
+        return repository === ROOT.repository
+          ? [clone(ROOT.repository), wt('app-one')]
+          : [clone(LIB.repository), { ...wt('lib-one'), path: `${LIB.path}/lib-one` }];
+      },
+    };
+  }
+
+  it('starts at another extra root in the next hour and visits each root once', async () => {
+    const host = rotatingHost();
+    const roots = [ROOT, LIB];
+    const first = completed(await run(host, { roots }));
+    expect(first.removed).toBe(2);
+    expect(host.order).toHaveLength(2);
+    expect(new Set(host.order)).toEqual(new Set([ROOT.repository, LIB.repository]));
+    const firstOrder = [...host.order];
+    host.order.length = 0;
+    // One hour later the pass begins at the next root around the clock, and still goes once around all of them.
+    const second = completed(await run(host, { roots, nowMs: NOW_MS + 3_600_000 }));
+    expect(second.removed).toBe(2);
+    expect(host.order).toHaveLength(2);
+    expect(new Set(host.order)).toEqual(new Set([ROOT.repository, LIB.repository]));
+    expect(host.order).not.toEqual(firstOrder);
+  });
+
+  it('visits every extra root once when the clock is before the epoch', async () => {
+    const host = rotatingHost();
+    const roots = [ROOT, LIB];
+    const summary = completed(await run(host, { roots, nowMs: -1 }));
+    expect(summary.roots).toBe(2);
+    // Hour -1 of two roots starts at the second one.
+    expect(host.order).toEqual([LIB.repository, ROOT.repository]);
+  });
+
+  it('keeps the order of a single extra root', async () => {
+    const host = rotatingHost();
+    const first = completed(await run(host, { nowMs: NOW_MS }));
+    const second = completed(await run(host, { nowMs: NOW_MS + 5 * 3_600_000 }));
+    expect(first.removed).toBe(1);
+    expect(second.removed).toBe(1);
+    expect(host.order).toEqual([ROOT.repository, ROOT.repository]);
+    expect(host.removed).toEqual([`${ROOT.path}/app-one`, `${ROOT.path}/app-one`]);
+  });
+});
+
 describe('parseWorktreeList', () => {
   it('reads path, head, branch, lock and prunable marks', () => {
     const text = [

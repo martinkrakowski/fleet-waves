@@ -6,6 +6,7 @@
 import { types } from 'node:util';
 import { createCodec } from '@fleet/shared';
 import type { CommandExecutorPort, CommandRunOptions, CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
+import { ownRepositoryIsReadable, pinnedLocalGitArgv } from './GitClonePinning.helper.js';
 
 export interface FutureClockOffset { readonly label: string; readonly offsetMs: number }
 export const FUTURE_CLOCK_OFFSETS: readonly FutureClockOffset[] = [
@@ -16,7 +17,8 @@ export interface FutureClockTestGroup { readonly workspace: string; readonly fil
 export interface FutureClockTestPlan { readonly groups: readonly FutureClockTestGroup[]; readonly eligibleCount: number; readonly overCap: boolean }
 export interface FutureClockTestRunOptions {
   readonly executor: CommandExecutorPort; readonly worktreePath: string; readonly baseCommit: string;
-  readonly headCommit: string; readonly enabled?: boolean; readonly commandTimeoutMs?: number;
+  readonly headCommit: string; readonly laneFolder: 'worktree' | 'own';
+  readonly enabled?: boolean; readonly commandTimeoutMs?: number;
 }
 export type FutureClockTestRunAnswer =
   | { readonly state: 'disabled' }
@@ -189,15 +191,27 @@ function parseWorktreeStatus(stdout: string, headCommit: string): boolean {
   }
   return headMatch;
 }
-async function checkWorktree(run: CommandRunner, worktreePath: string, headCommit: string, timeoutMs: number): Promise<string | null> {
+function optionsAreValid(options: FutureClockTestRunOptions, timeoutMs: number): boolean {
+  return (
+    (options.laneFolder === 'worktree' || options.laneFolder === 'own') &&
+    options.worktreePath.startsWith('/') && options.worktreePath !== '/' &&
+    !hasControlCharacter(options.worktreePath) && SHA40.test(options.baseCommit) && SHA40.test(options.headCommit) &&
+    Number.isSafeInteger(timeoutMs) && timeoutMs >= 1 && timeoutMs <= MAX_COMMAND_TIMEOUT_MS
+  );
+}
+async function laneFolderIsReadable(options: FutureClockTestRunOptions, timeoutMs: number): Promise<boolean> {
+  return options.laneFolder === 'worktree' || await ownRepositoryIsReadable(options.executor, options.worktreePath, timeoutMs);
+}
+async function checkWorktree(run: CommandRunner, options: FutureClockTestRunOptions, timeoutMs: number): Promise<string | null> {
+  if (!(await laneFolderIsReadable(options, timeoutMs))) return 'lane-not-readable';
   const result = await run(
-    ['git', '-C', worktreePath, 'status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all'],
+    pinnedLocalGitArgv(options.worktreePath, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all']),
     { timeoutMs, maxBufferBytes: MAX_FILE_NAMES_BYTES },
   );
   if (result === null) return 'host-unanswered';
   if (result.errorCode === 'max-buffer') return 'worktree-changed';
   if (result.exitCode !== 0 || result.error !== undefined) return 'git-failed';
-  return parseWorktreeStatus(result.stdout, headCommit) ? null : 'worktree-changed';
+  return parseWorktreeStatus(result.stdout, options.headCommit) ? null : 'worktree-changed';
 }
 async function runOneShiftedRun(
   run: CommandRunner, worktreePath: string, workspace: string, preloadSource: string,
@@ -219,13 +233,7 @@ export async function runFutureClockTests(options: FutureClockTestRunOptions): P
   try {
     if (options.enabled !== true) return { state: 'disabled' };
     const timeoutMs = options.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
-    if (
-      !options.worktreePath.startsWith('/') || options.worktreePath === '/' ||
-      hasControlCharacter(options.worktreePath) || !SHA40.test(options.baseCommit) || !SHA40.test(options.headCommit) ||
-      !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_COMMAND_TIMEOUT_MS
-    ) {
-      return { state: 'not-judged', reason: 'invalid-options' };
-    }
+    if (!optionsAreValid(options, timeoutMs)) return { state: 'not-judged', reason: 'invalid-options' };
     const run: CommandRunner = async (argv, runOptions) => {
       try {
         return await options.executor.run(argv, runOptions);
@@ -233,8 +241,9 @@ export async function runFutureClockTests(options: FutureClockTestRunOptions): P
         return null;
       }
     };
+    if (!(await laneFolderIsReadable(options, timeoutMs))) return { state: 'not-judged', reason: 'lane-not-readable' };
     const names = await run(
-      ['git', '-C', options.worktreePath, 'diff', '--name-only', '-z', '--no-renames', '--diff-filter=AM', options.baseCommit, options.headCommit],
+      pinnedLocalGitArgv(options.worktreePath, ['diff', '--name-only', '-z', '--no-renames', '--diff-filter=AM', options.baseCommit, options.headCommit]),
       { timeoutMs, maxBufferBytes: MAX_FILE_NAMES_BYTES + 1 },
     );
     if (names === null) return { state: 'not-judged', reason: 'host-unanswered' };
@@ -246,7 +255,7 @@ export async function runFutureClockTests(options: FutureClockTestRunOptions): P
     if (plan.overCap) return { state: 'not-judged', reason: 'too-many-test-files' };
     if (plan.eligibleCount === 0) return { state: 'nothing-to-run' };
     const seconds = Math.ceil(timeoutMs / 1000);
-    const before = await checkWorktree(run, options.worktreePath, options.headCommit, timeoutMs);
+    const before = await checkWorktree(run, options, timeoutMs);
     if (before !== null) return { state: 'not-judged', reason: before };
     for (const offset of FUTURE_CLOCK_OFFSETS) {
       const preloadSource = buildClockShiftPreloadSource(offset.offsetMs);
@@ -256,7 +265,7 @@ export async function runFutureClockTests(options: FutureClockTestRunOptions): P
           run, options.worktreePath, group.workspace, preloadSource, seconds, files, group.files, timeoutMs,
         );
         if (outcome.kind === 'refused') return { state: 'not-judged', reason: outcome.reason };
-        const after = await checkWorktree(run, options.worktreePath, options.headCommit, timeoutMs);
+        const after = await checkWorktree(run, options, timeoutMs);
         if (after !== null) return { state: 'not-judged', reason: after };
         if (outcome.kind === 'failed') {
           return { state: 'failed', offsetLabel: offset.label, failedFiles: outcome.files, failedTitles: outcome.titles };

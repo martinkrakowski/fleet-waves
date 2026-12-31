@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 
 import { boundedFixDiff } from '../../domain/review-rereview.js';
-import { reservedScopeWithoutExtracts } from '../../domain/review-reserved-scope.js';
+import { reservedScopeWithoutExtracts, reservedScopeWithoutGoal } from '../../domain/review-reserved-scope.js';
 import { readReviewDiff, resolveReviewBase } from './ReviewBaseGuard.js';
 import type { FindingSeverity, ReviewFindingRecord, ReviewUnknownReason } from '../../domain/evidence-records.js';
 import { isWholeValuePlaceholder } from '../../domain/placeholder-evidence.js';
@@ -1705,13 +1705,13 @@ function buildReviewOutcome(
 }
 
 /**
- * The prompt of one review, bounded by the single-argument limit. The fix
- * diff goes first, then the optional extracts of the reserved scope (the
- * reserved parts, the owned paths, the input boundary line, the bounded
- * bytes line, the goal, the accepted gaps and the tests-on-base report) while
- * the tier 2 questions stay, and the questions go only when the prompt is
- * still over the limit with no extract left. The left-out-work rule of a
- * brief check goes last, as it always did.
+ * The prompt of one review, bounded by the single-argument limit. When the
+ * prompt is over the limit, the goal goes first and alone, then the fix diff,
+ * then the optional extracts of the reserved scope (the reserved parts, the
+ * owned paths, the input boundary line, the bounded bytes line, the accepted
+ * gaps and the tests-on-base report) while the tier 2 questions stay; the
+ * questions go only when the prompt is still over the limit with no extract
+ * left. The left-out-work rule of a brief check goes last, as it always did.
  */
 function buildBoundedOcmPrompt(
   request: RunIndependentReviewRequest,
@@ -1720,15 +1720,20 @@ function buildBoundedOcmPrompt(
   fixDiff: string | null,
 ): string {
   const overCap = (prompt: string): boolean => Buffer.byteLength(prompt, 'utf8') > MAX_OCM_PROMPT_BYTES;
+  let scope = request.reservedScope;
   let prompt = buildReviewPrompt(request, nonce, embeddedDiff, undefined, fixDiff);
-  if (fixDiff !== null && overCap(prompt)) {
-    prompt = buildReviewPrompt(request, nonce, embeddedDiff);
+  if (overCap(prompt) && scope?.goal !== undefined) {
+    scope = reservedScopeWithoutGoal(scope);
+    prompt = buildReviewPrompt({ ...request, reservedScope: scope }, nonce, embeddedDiff, undefined, fixDiff);
   }
-  const scopeWithoutExtracts = reservedScopeWithoutExtracts(request.reservedScope);
-  if (request.reservedScope !== undefined && overCap(prompt)) {
+  if (overCap(prompt) && fixDiff !== null) {
+    prompt = buildReviewPrompt({ ...request, reservedScope: scope }, nonce, embeddedDiff, undefined, null);
+  }
+  const scopeWithoutExtracts = reservedScopeWithoutExtracts(scope);
+  if (overCap(prompt) && scope !== undefined) {
     prompt = buildReviewPrompt({ ...request, reservedScope: scopeWithoutExtracts }, nonce, embeddedDiff);
   }
-  if (scopeWithoutExtracts !== undefined && overCap(prompt)) {
+  if (overCap(prompt) && scopeWithoutExtracts !== undefined) {
     prompt = buildReviewPrompt({ ...request, reservedScope: undefined }, nonce, embeddedDiff);
   }
   if (request.kind === 'brief-check' && overCap(prompt)) {
