@@ -37,6 +37,11 @@ export interface SettleMergeQueueRequest {
   readonly deadlineIso: string;
   readonly maxReadsPerPass?: number;
   readonly repository?: { readonly owner: string; readonly repo: string };
+  /**
+   * Asked before the first read and again directly before every write; true, or a throw, ends the
+   * settlement as `refused` / `halted` with nothing further written. Absent asks nothing.
+   */
+  readonly isHalted?: () => Promise<boolean>;
 }
 
 export interface SettleMergeQueueResult {
@@ -105,6 +110,9 @@ export class SettleMergeQueueUseCase {
     if (!initialBudget.allowed) {
       return { outcome: 'budget-exhausted', reasonCode: initialBudget.reason, ...counts };
     }
+    if (await this.halted(request)) {
+      return { outcome: 'refused', reasonCode: 'halted', ...counts };
+    }
     const entries = await this.readQueue(request);
     if (entries === null) {
       return { outcome: 'refused', reasonCode: 'queue-unreadable', ...counts };
@@ -124,9 +132,24 @@ export class SettleMergeQueueUseCase {
         counts.kept += 1;
         continue;
       }
+      if (await this.halted(request)) {
+        return { outcome: 'refused', reasonCode: 'halted', ...counts };
+      }
       await this.persist(entry, decision, request.deadlineIso, counts);
     }
     return { outcome: 'completed', reasonCode: null, ...counts };
+  }
+
+  /** Fail closed: a halt state that cannot be read counts as halted. */
+  private async halted(request: SettleMergeQueueRequest): Promise<boolean> {
+    if (request.isHalted === undefined) {
+      return false;
+    }
+    try {
+      return (await request.isHalted()) !== false;
+    } catch {
+      return true;
+    }
   }
 
   private budget(deadlineIso: string): DaemonCallBudgetDecision {

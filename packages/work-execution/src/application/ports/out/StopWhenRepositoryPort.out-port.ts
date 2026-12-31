@@ -11,12 +11,15 @@ export type StopWhenWriteResult =
         | 'store-full'
         | 'read-only'
         | 'not-found'
-        | 'already-terminal';
+        | 'already-terminal'
+        | 'already-claimed';
     };
 
 export interface StopWhenRepositoryPort {
   list(): Promise<readonly StopWhenRecord[]>;
   add(record: StopWhenRecord): Promise<StopWhenWriteResult>;
+  claim(id: string, nowIso: string, claimTtlMs?: number): Promise<StopWhenWriteResult>;
+  releaseClaim(id: string, claimedAtIso: string): Promise<StopWhenWriteResult>;
   markFired(id: string, firedAtIso: string): Promise<StopWhenWriteResult>;
-  cancel(id: string): Promise<StopWhenWriteResult>;
+  cancel(id: string, nowIso?: string): Promise<StopWhenWriteResult>;
 }

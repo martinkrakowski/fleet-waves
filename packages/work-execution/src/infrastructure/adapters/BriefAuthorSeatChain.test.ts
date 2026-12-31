@@ -1,9 +1,15 @@
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
 import { describe, expect, it, vi } from 'vitest';
 
 import type {
   BriefAuthorSessionRequest,
   BriefAuthorSessionResult,
 } from '../../application/ports/out/BriefAuthoringPort.out-port.js';
+import type { CommandExecutorPort, CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
+import { BriefAuthoringAdapter } from './BriefAuthoringAdapter.adapter.js';
 import {
   BriefAuthorSeatChain,
   DEFAULT_BRIEF_AUTHOR_MAX_CONCURRENT,
@@ -239,5 +245,136 @@ describe('BriefAuthorSeatChain', () => {
 
     expect(DEFAULT_BRIEF_AUTHOR_MAX_CONCURRENT).toBe(2);
     expect(MAX_BRIEF_AUTHOR_MAX_CONCURRENT).toBe(8);
+  });
+
+  it('the second seat of the chain runs over the real adapter after the first seat failed', async () => {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-seat-chain-')));
+    try {
+      const checkout = path.join(root, 'checkout');
+      const briefsDir = path.join(root, 'briefs');
+      await fs.mkdir(checkout);
+      const executorFor = (reply: CommandRunResult): CommandExecutorPort => ({
+        async run(argv) {
+          return argv.includes('rev-parse')
+            ? { exitCode: 0, signal: null, stdout: `${REQUEST.baseCommit}\n`, stderr: '' }
+            : reply;
+        },
+      });
+      const seatCommand = ['seat-bin', '--model', '{model}', '--prompt', '{promptFile}'];
+      const chain = new BriefAuthorSeatChain({
+        seats: [
+          {
+            seatId: 'first',
+            model: 'model-first',
+            port: new BriefAuthoringAdapter({
+              seatCommand,
+              executor: executorFor({ exitCode: 1, signal: null, stdout: '', stderr: '' }),
+            }),
+          },
+          {
+            seatId: 'second',
+            model: 'model-second',
+            port: new BriefAuthoringAdapter({
+              seatCommand,
+              executor: executorFor({ exitCode: 0, signal: null, stdout: 'SECOND SEAT BRIEF', stderr: '' }),
+            }),
+          },
+        ],
+      });
+
+      expect(await chain.author({ ...REQUEST, checkoutPath: checkout, briefsDir })).toEqual({
+        outcome: 'answered',
+        seatId: 'second',
+        answer: 'SECOND SEAT BRIEF',
+        attempts: [
+          { seatId: 'first', outcome: 'unavailable', reason: 'session-failed' },
+          { seatId: 'second', outcome: 'answered', reason: null },
+        ],
+      });
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('a session timeout moves on to the next seat', async () => {
+    const chain = new BriefAuthorSeatChain({
+      seats: [
+        seat('timed-out', async () => ({ outcome: 'unavailable', reason: 'session-timeout' })),
+        seat('valid', async () => ({ outcome: 'answered', answer: 'brief from next seat' })),
+      ],
+    });
+    expect(await chain.author(REQUEST)).toEqual({
+      outcome: 'answered',
+      seatId: 'valid',
+      answer: 'brief from next seat',
+      attempts: [
+        { seatId: 'timed-out', outcome: 'unavailable', reason: 'session-timeout' },
+        { seatId: 'valid', outcome: 'answered', reason: null },
+      ],
+    });
+  });
+
+  it('a seat without a port gives session-not-supported and the next seat runs', async () => {
+    const chain = new BriefAuthorSeatChain({
+      seats: [
+        { seatId: 'null-port', model: 'model-none', port: null },
+        { seatId: 'missing-port', model: 'model-absent' },
+        seat('valid', async () => ({ outcome: 'answered', answer: 'usable' })),
+      ],
+    });
+    expect(await chain.author(REQUEST)).toEqual({
+      outcome: 'answered',
+      seatId: 'valid',
+      answer: 'usable',
+      attempts: [
+        { seatId: 'null-port', outcome: 'unavailable', reason: 'session-not-supported' },
+        { seatId: 'missing-port', outcome: 'unavailable', reason: 'session-not-supported' },
+        { seatId: 'valid', outcome: 'answered', reason: null },
+      ],
+    });
+  });
+
+  it('a failed session frees exactly one slot', async () => {
+    let active = 0;
+    let peak = 0;
+    const gates = new Map<string, () => void>();
+    const chain = new BriefAuthorSeatChain({
+      maxConcurrent: 1,
+      seats: [seat('only', async (request) => {
+        active += 1;
+        peak = Math.max(peak, active);
+        try {
+          if (request.prompt === 'one') {
+            throw new Error('seat crashed');
+          }
+          return await new Promise<BriefAuthorSessionResult>((resolve) => {
+            gates.set(request.prompt, () => resolve({ outcome: 'answered', answer: `answer ${request.prompt}` }));
+          });
+        } finally {
+          active -= 1;
+        }
+      })],
+    });
+    const first = chain.author({ ...REQUEST, prompt: 'one' });
+    const second = chain.author({ ...REQUEST, prompt: 'two' });
+    const third = chain.author({ ...REQUEST, prompt: 'three' });
+    await flush();
+    expect(active).toBe(1);
+    expect(peak).toBe(1);
+    expect(await first).toEqual({
+      outcome: 'unavailable',
+      reason: 'session-failed',
+      attempts: [{ seatId: 'only', outcome: 'unavailable', reason: 'session-failed' }],
+    });
+    await flush();
+    expect(active).toBe(1);
+    expect(peak).toBe(1);
+    gates.get('two')?.();
+    expect(await second).toMatchObject({ outcome: 'answered', answer: 'answer two' });
+    await flush();
+    gates.get('three')?.();
+    expect(await third).toMatchObject({ outcome: 'answered', answer: 'answer three' });
+    expect(active).toBe(0);
+    expect(peak).toBe(1);
   });
 });

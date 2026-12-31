@@ -488,10 +488,11 @@ export type ReviewApiRouteOptions = Pick<
  * the diff-embedding kinds, plus headroom for a long attempt id and head and for
  * later wording; a test pins that the constant keeps at least 512 bytes above that
  * measurement. The input-boundary rule is part of the brief check's framing, so
- * the constant grew by 512 bytes with that rule's limits; a diff has that much
+ * the constant grew by 512 bytes with that rule's limits and by 512 more with its
+ * sentence on callers of the named validator; a diff has that much
  * less room.
  */
-export const REVIEW_PROMPT_FRAMING_RESERVE_BYTES = 5632;
+export const REVIEW_PROMPT_FRAMING_RESERVE_BYTES = 6144;
 
 /** What one seat's transport can embed: a diff cap, a whole-prompt cap, or both; null means no such cap. */
 export interface ReviewSeatEmbedLimit {
