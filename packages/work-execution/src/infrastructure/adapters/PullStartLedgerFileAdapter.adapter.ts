@@ -65,7 +65,7 @@ const NEW_FILE_FLAGS =
 /** The stored text of an intent, or `null` when `readIntent` would refuse it. */
 function intentText(job: PullStartJob, at: string): string | null {
   if (!JOB_ID.test(job.jobId)) return null;
-  // Checked before serializing, because JSON has no text for a number that is not finite.
+  // The codec refuses these as well; judged on the number itself, before JSON turns NaN and Infinity into null.
   if (!Number.isSafeInteger(job.timeoutSeconds) || job.timeoutSeconds < 0) return null;
   try {
     const text = `${JSON.stringify({ ...job, at })}\n`;
