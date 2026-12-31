@@ -281,24 +281,28 @@ export const coordinationCommands: Readonly<Record<string, CommandHandler>> = {
       const projectId = readGrantsStatusProject(p);
       const warnDays = readGrantsStatusWarnDays(p);
       const evaluatedAtIso = readGrantsStatusNowIso(p);
-      let listed: unknown;
+      const repository = rt.coordination.coordinationRequestReadRepository;
+      if (repository === undefined) {
+        return { outcome: 'refused', reason: 'state-dir-required' };
+      }
+      let read: Awaited<ReturnType<typeof repository.readRequests>>;
       try {
-        listed = await rt.coordination.coordinationRequestRepository.listRequests(projectId);
+        read = await repository.readRequests(projectId);
       } catch {
         // A store that cannot be read is refused, never reported as "no
         // grants": an empty list would read as a clean slate.
         return { outcome: 'refused', reason: 'store-unreadable' };
       }
-      if (!Array.isArray(listed)) {
-        return { outcome: 'refused', reason: 'store-unreadable' };
-      }
-      const { summaries, unreadableCount } = collectStandingGrants(listed);
+      const { summaries, unreadableCount } = collectStandingGrants(read.records);
       const evaluation = evaluateGrantExpiries(summaries, evaluatedAtIso, warnDays);
       if (evaluation.problem !== null) {
         return { outcome: 'refused', reason: evaluation.problem };
       }
       return {
         outcome: 'listed',
+        // A fresh installation has no store file until its first request is
+        // saved; `absent` tells it from a store that holds no grant.
+        store: read.store,
         evaluatedAtIso,
         warnDays,
         unreadableCount: evaluation.unreadableCount + unreadableCount,
@@ -459,7 +463,8 @@ function readGrantsStatusProject(p: Payload): string | undefined {
 
 /**
  * The warning window of the standing-grant listing: the default when the flag
- * is absent, and a strict integer from 1 to `MAX_GRANT_WARN_DAYS` otherwise.
+ * is absent, and a strict integer from 1 to `MAX_GRANT_WARN_DAYS` otherwise,
+ * written as a plain decimal without spaces, sign or leading zeros.
  * A malformed or out-of-range value is a usage error, refused before the
  * store is read.
  */
@@ -469,8 +474,8 @@ function readGrantsStatusWarnDays(p: Payload): number {
   const warnDays =
     typeof given === 'number'
       ? given
-      : typeof given === 'string' && /^[0-9]{1,3}$/.test(given.trim())
-        ? Number(given.trim())
+      : typeof given === 'string' && /^[1-9][0-9]{0,2}$/.test(given)
+        ? Number(given)
         : Number.NaN;
   if (!Number.isSafeInteger(warnDays) || warnDays < 1 || warnDays > MAX_GRANT_WARN_DAYS) {
     throw new CliUsageError(

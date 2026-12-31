@@ -6,13 +6,18 @@
  * carries grant metadata only — no key path, no private key, no signature.
  */
 
-import { describe, expect, it } from 'vitest';
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import type { CoordinationRequestRecord } from '@fleet/operator-coordination';
 
 import { coordinationCommands } from './coordination.js';
 import { CliUsageError } from './payload.js';
 import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
+import { runCli } from '../index.js';
 
 const NOW = '2026-12-31T00:00:00.000Z';
 const SCOPE = 'merge:import-shadow';
@@ -22,6 +27,7 @@ const REPOSITORY = { owner: 'org', repo: 'repo' };
 interface GrantsStatusResult {
   readonly outcome: string;
   readonly reason?: string;
+  readonly store?: string;
   readonly evaluatedAtIso?: string;
   readonly warnDays?: number;
   readonly unreadableCount?: number;
@@ -58,7 +64,7 @@ function grant(overrides: Partial<CoordinationRequestRecord> = {}): Coordination
 }
 
 /**
- * A runtime whose coordination store answers `listRequests` and remembers the
+ * A runtime whose coordination store answers `readRequests` and remembers the
  * project it was asked for. The store carries no write method at all, so a
  * command that tried to write would fail the test.
  */
@@ -69,12 +75,16 @@ function runtimeOver(records: readonly CoordinationRequestRecord[]): {
   const asked: (string | undefined)[] = [];
   const runtime = {
     coordination: {
-      coordinationRequestRepository: {
-        listRequests: async (projectId?: string) => {
+      coordinationRequestReadRepository: {
+        readRequests: async (projectId?: string) => {
           asked.push(projectId);
-          return projectId === undefined
-            ? records
-            : records.filter((record) => record.projectId === projectId);
+          return {
+            store: 'present',
+            records:
+              projectId === undefined
+                ? records
+                : records.filter((record) => record.projectId === projectId),
+          };
         },
       },
     },
@@ -234,7 +244,9 @@ describe('coordination grants-status (SX27)', () => {
   });
 
   it('narrows the listing to one project', async () => {
-    const runtime = createFleetCliRuntime({});
+    const stateDir = mkdtempSync(join(tmpdir(), 'grants-status-project-'));
+    onTestFinished(() => rmSync(stateDir, { recursive: true, force: true }));
+    const runtime = createFleetCliRuntime({ stateDir });
     const repository = runtime.coordination.coordinationRequestRepository;
     await repository.saveRequest(grant({ id: 'req-one', projectId: 'proj-1' }));
     await repository.saveRequest(
@@ -313,8 +325,8 @@ describe('coordination grants-status (SX27)', () => {
   it('refuses an unreadable store instead of listing no grants', async () => {
     const runtime = {
       coordination: {
-        coordinationRequestRepository: {
-          listRequests: async () => {
+        coordinationRequestReadRepository: {
+          readRequests: async () => {
             throw new Error('the store is unreadable');
           },
         },
@@ -342,6 +354,7 @@ describe('coordination grants-status (SX27)', () => {
       'notices',
       'outcome',
       'rows',
+      'store',
       'unreadableCount',
       'warnDays',
     ]);
@@ -365,5 +378,157 @@ describe('coordination grants-status (SX27)', () => {
         'scope',
       ]);
     }
+  });
+});
+
+const STORE_FILE = 'coordination-requests.json';
+
+/** Every entry under a folder with its bytes, so that a read can be shown to have changed nothing. */
+function snapshot(folder: string): readonly (readonly [string, string])[] {
+  return (readdirSync(folder, { recursive: true }) as string[]).sort().map((name) => {
+    const path = join(folder, name);
+    return [name, lstatSync(path).isFile() ? readFileSync(path).toString('base64') : 'no-file'] as const;
+  });
+}
+
+describe('coordination grants-status over real files', () => {
+  let root: string;
+
+  beforeEach(() => {
+    vi.stubEnv('FLEET_STATE_DIR', '');
+    root = mkdtempSync(join(tmpdir(), 'grants-status-'));
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  /** Runs the command through the CLI entry point, with a composed runtime of its own. */
+  async function run(
+    stateDir: string | undefined,
+    ...flags: string[]
+  ): Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }> {
+    let stdout = '';
+    let stderr = '';
+    const code = await runCli(
+      [
+        ...(stateDir === undefined ? [] : ['--state-dir', stateDir]),
+        'coordination',
+        'grants-status',
+        ...flags,
+      ],
+      { stdout: (text) => void (stdout += text), stderr: (text) => void (stderr += text) },
+    );
+    return { code, stdout, stderr };
+  }
+
+  it('refuses without a state directory', async () => {
+    const { code, stdout } = await run(undefined);
+
+    expect(JSON.parse(stdout)).toEqual({ outcome: 'refused', reason: 'state-dir-required' });
+    expect(code).toBe(1);
+  });
+
+  it('refuses a state directory that does not exist and does not create it', async () => {
+    const { code, stdout } = await run(join(root, 'mistyped'));
+
+    expect(JSON.parse(stdout)).toEqual({ outcome: 'refused', reason: 'state-dir-missing' });
+    expect(code).toBe(1);
+    expect(snapshot(root)).toEqual([]);
+  });
+
+  it('refuses a state directory that is a file and leaves the file as it is', async () => {
+    writeFileSync(join(root, 'file'), 'text');
+    const before = snapshot(root);
+
+    const { code, stdout } = await run(join(root, 'file'));
+
+    expect(JSON.parse(stdout)).toEqual({ outcome: 'refused', reason: 'state-dir-missing' });
+    expect(code).toBe(1);
+    expect(snapshot(root)).toEqual(before);
+  });
+
+  it('names the store absent in an existing state directory without the file', async () => {
+    const { code, stdout } = await run(root);
+
+    expect(JSON.parse(stdout)).toMatchObject({ outcome: 'listed', store: 'absent', rows: [] });
+    expect(code).toBe(0);
+    expect(snapshot(root)).toEqual([]);
+  });
+
+  it('lists an existing empty store as present without grants', async () => {
+    writeFileSync(join(root, STORE_FILE), '[]');
+    const before = snapshot(root);
+
+    const { code, stdout } = await run(root);
+
+    expect(JSON.parse(stdout)).toMatchObject({ outcome: 'listed', store: 'present', rows: [] });
+    expect(code).toBe(0);
+    expect(snapshot(root)).toEqual(before);
+  });
+
+  it('lists a stored grant and leaves the folder byte-identical', async () => {
+    writeFileSync(join(root, STORE_FILE), JSON.stringify([grant()]));
+    const before = snapshot(root);
+
+    const { code, stdout } = await run(root, '--now-iso', NOW);
+
+    expect(JSON.parse(stdout)).toMatchObject({
+      outcome: 'listed',
+      store: 'present',
+      rows: [{ grantId: 'grant-1', status: 'active' }],
+    });
+    expect(code).toBe(0);
+    expect(snapshot(root)).toEqual(before);
+  });
+
+  it.each([
+    ['cut-off JSON', '[{"id":"req-1"'],
+    ['a zero-byte file', ''],
+    ['an invalid record', '[{"id":"req-1"}]'],
+  ])('refuses a store holding %s, with no copy written and no older copy removed', async (_name, text) => {
+    writeFileSync(join(root, STORE_FILE), text);
+    for (let index = 0; index < 12; index += 1) {
+      // The names the writable store gives its copies, so that it would prune the oldest.
+      const name = `202601${String(index + 1).padStart(2, '0')}T000000.000Z-1.${'a'.repeat(12)}`;
+      mkdirSync(join(root, 'quarantine'), { recursive: true });
+      writeFileSync(join(root, 'quarantine', `${STORE_FILE}.${name}`), `copy ${index}`);
+    }
+    const before = snapshot(root);
+
+    const { code, stdout } = await run(root);
+
+    expect(JSON.parse(stdout)).toEqual({ outcome: 'refused', reason: 'store-unreadable' });
+    expect(code).toBe(1);
+    expect(snapshot(root)).toEqual(before);
+  });
+
+  it.each([
+    ['an unknown flag', ['--warn-day', '3']],
+    ['an unknown --json key', ['--json', '{"projectId":"proj-1"}']],
+  ])('refuses %s as a usage error', async (_name, flags) => {
+    const { code, stdout, stderr } = await run(root, ...flags);
+
+    expect(code).toBe(2);
+    expect(stdout).toBe('');
+    expect(stderr).toContain('does not accept');
+  });
+
+  it.each([' 007 ', '007', '07', ' 7', '7 ', '+7', '7.0', '0x7', ''])(
+    'refuses --warn-days %j as a usage error',
+    async (value) => {
+      const { code, stdout } = await run(root, `--warn-days=${value}`);
+
+      expect(code).toBe(2);
+      expect(stdout).toBe('');
+    },
+  );
+
+  it.each(['1', '90'])('accepts --warn-days %s', async (value) => {
+    const { code, stdout } = await run(root, '--warn-days', value);
+
+    expect(code).toBe(0);
+    expect(JSON.parse(stdout)).toMatchObject({ warnDays: Number(value) });
   });
 });
