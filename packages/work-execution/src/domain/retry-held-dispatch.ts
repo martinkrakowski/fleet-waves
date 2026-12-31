@@ -13,6 +13,11 @@ export interface HeldDispatchEntry {
   readonly baseCommitSha: string;
   readonly briefPath: string;
   readonly projectId: string;
+  /**
+   * Why the store holds the request, as recorded there. Only `base-moved` is started again here: an
+   * operator's hold, a stopped unit or an overlap hold ends in its own way.
+   */
+  readonly holdReason: string;
 }
 
 export type HeldDispatchBaseCheck = 'valid' | 'mismatch' | 'unknown';
@@ -20,11 +25,14 @@ export type HeldDispatchBaseCheck = 'valid' | 'mismatch' | 'unknown';
 export type RetryHeldDispatchDecision =
   | { readonly action: 'reissue'; readonly workOrderId: string; readonly nextBaseCommitSha: string }
   | { readonly action: 'raise-attention'; readonly reason: 'base-mismatch'; readonly workOrderId: string }
-  | { readonly action: 'skip'; readonly reason: 'already-running' | 'same-base' | 'base-check-unknown' | 'invalid-entry' };
+  | { readonly action: 'skip'; readonly reason: 'already-running' | 'same-base' | 'base-check-unknown' | 'other-hold' | 'invalid-entry' };
+
+/** The one hold this rule ends. */
+export const BASE_MOVED_HOLD = 'base-moved';
 
 const SHA_PATTERN = /^[0-9a-f]{40}$/i;
 const INPUT_KEYS = ['entry', 'currentMainSha', 'activeWorkOrderIds', 'baseCheck'] as const;
-const ENTRY_KEYS = ['requestId', 'workOrderId', 'baseCommitSha', 'briefPath', 'projectId'] as const;
+const ENTRY_KEYS = ['requestId', 'workOrderId', 'baseCommitSha', 'briefPath', 'projectId', 'holdReason'] as const;
 
 function isNonEmptyText(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
@@ -45,11 +53,11 @@ function invalid(): RetryHeldDispatchDecision {
 function readEntry(value: unknown): HeldDispatchEntry | null {
   const record = readExactPlainRecord(value, ENTRY_KEYS);
   if (record === null) return null;
-  const { requestId, workOrderId, baseCommitSha, briefPath, projectId } = record;
+  const { requestId, workOrderId, baseCommitSha, briefPath, projectId, holdReason } = record;
   if (!isNonEmptyText(requestId) || !isNonEmptyText(workOrderId)) return null;
   if (!isNonEmptyText(briefPath) || !isNonEmptyText(projectId)) return null;
-  if (!isCommitSha(baseCommitSha)) return null;
-  return { requestId, workOrderId, baseCommitSha, briefPath, projectId };
+  if (!isNonEmptyText(holdReason) || !isCommitSha(baseCommitSha)) return null;
+  return { requestId, workOrderId, baseCommitSha, briefPath, projectId, holdReason };
 }
 
 function decideValidated(
@@ -58,6 +66,9 @@ function decideValidated(
   activeWorkOrderIds: ReadonlySet<string>,
   baseCheck: HeldDispatchBaseCheck,
 ): RetryHeldDispatchDecision {
+  if (entry.holdReason !== BASE_MOVED_HOLD) {
+    return { action: 'skip', reason: 'other-hold' };
+  }
   if (activeWorkOrderIds.has(entry.workOrderId)) {
     return { action: 'skip', reason: 'already-running' };
   }

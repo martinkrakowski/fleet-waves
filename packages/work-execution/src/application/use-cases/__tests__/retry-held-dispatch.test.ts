@@ -23,6 +23,7 @@ function held(over: Partial<HeldDispatchEntry> = {}): HeldDispatchEntry {
     baseCommitSha: BASE_A,
     briefPath: '.lane/brief.md',
     projectId: 'project-1',
+    holdReason: 'base-moved',
     ...over,
   };
 }
@@ -324,6 +325,14 @@ describe('RetryHeldDispatchUseCase', () => {
     });
     expect(h.reissueRequest).toHaveBeenCalledTimes(1);
     expect(h.reissueRequest.mock.calls[0][0].workOrderId).toBe('wo-2');
+  });
+
+  it('never checks, starts or reports a unit that is held for another reason', async () => {
+    const h = harness({ held: [held({ holdReason: 'operator' })] });
+    expect(await h.useCase.execute()).toMatchObject({ outcome: 'ran', skipped: 1, reissued: 0, attentionRaised: 0 });
+    expect(h.validateBriefOnBase).not.toHaveBeenCalled();
+    expect(h.reissueRequest).not.toHaveBeenCalled();
+    expect(h.raiseAttention).not.toHaveBeenCalled();
   });
 
   it('tries a work order once per pass, also after a failed attempt', async () => {

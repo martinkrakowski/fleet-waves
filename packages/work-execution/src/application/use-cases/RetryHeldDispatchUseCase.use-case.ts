@@ -4,6 +4,10 @@
  * validates against the new main head and no matching run is active. A base
  * mismatch raises one deterministic attention item, never a silent drop.
  * Each pass visits at most MAX_HELD_PER_PASS entries from a rotating offset.
+ * Only a hold with the reason `base-moved` is ever ended here.
+ *
+ * This class cannot prove a single start by itself: another pass or process may act between its read and
+ * its request. The dependencies below carry that duty, and whoever wires them has to keep it.
  */
 
 import {
@@ -33,11 +37,22 @@ export interface RaiseAttentionInput {
 }
 
 export interface RetryHeldDispatchDependencies {
+  /**
+   * Every held request with its recorded reason, in an order that stays the same between passes. A store
+   * that cannot be read has to throw; an empty list means that nothing is held.
+   */
   readonly listHeld: () => Promise<readonly HeldDispatchEntry[]>;
+  /** Every unit that is queued, starting or running. Throws when it cannot be read. */
   readonly listActiveWorkOrderIds: () => Promise<ReadonlySet<string>>;
   readonly readCurrentMainSha: () => Promise<string | null>;
   readonly validateBriefOnBase: (entry: HeldDispatchEntry, baseSha: string) => Promise<HeldDispatchBaseCheck>;
+  /**
+   * Takes the start in one atomic step, keyed by `previousRequestId` and `workOrderId`: a second call for
+   * the same held request answers `already-queued` whatever its fresh id is, also when the answer to the
+   * first call was lost, and a unit that became active or was held for another reason is `refused`.
+   */
   readonly reissueRequest: (input: ReissueRequestInput) => Promise<'queued' | 'already-queued' | 'refused'>;
+  /** Raises one item per key and throws when it was not stored. */
   readonly raiseAttention: (input: RaiseAttentionInput) => Promise<void>;
   readonly mintRequestId: () => string;
 }
@@ -185,7 +200,7 @@ export class RetryHeldDispatchUseCase {
     entry: HeldDispatchEntry,
     tally: { attentionRaised: number; failed: number },
   ): Promise<void> {
-    const key = `retry-held-dispatch:${entry.workOrderId}:${entry.baseCommitSha.slice(0, 12)}`;
+    const key = `retry-held-dispatch:${entry.workOrderId}:${entry.baseCommitSha.slice(0, 12).toLowerCase()}`;
     try {
       await this.deps.raiseAttention({
         key,

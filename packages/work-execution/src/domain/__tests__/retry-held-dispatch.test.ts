@@ -16,6 +16,7 @@ function entry(over: Partial<HeldDispatchEntry> = {}): HeldDispatchEntry {
     baseCommitSha: BASE_A,
     briefPath: '.lane/brief.md',
     projectId: 'project-1',
+    holdReason: 'base-moved',
     ...over,
   };
 }
@@ -38,6 +39,14 @@ function decide(
 }
 
 describe('decideRetryHeldDispatch', () => {
+  it('leaves every hold alone that has another reason than the moved base', () => {
+    for (const holdReason of ['operator', 'overlap', 'stopped', 'BASE-MOVED']) {
+      for (const baseCheck of ['valid', 'mismatch', 'unknown']) {
+        expect(decide({ entry: entry({ holdReason }), baseCheck })).toEqual({ action: 'skip', reason: 'other-hold' });
+      }
+    }
+  });
+
   it('decides reissue, raise-attention, and skip for base match, base mismatch, already running, and unknown', () => {
     expect(decide({ baseCheck: 'valid' })).toEqual({
       action: 'reissue',
@@ -102,6 +111,7 @@ describe('decideRetryHeldDispatch', () => {
     ['empty work order id', { ...entry(), workOrderId: '' }],
     ['empty brief path', { ...entry(), briefPath: '' }],
     ['empty project id', { ...entry(), projectId: '' }],
+    ['empty hold reason', { ...entry(), holdReason: '' }],
     ['brief path is not text', { ...entry(), briefPath: null }],
     ['base commit not a 40-hex sha', { ...entry(), baseCommitSha: 'abc' }],
     ['base commit with 41 characters', { ...entry(), baseCommitSha: 'a'.repeat(41) }],
