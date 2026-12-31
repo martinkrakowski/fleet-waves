@@ -425,6 +425,14 @@ describe('AdmitBriefUseCase test references', () => {
     expect(find).toHaveBeenCalledTimes(1);
   });
 
+  it('adds no warning when the read port has no reference reader', async () => {
+    const plain = await setup().useCase.execute(owning);
+    const { useCase } = setup({ commitRead: commitRead(false) });
+    const result = await useCase.execute(owning);
+    expect(result).toEqual(plain);
+    expect(result).not.toHaveProperty('warnings');
+  });
+
   it('does not search when the pinned commit answers for no path', async () => {
     const find = vi.fn(async () => ({ status: 'unreadable' as const }));
     const { useCase } = setup({

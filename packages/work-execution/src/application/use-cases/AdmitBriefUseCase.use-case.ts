@@ -235,7 +235,8 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
   /** Never throws; an unreadable search is advisory and never changes the reported outcome or findings. */
   private async reportTestWarnings(request: ReportWorkOnBaseRequest): Promise<readonly string[]> {
     try {
-      return await this.referenceWarnings(request, briefOwnedPaths(request.dispatch, ''));
+      const owned = briefOwnedPaths(request.dispatch, '');
+      return await this.referenceWarnings(request, owned, ['test-reference-check-unreadable']);
     } catch {
       return ['test-reference-check-unreadable'];
     }
@@ -322,7 +323,7 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
     try {
       const owned = briefOwnedPaths(dispatch, notes);
       const titles = requiredTestTitlesOf(dispatch);
-      const reference = seen.commitUnreadable ? [] : await this.referenceWarnings(request, owned);
+      const reference = seen.commitUnreadable ? [] : await this.referenceWarnings(request, owned, []);
       if (titles === null || titles.length === 0 || titles.some(namesRealCommandRun)) {
         return reference;
       }
@@ -333,17 +334,21 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
     }
   }
 
-  /** Existing tests of the owned modules that the brief does not own. */
+  /**
+   * Existing tests of the owned modules that the brief does not own. A port without the reader answers in the
+   * caller's own way: the admission stays silent, the report says that the check could not be read.
+   */
   private async referenceWarnings(
     request: Pick<ReportWorkOnBaseRequest, 'repositoryPath' | 'baseCommit'>,
     owned: readonly string[],
+    absent: readonly string[],
   ): Promise<readonly string[]> {
     const modules = changedModulesOf(owned);
     if (modules.length === 0) {
       return [];
     }
     if (this.deps.commitRead.findReferencingTests === undefined) {
-      return ['test-reference-check-unreadable'];
+      return absent;
     }
     const found = await this.deps.commitRead.findReferencingTests({
       repositoryPath: request.repositoryPath,
