@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 import type { CommandExecutorPort, CommandRunOptions, CommandRunResult } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import { buildClockShiftPreloadSource, FUTURE_CLOCK_OFFSETS, MAX_FUTURE_CLOCK_TEST_FILES, planFutureClockTestGroups, runFutureClockTests } from '../FutureClockTestRun.helper.js';
+import { commitFile, git, withLane, type Env } from './lane-repository-fixture.js';
 
 const BASE_COMMIT = 'a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5';
 const HEAD_COMMIT = 'b2c3d4e5f6b2c3d4e5f6b2c3d4e5f6b2c3d4e5f6';
@@ -19,6 +20,8 @@ const WORKTREE_CLEAN: CommandRunResult = { exitCode: 0, signal: null, stdout: `#
 const WORKTREE_DIRTY: CommandRunResult = {
   exitCode: 0, signal: null, stdout: `# branch.oid ${HEAD_COMMIT}\0# branch.head main\0? packages/sample/src/extra.test.ts\0`, stderr: '',
 };
+const stepOf = (argv: readonly string[]): string | undefined =>
+  ['diff', 'status', 'fleet-future-clock'].find((step) => argv.includes(step));
 class ScriptedExecutor implements CommandExecutorPort {
   public readonly calls: { readonly argv: readonly string[]; readonly options?: CommandRunOptions }[] = [];
   private resultCalls = 0;
@@ -29,7 +32,7 @@ class ScriptedExecutor implements CommandExecutorPort {
   ) {}
   public async run(argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> {
     this.calls.push({ argv, options });
-    if (argv[0] !== 'git' || argv[3] !== 'status') {
+    if (!argv.includes('status')) {
       const result = this.results[this.resultCalls];
       this.resultCalls += 1;
       if (result === undefined) throw new Error('the scripted executor has no result left');
@@ -50,6 +53,36 @@ const suiteOf = (status: string, assertions: unknown): unknown => ({
 const assertionOf = (title: unknown, status: string): unknown => ({
   ancestorTitles: [], fullName: 'clock', title, status, duration: 1, failureMessages: [], meta: {}, tags: [],
 });
+const PASSING_TEST_RUN = reportOf([suiteOf('passed', [assertionOf('ok', 'passed')])], 0);
+const TEST_FILE_CONTENT = "import { expect, test } from 'vitest';\ntest('adds one and one', () => { expect(1 + 1).toBe(2); });\n";
+class RealGitExecutor implements CommandExecutorPort {
+  public readonly steps: string[] = [];
+  private readonly local = new LocalExecutor();
+  public constructor(private readonly onTestRun?: () => void) {}
+  public async run(argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> {
+    const step = stepOf(argv);
+    if (step !== undefined) this.steps.push(step);
+    if (step === 'fleet-future-clock') {
+      this.onTestRun?.();
+      return PASSING_TEST_RUN;
+    }
+    return this.local.run(argv, options);
+  }
+}
+const LANE_CHANGES: readonly (readonly [string, (env: Env) => void])[] = [
+  ['a fsmonitor setting', (env) => { git(env.lane, 'config', 'core.fsmonitor', '/bin/false'); }],
+  ['a clean filter', (env) => { git(env.lane, 'config', 'filter.x.clean', 'cat'); }],
+  ['an emptied git folder', (env) => {
+    const folder = join(env.lane, '.git');
+    for (const name of readdirSync(folder)) rmSync(join(folder, name), { recursive: true, force: true });
+  }],
+];
+async function laneWithTestFile(): Promise<Env & { readonly head: string }> {
+  const env = await withLane();
+  mkdirSync(join(env.lane, 'packages/sample/src'), { recursive: true });
+  const head = commitFile(env.lane, TEST_FILE, TEST_FILE_CONTENT);
+  return { ...env, head };
+}
 describe('runFutureClockTests', () => {
   it('groups eligible changed workspace test files, skips self-skipping e2e tests, and enforces the 40-file cap', () => {
     const plan = planFutureClockTestGroups([
@@ -71,7 +104,7 @@ describe('runFutureClockTests', () => {
   });
   it('returns disabled without calling the executor when enabled is omitted or false', async () => {
     const executor = new ScriptedExecutor([]);
-    const options = { executor, worktreePath: WORKTREE, baseCommit: BASE_COMMIT, headCommit: HEAD_COMMIT } as const;
+    const options = { executor, worktreePath: WORKTREE, baseCommit: BASE_COMMIT, headCommit: HEAD_COMMIT, laneFolder: 'worktree' } as const;
     expect(await runFutureClockTests(options)).toEqual({ state: 'disabled' });
     expect(await runFutureClockTests({ ...options, enabled: false })).toEqual({ state: 'disabled' });
     expect(executor.calls).toEqual([]);
@@ -86,7 +119,7 @@ describe('runFutureClockTests', () => {
     for (const patch of invalidOptions) {
       const executor = new ScriptedExecutor([]);
       const answer = await runFutureClockTests({
-        executor, worktreePath: WORKTREE, baseCommit: BASE_COMMIT, headCommit: HEAD_COMMIT, enabled: true, ...patch,
+        executor, worktreePath: WORKTREE, baseCommit: BASE_COMMIT, headCommit: HEAD_COMMIT, enabled: true, laneFolder: 'worktree', ...patch,
       });
       expect(answer, JSON.stringify(patch)).toEqual({ state: 'not-judged', reason: 'invalid-options' });
       expect(executor.calls, JSON.stringify(patch)).toEqual([]);
@@ -135,7 +168,7 @@ describe('runFutureClockTests', () => {
   it('reports failed offset and test title when a changed test fails under a shifted clock', async () => {
     const executor = new ScriptedExecutor([changedNames([TEST_FILE]), reportOf([suiteOf('failed', [assertionOf('depends on the calendar', 'failed')])])]);
     const answer = await runFutureClockTests({
-      executor, worktreePath: WORKTREE, baseCommit: BASE_COMMIT, headCommit: HEAD_COMMIT, enabled: true, commandTimeoutMs: 30_000,
+      executor, worktreePath: WORKTREE, baseCommit: BASE_COMMIT, headCommit: HEAD_COMMIT, enabled: true, laneFolder: 'worktree', commandTimeoutMs: 30_000,
     });
     expect(answer).toEqual({ state: 'failed', offsetLabel: 'plus-1-day', failedFiles: [TEST_FILE], failedTitles: ['depends on the calendar'] });
     const runCall = executor.calls[2];
@@ -150,7 +183,7 @@ describe('runFutureClockTests', () => {
   it('answers nothing-to-run when no changed file is an eligible workspace test file', async () => {
     const executor = new ScriptedExecutor([changedNames(['packages/sample/src/plain.ts', 'tests/outside.test.sh'])]);
     const answer = await runFutureClockTests({
-      executor, worktreePath: WORKTREE, baseCommit: BASE_COMMIT, headCommit: HEAD_COMMIT, enabled: true,
+      executor, worktreePath: WORKTREE, baseCommit: BASE_COMMIT, headCommit: HEAD_COMMIT, enabled: true, laneFolder: 'worktree',
     });
     expect(answer).toEqual({ state: 'nothing-to-run' });
     expect(executor.calls).toHaveLength(1);
@@ -184,13 +217,13 @@ describe('runFutureClockTests', () => {
     for (const testCase of cases) {
       const executor = new ScriptedExecutor(testCase.results);
       const answer = await runFutureClockTests({
-        executor, worktreePath: WORKTREE, baseCommit: BASE_COMMIT, headCommit: HEAD_COMMIT, enabled: true, commandTimeoutMs: 5_000,
+        executor, worktreePath: WORKTREE, baseCommit: BASE_COMMIT, headCommit: HEAD_COMMIT, enabled: true, laneFolder: 'worktree', commandTimeoutMs: 5_000,
       });
       expect(answer, testCase.name).toEqual({ state: 'not-judged', reason: testCase.reason });
     }
     const thrown: CommandExecutorPort = { async run(): Promise<CommandRunResult> { throw new Error('the host is unreachable'); } };
     const answer = await runFutureClockTests({
-      executor: thrown, worktreePath: WORKTREE, baseCommit: BASE_COMMIT, headCommit: HEAD_COMMIT, enabled: true,
+      executor: thrown, worktreePath: WORKTREE, baseCommit: BASE_COMMIT, headCommit: HEAD_COMMIT, enabled: true, laneFolder: 'worktree',
     });
     expect(answer).toEqual({ state: 'not-judged', reason: 'host-unanswered' });
   });
@@ -199,7 +232,7 @@ describe('runFutureClockTests', () => {
     const suite = (path: string, status: string): unknown => ({ name: `${WORKTREE}/${path}`, status: 'passed', assertionResults: [assertionOf('t', status)] });
     const answerFor = async (suites: readonly unknown[]): Promise<unknown> => runFutureClockTests({
       executor: new ScriptedExecutor([changedNames([TEST_FILE, other]), reportOf(suites, 0), reportOf(suites, 0)]),
-      worktreePath: WORKTREE, baseCommit: BASE_COMMIT, headCommit: HEAD_COMMIT, enabled: true,
+      worktreePath: WORKTREE, baseCommit: BASE_COMMIT, headCommit: HEAD_COMMIT, enabled: true, laneFolder: 'worktree',
     });
     const notRun = { state: 'not-judged', reason: 'test-file-not-run' };
     expect(await answerFor([])).toEqual(notRun);
@@ -210,13 +243,13 @@ describe('runFutureClockTests', () => {
   });
   it('returns not-judged when the worktree is dirty before a run or moves during it', async () => {
     const passing = reportOf([suiteOf('passed', [assertionOf('ok', 'passed')])], 0);
-    const options = { worktreePath: WORKTREE, baseCommit: BASE_COMMIT, headCommit: HEAD_COMMIT, enabled: true };
+    const options = { worktreePath: WORKTREE, baseCommit: BASE_COMMIT, headCommit: HEAD_COMMIT, enabled: true, laneFolder: 'worktree' as const };
     const before = new ScriptedExecutor([changedNames([TEST_FILE]), passing, passing], [WORKTREE_DIRTY]);
     expect(await runFutureClockTests({ executor: before, ...options })).toEqual({ state: 'not-judged', reason: 'worktree-changed' });
-    expect(before.calls.map((call) => call.argv[3])).toEqual(['diff', 'status']);
+    expect(before.calls.map((call) => stepOf(call.argv))).toEqual(['diff', 'status']);
     const moved = new ScriptedExecutor([changedNames([TEST_FILE]), passing, passing], [WORKTREE_CLEAN, WORKTREE_DIRTY]);
     expect(await runFutureClockTests({ executor: moved, ...options })).toEqual({ state: 'not-judged', reason: 'worktree-changed' });
-    expect(moved.calls.map((call) => call.argv[3])).toEqual(['diff', 'status', 'fleet-future-clock', 'status']);
+    expect(moved.calls.map((call) => stepOf(call.argv))).toEqual(['diff', 'status', 'fleet-future-clock', 'status']);
     const otherCommit = { ...WORKTREE_CLEAN, stdout: `# branch.oid ${BASE_COMMIT}\0# branch.head main\0` };
     const committed = new ScriptedExecutor([changedNames([TEST_FILE]), passing, passing], [WORKTREE_CLEAN, otherCommit]);
     expect(await runFutureClockTests({ executor: committed, ...options })).toEqual({ state: 'not-judged', reason: 'worktree-changed' });
@@ -242,7 +275,7 @@ describe('runFutureClockTests', () => {
       const head = git('rev-parse', 'HEAD');
       symlinkSync(REPOSITORY_NODE_MODULES, join(fixture, 'node_modules'));
       const failed = await runFutureClockTests({
-        executor: new LocalExecutor(), worktreePath: fixture, baseCommit: base, headCommit: head, enabled: true, commandTimeoutMs: 30_000,
+        executor: new LocalExecutor(), worktreePath: fixture, baseCommit: base, headCommit: head, enabled: true, laneFolder: 'worktree', commandTimeoutMs: 30_000,
       });
       expect(failed).toEqual({
         state: 'failed', offsetLabel: 'plus-1-day', failedFiles: [TEST_FILE],
@@ -254,9 +287,64 @@ describe('runFutureClockTests', () => {
       git('add', '-A');
       git('commit', '-m', 'third');
       const passed = await runFutureClockTests({
-        executor: new LocalExecutor(), worktreePath: fixture, baseCommit: head, headCommit: git('rev-parse', 'HEAD'), enabled: true, commandTimeoutMs: 30_000,
+        executor: new LocalExecutor(), worktreePath: fixture, baseCommit: head, headCommit: git('rev-parse', 'HEAD'), enabled: true, laneFolder: 'worktree', commandTimeoutMs: 30_000,
       });
       expect(passed).toEqual({ state: 'passed', offsetsRun: ['plus-1-day', 'plus-1-month'], filesChecked: 1 });
     } finally { rmSync(fixture, { recursive: true, force: true }); }
+  });
+  it('judges a lane repository of its own when its folder is readable', { timeout: 60_000 }, async () => {
+    const lane = await laneWithTestFile();
+    const executor = new RealGitExecutor();
+    const answer = await runFutureClockTests({
+      executor, worktreePath: lane.lane, baseCommit: lane.base, headCommit: lane.head, enabled: true,
+      laneFolder: 'own', commandTimeoutMs: 30_000,
+    });
+    expect(answer).toMatchObject({ state: 'passed', filesChecked: 1 });
+    expect(executor.steps).toEqual(['diff', 'status', 'fleet-future-clock', 'status', 'fleet-future-clock', 'status']);
+  });
+  it.each(LANE_CHANGES)('gives no answer for a lane repository that is not readable from the start: %s', { timeout: 60_000 }, async (_name, change) => {
+    const lane = await laneWithTestFile();
+    change(lane);
+    const executor = new RealGitExecutor();
+    const answer = await runFutureClockTests({
+      executor, worktreePath: lane.lane, baseCommit: lane.base, headCommit: lane.head, enabled: true,
+      laneFolder: 'own', commandTimeoutMs: 30_000,
+    });
+    expect(answer).toEqual({ state: 'not-judged', reason: 'lane-not-readable' });
+    expect(executor.steps).toEqual([]);
+  });
+  it.each(LANE_CHANGES)('gives no answer for a lane repository that is not readable after a test run: %s', { timeout: 60_000 }, async (_name, change) => {
+    const lane = await laneWithTestFile();
+    let changed = false;
+    const executor = new RealGitExecutor(() => {
+      if (changed) return;
+      changed = true;
+      change(lane);
+    });
+    const answer = await runFutureClockTests({
+      executor, worktreePath: lane.lane, baseCommit: lane.base, headCommit: lane.head, enabled: true,
+      laneFolder: 'own', commandTimeoutMs: 30_000,
+    });
+    expect(answer).toEqual({ state: 'not-judged', reason: 'lane-not-readable' });
+    expect(executor.steps).toEqual(['diff', 'status', 'fleet-future-clock']);
+  });
+  it('asks a linked worktree nothing more than before', async () => {
+    const executor = new ScriptedExecutor([changedNames([TEST_FILE]), PASSING_TEST_RUN, PASSING_TEST_RUN]);
+    const answer = await runFutureClockTests({
+      executor, worktreePath: WORKTREE, baseCommit: BASE_COMMIT, headCommit: HEAD_COMMIT, enabled: true,
+      laneFolder: 'worktree', commandTimeoutMs: 30_000,
+    });
+    expect(answer).toEqual({ state: 'passed', offsetsRun: FUTURE_CLOCK_OFFSETS.map((offset) => offset.label), filesChecked: 1 });
+    expect(executor.calls).toHaveLength(6);
+    expect(executor.calls.map((call) => stepOf(call.argv))).toEqual(['diff', 'status', 'fleet-future-clock', 'status', 'fleet-future-clock', 'status']);
+  });
+  it('refuses a form of the lane folder it does not know', async () => {
+    const executor = new ScriptedExecutor([]);
+    const answer = await runFutureClockTests({
+      executor, worktreePath: WORKTREE, baseCommit: BASE_COMMIT, headCommit: HEAD_COMMIT, enabled: true,
+      laneFolder: 'linked' as unknown as 'worktree',
+    });
+    expect(answer).toEqual({ state: 'not-judged', reason: 'invalid-options' });
+    expect(executor.calls).toEqual([]);
   });
 });
