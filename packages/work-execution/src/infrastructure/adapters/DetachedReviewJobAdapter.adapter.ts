@@ -12,7 +12,10 @@
  *
  * A reviewer leads a process group of its own, so it can outlive its job. The job writes `reviewers` (pid and
  * start time per line); a job found dead has those groups sent TERM, then KILL after a grace (`term-<pid>` holds
- * when TERM was sent), and is alive for as long as one remains.
+ * when TERM was sent), and is alive for as long as one remains, at most until a fixed grace after its deadline.
+ *
+ * With a launcher (`systemd-run --user --scope` in the composition) a job runs in a process scope of its own, so
+ * a restart of the service that started it does not end it. A launcher that does not work is left out.
  *
  * `<root>/slots` bounds how many jobs run at once. `ticket-<request id>` is a reservation, moved into the job
  * directory when the job starts; `queue-<request id>` is the place of a review that was refused. Both hold
@@ -56,6 +59,10 @@ const HEAD_PATTERN = /^[0-9a-f]{40}$/;
 const START_GRACE_SECONDS = 30;
 /** How long a reviewer left by a dead job has after TERM: `ocm-run` aborts its server-side session in it. */
 const REVIEWER_TERM_GRACE_SECONDS = 15;
+/** How long after its deadline a dead job still counts as running for a reviewer group that remains. */
+const REVIEWER_REMAINS_GRACE_SECONDS = 120;
+/** How long the launcher may take to run `true` before a job starts without it. */
+const LAUNCHER_PROBE_SECONDS = 5;
 const SECONDS_PATTERN = /^\d{1,12}$/;
 export const REVIEW_JOB_MAX_REQUEST_BYTES = 512 * 1024;
 const KINDS: readonly string[] = REVIEW_KINDS;
@@ -92,9 +99,10 @@ EOF
  * arguments). A pid is alive only when its `/proc/<pid>/cmdline` holds the job directory as an argument, so a
  * dead or reused pid never is. The job records its pid and then becomes `timeout`, and in between it shows no
  * arguments: that is `none` within the start grace, as before the pid file, and dead after it. The caller sets
- * `now` and `start`.
+ * `now`, `start` and `deadline`.
  *
- * For a dead job it then reads `reviewers`: a group that remains keeps the job alive until it is gone. When its
+ * For a dead job it then reads `reviewers`: a group that remains keeps the job alive until it is gone, or until
+ * the grace after the job's deadline is over (it is still signalled then, but nothing waits for it). When its
  * leader has the recorded start time, the first look sends TERM, and a look after the grace sends KILL. A leader with another start time is a reused pid,
  * which the kernel gives out only once the recorded group is empty. A group without its leader cannot be
  * told apart, so it is waited for and not signalled.
@@ -122,6 +130,8 @@ const PID_STATE = END_GROUP + NAMES_ARGUMENT_FUNCTION + String.raw`pid_state() {
     esac
   fi
   if [ ! -f "$1/reviewers" ] || [ -L "$1/reviewers" ]; then return 0; fi
+  remains=alive
+  case $deadline in ''|0*|*[!0-9]*|?????????????*) ;; *) if [ "$now" -ge $((deadline + ${String(REVIEWER_REMAINS_GRACE_SECONDS)})) ]; then remains=dead; fi;; esac
   while read -r group born; do
     case $group in ''|0*|1|*[!0-9]*|???????????*) continue;; esac
     kill -0 "-$group" 2>/dev/null || continue
@@ -129,23 +139,26 @@ const PID_STATE = END_GROUP + NAMES_ARGUMENT_FUNCTION + String.raw`pid_state() {
       [ "$(sed -n '$s/.*) //p' "/proc/$group/stat" 2>/dev/null | cut -d' ' -f20)" = "$born" ] || continue
       end_group "$1/term-$group" "$group"
     fi
-    state=alive
+    state=$remains
   done < "$1/reviewers"
 }
 `;
 
 /**
- * Start script. Arguments: root, request id, deadline seconds, attempt, head, kind, ticket seconds, then the job's argv. The
+ * Start script. Arguments: root, request id, deadline seconds, attempt, head, kind, ticket seconds, the launcher's words
+ * (split at spaces; empty for none), then the job's argv. The
  * request on stdin is read to its end BEFORE the job is backgrounded (this shell exits once it has answered
  * and an unread request would be cut). A new job moves its ticket into its directory first, so the ticket is
- * used once. Prints `RUNNING|EXISTS <start> <deadline>`, `OTHER`, `NOTOOLS`, `NOTICKET` or `ERROR`.
+ * used once. The launcher first has to run `true`; one that fails or hangs is left out. The job itself never sees
+ * the two variables the launcher finds the user's service manager with. Prints `RUNNING|EXISTS <start> <deadline>`, `OTHER`, `NOTOOLS`, `NOTICKET` or `ERROR`.
  */
 const START_SCRIPT = READ_LINE + TRUSTED_DIR + READ_ENTRY + String.raw`umask 077
-root=$1; id=$2; secs=$3; attempt=$4; head=$5; kind=$6; tsecs=$7; shift 7
+root=$1; id=$2; secs=$3; attempt=$4; head=$5; kind=$6; tsecs=$7; launcher=$8; shift 8
 dir=$root/$id
 now=$(date +%s)
 fail() { cat >/dev/null 2>&1; echo "$1"; exit 0; }
 wrapper='d=$1; secs=$2; tmo=$3; shift 3
+unset XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
 trap '"'"'rm -f -- "$d/request" "$d/request.tmp"'"'"' EXIT
 { echo $$ >"$d/pid.tmp" && mv "$d/pid.tmp" "$d/pid"; } || exit 1
 exec <"$d/request" || exit 1
@@ -154,6 +167,7 @@ exec "$tmo" -s KILL "$secs" "$@"'
 tmo=
 for t in /usr/bin/timeout /bin/timeout; do [ -x "$t" ] && { tmo=$t; break; }; done
 [ -n "$tmo" ] || fail NOTOOLS
+if [ -n "$launcher" ] && ! "$tmo" -s KILL ${String(LAUNCHER_PROBE_SECONDS)} $launcher true >/dev/null 2>&1 </dev/null; then launcher=; fi
 mkdir -p -- "$root" 2>/dev/null || fail ERROR
 trusted "$root" || fail ERROR
 if mkdir -m 700 -- "$dir" 2>/dev/null; then
@@ -168,7 +182,7 @@ if mkdir -m 700 -- "$dir" 2>/dev/null; then
     rm -rf -- "$dir"; echo ERROR; exit 0
   fi
   trap - EXIT INT TERM HUP
-  setsid sh -c "$wrapper" fleet-review-job "$dir" "$secs" "$tmo" "$@" >/dev/null 2>&1 </dev/null &
+  setsid $launcher sh -c "$wrapper" fleet-review-job "$dir" "$secs" "$tmo" "$@" >/dev/null 2>&1 </dev/null &
   echo "RUNNING $now $deadline"
   exit 0
 fi
@@ -347,6 +361,16 @@ export interface DetachedReviewJobAdapterOptions {
   readonly cliArgv: readonly string[];
   readonly env?: Readonly<Record<string, string>>;
   readonly timeoutMs?: number;
+  /** Gives a job a process scope of its own, as words without spaces or shell patterns; absent, none. */
+  readonly launcherArgv?: readonly string[];
+}
+
+const LAUNCHER_WORD_PATTERN = /^[A-Za-z0-9/._=:@%+,-]+$/;
+
+/** The launcher as the start script splits it; null when a word would not survive the split. */
+function launcherWords(launcherArgv: readonly string[] | undefined): string | null {
+  const words = launcherArgv ?? [];
+  return words.every((word) => LAUNCHER_WORD_PATTERN.test(word)) ? words.join(' ') : null;
 }
 
 function hasControlCharacter(value: string): boolean {
@@ -520,12 +544,13 @@ export class DetachedReviewJobAdapter implements ReviewJobPort {
       const checked = checkedJob(job);
       if (typeof checked === 'string') return { outcome: 'refused', reason: checked };
       const dir = this.dirOf(checked.job.requestId);
-      if (dir === null || !validCliArgv(this.options.cliArgv)) return { outcome: 'refused', reason: 'invalid-job' };
+      const launcher = launcherWords(this.options.launcherArgv);
+      if (dir === null || launcher === null || !validCliArgv(this.options.cliArgv)) return { outcome: 'refused', reason: 'invalid-job' };
       const { requestId, attemptId, candidateHeadSha, kind, deadlineSeconds } = checked.job;
       const result = await this.executor.run(
         [
           'sh', '-c', START_SCRIPT, 'fleet-review-job-start', this.options.root, requestId, String(deadlineSeconds),
-          attemptId, candidateHeadSha, kind, String(DETACHED_REVIEW_TICKET_SECONDS), ...this.options.cliArgv,
+          attemptId, candidateHeadSha, kind, String(DETACHED_REVIEW_TICKET_SECONDS), launcher, ...this.options.cliArgv,
           'conductor', 'review-job', 'run', '--job', dir, '--request-id', requestId, '--attempt', attemptId,
           '--head', candidateHeadSha, '--kind', kind,
           '--digest', createHash('sha256').update(checked.input).digest('hex'),

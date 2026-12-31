@@ -15,6 +15,7 @@ import {
   formatReviewJobExit,
   parseReviewJobExitFields,
 } from '../DetachedReviewJobAdapter.adapter.js';
+import { AGY_LANE_JOB_DEFAULT_LAUNCHER } from '../DetachedAgyLaneJobs.helper.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import { withProcessTable, type ShownProcess } from './process-table-fake.js';
 
@@ -700,6 +701,45 @@ echo "$g ${born}" > "$7/reviewers.tmp"; mv "$7/reviewers.tmp" "$7/reviewers"; ex
       expect(groupAlive(group)).toBe(true);
     });
 
+    /** Rewrites the record of job 0 so that its deadline passed `seconds` ago. */
+    function deadlinePassed(seconds: number): void {
+      const deadline = nowSec() - seconds;
+      writeFileSync(join(dirOf(nth(0)), 'meta'), `${deadline - 1900} ${deadline} ${nth(0)} attempt-1 ${HEAD} code-review\n`);
+    }
+
+    it('waits for a group without its leader only until the grace after the deadline is over, and never signals it', async () => {
+      const group = await deadJobWithReviewer(`sh -c 'sleep 30 & sleep 0.6'`);
+      await until(() => existsSync(`/proc/${group}`), (alive) => !alive);
+      expect(await reserve(nth(1))).toEqual(RESERVED);
+      deadlinePassed(60);
+      expect((await adapter.status({ requestId: nth(0) })).state).toBe('running');
+      expect(await reserve(nth(2))).toEqual(FULL);
+      deadlinePassed(180);
+      expect((await adapter.status({ requestId: nth(0) })).state).toBe('timeout');
+      expect(await reserve(nth(2))).toEqual(RESERVED);
+      expect(groupAlive(group)).toBe(true);
+      expect(readdirSync(dirOf(nth(0))).filter((name) => name.startsWith('term-'))).toEqual([]);
+    });
+
+    it('past that grace still ends a reviewer that ignores TERM, but reads the job as timed out at once', async () => {
+      const group = await deadJobWithReviewer(fakeCli('deaf.sh', `trap '' TERM; while :; do sleep 0.1; done`));
+      deadlinePassed(180);
+      expect((await adapter.status({ requestId: nth(0) })).state).toBe('timeout');
+      expect(groupAlive(group)).toBe(true);
+      writeFileSync(join(dirOf(nth(0)), `term-${group}`), `${nowSec() - 60}\n`);
+      expect((await adapter.status({ requestId: nth(0) })).state).toBe('timeout');
+      await until(() => groupAlive(group), (alive) => !alive);
+      expect(groupAlive(group)).toBe(false);
+    });
+
+    it('past that grace never signals a recorded pid that now belongs to another process', async () => {
+      const group = await deadJobWithReviewer('sleep 30', '1');
+      deadlinePassed(180);
+      expect((await adapter.status({ requestId: nth(0) })).state).toBe('timeout');
+      expect(readdirSync(dirOf(nth(0))).filter((name) => name.startsWith('term-'))).toEqual([]);
+      expect(groupAlive(group)).toBe(true);
+    });
+
     it('waits for a held lock and takes over one whose holder is gone', async () => {
       await reserve(nth(0));
       const hold = (seconds: number): string => slot(`lock/${nowSec() - seconds}-1-${nth(9)}`);
@@ -734,6 +774,71 @@ echo "$g ${born}" > "$7/reviewers.tmp"; mv "$7/reviewers.tmp" "$7/reviewers"; ex
       await reserve(ID, 'seat with a name/and path');
       expect(readFileSync(slot(`ticket-${ID}`), 'utf8')).toMatch(new RegExp(`^\\d+ [0-9a-f]{16} ${ID}\\n$`));
     });
+  });
+
+  describe('the launcher that gives a job a process scope of its own', () => {
+    const ENV = { PATH: process.env.PATH ?? '/usr/bin:/bin', XDG_RUNTIME_DIR: '/run/user/none', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/none' };
+    function launchedWith(launcherArgv: readonly string[] | undefined, env: Record<string, string> = ENV): DetachedReviewJobAdapter {
+      const cli = fakeCli('dumper.sh', 'cat > "$7/stdin.copy"; env > "$7/env.tmp"; mv "$7/env.tmp" "$7/env.dump"; exec sleep 30');
+      const cliArgv = [cli, '--state-dir', join(base, 'state')];
+      return new DetachedReviewJobAdapter(new LocalExecutor(), { root, cliArgv, env, ...(launcherArgv === undefined ? {} : { launcherArgv }) });
+    }
+    /** The environment the job's CLI was started with, once it has started. */
+    async function jobEnvironment(): Promise<string> {
+      const dump = join(dirOf(), 'env.dump');
+      await until(() => existsSync(dump), (there) => there);
+      await started();
+      return readFileSync(dump, 'utf8');
+    }
+
+    it('starts the job through the launcher, once, and reads it as running', async () => {
+      const log = join(base, 'launched');
+      const launcher = fakeCli('launcher.sh', `[ "$1" = -- ] || exit 1; shift; echo "$1" >> ${log}; LAUNCHED=yes exec "$@"`);
+      const target = launchedWith([launcher, '--']);
+      expect((await startReserved(target, jobOf())).outcome).toBe('started');
+      expect(await jobEnvironment()).toContain('LAUNCHED=yes\n');
+      expect(readFileSync(log, 'utf8')).toBe('true\nsh\n');
+      expect(JSON.parse(readFileSync(join(dirOf(), 'stdin.copy'), 'utf8'))).toEqual(requestOf());
+      expect((await target.status({ requestId: ID })).state).toBe('running');
+    });
+
+    it.each([
+      ['is missing', () => ['/nonexistent/launcher']],
+      ['fails', () => [fakeCli('failing.sh', 'exit 1')]],
+      ['hangs', () => [fakeCli('hanging.sh', 'exec sleep 60')]],
+    ])('starts the job without a launcher that %s', async (_name, launcherOf) => {
+      const target = launchedWith(launcherOf());
+      expect((await startReserved(target, jobOf())).outcome).toBe('started');
+      expect(await jobEnvironment()).not.toContain('LAUNCHED');
+      expect((await target.status({ requestId: ID })).state).toBe('running');
+    }, 30_000);
+
+    it('keeps the variables that lead to the service manager from the job', async () => {
+      expect((await startReserved(launchedWith(undefined), jobOf())).outcome).toBe('started');
+      expect(await jobEnvironment()).not.toMatch(/XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS/);
+    });
+
+    it('refuses a launcher word that the shell would split or expand', async () => {
+      for (const word of ['a b', '*', '$HOME', '']) {
+        expect(await startReserved(launchedWith([word]), jobOf())).toEqual({ outcome: 'refused', reason: 'invalid-job' });
+      }
+      expect(existsSync(dirOf())).toBe(false);
+    });
+
+    it('runs the job outside the process scope of its starter where a user manager exists', async (ctx) => {
+      const env: Record<string, string> = { PATH: ENV.PATH };
+      const runtime = process.env.XDG_RUNTIME_DIR ?? `/run/user/${String(process.getuid?.())}`;
+      if (existsSync(`${runtime}/bus`)) env.XDG_RUNTIME_DIR = runtime;
+      const probe = await new LocalExecutor().run([...AGY_LANE_JOB_DEFAULT_LAUNCHER, 'true'], { env, timeoutMs: 4_000 });
+      if (probe.exitCode !== 0) {
+        process.stderr.write(`SKIP ${ctx.task.name}: no process scope can be started here\n`);
+        ctx.skip('no process scope can be started here');
+      }
+      expect((await startReserved(launchedWith(AGY_LANE_JOB_DEFAULT_LAUNCHER, env), jobOf())).outcome).toBe('started');
+      const jobGroup = readFileSync(`/proc/${await started()}/cgroup`, 'utf8');
+      expect(jobGroup).toContain('.scope');
+      expect(jobGroup).not.toBe(readFileSync('/proc/self/cgroup', 'utf8'));
+    }, 30_000);
   });
 
   describe('what the recorded process shows', () => {
