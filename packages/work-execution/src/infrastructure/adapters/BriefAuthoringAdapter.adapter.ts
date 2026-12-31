@@ -597,6 +597,7 @@ type SeatRun = Awaited<ReturnType<CommandExecutorPort['run']>>;
 function classifySeatRun(run: SeatRun | null, maxAnswerBytes: number): BriefAuthorSessionUnavailable | null {
   if (run === null) return 'session-failed';
   if (run.error !== undefined) {
+    if (run.errorCode === 'timeout' || run.errorCode === 'max-buffer') return 'session-timeout';
     return /timeout|maxBufferBytes/.test(run.error) ? 'session-timeout' : 'session-failed';
   }
   if (run.exitCode !== 0) return 'session-failed';
@@ -743,8 +744,12 @@ export class BriefAuthoringAdapter implements BriefAuthoringPort {
     }).catch(() => null);
     const refusal = classifySeatRun(run, maxAnswerBytes);
     if (refusal !== null || run === null) {
-      // A timed-out run whose command may still be alive holds its claim until the window lapses.
-      if (run === null || run.errorCode !== 'timeout' || run.commandEnded === true) {
+      // A timed-out or output-overrunning run whose command may still be alive holds its claim
+      // until the window lapses; the same refusal with the command ended releases it.
+      const keepClaim = run !== null && run.commandEnded !== true
+        && (run.errorCode === 'timeout' || run.errorCode === 'max-buffer'
+          || (run.errorCode === undefined && refusal === 'session-timeout'));
+      if (!keepClaim) {
         await this.releaseClaim(base, claimId);
       }
       return unavailable(refusal ?? 'session-failed');

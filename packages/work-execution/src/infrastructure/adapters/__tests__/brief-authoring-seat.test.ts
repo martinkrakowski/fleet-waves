@@ -151,7 +151,11 @@ describe('BriefAuthoringAdapter seat session', () => {
 
   it('a timed-out session is refused and leaves no answer behind', async () => {
     const s = await setup();
-    s.executor.seat = { exitCode: null, signal: 'SIGTERM', stdout: 'partial', stderr: '', error: 'command exceeded its 900000ms timeout and its process tree was killed' };
+    s.executor.seat = {
+      exitCode: null, signal: 'SIGTERM', stdout: 'partial', stderr: '',
+      error: 'command exceeded its 900000ms timeout and its process tree was killed',
+      errorCode: 'timeout', commandEnded: true,
+    };
     const result = await adapterFor(s.executor).authorBriefSession({ ...s.request, timeoutMs: 99_999_999 });
     expect(result).toEqual({ outcome: 'unavailable', reason: 'session-timeout' });
     expect(s.executor.seatCalls[0]?.options?.timeoutMs).toBe(3_600_000);
@@ -264,6 +268,51 @@ describe('BriefAuthoringAdapter seat session', () => {
       expect(next.seatCalls).toHaveLength(0);
       expect(await fs.readFile(path.join(s.briefsDir, `${STEM}.intent.json`), 'utf8')).toBe(intent);
     }
+  });
+
+  it('an output overrun keeps its claim unless the command ended, and releases it when it did', async () => {
+    for (const commandEnded of [undefined, true]) {
+      const s = await setup();
+      s.executor.seat = {
+        exitCode: null, signal: 'SIGKILL', stdout: '', stderr: '',
+        error: 'output limit exceeded', errorCode: 'max-buffer',
+        ...(commandEnded === undefined ? {} : { commandEnded }),
+      };
+      expect(await adapterFor(s.executor).authorBriefSession(s.request))
+        .toEqual({ outcome: 'unavailable', reason: 'session-timeout' });
+      const intentPath = path.join(s.briefsDir, `${STEM}.intent.json`);
+      if (commandEnded === true) {
+        await expect(fs.stat(intentPath)).rejects.toThrow();
+        s.executor.seat = { exitCode: 0, signal: null, stdout: 'AFTER', stderr: '' };
+        expect(await adapterFor(s.executor).authorBriefSession(s.request))
+          .toEqual({ outcome: 'answered', answer: 'AFTER' });
+        expect(s.executor.seatCalls).toHaveLength(2);
+      } else {
+        const intent = await fs.readFile(intentPath, 'utf8');
+        const next = new FakeExecutor();
+        expect(await adapterFor(next).authorBriefSession(s.request))
+          .toEqual({ outcome: 'unavailable', reason: 'session-failed' });
+        expect(next.seatCalls).toHaveLength(0);
+        expect(await fs.readFile(intentPath, 'utf8')).toBe(intent);
+      }
+    }
+  });
+
+  it('an uncoded timeout keeps its claim, so an immediate second call is refused', async () => {
+    const s = await setup();
+    s.executor.seat = {
+      exitCode: null, signal: null, stdout: '', stderr: '',
+      error: 'command timeout',
+    };
+    expect(await adapterFor(s.executor).authorBriefSession(s.request))
+      .toEqual({ outcome: 'unavailable', reason: 'session-timeout' });
+    const intentPath = path.join(s.briefsDir, `${STEM}.intent.json`);
+    const intent = await fs.readFile(intentPath, 'utf8');
+    const next = new FakeExecutor();
+    expect(await adapterFor(next).authorBriefSession(s.request))
+      .toEqual({ outcome: 'unavailable', reason: 'session-failed' });
+    expect(next.seatCalls).toHaveLength(0);
+    expect(await fs.readFile(intentPath, 'utf8')).toBe(intent);
   });
 
   it('the pinned-commit check runs git with no network, no hooks and no lazy fetch', async () => {
@@ -1220,6 +1269,46 @@ describe('BriefAuthoringAdapter claim ownership', () => {
     expect(before[2]).toBe('NEWER PROMPT');
     hold.release();
     expect(await running).toEqual({ outcome: 'answered', answer: 'NEWER' });
+  });
+
+  it('a failed checkout check beside a newer claim leaves the newer intent and answer untouched', async () => {
+    const s = await setup();
+    const late = await lapsedSession(s, 'checkout', 'LATE');
+    const newer = new FakeExecutor();
+    newer.seat = answering('NEWER');
+    expect(await adapterFor(newer).authorBriefSession({ ...s.request, prompt: 'NEWER PROMPT' }))
+      .toEqual({ outcome: 'answered', answer: 'NEWER' });
+    const before = await filesOfStem(s);
+    s.executor.head = 'd'.repeat(40);
+    late.release();
+    expect(await late.result).toEqual({ outcome: 'unavailable', reason: 'checkout-not-pinned' });
+    expect(await filesOfStem(s)).toEqual(before);
+    expect(before[0]).toBe('NEWER');
+    expect(before[2]).toBe('NEWER PROMPT');
+  });
+
+  it('a claim release that throws still resolves with the original refusal', async () => {
+    const cases = [
+      ['checkout-not-pinned', (s: Setup) => { s.executor.head = 'd'.repeat(40); }],
+      ['session-failed', (s: Setup) => { s.executor.seat = { exitCode: 1, signal: null, stdout: '', stderr: '' }; }],
+    ] as const;
+    for (const [reason, fail] of cases) {
+      const s = await setup();
+      fail(s);
+      const original = fs.rm.bind(fs);
+      const spy = vi.spyOn(fs, 'rm').mockImplementation(async (target, options) => {
+        if (String(target).endsWith(`${STEM}.prompt.md`)) {
+          throw new Error('injected removal failure');
+        }
+        return original(target, options);
+      });
+      try {
+        expect(await adapterFor(s.executor).authorBriefSession(s.request))
+          .toEqual({ outcome: 'unavailable', reason });
+      } finally {
+        spy.mockRestore();
+      }
+    }
   });
 
   it.each(LATE_OUTPUTS)('a late session with %s leaves a still running newer session its intent and prompt', async (_name, stdout) => {
