@@ -68,6 +68,18 @@ describe('live conductor policy.conductor.laneRepository wiring', () => {
     expect(liveSetting({ enabled: true })).toBe('worktree');
   });
 
+  it('hands the start the port that makes a lane repository', async () => {
+    liveSetting({ enabled: true, laneRepository: 'own' });
+    const { laneRepositoryPort } = startDeps[0] as StartLaneRunDependencies;
+    const lane = {
+      clonePath: '/srv/fleet/clone', worktreeRoot: '/srv/fleet/worktrees', worktreePath: '/srv/fleet/worktrees/lane',
+      branchName: 'fleet/lane', baseCommit: 'a'.repeat(40), repositoryAddress: 'https://example.invalid/project.git',
+      recordedHost: { kind: 'opencode', hostName: 'elsewhere', host: null, remotePort: 46000, agent: null, model: null, variant: null },
+    } as const;
+    expect(await laneRepositoryPort!.readLaneFolder(lane)).toEqual({ outcome: 'unknown', reason: 'host-unresolved' });
+    expect(await laneRepositoryPort!.createLaneRepository(lane)).toEqual({ outcome: 'unknown', reason: 'host-unresolved' });
+  });
+
   it('hands the advance the port that receives a lane result, and all that the receive step reads', async () => {
     liveSetting({ enabled: true });
     expect(advanceDeps).toHaveLength(1);
