@@ -715,6 +715,8 @@ export interface LaneRunFacts {
    * absent reads as false, so a test failure or an unreadable failure keeps the park.
    */
   readonly ciFixAvailable?: boolean;
+  /** A non-required quality check failed with no findings on the pull request's changed lines: enter `merging`. */
+  readonly ciQualityUnchangedPass?: boolean;
   /** CB41: as `ciFixAvailable`, but other checks of the head still run, so the choice waits for them; absent reads as false. */
   readonly ciFixPending?: boolean;
   /** When the run last entered `watching-ci` (the journal's time): the start of the `ciFixPending` wait; absent or null reads as unknown. */
@@ -803,7 +805,7 @@ export type LaneRunDecision =
   | { readonly kind: 'reconcile'; readonly step: LaneRunKeyStep; readonly key: string }
   | { readonly kind: 'cancel'; readonly key: string; readonly attemptId: string; readonly round: number;
       readonly seatIndex: number; readonly retry: number | null }
-  | { readonly kind: 'enter'; readonly to: LaneRunStateValue }
+  | { readonly kind: 'enter'; readonly to: LaneRunStateValue; readonly detail?: string }
   | { readonly kind: 'park'; readonly reason: LaneRunParkReason; readonly qualifier: string | null;
       readonly parkedFrom: LaneRunStateValue; readonly reasonCode?: 'uncertain';
       /** A fixed code that says more than the reason; journalled beside the park, never on the run record. */
@@ -1965,16 +1967,23 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
     if (facts.ci === 'passed') {
       return enter('merging');
     }
+    if (facts.ciQualityUnchangedPass === true) {
+      return { kind: 'enter', to: 'merging', detail: 'quality-check-no-findings-on-changed-lines' };
+    }
     const outcome = afterLaneRunFailure(record.round, 'ci', fixRoundLimit);
+    // CB41: a quality failure beside still-running checks waits for them in every round, up to the same limit.
+    if (facts.ciFixPending === true) {
+      if (!ciWaitLimitReached(facts.ciWatchedSinceIso, now)) {
+        return wait('ci-pending');
+      }
+      if (outcome.kind === 'park') {
+        // The other checks may never finish: the wait ends at the limit with the same park, and says why.
+        return { kind: 'park', reason: outcome.reason, qualifier: null, parkedFrom: facts.state, detail: CHECKS_DID_NOT_FINISH };
+      }
+    }
     // CB41: a quality-only CI failure after the review rounds are spent gets its own bounded CI-fix round
     // before the park; the `ci` result below is recorded at the last round and sends the run to `fixing`.
     if (outcome.kind === 'park' && facts.ciFixAvailable !== true) {
-      if (facts.ciFixPending === true) {
-        // The other checks may never finish: the wait ends at the limit with the same park, and says why.
-        return ciWaitLimitReached(facts.ciWatchedSinceIso, now)
-          ? { kind: 'park', reason: outcome.reason, qualifier: null, parkedFrom: facts.state, detail: CHECKS_DID_NOT_FINISH }
-          : wait('ci-pending');
-      }
       return park(outcome.reason, null);
     }
     const attempt = facts.attempt;

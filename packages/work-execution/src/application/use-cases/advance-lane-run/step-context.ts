@@ -171,6 +171,7 @@ export async function performEnter(ctx: AdvanceStepContext,
   from: LaneRunStateValue,
   to: LaneRunStateValue,
   request: AdvanceLaneRunRequest,
+  detail?: string,
 ): Promise<AdvanceLaneRunResult> {
   const settledOpenPr =
     record.parked !== null &&
@@ -195,7 +196,7 @@ export async function performEnter(ctx: AdvanceStepContext,
     // non-terminal run the next pass re-ends (the release is idempotent).
     await releaseWorkOrderAtEnd(ctx, record, to, request);
   }
-  const appended = await writeOrRefuse(parkedStop, 'journal-refused', () => appendConduct(ctx, request, to));
+  const appended = await writeOrRefuse(parkedStop, 'journal-refused', () => appendConduct(ctx, request, to, null, detail));
   if (!appended.ok) {
     return refusedResult(appended);
   }
@@ -1015,10 +1016,23 @@ export async function intentMintedIdOf(ctx: AdvanceStepContext, key: string): Pr
   return null;
 }
 
+/** Journal a plain detail beside a state entry on a control key of its own, like a park detail; advisory only. */
+async function recordStateEntryDetail(ctx: AdvanceStepContext, request: AdvanceLaneRunRequest, detail: string): Promise<void> {
+  try {
+    const built = laneRunParkLabelKey(request.runId, ctx.deps.newUlid());
+    if (built.ok && (await appendRunIntent(ctx, request, built.key, null)) === null) {
+      await appendRunResult(ctx, request, built.key, 'completed', null, detail);
+    }
+  } catch {
+    // The detail is advisory: the state entry stands without it.
+  }
+}
+
 export async function appendConduct(ctx: AdvanceStepContext,
   request: AdvanceLaneRunRequest,
   state: LaneRunStateValue,
   mode: ParkEscalationMode | typeof SEAT_ESCALATION_MODE | null = null,
+  detail?: string,
 ): Promise<WriteOutcome> {
   // FT2: the conduct entry is fenced like the intent and the result.
   const lease = request.lease;
@@ -1029,8 +1043,13 @@ export async function appendConduct(ctx: AdvanceStepContext,
     laneRunConductEntry(ctx.deps.newUlid(), request.runId, state, request.nowIso, mode),
     fence ?? undefined,
   );
-  return appended.outcome === 'appended' ? { ok: true }
-    : { ok: false, reason: 'journal-refused', journalRefusal: appended.reason, detail: appended.detail };
+  if (appended.outcome !== 'appended') {
+    return { ok: false, reason: 'journal-refused', journalRefusal: appended.reason, detail: appended.detail };
+  }
+  if (detail !== undefined) {
+    await recordStateEntryDetail(ctx, request, detail);
+  }
+  return { ok: true };
 }
 
 export async function saveOrRefuse(ctx: AdvanceStepContext, next: LaneRunRecord, request: AdvanceLaneRunRequest): Promise<WriteOutcome> {

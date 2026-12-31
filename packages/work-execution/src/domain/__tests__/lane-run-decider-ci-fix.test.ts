@@ -85,8 +85,9 @@ describe('CB41 CI-fix round in the decider', () => {
       }
     });
 
-    it('with a review round left takes that round at once, and with no such checks left the CI-fix round', () => {
-      expect(nextLaneRunAction(record(1), facts({ attempt: attemptFact({ round: 1 }), ...watchedFor(0) }), NOW)).toMatchObject({ kind: 'act', step: 'ci', round: 1 });
+    it('with a review round left waits for still-running checks, then takes that round, and with no such checks left the CI-fix round', () => {
+      expect(nextLaneRunAction(record(1), facts({ attempt: attemptFact({ round: 1 }), ...watchedFor(0) }), NOW)).toEqual({ kind: 'wait', reason: 'ci-pending' });
+      expect(nextLaneRunAction(record(1), facts({ attempt: attemptFact({ round: 1 }), ...watchedFor(LIMIT_MS) }), NOW)).toMatchObject({ kind: 'act', step: 'ci', round: 1 });
       expect(nextLaneRunAction(record(2), facts({ ...watchedFor(LIMIT_MS), ciFixPending: false, ciFixAvailable: true }), NOW)).toMatchObject({ kind: 'act', step: 'ci', round: 2 });
     });
   });
@@ -102,6 +103,42 @@ describe('CB41 CI-fix round in the decider', () => {
     expect(decision).toMatchObject({ kind: 'act', step: 'prepare', round: 2 });
     expect(nextLaneRunAction(record(2), facts({ state: 'fixing' }), NOW)).toMatchObject({
       kind: 'park', reason: 'blocker-after-round-2',
+    });
+  });
+});
+
+describe('quality-only CI failures whose findings lie outside the changed lines', () => {
+  const PASS = { kind: 'enter', to: 'merging', detail: 'quality-check-no-findings-on-changed-lines' } as const;
+  const LIMIT_MS = CI_SUITE_WAIT_LIMIT_MINUTES * 60_000;
+  const roundZero = () => record(0);
+  const roundZeroFacts = (over: Partial<LaneRunFacts> = {}) => facts({ attempt: attemptFact({ round: 0 }), ...over });
+  const watchedFor = (ms: number) => ({ ciFixPending: true, ciWatchedSinceIso: new Date(Date.parse(NOW) - ms).toISOString() });
+
+  it('enters merging with a plain detail in round 0 when a non-required quality check has no findings on changed lines', () => {
+    expect(nextLaneRunAction(roundZero(), roundZeroFacts({ ciQualityUnchangedPass: true }), NOW)).toEqual(PASS);
+    expect(nextLaneRunAction(record(2), facts({ ciQualityUnchangedPass: true }), NOW)).toEqual(PASS);
+  });
+
+  it('starts an ordinary ci fix round in round 0 when quality findings hit changed lines or another check failed', () => {
+    for (const over of [{}, { ciQualityUnchangedPass: false }, { ciFixAvailable: false }]) {
+      expect(nextLaneRunAction(roundZero(), roundZeroFacts(over), NOW)).toMatchObject({ kind: 'act', step: 'ci', round: 0 });
+    }
+  });
+
+  it('waits in round 0 while other checks still run after a non-required quality check fails with no findings on changed lines', () => {
+    expect(nextLaneRunAction(roundZero(), roundZeroFacts(watchedFor(0)), NOW)).toEqual({ kind: 'wait', reason: 'ci-pending' });
+    expect(nextLaneRunAction(roundZero(), roundZeroFacts(watchedFor(LIMIT_MS - 1)), NOW)).toEqual({ kind: 'wait', reason: 'ci-pending' });
+    // Past the wait limit the ordinary round proceeds so the run cannot wait forever.
+    expect(nextLaneRunAction(roundZero(), roundZeroFacts(watchedFor(LIMIT_MS)), NOW)).toMatchObject({ kind: 'act', step: 'ci', round: 0 });
+  });
+
+  it('keeps last-round ci-fix and park behavior unchanged when quality findings hit changed lines or are unreadable', () => {
+    expect(nextLaneRunAction(record(2), facts({ ciFixAvailable: true }), NOW)).toMatchObject({ kind: 'act', step: 'ci', round: 2 });
+    expect(nextLaneRunAction(record(2), facts(), NOW)).toEqual({
+      kind: 'park', reason: 'ci-failed-no-rounds', qualifier: null, parkedFrom: 'watching-ci',
+    });
+    expect(nextLaneRunAction(record(2), facts({ ciQualityUnchangedPass: false, ciFixAvailable: false }), NOW)).toEqual({
+      kind: 'park', reason: 'ci-failed-no-rounds', qualifier: null, parkedFrom: 'watching-ci',
     });
   });
 });
