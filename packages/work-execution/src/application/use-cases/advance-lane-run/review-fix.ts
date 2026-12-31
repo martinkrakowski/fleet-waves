@@ -22,7 +22,7 @@ import type { ReviewJobExit, ReviewJobPort, ReviewJobStatusResult } from '../../
 import type { AttemptRecord, AttemptRunnerRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import type { HandoverFinding, RenderHandoverBriefInput } from '../../../domain/lane-run-handover.js';
 import { withoutEditOnlyInstruction } from '../../../domain/edit-only-instruction.js';
-import { ciIssueFindingsOf, isRenderableHandoverPath, originalBriefOf, renderHandoverBrief } from '../../../domain/lane-run-handover.js';
+import { ciIssueFindingsOf, MAX_CI_ISSUE_FINDINGS, isRenderableHandoverPath, originalBriefOf, renderHandoverBrief } from '../../../domain/lane-run-handover.js';
 import { diffCheckRefusalOf } from '../../../domain/lane-diff-check.js';
 import { fixProofCommandsOf } from '../../../domain/fix-proof-commands.js';
 import type { FixProofCommands } from '../../../domain/fix-proof-commands.js';
@@ -3305,27 +3305,29 @@ async function fixPrepareGateReviewFindingsStep(
 /**
  * CB41: the brief of every fix round a CI failure opened lists what failed at that head, read through
  * `CiFailureDetailsPort`: the quality issues (rule, file, line, message) and the names of the other failed checks.
- * Bounded, screened text that is rendered as data and never executed. An empty list means the forge named nothing;
- * null means the question does not arise: the round has another cause, or the port is not wired.
+ * The issues take the places first, but one name always keeps a place; the renderer orders the list by file.
+ * Bounded, screened text that is rendered as data and never executed. An unwired port, a throw, an answer for
+ * another head or an empty one adds nothing, and the brief keeps its bare `ci-failed` fix.
  */
 async function fixPrepareCiIssuesStep(
   shared: FixPrepareWired,
   context: FixPrepareContext,
-): Promise<readonly HandoverFinding[] | null> {
+): Promise<readonly HandoverFinding[]> {
   const port = shared.ctx.deps.ciFailureDetails;
   if (port === undefined || context.failure.reasonCode !== 'ci-failed' || !isArtifactBearing(context.prior)) {
-    return null;
+    return [];
   }
   const headSha = context.prior.artifacts.headCommit;
   try {
-    const details = await port.readHeadCiFailureDetails({ headSha });
+    const details = await port.readHeadCiFailureDetails({ headSha, forFixRound: true });
     if (details.headSha !== headSha) {
       return [];
     }
     const failedChecks = (details.failedChecks ?? []).map((name) => (
       { rule: name, filePath: null, line: null, message: 'this check failed' }
     ));
-    return ciIssueFindingsOf([...failedChecks, ...details.issues]);
+    const issues = details.issues.slice(0, MAX_CI_ISSUE_FINDINGS - Math.min(failedChecks.length, 1));
+    return ciIssueFindingsOf([...issues, ...failedChecks]);
   } catch {
     return [];
   }
@@ -3671,10 +3673,6 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
     return gateFindings.result;
   }
   const ciIssues = await fixPrepareCiIssuesStep(wired, context);
-  if (ciIssues?.length === 0) {
-    // Nothing names what failed, so a round would only spend a seat; a resume reads the forge again.
-    return performPark(wired.ctx, wired.record, 'ci-unreadable', null, wired.gathered.facts.state, wired.request);
-  }
   // A gate failing only in unowned tests gets one round; a second such failure parks.
   const outside = context.failure.source === 'gate' && context.failure.reasonCode !== 'ci-failed'
     ? await outsideOwnedGateOf(wired.ctx, wired.record, context.prior, wired.gathered.attemptRecords)
@@ -3683,7 +3681,7 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
     return parkFailingOutsideOwned(wired.ctx, wired.record, outside.spent, wired.gathered.facts.state, wired.request);
   }
   const findings = relativeWorktreeFindingsOf(
-    [...review.value, ...gateFindings.value, ...(ciIssues ?? [])],
+    [...review.value, ...gateFindings.value, ...ciIssues],
     context.prior.worktreePath,
   );
   const proof = await fixPrepareProofCommandsStep(wired, context, verified.value.manifest, gate.value, findings);

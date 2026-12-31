@@ -22,10 +22,14 @@ export interface ReadHeadCiFailureDetailsRequest {
   /**
    * Optional pull request number. When it is a positive safe integer and the head reads
    * `quality-only` or `pending`, the answer also carries `qualityOnChangedLines` and
-   * `qualityCheckRequired`; otherwise both stay absent. Without it the read is the one a fix round makes:
-   * it lists what failed so far whatever the class, also while other checks of the head still run.
+   * `qualityCheckRequired`; otherwise both stay absent.
    */
   readonly pullRequestNumber?: number;
+  /**
+   * True for the read that prepares a fix round: the answer lists what failed so far whatever the class, also
+   * while other checks of the head still run, and carries no pull request fields. Absent for every other read.
+   */
+  readonly forFixRound?: true;
 }
 
 /** Whether any failing quality check annotates a line the pull request changed; `unknown` when unreadable. */
@@ -38,7 +42,7 @@ export interface HeadCiFailureDetails {
   readonly issues: readonly CiQualityIssue[];
   /**
    * The names of the failed checks that `issues` does not cover, at most `MAX_CI_FAILED_CHECKS`, bounded text and
-   * never an instruction. Present only on a read without a pull request number that found one.
+   * never an instruction. Present only on a `forFixRound` read that found one.
    */
   readonly failedChecks?: readonly string[];
   /** Present only when the request named a pull request and the class is `quality-only` or `pending`. */

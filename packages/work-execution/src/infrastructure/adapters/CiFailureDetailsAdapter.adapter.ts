@@ -8,7 +8,7 @@
  * cancelled, stale, timed-out or unreadable context, a failing status context, a truncated page or a context
  * not on the allowlist reads `unknown` (a complete failed non-allowlisted check run reads `other`), and either
  * parks as before.
- * A read without a pull request number lists what failed so far whatever the class: the issues of the failed quality
+ * A read for a fix round lists what failed so far whatever the class: the issues of the failed quality
  * checks and the names of the other red checks, both from the same rollup, also while other checks still run.
  * `rerunFailedJobsOnce` is the one write: it asks the forge to rerun the failed jobs of a completed first attempt.
  * When the request names a positive-integer pull request and the class is `quality-only` or `pending`, the answer
@@ -660,13 +660,26 @@ async function readRollup(
   return listed.exitCode === 0 ? contextsOf(listed.stdout) : { ok: false };
 }
 
-/** The names of the red contexts that are not a failed quality check: cleaned, without repeats, bounded. */
-function failedCheckNamesOf(contexts: readonly ContextFact[], isQuality: (context: ContextFact) => boolean): readonly string[] {
+/** The same calls, but a throw reads as a refused call, so what was already read is kept. */
+function refusingOnThrow(
+  runGh: (args: readonly string[], timeoutMs?: number) => Promise<GhInvocationResult>,
+): (args: readonly string[], timeoutMs?: number) => Promise<GhInvocationResult> {
+  return async (args, timeoutMs) => {
+    try {
+      return await runGh(args, timeoutMs);
+    } catch {
+      return { exitCode: 1, stdout: '', stderr: '' };
+    }
+  };
+}
+
+/** The names of the red contexts that are not a failed quality check: cleaned, without repeats, bounded; no field when there is none. */
+function failedChecksField(contexts: readonly ContextFact[], isQuality: (context: ContextFact) => boolean): { readonly failedChecks?: readonly string[] } {
   const names = contexts
     .filter((context) => context.red && !(context.failed && isQuality(context)))
     .map((context) => cleanText(context.name, MAX_RULE_CHARS))
     .filter((name) => name !== '');
-  return [...new Set(names)].slice(0, MAX_CI_FAILED_CHECKS);
+  return names.length > 0 ? { failedChecks: [...new Set(names)].slice(0, MAX_CI_FAILED_CHECKS) } : {};
 }
 
 /** The only failed conditions that rate the pull request's new code without annotating a line. */
@@ -984,7 +997,7 @@ async function rerunFirstAttempt(
 export class CiFailureDetailsAdapter implements CiFailureDetailsPort {
   constructor(private readonly options: CiFailureDetailsAdapterOptions = {}) {}
 
-  async readHeadCiFailureDetails({ headSha, pullRequestNumber }: ReadHeadCiFailureDetailsRequest): Promise<HeadCiFailureDetails> {
+  async readHeadCiFailureDetails({ headSha, pullRequestNumber, forFixRound }: ReadHeadCiFailureDetailsRequest): Promise<HeadCiFailureDetails> {
     const unknown: HeadCiFailureDetails = { headSha, failureClass: 'unknown', issues: [] };
     const { owner, repo, runGh } = this.options;
     if (!HEAD_PATTERN.test(headSha) || runGh === undefined || !isValidRepositorySegment(owner) || !isValidRepositorySegment(repo)) {
@@ -1006,10 +1019,9 @@ export class CiFailureDetailsAdapter implements CiFailureDetailsPort {
       }
       const classification = classifyContexts(read.contexts, isQuality);
       const failedQuality = read.contexts.filter((context) => context.failed && isQuality(context));
-      if (!asksAboutPullRequest) {
-        const failedChecks = failedCheckNamesOf(read.contexts, isQuality);
-        const issues = await collectQualityIssues(failedQuality, runGh, owner, repo, timeoutMs);
-        return { headSha, failureClass: classification, issues, ...(failedChecks.length > 0 ? { failedChecks } : {}) };
+      if (forFixRound === true) {
+        const issues = await collectQualityIssues(failedQuality, refusingOnThrow(runGh), owner, repo, timeoutMs);
+        return { headSha, failureClass: classification, issues, ...failedChecksField(read.contexts, isQuality) };
       }
       if (classification !== 'quality-only' && classification !== 'pending') {
         return { headSha, failureClass: classification, issues: [] };
@@ -1020,13 +1032,16 @@ export class CiFailureDetailsAdapter implements CiFailureDetailsPort {
           ? []
           : await collectQualityIssues(failedQuality, runGh, owner, repo, timeoutMs);
       classified = { classification, issues };
+      if (!asksAboutPullRequest) {
+        return { headSha, failureClass: classification, issues };
+      }
       if (pullRequest === null) {
         return { headSha, failureClass: classification, issues, qualityOnChangedLines: 'unknown', qualityCheckRequired: 'unknown' };
       }
       const qualityOnChangedLines = await qualityOnChangedLinesOf(failedQuality, runGh, owner, repo, pullRequest, timeoutMs);
       return { headSha, failureClass: classification, issues, qualityOnChangedLines, qualityCheckRequired: qualityCheckRequiredOf(failedQuality) };
     } catch {
-      if (classified !== null) {
+      if (classified !== null && asksAboutPullRequest) {
         return {
           headSha,
           failureClass: classified.classification,
