@@ -637,6 +637,11 @@ function endedDetail(recorded: AttemptRecord, gap: string | undefined): string {
   );
 }
 
+/** The stop reason of a runner that answered `runner-unavailable`: a missing model keeps its own name. */
+function unavailableStopReason(reason: string): StopReasonValue {
+  return reason === 'model-missing' ? 'model-missing' : 'runner-unavailable';
+}
+
 export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
   constructor(private readonly deps?: ReconcileAttemptDependencies) {}
 
@@ -1105,7 +1110,7 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
     const deps = this.deps!;
     const stopReason: StopReasonValue =
       result.outcome === 'runner-unavailable'
-        ? 'runner-unavailable'
+        ? unavailableStopReason(result.reason)
         : (result.reasonClass ?? classifyRunnerRefusal(result.reason));
     const checks = withGuardChecksHost(guardChecks, attempt.runner?.hostName ?? null);
     const cancelled: AttemptRecord = {
@@ -1302,7 +1307,7 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
     const deps = this.deps!;
     const stopReason: StopReasonValue =
       late.outcome === 'runner-unavailable'
-        ? 'runner-unavailable'
+        ? unavailableStopReason(late.reason)
         : (late.reasonClass ?? classifyRunnerRefusal(late.reason));
     const cancelled: AttemptRecord = {
       ...attempt,
