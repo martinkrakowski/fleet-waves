@@ -4,8 +4,6 @@ import {
   DEFAULT_GRANT_WARN_DAYS,
   MAX_GRANT_WARN_DAYS,
   evaluateGrantExpiries,
-  readStandingGrantSummaries,
-  validateStandingGrantSummary,
 } from '../grant-expiry.js';
 import type {
   GrantExpiryStatus,
@@ -145,11 +143,13 @@ describe('evaluateGrantExpiries', () => {
 
     expect(evaluateGrantExpiries(grants, 'not-a-clock')).toEqual({
       problem: 'invalid-clock',
+      unreadableCount: 0,
       rows: [],
       notices: [],
     });
     expect(evaluateGrantExpiries(grants, '')).toEqual({
       problem: 'invalid-clock',
+      unreadableCount: 0,
       rows: [],
       notices: [],
     });
@@ -157,6 +157,7 @@ describe('evaluateGrantExpiries', () => {
     for (const warnDays of [0, -1, MAX_GRANT_WARN_DAYS + 1, 7.5, Number.NaN]) {
       expect(evaluateGrantExpiries(grants, NOW, warnDays)).toEqual({
         problem: 'invalid-warn-days',
+        unreadableCount: 0,
         rows: [],
         notices: [],
       });
@@ -278,73 +279,38 @@ describe('evaluateGrantExpiries', () => {
     expect(evaluation.notices.map((notice) => notice.grantId)).toEqual(['g-zoned']);
     expect(evaluateGrantExpiries([zoned], '2026-12-31T00:00:00')).toEqual({
       problem: 'invalid-clock',
+      unreadableCount: 0,
       rows: [],
       notices: [],
     });
   });
 
-  it('the repository port validates a standing grant summary before malformed records reach the evaluator', () => {
-    const valid = grant();
-    const validation = validateStandingGrantSummary(valid);
-
-    expect(validation).toEqual({ ok: true, value: valid });
-    expect(validateStandingGrantSummary(null)).toEqual({
-      ok: false,
-      code: 'standing-grant-not-object',
-    });
-    expect(validateStandingGrantSummary({ ...valid, grantId: '' })).toEqual({
-      ok: false,
-      code: 'standing-grant-invalid-grant-id',
-    });
-    expect(validateStandingGrantSummary({ ...valid, scope: 42 })).toEqual({
-      ok: false,
-      code: 'standing-grant-invalid-scope',
-    });
-    expect(validateStandingGrantSummary({ ...valid, projectId: 7 })).toEqual({
-      ok: false,
-      code: 'standing-grant-invalid-project-id',
-    });
-    expect(validateStandingGrantSummary({ ...valid, expiresAtIso: 123 })).toEqual({
-      ok: false,
-      code: 'standing-grant-invalid-expires-at',
-    });
-    expect(validateStandingGrantSummary({ ...valid, revoked: 'yes' })).toEqual({
-      ok: false,
-      code: 'standing-grant-invalid-revoked',
-    });
-
-    const evaluation = evaluateGrantExpiries(
-      [valid, { ...valid, grantId: 'g-malformed', scope: undefined } as unknown as StandingGrantSummary],
-      NOW,
-    );
-    expect(evaluation.rows.map((row) => row.grantId)).toEqual(['g-1']);
-  });
-
-  it('hands the evaluator only the summaries the repository port read and validated', () => {
-    const records = [
-      grant({ grantId: 'g-1' }),
-      { ...grant({ grantId: 'g-2' }), scope: 42 },
-      { ...grant({ grantId: 'g-3' }), revoked: 'yes' },
+  it('counts records that are no grant instead of leaving them out silently', () => {
+    const getter = vi.fn(() => 'g-getter');
+    const withGetter: Record<string, unknown> = { ...grant() };
+    Object.defineProperty(withGetter, 'grantId', { enumerable: true, get: getter });
+    const damaged: readonly unknown[] = [
       null,
       'not-a-grant',
+      { ...grant(), grantId: '' },
+      { ...grant(), scope: 42 },
+      { ...grant(), projectId: 7 },
+      { ...grant(), expiresAtIso: 123 },
+      { ...grant(), revoked: 'yes' },
+      withGetter,
     ];
+    const evaluation = evaluateGrantExpiries([grant(), ...damaged] as readonly StandingGrantSummary[], NOW);
 
-    const summaries = readStandingGrantSummaries(records);
-
-    expect(summaries.map((summary) => summary.grantId)).toEqual(['g-1']);
-    const evaluation = evaluateGrantExpiries(summaries, NOW);
+    expect(evaluation.problem).toBeNull();
     expect(evaluation.rows.map((row) => row.grantId)).toEqual(['g-1']);
-  });
-
-  it('never runs a getter on a record the repository port reads', () => {
-    const getter = vi.fn(() => 'g-1');
-    const record: Record<string, unknown> = { ...grant() };
-    Object.defineProperty(record, 'grantId', { enumerable: true, get: getter });
-
-    const validation = validateStandingGrantSummary(record);
-
-    expect(validation).toEqual({ ok: false, code: 'standing-grant-invalid-grant-id' });
+    expect(evaluation.unreadableCount).toBe(damaged.length);
     expect(getter).not.toHaveBeenCalled();
+    expect(evaluateGrantExpiries({} as unknown as readonly StandingGrantSummary[], NOW)).toEqual({
+      problem: 'invalid-grants',
+      unreadableCount: 0,
+      rows: [],
+      notices: [],
+    });
   });
 
   it('carries no key path or key material in a row or a notice', () => {

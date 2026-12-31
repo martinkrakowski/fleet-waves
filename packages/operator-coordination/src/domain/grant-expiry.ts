@@ -7,11 +7,8 @@
  * notice key names the kind, the grant and the expiry, so a renewed grant
  * raises a new notice while a repeated run of one tick raises none.
  *
- * The boundary is the repository port's: `DecisionAuthorizationRepositoryPort`
- * reads the standing grants and hands the evaluator the summaries it
- * validated, through `readStandingGrantSummaries`. The evaluator judges those
- * summaries and nothing else. The port module itself arrives with the work
- * that lists the grants; this module holds the domain side of that contract.
+ * A record that is not a grant is left out of the rows and counted in
+ * `unreadableCount`, so a list of damaged records never reads as "no grants".
  *
  * Nothing here reads or names a private key: a row and a notice carry the
  * grant id, its scope, its project and its expiry, nothing else.
@@ -33,10 +30,7 @@ const MAX_TIMESTAMP_LENGTH = 64;
 /** An ISO time that names its zone; without one it would be read in the zone of the host. */
 const ZONED_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
 
-/**
- * One standing grant, as the repository port hands it over: the port reads the
- * records and validates each one, so a summary is already a valid record.
- */
+/** One standing grant, as its record says. */
 export interface StandingGrantSummary {
   readonly grantId: string;
   readonly scope: string;
@@ -45,88 +39,27 @@ export interface StandingGrantSummary {
   readonly revoked: boolean;
 }
 
-/**
- * Why a value is not a standing-grant summary: the refusal the repository port
- * reports for a record it cannot hand over.
- */
-export type StandingGrantSummaryErrorCode =
-  | 'standing-grant-not-object'
-  | 'standing-grant-invalid-grant-id'
-  | 'standing-grant-invalid-scope'
-  | 'standing-grant-invalid-project-id'
-  | 'standing-grant-invalid-expires-at'
-  | 'standing-grant-invalid-revoked';
-
-/** The outcome of the port's check on one record. */
-export type StandingGrantSummaryValidation =
-  | { readonly ok: true; readonly value: StandingGrantSummary }
-  | { readonly ok: false; readonly code: StandingGrantSummaryErrorCode };
-
-function invalidSummary(code: StandingGrantSummaryErrorCode): StandingGrantSummaryValidation {
-  return { ok: false, code };
-}
-
 function isNonEmptyText(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
 }
 
 /**
- * The check the repository port runs on every standing-grant record it reads.
- *
- * `DecisionAuthorizationRepositoryPort` owns this read: it validates a record
- * with this before it hands the summary over, so a malformed record never
- * reaches the domain core. The expiry stays a string here, so an expiry that
- * cannot be read still reaches the evaluator and is classified there as
- * `invalid`.
+ * The grant a record holds, or null when it is not one. Accessors are never
+ * run. An expiry that is no time stays a grant and is classified `invalid`.
  */
-export function validateStandingGrantSummary(raw: unknown): StandingGrantSummaryValidation {
+function readSummary(raw: unknown): StandingGrantSummary | null {
   let record: Record<string, unknown> | null;
   try {
     record = readPlainObjectLoose(raw);
   } catch {
-    return invalidSummary('standing-grant-not-object');
+    return null;
   }
-  if (record === null) {
-    return invalidSummary('standing-grant-not-object');
-  }
+  if (record === null) return null;
   const { grantId, scope, projectId, expiresAtIso, revoked } = record;
-  if (!isNonEmptyText(grantId)) {
-    return invalidSummary('standing-grant-invalid-grant-id');
-  }
-  if (!isNonEmptyText(scope)) {
-    return invalidSummary('standing-grant-invalid-scope');
-  }
-  if (projectId !== null && !isNonEmptyText(projectId)) {
-    return invalidSummary('standing-grant-invalid-project-id');
-  }
-  if (typeof expiresAtIso !== 'string') {
-    return invalidSummary('standing-grant-invalid-expires-at');
-  }
-  if (typeof revoked !== 'boolean') {
-    return invalidSummary('standing-grant-invalid-revoked');
-  }
-  return { ok: true, value: { grantId, scope, projectId, expiresAtIso, revoked } };
-}
-
-/**
- * The port's read: the validated summaries of the records it read. A record
- * that fails the check is left out, so the evaluator only ever judges a
- * summary the port stands behind.
- */
-export function readStandingGrantSummaries(
-  records: readonly unknown[],
-): readonly StandingGrantSummary[] {
-  const summaries: StandingGrantSummary[] = [];
-  if (!Array.isArray(records)) {
-    return summaries;
-  }
-  for (let index = 0; index < records.length; index += 1) {
-    const validated = validateStandingGrantSummary(records[index]);
-    if (validated.ok) {
-      summaries.push(validated.value);
-    }
-  }
-  return summaries;
+  if (!isNonEmptyText(grantId) || !isNonEmptyText(scope)) return null;
+  if (projectId !== null && !isNonEmptyText(projectId)) return null;
+  if (typeof expiresAtIso !== 'string' || typeof revoked !== 'boolean') return null;
+  return { grantId, scope, projectId, expiresAtIso, revoked };
 }
 
 /** What one grant says about the clock. */
@@ -156,7 +89,9 @@ export interface GrantExpiryNotice {
 /** What the evaluation says; `problem` is set when nothing could be judged. */
 export interface GrantExpiryEvaluation {
   /** Set when nothing could be judged; empty rows alone would read as "no grants". */
-  readonly problem: 'invalid-clock' | 'invalid-warn-days' | null;
+  readonly problem: 'invalid-clock' | 'invalid-warn-days' | 'invalid-grants' | null;
+  /** How many records were no grant and have no row. */
+  readonly unreadableCount: number;
   readonly rows: readonly GrantStatusRow[];
   readonly notices: readonly GrantExpiryNotice[];
 }
@@ -281,13 +216,15 @@ function strongerReading(candidate: GrantReading, current: GrantReading): boolea
   return candidate.notice !== null && current.notice === null;
 }
 
+function refused(problem: NonNullable<GrantExpiryEvaluation['problem']>): GrantExpiryEvaluation {
+  return { problem, unreadableCount: 0, rows: [], notices: [] };
+}
+
 /**
  * Classify standing grants against a clock and name the owner items they
  * deserve. Pure: no I/O, no clock reads of its own and never throws.
  *
- * The grants arrive through the repository port's read, so each one is a
- * summary the port validated; the same check runs again here, so a caller that
- * skipped the port still cannot make this throw.
+ * A record that is no grant is counted, not judged.
  */
 export function evaluateGrantExpiries(
   grants: readonly StandingGrantSummary[],
@@ -296,15 +233,23 @@ export function evaluateGrantExpiries(
 ): GrantExpiryEvaluation {
   const nowMs = parseTimestampMs(nowIso);
   if (nowMs === null) {
-    return { problem: 'invalid-clock', rows: [], notices: [] };
+    return refused('invalid-clock');
   }
   if (!Number.isSafeInteger(warnDays) || warnDays < 1 || warnDays > MAX_GRANT_WARN_DAYS) {
-    return { problem: 'invalid-warn-days', rows: [], notices: [] };
+    return refused('invalid-warn-days');
+  }
+  if (!Array.isArray(grants)) {
+    return refused('invalid-grants');
   }
 
   const readings = new Map<string, GrantReading>();
-  const summaries = readStandingGrantSummaries(Array.isArray(grants) ? grants : []);
-  for (const summary of summaries) {
+  let unreadableCount = 0;
+  for (const raw of grants as readonly unknown[]) {
+    const summary = readSummary(raw);
+    if (summary === null) {
+      unreadableCount += 1;
+      continue;
+    }
     const reading = readGrant(summary, nowMs, warnDays);
     const current = readings.get(reading.grantId);
     if (current === undefined || strongerReading(reading, current)) {
@@ -331,5 +276,5 @@ export function evaluateGrantExpiries(
       notices.push(reading.notice);
     }
   }
-  return { problem: null, rows, notices };
+  return { problem: null, unreadableCount, rows, notices };
 }
