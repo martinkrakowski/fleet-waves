@@ -1,9 +1,10 @@
 /**
  * PullStartLedgerFileAdapter implements PullStartLedgerPort with one file per job, `<stateDir>/pull-starts/<jobId>.json`,
  * and its outcome beside it. The intent file is created exclusively and flushed with its directory, so two processes
- * can never both record one job and a recorded job stays recorded.
+ * can never both record one job and a recorded job stays recorded. A `pull-starts` that is a link or no folder is refused,
+ * and so is an intent that could not be read back.
  */
-import { promises as fs } from 'node:fs';
+import { constants as fsConstants, promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { types } from 'node:util';
 
@@ -57,8 +58,34 @@ const INTENT = createCodec(
   { isProxy: types.isProxy },
 );
 
-async function syncDirectory(directory: string): Promise<void> {
-  const handle = await fs.open(directory, 'r');
+const DIRECTORY_FLAGS = fsConstants.O_RDONLY | fsConstants.O_DIRECTORY;
+const NEW_FILE_FLAGS =
+  fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW;
+
+/** The stored text of an intent, or `null` when `readIntent` would refuse it. */
+function intentText(job: PullStartJob, at: string): string | null {
+  if (!JOB_ID.test(job.jobId)) return null;
+  // Checked before serializing, because JSON has no text for a number that is not finite.
+  if (!Number.isSafeInteger(job.timeoutSeconds) || job.timeoutSeconds < 0) return null;
+  try {
+    const text = `${JSON.stringify({ ...job, at })}\n`;
+    return decodeJsonDocument(text, INTENT, { maxBytes: MAX_INTENT_BYTES }).ok ? text : null;
+  } catch {
+    return null;
+  }
+}
+
+/** True for a real folder: a link is not followed. `allowMissing` answers for a path that does not exist. */
+async function isPlainDirectory(directory: string, allowMissing: boolean): Promise<boolean> {
+  try {
+    return (await fs.lstat(directory)).isDirectory();
+  } catch (error) {
+    return allowMissing && (error as { code?: unknown } | null)?.code === 'ENOENT';
+  }
+}
+
+async function syncDirectory(directory: string, flags: number): Promise<void> {
+  const handle = await fs.open(directory, flags);
   try {
     await handle.sync();
   } finally {
@@ -77,26 +104,42 @@ export class PullStartLedgerFileAdapter implements PullStartLedgerPort {
   }
 
   async recordIntent(job: PullStartJob, at: string): Promise<PullStartIntentResult> {
-    if (!JOB_ID.test(job.jobId)) return 'failed';
+    const text = intentText(job, at);
+    if (text === null || !(await this.prepareDirectory())) return 'failed';
+    let handle: Awaited<ReturnType<typeof fs.open>>;
     try {
-      await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
-      const handle = await fs.open(path.join(this.directory, `${job.jobId}.json`), 'wx', 0o600);
+      handle = await fs.open(path.join(this.directory, `${job.jobId}.json`), NEW_FILE_FLAGS, 0o600);
+    } catch (error) {
+      return (error as { code?: unknown } | null)?.code === 'EEXIST' ? 'exists' : 'failed';
+    }
+    try {
       try {
-        await handle.writeFile(`${JSON.stringify({ ...job, at })}\n`);
+        await handle.writeFile(text);
         await handle.sync();
       } finally {
         await handle.close();
       }
-      await syncDirectory(this.directory);
-      await syncDirectory(this.options.stateDir);
+      await syncDirectory(this.directory, DIRECTORY_FLAGS | fsConstants.O_NOFOLLOW);
+      await syncDirectory(this.options.stateDir, DIRECTORY_FLAGS);
       return 'recorded';
-    } catch (error) {
-      return (error as { code?: unknown } | null)?.code === 'EEXIST' ? 'exists' : 'failed';
+    } catch {
+      return 'failed';
     }
   }
 
+  /** Creates the folder when it is missing; `false` when the path is, or became, anything but a real folder. */
+  private async prepareDirectory(): Promise<boolean> {
+    if (!(await isPlainDirectory(this.directory, true))) return false;
+    try {
+      await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
+    } catch {
+      return false;
+    }
+    return isPlainDirectory(this.directory, false);
+  }
+
   async readIntent(jobId: string): Promise<(PullStartJob & { readonly at: string }) | null> {
-    if (!JOB_ID.test(jobId)) return null;
+    if (!JOB_ID.test(jobId) || !(await isPlainDirectory(this.directory, false))) return null;
     try {
       const read = await readBoundedStoreBytes(
         path.join(this.directory, `${jobId}.json`),
@@ -111,7 +154,7 @@ export class PullStartLedgerFileAdapter implements PullStartLedgerPort {
   }
 
   async recordOutcome(jobId: string, record: PullStartOutcomeRecord): Promise<boolean> {
-    if (!JOB_ID.test(jobId)) return false;
+    if (!JOB_ID.test(jobId) || !(await isPlainDirectory(this.directory, true))) return false;
     try {
       await writeJsonAtomically(path.join(this.directory, `${jobId}.outcome.json`), record);
       return true;
