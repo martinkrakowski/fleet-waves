@@ -84,6 +84,9 @@ describe("GET /v1/progress route", () => {
   let baseUrl: string;
   let getHandler: EventHandler;
 
+  /** The route's documented bound on the raw query, in bytes. */
+  const ROUTE_MAX_RAW_QUERY_BYTES = 14 * 1024;
+
   beforeAll(async () => {
     getHandler = (await import("../../routes/v1/progress.get.js")).default;
   });
@@ -168,6 +171,30 @@ describe("GET /v1/progress route", () => {
     expect(absent.body.code).toBe("OK");
     expect(absent.body.result?.outcome).toBe("read");
     expect(absent.body.result?.progress?.featureSets).toEqual([]);
+  });
+
+  it("refuses a raw query over the byte bound before it is parsed", async () => {
+    await seedPlans([]);
+
+    const prefix = "projectIds=";
+    const overBound = `${prefix}${"x".repeat(ROUTE_MAX_RAW_QUERY_BYTES + 1 - prefix.length)}`;
+    expect(Buffer.byteLength(overBound, "utf8")).toBe(ROUTE_MAX_RAW_QUERY_BYTES + 1);
+    const refused = await get(`/v1/progress?${overBound}`);
+    expect(refused.status).toBe(413);
+    expect(refused.body.code).toBe("BAD_REQUEST");
+    expect(refused.body.result).toBeNull();
+    expect(typeof refused.body.operationId).toBe("string");
+    expect(refused.text).not.toContain("x".repeat(64));
+
+    const atBound = `${prefix}${"x".repeat(ROUTE_MAX_RAW_QUERY_BYTES - prefix.length)}`;
+    expect(Buffer.byteLength(atBound, "utf8")).toBe(ROUTE_MAX_RAW_QUERY_BYTES);
+    const answered = await get(`/v1/progress?${atBound}`);
+    expect(answered.status).toBe(200);
+    expect(answered.body.code).toBe("OK");
+    expect(answered.body.result).toEqual({
+      outcome: "rejected",
+      reason: "invalid-request",
+    });
   });
 
   it("returns typed refusal or error envelope on invalid query parameters or unconfigured state", async () => {
