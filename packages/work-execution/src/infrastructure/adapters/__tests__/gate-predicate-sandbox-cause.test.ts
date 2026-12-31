@@ -11,7 +11,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { GatePredicateAdapter } from '../GatePredicateAdapter.adapter.js';
 import type { CommandExecutorPort, CommandRunResult } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
-import type { GatePredicateResult } from '../../../application/ports/out/GatePredicatePort.out-port.js';
+import type { GateJobRecord, GatePredicateResult } from '../../../application/ports/out/GatePredicatePort.out-port.js';
 
 const HEAD = 'a'.repeat(40);
 const BASE = 'b'.repeat(40);
@@ -34,6 +34,10 @@ interface Setup {
   /** Absent uses a fixed path; `null` declares no gate slot. */
   readonly slotPath?: string | null;
   readonly detached?: boolean;
+  /** What git answers in place of a clean worktree at the head. */
+  readonly git?: (argv: readonly string[]) => CommandRunResult;
+  /** The jobs an earlier pass recorded; a pass adds its own. */
+  readonly jobs?: GateJobRecord[];
 }
 
 /** The result of the one gate command when every non-git call is answered by `answer`. */
@@ -42,7 +46,7 @@ async function commandResult(
   setup: Setup = {},
 ): Promise<GatePredicateResult> {
   const executor: CommandExecutorPort = {
-    run: async (argv, options) => (argv.includes('git') ? git(argv) : answer(argv, options?.input)),
+    run: async (argv, options) => (argv.includes('git') ? (setup.git ?? git)(argv) : answer(argv, options?.input)),
   };
   const { slotPath = '/gate-slot', detached = false } = setup;
   let now = NOW;
@@ -71,7 +75,7 @@ async function commandResult(
     candidateHeadSha: HEAD,
     allowedPathPrefixes: ['src'],
     spec: { commitRequired: true, diffCheck: true, commands: [{ argv: ['node', 'cmd.mjs'] }] },
-    ...(detached ? { jobKey: 'run-1', knownJobs: [], recordJob: async () => undefined } : {}),
+    ...(detached ? { jobKey: 'run-1', knownJobs: [...(setup.jobs ?? [])], recordJob: async (job: GateJobRecord) => { setup.jobs?.push(job); } } : {}),
   });
   if (result.outcome !== 'evaluated') throw new Error('expected an evaluated gate, got ' + result.outcome);
   const command = result.results.find((entry) => entry.kind === 'command');
@@ -85,7 +89,7 @@ const withStderr = (stderr: string, exitCode = 75, setup: Setup = {}): Promise<G
 const refusal = (text: string): string => `gate-sandbox:${text}\n${SLOT_LINE}\n`;
 
 /** A detached host where every job ends with exit 75 and the stderr that `stderrOf` gives for its role. */
-async function detachedResult(stderrOf: (role: string) => string): Promise<{ starts: string[]; command: GatePredicateResult }> {
+async function detachedResult(stderrOf: (role: string) => string, setup: Setup = {}): Promise<{ starts: string[]; command: GatePredicateResult }> {
   const starts: string[] = [];
   const keys = new Map<string, string>();
   const roleOf = (jobRef: string): string => jobRef.slice(jobRef.lastIndexOf('-') + 1);
@@ -103,10 +107,11 @@ async function detachedResult(stderrOf: (role: string) => string): Promise<{ sta
         return ran(0, '', `RUNNING ${T0} ${T0 + 60}\n`);
       }
       const ended = T0 + 5;
-      const mac = createHmac('sha256', keys.get(jobRef) ?? '').update(`${jobRef}|75|${ended}`).digest('hex');
+      const key = keys.get(jobRef) ?? setup.jobs?.find((job) => job.jobRef === jobRef)?.key ?? '';
+      const mac = createHmac('sha256', key).update(`${jobRef}|75|${ended}`).digest('hex');
       return ran(0, '', `FINISHED ${T0} ${ended} 75 ${ended} ${mac}\n`);
     },
-    { detached: true },
+    { ...setup, detached: true },
   );
   return { starts, command };
 }
@@ -233,5 +238,64 @@ describe('GatePredicateAdapter gate view start failure', () => {
       expect((await withStderr(refusal(` bad value ${text} given`))).detail).toBe(BARE);
     }
     expect((await withStderr(refusal(' password=hunter22 refused'))).detail).toBe(`${BARE}: password=<withheld> refused`);
+  });
+});
+
+describe('GatePredicateAdapter: the .git folder changed during a check', () => {
+  const CHANGED_LINE = 'gate-sandbox: no result, look at the .git folder before the next check';
+  const REASON = 'the .git folder of the worktree changed while the command ran';
+  const changed = `some output\ngate-sandbox: ${REASON}\n${CHANGED_LINE}\n`;
+  const RESULT = { verdict: 'unknown', exitCode: 75, cause: 'git-folder-changed', detail: REASON };
+
+  it('is unknown with the line before the last one as its detail, direct through a real slot program', async () => {
+    expect(await throughSlotProgram(`echo 'gate-sandbox: ${REASON}' >&2\necho '${CHANGED_LINE}' >&2\nexit 75\n`)).toMatchObject(RESULT);
+  });
+
+  it('is the same for a detached check, which is started once', async () => {
+    const { starts, command } = await detachedResult(() => changed);
+    expect(starts).toEqual(['c0']);
+    expect(command).toMatchObject(RESULT);
+  });
+
+  it('has a fixed detail when the wrapper gives no reason line or one that is withheld', async () => {
+    for (const before of ['', 'other text\n', `gate-sandbox: ghp_${'a'.repeat(36)}\n`]) {
+      expect(await withStderr(before + CHANGED_LINE + '\n')).toMatchObject({ ...RESULT, detail: 'the .git folder of the worktree changed' });
+    }
+  });
+
+  it('is the command\'s own failure with another exit code, with the line not last, or without a gate slot', async () => {
+    for (const result of [
+      await withStderr(changed, 1),
+      await withStderr(changed + 'more\n'),
+      await withStderr(changed, 75, { slotPath: null }),
+    ]) {
+      expect(result.verdict).toBe('fail');
+      expect(result.cause).toBeUndefined();
+    }
+  });
+
+  it('wins when the changed folder also fails the commit predicate of the pass that reads the job', async () => {
+    const jobs: GateJobRecord[] = [];
+    await detachedResult(() => changed, { jobs });
+    expect(jobs).toHaveLength(1);
+    const broken = { jobs, git: () => ran(128, 'fatal: not a git repository') };
+    const { starts, command } = await detachedResult(() => changed, broken);
+    expect(starts).toEqual([]);
+    expect(command).toMatchObject(RESULT);
+    // Any other end of the job leaves the commit predicate in charge.
+    expect((await detachedResult(() => 'exit\n', broken)).command.verdict).toBe('skipped');
+  });
+
+  it('is told for the install before the command, which then does not start', async () => {
+    const calls: string[] = [];
+    const command = await commandResult((argv) => {
+      if (argv.includes('/gate-slot')) {
+        calls.push(argv.includes('install') ? 'install' : 'command');
+        return ran(75, changed);
+      }
+      return ran(argv.some((part) => part.includes('.yarn-state.yml')) ? 1 : 0);
+    });
+    expect(calls).toEqual(['install']);
+    expect(command).toMatchObject(RESULT);
   });
 });
