@@ -294,7 +294,9 @@ describe('StopWhenRepositoryAdapter', () => {
     expect(saved).toHaveLength(1);
     expect(saved[0]).toEqual({ outcome: 'saved', record: { ...rule, claimedAtIso: T0 } });
     expect(refused).toEqual([{ outcome: 'refused', reason: 'already-claimed' }]);
-    expect(rawStoredRecords(dir)).toEqual([{ ...rule, claimedAtIso: T0 }]);
+    expect(rawStoredRecords(dir)).toEqual([
+      { ...rule, claimedAtIso: T0, claimExpiresAtIso: isoAt(DEFAULT_STOP_WHEN_CLAIM_TTL_MS) },
+    ]);
 
     const ttl = DEFAULT_STOP_WHEN_CLAIM_TTL_MS;
     expect(await adapter.claim('stop-race', isoAt(ttl - 1))).toEqual({
@@ -330,6 +332,45 @@ describe('StopWhenRepositoryAdapter', () => {
       outcome: 'saved',
       record: { ...rule, claimedAtIso: isoAt(1000) },
     });
+  });
+
+  it('keeps the original claim TTL when a retry asks for a shorter one', async () => {
+    const dir = tempDir();
+    const adapter = new StopWhenRepositoryAdapter({ stateDir: dir });
+    const rule = pendingRecord('stop-ttl');
+    expect(await adapter.add(rule)).toEqual({ outcome: 'saved', record: rule });
+    expect(
+      await adapter.claim('stop-ttl', T0, MAX_STOP_WHEN_CLAIM_TTL_MS),
+    ).toEqual({ outcome: 'saved', record: { ...rule, claimedAtIso: T0 } });
+
+    expect(await adapter.claim('stop-ttl', isoAt(1), 1)).toEqual({
+      outcome: 'refused',
+      reason: 'already-claimed',
+    });
+    expect(await adapter.claim('stop-ttl', isoAt(MAX_STOP_WHEN_CLAIM_TTL_MS - 1), 1)).toEqual({
+      outcome: 'refused',
+      reason: 'already-claimed',
+    });
+    const recoveredAt = isoAt(MAX_STOP_WHEN_CLAIM_TTL_MS);
+    expect(await adapter.claim('stop-ttl', recoveredAt, 1)).toEqual({
+      outcome: 'saved',
+      record: { ...rule, claimedAtIso: recoveredAt },
+    });
+  });
+
+  it('does not persist a null claimedAtIso when adding an unclaimed record', async () => {
+    const dir = tempDir();
+    const adapter = new StopWhenRepositoryAdapter({ stateDir: dir });
+    const rule = pendingRecord('stop-null-claim');
+    const withNullClaim = { ...rule, claimedAtIso: null };
+    const added = await adapter.add(withNullClaim);
+    expect(added).toEqual({ outcome: 'saved', record: rule });
+    if (added.outcome === 'saved') {
+      expect(Object.hasOwn(added.record, 'claimedAtIso')).toBe(false);
+    }
+    expect(Object.hasOwn(rawStoredRecords(dir)[0], 'claimedAtIso')).toBe(false);
+    expect(Object.hasOwn(rawStoredRecords(dir)[0], 'claimExpiresAtIso')).toBe(false);
+    expect(await adapter.list()).toEqual([rule]);
   });
 
   it('releases a claim only for the matching token and makes the rule immediately claimable', async () => {

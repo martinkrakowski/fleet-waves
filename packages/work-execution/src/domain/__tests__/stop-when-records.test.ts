@@ -209,5 +209,27 @@ describe('StopWhen record validation', () => {
       const result = readStopWhenRecord(validDriverRecord({ claimedAtIso }));
       expect(result.ok).toBe(false);
     }
+
+    const withExpiry = readStopWhenRecord(
+      validDriverRecord({
+        claimedAtIso: '2026-12-31T10:00:00.000Z',
+        claimExpiresAtIso: '2026-12-31T10:05:00.000Z',
+      }),
+    );
+    expect(withExpiry.ok).toBe(true);
+    if (withExpiry.ok) {
+      expect(withExpiry.record.claimExpiresAtIso).toBe('2026-12-31T10:05:00.000Z');
+    }
+    const invalidExpiries: unknown[] = [
+      validDriverRecord({ claimExpiresAtIso: '2026-12-31T10:05:00.000Z' }),
+      validDriverRecord({ claimedAtIso: null, claimExpiresAtIso: '2026-12-31T10:05:00.000Z' }),
+      validDriverRecord({
+        claimedAtIso: '2026-12-31T10:00:00.000Z',
+        claimExpiresAtIso: 'not-a-time',
+      }),
+    ];
+    for (const input of invalidExpiries) {
+      expect(readStopWhenRecord(input).ok).toBe(false);
+    }
   });
 });

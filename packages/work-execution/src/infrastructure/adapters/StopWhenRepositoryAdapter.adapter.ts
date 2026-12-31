@@ -62,7 +62,7 @@ function parseRecord(raw: unknown): StopWhenRecord | undefined {
   return result.ok ? result.record : undefined;
 }
 
-/** A copy with the optional claimedAtIso key absent, keeping the v1 stored format. */
+/** A copy with the optional claim keys absent, keeping the v1 stored format. */
 function withoutClaimKey(record: StopWhenRecord): StopWhenRecord {
   return {
     version: record.version,
@@ -73,6 +73,36 @@ function withoutClaimKey(record: StopWhenRecord): StopWhenRecord {
     createdAtIso: record.createdAtIso,
     firedAtIso: record.firedAtIso,
   };
+}
+
+/** A record without a live claim is stored without any claim key. */
+function withoutNullClaim(record: StopWhenRecord): StopWhenRecord {
+  return typeof record.claimedAtIso === 'string' ? record : withoutClaimKey(record);
+}
+
+/** Hide the internal claim expiry from values returned to callers. */
+function publicRecord(record: StopWhenRecord): StopWhenRecord {
+  if (record.claimExpiresAtIso === undefined) {
+    return record;
+  }
+  return {
+    version: record.version,
+    id: record.id,
+    target: record.target,
+    condition: record.condition,
+    state: record.state,
+    createdAtIso: record.createdAtIso,
+    firedAtIso: record.firedAtIso,
+    ...(record.claimedAtIso !== undefined ? { claimedAtIso: record.claimedAtIso } : {}),
+  };
+}
+
+/** Milliseconds a claim holds: its stored expiry, or the fallback TTL for legacy records. */
+function claimHoldMs(record: StopWhenRecord, fallbackTtlMs: number): number {
+  if (record.claimExpiresAtIso !== undefined && record.claimedAtIso != null) {
+    return Math.max(0, Date.parse(record.claimExpiresAtIso) - Date.parse(record.claimedAtIso));
+  }
+  return fallbackTtlMs;
 }
 
 function hasDuplicateIds(records: readonly StopWhenRecord[]): boolean {
@@ -147,7 +177,8 @@ export class StopWhenRepositoryAdapter implements StopWhenRepositoryPort {
   }
 
   async list(): Promise<readonly StopWhenRecord[]> {
-    return this.readRecordsFromDisk();
+    const records = await this.readRecordsFromDisk();
+    return records.map(publicRecord);
   }
 
   async add(record: StopWhenRecord): Promise<StopWhenWriteResult> {
@@ -158,7 +189,7 @@ export class StopWhenRepositoryAdapter implements StopWhenRepositoryPort {
     if (!parsed.ok) {
       return { outcome: 'refused', reason: 'invalid-record' };
     }
-    const valid = parsed.record;
+    const valid = withoutNullClaim(parsed.record);
     return this.withWriteLock(async () => {
       const records = await this.readRecordsFromDisk();
       const applied = applyAdd(records, valid);
@@ -190,10 +221,14 @@ export class StopWhenRepositoryAdapter implements StopWhenRepositoryPort {
     }
     return this.transitionPending(id, (current) => {
       const claimedAtIso = current.claimedAtIso;
-      if (claimedAtIso != null && Date.parse(nowIso) - Date.parse(claimedAtIso) < claimTtlMs) {
-        return { refusal: 'already-claimed' };
+      if (claimedAtIso != null) {
+        const holdMs = claimHoldMs(current, claimTtlMs);
+        if (Date.parse(nowIso) - Date.parse(claimedAtIso) < holdMs) {
+          return { refusal: 'already-claimed' };
+        }
       }
-      return { updated: { ...current, claimedAtIso: nowIso } };
+      const claimExpiresAtIso = new Date(Date.parse(nowIso) + claimTtlMs).toISOString();
+      return { updated: { ...current, claimedAtIso: nowIso, claimExpiresAtIso } };
     });
   }
 
@@ -230,12 +265,17 @@ export class StopWhenRepositoryAdapter implements StopWhenRepositoryPort {
     }
     return this.transitionPending(id, (current) => {
       const claimedAtIso = current.claimedAtIso;
-      if (
-        claimedAtIso != null &&
-        (nowIso === undefined ||
-          Date.parse(nowIso) - Date.parse(claimedAtIso) < DEFAULT_STOP_WHEN_CLAIM_TTL_MS)
-      ) {
-        return { refusal: 'already-claimed' };
+      if (claimedAtIso != null) {
+        const holdMs = Math.max(
+          DEFAULT_STOP_WHEN_CLAIM_TTL_MS,
+          claimHoldMs(current, DEFAULT_STOP_WHEN_CLAIM_TTL_MS),
+        );
+        if (
+          nowIso === undefined ||
+          Date.parse(nowIso) - Date.parse(claimedAtIso) < holdMs
+        ) {
+          return { refusal: 'already-claimed' };
+        }
       }
       return { updated: withoutClaimKey({ ...current, state: 'cancelled' }) };
     });
@@ -271,7 +311,7 @@ export class StopWhenRepositoryAdapter implements StopWhenRepositoryPort {
         position === index ? applied.updated : record,
       );
       await writeJsonAtomically(this.target, nextRecords);
-      return { outcome: 'saved', record: applied.updated };
+      return { outcome: 'saved', record: publicRecord(applied.updated) };
     });
   }
 
