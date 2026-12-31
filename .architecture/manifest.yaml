@@ -502,6 +502,7 @@ bounded_contexts:
           - RunConductorPassUseCase
           - StartLaneRunUseCase
           - SyncPlanDecisionsUseCase
+          - RunPeriodicForgeSyncUseCase
         ports:
           in:
             - RegisterWorkOrderPort
