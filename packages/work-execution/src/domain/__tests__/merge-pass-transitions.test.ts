@@ -261,6 +261,20 @@ describe('decideMergeTransition', () => {
     expect(decideMergeTransition(null as never, { entryId: id(1), expectedRevision: 1, next: parked, successor: null }).outcome).toBe('refused');
   });
 
+  it('moves the entry to the end when it is dropped or superseded and keeps its place for every other state', () => {
+    const other = entry({ entryId: id(3), pullRequest: 70 });
+    const last = entry({ entryId: id(4), pullRequest: 71 });
+    const idsAfter = (next: MergeQueueEntryRecord, successor: MergeQueueEntryRecord | null) => {
+      const decision = decideMergeTransition([stored, other, last], { entryId: id(1), expectedRevision: 1, next, successor });
+      return decision.outcome === 'applied' ? decision.entries.map((row) => row.entryId) : decision;
+    };
+    expect(idsAfter({ ...stored, state: 'dropped', reason: 'closed', revision: 2 }, null)).toEqual([id(3), id(4), id(1)]);
+    const built = buildSupersession(stored, HEAD_2, id(2));
+    if (!built.ok) throw new Error('fixture');
+    expect(idsAfter(built.predecessor, built.successor)).toEqual([id(3), id(4), id(1), id(2)]);
+    expect(idsAfter(parked, null)).toEqual([id(1), id(3), id(4)]);
+  });
+
   it('appends the successor with the superseded predecessor, once', () => {
     const built = buildSupersession(stored, HEAD_2, id(2));
     if (!built.ok) throw new Error('fixture');

@@ -162,7 +162,7 @@ describe('frozen brief placement', () => {
       },
     });
 
-    expect(calls).toEqual(['sh', 'git', 'git', 'sh', 'sh']);
+    expect(calls).toEqual(['sh', 'env', 'env', 'sh', 'sh']);
   });
 
   it('reads a brief only from a regular file', async () => {

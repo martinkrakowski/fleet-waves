@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { AttemptArtifactAdapterOptions, AttemptRecord, LaneClonePathOf } from "@fleet/work-execution";
+import type { AttemptArtifactAdapterOptions, AttemptRecord, LaneClonePathOf, WorkspaceAdapterOptions } from "@fleet/work-execution";
 
 const built = vi.hoisted(() => [] as unknown[]);
 const locators = vi.hoisted(() => [] as unknown[]);
+const workspaces = vi.hoisted(() => [] as unknown[]);
 
 vi.mock("@fleet/work-execution", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@fleet/work-execution")>();
@@ -19,7 +20,13 @@ vi.mock("@fleet/work-execution", async (importOriginal) => {
       locators.push(args[0]);
     }
   }
-  return { ...actual, AttemptArtifactAdapter: Recorded, AttemptReviewLocator: RecordedLocator };
+  class RecordedWorkspace extends actual.WorkspaceAdapter {
+    constructor(...args: ConstructorParameters<typeof actual.WorkspaceAdapter>) {
+      super(...args);
+      workspaces.push(args[0]);
+    }
+  }
+  return { ...actual, AttemptArtifactAdapter: Recorded, AttemptReviewLocator: RecordedLocator, WorkspaceAdapter: RecordedWorkspace };
 });
 
 import type { FleetInstallation } from "@fleet/installation";
@@ -34,6 +41,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   built.length = 0;
   locators.length = 0;
+  workspaces.length = 0;
 });
 
 const attempt = { id: "att-1", workOrderId: "wo-1", runner: { hostName: "lane-host" } } as unknown as AttemptRecord;
@@ -102,5 +110,14 @@ describe("the artifact reads of the API composition", () => {
     expect(byFolder).toHaveBeenCalledWith("/srv/lanes/one");
     expect(await source.clonePathOf(attempt)).toBe("/srv/clone");
     expect(inspect).toHaveBeenCalledWith({ projectId: "p-1" });
+  });
+});
+
+describe("the workspace of the API composition", () => {
+  it("gets the attempt records, which say what a lane folder is", async () => {
+    vi.spyOn(AttemptRepositoryAdapter.prototype, "listAttemptsByWorktreePath").mockResolvedValue([attempt]);
+    createConfiguredWorkComposition(undefined, {} as never);
+    expect(workspaces).toHaveLength(1);
+    expect(await (workspaces[0] as WorkspaceAdapterOptions).laneRecords!.listAttemptsByWorktreePath("/srv/lanes/one")).toEqual([attempt]);
   });
 });

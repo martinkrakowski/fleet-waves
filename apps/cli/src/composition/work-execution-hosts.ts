@@ -926,6 +926,7 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
     executor: roleExecutors.worktree,
     executorForRecordedHost: (recorded) => executorForHost.executorForRecordedHost(recorded),
     checkArtifactManifest: (request) => attemptArtifact.checkArtifactManifestForRemoval(request),
+    laneRecords: attemptRepository,
   });
   // Wraps the reviewed `ocm-run` runner subprocess. The bundled repository
   // script is the default; the worktree locator is resolved from the recorded
