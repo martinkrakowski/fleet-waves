@@ -9,6 +9,9 @@
 
 export type DaemonSchedulerAction = 'install' | 'show' | 'uninstall';
 
+/** Which scheduler unit pair the request manages (default: the daemon pair). */
+export type DaemonSchedulerUnit = 'daemon' | 'driver';
+
 /** The parsed `daemon` section facts used to render the units. */
 export interface DaemonSchedulerFacts {
   readonly nodePath: string;
@@ -32,6 +35,8 @@ export interface DaemonSchedulerFacts {
 export interface ManageDaemonSchedulerRequest {
   readonly action: DaemonSchedulerAction;
   readonly apply: boolean;
+  /** When omitted, the request manages the `daemon` unit pair. */
+  readonly unit?: DaemonSchedulerUnit;
   readonly daemon: DaemonSchedulerFacts;
 }
 
