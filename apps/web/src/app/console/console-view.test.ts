@@ -633,6 +633,53 @@ describe("the stream state", () => {
     }
   });
 
+  it("clears an unavailable target when a new tail row arrives for it", () => {
+    let state = opened(targets);
+    state = reduceConsoleState(state, control("unavailable", "attempt-1"), targets);
+    expect(state.runs).toEqual({ "attempt-1": "unavailable" });
+    // A row for the target clears it; the connection reads open again.
+    const cleared = reduceConsoleState(
+      state,
+      { type: "tail-row", attemptId: "attempt-1" },
+      targets,
+    );
+    expect(cleared.runs).toEqual({});
+    expect(cleared.phase).toBe("open");
+    // An id left out, or one the page does not follow, clears nothing.
+    expect(reduceConsoleState(state, { type: "tail-row" }, targets).runs).toEqual(state.runs);
+    expect(
+      reduceConsoleState(state, { type: "tail-row", attemptId: "stranger" }, targets).runs,
+    ).toEqual(state.runs);
+    // An ended target is never cleared.
+    const ended = reduceConsoleState(opened(targets), control("ended", "attempt-1"), targets);
+    expect(
+      reduceConsoleState(ended, { type: "tail-row", attemptId: "attempt-1" }, targets).runs,
+    ).toEqual(ended.runs);
+    // A still running target keeps its place, inherited keys included.
+    expect(
+      reduceConsoleState(opened(targets), { type: "tail-row", attemptId: "attempt-2" }, targets).runs,
+    ).toEqual({});
+    const inherited = ["toString", "__proto__"];
+    let own = opened(inherited);
+    own = reduceConsoleState(own, control("unavailable", "toString", "open-failed"), inherited);
+    expect(own.runs).toEqual({ toString: "unavailable" });
+    const gone = reduceConsoleState(own, { type: "tail-row", attemptId: "toString" }, inherited);
+    expect(Object.hasOwn(gone.runs, "toString")).toBe(false);
+    expect(Object.hasOwn(gone.runs, "__proto__")).toBe(false);
+    expect(typeof ({} as Record<string, unknown>).toString).toBe("function");
+    // While the connection is offline the run is cleared but the phase is not.
+    const offline = reduceConsoleState(cleared, { type: "stream-dropped" }, targets);
+    const again = reduceConsoleState(offline, control("unavailable", "attempt-1"), targets);
+    expect(
+      reduceConsoleState(again, { type: "tail-row", attemptId: "attempt-1" }, targets).phase,
+    ).toBe("offline");
+    // The line count still follows `following`.
+    const paused = { ...cleared, following: false, newLines: 0 };
+    expect(
+      reduceConsoleState(paused, { type: "tail-row", attemptId: "attempt-1" }, targets).newLines,
+    ).toBe(1);
+  });
+
   it("opens nothing without a target", () => {
     expect(buildTailStreamUrl([], null)).toBeNull();
     expect(readConsoleTargets(undefined)).toEqual({ ok: true, targets: [] });
