@@ -35,6 +35,7 @@ import type {
   InvariantSnapshotProbeResult,
 } from '../../application/ports/out/InvariantSnapshotPort.out-port.js';
 import { DetachedGateJobs, type BatchJobStatus, type DetachedGateJobsOptions } from './DetachedGateJobs.helper.js';
+import { LANE_BASE_REFS, laneKey } from './LaneRepositoryGit.helper.js';
 
 const UNAVAILABLE = Object.freeze({ unavailable: true as const });
 type Unavailable = typeof UNAVAILABLE;
@@ -151,6 +152,11 @@ export interface InvariantSnapshotAdapterOptions {
     readonly passTimings?: InvariantProbeReader;
     readonly seatChains?: InvariantProbeReader;
     readonly worktreeGc?: InvariantProbeReader;
+    /**
+     * The folders that the attempts' records call a lane repository, as a list of paths. git lists no such folder, so
+     * those whose base commit the clone still keeps are added to the worktree count. Absent adds none.
+     */
+    readonly ownLanePaths?: InvariantProbeReader;
     readonly activeRunsBacklog?: InvariantProbeReader;
     /** The approved work orders nothing will start, oldest wait first; an absent reader is unavailable. */
     readonly strandedWorkOrders?: InvariantProbeReader;
@@ -395,7 +401,7 @@ function resolveOptions(raw: unknown): ResolvedOptions | null {
     const readersRaw = own(raw, 'readers');
     if (readersRaw !== undefined) {
       if (!isPlain(readersRaw)) return null;
-      for (const key of ['gatingRuns', 'driverLease', 'haltMarker', 'journalIntegrity', 'creditBalance', 'seatStats', 'activeRunWorktrees', 'passTimings', 'seatChains', 'worktreeGc', 'activeRunsBacklog', 'strandedWorkOrders', 'gateRepeatFailures', 'premergePendingRuns', 'parkedRuns', 'defaultBranchCi', 'telemetryExport', 'scheduledJobs', 'advisoryAge', 'reviewerSilence']) {
+      for (const key of ['gatingRuns', 'driverLease', 'haltMarker', 'journalIntegrity', 'creditBalance', 'seatStats', 'activeRunWorktrees', 'passTimings', 'seatChains', 'worktreeGc', 'ownLanePaths', 'activeRunsBacklog', 'strandedWorkOrders', 'gateRepeatFailures', 'premergePendingRuns', 'parkedRuns', 'defaultBranchCi', 'telemetryExport', 'scheduledJobs', 'advisoryAge', 'reviewerSilence']) {
         const reader = own(readersRaw, key);
         if (reader !== undefined && typeof reader !== 'function') return null;
         readers[key] = reader as InvariantProbeReader | undefined;
@@ -692,7 +698,29 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
     }
   }
 
+  /** The lane repositories of the clone, by record; null when they cannot be counted. A clone without any is not asked. */
+  private async ownLanes(executor: CommandExecutorPort, o: ResolvedOptions, remainingMs: () => number): Promise<number | null> {
+    const reader = o.readers.ownLanePaths;
+    if (reader === undefined) return 0;
+    let paths: unknown;
+    try {
+      const ms = remainingMs();
+      if (ms <= 0) return null;
+      paths = await withDeadline(reader(ms), ms);
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(paths) || !paths.every((path) => typeof path === 'string')) return null;
+    if (paths.length === 0) return 0;
+    const argv = ['git', '--no-optional-locks', '-C', o.worktreeClonePath, 'for-each-ref', '--format=%(refname)', `${LANE_BASE_REFS}/`];
+    const refs = await this.run(executor, o, argv, remainingMs());
+    if (refs === null || (refs !== '' && !refs.endsWith('\n'))) return null;
+    const kept = new Set(refs.split('\n').map((ref) => ref.slice(ref.lastIndexOf('/') + 1)));
+    return [...new Set(paths)].filter((path) => kept.has(laneKey(path))).length;
+  }
+
   private async worktrees(o: ResolvedOptions, remainingMs: number): Promise<unknown> {
+    const deadlineMs = o.nowMs() + remainingMs;
     const wtExecutor = o.worktreeHostName === null ? o.executor : o.hostExecutors.get(o.worktreeHostName);
     if (wtExecutor === undefined) return UNAVAILABLE;
     const out = await this.run(
@@ -713,8 +741,10 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
     // A complete porcelain listing ends each stanza, the last included, with a blank line.
     // Every non-bare stanza carries a HEAD line; a truncated listing is unavailable, not a smaller pool.
     if (stanzas === 0 || heads > stanzas || heads < stanzas - (out.includes('\nbare') ? 1 : 0)) return UNAVAILABLE;
+    const ownLanes = await this.ownLanes(wtExecutor, o, () => deadlineMs - o.nowMs());
+    if (ownLanes === null) return UNAVAILABLE;
     // The first stanza is the main clone; the rest are pool worktrees.
-    return { available: o.worktreeLimit, active: Math.max(0, stanzas - 1) };
+    return { available: o.worktreeLimit, active: Math.max(0, stanzas - 1) + ownLanes };
   }
 
   private async disks(o: ResolvedOptions, remainingMs: number): Promise<unknown> {
