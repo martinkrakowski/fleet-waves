@@ -477,8 +477,12 @@ export async function sweepExtraRoots(input: ExtraRootsInput): Promise<ExtraRoot
     wouldRemove: [],
     refusedByCode: new Map(),
   };
-  for (const root of input.roots) {
-    await sweepOneRoot(input, root, input.records, state);
+  // Rotate the starting root by the hour, so a pass ended by the removal cap or the deadline never starves
+  // the roots that happen to be configured later; each pass still goes once around all of them.
+  const hour = Math.floor(input.nowMs / 3_600_000);
+  const startAt = input.roots.length === 0 ? 0 : ((hour % input.roots.length) + input.roots.length) % input.roots.length;
+  for (let visited = 0; visited < input.roots.length; visited += 1) {
+    await sweepOneRoot(input, input.roots[(startAt + visited) % input.roots.length] as ConductorReaperExtraRoot, input.records, state);
   }
   const refused = [...state.refusedByCode.values()].reduce((sum, n) => sum + n, 0);
   return {
