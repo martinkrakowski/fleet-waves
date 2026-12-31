@@ -19,6 +19,7 @@ import { renderPrBody } from '../../../domain/lane-run-pr-body.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
 import { decideStoredReviewOutcome } from '../../../domain/stored-review-outcome.js';
+import { gitFolderChangeDetail, isGitFolderChangeDetail } from '../../../domain/git-folder-change.js';
 import { laneRunMergeEnqueueFact } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
@@ -72,7 +73,7 @@ export interface AcceptanceFacts {
   /** KF-23: the accept retry ordinal at `head12`, or null when no retry is due. */
   readonly acceptanceRetry: number | null;
   /** AR1: why the head's acceptance was rejected; `review-findings` only for the review-blocked rejection. */
-  readonly acceptanceRejection: 'review-findings' | 'second-review-required' | 'review-owed' | 'slow-gate' | 'slow-gate-infra' | 'ci-owed' | 'other';
+  readonly acceptanceRejection: 'review-findings' | 'second-review-required' | 'review-owed' | 'slow-gate' | 'slow-gate-infra' | 'git-folder-changed' | 'ci-owed' | 'other';
   /** The accept retry ordinal of a `ci-owed` head that is on its pull request; null until then and otherwise. */
   readonly ciOwedAccept: number | null;
   /**
@@ -314,7 +315,7 @@ function acceptanceRejectionOf(
   entries: readonly LaneRunJournalEntryRecord[],
   runId: string,
   head12: string | null,
-): 'none' | 'review-findings' | 'second-review-required' | 'review-missing' | 'slow-gate' | 'slow-gate-infra' | 'ci-owed' | 'unclassified' {
+): 'none' | 'review-findings' | 'second-review-required' | 'review-missing' | 'slow-gate' | 'slow-gate-infra' | 'git-folder-changed' | 'ci-owed' | 'unclassified' {
   if (head12 === null) {
     return 'none';
   }
@@ -350,6 +351,9 @@ function acceptanceRejectionOf(
   }
   if (final.detail === SLOW_GATE_INFRA_DETAIL) {
     return 'slow-gate-infra';
+  }
+  if (isGitFolderChangeDetail(final.detail)) {
+    return 'git-folder-changed';
   }
   return final.detail === 'review-findings' ? 'review-findings' : 'unclassified';
 }
@@ -1367,7 +1371,7 @@ export async function acceptanceFactsOf(
   // never while halted. Every failed read parks as today (`other`).
   const rejectionRead = acceptanceRejectionOf(entries, record.runId, head12);
   let acceptanceRejection: AcceptanceFacts['acceptanceRejection'] = 'other';
-  if (rejectionRead === 'review-findings' || rejectionRead === 'second-review-required' || rejectionRead === 'slow-gate' || rejectionRead === 'slow-gate-infra' || rejectionRead === 'ci-owed') {
+  if (rejectionRead === 'review-findings' || rejectionRead === 'second-review-required' || rejectionRead === 'slow-gate' || rejectionRead === 'slow-gate-infra' || rejectionRead === 'git-folder-changed' || rejectionRead === 'ci-owed') {
     acceptanceRejection = rejectionRead;
   } else if (
     rejectionRead === 'unclassified' &&
@@ -1389,7 +1393,7 @@ export async function acceptanceFactsOf(
     state === 'accepting' && !halted && ctx.deps.gatePhases === true && latest !== null && latest.artifacts !== null &&
     acceptance === 'rejected' && (acceptanceRejection === 'slow-gate' || acceptanceRejection === 'slow-gate-infra')
       ? await slowGateRetryOf(ctx, record, entries, latest, head12)
-      : null;
+      : state === 'accepting' && !halted && acceptanceRejection === 'git-folder-changed' ? acceptanceRetry : null;
   const acceptIntents = head12 === null ? 0 : acceptIntentsOf(entries, record.runId, head12).acceptIntentsAtHead;
   const ciOwedAccept =
     state === 'accepting' && acceptanceRejection === 'ci-owed' && acceptIntents <= LANE_RUN_MAX_RETRY &&
@@ -1575,9 +1579,10 @@ async function runAcceptBody(
     return { outcome: 'waiting', reason: 'gate-pending' };
   }
   if (slow !== 'passed') {
-    const rejected = slow === 'failed' || slow === 'infra';
+    const changed = typeof slow === 'object' ? gitFolderChangeDetail(slow.gitFolderChanged) : null;
+    const rejected = slow === 'failed' || slow === 'infra' || changed !== null;
     const slowReason: LaneRunResultReasonCode = rejected ? 'acceptance-rejected' : 'acceptance-unknown';
-    const slowDetail = slow === 'failed' ? SLOW_GATE_REJECTION_DETAIL : slow === 'infra' ? SLOW_GATE_INFRA_DETAIL : null;
+    const slowDetail = slow === 'failed' ? SLOW_GATE_REJECTION_DETAIL : slow === 'infra' ? SLOW_GATE_INFRA_DETAIL : changed;
     const slowResult = rejected ? 'completed' : 'ambiguous';
     const slowRefusal = await appendRunResult(ctx, request, key, slowResult, slowReason, slowDetail);
     if (slowRefusal !== null) {
@@ -1717,7 +1722,7 @@ async function runSlowGatePhase(
   key: string,
   inCi: boolean,
   run: SlowRunKind,
-): Promise<'passed' | 'failed' | 'pending' | 'infra' | 'unknown'> {
+): Promise<'passed' | 'failed' | 'pending' | 'infra' | 'unknown' | { readonly gitFolderChanged: string }> {
   const gate = ctx.deps.evaluateAttemptGate;
   if (latest.artifacts === null) {
     return 'passed';
@@ -1749,6 +1754,9 @@ async function runSlowGatePhase(
     }
     if (verdict.verdict === 'failed') {
       return 'failed';
+    }
+    if (verdict.verdict === 'unknown' && typeof verdict.gitFolderChanged === 'string') {
+      return { gitFolderChanged: verdict.gitFolderChanged };
     }
     if (verdict.verdict === 'unknown' && (verdict as { refused?: unknown }).refused === undefined) {
       // The gate answered but gave no verdict (no slot, a killed command, an unreachable host): infrastructure,
