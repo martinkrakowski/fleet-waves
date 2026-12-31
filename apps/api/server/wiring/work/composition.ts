@@ -718,6 +718,7 @@ export function createConfiguredWorkComposition(
     legacyExecutor: roleExecutors.worktree,
   });
   const workspace = new WorkspaceAdapter({
+    laneRecords: attemptRepo,
     executor: roleExecutors.worktree,
     executorForRecordedHost: (recorded) => executorForHost.executorForRecordedHost(recorded),
   });
