@@ -702,7 +702,7 @@ $own/.git" ]'
   check 'own repository: a view without a result alone gives the slot line' 'refused && grep -qF "ended without a result" "$T/err"'
 
   # A stop during the last comparison. This copy of the wrapper waits there, so that the test can hit it.
-  sed "s|^same_git() {|&\n  [[ -z \$ended ]] \|\| { : > $T/comparing; while [[ -e $T/hold-compare ]]; do sleep 0.1; done; }|" "$W" > "$T/lib/view-waits"
+  sed "s|^same_git() {|&\n  [ -z \"\$ended\" ] \|\| { : > $T/comparing; while [ -e $T/hold-compare ]; do sleep 0.1; done; }|" "$W" > "$T/lib/view-waits"
   chmod 755 "$T/lib/view-waits"
   stopped() { # <command>: TERM arrives during the comparison after it
     rm -f "$T/comparing"; : > "$T/hold-compare"
