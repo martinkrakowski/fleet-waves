@@ -2935,6 +2935,23 @@ describe('the final extra-roots batch of a manual sweep', () => {
 
   it('skips the final extraRoots batch without removing folders when lease renewal fails or stop was requested', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
+    // (0) the same setup with a successful renewal and an uncapped extra pass leaves retrySoon unset,
+    // so the flag can only come from the skipped pass
+    const okDir = mkdtempSync(join(tmpdir(), 'gc-extra-ok-'));
+    try {
+      const host = extraHost();
+      const reap = vi.fn(async () => reaped([]));
+      const summary = await sweepInBatches({
+        runtime: runtimeWithRecords(reap), reaper: EXTRA_ROOTS, nowIso: () => NOW,
+        gate: await claimedGate(okDir), extraRootHost: host,
+      });
+      expect(reap).toHaveBeenCalledTimes(1);
+      expect(summary.extraRoots).toMatchObject({ outcome: 'completed', capped: false });
+      expect(summary.retrySoon).not.toBe(true);
+      expect(host.removed).toEqual(['/srv/wt/app/one']);
+    } finally {
+      rmSync(okDir, { recursive: true, force: true });
+    }
     // (a) the gate refuses the renewal made right before the final pass
     const leaseDir = mkdtempSync(join(tmpdir(), 'gc-extra-lease-'));
     try {
