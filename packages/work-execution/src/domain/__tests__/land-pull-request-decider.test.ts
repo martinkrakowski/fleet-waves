@@ -82,6 +82,24 @@ describe('decideLandPullRequest', () => {
         facts({ labels: ['tier:0'], receiptCheck: receipt({ tier: 0, outcome: 'missing' }) }),
         'missing-receipt',
       ],
+      [
+        'unrecognized receipt outcome',
+        facts({ receiptCheck: receipt({ outcome: 'stale' as unknown as LandReceiptCheck['outcome'] }) }),
+        'missing-receipt',
+      ],
+      [
+        'unrecognized receipt outcome never enqueues',
+        facts({
+          receiptCheck: receipt({ outcome: 'stale' as unknown as LandReceiptCheck['outcome'] }),
+          alreadyEnqueuedOnHead: false,
+        }),
+        'missing-receipt',
+      ],
+      [
+        'receipt judgement that is not an object',
+        facts({ receiptCheck: 'satisfied' as unknown as LandReceiptCheck }),
+        'missing-receipt',
+      ],
     ];
 
     for (const [name, input, reason] of cases) {

@@ -81,12 +81,15 @@ function readTierLabel(labels: readonly string[]): TierLabelRead {
 }
 
 function receiptRefusal(check: LandReceiptCheck | null, headSha: string, tier: 0 | 1 | 2): LandRefusalReason | null {
-  if (check === null || check.outcome === 'unknown') return 'missing-receipt';
+  if (check === null || typeof check !== 'object') return 'missing-receipt';
   if (typeof check.headSha !== 'string' || check.headSha.toLowerCase() !== headSha || check.tier !== tier) {
     return 'missing-receipt';
   }
   if (check.outcome === 'failed') return 'receipt-failed';
-  if (check.outcome === 'missing') return 'missing-receipt';
+  // Only a satisfied judgement about this head and tier goes on. Every other outcome,
+  // including a value the closed type does not name, is a judgement we cannot rely on
+  // and is refused like an unknown one.
+  if (check.outcome !== 'satisfied') return 'missing-receipt';
   return null;
 }
 
