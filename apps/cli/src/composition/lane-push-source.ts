@@ -1,7 +1,8 @@
 /**
  * Where a lane's recorded commit is read for a push: the project's clone on
  * the host that holds the worktree. A lane worktree shares the clone's object
- * store, so the clone has every commit the lane made.
+ * store, so the clone has every commit the lane made. Of a lane with a
+ * repository of its own the clone has the commits it received from it.
  *
  * `git upload-pack` serves a repository with that repository's own settings,
  * and the caller's `GIT_*` settings reach it neither over ssh nor on a local
@@ -79,13 +80,16 @@ async function commonDirAt(executor: CommandExecutorPort, path: string, what: st
 }
 
 /**
- * The clone is safe to read and the lane folder is one of its worktrees. Only
+ * The clone is safe to read and holds what the lane made: the lane folder is
+ * one of its worktrees, or, for a lane recorded as a repository of its own,
+ * `head` is the commit the record names as received into the clone. Only
  * reads; throws with the reason otherwise, before anything is fetched.
  */
-export async function assertLaneWorktreeOfClone(
+export async function assertCloneHoldsLaneHead(
   executor: CommandExecutorPort,
   clonePath: string,
-  worktreePath: string,
+  attempt: Pick<AttemptRecord, 'worktreePath' | 'laneFolder'>,
+  head: string,
 ): Promise<void> {
   if (!isCleanAbsolutePath(clonePath)) {
     throw new Error('Refusing to push: the recorded clone path is unusable');
@@ -98,7 +102,17 @@ export async function assertLaneWorktreeOfClone(
     throw new Error('Could not read the configuration of the recorded clone');
   }
   const cloneDir = await commonDirAt(executor, clonePath, 'the recorded clone');
-  if ((await commonDirAt(executor, worktreePath, 'the lane folder')) !== cloneDir) {
+  const laneDir = await commonDirAt(executor, attempt.worktreePath, 'the lane folder');
+  if (attempt.laneFolder?.form === 'own') {
+    if (laneDir === cloneDir) {
+      throw new Error('Refusing to push: the lane folder is not a repository of its own');
+    }
+    if (attempt.laneFolder.receivedHead !== head) {
+      throw new Error('Refusing to push: the recorded clone has not received this commit of the lane');
+    }
+    return;
+  }
+  if (laneDir !== cloneDir) {
     throw new Error('Refusing to push: the lane folder is not a worktree of the recorded clone');
   }
 }
