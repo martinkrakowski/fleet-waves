@@ -3,7 +3,7 @@
 import "./nitro-globals.js";
 
 import { createServer, type Server } from "node:http";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp, createRouter, toNodeListener, type EventHandler } from "h3";
@@ -191,5 +191,56 @@ describe("GET /v1/plans route", () => {
         reason: "projectId must be a valid project id",
       });
     }
+  });
+
+  it("answers not implemented, never an empty list, while the runtime is not configured", async () => {
+    configureFleetApiRuntime(null);
+
+    const unconfigured = await get("/v1/plans");
+
+    expect(unconfigured.status).toBe(501);
+    expect(unconfigured.body.code).toBe("NOT_IMPLEMENTED");
+    expect(unconfigured.body.result).toBeNull();
+    expect(unconfigured.text).not.toContain("LanePlanRepository");
+  });
+
+  it("answers an error without detail for a malformed plan store and leaves the file as it is", async () => {
+    const storePath = join(tempDir, "lane-plans.json");
+    const damaged = '{"plans": [ damaged-store-text';
+    writeFileSync(storePath, damaged);
+    configureFleetApiRuntime({ stateDir: tempDir });
+    const filesBefore = readdirSync(tempDir).sort();
+
+    const failed = await get("/v1/plans");
+
+    expect(failed.status).toBe(500);
+    expect(failed.body.code).toBe("INTERNAL_ERROR");
+    expect(failed.body.result).toBeNull();
+    expect(failed.text).not.toContain(tempDir);
+    expect(failed.text).not.toContain("damaged-store-text");
+    expect(readFileSync(storePath, "utf8")).toBe(damaged);
+    expect(readdirSync(tempDir).sort()).toEqual(filesBefore);
+  });
+
+  it("writes nothing while it reads", async () => {
+    await seedPlans([planRecord("proj-a", "plan-a")]);
+    const storePath = join(tempDir, "lane-plans.json");
+    const before = readFileSync(storePath, "utf8");
+    const filesBefore = readdirSync(tempDir).sort();
+
+    const read = await get("/v1/plans");
+
+    expect(read.body.result?.plans).toHaveLength(1);
+    expect(readFileSync(storePath, "utf8")).toBe(before);
+    expect(readdirSync(tempDir).sort()).toEqual(filesBefore);
+  });
+
+  it("returns 403 for a token without the read scope", async () => {
+    configurePresentedTokenResolver(() => ({ tokenId: "tok-other", scopes: ["operate"] }));
+
+    const denied = await get("/v1/plans");
+
+    expect(denied.status).toBe(403);
+    expect(denied.text).not.toContain("plans\":");
   });
 });

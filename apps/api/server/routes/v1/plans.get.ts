@@ -1,5 +1,6 @@
 import type { H3Event } from "h3";
 import { PLAN_PROJECT_ID_PATTERN } from "@fleet/work-execution";
+import { isFleetApiRuntimeConfigured } from "../../wiring/runtime";
 import { workComposition } from "../../wiring/work/composition";
 import { errorEnvelope, newOperationId, successEnvelope } from "../../wiring/operator/errors";
 import { readQueryRecord } from "../../wiring/http-input";
@@ -15,7 +16,8 @@ function hasUnknownQueryName(path: string): boolean {
 
 /**
  * GET /v1/plans: the read-only lane plans. `projectId` is the only accepted
- * query key; anything else is refused here before the repository is read.
+ * query key; anything else is refused here before the repository is read. An
+ * unconfigured runtime answers 501, never an empty list.
  */
 export default defineEventHandler(async (event: H3Event) => {
   const operationId = newOperationId();
@@ -39,6 +41,10 @@ export default defineEventHandler(async (event: H3Event) => {
         code: "invalid-request",
         reason: "projectId must be a valid project id",
       });
+    }
+    if (!isFleetApiRuntimeConfigured()) {
+      // Without a configured store "no plans" would be a made-up answer.
+      throw new Error("Not implemented: LanePlanRepository");
     }
     const plans = await workComposition().lanePlanReadOnlyRepo.listLanePlans(projectId);
     return successEnvelope(operationId, { outcome: "read", plans });
