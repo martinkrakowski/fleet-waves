@@ -1198,7 +1198,7 @@ describe('early oversize park after collect', () => {
       },
     };
     const before = await harness.runJournal.listForRun(RUN_ID);
-    await expect(nextPass({ ...harness.deps, runJournal })).rejects.toThrow('journal unreadable');
+    expect(await nextPass({ ...harness.deps, runJournal })).toEqual({ outcome: 'waiting', reason: 'facts-inconsistent' });
     expect(await harness.runJournal.listForRun(RUN_ID)).toEqual(before);
     expect(harness.gateRequests).toHaveLength(0);
     expect(await nextPass(harness.deps)).toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
