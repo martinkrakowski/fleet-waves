@@ -83,8 +83,13 @@ import type { RunMergePassPort, RunMergePassResult } from '../ports/in/RunMergeP
 import type { RefreshChainsPort, RefreshChainsResult } from '../ports/in/RefreshChainsPort.in-port.js';
 import type { SweepChainsPort, SweepChainsResult } from '../ports/in/SweepChainsPort.in-port.js';
 import { isKillallHalted, isKillallTrainPaused } from './chain-pass-halt.js';
+import type { SettleMergeQueueUseCase } from './SettleMergeQueueUseCase.use-case.js';
 
 const REPOSITORY_SEGMENT_PATTERN = /^[A-Za-z0-9_.-]{1,100}$/;
+/** Upper bound on one settlement call after a completed merge pass. */
+const SETTLEMENT_WINDOW_MS = 10_000;
+/** A merge pass entry carrying one of these reasons means the pass was halted: write nothing. */
+const HALT_ENTRY_REASON_CODES: ReadonlySet<string> = new Set(['halted', 'killall-train-paused']);
 
 /** Input bounds: a larger or sparse input is refused before any port is called. */
 const MAX_REPOSITORIES = 64;
@@ -132,6 +137,8 @@ export interface RunDaemonTickDependencies {
   /** Reads back the journal entries the merge passes appended, for the projection (plan §3.1). */
   readonly journal: Pick<LaneRunJournalPort, 'listForKey'>;
   readonly mergePass: RunMergePassPort;
+  /** Optional queue settlement after a completed merge pass; absent leaves the tick unchanged. */
+  readonly settleMergeQueue?: Pick<SettleMergeQueueUseCase, 'settleMergeQueue'>;
   /** The chain-refresh use case; absent registers no chain-refresh job (lane CO8). */
   readonly chainRefresh?: RefreshChainsPort;
   /**
@@ -158,6 +165,8 @@ export interface RunDaemonTickDependencies {
 
 export interface DaemonJobRegistryDependencies {
   readonly mergePass: RunMergePassPort;
+  /** Optional queue settlement after a completed merge pass; absent leaves the tick unchanged. */
+  readonly settleMergeQueue?: Pick<SettleMergeQueueUseCase, 'settleMergeQueue'>;
   /** The chain-refresh use case; absent registers no chain-refresh job (lane CO8). */
   readonly chainRefresh?: RefreshChainsPort;
   /**
@@ -174,6 +183,8 @@ export interface DaemonJobRegistryDependencies {
   readonly replanDigest?: DaemonJobPort;
   /** Confirms an operator halt before a halted chain-refresh refusal is recorded as skipped; absent = never skipped. */
   readonly halt?: Pick<ConductorHaltPort, 'read'>;
+  /** The registry clock, used to bound a settlement deadline; absent disables settlement. */
+  readonly clock?: () => string;
 }
 
 /** One journal key a merge pass reported as journalled, with the queue entry it acts on. */
@@ -390,6 +401,84 @@ function validStatusRecord(value: unknown): DaemonStatusRecord | null {
   return read.ok ? read.record : null;
 }
 
+const SETTLEMENT_REFUSED = Object.freeze({ outcome: 'refused' });
+
+/** True when any entry of a merge pass reports a halt or the killall train pause. */
+function mergePassHalted(result: RunMergePassResult): boolean {
+  if (!isRecord(result) || !Array.isArray(result.entries)) {
+    return false;
+  }
+  for (const entry of result.entries as readonly unknown[]) {
+    if (isRecord(entry) && typeof entry.reasonCode === 'string' && HALT_ENTRY_REASON_CODES.has(entry.reasonCode)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** A non-negative safe integer count, or 0 for anything else. */
+function settleCount(value: unknown): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+/** The reason code a settlement answer calls for; null means no reason code. */
+function settlementReasonCode(answer: unknown): string | null {
+  if (!isRecord(answer) || answer['outcome'] === 'refused') {
+    return 'queue-settle-refused';
+  }
+  const settled = settleCount(answer['settledMerged']) + settleCount(answer['settledClosed']);
+  return settled > 0 ? `queue-settled-${settled}` : null;
+}
+
+/** The settlement window: min(job deadline, clock + 10 s), or null when time cannot be read or is gone. */
+function settlementWindow(
+  jobDeadlineIso: string,
+  clock: () => string,
+): { readonly deadlineIso: string; readonly waitMs: number } | null {
+  try {
+    const nowMs = Date.parse(clock());
+    const jobDeadlineMs = Date.parse(jobDeadlineIso);
+    if (!Number.isFinite(nowMs) || !Number.isFinite(jobDeadlineMs) || jobDeadlineMs <= nowMs) {
+      return null;
+    }
+    const deadlineMs = Math.min(jobDeadlineMs, nowMs + SETTLEMENT_WINDOW_MS);
+    const deadlineIso = deadlineMs === jobDeadlineMs ? jobDeadlineIso : new Date(deadlineMs).toISOString();
+    return { deadlineIso, waitMs: deadlineMs - nowMs };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * One bounded settlement call after a completed merge pass, under the job's
+ * existing lease. Never throws; a refusal, a malformed or late answer yields
+ * `queue-settle-refused`, and an unreadable deadline yields no reason code.
+ */
+async function settleQueueForPass(
+  settle: Pick<SettleMergeQueueUseCase, 'settleMergeQueue'>,
+  repository: DaemonRepositoryRef,
+  jobDeadlineIso: string,
+  clock: () => string,
+): Promise<string | null> {
+  const window = settlementWindow(jobDeadlineIso, clock);
+  if (window === null) {
+    return null;
+  }
+  try {
+    const answer: unknown = await withTimeout<unknown>(
+      settle.settleMergeQueue({
+        repository: { owner: repository.owner, repo: repository.repo },
+        deadlineIso: window.deadlineIso,
+      }),
+      window.waitMs,
+      () => SETTLEMENT_REFUSED,
+    );
+    return settlementReasonCode(answer);
+  } catch {
+    return 'queue-settle-refused';
+  }
+}
+
 /** One merge-pass job instance: wraps the merge pass for one repository. */
 class MergePassJob implements DaemonJobPort {
   private reported: readonly JournalledKey[] = [];
@@ -399,6 +488,8 @@ class MergePassJob implements DaemonJobPort {
     private readonly mergePass: RunMergePassPort,
     readonly jobId: string,
     readonly leaseScope: string,
+    private readonly settleMergeQueue?: Pick<SettleMergeQueueUseCase, 'settleMergeQueue'>,
+    private readonly clock?: () => string,
   ) {}
 
   /** The journal keys the last pass reported as journalled; [] before a pass. */
@@ -416,7 +507,22 @@ class MergePassJob implements DaemonJobPort {
       deadlineIso: request.deadlineIso,
     });
     this.reported = journalledKeys(result);
-    return toDaemonJobOutcome(result);
+    const outcome = toDaemonJobOutcome(result);
+    if (
+      outcome.outcome !== 'completed' ||
+      this.settleMergeQueue === undefined ||
+      this.clock === undefined ||
+      mergePassHalted(result)
+    ) {
+      return outcome;
+    }
+    const reasonCode = await settleQueueForPass(
+      this.settleMergeQueue,
+      this.repository,
+      request.deadlineIso,
+      this.clock,
+    );
+    return reasonCode === null ? outcome : { ...outcome, reasonCode };
   }
 }
 
@@ -629,7 +735,16 @@ export class DaemonJobRegistry {
         continue;
       }
       seen.add(repository.repoDigest);
-      instances.push(new MergePassJob(repository, this.deps.mergePass, parsed.jobId, parsed.leaseScope));
+      instances.push(
+        new MergePassJob(
+          repository,
+          this.deps.mergePass,
+          parsed.jobId,
+          parsed.leaseScope,
+          this.deps.settleMergeQueue,
+          this.deps.clock,
+        ),
+      );
     }
     if (this.deps.chainRefreshMode === 'invalid') {
       const refreshSeen = new Set<string>();
@@ -922,7 +1037,9 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
       ...(this.deps.chainAttention !== undefined ? { chainAttention: this.deps.chainAttention } : {}),
       ...(this.deps.chainSweep !== undefined ? { chainSweep: this.deps.chainSweep } : {}),
       ...(this.deps.replanDigest !== undefined ? { replanDigest: this.deps.replanDigest } : {}),
+      ...(this.deps.settleMergeQueue !== undefined ? { settleMergeQueue: this.deps.settleMergeQueue } : {}),
       halt: this.deps.halt,
+      clock: ctx.clock,
     }).instances(request.repositories);
     const plan = await this.plan(ctx, jobs);
     await this.settle(ctx, plan.settleDelayMs);
