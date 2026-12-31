@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { JsonObject } from '@fleet/hostd-protocol';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { loadConfig, type ConfigLoadResult } from '../config.js';
 import { createGateListHandler, createGatePollHandler } from '../handlers/gate-read.js';
 import { createWorktreeInspectHandler } from '../handlers/worktree-inspect.js';
@@ -393,14 +393,14 @@ describe('gate.list handler', () => {
   it('returns entries with lowercase state filtered by key-hash prefix', async () => {
     const p1 = 'a1b2c3d4e5f6a7b8c9d0e1f2';
     const p2 = 'f2e1d0c9b8a7f6e5d4c3b2a1';
-    job(`${p1}-c1`, { meta: '10 20 run-1\n', pid: '1234\n' });
+    job(`${p1}-c1`, { meta: `10 ${FUTURE} run-1\n`, pid: '1234\n' });
     job(`${p1}-c2`, { meta: '11 21\n', 'timed-out': '' });
     job(`${p2}-install`, { meta: '12 22 -\n', exit: '0 99 macmac\n' });
     job('not-a-job', { meta: '13 23\n' });
     const outcome = await handler.handle({ prefixes: [p1] });
     fail(outcome);
     expect(outcome.result['entries']).toEqual([
-      { jobRef: `${p1}-c1`, state: 'died', start: 10, deadline: 20, runId: 'run-1' },
+      { jobRef: `${p1}-c1`, state: 'died', start: 10, deadline: FUTURE, runId: 'run-1' },
       { jobRef: `${p1}-c2`, state: 'timed-out', start: 11, deadline: 21, runId: null },
     ]);
     const all = await handler.handle({ prefixes: [] });
@@ -413,6 +413,75 @@ describe('gate.list handler', () => {
       (entry) => entry.jobRef === `${p2}-install`,
     );
     expect(finished).toEqual({ jobRef: `${p2}-install`, state: 'finished', start: 12, deadline: 22, runId: null });
+  });
+
+  it('at or past the deadline gate.list reports timed-out without writing a marker or signalling', async () => {
+    const root = tempDir('gate-list-deadline-');
+    const p = '0f1e2d3c4b5a69788796a5b4';
+    const jobDir = path.join(root, `${p}-c1`);
+    mkdirSync(jobDir, { recursive: true });
+    const deadline = Math.floor(Date.now() / 1000) + 2;
+    writeFileSync(path.join(jobDir, 'meta'), `${deadline - 100} ${deadline} run-1\n`);
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);', jobDir], { stdio: 'ignore' });
+    const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      writeFileSync(path.join(jobDir, 'pid'), `${child.pid}\n`);
+      const list = createGateListHandler({ config: configFor([], root) });
+      const entries = (outcome: { ok: true; result: JsonObject }): unknown =>
+        outcome.result['entries'];
+      clock.mockReturnValue(deadline * 1000 - 1);
+      const before = await list.handle({ prefixes: [] });
+      fail(before);
+      expect(entries(before)).toEqual([
+        { jobRef: `${p}-c1`, state: 'running', start: deadline - 100, deadline, runId: 'run-1' },
+      ]);
+      clock.mockReturnValue(deadline * 1000);
+      const at = await list.handle({ prefixes: [] });
+      fail(at);
+      expect(entries(at)).toEqual([
+        { jobRef: `${p}-c1`, state: 'timed-out', start: deadline - 100, deadline, runId: 'run-1' },
+      ]);
+      clock.mockReturnValue(deadline * 1000 + 60_000);
+      const past = await list.handle({ prefixes: [] });
+      fail(past);
+      expect(entries(past)).toEqual([
+        { jobRef: `${p}-c1`, state: 'timed-out', start: deadline - 100, deadline, runId: 'run-1' },
+      ]);
+    } finally {
+      clock.mockRestore();
+      kill.mockRestore();
+      child.kill('SIGKILL');
+    }
+    expect(existsSync(path.join(jobDir, 'timed-out'))).toBe(false);
+    // Nothing but an existence probe: no group is signalled and no process gets a signal.
+    expect(kill.mock.calls.filter(([pid, signal]) => pid < 0 || (signal !== undefined && signal !== 0))).toEqual([]);
+  });
+
+  it('past the deadline gate.list keeps finished, lost, and skipped entries intact', async () => {
+    const root = tempDir('gate-list-past-');
+    const p = '1a2b3c4d5e6f708192a3b4c5';
+    const finished = path.join(root, `${p}-c1`);
+    mkdirSync(finished, { recursive: true });
+    writeFileSync(path.join(finished, 'meta'), '10 20 run-1\n');
+    writeFileSync(path.join(finished, 'exit'), '0 99 macmac\n');
+    const lost = path.join(root, `${p}-c2`);
+    mkdirSync(lost, { recursive: true });
+    writeFileSync(path.join(lost, 'meta'), '10 20 run-1\n');
+    writeFileSync(path.join(lost, 'pid'), 'not-a-pid\n');
+    const skipped = path.join(root, `${p}-c3`);
+    mkdirSync(skipped, { recursive: true });
+    writeFileSync(path.join(skipped, 'meta'), '10 20 run-1\n');
+    const target = path.join(tempDir('gate-list-pid-target-'), 'pid');
+    writeFileSync(target, '4242\n');
+    symlinkSync(target, path.join(skipped, 'pid'));
+    const outcome = await createGateListHandler({ config: configFor([], root) }).handle({ prefixes: [] });
+    fail(outcome);
+    expect(outcome.result['entries']).toEqual([
+      { jobRef: `${p}-c1`, state: 'finished', start: 10, deadline: 20, runId: 'run-1' },
+      { jobRef: `${p}-c2`, state: 'lost', start: 10, deadline: 20, runId: 'run-1' },
+    ]);
+    expect(outcome.result['skipped']).toBe(1);
   });
 
   it('returns at most 512 entries', async () => {
