@@ -85,13 +85,13 @@ describe('INPUT_BOUNDARY_RULE', () => {
 
   it('keeps a shape gap of the named validator major while outside data reaches it, or may reach it, unchecked', () => {
     expect(lines[noLine]).toContain(
-      ' A named validator that lets a wrong shape through is one major finding if data from outside this process (one of those sources, or state another program wrote) reaches it unchecked or may: name the path or the step in doubt. A cast is no check. ',
+      ' A named validator that lets a wrong shape through is one major finding if data from outside this process (one of those sources, or state another program wrote) reaches it unchecked for that shape or may: name the path or the step in doubt. A cast is no check. ',
     );
   });
 
   it('makes that gap a nit only where every caller is typed code that passes no unchecked outside data', () => {
     expect(lines[noLine]).toMatch(
-      / Only if every caller is typed code of this repository and passes no such data unchecked is that gap a nit\.$/,
+      / Only if every caller is typed code of this repository and passes no such data unchecked for that shape is that gap a nit\.$/,
     );
     expect(INPUT_BOUNDARY_RULE.match(/\bnit\b/g)).toHaveLength(1);
   });
