@@ -177,6 +177,9 @@ describe("GET /v1/progress route", () => {
       "/v1/progress?projectIds=Bad!",
       "/v1/progress?projectIds=__proto__",
       "/v1/progress?projectIds=project-a&unknown=1",
+      "/v1/progress?projectIds=project-a&constructor=x",
+      "/v1/progress?projectIds=project-a&__proto__=x",
+      "/v1/progress?projectIds=project-a&prototype=x",
       "/v1/progress?projectIds=project-a&projectIds=bad%20id",
     ]) {
       const refused = await get(path);
