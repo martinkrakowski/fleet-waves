@@ -137,6 +137,11 @@ export interface WorktreeGcSummary {
     readonly unknown: number;
     /** Set when it stopped before the last project. */
     readonly stopped?: 'deadline' | 'lease-lost';
+    /**
+     * Why the pass could not decide, by closed reason code: counts only, never a path, a branch or a host.
+     * Absent when the pass had no unknown at all; its counts add up to `unknown`.
+     */
+    readonly unknownByCode?: Readonly<Record<string, number>>;
   } | WorktreeGcSkippedPass | null;
   /**
    * The orphan pass: registered worktrees no run, live attempt or reservation owns (the same classification and
@@ -305,6 +310,16 @@ function countRefusals(entries: readonly { readonly reason: string }[]): Record<
     counts.set(code, (counts.get(code) ?? 0) + 1);
   }
   return Object.fromEntries(counts);
+}
+
+/** The first code that carries something, or the fallback: a closed reason code, never an empty one. */
+function firstCode(fallback: string, ...codes: readonly (string | undefined)[]): string {
+  for (const code of codes) {
+    if (code !== undefined && code !== '') {
+      return code;
+    }
+  }
+  return fallback;
 }
 
 /** True when a pass result shows any run entering or repairing into a terminal state. */
@@ -1186,6 +1201,44 @@ async function sweepGateJobDirs(
   }
 }
 
+/**
+ * One project's reaper pass: what it reported, what it repaired, and the closed reason codes of what it could not
+ * decide (one per unknown). A pass that did not complete reports nothing it did not prove.
+ */
+async function sweepIdleProject(
+  runtime: FleetCliRuntime,
+  profile: { readonly projectId: string },
+  nowIso: string,
+  policy: ReaperPolicy,
+  hold: ((underlying: Promise<unknown>) => void) | undefined,
+): Promise<{
+  readonly reported: number;
+  readonly repaired: number;
+  readonly reasons: readonly { readonly reason: string }[];
+}> {
+  try {
+    const result = await withTimeout(
+      runtime.conductor.reapZombies.reapZombies({
+        projectId: profile.projectId,
+        nowIso,
+        policy,
+      }),
+      Math.max(1_000, (policy.passBudgetSeconds ?? 120) * 1000 + WORKTREE_GC_CALL_TIMEOUT_MS),
+      hold,
+    );
+    if (result.outcome !== 'completed') {
+      return { reported: 0, repaired: 0, reasons: [{ reason: firstCode(`reap-${result.outcome}`, result.reason) }] };
+    }
+    return {
+      reported: result.worktrees.filter((w) => w.report === 'merged-worktree').length,
+      repaired: result.repairs.filter((r) => r.kind === 'merged-worktree' && r.outcome === 'completed').length,
+      reasons: result.unknown.map((entry) => ({ reason: firstCode('unknown', entry.reason) })),
+    };
+  } catch (error) {
+    return { reported: 0, repaired: 0, reasons: [{ reason: `reap-threw:${sweepErrorCode(error)}` }] };
+  }
+}
+
 async function sweepIdleWorktrees(
   runtime: FleetCliRuntime,
   reaper: ResolvedConductorReaperPolicy,
@@ -1196,7 +1249,13 @@ async function sweepIdleWorktrees(
   hold: ((underlying: Promise<unknown>) => void) | undefined,
   renew?: () => Promise<boolean>,
 ): Promise<NonNullable<ReturnType<typeof idleRan>>> {
-  const totals: { projects: number; reported: number; repaired: number; unknown: number; stopped?: 'deadline' | 'lease-lost' } = { projects: 0, reported: 0, repaired: 0, unknown: 0 };
+  const totals: { projects: number; reported: number; repaired: number; unknown: number; stopped?: 'deadline' | 'lease-lost'; unknownByCode?: Readonly<Record<string, number>> } = { projects: 0, reported: 0, repaired: 0, unknown: 0 };
+  // One closed reason code per unknown count: a code only, never a path, a branch or a host.
+  const unknownReasons: { reason: string }[] = [];
+  const countUnknown = (reason: string): void => {
+    totals.unknown += 1;
+    unknownReasons.push({ reason });
+  };
   let profiles: readonly { readonly projectId: string }[] = [];
   try {
     const listed = await withTimeout(
@@ -1207,10 +1266,10 @@ async function sweepIdleWorktrees(
     if (listed.outcome === 'listed') {
       profiles = listed.profiles;
     } else {
-      totals.unknown += 1;
+      countUnknown(firstCode('list-profiles-refused', listed.reason));
     }
-  } catch {
-    totals.unknown += 1;
+  } catch (error) {
+    countUnknown(`list-profiles-threw:${sweepErrorCode(error)}`);
   }
   const basePolicy = reaperPolicyForSweep(reaper, dryRun);
   for (const profile of profiles) {
@@ -1219,12 +1278,12 @@ async function sweepIdleWorktrees(
       break;
     }
     if (deadlineAtMs !== undefined && Date.now() >= deadlineAtMs) {
-      totals.unknown += 1;
+      countUnknown('deadline');
       totals.stopped = 'deadline';
       break;
     }
     if (renew !== undefined && !(await renew())) {
-      totals.unknown += 1;
+      countUnknown('lease-lost');
       totals.stopped = 'lease-lost';
       break;
     }
@@ -1245,28 +1304,15 @@ async function sweepIdleWorktrees(
     };
     left = undefined;
     totals.projects += 1;
-    try {
-      const result = await withTimeout(
-        runtime.conductor.reapZombies.reapZombies({
-          projectId: profile.projectId,
-          nowIso,
-          policy,
-        }),
-        Math.max(1_000, (policy.passBudgetSeconds ?? 120) * 1000 + WORKTREE_GC_CALL_TIMEOUT_MS),
-        hold,
-      );
-      if (result.outcome !== 'completed') {
-        totals.unknown += 1;
-        continue;
-      }
-      totals.reported += result.worktrees.filter((w) => w.report === 'merged-worktree').length;
-      totals.repaired += result.repairs.filter(
-        (r) => r.kind === 'merged-worktree' && r.outcome === 'completed',
-      ).length;
-      totals.unknown += result.unknown.length;
-    } catch {
-      totals.unknown += 1;
+    const project = await sweepIdleProject(runtime, profile, nowIso, policy, hold);
+    totals.reported += project.reported;
+    totals.repaired += project.repaired;
+    for (const reason of project.reasons) {
+      countUnknown(reason.reason);
     }
+  }
+  if (totals.unknown > 0) {
+    totals.unknownByCode = countRefusals(unknownReasons);
   }
   return totals;
 }
@@ -1723,7 +1769,7 @@ export class WorktreeGcGate {
 }
 
 /** The idle pass's counts, or null when it did not run. */
-export function idleRan(idle: WorktreeGcSummary['idleWorktrees']): { readonly projects: number; readonly reported: number; readonly repaired: number; readonly unknown: number; readonly stopped?: 'deadline' | 'lease-lost' } | null {
+export function idleRan(idle: WorktreeGcSummary['idleWorktrees']): { readonly projects: number; readonly reported: number; readonly repaired: number; readonly unknown: number; readonly stopped?: 'deadline' | 'lease-lost'; readonly unknownByCode?: Readonly<Record<string, number>> } | null {
   return idle === null || 'outcome' in idle ? null : idle;
 }
 
@@ -1767,7 +1813,7 @@ export type WorktreeGcDecision =
       readonly skipped: number;
       readonly refused: number;
       readonly capped: boolean;
-      readonly idle: 'disabled' | 'not-run' | { readonly skipped: WorktreeGcSkippedPass['reason'] } | { readonly repaired: number; readonly unknown: number };
+      readonly idle: 'disabled' | 'not-run' | { readonly skipped: WorktreeGcSkippedPass['reason'] } | { readonly repaired: number; readonly unknown: number; readonly unknownByCode?: Readonly<Record<string, number>> };
       readonly gateJobs: 'not-run' | { readonly removed: number; readonly keptLive: number; readonly keptYoung: number; readonly keptNoExit: number; readonly refused: number; readonly capped: boolean; readonly hostsFailed: number; readonly cursorUnsaved?: number } | { readonly unknown: string } | { readonly skipped: WorktreeGcSkippedPass['reason'] };
       readonly problem?: string;
       readonly refusedByCode?: Readonly<Record<string, number>>;
@@ -1792,7 +1838,13 @@ export function decisionOfSummary(summary: WorktreeGcSummary | null, reaperEnabl
         : ('disabled' as const)
       : 'outcome' in summary.idleWorktrees
         ? { skipped: summary.idleWorktrees.reason }
-        : { repaired: summary.idleWorktrees.repaired, unknown: summary.idleWorktrees.unknown };
+        : {
+            repaired: summary.idleWorktrees.repaired,
+            unknown: summary.idleWorktrees.unknown,
+            ...(summary.idleWorktrees.unknownByCode !== undefined
+              ? { unknownByCode: summary.idleWorktrees.unknownByCode }
+              : {}),
+          };
   const o = summary.orphanWorktrees ?? null;
   const orphans =
     o === null

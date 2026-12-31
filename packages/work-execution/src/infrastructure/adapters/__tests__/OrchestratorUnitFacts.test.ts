@@ -729,4 +729,191 @@ describe('readUnitFacts', () => {
       await fs.rm(briefs, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it('separates briefs, receipts, dependencies, and orders when two plans share a lane id', async () => {
+    const flatBriefs = path.join(root, 'briefs');
+    const flatReceipts = path.join(root, 'fable-receipts');
+    await fs.mkdir(flatBriefs, { recursive: true });
+    await fs.mkdir(flatReceipts, { recursive: true });
+    await fs.writeFile(path.join(flatBriefs, 'lane-shared.dispatch.md'), DISPATCH);
+    await fs.writeFile(path.join(flatBriefs, 'lane-shared.notes.md'), notesText({ title: 'Decoy flat title', tier: '0', depends: 'none' }));
+    await fs.writeFile(path.join(flatBriefs, 'lane-shared.HELD'), '');
+    await fs.writeFile(path.join(flatReceipts, 'lane-shared.receipt'), 'not a valid receipt\n');
+
+    const scopeA = { projectId: 'proj-a', planId: 'plan-1' };
+    const scopeB = { projectId: 'proj-b', planId: 'plan-2' };
+    const dispatchA = '# Plan A dispatch\n';
+    const dispatchB = '# Plan B dispatch\n';
+    const notesA = notesText({ title: 'Plan A title', tier: '1', depends: 'lane-dep', owned: 'packages/a' });
+    const notesB = notesText({ title: 'Plan B title', tier: '2', depends: 'lane-dep', owned: 'packages/b' });
+    const briefsA = path.join(flatBriefs, scopeA.projectId, scopeA.planId);
+    const briefsB = path.join(flatBriefs, scopeB.projectId, scopeB.planId);
+    const receiptsA = path.join(flatReceipts, scopeA.projectId, scopeA.planId);
+    const receiptsB = path.join(flatReceipts, scopeB.projectId, scopeB.planId);
+    await fs.mkdir(briefsA, { recursive: true });
+    await fs.mkdir(briefsB, { recursive: true });
+    await fs.mkdir(receiptsA, { recursive: true });
+    await fs.mkdir(receiptsB, { recursive: true });
+    await fs.writeFile(path.join(briefsA, 'lane-shared.dispatch.md'), dispatchA);
+    await fs.writeFile(path.join(briefsA, 'lane-shared.notes.md'), notesA);
+    await fs.writeFile(path.join(briefsA, 'lane-shared.HELD'), '');
+    await fs.writeFile(path.join(briefsA, 'lane-dep.dispatch.md'), dispatchA);
+    await fs.writeFile(path.join(briefsA, 'lane-dep.notes.md'), notesText({ title: 'Plan A dependency', tier: '1', depends: 'none' }));
+    await fs.writeFile(path.join(briefsB, 'lane-shared.dispatch.md'), dispatchB);
+    await fs.writeFile(path.join(briefsB, 'lane-shared.notes.md'), notesB);
+    await fs.writeFile(path.join(briefsB, 'lane-dep.dispatch.md'), dispatchB);
+    await fs.writeFile(path.join(briefsB, 'lane-dep.notes.md'), notesText({ title: 'Plan B dependency', tier: '2', depends: 'none' }));
+    await fs.writeFile(
+      path.join(receiptsB, 'lane-shared.receipt'),
+      [
+        'Lane: lane-shared',
+        'Verdict: PASS',
+        `Brief-SHA256: ${sha256Of(Buffer.from(dispatchB))}`,
+        `Notes-SHA256: ${sha256Of(Buffer.from(notesB))}`,
+        '',
+      ].join('\n'),
+    );
+    await fs.writeFile(path.join(root, 'day-state.md'), '# Scoped day\n');
+
+    const lanes = [
+      { ...scopeA, lane: 'lane-shared', planTier: 1 as const, merged: false },
+      { ...scopeB, lane: 'lane-shared', planTier: 2 as const, merged: false },
+      { ...scopeA, lane: 'lane-dep', planTier: 1 as const, merged: false },
+      { ...scopeB, lane: 'lane-dep', planTier: 2 as const, merged: true },
+    ];
+    const orders = [
+      {
+        id: 'wo-fleet-v2-lane-shared-001',
+        ownedPaths: ['packages/b-order'],
+        planRef: { ...scopeB, laneId: 'lane-shared' },
+      },
+      {
+        id: 'wo-fleet-v2-lane-dep-001',
+        ownedPaths: ['packages/dep'],
+        planRef: { ...scopeA, laneId: 'lane-dep' },
+      },
+    ];
+    const facts = await readUnitFacts({
+      dir: root,
+      lanes,
+      approvedOrders: orders,
+      openPullRequestFiles: [],
+      sha256: sha256Of,
+    });
+    expect(facts.dayState).toBe('# Scoped day\n');
+    expect(facts.units).toHaveLength(4);
+    const [a, b, aDep, bDep] = facts.units;
+    expect(a!.projectId).toBe(scopeA.projectId);
+    expect(a!.planId).toBe(scopeA.planId);
+    expect(a!.title).toBe('Plan A title');
+    expect(a!.tierText).toBe('1');
+    expect(a!.tier2).toBe(false);
+    expect(a!.briefFiles).toBe(true);
+    expect(a!.held).toBe(true);
+    expect(a!.reviewed).toBe(false);
+    expect(a!.dependenciesMerged).toBe(false);
+    expect(a!.approvedOrder).toBe(false);
+    expect(a!.pathsFree).toBe(true);
+    expect(b!.projectId).toBe(scopeB.projectId);
+    expect(b!.planId).toBe(scopeB.planId);
+    expect(b!.title).toBe('Plan B title');
+    expect(b!.tierText).toBe('2');
+    expect(b!.tier2).toBe(true);
+    expect(b!.briefFiles).toBe(true);
+    expect(b!.held).toBe(false);
+    expect(b!.reviewed).toBe(true);
+    expect(b!.dependenciesMerged).toBe(true);
+    expect(b!.approvedOrder).toBe(true);
+    expect(b!.pathsFree).toBe(true);
+    expect(aDep!.dependenciesMerged).toBe(true);
+    expect(bDep!.merged).toBe(true);
+
+    // An order without a planRef cannot name either of the colliding lanes.
+    const ambiguous = await readUnitFacts({
+      dir: root,
+      lanes,
+      approvedOrders: [{ id: 'wo-fleet-v2-lane-shared-002', ownedPaths: ['packages/a'] }],
+      openPullRequestFiles: [],
+      sha256: sha256Of,
+    });
+    expect(ambiguous.units[0]!.approvedOrder).toBe(null);
+    expect(ambiguous.units[0]!.pathsFree).toBe(null);
+    expect(ambiguous.units[1]!.approvedOrder).toBe(null);
+    expect(ambiguous.units[1]!.pathsFree).toBe(null);
+
+    // With no scoped folder, a shared lane never falls back to a flat brief or hold.
+    await fs.rm(briefsA, { recursive: true, force: true });
+    await fs.rm(briefsB, { recursive: true, force: true });
+    await fs.rm(receiptsA, { recursive: true, force: true });
+    await fs.rm(receiptsB, { recursive: true, force: true });
+    await fs.writeFile(path.join(flatBriefs, 'lane-unique.dispatch.md'), DISPATCH);
+    await fs.writeFile(path.join(flatBriefs, 'lane-unique.notes.md'), notesText({ title: 'Flat unique title', tier: '1' }));
+    const noScoped = await readUnitFacts({
+      dir: root,
+      lanes: [
+        { ...scopeA, lane: 'lane-shared', planTier: 1, merged: false },
+        { ...scopeB, lane: 'lane-shared', planTier: 2, merged: false },
+        { ...scopeA, lane: 'lane-unique', planTier: 1, merged: false },
+      ],
+      approvedOrders: [],
+      openPullRequestFiles: [],
+      sha256: sha256Of,
+    });
+    expect(noScoped.units[0]!.briefFiles).toBe(null);
+    expect(noScoped.units[0]!.held).toBe(null);
+    expect(noScoped.units[0]!.reviewed).toBe(null);
+    expect(noScoped.units[0]!.title).toBe(null);
+    expect(noScoped.units[0]!.tierText).toBe(null);
+    expect(noScoped.units[1]!.briefFiles).toBe(null);
+    expect(noScoped.units[1]!.title).toBe(null);
+    expect(noScoped.units[2]!.title).toBe('Flat unique title');
+
+    // A clean flat folder reads against missing, never against the decoy files.
+    await fs.rm(path.join(flatBriefs, 'lane-shared.dispatch.md'));
+    await fs.rm(path.join(flatBriefs, 'lane-shared.notes.md'));
+    await fs.rm(path.join(flatBriefs, 'lane-shared.HELD'));
+    await fs.rm(path.join(flatReceipts, 'lane-shared.receipt'));
+    const cleanFlat = await readUnitFacts({
+      dir: root,
+      lanes: [
+        { ...scopeA, lane: 'lane-shared', planTier: 1, merged: false },
+        { ...scopeB, lane: 'lane-shared', planTier: 2, merged: false },
+      ],
+      approvedOrders: [],
+      openPullRequestFiles: [],
+      sha256: sha256Of,
+    });
+    expect(cleanFlat.units[0]!.briefFiles).toBe(false);
+    expect(cleanFlat.units[0]!.reviewed).toBe(false);
+    expect(cleanFlat.units[0]!.held).toBe(null);
+    expect(cleanFlat.units[0]!.title).toBe(null);
+    expect(cleanFlat.units[1]!.briefFiles).toBe(false);
+  });
+
+  it('attributes an order by its exact plan reference even when its id lacks the lane prefix', async () => {
+    const scope = { projectId: 'proj-a', planId: 'plan-1' };
+    const scopedBriefs = path.join(root, 'briefs', scope.projectId, scope.planId);
+    await fs.mkdir(scopedBriefs, { recursive: true });
+    await fs.writeFile(path.join(scopedBriefs, 'lane-shared.dispatch.md'), DISPATCH);
+    await fs.writeFile(
+      path.join(scopedBriefs, 'lane-shared.notes.md'),
+      notesText({ title: 'Scoped title', tier: '1', depends: 'none', owned: 'packages/a' }),
+    );
+    const facts = await readUnitFacts({
+      dir: root,
+      lanes: [{ ...scope, lane: 'lane-shared', planTier: 1, merged: false }],
+      approvedOrders: [
+        {
+          id: 'wo-unrelated-id-001',
+          ownedPaths: ['packages/b'],
+          planRef: { ...scope, laneId: 'lane-shared' },
+        },
+      ],
+      openPullRequestFiles: [],
+      sha256: sha256Of,
+    });
+    expect(facts.units).toHaveLength(1);
+    expect(facts.units[0]!.approvedOrder).toBe(true);
+    expect(facts.units[0]!.pathsFree).toBe(true);
+  });
 });
