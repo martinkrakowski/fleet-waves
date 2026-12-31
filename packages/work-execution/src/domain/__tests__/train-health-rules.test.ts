@@ -748,7 +748,6 @@ describe('evaluateTrainClearShadow', () => {
           entry({ pullRequest: 4, forgeState: 'closed' }),
           entry({ pullRequest: 3, forgeState: 'merged' }),
         ],
-        forgeObservedAtIso: '2026-11-16T11:59:30.000Z',
       }),
       NOW,
     );
@@ -863,95 +862,47 @@ describe('evaluateTrainClearShadow', () => {
           entry({ pullRequest: 20, forgeState: 'closed' }),
           entry({ pullRequest: 20, forgeState: 'closed' }),
         ],
-        forgeObservedAtIso: '2026-11-16T11:59:30.000Z',
       }),
       NOW,
     );
     expect(candidatesOf(repeated)).toHaveLength(1);
-
-    const disagreeing = evaluateTrainClearShadow(
-      snapshot({
-        queue: [
-          entry({ pullRequest: 20, state: 'parked', forgeState: 'closed' }),
-          entry({ pullRequest: 20, state: 'queued', forgeState: 'closed' }),
-        ],
-        forgeObservedAtIso: '2026-11-16T11:59:30.000Z',
-      }),
-      NOW,
-    );
-    const reversed = evaluateTrainClearShadow(
-      snapshot({
-        queue: [
-          entry({ pullRequest: 20, state: 'queued', forgeState: 'closed' }),
-          entry({ pullRequest: 20, state: 'parked', forgeState: 'closed' }),
-        ],
-        forgeObservedAtIso: '2026-11-16T11:59:30.000Z',
-      }),
-      NOW,
-    );
-    expect(candidatesOf(disagreeing)[0]?.state).toBe('parked');
-    expect(disagreeing).toEqual(reversed);
   });
 
-  it('does not clear a closed entry without a recent forge observation', () => {
-    const withoutObservation = evaluateTrainClearShadow(
-      snapshot({ queue: [entry({ pullRequest: 30, forgeState: 'closed' })] }),
-      NOW,
-    );
-    expect(withoutObservation).toEqual({
-      outcome: 'evaluated',
-      candidates: [],
-      truncated: false,
-      unknownForgeStates: 0,
-    });
-
-    const staleObservation = evaluateTrainClearShadow(
-      snapshot({
-        queue: [entry({ pullRequest: 30, forgeState: 'closed' })],
-        forgeObservedAtIso: '2026-11-16T11:54:59.000Z',
-      }),
-      NOW,
-    );
-    expect(staleObservation).toEqual({
-      outcome: 'evaluated',
-      candidates: [],
-      truncated: false,
-      unknownForgeStates: 0,
-    });
-
-    const atTheLimit = evaluateTrainClearShadow(
-      snapshot({
-        queue: [entry({ pullRequest: 30, forgeState: 'closed' })],
-        forgeObservedAtIso: '2026-11-16T11:55:00.000Z',
-      }),
-      NOW,
-    );
-    expect(candidatesOf(atTheLimit).map((candidate) => candidate.reason)).toEqual(['closed']);
-
-    const mergedWithoutObservation = evaluateTrainClearShadow(
-      snapshot({ queue: [entry({ pullRequest: 31, forgeState: 'merged' })] }),
-      NOW,
-    );
-    expect(candidatesOf(mergedWithoutObservation).map((candidate) => candidate.reason)).toEqual(['merged']);
-  });
-
-  it('refuses an invalid forge observation time', () => {
-    const closed = entry({ pullRequest: 32, forgeState: 'closed' });
-    expect(evaluateTrainClearShadow(
-      snapshot({ queue: [closed], forgeObservedAtIso: 'soon' }),
-      NOW,
-    )).toEqual(R('invalid-snapshot'));
-    expect(evaluateTrainClearShadow(
-      snapshot({ queue: [closed], forgeObservedAtIso: '2026-11-16T12:01:01.000Z' }),
-      NOW,
-    )).toEqual(R('invalid-clock'));
+  it('does not let the queue order decide between entries for one pull request that disagree', () => {
+    const queue = [
+      entry({ pullRequest: 20, state: 'queued', headSha: HEAD_TWO, forgeHeadSha: HEAD_ONE }),
+      entry({ pullRequest: 20, state: 'queued', headSha: HEAD_ONE, forgeHeadSha: HEAD_LONG }),
+      entry({ pullRequest: 20, state: 'queued', headSha: HEAD_ONE, forgeHeadSha: HEAD_TWO }),
+      entry({ pullRequest: 20, state: 'queued', forgeState: 'closed' }),
+      entry({ pullRequest: 20, state: 'parked', forgeState: 'closed' }),
+      entry({ pullRequest: 20, forgeState: 'unknown' }),
+    ];
+    const forward = evaluateTrainClearShadow(snapshot({ queue }), NOW);
+    const backward = evaluateTrainClearShadow(snapshot({ queue: [...queue].reverse() }), NOW);
+    expect(backward).toEqual(forward);
+    expect(candidatesOf(forward)).toEqual([
+      {
+        pullRequest: 20,
+        state: 'parked',
+        reason: 'closed',
+        key: 'train-clear-shadow:closed:20',
+        evidence: { forgeState: 'closed' },
+      },
+      {
+        pullRequest: 20,
+        state: 'queued',
+        reason: 'head-moved',
+        key: 'train-clear-shadow:head-moved:20',
+        evidence: { headSha: HEAD_ONE, forgeHeadSha: HEAD_TWO },
+      },
+    ]);
+    expect(forward).toMatchObject({ unknownForgeStates: 1 });
   });
 
   it('refuses a snapshot or entry with an unrecognized own field', () => {
     expect(evaluateTrainClearShadow(
       snapshot({
         queue: [entry({ pullRequest: 33, forgeState: 'closed' })],
-        forgeObservedAtIso: NOW,
         unsupported: 'state',
       } as SnapshotOverrides),
       NOW,
@@ -959,12 +910,12 @@ describe('evaluateTrainClearShadow', () => {
 
     const extraEntry = { ...entry({ pullRequest: 33, forgeState: 'closed' }), extra: true };
     expect(evaluateTrainClearShadow(
-      snapshot({ queue: [extraEntry as unknown as TrainHealthQueueEntry], forgeObservedAtIso: NOW }),
+      snapshot({ queue: [extraEntry as unknown as TrainHealthQueueEntry] }),
       NOW,
     )).toEqual(R('invalid-snapshot'));
 
     const inheritedPollution = JSON.parse(
-      '{"__proto__":{"polluted":true},"queue":[],"forgeObservedAtIso":"2026-11-16T12:00:00.000Z"}',
+      '{"__proto__":{"polluted":true},"queue":[]}',
     ) as unknown;
     expect(evaluateTrainClearShadow(inheritedPollution, NOW)).toEqual(R('invalid-snapshot'));
   });
@@ -972,7 +923,7 @@ describe('evaluateTrainClearShadow', () => {
   it('cuts the candidates at the maximum and orders them by key', () => {
     expect(TRAIN_HEALTH_FINDINGS_MAX).toBe(200);
     const over = buildClosedQueue(250);
-    const result = evaluateTrainClearShadow(snapshot({ queue: over, forgeObservedAtIso: NOW }), NOW);
+    const result = evaluateTrainClearShadow(snapshot({ queue: over }), NOW);
     expect(result.outcome).toBe('evaluated');
     if (result.outcome !== 'evaluated') {
       return;
@@ -986,7 +937,7 @@ describe('evaluateTrainClearShadow', () => {
     expect(keys).toEqual(everyKey.slice(0, 200));
 
     const atLimit = evaluateTrainClearShadow(
-      snapshot({ queue: buildClosedQueue(200), forgeObservedAtIso: NOW }),
+      snapshot({ queue: buildClosedQueue(200) }),
       NOW,
     );
     expect(atLimit.outcome).toBe('evaluated');
@@ -1057,7 +1008,7 @@ describe('evaluateTrainClearShadow', () => {
 
   it('freezes the evaluation, its candidates and their evidence', () => {
     const result = evaluateTrainClearShadow(
-      snapshot({ queue: [entry({ pullRequest: 21, forgeState: 'closed' })], forgeObservedAtIso: NOW }),
+      snapshot({ queue: [entry({ pullRequest: 21, forgeState: 'closed' })] }),
       NOW,
     );
     expect(result.outcome).toBe('evaluated');

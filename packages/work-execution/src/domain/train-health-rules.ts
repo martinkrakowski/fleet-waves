@@ -6,11 +6,17 @@
  * is a typed refusal (`outcome: 'refused'`), which later units treat as "the
  * watchdog is blind".
  *
- * The same module holds the `clear-entry` shadow rules (SX7): the live queue
+ * The same module holds the `clear-entry` shadow rules: the live queue
  * entries a future clear would clear, read from the same snapshot and
  * written nowhere. A forge state of `unknown` never clears: the forge has
  * not answered, and a clear on a guess would drop a pull request that is
  * still open.
+ *
+ * Limit: the snapshot does not say when the forge state was observed, so
+ * these rules take every reported state as current and cannot tell that a
+ * pull request was reopened, or its head pushed, after the observation. A
+ * candidate is a report, never a permission: an action built on it must read
+ * the forge again first.
  *
  * Cost bound: at most `TRAIN_HEALTH_QUEUE_MAX` (500) entries are read once,
  * each rule makes one pass over them, and one sort runs over at most 1002
@@ -61,12 +67,6 @@ export interface TrainHealthSnapshot {
   readonly queue: readonly TrainHealthQueueEntry[];
   readonly lastTickFinishedAtIso?: string;
   readonly lastMergedAtIso?: string;
-  /**
-   * When the forge state in this snapshot was observed. A `closed` forge
-   * state is only clearable while this observation is recent: a closed pull
-   * request can be reopened after the snapshot was taken.
-   */
-  readonly forgeObservedAtIso?: string;
 }
 
 /** Optional overrides of the default thresholds. */
@@ -88,12 +88,6 @@ export const TRAIN_HEALTH_QUEUE_MAX = 500;
 export const TRAIN_HEALTH_FINDINGS_MAX = 200;
 /** A time later than now by more than this is refused, not trusted. */
 export const TRAIN_HEALTH_FUTURE_SKEW_MS = 60_000;
-/**
- * How old the forge observation behind a `closed` clear may be. A closed pull
- * request can be reopened, so an observation older than this is not trusted
- * to justify a clear.
- */
-export const TRAIN_CLEAR_SHADOW_FORGE_OBSERVATION_MAX_AGE_MS = 5 * 60_000;
 
 /** One finding: fixed rule code, page severity, stable key, bounded evidence. */
 export interface TrainHealthFinding {
@@ -172,27 +166,7 @@ const SNAPSHOT_SCHEMA = {
   },
   lastTickFinishedAtIso: { kind: 'string', maxLength: 40, optional: true },
   lastMergedAtIso: { kind: 'string', maxLength: 40, optional: true },
-  forgeObservedAtIso: { kind: 'string', maxLength: 40, optional: true },
 } as const;
-
-/** The own fields a snapshot may carry, used to refuse unrecognized state. */
-const SNAPSHOT_OWN_KEYS = [
-  'queue',
-  'lastTickFinishedAtIso',
-  'lastMergedAtIso',
-  'forgeObservedAtIso',
-] as const;
-
-/** The own fields a queue entry may carry, used to refuse unrecognized state. */
-const ENTRY_OWN_KEYS = [
-  'pullRequest',
-  'state',
-  'forgeState',
-  'enqueuedAtIso',
-  'attempt',
-  'headSha',
-  'forgeHeadSha',
-] as const;
 
 /** The terminal entry states, as strings so `includes` reads plainly. */
 const TERMINAL_STATES: readonly string[] = MERGE_QUEUE_TERMINAL_STATES;
@@ -300,9 +274,6 @@ function timesRefusal(snapshot: TrainHealthSnapshot, nowMs: number): TrainSnapsh
   if (snapshot.lastMergedAtIso !== undefined) {
     times.push(snapshot.lastMergedAtIso);
   }
-  if (snapshot.forgeObservedAtIso !== undefined) {
-    times.push(snapshot.forgeObservedAtIso);
-  }
   for (const entry of snapshot.queue) {
     times.push(entry.enqueuedAtIso);
   }
@@ -335,51 +306,22 @@ function headShasRefusal(snapshot: TrainHealthSnapshot): TrainSnapshotRefusalRea
   return null;
 }
 
-/** Whether every own string key of `holder` is an allowed key (no extras). */
-function hasOnlyOwnKeys(holder: object, allowed: readonly string[]): boolean {
+/** Whether `holder` has an own string key that `schema` does not declare. */
+function hasUndeclaredKey(holder: object, schema: object): boolean {
   const keys = listOwnStringKeys(holder);
-  if (keys === null) {
-    return false;
-  }
-  return keys.every((key) => allowed.includes(key));
+  return keys === null || keys.some((key) => !Object.hasOwn(schema, key));
 }
 
 /**
- * Whether the raw snapshot or one of its raw queue entries carries an own
- * field the schema does not recognize. Such state is unsupported: silently
- * rebuilding the record without it could turn a newer or hostile snapshot
- * into a clear-candidate list. The raw input is inspected through reflection
- * only, so no getter runs; the caller has already validated its shape.
+ * Whether the snapshot or one of its queue entries carries a field the schema
+ * does not declare: `readPlainRecord` drops such a field, and a dropped field
+ * could change what the entry means. Call it only on a snapshot that
+ * `readPlainRecord` has accepted, so the queue is a bounded, dense array of
+ * plain records with no accessor in the way.
  */
-function hasUnknownOwnKey(snapshot: unknown): boolean {
-  if (typeof snapshot !== 'object' || snapshot === null || Array.isArray(snapshot)) {
-    return true;
-  }
-  if (!hasOnlyOwnKeys(snapshot, SNAPSHOT_OWN_KEYS)) {
-    return true;
-  }
-  const queueDescriptor = Object.getOwnPropertyDescriptor(snapshot, 'queue');
-  if (queueDescriptor === undefined || !Array.isArray(queueDescriptor.value)) {
-    return true;
-  }
-  const queue = queueDescriptor.value as unknown[];
-  if (queue.length > TRAIN_HEALTH_QUEUE_MAX) {
-    return true;
-  }
-  for (let index = 0; index < queue.length; index += 1) {
-    const itemDescriptor = Object.getOwnPropertyDescriptor(queue, index);
-    if (itemDescriptor === undefined) {
-      return true;
-    }
-    const item = itemDescriptor.value;
-    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
-      return true;
-    }
-    if (!hasOnlyOwnKeys(item, ENTRY_OWN_KEYS)) {
-      return true;
-    }
-  }
-  return false;
+function hasUndeclaredField(snapshot: TrainHealthSnapshot): boolean {
+  return hasUndeclaredKey(snapshot, SNAPSHOT_SCHEMA)
+    || snapshot.queue.some((entry) => hasUndeclaredKey(entry, ENTRY_SCHEMA));
 }
 
 /** Rule A: the tick is late, or there never was one while work is live. */
@@ -578,13 +520,9 @@ function buildClearCandidate(
  */
 function collectClearCandidates(
   snapshot: TrainHealthSnapshot,
-  nowMs: number,
 ): { readonly candidates: TrainClearShadowCandidate[]; readonly unknownForgeStates: number } {
   const candidates: TrainClearShadowCandidate[] = [];
   let unknownForgeStates = 0;
-  const observedIso = snapshot.forgeObservedAtIso;
-  const closedObservationFresh = observedIso !== undefined
-    && nowMs - Date.parse(observedIso) <= TRAIN_CLEAR_SHADOW_FORGE_OBSERVATION_MAX_AGE_MS;
   for (const entry of snapshot.queue) {
     if (!isLive(entry)) {
       continue;
@@ -593,14 +531,8 @@ function collectClearCandidates(
       unknownForgeStates += 1;
       continue;
     }
-    if (entry.forgeState === 'merged') {
-      candidates.push(buildClearCandidate(entry, 'merged', { forgeState: 'merged' }));
-      continue;
-    }
-    if (entry.forgeState === 'closed') {
-      if (closedObservationFresh) {
-        candidates.push(buildClearCandidate(entry, 'closed', { forgeState: 'closed' }));
-      }
+    if (entry.forgeState === 'merged' || entry.forgeState === 'closed') {
+      candidates.push(buildClearCandidate(entry, entry.forgeState, { forgeState: entry.forgeState }));
       continue;
     }
     if (
@@ -625,7 +557,16 @@ function byCandidateKey(left: TrainClearShadowCandidate, right: TrainClearShadow
   return left.key > right.key ? 1 : 0;
 }
 
-/** One candidate per key, ordered by key, cut to the maximum and frozen. */
+/** What two candidates with one key can still differ in, as one comparable string. */
+function candidateContent(candidate: TrainClearShadowCandidate): string {
+  return JSON.stringify([candidate.state, candidate.evidence]);
+}
+
+/**
+ * One candidate per key, ordered by key, cut to the maximum and frozen. When
+ * entries for one key disagree, the smallest content wins, so the order of
+ * the queue never decides.
+ */
 function finaliseClearCandidates(
   collected: readonly TrainClearShadowCandidate[],
   unknownForgeStates: number,
@@ -633,7 +574,7 @@ function finaliseClearCandidates(
   const seen = new Map<string, TrainClearShadowCandidate>();
   for (const candidate of collected) {
     const existing = seen.get(candidate.key);
-    if (existing === undefined || candidate.state < existing.state) {
+    if (existing === undefined || candidateContent(candidate) < candidateContent(existing)) {
       seen.set(candidate.key, candidate);
     }
   }
@@ -661,7 +602,7 @@ function evaluateTrainClearShadowInner(
   if (!read.ok) {
     return { outcome: 'refused', reasonCode: 'invalid-snapshot' };
   }
-  if (hasUnknownOwnKey(snapshot)) {
+  if (hasUndeclaredField(snapshot as TrainHealthSnapshot)) {
     return { outcome: 'refused', reasonCode: 'invalid-snapshot' };
   }
   const snapshotValue = read.value as unknown as TrainHealthSnapshot;
@@ -672,12 +613,12 @@ function evaluateTrainClearShadowInner(
   if (headShasRefusal(snapshotValue) !== null) {
     return { outcome: 'refused', reasonCode: 'invalid-snapshot' };
   }
-  const { candidates, unknownForgeStates } = collectClearCandidates(snapshotValue, nowMs);
+  const { candidates, unknownForgeStates } = collectClearCandidates(snapshotValue);
   return finaliseClearCandidates(candidates, unknownForgeStates);
 }
 
 /**
- * The `clear-entry` shadow rules (SX7): the live queue entries a future
+ * The `clear-entry` shadow rules: the live queue entries a future
  * clear would clear, read from one snapshot and written nowhere. Never
  * throws: a malformed or hostile input of any shape answers a typed
  * refusal, never an empty list that reads as "nothing to clear".
