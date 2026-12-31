@@ -49,10 +49,39 @@ export interface RunMutationProofDependencies {
 
 const BASE_COMMIT_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const MAX_TEST_COMMAND_LENGTH = 64;
+const MAX_WORKTREE_PATH_LENGTH = 4096;
+
+function hasControlCharacter(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** An absolute, normalised, non-root worktree path with no control characters. */
+function isWorktreePath(value: unknown): value is string {
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value.length > MAX_WORKTREE_PATH_LENGTH ||
+    !value.startsWith('/') ||
+    value === '/' ||
+    value.includes('//') ||
+    value.endsWith('/') ||
+    hasControlCharacter(value)
+  ) {
+    return false;
+  }
+  const segments = value.slice(1).split('/');
+  return segments.every((segment) => segment !== '' && segment !== '.' && segment !== '..');
+}
 
 /** One bounded read of the request fields, never running a throwing getter outward. */
 function readRequest(input: unknown): RunMutationProofRequest | null {
-  if (input === null || typeof input !== 'object') {
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) {
     return null;
   }
   try {
@@ -61,10 +90,18 @@ function readRequest(input: unknown): RunMutationProofRequest | null {
       readonly baseCommit?: unknown;
       readonly testCommand?: unknown;
     };
+    const keys = Object.keys(candidate);
+    if (
+      keys.some(
+        (key) => key !== 'worktreePath' && key !== 'baseCommit' && key !== 'testCommand',
+      )
+    ) {
+      return null;
+    }
     const worktreePath = candidate.worktreePath;
     const baseCommit = candidate.baseCommit;
     const testCommand = candidate.testCommand;
-    if (typeof worktreePath !== 'string' || worktreePath.length === 0) {
+    if (!isWorktreePath(worktreePath)) {
       return null;
     }
     if (typeof baseCommit !== 'string' || !BASE_COMMIT_PATTERN.test(baseCommit)) {
@@ -144,6 +181,10 @@ export class RunMutationProofUseCase {
       if (diffRead === null || typeof diffRead !== 'object' || !diffRead.ok) {
         return inconclusive('diff-read-failed');
       }
+      const headCommit = diffRead.headCommit;
+      if (typeof headCommit !== 'string' || !BASE_COMMIT_PATTERN.test(headCommit)) {
+        return inconclusive('diff-read-failed');
+      }
 
       const partitioned = partitionDiff(diffRead.diff);
       if (!partitioned.ok) {
@@ -174,7 +215,11 @@ export class RunMutationProofUseCase {
       }
 
       stage = 'baseline';
-      const baselineRead = await this.deps.port.runBaselineTests({ worktreePath, testCommand });
+      const baselineRead = await this.deps.port.runBaselineTests({
+        worktreePath,
+        headCommit,
+        testCommand,
+      });
       if (baselineRead === null || typeof baselineRead !== 'object' || !baselineRead.ok) {
         return inconclusive('baseline-run-failed', { sourceSections, binarySourceSections });
       }
@@ -216,6 +261,7 @@ export class RunMutationProofUseCase {
       stage = 'mutated';
       const mutatedRead = await this.deps.port.runRevertedTests({
         worktreePath,
+        headCommit,
         sourcePatch: partitioned.sourcePatch,
         testCommand,
       });

@@ -13,6 +13,7 @@ import {
 
 const WORKTREE = '/worktrees/lane-1';
 const BASE_COMMIT = 'a'.repeat(40);
+const HEAD_COMMIT = 'c'.repeat(40);
 const TEST_COMMAND = ['yarn', 'vitest', 'run'] as const;
 
 const SOURCE_DIFF = [
@@ -49,17 +50,19 @@ interface DiffCall {
 
 interface BaselineCall {
   readonly worktreePath: string;
+  readonly headCommit: string;
   readonly testCommand: readonly string[];
 }
 
 interface RevertedCall {
   readonly worktreePath: string;
+  readonly headCommit: string;
   readonly sourcePatch: string;
   readonly testCommand: readonly string[];
 }
 
 class StubMutationProofPort implements MutationProofPort {
-  diffRead: MutationProofDiffRead | Error = { ok: true, diff: SOURCE_DIFF + TEST_DIFF };
+  diffRead: MutationProofDiffRead | Error = { ok: true, headCommit: HEAD_COMMIT, diff: SOURCE_DIFF + TEST_DIFF };
   baselineRead: MutationProofRunRead | Error = { ok: true, run: { result: 'pass', testCount: 3 } };
   revertedRead: MutationProofRunRead | Error = { ok: true, run: { result: 'fail', testCount: 3 } };
   readonly diffCalls: DiffCall[] = [];
@@ -103,7 +106,7 @@ function request(overrides: Partial<RunMutationProofRequest> = {}): RunMutationP
 describe('RunMutationProofUseCase', () => {
   it('returns proves when the reverted test run fails', async () => {
     const port = new StubMutationProofPort();
-    port.diffRead = { ok: true, diff: SOURCE_DIFF + TEST_DIFF };
+    port.diffRead = { ok: true, headCommit: HEAD_COMMIT, diff: SOURCE_DIFF + TEST_DIFF };
     port.baselineRead = { ok: true, run: { result: 'pass', testCount: 3 } };
     port.revertedRead = { ok: true, run: { result: 'fail', testCount: 3 } };
     const useCase = new RunMutationProofUseCase({ port });
@@ -120,10 +123,13 @@ describe('RunMutationProofUseCase', () => {
       mutated: { result: 'fail', testCount: 3 },
     });
     expect(port.diffCalls).toEqual([{ worktreePath: WORKTREE, baseCommit: BASE_COMMIT }]);
-    expect(port.baselineCalls).toEqual([{ worktreePath: WORKTREE, testCommand: TEST_COMMAND }]);
+    expect(port.baselineCalls).toEqual([
+      { worktreePath: WORKTREE, headCommit: HEAD_COMMIT, testCommand: TEST_COMMAND },
+    ]);
     expect(port.revertedCalls).toEqual([
       {
         worktreePath: WORKTREE,
+        headCommit: HEAD_COMMIT,
         sourcePatch: SOURCE_DIFF,
         testCommand: TEST_COMMAND,
       },
@@ -132,7 +138,7 @@ describe('RunMutationProofUseCase', () => {
 
   it('returns vacuous when the reverted test run still passes', async () => {
     const port = new StubMutationProofPort();
-    port.diffRead = { ok: true, diff: SOURCE_DIFF + TEST_DIFF };
+    port.diffRead = { ok: true, headCommit: HEAD_COMMIT, diff: SOURCE_DIFF + TEST_DIFF };
     port.baselineRead = { ok: true, run: { result: 'pass', testCount: 3 } };
     port.revertedRead = { ok: true, run: { result: 'pass', testCount: 3 } };
     const useCase = new RunMutationProofUseCase({ port });
@@ -154,7 +160,7 @@ describe('RunMutationProofUseCase', () => {
 
   it('returns not-applicable for a test-only diff without running tests', async () => {
     const port = new StubMutationProofPort();
-    port.diffRead = { ok: true, diff: TEST_DIFF };
+    port.diffRead = { ok: true, headCommit: HEAD_COMMIT, diff: TEST_DIFF };
     const useCase = new RunMutationProofUseCase({ port });
 
     const result = await useCase.runMutationProof(request());
@@ -175,7 +181,7 @@ describe('RunMutationProofUseCase', () => {
 
   it('returns binary-source-only for a binary-only source diff without running tests', async () => {
     const port = new StubMutationProofPort();
-    port.diffRead = { ok: true, diff: BINARY_DIFF };
+    port.diffRead = { ok: true, headCommit: HEAD_COMMIT, diff: BINARY_DIFF };
     const useCase = new RunMutationProofUseCase({ port });
 
     const result = await useCase.runMutationProof(request());
@@ -195,7 +201,7 @@ describe('RunMutationProofUseCase', () => {
 
   it('returns baseline-not-green for a red baseline without running the reverted tests', async () => {
     const port = new StubMutationProofPort();
-    port.diffRead = { ok: true, diff: SOURCE_DIFF + TEST_DIFF };
+    port.diffRead = { ok: true, headCommit: HEAD_COMMIT, diff: SOURCE_DIFF + TEST_DIFF };
     port.baselineRead = { ok: true, run: { result: 'fail', testCount: 3 } };
     const useCase = new RunMutationProofUseCase({ port });
 
@@ -216,7 +222,7 @@ describe('RunMutationProofUseCase', () => {
 
   it('returns baseline-not-green when the baseline ran no tests', async () => {
     const port = new StubMutationProofPort();
-    port.diffRead = { ok: true, diff: SOURCE_DIFF + TEST_DIFF };
+    port.diffRead = { ok: true, headCommit: HEAD_COMMIT, diff: SOURCE_DIFF + TEST_DIFF };
     port.baselineRead = { ok: true, run: { result: 'pass', testCount: 0 } };
     const useCase = new RunMutationProofUseCase({ port });
 
@@ -262,7 +268,7 @@ describe('RunMutationProofUseCase', () => {
 
   it('maps a too-large diff to diff-too-large', async () => {
     const port = new StubMutationProofPort();
-    port.diffRead = { ok: true, diff: 'x'.repeat(MUTATION_DIFF_MAX_LENGTH + 1) };
+    port.diffRead = { ok: true, headCommit: HEAD_COMMIT, diff: 'x'.repeat(MUTATION_DIFF_MAX_LENGTH + 1) };
     const useCase = new RunMutationProofUseCase({ port });
 
     const result = await useCase.runMutationProof(request());
@@ -275,7 +281,7 @@ describe('RunMutationProofUseCase', () => {
 
   it('maps a malformed diff to diff-malformed', async () => {
     const port = new StubMutationProofPort();
-    port.diffRead = { ok: true, diff: 'not a diff\n' };
+    port.diffRead = { ok: true, headCommit: HEAD_COMMIT, diff: 'not a diff\n' };
     const useCase = new RunMutationProofUseCase({ port });
 
     const result = await useCase.runMutationProof(request());
@@ -359,6 +365,23 @@ describe('RunMutationProofUseCase', () => {
     ['empty test command', request({ testCommand: [] })],
     ['blank test command entry', request({ testCommand: ['yarn', ''] })],
     ['empty worktree path', request({ worktreePath: '' })],
+    ['blank worktree path', request({ worktreePath: '   ' })],
+    ['relative worktree path', request({ worktreePath: 'worktrees/lane-1' })],
+    ['root worktree path', request({ worktreePath: '/' })],
+    ['trailing-slash worktree path', request({ worktreePath: '/worktrees/lane-1/' })],
+    ['double-slash worktree path', request({ worktreePath: '/worktrees//lane-1' })],
+    ['dot-segment worktree path', request({ worktreePath: '/worktrees/./lane-1' })],
+    ['parent-segment worktree path', request({ worktreePath: '/worktrees/../lane-1' })],
+    ['NUL worktree path', request({ worktreePath: '/worktrees/\0lane-1' })],
+    ['newline worktree path', request({ worktreePath: '/worktrees/\nlane-1' })],
+    [
+      'over-long worktree path',
+      request({ worktreePath: `/${'a'.repeat(4096)}` }),
+    ],
+    [
+      'unknown request key',
+      { ...request(), unexpectedOption: true } as unknown as RunMutationProofRequest,
+    ],
     [
       'too many test command entries',
       request({ testCommand: Array.from({ length: 65 }, () => 'arg') }),
@@ -383,9 +406,51 @@ describe('RunMutationProofUseCase', () => {
     expect(port.revertedCalls).toHaveLength(0);
   });
 
+  it.each([
+    ['missing', undefined],
+    ['short', 'c'.repeat(39)],
+    ['uppercase', 'C'.repeat(40)],
+    ['non-hex', 'z'.repeat(64)],
+    ['non-string', 42],
+  ])(
+    'returns diff-read-failed for a %s head from readDiff without running tests',
+    async (_title, headCommit) => {
+      const port = new StubMutationProofPort();
+      port.diffRead = {
+        ok: true,
+        diff: SOURCE_DIFF + TEST_DIFF,
+        headCommit,
+      } as unknown as MutationProofDiffRead;
+      const useCase = new RunMutationProofUseCase({ port });
+
+      const result = await useCase.runMutationProof(request());
+
+      expect(result.verdict).toBe('inconclusive');
+      expect(result.reason).toBe('diff-read-failed');
+      expect(port.baselineCalls).toHaveLength(0);
+      expect(port.revertedCalls).toHaveLength(0);
+    },
+  );
+
+  it('never runs the reverted tests when the port refuses the baseline at a moved head', async () => {
+    const port = new StubMutationProofPort();
+    port.diffRead = { ok: true, headCommit: HEAD_COMMIT, diff: SOURCE_DIFF + TEST_DIFF };
+    port.baselineRead = { ok: false, reason: 'worktree head moved after diff read' };
+    const useCase = new RunMutationProofUseCase({ port });
+
+    const result = await useCase.runMutationProof(request());
+
+    expect(result.verdict).toBe('inconclusive');
+    expect(result.reason).toBe('baseline-run-failed');
+    expect(port.baselineCalls).toEqual([
+      { worktreePath: WORKTREE, headCommit: HEAD_COMMIT, testCommand: TEST_COMMAND },
+    ]);
+    expect(port.revertedCalls).toHaveLength(0);
+  });
+
   it('accepts a 64-character base commit and a request through execute', async () => {
     const port = new StubMutationProofPort();
-    port.diffRead = { ok: true, diff: TEST_DIFF };
+    port.diffRead = { ok: true, headCommit: HEAD_COMMIT, diff: TEST_DIFF };
     const baseCommit = 'b'.repeat(64);
     const useCase = new RunMutationProofUseCase({ port });
 
