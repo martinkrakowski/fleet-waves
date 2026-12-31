@@ -260,7 +260,7 @@ describe('a lane that works in a worktree', () => {
     const pins = ['env', 'GIT_NO_REPLACE_OBJECTS=1', 'GIT_GRAFT_FILE=/nonexistent/fleet-v2-no-grafts', 'git', '-C', env.lane, '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null'];
     const range = [env.base, head, '--'];
     expect(plain.calls.slice(0, 7)).toEqual([
-      [...pins, 'diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', ...range],
+      [...pins, 'diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', ...range],
       [...pins, 'diff', '--unified=0', '--no-color', '--no-renames', '--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', ...range],
       [...pins, 'ls-tree', '-r', '-z', '--name-only', '--full-tree', head, '--'],
       [...pins, 'cat-file', 'blob', `${head}:work.txt`],
