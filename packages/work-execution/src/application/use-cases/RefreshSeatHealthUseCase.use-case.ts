@@ -13,7 +13,7 @@ import {
   unhealthyKeysOf,
   type SeatRefusal,
 } from '../../domain/seat-health.js';
-import { SEAT_HEALTH_MAX_CLEARED, SEAT_HEALTH_MAX_MARKS } from '../ports/out/SeatHealthStorePort.out-port.js';
+import { SEAT_HEALTH_MAX_MARKS } from '../ports/out/SeatHealthStorePort.out-port.js';
 import type {
   RefreshSeatHealthPort,
   RefreshSeatHealthRefusalReason,
@@ -70,11 +70,6 @@ function cappedMarks(
           .sort((left, right) => left.index - right.index)
           .map(({ mark }) => mark);
   return [...keptAdded, ...keptExisting];
-}
-
-/** How many new marks may join without dropping more stored marks than the cleared list can keep. */
-function roomForNewMarks(existingCount: number): number {
-  return SEAT_HEALTH_MAX_MARKS - Math.max(0, existingCount - SEAT_HEALTH_MAX_CLEARED);
 }
 
 /** The stored marks the cap left out, in the stored order; a new mark that did not fit is none of them. */
@@ -149,9 +144,8 @@ export class RefreshSeatHealthUseCase implements RefreshSeatHealthPort {
     const marks = added.map(
       (key): SeatHealthMark => ({ key, markedAtIso: nowIso, code: newestCodeOf(refusals, key), lastProbeAtIso: null }),
     );
-    // Only as many new marks as fit while every stored mark left out still has room in the cleared list.
-    const eligible = marks.slice(-roomForNewMarks(state.marks.length));
-    const kept = cappedMarks(state.marks, eligible);
+    // The cap drops stored marks to make room, never new ones: every new key that fits under it is marked.
+    const kept = cappedMarks(state.marks, marks);
     const cleared = clearedWith(state.cleared, droppedMarks(state.marks, kept), nowIso);
     const saved = await this.save(state, kept, cleared);
     if (saved.outcome === 'saved') {

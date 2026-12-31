@@ -252,20 +252,21 @@ describe('RefreshSeatHealthUseCase', () => {
     ]);
   });
 
-  it('never drops more stored marks than the cleared list can keep', async () => {
-    const stored = storedMarks(128);
-    const keys = Array.from({ length: 65 }, (_, index) => `p${String(index).padStart(3, '0')}|opencode@host-a`);
+  it('marks every new key that fits under the cap when stored marks are dropped', async () => {
+    const stored = storedMarks(100);
+    const keys = Array.from({ length: 129 }, (_, index) => `p${String(index).padStart(3, '0')}|opencode@host-a`);
     const attempts = keys.map((_, index) =>
       attempt(`a-${index}`, runnerOf({ model: `p${String(index).padStart(3, '0')}/one` })),
     );
     const entries = attempts.flatMap(({ id }) => [refusal(id, 5), refusal(id, 10)]);
     const run = setUp({ attempts, entries, state: { marks: stored } });
+    // The cap drops the stored marks to make room, but every new key that fits under it is still marked.
     expect(await run.refresh()).toEqual({ outcome: 'marked', added: keys.slice(1) });
     const next = run.save.mock.calls[0]![1];
-    const keptKeys = new Set(next.marks.map(({ key }) => key));
-    const dropped = stored.filter(({ key }) => !keptKeys.has(key));
-    expect(dropped).toHaveLength(64);
-    expect(next.cleared).toEqual(dropped.map(({ key }) => ({ key, clearedAtIso: NOW })));
+    expect(next.marks).toHaveLength(128);
+    expect(next.marks.map(({ key }) => key)).toEqual(keys.slice(1));
+    // Every dropped stored mark is cleared, so the notice of each one closes.
+    expect(next.cleared).toEqual(stored.map(({ key }) => ({ key, clearedAtIso: NOW })));
   });
 
   it('records a stored mark dropped at the cap as cleared at the pass time', async () => {
