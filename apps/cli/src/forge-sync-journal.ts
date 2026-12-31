@@ -154,6 +154,43 @@ function keepsStoredTime(storedMs: number, entryMs: number, nowMs: number): bool
 }
 
 /**
+ * Acquire the journal's file lock once and run `work` while it is held, passing
+ * a writer that stores one entry atomically under that same lock without
+ * re-acquiring it. The entry replaces the stored one unless the stored time is
+ * the later run; see {@link keepsStoredTime} for the clock rule.
+ */
+export async function withForgeSyncJournalLock<T>(
+  stateDir: string,
+  work: (
+    writeLocked: (entry: ForgeSyncJournalEntry, options?: ForgeSyncJournalWriteOptions) => Promise<void>,
+  ) => Promise<T>,
+): Promise<T> {
+  const filePath = journalPath(stateDir);
+  return await withFileLock(`${filePath}.lock`, async () => {
+    const writeLocked = async (
+      entry: ForgeSyncJournalEntry,
+      options: ForgeSyncJournalWriteOptions = {},
+    ): Promise<void> => {
+      const current = await readForgeSyncJournal(stateDir);
+      const currentMs = current === null ? Number.NaN : Date.parse(current.atIso);
+      const entryMs = Date.parse(entry.atIso);
+      const nowMs = Date.parse(options.nowIso ?? systemClock());
+      if (keepsStoredTime(currentMs, entryMs, nowMs)) {
+        return;
+      }
+      await writeJsonAtomically(filePath, {
+        schemaVersion: 1,
+        atIso: entry.atIso,
+        outcome: entry.outcome,
+        repositoryCount: entry.repositoryCount,
+        problemCount: entry.problemCount,
+      });
+    };
+    return await work(writeLocked);
+  });
+}
+
+/**
  * Store one journal entry atomically under the journal's file lock. The entry
  * replaces the stored one unless the stored time is the later run; see
  * {@link keepsStoredTime} for the clock rule.
@@ -163,21 +200,7 @@ export async function writeForgeSyncJournal(
   entry: ForgeSyncJournalEntry,
   options: ForgeSyncJournalWriteOptions = {},
 ): Promise<void> {
-  const filePath = journalPath(stateDir);
-  await withFileLock(`${filePath}.lock`, async () => {
-    const current = await readForgeSyncJournal(stateDir);
-    const currentMs = current === null ? Number.NaN : Date.parse(current.atIso);
-    const entryMs = Date.parse(entry.atIso);
-    const nowMs = Date.parse(options.nowIso ?? systemClock());
-    if (keepsStoredTime(currentMs, entryMs, nowMs)) {
-      return;
-    }
-    await writeJsonAtomically(filePath, {
-      schemaVersion: 1,
-      atIso: entry.atIso,
-      outcome: entry.outcome,
-      repositoryCount: entry.repositoryCount,
-      problemCount: entry.problemCount,
-    });
+  await withForgeSyncJournalLock(stateDir, async (writeLocked) => {
+    await writeLocked(entry, options);
   });
 }

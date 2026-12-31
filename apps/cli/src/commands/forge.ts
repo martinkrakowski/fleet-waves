@@ -11,7 +11,10 @@ import {
 } from '@fleet/work-execution';
 
 import type { FleetCliRuntime } from '../composition.js';
-import { readForgeSyncJournal, writeForgeSyncJournal } from '../forge-sync-journal.js';
+import {
+  readForgeSyncJournal,
+  withForgeSyncJournalLock,
+} from '../forge-sync-journal.js';
 import { str, CliUsageError } from './payload.js';
 import type { CommandHandler, Payload } from './payload.js';
 import { forgeThreadsHandler, strictPullRequestNumber } from './forge-threads.js';
@@ -139,8 +142,11 @@ export interface ForgeSyncIfDueOptions {
 /**
  * One tick of the periodic forge sync behind `forge sync --if-due`: reads the
  * forge only when the journal says the interval elapsed and the conductor is
- * clear. A missing state directory or forge recorder is a typed refusal, and
- * an unreadable journal is refused by the use case without reading the forge.
+ * clear, and holds the journal lock from before that read until the journal
+ * write, so two concurrent ticks cannot both read the forge. A missing state
+ * directory or forge recorder is a typed refusal, an unreadable journal is
+ * refused by the use case without reading the forge, and a journal lock that
+ * cannot be acquired is refused the same way before anything is read.
  */
 export async function forgeSyncIfDue(
   payload: Payload,
@@ -156,16 +162,31 @@ export async function forgeSyncIfDue(
   if (recorder === undefined) {
     return { outcome: 'unavailable', reason: 'forge-sync-not-configured' };
   }
-  const useCase = new RunPeriodicForgeSyncUseCase({
-    forgeSync: recorder,
-    readHaltState: async () => await readSyncHaltState(runtime),
-    readLastRunAtIso: async () => (await readForgeSyncJournal(stateDir))?.atIso ?? null,
-    recordSyncJournal: async (entry) => {
-      await writeForgeSyncJournal(stateDir, entry);
-    },
-    nowIso: () => options.nowIso ?? new Date().toISOString(),
-  });
-  return await useCase.execute({ intervalMinutes: request.intervalMinutes });
+  const nowIso = (): string => options.nowIso ?? new Date().toISOString();
+  // Only a failure before the work started (the lock could not be acquired,
+  // so nothing was read) answers `journal-unreadable`; an error thrown once
+  // the work has begun is rethrown unchanged, never reported as a lock failure.
+  let workStarted = false;
+  try {
+    return await withForgeSyncJournalLock(stateDir, async (writeLocked) => {
+      workStarted = true;
+      const useCase = new RunPeriodicForgeSyncUseCase({
+        forgeSync: recorder,
+        readHaltState: async () => await readSyncHaltState(runtime),
+        readLastRunAtIso: async () => (await readForgeSyncJournal(stateDir))?.atIso ?? null,
+        recordSyncJournal: async (entry) => {
+          await writeLocked(entry, { nowIso: nowIso() });
+        },
+        nowIso,
+      });
+      return await useCase.execute({ intervalMinutes: request.intervalMinutes });
+    });
+  } catch (error: unknown) {
+    if (!workStarted) {
+      return { outcome: 'refused', reason: 'journal-unreadable' };
+    }
+    throw error;
+  }
 }
 
 export const forgeCommands: Readonly<Record<string, CommandHandler>> = {
