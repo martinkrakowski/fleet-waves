@@ -1867,6 +1867,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     return {
       attemptId: request.attemptId,
       worktreePath,
+      laneFolder: 'worktree',
       runner: relay.runner,
       baseCommit: request.baseCommit,
       candidateHeadSha: request.candidateHeadSha,
@@ -3520,6 +3521,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
         await inCurrentPhase('diff-check', async () =>
           await laneDiffCheck.checkLaneDiff({
             worktreePath: request.worktreePath,
+            ...(request.laneFolder !== undefined ? { laneFolder: request.laneFolder } : {}),
             baseCommit: request.baseCommit,
             allowedPathPrefixes: request.allowedPathPrefixes,
             ...(lists.ownedPaths !== undefined ? { ownedPaths: lists.ownedPaths } : {}),

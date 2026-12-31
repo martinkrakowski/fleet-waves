@@ -150,7 +150,7 @@ export class SaveLaneEditsUseCase {
 
     // The diff check runs before the runner inspect so a secret-shaped or
     // out-of-prefix finding refuses the save without waking the runner at all.
-    const diff = await this.checkDiff(request);
+    const diff = await this.checkDiff(request, lane.kind);
     if (diff !== null) return diff;
     // The runner addresses the worktree by directory: a lane without a recorded attempt
     // is addressed by its lane id; a recovered pass checks again.
@@ -244,11 +244,12 @@ export class SaveLaneEditsUseCase {
     }
   }
 
-  private async checkDiff(request: SaveLaneEditsRequest): Promise<SaveLaneEditsResult | null> {
+  private async checkDiff(request: SaveLaneEditsRequest, laneFolder: 'worktree' | 'own'): Promise<SaveLaneEditsResult | null> {
     try {
       const { policyProtectedPaths, secretPatterns } = request;
       const verdict = await this.deps.diffCheck.checkLaneDiff({
         worktreePath: request.worktreePath,
+        laneFolder,
         baseCommit: request.baseCommit,
         allowedPathPrefixes: request.allowedPathPrefixes,
         ...(policyProtectedPaths ? { policyProtectedPaths } : {}),

@@ -23,12 +23,15 @@ import { posixQuote } from './SshExecutor.adapter.js';
 const GRAFT_NEVER = '/nonexistent/fleet-v2-lane-diff-check-no-grafts';
 
 /**
- * A folder with a git folder of its own (never a linked worktree, whose `.git` is a file) is read without what its own
- * settings add: every filter driver is switched off by name, and a repository checked out inside it is not entered. A driver name or a path that cannot be passed on safely, and a checked out inner repository,
+ * A folder that is not recorded as a worktree is read without what its own settings add: a lane can write all of it,
+ * so nothing found there shows that its settings are those of the clone. A lane recorded as a repository of its own
+ * must have its git folder in its place. Every filter driver is then switched off by name, and a repository checked
+ * out inside is not entered. A driver name or a path that cannot be passed on safely, and a checked out inner repository,
  * end the round without an answer.
  */
 const OWN_REPOSITORY = String.raw`X=; S=
-if [ -d "$W/.git" ]; then
+if [ "$F" = own ]; then [ ! -L "$W/.git" ] && [ -d "$W/.git" ] || exit 5; fi
+if [ "$F" != worktree ]; then
   g config -z --includes --name-only --get-regexp '^filter\..*\.(clean|smudge|process)$' >"$T/f" 2>/dev/null
   [ "$?" -le 1 ] || exit 5
   tr '\0' '\n' <"$T/f" | sed 's/^filter\.//; s/\.[^.]*$//' | sort -u >"$T/d" || exit 5
@@ -51,7 +54,7 @@ const MAX_FILE_BYTES = 64 * 1024 * 1024;
 
 function preamble(configArgs: readonly string[]): string {
   const config = configArgs.map(posixQuote).join(' ');
-  return String.raw`W=$1; MODE=$2
+  return String.raw`W=$1; MODE=$2; F=$5
 T=$(mktemp -d) || exit 3
 trap 'rm -rf "$T"' EXIT
 g() { env ${NO_FETCH_GIT_ENV_VARS.join(' ')} GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=${posixQuote(GRAFT_NEVER)} git --no-replace-objects -C "$W" ${config} $X "$@" </dev/null; }
@@ -62,7 +65,8 @@ ${OWN_REPOSITORY}`;
 
 /**
  * Round 1: `$1` worktree, `$2` mode (`trusted`|`off`), `$3` diff revision
- * (the base commit, or `HEAD`), `$4` the base commit (trusted mode only).
+ * (the base commit, or `HEAD`), `$4` the base commit (trusted mode only),
+ * `$5` the recorded form of the folder (`worktree`, `own`, or `-`).
  * Records: `BT <tree id|->`, then `<TAG> <rc> - <bytes> <b64>` for the status, the
  * name-status against the revision, the cached name-status and the two
  * config key lists, then `END`.
@@ -95,7 +99,7 @@ exit 0
 
 /**
  * Round 2: `$1` worktree, `$2` mode, `$3` base commit, `$4` verified base
- * tree id or `-`; stdin is one `<flags>TAB<path>` line per path (flag `w`:
+ * tree id or `-`, `$5` as in round 1; stdin is one `<flags>TAB<path>` line per path (flag `w`:
  * read the worktree copy, `i`: read the index blob and the base blob).
  * Records, keyed by the 1-based line number n:
  * `W n <link 0|1> <read rc> <b64>`, `I n <probe rc> <read rc> <b64>`,

@@ -278,14 +278,32 @@ export async function checkCloneConfigTrusted(
 }
 
 /**
- * Whether git may read the files of a lane that is a repository of its own: its settings are trusted and no
- * repository is checked out inside it. False also when that could not be read.
+ * Whether the git folder of a lane that is recorded as a repository of its own is a real folder in its place. With
+ * anything else there, git would read a repository that somebody else named. False also when that could not be read.
+ */
+export async function hasOwnGitFolder(executor: CommandExecutorPort, worktreePath: string, timeoutMs: number): Promise<boolean> {
+  try {
+    const run = await executor.run(['sh', '-c', '[ ! -L "$1/.git" ] && [ -d "$1/.git" ]', 'sh', worktreePath], { timeoutMs });
+    return run.exitCode === 0 && run.error === undefined;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether git may read the files of a lane that is a repository of its own: its git folder is in its place, its
+ * settings are trusted and no repository is checked out inside it. False also when that could not be read.
  */
 export async function ownRepositoryIsReadable(
   executor: CommandExecutorPort,
   worktreePath: string,
   timeoutMs: number,
 ): Promise<boolean> {
+  return (await hasOwnGitFolder(executor, worktreePath, timeoutMs)) && (await filesAreReadable(executor, worktreePath, timeoutMs));
+}
+
+/** The settings are trusted and no repository is checked out inside: for a folder whose form is not recorded. */
+export async function filesAreReadable(executor: CommandExecutorPort, worktreePath: string, timeoutMs: number): Promise<boolean> {
   const config = await checkCloneConfigTrusted(executor, worktreePath, timeoutMs);
   return config.outcome === 'trusted' && (await nestedRepositoryState(executor, worktreePath, timeoutMs)) === 'absent';
 }

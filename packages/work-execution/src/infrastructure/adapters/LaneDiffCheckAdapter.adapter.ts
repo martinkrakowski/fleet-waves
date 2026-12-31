@@ -52,7 +52,7 @@ import type {
 } from "../../domain/lane-diff-check.js";
 import { checkLaneDiff } from "../../domain/lane-diff-check.js";
 import { LANE_DIFF_SECRET_PATTERNS } from "@fleet/shared";
-import { NO_FETCH_GIT_ENV_VARS } from "./GitClonePinning.helper.js";
+import { NO_FETCH_GIT_ENV_VARS, hasOwnGitFolder } from "./GitClonePinning.helper.js";
 import {
   parseBatchOutput,
   roundOneScript,
@@ -854,6 +854,7 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
         mode,
         trusted ? request.baseCommit : "HEAD",
         trusted ? request.baseCommit : "-",
+        request.laneFolder ?? "-",
       ],
       ROUND_ONE_TAGS,
       ROUND_ONE_FIELD_COUNTS,
@@ -933,6 +934,7 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
           mode,
           trusted ? request.baseCommit : "-",
           baseTreeId ?? "-",
+          request.laneFolder ?? "-",
         ],
         ROUND_TWO_TAGS,
         ROUND_TWO_FIELD_COUNTS,
@@ -1101,6 +1103,9 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
       !RANGE_COMMIT_PATTERN.test(request.headCommit)
     ) {
       return { outcome: "error", reason: "invalid-range-commit" };
+    }
+    if (request.laneFolder === "own" && !(await hasOwnGitFolder(this.commandExecutor, request.worktreePath, ROUND_ONE_TIMEOUT_MS))) {
+      return { outcome: "error", reason: "lane diff check: the lane has no git folder of its own" };
     }
     const list = await this.rangeGit(request.worktreePath, [
       "rev-list",
