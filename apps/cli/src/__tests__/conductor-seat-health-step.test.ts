@@ -7,7 +7,12 @@ import { join } from 'node:path';
 import type { FleetInstallation } from '@fleet/installation';
 import type { AttemptRecord, SeatCatalogSeat } from '@fleet/work-execution';
 import {
+  ConductorDriverLeaseAdapter,
+  ConductorHaltAdapter,
+  LaneRunJournalAdapter,
+  LaneRunRepositoryAdapter,
   PREFLIGHT_PROBE_TIMEOUT_MS,
+  RunConductorPassUseCase,
   SeatProbeAdapter,
   seatHealthAttentionKind,
   sha256HexDigest,
@@ -31,7 +36,13 @@ vi.mock('@fleet/work-execution', async (importOriginal) => {
 });
 
 import { createFleetCliRuntime } from '../composition.js';
-import { createSeatHealthStep, SEAT_HEALTH_STEP_LIMIT_MS, seatHealthStepOf } from '../conductor-seat-health.js';
+import {
+  createSeatHealthStep,
+  SEAT_HEALTH_STEP_LIMIT_MS,
+  seatHealthStepOf,
+  type SeatHealthStep,
+} from '../conductor-seat-health.js';
+import { buildLiveConductorDriver } from '../conductor-wiring.js';
 
 const NOW = '2026-12-16T10:00:00.000Z';
 const KEY = 'alpha|opencode@local';
@@ -108,6 +119,38 @@ function writeMarks(stateDir: string, ...keys: readonly string[]): void {
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 5));
 
+/** How long the pass waits for tracked work before it gives up on releasing its leases. */
+const SETTLE_BOUND_MS = 30_000;
+const PASS = { holderId: 'driver-example-1', nowIso: NOW };
+
+function gate<T>() {
+  let open!: (value: T) => void;
+  const promise = new Promise<T>((resolve) => {
+    open = resolve;
+  });
+  return { promise, open };
+}
+
+/** A pass over in-memory stores whose preflight is the given seat-health step. */
+function passWith(step: SeatHealthStep) {
+  const driverLease = new ConductorDriverLeaseAdapter();
+  const release = vi.spyOn(driverLease, 'release');
+  const onDriverLeaseReleaseFailure = vi.fn();
+  const pass = new RunConductorPassUseCase({
+    isProxy: () => false,
+    driverLease,
+    runRepo: new LaneRunRepositoryAdapter(),
+    runJournal: new LaneRunJournalAdapter({ verifyFence: async () => null }),
+    halt: new ConductorHaltAdapter(),
+    resume: { applyPendingResume: async () => ({ outcome: 'none' }) },
+    advance: { advanceLaneRun: async () => ({ outcome: 'waiting', reason: 'admission' }) },
+    now: () => NOW,
+    onDriverLeaseReleaseFailure,
+    preflightRunnerPairs: step,
+  });
+  return { pass, release, onDriverLeaseReleaseFailure };
+}
+
 describe('the conductor pass seat-health step', () => {
   let stateDir: string;
 
@@ -116,6 +159,7 @@ describe('the conductor pass seat-health step', () => {
     probeDeps.length = 0;
   });
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     rmSync(stateDir, { recursive: true, force: true });
   });
@@ -399,5 +443,112 @@ describe('the conductor pass seat-health step', () => {
       .find((body) => body.kind === 'seat-probe-directory-left');
     expect(left?.summary).toBe('The seat probe of local left a probe folder behind on that host.');
     expect(left?.summary ?? '').not.toContain('/');
+  });
+
+  it('tracks an outrun seat-health probe until it finishes and holds pass lease release until then', async () => {
+    vi.useFakeTimers();
+    const probing = gate<{ readonly outcome: 'none'; readonly notices: 'settled' }>();
+    const { pass, release } = passWith(
+      createSeatHealthStep({
+        refresh: async () => ({ outcome: 'unchanged', added: [] }),
+        probe: () => probing.promise,
+        raise: vi.fn(),
+        attentionProjectId: async () => 'project',
+      }),
+    );
+    const running = pass.runPass(PASS);
+    await vi.advanceTimersByTimeAsync(SEAT_HEALTH_STEP_LIMIT_MS);
+    // The pass itself is not held: it completes while the probe still runs.
+    expect(await running).toMatchObject({ outcome: 'completed' });
+
+    const released = pass.releaseLeases(PASS);
+    await vi.advanceTimersByTimeAsync(SETTLE_BOUND_MS - 1);
+    expect(release).not.toHaveBeenCalled();
+    probing.open({ outcome: 'none', notices: 'settled' });
+    expect(await released).toEqual({ released: 1, releaseFailed: false });
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it('tracks an outrun seat-health refresh until it finishes and tolerates a throwing track callback', async () => {
+    vi.useFakeTimers();
+    const refreshing = gate<{ readonly outcome: 'refused'; readonly reason: 'store-unreadable' }>();
+    const raising = gate<undefined>();
+    const raise = vi.fn(() => raising.promise);
+    const step = createSeatHealthStep({
+      refresh: () => refreshing.promise,
+      probe: async () => ({ outcome: 'none', notices: 'settled' }),
+      raise,
+      attentionProjectId: async () => 'project',
+    });
+    let isSettled = false;
+    const tracked: Promise<unknown>[] = [];
+    const running = step(NOW, (work) => {
+      tracked.push(work);
+      void work.then(() => {
+        isSettled = true;
+      });
+      throw new Error('example tracking failure');
+    });
+    await vi.advanceTimersByTimeAsync(SEAT_HEALTH_STEP_LIMIT_MS);
+    await expect(running).resolves.toBeUndefined();
+    expect(tracked).toHaveLength(1);
+
+    // The notice of the late refresh belongs to the tracked work too.
+    refreshing.open({ outcome: 'refused', reason: 'store-unreadable' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(raise).toHaveBeenCalledTimes(1);
+    expect(isSettled).toBe(false);
+    raising.open(undefined);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(isSettled).toBe(true);
+  });
+
+  it('leaves pass leases unreleased when an outrun seat-health probe outlasts the settle bound', async () => {
+    vi.useFakeTimers();
+    const { pass, release, onDriverLeaseReleaseFailure } = passWith(
+      createSeatHealthStep({
+        refresh: async () => ({ outcome: 'unchanged', added: [] }),
+        probe: () => new Promise<never>(() => undefined),
+        raise: vi.fn(),
+        attentionProjectId: async () => 'project',
+      }),
+    );
+    const running = pass.runPass(PASS);
+    await vi.advanceTimersByTimeAsync(SEAT_HEALTH_STEP_LIMIT_MS);
+    await running;
+    const released = pass.releaseLeases(PASS);
+    await vi.advanceTimersByTimeAsync(SETTLE_BOUND_MS);
+    expect(await released).toEqual({ released: 0, releaseFailed: true });
+    expect(release).not.toHaveBeenCalled();
+    expect(onDriverLeaseReleaseFailure).toHaveBeenCalledTimes(1);
+  });
+
+  it('live driver wiring tracks an outrun seat-health probe through preflightRunnerPairs', async () => {
+    writeMarks(stateDir, KEY);
+    const runtime = createFleetCliRuntime({
+      installation: installationOf([seatOf('seat-a', 'alpha/model-a')]),
+      stateDir,
+      env: {},
+      runSubprocess: () => {
+        throw new Error('no subprocess in this test');
+      },
+    });
+    const probing = gate<{ readonly outcome: 'unknown' }>();
+    const probe = vi.spyOn(SeatProbeAdapter.prototype, 'probe').mockReturnValue(probing.promise);
+    const { pass } = buildLiveConductorDriver(runtime, { maxActiveRuns: 1, stateDir });
+    const { preflightRunnerPairs } = (pass as unknown as { readonly deps: { readonly preflightRunnerPairs: SeatHealthStep } })
+      .deps;
+    const settled: string[] = [];
+    let trackedCount = 0;
+    const preflight = preflightRunnerPairs(NOW, (work) => {
+      trackedCount += 1;
+      void work.then(() => settled.push('work'));
+    });
+    await vi.waitFor(() => expect(probe).toHaveBeenCalledTimes(1));
+    expect(trackedCount).toBe(1);
+    expect(settled).toEqual([]);
+    probing.open({ outcome: 'unknown' });
+    await preflight;
+    expect(settled).toEqual(['work']);
   });
 });
