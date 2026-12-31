@@ -451,19 +451,27 @@ function strictOwnerOf(
   return match === undefined ? null : laneKeyOf(match);
 }
 
-/** A longer unique lane name owns an order it also fits, so a short lane never blocks on it. */
+/** Longest lane name that fits an order id, over all lanes. */
+function longestFittingName(lanes: readonly OrchestratorUnitFactsLane[], orderId: string): string | null {
+  let best: string | null = null;
+  for (const lane of lanes) {
+    if ((best === null || lane.lane.length > best.length) && orderPrefixMatches(orderId, lane.lane)) {
+      best = lane.lane;
+    }
+  }
+  return best;
+}
+
+/** The longest fitting name owns an order only when that name is unique. */
 function prefixOwnerOf(
   lanes: readonly OrchestratorUnitFactsLane[],
   counts: ReadonlyMap<string, number>,
   orderId: string,
 ): string | null {
-  let best: OrchestratorUnitFactsLane | null = null;
-  for (const lane of lanes) {
-    if (counts.get(lane.lane) !== 1) continue;
-    const longer = best === null || lane.lane.length > best.lane.length;
-    if (longer && orderPrefixMatches(orderId, lane.lane)) best = lane;
-  }
-  return best === null ? null : laneKeyOf(best);
+  const name = longestFittingName(lanes, orderId);
+  if (name === null || counts.get(name) !== 1) return null;
+  const owner = lanes.find((lane) => lane.lane === name);
+  return owner === undefined ? null : laneKeyOf(owner);
 }
 
 /** Each order's owning lane key; an order with a planRef is attributed strictly. */
@@ -493,7 +501,7 @@ function ambiguousLaneKeys(
     const unscoped = orders.some(
       (order) =>
         (order.planRef === undefined || order.planRef === null) &&
-        orderPrefixMatches(order.id, lane.lane),
+        longestFittingName(lanes, order.id) === lane.lane,
     );
     if (unscoped) keys.add(laneKeyOf(lane));
   }

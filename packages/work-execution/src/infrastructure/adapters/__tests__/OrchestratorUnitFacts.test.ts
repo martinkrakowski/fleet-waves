@@ -33,6 +33,17 @@ async function writeBriefs(lane: string, dispatch: string | null, notes: string 
   if (notes !== null) await fs.writeFile(path.join(root, 'briefs', `${lane}.notes.md`), notes);
 }
 
+async function writeScopedBriefs(
+  scope: { readonly projectId: string; readonly planId: string },
+  lane: string,
+  notes: string,
+): Promise<void> {
+  const briefs = path.join(root, 'briefs', scope.projectId, scope.planId);
+  await fs.mkdir(briefs, { recursive: true });
+  await fs.writeFile(path.join(briefs, `${lane}.dispatch.md`), DISPATCH);
+  await fs.writeFile(path.join(briefs, `${lane}.notes.md`), notes);
+}
+
 function notesText(options: { title?: string; tier?: string; depends?: string; owned?: string; extra?: string }): string {
   return [
     options.title === undefined ? null : `PR_TITLE: ${options.title}`,
@@ -915,5 +926,76 @@ describe('readUnitFacts', () => {
     expect(facts.units).toHaveLength(1);
     expect(facts.units[0]!.approvedOrder).toBe(true);
     expect(facts.units[0]!.pathsFree).toBe(true);
+  });
+
+  it('does not give an order of a longer shared lane name to a shorter unique lane', async () => {
+    const scopeA = { projectId: 'proj-a', planId: 'plan-1' };
+    const scopeB = { projectId: 'proj-b', planId: 'plan-2' };
+    await writeBriefs('lane', DISPATCH, notesText({ tier: '1', depends: 'none', owned: 'packages/a, packages/b' }));
+    const facts = await readUnitFacts({
+      dir: root,
+      lanes: [
+        laneOf({ lane: 'lane' }),
+        { ...scopeA, lane: 'lane-2', planTier: 1, merged: false },
+        { ...scopeB, lane: 'lane-2', planTier: 1, merged: false },
+      ],
+      approvedOrders: [{ id: 'wo-fleet-v2-lane-2-001', ownedPaths: ['packages/b/sub'] }],
+      openPullRequestFiles: [],
+      sha256: sha256Of,
+    });
+    expect(facts.units[0]!.approvedOrder).toBe(false);
+    expect(facts.units[0]!.pathsFree).toBe(false);
+    expect(facts.units[1]!.approvedOrder).toBe(null);
+    expect(facts.units[1]!.pathsFree).toBe(null);
+    expect(facts.units[2]!.approvedOrder).toBe(null);
+    expect(facts.units[2]!.pathsFree).toBe(null);
+  });
+
+  it('does not call a shared short lane name ambiguous for an order of a longer lane name', async () => {
+    const scopeA = { projectId: 'proj-a', planId: 'plan-1' };
+    const scopeB = { projectId: 'proj-b', planId: 'plan-2' };
+    const notes = notesText({ tier: '1', depends: 'none', owned: 'packages/a' });
+    await writeScopedBriefs(scopeA, 'lane', notes);
+    await writeScopedBriefs(scopeB, 'lane', notes);
+    await writeBriefs('lane-2', DISPATCH, notesText({ tier: '1', depends: 'none', owned: 'packages/c' }));
+    const facts = await readUnitFacts({
+      dir: root,
+      lanes: [
+        { ...scopeA, lane: 'lane', planTier: 1, merged: false },
+        { ...scopeB, lane: 'lane', planTier: 1, merged: false },
+        laneOf({ lane: 'lane-2' }),
+      ],
+      approvedOrders: [{ id: 'wo-fleet-v2-lane-2-001', ownedPaths: ['packages/c/sub'] }],
+      openPullRequestFiles: [],
+      sha256: sha256Of,
+    });
+    expect(facts.units[0]!.approvedOrder).toBe(false);
+    expect(facts.units[0]!.pathsFree).toBe(true);
+    expect(facts.units[1]!.approvedOrder).toBe(false);
+    expect(facts.units[1]!.pathsFree).toBe(true);
+    expect(facts.units[2]!.approvedOrder).toBe(true);
+    expect(facts.units[2]!.pathsFree).toBe(true);
+  });
+
+  it('keeps a shared lane name ambiguous for an order without a plan reference', async () => {
+    const scopeA = { projectId: 'proj-a', planId: 'plan-1' };
+    const scopeB = { projectId: 'proj-b', planId: 'plan-2' };
+    const notes = notesText({ tier: '1', depends: 'none', owned: 'packages/a' });
+    await writeScopedBriefs(scopeA, 'lane', notes);
+    await writeScopedBriefs(scopeB, 'lane', notes);
+    const facts = await readUnitFacts({
+      dir: root,
+      lanes: [
+        { ...scopeA, lane: 'lane', planTier: 1, merged: false },
+        { ...scopeB, lane: 'lane', planTier: 1, merged: false },
+      ],
+      approvedOrders: [{ id: 'wo-fleet-v2-lane-001', ownedPaths: ['packages/b'] }],
+      openPullRequestFiles: [],
+      sha256: sha256Of,
+    });
+    expect(facts.units[0]!.approvedOrder).toBe(null);
+    expect(facts.units[0]!.pathsFree).toBe(null);
+    expect(facts.units[1]!.approvedOrder).toBe(null);
+    expect(facts.units[1]!.pathsFree).toBe(null);
   });
 });
