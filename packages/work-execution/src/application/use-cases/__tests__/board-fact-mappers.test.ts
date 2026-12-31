@@ -536,15 +536,15 @@ describe('mapBriefReadToFact', () => {
 });
 
 describe('mapReviewReceiptsToFact', () => {
-  const review = (kind: string, completedAtIso: string, blocker = 0) => ({
+  const review = (kind: string, completedAtIso: string, blocker = 0, result: unknown = 'pass') => ({
     receiptId: 'r-' + kind,
     kind,
-    result: 'pass',
+    result,
     findings: { blocker, major: 1, minor: 2, nit: 3 },
     completedAtIso,
   });
 
-  it('picks the latest projection by completedAtIso across kinds', () => {
+  it('takes the last stored receipt in stored order and copies its result', () => {
     const result = mapReviewReceiptsToFact({
       outcome: 'found',
       verification: [],
@@ -554,6 +554,7 @@ describe('mapReviewReceiptsToFact', () => {
       ok: true,
       fact: {
         headSha: 'f'.repeat(40),
+        result: 'pass',
         blocker: 0,
         major: 1,
         minor: 2,
@@ -563,17 +564,96 @@ describe('mapReviewReceiptsToFact', () => {
     });
   });
 
-  it('breaks a tie by kind order brief-check, code-review, pre-merge', () => {
+  it('takes the last stored receipt whatever kind it is', () => {
     const result = mapReviewReceiptsToFact({
       outcome: 'found',
       headSha: 'f'.repeat(40),
       verification: [],
       review: [review('brief-check', NOW, 0), review('pre-merge', NOW, 2), review('code-review', NOW, 1)],
     }, 'f'.repeat(40));
-    expect(result.ok).toBe(true);
-    if (result.ok && result.fact !== null) {
-      expect(result.fact.blocker).toBe(0);
+    expect(result).toEqual({
+      ok: true,
+      fact: {
+        headSha: 'f'.repeat(40),
+        result: 'pass',
+        blocker: 1,
+        major: 1,
+        minor: 2,
+        nit: 3,
+        readAtIso: NOW,
+      },
+    });
+  });
+
+  it('copies every valid review receipt result and takes the last stored receipt even with an earlier completion time', () => {
+    for (const token of ['pending', 'pass', 'fail', 'unknown', 'not-applicable']) {
+      expect(mapReviewReceiptsToFact({
+        outcome: 'found',
+        verification: [],
+        review: [review('code-review', NOW, 0, token)],
+      }, 'f'.repeat(40))).toEqual({
+        ok: true,
+        fact: {
+          headSha: 'f'.repeat(40),
+          result: token,
+          blocker: 0,
+          major: 1,
+          minor: 2,
+          nit: 3,
+          readAtIso: NOW,
+        },
+      });
     }
+    const stored = mapReviewReceiptsToFact({
+      outcome: 'found',
+      verification: [],
+      review: [review('brief-check', NOW, 0, 'fail'), review('code-review', EARLIER, 1, 'pass')],
+    }, 'f'.repeat(40));
+    expect(stored).toEqual({
+      ok: true,
+      fact: {
+        headSha: 'f'.repeat(40),
+        result: 'pass',
+        blocker: 1,
+        major: 1,
+        minor: 2,
+        nit: 3,
+        readAtIso: EARLIER,
+      },
+    });
+  });
+
+  it('refuses a review receipt projection with a missing, wrong-typed, unrecognized, or throwing result', () => {
+    const missing = omit(review('code-review', NOW), 'result');
+    expect(mapReviewReceiptsToFact({ outcome: 'found', verification: [], review: [missing] }, 'f'.repeat(40))).toEqual({
+      ok: false,
+      reason: 'invalid-field-type',
+    });
+    expect(mapReviewReceiptsToFact({ outcome: 'found', verification: [], review: [review('code-review', NOW, 0, 42)] }, 'f'.repeat(40))).toEqual({
+      ok: false,
+      reason: 'invalid-field-type',
+    });
+    expect(mapReviewReceiptsToFact({ outcome: 'found', verification: [], review: [review('code-review', NOW, 0, 'passed')] }, 'f'.repeat(40))).toEqual({
+      ok: false,
+      reason: 'invalid-field-type',
+    });
+    // An entry before the last stored receipt is validated too.
+    expect(mapReviewReceiptsToFact({
+      outcome: 'found',
+      verification: [],
+      review: [review('brief-check', NOW, 0, 'passed'), review('code-review', NOW)],
+    }, 'f'.repeat(40))).toEqual({
+      ok: false,
+      reason: 'invalid-field-type',
+    });
+    expect(mapReviewReceiptsToFact({
+      outcome: 'found',
+      verification: [],
+      review: [withThrowingGetter(review('code-review', NOW) as Record<string, unknown>, 'result')],
+    }, 'f'.repeat(40))).toEqual({
+      ok: false,
+      reason: 'invalid-shape',
+    });
   });
 
   it('maps outcome none and an empty review list to a null fact', () => {

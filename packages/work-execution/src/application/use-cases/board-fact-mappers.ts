@@ -44,6 +44,7 @@ import {
   BOARD_OWNER_ITEM_KINDS,
   BOARD_PR_STATES,
   isAllowedDeclarationOutcome,
+  isBoardReviewResult,
   isDeclarationStep,
   type BoardAttemptFact,
   type BoardBriefReadFact,
@@ -64,6 +65,7 @@ import {
   type BoardPullRequestLinkFact,
   type BoardReservationFact,
   type BoardReviewCountsFact,
+  type BoardReviewResult,
   type BoardRunFact,
   type BoardWorkOrderFact,
   type LaneRef,
@@ -772,16 +774,16 @@ export function mapBriefReadToFact(record: unknown): FactMapping<BoardBriefReadF
   }
 }
 
-const REVIEW_KIND_ORDER = ['brief-check', 'code-review', 'pre-merge'] as const;
+const REVIEW_KINDS = ['brief-check', 'code-review', 'pre-merge'] as const;
 
-/** The rank of a review kind in the tie-break order; -1 for an unknown kind. */
-function reviewKindRank(kind: unknown): number {
-  return (REVIEW_KIND_ORDER as readonly string[]).indexOf(kind as string);
+/** Structural check: `true` for a known review kind token, `false` otherwise. */
+function isReviewKind(value: unknown): boolean {
+  return typeof value === 'string' && (REVIEW_KINDS as readonly string[]).includes(value);
 }
 
 /** One validated review projection: only the fields the fact reads. */
 interface ValidatedReviewProjection {
-  readonly rank: number;
+  readonly result: BoardReviewResult;
   readonly findings: { readonly blocker: number; readonly major: number; readonly minor: number; readonly nit: number };
   readonly completedAtIso: string;
 }
@@ -789,10 +791,11 @@ interface ValidatedReviewProjection {
 function reviewProjectionOf(value: unknown): ValidatedReviewProjection | null {
   if (!isPlainObject(value)) return null;
   const kind = field(value, 'kind');
+  const result = field(value, 'result');
   const findings = field(value, 'findings');
   const completedAtIso = field(value, 'completedAtIso');
-  const rank = reviewKindRank(kind.value);
-  if (rank < 0) return null;
+  if (!isReviewKind(kind.value)) return null;
+  if (!result.present || !isBoardReviewResult(result.value)) return null;
   if (!isPlainObject(findings.value)) return null;
   const blocker = field(findings.value, 'blocker');
   const major = field(findings.value, 'major');
@@ -807,7 +810,7 @@ function reviewProjectionOf(value: unknown): ValidatedReviewProjection | null {
   }
   if (!isCanonicalIso(completedAtIso.value)) return null;
   return {
-    rank,
+    result: result.value,
     findings: {
       blocker: blocker.value as number,
       major: major.value as number,
@@ -820,11 +823,12 @@ function reviewProjectionOf(value: unknown): ValidatedReviewProjection | null {
 
 /**
  * `mapReviewReceiptsToFact`: one receipt read at one head to the board's
- * review-counts fact. The head is the one the read was made at; the latest
- * projection by `completedAtIso` across all kinds wins, ties broken by kind
- * order `brief-check`, `code-review`, `pre-merge`. `outcome: 'none'` (or an
- * empty review list) maps to a `null` fact; an `unavailable` outcome is a
- * shape failure the gatherer reports on `review-evidence` alone.
+ * review-counts fact. The head is the one the read was made at; the last
+ * receipt in stored order wins, because the read port lists the receipts in
+ * the order the evidence store recorded them and never re-sorts them (so
+ * completion times can run backwards). `outcome: 'none'` (or an empty review
+ * list) maps to a `null` fact; an `unavailable` outcome is a shape failure
+ * the gatherer reports on `review-evidence` alone.
  */
 export function mapReviewReceiptsToFact(
   record: unknown,
@@ -848,13 +852,7 @@ export function mapReviewReceiptsToFact(
     for (const entry of review.value as unknown[]) {
       const projection = reviewProjectionOf(entry);
       if (projection === null) return fail('invalid-field-type');
-      if (
-        latest === null ||
-        projection.completedAtIso > latest.completedAtIso ||
-        (projection.completedAtIso === latest.completedAtIso && projection.rank < latest.rank)
-      ) {
-        latest = projection;
-      }
+      latest = projection;
     }
     if (latest === null) {
       return { ok: true, fact: null };
@@ -863,6 +861,7 @@ export function mapReviewReceiptsToFact(
       ok: true,
       fact: {
         headSha,
+        result: latest.result,
         blocker: latest.findings.blocker,
         major: latest.findings.major,
         minor: latest.findings.minor,
