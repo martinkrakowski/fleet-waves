@@ -7,8 +7,8 @@
  * Every command runs as an explicit argv array, so a pattern or a path can
  * never be read as shell syntax; no shell is involved at any point.
  *
- * The process count comes from `pgrep -f -- <pattern>`: exit 1 with no output
- * means no process matched, exit 0 means one PID per line, and every
+ * The process count comes from `pgrep -f -- <pattern>`: exit 1 with no output,
+ * also not on stderr, means no process matched, exit 0 means one PID per line, and every
  * non-empty line must be a PID. Any other exit code, a run without an exit
  * code, a timeout or a thrown error is unknown, never "no process".
  *
@@ -68,6 +68,8 @@ type ProbeStep<T> =
 interface RawRun {
   readonly exitCode: number | null;
   readonly stdout: string;
+  /** Whether the command wrote nothing to stderr; its text is never kept. */
+  readonly quiet: boolean;
 }
 
 const MAX_PATTERN_LENGTH = 128;
@@ -115,7 +117,7 @@ function readRun(result: CommandRunResult | null): RawRun | null {
   const exitCode = result.exitCode;
   if (exitCode !== null && typeof exitCode !== 'number') return null;
   if (typeof result.stdout !== 'string') return null;
-  return { exitCode, stdout: result.stdout };
+  return { exitCode, stdout: result.stdout, quiet: result.stderr === '' };
 }
 
 /** The count of `pgrep` output lines, when every one of them is a positive PID. */
@@ -177,7 +179,7 @@ export class LegacyDriverProbeAdapter implements LegacyDriverProbePort {
     if (run === null) return { ok: false, reason: 'probe-failed' };
     if (run.exitCode === 1) {
       // `pgrep` reports "no process matched" with exit 1 and no output at all.
-      return run.stdout === '' ? { ok: true, value: 0 } : { ok: false, reason: 'unparsable-output' };
+      return run.stdout === '' && run.quiet ? { ok: true, value: 0 } : { ok: false, reason: 'unparsable-output' };
     }
     if (run.exitCode !== 0) return { ok: false, reason: 'probe-failed' };
     return countPidLines(run.stdout);

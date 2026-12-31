@@ -144,6 +144,13 @@ describe('LegacyDriverProbeAdapter', () => {
       const adapter = new LegacyDriverProbeAdapter({ executor, processPattern: PATTERN, lockPath: LOCK_PATH });
       expect(await adapter.probe()).toEqual({ outcome: 'unknown', reason: 'unparsable-output' });
     }
+    const failing = executorFor({
+      pgrep: { exitCode: 1, stdout: '', stderr: 'cannot open the process list' },
+      stat: { exitCode: 0, stdout: '1455855\n' },
+      cat: { exitCode: 0, stdout: '' },
+    });
+    const adapter = new LegacyDriverProbeAdapter({ executor: failing, processPattern: PATTERN, lockPath: LOCK_PATH });
+    expect(await adapter.probe()).toEqual({ outcome: 'unknown', reason: 'unparsable-output' });
   });
 
   it('finds a held lock by its inode without taking the lock or running flock', async () => {
