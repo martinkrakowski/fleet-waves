@@ -204,6 +204,7 @@ export interface AdvanceLaneRunDependencies {
   /**
    * `policy.conductor.codeReviewBesideBriefCheck`: when `true`, a head's code review runs in the step that got
    * its brief-check verdict. Absent or `false`: it runs from its own state, only after a passed brief check.
+   * With `detachedReviews` it starts while the brief check's job still runs.
    */
   readonly codeReviewBesideBriefCheck?: boolean;
   /**
@@ -748,8 +749,10 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
       }
       if (decision.step === 'brief-check' || decision.step === 'code-review' || decision.step === 'pre-merge') {
         const reviewed = await performReview(this.ctx, record, gathered, decision, request);
-        // A passed brief check needs no early start: the run enters `code-review` next.
-        if (facts.state === 'brief-check' && reviewed.outcome === 'acted' && reviewed.reasonCode === 'review-failed') {
+        // A passed brief check needs no early start: the run enters `code-review` next. A detached one is still running.
+        const failed = reviewed.outcome === 'acted' && reviewed.reasonCode === 'review-failed';
+        const running = reviewed.outcome === 'waiting' && reviewed.reason === 'review-pending';
+        if (facts.state === 'brief-check' && decision.step === 'brief-check' && (failed || running)) {
           await startCodeReviewBesideBriefCheck(this.ctx, record, gathered, request, reviewed);
         }
         return reviewed;

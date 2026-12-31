@@ -29,6 +29,17 @@ name. It writes nothing and never calls a forge.
 
 Exit codes: 0 read, 1 rejected, 2 usage error.`;
 
+/** True when argv is exactly one help token, so help is answered before a runtime is composed. */
+export function progressHelpRequested(argv: readonly string[]): boolean {
+  try {
+    if (!Array.isArray(argv) || argv.length !== 1) return false;
+    const token: unknown = argv[0];
+    return token === '--help' || token === '-h' || token === 'help';
+  } catch {
+    return false;
+  }
+}
+
 interface ProgressFlags {
   readonly help: boolean;
   readonly json: boolean;

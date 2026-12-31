@@ -1,7 +1,17 @@
 /** The `forge` command group of the CLI driver; its entries moved verbatim from the command table. */
 
-import { PLAN_PROJECT_ID_PATTERN, pullRequestRefError, type RecordForgeObservationRequest } from '@fleet/work-execution';
+import {
+  DEFAULT_FORGE_SYNC_MINUTES,
+  MAX_FORGE_SYNC_MINUTES,
+  PLAN_PROJECT_ID_PATTERN,
+  RunPeriodicForgeSyncUseCase,
+  pullRequestRefError,
+  type PeriodicForgeSyncHaltState,
+  type RecordForgeObservationRequest,
+} from '@fleet/work-execution';
 
+import type { FleetCliRuntime } from '../composition.js';
+import { readForgeSyncJournal, writeForgeSyncJournal } from '../forge-sync-journal.js';
 import { str, CliUsageError } from './payload.js';
 import type { CommandHandler, Payload } from './payload.js';
 import { forgeThreadsHandler, strictPullRequestNumber } from './forge-threads.js';
@@ -67,6 +77,95 @@ function decodePullRequest(value: string): { readonly repository: string; readon
     throw new CliUsageError("forge sync: '--pr' must be owner/repo#<number>");
   }
   return { repository, number };
+}
+
+/** The keys the periodic tick accepts; project and pr are refused together with --if-due. */
+const FORGE_SYNC_IF_DUE_KEYS: ReadonlySet<string> = new Set([
+  'project',
+  'pr',
+  'ifDue',
+  'intervalMinutes',
+]);
+
+const FORGE_SYNC_INTERVAL_PATTERN = /^[0-9]{1,4}$/;
+
+/** Decode the periodic tick's closed payload: a bare --if-due and an optional bounded interval. */
+export function decodeForgeSyncIfDue(payload: Payload): { readonly intervalMinutes: number } {
+  for (const key of Object.keys(payload)) {
+    if (!FORGE_SYNC_IF_DUE_KEYS.has(key)) {
+      throw new CliUsageError('forge sync was given an option it does not accept');
+    }
+  }
+  if (Object.hasOwn(payload, 'project') || Object.hasOwn(payload, 'pr')) {
+    throw new CliUsageError("forge sync: '--if-due' is not accepted with '--project' or '--pr'");
+  }
+  if (payload['ifDue'] !== true) {
+    throw new CliUsageError("forge sync: '--if-due' must be a bare flag");
+  }
+  const rawInterval = payload['intervalMinutes'];
+  if (rawInterval === undefined) {
+    return { intervalMinutes: DEFAULT_FORGE_SYNC_MINUTES };
+  }
+  const invalid = new CliUsageError(
+    `forge sync: '--interval-minutes' must be a decimal from 1 to ${MAX_FORGE_SYNC_MINUTES}`,
+  );
+  if (typeof rawInterval !== 'string' || !FORGE_SYNC_INTERVAL_PATTERN.test(rawInterval)) {
+    throw invalid;
+  }
+  const intervalMinutes = Number(rawInterval);
+  if (intervalMinutes < 1 || intervalMinutes > MAX_FORGE_SYNC_MINUTES) {
+    throw invalid;
+  }
+  return { intervalMinutes };
+}
+
+async function readSyncHaltState(runtime: FleetCliRuntime): Promise<PeriodicForgeSyncHaltState> {
+  try {
+    const state = await runtime.conductor.halt.read();
+    if (state.state === 'clear' || state.state === 'halted') {
+      return state.state;
+    }
+    return 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+export interface ForgeSyncIfDueOptions {
+  readonly stateDir?: string;
+  readonly nowIso?: string;
+}
+
+/**
+ * One tick of the periodic forge sync behind `forge sync --if-due`: reads the
+ * forge only when the journal says the interval elapsed and the conductor is
+ * clear. A missing state directory or forge recorder is a typed refusal, and
+ * an unreadable journal is refused by the use case without reading the forge.
+ */
+export async function forgeSyncIfDue(
+  payload: Payload,
+  runtime: FleetCliRuntime,
+  options: ForgeSyncIfDueOptions = {},
+): Promise<unknown> {
+  const request = decodeForgeSyncIfDue(payload);
+  const { stateDir } = options;
+  if (stateDir === undefined) {
+    return { outcome: 'refused', reason: 'state-dir-missing' };
+  }
+  const recorder = runtime.execution.recordForgeObservation;
+  if (recorder === undefined) {
+    return { outcome: 'unavailable', reason: 'forge-sync-not-configured' };
+  }
+  const useCase = new RunPeriodicForgeSyncUseCase({
+    forgeSync: recorder,
+    readHaltState: async () => await readSyncHaltState(runtime),
+    readLastRunAtIso: async () => (await readForgeSyncJournal(stateDir))?.atIso ?? null,
+    recordSyncJournal: async (entry) => {
+      await writeForgeSyncJournal(stateDir, entry);
+    },
+    nowIso: () => options.nowIso ?? new Date().toISOString(),
+  });
+  return await useCase.execute({ intervalMinutes: request.intervalMinutes });
 }
 
 export const forgeCommands: Readonly<Record<string, CommandHandler>> = {
