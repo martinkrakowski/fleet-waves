@@ -18,6 +18,7 @@ export const PARK_LABELS = [
   'seat-park-review', 'seat-park-second',
   // The park that reached `policy.conductor.maxSeatParks` for its reason: blocks any further automatic resume.
   'seat-park-cap-review', 'seat-park-cap-second',
+  'git-folder-changed', // written by the code: someone looks at the worktree's `.git` folder before the run goes on
 ] as const;
 export type ParkLabel = (typeof PARK_LABELS)[number];
 export type ParkLabelView = ParkLabel | 'unlabelled';
@@ -27,7 +28,7 @@ export type ParkLabelView = ParkLabel | 'unlabelled';
  * seat-park labels are the code's own, and so is `robustness`: an operator never writes it.
  */
 export const OPERATOR_PARK_LABELS = PARK_LABELS.filter(
-  (label) => !label.startsWith('seat-park-') && label !== 'robustness',
+  (label) => !label.startsWith('seat-park-') && label !== 'robustness' && label !== 'git-folder-changed',
 );
 
 export function parseOperatorParkLabel(value: unknown): ParkLabel | null {
@@ -200,7 +201,11 @@ export function autoParkLabel(input: {
   readonly priorSeatParks?: number;
   /** `policy.conductor.maxSeatParks`; absent reads as the default. */
   readonly maxSeatParks?: number;
+  readonly gitFolderChanged?: boolean;
 }): ParkLabel | null {
+  if (input.reason === 'gate-infrastructure') {
+    return input.gitFolderChanged === true ? 'git-folder-changed' : null;
+  }
   const seat = seatParkKindOf(input.reason);
   if (seat !== null) {
     const count = (input.priorSeatParks ?? 0) + 1;

@@ -256,6 +256,11 @@ describe('mergedTestResult', () => {
     ...(files === undefined ? {} : { failingFiles: files, failingFile: files[0] ?? null }),
   });
 
+  it('puts a part whose .git folder changed before a failure', () => {
+    const changed = { ...part('unknown'), cause: 'git-folder-changed' as const };
+    expect(mergedTestResult('t', [part('pass'), part('fail', ['a.ts']), changed, part('pass')])).toMatchObject({ name: 't', verdict: 'unknown', cause: 'git-folder-changed' });
+  });
+
   it('puts a failure before an unknown part, and an unknown part before a pass', () => {
     expect(mergedTestResult('t', [part('pass'), part('unknown'), part('fail', ['a.ts']), part('pass')]).verdict).toBe('fail');
     expect(mergedTestResult('t', [part('pass'), part('pass'), part('unknown'), part('pass')]).verdict).toBe('unknown');
