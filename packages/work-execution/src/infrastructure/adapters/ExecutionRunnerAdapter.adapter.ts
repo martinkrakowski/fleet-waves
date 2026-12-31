@@ -417,6 +417,12 @@ function parseSessionId(stdout: string): string | null {
 const STATUS_HEADER_PATTERN = /^ocm-run: running in .*:$/;
 /** The line `bin/ocm-run --status` prints, with exit 0, when nothing is running. */
 const STATUS_IDLE_PATTERN = /^ocm-run: nothing is running in .*$/;
+/**
+ * A status answer that states that no session runs, in the runner's own
+ * words: the idle line above and its short form. The statement must be the
+ * line itself, so an answer that only mentions it in passing is no answer.
+ */
+const STATUS_IDLE_STATEMENT_PATTERN = /^(?:ocm-run:\s*)?nothing (?:is )?running\b/i;
 const SESSION_ID_PATTERN = /^ses_[A-Za-z0-9_-]+$/;
 
 /**
@@ -481,6 +487,30 @@ function scanStatusText(stdout: string): { header: boolean; idle: boolean; ids: 
     }
   }
   return { header, idle, ids: [...ids], truncated: false };
+}
+
+/**
+ * True when the status answer states that no session runs. Only the runner's
+ * own idle statement counts, and it must be a whole line: an answer that says
+ * nothing, or that only mentions the statement in passing, states nothing at
+ * all and never confirms an idle runner. The walk is cost-bounded like the
+ * status scan: at most `MAX_STATUS_LINES` lines are read and a line longer
+ * than the launcher bound is not read as a statement.
+ */
+function statusStatesNothingRunning(stdout: string): boolean {
+  let position = 0;
+  let scanned = 0;
+  while (position < stdout.length) {
+    if (scanned >= MAX_STATUS_LINES) return false;
+    scanned += 1;
+    const newline = stdout.indexOf('\n', position);
+    const end = newline === -1 ? stdout.length : newline;
+    const line = stdout.slice(position, end).trim();
+    position = end + 1;
+    if (line.length > MAX_LAUNCHER_LINE_LENGTH) continue;
+    if (STATUS_IDLE_STATEMENT_PATTERN.test(line)) return true;
+  }
+  return false;
 }
 
 /**
@@ -1381,6 +1411,26 @@ export class ExecutionRunnerAdapter implements ExecutionRunnerPort {
         return {
           ids: scan.ids,
           reason: `status exit 0 listed ${scan.ids.length} sessions (${scan.ids.join(', ')})`,
+          confirmedEmpty: false,
+        };
+      }
+      // The exit code alone confirms nothing: only a status answer that
+      // states that no session runs does. An answer that says nothing, an
+      // answer that is not about running sessions and a listing that claims a
+      // running session all leave the runner unconfirmed, so a start that
+      // reported aborting is never reported as one that did not happen while
+      // a session may still run.
+      if (scan.header) {
+        return {
+          ids: [],
+          reason: 'status exit 0 output claims a running session and lists none',
+          confirmedEmpty: false,
+        };
+      }
+      if (!statusStatesNothingRunning(result.stdout)) {
+        return {
+          ids: [],
+          reason: 'status exit 0 output does not state that no session runs',
           confirmedEmpty: false,
         };
       }

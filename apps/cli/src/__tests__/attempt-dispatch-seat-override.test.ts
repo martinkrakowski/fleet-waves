@@ -164,5 +164,19 @@ describe('attempt dispatch seat override shape', () => {
         reason: `Seat override expired at ${expiresAtIso}`,
       });
     }
+
+    // An expiry at or before now that names no zone is refused by the shape
+    // rule, which runs before the expiry rule.
+    const unzoned = '2020-01-01T00:00:00';
+    const { code, result } = await dispatch([
+      '--json',
+      JSON.stringify({ ...request, nowIso, seatOverride: { ...override, expiresAtIso: unzoned } }),
+    ]);
+
+    expect(code).toBe(1);
+    expect(result).toEqual({
+      outcome: 'refused',
+      reason: 'Seat override expiresAtIso must be a calendar-valid zoned ISO-8601 instant',
+    });
   });
 });
