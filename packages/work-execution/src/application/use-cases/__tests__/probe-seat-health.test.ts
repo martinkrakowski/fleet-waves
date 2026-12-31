@@ -10,6 +10,7 @@ import {
   type SeatHealthState,
 } from '../../ports/out/SeatHealthStorePort.out-port.js';
 import {
+  PROBE_MAX_PER_KEY_PER_DAY,
   ProbeSeatHealthUseCase,
   type SeatHealthAttentionBody,
   type SeatHealthNoticeResult,
@@ -251,14 +252,14 @@ describe('ProbeSeatHealthUseCase', () => {
         : undefined;
     };
     await expect(second.run()).resolves.toEqual({ outcome: 'probed', key: KEY, notices: 'settled' });
-    expect(second.marks).toEqual([mark(KEY, { lastProbeAtIso: before })]);
+    expect(second.marks).toEqual([mark(KEY, { lastProbeAtIso: before, dailyProbeCount: 1 })]);
     expect(second.cleared).toEqual([]);
     await second.run();
     expect(second.probed).toHaveLength(2);
 
     const unknown = new World({ marks: [mark(KEY)], answer: { outcome: 'unknown' } });
     await expect(unknown.run()).resolves.toEqual({ outcome: 'probed', key: KEY, notices: 'settled' });
-    expect(unknown.marks).toEqual([mark(KEY, { lastProbeAtIso: NOW })]);
+    expect(unknown.marks).toEqual([mark(KEY, { lastProbeAtIso: NOW, dailyProbeCount: 1 })]);
     expect(unknown.cleared).toEqual([]);
   });
 
@@ -307,7 +308,7 @@ describe('ProbeSeatHealthUseCase', () => {
     for (const world of [refusing, unknown, throwing]) {
       await expect(world.run()).resolves.toEqual({ outcome: 'probed', key: KEY, notices: 'settled' });
       expect(world.probed).toHaveLength(1);
-      expect(world.marks).toEqual([mark(KEY, { lastProbeAtIso: NOW })]);
+      expect(world.marks).toEqual([mark(KEY, { lastProbeAtIso: NOW, dailyProbeCount: 1 })]);
       expect(world.cleared).toEqual([]);
       expect(world.openKinds).toEqual(kindsOf([KEY]));
     }
@@ -333,6 +334,158 @@ describe('ProbeSeatHealthUseCase', () => {
     await expect(world.run(minutesAgo(-4.9))).resolves.toEqual({ outcome: 'none', notices: 'settled' });
     await world.run(minutesAgo(-5));
     expect(hosts()).toEqual(['host-c', 'host-a', 'host-b', 'host-a']);
+  });
+
+  it('caps probes per seat key per UTC day and still probes another key', async () => {
+    const recent = minutesAgo(10);
+    const capped = new World({
+      marks: [mark(KEY, { lastProbeAtIso: recent, dailyProbeCount: PROBE_MAX_PER_KEY_PER_DAY })],
+      answer: { outcome: 'unknown' },
+    });
+    await expect(capped.run()).resolves.toEqual({ outcome: 'none', notices: 'settled' });
+    expect(capped.probed).toEqual([]);
+    expect(capped.trace).not.toContain('save');
+    expect(capped.openKinds).toEqual(kindsOf([KEY]));
+
+    const belowCap = new World({
+      marks: [
+        mark(KEY, { lastProbeAtIso: recent, dailyProbeCount: PROBE_MAX_PER_KEY_PER_DAY }),
+        mark(OTHER_KEY, { lastProbeAtIso: recent, dailyProbeCount: PROBE_MAX_PER_KEY_PER_DAY - 1 }),
+      ],
+      answer: { outcome: 'unknown' },
+    });
+    await expect(belowCap.run()).resolves.toEqual({ outcome: 'probed', key: OTHER_KEY, notices: 'settled' });
+    expect(belowCap.probed).toEqual([{ host: 'host-b', model: 'acme/one' }]);
+    expect(belowCap.marks).toEqual([
+      mark(KEY, { lastProbeAtIso: recent, dailyProbeCount: PROBE_MAX_PER_KEY_PER_DAY }),
+      mark(OTHER_KEY, { lastProbeAtIso: NOW, dailyProbeCount: PROBE_MAX_PER_KEY_PER_DAY }),
+    ]);
+
+    const boundary = new World({
+      marks: [mark(KEY, { lastProbeAtIso: recent, dailyProbeCount: PROBE_MAX_PER_KEY_PER_DAY - 1 })],
+      answer: { outcome: 'unknown' },
+    });
+    await expect(boundary.run()).resolves.toEqual({ outcome: 'probed', key: KEY, notices: 'settled' });
+    expect(boundary.marks).toEqual([
+      mark(KEY, { lastProbeAtIso: NOW, dailyProbeCount: PROBE_MAX_PER_KEY_PER_DAY }),
+    ]);
+    await expect(boundary.run(minutesAgo(-5))).resolves.toEqual({ outcome: 'none', notices: 'settled' });
+    expect(boundary.probed).toHaveLength(1);
+  });
+
+  it('resets a seat key daily probe count on the next UTC day after cooldown', async () => {
+    const dayBefore = '2026-12-01T23:59:00.000Z';
+    const midnight = '2026-12-02T00:00:00.000Z';
+    const afterCooldown = '2026-12-02T00:05:00.000Z';
+    const world = new World({
+      marks: [mark(KEY, { lastProbeAtIso: dayBefore, dailyProbeCount: PROBE_MAX_PER_KEY_PER_DAY })],
+      answer: { outcome: 'unknown' },
+    });
+    await expect(world.run(midnight)).resolves.toEqual({ outcome: 'none', notices: 'settled' });
+    expect(world.probed).toEqual([]);
+    expect(world.trace).not.toContain('save');
+
+    await expect(world.run(afterCooldown)).resolves.toEqual({ outcome: 'probed', key: KEY, notices: 'settled' });
+    expect(world.probed).toEqual([{ host: 'host-a', model: 'acme/one' }]);
+    expect(world.marks).toEqual([mark(KEY, { lastProbeAtIso: afterCooldown, dailyProbeCount: 1 })]);
+  });
+
+  it('keeps a new-day probe time and count on the new day when failed clears restore the mark', async () => {
+    const yesterday = '2026-11-30T23:50:00.000Z';
+    const world = new World({
+      marks: [mark(KEY, { lastProbeAtIso: yesterday, dailyProbeCount: PROBE_MAX_PER_KEY_PER_DAY })],
+      answer: { outcome: 'started' },
+    });
+    let saves = 0;
+    world.fault = (step) => {
+      saves += step === 'save' ? 1 : 0;
+      return step === 'save' && saves >= 2 && saves <= 4
+        ? { before: (at) => at.write({}) }
+        : undefined;
+    };
+    await expect(world.run(NOW)).resolves.toEqual({ outcome: 'probed', key: KEY, notices: 'settled' });
+    expect(world.marks).toEqual([mark(KEY, { lastProbeAtIso: NOW, dailyProbeCount: 1 })]);
+
+    saves = 0;
+    await expect(world.run(LATER)).resolves.toEqual({ outcome: 'probed', key: KEY, notices: 'settled' });
+    expect(world.marks).toEqual([mark(KEY, { lastProbeAtIso: NOW, dailyProbeCount: 2 })]);
+  });
+
+  it('does not reset a restarted probe count across midnight when failed clears restore the mark', async () => {
+    const midnight = '2026-12-02T00:00:00.000Z';
+    const fiveMinutes = '2026-12-02T00:05:00.000Z';
+    const tenMinutes = '2026-12-02T00:10:00.000Z';
+    const world = new World({
+      marks: [mark(KEY, { lastProbeAtIso: '2026-12-01T23:55:00.000Z', dailyProbeCount: 23 })],
+      answer: { outcome: 'started' },
+    });
+    let saves = 0;
+    world.fault = (step) => {
+      saves += step === 'save' ? 1 : 0;
+      return step === 'save' && saves >= 2 && saves <= 4
+        ? { before: (at) => at.write({}) }
+        : undefined;
+    };
+    for (const now of [midnight, fiveMinutes, tenMinutes]) {
+      saves = 0;
+      await expect(world.run(now)).resolves.toEqual({ outcome: 'probed', key: KEY, notices: 'settled' });
+    }
+    expect(world.marks).toEqual([
+      mark(KEY, { lastProbeAtIso: midnight, dailyProbeCount: 3 }),
+    ]);
+  });
+
+  it('keeps the stored daily probe count when the clock moves backwards to the day before', async () => {
+    const future = '2026-12-02T00:10:00.000Z';
+    const earlierDay = '2026-12-01T23:55:00.000Z';
+    const capped = new World({
+      marks: [mark(KEY, { lastProbeAtIso: future, dailyProbeCount: PROBE_MAX_PER_KEY_PER_DAY })],
+      answer: { outcome: 'unknown' },
+    });
+    await expect(capped.run(earlierDay)).resolves.toEqual({ outcome: 'none', notices: 'settled' });
+    expect(capped.probed).toEqual([]);
+    expect(capped.trace).not.toContain('save');
+
+    const belowCap = new World({
+      marks: [mark(OTHER_KEY, { lastProbeAtIso: future, dailyProbeCount: PROBE_MAX_PER_KEY_PER_DAY - 1 })],
+      answer: { outcome: 'unknown' },
+    });
+    await expect(belowCap.run(earlierDay)).resolves.toEqual({
+      outcome: 'probed',
+      key: OTHER_KEY,
+      notices: 'settled',
+    });
+    expect(belowCap.marks).toEqual([
+      mark(OTHER_KEY, { lastProbeAtIso: earlierDay, dailyProbeCount: PROBE_MAX_PER_KEY_PER_DAY }),
+    ]);
+  });
+
+  it('counts probes across timezone offsets on the same UTC day and treats legacy marks without a count as zero', async () => {
+    const legacy = mark(THIRD_KEY, { lastProbeAtIso: '2026-12-01T06:50:00.000-05:00' });
+    const counted = mark(KEY, {
+      lastProbeAtIso: '2026-12-01T13:50:00.000+02:00',
+      dailyProbeCount: PROBE_MAX_PER_KEY_PER_DAY - 1,
+    });
+    const world = new World({ marks: [legacy, counted], answer: { outcome: 'unknown' } });
+    await expect(world.run('2026-12-01T12:00:00.000Z')).resolves.toEqual({
+      outcome: 'probed',
+      key: THIRD_KEY,
+      notices: 'settled',
+    });
+    expect(world.marks).toEqual([
+      { ...legacy, lastProbeAtIso: NOW, dailyProbeCount: 1 },
+      counted,
+    ]);
+
+    await expect(world.run('2026-12-01T07:05:00.000-05:00')).resolves.toEqual({
+      outcome: 'probed',
+      key: KEY,
+      notices: 'settled',
+    });
+    expect(world.marks).toEqual([
+      { ...legacy, lastProbeAtIso: NOW, dailyProbeCount: 1 },
+      { ...counted, lastProbeAtIso: '2026-12-01T07:05:00.000-05:00', dailyProbeCount: PROBE_MAX_PER_KEY_PER_DAY },
+    ]);
   });
 
   it('probes a key whose last probe lies far ahead of the clock', async () => {
