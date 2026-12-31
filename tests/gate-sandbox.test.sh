@@ -82,6 +82,8 @@ run() {
   (cd "$at" && FLEET_V2_GATE_LOCK_DIR=$T/locks FLEET_V2_GATE_POLL_SECONDS=1 "$W" "$@") > "$T/out" 2> "$T/err" </dev/null
   rc=$?
 }
+CHANGED='gate-sandbox: no result, look at the .git folder before the next check'
+no_result() { [ "$rc" -eq 75 ] && [ "$(tail -n 1 "$T/err")" = "$CHANGED" ] && ! grep -qF "$LINE" "$T/err"; }
 refused() { [ "$rc" -eq 75 ] && [ "$(tail -n 1 "$T/err")" = "$LINE" ] && [ ! -e "$T/ran" ]; }
 printf '#!/bin/sh\necho installed\n' > "$T/tools/fake-install"
 printf '#!/bin/sh\n: > %s/ran\n' "$T" > "$T/tools/mark"
@@ -94,8 +96,8 @@ n=\$((\$(cat "$T/calls" 2>/dev/null || echo 0) + 1))
 echo "\$n" > "$T/calls"
 echo "\$\$" > "$T/stand-in.pid"
 printf '%s\n' "\$@" > "$T/args.\$n"
-[ "\$(cat "$T/fail-at" 2>/dev/null)" != "\$n" ] || { echo 'stand-in: cannot start' >&2; exit 1; }
 if [ "\$(cat "$T/swap-git-at" 2>/dev/null)" = "\$n" ]; then mv .git "$T/git.saved"; ln -s "$T/private/created" .git; fi
+[ "\$(cat "$T/fail-at" 2>/dev/null)" != "\$n" ] || { echo 'stand-in: cannot start' >&2; exit 1; }
 # bubblewrap closes only what it is told to show. Any other open object would reach the command.
 for fd in /proc/\$\$/fd/*; do
   [ -e "\$fd" ] || continue
@@ -579,9 +581,10 @@ $own/.git" ]'
     '[ -z "$(own_owner "$me")" ] && [ "$(own_owner "$((me + 1))")" = "holds something of another user" ]'
 
   # What a command does to the .git folder. The stand-in does not protect it, so the comparison must notice.
+  # The last line is another one than that of a busy host, which a caller answers with a repeat.
   changed() { # <title> <shell command>
     run sh -c "$2"
-    check "own repository, no result after: $1" 'refused && grep -qF ".git folder of the worktree changed while the command ran (code 0)" "$T/err"'
+    check "own repository, no result after: $1" 'no_result && grep -qF ".git folder of the worktree changed while the command ran (code 0)" "$T/err"'
     new_own
   }
   changed 'a changed setting' 'git config core.fsmonitor /bin/true'
@@ -611,10 +614,112 @@ $own/.git" ]'
     echo $n > "$T/swap-git-at"; run mark
     ran=no; [ ! -e "$T/ran" ] || ran=yes; rm -f "$T/ran" "$T/swap-git-at"
     check "a .git folder swapped for a link in start $n gives 75 and creates nothing outside" \
-      'refused && [ ! -e "$T/private/created" ] && [ -L "$at/.git" ]'
+      'no_result && [ ! -e "$T/private/created" ] && [ -L "$at/.git" ]'
     [ $n = 2 ] || check 'a .git folder swapped before the command stops it from running' '[ $ran = no ]'
     mv "$T/git.saved" "$T/aside/saved.$n"; new_own
   done
+
+  # A second name of a file. Git makes them itself, for objects only, when somebody clones the worktree.
+  echo more > "$own/more"; git -C "$own" add more
+  git -C "$own" -c user.name=t -c user.email=t@example.invalid commit -q -m more
+  git -C "$own" repack -q -d; echo loose | git -C "$own" hash-object -w --stdin > "$T/loose"
+  check 'git gives no file in the .git folder a second name when it commits and packs' '[ -z "$(find "$own/.git" -type f -links +1)" ]'
+  git clone -q --local "$own" "$T/copy" 2> "$T/err"
+  twins=$(cd "$own/.git" && find . -type f -links +1)
+  check 'a clone of the worktree gives loose and packed objects a second name' \
+    'echo "$twins" | grep -q "^./objects/../" && echo "$twins" | grep -q "^./objects/pack/" && ! echo "$twins" | grep -qv "^./objects/"'
+  run mark; check 'own repository: objects with a second name from a clone are accepted' '[ "$rc" -eq 0 ] && [ -e "$T/ran" ]'
+  new_own
+  for f in config HEAD index refs/heads/lane info/exclude objects/info/alternates; do
+    mkdir -p "$own/.git/info"; [ -e "$own/.git/$f" ] || : > "$own/.git/$f"
+    ln "$own/.git/$f" "$own/twin"; not_own "a second name of $f" 'the .git folder of the worktree holds a file that has a second name'
+  done
+  run sh -c 'ln .git/config twin'
+  check 'own repository: a second name made while the command runs gives no result and its own reason' \
+    'no_result && grep -qF "changed while the command ran (code 0), it holds a file that has a second name" "$T/err"'
+  new_own
+
+  # Settings that lead further than the compared folder. Git itself says that each spelling is that setting.
+  setting() { # <name git gives it> <name in the reason> <text for printf>
+    printf "$3" >> "$own/.git/config"
+    git config -f "$own/.git/config" --name-only --list 2>/dev/null | grep -qix -e "$1" || bad "git does not read $1 in: $3"
+    not_own "$1 as $(printf '%s' "$3" | tr '\t' ' ')" "the .git folder of the worktree has a setting that is not accepted: $2"
+  }
+  setting include.path include '[include]\n\tpath = /elsewhere\n'
+  setting include.path include '[InClude]path=/elsewhere\n'
+  setting includeif.onbranch:lane.path includeIf '[includeIf "onbranch:lane"]\n\tpath = /elsewhere\n'
+  setting 'includeif.a\]"b.path' includeIf '[IncludeIF \t"a]\\"b"] path = /elsewhere\n'
+  setting extensions.worktreeconfig extensions.worktreeConfig '[extensions]\n\tworktreeConfig = true\n'
+  setting extensions.worktreeconfig extensions.worktreeConfig '[EXTENSIONS]\n\tWORKTREECONFIG\n'
+  setting core.hookspath core.hooksPath '[core]\n\thooksPath = /elsewhere\n'
+  setting core.hookspath core.hooksPath ' \t [CORE] \t HOOKSpath\t=/elsewhere'
+  setting core.fsmonitor core.fsmonitor '[core]\n# [user]\nfsmonitor = /elsewhere\n'
+  setting core.fsmonitor core.fsmonitor '[user] [core] fsmonitor = /elsewhere\n'
+  setting core.sshcommand core.sshCommand '[core] ; [user]\n sshCommand = "/elsewhere" # x\n'
+  setting filter.x.clean filter '[filter "x"]\n\tclean = /elsewhere\n'
+  setting filter.x.process filter '[Filter.x]\n\tprocess = /elsewhere\n'
+  setting core.x.hookspath core.hooksPath '[core.x]\n\thooksPath = /elsewhere\n' # git has no such setting; it is refused as well
+  setting diff.external diff.external '[diff]\n\texternal = /elsewhere\n'
+  setting alias.x 'alias that starts a program' '[alias]\n\tx = !/elsewhere\n'
+  setting alias.x 'alias that starts a program' '[Alias] x = "" "!/elsewhere"\n'
+  git -C "$own" config extensions.worktreeConfig true; : > "$own/.git/config.worktree"
+  not_own 'a setting as git writes it' 'the .git folder of the worktree is not a repository of its own: config.worktree'
+  : > "$own/.git/config.worktree"; not_own 'a second configuration file' 'the .git folder of the worktree is not a repository of its own: config.worktree'
+  printf '[Core] WorkTree\t= /elsewhere\n' >> "$own/.git/config"; not_own 'core.worktree in another spelling' 'the .git folder of the worktree is not a repository of its own: core.worktree'
+  unclear() { # <title> <text for printf>
+    printf "$2" >> "$own/.git/config"; not_own "$1" 'the .git folder of the worktree has a config that cannot be read with certainty'
+  }
+  unclear 'a value that goes on in the next line' '[user]\n\tname = a\\\n[core]\n'
+  unclear 'a header that is not closed' '[core\n'
+  unclear 'a header with an unknown sign' '[co_re]\n'
+  unclear 'a name with an unknown sign' '[core]\n\thooks_path = x\n'
+  unclear 'a carriage return' '[user]\r\n'
+  unclear 'a zero byte' '[user]\n\tname = a\000b\n'
+  unclear 'a very large configuration' "$(printf '#%070000d' 0)"
+  printf 'name = x\n' > "$own/.git/config"; not_own 'a setting without a header' 'the .git folder of the worktree has a config that cannot be read with certainty: line 1'
+  printf '\357\273\277[core]\n' > "$own/.git/config"; not_own 'a mark before the first line' 'the .git folder of the worktree has a config that cannot be read with certainty: line 1'
+
+  # What the platform writes when it makes such a worktree, and settings that lead nowhere else.
+  git init -q --template= --object-format=sha256 --initial-branch=lane -- "$T/made"
+  git -C "$T/made" remote add -- origin https://example.invalid/a/b
+  git -C "$T/made" config --local -- user.name 'Zoë "Q" #x; \ [core] hooksPath = é'
+  git -C "$T/made" config --local -- user.email t@example.invalid
+  cp "$T/made/.git/config" "$own/.git/config"; run mark
+  check 'own repository: the configuration of a new one is accepted' '[ "$rc" -eq 0 ] && [ -e "$T/ran" ] && grep -q objectformat "$own/.git/config"'
+  printf '# [include]\n; hooksPath = x\n\n[branch "a \\"]b"]\n\tremote = origin\n[alias]\n\tst = status !x\n[diff "x"]\n\tbinary\n[core]\n\tpager = cat' >> "$own/.git/config"
+  run mark; check 'own repository: other settings and comments are accepted' '[ "$rc" -eq 0 ] && [ -e "$T/ran" ]'
+  new_own
+
+  # A change is told before a view that failed, because a caller repeats after the latter.
+  echo 1 > "$T/swap-git-at"; echo 1 > "$T/fail-at"; run mark; mv "$T/git.saved" "$T/aside/failed.1"; new_own
+  check 'own repository: a change and a failed trial start give the line of the change' 'no_result && [ ! -e "$T/ran" ] && grep -qF "changed before the command" "$T/err"'
+  echo 2 > "$T/swap-git-at"; echo 2 > "$T/fail-at"; run mark; mv "$T/git.saved" "$T/aside/failed.2"; new_own
+  check 'own repository: a change and a view without a result give the line of the change' 'no_result && grep -qF "changed while the command ran (code 1)" "$T/err"'
+  rm -f "$T/swap-git-at"
+  echo 1 > "$T/fail-at"; run mark
+  check 'own repository: a failed trial start alone gives the slot line' 'refused && grep -qF "the trial start failed" "$T/err"'
+  echo 2 > "$T/fail-at"; run mark; rm -f "$T/fail-at"
+  check 'own repository: a view without a result alone gives the slot line' 'refused && grep -qF "ended without a result" "$T/err"'
+
+  # A stop during the last comparison. This copy of the wrapper waits there, so that the test can hit it.
+  sed "s|^same_git() {|&\n  [[ -z \$ended ]] \|\| { : > $T/comparing; while [[ -e $T/hold-compare ]]; do sleep 0.1; done; }|" "$W" > "$T/lib/view-waits"
+  chmod 755 "$T/lib/view-waits"
+  stopped() { # <command>: TERM arrives during the comparison after it
+    rm -f "$T/comparing"; : > "$T/hold-compare"
+    (cd "$at" && FLEET_V2_GATE_LOCK_DIR=$T/locks exec "$T/lib/view-waits" sh -c "$1") > "$T/out" 2> "$T/err" </dev/null &
+    pid=$!
+    wait_for '[ -e "$T/comparing" ]'
+    if tr '\0' ' ' < "/proc/$pid/cmdline" | grep -qF "$T/lib/view-waits"; then kill -s TERM "$pid"; else bad 'the recorded process is not the wrapper'; fi
+    rm "$T/hold-compare"
+    wait "$pid"
+    rc=$?
+  }
+  stopped true
+  check 'TERM during the last comparison says so' \
+    'refused && grep -qF "stopped after the command ended, during the last comparison" "$T/err" && ! grep -qF "before the command started" "$T/err"'
+  stopped 'echo "# x" >> .git/config'
+  check 'TERM during the last comparison of a changed .git folder gives the line of the change' 'no_result && [ -z "$(ls -A "$T/scratch")" ]'
+  new_own
   at=$T/trees/one; conf
 fi
 
@@ -765,9 +870,18 @@ FORKS
     done
     run sh -c 'mv .git moved; git rev-parse HEAD'
     check 'real: a command cannot move the .git folder' '[ "$rc" -eq 0 ] && [ "$(cat "$T/out")" = "$(git -C "$own" rev-parse HEAD)" ]'
-    ln "$own/.git/config" "$own/twin"
-    run sh -c 'echo "# x" >> twin'
-    check 'real: a change through a second name of a file gives no result' 'refused && grep -qF "folder of the worktree changed" "$T/err"'
+    run sh -c 'ln .git/config twin || exit 9'
+    check 'real: a command cannot give a file of the .git folder a second name' '[ "$rc" -eq 9 ] && [ ! -e "$own/twin" ]'
+    ln "$own/.git/config" "$own/twin"; run mark
+    check 'real: a .git folder with a second name of its configuration starts nothing' 'refused && grep -qF "has a second name" "$T/err"'
+    rm "$own/twin"
+    # Another process changes the folder while the command runs: the test itself, from outside.
+    (cd "$at" && FLEET_V2_GATE_LOCK_DIR=$T/locks exec "$W" sh -c ': > up; n=0; until [ -e go ] || [ $n -ge 600 ]; do n=$((n + 1)); sleep 0.1; done') > "$T/out" 2> "$T/err" </dev/null &
+    pid=$!
+    wait_for '[ -e "$own/up" ]'; echo '# x' >> "$own/.git/config"; : > "$own/go"
+    wait "$pid"
+    rc=$?
+    check 'real: a change from outside while the command runs gives no result and not the slot line' 'no_result && grep -qF "changed while the command ran (code 0)" "$T/err"'
     n=0
     for to in "$T/private/created" "/oldroot$T/private/created" "$T/private"; do
       new_own; n=$((n + 1)); before=$(ls -A "$T/private")
@@ -775,7 +889,7 @@ FORKS
         "$T" "$T" "$own" "$T" "$n" "$to" "$own" > "$T/lib/swapper"
       copy "$W" "$me" "$T/lib/swapper"; : > "$T/swap"; run mark
       check "real: a link in place of the .git folder runs nothing and creates nothing outside ($n)" \
-        'refused && [ -L "$own/.git" ] && [ "$(ls -A "$T/private")" = "$before" ]'
+        'no_result && [ ! -e "$T/ran" ] && [ -L "$own/.git" ] && [ "$(ls -A "$T/private")" = "$before" ]'
     done
     copy "$W" "$me" /usr/bin/bwrap; new_own; at=$T/trees/one; conf
   fi
