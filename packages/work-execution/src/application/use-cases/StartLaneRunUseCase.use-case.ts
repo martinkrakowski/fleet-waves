@@ -28,7 +28,7 @@
  * exactly a start in progress, which the reaper cannot tell from a crashed
  * one. The prepare notes D7 are K6's and are not placed here.
  *
- * A lane folder that is a git repository of its own (`start-own-lane.ts`) has the same steps with the attempt
+ * A lane folder that is a git repository of its own (`recorded-own-lane.ts`) has the same steps with the attempt
  * recorded first: 1 reserve, 2a the `intent-recorded` attempt with the folder's form and base and without a brief,
  * 2b the folder, 3 the brief, 4 the brief's digest and path on the attempt, 5 the run.
  *
@@ -63,7 +63,7 @@ import {
   seatMatchesAssignment,
   seatSelectionRecord,
 } from '../../domain/seat-selection.js';
-import { makeOwnLane, startLaneFormOf, type StartOwnLanePort } from './start-own-lane.js';
+import { makeOwnLane, startLaneFormOf, type StartOwnLanePort } from './recorded-own-lane.js';
 import { withinBudget } from './budget-preference.js';
 import type { BudgetRestingResolver } from './budget-preference.js';
 import { SeatBarUnreadableError } from './free-seat-eligibility.js';
