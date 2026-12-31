@@ -1987,8 +1987,9 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
     if (facts.ci === 'passed') {
       return enter('merging');
     }
-    if (facts.ciQualityUnchangedPass === true) {
+    if (facts.ciQualityUnchangedPass === true && facts.mergeEnqueue !== 'dropped-fixable') {
       // The quality check is not required and has no findings on the changed lines: the run merges.
+      // A head that the merge queue already dropped is not sent there again: it is judged as a failure below.
       return { kind: 'enter', to: 'merging', detail: QUALITY_CHECK_NO_FINDINGS_ON_CHANGED_LINES };
     }
     const outcome = afterLaneRunFailure(record.round, 'ci', fixRoundLimit);

@@ -4728,6 +4728,14 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
     expect(detailReads).toEqual([COMMIT_A]);
   });
 
+  it('parks an unchanged non-required quality check when the merge queue already dropped the head', async () => {
+    const { harness } = await spentRoundsHarness(UNCHANGED_PASS);
+    const enqueue = `${RUN_ID}/r2/merge-enqueue@${HEAD12_A}`;
+    await appendIntent(harness, enqueue, null, NOW);
+    await appendResult(harness, enqueue, 'completed', 'merge-dropped', NOW, 'checks');
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'ci-failed-no-rounds', qualifier: null });
+  });
+
   it('starts an ordinary round-0 ci fix round when quality findings hit changed lines or another check failed', async () => {
     for (const details of [
       { ...UNCHANGED_PASS, qualityOnChangedLines: 'some' as const, qualityCheckRequired: true },

@@ -119,6 +119,14 @@ describe('quality-only CI failures whose findings lie outside the changed lines'
     expect(nextLaneRunAction(record(2), facts({ ciQualityUnchangedPass: true }), NOW)).toEqual(PASS);
   });
 
+  it('never sends a head to merging again that the merge queue already dropped', () => {
+    const dropped = { ciQualityUnchangedPass: true, mergeEnqueue: 'dropped-fixable' } as const;
+    expect(nextLaneRunAction(record(2), facts(dropped), NOW)).toEqual({
+      kind: 'park', reason: 'ci-failed-no-rounds', qualifier: null, parkedFrom: 'watching-ci',
+    });
+    expect(nextLaneRunAction(roundZero(), roundZeroFacts(dropped), NOW)).toMatchObject({ kind: 'act', step: 'ci', round: 0 });
+  });
+
   it('starts an ordinary ci fix round in round 0 when quality findings hit changed lines or another check failed', () => {
     for (const over of [{}, { ciQualityUnchangedPass: false }, { ciFixAvailable: false }]) {
       expect(nextLaneRunAction(roundZero(), roundZeroFacts(over), NOW)).toMatchObject({ kind: 'act', step: 'ci', round: 0 });
