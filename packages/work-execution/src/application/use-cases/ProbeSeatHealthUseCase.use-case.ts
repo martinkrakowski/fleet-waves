@@ -186,10 +186,9 @@ function hasClear(state: SeatHealthState, key: string, nowIso: string): boolean 
 function isOwnMark(state: SeatHealthState, chosen: SeatHealthMark, nowIso: string): boolean {
   const mark = state.marks.find((entry) => entry.key === chosen.key);
   return (
-    mark !== undefined &&
-    mark.markedAtIso === chosen.markedAtIso &&
-    mark.code === chosen.code &&
-    mark.lastProbeAtIso === nowIso
+    mark?.markedAtIso === chosen.markedAtIso &&
+    mark?.code === chosen.code &&
+    mark?.lastProbeAtIso === nowIso
   );
 }
 

@@ -137,7 +137,7 @@ const MARK_FIELDS = ['code', 'key', 'lastProbeAtIso', 'markedAtIso'];
 
 /** The storeable shape of one mark beyond what the codec enforces on a bounded list. */
 function isStoreableMark(mark: SeatHealthMark): boolean {
-  const fields = Object.keys(mark).sort();
+  const fields = Object.keys(mark).sort((left, right) => left.localeCompare(right));
   return (
     fields.length === MARK_FIELDS.length &&
     fields.every((field, index) => field === MARK_FIELDS[index]) &&
@@ -166,11 +166,10 @@ function boundedMarks(marks: readonly SeatHealthMark[]): SeatHealthMark[] | null
   if (ordered.length <= SEAT_HEALTH_MAX_MARKS) {
     return [...marks];
   }
-  return ordered
-    .sort((left, right) => left.atMs - right.atMs || left.index - right.index)
-    .slice(-SEAT_HEALTH_MAX_MARKS)
-    .sort((left, right) => left.index - right.index)
-    .map(({ mark }) => mark);
+  ordered.sort((left, right) => left.atMs - right.atMs || left.index - right.index);
+  const kept = ordered.slice(-SEAT_HEALTH_MAX_MARKS);
+  kept.sort((left, right) => left.index - right.index);
+  return kept.map(({ mark }) => mark);
 }
 
 /** The exact bytes of the next state, or `null` when a later load would refuse them. */
