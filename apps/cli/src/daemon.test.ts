@@ -1,4 +1,4 @@
-// DT10b: `fleet-v2 daemon tick|status|pause|resume` end to end against temporary
+// DT10b: `fleet-v2 daemon tick|status|pause|resume|takeover-check` end to end against temporary
 // state directories and a stub `gh` transport (no network, no git, no real forge).
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,6 +9,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vites
 import {
   sha256HexDigest,
   SpdSayHostAudibleAlertAdapter,
+  type CommandExecutorPort,
   type GhInvocationResult,
   type DaemonStatusRecord,
 } from '@fleet/work-execution';
@@ -20,8 +21,10 @@ import {
   daemonCommand,
   daemonHelpRequested,
   watchdogRepositoryReport,
+  type DaemonCliOptions,
 } from './daemon.js';
 import {
+  createDriverTakeoverPreflight,
   mergePolicySourceFromLoad,
   resolveAudibleAlertMode,
   toDaemonRepositoryRefs,
@@ -2146,5 +2149,307 @@ describe('daemon robustness (DT10b, F96)', () => {
     const ok = harness();
     ok.gh.probe = async () => ({ exitCode: 0, stdout: JSON.stringify({ pad: 'x'.repeat(60_000) }), stderr: '' });
     expect(lastJson((await run(ok.runtime, ['daemon', 'tick'])).out)).toMatchObject({ forgeReachable: true });
+  });
+});
+
+describe('daemon takeover-check', () => {
+  const PATTERN = '[d]rive-runs.sh';
+  const LOCK = '/srv/fleet/driver.lock';
+  const NOW = '2026-12-31T12:00:00.000Z';
+  const LATER = '2026-12-31T13:00:00.000Z';
+  const EARLIER = '2026-12-31T11:00:00.000Z';
+  const ARGS = ['--process-pattern', PATTERN, '--lock-path', LOCK] as const;
+  const LOCK_INODE = '4242';
+  const OTHER_LOCK_ROW = '1: FLOCK  ADVISORY  WRITE 11 08:01:777 0 EOF\n';
+
+  interface HostFacts {
+    readonly pids?: string;
+    readonly pgrepExit?: number;
+    readonly locks?: string;
+  }
+
+  /** A host whose three read commands answer fixed text; every argv is recorded. */
+  function hostExecutor(facts: HostFacts = {}): CommandExecutorPort & { readonly calls: string[][] } {
+    const calls: string[][] = [];
+    const pids = facts.pids ?? '';
+    const answer = (exitCode: number, stdout: string) => ({ exitCode, stdout, stderr: '' });
+    return {
+      calls,
+      run: async (argv: readonly string[]) => {
+        calls.push([...argv]);
+        if (argv[0] === 'pgrep') return answer(facts.pgrepExit ?? (pids === '' ? 1 : 0), pids);
+        if (argv[0] === 'stat') return answer(0, `${LOCK_INODE}\n`);
+        if (argv[0] === 'cat') return answer(0, facts.locks ?? OTHER_LOCK_ROW);
+        throw new Error('unexpected command');
+      },
+    } as CommandExecutorPort & { readonly calls: string[][] };
+  }
+
+  async function check(
+    args: readonly string[],
+    options: DaemonCliOptions,
+  ): Promise<{ readonly code: number; readonly out: string; readonly err: string }> {
+    let out = '';
+    let err = '';
+    const io: CliIo = { stdout: (text) => { out += text; }, stderr: (text) => { err += text; } };
+    const code = await daemonCommand(['takeover-check', ...args], io, harness().runtime, { now: () => NOW, ...options });
+    return { code, out, err };
+  }
+
+  function withHost(stateDir: string, executor: CommandExecutorPort): DaemonCliOptions {
+    return { stateDir, createTakeoverPreflight: (input) => createDriverTakeoverPreflight({ ...input, executor }) };
+  }
+
+  function writeLease(stateDir: string, leaseUntilIso: string): void {
+    writeFileSync(
+      path.join(stateDir, 'conductor-driver-lease.json'),
+      JSON.stringify([{ version: 1, holderId: 'driver-a', fence: 3, leaseUntilIso }]),
+      'utf8',
+    );
+  }
+
+  function requestRecord(index: number, state = 'queued'): Record<string, unknown> {
+    return {
+      schemaVersion: 1,
+      requestId: `01J0000000000000000000${String(index).padStart(4, '0')}`,
+      revision: 1,
+      kind: 'dispatch-attempt',
+      projectId: 'fixture-project',
+      target: { attemptId: `attempt-fixture-${index}` },
+      requestedBy: { via: 'web', sessionId: 'web-session-1' },
+      createdAtIso: '2026-12-31T11:55:00.000Z',
+      expiresAtIso: '2026-12-31T12:10:00.000Z',
+      updatedAtIso: '2026-12-31T11:55:00.000Z',
+      state,
+      fence: 0,
+      claimCount: 0,
+      claim: null,
+      deferredUntilIso: null,
+      reason: null,
+      linked: null,
+    };
+  }
+
+  function writeRequests(stateDir: string, records: readonly unknown[]): void {
+    writeFileSync(path.join(stateDir, 'orchestrator-requests.json'), JSON.stringify(records), 'utf8');
+  }
+
+  it('--help and -h print the help with the pattern hint and exit 0', async () => {
+    for (const token of ['--help', '-h']) {
+      const result = await run(undefined, ['daemon', 'takeover-check', token]);
+      expect(result).toEqual({ code: 0, out: `${DAEMON_HELP}\n`, err: '' });
+    }
+    expect(DAEMON_HELP).toContain('daemon takeover-check --process-pattern <pattern> --lock-path <path> [--json]');
+    expect(DAEMON_HELP).toContain('pattern must not match itself, e.g. [d]rive-runs');
+  });
+
+  it('a clear host and an empty state directory answer clear with exit 0, run read commands only and create no file', async () => {
+    const stateDir = tempDir();
+    const executor = hostExecutor();
+    const result = await check(ARGS, withHost(stateDir, executor));
+    expect(result.code).toBe(0);
+    expect(result.err).toBe('');
+    expect(result.out).toBe(
+      `${JSON.stringify({
+        outcome: 'checked',
+        verdict: 'clear',
+        lease: { status: 'none', holderId: null, leaseUntilIso: null, fence: 0 },
+        legacy: { status: 'clear', liveProcessCount: 0, lockHeld: false },
+        pendingRequests: 0,
+      })}\n`,
+    );
+    const probe = [
+      ['pgrep', '-f', '--', PATTERN],
+      ['stat', '-L', '-c', '%i', '--', LOCK],
+      ['cat', '/proc/locks'],
+    ];
+    expect(executor.calls).toEqual([...probe, ...probe]);
+    expect(readdirSync(stateDir)).toEqual([]);
+  });
+
+  it('runs through runCli with the = flag form and --json, and prints one JSON line', async () => {
+    const stateDir = tempDir();
+    const out: string[] = [];
+    const io: CliIo = { stdout: (text) => out.push(text), stderr: () => undefined };
+    const argv = ['--state-dir', stateDir, 'daemon', 'takeover-check', '--json', `--lock-path=${LOCK}`, `--process-pattern=${PATTERN}`];
+    const none = undefined;
+    const code = await runCli(
+      argv, io, harness().runtime, none, none, none, none, none, none, none, none, none, none, none,
+      { now: () => NOW, createTakeoverPreflight: withHost(stateDir, hostExecutor()).createTakeoverPreflight },
+    );
+    expect(code).toBe(0);
+    expect(out).toHaveLength(1);
+    expect(lastJson(out[0])).toMatchObject({ outcome: 'checked', verdict: 'clear' });
+  });
+
+  it('a live legacy process, or only its held lock, answers legacy-live with exit 1', async () => {
+    const live = await check(ARGS, withHost(tempDir(), hostExecutor({ pids: '101\n102\n' })));
+    expect(live.code).toBe(1);
+    expect(lastJson(live.out)).toMatchObject({
+      outcome: 'checked', verdict: 'legacy-live', legacy: { status: 'live', liveProcessCount: 2, lockHeld: false },
+    });
+    const locks = `1: FLOCK  ADVISORY  WRITE 11 08:01:${LOCK_INODE} 0 EOF\n`;
+    const locked = await check(ARGS, withHost(tempDir(), hostExecutor({ locks })));
+    expect(locked.code).toBe(1);
+    expect(lastJson(locked.out)).toMatchObject({
+      outcome: 'checked', verdict: 'legacy-live', legacy: { status: 'live', liveProcessCount: 0, lockHeld: true },
+    });
+  });
+
+  it('a held driver lease answers lease-held with exit 1, a lapsed one answers clear with exit 0', async () => {
+    const held = tempDir();
+    writeLease(held, LATER);
+    const heldResult = await check(ARGS, withHost(held, hostExecutor()));
+    expect(heldResult.code).toBe(1);
+    expect(lastJson(heldResult.out)).toMatchObject({
+      outcome: 'checked', verdict: 'lease-held', lease: { status: 'held', holderId: 'driver-a', fence: 3 },
+    });
+    const lapsed = tempDir();
+    writeLease(lapsed, EARLIER);
+    const lapsedResult = await check(ARGS, withHost(lapsed, hostExecutor()));
+    expect(lapsedResult.code).toBe(0);
+    expect(lastJson(lapsedResult.out)).toMatchObject({ verdict: 'clear', lease: { status: 'expired', fence: 3 } });
+  });
+
+  it('pending requests are counted without the ended ones and do not block a clear answer', async () => {
+    const stateDir = tempDir();
+    writeRequests(stateDir, [requestRecord(1), requestRecord(2), requestRecord(3, 'expired')]);
+    const result = await check(ARGS, withHost(stateDir, hostExecutor()));
+    expect(lastJson(result.out)).toMatchObject({ verdict: 'clear', pendingRequests: 2 });
+    expect(result.code).toBe(0);
+  });
+
+  it('a probe that fails, an unreadable lease and an unreadable request store each answer unknown with exit 1 and change no file', async () => {
+    const probeFailed = await check(ARGS, withHost(tempDir(), hostExecutor({ pgrepExit: 2 })));
+    expect(probeFailed.code).toBe(1);
+    expect(lastJson(probeFailed.out)).toMatchObject({ outcome: 'checked', verdict: 'unknown', legacy: { status: 'unknown' } });
+
+    for (const [file, unknownFact] of [
+      ['conductor-driver-lease.json', { lease: { status: 'unknown' } }],
+      ['orchestrator-requests.json', { pendingRequests: null }],
+    ] as const) {
+      const stateDir = tempDir();
+      writeFileSync(path.join(stateDir, file), '{not json', 'utf8');
+      const result = await check(ARGS, withHost(stateDir, hostExecutor()));
+      expect(result.code, file).toBe(1);
+      expect(lastJson(result.out)).toMatchObject({ outcome: 'checked', verdict: 'unknown', ...unknownFact });
+      expect(readdirSync(stateDir)).toEqual([file]);
+      expect(readFileSync(path.join(stateDir, file), 'utf8')).toBe('{not json');
+    }
+  });
+
+  it('a pending request list that is cut short answers unknown with exit 1, a full page still counts', async () => {
+    const full = tempDir();
+    writeRequests(full, Array.from({ length: 1000 }, (_, index) => requestRecord(index)));
+    expect(lastJson((await check(ARGS, withHost(full, hostExecutor()))).out)).toMatchObject({
+      verdict: 'clear', pendingRequests: 1000,
+    });
+    const cut = tempDir();
+    writeRequests(cut, Array.from({ length: 1001 }, (_, index) => requestRecord(index)));
+    const result = await check(ARGS, withHost(cut, hostExecutor()));
+    expect(result.code).toBe(1);
+    expect(lastJson(result.out)).toMatchObject({ outcome: 'checked', verdict: 'unknown', pendingRequests: null });
+  });
+
+  it('a state directory that does not exist, or is a file, answers unknown with exit 1 and is not created', async () => {
+    const parent = tempDir();
+    const missing = path.join(parent, 'missing');
+    const file = path.join(parent, 'file');
+    writeFileSync(file, '', 'utf8');
+    for (const stateDir of [missing, file]) {
+      const result = await check(ARGS, withHost(stateDir, hostExecutor()));
+      expect(result.code).toBe(1);
+      expect(lastJson(result.out)).toMatchObject({ outcome: 'checked', verdict: 'unknown', lease: { status: 'unknown' } });
+      expect(result.out + result.err).not.toContain(parent);
+    }
+    expect(readdirSync(parent)).toEqual(['file']);
+  });
+
+  it('a preflight that throws, while built or while run, answers unknown with preflight-error, exit 1 and no error text', async () => {
+    const secret = 'failure text /srv/private';
+    const factories: ReadonlyArray<NonNullable<DaemonCliOptions['createTakeoverPreflight']>> = [
+      () => { throw new Error(secret); },
+      () => ({ execute: async () => { throw new Error(secret); } }),
+    ];
+    for (const createTakeoverPreflight of factories) {
+      expect(await check(ARGS, { stateDir: tempDir(), createTakeoverPreflight })).toEqual({
+        code: 1,
+        out: `${JSON.stringify({ outcome: 'checked', verdict: 'unknown', reason: 'preflight-error' })}\n`,
+        err: '',
+      });
+    }
+  });
+
+  it('a clock that cannot be read answers unknown with exit 1', async () => {
+    const result = await check(ARGS, { ...withHost(tempDir(), hostExecutor()), now: () => 'not a time' });
+    expect(result.code).toBe(1);
+    expect(lastJson(result.out)).toMatchObject({ outcome: 'checked', verdict: 'unknown' });
+  });
+
+  it('without a state directory it refuses with state-dir-required and exit 1 and runs no command', async () => {
+    const executor = hostExecutor();
+    for (const stateDir of [undefined, ' ']) {
+      const options = { ...withHost('', executor), stateDir };
+      expect(await check(ARGS, options)).toEqual({
+        code: 1,
+        out: `${JSON.stringify({ outcome: 'refused', reason: 'state-dir-required' })}\n`,
+        err: '',
+      });
+    }
+    expect(executor.calls).toEqual([]);
+  });
+
+  describe('usage errors exit 2 with the fixed message and the help, echo nothing and run nothing', () => {
+    const flag = (pattern: string, lockPath: string): readonly string[] => [
+      '--process-pattern', pattern, '--lock-path', lockPath,
+    ];
+    const cases: ReadonlyArray<readonly [string, readonly string[]]> = [
+      ['no flags', []],
+      ['a missing pattern', ['--lock-path', LOCK]],
+      ['a missing lock path', ['--process-pattern', PATTERN]],
+      ['a pattern flag without a value', ['--lock-path', LOCK, '--process-pattern']],
+      ['a lock path flag without a value', ['--process-pattern', PATTERN, '--lock-path']],
+      ['an empty pattern', flag('', LOCK)],
+      ['a pattern over 128 characters', flag(`[d]${'z'.repeat(126)}`, LOCK)],
+      ['a pattern with a newline', flag('[d]rive\nruns', LOCK)],
+      ['a pattern with a NUL', flag('[d]rive\0runs', LOCK)],
+      ['a pattern that matches its own text', flag('drive-runs.sh', LOCK)],
+      ['a pattern with an escape pgrep reads as a plain letter', flag('drive-runs-v\\d+', LOCK)],
+      ['a pattern with such an escape in a set', flag('drive-runs-v[\\d]', LOCK)],
+      ['an anchored pattern that matches only its own text', flag('^.{6}$', LOCK)],
+      ['a pattern that matches the subcommand', flag('[t]akeover-check', LOCK)],
+      ['a pattern that matches the lock path', flag('[f]leet/driver', LOCK)],
+      ['a pattern that matches the start of the process line', flag('[f]ixture-cli', LOCK)],
+      ['an invalid pattern', flag('[d', LOCK)],
+      ['a relative lock path', flag(PATTERN, 'srv/driver.lock')],
+      ['an empty lock path', flag(PATTERN, '')],
+      ['a lock path with a parent segment', flag(PATTERN, '/srv/../driver.lock')],
+      ['a lock path with a control character', flag(PATTERN, '/srv/driver\u0007.lock')],
+      ['a lock path over 1024 characters', flag(PATTERN, `/${'z'.repeat(1024)}`)],
+      ['a duplicate pattern', [...ARGS, '--process-pattern', PATTERN]],
+      ['a duplicate lock path', [...ARGS, '--lock-path', LOCK]],
+      ['a duplicate --json', [...ARGS, '--json', '--json']],
+      ['--json with a value', [...ARGS, '--json=true']],
+      ['an unknown flag', [...ARGS, '--qqzz']],
+      ['a positional word', [...ARGS, 'qqzz']],
+    ];
+    for (const [name, args] of cases) {
+      it(name, async () => {
+        const executor = hostExecutor();
+        const result = await check(args, {
+          ...withHost(tempDir(), executor),
+          ownProcessLine: 'node /srv/fixture-cli/bin.js daemon takeover-check',
+        });
+        expect(result).toEqual({ code: 2, out: '', err: `Invalid daemon takeover-check arguments\n${DAEMON_HELP}\n` });
+        expect(executor.calls).toEqual([]);
+      });
+    }
+  });
+
+  it('values at the length limits are accepted', async () => {
+    const pattern = `[d]${'z'.repeat(125)}`;
+    const lockPath = `/${'z'.repeat(1023)}`;
+    const args = ['--process-pattern', pattern, '--lock-path', lockPath];
+    expect((await check(args, withHost(tempDir(), hostExecutor()))).code).toBe(0);
   });
 });

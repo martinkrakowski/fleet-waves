@@ -1,12 +1,13 @@
 /**
  * Daemon composition (lane DT10b): builds the stores, the merge pass, the tick
  * and status use cases and the deadline-guarded forge probe behind
- * `fleet-v2 daemon tick|status|pause|resume`. Called by the CLI composition
- * root; it performs no I/O at construction and runs no `git` subprocess (every
+ * `fleet-v2 daemon tick|status|pause|resume`, and the read-only preflight behind
+ * `daemon takeover-check`. Called by the CLI composition root; it performs no I/O at construction and runs no `git` subprocess (every
  * forge read and the probe go through the injected `gh` runner, an argument
  * array without a shell).
  */
 import { newUlid } from '../ulid.js';
+import { promises as fs } from 'node:fs';
 import { types } from 'node:util';
 
 import {
@@ -20,6 +21,10 @@ import {
   MergeVerificationAdapter,
   ChainAttentionAdapter,
   ChainRepositoryAdapter,
+  ConductorDriverLeaseAdapter,
+  DriverTakeoverPreflightUseCase,
+  LegacyDriverProbeAdapter,
+  LocalExecutor,
   RefreshChainsUseCase,
   RunDaemonTickUseCase,
   TrainHealthAttentionAdapter,
@@ -32,6 +37,7 @@ import {
   computeCallBudget,
   isZonedIsoDateTime,
   mergeQueueRepositoryDigest,
+  type CommandExecutorPort,
   type DaemonRepositoryRef,
   type GhForgeMergeReadAdapter,
   type GhInvocationResult,
@@ -55,9 +61,70 @@ import {
   type FleetInstallationModel,
   type LoadResult,
 } from '@fleet/installation';
+import {
+  OrchestratorRequestRepositoryAdapter,
+  type OrchestratorRequestState,
+} from '@fleet/operator-coordination';
 
 import { ReplanDigestJob, type ProposeReplanDryRunPort } from '../daemon/replan-digest-job.js';
 import type { FleetCliRuntime, FleetCliRuntimeOptions } from '../composition.js';
+
+/** The states of a request that has not ended, counted by the takeover preflight. */
+const PENDING_ORCHESTRATOR_REQUEST_STATES: readonly OrchestratorRequestState[] = [
+  'queued',
+  'claimed',
+  'cancel-requested',
+  'deferred',
+];
+
+export interface CreateDriverTakeoverPreflightInput {
+  readonly stateDir: string;
+  readonly processPattern: string;
+  readonly lockPath: string;
+  readonly nowIso: () => string;
+  /** Runs the probe's read commands; this host's executor when absent. */
+  readonly executor?: CommandExecutorPort;
+}
+
+/**
+ * The read-only driver takeover preflight: both stores are opened with
+ * `readOnly: true`, so nothing is created, locked or quarantined, and the
+ * legacy probe runs only its bounded read commands.
+ *
+ * A lease file that is absent means "no lease" only inside a state directory
+ * that is there: a missing directory fails the lease read, which makes the
+ * verdict `unknown`.
+ */
+export function createDriverTakeoverPreflight(
+  input: CreateDriverTakeoverPreflightInput,
+): Pick<DriverTakeoverPreflightUseCase, 'execute'> {
+  const { stateDir, processPattern, lockPath, nowIso } = input;
+  const leaseStore = new ConductorDriverLeaseAdapter({ stateDir, readOnly: true });
+  const requests = new OrchestratorRequestRepositoryAdapter({ stateDir, readOnly: true });
+  return new DriverTakeoverPreflightUseCase({
+    lease: {
+      read: async () => {
+        if (!(await fs.stat(stateDir)).isDirectory()) {
+          throw new Error('state-dir-unavailable');
+        }
+        return await leaseStore.read();
+      },
+    },
+    legacyProbe: new LegacyDriverProbeAdapter({
+      executor: input.executor ?? new LocalExecutor(),
+      processPattern,
+      lockPath,
+    }),
+    countPendingRequests: async () => {
+      const result = await requests.list({ states: PENDING_ORCHESTRATOR_REQUEST_STATES });
+      if (result.outcome !== 'ok' || result.truncated) {
+        throw new Error('pending-requests-unavailable');
+      }
+      return result.requests.length;
+    },
+    nowIso,
+  });
+}
 
 /** The `gh api rate_limit` probe's normal timeout (plan §3.1); the tick deadline can only shorten it. */
 export const FORGE_PROBE_TIMEOUT_MS = 10_000;

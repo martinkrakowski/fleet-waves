@@ -29,8 +29,8 @@ const RESERVED_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype
 /** 16 start-resume ordinals, 0 to 15; the journal scan never walks more. */
 const START_RESUME_ORDINAL_COUNT = 16;
 
-/** A commit id is either SHA-1 (40) or SHA-256 (64) lowercase hex. */
-const COMMIT_HEX_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+/** A commit id is a 40-character lowercase SHA-1 hex id. */
+const COMMIT_HEX_PATTERN = /^[0-9a-f]{40}$/;
 
 /** Non-final result outcomes: the key remains open until a final result lands. */
 const NON_FINAL_OUTCOMES: readonly string[] = ['ambiguous', 'uncertain'];
