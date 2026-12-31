@@ -126,6 +126,32 @@ function sqliteError(errcode: number): Error {
   });
 }
 
+/**
+ * A database with the rollback journal a writer leaves when it dies in the middle of a transaction: both
+ * files are copied while a real transaction is open and has already written changed pages to the database.
+ */
+function makeHotJournal(dir: string): string {
+  const source = join(dir, 'source.db');
+  const filePath = join(dir, 'hot.db');
+  const writer = new SQLITE(source);
+  try {
+    writer.exec('CREATE TABLE item (id INTEGER PRIMARY KEY, text TEXT)');
+    const insert = writer.prepare('INSERT INTO item (text) VALUES (?)');
+    for (let index = 0; index < 50; index += 1) insert.run('before'.repeat(300));
+    writer.exec('PRAGMA cache_size = 1');
+    writer.exec('BEGIN IMMEDIATE');
+    writer.exec("UPDATE item SET text = replace(text, 'before', 'behind')");
+    for (const suffix of ['', '-journal']) {
+      writeFileSync(`${filePath}${suffix}`, readFileSync(`${source}${suffix}`), { mode: 0o600 });
+      chmodSync(`${filePath}${suffix}`, 0o600);
+    }
+    writer.exec('ROLLBACK');
+  } finally {
+    writer.close();
+  }
+  return filePath;
+}
+
 describe('openStateConnection', () => {
   it('creates the file and its side files with mode 600 and sets WAL and full synchronisation', () => {
     const dir = makeDir();
@@ -505,5 +531,60 @@ connection.close();
     expect(existsSync(join(process.cwd(), 'relative.db'))).toBe(false);
     expect(readFileSync(existing)).toEqual(before);
     expectNoSideFiles(existing);
+  });
+
+  it('opens with mode=ro without configuring WAL when readOnly is true and refuses create with readOnly', () => {
+    const dir = makeDir();
+    const filePath = join(dir, 'delete-mode.db');
+    const seed = new SQLITE(filePath);
+    seed.exec('CREATE TABLE marker (id INTEGER)');
+    seed.close();
+    chmodSync(filePath, 0o600);
+    const before = readFileSync(filePath);
+
+    const fake = fakeSqlite();
+    openStateConnection({ filePath, create: false, readOnly: true }, { loadSqlite: () => fake.sqlite }).close();
+    expect(String(fake.opens[0]?.arg)).toMatch(/\?mode=ro$/);
+    expect(fake.executed).toEqual([]);
+
+    const reader = openStateConnection({ filePath, create: false, readOnly: true });
+    try {
+      expect(reader.prepare('PRAGMA journal_mode').get()).toMatchObject({ journal_mode: 'delete' });
+      let refusal: unknown;
+      try {
+        reader.exec('INSERT INTO marker (id) VALUES (1)');
+      } catch (error) {
+        refusal = error;
+      }
+      expect(stateDatabaseReasonOf(refusal)).toBe('write-failed');
+    } finally {
+      reader.close();
+    }
+    expect(readFileSync(filePath)).toEqual(before);
+    expectNoSideFiles(filePath);
+
+    const absent = join(dir, 'absent.db');
+    expect(() => openStateConnection({ filePath: absent, create: true, readOnly: true })).toThrow(TypeError);
+    for (const readOnly of ['true', 1, null]) {
+      expect(() =>
+        openStateConnection({ filePath: absent, create: true, readOnly } as unknown as OpenStateConnectionOptions),
+      ).toThrow(TypeError);
+    }
+    expect(existsSync(absent)).toBe(false);
+  });
+
+  it('refuses a hot rollback journal when opened readOnly without modifying the database or journal', () => {
+    const filePath = makeHotJournal(makeDir());
+    const database = readFileSync(filePath);
+    const journal = readFileSync(`${filePath}-journal`);
+
+    expectRefused(() => openStateConnection({ filePath, create: false, readOnly: true }), 'write-failed', filePath);
+    expect(readFileSync(filePath).equals(database)).toBe(true);
+    expect(readFileSync(`${filePath}-journal`).equals(journal)).toBe(true);
+
+    // The journal really was hot: a writable open rolls the interrupted transaction back.
+    openStateConnection({ filePath, create: false }).close();
+    expect(readFileSync(filePath).equals(database)).toBe(false);
+    expect(existsSync(`${filePath}-journal`)).toBe(false);
   });
 });
