@@ -485,6 +485,31 @@ describe('merge-pass queue settlement', () => {
     }
   });
 
+  it('does not settle when the tick clock becomes unreadable after the merge pass', async () => {
+    let readable = true;
+    const settle = new FakeSettle();
+    const h = makeHarness({
+      settle,
+      mergePassResult: completedPass(),
+      nowFn: () => {
+        if (!readable) {
+          throw new Error('clock exploded');
+        }
+        return NOW;
+      },
+    });
+    const original = h.mergePass.runMergePass.bind(h.mergePass);
+    h.mergePass.runMergePass = async (request) => {
+      const result = await original(request);
+      readable = false;
+      return result;
+    };
+    const result = await h.run();
+    expect(result.exitCode).toBe(0);
+    expect(result.status?.jobs[0]).toMatchObject({ outcome: 'completed', reasonCode: null });
+    expect(settle.requests).toHaveLength(0);
+  });
+
   it('records the same outcome as before when no settlement is configured', async () => {
     const h = makeHarness({ mergePassResult: completedPass() });
     const job = registryWith(h.mergePass).instances([repoRef(DIGEST_A)])[0];

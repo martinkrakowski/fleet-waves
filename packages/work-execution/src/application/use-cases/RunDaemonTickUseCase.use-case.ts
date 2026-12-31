@@ -1039,7 +1039,7 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
       ...(this.deps.replanDigest !== undefined ? { replanDigest: this.deps.replanDigest } : {}),
       ...(this.deps.settleMergeQueue !== undefined ? { settleMergeQueue: this.deps.settleMergeQueue } : {}),
       halt: this.deps.halt,
-      clock: ctx.clock,
+      clock: () => this.readSettlementClock(),
     }).instances(request.repositories);
     const plan = await this.plan(ctx, jobs);
     await this.settle(ctx, plan.settleDelayMs);
@@ -1132,6 +1132,15 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
       return refused(ctx.request.tickId, 'status-write-failed');
     }
     return { outcome: 'completed', exitCode: 0, tickId: ctx.request.tickId, status: written, jobs: [] };
+  }
+
+  /** A fresh clock reading for settlement: unlike the stamping clock, an unreadable clock throws. */
+  private readSettlementClock(): string {
+    const value = this.readClock();
+    if (value === null) {
+      throw new Error('clock-unreadable');
+    }
+    return value;
   }
 
   /** The tick clock's first reading; null for a throwing or malformed clock. */
