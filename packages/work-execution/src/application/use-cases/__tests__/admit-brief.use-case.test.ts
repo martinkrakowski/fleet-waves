@@ -28,12 +28,15 @@ const request: AdmitBriefRequest = {
   batchIds: [],
 };
 
-function commitRead(): PinnedCommitReadPort {
+function commitRead(withReferences = true): PinnedCommitReadPort {
   return {
     readText: vi.fn(async ({ path }) =>
       path === 'src' ? { status: 'unreadable' as const } : { status: 'read' as const, text: 'export {};\n' }),
     readKind: vi.fn(async () => 'tree' as const),
     commitMentionsToken: vi.fn(async () => 'mentioned' as const),
+    ...(withReferences
+      ? { findReferencingTests: vi.fn(async () => ({ status: 'read' as const, paths: [] })) }
+      : {}),
   };
 }
 
@@ -794,6 +797,14 @@ describe('AdmitBriefUseCase work on base', () => {
       throw new Error('git failed');
     })).reportWorkOnBase(reportRequest(dispatch));
     expect(throwing).toEqual({
+      outcome: 'reported',
+      findings: [],
+      testWarnings: ['test-reference-check-unreadable'],
+    });
+
+    const absent = await setup({ commitRead: { ...commitRead(false), findTestTitles } })
+      .useCase.reportWorkOnBase(reportRequest(dispatch));
+    expect(absent).toEqual({
       outcome: 'reported',
       findings: [],
       testWarnings: ['test-reference-check-unreadable'],

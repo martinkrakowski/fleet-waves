@@ -339,8 +339,11 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
     owned: readonly string[],
   ): Promise<readonly string[]> {
     const modules = changedModulesOf(owned);
-    if (modules.length === 0 || this.deps.commitRead.findReferencingTests === undefined) {
+    if (modules.length === 0) {
       return [];
+    }
+    if (this.deps.commitRead.findReferencingTests === undefined) {
+      return ['test-reference-check-unreadable'];
     }
     const found = await this.deps.commitRead.findReferencingTests({
       repositoryPath: request.repositoryPath,
