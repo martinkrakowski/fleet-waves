@@ -42,6 +42,7 @@ import {
   ProjectProfileReadAdapter,
   RunnerForAttemptAdapter,
   SeatCatalogAdapter,
+  SeatHealthStoreAdapter,
   SeatObservationRepositoryAdapter,
   SeatTicketRepositoryAdapter,
   SpendLedgerFileAdapter,
@@ -447,6 +448,35 @@ interface BoardPassScope {
 }
 
 /**
+ * How long one board pass waits for its run-journal read. A store that never
+ * answers must not hold the pass open: the read is given up and the runs
+ * source reads as unavailable.
+ */
+export const BOARD_RUN_JOURNAL_READ_TIMEOUT_MS = 15_000;
+
+/**
+ * The read's own answer, or a rejection once it runs past the deadline. The
+ * timer is always cleared, and the losing promise's later rejection is handled
+ * by the race, so nothing is left dangling.
+ */
+async function withJournalReadDeadline<T>(
+  timeoutMs: number,
+  read: () => Promise<T>,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("board run-journal read timed out")), timeoutMs);
+  });
+  try {
+    return await Promise.race([read(), deadline]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+/**
  * The board use case with its journal map scoped to one pass: every read runs
  * in its own async context, so concurrent reads never share a map and each
  * one projects the runs from the journal it read itself.
@@ -719,6 +749,12 @@ export function createConfiguredWorkComposition(
           },
         ],
   );
+  // The hosts an opencode lane may run on: a seat whose credential key is
+  // marked is skipped only when the mark holds on every one of them. A host
+  // that runs another tool, or holds another role, is no lane host.
+  const opencodeLaneHostNames = Object.entries(installationModel?.hosts ?? {})
+    .filter(([, { roles, runner }]) => roles.includes("lane-runner") && runner?.kind === "opencode")
+    .map(([name]) => name);
   const hostLaneLimits = hostLaneLimitsOf(installationModel?.hosts);
   const seatCostClasses = new Map(
     (installationModel?.seats ?? []).flatMap((seat) =>
@@ -877,6 +913,17 @@ export function createConfiguredWorkComposition(
         },
       };
 
+  // The seats whose credential key is marked on every opencode lane host are
+  // held back when the installation asks for it. The marks are advisory: they
+  // are read, never written, and only a durable state directory holds the
+  // store. Without one the fix path keeps every seat.
+  const seatHealth = hasDurableStateDir
+    ? {
+        enabled: seatsPolicy.skipUnhealthySeatKeys,
+        load: () => new SeatHealthStoreAdapter({ stateDir: stateDir as string }).load(),
+        hosts: opencodeLaneHostNames,
+      }
+    : undefined;
   const guardedPrepareFixAttempt = withPendingFixLimit(
     new PrepareFixAttemptUseCase({
       attemptRepo,
@@ -886,6 +933,7 @@ export function createConfiguredWorkComposition(
         freeSeatBar: freeSeatBarResolver({ workOrderRepo, profileRead, seatCatalog }),
         seatCatalog,
         attempts: attemptRepo,
+        ...(seatHealth === undefined ? {} : { health: seatHealth }),
         nowIso: () => new Date().toISOString(),
       }),
     }),
@@ -928,6 +976,8 @@ export function createConfiguredWorkComposition(
   // ids, and the resolver looks that map up. A run without an entry answers
   // null; a failed journal read rejects `list`, so the runs source reads as
   // not-read instead of reading as complete.
+  // The journal read has a deadline: a store that never answers marks the
+  // runs source unavailable instead of holding the whole pass open.
   // The map belongs to the pass that read it, so it travels in that pass's own
   // async context: two concurrent passes would otherwise overwrite one map
   // between the per-run awaits, and the first pass would read the second's run
@@ -936,8 +986,8 @@ export function createConfiguredWorkComposition(
   const boardRunStore = {
     list: async () => {
       const records = await laneRunRepo.list();
-      const runStates = await laneRunJournal.readRunStates(
-        records.map((record) => record.runId),
+      const runStates = await withJournalReadDeadline(BOARD_RUN_JOURNAL_READ_TIMEOUT_MS, () =>
+        laneRunJournal.readRunStates(records.map((record) => record.runId)),
       );
       const pass = boardPassScope.getStore();
       if (pass !== undefined) {
