@@ -215,6 +215,45 @@ function refused(problem: NonNullable<GrantExpiryEvaluation['problem']>): GrantE
   return { problem, unreadableCount: 0, rows: [], notices: [] };
 }
 
+function rowOf(reading: GrantReading): GrantStatusRow {
+  const { grantId, scope, projectId, expiresAtIso, status, daysRemaining } = reading;
+  return { grantId, scope, projectId, expiresAtIso, status, daysRemaining };
+}
+
+/** One reading per grant id, in the order of the ids, and how many records were no grant. */
+function collectReadings(
+  grants: readonly unknown[],
+  nowMs: number,
+  warnDays: number,
+): { readonly readings: readonly GrantReading[]; readonly unreadableCount: number } {
+  const held = new Map<string, GrantReading>();
+  // An id that a damaged record names too: its intact copy may be the outdated one.
+  const damagedIds = new Set<string>();
+  let unreadableCount = 0;
+  for (const raw of grants) {
+    const fields = readFields(raw);
+    const summary = readSummary(fields);
+    if (summary === null) {
+      unreadableCount += 1;
+      if (isNonEmptyText(fields.grantId)) damagedIds.add(fields.grantId);
+      continue;
+    }
+    const reading = readGrant(summary, nowMs, warnDays);
+    const current = held.get(reading.grantId);
+    if (current === undefined || strongerReading(reading, current)) {
+      held.set(reading.grantId, reading);
+    }
+  }
+  const readings = [...held.values()]
+    .map((reading) =>
+      damagedIds.has(reading.grantId) && reading.status !== 'revoked'
+        ? readingOf(reading, 'invalid', null, null)
+        : reading,
+    )
+    .sort((left, right) => (left.grantId < right.grantId ? -1 : 1));
+  return { readings, unreadableCount };
+}
+
 /**
  * Classify standing grants against a clock and name the owner items they
  * deserve. Pure: no I/O, no clock reads of its own and never throws.
@@ -238,45 +277,8 @@ export function evaluateGrantExpiries(
     return refused('invalid-grants');
   }
 
-  const readings = new Map<string, GrantReading>();
-  // An id that a damaged record names too: its intact copy may be the outdated one.
-  const damagedIds = new Set<string>();
-  let unreadableCount = 0;
-  for (const raw of grants as readonly unknown[]) {
-    const fields = readFields(raw);
-    const summary = readSummary(fields);
-    if (summary === null) {
-      unreadableCount += 1;
-      if (isNonEmptyText(fields.grantId)) damagedIds.add(fields.grantId);
-      continue;
-    }
-    const reading = readGrant(summary, nowMs, warnDays);
-    const current = readings.get(reading.grantId);
-    if (current === undefined || strongerReading(reading, current)) {
-      readings.set(reading.grantId, reading);
-    }
-  }
-
-  const rows: GrantStatusRow[] = [];
-  const notices: GrantExpiryNotice[] = [];
-  for (const grantId of [...readings.keys()].sort()) {
-    const held = readings.get(grantId);
-    if (held === undefined) {
-      continue;
-    }
-    const damaged = damagedIds.has(grantId) && held.status !== 'revoked';
-    const reading = damaged ? readingOf(held, 'invalid', null, null) : held;
-    rows.push({
-      grantId: reading.grantId,
-      scope: reading.scope,
-      projectId: reading.projectId,
-      expiresAtIso: reading.expiresAtIso,
-      status: reading.status,
-      daysRemaining: reading.daysRemaining,
-    });
-    if (reading.notice !== null) {
-      notices.push(reading.notice);
-    }
-  }
+  const { readings, unreadableCount } = collectReadings(grants, nowMs, warnDays);
+  const rows = readings.map(rowOf);
+  const notices = readings.flatMap((reading) => (reading.notice === null ? [] : [reading.notice]));
   return { problem: null, unreadableCount, rows, notices };
 }
