@@ -192,7 +192,9 @@ echo "RUNNING $start $deadline"`;
  * The remote read-only listing script. Arguments: state root (empty: default). Prints one
  * `JOB <jobRef> <state> <startedAtSec> <deadlineSec> <runId>` line per job directory (`-` when the job
  * carries no run id), and nothing when the root does not exist. It writes, signals and reads nothing but
- * each job's `meta`, `timed-out`, `exit` and `pid` entries; the key is never read.
+ * each job's `meta`, `timed-out`, `exit` and `pid` entries; the key is never read. A job past its
+ * deadline is `timed-out` even while its process is still there; a deadline that is not a plain decimal
+ * number is not compared and the process check decides.
  */
 const LIST_SCRIPT = String.raw`root=$1
 if [ -z "$root" ]; then
@@ -200,6 +202,7 @@ if [ -z "$root" ]; then
   root=$base/fleet-v2/gate-jobs
 fi
 [ -d "$root" ] || exit 0
+now=$(date +%s)
 shift
 if [ "$#" -eq 0 ]; then set -- ''; fi
 n=0
@@ -215,8 +218,15 @@ for dir in "$root"/$p/; do
   if [ -f "$dir/timed-out" ]; then state=timed-out
   elif [ -f "$dir/exit" ]; then state=finished
   else
-    pid=$(cat "$dir/pid" 2>/dev/null)
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then state=running; else state=died; fi
+    state=
+    case $deadline in
+      ''|*[!0-9]*|[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]*) ;;
+      *) [ "$now" -ge "$deadline" ] && state=timed-out ;;
+    esac
+    if [ -z "$state" ]; then
+      pid=$(cat "$dir/pid" 2>/dev/null)
+      if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then state=running; else state=died; fi
+    fi
   fi
   echo "JOB $id $state $start $deadline $run"
 done
