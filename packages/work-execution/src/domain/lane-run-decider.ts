@@ -598,7 +598,7 @@ export interface LaneRunFacts {
    * final result is neither a pass, fail nor congestion, with its retry and
    * whether an operator abandoned it. Non-null only when `gate === 'unknown'`.
    */
-  readonly gateUnknown?: { readonly retry: number; readonly operatorAbandoned: boolean; readonly refused?: true } | null;
+  readonly gateUnknown?: { readonly retry: number; readonly operatorAbandoned: boolean; readonly refused?: true; readonly gitFolderChanged?: true } | null;
   /**
    * GD1: the round of the gate intent at `head12` with the highest round, then
    * highest retry (0 = run 0); null when there is no gate intent at the head.
@@ -692,7 +692,7 @@ export interface LaneRunFacts {
    * brief-check or code-review receipt carrying findings at the head; absent reads
    * as `other`.
    */
-  readonly acceptanceRejection?: 'review-findings' | 'second-review-required' | 'review-owed' | 'slow-gate' | 'slow-gate-infra' | 'ci-owed' | 'other';
+  readonly acceptanceRejection?: 'review-findings' | 'second-review-required' | 'review-owed' | 'slow-gate' | 'slow-gate-infra' | 'git-folder-changed' | 'ci-owed' | 'other';
   /**
    * With `acceptanceRejection` `ci-owed`: the accept retry ordinal that takes the suites from CI, or null/absent while the
    * head is not on its pull request yet. Read in `accepting` only.
@@ -1582,6 +1582,10 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
     facts.briefCheck.verdict === 'failed' || facts.codeReview.verdict === 'failed';
 
   const gatingRules = (): LaneRunDecision => {
+    // A check whose `.git` folder changed parks first, also when a review failed: a fix round would work in that folder.
+    if (facts.gate === 'unknown' && facts.gateUnknown?.gitFolderChanged === true) {
+      return park('gate-infrastructure', null);
+    }
     // GAR1: the gate of a head whose review already failed is abandoned or never
     // retried: a gate that is pending, unknown (including one abandoned for this reason)
     // or congested goes straight to the fix round. A decided gate keeps its own rules.
@@ -1833,6 +1837,10 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
       // run parks as before; it is never a fix round, since nothing failed.
       if (facts.acceptanceRejection === 'slow-gate-infra') {
         return slowRetry() ?? park('ambiguous', 'accept');
+      }
+      // The `.git` folder changed during a check of the slow phase: only an operator's resume starts it again.
+      if (facts.acceptanceRejection === 'git-folder-changed') {
+        return slowRetry() ?? park('gate-infrastructure', null);
       }
       // CB21: a clean large diff needs a second review on another reviewer
       // seat. A review landed (or the run was resumed) since the rejection:

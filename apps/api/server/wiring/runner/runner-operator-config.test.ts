@@ -49,6 +49,7 @@ interface Api {
   readonly child: ChildProcess;
   readonly port: number;
   readonly stderr: () => string;
+  readonly stderrDone: Promise<void>;
 }
 async function freePort(): Promise<number> {
   const probe = createServer().listen(0, "127.0.0.1");
@@ -58,30 +59,74 @@ async function freePort(): Promise<number> {
   await once(probe, "close");
   return port;
 }
-async function startApi(env: Record<string, string>): Promise<Api> {
+const API_BIND_ATTEMPTS = 5;
+function spawnApiOnPort(env: Record<string, string>, port: number): Api {
   if (!existsSync(API_ENTRY)) throw new Error(`build output missing: ${API_ENTRY}`);
-  const port = await freePort();
   const child = spawn(process.execPath, [API_ENTRY, dir], {
     stdio: ["ignore", "ignore", "pipe"],
     env: { PATH: process.env.PATH ?? "", HOST: "127.0.0.1", NITRO_HOST: "127.0.0.1", PORT: String(port), NITRO_PORT: String(port), ...env },
   });
   apis.push(child);
   let stderr = "";
-  child.stderr?.on("data", (chunk: Buffer) => {
-    stderr += chunk.toString();
+  const stderrDone = new Promise<void>((resolve) => {
+    if (!child.stderr) {
+      resolve();
+      return;
+    }
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+    child.stderr.once("close", () => resolve());
   });
-  return { child, port, stderr: () => stderr };
+  return { child, port, stderr: () => stderr, stderrDone };
 }
 const ended = (child: ChildProcess): boolean => child.exitCode !== null || child.signalCode !== null;
-async function apiServes(api: Api): Promise<void> {
+type ServingOutcome = { readonly served: true; readonly api: Api } | { readonly served: false; readonly stderr: string };
+async function waitUntilServed(api: Api): Promise<ServingOutcome> {
   const deadline = Date.now() + API_LIMIT_MS;
   while (Date.now() < deadline) {
-    if (ended(api.child)) throw new Error(`the API ended before it served: ${api.stderr()}`);
+    if (ended(api.child)) {
+      await api.stderrDone;
+      return { served: false, stderr: api.stderr() };
+    }
     const status = await fetch(`http://127.0.0.1:${api.port}/health`).then((answer) => answer.status, () => 0);
-    if (status === 200) return;
+    if (status === 200) {
+      return { served: true, api };
+    }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   throw new Error("the API did not serve in time");
+}
+async function startServingApi(env: Record<string, string>, pickPort: () => Promise<number> = freePort): Promise<Api> {
+  let lastStderr = "";
+  for (let attempt = 0; attempt < API_BIND_ATTEMPTS; attempt += 1) {
+    const api = spawnApiOnPort(env, await pickPort());
+    const outcome = await waitUntilServed(api);
+    if (outcome.served) {
+      return outcome.api;
+    }
+    lastStderr = outcome.stderr;
+    if (!outcome.stderr.includes("EADDRINUSE")) {
+      throw new Error(`the API ended before it served: ${outcome.stderr}`);
+    }
+  }
+  throw new Error(`the API could not bind a port after ${API_BIND_ATTEMPTS} attempts: ${lastStderr}`);
+}
+async function runApiUntilExit(
+  env: Record<string, string>,
+  pickPort: () => Promise<number> = freePort,
+): Promise<{ readonly code: number | null; readonly stderr: string }> {
+  let lastStderr = "";
+  for (let attempt = 0; attempt < API_BIND_ATTEMPTS; attempt += 1) {
+    const api = spawnApiOnPort(env, await pickPort());
+    const code = await apiExit(api);
+    const stderr = api.stderr();
+    if (!stderr.includes("EADDRINUSE")) {
+      return { code, stderr };
+    }
+    lastStderr = stderr;
+  }
+  throw new Error(`the API could not bind a port after ${API_BIND_ATTEMPTS} attempts: ${lastStderr}`);
 }
 async function apiExit(api: Api): Promise<number | null> {
   if (!ended(api.child)) await once(api.child, "close", { signal: AbortSignal.timeout(API_LIMIT_MS) });
@@ -428,9 +473,9 @@ describe("configureRunnerFromEnv", () => {
     expect(configureRunnerFromEnv(env)).toEqual({ ok: true });
     grant(getLeaseStore(), "job-1");
     const saved = readFileSync(memoryFile(env.FLEET_STATE_DIR), "utf8");
-    const second = await startApi(env);
-    expect(await apiExit(second)).toBe(1);
-    expect(second.stderr()).toContain(`refusing to start: invalid ${DURABLE}`);
+    const second = await runApiUntilExit(env);
+    expect(second.code).toBe(1);
+    expect(second.stderr).toContain(`refusing to start: invalid ${DURABLE}`);
     expect(readFileSync(memoryFile(env.FLEET_STATE_DIR), "utf8")).toBe(saved);
     grant(getLeaseStore(), "job-2");
     // After a restart neither job can be granted again.
@@ -444,8 +489,7 @@ describe("configureRunnerFromEnv", () => {
     expect(configureRunnerFromEnv(env)).toEqual({ ok: true });
     grant(getLeaseStore(), "job-1");
     expect(configureRunnerFromEnv({})).toEqual({ ok: true });
-    const owner = await startApi(env);
-    await apiServes(owner);
+    const owner = await startServingApi(env);
     // A damaged file stays where it is while the other process lives.
     const saved = readFileSync(memoryFile(env.FLEET_STATE_DIR), "utf8");
     writeFileSync(memoryFile(env.FLEET_STATE_DIR), "damaged");
@@ -457,6 +501,40 @@ describe("configureRunnerFromEnv", () => {
     expect(configureRunnerFromEnv(env)).toEqual({ ok: true });
     expect(getLeaseStore().enqueue(RUNNER, lease("job-1"))).toEqual(STALE);
   }, 90_000);
+  it("retries starting the API on a fresh port when the chosen port is already in use and stops after the attempt cap", async () => {
+    const env = { [DIGEST]: digest(), FLEET_STATE_DIR: makeState(), [DURABLE]: "1" };
+    // A real TCP blocker on a port of its own: every incoming socket is closed at once, so /health never answers 200.
+    const blocker = createServer((socket) => socket.destroy());
+    blocker.listen(0, "127.0.0.1");
+    await once(blocker, "listening");
+    const busyPort = (blocker.address() as AddressInfo).port;
+    try {
+      let usedBusy = false;
+      const busyOnce = async (): Promise<number> => {
+        if (!usedBusy) {
+          usedBusy = true;
+          return busyPort;
+        }
+        return freePort();
+      };
+      const api = await startServingApi(env, busyOnce);
+      expect(api.port).not.toBe(busyPort);
+      await killApi(api.child);
+
+      let attempts = 0;
+      const alwaysBusy = async (): Promise<number> => {
+        attempts += 1;
+        return busyPort;
+      };
+      await expect(startServingApi(env, alwaysBusy)).rejects.toThrow("EADDRINUSE");
+      expect(attempts).toBe(API_BIND_ATTEMPTS);
+      attempts = 0;
+      await expect(runApiUntilExit(env, alwaysBusy)).rejects.toThrow("EADDRINUSE");
+      expect(attempts).toBe(API_BIND_ATTEMPTS);
+    } finally {
+      blocker.close();
+    }
+  }, 120_000);
   it("starts with a damaged memory file, sets it aside and accepts no job for the time being", () => {
     const state = makeState();
     mkdirSync(join(state, "runner-state"), { mode: 0o700 });

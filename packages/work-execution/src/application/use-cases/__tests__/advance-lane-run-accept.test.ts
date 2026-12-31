@@ -15,6 +15,7 @@ import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import { buildLaneRunStepKey } from '../../../domain/lane-run-keys.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
+import { parkLabelOf } from '../../../domain/park-label.js';
 import { parkCausesOf } from '../../../domain/park-causes.js';
 import type {
   AcceptanceAssessmentRequest,
@@ -1390,7 +1391,7 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
 
   // SLOWGATE: the slow phase gets one more run of its failed commands before the head is rejected, and an
   // infrastructure answer is retried a bounded number of times without using up that one retry.
-  type SlowAnswer = 'failed' | 'unknown' | 'passed';
+  type SlowAnswer = 'failed' | 'unknown' | 'passed' | 'changed';
 
   /** Wires a scripted slow gate: each call answers the next entry; the failing predicate names `files`. */
   async function scriptedSlowGate(
@@ -1413,6 +1414,9 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
         const next = queue.shift() ?? 'passed';
         if (next === 'passed') {
           return { verdict: 'passed', results: [], commandIndexes: [] };
+        }
+        if (next === 'changed') {
+          return { verdict: 'unknown', reason: 'no result', gitFolderChanged: 'the .git folder of the worktree changed before the command' };
         }
         return next === 'failed' ? { verdict: 'failed', reason: 'slow failed', results: [], commandIndexes: [1] } : { verdict: 'unknown', reason: 'no slot' };
       },
@@ -1672,6 +1676,22 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
     expect(await advance(harness)).toMatchObject({ result: 'completed', detail: 'slow-gate-infra' });
     expect(await advance(harness)).toMatchObject({ result: 'completed', detail: 'slow-gate-infra' });
     expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'ambiguous' });
+    expect(requests).toHaveLength(3);
+  });
+
+  it('a .git folder that changed during a slow check parks at once under its own label, and each resume runs the slow gate once', async () => {
+    const harness = await acceptingHarness();
+    // A stored failure of the same run does not turn the answer into a fix round.
+    const requests = await scriptedSlowGate(harness, ['changed', 'changed', 'passed'], { stored: 'fail' });
+    for (let run = 1; run <= 2; run += 1) {
+      expect(await advance(harness)).toMatchObject({ step: 'accept', result: 'completed', reasonCode: 'acceptance-rejected', detail: 'git-folder-changed-before-the-command' });
+      expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'gate-infrastructure', qualifier: null });
+      expect(parkLabelOf(await harness.runJournal.listForRun(RUN_ID), RUN_ID)).toBe('git-folder-changed');
+      await advance(harness);
+      expect(requests).toHaveLength(run);
+      await resumeAccepting(harness, LATER);
+    }
+    expect(await advance(harness)).toMatchObject({ step: 'accept', result: 'completed', reasonCode: 'accepted' });
     expect(requests).toHaveLength(3);
   });
 
