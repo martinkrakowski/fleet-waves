@@ -9,6 +9,8 @@ import { isZonedIsoDateTime } from './conductor-halt.js';
 import { snapshotPlainDataRecord } from './plain-record-reads.js';
 
 export const MAX_STOP_WHEN_RECORDS = 500;
+export const DEFAULT_STOP_WHEN_CLAIM_TTL_MS = 5 * 60_000;
+export const MAX_STOP_WHEN_CLAIM_TTL_MS = 24 * 60 * 60_000;
 
 export type StopWhenTarget =
   | { readonly kind: 'driver' }
@@ -30,6 +32,7 @@ export interface StopWhenRecord {
   readonly state: StopWhenState;
   readonly createdAtIso: string;
   readonly firedAtIso: string | null;
+  readonly claimedAtIso?: string | null;
 }
 
 export type StopWhenReadResult =
@@ -57,17 +60,24 @@ const REPOSITORY_PART = /^[A-Za-z0-9_.-]{1,100}$/;
 function readExactDataRecord(
   value: unknown,
   expectedKeys: readonly string[],
+  optionalKeys: readonly string[] = [],
 ): Record<string, unknown> | null {
   const snapshot = snapshotPlainDataRecord(value);
   if (snapshot === null) {
     return null;
   }
   const keys = Object.keys(snapshot);
-  if (keys.length !== expectedKeys.length) {
+  const allowed = [...expectedKeys, ...optionalKeys];
+  if (keys.length < expectedKeys.length || keys.length > allowed.length) {
     return null;
   }
   for (const key of keys) {
-    if (!expectedKeys.includes(key)) {
+    if (!allowed.includes(key)) {
+      return null;
+    }
+  }
+  for (const key of expectedKeys) {
+    if (!Object.hasOwn(snapshot, key)) {
       return null;
     }
   }
@@ -148,9 +158,12 @@ function isValidFiredAt(state: StopWhenState, firedAtIso: unknown): boolean {
 /** Never throws: exact keys, valid target and condition, safe id, states and timestamps. */
 export function readStopWhenRecord(raw: unknown): StopWhenReadResult {
   try {
-    const exact = readExactDataRecord(raw, RECORD_KEYS);
+    const exact = readExactDataRecord(raw, RECORD_KEYS, ['claimedAtIso']);
     if (exact === null) {
-      return { ok: false, reason: 'StopWhen record must have exactly the seven fields' };
+      return {
+        ok: false,
+        reason: 'StopWhen record must have the seven required fields and only an optional claimedAtIso',
+      };
     }
     if (exact.version !== 1) {
       return { ok: false, reason: 'StopWhen version must be 1' };
@@ -175,6 +188,10 @@ export function readStopWhenRecord(raw: unknown): StopWhenReadResult {
     if (!isValidFiredAt(exact.state, exact.firedAtIso)) {
       return { ok: false, reason: 'StopWhen firedAtIso does not match state' };
     }
+    const hasClaim = Object.hasOwn(exact, 'claimedAtIso');
+    if (hasClaim && exact.claimedAtIso !== null && !isZonedIsoDateTime(exact.claimedAtIso)) {
+      return { ok: false, reason: 'StopWhen claimedAtIso must be null or a zoned ISO time' };
+    }
     return {
       ok: true,
       record: {
@@ -185,6 +202,7 @@ export function readStopWhenRecord(raw: unknown): StopWhenReadResult {
         state: exact.state,
         createdAtIso: exact.createdAtIso,
         firedAtIso: exact.firedAtIso as string | null,
+        ...(hasClaim ? { claimedAtIso: exact.claimedAtIso as string | null } : {}),
       },
     };
   } catch {
