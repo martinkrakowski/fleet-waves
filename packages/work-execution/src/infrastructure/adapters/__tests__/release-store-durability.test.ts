@@ -330,4 +330,103 @@ describe('ReleaseStoreAdapter marker durability', () => {
     expect(await adapter.readLastCurrentOp({ root: root2 })).toEqual({ outcome: 'none' });
     await expect(fs.lstat(path.join(root2, 'current'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
+
+  it('chmods staged intents and atomic temp files to 0600 even under a permissive umask', async () => {
+    const previousUmask = process.umask(0o000);
+    const chmodCalls: Array<{ readonly target: string; readonly mode: string | number }> = [];
+    try {
+      const recording: Partial<ReleaseStoreFs> = {
+        chmod: async (target, mode) => {
+          chmodCalls.push({ target: String(target), mode });
+          return fs.chmod(target, mode);
+        },
+      };
+      const store = new ReleaseStoreAdapter(recording);
+      const prepared = await store.prepare({ root, sha: A });
+      if (prepared.outcome !== 'prepared') {
+        throw new Error(`prepare refused for ${A}`);
+      }
+      const entry = path.join(prepared.buildDir, 'apps', 'cli', 'dist');
+      await fs.mkdir(entry, { recursive: true });
+      await fs.writeFile(path.join(entry, 'bin.js'), '// cli\n');
+      expect(
+        await store.markVerified({ root, sha: A, buildId: prepared.buildId, builtAtIso: at(1) }),
+      ).toEqual({ outcome: 'ok' });
+      const opId = 'a'.repeat(32);
+      expect(
+        await store.beginOperation({ root, action: 'install', sha: A, opId, nowIso: at(1) }),
+      ).toEqual({ outcome: 'started', opId });
+      expect(await store.repoint({ root, sha: A, opId })).toEqual({ outcome: 'ok' });
+
+      const opsDir = path.join(root, '.release-ops');
+      const intentPath = path.join(opsDir, `install-${A}.intent`);
+      expect((await fs.stat(intentPath)).mode & 0o777).toBe(0o600);
+      expect((await fs.stat(path.join(root, A, '.fleet-release-verified'))).mode & 0o777).toBe(0o600);
+      expect((await fs.stat(path.join(opsDir, 'current-op.json'))).mode & 0o777).toBe(0o600);
+      expect(chmodCalls.every((call) => call.mode === 0o600)).toBe(true);
+      expect(
+        chmodCalls.some((call) =>
+          path.dirname(call.target) === opsDir &&
+          path.basename(call.target).startsWith(`install-${A}.intent.`) &&
+          call.target.endsWith('.tmp'),
+        ),
+      ).toBe(true);
+      expect(
+        chmodCalls.some((call) =>
+          path.basename(call.target).startsWith('..fleet-release-verified.') &&
+          call.target.endsWith('.tmp'),
+        ),
+      ).toBe(true);
+      expect(
+        chmodCalls.some((call) =>
+          path.basename(call.target).startsWith('.current-op.json.') &&
+          call.target.endsWith('.tmp'),
+        ),
+      ).toBe(true);
+
+      const failingIntentChmod: Partial<ReleaseStoreFs> = {
+        chmod: async (target, mode) => {
+          if (String(target).includes(`swap-${A}.intent.`) && String(target).endsWith('.tmp')) {
+            throw new Error('forced staged chmod failure');
+          }
+          return fs.chmod(target, mode);
+        },
+      };
+      expect(
+        await new ReleaseStoreAdapter(failingIntentChmod).beginOperation({
+          root,
+          action: 'swap',
+          sha: A,
+          opId: 'b'.repeat(32),
+          nowIso: at(1),
+        }),
+      ).toEqual({ outcome: 'unreadable' });
+      await expect(fs.lstat(path.join(opsDir, `swap-${A}.intent`))).rejects.toMatchObject({ code: 'ENOENT' });
+      expect((await fs.readdir(opsDir)).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+
+      const markerPath = path.join(opsDir, 'current-op.json');
+      const previousMarker = await fs.readFile(markerPath, 'utf8');
+      let failOnce = true;
+      const failingAtomicChmod: Partial<ReleaseStoreFs> = {
+        chmod: async (target, mode) => {
+          if (
+            failOnce &&
+            String(target).includes('.current-op.json.') &&
+            String(target).endsWith('.tmp')
+          ) {
+            failOnce = false;
+            throw new Error('forced atomic chmod failure');
+          }
+          return fs.chmod(target, mode);
+        },
+      };
+      expect(
+        await new ReleaseStoreAdapter(failingAtomicChmod).repoint({ root, sha: A }),
+      ).toEqual({ outcome: 'unreadable' });
+      expect(await fs.readFile(markerPath, 'utf8')).toBe(previousMarker);
+      expect((await fs.readdir(opsDir)).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+    } finally {
+      process.umask(previousUmask);
+    }
+  });
 });
