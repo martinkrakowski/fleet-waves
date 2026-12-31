@@ -448,6 +448,23 @@ describe("loadProgressData", () => {
     );
   });
 
+  it("refuses a progress view without any source reading instead of reporting it as fresh", async () => {
+    const client = fakeClient({
+      projectList: { source: "api", data: projectListEnvelope(["proj-a"]) },
+      progress: {
+        source: "api",
+        data: progressEnvelope({
+          ...validProgress(),
+          sources: [],
+          complete: true,
+          featureSets: [validRow()],
+        }),
+      },
+    });
+    expectNotRead(await loadProgressData(client.client), PROGRESS_SHAPE_REASON);
+    expect(client.progressCalls()).toBe(1);
+  });
+
   it("returns empty without calling fetchProgress for an empty live active project list", async () => {
     const { client, calls } = composedClient((call) =>
       call.path === "/v1/projects"

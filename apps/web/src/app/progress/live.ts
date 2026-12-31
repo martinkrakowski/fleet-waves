@@ -6,7 +6,8 @@
  * fixture project-list fallback is never turned into fabricated ids: the view
  * is `not-read` with a reason. A valid read with no rows is `empty`, and a
  * partial read is `listed` with `stale` set when the view is incomplete or any
- * row carries a `notRead` entry.
+ * row carries a `notRead` entry. A payload without any source reading is
+ * refused as malformed: a missing required source is never read as fresh.
  */
 
 import {
@@ -312,6 +313,10 @@ function readProgress(raw: unknown): ProgressViewData | null {
   if (typeof progress.complete !== "boolean") return null;
   const sources = readSources(progress.sources);
   if (sources === null) return null;
+  // The view's `sources` carry the reading of every source the numbers need,
+  // so an empty list means a required source is missing: such a payload is
+  // refused instead of being read as a fresh view of the installation.
+  if (sources.length === 0) return null;
   const rows = snapshotPlainArray(progress.featureSets, MAX_ARRAY_LENGTH);
   if (rows === null) return null;
   const featureSets: ProgressRow[] = [];
