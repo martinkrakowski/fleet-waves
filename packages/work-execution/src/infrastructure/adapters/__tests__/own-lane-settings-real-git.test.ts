@@ -297,6 +297,14 @@ describe('settings of a lane repository', () => {
     expect(existsSync(lane.mark)).toBe(false);
   });
 
+  it('gives no answer for a lane repository in the per-call form', async () => {
+    const lane = await laneWith('clean filter');
+    const perCall = new LaneDiffCheckAdapter(local, { strategy: 'per-call' });
+    expect(await perCall.checkLaneDiff(diffRequest(lane))).toMatchObject({ outcome: 'error' });
+    expect(await perCall.checkLaneDiffBaselineOff(diffRequest(lane))).toMatchObject({ outcome: 'error' });
+    expect(existsSync(lane.mark)).toBe(false);
+  });
+
   it('gives no answer for a filter whose name cannot be passed on', async () => {
     const lane = await laneWith('clean filter');
     git(lane.lane, 'config', 'filter.a b.clean', 'cat');

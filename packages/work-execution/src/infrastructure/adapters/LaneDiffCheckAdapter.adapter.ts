@@ -255,7 +255,8 @@ export interface LaneDiffCheckAdapterOptions {
    * How the worktree scan reaches git. `batched` (the default) runs one
    * fixed script per round, two commands in all, so an ssh executor pays two
    * round trips per evaluation; `per-call` is the original one command per
-   * git call, kept as the reference the batched form is tested against.
+   * git call, kept as the reference the batched form is tested against. It gives no
+   * answer for a lane that is a repository of its own.
    */
   readonly strategy?: "batched" | "per-call";
 }
@@ -284,13 +285,15 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
     return this.runScan(request, "trusted");
   }
 
-  private runScan(
+  private async runScan(
     request: LaneDiffCheckRequest,
     mode: "trusted" | "off",
   ): Promise<LaneDiffCheckResult> {
-    return this.options?.strategy === "per-call"
-      ? this.runScanPerCall(request, mode)
-      : this.runScanBatched(request, mode);
+    if (this.options?.strategy !== "per-call") return this.runScanBatched(request, mode);
+    if (request.laneFolder === "own") {
+      return { outcome: "error", reason: "lane diff check: a lane repository of its own is read by the batched form only" };
+    }
+    return this.runScanPerCall(request, mode);
   }
 
   /**

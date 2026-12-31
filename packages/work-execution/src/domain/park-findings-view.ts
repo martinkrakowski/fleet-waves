@@ -160,16 +160,34 @@ export function parkFindingsSnapshotOf(snapshot: unknown): readonly LaneRunParkF
 }
 
 /**
- * The bounded view of the findings that CAUSED a park (RV3, req (d)): only
- * the blocking (`blocker`/`major`) findings are selected, bounded through
- * `boundedFindingsView`. A blocking finding whose id or summary cannot be
- * bounded is never silently dropped to `[]`: up to `PARK_FINDINGS_MAX_COUNT`
- * safe bounded entries are synthesized from the still-known fields (the
- * summary redacted when it is empty or secret-shaped). The result is always
- * `1..PARK_FINDINGS_MAX_COUNT` entries when at least one blocking finding
- * was present, `[]` otherwise. Pure; never throws.
+ * Options of `causingParkFindingsView`. `maxCount` overrides the cap (a
+ * non-safe-integer or < 1 value falls back to `PARK_FINDINGS_MAX_COUNT`);
+ * `redactEach` synthesizes every blocking entry on its own, never dropping one
+ * with an unboundable summary or id just because another entry bounds.
  */
-export function causingParkFindingsView(findings: unknown): LaneRunParkFindingView[] {
+export interface CausingParkFindingsOptions {
+  readonly maxCount?: number;
+  readonly redactEach?: boolean;
+}
+
+/** The resolved cap: a safe integer >= 1, else `PARK_FINDINGS_MAX_COUNT`. */
+function resolvedMaxCountOf(value: number | undefined): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 ? value : PARK_FINDINGS_MAX_COUNT;
+}
+
+/**
+ * The bounded view of the findings that CAUSED a park (RV3, req (d)): only
+ * the blocking (`blocker`/`major`) findings are selected, bounded through the
+ * bounded projection capped at `maxCount`. A blocking finding whose id or
+ * summary cannot be bounded is never silently dropped to `[]`: up to
+ * `maxCount` safe bounded entries are synthesized from the still-known
+ * fields (the summary redacted when it is empty or secret-shaped). With
+ * `redactEach` every blocking entry is synthesized, so no entry is dropped
+ * because another one bounds. The result is always `1..maxCount` entries
+ * when at least one blocking finding was present, `[]` otherwise. Pure;
+ * never throws.
+ */
+export function causingParkFindingsView(findings: unknown, options?: CausingParkFindingsOptions): LaneRunParkFindingView[] {
   try {
     if (!Array.isArray(findings)) {
       return [];
@@ -189,40 +207,58 @@ export function causingParkFindingsView(findings: unknown): LaneRunParkFindingVi
       }
       blocking.push(raw);
     }
-    const bounded = boundedFindingsView(
-      blocking as unknown as Parameters<typeof boundedFindingsView>[0],
-    );
+    const maxCount = resolvedMaxCountOf(options?.maxCount);
+    if (options?.redactEach === true) {
+      return synthesizeBlockingFindings(blocking, maxCount);
+    }
+    const bounded = boundedViewCapped(blocking, maxCount);
     if (bounded.length > 0) {
       return bounded;
     }
     if (blocking.length === 0) {
       return [];
     }
-    const synthesized: LaneRunParkFindingView[] = [];
-    for (let index = 0; index < blocking.length && synthesized.length < PARK_FINDINGS_MAX_COUNT; index += 1) {
-      const raw = blocking[index]!;
-      const rawId = typeof raw.findingId === 'string' ? raw.findingId : '';
-      const findingId =
-        rawId.length <= 128 && FINDING_ID_PATTERN.test(rawId)
-          ? rawId
-          : `finding-${index + 1}`;
-      const summary = summaryOf(raw.summary) ?? 'redacted blocking finding';
-      synthesized.push({
-        findingId,
-        severity: raw.severity as 'blocker' | 'major',
-        summary,
-        filePath: filePathOf(raw.filePath),
-        line: lineOf(raw.line),
-      });
-    }
-    if (synthesized.length === 0) {
-      // Unreachable in practice (blocking.length > 0), kept total.
-      return [];
-    }
-    return synthesized;
+    return synthesizeBlockingFindings(blocking, maxCount);
   } catch {
     return [];
   }
+}
+
+/**
+ * Up to `maxCount` safe bounded entries from still-known blocking fields: a
+ * kept bounded id stays, every other entry gets a distinct non-colliding
+ * `finding-N` id, and an empty or secret-shaped summary is redacted to the
+ * fixed token. Pure; never throws.
+ */
+function synthesizeBlockingFindings(blocking: readonly Record<string, unknown>[], maxCount: number): LaneRunParkFindingView[] {
+  const usedIds = new Set<string>();
+  for (let index = 0; index < blocking.length && index < maxCount; index += 1) {
+    const valid = findingIdOf(blocking[index]!.findingId);
+    if (valid !== null) {
+      usedIds.add(valid);
+    }
+  }
+  const synthesized: LaneRunParkFindingView[] = [];
+  for (let index = 0; index < blocking.length && synthesized.length < maxCount; index += 1) {
+    const raw = blocking[index]!;
+    let findingId = findingIdOf(raw.findingId);
+    if (findingId === null) {
+      let ordinal = index + 1;
+      while (usedIds.has(`finding-${ordinal}`)) {
+        ordinal += 1;
+      }
+      findingId = `finding-${ordinal}`;
+      usedIds.add(findingId);
+    }
+    synthesized.push({
+      findingId,
+      severity: raw.severity as 'blocker' | 'major',
+      summary: summaryOf(raw.summary) ?? 'redacted blocking finding',
+      filePath: filePathOf(raw.filePath),
+      line: lineOf(raw.line),
+    });
+  }
+  return synthesized;
 }
 
 /**
@@ -244,12 +280,23 @@ export function boundedFindingsView(
     | null
     | undefined,
 ): LaneRunParkFindingView[] {
+  return boundedViewCapped(findings, PARK_FINDINGS_MAX_COUNT);
+}
+
+/**
+ * The bounded projection with a configurable cap: at most `maxCount` findings,
+ * each with a truncated, allow-list-cleaned and secret-free summary, a kept
+ * (or null) worktree-relative file path and a non-negative line. Anything
+ * that is not an array (including null) yields `[]`. Unknown shapes are
+ * dropped, never guessed.
+ */
+function boundedViewCapped(findings: unknown, maxCount: number): LaneRunParkFindingView[] {
   if (!Array.isArray(findings)) {
     return [];
   }
   const out: LaneRunParkFindingView[] = [];
   for (const raw of findings) {
-    if (out.length >= PARK_FINDINGS_MAX_COUNT) {
+    if (out.length >= maxCount) {
       break;
     }
     if (!isPlainRecordObject(raw)) {

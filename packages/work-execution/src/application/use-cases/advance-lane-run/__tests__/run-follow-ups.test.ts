@@ -83,7 +83,12 @@ async function collect(
 ) {
   const reader = readerOf(stored);
   const { findings, complete } = await runFollowUpsOf({ reviewRequest: reader, entries, attempts, runId: RUN_ID });
-  return { ids: findings.map(({ findingId }) => findingId), complete, reads: reader.reads };
+  return {
+    ids: findings.map(({ findingId }) => findingId),
+    severities: findings.map(({ severity }) => severity),
+    complete,
+    reads: reader.reads,
+  };
 }
 
 describe('the follow-ups of a run', () => {
@@ -189,6 +194,32 @@ describe('the follow-ups of a run', () => {
     }
     const twice = { 'attempt-0/q-1/a': receiptOf(['f-1', 'f-2', 'f-1'], ['f-1', 'f-2', 'f-1']) };
     expect((await collect(first, twice)).ids).toEqual(['f-2']);
+  });
+
+  it('keeps the blocking finding when a follow-up id also appears as minor or nit', async () => {
+    const key = keyOf('code-review', 0);
+    for (const [low, high] of [['minor', 'major'], ['nit', 'blocker']] as const) {
+      const receipt = receiptOf(['f-1'], ['f-1'], {
+        findings: [
+          { findingId: 'f-1', severity: low, summary: 'low text', filePath: null, line: null },
+          { findingId: 'f-1', severity: high, summary: 'high text', filePath: null, line: null },
+        ],
+      });
+      const { ids, severities, complete } = await collect(kept(key, 'q-1'), { 'attempt-0/q-1/a': receipt });
+      expect({ ids, severities, complete }, low).toEqual({ ids: ['f-1'], severities: [high], complete: true });
+    }
+  });
+
+  it('marks the collection incomplete when a named follow-up id has no blocking finding', async () => {
+    const key = keyOf('code-review', 0);
+    const minorOnly = receiptOf(['f-1'], ['f-1'], {
+      findings: [{ findingId: 'f-1', severity: 'minor', summary: 'low text', filePath: null, line: null }],
+    });
+    const minor = await collect(kept(key, 'q-1'), { 'attempt-0/q-1/a': minorOnly });
+    expect({ ids: minor.ids, complete: minor.complete }).toEqual({ ids: [], complete: false });
+    // An id that names no finding at all is just as incomplete.
+    const missing = await collect(kept(key, 'q-1'), { 'attempt-0/q-1/a': receiptOf(['f-2'], ['f-1']) });
+    expect({ ids: missing.ids, complete: missing.complete }).toEqual({ ids: [], complete: false });
   });
 
   it('a receipt and a journal that disagree about follow-ups make the collection incomplete', async () => {

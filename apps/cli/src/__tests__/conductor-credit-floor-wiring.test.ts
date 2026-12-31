@@ -20,6 +20,7 @@ interface AttentionBody {
 interface MutableCreditFloor {
   attentionProjectId?: () => Promise<string | null>;
   recordAttentionItem?: (body: AttentionBody, actor: string) => Promise<unknown>;
+  resolveAttentionItems?: () => Promise<void>;
 }
 
 interface PassInternals {
@@ -248,6 +249,7 @@ describe('conductor credit-floor configuration', () => {
     return {
       runtime,
       driver,
+      creditFloor,
       pass: (next: number | null) => {
         usd = next;
         return driver.pass.runPass({ holderId: 'driver-credit-floor-wiring', nowIso: NOW });
@@ -282,6 +284,46 @@ describe('conductor credit-floor configuration', () => {
     expect((await openKinds()).sort()).toEqual(['another-notice', 'credit-floor-halted']);
     await pass(20);
     expect(await openKinds()).toEqual(['another-notice']);
+  });
+
+  it('resolves credit-floor notices of the attention project only', async () => {
+    const { runtime, creditFloor, pass } = driverWithBalance();
+    const openItems = async () =>
+      (await runtime.coordination.listAttentionItems.listAttentionItems({ state: 'open' })).items.map(
+        ({ item }) => `${item.projectId} ${item.kind}`,
+      );
+    await runtime.conductor.recordAttentionItem(
+      {
+        projectId: 'project-other',
+        kind: 'credit-floor-halted',
+        subject: { kind: 'project', ref: 'project-other' },
+        workOrderId: null,
+        summary: 'Another project has little credit left.',
+      },
+      'fleet-v2-conductor',
+    );
+    await pass(5);
+    await runtime.conductor.halt.set({ halted: false, nowIso: NOW });
+    const both = ['project-credit-floor credit-floor-halted', 'project-other credit-floor-halted'];
+    expect((await openItems()).sort()).toEqual(both);
+
+    // Without a known project nothing is closed, and the next good balance tries again.
+    const unknownProject = [
+      async () => null,
+      async () => {
+        throw new Error('example project lookup failure');
+      },
+    ];
+    for (const attentionProjectId of unknownProject) {
+      creditFloor.attentionProjectId = attentionProjectId;
+      await expect(creditFloor.resolveAttentionItems!()).rejects.toThrow('a credit-floor notice was not resolved');
+      await expect(pass(20)).resolves.toMatchObject({ halted: false });
+      expect((await openItems()).sort()).toEqual(both);
+    }
+
+    creditFloor.attentionProjectId = async () => 'project-credit-floor';
+    await expect(pass(20)).resolves.toMatchObject({ halted: false });
+    expect(await openItems()).toEqual(['project-other credit-floor-halted']);
   });
 
   it('refuses a start during a credit block only', async () => {
