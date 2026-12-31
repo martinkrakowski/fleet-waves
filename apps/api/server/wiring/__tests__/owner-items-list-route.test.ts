@@ -170,6 +170,7 @@ describe("GET /v1/owner-items route", () => {
 
     for (const path of [
       "/v1/owner-items?unknownKey=1",
+      "/v1/owner-items?nowIso=2000-01-01T00:00:00.000Z",
       "/v1/owner-items?state=not-a-state",
       "/v1/owner-items?kind=not-a-kind",
       "/v1/owner-items?projectId=",

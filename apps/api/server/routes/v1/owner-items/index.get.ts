@@ -1,8 +1,7 @@
-import type { H3Event } from "h3";
+import { getQuery, type H3Event } from "h3";
 import type { ListOwnerItemsRequest } from "@fleet/operator-coordination";
 import { getOperatorComposition } from "../../../wiring/operator/composition.js";
 import { errorEnvelope, newOperationId, successEnvelope } from "../../../wiring/operator/errors.js";
-import { readQueryRecord } from "../../../wiring/http-input.js";
 import { isFleetApiRuntimeConfigured } from "../../../wiring/runtime.js";
 
 /**
@@ -16,7 +15,7 @@ export default defineEventHandler(async (event: H3Event) => {
     if (!isFleetApiRuntimeConfigured()) {
       throw new Error("Not implemented: OwnerItemRepository");
     }
-    const query = readQueryRecord(event);
+    const query = getQuery(event);
     const result = await getOperatorComposition().listOwnerItemsReadOnly.listOwnerItems(
       query as ListOwnerItemsRequest,
     );
