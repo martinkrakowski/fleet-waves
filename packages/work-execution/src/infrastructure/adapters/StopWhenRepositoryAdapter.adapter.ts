@@ -333,6 +333,9 @@ export class StopWhenRepositoryAdapter implements StopWhenRepositoryPort {
     if (this.readOnly) {
       return { outcome: 'refused', reason: 'read-only' };
     }
+    if (!isZonedIsoDateTime(claimedAtIso)) {
+      return { outcome: 'refused', reason: 'invalid-record' };
+    }
     return this.transitionPending(id, (current, leases) => {
       if (current.claimedAtIso !== claimedAtIso) {
         return { refusal: 'already-claimed' };

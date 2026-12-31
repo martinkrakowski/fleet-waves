@@ -508,6 +508,20 @@ describe('StopWhenRepositoryAdapter', () => {
     });
   });
 
+  it('refuses a release without a valid claim time and leaves the file bytes unchanged', async () => {
+    const dir = tempDir();
+    const adapter = new StopWhenRepositoryAdapter({ stateDir: dir });
+    expect((await adapter.add(pendingRecord('stop-release-invalid'))).outcome).toBe('saved');
+    const bytes = readFileSync(storedFile(dir));
+
+    for (const claimedAtIso of [undefined, null, '', 'yesterday', 5]) {
+      expect(
+        await adapter.releaseClaim('stop-release-invalid', claimedAtIso as unknown as string),
+      ).toEqual({ outcome: 'refused', reason: 'invalid-record' });
+    }
+    expect(readFileSync(storedFile(dir)).equals(bytes)).toBe(true);
+  });
+
   it('guards cancel on a live claim while markFired always clears the claim key', async () => {
     const dir = tempDir();
     const adapter = new StopWhenRepositoryAdapter({ stateDir: dir });
