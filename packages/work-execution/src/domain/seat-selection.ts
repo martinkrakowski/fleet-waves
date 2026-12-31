@@ -210,7 +210,7 @@ export function selectSeat(input: {
   if (seats.length === 0) {
     return { ok: false, reason: 'Seat plan has no ' + input.role + ' seats' };
   }
-  const noOp: ReadonlySet<number> = new Set(input.noOpSeatIndexes ?? []);
+  const noOp = new Set<number>(input.noOpSeatIndexes ?? []);
   const unhealthy = new Set(input.unhealthySeatIds ?? []);
   const ineligible = new Set(input.ineligibleSeatIds ?? []);
   const unavailable = input.unavailable ?? new Map<string, SeatUnavailability>();
@@ -231,11 +231,16 @@ export function selectSeat(input: {
       entry.seatIndex < seats.length
     ) {
       lastIndex = entry.seatIndex;
+      if (input.role === 'first-pass' && entry.stopReason === 'no-commit') {
+        noOp.add(entry.seatIndex);
+      }
     }
   }
   if (isSafeRotationStart(input.rotationStart) && lastIndex === -1) {
-    const eligible = eligibleSeatsForRotation(seats, (seat) =>
-      isImplementerSeatBlocked(seat, unhealthy, refusedModels, unavailable, ineligible),
+    const eligible = eligibleSeatsForRotation(
+      seats,
+      (seat) => isImplementerSeatBlocked(seat, unhealthy, refusedModels, unavailable, ineligible),
+      noOp,
     );
     if (eligible.length > 0) {
       const chosen = eligible[input.rotationStart % eligible.length];
