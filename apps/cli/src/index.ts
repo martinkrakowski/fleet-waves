@@ -106,6 +106,7 @@ import { releaseCommands } from './release.js';
 import { cutoverCommands } from './commands/cutover.js';
 import { scorecardCommands } from './commands/scorecard.js';
 import { spendCommands } from './commands/spend.js';
+import { progressCommand } from './commands/progress.js';
 import { laneCommand } from './commands/lane.js';
 import { tuiCommand, type TuiCommandOptions } from './tui/command.js';
 import { todoCommand, type TodoCliOptions } from './todo.js';
@@ -1243,6 +1244,10 @@ month's appends still marked as pending and whether each has a stored row, and
 month is counted from its stored rows; one with no stored row needs
 --allow-unrecorded. Each removal is recorded in the state directory.
 
+The progress command prints the read-only feature-progress view of the imported
+lane plans: each feature set with percent done and lane counts. It writes
+nothing and never calls a forge. Run 'fleet-v2 progress --help'.
+
 The relaunch group reports what a relaunch would find and, under an owner
 grant, applies it. relaunch inventory lists, per lane host, the registered
 clones' worktrees, the runner's state per worktree directory, the conductor's
@@ -1318,6 +1323,7 @@ Commands:
   scorecard seats [--min-sample <n>]
   spend markers --month <YYYY-MM>
   spend clear-marker --month <YYYY-MM> --marker <64 hex> [--allow-unrecorded]
+  progress [--project <id>]... [--now <iso>] [--json]
   lane diff-check <worktree> --allowed-path-prefixes '<json array>' [--base <value>]
   tui [--thread-id <id>] [--run-id <id>]
   brief prepare --acceptanceSpec '<json>' [--allowedPathPrefixes '["packages/x/src"]'] [--seatPlan '<json>' | --seatPlanFromInstallation] [--firstPassSeat auto]
@@ -1714,6 +1720,12 @@ export async function runCli(
     const activeRuntime = runtime ?? composeInstalledRuntime(stateDir, io);
     if (activeRuntime === null) {
       return 2;
+    }
+    // `progress` is a command without a subcommand: dispatch it before the
+    // table groups' per-subcommand handling. Strictly read-only; it composes
+    // no write path and never calls a forge.
+    if (group === 'progress') {
+      return await progressCommand(restArgv.slice(1), io, activeRuntime);
     }
     // The projects group manages its profiles through the composed runtime
     // (the state-backed pattern), not the installation file itself.
