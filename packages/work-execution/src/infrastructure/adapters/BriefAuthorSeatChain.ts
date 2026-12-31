@@ -13,7 +13,7 @@ export interface BriefAuthorSeatSpec {
   readonly model: string;
   readonly variant?: string;
   readonly agent?: string;
-  readonly port: Pick<BriefAuthoringPort, 'authorBriefSession'>;
+  readonly port?: Pick<BriefAuthoringPort, 'authorBriefSession'> | null;
 }
 
 export interface BriefAuthorSeatAttempt {
@@ -124,7 +124,7 @@ export class BriefAuthorSeatChain {
     request: Omit<BriefAuthorSessionRequest, 'model' | 'variant' | 'agent'>,
   ): Promise<SeatStep> {
     const port = seat.port;
-    if (typeof port.authorBriefSession !== 'function') {
+    if (typeof port?.authorBriefSession !== 'function') {
       return unavailableStep('session-not-supported');
     }
     const seatRequest: BriefAuthorSessionRequest = {
