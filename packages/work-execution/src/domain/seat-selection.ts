@@ -218,20 +218,22 @@ export function selectSeat(input: {
   const seenReasons = new Set<StopReasonValue>();
   let lastIndex = -1;
   for (const entry of input.history) {
-    // A stored index outside the plan (negative, fractional, too large) is ignored, never trusted.
-    if (
-      entry.seatIndex === null ||
-      !Number.isInteger(entry.seatIndex) ||
-      entry.seatIndex < 0 ||
-      entry.seatIndex >= seats.length
-    ) {
-      continue;
-    }
+    // The stop reason and the model that stopped with it are lane facts, not seat facts: a
+    // first-pass seat index can lie outside the fix plan's seats, and the refusal still holds for
+    // the rest of the lane (the model is never picked again, the trigger classes still open).
     seenReasons.add(entry.stopReason);
     if (entry.model !== null && MODEL_REFUSAL_CLASSES.includes(entry.stopReason)) {
       refusedModels.set(entry.model.trim(), entry.stopReason);
     }
-    if (entry.role === input.role) {
+    // A stored index outside the plan (negative, fractional, too large) is ignored, never trusted:
+    // it moves neither the cursor nor the no-progress set.
+    if (
+      entry.role === input.role &&
+      entry.seatIndex !== null &&
+      Number.isInteger(entry.seatIndex) &&
+      entry.seatIndex >= 0 &&
+      entry.seatIndex < seats.length
+    ) {
       lastIndex = entry.seatIndex;
       if (input.role === 'first-pass' && entry.stopReason === 'no-commit') {
         noOp.add(entry.seatIndex);

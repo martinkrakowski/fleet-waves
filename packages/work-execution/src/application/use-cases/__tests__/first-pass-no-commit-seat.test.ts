@@ -175,13 +175,18 @@ describe('zero-commit first-pass seats', () => {
         ineligibleSeatIds: ['free-a'],
       });
       expect(withInvalid).toEqual(withoutHistory);
+      // The stored index is ignored, but the model that refused is not: it stays out of the lane.
       const withRefusedModel = selectSeat({
         plan: MIXED_PLAN,
         role: 'first-pass',
         history: [{ ...firstPassHistory(seatIndex), stopReason: 'rate-limited' }],
         ineligibleSeatIds: ['free-a'],
       });
-      expect(withRefusedModel).toEqual(withoutHistory);
+      expect(withRefusedModel).toEqual({
+        ok: false,
+        reason:
+          'Seat plan exhausted for role first-pass: paid-a: model refused earlier in this lane (rate-limited); free-a: free-seats-not-allowed-for-project',
+      });
     }
 
     const fallbackPlan = SeatPlan.create({
@@ -199,7 +204,8 @@ describe('zero-commit first-pass seats', () => {
         role: 'first-pass',
         history: [{ ...firstPassHistory(seatIndex), stopReason: 'rate-limited' }],
       });
-      expect(withInvalidTrigger).toMatchObject({ ok: true, role: 'first-pass', seatIndex: 0 });
+      // The refused model opens the fallback seat even when the stored index names no seat.
+      expect(withInvalidTrigger).toMatchObject({ ok: true, role: 'first-pass', seatIndex: 1 });
     }
 
     expect(
@@ -210,6 +216,57 @@ describe('zero-commit first-pass seats', () => {
         ineligibleSeatIds: ['paid-a', 'free-a'],
       }),
     ).toEqual({ ok: false, reason: FREE_SEATS_NOT_ALLOWED_REASON });
+  });
+
+  it('keeps a refused model and its trigger class when a history index lies outside the role seats', () => {
+    const plan = SeatPlan.create({
+      version: 1,
+      'first-pass': [
+        { id: 'fp-0', model: 'model-0', tool: 'opencode' },
+        { id: 'fp-1', model: 'model-1', tool: 'opencode' },
+        { id: 'fp-2', model: 'model-2', tool: 'opencode' },
+      ],
+      fix: [
+        { id: 'fix-a', model: 'model-2', tool: 'opencode' },
+        { id: 'fix-b', model: 'model-4', tool: 'opencode', on: ['rate-limited'] },
+      ],
+      review: [{ id: 'rv-1', model: 'review-x', tool: 'review-cli' }],
+    }).value!;
+    // First-pass seat 2 names no fix seat: the index is ignored, the refusal it carries is not.
+    const refused: SeatHistoryEntry = {
+      role: 'first-pass',
+      seatIndex: 2,
+      model: 'model-2',
+      stopReason: 'rate-limited',
+    };
+    expect(selectSeat({ plan, role: 'fix', history: [refused] })).toMatchObject({
+      ok: true,
+      role: 'fix',
+      seatIndex: 1,
+    });
+
+    const attempt = zeroCommitAttempt({
+      outcome: 'stopped',
+      stopReason: 'rate-limited',
+      seatSelection: {
+        role: 'first-pass',
+        seatIndex: 2,
+        seatId: 'fp-2',
+        model: 'model-2',
+        tool: 'opencode',
+        variant: null,
+        agent: null,
+      },
+    });
+    expect(
+      selectImplementerSeatFromLane({
+        plan,
+        role: 'fix',
+        attemptRecords: [attempt],
+        entries: [],
+        runId: RUN_ID,
+      }),
+    ).toMatchObject({ ok: true, role: 'fix', seatIndex: 1 });
   });
 
   it('selects the next eligible seat after a zero-commit first pass and exhausts when none remain', () => {
