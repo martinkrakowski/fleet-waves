@@ -95,6 +95,7 @@ function actionFor(label: ParkLabelView, reason: LaneRunParkReason): ParkAgeActi
     case 'true-blocker':
     case 'valid-unfixed':
     case 'stale-base':
+    case 'git-folder-changed':
       return 'inspect-owner';
     default:
       if (RESUME_REASONS.has(reason)) {

@@ -304,7 +304,7 @@ function resultsMatchExpectedPredicates(
  * failure means the gate did not finish), and all pass is `passed`. A command
  * that does not apply to the change (`not-applicable`) decides nothing. When
  * that first non-pass is a gate-slot congestion (KF-30c), the `unknown`
- * verdict carries `congested: true`.
+ * verdict carries `congested: true`. A changed `.git` folder decides before all.
  */
 function gateVerdictForResults(
   results: readonly GatePredicateResult[],
@@ -319,6 +319,10 @@ function gateVerdictForResults(
       'Gate predicate ' + result.name + ' ' + result.verdict + exitText + ': ' + result.detail
     );
   };
+  const changed = results.find((result) => result.verdict === 'unknown' && result.cause === 'git-folder-changed');
+  if (changed !== undefined) {
+    return { verdict: 'unknown', reason: reasonFor(changed), gitFolderChanged: changed.detail };
+  }
   const nonPassing = results.filter(
     (result) => result.verdict !== 'pass' && !(result.kind === 'command' && result.verdict === 'not-applicable'),
   );
@@ -360,7 +364,7 @@ function isCongestionCause(value: unknown): value is GatePredicateCause {
 /**
  * Every `GatePredicateCause` a stored predicate result may carry, including
  * the typed host-side causes (`missing-generated-types`, `lint-arch-timeout`,
- * `sandbox-start-failed`). Unlike `isCongestionCause` this does not route to the
+ * `sandbox-start-failed`, `git-folder-changed`). Unlike `isCongestionCause` this does not route to the
  * retry path — it only lets a stored result round-trip without being
  * discarded as malformed.
  */
@@ -369,7 +373,8 @@ function isGatePredicateCause(value: unknown): value is GatePredicateCause {
     isCongestionCause(value) ||
     value === 'missing-generated-types' ||
     value === 'lint-arch-timeout' ||
-    value === 'sandbox-start-failed'
+    value === 'sandbox-start-failed' ||
+    value === 'git-folder-changed'
   );
 }
 

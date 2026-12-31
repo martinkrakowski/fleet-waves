@@ -222,6 +222,9 @@ const GATE_SLOT_RETRIES_EXHAUSTED_DETAIL = 'gate slot wait retries exhausted';
 const GATE_SANDBOX_LINE_PREFIX = 'gate-sandbox:';
 const GATE_VIEW_UNAVAILABLE_DETAIL = 'gate view unavailable';
 const MAX_SANDBOX_REASON_LENGTH = 120;
+/** The last line of `bin/gate-sandbox` when the worktree's `.git` folder changed during the check: no result. */
+const GIT_FOLDER_CHANGED_LINE = 'gate-sandbox: no result, look at the .git folder before the next check';
+const GIT_FOLDER_CHANGED_DETAIL = 'the .git folder of the worktree changed';
 const GIT_TIMEOUT_MS = 60 * 1000;
 /**
  * Unit GATE1: CI's `e2e` job bounds `yarn build` plus both e2e steps to 15
@@ -860,10 +863,31 @@ type SlotWait = { readonly kind: 'slot-wait' } | { readonly kind: 'sandbox-unava
 /** Reads the end of an exit 75's stderr. `null` when its last line is not the fixed slot line. */
 function readSlotWait(stderr: string, worktreePath: string): SlotWait | null {
   if (lastStderrLine(stderr) !== GATE_SLOT_WAIT_LIMIT_LINE) return null;
-  const end = stderr.replace(/\r?\n$/, '').lastIndexOf('\n');
-  const before = end < 1 ? '' : stderr.slice(stderr.lastIndexOf('\n', end - 1) + 1, end).trim();
+  const before = lineBeforeLast(stderr);
   if (!before.startsWith(GATE_SANDBOX_LINE_PREFIX)) return { kind: 'slot-wait' };
   return { kind: 'sandbox-unavailable', reason: sandboxReason(before.slice(GATE_SANDBOX_LINE_PREFIX.length), worktreePath) };
+}
+
+function lineBeforeLast(stderr: string): string {
+  const end = stderr.replace(/\r?\n$/, '').lastIndexOf('\n');
+  return end < 1 ? '' : stderr.slice(stderr.lastIndexOf('\n', end - 1) + 1, end).trim();
+}
+
+/** Why a check behind the gate slot has no result because its `.git` folder changed; null for every other run. */
+function gitFolderChange(run: CommandRunResult, gateSlot: GateSlotConfiguration | undefined, worktreePath: string): string | null {
+  if (
+    gateSlot === undefined || run.error !== undefined || run.exitCode !== GATE_SLOT_EXIT_CODE ||
+    lastStderrLine(run.stderr) !== GIT_FOLDER_CHANGED_LINE
+  ) {
+    return null;
+  }
+  const before = lineBeforeLast(run.stderr);
+  const reason = before.startsWith(GATE_SANDBOX_LINE_PREFIX) ? sandboxReason(before.slice(GATE_SANDBOX_LINE_PREFIX.length), worktreePath) : '';
+  return reason === '' ? GIT_FOLDER_CHANGED_DETAIL : reason;
+}
+
+function gitFolderChangedResult(name: string, detail: string, durationMs: number): GatePredicateResult {
+  return { name, kind: 'command', verdict: 'unknown', exitCode: GATE_SLOT_EXIT_CODE, durationMs, detail, cause: 'git-folder-changed' };
 }
 
 /** The wrapper's reason as it may be shown; empty when nothing is left or it has a secret shape. */
@@ -1719,6 +1743,8 @@ type EnvironmentReadiness =
       readonly durationMs: number;
       /** Bounded secret-screened install tail; omitted when the install produced none, or when it exited 0. */
       readonly outputTail?: string;
+      /** The wrapper's reason when the `.git` folder changed during the install. */
+      readonly gitFolderChange?: string;
     };
 
 export class GatePredicateAdapter implements GatePredicatePort {
@@ -2373,6 +2399,10 @@ export class GatePredicateAdapter implements GatePredicatePort {
       return { outcome: 'pending', jobs: [...detached.running] };
     }
 
+    if (gateReason !== null && detached !== undefined) {
+      await this.readKnownFolderChanges(detached, request, gateSlot, commandResults);
+    }
+
     // H52: a call that decides never rests on a reused predicate (a receipt hit or a job read as done can
     // end the gate while commands looked unstarted): commit and diff run fresh and replace the cached ones.
     let finalCommit = commit;
@@ -2555,6 +2585,23 @@ export class GatePredicateAdapter implements GatePredicatePort {
       passDeadlineMs: this.nowMs() + this.gatePassBudgetMs,
       settleStarts: 0,
     };
+  }
+
+  /** A changed `.git` folder can fail the commit predicate too, and then no command is read: read (never start) the ended jobs. */
+  private async readKnownFolderChanges(
+    detached: DetachedGateContext,
+    request: EvaluateGatePredicatesRequest,
+    gateSlot: GateSlotConfiguration | undefined,
+    results: GatePredicateResult[],
+  ): Promise<void> {
+    for (const { index, declared } of this.entriesFor(request, gateSlot, detached)) {
+      const known = detached.known.get(detached.keyHash + '-' + retryRole(index, this.currentAttempt(detached, index)));
+      const polled = known === undefined ? null : await this.pollKnownOnce(detached, known);
+      const change = polled?.state === 'done' && isUsableRun(polled.run) ? gitFolderChange(polled.run, gateSlot, request.worktreePath) : null;
+      if (polled?.state === 'done' && change !== null) {
+        results[declared] = gitFolderChangedResult(results[declared]!.name, change, polled.elapsedMs ?? 0);
+      }
+    }
   }
 
   /**
@@ -3010,6 +3057,9 @@ export class GatePredicateAdapter implements GatePredicatePort {
             detail: 'gate job still running',
           };
         }
+        if (!environment.ready && environment.gitFolderChange !== undefined) {
+          return gitFolderChangedResult(name, environment.gitFolderChange, environment.durationMs);
+        }
         if (!environment.ready) {
           return environmentNotInstalledResult(
             name,
@@ -3325,6 +3375,10 @@ export class GatePredicateAdapter implements GatePredicatePort {
         installRun = ran;
         if (isUsableRun(ran) && ran.error === undefined && ran.exitCode !== null) {
           installExitCode = ran.exitCode;
+          const change = gitFolderChange(ran, gateSlot, worktreePath);
+          if (change !== null) {
+            return { ready: false, exitCode: installExitCode, durationMs: this.nowMs() - started, gitFolderChange: change };
+          }
         }
       }
     } catch {
@@ -3683,6 +3737,12 @@ export class GatePredicateAdapter implements GatePredicatePort {
         detail: slotWaitDetail(slotWait, ciRunState.detached !== undefined),
         cause: 'gate-slot-wait-limit',
       };
+    }
+
+    // The `.git` folder changed during the check: nothing the command said counts, and it is not repeated.
+    const change = gitFolderChange(run, gateSlot, worktreePath);
+    if (change !== null) {
+      return gitFolderChangedResult(name, change, this.nowMs() - started);
     }
 
     // KF-30c: a command killed by the OS or cgroup under concurrent gate load
