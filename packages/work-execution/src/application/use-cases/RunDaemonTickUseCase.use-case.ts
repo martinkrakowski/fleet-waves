@@ -96,15 +96,15 @@ const MAX_TIMER_MS = 2_147_483_647;
 const TICK_MIN_RUN_MS = 1_000;
 /** How long a job may run past the tick deadline so its own budget outcome is reported first. */
 const JOB_DEADLINE_GRACE_MS = 2_000;
-/** How long one lease release may take before it counts as not released.
+/** The shortest time one lease release may take before it counts as not released.
  * `DaemonLeaseAdapter.release` performs a locked atomic write + `fsync` +
- * directory `fsync`, which can exceed 2 s under concurrent I/O load; 5 s
- * keeps that headroom while staying well within `budgetSeconds`. */
-const LEASE_RELEASE_TIMEOUT_MS = 5_000;
+ * directory `fsync`, which can exceed 2 s under concurrent I/O load; with
+ * budget left a release gets all of it. */
+const LEASE_RELEASE_MIN_TIMEOUT_MS = 5_000;
 /** The closing margin past the job grace and a timed-out lease renewal. */
 const TICK_CLOSING_MARGIN_MS = 1_000;
 /** The allowance past the tick deadline: the job grace and one timed-out lease renewal, plus closing margin. */
-const TICK_DEADLINE_GRACE_MS = JOB_DEADLINE_GRACE_MS + LEASE_RELEASE_TIMEOUT_MS + TICK_CLOSING_MARGIN_MS;
+const TICK_DEADLINE_GRACE_MS = JOB_DEADLINE_GRACE_MS + LEASE_RELEASE_MIN_TIMEOUT_MS + TICK_CLOSING_MARGIN_MS;
 /** How long a timed-out job's lease is held past the timeout instant, outlasting the next tick. */
 const TIMED_OUT_LEASE_HOLD_MS = 90_000;
 const MAX_INTERVAL_SECONDS = 3_600;
@@ -1204,7 +1204,7 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
   private jobTimeoutMs(ctx: TickContext, leaseUntilIso: string): number {
     const nowIso = ctx.clock();
     const deadlineMs = Math.max(1, Date.parse(ctx.deadlineIso) - Date.parse(nowIso)) + JOB_DEADLINE_GRACE_MS;
-    const leaseMs = Date.parse(leaseUntilIso) - Date.parse(nowIso) - LEASE_RELEASE_TIMEOUT_MS;
+    const leaseMs = Date.parse(leaseUntilIso) - Date.parse(nowIso) - LEASE_RELEASE_MIN_TIMEOUT_MS;
     return Math.max(1, Math.min(deadlineMs, leaseMs));
   }
 
@@ -1288,15 +1288,23 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
    */
   private async releaseLease(ctx: TickContext, scope: string, fence: number): Promise<boolean> {
     try {
+      const nowIso = ctx.clock();
+      const remainingMs = ctx.state.budgetSpent ? 0 : Date.parse(ctx.deadlineIso) - Date.parse(nowIso);
+      const timeoutMs = Number.isFinite(remainingMs)
+        ? Math.max(LEASE_RELEASE_MIN_TIMEOUT_MS, remainingMs)
+        : LEASE_RELEASE_MIN_TIMEOUT_MS;
       const released: unknown = await withTimeout<unknown>(
         this.deps.lease.release({
           scope,
           holderId: ctx.request.tickId,
           fence,
-          nowIso: ctx.clock(),
+          nowIso,
         }),
-        LEASE_RELEASE_TIMEOUT_MS,
-        () => null,
+        timeoutMs,
+        () => {
+          ctx.state.budgetSpent = true;
+          return null;
+        },
       );
       const lease = isRecord(released) && released.outcome === 'ok' ? released.lease : null;
       return (
@@ -1328,7 +1336,7 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
     try {
       await withTimeout<unknown>(
         this.deps.lease.renew({ scope, holderId: ctx.request.tickId, fence, leaseUntilIso, nowIso: timedOutAtIso }),
-        LEASE_RELEASE_TIMEOUT_MS,
+        LEASE_RELEASE_MIN_TIMEOUT_MS,
         () => null,
       );
     } catch {
