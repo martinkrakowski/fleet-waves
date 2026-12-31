@@ -77,9 +77,11 @@ class FakeStopWhenRepo implements Pick<StopWhenRepositoryPort, 'list' | 'markFir
 class FakeForge implements Pick<ForgeMergeReadPort, 'readForgeMerge'> {
   results = new Map<string, ReadForgeMergeResult | 'throw'>();
   requests: ReadForgeMergeRequest[] = [];
+  onRead?: (request: ReadForgeMergeRequest) => void;
 
   async readForgeMerge(request: ReadForgeMergeRequest): Promise<ReadForgeMergeResult> {
     this.requests.push(request);
+    this.onRead?.(request);
     const key = `${request.repository.owner}/${request.repository.repo}#${request.pullRequestNumber}`;
     const result = this.results.get(key) ?? {
       outcome: 'unavailable',
@@ -399,5 +401,97 @@ describe('EvaluateStopWhenUseCase', () => {
     const expired = await useCase.evaluate({ deadlineIso: '2026-12-31T11:00:00.000Z' });
     expect(expired.outcome).toBe('budget-exhausted');
     expect(repo.listCalls).toBe(0);
+  });
+
+  it('refuses a null check cap instead of treating it as omitted', async () => {
+    const repo = new FakeStopWhenRepo();
+    repo.records = [record({ id: 'a', condition: conditionPr(1) })];
+    const forge = mergedForge([1]);
+    const drains: string[] = [];
+    const useCase = makeUseCase(repo, forge, {
+      drain: async () => {
+        drains.push('drain');
+        return 'drained';
+      },
+    });
+
+    const result = await useCase.evaluate({
+      deadlineIso: DEADLINE,
+      maxChecksPerPass: null as unknown as number,
+    });
+
+    expect(result).toEqual({
+      outcome: 'refused',
+      reasonCode: 'invalid-request',
+      checked: 0,
+      fired: 0,
+      keptPending: 0,
+      actionFailures: 0,
+    });
+    expect(repo.listCalls).toBe(0);
+    expect(forge.requests).toHaveLength(0);
+    expect(drains).toHaveLength(0);
+  });
+
+  it('does not dispatch a rule canceled while its forge read is pending', async () => {
+    const repo = new FakeStopWhenRepo();
+    repo.records = [record({ id: 'a', condition: conditionPr(1) })];
+    repo.markFiredResult = { outcome: 'saved', record: repo.records[0] };
+    const forge = mergedForge([1]);
+    forge.onRead = () => {
+      repo.records = repo.records.map((entry) =>
+        entry.id === 'a' ? { ...entry, state: 'cancelled' } : entry,
+      );
+    };
+    const drains: string[] = [];
+    const useCase = makeUseCase(repo, forge, {
+      drain: async () => {
+        drains.push('drain');
+        return 'drained';
+      },
+    });
+
+    const result = await useCase.evaluate({ deadlineIso: DEADLINE, maxChecksPerPass: 1 });
+
+    expect(result).toEqual({
+      outcome: 'completed',
+      reasonCode: null,
+      checked: 1,
+      fired: 0,
+      keptPending: 1,
+      actionFailures: 0,
+    });
+    expect(drains).toHaveLength(0);
+    expect(repo.markFiredCalls).toHaveLength(0);
+  });
+
+  it('reads and fires nothing when the clock fails during turn selection', async () => {
+    const repo = new FakeStopWhenRepo();
+    repo.records = [record({ id: 'a', condition: conditionPr(1) })];
+    const forge = mergedForge([1]);
+    let calls = 0;
+    const drains: string[] = [];
+    const useCase = makeUseCase(repo, forge, {
+      nowIso: () => {
+        calls += 1;
+        if (calls === 1) {
+          return NOW;
+        }
+        throw new Error('clock unavailable');
+      },
+      drain: async () => {
+        drains.push('drain');
+        return 'drained';
+      },
+    });
+
+    const result = await useCase.evaluate({ deadlineIso: DEADLINE, maxChecksPerPass: 1 });
+
+    expect(result.outcome).toBe('budget-exhausted');
+    expect(result.checked).toBe(0);
+    expect(result.fired).toBe(0);
+    expect(repo.listCalls).toBe(0);
+    expect(forge.requests).toHaveLength(0);
+    expect(drains).toHaveLength(0);
   });
 });

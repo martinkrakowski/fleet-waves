@@ -82,24 +82,33 @@ export class EvaluateStopWhenUseCase {
     if (!isZonedIsoDateTime(request?.deadlineIso)) {
       return refusedResult('invalid-request', counts);
     }
-    const maxChecks = request.maxChecksPerPass ?? DEFAULT_STOP_WHEN_CHECKS_PER_PASS;
-    if (!isValidMaxChecks(maxChecks)) {
+    const requestedMax: unknown =
+      request.maxChecksPerPass === undefined ? DEFAULT_STOP_WHEN_CHECKS_PER_PASS : request.maxChecksPerPass;
+    if (!isValidMaxChecks(requestedMax)) {
       return refusedResult('invalid-request', counts);
     }
     if (!this.budget(request.deadlineIso).allowed) {
+      return { outcome: 'budget-exhausted', reasonCode: null, ...counts };
+    }
+    const turn = this.turn();
+    if (turn === null) {
       return { outcome: 'budget-exhausted', reasonCode: null, ...counts };
     }
     const pending = await this.readPending();
     if (pending === null) {
       return refusedResult('store-unreadable', counts);
     }
-    const selected = this.selectPending(pending, maxChecks);
+    const selected = this.selectPending(pending, requestedMax, turn);
     for (const record of selected) {
       if (!this.budget(request.deadlineIso).allowed) {
         return { outcome: 'budget-exhausted', reasonCode: null, ...counts };
       }
       counts.checked += 1;
       if (!(await this.isConditionMerged(record, request.deadlineIso))) {
+        counts.keptPending += 1;
+        continue;
+      }
+      if (!(await this.isStillPending(record.id))) {
         counts.keptPending += 1;
         continue;
       }
@@ -138,11 +147,12 @@ export class EvaluateStopWhenUseCase {
   private selectPending(
     pending: readonly StopWhenRecord[],
     maxChecks: number,
+    turn: number,
   ): readonly StopWhenRecord[] {
     if (pending.length === 0) {
       return [];
     }
-    const start = this.turn() % pending.length;
+    const start = turn % pending.length;
     const count = Math.min(maxChecks, pending.length);
     const selected: StopWhenRecord[] = [];
     for (let index = 0; index < count; index += 1) {
@@ -151,11 +161,32 @@ export class EvaluateStopWhenUseCase {
     return selected;
   }
 
-  private turn(): number {
+  private turn(): number | null {
     try {
-      return spreadTurn(Math.floor(Date.parse(this.deps.nowIso()) / MINUTE_MS));
+      const parsed = Date.parse(this.deps.nowIso());
+      if (!Number.isFinite(parsed)) {
+        return null;
+      }
+      const minute = Math.floor(parsed / MINUTE_MS);
+      if (!Number.isSafeInteger(minute) || minute < 0) {
+        return null;
+      }
+      return spreadTurn(minute);
     } catch {
-      return 0;
+      return null;
+    }
+  }
+
+  private async isStillPending(id: string): Promise<boolean> {
+    try {
+      const records = await this.deps.stopWhenRepo.list();
+      if (!Array.isArray(records)) {
+        return false;
+      }
+      const current = records.find((record) => record.id === id);
+      return current !== undefined && current.state === 'pending';
+    } catch {
+      return false;
     }
   }
 
