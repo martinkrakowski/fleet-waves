@@ -152,9 +152,9 @@ describe('deriveConductorSchedule waitingHost', () => {
     });
     const rowsOf = (schedule: ReturnType<typeof deriveConductorSchedule>) => schedule.rows[0]!;
 
-    // The same run on a host without a place left does wait for that host.
+    // A zero-lane host is refused by admission and is never reported as full.
     const full = deriveConductorSchedule(facts({ ...waitingFixing, hostLaneLimits: new Map([[HOST, 0]]) }), NOW);
-    expect(rowsOf(full).waitingHost).toBe(HOST);
+    expect(rowsOf(full).waitingHost).toBeNull();
 
     // Cap reached: a second active run beyond the recorded cap.
     const capped = deriveConductorSchedule(
@@ -242,6 +242,43 @@ describe('deriveConductorSchedule waitingHost', () => {
       NOW,
     );
     expect(rowsOf(notFull).waitingHost).toBeNull();
+  });
+
+  it('returns null waitingHost for limit 0 and secret-shaped host names', () => {
+    const base = facts({
+      runs: [fixingRun(RUN_A, 'attempt-a1')],
+      journals: fixingJournals(RUN_A),
+      reservations: [reservation({ id: 'res-held', attemptId: 'attempt-b1', hostName: HOST, hostId: `${HOST}-h` })],
+      attemptWorkOrderIds: new Map([['attempt-b1', 'wo-active']]),
+      workOrders: new Map([
+        ['wo-example-1', { repository: 'acme/repo', ownedPaths: ['packages/a'] }],
+        ['wo-active', { repository: 'other/repo', ownedPaths: ['packages/z'] }],
+      ]),
+      runHostNames: new Map([[RUN_A, HOST]]),
+    });
+    const zeroLimit = deriveConductorSchedule(
+      facts({ ...base, hostLaneLimits: new Map([[HOST, 0]]) }),
+      NOW,
+    );
+    expect(zeroLimit.rows[0]!.waitingHost).toBeNull();
+
+    const secretHost = deriveConductorSchedule(
+      facts({
+        ...base,
+        reservations: [
+          reservation({
+            id: 'res-secret',
+            attemptId: 'attempt-b1',
+            hostName: SECRET_SHAPED_HOST,
+            hostId: 'secret-host-id',
+          }),
+        ],
+        runHostNames: new Map([[RUN_A, SECRET_SHAPED_HOST]]),
+        hostLaneLimits: new Map([[SECRET_SHAPED_HOST, 1]]),
+      }),
+      NOW,
+    );
+    expect(secretHost.rows[0]!.waitingHost).toBeNull();
   });
 });
 

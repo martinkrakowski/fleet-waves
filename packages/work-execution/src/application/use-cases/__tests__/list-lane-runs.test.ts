@@ -36,6 +36,7 @@ import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJ
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { WorkOrderRepositoryAdapter } from '../../../infrastructure/adapters/WorkOrderRepositoryAdapter.adapter.js';
 import { ListLaneRunsUseCase } from '../ListLaneRunsUseCase.use-case.js';
+import type { ListLaneRunsDependencies } from '../ListLaneRunsUseCase.use-case.js';
 
 const RUN_ID = 'run-01JB0000000000000000000000';
 const RUN_ID_2 = 'run-01JB0000000000000000000001';
@@ -105,7 +106,10 @@ const RESERVATION: CapacityReservationRecord = {
   releasedAtIso: null,
 };
 
-function makeHarness(passTrace?: Pick<ConductorPassTracePort, 'list'>) {
+function makeHarness(
+  passTrace?: Pick<ConductorPassTracePort, 'list'>,
+  overrides: Partial<ListLaneRunsDependencies> = {},
+) {
   const laneRunRepository = new LaneRunRepositoryAdapter();
   const laneRunJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const halt = new ConductorHaltAdapter();
@@ -122,6 +126,7 @@ function makeHarness(passTrace?: Pick<ConductorPassTracePort, 'list'>) {
     executionJournal,
     workOrderRepo,
     ...(passTrace === undefined ? {} : { passTrace }),
+    ...overrides,
   });
   return { laneRunRepository, laneRunJournal, halt, driverLease, attemptRepo, executionJournal, workOrderRepo, useCase };
 }
@@ -238,6 +243,76 @@ describe('ListLaneRunsUseCase (VZ2)', () => {
       },
     });
     expect(JSON.stringify(listed)).not.toContain('alias-secret');
+  });
+
+  it('populates waitingHost in ListLaneRunsUseCase when a fixing run host is full and defaults omitted maxLanes to 1', async () => {
+    const HOST = 'box-one';
+    const OTHER_WO_ID = 'wo-other-repo';
+    const seed = async (h: ReturnType<typeof makeHarness>) => {
+      await h.laneRunRepository.create(runRecord());
+      await h.laneRunJournal.append(laneRunConductEntry(ENTRY_1, RUN_ID, 'fixing', NOW));
+      await h.workOrderRepo.saveWorkOrder(WORK_ORDER);
+      await h.workOrderRepo.saveWorkOrder({
+        ...WORK_ORDER,
+        id: OTHER_WO_ID,
+        repository: 'other/repo',
+        ownedPaths: ['packages/z'],
+      });
+      const runner = {
+        kind: 'opencode' as const,
+        remotePort: 4166,
+        host: null,
+        hostName: HOST,
+        agent: null,
+        model: null,
+        variant: null,
+      };
+      await h.attemptRepo.saveAttempt({
+        id: ATTEMPT_ID, workOrderId: WO_ID, kind: 'initial', fixNumber: 0, priorAttemptId: null,
+        worktreePath: '/srv/wt/run-1', baseCommit: 'a'.repeat(40), state: 'running', outcome: null,
+        briefDigest: null, briefPackagePath: null, sessionId: null, completionReceipt: null, artifacts: null,
+        runner,
+        createdAtIso: NOW, updatedAtIso: NOW,
+      } as AttemptRecord);
+      await h.attemptRepo.saveAttempt({
+        id: 'attempt-other-1', workOrderId: OTHER_WO_ID, kind: 'initial', fixNumber: 0, priorAttemptId: null,
+        worktreePath: '/srv/wt/other', baseCommit: 'a'.repeat(40), state: 'running', outcome: null,
+        briefDigest: null, briefPackagePath: null, sessionId: null, completionReceipt: null, artifacts: null,
+        runner: { ...runner, hostName: null },
+        createdAtIso: NOW, updatedAtIso: NOW,
+      } as AttemptRecord);
+      await h.executionJournal.saveCapacityReservation({
+        ...RESERVATION,
+        id: 'res-held-other',
+        attemptId: 'attempt-other-1',
+        hostName: HOST,
+        hostId: `${HOST}-h`,
+      });
+    };
+
+    const withLimits = makeHarness(undefined, { hostLaneLimits: { [HOST]: undefined } });
+    await seed(withLimits);
+    const listed = await withLimits.useCase.listLaneRuns({ nowIso: NOW });
+    expect(listed.outcome).toBe('listed');
+    if (listed.outcome !== 'listed') {
+      return;
+    }
+    expect(listed.schedule.rows[0]).toMatchObject({
+      runId: RUN_ID,
+      placement: 'waiting',
+      state: 'fixing',
+      admissionWait: null,
+      waitingHost: HOST,
+    });
+
+    const withoutLimits = makeHarness();
+    await seed(withoutLimits);
+    const plain = await withoutLimits.useCase.listLaneRuns({ nowIso: NOW });
+    expect(plain.outcome).toBe('listed');
+    if (plain.outcome !== 'listed') {
+      return;
+    }
+    expect(plain.schedule.rows[0]!.waitingHost).toBeNull();
   });
 
   it('redacts lease and reservation secrets and fields', async () => {
