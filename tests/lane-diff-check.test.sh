@@ -1008,6 +1008,19 @@ for tool in tr sed; do
   PATH=$T/$tool:$PATH run "$T/linked" --base "$cbase"
   check "a failed $tool refuses instead of skipping what is checked out inside" '[ "$(rc)" = 2 ] && grep -q "could not list changed files" "$T/e"'
 done
+# A partial clone: the first version of the changed file is not in it.
+S=$T/source; git init -q "$S" && cd "$S" && git config uploadpack.allowFilter true && git config uploadpack.allowAnySHA1InWant true &&
+  echo one > a && git add a && $G commit -qm one && pbase=$(git rev-parse HEAD) && blob=$(git rev-parse HEAD:a) && echo two > a && $G commit -qam two
+P=$T/partial; git clone -q --filter=blob:none "file://$S" "$P" && git -C "$P" worktree add -q --detach "$T/partial-linked"
+missing() { GIT_NO_LAZY_FETCH=1 git -C "$P" cat-file -e "$blob" 2>/dev/null; [ "$?" != 0 ]; }
+echo two > "$P/b"; echo two > "$T/partial-linked/b"
+run "$P" --base "$pbase"
+check 'a partial clone is said to be one, and nothing is fetched' 'missing && grep -q "this is a partial clone and nothing is fetched here" "$T/e"'
+run "$T/partial-linked" --base "$pbase" --clone "$P"
+check 'a worktree of a partial clone is read as before, without a message' '[ "$(rc)" = 0 ] && [ ! -s "$T/e" ]'
+git -C "$P" cat-file -e "$blob"
+run "$P" --base "$pbase"
+check 'a partial clone that has the objects is checked (0)' '[ "$(rc)" = 0 ] && grep -q "2 file(s) reviewed" "$T/o"'
 run "$T/linked" --clone "$T/none"; check 'a --clone that is not there is a usage error (2)' '[ "$(rc)" = 2 ]'
 cd "$R" || exit 1
 

@@ -207,6 +207,10 @@ if ! is_worktree_of_clone; then
   GIT_ALLOW_PROTOCOL=none
   export GIT_NO_LAZY_FETCH GIT_ALLOW_PROTOCOL
   [ -z "$clone" ] || echo "lane-diff-check: --clone does not list this folder as its worktree; read as a repository of its own" >&2
+  # Names only. Exit 1 of git config: no such key.
+  partial=$(own_git config --includes --name-only --get-regexp '^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$' 2>/dev/null)
+  [ "$?" -le 1 ] || { echo "lane-diff-check: the git config could not be read" >&2; exit 2; }
+  [ -z "$partial" ] || echo "lane-diff-check: this is a partial clone and nothing is fetched here; a check that needs a missing object refuses. Fetch the objects first, or check a worktree of the clone with --clone" >&2
 fi
 if [ -n "$brief" ]; then
   [ -f "$brief" ] || { echo "lane-diff-check: no brief at $brief" >&2; exit 2; }
