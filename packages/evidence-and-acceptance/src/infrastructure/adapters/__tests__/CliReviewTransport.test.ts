@@ -15,6 +15,7 @@ import {
   AGY_NO_SHELL_PREAMBLE,
   AGY_REVIEW_ARGV_TEMPLATE,
   buildEmbeddedReviewPrompt,
+  CLAUDE_REVIEW_ARGV_TEMPLATE,
   CLI_NO_REPOSITORY_REASON,
   CLI_REVIEW_ARGV_TEMPLATES,
   CLI_REVIEWER_ENV_ALLOWLIST,
@@ -1852,6 +1853,319 @@ describe('structured review answers (RV5, CLI conductor replies)', () => {
       expect(result.result, reply).toBe('unknown');
       expect(result.unknownReason, reply).toMatch(UNPARSEABLE_REASON);
       expect(result.findings, reply).toEqual([]);
+    }
+  });
+});
+
+describe('the claude single-turn CLI review transport', () => {
+  const CLAUDE_MODEL = 'claude-opus-4-6';
+  const CLAUDE_REQUEST: RunIndependentReviewRequest = { ...BASE_REQUEST, reviewerModel: CLAUDE_MODEL };
+  const CLAUDE_ERROR_TEXT =
+    "There's an issue with the selected model (claude-nope-1). It may not exist or you may not have access to it. Run --model to pick a different model.";
+
+  const claudeAnswer = (overrides: Record<string, unknown> = {}): string =>
+    JSON.stringify({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      api_error_status: null,
+      terminal_reason: 'completed',
+      num_turns: 1,
+      permission_denials: [],
+      result: PASS_STDOUT,
+      ...overrides,
+    });
+
+  const claudeErrorAnswer = (apiErrorStatus: unknown, result: string = CLAUDE_ERROR_TEXT): string =>
+    claudeAnswer({
+      is_error: true,
+      api_error_status: apiErrorStatus,
+      terminal_reason: 'api_error',
+      result,
+    });
+
+  const buildClaudeHarness = (overrides: Partial<CliReviewTransportOptions> = {}): Harness =>
+    buildHarness({ argvTemplate: CLAUDE_REVIEW_ARGV_TEMPLATE, model: CLAUDE_MODEL, ...overrides });
+
+  const captureCliFailure = async (transport: Harness['transport']): Promise<Error> => {
+    let failure: unknown;
+    try {
+      await transport(CLAUDE_REQUEST);
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toBeInstanceOf(Error);
+    return failure as Error;
+  };
+
+  const captureClaudeReviewTransportError = async (transport: Harness['transport']): Promise<ReviewTransportError> => {
+    let failure: unknown;
+    try {
+      await transport(CLAUDE_REQUEST);
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toBeInstanceOf(ReviewTransportError);
+    return failure as ReviewTransportError;
+  };
+
+  it('runs claude with the fixed argv, no tools and no key variable, and refuses any other claude template', async () => {
+    const expectedTemplate = [
+      'claude',
+      '--print',
+      '{prompt}',
+      '--model',
+      '{model}',
+      '--permission-mode',
+      'plan',
+      '--restricted',
+      '--safe-mode',
+      '--strict-mcp-config',
+      '--no-session-persistence',
+      '--tools',
+      '',
+      '--output-format',
+      'json',
+    ];
+    expect(CLAUDE_REVIEW_ARGV_TEMPLATE).toEqual(expectedTemplate);
+    expect(CLI_REVIEW_ARGV_TEMPLATES.claude).toBe(CLAUDE_REVIEW_ARGV_TEMPLATE);
+    expect(substituteReviewArgv(CLAUDE_REVIEW_ARGV_TEMPLATE, CLAUDE_MODEL, 'PROMPT')).toEqual([
+      'claude',
+      '--print',
+      'PROMPT',
+      '--model',
+      CLAUDE_MODEL,
+      '--permission-mode',
+      'plan',
+      '--restricted',
+      '--safe-mode',
+      '--strict-mcp-config',
+      '--no-session-persistence',
+      '--tools',
+      '',
+      '--output-format',
+      'json',
+    ]);
+
+    const savedKeys = ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'GH_TOKEN'] as const;
+    const saved = savedKeys.map((key) => process.env[key]);
+    for (const key of savedKeys) {
+      process.env[key] = 'planted';
+    }
+    let capturedEnv: Readonly<Record<string, string>> | undefined;
+    let capturedFile = '';
+    let capturedCwd: string | undefined;
+    try {
+      const spawn: CliReviewSpawn = async (file, args, options) => {
+        capturedFile = file;
+        capturedCwd = options.cwd;
+        capturedEnv = options.env;
+        expect(args).toEqual([
+          '--print',
+          buildEmbeddedReviewPrompt(CLAUDE_REQUEST, DIFF, NONCE),
+          '--model',
+          CLAUDE_MODEL,
+          '--permission-mode',
+          'plan',
+          '--restricted',
+          '--safe-mode',
+          '--strict-mcp-config',
+          '--no-session-persistence',
+          '--tools',
+          '',
+          '--output-format',
+          'json',
+        ]);
+        expect(options.input).toBeUndefined();
+        expect(options.timeoutMs).toBe(DEFAULT_REVIEW_TIMEOUT_MS);
+        return { exitCode: 0, signal: null, stdout: claudeAnswer(), stderr: '' };
+      };
+      const { transport, scratchDirs } = buildClaudeHarness({ spawn });
+      const result = await transport(CLAUDE_REQUEST);
+
+      expect(capturedFile).toBe('claude');
+      expect(capturedCwd).toBe(scratchDirs[0]);
+      expect(result.result).toBe('pass');
+      expect(result.readOnlyVerified).toBe(true);
+    } finally {
+      savedKeys.forEach((key, index) => {
+        const value = saved[index];
+        if (value === undefined) {
+          delete process.env[key];
+        } else {
+          process.env[key] = value;
+        }
+      });
+    }
+
+    expect(capturedEnv).toBeDefined();
+    for (const key of savedKeys) {
+      expect(capturedEnv).not.toHaveProperty(key);
+    }
+    for (const key of Object.keys(capturedEnv ?? {})) {
+      expect(CLI_REVIEWER_ENV_ALLOWLIST).toContain(key);
+    }
+
+    const otherTemplates: readonly (readonly string[])[] = [
+      expectedTemplate.slice(0, -1),
+      [...expectedTemplate, '--verbose'],
+      expectedTemplate.map((element) => (element === '--restricted' ? '--dangerously-skip-permissions' : element)),
+      expectedTemplate.map((element) => (element === '' ? 'Bash' : element)),
+      expectedTemplate.map((element) => (element === '--strict-mcp-config' ? '--mcp-config' : element)),
+    ];
+    for (const template of otherTemplates) {
+      expect(() => substituteReviewArgv(template, CLAUDE_MODEL, 'PROMPT')).toThrow(
+        'review argv template for claude must be the fixed one',
+      );
+    }
+  });
+
+  it('takes a claude reply only from an answer that is no error', async () => {
+    const answer = {
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      api_error_status: null,
+      terminal_reason: 'completed',
+      num_turns: 1,
+      permission_denials: [],
+      result: PASS_STDOUT,
+    };
+    const without = (key: string): string => {
+      const copy: Record<string, unknown> = { ...answer };
+      delete copy[key];
+      return JSON.stringify(copy);
+    };
+    const badStdouts: readonly string[] = [
+      'not json',
+      'null',
+      '[]',
+      '42',
+      JSON.stringify({ 0: 'failed', length: 1 }),
+      JSON.stringify({ ['__proto__']: { polluted: true }, constructor: 'x', prototype: 'y' }),
+      without('type'),
+      without('is_error'),
+      without('result'),
+      claudeAnswer({ type: 'assistant' }),
+      claudeAnswer({ is_error: true, subtype: 'success', result: PASS_STDOUT }),
+      claudeAnswer({ is_error: true, api_error_status: 404 }),
+      claudeAnswer({ is_error: 'false' }),
+      claudeAnswer({ is_error: 0 }),
+      claudeAnswer({ is_error: null }),
+      claudeAnswer({ result: '   ' }),
+      claudeAnswer({ result: { verdict: 'PASS', findings: [] } }),
+    ];
+    for (const stdout of badStdouts) {
+      const spawn: CliReviewSpawn = async () => ({ exitCode: 0, signal: null, stdout, stderr: '' });
+      const { transport, scratchDirs } = buildClaudeHarness({ spawn });
+      const failure = await captureCliFailure(transport);
+
+      expect(failure.message, stdout).toBe('reviewer CLI returned an empty response');
+      expect(failure.message, stdout).not.toContain('claude-nope-1');
+      expect(failure.message, stdout).not.toContain(CLAUDE_ERROR_TEXT);
+      await expect(access(scratchDirs[0])).rejects.toThrow();
+    }
+
+    const recordedErrorSpawn: CliReviewSpawn = async () => ({
+      exitCode: 1,
+      signal: null,
+      stdout: claudeErrorAnswer(404),
+      stderr: '',
+    });
+    const recordedError = await captureClaudeReviewTransportError(buildClaudeHarness({ spawn: recordedErrorSpawn }).transport);
+    expect(recordedError.code).toBe('transport');
+    expect(recordedError.message).toBe('reviewer CLI failed with exit code 1');
+    expect(recordedError.message).not.toContain('claude-nope-1');
+
+    // Unknown extra keys (including reserved ones) and any subtype are ignored when the required fields are valid.
+    const extraKeysSpawn: CliReviewSpawn = async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: claudeAnswer({
+        subtype: 'error_max_turns',
+        future_field: { nested: true },
+        ['__proto__']: { polluted: true },
+        constructor: 'x',
+        prototype: 'y',
+      }),
+      stderr: '',
+    });
+    const extraResult = await buildClaudeHarness({ spawn: extraKeysSpawn }).transport(CLAUDE_REQUEST);
+    expect(extraResult.result).toBe('pass');
+    expect((Object.prototype as Record<string, unknown>).polluted).toBeUndefined();
+  });
+
+  it('classifies a claude answer with status 429 as an exhausted quota and repeats none of its text', async () => {
+    const quotaStdout = claudeErrorAnswer(429);
+    const spawn: CliReviewSpawn = async (file) => {
+      expect(file).toBe('claude');
+      return { exitCode: 1, signal: null, stdout: quotaStdout, stderr: '' };
+    };
+    const { transport, scratchDirs } = buildClaudeHarness({ spawn });
+    const failure = await captureClaudeReviewTransportError(transport);
+
+    expect(failure.code).toBe('quota-exhausted');
+    expect(failure.message).toBe('reviewer CLI failed with exit code 1: quota exhausted');
+    expect(failure.diagnostic).toEqual({
+      exitCode: 1,
+      timedOut: false,
+      stderr: null,
+      stdoutEmpty: false,
+    });
+    expect(JSON.stringify(failure.message)).not.toContain(CLAUDE_ERROR_TEXT);
+    expect(JSON.stringify(failure.message)).not.toContain('claude-nope-1');
+    expect(JSON.stringify(failure.diagnostic)).not.toContain(CLAUDE_ERROR_TEXT);
+    expect(JSON.stringify(failure.diagnostic)).not.toContain('claude-nope-1');
+
+    const adapterResult = await new IndependentReviewAdapter({
+      runReview: buildClaudeHarness({ spawn }).transport,
+    }).runIndependentReview(CLAUDE_REQUEST);
+    expect(adapterResult).toMatchObject({
+      outcome: 'unavailable',
+      code: 'quota-exhausted',
+      reason: 'reviewer CLI failed with exit code 1: quota exhausted',
+      diagnostic: { exitCode: 1, timedOut: false, stderr: null, stdoutEmpty: false },
+    });
+    for (const dir of scratchDirs) {
+      await expect(access(dir)).rejects.toThrow();
+    }
+
+    const timeoutSpawn: CliReviewSpawn = async () => ({
+      exitCode: 1,
+      signal: 'SIGTERM',
+      stdout: quotaStdout,
+      stderr: '',
+      error: 'command exceeded its 1ms timeout and its process tree was killed',
+    });
+    const timeoutFailure = await captureClaudeReviewTransportError(buildClaudeHarness({ spawn: timeoutSpawn }).transport);
+    expect(timeoutFailure.code).toBe('timeout');
+
+    const nonQuotaStdouts: readonly string[] = [
+      claudeErrorAnswer(404),
+      claudeErrorAnswer('429'),
+      claudeErrorAnswer(429.5),
+      claudeErrorAnswer(true),
+      claudeAnswer({ is_error: false, api_error_status: 429 }),
+      claudeAnswer({ api_error_status: 429, result: CLAUDE_ERROR_TEXT }),
+      claudeAnswer({ type: 'assistant', is_error: true, api_error_status: 429 }),
+      JSON.stringify([{ type: 'result', is_error: true, api_error_status: 429 }]),
+      'null',
+      'HTTP 429 RESOURCE_EXHAUSTED',
+    ];
+    for (const stdout of nonQuotaStdouts) {
+      const nonQuotaSpawn: CliReviewSpawn = async () => ({ exitCode: 1, signal: null, stdout, stderr: '' });
+      const nonQuotaFailure = await captureClaudeReviewTransportError(
+        buildClaudeHarness({ spawn: nonQuotaSpawn }).transport,
+      );
+      expect(nonQuotaFailure.code, stdout).toBe('transport');
+    }
+
+    for (const template of [AGY_REVIEW_ARGV_TEMPLATE, GROK_REVIEW_ARGV_TEMPLATE]) {
+      const otherSpawn: CliReviewSpawn = async () => ({ exitCode: 1, signal: null, stdout: quotaStdout, stderr: '' });
+      const otherFailure = await captureReviewTransportError(
+        buildHarness({ argvTemplate: template, spawn: otherSpawn }).transport,
+      );
+      expect(otherFailure.code).toBe('transport');
     }
   });
 });
