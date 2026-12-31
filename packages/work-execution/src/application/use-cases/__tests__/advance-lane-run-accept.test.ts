@@ -2372,6 +2372,11 @@ describe('AdvanceLaneRunUseCase: the test suites taken from the pull request\'s 
     expect(await advance(harness, { haltedNow: true })).toEqual({ outcome: 'refused', reason: 'invalid-request' });
   });
 
+  it('refuses a request whose reader of the current time is not a function', async () => {
+    const { harness } = await onPullRequest([]);
+    expect(await advance(harness, { currentNowIso: NOW })).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+  });
+
   it('while a credit hold is on, a head owed to CI does not leave for its pull request, nor an accepted one for the merge', async () => {
     const owed = await ciHarness();
     expect(await advance(owed.harness)).toMatchObject({ detail: 'ci-owed' });

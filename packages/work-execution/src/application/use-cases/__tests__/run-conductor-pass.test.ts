@@ -466,6 +466,33 @@ describe('RunConductorPassUseCase killall halt marker (LCY4)', () => {
     expect(seen).toEqual([false, false, true]);
   });
 
+  it('a step can read the time that passed since it began', async () => {
+    const fx = stores();
+    await createRun(fx.repo);
+    let clock = NOW;
+    const later = new Date(Date.parse(NOW) + 45_000).toISOString();
+    const seen: (string | undefined)[] = [];
+    const pass = new RunConductorPassUseCase({
+      isProxy: () => false,
+      driverLease: fx.driverLease,
+      runRepo: fx.repo,
+      runJournal: fx.journal,
+      halt: fx.halt,
+      killallHalt: { read: async () => ({ state: 'clear' }) },
+      resume: { applyPendingResume: async () => ({ outcome: 'none' }) },
+      advance: {
+        advanceLaneRun: async (request) => {
+          clock = later;
+          seen.push(request.nowIso, request.currentNowIso?.());
+          return { outcome: 'waiting', reason: 'admission' };
+        },
+      },
+      now: () => clock,
+    });
+    await pass.runPass({ holderId: HOLDER, nowIso: NOW });
+    expect(seen).toEqual([NOW, later]);
+  });
+
   it('a null killallHalt fails closed as killall-halted', async () => {
     const fx = stores();
     await createRun(fx.repo);
