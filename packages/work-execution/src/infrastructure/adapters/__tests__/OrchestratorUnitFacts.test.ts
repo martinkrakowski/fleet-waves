@@ -999,6 +999,30 @@ describe('readUnitFacts', () => {
     expect(facts.units[1]!.pathsFree).toBe(null);
   });
 
+  it('keeps an order without a plan reference ambiguous when lane names differ only in case', async () => {
+    const scopeA = { projectId: 'proj-a', planId: 'plan-1' };
+    const scopeB = { projectId: 'proj-b', planId: 'plan-2' };
+    const notes = notesText({ tier: '1', depends: 'none', owned: 'packages/a' });
+    await writeScopedBriefs(scopeA, 'lane-a', notes);
+    await writeScopedBriefs(scopeB, 'LANE-A', notes);
+    const facts = await readUnitFacts({
+      dir: root,
+      lanes: [
+        { ...scopeA, lane: 'lane-a', planTier: 1, merged: false },
+        { ...scopeB, lane: 'LANE-A', planTier: 1, merged: false },
+      ],
+      approvedOrders: [{ id: 'wo-fleet-v2-lane-a-001', ownedPaths: ['packages/b'] }],
+      openPullRequestFiles: [],
+      sha256: sha256Of,
+    });
+    expect(facts.units[0]!.briefFiles).toBe(true);
+    expect(facts.units[1]!.briefFiles).toBe(true);
+    expect(facts.units[0]!.approvedOrder).toBe(null);
+    expect(facts.units[0]!.pathsFree).toBe(null);
+    expect(facts.units[1]!.approvedOrder).toBe(null);
+    expect(facts.units[1]!.pathsFree).toBe(null);
+  });
+
   it('reads malformed approved orders as unknown facts', async () => {
     await writeBriefs('lane-a', DISPATCH, notesText({ title: 'Readable unit', tier: '1', depends: 'none', owned: 'packages/a' }));
     const malformed: readonly unknown[] = [
