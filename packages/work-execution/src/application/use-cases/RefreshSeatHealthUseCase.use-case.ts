@@ -59,12 +59,15 @@ function cappedMarks(
   }
   const keptAdded = added.slice(-SEAT_HEALTH_MAX_MARKS);
   const room = SEAT_HEALTH_MAX_MARKS - keptAdded.length;
-  const keptExisting = existing
-    .map((mark, index) => ({ mark, index, atMs: parseIsoInstantMs(mark.markedAtIso) ?? Number.NEGATIVE_INFINITY }))
-    .sort((left, right) => left.atMs - right.atMs || left.index - right.index)
-    .slice(-room)
-    .sort((left, right) => left.index - right.index)
-    .map(({ mark }) => mark);
+  const keptExisting =
+    room === 0
+      ? []
+      : existing
+          .map((mark, index) => ({ mark, index, atMs: parseIsoInstantMs(mark.markedAtIso) ?? Number.NEGATIVE_INFINITY }))
+          .sort((left, right) => left.atMs - right.atMs || left.index - right.index)
+          .slice(-room)
+          .sort((left, right) => left.index - right.index)
+          .map(({ mark }) => mark);
   return [...keptExisting, ...keptAdded];
 }
 

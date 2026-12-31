@@ -232,6 +232,15 @@ describe('RefreshSeatHealthUseCase', () => {
     expect(await manyRun.refresh()).toEqual({ outcome: 'marked', added: keys.slice(1) });
     expect(manyRun.save).toHaveBeenCalledTimes(1);
     expect(manyRun.save.mock.calls[0]![1].marks.map(({ key }) => key)).toEqual(keys.slice(1));
+
+    const withExisting = setUp({
+      attempts: many,
+      entries: many.flatMap(({ id }) => [refusal(id, 5), refusal(id, 10)]),
+      state: { marks: [mark('other|opencode@host-000', { markedAtIso: afterNow })] },
+    });
+    expect(await withExisting.refresh()).toEqual({ outcome: 'marked', added: keys.slice(1) });
+    expect(withExisting.save).toHaveBeenCalledTimes(1);
+    expect(withExisting.save.mock.calls[0]![1].marks.map(({ key }) => key)).toEqual(keys.slice(1));
   });
 
   it('marks the other keys when one attempt cannot be read', async () => {
