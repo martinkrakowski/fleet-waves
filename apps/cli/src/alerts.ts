@@ -224,13 +224,13 @@ function runAgesOf(parks: ReadonlyMap<string, number>, stalls: Map<string, numbe
   return count === 0 ? undefined : { count, oldestAgeMinutes: oldest };
 }
 
-/** The attention-item signal reader: an unreadable or oversized store is never clear. */
-export function attentionSignalReader(repo: AttentionItemRepositoryPort): OwnerAlertSignalPort {
+/** The attention-item signal reader of one project: an unreadable or oversized store is never clear. */
+export function attentionSignalReader(repo: AttentionItemRepositoryPort, projectId: string): OwnerAlertSignalPort {
   return {
     async readSignals(nowIso: string): Promise<OwnerAlertSignalReadResult> {
       try {
         if (!isStrictIsoInstant(nowIso)) return UNREADABLE;
-        const rows = await repo.list({ state: 'open' });
+        const rows = await repo.list({ state: 'open', projectId });
         if (!Array.isArray(rows) || rows.length > MAX_OPEN_ATTENTION_ITEMS) return UNREADABLE;
         const parsed: OpenRow[] = [];
         for (const row of rows) {
@@ -351,7 +351,7 @@ async function tickCommand(io: CliIo, json: boolean, options: AlertsCliOptions):
   const projectId = projectIdOf(env);
   const useCase = new SendOwnerAlertsUseCase({
     stateStore,
-    signalReader: combinedSignalReader(attentionSignalReader(itemRepo), (atIso) =>
+    signalReader: combinedSignalReader(attentionSignalReader(itemRepo, projectId), (atIso) =>
       (options.readLiveness ?? readOwnerAlertLivenessSignals)({ stateDir, nowIso: atIso, ...livenessSettings(env) })),
     delivery: composeDelivery(ntfy, options),
     newClaimId: newUlid,
