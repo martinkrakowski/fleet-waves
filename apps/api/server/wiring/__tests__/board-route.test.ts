@@ -133,14 +133,27 @@ describe("GET /v1/board route", () => {
   }
 
   it("returns 401 without a valid bearer token", async () => {
-    const absent = await get("/v1/board", {});
-    expect(absent.status).toBe(401);
+    const absentResponse = await fetch(`${baseUrl}/v1/board`);
+    const absentText = await absentResponse.text();
+    expect(absentResponse.status).toBe(401);
+    expect(JSON.parse(absentText)).toEqual({
+      error: "Unauthorized: missing Authorization header",
+    });
+
     const denied = await get("/v1/board", { authorization: "Bearer nope" });
     expect(denied.status).toBe(401);
+    expect(denied.body).toEqual({ error: "Unauthorized: invalid bearer token" });
     expect(denied.text).not.toContain("at ");
   });
 
   it("serves the work board for an empty state dir and narrows by projectId and sinceIso", async () => {
+    const empty = await get("/v1/board");
+    expect(empty.status).toBe(200);
+    expect(empty.body.code).toBe("OK");
+    expect(empty.body.result?.outcome).toBe("read");
+    expect(empty.body.result?.board?.lanes).toEqual([]);
+    expect(empty.body.result?.board?.ownerItems).toEqual([]);
+
     await seedPlans([
       planRecord("proj-a", "plan-a"),
       planRecord("proj-b", "plan-b"),
