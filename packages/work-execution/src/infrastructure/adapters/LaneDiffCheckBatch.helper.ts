@@ -25,12 +25,15 @@ const GRAFT_NEVER = '/nonexistent/fleet-v2-lane-diff-check-no-grafts';
 /**
  * A folder that is not recorded as a worktree is read without what its own settings add: a lane can write all of it,
  * so nothing found there shows that its settings are those of the clone. A lane recorded as a repository of its own
- * must have its git folder in its place. Every filter driver is then switched off by name, and a repository checked
- * out inside is not entered. A driver name or a path that cannot be passed on safely, and a checked out inner repository,
- * end the round without an answer.
+ * must have its git folder in its place, and git must use that one alone. Every filter driver is then switched off by
+ * name, and a repository checked out inside is not entered. A driver name or a path that cannot be passed on safely, and
+ * a checked out inner repository, end the round without an answer.
  */
 const OWN_REPOSITORY = String.raw`X=; S=
-if [ "$F" = own ]; then [ ! -L "$W/.git" ] && [ -d "$W/.git" ] || exit 5; fi
+if [ "$F" = own ]; then
+  d=$(cd -P -- "$W" && pwd -P) && [ ! -L "$W/.git" ] && [ -d "$W/.git" ] || exit 5
+  [ "$(g rev-parse --path-format=absolute --git-dir --git-common-dir 2>/dev/null)" = "$(printf '%s/.git\n%s/.git' "$d" "$d")" ] || exit 5
+fi
 if [ "$F" != worktree ]; then
   g config -z --includes --name-only --get-regexp '^filter\..*\.(clean|smudge|process)$' >"$T/f" 2>/dev/null
   [ "$?" -le 1 ] || exit 5

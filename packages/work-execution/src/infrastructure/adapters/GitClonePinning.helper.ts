@@ -278,12 +278,30 @@ export async function checkCloneConfigTrusted(
 }
 
 /**
- * Whether the git folder of a lane that is recorded as a repository of its own is a real folder in its place. With
- * anything else there, git would read a repository that somebody else named. False also when that could not be read.
+ * Exit 0: `.git` in the folder is a real folder, and it is the one that git uses there, alone. Git passes over a folder
+ * that is empty or is no repository, and goes on in the folders above; a `commondir` file sends it to another one.
+ */
+const OWN_GIT_FOLDER_SCRIPT = [
+  'cd -P -- "$1" && here=$(pwd -P) && [ ! -L .git ] && [ -d .git ] || exit 1',
+  'shift; used=$("$@" 2>/dev/null) || exit 1',
+  `[ "$used" = "$(printf '%s/.git\\n%s/.git' "$here" "$here")" ] || exit 1`,
+].join('\n');
+
+/** The question whether git uses the folder's own `.git` and nothing else: exit 0 is yes, 1 is no. */
+export function ownGitFolderArgv(worktreePath: string): string[] {
+  return [
+    'sh', '-c', OWN_GIT_FOLDER_SCRIPT, 'fleet-git-folder', worktreePath,
+    ...pinnedLocalGitArgv(worktreePath, ['rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir']),
+  ];
+}
+
+/**
+ * Whether the git folder of a lane that is recorded as a repository of its own is in its place and is the one git uses.
+ * With anything else there, git would read another repository. False also when that could not be read.
  */
 export async function hasOwnGitFolder(executor: CommandExecutorPort, worktreePath: string, timeoutMs: number): Promise<boolean> {
   try {
-    const run = await executor.run(['sh', '-c', '[ ! -L "$1/.git" ] && [ -d "$1/.git" ]', 'sh', worktreePath], { timeoutMs });
+    const run = await executor.run(ownGitFolderArgv(worktreePath), { timeoutMs });
     return run.exitCode === 0 && run.error === undefined;
   } catch {
     return false;
