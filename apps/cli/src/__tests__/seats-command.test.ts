@@ -18,7 +18,7 @@ import {
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   GH_BINARY_CANDIDATES,
@@ -602,6 +602,73 @@ describe("fleet-v2 seats check", () => {
     expect(code).toBe(1);
     expect(stderr).toContain(`installation invalid (${file}):`);
     expect(calls).toHaveLength(0);
+  });
+});
+
+describe("fleet-v2 seats check api-review-env (RMD-138)", () => {
+  beforeEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  /** A one-seat v2 fixture: one reviewer seat on the api review transport. */
+  function apiSeatFixture(): Record<string, unknown> {
+    return {
+      schemaVersion: 2,
+      forge: { mode: "none" },
+      hosts: {
+        host: {
+          transport: "local",
+          worktreeRoot: "/tmp/wt",
+          roles: ["orchestrator", "lane-runner", "verifier"],
+          runner: { kind: "opencode", port: 4166, maxLanes: 1 },
+        },
+      },
+      seats: [
+        {
+          id: "api-rev",
+          tool: "api",
+          model: "acme/gamma-1",
+          roles: ["reviewer"],
+          costClass: "paid",
+        },
+      ],
+    };
+  }
+
+  it("m: fails with the api-review-env FAIL line when an api seat lacks valid review env vars", async () => {
+    vi.stubEnv("FLEET_REVIEW_API_BASE_URL", undefined);
+    vi.stubEnv("FLEET_REVIEW_API_SCHEMA", undefined);
+    const dir = makeTempDir();
+    const file = path.join(dir, "fleet.json");
+    writeCanonical(file, apiSeatFixture());
+
+    const { code, stdout } = await runSeatsGroup(["seats", "check"], file, {
+      probes: fakeProbes({ outcome: "pass", reason: "answered" }),
+    });
+    expect(code).toBe(1);
+    expect(stdout).toContain(
+      "FAIL seat api-rev api-review-env — FLEET_REVIEW_API_BASE_URL and FLEET_REVIEW_API_SCHEMA are not set",
+    );
+  });
+
+  it("m: prints PASS on api-review-env when both env vars are valid", async () => {
+    vi.stubEnv("FLEET_REVIEW_API_BASE_URL", "http://127.0.0.1:8787/v1");
+    vi.stubEnv("FLEET_REVIEW_API_SCHEMA", "native-json-schema");
+    const dir = makeTempDir();
+    const file = path.join(dir, "fleet.json");
+    writeCanonical(file, apiSeatFixture());
+
+    const { code, stdout } = await runSeatsGroup(["seats", "check"], file, {
+      probes: fakeProbes({ outcome: "pass", reason: "answered" }),
+    });
+    expect(code).toBe(0);
+    expect(stdout).toContain(
+      "PASS seat api-rev api-review-env — FLEET_REVIEW_API_BASE_URL and FLEET_REVIEW_API_SCHEMA configured",
+    );
   });
 });
 

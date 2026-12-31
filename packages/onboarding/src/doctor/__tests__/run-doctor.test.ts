@@ -3209,3 +3209,148 @@ describe('runDoctor hosts side by side', () => {
     expect(new Set(probed.map((line) => line.status))).toEqual(new Set(['UNKNOWN']));
   });
 });
+
+describe('runDoctor api-review-env check (RMD-138)', () => {
+  const apiSeat: SeatModel = {
+    id: 'api1',
+    tool: 'api',
+    model: 'acme/gamma-1',
+    roles: ['reviewer'],
+    costClass: 'paid',
+  };
+
+  it('fails api-review-env and skips seatProbe when both API review env vars are absent', async () => {
+    const model = sampleModel({ seats: [apiSeat] });
+    const { probes, calls } = fakeProbes();
+    const lines = await collect(loadedResult(model), probes, {
+      probeSeats: true,
+      env: {},
+    });
+    expect(lines).toContainEqual({
+      scope: 'seat',
+      subject: 'api1',
+      check: 'api-review-env',
+      status: 'FAIL',
+      detail: 'FLEET_REVIEW_API_BASE_URL and FLEET_REVIEW_API_SCHEMA are not set',
+    });
+    expect(calls).not.toContain('seatProbe:api1');
+    expect(doctorExitCode(lines)).toBe(1);
+  });
+
+  it('fails api-review-env when only one of base URL or schema is set', async () => {
+    const model = sampleModel({ seats: [apiSeat] });
+    const { probes, calls } = fakeProbes();
+
+    const urlOnly = await collect(loadedResult(model), probes, {
+      probeSeats: true,
+      env: { FLEET_REVIEW_API_BASE_URL: 'http://127.0.0.1:8787/v1' },
+    });
+    expect(urlOnly).toContainEqual({
+      scope: 'seat',
+      subject: 'api1',
+      check: 'api-review-env',
+      status: 'FAIL',
+      detail: 'FLEET_REVIEW_API_BASE_URL is set without FLEET_REVIEW_API_SCHEMA',
+    });
+
+    const schemaOnly = await collect(loadedResult(model), probes, {
+      probeSeats: true,
+      env: { FLEET_REVIEW_API_SCHEMA: 'native-json-schema' },
+    });
+    expect(schemaOnly).toContainEqual({
+      scope: 'seat',
+      subject: 'api1',
+      check: 'api-review-env',
+      status: 'FAIL',
+      detail: 'FLEET_REVIEW_API_SCHEMA is set without FLEET_REVIEW_API_BASE_URL',
+    });
+
+    expect(calls).not.toContain('seatProbe:api1');
+  });
+
+  it('fails api-review-env for malformed URL, embedded credentials, or unknown schema without echoing values', async () => {
+    const model = sampleModel({ seats: [apiSeat] });
+    const { probes } = fakeProbes();
+    const cases: [Record<string, string>, string][] = [
+      [
+        { FLEET_REVIEW_API_BASE_URL: 'not a url at all' },
+        'FLEET_REVIEW_API_BASE_URL is not a URL',
+      ],
+      [
+        { FLEET_REVIEW_API_BASE_URL: 'ftp://127.0.0.1:8787/v1' },
+        'FLEET_REVIEW_API_BASE_URL must be http or https',
+      ],
+      [
+        { FLEET_REVIEW_API_BASE_URL: 'http://user:pass@127.0.0.1:8080/v1' },
+        'FLEET_REVIEW_API_BASE_URL must not embed credentials',
+      ],
+      [
+        {
+          FLEET_REVIEW_API_BASE_URL: 'http://127.0.0.1:8787/v1',
+          FLEET_REVIEW_API_SCHEMA: 'other',
+        },
+        'FLEET_REVIEW_API_SCHEMA must be one of native-json-schema, json-object',
+      ],
+    ];
+    for (const [env, detail] of cases) {
+      const lines = await collect(loadedResult(model), probes, {
+        probeSeats: true,
+        env,
+      });
+      const apiReview = lines.find((line) => line.check === 'api-review-env');
+      expect(apiReview).toMatchObject({
+        scope: 'seat',
+        subject: 'api1',
+        status: 'FAIL',
+        detail,
+      });
+    }
+  });
+
+  it('passes api-review-env for valid base URL and schema and preserves non-api seat behaviour', async () => {
+    const nonApiSeat: SeatModel = {
+      id: 'open1',
+      tool: 'opencode',
+      model: 'acme/alpha-1',
+      roles: ['implementer'],
+      costClass: 'paid',
+    };
+    const freeApiSeat: SeatModel = {
+      id: 'freeapi',
+      tool: 'api',
+      model: 'acme/delta-1',
+      roles: ['reviewer'],
+      costClass: 'free',
+    };
+    const model: FleetInstallationModel = {
+      ...sampleModel({ seats: [nonApiSeat, apiSeat, freeApiSeat] }),
+      policy: { useFreeSeats: false },
+    };
+    const { probes, calls } = fakeProbes();
+    for (const schema of ['native-json-schema', 'json-object']) {
+      const lines = await collect(loadedResult(model), probes, {
+        probeSeats: true,
+        env: {
+          FLEET_REVIEW_API_BASE_URL: 'http://127.0.0.1:8787/v1',
+          FLEET_REVIEW_API_SCHEMA: schema,
+        },
+      });
+      expect(lines).toContainEqual({
+        scope: 'seat',
+        subject: 'api1',
+        check: 'api-review-env',
+        status: 'PASS',
+        detail: 'FLEET_REVIEW_API_BASE_URL and FLEET_REVIEW_API_SCHEMA configured',
+      });
+      expect(lines.filter((line) => line.subject === 'open1').map((line) => line.check))
+        .not.toContain('api-review-env');
+      const freeApiLines = lines.filter((line) => line.subject === 'freeapi');
+      expect(freeApiLines).toHaveLength(1);
+      expect(freeApiLines[0]).toMatchObject({ check: 'free-tier', status: 'PASS' });
+      expect(lines.filter((line) => line.subject === 'freeapi' && line.check === 'api-review-env'))
+        .toEqual([]);
+      expect(calls).toContain('seatProbe:api1');
+      expect(doctorExitCode(lines)).toBe(0);
+    }
+  });
+});
