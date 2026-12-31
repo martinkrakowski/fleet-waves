@@ -39,6 +39,7 @@ import {
   readBoundedStoreBytes,
   readStoreRecordSchemaVersion,
   rejectUnreadableStateFile,
+  StateFileUnreadableError,
   StateFileUnreadableReadOnlyError,
   StateFileUnknownVersionError,
   withFileLock,
@@ -635,7 +636,7 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       const tail = await readRunJournalTail(target, parseVersionedLaneRunJournalStateRecord);
       if (tail !== null) {
         // The pair is read whole; bound it together, not only each half.
-        const snapshotBytes = await fs.stat(target).then((stat) => stat.size, () => 0);
+        const snapshotBytes = await fs.lstat(target).then((stat) => (stat.isFile() ? stat.size : 0), () => 0);
         if (snapshotBytes + tail.size > RUN_JOURNAL_COMBINED_MAX_BYTES) {
           throw new StateFileUnreadableReadOnlyError(`${target}.tail`, 'the snapshot and its tail are over the combined size bound');
         }
@@ -806,27 +807,72 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
   }
 
   /**
-   * STATUSCOST1b: the scan read. Opens the file without following a symlink, takes the handle's
-   * identity, and serves the retained snapshot when it matches; otherwise reads and validates from
-   * that same handle (sharing one in-flight read per identity). Anything that cannot be cached
-   * safely falls back to the uncached read, which is exactly the previous behaviour.
+   * Refuses a journal path that is not a regular file, before any byte is read or written.
+   * A writable store leaves `quarantinePath` null and attempts no quarantine copy.
    */
-  private async readEntriesCached(target: string): Promise<readonly LaneRunJournalEntryRecord[]> {
-    if (!readCacheEnabled(this.options)) {
-      return this.readEntriesFromDisk(target);
+  private refuseNonRegularSnapshot(target: string): never {
+    if (this.options?.readOnly === true) {
+      throw new StateFileUnreadableReadOnlyError(target, 'not a regular file');
     }
-    const key = path.resolve(target);
-    const maxFileBytes = this.options?.maxFileBytes ?? READ_CACHE_DEFAULT_MAX_FILE_BYTES;
+    throw new StateFileUnreadableError(target, null, 'not a regular file', undefined, undefined, false);
+  }
+
+  /**
+   * Opens the snapshot without following a symlink, returning null when it is absent. Symlinks,
+   * dangling symlinks and other non-regular entries are refused before any byte is read; every
+   * other open error propagates unchanged.
+   */
+  private async openSnapshotNoFollow(
+    target: string,
+  ): Promise<Awaited<ReturnType<typeof fs.open>> | null> {
     let handle: Awaited<ReturnType<typeof fs.open>>;
     try {
-      handle = await fs.open(target, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
-    } catch {
-      return this.readEntriesFromDisk(target);
+      handle = await fs.open(
+        target,
+        fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0),
+      );
+    } catch (error: unknown) {
+      const code = (error as { code?: string } | null)?.code;
+      if (code === 'ENOENT') {
+        return null;
+      }
+      if (code === 'ELOOP' || code === 'EMLINK' || code === 'EISDIR' || code === 'ENXIO') {
+        this.refuseNonRegularSnapshot(target);
+      }
+      throw error;
+    }
+    let stat: Awaited<ReturnType<Awaited<ReturnType<typeof fs.open>>['stat']>>;
+    try {
+      stat = await handle.stat({ bigint: true });
+    } catch (error: unknown) {
+      await handle.close();
+      throw error;
+    }
+    if (!stat.isFile()) {
+      await handle.close();
+      this.refuseNonRegularSnapshot(target);
+    }
+    return handle;
+  }
+
+  /**
+   * STATUSCOST1b: the scan read. Opens the file without following a symlink, takes the handle's
+   * identity, and serves the retained snapshot when it matches; otherwise reads and validates from
+   * that same handle (sharing one in-flight read per identity). A non-regular entry is refused;
+   * an oversized regular file still reads uncached from the opened handle.
+   */
+  private async readEntriesCached(target: string): Promise<readonly LaneRunJournalEntryRecord[]> {
+    const key = path.resolve(target);
+    const maxFileBytes = this.options?.maxFileBytes ?? READ_CACHE_DEFAULT_MAX_FILE_BYTES;
+    const handle = await this.openSnapshotNoFollow(target);
+    if (handle === null) {
+      // A missing snapshot is still one timed store read.
+      return await this.readEntriesFromDisk(target);
     }
     try {
       const stat = await handle.stat({ bigint: true });
-      if (!stat.isFile() || stat.size > BigInt(maxFileBytes)) {
-        return await this.readEntriesFromDisk(target);
+      if (!readCacheEnabled(this.options) || stat.size > BigInt(maxFileBytes)) {
+        return await this.readEntriesFromDisk(target, handle);
       }
       const identity = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
       const held = readCacheSnapshots.get(key);
@@ -884,19 +930,26 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
     bound?: { readonly expectedSize: number; readonly maxBytes: number; readonly probe: ReadProbe },
   ): Promise<LaneRunJournalEntryRecord[]> {
     const finishRead = noteStateRead('run-journal');
+    let owned: Awaited<ReturnType<typeof fs.open>> | null = null;
     try {
+      let source = handle;
+      if (source === undefined) {
+        owned = await this.openSnapshotNoFollow(target);
+        if (owned === null) {
+          return [];
+        }
+        source = owned;
+      }
       let buffer: Buffer;
       try {
-        if (handle === undefined) {
-          buffer = await fs.readFile(target);
-        } else if (bound === undefined) {
-          buffer = await handle.readFile();
+        if (bound === undefined) {
+          buffer = await source.readFile();
         } else {
           // At most the stat'd size plus one byte; one byte more means the file grew since the stat.
           const head = Buffer.alloc(bound.expectedSize + 1);
           let filled = 0;
           while (filled < head.length) {
-            const { bytesRead } = await handle.read(head, filled, head.length - filled, filled);
+            const { bytesRead } = await source.read(head, filled, head.length - filled, filled);
             if (bytesRead === 0) {
               break;
             }
@@ -905,7 +958,7 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
           if (filled > bound.expectedSize) {
             bound.probe.grew = true;
             // The file grew after the stat: read it again, but never past the per-file bound.
-            const regrown = await readUpTo(handle, bound.maxBytes);
+            const regrown = await readUpTo(source, bound.maxBytes);
             if (regrown === null) {
               throw new StateFileUnreadableReadOnlyError(
                 target,
@@ -930,6 +983,9 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       }
       return await this.inspectEntries(target, buffer);
     } finally {
+      if (owned !== null) {
+        await owned.close();
+      }
       finishRead();
     }
   }

@@ -24,6 +24,7 @@ import { resolveLaneRunBaseBranch } from '../../../domain/base-branch.js';
 import { diffCheckRefusalOf } from '../../../domain/lane-diff-check.js';
 import { isPlatformRepository } from '../../../domain/ci-gate-parity.js';
 import { buildLaneRunStepKey, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
+import { gitFolderChangeDetail } from '../../../domain/git-folder-change.js';
 import { isStoppedHead, type LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunIntent, appendRunResult, performPark, refusedResult } from './step-context.js';
@@ -1217,6 +1218,14 @@ export async function runGateBody(ctx: AdvanceStepContext,
       return refusedResult(resultRefusal);
     }
     return { outcome: 'acted', step: decision.step, key, result: 'completed', reasonCode: 'gate-failed' };
+  }
+  // The `.git` folder changed during a check: a completed result without a verdict, which the decider parks at once.
+  if (verdict.verdict === 'unknown' && typeof verdict.gitFolderChanged === 'string') {
+    const changedRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-run-refused', gitFolderChangeDetail(verdict.gitFolderChanged));
+    if (changedRefusal !== null) {
+      return refusedResult(changedRefusal);
+    }
+    return { outcome: 'acted', step: decision.step, key, result: 'completed', reasonCode: 'gate-run-refused' };
   }
   // KF-30c2: the typed congestion signal turns only an `unknown` into a
   // completed `gate-congested` run (never a pass); any other `unknown` stays

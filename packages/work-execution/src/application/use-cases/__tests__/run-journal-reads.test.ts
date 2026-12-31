@@ -23,7 +23,7 @@ import {
   reaperRepairKey,
   requestKey,
 } from '../../../domain/lane-run-keys.js';
-import type { AttemptRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
+import type { AttemptRecord, CapacityReservationRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import { LANE_RUN_STOP_KEY_MODES } from '../../../domain/lane-run-keys.js';
 import { ConductorDriverLeaseUnreadableError } from '../../ports/out/ConductorDriverLeasePort.out-port.js';
 import { StateFileUnknownVersionError } from '../../../infrastructure/adapters/file-store.js';
@@ -382,6 +382,64 @@ describe('LaneRunBoardReads.readBoard', () => {
     expect(result.runsTruncated).toBe(false);
   });
 
+  it('populates waitingHost in LaneRunBoardReads when a fixing run host is full', async () => {
+    const HOST = 'box-one';
+    const OTHER_WO_ID = 'wo-other-repo';
+    const h = makeHarness({ hostLaneLimits: new Map([[HOST, 1]]) });
+    await h.laneRunRepository.create(runRecord());
+    await h.laneRunJournal.append(laneRunConductEntry(ENTRY_1, RUN_ID, 'fixing', NOW));
+    await h.workOrderRepo.saveWorkOrder(WORK_ORDER);
+    await h.workOrderRepo.saveWorkOrder({
+      ...WORK_ORDER,
+      id: OTHER_WO_ID,
+      repository: 'other/repo',
+      ownedPaths: ['packages/z'],
+    });
+    const runner = {
+      kind: 'opencode' as const,
+      remotePort: 4166,
+      host: null,
+      hostName: HOST,
+      agent: 'lane',
+      model: 'm-1',
+      variant: null,
+    };
+    await h.attemptRepo.saveAttempt(attemptRecord(ATTEMPT_ID, { runner }));
+    await h.attemptRepo.saveAttempt(
+      attemptRecord(ATTEMPT_ID_2, { workOrderId: OTHER_WO_ID, runner: { ...runner, hostName: null } }),
+    );
+    const reservation: CapacityReservationRecord = {
+      id: 'res-held-other',
+      attemptId: ATTEMPT_ID_2,
+      hostId: `${HOST}-h`,
+      slotIndex: 0,
+      held: true,
+      seatTool: 'opencode',
+      hostName: HOST,
+      hostKind: 'opencode',
+      transport: 'ssh',
+      sshAlias: null,
+      port: 4166,
+      worktreePath: null,
+      reservedAtIso: NOW,
+      releasedAtIso: null,
+    };
+    await h.executionJournal.saveCapacityReservation(reservation);
+
+    const result = await h.reads.readBoard({ nowIso: NOW });
+    expect(result.outcome).toBe('listed');
+    if (result.outcome !== 'listed') {
+      return;
+    }
+    expect(result.schedule.rows[0]).toMatchObject({
+      runId: RUN_ID,
+      placement: 'waiting',
+      state: 'fixing',
+      admissionWait: null,
+      waitingHost: HOST,
+    });
+  });
+
   it('projects an interrupted intent without a final result as pendingIntent unread or ambiguous', async () => {
     const h = makeHarness();
     await h.laneRunRepository.create(runRecord());
@@ -552,6 +610,16 @@ describe('LaneRunBoardReads card id and label screening', () => {
 });
 
 describe('LaneRunBoardReads.readRun', () => {
+  it('shows the changed .git folder of a gate-infrastructure park as its detail', async () => {
+    const h = makeHarness();
+    await h.laneRunRepository.create(runRecord({ parked: { reason: 'gate-infrastructure', qualifier: null, parkedFrom: 'gating', questionId: null }, parkCount: 1 }));
+    const gate = buildLaneRunStepKey({ runId: RUN_ID, round: 0, step: 'gate', seatIndex: 0, attemptOrdinal: null, head12: '0123456789ab', retry: null });
+    if (!gate.ok) throw new Error('fixture key');
+    await h.laneRunJournal.append(laneRunIntentEntry(ENTRY_1, RUN_ID, gate.key, null, NOW));
+    await h.laneRunJournal.append(laneRunResultEntry(ENTRY_2, RUN_ID, gate.key, 'completed', 'gate-run-refused', NOW, 'git-folder-changed-before-the-command'));
+    expect(await h.reads.readRun({ runId: RUN_ID, nowIso: NOW })).toMatchObject({ run: { parkDetail: 'git-folder-changed-before-the-command' } });
+  });
+
   it('lists a run with its bounded journal and halt/driver facts', async () => {
     const h = makeHarness();
     await h.laneRunRepository.create(runRecord());

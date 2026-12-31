@@ -53,6 +53,7 @@ import { fixRoundSpentOf, runSeatPlanOf, selectImplementerSeatFromLane, spentImp
 import { withinBudget } from '../budget-preference.js';
 import type { BudgetRestingResolver } from '../budget-preference.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
+import type { HeadCiFailureDetails } from '../../ports/out/CiFailureDetailsPort.out-port.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunIntent, appendRunResult, performPark } from './step-context.js';
 import { conductorTimeLimitSeconds, manifestTimeLimitSeconds, readVerifiedFrozenManifest } from './frozen-manifest.js';
@@ -753,13 +754,41 @@ function ciFixFactsOf(
   return state === 'fixing' && laneRunCiFixRoundsUsed(entries, record.runId, laneRunFixRoundLimitOf(record)) > 0 ? { ciFixRound: true } : {};
 }
 
+type CiFixFacts = {
+  readonly ciFixAvailable?: true;
+  readonly ciFixPending?: true;
+  readonly ciWatchedSinceIso?: string | null;
+  readonly ciQualityUnchangedPass?: true;
+};
+
+/** Judge one exact-head failure read: a non-required quality check with no findings on changed lines passes. */
+function ciFixFactsOfDetails(
+  details: HeadCiFailureDetails,
+  canUseCiFixRound: boolean,
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+): CiFixFacts {
+  if (details.failureClass === 'quality-only') {
+    if (details.qualityOnChangedLines === 'none') {
+      return details.qualityCheckRequired === false ? { ciQualityUnchangedPass: true } : {};
+    }
+    return canUseCiFixRound ? { ciFixAvailable: true } : {};
+  }
+  if (details.failureClass === 'pending') {
+    const unchangedPass = details.qualityOnChangedLines === 'none' && details.qualityCheckRequired === false;
+    if (unchangedPass || canUseCiFixRound) {
+      return { ciFixPending: true, ciWatchedSinceIso: laneRunCiWatchedSinceIso(entries, runId) };
+    }
+  }
+  return {};
+}
+
 /**
- * CB41: whether a quality-only CI failure may take a CI-fix round. The forge is read only when every
- * other condition already holds: `watching-ci`, a failed head at the last review round, no CI result
- * recorded for the head yet, and a budget (`policy.conductor.ciFixRounds`, default 1) not yet used.
- * While other checks of the head still run the answer is `ciFixPending`, so the run waits for them, up to a
- * limit counted from the journal's `watching-ci` entry. An unwired port, a throw or an unclear answer reads as
- * unavailable, so the run parks as before.
+ * CB41: read a failed head's CI failure details once in every round, with the pull request number when known.
+ * A non-required quality check with no findings on the pull request's changed lines passes straight to merging.
+ * Otherwise a quality-only failure may take a CI-fix round at the last review round within its budget, and
+ * while other checks still run the answer is `ciFixPending` so the run waits up to the journal's wait limit.
+ * An unwired port, a throw or an answer for another head reads as unavailable, behaving as before.
  */
 async function ciFixAvailableOf(
   ctx: AdvanceStepContext,
@@ -769,34 +798,36 @@ async function ciFixAvailableOf(
   ci: LaneRunFacts['ci'],
   headSha: string | null,
   head12: string | null,
-): Promise<{ readonly ciFixAvailable?: true; readonly ciFixPending?: true; readonly ciWatchedSinceIso?: string | null }> {
+): Promise<CiFixFacts> {
   const port = ctx.deps.ciFailureDetails;
-  const budget = ctx.deps.ciFixRounds ?? DEFAULT_CI_FIX_ROUNDS;
-  const limit = laneRunFixRoundLimitOf(record);
   if (
     port === undefined ||
     state !== 'watching-ci' ||
     ci !== 'failed' ||
     headSha === null ||
-    record.round < limit ||
-    !Number.isSafeInteger(budget) ||
-    laneRunCiFixRoundsUsed(entries, record.runId, limit) >= budget ||
     laneRunCiFailureRecorded(entries, record.runId, record.round, head12)
   ) {
     return {};
   }
+  let details: HeadCiFailureDetails;
   try {
-    const details = await port.readHeadCiFailureDetails({ headSha });
-    if (details.headSha !== headSha) {
-      return {};
-    }
-    if (details.failureClass === 'pending') {
-      return { ciFixPending: true, ciWatchedSinceIso: laneRunCiWatchedSinceIso(entries, record.runId) };
-    }
-    return details.failureClass === 'quality-only' ? { ciFixAvailable: true } : {};
+    details = await port.readHeadCiFailureDetails({
+      headSha,
+      ...(record.prNumber === null ? {} : { pullRequestNumber: record.prNumber }),
+    });
   } catch {
     return {};
   }
+  if (details.headSha !== headSha) {
+    return {};
+  }
+  const budget = ctx.deps.ciFixRounds ?? DEFAULT_CI_FIX_ROUNDS;
+  const limit = laneRunFixRoundLimitOf(record);
+  const canUseCiFixRound =
+    record.round >= limit &&
+    Number.isSafeInteger(budget) &&
+    laneRunCiFixRoundsUsed(entries, record.runId, limit) < budget;
+  return ciFixFactsOfDetails(details, canUseCiFixRound, entries, record.runId);
 }
 
 /** PF2: the pass's phantom finding, read as a data property only; anything but `true` is no finding. */

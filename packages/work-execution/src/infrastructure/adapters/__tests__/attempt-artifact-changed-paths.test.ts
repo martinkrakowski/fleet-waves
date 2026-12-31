@@ -55,7 +55,7 @@ describe('AttemptArtifactAdapter.readChangedPaths (KF-33a)', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].argv).toEqual([
       'env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', WORKTREE, ...HARDENING,
-      'diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', BASE, HEAD, '--',
+      'diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', BASE, HEAD, '--',
     ]);
   });
 

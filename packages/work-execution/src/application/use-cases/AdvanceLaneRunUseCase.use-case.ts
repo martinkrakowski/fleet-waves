@@ -752,7 +752,7 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
           return blocked;
         }
       }
-      return performEnter(this.ctx, record, facts.state, decision.to, request);
+      return performEnter(this.ctx, record, facts.state, decision.to, request, decision.detail);
     }
     // The one round for unowned failing tests ended without clearing them: the park names them.
     // Uncommitted files, or a worktree that could not be inspected, keep the park's own reason.

@@ -9,6 +9,7 @@
 import { isNonFinalLaneRunOutcome, laneRunJournalDispatchResult } from './lane-run-journal.js';
 import type { LaneRunGateFailure, LaneRunJournalEntryRecord, LaneRunJournalOutcome } from './lane-run-journal.js';
 import { LANE_RUN_JOURNAL_ENTRY_VERSION } from './lane-run-journal.js';
+import { isGitFolderChangeDetail } from './git-folder-change.js';
 import { LANE_RUN_MAX_RETRY, buildLaneRunStepKey, parseLaneRunKey } from './lane-run-keys.js';
 import type { ParsedLaneRunKey } from './lane-run-keys.js';
 import { LANE_RECEIVE_REFUSALS, LANE_RUN_ID_PATTERN, LANE_RUN_MAX_ROUND } from './lane-run-records.js';
@@ -478,7 +479,7 @@ export function laneRunGateCongestion(
  */
 export function laneRunGateUnknown(
   entries: readonly LaneRunJournalEntryRecord[], runId: string, head12: string | null,
-): { readonly retry: number; readonly operatorAbandoned: boolean; readonly refused?: true } | null {
+): { readonly retry: number; readonly operatorAbandoned: boolean; readonly refused?: true; readonly gitFolderChanged?: true } | null {
   if (head12 === null) {
     return null;
   }
@@ -506,7 +507,7 @@ export function laneRunGateUnknown(
     );
     return resumed
       ? { retry: latest.retry, operatorAbandoned: true }
-      : { retry: latest.retry, operatorAbandoned: false, refused: true };
+      : { retry: latest.retry, operatorAbandoned: false, refused: true, ...(isGitFolderChangeDetail(result.detail) ? { gitFolderChanged: true } : {}) };
   }
   return { retry: latest.retry, operatorAbandoned: result.reasonCode === LANE_RUN_INTENT_ABANDONED_REASON_CODE };
 }
