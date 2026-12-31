@@ -498,6 +498,7 @@ bounded_contexts:
           - ReleaseParkedWorktreesUseCase
           - RequestLaneRunStopUseCase
           - ResumeLaneRunUseCase
+          - RetryHeldDispatchUseCase
           - RunConductorPassUseCase
           - StartLaneRunUseCase
           - SyncPlanDecisionsUseCase
