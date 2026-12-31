@@ -75,7 +75,7 @@ Description=Fleet v2 conductor driver pass
 
 [Service]
 Type=oneshot
-ExecStart={{nodePath}} {{cliPath}} --state-dir {{stateDir}} conductor run --live
+ExecStart={{nodePath}} {{cliPath}} --state-dir {{stateDir}} conductor run --live --once
 Environment=FLEET_STATE_DIR={{stateDir}}
 Environment=FLEET_INSTALLATION_FILE={{installationFile}}
 Nice=5

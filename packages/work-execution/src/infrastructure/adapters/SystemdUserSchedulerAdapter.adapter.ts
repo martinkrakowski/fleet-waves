@@ -97,7 +97,7 @@ export class SystemdUserSchedulerAdapter implements DaemonSchedulerPort {
   constructor(private readonly options: SystemdUserSchedulerAdapterOptions) {}
 
   async read(input: DaemonSchedulerRendered): Promise<DaemonSchedulerReadResult> {
-    // A read changes nothing, so it leaves no lock file and never waits for another process.
+    // A read changes nothing, so it leaves no lock file; it waits only for earlier calls of this process.
     return serializeUnitDir(this.options.unitDir, () => this.readUnlocked(input));
   }
 

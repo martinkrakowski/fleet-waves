@@ -870,7 +870,7 @@ describe('ManageDaemonSchedulerUseCase driver units', () => {
         '',
         '[Service]',
         'Type=oneshot',
-        'ExecStart=/srv/fleet/node/bin/node /srv/fleet/cli/fleet-v2.mjs --state-dir /srv/fleet/state conductor run --live',
+        'ExecStart=/srv/fleet/node/bin/node /srv/fleet/cli/fleet-v2.mjs --state-dir /srv/fleet/state conductor run --live --once',
         'Environment=FLEET_STATE_DIR=/srv/fleet/state',
         'Environment=FLEET_INSTALLATION_FILE=/srv/fleet/fleet.json',
         'Nice=5',
@@ -894,7 +894,7 @@ describe('ManageDaemonSchedulerUseCase driver units', () => {
       ].join('\n'),
     );
     expect(rendered.service).toContain('Type=oneshot');
-    expect(rendered.service).toContain('conductor run --live');
+    expect(rendered.service).toContain('conductor run --live --once');
     expect(rendered.timer).toContain('OnActiveSec=60s');
     expect(rendered.timer).toContain('OnUnitActiveSec=60s');
     expect(rendered.timer).not.toContain('Persistent=true');
