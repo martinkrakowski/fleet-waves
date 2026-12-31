@@ -183,7 +183,6 @@ describe('SeatHealthStoreAdapter', () => {
     const invalid = [
       { marks: [mark(1, { key: 'no key' })], cleared: [] },
       { marks: [mark(1), mark(1)], cleared: [] },
-      { marks: range(129).map((n) => mark(n)), cleared: [] },
       { marks: [], cleared: [clearedAt(1, 'today')] },
       { marks: [], cleared: [{ key: 'no key', clearedAtIso: T0 }] },
       {
@@ -196,6 +195,47 @@ describe('SeatHealthStoreAdapter', () => {
     }
     expect(await fs.readdir(stateDir)).toEqual([]);
     expect(await store.save(0, { marks: range(128).map((n) => mark(n)), cleared: [] })).toEqual({ outcome: 'saved' });
+  });
+
+  it('keeps the newest 128 marks and drops the oldest so a longer list still saves', async () => {
+    const at = (n: number) => mark(n, { markedAtIso: later(n) });
+    const replace = (marks: SeatHealthMark[], index: number, patch: object): SeatHealthMark[] =>
+      marks.map((held, position) => (position === index ? ({ ...held, ...patch } as SeatHealthMark) : held));
+    const increasing = range(129).map(at);
+    const invalid = [
+      replace(increasing, 128, { code: 'other' }),
+      replace(increasing, 0, { code: 'other' }),
+      replace(increasing, 128, { extra: 1 }),
+      replace(increasing, 0, { extra: 1 }),
+      replace(increasing, 128, { key: 'no key' }),
+      replace(increasing, 0, { key: 'no key' }),
+      replace(increasing, 128, { markedAtIso: 'today' }),
+      replace(increasing, 0, { markedAtIso: 'today' }),
+      replace(increasing, 128, { key: mark(127).key }),
+      replace(increasing, 0, { key: mark(1).key }),
+    ];
+    for (const marks of invalid) {
+      expect(await store.save(0, { marks, cleared: [] })).toEqual({ outcome: 'refused', reason: 'invalid' });
+      expect(await fs.readdir(stateDir)).toEqual([]);
+    }
+
+    const ordered = range(128).map((n) => mark(n));
+    expect(await store.save(0, { marks: ordered, cleared: [] })).toEqual({ outcome: 'saved' });
+    expect(await store.load()).toMatchObject({ outcome: 'ok', state: { revision: 1, marks: ordered } });
+
+    expect(await store.save(1, { marks: increasing, cleared: [] })).toEqual({ outcome: 'saved' });
+    expect(await store.load()).toMatchObject({ outcome: 'ok', state: { revision: 2, marks: increasing.slice(1) } });
+
+    const earlier = replace(increasing, 100, { markedAtIso: later(-1) });
+    expect(await store.save(2, { marks: earlier, cleared: [] })).toEqual({ outcome: 'saved' });
+    expect(await store.load()).toMatchObject({
+      outcome: 'ok',
+      state: { revision: 3, marks: [...increasing.slice(0, 100), ...increasing.slice(101)] },
+    });
+
+    const tied = replace(increasing, 0, { markedAtIso: later(1) });
+    expect(await store.save(3, { marks: tied, cleared: [] })).toEqual({ outcome: 'saved' });
+    expect(await store.load()).toMatchObject({ outcome: 'ok', state: { revision: 4, marks: increasing.slice(1) } });
   });
 
   it('keeps the last entry given for a cleared key and drops the oldest keys above 64', async () => {
