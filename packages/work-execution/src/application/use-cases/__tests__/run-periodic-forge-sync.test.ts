@@ -26,7 +26,7 @@ function repository(projectId: string, problems: ForgeRepositorySync['problems']
 }
 
 interface HarnessOptions {
-  readonly now?: string;
+  readonly now?: string | (() => string);
   readonly haltState?: PeriodicForgeSyncHaltState;
   readonly lastRunAtIso?: string | null;
   /** The forge's answer, or `throws` for a forge that fails. */
@@ -34,6 +34,8 @@ interface HarnessOptions {
   readonly journalThrows?: boolean;
   readonly haltStateThrows?: boolean;
   readonly lastRunThrows?: boolean;
+  readonly onHaltStateRead?: () => void;
+  readonly onLastRunRead?: () => void;
 }
 
 interface Harness {
@@ -61,17 +63,19 @@ function harness(options: HarnessOptions = {}): Harness {
     },
     readHaltState: async () => {
       if (options.haltStateThrows) throw new Error('the halt marker could not be read');
+      options.onHaltStateRead?.();
       return options.haltState ?? 'clear';
     },
     readLastRunAtIso: async () => {
       if (options.lastRunThrows) throw new Error('the sync journal could not be read');
+      options.onLastRunRead?.();
       return options.lastRunAtIso ?? null;
     },
     recordSyncJournal: async (entry) => {
       journal.push(entry);
       if (options.journalThrows) throw new Error('the sync journal could not be written');
     },
-    nowIso: () => options.now ?? NOW,
+    nowIso: () => (typeof options.now === 'function' ? options.now() : (options.now ?? NOW)),
   };
   return { useCase: new RunPeriodicForgeSyncUseCase(dependencies), calls, journal };
 }
@@ -212,6 +216,42 @@ describe('RunPeriodicForgeSyncUseCase', () => {
     });
     expect(unreadable.calls).toHaveLength(0);
     expect(unreadable.journal).toHaveLength(0);
+  });
+
+  it('timestamps the sync after delayed preflight reads', async () => {
+    let clock = '2026-12-30T10:00:00.000Z';
+    let preflights = 0;
+    const delayed = harness({
+      now: () => clock,
+      onHaltStateRead: () => {
+        preflights += 1;
+        if (preflights === 1) clock = '2026-12-30T10:05:00.000Z';
+      },
+      onLastRunRead: () => {
+        if (preflights === 1) clock = '2026-12-30T10:11:00.000Z';
+      },
+    });
+    const first = await delayed.useCase.execute({ intervalMinutes: 10 });
+    expect(first.outcome).toBe('ran');
+    expect(delayed.journal).toEqual([
+      {
+        atIso: '2026-12-30T10:11:00.000Z',
+        outcome: 'recorded',
+        repositoryCount: 1,
+        problemCount: 0,
+      },
+    ]);
+
+    clock = '2026-12-30T10:12:00.000Z';
+    const second = await delayed.useCase.execute({ intervalMinutes: 10 });
+    expect(second).toEqual({
+      outcome: 'skipped',
+      reason: 'not-due',
+      syncOutcome: null,
+      repositoryCount: 0,
+      problemCount: 0,
+    });
+    expect(delayed.calls).toHaveLength(1);
   });
 
   it('runs again once the interval has passed since the journaled run', async () => {

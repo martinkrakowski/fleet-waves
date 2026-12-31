@@ -113,10 +113,10 @@ export class RunPeriodicForgeSyncUseCase {
   constructor(private readonly deps: RunPeriodicForgeSyncDependencies) {}
 
   async execute(request: RunPeriodicForgeSyncRequest = {}): Promise<RunPeriodicForgeSyncResult> {
-    const nowIso = this.readClock();
     const haltState = await this.readHaltState();
     const journal = await this.readJournalLastRunAtIso();
     if (!journal.ok) return refused('journal-unreadable');
+    const nowIso = this.readClock();
 
     const decision = decidePeriodicForgeSync({
       haltState,
