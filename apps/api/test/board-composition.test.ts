@@ -486,7 +486,7 @@ describe("read-only board composition", () => {
     expect(readdirSync(tempDir)).toEqual([]);
   });
 
-  it("marks runs not-read unavailable when listForRuns hangs past the board journal deadline", async () => {
+  it("marks runs not-read unavailable when readRunStates hangs past the board journal deadline", async () => {
     const workOrderRepo = new WorkOrderRepositoryAdapter({ stateDir: tempDir });
     const runsRepo = new LaneRunRepositoryAdapter({ stateDir: tempDir });
     const runId = "run-01ARZ3NDEKTSV4RRFFQ69G5FAV";
@@ -527,7 +527,7 @@ describe("read-only board composition", () => {
     await new Promise((resolve) => setImmediate(resolve));
   });
 
-  it("marks runs not-read unavailable when listForRun hangs with no runs", async () => {
+  it("marks runs not-read unavailable when readRunStates hangs with no runs", async () => {
     // No run at all: the board still reads the journal once per pass, in one
     // bulk read over the run ids, and that read never answers.
     const reading = deferred();
@@ -557,7 +557,7 @@ describe("read-only board composition", () => {
     expect(readingOf(result.board, "plans").status).toBe("read");
   });
 
-  it("reads runs and clears the deadline timer when listForRuns finishes just before the deadline", async () => {
+  it("reads runs and clears the deadline timer when readRunStates finishes just before the deadline", async () => {
     const workOrderRepo = new WorkOrderRepositoryAdapter({ stateDir: tempDir });
     const runsRepo = new LaneRunRepositoryAdapter({ stateDir: tempDir });
     const journalRepo = new LaneRunJournalAdapter({ stateDir: tempDir });
@@ -594,6 +594,129 @@ describe("read-only board composition", () => {
       status: "read",
     });
     // The deadline timer is cleared with the read: nothing is left pending.
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("marks runs not-read unavailable when the run list hangs past the board journal deadline", async () => {
+    const listing = deferred();
+    const never = deferred();
+    vi.spyOn(LaneRunRepositoryAdapter.prototype, "list").mockImplementation(async () => {
+      listing.resolve();
+      await never.promise;
+      return [];
+    });
+    const readRunStates = vi.spyOn(LaneRunJournalAdapter.prototype, "readRunStates");
+    configureFleetApiRuntime({ stateDir: tempDir });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const pending = board().readWorkBoard({ nowIso: NOW });
+    await listing.promise;
+    await vi.advanceTimersByTimeAsync(BOARD_RUN_JOURNAL_READ_TIMEOUT_MS);
+    const result = await pending;
+    expect(result.outcome).toBe("read");
+    if (result.outcome !== "read") {
+      return;
+    }
+    expect(readingOf(result.board, "runs")).toEqual({
+      source: "runs",
+      repository: null,
+      readAtIso: null,
+      status: "not-read",
+      reason: "unavailable",
+    });
+    expect(readingOf(result.board, "plans").status).toBe("read");
+    expect(readRunStates).not.toHaveBeenCalled();
+  });
+
+  it("the run list and the journal read share one deadline", async () => {
+    const runId = "run-01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    const listing = deferred();
+    const releaseList = deferred();
+    vi.spyOn(LaneRunRepositoryAdapter.prototype, "list").mockImplementation(async () => {
+      listing.resolve();
+      await releaseList.promise;
+      return [runRecord(runId, "wo-1")];
+    });
+    const journalReading = deferred();
+    const never = deferred();
+    const readRunStates = vi
+      .spyOn(LaneRunJournalAdapter.prototype, "readRunStates")
+      .mockImplementation(async () => {
+        journalReading.resolve();
+        await never.promise;
+        return new Map<string, LaneRunJournalStateSummary>();
+      });
+    configureFleetApiRuntime({ stateDir: tempDir });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const pending = board().readWorkBoard({ nowIso: NOW });
+    let settled = false;
+    pending.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    await listing.promise;
+    // The run list answers one second before the limit.
+    await vi.advanceTimersByTimeAsync(BOARD_RUN_JOURNAL_READ_TIMEOUT_MS - 1_000);
+    releaseList.resolve();
+    await journalReading.promise;
+    await vi.advanceTimersByTimeAsync(999);
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    // The journal never answers; the shared deadline ends the read at the limit.
+    await vi.advanceTimersByTimeAsync(1);
+    const result = await pending;
+    expect(result.outcome).toBe("read");
+    if (result.outcome !== "read") {
+      return;
+    }
+    expect(readRunStates).toHaveBeenCalledTimes(1);
+    expect(readRunStates.mock.calls[0]![0]).toEqual([runId]);
+    expect(readingOf(result.board, "runs")).toEqual({
+      source: "runs",
+      repository: null,
+      readAtIso: null,
+      status: "not-read",
+      reason: "unavailable",
+    });
+    expect(readingOf(result.board, "plans").status).toBe("read");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("a run list that fails after the deadline changes nothing and leaves no timer", async () => {
+    const listing = deferred();
+    const late = lateFailure();
+    vi.spyOn(LaneRunRepositoryAdapter.prototype, "list").mockImplementation(async () => {
+      listing.resolve();
+      await late.promise;
+      return [];
+    });
+    const readRunStates = vi.spyOn(LaneRunJournalAdapter.prototype, "readRunStates");
+    configureFleetApiRuntime({ stateDir: tempDir });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const pending = board().readWorkBoard({ nowIso: NOW });
+    await listing.promise;
+    await vi.advanceTimersByTimeAsync(BOARD_RUN_JOURNAL_READ_TIMEOUT_MS);
+    const result = await pending;
+    expect(result.outcome).toBe("read");
+    if (result.outcome !== "read") {
+      return;
+    }
+    expect(readingOf(result.board, "runs")).toEqual({
+      source: "runs",
+      repository: null,
+      readAtIso: null,
+      status: "not-read",
+      reason: "unavailable",
+    });
+    expect(readRunStates).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    // The list fails only after the pass already answered: nothing changes and
+    // the late failure is handled.
+    late.reject(new Error("the run list failed after the deadline"));
+    await new Promise((resolve) => setImmediate(resolve));
     expect(vi.getTimerCount()).toBe(0);
   });
 
