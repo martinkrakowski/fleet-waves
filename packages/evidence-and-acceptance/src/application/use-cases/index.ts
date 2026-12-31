@@ -11,3 +11,4 @@ export * from "./RecordReviewSupersessionUseCase.use-case.js";
 export * from "./RecordVerificationReceiptUseCase.use-case.js";
 export * from "./RequestIndependentReviewUseCase.use-case.js";
 export * from "./RequestVerificationUseCase.use-case.js";
+export * from "./RunMutationProofUseCase.use-case.js";
