@@ -36,9 +36,10 @@ import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
 import type {
   AttemptArtifactPort,
 } from '../ports/out/AttemptArtifactPort.out-port.js';
-import type {
-  ReviewRequest,
-  ReviewRequestPort,
+import {
+  MAX_BRIEF_REVIEW_FINDINGS,
+  type ReviewRequest,
+  type ReviewRequestPort,
 } from '../ports/out/ReviewRequestPort.out-port.js';
 import type {
   WorkOrderRepositoryPort,
@@ -106,9 +107,6 @@ const MANIFEST_SCHEMA: PlainRecordSchema = {
   // (plain, dense), so the raw values are read from it directly below.
 };
 
-/** At most this many findings in one brief review; a longer list is unreadable. */
-const MAX_RECEIPT_FINDINGS = 999;
-
 const RECEIPT_FINDING_SCHEMA: PlainRecordSchema = {
   severity: { kind: 'literal', values: ['blocker', 'major', 'minor', 'nit'] },
 };
@@ -122,7 +120,7 @@ const RECEIPT_SCHEMA: PlainRecordSchema = {
   findings: {
     kind: 'array',
     items: { kind: 'record', schema: RECEIPT_FINDING_SCHEMA },
-    maxLength: MAX_RECEIPT_FINDINGS,
+    maxLength: MAX_BRIEF_REVIEW_FINDINGS,
   },
 };
 
