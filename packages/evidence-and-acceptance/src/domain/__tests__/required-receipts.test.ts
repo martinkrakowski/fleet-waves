@@ -222,6 +222,28 @@ describe('requiredReceipts', () => {
       reason: 'invalid-input',
     });
 
+    const badRequired = evaluateRequiredReceipts(
+      'nope' as unknown as readonly RequiredReceiptSpec[],
+      [receipt()],
+      HEAD,
+    );
+    expect(badRequired).toEqual({
+      satisfied: false,
+      missing: [],
+      reason: 'invalid-input',
+    });
+
+    const badRequiredEntry = evaluateRequiredReceipts(
+      [{ kind: 'code-review' } as unknown as RequiredReceiptSpec],
+      [receipt()],
+      HEAD,
+    );
+    expect(badRequiredEntry).toEqual({
+      satisfied: false,
+      missing: [],
+      reason: 'invalid-input',
+    });
+
     const passing = evaluateRequiredReceipts(standard, [receipt()], HEAD.toUpperCase());
     expect(passing).toEqual({ satisfied: true, missing: [] });
   });
