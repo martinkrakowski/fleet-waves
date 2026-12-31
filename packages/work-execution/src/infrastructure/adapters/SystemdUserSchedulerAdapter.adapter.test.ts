@@ -442,4 +442,52 @@ describe('SystemdUserSchedulerAdapter', () => {
     expect(existsSync(path.join(dir, DRIVER_TIMER_UNIT_KEY))).toBe(true);
     expect(readFileSync(handWrittenPath, 'utf8')).toBe('hand-written\n');
   });
+
+  it('serializes concurrent driver write and remove so no half pair is left', async () => {
+    const dir = makeTempDir();
+    const adapter = new SystemdUserSchedulerAdapter({ unitDir: dir });
+    const serviceTarget = path.join(dir, DRIVER_SERVICE_UNIT_KEY);
+    const realRename = fsPromises.rename.bind(fsPromises);
+    let releaseRename!: () => void;
+    const renameGate = new Promise<void>((resolve) => {
+      releaseRename = resolve;
+    });
+    let paused = false;
+    const rename = vi
+      .spyOn(fsPromises, 'rename')
+      .mockImplementation(async (from, to) => {
+        if (!paused && String(to) === serviceTarget) {
+          paused = true;
+          await renameGate;
+        }
+        return realRename(from, to);
+      });
+    try {
+      const writing = adapter.write({
+        service: SERVICE_TEXT,
+        timer: TIMER_TEXT,
+        unit: 'driver',
+      });
+      while (!paused) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+      const removing = adapter.remove('driver');
+      // Without serialization the remove would run in the pause between the
+      // service rename and the timer rename.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      releaseRename();
+      await expect(writing).resolves.toEqual({
+        service: 'written',
+        timer: 'written',
+      });
+      await expect(removing).resolves.toEqual({
+        service: 'absent',
+        timer: 'absent',
+      });
+    } finally {
+      rename.mockRestore();
+    }
+    expect(existsSync(serviceTarget)).toBe(false);
+    expect(existsSync(path.join(dir, DRIVER_TIMER_UNIT_KEY))).toBe(false);
+  });
 });

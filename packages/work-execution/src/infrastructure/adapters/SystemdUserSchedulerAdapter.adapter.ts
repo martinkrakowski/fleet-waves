@@ -37,10 +37,47 @@ export interface SystemdUserSchedulerAdapterOptions {
   readonly unitDir: string;
 }
 
+/**
+ * One queue per resolved unit directory, shared by every adapter instance in
+ * the process. Each read, write or remove runs its per-file steps as one
+ * operation, so concurrent install and uninstall never interleave and leave a
+ * timer without its service (or a service without its timer).
+ */
+const unitDirQueues = new Map<string, Promise<void>>();
+
+function serializeUnitDir<T>(
+  unitDir: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const key = path.resolve(unitDir);
+  const previous = unitDirQueues.get(key) ?? Promise.resolve();
+  const run = previous.then(operation);
+  const settled = run.then(
+    () => {
+      if (unitDirQueues.get(key) === settled) {
+        unitDirQueues.delete(key);
+      }
+    },
+    () => {
+      if (unitDirQueues.get(key) === settled) {
+        unitDirQueues.delete(key);
+      }
+    },
+  );
+  unitDirQueues.set(key, settled);
+  return run;
+}
+
 export class SystemdUserSchedulerAdapter implements DaemonSchedulerPort {
   constructor(private readonly options: SystemdUserSchedulerAdapterOptions) {}
 
   async read(input: DaemonSchedulerRendered): Promise<DaemonSchedulerReadResult> {
+    return serializeUnitDir(this.options.unitDir, () => this.readUnlocked(input));
+  }
+
+  private async readUnlocked(
+    input: DaemonSchedulerRendered,
+  ): Promise<DaemonSchedulerReadResult> {
     if (!(await isUsableUnitDir(this.options.unitDir))) {
       return unreadableAll(input);
     }
@@ -112,6 +149,14 @@ export class SystemdUserSchedulerAdapter implements DaemonSchedulerPort {
   }
 
   async write(input: DaemonSchedulerRendered): Promise<DaemonSchedulerWriteResult> {
+    return serializeUnitDir(this.options.unitDir, () =>
+      this.writeUnlocked(input),
+    );
+  }
+
+  private async writeUnlocked(
+    input: DaemonSchedulerRendered,
+  ): Promise<DaemonSchedulerWriteResult> {
     if (!(await isUsableUnitDir(this.options.unitDir))) {
       return unreadableAll(input);
     }
@@ -183,6 +228,12 @@ export class SystemdUserSchedulerAdapter implements DaemonSchedulerPort {
   }
 
   async remove(
+    unit?: 'daemon' | 'driver',
+  ): Promise<DaemonSchedulerRemoveResult> {
+    return serializeUnitDir(this.options.unitDir, () => this.removeUnlocked(unit));
+  }
+
+  private async removeUnlocked(
     unit?: 'daemon' | 'driver',
   ): Promise<DaemonSchedulerRemoveResult> {
     if (!(await isUsableUnitDir(this.options.unitDir))) {
