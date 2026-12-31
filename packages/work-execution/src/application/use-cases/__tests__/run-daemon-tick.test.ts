@@ -1514,12 +1514,12 @@ describe('RunDaemonTickUseCase deadlines', () => {
       if (lease === undefined) {
         throw new Error('fixture must acquire the lease before release');
       }
-      await new Promise<void>((resolve) => setTimeout(resolve, 3_500));
+      await new Promise<void>((resolve) => setTimeout(resolve, 10_000));
       return { outcome: 'ok', lease };
     };
 
     const seen = watch(h.run({ repositories: [repoRef(DIGEST_A)] }));
-    await vi.advanceTimersByTimeAsync(3_499);
+    await vi.advanceTimersByTimeAsync(9_999);
     expect(seen.result).toBeNull();
     await vi.advanceTimersByTimeAsync(1);
 

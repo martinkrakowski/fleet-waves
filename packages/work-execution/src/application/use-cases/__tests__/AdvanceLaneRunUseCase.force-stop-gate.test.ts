@@ -364,6 +364,38 @@ describe('AdvanceLaneRunUseCase force stop over an unread gate intent', () => {
     expect(harness.stopRequests).toHaveLength(0);
   });
 
+  it('returns a typed wait when the post-notice refresh read throws after a park notice', async () => {
+    const harness = await makeHarness(runRecord({
+      parked: { reason: 'halted', qualifier: null, parkedFrom: 'gating', questionId: null },
+      parkCount: 1,
+    }));
+    await conduct(harness, 'parked');
+    let notices = 0;
+    (harness.deps as MutableDeps).parkNotice = {
+      recordParkAttention: async () => {
+        notices += 1;
+        return { outcome: 'recorded' };
+      },
+      askParkQuestion: async () => ({ outcome: 'refused', reason: 'not-asked' }),
+      findParkQuestion: async () => ({ outcome: 'not-found' }),
+    };
+    const realGet = harness.deps.runRepo.get.bind(harness.deps.runRepo);
+    let calls = 0;
+    let throwOnRefresh = true;
+    harness.deps.runRepo.get = async (runId) => {
+      calls += 1;
+      if (calls > 1 && throwOnRefresh) {
+        throw new Error('run store unreadable');
+      }
+      return realGet(runId);
+    };
+
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'facts-inconsistent' });
+    expect(notices).toBe(1);
+    throwOnRefresh = false;
+    expect(await advance(harness)).not.toEqual({ outcome: 'waiting', reason: 'facts-inconsistent' });
+  });
+
   it('journal append refusal during performAbandonGate returns refused', async () => {
     const harness = await gatingWithUnreadGate('force', true);
 
