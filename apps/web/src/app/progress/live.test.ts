@@ -526,9 +526,12 @@ describe("loadProgressData", () => {
     expect(calls).toHaveLength(1);
   });
 
-  it("passes at most 100 active project ids to fetchProgress", async () => {
+  it.each([
+    [100, false],
+    [101, true],
+  ])("passes at most 100 of %i active project ids and marks a cut view stale", async (count, stale) => {
     const ids = Array.from(
-      { length: 120 },
+      { length: count },
       (_unused, index) => `proj-${index}`,
     );
     const { client, calls } = composedClient((call) =>
@@ -538,10 +541,31 @@ describe("loadProgressData", () => {
     );
 
     const data = await loadProgressData(client);
-    expect(data.view).toBe("listed");
+    expect(data).toMatchObject({ view: "listed", stale });
     expect(calls[1].url.searchParams.getAll("projectIds")).toHaveLength(100);
     expect(calls[1].url.searchParams.getAll("projectIds")[0]).toBe("proj-0");
     expect(calls[1].url.searchParams.getAll("projectIds")[99]).toBe("proj-99");
+  });
+
+  it("answers not-read when the client itself rejects", async () => {
+    const reason = "reading the progress view failed";
+    const rejecting = async (): Promise<never> => {
+      throw new Error("client failure");
+    };
+    expectNotRead(
+      await loadProgressData({ fetchProjectList: rejecting }),
+      reason,
+    );
+    const { client } = fakeClient({
+      projectList: { source: "api", data: projectListEnvelope(["proj-a"]) },
+    });
+    expectNotRead(
+      await loadProgressData({
+        fetchProjectList: client.fetchProjectList,
+        fetchProgress: rejecting,
+      }),
+      reason,
+    );
   });
 
   it("returns not-read on a missing reader, a fallback project list shape, or a failed progress read", async () => {

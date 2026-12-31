@@ -6,8 +6,8 @@
  * fixture project-list fallback is never turned into fabricated ids: the view
  * is `not-read` with a reason. A valid read with no rows is `empty`, and a
  * partial read is `listed` with `stale` set when the view is incomplete, any
- * row carries a `notRead` entry, or a source the numbers need is missing or
- * unread. An unread source the numbers do not need leaves the view fresh.
+ * row carries a `notRead` entry, active projects were left out past the id
+ * limit, or a source the numbers need is missing or unread. An unread source the numbers do not need leaves the view fresh.
  */
 
 import {
@@ -95,6 +95,7 @@ const MAX_STRING_LENGTH = 2048;
 const NO_FALLBACK_REASON = "the api client gave no fallback reason";
 const PROGRESS_NOT_CONFIGURED_REASON =
   "api boundary is not configured or GET /v1/progress is not served";
+const READ_FAILED_REASON = "reading the progress view failed";
 const PROGRESS_SHAPE_REASON =
   "api boundary returned an unexpected progress shape for /v1/progress";
 const PROJECT_LIST_SHAPE_REASON =
@@ -391,12 +392,23 @@ function readEnvelope(raw: unknown): EnvelopeRead {
   return { kind: "read", progress };
 }
 
+type ProgressClient = Pick<
+  FleetWebApiClient,
+  "fetchProjectList" | "fetchProgress"
+>;
+
+/** Never throws: a failing client or an unreadable answer is `not-read`. */
 export async function loadProgressData(
-  client: Pick<
-    FleetWebApiClient,
-    "fetchProjectList" | "fetchProgress"
-  > = createFleetWebApiClient(),
+  client?: ProgressClient,
 ): Promise<ProgressData> {
+  try {
+    return await readProgressData(client ?? createFleetWebApiClient());
+  } catch {
+    return { view: "not-read", reason: READ_FAILED_REASON };
+  }
+}
+
+async function readProgressData(client: ProgressClient): Promise<ProgressData> {
   const projectList = await client.fetchProjectList({ status: "active" }, null);
   const projectEndpoint = readEndpointResult(
     projectList,
@@ -415,6 +427,8 @@ export async function loadProgressData(
   const projectIds = projects
     .map((project) => project.projectId)
     .slice(0, MAX_PROJECT_IDS);
+  // Projects past the limit are not asked for, so the view is partial.
+  const truncated = projects.length > MAX_PROJECT_IDS;
   if (projectIds.length === 0) {
     return { view: "empty", stale: false };
   }
@@ -439,6 +453,7 @@ export async function loadProgressData(
   }
   const progress = parsed.progress;
   const stale =
+    truncated ||
     !progress.complete ||
     !requiredSourcesRead(progress.sources) ||
     progress.featureSets.some((row) => row.notRead.length > 0);
