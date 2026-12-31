@@ -388,7 +388,7 @@ export interface AdvanceLaneRunDependencies {
    * Receives the collected head of a lane repository of its own into the project's clone (with `worktreeInspect`,
    * `workOrderRepo` and `profileRead`); absent → such a run goes no further than its collection.
    */
-  readonly laneRepository?: Pick<LaneRepositoryPort, 'receiveLaneCommit'>;
+  readonly laneRepository?: Pick<LaneRepositoryPort, 'receiveLaneCommit' | 'readLaneFolder'>;
   /**
    * GD2: the evidence archive a fix handover reads a failed gate's archived
    * output tail from (read-only); absent → the handover renders without the
