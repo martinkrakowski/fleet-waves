@@ -21,11 +21,16 @@ function fail(code: string): () => never {
   };
 }
 
-function statLine(state: string, name = 'sh'): string {
-  return `${PID} (${name}) ${state} 1 ${PID} ${PID} 0 -1 4194304 0 0`;
+/** The process flags of a program that has run: nothing special is set. */
+const PLAIN_FLAGS = 4194304;
+/** The process flags of a process that has forked but has not yet run a program. */
+const FORK_NOEXEC_FLAGS = 4194368;
+
+function statLine(state: string, name = 'sh', flags: number = PLAIN_FLAGS): string {
+  return `${PID} (${name}) ${state} 1 ${PID} ${PID} 0 -1 ${flags} 0 0`;
 }
 
-type Kind = 'matching' | 'empty' | 'zombie' | 'foreign' | 'unreadable';
+type Kind = 'matching' | 'empty' | 'zombie' | 'foreign' | 'unreadable' | 'pre-exec' | 'eperm';
 
 function readerFor(kind: Kind, jobDir: string): ProcessReader {
   const commandLines: Record<Exclude<Kind, 'unreadable'>, string> = {
@@ -33,11 +38,15 @@ function readerFor(kind: Kind, jobDir: string): ProcessReader {
     empty: '',
     zombie: '',
     foreign: 'sleep\x0060\0',
+    'pre-exec': 'sh\0-c\0run\0/other/job\0',
+    eperm: 'sh\0-c\0run\0/other/job\0',
   };
+  const state = kind === 'zombie' ? 'Z' : 'R';
+  const flags = kind === 'pre-exec' ? FORK_NOEXEC_FLAGS : PLAIN_FLAGS;
   return {
-    probe: () => undefined,
+    probe: kind === 'eperm' ? fail('EPERM') : () => undefined,
     commandLine: kind === 'unreadable' ? fail('EMFILE') : () => commandLines[kind],
-    stat: () => statLine(kind === 'zombie' ? 'Z' : 'R'),
+    stat: () => statLine(state, 'sh', flags),
   };
 }
 
@@ -58,6 +67,35 @@ describe('processPresence', () => {
     const commandLine = vi.fn(() => `sh\0${DIR}\0`);
     expect(processPresence(PID, DIR, { probe: fail('ESRCH'), commandLine, stat: () => statLine('R') })).toBe('gone');
     expect(commandLine).not.toHaveBeenCalled();
+  });
+
+  it('a probe error other than ESRCH or ENOENT is unknown and reads nothing else', () => {
+    for (const error of [systemError('EPERM'), systemError('EINVAL'), new Error('no code at all')]) {
+      const commandLine = vi.fn(() => `sh\0${DIR}\0`);
+      const stat = vi.fn(() => statLine('R'));
+      expect(processPresence(PID, DIR, { probe: () => { throw error; }, commandLine, stat })).toBe('unknown');
+      expect(commandLine).not.toHaveBeenCalled();
+      expect(stat).not.toHaveBeenCalled();
+    }
+  });
+
+  it('a pre-exec command line without the job directory is unknown unless the process has ended', () => {
+    const reader = { probe: () => undefined, commandLine: () => 'sh\0-c\0run\0/other/job\0' };
+    expect(processPresence(PID, DIR, { ...reader, stat: () => statLine('R', 'sh', FORK_NOEXEC_FLAGS) })).toBe('unknown');
+    expect(processPresence(PID, DIR, { ...reader, stat: () => statLine('Z', 'sh', FORK_NOEXEC_FLAGS) })).toBe('gone');
+    expect(processPresence(PID, DIR, { ...reader, stat: () => statLine('X', 'sh', FORK_NOEXEC_FLAGS) })).toBe('gone');
+    // A program that has run under another name is another program: the pid was reused.
+    expect(processPresence(PID, DIR, { ...reader, stat: () => statLine('R') })).toBe('gone');
+  });
+
+  it('a non-matching command line with an unreadable or malformed stat is unknown', () => {
+    const reader = { probe: () => undefined, commandLine: () => 'sh\0-c\0run\0/other/job\0' };
+    expect(processPresence(PID, DIR, { ...reader, stat: fail('EMFILE') })).toBe('unknown');
+    expect(processPresence(PID, DIR, { ...reader, stat: () => `${PID} sh R 1 ${PID} ${PID} 0 -1 4194304 0 0` })).toBe('unknown');
+    expect(processPresence(PID, DIR, { ...reader, stat: () => `${PID} (sh) ` })).toBe('unknown');
+    expect(processPresence(PID, DIR, { ...reader, stat: () => `${PID} (sh) R 1 ${PID} ${PID} 0 -1` })).toBe('unknown');
+    expect(processPresence(PID, DIR, { ...reader, stat: () => `${PID} (sh) R 1 ${PID} ${PID} 0 -1 x 0 0` })).toBe('unknown');
+    expect(processPresence(PID, DIR, { ...reader, stat: () => `${PID} (sh) R 1 ${PID} ${PID} 0 -1 99999999999999999999 0 0` })).toBe('unknown');
   });
 
   it.each(['ENOENT', 'ESRCH'])('a process that ends before its command line or its state is read (%s) is gone', (code) => {
@@ -165,6 +203,15 @@ describe('gate jobs by what is known of their process', () => {
     deadlineIn(3600);
     expect(await poll(kind)).toBe(polled);
     expect(await listed(kind)).toEqual([state]);
+    expect(signals()).toEqual([]);
+  });
+
+  it('before the deadline a pre-exec process or EPERM probe polls as RUNNING and lists as running', async () => {
+    deadlineIn(3600);
+    for (const kind of ['pre-exec', 'eperm'] as const) {
+      expect(await poll(kind)).toBe('RUNNING');
+      expect(await listed(kind)).toEqual(['running']);
+    }
     expect(signals()).toEqual([]);
   });
 
