@@ -53,6 +53,7 @@ function push(options: {
   readonly expected?: string;
   readonly route?: 'ssh' | 'local';
   readonly worktreePath?: string;
+  readonly laneFolder?: AttemptRecord['laneFolder'];
   /** Runs after HEAD was read and before anything is fetched. */
   readonly afterHeadRead?: () => void;
 } = {}): Promise<string> {
@@ -65,6 +66,7 @@ function push(options: {
     attemptRepository: {
       findAttemptById: async () => ({
         id: 'att-1', workOrderId: 'wo-1', worktreePath: options.worktreePath ?? lane, runner: { kind: 'opencode', hostName: 'lane-host' },
+        ...(options.laneFolder === undefined ? {} : { laneFolder: options.laneFolder }),
       }) as AttemptRecord,
       listAllAttempts: async () => [],
     },
@@ -180,14 +182,60 @@ describe('push of a recorded commit from the clone', () => {
     expect(pushed()).toBe(head);
   });
 
-  it('pushes nothing from a folder that is a repository of its own with borrowed objects', async () => {
-    rmSync(lane, { recursive: true });
-    git(dir, 'init', '-q', '-b', BRANCH, lane);
-    writeFileSync(join(lane, '.git/objects/info/alternates'), `${clone}/.git/objects\n`);
-    copyFileSync(join(clone, '.git/shallow'), join(lane, '.git/shallow'));
-    git(lane, 'reset', '-q', '--hard', head);
+  describe('from a lane that is a repository of its own with borrowed objects', () => {
+    let base: string;
+    const own = (receivedHead: string | null) => ({ laneFolder: { form: 'own', baseCommit: base, receivedHead } as const });
 
-    await expect(push()).rejects.toThrow(NOT_A_WORKTREE);
+    beforeEach(() => {
+      base = git(clone, 'rev-parse', 'main');
+      git(clone, 'worktree', 'remove', '--force', lane);
+      git(clone, 'branch', '-q', '-D', BRANCH);
+      git(dir, 'init', '-q', '-b', BRANCH, lane);
+      writeFileSync(join(lane, '.git/objects/info/alternates'), `${clone}/.git/objects\n`);
+      copyFileSync(join(clone, '.git/shallow'), join(lane, '.git/shallow'));
+      git(lane, 'reset', '-q', '--hard', base);
+      commit(lane, 'own first');
+      head = commit(lane, 'own second');
+    });
+
+    it.each(['ssh', 'local'] as const)('pushes the commit the clone received (%s)', async (route) => {
+      vi.stubEnv('FLEET_FORGE_PUSH_ORIGIN', '1');
+      git(clone, 'fetch', '-q', lane, `${head}:refs/heads/${BRANCH}`);
+
+      await expect(push({ route, ...own(head) })).resolves.toBe(head);
+
+      expect(pushed()).toBe(head);
+      expect(git(origin, 'rev-list', '--count', head)).toBe('6');
+    });
+
+    it('pushes nothing when the clone received another commit or none', async () => {
+      git(clone, 'fetch', '-q', lane, `${head}:refs/heads/${BRANCH}`);
+
+      await expect(push(own(git(lane, 'rev-parse', 'HEAD~1')))).rejects.toThrow('has not received this commit');
+      await expect(push(own(null))).rejects.toThrow('has not received this commit');
+
+      expect(pushed()).toBeNull();
+    });
+
+    it('pushes nothing when the recorded commit is missing in the clone', async () => {
+      await expect(push(own(head))).rejects.toThrow();
+
+      expect(pushed()).toBeNull();
+    });
+
+    it('pushes nothing without a record of its form', async () => {
+      git(clone, 'fetch', '-q', lane, `${head}:refs/heads/${BRANCH}`);
+
+      await expect(push()).rejects.toThrow(NOT_A_WORKTREE);
+
+      expect(pushed()).toBeNull();
+    });
+  });
+
+  it('pushes nothing from a worktree of the clone that is recorded as a repository of its own', async () => {
+    const laneFolder = { form: 'own', baseCommit: git(clone, 'rev-parse', 'main'), receivedHead: head } as const;
+
+    await expect(push({ laneFolder })).rejects.toThrow('not a repository of its own');
 
     expect(pushed()).toBeNull();
   });
