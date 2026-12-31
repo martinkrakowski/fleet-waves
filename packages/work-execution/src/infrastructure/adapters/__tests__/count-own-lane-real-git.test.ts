@@ -15,11 +15,11 @@ vi.setConfig({ testTimeout: 60_000 });
 const WORKTREE = { laneFolder: null } as const;
 
 describe('the worktree count of the invariants', () => {
-  async function capacity(env: OwnLaneEnv, ownLanePaths?: () => Promise<unknown>, executor: CommandExecutorPort = new LocalExecutor()) {
+  async function capacity(env: OwnLaneEnv, ownLanePaths?: () => Promise<unknown>, executor: CommandExecutorPort = new LocalExecutor(), deadlineMs = 30_000) {
     const read = await new InvariantSnapshotAdapter({
       executor, driverUnitName: 'driver.service', worktreeClonePath: env.clone, worktreeLimit: 10, worktreeFilesystemPath: env.root,
       ...(ownLanePaths === undefined ? {} : { readers: { ownLanePaths } }),
-    }).read(30_000);
+    }).read(deadlineMs);
     return (read as unknown as { snapshot: { worktreeCapacity: unknown } }).snapshot.worktreeCapacity;
   }
 
@@ -45,6 +45,13 @@ describe('the worktree count of the invariants', () => {
       run: (argv, options) => (argv.includes('for-each-ref') ? Promise.reject(new Error('lost')) : real.run(argv, options)),
     };
     expect(await capacity(env, async () => [env.lane], failing)).toEqual({ unavailable: true });
+  });
+
+  it('is unavailable when the records are not read within the time limit', async () => {
+    const env = await ownLane();
+    const never = vi.fn(() => new Promise<unknown>(() => undefined));
+    expect(await capacity(env, never, undefined, 3_000)).toEqual({ unavailable: true });
+    expect(never).toHaveBeenCalledOnce();
   });
 
   it('runs the same commands while no record names a lane repository', async () => {

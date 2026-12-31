@@ -704,7 +704,9 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
     if (reader === undefined) return 0;
     let paths: unknown;
     try {
-      paths = await reader(remainingMs());
+      const ms = remainingMs();
+      if (ms <= 0) return null;
+      paths = await withDeadline(reader(ms), ms);
     } catch {
       return null;
     }
