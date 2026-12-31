@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -487,6 +487,59 @@ describe('fleet-v2 alerts commands', () => {
     const noDirTick = await runAlerts(['tick', '--json'], { env });
     expect(noDirTick.code).toBe(1);
     assertSecretFree(noDir.out + noDir.err + noDirTick.out + noDirTick.err, dir);
+  });
+
+  it('alerts status creates nothing in an empty state directory', async () => {
+    const dir = state.make();
+    const before = readdirSync(dir);
+    const options: AlertsCliOptions = {
+      stateDir: dir, env: {}, loadInstallation: () => installWithAlerts(true, dir),
+    };
+
+    const json = await runAlerts(['status', '--json'], options);
+    const plain = await runAlerts(['status'], options);
+
+    expect(before).toEqual([]);
+    expect(readdirSync(dir)).toEqual([]);
+    expect(json.code).toBe(0);
+    expect(json.json?.outcome).toBe('ok');
+    expect(plain.code).toBe(0);
+    expect(plain.out).toContain('enabled=true');
+    assertSecretFree(json.out + json.err + plain.out + plain.err, dir);
+  });
+
+  it('alerts status answers refused installation-invalid with exit 1 when the installation file is invalid', async () => {
+    const dir = state.make();
+    const env: Record<string, string | undefined> = {};
+    const broken: (() => LoadResult)[] = [
+      () => ({ status: 'invalid', file: join(dir, 'fleet.json'), errors: ['x'], warnings: [] }) as unknown as LoadResult,
+      () => { throw new Error('unreadable'); },
+    ];
+    for (const loadInstallation of broken) {
+      const options: AlertsCliOptions = { stateDir: dir, env, loadInstallation };
+      const before = readdirSync(dir);
+
+      const status = await runAlerts(['status', '--json'], options);
+      const plain = await runAlerts(['status'], options);
+
+      expect(status.code).toBe(1);
+      expect(status.json).toEqual({
+        outcome: 'refused',
+        reason: 'installation-invalid',
+        alertsEnabled: null,
+        ntfyEndpointConfigured: false,
+        ntfyTokenFileConfigured: false,
+        ntfyConfigured: false,
+        consecutiveSendFailures: 0,
+        lastFailureCode: null,
+        watched: { train: false, release: false, agy: false },
+        activeTopics: [],
+      });
+      expect(plain.code).toBe(1);
+      expect(plain.out).toContain('enabled=unknown');
+      expect(readdirSync(dir)).toEqual(before);
+      assertSecretFree(status.out + status.err + plain.out + plain.err, dir);
+    }
   });
 
   it('usage errors exit 2 and oversized or non-finite signal input fails closed', async () => {
