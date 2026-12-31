@@ -220,6 +220,8 @@ export interface SeatHealthStepDependencies {
   readonly probe: (request: ProbeSeatHealthRequest) => Promise<ProbeSeatHealthResult>;
   /** Records one attention item; the step composes the body and the actor. */
   readonly raise: (body: unknown, actor: string) => Promise<unknown>;
+  /** Closes the unreadable-store notice once a refresh has read the store; absent, the notice stays open. */
+  readonly resolveUnreadable?: () => Promise<unknown>;
   readonly attentionProjectId: () => Promise<string | null>;
   readonly timeoutMs?: number;
 }
@@ -262,6 +264,19 @@ export function createSeatHealthStep(deps: SeatHealthStepDependencies): SeatHeal
     }
   };
 
+  /** Only `store-unreadable` leaves the marks unread; every other answer came after the store was read. */
+  const settleUnreadableNotice = async (result: RefreshSeatHealthResult): Promise<void> => {
+    if (result.outcome === 'refused' && result.reason === 'store-unreadable') {
+      await raiseUnreadableStore();
+      return;
+    }
+    try {
+      await deps.resolveUnreadable?.();
+    } catch {
+      // The notice stays open; the next refresh that reads the store tries again.
+    }
+  };
+
   return async (nowIso, track) => {
     let timer: NodeJS.Timeout | undefined;
     const startedAt = Date.now();
@@ -282,10 +297,7 @@ export function createSeatHealthStep(deps: SeatHealthStepDependencies): SeatHeal
         refreshInFlight = true;
         refreshed = true;
         try {
-          const refreshedMarks = await deps.refresh({ nowIso });
-          if (refreshedMarks.outcome === 'refused' && refreshedMarks.reason === 'store-unreadable') {
-            await raiseUnreadableStore();
-          }
+          await settleUnreadableNotice(await deps.refresh({ nowIso }));
         } catch {
           // The pass stands whatever the refresh said.
         } finally {
@@ -327,7 +339,8 @@ export interface SeatHealthStepWiring {
 /**
  * The seat-health notice calls of the probe use case, through the existing attention use cases. `raise` names the
  * project as subject; without a project id it answers `refused`. `resolve` closes the open items of exactly that
- * kind, by machine, the way the credit-floor resolves do; none open answers `not-found`.
+ * kind and that project, by machine, the way the credit-floor resolves do; none open answers `not-found`, and no
+ * project id `refused`.
  */
 function noticeCallsOf(
   runtime: FleetCliRuntime,
@@ -358,8 +371,13 @@ function noticeCallsOf(
   };
   const resolve = async (kind: string): Promise<SeatHealthNoticeResult> => {
     try {
-      const { items } = await runtime.coordination.listAttentionItems.listAttentionItems({ state: 'open' });
-      const open = items.map((entry) => entry.item).filter((item) => item.kind === kind);
+      const projectId = await wiring.attentionProjectId();
+      if (projectId === null) {
+        return { outcome: 'refused', reason: 'no-project' };
+      }
+      const query = { state: 'open', projectId, kind } as const;
+      const { items } = await runtime.coordination.listAttentionItems.listAttentionItems(query);
+      const open = items.map((entry) => entry.item).filter((item) => item.projectId === projectId && item.kind === kind);
       if (open.length === 0) {
         return { outcome: 'not-found' };
       }
@@ -472,6 +490,7 @@ export function seatHealthStepOf(
     refresh: (request) => refresh.refresh(request),
     probe: probePort.probe,
     raise: (body, actor) => wiring.recordAttentionItem(body, actor),
+    resolveUnreadable: () => notices.resolve('seat-health-unreadable'),
     attentionProjectId: wiring.attentionProjectId,
   });
 }
