@@ -986,11 +986,10 @@ describe('ReviewTransportRouter', () => {
         env: Readonly<Record<string, string>> | undefined;
       }> = [];
       let ocmCalled = false;
-      const plantedKeys = ['ANTHROPIC_API_KEY'] as const;
-      const saved = plantedKeys.map((key) => process.env[key]);
-      for (const key of plantedKeys) {
-        process.env[key] = 'planted';
-      }
+      // The planted key variable is read by name, so the reviewed-read scanner
+      // sees it and scripts/check-turbo-env.mjs lists it as a credential.
+      const savedKey = process.env.ANTHROPIC_API_KEY;
+      process.env.ANTHROPIC_API_KEY = 'planted';
       try {
         const router = createReviewTransportRouter({
           seats: [claudeSeat],
@@ -1048,14 +1047,11 @@ describe('ReviewTransportRouter', () => {
         expect(result.result).toBe('pass');
         expect(result.readOnlyVerified).toBe(true);
       } finally {
-        plantedKeys.forEach((key, index) => {
-          const value = saved[index];
-          if (value === undefined) {
-            delete process.env[key];
-          } else {
-            process.env[key] = value;
-          }
-        });
+        if (savedKey === undefined) {
+          delete process.env.ANTHROPIC_API_KEY;
+        } else {
+          process.env.ANTHROPIC_API_KEY = savedKey;
+        }
       }
     });
   });

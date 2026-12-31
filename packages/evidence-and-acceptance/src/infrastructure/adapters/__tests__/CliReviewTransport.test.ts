@@ -1947,11 +1947,15 @@ describe('the claude single-turn CLI review transport', () => {
       'json',
     ]);
 
-    const savedKeys = ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'GH_TOKEN'] as const;
-    const saved = savedKeys.map((key) => process.env[key]);
-    for (const key of savedKeys) {
-      process.env[key] = 'planted';
-    }
+    // The planted key variables are read by name, so the reviewed-read scanner
+    // sees them and scripts/check-turbo-env.mjs lists them as credentials.
+    const plantedKeyNames = ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'GH_TOKEN'] as const;
+    const savedAnthropicKey = process.env.ANTHROPIC_API_KEY;
+    const savedClaudeToken = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+    const savedGhToken = process.env.GH_TOKEN;
+    process.env.ANTHROPIC_API_KEY = 'planted';
+    process.env.CLAUDE_CODE_OAUTH_TOKEN = 'planted';
+    process.env.GH_TOKEN = 'planted';
     let capturedEnv: Readonly<Record<string, string>> | undefined;
     let capturedFile = '';
     let capturedCwd: string | undefined;
@@ -1988,18 +1992,25 @@ describe('the claude single-turn CLI review transport', () => {
       expect(result.result).toBe('pass');
       expect(result.readOnlyVerified).toBe(true);
     } finally {
-      savedKeys.forEach((key, index) => {
-        const value = saved[index];
-        if (value === undefined) {
-          delete process.env[key];
-        } else {
-          process.env[key] = value;
-        }
-      });
+      if (savedAnthropicKey === undefined) {
+        delete process.env.ANTHROPIC_API_KEY;
+      } else {
+        process.env.ANTHROPIC_API_KEY = savedAnthropicKey;
+      }
+      if (savedClaudeToken === undefined) {
+        delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
+      } else {
+        process.env.CLAUDE_CODE_OAUTH_TOKEN = savedClaudeToken;
+      }
+      if (savedGhToken === undefined) {
+        delete process.env.GH_TOKEN;
+      } else {
+        process.env.GH_TOKEN = savedGhToken;
+      }
     }
 
     expect(capturedEnv).toBeDefined();
-    for (const key of savedKeys) {
+    for (const key of plantedKeyNames) {
       expect(capturedEnv).not.toHaveProperty(key);
     }
     for (const key of Object.keys(capturedEnv ?? {})) {
