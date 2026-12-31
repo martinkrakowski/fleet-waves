@@ -2,12 +2,21 @@ import { describe, expect, it } from 'vitest';
 
 import {
   DEFAULT_TRAIN_HEALTH_THRESHOLDS,
+  TRAIN_CLEAR_SHADOW_REASONS,
+  TRAIN_HEALTH_FINDINGS_MAX,
   TRAIN_HEALTH_QUEUE_MAX,
   blindTrainHealthFinding,
+  evaluateTrainClearShadow,
   evaluateTrainHealth,
   trainHealthFindingKey,
 } from '../train-health-rules.js';
-import type { TrainHealthFinding, TrainHealthQueueEntry, TrainHealthSnapshot } from '../train-health-rules.js';
+import type {
+  TrainClearShadowCandidate,
+  TrainClearShadowEvaluation,
+  TrainHealthFinding,
+  TrainHealthQueueEntry,
+  TrainHealthSnapshot,
+} from '../train-health-rules.js';
 
 const NOW = '2026-11-16T12:00:00.000Z';
 
@@ -716,5 +725,259 @@ describe('refusals', () => {
       evaluateTrainHealth(snapshot({ queue: [cleanEntry] }), undefined, NOW),
     );
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
+});
+
+/** A whole commit SHA (SHA-1) and a second one. */
+const HEAD_ONE = 'a'.repeat(40);
+const HEAD_TWO = 'b'.repeat(40);
+/** A whole commit SHA (SHA-256). */
+const HEAD_LONG = 'c'.repeat(64);
+
+/** The candidates of one shadow evaluation; the evaluation must have run. */
+function candidatesOf(result: TrainClearShadowEvaluation): readonly TrainClearShadowCandidate[] {
+  expect(result.outcome).toBe('evaluated');
+  return result.outcome === 'evaluated' ? result.candidates : [];
+}
+
+describe('evaluateTrainClearShadow', () => {
+  it('would clear a live merged or closed entry, with a stable key and its evidence', () => {
+    const result = evaluateTrainClearShadow(
+      snapshot({
+        queue: [
+          entry({ pullRequest: 4, forgeState: 'closed' }),
+          entry({ pullRequest: 3, forgeState: 'merged' }),
+        ],
+      }),
+      NOW,
+    );
+    expect(result).toEqual({
+      outcome: 'evaluated',
+      candidates: [
+        {
+          pullRequest: 4,
+          state: 'queued',
+          reason: 'closed',
+          key: 'train-clear-shadow:closed:4',
+          evidence: { forgeState: 'closed' },
+        },
+        {
+          pullRequest: 3,
+          state: 'queued',
+          reason: 'merged',
+          key: 'train-clear-shadow:merged:3',
+          evidence: { forgeState: 'merged' },
+        },
+      ],
+      truncated: false,
+      unknownForgeStates: 0,
+    });
+    expect(TRAIN_CLEAR_SHADOW_REASONS).toEqual(['merged', 'closed', 'head-moved']);
+  });
+
+  it('would clear an open entry whose head moved, and only then', () => {
+    const moved = evaluateTrainClearShadow(
+      snapshot({ queue: [entry({ pullRequest: 7, headSha: HEAD_ONE, forgeHeadSha: HEAD_TWO })] }),
+      NOW,
+    );
+    expect(moved).toEqual({
+      outcome: 'evaluated',
+      candidates: [{
+        pullRequest: 7,
+        state: 'queued',
+        reason: 'head-moved',
+        key: 'train-clear-shadow:head-moved:7',
+        evidence: { headSha: HEAD_ONE, forgeHeadSha: HEAD_TWO },
+      }],
+      truncated: false,
+      unknownForgeStates: 0,
+    });
+
+    const same = evaluateTrainClearShadow(
+      snapshot({ queue: [entry({ pullRequest: 7, headSha: HEAD_ONE, forgeHeadSha: HEAD_ONE })] }),
+      NOW,
+    );
+    expect(same).toEqual({ outcome: 'evaluated', candidates: [], truncated: false, unknownForgeStates: 0 });
+
+    const withoutForgeHead = evaluateTrainClearShadow(
+      snapshot({ queue: [entry({ pullRequest: 7, headSha: HEAD_ONE })] }),
+      NOW,
+    );
+    expect(withoutForgeHead).toEqual({ outcome: 'evaluated', candidates: [], truncated: false, unknownForgeStates: 0 });
+
+    const withoutRecordedHead = evaluateTrainClearShadow(
+      snapshot({ queue: [entry({ pullRequest: 7, forgeHeadSha: HEAD_TWO })] }),
+      NOW,
+    );
+    expect(withoutRecordedHead).toEqual({ outcome: 'evaluated', candidates: [], truncated: false, unknownForgeStates: 0 });
+
+    const sha256 = evaluateTrainClearShadow(
+      snapshot({ queue: [entry({ pullRequest: 8, headSha: HEAD_ONE, forgeHeadSha: HEAD_LONG })] }),
+      NOW,
+    );
+    expect(candidatesOf(sha256).map((candidate) => candidate.reason)).toEqual(['head-moved']);
+  });
+
+  it('never clears an entry whose forge state is unknown', () => {
+    const unknown = evaluateTrainClearShadow(
+      snapshot({
+        queue: [
+          entry({ pullRequest: 9, forgeState: 'unknown', headSha: HEAD_ONE, forgeHeadSha: HEAD_TWO }),
+          entry({ pullRequest: 10, forgeState: 'unknown' }),
+        ],
+      }),
+      NOW,
+    );
+    expect(unknown).toEqual({
+      outcome: 'evaluated',
+      candidates: [],
+      truncated: false,
+      unknownForgeStates: 2,
+    });
+  });
+
+  it('skips a terminal entry, whatever the forge says', () => {
+    const terminal = evaluateTrainClearShadow(
+      snapshot({
+        queue: [
+          entry({ pullRequest: 11, state: 'merged', forgeState: 'merged' }),
+          entry({ pullRequest: 12, state: 'dropped', forgeState: 'closed' }),
+          entry({ pullRequest: 13, state: 'superseded', forgeState: 'unknown' }),
+        ],
+      }),
+      NOW,
+    );
+    expect(terminal).toEqual({
+      outcome: 'evaluated',
+      candidates: [],
+      truncated: false,
+      unknownForgeStates: 0,
+    });
+  });
+
+  it('keeps one candidate per key', () => {
+    const repeated = evaluateTrainClearShadow(
+      snapshot({
+        queue: [
+          entry({ pullRequest: 20, forgeState: 'closed' }),
+          entry({ pullRequest: 20, forgeState: 'closed' }),
+        ],
+      }),
+      NOW,
+    );
+    expect(candidatesOf(repeated)).toHaveLength(1);
+  });
+
+  it('cuts the candidates at the maximum and orders them by key', () => {
+    expect(TRAIN_HEALTH_FINDINGS_MAX).toBe(200);
+    const over = buildClosedQueue(250);
+    const result = evaluateTrainClearShadow(snapshot({ queue: over }), NOW);
+    expect(result.outcome).toBe('evaluated');
+    if (result.outcome !== 'evaluated') {
+      return;
+    }
+    expect(result.candidates).toHaveLength(200);
+    expect(result.truncated).toBe(true);
+    const keys = result.candidates.map((candidate) => candidate.key);
+    const everyKey = over
+      .map((queued) => `train-clear-shadow:closed:${queued.pullRequest}`)
+      .sort();
+    expect(keys).toEqual(everyKey.slice(0, 200));
+
+    const atLimit = evaluateTrainClearShadow(snapshot({ queue: buildClosedQueue(200) }), NOW);
+    expect(atLimit.outcome).toBe('evaluated');
+    if (atLimit.outcome === 'evaluated') {
+      expect(atLimit.candidates).toHaveLength(200);
+      expect(atLimit.truncated).toBe(false);
+    }
+  });
+
+  it('refuses a malformed head SHA', () => {
+    const malformed = [
+      'a'.repeat(39),
+      'A'.repeat(40),
+      'g'.repeat(40),
+      ` ${HEAD_ONE}`,
+      'a'.repeat(65),
+    ];
+    for (const headSha of malformed) {
+      expect(evaluateTrainClearShadow(
+        snapshot({ queue: [entry({ pullRequest: 14, headSha })] }),
+        NOW,
+      )).toEqual(R('invalid-snapshot'));
+      expect(evaluateTrainClearShadow(
+        snapshot({ queue: [entry({ pullRequest: 14, forgeHeadSha: headSha })] }),
+        NOW,
+      )).toEqual(R('invalid-snapshot'));
+    }
+  });
+
+  it('refuses a clock that is not a zoned ISO time and a time in the future', () => {
+    for (const nowIso of [undefined, null, 42, '2026-11-16', '2026-11-16T12:00:00']) {
+      expect(evaluateTrainClearShadow(snapshot(), nowIso)).toEqual(R('invalid-clock'));
+    }
+    expect(evaluateTrainClearShadow(
+      snapshot({ queue: [entry({ enqueuedAtIso: '2026-11-16T12:01:01.000Z' })] }),
+      NOW,
+    )).toEqual(R('invalid-clock'));
+  });
+
+  it('refuses a hostile snapshot and never throws', () => {
+    const trap = { getPrototypeOf() { throw new Error('trap'); } };
+    const hostile: unknown[] = [null, undefined, [], 'queue', new Proxy({}, trap)];
+    for (const value of hostile) {
+      expect(evaluateTrainClearShadow(value, NOW)).toEqual(R('invalid-snapshot'));
+    }
+    const queued = snapshot({ queue: [new Proxy({}, trap) as unknown as TrainHealthQueueEntry] });
+    expect(evaluateTrainClearShadow(queued, NOW)).toEqual(R('invalid-snapshot'));
+  });
+
+  it('refuses a queue longer than the bound', () => {
+    expect(evaluateTrainClearShadow(snapshot({ queue: buildClosedQueue(501) }), NOW))
+      .toEqual(R('invalid-snapshot'));
+  });
+
+  it('never runs a getter on a snapshot key', () => {
+    let calls = 0;
+    const trap: Record<string, unknown> = {};
+    Object.defineProperty(trap, 'queue', {
+      get() {
+        calls += 1;
+        return [];
+      },
+      enumerable: true,
+    });
+    expect(evaluateTrainClearShadow(trap, NOW)).toEqual(R('invalid-snapshot'));
+    expect(calls).toBe(0);
+  });
+
+  it('freezes the evaluation, its candidates and their evidence', () => {
+    const result = evaluateTrainClearShadow(
+      snapshot({ queue: [entry({ pullRequest: 21, forgeState: 'closed' })] }),
+      NOW,
+    );
+    expect(result.outcome).toBe('evaluated');
+    if (result.outcome !== 'evaluated') {
+      return;
+    }
+    expect(Object.isFrozen(result)).toBe(true);
+    expect(Object.isFrozen(result.candidates)).toBe(true);
+    for (const candidate of result.candidates) {
+      expect(Object.isFrozen(candidate)).toBe(true);
+      expect(Object.isFrozen(candidate.evidence)).toBe(true);
+    }
+  });
+
+  it('refuses a malformed head SHA in the health rules as well', () => {
+    expect(evaluateTrainHealth(
+      snapshot({ queue: [entry({ pullRequest: 22, headSha: 'nope' })] }),
+      undefined,
+      NOW,
+    )).toEqual(R('invalid-snapshot'));
+    expect(evaluateTrainHealth(
+      snapshot({ queue: [entry({ pullRequest: 22, headSha: HEAD_ONE, forgeHeadSha: HEAD_TWO })] }),
+      undefined,
+      NOW,
+    ).outcome).toBe('evaluated');
   });
 });
