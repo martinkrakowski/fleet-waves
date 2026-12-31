@@ -211,10 +211,15 @@ function rowLines(row: TailRow): readonly string[] {
 }
 
 /**
- * The lines the pane shows: every line of the newest `MAX_TAIL_EVENTS` rows.
+ * The lines the pane shows: every line of the newest `MAX_TAIL_EVENTS` rows,
+ * capped again after the expansion so a multi-line row cannot push the older
+ * lines past the same bound.
  */
 export function tailPaneLines(rows: readonly TailRow[]): readonly string[] {
-  return rows.slice(-MAX_TAIL_EVENTS).flatMap((row) => rowLines(row));
+  return rows
+    .slice(-MAX_TAIL_EVENTS)
+    .flatMap((row) => rowLines(row))
+    .slice(-MAX_TAIL_EVENTS);
 }
 
 /** The clock as an ISO time, or null when it cannot be one. */

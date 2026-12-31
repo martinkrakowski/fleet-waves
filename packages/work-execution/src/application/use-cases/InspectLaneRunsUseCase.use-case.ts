@@ -8,6 +8,7 @@
 
 import type { ParkCauses, ParkCausesReader, ParkCausesView } from '../../domain/park-causes.js';
 import { parkCausesStateOf, parkReasonHasCauses, UNREADABLE_CAUSES } from '../../domain/park-causes.js';
+import { gitFolderChangeOf } from '../../domain/git-folder-change.js';
 import { ESCALATION_REFUSAL_PARK_REASONS, escalationRefusalOf, latestParkedConductId, parkDetailCodeOf, parkLabelOf } from '../../domain/park-label.js';
 import type {
   CrashedStartView,
@@ -281,6 +282,9 @@ function parkRefusalDetailOf(record: LaneRunRecord, entries: readonly LaneRunJou
   const parked = record.parked;
   if (parked !== null && parked.reason === 'ambiguous' && parked.qualifier === 'gate') {
     return ambiguousGateParkDetail(record.runId, entries);
+  }
+  if (parked?.reason === 'gate-infrastructure') {
+    return gitFolderChangeOf(entries, record.runId);
   }
   if (parked !== null && ESCALATION_REFUSAL_PARK_REASONS.includes(parked.reason)) {
     return escalationRefusalOf(entries, record.runId);

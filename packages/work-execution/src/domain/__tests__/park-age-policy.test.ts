@@ -297,3 +297,8 @@ describe('evaluateParkAgePolicy', () => {
     expect(ids(call([run({ parkedAtIso: '2026-12-17T11:00:00.000Z' })], { maxParkedHours: 1 }))).toEqual([ID_A]);
   });
 });
+
+it('asks for a look, never a resume, at a park whose .git folder changed', () => {
+  expect(actionOf({ reason: 'gate-infrastructure', label: 'git-folder-changed' })).toBe('inspect-owner');
+  expect(actionOf({ reason: 'gate-infrastructure' })).toBe('resume');
+});

@@ -1620,7 +1620,7 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
     const stdout = await this.readAtCommit(
       worktreePath,
       headCommit,
-      ['diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', baseCommit, headCommit, '--'],
+      ['diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', baseCommit, headCommit, '--'],
       recordedHost,
     );
     return stdout === null ? null : stdout.split('\0').slice(0, -1);

@@ -1234,6 +1234,30 @@ describe('AdvanceLaneRunUseCase stop, collect and gate acts (K4-6)', () => {
     });
   });
 
+  it('a .git folder that changed during a check parks at once under its own label, and only a resume gates again', async () => {
+    const collected = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS });
+    const h = await makeHarness(runRecord(), [collected]);
+    h.setManifestVerdict('sealed');
+    await conduct(h, 'gating', NOW);
+    h.setGateAnswer({ verdict: 'unknown', reason: 'Gate predicate unknown', gitFolderChanged: 'the .git folder of the worktree changed while the command ran' });
+    expect(await advance(h)).toMatchObject({ outcome: 'acted', step: 'gate', result: 'completed', reasonCode: 'gate-run-refused' });
+    expect(await advance(h)).toEqual({ outcome: 'parked', reason: 'gate-infrastructure', qualifier: null });
+    const entries = await h.runJournal.listForRun(RUN_ID);
+    expect(parkLabelOf(entries, RUN_ID)).toBe('git-folder-changed');
+    expect(entries.find((entry) => entry.kind === 'result' && entry.key === gateKey())).toMatchObject({ detail: 'git-folder-changed-while-the-command-ran' });
+    await advance(h);
+    expect(h.gateRequests).toHaveLength(1);
+
+    const resume = new ResumeLaneRunUseCase({ runRepo: h.runRepo, runJournal: h.runJournal, newUlid: h.deps.newUlid });
+    const nowIso = '2026-10-27T10:02:00.000Z';
+    const saved = await h.runRepo.get(RUN_ID);
+    expect(await resume.requestResume({ runId: RUN_ID, via: 'cli', expectedRevision: saved?.revision, entryId: h.deps.newUlid(), nowIso })).toMatchObject({ outcome: 'resume-recorded' });
+    expect(await resume.applyPendingResume({ runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, nowIso })).toMatchObject({ outcome: 'resumed' });
+    h.setGateAnswer({ verdict: 'passed' });
+    expect(await advance(h, { nowIso })).toMatchObject({ outcome: 'acted', step: 'gate', reasonCode: 'gate-passed' });
+    expect(h.gateRequests).toMatchObject([{}, { gateRun: 1 }]);
+  });
+
   it('test 8f (ASYNC-GATE): a pending gate waits without a result, and each later advance reconciles the same key until the verdict', async () => {
     const collected = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS });
     const h = await makeHarness(runRecord(), [collected]);
