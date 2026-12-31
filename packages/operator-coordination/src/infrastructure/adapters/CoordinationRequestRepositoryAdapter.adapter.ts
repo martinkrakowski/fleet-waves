@@ -19,13 +19,25 @@ import type { CoordinationRequestRecord } from '../../domain/coordination-record
 import { CoordinationRequest } from '../../domain/entities/CoordinationRequest.js';
 import { CoordinationRequestRevisionConflictError } from '../../application/ports/out/CoordinationRequestRepositoryPort.out-port.js';
 import type { CoordinationRequestRepositoryPort } from '../../application/ports/out/CoordinationRequestRepositoryPort.out-port.js';
-import { withFileLock, writeJsonAtomically } from './file-store.js';
+import { assertStoreWritable, withFileLock, writeJsonAtomically } from './file-store.js';
 import { readRecordList } from './record-list-store.js';
 
 export interface CoordinationRequestRepositoryAdapterOptions {
   /** When set, requests are persisted here and reloaded on first use. */
   readonly stateDir?: string;
   readonly fileName?: string;
+  /**
+   * Read-only: nothing is ever written, locked, created or quarantined. An unreadable file throws
+   * `StateFileUnreadableReadOnlyError` and every save is refused.
+   */
+  readonly readOnly?: boolean;
+}
+
+/** One listing together with whether there was a store file to read. */
+export interface CoordinationRequestStoreRead {
+  /** `absent`: no request was ever saved here (or the adapter keeps its requests in memory). */
+  readonly store: 'present' | 'absent';
+  readonly records: readonly CoordinationRequestRecord[];
 }
 
 const DEFAULT_FILE_NAME = 'coordination-requests.json';
@@ -80,6 +92,7 @@ export class CoordinationRequestRepositoryAdapter implements CoordinationRequest
   constructor(private readonly options: CoordinationRequestRepositoryAdapterOptions = {}) {}
 
   async saveRequest(record: CoordinationRequestRecord): Promise<void> {
+    assertStoreWritable(this.options.readOnly === true, 'CoordinationRequestRepositoryAdapter');
     const target = this.statePath;
     if (target === null) {
       const validated = CoordinationRequest.fromRecord(record).toRecord();
@@ -136,21 +149,22 @@ export class CoordinationRequestRepositoryAdapter implements CoordinationRequest
   }
 
   async listRequests(projectId?: string): Promise<readonly CoordinationRequestRecord[]> {
+    return (await this.readRequests(projectId)).records;
+  }
+
+  /** `listRequests`, naming a missing store file so that it never passes for an empty list. */
+  async readRequests(projectId?: string): Promise<CoordinationRequestStoreRead> {
     const target = this.statePath;
     const wanted =
       typeof projectId === 'string' && projectId.trim().length > 0 ? projectId.trim() : undefined;
-    if (target === null) {
-      return [...this.inMemoryRequests.values()]
-        .filter((record) => wanted === undefined || record.projectId === wanted)
-        .sort((left, right) =>
-          left.createdAtIso === right.createdAtIso
-            ? left.id.localeCompare(right.id)
-            : left.createdAtIso.localeCompare(right.createdAtIso),
-        )
-        .map(copy);
-    }
-    const records = await this.readRecordsFromDisk(target);
-    return [...records.values()]
+    let store: CoordinationRequestStoreRead['store'] = target === null ? 'absent' : 'present';
+    const stored =
+      target === null
+        ? this.inMemoryRequests
+        : await this.readRecordsFromDisk(target, () => {
+            store = 'absent';
+          });
+    const records = [...stored.values()]
       .filter((record) => wanted === undefined || record.projectId === wanted)
       .sort((left, right) =>
         left.createdAtIso === right.createdAtIso
@@ -158,6 +172,7 @@ export class CoordinationRequestRepositoryAdapter implements CoordinationRequest
           : left.createdAtIso.localeCompare(right.createdAtIso),
       )
       .map(copy);
+    return { store, records };
   }
 
   private reindexGrant(record: CoordinationRequestRecord): void {
@@ -183,11 +198,16 @@ export class CoordinationRequestRepositoryAdapter implements CoordinationRequest
     return join(stateDir, name);
   }
 
-  private async readRecordsFromDisk(path: string): Promise<Map<string, CoordinationRequestRecord>> {
+  private async readRecordsFromDisk(
+    path: string,
+    onAbsent?: () => void,
+  ): Promise<Map<string, CoordinationRequestRecord>> {
     const records = await readRecordList(
       path,
       'CoordinationRequestRepositoryAdapter',
       parseCoordinationRequestStateRecord,
+      this.options.readOnly === true,
+      onAbsent,
     );
     const map = new Map<string, CoordinationRequestRecord>();
     for (const record of records) {
