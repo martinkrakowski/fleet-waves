@@ -104,7 +104,7 @@ import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { DetachedGateJobs, gateJobKeyHash, type BatchJobStatusResult, type DetachedPollRequest, type DetachedPollResult } from './DetachedGateJobs.helper.js';
 import type { DetachedGateJobsOptions } from './DetachedGateJobs.helper.js';
 import { SEQUENCE_DEADLINE_SLACK_SECONDS, sequenceSupervisorRef } from './GateSequence.helper.js';
-import { RECORDED_OBJECTS_GIT_ENV_VARS } from './GitClonePinning.helper.js';
+import { RECORDED_OBJECTS_GIT_ENV_VARS, ownRepositoryIsReadable } from './GitClonePinning.helper.js';
 import { hostVerbsOf } from './HostVerbs.helper.js';
 import type { GateJobRecord } from '../../application/ports/out/GatePredicatePort.out-port.js';
 
@@ -3431,6 +3431,11 @@ export class GatePredicateAdapter implements GatePredicatePort {
 
     if (!COMMIT_PATTERN.test(base) || !COMMIT_PATTERN.test(candidateHeadSha)) {
       return fail('invalid base or candidate commit');
+    }
+
+    // The status below reads the files with the settings of the folder, which are the lane's when the repository is.
+    if (request.laneFolder === 'own' && !(await ownRepositoryIsReadable(executor, request.worktreePath, GIT_TIMEOUT_MS))) {
+      return unknown('the lane repository could not be read safely');
     }
 
     const revParse = await this.runGit(executor, request.worktreePath, ['rev-parse', 'HEAD']);

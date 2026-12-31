@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgyEditTransferAdapter } from '../AgyEditTransferAdapter.adapter.js';
 import { AttemptArtifactAdapter } from '../AttemptArtifactAdapter.adapter.js';
 import { AttemptReviewLocator } from '../AttemptReviewLocator.helper.js';
+import { GatePredicateAdapter } from '../GatePredicateAdapter.adapter.js';
 import { ownRepositoryIsReadable } from '../GitClonePinning.helper.js';
 import { LaneDiffCheckAdapter } from '../LaneDiffCheckAdapter.adapter.js';
 import { LaneEditSaveAdapter } from '../LaneEditSaveAdapter.adapter.js';
@@ -147,6 +148,13 @@ const locate = (l: Lane) => new AttemptReviewLocator({
 }).locate('attempt-1');
 const artifacts = () => new AttemptArtifactAdapter({ executorForRecordedHost: executorForHost.executorForRecordedHost } as never);
 const diffRequest = (l: Lane) => ({ worktreePath: l.lane, laneFolder: 'own' as const, baseCommit: l.base, allowedPathPrefixes: ['one'] });
+const gate = async (l: Lane) => {
+  const answer = await new GatePredicateAdapter({ executorForRecordedHost: executorForHost.executorForRecordedHost }).evaluateGatePredicates({
+    attemptId: 'attempt-1', worktreePath: l.lane, laneFolder: 'own', runner: null, baseCommit: l.base, candidateHeadSha: l.head,
+    allowedPathPrefixes: ['one'], spec: { commitRequired: true, diffCheck: true, commands: [{ argv: ['true'] }] },
+  });
+  return answer.outcome === 'evaluated' ? answer.results.find(({ kind }) => kind === 'commit') : answer;
+};
 const transfer = (l: Lane) => {
   mkdirSync(path.join(l.root, 'temp'), { recursive: true });
   mkdirSync(path.join(l.root, 'agy'), { recursive: true });
@@ -193,6 +201,7 @@ const PLACES: Record<string, (l: Lane) => Promise<unknown>> = {
     ...place(l), attemptId: 'attempt-1', baseCommit: l.base, expectedArtifactPaths: ['one'], completionReceipt: { attemptId: 'attempt-1' } as never,
   }),
   'the reads of a review': async (l) => { const at = await locate(l); return [await at.readHead(), await at.readStatus()]; },
+  'the commit check of the gate': gate,
   'sending an edit-only lane': (l) => transfer(l).seed({ homeWorktreePath: l.lane, laneFolder: 'own', containerPath: path.join(l.root, 'agy', 'a'.repeat(32)) }),
 };
 
@@ -279,6 +288,15 @@ describe('settings of a lane repository', () => {
     expect(await check(undefined)).toMatchObject({ outcome: 'findings', findings: [{ path: 'one', rule: 'outside-allowed-paths' }] });
   });
 
+  it('passes the commit check of the gate for a clean lane, and leaves it open when the settings are not trusted', async () => {
+    const lane = await laneWith('aliases');
+    git(lane.lane, 'checkout', '-f', 'HEAD', '--', '.');
+    expect(await gate(lane)).toMatchObject({ verdict: 'pass' });
+    git(lane.lane, 'config', 'filter.x.clean', `echo x >> ${lane.mark}; cat`);
+    expect(await gate(lane)).toMatchObject({ verdict: 'unknown', detail: 'the lane repository could not be read safely' });
+    expect(existsSync(lane.mark)).toBe(false);
+  });
+
   it('gives no answer for a lane that has no git folder in its place', async () => {
     const lane = await laneWith('aliases');
     setGitFolderAside(lane);
@@ -286,6 +304,7 @@ describe('settings of a lane repository', () => {
       expect(await PLACES[name]!(lane), name).toMatchObject({ outcome: 'error' });
     }
     expect(await PLACES['the reads of a review']!(lane)).toEqual([null, null]);
+    expect(await gate(lane)).toMatchObject({ verdict: 'unknown' });
     expect(await PLACES['sending an edit-only lane']!(lane)).toEqual({ status: 'refused', reason: 'home-unreadable' });
   });
 });
