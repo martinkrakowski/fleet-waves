@@ -15,6 +15,8 @@ import * as path from 'node:path';
 import {
   DAEMON_SERVICE_UNIT_KEY,
   DAEMON_TIMER_UNIT_KEY,
+  DRIVER_SERVICE_UNIT_KEY,
+  DRIVER_TIMER_UNIT_KEY,
   SHADOW_INTAKE_SERVICE_UNIT_KEY,
   SHADOW_INTAKE_TIMER_UNIT_KEY,
   SHADOW_RECORD_DAY_SERVICE_UNIT_KEY,
@@ -41,6 +43,21 @@ export class SystemdUserSchedulerAdapter implements DaemonSchedulerPort {
   async read(input: DaemonSchedulerRendered): Promise<DaemonSchedulerReadResult> {
     if (!(await isUsableUnitDir(this.options.unitDir))) {
       return unreadableAll(input);
+    }
+    if (input.unit === 'driver') {
+      // The driver pass reads only its own pair, never the daemon or shadow
+      // unit files.
+      const service = await readUnit(
+        this.options.unitDir,
+        DRIVER_SERVICE_UNIT_KEY,
+        input.service,
+      );
+      const timer = await readUnit(
+        this.options.unitDir,
+        DRIVER_TIMER_UNIT_KEY,
+        input.timer,
+      );
+      return { service, timer };
     }
     const service = await readUnit(
       this.options.unitDir,
@@ -98,6 +115,21 @@ export class SystemdUserSchedulerAdapter implements DaemonSchedulerPort {
     if (!(await isUsableUnitDir(this.options.unitDir))) {
       return unreadableAll(input);
     }
+    if (input.unit === 'driver') {
+      // The driver pass writes only its own pair, never the daemon or shadow
+      // unit files.
+      const service = await writeUnit(
+        this.options.unitDir,
+        DRIVER_SERVICE_UNIT_KEY,
+        input.service,
+      );
+      const timer = await writeUnit(
+        this.options.unitDir,
+        DRIVER_TIMER_UNIT_KEY,
+        input.timer,
+      );
+      return { service, timer };
+    }
     const service = await writeUnit(
       this.options.unitDir,
       DAEMON_SERVICE_UNIT_KEY,
@@ -150,14 +182,31 @@ export class SystemdUserSchedulerAdapter implements DaemonSchedulerPort {
     };
   }
 
-  async remove(): Promise<DaemonSchedulerRemoveResult> {
+  async remove(
+    unit?: 'daemon' | 'driver',
+  ): Promise<DaemonSchedulerRemoveResult> {
     if (!(await isUsableUnitDir(this.options.unitDir))) {
-      return {
-        service: 'unreadable',
-        timer: 'unreadable',
-        shadowIntake: { service: 'unreadable', timer: 'unreadable' },
-        shadowRecordDay: { service: 'unreadable', timer: 'unreadable' },
-      };
+      return unit === 'driver'
+        ? { service: 'unreadable', timer: 'unreadable' }
+        : {
+            service: 'unreadable',
+            timer: 'unreadable',
+            shadowIntake: { service: 'unreadable', timer: 'unreadable' },
+            shadowRecordDay: { service: 'unreadable', timer: 'unreadable' },
+          };
+    }
+    if (unit === 'driver') {
+      // The driver pass removes only its own pair, never the daemon or shadow
+      // unit files — and never a hand-written `fleet-v2-driver.service`.
+      const service = await removeUnit(
+        this.options.unitDir,
+        DRIVER_SERVICE_UNIT_KEY,
+      );
+      const timer = await removeUnit(
+        this.options.unitDir,
+        DRIVER_TIMER_UNIT_KEY,
+      );
+      return { service, timer };
     }
     const service = await removeUnit(
       this.options.unitDir,

@@ -10,6 +10,8 @@
 import {
   DAEMON_SERVICE_UNIT_KEY,
   DAEMON_TIMER_UNIT_KEY,
+  DRIVER_SERVICE_UNIT_KEY,
+  DRIVER_TIMER_UNIT_KEY,
   SHADOW_INTAKE_SERVICE_UNIT_KEY,
   SHADOW_INTAKE_TIMER_UNIT_KEY,
   SHADOW_RECORD_DAY_SERVICE_UNIT_KEY,
@@ -60,6 +62,30 @@ Description=Fleet v2 daemon tick timer
 
 [Timer]
 Unit=fleet-v2-daemon.service
+OnActiveSec=60s
+OnUnitActiveSec=60s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+`;
+
+export const DRIVER_SERVICE_TEMPLATE = `[Unit]
+Description=Fleet v2 conductor driver pass
+
+[Service]
+Type=oneshot
+ExecStart={{nodePath}} {{cliPath}} --state-dir {{stateDir}} conductor run --live
+Environment=FLEET_STATE_DIR={{stateDir}}
+Environment=FLEET_INSTALLATION_FILE={{installationFile}}
+Nice=5
+`;
+
+export const DRIVER_TIMER_TEMPLATE = `[Unit]
+Description=Fleet v2 conductor driver timer
+
+[Timer]
+Unit=fleet-v2-driver-pass.service
 OnActiveSec=60s
 OnUnitActiveSec=60s
 AccuracySec=1s
@@ -263,8 +289,27 @@ export function renderDaemonUnits(
   return { service, timer: DAEMON_TIMER_TEMPLATE };
 }
 
+/** Substitute the four placeholders of the validated `daemon` section for the driver pass. */
+export function renderDriverUnits(
+  facts: ManageDaemonSchedulerRequest['daemon'],
+): RenderedDaemonUnits {
+  // The same function-replacement rule as the daemon units: values stay
+  // literal and `GetSubstitution` never runs.
+  const service = DRIVER_SERVICE_TEMPLATE
+    .replaceAll('{{nodePath}}', () => facts.nodePath)
+    .replaceAll('{{cliPath}}', () => facts.cliPath)
+    .replaceAll('{{stateDir}}', () => facts.stateDir)
+    .replaceAll('{{installationFile}}', () => facts.installationFile);
+  return { service, timer: DRIVER_TIMER_TEMPLATE };
+}
+
 const INSTALL_OPERATOR_LINES: readonly string[] = [
   'enable: systemctl --user enable fleet-v2-daemon.timer',
+  'linger: loginctl enable-linger',
+];
+
+export const DRIVER_INSTALL_OPERATOR_LINES: readonly string[] = [
+  'enable: systemctl --user enable fleet-v2-driver-pass.timer',
   'linger: loginctl enable-linger',
 ];
 
@@ -299,6 +344,11 @@ export class ManageDaemonSchedulerUseCase implements ManageDaemonSchedulerPort {
   async execute(
     request: ManageDaemonSchedulerRequest,
   ): Promise<ManageDaemonSchedulerResult> {
+    // The driver pass is a pair of its own: it never validates or renders the
+    // shadow units, and never touches the daemon pair's keys.
+    if (request.unit === 'driver') {
+      return this.executeDriver(request);
+    }
     const shadow =
       request.daemon.shadow !== undefined
         ? readShadowSchedulerConfig(request.daemon.shadow)
@@ -387,6 +437,46 @@ export class ManageDaemonSchedulerUseCase implements ManageDaemonSchedulerPort {
   }
 
   /**
+   * The `driver` branch: the same three actions against the oneshot
+   * `fleet-v2-driver-pass` pair only, with install-only operator lines.
+   */
+  private async executeDriver(
+    request: ManageDaemonSchedulerRequest,
+  ): Promise<ManageDaemonSchedulerResult> {
+    const portInput = {
+      ...renderDriverUnits(request.daemon),
+      unit: 'driver' as const,
+    };
+    if (request.action === 'install') {
+      if (request.apply) {
+        const result = await this.safeWrite(portInput);
+        return {
+          units: driverUnitLines(result),
+          operatorLines: DRIVER_INSTALL_OPERATOR_LINES,
+        };
+      }
+      const result = await this.safeRead(portInput);
+      return {
+        units: driverUnitLines(result, installDryRunCode),
+        operatorLines: DRIVER_INSTALL_OPERATOR_LINES,
+      };
+    }
+    if (request.action === 'show') {
+      const result = await this.safeRead(portInput);
+      return { units: driverUnitLines(result), operatorLines: null };
+    }
+    if (request.apply) {
+      const result = await this.safeRemove('driver');
+      return { units: driverUnitLines(result), operatorLines: null };
+    }
+    const result = await this.safeRead(portInput);
+    return {
+      units: driverUnitLines(result, uninstallDryRunCode),
+      operatorLines: null,
+    };
+  }
+
+  /**
    * A port rejection or a missing port method is a typed `'unreadable'` for
    * every affected unit, never a thrown error and never unknown-as-success.
    */
@@ -416,24 +506,47 @@ export class ManageDaemonSchedulerUseCase implements ManageDaemonSchedulerPort {
     }
   }
 
-  private async safeRemove(): Promise<
-    Awaited<ReturnType<DaemonSchedulerPort['remove']>>
-  > {
-    const allUnreadable = {
-      service: 'unreadable',
-      timer: 'unreadable',
-      shadowIntake: { service: 'unreadable', timer: 'unreadable' },
-      shadowRecordDay: { service: 'unreadable', timer: 'unreadable' },
-    } as const;
+  private async safeRemove(
+    unit?: 'daemon' | 'driver',
+  ): Promise<Awaited<ReturnType<DaemonSchedulerPort['remove']>>> {
+    const allUnreadable =
+      unit === 'driver'
+        ? ({ service: 'unreadable', timer: 'unreadable' } as const)
+        : {
+            service: 'unreadable',
+            timer: 'unreadable',
+            shadowIntake: { service: 'unreadable', timer: 'unreadable' },
+            shadowRecordDay: { service: 'unreadable', timer: 'unreadable' },
+          } as const;
     if (typeof this.deps.scheduler.remove !== 'function') {
       return allUnreadable;
     }
     try {
-      return await this.deps.scheduler.remove();
+      return await this.deps.scheduler.remove(unit);
     } catch {
       return allUnreadable;
     }
   }
+}
+
+/** The driver pair's two lines, keyed by the fixed driver unit keys. */
+function driverUnitLines(
+  result: {
+    readonly service: string;
+    readonly timer: string;
+  },
+  map?: (code: string) => string,
+): ManageDaemonSchedulerUnitLine[] {
+  return [
+    {
+      key: DRIVER_SERVICE_UNIT_KEY,
+      code: map ? map(result.service) : result.service,
+    },
+    {
+      key: DRIVER_TIMER_UNIT_KEY,
+      code: map ? map(result.timer) : result.timer,
+    },
+  ];
 }
 
 /** Map a rendered input to the all-unreadable result of its own shape. */

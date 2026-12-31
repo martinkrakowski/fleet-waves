@@ -15,6 +15,8 @@ import { afterAll, describe, expect, it, vi } from 'vitest';
 import {
   DAEMON_SERVICE_UNIT_KEY,
   DAEMON_TIMER_UNIT_KEY,
+  DRIVER_SERVICE_UNIT_KEY,
+  DRIVER_TIMER_UNIT_KEY,
   SHADOW_INTAKE_SERVICE_UNIT_KEY,
   SHADOW_INTAKE_TIMER_UNIT_KEY,
   SHADOW_RECORD_DAY_SERVICE_UNIT_KEY,
@@ -388,5 +390,56 @@ describe('SystemdUserSchedulerAdapter', () => {
     });
     expect(existsSync(path.join(dir, SHADOW_RECORD_DAY_SERVICE_UNIT_KEY))).toBe(false);
     expect(existsSync(path.join(dir, SHADOW_RECORD_DAY_TIMER_UNIT_KEY))).toBe(false);
+  });
+
+  it('writes, reads, and removes driver units without touching daemon or shadow unit files', async () => {
+    const dir = makeTempDir();
+    // A hand-written unit from before this change shares the folder.
+    const handWrittenPath = path.join(dir, 'fleet-v2-driver.service');
+    writeFileSync(handWrittenPath, 'hand-written\n', 'utf8');
+    const adapter = new SystemdUserSchedulerAdapter({ unitDir: dir });
+    // Write the daemon units through the default path first.
+    await expect(
+      adapter.write({ service: SERVICE_TEXT, timer: TIMER_TEXT }),
+    ).resolves.toEqual({ service: 'written', timer: 'written' });
+    // Write the driver pair with unit: 'driver'.
+    await expect(
+      adapter.write({
+        service: SERVICE_TEXT,
+        timer: TIMER_TEXT,
+        unit: 'driver',
+      }),
+    ).resolves.toEqual({ service: 'written', timer: 'written' });
+    expect(
+      readFileSync(path.join(dir, DRIVER_SERVICE_UNIT_KEY), 'utf8'),
+    ).toBe(SERVICE_TEXT);
+    expect(readFileSync(handWrittenPath, 'utf8')).toBe('hand-written\n');
+    await expect(
+      adapter.read({ service: SERVICE_TEXT, timer: TIMER_TEXT, unit: 'driver' }),
+    ).resolves.toEqual({ service: 'unchanged', timer: 'unchanged' });
+    expect(readFileSync(handWrittenPath, 'utf8')).toBe('hand-written\n');
+    // Removing the driver pair leaves the daemon units alone.
+    await expect(adapter.remove('driver')).resolves.toEqual({
+      service: 'absent',
+      timer: 'absent',
+    });
+    expect(existsSync(path.join(dir, DRIVER_SERVICE_UNIT_KEY))).toBe(false);
+    expect(existsSync(path.join(dir, DRIVER_TIMER_UNIT_KEY))).toBe(false);
+    expect(existsSync(path.join(dir, DAEMON_SERVICE_UNIT_KEY))).toBe(true);
+    expect(existsSync(path.join(dir, DAEMON_TIMER_UNIT_KEY))).toBe(true);
+    expect(readFileSync(handWrittenPath, 'utf8')).toBe('hand-written\n');
+    // A remove without an argument never touches the driver pair or the
+    // hand-written unit, even when the pair exists again.
+    writeFileSync(path.join(dir, DRIVER_SERVICE_UNIT_KEY), SERVICE_TEXT, 'utf8');
+    writeFileSync(path.join(dir, DRIVER_TIMER_UNIT_KEY), TIMER_TEXT, 'utf8');
+    await expect(adapter.remove()).resolves.toEqual({
+      service: 'absent',
+      timer: 'absent',
+      shadowIntake: { service: 'absent', timer: 'absent' },
+      shadowRecordDay: { service: 'absent', timer: 'absent' },
+    });
+    expect(existsSync(path.join(dir, DRIVER_SERVICE_UNIT_KEY))).toBe(true);
+    expect(existsSync(path.join(dir, DRIVER_TIMER_UNIT_KEY))).toBe(true);
+    expect(readFileSync(handWrittenPath, 'utf8')).toBe('hand-written\n');
   });
 });

@@ -8,6 +8,8 @@ import { containsSecretShape } from '@fleet/shared';
 import {
   DAEMON_SERVICE_TEMPLATE,
   DAEMON_TIMER_TEMPLATE,
+  DRIVER_INSTALL_OPERATOR_LINES,
+  DRIVER_TIMER_TEMPLATE,
   ManageDaemonSchedulerUseCase,
   SHADOW_INTAKE_SERVICE_TEMPLATE,
   SHADOW_INTAKE_TIMER_TEMPLATE,
@@ -16,12 +18,15 @@ import {
   MAX_SHADOW_CONFIG_VALUE_LENGTH,
   readShadowSchedulerConfig,
   renderDaemonUnits,
+  renderDriverUnits,
   renderShadowIntakeUnits,
   renderShadowRecordDayUnits,
 } from '../ManageDaemonSchedulerUseCase.use-case.js';
 import {
   DAEMON_SERVICE_UNIT_KEY,
   DAEMON_TIMER_UNIT_KEY,
+  DRIVER_SERVICE_UNIT_KEY,
+  DRIVER_TIMER_UNIT_KEY,
   SHADOW_INTAKE_SERVICE_UNIT_KEY,
   SHADOW_INTAKE_TIMER_UNIT_KEY,
   SHADOW_RECORD_DAY_SERVICE_UNIT_KEY,
@@ -852,5 +857,163 @@ describe('ManageDaemonSchedulerUseCase shadow intake (OD7a1)', () => {
       'unreadable',
       'unreadable',
     ]);
+  });
+});
+
+describe('ManageDaemonSchedulerUseCase driver units', () => {
+  it('renders the oneshot driver service and timer units without embedding extra environment values', () => {
+    const rendered = renderDriverUnits(FACTS);
+    expect(rendered.service).toBe(
+      [
+        '[Unit]',
+        'Description=Fleet v2 conductor driver pass',
+        '',
+        '[Service]',
+        'Type=oneshot',
+        'ExecStart=/srv/fleet/node/bin/node /srv/fleet/cli/fleet-v2.mjs --state-dir /srv/fleet/state conductor run --live',
+        'Environment=FLEET_STATE_DIR=/srv/fleet/state',
+        'Environment=FLEET_INSTALLATION_FILE=/srv/fleet/fleet.json',
+        'Nice=5',
+        '',
+      ].join('\n'),
+    );
+    expect(rendered.timer).toBe(
+      [
+        '[Unit]',
+        'Description=Fleet v2 conductor driver timer',
+        '',
+        '[Timer]',
+        'Unit=fleet-v2-driver-pass.service',
+        'OnActiveSec=60s',
+        'OnUnitActiveSec=60s',
+        'AccuracySec=1s',
+        '',
+        '[Install]',
+        'WantedBy=timers.target',
+        '',
+      ].join('\n'),
+    );
+    expect(rendered.service).toContain('Type=oneshot');
+    expect(rendered.service).toContain('conductor run --live');
+    expect(rendered.timer).toContain('OnActiveSec=60s');
+    expect(rendered.timer).toContain('OnUnitActiveSec=60s');
+    expect(rendered.timer).not.toContain('Persistent=true');
+    expect(rendered.timer).not.toContain('OnBootSec=');
+    // The timer template carries no Persistent and no OnBootSec.
+    expect(DRIVER_TIMER_TEMPLATE).not.toContain('Persistent=');
+    // No process.env value appears anywhere in the rendered text.
+    process.env['FLEET_TEST_DRIVER_ARB'] = 'arbitrary-env-value-9';
+    try {
+      const withEnv = renderDriverUnits(FACTS);
+      expect(withEnv.service).not.toContain('arbitrary-env-value-9');
+      expect(withEnv.timer).not.toContain('arbitrary-env-value-9');
+      // Only the two declared Environment= lines appear.
+      const environmentLines = withEnv.service
+        .split('\n')
+        .filter((line) => line.startsWith('Environment='));
+      expect(environmentLines).toEqual([
+        'Environment=FLEET_STATE_DIR=/srv/fleet/state',
+        'Environment=FLEET_INSTALLATION_FILE=/srv/fleet/fleet.json',
+      ]);
+      expect(
+        withEnv.timer.split('\n').filter((line) => line.startsWith('Environment=')),
+      ).toEqual([]);
+    } finally {
+      delete process.env['FLEET_TEST_DRIVER_ARB'];
+    }
+  });
+
+  it('handles install, show, and uninstall for unit driver with keys only and install-only operator lines', async () => {
+    // install dry-run
+    const dryRun = new ManageDaemonSchedulerUseCase({
+      scheduler: fakeScheduler({
+        read: { service: 'absent', timer: 'differs' },
+      }).scheduler,
+    });
+    const dryResult = await dryRun.execute({
+      action: 'install',
+      apply: false,
+      unit: 'driver',
+      daemon: FACTS,
+    });
+    expect(dryResult.units).toEqual([
+      { key: DRIVER_SERVICE_UNIT_KEY, code: 'would-write' },
+      { key: DRIVER_TIMER_UNIT_KEY, code: 'would-write' },
+    ]);
+    expect(dryResult.operatorLines).toEqual([
+      'enable: systemctl --user enable fleet-v2-driver-pass.timer',
+      'linger: loginctl enable-linger',
+    ]);
+    // install apply
+    const applyCase = new ManageDaemonSchedulerUseCase({
+      scheduler: fakeScheduler({
+        write: { service: 'written', timer: 'written' },
+      }).scheduler,
+    });
+    const applyResult = await applyCase.execute({
+      action: 'install',
+      apply: true,
+      unit: 'driver',
+      daemon: FACTS,
+    });
+    expect(applyResult.units).toEqual([
+      { key: DRIVER_SERVICE_UNIT_KEY, code: 'written' },
+      { key: DRIVER_TIMER_UNIT_KEY, code: 'written' },
+    ]);
+    expect(applyResult.operatorLines).toEqual(DRIVER_INSTALL_OPERATOR_LINES);
+    expect(DRIVER_INSTALL_OPERATOR_LINES.join('\n')).toContain(
+      'fleet-v2-driver-pass.timer',
+    );
+    // show
+    const showCase = new ManageDaemonSchedulerUseCase({
+      scheduler: fakeScheduler({
+        read: { service: 'unchanged', timer: 'unchanged' },
+      }).scheduler,
+    });
+    const showResult = await showCase.execute({
+      action: 'show',
+      apply: false,
+      unit: 'driver',
+      daemon: FACTS,
+    });
+    expect(showResult.units).toEqual([
+      { key: DRIVER_SERVICE_UNIT_KEY, code: 'unchanged' },
+      { key: DRIVER_TIMER_UNIT_KEY, code: 'unchanged' },
+    ]);
+    expect(showResult.operatorLines).toBeNull();
+    // uninstall dry-run
+    const uninstallDry = new ManageDaemonSchedulerUseCase({
+      scheduler: fakeScheduler({
+        read: { service: 'unchanged', timer: 'absent' },
+      }).scheduler,
+    });
+    const uninstallDryResult = await uninstallDry.execute({
+      action: 'uninstall',
+      apply: false,
+      unit: 'driver',
+      daemon: FACTS,
+    });
+    expect(uninstallDryResult.units).toEqual([
+      { key: DRIVER_SERVICE_UNIT_KEY, code: 'would-remove' },
+      { key: DRIVER_TIMER_UNIT_KEY, code: 'absent' },
+    ]);
+    expect(uninstallDryResult.operatorLines).toBeNull();
+    // uninstall apply
+    const uninstallApply = new ManageDaemonSchedulerUseCase({
+      scheduler: fakeScheduler({
+        remove: { service: 'absent', timer: 'absent' },
+      }).scheduler,
+    });
+    const uninstallApplyResult = await uninstallApply.execute({
+      action: 'uninstall',
+      apply: true,
+      unit: 'driver',
+      daemon: FACTS,
+    });
+    expect(uninstallApplyResult.units).toEqual([
+      { key: DRIVER_SERVICE_UNIT_KEY, code: 'absent' },
+      { key: DRIVER_TIMER_UNIT_KEY, code: 'absent' },
+    ]);
+    expect(uninstallApplyResult.operatorLines).toBeNull();
   });
 });
