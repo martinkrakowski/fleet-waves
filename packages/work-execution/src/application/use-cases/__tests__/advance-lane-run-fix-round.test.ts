@@ -2460,6 +2460,9 @@ async function refusedFixHarness(collectReason: LaneRunResultReasonCode | null):
   return harness;
 }
 
+/** The newer base of the later attempt: neither the first attempt's base nor any collected head. */
+const LATER_BASE = '2'.repeat(40);
+
 /** A second, later attempt with its own base and head (the run's prior with artifacts). */
 function laterCollectedAttempt(): AttemptRecord {
   const handoverProse = `# Handover\n\n1. fix the thing\n\n${ORIGINAL_BRIEF_MARKER}\n\n## Original brief (task reference; the numbered items above take priority)\n\n${DEFAULT_PROSE}`;
@@ -2469,7 +2472,7 @@ function laterCollectedAttempt(): AttemptRecord {
     kind: 'fix',
     fixNumber: 1,
     priorAttemptId: 'attempt-example-1',
-    baseCommit: '1'.repeat(40),
+    baseCommit: LATER_BASE,
     briefDigest: simpleDeterministicHexDigest(handoverProse + '\n' + FULL_MANIFEST_JSON),
   };
 }
@@ -2616,7 +2619,7 @@ describe('AdvanceLaneRunUseCase fix-round prepare scopes review findings (KF-33a
     expect(record?.attemptIds).toEqual(['attempt-example-1']);
   });
 
-  it('f) the call uses the FIRST attempt\'s baseCommit, the prior\'s head and the prior\'s recorded host', async () => {
+  it('f) the call uses the prior\'s own baseCommit, the prior\'s head and the prior\'s recorded host', async () => {
     const harness = await makeHarness(runRecord({ attemptIds: ['attempt-example-1', 'attempt-example-2'] }), [
       collectedAttempt(),
       laterCollectedAttempt(),
@@ -2636,11 +2639,11 @@ describe('AdvanceLaneRunUseCase fix-round prepare scopes review findings (KF-33a
       result: 'completed',
       reasonCode: 'prepared',
     });
-    // The lane base is the FIRST record's baseCommit (never the prior's own
-    // base, which a fix attempt's record is not), the head is the prior's
-    // collected head, and the host is the prior's recorded runner.
+    // The base is the prior's own baseCommit (never the first attempt's, which
+    // is older here), the head is the prior's collected head, and the host is
+    // the prior's recorded runner.
     expect(harness.changedPathReads).toEqual([
-      { worktreePath: WORKTREE, baseCommit: COMMIT_A, headCommit: '1'.repeat(40), recordedHost: CONDUCTED_RUNNER },
+      { worktreePath: WORKTREE, baseCommit: LATER_BASE, headCommit: '1'.repeat(40), recordedHost: CONDUCTED_RUNNER },
     ]);
     expect(harness.fixRequests[0]?.priorAttemptId).toBe('attempt-example-2');
   });
