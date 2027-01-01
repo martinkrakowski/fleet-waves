@@ -209,6 +209,15 @@
   },
   {
     "method": "POST",
+    "path": "/v1/killall",
+    "envelope": [
+      "operationId",
+      "code",
+      "result"
+    ]
+  },
+  {
+    "method": "POST",
     "path": "/v1/knowledge/[id]/disposition",
     "envelope": [
       "operationId",

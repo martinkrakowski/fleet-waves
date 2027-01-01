@@ -4360,9 +4360,13 @@ describe('AdvanceLaneRunUseCase code-review at round >= 1 is scoped to the fix (
     { findingId: 'rcpt-prior:f-2', severity: 'minor', summary: 'old style note', filePath: 'src/a.ts', line: 9 },
   ];
 
+  /** The one base all attempts of these runs share; it is never a collected head. */
+  const SHARED_BASE = 'd'.repeat(40);
+
   function fixAttempt(): AttemptRecord {
     return {
       ...collectedAttempt(COMMIT_B),
+      baseCommit: SHARED_BASE,
       id: FIX_ATTEMPT_ID,
       kind: 'fix',
       fixNumber: 1,
@@ -4395,7 +4399,7 @@ describe('AdvanceLaneRunUseCase code-review at round >= 1 is scoped to the fix (
   ): Promise<{ harness: Harness; recorded: RecordOutOfScopeRequest[] }> {
     const harness = await makeHarness(
       runRecord({ round: 1, attemptIds: ['attempt-example-1', FIX_ATTEMPT_ID] }),
-      [{ ...collectedAttempt(COMMIT_A), baseCommit: 'd'.repeat(40) }, fixAttempt()],
+      [{ ...collectedAttempt(COMMIT_A), baseCommit: SHARED_BASE }, fixAttempt()],
     );
     await conduct(harness, 'code-review', NOW);
     const recorded: RecordOutOfScopeRequest[] = [];
@@ -4952,10 +4956,10 @@ describe('AdvanceLaneRunUseCase code-review at round >= 1 is scoped to the fix (
       atB: readonly ReviewRequestFinding[],
       options: { readonly unreadableAtA?: boolean; readonly verdictAtB?: 'failed' | 'passed'; readonly journalledAtB?: readonly ReviewRequestFinding[]; readonly noReceiptAtB?: boolean } = {},
     ): Promise<Harness> {
-      const attemptC: AttemptRecord = { ...collectedAttempt(COMMIT_C), id: 'attempt-example-3', kind: 'fix', fixNumber: 2, priorAttemptId: FIX_ATTEMPT_ID };
+      const attemptC: AttemptRecord = { ...collectedAttempt(COMMIT_C), baseCommit: SHARED_BASE, id: 'attempt-example-3', kind: 'fix', fixNumber: 2, priorAttemptId: FIX_ATTEMPT_ID };
       const harness = await makeHarness(
         runRecord({ round: 2, attemptIds: ['attempt-example-1', FIX_ATTEMPT_ID, 'attempt-example-3'] }),
-        [{ ...collectedAttempt(COMMIT_A), baseCommit: 'd'.repeat(40) }, fixAttempt(), attemptC],
+        [{ ...collectedAttempt(COMMIT_A), baseCommit: SHARED_BASE }, fixAttempt(), attemptC],
       );
       await conduct(harness, 'code-review', NOW);
       const bySha: Record<string, readonly ReviewRequestFinding[]> = { [COMMIT_A]: [A1], [COMMIT_B]: atB };

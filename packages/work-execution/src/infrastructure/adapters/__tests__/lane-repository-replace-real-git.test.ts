@@ -1,7 +1,7 @@
 /** Making a lane repository at a head, and receiving a rebuilt branch in place of the last result, against real git. */
 import { chmodSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { CommandExecutorPort } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
@@ -9,6 +9,9 @@ import {
   BRANCH, StoppingExecutor, adapter, cloneState, commitFile, forge, git, hashObject, looseObject, received, receive, setup, withLane,
   type Env,
 } from './lane-repository-fixture.js';
+
+// Each test makes a clone and a lane and starts some forty git processes: 1 to 3 s on a free host, 11 s when the disk is busy.
+vi.setConfig({ testTimeout: 60_000 });
 
 const RUN = 'run-1';
 const BRANCH_REF = `refs/heads/${BRANCH}`;
