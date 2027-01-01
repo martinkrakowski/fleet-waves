@@ -90,15 +90,16 @@ describe('policy.seats (SR2)', () => {
       observationCooldownMinutes: 0,
       restRefusedSeats: false,
       skipUnhealthySeatKeys: false,
+      restAccountLimitedSeats: false,
     });
     expect(resolveSeatsPolicy(undefined)).toEqual(DEFAULT_SEATS_POLICY);
   });
 
   it('defaults fill only absent fields', () => {
     const cases: ReadonlyArray<{ block: object; expected: object }> = [
-      { block: { cooldownMinutes: 15 }, expected: { rotate: [], cooldownMinutes: 15, observationCooldownMinutes: 0, restRefusedSeats: false, skipUnhealthySeatKeys: false } },
-      { block: { rotate: ['review'] }, expected: { rotate: ['review'], cooldownMinutes: 60, observationCooldownMinutes: 0, restRefusedSeats: false, skipUnhealthySeatKeys: false } },
-      { block: { observationCooldownMinutes: 30 }, expected: { rotate: [], cooldownMinutes: 60, observationCooldownMinutes: 30, restRefusedSeats: false, skipUnhealthySeatKeys: false } },
+      { block: { cooldownMinutes: 15 }, expected: { rotate: [], cooldownMinutes: 15, observationCooldownMinutes: 0, restRefusedSeats: false, skipUnhealthySeatKeys: false, restAccountLimitedSeats: false } },
+      { block: { rotate: ['review'] }, expected: { rotate: ['review'], cooldownMinutes: 60, observationCooldownMinutes: 0, restRefusedSeats: false, skipUnhealthySeatKeys: false, restAccountLimitedSeats: false } },
+      { block: { observationCooldownMinutes: 30 }, expected: { rotate: [], cooldownMinutes: 60, observationCooldownMinutes: 30, restRefusedSeats: false, skipUnhealthySeatKeys: false, restAccountLimitedSeats: false } },
     ];
     for (const { block, expected } of cases) {
       const resolved = resolveSeatsPolicy({ seats: block });
@@ -176,9 +177,9 @@ describe('policy.seats (SR2)', () => {
   });
 
   it('writes policy block keys in a fixed order', () => {
-    const parsed = parseV2Fixture(withSeats({ skipUnhealthySeatKeys: false, observationCooldownMinutes: 5, rotate: ['fix'], cooldownMinutes: 10 }));
+    const parsed = parseV2Fixture(withSeats({ restAccountLimitedSeats: false, skipUnhealthySeatKeys: false, observationCooldownMinutes: 5, rotate: ['fix'], cooldownMinutes: 10 }));
     const written = JSON.parse(writeInstallationV2(parsed)).policy as { seats: Record<string, unknown> };
-    expect(Object.keys(written.seats)).toEqual(['rotate', 'cooldownMinutes', 'observationCooldownMinutes', 'skipUnhealthySeatKeys']);
+    expect(Object.keys(written.seats)).toEqual(['rotate', 'cooldownMinutes', 'observationCooldownMinutes', 'skipUnhealthySeatKeys', 'restAccountLimitedSeats']);
     const both = parseV2Fixture({
       ...validV2,
       policy: { ...validV2.policy, telemetry: { enabled: false }, seats: {} },
@@ -241,6 +242,7 @@ describe('policy.seats (SR2)', () => {
           observationCooldownMinutes: 10,
           restRefusedSeats: false,
           skipUnhealthySeatKeys: false,
+          restAccountLimitedSeats: false,
         });
       }
       const invalid = withSeats({ rotate: ['unknown-role'] });
@@ -324,6 +326,58 @@ describe('policy.seats (SR2)', () => {
       expect(loaded.status).toBe('loaded');
       if (loaded.status === 'loaded') {
         expect(resolveSeatsPolicy(loaded.model.policy).skipUnhealthySeatKeys).toBe(true);
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('resolves restAccountLimitedSeats to false by default', () => {
+    expect(DEFAULT_SEATS_POLICY.restAccountLimitedSeats).toBe(false);
+    expect(resolveSeatsPolicy(undefined).restAccountLimitedSeats).toBe(false);
+    expect(resolveSeatsPolicy({}).restAccountLimitedSeats).toBe(false);
+    expect(resolveSeatsPolicy({ seats: {} }).restAccountLimitedSeats).toBe(false);
+    expect(resolveSeatsPolicy({ seats: { cooldownMinutes: 15 } }).restAccountLimitedSeats).toBe(false);
+    expect(resolveSeatsPolicy({ seats: { restRefusedSeats: true } }).restAccountLimitedSeats).toBe(false);
+    expect(SEATS_POLICY_KEYS).toContain('restAccountLimitedSeats');
+    expect(Object.keys(resolveSeatsPolicy({ seats: {} }))).toEqual(SEATS_POLICY_KEYS);
+    expect(parseV2Fixture(validV2).policy?.seats).toBeUndefined();
+  });
+
+  it('refuses a non-boolean restAccountLimitedSeats', () => {
+    const expected = ['policy.seats.restAccountLimitedSeats: must be a boolean'];
+    for (const value of ['true', 1, null, [], {}]) {
+      expect(readSeatsPolicyBlock({ restAccountLimitedSeats: value })).toEqual({ ok: false, errors: expected });
+      expect(parseInstallation(withSeats({ restAccountLimitedSeats: value }))).toEqual({
+        ok: false,
+        errors: expected,
+      });
+    }
+    expect(() => parseInstallation(withSeats({ restAccountLimitedSeats: 'true' }))).not.toThrow();
+  });
+
+  it('keeps an explicit restAccountLimitedSeats', () => {
+    expect(readSeatsPolicyBlock({ restAccountLimitedSeats: true, restRefusedSeats: false })).toEqual({
+      ok: true,
+      policy: { restAccountLimitedSeats: true, restRefusedSeats: false },
+    });
+    const parsed = parseV2Fixture(withSeats({ restAccountLimitedSeats: true }));
+    expect(parsed.policy?.seats?.restAccountLimitedSeats).toBe(true);
+    expect(resolveSeatsPolicy(parsed.policy).restAccountLimitedSeats).toBe(true);
+    const written = JSON.parse(writeInstallationV2(parsed)) as {
+      policy: { seats: Record<string, unknown> };
+    };
+    expect(written.policy.seats.restAccountLimitedSeats).toBe(true);
+    expect(parseInstallation(written).ok).toBe(true);
+
+    const directory = mkdtempSync(join(tmpdir(), 'seats-policy-rest-account-'));
+    try {
+      const file = join(directory, 'fleet.json');
+      writeFileSync(file, JSON.stringify(withSeats({ restAccountLimitedSeats: true })), 'utf8');
+      const loaded = loadInstallation({ file, env: {} });
+      expect(loaded.status).toBe('loaded');
+      if (loaded.status === 'loaded') {
+        expect(resolveSeatsPolicy(loaded.model.policy).restAccountLimitedSeats).toBe(true);
       }
     } finally {
       rmSync(directory, { recursive: true, force: true });
