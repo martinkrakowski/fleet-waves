@@ -22,6 +22,9 @@ export type WatchLogAppendResult =
   | { readonly outcome: 'appended'; readonly bytes: number }
   | WatchLogRefusal;
 
+/** Text, or the UTF-8 bytes of a text from any byte on: a write can stop inside a character. */
+export type WatchLogPiece = string | Uint8Array;
+
 export type WatchLogSizeResult =
   | { readonly outcome: 'ok'; readonly size: number }
   | { readonly outcome: 'absent' }
@@ -33,8 +36,12 @@ export type WatchLogRemoveResult =
   | WatchLogRefusal;
 
 export interface WatchLogWriterPort {
-  /** Appends the text; `bytes` is the count actually written. A short write is refused. */
-  append(runId: string, appendText: string): Promise<WatchLogAppendResult>;
+  /**
+   * Appends the piece in one write. `appended` means every byte is in the log.
+   * After any other end, a failed call included, the log may hold the first bytes
+   * of the piece: `size` says how many, and the caller appends the rest.
+   */
+  append(runId: string, piece: WatchLogPiece): Promise<WatchLogAppendResult>;
   /** The size of the run's log. `absent` means no log; a failed read is refused, never `absent`. */
   size(runId: string): Promise<WatchLogSizeResult>;
   removeForRun(runId: string): Promise<WatchLogRemoveResult>;
