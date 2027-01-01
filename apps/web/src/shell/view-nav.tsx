@@ -34,6 +34,14 @@ const ProgressIcon = () => (
   </NavIcon>
 );
 
+const BoardIcon = () => (
+  <NavIcon>
+    <path d="M4 5h4v14H4z" />
+    <path d="M10 5h4v14h-4z" />
+    <path d="M16 5h4v14h-4z" />
+  </NavIcon>
+);
+
 const AttemptIcon = () => (
   <NavIcon>
     <path d="M8 5v14l11-7z" />
@@ -121,6 +129,12 @@ const VIEWS = [
     label: "Progress",
     sample: false,
     icon: <ProgressIcon />,
+  },
+  {
+    href: "/board",
+    label: "Board",
+    sample: false,
+    icon: <BoardIcon />,
   },
   {
     href: "/attempt",

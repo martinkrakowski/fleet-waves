@@ -972,7 +972,13 @@ function parseForgeSection(
 }
 
 /** The review tools the review transport router dispatches (D1A). */
-const REVIEWER_TOOLS: readonly ReviewerTool[] = ['opencode', 'api', 'grok', 'agy'];
+const REVIEWER_TOOLS: ReadonlySet<string> = new Set([
+  'opencode',
+  'api',
+  'grok',
+  'agy',
+  'claude',
+]);
 
 function parseReviewerSection(
   value: JsonObject,
@@ -994,7 +1000,7 @@ function parseReviewerSection(
     errors.push('reviewer.tool: must be a plain data property');
     toolError = true;
   } else if (field.kind === 'value') {
-    if (typeof field.value === 'string' && REVIEWER_TOOLS.includes(field.value as ReviewerTool)) {
+    if (typeof field.value === 'string' && REVIEWER_TOOLS.has(field.value)) {
       tool = field.value as ReviewerTool;
     } else {
       errors.push('reviewer.tool: must be a known review tool');
