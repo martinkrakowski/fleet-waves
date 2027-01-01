@@ -22,6 +22,20 @@ import type {
 } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import { createBaseTestReader, type BaseTestRunAnswer } from '../BaseTestRun.helper.js';
+import {
+  ABS_PATH_SH,
+  COMMAND_TIMEOUT_MS,
+  decodeReport,
+  decodeSuite,
+  FILE_PATH,
+  MAX_REPORT_BYTES,
+  parseDoneOutcome,
+  parseReadOutcome,
+  RESULT_WORDS,
+  SHA40,
+  STATE_ROOT_SH,
+  TMP_BASE_SH,
+} from '../HostTestProof.helper.js';
 
 const GIT_HARDENING = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null'] as const;
 const GATE_SLOT = { path: 'fleet-gate-slot-stand-in', slots: 2 };
@@ -389,6 +403,51 @@ function reportOf(bytes: number, title: string): string {
   const withPad = (pad: string) => JSON.stringify({ pad, testResults: [{ assertionResults: [{ title, status: 'passed' }] }] });
   return withPad('x'.repeat(bytes - withPad('').length));
 }
+
+describe('preserves BaseTestRun shell scripts and report decoding after extraction', () => {
+  it('decodes valid and malformed host reports identically from the shared helper', async () => {
+    const { reader } = readerWith([done(VALID_REPORT)]);
+    await expect(reader('b'.repeat(40))).resolves.toEqual({ state: 'judged', passing: ['kept title'] });
+
+    // Valid shapes through the shared decoders.
+    expect(parseReadOutcome('NONE\n')).toEqual({ kind: 'none' });
+    expect(parseReadOutcome('AGE 12\n')).toEqual({ kind: 'age', age: 12 });
+    expect(parseReadOutcome('WORD no-slot\n')).toEqual({ kind: 'word', word: 'no-slot' });
+    expect(parseReadOutcome(done(VALID_REPORT).stdout)).toEqual({ kind: 'done', reports: [VALID_REPORT] });
+    expect(decodeReport(VALID_REPORT)).toEqual([{ title: 'kept title', status: 'passed' }]);
+    expect(decodeSuite({ assertionResults: [{ title: 't', status: 'failed' }] })).toEqual([
+      { title: 't', status: 'failed' },
+    ]);
+    // Malformed shapes stay refused, never thrown.
+    expect(parseReadOutcome('EXTRA\n')).toEqual({ kind: 'unreadable' });
+    expect(parseReadOutcome('NONE\nextra\n')).toEqual({ kind: 'unreadable' });
+    expect(parseReadOutcome('WORD unknown\n')).toEqual({ kind: 'unreadable' });
+    expect(parseReadOutcome('AGE many\n')).toEqual({ kind: 'unreadable' });
+    expect(parseDoneOutcome('DONE 1\0')).toEqual({ kind: 'unreadable' });
+    expect(parseDoneOutcome('DONE many\0\0')).toEqual({ kind: 'unreadable' });
+    expect(parseDoneOutcome('DONE 65\0')).toEqual({ kind: 'unreadable' });
+    expect(decodeReport('{"testResults":[{"assertionResults":[{"status":"passed"}]}]}')).toBeNull();
+    expect(decodeReport('{"testResults":[{"assertionResults":{"0":{"title":"t","status":"passed"},"length":1}}]}')).toBeNull();
+    expect(decodeReport('{"ignored":"\uFFFD","testResults":[]}')).toBeNull();
+    expect(decodeSuite(null)).toBeNull();
+    expect(decodeSuite({ assertionResults: null })).toBeNull();
+    expect(decodeSuite({ assertionResults: [null] })).toBeNull();
+    // Shared snippets and constants keep their byte-for-byte contract.
+    expect(STATE_ROOT_SH).toContain('XDG_STATE_HOME');
+    expect(ABS_PATH_SH).toContain('abs_path()');
+    expect(TMP_BASE_SH).toContain('tmp_base_ok()');
+    expect(COMMAND_TIMEOUT_MS).toBe(8_000);
+    expect(MAX_REPORT_BYTES).toBe(8 * 1024 * 1024);
+    expect(SHA40.test('a'.repeat(40))).toBe(true);
+    expect(FILE_PATH.test('packages/demo/src/a.test.ts')).toBe(true);
+    expect(RESULT_WORDS).toContain('no-slot');
+    // The host-word refusals keep flowing through the reader.
+    for (const word of RESULT_WORDS) {
+      const { reader: wordReader } = readerWith([[`WORD ${word}`]]);
+      await expect(wordReader('b'.repeat(40))).resolves.toEqual({ state: 'not-judged', reason: word });
+    }
+  });
+});
 
 describe('BaseTestRun.helper', () => {
   afterEach(() => {
