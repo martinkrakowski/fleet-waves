@@ -279,14 +279,11 @@ function mapStartResult(result: StartLaneRunResult): OrchestratorActionResult {
 }
 
 function mapEscalationResult(answer: unknown): OrchestratorActionResult {
-  if (answer === undefined) {
-    return 'applied';
-  }
   if (typeof answer !== 'object' || answer === null) {
     return 'failed';
   }
   const outcome = (answer as { readonly outcome?: unknown }).outcome;
-  if (outcome === 'recorded') {
+  if (outcome === 'recorded' || outcome === 'raised' || outcome === 'refreshed' || outcome === 'reopened') {
     return 'applied';
   }
   if (outcome === 'refused') {

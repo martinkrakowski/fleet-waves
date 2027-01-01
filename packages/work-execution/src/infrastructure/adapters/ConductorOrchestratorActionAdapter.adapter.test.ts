@@ -250,7 +250,7 @@ function harness(config: HarnessConfig = {}) {
     : vi.fn(config.resolveBriefRequest ?? (async () => START_REQUEST));
   const raiseAttention = config.raiseAttention === null
     ? undefined
-    : vi.fn(config.raiseAttention ?? (async () => undefined));
+    : vi.fn(config.raiseAttention ?? (async () => ({ outcome: 'recorded' })));
   const nowIso = vi.fn(config.nowIso ?? (() => NOW));
   const newUlid = vi.fn(config.newUlid ?? (() => ENTRY_ID));
 
@@ -502,15 +502,19 @@ describe('ConductorOrchestratorActionAdapter', () => {
   });
 
   it('answers failed when an escalation response is not recognized', async () => {
-    for (const answer of [{ outcome: 'not-found' }, { outcome: 'unknown' }, 'recorded']) {
+    for (const answer of [undefined, null, { outcome: 'not-found' }, { outcome: 'unknown' }, 'recorded']) {
       const h = harness({ raiseAttention: async () => answer });
       expect(await h.adapter.apply({ tickId: TICK_ID, index: 0, proposal: ESCALATE })).toBe('failed');
       expect(h.records.map((record) => record.result)).toEqual(['queued', 'failed']);
     }
+  });
 
-    const recorded = harness({ raiseAttention: async () => ({ outcome: 'recorded' }) });
-    expect(await recorded.adapter.apply({ tickId: TICK_ID, index: 0, proposal: ESCALATE })).toBe('applied');
-    expect(recorded.records.map((record) => record.result)).toEqual(['queued', 'applied']);
+  it('answers applied for every answer that says the attention item is on record', async () => {
+    for (const outcome of ['recorded', 'raised', 'refreshed', 'reopened']) {
+      const h = harness({ raiseAttention: async () => ({ outcome }) });
+      expect(await h.adapter.apply({ tickId: TICK_ID, index: 0, proposal: ESCALATE })).toBe('applied');
+      expect(h.records.map((record) => record.result)).toEqual(['queued', 'applied']);
+    }
   });
 
   it('serializes concurrent actions on the same tick and index', async () => {
