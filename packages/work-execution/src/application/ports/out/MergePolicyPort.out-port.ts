@@ -22,6 +22,12 @@ export type MergePolicyVetoMode = 'off' | 'shadow' | 'live';
 
 export type MergePolicyLandAdoptionMode = 'off' | 'shadow' | 'live';
 
+export type MergePolicyRuleName = 'identity' | 'size' | 'description' | 'docs' | 'base-overlap' | 'checks';
+
+export type MergePolicyRuleMode = 'off' | 'shadow' | 'enforce';
+
+export type MergePolicyRules = Readonly<Partial<Record<MergePolicyRuleName, MergePolicyRuleMode>>>;
+
 export interface MergePolicyRepository {
   readonly owner: string;
   readonly repo: string;
@@ -40,6 +46,8 @@ export interface MergePolicyRepository {
   readonly premergePosterLogin?: string | null;
   /** F223B-B2: present only when the resolved source carries the key; absent means off. */
   readonly landAdoption?: MergePolicyLandAdoptionMode;
+  /** Present only when the resolved source carries the key; absent, or a rule left out, means off. */
+  readonly mergeRules?: MergePolicyRules;
   /** The app that must post each named required check. Present only when the source carries the key. */
   readonly requiredContextApps?: Readonly<Record<string, string>>;
   readonly veto: { readonly mode: MergePolicyVetoMode; readonly holdConfidence: number };

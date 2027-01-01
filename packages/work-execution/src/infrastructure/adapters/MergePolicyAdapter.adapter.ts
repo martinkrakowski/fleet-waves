@@ -16,6 +16,9 @@ import type {
   MergePolicyDaemonSettings,
   MergePolicyPort,
   MergePolicyRepository,
+  MergePolicyRuleMode,
+  MergePolicyRuleName,
+  MergePolicyRules,
   MergePolicySource,
   MergePolicyVetoMode,
 } from '../../application/ports/out/MergePolicyPort.out-port.js';
@@ -77,6 +80,10 @@ const SETTLE_MERGE_QUEUE_KEY = 'settleMergeQueue';
 const PREMERGE_POSTER_LOGIN_KEY = 'premergePosterLogin';
 /** F223B-B2: `landAdoption` is optional on the source; present, it must be off, shadow or live. */
 const LAND_ADOPTION_KEY = 'landAdoption';
+/** `mergeRules` is optional on the source; present, every rule and mode in it must be known. */
+const MERGE_RULES_KEY = 'mergeRules';
+const MERGE_RULE_NAMES: readonly MergePolicyRuleName[] = ['identity', 'size', 'description', 'docs', 'base-overlap', 'checks'];
+const MERGE_RULE_MODES: readonly MergePolicyRuleMode[] = ['off', 'shadow', 'enforce'];
 /** EV1a's GitHub login shape (brief-review correction): 1-39 characters of A-Za-z0-9 or '-', no leading or trailing hyphen. */
 const PREMERGE_POSTER_LOGIN_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const PREMERGE_POSTER_LOGIN_MAX_LENGTH = 39;
@@ -235,6 +242,27 @@ function readRequiredContextApps(
   return Object.freeze(apps);
 }
 
+/** A frozen copy of the written rules; one unknown name or mode refuses them all, never read as off. */
+function readMergeRules(value: unknown): MergePolicyRules | undefined {
+  if (!isPlainObject(value)) {
+    return undefined;
+  }
+  const written = MERGE_RULE_NAMES.filter((name) => Object.hasOwn(value, name));
+  if (!hasExactlyKeys(value, written)) {
+    return undefined;
+  }
+  const rules: Partial<Record<MergePolicyRuleName, MergePolicyRuleMode>> = {};
+  for (const name of written) {
+    const raw = ownValue(value, name);
+    const mode = MERGE_RULE_MODES.find((known) => known === raw);
+    if (mode === undefined) {
+      return undefined;
+    }
+    rules[name] = mode;
+  }
+  return Object.freeze(rules);
+}
+
 function isIntegerInRange(value: unknown, range: { readonly min: number; readonly max: number }): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= range.min && value <= range.max;
 }
@@ -304,6 +332,8 @@ function readRepository(value: unknown): MergePolicyRepository | undefined {
     !hasPoster || rawPoster === null ? null : readPremergePosterLogin(rawPoster);
   const hasLandAdoption = Object.hasOwn(value, LAND_ADOPTION_KEY);
   const landAdoption = hasLandAdoption ? readLandAdoption(ownValue(value, LAND_ADOPTION_KEY)) : undefined;
+  const hasMergeRules = Object.hasOwn(value, MERGE_RULES_KEY);
+  const mergeRules = hasMergeRules ? readMergeRules(ownValue(value, MERGE_RULES_KEY)) : undefined;
   // A key that is there but gives no valid map refuses the whole policy; it is never read as absent.
   const hasRequiredContextApps = Object.hasOwn(value, REQUIRED_CONTEXT_APPS_KEY);
   const requiredContextApps = hasRequiredContextApps
@@ -311,6 +341,7 @@ function readRepository(value: unknown): MergePolicyRepository | undefined {
     : undefined;
   if (
     (hasLandAdoption && landAdoption === undefined) ||
+    (hasMergeRules && mergeRules === undefined) ||
     (hasRequiredContextApps && requiredContextApps === undefined) ||
     !isName(owner) ||
     !isName(repo) ||
@@ -330,6 +361,7 @@ function readRepository(value: unknown): MergePolicyRepository | undefined {
       ...REPOSITORY_KEYS,
       ...(hasPoster ? [PREMERGE_POSTER_LOGIN_KEY] : []),
       ...(hasLandAdoption ? [LAND_ADOPTION_KEY] : []),
+      ...(hasMergeRules ? [MERGE_RULES_KEY] : []),
       ...(hasRequiredContextApps ? [REQUIRED_CONTEXT_APPS_KEY] : []),
     ]) ||
     repositoryKey !== `${owner}/${repo}`
@@ -350,6 +382,7 @@ function readRepository(value: unknown): MergePolicyRepository | undefined {
     checksGraceMinutes,
     premergePosterLogin,
     ...(landAdoption !== undefined ? { landAdoption } : {}),
+    ...(mergeRules !== undefined ? { mergeRules } : {}),
     ...(requiredContextApps !== undefined ? { requiredContextApps } : {}),
     veto,
   });
