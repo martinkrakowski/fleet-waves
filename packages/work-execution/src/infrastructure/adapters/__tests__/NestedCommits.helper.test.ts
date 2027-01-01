@@ -153,6 +153,8 @@ describe('readNestedCommits', { timeout: 120_000 }, () => {
   it('answers unknown for a local branch that is a symbolic reference, with and without a commit of its own', async () => {
     // A commit on a symbolic local branch moves the reference it names, so it
     // can look published even though it is new.
+    // A clean clone with ordinary branches holds no commit of its own.
+    expect(await answerFor(cloned)).toBe('none');
     const viaRemote = async (repo: string): Promise<void> => {
       await git(repo, ['symbolic-ref', 'refs/heads/side', 'refs/remotes/origin/main']);
       await git(repo, ['checkout', '-q', 'side']);
