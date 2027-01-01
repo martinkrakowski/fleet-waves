@@ -120,6 +120,8 @@ const TEST_E_MARKER = 'test -e';
 const PWD_MARKER = 'pwd -P';
 /** The scan of the threads of processes that seemed ended. */
 const THREADS_MARKER = '/task -maxdepth';
+/** The nested-commit probe of the inspection (it starts with `sh`). */
+const NESTED_MARKER = 'fleet-nested-commits';
 
 /** The porcelain list of a main checkout plus one clean linked worktree at WORKTREE. */
 function worktreeListWith(head: string = HEAD, extra: string = ''): string {
@@ -250,6 +252,7 @@ describe('worktree listing and removal-fact reads over a fake executor', () => {
 
   it('`listWorktrees` and `inspectWorktreeForRemoval` run every git read with the clone pins', async () => {
     const { executor, calls } = fakeExecutor({
+      [NESTED_MARKER]: { stdout: '' },
       [LIST_MARKER]: { stdout: worktreeListWith() },
       [PWD_MARKER]: { stdout: `${CLONE}\n` },
       [MERGE_BASE_MARKER]: { exitCode: 0 },
@@ -281,7 +284,9 @@ describe('worktree listing and removal-fact reads over a fake executor', () => {
       '-c',
       'protocol.allow=never',
     ];
-    const gitCalls = calls.filter((call) => call.argv.includes('git'));
+    // The nested-commit probe starts with `sh` and carries its own output cap,
+    // so it is not one of the pinned git reads; it is asserted below.
+    const gitCalls = calls.filter((call) => call.argv.includes('git') && !call.argv.includes(NESTED_MARKER));
     // list (x2: list + inspect), merge-base, status, git-dir, reflog, index path.
     expect(gitCalls.length).toBeGreaterThanOrEqual(7);
     for (const call of gitCalls) {
@@ -306,6 +311,11 @@ describe('worktree listing and removal-fact reads over a fake executor', () => {
       const isWalk = call.argv[0] === 'find' && call.argv.includes('-exec');
       expect(call.options?.maxBufferBytes).toBe(isWalk ? 32 * 1024 * 1024 : 1_048_576);
     }
+    // The probe ran exactly once, bounded by its own output cap.
+    const nestedCalls = calls.filter((call) => call.argv.includes(NESTED_MARKER));
+    expect(nestedCalls).toHaveLength(1);
+    expect(nestedCalls[0]?.argv[0]).toBe('sh');
+    expect(nestedCalls[0]?.options?.maxBufferBytes).toBe(64 * 1024);
   });
 
   it('listWorktrees answers unknown when git exits 128', async () => {
@@ -448,6 +458,7 @@ describe('worktree listing and removal-fact reads over a fake executor', () => {
 
   it('GCU4: inspectWorktreeForRemoval reports a live process inside the worktree, none, and an unanswered probe', async () => {
     const base = {
+      [NESTED_MARKER]: { stdout: '' },
       [LIST_MARKER]: { stdout: worktreeListWith() },
       [PWD_MARKER]: { stdout: `${CLONE}\n` },
       [MERGE_BASE_MARKER]: { exitCode: 0 },
@@ -502,6 +513,7 @@ describe('worktree listing and removal-fact reads over a fake executor', () => {
       threads: Partial<CommandRunResult> = THREADS_GONE,
     ) => {
       const { executor, calls } = fakeExecutor({
+        [NESTED_MARKER]: { stdout: '' },
         [THREADS_MARKER]: threads,
         '/proc': { stdout: '', exitCode: 1, stderr, ...more },
         [LIST_MARKER]: { stdout: worktreeListWith() },
@@ -593,6 +605,7 @@ describe('worktree listing and removal-fact reads over a fake executor', () => {
 
   it('inspectWorktreeForRemoval never runs a mutating command', async () => {
     const { executor, calls } = fakeExecutor({
+      [NESTED_MARKER]: { stdout: '' },
       [LIST_MARKER]: { stdout: worktreeListWith() },
       [PWD_MARKER]: { stdout: `${CLONE}\n` },
       [MERGE_BASE_MARKER]: { exitCode: 0 },
@@ -632,6 +645,7 @@ describe('worktree listing and removal-fact reads over a fake executor', () => {
 
   it('inspectWorktreeForRemoval requests reflog with --format=%gD and parses reflog selector timestamp', async () => {
     const { executor, calls } = fakeExecutor({
+      [NESTED_MARKER]: { stdout: '' },
       [LIST_MARKER]: { stdout: worktreeListWith() },
       [PWD_MARKER]: { stdout: `${CLONE}\n` },
       [MERGE_BASE_MARKER]: { exitCode: 0 },
@@ -656,6 +670,7 @@ describe('worktree listing and removal-fact reads over a fake executor', () => {
 
   it('inspectWorktreeForRemoval runs status with --no-optional-locks and core.fsmonitor=false', async () => {
     const { executor, calls } = fakeExecutor({
+      [NESTED_MARKER]: { stdout: '' },
       [LIST_MARKER]: { stdout: worktreeListWith() },
       [PWD_MARKER]: { stdout: `${CLONE}\n` },
       [MERGE_BASE_MARKER]: { exitCode: 0 },
@@ -675,6 +690,30 @@ describe('worktree listing and removal-fact reads over a fake executor', () => {
     expect(statusCall).toBeDefined();
     expect(statusCall?.argv).toContain('--no-optional-locks');
     expect(statusCall?.argv).toContain('core.fsmonitor=false');
+  });
+
+  it('answers unknown when the nested search does not answer the inspection', async () => {
+    const { executor, calls } = fakeExecutor({
+      [NESTED_MARKER]: { exitCode: 2 },
+      [LIST_MARKER]: { stdout: worktreeListWith() },
+      [PWD_MARKER]: { stdout: `${CLONE}\n` },
+      [MERGE_BASE_MARKER]: { exitCode: 0 },
+      [STATUS_MARKER]: { stdout: '' },
+      [GIT_DIR_MARKER]: { stdout: `${WORKTREE}/.git\n` },
+      [TEST_E_MARKER]: { exitCode: 1 },
+      [REFLOG_MARKER]: { stdout: '2026-01-01T00:00:00+00:00\n' },
+      [INDEX_PATH_MARKER]: { stdout: `${WORKTREE}/.git/index\n` },
+      [FIND_MARKER]: { stdout: '1767225600\n' },
+      [STAT_GNU_MARKER]: { stdout: '1767225600\n' },
+      [DU_MARKER]: { stdout: `8\t${WORKTREE}\n` },
+    });
+    const adapter = new WorkspaceAdapter({ executorForRecordedHost: executorForRecordedHost(executor) });
+    const result = await adapter.inspectWorktreeForRemoval(inspectRequest());
+    expect(result).toEqual({
+      outcome: 'unknown',
+      reason: 'the nested commit search could not answer',
+    });
+    expect(calls.some((call) => call.argv.includes(NESTED_MARKER))).toBe(true);
   });
 
   it('readFilesystemSpace calls df with -P and parses POSIX output', async () => {
@@ -945,6 +984,33 @@ describe('worktree listing and removal-fact reads against real git', () => {
     if (result.outcome !== 'inspected') return;
     expect(result.facts.inProgressOperations).toContain('MERGE_HEAD');
   });
+
+  it('reports a repository with unpublished commits as an operation in progress', async () => {
+    const s = await setup(true);
+    const nested = path.join(s.worktreePath, 'scratch', 'leftover');
+    await fs.mkdir(nested, { recursive: true });
+    await execFileAsync('git', ['init', nested]);
+    await execFileAsync(
+      'git',
+      ['-C', nested, '-c', 'user.name=Fleet Test', '-c', 'user.email=fleet-test@example.invalid', 'commit', '--allow-empty', '-m', 'local commit'],
+      { env: { ...process.env, GIT_AUTHOR_NAME: 'Fleet Test', GIT_COMMITTER_NAME: 'Fleet Test' } },
+    );
+    const result = await s.adapter.inspectWorktreeForRemoval(inspectedRequest(s));
+    expect(result.outcome).toBe('inspected');
+    if (result.outcome !== 'inspected') return;
+    expect(result.facts.inProgressOperations).toContain('nested-commits');
+  }, 120_000);
+
+  it('reports nothing for a clone without commits of its own', async () => {
+    const s = await setup(true);
+    const nested = path.join(s.worktreePath, 'scratch', 'clone');
+    await fs.mkdir(path.dirname(nested), { recursive: true });
+    await execFileAsync('git', ['clone', '--quiet', s.repositoryRoot, nested]);
+    const result = await s.adapter.inspectWorktreeForRemoval(inspectedRequest(s));
+    expect(result.outcome).toBe('inspected');
+    if (result.outcome !== 'inspected') return;
+    expect(result.facts.inProgressOperations).toEqual([]);
+  }, 120_000);
 
   it('inspectWorktreeForRemoval reports recent reflog timestamp when HEAD commit has an old committer date', async () => {
     const s = await setup();

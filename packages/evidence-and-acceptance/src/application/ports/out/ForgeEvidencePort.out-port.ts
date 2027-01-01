@@ -25,6 +25,12 @@ export interface AttestationCiRule {
    * while no check run carries that name and its latest status was posted by `posterLogin`.
    */
   readonly ignorePendingStatus?: { readonly context: string; readonly posterLogin: string };
+  /**
+   * For a name listed here, the check passes only when that app made it: each entry stands for one `mustPass`
+   * name once, and a commit status never passes. Without the field every check passes by name alone; a list
+   * that is present but empty or malformed makes the rule unusable.
+   */
+  readonly mustPassApps?: readonly { readonly context: string; readonly appSlug: string }[];
 }
 
 export interface ReadForgeCheckStatusRequest {

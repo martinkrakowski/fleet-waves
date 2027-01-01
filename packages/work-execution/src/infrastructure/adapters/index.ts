@@ -198,6 +198,7 @@ export * from "./ProjectProbeAdapter.adapter.js";
 export * from "./ProjectProbeRecordAdapter.adapter.js";
 export * from "./ProjectProfileReadAdapter.adapter.js";
 export * from "./PullRequestFindingsReadAdapter.adapter.js";
+export * from "./PullRequestMergeRead.helper.js";
 export * from "./PullRequestOrphanMarkAdapter.adapter.js";
 export * from "./PullRunnerAdapter.adapter.js";
 export * from "./PullStartLedgerFileAdapter.adapter.js";
