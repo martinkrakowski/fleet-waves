@@ -70,6 +70,8 @@ class FakeStopWhenRepo
     outcome: 'refused',
     reason: 'read-only',
   };
+  /** Return `markFiredResult` as-is, without updating the stored records. */
+  markFiredReturnsRaw = false;
   listCalls = 0;
   claimCalls: Array<{ id: string; nowIso: string }> = [];
   renewClaimCalls: Array<{ id: string; claimToken: string; nowIso: string }> = [];
@@ -157,6 +159,9 @@ class FakeStopWhenRepo
     this.events.push(`markFired:${id}`);
     if (this.markFiredResult === 'throw') {
       throw new Error('store write failed');
+    }
+    if (this.markFiredReturnsRaw) {
+      return this.markFiredResult;
     }
     if (this.markFiredResult.outcome === 'saved') {
       const updated = this.records.find((entry) => entry.id === id);
@@ -328,6 +333,8 @@ describe('EvaluateStopWhenUseCase', () => {
       fired: 2,
       keptPending: 4,
       actionFailures: 0,
+      skippedNotPending: 0,
+      rereadUnreadable: 0,
     });
     expect(drains).toEqual(['drain']);
     expect(stops).toEqual(['run-42']);
@@ -452,6 +459,8 @@ describe('EvaluateStopWhenUseCase', () => {
       fired: 0,
       keptPending: 0,
       actionFailures: 0,
+      skippedNotPending: 0,
+      rereadUnreadable: 0,
     });
     expect(unreadableForge.requests).toHaveLength(0);
   });
@@ -471,6 +480,8 @@ describe('EvaluateStopWhenUseCase', () => {
       fired: 0,
       keptPending: 0,
       actionFailures: 0,
+      skippedNotPending: 0,
+      rereadUnreadable: 0,
     });
     for (const badCap of [0, 21, 1.5, Number.NaN]) {
       const bad = await useCase.evaluate({ deadlineIso: DEADLINE, maxChecksPerPass: badCap });
@@ -524,6 +535,8 @@ describe('EvaluateStopWhenUseCase', () => {
       fired: 0,
       keptPending: 0,
       actionFailures: 0,
+      skippedNotPending: 0,
+      rereadUnreadable: 0,
     });
     expect(repo.listCalls).toBe(0);
     expect(forge.requests).toHaveLength(0);
@@ -555,8 +568,10 @@ describe('EvaluateStopWhenUseCase', () => {
       reasonCode: null,
       checked: 1,
       fired: 0,
-      keptPending: 1,
+      keptPending: 0,
       actionFailures: 0,
+      skippedNotPending: 1,
+      rereadUnreadable: 0,
     });
     expect(drains).toHaveLength(0);
     expect(repo.markFiredCalls).toHaveLength(0);
@@ -716,6 +731,8 @@ describe('EvaluateStopWhenUseCase', () => {
         fired: 0,
         keptPending: 0,
         actionFailures: 0,
+        skippedNotPending: 0,
+        rereadUnreadable: 0,
       });
       expect(drains).toHaveLength(0);
       expect(repo.releaseClaimCalls).toHaveLength(0);
@@ -860,5 +877,240 @@ describe('EvaluateStopWhenUseCase', () => {
     expect(result.fired).toBe(0);
     expect(repo.releaseClaimCalls).toEqual([{ id: 'a', claimToken: 'claim-token-a' }]);
     expect(repo.markFiredCalls).toHaveLength(0);
+  });
+
+  it('counts only the named action answers, and no others, as a dispatched action', async () => {
+    // A driver drain answering an unexpected string, or nothing at all.
+    for (const answer of ['ok' as const, undefined] as Array<
+      'ok' | undefined
+    >) {
+      const repo = new FakeStopWhenRepo();
+      repo.records = [record({ id: 'a', condition: conditionPr(1) })];
+      repo.claimTokenFor = () => 'tok-a';
+      const result = await makeUseCase(repo, mergedForge([1]), {
+        drain: async () => answer as unknown as 'drained',
+      }).evaluate({ deadlineIso: DEADLINE, maxChecksPerPass: 1 });
+
+      expect(result.actionFailures).toBe(1);
+      expect(result.fired).toBe(0);
+      expect(result.keptPending).toBe(0);
+      expect(repo.releaseClaimCalls).toEqual([{ id: 'a', claimToken: 'tok-a' }]);
+      expect(repo.markFiredCalls).toHaveLength(0);
+      expect(repo.records[0].state).toBe('pending');
+      expect(repo.records[0].claimedAtIso).toBeUndefined();
+    }
+
+    // A run stop answering an unexpected string.
+    const stopRepo = new FakeStopWhenRepo();
+    stopRepo.records = [
+      record({ id: 'a', target: { kind: 'run', runId: 'run-42' }, condition: conditionPr(1) }),
+    ];
+    stopRepo.claimTokenFor = () => 'tok-a';
+    const stopResult = await makeUseCase(stopRepo, mergedForge([1]), {
+      stop: async () => 'ok' as unknown as 'stopped',
+    }).evaluate({ deadlineIso: DEADLINE, maxChecksPerPass: 1 });
+    expect(stopResult.actionFailures).toBe(1);
+    expect(stopResult.fired).toBe(0);
+    expect(stopRepo.releaseClaimCalls).toEqual([{ id: 'a', claimToken: 'tok-a' }]);
+    expect(stopRepo.markFiredCalls).toHaveLength(0);
+    expect(stopRepo.records[0].state).toBe('pending');
+
+    // markFired answering an unexpected outcome, or nothing at all.
+    for (const markFiredResult of [
+      { outcome: 'unknown' },
+      undefined,
+    ] as Array<{ outcome: 'unknown' } | undefined>) {
+      const repo = new FakeStopWhenRepo();
+      repo.records = [record({ id: 'a', condition: conditionPr(1) })];
+      repo.markFiredResult = markFiredResult as unknown as typeof repo.markFiredResult;
+      const result = await makeUseCase(repo, mergedForge([1]), {
+        drain: async () => 'drained',
+      }).evaluate({ deadlineIso: DEADLINE, maxChecksPerPass: 1 });
+
+      expect(result.actionFailures).toBe(1);
+      expect(result.fired).toBe(0);
+      expect(repo.records[0].state).toBe('pending');
+    }
+
+    // The named answers themselves still count as dispatched.
+    const namedRepo = new FakeStopWhenRepo();
+    namedRepo.records = [record({ id: 'a', condition: conditionPr(1) })];
+    namedRepo.markFiredResult = { outcome: 'saved', record: namedRepo.records[0] };
+    const named = await makeUseCase(namedRepo, mergedForge([1]), {
+      drain: async () => 'already-draining',
+    }).evaluate({ deadlineIso: DEADLINE, maxChecksPerPass: 1 });
+    expect(named.actionFailures).toBe(0);
+    expect(named.fired).toBe(1);
+  });
+
+  it('accepts a saved or duplicate markFired answer by its outcome, without reading the store again', async () => {
+    const pending = record({ id: 'a', condition: conditionPr(1) });
+    const fired: StopWhenRecord = { ...pending, state: 'fired', firedAtIso: NOW };
+    for (const outcome of ['saved', 'duplicate'] as const) {
+      const repo = new FakeStopWhenRepo();
+      repo.records = [pending];
+      repo.markFiredResult = { outcome, record: fired };
+      repo.markFiredReturnsRaw = true;
+      const result = await makeUseCase(repo, mergedForge([1]), {
+        drain: async () => {
+          repo.listThrows = true;
+          return 'drained';
+        },
+      }).evaluate({ deadlineIso: DEADLINE, maxChecksPerPass: 1 });
+
+      expect(result.fired).toBe(1);
+      expect(result.actionFailures).toBe(0);
+      expect(repo.listCalls).toBe(2);
+    }
+  });
+
+  it('counts an array as a failed markFired answer even when it carries a named outcome', async () => {
+    const repo = new FakeStopWhenRepo();
+    repo.records = [record({ id: 'a', condition: conditionPr(1) })];
+    repo.markFiredResult = Object.assign([], {
+      outcome: 'saved',
+      record: record({ id: 'a', state: 'fired', firedAtIso: NOW, condition: conditionPr(1) }),
+    }) as unknown as StopWhenWriteResult;
+    repo.markFiredReturnsRaw = true;
+
+    const result = await makeUseCase(repo, mergedForge([1])).evaluate({
+      deadlineIso: DEADLINE,
+      maxChecksPerPass: 1,
+    });
+
+    expect(result.actionFailures).toBe(1);
+    expect(result.fired).toBe(0);
+    expect(repo.records[0].state).toBe('pending');
+  });
+
+  it('separates a cancelled re-read and an unreadable re-read from keptPending', async () => {
+    // Cancelled by another pass while the forge read was pending.
+    const cancelledRepo = new FakeStopWhenRepo();
+    cancelledRepo.records = [
+      record({ id: 'a', condition: conditionPr(1) }),
+      record({ id: 'b', state: 'fired', firedAtIso: '2026-12-31T09:00:00.000Z', condition: conditionPr(2) }),
+    ];
+    cancelledRepo.markFiredResult = { outcome: 'saved', record: cancelledRepo.records[0] };
+    const cancelledForge = mergedForge([1]);
+    cancelledForge.onRead = () => {
+      cancelledRepo.records = cancelledRepo.records.map((entry) =>
+        entry.id === 'a' ? { ...entry, state: 'cancelled' } : entry,
+      );
+    };
+    const cancelledDrains: string[] = [];
+    const cancelled = await makeUseCase(cancelledRepo, cancelledForge, {
+      drain: async () => {
+        cancelledDrains.push('drain');
+        return 'drained';
+      },
+    }).evaluate({ deadlineIso: DEADLINE, maxChecksPerPass: 2 });
+
+    expect(cancelled.skippedNotPending).toBe(1);
+    expect(cancelled.rereadUnreadable).toBe(0);
+    expect(cancelled.keptPending).toBe(0);
+    expect(cancelledDrains).toHaveLength(0);
+    expect(cancelledRepo.claimCalls).toHaveLength(0);
+
+    // The store becomes unreadable between the forge read and the re-read.
+    const unreadableRepo = new FakeStopWhenRepo();
+    unreadableRepo.records = [record({ id: 'a', condition: conditionPr(1) })];
+    const unreadableForge = mergedForge([1]);
+    unreadableForge.onRead = () => {
+      unreadableRepo.listThrows = true;
+    };
+    const unreadableDrains: string[] = [];
+    const unreadable = await makeUseCase(unreadableRepo, unreadableForge, {
+      drain: async () => {
+        unreadableDrains.push('drain');
+        return 'drained';
+      },
+    }).evaluate({ deadlineIso: DEADLINE, maxChecksPerPass: 1 });
+
+    expect(unreadable.rereadUnreadable).toBe(1);
+    expect(unreadable.skippedNotPending).toBe(0);
+    expect(unreadable.keptPending).toBe(0);
+    expect(unreadable.actionFailures).toBe(0);
+    expect(unreadableDrains).toHaveLength(0);
+    expect(unreadableRepo.claimCalls).toHaveLength(0);
+    expect(unreadableRepo.markFiredCalls).toHaveLength(0);
+  });
+
+  /** Well inside the window of a fresh claim, so only the time limit can stop the action. */
+  const SHORT_DEADLINE = '2026-12-31T12:02:00.000Z';
+
+  /** Two rules and a clock that `expire` moves to the time limit. */
+  function timeLimitedPass() {
+    const repo = new FakeStopWhenRepo();
+    repo.records = [
+      record({ id: 'a', condition: conditionPr(1), createdAtIso: '2026-12-31T10:00:00.000Z' }),
+      record({ id: 'b', condition: conditionPr(2), createdAtIso: '2026-12-31T10:01:00.000Z' }),
+    ];
+    repo.markFiredResult = { outcome: 'saved', record: repo.records[0] };
+    const forge = mergedForge([1, 2]);
+    const drains: string[] = [];
+    let currentNow = NOW;
+    const useCase = makeUseCase(repo, forge, {
+      nowIso: () => currentNow,
+      drain: async () => {
+        drains.push('drain');
+        return 'drained';
+      },
+    });
+    const expire = () => {
+      currentNow = SHORT_DEADLINE;
+    };
+    return { repo, forge, drains, useCase, expire };
+  }
+
+  const OUT_OF_TIME = {
+    outcome: 'budget-exhausted',
+    reasonCode: null,
+    checked: 1,
+    fired: 0,
+    keptPending: 1,
+    actionFailures: 0,
+    skippedNotPending: 0,
+    rereadUnreadable: 0,
+  };
+
+  it('ends the loop before the second rule when the deadline passes during the first forge read', async () => {
+    const { repo, forge, drains, useCase, expire } = timeLimitedPass();
+    forge.results.set('acme/widgets#1', open());
+    forge.results.set('acme/widgets#2', open());
+    forge.onRead = expire;
+
+    const result = await useCase.evaluate({ deadlineIso: SHORT_DEADLINE, maxChecksPerPass: 2 });
+
+    expect(result).toEqual(OUT_OF_TIME);
+    expect(forge.requests).toHaveLength(1);
+    expect(repo.claimCalls).toHaveLength(0);
+    expect(drains).toHaveLength(0);
+  });
+
+  it('claims nothing when the deadline passes during a forge read that proves the merge', async () => {
+    const { repo, forge, drains, useCase, expire } = timeLimitedPass();
+    forge.onRead = expire;
+
+    const result = await useCase.evaluate({ deadlineIso: SHORT_DEADLINE, maxChecksPerPass: 1 });
+
+    expect(result).toEqual(OUT_OF_TIME);
+    expect(repo.claimCalls).toHaveLength(0);
+    expect(drains).toHaveLength(0);
+    expect(repo.records.map((entry) => entry.state)).toEqual(['pending', 'pending']);
+  });
+
+  it('releases the claim without acting when the deadline passes while the rule is claimed', async () => {
+    const { repo, drains, useCase, expire } = timeLimitedPass();
+    repo.onClaim = expire;
+
+    const result = await useCase.evaluate({ deadlineIso: SHORT_DEADLINE, maxChecksPerPass: 1 });
+
+    expect(result).toEqual(OUT_OF_TIME);
+    expect(drains).toHaveLength(0);
+    expect(repo.markFiredCalls).toHaveLength(0);
+    expect(repo.claimCalls).toHaveLength(1);
+    expect(repo.releaseClaimCalls).toHaveLength(1);
+    expect(repo.records.every((entry) => entry.state === 'pending')).toBe(true);
+    expect(repo.records.every((entry) => entry.claimedAtIso === undefined)).toBe(true);
   });
 });
