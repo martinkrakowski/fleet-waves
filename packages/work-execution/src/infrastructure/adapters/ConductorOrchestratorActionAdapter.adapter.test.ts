@@ -405,6 +405,21 @@ describe('ConductorOrchestratorActionAdapter', () => {
   });
 
   it('allows one orchestrator resume per run and park', async () => {
+    const duplicate = harness({
+      runs: [parkedRecord('ambiguous', { runId: RUN_RESUME_ID, parkCount: 1 })],
+      journals: { [RUN_RESUME_ID]: [conductEntry(RUN_RESUME_ID, 'parked')] },
+      requestResume: async (request) => ({
+        outcome: 'already-requested',
+        runId: request.runId,
+        key: `${request.runId}/resume@1@${request.via}`,
+      }),
+    });
+    expect(await duplicate.adapter.apply({ tickId: TICK_ID, index: 0, proposal: RESUME })).toBe('refused');
+    expect(duplicate.records).toEqual([
+      { index: 0, kind: 'resume', ref: RUN_RESUME_ID, result: 'queued', entryId: ENTRY_ID },
+      { index: 0, kind: 'resume', ref: RUN_RESUME_ID, result: 'refused', entryId: ENTRY_ID },
+    ]);
+
     const h = harness({
       runs: [parkedRecord('ambiguous', { runId: RUN_RESUME_ID, parkCount: 1 })],
       journals: { [RUN_RESUME_ID]: [conductEntry(RUN_RESUME_ID, 'parked')] },
@@ -473,6 +488,39 @@ describe('ConductorOrchestratorActionAdapter', () => {
     expect(await throwing.adapter.apply({ tickId: TICK_ID, index: 0, proposal: STOP })).toBe('failed');
     expect(throwing.requestLaneRunStop).not.toHaveBeenCalled();
     expect(throwing.records).toHaveLength(0);
+
+    const malformed = harness({
+      records: [actionRecord({ index: '0' as unknown as number })],
+      runs: [runRecord()],
+      journals: { [RUN_ID]: [conductEntry(RUN_ID, 'running')] },
+    });
+    expect(await malformed.adapter.apply({ tickId: TICK_ID, index: 0, proposal: STOP })).toBe('failed');
+    expect(malformed.requestLaneRunStop).not.toHaveBeenCalled();
+    expect(malformed.append).not.toHaveBeenCalled();
+  });
+
+  it('answers failed when an escalation response is not recognized', async () => {
+    for (const answer of [{ outcome: 'not-found' }, { outcome: 'unknown' }, 'recorded']) {
+      const h = harness({ raiseAttention: async () => answer });
+      expect(await h.adapter.apply({ tickId: TICK_ID, index: 0, proposal: ESCALATE })).toBe('failed');
+      expect(h.records.map((record) => record.result)).toEqual(['queued', 'failed']);
+    }
+
+    const recorded = harness({ raiseAttention: async () => ({ outcome: 'recorded' }) });
+    expect(await recorded.adapter.apply({ tickId: TICK_ID, index: 0, proposal: ESCALATE })).toBe('applied');
+    expect(recorded.records.map((record) => record.result)).toEqual(['queued', 'applied']);
+  });
+
+  it('serializes concurrent actions on the same tick and index', async () => {
+    const h = harness();
+    const [first, second] = await Promise.all([
+      h.adapter.apply({ tickId: TICK_ID, index: 0, proposal: ESCALATE }),
+      h.adapter.apply({ tickId: TICK_ID, index: 0, proposal: ESCALATE }),
+    ]);
+    expect(first).toBe('applied');
+    expect(second).toBe('already-applied');
+    expect(h.raiseAttention).toHaveBeenCalledTimes(1);
+    expect(h.records.filter((record) => record.result === 'applied')).toHaveLength(1);
   });
 
   it('answers failed when the final record cannot be written', async () => {

@@ -120,6 +120,34 @@ function mapPriorFinal(result: ActionRecordResult): OrchestratorActionResult {
   return 'failed';
 }
 
+const ACTION_RECORD_RESULTS: readonly ActionRecordResult[] = [
+  'queued',
+  'applied',
+  'refused',
+  'not-wired',
+  'failed',
+  'already-applied',
+];
+
+function isValidActionRecord(record: unknown): record is OrchestratorTickActionRecord {
+  if (typeof record !== 'object' || record === null || Array.isArray(record)) {
+    return false;
+  }
+  const candidate = record as Record<string, unknown>;
+  if (typeof candidate['index'] !== 'number' || !Number.isInteger(candidate['index'])) {
+    return false;
+  }
+  if (typeof candidate['kind'] !== 'string' || typeof candidate['ref'] !== 'string') {
+    return false;
+  }
+  const result = candidate['result'];
+  if (!ACTION_RECORD_RESULTS.some((value) => value === result)) {
+    return false;
+  }
+  const entryId = candidate['entryId'];
+  return entryId === null || typeof entryId === 'string';
+}
+
 function priorResultForIndex(
   records: readonly OrchestratorTickActionRecord[],
   index: number,
@@ -127,7 +155,7 @@ function priorResultForIndex(
   let finalResult: ActionRecordResult | null = null;
   let sawQueued = false;
   for (const record of records) {
-    if (typeof record !== 'object' || record === null || record.index !== index) {
+    if (record.index !== index) {
       continue;
     }
     if (record.result === 'queued') {
@@ -213,7 +241,6 @@ function mapResumeResult(result: RequestResumeResult): OrchestratorActionResult 
     case 'resume-recorded':
       return 'applied';
     case 'already-requested':
-      return 'already-applied';
     case 'not-found':
     case 'refused':
       return 'refused';
@@ -252,20 +279,25 @@ function mapStartResult(result: StartLaneRunResult): OrchestratorActionResult {
 }
 
 function mapEscalationResult(answer: unknown): OrchestratorActionResult {
-  if (typeof answer !== 'object' || answer === null) {
+  if (answer === undefined) {
     return 'applied';
   }
+  if (typeof answer !== 'object' || answer === null) {
+    return 'failed';
+  }
   const outcome = (answer as { readonly outcome?: unknown }).outcome;
+  if (outcome === 'recorded') {
+    return 'applied';
+  }
   if (outcome === 'refused') {
     return 'refused';
   }
-  if (outcome === 'failed') {
-    return 'failed';
-  }
-  return 'applied';
+  return 'failed';
 }
 
 export class ConductorOrchestratorActionAdapter implements OrchestratorActionPort {
+  private readonly inFlight = new Map<string, Promise<void>>();
+
   constructor(private readonly deps: ConductorOrchestratorActionAdapterDependencies) {}
 
   async apply(request: {
@@ -274,22 +306,50 @@ export class ConductorOrchestratorActionAdapter implements OrchestratorActionPor
     proposal: OrchestratorProposal;
   }): Promise<OrchestratorActionResult> {
     try {
-      const accepted = readAcceptedProposal(request.proposal);
-      if (accepted === null) {
-        return 'refused';
-      }
-      const existing = await this.deps.actionRecords.list(request.tickId);
-      if (!Array.isArray(existing)) {
-        return 'failed';
-      }
-      const prior = priorResultForIndex(existing, request.index);
-      if (prior !== null) {
-        return prior;
-      }
-      return await this.applyAccepted(request.tickId, request.index, accepted, existing);
+      const key = `${request.tickId}\u0000${request.index}`;
+      return await this.withActionLock(key, () => this.applyUnlocked(request));
     } catch {
       return 'failed';
     }
+  }
+
+  private async withActionLock<T>(key: string, run: () => Promise<T>): Promise<T> {
+    const previous = this.inFlight.get(key) ?? Promise.resolve();
+    let release = (): void => undefined;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => current);
+    this.inFlight.set(key, tail);
+    await previous;
+    try {
+      return await run();
+    } finally {
+      release();
+      if (this.inFlight.get(key) === tail) {
+        this.inFlight.delete(key);
+      }
+    }
+  }
+
+  private async applyUnlocked(request: {
+    tickId: string;
+    index: number;
+    proposal: OrchestratorProposal;
+  }): Promise<OrchestratorActionResult> {
+    const accepted = readAcceptedProposal(request.proposal);
+    if (accepted === null) {
+      return 'refused';
+    }
+    const existing = await this.deps.actionRecords.list(request.tickId);
+    if (!Array.isArray(existing) || !existing.every(isValidActionRecord)) {
+      return 'failed';
+    }
+    const prior = priorResultForIndex(existing, request.index);
+    if (prior !== null) {
+      return prior;
+    }
+    return await this.applyAccepted(request.tickId, request.index, accepted, existing);
   }
 
   private applyAccepted(
