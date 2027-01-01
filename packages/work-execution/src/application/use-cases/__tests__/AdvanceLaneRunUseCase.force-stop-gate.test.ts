@@ -462,7 +462,7 @@ function parkedMergeQueueEntry(mintedEntryId: string): MergeQueueEntryRecord {
 /** A minted queue entry id distinct from the harness ULID counter's ids. */
 const MINTED_ENTRY_ID = '01HZ0000000000000000000009';
 
-async function heldMergeEntryHarness(options: { readonly throwOnKey?: string } = {}): Promise<{
+async function heldMergeEntryHarness(options: { readonly unreadableJournal?: boolean } = {}): Promise<{
   harness: Harness;
   enqueueKey: string;
   mintedEntryId: string;
@@ -489,14 +489,11 @@ async function heldMergeEntryHarness(options: { readonly throwOnKey?: string } =
         return { outcome: 'dropped', entries: [], record: parkedMergeQueueEntry(MINTED_ENTRY_ID) };
       },
     };
-    if (options.throwOnKey !== undefined) {
+    if (options.unreadableJournal === true) {
       const real = deps.runJournal;
       deps.runJournal = Object.assign(Object.create(real) as LaneRunJournalAdapter, {
-        listForKey: async (key: string) => {
-          if (key === options.throwOnKey) {
-            throw new Error('journal unreadable');
-          }
-          return (real.listForKey as (...a: unknown[]) => Promise<unknown>)(key);
+        listForRun: async () => {
+          throw new Error('journal unreadable');
         },
       });
     }
@@ -511,16 +508,11 @@ async function heldMergeEntryHarness(options: { readonly throwOnKey?: string } =
 }
 
 describe('AdvanceLaneRunUseCase force stop with a held merge entry', () => {
-  it('force stop with a held merge entry waits on merge-train when the journal key read throws', async () => {
-    const built = laneRunMergeEnqueueKey(RUN_ID, 0, HEAD12);
-    expect(built.ok).toBe(true);
-    if (!built.ok) {
-      throw new Error('fixture must build a merge-enqueue key');
-    }
+  it('force stop with a held merge entry waits and drops nothing when the journal read throws', async () => {
     const { harness, listMergeEntriesCalls, dropMergeEntryCalls } =
-      await heldMergeEntryHarness({ throwOnKey: built.key });
+      await heldMergeEntryHarness({ unreadableJournal: true });
 
-    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'merge-train' });
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'facts-inconsistent' });
 
     expect(listMergeEntriesCalls).toHaveLength(0);
     expect(dropMergeEntryCalls).toHaveLength(0);
