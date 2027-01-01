@@ -31,6 +31,16 @@ export interface LaneRunParkRequest {
   readonly escalation?: string;
   /** The last guard check of the run's newest attempt, when it was not clean; the adapter re-checks it. */
   readonly agyGuardCheck?: AgyGuardCheckRecord;
+  /**
+   * The merge owner item that must exist beside the notice when a run parks for the owner to merge. The
+   * park only makes sure that it exists; the forge sync alone closes and reopens it.
+   */
+  readonly mergeItem?: {
+    readonly repository: string;
+    readonly number: number;
+    readonly laneId: string;
+    readonly planId: string | null;
+  };
 }
 
 /**
@@ -53,10 +63,14 @@ export interface LaneRunPremergeWaitClearRequest {
   readonly runId: string;
 }
 
-export type LaneRunParkNoticeResult =
+export type LaneRunParkNoticeResult = (
   | { readonly outcome: 'recorded'; readonly questionId?: string }
   | { readonly outcome: 'exists'; readonly questionId?: string }
-  | { readonly outcome: 'refused'; readonly reason: string };
+  | { readonly outcome: 'refused'; readonly reason: string }
+) & {
+  /** Present only when the requested merge item could not be recorded; the notice must be raised again. */
+  readonly mergeItem?: 'failed';
+};
 
 /** Lifecycle state of the asked park question, as the conductor may read it. */
 export type LaneRunParkQuestionState = 'open' | 'answered' | 'expired';

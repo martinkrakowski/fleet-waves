@@ -1773,6 +1773,8 @@ async function runCommand(
       }
       // GCPARK1d: never leave while a release is mid-run: its worktree work ends on its own call deadlines.
       await runtime.conductor.releaseParkedWorktrees?.whenIdle?.();
+      // The watch-log side step is detached, so the driver stops and joins it before exiting.
+      await watchLogs?.stop();
       // OT5: stop the background exporter within the 2 s stop race (plan §3.5).
       await stopTelemetryExporter(runtime);
       // K9: close the change-feed reader after the poll loop; idempotent.
