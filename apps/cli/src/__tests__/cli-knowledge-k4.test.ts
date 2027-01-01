@@ -125,6 +125,16 @@ describe("K4 CLI commands", () => {
       expect(invocation.text).not.toContain("k3");
     });
 
+    it("candidates prints a claim with a line break and control characters on one line", async () => {
+      const repo = runtime.knowledge.knowledgeEntryRepository;
+      await repo.saveEntry(entry({ id: "k0", claimText: "claim with\u000a\u0085\u202ebreak" }));
+
+      const invocation = await cli(["knowledge", "candidates", "attempt-1"]);
+
+      expect(invocation.code).toBe(0);
+      expect(invocation.text).toBe("k0  score=-  claim with\\u000a\\u0085\\u202ebreak\n");
+    });
+
     it("exits 2 when no attempt id is given", async () => {
       const invocation = await cli(["knowledge", "candidates"]);
       expect(invocation.code).toBe(2);
