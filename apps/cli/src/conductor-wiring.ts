@@ -296,6 +296,25 @@ export function agyLaneSeatActive(installation: FleetInstallation | undefined, n
 }
 
 /**
+ * F4w: the number of distinct reviewer-chain seats turned on now — neither the
+ * step nor the seat inactive, as `isSeatInactive` reads it. No reviewer chain
+ * or no active seat gives 0, which the review queue cap reads as off. The
+ * caller takes the count once, when the wiring is built.
+ */
+export function activeReviewerSeatCountOf(installation: FleetInstallation | undefined, nowIso: string): number {
+  const steps = installation?.chains?.reviewer ?? [];
+  const active = new Set<string>();
+  for (const step of steps) {
+    if (isSeatInactive(step, nowIso)) continue;
+    const seat = installation?.seats?.find((candidate) => candidate.id === step.seatId);
+    if (seat !== undefined && !isSeatInactive(seat, nowIso)) {
+      active.add(step.seatId);
+    }
+  }
+  return active.size;
+}
+
+/**
  * IH1b: whether a host may still be offered to the reserve given the runner
  * tunnel's up-set. Only a tunnel-managed `ssh` `opencode` host can ever be
  * excluded by it: a `local` or `agy` host needs no tunnel and is always up.
@@ -654,6 +673,13 @@ export function buildLiveConductorDriver(
         runtime.runnerTunnel.upHosts?.bind(runtime.runnerTunnel),
       ),
     isPairQuarantined: (pair, nowIso) => preflightPairs.isQuarantinedForAdmission(pair, nowIso),
+    // F4w: the review queue cap counts the active reviewer seats once, at the
+    // build of the wiring; a seat turned on or off later counts from the next
+    // driver start. With the setting off, no seat count is passed and nothing
+    // changes. `reviewQueueDepthOverride` stays unset.
+    ...(policy.reviewQueueCap
+      ? { reviewSeatCount: activeReviewerSeatCountOf(runtime.installation, new Date().toISOString()) }
+      : {}),
     // B3: one admission at a time per state directory, so parallel starts do not race check, reserve and re-check.
     admissionSerializer,
     newReservationId: () => 'res-' + conductor.newUlid(),
@@ -729,6 +755,11 @@ export function buildLiveConductorDriver(
       ? {}
       : { ciFailureDetails: instrumentPort(conductor.ciFailureDetails, passRecorder, { '*': 'pr-ops' }) }),
     ciFixRounds: policy.ciFixRounds,
+    // The brief of a CI-fix round names the merged tree its checks ran on; off unless the operator host sets
+    // `FLEET_CI_FIX_MERGED_TREE=1`.
+    ...(process.env['FLEET_CI_FIX_MERGED_TREE'] === '1'
+      ? { pullRequestMerge: instrumentPort(execution.workspace, passRecorder, { '*': 'remote-probe' }) }
+      : {}),
     // The single rerun of a run's failed CI jobs (policy.conductor.ciRerunFailedOnce); off unless the setting is on.
     ciRerunFailedOnce: policy.ciRerunFailedOnce,
     maxSeatParks: policy.maxSeatParks,

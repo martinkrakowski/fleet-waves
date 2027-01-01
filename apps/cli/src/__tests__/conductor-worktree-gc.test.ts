@@ -2883,6 +2883,7 @@ describe('the final extra-roots batch of a manual sweep', () => {
       async isCwdOfLiveProcess() { return 'free' as const; },
       async realPath(path: string) { return path; },
       async readHead() { return SHA; },
+      async nestedCommits() { return 'none' as const; },
       async removeWorktree(_repository: string, path: string) { host.removed.push(path); return true; },
     };
     return host as ExtraRootHost & { listed: number; removed: string[] };

@@ -1,4 +1,4 @@
-import { isAbsolute, normalize } from 'node:path';
+import { isAbsolute } from 'node:path';
 import { types } from 'node:util';
 
 import {
@@ -1439,33 +1439,34 @@ const MAX_GATE_SLOTS = 4096;
 
 /**
  * The optional `runner.gateSlot.cacheRoot`: the absolute folder on that host
- * below which every worktree gets a task cache of its own. Absent means no
- * cache folder is declared, and nothing is filled in. The root folder is
- * refused, also when it is written as `//` or `/.`, so the normalised path
- * decides and not the text.
+ * meant for the task caches of the worktrees. Absent means no cache folder is
+ * declared, and nothing is filled in. No command uses the setting yet.
  */
 function readGateSlotCacheRoot(
   section: JsonObject,
   fieldPath: string,
   errors: string[],
 ): { readonly value: string | undefined; readonly refused: boolean } {
-  if (!Object.hasOwn(section, 'cacheRoot')) {
+  const field = readOptionalDataField(section, 'cacheRoot');
+  if (field.kind === 'absent') {
     return { value: undefined, refused: false };
   }
-  const cacheRoot = readOptionalAbsolutePath(section, 'cacheRoot', `${fieldPath}.cacheRoot`, errors);
-  if (cacheRoot === undefined) {
+  if (field.kind === 'accessor') {
+    errors.push(`${fieldPath}.cacheRoot: must be a plain data property`);
     return { value: undefined, refused: true };
   }
-  if (normalize(cacheRoot) === '/') {
-    // The rule text is held in a local value on purpose: the positioned-error
-    // table (positioned-errors.ts) is outside this unit's files, and a rule it
-    // does not list is answered with the closed default ("not valid") instead
-    // of the reason. The line itself names the field.
-    const refusal = `${fieldPath}.cacheRoot: must not be the root folder`;
-    errors.push(refusal);
+  const value = field.value;
+  if (typeof value !== 'string' || !value.startsWith('/')) {
+    errors.push(`${fieldPath}.cacheRoot: must be an absolute path`);
     return { value: undefined, refused: true };
   }
-  return { value: cacheRoot, refused: false };
+  if (!isExtraRootPath(value)) {
+    errors.push(
+      `${fieldPath}.cacheRoot: must be an absolute path other than "/" with no empty, "." or ".." segment, trailing slash or control character`,
+    );
+    return { value: undefined, refused: true };
+  }
+  return { value, refused: false };
 }
 
 function parseGateSlot(
@@ -2329,6 +2330,18 @@ function parseHost(
       `${hostPath}.runner: required when the host holds the lane-runner role`,
     );
   }
+  const cacheRoot = runner?.gateSlot?.cacheRoot;
+  if (cacheRoot !== undefined) {
+    const cache = pathComparisonSegments(cacheRoot);
+    const root = pathComparisonSegments(worktreeRoot);
+    const cacheInsideRoot = root.every((segment, index) => cache[index] === segment);
+    const rootInsideCache = cache.every((segment, index) => root[index] === segment);
+    if (cacheInsideRoot || rootInsideCache) {
+      errors.push(
+        `${hostPath}.runner.gateSlot.cacheRoot: must not be, lie inside or contain the worktreeRoot of its host`,
+      );
+    }
+  }
   const hostd = parseHostd(entry, hostPath, transport, errors);
   return {
     transport,
@@ -2342,6 +2355,11 @@ function parseHost(
     ...(runner !== undefined ? { runner } : {}),
     ...(hostd !== undefined ? { hostd } : {}),
   };
+}
+
+/** Whole path segments after dropping empty and `.` segments, so a comparison sees normalized paths. */
+function pathComparisonSegments(value: string): readonly string[] {
+  return value.split('/').filter((segment) => segment !== '' && segment !== '.');
 }
 
 const HOSTD_MODES: readonly HostdMode[] = ['off', 'shadow', 'on'];

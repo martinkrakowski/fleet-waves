@@ -7,6 +7,8 @@
 import { execFile } from 'node:child_process';
 import { opendir, lstat, readdir, readlink, realpath } from 'node:fs/promises';
 
+import { LocalExecutor, readNestedCommits } from '@fleet/work-execution';
+
 import type { CwdProbe, ExtraRootHost, ExtraRootWorktree } from './conductor-extra-root-gc.js';
 
 const GIT_TIMEOUT_MS = 60_000;
@@ -137,6 +139,7 @@ export async function isCwdOfLiveProcess(path: string, procRoot = '/proc'): Prom
 }
 
 export function createExtraRootHost(): ExtraRootHost {
+  const executor = new LocalExecutor();
   return {
     async listWorktrees(repository) {
       const result = await git(['-C', repository, 'worktree', 'list', '--porcelain']);
@@ -171,6 +174,10 @@ export function createExtraRootHost(): ExtraRootHost {
       return result.code === 0 && /^[0-9a-f]{40,64}$/.test(head) ? head : null;
     },
     isCwdOfLiveProcess,
+    async nestedCommits(path) {
+      // The search is slow and bounded: it answers `unknown` when it cannot answer.
+      return readNestedCommits(executor, path);
+    },
     async removeWorktree(repository, path) {
       const result = await git(['-C', repository, 'worktree', 'remove', path], REMOVE_TIMEOUT_MS);
       return result.code === 0;
