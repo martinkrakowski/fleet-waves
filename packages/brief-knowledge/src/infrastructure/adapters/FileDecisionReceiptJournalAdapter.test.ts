@@ -10,7 +10,7 @@
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import {
   FileDecisionReceiptJournalAdapter,
@@ -1018,11 +1018,19 @@ describe('FileDecisionReceiptJournalAdapter', () => {
     );
     // While the previous month's lock is held elsewhere, the settle already
     // holds the current month's: the order an outcome append uses too.
+    // The settle cannot succeed before the other lock is gone, so its end is the only limit of this wait:
+    // a fixed time would measure the disk.
+    let ended = false;
+    const end = (): void => { ended = true; };
+    void settling.then(end, end);
     try {
-      await vi.waitFor(async () => {
-        expect(await receiptFileNames(tempDir)).toContain('2026-01.jsonl.lock');
-      });
-      expect(await receiptFileNames(tempDir)).not.toContain('2026-01.jsonl');
+      let names = await receiptFileNames(tempDir);
+      while (!ended && !names.includes('2026-01.jsonl.lock')) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        names = await receiptFileNames(tempDir);
+      }
+      expect(names).toContain('2026-01.jsonl.lock');
+      expect(names).not.toContain('2026-01.jsonl');
     } finally {
       await fs.unlink(previousLock);
       await settling;

@@ -321,6 +321,16 @@ describe('runPullAgent', () => {
     const pullAnswered = new Promise<void>((resolve) => {
       pullFailed = resolve;
     });
+    let behindEnded: () => void = () => undefined;
+    const behindRecorded = new Promise<void>((resolve) => {
+      behindEnded = resolve;
+    });
+    const audit: AuditLog = {
+      record: async (entry) => {
+        if (entry.id === 'job-behind/result') behindEnded();
+        return { ok: true };
+      },
+    };
     let pulls = 0;
     const { client, requests } = recordingClient(async (request) => {
       if (request.url.endsWith('/runner/v1/leases')) {
@@ -330,10 +340,8 @@ describe('runPullAgent', () => {
           await firstInFlight;
           return reply(200, lines(frames('job-behind', 2)));
         }
-        // The second job has ended, so its outcome is queued behind the held post.
-        await vi.waitFor(async () => {
-          expect(await readFile(path.join(stateDir, 'audit.jsonl'), 'utf8')).toContain('job-behind/result');
-        });
+        // The end of the second job is recorded, and one turn later its outcome is queued behind the held post.
+        await behindRecorded;
         await new Promise((resolve) => setImmediate(resolve));
         pullFailed();
         return reply(500);
@@ -345,7 +353,7 @@ describe('runPullAgent', () => {
       await new Promise((resolve) => setImmediate(resolve));
       return reply(200);
     });
-    const { opts } = options(client, { maxJobs: 5 });
+    const { opts } = options(client, { maxJobs: 5, audit });
     expect(await runPullAgent(opts)).toBe(EXIT_UNDELIVERED);
     expect(requests.map((request) => request.url)).toContain(`${SERVER}/runner/v1/jobs/job-behind/frames`);
   });
