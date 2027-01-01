@@ -63,6 +63,7 @@ export const GET_ROUTE_PATTERNS: readonly string[] = [
 /** Method and pattern -> scope for every mutation (non-GET) route under /v1. */
 export const MUTATION_ROUTE_RULES: ReadonlyArray<readonly [string, string, string]> = [
   ["POST", "/v1/orchestrators", "orchestrate"],
+  ["POST", "/v1/orchestrators/:id/activity", "orchestrate"],
   ["POST", "/v1/orchestrators/:id/heartbeat", "orchestrate"],
   ["POST", "/v1/orchestrators/:id/retire", "orchestrate"],
   ["POST", "/v1/snapshots/:section", "orchestrate"],
