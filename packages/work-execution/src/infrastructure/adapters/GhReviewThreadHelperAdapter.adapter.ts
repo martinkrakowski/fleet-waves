@@ -14,6 +14,8 @@
  * phrases.
  */
 
+import { sameRepositoryRef } from '@fleet/shared';
+
 import type {
   ListReviewThreadsRequest,
   ListReviewThreadsResult,
@@ -334,16 +336,12 @@ function parseThreadLocation(stdout: string, requestedThreadId: string): ThreadL
   return { number, owner, repo: repository.name };
 }
 
-/** The thread is on the requested pull request; owner and repo compare in lower case. */
+/** The thread is on the requested pull request of the same repository. */
 function sameRepositoryPullRequest(location: ThreadLocation, valid: ValidRequest): boolean {
   if (!isValidRepositorySegment(location.owner) || !isValidRepositorySegment(location.repo)) {
     return false;
   }
-  return (
-    location.number === valid.number &&
-    location.owner.toLowerCase() === valid.owner.toLowerCase() &&
-    location.repo.toLowerCase() === valid.repo.toLowerCase()
-  );
+  return location.number === valid.number && sameRepositoryRef(location, valid);
 }
 
 export class GhReviewThreadHelperAdapter implements ReviewThreadHelperPort {

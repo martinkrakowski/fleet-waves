@@ -434,6 +434,64 @@ describe('GhReviewThreadHelperAdapter', () => {
     expect(calls).toHaveLength(1);
   });
 
+  it('replies and resolves on a repository asked for under its earlier name', async () => {
+    const recorded = {
+      __typename: 'PullRequestReviewThread',
+      id: 'PRRT_1',
+      pullRequest: { number: 42, repository: { name: 'fleet-waves', owner: { login: 'martinkrakowski' } } },
+    };
+    const earlier = { repository: { owner: 'martinkrakowski', repo: 'fleet-v2' } };
+    const reply = scripted(checkAnswer(recorded), REPLY_ANSWER);
+    expect(await adapterFor(reply.runGh).replyToReviewThread(replyRequest(earlier))).toEqual({ outcome: 'ok', commentId: 'IC_1' });
+    expect(reply.calls).toHaveLength(2);
+    expect(JSON.stringify(reply.calls[0]!.args)).not.toContain('addPullRequestReviewThreadReply');
+    expect(JSON.stringify(reply.calls[1]!.args)).toContain('addPullRequestReviewThreadReply');
+
+    const resolve = scripted(checkAnswer(recorded), RESOLVE_ANSWER);
+    expect(await adapterFor(resolve.runGh).resolveReviewThread(resolveRequest(earlier))).toEqual({ outcome: 'ok', isResolved: true });
+    expect(resolve.calls).toHaveLength(2);
+    expect(JSON.stringify(resolve.calls[0]!.args)).not.toContain('resolveReviewThread(input');
+    expect(JSON.stringify(resolve.calls[1]!.args)).toContain('resolveReviewThread(input');
+  });
+
+  it('a thread of a fork or a look-alike repository is refused before any mutation', async () => {
+    const earlier = { repository: { owner: 'martinkrakowski', repo: 'fleet-v2' } };
+    const refused = {
+      outcome: 'refused',
+      code: 'thread-not-on-pull-request',
+      reason: 'review thread belongs to another pull request',
+    };
+    const repositories = [
+      { name: 'fleet-waves', owner: { login: 'someone' } },
+      { name: 'other', owner: { login: 'martinkrakowski' } },
+      { name: 'fleet-waves-2', owner: { login: 'martinkrakowski' } },
+      { name: 'fleet-v2', owner: { login: 'someone' } },
+    ];
+    const ours = scripted(
+      checkAnswer({
+        __typename: 'PullRequestReviewThread',
+        id: 'PRRT_1',
+        pullRequest: { number: 42, repository: { name: 'fleet-waves', owner: { login: 'martinkrakowski' } } },
+      }),
+      REPLY_ANSWER,
+    );
+    expect(await adapterFor(ours.runGh).replyToReviewThread(replyRequest(earlier))).toEqual({ outcome: 'ok', commentId: 'IC_1' });
+    expect(ours.calls).toHaveLength(2);
+
+    for (const repository of repositories) {
+      const recorded = { ...onThread(), pullRequest: { number: 42, repository } };
+      const reply = scripted(checkAnswer(recorded), REPLY_ANSWER);
+      expect(await adapterFor(reply.runGh).replyToReviewThread(replyRequest(earlier))).toEqual(refused);
+      expect(reply.calls).toHaveLength(1);
+      expect(JSON.stringify(reply.calls[0]!.args)).not.toContain('addPullRequestReviewThreadReply');
+
+      const resolve = scripted(checkAnswer(recorded), RESOLVE_ANSWER);
+      expect(await adapterFor(resolve.runGh).resolveReviewThread(resolveRequest(earlier))).toEqual(refused);
+      expect(resolve.calls).toHaveLength(1);
+      expect(JSON.stringify(resolve.calls[0]!.args)).not.toContain('resolveReviewThread(input');
+    }
+  });
+
   it('an ownership check naming another thread id is thread-not-found before any mutation', async () => {
     // The check query returns a well-formed PullRequestReviewThread whose
     // pull request matches the request, but its node id is not the requested

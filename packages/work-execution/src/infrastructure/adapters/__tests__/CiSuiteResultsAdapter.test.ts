@@ -22,6 +22,7 @@ const run = (over: Json = {}): Json => ({
   event: 'pull_request',
   path: '.github/workflows/gate.yml',
   head_repository: { full_name: 'o/r' },
+  repository: { full_name: 'o/r' },
   status: 'completed',
   pull_requests: [{ number: 5, head: { sha: HEAD }, base: { sha: BASE } }],
   ...over,
@@ -48,12 +49,26 @@ const SKIPPED = [
 ];
 const file = (filename: string, previous_filename?: string): Json => ({ filename, ...(previous_filename === undefined ? {} : { previous_filename }) });
 
-function forge(over: { files?: unknown; runs?: unknown; jobs?: unknown; logs?: Record<number, string>; post?: number; rerunSeen?: Json } = {}) {
+function forge(
+  over: {
+    owner?: string;
+    repo?: string;
+    files?: unknown;
+    runs?: unknown;
+    jobs?: unknown;
+    logs?: Record<number, string>;
+    post?: number;
+    rerunSeen?: Json;
+  } = {},
+) {
   const calls: string[][] = [];
   let posted = false;
+  const owner = over.owner ?? 'o';
+  const repo = over.repo ?? 'r';
+  const repository = `${owner}/${repo}`;
   const adapter = new CiSuiteResultsAdapter({
-    owner: 'o',
-    repo: 'r',
+    owner,
+    repo,
     now: () => new Date('2026-12-22T10:00:00Z'),
     runGh: async (args) => {
       calls.push([...args]);
@@ -71,7 +86,7 @@ function forge(over: { files?: unknown; runs?: unknown; jobs?: unknown; logs?: R
         const jobs = over.jobs ?? GREEN;
         return answer(JSON.stringify(Array.isArray(jobs) ? { total_count: jobs.length, jobs } : jobs));
       }
-      if (path === `repos/o/r/compare/${BASE}...${HEAD}`) {
+      if (path === `repos/${repository}/compare/${BASE}...${HEAD}`) {
         return over.files === undefined ? answer('', 1) : answer(JSON.stringify({ files: over.files }));
       }
       const log = over.logs?.[Number(/jobs\/(\d+)\/logs$/.exec(path)?.[1])];
@@ -147,6 +162,85 @@ describe('CiSuiteResultsAdapter', () => {
     ['an unreadable answer', 'not json'],
   ])('is pending, never a pass: %s', async (_name, runs) => {
     expect(await read(forge({ runs }))).toMatchObject({ outcome: 'pending' });
+  });
+
+  it('reads the suites of a repository configured under its earlier name', async () => {
+    const f = forge({
+      owner: 'martinkrakowski',
+      repo: 'fleet-v2',
+      runs: [
+        run({
+          pull_requests: [],
+          head_repository: { full_name: 'martinkrakowski/fleet-waves' },
+          repository: { full_name: 'martinkrakowski/fleet-waves' },
+        }),
+      ],
+    });
+    const pass = { verdict: 'pass', detail: 'gate succeeded in CI run 7' };
+    expect(await read(f)).toEqual({ outcome: 'evaluated', results: [pass, pass, pass] });
+    expect(f.calls.length).toBeGreaterThan(0);
+    expect(
+      f.calls.every((args) => (args.find((arg) => arg.startsWith('repos/')) ?? '').startsWith('repos/martinkrakowski/fleet-v2/')),
+    ).toBe(true);
+  });
+
+  it('a run of a fork is left out', async () => {
+    const pass = { verdict: 'pass', detail: 'gate succeeded in CI run 7' };
+    const ours = forge({
+      owner: 'martinkrakowski',
+      repo: 'fleet-v2',
+      runs: [
+        run({
+          head_repository: { full_name: 'martinkrakowski/fleet-waves' },
+          repository: { full_name: 'martinkrakowski/fleet-waves' },
+        }),
+      ],
+    });
+    expect(await read(ours)).toEqual({ outcome: 'evaluated', results: [pass, pass, pass] });
+    for (const headRepository of ['someone/fleet-waves', 'someone/fleet-v2', 'martinkrakowski/fleet-waves-2']) {
+      const f = forge({
+        owner: 'martinkrakowski',
+        repo: 'fleet-v2',
+        runs: [
+          run({
+            head_repository: { full_name: headRepository },
+            repository: { full_name: 'martinkrakowski/fleet-waves' },
+          }),
+        ],
+      });
+      expect(await read(f)).toEqual({ outcome: 'pending', reason: 'no gate run at this head' });
+    }
+  });
+
+  it('a run without a readable head repository is left out', async () => {
+    const base = { full_name: 'martinkrakowski/fleet-waves' };
+    const pass = { verdict: 'pass', detail: 'gate succeeded in CI run 7' };
+    const readable = forge({
+      owner: 'martinkrakowski',
+      repo: 'fleet-v2',
+      runs: [run({ head_repository: base, repository: base })],
+    });
+    expect(await read(readable)).toEqual({ outcome: 'evaluated', results: [pass, pass, pass] });
+    const bare = (): Json => ({
+      id: 7,
+      run_attempt: 1,
+      head_sha: HEAD,
+      event: 'pull_request',
+      path: '.github/workflows/gate.yml',
+      status: 'completed',
+      pull_requests: [{ number: 5, head: { sha: HEAD }, base: { sha: BASE } }],
+    });
+    for (const over of [
+      {},
+      { head_repository: null, repository: null },
+      { head_repository: 7, repository: 7 },
+      { head_repository: {}, repository: {} },
+      { head_repository: base },
+      { repository: base },
+    ]) {
+      const f = forge({ owner: 'martinkrakowski', repo: 'fleet-v2', runs: [{ ...bare(), ...over }] });
+      expect(await read(f)).toEqual({ outcome: 'pending', reason: 'no gate run at this head' });
+    }
   });
 
   it.each([

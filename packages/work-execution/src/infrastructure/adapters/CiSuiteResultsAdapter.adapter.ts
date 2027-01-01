@@ -121,7 +121,7 @@ function suiteJobsOf(jobs: readonly JobFact[]): 'succeeded' | 'skipped' | 'neith
 }
 
 /** The newest gate run of this head, `null` when there is none, `undefined` when the answer cannot be read. */
-function newestRunOf(text: string, headSha: string, repository: string): RunFact | null | undefined {
+function newestRunOf(text: string, headSha: string): RunFact | null | undefined {
   const runs = parseObject(text)?.workflow_runs;
   if (!Array.isArray(runs)) {
     return undefined;
@@ -131,8 +131,16 @@ function newestRunOf(text: string, headSha: string, repository: string): RunFact
     if (!isRecord(run) || !isId(run.id) || !isId(run.run_attempt)) {
       return undefined;
     }
-    const from = isRecord(run.head_repository) ? run.head_repository.full_name : undefined;
-    if (run.head_sha !== headSha || run.event !== 'pull_request' || run.path !== WORKFLOW_PATH || from !== repository) {
+    // The forge resolves the configured name itself; equal names in its answer prove this is not a fork.
+    if (
+      run.head_sha !== headSha ||
+      run.event !== 'pull_request' ||
+      run.path !== WORKFLOW_PATH ||
+      !isRecord(run.head_repository) ||
+      !isRecord(run.repository) ||
+      typeof run.head_repository.full_name !== 'string' ||
+      run.head_repository.full_name !== run.repository.full_name
+    ) {
       continue;
     }
     if (newest === null || run.id > newest.id) {
@@ -241,7 +249,7 @@ export class CiSuiteResultsAdapter implements CiSuiteResultsPort {
       const text = await gh(
         `repos/${repository}/actions/workflows/gate.yml/runs?head_sha=${headSha}&event=pull_request&per_page=${PAGE_SIZE}`,
       );
-      return text === null ? undefined : newestRunOf(text, headSha, repository);
+      return text === null ? undefined : newestRunOf(text, headSha);
     };
 
     const run = await readRun();
