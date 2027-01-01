@@ -48,17 +48,55 @@ const SKIPPED_TEST_FILE = 'import { it } from "vitest";\nit.skip("does not run",
 /** The command that names the test file of the package. */
 const NAMED_COMMAND = ['yarn', 'workspace', PACKAGE, 'test', 'src/missing.test.ts'];
 
-/** The command that names the test file by its repository path. */
-const REPOSITORY_PATH_COMMAND = [
-  'yarn',
-  'workspace',
-  PACKAGE,
-  'test',
-  'packages/demo/src/missing.test.ts',
-];
-
 /** Coverage declared by a command that names a test file. */
 const COVERAGE = { reader: 'vitest-summary', unitKind: 'tests', minUnits: 1 } as const;
+
+/** What a command can name, and the argument that names it. */
+const NAMED_FILES = {
+  found: 'src/found.test.ts',
+  skipped: 'src/skipped.test.ts',
+  missing: 'src/missing.test.ts',
+  deleted: 'src/deleted.test.ts',
+  'deleted elsewhere': 'src/elsewhere.test.ts',
+  'repository path': 'packages/demo/src/by-path.test.ts',
+} as const;
+type NamedFile = keyof typeof NAMED_FILES;
+type Verdict = GatePredicateResult['verdict'];
+
+/**
+ * Every case of a command that names test files: the files, the exit code and
+ * whether each package.json of the candidate can be read; then the verdict
+ * without declared coverage and the one with it. Declared coverage decides
+ * alone, so its verdict never depends on why no test ran.
+ */
+const VERDICTS: readonly (readonly [readonly NamedFile[], 0 | 1, 'readable' | 'unreadable', Verdict, Verdict])[] = [
+  [['found'], 0, 'readable', 'pass', 'pass'],
+  [['found'], 0, 'unreadable', 'pass', 'pass'],
+  [['skipped'], 0, 'readable', 'pass', 'unknown'],
+  [['skipped'], 0, 'unreadable', 'pass', 'unknown'],
+  [['missing'], 0, 'readable', 'fail', 'unknown'],
+  [['missing'], 0, 'unreadable', 'fail', 'unknown'],
+  [['deleted'], 0, 'readable', 'not-applicable', 'unknown'],
+  [['deleted'], 0, 'unreadable', 'unknown', 'unknown'],
+  [['deleted elsewhere'], 0, 'readable', 'fail', 'unknown'],
+  [['deleted elsewhere'], 0, 'unreadable', 'unknown', 'unknown'],
+  [['repository path'], 0, 'readable', 'pass', 'unknown'],
+  [['repository path'], 0, 'unreadable', 'pass', 'unknown'],
+  [['found', 'missing'], 0, 'readable', 'pass', 'pass'],
+  [['found', 'missing'], 0, 'unreadable', 'pass', 'pass'],
+  [['deleted', 'missing'], 0, 'readable', 'fail', 'unknown'],
+  [['deleted', 'missing'], 0, 'unreadable', 'unknown', 'unknown'],
+  [['deleted', 'repository path'], 0, 'readable', 'fail', 'unknown'],
+  [['deleted', 'repository path'], 0, 'unreadable', 'unknown', 'unknown'],
+  // Another exit code decides before the package.json is read.
+  [['found'], 1, 'unreadable', 'fail', 'fail'],
+  [['skipped', 'found'], 1, 'unreadable', 'fail', 'fail'],
+  [['missing'], 1, 'unreadable', 'fail', 'fail'],
+  [['deleted'], 1, 'unreadable', 'fail', 'fail'],
+  [['deleted elsewhere'], 1, 'unreadable', 'fail', 'fail'],
+  [['repository path'], 1, 'unreadable', 'fail', 'fail'],
+  [['deleted', 'missing'], 1, 'unreadable', 'fail', 'fail'],
+];
 
 /** The command that runs the whole package. */
 const WHOLE_COMMAND = ['yarn', 'workspace', PACKAGE, 'test'];
@@ -84,6 +122,9 @@ class GateHost implements CommandExecutorPort {
   /** When true, the read of the changed files fails, as an unreadable change does. */
   unreadableChange = false;
 
+  /** When false, the runner exits 1 when it finds no file. */
+  passWithNoTests = true;
+
   private readonly inner = new LocalExecutor();
 
   constructor(private readonly repo: string) {}
@@ -103,7 +144,7 @@ class GateHost implements CommandExecutorPort {
   private runWorkspaceTest(command: readonly string[]): CommandRunResult {
     const folder = join(this.repo, ...folderOfPackage(command[2] ?? '').split('/'));
     const files = command.slice(4).filter((argument) => !argument.startsWith('-'));
-    const run = spawnSync(process.execPath, [VITEST_CLI, 'run', '--passWithNoTests', ...files], {
+    const run = spawnSync(process.execPath, [VITEST_CLI, 'run', ...(this.passWithNoTests ? ['--passWithNoTests'] : []), ...files], {
       cwd: folder,
       encoding: 'utf8',
     });
@@ -278,19 +319,30 @@ describe('the gate command that named a test file and ran none', { timeout: 30_0
     expect(results[2]?.detail).toBe('exit 0, no test ran: the named test file was deleted by this change');
   });
 
-  it('applies the named test judgement to commands with declared coverage', async () => {
-    write('packages/demo/src/missing.test.ts', TEST_FILE);
+  it.each(VERDICTS)('files %j, exit %i, package.json %s: %s, and %s with declared coverage', async (files, exit, packageJson, plain, covered) => {
+    // The runner leaves its cache there; the second gate run needs a clean worktree.
+    write('.gitignore', 'node_modules\n');
+    write('packages/demo/src/found.test.ts', exit === 0 ? TEST_FILE : TEST_FILE.replace('{}', '{ throw new Error("fails"); }'));
+    write('packages/demo/src/skipped.test.ts', SKIPPED_TEST_FILE);
+    write('packages/demo/src/by-path.test.ts', TEST_FILE);
+    write('packages/demo/src/deleted.test.ts', TEST_FILE);
+    write('packages/other/src/elsewhere.test.ts', TEST_FILE);
     baseCommit = commit('base');
-    unlinkSync(join(repo, 'packages', 'demo', 'src', 'missing.test.ts'));
+    unlinkSync(join(repo, 'packages/demo/src/deleted.test.ts'));
+    unlinkSync(join(repo, 'packages/other/src/elsewhere.test.ts'));
+    if (packageJson === 'unreadable') {
+      write('packages/demo/package.json', '{}');
+      write('packages/other/package.json', '{}');
+    }
     head = commit('candidate');
-    const results = await evaluateCommands([
-      { argv: NAMED_COMMAND, coverage: COVERAGE },
-      { argv: REPOSITORY_PATH_COMMAND, coverage: COVERAGE },
-    ]);
-    expect(results[2]?.verdict).toBe('not-applicable');
-    expect(results[2]?.detail).toBe('exit 0, no test ran: the named test file was deleted by this change');
-    expect(results[3]?.verdict).toBe('pass');
-    expect(results[3]?.detail).toBe('exit 0, no test ran: the file is named by its repository path');
+    host.passWithNoTests = exit === 0;
+    const argv = ['yarn', 'workspace', PACKAGE, 'test', ...files.map((file) => NAMED_FILES[file])];
+
+    const withCoverage = (await evaluateCommands([{ argv, coverage: COVERAGE }]))[2];
+    expect(withCoverage).toMatchObject({ verdict: covered, exitCode: exit, coverage: expect.anything() });
+    expect(withCoverage?.detail).not.toContain('no test ran');
+    const withoutCoverage = (await evaluateCommands([{ argv }]))[2];
+    expect(withoutCoverage).toMatchObject({ verdict: plain, exitCode: exit });
   });
 
   it('fails when the deleted file of that name belongs to another package', async () => {
@@ -303,7 +355,7 @@ describe('the gate command that named a test file and ran none', { timeout: 30_0
     expect(results[2]?.detail).toBe('exit 0, no test ran: no test file matches src/missing.test.ts');
   });
 
-  it('keeps the deleted-file verdict when another package of the same name cannot be read', async () => {
+  it('keeps the deleted-file verdict when the package.json of another deleted file of the same name cannot be read', async () => {
     write('packages/demo/src/missing.test.ts', TEST_FILE);
     write('packages/other/src/missing.test.ts', TEST_FILE);
     baseCommit = commit('base');

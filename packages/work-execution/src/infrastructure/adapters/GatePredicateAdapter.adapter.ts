@@ -3875,10 +3875,11 @@ export class GatePredicateAdapter implements GatePredicatePort {
 
     const raw = rawVerdict(run, this.isRemote(executor));
     // A command that named a test file and ran none proved nothing: the
-    // runner's own line says so. Declared coverage does not change this: a
-    // coverage reader cannot tell this line from a missing summary.
+    // runner's own line says so. Only a command without declared coverage is
+    // judged here: a declared count that was not read is never a pass.
     if (
       raw === 'pass' &&
+      command.coverage === undefined &&
       namedTestRun(command.argv, run.stdout, run.stderr) === 'ran-none'
     ) {
       return await this.namedTestRunResult(
