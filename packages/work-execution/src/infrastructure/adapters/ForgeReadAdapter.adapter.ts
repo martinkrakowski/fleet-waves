@@ -4215,12 +4215,9 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
   }
 
   private pullRequestSizeTarget(record: Record<string, unknown> | null): PullRequestSizeTarget | MergeRuleUnavailable {
-    if (record === null) {
+    const number = record?.pullRequestNumber;
+    if (record === null || !isCount(number) || number < 1 || number > MAX_PULL_REQUEST_NUMBER) {
       return mergeRuleUnavailable('invalid-request');
-    }
-    const number = record.pullRequestNumber;
-    if (!isCount(number) || number < 1 || number > MAX_PULL_REQUEST_NUMBER) {
-      return mergeRuleUnavailable('unreadable-answer');
     }
     const target = readReviewFactTarget(record, this.owner, this.repo);
     if (target.kind === 'refused') {

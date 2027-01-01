@@ -161,11 +161,11 @@ describe('ForgeReadAdapter pull request size reads', () => {
 
   it('makes no call without a forge or with a refused request', async () => {
     const refused: readonly (readonly [Record<string, unknown>, string])[] = [
-      [{ pullRequestNumber: undefined }, 'unreadable-answer'],
-      [{ pullRequestNumber: null }, 'unreadable-answer'],
-      [{ pullRequestNumber: 0 }, 'unreadable-answer'],
-      [{ pullRequestNumber: 1.5 }, 'unreadable-answer'],
-      [{ pullRequestNumber: '1' }, 'unreadable-answer'],
+      [{ pullRequestNumber: undefined }, 'invalid-request'],
+      [{ pullRequestNumber: null }, 'invalid-request'],
+      [{ pullRequestNumber: 0 }, 'invalid-request'],
+      [{ pullRequestNumber: 1.5 }, 'invalid-request'],
+      [{ pullRequestNumber: '1' }, 'invalid-request'],
       [{ extra: true }, 'invalid-request'],
       [{ timeoutMs: 'fast' }, 'invalid-request'],
       [{ repository: { owner: 'a b', repo: 'fleet-v2' } }, 'invalid-repository'],
