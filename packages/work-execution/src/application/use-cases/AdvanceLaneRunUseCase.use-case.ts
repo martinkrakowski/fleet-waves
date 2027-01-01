@@ -382,7 +382,10 @@ export interface AdvanceLaneRunDependencies {
    * the base too is replayed onto a newer `main` once per round, and is checked and reviewed again; absent means off.
    */
   readonly acceptanceBaseUpdate?: Pick<WorkspacePort, 'refreshFromMain' | 'resolveBaseTip'>;
-  /** Tells `acceptanceBaseUpdate` whether the unit broke the failing tests; absent means off. */
+  /**
+   * Tells `acceptanceBaseUpdate` whether the unit broke the failing tests; it also tells the park for failing tests
+   * outside the unit whether the unit broke them. Absent means off.
+   */
   readonly failingTestsOnBase?: FailingTestsOnBasePort;
   /**
    * When it is present, the brief of a fix round that a CI failure opened names the merged tree the checks ran on;
@@ -839,8 +842,9 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
       (await worktreeCleanOf(this.ctx, gathered.latestAttempt))
     ) {
       const outside = await outsideOwnedGateOf(this.ctx, record, gathered.latestAttempt, gathered.attemptRecords);
-      if (outside.spent !== null) {
-        return parkFailingOutsideOwned(this.ctx, record, outside.spent, decision.parkedFrom, request);
+      const unrelated = await parkFailingOutsideOwned(this.ctx, record, outside, decision.parkedFrom, request);
+      if (unrelated !== null) {
+        return unrelated;
       }
     }
     return performPark(this.ctx, record, decision.reason, decision.qualifier, decision.parkedFrom, request, decision.detail);

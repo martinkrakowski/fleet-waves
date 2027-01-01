@@ -3793,8 +3793,11 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
   const outside = context.failure.source === 'gate' && context.failure.reasonCode !== 'ci-failed'
     ? await outsideOwnedGateOf(wired.ctx, wired.record, context.prior, wired.gathered.attemptRecords)
     : null;
-  if (outside !== null && outside.spent !== null) {
-    return parkFailingOutsideOwned(wired.ctx, wired.record, outside.spent, wired.gathered.facts.state, wired.request);
+  const unrelated = outside === null
+    ? null
+    : await parkFailingOutsideOwned(wired.ctx, wired.record, outside, wired.gathered.facts.state, wired.request);
+  if (unrelated !== null) {
+    return unrelated;
   }
   const findings = relativeWorktreeFindingsOf(
     [...review.value, ...gateFindings.value, ...ciIssues],
