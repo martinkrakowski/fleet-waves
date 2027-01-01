@@ -2,13 +2,13 @@
 // (MX5b-a; MCP plan §3.7). Each function reads the parsed JSON `result` of
 // `GET /v1/board` / `GET /v1/board/lane` defensively and returns only the
 // fields named in the work order; everything else is dropped, also when a
-// newer API sends more. A wrong type is never coerced — it becomes null, or
-// the entry is left out of a list. No file path and no host name leaves
-// through a tool: the `path` of a `shared-file` or `brief` subject,
-// `summary`, `clearedByText`, pull request titles, `scope`, `packages`,
-// `seat`, badges, owner items, `policy` and the wait `tree` are never
-// projected. These functions never throw and never touch the network, the
-// filesystem or the process.
+// newer API sends more. Wrong types become null (never coerced) or leave the
+// list; enum fields accept only the domain's tokens. Never returned: the
+// `path` of a `shared-file` or `brief` subject, `summary`, `clearedByText`,
+// pull request titles, `scope`, `packages`, `seat`, badges, owner items,
+// `policy` and the wait `tree`. These functions never throw.
+import { Buffer } from "node:buffer";
+import { MAX_RESULT_BYTES } from "./envelope.js";
 
 export const MAX_BOARD_CARDS = 200;
 export const MAX_LANE_GUARDS = 100;
@@ -21,12 +21,51 @@ export const MAX_CARD_PULL_REQUESTS = 10;
 /** A longer string is never returned; it becomes null, never a cut text. */
 export const MAX_TEXT_CHARS = 1_024;
 
+const BOARD_SOURCES = [
+  "plans", "work-orders", "attempts", "runs", "declarations", "pr-links", "link-conflicts",
+  "merge-records", "forge-observation", "owner-items", "questions", "attention", "review-evidence",
+  "reservations", "project-profiles", "brief-reads", "installation",
+];
+const SOURCE_STATUS = ["read", "not-read"];
+const SOURCE_REASONS = ["quarantined", "unavailable", "not-configured", "not-on-this-installation", "permission"];
+const WAIT_REASONS = [
+  "after-not-done", "after-unresolved", "after-dropped", "package-occupied", "shared-file-held",
+  "exclusive-order", "owner-decision", "project-lane-cap", "capacity", "seat", "brief", "cycle-in-records",
+];
+const GUARD_STATES = ["blocked", "unknown", "clear"];
+const CLEARED_BY_KINDS = ["done", "holder-ends", "owner", "release", "record", "edit", "read", "integrity"];
+const SUBJECT_KINDS = [
+  "lane", "package", "shared-file", "project-slots", "capacity", "seat", "brief", "owner-item",
+  "plan-decision", "plan", "cycle",
+];
+const PLACEMENTS = ["done", "waiting", "in-flight", "queued", "dropped", "deferred"];
+const STEP_KINDS = [
+  "run", "run-stopped", "attempt-live", "pr-closed-without-merge", "between-steps", "pr-open",
+  "pr-merged-unrecorded", "pr-merge-not-observed", "declared", "declaration-lapsed", "dropped-after-start",
+];
+const PR_STATES = ["open", "closed", "merged", "not-observed", "not-read"];
+const CI_STATES = ["pending", "passed", "failed", "unknown"];
+const LANE_COLUMNS = ["done", "in-flight", "queued", "waiting", "dropped", "deferred", "unresolved", "not-read"];
+const VERDICTS = ["blocked", "unchecked-only", "ready"];
+const NO_WAITS = ["started", "done", "dropped", "deferred"];
+const CHAIN_HEADS = [
+  "started", "waiting-on-owner", "blocked-by-resource", "unchecked-only", "dropped", "unresolved", "cycle", "cap",
+];
+
 function asString(value: unknown): string | null {
   return typeof value === "string" && value.length <= MAX_TEXT_CHARS ? value : null;
 }
 
-function asNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
+function asEnum(value: unknown, allowed: readonly string[]): string | null {
+  return typeof value === "string" && allowed.includes(value) ? value : null;
+}
+
+function asInt(value: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max ? value : null;
+}
+
+function asTier(value: unknown): 0 | 1 | 2 | null {
+  return value === 0 || value === 1 || value === 2 ? value : null;
 }
 
 function asBoolean(value: unknown): boolean | null {
@@ -48,27 +87,33 @@ function listLength(value: unknown): number {
   return asList(value)?.length ?? 0;
 }
 
+function readList<T>(value: unknown, max: number, map: (entry: unknown) => T | null): { items: T[]; cut: boolean } {
+  const list = asList(value);
+  if (list === null) return { items: [], cut: false };
+  const items: T[] = [];
+  const read = Math.min(list.length, max);
+  for (let i = 0; i < read; i += 1) {
+    const item = map(list[i]);
+    if (item !== null) items.push(item);
+  }
+  return { items, cut: list.length > max };
+}
+
 /** The text of a lane ref: `<projectId>/<planId>/<laneId>` or `wo:<workOrderId>`; anything else is null. */
 function refText(value: unknown): string | null {
   const ref = asRecord(value);
-  if (ref === null) {
-    return null;
-  }
+  if (ref === null) return null;
   if (ref.kind === "plan") {
     const projectId = asString(ref.projectId);
     const planId = asString(ref.planId);
     const laneId = asString(ref.laneId);
-    if (projectId === null || planId === null || laneId === null) {
-      return null;
-    }
+    if (projectId === null || planId === null || laneId === null) return null;
     const text = `${projectId}/${planId}/${laneId}`;
     return text.length > MAX_TEXT_CHARS ? null : text;
   }
   if (ref.kind === "work-order") {
     const workOrderId = asString(ref.workOrderId);
-    if (workOrderId === null) {
-      return null;
-    }
+    if (workOrderId === null) return null;
     const text = `wo:${workOrderId}`;
     return text.length > MAX_TEXT_CHARS ? null : text;
   }
@@ -76,92 +121,79 @@ function refText(value: unknown): string | null {
 }
 
 export interface ProjectedSource {
-  readonly source: string | null;
-  readonly repository: string | null;
-  readonly status: string | null;
-  readonly reason: string | null;
+  readonly source: string | null; readonly repository: string | null;
+  readonly status: string | null; readonly reason: string | null;
 }
 
-function projectSource(value: unknown): ProjectedSource {
+function projectSource(value: unknown): ProjectedSource | null {
   const source = asRecord(value);
+  if (source === null) return null;
   return {
-    source: asString(source?.source),
-    repository: asString(source?.repository),
-    status: asString(source?.status),
-    reason: asString(source?.reason),
+    source: asEnum(source.source, BOARD_SOURCES),
+    repository: asString(source.repository),
+    status: asEnum(source.status, SOURCE_STATUS),
+    reason: asEnum(source.reason, SOURCE_REASONS),
   };
 }
 
-/** The `sources` list, read up to `MAX_SOURCES`; `cut` says whether it was longer. */
 function readSources(value: unknown): { sources: ProjectedSource[]; cut: boolean } {
-  const list = asList(value);
-  if (list === null) {
-    return { sources: [], cut: false };
-  }
-  const read = Math.min(list.length, MAX_SOURCES);
-  const sources: ProjectedSource[] = [];
-  for (let i = 0; i < read; i += 1) {
-    const entry = asRecord(list[i]);
-    if (entry !== null) {
-      sources.push(projectSource(entry));
-    }
-  }
-  return { sources, cut: list.length > MAX_SOURCES };
+  const read = readList(value, MAX_SOURCES, projectSource);
+  return { sources: read.items, cut: read.cut };
 }
 
 export interface ProjectedSubject {
-  readonly kind: string | null;
-  readonly lane: string | null;
-  readonly id: string | null;
+  readonly kind: string | null; readonly lane: string | null; readonly id: string | null;
 }
 
 function projectSubject(value: unknown): ProjectedSubject {
   const subject = asRecord(value);
-  if (subject === null) {
-    return { kind: null, lane: null, id: null };
-  }
-  const kind = asString(subject.kind);
-  // The lane the subject names: the glance it waits on, held or held by.
-  const glance = asRecord(subject.lane) ?? asRecord(subject.heldBy);
-  const lane = glance === null ? null : refText(glance.ref);
-  // The identity the subject carries, by its kind; every other kind has none.
+  if (subject === null) return { kind: null, lane: null, id: null };
+  const kind = asEnum(subject.kind, SUBJECT_KINDS);
+  // The lane the subject names, by its kind: `lane` waits on its lane,
+  // `package` and `shared-file` are held by theirs, every other kind has none.
+  let glance: unknown = null;
+  if (kind === "lane") glance = subject.lane;
+  else if (kind === "package" || kind === "shared-file") glance = subject.heldBy;
+  const lane = refText(asRecord(glance)?.ref);
   let id: string | null = null;
-  if (kind === "package") {
-    id = asString(subject.name);
-  } else if (kind === "owner-item") {
-    id = asString(subject.itemId);
-  } else if (kind === "plan-decision") {
-    id = asString(subject.decisionId);
-  } else if (kind === "plan") {
-    id = asString(subject.planId);
-  }
+  if (kind === "package") id = asString(subject.name);
+  else if (kind === "owner-item") id = asString(subject.itemId);
+  else if (kind === "plan-decision") id = asString(subject.decisionId);
+  else if (kind === "plan") id = asString(subject.planId);
   return { kind, lane, id };
 }
 
 export interface ProjectedGuard {
-  readonly reason: string | null;
-  readonly state: string | null;
-  readonly clearedBy: string | null;
-  readonly subject: ProjectedSubject;
+  readonly reason: string | null; readonly state: string | null;
+  readonly clearedBy: string | null; readonly subject: ProjectedSubject;
 }
 
-/** Project one guard. Dropped: `clearedByText`, `sources`, `unreadBeside`, and the `path` of a `shared-file` or `brief` subject. */
-function projectGuard(value: unknown): ProjectedGuard {
+function projectGuard(value: unknown): ProjectedGuard | null {
   const guard = asRecord(value);
+  if (guard === null) return null;
   return {
-    reason: asString(guard?.reason),
-    state: asString(guard?.state),
-    clearedBy: asString(asRecord(guard?.clearedBy)?.kind),
-    subject: projectSubject(guard?.subject),
+    reason: asEnum(guard.reason, WAIT_REASONS),
+    state: asEnum(guard.state, GUARD_STATES),
+    clearedBy: asEnum(asRecord(guard.clearedBy)?.kind, CLEARED_BY_KINDS),
+    subject: projectSubject(guard.subject),
   };
 }
 
 export interface ProjectedPullRequest {
-  readonly repository: string | null;
-  readonly number: number | null;
-  readonly state: string | null;
-  readonly ciState: string | null;
-  readonly stale: boolean | null;
+  readonly repository: string | null; readonly number: number | null; readonly state: string | null;
+  readonly ciState: string | null; readonly stale: boolean | null;
+}
+
+function projectPullRequest(value: unknown): ProjectedPullRequest | null {
+  const pr = asRecord(value);
+  if (pr === null) return null;
+  return {
+    repository: asString(pr.repository),
+    number: asInt(pr.number, 1),
+    state: asEnum(pr.state, PR_STATES),
+    ciState: asEnum(pr.ciState, CI_STATES),
+    stale: asBoolean(pr.stale),
+  };
 }
 
 export interface ProjectedCard {
@@ -170,7 +202,7 @@ export interface ProjectedCard {
   readonly planId: string | null;
   readonly label: string | null;
   readonly placement: string | null;
-  readonly tier: number | null;
+  readonly tier: 0 | 1 | 2 | null;
   readonly round: number | null;
   readonly step: string | null;
   readonly workOrderIds: string[];
@@ -183,93 +215,53 @@ export interface ProjectedCard {
   readonly firstBlocker: ProjectedGuard | null;
 }
 
-/** Project one card. Dropped: `key`'s ref object, `planStatus`, `scope`, `packages`, `started`, `done`, `waitingOn`, `notRead`, the step beyond its `kind`, `stepText`, `seat`, `reviewCounts`, `badges`, `waitsOn` and `summary`. */
 function readCard(value: unknown): { card: ProjectedCard; cut: boolean } | null {
   const card = asRecord(value);
-  if (card === null) {
-    return null;
-  }
-  const workOrderList = asList(card.workOrderIds);
-  const readWorkOrders = Math.min(workOrderList?.length ?? 0, MAX_CARD_WORK_ORDER_IDS);
-  const workOrderIds: string[] = [];
-  for (let i = 0; i < readWorkOrders; i += 1) {
-    const id = asString(workOrderList?.[i]);
-    if (id !== null) {
-      workOrderIds.push(id);
-    }
-  }
-  const pullRequestList = asList(card.pullRequests);
-  const readPullRequests = Math.min(pullRequestList?.length ?? 0, MAX_CARD_PULL_REQUESTS);
-  const pullRequests: ProjectedPullRequest[] = [];
-  for (let i = 0; i < readPullRequests; i += 1) {
-    const pullRequest = asRecord(pullRequestList?.[i]);
-    if (pullRequest !== null) {
-      pullRequests.push({
-        repository: asString(pullRequest.repository),
-        number: asNumber(pullRequest.number),
-        state: asString(pullRequest.state),
-        ciState: asString(pullRequest.ciState),
-        stale: asBoolean(pullRequest.stale),
-      });
-    }
-  }
-  const waitCounts = asRecord(card.waitCounts);
-  const firstBlocker = asRecord(card.firstBlocker);
-  const step = asRecord(card.step);
+  if (card === null) return null;
+  const workOrders = readList(card.workOrderIds, MAX_CARD_WORK_ORDER_IDS, asString);
+  const pullRequests = readList(card.pullRequests, MAX_CARD_PULL_REQUESTS, projectPullRequest);
+  const counts = asRecord(card.waitCounts);
   return {
     card: {
       ref: asString(card.key),
       projectId: asString(card.projectId),
       planId: asString(card.planId),
       label: asString(card.label),
-      placement: asString(card.placement),
-      tier: asNumber(card.tier),
-      round: asNumber(card.round),
-      step: step === null ? null : asString(step.kind),
-      workOrderIds,
-      pullRequests,
-      waitCounts: waitCounts
-        ? {
-            blocked: asNumber(waitCounts.blocked),
-            unknown: asNumber(waitCounts.unknown),
-            clear: asNumber(waitCounts.clear),
-          }
+      placement: asEnum(card.placement, PLACEMENTS),
+      tier: asTier(card.tier),
+      round: asInt(card.round),
+      step: asEnum(asRecord(card.step)?.kind, STEP_KINDS),
+      workOrderIds: workOrders.items,
+      pullRequests: pullRequests.items,
+      waitCounts: counts
+        ? { blocked: asInt(counts.blocked), unknown: asInt(counts.unknown), clear: asInt(counts.clear) }
         : null,
-      firstBlocker: firstBlocker === null ? null : projectGuard(firstBlocker),
+      firstBlocker: projectGuard(card.firstBlocker),
     },
-    cut:
-      (workOrderList?.length ?? 0) > MAX_CARD_WORK_ORDER_IDS ||
-      (pullRequestList?.length ?? 0) > MAX_CARD_PULL_REQUESTS,
+    cut: workOrders.cut || pullRequests.cut,
   };
 }
 
 export interface ProjectedChain {
-  readonly length: number | null;
-  readonly atLeast: boolean | null;
-  readonly head: string | null;
-  readonly lanes: (string | null)[];
+  readonly length: number | null; readonly atLeast: boolean | null;
+  readonly head: string | null; readonly lanes: (string | null)[];
 }
 
-/** Project one wait chain: the `kind` of its head and the ref texts of its steps. */
 function readChain(value: unknown): { chain: ProjectedChain; cut: boolean } | null {
   const chain = asRecord(value);
-  if (chain === null) {
-    return null;
-  }
+  if (chain === null) return null;
   const stepList = asList(chain.lanes);
-  const readSteps = Math.min(stepList?.length ?? 0, MAX_CHAIN_STEPS);
+  const read = Math.min(stepList?.length ?? 0, MAX_CHAIN_STEPS);
   const lanes: (string | null)[] = [];
-  for (let i = 0; i < readSteps; i += 1) {
+  for (let i = 0; i < read; i += 1) {
     const step = asRecord(stepList?.[i]);
-    if (step !== null) {
-      lanes.push(refText(asRecord(step.lane)?.ref));
-    }
+    if (step !== null) lanes.push(refText(asRecord(step.lane)?.ref));
   }
   return {
     chain: {
-      length: asNumber(chain.length),
+      length: asInt(chain.length),
       atLeast: asBoolean(chain.atLeast),
-      head: asString(asRecord(chain.head)?.kind),
+      head: asEnum(asRecord(chain.head)?.kind, CHAIN_HEADS),
       lanes,
     },
     cut: (stepList?.length ?? 0) > MAX_CHAIN_STEPS,
@@ -277,33 +269,30 @@ function readChain(value: unknown): { chain: ProjectedChain; cut: boolean } | nu
 }
 
 export interface ProjectedUnblock {
-  readonly ref: string | null;
-  readonly label: string | null;
-  readonly column: string | null;
+  readonly ref: string | null; readonly label: string | null; readonly column: string | null;
 }
 
-function readUnblocks(value: unknown): {
-  unblocks: ProjectedUnblock[];
-  cut: boolean;
-} {
-  const list = asList(value);
-  if (list === null) {
-    return { unblocks: [], cut: false };
+function projectUnblock(value: unknown): ProjectedUnblock | null {
+  const glance = asRecord(value);
+  if (glance === null) return null;
+  return {
+    ref: refText(glance.ref),
+    label: asString(glance.label),
+    column: asEnum(glance.column, LANE_COLUMNS),
+  };
+}
+
+/** Keep a result inside the 256 KiB printed-text cap by dropping trailing list entries. */
+function capOutput<T extends { truncated: boolean }>(result: T, lists: unknown[][]): T {
+  let truncated = result.truncated;
+  const size = () => Buffer.byteLength(JSON.stringify({ ...result, truncated }, null, 2), "utf8");
+  while (size() > MAX_RESULT_BYTES) {
+    const list = lists.find((item) => item.length > 0);
+    if (list === undefined) break;
+    list.pop();
+    truncated = true;
   }
-  const read = Math.min(list.length, MAX_LANE_UNBLOCKS);
-  const unblocks: ProjectedUnblock[] = [];
-  for (let i = 0; i < read; i += 1) {
-    const glance = asRecord(list[i]);
-    if (glance === null) {
-      continue;
-    }
-    unblocks.push({
-      ref: refText(glance.ref),
-      label: asString(glance.label),
-      column: asString(glance.column),
-    });
-  }
-  return { unblocks, cut: list.length > MAX_LANE_UNBLOCKS };
+  return { ...result, truncated };
 }
 
 /** The answer of a refusal: its code and reason, and nothing else. */
@@ -343,74 +332,63 @@ export type WorkBoardProjection =
 
 const PROJECTED_PLACEMENTS = new Set(["waiting", "in-flight", "queued"]);
 
-/**
- * Project the `GET /v1/board` result. The cards hold only the `waiting`,
- * `in-flight` and `queued` placements, in the order of the board;
- * `totalCards` counts those before the limit. Dropped: `policy`,
- * `doneCutoffIso`, the column records behind their counts, `ownerItems`,
- * and every card field not listed above.
- */
+function refusal(value: unknown): RefusedProjection | null {
+  const record = asRecord(value);
+  if (record?.outcome !== "refused") return null;
+  return { outcome: "refused", code: asString(record.code), reason: asString(record.reason) };
+}
+
+/** Project the `GET /v1/board` result. */
 export function projectWorkBoard(result: unknown): WorkBoardProjection {
+  const refused = refusal(result);
+  if (refused !== null) return refused;
   const record = asRecord(result);
-  if (record === null) {
+  const board = asRecord(record?.board);
+  if (record?.outcome !== "read" || board === null) {
     return { outcome: "unknown", code: null, reason: null };
   }
-  if (record.outcome === "refused") {
-    return {
-      outcome: "refused",
-      code: asString(record.code),
-      reason: asString(record.reason),
-    };
-  }
-  const board = asRecord(record.board);
-  if (record.outcome !== "read" || board === null) {
-    return { outcome: "unknown", code: null, reason: null };
-  }
-  const sources = readSources(board.sources);
+  const sourceRead = readSources(board.sources);
   const columns = asRecord(board.columns);
-  const doneColumn = asRecord(columns?.done);
-  const waitingColumn = asRecord(columns?.waiting);
-  const inFlightColumn = asRecord(columns?.inFlight);
-  const queuedColumn = asRecord(columns?.queued);
-  const laneList = asList(board.lanes) ?? [];
-  // The filtered placements, in the order of the board; done, dropped and
-  // deferred lanes never reach the cards.
+  const done = asRecord(columns?.done);
+  const waiting = asRecord(columns?.waiting);
+  const inFlight = asRecord(columns?.inFlight);
+  const queued = asRecord(columns?.queued);
   const placed: Record<string, unknown>[] = [];
-  for (const raw of laneList) {
+  for (const raw of asList(board.lanes) ?? []) {
     const lane = asRecord(raw);
-    if (lane !== null && PROJECTED_PLACEMENTS.has(asString(lane.placement) ?? "")) {
+    if (lane !== null && PROJECTED_PLACEMENTS.has(asEnum(lane.placement, PLACEMENTS) ?? "")) {
       placed.push(lane);
     }
   }
   const totalCards = placed.length;
-  const read = Math.min(totalCards, MAX_BOARD_CARDS);
   const cards: ProjectedCard[] = [];
-  let truncated = totalCards > MAX_BOARD_CARDS || sources.cut;
-  for (let i = 0; i < read; i += 1) {
+  let truncated = totalCards > MAX_BOARD_CARDS || sourceRead.cut;
+  for (let i = 0; i < Math.min(totalCards, MAX_BOARD_CARDS); i += 1) {
     const entry = readCard(placed[i]);
-    if (entry === null) {
-      continue;
-    }
+    if (entry === null) continue;
     cards.push(entry.card);
     truncated = truncated || entry.cut;
   }
-  return {
-    outcome: "read",
-    schemaVersion: asNumber(board.schemaVersion),
-    readAtIso: asString(board.readAtIso),
-    complete: asBoolean(board.complete),
-    sources: sources.sources,
-    columns: {
-      done: listLength(doneColumn?.entries),
-      doneHidden: asNumber(doneColumn?.hiddenByWindow),
-      waiting: listLength(waitingColumn?.entries),
-      inFlight: listLength(inFlightColumn?.keys),
-      queued: listLength(queuedColumn?.keys),
+  return capOutput(
+    {
+      outcome: "read" as const,
+      schemaVersion: asInt(board.schemaVersion, 0),
+      readAtIso: asString(board.readAtIso),
+      complete: asBoolean(board.complete),
+      sources: sourceRead.sources,
+      columns: {
+        done: listLength(done?.entries),
+        doneHidden: asInt(done?.hiddenByWindow),
+        waiting: listLength(waiting?.entries),
+        inFlight: listLength(inFlight?.keys),
+        queued: listLength(queued?.keys),
+      },
+      cards,
+      totalCards,
+      truncated,
     },
-    cards,
-    totalCards,
-    truncated,
-  };
+    [cards, sourceRead.sources],
+  );
 }
 
 export type BoardLaneProjection =
@@ -430,71 +408,48 @@ export type BoardLaneProjection =
   | RefusedProjection
   | UnknownProjection;
 
-/**
- * Project the `GET /v1/board/lane` result. Verdict, guards and chains are
- * inside `waits`, which is null when the lane waits for nothing. Dropped:
- * `waits.summary`, `waits.counts`, `waits.firstBlocker`, the wait `tree`,
- * every head field beyond its `kind`, and every glance field beyond `ref`,
- * `label` and `column`.
- */
+/** Project the `GET /v1/board/lane` result. */
 export function projectBoardLane(result: unknown): BoardLaneProjection {
+  const refused = refusal(result);
+  if (refused !== null) return refused;
   const record = asRecord(result);
-  if (record === null) {
-    return { outcome: "unknown", code: null, reason: null };
-  }
-  if (record.outcome === "refused") {
-    return {
-      outcome: "refused",
-      code: asString(record.code),
-      reason: asString(record.reason),
-    };
-  }
-  const view = asRecord(record.boardLane);
-  if (record.outcome !== "read" || view === null) {
+  const view = asRecord(record?.boardLane);
+  if (record?.outcome !== "read" || view === null) {
     return { outcome: "unknown", code: null, reason: null };
   }
   const waits = asRecord(view.waits);
-  const guardList = waits === null ? null : asList(waits.guards);
-  const readGuards = Math.min(guardList?.length ?? 0, MAX_LANE_GUARDS);
-  const waitsOn: ProjectedGuard[] = [];
-  for (let i = 0; i < readGuards; i += 1) {
-    const guard = asRecord(guardList?.[i]);
-    if (guard !== null) {
-      waitsOn.push(projectGuard(guard));
-    }
-  }
-  const chainList = waits === null ? null : asList(waits.chains);
-  const readChains = Math.min(chainList?.length ?? 0, MAX_LANE_CHAINS);
+  const guards = readList(waits?.guards, MAX_LANE_GUARDS, projectGuard);
+  const chainRead = readList(waits?.chains, MAX_LANE_CHAINS, readChain);
   const chains: ProjectedChain[] = [];
-  let chainsCut = (chainList?.length ?? 0) > MAX_LANE_CHAINS;
-  for (let i = 0; i < readChains; i += 1) {
-    const entry = readChain(chainList?.[i]);
-    if (entry !== null) {
-      chains.push(entry.chain);
-      chainsCut = chainsCut || entry.cut;
-    }
+  let chainsCut = chainRead.cut;
+  for (const entry of chainRead.items) {
+    chains.push(entry.chain);
+    chainsCut = chainsCut || entry.cut;
   }
-  const unblocks = readUnblocks(view.unblocks);
+  const unblocks = readList(view.unblocks, MAX_LANE_UNBLOCKS, projectUnblock);
   const sources = readSources(view.sources);
   const cardRead = readCard(view.card);
   const truncated =
     asRecord(waits?.truncated)?.nodeCap === true ||
-    (guardList?.length ?? 0) > MAX_LANE_GUARDS ||
+    guards.cut ||
     chainsCut ||
     unblocks.cut ||
     sources.cut ||
     (cardRead?.cut ?? false);
-  return {
-    outcome: "read",
-    schemaVersion: asNumber(view.schemaVersion),
-    readAtIso: asString(view.readAtIso),
-    card: cardRead === null ? null : cardRead.card,
-    verdict: waits === null ? null : asString(waits.verdict),
-    noWaits: asString(view.noWaits),
-    waitsOn,
-    chains,
-    unblocks: unblocks.unblocks,
-    sources: sources.sources,
-    truncated,
-  };
+  return capOutput(
+    {
+      outcome: "read" as const,
+      schemaVersion: asInt(view.schemaVersion, 0),
+      readAtIso: asString(view.readAtIso),
+      card: cardRead === null ? null : cardRead.card,
+      verdict: waits === null ? null : asEnum(waits.verdict, VERDICTS),
+      noWaits: asEnum(view.noWaits, NO_WAITS),
+      waitsOn: guards.items,
+      chains,
+      unblocks: unblocks.items,
+      sources: sources.sources,
+      truncated,
+    },
+    [guards.items, chains, unblocks.items, sources.sources],
+  );
 }

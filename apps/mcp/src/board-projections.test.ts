@@ -1,355 +1,200 @@
-// Allow-list projection tests for the work board and the board lane
-// (MX5b-a): projectWorkBoard and projectBoardLane copy only the fields named
-// in the work order, turn wrong-typed values into null (never coerce), leave
-// malformed list entries out, cut each list at its limit and say so, and
-// never let a dropped field — a file path, a summary, a host name — through.
+// Allow-list projection tests for the work board and the board lane (MX5b-a).
 import { Buffer } from "node:buffer";
 import { describe, expect, it } from "vitest";
-import {
-  MAX_BOARD_CARDS,
-  MAX_CARD_PULL_REQUESTS,
-  MAX_CARD_WORK_ORDER_IDS,
-  MAX_CHAIN_STEPS,
-  MAX_LANE_CHAINS,
-  MAX_LANE_GUARDS,
-  MAX_LANE_UNBLOCKS,
-  MAX_SOURCES,
-  MAX_TEXT_CHARS,
-  projectBoardLane,
-  projectWorkBoard,
-  type BoardLaneProjection,
-  type WorkBoardProjection,
-} from "./board-projections.js";
+import { projectBoardLane, projectWorkBoard, type BoardLaneProjection, type WorkBoardProjection } from "./board-projections.js";
 import { MAX_RESULT_BYTES } from "./envelope.js";
 
-/** Appears in every dropped field of the fixtures; no projection may carry it. */
-const MARKER = "lane-plumbing-marker";
-/** A file-path-shaped dropped value: no file path leaves through a tool. */
-const PATH_MARKER = "/srv/secrets/brief-path.md";
-const READ_AT = "2027-01-01T00:00:00.000Z";
-const PLAN_REF = { kind: "plan", projectId: "proj-1", planId: "plan-1", laneId: "lane-A" };
-const HELD_REF = { kind: "plan", projectId: "proj-1", planId: "plan-1", laneId: "lane-Z" };
-const WO_REF = { kind: "work-order", projectId: "proj-1", workOrderId: "wo-77" };
-
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
+/** Marker in dropped fields; no projection may carry it or the path marker. */
+const M = "lane-plumbing-marker";
+const P = "/srv/secrets/brief-path.md";
+const AT = "2027-01-01T00:00:00.000Z";
+const PLAN = { kind: "plan", projectId: "proj-1", planId: "plan-1", laneId: "lane-A" };
+const HELD = { kind: "plan", projectId: "proj-1", planId: "plan-1", laneId: "lane-Z" };
+const WO = { kind: "work-order", projectId: "proj-1", workOrderId: "wo-77" };
+const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+function set(target: object, key: string, value: unknown): void {
+  (target as Record<string, unknown>)[key] = value;
 }
 
-const sourceReading = () => ({
-  source: "forge-observation",
-  repository: "repo-1",
-  readAtIso: READ_AT,
-  status: "read",
+const reading = () => ({ source: "forge-observation", repository: "repo-1", readAtIso: M, status: "read" });
+const notRead = () => ({
+  source: "declarations", repository: null, readAtIso: M, status: "not-read", reason: "quarantined",
 });
-const notReadReading = () => ({
-  source: "declarations",
-  repository: null,
-  readAtIso: null,
-  status: "not-read",
-  reason: "quarantined",
-});
-const READ_SOURCE = { source: "forge-observation", repository: "repo-1", status: "read", reason: null };
-const NOT_READ_SOURCE = { source: "declarations", repository: null, status: "not-read", reason: "quarantined" };
+const SOURCE = { source: "forge-observation", repository: "repo-1", status: "read", reason: null };
+const NOT_READ = { source: "declarations", repository: null, status: "not-read", reason: "quarantined" };
 
-/** A lane glance in the real form; only `ref`, `label` and `column` survive. */
 function glance(ref: unknown, label: string, column: string): Record<string, unknown> {
   return {
-    ref,
-    label,
-    column,
-    step: MARKER,
-    pr: { repository: "repo-1", number: 5, state: "open", asOfIso: READ_AT, stale: true },
-    declared: { atIso: READ_AT, lapsed: true },
-    waitingOn: { itemId: "oi-1", itemKind: "merge", subject: MARKER },
+    ref, label, column, step: "run",
+    pr: { repository: "repo-1", number: 5, state: "open", asOfIso: AT, stale: true },
+    declared: { atIso: AT, lapsed: true },
+    waitingOn: { itemId: "oi-1", itemKind: "merge", subject: M },
   };
 }
-
-/** The cleared-by shapes, one per kind; only the `kind` survives. */
 function clearedBy(kind: string): Record<string, unknown> {
-  if (kind === "done") return { kind, subject: HELD_REF };
-  if (kind === "holder-ends") return { kind, lane: WO_REF, what: "package" };
+  if (kind === "done") return { kind, subject: HELD };
+  if (kind === "holder-ends") return { kind, lane: WO, what: "package" };
   if (kind === "owner") return { kind, itemId: "oi-1" };
-  if (kind === "release") return { kind, what: "project-slot" };
-  if (kind === "record") return { kind, what: "brief-read" };
-  if (kind === "edit") return { kind, what: "exclusive-order" };
   if (kind === "read") return { kind, source: "forge-observation" };
-  return { kind, what: "cycle" };
+  return { kind, what: kind === "edit" ? "exclusive-order" : kind === "record" ? "brief-read" : "cycle" };
 }
-
-function guard(subject: Record<string, unknown>, clearedByKind: string): Record<string, unknown> {
+function guard(subject: Record<string, unknown>, kind = "done"): Record<string, unknown> {
   return {
-    reason: "package-occupied",
-    state: "blocked",
-    subject,
-    clearedBy: clearedBy(clearedByKind),
-    clearedByText: MARKER,
-    sources: [sourceReading()],
-    unreadBeside: [notReadReading()],
+    reason: "package-occupied", state: "blocked", subject, clearedBy: clearedBy(kind),
+    clearedByText: M, sources: [reading()], unreadBeside: [notRead()],
   };
 }
-
-/** One guard per subject kind: the lane text and the id come from the kind. */
-const SUBJECT_GUARDS = [
-  guard({ kind: "lane", lane: glance(HELD_REF, "lane-Z", "in-flight") }, "done"),
-  guard({ kind: "package", name: "pkg-1", heldBy: glance(WO_REF, "lane-Q", "waiting") }, "holder-ends"),
-  guard({ kind: "shared-file", path: PATH_MARKER, heldBy: glance(HELD_REF, "lane-Z", "in-flight") }, "holder-ends"),
-  guard({ kind: "project-slots", projectId: "proj-1", held: 1, cap: 4 }, "release"),
-  guard({ kind: "capacity", held: 2, budget: 8 }, "release"),
-  guard({ kind: "seat", role: "implementer" }, "record"),
-  guard({ kind: "brief", path: PATH_MARKER, sha256: "abc", readAtIso: READ_AT, lastFailedAtIso: null }, "record"),
-  guard({ kind: "owner-item", itemId: "oi-1", itemKind: "merge", subject: MARKER, sinceIso: READ_AT }, "owner"),
-  guard({ kind: "plan-decision", projectId: "proj-1", planId: "plan-1", decisionId: "dec-1" }, "edit"),
-  guard({ kind: "plan", projectId: "proj-1", planId: "plan-1" }, "read"),
-  guard({ kind: "cycle", path: [WO_REF, HELD_REF] }, "integrity"),
-];
-const SUBJECT_GUARD_PROJECTIONS = [
-  { reason: "package-occupied", state: "blocked", clearedBy: "done", subject: { kind: "lane", lane: "proj-1/plan-1/lane-Z", id: null } },
-  { reason: "package-occupied", state: "blocked", clearedBy: "holder-ends", subject: { kind: "package", lane: "wo:wo-77", id: "pkg-1" } },
-  // The `path` of a `shared-file` or `brief` subject never leaves.
-  { reason: "package-occupied", state: "blocked", clearedBy: "holder-ends", subject: { kind: "shared-file", lane: "proj-1/plan-1/lane-Z", id: null } },
-  { reason: "package-occupied", state: "blocked", clearedBy: "release", subject: { kind: "project-slots", lane: null, id: null } },
-  { reason: "package-occupied", state: "blocked", clearedBy: "release", subject: { kind: "capacity", lane: null, id: null } },
-  { reason: "package-occupied", state: "blocked", clearedBy: "record", subject: { kind: "seat", lane: null, id: null } },
-  { reason: "package-occupied", state: "blocked", clearedBy: "record", subject: { kind: "brief", lane: null, id: null } },
-  { reason: "package-occupied", state: "blocked", clearedBy: "owner", subject: { kind: "owner-item", lane: null, id: "oi-1" } },
-  { reason: "package-occupied", state: "blocked", clearedBy: "edit", subject: { kind: "plan-decision", lane: null, id: "dec-1" } },
-  { reason: "package-occupied", state: "blocked", clearedBy: "read", subject: { kind: "plan", lane: null, id: "plan-1" } },
-  { reason: "package-occupied", state: "blocked", clearedBy: "integrity", subject: { kind: "cycle", lane: null, id: null } },
-];
-
-const LANE_GUARD_INPUT = guard({ kind: "lane", lane: glance(HELD_REF, "lane-Z", "in-flight") }, "done");
-const LANE_GUARD_PROJECTION = {
-  reason: "package-occupied",
-  state: "blocked",
-  clearedBy: "done",
+const LANE_GUARD = guard({ kind: "lane", lane: glance(HELD, "lane-Z", "in-flight") });
+const GUARD_OUT = {
+  reason: "package-occupied", state: "blocked", clearedBy: "done",
   subject: { kind: "lane", lane: "proj-1/plan-1/lane-Z", id: null },
 };
-
-/** One chain step in the real form; only the lane ref text survives. */
 const chainStep = (ref: unknown) => ({
-  lane: glance(ref, "lane-step", "waiting"),
-  via: "package-occupied",
-  ownerAction: false,
-  otherBlockedDependencies: 0,
-  note: MARKER,
+  lane: glance(ref, "lane-step", "waiting"), via: "package-occupied", ownerAction: false,
+  otherBlockedDependencies: 0, note: M,
 });
 
-/** One card in the real form of `BoardLaneCard`, marker in every dropped field. */
-function laneCard(placement: string): Record<string, unknown> {
+/** One card in the real form of `BoardLaneCard`; every dropped string field carries M. */
+function card(placement: string): Record<string, unknown> {
   return {
-    key: "proj-1/plan-1/lane-A",
-    ref: clone(PLAN_REF),
-    label: "lane-A",
-    projectId: "proj-1",
-    planId: "plan-1",
-    planStatus: "planned",
-    tier: 1,
-    scope: MARKER,
-    packages: [MARKER],
-    workOrderIds: ["wo-77"],
-    started: true,
-    placement,
-    done: null,
-    waitingOn: [{ origin: "owner-item", id: "oi-1", kind: "merge", subject: MARKER, sinceIso: READ_AT }],
-    notRead: [sourceReading()],
+    key: "proj-1/plan-1/lane-A", ref: clone(PLAN), label: "lane-A", projectId: "proj-1", planId: "plan-1",
+    planStatus: "planned", tier: 1, scope: M, packages: [M], workOrderIds: ["wo-77"], started: true,
+    placement, done: null,
+    waitingOn: [{ origin: "owner-item", id: "oi-1", kind: "merge", subject: M, sinceIso: AT }],
+    notRead: [notRead()],
     step: { kind: "run", runId: "run-1", state: "running", round: 1, parkReason: null, baseBranch: "main" },
-    stepText: MARKER,
-    seat: { role: "implementer", model: "model-x", source: "run" },
-    round: 2,
-    // A pull request title never leaves.
-    pullRequests: [{ repository: "repo-1", number: 5, state: "open", source: "forge-observation", asOfIso: READ_AT, ciState: "success", title: MARKER, stale: false }],
-    reviewCounts: { approve: 1, reject: 0 },
-    badges: [{ kind: "attempt-running", attemptId: "att-1", seatRole: "implementer" }],
-    waitsOn: [clone(LANE_GUARD_INPUT)],
-    waitCounts: { blocked: 1, unknown: 0, clear: 1 },
-    firstBlocker: clone(LANE_GUARD_INPUT),
-    summary: MARKER,
+    stepText: M, seat: { role: "implementer", model: "model-x", source: "run" }, round: 2,
+    pullRequests: [{
+      repository: "repo-1", number: 5, state: "open", source: "forge-observation", asOfIso: AT,
+      ciState: "passed", title: M, stale: false,
+    }],
+    reviewCounts: { headSha: M, result: "pass", blocker: 0, major: 1, minor: 2, nit: 3, readAtIso: AT },
+    badges: [{ kind: "attempt-running", attemptId: M, seatRole: "implementer", model: "model-x", state: "running" }],
+    waitsOn: [clone(LANE_GUARD)], waitCounts: { blocked: 1, unknown: 0, clear: 1 },
+    firstBlocker: clone(LANE_GUARD), summary: M,
   };
 }
-
-function laneCardProjection(placement: string) {
+function cardOut(placement: string) {
   return {
-    ref: "proj-1/plan-1/lane-A",
-    projectId: "proj-1",
-    planId: "plan-1",
-    label: "lane-A",
-    placement,
-    tier: 1,
-    round: 2,
-    step: "run",
-    workOrderIds: ["wo-77"],
-    pullRequests: [{ repository: "repo-1", number: 5, state: "open", ciState: "success", stale: false }],
-    waitCounts: { blocked: 1, unknown: 0, clear: 1 },
-    firstBlocker: clone(LANE_GUARD_PROJECTION),
+    ref: "proj-1/plan-1/lane-A", projectId: "proj-1", planId: "plan-1", label: "lane-A", placement,
+    tier: 1, round: 2, step: "run", workOrderIds: ["wo-77"],
+    pullRequests: [{ repository: "repo-1", number: 5, state: "open", ciState: "passed", stale: false }],
+    waitCounts: { blocked: 1, unknown: 0, clear: 1 }, firstBlocker: clone(GUARD_OUT),
   };
 }
-
-/** A small well-formed card, for the limit and size tests. */
-function smallCard(index: number, placement = "queued"): Record<string, unknown> {
-  return {
-    key: `proj-1/plan-1/lane-${index}`,
-    ref: { kind: "plan", projectId: "proj-1", planId: "plan-1", laneId: `lane-${index}` },
-    label: `lane-${index}`,
-    projectId: "proj-1",
-    planId: "plan-1",
-    placement,
-    tier: 0,
-    round: 0,
-    workOrderIds: [],
-    pullRequests: [],
-    waitCounts: { blocked: 0, unknown: 0, clear: 0 },
-    firstBlocker: null,
-  };
-}
+const smallCard = (index: number, placement = "queued"): Record<string, unknown> => ({
+  key: `proj-1/plan-1/lane-${index}`,
+  ref: { kind: "plan", projectId: "proj-1", planId: "plan-1", laneId: `lane-${index}` },
+  label: `lane-${index}`, projectId: "proj-1", planId: "plan-1", placement, tier: 0, round: 0,
+  workOrderIds: [], pullRequests: [], waitCounts: { blocked: 0, unknown: 0, clear: 0 }, firstBlocker: null,
+});
 
 const BOARD_READ = {
   outcome: "read",
   board: {
-    schemaVersion: 2,
-    readAtIso: READ_AT,
-    policy: { maxConcurrentLanes: 4, note: MARKER },
-    doneCutoffIso: "2026-12-25T00:00:00.000Z",
-    sources: [sourceReading(), notReadReading()],
-    complete: true,
-    lanes: [
-      laneCard("done"),
-      laneCard("waiting"),
-      laneCard("in-flight"),
-      laneCard("queued"),
-      laneCard("dropped"),
-      laneCard("deferred"),
-    ],
+    schemaVersion: 2, readAtIso: AT,
+    policy: { forgeStaleMinutes: 15, declarationTtlMinutes: 90, doneWindowDays: 14 },
+    doneCutoffIso: "2026-12-25T00:00:00.000Z", sources: [reading(), notRead()], complete: true,
+    lanes: ["done", "waiting", "in-flight", "queued", "dropped", "deferred"].map(card),
     columns: {
       done: {
         entries: [
           { kind: "lane", key: "proj-1/plan-1/lane-A" },
-          { kind: "unlinked-merge", repository: "repo-1", number: 5, projectId: null, headSha: "abc123", mergedAtIso: READ_AT, firstSeenAtIso: READ_AT, merger: "fleet", badges: [MARKER] },
+          {
+            kind: "unlinked-merge", repository: "repo-1", number: 5, projectId: null, headSha: "abc123",
+            mergedAtIso: AT, firstSeenAtIso: AT, merger: "fleet",
+            badges: [{ kind: "merge-integrity", repository: "repo-1", number: 5, readAtIso: M }],
+          },
         ],
-        hiddenByWindow: 2,
-        notRead: [sourceReading()],
+        hiddenByWindow: 2, notRead: [reading()],
       },
-      waiting: {
-        entries: [{ kind: "lane", key: "proj-1/plan-1/lane-A" }, { kind: "owner", origin: "owner-item", id: "oi-1" }],
-        notRead: [],
-      },
+      waiting: { entries: [{ kind: "lane", key: "proj-1/plan-1/lane-A" }, { kind: "owner", origin: "owner-item", id: "oi-1" }], notRead: [] },
       inFlight: { keys: ["proj-1/plan-1/lane-A"], notRead: [] },
       queued: { keys: ["proj-1/plan-1/lane-A"], notRead: [] },
     },
-    ownerItems: [{ id: "oi-1", kind: "merge", subject: MARKER, sinceIso: READ_AT, note: PATH_MARKER }],
+    ownerItems: [{
+      origin: "owner-item", id: "oi-1", projectId: "proj-1", kind: "merge", subject: P, sinceIso: AT,
+      gating: true, gatesLanes: ["proj-1/plan-1/lane-A"], namesLanes: [], placement: "lane-reason", questionIds: [],
+    }],
   },
 };
-
-const BOARD_PROJECTION = {
-  outcome: "read",
-  schemaVersion: 2,
-  readAtIso: READ_AT,
-  complete: true,
-  sources: [READ_SOURCE, NOT_READ_SOURCE],
+const BOARD_OUT = {
+  outcome: "read", schemaVersion: 2, readAtIso: AT, complete: true, sources: [SOURCE, NOT_READ],
   columns: { done: 2, doneHidden: 2, waiting: 2, inFlight: 1, queued: 1 },
-  cards: [laneCardProjection("waiting"), laneCardProjection("in-flight"), laneCardProjection("queued")],
-  totalCards: 3,
-  truncated: false,
+  cards: [cardOut("waiting"), cardOut("in-flight"), cardOut("queued")], totalCards: 3, truncated: false,
 };
-
-function boardResult(overrides: Record<string, unknown>): unknown {
-  return { outcome: "read", board: { ...clone(BOARD_READ.board), ...overrides } };
-}
-
-function readBoard(result: unknown): Extract<WorkBoardProjection, { outcome: "read" }> {
-  const projected = projectWorkBoard(result);
-  if (projected.outcome !== "read") {
-    throw new Error(`expected a read, got ${projected.outcome}`);
-  }
-  return projected;
-}
-
-/** The single queued card of a one-lane board, as the projection sees it. */
-function projectCard(card: unknown) {
-  return readBoard(boardResult({ lanes: [card], sources: [] })).cards[0];
-}
-
 const LANE_READ = {
   outcome: "read",
   boardLane: {
-    schemaVersion: 2,
-    card: laneCard("queued"),
-    lane: glance(PLAN_REF, "lane-A", "queued"),
+    schemaVersion: 2, card: card("queued"), lane: glance(PLAN, "lane-A", "queued"),
     waits: {
-      lane: glance(HELD_REF, "lane-Z", "in-flight"),
-      verdict: "blocked",
-      summary: MARKER,
-      counts: { blocked: 11, unknown: 0, clear: 0 },
-      firstBlocker: clone(LANE_GUARD_INPUT),
-      guards: SUBJECT_GUARDS.map(clone),
-      chains: [
-        {
-          lanes: [chainStep(HELD_REF), chainStep(WO_REF), MARKER],
-          head: { kind: "blocked-by-resource", reason: "capacity", subject: { kind: "capacity", held: 2, budget: 8 } },
-          length: 2,
-          atLeast: false,
-          note: MARKER,
-        },
-      ],
-      sources: [sourceReading()],
-      truncated: { nodeCap: false },
-      tree: { lane: glance(HELD_REF, "lane-Z", "in-flight"), children: [{ guard: clone(LANE_GUARD_INPUT), node: null, stop: "expanded", note: MARKER }] },
+      lane: glance(HELD, "lane-Z", "in-flight"), verdict: "blocked", summary: M,
+      counts: { blocked: 1, unknown: 0, clear: 0 }, firstBlocker: clone(LANE_GUARD), guards: [clone(LANE_GUARD)],
+      chains: [{
+        lanes: [chainStep(HELD), chainStep(WO), M],
+        head: { kind: "blocked-by-resource", reason: "capacity", subject: { kind: "capacity", held: 2, budget: 8 }, note: M },
+        length: 2, atLeast: false, note: M,
+      }],
+      sources: [reading()], truncated: { nodeCap: false },
+      tree: { lane: glance(HELD, "lane-Z", "in-flight"), children: [{ guard: clone(LANE_GUARD), node: null, stop: "expanded", note: M }] },
     },
-    noWaits: null,
-    unblocks: [glance(WO_REF, "lane-Q", "waiting")],
-    readAtIso: READ_AT,
-    sources: [sourceReading(), notReadReading()],
+    noWaits: null, unblocks: [glance(WO, "lane-Q", "waiting")], readAtIso: AT,
+    sources: [reading(), notRead()],
   },
 };
-
-const LANE_PROJECTION = {
-  outcome: "read",
-  schemaVersion: 2,
-  readAtIso: READ_AT,
-  card: laneCardProjection("queued"),
-  verdict: "blocked",
-  noWaits: null,
-  waitsOn: SUBJECT_GUARD_PROJECTIONS.map(clone),
+const LANE_OUT = {
+  outcome: "read", schemaVersion: 2, readAtIso: AT, card: cardOut("queued"), verdict: "blocked",
+  noWaits: null, waitsOn: [GUARD_OUT],
   chains: [{ length: 2, atLeast: false, head: "blocked-by-resource", lanes: ["proj-1/plan-1/lane-Z", "wo:wo-77"] }],
   unblocks: [{ ref: "wo:wo-77", label: "lane-Q", column: "waiting" }],
-  sources: [READ_SOURCE, NOT_READ_SOURCE],
-  truncated: false,
+  sources: [SOURCE, NOT_READ], truncated: false,
 };
 
-function laneResult(viewOverrides: Record<string, unknown>, waitsOverrides?: Record<string, unknown>): unknown {
+const boardResult = (overrides: Record<string, unknown>): unknown =>
+  ({ outcome: "read", board: { ...clone(BOARD_READ.board), ...overrides } });
+const laneResult = (view: Record<string, unknown>, waits?: Record<string, unknown>): unknown => {
   const base = clone(LANE_READ.boardLane);
-  const merged = { ...base, ...viewOverrides };
-  const waits =
-    "waits" in viewOverrides
-      ? viewOverrides.waits
-      : waitsOverrides === undefined
-        ? base.waits
-        : { ...base.waits, ...waitsOverrides };
-  return { outcome: "read", boardLane: { ...merged, waits } };
+  const merged = { ...base, ...view };
+  return { outcome: "read", boardLane: { ...merged, waits: "waits" in view ? view.waits : waits === undefined ? base.waits : { ...base.waits, ...waits } } };
+};
+function readBoard(result: unknown): Extract<WorkBoardProjection, { outcome: "read" }> {
+  const projected = projectWorkBoard(result);
+  if (projected.outcome !== "read") throw new Error(`expected read, got ${projected.outcome}`);
+  return projected;
 }
-
 function readLane(result: unknown): Extract<BoardLaneProjection, { outcome: "read" }> {
   const projected = projectBoardLane(result);
-  if (projected.outcome !== "read") {
-    throw new Error(`expected a read, got ${projected.outcome}`);
-  }
+  if (projected.outcome !== "read") throw new Error(`expected read, got ${projected.outcome}`);
   return projected;
+}
+const projectCard = (value: unknown) => readBoard(boardResult({ lanes: [value], sources: [] })).cards[0];
+
+function markCardDropped(value: Record<string, unknown>): void {
+  for (const field of ["scope", "packages", "started", "done", "waitingOn", "notRead", "reviewCounts", "waitsOn", "summary"]) {
+    set(value, field, { marker: M });
+  }
+  set(value, "ref", { kind: "plan", projectId: M, planId: M, laneId: M });
+  set(value, "planStatus", M);
+  set(value, "step", { kind: "run", runId: M, note: M });
+  set(value, "stepText", M);
+  set(value, "seat", { role: M, model: M, source: M });
+  set(value, "badges", [{ kind: M, note: M }]);
 }
 
 describe("work board and board lane projections", () => {
   it("projects a board to exactly the listed fields", () => {
-    expect(projectWorkBoard(clone(BOARD_READ))).toEqual(BOARD_PROJECTION);
+    expect(projectWorkBoard(clone(BOARD_READ))).toEqual(BOARD_OUT);
   });
 
   it("counts the four columns and leaves done, dropped and deferred lanes out of the cards", () => {
     const projected = readBoard(clone(BOARD_READ));
-    // `columns` is an object of counts, never the column records.
     expect(projected.columns).toEqual({ done: 2, doneHidden: 2, waiting: 2, inFlight: 1, queued: 1 });
-    expect(projected.cards.map((card) => card.placement)).toEqual(["waiting", "in-flight", "queued"]);
+    expect(projected.cards.map((entry) => entry.placement)).toEqual(["waiting", "in-flight", "queued"]);
     expect(projected.totalCards).toBe(3);
   });
 
   it("projects a lane to exactly the listed fields", () => {
-    expect(projectBoardLane(clone(LANE_READ))).toEqual(LANE_PROJECTION);
+    expect(projectBoardLane(clone(LANE_READ))).toEqual(LANE_OUT);
   });
 
   it("projects a lane that waits for nothing", () => {
@@ -362,299 +207,234 @@ describe("work board and board lane projections", () => {
   });
 
   it("no dropped field appears anywhere in either result", () => {
-    const text =
-      JSON.stringify(projectWorkBoard(clone(BOARD_READ))) +
-      JSON.stringify(projectBoardLane(clone(LANE_READ)));
-    expect(text).not.toContain(MARKER);
-    expect(text).not.toContain(PATH_MARKER);
+    const boardInput = clone(BOARD_READ);
+    set(boardInput.board, "policy", { marker: M });
+    set(boardInput.board, "doneCutoffIso", M);
+    set(boardInput.board, "ownerItems", [{ marker: M }]);
+    set(boardInput.board.sources[0] as object, "readAtIso", M);
+    set((boardInput.board.columns.done as Record<string, unknown>), "notRead", [{ marker: M }]);
+    markCardDropped(boardInput.board.lanes[1] as Record<string, unknown>);
+    const laneInput = clone(LANE_READ);
+    set(laneInput.boardLane, "lane", { marker: M });
+    markCardDropped(laneInput.boardLane.card);
+    const waits = laneInput.boardLane.waits as unknown as Record<string, unknown>;
+    set(waits, "lane", { marker: M });
+    set(waits, "sources", [{ marker: M }]);
+    set((waits.guards as Record<string, unknown>[])[0], "sources", [{ marker: M }]);
+    set((waits.guards as Record<string, unknown>[])[0], "unreadBeside", [{ marker: M }]);
+    const chain = (waits.chains as Record<string, unknown>[])[0];
+    set(chain, "head", { kind: "blocked-by-resource", reason: P, marker: M });
+    set((laneInput.boardLane.unblocks as Record<string, unknown>[])[0], "pr", { marker: M });
+    const text = JSON.stringify(projectWorkBoard(boardInput)) + JSON.stringify(projectBoardLane(laneInput));
+    expect(text).not.toContain(M);
+    expect(text).not.toContain(P);
     expect(text).not.toContain("/srv/");
   });
 
+  it("projects each subject kind to its lane and id and drops its path", () => {
+    const subjects: [Record<string, unknown>, Record<string, unknown>, string][] = [
+      [{ kind: "lane", lane: glance(HELD, "lane-Z", "in-flight") }, { kind: "lane", lane: "proj-1/plan-1/lane-Z", id: null }, "done"],
+      [{ kind: "package", name: "pkg-1", heldBy: glance(WO, "lane-Q", "waiting"), lane: glance(PLAN, "lane-A", "queued") }, { kind: "package", lane: "wo:wo-77", id: "pkg-1" }, "holder-ends"],
+      [{ kind: "shared-file", path: P, heldBy: glance(HELD, "lane-Z", "in-flight") }, { kind: "shared-file", lane: "proj-1/plan-1/lane-Z", id: null }, "holder-ends"],
+      [{ kind: "project-slots", projectId: "proj-1", held: 1, cap: 4 }, { kind: "project-slots", lane: null, id: null }, "release"],
+      [{ kind: "capacity", held: 2, budget: 8 }, { kind: "capacity", lane: null, id: null }, "release"],
+      [{ kind: "seat", role: "implementer" }, { kind: "seat", lane: null, id: null }, "record"],
+      [{ kind: "brief", path: P, sha256: "abc", readAtIso: AT, lastFailedAtIso: null }, { kind: "brief", lane: null, id: null }, "record"],
+      [{ kind: "owner-item", itemId: "oi-1", itemKind: "merge", subject: M, sinceIso: AT }, { kind: "owner-item", lane: null, id: "oi-1" }, "owner"],
+      [{ kind: "plan-decision", projectId: "proj-1", planId: "plan-1", decisionId: "dec-1" }, { kind: "plan-decision", lane: null, id: "dec-1" }, "edit"],
+      [{ kind: "plan", projectId: "proj-1", planId: "plan-1" }, { kind: "plan", lane: null, id: "plan-1" }, "read"],
+      [{ kind: "cycle", path: [WO, HELD] }, { kind: "cycle", lane: null, id: null }, "integrity"],
+    ];
+    for (const [subject, expected, kind] of subjects) {
+      expect(projectCard({ ...clone(smallCard(0)), firstBlocker: guard(subject, kind) }).firstBlocker?.subject).toEqual(expected);
+    }
+  });
+
   it("keeps the code and the reason of a refusal", () => {
-    const refusal = {
-      outcome: "refused",
-      code: "invalid-request",
-      reason: "the request is not a plain record with only lane-read keys",
-      candidates: [MARKER],
-    };
-    const kept = {
-      outcome: "refused",
-      code: "invalid-request",
-      reason: "the request is not a plain record with only lane-read keys",
-    };
+    const refusal = { outcome: "refused", code: "invalid-request", reason: "the request is not a plain record", candidates: [M] };
+    const kept = { outcome: "refused", code: "invalid-request", reason: "the request is not a plain record" };
     expect(projectWorkBoard(clone(refusal))).toEqual(kept);
     expect(projectBoardLane(clone(refusal))).toEqual(kept);
+    for (const project of [projectWorkBoard, projectBoardLane]) {
+      expect(project({ outcome: "refused", code: 42, reason: [] })).toEqual({ outcome: "refused", code: null, reason: null });
+    }
   });
 
   it("answers unknown for anything else", () => {
-    const unknownAnswer = { outcome: "unknown", code: null, reason: null };
-    const values = [
-      null,
-      undefined,
-      42,
-      "text",
-      [],
-      {},
-      { outcome: "other" },
-      { outcome: "read" },
-      { outcome: "read", board: null },
-      { outcome: "read", boardLane: null },
-    ];
-    for (const value of values) {
-      expect(projectWorkBoard(value)).toEqual(unknownAnswer);
-      expect(projectBoardLane(value)).toEqual(unknownAnswer);
+    const unknown = { outcome: "unknown", code: null, reason: null };
+    for (const value of [null, undefined, 42, "text", [], {}, { outcome: "other" }, { outcome: "read" },
+      { outcome: "read", board: null }, { outcome: "read", boardLane: null }]) {
+      expect(projectWorkBoard(value)).toEqual(unknown);
+      expect(projectBoardLane(value)).toEqual(unknown);
     }
   });
 
   it("a wrong type becomes null or is left out", () => {
-    // --- one card field at a time -----------------------------------------
-    const goodProjection = projectCard(clone(smallCard(0)));
-    const cardCases: ReadonlyArray<[string, unknown, string, unknown]> = [
-      ["key", 42, "ref", null],
-      ["projectId", true, "projectId", null],
-      ["planId", 1, "planId", null],
-      ["label", [], "label", null],
-      ["tier", "1", "tier", null],
-      ["tier", Number.POSITIVE_INFINITY, "tier", null],
-      ["round", Number.NaN, "round", null],
-      ["step", "run", "step", null],
-      ["workOrderIds", "wo-77", "workOrderIds", []],
-      ["workOrderIds", [42, "wo-77"], "workOrderIds", ["wo-77"]],
-      ["pullRequests", {}, "pullRequests", []],
+    const good = projectCard(clone(smallCard(0)));
+    const cardCases: [string, unknown, string, unknown][] = [
+      ["key", 42, "ref", null], ["projectId", true, "projectId", null], ["planId", 1, "planId", null],
+      ["label", [], "label", null], ["tier", "1", "tier", null],
+      ["tier", -1.5, "tier", null], ["tier", 1.5, "tier", null], ["tier", 3, "tier", null],
+      ["round", -1, "round", null], ["round", 1.5, "round", null], ["round", Number.NaN, "round", null],
+      ["step", "run", "step", null], ["workOrderIds", "wo", "workOrderIds", []],
+      ["workOrderIds", [42, "wo"], "workOrderIds", ["wo"]], ["pullRequests", {}, "pullRequests", []],
       ["pullRequests", ["pr"], "pullRequests", []],
-      [
-        "pullRequests",
-        [{ repository: 5, number: "5", state: true, ciState: {}, stale: "no" }],
-        "pullRequests",
-        [{ repository: null, number: null, state: null, ciState: null, stale: null }],
-      ],
+      ["pullRequests", [{ repository: 5, number: "5", state: true, ciState: {}, stale: "no" }],
+        "pullRequests", [{ repository: null, number: null, state: null, ciState: null, stale: null }]],
+      ["pullRequests", [{ repository: "r", number: -1.5, state: "bad", ciState: P, stale: true }],
+        "pullRequests", [{ repository: "r", number: null, state: null, ciState: null, stale: true }]],
       ["waitCounts", "yes", "waitCounts", null],
-      [
-        "waitCounts",
-        { blocked: "1", unknown: Number.NaN, clear: Number.POSITIVE_INFINITY },
-        "waitCounts",
-        { blocked: null, unknown: null, clear: null },
-      ],
+      ["waitCounts", { blocked: -1, unknown: 1.5, clear: "1" }, "waitCounts", { blocked: null, unknown: null, clear: null }],
       ["firstBlocker", "blocked", "firstBlocker", null],
-      [
-        "firstBlocker",
-        { reason: 1, state: [], clearedBy: "done", subject: "lane", clearedByText: MARKER },
-        "firstBlocker",
-        { reason: null, state: null, clearedBy: null, subject: { kind: null, lane: null, id: null } },
-      ],
-      [
-        "firstBlocker",
-        guard({ kind: "package", name: 42, heldBy: null }, "holder-ends"),
-        "firstBlocker",
-        { reason: "package-occupied", state: "blocked", clearedBy: "holder-ends", subject: { kind: "package", lane: null, id: null } },
-      ],
-      [
-        "firstBlocker",
-        guard({ kind: "branch", projectId: "proj-1" }, "done"),
-        "firstBlocker",
-        { reason: "package-occupied", state: "blocked", clearedBy: "done", subject: { kind: "branch", lane: null, id: null } },
-      ],
-      // `ref` itself is dropped; a wrong type there must not leak through `key`.
-      [
-        "ref",
-        { kind: "plan", projectId: 1, planId: "plan-1", laneId: "lane-A" },
-        "ref",
-        "proj-1/plan-1/lane-0",
-      ],
+      ["firstBlocker", { reason: 1, state: [], clearedBy: "done", subject: "lane" }, "firstBlocker",
+        { reason: null, state: null, clearedBy: null, subject: { kind: null, lane: null, id: null } }],
+      ["firstBlocker", { reason: P, state: P, clearedBy: { kind: P }, subject: { kind: P } }, "firstBlocker",
+        { reason: null, state: null, clearedBy: null, subject: { kind: null, lane: null, id: null } }],
+      ["firstBlocker", guard({ kind: "package", name: 42, heldBy: null }, "holder-ends"), "firstBlocker",
+        { reason: "package-occupied", state: "blocked", clearedBy: "holder-ends", subject: { kind: "package", lane: null, id: null } }],
+      ["firstBlocker", guard({ kind: "owner-item", itemId: 5 }, "owner"), "firstBlocker",
+        { reason: "package-occupied", state: "blocked", clearedBy: "owner", subject: { kind: "owner-item", lane: null, id: null } }],
+      ["ref", { kind: "plan", projectId: 1, planId: "plan-1", laneId: "lane-A" }, "ref", "proj-1/plan-1/lane-0"],
     ];
     for (const [field, value, expectedField, expectedValue] of cardCases) {
-      expect(projectCard({ ...clone(smallCard(0)), [field]: value })).toEqual({
-        ...goodProjection,
-        [expectedField]: expectedValue,
-      });
+      expect(projectCard({ ...clone(smallCard(0)), [field]: value })).toEqual({ ...good, [expectedField]: expectedValue });
     }
-
-    // --- one board field at a time ----------------------------------------
     expect(readBoard(boardResult({ schemaVersion: "2" })).schemaVersion).toBeNull();
+    expect(readBoard(boardResult({ schemaVersion: 1.5 })).schemaVersion).toBeNull();
     expect(readBoard(boardResult({ readAtIso: 5 })).readAtIso).toBeNull();
     expect(readBoard(boardResult({ complete: "yes" })).complete).toBeNull();
     expect(readBoard(boardResult({ sources: "nope" })).sources).toEqual([]);
     expect(readBoard(boardResult({ sources: [42] })).sources).toEqual([]);
-    expect(readBoard(boardResult({ sources: [42, sourceReading()] })).sources).toEqual([READ_SOURCE]);
-    expect(readBoard(boardResult({ columns: [] })).columns).toEqual({
-      done: 0,
-      doneHidden: null,
-      waiting: 0,
-      inFlight: 0,
-      queued: 0,
-    });
-    expect(
-      readBoard(
-        boardResult({
-          columns: { done: { entries: "nope", hiddenByWindow: "2" }, waiting: 2, inFlight: {}, queued: null },
-        }),
-      ).columns,
-    ).toEqual({ done: 0, doneHidden: null, waiting: 0, inFlight: 0, queued: 0 });
+    expect(readBoard(boardResult({ sources: [{ source: P, repository: 1, status: "ok", reason: "free" }] })).sources)
+      .toEqual([{ source: null, repository: null, status: null, reason: null }]);
+    expect(readBoard(boardResult({ columns: [] })).columns).toEqual({ done: 0, doneHidden: null, waiting: 0, inFlight: 0, queued: 0 });
+    expect(readBoard(boardResult({ columns: { done: { entries: "nope", hiddenByWindow: -1 }, waiting: 2, inFlight: {}, queued: null } })).columns)
+      .toEqual({ done: 0, doneHidden: null, waiting: 0, inFlight: 0, queued: 0 });
     expect(readBoard(boardResult({ lanes: {} })).cards).toEqual([]);
-    expect(readBoard(boardResult({ lanes: {} })).totalCards).toBe(0);
     expect(readBoard(boardResult({ lanes: [42, smallCard(0)] })).cards).toEqual([projectCard(smallCard(0))]);
-
-    // --- one lane-view field at a time ------------------------------------
     expect(readLane(laneResult({ schemaVersion: "2" })).schemaVersion).toBeNull();
     expect(readLane(laneResult({ readAtIso: 5 })).readAtIso).toBeNull();
     expect(readLane(laneResult({ card: "card" })).card).toBeNull();
-    // A wrong-typed placement: the board's card filter never sees it as a
-    // projected placement, so this goes through the lane's card.
     expect(readLane(laneResult({ card: { ...clone(smallCard(0)), placement: {} } })).card?.placement).toBeNull();
     expect(readLane(laneResult({ noWaits: 1 })).noWaits).toBeNull();
+    expect(readLane(laneResult({ noWaits: P })).noWaits).toBeNull();
     expect(readLane(laneResult({ sources: "nope" })).sources).toEqual([]);
     expect(readLane(laneResult({ unblocks: "nope" })).unblocks).toEqual([]);
-    expect(readLane(laneResult({ unblocks: [42, glance(WO_REF, "lane-Q", "waiting")] })).unblocks).toEqual([
-      { ref: "wo:wo-77", label: "lane-Q", column: "waiting" },
-    ]);
-    expect(readLane(laneResult({ unblocks: [{ ref: { kind: "branch" }, label: 1, column: [] }] })).unblocks).toEqual([
-      { ref: null, label: null, column: null },
-    ]);
-
-    // --- one waits field at a time -----------------------------------------
+    expect(readLane(laneResult({ unblocks: [42, glance(WO, "lane-Q", "waiting")] })).unblocks)
+      .toEqual([{ ref: "wo:wo-77", label: "lane-Q", column: "waiting" }]);
+    expect(readLane(laneResult({ unblocks: [{ ref: { kind: "branch" }, label: 1, column: P }] })).unblocks)
+      .toEqual([{ ref: null, label: null, column: null }]);
+    expect(readLane(laneResult({}, { verdict: 5 })).verdict).toBeNull();
+    expect(readLane(laneResult({}, { verdict: P })).verdict).toBeNull();
     expect(readLane(laneResult({}, { guards: "nope" })).waitsOn).toEqual([]);
     expect(readLane(laneResult({}, { guards: [42] })).waitsOn).toEqual([]);
-    expect(readLane(laneResult({}, { verdict: 5 })).verdict).toBeNull();
     expect(readLane(laneResult({}, { chains: "nope" })).chains).toEqual([]);
     expect(readLane(laneResult({}, { chains: [42] })).chains).toEqual([]);
-    expect(
-      readLane(
-        laneResult({}, {
-          chains: [{ lanes: [{ lane: 5 }, chainStep(WO_REF), 42], head: "blocked-by-resource", length: "2", atLeast: 1 }],
-        }),
-      ).chains,
-    ).toEqual([{ length: null, atLeast: null, head: null, lanes: [null, "wo:wo-77"] }]);
+    expect(readLane(laneResult({}, {
+      chains: [{ lanes: [{ lane: 5 }, chainStep(WO), 42], head: { kind: P }, length: 1.5, atLeast: 1 }],
+    })).chains).toEqual([{ length: null, atLeast: null, head: null, lanes: [null, "wo:wo-77"] }]);
     expect(readLane(laneResult({}, { truncated: "yes" })).truncated).toBe(false);
     expect(readLane(laneResult({}, { truncated: { nodeCap: "yes" } })).truncated).toBe(false);
   });
 
   it("cuts each list at its limit and says so", () => {
-    // Cards: read to 200, counted beyond, and flagged.
-    const many = Array.from({ length: MAX_BOARD_CARDS + 1 }, (_, i) => smallCard(i));
-    const overFull = readBoard(boardResult({ lanes: many, sources: [] }));
-    expect(overFull.cards).toHaveLength(MAX_BOARD_CARDS);
-    expect(overFull.totalCards).toBe(MAX_BOARD_CARDS + 1);
-    expect(overFull.truncated).toBe(true);
-    const exact = readBoard(boardResult({ lanes: many.slice(0, MAX_BOARD_CARDS), sources: [] }));
-    expect(exact.cards).toHaveLength(MAX_BOARD_CARDS);
-    expect(exact.totalCards).toBe(MAX_BOARD_CARDS);
+    const many = Array.from({ length: 201 }, (_, i) => smallCard(i));
+    const over = readBoard(boardResult({ lanes: many, sources: [] }));
+    expect(over.cards).toHaveLength(200);
+    expect(over.totalCards).toBe(201);
+    expect(over.truncated).toBe(true);
+    const exact = readBoard(boardResult({ lanes: many.slice(0, 200), sources: [] }));
+    expect(exact.cards).toHaveLength(200);
+    expect(exact.totalCards).toBe(200);
     expect(exact.truncated).toBe(false);
-
-    // Board sources.
-    const manySources = (n: number) => Array.from({ length: n }, sourceReading);
-    expect(readBoard(boardResult({ lanes: [], sources: manySources(MAX_SOURCES + 1) })).sources).toHaveLength(MAX_SOURCES);
-    expect(readBoard(boardResult({ lanes: [], sources: manySources(MAX_SOURCES + 1) })).truncated).toBe(true);
-    expect(readBoard(boardResult({ lanes: [], sources: manySources(MAX_SOURCES) })).sources).toHaveLength(MAX_SOURCES);
-    expect(readBoard(boardResult({ lanes: [], sources: manySources(MAX_SOURCES) })).truncated).toBe(false);
-
-    // A card's work order ids and pull requests.
-    const overWorkOrders = { ...smallCard(0), workOrderIds: Array.from({ length: MAX_CARD_WORK_ORDER_IDS + 1 }, (_, i) => `wo-${i}`) };
-    expect(projectCard(overWorkOrders).workOrderIds).toHaveLength(MAX_CARD_WORK_ORDER_IDS);
-    expect(readBoard(boardResult({ lanes: [smallCard(0)], sources: [] })).truncated).toBe(false);
-    expect(readBoard(boardResult({ lanes: [overWorkOrders], sources: [] })).truncated).toBe(true);
-    const overPullRequests = {
-      ...smallCard(0),
-      pullRequests: Array.from({ length: MAX_CARD_PULL_REQUESTS + 1 }, (_, i) => ({ repository: "repo-1", number: i, state: "open", stale: false })),
-    };
-    expect(projectCard(overPullRequests).pullRequests).toHaveLength(MAX_CARD_PULL_REQUESTS);
-    expect(readBoard(boardResult({ lanes: [overPullRequests], sources: [] })).truncated).toBe(true);
-
-    // Lane guards.
-    const manyGuards = (n: number) => ({ guards: Array.from({ length: n }, () => clone(LANE_GUARD_INPUT)), chains: [] });
-    expect(readLane(laneResult({ sources: [] }, manyGuards(MAX_LANE_GUARDS + 1))).waitsOn).toHaveLength(MAX_LANE_GUARDS);
-    expect(readLane(laneResult({ sources: [] }, manyGuards(MAX_LANE_GUARDS + 1))).truncated).toBe(true);
-    expect(readLane(laneResult({ sources: [] }, manyGuards(MAX_LANE_GUARDS))).waitsOn).toHaveLength(MAX_LANE_GUARDS);
-    expect(readLane(laneResult({ sources: [] }, manyGuards(MAX_LANE_GUARDS))).truncated).toBe(false);
-
-    // Chains, and the steps of one chain.
-    const chainAt = (steps: number) => ({
-      lanes: Array.from({ length: steps }, () => chainStep(HELD_REF)),
-      head: { kind: "unchecked-only" },
-      length: steps,
-      atLeast: false,
-    });
-    const manyChains = (n: number) => ({ guards: [], chains: Array.from({ length: n }, () => chainAt(1)) });
-    expect(readLane(laneResult({ sources: [] }, manyChains(MAX_LANE_CHAINS + 1))).chains).toHaveLength(MAX_LANE_CHAINS);
-    expect(readLane(laneResult({ sources: [] }, manyChains(MAX_LANE_CHAINS + 1))).truncated).toBe(true);
-    expect(readLane(laneResult({ sources: [] }, { guards: [], chains: [chainAt(MAX_CHAIN_STEPS + 1)] })).chains[0]?.lanes).toHaveLength(MAX_CHAIN_STEPS);
-    expect(readLane(laneResult({ sources: [] }, { guards: [], chains: [chainAt(MAX_CHAIN_STEPS + 1)] })).truncated).toBe(true);
-
-    // Unblocked lanes and lane sources.
-    const manyUnblocks = {
-      sources: [],
-      unblocks: Array.from({ length: MAX_LANE_UNBLOCKS + 1 }, (_, i) => glance({ ...clone(WO_REF), workOrderId: `wo-${i}` }, "lane-Q", "waiting")),
-    };
-    expect(readLane(laneResult(manyUnblocks, { guards: [], chains: [] })).unblocks).toHaveLength(MAX_LANE_UNBLOCKS);
-    expect(readLane(laneResult(manyUnblocks, { guards: [], chains: [] })).truncated).toBe(true);
-    const overLaneSources = laneResult(
-      { sources: manySources(MAX_SOURCES + 1), unblocks: [] },
-      { guards: [], chains: [] },
-    );
-    expect(readLane(overLaneSources).sources).toHaveLength(MAX_SOURCES);
-    expect(readLane(overLaneSources).truncated).toBe(true);
-
-    // A node cap the domain already recorded is reported as-is.
-    expect(
-      readLane(laneResult({ sources: [], unblocks: [] }, { guards: [], chains: [], truncated: { nodeCap: true } })).truncated,
-    ).toBe(true);
+    const manySources = (n: number) => Array.from({ length: n }, reading);
+    expect(readBoard(boardResult({ lanes: [], sources: manySources(101) })).sources).toHaveLength(100);
+    expect(readBoard(boardResult({ lanes: [], sources: manySources(101) })).truncated).toBe(true);
+    expect(readBoard(boardResult({ lanes: [], sources: manySources(100) })).sources).toHaveLength(100);
+    expect(readBoard(boardResult({ lanes: [], sources: manySources(100) })).truncated).toBe(false);
+    const workOrders = (n: number) => Array.from({ length: n }, (_, i) => `wo-${i}`);
+    expect(projectCard({ ...smallCard(0), workOrderIds: workOrders(21) }).workOrderIds).toHaveLength(20);
+    expect(readBoard(boardResult({ lanes: [{ ...smallCard(0), workOrderIds: workOrders(21) }], sources: [] })).truncated).toBe(true);
+    expect(readBoard(boardResult({ lanes: [{ ...smallCard(0), workOrderIds: workOrders(20) }], sources: [] })).truncated).toBe(false);
+    const prs = (n: number) => Array.from({ length: n }, (_, i) => ({ repository: "repo-1", number: i + 1, state: "open", stale: false }));
+    expect(projectCard({ ...smallCard(0), pullRequests: prs(11) }).pullRequests).toHaveLength(10);
+    expect(readBoard(boardResult({ lanes: [{ ...smallCard(0), pullRequests: prs(11) }], sources: [] })).truncated).toBe(true);
+    expect(readBoard(boardResult({ lanes: [{ ...smallCard(0), pullRequests: prs(10) }], sources: [] })).truncated).toBe(false);
+    const guards = (n: number) => ({ guards: Array.from({ length: n }, () => clone(LANE_GUARD)), chains: [] });
+    expect(readLane(laneResult({ sources: [] }, guards(101))).waitsOn).toHaveLength(100);
+    expect(readLane(laneResult({ sources: [] }, guards(101))).truncated).toBe(true);
+    expect(readLane(laneResult({ sources: [] }, guards(100))).waitsOn).toHaveLength(100);
+    expect(readLane(laneResult({ sources: [] }, guards(100))).truncated).toBe(false);
+    const chainAt = (steps: number) => ({ lanes: Array.from({ length: steps }, () => chainStep(HELD)), head: { kind: "unchecked-only" }, length: steps, atLeast: false });
+    const chains = (n: number) => ({ guards: [], chains: Array.from({ length: n }, () => chainAt(1)) });
+    expect(readLane(laneResult({ sources: [] }, chains(21))).chains).toHaveLength(20);
+    expect(readLane(laneResult({ sources: [] }, chains(21))).truncated).toBe(true);
+    expect(readLane(laneResult({ sources: [] }, chains(20))).chains).toHaveLength(20);
+    expect(readLane(laneResult({ sources: [] }, chains(20))).truncated).toBe(false);
+    expect(readLane(laneResult({ sources: [] }, { guards: [], chains: [chainAt(51)] })).chains[0]?.lanes).toHaveLength(50);
+    expect(readLane(laneResult({ sources: [] }, { guards: [], chains: [chainAt(51)] })).truncated).toBe(true);
+    expect(readLane(laneResult({ sources: [] }, { guards: [], chains: [chainAt(50)] })).chains[0]?.lanes).toHaveLength(50);
+    expect(readLane(laneResult({ sources: [] }, { guards: [], chains: [chainAt(50)] })).truncated).toBe(false);
+    const unblocks = (n: number) => Array.from({ length: n }, (_, i) => glance({ ...clone(WO), workOrderId: `wo-${i}` }, "lane-Q", "waiting"));
+    expect(readLane(laneResult({ sources: [], unblocks: unblocks(101) }, { guards: [], chains: [] })).unblocks).toHaveLength(100);
+    expect(readLane(laneResult({ sources: [], unblocks: unblocks(101) }, { guards: [], chains: [] })).truncated).toBe(true);
+    expect(readLane(laneResult({ sources: [], unblocks: unblocks(100) }, { guards: [], chains: [] })).unblocks).toHaveLength(100);
+    expect(readLane(laneResult({ sources: [], unblocks: unblocks(100) }, { guards: [], chains: [] })).truncated).toBe(false);
+    expect(readLane(laneResult({ sources: manySources(101), unblocks: [] }, { guards: [], chains: [] })).sources).toHaveLength(100);
+    expect(readLane(laneResult({ sources: manySources(101), unblocks: [] }, { guards: [], chains: [] })).truncated).toBe(true);
+    expect(readLane(laneResult({ sources: manySources(100), unblocks: [] }, { guards: [], chains: [] })).sources).toHaveLength(100);
+    expect(readLane(laneResult({ sources: manySources(100), unblocks: [] }, { guards: [], chains: [] })).truncated).toBe(false);
+    expect(readLane(laneResult({ sources: [], unblocks: [] }, { guards: [], chains: [], truncated: { nodeCap: true } })).truncated).toBe(true);
   });
 
   it("a string of 1,025 characters becomes null and one of 1,024 stays", () => {
-    expect(MAX_TEXT_CHARS).toBe(1_024);
-    expect(projectCard({ ...smallCard(0), label: "l".repeat(1_025) }).label).toBeNull();
-    expect(projectCard({ ...smallCard(0), label: "l".repeat(1_024) }).label).toBe("l".repeat(1_024));
-    // The same rule on a guard reason, a source and a board field.
-    const longReason = (n: number) => laneResult({}, { guards: [{ ...clone(LANE_GUARD_INPUT), reason: "r".repeat(n) }] });
-    expect(readLane(longReason(1_025)).waitsOn[0]?.reason).toBeNull();
-    expect(readLane(longReason(1_024)).waitsOn[0]?.reason).toBe("r".repeat(1_024));
-    expect(readBoard(boardResult({ sources: [{ ...sourceReading(), reason: "q".repeat(1_025) }] })).sources[0]?.reason).toBeNull();
-    expect(readBoard(boardResult({ readAtIso: "t".repeat(1_025) })).readAtIso).toBeNull();
-    expect(readBoard(boardResult({ readAtIso: "t".repeat(1_024) })).readAtIso).toBe("t".repeat(1_024));
+    expect(projectCard({ ...smallCard(0), label: "l".repeat(1025) }).label).toBeNull();
+    expect(projectCard({ ...smallCard(0), label: "l".repeat(1024) }).label).toBe("l".repeat(1024));
+    expect(projectCard({ ...smallCard(0), projectId: "p".repeat(1025) }).projectId).toBeNull();
+    expect(projectCard({ ...smallCard(0), projectId: "p".repeat(1024) }).projectId).toBe("p".repeat(1024));
+    expect(readBoard(boardResult({ sources: [{ ...reading(), repository: "q".repeat(1025) }] })).sources[0]?.repository).toBeNull();
+    expect(readBoard(boardResult({ readAtIso: "t".repeat(1025) })).readAtIso).toBeNull();
+    expect(readBoard(boardResult({ readAtIso: "t".repeat(1024) })).readAtIso).toBe("t".repeat(1024));
   });
 
   it("200 cards stay below 256 KiB as printed text", () => {
-    // Ids of 40 characters, one work order id and one pull request per card.
-    const id = "l".repeat(40);
-    const cards = Array.from({ length: MAX_BOARD_CARDS }, (_, i) => ({
+    const cards = Array.from({ length: 200 }, (_, i) => ({
       ...smallCard(i),
-      key: `${String(i).padStart(3, "0")}-${"l".repeat(36)}`,
-      label: id,
-      ref: { kind: "plan", projectId: "proj-1", planId: "plan-1", laneId: id },
       workOrderIds: [`wo-${String(i).padStart(3, "0")}-${"w".repeat(30)}`],
-      pullRequests: [{ repository: "repo-1", number: i, state: "open", ciState: "success", stale: false }],
-      firstBlocker: clone(LANE_GUARD_INPUT),
+      pullRequests: [{ repository: "repo-1", number: i + 1, state: "open", ciState: "passed", stale: false }],
+      firstBlocker: clone(LANE_GUARD),
     }));
-    const projected = readBoard(boardResult({ lanes: cards, sources: [sourceReading()] }));
-    expect(projected.cards).toHaveLength(MAX_BOARD_CARDS);
+    const projected = readBoard(boardResult({ lanes: cards, sources: [reading()] }));
+    expect(projected.cards).toHaveLength(200);
     expect(projected.truncated).toBe(false);
     expect(Buffer.byteLength(JSON.stringify(projected, null, 2), "utf8")).toBeLessThan(MAX_RESULT_BYTES);
+    const longest = "l".repeat(1024);
+    const heavy = Array.from({ length: 200 }, (_, i) => ({
+      ...smallCard(i), label: longest, workOrderIds: [longest],
+    }));
+    const capped = readBoard(boardResult({ lanes: heavy, sources: [] }));
+    expect(capped.truncated).toBe(true);
+    expect(capped.totalCards).toBe(200);
+    expect(capped.cards.length).toBeGreaterThan(0);
+    expect(capped.cards.length).toBeLessThan(200);
+    expect(Buffer.byteLength(JSON.stringify(capped, null, 2), "utf8")).toBeLessThanOrEqual(MAX_RESULT_BYTES);
   });
 
   it("drops reserved keys from JSON.parse and reads an array-like object as an empty list", () => {
-    // An own `__proto__` from JSON.parse must be dropped, and no result may
-    // inherit from it; the object literal would lose the key, so the input
-    // is built by parsing text.
-    const parsedBoard: unknown = JSON.parse(
-      `{"outcome":"read","board":{"schemaVersion":2,"readAtIso":"${READ_AT}","complete":true,"sources":[],"lanes":[${JSON.stringify(
-        smallCard(0),
-      ).replace(
+    const parsed: unknown = JSON.parse(
+      `{"outcome":"read","board":{"schemaVersion":2,"readAtIso":"${AT}","complete":true,"sources":[],"lanes":[${JSON.stringify(smallCard(0)).replace(
         /^{/,
-        `{"__proto__":{"leak":"${MARKER}"},"constructor":{"leak":"${MARKER}"},"prototype":"${MARKER}",`,
+        `{"__proto__":{"leak":"${M}"},"constructor":{"leak":"${M}"},"prototype":"${M}",`,
       )}],"columns":{"done":{"entries":[],"hiddenByWindow":0},"waiting":{"entries":[]},"inFlight":{"keys":[]},"queued":{"keys":[]}}}}`,
     );
-    const projected = readBoard(parsedBoard);
+    const projected = readBoard(parsed);
     expect(projected.cards).toEqual([projectCard(smallCard(0))]);
-    expect(JSON.stringify(projected)).not.toContain(MARKER);
+    expect(JSON.stringify(projected)).not.toContain(M);
     expect(Object.getPrototypeOf(projected.cards[0])).toBe(Object.prototype);
-
-    // An array-like object where an array is declared reads as an empty list.
-    expect(readBoard(boardResult({ lanes: { length: 3, "0": smallCard(0) } })).cards).toEqual([]);
-    expect(readBoard(boardResult({ lanes: { length: 3, "0": smallCard(0) } })).totalCards).toBe(0);
-    expect(
-      readLane(laneResult({ unblocks: { length: 1, "0": glance(WO_REF, "lane-Q", "waiting") } })).unblocks,
-    ).toEqual([]);
-    expect(
-      readLane(laneResult({}, { guards: { length: 1, "0": clone(LANE_GUARD_INPUT) } })).waitsOn,
-    ).toEqual([]);
+    const arrayLike = { length: 3, "0": smallCard(0) };
+    expect(readBoard(boardResult({ lanes: arrayLike })).cards).toEqual([]);
+    expect(readBoard(boardResult({ lanes: arrayLike })).totalCards).toBe(0);
+    expect(readLane(laneResult({ unblocks: arrayLike })).unblocks).toEqual([]);
+    expect(readLane(laneResult({}, { guards: arrayLike })).waitsOn).toEqual([]);
   });
 });
