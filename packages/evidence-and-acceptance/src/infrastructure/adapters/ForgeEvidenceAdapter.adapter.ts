@@ -54,6 +54,14 @@ function parseJson(raw: string): unknown {
 const MAX_REQUIRED_CONTEXTS = 16;
 const MAX_CONTEXT_LENGTH = 64;
 const MAX_NON_REQUIRED_REPORTED = 64;
+const MAX_MUST_PASS_APPS = 16;
+const APP_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,99}$/;
+/** A forge answer larger than this is never parsed. */
+const MAX_FORGE_ANSWER_BYTES = 1024 * 1024;
+/** The check run statuses of a run that has not ended. */
+const RUNNING_RUN_STATUSES: ReadonlySet<string> = new Set(['queued', 'in_progress', 'waiting', 'pending', 'requested']);
+/** A rule that names one of these as a check or an app is refused. */
+const RESERVED_NAMES: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 
 type RequiredContexts =
   | { readonly status: 'known'; readonly contexts: ReadonlySet<string> }
@@ -243,6 +251,50 @@ function readIgnoredStatus(
     : null;
 }
 
+type NamedApps = NonNullable<AttestationCiRule['mustPassApps']>;
+
+/** A validated copy of one app-named check; null for anything unusable, a name in `seen` included. */
+function readNamedApp(
+  raw: unknown,
+  mustPass: ReadonlySet<string>,
+  seen: ReadonlySet<string>,
+): NamedApps[number] | null {
+  const context = plainField(raw, 'context').value;
+  const appSlug = plainField(raw, 'appSlug').value;
+  if (typeof context !== 'string' || !mustPass.has(context) || seen.has(context)) {
+    return null;
+  }
+  if (typeof appSlug !== 'string' || !APP_SLUG_PATTERN.test(appSlug)) {
+    return null;
+  }
+  return RESERVED_NAMES.has(context) || RESERVED_NAMES.has(appSlug) ? null : { context, appSlug };
+}
+
+/**
+ * A validated copy of the app-named checks, undefined when the field is absent and null when it is present
+ * but unusable. An empty list is unusable: a rule that means to name an app and names none is not loosened.
+ * May throw on a revoked Proxy; the caller reads that as unusable.
+ */
+function readMustPassApps(raw: unknown, mustPass: ReadonlySet<string>): NamedApps | null | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(raw) || types.isProxy(raw) || raw.length === 0 || raw.length > MAX_MUST_PASS_APPS) {
+    return null;
+  }
+  const entries: NamedApps[number][] = [];
+  const seen = new Set<string>();
+  for (let index = 0; index < raw.length; index += 1) {
+    const entry = readNamedApp(dataValue(raw, String(index)).value, mustPass, seen);
+    if (entry === null) {
+      return null;
+    }
+    seen.add(entry.context);
+    entries.push(entry);
+  }
+  return entries;
+}
+
 /**
  * The request's attestation rule, read once into a plain copy: undefined when the request has none, null
  * when it has one that cannot be read or is malformed. Never throws and never runs a getter.
@@ -258,15 +310,27 @@ function readAttestationRule(request: unknown): AttestationCiRule | null | undef
     }
     const names = validateRequiredContexts(plainField(field.value, 'mustPass').value);
     const ignored = plainField(field.value, 'ignorePendingStatus');
-    if (names.status !== 'known' || !ignored.ok) {
+    const apps = plainField(field.value, 'mustPassApps');
+    if (names.status !== 'known' || !ignored.ok || !apps.ok) {
       return null;
     }
     const mustPass = [...names.contexts];
+    const mustPassApps = readMustPassApps(apps.value, names.contexts);
+    if (mustPassApps === null) {
+      return null;
+    }
     if (ignored.value === undefined) {
-      return { mustPass };
+      return { mustPass, ...(mustPassApps === undefined ? {} : { mustPassApps }) };
     }
     const ignorePendingStatus = readIgnoredStatus(ignored.value, names.contexts);
-    return ignorePendingStatus === null ? null : { mustPass, ignorePendingStatus };
+    if (ignorePendingStatus === null) {
+      return null;
+    }
+    return {
+      mustPass,
+      ignorePendingStatus,
+      ...(mustPassApps === undefined ? {} : { mustPassApps }),
+    };
   } catch {
     return null;
   }
@@ -283,6 +347,111 @@ function requirePassed(classified: CiClassification, parsed: unknown, mustPass: 
     return named.length > 0 && named.every((entry) => entry?.bucket === 'pass');
   });
   return passed ? classified : { ...classified, ciState: 'unknown' };
+}
+
+/** One named field of a parsed forge answer, read only when it is an own data property. */
+function answerField(source: unknown, key: string): { readonly ok: boolean; readonly value?: unknown } {
+  return source === null || typeof source !== 'object' || Array.isArray(source)
+    ? { ok: false }
+    : dataValue(source, key);
+}
+
+/** What the forge shows for the app-named checks: all passed, one still runs, or anything else. */
+type AppProof = 'passed' | 'running' | 'unproven';
+
+/** One check run of the asked name: only a run of this app at this head counts, and only a success passes. */
+function proofOfRun(run: unknown, { context, appSlug }: NamedApps[number], headSha: string): AppProof {
+  const isAskedRun =
+    answerField(run, 'name').value === context &&
+    answerField(run, 'head_sha').value === headSha &&
+    answerField(answerField(run, 'app').value, 'slug').value === appSlug;
+  if (!isAskedRun) {
+    return 'unproven';
+  }
+  const status = answerField(run, 'status').value;
+  const conclusion = answerField(run, 'conclusion').value;
+  if (status === 'completed') {
+    return conclusion === 'success' ? 'passed' : 'unproven';
+  }
+  return typeof status === 'string' && RUNNING_RUN_STATUSES.has(status) && conclusion === null
+    ? 'running'
+    : 'unproven';
+}
+
+/** All proofs as one: a single unproven one outranks a running one, which outranks a passed one. */
+function weakestProof(proofs: readonly AppProof[]): AppProof {
+  if (proofs.length === 0 || proofs.includes('unproven')) {
+    return 'unproven';
+  }
+  return proofs.includes('running') ? 'running' : 'passed';
+}
+
+/** The proof of one complete check-runs answer; an empty, truncated or malformed one is unproven. */
+function proofOfRuns(payload: unknown, named: NamedApps[number], headSha: string): AppProof {
+  const runs = answerField(payload, 'check_runs').value;
+  if (!Array.isArray(runs) || answerField(payload, 'total_count').value !== runs.length) {
+    return 'unproven';
+  }
+  return weakestProof(runs.map((run) => proofOfRun(run, named, headSha)));
+}
+
+/** Whether every statuses entry is well formed and none carries one of the app-named check names. */
+function statusesHoldNoNamedContext(payload: unknown, contexts: ReadonlySet<string>): boolean {
+  if (!Array.isArray(payload) || payload.length >= 100) {
+    return false;
+  }
+  return payload.every((entry) => {
+    const context = answerField(entry, 'context');
+    return context.ok && typeof context.value === 'string' && !contexts.has(context.value);
+  });
+}
+
+/** The parsed JSON of one read-only forge answer, or null when the call was refused, oversized or unparsable. */
+async function readForgeAnswer(
+  runGh: NonNullable<ForgeEvidenceOptions['runGh']>,
+  path: string,
+): Promise<unknown> {
+  const answer = await runGh(['api', path]);
+  if (answer.exitCode !== 0 || Buffer.byteLength(answer.stdout, 'utf8') > MAX_FORGE_ANSWER_BYTES) {
+    return null;
+  }
+  return parseJson(answer.stdout);
+}
+
+/**
+ * The forge proof for app-named checks: every run of every asked name is the named app's, and no commit
+ * status carries the name. Any doubt is `unproven`; `running` needs the same proof with a run not ended yet.
+ */
+async function proveAppChecks(
+  runGh: NonNullable<ForgeEvidenceOptions['runGh']>,
+  commitPath: string,
+  headSha: string,
+  apps: NamedApps,
+): Promise<AppProof> {
+  const proofs: AppProof[] = [];
+  for (const named of apps) {
+    const runs = await readForgeAnswer(
+      runGh,
+      `${commitPath}/check-runs?check_name=${encodeURIComponent(named.context)}&filter=latest&per_page=100`,
+    );
+    const proof = proofOfRuns(runs, named, headSha);
+    if (proof === 'unproven') {
+      return proof;
+    }
+    proofs.push(proof);
+  }
+  const statuses = await readForgeAnswer(runGh, `${commitPath}/statuses?per_page=100`);
+  return statusesHoldNoNamedContext(statuses, new Set(apps.map((entry) => entry.context)))
+    ? weakestProof(proofs)
+    : 'unproven';
+}
+
+/** The answer after the app proof: it only ever narrows, a pass to a wait and either of them to `unknown`. */
+function narrowedBy(proof: AppProof, classified: CiClassification): CiClassification {
+  if (proof === 'passed') {
+    return classified;
+  }
+  return { ...classified, ciState: proof === 'running' ? 'pending' : 'unknown' };
 }
 
 /** True only when the payload shows no check run at all under the asked name. */
@@ -374,6 +543,7 @@ export class ForgeEvidenceAdapter implements ForgeEvidencePort {
   private async classifyChecks(
     runGh: NonNullable<ForgeEvidenceOptions['runGh']>,
     commitPath: string,
+    headSha: string,
     parsed: unknown,
     required: RequiredContexts,
     rule: AttestationCiRule | null | undefined,
@@ -385,7 +555,14 @@ export class ForgeEvidenceAdapter implements ForgeEvidencePort {
       return { ciState: 'unknown' };
     }
     const counted = await this.withoutOwnPendingStatus(runGh, commitPath, parsed, rule.ignorePendingStatus);
-    return requirePassed(ciStateFromBuckets(counted, required), counted, rule.mustPass);
+    const classified = requirePassed(ciStateFromBuckets(counted, required), counted, rule.mustPass);
+    if (
+      rule.mustPassApps === undefined ||
+      (classified.ciState !== 'pass' && classified.ciState !== 'pending')
+    ) {
+      return classified;
+    }
+    return narrowedBy(await proveAppChecks(runGh, commitPath, headSha, rule.mustPassApps), classified);
   }
 
   /**
@@ -446,7 +623,13 @@ export class ForgeEvidenceAdapter implements ForgeEvidencePort {
 
     const staticStatus = this.options.statuses?.[candidateHeadSha];
     if (staticStatus !== undefined) {
-      return staticStatus;
+      if (attestation === null) {
+        return unreadable();
+      }
+      // A static status names no app, so its pass is no proof; a static wait or failure passes nothing.
+      if (attestation?.mustPassApps === undefined || staticStatus.ciState !== 'pass') {
+        return staticStatus;
+      }
     }
 
     const runGh = this.options.runGh;
@@ -493,7 +676,7 @@ export class ForgeEvidenceAdapter implements ForgeEvidencePort {
       ]);
       const classified: CiClassification =
         checks.exitCode === 0 || checks.exitCode === 8
-          ? await this.classifyChecks(runGh, `repos/${owner}/${repo}/commits/${candidateHeadSha}`, parseJson(checks.stdout), requiredContexts, attestation)
+          ? await this.classifyChecks(runGh, `repos/${owner}/${repo}/commits/${candidateHeadSha}`, candidateHeadSha, parseJson(checks.stdout), requiredContexts, attestation)
           : { ciState: 'unknown' };
       const { ciState } = classified;
 
