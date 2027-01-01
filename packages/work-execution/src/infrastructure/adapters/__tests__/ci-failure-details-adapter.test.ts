@@ -267,19 +267,23 @@ describe('CiFailureDetailsAdapter', () => {
   const RATING_SUMMARY = summaryOf('B Maintainability Rating on New Code');
   const DUPLICATION_SUMMARY =
     'Quality gate failed.\nFailed conditions:\n* [12.5% Duplicated Lines on New Code](https://example.invalid/project) (required ≤ 3%)\n';
-  /** A patch whose hunk `@@ -39,2 +39,5 @@` keeps line 39 and adds exactly the new lines 40, 41 and 42. */
-  const DIFF_ADDING_40_TO_42 = '@@ -39,2 +39,5 @@\n kept\n-gone\n+forty\n+forty one\n+forty two\n';
+  /** A patch whose hunk `@@ -39,2 +39,4 @@` keeps line 39 and adds exactly the new lines 40, 41 and 42. */
+  const DIFF_ADDING_40_TO_42 = '@@ -39,2 +39,4 @@\n kept\n-gone\n+forty\n+forty one\n+forty two\n';
   const prFiles = (patch: string | null): { exitCode: number; stdout: string } => ({
     exitCode: 0,
     stdout: JSON.stringify([{ filename: 'src/foo.ts', ...(patch === null ? {} : { patch }) }]),
   });
 
-  /** A stub transport that answers the rollup, the annotations and the pull request files pages separately. */
+  /** The head answer the forge gives for a pull request: one commit id on one line. */
+  const headAnswer = (sha: string): { exitCode: number; stdout: string } => ({ exitCode: 0, stdout: `${sha}\n` });
+
+  /** A stub transport that answers the rollup, the annotations, the pull request files and the pull request head separately. */
   function prAdapterOver(
     contexts: { exitCode: number; stdout: string },
     annotations: { exitCode: number; stdout: string },
     files: { exitCode: number; stdout: string },
     calls: Call[] = [],
+    head: { exitCode: number; stdout: string } = headAnswer(HEAD),
   ): CiFailureDetailsAdapter {
     return new CiFailureDetailsAdapter({
       owner: 'o',
@@ -290,7 +294,13 @@ describe('CiFailureDetailsAdapter', () => {
           return { ...contexts, stderr: '' };
         }
         const path = args.find((part) => part.startsWith('repos/')) ?? '';
-        return { ...(path.includes('/annotations') ? annotations : files), stderr: '' };
+        if (path.includes('/annotations')) {
+          return { ...annotations, stderr: '' };
+        }
+        if (path.includes('/files')) {
+          return { ...files, stderr: '' };
+        }
+        return { ...head, stderr: '' };
       },
     });
   }
@@ -484,7 +494,7 @@ describe('CiFailureDetailsAdapter', () => {
   it('reads a summary and a patch longer than a schema string', async () => {
     const annotations = { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: 40, title: 't', message: 'm' }]) };
     const long = ' long line\n'.repeat(2000);
-    const longPatch = `@@ -1,2000 +1,2001 @@\n${long}@@ -3000,1 +3001,2 @@\n kept\n+added\n`;
+    const longPatch = `@@ -1,2000 +1,2000 @@\n${long}@@ -3000,1 +3001,2 @@\n kept\n+added\n`;
     const over = (line: number, summary: string): Promise<{ failureClass: string; qualityOnChangedLines?: string }> =>
       prAdapterOver(
         rollup([sonar({ isRequired: false, summary }), run('review', 'SKIPPED', { summary: long })]),
@@ -552,6 +562,170 @@ describe('CiFailureDetailsAdapter', () => {
     expect(await over(RATING_SUMMARY, prFiles('not a diff at all\n'))).toBe('unknown');
     // the same patch with a well-formed header still reads its added lines
     expect(await over(RATING_SUMMARY, prFiles(DIFF_ADDING_40_TO_42))).toBe('none');
+  });
+
+  it('answers unknown when the pull request has another head than the one asked about', async () => {
+    const moved = 'b'.repeat(40);
+    const over = async (line: number): Promise<string | undefined> =>
+      (await prAdapterOver(
+        rollup([run('ci', 'SUCCESS'), sonar({ isRequired: false, summary: RATING_SUMMARY })]),
+        { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: line, title: 't', message: 'm' }]) },
+        prFiles(DIFF_ADDING_40_TO_42),
+        [],
+        { exitCode: 0, stdout: `${moved}\n` },
+      ).readHeadCiFailureDetails({ headSha: HEAD, pullRequestNumber: 7 })).qualityOnChangedLines;
+    // an annotation outside the added lines would read none with the head that was asked about
+    expect(await over(10)).toBe('unknown');
+    // an annotation on an added line would read some with the head that was asked about
+    expect(await over(41)).toBe('unknown');
+  });
+
+  it('answers unknown when the head of the pull request cannot be read or is no commit id', async () => {
+    const annotations = { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: 10, title: 't', message: 'm' }]) };
+    const over = async (head: { exitCode: number; stdout: string }): Promise<string | undefined> =>
+      (await prAdapterOver(
+        rollup([run('ci', 'SUCCESS'), sonar({ isRequired: false, summary: RATING_SUMMARY })]),
+        annotations,
+        prFiles(DIFF_ADDING_40_TO_42),
+        [],
+        head,
+      ).readHeadCiFailureDetails({ headSha: HEAD, pullRequestNumber: 7 })).qualityOnChangedLines;
+    // the call failed
+    expect(await over({ exitCode: 1, stdout: '' })).toBe('unknown');
+    // no text at all
+    expect(await over({ exitCode: 0, stdout: '' })).toBe('unknown');
+    // text that names no commit
+    expect(await over({ exitCode: 0, stdout: 'not-a-commit\n' })).toBe('unknown');
+    // a commit id of the wrong length
+    expect(await over({ exitCode: 0, stdout: `${HEAD.slice(0, 39)}\n` })).toBe('unknown');
+    // a json answer instead of one commit id
+    expect(await over({ exitCode: 0, stdout: JSON.stringify({ sha: HEAD }) })).toBe('unknown');
+    // more than one line
+    expect(await over({ exitCode: 0, stdout: `${HEAD}\n${HEAD}\n` })).toBe('unknown');
+    // more bytes than one commit id needs
+    expect(await over({ exitCode: 0, stdout: `${HEAD}${' '.repeat(200)}\n` })).toBe('unknown');
+  });
+
+  it('answers unknown for a head answer that is not text while keeping qualityCheckRequired', async () => {
+    const details = await prAdapterOver(
+      rollup([run('ci', 'SUCCESS'), sonar({ isRequired: false, summary: RATING_SUMMARY })]),
+      { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: 10, title: 't', message: 'm' }]) },
+      prFiles(DIFF_ADDING_40_TO_42),
+      [],
+      { exitCode: 0, stdout: undefined as unknown as string },
+    ).readHeadCiFailureDetails({ headSha: HEAD, pullRequestNumber: 7 });
+    expect(details.failureClass).toBe('quality-only');
+    expect(details.qualityOnChangedLines).toBe('unknown');
+    expect(details.qualityCheckRequired).toBe(false);
+  });
+
+  it('asks for the head once, after the changed files, and never without a pull request number', async () => {
+    const annotations = { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: 10, title: 't', message: 'm' }]) };
+    const calls: Call[] = [];
+    const details = await prAdapterOver(
+      rollup([run('ci', 'SUCCESS'), sonar({ isRequired: false, summary: RATING_SUMMARY })]),
+      annotations,
+      prFiles(DIFF_ADDING_40_TO_42),
+      calls,
+    ).readHeadCiFailureDetails({ headSha: HEAD, pullRequestNumber: 7 });
+    expect(details.qualityOnChangedLines).toBe('none');
+    const headCalls = calls.filter((call) => call.includes('--jq'));
+    expect(headCalls).toHaveLength(1);
+    expect(headCalls[0]).toEqual(['api', 'repos/o/r/pulls/7', '--jq', '.head.sha']);
+    const filesAt = calls.findIndex((call) => call.join(' ').includes('/pulls/7/files'));
+    const headAt = calls.findIndex((call) => call.includes('.head.sha'));
+    expect(filesAt).toBeGreaterThanOrEqual(0);
+    expect(headAt).toBeGreaterThan(filesAt);
+    // a read without a pull request number asks for neither the changed files nor the head
+    const without: Call[] = [];
+    const plain = await adapterOver(rollup([sonar({ summary: RATING_SUMMARY })]), undefined, without).readHeadCiFailureDetails({ headSha: HEAD });
+    expect(plain.qualityOnChangedLines).toBeUndefined();
+    expect(without.filter((call) => call.includes('--jq'))).toHaveLength(0);
+    expect(without.filter((call) => call.join(' ').includes('/pulls/'))).toHaveLength(0);
+  });
+
+  it('answers unknown for an empty or unmarked line inside a hunk', async () => {
+    const over = async (patch: string): Promise<string | undefined> =>
+      (await prAdapterOver(
+        rollup([run('ci', 'SUCCESS'), sonar({ isRequired: false, summary: RATING_SUMMARY })]),
+        { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: 40, title: 't', message: 'm' }]) },
+        prFiles(patch),
+      ).readHeadCiFailureDetails({ headSha: HEAD, pullRequestNumber: 7 })).qualityOnChangedLines;
+    // the header counts fit both hunks, so only the line itself makes them unreadable
+    // an empty line inside the hunk: the lines after it cannot be numbered
+    expect(await over('@@ -39,1 +39,2 @@\n kept\n\n+forty\n')).toBe('unknown');
+    // a line inside the hunk that carries no marker
+    expect(await over('@@ -39,1 +39,2 @@\n kept\nunmarked\n+forty\n')).toBe('unknown');
+    // the same hunk without either line reads its added lines
+    expect(await over('@@ -39,1 +39,2 @@\n kept\n+forty\n')).toBe('some');
+  });
+
+  it('answers unknown when a hunk holds fewer or more lines than its header declares', async () => {
+    const over = async (patch: string, line: number): Promise<string | undefined> =>
+      (await prAdapterOver(
+        rollup([run('ci', 'SUCCESS'), sonar({ isRequired: false, summary: RATING_SUMMARY })]),
+        { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: line, title: 't', message: 'm' }]) },
+        prFiles(patch),
+      ).readHeadCiFailureDetails({ headSha: HEAD, pullRequestNumber: 7 })).qualityOnChangedLines;
+    // three added lines declared, one present: an annotation on an omitted line must not read none
+    const truncated = '@@ -39,2 +39,5 @@\n kept\n-gone\n+forty\n';
+    expect(await over(truncated, 41)).toBe('unknown');
+    expect(await over(truncated, 40)).toBe('unknown');
+    // more old-side lines declared than the hunk holds
+    expect(await over('@@ -39,3 +39,1 @@\n kept\n', 10)).toBe('unknown');
+    // an extra added line beyond the declared counts
+    expect(await over('@@ -39,1 +39,2 @@\n kept\n+forty\n+forty one\n', 9)).toBe('unknown');
+    // the complete hunk still reads its added lines
+    expect(await over(DIFF_ADDING_40_TO_42, 41)).toBe('some');
+  });
+
+  it('reads a hunk whose header leaves a count out as one line on that side', async () => {
+    const over = async (patch: string, line: number): Promise<string | undefined> =>
+      (await prAdapterOver(
+        rollup([run('ci', 'SUCCESS'), sonar({ isRequired: false, summary: RATING_SUMMARY })]),
+        { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: line, title: 't', message: 'm' }]) },
+        prFiles(patch),
+      ).readHeadCiFailureDetails({ headSha: HEAD, pullRequestNumber: 7 })).qualityOnChangedLines;
+    // one changed line: the format leaves the count of a single line out on both sides
+    expect(await over('@@ -39 +39 @@\n-gone\n+forty\n', 39)).toBe('some');
+    expect(await over('@@ -39 +39 @@\n-gone\n+forty\n', 10)).toBe('none');
+    // the new side alone leaves its count out
+    expect(await over('@@ -39,3 +39 @@\n-one\n-two\n-three\n+four\n', 39)).toBe('some');
+  });
+
+  it('reads a patch with a final line feed and a no-newline marker as before', async () => {
+    const over = async (patch: string, line: number): Promise<string | undefined> =>
+      (await prAdapterOver(
+        rollup([run('ci', 'SUCCESS'), sonar({ isRequired: false, summary: RATING_SUMMARY })]),
+        { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: line, title: 't', message: 'm' }]) },
+        prFiles(patch),
+      ).readHeadCiFailureDetails({ headSha: HEAD, pullRequestNumber: 7 })).qualityOnChangedLines;
+    const withMarker = '@@ -39,1 +39,3 @@\n kept\n+forty\n+forty one\n\\ No newline at end of file\n';
+    expect(await over(withMarker, 41)).toBe('some');
+    expect(await over(withMarker, 10)).toBe('none');
+  });
+
+  it('answers unknown for a thrown head read while keeping qualityCheckRequired', async () => {
+    const adapter = new CiFailureDetailsAdapter({
+      owner: 'o',
+      repo: 'r',
+      runGh: async (args) => {
+        if (args.includes('graphql')) {
+          return { ...rollup([run('ci', 'SUCCESS'), sonar({ isRequired: false, summary: RATING_SUMMARY })]), stderr: '' };
+        }
+        if (args.some((part) => part.includes('/annotations'))) {
+          return { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: 10, title: 't', message: 'm' }]), stderr: '' };
+        }
+        if (args.some((part) => part.includes('/files'))) {
+          return { ...prFiles(DIFF_ADDING_40_TO_42), stderr: '' };
+        }
+        throw new Error('head read down');
+      },
+    });
+    const details = await adapter.readHeadCiFailureDetails({ headSha: HEAD, pullRequestNumber: 7 });
+    expect(details.failureClass).toBe('quality-only');
+    expect(details.qualityOnChangedLines).toBe('unknown');
+    expect(details.qualityCheckRequired).toBe(false);
   });
 });
 

@@ -7,7 +7,8 @@
  * kind to the planner, and it never throws.
  *
  * A crash that left no attempt row is planned on its own, so the missing
- * attempt never clears another item that names the same attempt.
+ * attempt never clears another item that names the same attempt. An id counts
+ * as ended or released only when every row the store holds for it agrees.
  */
 import { ATTENTION_COMPACTION_MAX_ITEMS, planAttentionCompaction } from '@fleet/operator-coordination';
 import type { AttentionItemRecord } from '@fleet/operator-coordination';
@@ -148,6 +149,55 @@ async function readStore<T>(
   }
 }
 
+/**
+ * The ids whose rows all agree on `flag`, with at least one row each. Row
+ * order does not matter, equal rows count as one, and an id with contradicting
+ * rows is left out.
+ */
+function agreedTrueIds<T>(
+  rows: readonly T[],
+  idOf: (row: T) => string,
+  flagOf: (row: T) => boolean,
+): ReadonlySet<string> {
+  const agreed = new Set<string>();
+  const contradicted = new Set<string>();
+  for (const row of rows) {
+    const id = idOf(row);
+    if (contradicted.has(id)) {
+      continue;
+    }
+    if (flagOf(row)) {
+      agreed.add(id);
+    } else {
+      agreed.delete(id);
+      contradicted.add(id);
+    }
+  }
+  return agreed;
+}
+
+/** The attempts named by any row of a slot whose own rows disagree about `released`. */
+function contradictedSlotAttempts(slotRows: readonly ReservationState[]): ReadonlySet<string> {
+  const released = new Set<string>();
+  const unreleased = new Set<string>();
+  for (const row of slotRows) {
+    (row.released ? released : unreleased).add(row.reservationId);
+  }
+  const contradicted = new Set<string>();
+  for (const id of released) {
+    if (unreleased.has(id)) {
+      contradicted.add(id);
+    }
+  }
+  const attempts = new Set<string>();
+  for (const row of slotRows) {
+    if (contradicted.has(row.reservationId) && row.attemptId) {
+      attempts.add(row.attemptId);
+    }
+  }
+  return attempts;
+}
+
 /** The ended refs of the eligible items, one list per subject kind. */
 interface EndedRefLists {
   /** The attempts the store knows to have ended and to hold no slot. */
@@ -169,7 +219,9 @@ interface EndedRefLists {
  * crashed starts whose attempt row is missing. An attempt is only known when
  * both stores are readable: a held slot keeps its item visible, and a crash
  * that left no attempt row is ended only when every slot it took is released.
- * A slot and a work order are known when their own store is readable.
+ * A slot and a work order are known when their own store is readable. Rows
+ * that disagree about an id leave it neither ended nor released; a slot whose
+ * own rows disagree holds every attempt its rows name.
  */
 function endedRefs(
   items: readonly AttentionItemRecord[],
@@ -180,12 +232,17 @@ function endedRefs(
   const attemptRows = attempts.ok ? attempts.items : [];
   const slotRows = reservations.ok ? reservations.items : [];
   const known = new Set(attemptRows.map((row) => row.attemptId));
-  const ended = new Set(attemptRows.filter((row) => row.ended).map((row) => row.attemptId));
-  const held = new Set(slotRows.flatMap((row) => (row.released || !row.attemptId ? [] : [row.attemptId])));
+  const ended = agreedTrueIds(attemptRows, (row) => row.attemptId, (row) => row.ended);
+  const held = new Set([
+    ...slotRows.flatMap((row) => (row.released || !row.attemptId ? [] : [row.attemptId])),
+    ...contradictedSlotAttempts(slotRows),
+  ]);
   const released = new Set(slotRows.flatMap((row) => (!row.released || !row.attemptId ? [] : [row.attemptId])));
-  const releasedSlots = new Set(slotRows.filter((row) => row.released).map((row) => row.reservationId));
-  const endedOrders = new Set(
-    workOrders.ok ? workOrders.items.filter((row) => row.ended).map((row) => row.workOrderId) : [],
+  const releasedSlots = agreedTrueIds(slotRows, (row) => row.reservationId, (row) => row.released);
+  const endedOrders = agreedTrueIds(
+    workOrders.ok ? workOrders.items : [],
+    (row) => row.workOrderId,
+    (row) => row.ended,
   );
 
   const attemptRefs: string[] = [];
@@ -303,10 +360,10 @@ async function clearOne(
  */
 export async function clearEndedAttentionItems(
   deps: ClearEndedAttentionDeps,
-  options: ClearEndedAttentionOptions,
+  options?: ClearEndedAttentionOptions | null,
 ): Promise<ClearEndedAttentionResult> {
   // Off by default: no store is read and nothing is cleared.
-  if (options.enabled !== true) {
+  if (options?.enabled !== true) {
     return { outcome: 'disabled' };
   }
   const attention = await readStore(() => deps.readOpenAttentionItems(), isAttentionItemRow);

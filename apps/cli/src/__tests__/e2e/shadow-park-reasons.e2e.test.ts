@@ -45,7 +45,7 @@ import type { FleetInstallation } from '@fleet/installation';
 import { createFleetCliRuntime, type FleetCliRuntime, type FleetCliRuntimeOptions } from '../../composition.js';
 import { runCli, type CliIo } from '../../index.js';
 
-const NOW = '2027-01-01T00:00:00.000Z';
+const NOW = '2099-01-01T00:00:00.000Z';
 const OWNER = 'fleet-org';
 const REPO = 'alpha';
 const HEAD = '0123456789abcdef0123456789abcdef01234567';

@@ -3,10 +3,12 @@
  * OwnerAlertStateFileAdapter: the owner-alert delivery state as one versioned
  * JSON file under the store's own lock. The file is always
  * `<stateDir>/alerts/state.json`, a folder no other store uses, and the lock of
- * the store is `<file>.lock`: every read and every save happens under that
- * lock, and every write replaces the whole file atomically. A damaged,
- * truncated, wrong-version or oversized file is unreadable: it is never read
- * as an empty state and never overwritten by a save.
+ * the store is `<file>.lock`: by default every read and every save happens under
+ * that lock, and every write replaces the whole file atomically. A store opened
+ * read-only reads the file directly without a lock and refuses every save, so it
+ * creates nothing and never waits on a running tick. A damaged, truncated,
+ * wrong-version or oversized file is unreadable: it is never read as an empty
+ * state and never overwritten by a save.
  *
  * The size of this store is bounded by its byte budget alone. How many sends
  * the store remembers is the planner's business: the planner keeps the sends
@@ -258,12 +260,15 @@ export interface OwnerAlertStateFileAdapterOptions {
   readonly stateDir: string;
   /** Wait budget for the lock of the store; defaults to 10s, bounded 1s–60s. */
   readonly lockTimeoutMs?: number;
+  /** Read without taking a lock or creating any folder or file; refuses every save. Defaults to `false`. */
+  readonly readOnly?: boolean;
 }
 
 export class OwnerAlertStateFileAdapter implements OwnerAlertStatePort {
   private readonly filePath: string;
   private readonly lockPath: string;
   private readonly lockTimeoutMs: number;
+  private readonly readOnly: boolean;
 
   constructor(options: OwnerAlertStateFileAdapterOptions) {
     const stateDir = options?.stateDir;
@@ -281,12 +286,15 @@ export class OwnerAlertStateFileAdapter implements OwnerAlertStatePort {
     this.filePath = path.join(resolved, OWNER_ALERT_STATE_FILE);
     this.lockPath = `${this.filePath}.lock`;
     this.lockTimeoutMs = timeout;
+    this.readOnly = options?.readOnly === true;
   }
 
   async read(): Promise<OwnerAlertStateReadResult> {
     const lock = { timeoutMs: this.lockTimeoutMs };
     try {
-      const disk = await withFileLock(this.lockPath, () => readStoreFile(this.filePath), lock);
+      const disk = this.readOnly
+        ? await readStoreFile(this.filePath)
+        : await withFileLock(this.lockPath, () => readStoreFile(this.filePath), lock);
       if (disk.kind === 'missing') return { outcome: 'ok', revision: 0, state: initialOwnerAlertStoreState() };
       if (disk.kind === 'ok') return { outcome: 'ok', revision: disk.revision, state: disk.state };
       return { outcome: 'unreadable', reason: disk.reason };
@@ -297,6 +305,7 @@ export class OwnerAlertStateFileAdapter implements OwnerAlertStatePort {
   }
 
   async save(expectedRevision: number, nextState: OwnerAlertStoreState): Promise<OwnerAlertStateSaveResult> {
+    if (this.readOnly) return { outcome: 'write-failed', reason: 'io-error' };
     const state = prepareState(expectedRevision, nextState);
     if (state === null) return { outcome: 'invalid-input' };
     const lock = { timeoutMs: this.lockTimeoutMs };
