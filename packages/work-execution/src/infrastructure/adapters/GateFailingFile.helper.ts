@@ -8,7 +8,9 @@
  *  2. vitest stack frames: ` ❯ <path>:<line>:<col>`;
  *  3. tsc: `<path>(<line>,<col>): error TS...`;
  *  4. eslint (stylish): a bare `<path>` header line followed by `  <l>:<c>  error ...`;
- *  5. the shell test runner (`scripts/test-bin.sh` running files side by side): `test-bin: FAILED tests/<name>.test.sh (...)`.
+ *  5. the shell test runner (`scripts/test-bin.sh` running files side by side), for a command that runs `test:bin`:
+ *     `test-bin: FAILED tests/<name>.test.sh (exit <n>)`, where `<n>` is a test's own failure. When any file of the run
+ *     failed in another way, the run names no file at all.
  *
  * A workspace test or typecheck prints paths relative to the workspace, so a
  * path is made repo-relative with the workspace directory, read from the
@@ -35,7 +37,11 @@ const VITEST_FAIL = new RegExp(`^\\s*FAIL\\s+(?:\\|[^|\\s]{1,100}\\|\\s+)?(\\S+\
 const VITEST_FRAME = new RegExp(`^\\s*[❯>]\\s+(\\S+\\.${EXT}):\\d+(?::\\d+)?`);
 const TSC_ERROR = new RegExp(`^(\\S+\\.${EXT})\\(\\d+,\\d+\\):\\s+error\\s+TS\\d+`);
 const ESLINT_HEADER = new RegExp(`^(\\S+\\.${EXT})\\s*$`);
-const SHELL_TEST_FAILED = /^test-bin: FAILED (tests\/[^/\s]+\.test\.sh) \(/;
+/** Any report of the shell test runner that a file failed, and the one form that is a test's own failure. */
+const SHELL_TEST_REPORT = /^test-bin: FAILED /;
+const SHELL_TEST_FAILED = /^test-bin: FAILED (tests\/[^/\s]+\.test\.sh) \(exit ([1-9]\d{0,2})\)\s*$/;
+/** Exit codes that are no test result: a wait limit (75), a time limit (124, 125) and a command that cannot run (126, 127). */
+const NO_RESULT_EXITS: ReadonlySet<number> = new Set([75, 124, 125, 126, 127]);
 const ESLINT_ROW = /^\s+\d+:\d+\s+(?:error|warning)\s/;
 /** A turbo log prefix: `@fleet/<name>:<task>: `. */
 const TURBO_PREFIX = /^(@fleet\/[a-z0-9-]+):[a-z0-9:_-]+:\s?/;
@@ -113,18 +119,23 @@ const FAILING_FILE_RULES: readonly FailingFileRule[] = [
   { pattern: VITEST_FRAME },
   { pattern: TSC_ERROR },
   { pattern: ESLINT_HEADER, followedBy: ESLINT_ROW },
-  { pattern: SHELL_TEST_FAILED },
 ];
+const SHELL_TEST_RULES: readonly FailingFileRule[] = [...FAILING_FILE_RULES, { pattern: SHELL_TEST_FAILED }];
 
 /**
  * Output order is the contract: each line is read once, and the first rule that names a file on it wins. Answers
  * whether a line that reports a failure (any rule but a stack frame) named a file the screen refused.
  */
-function collectScreened(found: string[], lines: readonly OutputLine[], worktreePath: string): boolean {
+function collectScreened(
+  found: string[],
+  lines: readonly OutputLine[],
+  worktreePath: string,
+  rules: readonly FailingFileRule[],
+): boolean {
   let unplaced = false;
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index] as OutputLine;
-    for (const rule of FAILING_FILE_RULES) {
+    for (const rule of rules) {
       const match = rule.pattern.exec(line.text);
       if (match === null || match[1] === undefined) {
         continue;
@@ -144,9 +155,24 @@ function collectScreened(found: string[], lines: readonly OutputLine[], worktree
   return unplaced;
 }
 
+/** Whether the shell test runner reports a file that failed otherwise than by its own test: killed, or without a result. */
+function hasShellFaultReport(lines: readonly OutputLine[]): boolean {
+  return lines.some(({ text }) => {
+    if (!SHELL_TEST_REPORT.test(text)) {
+      return false;
+    }
+    const exit = Number(SHELL_TEST_FAILED.exec(text)?.[2] ?? Number.NaN);
+    // From 128 on a signal ended the test. A line of any other form gives NaN, which is a fault too.
+    return !(exit < 128) || NO_RESULT_EXITS.has(exit);
+  });
+}
+
 export interface FailingFiles {
   readonly files: readonly string[];
-  /** A reported failure named a file that could not be made a repo-relative path, so `files` is incomplete. */
+  /**
+   * `files` is incomplete: a reported failure named a file that could not be made a repo-relative path, or the
+   * output was longer than what is scanned.
+   */
   readonly unplaced: boolean;
 }
 
@@ -171,11 +197,18 @@ export function readFailingFiles(
     return { files: [], unplaced: false };
   }
   try {
-    const text = (stdout + '\n' + stderr).slice(0, SCAN_LIMIT_CHARS).replace(ANSI, '');
+    const output = stdout + '\n' + stderr;
+    const text = output.slice(0, SCAN_LIMIT_CHARS).replace(ANSI, '');
     const lines = linesOf(text, commandWorkspaceDir(argv, platformRepository));
     const found: string[] = [];
-    const unplaced = collectScreened(found, lines, worktreePath);
-    return { files: found, unplaced };
+    const shellTests = invokesPackageScript(argv, 'test:bin');
+    if (shellTests && hasShellFaultReport(lines)) {
+      return { files: [], unplaced: false };
+    }
+    const unplaced = collectScreened(found, lines, worktreePath, shellTests ? SHELL_TEST_RULES : FAILING_FILE_RULES);
+    // Without any file the failure is unknown already; with one, the part that was cut off may name another.
+    const cut = found.length > 0 && output.length > SCAN_LIMIT_CHARS;
+    return { files: found, unplaced: unplaced || cut };
   } catch {
     return { files: [], unplaced: false };
   }

@@ -1979,6 +1979,36 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
     expect(await advance(unnamed)).toMatchObject({ outcome: 'parked', reason: 'gate-unrelated' });
   });
 
+  it.each<[string, (harness: Harness) => Promise<unknown>]>([
+    ['the first run holds a row that cannot be read', (harness) => storeSlowPredicate(harness, 0, 'fail', undefined, { index: 2, detail: '{"predicate":' })],
+    ['the retry holds a row that cannot be read', (harness) => storeSlowPredicate(harness, 1, 'fail', undefined, { index: 2, detail: '{"predicate":' })],
+    ['the file list of the first run is incomplete', (harness) => storeSlowPredicate(harness, 0, 'fail', [SHELL_TEST], { index: 2, truncated: true })],
+    ['the lane diff is unreadable', async (harness) => wireChangedPaths(harness, null)],
+    ['reading the lane diff throws', async (harness) => wireChangedPaths(harness, 'throw')],
+  ])('runs nothing more after two different slow-gate failures when %s', async (_name, spoil) => {
+    const harness = await unchangedFixHarness(SHELL_TEST);
+    await addFailedRetry(harness, [UNOWNED]);
+    wireChangedPaths(harness, ['packages/mine/src/other.ts']);
+    await spoil(harness);
+    const requests = await scriptedSlowGate(harness, ['passed'], { stored: 'none' });
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+    expect(requests).toHaveLength(0);
+  });
+
+  it.each([0, 1])('owes nothing after two slow-gate failures when run %i stored no row', async (missing) => {
+    const harness = await unchangedFixHarness(SHELL_TEST);
+    await addFailedRetry(harness, [UNOWNED]);
+    const journal = harness.deps.executionJournal!;
+    const list = journal.listJournalEntriesForAttempt.bind(journal);
+    const ctx = factsContext(harness);
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(await unownedSlowRerunOf(ctx, ROUND_1(), entries, fixLatest)).not.toBeNull();
+    journal.listJournalEntriesForAttempt = async (id) =>
+      (await list(id)).filter((entry) => !entry.id.includes(`/g${String(10 + missing)}:`));
+    expect(await unownedSlowRerunOf(ctx, ROUND_1(), entries, fixLatest)).toBeNull();
+    expect(await slowRunKindOf(ctx, ROUND_1(), fixLatest, LATER)).toEqual({ kind: 'spent' });
+  });
+
   it('re-gates an unchanged fix round after two slow-gate failures only when they are in different files', async () => {
     const different = await collectingUnchangedHarness({ firstFiles: [SHELL_TEST] });
     await addFailedRetry(different, [UNOWNED]);
