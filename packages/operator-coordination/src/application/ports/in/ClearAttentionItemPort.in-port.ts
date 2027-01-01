@@ -15,7 +15,9 @@ export type { AttentionItemClearVia };
 export type ClearAttentionItemRequest =
   | { readonly action: 'dismiss'; readonly itemId: string; readonly expectedRevision: number }
   | { readonly action: 'resolve'; readonly projectId: string; readonly kind: string;
-      readonly subject: { readonly kind: string; readonly ref: string }; readonly reason: 'resolved' | 'stale' }
+      readonly subject: { readonly kind: string; readonly ref: string }; readonly reason: 'resolved' | 'stale';
+      /** When given, only the item at this revision is cleared: one raised again since stays open. */
+      readonly expectedRevision?: number }
   | { readonly action: 'work-order-merged'; readonly projectId: string; readonly workOrderId: string };
 
 export type ClearAttentionItemResult =
