@@ -16,6 +16,7 @@ export const OWNER_ALERT_TOPICS = [
   'conductor-quiet',
   'train-quiet',
   'agy-quiet',
+  'credit-halted',
   'credit-low',
   'reviewer-silent',
   'source-unreadable',
@@ -47,6 +48,8 @@ export interface OwnerAlertSignals {
   readonly trainLastTickAtIso?: string | null;
   readonly agyLastActivityAtIso?: string | null;
   readonly agyExpectedOn?: boolean;
+  /** The conductor halted itself over the model credit; reported without a waiting time. */
+  readonly creditHalted?: boolean;
   readonly creditLow?: boolean;
   readonly reviewerSilent?: boolean;
   readonly unreadableSources?: readonly string[];
@@ -151,6 +154,7 @@ interface NormalisedSignals {
   readonly trainLastMs: number | null;
   readonly agyLastMs: number | null;
   readonly agyExpectedOn: boolean | null;
+  readonly creditHalted: boolean;
   readonly creditLow: boolean;
   readonly reviewerSilent: boolean;
   readonly unreadable: boolean;
@@ -313,6 +317,7 @@ function normaliseSignals(signalsInput: unknown): NormalisedSignals {
     trainLastMs: read(raw.trainLastTickAtIso, parseIsoMs),
     agyLastMs: read(raw.agyLastActivityAtIso, parseIsoMs),
     agyExpectedOn: read(raw.agyExpectedOn, flag),
+    creditHalted: read(raw.creditHalted, flag) === true,
     creditLow: read(raw.creditLow, flag) === true,
     reviewerSilent: read(raw.reviewerSilent, flag) === true,
     activeRunsCount: read(raw.activeRunsCount, count),
@@ -447,6 +452,7 @@ const SOLVED_TEXTS: Readonly<Record<OwnerAlertTopic, string>> = {
   'conductor-quiet': 'The conductor is running again.',
   'train-quiet': 'The merge train is ticking again.',
   'agy-quiet': 'The agy session is active again.',
+  'credit-halted': 'The conductor is no longer stopped over the model credit.',
   'credit-low': 'The model credit is no longer low.',
   'reviewer-silent': 'The reviewer is answering again.',
   'source-unreadable': 'The list of problems can be read again.',
@@ -477,6 +483,8 @@ function openText(
       return `The merge train has been quiet for ${quietFor(signals.trainLastMs)}.`;
     case 'agy-quiet':
       return `The agy session has been quiet for ${quietFor(signals.agyLastMs)}.`;
+    case 'credit-halted':
+      return 'The conductor has stopped starting new work because of the model credit check.';
     case 'credit-low':
       return 'The model credit is low.';
     case 'reviewer-silent':
@@ -520,6 +528,8 @@ function readTopic(
     case 'agy-quiet':
       if (signals.agyExpectedOn === true) return quiet(signals.agyLastMs, policy.agyQuietMinutes);
       return signals.agyExpectedOn === null && signals.unreadable ? 'unknown' : 'off';
+    case 'credit-halted':
+      return signals.creditHalted ? 'open' : nothing;
     case 'credit-low':
       return signals.creditLow ? 'open' : nothing;
     case 'reviewer-silent':
@@ -659,6 +669,12 @@ export function planOwnerAlerts(
           });
         }
       }
+    }
+    // A closed credit halt outside the join window says nothing more: emptied, it leaves the stored file again.
+    const halted = working['credit-halted'];
+    const haltSentMs = parseIsoMs(halted.lastSentAtIso);
+    if (!halted.active && !halted.announced && haltSentMs !== null && nowMs - haltSentMs >= joinWindowMs) {
+      halted.lastSentAtIso = null;
     }
     // An announced problem is over for the owner only with its solved message.
     const allQuiet =

@@ -229,6 +229,50 @@ describe('conductor credit-floor configuration', () => {
     expect(await runtime.conductor.halt.read()).toMatchObject({ state: 'clear' });
   });
 
+  it.each([
+    [undefined, undefined],
+    ['', undefined],
+    ['25', 25],
+    ['12.5', 12.5],
+    ['-3', Number.NaN],
+    ['$25', Number.NaN],
+    [' ', Number.NaN],
+  ])('reads the warning setting %j as the level %s and keeps the floor valid', (raw, warnUsd) => {
+    const option = buildCreditFloorOption({
+      FLEET_CREDIT_FLOOR_USD: '10',
+      FLEET_REVIEW_API_BASE_URL: BASE_URL,
+      FLEET_CREDIT_WARN_USD: raw,
+    });
+    expect(option?.warnUsd).toBe(warnUsd);
+    expect(option).toMatchObject({ minUsd: 10 });
+    expect(option?.configError).toBeUndefined();
+  });
+
+  it('keeps one stored low-balance notice while the balance stays low, and closes it at the level', async () => {
+    vi.stubEnv('FLEET_CREDIT_WARN_USD', '15');
+    const { runtime, pass, openKinds } = driverWithBalance();
+    const lowNotice = async () =>
+      (await runtime.coordination.listAttentionItems.listAttentionItems({})).items.map(({ item }) => item);
+    await expect(pass(12)).resolves.toMatchObject({ halted: false });
+    await pass(11);
+    expect(await lowNotice()).toMatchObject([{ kind: 'credit-warning-low', state: 'open', raisedCount: 1 }]);
+    await pass(15);
+    expect(await openKinds()).toEqual([]);
+  });
+
+  it('closes a low-balance notice left behind when the warning is switched off', async () => {
+    vi.stubEnv('FLEET_CREDIT_WARN_USD', '15');
+    const { runtime, pass, openKinds } = driverWithBalance();
+    await pass(12);
+    expect(await openKinds()).toEqual(['credit-warning-low']);
+
+    vi.stubEnv('FLEET_CREDIT_WARN_USD', '');
+    const restarted = buildLiveConductorDriver(runtime, { maxActiveRuns: 1 });
+    (restarted.pass as unknown as PassInternals).deps.creditFloor!.attentionProjectId = async () => 'project-credit-floor';
+    await restarted.pass.runPass({ holderId: 'driver-credit-floor-wiring', nowIso: NOW });
+    expect(await openKinds()).toEqual([]);
+  });
+
   /** The live driver with the floor on, and the balance its next pass reads (null: unreadable). */
   function driverWithBalance() {
     vi.stubEnv('FLEET_CREDIT_FLOOR_USD', '10');

@@ -418,6 +418,28 @@ describe('clearEndedAttentionItems', () => {
     }
   });
 
+  it('an ended attempt with a contradicting active slot keeps its dead-attempt item open', async () => {
+    const items = [item('att-dead', 'dead-attempt', 'attempt', 'attempt-1')];
+    const reservationCases: ReadonlyArray<
+      HarnessOptions['reservations']
+    > = [
+      [slot('slot-active', false, 'attempt-1')],
+      [slot('slot-1', true, 'attempt-1'), slot('slot-1', false, 'attempt-1')],
+      [slot('slot-1', false, 'attempt-1'), slot('slot-1', true, 'attempt-1')],
+    ];
+
+    for (const reservations of reservationCases) {
+      const harness = makeHarness({
+        items,
+        attempts: [attempt('attempt-1')],
+        reservations,
+      });
+
+      expect(await clearEndedAttentionItems(harness.deps, { enabled: true })).toEqual(completed(0));
+      expect(harness.cleared).toEqual([]);
+    }
+  });
+
   it('two equal rows for one ended subject still clear its item', async () => {
     const harness = makeHarness({
       items: [
