@@ -89,7 +89,7 @@ const EXPECTED_EXITS: Record<LaneRunStateValue, readonly LaneRunStateValue[]> = 
   'brief-check': ['code-review', 'fixing', 'merged'],
   'code-review': ['accepting', 'fixing', 'merged'],
   fixing: ['dispatching', 'merged'],
-  accepting: ['awaiting-premerge', 'opening-pr', 'pushing', 'fixing', 'merged'],
+  accepting: ['awaiting-premerge', 'opening-pr', 'pushing', 'fixing', 'merged', 'collecting'],
   'awaiting-premerge': ['opening-pr', 'pushing', 'fixing', 'gating', 'merged'],
   'opening-pr': ['watching-ci', 'gating', 'merged'],
   pushing: ['watching-ci', 'gating', 'merged'],
@@ -139,6 +139,11 @@ describe('LaneRun exits', () => {
       }
     }
     expect(canEnterLaneRunState(state, FALSE_EXIT[state])).toBe(false);
+  });
+
+  it('lets a run in acceptance enter collecting', () => {
+    expect(LANE_RUN_EXITS.accepting).toContain('collecting');
+    expect(canEnterLaneRunState('accepting', 'collecting')).toBe(true);
   });
 
   it('universal exits apply to every non-terminal state', () => {
