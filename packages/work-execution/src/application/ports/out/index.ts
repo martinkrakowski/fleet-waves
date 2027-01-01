@@ -168,6 +168,7 @@ export * from "./ShadowAttestationPort.out-port.js";
 export * from "./ShadowEvidencePort.out-port.js";
 export * from "./ShadowJobProducerPort.out-port.js";
 export * from "./ShadowLedgerPort.out-port.js";
+export * from "./ShellTrainStopPort.out-port.js";
 export * from "./SnapshotPushPort.out-port.js";
 export * from "./SpendBudgetPort.out-port.js";
 export * from "./SpendLedgerPort.out-port.js";

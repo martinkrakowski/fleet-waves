@@ -330,7 +330,7 @@ describe('ShellTrainStopAdapter', () => {
         outcome: 'refused',
         reason: 'write-failed',
       });
-    }, { timeoutMs: 100, pollIntervalMs: 10, createParent: false });
+    }, { timeoutMs: 100, createParent: false });
     const afterLock = await snapshot(dir2);
     expect(afterLock.mark).toEqual(beforeLock.mark);
     expect(afterLock.ack).toEqual(beforeLock.ack);
