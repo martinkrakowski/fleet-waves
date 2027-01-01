@@ -22,16 +22,18 @@
  * not evidence against a command that sets out to mislead. It must not decide a
  * gate, a review or a merge; `ShadowMutationProofPort.mode` says so in the type.
  *
- * Git calls in the caller's checkout, and why none runs a program it configures:
- * - `readDiff` first refuses untrusted settings (filters, external diff, text
- *   conversion, hooks) and checked-out nested repositories. Only then does it
- *   list untracked names and read the diff, which also passes `--no-ext-diff`
- *   and `--no-textconv` and leaves the index alone.
- * - A run makes one call, `rev-parse --git-common-dir`. It reads no file of the
- *   checkout, no attribute and no nested repository, so settings that change
- *   after the read do not matter.
+ * Git never reads a file of the checkout under the settings of the checkout:
+ * - `readDiff` uses a private git folder with settings of its own, a copy of the
+ *   index and the checkout's objects to read from. A filter or diff program that
+ *   an attributes file names has no definition there, whatever the checkout's
+ *   settings say and whenever they change. A nested repository is compared by
+ *   its commit only, since a look at its files would use its own settings; one
+ *   that is checked out is refused. The check of the settings before it only
+ *   gives an early, clear refusal.
+ * - In the checkout itself git only lists its setting names and locates its git
+ *   folder (`config`, `rev-parse`). Neither reads the index or another file.
  * Every other git call of a run works in the copy, which has settings of its own
- * and no filter; a diff that names anything in a `.git` folder is refused.
+ * too; a diff that names anything in a `.git` folder is refused.
  */
 
 import {
@@ -49,10 +51,9 @@ import type {
 } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import { readGateSlotCapacity } from './GateSlotBudget.helper.js';
 import {
+  checkCloneConfigTrusted,
   CLONE_GIT_CONFIG_PINS,
   CLONE_LOCAL_GIT_ENV_VARS,
-  filesAreReadable,
-  pinnedLocalGitArgv,
   RECORDED_OBJECTS_GIT_ENV_VARS,
 } from './GitClonePinning.helper.js';
 import {
@@ -92,22 +93,25 @@ export interface ShadowMutationProofPort extends MutationProofPort {
 export const MUTATION_DIFF_GIT_ARGS = [
   '-c', 'core.quotePath=true', 'diff', '--no-color', '--no-ext-diff', '--no-textconv',
   '--full-index', '--no-renames', '--src-prefix=a/', '--dst-prefix=b/', '-U3',
-  '--diff-algorithm=myers', '--no-indent-heuristic', '--ignore-submodules=none',
+  '--diff-algorithm=myers', '--no-indent-heuristic', '--ignore-submodules=dirty',
 ] as const;
 
-/**
- * Without this, `git diff` rewrites the index of the checkout when a file was
- * touched but not changed, whatever `GIT_OPTIONAL_LOCKS` says.
- */
-const KEEP_INDEX_GIT_ARGS = ['-c', 'diff.autoRefreshIndex=false'] as const;
-
-const HOST_DIFF_ENV = ['env', 'GIT_CONFIG_NOSYSTEM=1', 'GIT_CONFIG_GLOBAL=/dev/null', 'GIT_OPTIONAL_LOCKS=0'];
 const GIT_PINS_SH = CLONE_GIT_CONFIG_PINS.join(' ');
 const DIFF_FLAGS_SH = MUTATION_DIFF_GIT_ARGS.join(' ');
 const COPY_GIT_ENV_SH = [
   'GIT_CONFIG_NOSYSTEM=1', 'GIT_CONFIG_GLOBAL=/dev/null', 'GIT_OPTIONAL_LOCKS=0',
   ...CLONE_LOCAL_GIT_ENV_VARS, ...RECORDED_OBJECTS_GIT_ENV_VARS,
 ].filter((value, index, all) => all.indexOf(value) === index).join(' ');
+
+/** `found=` one absolute path that `rev-parse` gives for the checkout `$wt`; line breaks are refused. */
+const REV_PARSE_SH = String.raw`nl='
+'
+rev_parse() {
+  found=$(env ${COPY_GIT_ENV_SH} git -C "$wt" ${GIT_PINS_SH} rev-parse --path-format=absolute "$@" 2>/dev/null && printf x) || return 1
+  found=${"$"}{found%"$nl"x}
+  case $found in *"$nl"*) return 1;; esac
+}
+`;
 
 /** Walk the folders above `$name`; `$linked` is yes when one of them is a link under the folder `$1`. */
 const LINKED_PARENT_SH = String.raw`linked_parent() {
@@ -144,9 +148,7 @@ set -f
 umask 077
 trap 'exit 143' HUP INT TERM
 base=$1; tmp=$2; work=$tmp/work
-nl='
-'
-mkdir -p -- "$tmp/in" "$tmp/tmp" "$tmp/template" "$work" || exit 3
+` + REV_PARSE_SH + String.raw`mkdir -p -- "$tmp/in" "$tmp/tmp" "$tmp/template" "$work" || exit 3
 cd -- "$work" || exit 3
 IFS= read -r wt < "$tmp/stdin" || exit 3
 abs_path "$wt" || exit 3
@@ -157,10 +159,8 @@ head -c "$4" < "$tmp/in/rest" > "$tmp/in/source.patch" || exit 3
 tail -c +"$(($4 + 1))" < "$tmp/in/rest" > "$tmp/in/args" || exit 3
 { cat -- "$tmp/in/args"; printf '%s\0' --reporter=json "--outputFile=$tmp/report.json" --maxWorkers=2 --coverage.enabled=false "--reporter=$tmp/mutation-reporter.mjs"; } > "$tmp/args" || exit 3
 cgit() { env ${COPY_GIT_ENV_SH} git -C "$work" ${GIT_PINS_SH} "$@"; }
-raw=$(env ${COPY_GIT_ENV_SH} git -C "$wt" ${GIT_PINS_SH} rev-parse --path-format=absolute --git-common-dir 2>/dev/null && printf x) || exit 3
-common=${"$"}{raw%x}
-case $common in *"$nl") common=${"$"}{common%"$nl"};; *) exit 3;; esac
-case $common in *"$nl"*) exit 3;; esac
+rev_parse --git-common-dir || exit 3
+common=$found
 abs_path "$common" || exit 3
 [ -d "$common/objects" ] || exit 3
 if [ "$6" = sha256 ]; then cgit init -q --template="$tmp/template" --object-format=sha256 "$work" || exit 3
@@ -232,8 +232,8 @@ xargs -0 -x -a "$tmp/args" env -i PATH="$PATH" HOME="$HOME" ${"$"}{LANG:+"LANG=$
 exit 0
 `;
 
-/** One foreground host command; the worktree path, both patches and the test command travel on stdin. */
-export const MUTATION_PROOF_OUTER_SCRIPT = String.raw`
+/** Sweep what killed runs left, then make and record the private folder `$tmp`; `finish` removes it. */
+const PRIVATE_FOLDER_SH = String.raw`
 ` + STATE_ROOT_SH + ABS_PATH_SH + TMP_BASE_SH + String.raw`
 ` + CLEANUP_SH + String.raw`root=$state/fleet-v2/mutation-proof
 tmp=; dir=; job=
@@ -261,12 +261,12 @@ for rec in "$root"/*; do
   [ "$(($(date +%s) - started))" -gt 3000 ] || continue
   if [ -f "$rec/tmpbase" ] && [ ! -L "$rec/tmpbase" ]; then IFS= read -r recbase < "$rec/tmpbase"; fi
   if [ -f "$rec/private" ] && [ ! -L "$rec/private" ]; then IFS= read -r recpath < "$rec/private"; fi
-  # An old record without a folder has nothing left to sweep; it goes, and never counts.
-  if [ -z "$recpath" ] || [ -L "$recpath" ] || [ ! -d "$recpath" ]; then rm -rf -- "$rec"; continue; fi
-  [ "$recbase" = "$tmpbase" ] && tmp_base_ok "$recbase" || continue
-  parent=${"$"}{recpath%/*}; name=${"$"}{recpath##*/}; suffix=${"$"}{name#fleet-mutation-proof.}
+  # A record speaks only for the folder that carries its own name, directly in the current temporary base.
+  name=${"$"}{rec##*/}; suffix=${"$"}{name#fleet-mutation-proof.}
   case $name in fleet-mutation-proof.??????) case $suffix in *[!A-Za-z0-9._-]*) continue;; esac;; *) continue;; esac
-  [ "$parent" = "$recbase" ] || continue
+  [ "$recbase" = "$tmpbase" ] && [ "$recpath" = "$tmpbase/$name" ] || continue
+  # An old record without a folder has nothing left to sweep; it goes, and never counts.
+  if [ -L "$recpath" ] || [ ! -d "$recpath" ]; then rm -rf -- "$rec"; continue; fi
   swept=$((swept + 1)); [ "$swept" -le 8 ] || break
   mv -f -- "$rec/private" "$rec/private.lost" 2>/dev/null || continue
   (trap '' HUP; tmp=$recpath; cleanup) </dev/null >/dev/null 2>&1 &
@@ -278,7 +278,40 @@ mkdir -m 700 -- "$dir" || finish 3
 printf '%s\n' "$tmpbase" > "$dir/tmpbase" || finish 3
 printf '%s\n' "$tmp" > "$dir/private" || finish 3
 date +%s > "$dir/started" || finish 3
-cat > "$tmp/stdin" || finish 3
+`;
+
+/**
+ * The diff of the checkout `$1` against `$2`, read through a private git folder
+ * (see the header). Exit 4: there are untracked files; 5: a nested repository is
+ * checked out. The index copy keeps its time: git compares it with the times of
+ * the files to find a late edit.
+ */
+const READ_DIFF_SCRIPT = PRIVATE_FOLDER_SH + REV_PARSE_SH + String.raw`wt=$1; own=$tmp/read/.git
+rev_parse --show-prefix && [ -z "$found" ] || finish 3
+rev_parse --git-common-dir && abs_path "$found" && [ -d "$found/objects" ] || finish 3
+common=$found
+rev_parse --git-path index && abs_path "$found" && [ -f "$found" ] || finish 3
+mkdir -p -- "$tmp/template" || finish 3
+env ${COPY_GIT_ENV_SH} git init -q --template="$tmp/template" --object-format="$3" "$tmp/read" || finish 3
+mkdir -p -- "$own/info" "$own/objects/info" || finish 3
+printf '%s\n' "$common/objects" > "$own/objects/info/alternates" || finish 3
+cp -p -- "$found" "$own/index" || finish 3
+for shared in "${"$"}{found%/*}"/sharedindex.*; do
+  [ ! -f "$shared" ] || cp -p -- "$shared" "$own/" || finish 3
+done
+[ ! -f "$common/info/exclude" ] || cp -- "$common/info/exclude" "$own/info/exclude" || finish 3
+pgit() { env ${COPY_GIT_ENV_SH} GIT_DIR="$own" GIT_WORK_TREE="$wt" GIT_INDEX_FILE="$own/index" git -C "$wt" ${GIT_PINS_SH} "$@"; }
+pgit ls-files --stage -z > "$tmp/stage" || finish 3
+awk 'BEGIN{RS="\0"} /^160000 / { sub(/^[^\t]*\t/, ""); printf "%s\0", $0 }' "$tmp/stage" > "$tmp/nested" || finish 3
+xargs -0 -r -a "$tmp/nested" sh -c 'wt=$1; shift; for name do [ ! -e "$wt/$name/.git" ] || exit 1; done' fleet-mutation-nested "$wt" || finish 5
+pgit ls-files --others --exclude-standard -z > "$tmp/untracked" || finish 3
+[ ! -s "$tmp/untracked" ] || finish 4
+pgit ${DIFF_FLAGS_SH} "$2" -- || finish 3
+finish 0
+`;
+
+/** One foreground host command; the worktree path, both patches and the test command travel on stdin. */
+export const MUTATION_PROOF_OUTER_SCRIPT = PRIVATE_FOLDER_SH + String.raw`cat > "$tmp/stdin" || finish 3
 flock -o -w 600 -E 76 "$root/host.lock" env FLEET_V2_GATE_SLOTS="$3" FLEET_V2_GATE_WAIT_MAX_SECONDS=600 "$2" timeout -k 10 "$4" sh -c "${"$"}{10}" fleet-mutation-proof-inner "$1" "$tmp" "$5" "$6" "$7" "$8" 2>"$tmp/stderr" &
 job=$!
 wait "$job"
@@ -422,6 +455,11 @@ function decodeRun(answer: HostAnswer): MutationProofTestRun {
   return failed === 0 ? { result: 'pass', testCount: passed } : ERROR_RUN;
 }
 
+/** The object format that a full commit id belongs to. */
+function objectFormat(commit: string): string {
+  return commit.length === 64 ? 'sha256' : 'sha1';
+}
+
 function refusal(word: string, reverted: boolean): string {
   if (reverted) return word === 'patch-not-reverted' ? 'source-patch-not-reverted' : 'run-refused';
   if (word === 'patch-not-reverted') return 'source-patch-not-reverted';
@@ -446,7 +484,7 @@ export function createMutationProofPort(options: unknown): ShadowMutationProofPo
       parsed['baseCommit'] as string,
       valid.gateSlot.path, String(readGateSlotCapacity(valid.gateSlot.slots)), String(valid.workSeconds),
       String(Buffer.byteLength(diff, 'utf8')), String(Buffer.byteLength(sourcePatch, 'utf8')),
-      reverted ? 'yes' : 'no', (parsed['baseCommit'] as string).length === 64 ? 'sha256' : 'sha1',
+      reverted ? 'yes' : 'no', objectFormat(parsed['baseCommit'] as string),
       String(MAX_REPORT_BYTES + 1), MUTATION_PROOF_INNER_SCRIPT];
     const result = await call(valid.executor, argv, { timeoutMs, maxBufferBytes: MAX_REPORT_BYTES + MAX_PROTOCOL_SLACK, input });
     if (result === null || !isTransportOk(result)) return refuse(reverted, 'host-unanswered');
@@ -468,17 +506,13 @@ export function createMutationProofPort(options: unknown): ShadowMutationProofPo
       const baseCommit = parsed['baseCommit'] as string;
       const timeoutMs = valid.commandTimeoutMs;
       try {
-        if (!(await filesAreReadable(valid.executor, worktreePath, timeoutMs))) return { ok: false, reason: 'worktree-untrusted' };
-        const untracked = await call(valid.executor,
-          [...HOST_DIFF_ENV, ...pinnedLocalGitArgv(worktreePath, ['ls-files', '--others', '--exclude-standard', '-z'])],
-          { timeoutMs, maxBufferBytes: 1024 * 1024 + 1 });
-        if (untracked?.errorCode === 'max-buffer') return { ok: false, reason: 'untracked-files-present' };
-        if (untracked === null || !isTransportOk(untracked)) return { ok: false, reason: 'diff-unreadable' };
-        if (untracked.stdout !== '') return { ok: false, reason: 'untracked-files-present' };
+        if ((await checkCloneConfigTrusted(valid.executor, worktreePath, timeoutMs)).outcome !== 'trusted') return { ok: false, reason: 'worktree-untrusted' };
         const diff = await call(valid.executor,
-          [...HOST_DIFF_ENV, ...pinnedLocalGitArgv(worktreePath, [...KEEP_INDEX_GIT_ARGS, ...MUTATION_DIFF_GIT_ARGS, baseCommit, '--'])],
+          ['sh', '-c', READ_DIFF_SCRIPT, 'fleet-mutation-diff', worktreePath, baseCommit, objectFormat(baseCommit)],
           { timeoutMs, maxBufferBytes: 4 * MUTATION_DIFF_MAX_LENGTH });
         if (diff?.errorCode === 'max-buffer') return { ok: false, reason: 'diff-too-large' };
+        if (diff?.exitCode === 4 && diff.error === undefined) return { ok: false, reason: 'untracked-files-present' };
+        if (diff?.exitCode === 5 && diff.error === undefined) return { ok: false, reason: 'worktree-untrusted' };
         if (diff === null || !isTransportOk(diff)) return { ok: false, reason: 'diff-unreadable' };
         if (Buffer.byteLength(diff.stdout, 'utf8') > MUTATION_DIFF_MAX_LENGTH) return { ok: false, reason: 'diff-too-large' };
         if (diff.stdout.includes('\uFFFD')) return { ok: false, reason: 'diff-not-text' };

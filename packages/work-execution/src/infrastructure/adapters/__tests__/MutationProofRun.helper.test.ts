@@ -17,7 +17,7 @@ import type {
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import { MAX_REPORT_BYTES } from '../HostTestProof.helper.js';
 import {
-  createMutationProofPort, MUTATION_PROOF_INNER_SCRIPT, MUTATION_PROOF_OUTER_SCRIPT,
+  createMutationProofPort, MUTATION_DIFF_GIT_ARGS, MUTATION_PROOF_INNER_SCRIPT, MUTATION_PROOF_OUTER_SCRIPT,
 } from '../MutationProofRun.helper.js';
 
 vi.setConfig({ testTimeout: 120_000 });
@@ -88,6 +88,13 @@ function sourcePatchOf(diff: string): string {
   const parts = partitionDiff(diff);
   if (!parts.ok) throw new Error('unreachable');
   return parts.sourcePatch;
+}
+
+/** What plain git answers to the fixed diff command; it may not refresh the index. */
+function plainDiff(repo: string, base: string): string {
+  const r = spawnSync('git', ['-c', 'diff.autoRefreshIndex=false', ...MUTATION_DIFF_GIT_ARGS, base, '--'], { cwd: repo, encoding: 'utf8' });
+  if (r.status !== 0) throw new Error(`diff failed: ${r.stderr}`);
+  return r.stdout;
 }
 
 function scriptAt(path: string, body: string): void {
@@ -650,7 +657,6 @@ exec "$@"`);
     const other: string[] = [];
     for (let i = 0; i < 9; i += 1) {
       record(`fleet-mutation-proof.Agone${i}`, h.gateTmp, false);
-      record(`fleet-mutation-proof.Bgone${i}`, otherBase, false);
       other.push(`fleet-mutation-proof.Other${i}`);
       record(other[i]!, otherBase, true);
     }
@@ -664,6 +670,116 @@ exec "$@"`);
     expect(h.folders()).toEqual([]);
     expect(left).toEqual(other);
     expect(readdirSync(otherBase).sort()).toEqual(other);
+  });
+  it('deletes nothing for a record that names the folder of another run', async () => {
+    const h = harnessWithSnapshot();
+    const victim = 'fleet-mutation-proof.Victim';
+    mkdirSync(join(h.gateTmp, victim));
+    const forged = ['fleet-mutation-proof.Forged', 'unrelated'];
+    for (const name of forged) {
+      writeFile(h.state, `${name}/tmpbase`, `${h.gateTmp}\n`);
+      writeFile(h.state, `${name}/private`, `${join(h.gateTmp, victim)}\n`);
+      writeFile(h.state, `${name}/started`, '1\n');
+    }
+    expect((await h.readDiff()).ok).toBe(true);
+    const diff = await h.readDiff();
+    if (!diff.ok) throw new Error('unreachable');
+    expect(await h.port().runBaselineTests({ worktreePath: h.repo, baseCommit: h.base, diff: diff.diff, testCommand: COMMAND }))
+      .toEqual({ ok: true, run: { result: 'pass', testCount: 2 } });
+    const [folders, records] = [h.folders(), h.records()];
+    rmSync(h.state, { recursive: true, force: true });
+    rmSync(join(h.gateTmp, victim), { recursive: true, force: true });
+    expect(folders).toEqual([victim]);
+    expect([...records].sort()).toEqual(forged);
+  });
+  it('reads the diff without the settings of the checkout, also when they change after the check', async () => {
+    const h = harnessWithSnapshot({ baseExtra: { '.gitattributes': '*.mjs filter=probe diff=probe\n' } });
+    const git = (name: string) => join(h.repo, '.git', name);
+    const marker = join(h.root, 'marker');
+    const config = readFileSync(git('config'));
+    writeFile(h.repo, 'src/prod.mjs', 'export const value = 2; // not staged\n');
+    scriptAt(join(h.root, 'ran.sh'), `echo ran >> "${marker}"\ncat`);
+    const run = join(h.root, 'ran.sh');
+    writeFile(h.root, 'bad', `[filter "probe"]\n  clean = ${run}\n  process = ${run}\n[diff "probe"]\n  textconv = ${run}\n  command = ${run}\n[diff]\n  external = ${run}\n`);
+    // A repository that waits beside the checkout, with an unstaged change and a filter of its own.
+    const nested = join(h.root, 'nested');
+    writeFile(nested, '.gitattributes', '* filter=probe\n');
+    writeFile(nested, 'file', 'one\n');
+    sh(nested, 'git init -q . && git config user.email t@example.invalid && git config user.name test && git add -A && git commit -qm n');
+    const nestedCommit = sh(nested, 'git rev-parse HEAD');
+    sh(nested, `git config filter.probe.clean "${run}"`);
+    writeFile(nested, 'file', 'two\n');
+    const realGit = sh(h.root, 'command -v git', { PATH: process.env.PATH ?? '/usr/bin:/bin' });
+    const swaps: Record<string, string> = {
+      config: 'cat "$HOME/bad" >> "$g/config"',
+      include: `printf '[include]\\n  path = %s\\n' "$HOME/bad" >> "$g/config"`,
+      worktree: `printf '[core]\\n  repositoryformatversion = 1\\n[extensions]\\n  worktreeConfig = true\\n' >> "$g/config"; cp "$HOME/bad" "$g/config.worktree"`,
+      attributes: `cat "$HOME/bad" >> "$g/config"; mkdir -p "$g/info"; echo '* filter=probe diff=probe' > "$g/info/attributes"`,
+      nested: 'rmdir "$HOME/repo/sub"; mv "$HOME/nested" "$HOME/repo/sub"',
+    };
+    for (const [name, swap] of Object.entries(swaps)) {
+      if (name === 'nested') {
+        sh(h.repo, `git update-index --add --cacheinfo 160000,${nestedCommit},sub`);
+        mkdirSync(join(h.repo, 'sub'));
+      }
+      const before = await h.readDiff();
+      expect(before.ok).toBe(true);
+      // The first git call after the check (for a nested repository: the diff itself) changes the checkout, then answers.
+      scriptAt(join(h.root, 'bin/git'), `g=$HOME/repo/.git
+case " $* " in ${name === 'nested' ? '' : '*" rev-parse "*|'}*" diff "*) if [ ! -e "$HOME/swapped" ]; then : > "$HOME/swapped"; ${swap}; fi;; esac
+exec "${realGit}" "$@"`);
+      const read = await h.readDiff();
+      rmSync(join(h.root, 'bin/git'));
+      expect([name, existsSync(join(h.root, 'swapped')), existsSync(marker)]).toEqual([name, true, false]);
+      expect(read).toEqual(before);
+      spawnSync('git', ['-c', 'diff.autoRefreshIndex=false', 'diff', '--ignore-submodules=none', h.base, '--'], { cwd: h.repo });
+      expect([name, existsSync(marker)]).toEqual([name, true]);
+      expect(await h.readDiff()).toEqual({ ok: false, reason: 'worktree-untrusted' });
+      for (const path of [marker, join(h.root, 'swapped'), git('config.worktree'), git('info/attributes'), join(h.repo, 'sub')]) {
+        rmSync(path, { recursive: true, force: true });
+      }
+      writeFileSync(git('config'), config);
+    }
+    writeFileSync(git('index'), h.initialIndex);
+    writeFile(h.repo, 'src/prod.mjs', 'export const value = 2;\n');
+  });
+  it('gives the diff of plain git for ordinary changes, in a main and in a linked worktree', async () => {
+    const h = harnessWithSnapshot();
+    const main = join(h.root, 'ma in');
+    const linked = join(h.root, 'linked');
+    for (const name of ['staged', 'unstaged', 'both', 'deleted', 'gone', 'renamed', 'mode', 'sp ace\ttab']) writeFile(main, `src/${name}`, `${name}\n1\n2\n3\n`);
+    writeFile(main, 'src/binary', Buffer.from([0, 1, 2]));
+    writeFile(main, '.gitignore', 'ignored\n');
+    sh(main, 'git init -q . && git config user.email t@example.invalid && git config user.name test && git add -A && git commit -qm base');
+    const base = sh(main, 'git rev-parse HEAD');
+    writeFile(main, '.git/info/exclude', 'excluded\n');
+    sh(main, 'git worktree add -q --detach ../linked');
+    sh(linked, 'git update-index --split-index');
+    for (const repo of [main, linked]) {
+      for (const name of ['staged', 'both', 'sp ace\ttab', '-new\nline']) writeFile(repo, `src/${name}`, 'staged edit\n');
+      sh(repo, 'git add -A && git rm -q src/deleted && git mv src/renamed src/moved');
+      for (const name of ['unstaged', 'both']) writeFile(repo, `src/${name}`, 'later edit\n');
+      writeFile(repo, 'src/binary', Buffer.from([0, 9, 2]));
+      rmSync(join(repo, 'src/gone'));
+      chmodSync(join(repo, 'src/mode'), 0o755);
+      for (const name of ['ignored', 'excluded']) writeFile(repo, name, 'x\n');
+      const index = sh(repo, 'git rev-parse --path-format=absolute --git-path index');
+      const bytes = readFileSync(index);
+      const tree = () => sh(main, 'find . ../linked -printf "%p %y %s %T@\\n" | sort');
+      // Plain git itself renews the time of a shared index, so it goes first.
+      const expected = plainDiff(repo, base);
+      const before = tree();
+      expect(expected.match(/^diff --git /gm)).toHaveLength(11);
+      const request = { worktreePath: repo, baseCommit: base };
+      expect(await h.port().readDiff(request)).toEqual({ ok: true, diff: expected });
+      expect(readFileSync(index).equals(bytes)).toBe(true);
+      expect(tree()).toBe(before);
+      expect(await h.port().runBaselineTests({ ...request, diff: expected, testCommand: ['true'] }))
+        .toEqual({ ok: true, run: { result: 'error', testCount: 0 } });
+      writeFile(repo, 'src/untracked', 'x\n');
+      expect(await h.port().readDiff(request)).toEqual({ ok: false, reason: 'untracked-files-present' });
+      expect(await h.port().readDiff({ ...request, worktreePath: join(repo, 'src') })).toEqual({ ok: false, reason: 'diff-unreadable' });
+    }
   });
   it('keeps no output of install, build or tests, and answers as without it', async () => {
     const h = harnessWithSnapshot({ noisyYarn: true });
