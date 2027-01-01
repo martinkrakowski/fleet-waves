@@ -50,6 +50,7 @@ interface RunRecord {
   readonly headOid: string;
   readonly reviewReceipts: readonly Receipt[];
   readonly journal: readonly JournalEntry[];
+  readonly outsidePremerge?: { readonly headOid: string; readonly atIso: string } | null;
 }
 
 interface MergeRecord {
@@ -1237,9 +1238,240 @@ function copiedRun(run: RunRecord): RunRecord {
       reasonCode: entry.reasonCode,
       state: entry.state,
     })),
+    ...(run.outsidePremerge === undefined
+      ? {}
+      : run.outsidePremerge === null
+        ? { outsidePremerge: null }
+        : {
+            outsidePremerge: {
+              headOid: run.outsidePremerge.headOid,
+              atIso: run.outsidePremerge.atIso,
+            },
+          }),
   };
 }
 
+
+function outsideBase(): Fixture {
+  const base = conforming(6, 2, iso(DAY, 16));
+  const gateAtIso = shifted(base.merge?.atIso ?? iso(DAY, 16), -60 * 60 * 1000);
+  return withJournal(
+    withReceipts(base, base.run.reviewReceipts.filter((item) => item.kind !== 'pre-merge')),
+    [resultEntry(gateKey(base.run.runId, base.run.headOid), 'gate-passed', gateAtIso)],
+  );
+}
+
+function outsideBaseTier1(): Fixture {
+  const base = conforming(6, 1, iso(DAY, 16));
+  const gateAtIso = shifted(base.merge?.atIso ?? iso(DAY, 16), -60 * 60 * 1000);
+  return withJournal(base, [resultEntry(gateKey(base.run.runId, base.run.headOid), 'gate-passed', gateAtIso)]);
+}
+
+function withOutside(
+  fixture: Fixture,
+  outsidePremerge: { readonly headOid: string; readonly atIso: string } | null,
+): Fixture {
+  return { run: { ...fixture.run, outsidePremerge }, merge: fixture.merge };
+}
+
+function withoutOutsideKey(fixture: Fixture): Fixture {
+  const { outsidePremerge: _removed, ...rest } = fixture.run as RunRecord & {
+    outsidePremerge?: unknown;
+  };
+  void _removed;
+  return { run: rest as RunRecord, merge: fixture.merge };
+}
+
+describe('outside premerge status (CUTMEAS-5)', () => {
+  it('a Tier 2 run with a premerge status posted outside it before the merge conforms', () => {
+    const base = outsideBase();
+    const merge = base.merge;
+    if (merge === null) throw new Error('fixture merge missing');
+    const beforeMerge = shifted(merge.atIso, -60 * 1000);
+
+    const T2_PASS: ScoreCounts = { mergedRuns: 6, conforming: 6, conformingTier1: 3, conformingTier2: 3 };
+    const T2_FAIL: ScoreCounts = { mergedRuns: 6, conforming: 5, conformingTier1: 3, conformingTier2: 2, nonconformingOnDay: 1 };
+
+    const withField = onTop(withOutside(base, { headOid: base.run.headOid, atIso: beforeMerge }));
+    expect(evaluate(withField)).toEqual(scored('pass', 'conducted-runs-conform', T2_PASS));
+
+    const withNull = onTop(withOutside(base, null));
+    expect(evaluate(withNull)).toEqual(
+      scored('fail', 'pre-merge-missing', T2_FAIL, { 'pre-merge-missing': 1 }),
+    );
+
+    const withoutKey = onTop(withoutOutsideKey(base));
+    expect(evaluate(withoutKey)).toEqual(
+      scored('fail', 'pre-merge-missing', T2_FAIL, { 'pre-merge-missing': 1 }),
+    );
+
+    // Second case: outside status names the merge head while the run head differs, linked by a head move.
+    const movedHead = headFor(99);
+    const moved: Fixture = {
+      run: base.run,
+      merge: { pullRequest: base.run.pullRequest, headOid: movedHead, atIso: merge.atIso },
+    };
+    const movedInput = inputFrom([ ...passing(), withOutside(moved, { headOid: movedHead, atIso: beforeMerge }) ], {
+      headMoves: [{ pullRequest: base.run.pullRequest, fromHeadOid: base.run.headOid, toHeadOid: movedHead, atIso: shifted(merge.atIso, -30 * 60 * 1000) }],
+    });
+    expect(evaluate(movedInput)).toEqual(scored('pass', 'conducted-runs-conform', T2_PASS));
+  });
+
+  it('a Tier 1 run with a premerge status posted outside it conforms', () => {
+    const base = outsideBaseTier1();
+    const merge = base.merge;
+    if (merge === null) throw new Error('fixture merge missing');
+    const beforeMerge = shifted(merge.atIso, -60 * 1000);
+
+    const withoutField = onTop(withoutOutsideKey(base));
+    expect(evaluate(withoutField)).toEqual(
+      scored('fail', 'premerge-not-posted-before-merge', { ...SIX_PASS, conforming: 5, conformingTier1: 3, nonconformingOnDay: 1 }, { 'premerge-not-posted-before-merge': 1 }),
+    );
+
+    const withField = onTop(withOutside(base, { headOid: base.run.headOid, atIso: beforeMerge }));
+    expect(evaluate(withField)).toEqual(scored('pass', 'conducted-runs-conform', SIX_PASS));
+  });
+
+  it('a premerge status at or after the merge does not count', () => {
+    const base = outsideBase();
+    const merge = base.merge;
+    if (merge === null) throw new Error('fixture merge missing');
+
+    const T2_FAIL: ScoreCounts = { mergedRuns: 6, conforming: 5, conformingTier1: 3, conformingTier2: 2, nonconformingOnDay: 1 };
+
+    const atMerge = onTop(withOutside(base, { headOid: base.run.headOid, atIso: merge.atIso }));
+    expect(evaluate(atMerge)).toEqual(
+      scored('fail', 'pre-merge-missing', T2_FAIL, { 'pre-merge-missing': 1 }),
+    );
+
+    const afterMerge = onTop(withOutside(base, { headOid: base.run.headOid, atIso: shifted(merge.atIso, 1000) }));
+    expect(evaluate(afterMerge)).toEqual(
+      scored('fail', 'pre-merge-missing', T2_FAIL, { 'pre-merge-missing': 1 }),
+    );
+  });
+
+  it('a premerge status on another head does not count', () => {
+    const base = outsideBase();
+    const merge = base.merge;
+    if (merge === null) throw new Error('fixture merge missing');
+    const beforeMerge = shifted(merge.atIso, -60 * 1000);
+
+    const otherHead = onTop(withOutside(base, { headOid: headFor(77), atIso: beforeMerge }));
+    expect(evaluate(otherHead)).toEqual(
+      scored('fail', 'pre-merge-missing', { mergedRuns: 6, conforming: 5, conformingTier1: 3, conformingTier2: 2, nonconformingOnDay: 1 }, { 'pre-merge-missing': 1 }),
+    );
+  });
+
+  it('an outside premerge status does not replace a failed pre-merge review', () => {
+    const base = conforming(6, 2, iso(DAY, 16));
+    const merge = base.merge;
+    if (merge === null) throw new Error('fixture merge missing');
+    const gateAtIso = shifted(merge.atIso, -60 * 60 * 1000);
+    const failed = withOutside(
+      withJournal(
+        withReceipts(base, [
+          receipt('brief-check', 'pass'),
+          receipt('code-review', 'pass'),
+          receipt('pre-merge', 'fail'),
+        ]),
+        [resultEntry(gateKey(base.run.runId, base.run.headOid), 'gate-passed', gateAtIso)],
+      ),
+      { headOid: base.run.headOid, atIso: shifted(merge.atIso, -60 * 1000) },
+    );
+
+    expect(evaluate(onTop(failed))).toEqual(
+      scored('fail', 'pre-merge-missing', { mergedRuns: 6, conforming: 5, conformingTier1: 3, conformingTier2: 2, nonconformingOnDay: 1 }, { 'pre-merge-missing': 1 }),
+    );
+  });
+
+  it('an outside premerge status replaces no code review and no gate', () => {
+    const base = outsideBase();
+    const merge = base.merge;
+    if (merge === null) throw new Error('fixture merge missing');
+    const beforeMerge = shifted(merge.atIso, -60 * 1000);
+
+    const T2_FAIL: ScoreCounts = { mergedRuns: 6, conforming: 5, conformingTier1: 3, conformingTier2: 2, nonconformingOnDay: 1 };
+    const noCodeReviewRun = withOutside(
+      withReceipts(base, base.run.reviewReceipts.filter((item) => item.kind !== 'code-review')),
+      { headOid: base.run.headOid, atIso: beforeMerge },
+    );
+    expect(evaluate(onTop(noCodeReviewRun))).toEqual(
+      scored('fail', 'code-review-missing', T2_FAIL, { 'code-review-missing': 1 }),
+    );
+
+    const noGateRun = withOutside(withJournal(base, []), { headOid: base.run.headOid, atIso: beforeMerge });
+    expect(evaluate(onTop(noGateRun))).toEqual(
+      scored('fail', 'gate-not-passed', T2_FAIL, { 'gate-not-passed': 1 }),
+    );
+  });
+
+  it('refuses a malformed outside premerge field in both readers', () => {
+    const base = outsideBase();
+    const merge = base.merge;
+    if (merge === null) throw new Error('fixture merge missing');
+    const beforeMerge = shifted(merge.atIso, -60 * 1000);
+    const good = { headOid: base.run.headOid, atIso: beforeMerge };
+
+    // A well-formed value is accepted by both readers (positive control: this test
+    // must not pass when every outsidePremerge is rejected).
+    const accepted = { ...base.run, outsidePremerge: good };
+    expect(readShadowConformanceRunDetailed(accepted)).toEqual({
+      ok: true,
+      run: { ...base.run, outsidePremerge: good },
+    });
+    const acceptedEval = evaluate(onTop(withOutside(base, good)));
+    expect(acceptedEval.status).toBe('pass');
+
+    const malformed: unknown[] = [
+      undefined,
+      [],
+      'text',
+      { ...good, extra: 'x' },
+      { headOid: good.headOid },
+      { headOid: 'short', atIso: good.atIso },
+      { headOid: good.headOid, atIso: 'not-a-time' },
+    ];
+
+    for (const bad of malformed) {
+      const run = { ...base.run, outsidePremerge: bad };
+      const input = inputFrom([{ run: run as RunRecord, merge: base.merge }]);
+      expect(evaluate(input)).toEqual(refused());
+      expect(readShadowConformanceRunDetailed(run)).toEqual({ ok: false, reason: 'invalid-input' });
+    }
+
+    let got = 0;
+    const hostile = Object.defineProperties({ ...base.run } as Record<string, unknown>, {
+      outsidePremerge: {
+        get() {
+          got += 1;
+          return { headOid: base.run.headOid, atIso: beforeMerge };
+        },
+        enumerable: true,
+        configurable: true,
+      },
+    });
+    expect(evaluate(inputFrom([{ run: hostile as unknown as RunRecord, merge: base.merge }]))).toEqual(refused());
+    expect(readShadowConformanceRunDetailed(hostile)).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(got).toBe(0);
+  });
+
+  it('two records of one run with different outside statuses are a conflict', () => {
+    const base = outsideBase();
+    const merge = base.merge;
+    if (merge === null) throw new Error('fixture merge missing');
+    const first = shifted(merge.atIso, -60 * 1000);
+    const second = shifted(merge.atIso, -120 * 1000);
+
+    const a = withOutside(base, { headOid: base.run.headOid, atIso: first });
+    const b = withOutside(base, { headOid: base.run.headOid, atIso: second });
+    const conflict = evaluate(inputFrom([a, { run: copiedRun(b.run), merge: null }]));
+    expect(conflict.status).toBe('unknown');
+    expect(conflict.reason).toBe('duplicate-run-conflict');
+
+    const same = evaluate(inputFrom([...passing(), a, { run: copiedRun(a.run), merge: null }]));
+    expect(same).toEqual(scored('pass', 'conducted-runs-conform', { mergedRuns: 6, conforming: 6, conformingTier1: 3, conformingTier2: 3 }));
+  });
+});
 describe('duplicate runId dedupe and superseded attempts (S6d)', () => {
   it('two identical entries for one runId count once and do not yield pull-request-has-several-runs', () => {
     const added = conforming(6, 1, iso(DAY, 16));
