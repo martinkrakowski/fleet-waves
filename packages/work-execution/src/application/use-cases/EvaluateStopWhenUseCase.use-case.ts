@@ -11,6 +11,10 @@
  * action is refused; a rule already claimed or handled by another worker is
  * skipped without counting an action failure.
  *
+ * A claim that is not given back stays with the rule until its window passes,
+ * and no pass can act on the rule before that. The count `leftClaimed` names
+ * the rules this pass leaves that way.
+ *
  * Right before the action the claim is renewed by its token. The store does
  * that in one atomic step and only while the rule is pending and this very
  * claim is current and unexpired, so a worker that paused cannot act on a rule
@@ -43,8 +47,10 @@ export const MAX_STOP_WHEN_CHECKS_PER_PASS = 20;
 const NORMAL_CALL_TIMEOUT_MS = 30_000;
 const MINUTE_MS = 60_000;
 const PLACEHOLDER_HEAD_SHA = '0'.repeat(40);
+/** Refusals that mean the rule is finished or gone, so no claim is left behind. */
+const NO_CLAIM_LEFT: ReadonlySet<string> = new Set(['already-terminal', 'not-found']);
 /** Claim refusals that mean another worker holds the rule, or that it needs no action any more. */
-const HANDLED_ELSEWHERE: ReadonlySet<string> = new Set(['already-claimed', 'already-terminal', 'not-found']);
+const HANDLED_ELSEWHERE: ReadonlySet<string> = new Set(['already-claimed', ...NO_CLAIM_LEFT]);
 
 export interface EvaluateStopWhenDependencies {
   readonly stopWhenRepo: Pick<
@@ -69,6 +75,8 @@ export interface EvaluateStopWhenResult {
   readonly fired: number;
   readonly keptPending: number;
   readonly actionFailures: number;
+  /** The rules this pass leaves claimed: the claim ended in neither a saved fire nor a saved release. */
+  readonly leftClaimed: number;
   readonly skippedNotPending: number;
   readonly rereadUnreadable: number;
 }
@@ -78,6 +86,7 @@ interface EvaluateStopWhenCounts {
   fired: number;
   keptPending: number;
   actionFailures: number;
+  leftClaimed: number;
   skippedNotPending: number;
   rereadUnreadable: number;
 }
@@ -90,12 +99,16 @@ type HoldClaimResult =
   | { readonly outcome: 'handled' }
   | { readonly outcome: 'failed' };
 
+/** `accepted` for a saved or duplicate answer, `no-claim-left` for a refusal that leaves no claim, `failed` for the rest. */
+type MarkFiredOutcome = 'accepted' | 'no-claim-left' | 'failed';
+
 function emptyCounts(): EvaluateStopWhenCounts {
   return {
     checked: 0,
     fired: 0,
     keptPending: 0,
     actionFailures: 0,
+    leftClaimed: 0,
     skippedNotPending: 0,
     rereadUnreadable: 0,
   };
@@ -272,7 +285,10 @@ export class EvaluateStopWhenUseCase {
     }
   }
 
-  /** False when the time limit passed before the action: nothing was asked for and no claim is kept. */
+  /**
+   * False when the time limit passed before the action: nothing was asked for
+   * and the claim is given back, or counted when it cannot be given back.
+   */
   private async fire(
     record: StopWhenRecord,
     deadlineIso: string,
@@ -299,21 +315,25 @@ export class EvaluateStopWhenUseCase {
     );
     if (renewed.outcome !== 'saved') {
       if (renewed.outcome === 'failed') {
-        await this.releaseClaim(record.id, claimToken);
+        await this.releaseClaim(record.id, claimToken, counts);
       }
       return true;
     }
     if (!this.budget(deadlineIso).allowed) {
-      await this.releaseClaim(record.id, claimToken);
+      await this.releaseClaim(record.id, claimToken, counts);
       return false;
     }
     if (!(await this.dispatch(record))) {
-      await this.releaseClaim(record.id, claimToken);
+      await this.releaseClaim(record.id, claimToken, counts);
       counts.actionFailures += 1;
       return true;
     }
-    if (!(await this.markFired(record.id))) {
+    const marked = await this.markFired(record.id);
+    if (marked !== 'accepted') {
       counts.actionFailures += 1;
+      if (marked === 'failed') {
+        counts.leftClaimed += 1;
+      }
       return true;
     }
     counts.fired += 1;
@@ -344,12 +364,23 @@ export class EvaluateStopWhenUseCase {
     return { outcome: 'failed' };
   }
 
-  /** A release failure never masks the refused action: the claim expires on its own. */
-  private async releaseClaim(id: string, claimToken: string): Promise<void> {
+  /** A release failure never masks the refused action: the claim expires on its own, and the rule is counted. */
+  private async releaseClaim(
+    id: string,
+    claimToken: string,
+    counts: EvaluateStopWhenCounts,
+  ): Promise<void> {
     try {
-      await this.deps.stopWhenRepo.releaseClaim(id, claimToken);
+      const result = await this.deps.stopWhenRepo.releaseClaim(id, claimToken);
+      if (result.outcome === 'saved') {
+        return;
+      }
+      if (result.outcome === 'refused' && HANDLED_ELSEWHERE.has(result.reason)) {
+        return;
+      }
+      counts.leftClaimed += 1;
     } catch {
-      return;
+      counts.leftClaimed += 1;
     }
   }
 
@@ -366,17 +397,27 @@ export class EvaluateStopWhenUseCase {
     }
   }
 
-  /** Accepted by the named outcome of a plain answer alone; anything else is a failure. */
-  private async markFired(id: string): Promise<boolean> {
+  /**
+   * Accepted by the named outcome of a plain answer alone; anything else is a
+   * failure, and a refusal that leaves no claim behind is no failure of one.
+   */
+  private async markFired(id: string): Promise<MarkFiredOutcome> {
     try {
       const result: unknown = await this.deps.stopWhenRepo.markFired(id, this.deps.nowIso());
       if (result === null || typeof result !== 'object' || Array.isArray(result)) {
-        return false;
+        return 'failed';
       }
-      const { outcome } = result as { readonly outcome?: unknown };
-      return outcome === 'saved' || outcome === 'duplicate';
+      const answer = result as { readonly outcome?: unknown; readonly reason?: unknown };
+      const { outcome, reason } = answer;
+      if (outcome === 'saved' || outcome === 'duplicate') {
+        return 'accepted';
+      }
+      if (typeof reason === 'string' && NO_CLAIM_LEFT.has(reason)) {
+        return 'no-claim-left';
+      }
+      return 'failed';
     } catch {
-      return false;
+      return 'failed';
     }
   }
 }
