@@ -10,11 +10,12 @@
  * a git call that carries none of the shared settings follows the repository's
  * own configuration and can start a helper. Use `pinnedLocalGitArgv`,
  * `pinnedGitFolderArgv` or `pinnedRemoteGitArgv` from `GitClonePinning.helper.ts`
- * instead. A list that begins with `'env'`, names `git` later and changes no
- * environment is counted too: `['env', 'git', ...]` is the same raw call behind
- * a no-op wrapper. An env list that sets its own environment is not counted. A
- * caller with another reason gets one row in `ALLOWED_PLAIN_GIT` with its file,
- * exact count and true reason.
+ * instead. An env wrapper does not hide a raw call: setting its own environment
+ * does not turn off the repository's settings, so `['env', ..., 'git', ...]` is
+ * counted too. An env list carrying `CLONE_GIT_CONFIG_PINS` is accepted because
+ * the shared settings include the signature override. A caller with another
+ * reason gets one row in `ALLOWED_PLAIN_GIT` with its file, exact count and true
+ * reason.
  *
  * It is a tripwire, not a proof. It does not see:
  * - commands inside shell script text;
@@ -34,7 +35,7 @@ import { CLONE_GIT_CONFIG_PINS } from '../GitClonePinning.helper.js';
 const ADAPTERS = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const OPTION = '--no-show-signature';
 const HISTORY_COMMANDS = new Set(['log', 'show', 'reflog']);
-const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const SHARED_GIT_CONFIG_PINS = 'CLONE_GIT_CONFIG_PINS';
 /** The scan parses several hundred sources, which takes some seconds on a busy host. */
 const SCAN_LIMIT_MS = 60_000;
 
@@ -68,7 +69,7 @@ function historyReadKind(node: ts.Node): string | null {
   return words.includes('-s') ? 'show -s' : 'show';
 }
 
-/** An array literal that runs git directly, or behind an env wrapper that changes no environment. */
+/** An array literal that runs git directly or behind an env wrapper. */
 function isPlainGitList(node: ts.Node): boolean {
   if (!ts.isArrayLiteralExpression(node) || node.elements.length === 0) {
     return false;
@@ -84,25 +85,17 @@ function isPlainGitList(node: ts.Node): boolean {
     return false;
   }
 
-  let changesEnvironment = false;
-  for (const element of node.elements.slice(1)) {
-    if (!ts.isStringLiteralLike(element)) {
-      changesEnvironment = true;
-      continue;
-    }
-    if (element.text === 'git') {
-      return !changesEnvironment;
-    }
-    if (
-      element.text === '-u' ||
-      element.text === '--unset' ||
-      element.text.startsWith('-u') ||
-      ENV_ASSIGNMENT.test(element.text)
-    ) {
-      changesEnvironment = true;
-    }
+  const gitIndex = node.elements.findIndex((element) => ts.isStringLiteralLike(element) && element.text === 'git');
+  if (gitIndex === -1) {
+    return false;
   }
-  return false;
+  const sharedPinsIndex = node.elements.findIndex(
+    (element) =>
+      ts.isSpreadElement(element) &&
+      ts.isIdentifier(element.expression) &&
+      element.expression.text === SHARED_GIT_CONFIG_PINS,
+  );
+  return sharedPinsIndex === -1 || sharedPinsIndex < gitIndex;
 }
 
 /** What one source holds: the uncovered history reads by kind, and the number of raw git lists. */
@@ -198,19 +191,31 @@ const ALLOWED_READS: readonly AllowedCount[] = [
 ];
 
 const MIRROR_CWD = 'the mirror is named by cwd; the adapter builds its own argv';
-const WORKTREE_C = 'the worktree is named by -C; the adapter builds its own argv';
+const WORKTREE_C = 'the worktree is named by -C; each call adds its own fixed settings';
 const CLONE_C = 'the clone is named by -C; the probe adds --no-optional-locks';
 const OWN_SETTINGS = 'the call adds its own fixed settings';
+const OWN_ENVIRONMENT = 'the call sets its own environment and fixed settings';
 const OWN_OPTION = 'the log turns the signature output off itself';
 
 /** Every raw git list a product source holds: one row per file, its exact count and why the list is there. */
 const ALLOWED_PLAIN_GIT: readonly AllowedCount[] = [
+  { file: 'ArchiveBundleAdapter.adapter.ts', what: 'git', count: 1, reason: OWN_ENVIRONMENT },
+  { file: 'AttemptArtifactAdapter.adapter.ts', what: 'git', count: 1, reason: OWN_ENVIRONMENT },
+  { file: 'AttemptReviewLocator.helper.ts', what: 'git', count: 1, reason: OWN_ENVIRONMENT },
+  { file: 'BriefAuthoringAdapter.adapter.ts', what: 'git', count: 1, reason: OWN_ENVIRONMENT },
+  { file: 'GatePredicateAdapter.adapter.ts', what: 'git', count: 1, reason: OWN_ENVIRONMENT },
   { file: 'GitMirrorPatchIdentityAdapter.adapter.ts', what: 'git', count: 6, reason: MIRROR_CWD },
   { file: 'GitMirrorReceiptCarryEvidenceAdapter.adapter.ts', what: 'git', count: 7, reason: MIRROR_CWD },
   { file: 'InvariantSnapshotAdapter.adapter.ts', what: 'git', count: 2, reason: CLONE_C },
+  { file: 'LaneDiffCheckAdapter.adapter.ts', what: 'git', count: 1, reason: OWN_ENVIRONMENT },
+  { file: 'LaneEditSaveAdapter.adapter.ts', what: 'git', count: 1, reason: OWN_ENVIRONMENT },
+  { file: 'NamedBreakRun.helper.ts', what: 'git', count: 1, reason: `${BLOB}; the call adds its own fixed settings` },
+  { file: 'PinnedCommitReadAdapter.adapter.ts', what: 'git', count: 1, reason: OWN_ENVIRONMENT },
   { file: 'ProjectProbeAdapter.adapter.ts', what: 'git', count: 1, reason: OWN_SETTINGS },
+  { file: 'RepositoryFactsAdapter.adapter.ts', what: 'git', count: 1, reason: OWN_ENVIRONMENT },
   { file: 'WorkUnitFactsAdapter.adapter.ts', what: 'git', count: 1, reason: OWN_OPTION },
-  { file: 'WorkspaceAdapter.adapter.ts', what: 'git', count: 2, reason: WORKTREE_C },
+  { file: 'WorkspaceAdapter.adapter.ts', what: 'git', count: 3, reason: WORKTREE_C },
+  { file: 'WorktreePoolAdapter.adapter.ts', what: 'git', count: 1, reason: OWN_ENVIRONMENT },
 ];
 
 /** Every count whose value differs from its row, both ways, as a line that names the file and kind. */
@@ -292,7 +297,13 @@ describe('git calls in the adapters', () => {
     ]);
     // A row whose count is wrong names the file and the count.
     expect(
-      differencesOf(plainGit, ALLOWED_PLAIN_GIT.map((row, index) => (index === 0 ? { ...row, count: row.count + 1 } : row)), PLAIN_GIT_ADVICE),
+      differencesOf(
+        plainGit,
+        ALLOWED_PLAIN_GIT.map((row) =>
+          row.file === 'GitMirrorPatchIdentityAdapter.adapter.ts' ? { ...row, count: row.count + 1 } : row,
+        ),
+        PLAIN_GIT_ADVICE,
+      ),
     ).toEqual([
       expect.stringMatching(/^GitMirrorPatchIdentityAdapter\.adapter\.ts git: expected 7, found 6; use the shared pinned helper/),
     ]);
@@ -332,12 +343,15 @@ describe('git calls in the adapters', () => {
     expect(scanSource(raw).plainGit).toBe(1);
     expect(scanSource("const argv = pinnedLocalGitArgv(repo, ['rev-parse', 'HEAD']);").plainGit).toBe(0);
 
-    // An env wrapper that changes nothing leaves the git call just as raw.
+    // An env wrapper leaves the git call just as raw. Its own environment does
+    // not turn off `log.showSignature` from the repository configuration.
     expect(scanSource("const argv = ['env', 'git', '-C', checkout, 'log', '--format=%s', 'HEAD'];").plainGit).toBe(1);
     expect(scanSource("const argv = ['env', '--chdir=/tmp', 'git', '-C', checkout, 'log', 'HEAD'];").plainGit).toBe(1);
+    expect(scanSource("const argv = ['env', 'X=1', 'git', '-C', checkout, 'log', 'HEAD'];").plainGit).toBe(1);
 
-    // A list that begins with `env` and sets its own environment is not counted.
-    expect(scanSource("const argv = ['env', 'GIT_NO_REPLACE_OBJECTS=1', 'git', '-C', repo, 'rev-parse', 'HEAD'];").plainGit).toBe(0);
-    expect(scanSource("const argv = ['env', 'GIT_NO_REPLACE_OBJECTS=1', 'git', '-C', repo, ...pins, ...args];").plainGit).toBe(0);
+    // The shared config pins include the signature override, so that env-wrapped form is accepted.
+    expect(
+      scanSource("const argv = ['env', 'X=1', 'git', '-C', repo, ...CLONE_GIT_CONFIG_PINS, 'rev-parse', 'HEAD'];").plainGit,
+    ).toBe(0);
   });
 });
