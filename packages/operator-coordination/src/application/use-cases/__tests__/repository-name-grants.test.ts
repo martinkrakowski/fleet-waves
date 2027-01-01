@@ -15,7 +15,10 @@ import {
   SHADOW_IMPORT_DIGEST_PREFIX,
   shadowImportDigestPayload,
 } from '../../../domain/coordination-records.js';
-import type { CoordinationRequestRecord } from '../../../domain/coordination-records.js';
+import type {
+  AuthorizationConsumptionRecord,
+  CoordinationRequestRecord,
+} from '../../../domain/coordination-records.js';
 import type { ProjectProfileRecord } from '../../../domain/coordination-records.js';
 import {
   ownerItemKeys,
@@ -145,6 +148,33 @@ function ownerMergeGrantRecord(
   });
 }
 
+function consumptionRecord(): AuthorizationConsumptionRecord {
+  return {
+    consumptionId: 'consumption-merge-a',
+    grantId: 'grant-merge-a',
+    requestId: 'request-merge-a',
+    actionId: 'action-example-1',
+    attemptId: 'attempt-example-1',
+    expectedHeadSha: HEAD,
+    consumedAtIso: '2026-11-02T10:01:00.000Z',
+  };
+}
+
+function resolveMergeGrant(
+  requestRepo: CoordinationRequestRepositoryPort,
+  repository: { owner: string; repo: string },
+  overrides: { expectedHeadSha?: string; authorizationGrantId?: string } = {},
+) {
+  return new ResolveActionAuthorizationUseCase({ requestRepo }).resolveActionAuthorization({
+    projectId: 'project-example',
+    actionScope: 'forge:merge-pr',
+    expectedHeadSha: overrides.expectedHeadSha ?? HEAD,
+    authorizationGrantId: overrides.authorizationGrantId ?? 'grant-merge-a',
+    repository: { ...repository },
+    pullRequestNumber: NUMBER,
+  });
+}
+
 function inMemoryRepository(): CoordinationRequestRepositoryPort {
   const records = new Map<string, CoordinationRequestRecord>();
   return {
@@ -202,7 +232,89 @@ describe('repository-name merge grants', () => {
     expect(result.outcome).toBe('authorized');
   });
 
-  it('a second live grant under the other name is not issued', async () => {
+  it('a consumed, cancelled or expired grant authorizes nothing under the other name', async () => {
+    const untouched = inMemoryRepository();
+    await untouched.saveRequest(mergeGrantRecord(EARLIER));
+    expect((await resolveMergeGrant(untouched, CURRENT)).outcome).toBe('authorized');
+
+    for (const state of ['cancelled', 'expired'] as const) {
+      const requestRepo = inMemoryRepository();
+      await requestRepo.saveRequest(mergeGrantRecord(EARLIER, { state }));
+      const result = await resolveMergeGrant(requestRepo, CURRENT);
+      expect(result).toMatchObject({
+        outcome: 'blocked',
+        reason: `recorded request request-merge-a is ${state}, which does not authorize an action`,
+      });
+    }
+
+    const consumed = inMemoryRepository();
+    await consumed.saveRequest(mergeGrantRecord(EARLIER, { consumptions: [consumptionRecord()] }));
+    expect(await resolveMergeGrant(consumed, CURRENT)).toMatchObject({
+      outcome: 'blocked',
+      reason: 'grant grant-merge-a is already consumed by another action',
+    });
+  });
+
+  it('a grant for another head authorizes nothing under the other name', async () => {
+    const otherHead = 'b'.repeat(40);
+    const untouched = inMemoryRepository();
+    await untouched.saveRequest(mergeGrantRecord(EARLIER));
+    expect((await resolveMergeGrant(untouched, CURRENT)).outcome).toBe('authorized');
+
+    const movedHead = inMemoryRepository();
+    await movedHead.saveRequest(mergeGrantRecord(EARLIER, { expectedHeadSha: otherHead }));
+    expect(await resolveMergeGrant(movedHead, CURRENT)).toMatchObject({
+      outcome: 'blocked',
+      reason: `grant grant-merge-a authorizes forge:merge-pr at ${otherHead}, not forge:merge-pr at ${HEAD}`,
+    });
+
+    const requestRepo = inMemoryRepository();
+    const grant = ownerMergeGrantRecord(EARLIER, { expectedHeadSha: otherHead });
+    await requestRepo.saveRequest(grant);
+    const signer = createSignedDecisionFixture();
+    await signer.writeApprovedAnswer(grant);
+    const withoutGrantId = await new ResolveActionAuthorizationUseCase({
+      requestRepo,
+      ...signer.deps,
+    }).resolveActionAuthorization({
+      projectId: 'project-example',
+      actionScope: 'forge:merge-pr',
+      expectedHeadSha: HEAD,
+      repository: { ...CURRENT },
+      pullRequestNumber: NUMBER,
+    });
+    expect(withoutGrantId.outcome).toBe('blocked');
+  });
+
+  it('the name match accepts letter case and one .git ending', async () => {
+    const requestRepo = inMemoryRepository();
+    await requestRepo.saveRequest(mergeGrantRecord(EARLIER));
+    for (const repository of [
+      { owner: 'MartinKrakowski', repo: 'Fleet-Waves' },
+      { owner: 'martinkrakowski', repo: 'fleet-waves.git' },
+      { owner: 'martinkrakowski', repo: 'fleet-waves.GIT' },
+    ]) {
+      expect((await resolveMergeGrant(requestRepo, repository)).outcome).toBe('authorized');
+    }
+  });
+
+  it('a name with anything else added is another repository', async () => {
+    const requestRepo = inMemoryRepository();
+    await requestRepo.saveRequest(mergeGrantRecord(EARLIER));
+    for (const repository of [
+      { owner: 'martinkrakowski', repo: 'fleet-waves.git.git' },
+      { owner: 'martinkrakowski', repo: 'fleet-waves.' },
+      { owner: 'martinkrakowski', repo: 'fleet_waves' },
+      { owner: 'martinkrakowski', repo: '.git' },
+    ]) {
+      expect(await resolveMergeGrant(requestRepo, repository)).toMatchObject({
+        outcome: 'blocked',
+        reason: 'grant grant-merge-a authorizes martinkrakowski/fleet-v2 pull request 12',
+      });
+    }
+  });
+
+  it('a second grant under the other name is issued and cancels the first', async () => {
     const repository = new CoordinationRequestRepositoryAdapter();
     const useCase = new IssueMergeGrantUseCase({
       requestRepo: repository,

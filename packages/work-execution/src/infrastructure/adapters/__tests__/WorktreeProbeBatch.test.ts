@@ -1,5 +1,5 @@
 // PF1: the batched worktree and host probes, over a real shell script and a real git worktree.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -33,6 +33,9 @@ import type {
   CommandRunOptions,
   CommandRunResult,
 } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
+
+// Each round starts a shell, git and the tools, and some tests make up to six worktrees: 3 s on a free host, over the default limit of 5 s on a busy one.
+vi.setConfig({ testTimeout: 30_000 });
 
 const b64 = (text: string): string => Buffer.from(text, 'utf8').toString('base64');
 const record = (tag: string, rc: number, text: string): string =>

@@ -27,6 +27,7 @@ import {
   LocalExecutor,
   RefreshChainsUseCase,
   RunDaemonTickUseCase,
+  SettleMergeQueueUseCase,
   TrainHealthAttentionAdapter,
   TrainHealthStateReadAdapter,
   WatchTrainHealthUseCase,
@@ -327,7 +328,8 @@ export function composeDaemon(input: ComposeDaemonInput): ComposedDaemon {
   const { stateDir, options, installationModel } = input;
   const durable = stateDir !== undefined && stateDir.trim().length > 0;
 
-  const chainRefreshMode = resolveChainRefreshMode(readMergePolicySource(options, installationModel));
+  const mergePolicySource = readMergePolicySource(options, installationModel);
+  const chainRefreshMode = resolveChainRefreshMode(mergePolicySource);
 
   const mergePolicy = new MergePolicyAdapter({
     readInstallation: async (): Promise<MergePolicySource> => {
@@ -368,6 +370,17 @@ export function composeDaemon(input: ComposeDaemonInput): ComposedDaemon {
   });
   const notifier = new MergeNotificationAdapter();
   const now = options?.daemonNow ?? (() => new Date().toISOString());
+  // Settlement is opt-in through the resolved installation; an invalid or
+  // unreadable source leaves it off and builds no use case.
+  const settleMergeQueue =
+    mergePolicySource.outcome === 'resolved' && mergePolicySource.daemon.settleMergeQueue === 'live'
+      ? new SettleMergeQueueUseCase({
+          queue: input.mergeQueueRepository,
+          forge: input.mergeForgeRead,
+          nowIso: now,
+          isProxy: types.isProxy,
+        })
+      : undefined;
 
   // The daemon calls no model, so a halt of new model work only does not stop it.
   const conductorHalt = haltForWorkWithoutModel(input.conductor.halt);
@@ -441,6 +454,7 @@ export function composeDaemon(input: ComposeDaemonInput): ComposedDaemon {
       ? { chainRefreshMode: 'invalid' as const, chainAttention }
       : { chainRefresh }),
     ...(replanDigest !== undefined ? { replanDigest } : {}),
+    ...(settleMergeQueue !== undefined ? { settleMergeQueue } : {}),
     now,
     ...(options?.daemonSleep !== undefined ? { sleep: options.daemonSleep } : {}),
     newUlid: () => newUlid(),
