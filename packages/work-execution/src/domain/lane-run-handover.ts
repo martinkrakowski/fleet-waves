@@ -1109,6 +1109,11 @@ function assembleOnce(
   if (brief === null) {
     return { ok: false, reason: 'handover-too-large' };
   }
+  // `briefSectionOf` gives the closing lines back as they are unless it cut the brief. A brief cut
+  // beside the merged-tree section is refused here, so that `assemble` tries again without the section.
+  if (brief.closingLines !== closing && mergedTreeIncludedIn(parts, withheld, screen)) {
+    return { ok: false, reason: 'handover-too-large' };
+  }
   const tailSection = tailsWithheld ? tailNote : tailSectionOf(parts.tailLines, baseBytes + brief.briefAddBytes);
   const text = [...textLines, ...minorSection, ...tailSection, ...brief.closingLines, ...brief.briefSectionLines].join('\n');
   if (utf8ByteLength(text) > MAX_HANDOVER_BRIEF_BYTES) {
@@ -1122,8 +1127,10 @@ function assembleOnce(
 
 /**
  * The assembly with the merged-tree section as an optional part: when the text
- * does not fit, the section is dropped and the brief is assembled once more
- * without it, so an optional section never refuses the round.
+ * does not fit, or the original brief would be cut beside the section, the
+ * section is dropped and the brief is assembled once more without it, so an
+ * optional section never refuses the round and never costs a line of the
+ * original brief.
  */
 function assemble(
   parts: HandoverParts,

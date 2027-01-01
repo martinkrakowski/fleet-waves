@@ -122,6 +122,8 @@ describe("buildRegistry", () => {
       "fleet_seat_assignments",
       "fleet_reaper_finding_list",
       "fleet_request",
+      "fleet_board",
+      "fleet_board_lane",
     ]);
     expect([...registry.resources.map((resource) => resource.name)]).toEqual([
       ...FLEET_RESOURCE_NAMES,

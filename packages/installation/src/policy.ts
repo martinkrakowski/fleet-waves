@@ -38,6 +38,9 @@ import type {
   MergePolicyInvalidReason,
   MergePolicyRead,
   MergeLandAdoptionMode,
+  MergeRuleMode,
+  MergeRuleName,
+  MergeRulesPolicy,
   MergeVetoMode,
   PolicySection,
   ProjectPrepareArgvInvalidReason,
@@ -85,6 +88,8 @@ import {
   CONDUCTOR_WATCH_LOGS_KEYS,
   MERGE_KEYS,
   MERGE_REPO_KEYS,
+  MERGE_RULE_MODES,
+  MERGE_RULE_NAMES,
   MERGE_VETO_KEYS,
   POLICY_DAEMON_KEYS,
 } from './keys.js';
@@ -2442,6 +2447,37 @@ function readMergeLandAdoptionField(
   return MERGE_INVALID;
 }
 
+/**
+ * `mergeRules` is absent-preserving; present, every name and mode must be known
+ * (anything else is `policy-merge-invalid`, never read as off).
+ *
+ * The resolved entry carries a written key, also an empty one, and never drops
+ * it: `MergePolicyAdapter` accepts only the keys it knows, so until it knows
+ * this one it answers `installation-invalid` and nothing merges, instead of
+ * merging without the rules the file asks for.
+ */
+function readMergeRulesField(
+  entry: Record<string, unknown>,
+): MergeReadResult<MergeRulesPolicy | undefined> {
+  if (!Object.hasOwn(entry, 'mergeRules')) {
+    return mergeOk(undefined);
+  }
+  const value = readOwnDataProperty(entry, 'mergeRules');
+  if (!isPlainRecord(value) || hasUnknownKeys(value, MERGE_RULE_NAMES)) {
+    return MERGE_INVALID;
+  }
+  const rules: Partial<Record<MergeRuleName, MergeRuleMode>> = {};
+  for (const name of MERGE_RULE_NAMES.filter((rule) => Object.hasOwn(value, rule))) {
+    const written = readOwnDataProperty(value, name);
+    const mode = MERGE_RULE_MODES.find((known) => known === written);
+    if (mode === undefined) {
+      return MERGE_INVALID;
+    }
+    rules[name] = mode;
+  }
+  return mergeOk(Object.freeze(rules));
+}
+
 function readMergeVetoField(
   entry: Record<string, unknown>,
   fallback: { readonly mode: MergeVetoMode; readonly holdConfidence: number },
@@ -2535,6 +2571,10 @@ function readMergeRepository(
   if (!landAdoption.ok) {
     return landAdoption;
   }
+  const mergeRules = readMergeRulesField(entry);
+  if (!mergeRules.ok) {
+    return mergeRules;
+  }
   return mergeOk(
     Object.freeze({
       owner: parts.owner,
@@ -2557,6 +2597,7 @@ function readMergeRepository(
         ? { premergePosterLogin: premergePosterLogin.value }
         : {}),
       ...(landAdoption.value !== undefined ? { landAdoption: landAdoption.value } : {}),
+      ...(mergeRules.value !== undefined ? { mergeRules: mergeRules.value } : {}),
     }),
   );
 }
@@ -2733,12 +2774,15 @@ export function resolveMergePolicy(policy: PolicySection | undefined): MergePoli
   }
 }
 
-function canonicalRequiredContextApps(
-  value: Readonly<Record<string, string>>,
+function canonicalStringRecord(
+  value: Readonly<Record<string, string | undefined>>,
 ): Record<string, string> {
   const out: Record<string, string> = {};
   for (const name of Object.keys(value).sort(compareBytewise)) {
-    out[name] = value[name];
+    const entry = value[name];
+    if (entry !== undefined) {
+      out[name] = entry;
+    }
   }
   return out;
 }
@@ -2759,6 +2803,7 @@ function canonicalRequiredContextApps(
  * `merge.repos[].requiredContextApps` is included only when present, with its keys sorted. Writing,
  * changing or removing it changes the installation-wide revision, so queued entries are verified
  * again once against that revision.
+ * `merge.repos[].mergeRules` is included the same way: a changed mode is a changed policy.
  */
 export function canonicalMergePolicyJson(input: {
   readonly repositories: readonly ResolvedMergeRepositoryPolicy[];
@@ -2770,6 +2815,9 @@ export function canonicalMergePolicyJson(input: {
       checksGraceMinutes: repository.checksGraceMinutes,
       macosProcedure: repository.macosProcedure,
       maxAttempts: repository.maxAttempts,
+      ...(repository.mergeRules !== undefined
+        ? { mergeRules: canonicalStringRecord(repository.mergeRules) }
+        : {}),
       // EV1a: a login-holding repository changes the revision; an omitted one
       // keeps the digest byte-identical to pre-EV1a revisions.
       ...(repository.premergePosterLogin !== undefined
@@ -2780,7 +2828,7 @@ export function canonicalMergePolicyJson(input: {
       // the digest byte-identical to pre-CO22 revisions.
       ...(repository.prepare !== undefined ? { prepare: [...repository.prepare] } : {}),
       ...(repository.requiredContextApps !== undefined
-        ? { requiredContextApps: canonicalRequiredContextApps(repository.requiredContextApps) }
+        ? { requiredContextApps: canonicalStringRecord(repository.requiredContextApps) }
         : {}),
       requiredContexts: [...repository.requiredContexts].sort(compareBytewise),
       shadow: repository.shadow,

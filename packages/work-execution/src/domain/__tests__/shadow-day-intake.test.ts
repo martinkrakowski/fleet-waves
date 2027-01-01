@@ -3,7 +3,7 @@
 // every test asserts the specific evaluation, not merely that nothing threw.
 import { describe, expect, it } from 'vitest';
 
-import { evaluateShadowIntake, SHADOW_INTAKE_MIN_GAP_MS } from '../shadow-day-intake.js';
+import { evaluateShadowIntake, SHADOW_INTAKE_MAX_KEYS, SHADOW_INTAKE_MIN_GAP_MS } from '../shadow-day-intake.js';
 import { SHADOW_DIVERGENCE_MAX } from '../shadow-comparators.js';
 
 const HEAD = '0123456789abcdef0123456789abcdef01234567';
@@ -574,5 +574,144 @@ describe('shadow day intake (S8)', () => {
     );
     expect(twoDiverging).toMatchObject({ status: 'fail', reason: 'enqueue-coverage-divergence', aDivergences: 2 });
     expect(twoDiverging.aDivergences).not.toBe(oneDiverging.aDivergences);
+  });
+
+  it('a parked pull request that the queue dropped is no coverage difference when both samples name it', () => {
+    const shellLive = [key(1), key(2)];
+    const importPresent = [key(1), key(2)];
+    const input = twoSamples(
+      { shellLive, fleetLive: [key(1)], importPresent, parkedAndDropped: [key(2)] },
+      { shellLive, fleetLive: [key(1)], importPresent, parkedAndDropped: [key(2)] },
+    );
+    expect(evaluateShadowIntake(input)).toMatchObject({
+      status: 'pass',
+      reason: 'intake-equal',
+      aFleetCount: 1,
+      aShellCount: 1,
+      aDivergences: 0,
+      bShellCount: 2,
+    });
+  });
+
+  it('a pull request named only in the second sample is no shared difference', () => {
+    const gap = { shellLive: [key(1), key(2)], fleetLive: [key(1)], importPresent: [key(1), key(2)] };
+    expect(evaluateShadowIntake(twoSamples(gap, { ...gap, parkedAndDropped: [key(2)] }))).toMatchObject({
+      status: 'pass',
+      reason: 'intake-equal',
+      aShellCount: 1,
+    });
+    // Without the name the same two samples share the difference.
+    expect(evaluateShadowIntake(twoSamples(gap, gap))).toMatchObject({
+      status: 'fail',
+      reason: 'enqueue-coverage-divergence',
+      aShellCount: 2,
+    });
+  });
+
+  it('a duplicated shell entry of a named pull request is still reported as invalid-item', () => {
+    const shellLive = [key(1), key(2), key(2)];
+    const importPresent = [key(1), key(2)];
+    const input = twoSamples(
+      { shellLive, fleetLive: [key(1)], importPresent, parkedAndDropped: [key(2)] },
+      { shellLive, fleetLive: [key(1)], importPresent, parkedAndDropped: [key(2)] },
+    );
+    expect(evaluateShadowIntake(input)).toMatchObject({
+      status: 'fail',
+      reason: 'enqueue-coverage-divergence',
+      aFleetCount: 1,
+      aShellCount: 3,
+      aDivergences: 1,
+    });
+  });
+
+  it('a pull request that is missing and not named still fails', () => {
+    const shellLive = [key(1), key(2), key(3)];
+    const importPresent = [key(1), key(2), key(3)];
+    const input = twoSamples(
+      { shellLive, fleetLive: [key(1)], importPresent, parkedAndDropped: [key(2)] },
+      { shellLive, fleetLive: [key(1)], importPresent, parkedAndDropped: [key(2)] },
+    );
+    expect(evaluateShadowIntake(input)).toMatchObject({
+      status: 'fail',
+      reason: 'enqueue-coverage-divergence',
+      aDivergences: 1,
+    });
+  });
+
+  it('a named pull request that is still live in the queue stays in the comparison', () => {
+    const shellLive = [key(1), key(2)];
+    const importPresent = [key(1), key(2)];
+    const input = twoSamples(
+      { shellLive, fleetLive: [key(1), key(2)], importPresent, parkedAndDropped: [key(2)] },
+      { shellLive, fleetLive: [key(1), key(2)], importPresent, parkedAndDropped: [key(2)] },
+    );
+    expect(evaluateShadowIntake(input)).toMatchObject({
+      status: 'pass',
+      reason: 'intake-equal',
+      aFleetCount: 2,
+      aShellCount: 2,
+      aCompared: 2,
+    });
+  });
+
+  it('a named pull request with another head is not left out', () => {
+    const otherHead = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const shellLive = [key(1), key(2)];
+    const importPresent = [key(1), key(2)];
+    const input = twoSamples(
+      { shellLive, fleetLive: [key(1)], importPresent, parkedAndDropped: [key(2, otherHead)] },
+      { shellLive, fleetLive: [key(1)], importPresent, parkedAndDropped: [key(2, otherHead)] },
+    );
+    expect(evaluateShadowIntake(input)).toMatchObject({
+      status: 'fail',
+      reason: 'enqueue-coverage-divergence',
+    });
+  });
+
+  it('refuses a malformed list and a getter for it', () => {
+    const shellLive = [key(1), key(2)];
+    const importPresent = [key(1), key(2)];
+    const base = { shellLive, fleetLive: [key(1)], importPresent };
+
+    // The same samples pass with a valid list, up to the cap: only the list is refused below.
+    for (const parkedAndDropped of [[key(2)], rangeKeys(1, SHADOW_INTAKE_MAX_KEYS)]) {
+      expect(evaluateShadowIntake(twoSamples(
+        { ...base, parkedAndDropped },
+        { ...base, parkedAndDropped },
+      ))).toMatchObject({ status: 'pass', reason: 'intake-equal' });
+    }
+
+    const malformed: unknown[] = [
+      null,
+      undefined,
+      { pullRequest: 2, headOid: HEAD, base: 'main' },
+      'nope',
+      { length: 1, 0: key(2) },
+      [null],
+      (() => {
+        const hole: unknown[] = [key(2)];
+        delete hole[0];
+        return hole;
+      })(),
+      [{ ...key(2), extra: 1 }],
+      rangeKeys(1, SHADOW_INTAKE_MAX_KEYS + 1),
+    ];
+
+    for (const parkedAndDropped of malformed) {
+      const input = twoSamples(
+        { ...base, parkedAndDropped },
+        { ...base, parkedAndDropped },
+      );
+      expect(evaluateShadowIntake(input)).toMatchObject({ status: 'unknown', reason: 'samples-invalid' });
+    }
+
+    const counter = { calls: 0 };
+    const first = withCountingGetter(sample({ ...base, takenAtIso: T0 }), 'parkedAndDropped', counter);
+    const second = sample({ ...base, takenAtIso: T10, parkedAndDropped: [key(2)] });
+    expect(evaluateShadowIntake({ samples: [first, second] })).toMatchObject({
+      status: 'unknown',
+      reason: 'samples-invalid',
+    });
+    expect(counter.calls).toBe(0);
   });
 });

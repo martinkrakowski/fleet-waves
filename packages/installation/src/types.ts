@@ -998,6 +998,19 @@ export type MergeVetoMode = 'off' | 'shadow' | 'live';
 /** F223B-B2: the per-repository landing-adoption switch; absent reads as `off`. */
 export type MergeLandAdoptionMode = 'off' | 'shadow' | 'live';
 
+/** The rules of the merge pass that a repository can switch. */
+export type MergeRuleName = 'identity' | 'size' | 'description' | 'docs' | 'base-overlap' | 'checks';
+
+/** `off`: not evaluated. `shadow`: recorded only. `enforce`: applied. */
+export type MergeRuleMode = 'off' | 'shadow' | 'enforce';
+
+/**
+ * The mode per rule; a rule left out is off. An older build refuses the whole
+ * installation file for this unknown key, and `MergePolicyAdapter` must know it
+ * too, so no file holds it before every host runs a build that knows it in both.
+ */
+export type MergeRulesPolicy = Readonly<Partial<Record<MergeRuleName, MergeRuleMode>>>;
+
 /** The `veto` block of a `policy.merge.repos` entry. Every field optional. */
 export interface MergeVetoPolicy {
   readonly mode?: MergeVetoMode;
@@ -1038,6 +1051,8 @@ export interface MergeRepositoryPolicy {
   readonly premergePosterLogin?: string;
   /** F223B-B2: `off | shadow | live`; absent means off, any other value is refused on parse. */
   readonly landAdoption?: MergeLandAdoptionMode;
+  /** Absent means that every rule is off. */
+  readonly mergeRules?: MergeRulesPolicy;
   readonly checksGraceMinutes?: number;
   readonly veto?: MergeVetoPolicy;
   /**
@@ -1129,6 +1144,8 @@ export interface ResolvedMergeRepositoryPolicy {
   readonly premergePosterLogin?: string;
   /** F223B-B2: present only when the written entry carries the key; excluded from the policy revision digest. */
   readonly landAdoption?: MergeLandAdoptionMode;
+  /** Absent means that every rule is off. */
+  readonly mergeRules?: MergeRulesPolicy;
   readonly checksGraceMinutes: number;
   readonly veto: { readonly mode: MergeVetoMode; readonly holdConfidence: number };
   /**

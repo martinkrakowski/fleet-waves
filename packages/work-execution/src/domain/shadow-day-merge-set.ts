@@ -353,6 +353,11 @@ function shellSet(events: readonly ShellTrainEvent[], day: string, start: number
     if (!inWindow(event.atIso, start, end)) {
       continue;
     }
+    // A merge into a chain/<name> branch is left out of the comparison
+    // entirely: not an item, not counted, and never recorded as excluded.
+    if (event.detailCode === 'chain-base') {
+      continue;
+    }
     if (excludeBatchMerges && (event.detailCode === 'batch-member' || (event.pullRequest !== null && batchPullRequests.has(event.pullRequest)))) {
       excludedBatchMerges += 1;
       if (event.pullRequest !== null) {
@@ -978,10 +983,13 @@ function judgeCountedRunsForDay(input: unknown): CountedRunsForDayResult {
   const end = dayStart + DAY_MS + SHADOW_DAY_BOUNDARY_GRACE_MS;
 
   // A merged shell event without a head or without a pull request can never
-  // pair with a conducted run; refuse before the set walk runs.
+  // pair with a conducted run; refuse before the set walk runs. A chain-base
+  // merge is left out of the comparison entirely, so its missing pair fields
+  // cannot refuse the day.
   for (const event of shellEvents) {
     if (
       event.kind === 'result' && event.outcome === 'merged' && inWindow(event.atIso, start, end)
+      && event.detailCode !== 'chain-base'
       && (event.headOid === null || event.pullRequest === null)
     ) {
       return { ok: false, reason: 'unpaired-log' };
