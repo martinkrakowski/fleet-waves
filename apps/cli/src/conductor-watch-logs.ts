@@ -1,8 +1,6 @@
 /** The conductor's watch-log side step: it copies lane output and removes a log with its worktree. */
-
 import { resolve } from 'node:path';
 import { types } from 'node:util';
-
 import { resolveConductorPolicy } from '@fleet/installation';
 import {
   SyncWatchLogsUseCase,
@@ -15,28 +13,59 @@ import {
   type SyncWatchLogsPort,
   type SyncWatchLogsResult,
   type SyncWatchLogsRun,
+  type WatchLogAppendResult,
+  type WatchLogRemoveResult,
+  type WatchLogSizeResult,
+  type WatchLogWriterPort,
 } from '@fleet/work-execution';
-
 import type { FleetCliRuntime } from './composition.js';
-
 const MAX_RUNS_PER_CALL = 4;
 const WATCH_LOG_REMOVAL_BUDGET_MS = 1_000;
 type CompletedPass = Extract<RunConductorPassResult, { readonly outcome: 'completed' }>;
 type ReapResult = ReapLaneWorktreesResult;
-
 interface WatchLogRemoval {
   readonly outcome: 'removed' | 'absent' | 'refused';
   readonly reason?: string;
 }
-
 export interface ConductorWatchLogsDependencies {
   readonly runtime: FleetCliRuntime;
   readonly sync: Pick<SyncWatchLogsPort, 'syncWatchLogs'>;
   readonly writer: { readonly removeForRun: (runId: string) => Promise<WatchLogRemoval> };
   readonly print: (line: string) => void;
   readonly nowMs?: () => number;
+  readonly takeLateErrors?: () => number;
 }
-
+/** Serialises log removal with an append that may still write an open handle. */
+export class CoordinatedWatchLogWriter implements WatchLogWriterPort {
+  private readonly epochs = new Map<string, number>();
+  private readonly closed = new Set<string>();
+  private lateErrors = 0;
+  constructor(private readonly inner: WatchLogWriterPort) {}
+  async append(runId: string, appendText: string): Promise<WatchLogAppendResult> {
+    if (this.closed.has(runId)) return { outcome: 'refused', reason: 'io-error' };
+    const epoch = this.epochs.get(runId) ?? 0;
+    try {
+      return await this.inner.append(runId, appendText);
+    } finally {
+      if ((this.epochs.get(runId) ?? 0) !== epoch) await this.removeAgain(runId);
+    }
+  }
+  size(runId: string): Promise<WatchLogSizeResult> { return this.inner.size(runId); }
+  removeForRun(runId: string): Promise<WatchLogRemoveResult> {
+    this.bump(runId); return this.inner.removeForRun(runId);
+  }
+  removeForReap(runId: string): Promise<WatchLogRemoveResult> {
+    this.closed.add(runId); this.bump(runId); return this.inner.removeForRun(runId);
+  }
+  takeLateErrors(): number { const count = this.lateErrors; this.lateErrors = 0; return count; }
+  private bump(runId: string): void { this.epochs.set(runId, (this.epochs.get(runId) ?? 0) + 1); }
+  private async removeAgain(runId: string): Promise<void> {
+    try {
+      const removal = await this.inner.removeForRun(runId);
+      if (removal.outcome === 'refused') this.lateErrors += 1;
+    } catch { this.lateErrors += 1; }
+  }
+}
 /** Whether a pass may start the detached watch-log step. */
 export function watchLogsStepAllowed(input: {
   readonly mode: 'live' | 'dry-run';
@@ -45,7 +74,6 @@ export function watchLogsStepAllowed(input: {
 }): boolean {
   return input.mode === 'live' && !input.once && !input.halted;
 }
-
 function emptyCounters(): SyncWatchLogsResult {
   return {
     overlapped: 0,
@@ -60,15 +88,12 @@ function emptyCounters(): SyncWatchLogsResult {
     cut: 0,
   };
 }
-
 function safeCounter(value: number): number {
   return Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
-
 function hasWork(counters: SyncWatchLogsResult): boolean {
   return Object.values(counters).some((value) => value !== 0);
 }
-
 function runningRunOf(attempt: AttemptRecord | null): SyncWatchLogsRun | null {
   if (
     attempt === null ||
@@ -88,7 +113,6 @@ function runningRunOf(attempt: AttemptRecord | null): SyncWatchLogsRun | null {
     sessionId: attempt.sessionId,
   };
 }
-
 async function within<T>(promise: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
@@ -100,7 +124,6 @@ async function within<T>(promise: Promise<T>, ms: number): Promise<T> {
     if (timer !== undefined) clearTimeout(timer);
   }
 }
-
 /**
  * The live watch-log step. One detached call is open at a time. A new pass
  * never waits for it and never starts a second call beside it.
@@ -111,25 +134,25 @@ export class ConductorWatchLogs {
   private readonly writer: ConductorWatchLogsDependencies['writer'];
   private readonly print: (line: string) => void;
   private readonly nowMs: () => number;
+  private readonly takeLateErrors: () => number;
   private pending: Promise<void> | null = null;
   private nextRun = 0;
   private extraErrors = 0;
   private extraOverlaps = 0;
-
   constructor(dependencies: ConductorWatchLogsDependencies) {
     this.runtime = dependencies.runtime;
     this.sync = dependencies.sync;
     this.writer = dependencies.writer;
     this.print = dependencies.print;
     this.nowMs = dependencies.nowMs ?? Date.now;
+    this.takeLateErrors = dependencies.takeLateErrors ?? (() => 0);
   }
-
   /** Starts the side step without waiting for it. */
   start(pass: CompletedPass): void {
     if (pass.halted) return;
     const runIds = [...new Set(pass.runs.map((run) => run.runId))];
     if (this.pending !== null) {
-      if (runIds.length > 0) this.extraOverlaps += 1;
+      this.extraOverlaps += 1;
       return;
     }
     const work = this.runStep(runIds);
@@ -139,14 +162,12 @@ export class ConductorWatchLogs {
       () => this.finish(work),
     );
   }
-
   /** Waits for the current side step; the driver never calls this. */
   async whenIdle(): Promise<void> {
     while (this.pending !== null) {
       await this.pending;
     }
   }
-
   /**
    * A runtime whose worktree reap removes a removed run's watch log. The
    * reap object inherits from the real one and changes only its method.
@@ -169,25 +190,22 @@ export class ConductorWatchLogs {
     Object.defineProperty(child, 'conductor', { value: conductor });
     return child as FleetCliRuntime;
   }
-
   private finish(work: Promise<void>): void {
     if (this.pending === work) this.pending = null;
   }
-
   private async runStep(runIds: readonly string[]): Promise<void> {
     let result = emptyCounters();
     try {
-      const runs = await this.readRuns(runIds);
-      if (runs.length === 0) return;
-      const ordered = this.turn(runs);
-      result = await this.sync.syncWatchLogs({ runs: ordered });
+      if (runIds.length > 0) {
+        const runs = await this.readRuns(runIds);
+        result = await this.sync.syncWatchLogs({ runs: this.turn(runs) });
+      }
     } catch {
       this.extraErrors += 1;
     } finally {
       this.report(result);
     }
   }
-
   private async readRuns(runIds: readonly string[]): Promise<readonly SyncWatchLogsRun[]> {
     const runs: SyncWatchLogsRun[] = [];
     for (const runId of runIds) {
@@ -202,14 +220,13 @@ export class ConductorWatchLogs {
     }
     return runs;
   }
-
   /** Turns the whole list so the next call starts four runs after this one. */
   private turn(runs: readonly SyncWatchLogsRun[]): readonly SyncWatchLogsRun[] {
+    if (runs.length === 0) return [];
     const offset = this.nextRun % runs.length;
     this.nextRun = (offset + MAX_RUNS_PER_CALL) % runs.length;
     return [...runs.slice(offset), ...runs.slice(0, offset)];
   }
-
   private report(result: SyncWatchLogsResult): void {
     const counters: SyncWatchLogsResult = {
       overlapped: safeCounter(result.overlapped) + this.extraOverlaps,
@@ -220,7 +237,7 @@ export class ConductorWatchLogs {
       unsettled: safeCounter(result.unsettled),
       overlong: safeCounter(result.overlong),
       restarted: safeCounter(result.restarted),
-      errors: safeCounter(result.errors) + this.extraErrors,
+      errors: safeCounter(result.errors) + this.extraErrors + safeCounter(this.takeLateErrors()),
       cut: safeCounter(result.cut),
     };
     this.extraErrors = 0;
@@ -232,7 +249,6 @@ export class ConductorWatchLogs {
       // A failed diagnostic line never changes the pass.
     }
   }
-
   private async removeLogs(result: Extract<ReapResult, { readonly outcome: 'reaped' }>): Promise<void> {
     const runIds = [
       ...result.removed.map((entry) => entry.runId),
@@ -255,7 +271,6 @@ export class ConductorWatchLogs {
     }
   }
 }
-
 /**
  * Composes the real watch-log side step. With the key off, or without a state
  * directory, this builds no adapter and reads no store.
@@ -269,7 +284,9 @@ export function composeConductorWatchLogs(
   if (policy.watchLogs?.enabled !== true || stateDir === undefined || stateDir.trim() === '') {
     return null;
   }
-  const writer = new WatchLogWriterAdapter({ rootDir: resolve(stateDir, 'watch-logs') });
+  const writer = new CoordinatedWatchLogWriter(
+    new WatchLogWriterAdapter({ rootDir: resolve(stateDir, 'watch-logs') }),
+  );
   const source = new WatchLogSourceAdapter({
     executorForHost: (host) => {
       try {
@@ -286,5 +303,11 @@ export function composeConductorWatchLogs(
     },
   });
   const sync = new SyncWatchLogsUseCase({ writer, source, isProxy: types.isProxy });
-  return new ConductorWatchLogs({ runtime, sync, writer, print });
+  return new ConductorWatchLogs({
+    runtime,
+    sync,
+    writer: { removeForRun: (runId) => writer.removeForReap(runId) },
+    print,
+    takeLateErrors: () => writer.takeLateErrors(),
+  });
 }
