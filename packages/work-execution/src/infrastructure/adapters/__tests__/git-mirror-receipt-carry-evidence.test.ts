@@ -117,6 +117,21 @@ describe('GitMirrorReceiptCarryEvidenceAdapter', () => {
     expect(evidence.prChangedPaths).toEqual(['src/a.ts', 'src/lane-authored.ts']);
   });
 
+  it('reads the recorded commits when the mirror holds a replace ref', async () => {
+    const f = await fixture();
+    const mirror = path.join(f.stateDir, 'mirrors', `${DIGEST}.git`);
+    const adapter = new GitMirrorReceiptCarryEvidenceAdapter({ stateDir: f.stateDir });
+    const read = () => adapter.readCarryEvidence({
+      repositoryDigest: DIGEST, reviewedHeadSha: f.lane, newHeadSha: f.handEditedHead, baseBranch: 'main', deadlineIso: DEADLINE(),
+    });
+    const recorded = await read();
+    expect(recorded).toMatchObject({ ok: true, prChangedPaths: ['src/a.ts', 'src/lane-authored.ts'] });
+    git(mirror, 'replace', f.handEditedHead, f.mergeHead);
+    // Plain git now shows the clean merge in place of the edited one.
+    expect(git(mirror, 'rev-parse', `${f.handEditedHead}^{tree}`)).toBe(git(mirror, 'rev-parse', `${f.mergeHead}^{tree}`));
+    expect(await read()).toEqual(recorded);
+  });
+
   it('reads a non-merge head as one parent with no merge evidence', async () => {
     const f = await fixture();
     const adapter = new GitMirrorReceiptCarryEvidenceAdapter({ stateDir: f.stateDir });
