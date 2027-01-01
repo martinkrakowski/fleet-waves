@@ -812,6 +812,45 @@ describe("QuestionAnswerControls and its flow", () => {
     expect(send).toHaveBeenCalledTimes(2);
   });
 
+  it("a new revision that arrives during a send is not locked by the old send", async () => {
+    const pending = deferred();
+    const send = vi.fn<AnswerSender>(() => pending.promise);
+    const flow = createAnswerFlow({ send });
+    expect(flow.open(question, accept)).toBe(true);
+    const inFlight = flow.confirm(question);
+    expect(flow.state.busy).toBe(true);
+    const revised = { ...question, revision: 4 };
+    flow.sync(revised);
+    pending.resolve(answered());
+    expect(await inFlight).toEqual(answered());
+    expect(flow.state.question?.revision).toBe(4);
+    expect(flow.state.locked).toBe(false);
+    expect(flow.state.message).toBe("Answer recorded.");
+    expect(answerFlowFor(revised)).not.toBe(flow);
+    expect(flow.open(revised, accept)).toBe(true);
+  });
+
+  it("a revision change during a send leaves the new revision usable", async () => {
+    const pending = deferred();
+    const send = vi.fn<AnswerSender>(() => pending.promise);
+    primed.flow = createAnswerFlow({ send });
+    let tree = mountInteractive(question);
+    tree = act(question, tree, findButton(tree, "Accept recommendation").props.onClick as () => void);
+    tree = act(question, tree, findDialog(tree)!.props.onConfirm as () => void);
+    expect(send).toHaveBeenCalledTimes(1);
+
+    const revised = { ...question, revision: 4 };
+    tree = updateInteractive(revised);
+    expect(findButton(tree, "Accept recommendation").props.disabled).toBe(true);
+    pending.resolve(answered());
+    await vi.waitFor(() => expect(router.refresh).toHaveBeenCalledTimes(1));
+    tree = settle(revised, tree);
+    expect(findButton(tree, "Accept recommendation").props.disabled).toBe(false);
+    expect(text(tree.find((node) => node.props.role === "status")!.props.children)).toBe(
+      "Answer recorded.",
+    );
+  });
+
   it("a sender that throws leaves the question locked with an unknown outcome", async () => {
     const send = vi.fn<AnswerSender>(() => Promise.reject(new Error("offline")));
     primed.flow = createAnswerFlow({ send });

@@ -272,6 +272,17 @@ export function createAnswerFlow(options?: AnswerFlowOptions): AnswerFlow {
   ): void {
     state.outcome = result;
     state.message = answerOutcomeText(result);
+    const current = state.question;
+    if (
+      current !== null &&
+      (current.questionId !== copy.questionId || current.revision !== copy.revision)
+    ) {
+      // A newer revision arrived while the send was busy: the old send does not
+      // lock the revision now shown.
+      state.lockedFor = null;
+      forget(flow, copy.questionId);
+      return;
+    }
     if (result.ok || result.recorded === "unknown") {
       state.lockedFor = { questionId: copy.questionId, revision: copy.revision };
     } else {
@@ -315,11 +326,14 @@ export function createAnswerFlow(options?: AnswerFlowOptions): AnswerFlow {
       state.action = null;
     },
     sync(question): void {
-      if (state.busy) {
-        return;
-      }
       const next = copyQuestion(question);
       if (next === null) {
+        return;
+      }
+      if (state.busy) {
+        // Record the current question while the send is in flight, so its
+        // completion can tell the sent revision from the one now shown.
+        state.question = next;
         return;
       }
       const locked = state.lockedFor;

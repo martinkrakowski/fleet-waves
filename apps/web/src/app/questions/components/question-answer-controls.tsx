@@ -59,8 +59,9 @@ export function QuestionAnswerControls({ question }: { question: QuestionView })
   );
   const answerBlank = optionId.trim().length === 0 && text.trim().length === 0;
   let status: string | null = state.message;
-  if (status === null && recommendationMissing) {
-    status = "The recommended option is not in the list.";
+  if (recommendationMissing) {
+    const missing = "The recommended option is not in the list.";
+    status = status === null ? missing : `${status} ${missing}`;
   }
   const copy =
     state.open && state.question !== null && state.action !== null
