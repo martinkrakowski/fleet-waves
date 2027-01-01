@@ -42,7 +42,7 @@ Fill in the two values in `.mcp.json`:
 
 ## Tools and resources
 
-The server exposes exactly 15 `read` tools and 3 resources, fixed in
+The server exposes exactly 23 tools (20 `read`, 3 `mutating`) and 3 resources, fixed in
 `apps/mcp/src/registry.ts` (`FLEET_TOOL_NAMES`, `FLEET_RESOURCE_URIS`). Input
 schemas are strict: an extra key, a wrong primitive or a malformed id is refused
 with `isError: true` and code `invalid-input` before any API call. Every
@@ -65,6 +65,14 @@ instruction.
 | `fleet_conductor_status` | `GET /v1/runs` | none — conductor state: halt marker, driver lease, admission counts, caps |
 | `fleet_brief_preview` | `POST /v1/briefs/preview` | the brief request (see below) |
 | `fleet_telemetry_status` | `GET /v1/telemetry/status` | none — salt fingerprints, export route, last export time, span counts; never the endpoint, token or salt |
+| `fleet_owner_ask` | `POST /v1/questions` | `questionId`, `title`, `body`, `options`, `recommendation`, `doorKind`, `idempotencyKey`, `linkedRequestId?`, `blocks?`, `expiresAt?` — ask the owner a question (mutating) |
+| `fleet_owner_answer_wait` | `GET /v1/questions/<questionId>` | `questionId`, `waitMaxMs?` (1–600000), `waitPollIntervalMs?` (1–10000) — wait for the owner's answer |
+| `fleet_context_propose` | `POST /v1/knowledge/proposals` | `projectId`, `laneId`, `taskSummary`, `maxEntries?` (1–50), `maxTotalChars?` (100–50000), `idempotencyKey` — propose context (mutating) |
+| `fleet_seat_catalog` | `GET /v1/seats` | none — seat catalogue, unhealthy seats, rotation policy |
+| `fleet_seat_next` | `GET /v1/seats/next` | `projectId`, `role`, `kind?`, `workOrderId?`, `attemptId?`, `round?` — advisory next seat |
+| `fleet_seat_assignments` | `GET /v1/work-orders/<workOrderId>/seats` | `workOrderId` — implementer and review seat assignments |
+| `fleet_reaper_finding_list` | `GET /v1/reaper/findings` | `limit?` (1–200) — open reaper findings |
+| `fleet_request` | `POST /v1/requests` | `requestId`, `kind`, `projectId`, `target`, `idempotencyKey`, `dryRun?` — leave an orchestrator request (mutating) |
 | `fleet_board` | `GET /v1/board` | `projectId?`, `sinceIso?` (canonical ISO) — board with columns, sources, up to 200 non-done cards |
 | `fleet_board_lane` | `GET /v1/board/lane` | `ref` (1–322 chars, no whitespace/control), `sinceIso?`, `nodeCap?` (1–200) — one lane's waits-for view |
 
@@ -94,7 +102,7 @@ body.
 
 ## Check it
 
-The MCP client lists 15 tools and 3 resources; `fleet_coordination` answers.
+The MCP client lists 23 tools and 3 resources; `fleet_coordination` answers.
 With a value missing or invalid, every tool answers "not configured" — never an
 empty result.
 

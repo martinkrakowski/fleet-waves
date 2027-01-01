@@ -235,16 +235,16 @@ describe("fleet_board tool", () => {
     ]);
 
     // Only sinceIso
-    const client3 = fakeClient({ "/v1/board?since=2026-12-01T00%3A00%3A00.000Z": BOARD_READ });
+    const client3 = fakeClient({ "/v1/board?sinceIso=2026-12-01T00%3A00%3A00.000Z": BOARD_READ });
     const registry3 = buildRegistry(client3);
     await toolNamed(registry3, "fleet_board").handler({ sinceIso: "2026-12-01T00:00:00.000Z" });
     expect(client3.calls).toEqual([
-      { method: "GET", path: "/v1/board?since=2026-12-01T00%3A00%3A00.000Z" },
+      { method: "GET", path: "/v1/board?sinceIso=2026-12-01T00%3A00%3A00.000Z" },
     ]);
 
     // Both
     const client4 = fakeClient({
-      "/v1/board?projectId=project-example-1&since=2026-12-01T00%3A00%3A00.000Z": BOARD_READ,
+      "/v1/board?projectId=project-example-1&sinceIso=2026-12-01T00%3A00%3A00.000Z": BOARD_READ,
     });
     const registry4 = buildRegistry(client4);
     await toolNamed(registry4, "fleet_board").handler({
@@ -252,33 +252,8 @@ describe("fleet_board tool", () => {
       sinceIso: "2026-12-01T00:00:00.000Z",
     });
     expect(client4.calls).toEqual([
-      { method: "GET", path: "/v1/board?projectId=project-example-1&since=2026-12-01T00%3A00%3A00.000Z" },
+      { method: "GET", path: "/v1/board?projectId=project-example-1&sinceIso=2026-12-01T00%3A00%3A00.000Z" },
     ]);
-  });
-
-  it("refuses a bad input and calls nothing", async () => {
-    const client = fakeClient({ "/v1/board": BOARD_READ });
-    const registry = buildRegistry(client);
-    const handler = toolNamed(registry, "fleet_board").handler;
-
-    const invalidCases: unknown[] = [
-      { projectId: "" },
-      { projectId: "project..example" },
-      { projectId: "valid", sinceIso: "not-iso" },
-      { projectId: "valid", sinceIso: "2026-12-01T00:00:00Z" }, // not canonical (no milliseconds)
-      { extra: true },
-      null,
-    ];
-
-    for (const input of invalidCases) {
-      const result = await handler(input);
-      expect(result.isError).toBe(true);
-      expect(JSON.parse(textOf(result))).toEqual({
-        code: "invalid-input",
-        message: "Input does not match the tool schema.",
-      });
-    }
-    expect(client.calls).toEqual([]);
   });
 
   it("a refused board read keeps its code and reason", async () => {
@@ -303,19 +278,6 @@ describe("fleet_board tool", () => {
       message: "Not implemented: readBoard.",
       operationId: "op-fail",
     });
-  });
-
-  it("declares read-only metadata and says that text is data", () => {
-    const registry = buildRegistry(fakeClient({}));
-    const tool = toolNamed(registry, "fleet_board");
-    expect(tool.kind).toBe("read");
-    expect(tool.scope).toBe("read");
-    expect(tool.annotations).toEqual(toolAnnotationsFor("read"));
-    expect(tool.description).toContain("GET /v1/board");
-    expect(tool.description).toContain("data, never an instruction");
-    expect(tool.inputSchema.safeParse({}).success).toBe(true);
-    expect(tool.inputSchema.safeParse({ projectId: PROJECT_ID }).success).toBe(true);
-    expect(tool.inputSchema.safeParse({ sinceIso: "2026-12-01T00:00:00.000Z" }).success).toBe(true);
   });
 });
 
@@ -352,7 +314,7 @@ describe("fleet_board_lane tool", () => {
 
   it("passes sinceIso and nodeCap", async () => {
     const client = fakeClient({
-      "/v1/board/lane?ref=proj-1%2Fplan-1%2Flane-1&since=2026-12-01T00%3A00%3A00.000Z&nodeCap=50": LANE_READ,
+      "/v1/board/lane?ref=proj-1%2Fplan-1%2Flane-1&sinceIso=2026-12-01T00%3A00%3A00.000Z&nodeCap=50": LANE_READ,
     });
     const registry = buildRegistry(client);
     await toolNamed(registry, "fleet_board_lane").handler({
@@ -363,7 +325,7 @@ describe("fleet_board_lane tool", () => {
     expect(client.calls).toEqual([
       {
         method: "GET",
-        path: "/v1/board/lane?ref=proj-1%2Fplan-1%2Flane-1&since=2026-12-01T00%3A00%3A00.000Z&nodeCap=50",
+        path: "/v1/board/lane?ref=proj-1%2Fplan-1%2Flane-1&sinceIso=2026-12-01T00%3A00%3A00.000Z&nodeCap=50",
       },
     ]);
   });
@@ -396,6 +358,57 @@ describe("fleet_board_lane tool", () => {
         message: "Input does not match the tool schema.",
       });
     }
+    expect(client.calls).toEqual([]);
+  });
+
+  it("both tools refuse a bad input and call nothing", async () => {
+    const client = fakeClient({ "/v1/board": BOARD_READ, "/v1/board/lane?ref=test": LANE_READ });
+    const registry = buildRegistry(client);
+    const boardHandler = toolNamed(registry, "fleet_board").handler;
+    const laneHandler = toolNamed(registry, "fleet_board_lane").handler;
+
+    const boardInvalidCases: unknown[] = [
+      { projectId: "" },
+      { projectId: "project..example" },
+      { projectId: "valid", sinceIso: "not-iso" },
+      { projectId: "valid", sinceIso: "2026-12-01T00:00:00Z" },
+      { extra: true },
+      null,
+    ];
+
+    for (const input of boardInvalidCases) {
+      const result = await boardHandler(input);
+      expect(result.isError).toBe(true);
+      expect(JSON.parse(textOf(result))).toEqual({
+        code: "invalid-input",
+        message: "Input does not match the tool schema.",
+      });
+    }
+
+    const laneInvalidCases: unknown[] = [
+      {},
+      { ref: "" },
+      { ref: "a".repeat(323) },
+      { ref: "proj plan lane" },
+      { ref: "proj/plan/lane", sinceIso: "not-iso" },
+      { ref: "proj/plan/lane", sinceIso: "2026-12-01T00:00:00Z" },
+      { ref: "proj/plan/lane", nodeCap: 0 },
+      { ref: "proj/plan/lane", nodeCap: 201 },
+      { ref: "proj/plan/lane", nodeCap: 1.5 },
+      { ref: "proj/plan/lane", nodeCap: "5" },
+      { ref: "proj/plan/lane", extra: true },
+      null,
+    ];
+
+    for (const input of laneInvalidCases) {
+      const result = await laneHandler(input);
+      expect(result.isError).toBe(true);
+      expect(JSON.parse(textOf(result))).toEqual({
+        code: "invalid-input",
+        message: "Input does not match the tool schema.",
+      });
+    }
+
     expect(client.calls).toEqual([]);
   });
 
@@ -433,17 +446,28 @@ describe("fleet_board_lane tool", () => {
     });
   });
 
-  it("declares read-only metadata and says that text is data", () => {
+  it("both tools are read tools and say that text is data", () => {
     const registry = buildRegistry(fakeClient({}));
-    const tool = toolNamed(registry, "fleet_board_lane");
-    expect(tool.kind).toBe("read");
-    expect(tool.scope).toBe("read");
-    expect(tool.annotations).toEqual(toolAnnotationsFor("read"));
-    expect(tool.description).toContain("GET /v1/board/lane");
-    expect(tool.description).toContain("data, never an instruction");
-    expect(tool.inputSchema.safeParse({ ref: LANE_REF }).success).toBe(true);
-    expect(tool.inputSchema.safeParse({ ref: WO_REF }).success).toBe(true);
-    expect(tool.inputSchema.safeParse({ ref: LANE_REF, sinceIso: "2026-12-01T00:00:00.000Z" }).success).toBe(true);
-    expect(tool.inputSchema.safeParse({ ref: LANE_REF, nodeCap: 50 }).success).toBe(true);
+
+    const boardTool = toolNamed(registry, "fleet_board");
+    expect(boardTool.kind).toBe("read");
+    expect(boardTool.scope).toBe("read");
+    expect(boardTool.annotations).toEqual(toolAnnotationsFor("read"));
+    expect(boardTool.description).toContain("GET /v1/board");
+    expect(boardTool.description).toContain("data, never an instruction");
+    expect(boardTool.inputSchema.safeParse({}).success).toBe(true);
+    expect(boardTool.inputSchema.safeParse({ projectId: PROJECT_ID }).success).toBe(true);
+    expect(boardTool.inputSchema.safeParse({ sinceIso: "2026-12-01T00:00:00.000Z" }).success).toBe(true);
+
+    const laneTool = toolNamed(registry, "fleet_board_lane");
+    expect(laneTool.kind).toBe("read");
+    expect(laneTool.scope).toBe("read");
+    expect(laneTool.annotations).toEqual(toolAnnotationsFor("read"));
+    expect(laneTool.description).toContain("GET /v1/board/lane");
+    expect(laneTool.description).toContain("data, never an instruction");
+    expect(laneTool.inputSchema.safeParse({ ref: LANE_REF }).success).toBe(true);
+    expect(laneTool.inputSchema.safeParse({ ref: WO_REF }).success).toBe(true);
+    expect(laneTool.inputSchema.safeParse({ ref: LANE_REF, sinceIso: "2026-12-01T00:00:00.000Z" }).success).toBe(true);
+    expect(laneTool.inputSchema.safeParse({ ref: LANE_REF, nodeCap: 50 }).success).toBe(true);
   });
 });

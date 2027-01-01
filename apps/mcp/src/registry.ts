@@ -1262,7 +1262,7 @@ export function buildRegistry(
             params.set("projectId", projectId);
           }
           if (sinceIso !== undefined) {
-            params.set("since", sinceIso);
+            params.set("sinceIso", sinceIso);
           }
           const query = params.toString();
           return query === "" ? "/v1/board" : `/v1/board?${query}`;
@@ -1284,7 +1284,7 @@ export function buildRegistry(
           const params = new URLSearchParams();
           params.set("ref", ref);
           if (sinceIso !== undefined) {
-            params.set("since", sinceIso);
+            params.set("sinceIso", sinceIso);
           }
           if (nodeCap !== undefined) {
             params.set("nodeCap", String(nodeCap));
