@@ -2,12 +2,22 @@
  * The real `ExtraRootHost`: git, /proc and the filesystem for the extra-root worktree cleanup. Every call is
  * bounded and a failure is a null answer (the entry is then kept). Nothing here deletes recursively: removal is
  * `git worktree remove` without force, and git itself refuses a worktree with changes.
+ *
+ * Every git call carries the shared fixed settings of `pinnedLocalGitArgv`. What those settings cannot fix is read
+ * from the configuration first: a configuration that is not trusted or not readable is a null answer too.
  */
 
 import { execFile } from 'node:child_process';
 import { opendir, lstat, readdir, readlink, realpath } from 'node:fs/promises';
 
-import { LocalExecutor, readNestedCommits } from '@fleet/work-execution';
+import {
+  LocalExecutor,
+  STATUS_NESTED_GIT_ARG,
+  checkCloneConfigTrusted,
+  filesAreReadable,
+  pinnedLocalGitArgv,
+  readNestedCommits,
+} from '@fleet/work-execution';
 
 import type { CwdProbe, ExtraRootHost, ExtraRootWorktree } from './conductor-extra-root-gc.js';
 
@@ -21,12 +31,14 @@ interface GitResult {
   readonly stdout: string;
 }
 
-function git(args: readonly string[], timeoutMs = GIT_TIMEOUT_MS): Promise<GitResult> {
+/** One pinned git call in a clone or a worktree. */
+function git(path: string, args: readonly string[], timeoutMs = GIT_TIMEOUT_MS): Promise<GitResult> {
+  const [command = 'env', ...rest] = pinnedLocalGitArgv(path, args);
   return new Promise((resolve) => {
     execFile(
-      'git',
-      [...args],
-      { timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' } },
+      command,
+      rest,
+      { timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } },
       (error, stdout) => {
         if (error === null) {
           resolve({ code: 0, stdout });
@@ -140,21 +152,29 @@ export async function isCwdOfLiveProcess(path: string, procRoot = '/proc'): Prom
 
 export function createExtraRootHost(): ExtraRootHost {
   const executor = new LocalExecutor();
+  const isTrusted = async (repository: string): Promise<boolean> =>
+    (await checkCloneConfigTrusted(executor, repository, GIT_TIMEOUT_MS)).outcome === 'trusted';
   return {
     async listWorktrees(repository) {
-      const result = await git(['-C', repository, 'worktree', 'list', '--porcelain']);
+      if (!(await isTrusted(repository))) {
+        return null;
+      }
+      const result = await git(repository, ['worktree', 'list', '--porcelain']);
       return result.code === 0 ? parseWorktreeList(result.stdout) : null;
     },
     async isTrackedClean(path) {
-      const result = await git(['-C', path, 'status', '--porcelain', '--untracked-files=no']);
+      if (!(await filesAreReadable(executor, path, GIT_TIMEOUT_MS))) {
+        return null;
+      }
+      const result = await git(path, ['status', '--porcelain', '--untracked-files=no', STATUS_NESTED_GIT_ARG]);
       return result.code === 0 ? result.stdout.trim() === '' : null;
     },
     async isAncestorOfOriginMain(repository, sha) {
-      const result = await git(['-C', repository, 'merge-base', '--is-ancestor', sha, 'origin/main']);
+      const result = await git(repository, ['merge-base', '--is-ancestor', sha, 'origin/main']);
       return result.code === 0 ? true : result.code === 1 ? false : null;
     },
     async isInRemoteBranch(repository, sha) {
-      const result = await git(['-C', repository, 'branch', '-r', '--contains', sha]);
+      const result = await git(repository, ['branch', '-r', '--contains', sha]);
       if (result.code !== 0) {
         return null;
       }
@@ -169,7 +189,7 @@ export function createExtraRootHost(): ExtraRootHost {
       }
     },
     async readHead(path) {
-      const result = await git(['-C', path, 'rev-parse', 'HEAD']);
+      const result = await git(path, ['rev-parse', 'HEAD']);
       const head = result.stdout.trim();
       return result.code === 0 && /^[0-9a-f]{40,64}$/.test(head) ? head : null;
     },
@@ -179,7 +199,11 @@ export function createExtraRootHost(): ExtraRootHost {
       return readNestedCommits(executor, path);
     },
     async removeWorktree(repository, path) {
-      const result = await git(['-C', repository, 'worktree', 'remove', path], REMOVE_TIMEOUT_MS);
+      // Git reads the files once more before it removes them.
+      if (!(await isTrusted(repository))) {
+        return false;
+      }
+      const result = await git(repository, ['worktree', 'remove', path], REMOVE_TIMEOUT_MS);
       return result.code === 0;
     },
   };
