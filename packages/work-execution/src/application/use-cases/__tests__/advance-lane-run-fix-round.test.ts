@@ -5523,7 +5523,7 @@ describe('a fix round whose seats end on a provider rate limit', () => {
   });
 });
 
-describe('the review step reads the owned paths once across prior serious receipts\', () => {
+describe('the review step reads the owned paths once across prior serious receipts', () => {
   const COMMIT_B = 'b'.repeat(40);
   const COMMIT_C = 'c'.repeat(40);
   const HEAD12_B = 'b'.repeat(12);
