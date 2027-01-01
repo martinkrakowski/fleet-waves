@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 import type { CommandExecutorPort, CommandRunOptions, CommandRunResult } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import { buildClockShiftPreloadSource, FUTURE_CLOCK_OFFSETS, MAX_FUTURE_CLOCK_TEST_FILES, planFutureClockTestGroups, runFutureClockTests } from '../FutureClockTestRun.helper.js';
+import { AS_RECORDED_GIT_ENV_VARS, CLONE_GIT_CONFIG_PINS, CLONE_LOCAL_GIT_ENV_VARS } from '../GitClonePinning.helper.js';
 import { commitFile, git, withLane, type Env } from './lane-repository-fixture.js';
 
 const BASE_COMMIT = 'a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5';
@@ -337,6 +338,32 @@ describe('runFutureClockTests', () => {
     expect(answer).toEqual({ state: 'passed', offsetsRun: FUTURE_CLOCK_OFFSETS.map((offset) => offset.label), filesChecked: 1 });
     expect(executor.calls).toHaveLength(6);
     expect(executor.calls.map((call) => stepOf(call.argv))).toEqual(['diff', 'status', 'fleet-future-clock', 'status', 'fleet-future-clock', 'status']);
+  });
+  it('passes exact argv arrays to the executor for the diff, status and shifted test runs', async () => {
+    const executor = new ScriptedExecutor([changedNames([TEST_FILE]), PASSING_TEST_RUN, PASSING_TEST_RUN]);
+    const answer = await runFutureClockTests({
+      executor, worktreePath: WORKTREE, baseCommit: BASE_COMMIT, headCommit: HEAD_COMMIT, enabled: true,
+      laneFolder: 'worktree', commandTimeoutMs: 30_000,
+    });
+    expect(answer).toEqual({ state: 'passed', offsetsRun: FUTURE_CLOCK_OFFSETS.map((offset) => offset.label), filesChecked: 1 });
+    const gitArgv = (args: readonly string[]) => [
+      'env', ...CLONE_LOCAL_GIT_ENV_VARS, ...AS_RECORDED_GIT_ENV_VARS,
+      'git', '-C', WORKTREE, ...CLONE_GIT_CONFIG_PINS, ...args,
+    ];
+    const statusArgv = gitArgv(['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all']);
+    const shiftedArgv = (preloadSource: string) => [
+      'sh', '-c', expect.any(String), 'fleet-future-clock', WORKTREE, 'packages/sample', preloadSource, '30', './src/clock.test.ts',
+    ];
+    expect(executor.calls.map((call) => call.argv)).toEqual([
+      gitArgv(['diff', '--name-only', '-z', '--no-renames', '--diff-filter=AM', BASE_COMMIT, HEAD_COMMIT]),
+      statusArgv,
+      shiftedArgv(buildClockShiftPreloadSource(FUTURE_CLOCK_OFFSETS[0]!.offsetMs)),
+      statusArgv,
+      shiftedArgv(buildClockShiftPreloadSource(FUTURE_CLOCK_OFFSETS[1]!.offsetMs)),
+      statusArgv,
+    ]);
+    expect(executor.calls[2]?.argv[2]).toContain('NODE_OPTIONS="--import $tmp/clock-shift.mjs"');
+    expect(executor.calls[4]?.argv[2]).toContain('NODE_OPTIONS="--import $tmp/clock-shift.mjs"');
   });
   it('refuses a form of the lane folder it does not know', async () => {
     const executor = new ScriptedExecutor([]);

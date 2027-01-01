@@ -177,11 +177,13 @@ export function LanesClient({
             role="region"
             aria-label="Lanes"
           >
-            {stale && (
-              <p className={styles.staleNote}>
-                Links are disabled while offline.
-              </p>
-            )}
+            <div role="status" aria-live="polite">
+              {stale && (
+                <p className={styles.staleNote}>
+                  Offline, showing the last known lanes. Links are disabled while offline.
+                </p>
+              )}
+            </div>
             {rows.length > 0 ? (
               <ul
                 className={stale ? `${styles.lanes} ${styles.stale}` : styles.lanes}

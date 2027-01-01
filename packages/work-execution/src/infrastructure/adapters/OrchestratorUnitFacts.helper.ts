@@ -491,6 +491,16 @@ function longestFittingName(lanes: readonly OrchestratorUnitFactsLane[], orderId
   return best;
 }
 
+/** Case-insensitive lane-name counts, matching how `orderPrefixMatches` reads order ids. */
+function orderNameCounts(lanes: readonly OrchestratorUnitFactsLane[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const lane of lanes) {
+    const name = lane.lane.toLowerCase();
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  return counts;
+}
+
 /** The longest fitting name owns an order only when that name is unique. */
 function prefixOwnerOf(
   lanes: readonly OrchestratorUnitFactsLane[],
@@ -498,7 +508,7 @@ function prefixOwnerOf(
   orderId: string,
 ): string | null {
   const name = longestFittingName(lanes, orderId);
-  if (name === null || counts.get(name) !== 1) return null;
+  if (name === null || counts.get(name.toLowerCase()) !== 1) return null;
   const owner = lanes.find((lane) => lane.lane === name);
   return owner === undefined ? null : laneKeyOf(owner);
 }
@@ -507,9 +517,8 @@ function prefixOwnerOf(
 function orderOwnerLanes(
   lanes: readonly OrchestratorUnitFactsLane[],
   orders: readonly OrchestratorUnitFactsOrder[],
+  counts: ReadonlyMap<string, number>,
 ): readonly (string | null)[] {
-  const counts = new Map<string, number>();
-  for (const lane of lanes) counts.set(lane.lane, (counts.get(lane.lane) ?? 0) + 1);
   return orders.map((order) => {
     if (order.planRef !== undefined && order.planRef !== null) {
       return strictOwnerOf(lanes, order, order.planRef);
@@ -526,11 +535,11 @@ function ambiguousLaneKeys(
 ): ReadonlySet<string> {
   const keys = new Set<string>();
   for (const lane of lanes) {
-    if (counts.get(lane.lane) === 1) continue;
+    if ((counts.get(lane.lane.toLowerCase()) ?? 0) === 1) continue;
     const unscoped = orders.some(
       (order) =>
         (order.planRef === undefined || order.planRef === null) &&
-        longestFittingName(lanes, order.id) === lane.lane,
+        longestFittingName(lanes, order.id)?.toLowerCase() === lane.lane.toLowerCase(),
     );
     if (unscoped) keys.add(laneKeyOf(lane));
   }
@@ -818,7 +827,8 @@ export async function readUnitFacts(input: OrchestratorUnitFactsInput): Promise<
     const flatBriefNames = flatBriefs.state === 'ok' ? await listBriefNames(flatBriefs.directory.base) : null;
     const dayState = root === null ? null : await dayStateOf(root.base);
     const orders = validOrders(input.approvedOrders) ? input.approvedOrders : null;
-    const ownerships = orders === null ? null : orderOwnerLanes(input.lanes, orders);
+    const lowercaseCounts = orderNameCounts(input.lanes);
+    const ownerships = orders === null ? null : orderOwnerLanes(input.lanes, orders, lowercaseCounts);
     const laneNameCounts = new Map<string, number>();
     for (const lane of input.lanes) laneNameCounts.set(lane.lane, (laneNameCounts.get(lane.lane) ?? 0) + 1);
     const context: ReadContext = {
@@ -831,7 +841,7 @@ export async function readUnitFacts(input: OrchestratorUnitFactsInput): Promise<
       ownerships,
       ambiguousKeys: orders === null
         ? new Set<string>()
-        : ambiguousLaneKeys(input.lanes, orders, laneNameCounts),
+        : ambiguousLaneKeys(input.lanes, orders, lowercaseCounts),
       pullRequestFiles: input.openPullRequestFiles,
       sha256: input.sha256,
     };

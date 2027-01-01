@@ -253,6 +253,11 @@ echo "PID $state"`;
  *
  * The free slots then go to the waiting reviews in the order they were first refused, a new one last; a
  * review whose seat is full is passed over and keeps its place. The caller is granted only its own turn.
+ *
+ * A waiting review whose run does not ask at the moment (a gate runs, the run is parked) takes no slot from one
+ * that does. The modification time of a queue file is the last ask of its review. A pass visits every run once, so
+ * an older review that has not asked since the caller's own last ask is passed over, and keeps its place. A
+ * caller without an earlier ask passes over nobody. A caller that still holds a live ticket keeps its slot.
  */
 const RESERVE_SCRIPT = READ_LINE + TRUSTED_DIR + READ_ENTRY + PID_STATE + String.raw`umask 077
 LC_ALL=C; export LC_ALL
@@ -280,7 +285,7 @@ until mv -fT -- ".$token" lock 2>/dev/null; do
   sleep 0.2
 done
 now=$(date +%s)
-facts=; queued=
+facts=; queued=; mine=
 fact() { facts="$facts$1
 "; }
 for f in ticket-*; do
@@ -289,8 +294,13 @@ for f in ticket-*; do
     [ "$f" != "ticket-$id" ] || full
     fact "A 0 $f -"
   elif [ $((now - at)) -gt "$tsecs" ]; then rm -f -- "$f"
-  elif [ "$who" != "$id" ]; then fact "A 0 $who $seat_of"; fi
+  elif [ "$who" != "$id" ]; then fact "A 0 $who $seat_of"
+  else mine=yes; fi
 done
+# asked FILE sets last to the time of the last ask, or to now when it cannot be read.
+asked() { last=$(stat -c %Y -- "$1" 2>/dev/null); case $last in ''|*[!0-9]*) last=$now;; esac; }
+before=0
+if [ -f "queue-$id" ] && [ ! -L "queue-$id" ]; then asked "queue-$id"; before=$last; fi
 # Sets held to yes unless the job of directory $1 is known to have ended. Its process decides, not its exit record.
 job_held() {
   held=yes
@@ -318,7 +328,7 @@ for f in queue-*; do
   if [ ! -e "$f" ] && [ ! -L "$f" ]; then continue; fi
   if ! entry "$f" || [ "queue-$who" != "$f" ]; then fact "A 0 $f -"
   elif [ $((now - at)) -gt "$qsecs" ] || [ -d "$root/$who" ]; then rm -f -- "$f"
-  else
+  elif asked "$f"; [ "$who" = "$id" ] || [ "$last" -ge "$before" ]; then
     fact "B $at $who $seat_of"
     if [ "$who" = "$id" ]; then queued=yes; fi
   fi
@@ -327,6 +337,7 @@ done
 turn=$(printf %s "$facts" | sort -k1,1 -k2,2n -k3,3 | awk -v id="$id" -v max="$max" -v per="$per" '
   $1 == "A" { if (!($3 in seen)) { seen[$3] = 1; used++; of[$4]++ } next }
   used < max && of[$4] < per { used++; of[$4]++; if ($3 == id) print "yes" }')
+if [ -n "$mine" ]; then turn=yes; fi
 [ -d "lock/$token" ] || full
 note() { printf '%s %s %s\n' "$now" "$seat" "$id" > ".$1" && mv -f -- ".$1" "$1"; }
 if [ "$turn" = yes ]; then
@@ -335,7 +346,8 @@ if [ "$turn" = yes ]; then
   echo RESERVED
   exit 0
 fi
-if [ -z "$queued" ] && [ ! -e "queue-$id" ] && [ ! -L "queue-$id" ]; then note "queue-$id" 2>/dev/null; fi
+if [ -z "$queued" ] && [ ! -e "queue-$id" ] && [ ! -L "queue-$id" ]; then note "queue-$id" 2>/dev/null
+elif [ -f "queue-$id" ] && [ ! -L "queue-$id" ]; then touch -c -- "queue-$id" 2>/dev/null; fi
 full`;
 
 export function formatReviewJobExit(exit: ReviewJobExit): string {

@@ -1,4 +1,5 @@
 /** The `act prepare` and `act dispatch` steps of AdvanceLaneRunUseCase (AL-1). */
+import { isNewModelWorkHeld } from '../conductor-halt-scope.js';
 import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { DispatchAttemptResult } from '../../ports/in/DispatchAttemptPort.in-port.js';
 import { AttemptRevisionConflictError } from '../../ports/out/AttemptRepositoryPort.out-port.js';
@@ -803,6 +804,9 @@ export async function performDispatch(ctx: AdvanceStepContext,
   decision: Extract<LaneRunDecision, { kind: 'act' }>,
   request: AdvanceLaneRunRequest,
 ): Promise<AdvanceLaneRunResult> {
+  if (await isNewModelWorkHeld(request)) {
+    return { outcome: 'waiting', reason: 'halted' };
+  }
   const facts = gathered.facts;
   const ceiling = await ceilingPark(ctx, record, gathered, request);
   if (ceiling !== null) {

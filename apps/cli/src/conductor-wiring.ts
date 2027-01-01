@@ -66,6 +66,7 @@ import { isSameModelFamily, underlyingModelFamily, EvidenceArchiveAdapter } from
 import { baseBranchCiQuestion } from './base-branch-ci.js';
 import { createDryRunFakes } from './conductor-dry-run.js';
 import { createWaitingStartStep } from './conductor-waiting-starts.js';
+import { creditFloorHaltScope } from './conductor-halt-new-work.js';
 import { seatHealthStepOf } from './conductor-seat-health.js';
 import { isSafeCreditProxyUrl } from './credit-proxy.js';
 import { ConductorPassOutcomeStore, passOutcomeStoreOf } from './conductor-pass-outcomes.js';
@@ -894,6 +895,7 @@ export function buildLiveConductorDriver(
               readCredit: creditFloor.readCredit,
               ...(creditFloor.configError === undefined ? {} : { configError: creditFloor.configError }),
               ...(creditFloor.warnUsd === undefined ? {} : { warning: creditWarningOf(runtime, creditFloor.warnUsd) }),
+              ...creditFloorHaltScope(),
               unusableReadings: creditFloorUnusableCount(options.stateDir),
               setHalt: conductor.halt,
               recordAttentionItem: (body, actor) => conductor.recordAttentionItem(body, actor),
