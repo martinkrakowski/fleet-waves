@@ -18,6 +18,7 @@ import {
   parseLaneRunKey,
 } from './lane-run-keys.js';
 import { CHECKS_DID_NOT_FINISH, PR_MERGE_CONFLICT } from './park-label.js';
+import type { LaneRunJournalEntryRecord } from './lane-run-journal.js';
 import type { ParkDetailCode } from './park-label.js';
 import { ciUnreadableExhausted, ciWaitLimitReached, LANE_RUN_KEY_HEAD_RULE, LANE_RUN_MAX_ROUND, laneRunFixRoundLimitOf } from './lane-run-records.js';
 import type {
@@ -473,8 +474,10 @@ export interface LaneRunFacts {
     readonly baseRef?: string;
     /** The forge's conflict answer at this exact PR head; absent reads as unknown, never as a conflict. */
     readonly conflicted?: boolean;
-    /** Two reads of this pass agreed on the conflict at the lane head, and the merge queue holds no entry for it. */
+    /** Two reads of this pass agreed on the conflict at the lane head, and the merge queue never had it. */
     readonly prConflictConfirmed?: boolean;
+    /** Set after a conflict park when the PR left the lane head and the queue has no row for that lane head; `unknown`: the queue could not be read. */
+    readonly solvedByOtherHead?: 'yes' | 'unknown';
     readonly containsLaneHead: boolean;
     /**
      * REM-MERGEDRUN: the forge confirmed by a read of this PR, at the run's own branch and base, that it merged.
@@ -557,28 +560,89 @@ export type LaneRunDecision =
 
 const WAIT_FACTS_INCONSISTENT: LaneRunDecision = { kind: 'wait', reason: 'facts-inconsistent' };
 
-/** What the merge queue holds for the run's pull request at its head: a live or merged entry, nothing, or no readable answer. */
-export type MergeQueueEntryForHead = 'standing' | 'none' | 'unreadable';
+/** What the merge queue holds for the run's pull request at its head: a row in any state, no row, or no readable answer. */
+export type MergeQueueRowForHead = 'row' | 'none' | 'unreadable';
+
+/** What the journal says of the hand-off of one head to the merge queue, in any round. */
+export type MergeEnqueueState = 'none' | 'open' | 'ambiguous' | 'refused' | 'overtaken' | 'answered';
 
 /**
- * Whether a merge conflict of the head may be confirmed and parked. Only an entry that stands in the
- * merge queue for this head forbids it; what the journal says of the enqueue intent does not:
- *
- * | enqueue intent                                       | entry stands | no entry | unreadable |
- * | ---------------------------------------------------- | ------------ | -------- | ---------- |
- * | none, recorded, refused, overtaken, ambiguous        | no           | yes      | no         |
- * | settled: dropped or held                             | no           | yes      | no         |
- * | settled: merged (the forge read lags behind)         | no           | no       | no         |
+ * The hand-off state of `head12`: `answered` once the queue merged, dropped or held it, else what the last entry of
+ * its `merge-enqueue` keys says. `open` is an intent without any result. Pure; never throws.
  */
-export function mayConfirmMergeConflict(enqueue: LaneRunMergeEnqueueFact, entry: MergeQueueEntryForHead): boolean {
-  return entry === 'none' && enqueue !== 'merged';
+export function mergeEnqueueStateOf(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  head12: string | null,
+): MergeEnqueueState {
+  let state: MergeEnqueueState = 'none';
+  for (const entry of entries) {
+    const key = entry.runId === runId && entry.key !== null ? parseLaneRunKey(entry.key) : null;
+    if (key?.kind !== 'merge-enqueue' || key.head12 !== head12) {
+      continue;
+    }
+    if (entry.kind === 'intent') {
+      state = 'open';
+    } else if (entry.kind === 'result') {
+      if (entry.outcome === 'ambiguous' || entry.outcome === 'uncertain') {
+        state = 'ambiguous';
+      } else if (entry.outcome === 'overtaken') {
+        state = 'overtaken';
+      } else if (entry.reasonCode === 'merge-enqueue-refused') {
+        state = 'refused';
+      } else {
+        return 'answered';
+      }
+    }
+  }
+  return state;
 }
 
-/** The park of an open pull request whose conflict this pass confirmed, or null. Before any step of the merge tail. */
-function mergeConflictPark(facts: LaneRunFacts): LaneRunDecision | null {
-  return facts.state === 'merging' && facts.pr?.state === 'open' && facts.pr.prConflictConfirmed === true && !facts.merge.oneWayDoor
-    ? { kind: 'park', reason: 'branch-behind', qualifier: null, parkedFrom: facts.state, detail: PR_MERGE_CONFLICT }
-    : null;
+/**
+ * Whether a merge conflict of the head may be confirmed and parked: only while the queue never had the head.
+ *
+ * | hand-off of this head                  | a row in any state | no row | unreadable |
+ * | -------------------------------------- | ------------------ | ------ | ---------- |
+ * | none, open, refused, overtaken         | no                 | yes    | no         |
+ * | ambiguous (a resume spends its key)    | no                 | no     | no         |
+ * | answered: merged, dropped or held      | no                 | no     | no         |
+ */
+export function mayConfirmMergeConflict(enqueue: MergeEnqueueState, row: MergeQueueRowForHead): boolean {
+  return row === 'none' && enqueue !== 'ambiguous' && enqueue !== 'answered';
+}
+
+/** Whether the run parked for a merge conflict at its current lane head: a new lane head is gated again first. Pure. */
+export function parkedForConflictAtLaneHead(entries: readonly LaneRunJournalEntryRecord[], runId: string): boolean {
+  let parked = false;
+  for (const entry of entries) {
+    if (entry.runId !== runId) {
+      continue;
+    }
+    if (entry.kind === 'conduct' && (entry.state === 'gating' || entry.state === 'fixing')) {
+      parked = false;
+    } else if (entry.kind === 'result' && entry.reasonCode === 'park-labelled' && entry.detail === PR_MERGE_CONFLICT) {
+      parked = true;
+    }
+  }
+  return parked;
+}
+
+/**
+ * The answer for an open pull request whose conflict this pass confirmed, or whose conflict was solved by a head the
+ * run never reviewed, or null. Before any step of the merge tail, so the old head is never handed to the queue.
+ */
+function mergeConflictDecision(facts: LaneRunFacts): LaneRunDecision | null {
+  if (facts.state !== 'merging' || facts.pr?.state !== 'open' || facts.merge.oneWayDoor) {
+    return null;
+  }
+  const park = { kind: 'park', reason: 'branch-behind', qualifier: null, parkedFrom: facts.state } as const;
+  if (facts.pr.prConflictConfirmed === true) {
+    return { ...park, detail: PR_MERGE_CONFLICT };
+  }
+  if (facts.pr.solvedByOtherHead === undefined) {
+    return null;
+  }
+  return facts.pr.solvedByOtherHead === 'yes' ? park : { kind: 'wait', reason: 'merge-train' };
 }
 
 /**
@@ -1806,7 +1870,7 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
       return park('one-way-door', null);
     }
     // An open PR in confirmed conflict at the lane head parks before premerge or merge-enqueue.
-    const conflict = mergeConflictPark(facts);
+    const conflict = mergeConflictDecision(facts);
     if (conflict !== null) {
       return conflict;
     }
@@ -2007,11 +2071,12 @@ export function evaluateGlobalLaneRunGuards(
       return { kind: 'abandon-gate', key: facts.pendingIntent.key, cause: 'review-failed' };
     }
 
-    // An open `merge-enqueue` intent the queue holds no entry for would enqueue the conflicted head again (unread) or
-    // park without the cause (ambiguous): the confirmed conflict parks first. The intent stays open, and while that park
-    // stands no pass enqueues the head; a merged PR has already left above.
-    if (facts.pendingIntent?.step === 'merge-enqueue' && facts.stopMode === null && !facts.halted) {
-      const conflict = mergeConflictPark(facts);
+    // An open `merge-enqueue` intent whose row never reached the queue would enqueue the conflicted head again: the
+    // confirmed conflict parks first. The intent stays open, so a resumed run enqueues the head once the conflict is
+    // gone, and while that park stands no pass enqueues it; a merged PR has already left above. An intent of an
+    // earlier lane head is left to the reconcile, which closes it.
+    if (facts.pendingIntent?.step === 'merge-enqueue' && facts.head12 === facts.acceptedHead12 && facts.stopMode === null && !facts.halted) {
+      const conflict = mergeConflictDecision(facts);
       if (conflict !== null) {
         return conflict;
       }

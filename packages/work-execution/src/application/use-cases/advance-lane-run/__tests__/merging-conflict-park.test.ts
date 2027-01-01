@@ -2,8 +2,8 @@
  * A conflicted open PR in `merging` parks `branch-behind` with detail
  * `pr-merge-conflict` only when two reads in the same pass agree it is conflicted
  * at the exact lane head, before `premerge` or `merge-enqueue`. One unconfirmed
- * read, an unknown or false conflict state, a different head, or an entry that
- * stands in the merge queue for the head keeps the other rules. All stores are in-memory.
+ * read, an unknown or false conflict state, a different head, or a head the
+ * merge queue has ever had keeps the other rules. All stores are in-memory.
  */
 
 import { describe, expect, it } from 'vitest';
@@ -14,13 +14,14 @@ import type { LaneRunRecord } from '../../../../domain/lane-run-records.js';
 import { laneRunMergeEnqueueKey, laneRunPremergeKey } from '../../../../domain/lane-run-keys.js';
 import type { LaneRunJournalOutcome } from '../../../../domain/lane-run-journal.js';
 import type { LaneRunResultReasonCode } from '../../../../domain/lane-run-step-facts.js';
-import { mayConfirmMergeConflict } from '../../../../domain/lane-run-decider.js';
+import { mayConfirmMergeConflict, mergeEnqueueStateOf } from '../../../../domain/lane-run-decider.js';
 import type { LaneRunParkRequest } from '../../../ports/out/LaneRunParkNoticePort.out-port.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../../domain/lane-run-step-facts.js';
 import type { MergeQueueEntryRecord } from '../../../../domain/merge-queue-records.js';
 import type { PullRequestRef, PullRequestSnapshot, ReadPullRequestResult } from '../../../ports/out/ForgeReadPort.out-port.js';
 import type { AdvanceLaneRunDependencies } from '../../AdvanceLaneRunUseCase.use-case.js';
 import { AdvanceLaneRunUseCase } from '../../AdvanceLaneRunUseCase.use-case.js';
+import { ResumeLaneRunUseCase } from '../../ResumeLaneRunUseCase.use-case.js';
 import { LaneRunRepositoryAdapter } from '../../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { AttemptRepositoryAdapter } from '../../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
@@ -180,6 +181,8 @@ interface RigOptions {
   readonly enqueue?: EnqueueState;
   /** What the merge queue holds; absent: an empty queue. */
   readonly queue?: readonly MergeQueueEntryRecord[] | 'unreadable' | 'malformed' | 'not-wired';
+  /** When true, the merge queue takes an enqueued head; else it answers that it is full. */
+  readonly queueAccepts?: boolean;
   /** When true, every park notice request is recorded. */
   readonly notices?: LaneRunParkRequest[];
   /** The run's recorded PR number, or null to read by branch ref. */
@@ -194,6 +197,12 @@ interface Rig {
   readonly premergePosts: unknown[];
   readonly enqueues: unknown[];
   readonly detailOf: () => Promise<string | null>;
+  /** Every later read of the pull request gives this answer. */
+  answer(step: ReadStep): void;
+  /** The lane collects a new head. */
+  collect(headCommit: string): Promise<void>;
+  /** An operator's resume, requested and applied. */
+  resume(): Promise<void>;
   advance(): Promise<unknown>;
 }
 
@@ -223,7 +232,8 @@ function builtKey(result: { readonly ok: boolean; readonly key?: string }): stri
 }
 
 async function makeRig(options: RigOptions = {}): Promise<Rig> {
-  const answers = options.answers ?? [{ kind: 'found', conflicted: true }];
+  let answers = options.answers ?? [{ kind: 'found', conflicted: true }];
+  const taken: MergeQueueEntryRecord[] = [];
   const runRepo = new LaneRunRepositoryAdapter();
   const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const attemptRepo = new AttemptRepositoryAdapter();
@@ -309,6 +319,11 @@ async function makeRig(options: RigOptions = {}): Promise<Rig> {
     enqueueMerge: {
       enqueue: async (request) => {
         enqueues.push(request);
+        if (options.queueAccepts === true) {
+          const entry = queueEntry({ entryId: request.entryId, headOid: request.headOid });
+          taken.push(entry);
+          return { outcome: 'created', entries: [...taken], record: entry };
+        }
         return { outcome: 'refused', reason: 'queue-full' };
       },
     },
@@ -322,7 +337,7 @@ async function makeRig(options: RigOptions = {}): Promise<Rig> {
               }
               return options.queue === 'malformed'
                 ? [{ entryId: ENTRY_ID } as unknown as MergeQueueEntryRecord]
-                : options.queue === 'not-wired' ? [] : options.queue ?? [];
+                : options.queue === 'not-wired' ? [] : [...(options.queue ?? []), ...taken];
             },
           },
         }),
@@ -371,6 +386,20 @@ async function makeRig(options: RigOptions = {}): Promise<Rig> {
     detailOf: async () => {
       const entries = await runJournal.listForRun(RUN_ID);
       return entries.find((entry) => entry.kind === 'result' && entry.reasonCode === 'park-labelled')?.detail ?? null;
+    },
+    answer: (step) => {
+      answers = [step];
+      reads = 0;
+    },
+    collect: async (headCommit) => {
+      await attemptRepo.saveAttempt({ ...attemptFixture(), revision: 1, artifacts: { ...COLLECTED_ARTIFACTS, headCommit, commitsSinceBase: [headCommit] } });
+    },
+    resume: async () => {
+      const resume = new ResumeLaneRunUseCase({ runRepo, runJournal, newUlid });
+      const requested = await resume.requestResume({ runId: RUN_ID, via: 'cli', entryId: newUlid(), nowIso: LATER });
+      expect(requested.outcome).toBe('resume-recorded');
+      const applied = await resume.applyPendingResume({ runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, nowIso: LATER });
+      expect(applied).toMatchObject({ outcome: 'resumed', to: 'merging' });
     },
     advance: () =>
       new AdvanceLaneRunUseCase(deps).advanceLaneRun({
@@ -510,57 +539,163 @@ describe('merging conflict park', () => {
     expect(await unconfirmed.detailOf()).toBeNull();
   });
 
-  const ENQUEUE_STATES = [undefined, ...(Object.keys(ENQUEUE_RESULTS) as EnqueueState[])];
-  const NO_ENTRY: readonly (readonly [string, RigOptions['queue']])[] = [
-    ['an empty queue', []],
-    ['only dropped and superseded rows', [queueEntry({ state: 'dropped', reason: 'conflict' }), queueEntry({ state: 'superseded' })]],
-    ['an entry for another head', [queueEntry({ headOid: OTHER_COMMIT })]],
-    ['an entry for another pull request', [queueEntry({ pullRequest: 8 })]],
-    ['an entry of another repository', [queueEntry({ repository: { owner: 'owner-example', repo: 'other-example' } })]],
-  ];
-  const ENTRY_OR_UNKNOWN: readonly (readonly [string, RigOptions['queue']])[] = [
-    ['a queued entry', [queueEntry()]],
-    ['an entry being merged', [queueEntry({ state: 'merging' })]],
-    ['a held entry', [queueEntry({ state: 'parked', reason: 'veto-hold' })]],
-    ['a merged entry', [queueEntry({ state: 'merged' })]],
-    ['an entry beside a dropped one', [queueEntry(), queueEntry({ state: 'dropped' })]],
-    ['a queue that cannot be read', 'unreadable'],
-    ['a row that cannot be read', 'malformed'],
+  const PARKED_CONFLICT = { outcome: 'parked', reason: 'branch-behind', qualifier: null };
+  const IN_QUEUE = { outcome: 'waiting', reason: 'merge-train' };
+  const REFUSED = { outcome: 'parked', reason: 'step-refused', qualifier: 'merge-enqueue' };
+  const FIX_ROUND = { outcome: 'entered', state: 'fixing' };
+  const AMBIGUOUS = { outcome: 'parked', reason: 'ambiguous', qualifier: 'merge-enqueue' };
+  const settled = (reasonCode: string, detail: string | null) => ({ outcome: 'acted', step: 'merge-enqueue', reasonCode, detail });
+
+  /** No row of this pull request at this head. */
+  const NO_ROW = {
+    'an empty queue': [],
+    'an entry for another head': [queueEntry({ headOid: OTHER_COMMIT })],
+    'an entry for another pull request': [queueEntry({ pullRequest: 8 })],
+    'an entry of another repository': [queueEntry({ repository: { owner: 'owner-example', repo: 'other-example' } })],
+  } as const;
+  /** A row of this head in any state, or a queue that cannot be read. */
+  const ROW_OR_UNKNOWN = {
+    queued: [queueEntry()],
+    merging: [queueEntry({ state: 'merging' })],
+    held: [queueEntry({ state: 'parked', reason: 'veto-hold' })],
+    merged: [queueEntry({ state: 'merged' })],
+    dropped: [queueEntry({ state: 'dropped', reason: 'conflict' })],
+    superseded: [queueEntry({ state: 'superseded' })],
+    'queue unreadable': 'unreadable',
+    'row unreadable': 'malformed',
+  } as const;
+  type QueueState = keyof typeof ROW_OR_UNKNOWN;
+
+  /** The outcome of each enqueue intent without a row, and with each queue state; a single outcome holds for all of them. */
+  const TABLE: readonly {
+    readonly enqueue: EnqueueState | 'none';
+    readonly noRow: object;
+    readonly others: object;
+    readonly except?: Partial<Record<QueueState, object>>;
+  }[] = [
+    { enqueue: 'none', noRow: PARKED_CONFLICT, others: IN_QUEUE },
+    {
+      enqueue: 'recorded', noRow: PARKED_CONFLICT, others: IN_QUEUE,
+      except: {
+        held: settled('merge-held', 'veto-hold'),
+        merged: settled('merged', null),
+        dropped: settled('merge-dropped', 'conflict'),
+      },
+    },
+    { enqueue: 'refused', noRow: PARKED_CONFLICT, others: REFUSED },
+    { enqueue: 'overtaken', noRow: PARKED_CONFLICT, others: REFUSED },
+    { enqueue: 'ambiguous', noRow: AMBIGUOUS, others: AMBIGUOUS },
+    { enqueue: 'uncertain', noRow: AMBIGUOUS, others: AMBIGUOUS },
+    { enqueue: 'dropped for a fix round', noRow: FIX_ROUND, others: FIX_ROUND },
+    { enqueue: 'dropped for good', noRow: REFUSED, others: REFUSED },
+    { enqueue: 'held', noRow: { outcome: 'parked', reason: 'owner-merge' }, others: { outcome: 'parked', reason: 'owner-merge' } },
+    { enqueue: 'merged', noRow: { outcome: 'waiting', reason: 'facts-inconsistent' }, others: { outcome: 'waiting', reason: 'facts-inconsistent' } },
   ];
 
-  for (const enqueue of ENQUEUE_STATES) {
-    const may = enqueue !== 'merged';
-    it(`${may ? 'parks' : 'never parks'} the conflict without an entry in the queue, enqueue intent: ${enqueue ?? 'none'}`, async () => {
-      for (const [name, queue] of NO_ENTRY) {
-        const rig = await makeRig({ premergePosted: true, enqueue, queue, answers: [CONFLICTED] });
-        const result = await rig.advance();
-        expect(rig.reads, name).toBe(may ? 2 : 1);
-        expect(await rig.detailOf(), name).toBe(may ? 'pr-merge-conflict' : null);
+  it('the table names every enqueue state', () => {
+    expect(TABLE.map((row) => row.enqueue)).toEqual(['none', ...Object.keys(ENQUEUE_RESULTS)]);
+  });
+
+  for (const { enqueue, noRow, others, except } of TABLE) {
+    const options = { premergePosted: true, answers: [CONFLICTED], ...(enqueue === 'none' ? {} : { enqueue }) };
+    const parks = noRow === PARKED_CONFLICT;
+    it(`${parks ? 'parks the conflict' : 'keeps the other rules'} without a row for the head, enqueue intent: ${enqueue}`, async () => {
+      for (const [name, queue] of Object.entries(NO_ROW)) {
+        const rig = await makeRig({ ...options, queue });
+        expect(await rig.advance(), name).toMatchObject(noRow);
+        expect(rig.reads, name).toBe(parks ? 2 : 1);
+        expect(await rig.detailOf(), name).toBe(parks ? 'pr-merge-conflict' : null);
         expect(rig.enqueues, name).toEqual([]);
-        if (may) {
-          expect(result, name).toMatchObject({ outcome: 'parked', reason: 'branch-behind', qualifier: null });
-        }
       }
     });
 
-    it(`leaves the conflict alone when an entry stands or the queue is unknown, enqueue intent: ${enqueue ?? 'none'}`, async () => {
-      for (const [name, queue] of ENTRY_OR_UNKNOWN) {
-        const rig = await makeRig({ premergePosted: true, enqueue, queue, answers: [CONFLICTED] });
-        expect(await rig.advance(), name).not.toMatchObject({ reason: 'branch-behind' });
+    it(`keeps the other rules with a row for the head or an unknown queue, enqueue intent: ${enqueue}`, async () => {
+      for (const name of Object.keys(ROW_OR_UNKNOWN) as QueueState[]) {
+        const rig = await makeRig({ ...options, queue: ROW_OR_UNKNOWN[name] });
+        expect(await rig.advance(), name).toMatchObject(except?.[name] ?? others);
         expect(rig.reads, name).toBe(1);
         expect(await rig.detailOf(), name).toBeNull();
       }
     });
   }
 
-  it('answers the whole table of enqueue facts and queue answers', () => {
-    const facts = ['none', 'stuck', 'dropped-fixable', 'held', 'merged'] as const;
-    expect(facts.map((fact) => mayConfirmMergeConflict(fact, 'none'))).toEqual([true, true, true, true, false]);
-    for (const fact of facts) {
-      expect(mayConfirmMergeConflict(fact, 'standing'), fact).toBe(false);
-      expect(mayConfirmMergeConflict(fact, 'unreadable'), fact).toBe(false);
+  it('allows the confirmation only for a head the queue never had', () => {
+    const states = ['none', 'open', 'refused', 'overtaken', 'ambiguous', 'answered'] as const;
+    expect(states.map((state) => mayConfirmMergeConflict(state, 'none'))).toEqual([true, true, true, true, false, false]);
+    for (const state of states) {
+      expect(mayConfirmMergeConflict(state, 'row'), state).toBe(false);
+      expect(mayConfirmMergeConflict(state, 'unreadable'), state).toBe(false);
     }
   });
+
+  it('a drop of the head in an earlier round still counts, another head does not', () => {
+    const key = builtKey(laneRunMergeEnqueueKey(RUN_ID, 0, HEAD12));
+    const later = builtKey(laneRunMergeEnqueueKey(RUN_ID, 1, HEAD12));
+    const entries = [
+      laneRunIntentEntry('01JB0000000000000000000081', RUN_ID, key, ENTRY_ID, NOW),
+      laneRunResultEntry('01JB0000000000000000000082', RUN_ID, key, 'completed', 'merge-dropped', NOW, 'conflict'),
+      laneRunIntentEntry('01JB0000000000000000000083', RUN_ID, later, ENTRY_ID, NOW),
+    ];
+    expect(mergeEnqueueStateOf(entries, RUN_ID, HEAD12)).toBe('answered');
+    expect(mergeEnqueueStateOf(entries, RUN_ID, OTHER_COMMIT.slice(0, 12))).toBe('none');
+  });
+
+  for (const enqueue of [undefined, 'recorded'] as const) {
+    const name = enqueue === undefined ? 'no enqueue intent' : 'an open enqueue intent';
+    it(`enqueues the same head exactly once after the conflict is solved and the run resumed, with ${name}`, async () => {
+      const rig = await makeRig({ premergePosted: true, enqueue, queueAccepts: true });
+      expect(await rig.advance()).toMatchObject(PARKED_CONFLICT);
+      rig.answer({ kind: 'found', conflicted: false });
+      await rig.resume();
+      for (let pass = 0; pass < 3; pass += 1) {
+        expect(await rig.advance()).toMatchObject(IN_QUEUE);
+      }
+      expect(rig.enqueues).toHaveLength(1);
+      expect(rig.enqueues[0]).toMatchObject({ headOid: COMMIT });
+    });
+
+    it(`never enqueues the old head when the lane has a new one after the resume, with ${name}`, async () => {
+      const rig = await makeRig({ premergePosted: true, enqueue, queueAccepts: true });
+      expect(await rig.advance()).toMatchObject(PARKED_CONFLICT);
+      rig.answer({ kind: 'found', conflicted: false, headSha: OTHER_COMMIT });
+      await rig.collect(OTHER_COMMIT);
+      await rig.resume();
+      const results: unknown[] = [];
+      for (let pass = 0; pass < 2; pass += 1) {
+        results.push(await rig.advance());
+      }
+      expect(results).toContainEqual(expect.objectContaining({ outcome: 'entered', state: 'gating' }));
+      expect(rig.enqueues).toEqual([]);
+    });
+
+    it(`gates a new lane head that the pull request does not have yet after the resume, with ${name}`, async () => {
+      const rig = await makeRig({ premergePosted: true, enqueue, queueAccepts: true });
+      expect(await rig.advance()).toMatchObject(PARKED_CONFLICT);
+      await rig.collect(OTHER_COMMIT);
+      await rig.resume();
+      const results = [await rig.advance(), await rig.advance()];
+      expect(results).toContainEqual(expect.objectContaining({ outcome: 'entered', state: 'gating' }));
+      expect(rig.enqueues).toEqual([]);
+    });
+
+    it(`never enqueues the old head when only the pull request has a new one after the resume, with ${name}`, async () => {
+      const rig = await makeRig({ premergePosted: true, enqueue, queueAccepts: true });
+      expect(await rig.advance()).toMatchObject(PARKED_CONFLICT);
+      rig.answer({ kind: 'found', conflicted: false, headSha: OTHER_COMMIT });
+      await rig.resume();
+      expect(await rig.advance()).toMatchObject(PARKED_CONFLICT);
+      expect(await rig.advance()).toMatchObject({ outcome: 'waiting', reason: 'parked' });
+      expect(rig.enqueues).toEqual([]);
+    });
+
+    it(`ends merged when the pull request is merged while the run is parked, with ${name}`, async () => {
+      const rig = await makeRig({ premergePosted: true, enqueue, queueAccepts: true });
+      expect(await rig.advance()).toMatchObject(PARKED_CONFLICT);
+      rig.answer({ kind: 'found', state: 'merged' });
+      expect(await rig.advance()).toMatchObject({ outcome: 'entered', state: 'merged' });
+      expect(rig.enqueues).toEqual([]);
+    });
+  }
 
   it('parks the conflict where no merge queue is wired', async () => {
     const rig = await makeRig({ premergePosted: true, queue: 'not-wired', answers: [CONFLICTED] });

@@ -18,12 +18,11 @@ import { head12Of, LANE_RUN_MAX_RETRY, parseLaneRunKey } from '../../../domain/l
 import type { LaneRunPrBodyFrozen, LaneRunCarriedMinor, LaneRunFollowUpCount, RenderPrBodyInput, RenderPrBodyResult } from '../../../domain/lane-run-pr-body.js';
 import { renderPrBody } from '../../../domain/lane-run-pr-body.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
-import type { LaneRunDecision, MergeQueueEntryForHead } from '../../../domain/lane-run-decider.js';
-import { mayConfirmMergeConflict } from '../../../domain/lane-run-decider.js';
+import type { LaneRunDecision, MergeQueueRowForHead } from '../../../domain/lane-run-decider.js';
+import { mayConfirmMergeConflict, mergeEnqueueStateOf, parkedForConflictAtLaneHead } from '../../../domain/lane-run-decider.js';
 import { decideStoredReviewOutcome } from '../../../domain/stored-review-outcome.js';
 import { gitFolderChangeDetail, isGitFolderChangeDetail } from '../../../domain/git-folder-change.js';
 import { laneRunMergeEnqueueFact } from '../../../domain/lane-run-step-facts.js';
-import type { LaneRunMergeEnqueueFact } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { preMergeOutcomeOf } from '../../../domain/pre-merge-outcome.js';
@@ -109,8 +108,10 @@ export interface AcceptanceFacts {
     readonly baseRef?: string;
     /** The forge's conflict answer at this exact PR head; absent reads as unknown, never as a conflict. */
     readonly conflicted?: boolean;
-    /** Two reads of this pass agreed on the conflict at the lane head, and the merge queue holds no entry for it. */
+    /** Two reads of this pass agreed on the conflict at the lane head, and the merge queue never had it. */
     readonly prConflictConfirmed?: boolean;
+    /** Set after a conflict park when the PR left the lane head and the queue has no row for that lane head; `unknown`: the queue could not be read. */
+    readonly solvedByOtherHead?: 'yes' | 'unknown';
     readonly containsLaneHead: boolean;
     /** REM-MERGEDRUN: the forge confirmed this PR merged by a read at the run's own branch and base. */
     readonly mergedConfirmed?: boolean;
@@ -800,28 +801,28 @@ async function prFactOf(
 /** How long the queue read before a conflict confirmation may take, from the pass's own clock. */
 const QUEUE_READ_BUDGET_MS = 60_000;
 
-/** The fields of one queue row that decide whether it stands for this head; null when the row cannot be read. */
-function queueRowOf(raw: unknown): { readonly repository: unknown; readonly pullRequest: number; readonly headOid: string; readonly state: string } | null {
+/** The fields of one queue row that decide whether it is for this head; null when the row cannot be read. */
+function queueRowOf(raw: unknown): { readonly repository: unknown; readonly pullRequest: number; readonly headOid: string } | null {
   if (typeof raw !== 'object' || raw === null) {
     return null;
   }
-  const { repository, pullRequest, headOid, state } = raw as Record<string, unknown>;
+  const { repository, pullRequest, headOid } = raw as Record<string, unknown>;
   return typeof repository === 'object' && repository !== null &&
-    typeof pullRequest === 'number' && typeof headOid === 'string' && typeof state === 'string'
-    ? { repository, pullRequest, headOid, state }
+    typeof pullRequest === 'number' && typeof headOid === 'string'
+    ? { repository, pullRequest, headOid }
     : null;
 }
 
 /**
- * What the merge queue holds for this pull request at this head. Dropped and superseded rows are
- * history, not entries. A queue that is not wired holds nothing; one that cannot be read, or a row
+ * What the merge queue holds for this pull request at this head. A row counts in
+ * any state, a dropped one included: the queue had the head then. A queue that is not wired holds nothing; one that cannot be read, or a row
  * that cannot be told apart, answers `unreadable`. Never throws.
  */
-async function queueEntryForHeadOf(
+async function queueRowForHeadOf(
   ctx: AdvanceStepContext,
   pullRequest: number,
   headSha: string,
-): Promise<MergeQueueEntryForHead> {
+): Promise<MergeQueueRowForHead> {
   const { mergeQueue, forgeRepository } = ctx.deps;
   if (mergeQueue === undefined) {
     return 'none';
@@ -836,17 +837,14 @@ async function queueEntryForHeadOf(
     if (!Array.isArray(rows)) {
       return 'unreadable';
     }
-    let found: MergeQueueEntryForHead = 'none';
+    let found: MergeQueueRowForHead = 'none';
     for (const raw of rows) {
       const row = queueRowOf(raw);
       if (row === null) {
         return 'unreadable';
       }
-      if (row.pullRequest !== pullRequest || row.headOid !== headSha || !sameRepositoryRef(row.repository, forgeRepository)) {
-        continue;
-      }
-      if (row.state !== 'dropped' && row.state !== 'superseded') {
-        found = 'standing';
+      if (row.pullRequest === pullRequest && row.headOid === headSha && sameRepositoryRef(row.repository, forgeRepository)) {
+        found = 'row';
       }
     }
     return found;
@@ -866,7 +864,8 @@ async function queueEntryForHeadOf(
  */
 async function confirmPrConflictOf(
   ctx: AdvanceStepContext,
-  enqueue: LaneRunMergeEnqueueFact,
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
   forge: ForgeReadPort,
   ref: PullRequestRef,
   pr: AcceptanceFacts['pr'],
@@ -876,16 +875,21 @@ async function confirmPrConflictOf(
   ancestry: ForgeAncestryPort | undefined,
   expectedBaseBranch: string,
 ): Promise<AcceptanceFacts['pr']> {
-  if (
-    pr === null ||
-    pr.state !== 'open' ||
-    pr.conflicted !== true ||
-    pr.headSha !== laneHeadSha ||
-    firstSnapshot === null
-  ) {
+  if (pr === null || pr.state !== 'open' || firstSnapshot === null) {
     return pr;
   }
-  if (!mayConfirmMergeConflict(enqueue, await queueEntryForHeadOf(ctx, firstSnapshot.number, laneHeadSha))) {
+  if (pr.headSha !== laneHeadSha) {
+    // The conflict of an earlier park was solved by another head: the old one must not reach the queue any more.
+    if (!parkedForConflictAtLaneHead(entries, runId) || mergeEnqueueStateOf(entries, runId, laneHead12) === 'answered') {
+      return pr;
+    }
+    const row = await queueRowForHeadOf(ctx, firstSnapshot.number, laneHeadSha);
+    return row === 'row' ? pr : { ...pr, solvedByOtherHead: row === 'none' ? 'yes' : 'unknown' };
+  }
+  if (
+    pr.conflicted !== true ||
+    !mayConfirmMergeConflict(mergeEnqueueStateOf(entries, runId, laneHead12), await queueRowForHeadOf(ctx, firstSnapshot.number, laneHeadSha))
+  ) {
     return pr;
   }
   try {
@@ -1605,7 +1609,8 @@ export async function acceptanceFactsOf(
     if (state === 'merging') {
       pr = await confirmPrConflictOf(
         ctx,
-        laneRunMergeEnqueueFact(entries, record.runId, record.round, head12),
+        entries,
+        record.runId,
         ctx.deps.forgeRead,
         ref,
         pr,
