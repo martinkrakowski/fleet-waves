@@ -176,47 +176,6 @@ const PRINT_BRIEF_FILE = [
   'exec cat -- "$2"',
 ].join('\n');
 
-/** How much of the end of a session's output is read, in bytes; one error record is far shorter. */
-const SESSION_TAIL_BYTES = 65_536;
-
-const SESSION_ID_PATTERN = /^ses_[A-Za-z0-9_-]{1,124}$/;
-
-/** Print the end of the file `$2`; a link there or at the lane folder `$1`, or no regular file, prints nothing. */
-const PRINT_SESSION_TAIL = [
-  'if [ -L "$1" ] || [ -L "$2" ] || [ ! -f "$2" ]; then exit 1; fi',
-  'exec tail -c "$3" -- "$2"',
-].join('\n');
-
-/**
- * Whether the end of a session's output is the runner's own record of a provider rate limit. Only the last line counts,
- * and only as a record of exactly this session: a limit that was followed by work is not how the session ended, and the
- * same words inside a model's answer or a tool result sit in a record of another type.
- */
-function endsOnRateLimitRecord(tail: string, sessionId: string): boolean {
-  // A last line without its line feed may be cut off.
-  if (!tail.endsWith('\n')) {
-    return false;
-  }
-  const lines = tail.trimEnd().split('\n');
-  const last = jsonObjectOf(lines[lines.length - 1] ?? '');
-  const error = last?.['error'] as Readonly<Record<string, unknown>> | null | undefined;
-  return (
-    last?.['type'] === 'error' &&
-    last['sessionID'] === sessionId &&
-    error?.['type'] === 'provider.rate-limit' &&
-    error['status'] === 429
-  );
-}
-
-function jsonObjectOf(line: string): Readonly<Record<string, unknown>> | null {
-  try {
-    const value: unknown = JSON.parse(line);
-    return typeof value === 'object' && value !== null ? (value as Readonly<Record<string, unknown>>) : null;
-  } catch {
-    return null;
-  }
-}
-
 /** The refusal reason of one brief write, or null when the file was placed. */
 function briefWriteRefusal(label: 'prose' | 'manifest', write: CommandRunResult): string | null {
   if (write.exitCode === 0) return null;
@@ -929,23 +888,6 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
       throw new Error(BRIEF_LINK_REFUSAL);
     }
     return result.exitCode === 0 ? result.stdout : null;
-  }
-
-  async sessionEndedOnRateLimit(
-    worktreePath: string,
-    sessionId: string,
-    recordedHost?: AttemptRunnerRecord | null,
-  ): Promise<boolean> {
-    if (!SESSION_ID_PATTERN.test(sessionId)) {
-      return false;
-    }
-    const laneDirectory = path.join(worktreePath, '.lane');
-    const target = path.join(laneDirectory, `ocm-run.${sessionId}.log`);
-    const result = await this.executorFor(recordedHost).run(
-      ['sh', '-c', PRINT_SESSION_TAIL, 'sh', laneDirectory, target, String(SESSION_TAIL_BYTES)],
-      { timeoutMs: CAT_TIMEOUT_MS },
-    );
-    return result.exitCode === 0 && endsOnRateLimitRecord(result.stdout, sessionId);
   }
 
   /**

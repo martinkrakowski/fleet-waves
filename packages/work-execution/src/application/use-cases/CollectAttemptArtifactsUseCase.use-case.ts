@@ -28,13 +28,14 @@ import type { BriefKnowledgePort } from '../ports/out/BriefKnowledgePort.out-por
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type { RunnerForAttemptPort } from '../ports/out/RunnerForAttemptPort.out-port.js';
 import type { ProcessTreeTerminationPort } from '../ports/out/ProcessTreeTerminationPort.out-port.js';
-import type { UsagePort } from '../ports/out/UsagePort.out-port.js';
+import type { ReadUsageResult, UsagePort } from '../ports/out/UsagePort.out-port.js';
 import type { LaneUsageLogPort } from '../ports/out/LaneUsageLogPort.out-port.js';
 import type { SpendLedgerPort } from '../ports/out/SpendLedgerPort.out-port.js';
 import type { IsProxy } from '@fleet/shared';
 import {
   appendAttemptUsageRowsBestEffort,
   attemptUsageToSave,
+  ownSessionRead,
   readAttemptUsageBestEffort,
   recordAttemptUsageBestEffort,
   usageSessionGap,
@@ -54,8 +55,9 @@ export interface CollectAttemptArtifactsDependencies {
   readonly runnerForAttempt?: RunnerForAttemptPort;
   /**
    * Optional (S3). When given, the attempt's opencode session usage is read
-   * and stored on the collected record. A usage failure never changes the
-   * collection outcome.
+   * and stored on the collected record, and a session that ended on a
+   * provider's rate limit is recorded as refused. A usage failure never
+   * fails the collection.
    */
   readonly usage?: UsagePort;
   /**
@@ -254,23 +256,27 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
     const hasResult =
       collected.artifacts.commitsSinceBase.length > 0 &&
       !(await changedNothingSinceBase(this.deps.artifactPort, attempt, collected.artifacts.headCommit));
+
+    const nowIso = new Date().toISOString();
+    // S3: read the attempt's opencode session usage when a usage port is
+    // wired. A usage failure never fails the collection. Both arms
+    // carry a usage record; absent `deps.usage` leaves the record untouched.
+    const usageResult = await readAttemptUsageBestEffort(attempt, nowIso, this.deps.usage);
+
     // A lane that added no commit and ended on a provider's rate limit was refused: its seat may rest, and a fix round
-    // goes to its next seat instead of counting as a round without progress.
+    // goes to its next seat instead of counting as a round without progress. Uncommitted edits do not change that: a
+    // conducted lane's edits are committed before it is collected, and the collection leaves any others where they are.
     const limited =
+      !request.completionReceipt.stoppedByRequest &&
+      endedOnRateLimit(usageResult, attempt.sessionId) &&
       (await addedNoCommit(this.deps.attemptRepo, attempt, collected.artifacts)) &&
-      (await endedOnRateLimit(this.deps.artifactPort, attempt));
+      (await hasSessionOfItsOwn(this.deps.attemptRepo, attempt));
     const outcome: AttemptOutcomeValue = hasResult && !limited ? 'done' : 'no-commit';
     // S1: no commit is a stop reason a fallback seat may wait for. A specific reason already
     // recorded (a refusal or a limit such as length or step-cap) is kept, never replaced.
     const withoutResult: StopReasonValue = limited ? 'rate-limited' : 'no-commit';
     const collectedStopReason: StopReasonValue = outcome === 'no-commit' ? withoutResult : 'none';
     const stopReason = keptStopReason(attempt.stopReason, collectedStopReason);
-
-    const nowIso = new Date().toISOString();
-    // S3: read the attempt's opencode session usage when a usage port is
-    // wired. A usage failure never changes the collection outcome. Both arms
-    // carry a usage record; absent `deps.usage` leaves the record untouched.
-    const usageResult = await readAttemptUsageBestEffort(attempt, nowIso, this.deps.usage);
 
     const collectedAttempt: AttemptRecord = {
       ...attempt,
@@ -407,19 +413,30 @@ async function addedNoCommit(
   return prior?.artifacts?.headCommit === artifacts.headCommit;
 }
 
-/** Whether the attempt's own session output ends on a provider's rate limit. An output that cannot be read never says so. */
-async function endedOnRateLimit(
-  port: Pick<AttemptArtifactPort, 'sessionEndedOnRateLimit'>,
+/**
+ * Whether the server that ran the session says that its newest answer failed on a provider's rate limit. Only a read made
+ * now, for exactly this session, counts; without one the answer is no.
+ */
+function endedOnRateLimit(read: ReadUsageResult | undefined, sessionId: string | null): boolean {
+  if (read === undefined || sessionId === null) {
+    return false;
+  }
+  const { outcome, usage } = ownSessionRead(read, sessionId);
+  return (
+    outcome === 'read' &&
+    usage.source === 'opencode-api' &&
+    usage.finishReason === 'error' &&
+    usage.terminalErrorClass === 'rate-limit'
+  );
+}
+
+/** Whether no other attempt of the work order names this attempt's session: its newest answer is then this attempt's. */
+async function hasSessionOfItsOwn(
+  attempts: Pick<AttemptRepositoryPort, 'listAttemptsByWorkOrder'>,
   attempt: AttemptRecord,
 ): Promise<boolean> {
-  if (attempt.sessionId === null) {
-    return false;
-  }
-  try {
-    return (await port.sessionEndedOnRateLimit?.(attempt.worktreePath, attempt.sessionId, attempt.runner ?? null)) === true;
-  } catch {
-    return false;
-  }
+  const listed = await attempts.listAttemptsByWorkOrder(attempt.workOrderId);
+  return listed.every((other) => other.id === attempt.id || other.sessionId !== attempt.sessionId);
 }
 
 /** A recorded reason other than `none` wins over the one collection computes. */
