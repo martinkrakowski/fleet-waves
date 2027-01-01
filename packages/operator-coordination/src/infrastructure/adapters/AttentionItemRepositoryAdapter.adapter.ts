@@ -40,13 +40,21 @@ import type {
   ChangeSignalPort,
 } from "../../application/ports/out/ChangeSignalPort.out-port.js";
 import { NoopChangeSignalAdapter } from "./NoopChangeSignalAdapter.adapter.js";
-import { quarantineUnreadable, withFileLock, writeJsonAtomically } from "./file-store.js";
+import {
+  assertStoreWritable,
+  quarantineUnreadable,
+  StateFileUnreadableReadOnlyError,
+  withFileLock,
+  writeJsonAtomically,
+} from "./file-store.js";
 import { readRecordList, readRevisionedEntry } from "./record-list-store.js";
 
 export interface AttentionItemRepositoryAdapterOptions {
   /** When set, items are persisted here and reloaded on first use. */
   readonly stateDir?: string;
   readonly fileName?: string;
+  /** A reader only: a save is refused, and an unreadable file is an error, never moved to quarantine. */
+  readonly readOnly?: boolean;
   /** Emitter for post-save change signals; defaults to a no-op adapter. */
   readonly changeSignal?: ChangeSignalPort;
 }
@@ -149,6 +157,7 @@ export class AttentionItemRepositoryAdapter implements AttentionItemRepositoryPo
     item: AttentionItemRecord,
     expectedRevision: number,
   ): Promise<StoredAttentionItem> {
+    assertStoreWritable(this.options.readOnly === true, "AttentionItemRepositoryAdapter");
     if (
       typeof expectedRevision !== "number" ||
       !Number.isSafeInteger(expectedRevision) ||
@@ -364,11 +373,15 @@ export class AttentionItemRepositoryAdapter implements AttentionItemRepositoryPo
       path,
       "AttentionItemRepositoryAdapter",
       parseAttentionItemStateRecord,
+      this.options.readOnly === true,
     );
     // One item per key is a store invariant: a file breaking it is unreadable as a whole and its exact
     // bytes are quarantined, never half-read.
     const listError = attentionItemListError(records);
     if (listError !== undefined) {
+      if (this.options.readOnly === true) {
+        throw new StateFileUnreadableReadOnlyError(path, listError);
+      }
       const bytes = await fs.readFile(path);
       return quarantineUnreadable(path, listError, bytes);
     }
