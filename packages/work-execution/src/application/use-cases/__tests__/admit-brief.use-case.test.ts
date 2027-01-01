@@ -101,10 +101,12 @@ describe('AdmitBriefUseCase', () => {
     };
     done.mockImplementation(fail);
     vi.mocked(read.readText).mockClear().mockImplementation(fail);
+    vi.mocked(read.readKind).mockClear();
     done.mockClear();
     expect(await useCase.execute(request)).toEqual(first);
     expect(done).not.toHaveBeenCalled();
-    expect(read.readText).not.toHaveBeenCalled();
+    expect(read.readText).toHaveBeenCalledWith(expect.objectContaining({ path: 'src/a.ts' }));
+    expect(read.readKind).not.toHaveBeenCalled();
     expect(save).toHaveBeenCalledTimes(1);
   });
 
@@ -362,7 +364,8 @@ describe('AdmitBriefUseCase real command', () => {
     vi.mocked(read.readKind).mockClear();
     const second = await useCase.execute(brief);
     expect(second).toEqual(first);
-    expect(read.readText).not.toHaveBeenCalled();
+    expect(read.readText).toHaveBeenCalledTimes(1);
+    expect(read.readText).toHaveBeenCalledWith(expect.objectContaining({ path: RUNNER }));
     expect(read.readKind).not.toHaveBeenCalled();
     expect(read.findReferencingTests).toHaveBeenCalledTimes(2);
   });
@@ -1096,5 +1099,44 @@ describe('AdmitBriefUseCase measured brief rules', () => {
     const invalid = await setup().useCase.execute({ ...request, workOrderId: 'w'.repeat(200) });
     expect(invalid).toMatchObject({ outcome: 'ready', verdict: 'ready', reason: 'admitted' });
     expect(invalid.warnings).toContain('measured-rules-check-unreadable');
+  });
+
+  it('re-reads measured base facts for a cached admission', async () => {
+    const read: PinnedCommitReadPort = {
+      ...commitRead(),
+      readText: vi.fn(async ({ path }) => {
+        if (path === 'src/big.ts') {
+          return { status: 'read' as const, text: 'line\n'.repeat(6_001) };
+        }
+        if (path === 'src/__tests__/new.test.ts') {
+          return { status: 'absent' as const };
+        }
+        if (path === 'src' || path === 'src/__tests__') {
+          return { status: 'unreadable' as const };
+        }
+        return { status: 'read' as const, text: 'export {};\n' };
+      }),
+      readKind: vi.fn(async () => 'tree' as const),
+    };
+    const { useCase, save } = setup({ commitRead: read });
+    const brief: AdmitBriefRequest = {
+      ...request,
+      dispatch: [
+        'DEPENDS: none',
+        '## Files',
+        '- `src/big.ts`',
+        '- `src/__tests__/new.test.ts`',
+      ].join('\n'),
+      notes: 'TIER: 1\nOWNED: src/big.ts, src/__tests__/new.test.ts\nDEPENDS: none\n',
+    };
+    const first = await useCase.execute(brief);
+    expect(first.warnings).toEqual(
+      expect.arrayContaining(['measured-rule: size-estimate', 'measured-rule: gate-tests: src/__tests__/new.test.ts']),
+    );
+    const second = await useCase.execute(brief);
+    expect(second).toEqual(first);
+    expect(second.warnings).toEqual(first.warnings);
+    expect(second.outcome).toBe('ready');
+    expect(save).toHaveBeenCalledTimes(1);
   });
 });

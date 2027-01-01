@@ -312,8 +312,6 @@ interface CommitSeen {
   treeEntries: readonly BriefTreeEntry[];
   /** The answer of `mergedFinding` once the admission asked for it; undefined when it was not asked. */
   merged?: readonly string[] | null;
-  /** Whether a stored record answered before the tree check ran. */
-  stored?: boolean;
 }
 
 async function settle(check: () => Promise<AdmissionVerdict> | AdmissionVerdict): Promise<AdmissionVerdict> {
@@ -504,9 +502,6 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
       }
       return { isNew: false, lineCountAtBase: null };
     }
-    if (seen.stored) {
-      return { isNew: false, lineCountAtBase: null };
-    }
     try {
       const read = await this.deps.commitRead.readText({
         repositoryPath: request.repositoryPath,
@@ -606,7 +601,6 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
       return unknown('store-unreadable');
     }
     if (found.status === 'found' && found.record.verdict !== 'unknown') {
-      seen.stored = true;
       if (found.record.verdict !== 'ready') {
         return stored(found.record);
       }
