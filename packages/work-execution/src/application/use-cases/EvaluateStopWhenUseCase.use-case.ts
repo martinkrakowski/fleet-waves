@@ -66,6 +66,8 @@ export interface EvaluateStopWhenResult {
   readonly fired: number;
   readonly keptPending: number;
   readonly actionFailures: number;
+  readonly skippedNotPending: number;
+  readonly rereadUnreadable: number;
 }
 
 interface EvaluateStopWhenCounts {
@@ -73,10 +75,19 @@ interface EvaluateStopWhenCounts {
   fired: number;
   keptPending: number;
   actionFailures: number;
+  skippedNotPending: number;
+  rereadUnreadable: number;
 }
 
 function emptyCounts(): EvaluateStopWhenCounts {
-  return { checked: 0, fired: 0, keptPending: 0, actionFailures: 0 };
+  return {
+    checked: 0,
+    fired: 0,
+    keptPending: 0,
+    actionFailures: 0,
+    skippedNotPending: 0,
+    rereadUnreadable: 0,
+  };
 }
 
 function isValidMaxChecks(value: unknown): value is number {
@@ -133,8 +144,13 @@ export class EvaluateStopWhenUseCase {
         counts.keptPending += 1;
         continue;
       }
-      if (!(await this.isStillPending(record.id))) {
-        counts.keptPending += 1;
+      const reread = await this.rereadPending(record.id);
+      if (reread === 'not-pending') {
+        counts.skippedNotPending += 1;
+        continue;
+      }
+      if (reread === 'unreadable') {
+        counts.rereadUnreadable += 1;
         continue;
       }
       await this.fire(record, counts);
@@ -202,16 +218,24 @@ export class EvaluateStopWhenUseCase {
     }
   }
 
-  private async isStillPending(id: string): Promise<boolean> {
+  /**
+   * A re-read of one rule after its forge read proved the condition merged:
+   * `unreadable` when the store cannot be read, `not-pending` when the rule is
+   * gone or no longer pending, `pending` when it may still be acted on.
+   */
+  private async rereadPending(id: string): Promise<'pending' | 'not-pending' | 'unreadable'> {
     try {
       const records = await this.deps.stopWhenRepo.list();
       if (!Array.isArray(records)) {
-        return false;
+        return 'unreadable';
       }
       const current = records.find((record) => record.id === id);
-      return current !== undefined && current.state === 'pending';
+      if (current === undefined || current.state !== 'pending') {
+        return 'not-pending';
+      }
+      return 'pending';
     } catch {
-      return false;
+      return 'unreadable';
     }
   }
 
@@ -299,9 +323,11 @@ export class EvaluateStopWhenUseCase {
   private async dispatch(record: StopWhenRecord): Promise<boolean> {
     try {
       if (record.target.kind === 'driver') {
-        return (await this.deps.requestDriverDrain()) !== 'refused';
+        const answer = await this.deps.requestDriverDrain();
+        return answer === 'drained' || answer === 'already-draining';
       }
-      return (await this.deps.requestRunStop(record.target.runId)) !== 'refused';
+      const answer = await this.deps.requestRunStop(record.target.runId);
+      return answer === 'stopped' || answer === 'already-stopped';
     } catch {
       return false;
     }
@@ -310,7 +336,11 @@ export class EvaluateStopWhenUseCase {
   private async markFired(id: string): Promise<boolean> {
     try {
       const result = await this.deps.stopWhenRepo.markFired(id, this.deps.nowIso());
-      return result.outcome !== 'refused';
+      return (
+        result !== null &&
+        typeof result === 'object' &&
+        (result.outcome === 'saved' || result.outcome === 'duplicate')
+      );
     } catch {
       return false;
     }
