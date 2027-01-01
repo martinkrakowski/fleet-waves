@@ -1957,6 +1957,12 @@ function projectRequestTarget(
   if (!target) {
     return null;
   }
+  const recognizedTargetKeyCount = REQUEST_TARGET_KEYS.filter((key) =>
+    Object.hasOwn(target, key),
+  ).length;
+  if (recognizedTargetKeyCount > 1) {
+    return MALFORMED_TARGET;
+  }
   const expected =
     kind !== null && Object.hasOwn(REQUEST_TARGET_KEY, kind)
       ? REQUEST_TARGET_KEY[kind as keyof typeof REQUEST_TARGET_KEY]

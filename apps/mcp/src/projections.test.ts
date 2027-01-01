@@ -1806,23 +1806,6 @@ describe("projectRequestResult", () => {
     }
     expect(
       projectRequestResult({
-        outcome: "exists",
-        request: {
-          ...REQUEST_VIEW,
-          kind: "resume-run",
-          target: { runId: "run-example-1", attemptId: "dropped" },
-        },
-      }),
-    ).toEqual({
-      outcome: "exists",
-      request: {
-        ...PROJECTED_REQUEST_VIEW,
-        kind: "resume-run",
-        target: { runId: "run-example-1" },
-      },
-    });
-    expect(
-      projectRequestResult({
         outcome: "created",
         request: {
           ...REQUEST_VIEW,
@@ -1838,6 +1821,22 @@ describe("projectRequestResult", () => {
         target: { workOrderId: "work-order-example-1" },
       },
     });
+  });
+
+  it("reads a request answer with an extra recognized target key as unknown", () => {
+    for (const [kind, target] of [
+      ["resume-run", { runId: "run-example-1", attemptId: "attempt-example-1" }],
+      ["resume-run", { runId: "run-example-1", workOrderId: "work-order-example-1" }],
+      ["dispatch-attempt", { attemptId: "attempt-example-1", runId: "run-example-1" }],
+      ["start-lane-run", { workOrderId: "work-order-example-1", attemptId: "attempt-example-1" }],
+    ] as const) {
+      expect(
+        projectRequestResult({
+          outcome: "created",
+          request: { ...REQUEST_VIEW, kind, target },
+        }),
+      ).toEqual({ outcome: "unknown" });
+    }
   });
 
   it("reads a malformed request answer as unknown", () => {
