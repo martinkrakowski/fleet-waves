@@ -13,8 +13,8 @@
  *
  * A claim that is not given back stays with the rule until its window passes,
  * and no pass can act on the rule before that. The count `leftClaimed` names
- * the rules this pass leaves in that state, a rule another worker holds in the
- * meantime included.
+ * the rules on which the claim of this pass is left, or may be left; a claim of
+ * another worker is not counted. `NO_CLAIM_LEFT` alone decides it.
  *
  * Right before the action the claim is renewed by its token. The store does
  * that in one atomic step and only while the rule is pending and this very
@@ -48,10 +48,57 @@ export const MAX_STOP_WHEN_CHECKS_PER_PASS = 20;
 const NORMAL_CALL_TIMEOUT_MS = 30_000;
 const MINUTE_MS = 60_000;
 const PLACEHOLDER_HEAD_SHA = '0'.repeat(40);
-/** Refusals that mean the rule is finished or gone, so no claim is left behind. */
-const NO_CLAIM_LEFT: ReadonlySet<string> = new Set(['already-terminal', 'not-found']);
+
+type StopWhenRefusal = Extract<StopWhenWriteResult, { outcome: 'refused' }>['reason'];
+
+/**
+ * The answer of one store write: `not-asked` when the clock failed before the
+ * call, `unknown` for a throw or an answer that is none of the named ones.
+ */
+type WriteAnswer = 'saved' | 'duplicate' | StopWhenRefusal | 'not-asked' | 'unknown';
+
+const REFUSALS: Readonly<Record<StopWhenRefusal, true>> = {
+  'invalid-record': true,
+  'id-conflict': true,
+  'store-full': true,
+  'read-only': true,
+  'not-found': true,
+  'already-terminal': true,
+  'already-claimed': true,
+};
+
 /** Claim refusals that mean another worker holds the rule, or that it needs no action any more. */
-const HANDLED_ELSEWHERE: ReadonlySet<string> = new Set(['already-claimed', ...NO_CLAIM_LEFT]);
+const HANDLED_ELSEWHERE: ReadonlySet<WriteAnswer> = new Set<WriteAnswer>([
+  'already-claimed',
+  'already-terminal',
+  'not-found',
+]);
+
+/** The store write that was the last word on the claim of this pass. */
+type LastClaimWrite = 'claim' | 'renewal' | 'release' | 'mark-fired';
+
+/**
+ * For each last write, the answers after which no claim of this pass is left.
+ * Every other answer leaves the claim, or may leave it, and is counted:
+ * - `claim`: a refusal wrote nothing. A saved claim ends here only when its
+ *   token cannot be used, so nothing can give it back.
+ * - `renewal`: the rule is finished, gone, or not held by this pass any more.
+ * - `release`: given back, finished, gone, or not held by this pass any more.
+ * - `mark-fired`: the rule is finished or gone.
+ */
+const NO_CLAIM_LEFT: Readonly<Record<LastClaimWrite, ReadonlySet<WriteAnswer>>> = {
+  claim: new Set<WriteAnswer>(['not-asked', ...(Object.keys(REFUSALS) as StopWhenRefusal[])]),
+  renewal: HANDLED_ELSEWHERE,
+  release: new Set<WriteAnswer>(['saved', ...HANDLED_ELSEWHERE]),
+  'mark-fired': new Set<WriteAnswer>(['saved', 'duplicate', 'already-terminal', 'not-found']),
+};
+
+/** How the handling of one rule ended after its claim was asked for. */
+interface ClaimedRuleEnd {
+  readonly result: 'fired' | 'failed' | 'handled-elsewhere' | 'out-of-time';
+  readonly lastWrite: LastClaimWrite;
+  readonly answer: WriteAnswer;
+}
 
 export interface EvaluateStopWhenDependencies {
   readonly stopWhenRepo: Pick<
@@ -77,9 +124,8 @@ export interface EvaluateStopWhenResult {
   readonly keptPending: number;
   readonly actionFailures: number;
   /**
-   * The rules this pass leaves pending and claimed: the claim ended in neither
-   * a saved fire nor a saved release, so no pass can act on the rule before
-   * that claim's window passes.
+   * The rules on which this pass leaves its own claim, or may leave it: no pass
+   * can act on such a rule before that claim's window passes.
    */
   readonly leftClaimed: number;
   readonly skippedNotPending: number;
@@ -95,17 +141,6 @@ interface EvaluateStopWhenCounts {
   skippedNotPending: number;
   rereadUnreadable: number;
 }
-
-type HoldClaimResult =
-  | {
-      readonly outcome: 'saved';
-      readonly result: Extract<StopWhenWriteResult, { outcome: 'saved' }>;
-    }
-  | { readonly outcome: 'handled' }
-  | { readonly outcome: 'failed' };
-
-/** `accepted` for a saved or duplicate answer, `no-claim-left` for a refusal that leaves no claim, `failed` for the rest. */
-type MarkFiredOutcome = 'accepted' | 'no-claim-left' | 'failed';
 
 function emptyCounts(): EvaluateStopWhenCounts {
   return {
@@ -126,6 +161,21 @@ function isValidMaxChecks(value: unknown): value is number {
     value >= 1 &&
     value <= MAX_STOP_WHEN_CHECKS_PER_PASS
   );
+}
+
+/** Only a plain answer with a named outcome, and a named reason for a refusal, is known. */
+function readAnswer(result: unknown): WriteAnswer {
+  if (result === null || typeof result !== 'object' || Array.isArray(result)) {
+    return 'unknown';
+  }
+  const { outcome, reason } = result as { readonly outcome?: unknown; readonly reason?: unknown };
+  if (outcome === 'saved' || outcome === 'duplicate') {
+    return outcome;
+  }
+  if (outcome === 'refused' && typeof reason === 'string' && Object.hasOwn(REFUSALS, reason)) {
+    return reason as StopWhenRefusal;
+  }
+  return 'unknown';
 }
 
 function comparePendingRecords(left: StopWhenRecord, right: StopWhenRecord): number {
@@ -292,7 +342,8 @@ export class EvaluateStopWhenUseCase {
 
   /**
    * False when the time limit passed before the action: nothing was asked for
-   * and the claim is given back, or counted when it cannot be given back.
+   * and a claim already taken is given back. The one place that counts how the
+   * handling of a rule ended.
    */
   private async fire(
     record: StopWhenRecord,
@@ -302,94 +353,83 @@ export class EvaluateStopWhenUseCase {
     if (!this.budget(deadlineIso).allowed) {
       return false;
     }
-    const claimed = await this.holdClaim(
-      () => this.deps.stopWhenRepo.claim(record.id, this.deps.nowIso()),
-      counts,
-    );
-    if (claimed.outcome !== 'saved') {
-      return true;
+    const end = await this.handleUnderClaim(record, deadlineIso);
+    if (!NO_CLAIM_LEFT[end.lastWrite].has(end.answer)) {
+      counts.leftClaimed += 1;
     }
-    const claimToken = claimed.result.claimToken;
-    if (typeof claimToken !== 'string' || claimToken.length === 0) {
+    if (end.result === 'failed') {
       counts.actionFailures += 1;
-      return true;
     }
-    const renewed = await this.holdClaim(
-      () => this.deps.stopWhenRepo.renewClaim(record.id, claimToken, this.deps.nowIso()),
-      counts,
+    if (end.result === 'fired') {
+      counts.fired += 1;
+    }
+    return end.result !== 'out-of-time';
+  }
+
+  /** Every path from the claim on returns its end, so none can skip the counts. */
+  private async handleUnderClaim(
+    record: StopWhenRecord,
+    deadlineIso: string,
+  ): Promise<ClaimedRuleEnd> {
+    const { stopWhenRepo } = this.deps;
+    const claim = await this.writeAt((nowIso) => stopWhenRepo.claim(record.id, nowIso));
+    const { claimToken } = claim;
+    if (claim.answer !== 'saved' || typeof claimToken !== 'string' || claimToken.length === 0) {
+      const result = HANDLED_ELSEWHERE.has(claim.answer) ? 'handled-elsewhere' : 'failed';
+      return { result, lastWrite: 'claim', answer: claim.answer };
+    }
+    const { answer: renewal } = await this.writeAt((nowIso) =>
+      stopWhenRepo.renewClaim(record.id, claimToken, nowIso),
     );
-    if (renewed.outcome !== 'saved') {
-      if (renewed.outcome === 'failed') {
-        await this.releaseClaim(record.id, claimToken, counts);
-      }
-      return true;
+    if (HANDLED_ELSEWHERE.has(renewal)) {
+      return { result: 'handled-elsewhere', lastWrite: 'renewal', answer: renewal };
+    }
+    if (renewal !== 'saved') {
+      return this.endWithRelease(record.id, claimToken, 'failed');
     }
     if (!this.budget(deadlineIso).allowed) {
-      await this.releaseClaim(record.id, claimToken, counts);
-      return false;
+      return this.endWithRelease(record.id, claimToken, 'out-of-time');
     }
     if (!(await this.dispatch(record))) {
-      await this.releaseClaim(record.id, claimToken, counts);
-      counts.actionFailures += 1;
-      return true;
+      return this.endWithRelease(record.id, claimToken, 'failed');
     }
-    const marked = await this.markFired(record.id);
-    if (marked !== 'accepted') {
-      counts.actionFailures += 1;
-      if (marked === 'failed') {
-        counts.leftClaimed += 1;
-      }
-      return true;
-    }
-    counts.fired += 1;
-    return true;
+    const { answer } = await this.writeAt((nowIso) => stopWhenRepo.markFired(record.id, nowIso));
+    const accepted = answer === 'saved' || answer === 'duplicate';
+    return { result: accepted ? 'fired' : 'failed', lastWrite: 'mark-fired', answer };
   }
 
-  /**
-   * The result of one claim write. A rule that another worker holds, or that
-   * is finished or gone, is skipped; any other answer, or a throw, counts as
-   * an action failure.
-   */
-  private async holdClaim(
-    write: () => Promise<StopWhenWriteResult>,
-    counts: EvaluateStopWhenCounts,
-  ): Promise<HoldClaimResult> {
-    try {
-      const result = await write();
-      if (result.outcome === 'saved') {
-        return { outcome: 'saved', result };
-      }
-      if (result.outcome === 'refused' && HANDLED_ELSEWHERE.has(result.reason)) {
-        return { outcome: 'handled' };
-      }
-    } catch {
-      // Counted below: a claim that could not be written is not held.
-    }
-    counts.actionFailures += 1;
-    return { outcome: 'failed' };
-  }
-
-  /**
-   * A release failure never masks the refused action: the claim expires on its
-   * own, and the rule is counted. Only a refusal that leaves no claim behind is
-   * not counted; a rule another worker holds stays claimed and is counted.
-   */
-  private async releaseClaim(
+  /** A release failure never masks why the rule was given back: the claim expires on its own. */
+  private async endWithRelease(
     id: string,
     claimToken: string,
-    counts: EvaluateStopWhenCounts,
-  ): Promise<void> {
+    result: 'failed' | 'out-of-time',
+  ): Promise<ClaimedRuleEnd> {
+    const { answer } = await this.write(() => this.deps.stopWhenRepo.releaseClaim(id, claimToken));
+    return { result, lastWrite: 'release', answer };
+  }
+
+  /** One store write at the time of the clock; a clock that fails means the store was not asked. */
+  private async writeAt(
+    write: (nowIso: string) => Promise<StopWhenWriteResult>,
+  ): Promise<{ readonly answer: WriteAnswer; readonly claimToken?: unknown }> {
+    let nowIso: string;
     try {
-      const result = await this.deps.stopWhenRepo.releaseClaim(id, claimToken);
-      if (result.outcome === 'saved') {
-        return;
-      }
-      if (result.outcome === 'refused' && NO_CLAIM_LEFT.has(result.reason)) {
-        return;
-      }
-      counts.leftClaimed += 1;
+      nowIso = this.deps.nowIso();
     } catch {
-      counts.leftClaimed += 1;
+      return { answer: 'not-asked' };
+    }
+    return this.write(() => write(nowIso));
+  }
+
+  private async write(
+    write: () => Promise<StopWhenWriteResult>,
+  ): Promise<{ readonly answer: WriteAnswer; readonly claimToken?: unknown }> {
+    try {
+      const result = await write();
+      const answer = readAnswer(result);
+      return result?.outcome === 'saved' ? { answer, claimToken: result.claimToken } : { answer };
+    } catch {
+      return { answer: 'unknown' };
     }
   }
 
@@ -403,30 +443,6 @@ export class EvaluateStopWhenUseCase {
       return answer === 'stopped' || answer === 'already-stopped';
     } catch {
       return false;
-    }
-  }
-
-  /**
-   * Accepted by the named outcome of a plain answer alone; anything else is a
-   * failure, and a refusal that leaves no claim behind is no failure of one.
-   */
-  private async markFired(id: string): Promise<MarkFiredOutcome> {
-    try {
-      const result: unknown = await this.deps.stopWhenRepo.markFired(id, this.deps.nowIso());
-      if (result === null || typeof result !== 'object' || Array.isArray(result)) {
-        return 'failed';
-      }
-      const answer = result as { readonly outcome?: unknown; readonly reason?: unknown };
-      const { outcome, reason } = answer;
-      if (outcome === 'saved' || outcome === 'duplicate') {
-        return 'accepted';
-      }
-      if (outcome === 'refused' && typeof reason === 'string' && NO_CLAIM_LEFT.has(reason)) {
-        return 'no-claim-left';
-      }
-      return 'failed';
-    } catch {
-      return 'failed';
     }
   }
 }
