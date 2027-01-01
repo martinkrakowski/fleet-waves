@@ -57,6 +57,8 @@ import type {
   MergeDaemonSection,
   MergePolicySection,
   MergeRepositoryPolicy,
+  MergeRuleMode,
+  MergeRuleName,
   MergeVetoConsumerSettings,
   MergeVetoPolicy,
   NoDecisionsSection,
@@ -613,10 +615,17 @@ export const MERGE_REPO_KEYS: readonly string[] = freezeKeys<MergeRepositoryPoli
   'maxAttempts',
   'premergePosterLogin',
   'landAdoption',
+  'mergeRules',
   'checksGraceMinutes',
   'veto',
   'prepare',
 ]);
+
+export const MERGE_RULE_NAMES: readonly MergeRuleName[] = Object.freeze([
+  'identity', 'size', 'description', 'docs', 'base-overlap', 'checks',
+] as const);
+
+export const MERGE_RULE_MODES: readonly MergeRuleMode[] = Object.freeze(['off', 'shadow', 'enforce'] as const);
 
 export const MERGE_VETO_KEYS: readonly string[] = freezeKeys<MergeVetoPolicy>()([
   'mode',
