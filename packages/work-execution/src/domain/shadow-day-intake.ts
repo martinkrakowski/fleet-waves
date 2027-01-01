@@ -8,7 +8,7 @@
 import { parseBaseBranch, type BaseBranchValue } from './base-branch.js';
 import { isZonedIsoDateTime } from './conductor-halt.js';
 import { isMergeHex40 } from './merge-queue-records.js';
-import { readBoundedDenseArray, readExactPlainRecord } from './plain-record-reads.js';
+import { readBoundedDenseArray, readExactPlainRecord, readPlainRecordWithOptionalKeys } from './plain-record-reads.js';
 import type { BoundedDenseArray } from './plain-record-reads.js';
 import type { ShadowCriterionEvaluation } from './shadow-evidence-ledger.js';
 import {
@@ -140,6 +140,7 @@ interface ValidatedSample {
   readonly fleetLive: readonly ValidatedKey[];
   readonly importPresent: readonly ValidatedKey[] | null;
   readonly importUnknownLines: number;
+  readonly parkedAndDropped: readonly ValidatedKey[];
 }
 
 /**
@@ -214,7 +215,7 @@ function validateKeys(raw: unknown, arrayCap: number): readonly ValidatedKey[] |
  * value, which every check below refuses before it is used.
  */
 function validateSample(raw: unknown): ValidatedSample | null {
-  const snapshot = readExactPlainRecord(raw, SAMPLE_KEYS);
+  const snapshot = readPlainRecordWithOptionalKeys(raw, SAMPLE_KEYS, ['parkedAndDropped']);
   if (snapshot === null) {
     return null;
   }
@@ -245,6 +246,14 @@ function validateSample(raw: unknown): ValidatedSample | null {
   ) {
     return null;
   }
+  let parkedAndDropped: readonly ValidatedKey[] = [];
+  if (Object.hasOwn(snapshot, 'parkedAndDropped')) {
+    const read = validateKeys(snapshot.parkedAndDropped, SHADOW_INTAKE_MAX_KEYS);
+    if (read === null) {
+      return null;
+    }
+    parkedAndDropped = read;
+  }
   return {
     takenAtIso,
     complete,
@@ -252,6 +261,7 @@ function validateSample(raw: unknown): ValidatedSample | null {
     fleetLive: fleetKeys,
     importPresent: importKeys,
     importUnknownLines,
+    parkedAndDropped,
   };
 }
 
@@ -264,14 +274,24 @@ interface ComparisonSides {
 
 /**
  * One sample's two comparisons: `A` is the live-coverage comparison of the
- * fleet queue against the whole shell live set; `B` is the import-fidelity
- * comparison of the import dry-run against the shell entries on `main` only,
- * since a chain-base entry can never be imported.
+ * fleet queue against the shell live set, without the keys this sample names
+ * as parked and dropped; `B` is the import-fidelity comparison of the import
+ * dry-run against the shell entries on `main` only, since a chain-base entry
+ * can never be imported. A named key stays in `A` while the fleet queue still
+ * holds it, and when the shell list repeats it: a repeat is an invalid item.
  */
 function sampleComparisons(sample: ValidatedSample): { readonly a: ComparisonSides; readonly b: ComparisonSides } {
+  // The list is trusted by design: whoever fills it takes it from the real parked state.
+  const namedIds = new Set(sample.parkedAndDropped.map(keyOf));
+  const fleetIds = new Set(sample.fleetLive.map(keyOf));
+  const shellSide = sideIndex(sample.shellLive);
+  const shellCompared = sample.shellLive.filter((key) => {
+    const id = keyOf(key);
+    return !namedIds.has(id) || fleetIds.has(id) || shellSide.get(id)?.count !== 1;
+  });
   const shellMain = sample.shellLive.filter((key) => key.base === 'main');
   return {
-    a: { result: compareShadowEnqueueSets({ fleet: sample.fleetLive, shell: sample.shellLive }), fleet: sample.fleetLive, shell: sample.shellLive },
+    a: { result: compareShadowEnqueueSets({ fleet: sample.fleetLive, shell: shellCompared }), fleet: sample.fleetLive, shell: shellCompared },
     b: { result: compareShadowEnqueueSets({ fleet: sample.importPresent ?? [], shell: shellMain }), fleet: sample.importPresent ?? [], shell: shellMain },
   };
 }
@@ -470,8 +490,10 @@ function persistentChainBase(first: readonly ValidatedKey[], second: readonly Va
  * an `O(1)` length/prototype pre-gate, `O(K)` in the target's own-property
  * count K for the single `Reflect.ownKeys` call, then `O(cap)` element
  * traversal — so an oversized, sparse, extra-keyed or accessor-backed list
- * is refused before any key is validated. Never throws, never echoes an
- * input value, never runs a getter or reaches a `get` trap.
+ * is refused before any key is validated. A sample may name the parked pull
+ * requests that the fleet queue already dropped (`parkedAndDropped`); they are
+ * left out of that sample's live-coverage comparison. Never throws, never
+ * echoes an input value, never runs a getter or reaches a `get` trap.
  */
 export function evaluateShadowIntake(input: unknown): ShadowIntakeEvaluation {
   try {
