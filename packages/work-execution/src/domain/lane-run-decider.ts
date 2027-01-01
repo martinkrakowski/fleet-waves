@@ -1804,7 +1804,11 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
     if (facts.ci === 'passed') {
       return enter('merging');
     }
-    if (facts.ciQualityUnchangedPass === true && facts.mergeEnqueue !== 'dropped-fixable') {
+    if (
+      facts.ciQualityUnchangedPass === true &&
+      facts.mergeEnqueue !== 'dropped-fixable' &&
+      facts.mergeEnqueue !== 'dropped-conflict'
+    ) {
       // The quality check is not required and has no findings on the changed lines: the run merges.
       // A head that the merge queue already dropped is not sent there again: it is judged as a failure below.
       return { kind: 'enter', to: 'merging', detail: QUALITY_CHECK_NO_FINDINGS_ON_CHANGED_LINES };
@@ -1898,6 +1902,7 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
       case 'merged':
         // The queue merged the head but the forge read does not say so yet.
         return WAIT_FACTS_INCONSISTENT;
+      case 'dropped-conflict':
       case 'dropped-fixable':
         // CB25: a drop for failed checks with the head's CI read failed is the CI failure: no rounds
         // left parks `ci-failed-no-rounds`, the clear reason.

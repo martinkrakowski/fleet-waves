@@ -494,7 +494,6 @@ async function lastMergeEnqueueMintedIdOf(
   head12: string | null,
 ): Promise<string | null> {
   const entries = await ctx.deps.runJournal.listForRun(runId);
-  let key: string | null = null;
   let mintedId: string | null = null;
   for (const entry of entries) {
     if (entry.kind !== 'intent' || entry.runId !== runId || entry.key === null) {
@@ -502,14 +501,9 @@ async function lastMergeEnqueueMintedIdOf(
     }
     const parsed = parseLaneRunKey(entry.key);
     if (parsed?.kind === 'merge-enqueue' && parsed.round === round && parsed.head12 === head12) {
-      key = entry.key;
       mintedId = entry.mintedId;
     }
   }
-  if (key === null) {
-    return null;
-  }
-  await ctx.deps.runJournal.listForKey(key);
   return mintedId;
 }
 
