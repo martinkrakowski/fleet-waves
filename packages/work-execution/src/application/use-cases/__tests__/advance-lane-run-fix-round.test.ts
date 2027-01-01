@@ -7,6 +7,9 @@
  * network.
  */
 
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { AttemptRecord, AttemptRunnerRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
@@ -43,6 +46,7 @@ import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/Attem
 import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
 import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
 import { escalationRefusalOf } from '../../../domain/park-label.js';
+import { CollectAttemptArtifactsUseCase } from '../CollectAttemptArtifactsUseCase.use-case.js';
 import { PrepareFixAttemptUseCase } from '../PrepareFixAttemptUseCase.use-case.js';
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
 import type { SessionStartGate } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
@@ -55,6 +59,7 @@ import type {
   ReviewRequestFinding,
   ReviewRequestResult,
 } from '../../ports/out/ReviewRequestPort.out-port.js';
+import type { AttemptArtifactPort } from '../../ports/out/AttemptArtifactPort.out-port.js';
 import type { LaneRunParkRequest } from '../../ports/out/LaneRunParkNoticePort.out-port.js';
 import type { HeadCiStateRead, ReadHeadCiStateRequest } from '../../ports/out/CiStatePort.out-port.js';
 import type { CiFailureDetailsPort, HeadCiFailureDetails, ReadHeadCiFailureDetailsRequest } from '../../ports/out/CiFailureDetailsPort.out-port.js';
@@ -463,6 +468,19 @@ interface HarnessOptions {
   readonly gateFailingFile?: ReadGateFailingFileResult;
   /** PT1a: the work order's owned paths; absent keeps the fixture's. */
   readonly ownedPaths?: readonly string[];
+  /** Keep the stores in this folder, so that a second set of them can be opened over the same records. */
+  readonly stateDir?: string;
+}
+
+/** The four stores: in-memory ones, or the ones kept in `stateDir`. */
+function openStores(stateDir?: string) {
+  const kept = stateDir === undefined ? {} : { stateDir };
+  return {
+    runRepo: new LaneRunRepositoryAdapter(kept),
+    runJournal: new LaneRunJournalAdapter({ ...kept, verifyFence: async () => null }),
+    attemptRepo: new AttemptRepositoryAdapter(kept),
+    executionJournal: new ExecutionJournalAdapter(kept),
+  };
 }
 
 async function makeHarness(
@@ -470,10 +488,7 @@ async function makeHarness(
   attempts: readonly AttemptRecord[],
   options: HarnessOptions = {},
 ): Promise<Harness> {
-  const runRepo = new LaneRunRepositoryAdapter();
-  const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
-  const attemptRepo = new AttemptRepositoryAdapter();
-  const executionJournal = new ExecutionJournalAdapter();
+  const { runRepo, runJournal, attemptRepo, executionJournal } = openStores(options.stateDir);
   const reviewRequests: ReviewRequest[] = [];
   const fixRequests: PrepareFixAttemptRequest[] = [];
   const briefRequests: PrepareBriefPackageUseCaseRequest[] = [];
@@ -5397,6 +5412,114 @@ describe('CB53: each fix seat is tried at most once per round, and transient exh
     const parked = (await harness.runRepo.get(RUN_ID))!;
     expect(checkLaneRunResume({ record: parked, state: 'parked', stopMode: null, expectedRevision: parked.revision, seatEscalated: false }))
       .toEqual({ ok: false, reason: 'fix-seats-exhausted' });
+  });
+});
+
+describe('a fix round whose seats end on a provider rate limit', { timeout: 30_000 }, () => {
+  const stateDirs: string[] = [];
+  afterEach(() => {
+    for (const dir of stateDirs.splice(0)) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  /** The harness over newly opened stores, with the real fix prepare and the real collection, as after a restart. */
+  function opened(harness: Harness, stateDir: string): Harness {
+    const stores = openStores(stateDir);
+    const deps: AdvanceLaneRunDependencies = {
+      ...harness.deps,
+      ...stores,
+      prepareFixAttempt: new PrepareFixAttemptUseCase(stores),
+      // The lane left nothing uncommitted and no new commit: it stands at the head of the attempt it was to fix.
+      commitEditOnlyAttempt: { commitEditOnlyAttempt: async () => ({ outcome: 'not-applicable' }) },
+      collectAttemptArtifacts: new CollectAttemptArtifactsUseCase({
+        attemptRepo: stores.attemptRepo,
+        journal: stores.executionJournal,
+        artifactPort: {
+          collectCompletedAttemptArtifacts: async () => ({
+            outcome: 'collected',
+            artifacts: { headCommit: COMMIT_A, commitsSinceBase: [COMMIT_A], collectedArtifactPaths: [], notes: 'missing' },
+          }),
+        } as unknown as AttemptArtifactPort,
+        usage: {
+          readUsage: async ({ attempt }) => ({
+            outcome: 'read',
+            usage: {
+              source: 'opencode-api', readAtIso: LATER, sessionId: attempt.sessionId, steps: 1, wallSeconds: 89.1, runnerMinutes: 2,
+              tokensInput: 3559, tokensOutput: 39, tokensReasoning: 0, tokensCacheRead: 0, tokensCacheWrite: 0, costUsd: 0,
+              model: 'fix-model-1', agent: 'lane', reason: null,
+              terminalErrorClass: 'rate-limit', terminalStatusCode: 429, finishReason: 'error',
+            },
+          }),
+        },
+      }),
+    };
+    return { ...harness, ...stores, deps };
+  }
+
+  async function failedReview(): Promise<{ harness: Harness; restart: (from: Harness) => Harness }> {
+    const stateDir = mkdtempSync(join(tmpdir(), 'fix-round-limit-'));
+    stateDirs.push(stateDir);
+    const harness = await makeHarness(runRecord(), [collectedAttempt()], { stateDir });
+    await seedReviewFailure(harness, [blockerFinding()]);
+    return { harness: opened(harness, stateDir), restart: (from) => opened(from, stateDir) };
+  }
+
+  /** Prepare fix attempt `ordinal` on seat `seatIndex`, let its lane end on the limit, and collect it. */
+  async function runLimitedFix(harness: Harness, ordinal: number, seatIndex: number): Promise<void> {
+    expect(await advance(harness)).toMatchObject({
+      outcome: 'acted', step: 'prepare', key: prepareKey(1, seatIndex, ordinal), reasonCode: 'prepared',
+    });
+    const attemptId = (await harness.runRepo.get(RUN_ID))?.attemptIds[ordinal - 1] as string;
+    const sessionId = 'session-fix-' + ordinal;
+    await admit(harness, attemptId);
+    harness.setDispatchAnswer(async () => {
+      const prepared = (await harness.attemptRepo.findAttemptById(attemptId))!;
+      const ended: AttemptRecord = {
+        ...prepared, revision: (prepared.revision ?? 0) + 1, state: 'ended', sessionId, updatedAtIso: LATER,
+        completionReceipt: { attemptId, sessionId, endedAtIso: LATER, authoritative: true, exitStatus: null, stoppedByRequest: false },
+      };
+      await harness.attemptRepo.saveAttempt(ended);
+      return { outcome: 'started', attempt: ended, sessionId };
+    });
+    expect(await advance(harness)).toMatchObject({ step: 'dispatch', key: dispatchKey(1, seatIndex, ordinal), reasonCode: 'dispatch-started' });
+    let step = await advance(harness);
+    while (step.outcome === 'entered' && step.state !== 'seat-failed') {
+      step = await advance(harness);
+    }
+    expect(step).toMatchObject({ outcome: 'acted', step: 'collect', result: 'completed', reasonCode: 'collected' });
+    expect(await harness.attemptRepo.findAttemptById(attemptId)).toMatchObject({
+      state: 'collected', outcome: 'no-commit', stopReason: 'rate-limited', seatSelection: { role: 'fix', seatIndex },
+    });
+  }
+
+  it('tries every fix seat once and then parks, without a gate, a review or a new round', async () => {
+    const { harness } = await failedReview();
+    await runLimitedFix(harness, 2, 0);
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'seat-failed' });
+    await runLimitedFix(harness, 3, 1);
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'seat-failed' });
+
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: expect.stringMatching(/^(fix-seats|seat-plan)-exhausted$/) });
+    const parked = await harness.runRepo.get(RUN_ID);
+    expect(parked).toMatchObject({ round: 1, parkCount: 1 });
+    const fixes = (await harness.attemptRepo.listAttemptsByWorkOrder('wo-example-1')).filter((attempt) => attempt.kind === 'fix');
+    expect(fixes.map((attempt) => attempt.seatSelection?.seatId).sort()).toEqual(['fx-1', 'fx-2']);
+    expect(harness.gateRequests).toHaveLength(0);
+    expect(harness.reviewRequests).toHaveLength(0);
+  });
+
+  it('goes on with the next seat after a restart between the result and the next start', async () => {
+    const { harness, restart } = await failedReview();
+    await runLimitedFix(harness, 2, 0);
+    const second = restart(harness);
+    expect(await advance(second)).toEqual({ outcome: 'entered', state: 'seat-failed' });
+    const third = restart(second);
+    await runLimitedFix(third, 3, 1);
+    const last = restart(third);
+    expect(await advance(last)).toEqual({ outcome: 'entered', state: 'seat-failed' });
+    expect(await advance(restart(last))).toMatchObject({ outcome: 'parked' });
+    expect((await last.runRepo.get(RUN_ID))?.attemptIds).toHaveLength(3);
   });
 });
 
