@@ -541,7 +541,13 @@ describe('DetachedGateJobs', { timeout: 120_000 }, () => {
     }
     // An overrun would only repeat, so it is final.
     const overrun = await local.run(['sh', '-c', 'echo more than the cap'], { maxBufferBytes: 4 });
-    expect(overrun).toEqual({ ...none, signal: 'SIGKILL', error: expect.any(String), errorCode: 'max-buffer' });
+    expect(overrun).toEqual({
+      ...none,
+      signal: 'SIGKILL',
+      error: expect.any(String),
+      errorCode: 'max-buffer',
+      commandEnded: true,
+    });
     await expectOverrun(overrun);
   });
 
