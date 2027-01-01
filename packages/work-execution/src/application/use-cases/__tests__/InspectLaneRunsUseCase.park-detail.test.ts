@@ -15,7 +15,7 @@ import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import { buildLaneRunStepKey, laneRunParkLabelKey } from '../../../domain/lane-run-keys.js';
-import { laneRunIntentEntry, laneRunResultEntry, type LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
+import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry, type LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { ConductorHaltAdapter } from '../../../infrastructure/adapters/ConductorHaltAdapter.adapter.js';
@@ -142,6 +142,22 @@ describe('InspectLaneRunsUseCase parkDetail (GB3c)', () => {
   it('CB2b 7c. an admission refusal for a project no host serves shows no-project-host', async () => {
     const view = await inspectView(gb2Record(), [resultPair(0, stepKey('dispatch', 0, 1), 'refused', 'dispatch-refused', 'no-project-host')]);
     expect(view.parkDetail).toBe('no-project-host');
+  });
+
+  it('a branch-behind park shows its merge conflict', async () => {
+    const repo = new LaneRunRepositoryAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
+    const parked = { reason: 'branch-behind', qualifier: null, parkedFrom: 'merging', questionId: null } as const;
+    expect((await repo.create(runRecord({ parked, parkCount: 1 }))).outcome).toBe('saved');
+    const label = laneRunParkLabelKey(RUN_ID, '01JB0000000000000000000077');
+    if (!label.ok) throw new Error('fixture key');
+    await journal.append(laneRunConductEntry('01JB0000000000000000000071', RUN_ID, 'parked', NOW));
+    await journal.append(laneRunIntentEntry('01JB0000000000000000000072', RUN_ID, label.key, null, NOW));
+    await journal.append(laneRunResultEntry('01JB0000000000000000000073', RUN_ID, label.key, 'completed', 'park-labelled', NOW, 'pr-merge-conflict'));
+    const result = await new InspectLaneRunsUseCase({
+      runRepo: repo, runJournal: journal, halt: new ConductorHaltAdapter(), driverLease: new ConductorDriverLeaseAdapter(),
+    }).inspectLaneRuns({ nowIso: NOW });
+    expect(result).toMatchObject({ outcome: 'listed', runs: [{ parkDetail: 'pr-merge-conflict' }] });
   });
 
   it('8. a later dispatch-step result with a next-seat token does not shadow the refusal detail', async () => {
