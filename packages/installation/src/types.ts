@@ -567,6 +567,7 @@ export interface ConductorPolicy {
   readonly maxDiffFiles?: number;
   /** Whether an ordered gate list runs on its host as one sequence, each command still with its own result; default false. */
   readonly gateSequence?: boolean;
+  readonly attestAllowOldQualityFindings?: boolean;
   /**
    * Whether a review runs as a detached job that a later pass accepts from its receipt; default false.
    * Remove the key before rolling back to a build that does not know it: that build refuses the whole
@@ -793,6 +794,7 @@ export interface ResolvedConductorPolicy {
   readonly maxDiffFiles: number;
   /** Whether an ordered gate list runs on its host as one sequence (default false). */
   readonly gateSequence: boolean;
+  readonly attestAllowOldQualityFindings: boolean;
   /** Whether a review runs as a detached job that a later pass accepts from its receipt (default false). */
   readonly detachedReviews: boolean;
   /** Whether new starts are capped while too many reviews are unfinished (default false); not read yet. */

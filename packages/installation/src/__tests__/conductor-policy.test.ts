@@ -913,6 +913,32 @@ describe('policy.conductor.gateSequence', () => {
   });
 });
 
+describe('policy.conductor.attestAllowOldQualityFindings', () => {
+  it('defaults attestAllowOldQualityFindings to false', () => {
+    expect(DEFAULT_CONDUCTOR_POLICY.attestAllowOldQualityFindings).toBe(false);
+    expect(resolveConductorPolicy({ conductor: { enabled: true } } as never).attestAllowOldQualityFindings).toBe(false);
+    for (const attestAllowOldQualityFindings of [true, false]) {
+      const parsed = parseV2Fixture(withConductor({ enabled: true, attestAllowOldQualityFindings }));
+      expect(resolveConductorPolicy(parsed.policy).attestAllowOldQualityFindings).toBe(attestAllowOldQualityFindings);
+    }
+  });
+
+  it('refuses anything but a boolean, and resolves a malformed value to the default policy', () => {
+    for (const attestAllowOldQualityFindings of ['true', 1, null]) {
+      const result = parseInstallation(withConductor({ enabled: true, attestAllowOldQualityFindings }));
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors).toEqual([
+          'policy.conductor.attestAllowOldQualityFindings: must be a boolean',
+        ]);
+      }
+      expect(
+        resolveConductorPolicy({ conductor: { enabled: true, attestAllowOldQualityFindings } } as never),
+      ).toEqual(DEFAULT_CONDUCTOR_POLICY);
+    }
+  });
+});
+
 describe('policy.conductor.detachedReviews', () => {
   const revision = (block: object): string => conductorRevision(resolveConductorPolicy({ conductor: { enabled: true, ...block } } as never));
 
