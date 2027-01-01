@@ -13,6 +13,7 @@ export const ROUTES: readonly RouteFact[] = [
   { href: "/lanes", label: "Lanes", sample: false },
   { href: "/projects", label: "Projects", sample: false },
   { href: "/progress", label: "Progress", sample: false },
+  { href: "/board", label: "Board", sample: false },
   { href: "/attempt", label: "Attempt", sample: false },
   { href: "/todo", label: "To-do", sample: false },
   { href: "/questions", label: "Questions", sample: false },
