@@ -113,6 +113,7 @@ function canonicalSwitchOptions(policy: ResolvedConductorPolicy): Record<string,
   return {
     // Hashed only when it is on, so existing installations keep their revision.
     ...(policy.gateSequence ? { gateSequence: true } : {}),
+    ...(policy.attestAllowOldQualityFindings ? { attestAllowOldQualityFindings: true } : {}),
     // Hashed only when it is on, so existing installations keep their revision.
     ...(policy.detachedReviews ? { detachedReviews: true } : {}),
     // Hashed only when it is on, so existing installations keep their revision.
