@@ -3008,3 +3008,37 @@ describe("GatePredicateAdapter with a worktreeHost", () => {
     expect(peak).toBe(1);
   });
 });
+
+// REPLAY-1: the stored detail of a turbo command states how many tasks came from the cache.
+// Information only: the verdict, the exit code and every other field keep the value they had.
+describe('GatePredicateAdapter turbo cache count in the detail', () => {
+  const TURBO_SUMMARY = ' Tasks:    12 successful, 12 total\nCached:    10 cached, 12 total\n  Time:    4.2s \n';
+
+  function scriptFor(buildResult: Partial<CommandRunResult>): (argv: readonly string[]) => Partial<CommandRunResult> {
+    return (argv) => {
+      if (argv.includes('build')) {
+        return buildResult;
+      }
+      return happyGit(argv);
+    };
+  }
+
+  it('stores the count behind the exit code and keeps the verdict', async () => {
+    const { adapter } = makeAdapter(scriptFor({ exitCode: 0, stdout: TURBO_SUMMARY }));
+    const results = evaluatedResults(await adapter.evaluateGatePredicates(REQUEST));
+    expect(results[2]).toMatchObject({ verdict: 'pass', exitCode: 0, detail: 'exit 0, 10 of 12 tasks from the cache' });
+  });
+
+  it('keeps exit 1 in front when the command failed', async () => {
+    const { adapter } = makeAdapter(scriptFor({ exitCode: 1, stdout: TURBO_SUMMARY }));
+    const results = evaluatedResults(await adapter.evaluateGatePredicates(REQUEST));
+    expect(results[2]).toMatchObject({ verdict: 'fail', exitCode: 1, detail: 'exit 1, 10 of 12 tasks from the cache' });
+  });
+
+  it('keeps the detail as it was when there is no summary', async () => {
+    const { adapter } = makeAdapter(scriptFor({ exitCode: 0, stdout: 'a:build: built a\n' }));
+    const results = evaluatedResults(await adapter.evaluateGatePredicates(REQUEST));
+    expect(results[2]).toMatchObject({ detail: 'exit 0' });
+    expect((results[2] as { detail: string }).detail).toBe('exit 0');
+  });
+});
