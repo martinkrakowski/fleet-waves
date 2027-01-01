@@ -1033,6 +1033,38 @@ describe('policy.conductor.reviewQueueCap', () => {
   });
 });
 
+describe('policy.conductor.mergeOwnerItems', () => {
+  const resolved = (block: object) => resolveConductorPolicy({ conductor: { enabled: true, ...block } } as never);
+
+  it('is off when absent, and kept as written', () => {
+    expect(resolveConductorPolicy(parseV2Fixture(withConductor({ enabled: true })).policy).mergeOwnerItems).toBe(false);
+    for (const mergeOwnerItems of [true, false]) {
+      const parsed = parseV2Fixture(withConductor({ enabled: true, mergeOwnerItems }));
+      expect(parsed.policy?.conductor?.mergeOwnerItems).toBe(mergeOwnerItems);
+      expect(resolveConductorPolicy(parsed.policy)).toEqual({ ...DEFAULT_CONDUCTOR_POLICY, enabled: true, mergeOwnerItems });
+    }
+  });
+
+  it('refuses anything but a boolean, and a misspelled key', () => {
+    for (const mergeOwnerItems of ['true', 1, null, [], {}]) {
+      expect(parseInstallation(withConductor({ enabled: true, mergeOwnerItems }))).toEqual({
+        ok: false,
+        errors: ['policy.conductor.mergeOwnerItems: must be a boolean'],
+      });
+      expect(resolved({ mergeOwnerItems })).toEqual(DEFAULT_CONDUCTOR_POLICY);
+    }
+    expect(parseInstallation(withConductor({ enabled: true, mergeOwnerItem: true }))).toEqual({
+      ok: false,
+      errors: ['policy.conductor: unknown key'],
+    });
+  });
+
+  it('changes the conductor revision only when it is on', () => {
+    expect(conductorRevision(resolved({ mergeOwnerItems: false }))).toBe(conductorRevision(resolved({})));
+    expect(conductorRevision(resolved({ mergeOwnerItems: true }))).not.toBe(conductorRevision(resolved({})));
+  });
+});
+
 describe('policy.conductor.ciRerunFailedOnce', () => {
   const revision = (block: object): string => conductorRevision(resolveConductorPolicy({ conductor: { enabled: true, ...block } } as never));
 

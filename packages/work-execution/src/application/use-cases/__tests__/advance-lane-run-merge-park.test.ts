@@ -1663,6 +1663,24 @@ describe('AdvanceLaneRunUseCase park notice re-raise (KF-4)', () => {
     expect((await harness.runRepo.get(RUN_ID))?.parked?.questionId).toBe(QUESTION_ID);
   });
 
+  it('raises the notice again on every advance until the merge item is recorded, and never holds up the park', async () => {
+    const harness = await mergingHarness({ wireParkNotice: true, autoMergeEnabled: false });
+    harness.setAttentionAnswer({ outcome: 'recorded', mergeItem: 'failed' });
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'owner-merge', qualifier: null });
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'parked' });
+    expect(harness.recordParkAttentionCalls).toHaveLength(2);
+    expect(harness.askParkQuestionCalls).toHaveLength(2);
+    expect((await harness.runRepo.get(RUN_ID))?.parked).toMatchObject({ reason: 'owner-merge', questionId: null });
+
+    harness.setAttentionAnswer({ outcome: 'exists' });
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'parked' });
+    expect(harness.recordParkAttentionCalls).toHaveLength(3);
+    expect((await harness.runRepo.get(RUN_ID))?.parked?.questionId).toBe(QUESTION_ID);
+
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'parked' });
+    expect(harness.recordParkAttentionCalls).toHaveLength(3);
+  });
+
   it('test 14: once the question id is saved, further advances raise nothing', async () => {
     const harness = await mergingHarness({ wireParkNotice: true, autoMergeEnabled: false });
     expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'owner-merge', qualifier: null });

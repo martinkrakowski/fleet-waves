@@ -3,7 +3,7 @@ import { snapshotPlainData, type IsProxy } from '@fleet/shared';
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
 import type { AdvanceLaneRunRefusal, AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import { readAgyGuardChecks } from '../../../domain/agy-guard-check.js';
-import type { ActionJournalEntryRecord, AttemptRecord } from '../../../domain/execution-records.js';
+import type { ActionJournalEntryRecord, AttemptRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import type { LaneRunFacts } from '../../../domain/lane-run-decider.js';
 import type { PremergeCarry } from '../../../domain/receipt-carry.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
@@ -34,6 +34,7 @@ import { conductedRunnerOf } from './conducted-host.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { workOrderHoldFacts } from '../work-order-hold-facts.js';
 import { parseStoredPredicateResult } from '../RequestAttemptAcceptanceUseCase.use-case.js';
+import { parseForgeRepositoryCoordinates } from '../../../domain/held-work-order.js';
 
 /** What every advance step reads: the use case's dependencies. Per call, never per run. */
 export interface AdvanceStepContext {
@@ -471,10 +472,32 @@ async function failedGuardCheckOf(
   }
 }
 
+/** The merge owner item of a run parked for the owner to merge; nothing without a pull request or a readable repository. */
+function mergeItemOf(
+  record: LaneRunRecord,
+  reason: LaneRunParkReason,
+  workOrder: WorkOrderRecord,
+): Pick<LaneRunParkRequest, 'mergeItem'> {
+  const coordinates = reason === 'owner-merge' ? parseForgeRepositoryCoordinates(workOrder.repository) : null;
+  if (coordinates === null || record.prNumber === null) {
+    return {};
+  }
+  return {
+    mergeItem: {
+      repository: `${coordinates.owner}/${coordinates.repo}`,
+      number: record.prNumber,
+      laneId: workOrder.planRef?.laneId ?? workOrder.laneId,
+      planId: workOrder.planRef?.planId ?? null,
+    },
+  };
+}
+
 /**
  * Re-raise (or raise) the notice of an ALREADY parked record under its saved
  * park ordinal. Failure-tolerant and idempotent like the save path: the ports
  * dedupe by key, so a repeat answers `exists` and costs one call per advance.
+ * While the merge item could not be recorded the question id is not saved, so
+ * the next advance raises the notice, and with it the item, again.
  */
 export async function raiseParkNotice(
   ctx: AdvanceStepContext,
@@ -510,12 +533,13 @@ export async function raiseParkNotice(
         : {}),
       ...(causes === null ? {} : { causes: causes.causes, causesState: causes.state, ...(causes.escalation === null ? {} : { escalation: causes.escalation }) }),
       ...(await failedGuardCheckOf(ctx, record, reason)),
+      ...mergeItemOf(record, reason, workOrder),
     };
-    await parkNotice.recordParkAttention(parkRequest);
+    const notice = await parkNotice.recordParkAttention(parkRequest);
     if (parkNeedsOwnerQuestion(reason, qualifier)) {
       const asked = await parkNotice.askParkQuestion(parkRequest);
       const questionId = asked.outcome === 'recorded' || asked.outcome === 'exists' ? asked.questionId : undefined;
-      if (questionId !== undefined && reason !== 'one-way-door') {
+      if (questionId !== undefined && reason !== 'one-way-door' && notice?.mergeItem !== 'failed') {
         const current = await ctx.deps.runRepo.get(record.runId);
         if (current !== null && current.parked !== null && current.parked.questionId === null) {
           await saveOrRefuse(ctx,

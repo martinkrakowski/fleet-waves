@@ -156,12 +156,19 @@ const PID_STATE = END_GROUP + NAMES_ARGUMENT_FUNCTION + String.raw`pid_state() {
  * and an unread request would be cut). A new job moves its ticket into its directory first, so the ticket is
  * used once. Before a new job is launched the launcher has to run `true`; one that fails or hangs is left out, which
  * the empty file `no-launcher` records. The job looks at its recorded start before and after it writes its pid, and
- * a late one removes the pid and the request and ends (see `JOB_START_LIMIT_SECONDS`). The job itself never sees
+ * a late one removes the pid and the request and ends (see `JOB_START_LIMIT_SECONDS`).
+ *
+ * `own` is set only once this process has made the directory itself, and the one EXIT trap removes the directory only
+ * then, once, as the last act: every refusal answers first and leaves the removal to it. A signal ends the script with
+ * 128 plus its number, so nothing is launched and nothing is answered after it. A signal between the `mkdir` and the
+ * record of who made the directory is only noted, and ends the script right after it. Before the launch `own` is
+ * emptied: from then on the directory belongs to the job. The job itself never sees
  * the two variables the launcher finds the user's service manager with. Prints `RUNNING|EXISTS <start> <deadline>`, `OTHER`, `NOTOOLS`, `NOTICKET` or `ERROR`.
  */
 const START_SCRIPT = READ_LINE + TRUSTED_DIR + READ_ENTRY + String.raw`umask 077
 root=$1; id=$2; secs=$3; attempt=$4; head=$5; kind=$6; tsecs=$7; launcher=$8; shift 8
 dir=$root/$id
+own=; got=
 now=$(date +%s)
 fail() { cat >/dev/null 2>&1; echo "$1"; exit 0; }
 wrapper='d=$1; secs=$2; tmo=$3; shift 3
@@ -179,20 +186,25 @@ for t in /usr/bin/timeout /bin/timeout; do [ -x "$t" ] && { tmo=$t; break; }; do
 [ -n "$tmo" ] || fail NOTOOLS
 mkdir -p -- "$root" 2>/dev/null || fail ERROR
 trusted "$root" || fail ERROR
-if mkdir -m 700 -- "$dir" 2>/dev/null; then
-  trap 'rm -rf -- "$dir"' EXIT INT TERM HUP
+trap 'if [ -n "$own" ]; then rm -rf -- "$dir"; fi' EXIT
+trap 'got=129' HUP; trap 'got=130' INT; trap 'got=143' TERM
+if mkdir -m 700 -- "$dir" 2>/dev/null; then own=yes; fi
+trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+if [ -n "$got" ]; then exit "$got"; fi
+if [ -n "$own" ]; then
   mv -- "$root/slots/ticket-$id" "$dir/ticket" 2>/dev/null || fail NOTICKET
   entry "$dir/ticket" && [ "$who" = "$id" ] && [ $((now - at)) -le "$tsecs" ] || fail NOTICKET
   deadline=$((now + secs))
   if ! { printf "%s %s %s %s %s %s\n" "$now" "$deadline" "$id" "$attempt" "$head" "$kind" > "$dir/meta.tmp" && mv "$dir/meta.tmp" "$dir/meta"; }; then
-    rm -rf -- "$dir"; fail ERROR
+    fail ERROR
   fi
   if ! { cat > "$dir/request.tmp" && mv "$dir/request.tmp" "$dir/request"; }; then
-    rm -rf -- "$dir"; echo ERROR; exit 0
+    echo ERROR; exit 0
   fi
   if [ -n "$launcher" ] && ! "$tmo" -s KILL ${String(LAUNCHER_PROBE_SECONDS)} $launcher true >/dev/null 2>&1 </dev/null; then
     launcher=; : > "$dir/no-launcher"
   fi
+  own=
   trap - EXIT INT TERM HUP
   setsid $launcher sh -c "$wrapper" fleet-review-job "$dir" "$secs" "$tmo" "$@" >/dev/null 2>&1 </dev/null &
   echo "RUNNING $now $deadline"

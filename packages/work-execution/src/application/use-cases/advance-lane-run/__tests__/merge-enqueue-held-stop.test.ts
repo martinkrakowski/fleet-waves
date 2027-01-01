@@ -54,6 +54,7 @@ interface Scenario {
   readonly list?: () => unknown;
   /** Absent: `dropMergeEntry` is not wired. */
   readonly drop?: () => unknown;
+  readonly journal?: () => unknown;
   readonly minted?: string | null;
   readonly withQueue?: boolean;
   readonly head12?: string;
@@ -64,6 +65,9 @@ async function runDrop(scenario: Scenario) {
   const drops: unknown[] = [];
   const drop = scenario.drop;
   const minted = scenario.minted === undefined ? MINTED : scenario.minted;
+  const defaultJournal = () => (minted === null ? [] : [{
+    kind: 'intent', runId: RUN_ID, key: `${RUN_ID}/r0/merge-enqueue@${HEAD12}`, mintedId: minted,
+  }]);
   const ctx = {
     deps: {
       ...(scenario.withQueue === false
@@ -83,6 +87,7 @@ async function runDrop(scenario: Scenario) {
             forgeRepository: REPOSITORY,
           }),
       runJournal: {
+        listForRun: async () => (scenario.journal ?? defaultJournal)(),
         listForKey: async () => (minted === null ? [] : [{ kind: 'intent', mintedId: minted }]),
       },
     },
@@ -206,6 +211,42 @@ describe('dropHeldMergeEntryForForceStop', () => {
     for (const answer of [{ outcome: 'refused', reason: 'unknown-entry' }, { outcome: 'refused', reason: 'invalid-entry-id' }]) {
       expect((await runDrop({ drop: () => answer })).outcome).toEqual(WAITING);
     }
+  });
+
+  it('a force stop drops the entry of the last hand-off', async () => {
+    const first = '01JB000000000000000000000D';
+    const second = '01JB000000000000000000000E';
+    const firstKey = `${RUN_ID}/r0/merge-enqueue@${HEAD12}`;
+    const secondKey = `${RUN_ID}/r0/merge-enqueue@${HEAD12}/retry1`;
+    const journal = () => [
+      { kind: 'intent', runId: RUN_ID, key: firstKey, mintedId: first },
+      { kind: 'result', runId: RUN_ID, key: firstKey, outcome: 'completed', reasonCode: 'merge-held' },
+      { kind: 'intent', runId: RUN_ID, key: secondKey, mintedId: second },
+      { kind: 'result', runId: RUN_ID, key: secondKey, outcome: 'completed', reasonCode: 'merge-held' },
+    ];
+    const run = await runDrop({
+      journal,
+      list: () => [heldEntry({ entryId: first }), heldEntry({ entryId: second })],
+      drop: dropped,
+    });
+    expect(run.outcome).toBeNull();
+    expect(run.drops).toEqual([{ entryId: second, deadlineIso: '2026-10-27T10:01:00.000Z' }]);
+
+    const unreadable = await runDrop({
+      journal: () => {
+        throw new Error('journal down');
+      },
+      drop: dropped,
+    });
+    expect(unreadable.outcome).toEqual(WAITING);
+    expect(unreadable.drops).toEqual([]);
+
+    const absent = await runDrop({
+      journal: () => [{ kind: 'intent', runId: RUN_ID, key: `${RUN_ID}/r1/merge-enqueue@${HEAD12}`, mintedId: second }],
+      drop: dropped,
+    });
+    expect(absent.outcome).toEqual(INCONSISTENT);
+    expect(absent.drops).toEqual([]);
   });
 });
 

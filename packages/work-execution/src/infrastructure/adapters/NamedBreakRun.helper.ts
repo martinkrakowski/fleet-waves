@@ -30,7 +30,6 @@ import { readGateSlotCapacity } from './GateSlotBudget.helper.js';
 import { RECORDED_OBJECTS_GIT_ENV_VARS } from './GitClonePinning.helper.js';
 import {
   ABS_PATH_SH,
-  CLEANUP_SH,
   COMMAND_TIMEOUT_MS,
   COMMON_GIT_DIR_SH,
   decodeReport,
@@ -98,7 +97,8 @@ const NAMED_BREAK_READ_SCRIPT = STATE_ROOT_SH + String.raw`dir=$state/fleet-v2/n
  * The job inherits the lock on descriptor 8, so there is no moment between the
  * two at which another call could take it. Whoever gets the lock and finds a
  * folder without a word has found a dead job: the folder is made anew, and the
- * private folder that job recorded is handed on for deletion.
+ * private folder that job recorded is handed on for deletion. Its record stays
+ * until the new job has one of its own, so a job that dies early loses nothing.
  */
 const NAMED_BREAK_START_SCRIPT = String.raw`script=$1
 shift
@@ -111,9 +111,10 @@ command exec 8>>"$dir.lock" || answer FAILED
 flock -n 8 || answer RUNNING
 [ ! -f "$dir/word" ] || answer RUNNING
 old=
-[ ! -f "$dir/private" ] || IFS= read -r old < "$dir/private"
+[ ! -f "$dir/private" ] || IFS= read -r old < "$dir/private" || old=
 rm -rf -- "$dir"
 mkdir -m 700 -- "$dir" "$dir/meta" "$dir/payload" "$dir/reports" || answer FAILED
+[ -z "$old" ] || printf '%s\n' "$old" > "$dir/private" || answer FAILED
 i=0
 while [ "$i" -lt "$6" ]; do
   i=$((i + 1))
@@ -123,28 +124,118 @@ while [ "$i" -lt "$6" ]; do
     [ "$(wc -c < "$dir/payload/$i")" -eq "$len" ] &&
     IFS= read -r _ || { rm -rf -- "$dir"; answer FAILED; }
 done
-setsid sh -c "$script" fleet-named-break-run "$1" "$2" "$common" "$4" "$5" "$6" "$7" "$8" "$old" </dev/null >/dev/null 2>&1 &
+setsid sh -c "$script" fleet-named-break-run "$1" "$2" "$common" "$4" "$5" "$6" "$7" "$8" "$old" "$3" </dev/null >/dev/null 2>&1 &
 answer STARTED
+`;
+
+/**
+ * The one removal of a private folder, for the job's own and for one that a
+ * dead job left. `ours` is its check, and `cleanup` itself asks it, so no
+ * value of `$tmp` from anywhere else can reach `rm`: a direct child of the
+ * temporary base with the name pattern of this script, no link, a folder of
+ * this user when it is there, and neither the worktree, the git directory nor
+ * a folder above one of them. The base must be open to this user, or a folder
+ * in it would only seem to be gone. `$tmp` is always set once, to a whole path.
+ * A folder that a test closed is opened and deleted in a second try.
+ */
+const REMOVE_SH = String.raw`ours() {
+  [ "${"$"}{1%/*}" = "$tmpbase" ] && [ -x "$tmpbase" ] && [ ! -L "$1" ] || return 1
+  case ${"$"}{1##*/} in *[!A-Za-z0-9.-]*) return 1;; fleet-named-breaks.??????) ;; *) return 1;; esac
+  [ -e "$1" ] || return 0
+  [ -d "$1" ] && [ -O "$1" ] || return 1
+  real=$(realpath -- "$1") || return 1
+  for kept in "$worktree" "$gitdir"; do
+    kept=$(realpath -m -- "$kept") || return 1
+    case $kept/ in "$real"/*) return 1;; esac
+  done
+}
+cleanup() {
+  [ -n "$tmp" ] && ours "$tmp" && [ -e "$tmp" ] || return 0
+  rm -rf -- "$tmp" && return 0
+  chmod -R u+rwX -- "$tmp"
+  sleep 1
+  rm -rf -- "$tmp"
+}
+`;
+
+/**
+ * Sweep the folders that dead jobs of other keys left.
+ *
+ * `sweep` looks at no more than 64 other keys in one job, and every key counts,
+ * whatever its state. The file `position` holds the last key looked at; the
+ * next sweep starts behind it and wraps around, so no number of keys that
+ * cannot be swept hides a later one. The position is written by rename and
+ * before the key is looked at, so a key at which a job dies does not stop the
+ * next one either. A missing or damaged position means the first key, and so
+ * does anything that is not a plain file of this user; the next write replaces
+ * it. A folder there is removed only when it is empty. Otherwise it stays, and
+ * the file `sweep-refused` of the job says so. One job sweeps at a time; another one goes on without a sweep. Keys have one length
+ * and only hexadecimal digits, so the order of their names is the same everywhere.
+ *
+ * `sweep_key` works under the lock of its key. It clears a record only when
+ * the folder is gone, and touches neither the word nor the reports.
+ */
+const SWEEP_SH = String.raw`is_key() {
+  [ "${"$"}{#1}" -eq 105 ] || return 1
+  case $1 in *[!0-9a-f-]*) return 1;; esac
+}
+sweep_key() (
+  flock -n 6 || exit 0
+  [ ! -L "$1" ] && [ -f "$1/private" ] && [ ! -L "$1/private" ] || exit 0
+  IFS= read -r left < "$1/private" && ours "$left" || exit 0
+  tmp=$left
+  cleanup
+  [ -e "$tmp" ] || rm -f -- "$1/private"
+) 6>>"$1.lock"
+sweep() {
+  last=
+  if [ -d "$root/position" ] && [ ! -L "$root/position" ]; then
+    rmdir -- "$root/position" || printf 'position is a folder that is not empty\n' > "$dir/sweep-refused"
+  elif [ -f "$root/position" ] && [ ! -L "$root/position" ] && [ -O "$root/position" ]; then
+    last=$(head -c 106 -- "$root/position")
+  fi
+  is_key "$last" || last=
+  looked=0
+  for part in behind before; do
+    for key in "$root"/*-*; do
+      name=${"$"}{key##*/}
+      is_key "$name" && [ "$key" != "$dir" ] || continue
+      where=before
+      [ ! "$name" \> "$last" ] || where=behind
+      [ "$where" = "$part" ] || continue
+      [ "$looked" -lt 64 ] || return 0
+      looked=$((looked + 1))
+      printf '%s\n' "$name" > "$dir/position.tmp" && mv -fT -- "$dir/position.tmp" "$root/position"
+      sweep_key "$key"
+    done
+  done
+}
 `;
 
 /**
  * The outer job script. Positional arguments: head, breaks digest, the resolved
  * common git directory, gate-slot path, slots, break count, inner script, most
- * bytes of reports to keep, and the private folder a dead job left, if any;
- * that one is deleted only as a direct child of the temporary base with the
- * name this script gives. It works from `/`, records its own private folder,
- * takes one host-wide lock and one gate slot, bounds the inner work to 1500
- * seconds from the moment the slot is taken, and writes one result word by
- * rename. A stopped or crashed job leaves no word on purpose: the next call
- * runs it again.
+ * bytes of reports to keep, the private folder a dead job of this key left, if
+ * any, and the worktree, which is only compared with what is deleted. It works
+ * from `/`, first deletes that folder and sweeps those of other keys, then
+ * records its own private folder, takes one host-wide lock and one gate slot,
+ * bounds the inner work to 1500 seconds from the moment the slot is taken, and
+ * writes one result word by rename. A stopped or crashed job leaves no word on
+ * purpose: the next call runs it again.
  */
 const NAMED_BREAK_OUTER_SCRIPT = STATE_ROOT_SH + ABS_PATH_SH + TMP_BASE_SH + String.raw`root=$state/fleet-v2/named-breaks
 dir=$root/$1-$2
+gitdir=$3
+worktree=${"$"}{10}
 tmp=
 job=
-` + CLEANUP_SH + JOB_END_SH + JOB_SETUP_SH + String.raw`if [ "${"$"}{9%/*}" = "$tmpbase" ] && [ ! -L "$9" ]; then
-  case ${"$"}{9##*/} in fleet-named-breaks.??????) tmp=$9; cleanup;; esac
+` + REMOVE_SH + JOB_END_SH + JOB_SETUP_SH + SWEEP_SH + String.raw`if ours "$9"; then
+  tmp=$9
+  cleanup
 fi
+tmp=
+if command exec 7>>"$root/sweep.lock" && flock -n 7; then sweep; fi
+exec 7>&-
 tmp=$(mktemp -d "$tmpbase/fleet-named-breaks.XXXXXX") || end setup-failed
 printf '%s\n' "$tmp" > "$dir/private.tmp" && mv -f -- "$dir/private.tmp" "$dir/private" || end setup-failed
 flock -o -w 600 -E 76 "$root/host.lock" env FLEET_V2_GATE_SLOTS="$5" FLEET_V2_GATE_WAIT_MAX_SECONDS=600 "$4" timeout -k 10 1500 sh -c "$7" fleet-named-break-inner "$common" "$1" "$tmp" "$6" "$dir" "$8" 2>"$dir/stderr" &
@@ -158,8 +249,13 @@ flock -o -w 600 -E 76 "$root/host.lock" env FLEET_V2_GATE_SLOTS="$5" FLEET_V2_GA
  *
  * `timeout` puts a test run in a process group of its own, out of reach of the
  * limit on the whole work, so the run is a background child which the trap
- * ends. A test run stopped at its limit before it wrote a report counts as a
- * report without tests. The changed text goes into a plain file only: with a
+ * ends. The trap asks the job table of the shell, not a variable: only a child
+ * that the shell still lists as running gets a signal, so a stop between the
+ * start of a run and the next line ends that run, and the number of a run that
+ * was already waited for is never used again. The signal is sent once more
+ * after a short pause so a wrapper that has only just started does
+ * not lose it. A test run stopped at its limit before it wrote a report counts
+ * as a report without tests. The changed text goes into a plain file only: with a
  * link anywhere on its path the write would leave the private folder. The path
  * is checked again before the file is restored, because a test ran in between.
  * Each report follows a line with its break, its kind and the word of its run,
@@ -169,9 +265,16 @@ flock -o -w 600 -E 76 "$root/host.lock" env FLEET_V2_GATE_SLOTS="$5" FLEET_V2_GA
 const NAMED_BREAK_INNER_SCRIPT = String.raw`exec 9>&-
 set -f
 umask 022
-run=
 pre=
-trap 'if [ -n "$run" ]; then kill -TERM "$run"; wait "$run"; fi; exit 143' HUP INT TERM
+running() {
+  jobs -l > "$tmp/jobs" || return 1
+  while IFS= read -r line; do
+    case $line in *" $! Running"*) return 0;; esac
+  done < "$tmp/jobs"
+  return 1
+}
+trap 'if running; then kill -TERM "$!"; sleep 0.05; if running; then kill -TERM "$!"; fi; wait "$!"; fi
+exit 143' HUP INT TERM
 common=$1
 tmp=$3
 res=$5
@@ -200,7 +303,6 @@ run_test() {
   run=$!
   wait "$run"
   rc=$?
-  run=
   cd -- "$work" || exit 3
   case $rc in
     0) word=pass;;
@@ -443,7 +545,13 @@ export function createNamedBreakReader(
       if (parsed.breaks.length === 0) {
         return { state: 'nothing-to-run' };
       }
-      const digest = createHash('sha256').update(JSON.stringify(parsed.breaks)).digest('hex');
+      // The owned paths belong to the key: another set of paths is another job,
+      // and its start checks every break again. Their order does not matter; they
+      // are sorted by code unit, so that the key is the same in every locale.
+      const owned = [...new Set(options.ownedPaths)].sort((a, b) => (a < b ? -1 : 1));
+      const digest = createHash('sha256')
+        .update(JSON.stringify([parsed.breaks, owned]))
+        .digest('hex');
       return await readRecorded(headSha, digest, parsed.breaks, run)
         ?? await stageAndStart(options, parsed.breaks, headSha, digest, run);
     } catch {

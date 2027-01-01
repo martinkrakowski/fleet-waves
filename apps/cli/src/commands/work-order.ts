@@ -7,38 +7,77 @@ import {
   WORK_ORDER_RISKS,
   parseBaseBranch,
   resolveWorkOrderRisk,
+  startBriefRefusal,
+  type PrepareBriefPackageRequest,
 } from '@fleet/work-execution';
 import { CliUsageError, str, optStr, optNum, strArr, enumOf } from './payload.js';
 import type {
   CommandHandler,
   Payload,
 } from './payload.js';
+import type { FleetCliRuntime } from '../composition.js';
 
 const MAX_BRIEF_FILE_BYTES = 65_536;
 
-/** Opened once and read to one byte past the limit, so a file that grows meanwhile is refused, not read whole. */
+const MAX_BRIEF_REQUEST_BYTES = 262_144;
+
 function readBriefFile(path: string): string {
+  const text = readBoundedFile(path, MAX_BRIEF_FILE_BYTES);
+  if (text === null) {
+    throw new CliUsageError('work-order size --brief must be a readable regular file of at most 64 KiB');
+  }
+  return text;
+}
+
+/**
+ * The reason a start would refuse the brief request a registration names with `--brief-request`, or null. A project
+ * without an active profile answers null: the registration refuses that itself.
+ */
+async function briefRequestRefusal(payload: Payload, rt: FleetCliRuntime): Promise<string | null> {
+  const path = payload.briefRequest;
+  if (typeof path !== 'string' || path.trim() === '') {
+    throw new CliUsageError('work-order register --brief-request needs a file');
+  }
+  let brief: unknown;
+  try {
+    brief = JSON.parse(readBoundedFile(path, MAX_BRIEF_REQUEST_BYTES) ?? '');
+  } catch {
+    brief = null;
+  }
+  if (typeof brief !== 'object' || brief === null || Array.isArray(brief)) {
+    throw new CliUsageError('work-order register --brief-request must be a readable JSON object file of at most 256 KiB');
+  }
+  const request = brief as PrepareBriefPackageRequest;
+  if (request.workOrderId !== str(payload, 'workOrderId') || request.projectId !== str(payload, 'projectId')) {
+    throw new CliUsageError('work-order register --brief-request names another work order or project');
+  }
+  const profile = await rt.conductor.profileRead.readProjectProfile(request.projectId);
+  return profile === null || profile.status === 'retired' ? null : startBriefRefusal(request, profile);
+}
+
+/** Opened once and read to one byte past the limit, so a file that grows meanwhile is refused, not read whole. */
+function readBoundedFile(path: string, maxBytes: number): string | null {
   let fd: number | undefined;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
     if (fstatSync(fd).isFile()) {
-      const bytes = Buffer.alloc(MAX_BRIEF_FILE_BYTES + 1);
+      const bytes = Buffer.alloc(maxBytes + 1);
       let length = 0;
       for (let read = -1; read !== 0 && length < bytes.length; length += read) {
         read = readSync(fd, bytes, length, bytes.length - length, null);
       }
-      if (length <= MAX_BRIEF_FILE_BYTES) {
+      if (length <= maxBytes) {
         return bytes.toString('utf8', 0, length);
       }
     }
   } catch {
-    // Reported below, without the system's text.
+    // Reported by the caller, without the system's text.
   } finally {
     if (fd !== undefined) {
       closeSync(fd);
     }
   }
-  throw new CliUsageError('work-order size --brief must be a readable regular file of at most 64 KiB');
+  return null;
 }
 
 /** Only the numbers or their exact text: a bare flag parses as `true` and must not read as Tier 1. */
@@ -143,6 +182,13 @@ export const workOrderCommands: Readonly<Record<string, CommandHandler>> = {
         Object.hasOwn(p, 'pullRequestTitle') && typeof p.pullRequestTitle === 'string'
           ? p.pullRequestTitle
           : undefined;
+      // A brief the start would refuse is refused here, before the order takes its paths or is held.
+      if (Object.hasOwn(p, 'briefRequest')) {
+        const reason = await briefRequestRefusal(p, rt);
+        if (reason !== null) {
+          return { outcome: 'refused' as const, reason };
+        }
+      }
       return rt.execution.registerWorkOrder.registerWorkOrder({
         ...(p.retirePredecessor === true ? { retirePredecessor: true } : {}),
         workOrderId: str(p, 'workOrderId'),

@@ -165,6 +165,34 @@ export interface TargetedGateRerunPort {
   targetedGateRerun(request: TargetedGateRerunRequest): Promise<TargetedGateRerunResult>;
 }
 
+/**
+ * Runs the failing test files on the commit of the base and on the head, on the attempt's recorded host. Asked again
+ * with the same values while it answers `pending`, it starts nothing new.
+ */
+export interface FailingTestsOnBaseRequest {
+  readonly attemptId: string;
+  readonly baseCommit: string;
+  readonly headCommit: string;
+  /** Repo-relative test files to run, each once. */
+  readonly failingFiles: readonly string[];
+}
+
+export interface FailingTestsOnBaseFile {
+  readonly file: string;
+  /** Every failing test name on that side; null when it gave no list (the file does not load, or the run was stopped). */
+  readonly onBase: readonly string[] | null | 'absent';
+  readonly onHead: readonly string[] | null;
+}
+
+export type FailingTestsOnBaseResult =
+  | { readonly state: 'pending' }
+  | { readonly state: 'judged'; readonly files: readonly FailingTestsOnBaseFile[] }
+  | { readonly state: 'unknown' };
+
+export interface FailingTestsOnBasePort {
+  failingTestsOnBase(request: FailingTestsOnBaseRequest): Promise<FailingTestsOnBaseResult>;
+}
+
 export interface AdvanceLaneRunDependencies {
   /** Reads a park's causes from the run's journal for the notice; optional so unwired callers keep today's notice (no causes). */
   readonly parkCauses?: ParkCausesReader;
@@ -350,10 +378,12 @@ export interface AdvanceLaneRunDependencies {
   /** BASE1b: the project profile read that names the clone to resolve the base tip against; absent → no refresh park. */
   readonly profileRead?: Pick<ProjectProfileReadPort, 'readProjectProfile'>;
   /**
-   * When it is present, a run whose slow checks failed only in files outside the unit is replayed onto a newer
-   * `main` once per round, and is checked and reviewed again; absent means off. Nothing reads it yet.
+   * When it is present together with `failingTestsOnBase`, a run whose slow checks failed only in tests that fail on
+   * the base too is replayed onto a newer `main` once per round, and is checked and reviewed again; absent means off.
    */
   readonly acceptanceBaseUpdate?: Pick<WorkspacePort, 'refreshFromMain' | 'resolveBaseTip'>;
+  /** Tells `acceptanceBaseUpdate` whether the unit broke the failing tests; absent means off. */
+  readonly failingTestsOnBase?: FailingTestsOnBasePort;
   /**
    * When it is present, the brief of a fix round that a CI failure opened names the merged tree the checks ran on;
    * absent means off. The brief only gains a section: no tree, head or base changes.

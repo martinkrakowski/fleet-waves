@@ -156,6 +156,7 @@ import { RELEASE_HEARTBEAT_MS, RELEASE_LEASE_MS, startLeaseHeartbeat } from './c
 import { buildLiveConductorDriver, buildDryRunConductorDriver, type ConductorDriver, type DryRunStores } from './conductor-wiring.js';
 import { ConductorPassOutcomeStore, passOutcomeStoreOf, sanitizeOutcomeReasonCode, type ConductorPassOutcomeInput } from './conductor-pass-outcomes.js';
 import { withFileLock } from './file-store.js';
+import { noteStartRefusal } from './start-refusal-notice.js';
 import type { CliIo } from './index.js';
 import type { RunnerTunnelPort } from './runner-tunnel.js';
 
@@ -1003,6 +1004,9 @@ async function startCommand(
     nowIso: nowIsoOf(options),
     ...(resume === null ? {} : { resume }),
   });
+  if ((await noteStartRefusal(runtime, brief as never, result)) === 'failed') {
+    io.stderr('start-refusal-unrecorded\n');
+  }
   if (result.outcome === 'incomplete') {
     // The retry command and its optional flag are built before the print: the
     // printed template must not hold another template, or the static analysis
@@ -1769,6 +1773,8 @@ async function runCommand(
       }
       // GCPARK1d: never leave while a release is mid-run: its worktree work ends on its own call deadlines.
       await runtime.conductor.releaseParkedWorktrees?.whenIdle?.();
+      // The watch-log side step is detached, so the driver stops and joins it before exiting.
+      await watchLogs?.stop();
       // OT5: stop the background exporter within the 2 s stop race (plan §3.5).
       await stopTelemetryExporter(runtime);
       // K9: close the change-feed reader after the poll loop; idempotent.

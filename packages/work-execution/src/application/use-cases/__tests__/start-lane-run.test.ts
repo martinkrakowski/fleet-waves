@@ -44,7 +44,7 @@ import type { DispatchAttemptPort } from '../../ports/in/DispatchAttemptPort.in-
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
 import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
 import { CancelPreparedAttemptUseCase } from '../CancelPreparedAttemptUseCase.use-case.js';
-import { StartLaneRunUseCase } from '../StartLaneRunUseCase.use-case.js';
+import { startBriefRefusal, StartLaneRunUseCase } from '../StartLaneRunUseCase.use-case.js';
 import type { StartLaneRunDependencies } from '../StartLaneRunUseCase.use-case.js';
 import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
 import { selectSeat } from '../../../domain/seat-selection.js';
@@ -1636,6 +1636,32 @@ describe('StartLaneRunUseCase', () => {
       expect(result).toMatchObject({ outcome: 'incomplete', step: 'reserve', reason: 'reservation-refresh-failed' });
       expect(await heldReservations(harness)).toHaveLength(0);
     });
+  });
+
+  it('gives a registration the reason the start gives for the same brief, and none for a brief the start takes', async () => {
+    const shared = { ...SEAT_PLAN['first-pass'][0]!, tool: 'opencode' as const };
+    const briefs: readonly (readonly [Partial<PrepareBriefPackageRequest>, string | null])[] = [
+      [{}, null],
+      [{ acceptanceChecks: ['check-a', 'check-b', 'check-a'] }, 'brief-rejected: acceptanceChecks must be distinct names'],
+      [{ acceptanceSpec: undefined }, 'no-acceptance-spec'],
+      [{ prNotes: undefined }, 'pr-notes-missing'],
+      [{ independentReviewer: shared.model }, 'brief-rejected: Independent reviewer model must differ from the implementer model'],
+    ];
+    for (const [change, expected] of briefs) {
+      const brief = briefFixture(change);
+      const harness = makeHarness();
+      const result = await harness.useCase.startLaneRun(requestFixture({ brief }));
+      expect('reason' in result ? result.reason : null).toBe(expected);
+      expect(startBriefRefusal(brief, { repository: 'https://example.com/other.git' })).toBe(expected);
+    }
+  });
+
+  it('refuses for a registration nothing that depends on the seat the start will give the brief', () => {
+    const profile = { repository: 'https://example.com/other.git' };
+    const modelAssignment = { ...briefFixture().modelAssignment, model: 'model-of-no-seat' };
+    expect(startBriefRefusal(briefFixture({ modelAssignment }), profile)).toBeNull();
+    const independentReviewer = briefFixture().modelAssignment.model;
+    expect(startBriefRefusal(briefFixture({ independentReviewer, seatPlan: undefined }), profile)).toBeNull();
   });
 
   it('test 4c: a brief rejection classified acceptance-spec-shell maps to brief-acceptance-spec-shell', async () => {

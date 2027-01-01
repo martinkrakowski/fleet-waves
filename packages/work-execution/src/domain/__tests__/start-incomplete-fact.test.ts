@@ -9,6 +9,7 @@ import {
   crashedStartNoticeSummary,
   readStartIncompleteFact,
   readStartIncompleteFactList,
+  startAnswerNamesBrief,
   startIncompleteReasonCode,
   type StartIncompleteFact,
 } from '../start-incomplete-fact.js';
@@ -165,5 +166,14 @@ describe('startIncompleteReasonCode', () => {
     expect(startIncompleteReasonCode('brief-rejected:worktreePath is required')).toBeNull();
     expect(startIncompleteReasonCode('')).toBeNull();
     expect(startIncompleteReasonCode('brief-rejected: worktreePath is required')).toBe('brief-rejected');
+  });
+});
+
+describe('startAnswerNamesBrief', () => {
+  it('is true for the codes of a brief, with or without a detail, and for nothing else', () => {
+    const named = ['brief-rejected: a detail', 'brief-rejected', 'brief-acceptance-spec-shell: a detail', 'no-acceptance-spec', 'pr-notes-missing'];
+    const others = ['brief-rejected-later', 'worktree-git-refused', 'no-first-pass-seat', 'no-seat-plan', 'halted', '', undefined, 7];
+    expect(named.filter((reason) => !startAnswerNamesBrief(reason))).toEqual([]);
+    expect(others.filter(startAnswerNamesBrief)).toEqual([]);
   });
 });
