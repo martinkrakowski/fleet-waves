@@ -52,7 +52,9 @@ const PROBE_TIMEOUT_MS = 60 * 1000;
  * a repository of its own are read elsewhere. A folder that holds no `HEAD`
  * file and no `objects` folder is not a repository and is left out as well, as
  * is a linked worktree and a submodule, whose `.git` is a file and not a
- * folder.
+ * folder. A folder the search cannot read is unread, never absent. The search
+ * hands each path to the reader as an argument, so a path holding a newline is
+ * never split.
  *
  * The cap counts the folders the search found, so the probe refuses before it
  * reads more than the cap allows. The refusal is a non-zero exit, which the
@@ -60,18 +62,52 @@ const PROBE_TIMEOUT_MS = 60 * 1000;
  */
 const NESTED_COMMITS_SCRIPT = String.raw`root=$1
 shift
-repos=$(find "$root" -mindepth 2 -type d -name .git -prune) || exit 1
+records=$(find "$root" -mindepth 2 -type d -name .git -prune -exec sh -c '
+d=$1
+shift
+[ -r "$d" ] && [ -x "$d" ] || { printf "unread\n"; exit 0; }
+[ -f "$d/HEAD" ] && [ -d "$d/objects" ] || { printf "skip\n"; exit 0; }
+ref=$("$@" --git-dir="$d" symbolic-ref -q HEAD 2>/dev/null)
+rc=$?
+if [ "$rc" -eq 0 ]; then
+  case "$ref" in
+    refs/heads/?*) ;;
+    *) printf "unread\n"; exit 0 ;;
+  esac
+elif [ "$rc" -ne 1 ]; then
+  printf "unread\n"; exit 0
+else
+  "$@" --git-dir="$d" rev-parse --verify -q HEAD >/dev/null 2>&1 || { printf "unread\n"; exit 0; }
+fi
+out=$("$@" --git-dir="$d" rev-list -n 1 --ignore-missing HEAD --all --not --remotes --tags FETCH_HEAD 2>/dev/null) || { printf "unread\n"; exit 0; }
+if [ -n "$out" ]; then
+  printf "own\n"
+else
+  printf "quiet\n"
+fi
+' fleet-nested-reader {} "$@" \;) || exit 1
 count=0
-while IFS= read -r d; do
-  [ -n "$d" ] || continue
+own=0
+unread=0
+oldifs=$IFS
+IFS='
+'
+for record in $records; do
   count=$((count + 1))
   [ "$count" -le ${String(MAX_REPOSITORIES)} ] || exit 3
-  [ -f "$d/HEAD" ] && [ -d "$d/objects" ] || continue
-  out=$("$@" --git-dir="$d" rev-list -n 1 --ignore-missing --all --not --remotes --tags FETCH_HEAD 2>/dev/null) || { printf 'unread\n'; continue; }
-  [ -n "$out" ] && printf 'own\n'
-done <<EOF
-$repos
-EOF
+  case "$record" in
+    own) own=1 ;;
+    unread) unread=1 ;;
+    skip|quiet) ;;
+    *) exit 1 ;;
+  esac
+done
+IFS=$oldifs
+if [ "$own" -eq 1 ]; then
+  printf 'own\n'
+elif [ "$unread" -eq 1 ]; then
+  printf 'unread\n'
+fi
 exit 0
 `;
 

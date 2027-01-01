@@ -140,6 +140,15 @@ describe('readNestedCommits', () => {
     expect(await readNestedCommits(executor, stashed)).toBe('present');
   });
 
+  it('finds a repository whose path holds a newline', async () => {
+    const root = await scratch();
+    const nested = path.join(root, 'nested\nname');
+    await fs.mkdir(nested);
+    await git(nested, ['init', '-q', '-b', 'main']);
+    await git(nested, ['commit', '-q', '--allow-empty', '-m', 'base']);
+    expect(await readNestedCommits(executor, root)).toBe('present');
+  });
+
   it('finds nothing in a clone without commits of its own', async () => {
     // A repository with no commit at all.
     const empty = await scratch();
@@ -243,6 +252,26 @@ describe('readNestedCommits', () => {
     await fs.writeFile(path.join(nested, '.git', 'HEAD'), 'garbage\n');
 
     expect(await readNestedCommits(executor, root)).toBe('unknown');
+
+    // A nested repository whose HEAD is malformed but names no readable ref.
+    const malformedRoot = await scratch();
+    const malformed = path.join(malformedRoot, 'nested');
+    await fs.mkdir(malformed);
+    await git(malformed, ['init', '-q', '-b', 'main']);
+    await fs.writeFile(path.join(malformed, '.git', 'HEAD'), 'ref: refs/heads/\n');
+    expect(await readNestedCommits(executor, malformedRoot)).toBe('unknown');
+
+    // A nested repository folder the search cannot read.
+    const unreadableRoot = await scratch();
+    const unreadable = path.join(unreadableRoot, 'nested', '.git');
+    await fs.mkdir(path.join(unreadable, 'objects'), { recursive: true });
+    await fs.writeFile(path.join(unreadable, 'HEAD'), 'ref: refs/heads/main\n');
+    await fs.chmod(unreadable, 0o000);
+    try {
+      expect(await readNestedCommits(executor, unreadableRoot)).toBe('unknown');
+    } finally {
+      await fs.chmod(unreadable, 0o755);
+    }
 
     // The word the probe prints for such a repository is the same answer.
     expect(await readNestedCommits(host({ stdout: 'unread\n' }), root)).toBe('unknown');
