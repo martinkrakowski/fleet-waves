@@ -231,6 +231,8 @@ export type ReadPullRequestMergeResult =
       readonly outcome: 'read';
       readonly mergeCommit: string;
       readonly baseCommit: string;
+      /** The merge commit's committer time, in Unix epoch milliseconds. */
+      readonly committedAtMs: number;
       readonly changedPaths: readonly string[];
     }
   /** The forge holds no merge commit for the pull request. */
