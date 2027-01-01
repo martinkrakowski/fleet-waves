@@ -1,5 +1,5 @@
 /**
- * Strict parsers and pure helpers for orchestrator request envelopes.
+ * Strict parsers and pure helpers for orchestrator request and session envelopes.
  *
  * API response bodies enter here as serialized text. Each body is bounded
  * before it is parsed and is then checked against an exact schema. One bad
@@ -12,6 +12,8 @@ import {
   decodeJsonDocument,
 } from "@fleet/shared";
 import type { InferSchema } from "@fleet/shared";
+
+import { snapshotPlainRecord } from "../plain-snapshot";
 
 export const REQUEST_KINDS = [
   "dispatch-attempt",
@@ -44,10 +46,47 @@ export const REQUEST_REASON_KINDS = [
   "other",
 ] as const;
 
+export const ORCHESTRATOR_CLI_KINDS = [
+  "claude-code",
+  "agy",
+  "opencode",
+  "codex",
+  "conductor",
+  "other",
+] as const;
+export const ORCHESTRATOR_SESSION_ROLES = [
+  "primary",
+  "shadow",
+  "observer",
+] as const;
+export const ORCHESTRATOR_SESSION_TOPICS = [
+  "gate-failed",
+  "review-dissent",
+  "run-parked",
+  "merge-veto",
+  "attempt-blocked",
+  "advisory-open",
+  "advisory-escalated",
+  "advisory-recovered",
+] as const;
+export const ORCHESTRATOR_SESSION_SCOPES = [
+  "read",
+  "message",
+  "hook",
+  "operate",
+  "orchestrate",
+  "tail",
+] as const;
+
 /** The largest answer read by the web boundary. */
 export const MAX_REQUEST_ENVELOPE_BYTES = 1024 * 1024;
 /** The largest request list the web accepts. */
 export const MAX_REQUEST_LIST_ITEMS = 200;
+/** The largest orchestrator session list the web accepts. */
+export const MAX_ORCHESTRATOR_SESSIONS = 64;
+
+const REQUEST_ID_TEXT = "^[0-7][0-9A-HJKMNP-TV-Z]{25}$";
+const REQUEST_ID_PATTERN = new RegExp(REQUEST_ID_TEXT);
 
 /** Every id, in UTF-8 bytes. */
 const ID_MAX_BYTES = 256;
@@ -110,7 +149,7 @@ const requestViewSchema = {
     requestId: {
       kind: "string",
       maxLength: 26,
-      pattern: "^[0-7][0-9A-HJKMNP-TV-Z]{25}$",
+      pattern: REQUEST_ID_TEXT,
     },
     revision: { kind: "integer", min: 1 },
     kind: { kind: "enum", values: REQUEST_KINDS },
@@ -171,6 +210,81 @@ const requestEnvelopeSchema = {
   },
 } as const;
 
+const sessionSchema = {
+  kind: "object",
+  exact: true,
+  fields: {
+    orchestratorId: id,
+    cliKind: { kind: "enum", values: ORCHESTRATOR_CLI_KINDS },
+    model: { kind: "nullable", of: id },
+    host: id,
+    projects: {
+      kind: "array",
+      items: id,
+      maxItems: 64,
+    },
+    claims: {
+      kind: "array",
+      items: { kind: "enum", values: REQUEST_KINDS },
+      maxItems: REQUEST_KINDS.length,
+    },
+    scopes: {
+      kind: "array",
+      items: { kind: "enum", values: ORCHESTRATOR_SESSION_SCOPES },
+      maxItems: ORCHESTRATOR_SESSION_SCOPES.length,
+    },
+    role: { optional: { kind: "enum", values: ORCHESTRATOR_SESSION_ROLES } },
+    topics: {
+      optional: {
+        kind: "array",
+        items: { kind: "enum", values: ORCHESTRATOR_SESSION_TOPICS },
+        maxItems: ORCHESTRATOR_SESSION_TOPICS.length,
+      },
+    },
+    registeredByTokenId: {
+      kind: "string",
+      maxLength: 64,
+      pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+    },
+    startedAtIso: timestamp,
+    lastHeartbeatIso: timestamp,
+    leaseUntilIso: timestamp,
+    lastPolledRequestsAtIso: nullableTimestamp,
+    status: { kind: "enum", values: ["active", "retired"] },
+  },
+} as const;
+
+const sessionEntrySchema = {
+  kind: "object",
+  exact: true,
+  fields: {
+    session: sessionSchema,
+    revision: { kind: "integer", min: 1 },
+    attached: { kind: "boolean" },
+    attentive: { kind: "boolean" },
+  },
+} as const;
+
+const orchestratorSessionsEnvelopeSchema = {
+  kind: "object",
+  exact: true,
+  fields: {
+    operationId: { kind: "string", maxLength: 128 },
+    code: { kind: "literal", value: "OK" },
+    result: {
+      kind: "object",
+      exact: true,
+      fields: {
+        sessions: {
+          kind: "array",
+          maxItems: MAX_ORCHESTRATOR_SESSIONS,
+          items: sessionEntrySchema,
+        },
+      },
+    },
+  },
+} as const;
+
 // The input is JSON-origin data, so it has no Proxy to detect.
 const codecEnv = { isProxy: () => false } as const;
 const requestListEnvelopeCodec = createCodec(
@@ -184,10 +298,27 @@ const requestEnvelopeCodec = createCodec(
   codecEnv,
 );
 
+const orchestratorSessionsEnvelopeCodec = createCodec(
+  "web.orchestrator-session-list",
+  orchestratorSessionsEnvelopeSchema,
+  codecEnv,
+);
+
 export type RequestView = InferSchema<typeof requestViewSchema>;
 export type RequestListView = {
   readonly requests: readonly RequestView[];
   readonly truncated: boolean;
+};
+/** Read from the codec's answer, because a decoded list is read-only at every depth. */
+type DecodedSessionsEnvelope = Extract<
+  ReturnType<typeof orchestratorSessionsEnvelopeCodec.decode>,
+  { readonly ok: true }
+>["value"];
+export type OrchestratorSessionEntry =
+  DecodedSessionsEnvelope["result"]["sessions"][number];
+export type OrchestratorSessionView = OrchestratorSessionEntry["session"];
+export type OrchestratorSessionsView = {
+  readonly sessions: readonly OrchestratorSessionEntry[];
 };
 
 /**
@@ -262,6 +393,34 @@ function isValidRequest(request: RequestView): boolean {
   );
 }
 
+/** A lease never reaches further past its heartbeat. */
+const SESSION_MAX_LEASE_MS = 300 * 1000;
+
+function hasUniqueStrings(values: readonly string[]): boolean {
+  return new Set(values).size === values.length;
+}
+
+/** The API's own session record rule: ids, distinct lists and the order of the times. */
+function isValidSession(session: OrchestratorSessionView): boolean {
+  const { model, projects, claims, scopes, topics, lastPolledRequestsAtIso } = session;
+  const startedAt = Date.parse(session.startedAtIso);
+  const heartbeatAt = Date.parse(session.lastHeartbeatIso);
+  const leaseUntil = Date.parse(session.leaseUntilIso);
+  // A time that cannot be read is NaN, which no comparison accepts.
+  return (
+    isStoredId(session.orchestratorId) &&
+    isStoredId(session.host) &&
+    isStoredId(session.registeredByTokenId) &&
+    (model === null || isStoredId(model)) &&
+    projects.every(isStoredId) &&
+    [projects, claims, scopes, topics ?? []].every(hasUniqueStrings) &&
+    startedAt <= heartbeatAt &&
+    heartbeatAt < leaseUntil &&
+    leaseUntil - heartbeatAt <= SESSION_MAX_LEASE_MS &&
+    (lastPolledRequestsAtIso === null || Date.parse(lastPolledRequestsAtIso) >= startedAt)
+  );
+}
+
 function ordinaryCopy<T>(value: T): T {
   return structuredClone(value);
 }
@@ -300,6 +459,23 @@ export function parseRequestEnvelope(
   return isValidRequest(request) ? ordinaryCopy(request) : null;
 }
 
+/** Parses the `GET /v1/orchestrators` envelope, or returns null for the list. */
+export function parseOrchestratorSessionsEnvelope(
+  body: string | Uint8Array,
+): OrchestratorSessionsView | null {
+  const decoded = decodeJsonDocument(body, orchestratorSessionsEnvelopeCodec, {
+    maxBytes: MAX_REQUEST_ENVELOPE_BYTES,
+  });
+  if (!decoded.ok) {
+    return null;
+  }
+  const sessions = decoded.value.result.sessions;
+  if (!sessions.every((entry) => isValidSession(entry.session))) {
+    return null;
+  }
+  return ordinaryCopy({ sessions });
+}
+
 /** Keeps only requests whose target is the named attempt. */
 export function filterRequestsForAttempt(
   requests: readonly RequestView[],
@@ -330,4 +506,102 @@ export function isCancellableRequestState(
   state: string,
 ): state is "queued" | "deferred" | "claimed" {
   return CANCELLABLE_REQUEST_STATES.has(state as OrchestratorRequestState);
+}
+
+export interface DispatchRequestInput {
+  readonly requestId: string;
+  readonly projectId: string;
+  readonly attemptId: string;
+}
+
+export interface DispatchRequestPayload {
+  readonly requestId: string;
+  readonly kind: "dispatch-attempt";
+  readonly projectId: string;
+  readonly target: { readonly attemptId: string };
+}
+
+export type RequestBuildErrorCode =
+  | "invalid-input"
+  | "invalid-request-id"
+  | "invalid-id"
+  | "invalid-time"
+  | "random-unavailable";
+
+/** A named refusal from a request builder; it never carries an input value. */
+export class RequestBuildError extends Error {
+  readonly code: RequestBuildErrorCode;
+
+  constructor(code: RequestBuildErrorCode) {
+    super("the request could not be built");
+    this.name = "RequestBuildError";
+    this.code = code;
+  }
+}
+
+/** Control and text-direction characters, which the API refuses in the ids of a new request. */
+const CONTROL_CHARACTER =
+  // eslint-disable-next-line no-control-regex
+  /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/;
+
+function isNewRequestId(value: unknown): value is string {
+  return isStoredId(value) && !CONTROL_CHARACTER.test(value);
+}
+
+/** Builds the closed dispatch-request body from three ids and nothing else. */
+export function buildDispatchRequestPayload(
+  input: DispatchRequestInput,
+): DispatchRequestPayload {
+  const snapshot = snapshotPlainRecord(input, [
+    "requestId",
+    "projectId",
+    "attemptId",
+  ]);
+  if (snapshot === null || Object.keys(snapshot).length !== 3) {
+    throw new RequestBuildError("invalid-input");
+  }
+  const { requestId, projectId, attemptId } = snapshot;
+  if (typeof requestId !== "string" || !REQUEST_ID_PATTERN.test(requestId)) {
+    throw new RequestBuildError("invalid-request-id");
+  }
+  if (!isNewRequestId(projectId) || !isNewRequestId(attemptId)) {
+    throw new RequestBuildError("invalid-id");
+  }
+  return {
+    requestId,
+    kind: "dispatch-attempt",
+    projectId,
+    target: { attemptId },
+  };
+}
+
+const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const MAX_ULID_TIME = 0xffffffffffff;
+
+function encodeBase32(value: bigint, length: number): string {
+  let encoded = "";
+  for (let index = 0; index < length; index += 1) {
+    encoded = CROCKFORD[Number(value & 31n)] + encoded;
+    value >>= 5n;
+  }
+  return encoded;
+}
+
+/** Mints the client-side ULID used as the request idempotency key. */
+export function generateRequestUlid(): string {
+  const nowMs = Date.now();
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0 || nowMs > MAX_ULID_TIME) {
+    throw new RequestBuildError("invalid-time");
+  }
+  const randomBytes = new Uint8Array(10);
+  try {
+    globalThis.crypto.getRandomValues(randomBytes);
+  } catch {
+    throw new RequestBuildError("random-unavailable");
+  }
+  let random = 0n;
+  for (const byte of randomBytes) {
+    random = (random << 8n) | BigInt(byte);
+  }
+  return `${encodeBase32(BigInt(nowMs), 10)}${encodeBase32(random, 16)}`;
 }
