@@ -183,3 +183,79 @@ describe('partitionFindingsByScope on the paths the work order owns', () => {
     expect(partition.outOfScope.map((entry) => entry.findingId)).toEqual(['f1']);
   });
 });
+
+describe('partitionFindingsByScope on absolute owned entries inside the worktree', () => {
+  const CHANGED = ['packages/base/src/changed.ts'];
+
+  it('keeps a finding on an owned file when the owned entry is absolute inside the worktree', () => {
+    const partition = partitionFindingsByScope(
+      [finding('f1', 'src/owned.ts'), finding('f2', 'src/other.ts')],
+      CHANGED,
+      ['/wt/src/owned.ts'],
+      '/wt',
+      ['src/owned.ts', 'src/other.ts'],
+    );
+    expect(partition.inScope.map((entry) => entry.findingId)).toEqual(['f1']);
+    expect(partition.outOfScope.map((entry) => entry.findingId)).toEqual(['f2']);
+  });
+
+  it('keeps a finding spelled with the worktree prefix on an absolute owned file', () => {
+    const partition = partitionFindingsByScope(
+      [finding('f1', '/wt/src/owned.ts')],
+      CHANGED,
+      ['/wt/src/owned.ts'],
+      '/wt',
+      ['src/owned.ts'],
+    );
+    expect(partition.inScope).toHaveLength(1);
+    expect(partition.outOfScope).toEqual([]);
+  });
+
+  it('keeps a finding under an absolute owned directory glob inside the worktree in scope', () => {
+    const partition = partitionFindingsByScope(
+      [finding('f1', '/wt/packages/a/file.ts')],
+      CHANGED,
+      ['/wt/packages/a/**'],
+      '/wt',
+      ['packages/a/file.ts'],
+    );
+    expect(partition.inScope).toHaveLength(1);
+    expect(partition.outOfScope).toEqual([]);
+  });
+
+  it('matches an absolute owned entry even when the worktree path carries a trailing slash', () => {
+    const partition = partitionFindingsByScope(
+      [finding('f1', 'src/owned.ts')],
+      CHANGED,
+      ['/wt/src/owned.ts'],
+      '/wt/',
+      ['src/owned.ts'],
+    );
+    expect(partition.inScope).toHaveLength(1);
+    expect(partition.outOfScope).toEqual([]);
+  });
+
+  it('an absolute owned entry outside the worktree keeps matching nothing', () => {
+    const partition = partitionFindingsByScope(
+      [finding('f1', 'src/owned.ts'), finding('f2', '/other/src/owned.ts')],
+      CHANGED,
+      ['/other/src/owned.ts'],
+      '/wt',
+      ['src/owned.ts'],
+    );
+    expect(partition.inScope.map((entry) => entry.findingId)).toEqual(['f2']);
+    expect(partition.outOfScope.map((entry) => entry.findingId)).toEqual(['f1']);
+  });
+
+  it('an absolute owned entry with a null worktree path keeps matching nothing', () => {
+    const partition = partitionFindingsByScope(
+      [finding('f1', 'src/owned.ts')],
+      CHANGED,
+      ['/wt/src/owned.ts'],
+      null,
+      ['src/owned.ts'],
+    );
+    expect(partition.inScope).toEqual([]);
+    expect(partition.outOfScope).toHaveLength(1);
+  });
+});
