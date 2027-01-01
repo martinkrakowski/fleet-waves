@@ -607,6 +607,32 @@ describe('merge keys', () => {
     }
   });
 
+  it('mints a retry key after a dry-run and refuses a malformed reason', () => {
+    const proofs: MergeKeyRetryProof[] = [
+      { priorOutcome: 'dry-run', priorReasonCode: null, postconditionAbsent: true },
+      { priorOutcome: 'dry-run', postconditionAbsent: true },
+      { priorOutcome: 'dry-run', priorReasonCode: 'trial-run', postconditionAbsent: true },
+    ];
+    for (const action of MERGE_KEY_ONE_WAY_ACTIONS) {
+      for (const retryProof of proofs) {
+        const built = buildMergeKey({ ...MERGE_BASE_PARTS, action, retry: 1, retryProof });
+        expect(built).toEqual({ ok: true, key: `merge/${REPO_DIGEST}/42/${HEAD12}/${action}/r1` });
+      }
+    }
+
+    for (const priorReasonCode of ['BAD_CODE', '']) {
+      const result = buildMergeKey({
+        ...MERGE_BASE_PARTS,
+        retry: 1,
+        retryProof: { priorOutcome: 'dry-run', priorReasonCode, postconditionAbsent: true },
+      });
+      expect(result).toEqual({
+        ok: false,
+        error: 'LaneRun merge key retry priorReasonCode must be a reason token or null',
+      });
+    }
+  });
+
   it('refuses retry proofs that do not attest the postcondition absent', () => {
     const goodProof = FORGE_ERROR_PROOF;
     // retry set but proof omitted or null.
@@ -628,7 +654,7 @@ describe('merge keys', () => {
       expect(result).toEqual({ ok: false, error: 'LaneRun merge key retry requires postconditionAbsent to be true' });
     }
     // priorOutcome outside the eligible finals.
-    for (const priorOutcome of ['ambiguous', 'completed', 'reconciled', 'dry-run', 'overtaken', 'cancelled-unstarted']) {
+    for (const priorOutcome of ['ambiguous', 'completed', 'reconciled', 'overtaken', 'cancelled-unstarted']) {
       const result = buildMergeKey({
         ...MERGE_BASE_PARTS,
         retry: 1,
@@ -636,7 +662,7 @@ describe('merge keys', () => {
       });
       expect(result).toEqual({
         ok: false,
-        error: 'LaneRun merge key retry is only allowed after refused forge-error or not-started',
+        error: 'LaneRun merge key retry is only allowed after refused forge-error, not-started or dry-run',
       });
     }
     // refused requires forge-error.
