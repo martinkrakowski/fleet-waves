@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type {
   MergePolicyAnswer,
@@ -576,5 +576,211 @@ describe('MergePolicyAdapter', () => {
       ).readMergePolicy();
       expect([repositoryKey, answer]).toEqual([repositoryKey, installationInvalid]);
     }
+  });
+
+  describe('requiredContextApps', () => {
+    const baseRepo = repository({ requiredContexts: ['gate', 'build', 'premerge'] });
+
+    it('forwards requiredContextApps when valid and present', async () => {
+      const answer = await adapterFor(() =>
+        resolved({
+          repositories: [
+            repository({
+              requiredContexts: ['gate', 'build', 'premerge'],
+              requiredContextApps: { gate: 'github-actions', build: 'app-b' },
+            }),
+          ],
+        }),
+      ).readMergePolicy();
+      expect(answer.outcome).toBe('known');
+      if (answer.outcome === 'known') {
+        expect(answer.repositories[0].requiredContextApps).toEqual({
+          gate: 'github-actions',
+          build: 'app-b',
+        });
+      }
+    });
+
+    it('omits requiredContextApps when absent (absent-preserving)', async () => {
+      const answer = await adapterFor(() =>
+        resolved({ repositories: [baseRepo] }),
+      ).readMergePolicy();
+      expect(answer.outcome).toBe('known');
+      if (answer.outcome === 'known') {
+        expect(Object.hasOwn(answer.repositories[0], 'requiredContextApps')).toBe(false);
+      }
+    });
+
+    it('refuses installation-invalid when requiredContextApps is an empty object', async () => {
+      const answer = await adapterFor(() =>
+        resolved({
+          repositories: [repository({ requiredContexts: ['gate'], requiredContextApps: {} })],
+        }),
+      ).readMergePolicy();
+      expect(answer).toEqual(installationInvalid);
+    });
+
+    it('refuses installation-invalid when requiredContextApps is null', async () => {
+      const answer = await adapterFor(() =>
+        resolved({
+          repositories: [repository({ requiredContexts: ['gate'], requiredContextApps: null })],
+        }),
+      ).readMergePolicy();
+      expect(answer).toEqual(installationInvalid);
+    });
+
+    it('refuses installation-invalid when requiredContextApps is an array', async () => {
+      const answer = await adapterFor(() =>
+        resolved({
+          repositories: [repository({ requiredContexts: ['gate'], requiredContextApps: ['github-actions'] })],
+        }),
+      ).readMergePolicy();
+      expect(answer).toEqual(installationInvalid);
+    });
+
+    it('refuses installation-invalid when requiredContextApps is an array-like object', async () => {
+      for (const arrayLike of [
+        { 0: 'github-actions', length: 1 },
+        { length: 1, gate: 'github-actions' },
+        { 0: 'github-actions', length: 'github-actions' },
+      ]) {
+        const answer = await adapterFor(() =>
+          resolved({
+            repositories: [repository({ requiredContexts: ['gate'], requiredContextApps: arrayLike })],
+          }),
+        ).readMergePolicy();
+        expect([arrayLike, answer]).toEqual([arrayLike, installationInvalid]);
+      }
+    });
+
+    it('refuses installation-invalid when requiredContextApps is a getter, and never runs it', async () => {
+      const get = vi.fn(() => ({ gate: 'github-actions' }));
+      const entry = repository({ requiredContexts: ['gate'] });
+      Object.defineProperty(entry, 'requiredContextApps', { enumerable: true, get });
+      const answer = await adapterFor(() => resolved({ repositories: [entry] })).readMergePolicy();
+      expect(answer).toEqual(installationInvalid);
+      expect(get).not.toHaveBeenCalled();
+    });
+
+    it('refuses installation-invalid when requiredContextApps is an own property with the value undefined', async () => {
+      const entry = repository({ requiredContexts: ['gate'], requiredContextApps: undefined });
+      expect(Object.hasOwn(entry, 'requiredContextApps')).toBe(true);
+      const answer = await adapterFor(() => resolved({ repositories: [entry] })).readMergePolicy();
+      expect(answer).toEqual(installationInvalid);
+    });
+
+    it.each([
+      ['a getter', { enumerable: true, get: () => 'github-actions' }],
+      ['a hidden value', { enumerable: false, value: 'github-actions' }],
+    ])('refuses installation-invalid when an entry of requiredContextApps is %s', async (_name, descriptor) => {
+      const requiredContextApps = Object.defineProperty({}, 'gate', descriptor);
+      const answer = await adapterFor(() =>
+        resolved({ repositories: [repository({ requiredContexts: ['gate'], requiredContextApps })] }),
+      ).readMergePolicy();
+      expect(answer).toEqual(installationInvalid);
+    });
+
+    it('refuses installation-invalid when requiredContextApps has a reserved own key', async () => {
+      for (const reserved of ['__proto__', 'constructor', 'prototype']) {
+        const apps: Record<string, string> = { gate: 'github-actions' };
+        Object.defineProperty(apps, reserved, {
+          value: 'github-actions',
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+        expect(Object.hasOwn(apps, reserved)).toBe(true);
+        const answer = await adapterFor(() =>
+          resolved({
+            repositories: [
+              repository({ requiredContexts: ['gate', reserved], requiredContextApps: apps }),
+            ],
+          }),
+        ).readMergePolicy();
+        expect([reserved, answer]).toEqual([reserved, installationInvalid]);
+      }
+    });
+
+    it('refuses installation-invalid when requiredContextApps has a symbol key', async () => {
+      const requiredContextApps = { gate: 'github-actions', [Symbol('app')]: 'github-actions' };
+      const answer = await adapterFor(() =>
+        resolved({ repositories: [repository({ requiredContexts: ['gate'], requiredContextApps })] }),
+      ).readMergePolicy();
+      expect(answer).toEqual(installationInvalid);
+    });
+
+    it('refuses installation-invalid when requiredContextApps has more entries than the 16 allowed checks', async () => {
+      const names = Array.from({ length: 17 }, (_, i) => `ctx${i}`);
+      const answer = await adapterFor(() =>
+        resolved({
+          repositories: [
+            repository({
+              requiredContexts: names.slice(0, 16),
+              requiredContextApps: Object.fromEntries(names.map((name) => [name, 'github-actions'])),
+            }),
+          ],
+        }),
+      ).readMergePolicy();
+      expect(answer).toEqual(installationInvalid);
+    });
+
+    it('refuses installation-invalid when requiredContextApps names a context not in requiredContexts', async () => {
+      const answer = await adapterFor(() =>
+        resolved({
+          repositories: [repository({ requiredContexts: ['gate'], requiredContextApps: { build: 'github-actions' } })],
+        }),
+      ).readMergePolicy();
+      expect(answer).toEqual(installationInvalid);
+    });
+
+    it('refuses installation-invalid when requiredContextApps names premerge', async () => {
+      const answer = await adapterFor(() =>
+        resolved({
+          repositories: [repository({ requiredContexts: ['gate', 'premerge'], requiredContextApps: { premerge: 'github-actions' } })],
+        }),
+      ).readMergePolicy();
+      expect(answer).toEqual(installationInvalid);
+    });
+
+    it('refuses installation-invalid when requiredContextApps has an invalid app slug', async () => {
+      for (const app of ['GitHub-Actions', 'github actions', 'github@actions', 'a'.repeat(101), 'constructor']) {
+        const answer = await adapterFor(() =>
+          resolved({
+            repositories: [repository({ requiredContexts: ['gate'], requiredContextApps: { gate: app } })],
+          }),
+        ).readMergePolicy();
+        expect([app, answer]).toEqual([app, installationInvalid]);
+      }
+    });
+
+    it('refuses installation-invalid when requiredContextApps app slug is a reserved name', async () => {
+      for (const app of ['__proto__', 'constructor', 'prototype']) {
+        const answer = await adapterFor(() =>
+          resolved({
+            repositories: [repository({ requiredContexts: ['gate'], requiredContextApps: { gate: app } })],
+          }),
+        ).readMergePolicy();
+        expect([app, answer]).toEqual([app, installationInvalid]);
+      }
+    });
+
+    it('refuses installation-invalid when requiredContextApps has a non-plain object (prototype)', async () => {
+      const entry = repository({ requiredContexts: ['gate'], requiredContextApps: { gate: 'github-actions' } });
+      Object.setPrototypeOf(entry.requiredContextApps, null);
+      const answer = await adapterFor(() => resolved({ repositories: [entry] })).readMergePolicy();
+      expect(answer).toEqual(installationInvalid);
+    });
+
+    it('accepts requiredContextApps at the maximum bound of 16 entries', async () => {
+      const sixteen = Object.fromEntries(
+        Array.from({ length: 16 }, (_, i) => [`ctx${i}`, 'github-actions']),
+      );
+      const answer = await adapterFor(() =>
+        resolved({
+          repositories: [repository({ requiredContexts: Object.keys(sixteen), requiredContextApps: sixteen })],
+        }),
+      ).readMergePolicy();
+      expect(answer.outcome).toBe('known');
+    });
   });
 });
