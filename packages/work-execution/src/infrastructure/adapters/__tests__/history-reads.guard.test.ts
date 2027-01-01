@@ -10,9 +10,11 @@
  * a git call that carries none of the shared settings follows the repository's
  * own configuration and can start a helper. Use `pinnedLocalGitArgv`,
  * `pinnedGitFolderArgv` or `pinnedRemoteGitArgv` from `GitClonePinning.helper.ts`
- * instead. A list that begins with `'env'` and names `git` later is not counted:
- * it sets its own environment. A caller with another reason gets one row in
- * `ALLOWED_PLAIN_GIT` with its file, exact count and true reason.
+ * instead. A list that begins with `'env'`, names `git` later and changes no
+ * environment is counted too: `['env', 'git', ...]` is the same raw call behind
+ * a no-op wrapper. An env list that sets its own environment is not counted. A
+ * caller with another reason gets one row in `ALLOWED_PLAIN_GIT` with its file,
+ * exact count and true reason.
  *
  * It is a tripwire, not a proof. It does not see:
  * - commands inside shell script text;
@@ -32,6 +34,7 @@ import { CLONE_GIT_CONFIG_PINS } from '../GitClonePinning.helper.js';
 const ADAPTERS = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const OPTION = '--no-show-signature';
 const HISTORY_COMMANDS = new Set(['log', 'show', 'reflog']);
+const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 /** The scan parses several hundred sources, which takes some seconds on a busy host. */
 const SCAN_LIMIT_MS = 60_000;
 
@@ -65,13 +68,41 @@ function historyReadKind(node: ts.Node): string | null {
   return words.includes('-s') ? 'show -s' : 'show';
 }
 
-/** An array literal whose first element is the string literal `git`: a raw git list. */
+/** An array literal that runs git directly, or behind an env wrapper that changes no environment. */
 function isPlainGitList(node: ts.Node): boolean {
   if (!ts.isArrayLiteralExpression(node) || node.elements.length === 0) {
     return false;
   }
   const first = node.elements[0];
-  return first !== undefined && ts.isStringLiteralLike(first) && first.text === 'git';
+  if (first === undefined || !ts.isStringLiteralLike(first)) {
+    return false;
+  }
+  if (first.text === 'git') {
+    return true;
+  }
+  if (first.text !== 'env') {
+    return false;
+  }
+
+  let changesEnvironment = false;
+  for (const element of node.elements.slice(1)) {
+    if (!ts.isStringLiteralLike(element)) {
+      changesEnvironment = true;
+      continue;
+    }
+    if (element.text === 'git') {
+      return !changesEnvironment;
+    }
+    if (
+      element.text === '-u' ||
+      element.text === '--unset' ||
+      element.text.startsWith('-u') ||
+      ENV_ASSIGNMENT.test(element.text)
+    ) {
+      changesEnvironment = true;
+    }
+  }
+  return false;
 }
 
 /** What one source holds: the uncovered history reads by kind, and the number of raw git lists. */
@@ -300,7 +331,12 @@ describe('git calls in the adapters', () => {
     const raw = "const argv = ['git', '-C', repo, 'rev-parse', 'HEAD'];";
     expect(scanSource(raw).plainGit).toBe(1);
     expect(scanSource("const argv = pinnedLocalGitArgv(repo, ['rev-parse', 'HEAD']);").plainGit).toBe(0);
-    // A list that begins with `env` sets its own environment and is not counted.
+
+    // An env wrapper that changes nothing leaves the git call just as raw.
+    expect(scanSource("const argv = ['env', 'git', '-C', checkout, 'log', '--format=%s', 'HEAD'];").plainGit).toBe(1);
+    expect(scanSource("const argv = ['env', '--chdir=/tmp', 'git', '-C', checkout, 'log', 'HEAD'];").plainGit).toBe(1);
+
+    // A list that begins with `env` and sets its own environment is not counted.
     expect(scanSource("const argv = ['env', 'GIT_NO_REPLACE_OBJECTS=1', 'git', '-C', repo, 'rev-parse', 'HEAD'];").plainGit).toBe(0);
     expect(scanSource("const argv = ['env', 'GIT_NO_REPLACE_OBJECTS=1', 'git', '-C', repo, ...pins, ...args];").plainGit).toBe(0);
   });
