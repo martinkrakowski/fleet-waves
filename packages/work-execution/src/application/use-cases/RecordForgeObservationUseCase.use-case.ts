@@ -286,6 +286,14 @@ async function syncOnePullRequest(
   }
   // One pull request was read, whatever the observation store makes of it.
   account.pullRequests = 1;
+  // A named read passes the same ForgeObservation.create validation as a listed read before it
+  // is folded, compared or applied; an invalid one is unavailable, never a partial observation.
+  const validated = createObservation(deps, target, readAtIso, [read]);
+  if (validated === null) {
+    account.problems.add('forge-read-unavailable');
+    return;
+  }
+  const validRead = validated.toRecord().pullRequests[0];
   let stored: ForgeObservationRecord | null;
   try {
     stored = await deps.observations.findObservation(target.projectId, target.repository);
@@ -293,14 +301,14 @@ async function syncOnePullRequest(
     account.problems.add('observation-not-saved');
     return;
   }
-  if (storedMergeIsFinal(stored, read)) {
+  if (storedMergeIsFinal(stored, validRead)) {
     return;
   }
   if (storedListingFailed(stored)) {
-    await applyReadOverFailedListing(deps, target, stored, read, readAtIso, account);
+    await applyReadOverFailedListing(deps, target, stored, validRead, readAtIso, account);
     return;
   }
-  const observation = createObservation(deps, target, readAtIso, foldedPullRequests(stored, read));
+  const observation = createObservation(deps, target, readAtIso, foldedPullRequests(stored, validRead));
   if (observation === null) {
     account.problems.add('observation-refused');
     return;
@@ -325,7 +333,7 @@ async function syncOnePullRequest(
     account.problems.add('observation-refused');
     return;
   }
-  await applyPullRequests(deps, target, [read], readAtIso, account);
+  await applyPullRequests(deps, target, [validRead], readAtIso, account);
 }
 
 /**
@@ -336,9 +344,9 @@ function storedMergeIsFinal(
   stored: ForgeObservationRecord | null,
   read: ForgeObservationPullRequestRecord,
 ): boolean {
-  if (stored === null || stored.outcome !== 'read') return false;
+  if (stored?.outcome !== 'read') return false;
   const previous = stored.pullRequests.find((entry) => entry.number === read.number);
-  if (previous === undefined || previous.state !== 'merged') return false;
+  if (previous?.state !== 'merged') return false;
   return read.state === 'open' || read.state === 'closed';
 }
 
@@ -387,7 +395,7 @@ function foldedPullRequests(
   stored: ForgeObservationRecord | null,
   read: ForgeObservationPullRequestRecord,
 ): readonly ForgeObservationPullRequestRecord[] {
-  if (stored === null || stored.outcome !== 'read') return [read];
+  if (stored?.outcome !== 'read') return [read];
   const previous = stored.pullRequests.find((entry) => entry.number === read.number);
   if (previous === undefined) return [...stored.pullRequests, read];
   const folded: ForgeObservationPullRequestRecord = {
@@ -520,6 +528,59 @@ async function saveMerge(
   return false;
 }
 
+function pullRequestsToSend(
+  pullRequests: readonly ForgeObservationPullRequestRecord[],
+  mergedRecorded: ReadonlySet<number>,
+): Set<number> {
+  const sent = new Set<number>();
+  for (const { number, state } of pullRequests) {
+    if (state !== 'merged' || mergedRecorded.has(number)) sent.add(number);
+  }
+  return sent;
+}
+
+async function sendOwnerItemStates(
+  deps: RecordForgeObservationDependencies,
+  target: Target,
+  states: readonly ForgeObservationPullRequestRecord[],
+  sent: ReadonlySet<number>,
+  observedAtIso: string,
+  durableMerges: Set<number>,
+  account: SyncAccount,
+): Promise<void> {
+  for (const pullRequest of states) {
+    const { number, state } = pullRequest;
+    if (!sent.has(number)) continue;
+    if (state === 'merged' && !durableMerges.has(number)) {
+      const saved = await saveMerge(deps, target, pullRequest, observedAtIso, account);
+      if (!saved) continue;
+      durableMerges.add(number);
+    }
+    await updateOwnerItem(deps, target, number, state, observedAtIso, account);
+  }
+}
+
+type NextObservation =
+  | { readonly outcome: 'newer'; readonly observation: ForgeObservationRecord }
+  | { readonly outcome: 'done' }
+  | { readonly outcome: 'superseded' };
+
+async function nextStoredObservation(
+  deps: RecordForgeObservationDependencies,
+  target: Target,
+  observedAtIso: string,
+): Promise<NextObservation> {
+  let stored: ForgeObservationRecord | null;
+  try {
+    stored = await deps.observations.findObservation(target.projectId, target.repository);
+  } catch {
+    return { outcome: 'superseded' };
+  }
+  if (stored === null || stored.readAtIso <= observedAtIso) return { outcome: 'done' };
+  if (stored.outcome !== 'read') return { outcome: 'superseded' };
+  return { outcome: 'newer', observation: stored };
+}
+
 /**
  * Tells the owner items each observed open, closed or recorded merged state, then reads the stored
  * observation again. A newer one means another sync ran in between and may have written before this
@@ -534,44 +595,33 @@ async function updateOwnerItems(
   account: SyncAccount,
   mergedRecorded: ReadonlySet<number>,
 ): Promise<void> {
-  const sent = new Set<number>();
-  for (const { number, state } of pullRequests) {
-    if (state !== 'merged' || mergedRecorded.has(number)) sent.add(number);
-  }
+  const sent = pullRequestsToSend(pullRequests, mergedRecorded);
   if (sent.size === 0) return;
   const durableMerges = new Set(mergedRecorded);
   let states = pullRequests;
   let observedAtIso = readAtIso;
   for (let newer = 0; newer <= MAX_NEWER_OBSERVATIONS; newer += 1) {
-    for (const pullRequest of states) {
-      const { number, state } = pullRequest;
-      if (!sent.has(number)) continue;
-      if (state === 'merged' && !durableMerges.has(number)) {
-        const saved = await saveMerge(deps, target, pullRequest, observedAtIso, account);
-        if (!saved) continue;
-        durableMerges.add(number);
-      }
-      await updateOwnerItem(deps, target, number, state, observedAtIso, account);
-    }
-    let stored: ForgeObservationRecord | null;
-    try {
-      stored = await deps.observations.findObservation(target.projectId, target.repository);
-    } catch {
-      break;
-    }
-    if (stored === null || stored.readAtIso <= observedAtIso) return;
-    if (stored.outcome !== 'read') break;
-    states = stored.pullRequests;
-    observedAtIso = stored.readAtIso;
+    await sendOwnerItemStates(deps, target, states, sent, observedAtIso, durableMerges, account);
+    const next = await nextStoredObservation(deps, target, observedAtIso);
+    if (next.outcome === 'done') return;
+    if (next.outcome === 'superseded') break;
+    states = next.observation.pullRequests;
+    observedAtIso = next.observation.readAtIso;
   }
   account.problems.add('observation-superseded');
 }
 
-/** Resolved counts as a write; unchanged, not-found and state/clock refusals are clean no-ops. */
-function isCleanOwnerItemAnswer(answer: ResolvePlanDecisionResult | undefined): boolean {
+/**
+ * Resolved counts as a write; unchanged, not-found and state refusals are clean no-ops.
+ * A clock refusal is a clean no-op only for a non-merged state: a merged item must be settled.
+ */
+function isCleanOwnerItemAnswer(
+  answer: ResolvePlanDecisionResult | undefined,
+  state: 'open' | 'closed' | 'merged',
+): boolean {
   if (answer === undefined) return false;
   if (answer.outcome === 'resolved' || answer.outcome === 'unchanged' || answer.outcome === 'not-found') return true;
-  return answer.outcome === 'refused' && (answer.code === 'state' || answer.code === 'clock');
+  return answer.outcome === 'refused' && (answer.code === 'state' || (answer.code === 'clock' && state !== 'merged'));
 }
 
 async function updateOwnerItem(
@@ -591,9 +641,58 @@ async function updateOwnerItem(
       source: state === 'merged' ? 'merge-record' : 'forge-observation',
       observedAtIso,
     });
-    if (answer?.outcome === 'resolved') account.ownerItems += 1;
-    else if (!isCleanOwnerItemAnswer(answer)) account.problems.add('owner-item-not-updated');
+    if (answer?.outcome === 'resolved') {
+      account.ownerItems += 1;
+      return;
+    }
+    if (isCleanOwnerItemAnswer(answer, state)) return;
+    if (state === 'merged' && answer?.outcome === 'refused' && answer.code === 'clock') {
+      await settleMergedClockRefusal(deps, target, number, observedAtIso, account);
+      return;
+    }
+    account.problems.add('owner-item-not-updated');
   } catch {
     account.problems.add('owner-item-not-updated');
   }
+}
+
+/**
+ * A merged item refused the observation as older than its last change: try once more with the
+ * newest instant available from the clock or the stored observation, strictly newer than the
+ * refused one. Nothing strictly newer, or any refusal of the retry, is reported as a problem.
+ */
+async function settleMergedClockRefusal(
+  deps: RecordForgeObservationDependencies,
+  target: Target,
+  number: number,
+  observedAtIso: string,
+  account: SyncAccount,
+): Promise<void> {
+  let stored: ForgeObservationRecord | null;
+  try {
+    stored = await deps.observations.findObservation(target.projectId, target.repository);
+  } catch {
+    stored = null;
+  }
+  const candidates = [readClock(deps), stored?.readAtIso].filter(
+    (instant): instant is string => isCanonicalIso(instant) && instant > observedAtIso,
+  );
+  const newerIso = candidates.reduce<string | null>(
+    (left, right) => (left === null || right > left ? right : left),
+    null,
+  );
+  if (newerIso === null) {
+    account.problems.add('owner-item-not-updated');
+    return;
+  }
+  const retry = await deps.ownerItems.observePullRequest?.({
+    projectId: target.projectId,
+    repository: target.repository,
+    number,
+    state: 'merged',
+    source: 'merge-record',
+    observedAtIso: newerIso,
+  });
+  if (retry?.outcome === 'resolved') account.ownerItems += 1;
+  else if (!isCleanOwnerItemAnswer(retry, 'merged')) account.problems.add('owner-item-not-updated');
 }

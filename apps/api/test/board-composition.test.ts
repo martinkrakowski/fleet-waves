@@ -720,6 +720,41 @@ describe("read-only board composition", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("a run list that resolves after the deadline changes nothing and leaves no timer", async () => {
+    const listing = deferred();
+    const release = deferred();
+    vi.spyOn(LaneRunRepositoryAdapter.prototype, "list").mockImplementation(async () => {
+      listing.resolve();
+      await release.promise;
+      return [];
+    });
+    const readRunStates = vi.spyOn(LaneRunJournalAdapter.prototype, "readRunStates");
+    configureFleetApiRuntime({ stateDir: tempDir });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const pending = board().readWorkBoard({ nowIso: NOW });
+    await listing.promise;
+    await vi.advanceTimersByTimeAsync(BOARD_RUN_JOURNAL_READ_TIMEOUT_MS);
+    const result = await pending;
+    expect(result.outcome).toBe("read");
+    if (result.outcome !== "read") {
+      return;
+    }
+    expect(readingOf(result.board, "runs")).toEqual({
+      source: "runs",
+      repository: null,
+      readAtIso: null,
+      status: "not-read",
+      reason: "unavailable",
+    });
+    expect(readRunStates).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    // The list answers only after the pass already answered: nothing changes
+    // and the late answer leaves no unhandled rejection.
+    release.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("two concurrent board reads keep their own run state map", async () => {
     const workOrderRepo = new WorkOrderRepositoryAdapter({ stateDir: tempDir });
     const runsRepo = new LaneRunRepositoryAdapter({ stateDir: tempDir });

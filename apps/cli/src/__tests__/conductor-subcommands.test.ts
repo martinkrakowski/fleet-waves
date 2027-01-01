@@ -31,6 +31,7 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor close-work-order --work-order-id <id> --pr <n> --merge-sha <sha> [--bind-external] --yes
        fleet-v2 conductor drain-check
        fleet-v2 conductor halt --lift --if-changed-at <iso>
+       fleet-v2 conductor halt --new-work-only
        fleet-v2 conductor park label <runId> <true-blocker|false-positive|stale-base|no-op|valid-unfixed> --park <parkId>
        fleet-v2 conductor pass-health [--max-age-minutes <n>]
        fleet-v2 conductor ready-units --briefs <abs dir> --checkout <abs dir> [--ref <ref>] [--project <id>] [--lint <abs file>] [--budget-usd <n>] [--merged-days <n>] [--min <n>] [--all] [--json]
@@ -76,6 +77,14 @@ conductor halt --lift --if-changed-at lifts the halt only while the record still
 carries that stamp (the changedAtIso a halt that changed the record reported);
 it prints halt-not-ours and exits 1 otherwise, exits 0 when the halt is
 lifted or already clear, and 2 on a usage error.
+
+conductor halt --new-work-only starts no new lane, fix round, review or queued
+start, and lets collecting, gates, CI reads, merges and lane limits go on. A run
+that needs a model waits where it is until halt --lift. A halt already in force
+keeps its scope, which the scope field prints; a plain halt over this one makes
+it a full halt, unless an older build records it: then lift first and halt again.
+conductor land adopt is still refused. An unreadable halt marker is refused and
+goes on halting everything. Exit codes: 0 recorded, 1 refused, 2 usage error.
 
 conductor park label records the label of a parked run's current park by a
 journal append; --park is the parkId of conductor status, and a run that has
@@ -321,10 +330,11 @@ describe('conductor subcommand table', () => {
     expect(CONDUCTOR_HELP).toContain('a pending drop is settled by the pass, also while auto start is off');
   });
 
-  it('claims halt only when --if-changed-at is present', () => {
+  it('claims halt only when --if-changed-at or --new-work-only is present', () => {
     expect(findConductorSubcommand('halt')).toBeUndefined();
     expect(findConductorSubcommand('halt', ['--lift'])).toBeUndefined();
     expect(findConductorSubcommand('halt', ['--lift', '--if-changed-at', 'x'])?.name).toBe('halt');
+    expect(findConductorSubcommand('halt', ['--new-work-only'])?.name).toBe('halt');
     expect(findConductorSubcommand('drain-check', [])?.name).toBe('drain-check');
   });
 

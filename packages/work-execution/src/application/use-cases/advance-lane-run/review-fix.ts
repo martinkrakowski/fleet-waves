@@ -1,5 +1,6 @@
 /** The conductor's review and fix-round acts (K5). */
 
+import { isNewModelWorkHeld } from '../conductor-halt-scope.js';
 import { resolveShellTestRunner } from '../shell-test-runner-opt-in.js';
 import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { FreezeFixBrief, PrepareFixAttemptRequest, PrepareFixAttemptResult } from '../../ports/in/PrepareFixAttemptPort.in-port.js';
@@ -1188,6 +1189,9 @@ export async function performReview(
   request: AdvanceLaneRunRequest,
   inFlight = false,
 ): Promise<AdvanceLaneRunResult> {
+  if (await isNewModelWorkHeld(request)) {
+    return { outcome: 'waiting', reason: 'halted' };
+  }
   // AB-TP4B: a final (non-busy) review result ends any outstanding
   // review-transport retry before its journal result is appended — a pass, a
   // fail, a non-busy no-receipt or a refusal all clear the retry state (an

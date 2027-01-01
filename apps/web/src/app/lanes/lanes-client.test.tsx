@@ -126,7 +126,9 @@ describe("LanesClient last known wiring", () => {
     expect(client).toMatch(
       /<RouteChip variant="gap">\s*offline[\s\S]*?\} else if \(shown\.source === "api"\)/,
     );
-    expect(client).toContain("Links are disabled while offline.");
+    expect(client).toContain(
+      "Offline, showing the last known lanes. Links are disabled while offline.",
+    );
     expect(client).toContain(
       'className={stale ? `${styles.lanes} ${styles.stale}` : styles.lanes}',
     );
@@ -134,10 +136,26 @@ describe("LanesClient last known wiring", () => {
     expect(css).toContain(".stale {");
   });
 
-  it("keeps offline rows and capacity in the accessibility tree while disabling links", () => {
+  it("announces offline status politely while keeping last-known lanes accessible", () => {
+    const statusRegion = client.match(
+      /<div role="status" aria-live="polite">([\s\S]*?)<\/div>/,
+    )?.[1];
+    expect(statusRegion).toBeDefined();
+    expect(statusRegion).toMatch(/\{stale\s*&&\s*\(/);
+    expect(statusRegion).toContain(
+      "Offline, showing the last known lanes. Links are disabled while offline.",
+    );
+    expect(client).not.toMatch(
+      /\{stale\s*&&\s*\(\s*<div role="status" aria-live="polite">/,
+    );
+    expect(client).toContain("<p className={styles.meta}>{meta}</p>");
+    expect(client).not.toMatch(
+      /<p className=\{styles\.meta\}[^>]*(?:aria-live|role)=/,
+    );
     expect(client).not.toContain("inert");
     expect(client).toMatch(/<LaneRow[\s\S]*?offline=\{stale\}[\s\S]*?\/>/);
     expect(client).toMatch(/<CapacityCard[\s\S]*?offline=\{stale\}[\s\S]*?\/>/);
+    expect(client).not.toContain("aria-hidden");
     for (const component of [row, capacity]) {
       expect(component).toContain('aria-disabled="true"');
       expect(component).toContain('title="links are disabled while offline"');
@@ -145,5 +163,13 @@ describe("LanesClient last known wiring", () => {
     }
     expect(row).toContain("offline = false");
     expect(capacity).toContain("offline = false");
+  });
+
+  it("keeps dimmed offline lane rows at readable contrast", () => {
+    const opacity = css.match(
+      /\.stale\s*\{\s*opacity:\s*([\d.]+)\s*;/,
+    )?.[1];
+    expect(opacity).toBeDefined();
+    expect(Number(opacity)).toBeGreaterThanOrEqual(0.9);
   });
 });
