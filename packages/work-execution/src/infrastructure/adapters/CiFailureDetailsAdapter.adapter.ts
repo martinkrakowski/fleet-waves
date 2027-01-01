@@ -673,7 +673,8 @@ const MAX_MUST_PASS_APPS = 16;
 
 /**
  * The app-named checks of the rule, read as `mustPassApps`; undefined when the rule names no app, and
- * null when it names one in a way the rule cannot carry, which makes the whole field not passed.
+ * null when it names one in a way the rule cannot carry, which makes the whole field not passed. An empty
+ * list names no app at all, so it reads as the absent field and the names decide alone.
  */
 function readMustPassApps(
   raw: AttestationRule['mustPassApps'],
@@ -682,8 +683,11 @@ function readMustPassApps(
   if (raw === undefined) {
     return undefined;
   }
-  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_MUST_PASS_APPS) {
+  if (!Array.isArray(raw) || raw.length > MAX_MUST_PASS_APPS) {
     return null;
+  }
+  if (raw.length === 0) {
+    return undefined;
   }
   const read = new Set<string>();
   for (const entry of raw) {

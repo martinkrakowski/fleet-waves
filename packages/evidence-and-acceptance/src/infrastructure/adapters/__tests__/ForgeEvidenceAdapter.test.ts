@@ -660,6 +660,15 @@ describe('ForgeEvidenceAdapter attestation app rule', () => {
     expect(withAbsentField.calls).toEqual(BASE_CALLS);
   });
 
+  it('an empty app list names no app and reads as before', async () => {
+    const result = await read(
+      { checks: namedChecks([['gate', 'pass']]) },
+      { attestation: { mustPass: ['gate'], mustPassApps: [] } },
+    );
+    expect(result.ciState).toBe('pass');
+    expect(result.calls).toEqual(BASE_CALLS);
+  });
+
   it('a required check by another app does not pass in the CI state read', async () => {
     const byAnotherApp = await read(
       {
@@ -731,7 +740,6 @@ describe('ForgeEvidenceAdapter attestation app rule', () => {
     ['not an array', 'gate'],
     ['an array-like object', { length: 1, 0: APP_ENTRY }],
     ['a proxy', new Proxy([APP_ENTRY], {})],
-    ['an empty list', []],
     ['seventeen entries', Array.from({ length: 17 }, () => APP_ENTRY)],
     ['an entry that is no plain object', ['gate']],
     ['an accessor entry', [accessor('context', { appSlug: APP_SLUG })]],

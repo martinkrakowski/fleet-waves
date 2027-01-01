@@ -369,7 +369,6 @@ describe('CiFailureDetailsAdapter', () => {
       const cases: readonly unknown[] = [
         'ci',
         { length: 1, 0: { context: 'ci', appSlug: 'github-actions' } },
-        [],
         Array.from({ length: 17 }, () => ({ context: 'ci', appSlug: 'github-actions' })),
         ['ci'],
         [{ context: 'gate', appSlug: 'github-actions' }],
@@ -389,6 +388,10 @@ describe('CiFailureDetailsAdapter', () => {
 
     it('a rule without app names still reads the pass by name alone', async () => {
       expect((await readApps([run('ci', 'SUCCESS')], undefined)).mustPassPassed).toBe(true);
+    });
+
+    it('an empty app list names no app and still reads the pass by name alone', async () => {
+      expect((await readApps([run('ci', 'SUCCESS')], [])).mustPassPassed).toBe(true);
     });
   });
 

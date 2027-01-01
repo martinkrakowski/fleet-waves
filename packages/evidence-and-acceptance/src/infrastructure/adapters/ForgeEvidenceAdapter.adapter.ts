@@ -249,7 +249,10 @@ function readIgnoredStatus(
     : null;
 }
 
-/** A validated copy of the app-named checks; null when the field is present but unusable. */
+/**
+ * A validated copy of the app-named checks; null when the field is present but unusable. An empty list
+ * names no app at all, so it reads as the absent field and the rule keeps its name-only meaning.
+ */
 function readMustPassApps(
   raw: unknown,
   mustPass: ReadonlySet<string>,
@@ -258,8 +261,11 @@ function readMustPassApps(
     return undefined;
   }
   try {
-    if (!Array.isArray(raw) || types.isProxy(raw) || raw.length === 0 || raw.length > MAX_MUST_PASS_APPS) {
+    if (!Array.isArray(raw) || types.isProxy(raw) || raw.length > MAX_MUST_PASS_APPS) {
       return null;
+    }
+    if (raw.length === 0) {
+      return undefined;
     }
     const entries: { readonly context: string; readonly appSlug: string }[] = [];
     const seen = new Set<string>();

@@ -28,6 +28,7 @@ export interface AttestationCiRule {
   /**
    * For a name listed here, the check passes only when it was made by that app: each entry stands for one
    * `mustPass` name once, a commit status never passes, and without the field every check passes by name alone.
+   * An empty list names no app, so it reads like the absent field.
    */
   readonly mustPassApps?: readonly { readonly context: string; readonly appSlug: string }[];
 }
