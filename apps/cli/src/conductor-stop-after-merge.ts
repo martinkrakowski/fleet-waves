@@ -24,6 +24,7 @@
  * | Two processes evaluated at once                | fired, one stop       | does nothing               |
  * | The stop answered after the rule was cancelled | cancelled, one stop   | does nothing               |
  *
+ * A pass that meets a claim names the rule as `rule-already-claimed` and exits 1, so it stays visible.
  * A late result may only add the one stop of its own run; it never changes a rule that moved on.
  */
 
@@ -73,6 +74,8 @@ interface Failure {
   readonly code:
     | 'driver-lease-live'
     | 'driver-target-not-available'
+    | 'journal-not-read-in-full'
+    | 'rule-already-claimed'
     | 'rule-not-claimed'
     | 'rule-not-marked'
     | 'run-not-found'
@@ -237,7 +240,15 @@ async function stopRun(
   // An earlier stop that was already answered ends nothing; only an unanswered one still will.
   try {
     const entries = await laneRunJournal.listForRun(runId);
-    return pendingStopIntentKeys(entries, runId, types.isProxy).length > 0 ? null : 'stop-already-answered';
+    if (pendingStopIntentKeys(entries, runId, types.isProxy).length > 0) {
+      return null;
+    }
+    // The reader also finds nothing in a journal it refuses, such as one above its limit. The stop is
+    // in there, so the same entries with every result left open must show it, or they were not read.
+    const open = entries.map((entry) => ({ ...entry, outcome: null }));
+    return pendingStopIntentKeys(open, runId, types.isProxy).length > 0
+      ? 'stop-already-answered'
+      : 'journal-not-read-in-full';
   } catch {
     return 'store-unreadable';
   }
@@ -293,7 +304,11 @@ function applyActions(
   ): Promise<StopWhenWriteResult> => {
     current = id;
     try {
-      return await write();
+      const result = await write();
+      if (result.outcome === 'refused' && result.reason === 'already-claimed') {
+        failures.push({ target: id, code: 'rule-already-claimed' });
+      }
+      return result;
     } catch (error: unknown) {
       failures.push({ target: id, code });
       throw error;
@@ -370,7 +385,9 @@ async function evaluateRules(
     failures.push({ target: null, code: 'store-unreadable' });
   }
   const { checked, fired, keptPending } = result;
-  const clean = result.outcome === 'completed' && result.actionFailures === 0 && failures.length === 0;
+  // A pull request whose state is not known is no success: the operator has to see it.
+  const clean =
+    result.outcome === 'completed' && result.actionFailures === 0 && failures.length === 0 && unknown === 0;
   return print(
     io,
     {

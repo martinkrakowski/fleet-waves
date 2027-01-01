@@ -177,8 +177,8 @@ the one graceful stop of a run whose pull request the forge reports as merged, i
 lease guard (a live driver lease refuses it), and marks that rule fired. It never forces, kills,
 halts, drains, closes a work order or touches a branch. The driver is no target here: --driver
 is refused and a stored driver rule is never applied. It prints one JSON document, exits 0 when
-done, 1 for a refusal, an unreadable store, a spent budget or any failure, and 2 on a usage
-error.
+done, 1 for a refusal, an unreadable store or pull request, a spent budget or any failure, and 2
+on a usage error.
 
 conductor takeover prints, for a parked run, one JSON document with the
 host, clone, last collected commit, takeover branch and worktree path, frozen brief path,

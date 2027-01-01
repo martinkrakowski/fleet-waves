@@ -997,7 +997,7 @@ export interface FleetCliRuntime {
     /** Read-only PR state (AM4b-2); bound in forge mode `github` only. */
     readonly forgeRead: ForgeReadAdapter;
     /**
-     * The merge-readiness forge read (CO25): the one adapter the merge pass
+     * The merge-readiness forge read: the one adapter the merge pass
      * uses. It is exposed here so a command reads a pull request's merge state
      * through the same reviewed gh subprocess, never through a second adapter.
      */
@@ -2562,7 +2562,6 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
       listStaleWorkOrders,
       recommendUnitSize,
       inspectMergeReadiness,
-      /** The one merge-readiness forge read (CO25), exposed for the commands that read a pull request's merge state. */
       mergeForgeRead,
       inventoryRelaunch,
       /** CO29a: the immutable relaunch plan store, keyed by canonical plan digest. */

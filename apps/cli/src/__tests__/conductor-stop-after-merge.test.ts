@@ -16,6 +16,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 
 import type { FleetInstallation, ForgeSectionV2 } from '@fleet/installation';
 import {
+  LANE_RUN_STOP_INTENT_SCAN_MAX,
   LaneRun,
   StopWhenRepositoryAdapter,
   type LaneRunJournalEntryRecord,
@@ -157,8 +158,11 @@ class Scene {
   forge: ForgeAnswer = 'MERGED';
   /** Runs while the forge is being read. */
   duringForgeRead: () => void = () => undefined;
-  /** Replaces the stop request of the runtime; it is given the real one. */
-  stop: (real: StopPort) => StopPort = (real) => real;
+  /** Run right before and right after the real stop request, before its answer is given. */
+  duringStop: () => Promise<void> | void = () => undefined;
+  afterStop: () => Promise<void> | void = () => undefined;
+  auditGap = false;
+  repair: () => void = () => undefined;
   private offsetMs = 0;
 
   constructor() {
@@ -198,7 +202,12 @@ class Scene {
       },
     });
     const port = runtime.conductor.requestLaneRunStop;
-    const requestLaneRunStop = this.stop((request) => port.requestLaneRunStop(request));
+    const requestLaneRunStop: StopPort = async (request) => {
+      await this.duringStop();
+      const answer = await port.requestLaneRunStop(request);
+      await this.afterStop();
+      return this.auditGap ? { ...answer, auditGap: true } : answer;
+    };
     return { ...runtime, conductor: { ...runtime.conductor, requestLaneRunStop: { requestLaneRunStop } } };
   }
 
@@ -230,6 +239,15 @@ class Scene {
     for (const entry of entries) {
       expect(await this.runtime().conductor.laneRunJournal.append(entry)).toMatchObject({ outcome: 'appended' });
     }
+  }
+
+  /** Adds that many entries of the run to the journal file, which no append could do in time. */
+  lengthenJournal(count: number): void {
+    const file = this.path('run-journal.json');
+    const added = Array.from({ length: count }, (_entry, index) =>
+      journalEntry({ entryId: `01ARZ3NDEKTSV4RRFFQ69${String(index).padStart(5, '0')}`, kind: 'conduct', state: 'parked' }),
+    );
+    writeFileSync(file, JSON.stringify([...(JSON.parse(readFileSync(file, 'utf8')) as unknown[]), ...added]));
   }
 
   /** What is left behind: the state of the one rule and the number of recorded stops. */
@@ -285,6 +303,12 @@ function storedRule(fields: Readonly<Record<string, unknown>> = {}): Record<stri
 }
 
 const FINISHED = journalEntry({ entryId: '01ARZ3NDEKTSV4RRFFQ69G5FC1', kind: 'conduct', state: 'stopped' });
+const ANSWERED = journalEntry({ entryId: '01ARZ3NDEKTSV4RRFFQ69G5FD2', kind: 'result', key: STOP_KEY, outcome: 'completed' });
+
+/** The answer of an --apply that fired nothing and names one failure. */
+function failed(code: string, target: string | null = RULE_ID): object {
+  return { code: 1, json: { outcome: 'evaluated', fired: 0, failures: [{ target, code }] } };
+}
 
 describe('conductor stop-after-merge', { timeout: TEST_TIMEOUT_MS }, () => {
   it('adds, lists and cancels a rule across a new process', async () => {
@@ -398,10 +422,7 @@ describe('conductor stop-after-merge', { timeout: TEST_TIMEOUT_MS }, () => {
     const held: [string, boolean][] = [];
     const note = (step: string): number => held.push([step, existsSync(scene.path(`${LEASE_FILE}.lock`))]);
     scene.duringForgeRead = () => note('forge read');
-    scene.stop = (real) => async (request) => {
-      note('stop');
-      return real(request);
-    };
+    scene.duringStop = () => void note('stop');
     expect((await scene.apply()).json).toMatchObject({ fired: 1 });
     expect(held).toEqual([['forge read', false], ['stop', true]]);
   });
@@ -413,53 +434,62 @@ describe('conductor stop-after-merge', { timeout: TEST_TIMEOUT_MS }, () => {
       scene.forge = answer;
       const unknown = answer === 'OPEN' || answer === 'CLOSED' ? 0 : 1;
       expect(await scene.apply()).toMatchObject({
-        code: 0,
+        code: unknown,
         json: { outcome: 'evaluated', fired: 0, keptPending: 1, unknown, failures: [] },
       });
       expect(await scene.left()).toEqual({ rule: 'pending', stops: 0 });
+      expect(await scene.run('evaluate')).toMatchObject({ code: unknown, json: { wouldFire: [], unknown } });
     },
   );
 
   it('warns when the stop was recorded without its authority event', async () => {
     const scene = await Scene.withRun('rule');
-    scene.stop = (real) => async (request) => ({ ...(await real(request)), auditGap: true });
+    scene.auditGap = true;
     const applied = await scene.apply();
     expect(applied).toMatchObject({ code: 0, json: { fired: 1, failures: [] } });
     expect(applied.err).toContain('the stop authority event was not recorded');
   });
 
-  it('a live driver lease refuses the stop and keeps the rule pending', async () => {
+  it.each<[string, (scene: Scene) => Promise<void> | void, string, number]>([
+    ['a live driver lease refuses the stop and keeps the rule pending', (scene) => {
+      const lease = { version: 1, holderId: 'driver-1', fence: 1, leaseUntilIso: '2099-01-01T00:00:00.000Z' };
+      writeFileSync(scene.path(LEASE_FILE), JSON.stringify([lease]));
+    }, 'driver-lease-live', 0],
+    ['an earlier stop that was already answered does not mark the rule fired', async (scene) => {
+      await scene.stopElsewhere();
+      await scene.journal(ANSWERED);
+    }, 'stop-already-answered', 1],
+    ['a journal above the read limit is named and does not mark the rule fired', async (scene) => {
+      await scene.stopElsewhere();
+      scene.lengthenJournal(LANE_RUN_STOP_INTENT_SCAN_MAX);
+    }, 'journal-not-read-in-full', 1],
+    ['a claim taken before the clock went back is named', async (scene) => {
+      scene.advance(CLAIM_ENDED_MS);
+      await scene.claimElsewhere();
+      scene.advance(-CLAIM_ENDED_MS);
+    }, 'rule-already-claimed', 0],
+    ['a stored run id of another shape is never stopped', (scene) => {
+      writeFileSync(scene.path(RULES_FILE), JSON.stringify([storedRule({ target: { kind: 'run', runId: 'other' } })]));
+    }, 'stop-not-recorded', 0],
+  ])('%s', async (_title, prepare, code, stops) => {
     const scene = await Scene.withRun('rule');
-    const lease = { version: 1, holderId: 'driver-1', fence: 1, leaseUntilIso: '2099-01-01T00:00:00.000Z' };
-    writeFileSync(scene.path(LEASE_FILE), JSON.stringify([lease]));
-    expect(await scene.apply()).toMatchObject({
-      code: 1,
-      json: { fired: 0, failures: [{ target: RULE_ID, code: 'driver-lease-live' }] },
-    });
-    expect(await scene.left()).toEqual({ rule: 'pending', stops: 0 });
+    await prepare(scene);
+    expect(await scene.apply()).toMatchObject(failed(code));
+    expect(await scene.left()).toEqual({ rule: 'pending', stops });
   });
 
-  it('an earlier stop that was already answered does not mark the rule fired', async () => {
+  it('a rule file that became unreadable during the forge read is named and stops no run', async () => {
     const scene = await Scene.withRun('rule');
-    await scene.stopElsewhere();
-    await scene.journal(
-      journalEntry({ entryId: '01ARZ3NDEKTSV4RRFFQ69G5FD2', kind: 'result', key: STOP_KEY, outcome: 'completed' }),
-    );
-    expect(await scene.apply()).toMatchObject({
-      code: 1,
-      json: { fired: 0, failures: [{ target: RULE_ID, code: 'stop-already-answered' }] },
-    });
-    expect(await scene.left()).toEqual({ rule: 'pending', stops: 1 });
+    scene.duringForgeRead = () => writeFileSync(scene.path(RULES_FILE), '{');
+    expect(await scene.apply()).toMatchObject(failed('store-unreadable', null));
+    expect(await scene.stops()).toHaveLength(0);
   });
 
   it('a stored driver rule is never applied', async () => {
     const scene = await Scene.withRun();
     writeFileSync(scene.path(RULES_FILE), JSON.stringify([storedRule({ target: { kind: 'driver' } })]));
     expect(await scene.run('evaluate')).toMatchObject({ code: 0, json: { wouldFire: [], notAvailable: [RULE_ID] } });
-    expect(await scene.apply()).toMatchObject({
-      code: 1,
-      json: { fired: 0, failures: [{ target: RULE_ID, code: 'driver-target-not-available' }] },
-    });
+    expect(await scene.apply()).toMatchObject(failed('driver-target-not-available'));
     expect(await scene.left()).toEqual({ rule: 'pending', stops: 0 });
     expect(await scene.run('cancel', '--id', RULE_ID)).toMatchObject({ code: 0 });
   });
@@ -489,16 +519,6 @@ describe('conductor stop-after-merge', { timeout: TEST_TIMEOUT_MS }, () => {
     }
   });
 
-  it('a stored run id of another shape is never stopped', async () => {
-    const scene = await Scene.withRun();
-    writeFileSync(scene.path(RULES_FILE), JSON.stringify([storedRule({ target: { kind: 'run', runId: 'other' } })]));
-    expect(await scene.apply()).toMatchObject({
-      code: 1,
-      json: { fired: 0, failures: [{ target: RULE_ID, code: 'stop-not-recorded' }] },
-    });
-    expect(await scene.left()).toEqual({ rule: 'pending', stops: 0 });
-  });
-
   it('refuses to evaluate without a configured forge', async () => {
     const scene = await Scene.withRun('rule');
     const withoutForge: FleetInstallation = { ...installation() };
@@ -522,7 +542,7 @@ describe('conductor stop-after-merge', { timeout: TEST_TIMEOUT_MS }, () => {
       }
     }
     const scene = await Scene.withRun('rule');
-    scene.stop = () => async () => {
+    scene.duringStop = () => {
       throw new Error(FORGE_MARKER);
     };
     expect((await scene.apply()).out).not.toContain(FORGE_MARKER);
@@ -532,8 +552,8 @@ describe('conductor stop-after-merge', { timeout: TEST_TIMEOUT_MS }, () => {
 // One test per row of the table in conductor-stop-after-merge.ts, each followed by one more pass.
 describe('conductor stop-after-merge: late and half results', { timeout: TEST_TIMEOUT_MS }, () => {
   const NOTHING_TO_DO = { code: 0, json: { outcome: 'evaluated', fired: 0, checked: 0, failures: [] } };
-  const SKIPPED = { code: 0, json: { outcome: 'evaluated', fired: 0, checked: 1, failures: [] } };
   const FIRED = { code: 0, json: { outcome: 'evaluated', fired: 1, failures: [] } };
+  const CLAIMED = failed('rule-already-claimed');
 
   it('a second --apply records nothing more', async () => {
     const scene = await Scene.withRun('rule');
@@ -542,84 +562,49 @@ describe('conductor stop-after-merge: late and half results', { timeout: TEST_TI
     expect(await scene.left()).toEqual({ rule: 'fired', stops: 1 });
   });
 
-  it('a forge answer after the time limit stops nothing and the next pass does', async () => {
+  /** What happened, how, what the pass answers, the stops it leaves, and whether a claim is left too. */
+  it.each<[string, (scene: Scene) => Promise<void> | void, object, number, 'claimed' | 'free']>([
+    ['a forge answer after the time limit', (scene) => {
+      scene.duringForgeRead = () => scene.advance(3 * MINUTE_MS);
+    }, { code: 1, json: { outcome: 'budget-exhausted', fired: 0, keptPending: 1 } }, 0, 'free'],
+    ['a failed forge read', (scene) => {
+      scene.forge = 'error';
+    }, { code: 1, json: { fired: 0, keptPending: 1, unknown: 1 } }, 0, 'free'],
+    ['a process that ended between claim and stop', (scene) => scene.claimElsewhere(), CLAIMED, 0, 'claimed'],
+    ['a process that ended between stop and mark', async (scene) => {
+      await scene.claimElsewhere();
+      await scene.stopElsewhere();
+    }, CLAIMED, 1, 'claimed'],
+    ['the same with the run finished since', async (scene) => {
+      await scene.claimElsewhere();
+      await scene.stopElsewhere();
+      await scene.journal(FINISHED);
+    }, CLAIMED, 1, 'claimed'],
+    ['a recorded stop whose answer was lost', (scene) => {
+      scene.afterStop = () => {
+        throw new Error('answer lost');
+      };
+    }, failed('stop-not-recorded'), 1, 'free'],
+    ['a mark that could not be written', (scene) => {
+      scene.afterStop = () => {
+        const rules = readFileSync(scene.path(RULES_FILE));
+        writeFileSync(scene.path(RULES_FILE), '{');
+        scene.repair = () => writeFileSync(scene.path(RULES_FILE), rules);
+      };
+    }, failed('rule-not-marked'), 1, 'claimed'],
+  ])('%s: a later pass leaves one stop and a fired rule', async (_title, happen, answer, stops, claim) => {
     const scene = await Scene.withRun('rule');
-    scene.duringForgeRead = () => scene.advance(3 * MINUTE_MS);
-    expect(await scene.apply()).toMatchObject({ code: 1, json: { outcome: 'budget-exhausted', fired: 0, keptPending: 1 } });
-    expect(await scene.left()).toEqual({ rule: 'pending', stops: 0 });
-    scene.duringForgeRead = () => undefined;
-    expect(await scene.apply()).toMatchObject(FIRED);
-    expect(await scene.left()).toEqual({ rule: 'fired', stops: 1 });
-  });
-
-  it('a failed forge read stops nothing and the next pass does', async () => {
-    const scene = await Scene.withRun('rule');
-    scene.forge = 'error';
-    expect(await scene.apply()).toMatchObject({ code: 0, json: { fired: 0, keptPending: 1, unknown: 1 } });
-    expect(await scene.left()).toEqual({ rule: 'pending', stops: 0 });
+    await happen(scene);
+    expect(await scene.apply()).toMatchObject(answer);
+    scene.repair();
     scene.forge = 'MERGED';
-    expect(await scene.apply()).toMatchObject(FIRED);
-    expect(await scene.left()).toEqual({ rule: 'fired', stops: 1 });
-  });
-
-  it('a process that ended between claim and stop leaves the stop to a pass after the claim', async () => {
-    const scene = await Scene.withRun('rule');
-    await scene.claimElsewhere();
-    expect(await scene.apply()).toMatchObject(SKIPPED);
-    expect(await scene.left()).toEqual({ rule: 'pending', stops: 0 });
-    scene.advance(CLAIM_ENDED_MS);
-    expect(await scene.apply()).toMatchObject(FIRED);
-    expect(await scene.left()).toEqual({ rule: 'fired', stops: 1 });
-  });
-
-  it.each([
-    ['is unfinished', []],
-    ['finished since', [FINISHED]],
-  ] as const)('a process that ended between stop and mark causes no second stop when the run %s', async (_run, entries) => {
-    const scene = await Scene.withRun('rule');
-    await scene.claimElsewhere();
-    await scene.stopElsewhere();
-    await scene.journal(...entries);
-    expect(await scene.apply()).toMatchObject(SKIPPED);
-    scene.advance(CLAIM_ENDED_MS);
-    expect(await scene.apply()).toMatchObject(FIRED);
-    expect(await scene.left()).toEqual({ rule: 'fired', stops: 1 });
-  });
-
-  it('a recorded stop whose answer was lost is not recorded again', async () => {
-    const scene = await Scene.withRun('rule');
-    scene.stop = (real) => async (request) => {
-      await real(request);
-      throw new Error('answer lost');
-    };
-    expect(await scene.apply()).toMatchObject({
-      code: 1,
-      json: { fired: 0, failures: [{ target: RULE_ID, code: 'stop-not-recorded' }] },
-    });
-    expect(await scene.left()).toEqual({ rule: 'pending', stops: 1 });
-    scene.stop = (real) => real;
-    expect(await scene.apply()).toMatchObject(FIRED);
-    expect(await scene.left()).toEqual({ rule: 'fired', stops: 1 });
-  });
-
-  it('a mark that could not be written is a named failure and is made later', async () => {
-    const scene = await Scene.withRun('rule');
-    let rules = '';
-    scene.stop = (real) => async (request) => {
-      const answer = await real(request);
-      rules = readFileSync(scene.path(RULES_FILE), 'utf8');
-      writeFileSync(scene.path(RULES_FILE), '{');
-      return answer;
-    };
-    expect(await scene.apply()).toMatchObject({
-      code: 1,
-      json: { fired: 0, failures: [{ target: RULE_ID, code: 'rule-not-marked' }] },
-    });
-    writeFileSync(scene.path(RULES_FILE), rules);
-    scene.stop = (real) => real;
-    expect(await scene.left()).toEqual({ rule: 'pending', stops: 1 });
-    expect(await scene.apply()).toMatchObject(SKIPPED);
-    scene.advance(CLAIM_ENDED_MS);
+    scene.duringForgeRead = scene.afterStop = () => undefined;
+    expect(await scene.left()).toEqual({ rule: 'pending', stops });
+    if (claim === 'claimed') {
+      expect(await scene.apply()).toMatchObject(CLAIMED);
+      expect(await scene.left()).toEqual({ rule: 'pending', stops });
+      scene.advance(CLAIM_ENDED_MS);
+    }
     expect(await scene.apply()).toMatchObject(FIRED);
     expect(await scene.left()).toEqual({ rule: 'fired', stops: 1 });
   });
@@ -627,29 +612,23 @@ describe('conductor stop-after-merge: late and half results', { timeout: TEST_TI
   it('two processes at once record one stop and mark the rule once', async () => {
     const scene = await Scene.withRun('rule');
     let second: unknown;
-    scene.stop = (real) => async (request) => {
-      scene.stop = (inner) => inner;
+    scene.duringStop = async () => {
+      scene.duringStop = () => undefined;
       second = await scene.apply();
-      return real(request);
     };
     expect(await scene.apply()).toMatchObject(FIRED);
-    expect(second).toMatchObject(SKIPPED);
+    expect(second).toMatchObject(CLAIMED);
     expect(await scene.apply()).toMatchObject(NOTHING_TO_DO);
     expect(await scene.left()).toEqual({ rule: 'fired', stops: 1 });
   });
 
   it('a stop that answers after the rule was cancelled leaves the rule cancelled', async () => {
     const scene = await Scene.withRun('rule');
-    scene.stop = (real) => async (request) => {
-      const answer = await real(request);
+    scene.afterStop = async () => {
       scene.advance(CLAIM_ENDED_MS);
       expect(await scene.run('cancel', '--id', RULE_ID)).toMatchObject({ code: 0 });
-      return answer;
     };
-    expect(await scene.apply()).toMatchObject({
-      code: 1,
-      json: { fired: 0, failures: [{ target: RULE_ID, code: 'rule-not-marked' }] },
-    });
+    expect(await scene.apply()).toMatchObject(failed('rule-not-marked'));
     expect(await scene.left()).toEqual({ rule: 'cancelled', stops: 1 });
     expect(await scene.apply()).toMatchObject(NOTHING_TO_DO);
   });
