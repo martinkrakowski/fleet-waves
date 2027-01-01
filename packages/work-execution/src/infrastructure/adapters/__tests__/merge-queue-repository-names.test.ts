@@ -508,7 +508,7 @@ describe('merge queue repository names', () => {
 
   it('an updated head never adopts an entry stored under the other name', async () => {
     // The new head is already live under the earlier name. The successor search
-    // asks for the same stored digest as well, so the pass under the current
+    // compares the exact names, so the pass under the current
     // name applies the transition and appends a successor of its own names and
     // digest instead of adopting the other name's entry.
     const target = queuedRecord({ entryId: nextEntryId(), ...CURRENT, pullRequest: 7, headOid: HEAD_A });
@@ -547,6 +547,36 @@ describe('merge queue repository names', () => {
     // The other name's entry is untouched: it is never adopted nor rewritten.
     const raw = JSON.parse(await fs.readFile(path.join(stateDir, 'merge-queue.json'), 'utf8')) as MergeQueueEntryRecord[];
     expect(raw.find((entry) => entry.entryId === otherNameEntry.entryId)).toEqual(otherNameEntry);
+  });
+
+  it('an updated head adopts the live entry of its exact name whatever digest it stores', async () => {
+    // Appending a second row of the same exact identity would make the stored file unreadable.
+    const target = queuedRecord({ entryId: nextEntryId(), ...CURRENT, pullRequest: 7, headOid: HEAD_A });
+    const sameName: MergeQueueEntryRecord = {
+      ...queuedRecord({ entryId: nextEntryId(), ...CURRENT, pullRequest: 7, headOid: HEAD_B }),
+      repoDigest: digestOf(EARLIER.owner, EARLIER.repo),
+    };
+    await writeQueue([target, sameName]);
+    const adapter = new MergeQueueRepositoryAdapter({ stateDir });
+
+    const answer = await adapter.applyMergeTransition({
+      entryId: target.entryId,
+      expectedRevision: target.revision,
+      next: { ...target, state: 'superseded', reason: null, revision: target.revision + 1 },
+      successor: {
+        ...target,
+        entryId: nextEntryId(),
+        headOid: HEAD_B,
+        supersedes: target.entryId,
+        enqueuedBy: 'update',
+        revision: 1,
+      } as MergeQueueEntryRecord,
+      deadlineIso: futureDeadline(),
+    });
+
+    expect(answer).toMatchObject({ outcome: 'applied', successor: { entryId: sameName.entryId } });
+    const all = await adapter.listMergeEntries({ deadlineIso: futureDeadline() });
+    expect(all.map((entry) => entry.entryId).sort()).toEqual([target.entryId, sameName.entryId].sort());
   });
 
   it('a queue that already holds both names stays readable after an enqueue', async () => {
