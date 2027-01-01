@@ -51,6 +51,7 @@ const MERGED_EVIDENCE_HISTORY_SUBJECTS = 1000;
 const GIT_LOG_ARGV = [
   'git',
   'log',
+  '--no-show-signature',
   '--first-parent',
   '--format=%s',
   '-n',
