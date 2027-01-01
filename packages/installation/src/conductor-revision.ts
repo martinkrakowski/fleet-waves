@@ -122,6 +122,8 @@ function canonicalSwitchOptions(policy: ResolvedConductorPolicy): Record<string,
     ...(policy.ciRerunFailedOnce ? { ciRerunFailedOnce: true } : {}),
     // Hashed only when it is on, so existing installations keep their revision.
     ...(policy.salvageResume ? { salvageResume: true } : {}),
+    // Hashed only when it is on, so existing installations keep their revision.
+    ...(policy.mergeOwnerItems ? { mergeOwnerItems: true } : {}),
   };
 }
 

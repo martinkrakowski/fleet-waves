@@ -17,7 +17,19 @@ export type ForgeSyncProblem =
   | 'linked-pull-requests-left'
   | 'merge-record-conflict'
   | 'merge-record-not-saved'
-  | 'owner-item-not-updated';
+  | 'owner-item-not-updated'
+  /** The merge items could not be read, so a pull request outside the listing may have been missed. */
+  | 'owner-items-not-read'
+  /** One pull request a merge item waits for could not be read; the others were settled. */
+  | 'awaited-pull-request-not-read'
+  /** More pull requests are waited for than one sync reads; the oldest items were settled first. */
+  | 'awaited-pull-requests-left'
+  /** A merge item names a repository that neither the project nor one of its work orders names; it was not read. */
+  | 'awaited-repository-unknown'
+  /** The project's work orders could not be read, so an item's other repository could not be confirmed. */
+  | 'work-orders-not-read'
+  /** The project's or an item's repository is no repository address of the forge; its text is not repeated. */
+  | 'repository-not-readable';
 
 export interface RecordForgeObservationRequest {
   /** One active project; absent means every active project. */

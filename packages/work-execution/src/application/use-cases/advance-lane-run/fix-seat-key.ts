@@ -41,7 +41,7 @@ export async function keyRecordedSeat(
 }
 
 /** Journal the prepare intent and result of `attemptId` under `key`, appending only what is missing. */
-async function journalPreparedKey(
+export async function journalPreparedKey(
   ctx: AdvanceStepContext,
   request: AdvanceLaneRunRequest,
   key: string,
