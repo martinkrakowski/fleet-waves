@@ -534,21 +534,30 @@ describe('the conductor pass seat-health step', () => {
       },
     });
     const probing = gate<{ readonly outcome: 'unknown' }>();
-    const probe = vi.spyOn(SeatProbeAdapter.prototype, 'probe').mockReturnValue(probing.promise);
+    const probeStarted = gate<undefined>();
+    const probe = vi.spyOn(SeatProbeAdapter.prototype, 'probe').mockImplementation(() => {
+      probeStarted.open(undefined);
+      return probing.promise;
+    });
     const { pass } = buildLiveConductorDriver(runtime, { maxActiveRuns: 1, stateDir });
     const { preflightRunnerPairs } = (pass as unknown as { readonly deps: { readonly preflightRunnerPairs: SeatHealthStep } })
       .deps;
+    // The refresh before the probe reads real files: only the test may let the step's limit pass.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     const settled: string[] = [];
-    let trackedCount = 0;
+    const tracked: Promise<unknown>[] = [];
     const preflight = preflightRunnerPairs(NOW, (work) => {
-      trackedCount += 1;
+      tracked.push(work);
       void work.then(() => settled.push('work'));
     });
-    await vi.waitFor(() => expect(probe).toHaveBeenCalledTimes(1));
-    expect(trackedCount).toBe(1);
+    await Promise.race([probeStarted.promise, preflight]);
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(tracked).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(SEAT_HEALTH_STEP_LIMIT_MS);
+    await preflight;
     expect(settled).toEqual([]);
     probing.open({ outcome: 'unknown' });
-    await preflight;
+    await tracked[0];
     expect(settled).toEqual(['work']);
   });
 });

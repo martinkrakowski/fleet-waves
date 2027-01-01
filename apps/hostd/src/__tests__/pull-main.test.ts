@@ -14,6 +14,27 @@ import type { ProcessGroup } from '../process-group.js';
 import { DEFAULT_MAX_JOBS, EXIT_UNDELIVERED, MAX_MAX_JOBS, runPullAgent, type PullAgentOptions } from '../pull-main.js';
 import type { HttpClient, HttpRequest, HttpResponse } from '../pull-transport.js';
 
+/** Told of every finished write to the outbox while a test sets it; the outbox itself stays the real one. */
+const outboxWrites = vi.hoisted(() => ({ onPut: undefined as ((answer: unknown) => void) | undefined }));
+
+vi.mock('../start-result-outbox.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../start-result-outbox.js')>();
+  return {
+    ...actual,
+    createStartResultOutbox: (...args: Parameters<typeof actual.createStartResultOutbox>) => {
+      const outbox = actual.createStartResultOutbox(...args);
+      return {
+        ...outbox,
+        put: async (input: Parameters<typeof outbox.put>[0]) => {
+          const answer = await outbox.put(input);
+          outboxWrites.onPut?.(answer);
+          return answer;
+        },
+      };
+    },
+  };
+});
+
 const CREDENTIAL = 'runner-credential-canary-aaaaaaaaaaaaaaaaaaaa';
 const JOB_TOKEN = 'job-token-canary-aaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const SERVER = 'https://runner.example.test';
@@ -825,11 +846,12 @@ describe('runPullAgent kept start results', () => {
       expect(result.code).toBe(0);
       expect(resultJobIds(result.requests)).toEqual([]);
       // The agent has ended, but its process lives as long as the start does: the result is written for the next one.
+      const written = new Promise<unknown>((resolve) => { outboxWrites.onPut = resolve; });
       settle?.(STARTED);
-      await vi.waitFor(async () =>
-        expect(JSON.parse(await readFile(entryFile(jobId), 'utf8'))).toMatchObject({ jobId, leaseId: `lease-${jobId}`, result: STARTED }),
-      );
+      expect(await written).toEqual({ state: 'stored', dropped: 0 });
+      expect(JSON.parse(await readFile(entryFile(jobId), 'utf8'))).toMatchObject({ jobId, leaseId: `lease-${jobId}`, result: STARTED });
     } finally {
+      outboxWrites.onPut = undefined;
       timerSpy.mockRestore();
       vi.useRealTimers();
     }
