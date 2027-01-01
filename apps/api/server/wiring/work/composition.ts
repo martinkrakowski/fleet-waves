@@ -103,6 +103,8 @@ import {
 } from "@fleet/work-execution";
 import type {
   LaneRunJournalStateSummary,
+  ReadBoardLaneRequest,
+  ReadBoardLaneResult,
   ReadFeatureProgressDependencies,
   ReadFeatureProgressRequest,
   ReadFeatureProgressResult,
@@ -139,6 +141,7 @@ import {
   PrepareFixAttemptUseCase,
   PreparePullRequestFeedbackFixUseCase,
   PreviewSeatSelectionUseCase,
+  ReadBoardLaneUseCase,
   ReadFeatureProgressUseCase,
   ReadOrchestratorTicksUseCase,
   ReadOwnerTodoUseCase,
@@ -159,6 +162,7 @@ import {
   flagAuditGap,
   withStopAuthorityEvents,
   type ImplementerSeatResolution,
+  type ReadBoardLaneDependencies,
   type ReadWorkBoardDependencies,
   type StopAuthorityEventContext,
 } from "@fleet/work-execution/use-cases";
@@ -315,6 +319,8 @@ export interface WorkComposition {
   readonly mergeRecordRepo: MergeRecordRepositoryAdapter;
   /** The composed read-only board; no route reads it yet. */
   readonly readWorkBoard: ReadWorkBoardUseCase;
+  /** GET /v1/board/lane: the read-only single-lane waits-for view. */
+  readonly readBoardLane: ReadBoardLaneUseCase;
   /** GET /v1/progress: the read-only feature-progress view. */
   readonly readFeatureProgress: ReadFeatureProgressUseCase;
   /** The read-only lane-plan instance the board reads; exposed for later reads. */
@@ -1026,6 +1032,24 @@ class ScopedReadWorkBoardUseCase extends ReadWorkBoardUseCase {
 }
 
 /**
+ * The single-lane read with the same per-pass journal scope as the board: it
+ * gathers the same facts in its own pass, so its run projections come from
+ * the journal it read itself and never from a concurrent pass's map.
+ */
+class ScopedReadBoardLaneUseCase extends ReadBoardLaneUseCase {
+  constructor(
+    deps: ReadBoardLaneDependencies | undefined,
+    private readonly scope: AsyncLocalStorage<BoardPassScope>,
+  ) {
+    super(deps);
+  }
+
+  override async readBoardLane(request?: ReadBoardLaneRequest): Promise<ReadBoardLaneResult> {
+    return this.scope.run({ runStates: null }, () => super.readBoardLane(request));
+  }
+}
+
+/**
  * The feature-progress read with the same per-pass journal scope as the board:
  * it shares the board's run-state resolver, so each read runs in its own pass.
  */
@@ -1119,6 +1143,7 @@ function unconfiguredWorkComposition(): WorkComposition {
     lanePlanRepo: new LanePlanRepositoryAdapter(),
     mergeRecordRepo: new MergeRecordRepositoryAdapter(),
     readWorkBoard: new ReadWorkBoardUseCase(),
+    readBoardLane: new ReadBoardLaneUseCase(),
     readFeatureProgress: new ReadFeatureProgressUseCase(),
     lanePlanReadOnlyRepo: new LanePlanRepositoryAdapter({ readOnly: true }),
   };
@@ -1590,6 +1615,10 @@ export function createConfiguredWorkComposition(
     mergeRecordRepo,
     lanePlanReadOnlyRepo: readOnlyLanePlanRepo,
     readWorkBoard: new ScopedReadWorkBoardUseCase(boardReadDependencies, boardPassScope),
+    readBoardLane: new ScopedReadBoardLaneUseCase(
+      { ...boardReadDependencies, isProxy: types.isProxy },
+      boardPassScope,
+    ),
     readFeatureProgress: new ScopedReadFeatureProgressUseCase(
       { ...boardReadDependencies, isProxy: types.isProxy },
       boardPassScope,

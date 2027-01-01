@@ -141,6 +141,15 @@
   },
   {
     "method": "GET",
+    "path": "/v1/board/lane",
+    "envelope": [
+      "operationId",
+      "code",
+      "result"
+    ]
+  },
+  {
+    "method": "GET",
     "path": "/v1/capabilities",
     "envelope": [
       "operationId",

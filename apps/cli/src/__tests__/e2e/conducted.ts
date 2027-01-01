@@ -1110,6 +1110,9 @@ export async function startConductedFixture(
     git(['clone', bareRepo, clonePath]);
     git(['config', 'user.email', 'fixture@example.com'], { cwd: clonePath });
     git(['config', 'user.name', 'Fixture'], { cwd: clonePath });
+    // Commands over the fixture's ssh get a PATH of their own, so the repositories say it themselves.
+    git(['config', 'maintenance.auto', 'false'], { cwd: clonePath });
+    git(['config', 'receive.autogc', 'false'], { cwd: bareRepo });
     await fs.writeFile(path.join(clonePath, '.gitignore'), '.lane/\n', 'utf8');
     await fs.mkdir(path.join(clonePath, 'packages', 'example'), { recursive: true });
     await fs.writeFile(

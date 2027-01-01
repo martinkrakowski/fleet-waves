@@ -50,6 +50,7 @@ async function lane() {
   await git(clone, 'commit', '-qm', 'base');
   const base = await git(clone, 'rev-parse', 'HEAD');
   await git(root, 'init', '-q', '--bare', origin);
+  await git(origin, 'config', 'receive.autogc', 'false');
   await git(clone, 'push', '-q', origin, 'main');
   await git(clone, 'update-ref', 'refs/remotes/origin/main', base);
   await git(clone, 'worktree', 'add', '-q', '-b', `fleet/${RUN}`, wt);

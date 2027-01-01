@@ -10,6 +10,7 @@ import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
+import { pinnedGitFolderArgv } from '../GitClonePinning.helper.js';
 import { GitMirrorPatchIdentityAdapter } from '../GitMirrorPatchIdentityAdapter.adapter.js';
 import {
   carryVerdict,
@@ -111,13 +112,16 @@ type ScriptedAnswer =
   | CommandRunResult
   | ((options?: CommandRunOptions) => CommandRunResult);
 
-/** A scripted executor that records argv + options and answers by argv string. */
+/** A scripted executor: it requires the shared prefix for the mirror, and records and answers by the words behind it. */
 function makeExecutor(answers: Record<string, ScriptedAnswer>) {
   const recorded: RecordedRun[] = [];
   const executor: CommandExecutorPort = {
     async run(argv, options) {
-      recorded.push({ argv: [...argv], options });
-      const key = argv.join(' ');
+      const prefix = pinnedGitFolderArgv(options?.cwd ?? '', []);
+      expect(argv.slice(0, prefix.length)).toEqual(prefix);
+      const words = ['git', ...argv.slice(prefix.length)];
+      recorded.push({ argv: words, options });
+      const key = words.join(' ');
       const candidate = answers[key];
       if (typeof candidate === 'function') {
         return candidate(options);
@@ -626,6 +630,12 @@ describe('GitMirrorPatchIdentityAdapter lanePatchIdentity', () => {
     );
     expect(overlap).toMatchObject({ ok: true, carry: false });
     expect(overlap).toMatchObject({ overlapWithLaneDiff: ['lane.ts'] });
+    // A replace ref in the mirror shows plain git the other merge; the answer stays that of the recorded commit.
+    git('--git-dir', fixture.mirrorDir, 'replace', overlapHead, cleanHead);
+    expect(git('--git-dir', fixture.mirrorDir, 'rev-parse', `${overlapHead}^{tree}`)).toBe(git('rev-parse', `${cleanHead}^{tree}`));
+    expect(
+      await adapter.lanePatchIdentity(request({ baseSha: base, oldHeadSha: oldHead, newHeadSha: overlapHead })),
+    ).toEqual(overlap);
   });
 
   it('returns unknown with no further calls when the bare probe times out or suffers a signal', async () => {

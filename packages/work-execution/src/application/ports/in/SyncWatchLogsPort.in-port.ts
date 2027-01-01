@@ -39,7 +39,7 @@ export interface SyncWatchLogsResult {
   readonly unsettled: number;
   /** The answers the source reported as overlong. */
   readonly overlong: number;
-  /** The runs whose watch log was removed because the process had restarted. */
+  /** The runs whose watch log was removed because it held not exactly what this process wrote. */
   readonly restarted: number;
   /** The source, writer and planner failures of this call; one that settles late is not counted. */
   readonly errors: number;

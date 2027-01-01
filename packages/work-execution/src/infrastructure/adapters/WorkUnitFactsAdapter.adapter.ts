@@ -32,6 +32,7 @@ import {
   LANE_RUN_ID_PATTERN,
   type LaneRunRecord,
 } from '../../domain/lane-run-records.js';
+import { pinnedLocalGitArgv } from './GitClonePinning.helper.js';
 
 /**
  * The notes files one read accepts. The live directory holds about 900 and grows by a few a day, so the bound is
@@ -48,8 +49,7 @@ const GIT_LOG_MAX_BUFFER_BYTES = 1024 * 1024;
 
 const MERGED_EVIDENCE_HISTORY_SUBJECTS = 1000;
 
-const GIT_LOG_ARGV = [
-  'git',
+const GIT_LOG_ARGS = [
   'log',
   '--no-show-signature',
   '--first-parent',
@@ -855,11 +855,10 @@ export class WorkUnitFactsAdapter implements WorkUnitFactsPort {
     tally: EvidenceTally,
   ): Promise<readonly WorkUnitFactsMergedEvidence[]> {
     const options: CommandRunOptions = {
-      cwd: this.options.repositoryDirectory,
       timeoutMs: GIT_LOG_TIMEOUT_MS,
       maxBufferBytes: GIT_LOG_MAX_BUFFER_BYTES,
     };
-    const result = await this.options.commandExecutor.run([...GIT_LOG_ARGV], options);
+    const result = await this.options.commandExecutor.run(pinnedLocalGitArgv(this.options.repositoryDirectory, GIT_LOG_ARGS), options);
     if (!isPlainRecord(result) || result.exitCode !== 0 || typeof result.stdout !== 'string') {
       throw readError();
     }

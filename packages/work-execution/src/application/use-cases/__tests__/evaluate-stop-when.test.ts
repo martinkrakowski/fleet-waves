@@ -14,7 +14,10 @@ import type {
   StopWhenRepositoryPort,
   StopWhenWriteResult,
 } from '../../ports/out/StopWhenRepositoryPort.out-port.js';
-import { EvaluateStopWhenUseCase } from '../EvaluateStopWhenUseCase.use-case.js';
+import {
+  EvaluateStopWhenUseCase,
+  type EvaluateStopWhenResult,
+} from '../EvaluateStopWhenUseCase.use-case.js';
 
 const NOW = '2026-12-31T12:00:00.000Z';
 const DEADLINE = '2026-12-31T12:05:00.000Z';
@@ -66,6 +69,8 @@ class FakeStopWhenRepo
   /** The token of each rule's current claim; a test replaces it to let another worker take over. */
   heldTokens = new Map<string, string>();
   releaseClaimThrows = false;
+  /** The answer of a release, when the test needs one other than the saved one. */
+  releaseOverride: StopWhenWriteResult | null = null;
   markFiredResult: StopWhenWriteResult | 'throw' = {
     outcome: 'refused',
     reason: 'read-only',
@@ -144,6 +149,9 @@ class FakeStopWhenRepo
     this.events.push(`release:${id}:${claimToken}`);
     if (this.releaseClaimThrows) {
       throw new Error('release failed');
+    }
+    if (this.releaseOverride !== null) {
+      return this.releaseOverride;
     }
     const current = this.records.find((entry) => entry.id === id);
     if (current === undefined) {
@@ -333,6 +341,7 @@ describe('EvaluateStopWhenUseCase', () => {
       fired: 2,
       keptPending: 4,
       actionFailures: 0,
+      leftClaimed: 0,
       skippedNotPending: 0,
       rereadUnreadable: 0,
     });
@@ -459,6 +468,7 @@ describe('EvaluateStopWhenUseCase', () => {
       fired: 0,
       keptPending: 0,
       actionFailures: 0,
+      leftClaimed: 0,
       skippedNotPending: 0,
       rereadUnreadable: 0,
     });
@@ -480,6 +490,7 @@ describe('EvaluateStopWhenUseCase', () => {
       fired: 0,
       keptPending: 0,
       actionFailures: 0,
+      leftClaimed: 0,
       skippedNotPending: 0,
       rereadUnreadable: 0,
     });
@@ -535,6 +546,7 @@ describe('EvaluateStopWhenUseCase', () => {
       fired: 0,
       keptPending: 0,
       actionFailures: 0,
+      leftClaimed: 0,
       skippedNotPending: 0,
       rereadUnreadable: 0,
     });
@@ -570,6 +582,7 @@ describe('EvaluateStopWhenUseCase', () => {
       fired: 0,
       keptPending: 0,
       actionFailures: 0,
+      leftClaimed: 0,
       skippedNotPending: 1,
       rereadUnreadable: 0,
     });
@@ -731,6 +744,7 @@ describe('EvaluateStopWhenUseCase', () => {
         fired: 0,
         keptPending: 0,
         actionFailures: 0,
+        leftClaimed: 0,
         skippedNotPending: 0,
         rereadUnreadable: 0,
       });
@@ -918,6 +932,7 @@ describe('EvaluateStopWhenUseCase', () => {
       fired: 0,
       keptPending: 1,
       actionFailures: 0,
+      leftClaimed: 0,
       skippedNotPending: 0,
       rereadUnreadable: 0,
     });
@@ -938,8 +953,312 @@ describe('EvaluateStopWhenUseCase', () => {
 
     expect(result.actionFailures).toBe(1);
     expect(result.fired).toBe(0);
+    expect(result.leftClaimed).toBe(1);
     expect(repo.releaseClaimCalls).toEqual([{ id: 'a', claimToken: 'claim-token-a' }]);
     expect(repo.markFiredCalls).toHaveLength(0);
+  });
+
+  /** One pass over one merged rule, with the store prepared by the case. */
+  async function passOverOneRule(
+    prepare: (repo: FakeStopWhenRepo) => void,
+    drain: () => Promise<'drained' | 'refused'> = async () => 'drained',
+  ): Promise<{ repo: FakeStopWhenRepo; result: EvaluateStopWhenResult }> {
+    const repo = new FakeStopWhenRepo();
+    repo.records = [record({ id: 'a', condition: conditionPr(1) })];
+    prepare(repo);
+    const result = await makeUseCase(repo, mergedForge([1]), { drain }).evaluate({
+      deadlineIso: DEADLINE,
+      maxChecksPerPass: 1,
+    });
+    return { repo, result };
+  }
+
+  it('counts a rule whose claim could not be ended in leftClaimed', async () => {
+    // The action was accepted, but the store did not save the fire: the rule keeps its claim.
+    const notEnded: Array<StopWhenWriteResult | 'throw'> = [
+      { outcome: 'refused', reason: 'read-only' },
+      'throw',
+      [] as unknown as StopWhenWriteResult,
+      { outcome: 'unexpected', reason: 'not-found' } as unknown as StopWhenWriteResult,
+    ];
+    for (const markFiredResult of notEnded) {
+      const { repo, result } = await passOverOneRule((store) => {
+        store.markFiredResult = markFiredResult;
+        store.markFiredReturnsRaw = true;
+      });
+
+      expect(result.leftClaimed).toBe(1);
+      expect(result.fired).toBe(0);
+      expect(result.actionFailures).toBe(1);
+      expect(repo.markFiredCalls).toHaveLength(1);
+      expect(repo.releaseClaimCalls).toHaveLength(0);
+      expect(repo.records[0].state).toBe('pending');
+    }
+
+    // The claim could not be given back: the rule keeps the claim it took.
+    const notReleased: Array<(repo: FakeStopWhenRepo) => void> = [
+      (repo) => {
+        repo.releaseClaimThrows = true;
+      },
+      (repo) => {
+        repo.releaseOverride = { outcome: 'refused', reason: 'read-only' };
+      },
+    ];
+    for (const prepare of notReleased) {
+      const { repo, result } = await passOverOneRule(prepare, async () => 'refused');
+
+      expect(result.leftClaimed).toBe(1);
+      expect(result.fired).toBe(0);
+      expect(result.actionFailures).toBe(1);
+      expect(repo.releaseClaimCalls).toHaveLength(1);
+      expect(repo.records[0].state).toBe('pending');
+    }
+
+    // The claim ended: the rule is not left claimed.
+    const fired = await passOverOneRule((repo) => {
+      repo.markFiredResult = { outcome: 'saved', record: repo.records[0] };
+    });
+    expect(fired.result.leftClaimed).toBe(0);
+    expect(fired.result.fired).toBe(1);
+
+    const released = await passOverOneRule(() => {}, async () => 'refused');
+    expect(released.result.leftClaimed).toBe(0);
+    expect(released.repo.releaseClaimCalls).toHaveLength(1);
+
+    // The refusals that leave no claim behind are not counted.
+    for (const reason of ['already-terminal', 'not-found'] as const) {
+      const markRefused = await passOverOneRule((repo) => {
+        repo.markFiredResult = { outcome: 'refused', reason };
+      });
+      expect(markRefused.result.leftClaimed).toBe(0);
+      expect(markRefused.result.actionFailures).toBe(1);
+
+      const releaseRefused = await passOverOneRule(
+        (repo) => {
+          repo.releaseOverride = { outcome: 'refused', reason };
+        },
+        async () => 'refused',
+      );
+      expect(releaseRefused.result.leftClaimed).toBe(0);
+    }
+  });
+
+  const refusedFor = (reason: string) =>
+    ({ outcome: 'refused', reason }) as unknown as StopWhenWriteResult;
+  const MALFORMED = [
+    undefined,
+    null,
+    'saved',
+    [],
+    Object.assign([], { outcome: 'saved' }),
+    {},
+    { outcome: 'unexpected', reason: 'not-found' },
+    { outcome: 'refused' },
+    { outcome: 'refused', reason: 'other' },
+  ] as unknown as StopWhenWriteResult[];
+  const ANY_RECORD = record({ id: 'a' });
+  const DUPLICATE: StopWhenWriteResult = { outcome: 'duplicate', record: ANY_RECORD };
+
+  /**
+   * Every end of a rule after its claim was asked for: the store call that had
+   * the last word, its answers, and whether the claim of this pass is left.
+   */
+  const CLAIM_ENDS: ReadonlyArray<{
+    readonly title: string;
+    readonly at: 'claim' | 'renewClaim' | 'releaseClaim' | 'markFired';
+    readonly answers: ReadonlyArray<StopWhenWriteResult | 'throw'>;
+    readonly left: 0 | 1;
+  }> = [
+    {
+      title: 'a saved claim without a usable token is left',
+      at: 'claim',
+      answers: [undefined, '', 7].map(
+        (claimToken) =>
+          ({ outcome: 'saved', record: ANY_RECORD, claimToken }) as unknown as StopWhenWriteResult,
+      ),
+      left: 1,
+    },
+    { title: 'a claim that throws may be left', at: 'claim', answers: ['throw'], left: 1 },
+    {
+      title: 'a claim with an unknown answer may be left',
+      at: 'claim',
+      answers: [...MALFORMED, DUPLICATE],
+      left: 1,
+    },
+    {
+      title: 'a refused claim is not left',
+      at: 'claim',
+      answers: [
+        'invalid-record',
+        'id-conflict',
+        'store-full',
+        'read-only',
+        'not-found',
+        'already-terminal',
+        'already-claimed',
+      ].map(refusedFor),
+      left: 0,
+    },
+    {
+      title: 'a renewal refused because the rule is finished, gone or held by another leaves none',
+      at: 'renewClaim',
+      answers: ['already-terminal', 'not-found', 'already-claimed'].map(refusedFor),
+      left: 0,
+    },
+    {
+      title: 'a saved release leaves none',
+      at: 'releaseClaim',
+      answers: [{ outcome: 'saved', record: ANY_RECORD }],
+      left: 0,
+    },
+    {
+      title: 'a release refused because the rule is finished or gone leaves none',
+      at: 'releaseClaim',
+      answers: ['already-terminal', 'not-found'].map(refusedFor),
+      left: 0,
+    },
+    {
+      title: 'a release refused because another worker holds the rule leaves none of this pass',
+      at: 'releaseClaim',
+      answers: [refusedFor('already-claimed')],
+      left: 0,
+    },
+    {
+      title: 'a release refused for another reason leaves the claim',
+      at: 'releaseClaim',
+      answers: ['read-only', 'invalid-record', 'id-conflict', 'store-full'].map(refusedFor),
+      left: 1,
+    },
+    { title: 'a release that throws leaves the claim', at: 'releaseClaim', answers: ['throw'], left: 1 },
+    {
+      title: 'a release with an unknown answer leaves the claim',
+      at: 'releaseClaim',
+      answers: [...MALFORMED, DUPLICATE],
+      left: 1,
+    },
+    {
+      title: 'an accepted fire leaves none',
+      at: 'markFired',
+      answers: [{ outcome: 'saved', record: ANY_RECORD }, DUPLICATE],
+      left: 0,
+    },
+    {
+      title: 'a fire refused because the rule is finished or gone leaves none',
+      at: 'markFired',
+      answers: ['already-terminal', 'not-found'].map(refusedFor),
+      left: 0,
+    },
+    {
+      title: 'a fire refused for another reason leaves the claim',
+      at: 'markFired',
+      answers: ['read-only', 'invalid-record', 'id-conflict', 'store-full', 'already-claimed'].map(
+        refusedFor,
+      ),
+      left: 1,
+    },
+    { title: 'a fire that throws leaves the claim', at: 'markFired', answers: ['throw'], left: 1 },
+    {
+      title: 'a fire with an unknown answer leaves the claim',
+      at: 'markFired',
+      answers: MALFORMED,
+      left: 1,
+    },
+  ];
+
+  it.each(CLAIM_ENDS.map((end) => [end.title, end] as const))('leftClaimed: %s', async (_title, end) => {
+    const { at, answers, left } = end;
+    for (const answer of answers) {
+      let asked = 0;
+      const { result } = await passOverOneRule(
+        (repo) => {
+          repo[at] = async () => {
+            asked += 1;
+            if (answer === 'throw') {
+              throw new Error('store write failed');
+            }
+            return answer;
+          };
+        },
+        async () => (at === 'releaseClaim' ? 'refused' : 'drained'),
+      );
+      expect(asked).toBe(1);
+      expect(result.leftClaimed, JSON.stringify(answer)).toBe(left);
+    }
+  });
+
+  it.each([
+    ['a failed renewal', { renewal: 'read-only', clock: NOW, actions: 0, failures: 1 }],
+    [
+      'a time limit that passes under the claim',
+      { renewal: null, clock: DEADLINE, actions: 0, failures: 0 },
+    ],
+    ['a refused action', { renewal: null, clock: NOW, actions: 1, failures: 1 }],
+  ] as const)(
+    'leftClaimed: after %s the release decides',
+    async (_title, { renewal, clock, actions, failures }) => {
+      for (const releaseFails of [true, false]) {
+        const repo = new FakeStopWhenRepo();
+        repo.records = [record({ id: 'a', condition: conditionPr(1) })];
+        repo.renewOverride = renewal === null ? null : refusedFor(renewal);
+        repo.releaseClaimThrows = releaseFails;
+        let now = NOW;
+        const renew = repo.renewClaim.bind(repo);
+        repo.renewClaim = async (...args) => {
+          const answer = await renew(...args);
+          now = clock;
+          return answer;
+        };
+        let asked = 0;
+        const result = await makeUseCase(repo, mergedForge([1]), {
+          nowIso: () => now,
+          drain: async () => {
+            asked += 1;
+            return 'refused';
+          },
+        }).evaluate({ deadlineIso: DEADLINE, maxChecksPerPass: 1 });
+
+        expect(asked).toBe(actions);
+        expect(repo.releaseClaimCalls).toHaveLength(1);
+        expect(result.leftClaimed).toBe(releaseFails ? 1 : 0);
+        expect(result.actionFailures).toBe(failures);
+      }
+    },
+  );
+
+  it.each([
+    ['before the claim is asked for leaves none', { failAt: 'claim', left: 0 }],
+    ['after the action leaves the claim', { failAt: 'markFired', left: 1 }],
+  ] as const)('leftClaimed: a clock that fails %s', async (_title, { failAt, left }) => {
+    const repo = new FakeStopWhenRepo();
+    repo.records = [record({ id: 'a', condition: conditionPr(1) })];
+    let acted = false;
+    let rereadDone = false;
+    let readsAfterReread = 0;
+    const list = repo.list.bind(repo);
+    repo.list = async () => {
+      rereadDone = repo.listCalls === 1;
+      return list();
+    };
+    const result = await makeUseCase(repo, mergedForge([1]), {
+      nowIso: () => {
+        readsAfterReread += rereadDone ? 1 : 0;
+        // The first read after the re-read is the time limit, the second is the time of the claim.
+        if (failAt === 'claim' ? readsAfterReread === 2 : acted) {
+          throw new Error('clock failed');
+        }
+        return NOW;
+      },
+      drain: async () => {
+        acted = true;
+        return 'drained';
+      },
+    }).evaluate({ deadlineIso: DEADLINE, maxChecksPerPass: 1 });
+
+    expect(repo.claimCalls).toHaveLength(failAt === 'claim' ? 0 : 1);
+    expect(acted).toBe(failAt !== 'claim');
+    expect(repo.markFiredCalls).toHaveLength(0);
+    expect(result.actionFailures).toBe(1);
+    expect(result.leftClaimed).toBe(left);
   });
 
   it('counts only the named action answers, and no others, as a dispatched action', async () => {
@@ -978,11 +1297,8 @@ describe('EvaluateStopWhenUseCase', () => {
     expect(stopRepo.markFiredCalls).toHaveLength(0);
     expect(stopRepo.records[0].state).toBe('pending');
 
-    // markFired answering an unexpected outcome, or nothing at all.
-    for (const markFiredResult of [
-      { outcome: 'unknown' },
-      undefined,
-    ] as Array<{ outcome: 'unknown' } | undefined>) {
+    // markFired answering an unexpected outcome.
+    for (const markFiredResult of [{ outcome: 'unknown' }] as Array<{ outcome: 'unknown' }>) {
       const repo = new FakeStopWhenRepo();
       repo.records = [record({ id: 'a', condition: conditionPr(1) })];
       repo.markFiredResult = markFiredResult as unknown as typeof repo.markFiredResult;
@@ -1046,6 +1362,28 @@ describe('EvaluateStopWhenUseCase', () => {
     expect(repo.records[0].state).toBe('pending');
   });
 
+  it('counts a markFired answer of undefined as a failure without a throw', async () => {
+    // The store answers with something that is no result at all. The answer is
+    // checked, the rule is counted, and the pass answers instead of throwing.
+    for (const answer of [undefined, null, 'not-a-result'] as const) {
+      const repo = new FakeStopWhenRepo();
+      repo.records = [record({ id: 'a', condition: conditionPr(1) })];
+      repo.markFiredResult = answer as unknown as StopWhenWriteResult;
+      repo.markFiredReturnsRaw = true;
+
+      const result = await makeUseCase(repo, mergedForge([1])).evaluate({
+        deadlineIso: DEADLINE,
+        maxChecksPerPass: 1,
+      });
+
+      expect(result.actionFailures).toBe(1);
+      expect(result.fired).toBe(0);
+      expect(result.leftClaimed).toBe(1);
+      expect(repo.markFiredCalls).toHaveLength(1);
+      expect(repo.records[0].state).toBe('pending');
+    }
+  });
+
   it('separates a cancelled re-read and an unreadable re-read from keptPending', async () => {
     // Cancelled by another pass while the forge read was pending.
     const cancelledRepo = new FakeStopWhenRepo();
@@ -1101,8 +1439,11 @@ describe('EvaluateStopWhenUseCase', () => {
   /** Well inside the window of a fresh claim, so only the time limit can stop the action. */
   const SHORT_DEADLINE = '2026-12-31T12:02:00.000Z';
 
-  /** Two rules and a clock that `expire` moves to the time limit. */
-  function timeLimitedPass() {
+  /**
+   * Two rules and a clock that `expire` moves to the time limit. With
+   * `expireOnDrain` the clock moves while the action runs, not before it.
+   */
+  function timeLimitedPass(options: { expireOnDrain?: boolean } = {}) {
     const repo = new FakeStopWhenRepo();
     repo.records = [
       record({ id: 'a', condition: conditionPr(1), createdAtIso: '2026-12-31T10:00:00.000Z' }),
@@ -1116,6 +1457,9 @@ describe('EvaluateStopWhenUseCase', () => {
       nowIso: () => currentNow,
       drain: async () => {
         drains.push('drain');
+        if (options.expireOnDrain === true) {
+          currentNow = SHORT_DEADLINE;
+        }
         return 'drained';
       },
     });
@@ -1132,6 +1476,7 @@ describe('EvaluateStopWhenUseCase', () => {
     fired: 0,
     keptPending: 1,
     actionFailures: 0,
+    leftClaimed: 0,
     skippedNotPending: 0,
     rereadUnreadable: 0,
   };
@@ -1175,5 +1520,29 @@ describe('EvaluateStopWhenUseCase', () => {
     expect(repo.releaseClaimCalls).toHaveLength(1);
     expect(repo.records.every((entry) => entry.state === 'pending')).toBe(true);
     expect(repo.records.every((entry) => entry.claimedAtIso === undefined)).toBe(true);
+  });
+
+  it('marks the rule fired when the time limit passes during the action', async () => {
+    const { repo, forge, drains, useCase } = timeLimitedPass({ expireOnDrain: true });
+
+    const result = await useCase.evaluate({ deadlineIso: SHORT_DEADLINE, maxChecksPerPass: 2 });
+
+    expect(result).toEqual({
+      outcome: 'budget-exhausted',
+      reasonCode: null,
+      checked: 1,
+      fired: 1,
+      keptPending: 0,
+      actionFailures: 0,
+      leftClaimed: 0,
+      skippedNotPending: 0,
+      rereadUnreadable: 0,
+    });
+    expect(drains).toEqual(['drain']);
+    expect(repo.markFiredCalls).toHaveLength(1);
+    expect(repo.releaseClaimCalls).toHaveLength(0);
+    expect(repo.claimCalls).toHaveLength(1);
+    expect(forge.requests).toHaveLength(1);
+    expect(repo.records.find((entry) => entry.id === repo.claimCalls[0].id)?.state).toBe('fired');
   });
 });
