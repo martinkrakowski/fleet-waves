@@ -604,6 +604,13 @@ export interface ConductorPolicy {
    */
   readonly salvageResume?: boolean;
   /**
+   * Whether a run that parks for the owner to merge opens a merge item on the board; default false.
+   * Turn it on only where `forge sync --if-due` is scheduled: nothing else closes the items. Remove the key
+   * before rolling back to a build that does not know it: that build refuses the whole installation as
+   * invalid because of the unknown key.
+   */
+  readonly mergeOwnerItems?: boolean;
+  /**
    * What a new lane works in: `worktree` (default) is a worktree of the project's clone, with `own` each lane gets
    * its own git repository. `own` is not built yet: every new start is refused while it is set. Remove the key
    * before rolling back to a build that does not know it: that build refuses the whole installation as invalid
@@ -815,6 +822,8 @@ export interface ResolvedConductorPolicy {
   readonly ciRerunFailedOnce: boolean;
   /** Whether an ended run may be started again from its kept work (default false); not read yet. */
   readonly salvageResume: boolean;
+  /** Whether a run parked for the owner to merge opens a merge item (default false). */
+  readonly mergeOwnerItems: boolean;
   /** What a new lane works in (default `worktree`); `own` refuses every new start until it is built. */
   readonly laneRepository: ConductorLaneRepository;
   readonly orchestratorTick: ResolvedConductorOrchestratorTickPolicy;

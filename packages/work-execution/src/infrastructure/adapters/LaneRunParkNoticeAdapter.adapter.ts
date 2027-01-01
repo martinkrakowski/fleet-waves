@@ -46,6 +46,8 @@ export interface LaneRunParkNoticeDelegate {
   readonly findOwnerQuestionByKey?: (request: {
     idempotencyKey: string;
   }) => Promise<unknown>;
+  /** Find-or-create by natural key: a pull request that already has its merge item answers `exists`. */
+  readonly recordOwnerItem?: (body: unknown, actor: string) => Promise<unknown>;
 }
 
 /** The attention kind every conductor park notice carries. */
@@ -567,6 +569,51 @@ export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
   }
 
   async recordParkAttention(request: LaneRunParkRequest): Promise<LaneRunParkNoticeResult> {
+    const notice = await this.recordAttention(request);
+    if (notice.outcome === 'refused' && notice.reason !== 'unreadable') {
+      // The request or the wiring was refused before anything was recorded.
+      return notice;
+    }
+    return (await this.ensureMergeItem(request)) ? notice : { ...notice, mergeItem: 'failed' };
+  }
+
+  /**
+   * Make sure that the merge owner item of the request exists. It is never closed, reopened or checked
+   * against the pull request here: the forge sync owns its state. False when the item was not recorded.
+   */
+  private async ensureMergeItem(request: LaneRunParkRequest): Promise<boolean> {
+    const { mergeItem } = request;
+    const recordOwnerItem = this.delegate?.recordOwnerItem;
+    if (mergeItem === undefined || !recordOwnerItem) {
+      return true;
+    }
+    const { repository, number, laneId, planId } = mergeItem;
+    try {
+      const answer = await recordOwnerItem(
+        {
+          projectId: request.projectId,
+          kind: 'merge',
+          subject: Array.from(`Merge pull request ${repository}#${number}`).slice(0, 120).join(''),
+          refs: [
+            { kind: 'pr', repository, number },
+            { kind: 'run', id: request.runId },
+            { kind: 'work-order', id: request.workOrderId },
+          ],
+          blocks: [
+            planId === null
+              ? { kind: 'work-order', ref: request.workOrderId }
+              : { kind: 'lane', ref: `${planId}/${laneId}` },
+          ],
+        },
+        PARK_ACTOR,
+      );
+      return isPlainObject(answer) && (answer.outcome === 'recorded' || answer.outcome === 'exists');
+    } catch {
+      return false;
+    }
+  }
+
+  private async recordAttention(request: LaneRunParkRequest): Promise<LaneRunParkNoticeResult> {
     const recordAttentionItem = this.delegate?.recordAttentionItem;
     if (!recordAttentionItem) {
       return { outcome: 'refused', reason: 'not-configured' };

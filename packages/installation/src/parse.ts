@@ -3950,6 +3950,9 @@ function parseConductorPolicy(
   const salvageResume = Object.hasOwn(value, 'salvageResume')
     ? readRequiredBoolean(value, 'salvageResume', 'policy.conductor.salvageResume', errors)
     : undefined;
+  const mergeOwnerItems = Object.hasOwn(value, 'mergeOwnerItems')
+    ? readRequiredBoolean(value, 'mergeOwnerItems', 'policy.conductor.mergeOwnerItems', errors)
+    : undefined;
   const laneRepository = readConductorLaneRepository(value, errors);
   const orchestratorTick = parseConductorOrchestratorTick(value, seats, hosts, errors);
   const reaper = parseConductorReaper(value, errors);
@@ -3982,6 +3985,7 @@ function parseConductorPolicy(
     ...(reviewQueueCap !== undefined ? { reviewQueueCap } : {}),
     ...(ciRerunFailedOnce !== undefined ? { ciRerunFailedOnce } : {}),
     ...(salvageResume !== undefined ? { salvageResume } : {}),
+    ...(mergeOwnerItems !== undefined ? { mergeOwnerItems } : {}),
     ...(laneRepository !== undefined ? { laneRepository } : {}),
     ...(orchestratorTick !== undefined ? { orchestratorTick } : {}),
     ...(reaper !== undefined ? { reaper } : {}),
