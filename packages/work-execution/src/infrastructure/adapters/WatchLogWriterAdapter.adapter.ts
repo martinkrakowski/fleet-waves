@@ -5,15 +5,13 @@
  * file that is a link, of the wrong type, group- or world-writable, or owned by
  * another user is refused.
  *
- * The appends of one log are one after the other, so a cut back never overlaps
- * another append. A cut back removes only the bytes of the append that made it,
- * and only while the log still ends with those bytes: the bytes another append
- * acknowledged are never erased.
+ * A log is never cut back, because cutting could erase bytes that were already
+ * read or acknowledged. A short write is refused and its bytes stay; the size of
+ * the log then says where the piece goes on.
  *
- * A short write is refused, whether or not the cut back was made. The position
- * of the caller stays where it was, so the unwritten part of the piece is never
- * passed over and no data is lost. A cut back that is not made leaves the bytes
- * of the append in the log: they are read again with the piece.
+ * A log has one writer: only the process that holds the conductor's driver lease
+ * copies output, through one adapter and one call at a time. A second append to
+ * a log whose append is still open is refused before it opens the file.
  */
 
 import { constants as fsConstants, promises as fs, type Stats } from 'node:fs';
@@ -22,6 +20,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 
 import type {
   WatchLogAppendResult,
+  WatchLogPiece,
   WatchLogRefusal,
   WatchLogRefusalReason,
   WatchLogRemoveResult,
@@ -31,6 +30,8 @@ import type {
 import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
 
 const MAX_TEXT_CHARS = 262_144;
+/** A UTF-16 unit takes at most three UTF-8 bytes. */
+const MAX_PIECE_BYTES = MAX_TEXT_CHARS * 3;
 const RUN_ID_CHARS = 30;
 const APPEND_FLAGS =
   fsConstants.O_WRONLY |
@@ -67,6 +68,14 @@ function isRunId(value: unknown): value is string {
   return typeof value === 'string' && value.length === RUN_ID_CHARS && LANE_RUN_ID_PATTERN.test(value);
 }
 
+/** The bytes of a piece; null when it is no piece or too long. */
+function bytesOf(piece: unknown): Uint8Array | null {
+  if (typeof piece === 'string') {
+    return piece.length > MAX_TEXT_CHARS ? null : Buffer.from(piece, 'utf8');
+  }
+  return piece instanceof Uint8Array && piece.length <= MAX_PIECE_BYTES ? piece : null;
+}
+
 function isGroupOrWorldWritable(stat: Stats): boolean {
   return (stat.mode & 0o022) !== 0;
 }
@@ -85,8 +94,8 @@ export class WatchLogWriterAdapter implements WatchLogWriterPort {
   private readonly rootDir: string | null;
   private readonly uid: number | undefined;
   private readonly open: WatchLogOpen;
-  /** The appends of one log, one after the other. */
-  private readonly chains = new Map<string, Promise<void>>();
+  /** The runs whose append has not settled. */
+  private readonly appending = new Set<string>();
 
   constructor(options: WatchLogWriterAdapterOptions) {
     // `resolve` drops a trailing separator, which would make lstat follow a link.
@@ -95,17 +104,20 @@ export class WatchLogWriterAdapter implements WatchLogWriterPort {
     this.open = options.open ?? ((path, flags, mode) => fs.open(path, flags, mode));
   }
 
-  async append(runId: string, appendText: string): Promise<WatchLogAppendResult> {
+  async append(runId: string, piece: WatchLogPiece): Promise<WatchLogAppendResult> {
     if (!isRunId(runId)) return refusal('invalid-run-id');
-    if (typeof appendText !== 'string' || appendText.length > MAX_TEXT_CHARS) {
-      return refusal('invalid-text');
-    }
-    const root = await this.makeRoot();
-    if (root.outcome === 'refused') return root;
+    const bytes = bytesOf(piece);
+    if (bytes === null) return refusal('invalid-text');
+    if (this.appending.has(runId)) return refusal('io-error');
+    this.appending.add(runId);
     try {
-      return await this.appendTo(join(root.path, `${runId}.log`), Buffer.from(appendText, 'utf8'));
+      const root = await this.makeRoot();
+      if (root.outcome === 'refused') return root;
+      return await this.appendTo(join(root.path, `${runId}.log`), bytes);
     } catch (error) {
       return openRefusal(error);
+    } finally {
+      this.appending.delete(runId);
     }
   }
 
@@ -125,70 +137,19 @@ export class WatchLogWriterAdapter implements WatchLogWriterPort {
     }
   }
 
-  private async appendTo(path: string, bytes: Buffer): Promise<WatchLogAppendResult> {
-    return this.serialised(path, async () => {
-      const handle = await this.open(path, APPEND_FLAGS, 0o600);
-      try {
-        const stat = await handle.stat();
-        if (!stat.isFile() || stat.uid !== this.uid || isGroupOrWorldWritable(stat)) {
-          return refusal('unsafe-file');
-        }
-        const { bytesWritten } = await handle.write(bytes);
-        if (bytesWritten === bytes.length) {
-          return { outcome: 'appended', bytes: bytesWritten };
-        }
-        if (bytesWritten > 0) {
-          // The bytes that were written are cut back, so the log is as it was
-          // before the call. A cut back that is not made changes nothing in the
-          // answer: those bytes stay in the log and are read again with the piece.
-          await this.cutBack(handle, stat.size, bytesWritten);
-        }
-        // A short write is refused: the position of the caller stays where it
-        // was, so the unwritten part of the piece is never passed over.
-        return refusal('short-write');
-      } finally {
-        await handle.close();
-      }
-    });
-  }
-
-  /**
-   * Runs `work` after every earlier append to the same log has settled. The
-   * appends of one log are one after the other, so a cut back never overlaps
-   * another append and can never erase bytes that append acknowledged.
-   */
-  private async serialised<T>(path: string, work: () => Promise<T>): Promise<T> {
-    const previous = this.chains.get(path) ?? Promise.resolve();
-    const run = previous.then(work, work);
-    const settled: Promise<void> = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    this.chains.set(path, settled);
+  private async appendTo(path: string, bytes: Uint8Array): Promise<WatchLogAppendResult> {
+    const handle = await this.open(path, APPEND_FLAGS, 0o600);
     try {
-      return await run;
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.uid !== this.uid || isGroupOrWorldWritable(stat)) {
+        return refusal('unsafe-file');
+      }
+      const { bytesWritten } = await handle.write(bytes);
+      return bytesWritten === bytes.length
+        ? { outcome: 'appended', bytes: bytesWritten }
+        : refusal('short-write');
     } finally {
-      if (this.chains.get(path) === settled) {
-        this.chains.delete(path);
-      }
-    }
-  }
-
-  /**
-   * Cuts the bytes of one append back from the end of the log, so the log is as
-   * it was before the call. The cut is made only while the log still ends with
-   * those bytes: the bytes another append acknowledged are never erased. A cut
-   * that fails leaves the bytes in the log and is not an error.
-   */
-  private async cutBack(handle: FileHandle, before: number, written: number): Promise<void> {
-    try {
-      const now = await handle.stat();
-      if (now.size !== before + written) {
-        return;
-      }
-      await handle.truncate(before);
-    } catch {
-      // The bytes stay in the log; the answer of the append does not change.
+      await handle.close();
     }
   }
 
