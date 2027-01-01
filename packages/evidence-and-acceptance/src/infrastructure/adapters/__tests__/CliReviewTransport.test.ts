@@ -2090,6 +2090,41 @@ describe('the claude single-turn CLI review transport', () => {
     expect((Object.prototype as Record<string, unknown>).polluted).toBeUndefined();
   });
 
+  it('rejects empty and truncated claude CLI answers as unparseable', async () => {
+    // Break-and-restore proof: treating an unparseable wrapper as a clean
+    // verdict lets an empty or truncated answer pass, and this test fails.
+    const validAnswer = claudeAnswer();
+    const stdouts: readonly string[] = [
+      '',
+      '   ',
+      '\n\t ',
+      validAnswer.slice(0, 20),
+      validAnswer.slice(0, Math.floor(validAnswer.length / 2)),
+      validAnswer.slice(0, -1),
+    ];
+    for (const stdout of stdouts) {
+      const spawn: CliReviewSpawn = async (file) => {
+        expect(file).toBe('claude');
+        return { exitCode: 0, signal: null, stdout, stderr: '' };
+      };
+      const { transport, scratchDirs } = buildClaudeHarness({ spawn });
+      const failure = await captureCliFailure(transport);
+
+      // The refusal is the same unparseable-answer one, never a pass, and it
+      // never repeats the answer text.
+      expect(failure.message, JSON.stringify(stdout)).toBe('reviewer CLI returned an empty response');
+      expect(failure.message, JSON.stringify(stdout)).not.toContain(CLAUDE_ERROR_TEXT);
+      await expect(access(scratchDirs[0])).rejects.toThrow();
+    }
+
+    const adapterResult = await new IndependentReviewAdapter({
+      runReview: buildClaudeHarness({
+        spawn: async () => ({ exitCode: 0, signal: null, stdout: '', stderr: '' }),
+      }).transport,
+    }).runIndependentReview(CLAUDE_REQUEST);
+    expect(adapterResult).toMatchObject({ outcome: 'unavailable', code: 'transport' });
+  });
+
   it('classifies a claude answer with status 429 as an exhausted quota and repeats none of its text', async () => {
     const quotaStdout = claudeErrorAnswer(429);
     const spawn: CliReviewSpawn = async (file) => {

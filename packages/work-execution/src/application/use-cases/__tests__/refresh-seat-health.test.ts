@@ -174,6 +174,25 @@ describe('RefreshSeatHealthUseCase', () => {
     expect(await setUp({ entries, state: clearedAt(11) }).refresh()).toEqual({ outcome: 'marked', added: [KEY] });
   });
 
+  it('does not mark a key after only one refusal in the window', async () => {
+    const clearedAt = (minutes: number) => ({ cleared: [{ key: KEY, clearedAtIso: minutesAgo(minutes) }] });
+    // One refusal inside the window, with no second one, never marks the key.
+    const single = setUp({ entries: [refusal('one', 5)] });
+    expect(await single.refresh()).toEqual({ outcome: 'unchanged', added: [] });
+    expect(single.save).not.toHaveBeenCalled();
+    // A refusal at or before the clear timestamp does not count towards the
+    // two-refusal threshold: with the clear 10 minutes ago, the 10-minute-old
+    // refusal is at it and the 5-minute-old one is alone in the window.
+    const atClear = setUp({ entries: [refusal('one', 10), refusal('two', 5)], state: clearedAt(10) });
+    expect(await atClear.refresh()).toEqual({ outcome: 'unchanged', added: [] });
+    expect(atClear.save).not.toHaveBeenCalled();
+    // A refusal strictly after the clear timestamp does count: with the clear
+    // 10 minutes ago, the 9- and 5-minute-old refusals are both after it.
+    const afterClear = setUp({ entries: [refusal('one', 9), refusal('two', 5)], state: clearedAt(10) });
+    expect(await afterClear.refresh()).toEqual({ outcome: 'marked', added: [KEY] });
+    expect(afterClear.save).toHaveBeenCalledTimes(1);
+  });
+
   it('reads attempt by attempt when the journal cannot be listed at once', async () => {
     for (const listAll of ['per-attempt-only', 'absent'] as const) {
       const run = setUp({
