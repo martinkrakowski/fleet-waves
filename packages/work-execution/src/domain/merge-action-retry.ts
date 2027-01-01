@@ -49,12 +49,8 @@ function isValidSequence(entries: readonly LaneRunJournalEntryRecord[]): boolean
   if (entries.length === 0) return true;
   if (entries[0].kind !== 'intent') return false;
   let settled = false;
-  for (let index = 0; index < entries.length; index += 1) {
+  for (let index = 1; index < entries.length; index += 1) {
     const entry = entries[index];
-    if (index === 0) {
-      if (entry.kind !== 'intent') return false;
-      continue;
-    }
     if (entry.kind === 'intent') return false;
     if (settled) return false;
     if (isFinalResult(entry)) {
@@ -64,6 +60,11 @@ function isValidSequence(entries: readonly LaneRunJournalEntryRecord[]): boolean
   return true;
 }
 
+/**
+ * Plans the next attempt of one merge action from the run journal. `listings[0]` holds the entries of the base key,
+ * `listings[n]` those of retry key n; the caller stops at the first empty list. An empty list means that the key was
+ * never started, so a failed read must never be passed as an empty list: the caller answers it without a call.
+ */
 export function planMergeActionAttempt(
   listings: readonly (readonly LaneRunJournalEntryRecord[])[],
   nowIso: string,
@@ -79,8 +80,10 @@ export function planMergeActionAttempt(
   let seenEmpty = false;
   let lastNonEmpty = -1;
   for (let index = 0; index < listings.length; index += 1) {
+    // The entries are not compared with their key: the caller reads each list by its key.
     const entries = listings[index];
     if (entries.length === 0) {
+      // Never started. A failed read does not reach this function.
       seenEmpty = true;
       continue;
     }
@@ -109,7 +112,8 @@ export function planMergeActionAttempt(
   const lastEntries = listings[lastNonEmpty];
   const finalResult = finalResultOf(lastEntries);
   if (finalResult === null) {
-    // Open attempt: take it up again on its own key.
+    // Open attempt (an intent without a result, or `ambiguous`): take it up again on its own key. Whether it took effect
+    // is not known here, so the caller reconciles that key; a new key could repeat the action.
     if (lastNonEmpty === 0) {
       return { kind: 'attempt', retry: null };
     }

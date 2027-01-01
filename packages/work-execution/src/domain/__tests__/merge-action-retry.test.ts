@@ -17,6 +17,12 @@ const REPO_DIGEST = 'fedcba987654';
 const HEAD12 = '0123456789ab';
 const RUN_ID = 'run-01JB0000000000000000000000';
 const BASE_KEY = `merge/${REPO_DIGEST}/42/${HEAD12}/merge-pr`;
+/** The keys a plan must lead to, written out so that no builder is compared with itself. */
+const RETRY_KEYS: Readonly<Record<number, string>> = {
+  1: 'merge/fedcba987654/42/0123456789ab/merge-pr/r1',
+  2: 'merge/fedcba987654/42/0123456789ab/merge-pr/r2',
+  9: 'merge/fedcba987654/42/0123456789ab/merge-pr/r9',
+};
 const BASE_RECORDED_AT = '2026-01-01T00:00:00.000Z';
 
 const DRY_RUN_PROOF: MergeKeyRetryProof = {
@@ -111,6 +117,8 @@ function expectAttemptWithProof(
   proof: MergeKeyRetryProof,
 ): void {
   expect(plan).toEqual({ kind: 'attempt', retry: { ordinal, proof } });
+  const expectedKey = RETRY_KEYS[ordinal];
+  if (expectedKey === undefined) throw new Error(`no fixed key for ordinal ${ordinal}`);
   if (plan.kind !== 'attempt' || plan.retry === null) {
     throw new Error('expected a retry attempt');
   }
@@ -123,7 +131,7 @@ function expectAttemptWithProof(
     retry: plan.retry.ordinal,
     retryProof: plan.retry.proof,
   });
-  expect(built).toEqual({ ok: true, key: `${BASE_KEY}/r${ordinal}` });
+  expect(built).toEqual({ ok: true, key: expectedKey });
   // the proof must be exactly the one the key builder accepts for this ordinal
   const rejected = buildMergeKey({
     repoDigest: REPO_DIGEST,
@@ -287,6 +295,37 @@ describe('planMergeActionAttempt', () => {
     ];
     const plan = planMergeActionAttempt(crashOnRetry2, '2026-01-01T00:20:00.000Z');
     expectAttemptWithProof(plan, 2, forgeErrorProof);
+
+    // the same with `ambiguous` as the last result of retry 2
+    const ambiguousOnRetry2 = [
+      ...crashOnRetry2.slice(0, 2),
+      [
+        ...crashOnRetry2[2],
+        result(retry2Key, '2026-01-01T00:11:00.000Z', '01JB0000000000000000000006', 'ambiguous', null),
+      ],
+    ];
+    expectAttemptWithProof(planMergeActionAttempt(ambiguousOnRetry2, '2026-01-01T00:20:00.000Z'), 2, forgeErrorProof);
+  });
+
+  it('judges a key by the final result that follows an ambiguous one', () => {
+    const listingWith = (outcome: LaneRunJournalOutcome) => [[
+      intent(BASE_KEY, BASE_RECORDED_AT, '01JB0000000000000000000001'),
+      result(BASE_KEY, '2026-01-01T00:01:00.000Z', '01JB0000000000000000000002', 'ambiguous', null),
+      result(BASE_KEY, '2026-01-01T00:02:00.000Z', '01JB0000000000000000000003', outcome, null),
+    ]];
+    expect(planMergeActionAttempt(listingWith('completed'), '2026-01-01T01:00:00.000Z')).toEqual({ kind: 'settled' });
+    // the wait counts from the later result, not from the ambiguous one
+    expect(planMergeActionAttempt(listingWith('not-started'), '2026-01-01T00:06:59.999Z')).toEqual({ kind: 'wait' });
+    expectAttemptWithProof(planMergeActionAttempt(listingWith('not-started'), '2026-01-01T00:07:00.000Z'), 1, {
+      priorOutcome: 'not-started',
+      priorReasonCode: null,
+      postconditionAbsent: true,
+    });
+    // a second ambiguous result leaves the key open
+    expect(planMergeActionAttempt(listingWith('ambiguous'), '2026-01-01T01:00:00.000Z')).toEqual({
+      kind: 'attempt',
+      retry: null,
+    });
   });
 
   it('stops after nine retries', () => {
@@ -311,6 +350,36 @@ describe('planMergeActionAttempt', () => {
       priorReasonCode: null,
       postconditionAbsent: true,
     });
+  });
+
+  it.each<[string, LaneRunJournalOutcome, string | null]>([
+    ['not-started', 'not-started', null],
+    ['a passing forge error', 'refused', MERGE_KEY_TRANSIENT_REFUSAL_REASON],
+  ])('stops after nine retries when the last one ended with %s', (_name, outcome, reasonCode) => {
+    const listings: LaneRunJournalEntryRecord[][] = [];
+    for (let ordinal = 0; ordinal <= 9; ordinal += 1) {
+      const proof = ordinal === 0 ? DRY_RUN_PROOF : proofOfResult(listings[ordinal - 1][1]);
+      const key = keyForOrdinal(ordinal, proof);
+      listings.push([
+        intent(key, `2026-01-01T0${ordinal}:00:00.000Z`, `01JB00000000000000000000${String(ordinal * 2 + 1).padStart(2, '0')}`),
+        result(key, `2026-01-01T0${ordinal}:01:00.000Z`, `01JB00000000000000000000${String(ordinal * 2 + 2).padStart(2, '0')}`, outcome, reasonCode),
+      ]);
+    }
+    expect(planMergeActionAttempt(listings, '2026-01-01T09:06:00.000Z')).toEqual({ kind: 'exhausted' });
+    // control: one key earlier the ninth retry is still planned
+    expectAttemptWithProof(planMergeActionAttempt(listings.slice(0, 9), '2026-01-01T08:06:00.000Z'), 9, {
+      priorOutcome: outcome,
+      priorReasonCode: reasonCode,
+      postconditionAbsent: true,
+    });
+  });
+
+  it('waits when the time of a passing fault cannot be read', () => {
+    const listings = [[
+      intent(BASE_KEY, BASE_RECORDED_AT, '01JB0000000000000000000001'),
+      result(BASE_KEY, 'not-a-time', '01JB0000000000000000000002', 'not-started', null),
+    ]];
+    expect(planMergeActionAttempt(listings, '2026-01-01T01:00:00.000Z')).toEqual({ kind: 'wait' });
   });
 
   it('answers unreadable for a list no journal would write', () => {
