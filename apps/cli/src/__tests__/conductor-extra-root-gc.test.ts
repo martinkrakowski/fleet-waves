@@ -411,6 +411,29 @@ describe('repositories nested in an extra-root worktree', () => {
     expect(host.removed).toEqual([]);
   });
 
+  it('keeps a worktree when the second look at its nested repositories is unknown or throws', async () => {
+    // The judgment proved none; the second look must not let the entry through on an answer it does not know.
+    const unknown = fakeHost();
+    let unknownAnswers = 0;
+    unknown.nestedCommits = async () => (++unknownAnswers === 1 ? 'none' : 'unknown');
+    const unknownSummary = completed(await run(unknown));
+    expect(unknownSummary).toMatchObject({ candidates: 1, removed: 0, refused: 1, refusedByCode: { unknown: 1 } });
+    expect(unknown.removed).toEqual([]);
+    // A throw in the second look is the removal's own refusal code, never a removed entry.
+    const throwing = fakeHost();
+    let throwAnswers = 0;
+    throwing.nestedCommits = async () => {
+      throwAnswers += 1;
+      if (throwAnswers > 1) {
+        throw new Error('the search did not answer');
+      }
+      return 'none';
+    };
+    const throwingSummary = completed(await run(throwing));
+    expect(throwingSummary).toMatchObject({ candidates: 1, removed: 0, refused: 1, refusedByCode: { 'busy-at-remove': 1 } });
+    expect(throwing.removed).toEqual([]);
+  });
+
   it('lists the same worktrees in a dry run as in a live run', async () => {
     const dry = completed(await run(fakeHost(), { dryRun: true }));
     const live = completed(await run(fakeHost()));

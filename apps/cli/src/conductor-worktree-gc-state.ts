@@ -133,7 +133,11 @@ export function fileWorktreeGcScheduleStore(stateDir: string): WorktreeGcSchedul
           throw new WorktreeGcStateUnreadableError();
         }
         const { nextDueMs, lastRunMs, runningUntilMs, ownerToken, cursor, refusedMemo, refusedHistory } = parsed as Record<string, unknown>;
-        if (!finite(nextDueMs) || !finite(lastRunMs)) {
+        // A `lastRunMs` of exactly null is what an earlier build wrote for its initial
+        // negative infinity; it reads as "never ran". Every other non-finite value,
+        // and a missing field, stays unreadable.
+        const lastRun = lastRunMs === null ? 0 : lastRunMs;
+        if (!finite(nextDueMs) || !finite(lastRun)) {
           throw new WorktreeGcStateUnreadableError();
         }
         // A present but malformed field is unreadable state, never silently dropped.
@@ -187,7 +191,7 @@ export function fileWorktreeGcScheduleStore(stateDir: string): WorktreeGcSchedul
         }
         return {
           nextDueMs,
-          lastRunMs,
+          lastRunMs: lastRun,
           runningUntilMs: finite(runningUntilMs) ? runningUntilMs : 0,
           ownerToken: typeof ownerToken === 'string' ? ownerToken : '',
           ...(cursor !== undefined ? { cursor } : {}),
@@ -199,6 +203,11 @@ export function fileWorktreeGcScheduleStore(stateDir: string): WorktreeGcSchedul
       }
     },
     save: (schedule) => {
+      // A time that is not finite would serialise as null and make the next read refuse
+      // the file, so it is refused before it is written and the stored file stays as it was.
+      if (!finite(schedule.nextDueMs) || !finite(schedule.lastRunMs)) {
+        throw new WorktreeGcStateUnwritableError();
+      }
       // Atomic temp + rename; a failure propagates (a claim that was not recorded must not look claimed).
       mkdirSync(stateDir, { recursive: true });
       // An unpredictable name opened exclusively: nothing can pre-place a link at it.

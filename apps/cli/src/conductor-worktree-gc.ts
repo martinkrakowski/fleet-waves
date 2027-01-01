@@ -1649,7 +1649,13 @@ export class WorktreeGcGate {
     }
   }
 
-  private lastRunMs = Number.NEGATIVE_INFINITY;
+  /**
+   * 0 means "never ran": with `nextDueMs` at 0 this answers `notDueReason` exactly
+   * as the former `Number.NEGATIVE_INFINITY` did for every time from the epoch on
+   * (the terminal gate takes `min(nextDueMs, lastRunMs + spacing)`, and that min is
+   * `nextDueMs` = 0 either way), while staying a finite number the schedule file can hold.
+   */
+  private lastRunMs = 0;
 
   /** The runs earlier sweeps refused, while their memo entries are fresh (at most 4096). */
   skipList(nowMs: number): readonly string[] {
