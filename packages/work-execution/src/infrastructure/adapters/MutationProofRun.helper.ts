@@ -180,22 +180,30 @@ export const MUTATION_PROOF_PREP_SCRIPT = String.raw`
 set -f
 umask 077
 base=$1; tmp=$2; dir=$3
-# A copy that no record names is removed: the record is written once the folder is there, and a
-# folder that was there before is never touched, so only a copy of this run is ever removed.
-made=
-trap 'if [ -n "$made" ] && [ ! -f "$dir/workbase" ]; then rm -rf -- "$made"; fi; exit 143' HUP INT TERM
+trap 'exit 143' HUP INT TERM
 ` + REV_PARSE_SH + String.raw`IFS= read -r wt < "$tmp/stdin" || exit 3
 abs_path "$wt" || exit 3
 # The worktree is taken where it really is: a link in the path of the caller would leave the copy
 # where the command cannot see it, and a path that ends in a dot would put the copy in the checkout.
-wt=$(cd -- "$wt" && pwd -P) || exit 3
+wt=$(cd -- "$wt" && pwd -P && printf x) || exit 3
+wt=${"$"}{wt%"$nl"x}
+# One line without control characters: the record and the .git file hold one path per line.
+case $wt in *[[:cntrl:]]*) exit 3;; esac
 wtparent=${"$"}{wt%/*}
 [ -n "$wtparent" ] || exit 3
 case $wtparent in /|*//*|*/.|*/./*|*/..|*/../*) exit 3;; esac
+# The folder of the programs goes into PATH, where a colon would split it into two others.
+case $wtparent in *:*) exit 3;; esac
 proof=${"$"}{tmp##*/}
 work=$wtparent/$proof
-mkdir -m 700 -- "$work" && made=$work || exit 3
-printf '%s\n' "$wtparent" > "$dir/workbase" || { rm -rf -- "$made"; exit 3; }
+# The record is written once the folder is there, so it never names a folder that was there before.
+# A signal between the two waits until the record is written; whoever stops the run then finds the copy.
+stopped=
+trap 'stopped=yes' HUP INT TERM
+(trap '' HUP INT TERM; exec mkdir -m 700 -- "$work") || exit 3
+printf '%s\n' "$wtparent" > "$dir/workbase" || { rm -rf -- "$work"; exit 3; }
+trap 'exit 143' HUP INT TERM
+[ -z "$stopped" ] || exit 143
 # The folder of the command carries the name of this run, so a repository cannot hold it.
 mut=$work/.$proof
 mkdir -p -- "$tmp/in" "$tmp/tmp" "$tmp/template" || exit 3
@@ -226,10 +234,11 @@ xargs -0 -r -a "$tmp/in/names" sh -c '${SORT_NAMES_SH}' fleet-mutation-sort "$wt
 if [ -s "$tmp/in/delete.names" ]; then xargs -0 -r -a "$tmp/in/delete.names" sh -c '${PLACE_NAMES_SH}' fleet-mutation-place "$work" delete || exit 6; fi
 if [ -s "$tmp/in/copy.names" ]; then
   xargs -0 -r -a "$tmp/in/copy.names" sh -c '${PLACE_NAMES_SH}' fleet-mutation-place "$work" check || exit 6
-  tar -C "$wt" --null --verbatim-files-from --no-recursion -T "$tmp/in/copy.names" -cf - | tar -C "$work" --no-recursion -xf - || exit 3
+  # tar reads escapes in a folder given with -C, so both start in their folder instead.
+  (cd -- "$wt" && exec tar --null --verbatim-files-from --no-recursion -T "$tmp/in/copy.names" -cf -) | tar --no-recursion -xf - || exit 3
   GIT_LITERAL_PATHSPECS=1 cgit add -A -f -N --pathspec-from-file="$tmp/in/copy.names" --pathspec-file-nul || exit 3
 fi
-find "$work" -path "$work/.git" -prune -o -type l -exec sh -c '
+find . -path ./.git -prune -o -type l -exec sh -c '
   work=$1; shift
   for link do
     target=$(readlink -- "$link") || exit 1
@@ -308,7 +317,7 @@ PATH="$work/node_modules/.bin:$PATH"
 clean() { env -i PATH="$PATH" HOME="$HOME" ${"$"}{LANG:+"LANG=$LANG"} TMPDIR="$tmpdir" "$@"; }
 clean env YARN_ENABLE_NETWORK=0 YARN_ENABLE_TELEMETRY=0 yarn install --immutable || exit 4
 clean yarn build || exit 5
-xargs -0 -x -a "$mut/args" env -i PATH="$PATH" HOME="$HOME" ${"$"}{LANG:+"LANG=$LANG"} TMPDIR="$tmpdir" sh -c '"$@"; printf "%s\n" "$?" > "'"$mut"'/code"' fleet-test </dev/null
+xargs -0 -x -a "$mut/args" env -i PATH="$PATH" HOME="$HOME" ${"$"}{LANG:+"LANG=$LANG"} TMPDIR="$tmpdir" sh -c 'code=$1; shift; "$@"; printf "%s\n" "$?" > "$code"' fleet-test "$mut/code" </dev/null
 exit 0
 `;
 
@@ -316,7 +325,7 @@ exit 0
 const PRIVATE_FOLDER_SH = String.raw`
 ` + STATE_ROOT_SH + ABS_PATH_SH + TMP_BASE_SH + String.raw`
 ` + CLEANUP_SH + String.raw`root=$state/fleet-v2/mutation-proof
-tmp=; dir=; work=; job=
+tmp=; dir=; work=; job=; prep=
 rm_work() {
   [ -n "$work" ] || return 0
   rm -rf -- "$work" && return 0
@@ -328,7 +337,9 @@ rm_work() {
 finish() {
   trap '' EXIT HUP INT TERM
   cd / || :
-  if [ -n "$job" ]; then pkill -TERM -P "$job" || kill -TERM "$job"; wait "$job"; fi
+  # The limit of the preparation is the job itself and passes the signal on to all it runs.
+  if [ -n "$prep" ]; then kill -TERM "$job"; wait "$job"
+  elif [ -n "$job" ]; then pkill -TERM -P "$job" || kill -TERM "$job"; wait "$job"; fi
   if [ -z "$work" ] && [ -n "$dir" ] && [ -n "$tmp" ] && [ -f "$dir/workbase" ] && [ ! -L "$dir/workbase" ]; then
     IFS= read -r work < "$dir/workbase" || work=
     case $work in /*) work=$work/${"$"}{tmp##*/};; *) work=;; esac
@@ -427,9 +438,9 @@ export const MUTATION_PROOF_OUTER_SCRIPT = PRIVATE_FOLDER_SH + String.raw`cat > 
 command exec 9>"$dir/live" || finish 3
 flock 9 || finish 3
 timeout -k ${KILL_GRACE_SECONDS} ${MUTATION_PREP_SECONDS} sh -c "${"$"}{11}" fleet-mutation-proof-prep "$1" "$tmp" "$dir" "$5" "$6" "$7" "$8" 2>"$tmp/stderr" &
-job=$!
+job=$!; prep=yes
 wait "$job"
-rc=$?; job=; word=
+rc=$?; prep=; job=; word=
 case $rc in
   0) ;;
   6) word=worktree-changed;; 7) word=link-outside;; 8) word=patch-not-reverted;;
@@ -447,7 +458,8 @@ case $work in /*) ;; *) work=;; esac
 work=$work/$proof
 [ -d "$work" ] || finish 3
 cd -- "$work" || finish 3
-flock -o -w ${LOCK_WAIT_SECONDS} -E 76 "$root/host.lock" env FLEET_V2_GATE_SLOTS="$3" FLEET_V2_GATE_WAIT_MAX_SECONDS=${SLOT_WAIT_SECONDS} "$2" timeout -k ${KILL_GRACE_SECONDS} "$4" sh -c "${"$"}{10}" fleet-mutation-proof-inner "$1" "$tmp" "$5" "$6" "$7" "$8" 2>"$tmp/stderr" &
+# The two settings stand before the program: env would take a path of the slot program with "=" for a setting.
+FLEET_V2_GATE_SLOTS="$3" FLEET_V2_GATE_WAIT_MAX_SECONDS=${SLOT_WAIT_SECONDS} flock -o -w ${LOCK_WAIT_SECONDS} -E 76 "$root/host.lock" "$2" timeout -k ${KILL_GRACE_SECONDS} "$4" sh -c "${"$"}{10}" fleet-mutation-proof-inner "$1" "$tmp" "$5" "$6" "$7" "$8" 2>"$tmp/stderr" &
 job=$!
 wait "$job"
 rc=$?; job=; word=

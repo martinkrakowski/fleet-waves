@@ -1,8 +1,8 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
-  realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync,
+  chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
+  realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -223,6 +223,36 @@ exit 2`);
 }
 
 const harnessWithSnapshot = makeHarness;
+
+/** A copy of the checkout below a parent of this name; the program `leave-marker` tells whether a name was run. */
+function repoBelow(h: Harness, name: string): { readonly parent: string; readonly repo: string } {
+  scriptAt(join(h.root, 'bin', 'leave-marker'), ': > "$HOME/marker"');
+  const parent = join(h.root, name);
+  const repo = `${parent}/repo`;
+  mkdirSync(parent);
+  cpSync(h.repo, repo, { recursive: true, verbatimSymlinks: true });
+  return { parent, repo };
+}
+
+/** The private folder and the record of a run, and the arguments that start its preparation alone. */
+function prepare(h: Harness, name: string, worktree: string) {
+  const tmp = join(h.gateTmp, name);
+  const dir = join(h.state, name);
+  for (const path of [tmp, dir]) mkdirSync(path, { recursive: true });
+  writeFileSync(join(tmp, 'stdin'), `${worktree}\n`);
+  return {
+    dir,
+    argv: ['-c', MUTATION_PROOF_PREP_SCRIPT, 'fleet-mutation-proof-prep', h.base, tmp, dir, '0', '0', 'no', 'sha1'],
+    remove: () => { for (const path of [tmp, dir]) rmSync(path, { recursive: true, force: true }); },
+  };
+}
+
+/** Whether the file is there within 30 s. */
+async function appears(path: string): Promise<boolean> {
+  const deadline = Date.now() + 30_000;
+  while (!existsSync(path) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+  return existsSync(path);
+}
 
 afterEach(() => {
   for (const h of harnesses.splice(0)) {
@@ -949,24 +979,117 @@ exit $rc
     rmSync(tmp, { recursive: true, force: true });
     rmSync(dir, { recursive: true, force: true });
   });
-  it('refuses a worktree path whose parent is the filesystem root before making a folder', () => {
+  it('refuses a worktree directly below the filesystem root before making a folder', () => {
     const h = harnessWithSnapshot();
-    const rootTmp = join(h.gateTmp, 'fleet-mutation-proof.Root01');
-    const rootDir = join(h.state, 'fleet-mutation-proof.Root01');
+    const name = 'fleet-mutation-proof.Root01';
+    const prep = prepare(h, name, '/usr');
+    // The stand-in only notes what it is asked to make, so a missing check shows also where the root is not writable.
     const shim = join(h.root, 'mkdir-shim');
-    mkdirSync(shim, { recursive: true });
+    mkdirSync(shim);
     scriptAt(join(shim, 'mkdir'), `printf '%s\\n' "$*" >> "${h.root}/mkdir-called"\nexit 1`);
-    mkdirSync(rootTmp);
-    mkdirSync(rootDir, { recursive: true });
-    writeFileSync(join(rootTmp, 'stdin'), '//repo\n');
-    const prep = spawnSync('sh', ['-c', MUTATION_PROOF_PREP_SCRIPT, 'fleet-mutation-proof-prep',
-      h.base, rootTmp, rootDir, '0', '0', 'no', 'sha1'],
-      { encoding: 'utf8', env: { PATH: `${shim}:${process.env.PATH ?? '/usr/bin:/bin'}` } });
-    expect(prep.status).toBe(3);
+    expect(realpathSync('/usr')).toBe('/usr');
+    const env = { PATH: `${shim}:${process.env.PATH ?? '/usr/bin:/bin'}` };
+    expect(spawnSync('sh', prep.argv, { env }).status).toBe(3);
     expect(existsSync(join(h.root, 'mkdir-called'))).toBe(false);
-    expect(existsSync(join(rootDir, 'workbase'))).toBe(false);
-    rmSync(rootTmp, { recursive: true, force: true });
-    rmSync(rootDir, { recursive: true, force: true });
+    expect(readdirSync('/')).not.toContain(name);
+    expect(existsSync(join(prep.dir, 'workbase'))).toBe(false);
+    prep.remove();
+  });
+  it.each([
+    'sp ace', 'dou"ble', "sin'gle", '$(leave-marker)', '`leave-marker`', 'a;leave-marker;b', 'a"; leave-marker; "b',
+    "a'; leave-marker; 'b", 'a&leave-marker&b', '*', '[a]?', '-rf', 'back\\slash', 'line\\nend\\', '${HOME}', '%s=#~', 'größe 目',
+  ])('runs in a folder below a parent named %j and runs nothing out of the name', async (name) => {
+    const h = harnessWithSnapshot({ baseLinks: { inside: 'src/prod.mjs' } });
+    const { parent, repo } = repoBelow(h, name);
+    const diff = await h.port().readDiff({ worktreePath: repo, baseCommit: h.base });
+    if (!diff.ok) throw new Error('unreachable');
+    writeFile(h.root, 'payload', '{"testResults":[{"status":"passed","assertionResults":[{"title":"t","status":"passed"}]}]}');
+    const request = { worktreePath: repo, baseCommit: h.base, diff: diff.diff };
+    // The appended arguments start with the reporter, so the report is the second one.
+    const testCommand = ['sh', '-c', 'cp "$HOME/payload" "${2#--outputFile=}"; cat src/prod.mjs >> "$HOME/seen"', 'sh'];
+    expect(await h.port().runBaselineTests({ ...request, testCommand })).toEqual({ ok: true, run: { result: 'pass', testCount: 1 } });
+    expect(await h.port().runRevertedTests({ ...request, testCommand, sourcePatch: sourcePatchOf(diff.diff) }))
+      .toEqual({ ok: true, run: { result: 'pass', testCount: 1 } });
+    expect(readFileSync(join(h.root, 'seen'), 'utf8')).toBe('export const value = 2;\nexport const value = 1;\n');
+    expect(dirname(h.copyFolder())).toBe(parent);
+    expect(readdirSync(parent)).toEqual(['repo']);
+    expect(existsSync(join(h.root, 'marker'))).toBe(false);
+  });
+  it('proves with the real test runner below a parent whose name holds quotes and a command', async () => {
+    const h = harnessWithSnapshot();
+    const { parent, repo } = repoBelow(h, `a "b" 'c' $(leave-marker)`);
+    const result = await h.useCase().runMutationProof({ worktreePath: repo, baseCommit: h.base, testCommand: COMMAND });
+    expect(result.verdict).toBe('proves');
+    expect(readdirSync(parent)).toEqual(['repo']);
+    expect(existsSync(join(h.root, 'marker'))).toBe(false);
+  });
+  it.each(['new\nline', 'end\n', 'ta\tb', 'es\u001bc', 'co:lon'])('refuses a parent named %j before making a folder beside the worktree', async (name) => {
+    const h = harnessWithSnapshot();
+    const { parent, repo } = repoBelow(h, name);
+    // The link gives the worktree a plain path, so only its real place can be refused.
+    const link = join(h.root, 'link');
+    symlinkSync(parent, link);
+    const before = statSync(parent, { bigint: true }).mtimeNs;
+    const request = { baseCommit: h.base, diff: plainDiff(repo, h.base), testCommand: COMMAND };
+    expect(await h.port().runBaselineTests({ ...request, worktreePath: join(link, 'repo') })).toEqual({ ok: false, reason: 'setup-failed' });
+    expect(await h.port().runBaselineTests({ ...request, worktreePath: repo }))
+      .toEqual({ ok: false, reason: name.includes('\n') ? 'invalid-input' : 'setup-failed' });
+    expect(statSync(parent, { bigint: true }).mtimeNs).toBe(before);
+    expect(h.order()).toEqual([]);
+  });
+  it('takes a slot program whose path holds an equals sign for a program', async () => {
+    const h = harnessWithSnapshot();
+    const slot = join(h.root, 'slot=program');
+    scriptAt(slot, `echo "$FLEET_V2_GATE_SLOTS $FLEET_V2_GATE_WAIT_MAX_SECONDS" > "$HOME/slot-used"\nexit 2`);
+    const port = createMutationProofPort({ executor: h.executor, gateSlot: { path: slot, slots: 2 }, workSeconds: 60 });
+    expect(await port.runBaselineTests({ worktreePath: h.repo, baseCommit: h.base, diff: plainDiff(h.repo, h.base), testCommand: COMMAND }))
+      .toEqual({ ok: false, reason: 'setup-failed' });
+    expect(readFileSync(join(h.root, 'slot-used'), 'utf8')).toBe(`2 ${SLOT_WAIT_SECONDS}\n`);
+    expect(h.order()).toEqual([]);
+  });
+  it('records the copy also when the signal comes while its folder is made', async () => {
+    const h = harnessWithSnapshot();
+    const name = 'fleet-mutation-proof.Sig001';
+    const prep = prepare(h, name, h.repo);
+    const shim = join(h.root, 'mkdir-shim');
+    mkdirSync(shim);
+    scriptAt(join(shim, 'mkdir'), `PATH=/usr/bin:/bin; mkdir "$@" || exit 1
+: > "${h.root}/made"
+i=0; while [ ! -e "${h.root}/go" ] && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i + 1)); done`);
+    const child = spawn('sh', prep.argv, { env: { PATH: `${shim}:${process.env.PATH ?? '/usr/bin:/bin'}` }, stdio: 'ignore' });
+    const ended = new Promise<number | null>((done) => child.on('close', (code) => done(code)));
+    expect(await appears(join(h.root, 'made'))).toBe(true);
+    child.kill('SIGTERM');
+    writeFileSync(join(h.root, 'go'), '');
+    expect(await ended).toBe(143);
+    expect(h.workFolders()).toEqual([name]);
+    expect(readdirSync(join(h.root, name))).toEqual([]);
+    expect(readFileSync(join(prep.dir, 'workbase'), 'utf8')).toBe(`${h.root}\n`);
+    rmSync(join(h.root, name), { recursive: true });
+    prep.remove();
+  });
+  it.each([
+    ['the copy', 'tar'], ['the check of the links', 'find'], ['the install', 'yarn'], ['the tests', 'hold-tests'],
+  ])('removes everything soon when it is stopped during %s', async (_stage, program) => {
+    const h = harnessWithSnapshot();
+    const diff = plainDiff(h.repo, h.base);
+    // The program of this stage is replaced by one that says it was reached and then does not end by itself.
+    scriptAt(join(h.root, 'bin', program), ': > "$HOME/reached"\nexec sleep 60');
+    const child = spawn('sh', ['-c', MUTATION_PROOF_OUTER_SCRIPT, 'fleet-mutation-proof',
+      h.base, GATE_SLOT, '2', '120', String(Buffer.byteLength(diff)), '0', 'no', 'sha1',
+      '8388609', MUTATION_PROOF_INNER_SCRIPT, MUTATION_PROOF_PREP_SCRIPT], { env: h.env, stdio: ['pipe', 'ignore', 'ignore'] });
+    const ended = new Promise<number | null>((done) => child.on('close', (code) => done(code)));
+    child.stdin.end(`${h.repo}\n${diff}hold-tests\0`);
+    expect(await appears(join(h.root, 'reached'))).toBe(true);
+    expect(h.workFolders()).toHaveLength(1);
+    const stoppedAt = Date.now();
+    child.kill('SIGTERM');
+    expect(await ended).toBe(143);
+    // Far below the 60 s of the held program: the signal reached it.
+    expect(Date.now() - stoppedAt).toBeLessThan(40_000);
+    expect(h.workFolders()).toEqual([]);
+    expect(h.folders()).toEqual([]);
+    expect(h.records()).toEqual([]);
   });
   it('answers no-slot when the slot program refuses the folder', async () => {
     const h = harnessWithSnapshot();
