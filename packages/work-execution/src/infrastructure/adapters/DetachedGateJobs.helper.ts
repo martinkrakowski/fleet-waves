@@ -90,6 +90,7 @@ export const SINGLE_JOB_CLEANED_NAMES: readonly string[] = [
   'dir',
   'dl',
   'ended',
+  'gone',
   'id',
   'key',
   'mac',
@@ -109,11 +110,40 @@ export const SINGLE_JOB_CLEANED_NAMES: readonly string[] = [
   'root',
   'runid',
   'secs',
+  'shown',
   'start',
   't',
   'tmo',
   'wrapper',
 ];
+
+/**
+ * How long past its deadline a job whose process cannot be identified still reads as running. The job's own `timeout`
+ * ends its command at the deadline, so a job that is there records its exit well within this time.
+ */
+const UNKNOWN_PROCESS_GRACE_SECONDS = 120;
+
+/**
+ * `presence` tells by its status what the process `$pid` is to the job directory `$dir`:
+ *  - 0: it is there and names the directory as one of its arguments;
+ *  - 1: no such process (also no recorded pid), one that has ended, or another process that got the pid;
+ *  - 2: unknown. The pid answers but its arguments cannot be read, or the recorded pid is not one a job can have.
+ *
+ * Nothing is signalled or called ended on 2. No dollar-brace sequence: the scripts are template literals.
+ */
+const PRESENCE_FUNCTION = String.raw`presence() {
+  case $pid in '') return 1;; 0*|1|*[!0-9]*|???????????*) return 2;; esac
+  kill -0 "$pid" 2>/dev/null || return 1
+  shown=$(tr "\000" "\n" 2>/dev/null < "/proc/$pid/cmdline"; printf x)
+  if [ "$shown" != x ]; then
+    printf "%s\n" "$shown" | grep -qxF -- "$dir" 2>/dev/null
+    case $? in 0) return 0;; 1) return 1;; *) return 2;; esac
+  fi
+  case $(sed -n '$s/.*) //p' "/proc/$pid/stat" 2>/dev/null) in [ZXx]*) return 1;; esac
+  kill -0 "$pid" 2>/dev/null || return 1
+  return 2
+}
+`;
 
 const CLEAN_SINGLE_JOB = `unset ${SINGLE_JOB_CLEANED_NAMES.join(' ')}\nset +a\n`;
 
@@ -121,6 +151,9 @@ const CLEAN_SINGLE_JOB = `unset ${SINGLE_JOB_CLEANED_NAMES.join(' ')}\nset +a\n`
  * The remote POSIX script. Arguments: state root (empty: default), job ref,
  * mode (`start` | `read`), timeout seconds, ptrace-scope file, run id (empty: none), then the job's
  * own argv. The key arrives on stdin in `start` mode. Prints one status line.
+ *
+ * Past its deadline a job is killed only when its process is identified. One that cannot be identified reads as
+ * running for `UNKNOWN_PROCESS_GRACE_SECONDS` more and then as timed out, without a signal.
  */
 export const POLL_SCRIPT = CLEAN_SINGLE_JOB + String.raw`root=$1; id=$2; mode=$3; secs=$4; pfile=$5; runid=$6; shift 6
 if [ -z "$root" ]; then
@@ -129,13 +162,7 @@ if [ -z "$root" ]; then
 fi
 dir=$root/$id
 now=$(date +%s)
-alive() {
-  [ -n "$pid" ] || return 1
-  kill -0 "$pid" 2>/dev/null || return 1
-  if [ -r "/proc/$pid/cmdline" ]; then tr "\000" "\n" < "/proc/$pid/cmdline" | grep -qxF -- "$dir"; return $?; fi
-  return 0
-}
-py='import sys,hmac,hashlib;k,m=sys.stdin.read().split("\n",1);print(hmac.new(k.encode(),m.encode(),hashlib.sha256).hexdigest())'
+` + PRESENCE_FUNCTION + String.raw`py='import sys,hmac,hashlib;k,m=sys.stdin.read().split("\n",1);print(hmac.new(k.encode(),m.encode(),hashlib.sha256).hexdigest())'
 wrapper='${CLEAN_SINGLE_JOB}d=$1; secs=$2; dl=$3; id=$4; pf=$5; py=$6; py3=$7; tmo=$8; shift 8
 read key
 exec </dev/null
@@ -176,11 +203,17 @@ pid=$(cat "$dir/pid" 2>/dev/null)
 if [ -f "$dir/timed-out" ]; then echo "TIMEOUT $start $deadline"; exit 0; fi
 if [ -f "$dir/exit" ]; then read code ended mac < "$dir/exit"; echo "FINISHED $start $deadline $code $ended $mac"; exit 0; fi
 if [ "$now" -ge "$deadline" ]; then
-  if alive; then kill -s KILL -- "-$pid" 2>/dev/null; fi
+  presence
+  case $? in
+    0) kill -s KILL -- "-$pid" 2>/dev/null;;
+    2) if [ "$now" -lt $((deadline + ${String(UNKNOWN_PROCESS_GRACE_SECONDS)})) ]; then echo "RUNNING $start $deadline"; exit 0; fi;;
+  esac
   : > "$dir/timed-out"
   echo "TIMEOUT $start $deadline"; exit 0
 fi
-if [ -n "$pid" ] && ! alive; then
+gone=
+if [ -n "$pid" ]; then presence; if [ $? -eq 1 ]; then gone=yes; fi; fi
+if [ -n "$gone" ]; then
   [ -f "$dir/timed-out" ] || [ -f "$dir/exit" ] || sleep 0.2
   if [ -f "$dir/timed-out" ]; then echo "TIMEOUT $start $deadline"; exit 0; fi
   if [ -f "$dir/exit" ]; then read code ended mac < "$dir/exit"; echo "FINISHED $start $deadline $code $ended $mac"; exit 0; fi
@@ -235,14 +268,14 @@ done`;
 /**
  * The read-only batched status script. Arguments: state root (empty: default), then the 24-hex key-hash
  * prefixes to read. For every matching directory `$root/<prefix>-*` it emits one
- * `J <ref> RUNNING|TIMEDOUT|DIED <startSec> <deadlineSec>` line, or
+ * `J <ref> RUNNING|TIMEDOUT|DIED|UNKNOWN <startSec> <deadlineSec>` line, or
  * `J <ref> FINISHED <startSec> <deadlineSec> <exitCode> <endedSec> <mac>` when the job's own exit record
  * is readable, then `END <n>`. It signals nothing (the `kill -0` liveness probe only), writes nothing and
  * never verifies a MAC; the caller keeps the per-job authenticated `poll`. A 1025th job emits a malformed
  * sentinel line and no `END`, so the whole batch is refused instead of being silently cut at 1024.
  *
- * An unreadable `/proc/<pid>/cmdline` is never a positive liveness match: the job then reports `DIED`, so
- * the caller falls through to the per-job `poll` instead of trusting an unverified `RUNNING`.
+ * A process that cannot be identified is neither alive nor ended: the job then reports `UNKNOWN`, and the caller
+ * falls through to the per-job `poll`, which bounds how long that may last.
  * An `exit` entry that is there but cannot be read as a record (empty, cut off, no permission, not a regular
  * file, a dangling symbolic link) reports `DIED` too, whatever its process does, unless the job is timed out.
  */
@@ -253,13 +286,7 @@ if [ -z "$root" ]; then
 fi
 [ -d "$root" ] || exit 0
 now=$(date +%s)
-alive() {
-  [ -n "$pid" ] || return 1
-  kill -0 "$pid" 2>/dev/null || return 1
-  if [ -r "/proc/$pid/cmdline" ]; then tr "\000" "\n" < "/proc/$pid/cmdline" | grep -qxF -- "$dir"; return $?; fi
-  return 1
-}
-n=0
+` + PRESENCE_FUNCTION + String.raw`n=0
 for prefix in "$@"; do
 for dir in "$root"/$prefix-*/; do
   [ -d "$dir" ] || continue
@@ -278,7 +305,9 @@ for dir in "$root"/$prefix-*/; do
     echo "J $id DIED $start $deadline"
   else
     pid=$(cat "$dir/pid" 2>/dev/null)
-    if alive; then echo "J $id RUNNING $start $deadline"; else echo "J $id DIED $start $deadline"; fi
+    presence
+    case $? in 0) state=RUNNING;; 1) state=DIED;; *) state=UNKNOWN;; esac
+    echo "J $id $state $start $deadline"
   fi
   n=$((n + 1))
 done
@@ -570,7 +599,7 @@ const LIST_MAX_JOBS = 512;
 const LIST_MAX_BYTES = 256 * 1024;
 
 /** A batched status line: the job ref is the directory name `<24 hex hash>-<role>` of a gate job only. */
-const BATCH_J_POLLABLE = /^J ([0-9a-f]{24}-(?:c[0-9]{1,6}|install)) (RUNNING|TIMEDOUT|DIED) (\d{1,12}) (\d{1,12})$/;
+const BATCH_J_POLLABLE = /^J ([0-9a-f]{24}-(?:c[0-9]{1,6}|install)) (RUNNING|TIMEDOUT|DIED|UNKNOWN) (\d{1,12}) (\d{1,12})$/;
 const BATCH_J_FINISHED = /^J ([0-9a-f]{24}-(?:c[0-9]{1,6}|install)) FINISHED (\d{1,12}) (\d{1,12}) (\d{1,3}) (\d{1,12}) ([0-9a-f]{64})$/;
 /** The same shape the batched status lines carry: `<24 hex hash>-<role>` of a gate job. */
 const JOB_REF_PATTERN = /^[0-9a-f]{24}-(?:c[0-9]{1,6}|install)$/;
@@ -584,7 +613,7 @@ const BATCH_MAX_ENTRIES = 1024;
 const BATCH_MAX_HASHES = 128;
 const BATCH_MAX_BYTES = 256 * 1024;
 
-export type BatchJobState = 'RUNNING' | 'TIMEDOUT' | 'DIED' | 'FINISHED';
+export type BatchJobState = 'RUNNING' | 'TIMEDOUT' | 'DIED' | 'UNKNOWN' | 'FINISHED';
 
 /** One job's read-only status from the batched script. The MAC is never verified here. */
 export interface BatchJobStatus {

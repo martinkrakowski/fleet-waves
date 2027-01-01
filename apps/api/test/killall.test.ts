@@ -17,7 +17,7 @@ import {
   toNodeListener,
   type EventHandler,
 } from "h3";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   KillallHaltMarkerAdapter,
   KillallTrainPauseAdapter,
@@ -32,6 +32,7 @@ import { setActiveApiToken } from "../server/wiring/token.js";
 import {
   KILLALL_REPORT_MAX_LANES,
   KILLALL_REPORT_MAX_SESSION_RESULTS,
+  KILLALL_REPORT_MAX_SESSION_RESULTS_TOTAL,
   configureWorkComposition,
   workComposition,
 } from "../server/wiring/work/composition.js";
@@ -84,6 +85,20 @@ function validReport(haltedAtIso: string): Record<string, unknown> {
   };
 }
 
+/** A confirmed lane stop line; the overrides adjust ids and session results. */
+function confirmedLaneOf(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    projectId: "fleet-v2",
+    laneId: "lane-1",
+    confirmed: true,
+    unconfirmedReason: null,
+    cleanSweeps: 2,
+    confirmedAtIso: "2026-12-31T00:00:00.000Z",
+    sessionResults: [],
+    ...overrides,
+  };
+}
+
 function deferred(): { readonly promise: Promise<void>; readonly resolve: () => void } {
   let release!: () => void;
   const promise = new Promise<void>((resolve) => {
@@ -91,6 +106,11 @@ function deferred(): { readonly promise: Promise<void>; readonly resolve: () => 
   });
   return { promise, resolve: release };
 }
+
+const sleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
 
 describe("POST /v1/killall", () => {
   let tempDir: string;
@@ -541,6 +561,23 @@ describe("POST /v1/killall", () => {
     expect(thrown.report?.marker).toBe("halted");
   });
 
+  it("names a synchronous agent throw as a transport error", async () => {
+    configureAgent({
+      stop: () => {
+        throw new Error("agent transport failed synchronously");
+      },
+    });
+
+    const response = await postJson({});
+    expect(response.status).toBe(200);
+    const result = resultOf(await envelopeOf(response));
+    expect(result).toMatchObject({
+      confirmed: false,
+      unconfirmedReason: "transport-error",
+    });
+    expect(result.report?.marker).toBe("halted");
+  });
+
   it("keeps a valid but unconfirmed report and names the halt-time mismatch", async () => {
     let mismatch = false;
     const agent = recordingAgent(async (request) => ({
@@ -728,5 +765,239 @@ describe("POST /v1/killall", () => {
     const firstResponse = await first;
     expect(firstResponse.status).toBe(200);
     expect(resultOf(await envelopeOf(firstResponse)).confirmed).toBe(true);
+  });
+
+  it("answers an agent that never answers as a timeout and takes the next request", async () => {
+    const agent = recordingAgent(
+      () => new Promise<KillallStopAgentResult>(() => undefined),
+    );
+    configureWorkComposition({
+      stateDir: tempDir,
+      killallStopAgent: agent.port,
+      killallStopAgentTimeoutMs: 20,
+    });
+
+    const first = await postJson({});
+    expect(first.status).toBe(200);
+    const firstResult = resultOf(await envelopeOf(first));
+    expect(firstResult).toMatchObject({ confirmed: false, unconfirmedReason: "timeout" });
+    expect(firstResult.report).toEqual({
+      version: 1,
+      haltedAtIso: agent.calls[0],
+      marker: "halted",
+      cleanSweeps: 0,
+      lanes: [],
+      train: { paused: true, acknowledged: false, unconfirmedReason: "sweep-unreachable" },
+    });
+
+    // The one slot of the limiter was freed by the deadline.
+    const second = await postJson({});
+    expect(second.status).toBe(200);
+    expect(resultOf(await envelopeOf(second)).unconfirmedReason).toBe("timeout");
+    expect(agent.calls).toHaveLength(2);
+  });
+
+  it("ignores an answer that comes after the deadline", async () => {
+    const release = deferred();
+    const agent = recordingAgent(async (request) => {
+      await release.promise;
+      return { ok: true, payload: validReport(request.haltedAtIso) };
+    });
+    configureWorkComposition({
+      stateDir: tempDir,
+      killallStopAgent: agent.port,
+      killallStopAgentTimeoutMs: 20,
+    });
+
+    const response = await postJson({});
+    expect(response.status).toBe(200);
+    expect(resultOf(await envelopeOf(response))).toMatchObject({
+      confirmed: false,
+      unconfirmedReason: "timeout",
+    });
+    // A late rejection would surface here as an unhandled rejection.
+    release.resolve();
+    await sleep(30);
+    expect(existsSync(join(tempDir, "killall-halt.json"))).toBe(true);
+  });
+
+  it("answers with the marker that is stored after the call", async () => {
+    const markerPath = join(tempDir, "killall-halt.json");
+    const notConfirmed = { confirmed: false, unconfirmedReason: "not-confirmed" };
+    const lift = (nowIso: string): Promise<unknown> =>
+      new KillallHaltMarkerAdapter({ stateDir: tempDir }).set({ halted: false, nowIso });
+
+    const untouched = await haltWhile(async () => undefined);
+    expect(untouched).toMatchObject({ marker: "halted", confirmed: true, unconfirmedReason: null });
+
+    const lifted = await haltWhile(async () => {
+      await lift("2099-01-01T00:00:00.000Z");
+    });
+    expect(lifted).toMatchObject({ marker: "clear", ...notConfirmed });
+
+    const damagedBytes = "not a record";
+    rmSync(markerPath, { force: true });
+    const damaged = await haltWhile(async () => {
+      writeFileSync(markerPath, damagedBytes);
+    });
+    expect(damaged).toMatchObject({ marker: "unreadable", ...notConfirmed });
+    // The read-only read never moves or quarantines the damaged file.
+    expect(readFileSync(markerPath, "utf8")).toBe(damagedBytes);
+    expect(existsSync(join(tempDir, "quarantine"))).toBe(false);
+
+    rmSync(markerPath);
+    const gone = await haltWhile(async () => rmSync(markerPath, { force: true }));
+    expect(gone).toMatchObject({ marker: "clear", ...notConfirmed });
+
+    const replaced = await haltWhile(async () => {
+      await liftAndHaltAgain("2099-01-01T00:00:01.000Z");
+    });
+    expect(replaced).toMatchObject({ marker: "halted", ...notConfirmed });
+  });
+
+  it("does not confirm a later halt set between the held-record check and the marker read", async () => {
+    const originalRead = KillallHaltMarkerAdapter.prototype.read;
+    const read = vi
+      .spyOn(KillallHaltMarkerAdapter.prototype, "read")
+      .mockImplementation(async function (this: KillallHaltMarkerAdapter) {
+        const outcome = await originalRead.call(this);
+        await liftAndHaltAgain("2099-01-01T00:00:01.000Z");
+        return outcome;
+      });
+    try {
+      const result = await haltWhile(async () => undefined);
+      expect(result).toMatchObject({
+        marker: "halted",
+        confirmed: false,
+        unconfirmedReason: "not-confirmed",
+      });
+    } finally {
+      read.mockRestore();
+    }
+  });
+
+  it("refuses a report with an id that is not a plain name", async () => {
+    let lanes: readonly unknown[] = [];
+    const agent = recordingAgent(async (request) => ({
+      ok: true,
+      payload: { ...validReport(request.haltedAtIso), lanes },
+    }));
+    configureAgent(agent.port);
+    const notPlain = [
+      "../x", "a/../b", "a/b", "a..b", "user@name", "https://x",
+      "~/x", "a b", ".x", "", "x".repeat(257),
+    ];
+    const unreadable = {
+      confirmed: false,
+      report: null,
+      unconfirmedReason: "report-unreadable",
+    };
+    for (const id of notPlain) {
+      lanes = [{ ...confirmedLaneOf(), projectId: id }];
+      const project = await postJson({});
+      expect(project.status, JSON.stringify(id)).toBe(200);
+      expect(resultOf(await envelopeOf(project))).toMatchObject(unreadable);
+      lanes = [{ ...confirmedLaneOf(), laneId: id }];
+      const laneResponse = await postJson({});
+      expect(laneResponse.status).toBe(200);
+      expect(resultOf(await envelopeOf(laneResponse))).toMatchObject(unreadable);
+    }
+
+    lanes = [{ ...confirmedLaneOf(), projectId: "a.b_c" }];
+    const accepted = await postJson({});
+    expect(resultOf(await envelopeOf(accepted)).confirmed).toBe(true);
+  });
+
+  it("names the verified caller in the audit event", async () => {
+    const auditLines = (): readonly string[] =>
+      readFileSync(join(tempDir, "authority-events.jsonl"), "utf8").trim().split("\n");
+    const lift = (nowIso: string): Promise<unknown> =>
+      new KillallHaltMarkerAdapter({ stateDir: tempDir }).set({ halted: false, nowIso });
+    const presentActor = (actor: string): void =>
+      configurePresentedTokenResolver(() => ({
+        tokenId: "session-user",
+        scopes: ["halt"],
+        actor,
+      }));
+    presentActor("session-user");
+    configureAgent(
+      recordingAgent(async (request) => ({
+        ok: true,
+        payload: validReport(request.haltedAtIso),
+      })).port,
+    );
+
+    const first = resultOf(await envelopeOf(await postJson({})));
+    // A repeat while the marker stands keeps the first halt time and event;
+    // lift it so the second halt is its own halt with its own actor.
+    await lift("2099-01-01T00:00:00.000Z");
+    await sleep(5);
+    const second = resultOf(await envelopeOf(await postJson({})));
+    const lines = auditLines();
+    expect(lines, JSON.stringify(lines)).toHaveLength(2);
+    expect(JSON.parse(lines[0])).toMatchObject({
+      eventId: `stop-killall/${first.report?.haltedAtIso as string}`,
+      kind: "stop",
+      actor: "session-user",
+    });
+    expect(JSON.parse(lines[1])).toMatchObject({
+      eventId: `stop-killall/${second.report?.haltedAtIso as string}`,
+      actor: "session-user",
+    });
+
+    // An actor outside the authority shape falls back to web-api, no gap.
+    presentActor("not a plain actor");
+    await lift("2099-01-01T00:00:01.000Z");
+    await sleep(5);
+    const unusable = resultOf(await envelopeOf(await postJson({})));
+    expect(unusable.auditGap).toBeUndefined();
+    expect(auditLines()).toHaveLength(3);
+    expect(JSON.parse(auditLines()[2])).toMatchObject({
+      eventId: `stop-killall/${unusable.report?.haltedAtIso as string}`,
+      actor: "web-api",
+    });
+  });
+
+  it("does not confirm when the pause file is replaced by an equal one", async () => {
+    const pausePath = join(tempDir, "killall-train-pause.json");
+    const result = await haltWhile(async () => {
+      const bytes = readFileSync(pausePath, "utf8");
+      rmSync(pausePath);
+      writeFileSync(pausePath, bytes);
+    });
+    expect(result).toMatchObject({ confirmed: false, unconfirmedReason: "not-confirmed" });
+  });
+
+  it("limits the session results of all lanes together", async () => {
+    let lanes: readonly unknown[] = [];
+    const agent = recordingAgent(async (request) => ({
+      ok: true,
+      payload: { ...validReport(request.haltedAtIso), lanes },
+    }));
+    configureAgent(agent.port);
+    const lanesPerTotal = KILLALL_REPORT_MAX_SESSION_RESULTS_TOTAL /
+      KILLALL_REPORT_MAX_SESSION_RESULTS;
+    const laneWithSessions = (count: number) =>
+      confirmedLaneOf({
+        sessionResults: Array.from(
+          { length: count },
+          () => ({ sessionRef: "sess-1", stopped: true }),
+        ),
+      });
+
+    lanes = Array.from({ length: lanesPerTotal + 1 }, () =>
+      laneWithSessions(KILLALL_REPORT_MAX_SESSION_RESULTS));
+    const over = await postJson({});
+    expect(over.status).toBe(200);
+    expect(resultOf(await envelopeOf(over))).toMatchObject({
+      confirmed: false,
+      report: null,
+      unconfirmedReason: "report-unreadable",
+    });
+    lanes = Array.from({ length: lanesPerTotal }, () =>
+      laneWithSessions(KILLALL_REPORT_MAX_SESSION_RESULTS));
+    const exact = await postJson({});
+    expect(exact.status).toBe(200);
+    expect(resultOf(await envelopeOf(exact)).confirmed).toBe(true);
   });
 });
