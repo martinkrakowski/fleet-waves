@@ -7,7 +7,8 @@
  *  1. vitest: ` FAIL  <path> > suite > test`, or ` FAIL  |<project>| <path> > ...` in a workspace with projects;
  *  2. vitest stack frames: ` ❯ <path>:<line>:<col>`;
  *  3. tsc: `<path>(<line>,<col>): error TS...`;
- *  4. eslint (stylish): a bare `<path>` header line followed by `  <l>:<c>  error ...`.
+ *  4. eslint (stylish): a bare `<path>` header line followed by `  <l>:<c>  error ...`;
+ *  5. the shell test runner (`scripts/test-bin.sh` running files side by side): `test-bin: FAILED tests/<name>.test.sh (...)`.
  *
  * A workspace test or typecheck prints paths relative to the workspace, so a
  * path is made repo-relative with the workspace directory, read from the
@@ -34,6 +35,7 @@ const VITEST_FAIL = new RegExp(`^\\s*FAIL\\s+(?:\\|[^|\\s]{1,100}\\|\\s+)?(\\S+\
 const VITEST_FRAME = new RegExp(`^\\s*[❯>]\\s+(\\S+\\.${EXT}):\\d+(?::\\d+)?`);
 const TSC_ERROR = new RegExp(`^(\\S+\\.${EXT})\\(\\d+,\\d+\\):\\s+error\\s+TS\\d+`);
 const ESLINT_HEADER = new RegExp(`^(\\S+\\.${EXT})\\s*$`);
+const SHELL_TEST_FAILED = /^test-bin: FAILED (tests\/[^/\s]+\.test\.sh) \(/;
 const ESLINT_ROW = /^\s+\d+:\d+\s+(?:error|warning)\s/;
 /** A turbo log prefix: `@fleet/<name>:<task>: `. */
 const TURBO_PREFIX = /^(@fleet\/[a-z0-9-]+):[a-z0-9:_-]+:\s?/;
@@ -111,6 +113,7 @@ const FAILING_FILE_RULES: readonly FailingFileRule[] = [
   { pattern: VITEST_FRAME },
   { pattern: TSC_ERROR },
   { pattern: ESLINT_HEADER, followedBy: ESLINT_ROW },
+  { pattern: SHELL_TEST_FAILED },
 ];
 
 /**

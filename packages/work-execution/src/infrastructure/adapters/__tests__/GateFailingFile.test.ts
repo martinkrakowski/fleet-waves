@@ -1,4 +1,6 @@
 // PT1a: the failing file a gate command's output names, and its carriage on gate results.
+import { readFileSync } from 'node:fs';
+
 import { describe, expect, it } from 'vitest';
 
 import { GatePredicateAdapter } from '../GatePredicateAdapter.adapter.js';
@@ -155,6 +157,23 @@ describe('extractFailingFiles (GT2a)', () => {
       'packages/shared/src/index.ts',
       'packages/shared/src/other.ts',
     ]);
+  });
+
+  it('names the failing file of a recorded shell test run, and none for the files that passed', () => {
+    const recorded = readFileSync(new URL('./fixtures/shell-tests-one-failed.txt', import.meta.url), 'utf8');
+    expect(extractFailingFiles(recorded, '', WORKTREE, ['yarn', 'test:bin'])).toEqual(['tests/ocm-run-refusals.test.sh']);
+  });
+
+  it('names every shell test the runner reports as failed, and nothing from a line that only looks like its report', () => {
+    const output = [
+      'test-bin: FAILED tests/a.test.sh (exit 1)',
+      'test-bin: FAILED tests/b.test.sh (no result was recorded)',
+      'ok   test-bin: FAILED tests/c.test.sh (exit 1)',
+      'test-bin: FAILED tests/../d.test.sh (exit 1)',
+      'test-bin: FAILED elsewhere/e.test.sh (exit 1)',
+      '== tests/f.test.sh',
+    ].join('\n');
+    expect(extractFailingFiles(output, '', WORKTREE, ['yarn', 'test:bin'])).toEqual(['tests/a.test.sh', 'tests/b.test.sh']);
   });
 
   it('returns an empty array without throwing on malformed inputs', () => {

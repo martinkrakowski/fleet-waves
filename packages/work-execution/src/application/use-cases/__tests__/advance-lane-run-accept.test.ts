@@ -1900,7 +1900,7 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
   const ROUND_1 = () => runRecord({ round: 1, attemptIds: ['attempt-example-1', 'attempt-fx-1'] });
   const fixLatest = collectedAttempt({ id: 'attempt-fx-1', kind: 'fix', fixNumber: 1, priorAttemptId: 'attempt-example-1' });
 
-  it('is spent once the head has had two slow-gate failures', async () => {
+  it('is spent once the head has had two slow-gate failures and the retry stored no rows', async () => {
     const harness = await unchangedFixHarness(UNOWNED);
     const retried = acceptKey() + '/retry1';
     await appendIntent(harness, retried, null, NOW);
@@ -1909,6 +1909,86 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
     const entries = await harness.runJournal.listForRun(RUN_ID);
     expect(await unownedSlowRerunOf(ctx, ROUND_1(), entries, fixLatest)).toBeNull();
     expect(await slowRunKindOf(ctx, ROUND_1(), fixLatest, LATER)).toEqual({ kind: 'spent' });
+  });
+
+  const SHELL_TEST = 'tests/ocm-run-refusals.test.sh';
+
+  /** The immediate retry at the same head failed too, naming `files`. */
+  async function addFailedRetry(harness: Harness, files: readonly string[]): Promise<void> {
+    await storeSlowPredicate(harness, 1, 'fail', files);
+    await appendIntent(harness, acceptKey() + '/retry1', null, NOW);
+    await appendResult(harness, acceptKey() + '/retry1', 'completed', 'acceptance-rejected', NOW, 'slow-gate');
+  }
+
+  it('runs the slow gate once more after an unchanged fix round when the first run and its retry failed in different unowned files', async () => {
+    const harness = await unchangedFixHarness(SHELL_TEST);
+    await addFailedRetry(harness, [UNOWNED]);
+    wireChangedPaths(harness, ['packages/mine/src/other.ts']);
+    const requests = await scriptedSlowGate(harness, ['passed'], { stored: 'none' });
+    expect(await advance(harness)).toMatchObject({ step: 'accept', reasonCode: 'accepted', detail: 'passed-on-second-run' });
+    expect(requests).toMatchObject([{ attemptId: 'attempt-fx-1', phase: 'slow' }]);
+    const recorded = await startedRecords(harness);
+    expect(JSON.parse(recorded[0]!.detail!)).toEqual({
+      secondRun: 'started',
+      failedFirst: [{ file: SHELL_TEST, test: null }, { file: UNOWNED, test: null }],
+    });
+  });
+
+  it('never runs the slow gate a fourth time when the run after two different failures fails too', async () => {
+    const harness = await unchangedFixHarness(SHELL_TEST);
+    await addFailedRetry(harness, [UNOWNED]);
+    const requests = await scriptedSlowGate(harness, ['failed', 'passed'], { stored: 'none' });
+    expect(await advance(harness)).toMatchObject({ step: 'accept', reasonCode: 'acceptance-rejected', detail: 'slow-gate' });
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+    await conduct(harness, 'accepting', LATER);
+    await advance(harness);
+    expect(requests).toHaveLength(1);
+    expect((await resultsOf(harness)).filter((entry) => entry.reasonCode === 'accepted')).toEqual([]);
+  });
+
+  const MANY_FILES = Array.from({ length: 12 }, (_, index) => `packages/other/src/many-${String(index)}.test.ts`);
+  it.each<[string, string, readonly string[], readonly string[]]>([
+    ['the same file failed in both', UNOWNED, [UNOWNED], ['packages/mine/src/other.ts']],
+    ['one file failed in both beside another', UNOWNED, [SHELL_TEST, UNOWNED], ['packages/mine/src/other.ts']],
+    ['the first failure is in an owned file', 'packages/mine/src/a.test.ts', [UNOWNED], ['packages/mine/src/other.ts']],
+    ['the retry failed in an owned file', SHELL_TEST, ['packages/mine/src/a.test.ts'], ['packages/mine/src/other.ts']],
+    ['the retry names no file', SHELL_TEST, [], ['packages/mine/src/other.ts']],
+    ['the file of the first failure has no known place', 'src/a.test.ts', [UNOWNED], ['packages/mine/src/other.ts']],
+    ['the file of the first failure is in the lane diff', SHELL_TEST, [UNOWNED], [SHELL_TEST]],
+    ['the file of the retry is in the lane diff', SHELL_TEST, [UNOWNED], [UNOWNED]],
+  ])('runs nothing more after two slow-gate failures when %s', async (_name, first, retry, diff) => {
+    const harness = await unchangedFixHarness(first);
+    await addFailedRetry(harness, retry);
+    wireChangedPaths(harness, diff);
+    const requests = await scriptedSlowGate(harness, ['passed'], { stored: 'none' });
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+    expect(requests).toHaveLength(0);
+  });
+
+  it('runs nothing more after two slow-gate failures when a run has more failing files than are reported, or names none in the first', async () => {
+    const long = await unchangedFixHarness(SHELL_TEST);
+    await addFailedRetry(long, MANY_FILES);
+    await storeSlowPredicate(long, 1, 'fail', MANY_FILES.map((file) => file.replace('many', 'more')), { index: 2 });
+    const longRequests = await scriptedSlowGate(long, ['passed'], { stored: 'none' });
+    expect(await advance(long)).toEqual({ outcome: 'entered', state: 'fixing' });
+    expect(longRequests).toHaveLength(0);
+
+    const unnamed = await collectingUnchangedHarness({ firstFiles: [] });
+    await addFailedRetry(unnamed, [UNOWNED]);
+    wireChangedPaths(unnamed, ['packages/mine/src/other.ts']);
+    expect(await advance(unnamed)).toMatchObject({ outcome: 'parked', reason: 'gate-unrelated' });
+  });
+
+  it('re-gates an unchanged fix round after two slow-gate failures only when they are in different files', async () => {
+    const different = await collectingUnchangedHarness({ firstFiles: [SHELL_TEST] });
+    await addFailedRetry(different, [UNOWNED]);
+    wireChangedPaths(different, ['packages/mine/src/other.ts']);
+    expect(await advance(different)).toEqual({ outcome: 'entered', state: 'gating' });
+
+    const same = await collectingUnchangedHarness();
+    await addFailedRetry(same, [UNOWNED]);
+    wireChangedPaths(same, ['packages/mine/src/other.ts']);
+    expect(await advance(same)).toMatchObject({ outcome: 'parked', reason: 'gate-unrelated' });
   });
 
   it('owes nothing more once the second run was started, before any result of it', async () => {
@@ -1946,7 +2026,7 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
   });
 
   async function collectingUnchangedHarness(
-    options: { readonly runner?: AttemptRecord['runner'] } = {},
+    options: { readonly runner?: AttemptRecord['runner']; readonly firstFiles?: readonly string[] } = {},
   ): Promise<Harness> {
     const harness = await makeHarness(
       runRecord({ round: 1, attemptIds: ['attempt-example-1', 'attempt-fx-1'] }),
@@ -1971,7 +2051,7 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
     (harness.deps.artifactPort as { verifyArtifactManifest?: unknown }).verifyArtifactManifest = async () => ({
       outcome: 'sealed',
     });
-    await storeSlowPredicate(harness, 0, 'fail', [UNOWNED], { attemptId: 'attempt-example-1' });
+    await storeSlowPredicate(harness, 0, 'fail', options.firstFiles ?? [UNOWNED], { attemptId: 'attempt-example-1' });
     await appendIntent(harness, acceptKey(), null, NOW);
     await appendResult(harness, acceptKey(), 'completed', 'acceptance-rejected', NOW, 'slow-gate');
     const prepare = stepKey({ round: 1, step: 'prepare', seatIndex: 0, attemptOrdinal: 2, head12: null });
