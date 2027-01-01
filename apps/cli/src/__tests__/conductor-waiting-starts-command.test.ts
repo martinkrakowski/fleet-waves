@@ -15,6 +15,7 @@ const NOW = '2026-12-01T10:00:00.000Z';
 let dir: string;
 let stateDir: string;
 let minted: number;
+let workOrderRepository: string;
 
 const runtime = {
   execution: {
@@ -23,6 +24,7 @@ const runtime = {
         id,
         projectId: 'proj',
         taskId: `task-${id}`,
+        repository: workOrderRepository,
         ownedPaths: ['src/a.ts'],
         baseCommit: BASE,
         prerequisiteWorkOrderIds: [],
@@ -36,6 +38,7 @@ const runtime = {
 
 beforeEach(async () => {
   minted = 0;
+  workOrderRepository = 'https://github.com/other/project';
   dir = await realpath(await mkdtemp(join(tmpdir(), 'waiting-cmd-')));
   stateDir = join(dir, 'state');
   await writeFile(join(dir, 'notes.md'), 'notes');
@@ -170,6 +173,32 @@ describe('conductor release-start and waiting-starts', () => {
     spy.mockRestore();
     expect([dropped.code, dropped.out]).toEqual([1, refused('run-mismatch')]);
     expect(await store.list()).toEqual(before);
+  });
+
+  it('passes platformGate true for platform repository work orders and false for other repositories', async () => {
+    const execute = vi.fn(async () => ({ outcome: 'ready' as const, verdict: 'ready' as const, reason: 'ready' as const }));
+    const activeRuntime = {
+      ...runtime,
+      execution: { ...runtime.execution, admitBrief: { execute } },
+    } as unknown as FleetCliRuntime;
+    const runRuntime = async (repository: string) => {
+      workOrderRepository = repository;
+      const out: string[] = [];
+      const err: string[] = [];
+      const io = { stdout: (t: string) => out.push(t), stderr: (t: string) => err.push(t) } as unknown as CliIo;
+      const code = await conductorCommand(
+        ['release-start', '--request', await requestFile(), '--tier', '2', '--notes', join(dir, 'notes.md'), '--repository-path', dir],
+        io,
+        activeRuntime,
+        { stateDir, now: () => NOW },
+      );
+      expect(code).toBe(0);
+    };
+
+    await runRuntime('https://github.com/martinkrakowski/fleet-waves');
+    expect(execute).toHaveBeenLastCalledWith(expect.objectContaining({ platformGate: true }));
+    await runRuntime('https://github.com/other/project');
+    expect(execute).toHaveBeenLastCalledWith(expect.objectContaining({ platformGate: false }));
   });
 
   it('refuses a brief file reached through a linked folder without printing the path', async () => {
