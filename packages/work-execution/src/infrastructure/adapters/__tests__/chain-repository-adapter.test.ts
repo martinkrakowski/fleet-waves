@@ -341,7 +341,8 @@ describe('ChainRepositoryAdapter (file store)', () => {
     const dir = path.join(stateDir, 'chains');
     await fs.mkdir(dir, { recursive: true });
     for (let i = 0; i < CHAIN_RECORD_MAX_COUNT; i += 1) {
-      await fs.writeFile(path.join(dir, `filler-${i}.json`), '{}');
+      const filler = recordOf(`filler-${i}`);
+      await fs.writeFile(fileOf(stateDir, `filler-${i}`), JSON.stringify(filler));
     }
     expect(await adapter.recordChainIntent({ record: recordOf(), deadlineIso: deadline() })).toEqual({
       outcome: 'refused', reason: 'record-limit',
