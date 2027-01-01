@@ -136,6 +136,11 @@ describe('classifyGhRefusal', () => {
       expect(classifyGhRefusal(message, '')).toBe('other');
       expect(classifyGhRefusal('', message)).toBe('other');
     }
+
+    // Positive control: a 403 that names a missing right is permission, not unknown.
+    expect(
+      classifyGhRefusal('HTTP 403: Must have admin rights to Repository. (https://api.github.com/graphql)', ''),
+    ).toBe('permission');
   });
 
   it('server faults stay unknown', () => {
@@ -147,6 +152,9 @@ describe('classifyGhRefusal', () => {
     for (const message of messages) {
       expect(classifyGhRefusal(message, '')).toBe('other');
     }
+
+    // Positive control: a real refusal is still classified, so this is not a constant-other stub.
+    expect(classifyGhRefusal(PERMISSION_FIXTURE, '')).toBe('permission');
   });
 });
 
