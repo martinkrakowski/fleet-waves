@@ -88,10 +88,27 @@ import { NEW_MODEL_WORK_SCOPE, type ConductorHaltScope } from '../../domain/new-
 import type { IsProxy } from '@fleet/shared';
 import type { KillallHaltMarkerPort } from '../ports/out/KillallHaltMarkerPort.out-port.js';
 import {
+  boundedNoticeCall,
   CreditBalanceWarning,
+  isRefusal,
+  NoticeWrites,
+  type CreditHaltNotice,
   type CreditWarningDependencies,
   type CreditWarningNoticeKind,
+  type PendingCreditNotice,
 } from './credit-balance-warning.js';
+
+type CreditHaltNoticeKind = CreditHaltNotice['kind'];
+
+/** The stamp of the halt the store answered with; undefined when it names none. */
+function haltStampOf(answer: unknown): string | undefined {
+  const stamp = (answer as { readonly record?: { readonly changedAtIso?: unknown } } | null | undefined)?.record?.changedAtIso;
+  return typeof stamp === 'string' ? stamp : undefined;
+}
+
+/** Raised when the stored halt notice cannot be read: the owner has to learn of the halt even without its reason. */
+export const CREDIT_NOTICE_UNREADABLE_SUMMARY =
+  'The conductor is halted by the credit floor and the stored halt notice could not be read, so the reason for the halt is not shown here. Read the provider credit balance and the credit floor setting, then lift the halt with: conductor halt --lift';
 
 /**
  * PASSDECIDE-1: the kinds of awaited port call the pass times inside `decide`.
@@ -286,6 +303,16 @@ export interface RunConductorPassDependencies {
       readonly haltForCredit: (nowIso: string, scope?: ConductorHaltScope) => Promise<unknown>;
       /** Keeps when a pass was last blocked, for the approved-order limit and `conductor start`. */
       readonly noteCreditBlock: (blocked: boolean, nowIso: string) => Promise<void>;
+      /** Stores a pending halt notice beside the marker, for the halt with this stamp only, and answers the stamp. */
+      readonly noteCreditNotice?: (notice: {
+        readonly kind: CreditHaltNoticeKind;
+        readonly summary: string;
+        readonly haltChangedAtIso?: string;
+      }) => Promise<string | null>;
+      /** Reads the pending notice for this very credit halt, without writing or taking a lock. */
+      readonly pendingCreditNotice?: (state: ConductorHaltState) => Promise<PendingCreditNotice>;
+      /** Clears the pending notice only while it still names this stamp. */
+      readonly clearCreditNotice?: (haltChangedAtIso: string) => Promise<void>;
     };
     readonly recordAttentionItem?: (
       body: {
@@ -302,7 +329,7 @@ export interface RunConductorPassDependencies {
       actor: string,
     ) => Promise<unknown>;
     /** Resolves every open credit-floor notice; called when the balance is good again. */
-    readonly resolveAttentionItems?: () => Promise<void>;
+    readonly resolveAttentionItems?: (signal: AbortSignal) => Promise<void>;
     readonly attentionProjectId?: () => Promise<string | null>;
     readonly timeoutMs?: number;
     readonly configError?: true;
@@ -602,9 +629,9 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       floor.minUsd <= 0 ||
       floor.minUsd > 10_000;
     if (invalidFloor) {
-      await floor.setHalt.haltForCredit(passNowIso, floor.haltScope);
-      await this.recordCreditFloorAttention(
+      await this.haltForCreditWithNotice(
         floor,
+        passNowIso,
         'credit-floor-config-invalid',
         'Conductor credit-floor configuration is invalid; dispatch is halted. Running lanes are still stopped at their limits and collected. Correct it, restart the driver, then lift it with: conductor halt --lift',
       );
@@ -629,9 +656,9 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       return true;
     }
     if (usd < floor.minUsd) {
-      await floor.setHalt.haltForCredit(passNowIso, floor.haltScope);
-      await this.recordCreditFloorAttention(
+      await this.haltForCreditWithNotice(
         floor,
+        passNowIso,
         'credit-floor-halted',
         `Provider credit balance $${usd.toFixed(2)} is below the configured floor $${floor.minUsd.toFixed(2)}; conductor dispatch is halted; running lanes are still stopped at their limits and collected. After a top-up, lift it with: conductor halt --lift`,
       );
@@ -646,49 +673,96 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
 
   /** Whether an open credit-floor notice may exist: unknown after a start, so the first good reading looks once. */
   private creditNoticeMayBeOpen = true;
+  private readonly creditFloorWrites = new NoticeWrites();
+
+  /** Set the floor's halt, note the notice, raise it, then clear only after it was stored. */
+  private async haltForCreditWithNotice(
+    floor: CreditFloorDependencies, passNowIso: string, kind: CreditHaltNoticeKind, summary: string,
+  ): Promise<void> {
+    const setHalt = floor.setHalt;
+    const haltChangedAtIso = haltStampOf(await setHalt.haltForCredit(passNowIso, floor.haltScope));
+    const canRaise = floor.recordAttentionItem !== undefined && floor.attentionProjectId !== undefined;
+    // The store's own methods are called on the store: the live ones use `this`.
+    const note = async () => (canRaise ? await setHalt.noteCreditNotice?.({ kind, summary, haltChangedAtIso }) : null) ?? null;
+    const stamp = await boundedNoticeCall(note).catch(() => null);
+    await this.raiseHaltNotice(floor, kind, summary, stamp);
+  }
+
+  /** Raise a halt notice; once it is stored, clear the pending record of the halt with this stamp, and no other. */
+  private async raiseHaltNotice(
+    floor: CreditFloorDependencies, kind: CreditHaltNoticeKind, summary: string, stamp: string | null,
+  ): Promise<void> {
+    if ((await this.recordCreditFloorAttention(floor, kind, summary)) && stamp !== null) {
+      await boundedNoticeCall(async () => await floor.setHalt.clearCreditNotice?.(stamp)).catch(() => undefined);
+    }
+  }
+
+  /**
+   * One halted pass: raise and clear a notice left beside the marker by an earlier process. A stored notice
+   * that cannot be read raises one of its own, on each pass: the store keeps one item for that kind and project.
+   */
+  private async repeatCreditNoticeIfPending(state: ConductorHaltState): Promise<void> {
+    const floor = this.deps.creditFloor;
+    if (floor === undefined) return;
+    // The repeat is advisory: a failure changes no decision of the pass.
+    const pending = await boundedNoticeCall(async () => await floor.setHalt.pendingCreditNotice?.(state)).catch(() => undefined);
+    if (pending?.status === 'unreadable') {
+      await this.raiseHaltNotice(floor, 'credit-floor-halted', CREDIT_NOTICE_UNREADABLE_SUMMARY, null);
+    } else if (pending?.status === 'pending') {
+      const { kind, summary, haltChangedAtIso } = pending.notice;
+      await this.raiseHaltNotice(floor, kind, summary, haltChangedAtIso);
+    }
+  }
 
   /** The balance is good: resolve the credit-floor notices. A failure is swallowed and the next good reading repeats it. */
   private async resolveCreditFloorAttention(floor: CreditFloorDependencies): Promise<void> {
-    if (!this.creditNoticeMayBeOpen || floor.resolveAttentionItems === undefined) {
+    const resolve = floor.resolveAttentionItems;
+    if (!this.creditNoticeMayBeOpen || resolve === undefined) {
       return;
     }
+    // A raise that is still running may land after this look: then the next good reading looks again.
+    const unsettled = this.creditFloorWrites.unsettled;
     try {
-      await floor.resolveAttentionItems();
-      this.creditNoticeMayBeOpen = false;
+      await this.creditFloorWrites.run((signal) => resolve.call(floor, signal));
+      this.creditNoticeMayBeOpen = unsettled;
     } catch {
       // The notice is advisory; the pass goes on.
     }
   }
 
-  /** Raise one keyed credit-floor notice. The notice is advisory and never fails the pass. */
+  /** Raise one keyed credit-floor notice; false when it was not stored (throw, timeout, refusal, no project). */
   private async recordCreditFloorAttention(
     floor: CreditFloorDependencies,
     kind: CreditFloorAttentionKind,
     summary: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const record = floor.recordAttentionItem;
     const projectIdOf = floor.attentionProjectId;
     if (record === undefined || projectIdOf === undefined) {
-      return;
+      return false;
     }
     this.creditNoticeMayBeOpen = true;
     try {
-      const projectId = await projectIdOf();
+      const projectId = await boundedNoticeCall(() => projectIdOf());
       if (projectId === null) {
-        return;
+        return false;
       }
-      await record(
-        {
-          projectId,
-          kind,
-          subject: { kind: 'project', ref: projectId },
-          workOrderId: null,
-          summary,
-        },
-        'fleet-v2-conductor',
+      const answer = await this.creditFloorWrites.run(() =>
+        record(
+          {
+            projectId,
+            kind,
+            subject: { kind: 'project', ref: projectId },
+            workOrderId: null,
+            summary,
+          },
+          'fleet-v2-conductor',
+        ),
       );
+      return !isRefusal(answer);
     } catch {
       // The notice is best-effort; the pass's halt decision still stands.
+      return false;
     }
   }
 
@@ -1003,16 +1077,21 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
 
     // LCY4: the killall halt marker is read at pass start; an absent port
     // reads as not halted, everything else fails closed.
-    const conductorHalted = isConductorHalted(
-      await timings.measure('halt-read', async () => await this.deps.halt.read()),
-    );
+    const haltState = await timings.measure('halt-read', async () => await this.deps.halt.read());
+    const conductorHalted = isConductorHalted(haltState);
     const killallHalted = await timings.measure('killall-halt-read', async () =>
       await isKillallHalted(this.deps.killallHalt, this.proxyDetector()),
     );
     const markerHalted = conductorHalted || killallHalted;
-    const creditHaltedForPass =
-      !markerHalted &&
-      (await timings.measure('credit-floor', async () => await this.applyCreditFloor(passNowIso)));
+    const creditHaltedForPass = await timings.measure('credit-floor', async () => {
+      if (!markerHalted) {
+        return await this.applyCreditFloor(passNowIso);
+      }
+      if (conductorHalted) {
+        await this.repeatCreditNoticeIfPending(haltState);
+      }
+      return false;
+    });
     const halted = markerHalted || creditHaltedForPass;
 
     const runs = await timings.measure('run-list', async () => await this.deps.runRepo.list());
