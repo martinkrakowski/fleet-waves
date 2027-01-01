@@ -604,20 +604,32 @@ describe('the tests-on-base report of the router', () => {
   });
 
   it('asks for both reports at the same time and keeps their order in the prompt', async () => {
-    vi.useFakeTimers();
-    const silent = (): Promise<unknown> => new Promise<unknown>(() => undefined);
-    const fixture = makeFixture({ answer: silent, namedBreaks: silent });
-    let settled = false;
-    const review = runReview(fixture, { ...BASE_REQUEST, kind: 'code-review', reservedScope: SCOPE }).finally(() => {
-      settled = true;
+    // Each answer waits until the other call has begun, so one call after the other never finishes in time.
+    let testsOnBaseBegan: () => void = () => undefined;
+    let namedBreaksBegan: () => void = () => undefined;
+    const testsOnBaseCalled = new Promise<void>((resolve) => {
+      testsOnBaseBegan = resolve;
     });
-    // One bound is enough for both calls.
-    await vi.advanceTimersByTimeAsync(Math.max(TESTS_ON_BASE_TIMEOUT_MS, NAMED_BREAKS_TIMEOUT_MS));
-    expect(settled).toBe(true);
-    const { prompt } = await review;
-    const testsOnBaseAt = prompt.indexOf(TESTS_ON_BASE_RULE);
+    const namedBreaksCalled = new Promise<void>((resolve) => {
+      namedBreaksBegan = resolve;
+    });
+    const fixture = makeFixture({
+      answer: async () => {
+        testsOnBaseBegan();
+        await namedBreaksCalled;
+        return { state: 'judged', passing: ['pins the base behaviour'] };
+      },
+      namedBreaks: async () => {
+        namedBreaksBegan();
+        await testsOnBaseCalled;
+        return { state: 'judged', entries: [{ testTitle: 'keeps the old guard', verdict: 'vacuous' }] };
+      },
+    });
+    const { prompt } = await runReview(fixture, { ...BASE_REQUEST, kind: 'code-review', reservedScope: SCOPE });
+    const testsOnBaseAt = prompt.indexOf('Passes without the change:\n- pins the base behaviour\n');
     expect(testsOnBaseAt).toBeGreaterThan(-1);
-    expect(prompt.indexOf(NAMED_BREAKS_RULE)).toBeGreaterThan(testsOnBaseAt);
+    expect(prompt.indexOf(fencedNamedBreaks('Named break results:\n- vacuous: keeps the old guard')))
+      .toBeGreaterThan(testsOnBaseAt);
   });
 
   it('resolves the review base before reading the tests-on-base diff and uses the reprepared base', async () => {
