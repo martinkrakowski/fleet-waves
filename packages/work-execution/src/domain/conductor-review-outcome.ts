@@ -1,9 +1,9 @@
 /**
- * The pure conductor review-outcome reading (RV2/RV3, AB-CB17B): the journal
- * detail sanitizer, the review receipt outcome decider and the gate
- * infrastructure classifier. Total over any runtime input: they never throw
- * and fail closed. Moved unchanged out of `lane-run-decider.ts`; the decider
- * re-exports the public names.
+ * The pure conductor review-outcome reading: the journal detail sanitizer,
+ * the review receipt outcome decider and the gate infrastructure classifier.
+ * Total over any runtime input: they never throw and fail closed. Moved
+ * unchanged out of `lane-run-decider.ts`; the decider re-exports the public
+ * names.
  */
 
 import { readBoundedDenseArray, snapshotPlainDataRecord } from './plain-record-reads.js';
