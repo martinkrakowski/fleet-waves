@@ -451,6 +451,7 @@ export const CONDUCTOR_KEYS: readonly string[] = freezeKeys<ConductorPolicy>()([
   'orchestratorTick',
   'reaper',
   'workOrders',
+  'watchLogs',
   'autoStart',
 ]);
 

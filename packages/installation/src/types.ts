@@ -609,6 +609,13 @@ export interface ConductorPolicy {
   /** C2: how the conductor treats approved work orders that never get a run. */
   readonly workOrders?: ConductorWorkOrdersPolicy;
   /**
+   * Whether the conductor keeps the watch logs of its runs; default off. Nothing acts on it yet; the
+   * conductor revision names the block only while it is on. Remove the key before rolling back to a
+   * build that does not know it: that build refuses the whole installation as invalid because of the
+   * unknown key.
+   */
+  readonly watchLogs?: ConductorWatchLogsPolicy;
+  /**
    * Whether the conductor starts approved work by itself, and within which limits; default off.
    * Nothing acts on it yet; the conductor revision names the block only while it is on. Remove the
    * key before rolling back to a build that does not know it: that build refuses the whole
@@ -642,10 +649,7 @@ export interface ResolvedConductorWorkOrdersPolicy {
   readonly approvedTtlMinutes: number;
 }
 
-/**
- * The v2 `policy.conductor.watchLogs` block as written; absent fields default. The installation
- * file does not accept the key yet, so no file carries the block.
- */
+/** The v2 `policy.conductor.watchLogs` block as written; absent fields default. */
 export interface ConductorWatchLogsPolicy {
   /** Whether the conductor keeps the watch logs of its runs; default false. */
   readonly enabled?: boolean;
@@ -812,9 +816,8 @@ export interface ResolvedConductorPolicy {
   readonly workOrders: ResolvedConductorWorkOrdersPolicy;
   /**
    * Whether the conductor keeps the watch logs of its runs (default off); not read yet. Every
-   * resolved policy answers the block, but it is not one of the data fields of the policy: the
-   * installation file does not accept the key yet, and the data of a resolved policy is pinned
-   * field by field by the fixtures that state it.
+   * resolved policy answers the block, but it is one of the data fields of the policy only while
+   * it is on, so an installation that does not switch it on keeps the data it had.
    */
   readonly watchLogs: ResolvedConductorWatchLogsPolicy;
   /** Whether new starts open automatically for approved work orders (default off); not read yet. */
