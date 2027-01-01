@@ -27,6 +27,8 @@ export interface RunnerForAttemptHostSpec {
   readonly transport?: "local" | "ssh";
   readonly sshAlias?: string;
   readonly roles?: readonly string[];
+  /** The folder holding the worktrees of this host; absent when the host declares none. */
+  readonly worktreeRoot?: string;
   readonly runner?: {
     readonly kind?: RunnerKind;
     readonly port?: number;
@@ -42,6 +44,8 @@ export interface RunnerForAttemptHostSpec {
     readonly gateSlot?: {
       readonly path: string;
       readonly slots: number;
+      /** The folder meant for the task caches of the worktrees; absent means none. */
+      readonly cacheRoot?: string;
     };
   };
 }

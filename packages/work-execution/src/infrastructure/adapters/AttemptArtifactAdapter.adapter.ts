@@ -52,7 +52,7 @@ import { snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
 import { inGatePollSource } from './PassPhaseRecorder.adapter.js';
 import type { ExecutorForRecordedHostResult } from './ExecutorForHost.helper.js';
-import { RECORDED_OBJECTS_GIT_ENV_VARS } from './GitClonePinning.helper.js';
+import { CLONE_GIT_CONFIG_PINS, RECORDED_OBJECTS_GIT_ENV_VARS } from './GitClonePinning.helper.js';
 import { artifactMemoHostKey, type PassScopedArtifactMemo } from './PassScopedArtifactMemo.helper.js';
 import { LaneCommitNotReceivedError, cloneForLaneFolder, runGitInClone, type ReceivedCommitSource } from './ReceivedCommitReads.helper.js';
 import { resolveWorktreeTarget, worktreeRootRefusal } from './WorkspaceAdapter.adapter.js';
@@ -355,20 +355,11 @@ function changedLineRangesOf(diff: string): readonly ChangedFileLines[] | null {
 }
 
 /**
- * Applied to every git command: the hardening overrides — no fsmonitor and no
- * repository hooks — so a lane-modified `.git/config` cannot execute commands
- * during ignored-path checks or artifact collection.
+ * Every git command this adapter runs in a lane folder: the shared settings hold whatever the folder's own
+ * `.git/config` says, and nothing is fetched for an object that is missing.
  */
-const GIT_HARDENING: readonly string[] = [
-  '-c',
-  'core.fsmonitor=false',
-  '-c',
-  'core.hooksPath=/dev/null',
-];
-
-/** Every git command this adapter runs in a lane folder: pinned, and nothing is fetched for an object that is missing. */
 function folderGitArgv(worktreePath: string, args: readonly string[]): string[] {
-  return ['env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', worktreePath, ...GIT_HARDENING, ...args];
+  return ['env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', worktreePath, ...CLONE_GIT_CONFIG_PINS, ...args];
 }
 
 /** Cryptographic SHA-256 hex digest injected by production composition roots. */

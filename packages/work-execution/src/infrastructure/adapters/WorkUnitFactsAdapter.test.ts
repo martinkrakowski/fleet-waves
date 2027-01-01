@@ -11,6 +11,7 @@ import { detectStaleUnits } from '../../domain/stale-detection.js';
 import { BRIEF_LINT_MAX_OWNED_FILES } from '../../domain/unit-brief-lint.js';
 import { buildUnitInventory } from '../../domain/unit-inventory.js';
 import { planWaves } from '../../domain/wave-planner.js';
+import { pinnedLocalGitArgv } from './GitClonePinning.helper.js';
 import { WorkUnitFactsAdapter } from './WorkUnitFactsAdapter.adapter.js';
 
 const RUN_ID = 'run-01ARZ3NDEKTSV4RRFFQ69G5FAV';
@@ -292,7 +293,7 @@ describe('WorkUnitFactsAdapter', () => {
     const facts = factsOf(await instance.readFacts());
 
     expect(calls).toEqual([
-      ['git', 'log', '--no-show-signature', '--first-parent', '--format=%s', '-n', '1000', 'origin/main'],
+      pinnedLocalGitArgv(briefsDirectory, ['log', '--no-show-signature', '--first-parent', '--format=%s', '-n', '1000', 'origin/main']),
     ]);
     expect(facts.mergedEvidence).toEqual([
       { unitId: 'unit-alpha', source: 'commit' },

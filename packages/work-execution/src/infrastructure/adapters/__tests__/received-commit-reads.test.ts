@@ -7,6 +7,7 @@ import type { CommandExecutorPort } from '../../../application/ports/out/Command
 import type { AttemptRecord, AttemptRunnerRecord, LaneFolderRecord } from '../../../domain/execution-records.js';
 import { AttemptArtifactAdapter } from '../AttemptArtifactAdapter.adapter.js';
 import { AttemptReviewLocator } from '../AttemptReviewLocator.helper.js';
+import { CLONE_GIT_CONFIG_PINS } from '../GitClonePinning.helper.js';
 import type { ExecutorForHost } from '../ExecutorForHost.helper.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import { laneClonePathFromProfile, type LaneClonePathOf } from '../ReceivedCommitReads.helper.js';
@@ -260,7 +261,7 @@ describe('a lane that works in a worktree', () => {
       attemptOf(env, ownFolder(env, head), { id: 'att-3', runner: elsewhere }),
     ])).toEqual(plain);
 
-    const pins = ['env', 'GIT_NO_LAZY_FETCH=1', 'GIT_ALLOW_PROTOCOL=none', 'GIT_NO_REPLACE_OBJECTS=1', 'GIT_GRAFT_FILE=/nonexistent/fleet-v2-no-grafts', 'git', '-C', env.lane, '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null'];
+    const pins = ['env', 'GIT_NO_LAZY_FETCH=1', 'GIT_ALLOW_PROTOCOL=none', 'GIT_NO_REPLACE_OBJECTS=1', 'GIT_GRAFT_FILE=/nonexistent/fleet-v2-no-grafts', 'git', '-C', env.lane, ...CLONE_GIT_CONFIG_PINS];
     const range = [env.base, head, '--'];
     expect(plain.calls.slice(0, 7)).toEqual([
       [...pins, 'diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', ...range],

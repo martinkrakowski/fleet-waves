@@ -7,10 +7,15 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { CommandExecutorPort } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
+import { pinnedLocalGitArgv } from '../GitClonePinning.helper.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import { ReadyUnitSourceAdapter } from '../ReadyUnitSourceAdapter.adapter.js';
 
 const COMMIT = 'a'.repeat(40);
+/** The checkout the fake answers for; the pinned prefix names the path it is built with. */
+const CHECKOUT = '/repo';
+/** The pinned prefix of every call; the git subcommand follows it. */
+const PINNED_PREFIX = pinnedLocalGitArgv(CHECKOUT, []);
 let folder: string;
 
 beforeEach(async () => {
@@ -28,11 +33,44 @@ async function put(files: Record<string, string>, second = 100): Promise<void> {
   }
 }
 
+/**
+ * A repository with one commit of the given subject, in a folder whose home and whose git configuration
+ * are empty. The environment is the one the adapter's executor runs its calls with.
+ */
+async function makeRepository(subject: string): Promise<{
+  readonly repo: string;
+  readonly env: Record<string, string>;
+  readonly git: (...args: string[]) => string;
+}> {
+  const repo = join(folder, 'repo');
+  const home = join(folder, 'home');
+  await mkdir(repo);
+  await mkdir(home);
+  const env: Record<string, string> = {
+    PATH: process.env['PATH'] ?? '',
+    LANG: 'C',
+    HOME: home,
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_SYSTEM: '/dev/null',
+    GIT_AUTHOR_NAME: 'test',
+    GIT_AUTHOR_EMAIL: 'test@example.invalid',
+    GIT_COMMITTER_NAME: 'test',
+    GIT_COMMITTER_EMAIL: 'test@example.invalid',
+  };
+  const git = (...args: string[]): string =>
+    execFileSync('git', ['-C', repo, ...args], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  git('init', '-q', '-b', 'main');
+  await writeFile(join(repo, 'file.txt'), 'content\n');
+  git('add', 'file.txt');
+  git('commit', '-q', '-m', subject);
+  return { repo, env, git };
+}
+
 function adapter(answers: Record<string, string | null> = {}, calls: string[][] = []) {
   const commandExecutor: CommandExecutorPort = {
     run: async (argv) => {
       calls.push([...argv]);
-      const stdout = answers[argv[3]] ?? null;
+      const stdout = answers[argv[PINNED_PREFIX.length]] ?? null;
       return { exitCode: stdout === null ? 128 : 0, signal: null, stdout: stdout ?? '', stderr: '' };
     },
   };
@@ -77,14 +115,16 @@ describe('ReadyUnitSourceAdapter', () => {
       'Merge pull request #7 from o/helper/ab1\x1f\nAB1: title\nmore\n\x1e',
       'feat: plain\x1fbody is not a title\n\x1e',
     ].join('\n');
-    const main = await adapter({ 'rev-parse': `${COMMIT}\n`, log, 'ls-tree': 'a.ts\0b/c.ts\0' }, calls).readMain('/repo', 'origin/main');
+    const main = await adapter({ 'rev-parse': `${COMMIT}\n`, log, 'ls-tree': 'a.ts\0b/c.ts\0' }, calls).readMain(CHECKOUT, 'origin/main');
     expect(main).toEqual({
       outcome: 'read',
       commit: COMMIT,
       subjects: ['Merge pull request #7 from o/helper/ab1', 'AB1: title', 'feat: plain'],
       paths: new Set(['a.ts', 'b/c.ts']),
     });
-    expect(calls.map((argv) => argv[3])).toEqual(['rev-parse', 'log', 'ls-tree']);
+    // Every call carries the shared pinned prefix; the git subcommand follows it.
+    expect(calls.map((argv) => argv.slice(0, PINNED_PREFIX.length))).toEqual([PINNED_PREFIX, PINNED_PREFIX, PINNED_PREFIX]);
+    expect(calls.map((argv) => argv[PINNED_PREFIX.length])).toEqual(['rev-parse', 'log', 'ls-tree']);
     expect(calls.slice(1).every((argv) => argv.at(-1) === COMMIT)).toBe(true);
   });
 
@@ -93,34 +133,13 @@ describe('ReadyUnitSourceAdapter', () => {
     ['no log', { 'rev-parse': COMMIT, 'ls-tree': '' }],
     ['no tree', { 'rev-parse': COMMIT, log: '' }],
   ])('refuses main with %s', async (_name, answers) => {
-    expect(await adapter(answers).readMain('/repo', 'origin/main')).toEqual({ outcome: 'unreadable' });
+    expect(await adapter(answers).readMain(CHECKOUT, 'origin/main')).toEqual({ outcome: 'unreadable' });
   });
 
   it('reads the main history without running the signature program', async () => {
-    const repo = join(folder, 'repo');
-    const home = join(folder, 'home');
+    const { repo, env, git } = await makeRepository('signed subject');
     const program = join(folder, 'gpg-program');
     const marker = join(folder, 'gpg-marker');
-    await mkdir(repo);
-    await mkdir(home);
-    const env: Record<string, string> = {
-      PATH: process.env['PATH'] ?? '',
-      LANG: 'C',
-      HOME: home,
-      GIT_CONFIG_GLOBAL: '/dev/null',
-      GIT_CONFIG_SYSTEM: '/dev/null',
-      GIT_AUTHOR_NAME: 'test',
-      GIT_AUTHOR_EMAIL: 'test@example.invalid',
-      GIT_COMMITTER_NAME: 'test',
-      GIT_COMMITTER_EMAIL: 'test@example.invalid',
-    };
-    const git = (...args: string[]): string =>
-      execFileSync('git', ['-C', repo, ...args], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-
-    git('init', '-q', '-b', 'main');
-    await writeFile(join(repo, 'file.txt'), 'content\n');
-    git('add', 'file.txt');
-    git('commit', '-q', '-m', 'signed subject');
 
     // Insert a `gpgsig` header into the HEAD commit and store the rewritten object.
     const raw = git('cat-file', 'commit', 'HEAD');
@@ -156,5 +175,32 @@ describe('ReadyUnitSourceAdapter', () => {
       paths: new Set(['file.txt']),
     });
     expect(existsSync(marker)).toBe(false);
+  });
+
+  it('reads the recorded commit, not one that a replace ref puts in its place', async () => {
+    const { repo, env, git } = await makeRepository('recorded subject');
+    const recorded = git('rev-parse', 'HEAD').trim();
+    const tree = git('rev-parse', 'HEAD^{tree}').trim();
+    // A second commit object with the same tree, under another subject.
+    const other = execFileSync('git', ['-C', repo, 'commit-tree', tree, '-m', 'other subject'], {
+      env,
+      encoding: 'utf8',
+    }).trim();
+    git('replace', 'HEAD', other);
+
+    // Control: plain git reads the commit the replace ref puts in the place of the recorded one.
+    expect(git('log', '-1', '--format=%s').trim()).toBe('other subject');
+
+    const local = new LocalExecutor();
+    const commandExecutor: CommandExecutorPort = {
+      run: async (argv, options) => await local.run(argv, { ...(options ?? {}), env }),
+    };
+    const main = await new ReadyUnitSourceAdapter({ commandExecutor }).readMain(repo, 'main');
+    expect(main).toEqual({
+      outcome: 'read',
+      commit: recorded,
+      subjects: ['recorded subject'],
+      paths: new Set(['file.txt']),
+    });
   });
 });

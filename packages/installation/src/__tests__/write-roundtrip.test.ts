@@ -270,6 +270,7 @@ const fullV2File = {
       reviewQueueCap: true,
       ciRerunFailedOnce: true,
       salvageResume: true,
+      mergeOwnerItems: true,
       laneRepository: 'own',
       orchestratorTick: {
         mode: 'shadow',
@@ -351,6 +352,7 @@ const fullV2File = {
           shadow: true,
           unattended: false,
           requiredContexts: ['gate', 'premerge'],
+          requiredContextApps: { gate: 'github-actions' },
           updateBranch: true,
           macosProcedure: 'macos-check',
           maxAttempts: 3,
