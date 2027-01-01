@@ -22,7 +22,7 @@ import {
 import { CiFailureDetailsAdapter, CiStateAdapter, laneRunIntentEntry, laneRunResultEntry } from '@fleet/work-execution';
 
 import type { FleetCliRuntime } from '../composition.js';
-import { premergeAttestCommand, readPremergeAttestFlags } from '../conductor-premerge-attest.js';
+import { attestationCiRule, premergeAttestCommand, readPremergeAttestFlags } from '../conductor-premerge-attest.js';
 import { CONDUCTOR_HELP, conductorCommand, type ConductorCliOptions } from '../conductor.js';
 import type { CliIo } from '../index.js';
 
@@ -1017,6 +1017,443 @@ describe('conductor premerge attest with old non-required quality findings', () 
       expect(out).toEqual({ outcome: 'refused', reason: 'ci-not-green', runId: RUN_ID });
       expect(ghCalls.filter((line) => line.includes('statusCheckRollup') || line.includes('/annotations'))).toEqual([]);
       expect(ghCalls).toHaveLength(4);
+    });
+  });
+
+  describe('mustPassApps from requiredContextApps', () => {
+    const SONAR = 'SonarCloud Code Analysis';
+    const RED_CI = { headSha: HEAD, state: 'failed', reason: 'read' };
+    const CONCLUSION = { SUCCESS: 'success', FAILURE: 'failure', SKIPPED: 'skipped' } as const;
+
+    interface CheckRun {
+      readonly name: string;
+      readonly appSlug: string;
+      readonly conclusion?: keyof typeof CONCLUSION;
+      readonly status?: 'completed' | 'in_progress';
+    }
+    interface StatusEntry {
+      readonly context: string;
+      readonly state: string;
+      readonly creator?: { readonly login: string };
+    }
+    interface AppForge {
+      readonly checkRuns: readonly CheckRun[];
+      readonly statuses?: readonly StatusEntry[];
+      readonly requiredContextApps?: Record<string, string>;
+      readonly requiredContexts?: readonly string[];
+      readonly policyAnswer?: unknown;
+      readonly policyThrow?: boolean;
+      readonly installationRepos?: Record<string, unknown>;
+      readonly attestAllowOldQualityFindings?: boolean;
+      readonly checkRunsByContext?: Readonly<Record<string, readonly CheckRun[]>>;
+    }
+    const checkRun = (name: string, appSlug = 'github-actions', conclusion: keyof typeof CONCLUSION = 'SUCCESS'): CheckRun => ({
+      name,
+      appSlug,
+      conclusion,
+    });
+    const greenRuns = (): CheckRun[] => [checkRun('gate'), checkRun('build', 'app-b')];
+    const withQuality = (runs: readonly CheckRun[]): CheckRun[] => [...runs, checkRun(SONAR, 'sonarqubecloud', 'FAILURE')];
+
+    /** Fake `gh` with a `check-runs?check_name=<name>&filter=latest` route as both readers expect it. */
+    function ghOver(forge: AppForge, calls: string[]) {
+      const nodes = [
+        ...forge.checkRuns.map((run, index) => ({
+          __typename: 'CheckRun',
+          databaseId: index + 1,
+          name: run.name,
+          status: run.status === 'in_progress' ? 'IN_PROGRESS' : 'COMPLETED',
+          conclusion: run.conclusion === undefined ? 'SUCCESS' : run.conclusion,
+          title: null,
+          summary:
+            run.name === SONAR
+              ? 'Failed conditions\n[B Maintainability Rating on New Code](https://example.invalid/p) (required ≥ A)\n'
+              : 'summary',
+          isRequired: run.name !== SONAR,
+          checkSuite: { app: { slug: run.appSlug } },
+        })),
+        ...(forge.statuses ?? []).map((status) => ({
+          __typename: 'StatusContext',
+          context: status.context,
+          state: status.state.toUpperCase(),
+        })),
+      ];
+      const contexts = { pageInfo: { hasNextPage: false }, nodes };
+      const routes: readonly (readonly [string, unknown])[] = [
+        ['statusCheckRollup', { data: { repository: { object: { oid: HEAD, statusCheckRollup: { contexts } } } } }],
+        ['reviewThreads', { data: { repository: { pullRequest: { reviewThreads: { totalCount: 0, nodes: [] } } } } }],
+        [`/commits/${HEAD}/pulls`, [{ number: 7, state: 'open', head: { sha: HEAD } }]],
+        [`/commits/${HEAD}/check-runs?check_name=premerge&filter=all`, { total_count: 0 }],
+        [`/commits/${HEAD}/statuses?`, forge.statuses ?? []],
+        ['/annotations?', [{ path: 'src/a.ts', start_line: 90, title: 't', message: 'm' }]],
+        ['/pulls/7/files?', [{ filename: 'src/a.ts', patch: '@@ -1 +1 @@\n-old\n+new\n' }]],
+      ];
+      return async (args: readonly string[]) => {
+        const line = args.join(' ');
+        calls.push(line);
+        if (args[0] === 'pr') {
+          const buckets = [
+            ...forge.checkRuns.map((run) => ({
+              name: run.name,
+              bucket:
+                run.status === 'in_progress'
+                  ? 'pending'
+                  : run.conclusion === 'FAILURE'
+                  ? 'fail'
+                  : run.conclusion === 'SKIPPED'
+                  ? 'skipping'
+                  : 'pass',
+            })),
+            ...(forge.statuses ?? []).map((status) => ({
+              name: status.context,
+              bucket: status.state === 'pending' ? 'pending' : status.state === 'success' ? 'pass' : 'fail',
+            })),
+          ];
+          return { exitCode: 0, stdout: JSON.stringify(buckets), stderr: '' };
+        }
+        if (line.endsWith('/pulls/7 --jq .head.sha')) {
+          return { exitCode: 0, stdout: `${HEAD}\n`, stderr: '' };
+        }
+        if (line.includes(`/commits/${HEAD}/check-runs?check_name=`) && line.includes('filter=latest')) {
+          const match = /check_name=([^&]+)&/.exec(line);
+          const name = match?.[1] === undefined ? '' : decodeURIComponent(match[1]);
+          const runs = (forge.checkRunsByContext?.[name] ?? forge.checkRuns.filter((run) => run.name === name)).map(
+            (run) => ({
+              name: run.name,
+              head_sha: HEAD,
+              app: { slug: run.appSlug },
+              status: run.status ?? 'completed',
+              conclusion: run.conclusion === undefined ? 'success' : CONCLUSION[run.conclusion],
+            }),
+          );
+          return { exitCode: 0, stdout: JSON.stringify({ total_count: runs.length, check_runs: runs }), stderr: '' };
+        }
+        const route = routes.find(([part]) => line.includes(part));
+        return route === undefined
+          ? { exitCode: 1, stdout: '', stderr: '' }
+          : { exitCode: 0, stdout: JSON.stringify(route[1]), stderr: '' };
+      };
+    }
+
+    function runtimeOver(forge: AppForge) {
+      const ghCalls: string[] = [];
+      const source = { owner: 'example-owner', repo: 'example-repo', runGh: ghOver(forge, ghCalls) };
+      const useCase = new InspectHeadCiStateUseCase({
+        forgeEvidence: new ForgeEvidenceAdapter(source),
+        readOwnData: readOwnDataProperty,
+      });
+      const { runtime, calls } = makeRuntime({
+        installation: {
+          schemaVersion: 2,
+          forge: { mode: 'github', owner: 'example-owner', repo: 'example-repo' },
+          policy: {
+            conductor: {
+              enabled: true,
+              ...(forge.attestAllowOldQualityFindings === undefined
+                ? {}
+                : { attestAllowOldQualityFindings: forge.attestAllowOldQualityFindings }),
+            },
+            ...(forge.installationRepos === undefined ? {} : { merge: { repos: forge.installationRepos } }),
+          },
+        },
+        ciFailureDetails: new CiFailureDetailsAdapter(source),
+      });
+      const captured: unknown[] = [];
+      const ciState = new CiStateAdapter({
+        inspectHeadCiState: (request) => useCase.inspectHeadCiState(request),
+      });
+      Object.assign(runtime.conductor, {
+        ciState: {
+          readHeadCiState: async (request: { headSha: string; attestation?: unknown }) => {
+            captured.push(request.attestation);
+            return ciState.readHeadCiState(request as { headSha: string; attestation?: never });
+          },
+        },
+      });
+      Object.assign(runtime, {
+        daemon: {
+          mergePolicy: {
+            readMergePolicy: async () => {
+              if (forge.policyThrow === true) {
+                throw new Error('boom');
+              }
+              if ('policyAnswer' in forge) {
+                return forge.policyAnswer;
+              }
+              return {
+                outcome: 'known',
+                repositories: [
+                  {
+                    owner: 'example-owner',
+                    repo: 'example-repo',
+                    requiredContexts: forge.requiredContexts ?? ['gate', 'build', 'premerge'],
+                    premergePosterLogin: null,
+                    ...(forge.requiredContextApps === undefined ? {} : { requiredContextApps: forge.requiredContextApps }),
+                  },
+                ],
+              };
+            },
+          },
+        },
+      });
+      return { runtime, calls, ghCalls, captured };
+    }
+
+    async function attestOver(forge: AppForge) {
+      const { runtime, calls, ghCalls, captured } = runtimeOver(forge);
+      const { code, io } = await runAttest(runtime, ['--run', RUN_ID, '--yes']);
+      return { code, out: lastOut(io), recorded: calls.recordedReceipts.length, ghCalls, attestation: captured[0] };
+    }
+
+    it('omits mustPassApps from the rule when requiredContextApps is absent', async () => {
+      const { runtime } = runtimeOver({ checkRuns: greenRuns() });
+      expect(await attestationCiRule(runtime)).toEqual({ mustPass: ['gate', 'build'] });
+    });
+
+    it('omits mustPassApps for a repository without the key even when another installation repository has it', async () => {
+      const { runtime } = runtimeOver({
+        checkRuns: greenRuns(),
+        installationRepos: {
+          'other-owner/other-repo': { requiredContextApps: { gate: 'github-actions' } },
+          'example-owner/example-repo': { requiredContexts: ['gate'] },
+        },
+      });
+      expect(await attestationCiRule(runtime)).toEqual({ mustPass: ['gate', 'build'] });
+    });
+
+    it('sends every entry of requiredContextApps in the order of the names', async () => {
+      const { runtime } = runtimeOver({
+        checkRuns: greenRuns(),
+        requiredContextApps: { gate: 'github-actions', build: 'app-b', Zeta: 'app-z' },
+      });
+      expect(await attestationCiRule(runtime)).toEqual({
+        mustPass: ['gate', 'build'],
+        mustPassApps: [
+          { context: 'Zeta', appSlug: 'app-z' },
+          { context: 'build', appSlug: 'app-b' },
+          { context: 'gate', appSlug: 'github-actions' },
+        ],
+      });
+    });
+
+    it('refuses ci-not-green on green checks when requiredContextApps names a check outside the rule', async () => {
+      const { out, recorded, attestation } = await attestOver({
+        checkRuns: greenRuns(),
+        requiredContextApps: { gate: 'github-actions', premerge: 'github-actions' },
+      });
+      expect(attestation).toMatchObject({ mustPassApps: [{ context: 'gate' }, { context: 'premerge' }] });
+      expect(out).toEqual({ outcome: 'refused', reason: 'ci-not-green', runId: RUN_ID });
+      expect(recorded).toBe(0);
+    });
+
+    it('matches a check that requiredContextApps leaves out by its name alone', async () => {
+      const { out, recorded } = await attestOver({
+        checkRuns: [checkRun('gate'), checkRun('build', 'any-app')],
+        requiredContextApps: { gate: 'github-actions' },
+      });
+      expect(out).toMatchObject({ outcome: 'attested', reason: 'attested' });
+      expect(recorded).toBe(1);
+    });
+
+    it('passes mustPassApps to both readHeadCiState and readHeadCiFailureDetails', async () => {
+      const RED_DETAILS = {
+        headSha: HEAD,
+        failureClass: 'quality-only',
+        qualityOnChangedLines: 'none',
+        qualityCheckRequired: false,
+        mustPassPassed: true,
+        issues: [],
+      };
+      let ciStateAttestation: unknown;
+      let ciFailureDetailsAttestation: unknown;
+      const { runtime } = makeRuntime({
+        installation: {
+          ...installationWith(true),
+          forge: { mode: 'github', owner: 'example-owner', repo: 'example-repo' },
+        },
+        ci: RED_CI,
+        ciFailureDetails: {
+          readHeadCiFailureDetails: async (request: { attestation?: unknown }) => {
+            ciFailureDetailsAttestation = request.attestation;
+            return RED_DETAILS;
+          },
+        },
+      });
+      Object.assign(runtime.conductor, {
+        ciState: {
+          readHeadCiState: async (request: { attestation?: unknown }) => {
+            ciStateAttestation = request.attestation;
+            return RED_CI;
+          },
+        },
+      });
+      const expected = {
+        mustPass: ['gate', 'build'],
+        mustPassApps: [
+          { context: 'build', appSlug: 'app-b' },
+          { context: 'gate', appSlug: 'github-actions' },
+        ],
+      };
+      Object.assign(runtime, {
+        daemon: {
+          mergePolicy: {
+            readMergePolicy: async () => ({
+              outcome: 'known',
+              repositories: [
+                {
+                  owner: 'example-owner',
+                  repo: 'example-repo',
+                  requiredContexts: ['gate', 'build', 'premerge'],
+                  premergePosterLogin: null,
+                  requiredContextApps: { gate: 'github-actions', build: 'app-b' },
+                },
+              ],
+            }),
+          },
+        },
+      });
+      const { io, code } = await runAttest(runtime, ['--run', RUN_ID, '--yes']);
+      expect(code).toBe(0);
+      expect(lastOut(io)).toMatchObject({ outcome: 'attested', oldQualityFindingsOnly: true });
+      expect(ciStateAttestation).toEqual(expected);
+      expect(ciFailureDetailsAttestation).toEqual(expected);
+    });
+
+    it('attests when the configured app posted the required checks', async () => {
+      const { out, recorded, attestation } = await attestOver({
+        checkRuns: withQuality(greenRuns()),
+        requiredContextApps: { gate: 'github-actions', build: 'app-b' },
+        attestAllowOldQualityFindings: true,
+      });
+      expect(out).toMatchObject({ outcome: 'attested', oldQualityFindingsOnly: true });
+      expect(recorded).toBe(1);
+      expect(attestation).toEqual({
+        mustPass: ['gate', 'build'],
+        mustPassApps: [
+          { context: 'build', appSlug: 'app-b' },
+          { context: 'gate', appSlug: 'github-actions' },
+        ],
+      });
+    });
+
+    it('refuses ci-not-green when another app posted the required check', async () => {
+      const { out, recorded } = await attestOver({
+        checkRuns: withQuality([checkRun('gate', 'other-app'), checkRun('build')]),
+        requiredContextApps: { gate: 'github-actions' },
+        attestAllowOldQualityFindings: true,
+      });
+      expect(out).toEqual({ outcome: 'refused', reason: 'ci-not-green', runId: RUN_ID });
+      expect(recorded).toBe(0);
+    });
+
+    it('refuses ci-not-green when two apps posted the required check', async () => {
+      const { out, recorded } = await attestOver({
+        checkRuns: withQuality([checkRun('gate', 'github-actions'), checkRun('gate', 'other-app'), checkRun('build')]),
+        requiredContextApps: { gate: 'github-actions' },
+        attestAllowOldQualityFindings: true,
+      });
+      expect(out).toEqual({ outcome: 'refused', reason: 'ci-not-green', runId: RUN_ID });
+      expect(recorded).toBe(0);
+    });
+
+    it('refuses ci-not-green when a pinned name is posted as a commit status', async () => {
+      const { out, recorded } = await attestOver({
+        checkRuns: withQuality(greenRuns()),
+        statuses: [{ context: 'gate', state: 'success' }],
+        requiredContextApps: { gate: 'github-actions' },
+        attestAllowOldQualityFindings: true,
+      });
+      expect(out).toEqual({ outcome: 'refused', reason: 'ci-not-green', runId: RUN_ID });
+      expect(recorded).toBe(0);
+    });
+
+    it('refuses ci-not-green when the check-runs route does not prove the pinned app', async () => {
+      const { out, recorded, ghCalls } = await attestOver({
+        checkRuns: greenRuns(),
+        checkRunsByContext: { gate: [] },
+        requiredContextApps: { gate: 'github-actions' },
+      });
+      expect(out).toEqual({ outcome: 'refused', reason: 'ci-not-green', runId: RUN_ID });
+      expect(recorded).toBe(0);
+      expect(ghCalls).toContain(`api repos/example-owner/example-repo/commits/${HEAD}/check-runs?check_name=gate&filter=latest&per_page=100`);
+    });
+
+    it('returns the unusable fallback rule when the policy outcome is unknown and the installation holds requiredContextApps', async () => {
+      const { out, recorded, attestation } = await attestOver({
+        checkRuns: greenRuns(),
+        policyAnswer: { outcome: 'unknown', reason: 'installation-invalid' },
+        installationRepos: {
+          'example-owner/example-repo': { requiredContextApps: { gate: 'github-actions' } },
+        },
+      });
+      expect(attestation).toEqual({ mustPass: ['gate'], mustPassApps: [] });
+      expect(out).toEqual({ outcome: 'refused', reason: 'ci-not-green', runId: RUN_ID });
+      expect(recorded).toBe(0);
+    });
+
+    it('returns the unusable fallback rule when the policy read throws and the installation holds requiredContextApps', async () => {
+      const { out, recorded, attestation } = await attestOver({
+        checkRuns: greenRuns(),
+        policyThrow: true,
+        installationRepos: {
+          'example-owner/example-repo': { requiredContextApps: { gate: 'github-actions' } },
+        },
+      });
+      expect(attestation).toEqual({ mustPass: ['gate'], mustPassApps: [] });
+      expect(out).toEqual({ outcome: 'refused', reason: 'ci-not-green', runId: RUN_ID });
+      expect(recorded).toBe(0);
+    });
+
+    it('returns the unusable fallback rule when the policy lists no such repository and another one has requiredContextApps', async () => {
+      const { out, recorded, attestation } = await attestOver({
+        checkRuns: greenRuns(),
+        policyAnswer: { outcome: 'known', repositories: [] },
+        installationRepos: { 'other-owner/other-repo': { requiredContextApps: { gate: 'github-actions' } } },
+      });
+      expect(attestation).toEqual({ mustPass: ['gate'], mustPassApps: [] });
+      expect(out).toEqual({ outcome: 'refused', reason: 'ci-not-green', runId: RUN_ID });
+      expect(recorded).toBe(0);
+    });
+
+    it('returns the unusable fallback rule when the installation repositories cannot be read', async () => {
+      const { attestation, recorded } = await attestOver({
+        checkRuns: greenRuns(),
+        policyAnswer: { outcome: 'unknown', reason: 'installation-invalid' },
+        installationRepos: [] as unknown as Record<string, unknown>,
+      });
+      expect(attestation).toEqual({ mustPass: ['gate'], mustPassApps: [] });
+      expect(recorded).toBe(0);
+    });
+
+    it('returns the name-only fallback rule when the policy outcome is unknown and the installation has no requiredContextApps', async () => {
+      const { out, recorded, attestation } = await attestOver({
+        checkRuns: greenRuns(),
+        policyAnswer: { outcome: 'unknown', reason: 'installation-invalid' },
+        installationRepos: {
+          'example-owner/example-repo': { requiredContexts: ['gate', 'build'] },
+        },
+      });
+      expect(attestation).toEqual({ mustPass: ['gate'] });
+      expect(out).toMatchObject({ outcome: 'attested', reason: 'attested' });
+      expect(recorded).toBe(1);
+    });
+
+    it('returns the unusable fallback rule without running a getter on installation requiredContextApps', async () => {
+      const entry: Record<string, unknown> = { requiredContexts: ['gate'] };
+      Object.defineProperty(entry, 'requiredContextApps', {
+        enumerable: true,
+        get: () => {
+          throw new Error('getter ran');
+        },
+      });
+      const { out, recorded, attestation } = await attestOver({
+        checkRuns: greenRuns(),
+        policyAnswer: { outcome: 'unknown', reason: 'installation-invalid' },
+        installationRepos: { 'example-owner/example-repo': entry },
+      });
+      expect(attestation).toEqual({ mustPass: ['gate'], mustPassApps: [] });
+      expect(out).toEqual({ outcome: 'refused', reason: 'ci-not-green', runId: RUN_ID });
+      expect(recorded).toBe(0);
     });
   });
 });

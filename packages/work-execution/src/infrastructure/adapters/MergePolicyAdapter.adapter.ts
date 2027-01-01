@@ -81,6 +81,12 @@ const LAND_ADOPTION_KEY = 'landAdoption';
 const PREMERGE_POSTER_LOGIN_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const PREMERGE_POSTER_LOGIN_MAX_LENGTH = 39;
 const CHAIN_REFRESH_MODES: ReadonlySet<string> = new Set(['shadow', 'off', 'invalid']);
+/** `requiredContextApps` is optional on the source; present, it must be a valid map. */
+const REQUIRED_CONTEXT_APPS_KEY = 'requiredContextApps';
+/** The app slugs that the check readers accept. */
+const APP_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,99}$/;
+/** Reserved names that must not appear as keys or values in requiredContextApps. */
+const RESERVED_NAMES: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 
 const UNREADABLE: MergePolicyAnswer = Object.freeze({
   outcome: 'unknown',
@@ -195,6 +201,40 @@ function readLandAdoption(value: unknown): 'off' | 'shadow' | 'live' | undefined
   return value === 'off' || value === 'shadow' || value === 'live' ? value : undefined;
 }
 
+/**
+ * The check-to-app map, or `undefined` for anything else: an explicit `undefined`, an accessor, an empty map or an
+ * entry that does not name a required check and a valid app slug. Getters never run.
+ */
+function readRequiredContextApps(
+  value: unknown,
+  requiredContexts: readonly string[],
+): Readonly<Record<string, string>> | undefined {
+  if (!isPlainObject(value) || Object.getPrototypeOf(value) === null || Object.getOwnPropertySymbols(value).length > 0) {
+    return undefined;
+  }
+  const keys = Object.getOwnPropertyNames(value);
+  if (keys.length === 0 || keys.length > MAX_REQUIRED_CONTEXTS) {
+    return undefined;
+  }
+  const apps: Record<string, string> = {};
+  for (const key of keys) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    const appSlug: unknown = descriptor?.enumerable === true ? descriptor.value : undefined;
+    if (
+      RESERVED_NAMES.has(key) ||
+      key === 'premerge' ||
+      !requiredContexts.includes(key) ||
+      typeof appSlug !== 'string' ||
+      !APP_SLUG_PATTERN.test(appSlug) ||
+      RESERVED_NAMES.has(appSlug)
+    ) {
+      return undefined;
+    }
+    apps[key] = appSlug;
+  }
+  return Object.freeze(apps);
+}
+
 function isIntegerInRange(value: unknown, range: { readonly min: number; readonly max: number }): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= range.min && value <= range.max;
 }
@@ -264,8 +304,14 @@ function readRepository(value: unknown): MergePolicyRepository | undefined {
     !hasPoster || rawPoster === null ? null : readPremergePosterLogin(rawPoster);
   const hasLandAdoption = Object.hasOwn(value, LAND_ADOPTION_KEY);
   const landAdoption = hasLandAdoption ? readLandAdoption(ownValue(value, LAND_ADOPTION_KEY)) : undefined;
+  // A key that is there but gives no valid map refuses the whole policy; it is never read as absent.
+  const hasRequiredContextApps = Object.hasOwn(value, REQUIRED_CONTEXT_APPS_KEY);
+  const requiredContextApps = hasRequiredContextApps
+    ? readRequiredContextApps(ownValue(value, REQUIRED_CONTEXT_APPS_KEY), requiredContexts ?? [])
+    : undefined;
   if (
     (hasLandAdoption && landAdoption === undefined) ||
+    (hasRequiredContextApps && requiredContextApps === undefined) ||
     !isName(owner) ||
     !isName(repo) ||
     !isBoundedText(projectId, MAX_PROJECT_ID_LENGTH) ||
@@ -279,11 +325,12 @@ function readRepository(value: unknown): MergePolicyRepository | undefined {
     veto === undefined ||
     premergePosterLogin === undefined ||
     // EV1b: an unexpected key of any name (own, symbol, or prototype-polluting) still
-    // fails, so the expected set widens only when the poster key is actually present.
+    // fails, so the expected set widens only when an optional key is actually present.
     !hasExactlyKeys(value, [
       ...REPOSITORY_KEYS,
       ...(hasPoster ? [PREMERGE_POSTER_LOGIN_KEY] : []),
       ...(hasLandAdoption ? [LAND_ADOPTION_KEY] : []),
+      ...(hasRequiredContextApps ? [REQUIRED_CONTEXT_APPS_KEY] : []),
     ]) ||
     repositoryKey !== `${owner}/${repo}`
   ) {
@@ -303,6 +350,7 @@ function readRepository(value: unknown): MergePolicyRepository | undefined {
     checksGraceMinutes,
     premergePosterLogin,
     ...(landAdoption !== undefined ? { landAdoption } : {}),
+    ...(requiredContextApps !== undefined ? { requiredContextApps } : {}),
     veto,
   });
 }
