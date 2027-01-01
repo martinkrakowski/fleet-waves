@@ -92,6 +92,7 @@ const RESOLVED_WITHOUT_CONDUCTOR = {
   maxDiffLines: 1500,
   maxDiffFiles: 30,
   gateSequence: false,
+  attestAllowOldQualityFindings: false,
   detachedReviews: false,
   reviewQueueCap: false,
   ciRerunFailedOnce: false,
