@@ -110,6 +110,7 @@ import {
   observationEventKind,
   readGateDeclaredEnvironmentDigest,
   readGateToolchainVersions,
+  readTaskCacheKeepOut,
   sha256HexDigest,
   flagAuditGap,
   gatherSeatSelectionFacts,
@@ -843,6 +844,19 @@ export function composeExecution(input: ComposeExecutionInput) {
         toolchainVersions: readGateToolchainVersions,
         declaredEnvironmentDigest: readGateDeclaredEnvironmentDigest,
       },
+      // The folders a gate's task cache root may not be, inside it or around
+      // it: the state folder, the worktree roots and the clone folders.
+      taskCacheKeepOut: () =>
+        readTaskCacheKeepOut({
+          stateDir,
+          hosts: installationModel?.hosts ?? {},
+          listProfiles: async () => {
+            const listed = await coordination.listProjectProfilesReadOnly.listProjectProfiles({});
+            return listed.outcome === 'listed'
+              ? { outcome: 'listed', profiles: listed.profiles }
+              : { outcome: 'refused' };
+          },
+        }),
     }),
     journal: executionJournal,
     computeDigest: sha256HexDigest,

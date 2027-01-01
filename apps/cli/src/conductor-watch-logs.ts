@@ -14,6 +14,7 @@ import {
   type SyncWatchLogsResult,
   type SyncWatchLogsRun,
   type WatchLogAppendResult,
+  type WatchLogPiece,
   type WatchLogRemoveResult,
   type WatchLogSizeResult,
   type WatchLogWriterPort,
@@ -59,12 +60,12 @@ export class CoordinatedWatchLogWriter implements WatchLogWriterPort {
   private readonly closed = new Set<string>();
   private lateErrors = 0;
   constructor(private readonly inner: WatchLogWriterPort) {}
-  async append(runId: string, appendText: string): Promise<WatchLogAppendResult> {
+  async append(runId: string, piece: WatchLogPiece): Promise<WatchLogAppendResult> {
     if (this.closed.has(runId)) return { outcome: 'refused', reason: 'io-error' };
     const append: OpenAppend = { runId, removed: false };
     this.open.add(append);
     try {
-      return await this.inner.append(runId, appendText);
+      return await this.inner.append(runId, piece);
     } finally {
       this.open.delete(append);
       if (append.removed) await this.removeAgain(runId);

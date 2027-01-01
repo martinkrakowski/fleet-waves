@@ -213,18 +213,76 @@ describe('WatchLogWriterAdapter', () => {
     expect(await fs.readFile(log, 'utf8')).toBe('kept\n');
   });
 
-  it('refuses a short write instead of reporting the requested size', async () => {
+  it('refuses a short write, keeps its bytes and takes the rest as bytes', async () => {
     const { root } = await makeRoot();
+    const log = join(root, LOG_NAME);
+    const piece = Buffer.from('é€\n');
+    let limit = 3;
     const writer = new WatchLogWriterAdapter({
       rootDir: root,
       open: openWith((handle) => {
         const real = handle.write.bind(handle);
-        handle.write = (async (buffer: Buffer) => real(buffer.subarray(0, 2))) as FileHandle['write'];
+        handle.write = (async (bytes: Uint8Array) => real(bytes.subarray(0, limit))) as FileHandle['write'];
       }),
     });
 
-    expect(await writer.append(RUN_ID, 'abcdef\n')).toEqual(refused('short-write'));
-    expect(await fs.readFile(join(root, LOG_NAME), 'utf8')).toBe('ab');
+    // Three bytes end inside the second character.
+    expect(await writer.append(RUN_ID, 'é€\n')).toEqual(refused('short-write'));
+    expect(await fs.readFile(log)).toEqual(piece.subarray(0, 3));
+    expect(await writer.size(RUN_ID)).toEqual({ outcome: 'ok', size: 3 });
+
+    limit = 0;
+    expect(await writer.append(RUN_ID, piece.subarray(3))).toEqual(refused('short-write'));
+    expect(await writer.size(RUN_ID)).toEqual({ outcome: 'ok', size: 3 });
+
+    limit = Infinity;
+    expect(await writer.append(RUN_ID, piece.subarray(3))).toEqual({ outcome: 'appended', bytes: 3 });
+    expect(await fs.readFile(log)).toEqual(piece);
+  });
+
+  it('refuses a second append to a log while the first is open', async () => {
+    const { root } = await makeRoot();
+    let release!: () => void;
+    const gate = new Promise<void>((done) => {
+      release = done;
+    });
+    let opened!: () => void;
+    const firstIsOpen = new Promise<void>((done) => {
+      opened = done;
+    });
+    const writer = new WatchLogWriterAdapter({
+      rootDir: root,
+      open: async (path, flags, mode) => {
+        opened();
+        await gate;
+        return fs.open(path, flags, mode);
+      },
+    });
+
+    const first = writer.append(RUN_ID, 'first\n');
+    await firstIsOpen;
+    const second = writer.append(RUN_ID, 'second\n');
+    release();
+
+    expect(await second).toEqual(refused('io-error'));
+    expect(await first).toEqual({ outcome: 'appended', bytes: 6 });
+    expect(await writer.append(RUN_ID, 'third\n')).toEqual({ outcome: 'appended', bytes: 6 });
+    expect(await fs.readFile(join(root, LOG_NAME), 'utf8')).toBe('first\nthird\n');
+  });
+
+  it('answers io-error when the write fails', async () => {
+    const { root } = await makeRoot();
+    const writer = new WatchLogWriterAdapter({
+      rootDir: root,
+      open: openWith((handle) => {
+        handle.write = (async () => {
+          throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+        }) as FileHandle['write'];
+      }),
+    });
+
+    await expect(writer.append(RUN_ID, 'abcdef\n')).resolves.toEqual(refused('io-error'));
+    expect(await fs.readFile(join(root, LOG_NAME), 'utf8')).toBe('');
   });
 
   it('reads back through LaneStreamTailAdapter the lines the writer appended', async () => {
@@ -268,7 +326,7 @@ describe('WatchLogWriterAdapter', () => {
       expect(await writer.size(runId as string)).toEqual(refused('invalid-run-id'));
       expect(await writer.removeForRun(runId as string)).toEqual(refused('invalid-run-id'));
     }
-    for (const text of [null, undefined, 7, ['x'], { length: 1 }, 'a'.repeat(262_145)]) {
+    for (const text of [null, undefined, 7, ['x'], { length: 1 }, 'a'.repeat(262_145), new Uint8Array(786_433)]) {
       expect(await writer.append(RUN_ID, text as string)).toEqual(refused('invalid-text'));
     }
     await expect(fs.lstat(root)).rejects.toMatchObject({ code: 'ENOENT' });

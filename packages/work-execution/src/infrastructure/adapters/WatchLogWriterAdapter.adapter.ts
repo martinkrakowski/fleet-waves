@@ -4,6 +4,14 @@
  * directory is created with mode 0700 and each file with mode 0600. A root or a
  * file that is a link, of the wrong type, group- or world-writable, or owned by
  * another user is refused.
+ *
+ * A log is never cut back, because cutting could erase bytes that were already
+ * read or acknowledged. A short write is refused and its bytes stay; the size of
+ * the log then says where the piece goes on.
+ *
+ * A log has one writer: only the process that holds the conductor's driver lease
+ * copies output, through one adapter and one call at a time. A second append to
+ * a log whose append is still open is refused before it opens the file.
  */
 
 import { constants as fsConstants, promises as fs, type Stats } from 'node:fs';
@@ -12,6 +20,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 
 import type {
   WatchLogAppendResult,
+  WatchLogPiece,
   WatchLogRefusal,
   WatchLogRefusalReason,
   WatchLogRemoveResult,
@@ -21,6 +30,8 @@ import type {
 import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
 
 const MAX_TEXT_CHARS = 262_144;
+/** A UTF-16 unit takes at most three UTF-8 bytes. */
+const MAX_PIECE_BYTES = MAX_TEXT_CHARS * 3;
 const RUN_ID_CHARS = 30;
 const APPEND_FLAGS =
   fsConstants.O_WRONLY |
@@ -57,6 +68,14 @@ function isRunId(value: unknown): value is string {
   return typeof value === 'string' && value.length === RUN_ID_CHARS && LANE_RUN_ID_PATTERN.test(value);
 }
 
+/** The bytes of a piece; null when it is no piece or too long. */
+function bytesOf(piece: unknown): Uint8Array | null {
+  if (typeof piece === 'string') {
+    return piece.length > MAX_TEXT_CHARS ? null : Buffer.from(piece, 'utf8');
+  }
+  return piece instanceof Uint8Array && piece.length <= MAX_PIECE_BYTES ? piece : null;
+}
+
 function isGroupOrWorldWritable(stat: Stats): boolean {
   return (stat.mode & 0o022) !== 0;
 }
@@ -75,6 +94,8 @@ export class WatchLogWriterAdapter implements WatchLogWriterPort {
   private readonly rootDir: string | null;
   private readonly uid: number | undefined;
   private readonly open: WatchLogOpen;
+  /** The runs whose append has not settled. */
+  private readonly appending = new Set<string>();
 
   constructor(options: WatchLogWriterAdapterOptions) {
     // `resolve` drops a trailing separator, which would make lstat follow a link.
@@ -83,17 +104,20 @@ export class WatchLogWriterAdapter implements WatchLogWriterPort {
     this.open = options.open ?? ((path, flags, mode) => fs.open(path, flags, mode));
   }
 
-  async append(runId: string, appendText: string): Promise<WatchLogAppendResult> {
+  async append(runId: string, piece: WatchLogPiece): Promise<WatchLogAppendResult> {
     if (!isRunId(runId)) return refusal('invalid-run-id');
-    if (typeof appendText !== 'string' || appendText.length > MAX_TEXT_CHARS) {
-      return refusal('invalid-text');
-    }
-    const root = await this.makeRoot();
-    if (root.outcome === 'refused') return root;
+    const bytes = bytesOf(piece);
+    if (bytes === null) return refusal('invalid-text');
+    if (this.appending.has(runId)) return refusal('io-error');
+    this.appending.add(runId);
     try {
-      return await this.appendTo(join(root.path, `${runId}.log`), Buffer.from(appendText, 'utf8'));
+      const root = await this.makeRoot();
+      if (root.outcome === 'refused') return root;
+      return await this.appendTo(join(root.path, `${runId}.log`), bytes);
     } catch (error) {
       return openRefusal(error);
+    } finally {
+      this.appending.delete(runId);
     }
   }
 
@@ -113,7 +137,7 @@ export class WatchLogWriterAdapter implements WatchLogWriterPort {
     }
   }
 
-  private async appendTo(path: string, bytes: Buffer): Promise<WatchLogAppendResult> {
+  private async appendTo(path: string, bytes: Uint8Array): Promise<WatchLogAppendResult> {
     const handle = await this.open(path, APPEND_FLAGS, 0o600);
     try {
       const stat = await handle.stat();
@@ -121,8 +145,9 @@ export class WatchLogWriterAdapter implements WatchLogWriterPort {
         return refusal('unsafe-file');
       }
       const { bytesWritten } = await handle.write(bytes);
-      if (bytesWritten !== bytes.length) return refusal('short-write');
-      return { outcome: 'appended', bytes: bytesWritten };
+      return bytesWritten === bytes.length
+        ? { outcome: 'appended', bytes: bytesWritten }
+        : refusal('short-write');
     } finally {
       await handle.close();
     }
