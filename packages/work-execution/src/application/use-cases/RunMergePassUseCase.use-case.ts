@@ -72,7 +72,12 @@ import {
   sameMergeEntryContent,
   type MergeNotificationEvent,
 } from '../../domain/merge-pass-transitions.js';
-import { buildMergeKey, head12Of, type MergeKeyAction } from '../../domain/lane-run-keys.js';
+import {
+  buildMergeKey,
+  head12Of,
+  LANE_RUN_MAX_RETRY,
+  type MergeKeyAction,
+} from '../../domain/lane-run-keys.js';
 import {
   LANE_RUN_JOURNAL_ENTRY_VERSION,
   laneRunJournalState,
@@ -1954,7 +1959,10 @@ export class RunMergePassUseCase implements RunMergePassPort {
    * The per-PR update count derived from the journal: every head12 known for
    * the pull request (any state), the intents of its `update-branch` keys
    * within the last hour. A key whose only result is `dry-run` is a shadow
-   * trial, not an update, so it does not throttle itself.
+   * trial, not an update, so it does not throttle itself. Under a live
+   * policy the retry keys of the head are read too, and the pending time is
+   * the intent time of the newest key of the entry's own head that holds an
+   * entry.
    */
   private async updateActivity(
     request: RunMergePassRequest,
@@ -2000,11 +2008,15 @@ export class RunMergePassUseCase implements RunMergePassPort {
           !isShadow && head12 === ownHead12 && baseEntries.length > 0 ? baseEntries : null;
 
         if (!isShadow) {
-          for (let retry = 1; retry <= 9; retry += 1) {
+          // Every retry ordinal is read: a gap in the chain is not the end of
+          // it. A key that holds entries past a gap still counts towards the
+          // hourly cap and can still be the newest key of the own head; a key
+          // with no entry never becomes that newest key.
+          for (let retry = 1; retry <= LANE_RUN_MAX_RETRY; retry += 1) {
             this.ensureBudget(request); // D-DT9: guard before each journal read
             const retryEntries = await this.deps.journal.listForKey(`${built.key}/r${retry}`);
             if (retryEntries.length === 0) {
-              break;
+              continue;
             }
             count += countUpdateIntents(retryEntries, nowMs);
             if (head12 === ownHead12) {

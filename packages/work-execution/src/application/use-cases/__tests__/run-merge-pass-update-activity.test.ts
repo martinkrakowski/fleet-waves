@@ -150,6 +150,46 @@ describe('RunMergePassUseCase update activity', () => {
     expect(result.entries[0].reasonCode).toBe('update-churn');
   });
 
+  it('counts a retry key that follows a gap in the chain', async () => {
+    const journal = newJournal();
+    // The own head: one refused update, counted and not waited for.
+    await append(journal, { kind: 'intent', key: baseUpdateKey(HEAD12), recordedAtIso: minutesAgo(40) });
+    await append(journal, { kind: 'result', key: baseUpdateKey(HEAD12), outcome: 'refused', reasonCode: 'forge-error', recordedAtIso: minutesAgo(40) });
+    // The other head's chain: an intent on the base key and one on /r2, with
+    // no entry at all on /r1.
+    await append(journal, { kind: 'intent', key: baseUpdateKey(OTHER_HEAD12), recordedAtIso: minutesAgo(30) });
+    await append(journal, { kind: 'intent', key: retryUpdateKey(2, OTHER_HEAD12), recordedAtIso: minutesAgo(20) });
+    // Counted at 3 (would be live-deferred at 2).
+    const result = await runPass(journal as unknown as LaneRunJournalPort, {
+      records: [makeEntry(), makeEntry({ headOid: OTHER_HEAD, entryId: nextEntryId() })], writer: queueWriterSpy(), notifier: notified,
+    });
+    expect(result.entries[0].decision).toBe('recorded');
+    expect(result.entries[0].reasonCode).toBe('update-churn');
+  });
+
+  it('waits for an in-flight update on a retry key that follows a gap in the chain', async () => {
+    const journal = newJournal();
+    // The own head's update in flight sits on /r2; /r1 holds no entry.
+    await append(journal, { kind: 'intent', key: retryUpdateKey(2), recordedAtIso: minutesAgo(2) });
+    const writer = queueWriterSpy();
+    const result = await runPass(journal as unknown as LaneRunJournalPort, { records: [makeEntry()], writer, notifier: notified });
+    expect(result.entries[0].decision).toBe('no-action');
+    expect(result.entries[0].reasonCode).toBe('updating');
+    expect(writer.calls).toBe(0);
+  });
+
+  it('takes the pending time from the newest key that holds an entry', async () => {
+    const journal = newJournal();
+    // The own head's base key holds an open intent, its newer key /r2 holds a
+    // refused update: the newer key settles the head, so nothing is pending.
+    await append(journal, { kind: 'intent', key: baseUpdateKey(), recordedAtIso: minutesAgo(2) });
+    await append(journal, { kind: 'intent', key: retryUpdateKey(2), recordedAtIso: minutesAgo(2) });
+    await append(journal, { kind: 'result', key: retryUpdateKey(2), outcome: 'refused', reasonCode: 'forge-error', recordedAtIso: minutesAgo(2) });
+    const result = await runPass(journal as unknown as LaneRunJournalPort, { records: [makeEntry()], writer: queueWriterSpy(), notifier: notified });
+    expect(result.entries[0].decision).toBe('live-deferred');
+    expect(result.entries[0].reasonCode).toBe('update-branch');
+  });
+
   it('a trial update is neither counted nor waited for', async () => {
     const journal = newJournal();
     const ownKey = baseUpdateKey(HEAD12);
