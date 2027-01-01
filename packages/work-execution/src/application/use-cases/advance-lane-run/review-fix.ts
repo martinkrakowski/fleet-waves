@@ -711,7 +711,10 @@ function raisedSeriousFinding(receipt: EarlierReceipt): boolean {
 
 /**
  * The cumulative open findings, in receipt order: resolved ids leave, and the in-scope blocking findings of a
- * receipt that raised one (`raisedSeriousFinding`) enter.
+ * receipt that raised one (`raisedSeriousFinding`) enter. The work order's owned paths are read lazily, at most
+ * once, on the first receipt that needs the scope partition — not once per receipt — and passed pre-read into
+ * `inScopeFindingsOf`. Fail-closed semantics are unchanged: an unwired store, a missing order, a malformed list
+ * or a rejected read still keeps every finding in scope.
  */
 async function openFindingsOf(
   ctx: AdvanceStepContext,
@@ -719,6 +722,7 @@ async function openFindingsOf(
   receipts: readonly EarlierReceiptAt[],
 ): Promise<ReReviewPriorFinding[]> {
   const open = new Map<string, ReReviewPriorFinding>();
+  let ownedPaths: readonly string[] | null | undefined;
   for (const entry of receipts) {
     for (const id of resolvedPriorIdsOf(entry.receipt.findings, [...open.values()], entry.segment.worktreePath)) {
       open.delete(id);
@@ -731,7 +735,10 @@ async function openFindingsOf(
       (finding) => finding.severity === 'blocker' || finding.severity === 'major',
     );
     const changed = await changedPathsOf(ctx, gathered, entry.segment, segmentHead);
-    for (const finding of await inScopeFindingsOf(ctx, entry.segment, segmentHead, blocking, changed)) {
+    if (ownedPaths === undefined) {
+      ownedPaths = await ownedPathsOf(ctx, entry.segment);
+    }
+    for (const finding of await inScopeFindingsOf(ctx, entry.segment, segmentHead, blocking, changed, ownedPaths)) {
       if ((finding.severity === 'blocker' || finding.severity === 'major') && !open.has(finding.findingId)) {
         open.set(finding.findingId, {
           findingId: finding.findingId,
@@ -2420,10 +2427,17 @@ async function inScopeFindingsOf<T extends ReviewRequestFinding>(
   headCommit: string,
   findings: readonly T[],
   changedPaths: readonly string[] | null,
+  preReadOwnedPaths?: readonly string[] | null,
 ): Promise<readonly T[]> {
   const active = findings.filter((finding) => finding.state !== 'out-of-scope');
   const tracked = await trackedPathsOf(ctx, prior, headCommit);
-  return partitionFindingsByScope(active, changedPaths, await ownedPathsOf(ctx, prior), prior.worktreePath, tracked).inScope;
+  return partitionFindingsByScope(
+    active,
+    changedPaths,
+    preReadOwnedPaths === undefined ? await ownedPathsOf(ctx, prior) : preReadOwnedPaths,
+    prior.worktreePath,
+    tracked,
+  ).inScope;
 }
 
 /**
