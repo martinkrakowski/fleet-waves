@@ -258,7 +258,8 @@ export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCom
 
   /**
    * File mode: under the store's lock. An unreadable file is quarantined by
-   * the read; halting over it writes anyway, lifting refuses it.
+   * the read; halting over it writes a full halt, lifting refuses it. A halt of new
+   * model work only refuses it too: the unreadable marker already halts everything.
    */
   private async mutateOnDisk(
     target: string,
@@ -267,16 +268,18 @@ export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCom
   ): Promise<ConductorHaltSetResult> {
     return withFileLock(`${target}.lock`, async () => {
       let current: ConductorHaltRecord | null;
+      let scope = kind.scope;
       try {
         current = currentRecordOf(await this.readRecordsFromDisk(target));
       } catch (error: unknown) {
         if (!(error instanceof StateFileUnreadableError)) {
           throw error;
         }
-        if (!request.halted) {
+        if (!request.halted || (!kind.credit && scope !== 'all')) {
           return { outcome: 'refused', reason: 'marker-unreadable' };
         }
         current = null;
+        scope = 'all';
       }
       if (current !== null && current.halted === request.halted) {
         if (isPlainHalt(kind)) {
@@ -287,7 +290,7 @@ export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCom
       const record = recordFor(request, current);
       await writeJsonAtomically(target, [record]);
       // After the marker: a crash in between leaves an ordinary halt.
-      await this.recordKind(record.changedAtIso, kind);
+      await this.recordKind(record.changedAtIso, { credit: kind.credit, scope });
       return { outcome: 'changed', record };
     });
   }

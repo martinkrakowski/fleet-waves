@@ -82,7 +82,9 @@ conductor halt --new-work-only starts no new lane, fix round, review or queued
 start, and lets collecting, gates, CI reads, merges and lane limits go on. A run
 that needs a model waits where it is until halt --lift. A halt already in force
 keeps its scope, which the scope field prints; a plain halt over this one makes
-it a full halt. Exit codes: 0 recorded, 1 refused, 2 usage error.
+it a full halt, unless an older build records it: then lift first and halt again.
+conductor land adopt is still refused. An unreadable halt marker is refused and
+goes on halting everything. Exit codes: 0 recorded, 1 refused, 2 usage error.
 
 conductor park label records the label of a parked run's current park by a
 journal append; --park is the parkId of conductor status, and a run that has

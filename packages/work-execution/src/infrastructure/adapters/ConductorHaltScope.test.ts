@@ -20,6 +20,7 @@ function onDisk() {
     scope: async () => reader.haltScope(await reader.read()),
     withoutModel: async () => (await haltForWorkWithoutModel(reader).read()).state,
     marker: () => JSON.parse(readFileSync(join(stateDir, 'conductor-halt.json'), 'utf8')) as unknown,
+    markerFile: join(stateDir, 'conductor-halt.json'),
     scopeFile: join(stateDir, 'conductor-halt-scope.json'),
   };
 }
@@ -58,6 +59,22 @@ describe('a halt of new model work only', () => {
     await expect(halt.haltNewModelWork(LATER)).resolves.toMatchObject({ outcome: 'unchanged' });
     expect(await scope()).toBe('all');
     expect(await halt.isCreditHalt(await halt.read())).toBe(true);
+  });
+
+  it('is refused over an unreadable marker, which stays as it is and goes on halting everything', async () => {
+    const { halt, withoutModel, markerFile } = onDisk();
+    writeFileSync(markerFile, 'not json');
+    await expect(halt.haltNewModelWork(NOW)).resolves.toEqual({ outcome: 'refused', reason: 'marker-unreadable' });
+    expect(readFileSync(markerFile, 'utf8')).toBe('not json');
+    expect(await withoutModel()).toBe('unreadable');
+  });
+
+  it('a credit halt that asks for it over an unreadable marker is a full halt', async () => {
+    const { halt, scope, withoutModel, markerFile } = onDisk();
+    writeFileSync(markerFile, 'not json');
+    await expect(halt.haltForCredit(NOW, 'new-model-work')).resolves.toMatchObject({ outcome: 'changed' });
+    expect(await scope()).toBe('all');
+    expect(await withoutModel()).toBe('halted');
   });
 
   it('is lifted by the stamp check, and a later plain halt is full', async () => {

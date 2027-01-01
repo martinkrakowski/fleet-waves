@@ -1143,7 +1143,7 @@ describe('a halt of new model work only', () => {
     expect(advance.requests.map(({ halted, newModelWorkHeld }) => [halted, newModelWorkHeld])).toEqual([[true, undefined]]);
   });
 
-  it('starts no queued unit, releases no held order, probes no seat and asks for no automatic resume', async () => {
+  it('starts no queued unit, releases no held order and probes no seat', async () => {
     const fx = stores();
     await fx.halt.haltNewModelWork(NOW);
     const asked: string[] = [];
@@ -1321,6 +1321,18 @@ describe('a parked run while the credit floor holds the conductor', () => {
     expect(parked.automatic).toEqual([]);
 
     parked.setBalance({ usd: 50 });
+    await parked.fx.halt.set({ halted: false, nowIso: PAST_LIMIT });
+    await parked.run();
+    expect(parked.automatic).toEqual([RUN_ID]);
+  });
+
+  it("an operator's halt of new model work asks for no automatic resume", async () => {
+    const parked = await parkedRun(false);
+    parked.setBalance({ usd: 50 });
+    await parked.fx.halt.haltNewModelWork(NOW);
+    await parked.run();
+    expect(parked.automatic).toEqual([]);
+
     await parked.fx.halt.set({ halted: false, nowIso: PAST_LIMIT });
     await parked.run();
     expect(parked.automatic).toEqual([RUN_ID]);
