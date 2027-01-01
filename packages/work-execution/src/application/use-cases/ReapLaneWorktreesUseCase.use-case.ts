@@ -2099,15 +2099,26 @@ function inspectRefusalReason(runId: string, facts: ValidatedRemovalFacts, allow
   }
   if (
     facts.head === null ||
-    facts.inProgressOperations.length > 0 ||
     facts.lastActivity.unknown ||
     facts.lastActivity.iso === null ||
     facts.processInside === true
   ) {
     return 'busy';
   }
+  if (facts.inProgressOperations.length > 0) {
+    return operationsRefusalReason(facts.inProgressOperations);
+  }
   // Only a definite "no process inside" goes on.
   return facts.processInside === false ? null : 'unknown:process-probe';
+}
+
+/**
+ * Nested commits alone get their own reason: a person has to push the commits
+ * or move the repository. Any other operation, or an item that is no string,
+ * keeps the worktree under `busy`.
+ */
+function operationsRefusalReason(operations: readonly unknown[]): string {
+  return operations.every((operation) => operation === 'nested-commits') ? 'nested-commits' : 'busy';
 }
 
 /** Reads the facts under the caller's hold (an unreadable read is unknown); null when an outcome was reported. */
