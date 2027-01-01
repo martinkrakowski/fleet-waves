@@ -2332,9 +2332,11 @@ function parseHost(
   }
   const cacheRoot = runner?.gateSlot?.cacheRoot;
   if (cacheRoot !== undefined) {
-    const cache = cacheRoot.replace(/\/+$/, '');
-    const root = worktreeRoot.replace(/\/+$/, '');
-    if (`${cache}/`.startsWith(`${root}/`) || `${root}/`.startsWith(`${cache}/`)) {
+    const cache = pathComparisonSegments(cacheRoot);
+    const root = pathComparisonSegments(worktreeRoot);
+    const cacheInsideRoot = root.every((segment, index) => cache[index] === segment);
+    const rootInsideCache = cache.every((segment, index) => root[index] === segment);
+    if (cacheInsideRoot || rootInsideCache) {
       errors.push(
         `${hostPath}.runner.gateSlot.cacheRoot: must not be, lie inside or contain the worktreeRoot of its host`,
       );
@@ -2353,6 +2355,11 @@ function parseHost(
     ...(runner !== undefined ? { runner } : {}),
     ...(hostd !== undefined ? { hostd } : {}),
   };
+}
+
+/** Whole path segments after dropping empty and `.` segments, so a comparison sees normalized paths. */
+function pathComparisonSegments(value: string): readonly string[] {
+  return value.split('/').filter((segment) => segment !== '' && segment !== '.');
 }
 
 const HOSTD_MODES: readonly HostdMode[] = ['off', 'shadow', 'on'];

@@ -219,6 +219,33 @@ describe('parseInstallation runner.gateSlot cacheRoot', () => {
     }
   });
 
+  it('refuses a cacheRoot that overlaps the worktreeRoot after normalizing dot segments', () => {
+    const base = validV2.hosts['lane-host'];
+    const withDottedRoot = (cacheRoot: string) => ({
+      ...validV2,
+      hosts: {
+        ...validV2.hosts,
+        'lane-host': {
+          ...base,
+          worktreeRoot: '/srv/fleet/./worktrees',
+          runner: { ...base.runner, gateSlot: gateSlotWith(cacheRoot) },
+        },
+      },
+    });
+    for (const cacheRoot of [
+      '/srv/fleet/worktrees',
+      '/srv/fleet/worktrees/cache',
+      '/srv/fleet',
+    ]) {
+      expect(parseInstallation(withDottedRoot(cacheRoot))).toEqual({
+        ok: false,
+        errors: [
+          'hosts.lane-host.runner.gateSlot.cacheRoot: must not be, lie inside or contain the worktreeRoot of its host',
+        ],
+      });
+    }
+  });
+
   it('accepts a cacheRoot beside the worktreeRoot with the same first letters', () => {
     for (const cacheRoot of ['/srv/fleet/worktrees-cache', '/srv/fleet/worktrees2']) {
       const result = parseInstallation(withGateSlot(gateSlotWith(cacheRoot)));

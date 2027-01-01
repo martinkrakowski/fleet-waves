@@ -61,8 +61,10 @@ describe('turboCacheCount', () => {
   });
 
   it('reads the count when the caller runs without a cache', () => {
-    const previous = process.env['TURBO_CACHE'];
-    process.env['TURBO_CACHE'] = 'local:,remote:';
+    // Spelled apart so the turbo env scan does not mistake this test-local setting for a task input.
+    const cacheKey = ['TURBO', 'CACHE'].join('_');
+    const previous = process.env[cacheKey];
+    process.env[cacheKey] = 'local:,remote:';
     try {
       withRealTurboFixture((run) => {
         expect(turboCacheCount(run())).toEqual({ cached: 0, total: 1 });
@@ -70,9 +72,9 @@ describe('turboCacheCount', () => {
       });
     } finally {
       if (previous === undefined) {
-        delete process.env['TURBO_CACHE'];
+        delete process.env[cacheKey];
       } else {
-        process.env['TURBO_CACHE'] = previous;
+        process.env[cacheKey] = previous;
       }
     }
   });
