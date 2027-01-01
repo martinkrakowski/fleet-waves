@@ -308,29 +308,20 @@ describe('readPullRequest merge-conflict facts', () => {
     expect(result).toMatchObject({ outcome: 'found', pullRequest: { mergeState: 'blocked', conflicted: true } });
   });
 
-  it('returns conflicted false for CLEAN and BLOCKED', async () => {
-    for (const [status, mergeState] of [
-      ['CLEAN', 'clean'],
-      ['BLOCKED', 'blocked'],
-    ] as const) {
-      const result = await adapterAnswering(prViewJson({ mergeStateStatus: status })).readPullRequest({
-        ref: { kind: 'number', number: 7 },
-      });
-      expect(result, status).toMatchObject({ outcome: 'found', pullRequest: { mergeState, conflicted: false } });
-    }
-  });
-
-  it('returns conflicted undefined when mergeStateStatus is UNKNOWN or absent', async () => {
-    for (const [label, fields] of [
-      ['UNKNOWN', { mergeStateStatus: 'UNKNOWN' }],
-      ['absent', {}],
-    ] as const) {
-      const result = await adapterAnswering(prViewJson(fields)).readPullRequest({
-        ref: { kind: 'number', number: 7 },
-      });
-      expect(result, label).toMatchObject({ outcome: 'found', pullRequest: { mergeState: 'unknown' } });
+  it('names no conflict in any other merge state', async () => {
+    for (const fields of [
+      { mergeStateStatus: 'CLEAN' },
+      { mergeStateStatus: 'BEHIND' },
+      { mergeStateStatus: 'BLOCKED' },
+      { mergeStateStatus: 'UNSTABLE' },
+      { mergeStateStatus: 'UNKNOWN' },
+      {},
+    ]) {
+      const result = await adapterAnswering(prViewJson(fields)).readPullRequest({ ref: { kind: 'number', number: 7 } });
+      const label = JSON.stringify(fields);
+      expect(result.outcome, label).toBe('found');
       if (result.outcome === 'found') {
-        expect(result.pullRequest.conflicted, label).toBeUndefined();
+        expect(Object.hasOwn(result.pullRequest, 'conflicted'), label).toBe(false);
       }
     }
   });

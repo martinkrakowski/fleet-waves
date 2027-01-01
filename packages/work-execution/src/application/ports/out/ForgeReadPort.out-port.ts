@@ -43,13 +43,8 @@ export interface PullRequestSnapshot {
   readonly state: PullRequestState;
   /** The forge's merge state: CLEAN → clean, BEHIND → behind, BLOCKED/DIRTY/UNSTABLE → blocked, else unknown. */
   readonly mergeState: PullRequestMergeState;
-  /**
-   * Whether the forge explicitly reports a merge conflict with the base branch:
-   * `true` only for `mergeStateStatus === 'DIRTY'`, `false` for the other known
-   * non-conflict states (`CLEAN`, `BEHIND`, `BLOCKED`, `UNSTABLE`), and omitted
-   * or `undefined` when the state is unknown or absent.
-   */
-  readonly conflicted?: boolean;
+  /** True when the forge reports a merge conflict with the base branch (`DIRTY`); absent in every other state. */
+  readonly conflicted?: true;
   /** The PR's current head commit (40 hex). */
   readonly headSha: string;
   readonly headRef: string;
