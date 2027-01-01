@@ -16,7 +16,7 @@ import { sameRepositoryRef } from '@fleet/shared';
 
 import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { MergeQueueEnqueueCommand } from '../../ports/out/MergeQueueRepositoryPort.out-port.js';
-import { head12Of, laneRunMergeEnqueueKey, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
+import { head12Of, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
 import { matchLaneRunBaseBranch } from '../../../domain/base-branch.js';
 import { ciWaitLimitReached } from '../../../domain/lane-run-records.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
@@ -486,13 +486,40 @@ async function settleForceStop(
   return appendFinal(ctx, request, decision, 'overtaken', 'merge-overtaken', null);
 }
 
+/** The minted id of the last `merge-enqueue` intent of one round and head; null when there is none. */
+async function lastMergeEnqueueMintedIdOf(
+  ctx: AdvanceStepContext,
+  runId: string,
+  round: number,
+  head12: string | null,
+): Promise<string | null> {
+  const entries = await ctx.deps.runJournal.listForRun(runId);
+  let key: string | null = null;
+  let mintedId: string | null = null;
+  for (const entry of entries) {
+    if (entry.kind !== 'intent' || entry.runId !== runId || entry.key === null) {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (parsed?.kind === 'merge-enqueue' && parsed.round === round && parsed.head12 === head12) {
+      key = entry.key;
+      mintedId = entry.mintedId;
+    }
+  }
+  if (key === null) {
+    return null;
+  }
+  await ctx.deps.runJournal.listForKey(key);
+  return mintedId;
+}
+
 /**
  * A force stop after the intent closed as held: the run's parked entry is dropped before the run
  * stops, so the queue never keeps an entry of a stopped run. Null lets the stop proceed (nothing
  * live to drop, or the drop answered); a result is returned instead of the stop. Waits on a
  * merging or merged entry, an unreadable queue, an unreadable journal, a refused drop, and when
  * the drop is not wired.
- * Only the run's own entry is dropped, never a live duplicate another actor enqueued.
+ * Only the run's own entry of its last hand-off is dropped, never a live duplicate another actor enqueued.
  */
 export async function dropHeldMergeEntryForForceStop(
   ctx: AdvanceStepContext,
@@ -511,14 +538,9 @@ export async function dropHeldMergeEntryForForceStop(
   if (!isInputs(inputs)) {
     return inputs;
   }
-  const head12 = gathered.facts.head12;
-  const enqueueKey = head12 === null ? null : laneRunMergeEnqueueKey(record.runId, record.round, head12);
-  if (enqueueKey === null || !enqueueKey.ok) {
-    return WAIT_INCONSISTENT;
-  }
   let mintedId: string | null;
   try {
-    mintedId = await intentMintedIdOf(ctx, enqueueKey.key);
+    mintedId = await lastMergeEnqueueMintedIdOf(ctx, record.runId, record.round, gathered.facts.head12);
   } catch {
     return WAIT; // an unreadable journal waits, as an unreadable queue does
   }

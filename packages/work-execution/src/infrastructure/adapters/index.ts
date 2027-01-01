@@ -161,6 +161,7 @@ export * from "./MergeRecordRepositoryAdapter.adapter.js";
 export * from "./MergeVerificationAdapter.adapter.js";
 export * from "./MutationProofRun.helper.js";
 export * from "./NamedBreakRun.helper.js";
+export * from "./NamedTestRun.helper.js";
 export * from "./NestedCommits.helper.js";
 export * from "./NoopChangeSignalAdapter.adapter.js";
 export * from "./NoopRunTelemetryAdapter.adapter.js";
