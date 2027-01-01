@@ -815,10 +815,36 @@ function decodeNamedBreakEntry(value: unknown): NamedBreakEntry | null {
     : { testTitle: cut(testTitle), verdict: verdict as NamedBreakEntry['verdict'], detail: cut(detail) };
 }
 
+/** True when an array carries nothing beyond its own dense indices and `length`. */
+function hasOnlyArraySchemaKeys(value: unknown, length: number): boolean {
+  let keys: (string | symbol)[];
+  try {
+    keys = Reflect.ownKeys(value as object);
+  } catch {
+    return false;
+  }
+  if (keys.length !== length + 1) {
+    return false;
+  }
+  for (const key of keys) {
+    if (key === 'length') {
+      continue;
+    }
+    if (typeof key !== 'string' || !/^(0|[1-9][0-9]*)$/.test(key)) {
+      return false;
+    }
+    const index = Number(key);
+    if (!Number.isSafeInteger(index) || index < 0 || index >= length) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** The entries of a judged answer: a true array of bounded plain objects, refused from its length first. */
 function decodeNamedBreakEntries(value: unknown): readonly NamedBreakEntry[] | null {
   const items = isProxy(value) ? null : ownArrayItems(value, MAX_NAMED_BREAKS_ANSWER_ENTRIES);
-  if (items === null) {
+  if (items === null || !hasOnlyArraySchemaKeys(value, items.length)) {
     return null;
   }
   const entries: NamedBreakEntry[] = [];

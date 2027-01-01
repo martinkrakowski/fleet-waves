@@ -439,6 +439,10 @@ describe('the tests-on-base report of the router', () => {
       async () => ({ state: 'judged', entries: [{ testTitle: 'x', verdict: 'bogus' }] }),
       async () => ({ state: 'judged', entries: 'not an array' }),
       async () => ({ state: 'judged', entries: [{ testTitle: 'x', verdict: 'proves', extra: 'y' }] }),
+      async () => ({
+        state: 'judged',
+        entries: Object.assign([{ testTitle: 'x', verdict: 'proves' }], { extra: 'y' }),
+      }),
       async () => ({ state: 'not-judged' }),
       async () => 'not an object',
       async () => null,
