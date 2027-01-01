@@ -83,6 +83,7 @@ import {
   AuthorityEventJournalAdapter,
   authorityEventForStop,
   killallStopReportConfirmed,
+  readBoundedDenseArray,
   readKillallStopReportRecord,
   type AuthorityEventSinkPort,
   type ConductorHaltRecord,
@@ -574,6 +575,69 @@ function unconfirmedKillallReport(haltedAtIso: string): KillallStopReportRecord 
   };
 }
 
+export const KILLALL_REPORT_MAX_LANES = 512;
+export const KILLALL_REPORT_MAX_SESSION_RESULTS = 512;
+export const KILLALL_REPORT_MAX_SESSION_RESULTS_TOTAL = 4096;
+
+/** A lane identifier is an opaque name, never an absolute host path. */
+function isPlainKillallIdentifier(value: unknown): boolean {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 256 &&
+    !value.startsWith("/") &&
+    !value.startsWith("\\") &&
+    !/^[A-Za-z]:[\\/]/.test(value)
+  );
+}
+
+/**
+ * Bounds the stop report's collections before validation walks them. The
+ * report comes from the stop agent as an in-process value, not as bounded
+ * request bytes, so its lane and session arrays are capped by descriptor
+ * reads: an oversized or malformed collection reads as an unreadable report.
+ */
+function killallReportCollectionsWithinLimits(payload: unknown): boolean {
+  if (typeof payload !== "object" || payload === null) {
+    return false;
+  }
+  try {
+    const lanes = readBoundedDenseArray(
+      Object.getOwnPropertyDescriptor(payload, "lanes")?.value,
+      KILLALL_REPORT_MAX_LANES,
+    );
+    if (lanes === null) {
+      return false;
+    }
+    let totalSessionResults = 0;
+    for (const lane of lanes.array) {
+      if (typeof lane !== "object" || lane === null) {
+        return false;
+      }
+      if (
+        !isPlainKillallIdentifier(Object.getOwnPropertyDescriptor(lane, "projectId")?.value) ||
+        !isPlainKillallIdentifier(Object.getOwnPropertyDescriptor(lane, "laneId")?.value)
+      ) {
+        return false;
+      }
+      const sessionResults = readBoundedDenseArray(
+        Object.getOwnPropertyDescriptor(lane, "sessionResults")?.value,
+        KILLALL_REPORT_MAX_SESSION_RESULTS,
+      );
+      if (sessionResults === null) {
+        return false;
+      }
+      totalSessionResults += sessionResults.length;
+      if (totalSessionResults > KILLALL_REPORT_MAX_SESSION_RESULTS_TOTAL) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** A thrown stop-agent call is a transport error, never a confirmation. */
 async function callKillallStopAgent(
   stopAgent: KillallStopAgentPort,
@@ -616,7 +680,9 @@ function createKillallHalt(deps: KillallHaltDependencies): KillallHalt {
           ...(auditGap ? { auditGap: true } : {}),
         };
       }
-      const read = readKillallStopReportRecord(agent.payload);
+      const read = killallReportCollectionsWithinLimits(agent.payload)
+        ? readKillallStopReportRecord(agent.payload)
+        : { ok: false as const, error: "KillallStopReport collections exceed limits" };
       if (!read.ok) {
         return {
           marker: "halted",

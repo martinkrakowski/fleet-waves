@@ -27,6 +27,8 @@ import { configureFleetApiRuntime } from "../server/wiring/runtime.js";
 import { configurePresentedTokenResolver } from "../server/wiring/presented-token.js";
 import { setActiveApiToken } from "../server/wiring/token.js";
 import {
+  KILLALL_REPORT_MAX_LANES,
+  KILLALL_REPORT_MAX_SESSION_RESULTS,
   configureWorkComposition,
   workComposition,
 } from "../server/wiring/work/composition.js";
@@ -436,6 +438,15 @@ describe("POST /v1/killall", () => {
       writable: true,
     });
 
+    const lane = {
+      projectId: "fleet-v2",
+      laneId: "lane-1",
+      confirmed: true,
+      unconfirmedReason: null,
+      cleanSweeps: 2,
+      confirmedAtIso: haltedAtIso,
+      sessionResults: [],
+    };
     const payloads: unknown[] = [
       null,
       {},
@@ -446,11 +457,51 @@ describe("POST /v1/killall", () => {
       withProto,
       { ...validReport(haltedAtIso), constructor: {} },
       { ...validReport(haltedAtIso), prototype: {} },
+      { ...validReport(haltedAtIso), lanes: [{ ...lane, projectId: "/home/maker/lane" }] },
+      { ...validReport(haltedAtIso), lanes: [{ ...lane, laneId: "C:\\lanes\\one" }] },
     ];
     for (const candidate of payloads) {
       payload = candidate;
       const response = await postJson({});
       expect(response.status, JSON.stringify(candidate)).toBe(200);
+      expect(resultOf(await envelopeOf(response))).toMatchObject({
+        confirmed: false,
+        report: null,
+        unconfirmedReason: "report-unreadable",
+      });
+    }
+  });
+
+  it("refuses oversized lane and session result collections as unreadable", async () => {
+    let payload: unknown = null;
+    const agent = recordingAgent(async () => ({ ok: true, payload }));
+    configureAgent(agent.port);
+    const haltedAtIso = "2026-12-31T00:00:00.000Z";
+    const confirmedLane = {
+      projectId: "fleet-v2",
+      laneId: "lane-1",
+      confirmed: true,
+      unconfirmedReason: null,
+      cleanSweeps: 2,
+      confirmedAtIso: haltedAtIso,
+      sessionResults: [],
+    };
+    const manyLanes = Array.from({ length: KILLALL_REPORT_MAX_LANES + 1 }, () => confirmedLane);
+    const manySessionResults = Array.from(
+      { length: KILLALL_REPORT_MAX_SESSION_RESULTS + 1 },
+      () => ({ sessionRef: "sess-1", stopped: true }),
+    );
+    const payloads: unknown[] = [
+      { ...validReport(haltedAtIso), lanes: manyLanes },
+      {
+        ...validReport(haltedAtIso),
+        lanes: [{ ...confirmedLane, sessionResults: manySessionResults }],
+      },
+    ];
+    for (const candidate of payloads) {
+      payload = candidate;
+      const response = await postJson({});
+      expect(response.status).toBe(200);
       expect(resultOf(await envelopeOf(response))).toMatchObject({
         confirmed: false,
         report: null,
