@@ -88,7 +88,6 @@ async function runDrop(scenario: Scenario) {
           }),
       runJournal: {
         listForRun: async () => (scenario.journal ?? defaultJournal)(),
-        listForKey: async () => (minted === null ? [] : [{ kind: 'intent', mintedId: minted }]),
       },
     },
   } as unknown as AdvanceStepContext;

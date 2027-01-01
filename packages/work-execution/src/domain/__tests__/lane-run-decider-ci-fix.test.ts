@@ -197,3 +197,27 @@ describe('a run started with one fix round', () => {
     expect(nextLaneRunAction(record(1, 1), ciFix, NOW)).toMatchObject({ kind: 'act', step: 'prepare', round: 2 });
   });
 });
+
+describe('a conflict drop of the merge queue', () => {
+  const open = { state: 'open', head12: HEAD, containsLaneHead: true } as const;
+  const atRound = (round: number) => attemptFact({ round });
+  const watchingCi = (mergeEnqueue: 'dropped-fixable' | 'dropped-conflict'): LaneRunFacts =>
+    facts({ ciQualityUnchangedPass: true, mergeEnqueue });
+  const queueDrop = (mergeEnqueue: 'dropped-fixable' | 'dropped-conflict'): LaneRunFacts =>
+    facts({ state: 'merging', acceptance: 'accepted', preMerge: 'passed', premergePost: 'success', mergeEnqueue, pr: open, attempt: atRound(1) });
+
+  it('a conflict drop with failed CI is decided like a checks drop', () => {
+    expect(nextLaneRunAction(record(2), watchingCi('dropped-conflict'), NOW)).toEqual(
+      nextLaneRunAction(record(2), watchingCi('dropped-fixable'), NOW),
+    );
+    expect(nextLaneRunAction(record(0), { ...watchingCi('dropped-conflict'), attempt: atRound(0) }, NOW)).toEqual(
+      nextLaneRunAction(record(0), { ...watchingCi('dropped-fixable'), attempt: atRound(0) }, NOW),
+    );
+    expect(nextLaneRunAction(record(1), queueDrop('dropped-conflict'), NOW)).toEqual(
+      nextLaneRunAction(record(1), queueDrop('dropped-fixable'), NOW),
+    );
+    expect(nextLaneRunAction(record(1, 1), queueDrop('dropped-conflict'), NOW)).toEqual(
+      nextLaneRunAction(record(1, 1), queueDrop('dropped-fixable'), NOW),
+    );
+  });
+});
