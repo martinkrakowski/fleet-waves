@@ -70,6 +70,7 @@ import {
   pinnedRemoteGitArgv,
 } from './GitClonePinning.helper.js';
 import { recordedFormOfFolder, type LaneFolderRecordSource } from './ReceivedCommitReads.helper.js';
+import { readNestedCommits } from './NestedCommits.helper.js';
 import { hostVerbsOf } from './HostVerbs.helper.js';
 import { noteShadowMismatch, noteVerbFallback } from './PassPhaseRecorder.adapter.js';
 import {
@@ -4657,6 +4658,17 @@ export class WorkspaceAdapter implements WorkspacePort {
     const inProgressResult = await this.readInProgressOperations(executor, worktreePath, true);
     if (inProgressResult.outcome === 'unknown') {
       return inProgressResult;
+    }
+
+    // 9b. Nested repositories with commits that exist nowhere else. A `present`
+    // answer lands in the same list, so every caller keeps the worktree as
+    // busy; `unknown` keeps it too, as the method's own unknown above.
+    const nestedCommits = await readNestedCommits(executor, worktreePath);
+    if (nestedCommits === 'unknown') {
+      return { outcome: 'unknown', reason: 'the nested commit search could not answer' };
+    }
+    if (nestedCommits === 'present') {
+      inProgressResult.operations.push('nested-commits');
     }
 
     // 10. Last activity.
