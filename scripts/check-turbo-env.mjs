@@ -52,6 +52,9 @@ const RUNTIME_ONLY = new Set([
   // Operator-host switch that narrows the balance floor's halt to new model work, read once when the conductor is
   // composed (apps/cli/src/conductor-halt-new-work.ts); a runtime setting, not a build or test input.
   "FLEET_CREDIT_FLOOR_NEW_WORK_ONLY",
+  // Operator-host warning level of the conductor's credit floor, read when the live conductor is built and by the owner
+  // alert tick (apps/cli/src/conductor-wiring.ts, apps/cli/src/alerts.ts); a runtime setting, not a build or test input.
+  "FLEET_CREDIT_WARN_USD",
   // Host agent switch that keeps and delivers the results of lane starts, read once when the pull agent
   // starts (apps/hostd/src/pull-main.ts); a runtime setting, not a build or test input.
   "FLEET_HOSTD_RESULT_OUTBOX",
