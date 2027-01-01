@@ -9,7 +9,7 @@
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
@@ -870,10 +870,20 @@ describe('LaneRunBoardReads robustness', () => {
       } as unknown as LaneRunBoardReadsDependencies['runRepo'],
       readTimeoutMs: 20,
     });
-    const started = Date.now();
-    const result = await h.reads.readBoard({ nowIso: NOW });
-    expect(result).toEqual({ outcome: 'unknown', reason: 'store-unreadable' });
-    expect(Date.now() - started).toBeLessThan(1000);
+    vi.useFakeTimers();
+    try {
+      let settled = false;
+      const reading = h.reads.readBoard({ nowIso: NOW }).finally(() => {
+        settled = true;
+      });
+      await vi.advanceTimersByTimeAsync(19);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toBe(true);
+      expect(await reading).toEqual({ outcome: 'unknown', reason: 'store-unreadable' });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('reports unknown store-unreadable and unknown-schema-version instead of empty lists or not-found when any store throws', async () => {

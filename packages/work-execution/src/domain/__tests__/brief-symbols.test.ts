@@ -81,14 +81,15 @@ describe('briefSymbolsOf', () => {
   });
 
   it('a very long line ends in linear time', () => {
-    const long = 'a'.repeat(120_000);
-    const line = `\`parseHeaders\` ${'`parseHeaders` '.repeat(10_000)}\`${long}\``;
+    const long = 'a'.repeat(240_000);
+    const line = `\`parseHeaders\` ${'`parseHeaders` '.repeat(20_000)}\`${long}\``;
     const started = Date.now();
     const result = briefSymbolsOf(line);
     const elapsed = Date.now() - started;
     expect(result).toEqual(ok(['parseHeaders']));
-    expect(elapsed).toBeLessThan(3_000);
-  });
+    // Takes milliseconds; a line read again for each name takes more than a minute.
+    expect(elapsed).toBeLessThan(10_000);
+  }, 60_000);
 
   it('names no symbol in an empty brief', () => {
     expect(briefSymbolsOf('')).toEqual(ok([]));
