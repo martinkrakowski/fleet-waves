@@ -876,6 +876,26 @@ describe('countedRunsForDay (cut-over certification streak)', () => {
     expect(countedRunsForDay(input)).toEqual(refusedWith('unpaired-log'));
   });
 
+  it('refuses a null-pull-request shell merge event with unpaired-log before the set walk runs', () => {
+    const pair = streakPair(1, 1, 1, 10);
+    const input = countedInputFor([pair], {
+      shell: { events: [pair.shellEvent, shellEvent({ line: 2, atIso: inDayIso(11 * 60), pullRequest: null })], unknownLines: 0 },
+    });
+    expect(countedRunsForDay(input)).toEqual(refusedWith('unpaired-log'));
+  });
+
+  it.each([
+    { pullRequest: null, headOid: HEAD_C },
+    { pullRequest: 9, headOid: null },
+  ])('ignores a chain-base shell merge with a missing pull request or head (%o)', (missing) => {
+    const pair = streakPair(1, 1, 1, 10);
+    const chainMerge = shellEvent({ line: 2, atIso: inDayIso(11 * 60), detailCode: 'chain-base', ...missing });
+    const input = countedInputFor([pair], {
+      shell: { events: [pair.shellEvent, chainMerge], unknownLines: 0 },
+    });
+    expect(countedRunsForDay(input)).toEqual({ ok: true, countedRuns: 1, countedTier2: 0 });
+  });
+
   it('refuses a shell merge on the day with no conducted run with unpaired-log', () => {
     const pair = streakPair(1, 1, 1, 10);
     const input = countedInputFor([pair], { runs: [] });
