@@ -19,6 +19,7 @@ import {
   relativeTimeEitherWay,
 } from "../question-view";
 import { relativeTime } from "../../attempt/live-view";
+import { QuestionAnswerControls } from "./question-answer-controls";
 import styles from "../questions.module.css";
 
 export function QuestionCard({
@@ -47,10 +48,11 @@ export function QuestionCard({
         </p>
       </Banner>
     );
-  } else if (question.state === "open") {
+  } else if (question.doorKind === "two-way" && question.state === "open") {
     doorBlock = (
       <div>
-        <p>Answer with the CLI until the web can (Q5):</p>
+        <QuestionAnswerControls question={question} />
+        <p>Or answer with the CLI:</p>
         {questionIdIsCliSafe(question) ? null : (
           <p>This question id starts with a dash, which the CLI would read as a flag, so no command is shown.</p>
         )}
