@@ -177,6 +177,12 @@ export interface AgyAcknowledgement {
 export interface GateSlotSection {
   readonly path: string;
   readonly slots: number;
+  /**
+   * The absolute folder on that host below which every worktree gets a task
+   * cache of its own. Absent means no cache folder is declared; the root
+   * folder is refused.
+   */
+  readonly cacheRoot?: string;
 }
 
 /**
