@@ -13,6 +13,7 @@ import {
   checkOwnerKeyPathSafety,
   formatOwnerInstallationEdit,
 } from './owner-key.js';
+import { watchedArray } from './__tests__/watched-array.fixtures.js';
 
 /** Canonical base64 of exactly 32 bytes. */
 const VALID_KEY = Buffer.alloc(32, 9).toString('base64');
@@ -104,24 +105,22 @@ describe('checkOwnerKeyPathSafety hostile input', () => {
   });
 
   it('an enormous length (sparse array of length 2**32 - 1, refused before traversal)', () => {
-    const enormous: string[] = new Array(2 ** 32 - 1);
-    const start = process.hrtime.bigint();
-    const result = checkOwnerKeyPathSafety(safeInput({ ancestorGitMarkers: enormous }));
-    const elapsedMs = Number(process.hrtime.bigint() - start) / 1e6;
-    expect(result).toEqual({ ok: false, code: 'too-many-segments' });
-    // Refused before any traversal: far under any traversal time.
-    expect(elapsedMs).toBeLessThan(100);
+    const { array, traversals } = watchedArray(new Array(2 ** 32 - 1));
+    const refused = { ok: false, code: 'too-many-segments' };
+    expect(checkOwnerKeyPathSafety(safeInput({ ancestorGitMarkers: array }))).toEqual(refused);
+    expect(traversals).toEqual([]);
+    expect(checkOwnerKeyPathSafety(safeInput({ ancestorGitMarkers: new Array(2 ** 32 - 1) }))).toEqual(refused);
   });
 
   it('a huge dense array of length MAX_PATH_SEGMENTS + 1 (refused before any key enumeration)', () => {
     const markers = Array.from({ length: MAX_PATH_SEGMENTS + 1 }, () => '/repo/.git');
-    const start = process.hrtime.bigint();
-    const result = checkOwnerKeyPathSafety(safeInput({ ancestorGitMarkers: markers }));
-    const elapsedMs = Number(process.hrtime.bigint() - start) / 1e6;
-    expect(result).toEqual({ ok: false, code: 'too-many-segments' });
+    const { array, traversals } = watchedArray(markers);
+    const refused = { ok: false, code: 'too-many-segments' };
+    expect(checkOwnerKeyPathSafety(safeInput({ ancestorGitMarkers: array }))).toEqual(refused);
     // Refused from the own `length` data descriptor before `Reflect.ownKeys`
-    // enumerates anything: far under any traversal time.
-    expect(elapsedMs).toBeLessThan(100);
+    // enumerates anything.
+    expect(traversals).toEqual([]);
+    expect(checkOwnerKeyPathSafety(safeInput({ ancestorGitMarkers: markers }))).toEqual(refused);
   });
 
   it('a getter on the root (the getter must never run)', () => {
