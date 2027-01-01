@@ -33,7 +33,13 @@ import type { RunnerAvailability } from './types.js';
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 
 /** The review tools the review transport router dispatches (D1A). */
-const REVIEWER_TOOLS: readonly ReviewerTool[] = ['opencode', 'api', 'grok', 'agy'];
+const REVIEWER_TOOLS: ReadonlySet<string> = new Set([
+  'opencode',
+  'api',
+  'grok',
+  'agy',
+  'claude',
+]);
 
 /**
  * Warning recorded in the load result when a v1 file still carries the
@@ -397,8 +403,7 @@ function deriveReviewerSeat(
   if (
     descriptor !== undefined &&
     descriptor.value !== undefined &&
-    (typeof descriptor.value !== 'string' ||
-      !REVIEWER_TOOLS.includes(descriptor.value as ReviewerTool))
+    (typeof descriptor.value !== 'string' || !REVIEWER_TOOLS.has(descriptor.value))
   ) {
     errors.push('reviewer.tool: must be a known review tool');
     return undefined;

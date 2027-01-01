@@ -9,11 +9,13 @@
  * so the window a claim holds cannot live in the record itself. The window is
  * remembered beside the rules in `<stateDir>/stop-when-claims.json`: one lease
  * per claimed rule, naming the rule, the moment the claim was taken and the
- * moment it ends. A rule whose claim carries no lease (a store written before
- * leases existed) is held for the longest window a claim may have, so a retry
- * with a shorter window never takes an active claim over.
+ * moment it ends and a unique token the holder must present to release it. A
+ * rule whose claim carries no lease (a store written before leases existed) is
+ * held for the longest window a claim may have, so a retry with a shorter
+ * window never takes an active claim over.
  */
 
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 
 import type {
@@ -21,7 +23,7 @@ import type {
   StopWhenWriteResult,
 } from '../../application/ports/out/StopWhenRepositoryPort.out-port.js';
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
-import { readExactPlainRecord } from '../../domain/plain-record-reads.js';
+import { readPlainRecordWithOptionalKeys } from '../../domain/plain-record-reads.js';
 import {
   DEFAULT_STOP_WHEN_CLAIM_TTL_MS,
   MAX_STOP_WHEN_CLAIM_TTL_MS,
@@ -47,18 +49,26 @@ const STOP_WHEN_CLAIMS_FILE = 'stop-when-claims.json';
 const STOP_WHEN_MAX_BYTES = 1024 * 1024;
 
 /**
- * One remembered claim: the rule it holds, the moment it was taken and the
- * moment it ends. The lease names the same claim time as the rule, so a lease
- * left behind by an earlier claim never covers a newer one.
+ * One remembered claim: the rule it holds, the moment it was taken, the
+ * moment it ends and the unique token of that claim. The lease names the same
+ * claim time as the rule, so a lease left behind by an earlier claim never
+ * covers a newer one. `token` is optional only for older on-disk leases.
  */
 interface StopWhenClaimLease {
   readonly id: string;
   readonly claimedAtIso: string;
   readonly expiresAtIso: string;
+  readonly token?: string;
 }
 
 const LEASE_KEYS = ['id', 'claimedAtIso', 'expiresAtIso'] as const;
+const LEASE_OPTIONAL_KEYS = ['token'] as const;
 const MAX_LEASE_ID_LENGTH = 128;
+const CLAIM_TOKEN = /^[A-Za-z0-9._-]{1,128}$/;
+
+function isClaimToken(value: unknown): value is string {
+  return typeof value === 'string' && CLAIM_TOKEN.test(value);
+}
 
 export interface StopWhenRepositoryAdapterOptions {
   readonly stateDir: string;
@@ -104,9 +114,9 @@ function withoutNullClaim(record: StopWhenRecord): StopWhenRecord {
   return typeof record.claimedAtIso === 'string' ? record : withoutClaimKey(record);
 }
 
-/** A lease is exact: the rule it holds, the moment it was taken and the moment it ends. */
+/** A lease is exact: the rule it holds, its window and an optional valid token. */
 function parseClaimLease(raw: unknown): StopWhenClaimLease | undefined {
-  const exact = readExactPlainRecord(raw, LEASE_KEYS);
+  const exact = readPlainRecordWithOptionalKeys(raw, LEASE_KEYS, LEASE_OPTIONAL_KEYS);
   if (exact === null) {
     return undefined;
   }
@@ -122,7 +132,15 @@ function parseClaimLease(raw: unknown): StopWhenClaimLease | undefined {
   if (Date.parse(expiresAtIso) <= Date.parse(claimedAtIso)) {
     return undefined;
   }
-  return { id, claimedAtIso, expiresAtIso };
+  if (Object.hasOwn(exact, 'token') && !isClaimToken(exact.token)) {
+    return undefined;
+  }
+  return {
+    id,
+    claimedAtIso,
+    expiresAtIso,
+    ...(Object.hasOwn(exact, 'token') ? { token: exact.token as string } : {}),
+  };
 }
 
 /** The lease of one rule, but only while it still covers the claim the rule carries. */
@@ -181,7 +199,8 @@ function sameLeases(
     (lease, index) =>
       lease.id === right[index]?.id &&
       lease.claimedAtIso === right[index]?.claimedAtIso &&
-      lease.expiresAtIso === right[index]?.expiresAtIso,
+      lease.expiresAtIso === right[index]?.expiresAtIso &&
+      lease.token === right[index]?.token,
   );
 }
 
@@ -269,7 +288,10 @@ export class StopWhenRepositoryAdapter implements StopWhenRepositoryPort {
   }
 
   async list(): Promise<readonly StopWhenRecord[]> {
-    return this.readRecordsFromDisk();
+    const records = await this.readRecordsFromDisk();
+    // Fail closed on a corrupt claims sidecar as well as on corrupt rules.
+    await this.readLeasesFromDisk();
+    return records;
   }
 
   async add(record: StopWhenRecord): Promise<StopWhenWriteResult> {
@@ -322,22 +344,28 @@ export class StopWhenRepositoryAdapter implements StopWhenRepositoryPort {
         return { refusal: 'already-claimed' };
       }
       const expiresAtIso = new Date(nowMs + claimTtlMs).toISOString();
+      const token = randomUUID();
       return {
         updated: { ...current, claimedAtIso: nowIso },
-        leases: [...leases.filter((lease) => lease.id !== id), { id, claimedAtIso: nowIso, expiresAtIso }],
+        leases: [
+          ...leases.filter((lease) => lease.id !== id),
+          { id, claimedAtIso: nowIso, expiresAtIso, token },
+        ],
+        claimToken: token,
       };
     });
   }
 
-  async releaseClaim(id: string, claimedAtIso: string): Promise<StopWhenWriteResult> {
+  async releaseClaim(id: string, claimToken: string): Promise<StopWhenWriteResult> {
     if (this.readOnly) {
       return { outcome: 'refused', reason: 'read-only' };
     }
-    if (!isZonedIsoDateTime(claimedAtIso)) {
+    if (!isClaimToken(claimToken)) {
       return { outcome: 'refused', reason: 'invalid-record' };
     }
     return this.transitionPending(id, (current, leases) => {
-      if (current.claimedAtIso !== claimedAtIso) {
+      const lease = leaseFor(leases, current);
+      if (lease === undefined || lease.token === undefined || lease.token !== claimToken) {
         return { refusal: 'already-claimed' };
       }
       return {
@@ -368,12 +396,11 @@ export class StopWhenRepositoryAdapter implements StopWhenRepositoryPort {
       return { outcome: 'refused', reason: 'invalid-record' };
     }
     return this.transitionPending(id, (current, leases) => {
-      const claimedAtIso = current.claimedAtIso;
-      if (claimedAtIso != null) {
-        // The claim may be cancelled once it is at least the default five-minute
-        // window old, whatever window the claim itself was given.
-        const ageMs = nowIso === undefined ? -1 : Date.parse(nowIso) - Date.parse(claimedAtIso);
-        if (ageMs < DEFAULT_STOP_WHEN_CLAIM_TTL_MS) {
+      if (current.claimedAtIso != null) {
+        if (
+          nowIso === undefined ||
+          !claimMayBeTakenOver(current, leaseFor(leases, current), Date.parse(nowIso))
+        ) {
           return { refusal: 'already-claimed' };
         }
       }
@@ -396,7 +423,11 @@ export class StopWhenRepositoryAdapter implements StopWhenRepositoryPort {
       current: StopWhenRecord,
       leases: readonly StopWhenClaimLease[],
     ) =>
-      | { readonly updated: StopWhenRecord; readonly leases?: readonly StopWhenClaimLease[] }
+      | {
+          readonly updated: StopWhenRecord;
+          readonly leases?: readonly StopWhenClaimLease[];
+          readonly claimToken?: string;
+        }
       | { readonly refusal: 'already-claimed' },
   ): Promise<StopWhenWriteResult> {
     return this.withWriteLock(async () => {
@@ -422,7 +453,11 @@ export class StopWhenRepositoryAdapter implements StopWhenRepositoryPort {
       // longest window instead of the one it was given.
       await this.writeLeases(leasesOf(nextRecords, applied.leases ?? leases), leases);
       await writeJsonAtomically(this.target, nextRecords);
-      return { outcome: 'saved', record: applied.updated };
+      return {
+        outcome: 'saved',
+        record: applied.updated,
+        ...(applied.claimToken !== undefined ? { claimToken: applied.claimToken } : {}),
+      };
     });
   }
 

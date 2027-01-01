@@ -1,3 +1,4 @@
+import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { RunIndependentReviewRequest } from '../../../application/ports/out/IndependentReviewPort.out-port.js';
@@ -971,7 +972,7 @@ describe('ReviewTransportRouter', () => {
       expect(result.result).toBe('pass');
     });
 
-    it('sends a claude seat through the single-turn CLI transport', async () => {
+    it('sends a claude seat through the single-turn CLI transport with explicit env', async () => {
       const model = 'claude-opus-4-6';
       const claudeSeat: ReviewTransportSeat = { id: 'reviewer', tool: 'claude', model, roles: ['reviewer'] };
       const claudeRequest: RunIndependentReviewRequest = { ...CLI_REQUEST, reviewerModel: model };
@@ -987,6 +988,23 @@ describe('ReviewTransportRouter', () => {
       }> = [];
       let ocmCalled = false;
       vi.stubEnv('ANTHROPIC_API_KEY', 'planted');
+      // The environment is defined by the test, not read from the ambient
+      // process env: every allowlisted key is stubbed to a fixed value, so the
+      // sanitized environment the transport receives is exactly `definedEnv`
+      // whatever the lane host exports. `TMPDIR` is pinned to the real temp
+      // directory so the default scratch-dir creation still works.
+      const definedEnv: Record<string, string> = {
+        PATH: '/usr/local/bin:/usr/bin:/bin',
+        HOME: '/home/reviewer',
+        USER: 'reviewer',
+        LOGNAME: 'reviewer',
+        LANG: 'C.UTF-8',
+        LC_ALL: 'C.UTF-8',
+        TMPDIR: tmpdir(),
+      };
+      for (const [key, value] of Object.entries(definedEnv)) {
+        vi.stubEnv(key, value);
+      }
       try {
         const router = createReviewTransportRouter({
           seats: [claudeSeat],
@@ -1036,10 +1054,10 @@ describe('ReviewTransportRouter', () => {
           '--output-format',
           'json',
         ]);
-        expect(recorded[0].env).not.toHaveProperty('ANTHROPIC_API_KEY');
-        for (const key of Object.keys(recorded[0].env ?? {})) {
-          expect(CLI_REVIEWER_ENV_ALLOWLIST).toContain(key);
-        }
+        // The sanitized environment is exactly the defined one: the planted
+        // key variable is absent and every surviving key is allowlisted.
+        expect(recorded[0].env).toEqual(definedEnv);
+        expect(CLI_REVIEWER_ENV_ALLOWLIST).toEqual(Object.keys(definedEnv));
         expect(ocmCalled).toBe(false);
         expect(result.result).toBe('pass');
         expect(result.readOnlyVerified).toBe(true);

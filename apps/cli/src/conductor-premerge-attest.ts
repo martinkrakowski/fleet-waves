@@ -21,7 +21,7 @@
  *
  * Refusals: usage errors (exit 2) on stderr for flag and state-dir problems;
  * typed `{ outcome: 'refused', reason }` documents on stdout with exit 1 for
- * `not-tier-2`, `pull-request-unreadable`, `head-mismatch`, `review-not-passed`, `ci-not-green`,
+ * `not-tier-2`, `pull-request-unreadable`, `head-mismatch`, `merge-conflict`, `review-not-passed`, `ci-not-green`,
  * `no---yes`, `reviewer-unavailable`, `invalid-record` and a rejected
  * receipt write. Exit 0 only when the receipt was recorded.
  */
@@ -345,6 +345,9 @@ async function verifyPullRequestHead(
   }
   if (fieldOf(pullRequestField.value, 'headSha') !== headSha) {
     return { ok: false, refuse: { outcome: 'refused', reason: 'head-mismatch', runId } };
+  }
+  if (fieldOf(pullRequestField.value, 'conflicted') === true) {
+    return { ok: false, refuse: { outcome: 'refused', reason: 'merge-conflict', runId } };
   }
   return { ok: true, value: undefined };
 }
