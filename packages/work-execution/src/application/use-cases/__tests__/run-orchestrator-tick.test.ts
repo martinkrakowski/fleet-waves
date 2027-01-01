@@ -1185,7 +1185,8 @@ describe('RunOrchestratorTickUseCase', () => {
   it('escapes labels in an answer of blank lines without a long scan', async () => {
     const setup = harness({
       models: (calls) => [
-        fakeModel(SEAT_A, () => answered(SEAT_A, answer(`${'\u2028'.repeat(9_000)}${' '.repeat(9_000)}watch-next: x`, keyed())), calls),
+        // The blank lines before a line that is no label are the slow case for a prefix that crosses line ends.
+        fakeModel(SEAT_A, () => answered(SEAT_A, answer(`x${'\n'.repeat(50_000)}x${'\u2028'.repeat(500)}${' '.repeat(5_000)}watch-next: x`, keyed())), calls),
       ],
     });
     const startedMs = performance.now();
@@ -1194,8 +1195,9 @@ describe('RunOrchestratorTickUseCase', () => {
 
     expect(result.outcome).toBe('no-op');
     expect(setup.records[0].reasoning).toContain('watch~next: x');
-    expect(performance.now() - startedMs).toBeLessThan(2_000);
-  });
+    // Takes milliseconds; a prefix that crosses line ends takes more than half a minute.
+    expect(performance.now() - startedMs).toBeLessThan(10_000);
+  }, 60_000);
 
   it('redacts the free texts of a proposal so that the real journal accepts the record', async () => {
     const sample = ['AKIA', '0123456789ABCDEF'].join('');

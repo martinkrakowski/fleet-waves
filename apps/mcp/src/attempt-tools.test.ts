@@ -727,6 +727,7 @@ describe("new read tool names", () => {
       "fleet_seat_next",
       "fleet_seat_assignments",
       "fleet_reaper_finding_list",
+      "fleet_request",
     ]);
   });
 });

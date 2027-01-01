@@ -9,6 +9,8 @@ import { describe, expect, it } from 'vitest';
 
 import type { CommandExecutorPort } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
+import { DEFAULT_LANE_RECEIVE_LIMITS } from '../LaneRepositoryGit.helper.js';
+import { receiveLaneCommitAs } from '../LaneRepositoryReceive.helper.js';
 import {
   git, hashObject, commitFile, looseObject, BRANCH, setup, adapter, withLane, receive, files, cloneState, received,
   StoppingExecutor, forge, type Env,
@@ -456,5 +458,61 @@ describe('the hooks of the clone', () => {
     await adapter().createLaneRepository(env.target);
     expect(await receive(env, commitFile(env.lane, 'work', 'work'))).toEqual({ outcome: 'received' });
     expect(existsSync(marker)).toBe(false);
+  });
+});
+
+/** Every git command of the call runs with the setting that makes git use a bare repository only when the call names it. */
+const bareRepositoryExecutor: CommandExecutorPort = {
+  run: (argv, options) =>
+    new LocalExecutor().run(
+      argv.flatMap((arg) => (arg === 'git' ? ['git', '-c', 'safe.bareRepository=explicit'] : [arg])),
+      options,
+    ),
+};
+
+describe('a receive under safe.bareRepository=explicit', () => {
+  it('git itself refuses a bare repository that is not named', () => {
+    const env = setup();
+    const bare = path.join(env.root, 'store.git');
+    mkdirSync(bare);
+    git(bare, 'init', '-q', '--bare', '-b', 'main');
+    git(bare, 'fetch', '-q', path.join(env.root, 'origin'), 'main:main');
+    const withSetting = (...args: string[]) =>
+      execFileSync('git', ['-C', bare, '-c', 'safe.bareRepository=explicit', ...args], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
+    expect(() => withSetting('rev-parse', 'HEAD')).toThrow();
+    expect(withSetting('--git-dir=.', 'rev-parse', 'HEAD')).toBe(env.base);
+  });
+
+  it('receives a commit when git uses only bare repositories that are named', async () => {
+    const env = await withLane();
+    const head = commitFile(env.lane, 'work', 'work');
+    expect(await adapter(bareRepositoryExecutor).receiveLaneCommit({ ...env.target, commit: head })).toEqual({ outcome: 'received' });
+    expect(received(env)).toBe(head);
+    expect(git(env.clone, 'show', `${BRANCH}:work`)).toBe('work');
+  });
+
+  it('replaces a commit when git uses only bare repositories that are named', async () => {
+    const env = await withLane();
+    const replacedCommit = commitFile(env.lane, 'work', 'work');
+    expect(await adapter(bareRepositoryExecutor).receiveLaneCommit({ ...env.target, commit: replacedCommit })).toEqual({ outcome: 'received' });
+    const newBaseCommit = commitFile(env.clone, 'four', 'four');
+    git(env.lane, 'reset', '-q', '--hard', newBaseCommit);
+    const commit = commitFile(env.lane, 'work', 'work again');
+    expect(await adapter(bareRepositoryExecutor).replaceLaneCommit({
+      ...env.target, runId: 'run-1', replacedCommit, commit, newBaseCommit,
+    })).toEqual({ outcome: 'replaced', archiveRef: `refs/archive/run-1.${replacedCommit.slice(0, 12)}` });
+    expect(received(env)).toBe(commit);
+    expect(git(env.clone, 'rev-parse', `refs/archive/run-1.${replacedCommit.slice(0, 12)}`)).toBe(replacedCommit);
+    expect(git(env.clone, 'for-each-ref', '--format=%(objectname)', 'refs/fleet/lane-base')).toBe(newBaseCommit);
+  });
+
+  it('receives a commit saved beside the branch when git uses only bare repositories that are named', async () => {
+    const env = await withLane();
+    const head = commitFile(env.lane, 'work', 'work');
+    await receiveLaneCommitAs(
+      bareRepositoryExecutor, { ...env.target, commit: head }, 'refs/heads/saved/one', DEFAULT_LANE_RECEIVE_LIMITS,
+    );
+    expect(git(env.clone, 'rev-parse', 'refs/heads/saved/one')).toBe(head);
+    expect(received(env)).toBeNull();
   });
 });
