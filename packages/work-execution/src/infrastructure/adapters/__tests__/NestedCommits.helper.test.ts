@@ -52,6 +52,7 @@ async function origin(): Promise<string> {
   const bare = path.join(root, 'origin.git');
   const source = await repository(root, 'source');
   await git(root, ['init', '-q', '-b', 'main', '--bare', bare]);
+  await git(bare, ['config', 'receive.autogc', 'false']);
   await git(source, ['push', '-q', bare, 'main']);
   return bare;
 }
