@@ -143,17 +143,60 @@ function commandClassOf(serviceContent: string): LegacyTimerCommandClass {
   let execLines = 0;
   let execCommand = '';
   let continued = false;
+  let activeKind: 'none' | 'environment' | 'other' = 'none';
+  let activeText = '';
+  let activeContinued = false;
+
+  const recordExecStart = (line: string): void => {
+    if (!EXEC_START_LINE.test(line)) return;
+    execLines += 1;
+    if (execLines === 1) execCommand = line.slice(line.indexOf('=') + 1).trim();
+  };
+  const finishActive = (): void => {
+    if (activeKind === 'other') {
+      if (activeContinued) continued = true;
+      recordExecStart(activeText);
+    }
+    activeKind = 'none';
+    activeText = '';
+    activeContinued = false;
+  };
+
   for (const rawLine of serviceContent.split('\n')) {
     const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
-    if (COMMENT_LINE.test(line)) continue;
+    if (activeKind === 'none' && COMMENT_LINE.test(line)) continue;
+    const trimmedEnd = line.trimEnd();
+    const continues = trimmedEnd.endsWith('\\');
+    const piece = continues ? trimmedEnd.slice(0, -1) : line;
+
+    if (activeKind === 'environment') {
+      if (!continues) activeKind = 'none';
+      continue;
+    }
+    if (activeKind === 'other') {
+      if (continues) {
+        activeText += ` ${piece}`;
+      } else {
+        activeText += ` ${line}`;
+        finishActive();
+      }
+      continue;
+    }
     // Environment lines and their values are never read or kept.
-    if (ENVIRONMENT_LINE.test(line)) continue;
-    if (line.trimEnd().endsWith('\\')) continued = true;
-    if (EXEC_START_LINE.test(line)) {
-      execLines += 1;
-      if (execLines === 1) execCommand = line.slice(line.indexOf('=') + 1).trim();
+    if (ENVIRONMENT_LINE.test(line)) {
+      if (continues) activeKind = 'environment';
+      continue;
+    }
+    if (continues) {
+      activeKind = 'other';
+      activeText = piece;
+      activeContinued = true;
+    } else {
+      recordExecStart(line);
     }
   }
+  finishActive();
+
   if (continued || execLines !== 1 || execCommand === '') return 'unknown';
   const scriptName = scriptNameOf(execCommand);
   if (scriptName === null) return 'unknown';

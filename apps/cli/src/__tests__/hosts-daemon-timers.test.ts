@@ -283,6 +283,68 @@ describe('classifyLegacyTimerUnits', () => {
     });
   });
 
+  it('treats lines continued after an environment directive as environment data', () => {
+    const units = [
+      {
+        unitName: 'sample-env-continued-directive.timer',
+        serviceContent: [
+          '[Service]',
+          'Environment=SAMPLE_MODE=\\',
+          'ExecStart=/opt/sample/bin/tick.sh',
+        ].join('\n'),
+      },
+      {
+        unitName: 'sample-env-continued-value.timer',
+        serviceContent: [
+          '[Service]',
+          'Environment="SAMPLE_VALUE=\\',
+          'ExecStart=/opt/sample/bin/tick.sh --sample-flag"',
+        ].join('\n'),
+      },
+      {
+        unitName: 'sample-env-then-command.timer',
+        serviceContent: [
+          '[Service]',
+          'Environment=SAMPLE_MODE=\\',
+          'data-without-continuation',
+          'ExecStart=/opt/sample/bin/tick.sh',
+        ].join('\n'),
+      },
+    ];
+    expect(classified(units)).toEqual({
+      ok: true,
+      entries: [
+        {
+          unitName: 'sample-env-continued-directive.timer',
+          commandClass: 'unknown',
+          daemonJob: 'unmapped',
+        },
+        {
+          unitName: 'sample-env-continued-value.timer',
+          commandClass: 'unknown',
+          daemonJob: 'unmapped',
+        },
+        {
+          unitName: 'sample-env-then-command.timer',
+          commandClass: 'train-tick',
+          daemonJob: 'merge-pass',
+        },
+      ],
+      unmappedAttention: [
+        {
+          key: 'legacy-timer-unmapped:sample-env-continued-directive.timer',
+          unitName: 'sample-env-continued-directive.timer',
+          summary: UNMAPPED_SUMMARY,
+        },
+        {
+          key: 'legacy-timer-unmapped:sample-env-continued-value.timer',
+          unitName: 'sample-env-continued-value.timer',
+          summary: UNMAPPED_SUMMARY,
+        },
+      ],
+    });
+  });
+
   it('treats a reserved script name as an unknown command rather than a table entry', () => {
     const units = [
       ...['__proto__', 'constructor', 'prototype'].map((name, index) =>
