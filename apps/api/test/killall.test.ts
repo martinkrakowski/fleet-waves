@@ -4,6 +4,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -19,6 +20,7 @@ import {
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   KillallHaltMarkerAdapter,
+  KillallTrainPauseAdapter,
   type KillallStopAgentPort,
   type KillallStopAgentResult,
 } from "@fleet/work-execution";
@@ -595,6 +597,112 @@ describe("POST /v1/killall", () => {
       unconfirmedReason: "not-confirmed",
     });
     expect((await marker.read()).state).toBe("clear");
+  });
+
+  /** Runs one halt and performs `during` while its stop agent call is pending. */
+  async function haltWhile(
+    during: (haltedAtIso: string) => Promise<void>,
+  ): Promise<KillallResponseResult> {
+    configureAgent(
+      recordingAgent(async (request) => {
+        await during(request.haltedAtIso);
+        return { ok: true, payload: validReport(request.haltedAtIso) };
+      }).port,
+    );
+    const response = await postJson({});
+    expect(response.status).toBe(200);
+    return resultOf(await envelopeOf(response));
+  }
+
+  async function liftAndHaltAgain(haltedAgainAtIso: string): Promise<void> {
+    const marker = new KillallHaltMarkerAdapter({ stateDir: tempDir });
+    const lifted = await marker.set({ halted: false, nowIso: haltedAgainAtIso });
+    const halted = await marker.set({ halted: true, nowIso: haltedAgainAtIso });
+    expect([lifted.outcome, halted.outcome]).toEqual(["changed", "changed"]);
+  }
+
+  it("does not confirm a later halt set while the stop agent runs", async () => {
+    const result = await haltWhile(() => liftAndHaltAgain("2099-01-01T00:00:00.000Z"));
+    expect(result).toMatchObject({ confirmed: false, unconfirmedReason: "not-confirmed" });
+  });
+
+  it("does not confirm a later halt that carries the same time", async () => {
+    const markerPath = join(tempDir, "killall-halt.json");
+    const result = await haltWhile(async (haltedAtIso) => {
+      const before = readFileSync(markerPath, "utf8");
+      await liftAndHaltAgain(haltedAtIso);
+      // Nothing in the stored record tells the two halts apart.
+      expect(readFileSync(markerPath, "utf8")).toBe(before);
+    });
+    expect(result).toMatchObject({ confirmed: false, unconfirmedReason: "not-confirmed" });
+  });
+
+  it("does not confirm when the marker is unreadable or gone after the call", async () => {
+    const markerPath = join(tempDir, "killall-halt.json");
+    const changes: readonly (() => void)[] = [
+      () => writeFileSync(markerPath, "not a record"),
+      () => rmSync(markerPath),
+      () => {
+        rmSync(markerPath);
+        mkdirSync(markerPath);
+      },
+    ];
+    for (const change of changes) {
+      const result = await haltWhile(async () => change());
+      expect(result).toMatchObject({ confirmed: false, unconfirmedReason: "not-confirmed" });
+      rmSync(markerPath, { recursive: true, force: true });
+    }
+  });
+
+  it("does not confirm when the train pause is lifted or set again during the call", async () => {
+    const pause = new KillallTrainPauseAdapter({ stateDir: tempDir });
+    const lifted = await haltWhile(async () => {
+      await pause.set({ paused: false, nowIso: "2099-01-01T00:00:00.000Z" });
+    });
+    expect(lifted).toMatchObject({ confirmed: false, unconfirmedReason: "not-confirmed" });
+
+    const setAgain = await haltWhile(async () => {
+      const nowIso = "2099-01-01T00:00:01.000Z";
+      await pause.set({ paused: false, nowIso });
+      await pause.set({ paused: true, nowIso });
+    });
+    expect(setAgain).toMatchObject({ confirmed: false, unconfirmedReason: "not-confirmed" });
+  });
+
+  it("confirms only the newer halt when a second request meets a replaced one", async () => {
+    const started = deferred();
+    const release = deferred();
+    const agent = recordingAgent(async (request) => {
+      if (agent.calls.length === 1) {
+        started.resolve();
+        await release.promise;
+      }
+      return { ok: true, payload: validReport(request.haltedAtIso) };
+    });
+    configureAgent(agent.port);
+
+    const first = postJson({});
+    await started.promise;
+    await liftAndHaltAgain(agent.calls[0]);
+    const during = await postJson({});
+    expect(during.status).toBe(409);
+    release.resolve();
+    expect(resultOf(await envelopeOf(await first)).confirmed).toBe(false);
+
+    const after = resultOf(await envelopeOf(await postJson({})));
+    expect(after).toMatchObject({ confirmed: true, unconfirmedReason: null });
+    expect(agent.calls).toHaveLength(2);
+  });
+
+  it("confirms a halt that a concurrent repeat left unchanged", async () => {
+    const result = await haltWhile(async () => {
+      const repeat = await new KillallHaltMarkerAdapter({ stateDir: tempDir }).set({
+        halted: true,
+        nowIso: "2099-01-01T00:00:00.000Z",
+      });
+      expect(repeat.outcome).toBe("unchanged");
+    });
+    expect(result).toMatchObject({ confirmed: true, unconfirmedReason: null });
   });
 
   it("answers a second concurrent killall as busy while the first runs", async () => {

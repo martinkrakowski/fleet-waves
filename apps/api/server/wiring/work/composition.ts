@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { constants, promises as fs } from "node:fs";
 import { join, resolve } from "node:path";
 import { types } from "node:util";
 import {
@@ -82,7 +83,10 @@ import {
   type StopAttemptRequest,
   AuthorityEventJournalAdapter,
   authorityEventForStop,
+  inspectRecordListBytes,
   killallStopReportConfirmed,
+  parseKillallHaltMarkerStateRecord,
+  parseKillallTrainPauseStateRecord,
   readBoundedDenseArray,
   readKillallStopReportRecord,
   type AuthorityEventSinkPort,
@@ -538,19 +542,124 @@ async function writeKillallTrainPause(
   }
 }
 
-/**
- * Re-reads the marker after the stop agent answers. The report's halt time
- * identifies the marker record, but an owner lift can clear that record while
- * the agent is running. A clear marker, or a failed read, cannot confirm the
- * halt; an unreadable marker remains a fail-closed halt.
- */
-async function killallMarkerStillHalted(marker: KillallHaltMarkerPort): Promise<boolean> {
+const KILLALL_MARKER_FILE = "killall-halt.json";
+const KILLALL_TRAIN_PAUSE_FILE = "killall-train-pause.json";
+/** Both files hold one record of three short fields; anything longer is foreign. */
+const KILLALL_RECORD_MAX_BYTES = 4096;
+
+interface OpenKillallRecordFile {
+  readonly device: bigint;
+  readonly inode: bigint;
+  readonly bytes: Buffer;
+  close(): Promise<void>;
+}
+
+/** Opens one record file and reads it; null when it is absent, foreign or unreadable. */
+async function openKillallRecordFile(path: string): Promise<OpenKillallRecordFile | null> {
+  let handle: fs.FileHandle | undefined;
   try {
-    const current = await marker.read();
-    return current.state === "halted" || current.state === "unreadable";
+    handle = await fs.open(
+      path,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    const opened = handle;
+    const close = (): Promise<void> => opened.close().catch(() => undefined);
+    const stat = await opened.stat({ bigint: true });
+    const buffer = Buffer.alloc(KILLALL_RECORD_MAX_BYTES + 1);
+    const { bytesRead } = await opened.read(buffer, 0, buffer.length, 0);
+    if (!stat.isFile() || bytesRead > KILLALL_RECORD_MAX_BYTES) {
+      await close();
+      return null;
+    }
+    return {
+      device: stat.dev,
+      inode: stat.ino,
+      bytes: buffer.subarray(0, bytesRead),
+      close,
+    };
   } catch {
-    return false;
+    await handle?.close().catch(() => undefined);
+    return null;
   }
+}
+
+/** One stored record, held open so that it stays recognisable across a long call. */
+interface HeldKillallRecord {
+  /** True only while the path still names the held file with the same bytes. */
+  stillStored(): Promise<boolean>;
+  release(): Promise<void>;
+}
+
+/**
+ * Holds the file that stores a record. The record carries nothing but a time,
+ * so two writes in the same millisecond are equal in content. Every write
+ * renames a new file over the path, though, and the inode of an open file is
+ * never reused: the held file itself therefore identifies exactly one write.
+ * Null when the file does not hold the expected record.
+ */
+async function holdKillallRecord<T>(
+  path: string,
+  parseRecord: (raw: unknown) => T | undefined,
+  isExpected: (record: T) => boolean,
+): Promise<HeldKillallRecord | null> {
+  const held = await openKillallRecordFile(path);
+  if (held === null) {
+    return null;
+  }
+  const inspection = inspectRecordListBytes(held.bytes, parseRecord);
+  const record = inspection.status === "ok" ? inspection.records.at(-1) : undefined;
+  if (record === undefined || !isExpected(record)) {
+    await held.close();
+    return null;
+  }
+  return {
+    stillStored: async () => {
+      const current = await openKillallRecordFile(path);
+      if (current === null) {
+        return false;
+      }
+      await current.close();
+      return (
+        current.device === held.device &&
+        current.inode === held.inode &&
+        current.bytes.equals(held.bytes)
+      );
+    },
+    release: () => held.close(),
+  };
+}
+
+/**
+ * Holds the halt marker and the train pause this request is about to report on.
+ * Taken before the stop agent is asked; a halt or pause that was lifted or set
+ * again since then is no longer the one the agent's report speaks about.
+ */
+async function holdKillallState(
+  stateDir: string,
+  marker: ConductorHaltRecord,
+  train: KillallTrainPauseStoreRecord,
+): Promise<HeldKillallRecord> {
+  const heldMarker = await holdKillallRecord(
+    join(stateDir, KILLALL_MARKER_FILE),
+    parseKillallHaltMarkerStateRecord,
+    (record) => record.halted && record.changedAtIso === marker.changedAtIso,
+  );
+  const heldTrain = await holdKillallRecord(
+    join(stateDir, KILLALL_TRAIN_PAUSE_FILE),
+    parseKillallTrainPauseStateRecord,
+    (record) => record.paused && record.requestedAtIso === train.requestedAtIso,
+  );
+  return {
+    stillStored: async () =>
+      heldMarker !== null &&
+      heldTrain !== null &&
+      (await heldMarker.stillStored()) &&
+      (await heldTrain.stillStored()),
+    release: async () => {
+      await heldMarker?.release();
+      await heldTrain?.release();
+    },
+  };
 }
 
 /**
@@ -671,59 +780,75 @@ interface KillallHaltDependencies {
   readonly auditSink: AuthorityEventSinkPort;
 }
 
+type KillallReportOutcome = Pick<
+  KillallHaltResult,
+  "report" | "confirmed" | "unconfirmedReason"
+>;
+
+/** Reads the agent's answer; only a confirming report asks whether the halt still stands. */
+async function killallReportOutcome(
+  agent: KillallStopAgentResult,
+  haltedAtIso: string,
+  haltStillStands: () => Promise<boolean>,
+): Promise<KillallReportOutcome> {
+  if (!agent.ok) {
+    return {
+      report: unconfirmedKillallReport(haltedAtIso),
+      confirmed: false,
+      unconfirmedReason: agent.reason,
+    };
+  }
+  const read = killallReportCollectionsWithinLimits(agent.payload)
+    ? readKillallStopReportRecord(agent.payload)
+    : { ok: false as const, error: "KillallStopReport collections exceed limits" };
+  if (!read.ok) {
+    return { report: null, confirmed: false, unconfirmedReason: "report-unreadable" };
+  }
+  const report = read.record;
+  if (report.haltedAtIso !== haltedAtIso) {
+    return { report, confirmed: false, unconfirmedReason: "halted-at-mismatch" };
+  }
+  if (!killallStopReportConfirmed(report, haltedAtIso) || !(await haltStillStands())) {
+    return { report, confirmed: false, unconfirmedReason: "not-confirmed" };
+  }
+  return { report, confirmed: true, unconfirmedReason: null };
+}
+
 /**
  * The API killall flow: marker, train pause, stop agent, then the validated
- * report. The marker time is the stop agent's halt identity and the audit
+ * report. The marker time names the halt to the stop agent and is the audit
  * event's idempotency key, so a repeated request keeps the first halt time.
+ * The answer confirms only the very halt that was stored when the agent was
+ * asked.
  */
 function createKillallHalt(deps: KillallHaltDependencies): KillallHalt {
-  const marker = new KillallHaltMarkerAdapter({ stateDir: deps.stateDir });
-  const trainPause = new KillallTrainPauseAdapter({ stateDir: deps.stateDir });
+  const marker = new KillallHaltMarkerAdapter({
+    stateDir: deps.stateDir,
+    fileName: KILLALL_MARKER_FILE,
+  });
+  const trainPause = new KillallTrainPauseAdapter({
+    stateDir: deps.stateDir,
+    fileName: KILLALL_TRAIN_PAUSE_FILE,
+  });
   return {
     halt: async (): Promise<KillallHaltResult> => {
       const markerRecord = await writeKillallHaltMarker(marker);
-      const auditGap = await recordKillallAuthorityEvent(deps.auditSink, markerRecord.changedAtIso);
+      const haltedAtIso = markerRecord.changedAtIso;
+      const auditGap = await recordKillallAuthorityEvent(deps.auditSink, haltedAtIso);
       const train = await writeKillallTrainPause(trainPause);
-      const agent = await callKillallStopAgent(deps.stopAgent, markerRecord.changedAtIso);
-      if (!agent.ok) {
+      const held = await holdKillallState(deps.stateDir, markerRecord, train);
+      try {
+        const agent = await callKillallStopAgent(deps.stopAgent, haltedAtIso);
+        const outcome = await killallReportOutcome(agent, haltedAtIso, held.stillStored);
         return {
           marker: "halted",
           train,
-          report: unconfirmedKillallReport(markerRecord.changedAtIso),
-          confirmed: false,
-          unconfirmedReason: agent.reason,
+          ...outcome,
           ...(auditGap ? { auditGap: true } : {}),
         };
+      } finally {
+        await held.release();
       }
-      const read = killallReportCollectionsWithinLimits(agent.payload)
-        ? readKillallStopReportRecord(agent.payload)
-        : { ok: false as const, error: "KillallStopReport collections exceed limits" };
-      if (!read.ok) {
-        return {
-          marker: "halted",
-          train,
-          report: null,
-          confirmed: false,
-          unconfirmedReason: "report-unreadable",
-          ...(auditGap ? { auditGap: true } : {}),
-        };
-      }
-      const haltedAtMismatch = read.record.haltedAtIso !== markerRecord.changedAtIso;
-      const reportConfirmed =
-        !haltedAtMismatch && killallStopReportConfirmed(read.record, markerRecord.changedAtIso);
-      const confirmed = reportConfirmed && (await killallMarkerStillHalted(marker));
-      let unconfirmedReason: KillallUnconfirmedReason | null = null;
-      if (!confirmed) {
-        unconfirmedReason = haltedAtMismatch ? "halted-at-mismatch" : "not-confirmed";
-      }
-      return {
-        marker: "halted",
-        train,
-        report: read.record,
-        confirmed,
-        unconfirmedReason,
-        ...(auditGap ? { auditGap: true } : {}),
-      };
     },
   };
 }
