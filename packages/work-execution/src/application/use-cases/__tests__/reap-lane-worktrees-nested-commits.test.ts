@@ -67,7 +67,7 @@ function cleanFacts(overrides: Partial<RemovalFacts> = {}): RemovalFacts {
   };
 }
 
-function workOrder(): WorkOrderRecord {
+function workOrder(state: WorkOrderRecord['state'] = 'merged'): WorkOrderRecord {
   return {
     id: 'wo-a',
     projectId: 'project-a',
@@ -78,7 +78,7 @@ function workOrder(): WorkOrderRecord {
     ownedPaths: ['src/example.ts'],
     policyRevision: 'policy-1',
     prerequisiteWorkOrderIds: [],
-    state: 'merged',
+    state,
     revision: 1,
     createdAtIso: NOW,
     updatedAtIso: NOW,
@@ -161,7 +161,9 @@ function harness(
     outcome: 'inspected',
     facts: cleanFacts(),
   }),
+  { merged = true }: { merged?: boolean } = {},
 ): Harness {
+  const terminalState = merged ? 'merged' : 'stopped';
   const inspectCalls: InspectWorktreeForRemovalRequest[] = [];
   const removeCalls: RemoveWorktreeRequest[] = [];
   const archiveCalls: { writeRef: boolean; head: string; runId: string }[] = [];
@@ -186,7 +188,7 @@ function harness(
   const useCase = new ReapLaneWorktreesUseCase({
     workOrderRepo: {
       async findWorkOrderById(id: string) {
-        return id === 'wo-a' ? workOrder() : null;
+        return id === 'wo-a' ? workOrder(terminalState) : null;
       },
     } as Pick<WorkOrderRepositoryPort, 'findWorkOrderById'>,
     attemptRepo: {
@@ -202,7 +204,7 @@ function harness(
     runJournal: {
       async listForRun(runId: string) {
         return runId === RUN_ID
-          ? [laneRunConductEntry('01JB0000000000000000000001', RUN_ID, 'merged', NOW)]
+          ? [laneRunConductEntry('01JB0000000000000000000001', RUN_ID, terminalState, NOW)]
           : [];
       },
     } as Pick<LaneRunJournalPort, 'listForRun'>,
@@ -310,17 +312,24 @@ describe('nested commits as a clean-up refusal reason', () => {
   });
 
   it('keeps the reasons that come before the operations', async () => {
-    const cases: readonly [Partial<RemovalFacts>, string][] = [
-      [{ branch: null }, 'detached'],
-      [{ branch: 'other-branch' }, 'branch-mismatch'],
-      [{ status: { tracked: 1, untracked: 0, unmerged: 0 } }, 'dirty'],
-      [{ locked: true }, 'locked'],
+    const cases: readonly { facts: Partial<RemovalFacts>; reason: string; merged: boolean }[] = [
+      { facts: { branch: null }, reason: 'detached', merged: true },
+      { facts: { branch: 'other-branch' }, reason: 'branch-mismatch', merged: true },
+      {
+        facts: { status: { tracked: 1, untracked: 0, unmerged: 0 } },
+        reason: 'dirty',
+        merged: false,
+      },
+      { facts: { locked: true }, reason: 'locked', merged: true },
     ];
-    for (const [facts, reason] of cases) {
-      const h = harness(() => ({
-        outcome: 'inspected',
-        facts: cleanFacts({ ...facts, inProgressOperations: ['nested-commits'] }),
-      }));
+    for (const { facts, reason, merged } of cases) {
+      const h = harness(
+        () => ({
+          outcome: 'inspected',
+          facts: cleanFacts({ ...facts, inProgressOperations: ['nested-commits'] }),
+        }),
+        { merged },
+      );
       const result = await h.reap();
       expect(result.refused).toEqual([{ runId: RUN_ID, reason }]);
       expect(result.removed).toEqual([]);
