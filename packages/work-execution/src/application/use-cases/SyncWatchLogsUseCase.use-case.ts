@@ -5,23 +5,30 @@
  * One call reads at most four runs, one window of 64 KiB each, and writes
  * every line through the pure watch-log planner, so a secret shape can never
  * reach a watch log unredacted. The use case never fails, parks or holds back
- * a run: an unreadable source, a refused writer and a broken planner are
- * counted, the offset of that run stays where it was, and the next call tries
- * again. Nothing is journalled; the result holds counters only.
+ * a run: every fault is counted, the position of that run stays where it was,
+ * and the next call tries again. Nothing is journalled.
  *
- * The state per run id lives in memory: the session, the byte offset of the
- * lane log, the bytes already charged against the log's cap, the private key
- * context, the tail of the last skipped piece, whether the last answer was
- * overlong and whether a read is still unsettled. A run that leaves the
- * caller's list loses its entry, and a log that exists without an entry means
- * another process wrote it: the log is removed and the copy starts again at
- * zero.
+ * One operation at a time per run. An operation is a sequence of port calls:
+ * measure and remove an old log (first time only), read, append. While it is
+ * open the run is `busy`, and every other call skips the run and counts it
+ * `unsettled`. So no piece is read or appended twice, and nothing can be
+ * started for a run, a new session included, behind a port call that may
+ * still take effect.
  *
- * An entry whose copy is still in flight is never dropped: the run waits for
- * that copy and is skipped meanwhile. A run that left the list while its copy
- * was in flight loses its entry once that copy has settled, so a later call
- * can neither remove the log under the copy that is still appending nor read
- * the same run at the old offset and write it twice.
+ * Every port call is bounded by the time left of the call. One that does not
+ * settle in time leaves the run busy, and the caller gets its answer. What
+ * the late port call then does to the state, at the moment it settles:
+ * - append, `appended`: the position moves past the piece, as if in time;
+ * - append, refused or failed: the position stays, the piece is read again;
+ * - read: the answer is dropped and never written, the position stays;
+ * - size or remove: the run is unknown again, the next call starts over.
+ * A port call that never settles keeps its run busy for the life of this
+ * object: that watch log stops growing, which each call shows in `unsettled`.
+ *
+ * The state lives in memory. A run that leaves the caller's list loses it, at
+ * once or when its open operation ends. A log that exists for an unknown run
+ * was written by another process, or before the run was dropped: its key
+ * context is lost, so it is removed and copied again from zero.
  */
 
 import type { IsProxy } from '@fleet/shared';
@@ -31,6 +38,7 @@ import {
   pemContextAfterOverlongLine,
   planWatchLogAppend,
   WATCH_LINE_DROPPED_SIGN,
+  type WatchLogAppendPlanResult,
 } from '../../domain/watch-log-plan.js';
 import type {
   SyncWatchLogsPort,
@@ -39,12 +47,11 @@ import type {
   SyncWatchLogsRun,
 } from '../ports/in/SyncWatchLogsPort.in-port.js';
 import type {
-  WatchLogReadRequest,
   WatchLogReadResult,
   WatchLogSourcePort,
 } from '../ports/out/WatchLogSourcePort.out-port.js';
 import type {
-  WatchLogSizeResult,
+  WatchLogAppendResult,
   WatchLogWriterPort,
 } from '../ports/out/WatchLogWriterPort.out-port.js';
 
@@ -61,54 +68,54 @@ const READ_BUDGET_MS = 2_000;
 /** The fixed line written in place of a source line that is too long. */
 const DROPPED_SIGN_LINE = `${WATCH_LINE_DROPPED_SIGN}\n`;
 
-/** What one run of one call remembers between the calls. */
+/** What is remembered of one run between the calls. */
 interface RunState {
   sessionId: string;
+  /** The byte position in the lane log up to which everything was handled. */
   offset: number;
+  /** The bytes charged against the cap; they outlive a session. */
   written: number;
+  /** Whether the position is inside a private key block. */
   inPem: boolean;
-  pemTail: string;
-  lastOverlong: boolean;
-  unsettled: boolean;
-  /** The run left the caller's list while its copy was still in flight. */
+  /**
+   * The end of the skipped text when the position is inside a line longer
+   * than a window; null when the position is at the start of a line.
+   */
+  longLineTail: string | null;
+  /** An operation of this run is open; nothing else may be started for it. */
+  busy: boolean;
+  /** The log is known to hold only what this object wrote. */
+  ready: boolean;
+  /** The run left the caller's list while it was busy. */
   forgotten: boolean;
 }
 
-/** The counters one call adds up. */
-interface SyncCounters {
-  synced: number;
-  skippedByCap: number;
-  skippedByDeadline: number;
-  unsettled: number;
-  overlong: number;
-  restarted: number;
-  errors: number;
-  cut: number;
-}
+type SyncCounters = { -readonly [Key in keyof SyncWatchLogsResult]: number };
 
-/** The planned sign line and the state after it, or no sign for this answer. */
-interface SignPlan {
-  readonly text: string;
-  readonly written: number;
-  readonly cut: boolean;
+/** One operation on one run, started by one call. */
+interface Operation {
+  readonly run: SyncWatchLogsRun;
+  readonly state: RunState;
+  readonly deadlineAt: number;
+  readonly counters: SyncCounters;
+  /** A port call did not settle in time; its late settlement ends the operation. */
+  late: boolean;
 }
-
-/** The private key context and skipped tail after one answer. */
-interface PemContext {
-  readonly inPem: boolean;
-  readonly pemTail: string;
-}
-
-type ReadOutcome =
-  | { readonly kind: 'answer'; readonly answer: WatchLogReadResult }
-  | { readonly kind: 'timeout' }
-  | { readonly kind: 'failed' };
 
 type WatchLogOkResult = Extract<WatchLogReadResult, { readonly outcome: 'ok' }>;
+
+/** The text of one append and the position after it. */
+interface PlannedCopy {
+  readonly text: string;
+  readonly hasLines: boolean;
+  readonly cut: boolean;
+  readonly next: Pick<RunState, 'offset' | 'written' | 'inPem' | 'longLineTail'>;
+}
 
 function emptyCounters(): SyncCounters {
   return {
     synced: 0,
+    missing: 0,
     skippedByCap: 0,
     skippedByDeadline: 0,
     unsettled: 0,
@@ -119,12 +126,28 @@ function emptyCounters(): SyncCounters {
   };
 }
 
-/** The next byte offset of a read, or the current one when the source gave none. */
-function safeOffset(value: unknown, fallback: number): number {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
-    return fallback;
+/** The start of a lane log: position zero, outside any line and any key. */
+function rewind(state: RunState): void {
+  state.offset = 0;
+  state.inPem = false;
+  state.longLineTail = null;
+}
+
+/**
+ * The private key context in front of the answer's text. Skipped text is never
+ * written but read for key markers, joined with the end of the piece before
+ * it, so a marker split between two pieces is read whole. When a long line
+ * goes on in the text itself, its first line is joined too, and the context
+ * is open if either reading says so: in doubt the lines are redacted.
+ */
+function contextBefore(state: RunState, answer: WatchLogOkResult): boolean {
+  const passed = `${state.longLineTail ?? ''}${answer.skipped}`;
+  const inPem = pemContextAfterOverlongLine(passed, state.inPem);
+  if (state.longLineTail === null || answer.skipped !== '') {
+    return inPem;
   }
-  return value;
+  const firstLine = answer.text.slice(0, answer.text.indexOf('\n') + 1);
+  return inPem || pemContextAfterOverlongLine(`${passed}${firstLine}`, inPem);
 }
 
 export interface SyncWatchLogsDependencies {
@@ -160,21 +183,20 @@ export class SyncWatchLogsUseCase implements SyncWatchLogsPort {
       return Object.freeze(counters);
     }
     try {
-      const listed = request?.runs;
-      const runs: readonly SyncWatchLogsRun[] = Array.isArray(listed) ? listed : [];
       const deadlineAt = this.now() + CALL_DEADLINE_MS;
-      for (const run of runs.slice(0, MAX_RUNS_PER_CALL)) {
+      for (const run of request.runs.slice(0, MAX_RUNS_PER_CALL)) {
         await this.syncRun(writer, source, run, deadlineAt, counters);
       }
-      this.forgetRunsNotIn(runs);
+      this.forgetRunsNotIn(request.runs);
     } catch {
-      // The port never throws: a failing clock or an unexpected fault leaves
-      // the counters of the work that was done.
+      // The port never throws: a failing clock or a malformed request is counted.
+      counters.errors += 1;
     }
-    return Object.freeze(counters);
+    // A copy: an operation that ends late must not change a returned result.
+    return Object.freeze({ ...counters });
   }
 
-  /** Copies one run: it is read once and its new lines are planned and written. */
+  /** Opens one operation on the run, unless one is open already. */
   private async syncRun(
     writer: WatchLogWriterPort,
     source: WatchLogSourcePort,
@@ -183,320 +205,238 @@ export class SyncWatchLogsUseCase implements SyncWatchLogsPort {
     counters: SyncCounters,
   ): Promise<void> {
     const known = this.states.get(run.runId);
-    if (known !== undefined && known.unsettled) {
+    if (known?.busy) {
       counters.unsettled += 1;
       return;
     }
-    const startedAt = this.now();
-    if (startedAt >= deadlineAt) {
-      counters.skippedByDeadline += 1;
-      return;
-    }
-    const state = known ?? (await this.startRun(writer, run, counters));
-    if (state === null) {
-      return;
-    }
-    // Setup may have consumed the remaining deadline: measure it again before
-    // starting the read, and keep the cached reading only when nothing awaited.
-    const readAt = known === undefined ? this.now() : startedAt;
-    if (readAt >= deadlineAt) {
-      this.settle(run.runId, state);
-      counters.skippedByDeadline += 1;
-      return;
-    }
-    const budget = Math.min(READ_BUDGET_MS, deadlineAt - readAt);
-    this.startSession(state, run.sessionId);
-    state.unsettled = true;
-    const outcome = await this.read(source, run, state.offset, budget, () => {
-      this.settle(run.runId, state);
-    });
-    if (outcome.kind === 'timeout') {
-      counters.unsettled += 1;
-      return;
-    }
-    if (outcome.kind === 'failed') {
-      this.settle(run.runId, state);
-      counters.errors += 1;
-      return;
-    }
-    const answer = outcome.answer;
-    if (answer.outcome === 'none') {
-      this.settle(run.runId, state);
-      return;
-    }
-    if (answer.outcome === 'unavailable') {
-      this.settle(run.runId, state);
-      counters.errors += 1;
-      return;
-    }
-    if (this.states.get(run.runId) !== state) {
-      this.settle(run.runId, state);
-      return;
-    }
-    try {
-      await this.applyAnswer(writer, run.runId, state, answer, counters);
-    } finally {
-      this.settle(run.runId, state);
-    }
-  }
-
-  /**
-   * The state of a run this use case has not seen: a log that exists was
-   * written by another process, so it is removed and the copy starts again.
-   * The entry is claimed before the first await so a concurrent call skips it.
-   */
-  private async startRun(
-    writer: WatchLogWriterPort,
-    run: SyncWatchLogsRun,
-    counters: SyncCounters,
-  ): Promise<RunState | null> {
-    const state: RunState = {
+    const state: RunState = known ?? {
       sessionId: run.sessionId,
       offset: 0,
       written: 0,
       inPem: false,
-      pemTail: '',
-      lastOverlong: false,
-      unsettled: true,
+      longLineTail: null,
+      busy: true,
+      ready: false,
       forgotten: false,
     };
+    // Claimed before the first await, so that no other call can come between.
+    state.busy = true;
     this.states.set(run.runId, state);
-    let size: WatchLogSizeResult;
+    const operation: Operation = { run, state, deadlineAt, counters, late: false };
     try {
-      size = await writer.size(run.runId);
+      await this.copyRun(writer, source, operation);
     } catch {
-      this.dropPending(run.runId, state);
+      counters.errors += 1;
+    } finally {
+      if (!operation.late) {
+        this.release(operation);
+      }
+    }
+  }
+
+  /** Ends the operation. An entry that is forgotten or not ready goes with it. */
+  private release({ run, state }: Operation): void {
+    state.busy = false;
+    if (state.forgotten || !state.ready) {
+      this.states.delete(run.runId);
+    }
+  }
+
+  /**
+   * One port call, bounded by the time left. Null when there is no value to go
+   * on with: no time was left and nothing was started, the port call failed,
+   * or it is still open. An open one keeps the run busy until it settles;
+   * `onLate` then sees its value before the run is released.
+   */
+  private async bounded<T>(
+    operation: Operation,
+    limitMs: number,
+    start: () => Promise<T>,
+    onLate?: (value: T) => void,
+  ): Promise<T | null> {
+    const { counters } = operation;
+    const budget = Math.min(limitMs, operation.deadlineAt - this.now());
+    if (!(budget > 0)) {
+      counters.skippedByDeadline += 1;
+      return null;
+    }
+    const pending = (async () => ({ value: await start() }))().catch(() => null);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<'timeout'>((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), budget);
+    });
+    const first = await Promise.race([pending, timeout]);
+    clearTimeout(timer);
+    if (first === 'timeout') {
+      operation.late = true;
+      counters.unsettled += 1;
+      void pending
+        .then((settled) => settled !== null && onLate?.(settled.value))
+        .catch(() => undefined)
+        .then(() => this.release(operation));
+      return null;
+    }
+    if (first === null) {
       counters.errors += 1;
       return null;
     }
-    if (size.outcome === 'refused') {
-      this.dropPending(run.runId, state);
+    return first.value;
+  }
+
+  /** The port calls of one operation, in order; the first without a value ends it. */
+  private async copyRun(
+    writer: WatchLogWriterPort,
+    source: WatchLogSourcePort,
+    operation: Operation,
+  ): Promise<void> {
+    const { run, state, counters } = operation;
+    if (!state.ready && !(await this.prepareLog(writer, operation))) {
+      return;
+    }
+    if (state.sessionId !== run.sessionId) {
+      state.sessionId = run.sessionId;
+      rewind(state);
+    }
+    const { runId, host, worktreePath, sessionId } = run;
+    const { offset } = state;
+    const answer = await this.bounded(operation, READ_BUDGET_MS, () =>
+      source.readNew({ runId, host, worktreePath, sessionId, offset, maxBytes: READ_WINDOW_BYTES }),
+    );
+    if (answer === null) {
+      return;
+    }
+    if (answer.outcome === 'none') {
+      // A log that appears later is a new one and is read from its start.
+      counters.missing += 1;
+      rewind(state);
+      return;
+    }
+    if (answer.outcome !== 'ok') {
       counters.errors += 1;
-      return null;
+      return;
+    }
+    const copy = this.planAnswer(operation, answer);
+    if (copy !== null) {
+      await this.writeCopy(writer, operation, copy);
+    }
+  }
+
+  /** Makes sure that an unknown run starts with no log. */
+  private async prepareLog(writer: WatchLogWriterPort, operation: Operation): Promise<boolean> {
+    const { run, state, counters } = operation;
+    const size = await this.bounded(operation, CALL_DEADLINE_MS, () => writer.size(run.runId));
+    if (size === null) {
+      return false;
     }
     if (size.outcome === 'ok') {
-      if (!(await this.remove(writer, run.runId))) {
-        this.dropPending(run.runId, state);
-        counters.errors += 1;
-        return null;
+      const removed = await this.bounded(operation, CALL_DEADLINE_MS, () =>
+        writer.removeForRun(run.runId),
+      );
+      if (removed === null) {
+        return false;
       }
-      counters.restarted += 1;
+      state.ready = removed.outcome !== 'refused';
+      counters.restarted += state.ready ? 1 : 0;
+    } else {
+      state.ready = size.outcome === 'absent';
     }
-    return state;
+    counters.errors += state.ready ? 0 : 1;
+    return state.ready;
   }
 
-  /** Removes an entry, keeping any newer entry that replaced it. */
-  private dropPending(runId: string, state: RunState): void {
-    if (this.states.get(runId) === state) {
-      this.states.delete(runId);
-    }
-  }
-
-  /**
-   * Marks one run as settled. A run that left the caller's list while its
-   * copy was in flight loses its entry now: the copy has written its lines,
-   * so a later call may start the run again without racing that copy.
-   */
-  private settle(runId: string, state: RunState): void {
-    state.unsettled = false;
-    if (state.forgotten) {
-      this.dropPending(runId, state);
-    }
-  }
-
-  /** A new lane session starts a new log at zero but keeps the bytes charged. */
-  private startSession(state: RunState, sessionId: string): void {
-    if (state.sessionId === sessionId) {
-      return;
-    }
-    state.sessionId = sessionId;
-    state.offset = 0;
-    state.inPem = false;
-    state.pemTail = '';
-    state.lastOverlong = false;
-  }
-
-  /** One read of one window, bounded by its budget. */
-  private async read(
-    source: WatchLogSourcePort,
-    run: SyncWatchLogsRun,
-    offset: number,
-    budgetMs: number,
-    onSettled: () => void,
-  ): Promise<ReadOutcome> {
-    const request: WatchLogReadRequest = {
-      runId: run.runId,
-      host: run.host,
-      worktreePath: run.worktreePath,
-      sessionId: run.sessionId,
-      offset,
-      maxBytes: READ_WINDOW_BYTES,
-    };
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const pending = Promise.resolve(source.readNew(request));
-      pending.catch(() => {
-        // The race consumes the rejection; this keeps a late failure from being unhandled.
-      });
-      const bounded = new Promise<'timeout'>((resolve) => {
-        timer = setTimeout(() => resolve('timeout'), budgetMs);
-      });
-      const answer = await Promise.race([pending, bounded]);
-      if (answer === 'timeout') {
-        // The read is still open: the run waits for it and is skipped meanwhile.
-        pending.then(onSettled, onSettled);
-        return { kind: 'timeout' };
-      }
-      return { kind: 'answer', answer };
-    } catch {
-      return { kind: 'failed' };
-    } finally {
-      if (timer !== undefined) {
-        clearTimeout(timer);
-      }
-    }
-  }
-
-  /**
-   * Plans the new lines of one answer and writes them in one append. The sign
-   * of an overlong line is planned beside the text, both inside the cap, and
-   * the offset and state move only after the append succeeded.
-   */
-  private async applyAnswer(
-    writer: WatchLogWriterPort,
-    runId: string,
-    state: RunState,
-    answer: WatchLogOkResult,
-    counters: SyncCounters,
-  ): Promise<void> {
-    const nextOffset = answer.reset ? 0 : safeOffset(answer.nextOffset, state.offset);
-    const context = this.contextAfter(state, answer);
-    if (answer.overlong) {
-      counters.overlong += 1;
-    }
-    const sign = this.planSign(state, answer);
-    if (sign === null) {
-      counters.errors += 1;
-      return;
-    }
-    const plan = planWatchLogAppend(
-      {
-        chunk: answer.text,
-        inPem: context.inPem,
-        written: sign.written,
-        capBytes: LOG_CAP_BYTES,
-      },
-      this.isProxy,
-    );
-    if (!plan.ok) {
-      counters.errors += 1;
-      return;
-    }
-    const appendText = `${sign.text}${plan.appendText}`;
-    const cut = sign.cut || plan.cut;
-    if (appendText !== '' && !(await this.append(writer, runId, appendText))) {
-      counters.errors += 1;
-      return;
-    }
-    if (appendText !== '' && plan.appendText !== '') {
-      counters.synced += 1;
-    }
-    if (cut) {
-      counters.cut += 1;
-      if (appendText === '') {
-        counters.skippedByCap += 1;
-      }
-    }
-    state.offset = nextOffset;
-    state.written = plan.written;
-    state.inPem = plan.inPem;
-    state.pemTail = context.pemTail;
-    state.lastOverlong = answer.overlong;
-  }
-
-  /**
-   * The private key context of the lines after the answer: a reset opens it
-   * again, and the text the source moved past is read for the header of a key
-   * even though it is never written. Successive skipped pieces are joined
-   * with the tail of the previous piece so a marker split across them is read
-   * whole.
-   */
-  private contextAfter(state: RunState, answer: WatchLogOkResult): PemContext {
-    const opened = answer.reset ? false : state.inPem;
-    const priorTail = answer.reset ? '' : state.pemTail;
-    if (typeof answer.skipped !== 'string' || answer.skipped === '') {
-      return { inPem: opened, pemTail: '' };
-    }
-    const combined = `${priorTail}${answer.skipped}`;
-    return {
-      inPem: pemContextAfterOverlongLine(combined, opened),
-      pemTail: combined.slice(-PEM_CONTEXT_OVERLAP_CHARS),
-    };
-  }
-
-  /**
-   * The planned sign line that stands in place of a source line longer than a
-   * window. Null when planning refused it: the answer is then left for the
-   * next call.
-   */
-  private planSign(state: RunState, answer: WatchLogOkResult): SignPlan | null {
-    const previousOverlong = answer.reset ? false : state.lastOverlong;
-    if (!answer.overlong || previousOverlong) {
-      return { text: '', written: state.written, cut: false };
-    }
-    const plan = planWatchLogAppend(
-      {
-        chunk: DROPPED_SIGN_LINE,
-        inPem: false,
-        written: state.written,
-        capBytes: LOG_CAP_BYTES,
-      },
-      this.isProxy,
-    );
-    if (!plan.ok) {
+  /** What to write for one answer; null when there is nothing to write or to move past. */
+  private planAnswer({ state, counters }: Operation, answer: WatchLogOkResult): PlannedCopy | null {
+    if (answer.reset) {
+      rewind(state);
       return null;
     }
-    return { text: plan.appendText, written: plan.written, cut: plan.cut };
-  }
-
-  /** One append; a refusal and a fault are the same failure here. */
-  private async append(writer: WatchLogWriterPort, runId: string, text: string): Promise<boolean> {
-    try {
-      const result = await writer.append(runId, text);
-      return result.outcome === 'appended';
-    } catch {
-      return false;
+    if (answer.misaligned && state.longLineTail === null) {
+      // The position was at the start of a line, so this is another file whose
+      // key context is unknown: nothing of it is written, it is read from zero.
+      counters.errors += 1;
+      rewind(state);
+      return null;
     }
-  }
-
-  /** One removal; a refusal and a fault are the same failure here. */
-  private async remove(writer: WatchLogWriterPort, runId: string): Promise<boolean> {
-    try {
-      const result = await writer.removeForRun(runId);
-      return result.outcome !== 'refused';
-    } catch {
-      return false;
+    const { nextOffset, text, skipped } = answer;
+    if (nextOffset === state.offset && text === '' && skipped === '') {
+      // No whole line yet. A long line stays open, with the end of its text.
+      return null;
     }
+    if (!Number.isSafeInteger(nextOffset) || nextOffset <= state.offset) {
+      counters.errors += 1;
+      return null;
+    }
+    counters.overlong += answer.overlong ? 1 : 0;
+    // One sign per long line, written with the first piece of it.
+    const signLine = answer.overlong && state.longLineTail === null ? DROPPED_SIGN_LINE : '';
+    const sign = this.plan(signLine, false, state.written);
+    const lines = sign.ok ? this.plan(text, contextBefore(state, answer), sign.written) : sign;
+    if (!sign.ok || !lines.ok) {
+      counters.errors += 1;
+      return null;
+    }
+    const passed = `${state.longLineTail ?? ''}${skipped}`;
+    return {
+      text: `${sign.appendText}${lines.appendText}`,
+      hasLines: lines.appendText !== '',
+      cut: sign.cut || lines.cut,
+      next: {
+        offset: nextOffset,
+        written: lines.written,
+        inPem: lines.inPem,
+        longLineTail: answer.overlong ? passed.slice(-PEM_CONTEXT_OVERLAP_CHARS) : null,
+      },
+    };
   }
 
-  /**
-   * The entries of the runs that left the caller's list are dropped. An entry
-   * whose copy is still in flight stays until that copy settles: dropping it
-   * now would let a later call start the same run again while the copy is
-   * still appending, and the two would race over the same log.
-   */
+  private plan(chunk: string, inPem: boolean, written: number): WatchLogAppendPlanResult {
+    return planWatchLogAppend({ chunk, inPem, written, capBytes: LOG_CAP_BYTES }, this.isProxy);
+  }
+
+  /** One append; the position moves only when the writer says it was made, in time or late. */
+  private async writeCopy(
+    writer: WatchLogWriterPort,
+    operation: Operation,
+    copy: PlannedCopy,
+  ): Promise<void> {
+    const { run, state, counters } = operation;
+    if (copy.text !== '') {
+      const settle = (result: WatchLogAppendResult): boolean => {
+        const appended = result.outcome === 'appended';
+        if (appended) {
+          Object.assign(state, copy.next);
+        }
+        return appended;
+      };
+      const result = await this.bounded(
+        operation,
+        CALL_DEADLINE_MS,
+        () => writer.append(run.runId, copy.text),
+        settle,
+      );
+      if (result === null) {
+        return;
+      }
+      if (!settle(result)) {
+        counters.errors += 1;
+        return;
+      }
+    } else {
+      Object.assign(state, copy.next);
+    }
+    counters.synced += copy.hasLines ? 1 : 0;
+    counters.cut += copy.cut ? 1 : 0;
+    counters.skippedByCap += copy.cut && copy.text === '' ? 1 : 0;
+  }
+
+  /** Drops the runs that left the caller's list; a busy one goes when it is released. */
   private forgetRunsNotIn(runs: readonly SyncWatchLogsRun[]): void {
     const live = new Set(runs.map((run) => run.runId));
     for (const [runId, state] of [...this.states.entries()]) {
-      if (live.has(runId)) {
-        state.forgotten = false;
-        continue;
+      state.forgotten = !live.has(runId);
+      if (state.forgotten && !state.busy) {
+        this.states.delete(runId);
       }
-      if (state.unsettled) {
-        state.forgotten = true;
-        continue;
-      }
-      this.states.delete(runId);
     }
   }
 }

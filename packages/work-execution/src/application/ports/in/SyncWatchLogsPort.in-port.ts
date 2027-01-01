@@ -27,17 +27,19 @@ export interface SyncWatchLogsRequest {
 export interface SyncWatchLogsResult {
   /** The runs whose new lines were written to their watch log. */
   readonly synced: number;
+  /** The runs whose lane log does not exist: not an error, but not an empty log either. */
+  readonly missing: number;
   /** The runs whose copy was skipped because the log had reached its cap. */
   readonly skippedByCap: number;
-  /** The runs whose read was not started because the call's deadline had passed. */
+  /** The runs whose next step was not started because the call's deadline had passed. */
   readonly skippedByDeadline: number;
-  /** The runs whose read had not settled. */
+  /** The runs with a read or write that had not settled, started by this call or an earlier one. */
   readonly unsettled: number;
   /** The answers the source reported as overlong. */
   readonly overlong: number;
   /** The runs whose watch log was removed because the process had restarted. */
   readonly restarted: number;
-  /** The source, writer and planner failures of this call. */
+  /** The source, writer and planner failures of this call; one that settles late is not counted. */
   readonly errors: number;
   /** The copies that reached the log's byte cap. */
   readonly cut: number;

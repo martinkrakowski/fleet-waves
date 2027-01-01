@@ -1,8 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import type {
-  SyncWatchLogsRun,
-} from '../../ports/in/SyncWatchLogsPort.in-port.js';
+import type { SyncWatchLogsRun } from '../../ports/in/SyncWatchLogsPort.in-port.js';
 import type {
   WatchLogReadRequest,
   WatchLogReadResult,
@@ -29,6 +27,7 @@ const WORKTREE = '/srv/fleet/worktrees/run-1';
 const SESSION = 'ses_2f7a';
 const NO_COUNTERS = {
   synced: 0,
+  missing: 0,
   skippedByCap: 0,
   skippedByDeadline: 0,
   unsettled: 0,
@@ -58,26 +57,6 @@ function okAnswer(text: string, overrides: Partial<OkAnswer> = {}): OkAnswer {
   };
 }
 
-/** A clock that moves by a fixed step on every reading. */
-function steppingClock(stepMs: number): () => number {
-  let now = 0;
-  return () => {
-    const reading = now;
-    now += stepMs;
-    return reading;
-  };
-}
-
-/** A clock that returns the given readings in order, then repeats the last. */
-function sequenceClock(values: readonly number[]): () => number {
-  let index = 0;
-  return () => {
-    const value = values[Math.min(index, values.length - 1)] ?? 0;
-    index += 1;
-    return value;
-  };
-}
-
 class FakeSource implements WatchLogSourcePort {
   readonly reads: WatchLogReadRequest[] = [];
 
@@ -103,12 +82,16 @@ class FakeSource implements WatchLogSourcePort {
 }
 
 interface WriterOptions {
-  readonly size?: (runId: string) => WatchLogSizeResult | Error;
+  readonly size?: (
+    runId: string,
+  ) => WatchLogSizeResult | Error | Promise<WatchLogSizeResult>;
   readonly append?: (
     runId: string,
     text: string,
   ) => WatchLogAppendResult | Error | Promise<WatchLogAppendResult | Error>;
-  readonly remove?: (runId: string) => WatchLogRemoveResult | Error;
+  readonly remove?: (
+    runId: string,
+  ) => WatchLogRemoveResult | Error | Promise<WatchLogRemoveResult>;
 }
 
 class FakeWriter implements WatchLogWriterPort {
@@ -135,7 +118,7 @@ class FakeWriter implements WatchLogWriterPort {
 
   async size(runId: string): Promise<WatchLogSizeResult> {
     this.sizes.push(runId);
-    const answer = this.options.size?.(runId);
+    const answer = await this.options.size?.(runId);
     if (answer instanceof Error) {
       throw answer;
     }
@@ -148,7 +131,7 @@ class FakeWriter implements WatchLogWriterPort {
 
   async removeForRun(runId: string): Promise<WatchLogRemoveResult> {
     this.removals.push(runId);
-    const answer = this.options.remove?.(runId);
+    const answer = await this.options.remove?.(runId);
     if (answer instanceof Error) {
       throw answer;
     }
@@ -159,6 +142,19 @@ class FakeWriter implements WatchLogWriterPort {
     return { outcome: 'removed' };
   }
 }
+
+/** A source that gives the answers in order, then repeats the last. */
+function scriptedSource(answers: readonly WatchLogReadResult[]): FakeSource {
+  return new FakeSource((_request, call) => answers[Math.min(call, answers.length - 1)]!);
+}
+
+/** All text in the order it was written. */
+function writtenText(writer: FakeWriter): string {
+  return writer.appends.map((entry) => entry.text).join('');
+}
+
+const KEY_HEADER = '-----' + 'BEGIN RSA ' + 'PRIVATE KEY' + '-----';
+const KEY_BODY = 'MIIEowIBAAKCAQEAx7' + 'Q'.repeat(40);
 
 /** A source that answers with one more line for every read of a run. */
 function growingSource(): FakeSource {
@@ -199,7 +195,16 @@ function writerWithHeldAppend(heldAt = 1): {
   return { writer, appendStarted, release: () => releaseAppend?.() };
 }
 
+/** Lets every settled promise run its handlers, without any time passing. */
+async function flush(): Promise<void> {
+  await vi.advanceTimersByTimeAsync(0);
+}
+
 describe('SyncWatchLogsUseCase', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it('copies new lane output through the planner and the writer for each running run', async () => {
     const source = new FakeSource(() => okAnswer('the lane says hello\n'));
     const writer = new FakeWriter();
@@ -270,16 +275,30 @@ describe('SyncWatchLogsUseCase', () => {
   });
 
   it('treats a missing lane log as nothing to copy', async () => {
-    const source = new FakeSource(() => ({ outcome: 'none' }));
+    const source = scriptedSource([
+      okAnswer('before\n'),
+      { outcome: 'none' },
+      okAnswer('a new log\n'),
+    ]);
     const writer = new FakeWriter();
     const useCase = new SyncWatchLogsUseCase({ source, writer, nowMs: () => 0 });
 
-    const result = await useCase.syncWatchLogs({ runs: [run(RUN_ID)] });
+    await useCase.syncWatchLogs({ runs: [run()] });
+    const result = await useCase.syncWatchLogs({ runs: [run()] });
+    expect(result).toEqual({ ...NO_COUNTERS, missing: 1 });
+    expect(writtenText(writer)).toBe('before\n');
 
-    expect(result.errors).toBe(0);
-    expect(result.synced).toBe(0);
-    expect(writer.appends).toEqual([]);
-    expect(source.reads).toHaveLength(1);
+    // A log that appears later is read from its start.
+    await useCase.syncWatchLogs({ runs: [run()] });
+    expect(source.reads.map((read) => read.offset)).toEqual([0, 7, 0]);
+    expect(writtenText(writer)).toBe('before\na new log\n');
+  });
+
+  it('tells an empty lane log from a missing one', async () => {
+    const source = scriptedSource([okAnswer('')]);
+    const useCase = new SyncWatchLogsUseCase({ source, writer: new FakeWriter(), nowMs: () => 0 });
+
+    expect(await useCase.syncWatchLogs({ runs: [run()] })).toEqual(NO_COUNTERS);
   });
 
   it('does nothing without an injected writer and source', async () => {
@@ -303,9 +322,15 @@ describe('SyncWatchLogsUseCase', () => {
   });
 
   it('stops starting reads after the deadline and counts the skipped runs', async () => {
+    let now = 0;
     const source = new FakeSource(() => okAnswer('hello\n'));
-    const writer = new FakeWriter();
-    const useCase = new SyncWatchLogsUseCase({ source, writer, nowMs: steppingClock(600) });
+    const writer = new FakeWriter({
+      append: () => {
+        now += 1600;
+        return { outcome: 'appended', bytes: 6 };
+      },
+    });
+    const useCase = new SyncWatchLogsUseCase({ source, writer, nowMs: () => now });
 
     const result = await useCase.syncWatchLogs({
       runs: [run(RUN_ID), run(SECOND_RUN_ID), run(THIRD_RUN_ID), run(FOURTH_RUN_ID)],
@@ -346,24 +371,22 @@ describe('SyncWatchLogsUseCase', () => {
 
     await useCase.syncWatchLogs({ runs: [run(RUN_ID)] });
 
-    const written = writer.appends.map((entry) => entry.text).join('');
+    const written = writtenText(writer);
     expect(written).toContain('the lane printed');
     expect(written).toContain('[REDACTED:github-token]');
     expect(written).not.toContain(token);
   });
 
   it('keeps key lines redacted after a header in skipped text', async () => {
-    const header = '-----' + 'BEGIN RSA ' + 'PRIVATE KEY' + '-----';
-    const body = 'MIIEowIBAAKCAQEAx7' + 'Q'.repeat(40);
-    const source = new FakeSource(() => okAnswer(`${body}\n`, { skipped: header }));
+    const source = new FakeSource(() => okAnswer(`${KEY_BODY}\n`, { skipped: KEY_HEADER }));
     const writer = new FakeWriter();
     const useCase = new SyncWatchLogsUseCase({ source, writer, nowMs: () => 0 });
 
     await useCase.syncWatchLogs({ runs: [run(RUN_ID)] });
 
-    const written = writer.appends.map((entry) => entry.text).join('');
+    const written = writtenText(writer);
     expect(written).toContain('[REDACTED:private-key-body]');
-    expect(written).not.toContain(body);
+    expect(written).not.toContain(KEY_BODY);
   });
 
   it('starts a new session of the same run at zero', async () => {
@@ -406,12 +429,7 @@ describe('SyncWatchLogsUseCase', () => {
       okAnswer('', { skipped: 'y'.repeat(64), nextOffset: 128, overlong: true }),
       okAnswer('the line after it\n', { nextOffset: 144 }),
     ];
-    let call = 0;
-    const source = new FakeSource(() => {
-      const answer = answers[Math.min(call, answers.length - 1)];
-      call += 1;
-      return answer;
-    });
+    const source = scriptedSource(answers);
     const writer = new FakeWriter();
     const useCase = new SyncWatchLogsUseCase({ source, writer, nowMs: () => 0 });
 
@@ -426,50 +444,6 @@ describe('SyncWatchLogsUseCase', () => {
     ]);
     expect(results.reduce((sum, result) => sum + result.overlong, 0)).toBe(2);
     expect(results[2].synced).toBe(1);
-  });
-
-  it('skips a run whose read has not settled', async () => {
-    const source = new FakeSource(() => new Promise<WatchLogReadResult>(() => {}));
-    const writer = new FakeWriter();
-    const useCase = new SyncWatchLogsUseCase({
-      source,
-      writer,
-      nowMs: sequenceClock([0, 1000, 2999]),
-    });
-
-    const first = await useCase.syncWatchLogs({ runs: [run(RUN_ID)] });
-    expect(first.unsettled).toBe(1);
-    expect(first.errors).toBe(0);
-
-    const second = await useCase.syncWatchLogs({ runs: [run(RUN_ID)] });
-    expect(second.unsettled).toBe(1);
-    expect(source.reads).toHaveLength(1);
-  });
-
-  it('keeps key lines redacted after a header split across skipped pieces', async () => {
-    const header = '-----' + 'BEGIN RSA ' + 'PRIVATE KEY' + '-----';
-    const body = 'MIIEowIBAAKCAQEAx7' + 'Q'.repeat(40);
-    const answers: OkAnswer[] = [
-      okAnswer('', { skipped: header.slice(0, 20), nextOffset: 20, overlong: true }),
-      okAnswer('', { skipped: header.slice(20), nextOffset: header.length, overlong: true }),
-      okAnswer(`${body}\n`, { nextOffset: header.length + body.length + 1 }),
-    ];
-    let call = 0;
-    const source = new FakeSource(() => {
-      const answer = answers[Math.min(call, answers.length - 1)];
-      call += 1;
-      return answer;
-    });
-    const writer = new FakeWriter();
-    const useCase = new SyncWatchLogsUseCase({ source, writer, nowMs: () => 0 });
-
-    for (let round = 0; round < answers.length; round += 1) {
-      await useCase.syncWatchLogs({ runs: [run(RUN_ID)] });
-    }
-
-    const written = writer.appends.map((entry) => entry.text).join('');
-    expect(written).toContain('[REDACTED:private-key-body]');
-    expect(written).not.toContain(body);
   });
 
   it('lets one concurrent call read a run while the other counts it unsettled', async () => {
@@ -510,26 +484,18 @@ describe('SyncWatchLogsUseCase', () => {
 
   it('skips a read when setup consumes the remaining deadline', async () => {
     let now = 1000;
-    let sizeCalls = 0;
-    const writer: WatchLogWriterPort = {
-      async append() {
-        return { outcome: 'appended', bytes: 0 };
-      },
-      async size() {
-        sizeCalls += 1;
+    const writer = new FakeWriter({
+      size: () => {
         now = 4000;
         return { outcome: 'absent' };
       },
-      async removeForRun() {
-        return { outcome: 'absent' };
-      },
-    };
+    });
     const source = new FakeSource(() => okAnswer('hello\n'));
     const useCase = new SyncWatchLogsUseCase({ source, writer, nowMs: () => now });
 
     const result = await useCase.syncWatchLogs({ runs: [run(RUN_ID)] });
 
-    expect(sizeCalls).toBe(1);
+    expect(writer.sizes).toHaveLength(1);
     expect(source.reads).toEqual([]);
     expect(result.skippedByDeadline).toBe(1);
     expect(result.errors).toBe(0);
@@ -556,12 +522,7 @@ describe('SyncWatchLogsUseCase', () => {
       okAnswer('unterminated', { skipped: 'x'.repeat(64), nextOffset: 64, overlong: true }),
       okAnswer('ok\n', { skipped: 'x'.repeat(64), nextOffset: 70, overlong: true }),
     ];
-    let call = 0;
-    const source = new FakeSource(() => {
-      const answer = answers[Math.min(call, answers.length - 1)];
-      call += 1;
-      return answer;
-    });
+    const source = scriptedSource(answers);
     const writer = new FakeWriter();
     const useCase = new SyncWatchLogsUseCase({ source, writer, nowMs: () => 0 });
 
@@ -607,28 +568,6 @@ describe('SyncWatchLogsUseCase', () => {
     expect(source.reads.map((read) => read.offset)).toEqual([0, 6, 13]);
   });
 
-  it('does not copy a run twice while an earlier copy is appending', async () => {
-    const source = growingSource();
-    const { writer, appendStarted, release } = writerWithHeldAppend(2);
-    const useCase = new SyncWatchLogsUseCase({ source, writer, nowMs: () => 0 });
-
-    await useCase.syncWatchLogs({ runs: [run(RUN_ID)] });
-
-    const inFlight = useCase.syncWatchLogs({ runs: [run(RUN_ID)] });
-    await appendStarted;
-
-    const duringAppend = await useCase.syncWatchLogs({ runs: [run(RUN_ID)] });
-    expect(duringAppend.unsettled).toBe(1);
-    expect(duringAppend.synced).toBe(0);
-    expect(source.reads).toHaveLength(2);
-    expect(writer.appends.map((entry) => entry.text)).toEqual(['first\n']);
-
-    release();
-    const finished = await inFlight;
-    expect(finished.synced).toBe(1);
-    expect(writer.appends.map((entry) => entry.text)).toEqual(['first\n', 'second\n']);
-  });
-
   it('does not write the same lane output twice when a call omits a run whose first copy is in flight', async () => {
     const source = growingSource();
     const { writer, appendStarted, release } = writerWithHeldAppend(1);
@@ -672,5 +611,195 @@ describe('SyncWatchLogsUseCase', () => {
     expect(after.restarted).toBe(1);
     expect(writer.removals).toEqual([RUN_ID]);
     expect(source.reads.map((read) => read.offset)).toEqual([0, 6, 0]);
+  });
+
+  it('keeps key lines redacted after a header split across skipped pieces with an empty read between', async () => {
+    const source = scriptedSource([
+      okAnswer('', { skipped: KEY_HEADER.slice(0, 20), nextOffset: 20, overlong: true }),
+      okAnswer('', { nextOffset: 20, misaligned: true }),
+      okAnswer(`${KEY_BODY}\n`, {
+        skipped: `${KEY_HEADER.slice(20)}\n`,
+        nextOffset: 200,
+        misaligned: true,
+      }),
+      okAnswer(`${KEY_BODY}\n`, { nextOffset: 300 }),
+    ]);
+    const writer = new FakeWriter();
+    const useCase = new SyncWatchLogsUseCase({ source, writer, nowMs: () => 0 });
+
+    for (let round = 0; round < 4; round += 1) {
+      await useCase.syncWatchLogs({ runs: [run()] });
+    }
+
+    expect(writtenText(writer)).toBe(
+      '[watch line dropped: too long]\n' + '[REDACTED:private-key-body]\n'.repeat(2),
+    );
+  });
+
+  it('keeps key lines redacted when a split header ends in the text itself', async () => {
+    const source = scriptedSource([
+      okAnswer('', { skipped: KEY_HEADER.slice(0, 20), nextOffset: 20, overlong: true }),
+      okAnswer(`${KEY_HEADER.slice(20)}\n${KEY_BODY}\n`, { nextOffset: 200 }),
+    ]);
+    const writer = new FakeWriter();
+    const useCase = new SyncWatchLogsUseCase({ source, writer, nowMs: () => 0 });
+
+    await useCase.syncWatchLogs({ runs: [run()] });
+    await useCase.syncWatchLogs({ runs: [run()] });
+
+    expect(writtenText(writer)).toContain('[REDACTED:private-key-body]');
+    expect(writtenText(writer)).not.toContain(KEY_BODY);
+  });
+
+  it('writes nothing of an unexpectedly misaligned answer and reads from zero', async () => {
+    const source = scriptedSource([
+      okAnswer('first\n'),
+      okAnswer(`${KEY_BODY}\n`, { skipped: 'rest\n', nextOffset: 90, misaligned: true }),
+      okAnswer(`${KEY_HEADER}\n${KEY_BODY}\n`),
+    ]);
+    const writer = new FakeWriter();
+    const useCase = new SyncWatchLogsUseCase({ source, writer, nowMs: () => 0 });
+
+    await useCase.syncWatchLogs({ runs: [run()] });
+    const replaced = await useCase.syncWatchLogs({ runs: [run()] });
+    await useCase.syncWatchLogs({ runs: [run()] });
+
+    expect(replaced).toEqual({ ...NO_COUNTERS, errors: 1 });
+    expect(source.reads.map((read) => read.offset)).toEqual([0, 6, 0]);
+    expect(writtenText(writer)).not.toContain(KEY_BODY);
+  });
+
+  it('starts a new session outside the key block and the long line of the old one', async () => {
+    const source = scriptedSource([
+      okAnswer('', { skipped: `${KEY_HEADER}abc`, nextOffset: 40, overlong: true }),
+      okAnswer('plain\n'),
+    ]);
+    const writer = new FakeWriter();
+    const useCase = new SyncWatchLogsUseCase({ source, writer, nowMs: () => 0 });
+
+    await useCase.syncWatchLogs({ runs: [run(RUN_ID, 'ses_first')] });
+    await useCase.syncWatchLogs({ runs: [run(RUN_ID, 'ses_second')] });
+
+    expect(writtenText(writer)).toBe('[watch line dropped: too long]\nplain\n');
+  });
+
+  it('keeps the dropped sign inside the cap of the log', async () => {
+    const cap = 2_097_152;
+    const block = `${'lane '.repeat(204)}abc\n`.repeat(256);
+    const answers = Array.from({ length: 8 }, (_unused, index) =>
+      okAnswer(index === 7 ? block.slice(30) : block, { nextOffset: index + 1 }),
+    );
+    const long = { skipped: 'x'.repeat(64), overlong: true };
+    const source = scriptedSource([
+      ...answers,
+      okAnswer('', { ...long, nextOffset: 9 }),
+      okAnswer('', { ...long, nextOffset: 10 }),
+    ]);
+    const writer = new FakeWriter();
+    const useCase = new SyncWatchLogsUseCase({ source, writer, nowMs: () => 0 });
+
+    for (let round = 0; round < answers.length; round += 1) {
+      await useCase.syncWatchLogs({ runs: [run()] });
+    }
+    expect(writtenText(writer)).toHaveLength(cap - 30);
+    expect((await useCase.syncWatchLogs({ runs: [run()] })).cut).toBe(1);
+    expect((await useCase.syncWatchLogs({ runs: [run()] })).errors).toBe(0);
+
+    expect(writer.appends.slice(8).map((entry) => entry.text)).toEqual([
+      '[watch log cut: size limit]\n',
+    ]);
+    expect(writtenText(writer).length).toBeLessThanOrEqual(cap);
+  });
+
+  it.each(['size', 'remove', 'read', 'append'] as const)(
+    'returns at the deadline when %s never settles and starts nothing more for that run',
+    async (hanging) => {
+      vi.useFakeTimers();
+      let started = 0;
+      const hang = (): Promise<never> => {
+        started += 1;
+        return new Promise<never>(() => {});
+      };
+      const source = hanging === 'read' ? new FakeSource(hang) : growingSource();
+      const writer = new FakeWriter({
+        size: () => (hanging === 'size' ? hang() : { outcome: 'ok', size: 5 }),
+        ...(hanging === 'remove' ? { remove: hang } : {}),
+        ...(hanging === 'append' ? { append: hang } : {}),
+      });
+      const useCase = new SyncWatchLogsUseCase({ source, writer });
+
+      const first = useCase.syncWatchLogs({ runs: [run()] });
+      await vi.advanceTimersByTimeAsync(3000);
+      expect((await first).unsettled).toBe(1);
+
+      const reads = source.reads.length;
+      const next = await useCase.syncWatchLogs({ runs: [run(RUN_ID, 'ses_second')] });
+      expect(next).toEqual({ ...NO_COUNTERS, unsettled: 1 });
+      expect(started).toBe(1);
+      expect(source.reads).toHaveLength(reads);
+    },
+  );
+
+  it.each([
+    { late: 'appended', offsets: [0, 6], text: 'first\nsecond\n' },
+    { late: 'refused', offsets: [0, 0], text: 'first\n' },
+  ] as const)(
+    'goes on from the right position after a late append was $late',
+    async ({ late, offsets, text }) => {
+      vi.useFakeTimers();
+      const held: ((result: WatchLogAppendResult) => void)[] = [];
+      const source = growingSource();
+      const writer = new FakeWriter({
+        append: () =>
+          held.length === 0
+            ? new Promise<WatchLogAppendResult>((resolve) => held.push(resolve))
+            : { outcome: 'appended', bytes: 6 },
+      });
+      const useCase = new SyncWatchLogsUseCase({ source, writer });
+
+      const first = useCase.syncWatchLogs({ runs: [run()] });
+      await vi.advanceTimersByTimeAsync(3000);
+      const result = await first;
+      held[0]?.(
+        late === 'appended'
+          ? { outcome: 'appended', bytes: 6 }
+          : { outcome: 'refused', reason: 'io-error' },
+      );
+      await flush();
+      await useCase.syncWatchLogs({ runs: [run()] });
+
+      expect(result).toEqual({ ...NO_COUNTERS, unsettled: 1 });
+      expect(source.reads.map((read) => read.offset)).toEqual(offsets);
+      expect(writtenText(writer)).toBe(text);
+      expect(writer.removals).toEqual([]);
+    },
+  );
+
+  it('never writes the answer of a read that settled late', async () => {
+    vi.useFakeTimers();
+    let answerLate: ((answer: WatchLogReadResult) => void) | undefined;
+    const source = new FakeSource((_request, call) =>
+      call === 0
+        ? new Promise<WatchLogReadResult>((resolve) => {
+            answerLate = resolve;
+          })
+        : okAnswer('new session\n'),
+    );
+    const writer = new FakeWriter();
+    const useCase = new SyncWatchLogsUseCase({ source, writer });
+
+    const first = useCase.syncWatchLogs({ runs: [run(RUN_ID, 'ses_first')] });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect((await first).unsettled).toBe(1);
+    // Omitted while the read is open: the run stays known until it settles.
+    await useCase.syncWatchLogs({ runs: [] });
+    expect((await useCase.syncWatchLogs({ runs: [run()] })).unsettled).toBe(1);
+
+    answerLate?.(okAnswer('old session\n'));
+    await flush();
+    expect(writer.appends).toEqual([]);
+    await useCase.syncWatchLogs({ runs: [run(RUN_ID, 'ses_second')] });
+    expect(writtenText(writer)).toBe('new session\n');
+    expect(writer.sizes).toHaveLength(1);
   });
 });
