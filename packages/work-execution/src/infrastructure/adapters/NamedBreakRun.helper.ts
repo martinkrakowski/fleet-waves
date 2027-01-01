@@ -162,10 +162,11 @@ rm -rf -- "$left" && rm -f -- "$1/private"
  * common git directory, gate-slot path, slots, break count, inner script, most
  * bytes of reports to keep, and the private folder a dead job of this key
  * left, if any. It works from `/`, first sweeps the private folders that dead
- * jobs of other keys left, records its own private folder, takes one host-wide
- * lock and one gate slot, bounds the inner work to 1500 seconds from the
- * moment the slot is taken, and writes one result word by rename. A stopped or
- * crashed job leaves no word on purpose: the next call runs it again.
+ * jobs of other keys left, examining at most 64 other key records in one job,
+ * then records its own private folder, takes one host-wide lock and one gate
+ * slot, bounds the inner work to 1500 seconds from the moment the slot is
+ * taken, and writes one result word by rename. A stopped or crashed job leaves
+ * no word on purpose: the next call runs it again.
  */
 const NAMED_BREAK_OUTER_SCRIPT = STATE_ROOT_SH + ABS_PATH_SH + TMP_BASE_SH + String.raw`root=$state/fleet-v2/named-breaks
 dir=$root/$1-$2
@@ -177,14 +178,14 @@ if ours "${"$"}9"; then
   tmp=$9
   cleanup
 fi
-n=0
+scanned=0
 for key in "$root"/*-*; do
-  [ "$n" -lt 64 ] || break
+  [ "$scanned" -lt 64 ] || break
   [ "$key" != "$dir" ] || continue
   [ -f "$key/private" ] || continue
+  scanned=$((scanned + 1))
   flock -n "$key.lock" sh -c '` + SWEEP_ONE_SH + String.raw`' fleet-sweep-one "$key" "$tmpbase" || continue
   [ ! -f "$key/private" ] || continue
-  n=$((n + 1))
 done
 tmp=$(mktemp -d "$tmpbase/fleet-named-breaks.XXXXXX") || end setup-failed
 printf '%s\n' "$tmp" > "$dir/private.tmp" && mv -f -- "$dir/private.tmp" "$dir/private" || end setup-failed

@@ -444,24 +444,30 @@ describe('NamedBreakRun.helper', () => {
     expect(await leftovers(h)).toEqual([]);
   }, 20_000);
 
-  it('reaches a dead folder that comes after many finished records', async () => {
+  it('sweeps no more than 64 other keys in one job', async () => {
     const h = makeHarness();
-    for (let i = 0; i < 70; i += 1) {
-      const finished = otherKey(h, String(i).padStart(40, '0'), 'a'.repeat(64));
-      writeFileSync(join(finished, 'word'), 'done\n');
-      const gone = `fleet-named-breaks.gone${String(i).padStart(2, '0')}`;
-      writeFileSync(join(finished, 'private'), `${join(h.gateTmp, gone)}\n`);
-    }
-    const deadFolder = join(h.gateTmp, 'fleet-named-breaks.dead02');
-    mkdirSync(deadFolder, { recursive: true });
-    writeFileSync(join(deadFolder, 'left-behind'), 'x');
-    const dead = otherKey(h, 'f'.repeat(40), 'e'.repeat(64));
-    writeFileSync(join(dead, 'private'), `${deadFolder}\n`);
+    const records = Array.from({ length: 65 }, (_, index) => {
+      const head = `${'0'.repeat(38)}${String(index).padStart(2, '0')}`;
+      const folder = join(h.gateTmp, `fleet-named-breaks.key${String(index).padStart(3, '0')}`);
+      const key = otherKey(h, head, String(index).padStart(64, '0'));
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(join(key, 'private'), `${folder}\n`);
+      return { folder, key };
+    });
     const read = h.reader();
     expect(await read()).toEqual(RUNNING);
     expect(await ended(read)).toEqual({ state: 'judged', entries: [PROVES] });
-    expect(existsSync(deadFolder)).toBe(false);
-    expect(existsSync(join(dead, 'private'))).toBe(false);
+    expect(records.slice(0, 64).every(({ folder }) => !existsSync(folder))).toBe(true);
+    expect(records.slice(0, 64).every(({ key }) => !existsSync(join(key, 'private')))).toBe(true);
+    const capped = records[64]!;
+    expect(existsSync(capped.folder)).toBe(true);
+    expect(existsSync(join(capped.key, 'private'))).toBe(true);
+    // A later job sweeps the record that this job's cap left behind.
+    const later = h.reader(briefOf(BREAK), h.executor, [...OWNED_PATHS, 'packages/demo']);
+    expect(await later()).toEqual(RUNNING);
+    expect(await ended(later)).toEqual({ state: 'judged', entries: [PROVES] });
+    expect(existsSync(capped.folder)).toBe(false);
+    expect(existsSync(join(capped.key, 'private'))).toBe(false);
   }, 20_000);
 
   it('deletes no folder that another record names outside its own pattern', async () => {
