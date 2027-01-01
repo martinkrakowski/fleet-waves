@@ -64,7 +64,7 @@ export interface ForgeSection {
 }
 
 /** The review tools the review transport router dispatches (D1A). */
-export type ReviewerTool = 'opencode' | 'api' | 'grok' | 'agy';
+export type ReviewerTool = 'opencode' | 'api' | 'grok' | 'agy' | 'claude';
 
 /** The `reviewer` section. */
 export interface ReviewerSection {

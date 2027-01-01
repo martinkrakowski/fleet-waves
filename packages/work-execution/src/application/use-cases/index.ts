@@ -31,6 +31,7 @@ export * from "./CompareScorecardUseCase.use-case.js";
 export * from "./CompareShadowTickUseCase.use-case.js";
 export * from "./conductor-driver-lease-keeper.js";
 export * from "./conductor-driver-lease-renewal.js";
+export * from "./credit-balance-warning.js";
 export * from "./DecideShadowMergeUseCase.use-case.js";
 export * from "./DeclareLaneActivityUseCase.use-case.js";
 export * from "./DiagnoseInvariantFailureUseCase.use-case.js";

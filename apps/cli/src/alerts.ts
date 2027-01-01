@@ -9,7 +9,8 @@
  * halt marker always; the merge train with `FLEET_TRAIN_STATE`; the release job
  * with `FLEET_ALERTS_RELEASE_RESULT_FILE`; the orchestrator with
  * `FLEET_ALERTS_AGY_EXPECTED_ON=1` and `FLEET_ALERTS_AGY_ACTIVITY_PATH`. An
- * unset source is not watched, and `status` says which ones are.
+ * unset source is not watched, and `status` says which ones are. The conductor's own credit halt is reported as
+ * a problem of its own with `FLEET_CREDIT_WARN_USD`, the setting that also gives the conductor its warning level.
  *
  * Exit codes: 0 completed or disabled, 1 refused or unreadable, 2 usage error.
  * No endpoint, token path, token value or free-form stored text is ever printed.
@@ -57,7 +58,8 @@ const UNREADABLE: OwnerAlertSignalReadResult = {
 const PARK_KIND = 'conductor-park';
 const STALL_KIND = 'conductor-stall';
 const PREMERGE_WAIT_KIND = 'conductor-premerge-wait';
-const CREDIT_LOW_KIND = 'invariant-doctor-inv4';
+const CREDIT_LOW_KINDS: ReadonlySet<string> = new Set(['invariant-doctor-inv4', 'credit-warning-low']);
+const CREDIT_HALT_KINDS: ReadonlySet<string> = new Set(['credit-floor-halted', 'credit-floor-config-invalid']);
 const REVIEWER_SILENT_KIND = 'invariant-doctor-inv25';
 const FAILURE_KIND = 'alert-delivery-failing';
 const DEFAULT_PROJECT_ID = 'fleet-v2';
@@ -174,12 +176,13 @@ function ageMinutesAt(ms: number, nowMs: number): number {
 }
 
 /** Fold the closed set of open rows into the owner-alert signals, with one age per stopped run. */
-function signalsOf(rows: readonly OpenRow[], nowMs: number): OwnerAlertSignals {
+function signalsOf(rows: readonly OpenRow[], nowMs: number, watchCreditHalt: boolean): OwnerAlertSignals {
   const parkAges = new Map<string, number>();
   const stallAges = new Map<string, number>();
   let signoffCount = 0;
   let signoffOldest = 0;
-  let creditLow = false;
+  const creditLow = rows.some((row) => CREDIT_LOW_KINDS.has(row.kind));
+  const creditHalted = watchCreditHalt && rows.some((row) => CREDIT_HALT_KINDS.has(row.kind));
   let reviewerSilent = false;
   for (const row of rows) {
     if (row.kind === PARK_KIND && row.subjectKind === 'run') {
@@ -189,8 +192,6 @@ function signalsOf(rows: readonly OpenRow[], nowMs: number): OwnerAlertSignals {
     } else if (row.kind === PREMERGE_WAIT_KIND) {
       signoffCount += 1;
       signoffOldest = Math.max(signoffOldest, ageMinutesAt(row.lastMs, nowMs));
-    } else if (row.kind === CREDIT_LOW_KIND) {
-      creditLow = true;
     } else if (row.kind === REVIEWER_SILENT_KIND) {
       reviewerSilent = true;
     }
@@ -200,6 +201,7 @@ function signalsOf(rows: readonly OpenRow[], nowMs: number): OwnerAlertSignals {
   if (runsStopped !== undefined) signals.runsStopped = runsStopped;
   if (signoffCount > 0) signals.signoffWaiting = { count: signoffCount, oldestAgeMinutes: signoffOldest };
   if (creditLow) signals.creditLow = true;
+  if (creditHalted) signals.creditHalted = true;
   if (reviewerSilent) signals.reviewerSilent = true;
   return signals;
 }
@@ -225,7 +227,7 @@ function runAgesOf(parks: ReadonlyMap<string, number>, stalls: Map<string, numbe
 }
 
 /** The attention-item signal reader: an unreadable or oversized store is never clear. */
-export function attentionSignalReader(repo: AttentionItemRepositoryPort): OwnerAlertSignalPort {
+export function attentionSignalReader(repo: AttentionItemRepositoryPort, watchCreditHalt = false): OwnerAlertSignalPort {
   return {
     async readSignals(nowIso: string): Promise<OwnerAlertSignalReadResult> {
       try {
@@ -238,7 +240,7 @@ export function attentionSignalReader(repo: AttentionItemRepositoryPort): OwnerA
           if (entry === null) return UNREADABLE;
           parsed.push(entry);
         }
-        return { outcome: 'ok', signals: signalsOf(parsed, Date.parse(nowIso)) };
+        return { outcome: 'ok', signals: signalsOf(parsed, Date.parse(nowIso), watchCreditHalt) };
       } catch {
         return UNREADABLE;
       }
@@ -351,7 +353,7 @@ async function tickCommand(io: CliIo, json: boolean, options: AlertsCliOptions):
   const projectId = projectIdOf(env);
   const useCase = new SendOwnerAlertsUseCase({
     stateStore,
-    signalReader: combinedSignalReader(attentionSignalReader(itemRepo), (atIso) =>
+    signalReader: combinedSignalReader(attentionSignalReader(itemRepo, envValue(env, 'FLEET_CREDIT_WARN_USD') !== undefined), (atIso) =>
       (options.readLiveness ?? readOwnerAlertLivenessSignals)({ stateDir, nowIso: atIso, ...livenessSettings(env) })),
     delivery: composeDelivery(ntfy, options),
     newClaimId: newUlid,
