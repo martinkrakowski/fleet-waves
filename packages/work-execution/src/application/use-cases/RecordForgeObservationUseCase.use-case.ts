@@ -344,9 +344,9 @@ function storedMergeIsFinal(
   stored: ForgeObservationRecord | null,
   read: ForgeObservationPullRequestRecord,
 ): boolean {
-  if (stored === null || stored.outcome !== 'read') return false;
+  if (stored?.outcome !== 'read') return false;
   const previous = stored.pullRequests.find((entry) => entry.number === read.number);
-  if (previous === undefined || previous.state !== 'merged') return false;
+  if (previous?.state !== 'merged') return false;
   return read.state === 'open' || read.state === 'closed';
 }
 
@@ -395,7 +395,7 @@ function foldedPullRequests(
   stored: ForgeObservationRecord | null,
   read: ForgeObservationPullRequestRecord,
 ): readonly ForgeObservationPullRequestRecord[] {
-  if (stored === null || stored.outcome !== 'read') return [read];
+  if (stored?.outcome !== 'read') return [read];
   const previous = stored.pullRequests.find((entry) => entry.number === read.number);
   if (previous === undefined) return [...stored.pullRequests, read];
   const folded: ForgeObservationPullRequestRecord = {
@@ -528,6 +528,59 @@ async function saveMerge(
   return false;
 }
 
+function pullRequestsToSend(
+  pullRequests: readonly ForgeObservationPullRequestRecord[],
+  mergedRecorded: ReadonlySet<number>,
+): Set<number> {
+  const sent = new Set<number>();
+  for (const { number, state } of pullRequests) {
+    if (state !== 'merged' || mergedRecorded.has(number)) sent.add(number);
+  }
+  return sent;
+}
+
+async function sendOwnerItemStates(
+  deps: RecordForgeObservationDependencies,
+  target: Target,
+  states: readonly ForgeObservationPullRequestRecord[],
+  sent: ReadonlySet<number>,
+  observedAtIso: string,
+  durableMerges: Set<number>,
+  account: SyncAccount,
+): Promise<void> {
+  for (const pullRequest of states) {
+    const { number, state } = pullRequest;
+    if (!sent.has(number)) continue;
+    if (state === 'merged' && !durableMerges.has(number)) {
+      const saved = await saveMerge(deps, target, pullRequest, observedAtIso, account);
+      if (!saved) continue;
+      durableMerges.add(number);
+    }
+    await updateOwnerItem(deps, target, number, state, observedAtIso, account);
+  }
+}
+
+type NextObservation =
+  | { readonly outcome: 'newer'; readonly observation: ForgeObservationRecord }
+  | { readonly outcome: 'done' }
+  | { readonly outcome: 'superseded' };
+
+async function nextStoredObservation(
+  deps: RecordForgeObservationDependencies,
+  target: Target,
+  observedAtIso: string,
+): Promise<NextObservation> {
+  let stored: ForgeObservationRecord | null;
+  try {
+    stored = await deps.observations.findObservation(target.projectId, target.repository);
+  } catch {
+    return { outcome: 'superseded' };
+  }
+  if (stored === null || stored.readAtIso <= observedAtIso) return { outcome: 'done' };
+  if (stored.outcome !== 'read') return { outcome: 'superseded' };
+  return { outcome: 'newer', observation: stored };
+}
+
 /**
  * Tells the owner items each observed open, closed or recorded merged state, then reads the stored
  * observation again. A newer one means another sync ran in between and may have written before this
@@ -542,35 +595,18 @@ async function updateOwnerItems(
   account: SyncAccount,
   mergedRecorded: ReadonlySet<number>,
 ): Promise<void> {
-  const sent = new Set<number>();
-  for (const { number, state } of pullRequests) {
-    if (state !== 'merged' || mergedRecorded.has(number)) sent.add(number);
-  }
+  const sent = pullRequestsToSend(pullRequests, mergedRecorded);
   if (sent.size === 0) return;
   const durableMerges = new Set(mergedRecorded);
   let states = pullRequests;
   let observedAtIso = readAtIso;
   for (let newer = 0; newer <= MAX_NEWER_OBSERVATIONS; newer += 1) {
-    for (const pullRequest of states) {
-      const { number, state } = pullRequest;
-      if (!sent.has(number)) continue;
-      if (state === 'merged' && !durableMerges.has(number)) {
-        const saved = await saveMerge(deps, target, pullRequest, observedAtIso, account);
-        if (!saved) continue;
-        durableMerges.add(number);
-      }
-      await updateOwnerItem(deps, target, number, state, observedAtIso, account);
-    }
-    let stored: ForgeObservationRecord | null;
-    try {
-      stored = await deps.observations.findObservation(target.projectId, target.repository);
-    } catch {
-      break;
-    }
-    if (stored === null || stored.readAtIso <= observedAtIso) return;
-    if (stored.outcome !== 'read') break;
-    states = stored.pullRequests;
-    observedAtIso = stored.readAtIso;
+    await sendOwnerItemStates(deps, target, states, sent, observedAtIso, durableMerges, account);
+    const next = await nextStoredObservation(deps, target, observedAtIso);
+    if (next.outcome === 'done') return;
+    if (next.outcome === 'superseded') break;
+    states = next.observation.pullRequests;
+    observedAtIso = next.observation.readAtIso;
   }
   account.problems.add('observation-superseded');
 }
@@ -641,7 +677,10 @@ async function settleMergedClockRefusal(
   const candidates = [readClock(deps), stored?.readAtIso].filter(
     (instant): instant is string => isCanonicalIso(instant) && instant > observedAtIso,
   );
-  const newerIso = candidates.length === 0 ? null : candidates.reduce((left, right) => (right > left ? right : left));
+  const newerIso = candidates.reduce<string | null>(
+    (left, right) => (left === null || right > left ? right : left),
+    null,
+  );
   if (newerIso === null) {
     account.problems.add('owner-item-not-updated');
     return;
