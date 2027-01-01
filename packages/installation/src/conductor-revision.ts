@@ -48,16 +48,7 @@ function hasNonDefaultOrchestratorTick(policy: ResolvedConductorPolicy): boolean
   );
 }
 
-/**
- * The canonical JSON the revision hashes: `enabled`, `stopGraceMinutes`, `premergeMode` (only
- * when `'auto-attest'`, so `'human-gate'` and absent hash identically), `autoStart` (only when it
- * is on, with `enabled`, `maxPerPass` and `staleAfterDays`), then `reaper` with
- * `enabled`, `intervalMinutes`, `graceMinutes`, `staleStopMinutes`, `repairs` (every kind, in
- * CONDUCTOR_REAPER_REPAIR_KINDS order; `park-release` only when it is on), `worktrees` (`retentionHours`, `maxRemovalsPerPass`,
- * `passBudgetSeconds`) and `disk` (`minFreePercent`, `clearFreePercent`), no whitespace. Pass a
- * resolved policy (`resolveConductorPolicy`) so an absent block hashes as the default.
- */
-export function canonicalConductorJson(policy: ResolvedConductorPolicy): string {
+function canonicalRepairs(policy: ResolvedConductorPolicy): Record<string, boolean> {
   const repairs: Record<string, boolean> = {};
   for (const kind of CONDUCTOR_REAPER_REPAIR_KINDS) {
     // GCPARK1d: `park-release` is hashed only when it is on, so every existing installation keeps its revision
@@ -67,21 +58,33 @@ export function canonicalConductorJson(policy: ResolvedConductorPolicy): string 
     }
     repairs[kind] = policy.reaper.repairs[kind];
   }
-  return JSON.stringify({
-    enabled: policy.enabled,
-    stopGraceMinutes: policy.stopGraceMinutes,
+  return repairs;
+}
+
+function canonicalGraceOptions(policy: ResolvedConductorPolicy): Record<string, unknown> {
+  return {
     // PF2: hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.phantomRunGraceMinutes === 15 ? {} : { phantomRunGraceMinutes: policy.phantomRunGraceMinutes }),
     // CB42: hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.fixNoProgressCapMinutes === 25 ? {} : { fixNoProgressCapMinutes: policy.fixNoProgressCapMinutes }),
     // CB43: hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.reviewSeatUnavailableWindowMinutes === 120 ? {} : { reviewSeatUnavailableWindowMinutes: policy.reviewSeatUnavailableWindowMinutes }),
+  };
+}
+
+function canonicalToggleOptions(policy: ResolvedConductorPolicy): Record<string, unknown> {
+  return {
     // Hashed only when it is on, so existing installations keep their revision.
     ...(policy.codeReviewBesideBriefCheck ? { codeReviewBesideBriefCheck: true } : {}),
     // Hashed only when it is on, so existing installations keep their revision. A change of the switch changes the
     // revision and so cancels open conductor grants, as every hashed switch does.
     ...(policy.convergingReviews ? { convergingReviews: true } : {}),
     ...(policy.premergeMode === 'auto-attest' ? { premergeMode: 'auto-attest' } : {}),
+  };
+}
+
+function canonicalRoundOptions(policy: ResolvedConductorPolicy): Record<string, unknown> {
+  return {
     // CB41: hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.ciFixRounds === 1 ? {} : { ciFixRounds: policy.ciFixRounds }),
     // Hashed only when it differs from the default, so existing installations keep their revision.
@@ -90,6 +93,11 @@ export function canonicalConductorJson(policy: ResolvedConductorPolicy): string 
     ...(policy.reviewFixRounds.tier1 === 2 && policy.reviewFixRounds.tier2 === 2
       ? {}
       : { reviewFixRounds: { tier1: policy.reviewFixRounds.tier1, tier2: policy.reviewFixRounds.tier2 } }),
+  };
+}
+
+function canonicalLimitOptions(policy: ResolvedConductorPolicy): Record<string, unknown> {
+  return {
     // Hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.maxSeatParks === 3 ? {} : { maxSeatParks: policy.maxSeatParks }),
     // Hashed only when it differs from the default, so existing installations keep their revision.
@@ -98,6 +106,11 @@ export function canonicalConductorJson(policy: ResolvedConductorPolicy): string 
     ...(policy.maxDiffLines === 1500 ? {} : { maxDiffLines: policy.maxDiffLines }),
     // Hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.maxDiffFiles === 30 ? {} : { maxDiffFiles: policy.maxDiffFiles }),
+  };
+}
+
+function canonicalSwitchOptions(policy: ResolvedConductorPolicy): Record<string, unknown> {
+  return {
     // Hashed only when it is on, so existing installations keep their revision.
     ...(policy.gateSequence ? { gateSequence: true } : {}),
     ...(policy.attestAllowOldQualityFindings ? { attestAllowOldQualityFindings: true } : {}),
@@ -107,28 +120,70 @@ export function canonicalConductorJson(policy: ResolvedConductorPolicy): string 
     ...(policy.ciRerunFailedOnce ? { ciRerunFailedOnce: true } : {}),
     // Hashed only when it is on, so existing installations keep their revision.
     ...(policy.salvageResume ? { salvageResume: true } : {}),
+  };
+}
+
+function canonicalWorkOrderOptions(policy: ResolvedConductorPolicy): Record<string, unknown> {
+  return {
     // Hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.laneRepository === 'own' ? { laneRepository: 'own' } : {}),
     // C2: hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.workOrders.approvedTtlMinutes === 120 ? {} : { workOrders: { approvedTtlMinutes: policy.workOrders.approvedTtlMinutes } }),
-    // Hashed only when it is on, so existing installations keep their revision.
-    ...(policy.autoStart.enabled
-      ? {
-          autoStart: {
-            enabled: policy.autoStart.enabled,
-            maxPerPass: policy.autoStart.maxPerPass,
-            staleAfterDays: policy.autoStart.staleAfterDays,
-          },
-        }
-      : {}),
-    // Hashed only when it differs from the default, so existing installations keep their revision.
-    ...(hasNonDefaultOrchestratorTick(policy) ? { orchestratorTick: canonicalOrchestratorTick(policy) } : {}),
+  };
+}
+
+function canonicalWatchLogsOption(policy: ResolvedConductorPolicy): Record<string, unknown> {
+  // Hashed only when the watch log switch is on, so existing installations keep their revision.
+  return policy.watchLogs?.enabled ? { watchLogs: true } : {};
+}
+
+function canonicalAutoStartOption(policy: ResolvedConductorPolicy): Record<string, unknown> {
+  // Hashed only when it is on, so existing installations keep their revision.
+  if (!policy.autoStart.enabled) {
+    return {};
+  }
+  return {
+    autoStart: {
+      enabled: policy.autoStart.enabled,
+      maxPerPass: policy.autoStart.maxPerPass,
+      staleAfterDays: policy.autoStart.staleAfterDays,
+    },
+  };
+}
+
+function canonicalOrchestratorTickOption(policy: ResolvedConductorPolicy): Record<string, unknown> {
+  // Hashed only when it differs from the default, so existing installations keep their revision.
+  return hasNonDefaultOrchestratorTick(policy) ? { orchestratorTick: canonicalOrchestratorTick(policy) } : {};
+}
+
+/**
+ * The canonical JSON the revision hashes: `enabled`, `stopGraceMinutes`, `premergeMode` (only
+ * when `'auto-attest'`, so `'human-gate'` and absent hash identically), `autoStart` (only when it
+ * is on, with `enabled`, `maxPerPass` and `staleAfterDays`), `watchLogs` (only when it is on), then `reaper` with
+ * `enabled`, `intervalMinutes`, `graceMinutes`, `staleStopMinutes`, `repairs` (every kind, in
+ * CONDUCTOR_REAPER_REPAIR_KINDS order; `park-release` only when it is on), `worktrees` (`retentionHours`, `maxRemovalsPerPass`,
+ * `passBudgetSeconds`) and `disk` (`minFreePercent`, `clearFreePercent`), no whitespace. Pass a
+ * resolved policy (`resolveConductorPolicy`) so an absent block hashes as the default.
+ */
+export function canonicalConductorJson(policy: ResolvedConductorPolicy): string {
+  return JSON.stringify({
+    enabled: policy.enabled,
+    stopGraceMinutes: policy.stopGraceMinutes,
+    ...canonicalGraceOptions(policy),
+    ...canonicalToggleOptions(policy),
+    ...canonicalRoundOptions(policy),
+    ...canonicalLimitOptions(policy),
+    ...canonicalSwitchOptions(policy),
+    ...canonicalWorkOrderOptions(policy),
+    ...canonicalWatchLogsOption(policy),
+    ...canonicalAutoStartOption(policy),
+    ...canonicalOrchestratorTickOption(policy),
     reaper: {
       enabled: policy.reaper.enabled,
       intervalMinutes: policy.reaper.intervalMinutes,
       graceMinutes: policy.reaper.graceMinutes,
       staleStopMinutes: policy.reaper.staleStopMinutes,
-      repairs,
+      repairs: canonicalRepairs(policy),
       worktrees: {
         retentionHours: policy.reaper.worktrees.retentionHours,
         maxRemovalsPerPass: policy.reaper.worktrees.maxRemovalsPerPass,

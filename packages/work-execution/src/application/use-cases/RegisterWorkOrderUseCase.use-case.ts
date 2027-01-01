@@ -644,6 +644,8 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
   private releasePassDeadlineMs: number | null = null;
   /** Per release pass: the project's orders as they stood when first read, so every record of a pass is judged against the same list and one pass reads each project once. */
   private releaseOrderLists: Map<string, Promise<readonly WorkOrderRecord[]>> | null = null;
+  /** Per release pass: every order by id, as last read; null when the next question must read the store again. */
+  private releaseOrdersById: Promise<ReadonlyMap<string, WorkOrderRecord>> | null = null;
   /** Per release pass: project, lane and hold time of every held record the pass read. */
   private releaseHeldKeys: readonly HeldSupersessionKey[] = [];
 
@@ -1083,6 +1085,7 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
       const reheld: string[] = [];
       const superseded: string[] = [];
       this.releaseOrderLists = new Map();
+      this.releaseOrdersById = null;
       this.releaseHeldKeys = heldKeysOf(records, deps.isProxy);
       for (const element of records) {
         try {
@@ -1101,6 +1104,7 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
       return { outcome: 'completed', released, reheld, ...(superseded.length > 0 ? { superseded } : {}) };
     } finally {
       this.releaseOrderLists = null;
+      this.releaseOrdersById = null;
       this.releaseHeldKeys = [];
       this.releasePassDeadlineMs = null;
       this.releaseInFlight = false;
@@ -1174,8 +1178,8 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
     if (record.stage !== 'held') {
       return 'held';
     }
-    const existing = await this.deps?.workOrderRepo.findWorkOrderById(record.workOrderId);
-    if (existing !== null && existing !== undefined) {
+    const existing = (await this.releasePassOrders()).get(record.workOrderId);
+    if (existing !== undefined) {
       return this.clearAlreadyRegistered(record, existing.baseCommit, nowIso, heldRepo);
     }
     const snapshot = record.request;
@@ -1192,14 +1196,27 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
     if (!this.takeForgeSlot(record, gate, clock)) {
       return 'held';
     }
-    if (!(await this.heldBlockerReleased(record, snapshot.repository))) {
+    const findInPass = async (id: string): Promise<WorkOrderRecord | null> => (await this.releasePassOrders()).get(id) ?? null;
+    if (!(await this.heldBlockerReleased(record, snapshot.repository, findInPass))) {
       return 'held';
     }
     // The list was read once for the whole pass: a record withdrawn or replaced since then is not registered from memory.
     if (!(await this.heldRecordUnchanged(heldRepo, record))) {
       return 'held';
     }
-    const result = await this.registerWorkOrder(this.rebuildHeldRequest(record, nowIso));
+    // The orders were read earlier in the pass: read them again directly before the registration, which also checks them itself.
+    this.releaseOrdersById = null;
+    const registeredMeanwhile = (await this.releasePassOrders()).get(record.workOrderId);
+    if (registeredMeanwhile !== undefined) {
+      return this.clearAlreadyRegistered(record, registeredMeanwhile.baseCommit, nowIso, heldRepo);
+    }
+    let result: RegisterWorkOrderResult;
+    try {
+      result = await this.registerWorkOrder(this.rebuildHeldRequest(record, nowIso));
+    } finally {
+      // Whatever it answered, a registration may have changed this order or others: the next record reads the store again.
+      this.releaseOrdersById = null;
+    }
     if (result.outcome === 'registered') {
       return (await this.heldRecordGone(heldRepo, record.workOrderId)) ? 'released' : 'held';
     }
@@ -1213,22 +1230,29 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
     return 'held';
   }
 
-  /** Reads the project's orders once per release pass; any failure is `unknown`, which keeps the record held. */
+  /**
+   * Every order by id, read once and shared by the records of a release pass until a registration. A failed read is shared
+   * too, so each record it would have decided stays held and the store is not read again for every one of them.
+   */
+  private releasePassOrders(): Promise<ReadonlyMap<string, WorkOrderRecord>> {
+    this.releaseOrdersById ??= this.readOrdersById();
+    return this.releaseOrdersById;
+  }
+
+  private async readOrdersById(): Promise<ReadonlyMap<string, WorkOrderRecord>> {
+    const listed = await this.deps!.workOrderRepo.listWorkOrdersByProject();
+    return new Map(listed.map((order) => [order.id, order]));
+  }
+
+  /** Takes the project's orders once per release pass; any failure is `unknown`, which keeps the record held. */
   private async heldSupersession(record: HeldWorkOrderRecord, snapshot: HeldWorkOrderRequestSnapshot): Promise<HeldSupersession> {
-    const repo = this.deps?.workOrderRepo;
-    if (repo === undefined || typeof repo.listWorkOrdersByProject !== 'function') {
-      return 'unknown';
-    }
     try {
       let pending = this.releaseOrderLists?.get(snapshot.projectId);
       if (pending === undefined) {
-        pending = repo.listWorkOrdersByProject(snapshot.projectId).then((listed) => (Array.isArray(listed) ? [...listed] : listed));
+        pending = this.releasePassOrders().then((byId) => [...byId.values()].filter((order) => order.projectId === snapshot.projectId));
         this.releaseOrderLists?.set(snapshot.projectId, pending);
       }
       const orders = await pending;
-      if (!Array.isArray(orders)) {
-        return 'unknown';
-      }
       return classifyHeldSupersession(
         { workOrderId: record.workOrderId, heldAtIso: record.heldAtIso, projectId: snapshot.projectId, laneId: snapshot.laneId },
         orders,
@@ -1501,16 +1525,21 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
   /**
    * Whether the stale record's blocker is proven released: a terminal blocker
    * work order, or a merged/closed pull request read from the forge. Unknown
-   * is never released; any failure or doubt answers `false`.
+   * is never released; any failure or doubt answers `false`. A release pass hands in `findOrder`
+   * to answer from the orders it already read; otherwise the store is read.
    */
-  private async heldBlockerReleased(record: HeldWorkOrderRecord, repositoryText: string): Promise<boolean> {
+  private async heldBlockerReleased(
+    record: HeldWorkOrderRecord,
+    repositoryText: string,
+    findOrder?: (id: string) => Promise<WorkOrderRecord | null>,
+  ): Promise<boolean> {
     try {
       const deps = this.deps;
       if (deps === undefined) {
         return false;
       }
       if (record.blockerKind === 'active-work-order') {
-        const blocker = await deps.workOrderRepo.findWorkOrderById(record.blockerId);
+        const blocker = await (findOrder?.(record.blockerId) ?? deps.workOrderRepo.findWorkOrderById(record.blockerId));
         return blocker !== null && blocker !== undefined && !isActiveWorkOrder(blocker.state);
       }
       if (record.blockerKind === 'open-pr') {
