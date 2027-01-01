@@ -94,6 +94,9 @@ function input(partial: Partial<RenderHandoverBriefInput> = {}): RenderHandoverB
   };
 }
 
+// The renders of the largest tails work on 6 MB of text: 3 to 6 s, around the default limit of 5 s.
+vi.setConfig({ testTimeout: 60_000 });
+
 describe('renderHandoverBrief', () => {
   it('renders the ordered numbered list and the fixed frame', () => {
     const result = renderHandoverBrief(input({
@@ -997,6 +1000,28 @@ describe('renderHandoverBrief', () => {
   });
 });
 
+/** A good render measures its input 1.1 times. */
+const MEASURED_PASSES = 2;
+
+/**
+ * Renders while counting the text that is measured. A linear render measures each piece a fixed number of times; one
+ * that measures the remaining text again for every dropped line passes the bound at once and is stopped there, so the
+ * proof needs no clock.
+ */
+function renderWithinMeasuredBound(request: Parameters<typeof renderHandoverBrief>[0], inputLength: number) {
+  const encode = TextEncoder.prototype.encode;
+  let measured = 0;
+  const spy = vi.spyOn(TextEncoder.prototype, 'encode').mockImplementation(function (this: TextEncoder, text = '') {
+    measured += text.length;
+    if (measured > MEASURED_PASSES * inputLength) throw new Error('measured too often');
+    return encode.call(this, text);
+  });
+  try {
+    return renderHandoverBrief(request);
+  } finally {
+    spy.mockRestore();
+  }
+}
 describe('renderHandoverBrief output tails (GD2)', () => {
   const predicate = (partial: { name?: string; verdict?: 'fail' | 'unknown'; exitCode?: number | null; outputTail?: string } = {}) => ({
     name: 'yarn build',
@@ -1559,16 +1584,16 @@ describe('renderHandoverBrief output tails (GD2)', () => {
   it('measures and truncates 200 maximal tails plus a many-line brief in linear time', () => {
     // Largest allowed tails plus a one-megabyte original brief: one O(n)
     // TextEncoder pass per piece and O(1) work per dropped line keep the
-    // whole render linear; a per-iteration re-measure or re-join cannot
-    // finish this render in a normal test timeout.
+    // whole render linear; a per-iteration re-measure passes the bound.
     const oneTail = Array.from({ length: 2200 }, (_, i) => `e${String(i).padStart(3, '0')} ========`).join('\n');
     const brief = Array.from({ length: 6000 }, (_, i) => `brief line ${i} ==================`).join('\n');
-    const result = renderHandoverBrief(
+    const result = renderWithinMeasuredBound(
       input({
         source: 'gate',
         gatePredicates: Array.from({ length: 200 }, () => predicate({ outputTail: oneTail })),
         originalBrief: brief,
       }),
+      200 * oneTail.length + brief.length,
     );
     if (!result.ok) {
       throw new Error('expected an ok render');
@@ -1655,14 +1680,15 @@ describe('renderHandoverBrief output tails (GD2)', () => {
     // prefix/suffix once and subtracts each dropped line's length, so the
     // whole render stays linear in the tail size; a per-iteration re-join of
     // the remaining lines (the previous implementation) is quadratic and
-    // cannot finish this render in a normal test timeout.
+    // passes the bound on the measured text.
     const oneTail = Array.from({ length: 2200 }, (_, i) => `e${String(i).padStart(3, '0')} ========`).join('\n');
     expect(oneTail.length).toBeLessThanOrEqual(32768);
-    const result = renderHandoverBrief(
+    const result = renderWithinMeasuredBound(
       input({
         source: 'gate',
         gatePredicates: Array.from({ length: 200 }, () => predicate({ outputTail: oneTail })),
       }),
+      200 * oneTail.length,
     );
     if (!result.ok) {
       throw new Error('expected an ok render');

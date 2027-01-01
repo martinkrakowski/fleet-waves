@@ -4,6 +4,23 @@
   "tasks": {
     "typecheck": {
       "dependsOn": ["^build", "build"]
+    },
+    "test": {
+      "inputs": [
+        "$TURBO_EXTENDS$",
+        "$TURBO_ROOT$/apps/api/server/wiring/file-store.ts",
+        "$TURBO_ROOT$/apps/cli/src/file-store.ts",
+        "$TURBO_ROOT$/deploy/systemd/**",
+        "$TURBO_ROOT$/bin/kill-worktree-tree",
+        "$TURBO_ROOT$/scripts/test-groups.mjs",
+        "$TURBO_ROOT$/scripts/lane-diff-check.sh",
+        "$TURBO_ROOT$/.github/workflows/gate.yml",
+        "$TURBO_ROOT$/turbo.json",
+        "$TURBO_ROOT$/packages/evidence-and-acceptance/turbo.json",
+        "$TURBO_ROOT$/packages/work-execution/turbo.json",
+        "$TURBO_ROOT$/apps/mcp/turbo.json",
+        "$TURBO_ROOT$/apps/web/turbo.json"
+      ]
     }
   }
 }

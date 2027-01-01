@@ -1,0 +1,811 @@
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
+  rmSync, symlinkSync, utimesSync, writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { MUTATION_DIFF_MAX_LENGTH, partitionDiff, RunMutationProofUseCase } from '@fleet/evidence-and-acceptance';
+
+import type {
+  CommandExecutorPort, CommandRunOptions, CommandRunResult,
+} from '../../../application/ports/out/CommandExecutorPort.out-port.js';
+import { LocalExecutor } from '../LocalExecutor.adapter.js';
+import { MAX_REPORT_BYTES } from '../HostTestProof.helper.js';
+import {
+  createMutationProofPort, MUTATION_DIFF_GIT_ARGS, MUTATION_PROOF_INNER_SCRIPT, MUTATION_PROOF_OUTER_SCRIPT,
+} from '../MutationProofRun.helper.js';
+
+vi.setConfig({ testTimeout: 120_000 });
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../../../../');
+const NODE_MODULES = join(REPO_ROOT, 'node_modules');
+const GATE_SLOT = join(REPO_ROOT, 'bin/gate-slot');
+const BASE_TEST = `import { it, expect } from 'vitest';
+import { value } from './prod.mjs';
+it('base test tolerates either source', () => expect(value).toBeGreaterThan(0));
+`;
+const HEAD_TEST = `import { it, expect } from 'vitest';
+import { value } from './prod.mjs';
+it('head test depends on source', () => expect(value).toBe(2));
+`;
+/** Prints 2 MB on each output stream. */
+const NOISE = 'head -c 2000000 /dev/zero | tr "\\0" x; echo; head -c 2000000 /dev/zero | tr "\\0" x >&2\n';
+const COMMAND = ['vitest', 'run', 'src'];
+
+interface HarnessOptions {
+  readonly failBuild?: boolean;
+  readonly workSeconds?: number;
+  readonly extraEnv?: Record<string, string>;
+  readonly baseExtra?: Record<string, string | Buffer>;
+  readonly removeBaseFiles?: readonly string[];
+  readonly headExtra?: Record<string, string | Buffer>;
+  readonly headTest?: string;
+  readonly globalGitConfig?: boolean;
+  /** Links of the base commit: name and target. */
+  readonly baseLinks?: Record<string, string>;
+  /** Install and build print 2 MB on each stream. */
+  readonly noisyYarn?: boolean;
+  /** Start every host command inside the caller's checkout. */
+  readonly executorCwdIsRepo?: boolean;
+}
+
+interface Harness {
+  readonly root: string;
+  readonly gateTmp: string;
+  readonly repo: string;
+  readonly state: string;
+  readonly base: string;
+  readonly initialSnapshot: string;
+  readonly initialIndex: Buffer;
+  readonly executor: CommandExecutorPort;
+  readonly calls: readonly (readonly string[])[];
+  readonly env: Record<string, string>;
+  port(): ReturnType<typeof createMutationProofPort>;
+  useCase(): RunMutationProofUseCase;
+  readDiff(): ReturnType<ReturnType<typeof createMutationProofPort>['readDiff']>;
+  order(): readonly string[];
+  records(): readonly string[];
+  folders(): readonly string[];
+  snapshot(): string;
+}
+
+const harnesses: Harness[] = [];
+
+function sh(cwd: string, script: string, env?: Record<string, string>): string {
+  const r = spawnSync('sh', ['-c', script], {
+    cwd, encoding: 'utf8', env: env ?? { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: cwd },
+  });
+  if (r.status !== 0) throw new Error(`setup failed: ${r.stderr || r.stdout}`);
+  return r.stdout.trim();
+}
+
+function sourcePatchOf(diff: string): string {
+  const parts = partitionDiff(diff);
+  if (!parts.ok) throw new Error('unreachable');
+  return parts.sourcePatch;
+}
+
+/** What plain git answers to the fixed diff command; it may not refresh the index. */
+function plainDiff(repo: string, base: string): string {
+  const r = spawnSync('git', ['-c', 'diff.autoRefreshIndex=false', ...MUTATION_DIFF_GIT_ARGS, base, '--'], { cwd: repo, encoding: 'utf8' });
+  if (r.status !== 0) throw new Error(`diff failed: ${r.stderr}`);
+  return r.stdout;
+}
+
+function scriptAt(path: string, body: string): void {
+  writeFileSync(path, `#!/bin/sh\n${body}\n`, 'utf8');
+  chmodSync(path, 0o755);
+}
+
+function writeFile(root: string, relative: string, content: string | Buffer): void {
+  const target = join(root, relative);
+  mkdirSync(dirname(target), { recursive: true });
+  writeFileSync(target, content);
+}
+
+function makeHarness(options: HarnessOptions = {}): Harness {
+  const root = mkdtempSync(join(tmpdir(), 'fleet-mutation-proof-test-'));
+  const repo = join(root, 'repo');
+  const bin = join(root, 'bin');
+  const state = join(root, 'state');
+  const gateTmp = join(root, 'gate-tmp');
+  const lockDir = join(root, 'locks');
+  for (const dir of [repo, bin, state, gateTmp, lockDir]) mkdirSync(dir, { recursive: true });
+  scriptAt(join(bin, 'yarn'), `${options.noisyYarn === true ? NOISE : ''}if [ "$1" = install ]; then
+  echo install >> "$HOME/order"
+  [ -f "$HOME/fail-install" ] && exit 4
+  [ -e node_modules ] || ln -s "${NODE_MODULES}" node_modules
+  exit 0
+fi
+if [ "$1" = build ]; then
+  echo build >> "$HOME/order"
+  [ -f "$HOME/fail-build" ] && exit 5
+  grep -rl 'BUILD FAIL' src >/dev/null 2>&1 && exit 5
+  exit 0
+fi
+exit 2`);
+
+  sh(repo, 'git init -q -b main . && git config user.email t@example.invalid && git config user.name test');
+  writeFile(repo, 'package.json', '{"private":true,"type":"module"}\n');
+  writeFile(repo, 'src/prod.mjs', 'export const value = 1;\n');
+  writeFile(repo, 'src/base.test.mjs', BASE_TEST);
+  for (const [name, content] of Object.entries(options.baseExtra ?? {})) writeFile(repo, name, content);
+  for (const [name, target] of Object.entries(options.baseLinks ?? {})) symlinkSync(target, join(repo, name));
+  sh(repo, 'git add -A && git commit -qm base');
+  const base = sh(repo, 'git rev-parse HEAD');
+
+  writeFile(repo, 'src/prod.mjs', 'export const value = 2;\n');
+  writeFile(repo, 'src/change.test.mjs', options.headTest ?? HEAD_TEST);
+  for (const [name, content] of Object.entries(options.headExtra ?? {})) writeFile(repo, name, content);
+  for (const name of options.removeBaseFiles ?? []) rmSync(join(repo, name));
+  sh(repo, 'git add -A');
+
+  const env: Record<string, string> = {
+    PATH: `${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+    HOME: root, LANG: 'C', TMPDIR: gateTmp, XDG_STATE_HOME: state,
+    FLEET_V2_GATE_TMPDIR: gateTmp, FLEET_V2_GATE_LOCK_DIR: lockDir,
+    FLEET_V2_GATE_POLL_SECONDS: '1', ...options.extraEnv,
+  };
+  if (options.failBuild === true) writeFileSync(join(root, 'fail-build'), '');
+  if (options.globalGitConfig === true) {
+    for (const name of ['filter.sh', 'hook.sh', 'diff.sh']) {
+      scriptAt(join(root, name), `echo ran > "${root}/marker"`);
+    }
+    scriptAt(join(repo, '.git/hooks/post-checkout'), `echo ran > "${root}/marker"`);
+    writeFile(root, 'gitconfig', `[filter "probe"]\n  clean = ${join(root, 'filter.sh')}\n  smudge = ${join(root, 'filter.sh')}\n[core]\n  hooksPath = ${join(root, 'hook.sh')}\n[diff]\n  external = ${join(root, 'diff.sh')}\n`);
+    env.GIT_CONFIG_GLOBAL = join(root, 'gitconfig');
+  }
+  const calls: string[][] = [];
+  const local = new LocalExecutor();
+  const executor: CommandExecutorPort = {
+    run(argv: readonly string[], runOptions?: CommandRunOptions): Promise<CommandRunResult> {
+      calls.push([...argv]);
+      return local.run(argv, { ...runOptions, env, ...(options.executorCwdIsRepo === true ? { cwd: repo } : {}) });
+    },
+  };
+  const recordDir = join(state, 'fleet-v2', 'mutation-proof');
+  const harness: Harness = {
+    root, gateTmp, repo, state: recordDir, base, executor, calls, env,
+    initialSnapshot: '', initialIndex: readFileSync(join(repo, '.git/index')),
+    port: () => createMutationProofPort({
+      executor, gateSlot: { path: GATE_SLOT, slots: 2 },
+      workSeconds: options.workSeconds ?? 120, commandTimeoutMs: 8000,
+    }),
+    useCase: () => new RunMutationProofUseCase({ port: createMutationProofPort({
+      executor, gateSlot: { path: GATE_SLOT, slots: 2 },
+      workSeconds: options.workSeconds ?? 120, commandTimeoutMs: 8000,
+    }) }),
+    readDiff: () => harness.port().readDiff({ worktreePath: repo, baseCommit: base }),
+    order: () => existsSync(join(root, 'order')) ? readFileSync(join(root, 'order'), 'utf8').trim().split('\n') : [],
+    records: () => existsSync(recordDir) ? readdirSync(recordDir).filter((n) => n !== 'host.lock') : [],
+    folders: () => readdirSync(gateTmp).filter((n) => n.startsWith('fleet-mutation-proof.')),
+    snapshot: () => {
+      const files: string[] = [];
+      const visit = (dir: string) => {
+        for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+          if (dir === repo && entry.name === '.git') continue;
+          const full = join(dir, entry.name);
+          if (entry.isDirectory()) visit(full);
+          else files.push(`${full.slice(repo.length)}:${createHash('sha256').update(readFileSync(full)).digest('hex')}`);
+        }
+      };
+      visit(repo);
+      return JSON.stringify({
+        files,
+        index: createHash('sha256').update(readFileSync(join(repo, '.git/index'))).digest('hex'),
+        status: sh(repo, 'git status --ignored --porcelain'),
+        refs: sh(repo, 'git for-each-ref'),
+        worktrees: sh(repo, 'git worktree list'),
+      });
+    },
+  };
+  Object.assign(harness, { initialSnapshot: harness.snapshot() });
+  harnesses.push(harness);
+  return harness;
+}
+
+const harnessWithSnapshot = makeHarness;
+
+afterEach(() => {
+  for (const h of harnesses.splice(0)) {
+    expect(h.folders()).toEqual([]);
+    expect(h.records()).toEqual([]);
+    expect(h.snapshot()).toBe(h.initialSnapshot);
+    rmSync(h.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+describe('MutationProofRun', () => {  it('proves: the changed test fails when only the source is reverted', async () => {
+    const h = harnessWithSnapshot();
+    const result = await h.useCase().runMutationProof({ worktreePath: h.repo, baseCommit: h.base, testCommand: COMMAND });
+    expect(result.verdict).toBe('proves');
+    expect(result.reason).toBe('test-failed-without-change');
+    expect(result.baseline).toEqual({ result: 'pass', testCount: 2 });
+    expect(result.mutated).toEqual({ result: 'fail', testCount: 2 });
+    expect(h.order()).toEqual(['install', 'build', 'install', 'build']);
+  });
+  it('vacuous: the changed test still passes when the source is reverted', async () => {
+    const h = harnessWithSnapshot({ headTest: `import { it, expect } from 'vitest';
+it('source-independent test', () => expect(1 + 1).toBe(2));
+` });
+    const result = await h.useCase().runMutationProof({ worktreePath: h.repo, baseCommit: h.base, testCommand: COMMAND });
+    expect(result.verdict).toBe('vacuous');
+    expect(result.reason).toBe('test-passed-without-change');
+    expect(result.baseline).toEqual({ result: 'pass', testCount: 2 });
+    expect(result.mutated).toEqual({ result: 'pass', testCount: 2 });
+  });
+  it('refuses a worktree that changed after the diff was read and starts no test', async () => {
+    const h = harnessWithSnapshot();
+    const diff = await h.readDiff();
+    expect(diff.ok).toBe(true);
+    writeFile(h.repo, 'src/prod.mjs', 'export const value = 3;\n');
+    sh(h.repo, 'git add -A');
+    if (!diff.ok) throw new Error('unreachable');
+    expect(await h.port().runBaselineTests({ worktreePath: h.repo, baseCommit: h.base, diff: diff.diff, testCommand: COMMAND }))
+      .toEqual({ ok: false, reason: 'worktree-changed' });
+    expect(await h.port().runRevertedTests({ worktreePath: h.repo, baseCommit: h.base, diff: diff.diff, sourcePatch: diff.diff, testCommand: COMMAND }))
+      .toEqual({ ok: false, reason: 'run-refused' });
+    expect(h.order()).toEqual([]);
+    writeFile(h.repo, 'src/prod.mjs', 'export const value = 2;\n');
+    writeFileSync(join(h.repo, '.git/index'), h.initialIndex);
+  });
+  it('answers source-patch-not-reverted and starts no test when the patch does not apply', async () => {
+    const h = harnessWithSnapshot();
+    const diff = await h.readDiff();
+    if (!diff.ok) throw new Error('unreachable');
+    const broken = 'diff --git a/src/nope.mjs b/src/nope.mjs\n--- a/src/nope.mjs\n+++ b/src/nope.mjs\n@@ -1 +1 @@\n-x\n+y\n';
+    const request = { worktreePath: h.repo, baseCommit: h.base, diff: diff.diff, testCommand: COMMAND };
+    expect(await h.port().runRevertedTests({ ...request, sourcePatch: broken }))
+      .toEqual({ ok: false, reason: 'source-patch-not-reverted' });
+    expect(await h.port().runRevertedTests({ ...request, sourcePatch: '' }))
+      .toEqual({ ok: false, reason: 'source-patch-not-reverted' });
+    expect(h.order()).toEqual([]);
+  });
+  it('a test file that cannot be loaded is an error and never a failure', async () => {
+    const h = harnessWithSnapshot({ headExtra: { 'src/load.test.mjs': "import './missing.mjs';\n" } });
+    const diff = await h.readDiff();
+    if (!diff.ok) throw new Error('unreachable');
+    expect(await h.port().runBaselineTests({ worktreePath: h.repo, baseCommit: h.base, diff: diff.diff, testCommand: COMMAND }))
+      .toEqual({ ok: true, run: { result: 'error', testCount: 0 } });
+    const fake = (payload: string, code = 1) => {
+      writeFile(h.root, 'payload', payload);
+      return ['sh', '-c', 'cp "$HOME/payload" "${2#--outputFile=}"; exit ' + code, 'sh'];
+    };
+    const errorAnswer = { ok: true, run: { result: 'error', testCount: 0 } };
+    const reportPrefix = '{"padding":"';
+    const reportSuffix = '","testResults":[{"status":"passed","assertionResults":[{"title":"t","status":"passed"}]}]}';
+    const paddingBytes = MAX_REPORT_BYTES - Buffer.byteLength(reportPrefix + reportSuffix, 'utf8');
+    const multibyteReport = `${reportPrefix}${'é'.repeat(Math.floor(paddingBytes / 2))}${'a'.repeat(paddingBytes % 2)}${reportSuffix} `;
+    const hostileReports: readonly (readonly [string, number])[] = [
+      ['not json', 1],
+      ['{"testResults":null}', 1],
+      ['{"testResults":[{"status":"failed","assertionResults":[]}]}', 1],
+      ['{"testResults":[{"status":"passed","assertionResults":[{"title":"t","status":"passed"}]}]}', 1],
+      ['{"testResults":[{"status":"failed","assertionResults":[{"title":"t","status":"passed"}]}]}', 0],
+      ['{"testResults":[{"status":"unknown","assertionResults":[{"title":"t","status":"passed"}]}]}', 0],
+      ['{"testResults":[{"status":"passed","assertionResults":[{"title":"t","status":"passed"},{"title":"u","status":"unknown"}]}]}', 0],
+      ['{"testResults":[{"status":"failed","assertionResults":[{"title":"t","status":"failed"}]}]}', 1],
+      ['{"testResults":[{"status":"failed","assertionResults":[{"title":"t","status":"failed"}]}]}', 86],
+      ['x'.repeat(MAX_REPORT_BYTES + 1), 1],
+      [multibyteReport, 0],
+    ];
+    for (const [payload, code] of hostileReports) {
+      expect(await h.port().runBaselineTests({ worktreePath: h.repo, baseCommit: h.base, diff: diff.diff, testCommand: fake(payload, code) }))
+        .toEqual(errorAnswer);
+    }
+    expect(await h.port().runBaselineTests({
+      worktreePath: h.repo, baseCommit: h.base, diff: diff.diff,
+      testCommand: fake('{"extra":1,"testResults":[{"name":"f","status":"passed","assertionResults":[{"title":"t","status":"passed","duration":1}]}]}', 0),
+    })).toEqual({ ok: true, run: { result: 'pass', testCount: 1 } });
+  });
+  it('a failed build is an error with no tests counted', async () => {
+    const h = harnessWithSnapshot({ failBuild: true });
+    const diff = await h.readDiff();
+    if (!diff.ok) throw new Error('unreachable');
+    expect(await h.port().runBaselineTests({ worktreePath: h.repo, baseCommit: h.base, diff: diff.diff, testCommand: COMMAND }))
+      .toEqual({ ok: true, run: { result: 'error', testCount: 0 } });
+    expect(h.order()).toEqual(['install', 'build']);
+  });
+  it('a command that exits 1 without a report is an error', async () => {
+    const h = harnessWithSnapshot();
+    const diff = await h.readDiff();
+    if (!diff.ok) throw new Error('unreachable');
+    expect(await h.port().runBaselineTests({
+      worktreePath: h.repo, baseCommit: h.base, diff: diff.diff, testCommand: ['sh', '-c', 'exit 1'],
+    })).toEqual({ ok: true, run: { result: 'error', testCount: 0 } });
+  });
+  it('ends the tests at the time limit and leaves no process and no folder', async () => {
+    const h = harnessWithSnapshot({
+      workSeconds: 15,
+      headExtra: { 'src/sleeper.test.mjs': `import { it } from 'vitest';
+import { writeFileSync } from 'node:fs';
+writeFileSync(process.env.HOME + '/sleeper.pid', String(process.pid));
+it('sleeps until the limit', () => new Promise(() => {}), 600_000);
+` },
+    });
+    const diff = await h.readDiff();
+    if (!diff.ok) throw new Error('unreachable');
+    expect(await h.port().runBaselineTests({ worktreePath: h.repo, baseCommit: h.base, diff: diff.diff, testCommand: COMMAND }))
+      .toEqual({ ok: true, run: { result: 'timeout', testCount: 0 } });
+    const pid = Number(readFileSync(join(h.root, 'sleeper.pid'), 'utf8'));
+    let gone = false;
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      try { process.kill(pid, 0); } catch { gone = true; break; }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(gone).toBe(true);
+  });
+  it('removes its folder when the run is told to stop', async () => {
+    const h = harnessWithSnapshot({
+      headExtra: { 'src/hold.test.mjs': `import { it } from 'vitest';
+import { writeFileSync } from 'node:fs';
+writeFileSync(process.env.HOME + '/test-started', '1');
+it('holds until stopped', () => new Promise(() => {}), 600_000);
+` },
+    });
+    const diff = await h.readDiff();
+    if (!diff.ok) throw new Error('unreachable');
+    const input = `${h.repo}\n${diff.diff}` + COMMAND.map((entry) => `${entry}\0`).join('');
+    const answer = await new Promise<CommandRunResult>((done, fail) => {
+      const child = spawn('sh', ['-c', MUTATION_PROOF_OUTER_SCRIPT, 'fleet-mutation-proof',
+        h.base, GATE_SLOT, '2', '120', String(Buffer.byteLength(diff.diff)), '0', 'no', 'sha1',
+        '8388609', MUTATION_PROOF_INNER_SCRIPT], {
+        env: h.env, stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (d: Buffer) => { stdout += d.toString(); });
+      child.stderr.on('data', (d: Buffer) => { stderr += d.toString(); });
+      child.on('error', fail);
+      child.on('close', (code, signal) => done({ exitCode: code, signal, stdout, stderr }));
+      child.stdin.end(input);
+      const deadline = Date.now() + 30_000;
+      const poll = () => {
+        if (existsSync(join(h.root, 'test-started'))) child.kill('SIGTERM');
+        else if (Date.now() < deadline) setTimeout(poll, 50);
+        else child.kill('SIGTERM');
+      };
+      poll();
+    });
+    expect([143, 'SIGTERM']).toContain(answer.signal ?? answer.exitCode);
+    expect(h.folders()).toEqual([]);
+    expect(h.records()).toEqual([]);
+  });
+  it('removes the recorded folder of a killed run and no other folder', async () => {
+    const h = harnessWithSnapshot();
+    const recordDir = h.state;
+    const otherBase = join(h.root, 'other-tmp');
+    mkdirSync(otherBase, { recursive: true });
+    const old = join(h.gateTmp, 'fleet-mutation-proof.Old123');
+    const young = join(h.gateTmp, 'fleet-mutation-proof.Yng456');
+    const outside = join(otherBase, 'fleet-mutation-proof.Out789');
+    const symlink = join(h.gateTmp, 'fleet-mutation-proof.Sym000');
+    const makeRecord = (name: string, target: string, age: number) => {
+      const rec = join(recordDir, name);
+      mkdirSync(rec, { recursive: true });
+      writeFile(recordDir, `${name}/tmpbase`, h.gateTmp + '\n');
+      writeFile(recordDir, `${name}/private`, target + '\n');
+      writeFile(recordDir, `${name}/started`, String(Math.floor(Date.now() / 1000) - age) + '\n');
+      mkdirSync(target, { recursive: true });
+    };
+    makeRecord('fleet-mutation-proof.Old123', old, 4000);
+    makeRecord('fleet-mutation-proof.Yng456', young, 10);
+    makeRecord('fleet-mutation-proof.Out789', outside, 4000);
+    mkdirSync(join(recordDir, 'fleet-mutation-proof.Sym000'), { recursive: true });
+    writeFile(recordDir, 'fleet-mutation-proof.Sym000/tmpbase', h.gateTmp + '\n');
+    writeFile(recordDir, 'fleet-mutation-proof.Sym000/private', symlink + '\n');
+    writeFile(recordDir, 'fleet-mutation-proof.Sym000/started', '1\n');
+    symlinkSync(old, symlink);
+    try {
+      const diff = await h.readDiff();
+      if (!diff.ok) throw new Error('unreachable');
+      expect(await h.port().runBaselineTests({ worktreePath: h.repo, baseCommit: h.base, diff: diff.diff, testCommand: COMMAND }))
+        .toEqual({ ok: true, run: { result: 'pass', testCount: 2 } });
+      expect(existsSync(old)).toBe(false);
+      expect(existsSync(young)).toBe(true);
+      expect(existsSync(outside)).toBe(true);
+      expect(lstatSync(symlink).isSymbolicLink()).toBe(true);
+    } finally {
+      for (const target of [old, young, outside, symlink]) rmSync(target, { recursive: true, force: true });
+      for (const name of readdirSync(recordDir)) {
+        if (name.startsWith('fleet-mutation-proof.')) rmSync(join(recordDir, name), { recursive: true, force: true });
+      }
+    }
+  });
+  it('two runs at the same time use two folders and give two answers', async () => {
+    const h = harnessWithSnapshot();
+    const diff = await h.readDiff();
+    if (!diff.ok) throw new Error('unreachable');
+    const request = { worktreePath: h.repo, baseCommit: h.base, diff: diff.diff, testCommand: COMMAND };
+    const first = h.port().runBaselineTests(request);
+    const second = h.port().runBaselineTests(request);
+    let seen = 0;
+    const deadline = Date.now() + 20_000;
+    while (h.records().length < 2 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    seen = new Set(h.records()).size;
+    expect(seen).toBeGreaterThanOrEqual(2);
+    expect(await Promise.all([first, second])).toEqual([
+      { ok: true, run: { result: 'pass', testCount: 2 } },
+      { ok: true, run: { result: 'pass', testCount: 2 } },
+    ]);
+  });
+  it('refuses untracked files, and a link that leaves the copy', async () => {
+    const h = harnessWithSnapshot();
+    writeFile(h.repo, 'src/untracked.mjs', 'export const x = 1;\n');
+    expect(await h.readDiff()).toEqual({ ok: false, reason: 'untracked-files-present' });
+    rmSync(join(h.repo, 'src/untracked.mjs'));
+    symlinkSync('/etc/passwd', join(h.repo, 'src/escape.mjs'));
+    sh(h.repo, 'git add -A');
+    const diff = await h.readDiff();
+    expect(diff.ok).toBe(true);
+    if (!diff.ok) throw new Error('unreachable');
+    expect(await h.port().runBaselineTests({ worktreePath: h.repo, baseCommit: h.base, diff: diff.diff, testCommand: COMMAND }))
+      .toEqual({ ok: false, reason: 'link-outside' });
+    expect(h.order()).toEqual([]);
+    rmSync(join(h.repo, 'src/escape.mjs'));
+    sh(h.repo, 'git add -A');
+  });
+  it('binds binary, deleted and new files and unusual file names', async () => {
+    const h = harnessWithSnapshot({
+      baseExtra: { 'src/removed.mjs': 'export const gone = true;\n', 'src/bin.dat': Buffer.from([0, 1, 2]) },
+      removeBaseFiles: ['src/removed.mjs'],
+      headExtra: {
+        'src/bin.dat': Buffer.from([0, 9, 8, 7]),
+        'src/sp ace.txt': 'a\n', 'src/-dash.txt': 'b\n', 'src/line\nbreak.txt': 'c\n',
+        'src/new.mjs': 'export const added = 1;\n',
+        'src/reserved.test.mjs': `import { it, expect } from 'vitest';
+import { value } from './prod.mjs';
+for (const title of ['__proto__', 'constructor', 'prototype']) it(title, () => expect(value).toBe(2));
+`,
+      },
+    });
+    const diff = await h.readDiff();
+    expect(diff.ok).toBe(true);
+    if (!diff.ok) throw new Error('unreachable');
+    const request = { worktreePath: h.repo, baseCommit: h.base, diff: diff.diff, testCommand: COMMAND };
+    expect(await h.port().runBaselineTests(request)).toEqual({ ok: true, run: { result: 'pass', testCount: 5 } });
+    expect(await h.port().runBaselineTests({ ...request, diff: diff.diff.replace('value = 2', 'value = 3') }))
+      .toEqual({ ok: false, reason: 'worktree-changed' });
+  });
+  it('refuses a multibyte diff over its byte limit', async () => {
+    const h = harnessWithSnapshot({ headExtra: { 'src/large.txt': 'é'.repeat(2_000_001) } });
+    expect(await h.readDiff()).toEqual({ ok: false, reason: 'diff-too-large' });
+  });
+  it('refuses malformed requests before any command', async () => {
+    const h = harnessWithSnapshot();
+    const port = h.port();
+    const good = { worktreePath: h.repo, baseCommit: h.base, diff: '', testCommand: COMMAND };
+    const sparseCommand: string[] = [];
+    sparseCommand.length = 1;
+    const bad: unknown[] = [
+      null, [], { ...good, extra: 1 },
+      { ...good, worktreePath: 'relative/path' }, { ...good, worktreePath: `${h.repo}\nx` },
+      { ...good, worktreePath: `${h.repo}\0` }, { ...good, baseCommit: h.base.toUpperCase() },
+      { ...good, baseCommit: 'f'.repeat(39) }, { ...good, diff: null }, { ...good, diff: undefined },
+      { ...good, diff: 42 }, { ...good, diff: 'x'.repeat(MUTATION_DIFF_MAX_LENGTH + 1) },
+      { ...good, diff: 'é'.repeat(2 * 1024 * 1024 + 1) },
+      { ...good, testCommand: { 0: 'vitest', length: 1 } }, { ...good, testCommand: [] },
+      { ...good, testCommand: [''] }, { ...good, testCommand: ['a\0b'] },
+      { ...good, testCommand: Array(65).fill('vitest') }, { ...good, testCommand: sparseCommand },
+      { ...good, testCommand: ['x'.repeat(64 * 1024 + 1)] },
+      { ...good, testCommand: ['é'.repeat(32 * 1024 + 1)] },
+    ];
+    for (const request of bad) {
+      expect(await port.readDiff(request as never)).toEqual({ ok: false, reason: 'invalid-input' });
+      expect(await port.runBaselineTests(request as never)).toEqual({ ok: false, reason: 'invalid-input' });
+      expect(await port.runRevertedTests({ ...(request as object), sourcePatch: '' } as never))
+        .toEqual({ ok: false, reason: 'run-refused' });
+    }
+    expect(await port.runRevertedTests({ ...good, sourcePatch: 'x'.repeat(MUTATION_DIFF_MAX_LENGTH + 1) }))
+      .toEqual({ ok: false, reason: 'run-refused' });
+    expect(await port.runRevertedTests({ ...good, sourcePatch: 'é'.repeat(2 * 1024 * 1024 + 1) }))
+      .toEqual({ ok: false, reason: 'run-refused' });
+    expect(await createMutationProofPort({ executor: h.executor, gateSlot: { path: GATE_SLOT, slots: 2 }, workSeconds: 0 })
+      .readDiff({ worktreePath: h.repo, baseCommit: h.base })).toEqual({ ok: false, reason: 'setup-failed' });
+    expect(h.calls.length).toBe(0);
+    const bogus: CommandExecutorPort = { run: async () => ({ exitCode: 0, signal: null, stdout: 'WORD bogus\nCODE 0\n', stderr: '' }) };
+    const unknown = createMutationProofPort({ executor: bogus, gateSlot: { path: GATE_SLOT, slots: 2 } });
+    expect(await unknown.runBaselineTests(good)).toEqual({ ok: false, reason: 'unknown-word' });
+    expect(await unknown.runRevertedTests({ ...good, sourcePatch: '' })).toEqual({ ok: false, reason: 'run-refused' });
+  });
+  it('gives the tests no variable of the host environment', async () => {
+    const h = harnessWithSnapshot({
+      extraEnv: { FLEET_PROBE_SECRET: 'must-not-leak' },
+      headExtra: { 'src/env.test.mjs': `import { it, expect } from 'vitest';
+import { writeFileSync } from 'node:fs';
+writeFileSync(process.env.HOME + '/env.json', JSON.stringify(process.env));
+it('clean environment', () => expect(2).toBe(2));
+` },
+    });
+    const diff = await h.readDiff();
+    if (!diff.ok) throw new Error('unreachable');
+    expect(await h.port().runBaselineTests({ worktreePath: h.repo, baseCommit: h.base, diff: diff.diff, testCommand: COMMAND }))
+      .toEqual({ ok: true, run: { result: 'pass', testCount: 3 } });
+    const seen = JSON.parse(readFileSync(join(h.root, 'env.json'), 'utf8')) as Record<string, string>;
+    expect(seen.FLEET_PROBE_SECRET).toBeUndefined();
+    expect(seen.XDG_STATE_HOME).toBeUndefined();
+    expect(seen.FLEET_V2_GATE_LOCK_DIR).toBeUndefined();
+    expect(seen.HOME).toBe(h.root);
+    expect(seen.LANG).toBe('C');
+    expect(seen.PATH.startsWith('/')).toBe(true);
+    expect(seen.PATH).toContain('/node_modules/.bin:');
+  });
+  it('gives the tests no path of the checkout in their process tree or private folder', async () => {
+    const h = harnessWithSnapshot({ executorCwdIsRepo: true });
+    scriptAt(join(h.root, 'probe.sh'), `repo=$HOME/repo
+pid=$$
+while [ "$pid" -gt 1 ] && [ -r "/proc/$pid/environ" ]; do
+  tr '\\0' '\\n' < "/proc/$pid/cmdline" > "$HOME/cmdline" || break
+  tr '\\0' '\\n' < "/proc/$pid/environ" > "$HOME/environ" || break
+  grep -q '^fleet-mutation-proof$' "$HOME/cmdline" && echo outer >> "$HOME/walked"
+  grep -q '^fleet-mutation-proof-inner$' "$HOME/cmdline" && echo inner >> "$HOME/walked"
+  grep -F -- "$repo" "$HOME/cmdline" "$HOME/environ" >> "$HOME/named"
+  pid=$(sed 's/^.*) . //' "/proc/$pid/stat" | cut -d' ' -f1)
+done
+grep -rlF -- "$repo" "$TMPDIR/.." >> "$HOME/named"
+git ls-files -s | cut -d' ' -f2 | git cat-file --batch-check > "$HOME/objects"
+exec "$@"`);
+    // Setup output that names the checkout must be gone as well.
+    scriptAt(join(h.root, 'slot.sh'), `echo "$HOME/repo" >&2\nexec "${GATE_SLOT}" "$@"`);
+    const port = createMutationProofPort({
+      executor: h.executor, gateSlot: { path: join(h.root, 'slot.sh'), slots: 2 }, workSeconds: 120,
+    });
+    const diff = await h.readDiff();
+    if (!diff.ok) throw new Error('unreachable');
+    const request = {
+      worktreePath: h.repo, baseCommit: h.base, diff: diff.diff,
+      testCommand: ['sh', '-c', 'exec "$HOME/probe.sh" "$@"', 'probe', ...COMMAND],
+    };
+    for (const reverted of [false, true]) {
+      for (const name of ['walked', 'named', 'objects']) rmSync(join(h.root, name), { force: true });
+      expect(reverted
+        ? await port.runRevertedTests({ ...request, sourcePatch: sourcePatchOf(diff.diff) })
+        : await port.runBaselineTests(request))
+        .toEqual({ ok: true, run: { result: reverted ? 'fail' : 'pass', testCount: 2 } });
+      expect(new Set(readFileSync(join(h.root, 'walked'), 'utf8').trim().split('\n'))).toEqual(new Set(['inner', 'outer']));
+      expect(readFileSync(join(h.root, 'named'), 'utf8')).toBe('');
+      const objects = readFileSync(join(h.root, 'objects'), 'utf8').trim().split('\n');
+      expect(objects.length).toBeGreaterThanOrEqual(4);
+      expect(objects.filter((line) => !/^[0-9a-f]{40} blob \d+$/.test(line))).toEqual([]);
+    }
+  });
+  it('runs no filter or diff program that the checkout configures, with or without an earlier read', async () => {
+    for (const readFirst of [true, false]) {
+      const h = harnessWithSnapshot({ baseExtra: { '.gitattributes': '*.mjs filter=probe diff=probe\n' } });
+      const marker = join(h.root, 'marker');
+      const configPath = join(h.repo, '.git/config');
+      const config = readFileSync(configPath);
+      scriptAt(join(h.root, 'ran.sh'), `echo ran >> "${marker}"\ncat`);
+      writeFile(h.repo, 'src/prod.mjs', 'export const value = 2; // not staged\n');
+      let diff = sh(h.repo, `git -c diff.autoRefreshIndex=false diff --no-color --full-index --no-renames ${h.base} --`) + '\n';
+      if (readFirst) {
+        const read = await h.readDiff();
+        if (!read.ok) throw new Error('unreachable');
+        expect(read.diff).toBe(diff);
+        diff = read.diff;
+      }
+      for (const key of ['filter.probe.clean', 'filter.probe.smudge', 'filter.probe.process', 'diff.probe.textconv', 'diff.probe.command', 'diff.external']) {
+        sh(h.repo, `git config ${key} "${join(h.root, 'ran.sh')}"`);
+      }
+      expect(await h.readDiff()).toEqual({ ok: false, reason: 'worktree-untrusted' });
+      const request = { worktreePath: h.repo, baseCommit: h.base, diff, testCommand: COMMAND };
+      expect(await h.port().runBaselineTests(request)).toEqual({ ok: true, run: { result: 'pass', testCount: 2 } });
+      expect(await h.port().runRevertedTests({ ...request, sourcePatch: sourcePatchOf(diff) }))
+        .toEqual({ ok: true, run: { result: 'fail', testCount: 2 } });
+      expect(existsSync(marker)).toBe(false);
+      // The same read by plain git does run them, so the marker can appear.
+      spawnSync('git', ['-c', 'diff.autoRefreshIndex=false', 'diff', h.base, '--'], { cwd: h.repo });
+      expect(existsSync(marker)).toBe(true);
+      writeFileSync(configPath, config);
+      writeFile(h.repo, 'src/prod.mjs', 'export const value = 2;\n');
+    }
+  });
+  it('refuses a diff that names git data or a file behind a link, and touches neither', async () => {
+    const victims = mkdtempSync(join(tmpdir(), 'fleet-mutation-proof-victims-'));
+    try {
+      writeFile(victims, 'file', 'kept\n');
+      const h = harnessWithSnapshot({
+        baseExtra: { '.gitattributes': '*.mjs filter=probe\n' }, baseLinks: { out: victims }, removeBaseFiles: ['out'],
+      });
+      const configPath = join(h.repo, '.git/config');
+      const config = readFileSync(configPath);
+      const real = await h.readDiff();
+      if (!real.ok) throw new Error('unreachable');
+      scriptAt(join(h.root, 'ran.sh'), `echo ran >> "${join(h.root, 'marker')}"\ncat`);
+      sh(h.repo, `git config filter.probe.clean "${join(h.root, 'ran.sh')}"`);
+      const section = (name: string) =>
+        `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -1 +1 @@\n-x\n+y\n`;
+      for (const diff of [section('.git/config') + real.diff, section('src/../.git/config') + real.diff, section('out/file')]) {
+        expect(await h.port().runBaselineTests({ worktreePath: h.repo, baseCommit: h.base, diff, testCommand: COMMAND }))
+          .toEqual({ ok: false, reason: 'worktree-changed' });
+      }
+      expect(existsSync(join(h.root, 'marker'))).toBe(false);
+      expect(readFileSync(join(victims, 'file'), 'utf8')).toBe('kept\n');
+      expect(h.order()).toEqual([]);
+      writeFileSync(configPath, config);
+    } finally {
+      rmSync(victims, { recursive: true, force: true });
+    }
+  });
+  it('reads a touched but unchanged file as unchanged and does not rewrite the index', async () => {
+    const h = harnessWithSnapshot({ baseExtra: { 'bin.dat': Buffer.from([0, 1, 2]) } });
+    const touched = ['bin.dat', 'package.json', 'src/base.test.mjs', 'src/prod.mjs'];
+    const before = await h.readDiff();
+    if (!before.ok) throw new Error('unreachable');
+    for (const name of touched) utimesSync(join(h.repo, name), 1_000_000, 1_000_000);
+    expect(sh(h.repo, 'git diff-files --name-only').split('\n')).toEqual(touched);
+    expect(await h.readDiff()).toEqual(before);
+    expect(await h.port().runBaselineTests({ worktreePath: h.repo, baseCommit: h.base, diff: before.diff, testCommand: COMMAND }))
+      .toEqual({ ok: true, run: { result: 'pass', testCount: 2 } });
+    expect(readFileSync(join(h.repo, '.git/index')).equals(h.initialIndex)).toBe(true);
+  });
+  it('still sweeps behind many records that cannot be swept, and drops those without a folder', async () => {
+    const h = harnessWithSnapshot();
+    const otherBase = join(h.root, 'other-tmp');
+    const record = (name: string, base: string, makeFolder: boolean) => {
+      writeFile(h.state, `${name}/tmpbase`, `${base}\n`);
+      writeFile(h.state, `${name}/private`, `${join(base, name)}\n`);
+      writeFile(h.state, `${name}/started`, `${Math.floor(Date.now() / 1000) - 4000}\n`);
+      if (makeFolder) mkdirSync(join(base, name), { recursive: true });
+    };
+    const other: string[] = [];
+    for (let i = 0; i < 9; i += 1) {
+      record(`fleet-mutation-proof.Agone${i}`, h.gateTmp, false);
+      other.push(`fleet-mutation-proof.Other${i}`);
+      record(other[i]!, otherBase, true);
+    }
+    record('fleet-mutation-proof.Zlast0', h.gateTmp, true);
+    const diff = await h.readDiff();
+    if (!diff.ok) throw new Error('unreachable');
+    expect(await h.port().runBaselineTests({ worktreePath: h.repo, baseCommit: h.base, diff: diff.diff, testCommand: COMMAND }))
+      .toEqual({ ok: true, run: { result: 'pass', testCount: 2 } });
+    const left = [...h.records()].sort();
+    rmSync(h.state, { recursive: true, force: true });
+    expect(h.folders()).toEqual([]);
+    expect(left).toEqual(other);
+    expect(readdirSync(otherBase).sort()).toEqual(other);
+  });
+  it('deletes nothing for a record that names the folder of another run', async () => {
+    const h = harnessWithSnapshot();
+    const victim = 'fleet-mutation-proof.Victim';
+    mkdirSync(join(h.gateTmp, victim));
+    const forged = ['fleet-mutation-proof.Forged', 'unrelated'];
+    for (const name of forged) {
+      writeFile(h.state, `${name}/tmpbase`, `${h.gateTmp}\n`);
+      writeFile(h.state, `${name}/private`, `${join(h.gateTmp, victim)}\n`);
+      writeFile(h.state, `${name}/started`, '1\n');
+    }
+    expect((await h.readDiff()).ok).toBe(true);
+    const diff = await h.readDiff();
+    if (!diff.ok) throw new Error('unreachable');
+    expect(await h.port().runBaselineTests({ worktreePath: h.repo, baseCommit: h.base, diff: diff.diff, testCommand: COMMAND }))
+      .toEqual({ ok: true, run: { result: 'pass', testCount: 2 } });
+    const [folders, records] = [h.folders(), h.records()];
+    rmSync(h.state, { recursive: true, force: true });
+    rmSync(join(h.gateTmp, victim), { recursive: true, force: true });
+    expect(folders).toEqual([victim]);
+    expect([...records].sort()).toEqual(forged);
+  });
+  it('reads the diff without the settings of the checkout, also when they change after the check', async () => {
+    const h = harnessWithSnapshot({ baseExtra: { '.gitattributes': '*.mjs filter=probe diff=probe\n' } });
+    const git = (name: string) => join(h.repo, '.git', name);
+    const marker = join(h.root, 'marker');
+    const config = readFileSync(git('config'));
+    writeFile(h.repo, 'src/prod.mjs', 'export const value = 2; // not staged\n');
+    scriptAt(join(h.root, 'ran.sh'), `echo ran >> "${marker}"\ncat`);
+    const run = join(h.root, 'ran.sh');
+    writeFile(h.root, 'bad', `[filter "probe"]\n  clean = ${run}\n  process = ${run}\n[diff "probe"]\n  textconv = ${run}\n  command = ${run}\n[diff]\n  external = ${run}\n`);
+    // A repository that waits beside the checkout, with an unstaged change and a filter of its own.
+    const nested = join(h.root, 'nested');
+    writeFile(nested, '.gitattributes', '* filter=probe\n');
+    writeFile(nested, 'file', 'one\n');
+    sh(nested, 'git init -q . && git config user.email t@example.invalid && git config user.name test && git add -A && git commit -qm n');
+    const nestedCommit = sh(nested, 'git rev-parse HEAD');
+    sh(nested, `git config filter.probe.clean "${run}"`);
+    writeFile(nested, 'file', 'two\n');
+    const realGit = sh(h.root, 'command -v git', { PATH: process.env.PATH ?? '/usr/bin:/bin' });
+    const swaps: Record<string, string> = {
+      config: 'cat "$HOME/bad" >> "$g/config"',
+      include: `printf '[include]\\n  path = %s\\n' "$HOME/bad" >> "$g/config"`,
+      worktree: `printf '[core]\\n  repositoryformatversion = 1\\n[extensions]\\n  worktreeConfig = true\\n' >> "$g/config"; cp "$HOME/bad" "$g/config.worktree"`,
+      attributes: `cat "$HOME/bad" >> "$g/config"; mkdir -p "$g/info"; echo '* filter=probe diff=probe' > "$g/info/attributes"`,
+      nested: 'rmdir "$HOME/repo/sub"; mv "$HOME/nested" "$HOME/repo/sub"',
+    };
+    for (const [name, swap] of Object.entries(swaps)) {
+      if (name === 'nested') {
+        sh(h.repo, `git update-index --add --cacheinfo 160000,${nestedCommit},sub`);
+        mkdirSync(join(h.repo, 'sub'));
+      }
+      const before = await h.readDiff();
+      expect(before.ok).toBe(true);
+      // The first git call after the check (for a nested repository: the diff itself) changes the checkout, then answers.
+      scriptAt(join(h.root, 'bin/git'), `g=$HOME/repo/.git
+case " $* " in ${name === 'nested' ? '' : '*" rev-parse "*|'}*" diff "*) if [ ! -e "$HOME/swapped" ]; then : > "$HOME/swapped"; ${swap}; fi;; esac
+exec "${realGit}" "$@"`);
+      const read = await h.readDiff();
+      rmSync(join(h.root, 'bin/git'));
+      expect([name, existsSync(join(h.root, 'swapped')), existsSync(marker)]).toEqual([name, true, false]);
+      expect(read).toEqual(before);
+      spawnSync('git', ['-c', 'diff.autoRefreshIndex=false', 'diff', '--ignore-submodules=none', h.base, '--'], { cwd: h.repo });
+      expect([name, existsSync(marker)]).toEqual([name, true]);
+      expect(await h.readDiff()).toEqual({ ok: false, reason: 'worktree-untrusted' });
+      for (const path of [marker, join(h.root, 'swapped'), git('config.worktree'), git('info/attributes'), join(h.repo, 'sub')]) {
+        rmSync(path, { recursive: true, force: true });
+      }
+      writeFileSync(git('config'), config);
+    }
+    writeFileSync(git('index'), h.initialIndex);
+    writeFile(h.repo, 'src/prod.mjs', 'export const value = 2;\n');
+  });
+  it('gives the diff of plain git for ordinary changes, in a main and in a linked worktree', async () => {
+    const h = harnessWithSnapshot();
+    const main = join(h.root, 'ma in');
+    const linked = join(h.root, 'linked');
+    for (const name of ['staged', 'unstaged', 'both', 'deleted', 'gone', 'renamed', 'mode', 'sp ace\ttab']) writeFile(main, `src/${name}`, `${name}\n1\n2\n3\n`);
+    writeFile(main, 'src/binary', Buffer.from([0, 1, 2]));
+    writeFile(main, '.gitignore', 'ignored\n');
+    sh(main, 'git init -q . && git config user.email t@example.invalid && git config user.name test && git add -A && git commit -qm base');
+    const base = sh(main, 'git rev-parse HEAD');
+    writeFile(main, '.git/info/exclude', 'excluded\n');
+    sh(main, 'git worktree add -q --detach ../linked');
+    sh(linked, 'git update-index --split-index');
+    for (const repo of [main, linked]) {
+      for (const name of ['staged', 'both', 'sp ace\ttab', '-new\nline']) writeFile(repo, `src/${name}`, 'staged edit\n');
+      sh(repo, 'git add -A && git rm -q src/deleted && git mv src/renamed src/moved');
+      for (const name of ['unstaged', 'both']) writeFile(repo, `src/${name}`, 'later edit\n');
+      writeFile(repo, 'src/binary', Buffer.from([0, 9, 2]));
+      rmSync(join(repo, 'src/gone'));
+      chmodSync(join(repo, 'src/mode'), 0o755);
+      for (const name of ['ignored', 'excluded']) writeFile(repo, name, 'x\n');
+      const index = sh(repo, 'git rev-parse --path-format=absolute --git-path index');
+      const bytes = readFileSync(index);
+      const tree = () => sh(main, 'find . ../linked -printf "%p %y %s %T@\\n" | sort');
+      // Plain git itself renews the time of a shared index, so it goes first.
+      const expected = plainDiff(repo, base);
+      const before = tree();
+      expect(expected.match(/^diff --git /gm)).toHaveLength(11);
+      const request = { worktreePath: repo, baseCommit: base };
+      expect(await h.port().readDiff(request)).toEqual({ ok: true, diff: expected });
+      expect(readFileSync(index).equals(bytes)).toBe(true);
+      expect(tree()).toBe(before);
+      expect(await h.port().runBaselineTests({ ...request, diff: expected, testCommand: ['true'] }))
+        .toEqual({ ok: true, run: { result: 'error', testCount: 0 } });
+      writeFile(repo, 'src/untracked', 'x\n');
+      expect(await h.port().readDiff(request)).toEqual({ ok: false, reason: 'untracked-files-present' });
+      expect(await h.port().readDiff({ ...request, worktreePath: join(repo, 'src') })).toEqual({ ok: false, reason: 'diff-unreadable' });
+    }
+  });
+  it('keeps no output of install, build or tests, and answers as without it', async () => {
+    const h = harnessWithSnapshot({ noisyYarn: true });
+    scriptAt(join(h.root, 'noisy.sh'), `${NOISE}find "$TMPDIR/.." -maxdepth 1 -type f -size +64k > "$HOME/large"\nexec "$@"`);
+    const diff = await h.readDiff();
+    if (!diff.ok) throw new Error('unreachable');
+    expect(await h.port().runBaselineTests({
+      worktreePath: h.repo, baseCommit: h.base, diff: diff.diff,
+      testCommand: ['sh', '-c', 'exec "$HOME/noisy.sh" "$@"', 'noisy', ...COMMAND],
+    })).toEqual({ ok: true, run: { result: 'pass', testCount: 2 } });
+    expect(readFileSync(join(h.root, 'large'), 'utf8')).toBe('');
+  });
+  it('names itself a shadow measurement, also when its options are refused', () => {
+    expect(makeHarness().port().mode).toBe('shadow');
+    expect(createMutationProofPort(null).mode).toBe('shadow');
+  });
+  it('runs no filter, hook or external diff that the clone configures', async () => {
+    const h = harnessWithSnapshot({
+      baseExtra: { '.gitattributes': '*.mjs filter=probe\n' },
+      globalGitConfig: true,
+    });
+    const diff = await h.readDiff();
+    expect(diff.ok).toBe(true);
+    if (!diff.ok) throw new Error('unreachable');
+    expect(await h.port().runBaselineTests({ worktreePath: h.repo, baseCommit: h.base, diff: diff.diff, testCommand: COMMAND }))
+      .toEqual({ ok: true, run: { result: 'pass', testCount: 2 } });
+    expect(existsSync(join(h.root, 'marker'))).toBe(false);
+  });
+});

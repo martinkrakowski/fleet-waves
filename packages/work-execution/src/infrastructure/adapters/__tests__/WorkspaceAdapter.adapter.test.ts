@@ -12,6 +12,9 @@ import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import { RECOVERY_GIT_CONFIG } from '../WorkspaceAdapter.adapter.js';
 import { pinnedLocalGitArgv } from '../GitClonePinning.helper.js';
 
+// Real git in new repositories: 3 s on a free host, over the default limit of 5 s when the disk is busy.
+vi.setConfig({ testTimeout: 30_000 });
+
 const CONFIG_READ_ARGS = ['config', '-z', '--local', '--includes', '--name-only', '--list'];
 
 /** A pinned `env ... git -C <path> ...` call, or a bare `git` call. */

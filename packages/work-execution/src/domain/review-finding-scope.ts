@@ -1,7 +1,7 @@
 /**
  * KF-33a: the pure scope rule for a fix round's review findings. A finding is
  * in scope when it names no file (a general finding) or its file is one of the
- * paths the lane changed between the run's base and the prior attempt's head,
+ * paths the lane changed between the prior attempt's own base and its head,
  * or a path the work order owns, changed or not.
  * Fail closed: an unreadable changed-path or owned-path set (null) keeps every
  * finding in scope. Pure: no reads, no throws.
