@@ -1,0 +1,17 @@
+{
+  "$schema": "https://turbo.build/schema.json",
+  "extends": ["//"],
+  "tasks": {
+    "test": {
+      "inputs": [
+        "$TURBO_EXTENDS$",
+        "$TURBO_ROOT$/apps/api/server/wiring/__tests__/fixtures/v1-runs.recorded.json",
+        "$TURBO_ROOT$/apps/api/test/fixtures/v1-runs-passes.json",
+        "$TURBO_ROOT$/apps/api/server/routes/setup/**",
+        "$TURBO_ROOT$/packages/onboarding/src/**",
+        "$TURBO_ROOT$/packages/tooling/src/**",
+        "$TURBO_ROOT$/packages/installation/src/agy-security.ts"
+      ]
+    }
+  }
+}

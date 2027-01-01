@@ -1,0 +1,14 @@
+{
+  "$schema": "https://turbo.build/schema.json",
+  "extends": ["//"],
+  "tasks": {
+    "test": {
+      "inputs": [
+        "$TURBO_EXTENDS$",
+        "$TURBO_ROOT$/packages/work-execution/src/infrastructure/adapters/BaseTestRun.helper.ts",
+        "$TURBO_ROOT$/packages/work-execution/src/infrastructure/adapters/HostTestProof.helper.ts",
+        "$TURBO_ROOT$/packages/shared/src/**"
+      ]
+    }
+  }
+}
