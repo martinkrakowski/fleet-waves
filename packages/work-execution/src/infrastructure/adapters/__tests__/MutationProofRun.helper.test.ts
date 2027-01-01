@@ -1235,11 +1235,10 @@ i=0; while [ ! -e "${h.root}/go" ] && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i + 
     const h = harnessWithSnapshot();
     const request = { worktreePath: h.repo, baseCommit: h.base };
     const run = { ...request, diff: plainDiff(h.repo, h.base), testCommand: COMMAND };
-    const state = h.env['XDG_STATE_HOME'] ?? '';
-    h.env['XDG_STATE_HOME'] = `${state}/`;
+    Object.assign(h.env, { XDG_STATE_HOME: `${join(h.root, 'state')}/` });
     expect(await h.port().runBaselineTests(run)).toEqual({ ok: true, run: { result: 'pass', testCount: 2 } });
     scriptAt(join(h.root, 'bin', 'mkdir'), 'echo "$*" >> "$HOME/mkdir-called"\nexit 1');
-    h.env['XDG_STATE_HOME'] = 'state';
+    Object.assign(h.env, { XDG_STATE_HOME: 'state' });
     expect(await h.port().readDiff(request)).toEqual({ ok: false, reason: 'diff-unreadable' });
     expect(await h.port().runBaselineTests(run)).toEqual({ ok: false, reason: 'host-unanswered' });
     expect(existsSync(join(h.root, 'mkdir-called'))).toBe(false);
