@@ -4102,6 +4102,18 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'refused', reason: 'busy' };
     }
 
+    //    Nested repositories, asked again here: the inspection called the
+    //    probe earlier, so a repository that appeared since is seen only now.
+    //    `present` refuses busy (fails closed); `unknown` is the method's own
+    //    unknown, and the worktree is kept.
+    const nestedCommits = await readNestedCommits(executor, worktreePath);
+    if (nestedCommits === 'unknown') {
+      return { outcome: 'unknown', reason: 'the nested commit search could not answer' };
+    }
+    if (nestedCommits === 'present') {
+      return { outcome: 'refused', reason: 'busy' };
+    }
+
     //    Bounded activity: the porcelain status cannot see writes to ignored
     //    files, so the removal re-runs the bounded file walk and refuses busy
     //    when the newest mtime moved past the value read under the caller's

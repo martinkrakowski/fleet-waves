@@ -63,6 +63,7 @@ import { conductedRunnerOf } from './conducted-host.js';
 import { inexpressibleFixSeatIdsOf } from './run-assignment.js';
 import { reviewFactsOf } from './review-fix.js';
 import { acceptanceFactsOf } from './merge.js';
+import { laneDiffBaseOf } from './slow-gate-base-update.js';
 import { premergeCarryFactsOf } from './carry.js';
 import { unownedSlowRerunOf } from './outside-owned.js';
 import {
@@ -370,12 +371,14 @@ function wholePathListOf(answer: unknown): readonly string[] | null {
 
 /**
  * The lane's whole diff between the run's first attempt's base and the latest attempt's head, read through the
- * latest attempt's recorded host. Undefined when `readChangedPaths` is not wired; null when anything of it is
- * missing, malformed or cannot be read.
+ * latest attempt's recorded host. Once the run's journal holds a completed refresh of an accept key, the latest
+ * attempt's base is read instead, so the diff never holds what `main` changed. Undefined when `readChangedPaths`
+ * is not wired; null when anything of it is missing, malformed or cannot be read.
  */
 async function laneDiffForReGate(
   ctx: AdvanceStepContext,
   record: LaneRunRecord,
+  entries: readonly LaneRunJournalEntryRecord[],
   latest: AttemptRecord,
   attemptRecords: readonly (AttemptRecord | null)[],
 ): Promise<readonly string[] | null | undefined> {
@@ -394,8 +397,12 @@ async function laneDiffForReGate(
   ) {
     return null;
   }
+  const base = laneDiffBaseOf(entries, latest, first.baseCommit);
+  if (base === null) {
+    return null;
+  }
   try {
-    return wholePathListOf(await read(latest.worktreePath, first.baseCommit, head, host));
+    return wholePathListOf(await read(latest.worktreePath, base, head, host));
   } catch {
     return null;
   }
@@ -413,7 +420,7 @@ async function unownedSlowRerunAllowed(
   if (rerun === null) {
     return false;
   }
-  const diff = await laneDiffForReGate(ctx, record, latest, attemptRecords);
+  const diff = await laneDiffForReGate(ctx, record, entries, latest, attemptRecords);
   if (diff === null) {
     return false;
   }

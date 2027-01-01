@@ -1,5 +1,6 @@
 import { defineEventHandler } from "h3";
 import { readObjectBody } from "../../wiring/http-input";
+import { presentedToken } from "../../wiring/presented-token";
 import {
   KillallStoreError,
   workComposition,
@@ -31,8 +32,10 @@ export default defineEventHandler(async (event) => {
   }
   try {
     const composition = workComposition();
+    // The verified caller names the audit event; unusable ones fall back to web-api.
+    const caller = presentedToken(event).actor;
     const ran = await composition.killallLimiter.run("killall", () =>
-      composition.killall.halt(),
+      composition.killall.halt(caller),
     );
     if (!ran.ok) {
       return busyResponse(event, operationId, ran.reason);
