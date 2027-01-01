@@ -540,9 +540,11 @@ export function createNamedBreakReader(
         return { state: 'nothing-to-run' };
       }
       // The owned paths belong to the key: another set of paths is another job,
-      // and its start checks every break again. Their order does not matter.
+      // and its start checks every break again. Their order does not matter; they
+      // are sorted by code unit, so that the key is the same in every locale.
+      const owned = [...new Set(options.ownedPaths)].sort((a, b) => (a < b ? -1 : 1));
       const digest = createHash('sha256')
-        .update(JSON.stringify([parsed.breaks, [...new Set(options.ownedPaths)].sort()]))
+        .update(JSON.stringify([parsed.breaks, owned]))
         .digest('hex');
       return await readRecorded(headSha, digest, parsed.breaks, run)
         ?? await stageAndStart(options, parsed.breaks, headSha, digest, run);
