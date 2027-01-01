@@ -1,10 +1,13 @@
-import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { existsSync, rmSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { CommandExecutorPort } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
+import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import { ReadyUnitSourceAdapter } from '../ReadyUnitSourceAdapter.adapter.js';
 
 const COMMIT = 'a'.repeat(40);
@@ -91,5 +94,67 @@ describe('ReadyUnitSourceAdapter', () => {
     ['no tree', { 'rev-parse': COMMIT, log: '' }],
   ])('refuses main with %s', async (_name, answers) => {
     expect(await adapter(answers).readMain('/repo', 'origin/main')).toEqual({ outcome: 'unreadable' });
+  });
+
+  it('reads the main history without running the signature program', async () => {
+    const repo = join(folder, 'repo');
+    const home = join(folder, 'home');
+    const program = join(folder, 'gpg-program');
+    const marker = join(folder, 'gpg-marker');
+    await mkdir(repo);
+    await mkdir(home);
+    const env: Record<string, string> = {
+      PATH: process.env['PATH'] ?? '',
+      LANG: 'C',
+      HOME: home,
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_SYSTEM: '/dev/null',
+      GIT_AUTHOR_NAME: 'test',
+      GIT_AUTHOR_EMAIL: 'test@example.invalid',
+      GIT_COMMITTER_NAME: 'test',
+      GIT_COMMITTER_EMAIL: 'test@example.invalid',
+    };
+    const git = (...args: string[]): string =>
+      execFileSync('git', ['-C', repo, ...args], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+
+    git('init', '-q', '-b', 'main');
+    await writeFile(join(repo, 'file.txt'), 'content\n');
+    git('add', 'file.txt');
+    git('commit', '-q', '-m', 'signed subject');
+
+    // Insert a `gpgsig` header into the HEAD commit and store the rewritten object.
+    const raw = git('cat-file', 'commit', 'HEAD');
+    const separator = raw.indexOf('\n\n');
+    const signature = 'gpgsig -----BEGIN PGP SIGNATURE-----\n \n Q0YH\n -----END PGP SIGNATURE-----\n';
+    const signedHead = execFileSync('git', ['-C', repo, 'hash-object', '-t', 'commit', '-w', '--stdin'], {
+      env,
+      input: raw.slice(0, separator + 1) + signature + raw.slice(separator + 1),
+      encoding: 'utf8',
+    }).trim();
+    git('update-ref', 'refs/heads/main', signedHead);
+
+    await writeFile(program, `#!/bin/sh\necho ran >> '${marker}'\nexit 1\n`);
+    await chmod(program, 0o755);
+    git('config', 'log.showSignature', 'true');
+    git('config', 'gpg.program', program);
+
+    // Control: plain git starts the program for the same commit.
+    rmSync(marker, { force: true });
+    expect(git('log', '-1', '--format=%s')).toContain('signed subject');
+    expect(existsSync(marker)).toBe(true);
+
+    rmSync(marker, { force: true });
+    const local = new LocalExecutor();
+    const commandExecutor: CommandExecutorPort = {
+      run: async (argv, options) => await local.run(argv, { ...(options ?? {}), env }),
+    };
+    const main = await new ReadyUnitSourceAdapter({ commandExecutor }).readMain(repo, 'main');
+    expect(main).toEqual({
+      outcome: 'read',
+      commit: signedHead,
+      subjects: ['signed subject'],
+      paths: new Set(['file.txt']),
+    });
+    expect(existsSync(marker)).toBe(false);
   });
 });

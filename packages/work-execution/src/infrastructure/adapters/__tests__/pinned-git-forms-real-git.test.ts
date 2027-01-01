@@ -58,6 +58,7 @@ interface Fixture {
   readonly ownRepository: string;
   readonly bareRepository: string;
   readonly lookalike: string;
+  readonly fakeWorktree: string;
 }
 
 /**
@@ -104,21 +105,28 @@ function buildFixture(): Fixture {
   const ownRepository = path.join(root, 'own');
   git(root, 'clone', '-q', seed, ownRepository);
 
-  // The look-alike starts as a linked worktree; its `.git` file is replaced by
-  // the repository files of a bare clone, and the folder says it is not bare.
+  // A plain directory, not a linked worktree: its HEAD, objects, refs and config
+  // are copied from the bare clone, with core.bare=false and core.worktree=lookalike.
   const lookalike = path.join(root, 'lookalike');
   mkdirSync(lookalike);
-  for (const item of ['HEAD', 'objects', 'refs', 'config']) {
-    cpSync(path.join(bareRepository, item), path.join(lookalike, item), { recursive: true });
+  // A registered linked worktree whose `.git` file is replaced by those same bare
+  // clone files, so git is actually asked to read a folder of that shape there.
+  const fakeWorktree = path.join(root, 'fake-worktree');
+  git(clone, 'worktree', 'add', '-q', '-b', 'fake', fakeWorktree);
+  rmSync(path.join(fakeWorktree, '.git'), { force: true });
+  for (const dir of [lookalike, fakeWorktree]) {
+    for (const item of ['HEAD', 'objects', 'refs', 'config']) {
+      cpSync(path.join(bareRepository, item), path.join(dir, item), { recursive: true });
+    }
+    git(dir, 'config', 'core.bare', 'false');
+    git(dir, 'config', 'core.worktree', dir);
   }
-  git(lookalike, 'config', 'core.bare', 'false');
-  git(lookalike, 'config', 'core.worktree', lookalike);
 
-  for (const dir of [worktree, ownRepository, bareRepository, lookalike]) {
+  for (const dir of [worktree, ownRepository, bareRepository, lookalike, fakeWorktree]) {
     git(dir, 'config', 'log.showSignature', 'true');
     git(dir, 'config', 'gpg.program', program);
   }
-  return { signedHead, clone, worktree, ownRepository, bareRepository, lookalike };
+  return { signedHead, clone, worktree, ownRepository, bareRepository, lookalike, fakeWorktree };
 }
 
 const localExecutor = new LocalExecutor();
@@ -222,6 +230,50 @@ describe('pinned git forms with a real git', () => {
     const fixture = buildFixture();
     const result = await inspectForRemoval(fixture, fixture.lookalike);
     expect(result).toEqual({ outcome: 'refused', reason: 'not-a-linked-worktree' });
+    expect(programStarted()).toBe(false);
+  });
+
+  it('fails closed on a registered worktree whose folder only looks like a repository', async () => {
+    const fixture = buildFixture();
+    // Control: without the fixed settings, git reads the folder and starts the program.
+    rmSync(marker, { force: true });
+    const control = spawnSync('git', ['-C', fixture.fakeWorktree, ...LOG_HEAD], {
+      env,
+      encoding: 'utf8',
+      timeout: 20_000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    expect(control.status).toBe(0);
+    expect(control.stdout).toContain(fixture.signedHead);
+    expect(programStarted()).toBe(true);
+
+    // The same pinned call, with the bare-repository and signature pins relaxed,
+    // reads the folder and follows the repository's own signature setting.
+    const relaxedArgv = pinnedLocalGitArgv(fixture.fakeWorktree, LOG_HEAD).map((arg) => {
+      if (arg === 'safe.bareRepository=explicit') return 'safe.bareRepository=all';
+      if (arg === 'log.showSignature=false') return 'log.showSignature=true';
+      return arg;
+    });
+    rmSync(marker, { force: true });
+    const relaxed = spawnSync(relaxedArgv[0]!, relaxedArgv.slice(1), {
+      env,
+      encoding: 'utf8',
+      timeout: 20_000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    expect(relaxed.status).toBe(0);
+    expect(relaxed.stdout).toContain(fixture.signedHead);
+    expect(programStarted()).toBe(true);
+
+    rmSync(marker, { force: true });
+    const read = await pinnedRead(pinnedLocalGitArgv(fixture.fakeWorktree, LOG_HEAD));
+    expect(read.exitCode).not.toBe(0);
+    expect(read.stdout).toBe('');
+    expect(programStarted()).toBe(false);
+
+    rmSync(marker, { force: true });
+    const result = await inspectForRemoval(fixture, fixture.fakeWorktree);
+    expect(result).toEqual({ outcome: 'unknown', reason: 'git status failed' });
     expect(programStarted()).toBe(false);
   });
 
