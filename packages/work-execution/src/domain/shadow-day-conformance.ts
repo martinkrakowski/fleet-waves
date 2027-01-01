@@ -9,7 +9,12 @@
 import { isZonedIsoDateTime } from './conductor-halt.js';
 import { head12Of, parseLaneRunKey } from './lane-run-keys.js';
 import { LANE_RUN_ID_PATTERN, LANE_RUN_ONE_WAY_STEPS } from './lane-run-records.js';
-import { readBoundedDenseArray, readExactPlainRecord, snapshotPlainDataRecord } from './plain-record-reads.js';
+import {
+  readBoundedDenseArray,
+  readExactPlainRecord,
+  readPlainRecordWithOptionalKeys,
+  snapshotPlainDataRecord,
+} from './plain-record-reads.js';
 import type { ShadowCriterionEvaluation } from './shadow-evidence-ledger.js';
 import { divergenceDetailsOf, type ShadowDivergenceDetails, type ShadowDivergenceDiagnosticItem } from './shadow-day-merge-set.js';
 import { LANE_RUN_STATES } from './value-objects/LaneRunState.vo.js';
@@ -121,6 +126,7 @@ export interface ShadowConformanceRun {
     readonly result: 'pending' | 'pass' | 'fail' | 'unknown' | 'not-applicable';
   }[];
   readonly journal: readonly ShadowConformanceJournalEntry[];
+  readonly outsidePremerge?: { readonly headOid: string; readonly atIso: string } | null;
 }
 
 /** A shell-recorded merge of one pull request. */
@@ -267,6 +273,32 @@ const PARK_ESCALATED_REASON_CODE = 'park-escalated';
 
 const INPUT_KEYS: readonly string[] = ['day', 'runs', 'merges', 'headMoves', 'headMovesIncompleteFor'];
 const RUN_KEYS: readonly string[] = ['runId', 'tier', 'pullRequest', 'headOid', 'reviewReceipts', 'journal'];
+const OUTSIDE_PREMERGE_KEYS: readonly string[] = ['headOid', 'atIso'];
+
+type OutsidePremerge = { readonly headOid: string; readonly atIso: string };
+type OutsidePremergeRead =
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'present'; readonly value: OutsidePremerge | null }
+  | { readonly kind: 'invalid' };
+
+/**
+ * Reads the optional `outsidePremerge` field from a snapshot. Whether the key is
+ * present is asked of the snapshot with `Object.hasOwn`, never of the raw value.
+ * A present value must be `null` or a plain record with exactly `headOid` (40 hex)
+ * and `atIso`; a present `undefined` is malformed.
+ */
+function readOutsidePremerge(record: Record<string, unknown>): OutsidePremergeRead {
+  if (!Object.hasOwn(record, 'outsidePremerge')) return { kind: 'absent' };
+  const value = record.outsidePremerge;
+  if (value === null) return { kind: 'present', value: null };
+  if (value === undefined) return { kind: 'invalid' };
+  const inner = readExactPlainRecord(value, OUTSIDE_PREMERGE_KEYS);
+  if (inner === null) return { kind: 'invalid' };
+  const headOid = readHeadOid(inner.headOid);
+  const atIso = readIso(inner.atIso);
+  if (headOid === null || atIso === null) return { kind: 'invalid' };
+  return { kind: 'present', value: { headOid, atIso } };
+}
 const RECEIPT_KEYS: readonly string[] = ['kind', 'result'];
 const JOURNAL_KEYS: readonly string[] = ['kind', 'key', 'recordedAtIso', 'outcome', 'reasonCode', 'state'];
 const MERGE_KEYS: readonly string[] = ['pullRequest', 'headOid', 'atIso'];
@@ -450,8 +482,18 @@ function sameRunRecord(left: ShadowConformanceRun, right: ShadowConformanceRun):
     left.pullRequest === right.pullRequest &&
     left.headOid === right.headOid &&
     sameReceipts(left.reviewReceipts, right.reviewReceipts) &&
-    sameJournal(left.journal, right.journal)
+    sameJournal(left.journal, right.journal) &&
+    sameOutsidePremerge(left.outsidePremerge, right.outsidePremerge)
   );
+}
+
+function sameOutsidePremerge(
+  left: OutsidePremerge | null | undefined,
+  right: OutsidePremerge | null | undefined,
+): boolean {
+  if (left === undefined || left === null) return right === undefined || right === null;
+  if (right === undefined || right === null) return false;
+  return left.headOid === right.headOid && left.atIso === right.atIso;
 }
 
 /** Cost: linear in the two receipt lists, each capped by `SHADOW_CONFORMANCE_MAX_ENTRIES_PER_RUN`. */
@@ -913,14 +955,18 @@ function ruleCodeReview(run: ShadowConformanceRun, _merge: ShadowShellMerge, _co
 }
 
 /** Rule 4. Tier 2 only: some pre-merge receipt passed. Tier 1 skips this rule. */
-function rulePreMerge(run: ShadowConformanceRun, _merge: ShadowShellMerge, _context: RuleContext): RuleVerdict {
+function rulePreMerge(run: ShadowConformanceRun, merge: ShadowShellMerge, _context: RuleContext): RuleVerdict {
   if (run.tier !== 2) return null;
   if (hasPassingReceipt(run, 'pre-merge')) return null;
+  // A recorded pre-merge receipt of any non-passing result is never replaced by
+  // an outside status; only a run with no pre-merge receipt at all may use it.
+  if (hasOutsidePremerge(run, merge) && !hasReceipt(run, 'pre-merge')) return null;
   return 'pre-merge-missing';
 }
 
 /** Rule 5. A premerge success at this head was posted strictly before the merge. */
 function rulePremergePosted(run: ShadowConformanceRun, merge: ShadowShellMerge, _context: RuleContext): RuleVerdict {
+  if (hasOutsidePremerge(run, merge)) return null;
   const head12 = head12Of(run.headOid);
   for (const entry of run.journal) {
     if (isPremergeBefore(entry, head12, merge.atIso)) return null;
@@ -933,6 +979,20 @@ function hasPassingReceipt(run: ShadowConformanceRun, kind: ReviewKind): boolean
     if (receipt.kind === kind && receipt.result === 'pass') return true;
   }
   return false;
+}
+
+function hasReceipt(run: ShadowConformanceRun, kind: ReviewKind): boolean {
+  for (const receipt of run.reviewReceipts) {
+    if (receipt.kind === kind) return true;
+  }
+  return false;
+}
+
+function hasOutsidePremerge(run: ShadowConformanceRun, merge: ShadowShellMerge): boolean {
+  const outside = run.outsidePremerge;
+  if (outside === undefined || outside === null) return false;
+  if (outside.headOid !== run.headOid && outside.headOid !== merge.headOid) return false;
+  return Date.parse(outside.atIso) < Date.parse(merge.atIso);
 }
 
 function isGatePassed(entry: ShadowConformanceJournalEntry, head12: string | null): boolean {
@@ -990,12 +1050,17 @@ function readInputLists(record: Record<string, unknown>): Omit<ParsedInput, 'bou
 }
 
 function readRun(raw: unknown): ShadowConformanceRun | null {
-  const record = readExactPlainRecord(raw, RUN_KEYS);
+  const record = readPlainRecordWithOptionalKeys(raw, RUN_KEYS, ['outsidePremerge']);
   if (record === null) return null;
   const identity = readRunIdentity(record);
   if (identity === null) return null;
   const lists = readRunLists(record);
   if (lists === null) return null;
+  const outside = readOutsidePremerge(record);
+  if (outside.kind === 'invalid') return null;
+  if (outside.kind === 'present' && outside.value !== null) {
+    return { ...identity, ...lists, outsidePremerge: outside.value };
+  }
   return { ...identity, ...lists };
 }
 
@@ -1299,7 +1364,7 @@ export function readShadowConformanceRunDetailed(raw: unknown): ShadowRunReadRes
     const record = snapshotPlainDataRecord(raw);
     if (record === null || hasPollutingOwnKey(record)) return { ok: false, reason: 'invalid-input' };
     for (const key of Object.keys(record)) {
-      if (!RUN_KEYS.includes(key)) return { ok: false, reason: 'invalid-input' };
+      if (!RUN_KEYS.includes(key) && key !== 'outsidePremerge') return { ok: false, reason: 'invalid-input' };
     }
     for (const required of RUN_KEYS) {
       if (Object.hasOwn(record, required)) continue;
@@ -1318,7 +1383,13 @@ export function readShadowConformanceRunDetailed(raw: unknown): ShadowRunReadRes
     const pullRequest = readPullRequest(record.pullRequest);
     const headOid = readHeadOid(record.headOid);
     if (runId === null || pullRequest === null || headOid === null) return { ok: false, reason: 'invalid-input' };
-    return { ok: true, run: { runId, tier, pullRequest, headOid, reviewReceipts, journal } };
+    const outside = readOutsidePremerge(record);
+    if (outside.kind === 'invalid') return { ok: false, reason: 'invalid-input' };
+    const run: ShadowConformanceRun = { runId, tier, pullRequest, headOid, reviewReceipts, journal };
+    if (outside.kind === 'present' && outside.value !== null) {
+      return { ok: true, run: { ...run, outsidePremerge: outside.value } };
+    }
+    return { ok: true, run };
   } catch {
     // A revoked Proxy, or a reflection trap that throws, must become a typed refusal.
     return { ok: false, reason: 'invalid-input' };
