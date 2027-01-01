@@ -135,6 +135,7 @@ function removeRequest(): RemoveWorktreeRequest {
 /** The scripted set that reaches the activity walk in `inspectWorktreeForRemoval`. */
 function inspectCanned(walk: Partial<CommandRunResult>): Canned {
   return {
+    'fleet-nested-commits': { stdout: '' },
     'worktree list --porcelain': { stdout: worktreeList() },
     'pwd -P': { stdout: `${CLONE}\n` },
     'merge-base': { exitCode: 0 },
