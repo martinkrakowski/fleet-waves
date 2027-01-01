@@ -20,6 +20,10 @@ import { BUILT_IN_TOOLS, type ToolId } from '@fleet/tooling';
 
 import { probeGateToolchain, type GateToolchainProbeResult } from './gate-toolchain.js';
 import {
+  GATE_SANDBOX_CONF_PATH, MAX_SANDBOX_TEXT_BYTES, compareSandboxVersions, repositoryGitDir,
+  type GateSandboxVersionsProbeResult,
+} from './gate-sandbox-versions.js';
+import {
   GH_BINARY_CANDIDATES,
   hasGhTokenEnv,
   helpListsJsonFlag,
@@ -637,6 +641,40 @@ async function runOnHost(
   return runTrusted(deps.sshExecutor, remote.argv, budget);
 }
 
+const SANDBOX_CONFIG_SCRIPT = 'if [ -f "$1" ]; then head -c 65537 -- "$1"; else exit 2; fi';
+const SANDBOX_BLOB_SCRIPT =
+  '{ GIT_NO_LAZY_FETCH=1 git --no-optional-locks --git-dir="$1" cat-file blob "origin/main:$2" 2>/dev/null; printf "git-status:%s\\n" "$?" >&2; } | head -c 65537';
+export interface GateSandboxVersionsProbeOptions {
+  readonly configPath?: string;
+  readonly timeoutMs?: number;
+}
+/** Three bounded read-only commands over `runOnHost`; paths are script arguments only. */
+export async function probeGateSandboxVersions(
+  host: string,
+  deps: Required<Pick<NodeDoctorProbesDeps, 'localExecutor' | 'sshExecutor' | 'timeoutMs'>>,
+  options: GateSandboxVersionsProbeOptions = {},
+): Promise<GateSandboxVersionsProbeResult> {
+  const unreadable: GateSandboxVersionsProbeResult = { outcome: 'unknown', reason: 'the sandbox configuration cannot be read' };
+  const configPath = options.configPath ?? GATE_SANDBOX_CONF_PATH;
+  const budget = options.timeoutMs ?? deps.timeoutMs;
+  if (!/^(\/[A-Za-z0-9._@+-]+)+$/.test(configPath) || /\/\.\.?(?:\/|$)/.test(configPath) || !Number.isFinite(budget) || budget <= 0) return unreadable;
+  try {
+    const configRun = await runOnHost(deps, host, ['sh', '-c', SANDBOX_CONFIG_SCRIPT, 'sh', configPath], budget);
+    if (configRun.error !== undefined || configRun.signal !== null || configRun.exitCode === null || configRun.exitCode === 255) return unreadable;
+    if (configRun.exitCode === 2) return compareSandboxVersions(undefined);
+    if (configRun.exitCode !== 0 || Buffer.byteLength(configRun.stdout, 'utf8') > MAX_SANDBOX_TEXT_BYTES) return unreadable;
+    const gitDir = repositoryGitDir(configRun.stdout);
+    if (gitDir === undefined) return { outcome: 'unknown', reason: 'no repository folder in the sandbox configuration' };
+    const readBlob = async (file: string): Promise<string | undefined> => {
+      const result = await runOnHost(deps, host, ['sh', '-c', SANDBOX_BLOB_SCRIPT, 'sh', gitDir, file], budget);
+      if (result.error !== undefined || result.signal !== null || result.exitCode !== 0 ||
+          Buffer.byteLength(result.stdout, 'utf8') > MAX_SANDBOX_TEXT_BYTES || !result.stderr.split('\n').includes('git-status:0')) return undefined;
+      return result.stdout;
+    };
+    return compareSandboxVersions(configRun.stdout, await readBlob('.nvmrc'), await readBlob('package.json'));
+  } catch { return unreadable; }
+}
+
 /** The tool descriptor's version argv (`detect`), or undefined for an unknown id. */
 function versionArgvOf(toolId: ToolId): readonly string[] | undefined {
   return BUILT_IN_TOOLS.find((tool) => tool.id === toolId)?.detect.argv;
@@ -996,6 +1034,14 @@ export function createNodeDoctorProbes(deps: NodeDoctorProbesDeps = {}): DoctorP
 
     async gateToolchain(host, toolchainRoot): Promise<GateToolchainProbeResult> {
       return probeGateToolchain(host, toolchainRoot, sshExecutor, { timeoutMs });
+    },
+
+    async gateSandboxVersions(host): Promise<GateSandboxVersionsProbeResult> {
+      try {
+        return await probeGateSandboxVersions(host, executors, { timeoutMs });
+      } catch {
+        return { outcome: 'unknown', reason: 'the sandbox configuration cannot be read' };
+      }
     },
 
     async serverProbe(host, port): Promise<ServerProbeResult> {
