@@ -97,7 +97,8 @@ import type { MergeTrainPartnerOptions } from './advance-lane-run/merge-train-pa
 import { laneRunParkedConductCount } from '../../domain/lane-run-step-facts.js';
 import { isCalendarDateTime } from '../../domain/plain-record-reads.js';
 import type { LaneRunRecord } from '../../domain/lane-run-records.js';
-import type { LaneRunDecision } from '../../domain/lane-run-decider.js';
+import type { LaneRunStateValue } from '../../domain/value-objects/LaneRunState.vo.js';
+import type { LaneRunDecision, LaneRunFacts } from '../../domain/lane-run-decider.js';
 import { nextLaneRunAction, nextLaneRunActionUnderCreditHold } from '../../domain/lane-run-decider.js';
 import { holdNewModelWork } from '../../domain/new-model-work-hold.js';
 import { ciUnreadableExhausted } from '../../domain/lane-run-records.js';
@@ -451,6 +452,11 @@ export interface AdvanceLaneRunDependencies {
    */
   readonly ciFailureDetails?: CiFailureDetailsPort;
   /**
+   * `policy.conductor.attestAllowOldQualityFindings`: only when `true` may a premerge release carry to a head with a red
+   * quality check whose findings are all on old lines, as for the owner attestation; absent → such a head parks.
+   */
+  readonly attestAllowOldQualityFindings?: boolean;
+  /**
    * The checks that must have passed, as the owner attestation reads them from the merge policy. Absent → a red
    * quality check never lets a premerge release carry to a new head.
    */
@@ -469,6 +475,18 @@ export interface AdvanceLaneRunDependencies {
   readonly detachedReviews?: boolean;
   /** Starts a detached review and reads its state; never its verdict, which is only the recorded receipt. */
   readonly reviewJobs?: ReviewJobPort;
+}
+
+/** The CI read the unreadable streak counts: in `merging`, that of the moved pull request head, which a readable one ends. */
+function ciReadOf(
+  decision: LaneRunDecision,
+  facts: LaneRunFacts,
+): { readonly state: LaneRunStateValue; readonly ci: string; readonly head12: string | null } {
+  if (facts.state !== 'merging') {
+    return facts;
+  }
+  const unreadable = decision.kind === 'wait' && decision.reason === 'quality-check-unreadable';
+  return { state: 'watching-ci', ci: unreadable ? 'unknown' : 'passed', head12: facts.pr?.head12 ?? null };
 }
 
 /** The request shape the pure readers take for granted; anything else is a usage error. */
@@ -716,7 +734,9 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
     const tracked = decision.kind === 'park'
       ? { ok: true as const, record: recordIn }
       : await trackCiUnreadable(
-        this.ctx, recordIn, facts, reconcilingUnknownCi || (decision.kind === 'wait' && decision.reason === 'ci-unknown'), request,
+        this.ctx, recordIn, ciReadOf(decision, facts),
+        reconcilingUnknownCi || (decision.kind === 'wait' && (decision.reason === 'ci-unknown' || decision.reason === 'quality-check-unreadable')),
+        request,
       );
     if (!tracked.ok) {
       return tracked.result;

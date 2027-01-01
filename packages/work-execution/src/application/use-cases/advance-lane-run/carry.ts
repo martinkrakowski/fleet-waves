@@ -18,8 +18,10 @@ import {
   receiptCarryRefusalIsTransient,
   type PremergeCarry,
 } from '../../../domain/receipt-carry.js';
+import { signOffPassesOldQualityFindings } from '../../../domain/old-quality-findings.js';
 import { snapshotPlainDataRecord } from '../../../domain/plain-record-reads.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
+import type { CiFailureDetailsPort, ReadHeadCiFailureDetailsRequest } from '../../ports/out/CiFailureDetailsPort.out-port.js';
 import type { AdvanceStepContext } from './step-context.js';
 import { conductedRunnerOf } from './conducted-host.js';
 
@@ -27,8 +29,8 @@ import { conductedRunnerOf } from './conducted-host.js';
 export interface PremergeCarryRead {
   readonly carry: PremergeCarry | null;
   readonly refused: boolean;
-  /** The new head carries but for a red quality check that is not settled yet; absent otherwise. */
-  readonly qualityUnresolved?: true;
+  /** The new head would carry, but what is red in its CI could not be read; absent otherwise. */
+  readonly qualityUnreadable?: true;
 }
 
 export const NO_PREMERGE_CARRY: PremergeCarryRead = Object.freeze({ carry: null, refused: false });
@@ -107,7 +109,7 @@ export async function premergeCarryFactsOf(
       newHeadTreeSha: evidence.newHeadTreeSha,
       prChangedPaths: evidence.prChangedPaths,
       laneChangedPaths: lanePaths,
-      ci: ci === 'quality-unresolved' ? 'unknown' : ci,
+      ci: ci === 'quality-unreadable' ? 'unknown' : ci,
       decidedAtIso: nowIso,
     });
     if (result.carry) {
@@ -116,17 +118,17 @@ export async function premergeCarryFactsOf(
     return {
       carry: null,
       refused: !receiptCarryRefusalIsTransient(result.reason),
-      ...(ci === 'quality-unresolved' && result.reason === 'ci-not-ready' ? { qualityUnresolved: true as const } : {}),
+      ...(ci === 'quality-unreadable' && result.reason === 'ci-not-ready' ? { qualityUnreadable: true as const } : {}),
     };
   } catch {
     return NO_PREMERGE_CARRY;
   }
 }
 
-type CarryCi = 'passed' | 'failed' | 'pending' | 'unknown' | 'quality-unresolved';
+type CarryCi = 'passed' | 'failed' | 'pending' | 'unknown' | 'quality-unreadable';
 
 async function ciOf(ctx: AdvanceStepContext, headSha: string, prNumber: number | null): Promise<CarryCi> {
-  let state: Exclude<CarryCi, 'quality-unresolved'>;
+  let state: Exclude<CarryCi, 'quality-unreadable'>;
   try {
     const read = await ctx.deps.ciState?.readHeadCiState({ headSha });
     state = read !== undefined && read.headSha === headSha ? read.state : 'unknown';
@@ -137,11 +139,11 @@ async function ciOf(ctx: AdvanceStepContext, headSha: string, prNumber: number |
 }
 
 /**
- * What a failed CI read means for the carry. That read counts every red check, so the failure details decide:
- * a red check that is required, or is no quality check, stays `failed`. When only quality checks that are not
- * required are red, the head passes once every other check ended, each check of the CI rule passed and no finding
- * is on a line the pull request changed; until the checks ended it is `pending`. Findings on changed lines and an
- * answer that cannot be read are `quality-unresolved`: the run waits and says so. Unwired details: `failed`.
+ * What a failed CI read means for the carry. That read counts every red check, also while others still run, so the
+ * failure details decide. A red check that is required, or is no quality check, is `failed` at once. A red quality
+ * check that is not required is `pending` until every check ended; then the head passes only by the rule of the owner
+ * attestation (`signOffPassesOldQualityFindings`) and is `failed` otherwise. An answer that cannot be read, or a check
+ * of the CI rule that is not shown to have passed, is `quality-unreadable`, a wait with an end. Unwired: `failed`.
  */
 async function failedCiOf(ctx: AdvanceStepContext, headSha: string, prNumber: number | null): Promise<CarryCi> {
   const port = ctx.deps.ciFailureDetails;
@@ -156,23 +158,38 @@ async function failedCiOf(ctx: AdvanceStepContext, headSha: string, prNumber: nu
       ...(attestation === undefined ? {} : { attestation }),
     });
     if (details.headSha !== headSha) {
-      return 'quality-unresolved';
+      return 'quality-unreadable';
     }
     if (details.failureClass === 'other' || details.qualityCheckRequired === true) {
       return 'failed';
     }
+    if (details.failureClass === 'pending') {
+      return 'pending';
+    }
     if (details.failureClass === 'unknown') {
-      // `unknown` is an unreadable answer or a red check beside unfinished ones: this read names the red ones.
-      const red = await port.readHeadCiFailureDetails({ headSha, forFixRound: true });
-      return red.headSha === headSha && (red.failedChecks ?? []).length > 0 ? 'failed' : 'quality-unresolved';
+      return await unclassifiedCiOf(port, headSha, attestation);
     }
-    if (details.qualityCheckRequired !== false || details.qualityOnChangedLines !== 'none') {
-      return 'quality-unresolved';
+    const setting = ctx.deps.attestAllowOldQualityFindings;
+    if (signOffPassesOldQualityFindings(setting, details, headSha)) {
+      return 'passed';
     }
-    return details.failureClass === 'quality-only' && details.mustPassPassed === true ? 'passed' : 'pending';
+    // The rule said no. Only an answer that is missing, not one that is against the carry, is worth another read.
+    return setting !== true || details.qualityOnChangedLines === 'some' ? 'failed' : 'quality-unreadable';
   } catch {
-    return 'quality-unresolved';
+    return 'quality-unreadable';
   }
+}
+
+/** An `unknown` class is an unreadable answer, or red checks beside one that is neither passed nor failed: this read tells. */
+async function unclassifiedCiOf(
+  port: CiFailureDetailsPort,
+  headSha: string,
+  attestation: ReadHeadCiFailureDetailsRequest['attestation'],
+): Promise<CarryCi> {
+  // With the rule the answer is only for the asked head, as in the first read.
+  const red = await port.readHeadCiFailureDetails({ headSha, forFixRound: true, ...(attestation === undefined ? {} : { attestation }) });
+  const readable = red.headSha === headSha && (red.issues.length > 0 || (red.failedChecks ?? []).length > 0);
+  return readable ? 'failed' : 'quality-unreadable';
 }
 
 /**

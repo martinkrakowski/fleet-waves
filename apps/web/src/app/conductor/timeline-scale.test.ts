@@ -336,7 +336,7 @@ describe("LANE_RUN_WAIT_REASONS", () => {
     expect(LANE_RUN_WAIT_REASONS.has("halted")).toBe(true);
   });
 
-  it("carries the wait on an unresolved quality check", () => {
-    expect(LANE_RUN_WAIT_REASONS.has("quality-check-unresolved")).toBe(true);
+  it("carries the wait on an unreadable quality check", () => {
+    expect(LANE_RUN_WAIT_REASONS.has("quality-check-unreadable")).toBe(true);
   });
 });

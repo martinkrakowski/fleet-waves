@@ -778,6 +778,7 @@ export function buildLiveConductorDriver(
     ...(conductor.ciFailureDetails === undefined
       ? {}
       : { ciFailureDetails: instrumentPort(conductor.ciFailureDetails, passRecorder, { '*': 'pr-ops' }) }),
+    attestAllowOldQualityFindings: policy.attestAllowOldQualityFindings,
     ...(options.readCiRule === undefined ? {} : { readCiRule: options.readCiRule }),
     ciFixRounds: policy.ciFixRounds,
     // The brief of a CI-fix round names the merged tree its checks ran on; off unless the operator host sets

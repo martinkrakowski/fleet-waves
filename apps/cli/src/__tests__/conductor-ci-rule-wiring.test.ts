@@ -31,14 +31,23 @@ afterEach(async () => {
   await rm(stateDir, { recursive: true, force: true });
 });
 
-it('the live driver of `conductor run` is given the CI rule of the owner attestation', async () => {
-  const installation = { schemaVersion: 2, hosts: {}, forge: { mode: 'none' }, seats: [], chains: {} } as unknown as FleetInstallation;
+it.each([
+  ['run', ['run', '--live', '--once'], undefined],
+  ['run with the setting on', ['run', '--live', '--once'], true],
+  ['start', ['start', '--brief-request', '/none.json', '--tier', '2'], false],
+  ['start with the setting on', ['start', '--brief-request', '/none.json', '--tier', '2'], true],
+] as const)('the live driver of `conductor %s` is given the CI rule and the setting of the owner attestation', async (_name, args, setting) => {
+  const conductor = { enabled: false, ...(setting === undefined ? {} : { attestAllowOldQualityFindings: setting }) };
+  const installation = {
+    schemaVersion: 2, hosts: {}, forge: { mode: 'none' }, seats: [], chains: {}, policy: { conductor },
+  } as unknown as FleetInstallation;
   stateDir = await mkdtemp(join(tmpdir(), 'ci-rule-wiring-'));
+  advanceDeps.length = 0;
   const lines: string[] = [];
   const io = { stdout: (text: string) => void lines.push(text), stderr: () => undefined };
-  // The conductor is not enabled, so the command builds its driver and then refuses to run a pass.
+  // The conductor is not enabled, so the command builds its driver and then refuses.
   const code = await runCli(
-    ['conductor', 'run', '--live', '--once'],
+    ['conductor', ...args],
     io as never,
     createFleetCliRuntime({ installation }),
     undefined,
@@ -52,6 +61,7 @@ it('the live driver of `conductor run` is given the CI rule of the owner attesta
   expect(code).toBe(1);
   expect(lines.join('')).toContain('conductor-disabled');
   expect(advanceDeps).toHaveLength(1);
-  const { readCiRule } = advanceDeps[0] as AdvanceLaneRunDependencies;
+  const { readCiRule, attestAllowOldQualityFindings } = advanceDeps[0] as AdvanceLaneRunDependencies;
   await expect(readCiRule?.()).resolves.toEqual({ mustPass: ['gate'] });
+  expect(attestAllowOldQualityFindings).toBe(setting === true);
 });

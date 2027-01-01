@@ -126,6 +126,7 @@ export * from "./merge-train-candidate.js";
 export * from "./merged-prerequisite.js";
 export * from "./merged-tree.js";
 export * from "./new-model-work-hold.js";
+export * from "./old-quality-findings.js";
 export * from "./orchestrator-policy.js";
 export * from "./orchestrator-proposal.js";
 export * from "./orchestrator-redaction.js";

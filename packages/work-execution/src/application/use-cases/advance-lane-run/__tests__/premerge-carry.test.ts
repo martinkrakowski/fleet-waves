@@ -491,7 +491,7 @@ interface CarryRig {
   /** Retarget the open PR to another base branch from the next read on. */
   setBaseRef(baseRef: string): void;
   readonly evidenceCalls: { count: number };
-  run(): ReturnType<typeof advance>;
+  run(nowIso?: string): ReturnType<typeof advance>;
 }
 
 /** A merging Tier 2 run whose PR head moved to NEW_HEAD, with the owner receipt at the reviewed head. */
@@ -501,7 +501,7 @@ async function carryRig(options: {
   readonly lanePaths?: readonly string[] | null;
   readonly prBaseRef?: string;
   /** The CI ports of the run, in place of the plain `ci` answer. */
-  readonly forge?: Partial<Pick<AdvanceLaneRunDependencies, 'ciState' | 'ciFailureDetails' | 'readCiRule'>>;
+  readonly forge?: Partial<Pick<AdvanceLaneRunDependencies, 'ciState' | 'ciFailureDetails' | 'readCiRule' | 'attestAllowOldQualityFindings'>>;
 } = {}): Promise<CarryRig> {
   const harness = await mergingHarness({ premergeMode: 'auto-attest', prHeadSha: NEW_HEAD }, runRecord({ prNumber: 7 }));
   harness.setReceiptAnswer(ownerReceipt());
@@ -554,12 +554,12 @@ async function carryRig(options: {
     setBaseRef: (next) => {
       baseRef = next;
     },
-    run: () =>
+    run: (nowIso = LATER) =>
       new AdvanceLaneRunUseCase(deps).advanceLaneRun({
         runId: RUN_ID,
         lease: { holderId: HOLDER, fence: 1 },
         halted: false,
-        nowIso: LATER,
+        nowIso,
       }),
   };
 }
@@ -774,7 +774,7 @@ describe('a red quality check at the moved head, read through the real CI reader
   const SONAR = 'SonarCloud Code Analysis';
   interface Check {
     readonly name: string;
-    readonly conclusion: 'SUCCESS' | 'FAILURE' | 'CANCELLED' | 'SKIPPED' | null;
+    readonly conclusion: 'SUCCESS' | 'FAILURE' | 'CANCELLED' | 'SKIPPED' | 'NEUTRAL' | null;
     readonly required?: boolean | null;
     readonly app?: string;
   }
@@ -790,7 +790,7 @@ describe('a red quality check at the moved head, read through the real CI reader
     check('build-test', 'SUCCESS'), check('tests (cli)', 'SUCCESS'), check('e2e', 'SUCCESS'),
     check('gate', 'SUCCESS', { required: true }), redQuality(),
   ];
-  const BUCKETS = { SUCCESS: 'pass', FAILURE: 'fail', CANCELLED: 'cancel', SKIPPED: 'skipping' } as const;
+  const BUCKETS = { SUCCESS: 'pass', FAILURE: 'fail', CANCELLED: 'cancel', SKIPPED: 'skipping', NEUTRAL: 'skipping' } as const;
   const OLD_LINE = 40;
   const CHANGED_LINE = 2;
 
@@ -799,8 +799,12 @@ describe('a red quality check at the moved head, read through the real CI reader
     /** The line of the one finding. */
     readonly findingLine?: number;
     /** What the failure details read meets instead of the checks. */
-    readonly rollup?: 'refused' | 'throw';
-    readonly rule?: 'absent';
+    readonly rollup?: 'refused' | 'throw' | 'truncated' | 'another-commit';
+    readonly rule?: 'absent' | 'named-app';
+    /** The head the pull request has when the changed lines are read. */
+    readonly movedTo?: string;
+    /** `policy.conductor.attestAllowOldQualityFindings`; on unless a test says otherwise. */
+    readonly setting?: boolean | 'absent';
   }
 
   /** The production readers over one recorded set of forge answers; no process, no network. */
@@ -822,7 +826,10 @@ describe('a red quality check at the moved head, read through the real CI reader
         }
         return answers.rollup === 'refused'
           ? { exitCode: 1, stdout: '', stderr: '' }
-          : ok({ data: { repository: { object: { oid: NEW_HEAD, statusCheckRollup: { contexts: { pageInfo: { hasNextPage: false }, nodes } } } } } });
+          : ok({ data: { repository: { object: {
+            oid: answers.rollup === 'another-commit' ? MAIN_PARENT : NEW_HEAD,
+            statusCheckRollup: { contexts: { pageInfo: { hasNextPage: answers.rollup === 'truncated' }, nodes } },
+          } } } });
       }
       if (call.includes('/annotations')) {
         return ok([{ path: 'src/example.ts', start_line: answers.findingLine ?? OLD_LINE, end_line: answers.findingLine ?? OLD_LINE, message: 'a finding' }]);
@@ -831,16 +838,22 @@ describe('a red quality check at the moved head, read through the real CI reader
         return ok([{ filename: 'src/example.ts', patch: '@@ -1,2 +1,3 @@\n one\n+two\n three' }]);
       }
       if (call.includes('/pulls/7')) {
-        return { exitCode: 0, stdout: `${NEW_HEAD}\n`, stderr: '' };
+        return { exitCode: 0, stdout: `${answers.movedTo ?? NEW_HEAD}\n`, stderr: '' };
       }
-      return call.endsWith('/pulls') ? ok([{ number: 7, state: 'open', head: { sha: NEW_HEAD } }]) : { exitCode: 1, stdout: '', stderr: '' };
+      return call.endsWith('/pulls') ? ok([{ number: 7, state: 'open', head: { sha: args[1]?.split('/')[4] } }]) : { exitCode: 1, stdout: '', stderr: '' };
     };
     const forgeEvidence = new ForgeEvidenceAdapter({ owner: 'owner-example', repo: 'repo-example', runGh });
     const inspect = new InspectHeadCiStateUseCase({ forgeEvidence });
     return {
       ciState: new CiStateAdapter({ inspectHeadCiState: (request) => inspect.inspectHeadCiState(request) }),
       ciFailureDetails: new CiFailureDetailsAdapter({ owner: 'owner-example', repo: 'repo-example', runGh }),
-      ...(answers.rule === 'absent' ? {} : { readCiRule: async () => ({ mustPass: ['gate'] }) }),
+      ...(answers.rule === 'absent' ? {} : {
+        readCiRule: async () => ({
+          mustPass: ['gate'],
+          ...(answers.rule === 'named-app' ? { mustPassApps: [{ context: 'gate', appSlug: 'github-actions' }] } : {}),
+        }),
+      }),
+      ...(answers.setting === 'absent' ? {} : { attestAllowOldQualityFindings: answers.setting ?? true }),
     };
   }
   const runWith = async (answers: ForgeAnswers, evidence = cleanEvidence()) => {
@@ -850,51 +863,106 @@ describe('a red quality check at the moved head, read through the real CI reader
   };
   const PARKED = { outcome: 'parked', reason: 'branch-behind' };
   const PENDING = { outcome: 'waiting', reason: 'premerge-pending' };
-  const UNRESOLVED = { outcome: 'waiting', reason: 'quality-check-unresolved' };
+  const UNREADABLE = { outcome: 'waiting', reason: 'quality-check-unreadable' };
 
-  it('the plain CI read calls the head failed while its required checks still run', async () => {
-    const read = await forgeOf({ checks: JUST_MERGED }).ciState.readHeadCiState({ headSha: NEW_HEAD });
-    expect(read.state).toBe('failed');
-  });
-
-  it('waits, not parks, while the other checks of the head still run', async () => {
-    const { rig, result } = await runWith({ checks: JUST_MERGED });
-    expect(result).toEqual(PENDING);
-    expect(rig.harness.forgeRequests).toHaveLength(0);
+  it('waits, not parks, while the other checks of the head still run, whatever the setting and the finding', async () => {
+    for (const setting of [true, false, 'absent'] as const) {
+      for (const findingLine of [OLD_LINE, CHANGED_LINE]) {
+        const { rig, result } = await runWith({ checks: JUST_MERGED, setting, findingLine });
+        expect(result).toEqual(PENDING);
+        expect(rig.harness.forgeRequests).toHaveLength(0);
+      }
+    }
     const gateFirst = [...JUST_MERGED, check('gate', 'SUCCESS', { required: true })];
     expect((await runWith({ checks: gateFirst })).result).toEqual(PENDING);
   });
 
-  it('carries once every check ended, the gate passed and the finding is on an old line', async () => {
+  it('parks once every check ended while the setting is off or absent', async () => {
+    for (const setting of [false, 'absent'] as const) {
+      const { rig, result } = await runWith({ checks: ENDED, setting });
+      expect(result, String(setting)).toMatchObject(PARKED);
+      expect(rig.harness.forgeRequests).toHaveLength(0);
+    }
+  });
+
+  it('with the setting on, carries once every check ended, the gate passed and the finding is on an old line', async () => {
     const { rig, result } = await runWith({ checks: ENDED });
     expect(result).toMatchObject({ outcome: 'acted', step: 'premerge', key: carriedKey(), reasonCode: 'premerge-success' });
     expect(rig.harness.forgeRequests[0]).toMatchObject({ expectedHeadSha: NEW_HEAD, carriedFromHeadSha: COMMIT });
   });
 
-  it('waits while a check of the CI rule is not listed, was skipped, or the rule is not known', async () => {
+  it('waits while a check of the CI rule is not shown to have passed, or the rule is not known', async () => {
     const withGate = (gate: readonly Check[]) => [...ENDED.filter(({ name }) => name !== 'gate'), ...gate];
-    expect((await runWith({ checks: withGate([]) })).result).toEqual(PENDING);
-    expect((await runWith({ checks: withGate([check('gate', 'SKIPPED', { required: true })]) })).result).toEqual(PENDING);
-    expect((await runWith({ checks: ENDED, rule: 'absent' })).result).toEqual(PENDING);
+    expect((await runWith({ checks: withGate([]) })).result).toEqual(UNREADABLE);
+    expect((await runWith({ checks: withGate([check('gate', 'SKIPPED', { required: true })]) })).result).toEqual(UNREADABLE);
+    expect((await runWith({ checks: ENDED, rule: 'absent' })).result).toEqual(UNREADABLE);
   });
 
-  it('waits with its own reason when a finding is on a changed line, also while checks still run', async () => {
-    for (const checks of [ENDED, JUST_MERGED]) {
-      const { rig, result } = await runWith({ checks, findingLine: CHANGED_LINE });
-      expect(result).toEqual(UNRESOLVED);
-      expect(rig.harness.forgeRequests).toHaveLength(0);
-    }
+  it('takes the gate only from the app the rule names', async () => {
+    const otherApp = ENDED.map((entry) => (entry.name === 'gate' ? check('gate', 'SUCCESS', { required: true, app: 'another-app' }) : entry));
+    expect((await runWith({ checks: ENDED, rule: 'named-app' })).result).toMatchObject({ outcome: 'acted' });
+    expect((await runWith({ checks: otherApp, rule: 'named-app' })).result).toEqual(UNREADABLE);
+  });
+
+  it('parks once every check ended and a finding is on a changed line, or a check is neutral', async () => {
+    expect((await runWith({ checks: ENDED, findingLine: CHANGED_LINE })).result).toMatchObject(PARKED);
+    expect((await runWith({ checks: [...ENDED, check('optional', 'NEUTRAL')] })).result).toMatchObject(PARKED);
   });
 
   it('waits with its own reason when the forge does not say whether the check is required', async () => {
     const checks = [...ENDED.filter(({ name }) => name !== SONAR), redQuality({ required: null })];
-    expect((await runWith({ checks })).result).toEqual(UNRESOLVED);
+    expect((await runWith({ checks })).result).toEqual(UNREADABLE);
   });
 
-  it('waits with its own reason when the failure details cannot be read', async () => {
-    for (const rollup of ['refused', 'throw'] as const) {
-      expect((await runWith({ checks: ENDED, rollup })).result, rollup).toEqual(UNRESOLVED);
+  it('waits with its own reason when the details are unreadable, cut short or of another commit, or the pull request moved', async () => {
+    for (const rollup of ['refused', 'throw', 'truncated', 'another-commit'] as const) {
+      expect((await runWith({ checks: ENDED, rollup })).result, rollup).toEqual(UNREADABLE);
     }
+    expect((await runWith({ checks: ENDED, movedTo: '9'.repeat(40) })).result).toEqual(UNREADABLE);
+  });
+
+  describe('the wait on an unreadable answer', () => {
+    const at = (minute: number) => new Date(Date.parse(LATER) + minute * 60_000).toISOString();
+    const unreadableRig = () => carryRig({ forge: forgeOf({ checks: ENDED, rollup: 'refused' }) });
+
+    /** One pass at that minute, the driver's lease renewed as it does between passes. */
+    const passAt = async (rig: CarryRig, minute: number) => {
+      const nowIso = at(minute);
+      const leaseUntilIso = new Date(Date.parse(nowIso) + 5 * 60_000).toISOString();
+      expect((await rig.harness.runRepo.renewLease(RUN_ID, { holderId: HOLDER, fence: 1, nowIso, leaseUntilIso })).outcome).toBe('saved');
+      return rig.run(nowIso);
+    };
+    const streakOf = async (rig: CarryRig) => (await rig.harness.runRepo.get(RUN_ID))?.ciUnreadable ?? null;
+
+    it('ends in the park after enough reads and enough time, and the count is cleared', async () => {
+      const rig = await unreadableRig();
+      for (let read = 0; read < 10; read += 1) {
+        expect(await passAt(rig, read * 2)).toEqual(UNREADABLE);
+      }
+      expect(await streakOf(rig)).toEqual({ head12: NEW_HEAD12, count: 10, firstUnknownAtIso: at(0) });
+      expect(await passAt(rig, 20)).toMatchObject(PARKED);
+      expect(await streakOf(rig)).toBeNull();
+    });
+
+    it('does not end on time alone', async () => {
+      const rig = await unreadableRig();
+      for (let read = 0; read < 7; read += 1) {
+        expect(await passAt(rig, read * 4)).toEqual(UNREADABLE);
+      }
+    });
+
+    it('starts again after a readable answer and at another head', async () => {
+      const rig = await unreadableRig();
+      await passAt(rig, 0);
+      rig.movePrHead(NEW_HEAD, { ok: false, reason: 'refused', code: 'no-mirror' });
+      expect(await passAt(rig, 1)).toEqual(PENDING);
+      expect(await streakOf(rig)).toBeNull();
+      rig.movePrHead(NEW_HEAD, cleanEvidence());
+      await passAt(rig, 2);
+      rig.movePrHead('9'.repeat(40), cleanEvidence());
+      await passAt(rig, 3);
+      expect(await streakOf(rig)).toEqual({ head12: '9'.repeat(12), count: 1, firstUnknownAtIso: at(3) });
+    });
   });
 
   it('still parks on a required quality check, whether or not the other checks ended', async () => {
@@ -909,19 +977,20 @@ describe('a red quality check at the moved head, read through the real CI reader
       for (const checks of [ENDED, JUST_MERGED]) {
         const red = checks.map((entry) => (entry.name === 'sync' ? check('sync', conclusion) : entry));
         expect((await runWith({ checks: red })).result, conclusion).toMatchObject(PARKED);
+        const redAlone = red.filter(({ name }) => name !== SONAR);
+        expect((await runWith({ checks: redAlone })).result, conclusion).toMatchObject(PARKED);
       }
     }
   });
 
-  it('still parks on a move that is no clean base merge, whatever the quality check says', async () => {
-    for (const findingLine of [OLD_LINE, CHANGED_LINE]) {
-      const { result } = await runWith({ checks: ENDED, findingLine }, cleanEvidence({ newHeadTreeSha: 'f'.repeat(40) }));
-      expect(result).toMatchObject(PARKED);
-    }
+  it('an unreadable answer delays only a clean base merge: any other move parks at once', async () => {
+    const answers = { checks: ENDED, rollup: 'refused' } as const;
+    expect((await runWith(answers)).result).toEqual(UNREADABLE);
+    expect((await runWith(answers, cleanEvidence({ newHeadTreeSha: 'f'.repeat(40) }))).result).toMatchObject(PARKED);
   });
 
   it('names the quality check only when it is all that keeps the release from carrying', async () => {
-    const { result } = await runWith({ checks: ENDED, findingLine: CHANGED_LINE }, cleanEvidence({ automaticMergeTreeSha: null }));
+    const { result } = await runWith({ checks: ENDED, rollup: 'refused' }, cleanEvidence({ automaticMergeTreeSha: null }));
     expect(result).toEqual(PENDING);
   });
 
@@ -932,16 +1001,6 @@ describe('a red quality check at the moved head, read through the real CI reader
       },
     };
     const rig = await carryRig({ forge: { ...forgeOf({ checks: ENDED }), ciFailureDetails } });
-    expect(await rig.run()).toEqual(UNRESOLVED);
-  });
-
-  it('never takes the answer for another head', async () => {
-    const forge = forgeOf({ checks: ENDED });
-    const ciFailureDetails = {
-      readHeadCiFailureDetails: async (request: Parameters<CiFailureDetailsAdapter['readHeadCiFailureDetails']>[0]) =>
-        ({ ...(await forge.ciFailureDetails.readHeadCiFailureDetails(request)), headSha: MAIN_PARENT }),
-    };
-    const rig = await carryRig({ forge: { ...forge, ciFailureDetails } });
-    expect(await rig.run()).toEqual(UNRESOLVED);
+    expect(await rig.run()).toEqual(UNREADABLE);
   });
 });

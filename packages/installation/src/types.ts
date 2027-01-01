@@ -573,7 +573,7 @@ export interface ConductorPolicy {
   readonly maxDiffFiles?: number;
   /** Whether an ordered gate list runs on its host as one sequence, each command still with its own result; default false. */
   readonly gateSequence?: boolean;
-  /** Whether a sign-off may pass a failed quality check whose findings are all on lines the change did not touch; default false. Not read yet. */
+  /** Whether a sign-off may pass a failed quality check whose findings are all on lines the change did not touch, and carry to a head with one; default false. */
   readonly attestAllowOldQualityFindings?: boolean;
   /**
    * Whether a review runs as a detached job that a later pass accepts from its receipt; default false.
