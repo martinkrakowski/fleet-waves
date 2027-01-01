@@ -1,8 +1,10 @@
 // PT1a: the failing file a gate command's output names, and its carriage on gate results.
+import { readFileSync } from 'node:fs';
+
 import { describe, expect, it } from 'vitest';
 
 import { GatePredicateAdapter } from '../GatePredicateAdapter.adapter.js';
-import { extractFailingFile, extractFailingFiles } from '../GateFailingFile.helper.js';
+import { extractFailingFile, extractFailingFiles, readFailingFiles } from '../GateFailingFile.helper.js';
 import type { EvaluateGatePredicatesRequest } from '../../../application/ports/out/GatePredicatePort.out-port.js';
 import type {
   CommandExecutorPort,
@@ -155,6 +157,57 @@ describe('extractFailingFiles (GT2a)', () => {
       'packages/shared/src/index.ts',
       'packages/shared/src/other.ts',
     ]);
+  });
+
+  it('names the failing file of a recorded shell test run, and none for the files that passed', () => {
+    const recorded = readFileSync(new URL('./fixtures/shell-tests-one-failed.txt', import.meta.url), 'utf8');
+    expect(extractFailingFiles(recorded, '', WORKTREE, ['yarn', 'test:bin'])).toEqual(['tests/ocm-run-refusals.test.sh']);
+  });
+
+  const SHELL_TESTS = ['yarn', 'test:bin'];
+
+  it('names every shell test that failed by itself, and nothing from a line that only looks like the report', () => {
+    const output = [
+      'test-bin: FAILED tests/a.test.sh (exit 1)',
+      'test-bin: FAILED tests/b.test.sh (exit 123)',
+      'ok   test-bin: FAILED tests/c.test.sh (exit 1)',
+      '== tests/f.test.sh',
+    ].join('\n');
+    expect(extractFailingFiles(output, '', WORKTREE, SHELL_TESTS)).toEqual(['tests/a.test.sh', 'tests/b.test.sh']);
+  });
+
+  it.each([
+    'tests/b.test.sh (no result was recorded)',
+    'tests/b.test.sh (exit 137)',
+    'tests/b.test.sh (exit 143)',
+    'tests/b.test.sh (exit 128)',
+    'tests/b.test.sh (exit 124)',
+    'tests/b.test.sh (exit 127)',
+    'tests/b.test.sh (exit 75)',
+    'tests/b.test.sh',
+    'tests/../b.test.sh (exit 1)',
+    'elsewhere/b.test.sh (exit 1)',
+  ])('names no file of a shell test run that also reports FAILED %s', (report) => {
+    const ordinary = 'test-bin: FAILED tests/a.test.sh (exit 1)';
+    for (const lines of [[ordinary, `test-bin: FAILED ${report}`], [`test-bin: FAILED ${report}`, ordinary]]) {
+      expect(readFailingFiles(lines.join('\n'), '', WORKTREE, SHELL_TESTS)).toEqual({ files: [], unplaced: false });
+    }
+  });
+
+  it('reads the report of the shell test runner only for the command that runs it', () => {
+    const output = 'test-bin: FAILED tests/a.test.sh (exit 1)';
+    expect(extractFailingFiles(output, '', WORKTREE, ['corepack', 'yarn', 'test:bin'])).toEqual(['tests/a.test.sh']);
+    expect(extractFailingFiles(output, '', WORKTREE, ['yarn', 'test'])).toEqual([]);
+    expect(extractFailingFiles(output, '', WORKTREE, WORK_EXECUTION_TEST)).toEqual([]);
+  });
+
+  it('marks the list incomplete when the output is longer than what is scanned', () => {
+    const named = ' FAIL  src/a.test.ts > suite > first\n';
+    const fits = named + 'x'.repeat(1_000_000 - named.length - 1);
+    const files = ['packages/work-execution/src/a.test.ts'];
+    expect(readFailingFiles(fits, '', WORKTREE, WORK_EXECUTION_TEST)).toEqual({ files, unplaced: false });
+    expect(readFailingFiles(fits + 'x', '', WORKTREE, WORK_EXECUTION_TEST)).toEqual({ files, unplaced: true });
+    expect(readFailingFiles(fits, ' FAIL  src/b.test.ts > b', WORKTREE, WORK_EXECUTION_TEST)).toEqual({ files, unplaced: true });
   });
 
   it('returns an empty array without throwing on malformed inputs', () => {

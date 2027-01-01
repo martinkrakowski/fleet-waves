@@ -1230,7 +1230,7 @@ export async function tryEscalatePark(
   gathered: GatheredLaneRunFacts,
   request: AdvanceLaneRunRequest,
 ): Promise<AdvanceLaneRunResult> {
-  if (request.halted === true || gathered.facts.pendingIntent !== null) {
+  if (request.halted === true || request.newModelWorkHeld === true || gathered.facts.pendingIntent !== null) {
     return STAY_PARKED;
   }
   const limit = laneRunFixRoundLimitOf(record);

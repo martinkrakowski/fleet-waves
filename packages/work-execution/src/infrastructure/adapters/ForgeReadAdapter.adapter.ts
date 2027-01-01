@@ -249,6 +249,7 @@ export function parsePullRequestView(stdout: string, ref: PullRequestRef): ReadP
     number,
     state,
     mergeState,
+    ...(record.mergeStateStatus === 'DIRTY' ? { conflicted: true } : {}),
     headSha,
     headRef,
     baseRef,

@@ -1271,6 +1271,7 @@ async function laneDiffOf(
  * named is one of the lane's owned paths and no failing file lies in the lane's own diff since its first attempt's
  * base; a failure that names no file is retried once too, and one that cannot be read — an unreadable gate row, a cut
  * short file list, or an unreadable diff — is never retried (it goes to the fix round as before).
+ * After a fix round that changed nothing, `unownedSlowRerunOf` decides whether the head is owed one more run.
  * An infrastructure answer is retried up to `SLOW_GATE_INFRA_RETRIES` times without using up that one retry. Once those
  * are spent the run parks, and a resume since the last answer gives one more run; never past `LANE_RUN_MAX_RETRY`.
  */
@@ -1313,7 +1314,7 @@ async function slowGateRetryOf(
     // The bounded retries ran out and the run parked: a resume since then is worth one more run.
     return infra <= SLOW_GATE_INFRA_RETRIES ? acceptIntentsAtHead : acceptanceRetryOf(entries, record.runId, head12);
   }
-  if (latestKind === null || failed !== 1 || ctx.deps.executionJournal === undefined || ctx.deps.workOrderRepo === undefined) {
+  if (latestKind === null || failed > 2 || ctx.deps.executionJournal === undefined || ctx.deps.workOrderRepo === undefined) {
     return null;
   }
   // CI ran a known flake again itself, so a red `gate` is final.
@@ -1330,6 +1331,9 @@ async function slowGateRetryOf(
         return null;
       }
       return acceptIntentsAtHead;
+    }
+    if (failed !== 1) {
+      return null;
     }
     const workOrder = await ctx.deps.workOrderRepo.findWorkOrderById(record.workOrderId);
     if (workOrder === null) {

@@ -658,10 +658,48 @@ describe('RecordForgeObservationUseCase', () => {
     });
     expect(unreadable).toMatchObject({
       outcome: 'unavailable',
-      repositories: [{ pullRequests: 1, mergeRecords: 0, ownerItems: 0, problems: ['observation-refused'] }],
+      repositories: [{ pullRequests: 1, mergeRecords: 0, ownerItems: 0, problems: ['forge-read-unavailable'] }],
     });
     expect(await home.observations.findObservation(PROJECT, REPO)).toEqual(stored);
     expect(await home.item()).toMatchObject({ state: 'open', resolution: null });
+  });
+
+  it('rejects a named read that fails ForgeObservation validation before folding or applying it', async () => {
+    const invalidReads: readonly ForgeListedPullRequest[] = [
+      pull(3, 'merged', 'not-a-sha'),
+      { ...pull(3, 'merged'), mergedAtIso: 'not-a-date' },
+    ];
+    for (const failedListing of [false, true]) {
+      for (const invalid of invalidReads) {
+        const home = installation();
+        await home.waitForMerge(3);
+        if (failedListing) {
+          expect(await home.sync(forge('unavailable').port, T1).execute({})).toMatchObject({
+            outcome: 'unavailable', repositories: [{ problems: ['forge-read-unavailable'] }],
+          });
+        }
+        const stored = await home.observations.findObservation(PROJECT, REPO);
+        const sent: ObservePullRequestItemRequest[] = [];
+        const ownerItems = {
+          observePullRequest: async (request: ObservePullRequestItemRequest) => {
+            sent.push(request);
+            return home.ownerItems.observePullRequest(request);
+          },
+        };
+        const source = forge([], [invalid]);
+        const result = await home.sync(source.port, T2, { ownerItems }).execute({ pr: { repository: REPO, number: 3 } });
+        expect(result, `${failedListing} ${invalid.headSha} ${invalid.mergedAtIso}`).toEqual({
+          outcome: 'unavailable',
+          reason: 'sync-incomplete',
+          repositories: [report({ problems: ['forge-read-unavailable'] })],
+        });
+        expect(source.reads).toEqual([3]);
+        expect(await home.observations.findObservation(PROJECT, REPO), 'stored observation').toEqual(stored);
+        expect(await home.mergeRecords.listMergeRecords(), 'merge records').toEqual([]);
+        expect(sent, 'owner item calls').toEqual([]);
+        expect(await home.item()).toMatchObject({ state: 'open', resolution: null });
+      }
+    }
   });
 
   /**
@@ -849,5 +887,130 @@ describe('RecordForgeObservationUseCase', () => {
     }).execute({});
     expect(bounded).toMatchObject({ outcome: 'unavailable', repositories: [{ problems: ['observation-superseded'] }] });
     expect(seen).toEqual(['3 closed', '3 open', '3 open', '3 open']);
+  });
+
+  it('settles a merged clock refusal in the same call using a strictly newer clock or stored instant', async () => {
+    for (const newerFrom of ['clock', 'stored'] as const) {
+      const home = installation();
+      await home.waitForMerge(3);
+      let clockIso = T1;
+      let findCalls = 0;
+      const sent: ObservePullRequestItemRequest[] = [];
+      const observations = {
+        findObservation: async (projectId: string, repository: string) => {
+          findCalls += 1;
+          const found = await home.observations.findObservation(projectId, repository);
+          // The settle step sees a stored observation newer than the refused one.
+          if (newerFrom === 'stored' && findCalls === 1 && found !== null) {
+            return { ...found, readAtIso: T2 };
+          }
+          return found;
+        },
+        saveObservation: (request: Parameters<typeof home.observations.saveObservation>[0]) =>
+          home.observations.saveObservation(request),
+      };
+      const ownerItems = {
+        observePullRequest: async (request: ObservePullRequestItemRequest) => {
+          sent.push(request);
+          if (sent.length === 1) {
+            if (newerFrom === 'clock') clockIso = T2;
+            return { outcome: 'refused' as const, code: 'clock' as const, reason: 'older than item' };
+          }
+          return home.ownerItems.observePullRequest(request);
+        },
+      };
+      const result = await home.sync(forge([pull(3, 'merged')]).port, T1, {
+        nowIso: () => clockIso,
+        observations,
+        ownerItems,
+      }).execute({});
+      expect(result, newerFrom).toEqual({
+        outcome: 'recorded', repositories: [report({ mergeRecords: 1, ownerItems: 1 })],
+      });
+      expect(sent, newerFrom).toEqual([
+        { projectId: PROJECT, repository: REPO, number: 3, state: 'merged', source: 'merge-record', observedAtIso: T1 },
+        { projectId: PROJECT, repository: REPO, number: 3, state: 'merged', source: 'merge-record', observedAtIso: T2 },
+      ]);
+      expect(await home.item(), newerFrom).toMatchObject({ state: 'closed', resolution: { kind: 'merged', observedAtIso: T2 } });
+    }
+  });
+
+  it('reports a problem when a merged clock refusal cannot be settled', async () => {
+    const home = installation();
+    await home.waitForMerge(3);
+    let clockReads = 0;
+    const sent: ObservePullRequestItemRequest[] = [];
+    const ownerItems = {
+      observePullRequest: async (request: ObservePullRequestItemRequest) => {
+        sent.push(request);
+        return { outcome: 'refused' as const, code: 'clock' as const, reason: 'older than item' };
+      },
+    };
+    const result = await home.sync(forge([pull(3, 'merged')]).port, T1, {
+      nowIso: () => { clockReads += 1; return T1; },
+      ownerItems,
+    }).execute({});
+    expect(result).toEqual({
+      outcome: 'unavailable',
+      reason: 'sync-incomplete',
+      repositories: [report({ mergeRecords: 1, problems: ['owner-item-not-updated'] })],
+    });
+    expect(clockReads).toBe(2);
+    expect(sent).toHaveLength(1);
+    expect(await home.item()).toMatchObject({ state: 'open', resolution: null });
+
+    const retryFailure = ['clock', 'refused', 'throw'] as const;
+    for (const failure of retryFailure) {
+      const retry = installation();
+      await retry.waitForMerge(3);
+      let clockIso = T1;
+      const attempts: ObservePullRequestItemRequest[] = [];
+      const refusing = {
+        observePullRequest: async (request: ObservePullRequestItemRequest) => {
+          attempts.push(request);
+          if (attempts.length === 1) {
+            clockIso = T2;
+            return { outcome: 'refused' as const, code: 'clock' as const, reason: 'older than item' };
+          }
+          if (failure === 'throw') throw new Error('unreadable');
+          return { outcome: 'refused' as const, code: failure, reason: 'not settled' };
+        },
+      };
+      const retried = await retry.sync(forge([pull(3, 'merged')]).port, T1, {
+        nowIso: () => clockIso, ownerItems: refusing,
+      }).execute({});
+      expect(retried, failure).toEqual({
+        outcome: 'unavailable',
+        reason: 'sync-incomplete',
+        repositories: [report({ mergeRecords: 1, problems: ['owner-item-not-updated'] })],
+      });
+      expect(attempts.map(({ observedAtIso }) => observedAtIso), failure).toEqual([T1, T2]);
+      expect(await retry.item(), failure).toMatchObject({ state: 'open', resolution: null });
+    }
+  });
+
+  it('keeps a non-merged clock refusal a clean no-op without retrying', async () => {
+    for (const state of ['open', 'closed'] as const) {
+      const home = installation();
+      await home.waitForMerge(3);
+      let clockReads = 0;
+      const sent: ObservePullRequestItemRequest[] = [];
+      const ownerItems = {
+        observePullRequest: async (request: ObservePullRequestItemRequest) => {
+          sent.push(request);
+          return { outcome: 'refused' as const, code: 'clock' as const, reason: 'older than item' };
+        },
+      };
+      const result = await home.sync(forge([pull(3, state)]).port, T1, {
+        nowIso: () => { clockReads += 1; return T1; },
+        ownerItems,
+      }).execute({});
+      expect(result, state).toEqual({ outcome: 'recorded', repositories: [report()] });
+      expect(sent, state).toEqual([
+        { projectId: PROJECT, repository: REPO, number: 3, state, source: 'forge-observation', observedAtIso: T1 },
+      ]);
+      expect(clockReads, state).toBe(1);
+      expect(await home.item(), state).toMatchObject({ state: 'open', resolution: null });
+    }
   });
 });

@@ -52,7 +52,7 @@ import type { RemoteBranchHeadRead } from './composition/worktree-release.js';
 import { composeDaemon, type ComposedDaemon } from './composition/daemon.js';
 import { newUlid } from './ulid.js';
 import { composeTelemetry, type TelemetryConfiguredState, type TelemetryPolicyView } from './composition/telemetry.js';
-import { readFeatureProgressOf } from './composition/progress.js';
+import { readFeatureProgressOf, readWorkBoardOf } from './composition/progress.js';
 
 import {
   AcceptanceAssessmentAdapter,
@@ -244,6 +244,7 @@ import {
   ProjectProfileReadAdapter,
   ReadFeatureProgressUseCase,
   ReadOwnerTodoUseCase,
+  ReadWorkBoardUseCase,
   listClonesOnce,
   worktreeHostNameOf,
 } from '@fleet/work-execution';
@@ -1119,6 +1120,8 @@ export interface FleetCliRuntime {
     readonly readOwnerTodo: ReadOwnerTodoUseCase;
     /** The read-only feature-progress read behind `progress`; it writes nothing. */
     readonly readFeatureProgress: ReadFeatureProgressUseCase;
+    /** The read-only work-board read behind `board`; it never calls a forge. */
+    readonly readWorkBoard: ReadWorkBoardUseCase;
   };
   readonly conductor: {
     readonly laneRunRepository: LaneRunRepositoryAdapter;
@@ -2515,6 +2518,24 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
           nowIso: daemon.now,
         })
       : undefined;
+  // The read-only board reads share these inputs, while each use case gets
+  // its own call of the dependency builder (and so its own run map).
+  const boardReadInputs = {
+    stateDir,
+    profileRead: new ProjectProfileReadAdapter({
+      inspect: (req) => coordination.inspectProjectProfile.execute(req),
+      list: (req) => coordination.listProjectProfilesReadOnly.listProjectProfiles(req),
+    }),
+    ownerItems: new OwnerItemsReadAdapter(
+      {
+        listOwnerItems: (request) => coordination.listOwnerItemsReadOnly.listOwnerItems(request),
+        listOwnerQuestions: (request) =>
+          coordination.listOwnerQuestionsReadOnly.listOwnerQuestions(request),
+      },
+      () => new Date().toISOString(),
+      { isProxy: types.isProxy },
+    ),
+  } as const;
   return {
     installation: options?.installation,
     reviewLocator,
@@ -2576,25 +2597,9 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
         listMergeQueue: execution.listMergeQueue,
         nowIso: () => new Date().toISOString(),
       }),
-      // The read-only feature-progress read. The CLI's composed profile read
-      // binds no profile list yet (no board read exists here), so this fresh
-      // read-only adapter carries both the single read and the active list.
-      readFeatureProgress: readFeatureProgressOf({
-        stateDir,
-        profileRead: new ProjectProfileReadAdapter({
-          inspect: (req) => coordination.inspectProjectProfile.execute(req),
-          list: (req) => coordination.listProjectProfilesReadOnly.listProjectProfiles(req),
-        }),
-        ownerItems: new OwnerItemsReadAdapter(
-          {
-            listOwnerItems: (request) => coordination.listOwnerItemsReadOnly.listOwnerItems(request),
-            listOwnerQuestions: (request) =>
-              coordination.listOwnerQuestionsReadOnly.listOwnerQuestions(request),
-          },
-          () => new Date().toISOString(),
-          { isProxy: types.isProxy },
-        ),
-      }),
+      // The read-only feature-progress and work-board reads over one inputs constant.
+      readFeatureProgress: readFeatureProgressOf(boardReadInputs),
+      readWorkBoard: readWorkBoardOf(boardReadInputs),
     },
     conductor: orphanPullRequests === undefined ? conductor : { ...conductor, orphanPullRequests },
     runnerTunnel,

@@ -504,6 +504,16 @@ describe('adopted live actions', () => {
     expect(intentCount(h)).toBe(0);
     expect(h.forgeActions).toHaveLength(0);
   });
+  it('a pull request that conflicts with its base is readable, and the mark may only be true', async () => {
+    const reasonFor = async (conflicted: unknown): Promise<unknown> => {
+      const h = harness({ prAnswer: makePullRequestAnswer({ headSha: OTHER_HEAD, mergeState: 'blocked', conflicted }) });
+      return reportOf(await executeAdoptedLiveAction(h.deps, makeInput(h), DETECTOR)).reasonCode;
+    };
+    // The differing head is only reached when the answer itself was readable.
+    expect(await reasonFor(true)).toBe('head-mismatch');
+    expect(await reasonFor(false)).toBe('pr-unreadable');
+    expect(await reasonFor('yes')).toBe('pr-unreadable');
+  });
   it('a throwing pull-request read answers pr-unreadable without throwing', async () => {
     const h = harness();
     h.deps.forgePrRead.readPullRequest = async () => { throw new Error('read failed'); };
