@@ -10,7 +10,9 @@
  * and the forge head must equal the expected full head on every page, every page is followed by its cursor, the
  * nodes actually fetched are counted against `totalCount`, and any malformed
  * node makes the whole answer `unreadable` instead of a guess. Only
- * unresolved threads are returned. Every call is raced against the budget
+ * unresolved threads are returned, and only those whose first comment is by
+ * someone with a role in the repository: a thread by anyone else is left out
+ * and counted in the answer. Every call is raced against the budget
  * rule (a call with under 2 s left is not started) and the work is bounded
  * in pages, threads, stdout bytes and body bytes. Details are fixed phrases;
  * forge output and stderr never reach a result.
@@ -70,7 +72,7 @@ const FINDINGS_QUERY = `
             path
             line
             comments(first: 1) {
-              nodes { body author { __typename } }
+              nodes { body author { __typename } authorAssociation }
             }
           }
         }
@@ -255,6 +257,33 @@ function authorKindOf(typename: unknown): PullRequestAuthorKind | null {
   return null;
 }
 
+/**
+ * The role the comment's author has in the repository: `taken` for an owner,
+ * a member or a collaborator, `left-out` for anyone else. The words are looked
+ * up in a map, so a reserved key such as `__proto__` is no known word.
+ */
+const AUTHOR_ROLES = new Map<string, 'taken' | 'left-out'>([
+  ['OWNER', 'taken'],
+  ['MEMBER', 'taken'],
+  ['COLLABORATOR', 'taken'],
+  ['CONTRIBUTOR', 'left-out'],
+  ['FIRST_TIMER', 'left-out'],
+  ['FIRST_TIME_CONTRIBUTOR', 'left-out'],
+  ['MANNEQUIN', 'left-out'],
+  ['NONE', 'left-out'],
+]);
+
+/**
+ * The role of the comment's author in the repository, or null when the forge
+ * reports no association or a word this adapter does not know.
+ */
+function authorRoleOf(association: unknown): 'taken' | 'left-out' | null {
+  if (typeof association !== 'string') {
+    return null;
+  }
+  return AUTHOR_ROLES.get(association) ?? null;
+}
+
 /** The thread id and whether it is resolved, or null for a malformed node. */
 function identifyNode(node: unknown): { id: string; resolved: boolean; record: Record<string, unknown> } | null {
   if (!isRecord(node)) {
@@ -269,11 +298,17 @@ function identifyNode(node: unknown): { id: string; resolved: boolean; record: R
 }
 
 /**
- * One thread as a finding, `too-large` for an oversized unresolved body, or
- * null when malformed. A resolved thread's body is never returned, so its
- * size is not bounded here.
+ * One thread as a finding, `left-out` for an unresolved thread whose author
+ * has no role in the repository, `too-large` for an oversized unresolved body,
+ * or null when malformed. A resolved thread's body is never returned, so its
+ * size is not bounded here; the role of its author is still read, so an
+ * unknown word makes the whole answer unreadable.
  */
-function toFinding(id: string, node: Record<string, unknown>, resolved: boolean): PullRequestFinding | 'too-large' | null {
+function toFinding(
+  id: string,
+  node: Record<string, unknown>,
+  resolved: boolean,
+): PullRequestFinding | 'left-out' | 'too-large' | null {
   const path = node.path;
   const line = node.line;
   if (typeof path !== 'string') {
@@ -291,8 +326,17 @@ function toFinding(id: string, node: Record<string, unknown>, resolved: boolean)
   if (authorKind === null) {
     return null;
   }
+  const role = authorRoleOf(first.authorAssociation);
+  if (role === null) {
+    return null;
+  }
   if (resolved) {
     return { threadId: id, path, line, authorKind, state: 'resolved', text: '' };
+  }
+  // A thread that is left out is never returned, so its body size is not
+  // bounded here.
+  if (role === 'left-out') {
+    return 'left-out';
   }
   if (Buffer.byteLength(first.body, 'utf8') > MAX_BODY_BYTES) {
     return 'too-large';
@@ -304,6 +348,8 @@ interface ReadState {
   readonly findings: PullRequestFinding[];
   readonly seen: Set<string>;
   fetched: number;
+  /** The unresolved threads left out because their author has no role in the repository. */
+  leftOut: number;
   firstTotal: number | null;
   /** The first page; every later page must report the same pull request head. */
   first: Page | null;
@@ -353,7 +399,9 @@ function intakeNodes(state: ReadState, nodes: readonly unknown[]): Unavailable |
     if (finding === 'too-large') {
       return unavailable('too-large', 'a thread body is too large');
     }
-    if (!node.resolved) {
+    if (finding === 'left-out') {
+      state.leftOut += 1;
+    } else if (!node.resolved) {
       state.findings.push(finding);
     }
   }
@@ -394,7 +442,14 @@ export class PullRequestFindingsReadAdapter implements PullRequestFindingsReadPo
       return valid;
     }
 
-    const state: ReadState = { findings: [], seen: new Set<string>(), fetched: 0, firstTotal: null, first: null };
+    const state: ReadState = {
+      findings: [],
+      seen: new Set<string>(),
+      fetched: 0,
+      leftOut: 0,
+      firstTotal: null,
+      first: null,
+    };
     let cursor: string | null = null;
     for (let pageNumber = 1; ; pageNumber += 1) {
       if (pageNumber > MAX_PAGES) {
@@ -426,6 +481,7 @@ export class PullRequestFindingsReadAdapter implements PullRequestFindingsReadPo
       headRefName: state.first.headRefName,
       headRepository: state.first.headRepository,
       findings: state.findings,
+      leftOutCount: state.leftOut,
     };
   }
 
