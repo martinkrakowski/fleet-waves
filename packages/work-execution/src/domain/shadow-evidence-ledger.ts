@@ -50,12 +50,24 @@ export interface ShadowCriterionVerdict {
   readonly recordedAtIso: string;
 }
 
+/** The counts of a proof day, stored alongside its verdicts. */
+export interface ShadowDayStreak {
+  readonly clean: boolean;
+  readonly versionKey: string | null;
+  readonly countedRuns: number;
+  readonly countedTier2: number;
+  readonly s4AgreeingHeads: number;
+  readonly s6Tier1Runs: number;
+  readonly s6Tier2Runs: number;
+}
+
 /** One day's slice of the ledger. */
 export interface ShadowDayRecord {
   readonly day: string;
   readonly releaseSha: string | null;
   readonly mergesCompared: number | null;
   readonly verdicts: Readonly<Partial<Record<CutoverShadowCriterion, ShadowCriterionVerdict>>>;
+  readonly streak?: ShadowDayStreak;
 }
 
 /** The whole ledger the day-writer persists between runs. */
@@ -76,6 +88,18 @@ const CRITERION_SET: ReadonlySet<string> = new Set<string>(LEGACY_SHADOW_CRITERI
 const EVIDENCE_DAYS = CUTOVER_SHADOW_CONSECUTIVE_DAYS;
 const LEDGER_DAY_KEYS: readonly string[] = ['day', 'releaseSha', 'mergesCompared', 'verdicts'];
 const VERDICT_KEYS: readonly string[] = ['verdict', 'reason', 'digest', 'recordedAtIso'];
+const STREAK_KEYS: readonly string[] = [
+  'clean',
+  'versionKey',
+  'countedRuns',
+  'countedTier2',
+  's4AgreeingHeads',
+  's6Tier1Runs',
+  's6Tier2Runs',
+];
+const VERSION_KEY_40_PATTERN = /^[0-9a-f]{40}$/;
+const VERSION_KEY_64_PATTERN = /^[0-9a-f]{64}$/;
+const CLEAN_CRITERIA: readonly CutoverShadowCriterion[] = ['S1', 'S2', 'S3', 'S5', 'S7', 'S8', 'S9', 'S10', 'S11', 'S12'];
 
 const INVALID_LEDGER: ShadowLedgerFailure = { ok: false, reason: 'invalid-ledger' };
 type ShadowLedgerFailure = { readonly ok: false; readonly reason: 'invalid-ledger' };
@@ -190,11 +214,11 @@ function readBoundedDayList(value: unknown): readonly unknown[] | null {
 
 /** One day record, or null when any field is out of shape. */
 function readDayRecord(raw: unknown): ShadowDayRecord | null {
-  const snapshot = readExactPlainRecord(raw, LEDGER_DAY_KEYS);
+  const snapshot = readPlainRecordWithOptionalKeys(raw, LEDGER_DAY_KEYS, ['streak']);
   if (snapshot === null) {
     return null;
   }
-  const { day, releaseSha, mergesCompared, verdicts } = snapshot;
+  const { day, releaseSha, mergesCompared, verdicts, streak } = snapshot;
   if (typeof day !== 'string' || dayNumber(day) === null || isSecretShaped(day)) {
     return null;
   }
@@ -211,7 +235,21 @@ function readDayRecord(raw: unknown): ShadowDayRecord | null {
   if (mergesCompared !== null && readVerdictsResult.S1 === undefined) {
     return null;
   }
-  return { day, releaseSha, mergesCompared, verdicts: readVerdictsResult };
+  let readStreakValue: ShadowDayStreak | undefined;
+  if (Object.hasOwn(snapshot, 'streak')) {
+    const parsedStreak = readStreak(streak);
+    if (parsedStreak === null) {
+      return null;
+    }
+    if (!cleanStreakAllowed(parsedStreak, readVerdictsResult)) {
+      return null;
+    }
+    readStreakValue = parsedStreak;
+  }
+  if (readStreakValue === undefined) {
+    return { day, releaseSha, mergesCompared, verdicts: readVerdictsResult };
+  }
+  return { day, releaseSha, mergesCompared, verdicts: readVerdictsResult, streak: readStreakValue };
 }
 
 /** A 40-hex-digit release sha that carries no secret shape. */
@@ -227,6 +265,94 @@ function isValidMergesCompared(value: unknown): value is number {
     value >= 0 &&
     value <= SHADOW_MAX_MERGES_PER_DAY
   );
+}
+
+/** A safe integer count for a day streak, in `[0, SHADOW_MAX_MERGES_PER_DAY]`. */
+function isValidStreakCount(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= 0 &&
+    value <= SHADOW_MAX_MERGES_PER_DAY
+  );
+}
+
+/** The counts of one proof day, or null when any field is out of shape. */
+function readStreak(value: unknown): ShadowDayStreak | null {
+  const snapshot = readExactPlainRecord(value, STREAK_KEYS);
+  if (snapshot === null) {
+    return null;
+  }
+  const { clean, versionKey, countedRuns, countedTier2, s4AgreeingHeads, s6Tier1Runs, s6Tier2Runs } = snapshot;
+  if (typeof clean !== 'boolean') {
+    return null;
+  }
+  if (
+    versionKey !== null &&
+    !(typeof versionKey === 'string' && (VERSION_KEY_40_PATTERN.test(versionKey) || VERSION_KEY_64_PATTERN.test(versionKey)))
+  ) {
+    return null;
+  }
+  if (
+    !isValidStreakCount(countedRuns) ||
+    !isValidStreakCount(countedTier2) ||
+    !isValidStreakCount(s4AgreeingHeads) ||
+    !isValidStreakCount(s6Tier1Runs) ||
+    !isValidStreakCount(s6Tier2Runs)
+  ) {
+    return null;
+  }
+  if (countedTier2 > countedRuns) {
+    return null;
+  }
+  return {
+    clean,
+    versionKey,
+    countedRuns,
+    countedTier2,
+    s4AgreeingHeads,
+    s6Tier1Runs,
+    s6Tier2Runs,
+  };
+}
+
+function copyStreak(streak: ShadowDayStreak): ShadowDayStreak {
+  return {
+    clean: streak.clean,
+    versionKey: streak.versionKey,
+    countedRuns: streak.countedRuns,
+    countedTier2: streak.countedTier2,
+    s4AgreeingHeads: streak.s4AgreeingHeads,
+    s6Tier1Runs: streak.s6Tier1Runs,
+    s6Tier2Runs: streak.s6Tier2Runs,
+  };
+}
+
+function streaksEqual(a: ShadowDayStreak, b: ShadowDayStreak): boolean {
+  return (
+    a.clean === b.clean &&
+    a.versionKey === b.versionKey &&
+    a.countedRuns === b.countedRuns &&
+    a.countedTier2 === b.countedTier2 &&
+    a.s4AgreeingHeads === b.s4AgreeingHeads &&
+    a.s6Tier1Runs === b.s6Tier1Runs &&
+    a.s6Tier2Runs === b.s6Tier2Runs
+  );
+}
+
+/**
+ * Whether the verdicts of a day allow its `clean` flag. S4 and S6 are left out on purpose: a day may be clean although
+ * one of them failed. The switch itself still refuses such a day, because `readCutoverShadowEvidence` asks for a pass
+ * of every criterion.
+ */
+function cleanStreakAllowed(
+  streak: ShadowDayStreak,
+  verdicts: Readonly<Partial<Record<CutoverShadowCriterion, ShadowCriterionVerdict>>>,
+): boolean {
+  if (!streak.clean) {
+    return true;
+  }
+  return CLEAN_CRITERIA.every((criterion) => verdicts[criterion]?.verdict === 'pass');
 }
 
 /** The verdicts map of a day, or null when any key or value is out of shape. */
@@ -332,6 +458,7 @@ export interface ShadowVerdictsInput {
   readonly releaseSha: string | null;
   readonly mergesCompared?: number;
   readonly verdicts: Readonly<Partial<Record<CutoverShadowCriterion, ShadowCriterionVerdict>>>;
+  readonly streak?: ShadowDayStreak;
 }
 
 export type ShadowVerdictsWrite =
@@ -386,11 +513,11 @@ export function recordShadowVerdicts(ledger: unknown, input: unknown): ShadowVer
 
 /** The parsed input record, or null when any field is out of shape. */
 function readVerdictsInput(raw: unknown): ShadowVerdictsInput | null {
-  const snapshot = readPlainRecordWithOptionalKeys(raw, ['day', 'releaseSha', 'verdicts'], ['mergesCompared']);
+  const snapshot = readPlainRecordWithOptionalKeys(raw, ['day', 'releaseSha', 'verdicts'], ['mergesCompared', 'streak']);
   if (snapshot === null) {
     return null;
   }
-  const { day, releaseSha, mergesCompared, verdicts } = snapshot;
+  const { day, releaseSha, mergesCompared, verdicts, streak } = snapshot;
   if (typeof day !== 'string' || dayNumber(day) === null || isSecretShaped(day)) {
     return null;
   }
@@ -413,11 +540,28 @@ function readVerdictsInput(raw: unknown): ShadowVerdictsInput | null {
   if (readVerdictsResult === null) {
     return null;
   }
+  let readStreakValue: ShadowDayStreak | undefined;
+  if (Object.hasOwn(snapshot, 'streak')) {
+    const parsedStreak = readStreak(streak);
+    if (parsedStreak === null) {
+      return null;
+    }
+    readStreakValue = parsedStreak;
+  }
+  if (readStreakValue === undefined) {
+    return {
+      day,
+      releaseSha,
+      mergesCompared,
+      verdicts: readVerdictsResult,
+    };
+  }
   return {
     day,
     releaseSha,
     mergesCompared,
     verdicts: readVerdictsResult,
+    streak: readStreakValue,
   };
 }
 
@@ -470,6 +614,10 @@ function mergeIntoDay(
   if (parsed.mergesCompared !== undefined && !carriesS1(day.verdicts, parsed.verdicts)) {
     return { ok: false, reason: 'invalid-input' };
   }
+  // On purpose: stored counts are evidence, so other counts for the same day are a conflict and never replace them.
+  if (parsed.streak !== undefined && day.streak !== undefined && !streaksEqual(parsed.streak, day.streak)) {
+    return { ok: false, reason: 'verdict-conflict' };
+  }
   // Only criteria not already recorded are written. An equal verdict, reason
   // and digest is an idempotent no-op for that criterion: the recorded
   // verdict (including its recordedAtIso) is kept, so a re-record with a
@@ -480,17 +628,31 @@ function mergeIntoDay(
       mergedVerdicts[criterion as CutoverShadowCriterion] = copyVerdict(verdict);
     }
   }
+  const effectiveStreak = parsed.streak ?? day.streak;
+  if (effectiveStreak !== undefined && !cleanStreakAllowed(effectiveStreak, mergedVerdicts)) {
+    return { ok: false, reason: 'verdict-conflict' };
+  }
   const mergesCompared = parsed.mergesCompared !== undefined ? parsed.mergesCompared : day.mergesCompared;
+  const streakChanged = parsed.streak !== undefined && day.streak === undefined;
   const changed =
     Object.keys(parsed.verdicts).some((criterion) => day.verdicts[criterion as CutoverShadowCriterion] === undefined) ||
     (day.mergesCompared === null && mergesCompared !== null) ||
-    (day.releaseSha === null && parsed.releaseSha !== null);
-  const nextDay: ShadowDayRecord = {
-    day: day.day,
-    releaseSha: day.releaseSha ?? parsed.releaseSha,
-    mergesCompared,
-    verdicts: mergedVerdicts,
-  };
+    (day.releaseSha === null && parsed.releaseSha !== null) ||
+    streakChanged;
+  const nextDay: ShadowDayRecord = effectiveStreak === undefined
+    ? {
+        day: day.day,
+        releaseSha: day.releaseSha ?? parsed.releaseSha,
+        mergesCompared,
+        verdicts: mergedVerdicts,
+      }
+    : {
+        day: day.day,
+        releaseSha: day.releaseSha ?? parsed.releaseSha,
+        mergesCompared,
+        verdicts: mergedVerdicts,
+        streak: copyStreak(effectiveStreak),
+      };
   return commit(existing, existingIndex, nextDay, changed);
 }
 
@@ -531,16 +693,27 @@ function appendDay(
   if (parsed.mergesCompared !== undefined && parsed.verdicts.S1 === undefined) {
     return { ok: false, reason: 'invalid-input' };
   }
+  if (parsed.streak !== undefined && !cleanStreakAllowed(parsed.streak, parsed.verdicts)) {
+    return { ok: false, reason: 'invalid-input' };
+  }
   const verdicts: Partial<Record<CutoverShadowCriterion, ShadowCriterionVerdict>> = {};
   for (const [criterion, verdict] of Object.entries(parsed.verdicts)) {
     verdicts[criterion as CutoverShadowCriterion] = copyVerdict(verdict);
   }
-  const nextDay: ShadowDayRecord = {
-    day: parsed.day,
-    releaseSha: parsed.releaseSha,
-    mergesCompared: parsed.mergesCompared !== undefined ? parsed.mergesCompared : null,
-    verdicts,
-  };
+  const nextDay: ShadowDayRecord = parsed.streak === undefined
+    ? {
+        day: parsed.day,
+        releaseSha: parsed.releaseSha,
+        mergesCompared: parsed.mergesCompared !== undefined ? parsed.mergesCompared : null,
+        verdicts,
+      }
+    : {
+        day: parsed.day,
+        releaseSha: parsed.releaseSha,
+        mergesCompared: parsed.mergesCompared !== undefined ? parsed.mergesCompared : null,
+        verdicts,
+        streak: copyStreak(parsed.streak),
+      };
   return commit(existing, existing.days.length, nextDay, true);
 }
 
@@ -587,7 +760,16 @@ function copyDay(day: ShadowDayRecord): ShadowDayRecord {
   for (const [criterion, verdict] of Object.entries(day.verdicts)) {
     verdicts[criterion as CutoverShadowCriterion] = copyVerdict(verdict);
   }
-  return { day: day.day, releaseSha: day.releaseSha, mergesCompared: day.mergesCompared, verdicts };
+  if (day.streak === undefined) {
+    return { day: day.day, releaseSha: day.releaseSha, mergesCompared: day.mergesCompared, verdicts };
+  }
+  return {
+    day: day.day,
+    releaseSha: day.releaseSha,
+    mergesCompared: day.mergesCompared,
+    verdicts,
+    streak: copyStreak(day.streak),
+  };
 }
 
 export type ShadowEvidenceCompose =
