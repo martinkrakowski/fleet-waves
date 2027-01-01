@@ -108,14 +108,26 @@ export async function acceptBaseUpdateOf(pass: AcceptPass, readFailingFiles: Fai
   if (branch === 'moved') {
     return parkMoved(pass);
   }
-  if (branch === 'unknown' && waitOver) {
-    return closeUnknown(pass);
+  if (branch === 'unknown') {
+    return unreadableHead(waitOver);
   }
-  const judgement = branch === 'unknown' ? 'pending' : await judgePrior(pass, deps, prior, readFailingFiles, waitOver);
+  const judgement = await judgePrior(pass, deps, prior, readFailingFiles, waitOver);
   if (judgement === 'pending') {
     return { outcome: 'waiting', reason: 'gate-pending' };
   }
   return judgement === 'unrelated' ? moveOntoMain(pass, deps, place, prior, receipt) : null;
+}
+
+/**
+ * What an unreadable head of the worktree means: nothing is asked and nothing moves. The key waits while the wait
+ * for the base lasts; once that wait is over the slow checks run at the old head and their result is read. An
+ * unreadable head spends no repeat of the acceptance and parks nothing: the run keeps the result it has.
+ */
+function unreadableHead(waitOver: boolean): AdvanceLaneRunResult | null {
+  if (!waitOver) {
+    return { outcome: 'waiting', reason: 'gate-pending' };
+  }
+  return null;
 }
 
 /** When the accept key was opened: the wait for an answer is counted from there, over every pass and restart. */
