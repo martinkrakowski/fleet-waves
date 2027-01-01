@@ -68,6 +68,16 @@ function steppingClock(stepMs: number): () => number {
   };
 }
 
+/** A clock that returns the given readings in order, then repeats the last. */
+function sequenceClock(values: readonly number[]): () => number {
+  let index = 0;
+  return () => {
+    const value = values[Math.min(index, values.length - 1)] ?? 0;
+    index += 1;
+    return value;
+  };
+}
+
 class FakeSource implements WatchLogSourcePort {
   readonly reads: WatchLogReadRequest[] = [];
 
@@ -253,7 +263,7 @@ describe('SyncWatchLogsUseCase', () => {
   it('stops starting reads after the deadline and counts the skipped runs', async () => {
     const source = new FakeSource(() => okAnswer('hello\n'));
     const writer = new FakeWriter();
-    const useCase = new SyncWatchLogsUseCase({ source, writer, nowMs: steppingClock(1000) });
+    const useCase = new SyncWatchLogsUseCase({ source, writer, nowMs: steppingClock(600) });
 
     const result = await useCase.syncWatchLogs({
       runs: [run(RUN_ID), run(SECOND_RUN_ID), run(THIRD_RUN_ID), run(FOURTH_RUN_ID)],
@@ -379,7 +389,11 @@ describe('SyncWatchLogsUseCase', () => {
   it('skips a run whose read has not settled', async () => {
     const source = new FakeSource(() => new Promise<WatchLogReadResult>(() => {}));
     const writer = new FakeWriter();
-    const useCase = new SyncWatchLogsUseCase({ source, writer, nowMs: steppingClock(2999) });
+    const useCase = new SyncWatchLogsUseCase({
+      source,
+      writer,
+      nowMs: sequenceClock([0, 1000, 2999]),
+    });
 
     const first = await useCase.syncWatchLogs({ runs: [run(RUN_ID)] });
     expect(first.unsettled).toBe(1);
@@ -388,5 +402,136 @@ describe('SyncWatchLogsUseCase', () => {
     const second = await useCase.syncWatchLogs({ runs: [run(RUN_ID)] });
     expect(second.unsettled).toBe(1);
     expect(source.reads).toHaveLength(1);
+  });
+
+  it('keeps key lines redacted after a header split across skipped pieces', async () => {
+    const header = '-----' + 'BEGIN RSA ' + 'PRIVATE KEY' + '-----';
+    const body = 'MIIEowIBAAKCAQEAx7' + 'Q'.repeat(40);
+    const answers: OkAnswer[] = [
+      okAnswer('', { skipped: header.slice(0, 20), nextOffset: 20, overlong: true }),
+      okAnswer('', { skipped: header.slice(20), nextOffset: header.length, overlong: true }),
+      okAnswer(`${body}\n`, { nextOffset: header.length + body.length + 1 }),
+    ];
+    let call = 0;
+    const source = new FakeSource(() => {
+      const answer = answers[Math.min(call, answers.length - 1)];
+      call += 1;
+      return answer;
+    });
+    const writer = new FakeWriter();
+    const useCase = new SyncWatchLogsUseCase({ source, writer, nowMs: () => 0 });
+
+    for (let round = 0; round < answers.length; round += 1) {
+      await useCase.syncWatchLogs({ runs: [run(RUN_ID)] });
+    }
+
+    const written = writer.appends.map((entry) => entry.text).join('');
+    expect(written).toContain('[REDACTED:private-key-body]');
+    expect(written).not.toContain(body);
+  });
+
+  it('lets one concurrent call read a run while the other counts it unsettled', async () => {
+    let call = 0;
+    let resolveFirst: ((answer: WatchLogReadResult) => void) | undefined;
+    const source = new FakeSource(() => {
+      call += 1;
+      if (call === 1) {
+        return new Promise<WatchLogReadResult>((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return okAnswer('second\n');
+    });
+    const writer = new FakeWriter();
+    const useCase = new SyncWatchLogsUseCase({ source, writer, nowMs: () => 0 });
+
+    const first = useCase.syncWatchLogs({ runs: [run(RUN_ID, 'ses_first')] });
+    const second = useCase.syncWatchLogs({ runs: [run(RUN_ID, 'ses_second')] });
+    const secondResult = await second;
+    expect(secondResult.unsettled).toBe(1);
+    expect(secondResult.synced).toBe(0);
+
+    while (source.reads.length === 0) {
+      await Promise.resolve();
+    }
+    resolveFirst?.(okAnswer('first\n'));
+    const firstResult = await first;
+    expect(firstResult.synced).toBe(1);
+    expect(source.reads).toHaveLength(1);
+
+    const third = await useCase.syncWatchLogs({ runs: [run(RUN_ID, 'ses_second')] });
+    expect(third.synced).toBe(1);
+    expect(source.reads.map((read) => read.sessionId)).toEqual(['ses_first', 'ses_second']);
+    expect(source.reads.map((read) => read.offset)).toEqual([0, 0]);
+    expect(writer.appends.map((entry) => entry.text)).toEqual(['first\n', 'second\n']);
+  });
+
+  it('skips a read when setup consumes the remaining deadline', async () => {
+    let now = 1000;
+    let sizeCalls = 0;
+    const writer: WatchLogWriterPort = {
+      async append() {
+        return { outcome: 'appended', bytes: 0 };
+      },
+      async size() {
+        sizeCalls += 1;
+        now = 4000;
+        return { outcome: 'absent' };
+      },
+      async removeForRun() {
+        return { outcome: 'absent' };
+      },
+    };
+    const source = new FakeSource(() => okAnswer('hello\n'));
+    const useCase = new SyncWatchLogsUseCase({ source, writer, nowMs: () => now });
+
+    const result = await useCase.syncWatchLogs({ runs: [run(RUN_ID)] });
+
+    expect(sizeCalls).toBe(1);
+    expect(source.reads).toEqual([]);
+    expect(result.skippedByDeadline).toBe(1);
+    expect(result.errors).toBe(0);
+  });
+
+  it('writes a new dropped sign for the first overlong line of a new session', async () => {
+    const source = new FakeSource(() =>
+      okAnswer('', { skipped: 'x'.repeat(64), nextOffset: 64, overlong: true }),
+    );
+    const writer = new FakeWriter();
+    const useCase = new SyncWatchLogsUseCase({ source, writer, nowMs: () => 0 });
+
+    await useCase.syncWatchLogs({ runs: [run(RUN_ID, 'ses_first')] });
+    await useCase.syncWatchLogs({ runs: [run(RUN_ID, 'ses_second')] });
+
+    expect(writer.appends.map((entry) => entry.text)).toEqual([
+      '[watch line dropped: too long]\n',
+      '[watch line dropped: too long]\n',
+    ]);
+  });
+
+  it('plans the dropped sign with the text so a refused plan appends neither', async () => {
+    const answers: OkAnswer[] = [
+      okAnswer('unterminated', { skipped: 'x'.repeat(64), nextOffset: 64, overlong: true }),
+      okAnswer('ok\n', { skipped: 'x'.repeat(64), nextOffset: 70, overlong: true }),
+    ];
+    let call = 0;
+    const source = new FakeSource(() => {
+      const answer = answers[Math.min(call, answers.length - 1)];
+      call += 1;
+      return answer;
+    });
+    const writer = new FakeWriter();
+    const useCase = new SyncWatchLogsUseCase({ source, writer, nowMs: () => 0 });
+
+    const failed = await useCase.syncWatchLogs({ runs: [run(RUN_ID)] });
+    expect(failed.errors).toBe(1);
+    expect(writer.appends).toEqual([]);
+
+    const retried = await useCase.syncWatchLogs({ runs: [run(RUN_ID)] });
+    expect(retried.errors).toBe(0);
+    expect(retried.synced).toBe(1);
+    expect(writer.appends).toEqual([
+      { runId: RUN_ID, text: '[watch line dropped: too long]\nok\n' },
+    ]);
   });
 });
