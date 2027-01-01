@@ -246,6 +246,7 @@ export * from "./SystemdUserSchedulerAdapter.adapter.js";
 export * from "./TelemetryDispositionAdapter.adapter.js";
 export * from "./TrainHealthAttentionAdapter.adapter.js";
 export * from "./TrainHealthStateReadAdapter.adapter.js";
+export * from "./TurboCacheCount.helper.js";
 export * from "./WaitingStartPassAdapter.adapter.js";
 export * from "./WaitingStartStoreAdapter.adapter.js";
 export * from "./WatchLogSourceAdapter.adapter.js";
