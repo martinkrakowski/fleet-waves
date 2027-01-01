@@ -112,6 +112,41 @@ describe('DetachedGateJobs.listJobs against a real shell', () => {
     }
   });
 
+  it('exercises the 13-digit deadline guard of LIST_SCRIPT with a live and a dead pid', async () => {
+    const ref = 'big-ref-0';
+    job(root, ref, `100 0000000000200 ${RUN_A}\n`);
+    let script = '';
+    const local = new LocalExecutor();
+    const recording: CommandExecutorPort = {
+      run: (argv, options) => {
+        script = argv[2] as string;
+        return local.run(argv, options);
+      },
+    };
+    expect(await new DetachedGateJobs(recording, { root }).listJobs()).toEqual({ ok: false });
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], { stdio: 'ignore' });
+    try {
+      writeFileSync(join(root, ref, 'pid'), `${child.pid}\n`);
+      const live = await local.run(['sh', '-c', script, 'fleet-gate-list', root]);
+      expect(live.exitCode).toBe(0);
+      expect(live.stderr).toBe('');
+      expect(live.stdout.trim()).toBe(`JOB ${ref} running 100 0000000000200 ${RUN_A}`);
+      expect(await new DetachedGateJobs(new LocalExecutor(), { root }).listJobs()).toEqual({ ok: false });
+
+      await new Promise<void>((resolve) => {
+        child.once('exit', () => resolve());
+        child.kill('SIGKILL');
+      });
+      const dead = await local.run(['sh', '-c', script, 'fleet-gate-list', root]);
+      expect(dead.exitCode).toBe(0);
+      expect(dead.stderr).toBe('');
+      expect(dead.stdout.trim()).toBe(`JOB ${ref} died 100 0000000000200 ${RUN_A}`);
+      expect(await new DetachedGateJobs(new LocalExecutor(), { root }).listJobs()).toEqual({ ok: false });
+    } finally {
+      child.kill('SIGKILL');
+    }
+  });
+
   it('lists a job whose meta carries no run id with a null run id', async () => {
     job(root, 'old-ref-0', '100 400\n', { exit: '0 200 mac\n' });
     const list = await new DetachedGateJobs(new LocalExecutor(), { root }).listJobs();

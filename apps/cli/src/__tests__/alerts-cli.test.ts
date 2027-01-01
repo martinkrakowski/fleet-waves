@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -529,6 +529,28 @@ describe('fleet-v2 alerts commands', () => {
     const noDirTick = await runAlerts(['tick', '--json'], { env });
     expect(noDirTick.code).toBe(1);
     assertSecretFree(noDir.out + noDir.err + noDirTick.out + noDirTick.err, dir);
+  });
+
+  it('alerts status answers state-unreadable without changing a damaged state file', async () => {
+    const dir = state.make();
+    const alertsDir = join(dir, 'alerts');
+    mkdirSync(alertsDir, { recursive: true });
+    const stateFile = join(alertsDir, 'state.json');
+    writeFileSync(stateFile, '{damaged');
+    const options: AlertsCliOptions = {
+      stateDir: dir, env: {}, loadInstallation: () => installWithAlerts(true, dir),
+    };
+
+    const json = await runAlerts(['status', '--json'], options);
+    const plain = await runAlerts(['status'], options);
+
+    expect(json.code).toBe(1);
+    expect(json.json).toEqual({ outcome: 'refused', reason: 'state-unreadable' });
+    expect(plain.code).toBe(1);
+    expect(plain.out).toContain('state-unreadable');
+    expect(readFileSync(stateFile, 'utf8')).toBe('{damaged');
+    expect(readdirSync(alertsDir)).toEqual(['state.json']);
+    assertSecretFree(json.out + json.err + plain.out + plain.err, dir);
   });
 
   it('alerts status creates nothing in an empty state directory', async () => {
