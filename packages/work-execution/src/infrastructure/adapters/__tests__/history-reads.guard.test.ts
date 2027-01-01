@@ -208,6 +208,7 @@ const ALLOWED_READS: readonly Row[] = [
   ],
   [SNAPSHOT, 'systemctl --user show o.driverUnitName --property=ActiveState,NRestarts', SYSTEMCTL],
   ['ScheduledJobsProbe.helper.ts', "...manager('systemctl', scope) show --no-pager -p PROPERTIES -- ...asked", SYSTEMCTL],
+  [`${CLI}conductor-mutation-proof.ts`, 'systemctl --user show -p ActiveState -p Description SERVICE_NAME', SYSTEMCTL],
   [`${CLI}commands/payload.ts`, 'show answer acknowledge wait', SUBCOMMAND],
   [`${CLI}commands/questions.ts`, 'p show', SUBCOMMAND],
   [`${CLI}projects.ts`, 'tokens show io', SUBCOMMAND],
