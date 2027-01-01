@@ -396,6 +396,46 @@ const REQUEST_TARGET_INPUT = z.union([
   z.strictObject({ runId: TOOL_ID_SCHEMA }),
 ]);
 
+/** Aggregate key bound for one fleet_request input: the root object and its target. */
+const REQUEST_INPUT_MAX_KEYS = 16;
+
+function countOwnKeysWithin(value: object, remaining: number): number {
+  for (const key in value) {
+    if (!Object.hasOwn(value, key)) {
+      continue;
+    }
+    remaining -= 1;
+    if (remaining < 0) {
+      return -1;
+    }
+  }
+  return remaining;
+}
+
+/**
+ * True when a fleet_request input holds more own keys than the aggregate bound,
+ * checked before Zod parses the object so arbitrarily many unknown keys are
+ * never traversed by the strict schema. Parsed text, so no accessor or trap.
+ */
+export function requestInputExceedsKeyBound(input: unknown): boolean {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+    return false;
+  }
+  const remaining = countOwnKeysWithin(input, REQUEST_INPUT_MAX_KEYS);
+  if (remaining < 0) {
+    return true;
+  }
+  const target = (input as Record<string, unknown>).target;
+  if (
+    typeof target === "object" &&
+    target !== null &&
+    !Array.isArray(target)
+  ) {
+    return countOwnKeysWithin(target, remaining) < 0;
+  }
+  return false;
+}
+
 /** Input for fleet_request (MX6b): strict, no requester, seat, note, path or URL. */
 const REQUEST_INPUT = z
   .strictObject({
@@ -490,8 +530,12 @@ function isFailure(result: ApiClientResult): result is ApiClientError {
 function guarded<T>(
   schema: z.ZodType<T>,
   run: (input: T) => Promise<McpToolResult>,
+  exceedsBound?: (input: unknown) => boolean,
 ): (input: unknown) => Promise<McpToolResult> {
   return async (input: unknown): Promise<McpToolResult> => {
+    if (exceedsBound?.(input) === true) {
+      return INVALID_INPUT_RESULT;
+    }
     const parsed = schema.safeParse(input);
     if (!parsed.success) {
       return INVALID_INPUT_RESULT;
@@ -1123,20 +1167,24 @@ export function buildRegistry(
       scope: "message",
       annotations: toolAnnotationsFor("mutating"),
       inputSchema: REQUEST_INPUT,
-      handler: guarded(REQUEST_INPUT, (input: RequestInput) => {
-        const requestBody: Record<string, unknown> = {
-          requestId: input.requestId,
-          kind: input.kind,
-          projectId: input.projectId,
-          target: input.target,
-        };
-        return dryRunOrPost(
-          REQUESTS_ROUTE,
-          input,
-          requestBody,
-          projectRequestResult,
-        );
-      }),
+      handler: guarded(
+        REQUEST_INPUT,
+        (input: RequestInput) => {
+          const requestBody: Record<string, unknown> = {
+            requestId: input.requestId,
+            kind: input.kind,
+            projectId: input.projectId,
+            target: input.target,
+          };
+          return dryRunOrPost(
+            REQUESTS_ROUTE,
+            input,
+            requestBody,
+            projectRequestResult,
+          );
+        },
+        requestInputExceedsKeyBound,
+      ),
     },
   ];
 

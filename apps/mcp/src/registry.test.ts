@@ -14,6 +14,7 @@ import {
   FLEET_RESOURCE_NAMES,
   FLEET_RESOURCE_URIS,
   FLEET_TOOL_NAMES,
+  requestInputExceedsKeyBound,
   toolAnnotationsFor,
   type FleetRegistry,
 } from "./registry.js";
@@ -1432,6 +1433,39 @@ describe("fleet_request tool", () => {
       { length: 1, 0: REQUEST_BODY },
     ];
     for (const input of invalidCases) {
+      const result = await toolNamed(
+        buildRegistry(client),
+        "fleet_request",
+      ).handler(input);
+      expect(result.isError).toBe(true);
+      expect(JSON.parse(result.content[0]?.text ?? "")).toEqual({
+        code: "invalid-input",
+        message: "Input does not match the tool schema.",
+      });
+    }
+    expect(client.calls).toEqual([]);
+  });
+
+  it("bounds the aggregate key count of request input before Zod parses it", async () => {
+    const client = fakeClient({ "/v1/requests": OK_ENVELOPE });
+    const manyRootKeys: Record<string, unknown> = { ...REQUEST_BODY };
+    for (let i = 0; i < 100; i += 1) {
+      manyRootKeys[`unknownKey${i}`] = i;
+    }
+    const manyTargetKeys = {
+      ...REQUEST_BODY,
+      target: { ...REQUEST_BODY.target } as Record<string, unknown>,
+    };
+    for (let i = 0; i < 100; i += 1) {
+      manyTargetKeys.target[`unknownKey${i}`] = i;
+    }
+    expect(requestInputExceedsKeyBound(manyRootKeys)).toBe(true);
+    expect(requestInputExceedsKeyBound(manyTargetKeys)).toBe(true);
+    expect(requestInputExceedsKeyBound(REQUEST_BODY)).toBe(false);
+    expect(requestInputExceedsKeyBound({ ...REQUEST_BODY, extra: true })).toBe(
+      false,
+    );
+    for (const input of [manyRootKeys, manyTargetKeys]) {
       const result = await toolNamed(
         buildRegistry(client),
         "fleet_request",
