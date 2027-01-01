@@ -1044,6 +1044,12 @@ export interface MergeDaemonSection {
    * default 2.
    */
   readonly autoResumeMax?: number | (string & {}) | boolean | null;
+  /**
+   * Merge queue settle mode as written. The parser accepts `off` and `live` without a warning
+   * and warns on any other value. The raw value is kept verbatim so a write round-trips the
+   * operator's own text; only an exact `live` resolves to an active settle mode.
+   */
+  readonly settleMergeQueue?: 'off' | 'live' | (string & {});
 }
 
 /** A merge repository policy with every default applied (`resolveMergePolicy`). */
@@ -1094,6 +1100,8 @@ export interface ResolvedMergeDaemonPolicy {
   readonly stallAfterMinutes: number;
   /** PT1b1: the auto-resume budget with the default (2) applied. */
   readonly autoResumeMax: number;
+  /** Present only when the written settle mode is exactly `live`; absent otherwise. */
+  readonly settleMergeQueue?: 'live';
 }
 
 /** The result of `resolveMergePolicy`: the normalized sections at their revision, or a refusal code. */
