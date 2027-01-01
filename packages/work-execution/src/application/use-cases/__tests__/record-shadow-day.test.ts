@@ -6433,17 +6433,39 @@ describe('RecordShadowDayUseCase hostile input, CAS retries and empty-day asymme
   it('writes nothing when the deadline passes between the two journal reads', async () => {
     const harness = makeHarness(cleanFixture(DAY), NOW, { repoDigestOf: wavesRepoDigestOf });
     const original = harness.deps.journal.listForKeyPrefix?.bind(harness.deps.journal);
+    const clockAtPrefix: string[] = [];
+    let advanceClock = true;
     (harness.deps.journal as { listForKeyPrefix?: (prefix: string) => Promise<readonly LaneRunJournalEntryRecord[]> }).listForKeyPrefix = async (prefix: string) => {
-      const rows = original ? await original(prefix) : [];
-      if (prefix === `merge/${REPO_DIGEST}/`) {
-        harness.setNow(DEADLINE);
+      if (advanceClock) {
+        if (prefix === `merge/${REPO_DIGEST}/`) {
+          // Still before the deadline, so the post-read guard lets the second
+          // read start instead of aborting right after the first name.
+          harness.setNow('2026-11-17T12:04:59.000Z');
+        } else if (prefix === `merge/${FLEET_V2_DIGEST}/`) {
+          // The deadline passes as the second read runs; its post-read guard
+          // must abort before any criterion is derived or written.
+          harness.setNow(DEADLINE);
+        }
       }
-      return rows;
+      clockAtPrefix.push(harness.deps.nowIso());
+      return original ? original(prefix) : [];
     };
     const result = await new RecordShadowDayUseCase(harness.deps).execute(makeRequest({ repository: WAVES_REPO }));
     expect(result).toEqual({ outcome: 'unknown', reason: 'deadline-exceeded' });
+    expect(harness.journalPrefixes).toEqual([`merge/${REPO_DIGEST}/`, `merge/${FLEET_V2_DIGEST}/`]);
+    expect(clockAtPrefix).toEqual(['2026-11-17T12:04:59.000Z', DEADLINE]);
+    expect(harness.otherCalls.legacy).toBe(0);
+    expect(harness.otherCalls.queue).toBe(0);
     expect(harness.evidence.stored).toBeNull();
     expect(harness.evidence.calls.cas).toBe(0);
+    // One more pass: with the clock back before the deadline, the next run
+    // reads again and records the day.
+    advanceClock = false;
+    harness.setNow(NOW);
+    const again = await new RecordShadowDayUseCase(harness.deps).execute(makeRequest({ repository: WAVES_REPO }));
+    expectRecorded(again);
+    expect(again.recorded.S1).toBe('pass');
+    expect(harness.evidence.calls.cas).toBe(1);
   });
 
   it('does not take a repository with a similar name for the renamed one', async () => {
