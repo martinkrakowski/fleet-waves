@@ -459,6 +459,10 @@ export function extractStateDirOption(
   const restArgv: string[] = [];
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index];
+    if (token === '--') {
+      restArgv.push(...argv.slice(index));
+      break;
+    }
     if (rejectDuplicate && (token === '--state-dir' || token.startsWith('--state-dir=')) && stateDir !== undefined) {
       throw new CliUsageError('Option --state-dir must not be specified more than once.');
     }
