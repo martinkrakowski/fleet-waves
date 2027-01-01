@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { CutoverJournalAdapter } from '../../../infrastructure/adapters/CutoverJournalAdapter.adapter.js';
 import { LaneDiffCheckAdapter } from '../../../infrastructure/adapters/LaneDiffCheckAdapter.adapter.js';
@@ -14,6 +14,9 @@ import type { LaneDiffCheckResult } from '../../ports/out/LaneDiffCheckPort.out-
 import type { LaneEditSaveResult } from '../../ports/out/LaneEditSavePort.out-port.js';
 import type { WorktreeRunState } from '../../ports/out/ExecutionRunnerPort.out-port.js';
 import { SaveLaneEditsUseCase, type SaveLaneEditsDependencies } from '../SaveLaneEditsUseCase.use-case.js';
+
+// One test runs the real diff check over a real git repository: over the default limit of 5 s on a busy host.
+vi.setConfig({ testTimeout: 30_000 });
 
 const PLAN = 'abcdef0123456789abcdef';
 const KEY = `relaunch/${PLAN}/lane-1/save`;

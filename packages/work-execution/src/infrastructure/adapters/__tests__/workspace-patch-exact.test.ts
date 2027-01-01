@@ -9,12 +9,15 @@ import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 
 import type { CommandExecutorPort, CommandRunOptions, CommandRunResult } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import { physicalPathArgv } from '../ResolvePhysicalPath.helper.js';
 import { WorkspaceAdapter } from '../WorkspaceAdapter.adapter.js';
+
+// Real git in new repositories: up to 5.4 s when the disk is busy, over the default limit of 5 s.
+vi.setConfig({ testTimeout: 30_000 });
 
 const execFileAsync = promisify(execFile);
 const dirs = new Set<string>();
