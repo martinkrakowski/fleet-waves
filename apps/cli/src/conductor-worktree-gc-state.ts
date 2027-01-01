@@ -19,7 +19,10 @@ import { withFileLock } from './file-store.js';
 export interface WorktreeGcSchedule {
   readonly nextDueMs: number;
   readonly lastRunMs: number;
-  /** While a sweep holds the schedule (a lease): another process's claim answers `lock` until then. */
+  /**
+   * While a sweep holds the schedule (a lease): another process's claim answers `lock` until then.
+   * Infinity only as read from a file without a usable end; it is never written.
+   */
   readonly runningUntilMs: number;
   /** Who holds the lease ('' when nobody): release and renewal compare this before they write. */
   readonly ownerToken: string;
@@ -132,8 +135,14 @@ export function fileWorktreeGcScheduleStore(stateDir: string): WorktreeGcSchedul
         if (typeof parsed !== 'object' || parsed === null) {
           throw new WorktreeGcStateUnreadableError();
         }
+        // A field this reader does not know is dropped at the next write, as every build has done: the lease and
+        // the due time are in the fields below, and refusing the file would stop the clean-up after a step back.
         const { nextDueMs, lastRunMs, runningUntilMs, ownerToken, cursor, refusedMemo, refusedHistory } = parsed as Record<string, unknown>;
-        if (!finite(nextDueMs) || !finite(lastRunMs)) {
+        // A `lastRunMs` of exactly null is what an earlier build wrote for its initial
+        // negative infinity; it reads as "never ran". Every other non-finite value,
+        // and a missing field, stays unreadable.
+        const lastRun = lastRunMs === null ? 0 : lastRunMs;
+        if (!finite(nextDueMs) || !finite(lastRun)) {
           throw new WorktreeGcStateUnreadableError();
         }
         // A present but malformed field is unreadable state, never silently dropped.
@@ -187,8 +196,9 @@ export function fileWorktreeGcScheduleStore(stateDir: string): WorktreeGcSchedul
         }
         return {
           nextDueMs,
-          lastRunMs,
-          runningUntilMs: finite(runningUntilMs) ? runningUntilMs : 0,
+          lastRunMs: lastRun,
+          // No usable end: the lease may be live, so it is never read as ended. The next claim gives it an end.
+          runningUntilMs: finite(runningUntilMs) ? runningUntilMs : Number.POSITIVE_INFINITY,
           ownerToken: typeof ownerToken === 'string' ? ownerToken : '',
           ...(cursor !== undefined ? { cursor } : {}),
           ...(memo !== undefined ? { refusedMemo: memo } : {}),
@@ -199,6 +209,11 @@ export function fileWorktreeGcScheduleStore(stateDir: string): WorktreeGcSchedul
       }
     },
     save: (schedule) => {
+      // A time that is not finite would serialise as null and make the next read refuse
+      // the file, so it is refused before it is written and the stored file stays as it was.
+      if (!finite(schedule.nextDueMs) || !finite(schedule.lastRunMs) || !finite(schedule.runningUntilMs)) {
+        throw new WorktreeGcStateUnwritableError();
+      }
       // Atomic temp + rename; a failure propagates (a claim that was not recorded must not look claimed).
       mkdirSync(stateDir, { recursive: true });
       // An unpredictable name opened exclusively: nothing can pre-place a link at it.
