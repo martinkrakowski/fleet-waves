@@ -2,8 +2,9 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { StateWriteWatcher } from "../changes/state-write-watcher.js";
 import { configureFleetApiRuntime, getChangeFeed } from "../runtime.js";
 import { getOperatorComposition } from "../operator/composition.js";
 
@@ -24,9 +25,13 @@ describe("orchestrator composition", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
     configureFleetApiRuntime(null);
+    vi.restoreAllMocks();
   });
 
   it("registered session lands in the feed, heartbeats stay out, retire and list follow", async () => {
+    // The watcher looks for writes of other processes every two seconds. When the disk stalls between a save and
+    // its signal, it rightly adds a resync entry; this test counts only the entries of the saves themselves.
+    vi.spyOn(StateWriteWatcher.prototype, "start").mockImplementation(() => undefined);
     tempDir = mkdtempSync(join(tmpdir(), "fleet-api-orchestrators-"));
     configureFleetApiRuntime({ stateDir: tempDir });
     const feed = getChangeFeed()!;

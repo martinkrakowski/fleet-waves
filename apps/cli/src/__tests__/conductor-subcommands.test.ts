@@ -32,6 +32,7 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor drain-check
        fleet-v2 conductor halt --lift --if-changed-at <iso>
        fleet-v2 conductor halt --new-work-only
+       fleet-v2 conductor mutation-proof start --worktree <abs> --base <sha> --host-name <name> [--work-seconds <n>] -- <test command...>
        fleet-v2 conductor mutation-proof run --job <uuid>
        fleet-v2 conductor mutation-proof status --job <uuid>
        fleet-v2 conductor park label <runId> <true-blocker|false-positive|stale-base|no-op|valid-unfixed> --park <parkId>
@@ -92,12 +93,14 @@ it a full halt, unless an older build records it: then lift first and halt again
 conductor land adopt is still refused. An unreadable halt marker is refused and
 goes on halting everything. Exit codes: 0 recorded, 1 refused, 2 usage error.
 
-conductor mutation-proof run runs the shadow mutation proof of one job folder under the state
-directory: it claims the job, so a job runs once, measures its worktree and writes one result into
-that folder. conductor mutation-proof status reads the state of one job and writes nothing. No
-command creates a job yet, so both answer not-found until one does. No conductor pass, gate, review
-or merge train calls them, they take no lease, and the verdict is a measurement that decides nothing.
-Exit codes: 0 completed, starting or running, 1 refused or unknown, 2 usage error.
+conductor mutation-proof start is started by an operator only: it writes one job folder under the
+state directory and starts one background service that runs that job, one at a time. It is a
+measurement that decides nothing. Stop it with \`systemctl --user stop fleet-mutation-proof\`.
+conductor mutation-proof run runs the shadow mutation proof of one job folder: it claims the job,
+so a job runs once, measures its worktree and writes one result into that folder. conductor
+mutation-proof status reads the state of one job and writes nothing. No conductor pass, gate,
+review or merge train calls them, they take no lease, and the verdict is a measurement that
+decides nothing. Exit codes: 0 completed, starting, running or started, 1 refused or unknown, 2 usage error.
 
 conductor park label records the label of a parked run's current park by a
 journal append; --park is the parkId of conductor status, and a run that has
