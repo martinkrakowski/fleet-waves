@@ -4,7 +4,7 @@
  * the repository it reads and can start a signature program. Pass
  * `--no-show-signature` directly after the subcommand, as the other pinned
  * reads do. When a read has another reason, add one row to `ALLOWED_READS` with
- * its file, exact count and true reason.
+ * its file, kind, exact count and true reason. Each row is checked on its own.
  *
  * It is a tripwire, not a proof. It does not see:
  * - commands inside shell script text;
@@ -32,8 +32,8 @@ const PARSE_OPTIONS: ts.CreateSourceFileOptions = {
   jsDocParsingMode: ts.JSDocParsingMode.ParseNone,
 };
 
-/** True of an array literal or a call whose direct string elements name a history command without the option. */
-function historyReadIn(node: ts.Node): boolean {
+/** The kind of an uncovered history read, or null when the node is not one. */
+function historyReadKind(node: ts.Node): string | null {
   let elements: readonly ts.Expression[] | null = null;
   if (ts.isArrayLiteralExpression(node)) {
     elements = node.elements;
@@ -41,23 +41,33 @@ function historyReadIn(node: ts.Node): boolean {
     elements = node.arguments;
   }
   if (elements === null) {
-    return false;
+    return null;
   }
   const words = elements.filter(ts.isStringLiteralLike).map((element) => element.text);
-  return words.some((word) => HISTORY_COMMANDS.has(word)) && !words.includes(OPTION);
+  if (!words.some((word) => HISTORY_COMMANDS.has(word)) || words.includes(OPTION)) {
+    return null;
+  }
+  if (words.includes('reflog') && words.includes('show')) {
+    return 'reflog show';
+  }
+  if (words.includes('log')) {
+    return 'log';
+  }
+  return words.includes('-s') ? 'show -s' : 'show';
 }
 
-/** Number of uncovered history reads in one source text. `reflog show` is one list, so it counts once. */
-function scanSourceText(text: string): number {
-  let count = 0;
+/** Uncovered history reads in one source text by kind. `reflog show` is one list, so it counts once. */
+function scanSourceText(text: string): Map<string, number> {
+  const reads = new Map<string, number>();
   const visit = (node: ts.Node): void => {
-    if (historyReadIn(node)) {
-      count += 1;
+    const kind = historyReadKind(node);
+    if (kind !== null) {
+      reads.set(kind, (reads.get(kind) ?? 0) + 1);
     }
     ts.forEachChild(node, visit);
   };
   visit(ts.createSourceFile('source.ts', text, PARSE_OPTIONS));
-  return count;
+  return reads;
 }
 
 function isProductSource(path: string): boolean {
@@ -76,9 +86,9 @@ function sourcesInAdapters(): string[] {
 function readsOfAdapters(): Map<string, number> {
   const found = new Map<string, number>();
   for (const path of sourcesInAdapters()) {
-    const count = scanSourceText(readFileSync(path, 'utf8'));
-    if (count > 0) {
-      found.set(relative(ADAPTERS, path).replaceAll('\\', '/'), count);
+    const file = relative(ADAPTERS, path).replaceAll('\\', '/');
+    for (const [kind, count] of scanSourceText(readFileSync(path, 'utf8'))) {
+      found.set(placeOf(file, kind), count);
     }
   }
   return found;
@@ -87,11 +97,13 @@ function readsOfAdapters(): Map<string, number> {
 interface AllowedRead {
   /** Relative to the adapters folder, forward slashes. */
   readonly file: string;
-  /** The read this row accounts for. */
+  /** The kind of read this row accounts for. */
   readonly what: string;
   readonly count: number;
   readonly reason: string;
 }
+
+const placeOf = (file: string, what: string): string => `${file} ${what}`;
 
 const SHARED_PINS = 'the shared settings switch the signature output off';
 const BLOB = 'a blob is shown, no commit is shown';
@@ -101,21 +113,18 @@ const ALLOWED_READS: readonly AllowedRead[] = [
   { file: 'WorkspaceAdapter.adapter.ts', what: 'reflog show', count: 1, reason: SHARED_PINS },
   { file: 'WorkspaceAdapter.adapter.ts', what: 'show -s', count: 2, reason: SHARED_PINS },
   { file: 'LaneArchiveAdapter.adapter.ts', what: 'log', count: 1, reason: SHARED_PINS },
-  { file: 'WorkspaceAdapter.adapter.ts', what: 'show <stage:path>', count: 1, reason: BLOB },
-  { file: 'NamedBreakRun.helper.ts', what: 'show <rev>:<path>', count: 1, reason: `${BLOB}; the caller passes the shared settings` },
-  { file: 'InvariantSnapshotAdapter.adapter.ts', what: 'systemctl show', count: 1, reason: SYSTEMCTL },
-  { file: 'ScheduledJobsProbe.helper.ts', what: 'systemctl show', count: 1, reason: SYSTEMCTL },
+  { file: 'WorkspaceAdapter.adapter.ts', what: 'show', count: 1, reason: BLOB },
+  { file: 'NamedBreakRun.helper.ts', what: 'show', count: 1, reason: `${BLOB}; the caller passes the shared settings` },
+  { file: 'InvariantSnapshotAdapter.adapter.ts', what: 'show', count: 1, reason: SYSTEMCTL },
+  { file: 'ScheduledJobsProbe.helper.ts', what: 'show', count: 1, reason: SYSTEMCTL },
 ];
 
-/** Every place whose count differs from the table, both ways, as a line that names the file. */
+/** Every read whose count differs from its row, both ways, as a line that names the file and kind. */
 function differencesOf(found: ReadonlyMap<string, number>, allowed: readonly AllowedRead[]): string[] {
-  const expected = new Map<string, number>();
-  for (const row of allowed) {
-    expected.set(row.file, (expected.get(row.file) ?? 0) + row.count);
-  }
-  return [...new Set([...found.keys(), ...expected.keys()])].sort().flatMap((file) => {
-    const count = found.get(file) ?? 0;
-    const want = expected.get(file) ?? 0;
+  const rows = new Map(allowed.map((row) => [placeOf(row.file, row.what), row]));
+  return [...new Set([...found.keys(), ...rows.keys()])].sort().flatMap((place) => {
+    const count = found.get(place) ?? 0;
+    const want = rows.get(place)?.count ?? 0;
     if (count === want) {
       return [];
     }
@@ -123,26 +132,40 @@ function differencesOf(found: ReadonlyMap<string, number>, allowed: readonly All
     if (want === 0) {
       advice = `pass '${OPTION}' or add a row with this count and a true reason`;
     } else if (count === 0) {
-      advice = 'the reads are gone: remove or lower the rows in ALLOWED_READS';
+      advice = 'the read is gone: remove or lower the row in ALLOWED_READS';
     } else {
       advice = `pass '${OPTION}' or give ALLOWED_READS the right count and a true reason`;
     }
-    return [`${file}: expected ${want}, found ${count}; ${advice}`];
+    return [`${place}: expected ${want}, found ${count}; ${advice}`];
   });
 }
 
 describe('git history reads in the adapters', () => {
   it('every git history read in the adapters is covered', () => {
     const found = readsOfAdapters();
+    expect(new Set(ALLOWED_READS.map((row) => placeOf(row.file, row.what))).size).toBe(ALLOWED_READS.length);
     const differences = differencesOf(found, ALLOWED_READS);
     expect(differences, differences.join('\n')).toEqual([]);
 
-    // Both ways: a read without its row and a row whose count is wrong each name the file.
-    expect(differencesOf(new Map([...found, ['ReadyUnitSourceAdapter.adapter.ts', 1]]), ALLOWED_READS)).toEqual([
-      `ReadyUnitSourceAdapter.adapter.ts: expected 0, found 1; pass '${OPTION}' or add a row with this count and a true reason`,
+    // Both ways: a read without its row and a row whose count is wrong each name the file and kind.
+    expect(differencesOf(new Map([...found, ['ReadyUnitSourceAdapter.adapter.ts log', 1]]), ALLOWED_READS)).toEqual([
+      `ReadyUnitSourceAdapter.adapter.ts log: expected 0, found 1; pass '${OPTION}' or add a row with this count and a true reason`,
     ]);
     expect(differencesOf(found, ALLOWED_READS.map((row, index) => (index === 0 ? { ...row, count: row.count + 1 } : row)))).toEqual([
-      expect.stringMatching(/^WorkspaceAdapter\.adapter\.ts: expected 5, found 4;/),
+      expect.stringMatching(/^WorkspaceAdapter\.adapter\.ts reflog show: expected 2, found 1;/),
+    ]);
+    // Compensating changes between rows of one file do not pass: each row is checked on its own.
+    expect(
+      differencesOf(
+        found,
+        ALLOWED_READS.map((row, index) => {
+          if (index === 0) return { ...row, count: row.count - 1 };
+          return index === 1 ? { ...row, count: row.count + 1 } : row;
+        }),
+      ),
+    ).toEqual([
+      expect.stringMatching(/^WorkspaceAdapter\.adapter\.ts reflog show: expected 0, found 1;/),
+      expect.stringMatching(/^WorkspaceAdapter\.adapter\.ts show -s: expected 3, found 2;/),
     ]);
   }, SCAN_LIMIT_MS);
 
@@ -165,7 +188,8 @@ describe('git history reads in the adapters', () => {
       ["run('show');", 0],
     ];
     for (const [text, count] of texts) {
-      expect(scanSourceText(text), text).toBe(count);
+      const total = [...scanSourceText(text).values()].reduce((sum, value) => sum + value, 0);
+      expect(total, text).toBe(count);
     }
   });
 });
