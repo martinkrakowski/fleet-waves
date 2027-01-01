@@ -23,6 +23,8 @@ import {
   type ContainerDiskQuotaPort,
 } from '@fleet/work-execution';
 
+import { terminalJson } from './terminal-json.js';
+
 import {
   loadInstallation,
   type FleetInstallationModel,
@@ -1878,7 +1880,7 @@ export async function runCli(
     // can receive the `CliIo` and the injected confirm gate directly.
     if (group === 'owner-items' && subcommand === 'withdraw') {
       const result = await withdrawOwnerItem(payload, activeRuntime, io, ownerItemsOptions ?? {});
-      io.stdout(`${JSON.stringify(result)}\n`);
+      io.stdout(`${terminalJson(result)}\n`);
       return exitCodeForResult(result, group, subcommand);
     }
     // `forge sync --if-due` is intercepted before the table handler so it can
@@ -1889,7 +1891,7 @@ export async function runCli(
       (Object.hasOwn(payload, 'ifDue') || Object.hasOwn(payload, 'intervalMinutes'))
     ) {
       const result = await forgeSyncIfDue(payload, activeRuntime, { stateDir });
-      io.stdout(`${JSON.stringify(result)}\n`);
+      io.stdout(`${terminalJson(result)}\n`);
       return forgeSyncIfDueExitCode(result);
     }
     const result = await handler(payload, activeRuntime, io);
@@ -1901,7 +1903,7 @@ export async function runCli(
         io.stdout(`${line}\n`);
       }
     } else {
-      io.stdout(`${JSON.stringify(result)}\n`);
+      io.stdout(`${terminalJson(result)}\n`);
     }
     return exitCodeForResult(result, group, subcommand);
   } catch (error) {
