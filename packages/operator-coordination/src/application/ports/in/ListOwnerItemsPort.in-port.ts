@@ -14,6 +14,8 @@ export interface ListOwnerItemsRequest {
   readonly kind?: OwnerItemKindValue;
   /** Keeps only items that left the open list at this time or later; needs `state` closed or withdrawn. */
   readonly leftSinceIso?: string;
+  /** Skips this many matching items, so that a caller can read past the limit page by page. */
+  readonly offset?: number;
 }
 
 export interface ListOwnerItemsEntry {
