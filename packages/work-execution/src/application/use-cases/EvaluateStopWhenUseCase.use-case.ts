@@ -412,7 +412,7 @@ export class EvaluateStopWhenUseCase {
       if (outcome === 'saved' || outcome === 'duplicate') {
         return 'accepted';
       }
-      if (typeof reason === 'string' && NO_CLAIM_LEFT.has(reason)) {
+      if (outcome === 'refused' && typeof reason === 'string' && NO_CLAIM_LEFT.has(reason)) {
         return 'no-claim-left';
       }
       return 'failed';

@@ -979,6 +979,7 @@ describe('EvaluateStopWhenUseCase', () => {
       { outcome: 'refused', reason: 'read-only' },
       'throw',
       [] as unknown as StopWhenWriteResult,
+      { outcome: 'unexpected', reason: 'not-found' } as unknown as StopWhenWriteResult,
     ];
     for (const markFiredResult of notEnded) {
       const { repo, result } = await passOverOneRule((store) => {
