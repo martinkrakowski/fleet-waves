@@ -20,6 +20,37 @@ const NOT_OWNER_REASON = "this session was registered by another token";
 const RETIRED_REASON = "this session is retired";
 const MAX_ACTIVITY_BODY_BYTES = 4096;
 
+type SessionSnapshot = Awaited<
+  ReturnType<
+    ReturnType<typeof getOperatorComposition>["listOrchestratorSessions"]["listOrchestratorSessions"]
+  >
+>["sessions"];
+
+/** Refuse unless the snapshot holds an active session registered by the presented token. */
+function sessionRefusal(
+  operationId: string,
+  sessions: SessionSnapshot,
+  orchestratorId: string,
+  tokenId: string,
+) {
+  const found = sessions.find((entry) => entry.session.orchestratorId === orchestratorId);
+  if (found === undefined) {
+    return notFoundEnvelope(operationId);
+  }
+  if (found.session.status !== "active") {
+    return refusedEnvelope(operationId, RETIRED_REASON);
+  }
+  if (found.session.registeredByTokenId !== tokenId) {
+    return forbiddenEnvelope(operationId, NOT_OWNER_REASON);
+  }
+  return undefined;
+}
+
+async function snapshotSessions(): Promise<SessionSnapshot> {
+  const { sessions } = await getOperatorComposition().listOrchestratorSessions.listOrchestratorSessions({});
+  return sessions;
+}
+
 export default defineEventHandler(async (event) => {
   const operationId = newOperationId();
   try {
@@ -30,27 +61,32 @@ export default defineEventHandler(async (event) => {
       setResponseStatus(event, failure.statusCode);
       return failure.body;
     }
-    const { sessions } = await getOperatorComposition().listOrchestratorSessions.listOrchestratorSessions({});
-    const found = sessions.find((entry) => entry.session.orchestratorId === orchestratorId);
-    if (found === undefined) {
-      const failure = notFoundEnvelope(operationId);
-      setResponseStatus(event, failure.statusCode);
-      return failure.body;
-    }
-    if (found.session.status !== "active") {
-      const failure = refusedEnvelope(operationId, RETIRED_REASON);
-      setResponseStatus(event, failure.statusCode);
-      return failure.body;
-    }
-    if (found.session.registeredByTokenId !== token.tokenId) {
-      const failure = forbiddenEnvelope(operationId, NOT_OWNER_REASON);
-      setResponseStatus(event, failure.statusCode);
-      return failure.body;
+    const initialRefusal = sessionRefusal(
+      operationId,
+      await snapshotSessions(),
+      orchestratorId,
+      token.tokenId,
+    );
+    if (initialRefusal !== undefined) {
+      setResponseStatus(event, initialRefusal.statusCode);
+      return initialRefusal.body;
     }
     const body = await readObjectBody(event, { keepNowIso: true, maxBytes: MAX_ACTIVITY_BODY_BYTES });
     const parsed = parseActivitySummary(body);
     if (!parsed.ok) {
       throw createError({ statusCode: 400, statusMessage: parsed.reason });
+    }
+    // Re-check after the body is read, so a retirement committed while it was in
+    // flight refuses the summary; the record call below then runs without an await.
+    const finalRefusal = sessionRefusal(
+      operationId,
+      await snapshotSessions(),
+      orchestratorId,
+      token.tokenId,
+    );
+    if (finalRefusal !== undefined) {
+      setResponseStatus(event, finalRefusal.statusCode);
+      return finalRefusal.body;
     }
     record(orchestratorId, parsed.summary);
     return successEnvelope(operationId, { outcome: "recorded" });

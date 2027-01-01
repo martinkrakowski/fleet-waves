@@ -14,6 +14,7 @@ import securityMiddleware from "../../middleware/security.js";
 import { setActiveApiToken } from "../token.js";
 import { configureFleetApiRuntime } from "../runtime.js";
 import { configurePresentedTokenResolver, SHARED_BEARER_TOKEN_ID } from "../presented-token.js";
+import { configureOperatorComposition, getOperatorComposition } from "../operator/composition.js";
 import {
   list,
   parseActivitySummary,
@@ -218,6 +219,38 @@ describe("POST /v1/orchestrators/:id/activity", () => {
     expect(body.result.reason).toBe(RETIRED_REASON);
     expect(list(SESSION_ID)).toEqual([]);
     expect(list("orch-activity-unknown")).toEqual([]);
+  });
+
+  it("records nothing when the session retires while the request is in flight", async () => {
+    await registerSession();
+    const base = getOperatorComposition();
+    const originalList = base.listOrchestratorSessions;
+    let listCalls = 0;
+    const wrappedList = Object.assign(
+      Object.create(Object.getPrototypeOf(originalList)) as typeof originalList,
+      originalList,
+      {
+        listOrchestratorSessions: async (
+          input: Parameters<typeof originalList.listOrchestratorSessions>[0],
+        ) => {
+          listCalls += 1;
+          const snapshot = await originalList.listOrchestratorSessions(input);
+          if (listCalls === 1) {
+            const retired = await post(`/v1/orchestrators/${SESSION_ID}/retire`, {});
+            expect(retired.status).toBe(200);
+          }
+          return snapshot;
+        },
+      },
+    );
+    configureOperatorComposition({ ...base, listOrchestratorSessions: wrappedList });
+
+    const res = await postSummary();
+    expect(res.status).toBe(422);
+    const body = await res.json();
+    expect(body.code).toBe("REFUSED");
+    expect(body.result.reason).toBe(RETIRED_REASON);
+    expect(list(SESSION_ID)).toEqual([]);
   });
 
   it("refuses a missing, mistyped or out-of-range field", async () => {
