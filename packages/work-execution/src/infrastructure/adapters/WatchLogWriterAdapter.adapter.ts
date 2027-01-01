@@ -121,7 +121,14 @@ export class WatchLogWriterAdapter implements WatchLogWriterPort {
         return refusal('unsafe-file');
       }
       const { bytesWritten } = await handle.write(bytes);
-      if (bytesWritten !== bytes.length) return refusal('short-write');
+      if (bytesWritten !== bytes.length) {
+        try {
+          await handle.truncate(stat.size);
+        } catch {
+          // The answer stays the same even when the partial write cannot be cut back.
+        }
+        return refusal('short-write');
+      }
       return { outcome: 'appended', bytes: bytesWritten };
     } finally {
       await handle.close();

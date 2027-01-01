@@ -213,18 +213,60 @@ describe('WatchLogWriterAdapter', () => {
     expect(await fs.readFile(log, 'utf8')).toBe('kept\n');
   });
 
-  it('refuses a short write instead of reporting the requested size', async () => {
+  it('cuts a short write back to the earlier log and appends again afterwards', async () => {
     const { root } = await makeRoot();
+    const log = join(root, LOG_NAME);
+    let writes = 0;
+    const writer = new WatchLogWriterAdapter({
+      rootDir: root,
+      open: openWith((handle) => {
+        const real = handle.write.bind(handle);
+        handle.write = (async (buffer: Buffer) => {
+          writes += 1;
+          return writes === 2 ? real(buffer.subarray(0, 2)) : real(buffer);
+        }) as FileHandle['write'];
+      }),
+    });
+
+    expect(await writer.append(RUN_ID, 'before\n')).toEqual({ outcome: 'appended', bytes: 7 });
+    expect(await writer.append(RUN_ID, 'abcdef\n')).toEqual(refused('short-write'));
+    expect(await fs.readFile(log, 'utf8')).toBe('before\n');
+    expect(await writer.append(RUN_ID, 'after\n')).toEqual({ outcome: 'appended', bytes: 6 });
+    expect(await fs.readFile(log, 'utf8')).toBe('before\nafter\n');
+  });
+
+  it('answers short-write without throwing when the cut back fails', async () => {
+    const { root } = await makeRoot();
+    const truncate = vi.fn(async (_length: number): Promise<void> => {
+      throw new Error('cut failed');
+    });
     const writer = new WatchLogWriterAdapter({
       rootDir: root,
       open: openWith((handle) => {
         const real = handle.write.bind(handle);
         handle.write = (async (buffer: Buffer) => real(buffer.subarray(0, 2))) as FileHandle['write'];
+        handle.truncate = truncate as FileHandle['truncate'];
       }),
     });
 
-    expect(await writer.append(RUN_ID, 'abcdef\n')).toEqual(refused('short-write'));
+    await expect(writer.append(RUN_ID, 'abcdef\n')).resolves.toEqual(refused('short-write'));
+    expect(truncate).toHaveBeenCalledWith(0);
     expect(await fs.readFile(join(root, LOG_NAME), 'utf8')).toBe('ab');
+  });
+
+  it('answers io-error when the write fails', async () => {
+    const { root } = await makeRoot();
+    const writer = new WatchLogWriterAdapter({
+      rootDir: root,
+      open: openWith((handle) => {
+        handle.write = (async () => {
+          throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+        }) as FileHandle['write'];
+      }),
+    });
+
+    await expect(writer.append(RUN_ID, 'abcdef\n')).resolves.toEqual(refused('io-error'));
+    expect(await fs.readFile(join(root, LOG_NAME), 'utf8')).toBe('');
   });
 
   it('reads back through LaneStreamTailAdapter the lines the writer appended', async () => {
