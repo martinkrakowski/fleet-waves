@@ -49,6 +49,9 @@ const EXTENSIONS = new Set([
 // is a review decision: if a task's result can depend on the variable, declare it in turbo.json
 // `env` instead.
 const RUNTIME_ONLY = new Set([
+  // Operator-host warning level of the conductor's credit floor, read when the live conductor is built and by the owner
+  // alert tick (apps/cli/src/conductor-wiring.ts, apps/cli/src/alerts.ts); a runtime setting, not a build or test input.
+  "FLEET_CREDIT_WARN_USD",
   // Host agent switch that keeps and delivers the results of lane starts, read once when the pull agent
   // starts (apps/hostd/src/pull-main.ts); a runtime setting, not a build or test input.
   "FLEET_HOSTD_RESULT_OUTBOX",

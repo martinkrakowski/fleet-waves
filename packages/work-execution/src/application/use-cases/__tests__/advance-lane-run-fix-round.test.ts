@@ -5108,6 +5108,83 @@ describe('CB53: each fix seat is tried at most once per round, and transient exh
   });
 });
 
+describe('the review step reads the owned paths once across prior serious receipts', () => {
+  const COMMIT_B = 'b'.repeat(40);
+  const COMMIT_C = 'c'.repeat(40);
+  const HEAD12_B = 'b'.repeat(12);
+
+  interface PriorReceiptHead {
+    readonly head: string;
+    /** The head that carries a serious code-review receipt, or null to answer not-found for it. */
+    readonly receiptAt: string | null;
+  }
+
+  /**
+   * A round-2 harness at the latest fix attempt's code-review. Head B sits between the reviewed head A
+   * and head C; each entry decides whether that head carries a serious code-review receipt, so the
+   * one-receipt and two-receipt scenarios differ only in the receipt answers.
+   */
+  async function reReviewHarness(heads: readonly PriorReceiptHead[]): Promise<{ harness: Harness; workOrderReads: () => number }> {
+    const harness = await makeHarness(
+      runRecord({ round: 2, attemptIds: ['attempt-example-1', 'attempt-example-2', 'attempt-example-3'] }),
+      [
+        { ...collectedAttempt(COMMIT_A), baseCommit: 'd'.repeat(40) },
+        { ...collectedAttempt(COMMIT_B), id: 'attempt-example-2', kind: 'fix' as const, fixNumber: 1, priorAttemptId: 'attempt-example-1' },
+        { ...collectedAttempt(COMMIT_C), id: 'attempt-example-3', kind: 'fix' as const, fixNumber: 2, priorAttemptId: 'attempt-example-2' },
+      ],
+      { wireReviewAssessment: true },
+    );
+    await conduct(harness, 'code-review', NOW);
+    // The facts reader checks the CI read against the exact head.
+    harness.setCiAnswer({ headSha: COMMIT_C, state: 'passed', reason: 'read' });
+    const withReceipt = new Set(heads.filter((head) => head.receiptAt !== null).map((head) => head.receiptAt as string));
+    harness.setFindLatestReceiptAnswer(async (request) => {
+      if (request.kind !== 'code-review' || !withReceipt.has(request.candidateHeadSha)) {
+        return { outcome: 'not-found' };
+      }
+      return {
+        outcome: 'found',
+        receipt: {
+          receiptId: 'rcpt-' + request.candidateHeadSha.slice(0, 1),
+          requestId: 'review-prior',
+          kind: 'code-review' as const,
+          reviewerModel: 'review-model-1',
+          candidateHeadSha: request.candidateHeadSha,
+          verdict: 'failed' as const,
+          findings: [blockerFinding()],
+        },
+      };
+    });
+    harness.setChangedPaths(['src/ex.ts']);
+    let reads = 0;
+    const workOrderRepo = harness.deps.workOrderRepo;
+    if (workOrderRepo === undefined) {
+      throw new Error('fixture must wire the work order store');
+    }
+    const inner = workOrderRepo.findWorkOrderById.bind(workOrderRepo);
+    Object.assign(harness.deps, {
+      workOrderRepo: {
+        findWorkOrderById: async (id: string) => {
+          reads += 1;
+          return inner(id);
+        },
+      },
+    });
+    return { harness, workOrderReads: () => reads };
+  }
+
+  it('two prior serious receipts read the work order no more often than one does', async () => {
+    const one = await reReviewHarness([{ head: HEAD12_A, receiptAt: COMMIT_A }, { head: HEAD12_B, receiptAt: null }]);
+    await advance(one.harness);
+    const oneReceiptReads = one.workOrderReads();
+    expect(oneReceiptReads).toBeGreaterThan(0);
+
+    const two = await reReviewHarness([{ head: HEAD12_A, receiptAt: COMMIT_A }, { head: HEAD12_B, receiptAt: COMMIT_B }]);
+    await advance(two.harness);
+    expect(two.workOrderReads()).toBe(oneReceiptReads);
+  });
+});
+
 describe('AdvanceLaneRunUseCase fix-round prepare with two failed reviews of one head', () => {
   const briefFinding: ReviewRequestFinding = { findingId: 'finding-1', severity: 'major', summary: 'misses a requirement', filePath: 'src/ex.ts', line: 9 };
   const BRIEF_FIX = '[major] src/ex.ts:9 — misses a requirement';
