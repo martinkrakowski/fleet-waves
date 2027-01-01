@@ -15,6 +15,10 @@
  * its own older state back. The pull requests the named read did not see keep
  * their place in the stored observation.
  *
+ * Every open merge item is settled from here: a pull request that an open item
+ * waits for is read by its number when the listing does not hold it, however
+ * long ago it ended and whether or not its merge is already recorded.
+ *
  * It opens no owner item: a merge item exists because somebody waits for that
  * merge, and only the owner-item rules close or reopen it.
  */
@@ -47,6 +51,7 @@ import type {
 import type { ForgeReadPort, ForgeRepositoryRef } from '../ports/out/ForgeReadPort.out-port.js';
 import type { LanePlanRepositoryPort } from '../ports/out/LanePlanRepositoryPort.out-port.js';
 import type { MergeRecordRepositoryPort } from '../ports/out/MergeRecordRepositoryPort.out-port.js';
+import type { OwnerItemsReadPort } from '../ports/out/OwnerItemsReadPort.out-port.js';
 import type { OwnerItemsWritePort, ResolvePlanDecisionResult } from '../ports/out/OwnerItemsWritePort.out-port.js';
 import type { ProjectProfileReadPort, ProjectProfileView } from '../ports/out/ProjectProfileReadPort.out-port.js';
 
@@ -56,6 +61,8 @@ export interface RecordForgeObservationDependencies {
   readonly mergeRecords: Pick<MergeRecordRepositoryPort, 'saveMergeRecord' | 'listMergeRecords'>;
   readonly links: Pick<LanePlanRepositoryPort, 'listPullRequestLinks'>;
   readonly ownerItems: Pick<OwnerItemsWritePort, 'observePullRequest'>;
+  /** The open merge items: the pull requests somebody waits for. */
+  readonly ownerItemsRead: Pick<OwnerItemsReadPort, 'readOwnerItems'>;
   readonly profiles: ProjectProfileReadPort;
   /** The trusted Proxy detector used for the request snapshot and the observation. */
   readonly isProxy: IsProxy;
@@ -77,6 +84,8 @@ interface Target {
   readonly ref: ForgeRepositoryRef;
   /** The linked pull requests of the repository that have no merge record, newest first. */
   readonly linked: readonly number[];
+  /** The pull requests of the repository an open merge item waits for; null when the items could not be read. */
+  readonly awaited: readonly number[] | null;
 }
 
 /** The pull requests of one read, or null when the forge could not be read in full. */
@@ -213,6 +222,7 @@ async function resolveTargets(
 
   const targets: Target[] = [];
   try {
+    const waiting = pr === undefined ? await readAwaitedPullRequests(deps) : [];
     const merges = pr === undefined ? await deps.mergeRecords.listMergeRecords() : [];
     const merged = new Set(merges.map((record) => pullRequestKey(record.repository, record.number)));
     for (const { projectId, repository } of profiles) {
@@ -224,12 +234,36 @@ async function resolveTargets(
         .filter((link) => !merged.has(pullRequestKey(link.repository, link.number)))
         .map((link) => link.number)
         .sort((left, right) => right - left);
-      targets.push({ projectId, repository, ref, linked: [...new Set(linked)] });
+      const awaited = waiting === null
+        ? null
+        : waiting
+            .filter((entry) => entry.projectId === projectId && sameRepository(entry.repository, repository))
+            .map((entry) => entry.number);
+      targets.push({ projectId, repository, ref, linked: [...new Set(linked)], awaited });
     }
   } catch {
     return 'links-unreadable';
   }
   return targets;
+}
+
+/** Every pull request an open merge item names; null when the items could not be read in full. */
+async function readAwaitedPullRequests(
+  deps: RecordForgeObservationDependencies,
+): Promise<readonly { readonly projectId: string; readonly repository: string; readonly number: number }[] | null> {
+  try {
+    const read = await deps.ownerItemsRead.readOwnerItems();
+    if (read.outcome !== 'read') return null;
+    return read.items
+      .filter((item) => item.kind === 'merge' && item.state === 'open')
+      .flatMap(({ projectId, refs }) =>
+        refs.flatMap((ref) =>
+          ref.kind === 'pr' ? [{ projectId, repository: ref.repository, number: ref.number }] : [],
+        ),
+      );
+  } catch {
+    return null;
+  }
 }
 
 /** A repository scan: one observation, and its consequences only after the store accepted it. */
@@ -432,7 +466,7 @@ function createObservation(
   return created.success ? created.value : null;
 }
 
-/** The listing, plus each linked pull request it does not hold; null when any read failed. */
+/** The listing, plus each awaited or linked pull request it does not hold; null when any read failed. */
 async function readRepository(
   deps: RecordForgeObservationDependencies,
   target: Target,
@@ -448,7 +482,9 @@ async function readRepository(
     return null;
   }
   const held = new Set(pullRequests.map((pullRequest) => pullRequest.number));
-  for (const number of target.linked) {
+  // The listing is still worth recording when the items could not be read; the report says what was left.
+  if (target.awaited === null) account.problems.add('owner-items-not-read');
+  for (const number of new Set([...(target.awaited ?? []), ...target.linked])) {
     if (held.has(number)) continue;
     if (pullRequests.length >= FORGE_OBSERVATION_LIMITS.maxPullRequests) {
       // One observation holds no more; the merges recorded now make room for the rest next time.

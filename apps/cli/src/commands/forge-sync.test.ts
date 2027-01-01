@@ -155,6 +155,36 @@ describe('forge sync', () => {
     ]);
   });
 
+  it('closes the merge item a park opened after its pull request had already left the listing', async () => {
+    const runtime = await composed();
+    runtime.execution.forgeRead.readPullRequest = async () => ({
+      outcome: 'found',
+      pullRequest: {
+        number: 9, state: 'closed', mergeState: 'unknown', headSha: '9'.repeat(40), headRef: 'feature-9', baseRef: 'main',
+        isCrossRepository: false, headRepositoryOwner: 'example-org', mergedAtIso: null, closedAtIso: MERGED_AT, mergeCommitSha: null,
+      },
+    });
+    const parked = await runtime.conductor.parkNotice.recordParkAttention({
+      key: 'run-example-1/park@1',
+      projectId: PROJECT,
+      workOrderId: 'wo-example-1',
+      runId: 'run-example-1',
+      reason: 'owner-merge',
+      parkCount: 1,
+      mergeItem: { repository: REPOSITORY, number: 9, laneId: 'lane-1', planId: 'plan-1' },
+    });
+    expect(parked).toEqual({ outcome: 'recorded' });
+    const states = async () => {
+      const listed = await runtime.coordination.listOwnerItems.listOwnerItems({ kind: 'merge' });
+      return listed.outcome === 'listed' ? listed.items.map(({ item }) => item.state) : listed;
+    };
+    expect(await states()).toEqual(['open']);
+
+    const { code, stdout } = await run(['forge', 'sync'], runtime);
+    expect(code, stdout).toBe(0);
+    expect(await states()).toEqual(['closed']);
+  });
+
   it('exits 1 with a fixed reason and no path for an unreadable store', async () => {
     const runtime = await composed();
     writeFileSync(join(stateDir, 'forge-observations.json'), '{"schemaVersion":');

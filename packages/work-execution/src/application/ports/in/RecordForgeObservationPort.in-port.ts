@@ -17,7 +17,9 @@ export type ForgeSyncProblem =
   | 'linked-pull-requests-left'
   | 'merge-record-conflict'
   | 'merge-record-not-saved'
-  | 'owner-item-not-updated';
+  | 'owner-item-not-updated'
+  /** The open merge items could not be read, so a pull request outside the listing may have been missed. */
+  | 'owner-items-not-read';
 
 export interface RecordForgeObservationRequest {
   /** One active project; absent means every active project. */

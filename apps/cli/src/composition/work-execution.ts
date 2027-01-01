@@ -56,6 +56,7 @@ import {
   ImportLanePlanUseCase,
   ImportTrainStateUseCase,
   LinkPullRequestUseCase,
+  OwnerItemsReadAdapter,
   OwnerItemsWriteAdapter,
   RecordBriefReadUseCase,
   SyncPlanDecisionsUseCase,
@@ -968,6 +969,14 @@ export function composeExecution(input: ComposeExecutionInput) {
           mergeRecords: mergeRecordRepository,
           links: lanePlanRepository,
           ownerItems: ownerItemsWrite,
+          ownerItemsRead: new OwnerItemsReadAdapter(
+            {
+              listOwnerItems: (request) =>
+                coordination.listOwnerItemsReadOnly.listOwnerItems({ ...request, kind: 'merge' }),
+            },
+            () => new Date().toISOString(),
+            { isProxy: types.isProxy },
+          ),
           profiles: readOnlyProfileRead(coordination),
           isProxy: types.isProxy,
           nowIso: () => new Date().toISOString(),

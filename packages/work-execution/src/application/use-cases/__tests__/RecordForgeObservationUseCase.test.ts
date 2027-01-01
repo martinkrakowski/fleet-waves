@@ -6,11 +6,12 @@
 import { types } from 'node:util';
 import { describe, expect, it } from 'vitest';
 
-import { OwnerItemRepositoryAdapter, RecordOwnerItemUseCase, ResolveOwnerItemUseCase } from '@fleet/operator-coordination';
+import { ListOwnerItemsUseCase, OwnerItemRepositoryAdapter, RecordOwnerItemUseCase, ResolveOwnerItemUseCase } from '@fleet/operator-coordination';
 
 import { ForgeObservationRepositoryAdapter } from '../../../infrastructure/adapters/ForgeObservationRepositoryAdapter.adapter.js';
 import { LanePlanRepositoryAdapter } from '../../../infrastructure/adapters/LanePlanRepositoryAdapter.adapter.js';
 import { MergeRecordRepositoryAdapter } from '../../../infrastructure/adapters/MergeRecordRepositoryAdapter.adapter.js';
+import { OwnerItemsReadAdapter } from '../../../infrastructure/adapters/OwnerItemsReadAdapter.adapter.js';
 import { OwnerItemsWriteAdapter } from '../../../infrastructure/adapters/OwnerItemsWriteAdapter.adapter.js';
 import type { ForgeListedPullRequest, ListPullRequestsResult, ReadPullRequestResult } from '../../ports/out/ForgeReadPort.out-port.js';
 import type { MergeRecordSaveOutcome } from '../../ports/out/MergeRecordRepositoryPort.out-port.js';
@@ -89,6 +90,8 @@ function installation() {
     ownerQuestionRepo: { get: async () => null } as never,
   });
   const ownerItems = new OwnerItemsWriteAdapter({ resolveOwnerItem: (request, actor) => resolveItem.resolveOwnerItem(request, actor) });
+  const listItems = new ListOwnerItemsUseCase({ itemRepo });
+  const ownerItemsRead = new OwnerItemsReadAdapter({ listOwnerItems: (request) => listItems.listOwnerItems(request) }, () => CREATED, { isProxy: types.isProxy });
   const sync = (forgeRead: RecordForgeObservationDependencies['forgeRead'], nowIso: string, more: Partial<RecordForgeObservationDependencies> = {}) =>
     new RecordForgeObservationUseCase({
       forgeRead,
@@ -96,6 +99,7 @@ function installation() {
       mergeRecords,
       links,
       ownerItems,
+      ownerItemsRead,
       profiles: { readProjectProfile: async (id) => (id === PROJECT ? profile() : null), listActiveProfiles: async () => [profile()] },
       isProxy: types.isProxy,
       nowIso: () => nowIso,
@@ -225,6 +229,46 @@ describe('RecordForgeObservationUseCase', () => {
       repositories: [report()],
     });
     expect(source.reads).toEqual([8, 7, 8]);
+  });
+
+  it('reads the pull request of an open merge item outside the listing, also when its merge is already recorded', async () => {
+    const home = installation();
+    await home.link(7);
+    const source = forge([pull(1, 'open')], [pull(7, 'merged'), pull(8, 'closed')]);
+    // The merge of 7 is recorded before anybody waits for it, so its link alone reads it no more.
+    await home.sync(source.port, T1).execute({});
+    expect(source.reads).toEqual([7]);
+    const merged = await home.waitForMerge(7);
+    const closed = await home.waitForMerge(8);
+
+    expect(await home.sync(source.port, T2).execute({})).toEqual({
+      outcome: 'recorded',
+      repositories: [report({ pullRequests: 3, ownerItems: 2 })],
+    });
+    expect(await home.item(merged)).toMatchObject({ state: 'closed', resolution: { kind: 'merged' } });
+    expect(await home.item(closed)).toMatchObject({ state: 'closed', resolution: { kind: 'pr-closed' } });
+
+    // Nobody waits any more, so neither is read again.
+    source.reads.length = 0;
+    await home.sync(source.port, T3).execute({});
+    expect(source.reads).toEqual([]);
+  });
+
+  it('records the listing and reports the problem when the open merge items cannot be read', async () => {
+    for (const readOwnerItems of [
+      async () => ({ outcome: 'not-read' as const, reason: 'unavailable' as const }),
+      async () => Promise.reject(new Error('/a/path')),
+    ]) {
+      const home = installation();
+      const id = await home.waitForMerge(1);
+      const result = await home.sync(forge([pull(1, 'closed')]).port, T1, { ownerItemsRead: { readOwnerItems } }).execute({});
+      expect(result).toEqual({
+        outcome: 'unavailable',
+        reason: 'sync-incomplete',
+        repositories: [report({ ownerItems: 1, problems: ['owner-items-not-read'] })],
+      });
+      expect(await home.item(id)).toMatchObject({ state: 'closed' });
+    }
   });
 
   it('keeps explicit --pr not-found as unavailable while bare sync tolerates missing linked PRs', async () => {
