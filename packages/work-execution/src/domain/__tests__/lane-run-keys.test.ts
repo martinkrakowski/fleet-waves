@@ -1058,6 +1058,38 @@ describe('merge-enqueue key (KS7b)', () => {
       }
     }
   });
+
+  it('builds and reads the key of a repeated merge hand-off', () => {
+    const first = `${RUN_ID}/r0/merge-enqueue@${HEAD12}`;
+    expect(laneRunMergeEnqueueKey(RUN_ID, 0, HEAD12)).toEqual({ ok: true, key: first });
+    expect(laneRunMergeEnqueueKey(RUN_ID, 0, HEAD12, null)).toEqual({ ok: true, key: first });
+    expect(parseLaneRunKey(first)).toStrictEqual({ kind: 'merge-enqueue', runId: RUN_ID, round: 0, head12: HEAD12 });
+    for (let retry = 1; retry <= LANE_RUN_MAX_RETRY; retry += 1) {
+      const expected = first + '/retry' + retry;
+      expect(laneRunMergeEnqueueKey(RUN_ID, 0, HEAD12, retry)).toEqual({ ok: true, key: expected });
+      expect(parseLaneRunKey(expected)).toStrictEqual({
+        kind: 'merge-enqueue', runId: RUN_ID, round: 0, head12: HEAD12, retry,
+      });
+    }
+    const refusal = 'LaneRun key merge-enqueue retry must be an integer from 1 to 9';
+    for (const bad of [0, 10, 1.5, '1' as unknown as number, NaN]) {
+      expect(laneRunMergeEnqueueKey(RUN_ID, 0, HEAD12, bad)).toEqual({ ok: false, error: refusal });
+    }
+  });
+
+  it('refuses every other text after the head of a merge hand-off', () => {
+    const base = `${RUN_ID}/r0/merge-enqueue@${HEAD12}`;
+    expect(parseLaneRunKey(base + '/retry1')).toStrictEqual({
+      kind: 'merge-enqueue', runId: RUN_ID, round: 0, head12: HEAD12, retry: 1,
+    });
+    for (const tail of [
+      '/retry0', '/retry10', '/retry01', '/retry', '/retry1/x', '/Retry1', '/retry1/', '/extra',
+    ]) {
+      expect(parseLaneRunKey(base + tail)).toBeNull();
+    }
+    expect(parseLaneRunKey(`${RUN_ID}/r0/merge-enqueue/0@${HEAD12}`)).toBeNull();
+    expect(parseLaneRunKey(`${RUN_ID}/r0/merge-enqueue/0@${HEAD12}/retry1`)).toBeNull();
+  });
 });
 
 describe('review resume keys (RV4)', () => {

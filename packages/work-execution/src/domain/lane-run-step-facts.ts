@@ -1113,13 +1113,39 @@ export type LaneRunMergeEnqueueFact = 'none' | 'merged' | 'dropped-fixable' | 'h
 /** The queue drop reasons that a fix round can answer: the head conflicts, fails its checks or the macOS verify. */
 export const LANE_RUN_MERGE_DROP_FIXABLE = ['conflict', 'checks', 'macos'] as const;
 
+/** The fact of one final `merge-enqueue` result. Pure; never throws. */
+function mergeEnqueueFactOfResult(entry: LaneRunJournalEntryRecord): LaneRunMergeEnqueueFact {
+  if (entry.reasonCode === 'merged') {
+    return 'merged';
+  }
+  if (entry.reasonCode === 'merge-held') {
+    return 'held';
+  }
+  if (
+    entry.reasonCode === 'merge-dropped' &&
+    (LANE_RUN_MERGE_DROP_FIXABLE as readonly (string | null)[]).includes(entry.detail)
+  ) {
+    return 'dropped-fixable';
+  }
+  return 'stuck';
+}
+
+/** The last final result of one hand-off of a head to the merge queue, or null while it has none. */
+type MergeEnqueueHandOffResult = LaneRunJournalEntryRecord | null;
+
 /**
- * KS7b: the latest final result of the run's `merge-enqueue` key at (`round`, `head12`)
- * (`<runId>/r<round>/merge-enqueue@<head12>`), as the merging rules read it. `merged` →
- * `merged`; `merge-dropped` with detail conflict, checks or macos → `dropped-fixable`;
- * `merge-held` → `held`; any other final result (a refusal, another drop reason, an
- * unknown detail) → `stuck`; no final result, a moved head or another round → `none`.
- * The last such result wins. Pure; never throws.
+ * KS7b: the newest hand-off's final result of the run's `merge-enqueue` keys at (`round`, `head12`)
+ * (`<runId>/r<round>/merge-enqueue@<head12>[/retry<n>]`), as the merging rules read it.
+ *
+ * Both forms belong to the same round and head. The first hand-off has no retry number and every
+ * repeated one adds `/retry<n>`, so the newest hand-off is the one with the greatest retry number,
+ * and only its own final result answers for it: a result of an earlier hand-off that arrives late
+ * never speaks for the newer one. A hand-off without a final result of its own reads `none`, so a
+ * hand-off that has just been started reads `none` until it has its own final result.
+ *
+ * `merged` → `merged`; `merge-dropped` with detail conflict, checks or macos → `dropped-fixable`;
+ * `merge-held` → `held`; any other final result (a refusal, another drop reason, an unknown
+ * detail) → `stuck`; no final result, a moved head or another round → `none`. Pure; never throws.
  */
 export function laneRunMergeEnqueueFact(
   entries: readonly LaneRunJournalEntryRecord[],
@@ -1130,32 +1156,39 @@ export function laneRunMergeEnqueueFact(
   if (typeof head12 !== 'string' || !PREMERGE_HEAD12_PATTERN.test(head12)) {
     return 'none';
   }
-  let fact: LaneRunMergeEnqueueFact = 'none';
+  const handOffs = new Map<number, MergeEnqueueHandOffResult>();
   for (const entry of entries) {
-    if (entry.kind !== 'result' || isNonFinalLaneRunOutcome(entry.outcome) || entry.key === null || entry.runId !== runId) {
+    if (entry.key === null || entry.runId !== runId) {
       continue;
     }
     const parsed = parseLaneRunKey(entry.key);
     if (parsed === null || parsed.kind !== 'merge-enqueue' || parsed.head12 !== head12 || parsed.round !== round) {
       continue;
     }
-    if (entry.outcome === 'overtaken') {
-      continue;
-    }
-    if (entry.reasonCode === 'merged') {
-      fact = 'merged';
-    } else if (entry.reasonCode === 'merge-held') {
-      fact = 'held';
+    const ordinal = parsed.retry ?? 0;
+    if (entry.kind === 'intent') {
+      // An intent that follows a result of its own key starts another hand-off under it: unanswered.
+      handOffs.set(ordinal, null);
     } else if (
-      entry.reasonCode === 'merge-dropped' &&
-      (LANE_RUN_MERGE_DROP_FIXABLE as readonly (string | null)[]).includes(entry.detail)
+      entry.kind === 'result' &&
+      !isNonFinalLaneRunOutcome(entry.outcome) &&
+      entry.outcome !== 'overtaken'
     ) {
-      fact = 'dropped-fixable';
-    } else {
-      fact = 'stuck';
+      handOffs.set(ordinal, entry);
+    } else if (!handOffs.has(ordinal)) {
+      // An ambiguous, uncertain or overtaken result answers nothing: the hand-off stays open.
+      handOffs.set(ordinal, null);
     }
   }
-  return fact;
+  let newest: MergeEnqueueHandOffResult = null;
+  let newestOrdinal = -1;
+  for (const [ordinal, result] of handOffs) {
+    if (ordinal > newestOrdinal) {
+      newestOrdinal = ordinal;
+      newest = result;
+    }
+  }
+  return newest === null ? 'none' : mergeEnqueueFactOfResult(newest);
 }
 
 /**

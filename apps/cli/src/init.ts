@@ -24,6 +24,7 @@ import {
   createNodeDoctorExecutor,
   createNodeDoctorProbes,
   detectInitEnvironment,
+  doctorExitCode,
   readInstallationFile,
   readHashOf,
   runDoctor,
@@ -795,7 +796,7 @@ async function runDoctorAfterWrite(
     lines.push(doctorLine);
     io.stdout(`${formatDoctorLine(doctorLine)}\n`);
   }
-  if (lines.some((line) => line.status !== "PASS")) {
+  if (doctorExitCode(lines) !== 0) {
     io.stdout(
       "doctor reported non-PASS lines; run fleet-v2 doctor for the authoritative report and exit code\n",
     );

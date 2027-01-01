@@ -29,6 +29,7 @@ import {
   MAX_STOP_WHEN_CLAIM_TTL_MS,
   MAX_STOP_WHEN_RECORDS,
   readStopWhenRecord,
+  readStoredStopWhenRecord,
   type StopWhenCondition,
   type StopWhenRecord,
   type StopWhenTarget,
@@ -102,7 +103,7 @@ function sameCondition(left: StopWhenCondition, right: StopWhenCondition): boole
 }
 
 function parseRecord(raw: unknown): StopWhenRecord | undefined {
-  const result = readStopWhenRecord(raw);
+  const result = readStoredStopWhenRecord(raw);
   return result.ok ? result.record : undefined;
 }
 
@@ -379,12 +380,15 @@ export class StopWhenRepositoryAdapter implements StopWhenRepositoryPort {
       if (lease?.token !== claimToken || nowMs >= Date.parse(lease.expiresAtIso)) {
         return { refusal: 'already-claimed' };
       }
-      const expiresAtIso = new Date(nowMs + claimTtlMs).toISOString();
+      const proposedExpiresAtMs = nowMs + claimTtlMs;
+      const expiresAtIso = new Date(
+        Math.max(Date.parse(lease.expiresAtIso), proposedExpiresAtMs),
+      ).toISOString();
       return {
-        updated: { ...current, claimedAtIso: nowIso },
+        updated: current,
         leases: [
           ...leases.filter((entry) => entry.id !== id),
-          { id, claimedAtIso: nowIso, expiresAtIso, token: claimToken },
+          { id, claimedAtIso: lease.claimedAtIso, expiresAtIso, token: claimToken },
         ],
         claimToken,
       };
