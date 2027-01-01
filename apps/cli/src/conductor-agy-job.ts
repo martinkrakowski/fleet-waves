@@ -391,11 +391,23 @@ async function runJob(
   }
   const start = startRequestOf(request);
   const outcome = await startWithStopWatch(runner, start, job, record, sleep);
-  const checks = readAgyGuardChecks(runner.takeAgyGuardChecks?.(request.start.attemptId)) ?? [];
-  const ended =
-    outcome.kind === 'answered'
-      ? startResultOf(outcome.result)
-      : ({ outcome: 'blocked', reason: 'the agy start threw' } satisfies AgyLaneStartResultPlain);
+  let checks: readonly AgyGuardCheckRecord[] = [];
+  try {
+    checks = readAgyGuardChecks(runner.takeAgyGuardChecks?.(request.start.attemptId)) ?? [];
+  } catch {
+    // Guard checks that cannot be taken leave none; the start outcome is still recorded.
+  }
+  let ended: AgyLaneStartResultPlain;
+  if (outcome.kind !== 'answered') {
+    ended = { outcome: 'blocked', reason: 'the agy start threw' };
+  } else {
+    try {
+      const encoded = startResultOf(outcome.result) as AgyLaneStartResultPlain | undefined;
+      ended = encoded ?? { outcome: 'blocked', reason: 'the agy start result could not be encoded' };
+    } catch {
+      ended = { outcome: 'blocked', reason: 'the agy start result could not be encoded' };
+    }
+  }
   return recordOutcome(io, job, ended, checks);
 }
 
