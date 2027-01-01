@@ -10,7 +10,12 @@ import { afterAll, describe, expect, it } from 'vitest';
 
 import { composeDaemon } from './daemon.js';
 import type { ComposeDaemonInput } from './daemon.js';
-import { MergeQueueRepositoryAdapter, mergeQueueRepositoryDigest } from '@fleet/work-execution';
+import {
+  MergeQueueRepositoryAdapter,
+  mergeQueueRepositoryDigest,
+  type LaneRunJournalEntryRecord,
+} from '@fleet/work-execution';
+import type { LoadResult } from '@fleet/installation';
 
 const NOW = '2026-11-01T12:00:00.000Z';
 // The merge-queue adapter validates a command's deadline against the real
@@ -230,5 +235,126 @@ describe('composeDaemon killall marker wiring (KA3-1)', () => {
     const setPause = await composed.killallTrainPause.set({ paused: true, nowIso: NOW });
     expect(setPause.outcome).toBe('changed');
     await expect(composed.killallTrainPause.read()).resolves.toEqual({ status: 'paused' });
+  });
+});
+
+const SETTLE_REPO = { owner: 'fleet', repo: 'v2' };
+const SETTLE_HEAD = 'a'.repeat(40);
+const SETTLE_MERGE_COMMIT = 'b'.repeat(40);
+const SETTLE_MERGED_AT = '2026-11-01T11:59:00.000Z';
+
+/** One installation load carrying the given daemon settings, or an unreadable installation. */
+function settlementLoad(daemon: Record<string, unknown> | 'invalid'): LoadResult {
+  if (daemon === 'invalid') {
+    return { status: 'invalid', file: 'installation.json', errors: [] };
+  }
+  return {
+    status: 'absent',
+    installation: { schemaVersion: 1 },
+    model: { schemaVersion: 2, hosts: {}, policy: { daemon } },
+    warnings: [],
+  } as unknown as LoadResult;
+}
+
+/** One tick against a real queue whose only entry's pull request is merged at its head. */
+async function runSettlementTick(load: LoadResult) {
+  const now = () => new Date().toISOString();
+  const deadlineIso = new Date(Date.now() + 600_000).toISOString();
+  const mergeQueueRepository = new MergeQueueRepositoryAdapter();
+  const enqueue = await mergeQueueRepository.enqueueMergeEntry({
+    repository: SETTLE_REPO,
+    pullRequest: 1,
+    headOid: SETTLE_HEAD,
+    tier: 0,
+    enqueuedBy: 'cli',
+    runId: null,
+    entryId: '01JB0000000000000000000002',
+    successorEntryId: '01JB0000000000000000000003',
+    enqueuedAtIso: now(),
+    deadlineIso,
+  });
+  expect(enqueue.outcome).toBe('created');
+  if (enqueue.outcome !== 'created') {
+    throw new Error('enqueue refused');
+  }
+
+  const base = makeInput();
+  const composed = composeDaemon({
+    ...base,
+    options: {
+      ...base.options,
+      daemonNow: now,
+      loadInstallationForMergePolicy: () => load,
+    },
+    mergeQueueRepository,
+    mergeForgeRead: {
+      isConfigured: () => true,
+      readForgeMerge: async (request: { readonly headSha: string }) => ({
+        outcome: 'ok',
+        prState: 'merged',
+        liveHeadSha: request.headSha,
+        mergeCommitOid: SETTLE_MERGE_COMMIT,
+        mergedAtIso: SETTLE_MERGED_AT,
+        mergeState: 'clean',
+        contexts: [],
+        unresolvedThreads: 0,
+      }),
+    } as unknown as ComposeDaemonInput['mergeForgeRead'],
+    conductor: {
+      ...base.conductor,
+      laneRunJournal: {
+        append: async (entry: LaneRunJournalEntryRecord) => ({ outcome: 'appended', entry }),
+        listForRun: async () => [],
+        listForKey: async () => [],
+      },
+    } as unknown as ComposeDaemonInput['conductor'],
+  });
+
+  const tick = await composed.runDaemonTick.runTick({
+    tickId: `tick-0${'1'.repeat(25)}`,
+    repositories: [
+      {
+        ...SETTLE_REPO,
+        repoDigest: mergeQueueRepositoryDigest(SETTLE_REPO),
+        projectId: 'proj-1',
+        policy: {
+          policyRevision: 'rev-1',
+          shadow: true,
+          unattended: true,
+          updateBranch: false,
+          veto: { mode: 'off' },
+        },
+      },
+    ],
+    forgeReachable: true,
+    deadlineIso,
+  });
+  expect(tick.outcome).toBe('completed');
+  const stored = await mergeQueueRepository.listMergeEntries({ repository: SETTLE_REPO, deadlineIso });
+  return { enqueued: enqueue.record, stored };
+}
+
+describe('composeDaemon merge queue settlement wiring', () => {
+  it('settles a merged queue entry in one tick when the settle mode is live', async () => {
+    const { stored } = await runSettlementTick(settlementLoad({ settleMergeQueue: 'live' }));
+
+    expect(stored).toHaveLength(1);
+    expect(stored[0]?.state).toBe('merged');
+    expect(stored[0]?.mergeCommitOid).toBe(SETTLE_MERGE_COMMIT);
+    expect(stored[0]?.mergedAtIso).toBe(SETTLE_MERGED_AT);
+  });
+
+  it('leaves the stored queue entry unchanged when the settle mode is absent, off or unreadable', async () => {
+    for (const load of [
+      settlementLoad({}),
+      settlementLoad({ settleMergeQueue: 'off' }),
+      settlementLoad('invalid'),
+    ]) {
+      const { enqueued, stored } = await runSettlementTick(load);
+      expect(stored).toHaveLength(1);
+      expect(stored[0]?.state).toBe(enqueued.state);
+      expect(stored[0]?.revision).toBe(enqueued.revision);
+      expect(stored[0]?.mergeCommitOid).toBeNull();
+    }
   });
 });
