@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { CommandExecutorPort, CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { ReadLaneSessionEventsRequest } from '../../application/ports/out/LaneSessionEventPort.out-port.js';
@@ -12,6 +12,9 @@ import type { AttemptRecord } from '../../domain/execution-records.js';
 import { AgySessionEventAdapter, type AgySessionEventAdapterOptions } from './AgySessionEventAdapter.adapter.js';
 import { AGY_RUN_FILES_OUTPUT_BYTES } from './AgyRunFiles.helper.js';
 import { LocalExecutor } from './LocalExecutor.adapter.js';
+
+// Every read starts a real shell and Python, and the setup starts a shell: over the default limit of 5 s on a busy host.
+vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 });
 
 const AT = '2026-12-22T10:00:05.000Z';
 const LAST = 'end=2026-12-22T10:00:05Z exit=0 secs=5 tokens=42 denied=0 model=model-a mode=full before=none\n';
