@@ -27,13 +27,8 @@ const REAPER: ResolvedConductorReaperPolicy = {
   graceMinutes: 5,
   staleStopMinutes: 30,
   repairs: {
-    'dead-attempt': false,
-    'leaked-slot': false,
-    'stale-stop': false,
-    'stale-attention': false,
-    'merged-worktree': true,
-    'park-release': false,
-    'orphan-session': false,
+    'dead-attempt': false, 'leaked-slot': false, 'stale-stop': false, 'stale-attention': false,
+    'merged-worktree': true, 'park-release': false, 'orphan-session': false,
   },
   worktrees: { retentionHours: 168, maxRemovalsPerPass: 10, passBudgetSeconds: 120, gateJobRetentionDays: 3 },
   disk: { minFreePercent: 15, clearFreePercent: 20 },
@@ -148,7 +143,7 @@ describe('the schedule file store refuses what it cannot read or write', () => {
     );
   }
 
-  it('refuses every other malformed time and leaves the file unchanged', () => {
+  it('refuses every other malformed time and leaves the file unchanged', async () => {
     dir = mkdtempSync(join(tmpdir(), 'gc-first-run-'));
     try {
       const store = fileWorktreeGcScheduleStore(dir);
@@ -158,15 +153,31 @@ describe('the schedule file store refuses what it cannot read or write', () => {
         { lastRunMs: {} },
         { lastRunMs: [] },
         { nextDueMs: null },
+        { runningUntilMs: null },
       ];
       for (const over of before) {
         mkdirSync(dir, { recursive: true });
         stored(over);
         expect(() => store.load()).toThrow(WorktreeGcStateUnreadableError);
+        expect(await new WorktreeGcGate(undefined, undefined, undefined, store).claim(1, false, 1)).toBe('state-unreadable');
         expect(readFileSync(join(dir, WORKTREE_GC_STATE_FILE), 'utf8')).toBe(
           `${JSON.stringify({ nextDueMs: 0, lastRunMs: 0, runningUntilMs: 0, ownerToken: '', ...over })}\n`,
         );
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a schedule with an unknown field and leaves the file unchanged', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'gc-first-run-'));
+    try {
+      const store = fileWorktreeGcScheduleStore(dir);
+      stored({ schemaVersion: 2 });
+      const before = readFileSync(join(dir, WORKTREE_GC_STATE_FILE), 'utf8');
+      expect(() => store.load()).toThrow(WorktreeGcStateUnreadableError);
+      expect(await new WorktreeGcGate(undefined, undefined, undefined, store).claim(1, false, 1)).toBe('state-unreadable');
+      expect(readFileSync(join(dir, WORKTREE_GC_STATE_FILE), 'utf8')).toBe(before);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

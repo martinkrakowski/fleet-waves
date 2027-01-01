@@ -74,6 +74,11 @@ const MAX_STATE_KEY_CHARS = 256;
 /** The most refused-run memo entries kept. */
 export const WORKTREE_GC_MAX_MEMO_ENTRIES = 4096;
 
+/** The fields this reader understands; an unknown field makes the whole schedule unreadable. */
+const WORKTREE_GC_SCHEDULE_FIELDS = new Set([
+  'nextDueMs', 'lastRunMs', 'runningUntilMs', 'ownerToken', 'cursor', 'refusedMemo', 'refusedHistory',
+]);
+
 function validCursor(value: unknown): value is string {
   // eslint-disable-next-line no-control-regex
   return typeof value === 'string' && value.length > 0 && value.length <= MAX_STATE_KEY_CHARS && !/[\u0000-\u001f\u007f]/.test(value);
@@ -132,12 +137,18 @@ export function fileWorktreeGcScheduleStore(stateDir: string): WorktreeGcSchedul
         if (typeof parsed !== 'object' || parsed === null) {
           throw new WorktreeGcStateUnreadableError();
         }
+        // A newer writer may rely on a field this reader does not know. Refuse the
+        // whole record rather than rewrite it without that field.
+        if (Object.keys(parsed).some((key) => !WORKTREE_GC_SCHEDULE_FIELDS.has(key))) {
+          throw new WorktreeGcStateUnreadableError();
+        }
         const { nextDueMs, lastRunMs, runningUntilMs, ownerToken, cursor, refusedMemo, refusedHistory } = parsed as Record<string, unknown>;
         // A `lastRunMs` of exactly null is what an earlier build wrote for its initial
         // negative infinity; it reads as "never ran". Every other non-finite value,
         // and a missing field, stays unreadable.
         const lastRun = lastRunMs === null ? 0 : lastRunMs;
-        if (!finite(nextDueMs) || !finite(lastRun)) {
+        // A missing or malformed lease end is unreadable, never an expired lease.
+        if (!finite(nextDueMs) || !finite(lastRun) || !finite(runningUntilMs)) {
           throw new WorktreeGcStateUnreadableError();
         }
         // A present but malformed field is unreadable state, never silently dropped.
@@ -192,7 +203,7 @@ export function fileWorktreeGcScheduleStore(stateDir: string): WorktreeGcSchedul
         return {
           nextDueMs,
           lastRunMs: lastRun,
-          runningUntilMs: finite(runningUntilMs) ? runningUntilMs : 0,
+          runningUntilMs,
           ownerToken: typeof ownerToken === 'string' ? ownerToken : '',
           ...(cursor !== undefined ? { cursor } : {}),
           ...(memo !== undefined ? { refusedMemo: memo } : {}),
