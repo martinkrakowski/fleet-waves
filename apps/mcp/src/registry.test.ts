@@ -1991,20 +1991,37 @@ describe("fleet_request tool", () => {
     });
   });
 
-  it("rate-limits fleet_request", async () => {
-    const client = fakeClient({});
+  it("refuses a write as the seventh fleet_request call of a minute", async () => {
+    const client = fakeClient({ "/v1/requests": OK_ENVELOPE });
     const registry = buildRegistry(client);
     const handler = toolNamed(registry, "fleet_request").handler;
     for (let i = 0; i < 6; i += 1) {
       const result = await handler(REQUEST_BODY);
       expect(result.isError).toBeUndefined();
     }
-    const refused = await handler(REQUEST_BODY);
+    const refused = await handler({
+      ...REQUEST_BODY,
+      dry_run: false,
+      preview_digest: previewDigest(REQUEST_BODY),
+    });
     expect(refused.isError).toBe(true);
     expect(JSON.parse(refused.content[0]?.text ?? "")).toEqual({
       code: "rate-limited",
       message: "Tool fleet_request is over its rate limit.",
     });
     expect(client.calls).toEqual([]);
+    // The same write posts while the limit of the minute is not reached.
+    const fresh = recordingPostClient({ "/v1/requests": OK_ENVELOPE });
+    const written = await toolNamed(
+      buildRegistry(fresh),
+      "fleet_request",
+    ).handler({
+      ...REQUEST_BODY,
+      dry_run: false,
+      preview_digest: previewDigest(REQUEST_BODY),
+    });
+    expect(fresh.calls).toEqual([{ method: "POST", path: "/v1/requests" }]);
+    expect(fresh.bodies).toEqual([REQUEST_BODY]);
+    expect(written.isError).toBeUndefined();
   });
 });

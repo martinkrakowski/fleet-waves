@@ -259,7 +259,13 @@ export function escalationRefusalOf(entries: readonly LaneRunJournalEntryRecord[
 
 /** A park detail: CI checks of the head did not finish within the wait limit. */
 export const CHECKS_DID_NOT_FINISH = 'checks-did-not-finish';
-export type ParkDetailCode = typeof CHECKS_DID_NOT_FINISH;
+/** A park detail: the open pull request conflicts with its base branch. */
+export const PR_MERGE_CONFLICT = 'pr-merge-conflict';
+export const PARK_DETAIL_CODES = [CHECKS_DID_NOT_FINISH, PR_MERGE_CONFLICT] as const;
+export type ParkDetailCode = (typeof PARK_DETAIL_CODES)[number];
+
+/** The park reasons whose status detail and notice may carry a `ParkDetailCode`. */
+export const PARK_DETAIL_REASONS: readonly string[] = ['ci-failed-no-rounds', 'branch-behind'];
 
 /**
  * The detail code of the run's current park, or null. It is the detail of a `park-labelled` result on a park-label
@@ -275,20 +281,17 @@ export function parkDetailCodeOf(entries: readonly LaneRunJournalEntryRecord[], 
     if (entry.kind === 'conduct') {
       parked = entry.state === 'parked';
       found = null;
-    } else if (parked && isChecksDetail(entry)) {
-      found = CHECKS_DID_NOT_FINISH;
+    } else if (parked) {
+      found = parkDetailOfEntry(entry) ?? found;
     }
   }
   return found;
 }
 
-function isChecksDetail(entry: LaneRunJournalEntryRecord): boolean {
-  return (
-    entry.kind === 'result' &&
-    entry.reasonCode === 'park-labelled' &&
-    entry.detail === CHECKS_DID_NOT_FINISH &&
-    parseLaneRunKey(entry.key)?.kind === 'park-label'
-  );
+function parkDetailOfEntry(entry: LaneRunJournalEntryRecord): ParkDetailCode | null {
+  return entry.kind === 'result' && entry.reasonCode === 'park-labelled' && parseLaneRunKey(entry.key)?.kind === 'park-label'
+    ? PARK_DETAIL_CODES.find((code) => code === entry.detail) ?? null
+    : null;
 }
 
 /** The entry id of the run's latest conduct entry when it is a `parked` one, else null: the park's identity. */

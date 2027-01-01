@@ -57,6 +57,8 @@ const MAX_COMMAND_PATHS = 64;
  * no fact and are never asked of the base.
  */
 const MAX_MEASURED_PATHS = 64;
+/** The dependency ids outside the batch asked of the base in one admission; ids past the cap stay reported. */
+const MAX_MERGED_DEPENDENCIES = 8;
 const REQUEST_LIMITS: PlainDataLimits = Object.freeze({
   maxDepth: 2,
   maxKeys: 8,
@@ -334,10 +336,20 @@ function hasSplitWaiver(dispatch: string): boolean {
   return dispatch.split('\n').some((line) => line.trim().startsWith('SPLIT-WAIVER:'));
 }
 
+/** The most code points a quoted subject keeps; the last one of a longer, cut subject is an ellipsis. */
+const WARNING_SUBJECT_LENGTH = 160;
+
+/** One clean line: control, format and separator characters become blanks, runs of blanks become one, ends trimmed. */
+function cleanSubjectOf(subject: string): string {
+  const line = subject.replace(/[\p{C}\p{Z}]/gu, ' ').replace(/\s+/g, ' ').trim();
+  const points = [...line];
+  return points.length > WARNING_SUBJECT_LENGTH ? `${points.slice(0, WARNING_SUBJECT_LENGTH - 1).join('')}…` : line;
+}
+
 function warningOf(finding: MeasuredBriefFinding): string {
   return finding.subject === null
     ? `measured-rule: ${finding.rule}`
-    : `measured-rule: ${finding.rule}: ${finding.subject}`;
+    : `measured-rule: ${finding.rule}: ${cleanSubjectOf(finding.subject)}`;
 }
 
 /** Every id-shaped word of a line that names the field: a superset of the ids the dependency check can ask about. */
@@ -527,7 +539,8 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
       if (!checked.ok) {
         return ['measured-rules-check-unreadable'];
       }
-      return checked.findings.map(warningOf);
+      // Two findings that read the same after the subject is cleaned are one warning.
+      return [...new Set(checked.findings.map(warningOf))];
     } catch {
       return ['measured-rules-check-unreadable'];
     }
@@ -566,6 +579,42 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
     }
   }
 
+  /**
+   * The ids the dependency check may treat as resolved: the dependency ids of the brief and the notes that are in
+   * the batch or that a merged order on the base carries. The rest of the batch is left out, because the checker
+   * takes a bounded list. When the commit cannot be read nothing is asked and only the batch answers. An id past
+   * the cap, and one whose answer is not a read order, stays reported.
+   */
+  private async resolvedUnitIds(request: AdmitBriefRequest, seen: CommitSeen): Promise<readonly string[]> {
+    const depends = [...new Set([...dependsIdsOf(request.dispatch), ...dependsIdsOf(request.notes)])];
+    const inBatch = depends.filter((id) => request.batchIds.includes(id));
+    if (seen.commitUnreadable) {
+      return inBatch;
+    }
+    const candidates = depends.filter((id) => !request.batchIds.includes(id));
+    const merged: string[] = [];
+    for (const id of candidates.slice(0, MAX_MERGED_DEPENDENCIES)) {
+      if (await this.mergedOnBase(request, id)) {
+        merged.push(id);
+      }
+    }
+    return [...inBatch, ...merged];
+  }
+
+  /** One question per id: a throw, a missing reader, an unreadable answer or an empty order is not merged. */
+  private async mergedOnBase(request: AdmitBriefRequest, id: string): Promise<boolean> {
+    try {
+      const answer = await this.deps.commitRead.mergedUnitOrder?.({
+        repositoryPath: request.repositoryPath,
+        commit: request.baseCommit,
+        id,
+      });
+      return answer?.status === 'read' && typeof answer.order === 'string' && answer.order !== '';
+    } catch {
+      return false;
+    }
+  }
+
   private async measuredFacts(request: AdmitBriefRequest, seen: CommitSeen): Promise<Readonly<Record<string, unknown>>> {
     const { dispatch, notes } = request;
     const owned: { path: string; isNew: boolean; lineCountAtBase: number | null }[] = [];
@@ -588,7 +637,7 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
       hasBreakAndRestoreStep: hasBreakAndRestoreStep(dispatch),
       platformGate: request.platformGate === true,
       briefDepends: dependsIdsOf(dispatch),
-      resolvedUnitIds: request.batchIds,
+      resolvedUnitIds: await this.resolvedUnitIds(request, seen),
       notesDepends: notes.trim() === '' ? null : dependsIdsOf(notes),
       splitWaiver: hasSplitWaiver(dispatch),
       modes: ALL_WARN_MODES,

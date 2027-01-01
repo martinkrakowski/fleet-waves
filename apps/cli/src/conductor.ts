@@ -151,6 +151,7 @@ import {
   sweepWorktrees,
 } from './conductor-worktree-gc.js';
 import { fileWorktreeGcScheduleStore } from './conductor-worktree-gc-state.js';
+import { composeConductorWatchLogs, watchLogsStepAllowed } from './conductor-watch-logs.js';
 import { RELEASE_HEARTBEAT_MS, RELEASE_LEASE_MS, startLeaseHeartbeat } from './conductor-lease-heartbeat.js';
 import { buildLiveConductorDriver, buildDryRunConductorDriver, type ConductorDriver, type DryRunStores } from './conductor-wiring.js';
 import { ConductorPassOutcomeStore, passOutcomeStoreOf, sanitizeOutcomeReasonCode, type ConductorPassOutcomeInput } from './conductor-pass-outcomes.js';
@@ -1486,6 +1487,8 @@ async function runCommand(
       await recordPassOutcome(io, driver.passOutcomes, passOutcomeOf(runtime, () => nowIsoOf(options), 'failed', 'conductor-disabled'));
       return 1;
     }
+    const watchLogs = composeConductorWatchLogs(runtime, options.stateDir, (line) => io.stderr(line));
+    const cleanupRuntime = watchLogs?.runtimeForCleanup(runtime) ?? runtime;
     // KF-35: one runner tunnel for the driver's whole lifetime. Opened before
     // the first pass (also with --once, never with --dry-run) so every ocm-run
     // call of every pass finds the dial port listening and races no forward.
@@ -1725,7 +1728,7 @@ async function runCommand(
           reportInstallationTrust(io, options);
           const mode = flags.dryRun ? 'dry-run' : 'live';
           if (!flags.dryRun) {
-            await maybeCleanUpMerged(io, runtime, options, driver.policy.reaper, worktreeGate, result);
+            await maybeCleanUpMerged(io, cleanupRuntime, options, driver.policy.reaper, worktreeGate, result);
           }
           // The repairs may take as long as their budget, past the session lease: keep renewing it meanwhile.
           let beat: Promise<void> = Promise.resolve();
@@ -1746,7 +1749,10 @@ async function runCommand(
           await beat.catch(() => undefined);
           // A `--once` process ends with its pass and could only end after the sweep: `conductor worktrees gc` on a timer does it.
           if (!flags.once) {
-            await maybeSweepWorktrees(mode, io, runtime, options, driver.policy.reaper, worktreeGate, result);
+            await maybeSweepWorktrees(mode, io, cleanupRuntime, options, driver.policy.reaper, worktreeGate, result);
+          }
+          if (watchLogsStepAllowed({ mode, once: flags.once, halted: result.halted })) {
+            watchLogs?.start(result);
           }
           maybeBundleArchive(mode, io, runtime, options, driver.policy.reaper, archiveGate);
           return { stop: false };

@@ -1,5 +1,6 @@
 /** The conductor's acceptance, PR, push and merge acts and facts (K6). */
 
+import { sameRepositoryRef } from '@fleet/shared';
 import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { ExecuteAuthorizedForgeActionResult, ExecuteAuthorizedForgeActionRequest } from '../../ports/in/ExecuteAuthorizedForgeActionPort.in-port.js';
 import type { CiStatePort } from '../../ports/out/CiStatePort.out-port.js';
@@ -17,7 +18,8 @@ import { head12Of, LANE_RUN_MAX_RETRY, parseLaneRunKey } from '../../../domain/l
 import type { LaneRunPrBodyFrozen, LaneRunCarriedMinor, LaneRunFollowUpCount, RenderPrBodyInput, RenderPrBodyResult } from '../../../domain/lane-run-pr-body.js';
 import { renderPrBody } from '../../../domain/lane-run-pr-body.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
-import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
+import type { LaneRunDecision, MergeQueueRowForHead } from '../../../domain/lane-run-decider.js';
+import { mayConfirmMergeConflict, mergeEnqueueStateOf, parkedForConflictAtLaneHead } from '../../../domain/lane-run-decider.js';
 import { decideStoredReviewOutcome } from '../../../domain/stored-review-outcome.js';
 import { gitFolderChangeDetail, isGitFolderChangeDetail } from '../../../domain/git-folder-change.js';
 import { laneRunMergeEnqueueFact } from '../../../domain/lane-run-step-facts.js';
@@ -104,6 +106,12 @@ export interface AcceptanceFacts {
     readonly headSha?: string;
     /** U6: the forge's base branch of the PR (a carry qualifies only against the run's own base). */
     readonly baseRef?: string;
+    /** The forge's conflict answer at this exact PR head; absent reads as unknown, never as a conflict. */
+    readonly conflicted?: boolean;
+    /** Two reads of this pass agreed on the conflict at the lane head, and the merge queue never had it. */
+    readonly prConflictConfirmed?: boolean;
+    /** Set after a conflict park when the PR left the lane head and the queue has no row for that lane head; `unknown`: the queue could not be read. */
+    readonly solvedByOtherHead?: 'yes' | 'unknown';
     readonly containsLaneHead: boolean;
     /** REM-MERGEDRUN: the forge confirmed this PR merged by a read at the run's own branch and base. */
     readonly mergedConfirmed?: boolean;
@@ -772,13 +780,140 @@ async function prFactOf(
       // parked for the owner; it never enters merged on a guess.
       containsLaneHead = await containsLaneHeadOf(ancestry, laneHeadSha, read.pullRequest.headSha);
     }
+    const conflicted =
+      read.pullRequest.conflicted === true ? true : read.pullRequest.conflicted === false ? false : undefined;
     return {
-      pr: { state: read.pullRequest.state, head12, headSha: read.pullRequest.headSha, baseRef: read.pullRequest.baseRef, containsLaneHead },
+      pr: {
+        state: read.pullRequest.state,
+        head12,
+        headSha: read.pullRequest.headSha,
+        baseRef: read.pullRequest.baseRef,
+        containsLaneHead,
+        ...(conflicted === undefined ? {} : { conflicted }),
+      },
       snapshot: read.pullRequest,
     };
   } catch {
     return { pr: null, snapshot: null };
   }
+}
+
+/** How long the queue read before a conflict confirmation may take, from the pass's own clock. */
+const QUEUE_READ_BUDGET_MS = 60_000;
+
+/** The fields of one queue row that decide whether it is for this head; null when the row cannot be read. */
+function queueRowOf(raw: unknown): { readonly repository: unknown; readonly pullRequest: number; readonly headOid: string } | null {
+  if (typeof raw !== 'object' || raw === null) {
+    return null;
+  }
+  const { repository, pullRequest, headOid } = raw as Record<string, unknown>;
+  return typeof repository === 'object' && repository !== null &&
+    typeof pullRequest === 'number' && typeof headOid === 'string'
+    ? { repository, pullRequest, headOid }
+    : null;
+}
+
+/**
+ * What the merge queue holds for this pull request at this head. A row counts in
+ * any state, a dropped one included: the queue had the head then. A queue that is not wired holds nothing; one that cannot be read, or a row
+ * that cannot be told apart, answers `unreadable`. Never throws.
+ */
+async function queueRowForHeadOf(
+  ctx: AdvanceStepContext,
+  pullRequest: number,
+  headSha: string,
+): Promise<MergeQueueRowForHead> {
+  const { mergeQueue, forgeRepository } = ctx.deps;
+  if (mergeQueue === undefined) {
+    return 'none';
+  }
+  const now = passTimeMsOf(ctx);
+  if (forgeRepository === undefined || now === null) {
+    return 'unreadable';
+  }
+  try {
+    const deadlineIso = new Date(now + QUEUE_READ_BUDGET_MS).toISOString();
+    const rows: unknown = await mergeQueue.listMergeEntries({ repository: forgeRepository, deadlineIso });
+    if (!Array.isArray(rows)) {
+      return 'unreadable';
+    }
+    let found: MergeQueueRowForHead = 'none';
+    for (const raw of rows) {
+      const row = queueRowOf(raw);
+      if (row === null) {
+        return 'unreadable';
+      }
+      if (row.pullRequest === pullRequest && row.headOid === headSha && sameRepositoryRef(row.repository, forgeRepository)) {
+        found = 'row';
+      }
+    }
+    return found;
+  } catch {
+    return 'unreadable';
+  }
+}
+
+/**
+ * Confirm a `conflicted === true` open PR at the exact lane head with a
+ * second read of the same pull request in this pass. A single wrong answer from
+ * the forge never parks the run: anything other than another open, conflicted
+ * read at the same head — a differing answer, unknown conflict state,
+ * unavailable or a throw — leaves the fact out and keeps today's behaviour. The
+ * queue is read first, and only for such a pull request: `mayConfirmMergeConflict` decides whether
+ * the conflict is the run's to judge.
+ */
+async function confirmPrConflictOf(
+  ctx: AdvanceStepContext,
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  forge: ForgeReadPort,
+  ref: PullRequestRef,
+  pr: AcceptanceFacts['pr'],
+  firstSnapshot: PullRequestSnapshot | null,
+  laneHeadSha: string,
+  laneHead12: string | null,
+  ancestry: ForgeAncestryPort | undefined,
+  expectedBaseBranch: string,
+): Promise<AcceptanceFacts['pr']> {
+  if (pr === null || pr.state !== 'open' || firstSnapshot === null) {
+    return pr;
+  }
+  if (pr.headSha !== laneHeadSha) {
+    // The conflict of an earlier park was solved by another head: the old one must not reach the queue any more.
+    if (!parkedForConflictAtLaneHead(entries, runId) || mergeEnqueueStateOf(entries, runId, laneHead12) === 'answered') {
+      return pr;
+    }
+    const row = await queueRowForHeadOf(ctx, firstSnapshot.number, laneHeadSha);
+    return row === 'row' ? pr : { ...pr, solvedByOtherHead: row === 'none' ? 'yes' : 'unknown' };
+  }
+  if (
+    pr.conflicted !== true ||
+    !mayConfirmMergeConflict(mergeEnqueueStateOf(entries, runId, laneHead12), await queueRowForHeadOf(ctx, firstSnapshot.number, laneHeadSha))
+  ) {
+    return pr;
+  }
+  try {
+    const second = await prFactOf(
+      forge,
+      confirmRefOf(ref, firstSnapshot),
+      laneHead12,
+      laneHeadSha,
+      ancestry,
+      expectedBaseBranch,
+    );
+    if (
+      second.pr !== null &&
+      second.pr.state === 'open' &&
+      second.pr.conflicted === true &&
+      second.pr.headSha === laneHeadSha &&
+      samePullRequest(firstSnapshot, second.snapshot)
+    ) {
+      return { ...pr, prConflictConfirmed: true };
+    }
+  } catch {
+    // An unreadable second read never confirms a conflict.
+  }
+  return pr;
 }
 
 /** The merged-list window and the memo life; the list only nominates candidates, every merge is confirmed by a read. */
@@ -1470,6 +1605,21 @@ export async function acceptanceFactsOf(
       pr = await branchClosedPrOf(ctx, record, latest, state, entries, head12, ref, prRead, ctx.deps.forgeRead);
     } else {
       pr = await confirmClosedPrOf(ctx, ctx.deps.forgeRead, ref, prRead, head12, latest, state, entries, record);
+    }
+    if (state === 'merging') {
+      pr = await confirmPrConflictOf(
+        ctx,
+        entries,
+        record.runId,
+        ctx.deps.forgeRead,
+        ref,
+        pr,
+        prRead.snapshot,
+        latest.artifacts.headCommit,
+        head12,
+        ctx.deps.forgeAncestry,
+        resolveLaneRunBaseBranch(record),
+      );
     }
   }
   // CG1: any parked run, with or without a recorded PR number, reads its PR —

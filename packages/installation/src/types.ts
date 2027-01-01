@@ -178,9 +178,9 @@ export interface GateSlotSection {
   readonly path: string;
   readonly slots: number;
   /**
-   * The absolute folder on that host below which every worktree gets a task
-   * cache of its own. Absent means no cache folder is declared; the root
-   * folder is refused.
+   * The absolute folder on that host meant for the task caches of the
+   * worktrees. Absent means no cache folder is declared. No command uses the
+   * setting yet.
    */
   readonly cacheRoot?: string;
 }

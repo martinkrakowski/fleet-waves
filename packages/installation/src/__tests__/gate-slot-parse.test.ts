@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 import { loadInstallation } from '../load.js';
 import { deriveInstallationModel } from '../model.js';
 import { parseInstallation } from '../parse.js';
+import { positionedErrors } from '../positioned-errors.js';
 
 /** A minimal valid v2 file: one host with both required roles and a runner. */
 const validV2 = {
@@ -162,15 +163,178 @@ describe('parseInstallation runner.gateSlot cacheRoot', () => {
     }
   });
 
-  it('refuses the root folder as cacheRoot', () => {
-    // The root folder is refused as the normalised path, so `//` and `/.` are
-    // refused as well and not only the text `/`.
-    for (const cacheRoot of ['/', '//', '/.']) {
+  it('refuses a cacheRoot that is not a clean path', () => {
+    // The root folder is refused as well, also when written as `//` or `/.`.
+    for (const cacheRoot of [
+      '/',
+      '//',
+      '/.',
+      '/srv//cache',
+      '/srv/./cache',
+      '/srv/../cache',
+      '/srv/cache/',
+      '/srv/ca\u0001che',
+      `/${'a'.repeat(4096)}`,
+    ]) {
       const result = parseInstallation(withGateSlot(gateSlotWith(cacheRoot)));
       expect(result).toEqual({
         ok: false,
-        errors: ['hosts.lane-host.runner.gateSlot.cacheRoot: must not be the root folder'],
+        errors: [
+          'hosts.lane-host.runner.gateSlot.cacheRoot: must be an absolute path other than "/" with no empty, "." or ".." segment, trailing slash or control character',
+        ],
       });
+    }
+  });
+
+  it('refuses an accessor as cacheRoot and does not run it', () => {
+    let ran = false;
+    const block = { path: '/usr/local/bin/gate-slot', slots: 8 };
+    Object.defineProperty(block, 'cacheRoot', {
+      enumerable: true,
+      get() {
+        ran = true;
+        return '/srv/fleet/cache';
+      },
+    });
+    const result = parseInstallation(withGateSlot(block));
+    expect(ran).toBe(false);
+    expect(result).toEqual({
+      ok: false,
+      errors: ['hosts.lane-host.runner.gateSlot.cacheRoot: must be a plain data property'],
+    });
+  });
+
+  it('refuses a cacheRoot that overlaps the worktreeRoot of its host', () => {
+    for (const cacheRoot of [
+      '/srv/fleet/worktrees',
+      '/srv/fleet/worktrees/cache',
+      '/srv/fleet',
+    ]) {
+      const result = parseInstallation(withGateSlot(gateSlotWith(cacheRoot)));
+      expect(result).toEqual({
+        ok: false,
+        errors: [
+          'hosts.lane-host.runner.gateSlot.cacheRoot: must not be, lie inside or contain the worktreeRoot of its host',
+        ],
+      });
+    }
+  });
+
+  it('refuses a cacheRoot that overlaps the worktreeRoot after normalizing dot segments', () => {
+    const base = validV2.hosts['lane-host'];
+    const withDottedRoot = (cacheRoot: string) => ({
+      ...validV2,
+      hosts: {
+        ...validV2.hosts,
+        'lane-host': {
+          ...base,
+          worktreeRoot: '/srv/fleet/./worktrees',
+          runner: { ...base.runner, gateSlot: gateSlotWith(cacheRoot) },
+        },
+      },
+    });
+    for (const cacheRoot of [
+      '/srv/fleet/worktrees',
+      '/srv/fleet/worktrees/cache',
+      '/srv/fleet',
+    ]) {
+      expect(parseInstallation(withDottedRoot(cacheRoot))).toEqual({
+        ok: false,
+        errors: [
+          'hosts.lane-host.runner.gateSlot.cacheRoot: must not be, lie inside or contain the worktreeRoot of its host',
+        ],
+      });
+    }
+  });
+
+  it('accepts a cacheRoot beside the worktreeRoot with the same first letters', () => {
+    for (const cacheRoot of ['/srv/fleet/worktrees-cache', '/srv/fleet/worktrees2']) {
+      const result = parseInstallation(withGateSlot(gateSlotWith(cacheRoot)));
+      expect(result.ok).toBe(true);
+      if (!result.ok) {
+        return;
+      }
+      expect(result.installation.hosts?.['lane-host']?.runner?.gateSlot?.cacheRoot).toBe(cacheRoot);
+    }
+  });
+});
+
+const NOT_ABSOLUTE = 'must be an absolute path';
+const NOT_CLEAN =
+  'must be an absolute path other than "/" with no empty, "." or ".." segment, trailing slash or control character';
+const OVERLAPS = 'must not be, lie inside or contain the worktreeRoot of its host';
+
+/** Every folder rule in one place: the value as written and the rule that refuses it. */
+const REFUSED_CACHE_ROOTS: readonly (readonly [string, unknown, string])[] = [
+  ['a relative path', 'srv/cache', NOT_ABSOLUTE],
+  ['a path that begins with a dot segment', './srv/cache', NOT_ABSOLUTE],
+  ['a path that begins with the home shorthand', '~/cache', NOT_ABSOLUTE],
+  ['a path behind a space', ' /srv/cache', NOT_ABSOLUTE],
+  ['the empty text', '', NOT_ABSOLUTE],
+  ['null', null, NOT_ABSOLUTE],
+  ['a number', 7, NOT_ABSOLUTE],
+  ['a boolean', true, NOT_ABSOLUTE],
+  ['a list', ['/srv/cache'], NOT_ABSOLUTE],
+  ['an object', { path: '/srv/cache' }, NOT_ABSOLUTE],
+  ['the root folder', '/', NOT_CLEAN],
+  ['a trailing slash', '/srv/cache/', NOT_CLEAN],
+  ['a "." segment in the middle', '/srv/./cache', NOT_CLEAN],
+  ['a "." segment at the end', '/srv/cache/.', NOT_CLEAN],
+  ['a ".." segment in the middle', '/srv/../cache', NOT_CLEAN],
+  ['a ".." segment at the end', '/srv/cache/..', NOT_CLEAN],
+  ['a double slash at the start', '//srv/cache', NOT_CLEAN],
+  ['a double slash in the middle', '/srv//cache', NOT_CLEAN],
+  ['a line break', '/srv/ca\nche', NOT_CLEAN],
+  ['4097 characters', `/${'a'.repeat(4096)}`, NOT_CLEAN],
+  ['the worktreeRoot itself', '/srv/fleet/worktrees', OVERLAPS],
+  ['a folder inside the worktreeRoot', '/srv/fleet/worktrees/a/cache', OVERLAPS],
+  ['the folder above the worktreeRoot', '/srv/fleet', OVERLAPS],
+  ['the top folder above the worktreeRoot', '/srv', OVERLAPS],
+];
+
+/** Only the worktreeRoot of the host is compared: no other folder and no name has a rule of its own. */
+const ACCEPTED_CACHE_ROOTS: readonly (readonly [string, string])[] = [
+  ['a folder beside the worktreeRoot', '/srv/fleet/cache'],
+  ['a name that begins like the worktreeRoot', '/srv/fleet/worktrees-cache'],
+  ['4096 characters', `/${'a'.repeat(4095)}`],
+  ['a home folder', '/home/example'],
+  ['a folder inside a home folder', '/home/example/cache'],
+  ['the folder above the home folders', '/home'],
+  ['a clone', '/opt/example-repo'],
+  ['a folder inside a clone', '/opt/example-repo/cache'],
+  ['the folder above a clone', '/opt'],
+  ['a segment named __proto__', '/opt/__proto__'],
+  ['a segment named constructor', '/opt/constructor/cache'],
+  ['a segment named prototype', '/opt/prototype'],
+  ['a name that begins with two dots', '/opt/..cache'],
+];
+
+describe('the folder rules of cacheRoot', () => {
+  it.each(REFUSED_CACHE_ROOTS)(
+    'refuses %s with its one rule, also when the line holds positions instead of names',
+    (_case, cacheRoot, rule) => {
+      const value = withGateSlot(gateSlotWith(cacheRoot));
+      const errors = [`hosts.lane-host.runner.gateSlot.cacheRoot: ${rule}`];
+      expect(parseInstallation(value)).toEqual({ ok: false, errors });
+      // The whole line is fixed, so it cannot hold the refused value.
+      expect(positionedErrors(value, errors)).toEqual([
+        `hosts[0].runner.gateSlot.cacheRoot: ${rule}`,
+      ]);
+    },
+  );
+
+  it.each(ACCEPTED_CACHE_ROOTS)('accepts %s as written', (_case, cacheRoot) => {
+    const result = parseInstallation(withGateSlot(gateSlotWith(cacheRoot)));
+    expect(result.ok && result.installation.hosts?.['lane-host']?.runner?.gateSlot).toEqual(
+      gateSlotWith(cacheRoot),
+    );
+  });
+
+  it('reads a gate slot without the key, or with undefined under it, as one without a cacheRoot', () => {
+    const gateSlot = { path: '/usr/local/bin/gate-slot', slots: 8 };
+    for (const written of [gateSlot, gateSlotWith(undefined)]) {
+      const result = parseInstallation(withGateSlot(written));
+      expect(result.ok && result.installation.hosts?.['lane-host']?.runner?.gateSlot).toStrictEqual(gateSlot);
     }
   });
 });
