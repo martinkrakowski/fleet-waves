@@ -27,6 +27,7 @@ import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
 import { computeCallBudget } from '../../domain/daemon-tick.js';
 import type { DaemonCallBudgetDecision } from '../../domain/daemon-tick.js';
 import { spreadTurn } from '../../domain/merge-queue-settle.js';
+import { readStopWhenRecord } from '../../domain/stop-when-records.js';
 import type { StopWhenRecord } from '../../domain/stop-when-records.js';
 import type { ForgeMergeReadPort } from '../ports/out/ForgeMergeReadPort.out-port.js';
 import type {
@@ -336,11 +337,23 @@ export class EvaluateStopWhenUseCase {
   private async markFired(id: string): Promise<boolean> {
     try {
       const result = await this.deps.stopWhenRepo.markFired(id, this.deps.nowIso());
-      return (
-        result !== null &&
-        typeof result === 'object' &&
-        (result.outcome === 'saved' || result.outcome === 'duplicate')
-      );
+      if (
+        result === null ||
+        typeof result !== 'object' ||
+        (result.outcome !== 'saved' && result.outcome !== 'duplicate')
+      ) {
+        return false;
+      }
+      const saved = readStopWhenRecord((result as { readonly record?: unknown }).record);
+      if (!saved.ok || saved.record.id !== id || saved.record.state !== 'fired') {
+        return false;
+      }
+      const records = await this.deps.stopWhenRepo.list();
+      if (!Array.isArray(records)) {
+        return false;
+      }
+      const current = records.find((entry) => entry.id === id);
+      return current !== undefined && current.state === 'fired';
     } catch {
       return false;
     }

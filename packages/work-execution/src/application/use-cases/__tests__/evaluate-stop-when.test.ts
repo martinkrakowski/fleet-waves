@@ -70,6 +70,8 @@ class FakeStopWhenRepo
     outcome: 'refused',
     reason: 'read-only',
   };
+  /** Return `markFiredResult` as-is, without updating the stored records. */
+  markFiredReturnsRaw = false;
   listCalls = 0;
   claimCalls: Array<{ id: string; nowIso: string }> = [];
   renewClaimCalls: Array<{ id: string; claimToken: string; nowIso: string }> = [];
@@ -157,6 +159,9 @@ class FakeStopWhenRepo
     this.events.push(`markFired:${id}`);
     if (this.markFiredResult === 'throw') {
       throw new Error('store write failed');
+    }
+    if (this.markFiredReturnsRaw) {
+      return this.markFiredResult;
     }
     if (this.markFiredResult.outcome === 'saved') {
       const updated = this.records.find((entry) => entry.id === id);
@@ -924,6 +929,39 @@ describe('EvaluateStopWhenUseCase', () => {
 
       expect(result.actionFailures).toBe(1);
       expect(result.fired).toBe(0);
+      expect(repo.records[0].state).toBe('pending');
+    }
+
+    // A markFired `saved` answer without its fired record, or without persistence,
+    // is a failed action: the rule stays pending and does not count as fired.
+    const savedWith = (
+      recordValue?: StopWhenRecord,
+    ): StopWhenWriteResult =>
+      ({
+        outcome: 'saved',
+        ...(recordValue === undefined ? {} : { record: recordValue }),
+      }) as StopWhenWriteResult;
+    const firedRecord = record({
+      id: 'a',
+      state: 'fired',
+      firedAtIso: NOW,
+      condition: conditionPr(1),
+    });
+    for (const result of [
+      savedWith(),
+      savedWith(record({ id: 'a', condition: conditionPr(1) })),
+      savedWith(firedRecord),
+    ]) {
+      const repo = new FakeStopWhenRepo();
+      repo.records = [record({ id: 'a', condition: conditionPr(1) })];
+      repo.markFiredResult = result;
+      repo.markFiredReturnsRaw = true;
+      const outcome = await makeUseCase(repo, mergedForge([1]), {
+        drain: async () => 'drained',
+      }).evaluate({ deadlineIso: DEADLINE, maxChecksPerPass: 1 });
+
+      expect(outcome.actionFailures).toBe(1);
+      expect(outcome.fired).toBe(0);
       expect(repo.records[0].state).toBe('pending');
     }
 
