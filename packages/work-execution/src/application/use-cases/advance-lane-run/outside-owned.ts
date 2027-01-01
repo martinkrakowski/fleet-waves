@@ -22,6 +22,8 @@ import {
 } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import { fixingFailureSourceOf } from './fixing-source.js';
 import { readVerifiedFrozenManifest } from './frozen-manifest.js';
+import { askTheBase, waitIsOver } from './base-judgement.js';
+import type { BaseJudgement } from './base-judgement.js';
 import { performPark } from './step-context.js';
 import type { AdvanceStepContext } from './step-context.js';
 
@@ -109,6 +111,8 @@ export interface OutsideOwnedGate {
   readonly onlyOutside: boolean;
   /** Set when a fix round already had such a failure and ended without clearing it. */
   readonly spent: readonly FailingTestReport[] | null;
+  /** With `spent`: the attempt whose gate named the files, and every one of them (the reports may be fewer). */
+  readonly failed?: { readonly attempt: AttemptRecord; readonly files: readonly string[] };
 }
 
 /** The accept detail of a head whose slow gate passed only when run again after an unchanged fix round. */
@@ -144,11 +148,15 @@ export async function outsideOwnedGateOf(
     if (!now.gated && latest.artifacts.headCommit === previous.artifacts.headCommit) {
       // A later review failure at the same head is its own finding, not this round's.
       if (driver?.source !== 'gate') return NOT_OUTSIDE;
-      return { onlyOutside: true, spent: failingTestReportsOf(before.files, before.tails) };
+      return { onlyOutside: true, spent: failingTestReportsOf(before.files, before.tails), failed: { attempt: previous, files: before.files } };
     }
     if (now.files === null) return NOT_OUTSIDE;
     const same = now.files.every((file) => before.files!.includes(file));
-    return { onlyOutside: true, spent: same ? failingTestReportsOf(now.files, now.tails) : null };
+    return {
+      onlyOutside: true,
+      spent: same ? failingTestReportsOf(now.files, now.tails) : null,
+      ...(same ? { failed: { attempt: latest, files: now.files } } : {}),
+    };
   } catch {
     return NOT_OUTSIDE;
   }
@@ -349,14 +357,55 @@ export async function recordSecondRunPass(
   }
 }
 
-/** Parks `gate-unrelated`; the park notice names the first file, its test and an excerpt. */
+/**
+ * What the base says about the files of a spent round. The wait for it is counted from the run's newest result: a
+ * waiting pass writes none. Once the wait is over nothing is asked any more.
+ */
+async function judgeSpent(
+  ctx: AdvanceStepContext, record: LaneRunRecord, failed: OutsideOwnedGate['failed'], nowIso: string,
+): Promise<BaseJudgement> {
+  const { failingTestsOnBase, isProxy, runJournal } = ctx.deps;
+  // Without the comparison the file lists alone decide.
+  if (failingTestsOnBase === undefined || isProxy === undefined) {
+    return 'unrelated';
+  }
+  if (failed === undefined || failed.attempt.artifacts === null) {
+    return 'unknown';
+  }
+  try {
+    const newest = (await runJournal.listForRun(record.runId)).filter((entry) => entry.kind === 'result').at(-1);
+    if (waitIsOver(newest?.recordedAtIso ?? null, nowIso)) {
+      return 'unknown';
+    }
+  } catch {
+    return 'unknown';
+  }
+  return askTheBase({ failingTestsOnBase, isProxy }, {
+    attemptId: failed.attempt.id, baseCommit: failed.attempt.baseCommit,
+    headCommit: failed.attempt.artifacts.headCommit, failingFiles: failed.files,
+  });
+}
+
+/**
+ * Parks `gate-unrelated`; the park notice names the first file, its test and an excerpt. Where the base can be asked,
+ * it parks only when the same tests fail there too, waits while that is not known yet, and else answers null: the
+ * caller then goes on as for any other failure.
+ */
 export async function parkFailingOutsideOwned(
   ctx: AdvanceStepContext,
   record: LaneRunRecord,
-  reports: readonly FailingTestReport[],
+  gate: OutsideOwnedGate,
   parkedFrom: LaneRunStateValue,
   request: AdvanceLaneRunRequest,
-): Promise<AdvanceLaneRunResult> {
+): Promise<AdvanceLaneRunResult | null> {
+  const reports = gate.spent;
+  if (reports === null) {
+    return null;
+  }
+  const judgement = await judgeSpent(ctx, record, gate.failed, request.nowIso);
+  if (judgement !== 'unrelated') {
+    return judgement === 'pending' ? { outcome: 'waiting', reason: 'gate-pending' } : null;
+  }
   let slow = false;
   try {
     const source = fixingFailureSourceOf(await ctx.deps.runJournal.listForRun(record.runId), record.runId);
