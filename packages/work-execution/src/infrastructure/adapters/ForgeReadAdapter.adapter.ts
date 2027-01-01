@@ -62,6 +62,11 @@ import type {
   ReadCommitChangesResult,
   ReadFileFirstLineRequest,
   ReadFileFirstLineResult,
+  ListPullRequestFileSizesRequest,
+  ListPullRequestFileSizesResult,
+  PullRequestFileSize,
+  ReadPullRequestSizeRequest,
+  ReadPullRequestSizeResult,
 } from '../../application/ports/out/ForgeReadPort.out-port.js';
 import {
   MAX_PULL_REQUEST_CHANGED_FILES,
@@ -2131,6 +2136,49 @@ function saysFileIsMissing(stdout: string): boolean {
   return error?.type === 'NOT_FOUND' && Array.isArray(error.path) && error.path.join('.') === MISSING_FILE_ERROR_PATH;
 }
 
+const PULL_REQUEST_SIZE_JQ =
+  '{headSha: .head.sha, changedFiles: .changed_files, additions: .additions, deletions: .deletions}';
+const PULL_REQUEST_FILE_SIZES_JQ = '.[] | {path: .filename, status: .status, changedLines: .changes}';
+
+function isCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+/** Pure parse of the size of one pull request. */
+export function parsePullRequestSize(stdout: string): ReadPullRequestSizeResult {
+  const record = readExactPlainRecord(parseJsonText(stdout), ['headSha', 'changedFiles', 'additions', 'deletions']);
+  if (record === null) {
+    return mergeRuleUnavailable('unreadable-answer');
+  }
+  const { headSha, changedFiles, additions, deletions } = record;
+  if (typeof headSha !== 'string' || !HEX_40.test(headSha) || !isCount(changedFiles) || !isCount(additions) || !isCount(deletions)) {
+    return mergeRuleUnavailable('unreadable-answer');
+  }
+  return { outcome: 'found', headSha, changedFiles, changedLines: additions + deletions };
+}
+
+function readPullRequestFileSize(line: string): PullRequestFileSize | null {
+  const record = readExactPlainRecord(parseJsonText(line), ['path', 'status', 'changedLines']);
+  const path = unchangedRepoPath(record?.path);
+  const status = record?.status;
+  const changedLines = record?.changedLines;
+  return path !== null && isChangedFileStatus(status) && isCount(changedLines) ? { path, status, changedLines } : null;
+}
+
+/** Pure parse of the paged list, one file per line: exactly `changedFiles` readable, different files, or null. */
+export function parsePullRequestFileSizes(stdout: string, changedFiles: number): readonly PullRequestFileSize[] | null {
+  const lines = stdout.split('\n').filter((line) => line.trim().length > 0);
+  const files = lines.map(readPullRequestFileSize).filter((file) => file !== null);
+  const paths = new Set(files.map((file) => file.path));
+  return lines.length === changedFiles && paths.size === changedFiles ? files : null;
+}
+
+interface PullRequestSizeTarget {
+  /** `repos/<owner>/<repo>/pulls/<n>` */
+  readonly endpoint: string;
+  readonly timeoutMs: number | undefined;
+}
+
 // --- PREREQ-1: read-only pull-request body ----------------------------------
 
 /** Stdout above one mebibyte is not parsed; the body read is unavailable. */
@@ -4112,6 +4160,73 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
     return saysFileIsMissing(read.stdout) ? { outcome: 'not-found' } : mergeRuleUnavailable(read.reason);
   }
 
+  /** The number of changed files and lines of one pull request, and its head. */
+  async readPullRequestSize(request: ReadPullRequestSizeRequest): Promise<ReadPullRequestSizeResult> {
+    const record = readReviewFactRequest(request, ['pullRequestNumber'], ['repository', 'timeoutMs']);
+    const target = this.pullRequestSizeTarget(record);
+    return 'reason' in target ? target : this.readSizeOf(target.endpoint, target.timeoutMs);
+  }
+
+  /** Every changed file at one head: the size, the list and the size again, all under one deadline. */
+  async listPullRequestFileSizes(request: ListPullRequestFileSizesRequest): Promise<ListPullRequestFileSizesResult> {
+    const record = readReviewFactRequest(request, ['pullRequestNumber', 'expectedHeadSha'], ['repository', 'timeoutMs']);
+    const headSha = record?.expectedHeadSha;
+    if (typeof headSha !== 'string' || !HEX_40.test(headSha)) {
+      return mergeRuleUnavailable('invalid-request');
+    }
+    const target = this.pullRequestSizeTarget(record);
+    if ('reason' in target) {
+      return target;
+    }
+    const deadlineMs = this.readDeadlineMs(target.timeoutMs);
+    const before = await this.readSizeOf(target.endpoint, target.timeoutMs);
+    if (before.outcome !== 'found') {
+      return before;
+    }
+    if (before.headSha !== headSha) {
+      return { outcome: 'unavailable', reason: 'head-moved' };
+    }
+    if (before.changedFiles >= MAX_PULL_REQUEST_CHANGED_FILES) {
+      return { outcome: 'unavailable', reason: 'too-many-files' };
+    }
+    const listed = await this.readMergeRuleStdout(
+      ['api', '--paginate', `${target.endpoint}/files?per_page=100`, '--jq', PULL_REQUEST_FILE_SIZES_JQ],
+      deadlineMs - Date.now(),
+      MAX_PULL_REQUEST_FILES_STDOUT_BYTES,
+    );
+    if (listed.outcome !== 'read') {
+      return mergeRuleUnavailable(listed.reason);
+    }
+    // The list names no head, so a push during the list shows only in a second look at the size.
+    const after = await this.readSizeOf(target.endpoint, deadlineMs - Date.now());
+    if (after.outcome !== 'found') {
+      return after;
+    }
+    if (after.headSha !== headSha || after.changedFiles !== before.changedFiles) {
+      return { outcome: 'unavailable', reason: 'head-moved' };
+    }
+    const files = parsePullRequestFileSizes(listed.stdout, before.changedFiles);
+    return files === null ? mergeRuleUnavailable('unreadable-answer') : { outcome: 'found', headSha, files };
+  }
+
+  private async readSizeOf(endpoint: string, timeoutMs: number | undefined): Promise<ReadPullRequestSizeResult> {
+    const read = await this.readMergeRuleStdout(['api', endpoint, '--jq', PULL_REQUEST_SIZE_JQ], timeoutMs);
+    return read.outcome === 'read' ? parsePullRequestSize(read.stdout) : mergeRuleUnavailable(read.reason);
+  }
+
+  private pullRequestSizeTarget(record: Record<string, unknown> | null): PullRequestSizeTarget | MergeRuleUnavailable {
+    const number = record?.pullRequestNumber;
+    if (record === null || !isCount(number) || number < 1 || number > MAX_PULL_REQUEST_NUMBER) {
+      return mergeRuleUnavailable('invalid-request');
+    }
+    const target = readReviewFactTarget(record, this.owner, this.repo);
+    if (target.kind === 'refused') {
+      return mergeRuleUnavailable(target.reason);
+    }
+    const { owner, repo } = target.repository;
+    return { endpoint: `repos/${owner}/${repo}/pulls/${number}`, timeoutMs: target.timeoutMs };
+  }
+
   /** The bounded stdout of one call, or why there is none. A failed call may have printed an answer that says why. */
   private async readMergeRuleStdout(
     args: readonly string[],
@@ -4123,6 +4238,9 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
   > {
     if (this.runGh === undefined) {
       return { ...mergeRuleUnavailable('forge-not-configured'), stdout: '' };
+    }
+    if (timeoutMs !== undefined && timeoutMs <= 0) {
+      return { ...mergeRuleUnavailable('timed-out'), stdout: '' };
     }
     const raced = await this.runGhWithinDeadline(args, timeoutMs);
     if (raced.kind !== 'ok') {

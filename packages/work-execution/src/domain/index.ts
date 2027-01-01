@@ -113,6 +113,7 @@ export * from "./lane-waits.js";
 export * from "./legacy-train-queue.js";
 export * from "./lifecycle-operation.js";
 export * from "./merge-action-retry.js";
+export * from "./merge-notices.js";
 export * from "./merge-owner.js";
 export * from "./merge-pass-transitions.js";
 export * from "./merge-queue-decider.js";
