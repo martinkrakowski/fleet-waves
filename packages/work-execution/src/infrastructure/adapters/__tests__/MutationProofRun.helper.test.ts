@@ -1224,6 +1224,21 @@ i=0; while [ "$i" -lt 200 ]; do sleep 0.1; i=$((i + 1)); done; : > "$HOME/went-o
     expect(existsSync(join(h.root, 'went-on'))).toBe(false);
     expect(host.changes()).toEqual([]);
   });
+  it.each([
+    ['ends at the signal', ''], ['ignores the signal', "trap '' TERM; "],
+  ])('ends a command that its limit program left behind and that %s', async (_what, ignore) => {
+    const h = harnessWithSnapshot();
+    const host = standInHost(h, 'host');
+    // Like the real one, the stand-in leads a group of its own; it ends at the signal without its command.
+    scriptAt(join(h.root, 'bin', 'timeout'), `exec setsid sh -c 'trap "exit 143" TERM
+sh -c "$1" & : > "$HOME/job"; wait' sh "${ignore}sleep 30; : > \"\$HOME/went-on\""`);
+    const [copy] = stoppedAfterEachLine(MUTATION_PROOF_OUTER_SCRIPT, 'timeout -k');
+    const script = (copy?.script ?? '').replace('\nkill -TERM', '\nwhile [ ! -e "$HOME/job" ]; do sleep 0.05; done\nkill -TERM');
+    const ended = await runOuter(h, host, plainDiff(h.repo, h.base), script, MUTATION_PROOF_PREP_SCRIPT);
+    expect(ended.code).toBe(143);
+    expect(existsSync(join(h.root, 'went-on'))).toBe(false);
+    expect(host.changes()).toEqual([]);
+  });
   it('answers no-slot when another run holds the lock of the host for the whole wait', async () => {
     const h = harnessWithSnapshot();
     const host = standInHost(h, 'host');

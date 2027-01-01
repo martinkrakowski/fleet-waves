@@ -366,6 +366,14 @@ finish() {
     # starting can lose a signal, so it is told again until it has ended.
     while kill -TERM "$!" 2>/dev/null; do sleep 0.1; done
     wait "$!"
+    # A limit program that is stopped just as it starts its command leaves that command in its own group,
+    # without a limit. The group gets the same grace; a group that is not there ends this at once.
+    told=0
+    while [ "$told" -lt ${KILL_GRACE_SECONDS * 20} ] && kill -s TERM -- "-$!" 2>/dev/null; do
+      told=$((told + 1))
+      [ "$told" -le ${KILL_GRACE_SECONDS * 10} ] || kill -s KILL -- "-$!" 2>/dev/null
+      sleep 0.1
+    done
   fi
   if [ -n "$dir" ]; then
     read_line "$dir/workbase"
