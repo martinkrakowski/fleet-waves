@@ -104,10 +104,19 @@ function ownData(source: unknown, key: string): unknown {
 
 /** The findings answer's left-out count as a safe integer from 0, or null when it is unusable. */
 function leftOutCountOf(answer: unknown): number | null {
-  const value = ownData(answer, 'leftOutCount');
-  if (value === undefined) {
+  if (typeof answer !== 'object' || answer === null) {
     return 0;
   }
+  let descriptor: PropertyDescriptor | undefined;
+  try {
+    descriptor = Object.getOwnPropertyDescriptor(answer, 'leftOutCount');
+  } catch {
+    return 0;
+  }
+  if (descriptor === undefined || !('value' in descriptor)) {
+    return 0;
+  }
+  const value = descriptor.value;
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 

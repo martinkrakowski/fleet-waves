@@ -513,6 +513,24 @@ describe('PreparePullRequestFeedbackFixUseCase', () => {
       });
       expect(fixAttempts.calls).toHaveLength(0);
     }
+
+    for (const findings of [[], [finding()]] as const) {
+      const explicitUndefined = setup({ findings });
+      const result = {
+        outcome: 'available',
+        headSha: HEAD,
+        headRefName: BRANCH,
+        headRepository: REPOSITORY,
+        findings,
+        leftOutCount: undefined,
+      } as unknown as PullRequestFindingsResult;
+      explicitUndefined.findings.handler = () => result;
+      expect(await explicitUndefined.useCase.preparePullRequestFeedbackFix(prepareRequest())).toEqual({
+        outcome: 'refused',
+        code: 'invalid-request',
+      });
+      expect(explicitUndefined.fixAttempts.calls).toHaveLength(0);
+    }
   });
 
   it('reads a prototype-only count as absent and never runs a count accessor', async () => {
