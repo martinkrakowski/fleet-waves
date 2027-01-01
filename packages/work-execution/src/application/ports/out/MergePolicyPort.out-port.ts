@@ -46,7 +46,12 @@ export interface MergePolicyRepository {
   readonly premergePosterLogin?: string | null;
   /** F223B-B2: present only when the resolved source carries the key; absent means off. */
   readonly landAdoption?: MergePolicyLandAdoptionMode;
-  /** Present only when the resolved source carries the key; absent, or a rule left out, means off. */
+  /**
+   * Present only when the resolved source carries the key. Only written rule names are handed
+   * on: a rule left out has no mode here and reads as `off`, a permissive default with no
+   * effect until a rule reads this setting. Before any rule consumes `mergeRules`, decide
+   * whether omission should stay `off` or fail closed; never inherit `off` silently.
+   */
   readonly mergeRules?: MergePolicyRules;
   /** The app that must post each named required check. Present only when the source carries the key. */
   readonly requiredContextApps?: Readonly<Record<string, string>>;

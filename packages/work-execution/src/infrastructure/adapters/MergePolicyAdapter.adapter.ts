@@ -242,7 +242,13 @@ function readRequiredContextApps(
   return Object.freeze(apps);
 }
 
-/** A frozen copy of the written rules; one unknown name or mode refuses them all, never read as off. */
+/**
+ * A frozen copy of the written rules only; one unknown name or mode refuses them all, never
+ * read as off. A rule left out of a present `mergeRules` carries no mode in the answer, so it
+ * reads as `off` — a permissive default with no effect until a rule reads the setting. The
+ * omission is left visible rather than filled with `off`, so a future consumer must choose
+ * its own default deliberately (and fail closed where needed) instead of inheriting it silently.
+ */
 function readMergeRules(value: unknown): MergePolicyRules | undefined {
   if (!isPlainObject(value)) {
     return undefined;

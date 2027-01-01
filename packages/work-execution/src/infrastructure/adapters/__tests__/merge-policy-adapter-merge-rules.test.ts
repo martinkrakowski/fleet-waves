@@ -36,6 +36,32 @@ async function read(repo: MergePolicyRepository) {
 
 const UNKNOWN_INSTALLATION_INVALID = { outcome: 'unknown', reason: 'installation-invalid' } as const;
 
+function knownWith(mergeRules: Record<string, unknown>): Record<string, unknown> {
+  return {
+    outcome: 'known',
+    policyRevision: 'abcdef012345',
+    repositories: [
+      {
+        owner: 'acme',
+        repo: 'widgets',
+        repositoryKey: 'acme/widgets',
+        projectId: 'project-a',
+        shadow: true,
+        unattended: false,
+        requiredContexts: ['gate', 'premerge'],
+        updateBranch: false,
+        macosProcedure: null,
+        maxAttempts: 9,
+        checksGraceMinutes: 30,
+        veto: { mode: 'off', holdConfidence: 0.8 },
+        premergePosterLogin: null,
+        mergeRules,
+      },
+    ],
+    daemon: { intervalSeconds: 60, budgetSeconds: 45, settleSeconds: 20, chainRefresh: 'shadow' },
+  };
+}
+
 describe('MergePolicyAdapter mergeRules', () => {
   it('answers without the property when the source has none', async () => {
     const answer = await read(repository());
@@ -50,29 +76,7 @@ describe('MergePolicyAdapter mergeRules', () => {
     const written = { size: 'shadow', checks: 'enforce' };
     const repo = repository({ mergeRules: written });
     const answer = await read(repo);
-    expect(answer).toEqual({
-      outcome: 'known',
-      policyRevision: 'abcdef012345',
-      repositories: [
-        {
-          owner: 'acme',
-          repo: 'widgets',
-          repositoryKey: 'acme/widgets',
-          projectId: 'project-a',
-          shadow: true,
-          unattended: false,
-          requiredContexts: ['gate', 'premerge'],
-          updateBranch: false,
-          macosProcedure: null,
-          maxAttempts: 9,
-          checksGraceMinutes: 30,
-          veto: { mode: 'off', holdConfidence: 0.8 },
-          premergePosterLogin: null,
-          mergeRules: { size: 'shadow', checks: 'enforce' },
-        },
-      ],
-      daemon: { intervalSeconds: 60, budgetSeconds: 45, settleSeconds: 20, chainRefresh: 'shadow' },
-    });
+    expect(answer).toEqual(knownWith({ size: 'shadow', checks: 'enforce' }));
     if (answer.outcome !== 'known') {
       throw new Error('expected known');
     }
@@ -104,6 +108,11 @@ describe('MergePolicyAdapter mergeRules', () => {
   });
 
   it('is unknown for a rule or mode it does not know', async () => {
+    // Prove acceptance of a known name and mode first: refusing every `mergeRules` key would
+    // satisfy the refusals below without ever reading the setting.
+    const accepted = await read(repository({ mergeRules: { size: 'enforce', checks: 'shadow' } }));
+    expect(accepted).toEqual(knownWith({ size: 'enforce', checks: 'shadow' }));
+
     const badNames = ['strange', Symbol('size'), '__proto__', 'constructor', 'prototype'] as const;
     for (const name of badNames) {
       if (name === '__proto__') {
@@ -137,6 +146,8 @@ describe('MergePolicyAdapter mergeRules', () => {
   });
 
   it('is unknown for one bad rule among good ones', async () => {
+    const good = await read(repository({ mergeRules: { size: 'shadow', checks: 'enforce' } }));
+    expect(good).toEqual(knownWith({ size: 'shadow', checks: 'enforce' }));
     const answer = await read(repository({ mergeRules: { size: 'shadow', checks: 'maybe' } }));
     expect(answer).toEqual(UNKNOWN_INSTALLATION_INVALID);
   });
@@ -149,25 +160,30 @@ describe('MergePolicyAdapter mergeRules', () => {
     const first = await adapter.readMergePolicy();
     mode = 'enforce';
     const second = await adapter.readMergePolicy();
-    expect(first).not.toEqual(second);
-    if (first.outcome === 'known' && second.outcome === 'known') {
-      expect(first.repositories[0].mergeRules).toEqual({ size: 'shadow' });
-      expect(second.repositories[0].mergeRules).toEqual({ size: 'enforce' });
-    } else {
-      throw new Error('expected known');
-    }
+    expect(first).toEqual(knownWith({ size: 'shadow' }));
+    expect(second).toEqual(knownWith({ size: 'enforce' }));
   });
 
   it('hands on an empty setting', async () => {
     const answer = await read(repository({ mergeRules: {} }));
-    expect(answer.outcome).toBe('known');
+    expect(answer).toEqual(knownWith({}));
+  });
+
+  it('hands on only the written rules, leaving an omitted rule without an implicit mode', async () => {
+    const answer = await read(repository({ mergeRules: { size: 'enforce' } }));
+    expect(answer).toEqual(knownWith({ size: 'enforce' }));
     if (answer.outcome !== 'known') {
       throw new Error('expected known');
     }
-    expect(answer.repositories[0].mergeRules).toEqual({});
+    // The permissive `off` default of an omitted rule is left visible as absence, not filled
+    // in silently; a future consumer must choose its own default deliberately.
+    expect(Object.hasOwn(answer.repositories[0].mergeRules ?? {}, 'checks')).toBe(false);
   });
 
   it('never runs a getter of the setting', async () => {
+    const accepted = await read(repository({ mergeRules: { size: 'shadow' } }));
+    expect(accepted).toEqual(knownWith({ size: 'shadow' }));
+
     let sizeGets = 0;
     const rules: Record<string, unknown> = {};
     Object.defineProperty(rules, 'size', {
@@ -198,10 +214,7 @@ describe('MergePolicyAdapter mergeRules', () => {
   it('answers for a proxy from its plain data and is unknown when it throws', async () => {
     const proxied = new Proxy({ size: 'off' }, {});
     const ok = await read(repository({ mergeRules: proxied }));
-    expect(ok.outcome).toBe('known');
-    if (ok.outcome === 'known') {
-      expect(ok.repositories[0].mergeRules).toEqual({ size: 'off' });
-    }
+    expect(ok).toEqual(knownWith({ size: 'off' }));
 
     const throwing = new Proxy(
       { size: 'off' },
