@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { loadInstallation, resolveConductorPolicy, type FleetInstallation } from '@fleet/installation';
 import {
   LocalExecutor,
+  SyncWatchLogsUseCase,
   type AttemptRecord,
   type LaneRunRecord,
   type ReapLaneWorktreesRequest,
@@ -12,6 +13,8 @@ import {
   type SyncWatchLogsPort,
   type SyncWatchLogsRequest,
   type SyncWatchLogsResult,
+  type WatchLogSourcePort,
+  type WatchLogWriterPort,
 } from '@fleet/work-execution';
 import { describe, expect, it, vi } from 'vitest';
 import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
@@ -90,6 +93,7 @@ function controllerWith(
   removeForRun: (runId: string) => Promise<{ readonly outcome: 'removed' | 'absent' | 'refused' }> = async () => ({
     outcome: 'removed',
   }),
+  nowMs?: () => number,
 ): { readonly controller: ConductorWatchLogs; readonly lines: string[] } {
   const lines: string[] = [];
   const controller = new ConductorWatchLogs({
@@ -97,10 +101,11 @@ function controllerWith(
     sync,
     writer: { removeForRun },
     print: (line) => lines.push(line),
+    ...(nowMs === undefined ? {} : { nowMs }),
   });
   return { controller, lines };
 }
-function installationWith(watchLogs: boolean, worktreeRoot = '/worktrees'): FleetInstallation {
+function installationWith(watchLogs: boolean | undefined, worktreeRoot = '/worktrees'): FleetInstallation {
   return {
     schemaVersion: 2,
     hosts: {
@@ -116,7 +121,12 @@ function installationWith(watchLogs: boolean, worktreeRoot = '/worktrees'): Flee
       },
     },
     forge: { mode: 'none' },
-    policy: { conductor: { enabled: true, watchLogs: { enabled: watchLogs } } },
+    policy: {
+      conductor: {
+        enabled: true,
+        ...(watchLogs === undefined ? {} : { watchLogs: { enabled: watchLogs } }),
+      },
+    },
   };
 }
 function writeWatchLog(stateDir: string, runId: string): string {
@@ -132,10 +142,11 @@ function driverRun(options: {
   readonly get?: (runId: string) => Promise<LaneRunRecord | null>;
   readonly reap?: (request: ReapLaneWorktreesRequest) => Promise<ReapLaneWorktreesResult>;
   readonly reapMerged?: boolean;
+  readonly watchLogs?: boolean | 'absent';
   readonly atSleep?: (lineWith: (part: string) => Promise<void>) => Promise<void>;
 }): { readonly code: Promise<number>; readonly output: readonly string[]; readonly stateDir: string } {
   const stateDir = mkdtempSync(join(tmpdir(), 'fleet-watch-logs-driver-'));
-  const installation = installationWith(true);
+  const installation = installationWith(options.watchLogs === 'absent' ? undefined : options.watchLogs ?? true);
   const runtime = createFleetCliRuntime({
     stateDir,
     installation,
@@ -285,11 +296,105 @@ describe('conductor watch logs', () => {
     expect(get).toHaveBeenCalledWith(RUN_IDS[0]);
     expect(printedAtSleep).toBe(false);
   });
+  it('waits for or cancels an open watch-log step when the driver stops', async () => {
+    let releaseRead: ((record: LaneRunRecord | null) => void) | undefined;
+    const heldRead = new Promise<LaneRunRecord | null>((resolve) => {
+      releaseRead = resolve;
+    });
+    const get = vi.fn(() => heldRead);
+    const sync = { syncWatchLogs: vi.fn(async () => counters()) };
+    const { controller } = controllerWith(runtimeWith({ get }), sync);
+    controller.start(passOf([RUN_IDS[0]!]));
+    await vi.waitFor(() => expect(get).toHaveBeenCalled());
+    const stopping = controller.stop(100);
+    let stopSettled = false;
+    void stopping.then(() => {
+      stopSettled = true;
+    });
+    await Promise.resolve();
+    expect(stopSettled).toBe(false);
+    releaseRead?.(runRecord(RUN_IDS[0]!));
+    await stopping;
+    expect(sync.syncWatchLogs).not.toHaveBeenCalled();
+    controller.start(passOf([RUN_IDS[0]!]));
+    await controller.whenIdle();
+    expect(sync.syncWatchLogs).not.toHaveBeenCalled();
+
+    const open = new Promise<SyncWatchLogsResult>(() => undefined);
+    const openSync = { syncWatchLogs: vi.fn(() => open) };
+    const openController = controllerWith(
+      runtimeWith({ runs: new Map([[RUN_IDS[0]!, runRecord(RUN_IDS[0]!)]]) }),
+      openSync,
+    );
+    openController.controller.start(passOf([RUN_IDS[0]!]));
+    await vi.waitFor(() => expect(openSync.syncWatchLogs).toHaveBeenCalled());
+    const startedAt = Date.now();
+    await openController.controller.stop(1);
+    expect(Date.now() - startedAt).toBeLessThan(100);
+
+    let releaseDriver: ((record: LaneRunRecord | null) => void) | undefined;
+    const driverRead = new Promise<LaneRunRecord | null>((resolve) => {
+      releaseDriver = resolve;
+    });
+    let reachedSleep: (() => void) | undefined;
+    const sleeping = new Promise<void>((resolve) => {
+      reachedSleep = resolve;
+    });
+    const driven = driverRun({
+      get: vi.fn(() => driverRead),
+      runPass: () => passOf([RUN_IDS[0]!]),
+      atSleep: async () => reachedSleep?.(),
+    });
+    let driverSettled = false;
+    void driven.code.then(() => {
+      driverSettled = true;
+    });
+    await sleeping;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(driverSettled).toBe(false);
+    releaseDriver?.(runRecord(RUN_IDS[0]!));
+    expect(await driven.code).toBe(0);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(driven.output.some((line) => line.includes('"watchLogs"'))).toBe(false);
+  });
   it('starts no watch log step in a driver that runs once', async () => {
     const get = vi.fn(async () => runRecord(RUN_IDS[0]!));
     const driven = driverRun({ argv: ['run', '--live', '--once'], get, runPass: () => passOf([RUN_IDS[0]!]) });
     expect(await driven.code).toBe(0);
     expect(get).not.toHaveBeenCalled();
+  });
+  it('starts no watch-log step in the driver during dry-run, halt, or when the key is off', async () => {
+    const dryRun = driverRun({
+      argv: ['run', '--dry-run', '--once'],
+      runPass: () => passOf([RUN_IDS[0]!]),
+    });
+    const dryRunLog = writeWatchLog(dryRun.stateDir, RUN_IDS[0]!);
+    expect(await dryRun.code).toBe(0);
+    expect(existsSync(dryRunLog)).toBe(true);
+    expect(existsSync(join(dryRun.stateDir, 'watch-logs', `${RUN_IDS[1]!}.log`))).toBe(false);
+    expect(dryRun.output.some((line) => line.includes('"watchLogs"'))).toBe(false);
+
+    const haltedGet = vi.fn(async () => runRecord(RUN_IDS[0]!));
+    const halted = driverRun({ get: haltedGet, runPass: () => passOf([RUN_IDS[0]!], true) });
+    const haltedLog = writeWatchLog(halted.stateDir, RUN_IDS[0]!);
+    expect(await halted.code).toBe(0);
+    expect(haltedGet).not.toHaveBeenCalled();
+    expect(existsSync(haltedLog)).toBe(true);
+    expect(existsSync(join(halted.stateDir, 'watch-logs', `${RUN_IDS[1]!}.log`))).toBe(false);
+    expect(halted.output.some((line) => line.includes('"watchLogs"'))).toBe(false);
+
+    for (const setting of [false, 'absent'] as const) {
+      const get = vi.fn(async () => runRecord(RUN_IDS[0]!));
+      const driven = driverRun({ watchLogs: setting, get, runPass: () => passOf([RUN_IDS[0]!]) });
+      const logPath = writeWatchLog(driven.stateDir, RUN_IDS[0]!);
+      expect(await driven.code).toBe(0);
+      expect(get).not.toHaveBeenCalled();
+      expect(existsSync(logPath)).toBe(true);
+      expect(existsSync(join(driven.stateDir, 'watch-logs', `${RUN_IDS[1]!}.log`))).toBe(false);
+      expect(driven.output.some((line) => line.includes('"watchLogs"'))).toBe(false);
+    }
+    const stateDir = mkdtempSync(join(tmpdir(), 'fleet-watch-logs-absent-'));
+    expect(composeConductorWatchLogs(runtimeWith({ installation: installationWith(undefined) }), stateDir, vi.fn())).toBeNull();
   });
   it('removes the watch log when the driver cleans up a merged run', async () => {
     const reap = vi.fn(async (request: ReapLaneWorktreesRequest) => reaped(request.runIds ?? []));
@@ -370,6 +475,68 @@ describe('conductor watch logs', () => {
     await controller.whenIdle();
     expect(sync.syncWatchLogs).not.toHaveBeenCalled();
     expect(JSON.parse(lines[0]!)).toMatchObject({ watchLogs: { errors: 1 } });
+  });
+  it('skips the watch-log step without forgetting offsets when a run or attempt record is null', async () => {
+    const offsets: number[] = [];
+    const source: WatchLogSourcePort = {
+      readNew: async (request) => {
+        offsets.push(request.offset);
+        return {
+          outcome: 'ok', text: 'line\n', skipped: '', nextOffset: request.offset + 5,
+          reset: false, misaligned: false, overlong: false,
+        };
+      },
+      sizeOf: async () => ({ outcome: 'none' }),
+    };
+    const writer: WatchLogWriterPort = {
+      append: vi.fn(async () => ({ outcome: 'appended' as const, bytes: 5 })),
+      size: vi.fn(async () => ({ outcome: 'absent' as const })),
+      removeForRun: vi.fn(async () => ({ outcome: 'absent' as const })),
+    };
+    let missing = false;
+    const runtime = runtimeWith({
+      get: vi.fn(async () => missing ? null : runRecord(RUN_IDS[0]!)),
+      attempt: attemptRecord(),
+    });
+    const { controller, lines } = controllerWith(runtime, new SyncWatchLogsUseCase({ source, writer }));
+    controller.start(passOf([RUN_IDS[0]!]));
+    await controller.whenIdle();
+    missing = true;
+    controller.start(passOf([RUN_IDS[0]!]));
+    await controller.whenIdle();
+    missing = false;
+    controller.start(passOf([RUN_IDS[0]!]));
+    await controller.whenIdle();
+    expect(offsets).toEqual([0, 5]);
+    expect(JSON.parse(lines[1]!)).toMatchObject({ watchLogs: { missing: 1, errors: 0 } });
+
+    const attemptSync = { syncWatchLogs: vi.fn(async () => counters()) };
+    const attemptController = controllerWith(
+      runtimeWith({ get: vi.fn(async () => runRecord(RUN_IDS[0]!)), find: vi.fn(async () => null) }),
+      attemptSync,
+    );
+    attemptController.controller.start(passOf([RUN_IDS[0]!]));
+    await attemptController.controller.whenIdle();
+    expect(attemptSync.syncWatchLogs).not.toHaveBeenCalled();
+    expect(JSON.parse(attemptController.lines[0]!)).toMatchObject({ watchLogs: { missing: 1, errors: 0 } });
+
+    const thresholdSync = {
+      syncWatchLogs: vi.fn(async (_request: SyncWatchLogsRequest) => counters()),
+    };
+    const thresholdRuntime = runtimeWith({
+      get: vi.fn(async (runId) => runId === RUN_IDS[0] ? null : runRecord(runId)),
+    });
+    const threshold = controllerWith(thresholdRuntime, thresholdSync);
+    for (let index = 0; index < 3; index += 1) {
+      threshold.controller.start(passOf([RUN_IDS[0]!]));
+      await threshold.controller.whenIdle();
+    }
+    expect(thresholdSync.syncWatchLogs).not.toHaveBeenCalled();
+    threshold.controller.start(passOf([RUN_IDS[0]!, RUN_IDS[1]!]));
+    await threshold.controller.whenIdle();
+    expect(thresholdSync.syncWatchLogs).toHaveBeenCalledTimes(1);
+    expect(thresholdSync.syncWatchLogs.mock.calls[0]![0].runs.map((run) => run.runId)).toEqual([RUN_IDS[1]]);
+    expect(JSON.parse(threshold.lines[3]!)).toMatchObject({ watchLogs: { missing: 1 } });
   });
   it('gives up a run list that does not settle and starts again on a later pass', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -517,6 +684,32 @@ describe('conductor watch logs', () => {
     expect(removeForRun).toHaveBeenCalledTimes(2);
     expect(writer.tracked).toBe(0);
   });
+  it('progresses watch-log cleanup past already-removed runs across budget-limited reaps', async () => {
+    let now = 0;
+    const calls: string[] = [];
+    const removeForRun = vi.fn(async (runId: string) => {
+      calls.push(runId);
+      now += 400;
+      return { outcome: 'removed' as const };
+    });
+    const result = reaped([], RUN_IDS);
+    const runtime = runtimeWith({ reap: vi.fn(async () => result) });
+    const { controller } = controllerWith(
+      runtime,
+      { syncWatchLogs: vi.fn(async () => counters()) },
+      removeForRun,
+      () => now,
+    );
+    const reap = controller.runtimeForCleanup(runtime).conductor.reapLaneWorktrees.reapLaneWorktrees;
+    await reap({ dryRun: false });
+    expect(calls).toEqual([RUN_IDS[0], RUN_IDS[1], RUN_IDS[2]]);
+    await reap({ dryRun: false });
+    expect(calls).toEqual([...RUN_IDS]);
+    controller.start(passOf([RUN_IDS[0]!]));
+    await controller.whenIdle();
+    await reap({ dryRun: false });
+    expect(calls.at(-1)).toBe(RUN_IDS[0]);
+  });
   it('removes the watch log when the run worktree is removed', async () => {
     const result = reaped([RUN_IDS[0]!], [RUN_IDS[1]!]);
     const runtime = runtimeWith({ reap: vi.fn(async () => result) });
@@ -559,10 +752,14 @@ describe('conductor watch logs', () => {
       if (failure === 'timeout') {
         expect(removeForRun).toHaveBeenCalledTimes(1);
         expect(Date.now() - startedAt).toBeLessThan(1_900);
+        const secondStartedAt = Date.now();
+        await wrapped.conductor.reapLaneWorktrees.reapLaneWorktrees({ dryRun: false });
+        expect(removeForRun).toHaveBeenCalledTimes(1);
+        expect(Date.now() - secondStartedAt).toBeLessThan(100);
       }
       controller.start(passOf([]));
       await controller.whenIdle();
-      expect(JSON.parse(lines[0]!)).toMatchObject({ watchLogs: { errors: 1 } });
+      expect(JSON.parse(lines[0]!)).toMatchObject({ watchLogs: { errors: failure === 'timeout' ? 2 : 1 } });
     }
   });
   it('writes a redacted log from a real lane log through the real composition', async () => {
