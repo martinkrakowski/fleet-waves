@@ -29,13 +29,20 @@ import type { AdvanceLaneRunDependencies, FailingTestsOnBaseRequest } from '../.
 import { CollectAttemptArtifactsUseCase } from '../../CollectAttemptArtifactsUseCase.use-case.js';
 import { CommitEditOnlyAttemptUseCase } from '../../CommitEditOnlyAttemptUseCase.use-case.js';
 import { simpleDeterministicHexDigest } from '../../PrepareBriefPackageUseCase.use-case.js';
-import { judgeAgainstBase, laneDiffBaseOf } from '../slow-gate-base-update.js';
+import { judgeAgainstBase, waitIsOver } from '../base-judgement.js';
+import { laneDiffBaseOf } from '../slow-gate-base-update.js';
 
 // Real git commands on a busy host take longer than the default limit.
 vi.setConfig({ testTimeout: 60_000 });
 
 const RUN_ID = 'run-01JB0000000000000000000000';
 const NOW = '2026-12-30T10:00:00.000Z';
+/** The time the accept key is opened: the wait for the host is counted from there. */
+const OPENED = '2026-12-30T10:01:00.000Z';
+/** A millisecond before the limit of the wait. */
+const LAST_WAIT = '2026-12-30T10:30:59.999Z';
+/** The limit of the wait itself. */
+const WAIT_OVER = '2026-12-30T10:31:00.000Z';
 const BASE = 'a'.repeat(40);
 const HEAD = 'c'.repeat(40);
 const NEW_BASE = 'd'.repeat(40);
@@ -235,6 +242,9 @@ async function rejectedRun(options: Options = {}) {
         return answer as never;
       },
     },
+    worktreeInspect: {
+      inspectWorktree: async () => ({ checkedOutCommit: rig === undefined ? branch : rig.headNow() }) as never,
+    },
   };
   const deps = { ...wired };
   for (const name of options.off ?? []) {
@@ -259,13 +269,22 @@ async function rejectedRun(options: Options = {}) {
   await runJournal.append(laneRunConductEntry(newUlid(), RUN_ID, 'accepting', NOW));
 
   const acceptKey = `${RUN_ID}/r${round}/accept/0@${head.slice(0, 12)}`;
-  const advance = () => new AdvanceLaneRunUseCase(deps).advanceLaneRun({
-    runId: RUN_ID, lease: { holderId: 'driver', fence: 1 }, halted: false, nowIso: '2026-12-30T10:01:00.000Z',
+  let fence = 1;
+  const advance = (nowIso = OPENED) => new AdvanceLaneRunUseCase(deps).advanceLaneRun({
+    runId: RUN_ID, lease: { holderId: 'driver', fence }, halted: false, nowIso,
   });
+  /** A lease lasts ten minutes at most, so a pass at a later time takes a new one first. */
+  const advanceAt = async (nowIso: string) => {
+    await runRepo.acquireLease(RUN_ID, {
+      holderId: 'driver', observedFence: fence, leaseUntilIso: new Date(Date.parse(nowIso) + 300_000).toISOString(), nowIso,
+    });
+    fence += 1;
+    return advance(nowIso);
+  };
   const entries = () => runJournal.listForRun(RUN_ID);
   expect(await advance()).toMatchObject({ key: acceptKey, reasonCode: 'acceptance-rejected', detail: 'slow-gate' });
   return {
-    deps, advance, entries, row, asked, replays, gates, assessed, briefs, diffBases, latest, runJournal, runRepo, attemptRepo, newUlid, acceptKey,
+    deps, advance, advanceAt, entries, row, asked, replays, gates, assessed, briefs, diffBases, latest, runJournal, runRepo, attemptRepo, newUlid, acceptKey,
     repeatKey: `${acceptKey}/retry1`,
     run: async () => (await runRepo.get(RUN_ID))!,
     attempts: () => attemptRepo.listAttemptsByWorkOrder('wo-1'),
@@ -280,6 +299,7 @@ const UPDATED = { outcome: 'acted', step: 'accept', result: 'completed', reasonC
 const ACCEPTED = { outcome: 'acted', step: 'accept', result: 'completed', reasonCode: 'accepted' };
 const UNKNOWN = { outcome: 'acted', step: 'accept', result: 'ambiguous', reasonCode: 'acceptance-unknown' };
 const PARKED = { outcome: 'parked', reason: 'ambiguous', qualifier: 'accept' };
+const WAITING = { outcome: 'waiting', reason: 'gate-pending' };
 
 /** The granted repeat ran the slow checks at the old head, exactly as without the update, and nothing was written for one. */
 async function expectPlainRepeat(run: Run): Promise<void> {
@@ -334,8 +354,22 @@ describe('judging the failing tests against the base', () => {
   });
 });
 
+describe('the wait for the run on the base', () => {
+  it.each([
+    ['at once', OPENED, OPENED, false],
+    ['just before the limit', OPENED, LAST_WAIT, false],
+    ['at the limit', OPENED, WAIT_OVER, true],
+    ['a clock that went back', OPENED, '2026-12-30T09:00:00.000Z', false],
+    ['no start', null, WAIT_OVER, true],
+    ['a start that is no time', 'not a time', WAIT_OVER, true],
+    ['a present that is no time', OPENED, 'not a time', true],
+  ])('ends the wait at the limit and whenever a time cannot be read: %s', (_case, since, now, over) => {
+    expect(waitIsOver(since, now)).toBe(over);
+  });
+});
+
 describe('the base update of a failed slow gate', () => {
-  it.each(['acceptanceBaseUpdate', 'failingTestsOnBase', 'profileRead', 'prepareBrief'] as const)(
+  it.each(['acceptanceBaseUpdate', 'failingTestsOnBase', 'profileRead', 'prepareBrief', 'worktreeInspect'] as const)(
     'changes nothing when the dependency is absent: %s', async (name) => {
       const run = await rejectedRun({ off: [name] });
       const listed = run.attemptRepo.listAttemptsByWorkOrder;
@@ -386,15 +420,27 @@ describe('the base update of a failed slow gate', () => {
 
   it('accepts nothing at the new head until it is checked and reviewed there', async () => {
     const run = await rejectedRun({ rig: gitRig() });
-    const before = (await run.entries()).length;
-    for (let pass = 0; pass < 4; pass += 1) {
-      await run.advance();
+    const { latest } = run;
+    // Everything the old head has earned: its checks and both reviews passed.
+    const oldHead = latest.artifacts!.headCommit;
+    for (const [step, reasonCode] of [['gate', 'gate-passed'], ['brief-check', 'review-passed'], ['code-review', 'review-passed']] as const) {
+      const key = `${RUN_ID}/r0/${step}/0@${oldHead.slice(0, 12)}`;
+      await run.runJournal.append(laneRunIntentEntry(run.newUlid(), RUN_ID, key, null, NOW));
+      await run.runJournal.append(laneRunResultEntry(run.newUlid(), RUN_ID, key, 'completed', reasonCode, NOW));
     }
-    // The assessment would pass any head; it is not asked, and the fast checks run first for the new attempt.
+    await run.runJournal.append(laneRunConductEntry(run.newUlid(), RUN_ID, 'accepting', NOW));
+    Object.assign(run.deps.evaluateAttemptGate!, { evaluateAttemptGate: async () => ({ verdict: 'passed', results: [], commandIndexes: [] }) });
+    expect(await run.advance()).toMatchObject(UPDATED);
+    const newAttempt = (await run.run()).attemptIds.at(-1)!;
+    const newHead12 = (await run.attemptRepo.findAttemptById(newAttempt))!.artifacts!.headCommit.slice(0, 12);
+    expect(await run.advance()).toMatchObject({ step: 'collect', reasonCode: 'collected' });
+    expect(await run.advance()).toEqual({ outcome: 'entered', state: 'gating' });
+    expect(await run.advance()).toMatchObject({ step: 'gate', reasonCode: 'gate-passed', key: `${RUN_ID}/r0/gate/0@${newHead12}` });
+    expect(await run.advance()).toEqual({ outcome: 'entered', state: 'brief-check' });
+    // The fixture has no reviewer seat: a review is asked for and the old ones are not taken in its place.
+    expect(await run.advance()).toMatchObject({ outcome: 'parked', reason: 'review-seat-unavailable' });
+    // The assessment would pass any head; it is not asked.
     expect(run.assessed).toEqual([]);
-    expect(run.gates.at(-1)).toMatchObject({ attemptId: (await run.run()).attemptIds.at(-1), phase: 'fast' });
-    const steps = (await run.entries()).slice(before).flatMap((entry) => entry.kind === 'intent' ? [entry.key?.split('/')[2]] : []);
-    expect(steps).toEqual(['accept', 'prepare', 'collect', 'gate']);
   });
 
   it('repeats at the same head when main has not moved', async () => {
@@ -470,14 +516,83 @@ describe('the base update of a failed slow gate', () => {
   });
 
   it('waits while the run on the base is pending and starts no second one', async () => {
-    const run = await rejectedRun({ answers: [{ state: 'pending' }, { state: 'pending' }] });
-    const waiting = { outcome: 'waiting', reason: 'gate-pending' };
-    expect([await run.advance(), await run.advance()]).toEqual([waiting, waiting]);
+    const run = await rejectedRun();
+    const started: string[] = [];
+    let done = false;
+    // As a host does: one run for one question, and the same run again for the same question.
+    Object.assign(run.deps.failingTestsOnBase!, { failingTestsOnBase: async (request: FailingTestsOnBaseRequest) => {
+      const question = JSON.stringify(request);
+      if (!started.includes(question)) {
+        started.push(question);
+      }
+      return done ? sameOnBoth(request.failingFiles) : { state: 'pending' };
+    } });
+    expect([await run.advance(), await run.advanceAt(LAST_WAIT)]).toEqual([WAITING, WAITING]);
     expect([run.replays, run.briefs]).toEqual([[], []]);
+    expect(run.gates).toHaveLength(1);
     expect((await run.entries()).filter((entry) => entry.key === run.repeatKey)).toMatchObject([{ kind: 'intent' }]);
-    expect(await run.advance()).toMatchObject(UPDATED);
-    expect(run.asked).toHaveLength(3);
-    expect(run.asked.every((request) => JSON.stringify(request) === JSON.stringify(run.asked[0]))).toBe(true);
+    done = true;
+    expect(await run.advance(LAST_WAIT)).toMatchObject(UPDATED);
+    expect(started).toHaveLength(1);
+  });
+
+  it.each([
+    ['pending', { state: 'pending' }], ['unrelated', sameOnBoth([UNOWNED])], ['a throw', new Error('no answer')],
+  ])('asks no more once the wait is over, whatever the run on the base would answer then: %s', async (_case, late) => {
+    const run = await rejectedRun({ answers: [{ state: 'pending' }, late, late] });
+    const { evaluateAttemptGate } = run.deps.evaluateAttemptGate!;
+    expect(await run.advance()).toEqual(WAITING);
+    Object.assign(run.deps.evaluateAttemptGate!, { evaluateAttemptGate: async () => ({ verdict: 'pending', reason: 'running' }) });
+    expect(await run.advanceAt(WAIT_OVER)).toEqual(WAITING);
+    Object.assign(run.deps.evaluateAttemptGate!, { evaluateAttemptGate });
+    // One more pass, while the slow checks ran at the old head.
+    expect(await run.advance(WAIT_OVER)).toMatchObject(ACCEPTED);
+    expect(run.gates).toMatchObject([{ phase: 'slow' }, { attemptId: run.latest.id, phase: 'slow', gateRun: 1 }]);
+    expect(run.asked).toHaveLength(1);
+    expect([run.replays, run.briefs]).toEqual([[], []]);
+  });
+
+  it.each([
+    ['no answer', async () => null],
+    ['a throw', async () => { throw new Error('no brief'); }],
+    ['another text', async () => 'another text'],
+  ])('leaves the branch where it is when the old brief cannot be read: %s', async (_case, readBriefFile) => {
+    const run = await rejectedRun();
+    Object.assign(run.deps.artifactPort, { readBriefFile });
+    await expectPlainRepeat(run);
+    // The base was asked and the branch did not move.
+    expect(run.asked).toHaveLength(1);
+    expect(run.replays).toEqual([]);
+  });
+
+  it.each([
+    ['related', judged({ file: UNOWNED, onBase: [], onHead: ['a'] })],
+    ['unknown', { state: 'unknown' }],
+    ['pending', { state: 'pending' }],
+  ])('parks after a stop behind the moved branch, whatever the run on the base answers then: %s', async (_case, late) => {
+    const run = await rejectedRun({ answers: [sameOnBoth([UNOWNED]), late] });
+    stopAfterWrite(run, 1);
+    await passes(run, 1);
+    // The branch moved and no attempt was saved: the run parks, whatever the base would answer.
+    expect(await run.advance()).toMatchObject(PARKED);
+    expect(await run.advance()).toEqual({ outcome: 'waiting', reason: 'parked' });
+    expect((await run.run()).parkCount).toBe(1);
+    expect(await run.attempts()).toHaveLength(1);
+    expect(run.asked).toHaveLength(1);
+    expect(run.gates).toHaveLength(1);
+  });
+
+  it.each([
+    ['a throw', async () => { throw new Error('no head'); }],
+    ['no commit', async () => ({ checkedOutCommit: 'no commit' })],
+  ])('asks nothing and runs nothing while the head of the worktree cannot be read: %s', async (_case, inspectWorktree) => {
+    const run = await rejectedRun();
+    Object.assign(run.deps.worktreeInspect!, { inspectWorktree });
+    expect(await run.advance()).toEqual(WAITING);
+    expect(await run.advanceAt(LAST_WAIT)).toEqual(WAITING);
+    expect(run.asked).toEqual([]);
+    expect(run.gates).toHaveLength(1);
+    expect(await run.advance(WAIT_OVER)).toMatchObject(UNKNOWN);
   });
 
   it('does not move the branch under a repeat of the slow checks that was already started', async () => {
@@ -521,11 +636,9 @@ describe('the base update of a failed slow gate', () => {
     expect(run.gates).toHaveLength(1);
   });
 
-  it.each(['head moved', 'brief unreadable', 'brief not frozen'])('parks when the branch moved and no attempt can be saved for it: %s', async (cause) => {
+  it.each(['head moved', 'brief not frozen'])('parks when the branch moved and no attempt can be saved for it: %s', async (cause) => {
     const run = await rejectedRun(cause === 'head moved' ? { moves: [{ outcome: 'refused', reason: 'head-moved' }] } : {});
-    if (cause === 'brief unreadable') {
-      Object.assign(run.deps.artifactPort, { readBriefFile: async () => null });
-    } else if (cause === 'brief not frozen') {
+    if (cause === 'brief not frozen') {
       Object.assign(run.deps.prepareBrief!, { prepareBriefPackage: async () => ({ outcome: 'rejected', reason: 'no' }) });
     }
     expect(await run.advance()).toMatchObject(PARKED);

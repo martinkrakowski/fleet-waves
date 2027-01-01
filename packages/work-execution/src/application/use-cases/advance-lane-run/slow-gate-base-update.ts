@@ -5,7 +5,6 @@
  * for the old head counts for it. Without the two dependencies the accept is unchanged.
  */
 
-import { snapshotPlainData } from '@fleet/shared';
 import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { RefreshFromMainResult } from '../../ports/out/WorkspacePort.out-port.js';
 import { resolveLaneRunBaseBranch } from '../../../domain/base-branch.js';
@@ -17,15 +16,15 @@ import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal
 import { buildLaneRunStepKey, head12Of, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
+import type { PrepareBriefPackageUseCaseRequest } from '../PrepareBriefPackageUseCase.use-case.js';
+import { askTheBase, waitIsOver } from './base-judgement.js';
+import type { BaseJudgement } from './base-judgement.js';
 import { conductedRunnerOf } from './conducted-host.js';
 import { journalPreparedKey } from './fix-seat-key.js';
 import { readFrozenBriefVerified } from './frozen-manifest.js';
 import { briefRequestFromManifest } from './review-fix.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunResult, performEnter, performPark, refusedResult, saveOrRefuse } from './step-context.js';
-
-/** What the two runs of the failing files say about the unit. */
-export type BaseJudgement = 'unrelated' | 'related' | 'unknown' | 'chance' | 'pending';
 
 /** One pass of the accept body under its open key. */
 export interface AcceptPass {
@@ -47,7 +46,7 @@ interface AcceptKeyPlace {
   readonly head12: string;
 }
 
-const WIRED = ['acceptanceBaseUpdate', 'failingTestsOnBase', 'profileRead', 'prepareBrief', 'workOrderRepo', 'executionJournal', 'isProxy'] as const;
+const WIRED = ['acceptanceBaseUpdate', 'failingTestsOnBase', 'profileRead', 'prepareBrief', 'workOrderRepo', 'executionJournal', 'isProxy', 'worktreeInspect'] as const;
 
 type WiredDeps = AdvanceLaneRunDependencies & Required<Pick<AdvanceLaneRunDependencies, (typeof WIRED)[number]>>;
 
@@ -70,45 +69,6 @@ export function laneDiffBaseOf(entries: readonly LaneRunJournalEntryRecord[], la
   });
   const base = updated ? latest.baseCommit : firstBase;
   return head12Of(base) === null ? null : base;
-}
-
-function isTestList(value: unknown): value is readonly string[] {
-  return Array.isArray(value) && value.every((test) => typeof test === 'string' && test.length > 0);
-}
-
-/** The word of one file's two lists. A side that is no list of test names is unknown, whatever the other side says. */
-function judgeFile(row: { readonly onBase?: unknown; readonly onHead?: unknown }): Exclude<BaseJudgement, 'pending'> {
-  const { onBase, onHead } = row;
-  if (!isTestList(onHead) || (onBase !== 'absent' && !isTestList(onBase))) {
-    return 'unknown';
-  }
-  if (onHead.length === 0) {
-    return 'chance';
-  }
-  return onBase !== 'absent' && onHead.every((test) => onBase.includes(test)) ? 'unrelated' : 'related';
-}
-
-/**
- * Judge a plain copy of the answer of `failingTestsOnBase` for the `asked` files (each once). A test that passes on
- * the base and fails on the head is the unit's, whichever file it is in. `unrelated` only when every file is; else the
- * first of `related`, `unknown`, `chance` that any file has. A missing, repeated or foreign row is unknown.
- */
-export function judgeAgainstBase(asked: readonly string[], answer: unknown): BaseJudgement {
-  const { state, files } = (answer ?? {}) as { readonly state?: unknown; readonly files?: unknown };
-  if (state === 'pending') {
-    return 'pending';
-  }
-  if (state !== 'judged' || !Array.isArray(files) || asked.length === 0) {
-    return 'unknown';
-  }
-  const words = asked.map((file) => {
-    const rows = files.filter((row: { readonly file?: unknown } | null) => row?.file === file);
-    return rows.length === 1 ? judgeFile(rows[0]) : 'unknown';
-  });
-  if (files.length !== asked.length) {
-    words.push('unknown');
-  }
-  return (['related', 'unknown', 'chance'] as const).find((word) => words.includes(word)) ?? 'unrelated';
 }
 
 /**
@@ -140,14 +100,51 @@ export async function acceptBaseUpdateOf(pass: AcceptPass, readFailingFiles: Fai
     return finishUpdate(pass, place, unlisted);
   }
   const receipt = prior.completionReceipt;
-  if (receipt?.authoritative !== true) {
+  if (receipt?.authoritative !== true || !isMovable(pass, prior)) {
     return null;
   }
-  const judgement = await judgePrior(pass, deps, prior, readFailingFiles);
+  const waitOver = waitIsOver(await keyOpenedAt(pass), pass.request.nowIso);
+  const branch = await branchOf(deps, prior);
+  if (branch === 'moved') {
+    return parkMoved(pass);
+  }
+  if (branch === 'unknown' && waitOver) {
+    return closeUnknown(pass);
+  }
+  const judgement = branch === 'unknown' ? 'pending' : await judgePrior(pass, deps, prior, readFailingFiles, waitOver);
   if (judgement === 'pending') {
     return { outcome: 'waiting', reason: 'gate-pending' };
   }
   return judgement === 'unrelated' ? moveOntoMain(pass, deps, place, prior, receipt) : null;
+}
+
+/** When the accept key was opened: the wait for an answer is counted from there, over every pass and restart. */
+async function keyOpenedAt({ ctx, record, key }: AcceptPass): Promise<string | null> {
+  try {
+    const entries = await ctx.deps.runJournal.listForRun(record.runId);
+    return entries.find((entry) => entry.kind === 'intent' && entry.key === key)?.recordedAtIso ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether the worktree still holds the head of `prior`. Another head is an update that stopped before its attempt was saved. */
+async function branchOf(deps: WiredDeps, prior: AttemptRecord): Promise<'at-head' | 'moved' | 'unknown'> {
+  const recordedHost = conductedRunnerOf(prior);
+  if (recordedHost === null) {
+    return 'unknown';
+  }
+  try {
+    const { checkedOutCommit } = await deps.worktreeInspect.inspectWorktree({
+      worktreePath: prior.worktreePath, baseCommit: prior.baseCommit, expectedArtifactPaths: [], recordedHost,
+    });
+    if (head12Of(checkedOutCommit) === null) {
+      return 'unknown';
+    }
+    return checkedOutCommit === prior.artifacts!.headCommit ? 'at-head' : 'moved';
+  } catch {
+    return 'unknown';
+  }
 }
 
 /** The attempt an update saved after `prior`: no session ran for it and its base is another one. Every fix round keeps the base. */
@@ -157,15 +154,20 @@ function updateOf(attempts: readonly (AttemptRecord | null)[], prior: AttemptRec
     attempt.sessionId === null && attempt.artifacts !== null) ?? null;
 }
 
-/** Whether the unit may move: every cheap condition first, the two test runs last. Whatever cannot be read is unknown. */
-async function judgePrior(
-  pass: AcceptPass, deps: WiredDeps, prior: AttemptRecord, readFailingFiles: FailingFilesReader,
-): Promise<BaseJudgement> {
-  const { record, gathered } = pass;
-  const movable = gathered.facts.state === 'accepting' && gathered.latestAttempt?.id === prior.id &&
+/** Whether `prior` is an attempt an update can move at all. */
+function isMovable({ record, gathered }: AcceptPass, prior: AttemptRecord): boolean {
+  return gathered.facts.state === 'accepting' && gathered.latestAttempt?.id === prior.id &&
     resolveLaneRunBaseBranch(record) === 'main' && laneFolderFormOf(prior) === 'worktree' &&
     (parseSeatTool(prior.seatSelection?.tool) ?? 'opencode') !== 'agy';
-  if (!movable) {
+}
+
+/** Whether the unit may move: every cheap condition first, the two test runs last. Whatever cannot be read is unknown. */
+async function judgePrior(
+  pass: AcceptPass, deps: WiredDeps, prior: AttemptRecord, readFailingFiles: FailingFilesReader, waitOver: boolean,
+): Promise<BaseJudgement> {
+  const { record } = pass;
+  // Once the wait is over the slow checks may run at this head: no later answer may move the branch under them.
+  if (waitOver) {
     return 'unknown';
   }
   try {
@@ -174,11 +176,9 @@ async function judgePrior(
     if (failingFiles === null || !(await mayRefresh(deps, record, prior, entries, failingFiles))) {
       return 'unknown';
     }
-    const raw: unknown = await deps.failingTestsOnBase.failingTestsOnBase({
+    return await askTheBase(deps, {
       attemptId: prior.id, baseCommit: prior.baseCommit, headCommit: prior.artifacts!.headCommit, failingFiles,
     });
-    const answer = snapshotPlainData(raw, deps.isProxy);
-    return answer.ok ? judgeAgainstBase(failingFiles, answer.value) : 'unknown';
   } catch {
     return 'unknown';
   }
@@ -230,6 +230,12 @@ async function moveOntoMain(
   pass: AcceptPass, deps: WiredDeps, place: AcceptKeyPlace, prior: AttemptRecord, receipt: CommandCompletionReceipt,
 ): Promise<AdvanceLaneRunResult | null> {
   const headCommit = prior.artifacts!.headCommit;
+  const attemptId = 'attempt-' + deps.newUlid();
+  // Read before the branch moves: a brief that cannot be read then costs nothing.
+  const briefRequest = await briefRequestOf(deps, prior, attemptId);
+  if (briefRequest === null) {
+    return null;
+  }
   let moved: RefreshFromMainResult;
   try {
     moved = await deps.acceptanceBaseUpdate.refreshFromMain!({
@@ -247,9 +253,8 @@ async function moveOntoMain(
   if (moved.outcome !== 'refreshed' || moved.newHeadCommit === headCommit) {
     return null;
   }
-  const attemptId = 'attempt-' + deps.newUlid();
-  const brief = await refreezeBrief(pass.ctx, deps, prior, attemptId, moved.newBaseCommit);
-  if (brief === null) {
+  const frozen = await freezeBrief(deps, prior, briefRequest, moved.newBaseCommit);
+  if (frozen === null) {
     return parkMoved(pass);
   }
   const { nowIso } = pass.request;
@@ -268,7 +273,7 @@ async function moveOntoMain(
     state: 'ended',
     outcome: 'partial',
     revision: 0,
-    ...brief,
+    ...frozen,
     // No session ran for this attempt: the receipt is the one of the work that was replayed. Without an
     // authoritative receipt the collection would refuse the attempt.
     sessionId: null,
@@ -287,19 +292,24 @@ async function moveOntoMain(
   return finishUpdate(pass, place, attempt);
 }
 
-/** The brief of `prior` frozen again with the new base; null when it cannot be read, verified or frozen. */
-async function refreezeBrief(
-  ctx: AdvanceStepContext, deps: WiredDeps, prior: AttemptRecord, attemptId: string, baseCommit: string,
-): Promise<Pick<AttemptRecord, 'briefDigest' | 'briefPackagePath'> | null> {
+/** The frozen brief of `prior` as the request for the attempt `attemptId`; null when it cannot be read or verified. */
+async function briefRequestOf(deps: WiredDeps, prior: AttemptRecord, attemptId: string): Promise<PrepareBriefPackageUseCaseRequest | null> {
   try {
     const read = await readFrozenBriefVerified(prior, deps.artifactPort, deps.computeDigest);
-    const briefRequest = read.kind !== 'verified' ? null : briefRequestFromManifest({
+    return read.kind !== 'verified' ? null : briefRequestFromManifest({
       manifest: read.manifest, fixAttemptId: attemptId, worktreePath: prior.worktreePath,
       proseMarkdown: read.prose, recordedHost: conductedRunnerOf(prior),
     });
-    if (briefRequest === null) {
-      return null;
-    }
+  } catch {
+    return null;
+  }
+}
+
+/** That brief frozen with the new base; null when it cannot be frozen. */
+async function freezeBrief(
+  deps: WiredDeps, prior: AttemptRecord, briefRequest: PrepareBriefPackageUseCaseRequest, baseCommit: string,
+): Promise<Pick<AttemptRecord, 'briefDigest' | 'briefPackagePath'> | null> {
+  try {
     const runnerTool = parseSeatTool(prior.seatSelection?.tool);
     const frozen = await deps.prepareBrief.prepareBriefPackage({
       ...briefRequest, baseCommit, ...(runnerTool === undefined ? {} : { runnerTool }),
