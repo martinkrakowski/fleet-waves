@@ -18,6 +18,7 @@
 // non-digested diagnostics so the CLI output shows what S5' could not
 // compare.
 
+import { repositorySpellings, sameRepositoryRef } from '@fleet/shared';
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
 import { CUTOVER_SHADOW_CRITERIA, type CutoverShadowCriterion } from '../../domain/cutover-records.js';
 import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
@@ -412,6 +413,7 @@ interface DayContext {
   readonly repository: { readonly owner: string; readonly repo: string };
   readonly legacyStateDir: string;
   readonly repoDigest: string;
+  readonly repoDigests: readonly string[];
   readonly deadlineIso: string | undefined;
 }
 
@@ -1471,11 +1473,25 @@ export class RecordShadowDayUseCase implements RecordShadowDayPort {
     if (!resolved.ok) {
       return refusedResult(resolved.reason);
     }
+    const repoDigest = this.deps.repoDigestOf(request.repository);
+    const slug = `${request.repository.owner}/${request.repository.repo}`;
+    const repoDigests: string[] = [];
+    for (const spelling of repositorySpellings(slug)) {
+      const slash = spelling.indexOf('/');
+      const digest =
+        spelling === slug
+          ? repoDigest
+          : this.deps.repoDigestOf({ owner: spelling.slice(0, slash), repo: spelling.slice(slash + 1) });
+      if (!repoDigests.includes(digest)) {
+        repoDigests.push(digest);
+      }
+    }
     const context: DayContext = {
       day: resolved.day,
       repository: request.repository,
       legacyStateDir: request.legacyStateDir,
-      repoDigest: this.deps.repoDigestOf(request.repository),
+      repoDigest,
+      repoDigests,
       deadlineIso: request.deadlineIso,
     };
     // OD7a2: in scheduled mode every guard runs BEFORE the ledger/shell reads
@@ -1835,14 +1851,21 @@ export class RecordShadowDayUseCase implements RecordShadowDayPort {
     return read.kind === 'value' ? read.value : null;
   }
 
-  /** The journal entries under this repo's `merge/` prefix, in append order, or unavailable. */
+  /** The journal entries under this repo's `merge/` prefixes, in append order, or unavailable. */
   private async readJournal(context: DayContext): Promise<JournalRead> {
     const listForPrefix = this.deps.journal.listForKeyPrefix?.bind(this.deps.journal);
     if (listForPrefix === undefined) {
       return { kind: 'unavailable' };
     }
-    const read = await this.call(context.deadlineIso, () => listForPrefix(`merge/${context.repoDigest}/`));
-    return read.kind === 'value' ? { kind: 'ok', entries: read.value } : { kind: 'unavailable' };
+    const entries: LaneRunJournalEntryRecord[] = [];
+    for (const digest of context.repoDigests) {
+      const read = await this.call(context.deadlineIso, () => listForPrefix(`merge/${digest}/`));
+      if (read.kind !== 'value') {
+        return { kind: 'unavailable' };
+      }
+      entries.push(...read.value);
+    }
+    return { kind: 'ok', entries };
   }
 
   /** A deadline for a port whose query requires one, when the request named none. */
@@ -1896,7 +1919,7 @@ export class RecordShadowDayUseCase implements RecordShadowDayPort {
     const journalEntries = journal.kind === 'ok' ? journal.entries : [];
     return [
       ...read.value
-        .filter((entry) => entry.repoDigest === context.repoDigest)
+        .filter((entry) => context.repoDigests.includes(entry.repoDigest))
         .filter((entry) => isShadowEffectivelyLive(entry, journalEntries))
         .map((entry) => ({
           pullRequest: entry.pullRequest,
@@ -1908,6 +1931,19 @@ export class RecordShadowDayUseCase implements RecordShadowDayPort {
       // `shadow-day-merge-set.ts`'s input schema.
       ...shadowLinkedHeads(journalEntries),
     ];
+  }
+
+  private normalizeMergeJournalKey(key: string, context: DayContext): string {
+    for (const digest of context.repoDigests) {
+      if (digest === context.repoDigest) {
+        continue;
+      }
+      const prefix = `merge/${digest}/`;
+      if (key.startsWith(prefix)) {
+        return `merge/${context.repoDigest}/${key.slice(prefix.length)}`;
+      }
+    }
+    return key;
   }
 
   /** S1: the day's merge set, shell events against the fleet's journaled would-merges. */
@@ -1935,7 +1971,7 @@ export class RecordShadowDayUseCase implements RecordShadowDayPort {
         results: journal.entries
           .filter((entry) => entry.kind === 'result')
           .map((entry) => ({
-            key: entry.key ?? '',
+            key: this.normalizeMergeJournalKey(entry.key ?? '', context),
             outcome: entry.outcome ?? '',
             reasonCode: entry.reasonCode ?? '',
             recordedAtIso: entry.recordedAtIso,
@@ -2078,7 +2114,7 @@ export class RecordShadowDayUseCase implements RecordShadowDayPort {
       fleetRead.kind === 'threw'
         ? []
         : fleetRead.value
-            .filter((entry) => entry.repoDigest === context.repoDigest)
+            .filter((entry) => context.repoDigests.includes(entry.repoDigest))
             // SH24b: shadow-effective liveness — entries a journaled
             // `would-drop`, `would-supersede` or `would-already-merged`
             // result named are no longer shadow-effectively live even
@@ -2235,11 +2271,7 @@ export class RecordShadowDayUseCase implements RecordShadowDayPort {
   /** The request's repository is exactly the repository the conducted facts were read for. */
   private repositoryIsConducted(context: DayContext): boolean {
     const conducted = this.deps.conducted;
-    return (
-      conducted !== undefined &&
-      conducted.repository.owner === context.repository.owner &&
-      conducted.repository.repo === context.repository.repo
-    );
+    return conducted !== undefined && sameRepositoryRef(conducted.repository, context.repository);
   }
 
   /**

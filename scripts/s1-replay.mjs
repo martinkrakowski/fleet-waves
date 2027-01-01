@@ -159,6 +159,11 @@ function synthesizeFleetRows(snapshot, seconds) {
     if (event.kind !== "result" || event.outcome !== "merged" || event.headOid === null) {
       continue;
     }
+    // The evaluator leaves a merge into a chain branch out of the comparison, so
+    // a row for it would have no partner.
+    if (event.detailCode === "chain-base" && event.pullRequest !== null) {
+      continue;
+    }
     if (
       snapshot.excludeBatchMerges === true &&
       (event.detailCode === "batch-member" ||

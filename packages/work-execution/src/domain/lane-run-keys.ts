@@ -100,7 +100,7 @@ export const MERGE_KEY_ACTIONS = [
 export type MergeKeyAction = (typeof MERGE_KEY_ACTIONS)[number];
 
 /** Prior final outcomes eligible to mint a proof-gated `/r<n>` retry on a one-way merge key (daemon-tick plan §3.3). */
-export const MERGE_KEY_RETRYABLE_OUTCOMES = ['refused', 'not-started'] as const;
+export const MERGE_KEY_RETRYABLE_OUTCOMES = ['refused', 'not-started', 'dry-run'] as const;
 export type MergeKeyRetryableOutcome = (typeof MERGE_KEY_RETRYABLE_OUTCOMES)[number];
 
 export const MERGE_KEY_TRANSIENT_REFUSAL_REASON = 'forge-error' as const;
@@ -129,7 +129,8 @@ export interface LaneRunStepKeyParts {
 
 /**
  * Read-only reconcile proof required to mint `/r<n>` on a one-way merge key (daemon-tick plan §3.3):
- * the prior key settled to a final `refused` with reason `'forge-error'` or a final `'not-started'`,
+ * the prior key settled to a final `refused` with reason `'forge-error'`, a final `'not-started'`,
+ * or a final `'dry-run'`,
  * and `postconditionAbsent: true` attests the forge postcondition was observed absent.
  */
 export interface MergeKeyRetryProof {
@@ -571,13 +572,13 @@ function mergeRetryPriorResultError(priorOutcome: unknown, priorReasonCode: unkn
     }
     return null;
   }
-  if (priorOutcome === 'not-started') {
+  if (priorOutcome === 'not-started' || priorOutcome === 'dry-run') {
     if (!isValidOptionalReasonCode(priorReasonCode)) {
       return 'LaneRun merge key retry priorReasonCode must be a reason token or null';
     }
     return null;
   }
-  return 'LaneRun merge key retry is only allowed after refused forge-error or not-started';
+  return 'LaneRun merge key retry is only allowed after refused forge-error, not-started or dry-run';
 }
 
 function mergeRetryProofError(retry: number | null, rawProof: unknown): string | null {
