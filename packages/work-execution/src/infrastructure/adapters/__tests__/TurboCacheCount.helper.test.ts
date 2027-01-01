@@ -9,6 +9,8 @@ import { turboCacheCount } from '../TurboCacheCount.helper.js';
 
 const TURBO_BIN = path.resolve(__dirname, '..', '..', '..', '..', '..', '..', 'node_modules/.bin/turbo');
 const SUMMARY = ' Tasks:    12 successful, 12 total\nCached:    10 cached, 12 total\n  Time:    4.2s \n';
+/** Each of these tests starts git and the real turbo several times; on a busy machine that alone can pass the default limit. */
+const REAL_TURBO_TIMEOUT_MS = 60_000;
 
 describe('turboCacheCount', () => {
   const withRealTurboFixture = (assert: (run: () => string) => void): void => {
@@ -36,17 +38,13 @@ describe('turboCacheCount', () => {
       git(['config', 'user.name', 'test']);
       git(['add', '-A']);
       git(['commit', '-qm', 'fixture']);
-      // Copy the caller's environment without its turbo settings: this test runs under turbo itself, and a
-      // setting of that run, such as TURBO_FORCE or TURBO_CACHE, would keep the turbo here from reading the cache.
-      const run = (): string => {
-        const inherited = Object.fromEntries(
-          Object.entries(process.env).filter(([key]) => !key.startsWith('TURBO_')),
-        );
-        return execFileSync(TURBO_BIN, ['run', 'build'], {
+      // Nothing is inherited but the path: these tests run under turbo themselves, and a setting of that run, such
+      // as TURBO_FORCE or TURBO_CACHE, would reach the turbo here and keep it from reading its cache.
+      const run = (): string =>
+        execFileSync(TURBO_BIN, ['run', 'build'], {
           cwd: repo,
-          env: { ...inherited, HOME: fixture, TURBO_TELEMETRY_DISABLED: '1', TURBO_CACHE_DIR: cacheDir },
+          env: { PATH: process.env['PATH'], HOME: fixture, TURBO_TELEMETRY_DISABLED: '1', TURBO_CACHE_DIR: cacheDir },
         }).toString();
-      };
       assert(run);
     } finally {
       rmSync(fixture, { recursive: true, force: true });
@@ -58,7 +56,7 @@ describe('turboCacheCount', () => {
       expect(turboCacheCount(run())).toEqual({ cached: 0, total: 1 });
       expect(turboCacheCount(run())).toEqual({ cached: 1, total: 1 });
     });
-  });
+  }, REAL_TURBO_TIMEOUT_MS);
 
   it('reads the count when the caller runs without a cache', () => {
     // Spelled apart so the turbo env scan does not mistake this test-local setting for a task input.
@@ -77,7 +75,7 @@ describe('turboCacheCount', () => {
         process.env[cacheKey] = previous;
       }
     }
-  });
+  }, REAL_TURBO_TIMEOUT_MS);
 
   it('reads the count from one exact summary line', () => {
     expect(turboCacheCount(SUMMARY)).toEqual({ cached: 10, total: 12 });
