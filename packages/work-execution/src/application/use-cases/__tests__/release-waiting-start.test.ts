@@ -240,6 +240,56 @@ describe('release a waiting start', () => {
     await expectRefused(await failing.execute(input()), 'brief-not-ready');
   });
 
+  it('a released start carries the warnings of its admission', async () => {
+    const plain = await useCase().execute(input());
+    if (plain.outcome === 'refused') throw new Error('refused');
+    const freshDir = await mkdtemp(join(tmpdir(), 'release-waiting-'));
+    try {
+      const freshStore = new WaitingStartStoreAdapter({ stateDir: freshDir });
+      const warned = useCase({
+        store: freshStore,
+        admit: async (value) => {
+          admitted.push(value);
+          return { outcome: 'ready', verdict: 'ready', reason: 'admitted', warnings: ['measured-rule: owned-cap'] };
+        },
+      });
+      const result = await warned.execute(input());
+      if (result.outcome === 'refused') throw new Error('refused');
+      expect(result.warnings).toEqual(['measured-rule: owned-cap']);
+      // The stored record is the one of today: the warnings are not written to the store.
+      const ids = { runId: 'run', attemptId: 'attempt' };
+      expect({ ...result.record, ...ids }).toEqual({ ...plain.record, ...ids });
+      expect(await freshStore.readPayload('wo-1')).toEqual({ outcome: 'ok', payload: request() });
+    } finally {
+      await rm(freshDir, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves unknown or malformed admission warnings out', async () => {
+    for (const warnings of [undefined, [], ['measured-rule: owned-cap', 7], 'measured-rule'] as unknown[]) {
+      const freshDir = await mkdtemp(join(tmpdir(), 'release-waiting-'));
+      try {
+        const bad = useCase({
+          store: new WaitingStartStoreAdapter({ stateDir: freshDir }),
+          admit: async () =>
+            ({ outcome: 'ready', verdict: 'ready', reason: 'admitted', warnings }) as AdmitBriefResult,
+        });
+        const result = await bad.execute(input());
+        expect(result.outcome).toBe('released');
+        expect(result).not.toHaveProperty('warnings');
+      } finally {
+        await rm(freshDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('a refused start carries no warnings', async () => {
+    const blocked = useCase({
+      admit: async () => ({ outcome: 'blocked', verdict: 'format', reason: 'too-long', warnings: ['x'] }) as AdmitBriefResult,
+    });
+    await expectRefused(await blocked.execute(input()), 'brief-not-ready');
+  });
+
   it('reports a store refusal with its code', async () => {
     await useCase().execute(input());
     const before = await readFile(join(stateDir, 'waiting-starts.json'), 'utf8');
