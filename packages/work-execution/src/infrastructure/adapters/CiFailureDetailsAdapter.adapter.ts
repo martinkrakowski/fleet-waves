@@ -16,6 +16,8 @@
  * request added; `none` needs rating-only failed conditions, complete annotations, complete patches and no overlap,
  * `none` and `some` need the pull request to still have the head that was asked about, and every doubt reads
  * `unknown`.
+ * A read with an attestation rule also says whether every check the rule names is listed and passed, from the same
+ * rollup, and leaves one pending commit status out once the forge shows that the named poster set it.
  * Output is bounded, control, bidi and zero-width characters are stripped, nothing is executed, and
  * credentials stay in the host-bound `runGh` delegate. The rollup answer is read through a strict
  * schema: an unknown key, a reserved key, a wrong type, a missing field or a second page is refused
@@ -401,7 +403,7 @@ interface ContextFact {
   readonly required: boolean | null;
 }
 
-type ContextRead = { readonly ok: true; readonly contexts: readonly ContextFact[] } | { readonly ok: false };
+type ContextRead = { readonly ok: true; readonly oid: unknown; readonly contexts: readonly ContextFact[] } | { readonly ok: false };
 
 /**
  * The value of a plain record at `key`, when the record carries only `keys`; null when the record is
@@ -426,7 +428,7 @@ function strictFieldOf(value: unknown, keys: readonly string[], key: string): un
  * nodes. The envelope is walked level by level: the shared schema depth does not reach the nesting of
  * a GraphQL answer.
  */
-function rollupNodesOf(root: unknown): readonly unknown[] | null {
+function rollupNodesOf(root: unknown): { readonly oid: unknown; readonly nodes: readonly unknown[] } | null {
   const data = strictFieldOf(root, ['data'], 'data');
   const repository = strictFieldOf(data, ['repository'], 'repository');
   const object = strictFieldOf(repository, ['object'], 'object');
@@ -438,7 +440,7 @@ function rollupNodesOf(root: unknown): readonly unknown[] | null {
   if (hasNextPage !== false || !Array.isArray(nodes)) {
     return null;
   }
-  return nodes;
+  return { oid: strictFieldOf(object, ['oid', 'statusCheckRollup'], 'oid'), nodes };
 }
 
 /** The app slug of a check run's suite, or null when the suite is not readable as it must be. */
@@ -539,10 +541,11 @@ function contextsOf(stdout: string): ContextRead {
   if (Buffer.byteLength(stdout, 'utf8') > MAX_STDOUT_BYTES) {
     return { ok: false };
   }
-  const rawNodes = rollupNodesOf(safeParse(stdout));
-  if (rawNodes === null) {
+  const rollup = rollupNodesOf(safeParse(stdout));
+  if (rollup === null) {
     return { ok: false };
   }
+  const rawNodes = rollup.nodes;
   const decoded = ROLLUP_NODES.decode(rawNodes.map(nodeForSchema));
   if (!decoded.ok) {
     return { ok: false };
@@ -560,7 +563,7 @@ function contextsOf(stdout: string): ContextRead {
     }
     facts.push(fact);
   }
-  return { ok: true, contexts: facts };
+  return { ok: true, oid: rollup.oid, contexts: facts };
 }
 
 function issuesOfAnnotations(stdout: string, room: number): readonly CiQualityIssue[] {
@@ -661,6 +664,82 @@ async function readRollup(
     timeoutMs,
   );
   return listed.exitCode === 0 ? contextsOf(listed.stdout) : { ok: false };
+}
+
+type AttestationRule = NonNullable<ReadHeadCiFailureDetailsRequest['attestation']>;
+
+/** True only when the answer shows no check run at all under the asked name. */
+function hasNoCheckRun(payload: unknown): boolean {
+  return isRecord(payload) && payload['total_count'] === 0;
+}
+
+/** The newest commit status of this context (the forge lists newest first) is pending and by this login. */
+function isOwnPendingStatus(payload: unknown, context: string, posterLogin: string): boolean {
+  const latest: unknown = Array.isArray(payload) ? payload.find((item: unknown) => isRecord(item) && item['context'] === context) : undefined;
+  if (!isRecord(latest) || latest['state'] !== 'pending') {
+    return false;
+  }
+  const creator = latest['creator'];
+  return isRecord(creator) && creator['login'] === posterLogin;
+}
+
+/**
+ * The contexts without the rule's pending status, by the same proof the CI state read asks for: the name is listed
+ * once, as a pending commit status, no check run carries it and the named poster set it. Any doubt keeps it, so the
+ * head still reads as running.
+ */
+async function withoutOwnPendingStatus(
+  contexts: readonly ContextFact[],
+  ignore: AttestationRule['ignorePendingStatus'],
+  gh: GhApiRead,
+  commitPath: string,
+): Promise<readonly ContextFact[]> {
+  if (ignore === undefined) {
+    return contexts;
+  }
+  const named = contexts.filter((context) => context.name === ignore.context);
+  const own = named[0];
+  if (named.length !== 1 || own === undefined || own.kind !== 'status' || !own.running) {
+    return contexts;
+  }
+  const runs = await gh([`${commitPath}/check-runs?check_name=${encodeURIComponent(ignore.context)}&filter=all`]);
+  if (runs === null || !hasNoCheckRun(safeParse(runs))) {
+    return contexts;
+  }
+  const statuses = await gh([`${commitPath}/statuses?per_page=${PAGE_SIZE}`]);
+  return statuses !== null && isOwnPendingStatus(safeParse(statuses), ignore.context, ignore.posterLogin)
+    ? contexts.filter((context) => context !== own)
+    : contexts;
+}
+
+/** The contexts that count for this read, or null when the rollup is unreadable or, for an attestation, not shown to be this head's. */
+async function countedContextsOf(
+  read: ContextRead,
+  attestation: AttestationRule | undefined,
+  headSha: string,
+  gh: GhApiRead,
+  commitPath: string,
+): Promise<readonly ContextFact[] | null> {
+  if (!read.ok) {
+    return null;
+  }
+  if (attestation === undefined) {
+    return read.contexts;
+  }
+  return read.oid === headSha ? await withoutOwnPendingStatus(read.contexts, attestation.ignorePendingStatus, gh, commitPath) : null;
+}
+
+/** Whether every check the rule names is listed and passed each time it is listed; a skipped one is not passed. */
+function mustPassField(contexts: readonly ContextFact[], attestation: AttestationRule | undefined): { readonly mustPassPassed?: boolean } {
+  if (attestation === undefined) {
+    return {};
+  }
+  const { mustPass } = attestation;
+  const passed = (name: string): boolean => {
+    const named = contexts.filter((context) => context.name === name);
+    return named.length > 0 && named.every((context) => context.passing);
+  };
+  return { mustPassPassed: mustPass.length > 0 && mustPass.every(passed) };
 }
 
 /** The same calls, but a throw reads as a refused call, so what was already read is kept. */
@@ -1079,7 +1158,7 @@ async function rerunFirstAttempt(
 export class CiFailureDetailsAdapter implements CiFailureDetailsPort {
   constructor(private readonly options: CiFailureDetailsAdapterOptions = {}) {}
 
-  async readHeadCiFailureDetails({ headSha, pullRequestNumber, forFixRound }: ReadHeadCiFailureDetailsRequest): Promise<HeadCiFailureDetails> {
+  async readHeadCiFailureDetails({ headSha, pullRequestNumber, forFixRound, attestation }: ReadHeadCiFailureDetailsRequest): Promise<HeadCiFailureDetails> {
     const unknown: HeadCiFailureDetails = { headSha, failureClass: 'unknown', issues: [] };
     const { owner, repo, runGh } = this.options;
     if (!HEAD_PATTERN.test(headSha) || runGh === undefined || !isValidRepositorySegment(owner) || !isValidRepositorySegment(repo)) {
@@ -1095,15 +1174,20 @@ export class CiFailureDetailsAdapter implements CiFailureDetailsPort {
       context.kind === 'check-run' && (names.includes(context.name) || (context.appSlug !== '' && slugs.includes(context.appSlug)));
     let classified: { readonly classification: 'quality-only' | 'pending'; readonly issues: readonly CiQualityIssue[] } | null = null;
     try {
+      const gh: GhApiRead = async (args) => {
+        const answer = await runGh(['api', ...args], timeoutMs);
+        return answer.exitCode === 0 ? answer.stdout : null;
+      };
       const read = await readRollup(runGh, owner, repo, headSha, pullRequest, timeoutMs);
-      if (!read.ok) {
+      const contexts = await countedContextsOf(read, attestation, headSha, gh, `repos/${owner}/${repo}/commits/${headSha}`);
+      if (contexts === null) {
         return unknown;
       }
-      const classification = classifyContexts(read.contexts, isQuality);
-      const failedQuality = read.contexts.filter((context) => context.failed && isQuality(context));
+      const classification = classifyContexts(contexts, isQuality);
+      const failedQuality = contexts.filter((context) => context.failed && isQuality(context));
       if (forFixRound === true) {
         const issues = await collectQualityIssues(failedQuality, refusingOnThrow(runGh), owner, repo, timeoutMs);
-        return { headSha, failureClass: classification, issues, ...failedChecksField(read.contexts, isQuality) };
+        return { headSha, failureClass: classification, issues, ...failedChecksField(contexts, isQuality) };
       }
       if (classification !== 'quality-only' && classification !== 'pending') {
         return { headSha, failureClass: classification, issues: [] };
@@ -1121,7 +1205,14 @@ export class CiFailureDetailsAdapter implements CiFailureDetailsPort {
         return { headSha, failureClass: classification, issues, qualityOnChangedLines: 'unknown', qualityCheckRequired: 'unknown' };
       }
       const qualityOnChangedLines = await qualityOnChangedLinesOf(failedQuality, runGh, owner, repo, pullRequest, headSha, timeoutMs);
-      return { headSha, failureClass: classification, issues, qualityOnChangedLines, qualityCheckRequired: qualityCheckRequiredOf(failedQuality) };
+      return {
+        headSha,
+        failureClass: classification,
+        issues,
+        qualityOnChangedLines,
+        qualityCheckRequired: qualityCheckRequiredOf(failedQuality),
+        ...mustPassField(contexts, attestation),
+      };
     } catch {
       if (classified !== null && asksAboutPullRequest) {
         return {
