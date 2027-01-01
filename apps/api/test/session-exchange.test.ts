@@ -74,6 +74,7 @@ describe("T3b session exchange", () => {
   let baseUrl: string;
   let stopHandlerInvoked: boolean;
   let exchangePostHandler: EventHandler;
+  let killallPostHandler: EventHandler;
   let healthGetHandler: EventHandler;
   let loginPostHandler: EventHandler;
   let logoutPostHandler: EventHandler;
@@ -98,6 +99,7 @@ describe("T3b session exchange", () => {
     });
 
     exchangePostHandler = (await import("../server/routes/sessions/exchange.post.js")).default;
+    killallPostHandler = (await import("../server/routes/v1/killall.post.js")).default;
     healthGetHandler = (await import("../server/routes/health.get.js")).default;
     loginPostHandler = (await import("../server/routes/sessions/login.post.js")).default;
     logoutPostHandler = (await import("../server/routes/sessions/logout.post.js")).default;
@@ -123,6 +125,7 @@ describe("T3b session exchange", () => {
     router.post(WEB_LOGIN_PATH, loginPostHandler);
     router.post("/v1/decisions", eventHandler((event) => ({ presented: presentedToken(event) })));
     router.get("/v1/questions", eventHandler((event) => ({ presented: presentedToken(event) })));
+    router.post("/v1/killall", killallPostHandler);
     router.post(
       "/v1/attempts/:id/stop",
       eventHandler(() => {
@@ -256,7 +259,7 @@ describe("T3b session exchange", () => {
     });
   }
 
-  it("a halt token reaches no mapped route", async () => {
+  it("a halt token reaches only the killall route", async () => {
     configuredApi();
     const { token } = await mint(sessionSecret(["halt"]), ["halt"]);
     expect(GET_ROUTE_PATTERNS.length).toBeGreaterThan(0);
@@ -266,11 +269,22 @@ describe("T3b session exchange", () => {
       ...MUTATION_ROUTE_RULES.map(([method, pattern]) => [method, pattern] as const),
     ];
     for (const [method, pattern] of routes) {
+      if (method === "POST" && pattern === "/v1/killall") {
+        continue;
+      }
       const path = pattern.replace(/:[^/]+/g, "x1");
       const res = await fetch(`${baseUrl}${path}`, { method, headers: { authorization: `Bearer ${token}` } });
       expect(res.status, `${method} ${pattern}`).toBe(403);
       expect(await res.json(), `${method} ${pattern}`).toEqual({ error: "Forbidden: scope required" });
     }
+    const killall = await fetch(`${baseUrl}/v1/killall`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(killall.status).toBe(415);
+    expect(await killall.json()).toEqual({
+      error: "Unsupported Media Type: Content-Type must be application/json",
+    });
   });
 
   it("mints halt only for a session that holds it", async () => {

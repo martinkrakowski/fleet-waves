@@ -6,13 +6,18 @@
  * What an implementation must guarantee:
  *
  * - Isolation: both test runs execute in a private copy made for that one call.
- *   The caller's worktree is only ever read, whatever the test command writes.
+ *   The implementation only ever reads the caller's worktree and gives the
+ *   test command no path of it.
  * - Binding: each run names the exact `diff` that `readDiff` returned. Before
  *   running, the implementation reads the diff of its private copy against
  *   `baseCommit` in the same way and refuses (`ok: false`) unless the two are
  *   identical. A worktree that changed since the read is refused, not judged.
  * - Independence: nothing is remembered between calls. Overlapping proofs of
  *   one worktree never share a copy, a diff or a result.
+ *
+ * What it does not guarantee: a sandbox. The test command is trusted to be
+ * honest and may be wrong; it writes the report itself. An answer is a
+ * measurement for shadow use and must not decide a gate.
  */
 
 import type { MutationRunResult } from '../../../domain/mutation-proof.js';

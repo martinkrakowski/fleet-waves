@@ -604,11 +604,15 @@ describe('runPullAgent kept start results', () => {
     await writeFile(path.join(worktree, '.lane', 'brief.md'), 'brief');
     const configPath = path.join(dir, `results-config-${jobId}.json`);
     await writeFile(configPath, JSON.stringify({ worktreeRoots: [root] }));
+    let granted = false;
     const { client, requests } = recordingClient(async (request, n) => {
       const custom = await handler(request, n);
       if (custom !== undefined) return custom;
       if (request.url.endsWith('/runner/v1/leases')) {
-        if (n === 1) return reply(200, lines(startFrames(worktree, jobId)));
+        // The first pull gets the job, also when a result that was left behind is sent before it.
+        const first = !granted;
+        granted = true;
+        if (first) return reply(200, lines(startFrames(worktree, jobId)));
         return await hang(request);
       }
       return reply(200);
