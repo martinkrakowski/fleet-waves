@@ -165,7 +165,7 @@ const ENQUEUE_RESULTS = {
   overtaken: ['overtaken', 'intent-abandoned-by-operator', null],
   ambiguous: ['ambiguous', 'forge-ambiguous', null],
   uncertain: ['uncertain', 'unobservable', null],
-  'dropped for a fix round': ['completed', 'merge-dropped', 'conflict'],
+  'dropped for a conflict': ['completed', 'merge-dropped', 'conflict'],
   'dropped for good': ['completed', 'merge-dropped', 'forge-error-exhausted'],
   held: ['completed', 'merge-held', 'veto-hold'],
   merged: ['completed', 'merged', null],
@@ -542,7 +542,6 @@ describe('merging conflict park', () => {
   const PARKED_CONFLICT = { outcome: 'parked', reason: 'branch-behind', qualifier: null };
   const IN_QUEUE = { outcome: 'waiting', reason: 'merge-train' };
   const REFUSED = { outcome: 'parked', reason: 'step-refused', qualifier: 'merge-enqueue' };
-  const FIX_ROUND = { outcome: 'entered', state: 'fixing' };
   const AMBIGUOUS = { outcome: 'parked', reason: 'ambiguous', qualifier: 'merge-enqueue' };
   const settled = (reasonCode: string, detail: string | null) => ({ outcome: 'acted', step: 'merge-enqueue', reasonCode, detail });
 
@@ -572,6 +571,8 @@ describe('merging conflict park', () => {
     readonly noRow: object;
     readonly others: object;
     readonly except?: Partial<Record<QueueState, object>>;
+    /** The queue's own answer parks the run: one forge read, with or without a row. */
+    readonly parksOnDrop?: true;
   }[] = [
     { enqueue: 'none', noRow: PARKED_CONFLICT, others: IN_QUEUE },
     {
@@ -586,7 +587,7 @@ describe('merging conflict park', () => {
     { enqueue: 'overtaken', noRow: PARKED_CONFLICT, others: REFUSED },
     { enqueue: 'ambiguous', noRow: AMBIGUOUS, others: AMBIGUOUS },
     { enqueue: 'uncertain', noRow: AMBIGUOUS, others: AMBIGUOUS },
-    { enqueue: 'dropped for a fix round', noRow: FIX_ROUND, others: FIX_ROUND },
+    { enqueue: 'dropped for a conflict', noRow: PARKED_CONFLICT, others: PARKED_CONFLICT, parksOnDrop: true },
     { enqueue: 'dropped for good', noRow: REFUSED, others: REFUSED },
     { enqueue: 'held', noRow: { outcome: 'parked', reason: 'owner-merge' }, others: { outcome: 'parked', reason: 'owner-merge' } },
     { enqueue: 'merged', noRow: { outcome: 'waiting', reason: 'facts-inconsistent' }, others: { outcome: 'waiting', reason: 'facts-inconsistent' } },
@@ -596,25 +597,25 @@ describe('merging conflict park', () => {
     expect(TABLE.map((row) => row.enqueue)).toEqual(['none', ...Object.keys(ENQUEUE_RESULTS)]);
   });
 
-  for (const { enqueue, noRow, others, except } of TABLE) {
+  for (const { enqueue, noRow, others, except, parksOnDrop } of TABLE) {
     const options = { premergePosted: true, answers: [CONFLICTED], ...(enqueue === 'none' ? {} : { enqueue }) };
     const parks = noRow === PARKED_CONFLICT;
     it(`${parks ? 'parks the conflict' : 'keeps the other rules'} without a row for the head, enqueue intent: ${enqueue}`, async () => {
       for (const [name, queue] of Object.entries(NO_ROW)) {
         const rig = await makeRig({ ...options, queue });
         expect(await rig.advance(), name).toMatchObject(noRow);
-        expect(rig.reads, name).toBe(parks ? 2 : 1);
+        expect(rig.reads, name).toBe(parks && !parksOnDrop ? 2 : 1);
         expect(await rig.detailOf(), name).toBe(parks ? 'pr-merge-conflict' : null);
         expect(rig.enqueues, name).toEqual([]);
       }
     });
 
-    it(`keeps the other rules with a row for the head or an unknown queue, enqueue intent: ${enqueue}`, async () => {
+    it(`${parksOnDrop ? 'parks the conflict' : 'keeps the other rules'} with a row for the head or an unknown queue, enqueue intent: ${enqueue}`, async () => {
       for (const name of Object.keys(ROW_OR_UNKNOWN) as QueueState[]) {
         const rig = await makeRig({ ...options, queue: ROW_OR_UNKNOWN[name] });
         expect(await rig.advance(), name).toMatchObject(except?.[name] ?? others);
         expect(rig.reads, name).toBe(1);
-        expect(await rig.detailOf(), name).toBeNull();
+        expect(await rig.detailOf(), name).toBe(parksOnDrop ? 'pr-merge-conflict' : null);
       }
     });
   }

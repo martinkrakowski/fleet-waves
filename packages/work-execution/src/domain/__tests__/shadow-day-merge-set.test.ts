@@ -177,6 +177,17 @@ describe('evaluateShadowMergeSet (S1)', () => {
     expect(evaluateShadowMergeSet(input)).toEqual(PASS_DAY);
   });
 
+  it('fails a day with a merge into a chain branch that lacks its pull request', () => {
+    const chainBase = shellEvent({ line: 2, pullRequest: null, headOid: HEAD_C, detailCode: 'chain-base' });
+    const result = evaluateShadowMergeSet(dayInput({
+      shell: { events: [shellEvent(), chainBase], unknownLines: 0 },
+    }));
+    expect(result.status).toBe('fail');
+    expect(result.reason).toBe('merge-set-divergence');
+    expect(result.mergesCompared).toBe(2);
+    expect(result.divergences).toBe(1);
+  });
+
   it('still fails a decision for main when the pull request merged into a chain branch', () => {
     const chainMerge = shellEvent({ line: 2, pullRequest: 9, headOid: HEAD_C, detailCode: 'chain-base' });
     const input = dayInput({
@@ -193,6 +204,16 @@ describe('evaluateShadowMergeSet (S1)', () => {
     expect(result.status).toBe('fail');
     expect(result.reason).toBe('merge-set-divergence');
     expect(result.divergences).toBe(1);
+  });
+
+  it('does not count a merge into a chain branch as a batch merge when a batch opened its pull request', () => {
+    const batchOpened = shellEvent({ line: 2, kind: 'batch', outcome: 'opened', pullRequest: 9, headOid: HEAD_C, detailCode: 'none' });
+    const chainMerge = shellEvent({ line: 3, pullRequest: 9, headOid: HEAD_C, detailCode: 'chain-base' });
+    const result = evaluateShadowMergeSet(dayInput({
+      excludeBatchMerges: true,
+      shell: { events: [shellEvent(), batchOpened, chainMerge], unknownLines: 0 },
+    }));
+    expect(result).toEqual(PASS_DAY);
   });
 
   it('fails live-action-in-shadow for a live merge-pr result inside day D, before the set comparison runs', () => {
@@ -887,19 +908,36 @@ describe('countedRunsForDay (cut-over certification streak)', () => {
   it.each([
     { pullRequest: null, headOid: HEAD_C },
     { pullRequest: 9, headOid: null },
-  ])('ignores a chain-base shell merge with a missing pull request or head (%o)', (missing) => {
+  ])('refuses a merge into a chain branch that lacks its pull request or its head', (missing) => {
     const pair = streakPair(1, 1, 1, 10);
     const chainMerge = shellEvent({ line: 2, atIso: inDayIso(11 * 60), detailCode: 'chain-base', ...missing });
     const input = countedInputFor([pair], {
       shell: { events: [pair.shellEvent, chainMerge], unknownLines: 0 },
     });
+    expect(countedRunsForDay(input)).toEqual(refusedWith('unpaired-log'));
+  });
+
+  it('counts the conducted merge of a day that also has a merge without a run', () => {
+    const first = streakPair(1, 1, 1, 10);
+    const second = streakPair(2, 1, 2, 11);
+    const input = countedInputFor([first, second], { runs: [first.run] });
     expect(countedRunsForDay(input)).toEqual({ ok: true, countedRuns: 1, countedTier2: 0 });
   });
 
-  it('refuses a shell merge on the day with no conducted run with unpaired-log', () => {
-    const pair = streakPair(1, 1, 1, 10);
-    const input = countedInputFor([pair], { runs: [] });
-    expect(countedRunsForDay(input)).toEqual(refusedWith('unpaired-log'));
+  it('counts zero runs for a day with only merges without a run', () => {
+    const pairs = [streakPair(1, 1, 1, 10), streakPair(2, 1, 2, 11)];
+    const input = countedInputFor(pairs, { runs: [] });
+    expect(countedRunsForDay(input)).toEqual({ ok: true, countedRuns: 0, countedTier2: 0 });
+  });
+
+  it('still refuses a merge without a run that no decision covers', () => {
+    const first = streakPair(1, 1, 1, 10);
+    const second = streakPair(2, 1, 2, 11);
+    const input = countedInputFor([first, second], {
+      runs: [first.run],
+      fleet: { results: [first.fleetResult], entries: [first.fleetEntry, second.fleetEntry] },
+    });
+    expect(countedRunsForDay(input)).toEqual(refusedWith('unmatched-record'));
   });
 
   it('refuses a shell merge unmatched by a fleet would-merge row with unmatched-record', () => {

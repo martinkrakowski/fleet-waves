@@ -45,7 +45,7 @@ import {
   LANE_RUN_STEP_OF_STATE,
 } from './lane-run-transitions.js';
 import type { LaneRunFailureCause, RunStopMode } from './lane-run-transitions.js';
-import type { LaneRunMergeEnqueueFact, LaneRunReceiveFact } from './lane-run-step-facts.js';
+import type { LaneRunMergeEnqueueFact, LaneRunMergeEnqueueRetry, LaneRunReceiveFact } from './lane-run-step-facts.js';
 import { isUncertainStep } from './lane-run-uncertain.js';
 import { premergeCarryMatches } from './receipt-carry.js';
 import { isPhantomGuardState } from './phantom-run-guard.js';
@@ -403,6 +403,8 @@ export interface LaneRunFacts {
   readonly premergeCarryRefused?: boolean;
   /** KS7b: what the merge queue made of the run's enqueued head at (round, `head12`), from the journal. */
   readonly mergeEnqueue: LaneRunMergeEnqueueFact;
+  /** The number of the repeated hand-off that is due after a conflict drop, its park and a resume; `'used-up'` at the limit, null when none is due. */
+  readonly mergeEnqueueRetry?: LaneRunMergeEnqueueRetry;
   /** `AssessHeadAcceptance` at `head12` (K6). */
   readonly acceptance: 'none' | 'accepted' | 'rejected' | 'unknown';
   /**
@@ -1895,6 +1897,48 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
     if (!facts.merge.policyGrant) {
       return park('owner-merge', null);
     }
+    const attempt = facts.attempt;
+    const enqueueAct = (retry: number | null): LaneRunDecision => {
+      if (attempt === null || facts.head12 === null) {
+        return WAIT_FACTS_INCONSISTENT;
+      }
+      const enqueueKey = laneRunMergeEnqueueKey(record.runId, record.round, facts.head12, retry);
+      if (!enqueueKey.ok) {
+        return WAIT_FACTS_INCONSISTENT;
+      }
+      return {
+        kind: 'act',
+        step: 'merge-enqueue',
+        key: enqueueKey.key,
+        round: record.round,
+        seatIndex: attempt.seatIndex,
+        head12: facts.head12,
+        retry,
+      };
+    };
+    const droppedConflictDecision = (): LaneRunDecision => {
+      // (a) CI failed: keep the exact path of 'dropped-fixable' today.
+      if (facts.ci === 'failed' && !laneRunRoundsLeft(record.round, fixRoundLimit)) {
+        return enter('watching-ci');
+      }
+      if (facts.ci === 'failed') {
+        return afterFailure(record.round, 'ci');
+      }
+      // (b) PR head moved off the lane head and no carry covers the move.
+      if (laneRunPrHeadMovedOf(facts) && !premergeCarryMatches(facts.premergeCarry, facts.headSha, facts.pr?.headSha)) {
+        return park('branch-behind', null);
+      }
+      // (c) A repeat is due.
+      if (typeof facts.mergeEnqueueRetry === 'number') {
+        return enqueueAct(facts.mergeEnqueueRetry);
+      }
+      // (d) All repeats used.
+      if (facts.mergeEnqueueRetry === 'used-up') {
+        return park('step-refused', 'merge-enqueue');
+      }
+      // (e) Park with the conflict cause.
+      return { kind: 'park', reason: 'branch-behind', qualifier: null, parkedFrom: facts.state, detail: PR_MERGE_CONFLICT };
+    };
     // KS7b: the merge is the daemon queue's. A drop maps back to the run
     // here; an unknown queue state is read as a wait by the reconcile and
     // never as a merge (only a merged PR enters `merged`).
@@ -1903,6 +1947,7 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
         // The queue merged the head but the forge read does not say so yet.
         return WAIT_FACTS_INCONSISTENT;
       case 'dropped-conflict':
+        return droppedConflictDecision();
       case 'dropped-fixable':
         // CB25: a drop for failed checks with the head's CI read failed is the CI failure: no rounds
         // left parks `ci-failed-no-rounds`, the clear reason.
@@ -1919,23 +1964,7 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
       default:
         break;
     }
-    const attempt = facts.attempt;
-    if (attempt === null || facts.head12 === null) {
-      return WAIT_FACTS_INCONSISTENT;
-    }
-    const enqueueKey = laneRunMergeEnqueueKey(record.runId, record.round, facts.head12);
-    if (!enqueueKey.ok) {
-      return WAIT_FACTS_INCONSISTENT;
-    }
-    return {
-      kind: 'act',
-      step: 'merge-enqueue',
-      key: enqueueKey.key,
-      round: record.round,
-      seatIndex: attempt.seatIndex,
-      head12: facts.head12,
-      retry: null,
-    };
+    return enqueueAct(null);
   };
 
   return {

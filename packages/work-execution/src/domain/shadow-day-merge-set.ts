@@ -355,7 +355,9 @@ function shellSet(events: readonly ShellTrainEvent[], day: string, start: number
     }
     // A merge into a chain/<name> branch is left out of the comparison
     // entirely: not an item, not counted, and never recorded as excluded.
-    if (event.detailCode === 'chain-base') {
+    // A chain-base line missing its pull request cannot be identified as a
+    // whole chain-branch merge, so it stays in the comparison.
+    if (event.detailCode === 'chain-base' && event.pullRequest !== null) {
       continue;
     }
     if (excludeBatchMerges && (event.detailCode === 'batch-member' || (event.pullRequest !== null && batchPullRequests.has(event.pullRequest)))) {
@@ -900,7 +902,9 @@ function hasExactOwnKeys(record: Record<string, unknown>, keys: readonly string[
  * certification streak: every non-batch shell merge on day D whose fleet
  * `would-merge` row matches and whose conducted run conforms on every S6
  * rule, judged per run with NO aggregate floor. Tier 2 runs count both in
- * `countedRuns` and `countedTier2`.
+ * `countedRuns` and `countedTier2`. A merge without a conducted run neither
+ * counts nor breaks the day. The caller must pass every run of the day or
+ * refuse, because a run that is left out cannot be seen here.
  *
  * The input is read through `snapshotPlainDataRecord` (which already refuses
  * `__proto__`; `constructor` and `prototype` own keys are refused here), so
@@ -983,13 +987,10 @@ function judgeCountedRunsForDay(input: unknown): CountedRunsForDayResult {
   const end = dayStart + DAY_MS + SHADOW_DAY_BOUNDARY_GRACE_MS;
 
   // A merged shell event without a head or without a pull request can never
-  // pair with a conducted run; refuse before the set walk runs. A chain-base
-  // merge is left out of the comparison entirely, so its missing pair fields
-  // cannot refuse the day.
+  // pair with a conducted run; refuse before the set walk runs.
   for (const event of shellEvents) {
     if (
       event.kind === 'result' && event.outcome === 'merged' && inWindow(event.atIso, start, end)
-      && event.detailCode !== 'chain-base'
       && (event.headOid === null || event.pullRequest === null)
     ) {
       return { ok: false, reason: 'unpaired-log' };
@@ -1062,15 +1063,16 @@ function judgeCountedRunsForDay(input: unknown): CountedRunsForDayResult {
   const matched: { readonly run: ShadowConformanceRun; readonly merge: ShadowShellMerge }[] = [];
   const seenPairings = new Set<string>();
   const pairingCounts = new Map<string, number>();
-  // Every same-day shell merge pairs with the day's single conducted run for
-  // its pull request, and every pair is evaluated below: a later merge can
-  // still yield an unknown verdict (for example an unlinked head with
-  // incomplete head-move data), which must refuse the day rather than be
-  // silently skipped by an earlier conforming pairing.
+  // Every same-day shell merge that has a conducted run pairs with the day's
+  // single conducted run for its pull request, and every pair is evaluated
+  // below: a later merge can still yield an unknown verdict (for example an
+  // unlinked head with incomplete head-move data), which must refuse the day
+  // rather than be silently skipped by an earlier conforming pairing. A merge
+  // without a conducted run neither counts nor breaks the day.
   for (const item of shellItems.items) {
     if (!inDay(item.atIso, day)) continue;
     const ids = runIdsByPullRequest.get(item.pullRequest);
-    if (ids === undefined) return { ok: false, reason: 'unpaired-log' };
+    if (ids === undefined) continue;
     if (ids.size > 1) return { ok: false, reason: 'pull-request-has-several-runs' };
     const [only] = ids;
     const run = runsByRunId.get(only);
