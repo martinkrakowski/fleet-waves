@@ -17,7 +17,7 @@ import {
   toNodeListener,
   type EventHandler,
 } from "h3";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   KillallHaltMarkerAdapter,
   KillallTrainPauseAdapter,
@@ -853,6 +853,27 @@ describe("POST /v1/killall", () => {
       await liftAndHaltAgain("2099-01-01T00:00:01.000Z");
     });
     expect(replaced).toMatchObject({ marker: "halted", ...notConfirmed });
+  });
+
+  it("does not confirm a later halt set between the held-record check and the marker read", async () => {
+    const originalRead = KillallHaltMarkerAdapter.prototype.read;
+    const read = vi
+      .spyOn(KillallHaltMarkerAdapter.prototype, "read")
+      .mockImplementation(async function (this: KillallHaltMarkerAdapter) {
+        const outcome = await originalRead.call(this);
+        await liftAndHaltAgain("2099-01-01T00:00:01.000Z");
+        return outcome;
+      });
+    try {
+      const result = await haltWhile(async () => undefined);
+      expect(result).toMatchObject({
+        marker: "halted",
+        confirmed: false,
+        unconfirmedReason: "not-confirmed",
+      });
+    } finally {
+      read.mockRestore();
+    }
   });
 
   it("refuses a report with an id that is not a plain name", async () => {

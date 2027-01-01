@@ -861,7 +861,15 @@ async function killallReportOutcome(
       unconfirmedReason: "halted-at-mismatch",
     };
   }
-  if (!killallStopReportConfirmed(report, haltedAtIso) || !(await haltStillStands())) {
+  if (!killallStopReportConfirmed(report, haltedAtIso)) {
+    return {
+      marker: await readStoredMarker(),
+      report,
+      confirmed: false,
+      unconfirmedReason: "not-confirmed",
+    };
+  }
+  if (!(await haltStillStands())) {
     return {
       marker: await readStoredMarker(),
       report,
@@ -870,7 +878,10 @@ async function killallReportOutcome(
     };
   }
   const marker = await readStoredMarker();
-  if (marker !== "halted") {
+  // The marker read and the held-record check are separate reads. Check the
+  // held identity again after the marker read: a lift and re-halt between the
+  // two reads names another halt and cannot confirm this report.
+  if (marker !== "halted" || !(await haltStillStands())) {
     return { marker, report, confirmed: false, unconfirmedReason: "not-confirmed" };
   }
   return { marker, report, confirmed: true, unconfirmedReason: null };
