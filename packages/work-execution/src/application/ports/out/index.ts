@@ -107,6 +107,7 @@ export * from "./LaneUsageLogPort.out-port.js";
 export * from "./LegacyDriverProbePort.out-port.js";
 export * from "./LegacyTrainStateReadPort.out-port.js";
 export * from "./LifecycleOperationRepositoryPort.out-port.js";
+export * from "./MainHistoryReadPort.out-port.js";
 export * from "./MergeForgeActionPort.out-port.js";
 export * from "./MergeGrantPort.out-port.js";
 export * from "./MergeNotificationPort.out-port.js";
