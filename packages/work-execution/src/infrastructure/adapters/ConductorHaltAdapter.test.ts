@@ -675,7 +675,8 @@ describe('ConductorHaltAdapter and the changes of the marker beside it', () => {
     }));
     await fs.writeFile(historyPath(), JSON.stringify(many));
     expect(await adapter.readHistory()).toEqual({ outcome: 'unreadable' });
-    await fs.writeFile(historyPath(), `["${'x'.repeat(128 * 1024)}"]`);
+    const padded = `[${' '.repeat(128 * 1024)}${JSON.stringify(HALTED_RECORD)}]`;
+    await fs.writeFile(historyPath(), padded);
     expect(await adapter.readHistory()).toEqual({ outcome: 'unreadable' });
     await fs.rm(historyPath(), { force: true });
     await fs.symlink(path.join(tempDir, 'nowhere'), historyPath());
@@ -686,10 +687,17 @@ describe('ConductorHaltAdapter and the changes of the marker beside it', () => {
     expect(await fs.readdir(path.join(tempDir, 'quarantine')).catch(() => [])).toEqual([]);
   });
 
-  it('replaces an unreadable list with the marker that changed and the change itself', async () => {
-    await fs.writeFile(historyPath(), 'not a list at all');
+  it('replaces an unreadable list with the previous marker and the change itself', async () => {
     const adapter = new ConductorHaltAdapter({ stateDir: tempDir });
     await adapter.set({ halted: true, nowIso: NOW });
-    expect(await adapter.readHistory()).toEqual({ outcome: 'read', records: [HALTED_RECORD] });
+    await fs.writeFile(historyPath(), 'not a list at all');
+    expect(await adapter.liftIfChangedAt({ expectedChangedAtIso: NOW, nowIso: LATER })).toEqual({
+      outcome: 'lifted',
+      record: LIFTED_RECORD,
+    });
+    expect(await adapter.readHistory()).toEqual({
+      outcome: 'read',
+      records: [HALTED_RECORD, LIFTED_RECORD],
+    });
   });
 });
