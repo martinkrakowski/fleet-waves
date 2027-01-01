@@ -3,10 +3,12 @@
 // `GET /v1/board` / `GET /v1/board/lane` defensively and returns only the
 // fields named in the work order; everything else is dropped, also when a
 // newer API sends more. Wrong types become null (never coerced) or leave the
-// list; enum fields accept only the domain's tokens. Never returned: the
-// `path` of a `shared-file` or `brief` subject, `summary`, `clearedByText`,
-// pull request titles, `scope`, `packages`, `seat`, badges, owner items,
-// `policy` and the wait `tree`. These functions never throw.
+// list; enum fields accept only the domain's tokens. A refusal keeps the code
+// of its own route and its reason; a lane ref is read only from ids that
+// cannot name a path. Never returned: the `path` of a `shared-file` or `brief`
+// subject, `summary`, `clearedByText`, pull request titles, `scope`,
+// `packages`, `seat`, badges, owner items, `policy` and the wait `tree`.
+// These functions never throw.
 import { Buffer } from "node:buffer";
 import { MAX_RESULT_BYTES } from "./envelope.js";
 
@@ -50,6 +52,12 @@ const VERDICTS = ["blocked", "unchecked-only", "ready"];
 const NO_WAITS = ["started", "done", "dropped", "deferred"];
 const CHAIN_HEADS = [
   "started", "waiting-on-owner", "blocked-by-resource", "unchecked-only", "dropped", "unresolved", "cycle", "cap",
+];
+/** The board read's own refusal codes; any other code is not one of this route's. */
+const BOARD_REFUSAL_CODES = ["invalid-request", "clock", "invalid-policy", "unreadable-facts"];
+/** The lane read's own refusal codes; any other code is not one of this route's. */
+const LANE_REFUSAL_CODES = [
+  "invalid-request", "malformed-ref", "short-label-ref", "ambiguous-ref", "invalid-board",
 ];
 
 function asString(value: unknown): string | null {
@@ -99,21 +107,39 @@ function readList<T>(value: unknown, max: number, map: (entry: unknown) => T | n
   return { items, cut: list.length > max };
 }
 
-/** The text of a lane ref: `<projectId>/<planId>/<laneId>` or `wo:<workOrderId>`; anything else is null. */
+/**
+ * One id of a lane reference: plain text that cannot name a path. A reference
+ * is built from these ids, so an id with a separator, whitespace or a
+ * traversal is never echoed. `forbidTraversal` is the domain's own rule: a
+ * plan id and a project id may not carry `..`, a work-order id may.
+ */
+function asRefId(value: unknown, forbidTraversal: boolean): string | null {
+  if (typeof value !== "string" || value.length === 0 || value.length > MAX_TEXT_CHARS) return null;
+  if (value.includes("/") || value.includes("\\") || /\s/.test(value)) return null;
+  if (forbidTraversal && value.includes("..")) return null;
+  return value;
+}
+
+/**
+ * The text of a lane ref: `<projectId>/<planId>/<laneId>` or `wo:<workOrderId>`;
+ * anything else is null. Every id of the ref is checked, the work order's
+ * project id included, so a malformed ref never becomes path-shaped text.
+ */
 function refText(value: unknown): string | null {
   const ref = asRecord(value);
   if (ref === null) return null;
   if (ref.kind === "plan") {
-    const projectId = asString(ref.projectId);
-    const planId = asString(ref.planId);
-    const laneId = asString(ref.laneId);
+    const projectId = asRefId(ref.projectId, true);
+    const planId = asRefId(ref.planId, true);
+    const laneId = asRefId(ref.laneId, true);
     if (projectId === null || planId === null || laneId === null) return null;
     const text = `${projectId}/${planId}/${laneId}`;
     return text.length > MAX_TEXT_CHARS ? null : text;
   }
   if (ref.kind === "work-order") {
-    const workOrderId = asString(ref.workOrderId);
-    if (workOrderId === null) return null;
+    const projectId = asRefId(ref.projectId, true);
+    const workOrderId = asRefId(ref.workOrderId, false);
+    if (projectId === null || workOrderId === null) return null;
     const text = `wo:${workOrderId}`;
     return text.length > MAX_TEXT_CHARS ? null : text;
   }
@@ -332,15 +358,20 @@ export type WorkBoardProjection =
 
 const PROJECTED_PLACEMENTS = new Set(["waiting", "in-flight", "queued"]);
 
-function refusal(value: unknown): RefusedProjection | null {
+/**
+ * The answer of a refusal: its code and its reason, and nothing else. The
+ * code is one of the route's own codes; any other text (a code of the other
+ * route, a newer token, a server path) is not echoed.
+ */
+function refusal(value: unknown, codes: readonly string[]): RefusedProjection | null {
   const record = asRecord(value);
   if (record?.outcome !== "refused") return null;
-  return { outcome: "refused", code: asString(record.code), reason: asString(record.reason) };
+  return { outcome: "refused", code: asEnum(record.code, codes), reason: asString(record.reason) };
 }
 
 /** Project the `GET /v1/board` result. */
 export function projectWorkBoard(result: unknown): WorkBoardProjection {
-  const refused = refusal(result);
+  const refused = refusal(result, BOARD_REFUSAL_CODES);
   if (refused !== null) return refused;
   const record = asRecord(result);
   const board = asRecord(record?.board);
@@ -410,7 +441,7 @@ export type BoardLaneProjection =
 
 /** Project the `GET /v1/board/lane` result. */
 export function projectBoardLane(result: unknown): BoardLaneProjection {
-  const refused = refusal(result);
+  const refused = refusal(result, LANE_REFUSAL_CODES);
   if (refused !== null) return refused;
   const record = asRecord(result);
   const view = asRecord(record?.boardLane);

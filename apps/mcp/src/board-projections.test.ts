@@ -41,7 +41,7 @@ function clearedBy(kind: string): Record<string, unknown> {
 function guard(subject: Record<string, unknown>, kind = "done"): Record<string, unknown> {
   return {
     reason: "package-occupied", state: "blocked", subject, clearedBy: clearedBy(kind),
-    clearedByText: M, sources: [reading()], unreadBeside: [notRead()],
+    clearedByText: M, sources: [reading()], unreadBeside: ["plans", "attempts"],
   };
 }
 const LANE_GUARD = guard({ kind: "lane", lane: glance(HELD, "lane-Z", "in-flight") });
@@ -169,16 +169,115 @@ function readLane(result: unknown): Extract<BoardLaneProjection, { outcome: "rea
 }
 const projectCard = (value: unknown) => readBoard(boardResult({ lanes: [value], sources: [] })).cards[0];
 
-function markCardDropped(value: Record<string, unknown>): void {
-  for (const field of ["scope", "packages", "started", "done", "waitingOn", "notRead", "reviewCounts", "waitsOn", "summary"]) {
-    set(value, field, { marker: M });
+/** The marker in one dropped field; the kept fields of the same record stay real. */
+function markDropped(target: unknown, field: string, value: unknown = M): void {
+  if (typeof target !== "object" || target === null) return;
+  set(target as Record<string, unknown>, field, value);
+}
+
+/**
+ * Every dropped value of a nested lane glance carries the marker; its ref text
+ * stays real. The label and the column of an unblocks entry are kept, so this
+ * never touches one.
+ */
+function markGlanceDropped(glance: unknown): void {
+  markDropped(glance, "label");
+  markDropped(glance, "column");
+  markDropped(glance, "step");
+  markDropped(glance, "pr", { repository: M, number: 5, state: M, asOfIso: M, stale: M });
+  markDropped(glance, "declared", { atIso: M, lapsed: M });
+  markDropped(glance, "waitingOn", { itemId: M, itemKind: M, subject: M });
+}
+
+/** The id a subject kind keeps; every other id of the subject is dropped. */
+const KEPT_SUBJECT_IDS: Record<string, string> = {
+  package: "name", "owner-item": "itemId", "plan-decision": "decisionId", plan: "planId",
+};
+
+/** Every dropped value of a wait subject carries the marker; its kept id stays real. */
+function markSubjectDropped(subject: unknown): void {
+  if (typeof subject !== "object" || subject === null) return;
+  const value = subject as Record<string, unknown>;
+  const kept = KEPT_SUBJECT_IDS[String(value.kind)];
+  const ids = ["name", "itemId", "decisionId", "planId", "projectId", "itemKind", "subject", "sinceIso",
+    "role", "held", "cap", "budget", "sha256", "readAtIso", "lastFailedAtIso"];
+  for (const field of ids) {
+    if (field !== kept) markDropped(value, field);
   }
-  set(value, "ref", { kind: "plan", projectId: M, planId: M, laneId: M });
-  set(value, "planStatus", M);
-  set(value, "step", { kind: "run", runId: M, note: M });
-  set(value, "stepText", M);
-  set(value, "seat", { role: M, model: M, source: M });
-  set(value, "badges", [{ kind: M, note: M }]);
+  markDropped(value, "path", P);
+  markGlanceDropped(value.lane);
+  markGlanceDropped(value.heldBy);
+}
+
+/** Every dropped value of a wait guard carries the marker; its kept fields stay real. */
+function markGuardDropped(guard: unknown): void {
+  if (typeof guard !== "object" || guard === null) return;
+  const value = guard as Record<string, unknown>;
+  markDropped(value, "clearedByText");
+  markDropped(value, "sources", [{ source: M, repository: M, readAtIso: M, status: M, reason: M }]);
+  markDropped(value, "unreadBeside", [M]);
+  const clearedBy = value.clearedBy;
+  markDropped(clearedBy, "subject", { kind: "plan", projectId: M, planId: M, laneId: M });
+  markDropped(clearedBy, "lane", { kind: "work-order", projectId: M, workOrderId: M });
+  markDropped(clearedBy, "what");
+  markDropped(clearedBy, "itemId");
+  markDropped(clearedBy, "source");
+  markSubjectDropped(value.subject);
+}
+
+/** Every dropped value of a pull request carries the marker; its kept fields stay real. */
+function markPullRequestDropped(pr: unknown): void {
+  markDropped(pr, "source");
+  markDropped(pr, "asOfIso");
+  markDropped(pr, "title");
+}
+
+/** Every dropped value of a wait chain carries the marker; its kept fields stay real. */
+function markChainDropped(chain: unknown): void {
+  if (typeof chain !== "object" || chain === null) return;
+  const value = chain as Record<string, unknown>;
+  markDropped(value, "note");
+  const head = value.head;
+  markDropped(head, "reason");
+  markDropped(head, "subject", { marker: M });
+  markDropped(head, "note");
+  markDropped(head, "itemId");
+  for (const step of value.lanes as unknown[]) {
+    markDropped(step, "via");
+    markDropped(step, "ownerAction");
+    markDropped(step, "otherBlockedDependencies");
+    markDropped(step, "note");
+    markGlanceDropped((step as Record<string, unknown>).lane);
+  }
+}
+
+/** Every dropped value of an unblocked lane carries the marker; its kept fields stay real. */
+function markUnblockDropped(unblock: unknown): void {
+  markDropped(unblock, "step");
+  markDropped(unblock, "pr", { repository: M, number: 5, state: M, asOfIso: M, stale: M });
+  markDropped(unblock, "declared", { atIso: M, lapsed: M });
+  markDropped(unblock, "waitingOn", { itemId: M, itemKind: M, subject: M });
+}
+
+/** Every dropped value of a card carries the marker; its kept fields stay real. */
+function markCardDropped(value: Record<string, unknown>): void {
+  markDropped(value, "scope");
+  markDropped(value, "packages", [M]);
+  markDropped(value, "started");
+  markDropped(value, "done", { marker: M });
+  markDropped(value, "waitingOn", [{ marker: M }]);
+  markDropped(value, "notRead", [{ marker: M }]);
+  markDropped(value, "reviewCounts", { marker: M });
+  markDropped(value, "waitsOn", [{ marker: M }]);
+  markDropped(value, "summary");
+  markDropped(value, "ref", { kind: "plan", projectId: M, planId: M, laneId: M });
+  markDropped(value, "planStatus");
+  markDropped(value, "step", { kind: "run", runId: M, state: M, round: M, parkReason: M, baseBranch: M });
+  markDropped(value, "stepText");
+  markDropped(value, "seat", { role: M, model: M, source: M });
+  markDropped(value, "badges", [{ kind: M, note: M }]);
+  for (const pr of value.pullRequests as Record<string, unknown>[]) markPullRequestDropped(pr);
+  markGuardDropped(value.firstBlocker);
 }
 
 describe("work board and board lane projections", () => {
@@ -211,20 +310,30 @@ describe("work board and board lane projections", () => {
     set(boardInput.board, "policy", { marker: M });
     set(boardInput.board, "doneCutoffIso", M);
     set(boardInput.board, "ownerItems", [{ marker: M }]);
-    set(boardInput.board.sources[0] as object, "readAtIso", M);
-    set((boardInput.board.columns.done as Record<string, unknown>), "notRead", [{ marker: M }]);
-    markCardDropped(boardInput.board.lanes[1] as Record<string, unknown>);
+    for (const lane of boardInput.board.lanes as Record<string, unknown>[]) markCardDropped(lane);
+    for (const column of ["done", "waiting", "inFlight", "queued"]) {
+      const value = (boardInput.board.columns as Record<string, unknown>)[column] as Record<string, unknown>;
+      set(value, "entries", [{ marker: M }]);
+      set(value, "keys", [M]);
+      set(value, "notRead", [{ marker: M }]);
+    }
     const laneInput = clone(LANE_READ);
     set(laneInput.boardLane, "lane", { marker: M });
     markCardDropped(laneInput.boardLane.card);
     const waits = laneInput.boardLane.waits as unknown as Record<string, unknown>;
     set(waits, "lane", { marker: M });
+    set(waits, "summary", M);
+    set(waits, "counts", { blocked: M, unknown: M, clear: M });
     set(waits, "sources", [{ marker: M }]);
-    set((waits.guards as Record<string, unknown>[])[0], "sources", [{ marker: M }]);
-    set((waits.guards as Record<string, unknown>[])[0], "unreadBeside", [{ marker: M }]);
-    const chain = (waits.chains as Record<string, unknown>[])[0];
-    set(chain, "head", { kind: "blocked-by-resource", reason: P, marker: M });
-    set((laneInput.boardLane.unblocks as Record<string, unknown>[])[0], "pr", { marker: M });
+    set(waits, "tree", { marker: M });
+    markGuardDropped(waits.firstBlocker);
+    for (const guard of waits.guards as Record<string, unknown>[]) {
+      // A file-path subject stands in here: its path must never appear either.
+      set(guard, "subject", { kind: "shared-file", path: P, heldBy: glance(HELD, "lane-Z", "in-flight") });
+      markGuardDropped(guard);
+    }
+    for (const chain of waits.chains as Record<string, unknown>[]) markChainDropped(chain);
+    for (const unblock of laneInput.boardLane.unblocks as Record<string, unknown>[]) markUnblockDropped(unblock);
     const text = JSON.stringify(projectWorkBoard(boardInput)) + JSON.stringify(projectBoardLane(laneInput));
     expect(text).not.toContain(M);
     expect(text).not.toContain(P);
@@ -250,6 +359,28 @@ describe("work board and board lane projections", () => {
     }
   });
 
+  it("refuses a lane ref whose ids could name a path", () => {
+    const unusable: unknown[] = [
+      { kind: "plan", projectId: "proj-1", planId: "plan-1", laneId: "/srv/secrets" },
+      { kind: "plan", projectId: "proj/../etc", planId: "plan-1", laneId: "lane-A" },
+      { kind: "plan", projectId: "proj-1", planId: "plan 1", laneId: "lane-A" },
+      { kind: "plan", projectId: "proj-1", planId: "plan-1", laneId: "lane..A" },
+      { kind: "plan", projectId: "proj-1", planId: "plan-1" },
+      { kind: "work-order", projectId: "proj-1", workOrderId: "wo/77" },
+      { kind: "work-order", projectId: "proj-1", workOrderId: "../wo-77" },
+      { kind: "work-order", workOrderId: "wo-77" },
+      { kind: "work-order", projectId: "", workOrderId: "wo-77" },
+    ];
+    for (const ref of unusable) {
+      const subject = { kind: "lane", lane: glance(ref, "lane-Z", "in-flight") };
+      expect(projectCard({ ...clone(smallCard(0)), firstBlocker: guard(subject) }).firstBlocker?.subject.lane).toBeNull();
+      expect(readLane(laneResult({ unblocks: [glance(ref, "lane-Q", "waiting")] })).unblocks[0]?.ref).toBeNull();
+    }
+    // A work-order id may carry dots, as a work-order id of the domain does.
+    const dotted = { kind: "work-order", projectId: "proj-1", workOrderId: "wo.1..2" };
+    expect(readLane(laneResult({ unblocks: [glance(dotted, "lane-Q", "waiting")] })).unblocks[0]?.ref).toBe("wo:wo.1..2");
+  });
+
   it("keeps the code and the reason of a refusal", () => {
     const refusal = { outcome: "refused", code: "invalid-request", reason: "the request is not a plain record", candidates: [M] };
     const kept = { outcome: "refused", code: "invalid-request", reason: "the request is not a plain record" };
@@ -257,6 +388,25 @@ describe("work board and board lane projections", () => {
     expect(projectBoardLane(clone(refusal))).toEqual(kept);
     for (const project of [projectWorkBoard, projectBoardLane]) {
       expect(project({ outcome: "refused", code: 42, reason: [] })).toEqual({ outcome: "refused", code: null, reason: null });
+    }
+  });
+
+  it("keeps only a refusal code of the route that refused", () => {
+    const boardCodes = ["invalid-request", "clock", "invalid-policy", "unreadable-facts"];
+    const laneCodes = ["invalid-request", "malformed-ref", "short-label-ref", "ambiguous-ref", "invalid-board"];
+    for (const code of boardCodes) {
+      expect(projectWorkBoard({ outcome: "refused", code, reason: "text" })).toEqual({ outcome: "refused", code, reason: "text" });
+    }
+    for (const code of laneCodes) {
+      expect(projectBoardLane({ outcome: "refused", code, reason: "text" })).toEqual({ outcome: "refused", code, reason: "text" });
+    }
+    // A code of the other route, an unknown token and a path are never echoed.
+    const foreign = ["not-a-code", P, 42];
+    for (const code of [...laneCodes.filter((code) => code !== "invalid-request"), ...foreign]) {
+      expect(projectWorkBoard({ outcome: "refused", code, reason: "text" })).toEqual({ outcome: "refused", code: null, reason: "text" });
+    }
+    for (const code of [...boardCodes.filter((code) => code !== "invalid-request"), ...foreign]) {
+      expect(projectBoardLane({ outcome: "refused", code, reason: "text" })).toEqual({ outcome: "refused", code: null, reason: "text" });
     }
   });
 
@@ -305,7 +455,11 @@ describe("work board and board lane projections", () => {
     expect(readBoard(boardResult({ complete: "yes" })).complete).toBeNull();
     expect(readBoard(boardResult({ sources: "nope" })).sources).toEqual([]);
     expect(readBoard(boardResult({ sources: [42] })).sources).toEqual([]);
-    expect(readBoard(boardResult({ sources: [{ source: P, repository: 1, status: "ok", reason: "free" }] })).sources)
+    expect(readBoard(boardResult({ sources: [{ source: 42, repository: 1, status: true, reason: [] }] })).sources)
+      .toEqual([{ source: null, repository: null, status: null, reason: null }]);
+    expect(readBoard(boardResult({ sources: [{ source: "plans-and-more", repository: "repo-1", status: "maybe", reason: "because" }] })).sources)
+      .toEqual([{ source: null, repository: "repo-1", status: null, reason: null }]);
+    expect(readLane(laneResult({ sources: [{ source: {}, repository: [], status: 1, reason: false }] })).sources)
       .toEqual([{ source: null, repository: null, status: null, reason: null }]);
     expect(readBoard(boardResult({ columns: [] })).columns).toEqual({ done: 0, doneHidden: null, waiting: 0, inFlight: 0, queued: 0 });
     expect(readBoard(boardResult({ columns: { done: { entries: "nope", hiddenByWindow: -1 }, waiting: 2, inFlight: {}, queued: null } })).columns)
@@ -400,7 +554,7 @@ describe("work board and board lane projections", () => {
   it("200 cards stay below 256 KiB as printed text", () => {
     const cards = Array.from({ length: 200 }, (_, i) => ({
       ...smallCard(i),
-      workOrderIds: [`wo-${String(i).padStart(3, "0")}-${"w".repeat(30)}`],
+      workOrderIds: [`wo-${String(i).padStart(3, "0")}-${"w".repeat(33)}`],
       pullRequests: [{ repository: "repo-1", number: i + 1, state: "open", ciState: "passed", stale: false }],
       firstBlocker: clone(LANE_GUARD),
     }));
