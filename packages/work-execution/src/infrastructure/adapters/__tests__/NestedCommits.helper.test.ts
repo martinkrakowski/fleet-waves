@@ -8,6 +8,7 @@ import * as path from 'node:path';
 import { promisify } from 'node:util';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 
+import { CLONE_GIT_CONFIG_PINS } from '../GitClonePinning.helper.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import { decodeNestedCommitsOutput, readNestedCommits } from '../NestedCommits.helper.js';
 
@@ -145,6 +146,54 @@ describe('readNestedCommits', { timeout: 120_000 }, () => {
     expect(
       await answerFor(cloned, async (repo) => {
         await onRemote(repo);
+        await commit(repo);
+      }),
+    ).toBe('unknown');
+  });
+
+  it('answers unknown for a local branch that is a symbolic reference, with and without a commit of its own', async () => {
+    // A commit on a symbolic local branch moves the reference it names, so it
+    // can look published even though it is new.
+    // A clean clone with ordinary branches holds no commit of its own.
+    expect(await answerFor(cloned)).toBe('none');
+    const viaRemote = async (repo: string): Promise<void> => {
+      await git(repo, ['symbolic-ref', 'refs/heads/side', 'refs/remotes/origin/main']);
+      await git(repo, ['checkout', '-q', 'side']);
+      await commit(repo);
+      await git(repo, ['checkout', '-q', 'main']);
+    };
+    expect(
+      await answerFor(cloned, async (repo) => {
+        await viaRemote(repo);
+        expect(await git(repo, ['log', '--format=%H', 'side', '--not', '--remotes'])).toBe('');
+      }),
+    ).toBe('unknown');
+
+    const viaChain = async (repo: string): Promise<void> => {
+      await git(repo, ['symbolic-ref', 'refs/heads/other', 'refs/remotes/origin/main']);
+      await git(repo, ['symbolic-ref', 'refs/heads/side', 'refs/heads/other']);
+      await git(repo, ['checkout', '-q', 'side']);
+      await commit(repo);
+      await git(repo, ['checkout', '-q', 'main']);
+    };
+    expect(
+      await answerFor(cloned, async (repo) => {
+        await viaChain(repo);
+        expect(await git(repo, ['log', '--format=%H', 'side', '--not', '--remotes'])).toBe('');
+      }),
+    ).toBe('unknown');
+
+    // A symbolic local branch with no commit of its own.
+    expect(
+      await answerFor(cloned, async (repo) => {
+        await git(repo, ['symbolic-ref', 'refs/heads/side', 'refs/heads/main']);
+      }),
+    ).toBe('unknown');
+
+    // The checked-out branch itself is symbolic, and HEAD follows the chain.
+    expect(
+      await answerFor(cloned, async (repo) => {
+        await git(repo, ['symbolic-ref', 'refs/heads/main', 'refs/remotes/origin/main']);
         await commit(repo);
       }),
     ).toBe('unknown');
@@ -417,23 +466,61 @@ describe('readNestedCommits', { timeout: 120_000 }, () => {
 
   it('passes the pinned settings to every git command of the probe', async () => {
     const root = await scratch();
-    await cloned(root);
+    const clone = await cloned(root);
+    await commit(clone);
+    const bin = path.join(await scratch(), 'bin');
+    const calls = path.join(await scratch(), 'git-calls');
+    await fs.mkdir(bin);
+    await fs.writeFile(calls, '');
+    await fs.writeFile(
+      path.join(bin, 'git'),
+      '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$FLEET_NESTED_TEST_CALLS"\nPATH="$FLEET_NESTED_TEST_PATH"\nexport PATH\nexec git "$@"\n',
+      { mode: 0o755 },
+    );
+
+    const originalPath = process.env['PATH'] ?? '';
     let argv: readonly string[] | undefined;
     const recording: CommandExecutorPort = {
       run: (command, options) => {
         argv = command;
-        return executor.run(command, options);
+        return executor.run(command, {
+          ...options,
+          env: {
+            PATH: `${bin}${path.delimiter}${originalPath}`,
+            FLEET_NESTED_TEST_PATH: originalPath,
+            FLEET_NESTED_TEST_CALLS: calls,
+          },
+        });
       },
     };
-    expect(await readNestedCommits(recording, root)).toBe('none');
+    expect(await readNestedCommits(recording, root)).toBe('present');
     expect(argv).toBeDefined();
     const gitIndex = argv?.lastIndexOf('git') ?? -1;
     expect(gitIndex).toBeGreaterThan(0);
-    expect(argv?.slice(gitIndex + 1, gitIndex + 8)).toEqual([
+    // The shared pins come from their one list, whose own test spells them out; the settings of the probe are text here.
+    const pinned = [
       '--no-optional-locks',
-      '-c', 'core.hooksPath=/dev/null',
-      '-c', 'core.fsmonitor=false',
-      '-c', 'core.sshCommand=ssh',
+      ...CLONE_GIT_CONFIG_PINS,
+      '-c', 'protocol.allow=never',
+      '-c', 'core.commitGraph=false',
+      '-c', 'core.multiPackIndex=false',
+    ];
+    expect(argv?.slice(gitIndex + 1)).toEqual(pinned);
+
+    const prefix = `${pinned.join(' ')} --git-dir=`;
+    const lines = (await fs.readFile(calls, 'utf8')).trimEnd().split('\n');
+    expect(lines.length).toBe(7);
+    expect(lines.map((line) => {
+      expect(line.startsWith(prefix)).toBe(true);
+      return /^\S+ (\S+)/.exec(line.slice(prefix.length))?.[1];
+    })).toEqual([
+      'count-objects',
+      'for-each-ref',
+      'symbolic-ref',
+      'rev-parse',
+      'cat-file',
+      'rev-list',
+      'rev-list',
     ]);
   });
 

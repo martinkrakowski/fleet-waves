@@ -292,7 +292,7 @@ describe('WorkUnitFactsAdapter', () => {
     const facts = factsOf(await instance.readFacts());
 
     expect(calls).toEqual([
-      ['git', 'log', '--first-parent', '--format=%s', '-n', '1000', 'origin/main'],
+      ['git', 'log', '--no-show-signature', '--first-parent', '--format=%s', '-n', '1000', 'origin/main'],
     ]);
     expect(facts.mergedEvidence).toEqual([
       { unitId: 'unit-alpha', source: 'commit' },

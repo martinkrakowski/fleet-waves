@@ -755,6 +755,11 @@ export function buildLiveConductorDriver(
       ? {}
       : { ciFailureDetails: instrumentPort(conductor.ciFailureDetails, passRecorder, { '*': 'pr-ops' }) }),
     ciFixRounds: policy.ciFixRounds,
+    // The brief of a CI-fix round names the merged tree its checks ran on; off unless the operator host sets
+    // `FLEET_CI_FIX_MERGED_TREE=1`.
+    ...(process.env['FLEET_CI_FIX_MERGED_TREE'] === '1'
+      ? { pullRequestMerge: instrumentPort(execution.workspace, passRecorder, { '*': 'remote-probe' }) }
+      : {}),
     // The single rerun of a run's failed CI jobs (policy.conductor.ciRerunFailedOnce); off unless the setting is on.
     ciRerunFailedOnce: policy.ciRerunFailedOnce,
     maxSeatParks: policy.maxSeatParks,

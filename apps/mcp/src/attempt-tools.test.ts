@@ -704,7 +704,7 @@ describe("fleet seat read tools", () => {
   });
 });
 
-describe("new read tool names", () => {
+describe("tool names", () => {
   it("are present in FLEET_TOOL_NAMES in order", () => {
     expect([...FLEET_TOOL_NAMES]).toEqual([
       "fleet_coordination",
