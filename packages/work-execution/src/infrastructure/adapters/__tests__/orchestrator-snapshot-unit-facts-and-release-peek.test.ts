@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
 import type { ReleaseOpenOperationPeek } from '../../../application/ports/out/ReleaseStorePort.out-port.js';
 import type { WorkOrderRecord } from '../../../domain/execution-records.js';
@@ -113,21 +113,31 @@ function approvedOrderOf(
   };
 }
 
-/** Flush pending microtasks while fake timers are active. */
-/** Taken before any test fakes the timers. */
-const realSetTimeout = globalThis.setTimeout;
+type AwaitedCallStandIn<A extends unknown[], R> = Mock<(...args: A) => R> & {
+  readonly whenCalled: Promise<void>;
+};
 
 /**
- * Let real file reads finish until the stand-in was called; the fake clock stays where it is. A
- * fixed number of turns is not enough on a busy host.
+ * A `vi.fn` stand-in that also carries a promise resolving on its first call, so a test can wait
+ * for the call itself instead of polling with real timers.
  */
-async function untilCalled(standIn: { readonly mock: { readonly calls: readonly unknown[] } }): Promise<void> {
-  for (let turn = 0; turn < 2_000 && standIn.mock.calls.length === 0; turn += 1) {
-    await new Promise<void>((resolve) => {
-      realSetTimeout(resolve, 5);
-    });
-    await vi.advanceTimersByTimeAsync(0);
-  }
+function standInAwaitingCall<A extends unknown[], R>(
+  impl: (...args: A) => R,
+): AwaitedCallStandIn<A, R> {
+  let resolveCalled!: () => void;
+  const whenCalled = new Promise<void>((resolve) => {
+    resolveCalled = resolve;
+  });
+  const fn = vi.fn((...args: A) => {
+    resolveCalled();
+    return impl(...args);
+  });
+  return Object.assign(fn, { whenCalled });
+}
+
+/** Wait until the stand-in was called for the first time. */
+async function untilCalled(standIn: { readonly whenCalled: Promise<void> }): Promise<void> {
+  await standIn.whenCalled;
 }
 
 describe('orchestrator snapshot scoped unit facts and release peeks', () => {
@@ -240,7 +250,7 @@ describe('orchestrator snapshot scoped unit facts and release peeks', () => {
   it('treats a hanging release peek as an unreadable release fact after the timeout', async () => {
     vi.useFakeTimers();
     const pending = new Promise<ReleaseOpenOperationPeek>(() => undefined);
-    const peek = vi.fn(async () => pending);
+    const peek = standInAwaitingCall(async () => pending);
     const reading = adapterOf({
       releaseStore: { peekAnyOpenOperation: peek },
       releaseRoot: RELEASE_ROOT,
@@ -254,7 +264,7 @@ describe('orchestrator snapshot scoped unit facts and release peeks', () => {
     expect(peek).toHaveBeenCalledTimes(1);
     expect(vi.getTimerCount()).toBe(0);
 
-    const fastPeek = vi.fn(
+    const fastPeek = standInAwaitingCall(
       () =>
         new Promise<ReleaseOpenOperationPeek>((resolve) => {
           setTimeout(() => resolve({ outcome: 'none' }), 1_000);
@@ -264,6 +274,7 @@ describe('orchestrator snapshot scoped unit facts and release peeks', () => {
       releaseStore: { peekAnyOpenOperation: fastPeek },
       releaseRoot: RELEASE_ROOT,
     }).read();
+    await untilCalled(fastPeek);
     await vi.advanceTimersByTimeAsync(1_000);
     await vi.advanceTimersByTimeAsync(RELEASE_PEEK_TIMEOUT_MS);
     const fast = await fastReading;
@@ -283,7 +294,7 @@ describe('orchestrator snapshot scoped unit facts and release peeks', () => {
     );
 
     const pendingEntries = new Promise<Awaited<ReturnType<ReleaseStoreFs['readdir']>>>(() => undefined);
-    const readdir = vi.fn(() => pendingEntries);
+    const readdir = standInAwaitingCall(() => pendingEntries);
     const hangingDir = new ReleaseStoreAdapter({
       readdir: readdir as unknown as ReleaseStoreFs['readdir'],
     });
@@ -295,7 +306,7 @@ describe('orchestrator snapshot scoped unit facts and release peeks', () => {
     expect(vi.getTimerCount()).toBe(0);
 
     const pendingText = new Promise<string>(() => undefined);
-    const readFile = vi.fn(() => pendingText);
+    const readFile = standInAwaitingCall(() => pendingText);
     const hangingText = new ReleaseStoreAdapter({
       readFile: readFile as unknown as ReleaseStoreFs['readFile'],
     });
