@@ -129,6 +129,7 @@ describe('clearEndedAttentionItems', () => {
       'crashed-start',
       'dead-attempt',
       'leaked-slot',
+      'start-refused',
       'work-order-waiting',
     ]);
 
