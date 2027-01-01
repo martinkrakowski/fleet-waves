@@ -32,6 +32,8 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor drain-check
        fleet-v2 conductor halt --lift --if-changed-at <iso>
        fleet-v2 conductor halt --new-work-only
+       fleet-v2 conductor mutation-proof run --job <uuid>
+       fleet-v2 conductor mutation-proof status --job <uuid>
        fleet-v2 conductor park label <runId> <true-blocker|false-positive|stale-base|no-op|valid-unfixed> --park <parkId>
        fleet-v2 conductor pass-health [--max-age-minutes <n>]
        fleet-v2 conductor ready-units --briefs <abs dir> --checkout <abs dir> [--ref <ref>] [--project <id>] [--lint <abs file>] [--budget-usd <n>] [--merged-days <n>] [--min <n>] [--all] [--json]
@@ -85,6 +87,13 @@ keeps its scope, which the scope field prints; a plain halt over this one makes
 it a full halt, unless an older build records it: then lift first and halt again.
 conductor land adopt is still refused. An unreadable halt marker is refused and
 goes on halting everything. Exit codes: 0 recorded, 1 refused, 2 usage error.
+
+conductor mutation-proof run runs the shadow mutation proof of one job folder under the state
+directory: it claims the job, so a job runs once, measures its worktree and writes one result into
+that folder. conductor mutation-proof status reads the state of one job and writes nothing. No
+command creates a job yet, so both answer not-found until one does. No conductor pass, gate, review
+or merge train calls them, they take no lease, and the verdict is a measurement that decides nothing.
+Exit codes: 0 completed, starting or running, 1 refused or unknown, 2 usage error.
 
 conductor park label records the label of a parked run's current park by a
 journal append; --park is the parkId of conductor status, and a run that has
