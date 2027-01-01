@@ -567,7 +567,7 @@ const STRANDED_WORK_ORDERS_MAX_ROWS = 64;
 /** The most record comparisons one reading spends on dead waits; it keeps the event loop free for the pass deadline. */
 const DEAD_WAIT_MAX_COMPARISONS = 2_000_000;
 
-export type StrandedWorkOrderCode = 'dead-prerequisite' | 'never-started' | 'start-refused';
+export type StrandedWorkOrderCode = 'dead-prerequisite' | 'never-started' | 'start-refused' | 'wait-unknown';
 
 /** One approved work order that nothing will start: its id, the reason, and when its wait began. */
 export interface StrandedWorkOrderRow {
@@ -859,8 +859,8 @@ function compareStrandedRows(left: StrandedWorkOrderRow, right: StrandedWorkOrde
  * ended), and for a never-started order the time the accumulated wait without a halt began, so the time it waited
  * before a halt still counts. Oldest first, at most 64 of them. Read-only; null, never an empty list, when a store
  * or a record (the halt marker and the changes beside it included) cannot be read, when the dead waits would take too
- * many comparisons, or when no order counts as stranded and the wait of a never-started one is not known: it is older
- * than the recorded changes of the marker, and the recorded part of its wait does not reach the limit.
+ * many comparisons. A never-started order whose wait is not known is a `wait-unknown` row: it is older than the recorded
+ * changes of the marker, and the recorded part of its wait does not reach the limit.
  */
 export async function readStrandedWorkOrders(deps: StrandedWorkOrdersDeps): Promise<readonly StrandedWorkOrderRow[] | null> {
   const snapshot = await deps.loadRuns();
@@ -886,7 +886,6 @@ export async function readStrandedWorkOrders(deps: StrandedWorkOrdersDeps): Prom
   if (deadIds === null) return null;
   const nowMs = Date.parse(deps.nowIso);
   const limitMs = deps.strandedOrderMinutes * 60_000;
-  let waitUnknown = false;
   const rows: StrandedWorkOrderRow[] = [];
   for (const order of waiting) {
     const code = strandedOrderCode(order, deadIds, byId, heldIds, refused);
@@ -901,8 +900,9 @@ export async function readStrandedWorkOrders(deps: StrandedWorkOrdersDeps): Prom
       continue;
     }
     // A never-started order: the wait is the time it waited without a halt, not the time since the last change.
+    const approvedIso = waitStartIso(order, byId, null);
     const sinceMs = unhaltedWaitStartMs({
-      startMs: Date.parse(waitStartIso(order, byId, null)),
+      startMs: Date.parse(approvedIso),
       nowMs,
       limitMs,
       currentState: state,
@@ -910,15 +910,22 @@ export async function readStrandedWorkOrders(deps: StrandedWorkOrdersDeps): Prom
       creditBlockAtMs: blockedAtIso === null ? null : Date.parse(blockedAtIso),
     });
     if (sinceMs === null) {
-      waitUnknown = true;
+      rows.push({ workOrderId: order.id, code: 'wait-unknown', sinceIso: approvedIso });
       continue;
     }
     rows.push({ workOrderId: order.id, code, sinceIso: new Date(sinceMs).toISOString() });
   }
-  // A wait that is not known never hides an order that counts as stranded; without one the reading is not known.
-  const stranded = rows.some((row) => row.code !== 'never-started' || nowMs - Date.parse(row.sinceIso) >= limitMs);
-  if (waitUnknown && !stranded) return null;
-  return rows.sort(compareStrandedRows).slice(0, STRANDED_WORK_ORDERS_MAX_ROWS);
+  // Oldest first. Waits that are not known come after the others, and before the cap only the waits under the limit
+  // make room for them: they never push out a row that decides the check, and are never pushed out by one that does not.
+  rows.sort(compareStrandedRows);
+  const unknown = rows.filter((row) => row.code === 'wait-unknown');
+  if (unknown.length === 0) return rows.slice(0, STRANDED_WORK_ORDERS_MAX_ROWS);
+  const decides = (row: StrandedWorkOrderRow): boolean => {
+    const waitedMs = nowMs - Date.parse(row.sinceIso);
+    return row.code !== 'never-started' || waitedMs >= limitMs || waitedMs < 0;
+  };
+  const known = rows.filter((row) => row.code !== 'wait-unknown');
+  return [...known.filter(decides), ...unknown, ...known.filter((row) => !decides(row))].slice(0, STRANDED_WORK_ORDERS_MAX_ROWS);
 }
 
 /** The reviewer-silence window: a silent seat taken out of the chain stops counting six hours later. */
@@ -1771,6 +1778,15 @@ async function activeAdvisoryChecks(stateDir: string | undefined, projectId: str
   }
 }
 
+/**
+ * True when INV24 is unknown only because a wait is not known while the conductor is halted. The probe works and the
+ * halt is reported by its own check, so this is no blindness. Every other unknown of INV24 still is, also in a halt.
+ */
+function waitUnknownInHalt(results: RunInvariantChecksResult['results']): boolean {
+  const evidence = (results ?? []).find((r) => r.id === 'INV24' && r.verdict === 'unknown')?.evidence ?? [];
+  return evidence[0] === 'refusal:wait-unknown' && evidence.includes('conductor=halted');
+}
+
 async function runDoctor(
   options: SentinelCliOptions,
   results: RunInvariantChecksResult['results'],
@@ -1787,7 +1803,7 @@ async function runDoctor(
         (r.id !== 'INV23' || (r.verdict !== 'fail' && !r.evidence.includes('hostsUnread=0'))) &&
         !(r.id === 'INV21' && r.verdict === 'unknown'),
     );
-    const doctorResults = withBlindFailures(diagnosable, blind);
+    const doctorResults = withBlindFailures(diagnosable, blind.filter((entry) => !(entry.id === 'INV24' && waitUnknownInHalt(results))));
     const failed = doctorResults.some((r) => r.verdict === 'fail');
     // An active advisory recovers only through later passes, so its check is sent also when it is `ok`. An
     // unreadable store never skips the pass: the doctor reports it.

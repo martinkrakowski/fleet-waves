@@ -6,7 +6,7 @@ import { ConductorHaltAdapter, InvariantSnapshotAdapter, WorkOrderRepositoryAdap
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createFleetCliRuntime } from '../composition.js';
-import { composeSentinelRun, readStrandedWorkOrders, type StrandedWorkOrdersDeps } from '../sentinel.js';
+import { composeSentinelRun, readStrandedWorkOrders, sentinelCommand, type StrandedWorkOrdersDeps } from '../sentinel.js';
 
 // The real rule, wrapped so a test can count the records it is given.
 vi.mock('@fleet/work-execution', async (importOriginal) => {
@@ -225,7 +225,9 @@ describe('readStrandedWorkOrders', () => {
 
   it('is unknown when the conductor is halted and the order waited before it without a history', async () => {
     const idle = order('wo-idle', { updatedAtIso: minutesAgo(500) });
-    expect(await readStrandedWorkOrders(deps([idle], { halt: haltState(true, minutesAgo(300)) }))).toBeNull();
+    expect(await readStrandedWorkOrders(deps([idle], { halt: haltState(true, minutesAgo(300)) }))).toEqual([
+      { workOrderId: 'wo-idle', code: 'wait-unknown', sinceIso: minutesAgo(500) },
+    ]);
   });
 
   it.each([true, false])('keeps the orders that count as stranded beside one whose wait is not known, halted: %s', async (halted) => {
@@ -234,10 +236,64 @@ describe('readStrandedWorkOrders', () => {
     const dead = order('wo-dead', { prerequisiteWorkOrderIds: ['wo-stop'], updatedAtIso: minutesAgo(500) });
     const stop = order('wo-stop', { state: 'stopped', updatedAtIso: minutesAgo(500) });
     const rows = await readStrandedWorkOrders(deps([unknown, dead, stop], { halt }));
-    expect(rows?.map((row) => [row.workOrderId, row.code])).toEqual([['wo-dead', 'dead-prerequisite']]);
-    // An order under the limit does not make the unknown one ok.
-    const recent = order('wo-recent', { updatedAtIso: minutesAgo(5) });
-    expect(await readStrandedWorkOrders(deps([unknown, recent], { halt }))).toBeNull();
+    expect(rows?.map((row) => [row.workOrderId, row.code])).toEqual([
+      ['wo-dead', 'dead-prerequisite'],
+      ['wo-unknown', 'wait-unknown'],
+    ]);
+    // 64 orders under the limit never push the unknown one out, and 64 stranded ones are never pushed out by it.
+    const many = (ageMin: number): unknown[] => Array.from({ length: 64 }, (_, i) => order(`wo-${i}`, { updatedAtIso: minutesAgo(ageMin) }));
+    const codes = async (orders: readonly unknown[], state: unknown): Promise<unknown> =>
+      (await readStrandedWorkOrders(deps(orders, { halt: state })))?.map((row) => row.code);
+    expect(await codes([...many(5), unknown], halt)).toEqual(['wait-unknown', ...Array.from({ length: 63 }, () => 'never-started')]);
+    const refusedAll = many(5).map((item) => ({ ...(item as Record<string, unknown>), prerequisiteWorkOrderIds: ['wo-stop'] }));
+    expect(await codes([...refusedAll, stop, unknown], halt)).toEqual(Array.from({ length: 64 }, () => 'dead-prerequisite'));
+  });
+
+  describe('the advisory of a check that stays unknown for six passes', () => {
+    /** Whether each of six passes over one state directory hands the check to the doctor as a failure. */
+    const sixPasses = async (halted: boolean, prepare: (stateDir: string) => void = () => undefined): Promise<readonly boolean[]> => {
+      const stateDir = mkdtempSync(join(tmpdir(), 'sentinel-stranded-'));
+      try {
+        await new WorkOrderRepositoryAdapter({ stateDir }).saveWorkOrder(order('wo-idle', { updatedAtIso: minutesAgo(500) }) as unknown as WorkOrderRecord);
+        writeFileSync(join(stateDir, 'conductor-halt.json'), JSON.stringify([{ version: 1, halted, changedAtIso: minutesAgo(20) }]));
+        prepare(stateDir);
+        const env = { FLEET_SENTINEL_DRIVER_UNIT: 'fleet-v2-sentinel-test.service', FLEET_SENTINEL_WORKTREE_CLONE: tmpdir(), FLEET_SENTINEL_WORKTREE_LIMIT: '10' };
+        const raised: boolean[] = [];
+        for (let pass = 0; pass < 6; pass += 1) {
+          let failed = false;
+          await sentinelCommand(['invariants', '--doctor'], { stdout: () => undefined, stderr: () => undefined }, {
+            stateDir,
+            env,
+            now: () => NOW,
+            doctor: async (request) => {
+              failed = request.results.some((result) => result.id === 'INV24' && result.verdict === 'fail');
+              return { outcome: 'refused', exitCode: 1, reasonCode: 'doctor-busy' };
+            },
+          });
+          raised.push(failed);
+        }
+        return raised;
+      } finally {
+        rmSync(stateDir, { recursive: true, force: true });
+      }
+    };
+    const firstFive = [false, false, false, false, false];
+
+    it('does not come for a wait that is not known while the conductor is halted', async () => {
+      expect(await sixPasses(true)).toEqual([...firstFive, false]);
+    }, 120_000);
+
+    it('comes during a halt when the changes of the marker cannot be read', async () => {
+      expect(await sixPasses(true, (dir) => writeFileSync(join(dir, 'conductor-halt-history.json'), 'not a list'))).toEqual([...firstFive, true]);
+    }, 120_000);
+
+    it('comes for a wait that is not known while the conductor is not halted', async () => {
+      expect(await sixPasses(false)).toEqual([...firstFive, true]);
+    }, 120_000);
+
+    it('comes when the halt marker itself cannot be read', async () => {
+      expect(await sixPasses(true, (dir) => writeFileSync(join(dir, 'conductor-halt.json'), 'not a marker'))).toEqual([...firstFive, true]);
+    }, 120_000);
   });
 
   it.each([
