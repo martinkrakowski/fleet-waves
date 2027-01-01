@@ -113,14 +113,16 @@ describe('unhaltedWaitStartMs', () => {
     expect(waitedMinutes({ startMinutesAgo: 300, state: clearAt(NOW), history })).toBe(285);
   });
 
-  it('counts the minutes of a change that was lost between the marker and its list', () => {
-    // The marker was lifted 30 minutes ago, but the list still ends with the halt of 50 minutes ago.
-    const history = [haltedAt(minutesAgo(50))];
-    expect(waitedMinutes({ startMinutesAgo: 90, state: clearAt(minutesAgo(30)), history })).toBe(70);
+  it('is unknown when the list ends before the marker, since one lost change looks like three', () => {
+    // Recorded: a halt 300 minutes ago. Lost: a lift 290 and a halt 20 minutes ago. The marker: a lift 10 minutes ago.
+    const input = { startMinutesAgo: 280, state: clearAt(minutesAgo(10)), history: [haltedAt(minutesAgo(300))] };
+    expect(waitedMinutes(input)).toBeNull();
+    expect(waitedMinutes({ ...input, startMinutesAgo: 8 })).toBe(8);
+    const complete = [...input.history, liftedAt(minutesAgo(290)), haltedAt(minutesAgo(20)), liftedAt(minutesAgo(10))];
+    expect(waitedMinutes({ ...input, history: complete })).toBe(270);
   });
 
-  it('counts the minutes of the first lift after the marker was read for the first time', () => {
-    // No list yet: the marker was halted 30 minutes ago and lifted 10 minutes ago.
+  it('counts the minutes before the first halt there was and after its lift', () => {
     const history = [haltedAt(minutesAgo(30)), liftedAt(minutesAgo(10))];
     expect(waitedMinutes({ startMinutesAgo: 70, state: clearAt(minutesAgo(10)), history })).toBe(50);
   });
@@ -330,13 +332,20 @@ describe('nextHaltHistory', () => {
     ]);
   });
 
-  it('adds the change that was lost before the new one', () => {
-    const history = [haltedAt(minutesAgo(50))];
-    expect(nextHaltHistory(history, liftedAt(minutesAgo(30)), haltedAt(minutesAgo(10)))).toEqual([
-      haltedAt(minutesAgo(50)),
+  it('starts again with the marker that changed when the list ends before it', () => {
+    const record = haltedAt(minutesAgo(10));
+    expect(nextHaltHistory([haltedAt(minutesAgo(50))], liftedAt(minutesAgo(30)), record)).toEqual([
       liftedAt(minutesAgo(30)),
-      haltedAt(minutesAgo(10)),
+      record,
     ]);
+  });
+
+  it('starts again with the lift, never with a halt that is not the first change there was', () => {
+    const lift = liftedAt(minutesAgo(10));
+    const history = nextHaltHistory(null, haltedAt(minutesAgo(30)), lift);
+    expect(history).toEqual([lift]);
+    // An order older than that halt may have waited through earlier ones.
+    expect(waitedMinutes({ startMinutesAgo: 90, state: clearAt(minutesAgo(10)), history })).toBeNull();
   });
 
   it('starts the list again when the marker does not follow from the list', () => {

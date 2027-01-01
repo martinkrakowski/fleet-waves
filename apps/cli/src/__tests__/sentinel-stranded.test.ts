@@ -228,6 +228,18 @@ describe('readStrandedWorkOrders', () => {
     expect(await readStrandedWorkOrders(deps([idle], { halt: haltState(true, minutesAgo(300)) }))).toBeNull();
   });
 
+  it.each([true, false])('keeps the orders that count as stranded beside one whose wait is not known, halted: %s', async (halted) => {
+    const halt = haltState(halted, minutesAgo(20));
+    const unknown = order('wo-unknown', { updatedAtIso: minutesAgo(500) });
+    const dead = order('wo-dead', { prerequisiteWorkOrderIds: ['wo-stop'], updatedAtIso: minutesAgo(500) });
+    const stop = order('wo-stop', { state: 'stopped', updatedAtIso: minutesAgo(500) });
+    const rows = await readStrandedWorkOrders(deps([unknown, dead, stop], { halt }));
+    expect(rows?.map((row) => [row.workOrderId, row.code])).toEqual([['wo-dead', 'dead-prerequisite']]);
+    // An order under the limit does not make the unknown one ok.
+    const recent = order('wo-recent', { updatedAtIso: minutesAgo(5) });
+    expect(await readStrandedWorkOrders(deps([unknown, recent], { halt }))).toBeNull();
+  });
+
   it.each([
     ['without a halt', undefined, 40],
     ['after the last halt', haltState(false, minutesAgo(90)), 40],

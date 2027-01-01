@@ -98,56 +98,44 @@ export type ConductorHaltHistoryRead =
   | { readonly outcome: 'unreadable' };
 
 /**
- * The changes the next list of changes is built on: the ones before this
- * change of the marker. The marker that changed is the last change of the
- * marker, so a list that ends with it is kept as it is; a list that is one
- * change behind gets the missing change back; a list that does not follow from
- * the marker (an older build, a restore) cannot be repaired and the list
- * starts again with the marker that changed.
+ * True when `history` ends with exactly this marker. Every change of the marker
+ * has a later stamp than the one it replaced, so an equal stamp names the same
+ * change and nothing is missing between the two. Any other end proves nothing:
+ * one change behind and three changes behind look the same.
  */
-function haltHistoryBase(
-  history: readonly ConductorHaltRecord[] | null,
-  previous: ConductorHaltRecord | null,
-): readonly ConductorHaltRecord[] {
-  if (previous === null) {
-    return [];
-  }
-  if (history === null || history.length === 0) {
-    return [previous];
-  }
-  const last = history[history.length - 1];
-  const lastMs = Date.parse(last.changedAtIso);
-  const previousMs = Date.parse(previous.changedAtIso);
-  if (lastMs === previousMs && last.halted === previous.halted) {
-    return history;
-  }
-  if (lastMs < previousMs && last.halted !== previous.halted) {
-    return [...history, previous];
-  }
-  return [previous];
+function endsWithMarker(history: readonly ConductorHaltRecord[], marker: ConductorHaltRecord): boolean {
+  const last = history.at(-1);
+  return (
+    last !== undefined &&
+    last.halted === marker.halted &&
+    Date.parse(last.changedAtIso) === Date.parse(marker.changedAtIso)
+  );
 }
 
 /**
  * The list of changes to store after the marker went from `previous` to
  * `record`, oldest change first. `history` is the list as it was read: null
- * when it is absent or unreadable, and then the list starts again with the
- * marker that changed.
+ * when it is absent or unreadable. A list that does not end with `previous`
+ * misses changes, so the list starts again with the marker that changed.
  *
- * The newest changes win: the cap drops the oldest ones. A trimmed list starts
- * with a lift, which says that the time before that boundary is not known. If
- * the newest full window starts with a halt, that halt is dropped too; the
- * lift after it becomes the boundary. This keeps an omitted halt/lift pair
- * from being mistaken for an unhalted stretch before the first retained halt.
+ * The newest changes win: the cap drops the oldest ones. A list that started
+ * again or was cut at the cap never starts with a halt (that halt is dropped):
+ * its first entry is a lift, which says that the time before it is not known.
+ * Only a list that starts with the first change there was starts with a halt.
  */
 export function nextHaltHistory(
   history: readonly ConductorHaltRecord[] | null,
   previous: ConductorHaltRecord | null,
   record: ConductorHaltRecord,
 ): readonly ConductorHaltRecord[] {
-  const all = [...haltHistoryBase(history, previous), record];
-  const dropped = all.length > MAX_HALT_HISTORY_ENTRIES;
-  const kept = dropped ? all.slice(all.length - MAX_HALT_HISTORY_ENTRIES) : all;
-  return dropped && kept.length > 0 && kept[0].halted ? kept.slice(1) : kept;
+  if (previous === null) {
+    return [record];
+  }
+  const follows = history !== null && endsWithMarker(history, previous);
+  const all = follows ? [...history, record] : [previous, record];
+  const kept = all.slice(-MAX_HALT_HISTORY_ENTRIES);
+  const incomplete = !follows || kept.length < all.length;
+  return incomplete && kept[0].halted ? kept.slice(1) : kept;
 }
 
 /** One change of the halt marker as the wait calculation reads it. */
@@ -156,29 +144,15 @@ interface HaltTransition {
   readonly halted: boolean;
 }
 
-/**
- * The changes of the marker the wait calculation reads: the history when the
- * marker follows from it, the history plus the marker when one change was
- * lost, and null when the marker does not follow from the history or when there
- * is no history at all.
- */
+/** The changes the wait calculation reads: the history when it ends with the marker, else null. */
 function haltTransitions(
   history: readonly ConductorHaltRecord[] | null,
   marker: ConductorHaltRecord,
-  markerMs: number,
 ): readonly HaltTransition[] | null {
-  if (history === null || history.length === 0) {
+  if (history === null || !endsWithMarker(history, marker)) {
     return null;
   }
-  const transitions = history.map((entry) => ({ ms: Date.parse(entry.changedAtIso), halted: entry.halted }));
-  const last = transitions[transitions.length - 1];
-  if (last.ms === markerMs && last.halted === marker.halted) {
-    return transitions;
-  }
-  if (last.ms < markerMs && last.halted !== marker.halted) {
-    return [...transitions, { ms: markerMs, halted: marker.halted }];
-  }
-  return null;
+  return history.map((entry) => ({ ms: Date.parse(entry.changedAtIso), halted: entry.halted }));
 }
 
 /**
@@ -188,7 +162,7 @@ function haltTransitions(
  * than the oldest recorded change and the recorded part alone does not reach
  * `limitMs`.
  *
- * The recorded changes are the history when the marker follows from it, else
+ * The recorded changes are the history when it ends with the marker, else
  * the marker alone. Only the time without a halt counts. What came before the
  * oldest change:
  * - a history that starts with a halt starts with the first change there was:
@@ -225,7 +199,7 @@ export function unhaltedWaitStartMs(input: {
   if (marker.halted && markerMs === creditBlockAtMs) {
     return nowMs;
   }
-  const recorded = haltTransitions(history, marker, markerMs);
+  const recorded = haltTransitions(history, marker);
   const transitions = recorded ?? [{ ms: markerMs, halted: marker.halted }];
   const first = transitions[0];
   const lastMs = transitions[transitions.length - 1].ms;

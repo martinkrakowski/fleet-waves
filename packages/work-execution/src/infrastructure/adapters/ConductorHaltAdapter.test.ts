@@ -620,7 +620,7 @@ describe('ConductorHaltAdapter and the changes of the marker beside it', () => {
     expect(await fs.readFile(historyPath(), 'utf8')).toBe(historyBefore);
   }, 30_000);
 
-  it('adds a change that was lost between the two files', async () => {
+  it('starts the history again when one change was lost between the two files', async () => {
     // The marker was written and the list was not: the list is one change behind.
     await fs.writeFile(markerPath(), `${JSON.stringify([LIFTED_RECORD], null, 2)}\n`);
     await fs.writeFile(historyPath(), `${JSON.stringify([HALTED_RECORD], null, 2)}\n`);
@@ -628,7 +628,7 @@ describe('ConductorHaltAdapter and the changes of the marker beside it', () => {
     expect(await adapter.set({ halted: true, nowIso: AFTER })).toEqual({ outcome: 'changed', record: CREDIT_RECORD });
     expect(await adapter.readHistory()).toEqual({
       outcome: 'read',
-      records: [HALTED_RECORD, LIFTED_RECORD, CREDIT_RECORD],
+      records: [LIFTED_RECORD, CREDIT_RECORD],
     });
   });
 
@@ -640,7 +640,7 @@ describe('ConductorHaltAdapter and the changes of the marker beside it', () => {
     // The stamp of a change is later than the one it replaces, so the lift is one millisecond later.
     const lifted = { version: 1, halted: false, changedAtIso: '2026-10-27T11:00:00.001Z' };
     expect(await adapter.set({ halted: false, nowIso: AFTER })).toEqual({ outcome: 'changed', record: lifted });
-    expect(await adapter.readHistory()).toEqual({ outcome: 'read', records: [CREDIT_RECORD, lifted] });
+    expect(await adapter.readHistory()).toEqual({ outcome: 'read', records: [lifted] });
   });
 
   it('keeps the newest changes of the marker under the cap', async () => {
@@ -707,7 +707,7 @@ describe('ConductorHaltAdapter and the changes of the marker beside it', () => {
     expect(await fs.readdir(path.join(tempDir, 'quarantine')).catch(() => [])).toEqual([]);
   });
 
-  it('replaces an unreadable list with the previous marker and the change itself', async () => {
+  it('replaces an unreadable list with the lift, since the halt before it may not be the first', async () => {
     const adapter = new ConductorHaltAdapter({ stateDir: tempDir });
     await adapter.set({ halted: true, nowIso: NOW });
     await fs.writeFile(historyPath(), 'not a list at all');
@@ -717,7 +717,7 @@ describe('ConductorHaltAdapter and the changes of the marker beside it', () => {
     });
     expect(await adapter.readHistory()).toEqual({
       outcome: 'read',
-      records: [HALTED_RECORD, LIFTED_RECORD],
+      records: [LIFTED_RECORD],
     });
   });
 });

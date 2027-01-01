@@ -859,8 +859,8 @@ function compareStrandedRows(left: StrandedWorkOrderRow, right: StrandedWorkOrde
  * ended), and for a never-started order the time the accumulated wait without a halt began, so the time it waited
  * before a halt still counts. Oldest first, at most 64 of them. Read-only; null, never an empty list, when a store
  * or a record (the halt marker and the changes beside it included) cannot be read, when the dead waits would take too
- * many comparisons, or when a never-started order is older than the recorded changes of the marker and the recorded
- * part of its wait does not reach the limit.
+ * many comparisons, or when no order counts as stranded and the wait of a never-started one is not known: it is older
+ * than the recorded changes of the marker, and the recorded part of its wait does not reach the limit.
  */
 export async function readStrandedWorkOrders(deps: StrandedWorkOrdersDeps): Promise<readonly StrandedWorkOrderRow[] | null> {
   const snapshot = await deps.loadRuns();
@@ -873,8 +873,8 @@ export async function readStrandedWorkOrders(deps: StrandedWorkOrdersDeps): Prom
   if (heldIds === null) return null;
   const refused = await refusedStarts(deps.attentionRepo);
   if (refused === null) return null;
-  // The changes of the marker are read before the marker itself: a change in between leaves the marker one change
-  // ahead, which the wait calculation reads as one lost change.
+  // A change of the marker between these two reads leaves a history that does not end with the marker: this pass then
+  // knows only the time since the marker changed.
   const history = await readHaltHistory(deps.halt);
   if (history.outcome === 'unreadable') return null;
   const state = await deps.halt.readForStart(deps.nowIso);
@@ -885,6 +885,8 @@ export async function readStrandedWorkOrders(deps: StrandedWorkOrdersDeps): Prom
   const deadIds = deadWaitIds(waiting, byId);
   if (deadIds === null) return null;
   const nowMs = Date.parse(deps.nowIso);
+  const limitMs = deps.strandedOrderMinutes * 60_000;
+  let waitUnknown = false;
   const rows: StrandedWorkOrderRow[] = [];
   for (const order of waiting) {
     const code = strandedOrderCode(order, deadIds, byId, heldIds, refused);
@@ -902,14 +904,20 @@ export async function readStrandedWorkOrders(deps: StrandedWorkOrdersDeps): Prom
     const sinceMs = unhaltedWaitStartMs({
       startMs: Date.parse(waitStartIso(order, byId, null)),
       nowMs,
-      limitMs: deps.strandedOrderMinutes * 60_000,
+      limitMs,
       currentState: state,
       history: history.outcome === 'read' ? history.records : null,
       creditBlockAtMs: blockedAtIso === null ? null : Date.parse(blockedAtIso),
     });
-    if (sinceMs === null) return null;
+    if (sinceMs === null) {
+      waitUnknown = true;
+      continue;
+    }
     rows.push({ workOrderId: order.id, code, sinceIso: new Date(sinceMs).toISOString() });
   }
+  // A wait that is not known never hides an order that counts as stranded; without one the reading is not known.
+  const stranded = rows.some((row) => row.code !== 'never-started' || nowMs - Date.parse(row.sinceIso) >= limitMs);
+  if (waitUnknown && !stranded) return null;
   return rows.sort(compareStrandedRows).slice(0, STRANDED_WORK_ORDERS_MAX_ROWS);
 }
 
