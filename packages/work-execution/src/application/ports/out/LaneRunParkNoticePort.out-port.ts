@@ -31,6 +31,13 @@ export interface LaneRunParkRequest {
   readonly escalation?: string;
   /** The last guard check of the run's newest attempt, when it was not clean; the adapter re-checks it. */
   readonly agyGuardCheck?: AgyGuardCheckRecord;
+  /** The merge owner item to open beside the notice when a run parks for the owner to merge. */
+  readonly mergeItem?: {
+    readonly repository: string;
+    readonly number: number;
+    readonly laneId: string;
+    readonly planId: string | null;
+  };
 }
 
 /**

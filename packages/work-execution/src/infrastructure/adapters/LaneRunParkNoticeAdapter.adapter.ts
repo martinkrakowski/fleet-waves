@@ -46,6 +46,7 @@ export interface LaneRunParkNoticeDelegate {
   readonly findOwnerQuestionByKey?: (request: {
     idempotencyKey: string;
   }) => Promise<unknown>;
+  readonly recordOwnerItem?: (body: unknown, actor: string) => Promise<unknown>;
 }
 
 /** The attention kind every conductor park notice carries. */
@@ -592,17 +593,50 @@ export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
       workOrderId: request.workOrderId,
       summary: `The conductor parked ${request.runId} with reason ${request.reason}${qualifier}${smallerUnitPart(request)}${causesSummaryPart(request)}${guardSummaryPart(request)}${occurrence}.`,
     };
+    let result: LaneRunParkNoticeResult;
     try {
       const answer = await recordAttentionItem(body, PARK_ACTOR);
       if (isPlainObject(answer) && answer.outcome === 'refreshed') {
-        return { outcome: 'exists' };
+        result = { outcome: 'exists' };
+      } else if (isPlainObject(answer) && (answer.outcome === 'raised' || answer.outcome === 'reopened')) {
+        result = { outcome: 'recorded' };
+      } else {
+        result = { outcome: 'refused', reason: 'unreadable' };
       }
-      if (isPlainObject(answer) && (answer.outcome === 'raised' || answer.outcome === 'reopened')) {
-        return { outcome: 'recorded' };
-      }
-      return { outcome: 'refused', reason: 'unreadable' };
     } catch {
-      return { outcome: 'refused', reason: 'unreadable' };
+      result = { outcome: 'refused', reason: 'unreadable' };
+    }
+    if (request.mergeItem !== undefined) {
+      await this.recordMergeItem(request.mergeItem, request);
+    }
+    return result;
+  }
+
+  /** Open the merge owner item beside the park notice; any failure leaves the notice result unchanged. */
+  private async recordMergeItem(
+    mergeItem: NonNullable<LaneRunParkRequest['mergeItem']>,
+    request: LaneRunParkRequest,
+  ): Promise<void> {
+    const recordOwnerItem = this.delegate?.recordOwnerItem;
+    if (!recordOwnerItem) {
+      return;
+    }
+    const subject = Array.from(`Merge pull request ${mergeItem.repository}#${mergeItem.number}`).slice(0, 120).join('');
+    const refs = [
+      { kind: 'pr', repository: mergeItem.repository, number: mergeItem.number },
+      { kind: 'run', id: request.runId },
+      { kind: 'work-order', id: request.workOrderId },
+    ];
+    const blocks = mergeItem.planId === null
+      ? [{ kind: 'work-order', ref: request.workOrderId }]
+      : [{ kind: 'lane', ref: `${mergeItem.planId}/${mergeItem.laneId}` }];
+    try {
+      await recordOwnerItem(
+        { projectId: request.projectId, kind: 'merge', subject, refs, blocks },
+        PARK_ACTOR,
+      );
+    } catch {
+      // A failure to record the merge item never changes the attention result.
     }
   }
 

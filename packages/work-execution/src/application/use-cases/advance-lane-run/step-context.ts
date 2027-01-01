@@ -34,6 +34,7 @@ import { conductedRunnerOf } from './conducted-host.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { workOrderHoldFacts } from '../work-order-hold-facts.js';
 import { parseStoredPredicateResult } from '../RequestAttemptAcceptanceUseCase.use-case.js';
+import { parseForgeRepositoryCoordinates } from '../../../domain/held-work-order.js';
 
 /** What every advance step reads: the use case's dependencies. Per call, never per run. */
 export interface AdvanceStepContext {
@@ -497,6 +498,17 @@ export async function raiseParkNotice(
     const parkedFindings = record.parked?.findings;
     const causes = await parkCausesFor(ctx, record, reason);
     const noticeQualifier = await noticeQualifierOf(ctx, record.runId, reason, qualifier);
+    const coordinates = reason === 'owner-merge' && record.prNumber !== null
+      ? parseForgeRepositoryCoordinates(workOrder.repository)
+      : null;
+    const mergeItem = coordinates === null || record.prNumber === null
+      ? undefined
+      : {
+          repository: `${coordinates.owner}/${coordinates.repo}`,
+          number: record.prNumber,
+          laneId: workOrder.planRef?.laneId ?? workOrder.laneId,
+          planId: workOrder.planRef?.planId ?? null,
+        };
     const parkRequest: LaneRunParkRequest = {
       key,
       projectId: workOrder.projectId,
@@ -510,6 +522,7 @@ export async function raiseParkNotice(
         : {}),
       ...(causes === null ? {} : { causes: causes.causes, causesState: causes.state, ...(causes.escalation === null ? {} : { escalation: causes.escalation }) }),
       ...(await failedGuardCheckOf(ctx, record, reason)),
+      ...(mergeItem === undefined ? {} : { mergeItem }),
     };
     await parkNotice.recordParkAttention(parkRequest);
     if (parkNeedsOwnerQuestion(reason, qualifier)) {
