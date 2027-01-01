@@ -1155,7 +1155,7 @@ describe('AdmitBriefUseCase measured brief rules', () => {
       dispatch: 'DEPENDS: none\n## Files\n- `d0`\n',
       notes,
     });
-    expect(vi.mocked(read.readText).mock.calls.length).toBe(64);
+    expect(vi.mocked(read.readText).mock.calls).toHaveLength(64);
     expect(result.warnings).toContain('measured-rule: owned-cap');
   });
 });

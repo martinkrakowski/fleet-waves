@@ -72,8 +72,8 @@ const REPORT_LIMITS: PlainDataLimits = Object.freeze({
   maxStringLength: 4 * 1024 * 1024,
 });
 const REQUIRED_KEYS = ['workOrderId', 'repositoryPath', 'baseCommit', 'dispatch', 'notes', 'batchIds'] as const;
-const KEYS: readonly string[] = [...REQUIRED_KEYS, 'candidateNotes', 'platformGate'];
-const TEST_FILE = /(?:^|\/)__tests__\/|\.test\.(?:ts|tsx|js|mjs)$/;
+const KEYS: ReadonlySet<string> = new Set<string>([...REQUIRED_KEYS, 'candidateNotes', 'platformGate']);
+const TEST_FILE = /(?:(?:^|\/)__tests__\/|\.test\.(?:ts|tsx|js|mjs)$)/;
 const ALL_WARN_MODES: Readonly<Record<MeasuredBriefRule, 'warn'>> = Object.freeze({
   'id-length': 'warn',
   'owned-cap': 'warn',
@@ -131,7 +131,7 @@ function isBatch(value: unknown): value is readonly string[] {
 }
 
 function hasExactKeys(record: object): boolean {
-  return Object.keys(record).every((key) => KEYS.includes(key)) && REQUIRED_KEYS.every((key) => Object.hasOwn(record, key));
+  return Object.keys(record).every((key) => KEYS.has(key)) && REQUIRED_KEYS.every((key) => Object.hasOwn(record, key));
 }
 
 function isRequest(value: unknown): value is AdmitBriefRequest {
@@ -194,7 +194,7 @@ function gateCommandsOf(notes: string): readonly string[] {
     .filter((command) => command.length > 0);
 }
 
-const DEPENDS_ID = /^[A-Z][A-Z0-9-]*[0-9][A-Za-z0-9-]*$/;
+const DEPENDS_ID = /^[A-Z][A-Z-]*\d[A-Za-z0-9-]*$/;
 
 function dependsIdsOf(text: string): readonly string[] {
   const ids: string[] = [];
@@ -236,47 +236,90 @@ function commandInVerificationLine(raw: string): readonly string[] {
   return [];
 }
 
+interface FenceMarker {
+  readonly char: string;
+  readonly length: number;
+  readonly info: string;
+}
+
+interface OpenFence {
+  readonly char: string;
+  readonly length: number;
+}
+
+function fenceMarkerOf(raw: string): FenceMarker | null {
+  let index = 0;
+  while (index < 3 && raw.charAt(index) === ' ') {
+    index += 1;
+  }
+  const char = raw.charAt(index);
+  if (char !== '`' && char !== '~') {
+    return null;
+  }
+  let end = index;
+  while (raw.charAt(end) === char) {
+    end += 1;
+  }
+  const length = end - index;
+  return length < 3 ? null : { char, length, info: raw.slice(end) };
+}
+
+function closesFence(marker: FenceMarker | null, open: OpenFence): boolean {
+  return (
+    marker !== null &&
+    marker.char.startsWith(open.char) &&
+    marker.length >= open.length &&
+    marker.info.trim() === ''
+  );
+}
+
+function headingLevelOf(raw: string): number | null {
+  const heading = /^(#{1,6})(?:\s|$)/.exec(raw);
+  return heading === null ? null : (heading[1]?.length ?? 0);
+}
+
+function scanUnfencedLine(
+  raw: string,
+  sectionLevel: number,
+): { readonly sectionLevel: number; readonly commands: readonly string[] } {
+  const level = headingLevelOf(raw);
+  if (level === null) {
+    return { sectionLevel, commands: sectionLevel > 0 ? commandInVerificationLine(raw) : [] };
+  }
+  const title = raw.slice(level).trim().replace(/:$/, '').toLowerCase();
+  if (title === 'verification') {
+    return { sectionLevel: level, commands: [] };
+  }
+  const next = sectionLevel > 0 && level <= sectionLevel ? 0 : sectionLevel;
+  return { sectionLevel: next, commands: [] };
+}
+
+function scanFencedLine(raw: string, sectionLevel: number): readonly string[] {
+  const command = sectionLevel > 0 ? raw.trim() : '';
+  return command === '' ? [] : [command];
+}
+
 function laneCommandsOf(dispatch: string): readonly string[] {
   const commands: string[] = [];
   let sectionLevel = 0;
-  let fenceChar = '';
-  let fenceLength = 0;
+  let fence: OpenFence | null = null;
   for (const raw of dispatch.split('\n')) {
-    const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(raw);
-    if (fenceChar === '') {
-      if (fence !== null) {
-        fenceChar = fence[1]?.[0] ?? '';
-        fenceLength = fence[1]?.length ?? 0;
-        continue;
+    const marker = fenceMarkerOf(raw);
+    if (fence !== null) {
+      if (closesFence(marker, fence)) {
+        fence = null;
+      } else {
+        commands.push(...scanFencedLine(raw, sectionLevel));
       }
-      const heading = /^(#{1,6})(?:\s|$)/.exec(raw);
-      if (heading !== null) {
-        const level = heading[1]?.length ?? 0;
-        const title = raw.slice(level).trim().replace(/:$/, '').toLowerCase();
-        if (title === 'verification') {
-          sectionLevel = level;
-        } else if (sectionLevel > 0 && level <= sectionLevel) {
-          sectionLevel = 0;
-        }
-        continue;
-      }
-      if (sectionLevel > 0) {
-        commands.push(...commandInVerificationLine(raw));
-      }
-    } else if (
-      fence !== null &&
-      fence[1]?.[0] === fenceChar &&
-      (fence[1]?.length ?? 0) >= fenceLength &&
-      (fence[2] ?? '').trim() === ''
-    ) {
-      fenceChar = '';
-      fenceLength = 0;
-    } else if (sectionLevel > 0) {
-      const command = raw.trim();
-      if (command !== '') {
-        commands.push(command);
-      }
+      continue;
     }
+    if (marker !== null) {
+      fence = { char: marker.char, length: marker.length };
+      continue;
+    }
+    const scanned = scanUnfencedLine(raw, sectionLevel);
+    sectionLevel = scanned.sectionLevel;
+    commands.push(...scanned.commands);
   }
   return commands;
 }
