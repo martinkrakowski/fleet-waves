@@ -486,7 +486,7 @@ export interface AttemptSeatOverrideRecord {
 
 /** CB34: the closed set of session-ending error classes. */
 export const TERMINAL_ERROR_CLASSES = [
-  'provider-auth', 'rate-limit', 'context-length', 'output-length', 'content-filter', 'network', 'aborted', 'unknown',
+  'provider-auth', 'rate-limit', 'payment', 'context-length', 'output-length', 'content-filter', 'network', 'aborted', 'unknown',
 ] as const;
 export type TerminalErrorClass = (typeof TERMINAL_ERROR_CLASSES)[number];
 
