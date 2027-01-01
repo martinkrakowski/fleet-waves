@@ -29,7 +29,7 @@ export const REVIEW_JOB_REQUEST_ID_PATTERN = /^review-[0-9A-HJKMNP-TV-Z]{26}$/;
 export const REVIEW_JOB_DEADLINE_MIN_SECONDS = 1860;
 export const REVIEW_JOB_DEADLINE_MAX_SECONDS = 2100;
 
-/** How many detached reviews may run at once, in total and on one reviewer seat. */
+/** How many detached reviews may run at once, in total and on one reviewer seat, unless the installation sets other limits. */
 export const DETACHED_REVIEW_MAX_TOTAL = 6;
 export const DETACHED_REVIEW_MAX_PER_SEAT = 2;
 /** How long a reservation that no job consumed holds its slot, in seconds. */

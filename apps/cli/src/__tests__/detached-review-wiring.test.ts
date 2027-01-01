@@ -9,7 +9,12 @@ import { isAbsolute } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import type { FleetInstallation } from '@fleet/installation';
-import type { CommandExecutorPort, ReviewJob } from '@fleet/work-execution';
+import {
+  DETACHED_REVIEW_MAX_PER_SEAT,
+  DETACHED_REVIEW_MAX_TOTAL,
+  type CommandExecutorPort,
+  type ReviewJob,
+} from '@fleet/work-execution';
 
 import { detachedReviewWiringOf, REVIEW_JOB_ENV_NAMES } from '../composition/conductor.js';
 
@@ -73,6 +78,21 @@ describe('detachedReviewWiringOf', () => {
     // The job gets a process scope of its own, outside the service that starts it.
     expect(argv).toContain('systemd-run --user --scope --collect --quiet --');
     expect(REVIEW_JOB_ENV_NAMES).toEqual(expect.arrayContaining(['XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS']));
+  });
+
+  it.each([
+    ['the defaults of the port', {}, [DETACHED_REVIEW_MAX_TOTAL, DETACHED_REVIEW_MAX_PER_SEAT]],
+    ['the configured limits', { detachedReviewMaxTotal: 10, detachedReviewMaxPerSeat: 5 }, [10, 5]],
+  ])('reserves under %s', async (_title, limits, expected) => {
+    const { calls, executor } = recordingExecutor();
+    const { reviewJobs } = detachedReviewWiringOf(
+      installationWith({ detachedReviews: true, ...limits }), STATE_DIR, {}, executor,
+    );
+    await reviewJobs!.reserve({ seatKey: 'seat-1', requestId: REQUEST_ID });
+    const [argv] = calls[0]!;
+    // After the request id and the digest of the seat key.
+    const at = argv.indexOf(REQUEST_ID) + 2;
+    expect(argv.slice(at, at + 2)).toEqual(expected.map(String));
   });
 
   it('leaves a variable out when the conductor does not have it', async () => {

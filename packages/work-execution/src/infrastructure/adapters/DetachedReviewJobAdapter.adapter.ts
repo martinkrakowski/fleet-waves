@@ -375,6 +375,9 @@ export interface DetachedReviewJobAdapterOptions {
   readonly timeoutMs?: number;
   /** Gives a job a process scope of its own, as words without spaces or shell patterns; absent, none. */
   readonly launcherArgv?: readonly string[];
+  /** How many jobs may run at once, in total and on one seat; absent, the port's defaults. Anything but a positive whole number grants nothing. */
+  readonly maxTotal?: number;
+  readonly maxPerSeat?: number;
 }
 
 const LAUNCHER_WORD_PATTERN = /^[A-Za-z0-9/._=:@%+,-]+$/;
@@ -525,13 +528,16 @@ export class DetachedReviewJobAdapter implements ReviewJobPort {
     try {
       const { seatKey, requestId } = snapshotPlainDataRecord(request) ?? {};
       if (this.dirOf(requestId) === null || typeof seatKey !== 'string' || seatKey === '') return { outcome: 'full' };
+      const maxTotal = this.options.maxTotal ?? DETACHED_REVIEW_MAX_TOTAL;
+      const maxPerSeat = this.options.maxPerSeat ?? DETACHED_REVIEW_MAX_PER_SEAT;
+      if (![maxTotal, maxPerSeat].every((limit) => Number.isSafeInteger(limit) && limit > 0)) return { outcome: 'full' };
       const result = await this.executor.run(
         [
           'sh', '-c', RESERVE_SCRIPT, 'fleet-review-job-reserve', this.options.root, requestId as string,
           createHash('sha256').update(seatKey).digest('hex').slice(0, 16),
           ...[
-            DETACHED_REVIEW_MAX_TOTAL,
-            DETACHED_REVIEW_MAX_PER_SEAT,
+            maxTotal,
+            maxPerSeat,
             DETACHED_REVIEW_TICKET_SECONDS,
             DETACHED_REVIEW_QUEUE_MAX_AGE_SECONDS,
             REVIEW_JOB_DEADLINE_MAX_SECONDS,

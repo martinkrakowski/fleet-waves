@@ -1053,6 +1053,39 @@ describe('policy.conductor.ciRerunFailedOnce', () => {
   });
 });
 
+describe.each([
+  { key: 'detachedReviewMaxTotal', standard: 6, max: 24 },
+  { key: 'detachedReviewMaxPerSeat', standard: 2, max: 12 },
+] as const)('policy.conductor.$key', ({ key, standard, max }) => {
+  const resolved = (conductor: object) => resolveConductorPolicy({ conductor: { enabled: true, ...conductor } } as never);
+
+  it('resolves to its default when absent and keeps the default conductor revision', () => {
+    expect(DEFAULT_CONDUCTOR_POLICY[key]).toBe(standard);
+    expect(resolved({})[key]).toBe(standard);
+    expect(conductorRevision(resolved({ [key]: standard }))).toBe(conductorRevision(resolved({})));
+  });
+
+  it('accepts an integer within its bounds and changes the revision when it is not the default', () => {
+    for (const value of [1, standard, max]) {
+      const parsed = parseV2Fixture(withConductor({ enabled: true, [key]: value }));
+      expect(parsed.policy?.conductor?.[key]).toBe(value);
+      expect(resolveConductorPolicy(parsed.policy)[key]).toBe(value);
+    }
+    expect(conductorRevision(resolved({ [key]: max }))).not.toBe(conductorRevision(resolved({})));
+  });
+
+  it('refuses a value out of bounds or of the wrong type, and resolves a malformed one to the default policy', () => {
+    for (const value of [0, max + 1, -1, 1.5, String(standard), null]) {
+      const result = parseInstallation(withConductor({ enabled: true, [key]: value }));
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors).toEqual([`policy.conductor.${key}: must be an integer 1..${max}`]);
+      }
+      expect(resolved({ detachedReviews: true, [key]: value })).toEqual(DEFAULT_CONDUCTOR_POLICY);
+    }
+  });
+});
+
 describe('policy.conductor.maxSeatParks', () => {
   it('defaults to 3 and keeps the default conductor revision', () => {
     expect(DEFAULT_CONDUCTOR_POLICY.maxSeatParks).toBe(3);

@@ -465,6 +465,65 @@ describe('DetachedReviewJobAdapter', () => {
       expect(await reserve(nth(5), 'seat-2')).toEqual(RESERVED);
     });
 
+    describe('a recorded queue: one review running, six waiting, five of them on its seat', () => {
+      /** Seconds each review had waited, oldest first; the seat key tells the two seats apart. */
+      const WAITING = [
+        { n: 1, seat: 'seat-1', waited: 415 }, { n: 2, seat: 'seat-1', waited: 203 }, { n: 3, seat: 'seat-2', waited: 177 },
+        { n: 4, seat: 'seat-1', waited: 33 }, { n: 5, seat: 'seat-1', waited: 10 }, { n: 6, seat: 'seat-1', waited: 5 },
+      ];
+      const limited = (maxTotal: number, maxPerSeat: number): DetachedReviewJobAdapter =>
+        new DetachedReviewJobAdapter(new LocalExecutor(), { root, cliArgv: ['/usr/bin/true'], maxTotal, maxPerSeat });
+      /** One visit to each waiting review, newest first: the least favourable order. */
+      async function grantedInOnePass(target: DetachedReviewJobAdapter): Promise<number[]> {
+        const granted: number[] = [];
+        for (const { n, seat } of [...WAITING].reverse()) {
+          if ((await target.reserve({ seatKey: seat, requestId: nth(n) })).outcome === 'reserved') granted.push(n);
+        }
+        return granted.sort();
+      }
+
+      beforeEach(async () => {
+        expect((await startReserved(adapter, jobOf({}, requestOf({ requestId: nth(0) })))).outcome).toBe('started');
+        await started(nth(0));
+        for (const { n, seat, waited } of WAITING) {
+          const digest = createHash('sha256').update(seat).digest('hex').slice(0, 16);
+          writeFileSync(slot(`queue-${nth(n)}`), `${nowSec() - waited} ${digest} ${nth(n)}\n`, { mode: 0o600 });
+        }
+      });
+
+      it('without limits set, one pass serves the oldest review of each seat only', async () => {
+        expect(await grantedInOnePass(adapter)).toEqual([1, 3]);
+      });
+
+      it('with 10 in total and 6 on one seat, one pass serves all six', async () => {
+        expect(await grantedInOnePass(limited(10, 6))).toEqual([1, 2, 3, 4, 5, 6]);
+        expect(readdirSync(join(root, 'slots')).filter((name) => name.startsWith('queue'))).toEqual([]);
+      });
+
+      it('holds a raised limit for the seat, serving the oldest first', async () => {
+        expect(await grantedInOnePass(limited(10, 4))).toEqual([1, 2, 3, 4]);
+      });
+
+      it('holds a raised limit in total, serving the oldest first', async () => {
+        expect(await grantedInOnePass(limited(4, 12))).toEqual([1, 2, 3]);
+      });
+
+      it('a lower limit after a restart counts what still holds a slot and grants nothing above it', async () => {
+        await grantedInOnePass(limited(10, 6));
+        for (const seat of ['seat-1', 'seat-3']) {
+          expect(await limited(6, 2).reserve({ seatKey: seat, requestId: nth(7) })).toEqual(FULL);
+        }
+        expect(await limited(10, 2).reserve({ seatKey: 'seat-3', requestId: nth(8) })).toEqual(RESERVED);
+      });
+
+      it.each([[0, 2], [6, 0], [1.5, 2], [6, Number.NaN], [Number.POSITIVE_INFINITY, 2]])(
+        'grants nothing with limits that are not positive whole numbers (%s, %s)',
+        async (maxTotal, maxPerSeat) => {
+          expect(await grantedInOnePass(limited(maxTotal, maxPerSeat))).toEqual([]);
+        },
+      );
+    });
+
     it('grants exactly one of two concurrent reservations for the last slot', async () => {
       for (let round = 0; round < 5; round += 1) {
         rmSync(root, { recursive: true, force: true });

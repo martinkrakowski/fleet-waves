@@ -102,6 +102,9 @@ export function canonicalConductorJson(policy: ResolvedConductorPolicy): string 
     ...(policy.gateSequence ? { gateSequence: true } : {}),
     // Hashed only when it is on, so existing installations keep their revision.
     ...(policy.detachedReviews ? { detachedReviews: true } : {}),
+    // Hashed only when they differ from the defaults, so existing installations keep their revision.
+    ...(policy.detachedReviewMaxTotal === 6 ? {} : { detachedReviewMaxTotal: policy.detachedReviewMaxTotal }),
+    ...(policy.detachedReviewMaxPerSeat === 2 ? {} : { detachedReviewMaxPerSeat: policy.detachedReviewMaxPerSeat }),
     // Hashed only when it is on, so existing installations keep their revision.
     ...(policy.ciRerunFailedOnce ? { ciRerunFailedOnce: true } : {}),
     // Hashed only when it is on, so existing installations keep their revision.

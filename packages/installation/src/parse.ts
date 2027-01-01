@@ -104,6 +104,8 @@ import {
   CONDUCTOR_CI_FIX_ROUNDS_BOUNDS,
   CONDUCTOR_REVIEW_FIX_ROUNDS_BOUNDS,
   CONDUCTOR_MAX_SEAT_PARKS_BOUNDS,
+  CONDUCTOR_DETACHED_REVIEW_MAX_TOTAL_BOUNDS,
+  CONDUCTOR_DETACHED_REVIEW_MAX_PER_SEAT_BOUNDS,
   CONDUCTOR_MAX_DIFF_LINES_BOUNDS,
   CONDUCTOR_MAX_DIFF_FILES_BOUNDS,
   CONDUCTOR_ORCHESTRATOR_TICK_CAP_BOUNDS,
@@ -3882,6 +3884,20 @@ function parseConductorPolicy(
   const detachedReviews = Object.hasOwn(value, 'detachedReviews')
     ? readRequiredBoolean(value, 'detachedReviews', 'policy.conductor.detachedReviews', errors)
     : undefined;
+  const detachedReviewMaxTotal = readConductorMinutes(
+    value,
+    'detachedReviewMaxTotal',
+    'policy.conductor',
+    CONDUCTOR_DETACHED_REVIEW_MAX_TOTAL_BOUNDS,
+    errors,
+  );
+  const detachedReviewMaxPerSeat = readConductorMinutes(
+    value,
+    'detachedReviewMaxPerSeat',
+    'policy.conductor',
+    CONDUCTOR_DETACHED_REVIEW_MAX_PER_SEAT_BOUNDS,
+    errors,
+  );
   const reviewQueueCap = Object.hasOwn(value, 'reviewQueueCap')
     ? readRequiredBoolean(value, 'reviewQueueCap', 'policy.conductor.reviewQueueCap', errors)
     : undefined;
@@ -3918,6 +3934,8 @@ function parseConductorPolicy(
     ...(maxDiffFiles !== undefined ? { maxDiffFiles } : {}),
     ...(gateSequence !== undefined ? { gateSequence } : {}),
     ...(detachedReviews !== undefined ? { detachedReviews } : {}),
+    ...(detachedReviewMaxTotal !== undefined ? { detachedReviewMaxTotal } : {}),
+    ...(detachedReviewMaxPerSeat !== undefined ? { detachedReviewMaxPerSeat } : {}),
     ...(reviewQueueCap !== undefined ? { reviewQueueCap } : {}),
     ...(ciRerunFailedOnce !== undefined ? { ciRerunFailedOnce } : {}),
     ...(salvageResume !== undefined ? { salvageResume } : {}),
