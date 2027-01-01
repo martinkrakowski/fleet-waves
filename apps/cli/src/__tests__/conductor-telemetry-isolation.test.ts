@@ -15,7 +15,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 
 import { resolveConductorPolicy, type FleetInstallation } from '@fleet/installation';
 import {
@@ -427,6 +427,24 @@ const STOP_RACE_MS = 2_000;
 /** Far above what a run takes on a slow machine, and far below the 60 s of the read that does not answer. */
 const RUN_LIMIT_MS = 20_000;
 
+/**
+ * The stop race is the only wait a run asks for. A timer above the run limit is the heartbeat of a pass, which ends
+ * with the pass; a run that waited for one would break the run limit itself.
+ */
+function expectOnlyTheStopRace(delays: readonly (number | undefined)[]): void {
+  const waits = delays.map((ms) => ms ?? 0).filter((ms) => ms <= RUN_LIMIT_MS);
+  expect(waits).toContain(STOP_RACE_MS);
+  expect(waits.filter((ms) => ms > STOP_RACE_MS)).toEqual([]);
+  expect(waits.reduce((sum, ms) => sum + ms, 0)).toBeLessThan(2 * STOP_RACE_MS);
+}
+
+/** The timer of the read that does not answer; cleared after each test. */
+let pendingRead: ReturnType<typeof setTimeout> | undefined;
+afterEach(() => {
+  clearTimeout(pendingRead);
+  pendingRead = undefined;
+});
+
 const unhandledRejections: unknown[] = [];
 function onUnhandledRejection(reason: unknown): void {
   unhandledRejections.push(reason);
@@ -479,10 +497,9 @@ const ISOLATION_FAULTS: readonly IsolationFault[] = [
     name: 'a repository read pending for 60 seconds',
     runtime: (base, dir) => {
       const realRunRepo = new LaneRunRepositoryAdapter({ stateDir: dir, readOnly: true });
-      let timer: ReturnType<typeof setTimeout> | undefined;
       const pendingPromise = new Promise<LaneRunRecord | null>((resolve) => {
-        timer = setTimeout(() => resolve(null), 60_000);
-        timer.unref();
+        pendingRead = setTimeout(() => resolve(null), 60_000);
+        pendingRead.unref();
       });
       const faultedRunRepo = {
         ...realRunRepo,
@@ -648,7 +665,7 @@ describe('conductor telemetry isolation (OT5, plan §3.7)', { timeout: 30_000 },
       expect(result.stderr).toEqual(baseline.stderr);
       expect(faultJournal).toEqual(baselineJournal);
       expect(await snapshot(dir)).toEqual(baselineState);
-      expect(delays).toContain(STOP_RACE_MS);
+      expectOnlyTheStopRace(delays);
       expect(elapsedMs).toBeLessThan(RUN_LIMIT_MS);
 
       // Let any late rejection surface before asserting none is unhandled.
@@ -821,7 +838,7 @@ describe('conductor telemetry isolation (OT5, plan §3.7)', { timeout: 30_000 },
     const delays = timers.mock.calls.map(([, ms]) => ms);
     timers.mockRestore();
     expect(result.code).toBe(0);
-    expect(delays).toContain(STOP_RACE_MS);
+    expectOnlyTheStopRace(delays);
     expect(elapsedMs).toBeLessThan(RUN_LIMIT_MS);
 
     const after = await snapshot(dir);

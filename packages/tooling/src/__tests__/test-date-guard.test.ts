@@ -79,6 +79,10 @@ describe('findTimeBombDates input refusals', () => {
         read('own keys');
         return [];
       },
+      has: (target, key) => {
+        read(key);
+        return Reflect.has(target, key);
+      },
       get: (target, key) => {
         read(key);
         return Reflect.get(target, key) as unknown;

@@ -47,6 +47,18 @@ describe('node deploy command probe', () => {
     }
   }
 
+  /** Ends the sleep whose id the stub wrote if it still runs, so a failed test leaves nothing behind. */
+  function endSleep(pidFile: string): void {
+    try {
+      const pid = Number(readFileSync(pidFile, 'utf8'));
+      // The id may belong to another process by now: only the sleep of this test is ended.
+      const ours = pid > 1 && /^\/bin\/sleep\0(60|70)\0$/.test(readFileSync(`/proc/${pid}/cmdline`, 'utf8'));
+      if (ours) process.kill(pid, 'SIGKILL');
+    } catch {
+      // No id was written, or the process is gone.
+    }
+  }
+
   /** The sleeping background process whose id the stub wrote is gone long before its 60 s are over. */
   async function expectKilled(pidFile: string): Promise<void> {
     const pid = Number(readFileSync(pidFile, 'utf8'));
@@ -153,13 +165,17 @@ describe('node deploy command probe', () => {
     const run = probe({ budgetMs: 80_000 });
     const pidFile = join(dir, 'PID');
     const stub = script(dir, 'bg', `/bin/sleep 60 &\necho $! > ${pidFile}\necho started; exit 0`);
-    const started = Date.now();
-    const result = await run([stub], dir);
-    expect(result.exitCode).toBe(0);
-    expect(result.outcome).toBe('exited');
-    // Takes the grace of 0.5 s; waiting for the output to close takes 60 s.
-    expect(Date.now() - started).toBeLessThan(20_000);
-    await expectKilled(pidFile);
+    try {
+      const started = Date.now();
+      const result = await run([stub], dir);
+      expect(result.exitCode).toBe(0);
+      expect(result.outcome).toBe('exited');
+      // Takes the grace of 0.5 s; waiting for the output to close takes 60 s.
+      expect(Date.now() - started).toBeLessThan(20_000);
+      await expectKilled(pidFile);
+    } finally {
+      endSleep(pidFile);
+    }
   }, 90_000);
 
   it('kills a background process that redirected its output once the command exits', async () => {
@@ -170,13 +186,17 @@ describe('node deploy command probe', () => {
       'redirect',
       `/bin/sleep 60 >/dev/null 2>&1 &\necho $! > ${pidFile}\necho started; exit 0`,
     );
-    const started = Date.now();
-    const result = await run([stub], dir);
-    expect(result.exitCode).toBe(0);
-    expect(result.outcome).toBe('exited');
-    // Takes no wait at all; waiting for the background process takes 60 s.
-    expect(Date.now() - started).toBeLessThan(20_000);
-    await expectKilled(pidFile);
+    try {
+      const started = Date.now();
+      const result = await run([stub], dir);
+      expect(result.exitCode).toBe(0);
+      expect(result.outcome).toBe('exited');
+      // Takes no wait at all; waiting for the background process takes 60 s.
+      expect(Date.now() - started).toBeLessThan(20_000);
+      await expectKilled(pidFile);
+    } finally {
+      endSleep(pidFile);
+    }
   }, 90_000);
 
   it('reports budget-exhausted without spawning once the deadline has passed', async () => {
@@ -203,12 +223,17 @@ describe('node deploy command probe', () => {
       budgetMs: 60_000,
       now: () => (tick++ === 0 ? 0 : 59_800),
     });
-    const stub = script(dir, 'sleepy', '/bin/sleep 70');
-    const started = Date.now();
-    const result = await run([stub], dir);
-    expect(result.outcome).toBe('timed-out');
-    // Takes the 0.2 s left; the whole budget is 60 s.
-    expect(Date.now() - started).toBeLessThan(20_000);
+    const pidFile = join(dir, 'PID');
+    const stub = script(dir, 'sleepy', `echo $$ > ${pidFile}\nexec /bin/sleep 70`);
+    try {
+      const started = Date.now();
+      const result = await run([stub], dir);
+      expect(result.outcome).toBe('timed-out');
+      // Takes the 0.2 s left; the whole budget is 60 s.
+      expect(Date.now() - started).toBeLessThan(20_000);
+    } finally {
+      endSleep(pidFile);
+    }
   }, 90_000);
 
   it('keeps only the tail of a long output and says it was truncated', async () => {
