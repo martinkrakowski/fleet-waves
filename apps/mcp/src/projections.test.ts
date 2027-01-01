@@ -16,6 +16,7 @@ import {
   projectQuestion,
   projectQuestionResult,
   projectReaperFindingList,
+  projectRequestResult,
   projectSeatAssignments,
   projectSeatCatalog,
   projectSeatNext,
@@ -1726,5 +1727,187 @@ describe("projectReaperFindingList", () => {
       truncated: true,
       findings: [PROJECTED_REAPER_FINDING],
     });
+  });
+});
+
+const REQUEST_VIEW = {
+  requestId: "request-example-1",
+  revision: 2,
+  kind: "dispatch-attempt",
+  projectId: "project-example-1",
+  target: { attemptId: "attempt-example-1", extraTargetField: "dropped" },
+  requestedBy: { via: "web" },
+  createdAtIso: "2026-12-30T10:00:00.000Z",
+  expiresAtIso: "2026-12-31T10:00:00.000Z",
+  updatedAtIso: "2026-12-30T10:05:00.000Z",
+  state: "queued",
+  claimCount: 0,
+  deferredUntilIso: null,
+  reason: null,
+  linked: null,
+  extraField: "dropped",
+};
+
+const PROJECTED_REQUEST_VIEW = {
+  requestId: "request-example-1",
+  revision: 2,
+  kind: "dispatch-attempt",
+  projectId: "project-example-1",
+  target: { attemptId: "attempt-example-1" },
+  state: "queued",
+  createdAtIso: "2026-12-30T10:00:00.000Z",
+  expiresAtIso: "2026-12-31T10:00:00.000Z",
+  updatedAtIso: "2026-12-30T10:05:00.000Z",
+  deferredUntilIso: null,
+};
+
+describe("projectRequestResult", () => {
+  it("keeps the listed fields of a request answer", () => {
+    const projected = projectRequestResult({
+      outcome: "created",
+      request: {
+        ...REQUEST_VIEW,
+        deferredUntilIso: "2026-12-30T12:00:00.000Z",
+      },
+      extraField: "dropped",
+    });
+    expect(projected).toEqual({
+      outcome: "created",
+      request: {
+        ...PROJECTED_REQUEST_VIEW,
+        deferredUntilIso: "2026-12-30T12:00:00.000Z",
+      },
+    });
+    expect(
+      projectRequestResult({
+        outcome: "exists",
+        request: REQUEST_VIEW,
+      }),
+    ).toEqual({
+      outcome: "exists",
+      request: PROJECTED_REQUEST_VIEW,
+    });
+  });
+
+  it("reads a malformed request answer as unknown", () => {
+    const validRequest = { requestId: "request-example-1" };
+    for (const input of [
+      null,
+      undefined,
+      "text",
+      7,
+      [],
+      {},
+      { outcome: "created" },
+      { outcome: "created", request: null },
+      { outcome: "created", request: [] },
+      { outcome: "created", request: "text" },
+      { outcome: "created", request: { revision: 1 } },
+      { outcome: "created", request: { requestId: 7 } },
+      { outcome: "created", request: { requestId: "" } },
+      { outcome: "created", request: { length: 1, 0: validRequest } },
+      { outcome: "refused", request: validRequest },
+      { outcome: "unknown", request: validRequest },
+      { outcome: null, request: validRequest },
+      { outcome: 7, request: validRequest },
+    ]) {
+      expect(projectRequestResult(input)).toEqual({ outcome: "unknown" });
+    }
+  });
+
+  it("drops session, claim and reason from a request answer", () => {
+    const projected = projectRequestResult({
+      outcome: "created",
+      request: {
+        ...REQUEST_VIEW,
+        sessionId: "session-marker",
+        claim: {
+          orchestratorId: "orchestrator-marker",
+          fence: 3,
+          leaseUntilIso: "2026-12-30T11:00:00.000Z",
+        },
+        claimCount: 2,
+        requestedBy: { via: "web", sessionId: "session-marker" },
+        reason: {
+          reasonKind: "policy",
+          detail: "reason-text-marker",
+        },
+        linked: { attemptId: "attempt-marker", journalKey: "journal-marker" },
+      },
+    });
+    expect(projected).toEqual({
+      outcome: "created",
+      request: PROJECTED_REQUEST_VIEW,
+    });
+    const encoded = JSON.stringify(projected);
+    expect(encoded).not.toContain("session-marker");
+    expect(encoded).not.toContain("orchestrator-marker");
+    expect(encoded).not.toContain("reason-text-marker");
+    expect(encoded).not.toContain("claimCount");
+    expect(encoded).not.toContain("requestedBy");
+    expect(encoded).not.toContain("linked");
+  });
+
+  it("keeps an unknown target or wrong-typed field as null", () => {
+    expect(
+      projectRequestResult({
+        outcome: "created",
+        request: {
+          ...REQUEST_VIEW,
+          requestId: "request-example-2",
+          revision: "2",
+          target: { otherId: "dropped" },
+        },
+      }),
+    ).toEqual({
+      outcome: "created",
+      request: {
+        ...PROJECTED_REQUEST_VIEW,
+        requestId: "request-example-2",
+        revision: null,
+        target: null,
+      },
+    });
+    expect(
+      projectRequestResult({
+        outcome: "created",
+        request: {
+          ...REQUEST_VIEW,
+          target: { length: 1, 0: "attempt-example-1" },
+        },
+      }),
+    ).toEqual({
+      outcome: "created",
+      request: {
+        ...PROJECTED_REQUEST_VIEW,
+        target: null,
+      },
+    });
+  });
+
+  it("drops reserved keys from a request answer", () => {
+    const request: Record<string, unknown> = {
+      ...REQUEST_VIEW,
+      constructor: "dropped",
+      prototype: "dropped",
+    };
+    Object.defineProperty(request, "__proto__", {
+      value: "dropped",
+      enumerable: true,
+    });
+    const projected = projectRequestResult({ outcome: "created", request });
+    expect(projected).toEqual({
+      outcome: "created",
+      request: PROJECTED_REQUEST_VIEW,
+    });
+    expect(Object.hasOwn(projected, "__proto__")).toBe(false);
+    expect(Object.hasOwn(projected, "constructor")).toBe(false);
+    expect(Object.hasOwn(projected, "prototype")).toBe(false);
+    const projectedRequest = "request" in projected ? projected.request : null;
+    expect(projectedRequest).not.toBeNull();
+    expect(Object.hasOwn(projectedRequest ?? {}, "__proto__")).toBe(false);
+    expect(Object.hasOwn(projectedRequest ?? {}, "constructor")).toBe(false);
+    expect(Object.hasOwn(projectedRequest ?? {}, "prototype")).toBe(false);
+    expect(JSON.stringify(projected)).not.toContain("dropped");
   });
 });

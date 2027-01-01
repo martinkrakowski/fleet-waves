@@ -1911,3 +1911,85 @@ export function projectReaperFindingList(
     return { outcome: "unknown", store: null, reason: null };
   }
 }
+
+export type RequestTargetProjection =
+  | { readonly attemptId: string | null }
+  | { readonly workOrderId: string | null }
+  | { readonly runId: string | null };
+
+export interface RequestProjection {
+  readonly requestId: string | null;
+  readonly revision: number | null;
+  readonly kind: string | null;
+  readonly projectId: string | null;
+  readonly target: RequestTargetProjection | null;
+  readonly state: string | null;
+  readonly createdAtIso: string | null;
+  readonly expiresAtIso: string | null;
+  readonly updatedAtIso: string | null;
+  readonly deferredUntilIso: string | null;
+}
+
+export type RequestResultProjection =
+  | {
+      readonly outcome: "created" | "exists";
+      readonly request: RequestProjection;
+    }
+  | { readonly outcome: "unknown" };
+
+function projectRequestTarget(value: unknown): RequestTargetProjection | null {
+  const target = asRecord(value);
+  if (!target) {
+    return null;
+  }
+  if (Object.hasOwn(target, "attemptId")) {
+    return { attemptId: asString(target.attemptId) };
+  }
+  if (Object.hasOwn(target, "workOrderId")) {
+    return { workOrderId: asString(target.workOrderId) };
+  }
+  if (Object.hasOwn(target, "runId")) {
+    return { runId: asString(target.runId) };
+  }
+  return null;
+}
+
+/**
+ * Project the answer of an orchestrator request write (MX6b): only the listed
+ * fields of the request view cross, never a session id, a claim or any reason
+ * text. An answer without a known outcome or without a request id reads as
+ * `{ outcome: "unknown" }`. Never throws.
+ */
+export function projectRequestResult(
+  result: unknown,
+): RequestResultProjection {
+  try {
+    const record = asRecord(result);
+    const outcome = asString(record?.outcome);
+    if (outcome !== "created" && outcome !== "exists") {
+      return { outcome: "unknown" };
+    }
+    const request = asRecord(record?.request);
+    const requestId = asString(request?.requestId);
+    if (requestId === null || requestId.trim().length === 0) {
+      return { outcome: "unknown" };
+    }
+    return {
+      outcome,
+      request: {
+        requestId,
+        revision: asNumber(request?.revision),
+        kind: asString(request?.kind),
+        projectId: asString(request?.projectId),
+        target: projectRequestTarget(request?.target),
+        state: asString(request?.state),
+        createdAtIso: asString(request?.createdAtIso),
+        expiresAtIso: asString(request?.expiresAtIso),
+        updatedAtIso: asString(request?.updatedAtIso),
+        deferredUntilIso: asString(request?.deferredUntilIso),
+      },
+    };
+  } catch {
+    return { outcome: "unknown" };
+  }
+}
