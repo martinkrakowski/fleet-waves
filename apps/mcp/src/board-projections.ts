@@ -241,17 +241,30 @@ export interface ProjectedCard {
   readonly firstBlocker: ProjectedGuard | null;
 }
 
+/** The key of a card is the text of its lane ref: it is returned only when every id in it passes `asRefId`. */
+function keyText(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > MAX_TEXT_CHARS) return null;
+  if (value.startsWith("wo:")) return asRefId(value.slice(3), false) === null ? null : value;
+  const ids = value.split("/");
+  return ids.length === 3 && ids.every((id) => asRefId(id, true) !== null) ? value : null;
+}
+
+/** A work-order id beside its card, checked like the same id in a ref. */
+function workOrderId(value: unknown): string | null {
+  return asRefId(value, false);
+}
+
 function readCard(value: unknown): { card: ProjectedCard; cut: boolean } | null {
   const card = asRecord(value);
   if (card === null) return null;
-  const workOrders = readList(card.workOrderIds, MAX_CARD_WORK_ORDER_IDS, asString);
+  const workOrders = readList(card.workOrderIds, MAX_CARD_WORK_ORDER_IDS, workOrderId);
   const pullRequests = readList(card.pullRequests, MAX_CARD_PULL_REQUESTS, projectPullRequest);
   const counts = asRecord(card.waitCounts);
   return {
     card: {
-      ref: asString(card.key),
-      projectId: asString(card.projectId),
-      planId: asString(card.planId),
+      ref: keyText(card.key),
+      projectId: asRefId(card.projectId, true),
+      planId: asRefId(card.planId, true),
       label: asString(card.label),
       placement: asEnum(card.placement, PLACEMENTS),
       tier: asTier(card.tier),

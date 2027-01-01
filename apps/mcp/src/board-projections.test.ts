@@ -491,6 +491,18 @@ describe("work board and board lane projections", () => {
     expect(readLane(laneResult({}, { truncated: { nodeCap: "yes" } })).truncated).toBe(false);
   });
 
+  it("returns the key and the ids of a card only when they cannot name a path", () => {
+    const card = (fields: Record<string, unknown>) => projectCard({ ...clone(smallCard(0)), ...fields });
+    const bad = ["p/q/../../srv/secrets/x.md", "/srv/a/b", "p/../lane", "p/q", "p/q/r/s", "p/q/a b", "p/q/a\\b", "//", "", "wo:", "wo:a/b", "wo:/etc/x"];
+    for (const key of bad) expect(card({ key }).ref).toBeNull();
+    for (const key of ["proj-1/plan-1/lane-A", "wo:wo-77"]) expect(card({ key }).ref).toBe(key);
+    for (const id of ["../x", "a/b", "a b", "a..b"]) {
+      expect(card({ projectId: id }).projectId).toBeNull();
+      expect(card({ planId: id }).planId).toBeNull();
+    }
+    expect(card({ workOrderIds: ["wo-1", "/srv/x", "a b", "wo-2"] }).workOrderIds).toEqual(["wo-1", "wo-2"]);
+  });
+
   it("cuts each list at its limit and says so", () => {
     const many = Array.from({ length: 201 }, (_, i) => smallCard(i));
     const over = readBoard(boardResult({ lanes: many, sources: [] }));
