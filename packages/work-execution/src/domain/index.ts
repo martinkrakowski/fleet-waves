@@ -118,6 +118,8 @@ export * from "./merge-queue-operations.js";
 export * from "./merge-queue-records.js";
 export * from "./merge-queue-settle.js";
 export * from "./merge-rule-identity.js";
+export * from "./merge-rule-description.js";
+export * from "./merge-rule-size.js";
 export * from "./merge-train-candidate.js";
 export * from "./merged-prerequisite.js";
 export * from "./merged-tree.js";

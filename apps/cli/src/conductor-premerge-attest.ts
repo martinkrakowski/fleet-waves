@@ -416,31 +416,103 @@ const GATE_CONTEXT = 'gate';
 interface AttestationCi {
   readonly mustPass: readonly string[];
   readonly ignorePendingStatus?: { readonly context: string; readonly posterLogin: string };
+  /** Present only when the merge policy names apps; an empty list is a rule that nothing passes. */
+  readonly mustPassApps?: readonly { readonly context: string; readonly appSlug: string }[];
+}
+
+/** Marker for a missing own data property. */
+const ABSENT = Symbol('absent');
+/** Marker for an own property that cannot be read as data (accessor or hostile descriptor). */
+const UNREADABLE = Symbol('unreadable');
+
+/**
+ * The own data value of one key, read through its descriptor so a getter never runs:
+ * `ABSENT` when the key is missing, `UNREADABLE` when it is an accessor or the
+ * descriptor read itself throws.
+ */
+function ownDataOf(source: unknown, key: string): unknown | typeof ABSENT | typeof UNREADABLE {
+  if (typeof source !== 'object' || source === null) {
+    return ABSENT;
+  }
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(source, key);
+    if (descriptor === undefined) {
+      return ABSENT;
+    }
+    return 'value' in descriptor ? descriptor.value : UNREADABLE;
+  } catch {
+    return UNREADABLE;
+  }
 }
 
 /**
- * The merge policy's answer for the installation's repository. An unreadable policy, no matching
- * repository or no configured poster ignores nothing, so a pending `premerge` still refuses.
+ * Whether any repository of the installation's own `policy.merge.repos` carries an own
+ * `requiredContextApps` key. Reads own data properties only, never throws and never runs a
+ * getter; when a present `repos` value cannot be read as plain data, answer `true` so the
+ * unusable fallback rule wins.
+ */
+function installationHasRequiredContextApps(runtime: FleetCliRuntime): boolean {
+  let current: unknown = runtime;
+  for (const key of ['installation', 'policy', 'merge', 'repos']) {
+    const next = ownDataOf(current, key);
+    if (next === UNREADABLE) {
+      return true;
+    }
+    if (next === ABSENT) {
+      return false;
+    }
+    current = next;
+  }
+  const snapshot = safePlainSnapshot(current);
+  if (snapshot === null) {
+    return true;
+  }
+  for (const entry of Object.values(snapshot)) {
+    const apps = ownDataOf(entry, 'requiredContextApps');
+    if (apps === UNREADABLE || apps !== ABSENT) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The merge policy's answer for the installation's repository. An unreadable policy, unknown
+ * policy outcome, no matching repository or a throw ignores nothing, so a pending `premerge`
+ * still refuses; when the installation declares `requiredContextApps` and the rule cannot be
+ * read, the empty `mustPassApps` makes the rule unusable instead of falling back to name-only.
  */
 export async function attestationCiRule(runtime: FleetCliRuntime): Promise<AttestationCi> {
-  const strict: AttestationCi = { mustPass: [GATE_CONTEXT] };
+  const fallback = (): AttestationCi =>
+    installationHasRequiredContextApps(runtime)
+      ? { mustPass: [GATE_CONTEXT], mustPassApps: [] }
+      : { mustPass: [GATE_CONTEXT] };
   try {
     const repository = forgeRepositoryOf(runtime.installation);
     const answer = await runtime.daemon.mergePolicy.readMergePolicy();
     if (repository === undefined || answer.outcome !== 'known') {
-      return strict;
+      return fallback();
     }
     const entry = findMergeRepository(answer.repositories, `${repository.owner}/${repository.repo}`);
     if (entry === undefined) {
-      return strict;
+      return fallback();
     }
     const mustPass = [...new Set([GATE_CONTEXT, ...entry.requiredContexts])].filter((name) => name !== PREMERGE_CONTEXT);
     const posterLogin = entry.premergePosterLogin;
+    // Every entry is sent: a name the readers cannot use makes their rule unusable, so a doubtful map refuses.
+    const requiredContextApps = entry.requiredContextApps;
+    const mustPassApps =
+      requiredContextApps === undefined
+        ? undefined
+        : Object.entries(requiredContextApps)
+            .sort(([a], [b]) => (a < b ? -1 : 1))
+            .map(([context, appSlug]) => ({ context, appSlug }));
+    const base: AttestationCi = mustPassApps === undefined ? { mustPass } : { mustPass, mustPassApps };
     return typeof posterLogin === 'string' && posterLogin !== ''
-      ? { mustPass, ignorePendingStatus: { context: PREMERGE_CONTEXT, posterLogin } }
-      : { mustPass };
+      ? { ...base, ignorePendingStatus: { context: PREMERGE_CONTEXT, posterLogin } }
+      : base;
   } catch {
-    return strict;
+    return fallback();
   }
 }
 

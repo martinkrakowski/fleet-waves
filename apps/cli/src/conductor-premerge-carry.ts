@@ -31,8 +31,10 @@ import {
   LocalExecutor,
   RECEIPT_CARRY_MAX_CHAIN_LINKS,
   RECEIPT_CARRY_MAX_PATHS,
+  gitFolderMayMerge,
   mergeQueueRepositoryDigest,
   parseBaseBranch,
+  pinnedGitFolderArgv,
   qualifyBaseMergeCarryChain,
 } from '@fleet/work-execution';
 
@@ -167,13 +169,14 @@ export interface PremergeCarryDeps {
 
 export type GitResult = { readonly exitCode: number | null; readonly stdout: string; readonly clean: boolean };
 
+/** One git call that names the git directory, carries the shared settings and reads each commit as it was recorded. */
 export async function runGit(
   gitDir: string,
   args: readonly string[],
   env?: Readonly<Record<string, string>>,
 ): Promise<GitResult | null> {
   try {
-    const outcome = await new LocalExecutor().run(['git', `--git-dir=${gitDir}`, ...args], {
+    const outcome = await new LocalExecutor().run(pinnedGitFolderArgv(gitDir, args), {
       cwd: gitDir,
       ...(env !== undefined ? { env } : {}),
       timeoutMs: GIT_TIMEOUT_MS,
@@ -259,9 +262,18 @@ async function automaticMergeTree(gitDir: string, first: string, second: string)
   }
 }
 
-/** The default evidence read: read-only git argv against one git directory; every failure is a `null` field. */
+/**
+ * The default evidence read: read-only git argv against one git directory; every failure is a `null` field. A git
+ * directory whose own configuration is not trusted or changes merges gives no evidence.
+ */
 export async function readGitDirEvidence(request: CarryEvidenceRequest): Promise<unknown> {
   const { gitDir, reviewedHeadSha, newHeadSha, baseBranch } = request;
+  if (!(await gitFolderMayMerge(new LocalExecutor(), gitDir, GIT_TIMEOUT_MS))) {
+    return {
+      ok: true, newHeadParents: null, newHeadTreeSha: null, prChangedPaths: null,
+      secondParentOnBase: null, mainRangeBaseSha: null, automaticMergeTreeSha: null,
+    };
+  }
   const baseRef = `refs/heads/${baseBranch}`;
   const parents = await parentsOf(gitDir, newHeadSha);
   const newHeadTreeSha = await singleSha(gitDir, ['rev-parse', `${newHeadSha}^{tree}`]);
