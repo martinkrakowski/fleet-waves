@@ -17,6 +17,7 @@ import {
   inspectVersionedRecordListBytes,
   withFileLock,
 } from '../../adapters/file-store.js';
+import type * as NodeSqliteModule from '../node-sqlite.js';
 import { openStateDatabase, type StateDatabase } from '../state-database.js';
 import { formatStoreMarker, readStoreMarker, StateStoreMovedRefusedError } from '../store-marker.js';
 import { ensureWorkExecutionSchema } from '../work-execution-schema.js';
@@ -36,6 +37,26 @@ vi.mock('node:fs', async (importOriginal) => {
     return real.openSync(...args);
   };
   return { ...real, lstatSync, openSync };
+});
+
+/** How long each connection to a file may wait for a lock, in the order they were opened. */
+const lockBudgets = vi.hoisted((): (number | undefined)[] => []);
+
+vi.mock('../node-sqlite.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof NodeSqliteModule>();
+  const loadNodeSqlite = () => {
+    const loaded = actual.loadNodeSqlite();
+    if (loaded === null) return null;
+    const { DatabaseSync: RealDatabase } = loaded;
+    class WatchedDatabase extends RealDatabase {
+      constructor(...args: ConstructorParameters<typeof RealDatabase>) {
+        super(...args);
+        if (args[0] !== ':memory:') lockBudgets.push(args[1]?.timeout);
+      }
+    }
+    return { ...loaded, DatabaseSync: WatchedDatabase };
+  };
+  return { ...actual, loadNodeSqlite };
 });
 
 const GENERATION = '0123456789abcdef0123456789abcdef';
@@ -396,9 +417,16 @@ describe('the attempt store marker', () => {
       // In write-ahead-log mode a writer never blocks a reader, so the lock is taken in rollback-journal mode.
       lock.exec('PRAGMA journal_mode = DELETE');
       lock.exec('BEGIN EXCLUSIVE');
-      const startedAt = performance.now();
-      await expect(attemptStoreStamp(dir)).resolves.toBeNull();
-      expect(performance.now() - startedAt).toBeLessThan(2_000);
+      lockBudgets.length = 0;
+      // The clock stands still, so that a slow machine spends nothing of the budget before the database is opened.
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
+      try {
+        await expect(attemptStoreStamp(dir)).resolves.toBeNull();
+      } finally {
+        clock.mockRestore();
+      }
+      // One connection, which waits for the lock no longer than the budget; the default is 10 s.
+      expect(lockBudgets).toEqual([250]);
       lock.exec('ROLLBACK');
       await expect(attemptStoreStamp(dir)).resolves.toEqual({ mtimeMs: 0, size: 0, ino: 0 });
     } finally {

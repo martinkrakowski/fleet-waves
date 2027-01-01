@@ -9,7 +9,7 @@
  * throw, and never echo an input value; secret-shaped text is refused.
  */
 
-import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
+import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS, repositoryKey, sameRepository } from '@fleet/shared';
 import { plainArrayCopy, readPlainObject, readPlainObjectWithOptional } from '../record-input.js';
 import {
   OWNER_ITEM_GATING_KINDS,
@@ -884,9 +884,9 @@ export function ownerItemKeys(record: OwnerItemRecord): readonly string[] {
   return Array.from(new Set(keys)).sort((a, b) => a.localeCompare(b));
 }
 
-/** JSON.stringify(['merge', projectId, repository, number]) — never a template literal. */
+/** JSON.stringify(['merge', projectId, repositoryKey(repository), number]) — never a template literal. */
 export function ownerItemMergeKey(projectId: string, repository: string, number: number): string {
-  return JSON.stringify(['merge', projectId, repository, number]);
+  return JSON.stringify(['merge', projectId, repositoryKey(repository), number]);
 }
 
 /** JSON.stringify(['plan-decision', projectId, planId, decisionId]). */
@@ -1167,7 +1167,7 @@ export class OwnerItem {
     if (
       prRef === undefined ||
       prRef.kind !== 'pr' ||
-      prRef.repository !== observation.repository ||
+      !sameRepository(prRef.repository, observation.repository) ||
       prRef.number !== observation.number
     ) {
       return { success: false, error: new Error('OwnerItem observation names another PR'), code: 'invalid' };

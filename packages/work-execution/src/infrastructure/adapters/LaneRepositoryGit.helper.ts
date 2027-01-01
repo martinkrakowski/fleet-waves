@@ -137,14 +137,18 @@ export async function readCloneFolders(executor: CommandExecutorPort, clonePath:
   return { gitDir, objects, shallow };
 }
 
-/** What `git cat-file` calls the object, or null when the repository says that it does not have it. */
+/**
+ * What `git cat-file` calls the object, or null when the repository says that it does not have it.
+ * `gitArgv` builds the command; a caller whose repository is bare and named by the call passes its own.
+ */
 export async function objectType(
   executor: CommandExecutorPort,
   repositoryPath: string,
   id: string,
   what: string,
+  gitArgv: (path: string, gitArgs: readonly string[]) => string[] = pinnedLocalGitArgv,
 ): Promise<string | null> {
-  const run = await answered(executor, pinnedLocalGitArgv(repositoryPath, ['cat-file', '--batch-check']), what, { input: `${id}\n` });
+  const run = await answered(executor, gitArgv(repositoryPath, ['cat-file', '--batch-check']), what, { input: `${id}\n` });
   // Anything on stderr means that git could not read something it should have.
   if (run.exitCode !== 0 || run.stderr !== '') {
     throw notKnown(`${what}-failed`);
@@ -238,16 +242,20 @@ export async function runLimited(
   return run;
 }
 
-/** The commit must be on top of the base and of the lane's last result, with every object it needs. */
+/**
+ * The commit must be on top of the base and of the lane's last result, with every object it needs.
+ * `gitArgv` builds every command; a caller whose repository is bare and named by the call passes its own.
+ */
 export async function checkHistory(
   executor: CommandExecutorPort,
   limits: LaneReceiveLimits,
   repositoryPath: string,
   { baseCommit, commit }: { readonly baseCommit: string; readonly commit: string },
   tip?: string,
+  gitArgv: (path: string, gitArgs: readonly string[]) => string[] = pinnedLocalGitArgv,
 ): Promise<void> {
   const contains = (ancestor: string) =>
-    ask(executor, limited(limits, pinnedLocalGitArgv(repositoryPath, ['merge-base', '--is-ancestor', ancestor, commit])), 'history');
+    ask(executor, limited(limits, gitArgv(repositoryPath, ['merge-base', '--is-ancestor', ancestor, commit])), 'history');
   if (!(await contains(baseCommit))) {
     throw refuse('not-on-base');
   }
@@ -255,7 +263,7 @@ export async function checkHistory(
     throw refuse('not-a-fast-forward');
   }
   const listed = await runLimited(
-    executor, limits, pinnedLocalGitArgv(repositoryPath, ['rev-list', '--objects', '--quiet', '--missing=print', commit, `^${baseCommit}`]), 'objects',
+    executor, limits, gitArgv(repositoryPath, ['rev-list', '--objects', '--quiet', '--missing=print', commit, `^${baseCommit}`]), 'objects',
   );
   if (listed.exitCode !== 0) {
     throw notKnown('objects-failed');

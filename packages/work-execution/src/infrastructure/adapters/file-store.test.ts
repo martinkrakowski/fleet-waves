@@ -1863,12 +1863,15 @@ describe('readBoundedStoreBytes and readOrQuarantineVersionedRecordList', () => 
     await fs.writeFile(filePath, bytes);
     const release = createLatch();
     const held = await holdStoreLock(release.promise);
-    const started = Date.now();
+    const timers = vi.spyOn(globalThis, 'setTimeout');
     const error = await readOrQuarantineVersionedRecordList({
       filePath,
       parseRecord,
       lockTimeoutMs: 100,
     }).catch((thrown: unknown) => thrown);
+    // The pauses it asks for, so a slow machine cannot lengthen them; the default budget would ask for 10 s.
+    const waitedMs = timers.mock.calls.reduce((sum, [, ms]) => sum + (ms ?? 0), 0);
+    timers.mockRestore();
     expect(error).toBeInstanceOf(StateFileUnreadableError);
     const unreadable = error as StateFileUnreadableError;
     expect(unreadable.quarantinePath).toBeNull();
@@ -1878,7 +1881,8 @@ describe('readBoundedStoreBytes and readOrQuarantineVersionedRecordList', () => 
     expect(unreadable.message).not.toContain('could not be copied');
     expect(unreadable.message).not.toContain('repair it by hand');
     expect(unreadable.message).toContain('no quarantine was attempted');
-    expect(Date.now() - started).toBeLessThan(2_000);
+    // A timer may end a millisecond early, which asks for that millisecond again.
+    expect(waitedMs).toBeLessThanOrEqual(150);
     expect(await fs.readFile(filePath)).toEqual(bytes);
     await expect(fs.stat(path.join(tempDir, 'quarantine'))).rejects.toThrow();
     release.resolve();

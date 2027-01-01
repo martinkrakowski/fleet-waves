@@ -22,7 +22,7 @@ import {
   parseHostAudibleAlertRequest,
   validateHostAudibleAlertSentence,
 } from '../SpdSayHostAudibleAlertAdapter.adapter.js';
-import type { SpawnRunOutcome } from '../spawn-run.js';
+import { runSpawnOutcome, type SpawnRunOutcome } from '../spawn-run.js';
 import type { SpdSayHostAudibleAlertAdapterOptions } from '../SpdSayHostAudibleAlertAdapter.adapter.js';
 
 const REFUSED = { outcome: 'refused', reasonCode: 'invalid-request' };
@@ -850,13 +850,23 @@ describe('SpdSayHostAudibleAlertAdapter spawn handling', () => {
     expect(calls()).toBe(1);
   });
 
-  it('returns failed killed in well under 5 seconds on timeout', async () => {
-    const sleeper = writeProbeScript(0, false, 5);
-    const adapter = new SpdSayHostAudibleAlertAdapter({ candidates: [sleeper], timeoutMs: 200 });
+  it('returns failed killed on timeout without waiting for the script to end', async () => {
+    const sleeper = writeProbeScript(0, false, 60);
+    const limits: (number | undefined)[] = [];
+    const adapter = new SpdSayHostAudibleAlertAdapter({
+      candidates: [sleeper],
+      timeoutMs: 200,
+      run: (file, args, options) => {
+        limits.push(options.timeoutMs);
+        return runSpawnOutcome(file, args, options);
+      },
+    });
     const started = Date.now();
     expect(await adapter.speak({ sentence: 'all clear' })).toEqual({ outcome: 'failed', reasonCode: 'killed' });
-    expect(Date.now() - started).toBeLessThan(4_500);
-  }, 10_000);
+    expect(limits).toEqual([200]);
+    // Takes 0.2 s; waiting for the script takes 60 s.
+    expect(Date.now() - started).toBeLessThan(20_000);
+  }, 90_000);
 
   it('returns failed nonzero-exit when script exits 3', async () => {
     const failing = writeProbeScript(3, false, 0);

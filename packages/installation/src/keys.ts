@@ -451,6 +451,7 @@ export const CONDUCTOR_KEYS: readonly string[] = freezeKeys<ConductorPolicy>()([
   'orchestratorTick',
   'reaper',
   'workOrders',
+  'watchLogs',
   'autoStart',
 ]);
 
@@ -626,6 +627,7 @@ export const POLICY_DAEMON_KEYS: readonly string[] = freezeKeys<MergeDaemonSecti
   'chainRefresh',
   'stallAfterMinutes',
   'autoResumeMax',
+  'settleMergeQueue',
 ]);
 
 /** The optional `policy.dispatch` block. */
