@@ -828,4 +828,21 @@ describe('fleet-v2 questions command group', () => {
     const elsewhere = await runCli(['questions', 'show', 'q-mem'], io, createFleetCliRuntime({}));
     expect(elsewhere).toBe(1);
   });
+
+  it('ask, list and show print the direction and control characters of a stored question as escapes', async () => {
+    const body = 'a\u007f\u0085\u2028\u202e\u2066b';
+    const file = writeQuestionFile('hostile.json', twoWayQuestion('q-hostile', { body }));
+    const asked = await cli(['questions', 'ask', '--file', file]);
+    const listed = await cli(['questions', 'list']);
+    const shown = await cli(['questions', 'show', 'q-hostile']);
+
+    for (const printed of [asked, listed, shown]) {
+      expect(printed.code).toBe(0);
+      expect(printed.text).toContain('a\\u007f\\u0085\\u2028\\u202e\\u2066b');
+      expect(printed.text).not.toMatch(/[\u007f\u0085\u2028\u202e\u2066]/u);
+    }
+    expect(JSON.parse(asked.text).question.body).toBe(body);
+    expect(JSON.parse(listed.text).questions[0].body).toBe(body);
+    expect(JSON.parse(shown.text).question.body).toBe(body);
+  });
 });

@@ -214,6 +214,7 @@ import {
   type LaneRunRepositoryPort,
   MergeQueueRepositoryAdapter,
   type ForgeActionDelegate,
+  type ForgeMergeReadPort,
   type GhInvocationResult,
   type SubprocessRunner,
   AcceptanceReceiptReadAdapter,
@@ -995,6 +996,12 @@ export interface FleetCliRuntime {
     readonly mergeGrant: MergeGrantAdapter;
     /** Read-only PR state (AM4b-2); bound in forge mode `github` only. */
     readonly forgeRead: ForgeReadAdapter;
+    /**
+     * The merge-readiness forge read: the one adapter the merge pass
+     * uses. It is exposed here so a command reads a pull request's merge state
+     * through the same reviewed gh subprocess, never through a second adapter.
+     */
+    readonly mergeForgeRead: Pick<ForgeMergeReadPort, 'readForgeMerge' | 'isConfigured'>;
     readonly registerWorkOrder: RegisterWorkOrderUseCase;
     readonly inspectWorkOrder: InspectWorkOrderUseCase;
     /** WB7a: the lane-activity stores behind `plan declare` and `plan brief-check`. */
@@ -2555,6 +2562,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
       listStaleWorkOrders,
       recommendUnitSize,
       inspectMergeReadiness,
+      mergeForgeRead,
       inventoryRelaunch,
       /** CO29a: the immutable relaunch plan store, keyed by canonical plan digest. */
       relaunchPlanRepository,
