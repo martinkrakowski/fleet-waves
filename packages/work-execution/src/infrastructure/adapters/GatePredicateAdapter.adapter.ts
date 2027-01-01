@@ -44,6 +44,8 @@ export interface GateSlotConfiguration {
   readonly path: string;
   /** The host-wide slot budget; equal to the hand-run gate's `FLEET_V2_GATE_SLOTS`. */
   readonly slots: number;
+  /** The absolute folder meant for the task caches of the worktrees; absent means none. */
+  readonly cacheRoot?: string;
 }
 import { hardenedGitArgv, LaneDiffCheckAdapter } from './LaneDiffCheckAdapter.adapter.js';
 import { inCurrentPhase, inGatePollSource } from './PassPhaseRecorder.adapter.js';
@@ -58,6 +60,20 @@ import { readFailingFiles } from './GateFailingFile.helper.js';
 import type { FailingFiles } from './GateFailingFile.helper.js';
 import { gateEntries, mergedTestResult, restoresBuildOutput } from './GateTestGroups.helper.js';
 import type { GateEntry } from './GateTestGroups.helper.js';
+import {
+  CACHE_PROBE_MAX_BYTES,
+  CACHE_PROBE_TIMEOUT_MS,
+  GATE_TASK_CACHE_PROBE_SCRIPT,
+  cacheFolderName,
+  cacheRootRefusal,
+  gateTaskCachePrefix,
+  isCleanCacheRoot,
+  parseCacheProbeFacts,
+  withTaskCacheDetail,
+  type CacheRootFacts,
+  type GateTaskCacheDecision,
+} from './GateTaskCache.helper.js';
+import type { RunnerForAttemptHostSpec } from './ConfirmRecordedHost.js';
 import { acquireRelayGateLock } from './RelayGateLock.helper.js';
 import {
   DECLARED_VALUE_MAX_BYTES as BATCH_DECLARED_VALUE_MAX_BYTES,
@@ -183,6 +199,11 @@ export interface GatePredicateAdapterOptions {
   readonly gateSequence?: boolean;
   /** The sleep of the settle; default a `setTimeout` promise. Tests inject a fake clock. */
   readonly gateSleep?: (ms: number) => Promise<void>;
+  /**
+   * The folders a cache root may not be, inside it or around it. An absent
+   * option, or a null answer, means the folders are unknown.
+   */
+  readonly taskCacheKeepOut?: () => Promise<readonly string[] | null>;
 }
 
 /**
@@ -1155,6 +1176,15 @@ function isStaticGateCommand(command: GateCommand): boolean {
   );
 }
 
+/** The folder that holds the worktree, or null when the path names none. */
+function parentFolderOf(worktreePath: string): string | null {
+  const trimmed = worktreePath.endsWith('/') ? worktreePath.slice(0, -1) : worktreePath;
+  const index = trimmed.lastIndexOf('/');
+  if (index < 0) return null;
+  if (index === 0) return '/';
+  return trimmed.slice(0, index);
+}
+
 /**
  * The fixed command argv for running one argv inside the worktree through the
  * trusted wrapper, optionally prefixed with the host's gate-slot throttle.
@@ -1173,6 +1203,7 @@ const SHELL_TEST_GUARD_SCRIPT =
 function worktreeCommandArgv(
   worktreePath: string,
   gateSlot: GateSlotConfiguration | undefined,
+  taskCachePrefix: readonly string[],
   commandArgv: readonly string[],
   waitSeconds: number,
   shellTestScript?: string,
@@ -1192,6 +1223,7 @@ function worktreeCommandArgv(
           'FLEET_V2_GATE_WAIT_MAX_SECONDS=' + String(waitSeconds),
           gateSlot.path,
         ]),
+    ...taskCachePrefix,
     ...commandArgv,
   ];
 }
@@ -1820,6 +1852,8 @@ export class GatePredicateAdapter implements GatePredicatePort {
   private readonly gatePassBudgetMs: number;
   private readonly gateSequence: boolean;
   private readonly gateSleep: (ms: number) => Promise<void>;
+  /** The folders a cache root may not be, inside it or around it. */
+  private readonly taskCacheKeepOut: (() => Promise<readonly string[] | null>) | undefined;
   /** One budget per host, shared by every lane gated through this adapter. */
   private readonly budgets = new Map<string, GateSlotBudget>();
   /** PF1: in-memory, bounded caches of the batched receipt-input probes (never on disk, failures never stored). */
@@ -1863,6 +1897,8 @@ export class GatePredicateAdapter implements GatePredicatePort {
       typeof options.gateSleep === 'function'
         ? options.gateSleep
         : (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+    this.taskCacheKeepOut =
+      typeof options.taskCacheKeepOut === 'function' ? options.taskCacheKeepOut : undefined;
   }
 
   async evaluateGatePredicates(
@@ -2324,6 +2360,9 @@ export class GatePredicateAdapter implements GatePredicatePort {
         : {
             path: resolved.hostSpec.runner.gateSlot.path,
             slots: resolved.hostSpec.runner.gateSlot.slots,
+            ...(resolved.hostSpec.runner.gateSlot.cacheRoot === undefined
+              ? {}
+              : { cacheRoot: resolved.hostSpec.runner.gateSlot.cacheRoot }),
           };
     const hostKey = hostKeyFor(request, resolved);
     const budget = this.budgetFor(hostKey, gateSlot);
@@ -2424,6 +2463,14 @@ export class GatePredicateAdapter implements GatePredicatePort {
       receiptContext ??= this.readReceiptContext(executor, request, budget, hostKey);
       return receiptContext;
     };
+    // The task cache of this evaluation, memoized like the receipt context:
+    // it is decided once, after the early pending answers and before the first
+    // command starts, and the sequence and the single commands use it alike.
+    let taskCacheDecision: Promise<GateTaskCacheDecision> | null = null;
+    const taskCacheOnce = (): Promise<GateTaskCacheDecision> => {
+      taskCacheDecision ??= this.decideTaskCache(executor, request, resolved.hostSpec, gateSlot);
+      return taskCacheDecision;
+    };
     // Per-gate-run environment readiness, memoized: the worktree's dependency
     // state is probed once and at most one bounded install runs, even when
     // several command predicates start concurrently under the slot budget.
@@ -2446,6 +2493,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       contextOnce,
       environmentReady,
       detached === undefined ? { buildDurationMs: 0 } : { buildDurationMs: 0, detached },
+      taskCacheOnce,
     );
 
     // ASYNC-GATE: a detached job still running (or waiting for a start slot)
@@ -2880,6 +2928,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     contextOnce: () => Promise<ReceiptContext | null>,
     environmentReady: () => Promise<EnvironmentReadiness>,
     ciRunState: CiGateRunState,
+    taskCacheOnce: () => Promise<GateTaskCacheDecision>,
   ): Promise<GatePredicateResult[]> {
     const commands = request.spec.commands;
     // Unit GATE1: the ordered CI-parity command set runs sequentially in its
@@ -2904,6 +2953,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
         contextOnce,
         environmentReady,
         ciRunState,
+        taskCacheOnce,
       );
       // The combined 15-minute `yarn build` + `test:e2e` budget needs what the
       // build actually spent in this gate run. Putting stored output back is no build: its time, mostly the
@@ -2955,7 +3005,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     if (
       gateReason === null &&
       ciRunState.detached !== undefined &&
-      (await this.startSequence(executor, request, gateSlot, budget, contextOnce, environmentReady, ciRunState.detached))
+      (await this.startSequence(executor, request, gateSlot, budget, contextOnce, environmentReady, ciRunState.detached, taskCacheOnce))
     ) {
       return commands.map((command, index) => unknownResult(commandName(command, index), 'command', 'gate job still running', 0));
     }
@@ -2991,6 +3041,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     contextOnce: () => Promise<ReceiptContext | null>,
     environmentReady: () => Promise<EnvironmentReadiness>,
     detached: DetachedGateContext,
+    taskCacheOnce: () => Promise<GateTaskCacheDecision>,
   ): Promise<boolean> {
     if (
       !this.gateSequence ||
@@ -3017,6 +3068,9 @@ export class GatePredicateAdapter implements GatePredicatePort {
     if ('pending' in environment || !environment.ready) {
       return false;
     }
+    // The sequence and the single commands use the same decision of this
+    // evaluation, so the probe runs at most once.
+    const taskCache = await taskCacheOnce();
     const timeoutSeconds = Math.ceil(this.commandTimeoutMs / 1000);
     const nowMs = this.nowMs();
     const sequence: GateJobRecord = {
@@ -3034,7 +3088,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     }
     const commands = wanted.map(({ command, index }) => {
       const { jobRef, key } = sequenceCommandRecord(sequence, detached.keyHash + '-c' + String(index));
-      return { ref: jobRef, timeoutSeconds, argv: this.hostArgv(request.worktreePath, command, gateSlot, request.baseCommit), key };
+      return { ref: jobRef, timeoutSeconds, argv: this.hostArgv(request.worktreePath, command, gateSlot, request.baseCommit, taskCache), key };
     });
     await budget.run(() =>
       detached.jobs.startSequence({
@@ -3103,6 +3157,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     contextOnce: () => Promise<ReceiptContext | null>,
     environmentReady: () => Promise<EnvironmentReadiness>,
     ciRunState: CiGateRunState,
+    taskCacheOnce: () => Promise<GateTaskCacheDecision>,
   ): Promise<GatePredicateResult> {
     const name = commandName(command, index);
     const started = this.nowMs();
@@ -3134,11 +3189,14 @@ export class GatePredicateAdapter implements GatePredicatePort {
             environment.outputTail,
           );
         }
+        // The task cache of this evaluation is decided once, before the first
+        // command starts: the probe never runs while a gate slot is held.
+        const taskCache = await taskCacheOnce();
         const run = await budget.run(() =>
-          this.runCommand(executor, request.worktreePath, command, index, gateSlot, ciRunState, request.baseCommit, request.candidateHeadSha, request.platformRepository === true),
+          this.runCommand(executor, request.worktreePath, command, index, gateSlot, ciRunState, request.baseCommit, request.candidateHeadSha, request.platformRepository === true, taskCache),
         );
         return run.ok
-          ? run.value
+          ? withTaskCacheDetail(run.value, command.argv, taskCache)
           : unknownResult(name, 'command', 'command did not complete', this.nowMs() - started);
       };
       const wiring = this.receiptReuse;
@@ -3436,7 +3494,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
           detached,
           'install',
           worktreePath,
-          worktreeCommandArgv(worktreePath, gateSlot, YARN_INSTALL_ARGV, waitSeconds),
+          worktreeCommandArgv(worktreePath, gateSlot, [], YARN_INSTALL_ARGV, waitSeconds),
           { timeoutMs: this.commandTimeoutMs, maxBufferBytes: this.maxOutputBytes },
         ),
       );
@@ -3639,12 +3697,76 @@ export class GatePredicateAdapter implements GatePredicatePort {
     return this.diffUnknown(started, 'diff check error: ' + result.reason);
   }
 
+  /**
+   * The task cache of this evaluation: the folder the turbo commands take
+   * their results from, or the fixed reason there is none. A host without a
+   * cache root has no task cache at all and no probe runs.
+   */
+  private async decideTaskCache(
+    executor: CommandExecutorPort,
+    request: EvaluateGatePredicatesRequest,
+    hostSpec: RunnerForAttemptHostSpec | undefined,
+    gateSlot: GateSlotConfiguration | undefined,
+  ): Promise<GateTaskCacheDecision> {
+    const cacheRoot = gateSlot?.cacheRoot;
+    if (cacheRoot === undefined) return { kind: 'off' };
+    if (!isCleanCacheRoot(cacheRoot)) return { kind: 'refused', code: 'not-clean' };
+    const folderName = cacheFolderName(request.worktreePath);
+    if (folderName === null) return { kind: 'refused', code: 'folder-name' };
+    const keepOut = await this.readTaskCacheKeepOut();
+    if (keepOut === null) return { kind: 'refused', code: 'folders-unknown' };
+    // The folders the probe resolves: the worktree, the folder holding it, the
+    // worktree root of the host and the keep-out list of the installation.
+    const named: string[] = [request.worktreePath];
+    const parent = parentFolderOf(request.worktreePath);
+    if (parent !== null) named.push(parent);
+    const hostRoot = hostSpec?.worktreeRoot;
+    if (hostRoot !== undefined) named.push(hostRoot);
+    named.push(...keepOut);
+    const facts = await this.probeCacheRoot(executor, cacheRoot, named);
+    if (facts === null) return { kind: 'refused', code: 'folders-unknown' };
+    const refusal = cacheRootRefusal(cacheRoot, facts);
+    if (refusal !== null) return { kind: 'refused', code: refusal };
+    return { kind: 'accepted', cacheDir: cacheRoot + '/' + folderName };
+  }
+
+  /** The folders the composition root names, or null when they are unknown. */
+  private async readTaskCacheKeepOut(): Promise<readonly string[] | null> {
+    if (this.taskCacheKeepOut === undefined) return null;
+    try {
+      const folders = await this.taskCacheKeepOut();
+      // One folder that is no text leaves the whole list unknown; the probe refuses one that is no path.
+      return Array.isArray(folders) && folders.every((folder) => typeof folder === 'string') ? folders : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** The probe of the cache root and the folders around it, read on the gate host. */
+  private async probeCacheRoot(
+    executor: CommandExecutorPort,
+    cacheRoot: string,
+    folders: readonly string[],
+  ): Promise<CacheRootFacts | null> {
+    try {
+      const run = await executor.run(
+        ['sh', '-c', GATE_TASK_CACHE_PROBE_SCRIPT, 'fleet-gate-cache-probe', cacheRoot, ...folders],
+        { timeoutMs: CACHE_PROBE_TIMEOUT_MS, maxBufferBytes: CACHE_PROBE_MAX_BYTES },
+      );
+      if (!isUsableRun(run) || run.error !== undefined || run.exitCode !== 0) return null;
+      return parseCacheProbeFacts(run.stdout, folders);
+    } catch {
+      return null;
+    }
+  }
+
   /** The argv one gate command runs with on its host: in the worktree, behind the gate slot, with CI's environment. */
   private hostArgv(
     worktreePath: string,
     command: GateCommand,
     gateSlot: GateSlotConfiguration | undefined,
     baseCommit: string,
+    taskCache: GateTaskCacheDecision,
   ): string[] {
     // KF-30b: with a declared gate slot the command is prefixed so it takes
     // one of the host-wide flock slots through the trusted, host-installed
@@ -3664,6 +3786,9 @@ export class GatePredicateAdapter implements GatePredicatePort {
     return worktreeCommandArgv(
       worktreePath,
       gateSlot,
+      // The task cache of this worktree goes directly after the gate slot
+      // program and before CI's environment, so the receipt key keeps its value.
+      gateTaskCachePrefix(command.argv, worktreePath, taskCache),
       [
         ...(invokesPackageScript(command.argv, 'test:bin') ? GATE_SHELL_TEST_ENV_PREFIX : ciEnvPrefix(command, gateSlot)),
         ...command.argv,
@@ -3693,6 +3818,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     baseCommit: string,
     candidateHeadSha: string,
     platformRepository: boolean,
+    taskCache: GateTaskCacheDecision,
   ): Promise<GatePredicateResult> {
     let started = this.nowMs();
     const name = commandName(command, index);
@@ -3727,7 +3853,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       }
       effectiveTimeoutMs = Math.min(this.commandTimeoutMs, remaining);
     }
-    const argv = this.hostArgv(worktreePath, command, gateSlot, baseCommit);
+    const argv = this.hostArgv(worktreePath, command, gateSlot, baseCommit, taskCache);
     // KF-30b: with a declared gate slot, exit 75 whose LAST stderr line (after
     // one trailing newline) is the fixed `gate-slot` line is host congestion,
     // not the command's own verdict — earlier stderr lines (ssh warnings) do
