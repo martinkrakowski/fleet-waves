@@ -183,7 +183,8 @@ function harness(config: HarnessConfig = {}) {
     if (config.listMode === 'non-array') {
       return null as unknown as readonly OrchestratorTickActionRecord[];
     }
-    return recordsByTick.get(tickId) ?? [];
+    const target = recordsByTick.get(tickId);
+    return target === undefined ? [] : [...target];
   });
 
   const append = vi.fn(async (tickId: string, record: OrchestratorTickActionRecord) => {
@@ -275,6 +276,7 @@ function harness(config: HarnessConfig = {}) {
 
   return {
     adapter,
+    dependencies,
     records,
     runs,
     journal,
@@ -516,6 +518,19 @@ describe('ConductorOrchestratorActionAdapter', () => {
     const [first, second] = await Promise.all([
       h.adapter.apply({ tickId: TICK_ID, index: 0, proposal: ESCALATE }),
       h.adapter.apply({ tickId: TICK_ID, index: 0, proposal: ESCALATE }),
+    ]);
+    expect(first).toBe('applied');
+    expect(second).toBe('already-applied');
+    expect(h.raiseAttention).toHaveBeenCalledTimes(1);
+    expect(h.records.filter((record) => record.result === 'applied')).toHaveLength(1);
+  });
+
+  it('serializes concurrent actions on the same tick and index across adapter instances', async () => {
+    const h = harness();
+    const other = new ConductorOrchestratorActionAdapter(h.dependencies);
+    const [first, second] = await Promise.all([
+      h.adapter.apply({ tickId: TICK_ID, index: 0, proposal: ESCALATE }),
+      other.apply({ tickId: TICK_ID, index: 0, proposal: ESCALATE }),
     ]);
     expect(first).toBe('applied');
     expect(second).toBe('already-applied');

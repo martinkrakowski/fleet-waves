@@ -295,9 +295,33 @@ function mapEscalationResult(answer: unknown): OrchestratorActionResult {
   return 'failed';
 }
 
-export class ConductorOrchestratorActionAdapter implements OrchestratorActionPort {
-  private readonly inFlight = new Map<string, Promise<void>>();
+/**
+ * One queue per tick and index, shared by every adapter instance in the
+ * process. It keeps two live adapters from reading the same empty record set
+ * before either can append its queued record.
+ */
+const actionQueues = new Map<string, Promise<void>>();
 
+async function withActionLock<T>(key: string, run: () => Promise<T>): Promise<T> {
+  const previous = actionQueues.get(key) ?? Promise.resolve();
+  let release = (): void => undefined;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.then(() => current);
+  actionQueues.set(key, tail);
+  await previous;
+  try {
+    return await run();
+  } finally {
+    release();
+    if (actionQueues.get(key) === tail) {
+      actionQueues.delete(key);
+    }
+  }
+}
+
+export class ConductorOrchestratorActionAdapter implements OrchestratorActionPort {
   constructor(private readonly deps: ConductorOrchestratorActionAdapterDependencies) {}
 
   async apply(request: {
@@ -307,28 +331,9 @@ export class ConductorOrchestratorActionAdapter implements OrchestratorActionPor
   }): Promise<OrchestratorActionResult> {
     try {
       const key = `${request.tickId}\u0000${request.index}`;
-      return await this.withActionLock(key, () => this.applyUnlocked(request));
+      return await withActionLock(key, () => this.applyUnlocked(request));
     } catch {
       return 'failed';
-    }
-  }
-
-  private async withActionLock<T>(key: string, run: () => Promise<T>): Promise<T> {
-    const previous = this.inFlight.get(key) ?? Promise.resolve();
-    let release = (): void => undefined;
-    const current = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const tail = previous.then(() => current);
-    this.inFlight.set(key, tail);
-    await previous;
-    try {
-      return await run();
-    } finally {
-      release();
-      if (this.inFlight.get(key) === tail) {
-        this.inFlight.delete(key);
-      }
     }
   }
 
