@@ -99,20 +99,28 @@ const NOTICES: CSSProperties = {
   gap: "var(--space-1)",
 };
 
+/** The API reports one reading per repository for some sources. */
+function sourceName(source: BoardSourceReading): string {
+  return source.repository === null
+    ? source.source
+    : `${source.source} (${source.repository})`;
+}
+
+function sourceState(source: BoardSourceReading): string {
+  if (source.reason === "not-configured") return "not set up";
+  if (source.status !== "read") return source.reason ?? "not read";
+  return "read";
+}
+
 function sourceText(source: BoardSourceReading): string {
-  if (source.reason === "not-configured") return `${source.source}: not set up`;
-  if (source.status !== "read") {
-    return `${source.source}: ${source.reason ?? "not read"}`;
-  }
-  return `${source.source}: read`;
+  const text = `${sourceName(source)}: ${sourceState(source)}`;
+  return source.readAtIso === null ? text : `${text}, as of ${source.readAtIso}`;
 }
 
 function staleSources(sources: readonly BoardSourceReading[]): string[] {
   return sources
     .filter((source) => source.status !== "read" && source.reason !== "not-configured")
-    .map((source) =>
-      source.reason === null ? source.source : `${source.source}: ${source.reason}`,
-    );
+    .map((source) => `${sourceName(source)}: ${sourceState(source)}`);
 }
 
 function isEmpty(data: BoardViewData): boolean {
@@ -242,10 +250,10 @@ function SourcesHeader({ data }: { data: BoardViewData }) {
   return (
     <section style={SOURCES} aria-label="Sources">
       <h2 style={SECTION_TITLE}>Sources</h2>
-      <p style={MUTED}>as of {data.readAtIso}</p>
+      <p style={MUTED}>board as of {data.readAtIso}</p>
       <ul style={NOTICES}>
         {data.sources.map((reading, index) => (
-          <li key={`${reading.source}-${index}`}>{sourceText(reading)}</li>
+          <li key={`${sourceName(reading)}-${index}`}>{sourceText(reading)}</li>
         ))}
       </ul>
     </section>

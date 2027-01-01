@@ -65,6 +65,18 @@ function render(result: BoardLoadResult): string {
   return renderToStaticMarkup(<BoardView result={result} />);
 }
 
+/** Refuses every control or link a reader could act on. */
+function expectNoActions(html: string): void {
+  for (const marker of ["<button", "<form", "<a ", "<input", 'role="button"']) {
+    expect(html).not.toContain(marker);
+  }
+  expect(html.toLowerCase()).not.toContain("onclick");
+}
+
+function listItems(html: string): string[] {
+  return [...html.matchAll(/<li[^>]*>(.*?)<\/li>/g)].map((match) => match[1] ?? "");
+}
+
 describe("BoardView", () => {
   it("renders four columns from columns.* with unlinked-merge, owner lines, hiddenByWindow, and 200-card cap", () => {
     const queuedKeys = Array.from({ length: 201 }, (_, index) => `q-${index}`);
@@ -165,9 +177,7 @@ describe("BoardView", () => {
     expect(html).toContain("Sources");
     expect(html).toContain("not set up");
     expect(html).not.toContain("Not in any column");
-    expect(html).not.toContain("<button");
-    expect(html).not.toContain("<form");
-    expect(html).not.toContain("dangerouslySetInnerHTML");
+    expectNoActions(html);
   });
 
   it("renders empty, stale, and not-read states cleanly without action buttons", () => {
@@ -178,8 +188,7 @@ describe("BoardView", () => {
     expect(notRead).toContain("could not be read");
     expect(notRead).toContain("api-unavailable");
     expect(notRead).not.toContain("Queued");
-    expect(notRead).not.toContain("<button");
-    expect(notRead).not.toContain("<form");
+    expectNoActions(notRead);
 
     const emptyFresh = render({
       status: "listed",
@@ -201,8 +210,7 @@ describe("BoardView", () => {
     expect(emptyFresh).toContain("not set up");
     expect(emptyFresh).not.toContain("incomplete");
     expect(emptyFresh).not.toContain("hidden by window");
-    expect(emptyFresh).not.toContain("<button");
-    expect(emptyFresh).not.toContain("<form");
+    expectNoActions(emptyFresh);
 
     const staleLanes = [lane("in-1", { placement: "in-flight" })];
     const staleHtml = render({
@@ -242,8 +250,70 @@ describe("BoardView", () => {
     expect(banner).not.toContain("forge");
     expect(banner).not.toContain("not set up");
     expect(staleHtml).toContain("not set up");
-    expect(staleHtml).not.toContain("<button");
-    expect(staleHtml).not.toContain("<form");
-    expect(staleHtml).not.toContain("dangerouslySetInnerHTML");
+    expectNoActions(staleHtml);
+  });
+
+  it("names only the unread repository in the banner and shows each source's own read time", () => {
+    const olderReadAt = "2026-12-20T05:15:00.000Z";
+    const html = render({
+      status: "listed",
+      stale: true,
+      data: emptyData({
+        sources: [
+          source({
+            source: "forge-observation",
+            repository: "acme/unread",
+            readAtIso: null,
+            status: "not-read",
+            reason: "unavailable",
+          }),
+          source({
+            source: "forge-observation",
+            repository: "acme/older",
+            readAtIso: olderReadAt,
+          }),
+        ],
+      }),
+    });
+    const bannerEnd = html.indexOf("</aside>");
+    const banner = html.slice(html.indexOf("<aside"), bannerEnd);
+    expect(listItems(banner)).toEqual([
+      "forge-observation (acme/unread): unavailable",
+    ]);
+    expect(banner).not.toContain("acme/older");
+
+    const summary = html.slice(bannerEnd);
+    expect(summary).toContain(`board as of ${READ_AT}`);
+    expect(listItems(summary)).toEqual([
+      "forge-observation (acme/unread): unavailable",
+      `forge-observation (acme/older): read, as of ${olderReadAt}`,
+    ]);
+  });
+
+  it("shows the bare key when a column names a lane that was not sent", () => {
+    const html = render({
+      status: "listed",
+      stale: false,
+      data: emptyData({
+        columns: { ...emptyData().columns, queued: { keys: ["missing-1"] } },
+      }),
+    });
+    expect(html).toContain('<span class="mono">missing-1</span>');
+    expect(html).not.toContain("No board entries");
+  });
+
+  it("shows the hidden-by-window count when every column is empty", () => {
+    const html = render({
+      status: "listed",
+      stale: false,
+      data: emptyData({
+        columns: {
+          ...emptyData().columns,
+          done: { entries: [], hiddenByWindow: 3 },
+        },
+      }),
+    });
+    expect(html).toContain("No board entries");
+    expect(html).toContain("hidden by window: 3");
   });
 });
