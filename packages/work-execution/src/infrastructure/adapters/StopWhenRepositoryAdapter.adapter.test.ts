@@ -483,6 +483,152 @@ describe('StopWhenRepositoryAdapter', () => {
     ]);
   });
 
+  describe('a claim whose recorded end is far ahead', () => {
+    const MAX = MAX_STOP_WHEN_CLAIM_TTL_MS;
+    const ID = 'stop-far';
+    const RULE = pendingRecord(ID);
+    const FAR = '2099-01-01T00:00:00.000Z';
+    const HELD = { outcome: 'refused', reason: 'already-claimed' };
+    const TERMINAL = { outcome: 'refused', reason: 'already-terminal' };
+    const SAVED = { outcome: 'saved' };
+
+    /** A store with one rule claimed at that time; its lease names the same time unless told otherwise. */
+    function claimedStore(claimedAtIso: string, lease?: { expiresAtIso: string; claimedAtIso?: string }) {
+      const dir = tempDir();
+      writeFileSync(storedFile(dir), JSON.stringify([{ ...RULE, claimedAtIso }]));
+      if (lease !== undefined) {
+        writeFileSync(claimsFile(dir), JSON.stringify([{ id: ID, claimedAtIso, token: 'late', ...lease }]));
+      }
+      return { dir, adapter: new StopWhenRepositoryAdapter({ stateDir: dir }) };
+    }
+
+    const bytes = (dir: string): string[] =>
+      [storedFile(dir), claimsFile(dir)].map((file) => readFileSync(file, 'utf8'));
+
+    /** The claim is free at T0 for a claim, which gets the normal end, and for a cancel. */
+    async function expectFree(open: () => ReturnType<typeof claimedStore>): Promise<void> {
+      const claimed = open();
+      expect(await claimed.adapter.claim(ID, T0)).toMatchObject({ outcome: 'saved', record: { claimedAtIso: T0 } });
+      expect(rawStoredLeases(claimed.dir)).toMatchObject([
+        { id: ID, claimedAtIso: T0, expiresAtIso: isoAt(DEFAULT_STOP_WHEN_CLAIM_TTL_MS) },
+      ]);
+      const cancelled = open();
+      expect(await cancelled.adapter.cancel(ID, T0)).toEqual({ outcome: 'saved', record: { ...RULE, state: 'cancelled' } });
+    }
+
+    /** The claim holds at that time against a claim and a cancel, and neither writes anything. */
+    async function expectHeld({ dir, adapter }: ReturnType<typeof claimedStore>, nowIso = T0): Promise<void> {
+      const before = readFileSync(storedFile(dir), 'utf8');
+      expect(await adapter.claim(ID, nowIso, 1)).toEqual(HELD);
+      expect(await adapter.cancel(ID, nowIso)).toEqual(HELD);
+      expect(await adapter.cancel(ID)).toEqual(HELD);
+      expect(readFileSync(storedFile(dir), 'utf8')).toBe(before);
+    }
+
+    it.each([
+      ['a lease one millisecond past twice the longest window', isoAt(MAX), { expiresAtIso: isoAt(2 * MAX + 1) }],
+      ['a lease that ends in 2099', '2098-12-31T00:00:00.000Z', { expiresAtIso: FAR }],
+      ['no lease', isoAt(MAX + 1), undefined],
+      ['a lease of another claim time', isoAt(MAX + 1), { claimedAtIso: T0, expiresAtIso: isoAt(1) }],
+    ])('a claim that ends too far ahead is taken over: %s', async (_case, claimedAtIso, lease) => {
+      const { adapter } = claimedStore(claimedAtIso, lease);
+      expect(await adapter.cancel(ID)).toEqual(HELD);
+      await expectFree(() => claimedStore(claimedAtIso, lease));
+    });
+
+    it.each([
+      ['a lease that ends in one millisecond', isoAt(-1), { expiresAtIso: isoAt(1) }],
+      ['a lease of exactly twice the longest window', isoAt(MAX), { expiresAtIso: isoAt(2 * MAX) }],
+      ['no lease, claimed now', T0, undefined],
+      ['no lease, claimed exactly the longest window ahead', isoAt(MAX), undefined],
+    ])('a claim within twice the longest window stays held: %s', async (_case, claimedAtIso, lease) => {
+      await expectHeld(claimedStore(claimedAtIso, lease));
+    });
+
+    it('a claim renewed past the longest window stays readable and held', async () => {
+      const { dir, adapter } = claimedStore(T0, { expiresAtIso: isoAt(MAX) });
+      expect(await adapter.renewClaim(ID, 'late', isoAt(MAX - 1), MAX)).toMatchObject(SAVED);
+      expect(rawStoredLeases(dir)).toMatchObject([{ claimedAtIso: T0, expiresAtIso: isoAt(2 * MAX - 1) }]);
+      expect(await adapter.list()).toEqual([{ ...RULE, claimedAtIso: T0 }]);
+      await expectHeld({ dir, adapter }, isoAt(MAX));
+      expect(await adapter.renewClaim(ID, 'late', isoAt(MAX), MAX)).toMatchObject(SAVED);
+    });
+
+    const farClaim = () => claimedStore('2098-12-31T00:00:00.000Z', { expiresAtIso: FAR });
+
+    /** A claim that ended too far ahead, taken over at T0; the token is the one of the newer holder. */
+    async function takenOver() {
+      const { dir, adapter } = farClaim();
+      const newer = await adapter.claim(ID, T0);
+      expect(newer).toMatchObject(SAVED);
+      return { dir, adapter, token: (newer.outcome === 'saved' && newer.claimToken) || '' };
+    }
+
+    it('the holder of a claim that ends too far ahead can still renew and release it', async () => {
+      const { dir, adapter } = farClaim();
+      expect(await adapter.renewClaim(ID, 'late', T0)).toMatchObject({ outcome: 'saved', claimToken: 'late' });
+      expect(rawStoredLeases(dir)).toMatchObject([{ expiresAtIso: FAR, token: 'late' }]);
+      expect(await adapter.releaseClaim(ID, 'late')).toEqual({ outcome: 'saved', record: RULE });
+    });
+
+    it('a late holder changes nothing of the newer claim', async () => {
+      const { dir, adapter, token } = await takenOver();
+      const before = bytes(dir);
+      expect(await adapter.renewClaim(ID, 'late', isoAt(1))).toEqual(HELD);
+      expect(await adapter.releaseClaim(ID, 'late')).toEqual(HELD);
+      expect(bytes(dir)).toEqual(before);
+      expect(await adapter.renewClaim(ID, token, isoAt(1))).toMatchObject(SAVED);
+      expect(await adapter.releaseClaim(ID, token)).toEqual({ outcome: 'saved', record: RULE });
+    });
+
+    it('a late holder does not bring a cancelled rule back', async () => {
+      const { dir, adapter } = farClaim();
+      expect(await adapter.cancel(ID, T0)).toMatchObject(SAVED);
+      for (let pass = 0; pass < 2; pass += 1) {
+        expect(await adapter.renewClaim(ID, 'late', T0)).toEqual(TERMINAL);
+        expect(await adapter.releaseClaim(ID, 'late')).toEqual(TERMINAL);
+        expect(await adapter.markFired(ID, T0)).toEqual(TERMINAL);
+      }
+      expect(rawStoredRecords(dir)).toEqual([{ ...RULE, state: 'cancelled' }]);
+    });
+
+    it('a late fired mark ends the rule for the newer holder', async () => {
+      const { dir, adapter, token } = await takenOver();
+      const fired = { ...RULE, state: 'fired', firedAtIso: isoAt(1) };
+      expect(await adapter.markFired(ID, isoAt(1))).toEqual({ outcome: 'saved', record: fired });
+      expect(await adapter.renewClaim(ID, token, isoAt(2))).toEqual(TERMINAL);
+      expect(rawStoredRecords(dir)).toEqual([fired]);
+      expect(rawStoredLeases(dir)).toEqual([]);
+    });
+
+    it('a claim that was taken over ends at its own normal end', async () => {
+      const { dir, adapter } = await takenOver();
+      await expectHeld({ dir, adapter }, isoAt(DEFAULT_STOP_WHEN_CLAIM_TTL_MS - 1));
+      expect(await adapter.claim(ID, isoAt(DEFAULT_STOP_WHEN_CLAIM_TTL_MS))).toMatchObject(SAVED);
+    });
+
+    // A takeover stores its lease first and a cancel removes the lease first; the rule follows in a second write.
+    const HALF_DONE = [
+      ['claim', { claimedAtIso: T0, expiresAtIso: isoAt(DEFAULT_STOP_WHEN_CLAIM_TTL_MS) }],
+      ['cancel', undefined],
+    ] as const;
+
+    it.each(HALF_DONE)('a takeover that stopped between the two files can be repeated (%s)', async (_by, lease) => {
+      await expectFree(() => claimedStore(isoAt(MAX + 1), lease));
+    });
+
+    it.each(HALF_DONE)(
+      'a takeover that stopped between the two files holds the rule for one window at most (%s)',
+      async (_by, lease) => {
+        const claimedAtIso = isoAt(MAX);
+        await expectHeld(claimedStore(claimedAtIso, lease));
+        await expectHeld(claimedStore(claimedAtIso, lease), isoAt(2 * MAX - 1));
+        expect(await claimedStore(claimedAtIso, lease).adapter.claim(ID, isoAt(2 * MAX))).toMatchObject(SAVED);
+        expect(await claimedStore(claimedAtIso, lease).adapter.cancel(ID, isoAt(2 * MAX))).toMatchObject(SAVED);
+      },
+    );
+  });
+
   it('does not persist a null claimedAtIso when adding an unclaimed record', async () => {
     const dir = tempDir();
     const adapter = new StopWhenRepositoryAdapter({ stateDir: dir });

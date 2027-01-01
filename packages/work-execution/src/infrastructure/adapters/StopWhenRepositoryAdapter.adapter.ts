@@ -171,6 +171,12 @@ function leaseFor(
  * lease ends at its own expiry, and a claim whose window is unknown is held
  * for the longest window a claim may have, so a retry that asks for a shorter
  * window never takes an active claim over.
+ *
+ * An end that lies too far ahead does not hold either. Every write sets an end at
+ * most one longest window after its own clock, so an end more than two longest
+ * windows ahead was written by a clock that has since been set back. The second
+ * window is the room for a clock that was set back a little: an active claim is
+ * not taken over for that.
  */
 function claimMayBeTakenOver(
   record: StopWhenRecord,
@@ -181,10 +187,11 @@ function claimMayBeTakenOver(
   if (claimedAtIso == null) {
     return true;
   }
-  if (lease !== undefined) {
-    return nowMs >= Date.parse(lease.expiresAtIso);
-  }
-  return nowMs - Date.parse(claimedAtIso) >= MAX_STOP_WHEN_CLAIM_TTL_MS;
+  const endMs =
+    lease !== undefined
+      ? Date.parse(lease.expiresAtIso)
+      : Date.parse(claimedAtIso) + MAX_STOP_WHEN_CLAIM_TTL_MS;
+  return nowMs >= endMs || endMs - nowMs > 2 * MAX_STOP_WHEN_CLAIM_TTL_MS;
 }
 
 /** The leases of the rules that still exist, in a stable order. */

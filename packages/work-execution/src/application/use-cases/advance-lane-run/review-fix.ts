@@ -94,7 +94,7 @@ import type { ConvergingReceiptReader, ConvergingScope } from './converging-revi
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunIntent, appendRunResult, intentMintedIdOf, performPark, refusedResult, saveOrRefuse } from './step-context.js';
 import { keyRecordedSeat } from './fix-seat-key.js';
-import { CI_MERGED_TREE_OFF, ciMergedTreeOf, type CiMergedTreeDetail } from './ci-merged-tree.js';
+import { CI_MERGED_TREE_OFF, ciFailedAtIsoOf, ciMergedTreeOf, type CiMergedTreeDetail } from './ci-merged-tree.js';
 import { lastDispatchLeftDirtyWorktree } from './dirty-handover.js';
 import { nonPassingGatePredicatesOf } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import { prepareBriefRejectionDetail, simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
@@ -3812,7 +3812,10 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
   // handover note and the merged-tree wording read the same fact.
   const uncommittedHandover = dirtyWorktreeHandoverOf(context.entries, record.runId, context.prior, wired.gathered.latestAttempt);
   const mergedTree = context.failure.reasonCode === 'ci-failed'
-    ? await ciMergedTreeOf(ctx, record, context.prior, manifestOwnedPathsOf(verified.value.manifest), { uncommittedHandover })
+    ? await ciMergedTreeOf(ctx, record, context.prior, manifestOwnedPathsOf(verified.value.manifest), {
+        ciFailedAtIso: ciFailedAtIsoOf(context.entries, context.failure.key),
+        uncommittedHandover,
+      })
     : CI_MERGED_TREE_OFF;
   const rendered = await fixRenderHandoverStep(wired, {
     prior: context.prior,

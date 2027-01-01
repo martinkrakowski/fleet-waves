@@ -69,6 +69,37 @@ async function fixture(): Promise<Fixture> {
   return { stateDir, lane, mergeHead, handEditedHead, mainTip };
 }
 
+/** Main and the lane each change another line of one file, so that its content is merged; then the lane merges main. */
+async function bothSidesFixture(attributes?: string) {
+  const f = await fixture();
+  const work = path.join(path.dirname(f.stateDir), 'work');
+  const mirror = path.join(f.stateDir, 'mirrors', `${DIGEST}.git`);
+  const commit = async (text: string): Promise<string> => {
+    await write(work, 'both.txt', text);
+    git(work, 'add', '-A');
+    git(work, 'commit', '-q', '-m', 'both');
+    return git(work, 'rev-parse', 'HEAD');
+  };
+  git(work, 'checkout', '-q', 'main');
+  if (attributes !== undefined) await write(work, '.gitattributes', attributes);
+  await commit('a\nb\nc\nd\ne\nf\ng\n');
+  git(work, 'checkout', '-q', '-b', 'second');
+  const lane = await commit('lane\nb\nc\nd\ne\nf\ng\n');
+  git(work, 'checkout', '-q', 'main');
+  const mainTip = await commit('a\nb\nc\nd\ne\nf\nmain\n');
+  git(work, 'checkout', '-q', 'second');
+  git(work, 'merge', '-q', '--no-ff', '-m', 'merge main', 'main');
+  const head = git(work, 'rev-parse', 'HEAD');
+  git(mirror, 'fetch', '-q', 'origin');
+  git(mirror, 'symbolic-ref', 'HEAD', 'refs/heads/main');
+  return { stateDir: f.stateDir, mirror, lane, mainTip, head };
+}
+
+const readBothSides = (f: { stateDir: string; lane: string; head: string }) =>
+  new GitMirrorReceiptCarryEvidenceAdapter({ stateDir: f.stateDir }).readCarryEvidence({
+    repositoryDigest: DIGEST, reviewedHeadSha: f.lane, newHeadSha: f.head, baseBranch: 'main', deadlineIso: DEADLINE(),
+  });
+
 afterEach(async () => {
   while (roots.length > 0) {
     await fs.rm(roots.pop() as string, { recursive: true, force: true });
@@ -115,6 +146,58 @@ describe('GitMirrorReceiptCarryEvidenceAdapter', () => {
     }
     expect(evidence.automaticMergeTreeSha).not.toBe(evidence.newHeadTreeSha);
     expect(evidence.prChangedPaths).toEqual(['src/a.ts', 'src/lane-authored.ts']);
+  });
+
+  it('reads the recorded commits when the mirror holds a replace ref', async () => {
+    const f = await fixture();
+    const mirror = path.join(f.stateDir, 'mirrors', `${DIGEST}.git`);
+    const adapter = new GitMirrorReceiptCarryEvidenceAdapter({ stateDir: f.stateDir });
+    const read = () => adapter.readCarryEvidence({
+      repositoryDigest: DIGEST, reviewedHeadSha: f.lane, newHeadSha: f.handEditedHead, baseBranch: 'main', deadlineIso: DEADLINE(),
+    });
+    const recorded = await read();
+    expect(recorded).toMatchObject({ ok: true, prChangedPaths: ['src/a.ts', 'src/lane-authored.ts'] });
+    git(mirror, 'replace', f.handEditedHead, f.mergeHead);
+    // Plain git now shows the clean merge in place of the edited one.
+    expect(git(mirror, 'rev-parse', `${f.handEditedHead}^{tree}`)).toBe(git(mirror, 'rev-parse', `${f.mergeHead}^{tree}`));
+    expect(await read()).toEqual(recorded);
+  });
+
+  it('answers what plain git answers on an ordinary mirror', async () => {
+    const f = await bothSidesFixture();
+    const plain = {
+      ok: true,
+      newHeadParents: git(f.mirror, 'rev-list', '--parents', '-n', '1', f.head).split(' ').slice(1),
+      secondParentOnBase: true,
+      mainRangeBaseSha: git(f.mirror, 'merge-base', f.lane, f.mainTip),
+      automaticMergeTreeSha: git(f.mirror, 'merge-tree', '--write-tree', f.lane, f.mainTip),
+      newHeadTreeSha: git(f.mirror, 'rev-parse', `${f.head}^{tree}`),
+      prChangedPaths: git(f.mirror, 'diff', '--name-only', `main...${f.head}`).split('\n'),
+    };
+    expect(plain.automaticMergeTreeSha).toBe(plain.newHeadTreeSha);
+    expect(await readBothSides(f)).toEqual(plain);
+  });
+
+  it.each([
+    ['a default driver', 'merge.default', null],
+    ['a driver that the attributes of the base branch name', null, 'tree'],
+    ['a driver that the attributes of the mirror name', null, 'info'],
+  ])('starts no program for %s in the settings of the mirror and reads unknown evidence', async (_name, key, attributes) => {
+    const f = await bothSidesFixture(attributes === 'tree' ? '* merge=mark\n' : undefined);
+    const marker = path.join(f.stateDir, 'started');
+    git(f.mirror, 'config', 'merge.mark.driver', `: > '${marker}'; true`);
+    if (key !== null) git(f.mirror, 'config', key, 'mark');
+    // Not every git version reads the attributes of HEAD in a bare repository without this setting (2.43 does, 2.56 does not).
+    if (attributes === 'tree') git(f.mirror, 'config', 'attr.tree', 'HEAD');
+    if (attributes === 'info') await write(f.mirror, 'info/attributes', '* merge=mark\n');
+    expect(await readBothSides(f)).toEqual({
+      ok: true, newHeadParents: null, secondParentOnBase: null, mainRangeBaseSha: null,
+      automaticMergeTreeSha: null, newHeadTreeSha: null, prChangedPaths: null,
+    });
+    await expect(fs.access(marker)).rejects.toThrow();
+    // Plain git does start it, so the missing marker above says something.
+    git(f.mirror, 'merge-tree', '--write-tree', f.lane, f.mainTip);
+    await fs.access(marker);
   });
 
   it('reads a non-merge head as one parent with no merge evidence', async () => {
