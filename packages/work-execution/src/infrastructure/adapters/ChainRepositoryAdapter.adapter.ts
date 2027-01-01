@@ -45,7 +45,7 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
-import { repositorySpellings } from '@fleet/shared';
+import { repositorySpellings, sameRepositoryRef } from '@fleet/shared';
 
 import type {
   ChainIntentCommand,
@@ -192,11 +192,6 @@ function identitiesOf(id: ChainIdentity): readonly ChainIdentity[] {
   return identities.length === 0 ? [id] : identities;
 }
 
-/** The slugs one repository may be stored under: the given one and its other spellings. */
-function spellingSlugs(repository: ChainRepositoryRef): readonly string[] {
-  return repositorySpellings(`${repository.owner}/${repository.repo}`);
-}
-
 function freshDeadline(value: unknown): 'ok' | 'invalid-deadline' | 'deadline-expired' {
   if (typeof value !== 'string' || !isZonedIsoDateTime(value)) return 'invalid-deadline';
   return Date.parse(value) > Date.now() ? 'ok' : 'deadline-expired';
@@ -210,6 +205,11 @@ type ListResult =
 /** Storage seen from inside the exclusive section. */
 interface Section {
   read(id: ChainIdentity): Promise<ChainRecordRead>;
+  /**
+   * Records of the same chain beyond the candidate keys already read, such as
+   * a stored record whose repository differs only in letter case.
+   */
+  variants(id: ChainIdentity, knownKeys: ReadonlySet<string>): Promise<ListResult>;
   count(): Promise<number>;
   /** The record is written under its own stored repository, never under a name from the command. */
   write(record: ChainRecord): Promise<void>;
@@ -408,13 +408,21 @@ export class ChainRepositoryAdapter implements ChainRepositoryPort {
    */
   private async findChain(section: Section, id: ChainIdentity): Promise<ChainRecordRead> {
     let found: ChainRecord | undefined;
+    const knownKeys = new Set<string>();
     for (const candidate of identitiesOf(id)) {
+      knownKeys.add(candidate.key);
       const current = await section.read(candidate);
       if (current.status === 'unreadable') return current;
       if (current.status === 'ok') {
         if (found !== undefined) return unreadable('identity-mismatch');
         found = current.record;
       }
+    }
+    const variants = await section.variants(id, knownKeys);
+    if (!variants.ok) return unreadable(variants.reason);
+    for (const record of variants.records) {
+      if (found !== undefined) return unreadable('identity-mismatch');
+      found = record;
     }
     return found === undefined ? { status: 'not-found' } : { status: 'ok', record: found };
   }
@@ -626,15 +634,24 @@ export class ChainRepositoryAdapter implements ChainRepositoryPort {
   private memorySection(): Section {
     return {
       read: async (id) => this.readMemory(id),
+      variants: async (id, knownKeys) => {
+        const records: ChainRecord[] = [];
+        for (const [key, record] of this.memory) {
+          if (knownKeys.has(key)) continue;
+          if (record.chainName === id.chainName && sameRepositoryRef(record.repository, id.repository)) {
+            records.push(record);
+          }
+        }
+        return { ok: true, records };
+      },
       count: async () => this.memory.size,
       write: async (record) => {
         this.memory.set(chainKey(record.repository, record.chainName), record);
       },
       list: async (repository) => {
-        const slugs = spellingSlugs(repository);
         const records: ChainRecord[] = [];
         for (const record of this.memory.values()) {
-          if (slugs.includes(`${record.repository.owner}/${record.repository.repo}`)) {
+          if (sameRepositoryRef(record.repository, repository)) {
             records.push(record);
           }
         }
@@ -735,37 +752,14 @@ export class ChainRepositoryAdapter implements ChainRepositoryPort {
   private fileSection(dir: string): Section {
     return {
       read: (id) => this.readFile(dir, id),
+      variants: (id, knownKeys) => this.variantRecords(dir, id, knownKeys),
       count: async () => (await fs.readdir(dir)).filter((name) => name.endsWith('.json')).length,
       write: (record) => this.writeFile(dir, chainKey(record.repository, record.chainName), record),
       list: async (repository) => {
-        // Bound the scan itself: entries read and record files opened, whichever repository
-        // they belong to; past either cap the listing is refused, never truncated.
-        const names: string[] = [];
-        let entries = 0;
-        try {
-          const handle = await fs.opendir(dir);
-          try {
-            for await (const entry of handle) {
-              entries += 1;
-              if (entries > CHAIN_RECORD_MAX_COUNT * 2) {
-                return { ok: false, reason: 'record-limit' };
-              }
-              if (entry.name.endsWith('.json')) {
-                names.push(entry.name);
-                if (names.length > CHAIN_RECORD_MAX_COUNT) {
-                  return { ok: false, reason: 'record-limit' };
-                }
-              }
-            }
-          } finally {
-            await handle.close().catch(() => undefined);
-          }
-        } catch {
-          return { ok: false, reason: 'store-unavailable' };
-        }
-        const slugs = spellingSlugs(repository);
+        const listed = await this.recordFileNames(dir);
+        if (!listed.ok) return listed;
         const records: ChainRecord[] = [];
-        for (const name of names) {
+        for (const name of listed.names) {
           const read = await this.readRecordFile(join(dir, name));
           if (read === 'not-found') {
             continue;
@@ -773,7 +767,7 @@ export class ChainRepositoryAdapter implements ChainRepositoryPort {
           if ('ok' in read) {
             return { ok: false, reason: read.reason };
           }
-          if (slugs.includes(`${read.repository.owner}/${read.repository.repo}`)) {
+          if (sameRepositoryRef(read.repository, repository)) {
             records.push(read);
             if (records.length > CHAIN_RECORD_MAX_COUNT) {
               return { ok: false, reason: 'record-limit' };
@@ -783,6 +777,67 @@ export class ChainRepositoryAdapter implements ChainRepositoryPort {
         return { ok: true, records };
       },
     };
+  }
+
+  /**
+   * The `.json` entries of the chains directory, bounded by entries scanned
+   * and record files opened; past either cap the scan is refused, never
+   * truncated.
+   */
+  private async recordFileNames(
+    dir: string,
+  ): Promise<{ readonly ok: true; readonly names: readonly string[] } | { readonly ok: false; readonly reason: string }> {
+    const names: string[] = [];
+    let entries = 0;
+    try {
+      const handle = await fs.opendir(dir);
+      try {
+        for await (const entry of handle) {
+          entries += 1;
+          if (entries > CHAIN_RECORD_MAX_COUNT * 2) {
+            return { ok: false, reason: 'record-limit' };
+          }
+          if (entry.name.endsWith('.json')) {
+            names.push(entry.name);
+            if (names.length > CHAIN_RECORD_MAX_COUNT) {
+              return { ok: false, reason: 'record-limit' };
+            }
+          }
+        }
+      } finally {
+        await handle.close().catch(() => undefined);
+      }
+    } catch {
+      return { ok: false, reason: 'store-unavailable' };
+    }
+    return { ok: true, names };
+  }
+
+  /**
+   * Records of this chain in files whose key is not one of the candidate keys
+   * already read, such as a stored record whose repository differs only in
+   * letter case. A matching record must sit in the file named by its own
+   * stored repository and chain; a misplaced one is an identity mismatch.
+   */
+  private async variantRecords(
+    dir: string,
+    id: ChainIdentity,
+    knownKeys: ReadonlySet<string>,
+  ): Promise<ListResult> {
+    const listed = await this.recordFileNames(dir);
+    if (!listed.ok) return listed;
+    const records: ChainRecord[] = [];
+    for (const name of listed.names) {
+      const key = name.slice(0, -'.json'.length);
+      if (knownKeys.has(key)) continue;
+      const read = await this.readRecordFile(join(dir, name));
+      if (read === 'not-found' || 'ok' in read) continue;
+      if (read.chainName !== id.chainName || !sameRepositoryRef(read.repository, id.repository)) continue;
+      if (key !== chainKey(read.repository, read.chainName)) return { ok: false, reason: 'identity-mismatch' };
+      records.push(read);
+      if (records.length > CHAIN_RECORD_MAX_COUNT) return { ok: false, reason: 'record-limit' };
+    }
+    return { ok: true, records };
   }
 
   /**

@@ -447,4 +447,68 @@ describe('chain records under either name of the repository', () => {
     expect(stored).toMatchObject({ revision: 3, repository: EARLIER });
     expect(stored.reviewPin).toMatchObject({ headSha: TIP, key: KEY });
   });
+
+  it('a chain stored under another letter case is read, updated and listed under the lowercase name', async () => {
+    const mixed: ChainRepositoryRef = { owner: 'MartinKrakowski', repo: 'Fleet-V2' };
+    const record = recordOf(CHAIN, ACTION_KEY, mixed);
+    expect(await adapter.recordChainIntent({ record, deadlineIso: deadline() })).toEqual({ outcome: 'recorded' });
+    expect(existsSync(fileOf(mixed))).toBe(true);
+
+    // lowercase lookups of either spelling find the stored record
+    expect(await adapter.readChain(readCmd(CURRENT))).toEqual({ status: 'ok', record });
+    expect(await adapter.readChain(readCmd(EARLIER))).toEqual({ status: 'ok', record });
+    expect(listedNames(await adapter.listChains({ repository: CURRENT, deadlineIso: deadline() }))).toEqual([
+      'Fleet-V2/example',
+    ]);
+
+    // an update goes back to the mixed-case file and nothing is written under the lowercase name
+    expect(await adapter.recordChainOutcome(outcomeCmd(CURRENT))).toEqual({ outcome: 'recorded' });
+    const stored = JSON.parse(await fs.readFile(fileOf(mixed), 'utf8')) as ChainRecord;
+    expect(stored).toMatchObject({ state: 'started', revision: 2, repository: mixed });
+    expect(existsSync(fileOf(CURRENT))).toBe(false);
+
+    // a second intent under the lowercase name is blocked by the existing chain
+    expect(await adapter.recordChainIntent({ record: recordOf(CHAIN, 'chain-start-2', CURRENT), deadlineIso: deadline() })).toEqual({
+      outcome: 'refused',
+      reason: 'chain-exists',
+    });
+  });
+
+  it('refuses stored records carrying reserved keys as unreadable', async () => {
+    await adapter.recordChainIntent({ record: recordOf(CHAIN, ACTION_KEY, CURRENT), deadlineIso: deadline() });
+    const target = fileOf(CURRENT);
+    expect((await adapter.readChain(readCmd(CURRENT))).status).toBe('ok');
+    const good = await fs.readFile(target, 'utf8');
+    const body = good.slice(0, good.lastIndexOf('}'));
+    for (const key of ['__proto__', 'constructor', 'prototype']) {
+      const hostile = `${body},${JSON.stringify(key)}:{"polluted":true}}`;
+      await fs.writeFile(target, hostile);
+      expect(await adapter.readChain(readCmd(CURRENT))).toEqual({ status: 'unreadable', reason: 'malformed' });
+      expect(await adapter.recordChainOutcome(outcomeCmd(CURRENT))).toEqual({
+        outcome: 'refused',
+        reason: 'record-unreadable',
+      });
+      expect(
+        await adapter.recordChainIntent({ record: recordOf(CHAIN, 'chain-start-2', CURRENT), deadlineIso: deadline() }),
+      ).toEqual({ outcome: 'refused', reason: 'record-unreadable' });
+      expect(await fs.readFile(target, 'utf8')).toBe(hostile);
+    }
+  });
+
+  it('refuses a stored record whose linkBranches is an array-like object as unreadable', async () => {
+    await adapter.recordChainIntent({ record: recordOf(CHAIN, ACTION_KEY, CURRENT), deadlineIso: deadline() });
+    const target = fileOf(CURRENT);
+    const good = JSON.parse(await fs.readFile(target, 'utf8')) as Record<string, unknown>;
+    await fs.writeFile(target, JSON.stringify({ ...good, linkBranches: ['work/one'] }));
+    expect((await adapter.readChain(readCmd(CURRENT))).status).toBe('ok');
+
+    const hostile = JSON.stringify({ ...good, linkBranches: { length: 1, 0: 'work/one' } });
+    await fs.writeFile(target, hostile);
+    expect(await adapter.readChain(readCmd(CURRENT))).toEqual({ status: 'unreadable', reason: 'malformed' });
+    expect(await adapter.recordChainOutcome(outcomeCmd(CURRENT))).toEqual({
+      outcome: 'refused',
+      reason: 'record-unreadable',
+    });
+    expect(await fs.readFile(target, 'utf8')).toBe(hostile);
+  });
 });
