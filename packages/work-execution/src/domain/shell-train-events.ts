@@ -29,6 +29,7 @@ import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
 
 import { isMergeHex40 } from './merge-queue-records.js';
 import { isCalendarDateTime } from './plain-record-reads.js';
+import { parseBaseBranch } from './base-branch.js';
 
 export const SHELL_TRAIN_EVENT_KINDS = [
   'enqueue', 'intent', 'result', 'park', 'unpark', 'head-moved', 'retry', 'batch', 'skip', 'maint',
@@ -38,7 +39,7 @@ export type ShellTrainEventKind = (typeof SHELL_TRAIN_EVENT_KINDS)[number];
 
 export const SHELL_DETAIL_CODES = [
   'none', 'premerge-carried', 'premerge-reposted', 'premerge-not-carried', 'batch-member',
-  'head-moved-from', 'other',
+  'chain-base', 'head-moved-from', 'other',
 ] as const;
 export type ShellDetailCode = (typeof SHELL_DETAIL_CODES)[number];
 
@@ -221,6 +222,14 @@ function readDetailCode(kind: ShellTrainEventKind, detail: unknown): DetailResul
   }
   if (BATCH_PATTERN.test(detail)) {
     return { detailCode: 'batch-member', fromHeadOid: null };
+  }
+  // A merge into a chain/<name> branch: the decision for `main` still exists
+  // separately and is never left out of the comparison — only this event is.
+  if (kind === 'result' && detail.startsWith('base chain/')) {
+    const base = detail.slice('base '.length);
+    if (parseBaseBranch(base) !== undefined) {
+      return { detailCode: 'chain-base', fromHeadOid: null };
+    }
   }
   if (kind === 'head-moved') {
     const match = FROM_HEAD_PATTERN.exec(detail);
