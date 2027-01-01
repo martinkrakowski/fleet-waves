@@ -345,6 +345,60 @@ describe('classifyLegacyTimerUnits', () => {
     });
   });
 
+  it('reads the command line of a unit whose other directive is continued', () => {
+    const units = [
+      {
+        unitName: 'sample-continued-description.timer',
+        serviceContent: [
+          '[Service]',
+          'Description=A legacy timer \\',
+          '  with a continued description',
+          'ExecStart=/opt/sample/bin/tick.sh --sample-flag',
+        ].join('\n'),
+      },
+      {
+        unitName: 'sample-continued-description-hides-command.timer',
+        serviceContent: [
+          '[Service]',
+          'Description=A legacy timer \\',
+          'ExecStart=/opt/sample/bin/tick.sh',
+        ].join('\n'),
+      },
+      {
+        unitName: 'sample-continued-command.timer',
+        serviceContent: [
+          '[Service]',
+          'ExecStart=/opt/sample/bin/tick.sh \\',
+          '  --sample-flag',
+        ].join('\n'),
+      },
+    ];
+    expect(classified(units)).toEqual({
+      ok: true,
+      entries: [
+        { unitName: 'sample-continued-command.timer', commandClass: 'unknown', daemonJob: 'unmapped' },
+        {
+          unitName: 'sample-continued-description-hides-command.timer',
+          commandClass: 'unknown',
+          daemonJob: 'unmapped',
+        },
+        { unitName: 'sample-continued-description.timer', commandClass: 'train-tick', daemonJob: 'merge-pass' },
+      ],
+      unmappedAttention: [
+        {
+          key: 'legacy-timer-unmapped:sample-continued-command.timer',
+          unitName: 'sample-continued-command.timer',
+          summary: UNMAPPED_SUMMARY,
+        },
+        {
+          key: 'legacy-timer-unmapped:sample-continued-description-hides-command.timer',
+          unitName: 'sample-continued-description-hides-command.timer',
+          summary: UNMAPPED_SUMMARY,
+        },
+      ],
+    });
+  });
+
   it('treats a reserved script name as an unknown command rather than a table entry', () => {
     const units = [
       ...['__proto__', 'constructor', 'prototype'].map((name, index) =>

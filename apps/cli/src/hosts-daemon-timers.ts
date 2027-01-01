@@ -154,7 +154,9 @@ function commandClassOf(serviceContent: string): LegacyTimerCommandClass {
   };
   const finishActive = (): void => {
     if (activeKind === 'other') {
-      if (activeContinued) continued = true;
+      // Only a continued command line leaves the command unclear: a continued
+      // description or another directive says nothing about the command line.
+      if (activeContinued && EXEC_START_LINE.test(activeText)) continued = true;
       recordExecStart(activeText);
     }
     activeKind = 'none';
