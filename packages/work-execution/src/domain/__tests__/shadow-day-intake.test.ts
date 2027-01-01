@@ -593,14 +593,47 @@ describe('shadow day intake (S8)', () => {
     });
   });
 
-  it('a pull request named only in the second sample is no shared difference', () => {
+  it('a pull request named in only one sample does not mask the coverage gap in the other', () => {
     const shellLive = [key(1), key(2)];
     const importPresent = [key(1), key(2)];
-    const input = twoSamples(
+    // Named only in the second sample: the first sample still shows the gap.
+    expect(evaluateShadowIntake(twoSamples(
       { shellLive, fleetLive: [key(1)], importPresent },
       { shellLive, fleetLive: [key(1)], importPresent, parkedAndDropped: [key(2)] },
+    ))).toMatchObject({
+      status: 'fail',
+      reason: 'enqueue-coverage-divergence',
+      aFleetCount: 1,
+      aShellCount: 2,
+      aDivergences: 1,
+    });
+    // Named only in the first sample: the second sample still shows the gap.
+    expect(evaluateShadowIntake(twoSamples(
+      { shellLive, fleetLive: [key(1)], importPresent, parkedAndDropped: [key(2)] },
+      { shellLive, fleetLive: [key(1)], importPresent },
+    ))).toMatchObject({
+      status: 'fail',
+      reason: 'enqueue-coverage-divergence',
+      aFleetCount: 1,
+      aShellCount: 2,
+      aDivergences: 1,
+    });
+  });
+
+  it('a duplicated shell entry of a named pull request is still reported as invalid-item', () => {
+    const shellLive = [key(1), key(2), key(2)];
+    const importPresent = [key(1), key(2)];
+    const input = twoSamples(
+      { shellLive, fleetLive: [key(1)], importPresent, parkedAndDropped: [key(2)] },
+      { shellLive, fleetLive: [key(1)], importPresent, parkedAndDropped: [key(2)] },
     );
-    expect(evaluateShadowIntake(input)).toMatchObject({ status: 'pass', reason: 'intake-equal' });
+    expect(evaluateShadowIntake(input)).toMatchObject({
+      status: 'fail',
+      reason: 'enqueue-coverage-divergence',
+      aFleetCount: 1,
+      aShellCount: 3,
+      aDivergences: 1,
+    });
   });
 
   it('a pull request that is missing and not named still fails', () => {

@@ -273,17 +273,44 @@ interface ComparisonSides {
 }
 
 /**
- * One sample's two comparisons: `A` is the live-coverage comparison of the
- * fleet queue against the whole shell live set; `B` is the import-fidelity
- * comparison of the import dry-run against the shell entries on `main` only,
- * since a chain-base entry can never be imported.
+ * The keys both samples name as parked in the shell queue and dropped from the
+ * fleet queue. The exemption requires both samples' agreement: naming a key in
+ * only one sample cannot withdraw that sample's side of the coverage
+ * comparison, since the persistence check needs the same divergence on both
+ * sides to tell a real gap from a single-sample snapshot artifact.
  */
-function sampleComparisons(sample: ValidatedSample): { readonly a: ComparisonSides; readonly b: ComparisonSides } {
+function sharedParkedAndDroppedIds(first: ValidatedSample, second: ValidatedSample): Set<string> {
+  const secondIds = new Set(second.parkedAndDropped.map(keyOf));
+  const shared = new Set<string>();
+  for (const key of first.parkedAndDropped) {
+    const id = keyOf(key);
+    if (secondIds.has(id)) {
+      shared.add(id);
+    }
+  }
+  return shared;
+}
+
+/**
+ * One sample's two comparisons: `A` is the live-coverage comparison of the
+ * fleet queue against the shell live set, minus the keys both samples name as
+ * parked-and-dropped and this sample's fleet queue no longer holds; `B` is the
+ * import-fidelity comparison of the import dry-run against the shell entries on
+ * `main` only, since a chain-base entry can never be imported.
+ */
+function sampleComparisons(
+  sample: ValidatedSample,
+  excludedIds: ReadonlySet<string>,
+): { readonly a: ComparisonSides; readonly b: ComparisonSides } {
   const fleetIds = new Set(sample.fleetLive.map(keyOf));
-  const parkedAndDroppedIds = new Set(sample.parkedAndDropped.map(keyOf));
-  const shellCompared = sample.shellLive.filter(
-    (candidate) => !(parkedAndDroppedIds.has(keyOf(candidate)) && !fleetIds.has(keyOf(candidate))),
-  );
+  const shellCounts = sideIndex(sample.shellLive);
+  const shellCompared = sample.shellLive.filter((candidate) => {
+    const id = keyOf(candidate);
+    // A named key is excused only when it occurs once in the shell list and is
+    // absent from this sample's fleet queue. A duplicated shell entry stays so
+    // the comparator still reports its `invalid-item` divergence.
+    return !(excludedIds.has(id) && (shellCounts.get(id)?.count ?? 0) === 1 && !fleetIds.has(id));
+  });
   const shellMain = sample.shellLive.filter((key) => key.base === 'main');
   return {
     a: { result: compareShadowEnqueueSets({ fleet: sample.fleetLive, shell: shellCompared }), fleet: sample.fleetLive, shell: shellCompared },
@@ -485,8 +512,11 @@ function persistentChainBase(first: readonly ValidatedKey[], second: readonly Va
  * an `O(1)` length/prototype pre-gate, `O(K)` in the target's own-property
  * count K for the single `Reflect.ownKeys` call, then `O(cap)` element
  * traversal — so an oversized, sparse, extra-keyed or accessor-backed list
- * is refused before any key is validated. A sample may name parked pull requests the queue already dropped (`parkedAndDropped`); those keys are left out of the live-coverage comparison only when they are no longer live in the fleet queue.
- * Never throws, never echoes an input value, never runs a getter or reaches a `get` trap.
+ * is refused before any key is validated. Both samples may name parked pull
+ * requests the queue already dropped (`parkedAndDropped`); only keys named by
+ * both samples, occurring once in the shell list and no longer live in the
+ * fleet queue are left out of the live-coverage comparison. Never throws, never
+ * echoes an input value, never runs a getter or reaches a `get` trap.
  */
 export function evaluateShadowIntake(input: unknown): ShadowIntakeEvaluation {
   try {
@@ -517,8 +547,9 @@ export function evaluateShadowIntake(input: unknown): ShadowIntakeEvaluation {
     if (first.importPresent === null || second.importPresent === null) {
       return withCounts(IMPORT_UNAVAILABLE, ZERO_SIDE_COUNTS, ZERO_SIDE_COUNTS);
     }
-    const firstComparison = sampleComparisons(first);
-    const secondComparison = sampleComparisons(second);
+    const excludedIds = sharedParkedAndDroppedIds(first, second);
+    const firstComparison = sampleComparisons(first, excludedIds);
+    const secondComparison = sampleComparisons(second, excludedIds);
     // Both sides' counts for the digest (see `ShadowIntakeEvaluation`'s doc
     // comment): taken once, from the second sample's two comparisons, and
     // reused for every return site below this point — every one of them is
