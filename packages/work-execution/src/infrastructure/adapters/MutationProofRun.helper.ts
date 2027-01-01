@@ -76,7 +76,7 @@ import {
   RECORDED_OBJECTS_GIT_ENV_VARS,
 } from './GitClonePinning.helper.js';
 import {
-  ABS_PATH_SH, CLEANUP_SH, decodeSuite, isTransportOk, MAX_PROTOCOL_SLACK, MAX_REPORT_BYTES,
+  ABS_PATH_SH, decodeSuite, isTransportOk, MAX_PROTOCOL_SLACK, MAX_REPORT_BYTES,
   STATE_ROOT_SH, TMP_BASE_SH,
 } from './HostTestProof.helper.js';
 
@@ -201,7 +201,7 @@ work=$wtparent/$proof
 stopped=
 trap 'stopped=yes' HUP INT TERM
 (trap '' HUP INT TERM; exec mkdir -m 700 -- "$work") || exit 3
-printf '%s\n' "$wtparent" > "$dir/workbase" || { rm -rf -- "$work"; exit 3; }
+printf '%s\n' "$wtparent" > "$dir/workbase" || { rmdir -- "$work"; exit 3; }
 trap 'exit 143' HUP INT TERM
 [ -z "$stopped" ] || exit 143
 # The folder of the command carries the name of this run, so a repository cannot hold it.
@@ -321,32 +321,58 @@ xargs -0 -x -a "$mut/args" env -i PATH="$PATH" HOME="$HOME" ${"$"}{LANG:+"LANG=$
 exit 0
 `;
 
-/** Sweep what killed runs left, then make and record the private folder `$tmp`; `finish` removes it and the folder beside the worktree. */
-const PRIVATE_FOLDER_SH = String.raw`
-` + STATE_ROOT_SH + ABS_PATH_SH + TMP_BASE_SH + String.raw`
-` + CLEANUP_SH + String.raw`root=$state/fleet-v2/mutation-proof
-tmp=; dir=; work=; job=; prep=
-rm_work() {
-  [ -n "$work" ] || return 0
-  rm -rf -- "$work" && return 0
-  chmod -R u+rwX -- "$work"
+/**
+ * `remove_own <folder> <recorded parent> <name of the run>`: the one way a folder is removed.
+ * It removes nothing but the folder that carries the name of a run directly in the recorded
+ * parent: a real folder of this user, which neither is nor holds the checkout `$checkout`.
+ * `read_line <file>`: `$line` is the whole first line of a plain file, and empty when it has none.
+ */
+export const MUTATION_PROOF_REMOVE_SH = ABS_PATH_SH + TMP_BASE_SH + String.raw`read_line() {
+  line=
+  [ -f "$1" ] && [ ! -L "$1" ] && IFS= read -r line < "$1" || line=
+}
+run_name_ok() {
+  case $1 in fleet-mutation-proof.??????) ;; *) return 1;; esac
+  case ${"$"}{1#fleet-mutation-proof.} in *[!A-Za-z0-9._-]*) return 1;; esac
+}
+may_remove() {
+  run_name_ok "$3" && tmp_base_ok "$2" && [ "$1" = "$2/$3" ] || return 1
+  [ -d "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] || return 1
+  case $checkout/ in "$1"/*) return 1;; esac
+}
+remove_own() {
+  may_remove "$1" "$2" "$3" || return 0
+  rm -rf -- "$1" && return 0
+  # A test may have left a closed folder in it.
+  chmod -R u+rwX -- "$1"
   sleep 1
-  rm -rf -- "$work"
+  rm -rf -- "$1"
   return 0
 }
+`;
+
+/** Sweep what killed runs left, then make and record the private folder `$tmp`; `finish` removes it and the folder beside the worktree. */
+const PRIVATE_FOLDER_SH = String.raw`
+` + STATE_ROOT_SH + String.raw`unset checkout line
+` + MUTATION_PROOF_REMOVE_SH + String.raw`while [ "$state" != / ] && [ "${"$"}{state%/}" != "$state" ]; do state=${"$"}{state%/}; done
+root=$state/fleet-v2/mutation-proof
+tmp=; dir=; work=; stage=; before=
 finish() {
   trap '' EXIT HUP INT TERM
   cd / || :
-  # The limit of the preparation is the job itself and passes the signal on to all it runs.
-  if [ -n "$prep" ]; then kill -TERM "$job"; wait "$job"
-  elif [ -n "$job" ]; then pkill -TERM -P "$job" || kill -TERM "$job"; wait "$job"; fi
-  if [ -z "$work" ] && [ -n "$dir" ] && [ -n "$tmp" ] && [ -f "$dir/workbase" ] && [ ! -L "$dir/workbase" ]; then
-    IFS= read -r work < "$dir/workbase" || work=
-    case $work in /*) work=$work/${"$"}{tmp##*/};; *) work=;; esac
+  # A stage is named before its job starts; the job is there once the last background pid is a new one.
+  if [ -n "$stage" ] && [ "$!" != "$before" ]; then
+    # The limit of the preparation is the job itself and passes the signal on to all it runs.
+    if [ "$stage" = prep ]; then kill -TERM "$!"; else pkill -TERM -P "$!" || kill -TERM "$!"; fi
+    wait "$!"
   fi
-  cleanup
-  rm_work
-  [ -z "$dir" ] || rm -rf -- "$dir"
+  if [ -n "$dir" ]; then
+    read_line "$dir/workbase"
+    [ -n "$work" ] || work=$line/${"$"}{tmp##*/}
+    remove_own "$work" "$line" "${"$"}{tmp##*/}"
+  fi
+  remove_own "$tmp" "$tmpbase" "${"$"}{tmp##*/}"
+  remove_own "$dir" "$root" "${"$"}{tmp##*/}"
   exit "$1"
 }
 stop() { finish 143; }
@@ -354,36 +380,34 @@ trap stop EXIT
 trap stop HUP INT TERM
 cd / || finish 3
 unset OLDPWD
-tmp_base_ok "$tmpbase" || finish 3
+tmp_base_ok "$tmpbase" && tmp_base_ok "$state" || finish 3
 mkdir -p -- "$root" 2>/dev/null || finish 3
 swept=0
 for rec in "$root"/*; do
   [ -d "$rec" ] && [ ! -L "$rec" ] || continue
-  recbase=; recpath=; recworkbase=; recwork=; started=
-  if [ -f "$rec/started" ] && [ ! -L "$rec/started" ]; then IFS= read -r started < "$rec/started"; fi
+  recwork=
+  read_line "$rec/started"; started=$line
   case $started in ''|*[!0-9]*) started=$(stat -c %Y -- "$rec" 2>/dev/null) ;; esac
   case $started in ''|*[!0-9]*) continue;; esac
   [ "$(($(date +%s) - started))" -gt ${MUTATION_SWEEP_AGE_SECONDS} ] || continue
   # A record that still holds its lock belongs to a live run, however old its start line says.
   if [ -f "$rec/live" ] && [ ! -L "$rec/live" ]; then flock -n "$rec/live" true 2>/dev/null || continue; fi
-  if [ -f "$rec/tmpbase" ] && [ ! -L "$rec/tmpbase" ]; then IFS= read -r recbase < "$rec/tmpbase"; fi
-  if [ -f "$rec/private" ] && [ ! -L "$rec/private" ]; then IFS= read -r recpath < "$rec/private"; fi
+  read_line "$rec/tmpbase"; recbase=$line
+  read_line "$rec/private"; recpath=$line
   # A record speaks only for the folder that carries its own name, directly in the current temporary base.
-  name=${"$"}{rec##*/}; suffix=${"$"}{name#fleet-mutation-proof.}
-  case $name in fleet-mutation-proof.??????) case $suffix in *[!A-Za-z0-9._-]*) continue;; esac;; *) continue;; esac
+  name=${"$"}{rec##*/}
+  run_name_ok "$name" || continue
   [ "$recbase" = "$tmpbase" ] && [ "$recpath" = "$tmpbase/$name" ] || continue
   # The folder beside the worktree: only a record with a clean workbase may name it, and only its own name in it.
-  if [ -f "$rec/workbase" ] && [ ! -L "$rec/workbase" ]; then IFS= read -r recworkbase < "$rec/workbase"; fi
-  if [ -n "$recworkbase" ] && tmp_base_ok "$recworkbase" && [ -d "$recworkbase/$name" ] && [ ! -L "$recworkbase/$name" ]; then
-    recwork=$recworkbase/$name
-  fi
+  read_line "$rec/workbase"; recworkbase=$line
+  if may_remove "$recworkbase/$name" "$recworkbase" "$name"; then recwork=$recworkbase/$name; fi
   # An old record without a folder has nothing left to sweep; it goes, and never counts.
   if [ -L "$recpath" ] || [ ! -d "$recpath" ]; then
     if [ -n "$recwork" ]; then
       mv -f -- "$rec/workbase" "$rec/workbase.lost" 2>/dev/null || continue
-      (trap '' HUP; tmp=$recwork; cleanup) </dev/null >/dev/null 2>&1 &
+      (trap '' HUP; remove_own "$recwork" "$recworkbase" "$name") </dev/null >/dev/null 2>&1 &
     fi
-    rm -rf -- "$rec"
+    remove_own "$rec" "$root" "$name"
     continue
   fi
   swept=$((swept + 1)); [ "$swept" -le 8 ] || break
@@ -391,11 +415,12 @@ for rec in "$root"/*; do
     mv -f -- "$rec/workbase" "$rec/workbase.lost" 2>/dev/null || continue
   fi
   mv -f -- "$rec/private" "$rec/private.lost" 2>/dev/null || continue
-  if [ -n "$recwork" ]; then (trap '' HUP; tmp=$recwork; cleanup) </dev/null >/dev/null 2>&1 & fi
-  (trap '' HUP; tmp=$recpath; cleanup) </dev/null >/dev/null 2>&1 &
-  rm -rf -- "$rec"
+  if [ -n "$recwork" ]; then (trap '' HUP; remove_own "$recwork" "$recworkbase" "$name") </dev/null >/dev/null 2>&1 & fi
+  (trap '' HUP; remove_own "$recpath" "$tmpbase" "$name") </dev/null >/dev/null 2>&1 &
+  remove_own "$rec" "$root" "$name"
 done
 tmp=$(mktemp -d "$tmpbase/fleet-mutation-proof.XXXXXX") || finish 3
+[ ! -e "$root/${"$"}{tmp##*/}" ] || finish 3
 dir=$root/${"$"}{tmp##*/}
 mkdir -m 700 -- "$dir" || finish 3
 printf '%s\n' "$tmpbase" > "$dir/tmpbase" || finish 3
@@ -435,12 +460,15 @@ finish 0
 
 /** One foreground host command; the worktree path, both patches and the test command travel on stdin. */
 export const MUTATION_PROOF_OUTER_SCRIPT = PRIVATE_FOLDER_SH + String.raw`cat > "$tmp/stdin" || finish 3
+read_line "$tmp/stdin"
+# Kept in this shell only, so that no removal can reach the checkout.
+checkout=$(cd -- "$line" 2>/dev/null && pwd -P)
 command exec 9>"$dir/live" || finish 3
 flock 9 || finish 3
+before=$!; stage=prep
 timeout -k ${KILL_GRACE_SECONDS} ${MUTATION_PREP_SECONDS} sh -c "${"$"}{11}" fleet-mutation-proof-prep "$1" "$tmp" "$dir" "$5" "$6" "$7" "$8" 2>"$tmp/stderr" &
-job=$!; prep=yes
-wait "$job"
-rc=$?; prep=; job=; word=
+wait "$!"
+rc=$?; stage=; word=
 case $rc in
   0) ;;
   6) word=worktree-changed;; 7) word=link-outside;; 8) word=patch-not-reverted;;
@@ -451,18 +479,17 @@ if [ -n "$word" ]; then
   finish 0
 fi
 proof=${"$"}{tmp##*/}
-work=
-[ -f "$dir/workbase" ] && [ ! -L "$dir/workbase" ] && IFS= read -r work < "$dir/workbase" || finish 3
-case $work in /*) ;; *) work=;; esac
-[ -n "$work" ] || finish 3
-work=$work/$proof
+read_line "$dir/workbase"
+tmp_base_ok "$line" || finish 3
+# Only the whole path ever goes into this variable: a stopped run removes what it names.
+work=$line/$proof
 [ -d "$work" ] || finish 3
 cd -- "$work" || finish 3
+before=$!; stage=slot
 # The two settings stand before the program: env would take a path of the slot program with "=" for a setting.
 FLEET_V2_GATE_SLOTS="$3" FLEET_V2_GATE_WAIT_MAX_SECONDS=${SLOT_WAIT_SECONDS} flock -o -w ${LOCK_WAIT_SECONDS} -E 76 "$root/host.lock" "$2" timeout -k ${KILL_GRACE_SECONDS} "$4" sh -c "${"$"}{10}" fleet-mutation-proof-inner "$1" "$tmp" "$5" "$6" "$7" "$8" 2>"$tmp/stderr" &
-job=$!
-wait "$job"
-rc=$?; job=; word=
+wait "$!"
+rc=$?; stage=; word=
 case $rc in
   0) word=done;; 4) word=install-failed;; 5) word=build-failed;;
   75) if [ "$(tail -n 1 -- "$tmp/stderr")" = 'gate-slot: no slot within the wait limit' ]; then word=no-slot; fi;;

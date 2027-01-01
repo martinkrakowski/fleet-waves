@@ -19,7 +19,8 @@ import { MAX_REPORT_BYTES } from '../HostTestProof.helper.js';
 import {
   createMutationProofPort, KILL_GRACE_SECONDS, LOCK_WAIT_SECONDS, MUTATION_DIFF_GIT_ARGS,
   MUTATION_MAX_WORK_SECONDS, MUTATION_PREP_SECONDS, MUTATION_PROOF_INNER_SCRIPT,
-  MUTATION_PROOF_OUTER_SCRIPT, MUTATION_PROOF_PREP_SCRIPT, MUTATION_SWEEP_AGE_SECONDS, SLOT_WAIT_SECONDS,
+  MUTATION_PROOF_OUTER_SCRIPT, MUTATION_PROOF_PREP_SCRIPT, MUTATION_PROOF_REMOVE_SH,
+  MUTATION_SWEEP_AGE_SECONDS, SLOT_WAIT_SECONDS,
 } from '../MutationProofRun.helper.js';
 
 vi.setConfig({ testTimeout: 120_000 });
@@ -245,6 +246,56 @@ function prepare(h: Harness, name: string, worktree: string) {
     argv: ['-c', MUTATION_PROOF_PREP_SCRIPT, 'fleet-mutation-proof-prep', h.base, tmp, dir, '0', '0', 'no', 'sha1'],
     remove: () => { for (const path of [tmp, dir]) rmSync(path, { recursive: true, force: true }); },
   };
+}
+
+/** A parent of its own with a checkout and two other worktrees, a temporary folder and a state folder. */
+function standInHost(h: Harness, name: string) {
+  const { parent, repo } = repoBelow(h, name);
+  const dirs = { parent, repo, tmp: join(h.gateTmp, name), state: join(h.root, `state-${name}`) };
+  for (const other of ['other', 'another']) writeFile(parent, `${other}/src/kept`, 'kept\n');
+  mkdirSync(dirs.tmp);
+  const list = () => sh(h.root, `find "${parent}" -type f ! -path '*/.git/*' ! -path '*/fleet-mutation-proof.*' | sort | xargs -d '\n' sha256sum`);
+  const before = list();
+  const env = { ...h.env, TMPDIR: dirs.tmp, FLEET_V2_GATE_TMPDIR: dirs.tmp, XDG_STATE_HOME: dirs.state };
+  const records = join(dirs.state, 'fleet-v2', 'mutation-proof');
+  return {
+    ...dirs, env,
+    /** What a run changed: nothing when all worktrees are whole and no folder of a run is left. */
+    changes(): readonly string[] {
+      if (!existsSync(parent)) return ['the parent is gone'];
+      const left = [parent, dirs.tmp, records].flatMap((path) => existsSync(path) ? readdirSync(path) : [])
+        .filter((entry) => entry.startsWith('fleet-mutation-proof.'));
+      return list() === before ? left : ['a worktree changed', ...left];
+    },
+  };
+}
+
+/** One run of the outer script with a slot program that ends at once, if not told otherwise; gives the exit code and the output. */
+function runOuter(h: Harness, host: ReturnType<typeof standInHost>, diff: string, outer: string, prep: string, slotBody = 'exit 0') {
+  const slot = join(h.root, 'stand-in-slot');
+  if (!existsSync(slot)) scriptAt(slot, slotBody);
+  return new Promise<{ readonly code: number | null; readonly out: string }>((done) => {
+    const child = spawn('sh', ['-c', outer, 'fleet-mutation-proof', h.base, slot, '2', '20',
+      String(Buffer.byteLength(diff)), '0', 'no', 'sha1', '8388609', MUTATION_PROOF_INNER_SCRIPT, prep],
+    { env: host.env, stdio: ['pipe', 'pipe', 'ignore'] });
+    let out = '';
+    child.stdout.on('data', (data: Buffer) => { out += data.toString(); });
+    child.stdin.on('error', () => { /* A stopped script does not read its input to the end. */ });
+    child.on('close', (code) => done({ code, out }));
+    child.stdin.end(`${host.repo}\n${diff}true\0`);
+  });
+}
+
+/** Copies of a script that send themselves the signal after one line each, from the line that starts with `from`. */
+function stoppedAfterEachLine(script: string, from: string): readonly { readonly line: string; readonly script: string }[] {
+  const lines = script.split('\n');
+  const first = lines.findIndex((line) => line.startsWith(from));
+  if (first < 0) throw new Error(`no line starts with ${from}`);
+  return lines.slice(first).map((line, index) => ({
+    line: `${first + index + 1}: ${line}`,
+    // $$ is the shell that runs this very script.
+    script: [...lines.slice(0, first + index + 1), 'kill -TERM $$', ...lines.slice(first + index + 1)].join('\n'),
+  })).filter((copy) => spawnSync('sh', ['-n', '-c', copy.script]).status === 0);
 }
 
 /** Whether the file is there within 30 s. */
@@ -1090,6 +1141,108 @@ i=0; while [ ! -e "${h.root}/go" ] && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i + 
     expect(h.workFolders()).toEqual([]);
     expect(h.folders()).toEqual([]);
     expect(h.records()).toEqual([]);
+  });
+  it.each([
+    ['the run', 'swept=0', 'outer', 40], ['the preparation', 'base=$1', 'prep', 60],
+  ] as const)('removes its own folders and nothing else when a signal comes after any line of %s', async (_what, from, which, atLeast) => {
+    const h = harnessWithSnapshot();
+    const diff = plainDiff(h.repo, h.base);
+    const copies = [...stoppedAfterEachLine(which === 'outer' ? MUTATION_PROOF_OUTER_SCRIPT : MUTATION_PROOF_PREP_SCRIPT, from)];
+    const wrong: unknown[] = [];
+    let stopped = 0;
+    const work = async (index: number) => {
+      const host = standInHost(h, `host${index}`);
+      for (let copy = copies.pop(); copy !== undefined; copy = copies.pop()) {
+        const ended = which === 'outer'
+          ? await runOuter(h, host, diff, copy.script, MUTATION_PROOF_PREP_SCRIPT)
+          : await runOuter(h, host, diff, MUTATION_PROOF_OUTER_SCRIPT, copy.script);
+        if (which === 'outer' ? ended.code === 143 : ended.out.startsWith('WORD setup-failed')) stopped += 1;
+        const changes = host.changes();
+        // A host that is no longer whole says nothing about the next line.
+        if (changes.length > 0) { wrong.push([copy.line, ended.code, changes]); return; }
+      }
+    };
+    await Promise.all([0, 1, 2, 3].map(work));
+    expect(wrong).toEqual([]);
+    expect(stopped).toBeGreaterThanOrEqual(atLeast);
+  });
+  it.each([
+    ['nothing', ''], ['the parent without a line end', '%p'], ['the parent of a copy that is not there', '%p\n'],
+    ['the parent with a slash', '%p/\n'], ['a worktree', '%p/other\n'], ['a path with dots', '%p/other/..\n'],
+    ['a relative path', 'other\n'], ['an empty line', '\n%p\n'],
+  ])('removes no worktree when the record of the copy holds %s', async (_what, text) => {
+    const h = harnessWithSnapshot();
+    const host = standInHost(h, 'host');
+    writeFile(h.root, 'record', text.replace('%p', host.parent));
+    const prep = `cp "${h.root}/record" "$3/workbase"`;
+    const ended = await runOuter(h, host, plainDiff(h.repo, h.base), MUTATION_PROOF_OUTER_SCRIPT, prep);
+    expect(ended).toEqual({ code: 3, out: '' });
+    expect(host.changes()).toEqual([]);
+  });
+  it('ends the job also when the signal comes before the script has looked at it', async () => {
+    const h = harnessWithSnapshot();
+    const host = standInHost(h, 'host');
+    const [copy] = stoppedAfterEachLine(MUTATION_PROOF_OUTER_SCRIPT, 'FLEET_V2_GATE_SLOTS="$3"');
+    const startedAt = Date.now();
+    const ended = await runOuter(h, host, plainDiff(h.repo, h.base), copy?.script ?? '', MUTATION_PROOF_PREP_SCRIPT, 'exec sleep 60');
+    expect(ended.code).toBe(143);
+    // The output stays open until the last process of the job has ended.
+    expect(Date.now() - startedAt).toBeLessThan(40_000);
+    expect(host.changes()).toEqual([]);
+  });
+  it('reads a line of a record only when it is whole and in a plain file', () => {
+    const h = harnessWithSnapshot();
+    const read = (path: string) => spawnSync('sh', ['-c', `${MUTATION_PROOF_REMOVE_SH}line=old; read_line "$1"; printf '<%s>' "$line"`, 'sh', path],
+      { env: h.env, encoding: 'utf8' }).stdout;
+    writeFile(h.root, 'whole', ' /a b\\c \nsecond\n');
+    writeFile(h.root, 'part', '/a');
+    symlinkSync(join(h.root, 'whole'), join(h.root, 'link'));
+    expect(['whole', 'part', 'link', 'none'].map((name) => read(join(h.root, name)))).toEqual(['< /a b\\c >', '<>', '<>', '<>']);
+  });
+  it('removes a folder only when it is the one of the run in the recorded parent', () => {
+    const h = harnessWithSnapshot();
+    const own = 'fleet-mutation-proof.Own001';
+    const parent = join(h.root, 'parent');
+    const path = join(parent, own);
+    const cases: readonly (readonly [string, readonly [string, string, string, string], boolean])[] = [
+      ['its own folder', [path, parent, own, join(parent, 'tree')], true],
+      ['its own folder, no checkout known', [path, parent, own, ''], true],
+      ['the parent', [parent, parent, own, ''], false],
+      ['the parent, no name', [`${parent}/`, parent, '', ''], false],
+      ['a worktree', [join(parent, 'tree'), parent, 'tree', ''], false],
+      ['a worktree, name of the run', [join(parent, 'tree'), parent, own, ''], false],
+      ['another parent', [path, h.root, own, ''], false],
+      ['a parent with dots', [`${parent}/tree/../${own}`, `${parent}/tree/..`, own, ''], false],
+      ['a name of another length', [join(parent, 'fleet-mutation-proof.Long0001'), parent, 'fleet-mutation-proof.Long0001', ''], false],
+      ['the checkout', [path, parent, own, path], false],
+      ['a folder above the checkout', [path, parent, own, join(path, 'deep/tree')], false],
+      ['a link', [join(parent, 'fleet-mutation-proof.Link01'), parent, 'fleet-mutation-proof.Link01', ''], false],
+      ['a file', [join(parent, 'fleet-mutation-proof.File01'), parent, 'fleet-mutation-proof.File01', ''], false],
+    ];
+    for (const [what, args, removed] of cases) {
+      for (const name of ['tree', `${own}/deep/tree`, 'fleet-mutation-proof.Long0001']) writeFile(parent, `${name}/kept`, 'kept\n');
+      symlinkSync(join(parent, 'tree'), join(parent, 'fleet-mutation-proof.Link01'));
+      writeFile(parent, 'fleet-mutation-proof.File01', 'kept\n');
+      const before = readdirSync(parent);
+      const run = spawnSync('sh', ['-c', `${MUTATION_PROOF_REMOVE_SH}checkout=$4; remove_own "$1" "$2" "$3"`, 'sh', ...args], { env: h.env });
+      expect([what, run.status]).toEqual([what, 0]);
+      expect([what, existsSync(parent) ? readdirSync(parent) : []]).toEqual([what, before.filter((name) => !removed || name !== own)]);
+      expect([what, existsSync(join(parent, 'tree/kept'))]).toEqual([what, true]);
+      rmSync(parent, { recursive: true });
+    }
+  });
+  it('refuses a state folder that is not absolute before making a folder, and takes one that ends in a slash', async () => {
+    const h = harnessWithSnapshot();
+    const request = { worktreePath: h.repo, baseCommit: h.base };
+    const run = { ...request, diff: plainDiff(h.repo, h.base), testCommand: COMMAND };
+    const state = h.env['XDG_STATE_HOME'] ?? '';
+    h.env['XDG_STATE_HOME'] = `${state}/`;
+    expect(await h.port().runBaselineTests(run)).toEqual({ ok: true, run: { result: 'pass', testCount: 2 } });
+    scriptAt(join(h.root, 'bin', 'mkdir'), 'echo "$*" >> "$HOME/mkdir-called"\nexit 1');
+    h.env['XDG_STATE_HOME'] = 'state';
+    expect(await h.port().readDiff(request)).toEqual({ ok: false, reason: 'diff-unreadable' });
+    expect(await h.port().runBaselineTests(run)).toEqual({ ok: false, reason: 'host-unanswered' });
+    expect(existsSync(join(h.root, 'mkdir-called'))).toBe(false);
   });
   it('answers no-slot when the slot program refuses the folder', async () => {
     const h = harnessWithSnapshot();
