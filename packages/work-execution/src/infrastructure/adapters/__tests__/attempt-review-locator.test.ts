@@ -2,11 +2,11 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { AttemptRecord } from '../../../domain/execution-records.js';
 import type { CommandRunOptions, CommandRunResult, CommandExecutorPort } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
-import { RECORDED_OBJECTS_GIT_ENV_VARS } from '../GitClonePinning.helper.js';
+import { CLONE_GIT_CONFIG_PINS, RECORDED_OBJECTS_GIT_ENV_VARS } from '../GitClonePinning.helper.js';
 import { ExecutorForHost } from '../ExecutorForHost.helper.js';
 import type { RunnerForAttemptHostSpec } from '../ConfirmRecordedHost.js';
 import { resolveReviewBase } from '@fleet/evidence-and-acceptance';
-import { AttemptReviewLocator, REVIEW_GIT_HARDENING } from '../AttemptReviewLocator.helper.js';
+import { AttemptReviewLocator } from '../AttemptReviewLocator.helper.js';
 
 const WORKTREE = '/srv/fleet/worktrees/att-1';
 const A40 = 'a'.repeat(40);
@@ -345,8 +345,8 @@ describe('AttemptReviewLocator', () => {
     });
     const location = await locator.locate('att-1');
     await expect(location.readHead()).resolves.toBe('abc…');
-    expect(calls[0]).toEqual(['env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', WORKTREE, ...REVIEW_GIT_HARDENING, 'rev-parse', 'HEAD']);
-    expect(calls[0]?.length).toBe(14);
+    expect(calls[0]).toEqual(['env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', WORKTREE, ...CLONE_GIT_CONFIG_PINS, 'rev-parse', 'HEAD']);
+    expect(calls[0]?.length).toBe(1 + RECORDED_OBJECTS_GIT_ENV_VARS.length + 3 + CLONE_GIT_CONFIG_PINS.length + 2);
 
     const failing = fakeLegacyExecutor(() => ({ exitCode: 1 }));
     const failingLocator = makeLocator({
@@ -413,7 +413,7 @@ describe('AttemptReviewLocator', () => {
       'env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git',
       '-C',
       WORKTREE,
-      ...REVIEW_GIT_HARDENING,
+      ...CLONE_GIT_CONFIG_PINS,
       '-c',
       'core.quotePath=false',
       'diff',
@@ -442,7 +442,7 @@ describe('AttemptReviewLocator', () => {
     });
     const location = await locator.locate('att-1');
     await expect(location.readStatus()).resolves.toBe('');
-    expect(calls[0]).toEqual(['env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', WORKTREE, ...REVIEW_GIT_HARDENING, 'status', '--porcelain=v1']);
+    expect(calls[0]).toEqual(['env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', WORKTREE, ...CLONE_GIT_CONFIG_PINS, 'status', '--porcelain=v1']);
   });
 
   it('verifyBase is true only for an ancestor base with no merge in range, false for stale, rebased or merged heads, null on failure', async () => {
@@ -463,10 +463,10 @@ describe('AttemptReviewLocator', () => {
     await expect(location.verifyBase('main', A40)).resolves.toBe(false);
     expect(calls).toHaveLength(6);
     expect(calls[0]).toEqual([
-      'env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', WORKTREE, ...REVIEW_GIT_HARDENING, 'merge-base', '--is-ancestor', B40, A40,
+      'env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', WORKTREE, ...CLONE_GIT_CONFIG_PINS, 'merge-base', '--is-ancestor', B40, A40,
     ]);
     expect(calls[1]).toEqual([
-      'env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', WORKTREE, ...REVIEW_GIT_HARDENING, 'rev-list', '--merges', '--count', `${B40}..${A40}`,
+      'env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', WORKTREE, ...CLONE_GIT_CONFIG_PINS, 'rev-list', '--merges', '--count', `${B40}..${A40}`,
     ]);
   });
 

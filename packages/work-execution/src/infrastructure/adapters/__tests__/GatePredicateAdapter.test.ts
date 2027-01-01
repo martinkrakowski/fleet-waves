@@ -7,7 +7,7 @@
  */
 
 import { createHash, createHmac } from 'node:crypto';
-import { RECORDED_OBJECTS_GIT_ENV_VARS } from '../GitClonePinning.helper.js';
+import { CLONE_GIT_CONFIG_PINS, RECORDED_OBJECTS_GIT_ENV_VARS } from '../GitClonePinning.helper.js';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
@@ -438,16 +438,13 @@ describe("GatePredicateAdapter", () => {
       ['sh', '-c', 'cd -- "$1" && shift && exec "$@"', 'fleet-gate', WORKTREE, 'corepack', 'yarn', 'build'],
     ]);
     for (const argv of executor.argvRecords.filter((record) => record.includes('git'))) {
-      expect(argv.slice(0, 1 + RECORDED_OBJECTS_GIT_ENV_VARS.length + 7)).toEqual([
+      expect(argv.slice(0, 1 + RECORDED_OBJECTS_GIT_ENV_VARS.length + 3 + CLONE_GIT_CONFIG_PINS.length)).toEqual([
         'env',
         ...RECORDED_OBJECTS_GIT_ENV_VARS,
         'git',
         '-C',
         WORKTREE,
-        '-c',
-        'core.fsmonitor=false',
-        '-c',
-        'core.hooksPath=/dev/null',
+        ...CLONE_GIT_CONFIG_PINS,
       ]);
     }
   });
