@@ -604,6 +604,8 @@ function holdsChosenBelow(node: Node, inside: boolean): boolean {
 /** Sample text for the parts of a template that are not numbers or names. */
 const SAMPLES: Readonly<Record<string, string>> = {
   "RUNNER_AVAILABILITY_VALUES.join(', ')": RUNNER_AVAILABILITY_VALUES.join(', '),
+  "MERGE_RULE_NAMES.join(', ')": K.MERGE_RULE_NAMES.join(', '),
+  "MERGE_RULE_MODES.join(', ')": K.MERGE_RULE_MODES.join(', '),
   "states.join(', ')": 'active, inactive',
   'requiredSeatRole(role)': 'reviewer',
   'seat.costClass': 'paid',
