@@ -67,6 +67,9 @@ const RUNTIME_ONLY = new Set([
   // Operator-host switch of the two-phase conducted gate, read once when the conductor is composed
   // (apps/cli/src/composition/work-execution.ts, apps/cli/src/conductor-wiring.ts); a runtime setting, not a build or test input.
   "FLEET_GATE_PHASES",
+  // Operator-host switch of the merged-tree section in the brief of a CI-fix round, read once when the conductor is
+  // composed (apps/cli/src/conductor-wiring.ts); a runtime setting, not a build or test input.
+  "FLEET_CI_FIX_MERGED_TREE",
   // Operator-host switch of the base run of the changed tests, read once when the execution hosts are composed
   // (apps/cli/src/composition/work-execution-hosts.ts); a runtime setting, no build or test output depends on it.
   "FLEET_TEST_PROOF",

@@ -26,6 +26,8 @@ import { types } from 'node:util';
 import {
   WorktreePathRefusedError,
   type CheckoutExistingBranchWorktreeRequest,
+  type ReadPullRequestMergeRequest,
+  type ReadPullRequestMergeResult,
   type CheckoutExistingBranchWorktreeResult,
   type IsStrictDescendantRequest,
   type IsStrictDescendantResult,
@@ -115,6 +117,7 @@ import { snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import type { LaneRepositoryTarget } from '../../application/ports/out/LaneRepositoryPort.out-port.js';
 import { AttemptArtifactAdapter } from './AttemptArtifactAdapter.adapter.js';
 import { targetIsValid } from './LaneRepositoryAdapter.adapter.js';
+import { readPullRequestMergeIn } from './PullRequestMergeRead.helper.js';
 import { LaneRepositoryStop } from './LaneRepositoryGit.helper.js';
 import { deleteLaneFolder, readLaneFolder, requireSecured, type LaneFolder } from './LaneRepositoryRemove.helper.js';
 import {
@@ -2955,6 +2958,15 @@ export class WorkspaceAdapter implements WorkspacePort {
         return { outcome: 'unknown' };
       }
       return { outcome: 'resolved', tip };
+    } catch {
+      return { outcome: 'unknown' };
+    }
+  }
+
+  /** Fetch a pull request's merge commit into the clone and read what it adds to the head. */
+  async readPullRequestMerge(request: ReadPullRequestMergeRequest): Promise<ReadPullRequestMergeResult> {
+    try {
+      return await readPullRequestMergeIn(this.executorFor(request.recordedHost), request);
     } catch {
       return { outcome: 'unknown' };
     }

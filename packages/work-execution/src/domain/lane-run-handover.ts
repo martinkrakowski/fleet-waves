@@ -88,6 +88,8 @@ export interface RenderHandoverBriefInput {
   readonly unownedFailingFiles?: readonly string[];
   /** Paths the diff check refused. */
   readonly diffRefusalPaths?: readonly string[];
+  /** The finished lines of the section on the merged tree the failed checks ran on (`mergedTreeSectionOf`). */
+  readonly mergedTreeSection?: readonly string[];
   /** The trusted Proxy detector for the two path lists above. */
   readonly isProxy?: IsProxy;
 }
@@ -841,6 +843,8 @@ interface HandoverParts {
   readonly entries: readonly FixEntry[];
   readonly unowned: readonly PathEntry[];
   readonly diff: readonly PathEntry[];
+  /** Left out as a whole when the paths are withheld. */
+  readonly mergedTree: readonly string[];
   readonly proofLines: readonly string[];
   readonly proofWithheld: boolean;
   readonly suitesLeftToGate: boolean;
@@ -941,6 +945,9 @@ function headLinesOf(parts: HandoverParts, numbered: readonly string[], withheld
       ...pathLinesOf(revert, withheld, screen),
       '```',
     );
+  }
+  if (parts.mergedTree.length > 0 && !withheld.has('paths') && !screen(parts.mergedTree.join('\n'))) {
+    textLines.push('', ...parts.mergedTree);
   }
   return textLines;
 }
@@ -1198,6 +1205,7 @@ export function renderHandoverBrief(input: RenderHandoverBriefInput): RenderHand
     entries,
     unowned: unowned.paths,
     diff: diffPaths.paths,
+    mergedTree: input.mergedTreeSection ?? [],
     proofLines: proof.lines,
     proofWithheld: proof.withheld,
     suitesLeftToGate: input.suitesLeftToGate === true,
