@@ -79,7 +79,10 @@ const CREDIT_FLOOR_MAX_USD = 10_000;
 type ConductorCreditFloor = NonNullable<
   ConstructorParameters<typeof RunConductorPassUseCase>[0]['creditFloor']
 >;
-type CreditFloorOption = Pick<ConductorCreditFloor, 'minUsd' | 'readCredit' | 'configError'>;
+type CreditFloorOption = Pick<ConductorCreditFloor, 'minUsd' | 'readCredit' | 'configError'> & {
+  /** The warning level above the floor; not a number when the configured value is not a plain amount. */
+  readonly warnUsd?: number;
+};
 
 /** The configured dollar floor, or null when the value is not a plain amount above 0 and at most 10,000. */
 export function parseCreditFloorUsd(raw: string): number | null {
@@ -90,7 +93,7 @@ export function parseCreditFloorUsd(raw: string): number | null {
 /**
  * The optional pass credit floor of the operator environment. An absent or empty floor leaves the check
  * off; an invalid floor, or a missing or unsafe proxy URL, is a configuration error and fails closed.
- * The returned option never exposes the proxy URL.
+ * The returned option never exposes the proxy URL. An invalid warning level leaves the floor as it is.
  */
 export function buildCreditFloorOption(
   settings: Readonly<Record<string, string | undefined>> = process.env,
@@ -105,27 +108,47 @@ export function buildCreditFloorOption(
     return { minUsd: minUsd ?? Number.NaN, readCredit: async () => ({ unavailable: true }), configError: true };
   }
   const transport = proxyCreditTransport(baseUrl);
-  return { minUsd, readCredit: (timeoutMs) => readInvariantCredit(transport, timeoutMs) };
+  const rawWarn = settings['FLEET_CREDIT_WARN_USD'] ?? '';
+  return {
+    minUsd,
+    readCredit: (timeoutMs) => readInvariantCredit(transport, timeoutMs),
+    ...(rawWarn === '' ? {} : { warnUsd: parseCreditFloorUsd(rawWarn) ?? Number.NaN }),
+  };
 }
 
 const CREDIT_NOTICE_UNRESOLVED = 'a credit-floor notice was not resolved';
 
 /**
  * Resolve every open notice the credit floor raised for its attention project. An unknown project, an unreadable
- * list and a refused resolve all throw, so the caller tries again.
+ * list and a refused resolve all throw, so the caller tries again. With no warning level configured it also
+ * resolves the notices an earlier level left behind.
  */
 async function resolveCreditFloorItems(
   runtime: FleetCliRuntime,
   attentionProjectId: (() => Promise<string | null>) | undefined,
+  warningConfigured: boolean,
 ): Promise<void> {
   const projectId = (await attentionProjectId?.().catch(() => null)) ?? null;
   if (projectId === null) {
     throw new Error(CREDIT_NOTICE_UNRESOLVED);
   }
+  await resolveCreditItems(
+    runtime,
+    projectId,
+    (kind) => kind.startsWith('credit-floor-') || (!warningConfigured && kind.startsWith('credit-warning-')),
+  );
+}
+
+/** Resolve the open notices of one project whose kind matches; a refused resolve throws. */
+async function resolveCreditItems(
+  runtime: FleetCliRuntime,
+  projectId: string,
+  matches: (kind: string) => boolean,
+): Promise<void> {
   const { listAttentionItems, clearAttentionItem } = runtime.coordination;
   const { items } = await listAttentionItems.listAttentionItems({ state: 'open', projectId });
   for (const { item } of items) {
-    if (item.projectId === projectId && item.kind.startsWith('credit-floor-')) {
+    if (item.projectId === projectId && matches(item.kind)) {
       const result = await clearAttentionItem.clearAttentionItem(
         { action: 'resolve', projectId: item.projectId, kind: item.kind, subject: item.subject, reason: 'resolved' },
         'machine',
@@ -136,6 +159,19 @@ async function resolveCreditFloorItems(
       }
     }
   }
+}
+
+/** The warning part of the credit floor, over the stored attention items. */
+function creditWarningOf(runtime: FleetCliRuntime, warnUsd: number): NonNullable<ConductorCreditFloor['warning']> {
+  return {
+    warnUsd,
+    hasOpenNotice: async (projectId, kind) => {
+      const { items } = await runtime.coordination.listAttentionItems.listAttentionItems({ state: 'open', projectId });
+      return items.some(({ item }) => item.projectId === projectId && item.kind === kind);
+    },
+    closeNotices: (projectId, kinds) =>
+      resolveCreditItems(runtime, projectId, (kind) => (kinds as readonly string[]).includes(kind)),
+  };
 }
 
 /**
@@ -854,13 +890,16 @@ export function buildLiveConductorDriver(
         ? {}
         : {
             creditFloor: {
-              ...creditFloor,
+              minUsd: creditFloor.minUsd,
+              readCredit: creditFloor.readCredit,
+              ...(creditFloor.configError === undefined ? {} : { configError: creditFloor.configError }),
+              ...(creditFloor.warnUsd === undefined ? {} : { warning: creditWarningOf(runtime, creditFloor.warnUsd) }),
               unusableReadings: creditFloorUnusableCount(options.stateDir),
               setHalt: conductor.halt,
               recordAttentionItem: (body, actor) => conductor.recordAttentionItem(body, actor),
               // A method, not an arrow: the project is the one this object names when the pass asks.
               resolveAttentionItems() {
-                return resolveCreditFloorItems(runtime, this.attentionProjectId);
+                return resolveCreditFloorItems(runtime, this.attentionProjectId, creditFloor.warnUsd !== undefined);
               },
               attentionProjectId,
             },
