@@ -442,6 +442,7 @@ export const CONDUCTOR_KEYS: readonly string[] = freezeKeys<ConductorPolicy>()([
   'maxDiffLines',
   'maxDiffFiles',
   'gateSequence',
+  'attestAllowOldQualityFindings',
   'detachedReviews',
   'reviewQueueCap',
   'ciRerunFailedOnce',
