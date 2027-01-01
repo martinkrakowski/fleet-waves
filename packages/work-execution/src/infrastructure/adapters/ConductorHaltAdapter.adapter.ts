@@ -18,6 +18,8 @@
  * A `halted: true` from anyone else over a credit halt takes the stamp away: it is an ordinary halt then.
  * A halt of new model work only is recorded the same way in `conductor-halt-scope.json`; without that
  * record, or with one that names another halt or cannot be read, a halt stops everything.
+ * A halt notice that was not stored is kept beside it in `conductor-credit-notice.json`, named by the
+ * same stamp, until a later pass raises and clears it; an older build ignores that file.
  */
 
 import { promises as fs } from 'node:fs';
@@ -66,9 +68,45 @@ export interface ConductorHaltAdapterOptions {
 
 const DEFAULT_FILE_NAME = 'conductor-halt.json';
 const CREDIT_HOLD_FILE_NAME = 'conductor-credit-hold.json';
+const CREDIT_NOTICE_FILE_NAME = 'conductor-credit-notice.json';
 const HALT_SCOPE_FILE_NAME = 'conductor-halt-scope.json';
+const CREDIT_NOTICE_MAX_BYTES = 8192;
+const CREDIT_NOTICE_MAX_SUMMARY = 1024;
 /** How long a noted block still counts when no pass renews or ends it (a stopped driver, a floor turned off). */
 const CREDIT_BLOCK_FRESH_MS = 30 * 60_000;
+
+export const CREDIT_HALT_NOTICE_KINDS = ['credit-floor-halted', 'credit-floor-config-invalid'] as const;
+export type CreditHaltNoticeKind = (typeof CREDIT_HALT_NOTICE_KINDS)[number];
+
+/** One credit halt notice that still has to be raised; a stamp names one change of the marker. */
+export interface CreditNoticeRecord {
+  readonly version: 1;
+  readonly haltChangedAtIso: string;
+  readonly kind: CreditHaltNoticeKind;
+  readonly summary: string;
+}
+
+function parseCreditNoticeRecord(raw: unknown): CreditNoticeRecord | undefined {
+  try {
+    const snapshot = snapshotPlainDataRecord(raw);
+    if (snapshot === null || Object.keys(snapshot).length !== 4) return undefined;
+    const { version, haltChangedAtIso, kind, summary } = snapshot;
+    if (version !== 1 || !isZonedIsoDateTime(haltChangedAtIso)) return undefined;
+    if (
+      typeof kind !== 'string' || !(CREDIT_HALT_NOTICE_KINDS as readonly string[]).includes(kind) ||
+      typeof summary !== 'string' || summary.length === 0 || summary.length > CREDIT_NOTICE_MAX_SUMMARY
+    ) return undefined;
+    return { version: 1, haltChangedAtIso, kind: kind as CreditHaltNoticeKind, summary };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether two zoned stamps name the same instant. */
+function sameHaltStamp(left: string, right: string): boolean {
+  const a = Date.parse(left);
+  return Number.isFinite(a) && a === Date.parse(right);
+}
 
 /** What a halt records beside the marker; a plain halt or a lift is neither. */
 interface HaltKind {
@@ -158,6 +196,7 @@ function stateOfRecord(record: ConductorHaltRecord | null): ConductorHaltState {
 export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCompareAndLiftPort {
   private inMemoryRecord: ConductorHaltRecord | null = null;
   private inMemoryCreditHold: CreditHoldRecord = NO_CREDIT_HOLD;
+  private inMemoryCreditNotice: CreditNoticeRecord | null = null;
   private inMemoryHaltScope: ConductorHaltScopeRecord | null = null;
 
   constructor(private readonly options: ConductorHaltAdapterOptions = {}) {
@@ -435,6 +474,61 @@ export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCom
     };
     const target = this.statePath;
     await (target === null ? apply() : withFileLock(`${target}.lock`, apply));
+  }
+
+  /** Store one pending notice under the marker's lock; answers the stamp of the credit halt in force, else null. */
+  async noteCreditNotice(notice: { readonly kind: CreditHaltNoticeKind; readonly summary: string }): Promise<string | null> {
+    assertStoreWritable(this.options?.readOnly === true, 'ConductorHaltAdapter');
+    if (!(CREDIT_HALT_NOTICE_KINDS as readonly string[]).includes(notice.kind) ||
+        notice.summary.length === 0 || notice.summary.length > CREDIT_NOTICE_MAX_SUMMARY) return null;
+    const apply = async (): Promise<string | null> => {
+      const target = this.statePath;
+      const state = stateOfRecord(
+        target === null ? this.inMemoryRecord : currentRecordOf(await this.readRecordsFromDisk(target)),
+      );
+      if (state.state !== 'halted' || !(await this.isCreditHalt(state))) return null;
+      const record: CreditNoticeRecord = {
+        version: 1, haltChangedAtIso: state.record.changedAtIso, kind: notice.kind, summary: notice.summary,
+      };
+      if (target === null) this.inMemoryCreditNotice = record;
+      else await writeJsonAtomically(this.besideMarker(CREDIT_NOTICE_FILE_NAME)!, [record]);
+      return record.haltChangedAtIso;
+    };
+    const target = this.statePath;
+    return await (target === null ? apply() : withFileLock(`${target}.lock`, apply));
+  }
+
+  /** The pending notice for this very credit halt, or null; takes no lock and writes nothing. */
+  async pendingCreditNotice(state: ConductorHaltState): Promise<CreditNoticeRecord | null> {
+    if (state.state !== 'halted' || !(await this.isCreditHalt(state))) return null;
+    const record = await this.readCreditNotice();
+    return record !== null && sameHaltStamp(record.haltChangedAtIso, state.record.changedAtIso) ? record : null;
+  }
+
+  /** Remove the pending notice only when it still names this stamp; a missing or malformed file is fine. */
+  async clearCreditNotice(haltChangedAtIso: string): Promise<void> {
+    assertStoreWritable(this.options?.readOnly === true, 'ConductorHaltAdapter');
+    const apply = async (): Promise<void> => {
+      const record = await this.readCreditNotice();
+      if (record === null || !sameHaltStamp(record.haltChangedAtIso, haltChangedAtIso)) return;
+      const target = this.besideMarker(CREDIT_NOTICE_FILE_NAME);
+      if (target === null) this.inMemoryCreditNotice = null;
+      else await fs.unlink(target).catch((error: unknown) => {
+        if ((error as { code?: string }).code !== 'ENOENT') throw error;
+      });
+    };
+    const target = this.statePath;
+    await (target === null ? apply() : withFileLock(`${target}.lock`, apply));
+  }
+
+  /** The one decoded notice record, or null for a missing, over-large or malformed file. */
+  private async readCreditNotice(): Promise<CreditNoticeRecord | null> {
+    const target = this.besideMarker(CREDIT_NOTICE_FILE_NAME);
+    if (target === null) return this.inMemoryCreditNotice;
+    const buffer = await fs.readFile(target).catch(() => null);
+    if (buffer === null || buffer.byteLength > CREDIT_NOTICE_MAX_BYTES) return null;
+    const stored = inspectRecordListBytes(buffer, parseCreditNoticeRecord);
+    return stored.status === 'ok' && stored.records.length === 1 ? stored.records[0] : null;
   }
 
   /** Compare-and-lift: lifts the halt only while its stamp is the caller's; one critical section with `set`. */
