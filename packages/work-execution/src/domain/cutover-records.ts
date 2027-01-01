@@ -1139,7 +1139,7 @@ function isShadowParkJournalKey(value: string): boolean {
 }
 
 // CUTOVER-1: the pure proof-period streak judge (plan §3.2, lines 243-250).
-// Compares one versionKey per day; the caller decides what that key is.
+// One versionKey per day; the caller decides what that key is.
 
 export const CUTOVER_STREAK_MAX_DAYS = 7;
 export const CUTOVER_STREAK_MAX_NEWEST_AGE_DAYS = 1;
@@ -1152,6 +1152,7 @@ export const CUTOVER_STREAK_MIN_NEWEST_S6_TIER2 = 2;
 const STREAK_MAX_COUNT = 10_000;
 const VERSION_KEY_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
+/** One recorded UTC day; `versionKey` is `null` when it is not known. */
 export interface CutoverStreakDay {
   readonly day: string;
   readonly versionKey: string | null;
@@ -1163,6 +1164,20 @@ export interface CutoverStreakDay {
   readonly s6Tier2Runs: number;
 }
 
+/** Why a period is not certified. */
+export type CutoverStreakReason =
+  | 'invalid-days'
+  | 'invalid-clock'
+  | 'no-days'
+  | 'newest-day-not-clean'
+  | 'version-unknown'
+  | 'newest-day-stale'
+  | 'version-changed'
+  | 'counted-runs-below-floor'
+  | 'tier2-runs-below-floor'
+  | 's4-heads-below-floor'
+  | 's6-runs-below-floor';
+
 export type CutoverStreakResult =
   | {
       readonly certified: true;
@@ -1173,177 +1188,146 @@ export type CutoverStreakResult =
       readonly countedRuns: number;
       readonly countedTier2: number;
     }
-  | {
-      readonly certified: false;
-      readonly reason:
-        | 'invalid-days'
-        | 'invalid-clock'
-        | 'no-days'
-        | 'newest-day-not-clean'
-        | 'version-unknown'
-        | 'newest-day-stale'
-        | 'version-changed'
-        | 'counted-runs-below-floor'
-        | 'tier2-runs-below-floor'
-        | 's4-heads-below-floor'
-        | 's6-runs-below-floor';
-    };
+  | { readonly certified: false; readonly reason: CutoverStreakReason };
 
+/** The clock the judge answers against. */
+interface StreakClock {
+  readonly nowIso: string;
+  readonly rolledBackAtIso: string | null;
+}
+
+/** One validated day with its UTC day serial, so no date is parsed twice. */
+type StreakDay = CutoverStreakDay & { readonly dayNumber: number };
+
+/** The walked span: its first day, the summed counts and a version change. */
+interface StreakSpan {
+  readonly startIndex: number;
+  readonly countedRuns: number;
+  readonly countedTier2: number;
+  readonly versionChanged: boolean;
+}
+
+/** A count of a streak: a safe integer in `[0, STREAK_MAX_COUNT]`. */
 function isStreakCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= STREAK_MAX_COUNT;
 }
 
-function isVersionKey(value: unknown): value is string | null {
-  return value === null || (typeof value === 'string' && VERSION_KEY_PATTERN.test(value));
+/** One day record: a calendar date, a clean flag, a version key and five counts. */
+function isStreakDay(entry: CutoverStreakDay): boolean {
+  const { day, versionKey, clean, countedRuns, countedTier2 } = entry;
+  if (typeof day !== 'string' || utcDayNumber(day) === null) return false;
+  if (typeof clean !== 'boolean') return false;
+  if (versionKey !== null && !VERSION_KEY_PATTERN.test(versionKey)) return false;
+  if (!isStreakCount(countedRuns) || !isStreakCount(countedTier2)) return false;
+  if (!isStreakCount(entry.s4AgreeingHeads) || !isStreakCount(entry.s6Tier1Runs) || !isStreakCount(entry.s6Tier2Runs)) return false;
+  return countedTier2 <= countedRuns;
 }
 
-function readStreakDays(
-  days: readonly CutoverStreakDay[],
-): { ok: true; days: readonly CutoverStreakDay[] } | { ok: false } {
-  if (!Array.isArray(days)) return { ok: false };
-  let previousDayNumber: number | null = null;
-  for (let index = 0; index < days.length; index += 1) {
-    const entry = days[index];
-    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return { ok: false };
-    const { day, versionKey, clean, countedRuns, countedTier2, s4AgreeingHeads, s6Tier1Runs, s6Tier2Runs } = entry as Record<string, unknown>;
-    if (typeof day !== 'string') return { ok: false };
-    const dayNumber = utcDayNumber(day);
-    if (dayNumber === null) return { ok: false };
-    if (previousDayNumber !== null && dayNumber <= previousDayNumber) return { ok: false };
-    if (typeof clean !== 'boolean') return { ok: false };
-    if (!isVersionKey(versionKey)) return { ok: false };
-    if (!isStreakCount(countedRuns) || !isStreakCount(countedTier2) || !isStreakCount(s4AgreeingHeads) || !isStreakCount(s6Tier1Runs) || !isStreakCount(s6Tier2Runs)) {
-      return { ok: false };
+/** The days in rising order, or null when a day or the order is unusable. */
+function readStreakDays(days: readonly CutoverStreakDay[]): readonly StreakDay[] | null {
+  try {
+    if (!Array.isArray(days)) return null;
+    const read: StreakDay[] = [];
+    let previous = Number.NEGATIVE_INFINITY;
+    for (const entry of days) {
+      if (!isStreakDay(entry)) return null;
+      const dayNumber = utcDayNumber(entry.day);
+      if (dayNumber === null || dayNumber <= previous) return null;
+      previous = dayNumber;
+      read.push({ ...entry, dayNumber });
     }
-    if ((countedTier2 as number) > (countedRuns as number)) return { ok: false };
-    previousDayNumber = dayNumber;
+    return read;
+  } catch {
+    return null;
   }
-  return { ok: true, days };
 }
 
-function readStreakClock(clock: { readonly nowIso: string; readonly rolledBackAtIso: string | null }):
-  | { ok: true; nowDay: number; rolledBackDay: number | null }
-  | { ok: false } {
-  if (typeof clock !== 'object' || clock === null || Array.isArray(clock)) return { ok: false };
-  const { nowIso, rolledBackAtIso } = clock as { nowIso: unknown; rolledBackAtIso: unknown };
-  if (typeof nowIso !== 'string' || !isZonedIsoDateTime(nowIso)) return { ok: false };
-  if (rolledBackAtIso !== null) {
-    if (typeof rolledBackAtIso !== 'string' || !isZonedIsoDateTime(rolledBackAtIso)) return { ok: false };
+/** The clock's UTC day serials, or null when a time is not a zoned ISO time. */
+function readStreakClock(clock: StreakClock): { readonly nowDay: number; readonly rolledBackDay: number | null } | null {
+  try {
+    const { nowIso, rolledBackAtIso } = clock;
+    if (!isZonedIsoDateTime(nowIso)) return null;
+    if (rolledBackAtIso !== null && !isZonedIsoDateTime(rolledBackAtIso)) return null;
+    return {
+      nowDay: Math.floor(Date.parse(nowIso) / DAY_MS),
+      rolledBackDay: rolledBackAtIso === null ? null : Math.floor(Date.parse(rolledBackAtIso) / DAY_MS),
+    };
+  } catch {
+    return null;
   }
-  const nowDay = Math.floor(Date.parse(nowIso) / DAY_MS);
-  const rolledBackDay = rolledBackAtIso === null ? null : Math.floor(Date.parse(rolledBackAtIso as string) / DAY_MS);
-  return { ok: true, nowDay, rolledBackDay };
 }
 
-interface StreakWalk {
-  readonly startIndex: number;
-  readonly endIndex: number;
-  readonly spanDays: number;
-  readonly countedRuns: number;
-  readonly countedTier2: number;
-  readonly stoppedByVersionChange: boolean;
-}
-
-function walkCutoverStreak(days: readonly CutoverStreakDay[], endIndex: number): StreakWalk {
-  const endDay = days[endIndex] as CutoverStreakDay;
-  const versionKey = endDay.versionKey as string;
-  let startIndex = endIndex;
-  let countedRuns = endDay.countedRuns;
-  let countedTier2 = endDay.countedTier2;
-  let stoppedByVersionChange = false;
-
-  while (endIndex - startIndex + 1 < CUTOVER_STREAK_MAX_DAYS) {
-    const previousIndex = startIndex - 1;
-    if (previousIndex < 0) break;
-    const previous = days[previousIndex] as CutoverStreakDay;
-    const current = days[startIndex] as CutoverStreakDay;
-    const previousDayNumber = utcDayNumber(previous.day) as number;
-    const currentDayNumber = utcDayNumber(current.day) as number;
-    if (currentDayNumber - previousDayNumber !== 1) break;
+/**
+ * The newest span of clean days with one version key: at most
+ * `CUTOVER_STREAK_MAX_DAYS` days, each the UTC day before the one after it.
+ * A clean neighbour with another version key (or with none) ends the span and
+ * is remembered as a version change.
+ */
+function walkCutoverStreak(days: readonly StreakDay[], versionKey: string): StreakSpan {
+  const newest = days[days.length - 1];
+  let startIndex = days.length - 1;
+  let countedRuns = newest.countedRuns;
+  let countedTier2 = newest.countedTier2;
+  let versionChanged = false;
+  while (days.length - startIndex < CUTOVER_STREAK_MAX_DAYS && startIndex > 0) {
+    const previous = days[startIndex - 1];
+    if (days[startIndex].dayNumber - previous.dayNumber !== 1) break;
     if (!previous.clean) break;
     if (previous.versionKey !== versionKey) {
-      stoppedByVersionChange = true;
+      versionChanged = true;
       break;
     }
-    startIndex = previousIndex;
+    startIndex -= 1;
     countedRuns += previous.countedRuns;
     countedTier2 += previous.countedTier2;
   }
-
-  return {
-    startIndex,
-    endIndex,
-    spanDays: endIndex - startIndex + 1,
-    countedRuns,
-    countedTier2,
-    stoppedByVersionChange,
-  };
+  return { startIndex, countedRuns, countedTier2, versionChanged };
 }
 
+/**
+ * Judges recorded days against the accepted proof-period rule (plan §3.2,
+ * lines 243-250): one to seven clean UTC days in a row with one version key,
+ * the newest at most one day old, at least 20 counted runs in total and 4 of
+ * them Tier 2, and the two floors of the newest day alone. Pure: no state, no
+ * process and no clock of its own.
+ */
 export function evaluateCutoverStreak(
   days: readonly CutoverStreakDay[],
-  clock: { readonly nowIso: string; readonly rolledBackAtIso: string | null },
+  clock: StreakClock,
 ): CutoverStreakResult {
-  let dayRead: { ok: true; days: readonly CutoverStreakDay[] } | { ok: false };
-  try {
-    dayRead = readStreakDays(days);
-  } catch {
-    return { certified: false, reason: 'invalid-days' };
+  const read = readStreakDays(days);
+  if (read === null) return { certified: false, reason: 'invalid-days' };
+  const clockDays = readStreakClock(clock);
+  if (clockDays === null) return { certified: false, reason: 'invalid-clock' };
+  const eligible = read.filter((day) => clockDays.rolledBackDay === null || day.dayNumber > clockDays.rolledBackDay);
+  if (eligible.length === 0) return { certified: false, reason: 'no-days' };
+  const newest = eligible[eligible.length - 1];
+  if (!newest.clean) return { certified: false, reason: 'newest-day-not-clean' };
+  const versionKey = newest.versionKey;
+  if (versionKey === null) return { certified: false, reason: 'version-unknown' };
+  if (newest.dayNumber !== clockDays.nowDay - CUTOVER_STREAK_MAX_NEWEST_AGE_DAYS) {
+    return { certified: false, reason: 'newest-day-stale' };
   }
-  if (!dayRead.ok) return { certified: false, reason: 'invalid-days' };
-
-  let clockRead: { ok: true; nowDay: number; rolledBackDay: number | null } | { ok: false };
-  try {
-    clockRead = readStreakClock(clock);
-  } catch {
-    return { certified: false, reason: 'invalid-clock' };
+  const span = walkCutoverStreak(eligible, versionKey);
+  if (span.countedRuns < CUTOVER_STREAK_MIN_COUNTED_RUNS) {
+    return { certified: false, reason: span.versionChanged ? 'version-changed' : 'counted-runs-below-floor' };
   }
-  if (!clockRead.ok) return { certified: false, reason: 'invalid-clock' };
-
-  try {
-    const eligible: CutoverStreakDay[] = [];
-    for (const entry of dayRead.days) {
-      const dayNumber = utcDayNumber(entry.day) as number;
-      if (clockRead.rolledBackDay !== null && dayNumber <= clockRead.rolledBackDay) continue;
-      eligible.push(entry);
-    }
-
-    if (eligible.length === 0) return { certified: false, reason: 'no-days' };
-
-    const newest = eligible[eligible.length - 1] as CutoverStreakDay;
-    if (!newest.clean) return { certified: false, reason: 'newest-day-not-clean' };
-    if (newest.versionKey === null) return { certified: false, reason: 'version-unknown' };
-
-    const newestDayNumber = utcDayNumber(newest.day) as number;
-    if (newestDayNumber !== clockRead.nowDay - CUTOVER_STREAK_MAX_NEWEST_AGE_DAYS) {
-      return { certified: false, reason: 'newest-day-stale' };
-    }
-
-    const walk = walkCutoverStreak(eligible, eligible.length - 1);
-
-    if (walk.countedRuns < CUTOVER_STREAK_MIN_COUNTED_RUNS) {
-      return { certified: false, reason: walk.stoppedByVersionChange ? 'version-changed' : 'counted-runs-below-floor' };
-    }
-    if (walk.countedTier2 < CUTOVER_STREAK_MIN_TIER2_RUNS) {
-      return { certified: false, reason: 'tier2-runs-below-floor' };
-    }
-    if (newest.s4AgreeingHeads < CUTOVER_STREAK_MIN_NEWEST_S4_HEADS) {
-      return { certified: false, reason: 's4-heads-below-floor' };
-    }
-    if (newest.s6Tier1Runs < CUTOVER_STREAK_MIN_NEWEST_S6_TIER1 || newest.s6Tier2Runs < CUTOVER_STREAK_MIN_NEWEST_S6_TIER2) {
-      return { certified: false, reason: 's6-runs-below-floor' };
-    }
-
-    return {
-      certified: true,
-      startDay: (eligible[walk.startIndex] as CutoverStreakDay).day,
-      endDay: newest.day,
-      spanDays: walk.spanDays,
-      versionKey: newest.versionKey,
-      countedRuns: walk.countedRuns,
-      countedTier2: walk.countedTier2,
-    };
-  } catch {
-    return { certified: false, reason: 'invalid-days' };
+  if (span.countedTier2 < CUTOVER_STREAK_MIN_TIER2_RUNS) {
+    return { certified: false, reason: 'tier2-runs-below-floor' };
   }
+  if (newest.s4AgreeingHeads < CUTOVER_STREAK_MIN_NEWEST_S4_HEADS) {
+    return { certified: false, reason: 's4-heads-below-floor' };
+  }
+  if (newest.s6Tier1Runs < CUTOVER_STREAK_MIN_NEWEST_S6_TIER1 || newest.s6Tier2Runs < CUTOVER_STREAK_MIN_NEWEST_S6_TIER2) {
+    return { certified: false, reason: 's6-runs-below-floor' };
+  }
+  return {
+    certified: true,
+    startDay: eligible[span.startIndex].day,
+    endDay: newest.day,
+    spanDays: eligible.length - span.startIndex,
+    versionKey,
+    countedRuns: span.countedRuns,
+    countedTier2: span.countedTier2,
+  };
 }
