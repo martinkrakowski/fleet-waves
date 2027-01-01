@@ -22,6 +22,7 @@ export const ENDED_ATTENTION_COMPACTION_KINDS = [
   'crashed-start',
   'dead-attempt',
   'leaked-slot',
+  'start-refused',
   'work-order-waiting',
 ] as const;
 
