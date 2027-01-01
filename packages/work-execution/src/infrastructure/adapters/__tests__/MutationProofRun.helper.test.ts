@@ -1190,6 +1190,71 @@ i=0; while [ ! -e "${h.root}/go" ] && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i + 
     expect(Date.now() - startedAt).toBeLessThan(40_000);
     expect(host.changes()).toEqual([]);
   });
+  it('ends the job also when the program that holds the lock starts it between the look for a job and the signal', async () => {
+    const h = harnessWithSnapshot();
+    const host = standInHost(h, 'host');
+    // The losing order, forced: the lock program goes on only once the look for a child has found none,
+    // and the look gives its answer only once the job is there. Without such a look the signal comes first.
+    const until = (file: string) => `i=0; while [ ! -e "$HOME/${file}" ] && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i + 1)); done`;
+    const bin = join(h.root, 'bin');
+    scriptAt(join(bin, 'pkill'), `PATH=/usr/bin:/bin; pkill "$@"; rc=$?; : > "$HOME/looked"; ${until('job')}; exit "$rc"`);
+    scriptAt(join(bin, 'flock'), `PATH=\${PATH#*:}; case "$*" in *host.lock*) ${until('looked')};; esac; exec flock "$@"`);
+    const [copy] = stoppedAfterEachLine(MUTATION_PROOF_OUTER_SCRIPT, 'FLEET_V2_GATE_SLOTS="$3"');
+    const ended = await runOuter(h, host, plainDiff(h.repo, h.base), copy?.script ?? '', MUTATION_PROOF_PREP_SCRIPT,
+      ': > "$HOME/job"\nsleep 20\n: > "$HOME/went-on"');
+    expect(ended.code).toBe(143);
+    expect(existsSync(join(h.root, 'went-on'))).toBe(false);
+    expect(host.changes()).toEqual([]);
+  });
+  it.each([
+    ['the preparation', 'timeout -k'], ['the job behind the slot', 'FLEET_V2_GATE_SLOTS="$3"'],
+  ])('tells %s again to end when the first signal is lost', async (_what, from) => {
+    const h = harnessWithSnapshot();
+    const host = standInHost(h, 'host');
+    // A job that loses a signal in its first second and ends at a later one, like one that is just starting.
+    const deaf = `trap '' TERM; : > "$HOME/job"; sleep 1; trap 'exit 143' TERM
+i=0; while [ "$i" -lt 200 ]; do sleep 0.1; i=$((i + 1)); done; : > "$HOME/went-on"`;
+    const [copy] = stoppedAfterEachLine(MUTATION_PROOF_OUTER_SCRIPT, from);
+    // The signal waits until the job is in that second.
+    const script = (copy?.script ?? '').replace('\nkill -TERM', '\nwhile [ ! -e "$HOME/job" ]; do sleep 0.05; done\nkill -TERM');
+    // The limit program stands for the preparation: it is the process that gets the signal.
+    if (from === 'timeout -k') scriptAt(join(h.root, 'bin', 'timeout'), deaf);
+    const ended = await runOuter(h, host, plainDiff(h.repo, h.base), script, MUTATION_PROOF_PREP_SCRIPT, deaf);
+    expect(ended.code).toBe(143);
+    expect(existsSync(join(h.root, 'went-on'))).toBe(false);
+    expect(host.changes()).toEqual([]);
+  });
+  it.each([
+    ['ends at the signal', ''], ['ignores the signal', "trap '' TERM; "],
+  ])('ends a command that its limit program left behind and that %s', async (_what, ignore) => {
+    const h = harnessWithSnapshot();
+    const host = standInHost(h, 'host');
+    // Like the real one, the stand-in leads a group of its own; it ends at the signal without its command.
+    scriptAt(join(h.root, 'bin', 'timeout'), `exec setsid sh -c 'trap "exit 143" TERM
+sh -c "$1" & : > "$HOME/job"; wait' sh "${ignore}sleep 30; : > $HOME/went-on"`);
+    const [copy] = stoppedAfterEachLine(MUTATION_PROOF_OUTER_SCRIPT, 'timeout -k');
+    const script = (copy?.script ?? '').replace('\nkill -TERM', '\nwhile [ ! -e "$HOME/job" ]; do sleep 0.05; done\nkill -TERM');
+    const ended = await runOuter(h, host, plainDiff(h.repo, h.base), script, MUTATION_PROOF_PREP_SCRIPT);
+    expect(ended.code).toBe(143);
+    expect(existsSync(join(h.root, 'went-on'))).toBe(false);
+    expect(host.changes()).toEqual([]);
+  });
+  it('answers no-slot when another run holds the lock of the host for the whole wait', async () => {
+    const h = harnessWithSnapshot();
+    const host = standInHost(h, 'host');
+    const records = join(host.state, 'fleet-v2', 'mutation-proof');
+    mkdirSync(records, { recursive: true });
+    const holder = spawn('flock', [join(records, 'host.lock'), 'sh', '-c', 'echo held; read -r _'], { stdio: ['pipe', 'pipe', 'ignore'] });
+    const released = new Promise((done) => holder.on('close', done));
+    await new Promise((done) => holder.stdout.once('data', done));
+    const outer = MUTATION_PROOF_OUTER_SCRIPT.replace(`flock -w ${LOCK_WAIT_SECONDS}`, 'flock -w 1');
+    const ended = await runOuter(h, host, plainDiff(h.repo, h.base), outer, MUTATION_PROOF_PREP_SCRIPT, ': > "$HOME/job"');
+    holder.stdin.end('\n');
+    await released;
+    expect(ended).toEqual({ code: 0, out: 'WORD no-slot\nCODE 0\n' });
+    expect(existsSync(join(h.root, 'job'))).toBe(false);
+    expect(host.changes()).toEqual([]);
+  });
   it('reads a line of a record only when it is whole and in a plain file', () => {
     const h = harnessWithSnapshot();
     const read = (path: string) => spawnSync('sh', ['-c', `${MUTATION_PROOF_REMOVE_SH}line=old; read_line "$1"; printf '<%s>' "$line"`, 'sh', path],

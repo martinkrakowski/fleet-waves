@@ -1,5 +1,5 @@
 // The notice of a start refused for its brief: every answer of a start, for a refused, a good and an unknown brief.
-import { AttemptArtifactAdapter, type StartIncompleteReasonCode, type StartLaneRunResult } from '@fleet/work-execution';
+import { AttemptArtifactAdapter, startBriefRefusal, type StartIncompleteReasonCode, type StartLaneRunResult } from '@fleet/work-execution';
 import { beforeEach, describe, expect, it } from 'vitest';
 
 import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
@@ -84,7 +84,7 @@ describe('noteStartRefusal', () => {
           expect(await note(id, over, answer)).toBe('done');
           const label = `${JSON.stringify(answer)}, brief ${brief}, before ${before}`;
           if (kind === 'started' || brief === 'good') expect(await shown(id), label).toBe(before.replace('open', 'cleared'));
-          else if (kind === 'brief' && brief === 'refused') expect(await shown(id), label).toContain(`open: The start of this work order was refused for its brief: ${TWICE_REASON}. `);
+          else if (kind === 'brief' && brief === 'refused') expect(await shown(id), label).toContain(`open: The start of this work order was refused for its brief: brief-rejected. `);
           else expect(await shown(id), label).toBe(before);
         }
       }
@@ -119,7 +119,7 @@ describe('noteStartRefusal', () => {
     await note('wo-a', {}, { outcome: 'no-capacity' });
     expect(await stored()).toMatchObject([{ state: 'cleared' }]);
     await note('wo-a', TWICE, incomplete(TWICE_REASON));
-    expect(await stored()).toMatchObject([{ state: 'open', summary: expect.stringContaining(TWICE_REASON) }]);
+    expect(await stored()).toMatchObject([{ state: 'open', summary: expect.stringContaining('brief: brief-rejected. ') }]);
   });
 
   it('names only the code for a reason with a path of a host or a text an item refuses', async () => {
@@ -127,6 +127,62 @@ describe('noteStartRefusal', () => {
       const over = { acceptanceChecks: undefined, acceptanceSpec: { ...GOOD.acceptanceSpec, [key]: true } };
       await note(id, over, incomplete('brief-rejected: a detail'));
       expect(await shown(id)).toContain('open: The start of this work order was refused for its brief: brief-rejected. ');
+    }
+  });
+
+  const noticeOf = (text: string) =>
+    `open: The start of this work order was refused for its brief: ${text}. The same brief is refused again: start it with a corrected brief, or close the work order.`;
+  /** The answer a command gives its caller for the same brief. */
+  const answerOf = (over: object) => startBriefRefusal({ ...GOOD, workOrderId: 'wo-answer', ...over } as never, { repository: 'https://example.com/other.git' });
+
+  it('records a malformed list of expected artifacts and leaves the open notice open', async () => {
+    const cases: readonly (readonly [unknown, string])[] = [
+      [['../escape'], 'brief-rejected (expectedArtifacts, entry 1)'],
+      [['docs/out.md', '/etc/a'], 'brief-rejected (expectedArtifacts, entry 2)'],
+      [[42], 'brief-rejected (expectedArtifacts, entry 1)'],
+      ['docs/out.md', 'brief-rejected (expectedArtifacts)'],
+      [null, 'brief-rejected (expectedArtifacts)'],
+      [{ 0: 'docs/out.md' }, 'brief-rejected (expectedArtifacts)'],
+    ];
+    for (const [index, [expectedArtifacts, text]] of cases.entries()) {
+      const id = `wo-list-${index}`;
+      await raise(id, 'proj-1');
+      expect(await note(id, { expectedArtifacts }, incomplete('brief-rejected: a detail'))).toBe('done');
+      expect(await shown(id)).toBe(noticeOf(text));
+    }
+  });
+
+  it('names no text of the brief, for an expected artifact or a key of the acceptance spec', async () => {
+    const texts = [
+      'C:\\Users\\alice\\out.md', '\\\\host\\share\\alice', 'x;/home/alice\\y', '{/home/alice/x\\', 'C:Users/alice/x', '../alice/out.md',
+    ];
+    for (const [index, text] of texts.entries()) {
+      expect(await note(`wo-entry-${index}`, { expectedArtifacts: [text] }, incomplete('brief-rejected: a detail'))).toBe('done');
+      expect(await shown(`wo-entry-${index}`), text).toBe(noticeOf('brief-rejected (expectedArtifacts, entry 1)'));
+    }
+    for (const [index, text] of [...texts, 'alice'].entries()) {
+      const over = { acceptanceChecks: undefined, acceptanceSpec: { ...GOOD.acceptanceSpec, [text]: true } };
+      expect(answerOf(over), text).toContain(text);
+      expect(await note(`wo-key-${index}`, over, incomplete('brief-rejected: a detail'))).toBe('done');
+      expect(await shown(`wo-key-${index}`), text).toBe(noticeOf('brief-rejected'));
+    }
+  });
+
+  it('names only the code for a file address, a path in brackets and a path from the home folder', async () => {
+    for (const [id, key] of [['wo-file', 'file:///home/op/x'], ['wo-bracket', '[/etc/hosts]'], ['wo-home', '~/work/x']] as const) {
+      const over = { acceptanceChecks: undefined, acceptanceSpec: { ...GOOD.acceptanceSpec, [key]: true } };
+      expect(await note(id, over, incomplete('brief-rejected: a detail'))).toBe('done');
+      expect(await shown(id)).toBe(noticeOf('brief-rejected'));
+    }
+  });
+
+  // The full reason stays in the answer of the command; the notice names the code.
+  it('keeps the full reason for a path inside the repository and for a web address', async () => {
+    for (const [id, key] of [['wo-repo', 'packages/a/b.ts'], ['wo-web', 'https://example.com/a']] as const) {
+      const over = { acceptanceChecks: undefined, acceptanceSpec: { ...GOOD.acceptanceSpec, [key]: true } };
+      expect(answerOf(over)).toBe(`brief-rejected: AcceptanceSpec has an unknown key: ${key}`);
+      expect(await note(id, over, incomplete('brief-rejected: a detail'))).toBe('done');
+      expect(await shown(id)).toBe(noticeOf('brief-rejected'));
     }
   });
 });

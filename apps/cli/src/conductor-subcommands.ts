@@ -12,6 +12,7 @@ import { closeWorkOrderCommand } from './conductor-close-work-order.js';
 import { drainCheckCommand } from './conductor-drain-check.js';
 import { haltLiftIfCommand } from './conductor-halt-lift.js';
 import { NEW_WORK_ONLY_FLAG, haltNewWorkCommand } from './conductor-halt-new-work.js';
+import { mutationProofCommand } from './conductor-mutation-proof.js';
 import { parkLabelCommand } from './conductor-park-label.js';
 import { parkedHoldsCommand } from './conductor-parked-holds.js';
 import { passHealthCommand } from './conductor-pass-health.js';
@@ -21,6 +22,7 @@ import { releaseDueCommand } from './conductor-release-due.js';
 import { reviewJobRunCommand } from './conductor-review-job.js';
 import { seatHealthCommand } from './conductor-seat-health.js';
 import { statusSummaryCommand } from './conductor-status-summary.js';
+import { stopAfterMergeCommand } from './conductor-stop-after-merge.js';
 import { takeoverCommand } from './conductor-takeover.js';
 import { takeoverCloseCommand } from './conductor-takeover-close.js';
 import { releaseStartCommand, waitingStartsCommand } from './conductor-waiting-starts.js';
@@ -107,6 +109,20 @@ goes on halting everything. Exit codes: 0 recorded, 1 refused, 2 usage error.`,
       argv.includes('--if-changed-at')
         ? haltLiftIfCommand(argv, io, runtime, options)
         : haltNewWorkCommand(argv, io, runtime, options),
+  },
+  {
+    name: 'mutation-proof',
+    usage: [
+      'fleet-v2 conductor mutation-proof run --job <uuid>',
+      'fleet-v2 conductor mutation-proof status --job <uuid>',
+    ],
+    help: `conductor mutation-proof run runs the shadow mutation proof of one job folder under the state
+directory: it claims the job, so a job runs once, measures its worktree and writes one result into
+that folder. conductor mutation-proof status reads the state of one job and writes nothing. No
+command creates a job yet, so both answer not-found until one does. No conductor pass, gate, review
+or merge train calls them, they take no lease, and the verdict is a measurement that decides nothing.
+Exit codes: 0 completed, starting or running, 1 refused or unknown, 2 usage error.`,
+    run: (argv, io, _runtime, options) => mutationProofCommand(argv, io, options),
   },
   {
     name: 'park',
@@ -229,6 +245,26 @@ orders each are shown; more and unread say how many are left out. It exits 0, 1 
       argv.includes('--summary')
         ? statusSummaryCommand(argv, io, runtime, options)
         : parkedHoldsCommand(argv, io, runtime, options),
+  },
+  {
+    name: 'stop-after-merge',
+    usage: [
+      'fleet-v2 conductor stop-after-merge add --id <id> --run-id <runId> --repo <owner/repo> --pr <n>',
+      'fleet-v2 conductor stop-after-merge list',
+      'fleet-v2 conductor stop-after-merge cancel --id <id>',
+      'fleet-v2 conductor stop-after-merge evaluate [--apply]',
+    ],
+    help: `conductor stop-after-merge add, list, cancel and evaluate record "stop this run once
+that pull request is merged" as a rule of the state directory. Only an operator with a shell on
+the state directory calls it: there is no API route, no web button, no timer and no call from
+the conductor pass. evaluate says what it would do and writes nothing; evaluate --apply records
+the one graceful stop of a run whose pull request the forge reports as merged, inside the driver
+lease guard (a live driver lease refuses it), and marks that rule fired. It never forces, kills,
+halts, drains, closes a work order or touches a branch. The driver is no target here: --driver
+is refused and a stored driver rule is never applied. It prints one JSON document, exits 0 when
+done, 1 for a refusal, an unreadable store or pull request, a spent budget or any failure, and 2
+on a usage error.`,
+    run: (argv, io, runtime, options) => stopAfterMergeCommand(argv, io, runtime, options),
   },
   {
     name: 'takeover',

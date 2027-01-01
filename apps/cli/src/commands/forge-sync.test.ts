@@ -809,4 +809,146 @@ describe('forge sync', () => {
       'forge sync [--project <id>] [--pr <owner/repo>#<n>] [--if-due] [--interval-minutes <n>]',
     );
   });
+
+  describe('forge sync --if-due with damaged attempt record', () => {
+    let attemptFile: string;
+
+    beforeEach(() => {
+      attemptFile = join(stateDir, 'forge-sync-attempt.json');
+    });
+
+    const damagedContents: readonly (readonly [string, string])[] = [
+      ['empty file', ''],
+      ['not json', 'not json'],
+      ['null', 'null'],
+      ['array', '[]'],
+      ['missing atIso', '{"schemaVersion":1}'],
+      ['missing schemaVersion', '{"atIso":"2026-12-30T09:00:00.000Z"}'],
+      ['wrong atIso type', '{"schemaVersion":1,"atIso":123}'],
+      ['wrong schemaVersion type', '{"schemaVersion":"1","atIso":"2026-12-30T09:00:00.000Z"}'],
+      ['unknown key', '{"schemaVersion":1,"atIso":"2026-12-30T09:00:00.000Z","extra":true}'],
+      ['reserved __proto__', '{"schemaVersion":1,"atIso":"2026-12-30T09:00:00.000Z","__proto__":{}}'],
+      ['reserved constructor', '{"schemaVersion":1,"atIso":"2026-12-30T09:00:00.000Z","constructor":{}}'],
+      ['reserved prototype', '{"schemaVersion":1,"atIso":"2026-12-30T09:00:00.000Z","prototype":{}}'],
+      ['array-like object', '{"schemaVersion":1,"atIso":"2026-12-30T09:00:00.000Z","0":"x","length":1}'],
+      ['invalid instant', '{"schemaVersion":1,"atIso":"not-an-instant"}'],
+      ['too large (5000 bytes)', 'x'.repeat(5000)],
+    ];
+
+    it.each(damagedContents)(
+      'forge sync --if-due takes the file time of a damaged attempt record (%s), waits for the interval and then goes on',
+      async (_label, content) => {
+        const { runtime, requests } = periodicRuntime(CLEAR_HALT);
+        const fileTime = new Date('2026-12-30T09:00:00.000Z');
+        writeFileSync(attemptFile, content);
+        // Set the file time to 29 minutes before the tick's clock
+        const tickTime = new Date(fileTime.getTime() + 29 * 60_000);
+        chmodSync(attemptFile, 0o644);
+        // Use utimesSync to set both atime and mtime
+        const fs = await import('node:fs');
+        fs.utimesSync(attemptFile, tickTime, fileTime);
+
+        // Tick at 29 minutes after file time (within interval) -> not-due
+        const result1 = await forgeSyncIfDue({ ifDue: true, intervalMinutes: '30' }, runtime, {
+          stateDir,
+          nowIso: tickTime.toISOString(),
+        });
+        expect(result1).toMatchObject({ outcome: 'skipped', reason: 'not-due', syncOutcome: null });
+        expect(requests).toHaveLength(0);
+        // File should be untouched
+        expect(readFileSync(attemptFile, 'utf8')).toBe(content);
+
+        // Tick at 30 minutes after file time (interval elapsed) -> runs once, file removed
+        const tickTime2 = new Date(fileTime.getTime() + 30 * 60_000);
+        const result2 = await forgeSyncIfDue({ ifDue: true, intervalMinutes: '30' }, runtime, {
+          stateDir,
+          nowIso: tickTime2.toISOString(),
+        });
+        expect(result2).toMatchObject({ outcome: 'ran', syncOutcome: 'recorded' });
+        expect(requests).toHaveLength(1);
+        // Attempt file should be gone (cleared after journal write)
+        expect(existsSync(attemptFile)).toBe(false);
+
+        // Tick at 31 minutes after file time -> not-due (journal now has the time)
+        const tickTime3 = new Date(fileTime.getTime() + 31 * 60_000);
+        const result3 = await forgeSyncIfDue({ ifDue: true, intervalMinutes: '30' }, runtime, {
+          stateDir,
+          nowIso: tickTime3.toISOString(),
+        });
+        expect(result3).toMatchObject({ outcome: 'skipped', reason: 'not-due', syncOutcome: null });
+        expect(requests).toHaveLength(1);
+      },
+    );
+
+    it('forge sync --if-due reads the forge once for a damaged attempt record with a file time ahead of the clock', async () => {
+      const { runtime, requests } = periodicRuntime(CLEAR_HALT);
+      const content = 'not json';
+      writeFileSync(attemptFile, content);
+      // File time is 1 hour ahead of the clock
+      const clockTime = new Date('2026-12-30T09:00:00.000Z');
+      const fileTime = new Date(clockTime.getTime() + 60 * 60_000);
+      const fs = await import('node:fs');
+      fs.utimesSync(attemptFile, fileTime, fileTime);
+
+      // First tick: due (file time ahead of clock), reads forge once
+      const result1 = await forgeSyncIfDue({ ifDue: true, intervalMinutes: '30' }, runtime, {
+        stateDir,
+        nowIso: clockTime.toISOString(),
+      });
+      expect(result1).toMatchObject({ outcome: 'ran', syncOutcome: 'recorded' });
+      expect(requests).toHaveLength(1);
+      // Attempt file should be gone
+      expect(existsSync(attemptFile)).toBe(false);
+
+      // Second tick a minute later: not-due (journal has the time)
+      const clockTime2 = new Date(clockTime.getTime() + 60_000);
+      const result2 = await forgeSyncIfDue({ ifDue: true, intervalMinutes: '30' }, runtime, {
+        stateDir,
+        nowIso: clockTime2.toISOString(),
+      });
+      expect(result2).toMatchObject({ outcome: 'skipped', reason: 'not-due', syncOutcome: null });
+      expect(requests).toHaveLength(1);
+    });
+
+    it('forge sync --if-due still refuses an attempt record that is a folder or a link', async () => {
+      const { runtime, requests } = periodicRuntime(CLEAR_HALT);
+      const clockTime = new Date('2026-12-30T09:00:00.000Z');
+
+      // First: a folder
+      rmSync(attemptFile, { force: true });
+      mkdirSync(attemptFile);
+      let result = await forgeSyncIfDue({ ifDue: true, intervalMinutes: '30' }, runtime, {
+        stateDir,
+        nowIso: clockTime.toISOString(),
+      });
+      expect(result).toEqual({
+        outcome: 'refused',
+        reason: 'journal-unreadable',
+        syncOutcome: null,
+        repositoryCount: 0,
+        problemCount: 0,
+      });
+      expect(requests).toHaveLength(0);
+      expect(lstatSync(attemptFile).isDirectory()).toBe(true);
+
+      // Second: a link to a plain damaged file
+      rmSync(attemptFile, { recursive: true, force: true });
+      const target = join(stateDir, 'attempt-target.json');
+      writeFileSync(target, 'not json');
+      symlinkSync(target, attemptFile);
+      result = await forgeSyncIfDue({ ifDue: true, intervalMinutes: '30' }, runtime, {
+        stateDir,
+        nowIso: clockTime.toISOString(),
+      });
+      expect(result).toEqual({
+        outcome: 'refused',
+        reason: 'journal-unreadable',
+        syncOutcome: null,
+        repositoryCount: 0,
+        problemCount: 0,
+      });
+      expect(requests).toHaveLength(0);
+      expect(lstatSync(attemptFile).isSymbolicLink()).toBe(true);
+    });
+  });
 });

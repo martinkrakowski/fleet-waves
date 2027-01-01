@@ -3,6 +3,7 @@
 import { KNOWLEDGE_DISPOSITIONS, KNOWLEDGE_REUSE_OUTCOMES } from '@fleet/brief-knowledge';
 import type { RecordContextSelectionItem } from '@fleet/brief-knowledge';
 import { str, optStr, strOrNull, optNum, strArr, nested, enumOf, nestedArr, firstPositional, CliUsageError } from './payload.js';
+import { terminalText } from '../terminal-json.js';
 import type { CommandHandler } from './payload.js';
 
 export const knowledgeCommands: Readonly<Record<string, CommandHandler>> = {
@@ -111,7 +112,7 @@ export const knowledgeCommands: Readonly<Record<string, CommandHandler>> = {
           const score = scores?.[candidate.id];
           const scoreText =
             typeof score === 'number' && Number.isFinite(score) ? String(score) : '-';
-          return `${candidate.id}  score=${scoreText}  ${candidate.claimText}`;
+          return `${candidate.id}  score=${scoreText}  ${terminalText(candidate.claimText)}`;
         }),
       };
     },

@@ -15,6 +15,8 @@ export type ForgeSyncProblem =
   | 'observation-superseded'
   | 'pull-request-not-found'
   | 'linked-pull-requests-left'
+  /** Too many pull requests ended in the merge window, and only the last day was listed. */
+  | 'merge-window-shortened'
   | 'merge-record-conflict'
   | 'merge-record-not-saved'
   | 'owner-item-not-updated'

@@ -4,7 +4,8 @@
  * against the bare mirror at `<stateDir>/mirrors/<repoDigest>.git`, with
  * allow-listed read-only git argv through CommandExecutorPort and `cwd` set to
  * the mirror. Every call names the mirror as its git folder, carries the shared
- * settings and reads each commit as it was recorded.
+ * settings and reads each commit as it was recorded. A mirror whose own
+ * configuration is not trusted or changes merges gives unknown evidence.
  * It changes no ref and no working tree; the one write is the
  * unreferenced tree object `git merge-tree --write-tree` creates in the
  * mirror's object store, which `git gc` prunes. Every failure maps to a `null` evidence field, which the pure
@@ -25,7 +26,7 @@ import type {
   ReceiptCarryEvidenceResult,
 } from '../../application/ports/out/ReceiptCarryEvidencePort.out-port.js';
 import { parseBaseBranch } from '../../domain/base-branch.js';
-import { pinnedGitFolderArgv } from './GitClonePinning.helper.js';
+import { gitFolderMayMerge, pinnedGitFolderArgv } from './GitClonePinning.helper.js';
 import { LocalExecutor } from './LocalExecutor.adapter.js';
 import {
   commandRemainingTimeoutMs,
@@ -87,6 +88,10 @@ export class GitMirrorReceiptCarryEvidenceAdapter implements ReceiptCarryEvidenc
       return bare !== null && cleanRun(bare) && bare.exitCode === 0
         ? { ok: false, reason: 'refused', code: 'no-mirror' }
         : unknown(null);
+    }
+    const configTimeoutMs = commandRemainingTimeoutMs(request.deadlineIso);
+    if (configTimeoutMs === null || !(await gitFolderMayMerge(this.executor, mirror, configTimeoutMs))) {
+      return unknown(null);
     }
     const baseRef = `refs/heads/${request.baseBranch}`;
     const parents = await this.parentsOf(request.newHeadSha, mirror, request.deadlineIso);
