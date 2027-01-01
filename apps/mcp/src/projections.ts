@@ -1911,3 +1911,124 @@ export function projectReaperFindingList(
     return { outcome: "unknown", store: null, reason: null };
   }
 }
+
+export type RequestTargetProjection =
+  | { readonly attemptId: string | null }
+  | { readonly workOrderId: string | null }
+  | { readonly runId: string | null };
+
+export interface RequestProjection {
+  readonly requestId: string | null;
+  readonly revision: number | null;
+  readonly kind: string | null;
+  readonly projectId: string | null;
+  readonly target: RequestTargetProjection | null;
+  readonly state: string | null;
+  readonly createdAtIso: string | null;
+  readonly expiresAtIso: string | null;
+  readonly updatedAtIso: string | null;
+  readonly deferredUntilIso: string | null;
+}
+
+export type RequestResultProjection =
+  | {
+      readonly outcome: "created" | "exists";
+      readonly request: RequestProjection;
+    }
+  | { readonly outcome: "unknown" };
+
+const REQUEST_TARGET_KEY = {
+  "dispatch-attempt": "attemptId",
+  "start-lane-run": "workOrderId",
+  "prepare-fix": "attemptId",
+  "request-review": "attemptId",
+  "resume-run": "runId",
+} as const;
+
+const REQUEST_TARGET_KEYS = ["attemptId", "workOrderId", "runId"] as const;
+
+const MALFORMED_TARGET = Symbol("malformed-target");
+
+function projectRequestTarget(
+  value: unknown,
+  kind: string | null,
+): RequestTargetProjection | null | typeof MALFORMED_TARGET {
+  const target = asRecord(value);
+  if (!target) {
+    return null;
+  }
+  const recognizedTargetKeyCount = REQUEST_TARGET_KEYS.filter((key) =>
+    Object.hasOwn(target, key),
+  ).length;
+  if (recognizedTargetKeyCount > 1) {
+    return MALFORMED_TARGET;
+  }
+  const expected =
+    kind !== null && Object.hasOwn(REQUEST_TARGET_KEY, kind)
+      ? REQUEST_TARGET_KEY[kind as keyof typeof REQUEST_TARGET_KEY]
+      : null;
+  if (expected !== null) {
+    if (Object.hasOwn(target, expected)) {
+      return { [expected]: asString(target[expected]) } as RequestTargetProjection;
+    }
+    if (REQUEST_TARGET_KEYS.some((key) => Object.hasOwn(target, key))) {
+      return MALFORMED_TARGET;
+    }
+    return null;
+  }
+  if (Object.hasOwn(target, "attemptId")) {
+    return { attemptId: asString(target.attemptId) };
+  }
+  if (Object.hasOwn(target, "workOrderId")) {
+    return { workOrderId: asString(target.workOrderId) };
+  }
+  if (Object.hasOwn(target, "runId")) {
+    return { runId: asString(target.runId) };
+  }
+  return null;
+}
+
+/**
+ * Project the answer of an orchestrator request write (MX6b): only the listed
+ * fields of the request view cross, never a session id, a claim or any reason
+ * text. An answer without a known outcome or without a request id reads as
+ * `{ outcome: "unknown" }`. Never throws.
+ */
+export function projectRequestResult(
+  result: unknown,
+): RequestResultProjection {
+  try {
+    const record = asRecord(result);
+    const outcome = asString(record?.outcome);
+    if (outcome !== "created" && outcome !== "exists") {
+      return { outcome: "unknown" };
+    }
+    const request = asRecord(record?.request);
+    const requestId = asString(request?.requestId);
+    if (requestId === null || requestId.trim().length === 0) {
+      return { outcome: "unknown" };
+    }
+    const kind = asString(request?.kind);
+    const target = projectRequestTarget(request?.target, kind);
+    if (target === MALFORMED_TARGET) {
+      return { outcome: "unknown" };
+    }
+    return {
+      outcome,
+      request: {
+        requestId,
+        revision: asNumber(request?.revision),
+        kind,
+        projectId: asString(request?.projectId),
+        target,
+        state: asString(request?.state),
+        createdAtIso: asString(request?.createdAtIso),
+        expiresAtIso: asString(request?.expiresAtIso),
+        updatedAtIso: asString(request?.updatedAtIso),
+        deferredUntilIso: asString(request?.deferredUntilIso),
+      },
+    };
+  } catch {
+    return { outcome: "unknown" };
+  }
+}
