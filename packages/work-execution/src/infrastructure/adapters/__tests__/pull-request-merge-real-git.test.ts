@@ -94,14 +94,16 @@ function executorWith(word: string, answer: (argv: readonly string[]) => void | 
 
 // Many git processes per test: the limit leaves room for a loaded host.
 describe('WorkspaceAdapter.readPullRequestMerge', { timeout: 60_000 }, () => {
-  it('lets the lane see the failure of the merged tree and leaves head, refs and files as they were', async () => {
+  it('reads the merge commit and its committer time, and leaves head, refs and files as they were', async () => {
     const base = commit(forge, { 'packages/example/src/list.txt': 'one\ntwo\n' }, 'the list grows');
     const merge = forgeMerges(7, base, head);
     const refs = git(clone, 'for-each-ref');
     expect(testPasses()).toBe(true);
 
     expect(await read()).toEqual({
-      outcome: 'read', mergeCommit: merge, baseCommit: base, changedPaths: ['packages/example/src/list.txt'],
+      outcome: 'read', mergeCommit: merge, baseCommit: base,
+      committedAtMs: Number(git(forge, 'show', '-s', '--format=%ct', merge)) * 1000,
+      changedPaths: ['packages/example/src/list.txt'],
     });
     expect(git(clone, 'for-each-ref')).toBe(refs);
     expect(git(lane, 'rev-parse', 'HEAD')).toBe(head);
@@ -131,10 +133,11 @@ describe('WorkspaceAdapter.readPullRequestMerge', { timeout: 60_000 }, () => {
   });
 
   // Recorded from the forge; the signature is cut to its first and last line.
+  const COMMITTER = 'committer GitHub <noreply@github.com> 1798791716 -0500';
   const RECORDED = [
     'tree eb89ff3e2caee58b1f307c53db0e8fae8416489e', 'parent b2a04104f6114e8e770caf51ac5b9e7e48ae05e9',
     'parent 0156414abcea7c31a081fdc2b9e7f727b034f225', 'author Example <example@example.invalid> 1798791716 -0500',
-    'committer GitHub <noreply@github.com> 1798791716 -0500', 'gpgsig -----BEGIN PGP SIGNATURE-----', ' ',
+    COMMITTER, 'gpgsig -----BEGIN PGP SIGNATURE-----', ' ',
     ' wsFcBAABCAAQBQJrN2IkCRC1aQ7uu5UhlAAABjcQAK7QELlTz68yvH8NfY2igVph', ' =S9rR', ' -----END PGP SIGNATURE-----', ' ', '',
     'Merge 0156414abcea7c31a081fdc2b9e7f727b034f225 into b2a04104f6114e8e770caf51ac5b9e7e48ae05e9',
   ].join('\n');
@@ -156,10 +159,36 @@ describe('WorkspaceAdapter.readPullRequestMerge', { timeout: 60_000 }, () => {
     return read({ headCommit: '0156414abcea7c31a081fdc2b9e7f727b034f225' }, executor);
   };
 
-  it('reads the parents of a signed merge commit as the forge writes it', async () => {
+  it('reads the parents and committer time of a signed merge commit as the forge writes it', async () => {
     expect(await readOver(LISTING, RECORDED)).toEqual({
-      outcome: 'read', mergeCommit: MERGE, baseCommit: 'b2a04104f6114e8e770caf51ac5b9e7e48ae05e9', changedPaths: ['a b.ts', 'c.ts'],
+      outcome: 'read', mergeCommit: MERGE, baseCommit: 'b2a04104f6114e8e770caf51ac5b9e7e48ae05e9',
+      committedAtMs: 1798791716 * 1000, changedPaths: ['a b.ts', 'c.ts'],
     });
+  });
+
+  it('is unknown when the commit header does not have exactly one valid committer timestamp', async () => {
+    const withoutCommitter = RECORDED.replace(`${COMMITTER}\n`, '');
+    const bodyOnly = withoutCommitter.replace('\n\n', `\n\n${COMMITTER}\n`);
+    const malformed = [
+      ['missing', withoutCommitter],
+      ['duplicated', RECORDED.replace('\n\n', `\n${COMMITTER}\n\n`)],
+      ['only in the body', bodyOnly],
+      ['not numeric', RECORDED.replace(COMMITTER, 'committer GitHub <noreply@github.com> later -0500')],
+      ['not an integer', RECORDED.replace(COMMITTER, 'committer GitHub <noreply@github.com> 1798791716.5 -0500')],
+      ['negative', RECORDED.replace(COMMITTER, 'committer GitHub <noreply@github.com> -1 -0500')],
+      ['out of range', RECORDED.replace(COMMITTER, 'committer GitHub <noreply@github.com> 99999999999999999999 -0500')],
+      ['malformed zone', RECORDED.replace(COMMITTER, 'committer GitHub <noreply@github.com> 1798791716 -05:00')],
+    ];
+    for (const [name, raw] of malformed) {
+      expect(await readOver(LISTING, raw), name).toEqual({ outcome: 'unknown' });
+    }
+  });
+
+  it('is unknown for an unknown or reserved commit header key', async () => {
+    for (const key of ['unknown', '__proto__', 'constructor', 'prototype']) {
+      const raw = RECORDED.replace('\n\n', `\n${key} value\n\n`);
+      expect(await readOver(LISTING, raw), key).toEqual({ outcome: 'unknown' });
+    }
   });
 
   it('is unknown for output it cannot read', async () => {

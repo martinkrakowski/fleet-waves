@@ -7,14 +7,20 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import type { FleetCliRuntime } from '../composition.js';
-import { premergeCarryCommand, readPremergeCarryFlags, type PremergeCarryDeps } from '../conductor-premerge-carry.js';
+import {
+  premergeCarryCommand,
+  readGitDirEvidence,
+  readGitDirReviewedHeadPaths,
+  readPremergeCarryFlags,
+  type PremergeCarryDeps,
+} from '../conductor-premerge-carry.js';
 import { conductorCommand, type ConductorCliOptions } from '../conductor.js';
 import type { CliIo } from '../index.js';
 
@@ -489,5 +495,91 @@ describe('premergeCarryCommand with scripted ports', () => {
     const execution = runtime.execution as unknown as Record<string, unknown>;
     expect(Object.keys(execution)).toEqual(['forgeRead']);
     expect(Object.keys(runtime.conductor as unknown as Record<string, unknown>)).toEqual(['ciState']);
+  });
+});
+
+describe('the git evidence of a bare mirror', () => {
+  let root: string;
+  let mirror: string;
+  let lane: string;
+  let mainTip: string;
+  let head: string;
+  let edited: string;
+
+  /** Main and the lane each change another line of one file; the lane merges main, once cleanly and once by hand. */
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), 'carry-mirror-'));
+    const work = join(root, 'work');
+    mirror = join(root, 'mirror.git');
+    mkdirSync(work);
+    git(work, ['init', '-q', '-b', 'main']);
+    commitFile(work, 'both.txt', 'a\nb\nc\nd\ne\nf\ng\n', 'base');
+    git(work, ['checkout', '-q', '-b', 'lane']);
+    lane = commitFile(work, 'both.txt', 'lane\nb\nc\nd\ne\nf\ng\n', 'lane');
+    git(work, ['checkout', '-q', 'main']);
+    mainTip = commitFile(work, 'both.txt', 'a\nb\nc\nd\ne\nf\nmain\n', 'main');
+    git(work, ['checkout', '-q', 'lane']);
+    git(work, ['merge', '-q', '--no-ff', '--no-edit', 'main']);
+    head = git(work, ['rev-parse', 'HEAD']);
+    git(work, ['checkout', '-q', '-b', 'edited', lane]);
+    git(work, ['merge', '-q', '--no-ff', '--no-commit', 'main']);
+    writeFileSync(join(work, 'extra.txt'), 'extra\n');
+    git(work, ['add', '-A']);
+    git(work, ['commit', '-q', '-m', 'edited merge']);
+    edited = git(work, ['rev-parse', 'HEAD']);
+    git(work, ['checkout', '-q', 'main']);
+    git(root, ['clone', '-q', '--mirror', work, mirror]);
+  });
+
+  afterAll(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const read = (newHeadSha: string) => readGitDirEvidence({ gitDir: mirror, reviewedHeadSha: lane, newHeadSha, baseBranch: 'main' });
+
+  it('answers what plain git answers on an ordinary mirror', async () => {
+    expect(await read(head)).toEqual({
+      ok: true,
+      newHeadParents: [lane, mainTip],
+      newHeadTreeSha: git(mirror, ['rev-parse', `${head}^{tree}`]),
+      prChangedPaths: ['both.txt'],
+      secondParentOnBase: true,
+      mainRangeBaseSha: git(mirror, ['merge-base', lane, mainTip]),
+      automaticMergeTreeSha: git(mirror, ['merge-tree', '--write-tree', lane, mainTip]),
+    });
+    expect(await readGitDirReviewedHeadPaths(mirror, lane, 'main')).toEqual(['both.txt']);
+  });
+
+  it('reads the recorded commits when the mirror holds a replace ref', async () => {
+    const recorded = await read(edited);
+    expect(recorded).toMatchObject({ prChangedPaths: ['both.txt', 'extra.txt'] });
+    git(mirror, ['replace', edited, head]);
+    try {
+      expect(git(mirror, ['rev-parse', `${edited}^{tree}`])).toBe(git(mirror, ['rev-parse', `${head}^{tree}`]));
+      expect(await read(edited)).toEqual(recorded);
+    } finally {
+      git(mirror, ['replace', '-d', edited]);
+    }
+  });
+
+  it('starts no merge driver of the mirror and gives no evidence and no carry', async () => {
+    const marker = join(root, 'started');
+    git(mirror, ['config', 'merge.mark.driver', `: > '${marker}'; true`]);
+    git(mirror, ['config', 'merge.default', 'mark']);
+    try {
+      expect(await read(head)).toMatchObject({ newHeadParents: null, newHeadTreeSha: null, automaticMergeTreeSha: null });
+      const io = captureIo();
+      const code = await premergeCarryCommand(
+        ['--pr', '7', '--reviewed-head', lane, '--git-dir', mirror], io, makeRuntime({ headSha: head }).runtime, OPTIONS,
+      );
+      expect([code, JSON.parse(io.out.join(''))]).toEqual([1, { carry: false, reason: 'unknown-evidence' }]);
+      expect(existsSync(marker)).toBe(false);
+      // Plain git does start it, so the missing marker above says something.
+      git(mirror, ['merge-tree', '--write-tree', lane, mainTip]);
+      expect(existsSync(marker)).toBe(true);
+    } finally {
+      git(mirror, ['config', '--remove-section', 'merge.mark']);
+      git(mirror, ['config', '--remove-section', 'merge']);
+    }
   });
 });

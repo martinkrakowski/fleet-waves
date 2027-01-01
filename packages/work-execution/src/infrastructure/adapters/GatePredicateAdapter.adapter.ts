@@ -47,6 +47,11 @@ export interface GateSlotConfiguration {
   /** The absolute folder meant for the task caches of the worktrees; absent means none. */
   readonly cacheRoot?: string;
 }
+import {
+  EXPECTED_ARTIFACT_MAX_CHARS,
+  EXPECTED_ARTIFACTS_MAX_ENTRIES,
+  RESERVED_PATH_LIST_ENTRIES,
+} from '../../domain/worktree-path.js';
 import { hardenedGitArgv, LaneDiffCheckAdapter } from './LaneDiffCheckAdapter.adapter.js';
 import { inCurrentPhase, inGatePollSource } from './PassPhaseRecorder.adapter.js';
 import type {
@@ -1735,8 +1740,11 @@ function usableRequestLists(request: unknown): OptionalPathLists | null {
   if (commands.length < 1 || commands.length > MAX_GATE_COMMANDS) {
     return null;
   }
-  const ownedPaths = readOptionalPathList(request, 'ownedPaths');
-  const expectedArtifacts = readOptionalPathList(request, 'expectedArtifacts');
+  const ownedPaths = readOptionalPathList(request, 'ownedPaths', { maxArrayLength: MAX_ALLOWED_PATH_PREFIXES });
+  const expectedArtifacts = readOptionalPathList(request, 'expectedArtifacts', {
+    maxArrayLength: EXPECTED_ARTIFACTS_MAX_ENTRIES,
+    maxStringLength: EXPECTED_ARTIFACT_MAX_CHARS,
+  });
   if (ownedPaths === null || expectedArtifacts === null) {
     return null;
   }
@@ -1762,9 +1770,6 @@ function isUsableCommand(command: unknown): boolean {
   );
 }
 
-/** Entries an owned or expected list may never carry: prototype-polluting names. */
-const PATH_LIST_FORBIDDEN_ENTRIES: readonly string[] = ['__proto__', 'constructor', 'prototype'];
-
 /**
  * One optional path list of an untrusted request, read once through
  * `snapshotPlainData`. An absent or `undefined` list is omitted. A getter or
@@ -1772,7 +1777,11 @@ const PATH_LIST_FORBIDDEN_ENTRIES: readonly string[] = ['__proto__', 'constructo
  * entry that is not a non-blank string outside the prototype-polluting names
  * are `null` (malformed). A reflection that throws is `null` too.
  */
-function readOptionalPathList(request: object, key: string): readonly string[] | undefined | null {
+function readOptionalPathList(
+  request: object,
+  key: string,
+  limits: { readonly maxArrayLength: number; readonly maxStringLength?: number },
+): readonly string[] | undefined | null {
   let owned: boolean;
   try {
     owned = Object.hasOwn(request, key);
@@ -1790,14 +1799,14 @@ function readOptionalPathList(request: object, key: string): readonly string[] |
   if (field.value === undefined) {
     return undefined;
   }
-  const snap = snapshotPlainData(field.value, types.isProxy, { maxArrayLength: MAX_ALLOWED_PATH_PREFIXES });
+  const snap = snapshotPlainData(field.value, types.isProxy, limits);
   if (!snap.ok || !Array.isArray(snap.value)) {
     return null;
   }
   const entries: readonly unknown[] = snap.value;
   const usable = entries.every(
     (entry: unknown) =>
-      typeof entry === 'string' && entry.trim() !== '' && !PATH_LIST_FORBIDDEN_ENTRIES.includes(entry),
+      typeof entry === 'string' && entry.trim() !== '' && !RESERVED_PATH_LIST_ENTRIES.includes(entry),
   );
   return usable ? (entries as string[]) : null;
 }

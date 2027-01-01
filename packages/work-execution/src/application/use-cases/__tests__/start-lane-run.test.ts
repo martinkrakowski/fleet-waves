@@ -31,9 +31,11 @@ import type {
   ResolveBaseTipResult,
 } from '../../ports/out/WorkspacePort.out-port.js';
 import type { LaneRepositoryPort } from '../../ports/out/LaneRepositoryPort.out-port.js';
+import type { BriefAuthoringPort } from '../../ports/out/BriefAuthoringPort.out-port.js';
+import type { AttemptArtifactPort } from '../../ports/out/AttemptArtifactPort.out-port.js';
 import type { WorkspacePort } from '../../ports/out/WorkspacePort.out-port.js';
 import type { PrepareBriefPackageUseCaseRequest } from '../PrepareBriefPackageUseCase.use-case.js';
-import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
+import { PrepareBriefPackageUseCase, simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
 import type {
   LaneRunFirstReservationRequest,
   LaneRunFirstReservationResult,
@@ -44,6 +46,7 @@ import type { DispatchAttemptPort } from '../../ports/in/DispatchAttemptPort.in-
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
 import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
 import { CancelPreparedAttemptUseCase } from '../CancelPreparedAttemptUseCase.use-case.js';
+import { BRIEF_PACKAGE_MAX_MANIFEST_BYTES, computeBriefPackageDigest } from '../../../domain/value-objects/BriefPackage.vo.js';
 import { startBriefRefusal, StartLaneRunUseCase } from '../StartLaneRunUseCase.use-case.js';
 import type { StartLaneRunDependencies } from '../StartLaneRunUseCase.use-case.js';
 import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
@@ -139,6 +142,32 @@ function briefFixture(overrides: Partial<PrepareBriefPackageRequest> = {}): Prep
     ...overrides,
   };
 }
+
+/**
+ * The ports the real prepare needs. A brief whose expected artifacts are malformed is refused before any of them is
+ * reached, so each one refuses the call rather than answering it.
+ */
+const PREPARE_PORTS: {
+  readonly briefAuthoring: BriefAuthoringPort;
+  readonly artifactPort: AttemptArtifactPort;
+} = {
+  briefAuthoring: {
+    async authorBrief() {
+      throw new Error('a refused list must not author a brief');
+    },
+  },
+  artifactPort: {
+    async verifyIgnoredPaths() {
+      throw new Error('a refused list must not read a path');
+    },
+    async placeFrozenBrief() {
+      throw new Error('a refused list must not place a brief');
+    },
+    async collectCompletedAttemptArtifacts() {
+      throw new Error('a refused list must not collect artifacts');
+    },
+  },
+};
 
 function requestFixture(overrides: Record<string, unknown> = {}) {
   return {
@@ -1662,6 +1691,130 @@ describe('StartLaneRunUseCase', () => {
     expect(startBriefRefusal(briefFixture({ modelAssignment }), profile)).toBeNull();
     const independentReviewer = briefFixture().modelAssignment.model;
     expect(startBriefRefusal(briefFixture({ independentReviewer, seatPlan: undefined }), profile)).toBeNull();
+  });
+
+  it('refuses a malformed list of expected artifacts at the start with the reason the prepare gives', async () => {
+    const profile = { repository: 'https://example.com/other.git' };
+    const useCase = new PrepareBriefPackageUseCase({ ...PREPARE_PORTS, worktreePath: '/wt' });
+    const hole: string[] = ['docs/out.md'];
+    delete hole[0];
+    const malformed: readonly (readonly [string, unknown, string])[] = [
+      ['a traversal', ['../escape'], 'expectedArtifacts entry is not a valid worktree-relative path: ../escape'],
+      ['an absolute path', ['/etc/a'], 'expectedArtifacts entry is not a valid worktree-relative path: /etc/a'],
+      ['no list at all', 'docs/out.md', 'expectedArtifacts must be an array of strings'],
+      ['no list in the brief', undefined, 'expectedArtifacts must be an array of strings'],
+      ['a hole in the list', hole, 'expectedArtifacts entry is not a valid worktree-relative path: undefined'],
+      ['a number as an entry', [42], 'expectedArtifacts entry is not a valid worktree-relative path: 42'],
+      ['null as an entry', [null], 'expectedArtifacts entry is not a valid worktree-relative path: null'],
+      ['an object as an entry', [{ toString: 1 }], 'expectedArtifacts entry is not a valid worktree-relative path: an object'],
+    ];
+    for (const [name, expectedArtifacts, reason] of malformed) {
+      const brief = briefFixture({ expectedArtifacts: expectedArtifacts as readonly string[] });
+      const prepared = await useCase.prepareBriefPackage({ ...brief, worktreePath: '/wt' });
+      expect(prepared, name).toEqual({ outcome: 'rejected', reason });
+      expect(startBriefRefusal(brief, profile), name).toBe(`brief-rejected: ${reason}`);
+    }
+    for (const expectedArtifacts of [[], ['docs/out.md']]) {
+      expect(startBriefRefusal(briefFixture({ expectedArtifacts }), profile)).toBeNull();
+    }
+    // A brief with a second fault, in the reviewer, is refused for the list: both the start and the prepare name the
+    // list first.
+    const both = briefFixture({
+      expectedArtifacts: ['../escape'] as readonly string[],
+      independentReviewer: briefFixture().modelAssignment.model,
+    });
+    expect(startBriefRefusal(both, profile)).toBe(
+      'brief-rejected: expectedArtifacts entry is not a valid worktree-relative path: ../escape',
+    );
+    expect(await useCase.prepareBriefPackage({ ...both, worktreePath: '/wt' })).toEqual({
+      outcome: 'rejected',
+      reason: 'expectedArtifacts entry is not a valid worktree-relative path: ../escape',
+    });
+  });
+
+  it('takes a list of expected artifacts up to the limits of the acceptance gate and refuses one past them', async () => {
+    const profile = { repository: 'https://example.com/other.git' };
+    const ports = {
+      ...PREPARE_PORTS,
+      artifactPort: {
+        ...PREPARE_PORTS.artifactPort,
+        async verifyIgnoredPaths({ candidatePaths }: { readonly candidatePaths: readonly string[] }) {
+          return { outcome: 'ignored' as const, checkedPaths: [...candidatePaths] };
+        },
+      },
+    };
+    const useCase = new PrepareBriefPackageUseCase({ ...ports, worktreePath: '/wt' });
+    const list = (length: number) => Array.from({ length }, (_unused, index) => `docs/${index}.md`);
+    const cases: readonly (readonly [string, readonly string[], string | null])[] = [
+      ['1024 entries', list(1024), null],
+      ['1025 entries', list(1025), 'expectedArtifacts must not hold more than 1024 entries'],
+      ['an entry of 16384 characters', ['d'.repeat(16_384)], null],
+      ['an entry of 16385 characters', ['d'.repeat(16_385)], 'an expectedArtifacts entry must not be longer than 16384 characters'],
+      ['the same entry twice', ['docs/out.md', 'docs/out.md'], null],
+      ['a reserved name inside a path', ['docs/constructor'], null],
+      ...['  ', '__proto__', 'constructor', 'prototype'].map(
+        (entry) => [`the entry "${entry}"`, [entry], 'an expectedArtifacts entry must not be blank or a reserved name'] as const,
+      ),
+    ];
+    for (const [name, expectedArtifacts, reason] of cases) {
+      const brief = briefFixture({ expectedArtifacts });
+      expect(startBriefRefusal(brief, profile), name).toBe(reason === null ? null : `brief-rejected: ${reason}`);
+      const prepared = await useCase.previewBriefPackage({ ...brief, worktreePath: '/wt', proseMarkdown: '# Brief' });
+      expect(prepared.outcome, name).toBe(reason === null ? 'previewed' : 'rejected');
+    }
+  });
+
+  it('takes a brief whose frozen manifest the review can read and refuses a larger one, in encoded bytes', async () => {
+    const profile = { repository: 'https://example.com/other.git' };
+    const reason = `the frozen manifest of this brief must be at most ${BRIEF_PACKAGE_MAX_MANIFEST_BYTES} bytes`;
+    const placed: string[] = [];
+    const useCase = new PrepareBriefPackageUseCase({
+      ...PREPARE_PORTS,
+      worktreePath: '/wt',
+      artifactPort: {
+        ...PREPARE_PORTS.artifactPort,
+        async verifyIgnoredPaths({ candidatePaths }) {
+          return { outcome: 'ignored', checkedPaths: [...candidatePaths] };
+        },
+        async placeFrozenBrief({ manifestJson }) {
+          placed.push(manifestJson);
+          return { outcome: 'refused', reason: 'only the text is read here' };
+        },
+      },
+    });
+    const bytesOf = (text: string) => new TextEncoder().encode(text).byteLength;
+    // Most of the text is two-byte letters, so a count of characters would stay far below the limit.
+    const briefOf = (padding: number) =>
+      briefFixture({ expectedArtifacts: [...Array.from({ length: 7 }, () => '\u00e9'.repeat(16_384)), ...['a', 'b'].map((name) => name.repeat(8_000)), 'd'.repeat(padding)] });
+    const prepare = (padding: number) => useCase.prepareBriefPackage({ ...briefOf(padding), worktreePath: '/wt', proseMarkdown: '# Brief' });
+    await prepare(1);
+    const full = 1 + BRIEF_PACKAGE_MAX_MANIFEST_BYTES - bytesOf(placed[0] ?? '');
+    expect(full).toBeGreaterThan(1);
+
+    await prepare(full);
+    expect(placed).toHaveLength(2);
+    expect(bytesOf(placed[1] ?? '')).toBe(BRIEF_PACKAGE_MAX_MANIFEST_BYTES);
+    expect(computeBriefPackageDigest({ prose: '# Brief', manifestRaw: placed[1] })).toMatchObject({ ok: true });
+    expect(startBriefRefusal(briefOf(full), profile)).toBeNull();
+
+    expect(await prepare(full + 1)).toEqual({ outcome: 'rejected', reason });
+    expect(placed).toHaveLength(2);
+    // The start knows neither the attempt nor the seat, so it refuses from a few hundred bytes further on.
+    expect(startBriefRefusal(briefOf(full + 400), profile)).toBe(`brief-rejected: ${reason}`);
+  });
+
+  it('never throws for an entry that cannot be turned into text', async () => {
+    const profile = { repository: 'https://example.com/other.git' };
+    const brief = briefFixture({ expectedArtifacts: [{ toString: 1 }] as unknown as readonly string[] });
+    expect(() => startBriefRefusal(brief, profile)).not.toThrow();
+    expect(startBriefRefusal(brief, profile)).toBe(
+      'brief-rejected: expectedArtifacts entry is not a valid worktree-relative path: an object',
+    );
+    const useCase = new PrepareBriefPackageUseCase({ ...PREPARE_PORTS, worktreePath: '/wt' });
+    await expect(useCase.prepareBriefPackage({ ...brief, worktreePath: '/wt' })).resolves.toEqual({
+      outcome: 'rejected',
+      reason: 'expectedArtifacts entry is not a valid worktree-relative path: an object',
+    });
   });
 
   it('test 4c: a brief rejection classified acceptance-spec-shell maps to brief-acceptance-spec-shell', async () => {
