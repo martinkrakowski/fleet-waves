@@ -180,6 +180,8 @@ const TOOL_INPUTS: Record<string, unknown> = {
     dry_run: false,
     preview_digest: previewDigest(REQUEST_REQUEST_BODY),
   },
+  fleet_board: {},
+  fleet_board_lane: { ref: "proj-1/plan-1/lane-1" },
 };
 
 /** The exact route each registered tool must call, in `:param` form. */
@@ -208,6 +210,8 @@ const EXPECTED_ROUTES: Record<string, { method: string; path: string }> = {
   },
   fleet_reaper_finding_list: { method: "GET", path: "/v1/reaper/findings" },
   fleet_request: { method: "POST", path: "/v1/requests" },
+  fleet_board: { method: "GET", path: "/v1/board" },
+  fleet_board_lane: { method: "GET", path: "/v1/board/lane" },
 };
 
 /** Concrete id segments used by the minimal tool inputs, for normalization. */

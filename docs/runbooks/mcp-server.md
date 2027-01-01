@@ -42,7 +42,7 @@ Fill in the two values in `.mcp.json`:
 
 ## Tools and resources
 
-The server exposes exactly 13 `read` tools and 3 resources, fixed in
+The server exposes exactly 15 `read` tools and 3 resources, fixed in
 `apps/mcp/src/registry.ts` (`FLEET_TOOL_NAMES`, `FLEET_RESOURCE_URIS`). Input
 schemas are strict: an extra key, a wrong primitive or a malformed id is refused
 with `isError: true` and code `invalid-input` before any API call. Every
@@ -65,6 +65,8 @@ instruction.
 | `fleet_conductor_status` | `GET /v1/runs` | none — conductor state: halt marker, driver lease, admission counts, caps |
 | `fleet_brief_preview` | `POST /v1/briefs/preview` | the brief request (see below) |
 | `fleet_telemetry_status` | `GET /v1/telemetry/status` | none — salt fingerprints, export route, last export time, span counts; never the endpoint, token or salt |
+| `fleet_board` | `GET /v1/board` | `projectId?`, `sinceIso?` (canonical ISO) — board with columns, sources, up to 200 non-done cards |
+| `fleet_board_lane` | `GET /v1/board/lane` | `ref` (1–322 chars, no whitespace/control), `sinceIso?`, `nodeCap?` (1–200) — one lane's waits-for view |
 
 Resource URIs map to the same `/v1` envelopes:
 
@@ -92,7 +94,7 @@ body.
 
 ## Check it
 
-The MCP client lists 13 tools and 3 resources; `fleet_coordination` answers.
+The MCP client lists 15 tools and 3 resources; `fleet_coordination` answers.
 With a value missing or invalid, every tool answers "not configured" — never an
 empty result.
 
