@@ -495,7 +495,74 @@ export type ListPullRequestsResult =
   | { readonly outcome: 'listed'; readonly pullRequests: readonly ForgeListedPullRequest[] }
   | { readonly outcome: 'unavailable'; readonly reason: MergedPullRequestUnavailableReason };
 
+// --- Reads for the merge rules ----------------------------------------------
+
+/** The states the forge gives a changed file. */
+export const CHANGED_FILE_STATUSES = ['added', 'removed', 'modified', 'renamed', 'copied', 'changed', 'unchanged'] as const;
+
+export type ChangedFileStatus = (typeof CHANGED_FILE_STATUSES)[number];
+
+/** Fixed reason codes only: never a path, a stderr line or an error message. */
+export type MergeRuleReadUnavailableReason =
+  | 'forge-not-configured'
+  | 'invalid-request'
+  | 'invalid-repository'
+  | 'timed-out'
+  | 'forge-failed'
+  | 'too-large'
+  | 'unreadable-answer';
+
+export interface CommitChangedFile {
+  readonly path: string;
+  readonly status: ChangedFileStatus;
+  readonly previousPath: string | null;
+}
+
+/** A comparison of the forge lists at most this many files: a longer one has exactly this many, with no sign of the cut. */
+export const MAX_COMMIT_CHANGED_FILES = 300;
+
+export interface ReadCommitChangesRequest {
+  /** Two full commit ids. */
+  readonly fromSha: string;
+  readonly toSha: string;
+  readonly repository?: ForgeRepositoryRef;
+  readonly timeoutMs?: number;
+}
+
+/** `files` is what `toSha` changed since the merge base of both commits. */
+export type ReadCommitChangesResult =
+  | {
+      readonly outcome: 'found';
+      readonly mergeBaseSha: string;
+      readonly files: readonly CommitChangedFile[];
+      /** True from `MAX_COMMIT_CHANGED_FILES` files on: the forge may have left out others. */
+      readonly listMayBeCut: boolean;
+    }
+  | { readonly outcome: 'unavailable'; readonly reason: MergeRuleReadUnavailableReason };
+
+export interface ReadFileFirstLineRequest {
+  readonly path: string;
+  /** A full commit id. */
+  readonly atSha: string;
+  readonly repository?: ForgeRepositoryRef;
+  readonly timeoutMs?: number;
+}
+
+/**
+ * `not-found`: the forge shows the repository, and it has no such commit or the commit has no such file. A
+ * repository that is missing or not shown is `unavailable`, and so is a path that is a link and not a file.
+ * The line is the text as the forge decodes it.
+ */
+export type ReadFileFirstLineResult =
+  | { readonly outcome: 'found'; readonly firstLine: string }
+  | { readonly outcome: 'not-found' }
+  | { readonly outcome: 'unavailable'; readonly reason: MergeRuleReadUnavailableReason };
+
 export interface ForgeReadPort {
+  /** What changed between two commits, in one call; mutates nothing. One unreadable file makes the whole answer unavailable. */
+  readCommitChanges?(request: ReadCommitChangesRequest): Promise<ReadCommitChangesResult>;
+  /** The first line of one file at one commit, without its line end; mutates nothing. */
+  readFileFirstLine?(request: ReadFileFirstLineRequest): Promise<ReadFileFirstLineResult>;
   /**
    * Read one pull request's changed file paths (fewer than
    * `MAX_PULL_REQUEST_CHANGED_FILES`, every path screened); mutates nothing.

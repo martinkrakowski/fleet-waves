@@ -40,6 +40,8 @@ export interface MergePolicyRepository {
   readonly premergePosterLogin?: string | null;
   /** F223B-B2: present only when the resolved source carries the key; absent means off. */
   readonly landAdoption?: MergePolicyLandAdoptionMode;
+  /** The app that must post each named required check. Present only when the source carries the key. */
+  readonly requiredContextApps?: Readonly<Record<string, string>>;
   readonly veto: { readonly mode: MergePolicyVetoMode; readonly holdConfidence: number };
 }
 
