@@ -56,6 +56,10 @@ const FIXTURES: ReadonlyArray<readonly [string, string]> = [
   ],
   [
     'HTTP 401: Bad credentials (https://api.github.com/graphql)\nTry authenticating with:  gh auth login',
+    'other',
+  ],
+  [
+    'HTTP 401: Bad credentials; must have admin rights to Repository. (https://api.github.com/graphql)',
     'permission',
   ],
   ['HTTP 403: Must have admin rights to Repository. (https://api.github.com/graphql)', 'permission'],
@@ -120,10 +124,34 @@ describe('classifyGhRefusal', () => {
       expect(
         classifyGhRefusal(`${message}\nTry authenticating with: gh auth login`, ''),
       ).toBe('other');
+      // with a second line that does name a missing right: the limit still wins
+      expect(
+        classifyGhRefusal(`${message}\nHTTP 403: must have admin rights to Repository.`, ''),
+      ).toBe('other');
     }
 
-    // That last line alone is `permission`, which the test asserts too.
-    expect(classifyGhRefusal('Try authenticating with: gh auth login', '')).toBe('permission');
+    // That last line alone is an auth hint, not a missing right; the test asserts it too.
+    expect(classifyGhRefusal('Try authenticating with: gh auth login', '')).toBe('other');
+  });
+
+  it('authentication failures without a missing right stay unknown', () => {
+    const messages = [
+      'Try authenticating with: gh auth login',
+      'Bad credentials',
+      'HTTP 401: Bad credentials (https://api.github.com/graphql)',
+      'HTTP 401: Bad credentials (https://api.github.com/graphql)\nTry authenticating with:  gh auth login',
+      'HTTP 401: Unauthorized',
+    ];
+    for (const message of messages) {
+      expect(classifyGhRefusal(message, '')).toBe('other');
+      expect(classifyGhRefusal('', message)).toBe('other');
+      expect(classifyGhRefusal(message.toUpperCase(), '')).toBe('other');
+    }
+
+    // Positive control: a 401 that names a missing right is still permission.
+    expect(
+      classifyGhRefusal('HTTP 401: must have admin rights to Repository.', ''),
+    ).toBe('permission');
   });
 
   it('an HTTP 403 without a known text stays unknown', () => {

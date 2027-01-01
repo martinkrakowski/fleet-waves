@@ -1,7 +1,8 @@
 // Extracted refusal classifier shared by the attempt-bound ForgeActionAdapter
 // and the repo-scoped merge path (DT6a). A limit wins over permission,
 // permission over protection, protection over conflict, and HTTP 403 alone is
-// none of them; anything unrecognised is `other`.
+// none of them; an authentication failure that names no missing right is
+// `other` too. Anything unrecognised is `other`.
 
 import type { ForgeRefusalKind } from '../../domain/coordination-keys.js';
 
@@ -11,6 +12,7 @@ export const LIMIT_NEEDLES: readonly string[] = [
   'abuse detection',
   'http 429',
 ];
+/** Lower-case texts naming a missing right; login and credential hints are not one. */
 export const PERMISSION_NEEDLES: readonly string[] = [
   'resource not accessible by integration',
   'resource not accessible by personal access token',
@@ -19,10 +21,7 @@ export const PERMISSION_NEEDLES: readonly string[] = [
   'must have write access',
   'must have push access',
   'permission denied',
-  'bad credentials',
-  'http 401',
   'saml enforcement',
-  'gh auth login',
 ];
 export const PROTECTION_NEEDLES: readonly string[] = [
   'base branch policy prohibits the merge',
@@ -42,7 +41,8 @@ export const CONFLICT_NEEDLES: readonly string[] = [
 /**
  * Classify a failed `gh` run by its whole output (plan AM4b). A limit wins
  * over permission, permission over protection, protection over conflict, and
- * HTTP 403 alone is none of them; anything unrecognised is `other`.
+ * HTTP 403 alone is none of them; an authentication failure that names no
+ * missing right is `other` too. Anything unrecognised is `other`.
  */
 export function classifyGhRefusal(stderr: string, stdout: string): ForgeRefusalKind {
   const text = (stderr + '\n' + stdout).toLowerCase();
