@@ -366,8 +366,12 @@ async function judgeSpent(
 ): Promise<BaseJudgement> {
   const { failingTestsOnBase, isProxy, runJournal } = ctx.deps;
   // Without the comparison the file lists alone decide.
-  if (failingTestsOnBase === undefined || isProxy === undefined) {
+  if (failingTestsOnBase === undefined) {
     return 'unrelated';
+  }
+  // Wired but not safely judgeable: fail closed, never call it unrelated.
+  if (isProxy === undefined) {
+    return 'unknown';
   }
   if (failed === undefined || failed.attempt.artifacts === null) {
     return 'unknown';
