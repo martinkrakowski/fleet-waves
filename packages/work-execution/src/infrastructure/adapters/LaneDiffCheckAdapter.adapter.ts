@@ -500,7 +500,9 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
     // Paths whose worktree file is gone (porcelain Y is `D`): they are
     // scanned from the index blob alone, which is not an error.
     const worktreeDeleted = new Set<string>();
-    this.collectStatusEntries(status.stdout, changed, worktreeDeleted);
+    if (!this.collectStatusEntries(status.stdout, changed, worktreeDeleted)) {
+      return { outcome: "error", reason: "truncated-status" };
+    }
 
     // CB8: the two scanned versions of one path, kept separate. The worktree
     // bytes and the index blob are different versions of the file (the
@@ -544,7 +546,9 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
       "list the committed and staged files",
     );
     if (!nameStatus.ok) return { outcome: "error", reason: nameStatus.reason };
-    this.collectNameStatusEntries(nameStatus.stdout, changed);
+    if (!this.collectNameStatusEntries(nameStatus.stdout, changed)) {
+      return { outcome: "error", reason: "truncated-name-status" };
+    }
 
     // A secret that is staged and then reverted in the worktree never shows
     // in the worktree content; the index blob still has to be scanned.
@@ -554,7 +558,9 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
     );
     if (!cachedNames.ok)
       return { outcome: "error", reason: cachedNames.reason };
-    this.collectNameStatusEntries(cachedNames.stdout, changed);
+    if (!this.collectNameStatusEntries(cachedNames.stdout, changed)) {
+      return { outcome: "error", reason: "truncated-name-status" };
+    }
 
     // Fail closed on paths the content scan cannot handle, without echoing
     // the path anywhere.
@@ -888,21 +894,27 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
     if (rc(status) !== 0) return { outcome: "error", reason: failedList };
     const changed = new Map<string, LaneDiffChangedPath>();
     const worktreeDeleted = new Set<string>();
-    this.collectStatusEntries(text(status), changed, worktreeDeleted);
+    if (!this.collectStatusEntries(text(status), changed, worktreeDeleted)) {
+      return { outcome: "error", reason: "truncated-status" };
+    }
     if (rc(nameStatus) !== 0) {
       return {
         outcome: "error",
         reason: "lane diff check: could not list the committed and staged files",
       };
     }
-    this.collectNameStatusEntries(text(nameStatus), changed);
+    if (!this.collectNameStatusEntries(text(nameStatus), changed)) {
+      return { outcome: "error", reason: "truncated-name-status" };
+    }
     if (rc(cachedNames) !== 0) {
       return {
         outcome: "error",
         reason: "lane diff check: could not list the staged files",
       };
     }
-    this.collectNameStatusEntries(text(cachedNames), changed);
+    if (!this.collectNameStatusEntries(text(cachedNames), changed)) {
+      return { outcome: "error", reason: "truncated-name-status" };
+    }
 
     for (const path of changed.keys()) {
       if (hasUnsupportedPathCharacters(path)) {
@@ -1204,7 +1216,9 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
     ]);
     if (!names.ok) return { outcome: "error", reason: names.reason };
     const changed = new Map<string, LaneDiffChangedPath>();
-    this.collectNameStatusEntries(names.stdout, changed);
+    if (!this.collectNameStatusEntries(names.stdout, changed)) {
+      return { outcome: "error", reason: "truncated-name-status" };
+    }
     for (const path of changed.keys()) {
       if (hasUnsupportedPathCharacters(path)) {
         return { outcome: "error", reason: "unsupported-path-characters" };
@@ -1249,11 +1263,13 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
     stdout: string,
     changed: Map<string, LaneDiffChangedPath>,
     worktreeDeleted: Set<string>,
-  ): void {
+  ): boolean {
+    if (stdout !== "" && !stdout.endsWith("\0")) return false;
     const fields = stdout.split("\0");
     for (let index = 0; index < fields.length; index += 1) {
       const entry = fields[index];
-      if (entry.length < 4) continue;
+      if (entry === "") continue;
+      if (entry.length < 4) return false;
       const x = entry[0];
       const y = entry[1];
       const path = entry.slice(3);
@@ -1264,9 +1280,8 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
       if (x === "R" || x === "C" || y === "R" || y === "C") {
         const original = fields[index + 1] ?? "";
         index += 1;
-        if (original !== "") {
-          changed.set(original, { path: original, status: "deleted" });
-        }
+        if (original === "") return false;
+        changed.set(original, { path: original, status: "deleted" });
         changed.set(path, { path, status: "added" });
         continue;
       }
@@ -1275,6 +1290,7 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
         x === "D" ? "deleted" : x === "A" || y === "A" ? "added" : "modified";
       changed.set(path, { path, status });
     }
+    return true;
   }
 
   /**
@@ -1287,7 +1303,8 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
   private collectNameStatusEntries(
     stdout: string,
     changed: Map<string, LaneDiffChangedPath>,
-  ): void {
+  ): boolean {
+    if (stdout !== "" && !stdout.endsWith("\0")) return false;
     const fields = stdout.split("\0");
     for (let index = 0; index < fields.length; index += 1) {
       const statusField = fields[index];
@@ -1295,13 +1312,12 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
       const x = statusField[0];
       const path = fields[index + 1] ?? "";
       index += 1;
-      if (path === "") continue;
+      if (path === "") return false;
       if (x === "C") {
         const copied = fields[index + 1] ?? "";
         index += 1;
-        if (copied !== "") {
-          changed.set(copied, { path: copied, status: "added" });
-        }
+        if (copied === "") return false;
+        changed.set(copied, { path: copied, status: "added" });
       }
       const status: LaneDiffFileStatus =
         x === "A" ? "added" : x === "D" ? "deleted" : "modified";
@@ -1309,6 +1325,7 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
         changed.set(path, { path, status });
       }
     }
+    return true;
   }
 }
 

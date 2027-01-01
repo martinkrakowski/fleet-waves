@@ -1217,3 +1217,250 @@ describe("LaneDiffCheckAdapter", () => {
     });
   });
 });
+
+describe("LaneDiffCheckAdapter truncated output", () => {
+  type StrategyOptions = ConstructorParameters<typeof LaneDiffCheckAdapter>[1];
+  const strategies: readonly { label: string; options: StrategyOptions }[] = [
+    { label: "batched", options: undefined },
+    { label: "per-call", options: PER_CALL },
+  ];
+  type Stream = "status" | "name-status" | "cached-name-status";
+  const tags: Readonly<Record<Stream, string>> = {
+    status: "ST",
+    "name-status": "NS",
+    "cached-name-status": "CN",
+  };
+
+  function changesDirtyRepo(): string {
+    const repo = makeRepo();
+    writeFileSync(join(repo, "packages/x/src/a.ts"), "export const a = 2;\n");
+    return repo;
+  }
+
+  function rewriteBatchTag(
+    stdout: string,
+    tag: string,
+    rewrite: (payload: string) => string,
+  ): { stdout: string; applied: boolean } {
+    let applied = false;
+    const lines = stdout.split("\n").map((line) => {
+      if (!line.startsWith(`${tag} `)) return line;
+      const parts = line.split(" ");
+      const decoded = Buffer.from(parts[4] ?? "", "base64").toString("utf8");
+      const next = Buffer.from(rewrite(decoded), "utf8");
+      parts[3] = String(next.length);
+      parts[4] = next.toString("base64");
+      applied = true;
+      return parts.join(" ");
+    });
+    return { stdout: applied ? lines.join("\n") : stdout, applied };
+  }
+
+  function cutAdapter(
+    options: StrategyOptions,
+    stream: Stream,
+    rewrite: (payload: string) => string,
+  ): { adapter: LaneDiffCheckAdapter; state: { cut: boolean } } {
+    const local = new LocalExecutor();
+    const state = { cut: false };
+    const matchesPerCall = (argv: readonly string[]): boolean => {
+      if (stream === "status") {
+        return argv.includes("status") && argv.includes("--porcelain=v1");
+      }
+      if (!argv.includes("diff") || !argv.includes("--name-status")) return false;
+      return stream === "cached-name-status"
+        ? argv.includes("--cached")
+        : !argv.includes("--cached");
+    };
+    const executor = {
+      async run(argv: readonly string[], runOptions?: Parameters<LocalExecutor["run"]>[1]) {
+        const outcome = await local.run(argv, runOptions);
+        if (options === undefined) {
+          if (argv[0] !== "sh" || argv[1] !== "-c") return outcome;
+          const next = rewriteBatchTag(outcome.stdout, tags[stream], rewrite);
+          if (next.applied) state.cut = true;
+          return { ...outcome, stdout: next.stdout };
+        }
+        if (!matchesPerCall(argv)) return outcome;
+        const stdout = rewrite(outcome.stdout);
+        if (stdout !== outcome.stdout) state.cut = true;
+        return { ...outcome, stdout };
+      },
+    };
+    return { adapter: new LaneDiffCheckAdapter(executor, options), state };
+  }
+
+  it("returns an error when name-status output is not NUL-terminated", async () => {
+    for (const { options } of strategies) {
+      const repo = changesDirtyRepo();
+      const { adapter: cut, state } = cutAdapter(options, "name-status", (payload) =>
+        payload.endsWith("\0") ? payload.slice(0, -1) : payload,
+      );
+      const result = await cut.checkLaneDiff({
+        worktreePath: repo,
+        baseCommit: base(repo),
+        allowedPathPrefixes: PREFIXES,
+      });
+      expect(state.cut).toBe(true);
+      expect(result).toEqual({ outcome: "error", reason: "truncated-name-status" });
+    }
+  });
+
+  it("returns an error when a name-status record is missing its path", async () => {
+    for (const { options } of strategies) {
+      const repo = changesDirtyRepo();
+      const { adapter: cut, state } = cutAdapter(options, "name-status", (payload) => {
+        const withoutTrailing = payload.endsWith("\0")
+          ? payload.slice(0, -1)
+          : payload;
+        const separator = withoutTrailing.indexOf("\0");
+        return `${separator < 0 ? withoutTrailing : withoutTrailing.slice(0, separator)}\0`;
+      });
+      const result = await cut.checkLaneDiff({
+        worktreePath: repo,
+        baseCommit: base(repo),
+        allowedPathPrefixes: PREFIXES,
+      });
+      expect(state.cut).toBe(true);
+      expect(result).toEqual({ outcome: "error", reason: "truncated-name-status" });
+    }
+  });
+
+  it("returns an error when a copy record is missing its destination", async () => {
+    for (const { options } of strategies) {
+      const repo = changesDirtyRepo();
+      const { adapter: cut, state } = cutAdapter(options, "name-status", (payload) => {
+        const fields = payload.split("\0");
+        return `C100\0${fields[1] ?? ""}\0`;
+      });
+      const result = await cut.checkLaneDiff({
+        worktreePath: repo,
+        baseCommit: base(repo),
+        allowedPathPrefixes: PREFIXES,
+      });
+      expect(state.cut).toBe(true);
+      expect(result).toEqual({ outcome: "error", reason: "truncated-name-status" });
+    }
+  });
+
+  it("returns an error when the status list is cut off", async () => {
+    for (const { options } of strategies) {
+      const repo = changesDirtyRepo();
+      const { adapter: cut, state } = cutAdapter(options, "status", (payload) =>
+        payload.endsWith("\0") ? payload.slice(0, -1) : payload,
+      );
+      const result = await cut.checkLaneDiff({
+        worktreePath: repo,
+        baseCommit: base(repo),
+        allowedPathPrefixes: PREFIXES,
+      });
+      expect(state.cut).toBe(true);
+      expect(result).toEqual({ outcome: "error", reason: "truncated-status" });
+    }
+  });
+
+  it("returns an error when a status record is shorter than four characters", async () => {
+    for (const { options } of strategies) {
+      const repo = changesDirtyRepo();
+      const { adapter: cut, state } = cutAdapter(options, "status", (payload) => {
+        const entry = payload.split("\0")[0] ?? "";
+        return `${entry.slice(0, 2)}\0`;
+      });
+      const result = await cut.checkLaneDiff({
+        worktreePath: repo,
+        baseCommit: base(repo),
+        allowedPathPrefixes: PREFIXES,
+      });
+      expect(state.cut).toBe(true);
+      expect(result).toEqual({ outcome: "error", reason: "truncated-status" });
+    }
+  });
+
+  it("returns an error when a rename or copy status record is missing its original path", async () => {
+    for (const { options } of strategies) {
+      for (const marker of ["R ", "C "]) {
+        const repo = changesDirtyRepo();
+        const { adapter: cut, state } = cutAdapter(options, "status", (payload) => {
+          const entry = payload.split("\0")[0] ?? "";
+          return `${marker}${entry.slice(3)}\0`;
+        });
+        const result = await cut.checkLaneDiff({
+          worktreePath: repo,
+          baseCommit: base(repo),
+          allowedPathPrefixes: PREFIXES,
+        });
+        expect(state.cut).toBe(true);
+        expect(result).toEqual({ outcome: "error", reason: "truncated-status" });
+      }
+    }
+  });
+
+  it("returns an error when the name list of a commit in the range is cut off", async () => {
+    const repo = makeRepo();
+    writeFileSync(join(repo, "packages/x/src/a.ts"), "export const a = 2;\n");
+    git(repo, "add", "packages/x/src/a.ts");
+    git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "change");
+    const headCommit = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: repo,
+      encoding: "utf8",
+    }).trim();
+    const local = new LocalExecutor();
+    let cut = false;
+    const executor = {
+      async run(argv: readonly string[], runOptions?: Parameters<LocalExecutor["run"]>[1]) {
+        const outcome = await local.run(argv, runOptions);
+        if (!argv.includes("diff") || !argv.includes("--name-status")) return outcome;
+        const stdout = outcome.stdout.endsWith("\0")
+          ? outcome.stdout.slice(0, -1)
+          : outcome.stdout;
+        if (stdout !== outcome.stdout) cut = true;
+        return { ...outcome, stdout };
+      },
+    };
+    const result = await new LaneDiffCheckAdapter(executor).checkLaneDiffCommitRange({
+      worktreePath: repo,
+      baseCommit: base(repo),
+      headCommit,
+      allowedPathPrefixes: PREFIXES,
+    });
+    expect(cut).toBe(true);
+    expect(result).toEqual({ outcome: "error", reason: "truncated-name-status" });
+  });
+
+  it("gives the same answer for a complete list as before", async () => {
+    for (const { options } of strategies) {
+      const untouched = makeRepo();
+      const cleanResult = await new LaneDiffCheckAdapter(
+        new LocalExecutor(),
+        options,
+      ).checkLaneDiff({
+        worktreePath: untouched,
+        baseCommit: base(untouched),
+        allowedPathPrefixes: PREFIXES,
+      });
+      expect(cleanResult).toEqual({ outcome: "clean" });
+
+      const repo = makeRepo();
+      writeFileSync(join(repo, "packages/x/src/a.ts"), `const t = "${tok}";\n`);
+      git(repo, "add", "packages/x/src/a.ts");
+      git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "change");
+      writeFileSync(join(repo, "packages/x/src/b.ts"), `const t = "${tok}";\n`);
+      const result = await new LaneDiffCheckAdapter(
+        new LocalExecutor(),
+        options,
+      ).checkLaneDiff({
+        worktreePath: repo,
+        baseCommit: base(repo),
+        allowedPathPrefixes: PREFIXES,
+      });
+      if (result.outcome !== "findings")
+        throw new Error(`expected findings, got ${result.outcome}`);
+      expect(
+        [...result.findings].sort((left, right) => left.path.localeCompare(right.path)),
+      ).toEqual([
+        { path: "packages/x/src/a.ts", line: 1, rule: "secret-pattern:github-token" },
+        { path: "packages/x/src/b.ts", line: 1, rule: "secret-pattern:github-token" },
+      ]);
+    }
+  });
+});
