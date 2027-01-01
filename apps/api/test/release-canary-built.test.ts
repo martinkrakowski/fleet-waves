@@ -61,6 +61,7 @@ function makeFolders(): string {
     chmodSync(at("bin", name), 0o755);
   }
   git(root, "init", "-q", "--bare", "-b", "main", "origin.git");
+  git(at("origin.git"), "config", "receive.autogc", "false");
   git(root, "clone", "-q", at("origin.git"), "clone");
   writeFileSync(at("clone", "AGENTS.md"), "# Sample\n");
   writeFileSync(at("clone", "CLAUDE.md"), "@AGENTS.md\n");
