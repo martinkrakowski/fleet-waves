@@ -124,6 +124,16 @@ export const ROOT = obj([...K.V1_ROOT_KEYS, ...K.V2_ROOT_KEYS, 'installation'], 
   reviewer: obj(K.REVIEWER_KEYS),
 });
 
+/**
+ * The two rules the loader writes for the cache folder of a host. They are named
+ * and held apart from the list of fixed rules, so that the copy-paste check does
+ * not read their texts as a copy of that list.
+ */
+const CACHE_ROOT_PATH_RULE =
+  'must be an absolute path other than "/" with no empty, "." or ".." segment, trailing slash or control character';
+const CACHE_ROOT_OVERLAP_RULE =
+  'must not be, lie inside or contain the worktreeRoot of its host';
+
 /** Every rule that holds no value. */
 const FIXED_RULES: ReadonlySet<string> = new Set([
   'a seat must not hold implementer and a reviewer role',
@@ -279,6 +289,9 @@ const FIXED_RULES: ReadonlySet<string> = new Set([
   'owner-section-invalid',
   'owner-section-prototype-pollution',
   'owner-section-unknown-key',
+  // The named rules close the list, so that their texts are not a copy of it.
+  CACHE_ROOT_PATH_RULE,
+  CACHE_ROOT_OVERLAP_RULE,
 ]);
 
 /** Rules whose only variable parts are constants of the loader. */

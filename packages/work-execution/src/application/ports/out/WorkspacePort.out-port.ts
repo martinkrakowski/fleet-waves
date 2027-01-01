@@ -212,6 +212,34 @@ export type ResolveBaseTipResult =
       readonly keys: readonly string[];
     };
 
+/** The request to read the forge's merge commit of one pull request into the clone. */
+export interface ReadPullRequestMergeRequest {
+  /** The project profile's clone on the reserved host (absolute, normalised). */
+  readonly clonePath: string;
+  readonly pullRequestNumber: number;
+  /** The head the checks failed at (40 lowercase hex). */
+  readonly headCommit: string;
+  /** Routes the executor to the reserved host. */
+  readonly recordedHost: AttemptRunnerRecord;
+  /** The project's repository address; the clone's `origin` URL must name it. */
+  readonly expectedRepository: string;
+}
+
+export type ReadPullRequestMergeResult =
+  /** The merge commit is in the clone. Without changed paths the head already contains the base branch. */
+  | {
+      readonly outcome: 'read';
+      readonly mergeCommit: string;
+      readonly baseCommit: string;
+      readonly changedPaths: readonly string[];
+    }
+  /** The forge holds no merge commit for the pull request. */
+  | { readonly outcome: 'missing' }
+  /** The merge commit belongs to another head than the asked one. */
+  | { readonly outcome: 'other-head' }
+  /** Something did not answer, refused or answered unreadably: nothing is known. */
+  | { readonly outcome: 'unknown' };
+
 /**
  * BASE1b: the request to refresh one lane branch from `origin/main`: the lane's
  * own commits (`oldBaseCommit..headCommit`) are replayed onto the fetched tip of
@@ -830,6 +858,13 @@ export interface WorkspacePort {
    * on the forge is `missing`, never a fallback to `main`.
    */
   resolveBaseTip?(request: ResolveBaseTipRequest): Promise<ResolveBaseTipResult>;
+
+  /**
+   * Fetch the forge's merge commit of a pull request (base branch and head) into the clone, so that every lane of the
+   * clone can read it, and answer its base parent and the files it adds to the head. Writes objects only: no ref, no
+   * index and no file changes, and nothing runs in the lane's folder.
+   */
+  readPullRequestMerge?(request: ReadPullRequestMergeRequest): Promise<ReadPullRequestMergeResult>;
 
   /**
    * BASE1b: replay the lane's commits onto the fetched tip of `origin/main`

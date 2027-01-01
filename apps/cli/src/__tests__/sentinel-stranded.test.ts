@@ -1,10 +1,11 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { ConductorHaltAdapter, InvariantSnapshotAdapter, WorkOrderRepositoryAdapter, deadWaitOf, type WorkOrderRecord } from '@fleet/work-execution';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { createFleetCliRuntime } from '../composition.js';
 import { composeSentinelRun, readStrandedWorkOrders, type StrandedWorkOrdersDeps } from '../sentinel.js';
 
 // The real rule, wrapped so a test can count the records it is given.
@@ -44,6 +45,8 @@ interface DepsOptions {
   /** The halt state a new start reads, and the last pass a credit block stopped. */
   readonly halt?: unknown;
   readonly blockedAtIso?: string;
+  /** The open notices of a refused start. */
+  readonly refused?: () => Promise<unknown>;
 }
 
 const haltState = (halted: boolean, changedAtIso: string): unknown => ({
@@ -58,6 +61,7 @@ function deps(orders: readonly unknown[], options: DepsOptions = {}): StrandedWo
     heldOrderRepo: {
       listHeldWorkOrders: async () => options.held ?? { outcome: 'ok', records: [] },
     } as never,
+    attentionRepo: { list: options.refused ?? (async () => []) } as never,
     halt: {
       readForStart: async () => options.halt ?? { state: 'clear', record: null },
       lastCreditBlockIso: async () => options.blockedAtIso ?? null,
@@ -85,6 +89,28 @@ describe('readStrandedWorkOrders', () => {
     expect(await readStrandedWorkOrders(deps([merged, waiting]))).toEqual([
       { workOrderId: 'wo-next', code: 'never-started', sinceIso: minutesAgo(20) },
     ]);
+  });
+
+  const notice = (workOrderId: unknown, lastRaisedAtIso: unknown): unknown => ({ revision: 1, item: { workOrderId, lastRaisedAtIso } });
+
+  it('reports an order whose start was refused from the refusal on, also while halted', async () => {
+    const orders = [order('wo-refused'), order('wo-idle')];
+    const refused = async () => [notice('wo-refused', minutesAgo(3)), notice('wo-gone', minutesAgo(9))];
+    expect(await readStrandedWorkOrders(deps(orders, { refused, halt: haltState(true, minutesAgo(1)) }))).toEqual([
+      { workOrderId: 'wo-refused', code: 'start-refused', sinceIso: minutesAgo(3) },
+      { workOrderId: 'wo-idle', code: 'never-started', sinceIso: NOW },
+    ]);
+    // A run took the order, or its prerequisite is dead: the refusal no longer decides.
+    expect(await readStrandedWorkOrders(deps([order('wo-refused')], { refused, runs: new Set(['wo-refused']) }))).toEqual([]);
+    const stopped = order('wo-blocker', { state: 'stopped' });
+    const dead = order('wo-refused', { prerequisiteWorkOrderIds: ['wo-blocker'] });
+    expect(await readStrandedWorkOrders(deps([stopped, dead], { refused }))).toMatchObject([{ code: 'dead-prerequisite' }]);
+  });
+
+  it('is unavailable when the notices of refused starts are not readable', async () => {
+    for (const rows of [null, [null], [{}], [notice(7, NOW)], [notice('wo-a', 'yesterday')]]) {
+      expect(await readStrandedWorkOrders(deps([order('wo-a')], { refused: async () => rows }))).toBeNull();
+    }
   });
 
   it('counts the wait from the last prerequisite that changed', async () => {
@@ -294,6 +320,27 @@ describe('readStrandedWorkOrders', () => {
       expect(await composed()).toEqual([row(minutesAgo(30))]);
     } finally {
       read.mockRestore();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it('reads the notices of refused starts in a composed pass, and never writes to a file it cannot read', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'sentinel-stranded-'));
+    try {
+      await new WorkOrderRepositoryAdapter({ stateDir }).saveWorkOrder(order('wo-refused', { updatedAtIso: minutesAgo(1) }) as unknown as WorkOrderRecord);
+      const body = { projectId: 'proj-1', kind: 'start-refused', subject: { kind: 'work-order', ref: 'wo-refused' }, workOrderId: 'wo-refused', summary: 'refused' };
+      await createFleetCliRuntime({ stateDir }).coordination.recordAttentionItem.recordAttentionItem(body, 'conductor');
+      const env = { FLEET_SENTINEL_DRIVER_UNIT: 'fleet-v2-sentinel-test.service', FLEET_SENTINEL_WORKTREE_CLONE: tmpdir(), FLEET_SENTINEL_WORKTREE_LIMIT: '10' };
+      const inv24 = async (): Promise<unknown> => {
+        const pass = await composeSentinelRun({ stateDir, now: () => NOW, env })({ nowIso: NOW, deadlineMs: 20_000 });
+        return pass.outcome === 'ok' ? pass.results.find((entry) => entry.id === 'INV24') : pass;
+      };
+      expect(await inv24()).toMatchObject({ verdict: 'fail', evidence: ['stranded=1', 'thresholdMin=60', 'wo-refused=start-refused'] });
+      writeFileSync(join(stateDir, 'attention-items.json'), '{');
+      expect(await inv24()).toMatchObject({ verdict: 'unknown' });
+      expect(readFileSync(join(stateDir, 'attention-items.json'), 'utf8')).toBe('{');
+      expect(existsSync(join(stateDir, 'quarantine'))).toBe(false);
+    } finally {
       rmSync(stateDir, { recursive: true, force: true });
     }
   }, 60_000);

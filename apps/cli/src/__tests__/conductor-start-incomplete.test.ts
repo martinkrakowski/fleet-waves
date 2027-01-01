@@ -7,7 +7,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { resolveConductorPolicy, type FleetInstallation, type ForgeSectionV2 } from '@fleet/installation';
 import type { StartLaneRunResult } from '@fleet/work-execution';
@@ -482,5 +482,21 @@ describe('conductor start incomplete ledger (AD-2)', () => {
 
     expect(out.summaries).toHaveLength(1);
     expect(out.summaries[0]).toContain('slot 2');
+  });
+});
+
+describe('conductor start refused for its brief', () => {
+  it('leaves one notice at the work order, and prints one line when it cannot', async () => {
+    const dir = tempStateDir();
+    const briefPath = join(dir, BRIEF_FILE);
+    writeFileSync(briefPath, JSON.stringify({ ...briefFixture(), prNotes: undefined }), 'utf8');
+    const runtime = runtimeOf(dir);
+    vi.spyOn(runtime.conductor.profileRead, 'readProjectProfile').mockResolvedValue({ repository: 'repo-example-1' } as never);
+    const start = () => runStart(runtime, dir, ['--brief-request', briefPath, '--tier', '2'], fakeDriver({ outcome: 'refused', reason: 'pr-notes-missing' }));
+    expect(await start()).toMatchObject({ code: 1, stderr: [] });
+    const { items } = await runtime.coordination.listAttentionItems.listAttentionItems({ kind: 'start-refused' });
+    expect(items).toMatchObject([{ item: { state: 'open', workOrderId: 'wo-example-1', subject: { kind: 'work-order', ref: 'wo-example-1' } } }]);
+    vi.spyOn(runtime.coordination.listAttentionItems, 'listAttentionItems').mockRejectedValue(new Error('example store failure'));
+    expect(await start()).toMatchObject({ code: 1, stderr: ['start-refusal-unrecorded\n'] });
   });
 });

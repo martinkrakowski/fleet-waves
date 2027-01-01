@@ -13,7 +13,7 @@ import { canAnswerQuestion } from "../../../lib/api/question-answers";
 import type { QuestionView } from "../map-question";
 import {
   answerDialogCopy,
-  createAnswerFlow,
+  answerFlowFor,
   type AnswerFlowState,
 } from "./question-answer-flow";
 import styles from "../questions.module.css";
@@ -23,7 +23,14 @@ const MAX_FIELD_LENGTH = 1365;
 
 export function QuestionAnswerControls({ question }: { question: QuestionView }) {
   const router = useRouter();
-  const [flow] = useState(() => createAnswerFlow());
+  const [heldFlow, setHeldFlow] = useState(() => answerFlowFor(question));
+  const [heldForId, setHeldForId] = useState(() => question.questionId);
+  const flow =
+    heldForId === question.questionId ? heldFlow : answerFlowFor(question);
+  if (heldForId !== question.questionId) {
+    setHeldFlow(flow);
+    setHeldForId(question.questionId);
+  }
   const [state, setState] = useState<AnswerFlowState>(() => flow.state);
   const [optionId, setOptionId] = useState("");
   const [text, setText] = useState("");
@@ -33,6 +40,8 @@ export function QuestionAnswerControls({ question }: { question: QuestionView })
     flow.sync(question);
     setState(flow.state);
   }, [flow, question]);
+
+  useEffect(() => flow.subscribe(() => setState(flow.state)), [flow]);
 
   useEffect(() => {
     setOptionId("");
@@ -45,7 +54,15 @@ export function QuestionAnswerControls({ question }: { question: QuestionView })
   }
 
   const blocked = state.busy || state.locked;
+  const recommendationMissing = !question.options.some(
+    (option) => option.id === question.recommendation.optionId,
+  );
   const answerBlank = optionId.trim().length === 0 && text.trim().length === 0;
+  let status: string | null = state.message;
+  if (recommendationMissing) {
+    const missing = "The recommended option is not in the list.";
+    status = status === null ? missing : `${status} ${missing}`;
+  }
   const copy =
     state.open && state.question !== null && state.action !== null
       ? answerDialogCopy(
@@ -59,6 +76,9 @@ export function QuestionAnswerControls({ question }: { question: QuestionView })
   const reasonId = `question-answer-reason-${question.questionId}`;
 
   function openDialog(action: Parameters<typeof flow.open>[1]): void {
+    if (action.shape === "accept" && recommendationMissing) {
+      return;
+    }
     flow.open(question, action);
     setState(flow.state);
   }
@@ -85,7 +105,7 @@ export function QuestionAnswerControls({ question }: { question: QuestionView })
         <Button
           variant="outline"
           size="sm"
-          disabled={blocked}
+          disabled={blocked || recommendationMissing}
           onClick={() => openDialog({ shape: "accept" })}
         >
           Accept recommendation
@@ -179,7 +199,7 @@ export function QuestionAnswerControls({ question }: { question: QuestionView })
           ))}
         </AlertBox>
       ) : null}
-      {state.message === null ? null : <p role="status">{state.message}</p>}
+      {status === null ? null : <p role="status">{status}</p>}
     </div>
   );
 }

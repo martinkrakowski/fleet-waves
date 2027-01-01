@@ -3,11 +3,15 @@
   "extends": ["//"],
   "tasks": {
     "test": {
+      "dependsOn": ["$TURBO_EXTENDS$", "@fleet/hostd-protocol#build", "@fleet/shared#build"],
       "inputs": [
         "$TURBO_EXTENDS$",
+        "$TURBO_ROOT$/packages/*/tsconfig.json",
+        "$TURBO_ROOT$/packages/work-execution/package.json",
         "$TURBO_ROOT$/packages/work-execution/src/infrastructure/adapters/BaseTestRun.helper.ts",
-        "$TURBO_ROOT$/packages/work-execution/src/infrastructure/adapters/HostTestProof.helper.ts",
-        "$TURBO_ROOT$/packages/shared/src/**"
+        "$TURBO_ROOT$/packages/work-execution/src/infrastructure/adapters/GateSlotBudget.helper.ts",
+        "$TURBO_ROOT$/packages/work-execution/src/infrastructure/adapters/GitClonePinning.helper.ts",
+        "$TURBO_ROOT$/packages/work-execution/src/infrastructure/adapters/HostTestProof.helper.ts"
       ]
     }
   }
