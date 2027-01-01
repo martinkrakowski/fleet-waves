@@ -355,6 +355,11 @@ export interface AdvanceLaneRunDependencies {
    */
   readonly acceptanceBaseUpdate?: Pick<WorkspacePort, 'refreshFromMain' | 'resolveBaseTip'>;
   /**
+   * When it is present, the brief of a fix round that a CI failure opened names the merged tree the checks ran on;
+   * absent means off. The brief only gains a section: no tree, head or base changes.
+   */
+  readonly pullRequestMerge?: Pick<WorkspacePort, 'readPullRequestMerge'>;
+  /**
    * CB17: the free seat ids the run's project may not use (`allowFreeSeats` is not true). The seat
    * fact, the escalation seat and the next-seat advance skip them as they skip an unhealthy seat.
    * Absent: nothing is barred here and the dispatch check is the only guard.
