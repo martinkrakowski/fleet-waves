@@ -132,6 +132,7 @@ describe('bundleWorktreeHead against real git', () => {
       await r.git(['update-ref', 'refs/remotes/origin/main', base]);
       const origin = path.join(r.root, 'origin.git');
       await r.git(['init', '-q', '--bare', origin]);
+      await r.git(['-C', origin, 'config', 'receive.autogc', 'false']);
       await r.git(['push', '-q', origin, `${base}:refs/heads/main`]);
       return { ...r, base, origin };
     }
