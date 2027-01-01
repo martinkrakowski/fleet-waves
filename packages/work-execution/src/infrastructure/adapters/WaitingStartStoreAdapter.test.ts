@@ -79,6 +79,14 @@ afterEach(async () => {
   await fs.rm(stateDir, { recursive: true, force: true });
 });
 
+/** Leaves out every flush to the disk until the test ends; files are still written, renamed and locked for real. */
+async function leaveOutDiskFlush(): Promise<void> {
+  const handle = await fs.open(path.join(stateDir, 'flush-probe'), 'w');
+  const methods = Object.getPrototypeOf(handle) as typeof handle;
+  await handle.close();
+  vi.spyOn(methods, 'sync').mockResolvedValue(undefined);
+}
+
 const listFile = (): string => path.join(stateDir, 'waiting-starts.json');
 const payloadName = (id: string, text: string = PAYLOAD): string => `${id}.${sha(text)}.request.json`;
 const payloadFile = (id: string, text: string = PAYLOAD): string =>
@@ -521,6 +529,10 @@ describe('WaitingStartStoreAdapter', () => {
   });
 
   it('keeps every record when releases race', async () => {
+    // Each release flushes four times while it holds the lock, and the others wait at most ten seconds for it.
+    // On a stalled disk the last one rightly answers `unavailable`, so the race must not depend on the disk.
+    await leaveOutDiskFlush();
+
     const results = await Promise.all([1, 2, 3, 4, 5].map((n) => store.release(makeRecord(n), PAYLOAD)));
 
     expect(results.map((result) => result.outcome)).toEqual(Array(5).fill('released'));
