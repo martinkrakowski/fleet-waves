@@ -5,6 +5,7 @@ import { loadInstallation, resolveConductorPolicy, type FleetInstallation } from
 import {
   LocalExecutor,
   SyncWatchLogsUseCase,
+  WatchLogWriterAdapter,
   type AttemptRecord,
   type LaneRunRecord,
   type ReapLaneWorktreesRequest,
@@ -14,7 +15,6 @@ import {
   type SyncWatchLogsRequest,
   type SyncWatchLogsResult,
   type WatchLogSourcePort,
-  type WatchLogWriterPort,
 } from '@fleet/work-execution';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
@@ -509,11 +509,9 @@ describe('conductor watch logs', () => {
       },
       sizeOf: async () => ({ outcome: 'none' }),
     };
-    const writer: WatchLogWriterPort = {
-      append: vi.fn(async () => ({ outcome: 'appended' as const, bytes: 5 })),
-      size: vi.fn(async () => ({ outcome: 'absent' as const })),
-      removeForRun: vi.fn(async () => ({ outcome: 'absent' as const })),
-    };
+    // Real files: an offset is kept only while the log still holds what was written.
+    const rootDir = join(mkdtempSync(join(tmpdir(), 'fleet-watch-logs-offsets-')), 'watch-logs');
+    const writer = new WatchLogWriterAdapter({ rootDir });
     let missing = false;
     const runtime = runtimeWith({
       get: vi.fn(async () => missing ? null : runRecord(RUN_IDS[0]!)),
@@ -529,6 +527,7 @@ describe('conductor watch logs', () => {
     controller.start(passOf([RUN_IDS[0]!]));
     await controller.whenIdle();
     expect(offsets).toEqual([0, 5]);
+    expect(readFileSync(join(rootDir, `${RUN_IDS[0]!}.log`), 'utf8')).toBe('line\nline\n');
     expect(JSON.parse(lines[1]!)).toMatchObject({ watchLogs: { missing: 1, errors: 0 } });
 
     const attemptSync = { syncWatchLogs: vi.fn(async () => counters()) };
@@ -589,12 +588,12 @@ describe('conductor watch logs', () => {
       const sync = { syncWatchLogs: vi.fn(async (_request: SyncWatchLogsRequest) => counters()) };
       const { controller, lines } = controllerWith(runtimeWith({ get }), sync);
       controller.start(passOf([RUN_IDS[0]!, RUN_IDS[1]!]));
-      await vi.advanceTimersByTimeAsync(9_999);
+      await vi.advanceTimersByTimeAsync(2_999);
       controller.start(passOf([RUN_IDS[2]!]));
       expect(get).toHaveBeenCalledTimes(1);
       await vi.advanceTimersByTimeAsync(1);
       await controller.whenIdle();
-      expect(JSON.parse(lines[0]!)).toMatchObject({ watchLogs: { skippedByDeadline: 1, overlapped: 1, errors: 0 } });
+      expect(JSON.parse(lines[0]!)).toMatchObject({ watchLogs: { missing: 1, skippedByDeadline: 0, overlapped: 1, errors: 0 } });
       controller.start(passOf([RUN_IDS[2]!]));
       await controller.whenIdle();
       // The late answer neither copies nor reads on.
@@ -624,7 +623,7 @@ describe('conductor watch logs', () => {
       await vi.advanceTimersByTimeAsync(10_000);
       await controller.whenIdle();
 
-      for (let index = 0; index < 3; index += 1) {
+      for (let index = 0; index < 2; index += 1) {
         controller.start(passOf([RUN_IDS[0]!]));
         await controller.whenIdle();
       }
@@ -935,9 +934,9 @@ describe('conductor watch logs over several passes', () => {
     { name: 'throws', first: { error: true }, passes: [{ copied: null, counted: { errors: 1 } }, { copied: [X, Y], counted: {} }, { copied: [X, Y], counted: {} }] },
     ...([['comes late', ok], ['is null and late', { value: null }], ['throws late', { error: true }]] as const).map(([name, late]) => ({
       name, first: 'held' as const, late,
-      passes: [{ copied: null, counted: { skippedByDeadline: 1 } }, { copied: null, counted: { missing: 1 } }, { copied: [X, Y], counted: {} }],
+      passes: [{ copied: null, counted: { missing: 1 } }, { copied: null, counted: { missing: 1 } }, { copied: [X, Y], counted: {} }],
     })),
-    { name: 'never comes', first: 'held', passes: [{ copied: null, counted: { skippedByDeadline: 1 } }, { copied: null, counted: { missing: 1 } }, { copied: null, counted: { missing: 1 } }] },
+    { name: 'never comes', first: 'held', passes: [{ copied: null, counted: { missing: 1 } }, { copied: null, counted: { missing: 1 } }, { copied: null, counted: { missing: 1 } }] },
   ])('reads on in the next two passes when a record $name', async ({ first, late, passes }) => {
     const held = heldAnswer<LaneRunRecord | null>();
     const { get, pass } = passesOver(async (runId) => runRecord(runId));
@@ -954,9 +953,9 @@ describe('conductor watch logs over several passes', () => {
   ])('copies the other runs after three skipped steps when a record always %s', async (_name, read, timedOut) => {
     const { get, pass } = passesOver(async (runId) => (runId === X ? read() : runRecord(runId)));
     for (let index = 0; index < timedOut; index += 1) {
-      expect(await pass([X, Y], 10_000)).toEqual({ copied: null, counted: { skippedByDeadline: 1 } });
+      expect(await pass([X, Y], 10_000)).toEqual({ copied: null, counted: { missing: 1 } });
     }
-    for (let index = 0; index < 3; index += 1) expect((await pass([X, Y])).copied).toBeNull();
+    for (let index = timedOut; index < 3; index += 1) expect((await pass([X, Y])).copied).toBeNull();
     expect((await pass([X, Y])).copied).toEqual([Y]);
     expect((await pass([Y, X])).copied).toEqual([Y]);
     if (timedOut === 1) expect(get.mock.calls.filter(([runId]) => runId === X)).toHaveLength(1);
@@ -970,11 +969,44 @@ describe('conductor watch logs over several passes', () => {
     const { get, pass } = passesOver(async (runId) => (runId === X ? null : runRecord(runId)));
     get.mockImplementationOnce(() => held.promise);
     await pass([X, Y], 10_000);
-    for (let index = 0; index < 2; index += 1) expect((await pass([X, Y])).copied).toBeNull();
+    for (let index = 0; index < 1; index += 1) expect((await pass([X, Y])).copied).toBeNull();
     await held.give(late);
     // Neither set back nor counted up: this is the third skipped step, the next one copies.
     expect((await pass([X, Y])).copied).toBeNull();
     expect((await pass([X, Y])).copied).toEqual([Y]);
+  });
+  it('copies the other runs when every read of one run takes longer than the whole list may take', async () => {
+    const { get, pass } = passesOver((runId) =>
+      runId === X
+        ? new Promise<LaneRunRecord | null>((resolve) => {
+            setTimeout(() => resolve(runRecord(X)), 12_000);
+          })
+        : Promise.resolve(runRecord(runId)),
+    );
+    const expected = [
+      { copied: null, counted: { missing: 1 } },
+      { copied: null, counted: { missing: 1 } },
+      { copied: null, counted: { missing: 1 } },
+      { copied: [Y], counted: { missing: 1 } },
+      { copied: [Y], counted: { missing: 1 } },
+    ];
+    for (const row of expected) expect(await pass([X, Y], 60_000)).toEqual(row);
+    expect(get.mock.calls.filter(([runId]) => runId === X)).toHaveLength(5);
+  });
+  it('copies every run again once the slow run answers in time', async () => {
+    let slow = true;
+    const { pass } = passesOver((runId) =>
+      slow && runId === X
+        ? new Promise<LaneRunRecord | null>((resolve) => {
+            setTimeout(() => resolve(runRecord(X)), 12_000);
+          })
+        : Promise.resolve(runRecord(runId)),
+    );
+    for (let index = 0; index < 4; index += 1) {
+      expect(await pass([X, Y], 60_000)).toEqual({ copied: index < 3 ? null : [Y], counted: { missing: 1 } });
+    }
+    slow = false;
+    expect(await pass([X, Y])).toEqual({ copied: [X, Y], counted: {} });
   });
   it('starts no further read while three are open and reads again when one of them ends', async () => {
     const held = heldAnswer<LaneRunRecord | null>();

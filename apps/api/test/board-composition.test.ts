@@ -10,6 +10,7 @@ import {
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
   LANE_RUN_JOURNAL_ENTRY_VERSION,
+  ReadBoardLaneUseCase,
   ReadWorkBoardUseCase,
   ForgeObservationRepositoryAdapter,
   STORE_FILE_MAX_BYTES,
@@ -247,6 +248,10 @@ describe("read-only board composition", () => {
 
   function board(): ReadWorkBoardUseCase {
     return workComposition().readWorkBoard;
+  }
+
+  function lane(): ReadBoardLaneUseCase {
+    return workComposition().readBoardLane;
   }
 
   function readingOf(boardResult: WorkBoard, source: string): WorkBoard["sources"][number] {
@@ -856,6 +861,58 @@ describe("read-only board composition", () => {
       expect(card.stepText ?? "").toContain("collecting");
       expect(card.stepText ?? "").not.toContain("running");
     }
+  });
+
+  it("two concurrent lane reads keep their own run state map", async () => {
+    const workOrderRepo = new WorkOrderRepositoryAdapter({ stateDir: tempDir });
+    const runsRepo = new LaneRunRepositoryAdapter({ stateDir: tempDir });
+    const runIds = [
+      "run-01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "run-01ARZ3NDEKTSV4RRFFQ69G5FAW",
+    ];
+    for (const [index, runId] of runIds.entries()) {
+      await workOrderRepo.saveWorkOrder(workOrder(`wo-${index + 1}`));
+      expect((await runsRepo.create(runRecord(runId, `wo-${index + 1}`))).outcome).toBe("saved");
+    }
+    // Each read's journal read waits for the test, so the second read's map
+    // lands while the first read is still resolving its per-run projections.
+    const firstReading = deferred();
+    const secondReading = deferred();
+    const releaseFirst = deferred();
+    const releaseSecond = deferred();
+    let journalReads = 0;
+    vi.spyOn(LaneRunJournalAdapter.prototype, "readRunStates").mockImplementation(async () => {
+      journalReads += 1;
+      if (journalReads === 1) {
+        firstReading.resolve();
+        await releaseFirst.promise;
+        return runStateMap(runIds, "running");
+      }
+      secondReading.resolve();
+      await releaseSecond.promise;
+      return runStateMap(runIds, "collecting");
+    });
+    configureFleetApiRuntime({ stateDir: tempDir });
+    const first = lane().readBoardLane({ ref: "wo:wo-1", nowIso: NOW });
+    await firstReading.promise;
+    const second = lane().readBoardLane({ ref: "wo:wo-1", nowIso: NOW });
+    await secondReading.promise;
+    releaseFirst.resolve();
+    releaseSecond.resolve();
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    expect(firstResult.outcome).toBe("read");
+    expect(secondResult.outcome).toBe("read");
+    if (firstResult.outcome !== "read" || secondResult.outcome !== "read") {
+      return;
+    }
+    expect(firstResult.boardLane.sources.find((entry) => entry.source === "runs")?.status).toBe("read");
+    expect(secondResult.boardLane.sources.find((entry) => entry.source === "runs")?.status).toBe("read");
+    // Each read projects the runs from the journal it read itself: the first
+    // read keeps its own states, the second read keeps its own.
+    expect(firstResult.boardLane.card.stepText ?? "").toContain("running");
+    expect(firstResult.boardLane.card.stepText ?? "").not.toContain("collecting");
+    expect(secondResult.boardLane.card.stepText ?? "").toContain("collecting");
+    expect(secondResult.boardLane.card.stepText ?? "").not.toContain("running");
   });
 
   describe("every refused forge-observations store reads as a not-read source in place", () => {

@@ -58,10 +58,92 @@ function expectAccepted(candidate: unknown): void {
 }
 
 describe('planWatchLogAppend', () => {
-  it('splits a chunk of whole lines and drops the carriage return before a line feed', () => {
+  it('splits whole lines, drops a carriage return before a line feed, and replaces one inside a line', () => {
     const result = planWatchLogAppend(input({ chunk: 'alpha\r\nbe\rta\n\ngamma\n' }), DETECTOR);
 
-    expect(result).toEqual(appended('alpha\nbe\rta\n\ngamma\n'));
+    expect(result).toEqual(appended('alpha\nbe\uFFFDta\n\ngamma\n'));
+  });
+
+  it('replaces unsafe controls while leaving ordinary text and tabs unchanged', () => {
+    const chunk =
+      'plain\ttext\nescape\u001B[31m nul\u0000 backspace\u0008 del\u007F c1\u0085 carriage\rreturn tab\there\n';
+
+    const result = planWatchLogAppend(input({ chunk }), DETECTOR);
+
+    expect(result).toEqual(
+      appended(
+        'plain\ttext\n'
+          + 'escape\uFFFD[31m nul\uFFFD backspace\uFFFD del\uFFFD c1\uFFFD carriage\uFFFDreturn tab\there\n',
+      ),
+    );
+  });
+
+  it('replaces every listed bidi control and Unicode line separator', () => {
+    const unsafe = [
+      '\u061C',
+      '\u200E',
+      '\u200F',
+      '\u202A',
+      '\u202B',
+      '\u202C',
+      '\u202D',
+      '\u202E',
+      '\u2066',
+      '\u2067',
+      '\u2068',
+      '\u2069',
+      '\u2028',
+      '\u2029',
+    ];
+    const chunk = `${unsafe.map((char, index) => `${index}${char}`).join('|')}\n`;
+
+    const result = planWatchLogAppend(input({ chunk }), DETECTOR);
+
+    expect(result).toEqual(
+      appended(`${unsafe.map((_char, index) => `${index}\uFFFD`).join('|')}\n`),
+    );
+  });
+
+  it('redacts a secret before replacing the control character beside it', () => {
+    const result = planWatchLogAppend(
+      input({ chunk: `before ${SECRET}\u0000after\n` }),
+      DETECTOR,
+    );
+
+    expect(result).toEqual(
+      appended('before [REDACTED:github-token]\uFFFDafter\n'),
+    );
+  });
+
+  it('keeps the parts of a split secret apart with one replacement', () => {
+    const split = 10;
+    const first = SECRET.slice(0, split);
+    const second = SECRET.slice(split);
+    const result = planWatchLogAppend(input({ chunk: `${first}\u0000${second}\n` }), DETECTOR);
+
+    expect(result).toEqual(appended(`${first}\uFFFD${second}\n`));
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.appendText).not.toContain(SECRET);
+  });
+
+  it('counts replacement bytes when the replaced text no longer fits beside the cut sign', () => {
+    const originalLine = 'a\u0000b\n';
+    const capBytes = bytes(originalLine.repeat(10));
+    const result = planWatchLogAppend(
+      input({ chunk: originalLine.repeat(10), capBytes }),
+      DETECTOR,
+    );
+
+    expect(result).toEqual({
+      ok: true,
+      appendText: `a\uFFFDb\n`.repeat(2) + CUT_LINE,
+      inPem: false,
+      written: capBytes,
+      cut: true,
+      dropped: 0,
+    });
+    expect(bytes(result.ok ? result.appendText : '')).toBeLessThanOrEqual(capBytes);
   });
 
   it('plans nothing for an empty chunk and keeps the key context', () => {

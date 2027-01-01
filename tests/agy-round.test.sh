@@ -179,7 +179,9 @@ rm -f "$T/ssh.src" "$T/scp.src" "$T/sleep.src"
 PATH="$T/bin:$PATH"
 export PATH
 
-export GIT_CONFIG_GLOBAL=/dev/null
+# No git here starts background maintenance, the receiving side of a push included.
+printf '[maintenance]\n\tauto = false\n[receive]\n\tautogc = false\n' > "$T/gitconfig"
+export GIT_CONFIG_GLOBAL="$T/gitconfig"
 export GIT_CONFIG_NOSYSTEM=1
 export GIT_AUTHOR_NAME=t
 export GIT_AUTHOR_EMAIL=t@example.invalid

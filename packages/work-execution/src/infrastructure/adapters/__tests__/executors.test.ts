@@ -127,7 +127,7 @@ describe('LocalExecutor', () => {
   });
 });
 
-describe.skipIf(process.platform === 'win32')('commandEnded after a timeout', () => {
+describe.skipIf(process.platform === 'win32')('commandEnded after a timeout or an output overrun', () => {
   it('is true for a local sleep that timed out and left no group member', async () => {
     const result = await new LocalExecutor().run(['/bin/sleep', '30'], { timeoutMs: 400 });
     expect(result.errorCode).toBe('timeout');
@@ -284,6 +284,17 @@ describe.skipIf(process.platform === 'win32')('commandEnded after a timeout', ()
     const outcome = await timeOutMockedChild(undefined, 'close', 'overrun');
     expect(outcome.errorCode).toBe('max-buffer');
     expect(outcome.signal).toBe('SIGKILL');
+    expect(outcome.commandEnded).toBeUndefined();
+  });
+
+  it.each([
+    ['the probe is refused with EPERM', 'EPERM', 'close', false],
+    ['the child has exited but its stdio stays open', 'ESRCH', 'exit', false],
+    ['the drain deadline settles a child that has not exited', 'ESRCH', 'nothing', true],
+  ] as const)('is unset for an overrun when %s', async (_case, probeCode, reaches, stillRunning) => {
+    const outcome = await timeOutMockedChild(probeCode, reaches, 'overrun');
+    expect(outcome.errorCode).toBe('max-buffer');
+    expect(outcome.error?.includes('had not exited')).toBe(stillRunning);
     expect(outcome.commandEnded).toBeUndefined();
   });
 

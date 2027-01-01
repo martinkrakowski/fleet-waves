@@ -8,6 +8,7 @@ import type {
   ReadyUnitSourcePort,
 } from '../../application/ports/out/ReadyUnitSourcePort.out-port.js';
 import { parseReadyUnitNotes, type ReadyUnitBrief, type ReadyUnitLint } from '../../domain/ready-units.js';
+import { pinnedLocalGitArgv } from './GitClonePinning.helper.js';
 
 const DISPATCH = '.dispatch.md';
 const UNIT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -102,9 +103,14 @@ export class ReadyUnitSourceAdapter implements ReadyUnitSourcePort {
     }
   }
 
+  /**
+   * The recorded subjects and paths of one ref. Every call goes through the shared pinned helper: the repository's
+   * own settings cannot switch a signature program on, and a replace ref cannot put another commit in the place of
+   * the recorded one.
+   */
   async readMain(checkout: string, ref: string): Promise<ReadReadyUnitMainResult> {
     const git = async (...args: readonly string[]): Promise<string | null> => {
-      const result = await this.options.commandExecutor.run(['git', '-C', checkout, ...args], GIT_OPTIONS);
+      const result = await this.options.commandExecutor.run(pinnedLocalGitArgv(checkout, args), GIT_OPTIONS);
       return result.exitCode === 0 ? result.stdout : null;
     };
     const commit = (await git('rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`))?.trim() ?? '';

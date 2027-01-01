@@ -3,7 +3,9 @@
  * GitMirrorReceiptCarryEvidenceAdapter implements ReceiptCarryEvidencePort
  * against the bare mirror at `<stateDir>/mirrors/<repoDigest>.git`, with
  * allow-listed read-only git argv through CommandExecutorPort and `cwd` set to
- * the mirror. It changes no ref and no working tree; the one write is the
+ * the mirror. Every call names the mirror as its git folder, carries the shared
+ * settings and reads each commit as it was recorded.
+ * It changes no ref and no working tree; the one write is the
  * unreferenced tree object `git merge-tree --write-tree` creates in the
  * mirror's object store, which `git gc` prunes. Every failure maps to a `null` evidence field, which the pure
  * qualifier reads as "unknown evidence" (the run keeps waiting); nothing here
@@ -23,6 +25,7 @@ import type {
   ReceiptCarryEvidenceResult,
 } from '../../application/ports/out/ReceiptCarryEvidencePort.out-port.js';
 import { parseBaseBranch } from '../../domain/base-branch.js';
+import { pinnedGitFolderArgv } from './GitClonePinning.helper.js';
 import { LocalExecutor } from './LocalExecutor.adapter.js';
 import {
   commandRemainingTimeoutMs,
@@ -79,7 +82,7 @@ export class GitMirrorReceiptCarryEvidenceAdapter implements ReceiptCarryEvidenc
     if (mirror === null) {
       return { ok: false, reason: 'refused', code: 'no-mirror' };
     }
-    const bare = await this.runGit(['git', 'rev-parse', '--is-bare-repository'], mirror, request.deadlineIso);
+    const bare = await this.runGit(['rev-parse', '--is-bare-repository'], mirror, request.deadlineIso);
     if (!cleanRun(bare) || bare.exitCode !== 0 || bare.stdout.trim() !== 'true') {
       return bare !== null && cleanRun(bare) && bare.exitCode === 0
         ? { ok: false, reason: 'refused', code: 'no-mirror' }
@@ -88,10 +91,10 @@ export class GitMirrorReceiptCarryEvidenceAdapter implements ReceiptCarryEvidenc
     const baseRef = `refs/heads/${request.baseBranch}`;
     const parents = await this.parentsOf(request.newHeadSha, mirror, request.deadlineIso);
     const newHeadTreeSha = await this.singleSha(
-      ['git', 'rev-parse', `${request.newHeadSha}^{tree}`], mirror, request.deadlineIso,
+      ['rev-parse', `${request.newHeadSha}^{tree}`], mirror, request.deadlineIso,
     );
     const prChangedPaths = await this.changedPaths(
-      ['git', 'diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', '--no-textconv',
+      ['diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', '--no-textconv',
         `${baseRef}...${request.newHeadSha}`, '--'],
       mirror, request.deadlineIso,
     );
@@ -101,7 +104,7 @@ export class GitMirrorReceiptCarryEvidenceAdapter implements ReceiptCarryEvidenc
     }
     const secondParentOnBase = await this.isAncestor(second, baseRef, mirror, request.deadlineIso);
     const mainRangeBaseSha = await this.singleSha(
-      ['git', 'merge-base', request.reviewedHeadSha, second], mirror, request.deadlineIso,
+      ['merge-base', request.reviewedHeadSha, second], mirror, request.deadlineIso,
     );
     const automaticMergeTreeSha = await this.mergeTree(request.reviewedHeadSha, second, mirror, request.deadlineIso);
     return {
@@ -116,7 +119,7 @@ export class GitMirrorReceiptCarryEvidenceAdapter implements ReceiptCarryEvidenc
   }
 
   private async parentsOf(sha: string, mirror: string, deadlineIso: string): Promise<readonly string[] | null> {
-    const outcome = await this.runGit(['git', 'rev-list', '--parents', '-n', '1', sha], mirror, deadlineIso);
+    const outcome = await this.runGit(['rev-list', '--parents', '-n', '1', sha], mirror, deadlineIso);
     if (!cleanRun(outcome) || outcome.exitCode !== 0) {
       return null;
     }
@@ -128,8 +131,8 @@ export class GitMirrorReceiptCarryEvidenceAdapter implements ReceiptCarryEvidenc
     return parents;
   }
 
-  private async singleSha(argv: readonly string[], mirror: string, deadlineIso: string): Promise<string | null> {
-    const outcome = await this.runGit(argv, mirror, deadlineIso);
+  private async singleSha(gitArgs: readonly string[], mirror: string, deadlineIso: string): Promise<string | null> {
+    const outcome = await this.runGit(gitArgs, mirror, deadlineIso);
     if (!cleanRun(outcome) || outcome.exitCode !== 0) {
       return null;
     }
@@ -138,7 +141,7 @@ export class GitMirrorReceiptCarryEvidenceAdapter implements ReceiptCarryEvidenc
   }
 
   private async isAncestor(ancestor: string, ref: string, mirror: string, deadlineIso: string): Promise<boolean | null> {
-    const outcome = await this.runGit(['git', 'merge-base', '--is-ancestor', ancestor, ref], mirror, deadlineIso);
+    const outcome = await this.runGit(['merge-base', '--is-ancestor', ancestor, ref], mirror, deadlineIso);
     if (!cleanRun(outcome)) {
       return null;
     }
@@ -150,7 +153,7 @@ export class GitMirrorReceiptCarryEvidenceAdapter implements ReceiptCarryEvidenc
 
   /** The tree of the clean automatic merge; a conflict (exit 1), an error or a malformed answer is null. */
   private async mergeTree(first: string, second: string, mirror: string, deadlineIso: string): Promise<string | null> {
-    const outcome = await this.runGit(['git', 'merge-tree', '--write-tree', first, second], mirror, deadlineIso);
+    const outcome = await this.runGit(['merge-tree', '--write-tree', first, second], mirror, deadlineIso);
     if (!cleanRun(outcome) || outcome.exitCode !== 0) {
       return null;
     }
@@ -158,8 +161,8 @@ export class GitMirrorReceiptCarryEvidenceAdapter implements ReceiptCarryEvidenc
     return isValidSha40(line.trim()) ? line.trim() : null;
   }
 
-  private async changedPaths(argv: readonly string[], mirror: string, deadlineIso: string): Promise<readonly string[] | null> {
-    const outcome = await this.runGit(argv, mirror, deadlineIso);
+  private async changedPaths(gitArgs: readonly string[], mirror: string, deadlineIso: string): Promise<readonly string[] | null> {
+    const outcome = await this.runGit(gitArgs, mirror, deadlineIso);
     return outcome === null ? null : parseChangedFilesNul(outcome);
   }
 
@@ -180,13 +183,13 @@ export class GitMirrorReceiptCarryEvidenceAdapter implements ReceiptCarryEvidenc
     }
   }
 
-  private async runGit(argv: readonly string[], mirror: string, deadlineIso: string): Promise<CommandRunResult | null> {
+  private async runGit(gitArgs: readonly string[], mirror: string, deadlineIso: string): Promise<CommandRunResult | null> {
     const timeoutMs = commandRemainingTimeoutMs(deadlineIso);
     if (timeoutMs === null) {
       return null;
     }
     try {
-      return await this.executor.run(argv, { cwd: mirror, timeoutMs });
+      return await this.executor.run(pinnedGitFolderArgv(mirror, gitArgs), { cwd: mirror, timeoutMs });
     } catch {
       return null;
     }
