@@ -1,6 +1,7 @@
 /**
  * RefreshSeatHealthUseCase implements RefreshSeatHealthPort. A dispatch that a provider refused leaves a refused
- * `dispatch` entry whose detail is the closed refusal code, and its attempt record names the runner that was asked.
+ * `dispatch` entry whose detail is the closed refusal code; a lane that ended on a billing refusal leaves a completed
+ * `collect` entry with the stop reason `payment`. The attempt record names the runner that was asked.
  */
 
 import { parseIsoInstantMs } from '@fleet/shared';
@@ -101,6 +102,9 @@ function clearedWith(
 }
 
 function countedCodeOf(entry: ActionJournalEntryRecord): CountedCode | null {
+  if (entry.action === 'collect' && entry.status === 'completed' && entry.stopReason === 'payment') {
+    return 'provider-billing';
+  }
   if (entry.action !== 'dispatch' || entry.status !== 'refused') {
     return null;
   }
@@ -183,12 +187,19 @@ export class RefreshSeatHealthUseCase implements RefreshSeatHealthPort {
       return [];
     }
     const keyByAttempt = new Map<string, string | null | typeof UNREADABLE>();
+    const seen = new Set<string>();
     const refusals: CountedRefusal[] = [];
     let readAttempts = 0;
     let failedAttempts = 0;
     for (const entry of await this.entriesUpTo(nowMs)) {
       const code = countedCodeOf(entry);
-      if (code === null || !isInWindow(entry.recordedAtIso, nowMs)) {
+      if (code === null) {
+        continue;
+      }
+      // An attempt can be collected again: that repeats its first refusal, however old, and is never a new one.
+      const repeated = entry.action === 'collect' && seen.has(entry.attemptId);
+      seen.add(entry.attemptId);
+      if (repeated || !isInWindow(entry.recordedAtIso, nowMs)) {
         continue;
       }
       if (!keyByAttempt.has(entry.attemptId)) {

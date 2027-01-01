@@ -28,7 +28,7 @@ import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunSta
 import { preMergeOutcomeOf } from '../../../domain/pre-merge-outcome.js';
 import { withMergeTrainCode } from '../../../domain/merge-train-candidate.js';
 import { mergeTrainPartnerInSight } from './merge-train-partner.js';
-import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
+import type { AdvanceStepContext, CiRerunRefusal, GatheredLaneRunFacts } from './step-context.js';
 import { SECOND_RUN_PASS_DETAIL, recordSecondRunPass, slowRunKindOf, unownedSlowRerunOf } from './outside-owned.js';
 import type { SlowRunKind } from './outside-owned.js';
 import { appendRunIntent, appendRunResult, intentMintedIdOf, performPark, refusedResult, saveOrRefuse } from './step-context.js';
@@ -100,6 +100,8 @@ export interface AcceptanceFacts {
   readonly acceptUnknownRetry: number | null;
   readonly preMerge: 'none' | 'passed' | 'failed' | 'unknown';
   readonly ci: 'pending' | 'passed' | 'failed' | 'unknown';
+  /** Why the wanted rerun of the failed CI jobs was not done; absent when none was wanted or it is in progress. */
+  readonly ciRerunRefusal?: CiRerunRefusal;
   readonly pr: {
     readonly state: 'open' | 'merged' | 'closed';
     readonly head12: string;
@@ -709,7 +711,7 @@ async function ciFactOf(
  * the state is `watching-ci`, the fact reads `failed`, the run is not halted and no stop is recorded. A rerun
  * in progress (`rerunning`) or one the forge refuses until its first attempt ends (`still-running`) reads the
  * fact `pending`; every other answer, an absent port method and a throw keep `failed`, so no fix or review
- * round is spent by a rerun.
+ * round is spent by a rerun, and names why no rerun was done.
  */
 async function ciRerunFactOf(
   ctx: AdvanceStepContext,
@@ -718,19 +720,22 @@ async function ciRerunFactOf(
   entries: readonly LaneRunJournalEntryRecord[],
   headSha: string,
   ci: AcceptanceFacts['ci'],
-): Promise<AcceptanceFacts['ci']> {
+): Promise<Pick<AcceptanceFacts, 'ci' | 'ciRerunRefusal'>> {
   const port = ctx.deps.ciFailureDetails;
   if (ctx.deps.ciRerunFailedOnce !== true || state !== 'watching-ci' || ci !== 'failed' || port?.rerunFailedJobsOnce === undefined) {
-    return ci;
+    return { ci };
   }
   if (laneRunJournalStopFacts(entries, record.runId).stopMode !== null) {
-    return ci;
+    return { ci };
   }
   try {
     const answer = await port.rerunFailedJobsOnce({ headSha });
-    return answer.outcome === 'rerunning' || answer.outcome === 'still-running' ? 'pending' : ci;
+    if (answer.outcome === 'rerunning' || answer.outcome === 'still-running') {
+      return { ci: 'pending' };
+    }
+    return { ci, ciRerunRefusal: answer.outcome === 'not-eligible' ? 'ci-rerun-not-eligible' : 'ci-rerun-unknown' };
   } catch {
-    return ci;
+    return { ci, ciRerunRefusal: 'ci-rerun-unknown' };
   }
 }
 
@@ -1593,7 +1598,7 @@ export async function acceptanceFactsOf(
     state === 'accepting' && !halted && acceptance === 'unknown' ? acceptUnknownRetryOf(entries, record.runId, head12) : null;
   const acceptedHead12 = acceptedHead12Of(entries, record.runId);
   let preMerge: AcceptanceFacts['preMerge'] = 'none';
-  let ci: AcceptanceFacts['ci'] = 'unknown';
+  let ciFact: Pick<AcceptanceFacts, 'ci' | 'ciRerunRefusal'> = { ci: 'unknown' };
   let pr: AcceptanceFacts['pr'] = null;
   const canRead = !halted && latest !== null && latest.artifacts !== null && FACT_READ_STATES.includes(state);
   if (canRead) {
@@ -1602,8 +1607,7 @@ export async function acceptanceFactsOf(
       preMerge = await preMergeFactOf(ctx.deps.reviewRequest, latest.id, headSha, record, entries);
     }
     if (ctx.deps.ciState !== undefined) {
-      ci = await ciFactOf(ctx.deps.ciState, headSha);
-      ci = await ciRerunFactOf(ctx, record, state, entries, headSha, ci);
+      ciFact = await ciRerunFactOf(ctx, record, state, entries, headSha, await ciFactOf(ctx.deps.ciState, headSha));
     }
   }
   // CT-2a: an owner-merge park reads the PR so G5 can leave once the PR merges
@@ -1692,7 +1696,7 @@ export async function acceptanceFactsOf(
     pr = await confirmedMergedPrOf(ctx, record, latest, ctx.deps.forgeRead);
   }
   const merge = mergeFactsOf(acceptance, ctx.deps.autoMergeEnabled);
-  return { acceptance, acceptanceRetry, acceptanceRejection, ciOwedAccept, secondReviewReassess, slowGateRetry, acceptUnknownRetry, acceptedHead12, preMerge, ci, pr, merge };
+  return { acceptance, acceptanceRetry, acceptanceRejection, ciOwedAccept, secondReviewReassess, slowGateRetry, acceptUnknownRetry, acceptedHead12, preMerge, ...ciFact, pr, merge };
 }
 
 /**

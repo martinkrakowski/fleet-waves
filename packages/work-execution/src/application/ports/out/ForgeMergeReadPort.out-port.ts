@@ -7,6 +7,8 @@
  * is never presented as complete, and `unknown` never merges.
  */
 
+import type { MergeCheckConclusion } from '../../../domain/merge-rule-checks.js';
+
 /** One repository the merge pass reads forge facts for. */
 export interface ForgeMergeRepositoryRef {
   readonly owner: string;
@@ -29,10 +31,22 @@ export interface ReadForgeMergeRequest {
   readonly nowIso: string;
   /** Budget rule: every call takes min(timeoutMs, deadlineIso − now). */
   readonly deadlineIso: string;
+  /** Asks for `allChecks` and `mergeStateDetail` as well; without it neither is in the answer. */
+  readonly withAllChecks?: true;
 }
 
 export type ForgePrState = 'open' | 'merged' | 'closed';
 export type ForgeMergeState = 'clean' | 'behind' | 'blocked' | 'unknown';
+/** The merge state with a conflict (`dirty`) and a failed other check (`unstable`) kept apart from `blocked`. */
+export type ForgeMergeStateDetail = 'clean' | 'behind' | 'blocked' | 'dirty' | 'unstable' | 'unknown';
+
+/** One check as the forge lists it, required or not. Two runs of one name are two entries. */
+export interface MergeCheckSnapshot {
+  readonly name: string;
+  readonly conclusion: MergeCheckConclusion;
+  /** When the check began; null while it waits to start, and when the forge gives no readable time. */
+  readonly startedAtIso: string | null;
+}
 
 /** One required context, normalized from the rollup. */
 export interface MergeContextSnapshot {
@@ -60,6 +74,8 @@ export type ReadForgeMergeResult =
       readonly prState: ForgePrState;
       readonly liveHeadSha: string;
       readonly mergeState: ForgeMergeState;
+      /** Only with `withAllChecks`. */
+      readonly mergeStateDetail?: ForgeMergeStateDetail;
       /** The base branch the forge reports for the pull request (`baseRefName`); absent when the reader did not observe it. */
       readonly baseRef?: string;
       /**
@@ -75,6 +91,8 @@ export type ReadForgeMergeResult =
        */
       readonly mergeCommitOid?: string | null;
       readonly contexts: readonly MergeContextSnapshot[];
+      /** Only with `withAllChecks`: every check of every page, in the order of the forge. */
+      readonly allChecks?: readonly MergeCheckSnapshot[];
       readonly unresolvedThreads: number | 'unknown';
     }
   | { readonly outcome: 'not-found' }

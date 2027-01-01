@@ -59,6 +59,16 @@ const FIXTURES: ReadonlyArray<readonly [string, string]> = [
     'permission',
   ],
   ['HTTP 403: Must have admin rights to Repository. (https://api.github.com/graphql)', 'permission'],
+  ['GraphQL: Resource not accessible by personal access token (mergePullRequest)', 'permission'],
+  ['gh: Resource protected by organization SAML enforcement. (HTTP 403)', 'permission'],
+  ['gh: You must have push access to update the branch. (HTTP 403)', 'permission'],
+  ['HTTP 401: Unauthorized', 'permission'],
+  ['gh: Bad credentials', 'permission'],
+  ['git@example.test: Permission denied (publickey).', 'permission'],
+  ['GraphQL: At least 2 approving reviews are needed. (mergePullRequest)', 'protection'],
+  ['GraphQL: Review is required before merging. (mergePullRequest)', 'protection'],
+  ['GraphQL: Protected branch update failed. (mergePullRequest)', 'protection'],
+  ['GraphQL: The head branch has conflicts. (mergePullRequest)', 'conflict'],
   ['GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)', 'other'],
   ['GraphQL: Pull Request is not mergeable (mergePullRequest)', 'other'],
   ['pull request not mergeable', 'other'],
@@ -78,7 +88,7 @@ describe('classifyGhRefusal', () => {
   });
 
   it('lets permission win over protection when both appear', () => {
-    expect(classifyGhRefusal('HTTP 403: blocked by branch protection', '')).toBe('permission');
+    expect(classifyGhRefusal('HTTP 403: must have write access; blocked by branch protection', '')).toBe('permission');
   });
 
   it('lets protection win over conflict when both appear', () => {
@@ -91,6 +101,48 @@ describe('classifyGhRefusal', () => {
     expect(
       classifyGhRefusal('GRAPHQL: PULL REQUEST HAS MERGE CONFLICTS (MERGEPULLREQUEST)', ''),
     ).toBe('conflict');
+  });
+
+  it('a request limit is never a missing right', () => {
+    const limits = [
+      'HTTP 403: API rate limit exceeded for user ID 1. (https://api.github.com/graphql)',
+      'HTTP 403: You have exceeded a secondary rate limit. Please wait a few minutes before you try again.',
+      'GraphQL: API rate limit exceeded (mergePullRequest)',
+      'HTTP 429: Too Many Requests',
+      'gh: Too Many Requests (HTTP 429)',
+      'HTTP 403: You have triggered an abuse detection mechanism.',
+    ];
+    const loginHint = 'Try authenticating with: gh auth login';
+    for (const limit of limits) {
+      for (const text of [limit, limit.toUpperCase(), `${limit}\nRetry-After: 60`, `${limit}\n${loginHint}`]) {
+        expect(classifyGhRefusal(text, ''), `stderr ${text}`).toBe('other');
+        expect(classifyGhRefusal('', text), `stdout ${text}`).toBe('other');
+      }
+    }
+    // Control: the same hint without a limit is a missing right, in either stream.
+    expect(classifyGhRefusal(loginHint, '')).toBe('permission');
+    expect(classifyGhRefusal('', loginHint)).toBe('permission');
+  });
+
+  it('an HTTP 403 without a known text stays unknown', () => {
+    for (const text of ['HTTP 403', 'HTTP 403: Forbidden (https://api.github.com/graphql)', 'gh: Forbidden (HTTP 403)']) {
+      expect(classifyGhRefusal(text, ''), `stderr ${text}`).toBe('other');
+      expect(classifyGhRefusal('', text), `stdout ${text}`).toBe('other');
+      // Control: the same answer with a text that names the missing right.
+      expect(classifyGhRefusal(`${text}\nmust have admin rights to Repository.`, '')).toBe('permission');
+    }
+  });
+
+  it('server faults stay unknown', () => {
+    for (const text of [
+      'HTTP 502: Bad Gateway (https://api.github.com/graphql)',
+      'HTTP 503: Service Unavailable',
+      'error connecting to api.github.com',
+    ]) {
+      expect(classifyGhRefusal(text, ''), text).toBe('other');
+    }
+    // Control: a text that is known is still named.
+    expect(classifyGhRefusal(PERMISSION_FIXTURE, '')).toBe('permission');
   });
 });
 

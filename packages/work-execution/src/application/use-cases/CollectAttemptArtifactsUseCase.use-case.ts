@@ -263,18 +263,17 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
     // carry a usage record; absent `deps.usage` leaves the record untouched.
     const usageResult = await readAttemptUsageBestEffort(attempt, nowIso, this.deps.usage);
 
-    // A lane that added no commit and ended on a provider's rate limit was refused: its seat may rest, and a fix round
-    // goes to its next seat instead of counting as a round without progress. Uncommitted edits do not change that: a
-    // conducted lane's edits are committed before it is collected, and the collection leaves any others where they are.
-    const limited =
-      !request.completionReceipt.stoppedByRequest &&
-      endedOnRateLimit(usageResult, attempt.sessionId) &&
-      (await addedNoCommit(this.deps.attemptRepo, attempt, collected.artifacts)) &&
-      (await hasSessionOfItsOwn(this.deps.attemptRepo, attempt));
-    const outcome: AttemptOutcomeValue = hasResult && !limited ? 'done' : 'no-commit';
+    // A lane that added no commit and ended on a provider's rate limit or billing refusal was refused: its seat may
+    // rest, and a fix round goes to its next seat instead of counting as a round without progress. Uncommitted edits do
+    // not change that: a conducted lane's edits are committed before it is collected, and the collection leaves any
+    // others where they are.
+    const refusal = request.completionReceipt.stoppedByRequest
+      ? null
+      : await refusedWithoutCommit(this.deps.attemptRepo, attempt, collected.artifacts, usageResult);
+    const outcome: AttemptOutcomeValue = hasResult && refusal === null ? 'done' : 'no-commit';
     // S1: no commit is a stop reason a fallback seat may wait for. A specific reason already
     // recorded (a refusal or a limit such as length or step-cap) is kept, never replaced.
-    const withoutResult: StopReasonValue = limited ? 'rate-limited' : 'no-commit';
+    const withoutResult: StopReasonValue = refusal ?? 'no-commit';
     const collectedStopReason: StopReasonValue = outcome === 'no-commit' ? withoutResult : 'none';
     const stopReason = keptStopReason(attempt.stopReason, collectedStopReason);
 
@@ -355,6 +354,7 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
       status: 'completed',
       sessionId: request.completionReceipt.sessionId,
       detail: [usageDetail, ...gaps].join('; '),
+      ...(savedAttempt.stopReason === 'payment' ? { stopReason: 'payment' as const } : {}),
     });
     return { outcome: 'collected', artifacts };
   }
@@ -413,20 +413,25 @@ async function addedNoCommit(
   return prior?.artifacts?.headCommit === artifacts.headCommit;
 }
 
+type ProviderRefusal = Extract<StopReasonValue, 'payment' | 'rate-limited'>;
+
 /**
- * Whether the server that ran the session says that its newest answer failed on a provider's rate limit. Only a read made
- * now, for exactly this session, counts; without one the answer is no.
+ * Whether the server that ran the session says that its newest answer failed on a provider's rate limit or billing
+ * refusal. Only a read made now, for exactly this session, counts; without one the answer is nothing. A 402 or the
+ * `payment` class means `payment` (asked first, because a 402 can carry the class `rate-limit`).
  */
-function endedOnRateLimit(read: ReadUsageResult | undefined, sessionId: string | null): boolean {
+function endedOnProviderRefusal(read: ReadUsageResult | undefined, sessionId: string | null): ProviderRefusal | null {
   if (read === undefined || sessionId === null) {
-    return false;
+    return null;
   }
   const { outcome, usage } = ownSessionRead(read, sessionId);
-  return (
-    outcome === 'read' &&
-    usage.finishReason === 'error' &&
-    usage.terminalErrorClass === 'rate-limit'
-  );
+  if (outcome !== 'read' || usage.finishReason !== 'error') {
+    return null;
+  }
+  if (usage.terminalStatusCode === 402 || usage.terminalErrorClass === 'payment') {
+    return 'payment';
+  }
+  return usage.terminalErrorClass === 'rate-limit' ? 'rate-limited' : null;
 }
 
 /** Whether no other attempt of the work order names this attempt's session: its newest answer is then this attempt's. */
@@ -436,6 +441,28 @@ async function hasSessionOfItsOwn(
 ): Promise<boolean> {
   const listed = await attempts.listAttemptsByWorkOrder(attempt.workOrderId);
   return listed.every((other) => other.id === attempt.id || other.sessionId !== attempt.sessionId);
+}
+
+/**
+ * The provider refusal that ended a lane without a commit, in a session of its own. A store read that fails gives no
+ * answer, so the collection goes on as for any other end.
+ */
+async function refusedWithoutCommit(
+  attempts: Pick<AttemptRepositoryPort, 'findAttemptById' | 'listAttemptsByWorkOrder'>,
+  attempt: AttemptRecord,
+  artifacts: Pick<CollectedAttemptArtifacts, 'commitsSinceBase' | 'headCommit'>,
+  read: ReadUsageResult | undefined,
+): Promise<ProviderRefusal | null> {
+  const refusal = endedOnProviderRefusal(read, attempt.sessionId);
+  if (refusal === null) {
+    return null;
+  }
+  try {
+    const own = (await addedNoCommit(attempts, attempt, artifacts)) && (await hasSessionOfItsOwn(attempts, attempt));
+    return own ? refusal : null;
+  } catch {
+    return null;
+  }
 }
 
 /** A recorded reason other than `none` wins over the one collection computes. */
