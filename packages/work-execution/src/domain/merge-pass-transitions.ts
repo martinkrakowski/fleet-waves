@@ -340,6 +340,121 @@ export function buildMergedEntry(entry: unknown, input: MergedInput): MergeEntry
   }
 }
 
+/**
+ * Mark an entry as `merging`: from any live state except `parked` and
+ * `merging`, only with the audit for its own head (`policyRevision`,
+ * `verifiedBy` and `verifiedHeadOid` equal to the entry's own head), to
+ * `merging` with reason `null`. The revision moves exactly one. An entry
+ * the switch released from a park is `queued` with its audit, so `ready`
+ * alone is not enough.
+ */
+export function buildMergingEntry(entry: unknown): MergeEntryBuild {
+  try {
+    const current = validated(entry);
+    if (current === null) {
+      return { ok: false, reason: 'invalid-entry' };
+    }
+    if (terminal(current)) {
+      return { ok: false, reason: 'terminal-entry' };
+    }
+    if (current.state === 'parked' || current.state === 'merging') {
+      return { ok: false, reason: 'invalid-input' };
+    }
+    if (
+      current.policyRevision === null ||
+      current.verifiedBy === null ||
+      current.verifiedHeadOid !== current.headOid
+    ) {
+      return { ok: false, reason: 'audit-incomplete' };
+    }
+    return next(current, { state: 'merging', reason: null });
+  } catch {
+    return { ok: false, reason: 'invalid-entry' };
+  }
+}
+
+/**
+ * Return a marked entry to `ready`: only from `merging`, to `ready`, with
+ * reason `null`, every other field as it is.
+ */
+export function buildMergeReturnedEntry(entry: unknown): MergeEntryBuild {
+  try {
+    const current = validated(entry);
+    if (current === null) {
+      return { ok: false, reason: 'invalid-entry' };
+    }
+    if (terminal(current)) {
+      return { ok: false, reason: 'terminal-entry' };
+    }
+    if (current.state !== 'merging') {
+      return { ok: false, reason: 'invalid-input' };
+    }
+    return next(current, { state: 'ready', reason: null });
+  } catch {
+    return { ok: false, reason: 'invalid-entry' };
+  }
+}
+
+/** Ten minutes: the same limit the rollback idle rule uses. */
+export const MERGE_SETTLE_MS = 10 * 60 * 1000;
+
+export type MergeSettlePr =
+  | { readonly status: 'open' | 'closed' | 'merged'; readonly headOid: string }
+  | { readonly status: 'unknown' };
+
+export type MergeSettleDecision = 'record-merge' | 'return-to-ready' | 'wait';
+
+export interface MergeSettleInput {
+  readonly entry: MergeQueueEntryRecord;
+  readonly pr: MergeSettlePr;
+  readonly lastIntentAtIso: string | null | 'unreadable';
+  readonly nowIso: string;
+}
+
+/**
+ * Decide how a `merging` entry settles (pure). The pull request is read first:
+ * a merged, closed or moved-head pull request settles at once, so an unreadable
+ * intent never holds it back. A merged pull request records a merge only when
+ * its head is the entry's own head. A merge of another head is not this entry's
+ * merge: back in `ready`, the entry is superseded by the merged head, and the
+ * merge is recorded there. Only an open pull request at the
+ * same head looks at the intent's age.
+ */
+export function decideMergingSettle(input: MergeSettleInput): MergeSettleDecision {
+  const { entry, pr, lastIntentAtIso, nowIso } = input;
+  if (pr.status === 'merged') {
+    return pr.headOid === entry.headOid ? 'record-merge' : 'return-to-ready';
+  }
+  if (pr.status === 'closed') {
+    return 'return-to-ready';
+  }
+  if (pr.status === 'open' && pr.headOid !== entry.headOid) {
+    return 'return-to-ready';
+  }
+  if (pr.status === 'unknown') {
+    return 'wait';
+  }
+  // Open with the same head: the intent age decides.
+  if (lastIntentAtIso === 'unreadable') {
+    return 'wait';
+  }
+  if (lastIntentAtIso === null) {
+    return 'return-to-ready';
+  }
+  const intentMs = Date.parse(lastIntentAtIso);
+  const nowMs = Date.parse(nowIso);
+  if (!Number.isFinite(intentMs) || !Number.isFinite(nowMs)) {
+    return 'wait';
+  }
+  if (intentMs > nowMs) {
+    return 'wait';
+  }
+  if (nowMs - intentMs >= MERGE_SETTLE_MS) {
+    return 'return-to-ready';
+  }
+  return 'wait';
+}
+
 /** The bounded snapshot limits for the two-field external-merge input. */
 const EXTERNAL_MERGE_INPUT_LIMITS = {
   maxDepth: 1,
