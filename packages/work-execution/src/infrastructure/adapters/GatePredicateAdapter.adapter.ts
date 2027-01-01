@@ -53,6 +53,7 @@ import type {
 } from '../../application/ports/out/LaneDiffCheckPort.out-port.js';
 import { sshHostOf } from './HostdExecutor.adapter.js';
 import { GateSlotBudget, readGateSlotCapacity } from './GateSlotBudget.helper.js';
+import { turboCacheCount } from './TurboCacheCount.helper.js';
 import { readFailingFiles } from './GateFailingFile.helper.js';
 import type { FailingFiles } from './GateFailingFile.helper.js';
 import { gateEntries, mergedTestResult, restoresBuildOutput } from './GateTestGroups.helper.js';
@@ -1273,15 +1274,25 @@ function exitDetail(run: CommandRunResult, worktreePath: string): string {
   return error === '' ? 'no exit code' : 'no exit code: ' + error;
 }
 
+/** The cache count appended to the detail of a command whose output turbo summarised. */
+function cacheDetailSuffix(run: CommandRunResult): string {
+  if (run.exitCode === null) {
+    return '';
+  }
+  const count = turboCacheCount(run.stdout);
+  return count === undefined ? '' : ', ' + count.cached + ' of ' + count.total + ' tasks from the cache';
+}
+
 function detailForCommand(
   run: CommandRunResult,
   command: GateCommand,
   coverage: CheckCoverage | undefined,
   worktreePath = '',
 ): string {
+  const cache = cacheDetailSuffix(run);
   const exit = exitDetail(run, worktreePath);
   if (command.coverage === undefined) {
-    return exit;
+    return exit + cache;
   }
   if (coverage !== undefined && coverage.ran) {
     return (
@@ -1292,11 +1303,12 @@ function detailForCommand(
       coverage.unitKind +
       ' (at least ' +
       command.coverage.minUnits +
-      ')'
+      ')' +
+      cache
     );
   }
   const reason = coverage !== undefined ? coverage.reason : 'coverage reader returned a malformed value';
-  return exit + ', coverage not read (' + reason + ')';
+  return exit + ', coverage not read (' + reason + ')' + cache;
 }
 
 /** A detail that is cut to the bound and withheld whole when it looks like a secret. Never throws. */
