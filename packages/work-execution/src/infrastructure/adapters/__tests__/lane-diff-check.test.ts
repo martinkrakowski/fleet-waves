@@ -1218,7 +1218,7 @@ describe("LaneDiffCheckAdapter", () => {
   });
 });
 
-describe("LaneDiffCheckAdapter truncated output", () => {
+describe("LaneDiffCheckAdapter malformed output", () => {
   type StrategyOptions = ConstructorParameters<typeof LaneDiffCheckAdapter>[1];
   const strategies: readonly { label: string; options: StrategyOptions }[] = [
     { label: "batched", options: undefined },
@@ -1235,6 +1235,17 @@ describe("LaneDiffCheckAdapter truncated output", () => {
     const repo = makeRepo();
     writeFileSync(join(repo, "packages/x/src/a.ts"), "export const a = 2;\n");
     return repo;
+  }
+
+  /** Whether one per-call git command reads the given stream. */
+  function matchesStream(argv: readonly string[], stream: Stream): boolean {
+    if (stream === "status") {
+      return argv.includes("status") && argv.includes("--porcelain=v1");
+    }
+    if (!argv.includes("diff") || !argv.includes("--name-status")) return false;
+    return stream === "cached-name-status"
+      ? argv.includes("--cached")
+      : !argv.includes("--cached");
   }
 
   function rewriteBatchTag(
@@ -1263,15 +1274,6 @@ describe("LaneDiffCheckAdapter truncated output", () => {
   ): { adapter: LaneDiffCheckAdapter; state: { cut: boolean } } {
     const local = new LocalExecutor();
     const state = { cut: false };
-    const matchesPerCall = (argv: readonly string[]): boolean => {
-      if (stream === "status") {
-        return argv.includes("status") && argv.includes("--porcelain=v1");
-      }
-      if (!argv.includes("diff") || !argv.includes("--name-status")) return false;
-      return stream === "cached-name-status"
-        ? argv.includes("--cached")
-        : !argv.includes("--cached");
-    };
     const executor = {
       async run(argv: readonly string[], runOptions?: Parameters<LocalExecutor["run"]>[1]) {
         const outcome = await local.run(argv, runOptions);
@@ -1281,10 +1283,39 @@ describe("LaneDiffCheckAdapter truncated output", () => {
           if (next.applied) state.cut = true;
           return { ...outcome, stdout: next.stdout };
         }
-        if (!matchesPerCall(argv)) return outcome;
+        if (!matchesStream(argv, stream)) return outcome;
         const stdout = rewrite(outcome.stdout);
         if (stdout !== outcome.stdout) state.cut = true;
         return { ...outcome, stdout };
+      },
+    };
+    return { adapter: new LaneDiffCheckAdapter(executor, options), state };
+  }
+
+  /**
+   * An executor whose answer for one stream is not a string at all: a
+   * broken or hostile transport may answer with anything, and the check
+   * must answer with a typed error instead of throwing.
+   */
+  function brokenStdoutAdapter(
+    options: StrategyOptions,
+    stream: Stream,
+    value: unknown,
+  ): { adapter: LaneDiffCheckAdapter; state: { broken: boolean } } {
+    const local = new LocalExecutor();
+    const state = { broken: false };
+    const executor = {
+      async run(argv: readonly string[], runOptions?: Parameters<LocalExecutor["run"]>[1]) {
+        const outcome = await local.run(argv, runOptions);
+        // The batched scan reads every stream in one round, so the round
+        // itself is the answer that is not a string.
+        const target =
+          options === undefined
+            ? argv[0] === "sh" && argv[1] === "-c"
+            : matchesStream(argv, stream);
+        if (!target) return outcome;
+        state.broken = true;
+        return { ...outcome, stdout: value } as unknown as typeof outcome;
       },
     };
     return { adapter: new LaneDiffCheckAdapter(executor, options), state };
@@ -1410,7 +1441,9 @@ describe("LaneDiffCheckAdapter truncated output", () => {
         const repo = changesDirtyRepo();
         const { adapter: cut, state } = cutAdapter(options, "status", (payload) => {
           const entry = payload.split("\0")[0] ?? "";
-          return `${marker}${entry.slice(3)}\0`;
+          // The entry is well formed (two status letters, one space and
+          // the path) apart from the original path that follows it.
+          return `${marker} ${entry.slice(3)}\0`;
         });
         const result = await cut.checkLaneDiff({
           worktreePath: repo,
@@ -1453,6 +1486,157 @@ describe("LaneDiffCheckAdapter truncated output", () => {
     });
     expect(cut).toBe(true);
     expect(result).toEqual({ outcome: "error", reason: "truncated-name-status" });
+  });
+
+  it("returns an error when a name-status record carries a status git never writes", async () => {
+    for (const { options } of strategies) {
+      const repo = changesDirtyRepo();
+      // The same change set without a forged token is clean, so only the
+      // token decides the answer.
+      expect(
+        await new LaneDiffCheckAdapter(
+          new LocalExecutor(),
+          options,
+        ).checkLaneDiff({
+          worktreePath: repo,
+          baseCommit: base(repo),
+          allowedPathPrefixes: PREFIXES,
+        }),
+      ).toEqual({ outcome: "clean" });
+      for (const token of ["Z", "m", "M100", "A "]) {
+        const { adapter: cut, state } = cutAdapter(
+          options,
+          "name-status",
+          (payload) => {
+            const path = payload.split("\0")[1] ?? "";
+            return `${token}\0${path}\0`;
+          },
+        );
+        const result = await cut.checkLaneDiff({
+          worktreePath: repo,
+          baseCommit: base(repo),
+          allowedPathPrefixes: PREFIXES,
+        });
+        expect(state.cut).toBe(true);
+        expect(result).toEqual({
+          outcome: "error",
+          reason: "truncated-name-status",
+        });
+      }
+    }
+  });
+
+  it("returns an error when a status record carries a status git never writes", async () => {
+    for (const { options } of strategies) {
+      const repo = changesDirtyRepo();
+      expect(
+        await new LaneDiffCheckAdapter(
+          new LocalExecutor(),
+          options,
+        ).checkLaneDiff({
+          worktreePath: repo,
+          baseCommit: base(repo),
+          allowedPathPrefixes: PREFIXES,
+        }),
+      ).toEqual({ outcome: "clean" });
+      for (const letters of ["ZZ", "ZM", "MZ"]) {
+        const { adapter: cut, state } = cutAdapter(options, "status", (payload) => {
+          const path = payload.split("\0")[0]?.slice(3) ?? "";
+          return `${letters} ${path}\0`;
+        });
+        const result = await cut.checkLaneDiff({
+          worktreePath: repo,
+          baseCommit: base(repo),
+          allowedPathPrefixes: PREFIXES,
+        });
+        expect(state.cut).toBe(true);
+        expect(result).toEqual({ outcome: "error", reason: "truncated-status" });
+      }
+    }
+  });
+
+  it("returns an error when a status record has no separator between the status and the path", async () => {
+    for (const { options } of strategies) {
+      const repo = changesDirtyRepo();
+      const { adapter: cut, state } = cutAdapter(options, "status", (payload) => {
+        const entry = payload.split("\0")[0] ?? "";
+        // The path is glued to the status letters: the separator is gone.
+        return `${entry.slice(0, 2)}${entry.slice(3)}\0`;
+      });
+      const result = await cut.checkLaneDiff({
+        worktreePath: repo,
+        baseCommit: base(repo),
+        allowedPathPrefixes: PREFIXES,
+      });
+      expect(state.cut).toBe(true);
+      expect(result).toEqual({ outcome: "error", reason: "truncated-status" });
+    }
+  });
+
+  it("returns a typed error instead of throwing when the git output is not a string", async () => {
+    for (const { label, options } of strategies) {
+      for (const stream of ["status", "name-status"] as const) {
+        for (const value of [undefined, Buffer.from("M\0a.ts\0", "utf8")]) {
+          const repo = changesDirtyRepo();
+          const { adapter: broken, state } = brokenStdoutAdapter(
+            options,
+            stream,
+            value,
+          );
+          const result = await broken.checkLaneDiff({
+            worktreePath: repo,
+            baseCommit: base(repo),
+            allowedPathPrefixes: PREFIXES,
+          });
+          expect(state.broken).toBe(true);
+          // The per-call scan hands the answer to the collector, which
+          // refuses it; the batched scan cannot read the record stream at
+          // all and fails the round.
+          expect(result).toEqual(
+            label === "batched"
+              ? {
+                  outcome: "error",
+                  reason: "lane diff check: could not list the changed files",
+                }
+              : {
+                  outcome: "error",
+                  reason:
+                    stream === "status"
+                      ? "truncated-status"
+                      : "truncated-name-status",
+                },
+          );
+        }
+      }
+    }
+  });
+
+  it("reads a rename record as a delete of its source and an add of its destination", async () => {
+    for (const { options } of strategies) {
+      const repo = makeRepo();
+      writeFileSync(join(repo, "packages/x/src/new.ts"), `const t = "${tok}";\n`);
+      git(repo, "add", "packages/x/src/new.ts");
+      const { adapter: cut, state } = cutAdapter(options, "name-status", () =>
+        "R100\0packages/x/src/gone.ts\0packages/x/src/new.ts\0",
+      );
+      const result = await cut.checkLaneDiff({
+        worktreePath: repo,
+        baseCommit: base(repo),
+        allowedPathPrefixes: PREFIXES,
+      });
+      expect(state.cut).toBe(true);
+      if (result.outcome !== "findings")
+        throw new Error(`expected findings, got ${result.outcome}`);
+      // The source of the rename is gone: a check that read it would answer
+      // an error, so the findings prove it was read as a delete.
+      expect(result.findings).toEqual([
+        {
+          path: "packages/x/src/new.ts",
+          line: 1,
+          rule: "secret-pattern:github-token",
+        },
+      ]);
+    }
   });
 
   it("gives the same answer for a complete list as before", async () => {

@@ -82,6 +82,23 @@ const BASE_COMMIT_PATTERN = /^[0-9a-f]{40,64}$/;
 const MAX_SCAN_BUFFER_BYTES = 64 * 1024 * 1024;
 
 /**
+ * The status letters `git diff --name-status` writes (git-diff(1)): A added,
+ * C copied, D deleted, M modified, R renamed, T type changed, U unmerged,
+ * X unknown, B pairing broken. A letter outside this set is not a git
+ * status, so the record is refused instead of being read as a change.
+ */
+const NAME_STATUS_LETTERS = "ACDMRTUXB";
+
+/**
+ * The status letters `git status --porcelain=v1` writes (git-status(1)): a
+ * space (unmodified), M modified, A added, D deleted, R renamed, C copied,
+ * U unmerged, ? untracked, T type changed. `!` (ignored) is not among them:
+ * the command never asks for ignored files, so such an entry is refused
+ * rather than scanned.
+ */
+const PORCELAIN_STATUS_LETTERS = " MADRCUT?";
+
+/**
  * Applied to every git command: the parser pin (no colors, no quoted paths,
  * no mnemonic or missing a/b prefixes) plus the hardening overrides — no
  * fsmonitor, no repository hooks, no attributes file, short submodule
@@ -851,6 +868,9 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
         },
       );
       if (run.error !== undefined || run.exitCode !== 0) return null;
+      // The record stream is text: an answer that is not a string is a
+      // failed round, never a parse of something else.
+      if (typeof run.stdout !== "string") return null;
       return parseBatchOutput(run.stdout, tags, counts);
     };
     const text = (record: BatchRecord): string => record.payload.toString("utf8");
@@ -1258,12 +1278,18 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
    * worktree copy was then removed (`MD`, `AD`) stays scannable from its
    * index blob, so it is classified by the index letter and its missing
    * worktree file is recorded in `worktreeDeleted`.
+   *
+   * A malformed list is refused as a whole: an output that is not a string,
+   * a list without its final NUL, an entry that is not two status letters,
+   * one space and a path, or a status letter this porcelain format never
+   * writes. A token that is not a git status is never read as a change.
    */
   private collectStatusEntries(
-    stdout: string,
+    stdout: unknown,
     changed: Map<string, LaneDiffChangedPath>,
     worktreeDeleted: Set<string>,
   ): boolean {
+    if (typeof stdout !== "string") return false;
     if (stdout === "") return true;
     if (!stdout.endsWith("\0")) return false;
     const fields = stdout.slice(0, -1).split("\0");
@@ -1273,6 +1299,11 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
       if (entry.length < 4) return false;
       const x = entry[0];
       const y = entry[1];
+      // The entry is two status letters, one space and the path: a
+      // separator that is not a space would shift the path by one.
+      if (entry[2] !== " ") return false;
+      if (!PORCELAIN_STATUS_LETTERS.includes(x)) return false;
+      if (!PORCELAIN_STATUS_LETTERS.includes(y)) return false;
       const path = entry.slice(3);
       if (x === "?" && y === "?") {
         changed.set(path, { path, status: "untracked" });
@@ -1297,14 +1328,22 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
   /**
    * Parse `git diff --name-status -z`: NUL-separated status letters then
    * paths. With `--no-renames` a rename arrives as a delete/add pair; a
-   * copy still carries a second path and is split the same way. Paths are
+   * copy or a rename still carries a second path and is split the same
+   * way — the copy's source stays, the rename's source is gone. Paths are
    * merged into the changed set without overriding an entry the status
    * already named.
+   *
+   * A malformed list is refused as a whole: an output that is not a string,
+   * a list without its final NUL, a status token that is not a letter this
+   * diff format writes, a score on a status that carries none, a status
+   * without its path or a copy or rename without its destination. A token
+   * that is not a git status is never read as a change.
    */
   private collectNameStatusEntries(
-    stdout: string,
+    stdout: unknown,
     changed: Map<string, LaneDiffChangedPath>,
   ): boolean {
+    if (typeof stdout !== "string") return false;
     if (stdout === "") return true;
     if (!stdout.endsWith("\0")) return false;
     const fields = stdout.slice(0, -1).split("\0");
@@ -1312,14 +1351,28 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
       const statusField = fields[index];
       if (statusField === "") return false;
       const x = statusField[0];
+      if (!NAME_STATUS_LETTERS.includes(x)) return false;
+      const score = statusField.slice(1);
+      if (x === "C" || x === "R") {
+        // A rename or a copy carries its similarity score ("R100").
+        if (score !== "" && !/^[0-9]+$/.test(score)) return false;
+      } else if (score !== "") {
+        // No other status carries one.
+        return false;
+      }
       const path = fields[index + 1] ?? "";
       index += 1;
       if (path === "") return false;
-      if (x === "C") {
-        const copied = fields[index + 1] ?? "";
+      if (x === "C" || x === "R") {
+        const destination = fields[index + 1] ?? "";
         index += 1;
-        if (copied === "") return false;
-        changed.set(copied, { path: copied, status: "added" });
+        if (destination === "") return false;
+        changed.set(destination, { path: destination, status: "added" });
+        if (x === "R" && !changed.has(path)) {
+          // The source of a rename is gone, exactly as `--no-renames`
+          // reports it.
+          changed.set(path, { path, status: "deleted" });
+        }
       }
       const status: LaneDiffFileStatus =
         x === "A" ? "added" : x === "D" ? "deleted" : "modified";
