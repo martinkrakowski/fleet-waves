@@ -1139,4 +1139,23 @@ describe('AdmitBriefUseCase measured brief rules', () => {
     expect(second.outcome).toBe('ready');
     expect(save).toHaveBeenCalledTimes(1);
   });
+
+  it('reads the base of no more owned paths than the measured checker accepts', async () => {
+    const read = commitRead();
+    const { useCase } = setup({ commitRead: read });
+    // More distinct owned paths than the tree check reads: the tree check's entries cannot be reused, so every
+    // owned path past the cap would be a commit read of its own. An `OWNED:` line at the brief's own length limit
+    // carries about twenty thousand paths, and the tree check reads none of them.
+    const owned = Array.from({ length: 20_000 }, (_, index) => (index < 100 ? `d${index}` : 'd0'));
+    const notes = `TIER: 1\nOWNED: ${owned.join(',')}\nDEPENDS: none\n`;
+    expect(notes.length).toBeGreaterThan(60_000);
+    expect(notes.length).toBeLessThanOrEqual(65_536);
+    const result = await useCase.execute({
+      ...request,
+      dispatch: 'DEPENDS: none\n## Files\n- `d0`\n',
+      notes,
+    });
+    expect(vi.mocked(read.readText).mock.calls.length).toBe(64);
+    expect(result.warnings).toContain('measured-rule: owned-cap');
+  });
 });

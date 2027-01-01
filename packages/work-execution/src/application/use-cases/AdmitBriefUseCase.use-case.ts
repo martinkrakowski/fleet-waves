@@ -51,6 +51,12 @@ const MAX_ID_LENGTH = 4096;
 const MAX_LOOKUPS = 128;
 /** The owned paths read for the real-command check when the tree check's entries cannot be reused. */
 const MAX_COMMAND_PATHS = 64;
+/**
+ * The owned paths the measured rules read. The cap is the measured checker's own cap for the list of owned files,
+ * so a brief that names more owned paths than that is measured on its first paths only: the paths past the cap keep
+ * no fact and are never asked of the base.
+ */
+const MAX_MEASURED_PATHS = 64;
 const REQUEST_LIMITS: PlainDataLimits = Object.freeze({
   maxDepth: 2,
   maxKeys: 8,
@@ -520,7 +526,10 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
   private async measuredFacts(request: AdmitBriefRequest, seen: CommitSeen): Promise<Readonly<Record<string, unknown>>> {
     const { dispatch, notes } = request;
     const owned: { path: string; isNew: boolean; lineCountAtBase: number | null }[] = [];
-    for (const path of briefOwnedPaths(dispatch, notes)) {
+    // The base is read for a bounded number of paths: a brief may name more owned paths than the tree check reads,
+    // and then the tree check's entries cannot be reused, so every path past the cap would be a commit read of its
+    // own. The paths past the cap keep no fact, and the checker would refuse them anyway.
+    for (const path of briefOwnedPaths(dispatch, notes).slice(0, MAX_MEASURED_PATHS)) {
       const base = await this.measuredBaseFacts(request, path, seen);
       owned.push({ path, ...base });
     }
