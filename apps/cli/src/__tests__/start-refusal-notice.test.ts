@@ -151,6 +151,16 @@ describe('noteStartRefusal', () => {
     );
   });
 
+  it('records expected artifacts that are no list and leaves the open notice open', async () => {
+    for (const [id, expectedArtifacts] of [['wo-text-list', 'docs/out.md'], ['wo-null-list', null], ['wo-object-list', { 0: 'docs/out.md' }]] as const) {
+      await raise(id, 'proj-1');
+      expect(await note(id, { expectedArtifacts }, incomplete('brief-rejected: a detail'))).toBe('done');
+      expect(await shown(id)).toContain(
+        'open: The start of this work order was refused for its brief: brief-rejected: expectedArtifacts must be an array of strings. ',
+      );
+    }
+  });
+
   it('names only the code for a file address, a path in brackets and a path from the home folder', async () => {
     for (const [id, key] of [['wo-file', 'file:///home/op/x'], ['wo-bracket', '[/etc/hosts]'], ['wo-home', '~/work/x']] as const) {
       const over = { acceptanceChecks: undefined, acceptanceSpec: { ...GOOD.acceptanceSpec, [key]: true } };
@@ -160,7 +170,7 @@ describe('noteStartRefusal', () => {
     }
   });
 
-  it('keeps the full reason for a path inside the repository and for a web address', async () => {
+  it('still keeps, as before, the full reason for a path inside the repository and for a web address', async () => {
     for (const [id, key] of [['wo-repo', 'packages/a/b.ts'], ['wo-web', 'https://example.com/a']] as const) {
       const over = { acceptanceChecks: undefined, acceptanceSpec: { ...GOOD.acceptanceSpec, [key]: true } };
       expect(await note(id, over, incomplete('brief-rejected: a detail'))).toBe('done');

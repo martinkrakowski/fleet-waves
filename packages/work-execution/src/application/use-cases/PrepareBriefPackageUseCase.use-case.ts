@@ -20,7 +20,12 @@
 import { parseSeatTool } from '../../domain/execution-records.js';
 import type { AttemptRunnerRecord, RunnerKind } from '../../domain/execution-records.js';
 import { validateAllowedPathPrefix } from '../../domain/lane-diff-check.js';
-import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
+import {
+  EXPECTED_ARTIFACT_MAX_CHARS,
+  EXPECTED_ARTIFACTS_MAX_ENTRIES,
+  RESERVED_PATH_LIST_ENTRIES,
+  validateWorktreeRelativePath,
+} from '../../domain/worktree-path.js';
 import { isPlanSecretShaped } from '../../domain/lane-plan-sidecar.js';
 import { applyCiGateParity } from '../../domain/ci-gate-parity.js';
 import { isPlainRecordObject } from '../../domain/record-schema-version.js';
@@ -595,7 +600,9 @@ function expectedArtifactText(artifact: unknown): string {
  * The expected artifacts of a brief: the paths the frozen package promises to
  * leave in the worktree. A list that is not an array, a hole in the list, an
  * entry that is not a string and an entry that escapes the worktree or names
- * an absolute path are refused, each with the reason the prepare gives. The
+ * an absolute path are refused, each with the reason the prepare gives. So is
+ * what the acceptance gate cannot read: a list or an entry over its limits, a
+ * blank entry and a reserved name. The
  * check never throws and never answers "valid" for what it cannot read: an
  * entry it cannot turn into text is named by its kind.
  */
@@ -606,12 +613,21 @@ function expectedArtifactsError(
   if (!Array.isArray(request.expectedArtifacts)) {
     return 'expectedArtifacts must be an array of strings';
   }
+  if (request.expectedArtifacts.length > EXPECTED_ARTIFACTS_MAX_ENTRIES) {
+    return `expectedArtifacts must not hold more than ${EXPECTED_ARTIFACTS_MAX_ENTRIES} entries`;
+  }
   for (const artifact of request.expectedArtifacts) {
+    if (typeof artifact === 'string' && artifact.length > EXPECTED_ARTIFACT_MAX_CHARS) {
+      return `an expectedArtifacts entry must not be longer than ${EXPECTED_ARTIFACT_MAX_CHARS} characters`;
+    }
     const refusedReason = validateWorktreeRelativePath(artifact);
     if (refusedReason !== null) {
       return forPreview
         ? 'an expected artifact path is invalid'
         : `expectedArtifacts entry is not a valid worktree-relative path: ${expectedArtifactText(artifact)}`;
+    }
+    if (artifact.trim() === '' || RESERVED_PATH_LIST_ENTRIES.includes(artifact)) {
+      return 'an expectedArtifacts entry must not be blank or a reserved name';
     }
   }
   return null;

@@ -1731,6 +1731,38 @@ describe('StartLaneRunUseCase', () => {
     });
   });
 
+  it('takes a list of expected artifacts up to the limits of the acceptance gate and refuses one past them', async () => {
+    const profile = { repository: 'https://example.com/other.git' };
+    const ports = {
+      ...PREPARE_PORTS,
+      artifactPort: {
+        ...PREPARE_PORTS.artifactPort,
+        async verifyIgnoredPaths({ candidatePaths }: { readonly candidatePaths: readonly string[] }) {
+          return { outcome: 'ignored' as const, checkedPaths: [...candidatePaths] };
+        },
+      },
+    };
+    const useCase = new PrepareBriefPackageUseCase({ ...ports, worktreePath: '/wt' });
+    const list = (length: number) => Array.from({ length }, (_unused, index) => `docs/${index}.md`);
+    const cases: readonly (readonly [string, readonly string[], string | null])[] = [
+      ['1024 entries', list(1024), null],
+      ['1025 entries', list(1025), 'expectedArtifacts must not hold more than 1024 entries'],
+      ['an entry of 16384 characters', ['d'.repeat(16_384)], null],
+      ['an entry of 16385 characters', ['d'.repeat(16_385)], 'an expectedArtifacts entry must not be longer than 16384 characters'],
+      ['the same entry twice', ['docs/out.md', 'docs/out.md'], null],
+      ['a reserved name inside a path', ['docs/constructor'], null],
+      ...['  ', '__proto__', 'constructor', 'prototype'].map(
+        (entry) => [`the entry "${entry}"`, [entry], 'an expectedArtifacts entry must not be blank or a reserved name'] as const,
+      ),
+    ];
+    for (const [name, expectedArtifacts, reason] of cases) {
+      const brief = briefFixture({ expectedArtifacts });
+      expect(startBriefRefusal(brief, profile), name).toBe(reason === null ? null : `brief-rejected: ${reason}`);
+      const prepared = await useCase.previewBriefPackage({ ...brief, worktreePath: '/wt', proseMarkdown: '# Brief' });
+      expect(prepared.outcome, name).toBe(reason === null ? 'previewed' : 'rejected');
+    }
+  });
+
   it('never throws for an entry that cannot be turned into text', async () => {
     const profile = { repository: 'https://example.com/other.git' };
     const brief = briefFixture({ expectedArtifacts: [{ toString: 1 }] as unknown as readonly string[] });

@@ -2202,6 +2202,14 @@ describe('GatePredicateAdapter owned paths and expected artifacts (OWN1b)', () =
     }
   });
 
+  it('accepts an expected artifact of 16384 characters and refuses one of 16385', async () => {
+    for (const [length, outcome] of [[16_384, 'evaluated'], [16_385, 'unavailable']] as const) {
+      const { adapter } = makeAdapter(happyGit);
+      const result = await adapter.evaluateGatePredicates({ ...REQUEST, expectedArtifacts: ['d'.repeat(length)] });
+      expect(result.outcome, String(length)).toBe(outcome);
+    }
+  });
+
   it('refuses a request Proxy that hides ownedPaths or expectedArtifacts, and runs no scan', async () => {
     for (const hidden of ['ownedPaths', 'expectedArtifacts'] as const) {
       const { adapter, executor, fakeDiff } = makeAdapter(happyGit);
