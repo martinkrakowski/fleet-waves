@@ -15,15 +15,17 @@
  * its own older state back. The pull requests the named read did not see keep
  * their place in the stored observation.
  *
- * Every open merge item is settled from here: a pull request that an open item
- * waits for is read by its number when the listing does not hold it, however
- * long ago it ended and whether or not its merge is already recorded.
+ * Every merge item is settled from here, and apart from the listing: a pull
+ * request that an item waits for is read by its number when the listing could
+ * not be read or does not hold it. It is read under the repository the item
+ * names, which after a rename is not the one the project profile names; that
+ * repository must then be named by a stored work order of the same project.
  *
  * It opens no owner item: a merge item exists because somebody waits for that
  * merge, and only the owner-item rules close or reopen it.
  */
 
-import { snapshotPlainData, type IsProxy } from '@fleet/shared';
+import { repositoryKey, sameRepository, snapshotPlainData, type IsProxy } from '@fleet/shared';
 
 import {
   FORGE_OBSERVATION_LIMITS,
@@ -32,6 +34,7 @@ import {
   type ForgeObservationPullRequestRecord,
   type ForgeObservationRecord,
 } from '../../domain/entities/ForgeObservation.js';
+import { parseForgeRepositoryCoordinates } from '../../domain/held-work-order.js';
 import { MERGE_RECORD_SCHEMA_VERSION } from '../../domain/entities/MergeRecord.js';
 import { isCanonicalIso } from '../../domain/lane-activity-records.js';
 import { PLAN_PROJECT_ID_PATTERN } from '../../domain/lane-plan-records.js';
@@ -51,9 +54,10 @@ import type {
 import type { ForgeReadPort, ForgeRepositoryRef } from '../ports/out/ForgeReadPort.out-port.js';
 import type { LanePlanRepositoryPort } from '../ports/out/LanePlanRepositoryPort.out-port.js';
 import type { MergeRecordRepositoryPort } from '../ports/out/MergeRecordRepositoryPort.out-port.js';
-import type { OwnerItemsReadPort } from '../ports/out/OwnerItemsReadPort.out-port.js';
+import type { AwaitedMerge, AwaitedMergesReader } from '../ports/out/OwnerItemsReadPort.out-port.js';
 import type { OwnerItemsWritePort, ResolvePlanDecisionResult } from '../ports/out/OwnerItemsWritePort.out-port.js';
 import type { ProjectProfileReadPort, ProjectProfileView } from '../ports/out/ProjectProfileReadPort.out-port.js';
+import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
 
 export interface RecordForgeObservationDependencies {
   readonly forgeRead: Pick<ForgeReadPort, 'listPullRequests' | 'readPullRequest'>;
@@ -61,8 +65,9 @@ export interface RecordForgeObservationDependencies {
   readonly mergeRecords: Pick<MergeRecordRepositoryPort, 'saveMergeRecord' | 'listMergeRecords'>;
   readonly links: Pick<LanePlanRepositoryPort, 'listPullRequestLinks'>;
   readonly ownerItems: Pick<OwnerItemsWritePort, 'observePullRequest'>;
-  /** The open merge items: the pull requests somebody waits for. */
-  readonly ownerItemsRead: Pick<OwnerItemsReadPort, 'readOwnerItems'>;
+  /** The merge items: the pull requests somebody waits for. */
+  readonly ownerItemsRead: AwaitedMergesReader;
+  readonly workOrders: Pick<WorkOrderRepositoryPort, 'listWorkOrdersByProject'>;
   readonly profiles: ProjectProfileReadPort;
   /** The trusted Proxy detector used for the request snapshot and the observation. */
   readonly isProxy: IsProxy;
@@ -75,17 +80,20 @@ const DEFAULT_MERGE_WINDOW_DAYS = 14;
 const DAY_MS = 86_400_000;
 /** Newer observations applied after an overtaken update before the sync gives up and says so. */
 const MAX_NEWER_OBSERVATIONS = 3;
+/** The most pull requests one sync reads for merge items, over every project. */
+const MAX_AWAITED_READS = 200;
+/** Stands in the report for a repository text that is no address; the text itself is never repeated. */
+const UNREADABLE_REPOSITORY = 'not-readable';
 const REQUEST_LIMITS = Object.freeze({ maxDepth: 2, maxKeys: 3, maxArrayLength: 0, maxNodes: 8 });
 const REQUEST_KEYS: readonly string[] = ['projectId', 'pr', 'mergedSinceIso'];
 
 interface Target {
   readonly projectId: string;
+  /** `owner/repo`, whatever form of address the profile holds. */
   readonly repository: string;
   readonly ref: ForgeRepositoryRef;
   /** The linked pull requests of the repository that have no merge record, newest first. */
   readonly linked: readonly number[];
-  /** The pull requests of the repository an open merge item waits for; null when the items could not be read. */
-  readonly awaited: readonly number[] | null;
 }
 
 /** The pull requests of one read, or null when the forge could not be read in full. */
@@ -98,7 +106,7 @@ class SyncAccount {
   ownerItems = 0;
   readonly problems = new Set<ForgeSyncProblem>();
 
-  constructor(private readonly target: Target) {}
+  constructor(private readonly target: Pick<Target, 'projectId' | 'repository'>) {}
 
   report(): ForgeRepositorySync {
     const { projectId, repository } = this.target;
@@ -107,22 +115,39 @@ class SyncAccount {
   }
 }
 
+/** One account per project and repository, in the order they are first asked for. */
+class SyncAccounts {
+  private readonly accounts = new Map<string, SyncAccount>();
+
+  of(target: Pick<Target, 'projectId' | 'repository'>): SyncAccount {
+    const key = `${target.projectId}:${target.repository.toLowerCase()}`;
+    const account = this.accounts.get(key) ?? new SyncAccount(target);
+    this.accounts.set(key, account);
+    return account;
+  }
+
+  addToAll(problem: ForgeSyncProblem): void {
+    for (const account of this.accounts.values()) account.problems.add(problem);
+  }
+
+  reports(): ForgeRepositorySync[] {
+    return [...this.accounts.values()].map((account) => account.report());
+  }
+}
+
 function refused(reason: RecordForgeObservationRefusalReason): RecordForgeObservationResult {
   return { outcome: 'refused', reason };
 }
 
-/** `owner/repo` as the forge read's ref; null for any other shape. */
-function repositoryRef(repository: string): ForgeRepositoryRef | null {
-  const [owner, repo, ...rest] = repository.split('/');
-  return owner && repo && rest.length === 0 ? { owner, repo } : null;
+/** A stored repository address as the forge read's ref and its `owner/repo` text; null for anything else. */
+function readRepositoryAddress(address: string): Pick<Target, 'repository' | 'ref'> | null {
+  const ref = parseForgeRepositoryCoordinates(address);
+  return ref === null ? null : { repository: `${ref.owner}/${ref.repo}`, ref };
 }
 
-function sameRepository(left: string, right: string): boolean {
-  return left.toLowerCase() === right.toLowerCase();
-}
-
+/** The same key for the earlier and the current name of a renamed repository, where the rename is declared. */
 function pullRequestKey(repository: string, number: number): string {
-  return `${repository.toLowerCase()}#${number}`;
+  return `${repositoryKey(repository)}#${number}`;
 }
 
 /** Reads the untrusted request once; null for anything but the declared shape. */
@@ -139,7 +164,7 @@ function parseRequest(input: unknown, isProxy: IsProxy): RecordForgeObservationR
   }
   if (pr !== undefined) {
     if (pullRequestRefError('pr', pr) !== null) return null;
-    if (repositoryRef((pr as { readonly repository: string }).repository) === null) return null;
+    if (readRepositoryAddress((pr as { readonly repository: string }).repository) === null) return null;
   }
   if (mergedSinceIso !== undefined && !isCanonicalIso(mergedSinceIso)) return null;
   return request as RecordForgeObservationRequest;
@@ -162,21 +187,34 @@ export class RecordForgeObservationUseCase implements RecordForgeObservationPort
     const nowIso = readClock(deps);
     if (nowIso === null) return refused('invalid-clock');
 
-    const targets = await resolveTargets(deps, request);
-    if (typeof targets === 'string') return refused(targets);
+    const resolved = await resolveTargets(deps, request);
+    if (typeof resolved === 'string') return refused(resolved);
+    const { projects, targets } = resolved;
 
     const windowMs = (deps.mergeWindowDays ?? DEFAULT_MERGE_WINDOW_DAYS) * DAY_MS;
     const mergedSince = request.mergedSinceIso ?? new Date(Date.parse(nowIso) - windowMs).toISOString();
-    const repositories: ForgeRepositorySync[] = [];
+    const accounts = new SyncAccounts();
+    for (const projectId of projects) {
+      if (!targets.some((target) => target.projectId === projectId)) {
+        accounts.of({ projectId, repository: UNREADABLE_REPOSITORY }).problems.add('repository-not-readable');
+      }
+    }
+    const applied = new Set<string>();
+    const notStored: Target[] = [];
     for (const target of targets) {
-      const account = new SyncAccount(target);
+      const account = accounts.of(target);
       if (request.pr === undefined) {
-        await syncRepository(deps, target, mergedSince, nowIso, account);
+        const numbers = await syncRepository(deps, target, mergedSince, nowIso, account);
+        if (numbers === null) notStored.push(target);
+        for (const number of numbers ?? []) applied.add(awaitedKey({ ...target, number }));
       } else {
         await syncOnePullRequest(deps, target, request.pr.number, nowIso, account);
       }
-      repositories.push(account.report());
     }
+    if (request.pr === undefined) {
+      await settleAwaited(deps, { projects, targets, notStored, applied, closedSinceIso: mergedSince, readAtIso: nowIso }, accounts);
+    }
+    const repositories = accounts.reports();
     return repositories.every((repository) => repository.problems.length === 0)
       ? { outcome: 'recorded', repositories }
       : { outcome: 'unavailable', reason: 'sync-incomplete', repositories };
@@ -196,7 +234,7 @@ function readClock(deps: RecordForgeObservationDependencies): string | null {
 async function resolveTargets(
   deps: RecordForgeObservationDependencies,
   request: RecordForgeObservationRequest,
-): Promise<readonly Target[] | RecordForgeObservationRefusalReason> {
+): Promise<{ readonly projects: readonly string[]; readonly targets: readonly Target[] } | RecordForgeObservationRefusalReason> {
   let profiles: readonly ProjectProfileView[];
   try {
     if (request.projectId !== undefined) {
@@ -215,65 +253,153 @@ async function resolveTargets(
 
   const pr = request.pr;
   if (pr !== undefined) {
-    profiles = profiles.filter((profile) => sameRepository(profile.repository, pr.repository));
+    profiles = profiles.filter((profile) => {
+      const address = readRepositoryAddress(profile.repository);
+      return address !== null && sameRepository(address.repository, pr.repository);
+    });
     if (profiles.length === 0) return 'repository-not-registered';
     if (profiles.length > 1) return 'repository-ambiguous';
   }
 
   const targets: Target[] = [];
   try {
-    const waiting = pr === undefined ? await readAwaitedPullRequests(deps) : [];
     const merges = pr === undefined ? await deps.mergeRecords.listMergeRecords() : [];
     const merged = new Set(merges.map((record) => pullRequestKey(record.repository, record.number)));
-    for (const { projectId, repository } of profiles) {
-      const ref = repositoryRef(repository);
-      if (ref === null) return 'repository-not-registered';
+    for (const { projectId, repository: stored } of profiles) {
+      const address = readRepositoryAddress(stored);
+      // The caller reports it; the project's merge items name their own repository and are still settled.
+      if (address === null) continue;
+      const { repository, ref } = address;
       const links = pr === undefined ? await deps.links.listPullRequestLinks(projectId) : [];
       const linked = links
         .filter((link) => sameRepository(link.repository, repository))
         .filter((link) => !merged.has(pullRequestKey(link.repository, link.number)))
         .map((link) => link.number)
         .sort((left, right) => right - left);
-      const awaited = waiting === null
-        ? null
-        : waiting
-            .filter((entry) => entry.projectId === projectId && sameRepository(entry.repository, repository))
-            .map((entry) => entry.number);
-      targets.push({ projectId, repository, ref, linked: [...new Set(linked)], awaited });
+      targets.push({ projectId, repository, ref, linked: [...new Set(linked)] });
     }
   } catch {
     return 'links-unreadable';
   }
-  return targets;
+  return { projects: profiles.map(({ projectId }) => projectId), targets };
 }
 
-/** Every pull request an open merge item names; null when the items could not be read in full. */
-async function readAwaitedPullRequests(
+interface AwaitedScope {
+  readonly projects: readonly string[];
+  readonly targets: readonly Target[];
+  /** The repositories whose observation was not stored: a newer sync or a broken store, already reported. */
+  readonly notStored: readonly Target[];
+  /** The `awaitedKey` of each pull request the listings already settled. */
+  readonly applied: ReadonlySet<string>;
+  readonly closedSinceIso: string;
+  readonly readAtIso: string;
+}
+
+function awaitedKey({ projectId, repository, number }: AwaitedMerge): string {
+  return `${projectId}:${pullRequestKey(repository, number)}`;
+}
+
+/**
+ * Settles each merge item whose pull request no listing settled, one read at a time: one that cannot be
+ * read is reported and the others go on. Nothing here is folded into the stored observation, which says
+ * what a listing held.
+ */
+async function settleAwaited(
   deps: RecordForgeObservationDependencies,
-): Promise<readonly { readonly projectId: string; readonly repository: string; readonly number: number }[] | null> {
-  try {
-    const read = await deps.ownerItemsRead.readOwnerItems();
-    if (read.outcome !== 'read') return null;
-    return read.items
-      .filter((item) => item.kind === 'merge' && item.state === 'open')
-      .flatMap(({ projectId, refs }) =>
-        refs.flatMap((ref) =>
-          ref.kind === 'pr' ? [{ projectId, repository: ref.repository, number: ref.number }] : [],
-        ),
-      );
-  } catch {
-    return null;
+  scope: AwaitedScope,
+  accounts: SyncAccounts,
+): Promise<void> {
+  const read = await deps.ownerItemsRead
+    .readAwaitedMerges({ closedSinceIso: scope.closedSinceIso })
+    .catch(() => null);
+  if (read?.outcome !== 'read') {
+    accounts.addToAll('owner-items-not-read');
+    return;
+  }
+  if (!read.complete) accounts.addToAll('awaited-pull-requests-left');
+  const repositoryProblem = awaitedRepositoryCheck(deps, scope.targets);
+  const seen = new Set(scope.applied);
+  let reads = 0;
+  for (const { projectId, repository: stored, number } of read.awaited) {
+    if (!scope.projects.includes(projectId)) continue;
+    const address = readRepositoryAddress(stored);
+    if (address === null) {
+      accounts.of({ projectId, repository: UNREADABLE_REPOSITORY }).problems.add('repository-not-readable');
+      continue;
+    }
+    const key = awaitedKey({ projectId, repository: address.repository, number });
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const target: Target = { projectId, ...address, linked: [] };
+    if (holdsRepository(scope.notStored, target)) continue;
+    const account = accounts.of(target);
+    const problem = reads >= MAX_AWAITED_READS ? 'awaited-pull-requests-left' : await repositoryProblem(target);
+    if (problem !== null) {
+      account.problems.add(problem);
+      continue;
+    }
+    reads += 1;
+    await settleOneAwaited(deps, target, number, scope.readAtIso, account);
   }
 }
 
-/** A repository scan: one observation, and its consequences only after the store accepted it. */
+async function settleOneAwaited(
+  deps: RecordForgeObservationDependencies,
+  target: Target,
+  number: number,
+  readAtIso: string,
+  account: SyncAccount,
+): Promise<void> {
+  const pullRequest = await readByNumber(deps, target, number);
+  // The same validation as a listed read; a read it refuses proves nothing.
+  const validated = typeof pullRequest === 'string' ? null : createObservation(deps, target, readAtIso, [pullRequest]);
+  if (validated === null) {
+    account.problems.add(pullRequest === 'not-found' ? 'pull-request-not-found' : 'awaited-pull-request-not-read');
+    return;
+  }
+  account.pullRequests += 1;
+  await applyPullRequests(deps, target, validated.toRecord().pullRequests, readAtIso, account);
+}
+
+function holdsRepository(targets: readonly Target[], { projectId, repository }: Target): boolean {
+  return targets.some((own) => own.projectId === projectId && sameRepository(own.repository, repository));
+}
+
+/** Why an item's repository may not be read, or null: it is the project's own, or a stored work order of the project names it. */
+function awaitedRepositoryCheck(
+  deps: RecordForgeObservationDependencies,
+  targets: readonly Target[],
+): (target: Target) => Promise<ForgeSyncProblem | null> {
+  const named = new Map<string, ReadonlySet<string> | null>();
+  const namedByWorkOrders = async (projectId: string): Promise<ReadonlySet<string> | null> => {
+    try {
+      const orders = await deps.workOrders.listWorkOrdersByProject(projectId);
+      const addresses = orders
+        .filter((order) => order.projectId === projectId)
+        .map((order) => readRepositoryAddress(order.repository));
+      return new Set(addresses.flatMap((address) => (address === null ? [] : [repositoryKey(address.repository)])));
+    } catch {
+      return null;
+    }
+  };
+  return async (target) => {
+    const { projectId, repository } = target;
+    if (holdsRepository(targets, target)) return null;
+    if (!named.has(projectId)) named.set(projectId, await namedByWorkOrders(projectId));
+    const repositories = named.get(projectId);
+    if (!repositories) return 'work-orders-not-read';
+    return repositories.has(repositoryKey(repository)) ? null : 'awaited-repository-unknown';
+  };
+}
+
+/** A repository scan: one observation, and its consequences only after the store accepted it. Answers the pull requests it applied, or null when the observation was not stored: the repository is then left alone. */
 async function syncRepository(
   deps: RecordForgeObservationDependencies,
   target: Target,
   mergedSince: string,
   readAtIso: string,
   account: SyncAccount,
-): Promise<void> {
+): Promise<readonly number[] | null> {
   const read = await readRepository(deps, target, mergedSince, account);
   let observation = read === null ? null : createObservation(deps, target, readAtIso, read);
   const pullRequests = observation === null ? null : observation.toRecord().pullRequests;
@@ -284,19 +410,21 @@ async function syncRepository(
   }
   if (observation === null) {
     account.problems.add('observation-refused');
-    return;
+    return null;
   }
   try {
     const saved = await deps.observations.saveObservation({ observation });
     if (saved.outcome !== 'saved') {
       account.problems.add(saved.outcome === 'conflict' ? 'observation-conflict' : 'observation-refused');
-      return;
+      return null;
     }
   } catch {
     account.problems.add('observation-not-saved');
-    return;
+    return null;
   }
-  if (pullRequests !== null) await applyPullRequests(deps, target, pullRequests, readAtIso, account);
+  if (pullRequests === null) return [];
+  await applyPullRequests(deps, target, pullRequests, readAtIso, account);
+  return pullRequests.map(({ number }) => number);
 }
 
 /**
@@ -466,7 +594,7 @@ function createObservation(
   return created.success ? created.value : null;
 }
 
-/** The listing, plus each awaited or linked pull request it does not hold; null when any read failed. */
+/** The listing, plus each linked pull request it does not hold; null when any read failed. */
 async function readRepository(
   deps: RecordForgeObservationDependencies,
   target: Target,
@@ -482,9 +610,7 @@ async function readRepository(
     return null;
   }
   const held = new Set(pullRequests.map((pullRequest) => pullRequest.number));
-  // The listing is still worth recording when the items could not be read; the report says what was left.
-  if (target.awaited === null) account.problems.add('owner-items-not-read');
-  for (const number of new Set([...(target.awaited ?? []), ...target.linked])) {
+  for (const number of target.linked) {
     if (held.has(number)) continue;
     if (pullRequests.length >= FORGE_OBSERVATION_LIMITS.maxPullRequests) {
       // One observation holds no more; the merges recorded now make room for the rest next time.
@@ -523,7 +649,6 @@ async function applyPullRequests(
   readAtIso: string,
   account: SyncAccount,
 ): Promise<void> {
-  account.pullRequests = pullRequests.length;
   const mergedRecorded = new Set<number>();
   for (const pullRequest of pullRequests) {
     if (pullRequest.state === 'merged' && await saveMerge(deps, target, pullRequest, readAtIso, account)) {

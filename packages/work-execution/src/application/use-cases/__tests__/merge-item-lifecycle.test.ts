@@ -30,6 +30,23 @@ import { RecordForgeObservationUseCase } from '../RecordForgeObservationUseCase.
 const PROJECT = 'proj-1';
 const REPOSITORY = 'example-org/example-repo';
 const NUMBER = 12;
+/** What the forge sync can see: the table below holds in each of these installations. */
+interface Installation {
+  readonly name: string;
+  /** The repository address the project profile holds. */
+  readonly profileRepository: string;
+  /** Whether the forge answers the listing; reads by number always work, under the current name only. */
+  readonly listing: boolean;
+}
+const PLAIN: Installation = { name: 'a listed repository', profileRepository: REPOSITORY, listing: true };
+const INSTALLATIONS: readonly Installation[] = [
+  PLAIN,
+  { name: 'a clone address', profileRepository: `https://github.com/${REPOSITORY}.git`, listing: true },
+  { name: 'an ssh address whose listing is unavailable', profileRepository: `git@github.com:${REPOSITORY}.git`, listing: false },
+  { name: 'a profile with the former name', profileRepository: 'https://github.com/example-org/former-name.git', listing: false },
+  { name: 'a profile without a readable address', profileRepository: 'https://forge.example/example-org/example-repo', listing: false },
+];
+
 const START_MS = Date.UTC(2026, 11, 5, 10);
 const MINUTE_MS = 60_000;
 const DAY_MS = 1_440 * MINUTE_MS;
@@ -50,7 +67,7 @@ type Step =
   | 'merge'
   | 'wait-20-days';
 
-function world(recorderBound = true) {
+function world(recorderBound = true, installation = PLAIN) {
   let nowMs = START_MS;
   const nowIso = () => new Date(nowMs).toISOString();
   const pullRequest: { state: 'open' | 'closed' | 'merged'; endedAtIso: string | null } = { state: 'open', endedAtIso: null };
@@ -111,7 +128,7 @@ function world(recorderBound = true) {
       id: 'wo-example-1',
       projectId: PROJECT,
       laneId: 'lane-1',
-      repository: REPOSITORY,
+      repository: `https://github.com/${REPOSITORY}.git`,
       planRef: { projectId: PROJECT, planId: 'plan-1', laneId: 'lane-1' },
     };
     const ctx = { deps: { parkNotice, workOrderRepo: { findWorkOrderById: async () => workOrder } } };
@@ -128,22 +145,29 @@ function world(recorderBound = true) {
         // Whatever happens here happens after the forge answered and before the sync writes.
         nowMs += MINUTE_MS;
         await insideSync?.();
+        if (!installation.listing) return { outcome: 'unavailable', reason: 'timed-out' };
         return { outcome: 'listed', pullRequests };
       },
-      readPullRequest: async () => ({
-        outcome: 'found',
-        pullRequest: { ...view(), mergeState: 'unknown', isCrossRepository: false, headRepositoryOwner: 'example-org', mergeCommitSha: null },
-      }),
+      readPullRequest: async ({ repository }) => {
+        if (`${repository?.owner}/${repository?.repo}` !== REPOSITORY) return { outcome: 'not-found' };
+        return {
+          outcome: 'found',
+          pullRequest: { ...view(), mergeState: 'unknown', isCrossRepository: false, headRepositoryOwner: 'example-org', mergeCommitSha: null },
+        };
+      },
     },
     observations: new ForgeObservationRepositoryAdapter(),
     mergeRecords: new MergeRecordRepositoryAdapter(),
     links: new LanePlanRepositoryAdapter(),
     ownerItems: new OwnerItemsWriteAdapter({ resolveOwnerItem: (request, actor) => resolve.resolveOwnerItem(request, actor) }),
     ownerItemsRead: new OwnerItemsReadAdapter({ listOwnerItems: (request) => list.listOwnerItems(request) }, nowIso, { isProxy: types.isProxy }),
+    workOrders: {
+      listWorkOrdersByProject: async () => [{ projectId: PROJECT, repository: `https://github.com/${REPOSITORY}.git` } as never],
+    },
     profiles: {
       readProjectProfile: async () => null,
       listActiveProfiles: async () => [
-        { projectId: PROJECT, status: 'active', repository: REPOSITORY, clones: {}, gateProcedures: [], revision: 1 },
+        { projectId: PROJECT, status: 'active', repository: installation.profileRepository, clones: {}, gateProcedures: [], revision: 1 },
       ],
     },
     isProxy: types.isProxy,
@@ -151,8 +175,11 @@ function world(recorderBound = true) {
   });
   const runSync = async (inside: (() => Promise<unknown>) | null = null) => {
     insideSync = inside;
-    // Every sync of the table is complete: a problem would mean that it left something undone.
-    expect(await sync.execute({})).toMatchObject({ outcome: 'recorded' });
+    // The listing is the only thing that may be missing: any other problem means something was left undone.
+    const result = await sync.execute({});
+    const problems = result.outcome === 'refused' ? [result.reason] : result.repositories.flatMap((entry) => entry.problems);
+    const missing = ['forge-read-unavailable', 'repository-not-readable'];
+    expect(problems.filter((problem) => installation.listing || !missing.includes(problem))).toEqual([]);
   };
 
   const steps: Record<Step, () => Promise<unknown>> = {
@@ -224,10 +251,16 @@ const ORDERS: readonly (readonly [readonly Step[], readonly string[]])[] = [
 ];
 
 describe('the merge owner item between the park and the forge sync', () => {
-  it.each(ORDERS.map(([steps, expected]) => ({ order: steps.join(', '), steps, expected })))(
-    'after $order the next sync leaves $expected, and so does the one after it',
-    async ({ steps, expected }) => {
-      const home = world();
+  it.each(
+    INSTALLATIONS.flatMap((installation) =>
+      // Without a readable address nothing is listed, so nothing can happen inside a listing.
+      ORDERS.filter(([steps]) => installation.profileRepository.includes('github') || !steps.some((step) => step.includes('inside')))
+        .map(([steps, expected]) => ({ installation, where: installation.name, order: steps.join(', '), steps, expected })),
+    ),
+  )(
+    'with $where, after $order the next sync leaves $expected, and so does the one after it',
+    async ({ installation, steps, expected }) => {
+      const home = world(true, installation);
       for (const step of steps) await home.step(step);
       await home.step('sync');
       expect(await home.items()).toEqual(expected);

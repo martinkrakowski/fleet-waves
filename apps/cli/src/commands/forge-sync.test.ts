@@ -19,6 +19,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { AdvanceLaneRunUseCase } from '@fleet/work-execution';
 import type { ForgeListedPullRequest, RecordForgeObservationRequest } from '@fleet/work-execution';
 
 import { forgeCommands, forgeSyncIfDue } from './forge.js';
@@ -102,15 +103,15 @@ describe('forge sync', () => {
   });
 
   /** The composed runtime of an installation with one project, over a forge that lists two pull requests. */
-  async function composed() {
+  async function composed(repository = REPOSITORY, conductor?: object) {
     const runtime = createFleetCliRuntime({
       stateDir,
-      installation: { forge: { mode: 'github', owner: 'example-org', repo: 'repository-a' } } as never,
+      installation: { forge: { mode: 'github', owner: 'example-org', repo: 'repository-a' }, ...(conductor === undefined ? {} : { policy: { conductor } }) } as never,
     });
     const registered = await runtime.coordination.registerProjectProfile.registerProjectProfile({
       projectId: PROJECT,
       displayName: 'Project A',
-      repository: REPOSITORY,
+      repository,
       designatedDispatcherHost: 'example-host',
       policyRevision: 'policy-1',
       defaultBranch: 'main',
@@ -155,35 +156,75 @@ describe('forge sync', () => {
     ]);
   });
 
-  it('closes the merge item a park opened after its pull request had already left the listing', async () => {
-    const runtime = await composed();
-    runtime.execution.forgeRead.readPullRequest = async () => ({
-      outcome: 'found',
-      pullRequest: {
-        number: 9, state: 'closed', mergeState: 'unknown', headSha: '9'.repeat(40), headRef: 'feature-9', baseRef: 'main',
-        isCrossRepository: false, headRepositoryOwner: 'example-org', mergedAtIso: null, closedAtIso: MERGED_AT, mergeCommitSha: null,
-      },
+  /** Parks a run for the owner to merge through the real advance and the composed park notice. */
+  async function parkForOwner(runtime: FleetCliRuntime, repository: string) {
+    const { laneRunRepository: runRepo, laneRunJournal: runJournal, parkNotice } = runtime.conductor;
+    const runId = 'run-01JB0000000000000000000000';
+    const nowIso = new Date().toISOString();
+    await runtime.execution.workOrderRepository.saveWorkOrder({
+      id: 'wo-example-1', projectId: PROJECT, taskId: 'task-1', laneId: 'lane-1', repository, baseCommit: 'b'.repeat(40),
+      ownedPaths: ['src'], policyRevision: 'policy-1', prerequisiteWorkOrderIds: [], state: 'approved', revision: 1,
+      createdAtIso: nowIso, updatedAtIso: nowIso,
     });
-    const parked = await runtime.conductor.parkNotice.recordParkAttention({
-      key: 'run-example-1/park@1',
-      projectId: PROJECT,
-      workOrderId: 'wo-example-1',
-      runId: 'run-example-1',
-      reason: 'owner-merge',
-      parkCount: 1,
-      mergeItem: { repository: REPOSITORY, number: 9, laneId: 'lane-1', planId: 'plan-1' },
+    // Parked in the record but not yet in the journal: the next advance repairs that and raises the notice.
+    const created = await runRepo.create({
+      version: 1, runId, workOrderId: 'wo-example-1', tier: 2, seatPlanRef: 'a'.repeat(64),
+      cursors: { 'first-pass': 0, fix: null, review: null }, round: 0, attemptIds: [], prNumber: 9,
+      parked: { reason: 'owner-merge', qualifier: null, parkedFrom: 'merging', questionId: null },
+      parkCount: 1, lease: null, revision: 1, runPolicyRevision: 'policy-1', schemaVersion: 1,
     });
-    expect(parked).toEqual({ outcome: 'recorded' });
-    const states = async () => {
-      const listed = await runtime.coordination.listOwnerItems.listOwnerItems({ kind: 'merge' });
-      return listed.outcome === 'listed' ? listed.items.map(({ item }) => item.state) : listed;
-    };
-    expect(await states()).toEqual(['open']);
+    expect(created.outcome).toBe('saved');
+    const leaseUntilIso = new Date(Date.parse(nowIso) + 600_000).toISOString();
+    expect((await runRepo.acquireLease(runId, { holderId: 'holder-1', observedFence: 0, leaseUntilIso, nowIso })).outcome).toBe('saved');
+    let entries = 0;
+    const advance = new AdvanceLaneRunUseCase({
+      runRepo, runJournal, parkNotice, workOrderRepo: runtime.execution.workOrderRepository,
+      newUlid: () => `01JB00000000000000000000${String((entries += 1)).padStart(2, '0')}`,
+    } as never);
+    expect(await advance.advanceLaneRun({ runId, lease: { holderId: 'holder-1', fence: 1 }, halted: false, nowIso } as never))
+      .toEqual({ outcome: 'repaired', state: 'parked' });
+  }
 
-    const { code, stdout } = await run(['forge', 'sync'], runtime);
-    expect(code, stdout).toBe(0);
-    expect(await states()).toEqual(['closed']);
+  const mergeItems = async (runtime: FleetCliRuntime) => {
+    const listed = await runtime.coordination.listOwnerItems.listOwnerItems({ kind: 'merge' });
+    return listed.outcome === 'listed' ? listed.items.map(({ item }) => item.state) : listed;
+  };
+
+  it.each([
+    `https://github.com/${REPOSITORY}.git`,
+    `git@github.com:${REPOSITORY}.git`,
+    'https://github.com/example-org/former-name.git',
+  ])('closes the merge item of a parked run on the scheduled sync of a profile with %s', async (profileRepository) => {
+    const runtime = await composed(profileRepository, { enabled: true, mergeOwnerItems: true });
+    runtime.execution.forgeRead.listPullRequests = async () => ({ outcome: 'unavailable', reason: 'partial-pull-requests' });
+    runtime.execution.forgeRead.readPullRequest = async ({ repository }) =>
+      repository?.repo !== 'repository-a' ? { outcome: 'not-found' } : {
+        outcome: 'found',
+        pullRequest: {
+          number: 9, state: 'merged', mergeState: 'unknown', headSha: '9'.repeat(40), headRef: 'feature-9', baseRef: 'main',
+          isCrossRepository: false, headRepositoryOwner: 'example-org', mergedAtIso: MERGED_AT, closedAtIso: null, mergeCommitSha: null,
+        },
+      };
+    await parkForOwner(runtime, `https://github.com/${REPOSITORY}.git`);
+    expect(await mergeItems(runtime)).toEqual(['open']);
+
+    const { stdout } = await run(['--state-dir', stateDir, 'forge', 'sync', '--if-due'], runtime);
+    expect(JSON.parse(stdout)).toMatchObject({ outcome: 'ran', syncOutcome: 'unavailable' });
+    expect(await mergeItems(runtime)).toEqual(['closed']);
   });
+
+  it.each([undefined, { enabled: true }, { enabled: true, mergeOwnerItems: false }, { enabled: true, mergeOwnerItems: 'true' }])(
+    'parks as before and never asks for a merge item when the conductor policy is %j',
+    async (conductor) => {
+      const runtime = await composed(REPOSITORY, conductor);
+      const recordOwnerItem = vi.spyOn(runtime.coordination.recordOwnerItem, 'recordOwnerItem');
+      await parkForOwner(runtime, REPOSITORY);
+      expect(recordOwnerItem).not.toHaveBeenCalled();
+      expect(await mergeItems(runtime)).toEqual([]);
+      const parked = await runtime.conductor.laneRunRepository.get('run-01JB0000000000000000000000');
+      expect(parked?.parked?.questionId).toEqual(expect.any(String));
+    },
+  );
 
   it('exits 1 with a fixed reason and no path for an unreadable store', async () => {
     const runtime = await composed();

@@ -81,8 +81,9 @@ function installation() {
   const mergeRecords = new MergeRecordRepositoryAdapter();
   const links = new LanePlanRepositoryAdapter();
   const itemRepo = new OwnerItemRepositoryAdapter();
-  const clock = { nowIso: () => CREATED };
   let itemCount = 0;
+  // Each item is created a moment after the one before, so their age has an order.
+  const clock = { nowIso: () => new Date(Date.parse(CREATED) + itemCount).toISOString() };
   const recordItem = new RecordOwnerItemUseCase({ itemRepo, clock, ids: { newItemId: () => `item-${(itemCount += 1)}` } });
   const resolveItem = new ResolveOwnerItemUseCase({
     itemRepo,
@@ -100,6 +101,7 @@ function installation() {
       links,
       ownerItems,
       ownerItemsRead,
+      workOrders: { listWorkOrdersByProject: async () => [] },
       profiles: { readProjectProfile: async (id) => (id === PROJECT ? profile() : null), listActiveProfiles: async () => [profile()] },
       isProxy: types.isProxy,
       nowIso: () => nowIso,
@@ -111,9 +113,9 @@ function installation() {
     ownerItems,
     sync,
     /** Somebody waits for the owner to merge pull request `number`; the item id is returned. */
-    waitForMerge: async (number: number) => {
+    waitForMerge: async (number: number, repository = REPO) => {
       const recorded = await recordItem.recordOwnerItem(
-        { projectId: PROJECT, kind: 'merge', subject: null, refs: [{ kind: 'pr', repository: REPO, number }], blocks: [] },
+        { projectId: PROJECT, kind: 'merge', subject: null, refs: [{ kind: 'pr', repository, number }], blocks: [] },
         'example-actor',
       );
       expect(recorded.outcome).toBe('recorded');
@@ -248,26 +250,106 @@ describe('RecordForgeObservationUseCase', () => {
     expect(await home.item(merged)).toMatchObject({ state: 'closed', resolution: { kind: 'merged' } });
     expect(await home.item(closed)).toMatchObject({ state: 'closed', resolution: { kind: 'pr-closed' } });
 
-    // Nobody waits any more, so neither is read again.
+    // A merge is final; a pull request closed without one may reopen, so only that one is read again.
     source.reads.length = 0;
     await home.sync(source.port, T3).execute({});
-    expect(source.reads).toEqual([]);
+    expect(source.reads).toEqual([8]);
   });
 
-  it('records the listing and reports the problem when the open merge items cannot be read', async () => {
-    for (const readOwnerItems of [
+  it('records the listing and reports the problem when the merge items cannot be read', async () => {
+    for (const readAwaitedMerges of [
       async () => ({ outcome: 'not-read' as const, reason: 'unavailable' as const }),
       async () => Promise.reject(new Error('/a/path')),
     ]) {
       const home = installation();
       const id = await home.waitForMerge(1);
-      const result = await home.sync(forge([pull(1, 'closed')]).port, T1, { ownerItemsRead: { readOwnerItems } }).execute({});
+      const result = await home.sync(forge([pull(1, 'closed')]).port, T1, { ownerItemsRead: { readAwaitedMerges } }).execute({});
       expect(result).toEqual({
         outcome: 'unavailable',
         reason: 'sync-incomplete',
         repositories: [report({ ownerItems: 1, problems: ['owner-items-not-read'] })],
       });
       expect(await home.item(id)).toMatchObject({ state: 'closed' });
+    }
+  });
+
+  it('settles every other merge item when one pull request cannot be read, and nothing from an unavailable listing', async () => {
+    const home = installation();
+    const ids = [await home.waitForMerge(4), await home.waitForMerge(5), await home.waitForMerge(6)];
+    const source = forge('unavailable', [pull(4, 'closed'), pull(6, 'merged')]).port;
+    const readPullRequest: typeof source.readPullRequest = async (request) =>
+      (request.ref as { number?: number }).number === 5 ? { outcome: 'unavailable', reason: 'timed-out' } : source.readPullRequest(request);
+    expect(await home.sync({ ...source, readPullRequest }, T1).execute({})).toMatchObject({
+      outcome: 'unavailable',
+      repositories: [{ pullRequests: 2, mergeRecords: 1, ownerItems: 2, problems: ['forge-read-unavailable', 'awaited-pull-request-not-read'] }],
+    });
+    expect(await Promise.all(ids.map(async (id) => (await home.item(id))?.state))).toEqual(['closed', 'open', 'closed']);
+    expect(await home.observations.findObservation(PROJECT, REPO)).toMatchObject({ outcome: 'unavailable', pullRequests: [] });
+  });
+
+  it('settles the 200 oldest of 201 merge items, reports the rest, and settles it next time', async () => {
+    const home = installation();
+    const numbers = Array.from({ length: 201 }, (_, index) => index + 1);
+    for (const number of numbers) await home.waitForMerge(number);
+    const source = forge([], numbers.map((number) => pull(number, 'closed')));
+    expect(await home.sync(source.port, T1).execute({})).toMatchObject({
+      outcome: 'unavailable',
+      repositories: [{ pullRequests: 200, ownerItems: 200, problems: ['awaited-pull-requests-left'] }],
+    });
+    expect(await home.item('item-200')).toMatchObject({ state: 'closed' });
+    expect(await home.item('item-201')).toMatchObject({ state: 'open' });
+    await home.sync(forge([], [pull(201, 'closed')]).port, T2).execute({});
+    expect(await home.item('item-201')).toMatchObject({ state: 'closed' });
+
+    // An item that costs no read comes first, so the 200 reads reach the second page.
+    const paged = installation();
+    await paged.waitForMerge(1, 'example-org/third');
+    for (const number of numbers.slice(1)) await paged.waitForMerge(number);
+    await paged.sync(source.port, T1).execute({});
+    expect(await paged.item('item-201')).toMatchObject({ state: 'closed' });
+  });
+
+  it('reads an item of another repository only when a stored work order of the same project names it', async () => {
+    const other = 'example-org/current-name';
+    const order = (projectId: string, repository: string) => ({ projectId, repository }) as never;
+    const cases: readonly (readonly [() => Promise<readonly never[]>, string | null])[] = [
+      [async () => [order(PROJECT, `git@github.com:${other}.git`)], null],
+      [async () => [order('project-b', other), order(PROJECT, 'example-org/third')], 'awaited-repository-unknown'],
+      [async () => [order(PROJECT, `https://user:word@github.com/${other}`), order(PROJECT, `https://forge.example/${other}`)], 'awaited-repository-unknown'],
+      [async () => Promise.reject(new Error('/a/path')), 'work-orders-not-read'],
+    ];
+    for (const [listWorkOrdersByProject, problem] of cases) {
+      const home = installation();
+      const id = await home.waitForMerge(7, other);
+      const source = forge([], [pull(7, 'closed')]);
+      const result = await home.sync(source.port, T1, { workOrders: { listWorkOrdersByProject } }).execute({});
+      expect(result).toMatchObject({
+        repositories: [{ repository: REPO, problems: [] }, { repository: other, problems: problem === null ? [] : [problem] }],
+      });
+      expect(source.reads).toEqual(problem === null ? [7] : []);
+      expect(await home.item(id)).toMatchObject({ state: problem === null ? 'closed' : 'open' });
+    }
+  });
+
+  it('lists the repository of a clone or ssh address and refuses any other text without repeating it', async () => {
+    const listWith = async (repository: string) => {
+      const source = forge([pull(1, 'open')]);
+      const profiles = { readProjectProfile: async () => null, listActiveProfiles: async () => [profile(PROJECT, repository)] };
+      return { result: await installation().sync(source.port, T1, { profiles }).execute({}), listings: source.listings };
+    };
+    for (const address of [`https://github.com/${REPO}.git`, `https://github.com/${REPO}`, `git@github.com:${REPO}.git`]) {
+      const { result, listings } = await listWith(address);
+      expect(result).toEqual({ outcome: 'recorded', repositories: [report()] });
+      expect(listings).toMatchObject([{ repository: { owner: 'example-org', repo: 'repository-a' } }]);
+    }
+    for (const address of [`https://forge.example/${REPO}.git`, `https://user:word@github.com/${REPO}`, `${REPO}/../x`, `${REPO}?a=b`, '/srv/clones/a', `${REPO}\n--flag`, '']) {
+      const { result, listings } = await listWith(address);
+      expect(result).toEqual({
+        outcome: 'unavailable',
+        reason: 'sync-incomplete',
+        repositories: [report({ repository: 'not-readable', pullRequests: 0, problems: ['repository-not-readable'] })],
+      });
+      expect(listings).toEqual([]);
     }
   });
 
@@ -458,7 +540,7 @@ describe('RecordForgeObservationUseCase', () => {
     const home = installation();
     await home.waitForMerge(3);
     expect(await home.sync(forge('unavailable').port, T1).execute({})).toMatchObject({
-      outcome: 'unavailable', repositories: [{ problems: ['forge-read-unavailable'] }],
+      outcome: 'unavailable', repositories: [{ problems: ['forge-read-unavailable', 'pull-request-not-found'] }],
     });
     const stored = await home.observations.findObservation(PROJECT, REPO);
     expect(stored).toMatchObject({ outcome: 'unavailable', readAtIso: T1, pullRequests: [] });
@@ -719,7 +801,7 @@ describe('RecordForgeObservationUseCase', () => {
         await home.waitForMerge(3);
         if (failedListing) {
           expect(await home.sync(forge('unavailable').port, T1).execute({})).toMatchObject({
-            outcome: 'unavailable', repositories: [{ problems: ['forge-read-unavailable'] }],
+            outcome: 'unavailable', repositories: [{ problems: ['forge-read-unavailable', 'pull-request-not-found'] }],
           });
         }
         const stored = await home.observations.findObservation(PROJECT, REPO);
