@@ -531,6 +531,21 @@ describe('ConductorHaltAdapter and the changes of the marker beside it', () => {
     }
   });
 
+  it('serializes concurrent in-memory changes so the list ends with the marker', async () => {
+    const adapter = new ConductorHaltAdapter();
+    const [halted, lifted] = await Promise.all([
+      adapter.set({ halted: true, nowIso: NOW }),
+      adapter.liftIfChangedAt({ expectedChangedAtIso: NOW, nowIso: LATER }),
+    ]);
+    expect(halted).toEqual({ outcome: 'changed', record: HALTED_RECORD });
+    expect(lifted).toEqual({ outcome: 'lifted', record: LIFTED_RECORD });
+    expect(await adapter.read()).toEqual({ state: 'clear', record: LIFTED_RECORD });
+    expect(await adapter.readHistory()).toEqual({
+      outcome: 'read',
+      records: [HALTED_RECORD, LIFTED_RECORD],
+    });
+  });
+
   it('keeps the marker the one record it always was', async () => {
     const adapter = new ConductorHaltAdapter({ stateDir: tempDir });
     await adapter.set({ halted: true, nowIso: NOW });
@@ -633,8 +648,8 @@ describe('ConductorHaltAdapter and the changes of the marker beside it', () => {
     if (history.outcome !== 'read') return;
     expect(history.records.length).toBeLessThanOrEqual(MAX_HALT_HISTORY_ENTRIES);
     expect(history.records.length).toBeGreaterThanOrEqual(MAX_HALT_HISTORY_ENTRIES - 1);
-    // A list always starts with a halt, so the time before its first change counts.
-    expect(history.records[0]?.halted).toBe(true);
+    // A trimmed list starts with a lift, so omitted time is not counted as running.
+    expect(history.records[0]?.halted).toBe(false);
     const stamps = history.records.map((entry) => Date.parse(entry.changedAtIso));
     expect(stamps.every((stamp, index) => index === 0 || stamp > (stamps[index - 1] ?? stamp))).toBe(true);
   });

@@ -237,6 +237,8 @@ export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCom
   private inMemoryCreditNotice: CreditNoticeRecord | null = null;
   private inMemoryHaltScope: ConductorHaltScopeRecord | null = null;
   private inMemoryHistory: readonly ConductorHaltRecord[] | null = null;
+  /** Serializes in-memory marker changes so their history appends keep the same order. */
+  private inMemoryMutationTail: Promise<void> = Promise.resolve();
 
   constructor(private readonly options: ConductorHaltAdapterOptions = {}) {
     const { fileName } = options;
@@ -347,18 +349,39 @@ export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCom
     request: { readonly halted: boolean; readonly nowIso: string },
     kind: HaltKind,
   ): Promise<ConductorHaltSetResult> {
-    const current = this.inMemoryRecord;
-    if (current !== null && current.halted === request.halted) {
-      if (isPlainHalt(kind)) {
-        await this.recordKind(null, kind);
+    return this.withInMemoryMutation(async () => {
+      const current = this.inMemoryRecord;
+      if (current !== null && current.halted === request.halted) {
+        if (isPlainHalt(kind)) {
+          await this.recordKind(null, kind);
+        }
+        return { outcome: 'unchanged', record: current };
       }
-      return { outcome: 'unchanged', record: current };
+      const record = recordFor(request, current);
+      this.inMemoryRecord = record;
+      await this.recordKind(record.changedAtIso, kind);
+      await this.appendHaltHistory(current, record);
+      return { outcome: 'changed', record };
+    });
+  }
+
+  /**
+   * Run one in-memory marker change after every earlier change. The marker and
+   * its history are one ordered pair of facts, so a later append can never
+   * overtake an earlier one.
+   */
+  private async withInMemoryMutation<T>(apply: () => Promise<T>): Promise<T> {
+    const previous = this.inMemoryMutationTail;
+    let release = (): void => undefined;
+    this.inMemoryMutationTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      return await apply();
+    } finally {
+      release();
     }
-    const record = recordFor(request, current);
-    this.inMemoryRecord = record;
-    await this.recordKind(record.changedAtIso, kind);
-    await this.appendHaltHistory(current, record);
-    return { outcome: 'changed', record };
   }
 
   /**
@@ -666,14 +689,16 @@ export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCom
     const valid = { halted: false, nowIso: snapshot.nowIso };
     const target = this.statePath;
     if (target === null) {
-      const previous = this.inMemoryRecord;
-      const decided = this.compareAndLift(previous, expectedMs, valid, (record) => {
-        this.inMemoryRecord = record;
+      return this.withInMemoryMutation(async () => {
+        const previous = this.inMemoryRecord;
+        const decided = this.compareAndLift(previous, expectedMs, valid, (record) => {
+          this.inMemoryRecord = record;
+        });
+        if (decided.outcome === 'lifted') {
+          await this.appendHaltHistory(previous, decided.record);
+        }
+        return decided;
       });
-      if (decided.outcome === 'lifted') {
-        await this.appendHaltHistory(previous, decided.record);
-      }
-      return decided;
     }
     return withFileLock(`${target}.lock`, async () => {
       let current: ConductorHaltRecord | null;

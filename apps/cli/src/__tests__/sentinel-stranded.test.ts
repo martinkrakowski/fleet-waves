@@ -94,7 +94,7 @@ describe('readStrandedWorkOrders', () => {
   const notice = (workOrderId: unknown, lastRaisedAtIso: unknown): unknown => ({ revision: 1, item: { workOrderId, lastRaisedAtIso } });
 
   it('reports an order whose start was refused from the refusal on, also while halted', async () => {
-    const orders = [order('wo-refused'), order('wo-idle')];
+    const orders = [order('wo-refused'), order('wo-idle', { updatedAtIso: NOW })];
     const refused = async () => [notice('wo-refused', minutesAgo(3)), notice('wo-gone', minutesAgo(9))];
     expect(await readStrandedWorkOrders(deps(orders, { refused, halt: haltState(true, minutesAgo(1)) }))).toEqual([
       { workOrderId: 'wo-refused', code: 'start-refused', sinceIso: minutesAgo(3) },
@@ -222,11 +222,9 @@ describe('readStrandedWorkOrders', () => {
     ]);
   });
 
-  it('counts no waiting time while the conductor is halted', async () => {
+  it('is unknown when the conductor is halted and the order waited before it without a history', async () => {
     const idle = order('wo-idle', { updatedAtIso: minutesAgo(500) });
-    expect(await readStrandedWorkOrders(deps([idle], { halt: haltState(true, minutesAgo(300)) }))).toEqual([
-      { workOrderId: 'wo-idle', code: 'never-started', sinceIso: NOW },
-    ]);
+    expect(await readStrandedWorkOrders(deps([idle], { halt: haltState(true, minutesAgo(300)) }))).toBeNull();
   });
 
   it.each([

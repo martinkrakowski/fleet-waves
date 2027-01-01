@@ -133,8 +133,11 @@ function haltHistoryBase(
  * when it is absent or unreadable, and then the list starts again with the
  * marker that changed.
  *
- * The newest changes win: the cap drops the oldest ones, and a list that would
- * start with a lift loses that entry too, so a list always starts with a halt.
+ * The newest changes win: the cap drops the oldest ones. A trimmed list starts
+ * with a lift, so the time before that boundary is not counted as running. If
+ * the newest full window starts with a halt, that halt is dropped too; the
+ * lift after it becomes the boundary. This keeps an omitted halt/lift pair
+ * from being mistaken for an unhalted stretch before the first retained halt.
  */
 export function nextHaltHistory(
   history: readonly ConductorHaltRecord[] | null,
@@ -144,7 +147,7 @@ export function nextHaltHistory(
   const all = [...haltHistoryBase(history, previous), record];
   const dropped = all.length > MAX_HALT_HISTORY_ENTRIES;
   const kept = dropped ? all.slice(all.length - MAX_HALT_HISTORY_ENTRIES) : all;
-  return dropped && kept.length > 0 && !kept[0].halted ? kept.slice(1) : kept;
+  return dropped && kept.length > 0 && kept[0].halted ? kept.slice(1) : kept;
 }
 
 /** One change of the halt marker as the wait calculation reads it. */
@@ -187,9 +190,12 @@ function haltTransitions(
  * blocked pass, and a credit block that halts the conductor answers now. The
  * history decides the rest: only the time without a halt counts, and the time
  * before the first change counts when that change is a halt, because the
- * conductor ran until then. Without a history, or when the marker does not
- * follow from it, the rule of today applies: now while the conductor is
- * halted, else the later of the wait's start and the change of the marker.
+ * conductor ran until then. Without a history, an order that was already
+ * waiting before the current halt has an unknown wait: the missing changes
+ * could have halted it before then. An order approved during the current halt
+ * has no unhalted wait yet. When the marker does not follow from the history,
+ * the marker-alone rule applies; without a current halt, the later of the
+ * wait's start and the change of the marker applies.
  */
 export function unhaltedWaitStartMs(input: {
   readonly startMs: number;
@@ -216,9 +222,10 @@ export function unhaltedWaitStartMs(input: {
   }
   const transitions = haltTransitions(history, marker, markerMs);
   if (transitions === null) {
-    // The rule of today: the marker alone, without a history that follows from it.
+    // The marker alone cannot say whether the order waited through an earlier halt.
     if (currentState.state === 'halted') {
-      return nowMs;
+      const historyMissing = history === null || history.length === 0;
+      return historyMissing && markerMs !== null && from < markerMs ? null : nowMs;
     }
     return markerMs === null ? from : Math.max(from, markerMs);
   }

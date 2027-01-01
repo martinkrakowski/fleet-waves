@@ -50,8 +50,12 @@ describe('unhaltedWaitStartMs', () => {
     expect(waitedMinutes({ startMinutesAgo: 70, state: clearAt(null), history: null })).toBe(70);
   });
 
-  it('counts no minute while the conductor is halted and nothing was ever lifted', () => {
-    expect(waitedMinutes({ startMinutesAgo: 500, state: haltedSince(minutesAgo(10)), history: null })).toBe(0);
+  it('counts no minute while the conductor is halted and the order was approved during it', () => {
+    expect(waitedMinutes({ startMinutesAgo: 5, state: haltedSince(minutesAgo(10)), history: null })).toBe(0);
+  });
+
+  it('is unknown when the history is missing and the order waited before the current halt', () => {
+    expect(waitedMinutes({ startMinutesAgo: 500, state: haltedSince(minutesAgo(300)), history: null })).toBeNull();
   });
 
   it('counts the minutes before and after one halt, and not the minutes of the halt', () => {
@@ -245,7 +249,35 @@ describe('nextHaltHistory', () => {
     expect(nextHaltHistory([], liftedAt(minutesAgo(30)), record)).toEqual([liftedAt(minutesAgo(30)), record]);
   });
 
-  it('keeps the newest changes and drops the first one when it is a lift', () => {
+  it('leaves a lift at the trimmed boundary so an omitted halt is not counted as running', () => {
+    const history: ConductorHaltRecord[] = [
+      haltedAt(minutesAgo(300)),
+      liftedAt(minutesAgo(299)),
+      haltedAt(minutesAgo(75)),
+      liftedAt(minutesAgo(10)),
+    ];
+    for (let index = 4; index < 258; index += 1) {
+      const changedAtIso = new Date(NOW_MS - 5 * MINUTE + (index - 4)).toISOString();
+      history.push(index % 2 === 0 ? haltedAt(changedAtIso) : liftedAt(changedAtIso));
+    }
+    const previous = history[history.length - 1];
+    const record = haltedAt(NOW);
+    const next = nextHaltHistory(history, previous, record);
+
+    // The oldest kept change is a lift, so the time before it is not counted as running.
+    expect(next[0]?.halted).toBe(false);
+    const start = unhaltedWaitStartMs({
+      startMs: NOW_MS - 80 * MINUTE,
+      nowMs: NOW_MS,
+      currentState: haltedSince(NOW),
+      history: next,
+      creditBlockAtMs: null,
+    });
+    // Five minutes before the first retained halt and 4 minutes 59.873 seconds after its lift.
+    expect(start).toBe(NOW_MS - 599_873);
+  });
+
+  it('keeps the newest changes and leaves a lift at the trimmed boundary', () => {
     const history: ConductorHaltRecord[] = [];
     for (let index = 0; index < 300; index += 1) {
       history.push(index % 2 === 0 ? haltedAt(minutesAgo(300 - index)) : liftedAt(minutesAgo(300 - index)));
@@ -253,8 +285,9 @@ describe('nextHaltHistory', () => {
     const previous = history[history.length - 1];
     const record = haltedAt(NOW);
     const next = nextHaltHistory(history, previous, record);
-    expect(next).toHaveLength(MAX_HALT_HISTORY_ENTRIES - 1);
-    expect(next[0]?.halted).toBe(true);
+    expect(next.length).toBeLessThanOrEqual(MAX_HALT_HISTORY_ENTRIES);
+    expect(next.length).toBeGreaterThanOrEqual(MAX_HALT_HISTORY_ENTRIES - 1);
+    expect(next[0]?.halted).toBe(false);
     expect(next[next.length - 1]).toEqual(record);
     // The changes kept are the newest ones, in order.
     const stamps = next.map((entry) => Date.parse(entry.changedAtIso));
