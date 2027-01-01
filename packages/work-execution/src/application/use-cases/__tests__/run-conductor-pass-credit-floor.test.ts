@@ -797,7 +797,9 @@ const PAST_LIMIT = '2026-12-20T11:00:00.000Z';
 type Balance = { readonly usd: number } | { readonly unavailable: true };
 
 /** A run whose first pass, with a good balance, dispatched its attempt; the lane then works until told otherwise. */
-async function runningLane(options: { readonly crashAfterDispatch?: boolean } = {}) {
+async function runningLane(
+  options: { readonly crashAfterDispatch?: boolean; readonly haltScope?: 'new-model-work'; readonly gateVerdict?: 'passed' } = {},
+) {
   const fx = stores();
   let crash = options.crashAfterDispatch === true;
   // The crash: the runner started the lane and its result is saved, the run's `dispatching` entry is not.
@@ -910,7 +912,7 @@ async function runningLane(options: { readonly crashAfterDispatch?: boolean } = 
     evaluateAttemptGate: {
       evaluateAttemptGate: async () => {
         calls.push('gate');
-        return { verdict: 'pending' };
+        return { verdict: options.gateVerdict ?? 'pending', results: [] };
       },
     },
     reviewRequest: {
@@ -925,6 +927,7 @@ async function runningLane(options: { readonly crashAfterDispatch?: boolean } = 
     workOrderRepo: { findWorkOrderById: async () => WORK_ORDER },
     sameModelFamily: (left: string, right: string) => left === right,
   } as unknown as AdvanceLaneRunDependencies;
+  const advance = new AdvanceLaneRunUseCase(deps);
   const useCase = new RunConductorPassUseCase({
     isProxy: () => false,
     driverLease: fx.driverLease,
@@ -932,9 +935,11 @@ async function runningLane(options: { readonly crashAfterDispatch?: boolean } = 
     runJournal: fx.journal,
     halt: fx.halt,
     resume: { applyPendingResume: async () => ({ outcome: 'none' }) },
-    advance: new AdvanceLaneRunUseCase(deps),
+    advance,
     now: () => clock,
+    ...(options.haltScope === undefined ? {} : { dispatchStaggerMs: 0 }),
     creditFloor: {
+      ...(options.haltScope === undefined ? {} : { haltScope: options.haltScope }),
       minUsd: 10,
       readCredit: async () => balance,
       unusableReadings: await unusableCount(2),
@@ -955,6 +960,7 @@ async function runningLane(options: { readonly crashAfterDispatch?: boolean } = 
   return {
     fx,
     calls,
+    advance,
     passAt,
     setBalance: (next: Balance) => {
       balance = next;
@@ -1069,9 +1075,144 @@ describe('a running lane while the credit floor holds the conductor', () => {
   });
 });
 
+describe('a halt of new model work only', () => {
+  type Lane = Awaited<ReturnType<typeof runningLane>>;
+  const HOLDS = [
+    ['the halt of the credit floor', async (lane: Lane) => lane.setBalance({ usd: 5 })],
+    ['a pass the credit floor blocks', async (lane: Lane) => lane.spendUnusableReadings()],
+    ['the halt of an operator', async (lane: Lane) => void (await lane.fx.halt.haltNewModelWork(NOW))],
+  ] as const;
+
+  it.each(HOLDS)('%s lets an ended lane be collected and gated, then waits before the review until the lift', async (_name, hold) => {
+    const lane = await runningLane({ haltScope: 'new-model-work', gateVerdict: 'passed' });
+    await hold(lane);
+    lane.endLane();
+
+    for (let pass = 0; pass < 4; pass += 1) {
+      expect(await lane.passAt(LATER)).toMatchObject({ halted: true });
+    }
+    expect(lane.calls).toEqual(['dispatch', 'collect', 'gate']);
+    const before = await lane.fx.repo.get(RUN_ID);
+    const entries = await lane.fx.journal.listForRun(RUN_ID);
+    const report = await lane.passAt(LATER);
+    expect(report).toMatchObject({ runs: [{ steps: [{ outcome: 'waiting', reason: 'halted' }] }] });
+    // The wait costs nothing: no park, round, seat or journal entry.
+    expect(await lane.fx.journal.listForRun(RUN_ID)).toEqual(entries);
+    expect(await lane.fx.repo.get(RUN_ID)).toMatchObject({ parked: null, round: 0, cursors: before!.cursors });
+
+    lane.setBalance({ usd: 50 });
+    await lane.fx.halt.set({ halted: false, nowIso: LATER });
+    expect(await lane.passAt(LATER)).toMatchObject({ halted: false });
+    expect(lane.calls.slice(0, 4)).toEqual(['dispatch', 'collect', 'gate', 'review']);
+  });
+
+  it.each(HOLDS)('%s still stops a lane at its time limit and starts no other seat', async (_name, hold) => {
+    const lane = await runningLane({ haltScope: 'new-model-work' });
+    await hold(lane);
+    await lane.passAt(PAST_LIMIT);
+    await lane.passAt(PAST_LIMIT);
+    const report = await lane.passAt(PAST_LIMIT);
+    expect(lane.calls).toEqual(['dispatch', 'stop']);
+    expect(report).toMatchObject({ runs: [{ steps: [{ outcome: 'waiting', reason: 'halted' }] }] });
+    // No attempt is prepared on the next seat, and nothing is parked.
+    expect(await lane.fx.repo.get(RUN_ID)).toMatchObject({ attemptIds: ['attempt-example-1'], parked: null });
+  });
+
+  it('a plain halt over it, and a killall halt beside it, freeze everything', async () => {
+    const plain = await runningLane({ haltScope: 'new-model-work' });
+    await plain.fx.halt.haltNewModelWork(NOW);
+    await expect(plain.fx.halt.set({ halted: true, nowIso: LATER })).resolves.toMatchObject({ outcome: 'unchanged' });
+    plain.endLane();
+    await plain.passAt(PAST_LIMIT);
+    expect(plain.calls).toEqual(['dispatch']);
+
+    const lane = await runningLane();
+    await lane.fx.halt.haltNewModelWork(NOW);
+    const advance = new ScriptedAdvance();
+    await new RunConductorPassUseCase({
+      isProxy: () => false,
+      driverLease: lane.fx.driverLease,
+      runRepo: lane.fx.repo,
+      runJournal: lane.fx.journal,
+      halt: lane.fx.halt,
+      killallHalt: { read: async () => ({ state: 'halted' }) },
+      resume: { applyPendingResume: async () => ({ outcome: 'none' }) },
+      advance,
+      now: () => LATER,
+    }).runPass({ holderId: HOLDER, nowIso: LATER });
+    expect(advance.requests.map(({ halted, newModelWorkHeld }) => [halted, newModelWorkHeld])).toEqual([[true, undefined]]);
+  });
+
+  it('starts no queued unit, releases no held order and probes no seat', async () => {
+    const fx = stores();
+    await fx.halt.haltNewModelWork(NOW);
+    const asked: string[] = [];
+    await expect(fx.repo.create(runRecord())).resolves.toMatchObject({ outcome: 'saved' });
+    const advance = new ScriptedAdvance();
+    await new RunConductorPassUseCase({
+      isProxy: () => false,
+      driverLease: fx.driverLease,
+      runRepo: fx.repo,
+      runJournal: fx.journal,
+      halt: fx.halt,
+      resume: { applyPendingResume: async () => ({ outcome: 'none' }) },
+      advance,
+      now: () => NOW,
+      preflightRunnerPairs: async () => void asked.push('preflight'),
+      releaseHeldWorkOrders: async () => void asked.push('release'),
+      startWaitingUnits: async (_nowIso, mayStart) => void asked.push(`may start: ${String(await mayStart())}`),
+    }).runPass({ holderId: HOLDER, nowIso: NOW });
+    expect(asked).toEqual(['may start: false']);
+    expect(advance.requests).toMatchObject([{ halted: false, newModelWorkHeld: true }]);
+    await expect(advance.requests[0]!.haltedNow!()).resolves.toBe(false);
+    await expect(advance.requests[0]!.newModelWorkHeldNow!()).resolves.toBe(true);
+  });
+
+  /** One step of the run outside a pass, as if the halt began while the step was at work. */
+  async function stepWithLateHalt(lane: Lane): Promise<AdvanceLaneRunResult> {
+    const { lease } = (await lane.fx.repo.get(RUN_ID))!;
+    return lane.advance.advanceLaneRun({
+      runId: RUN_ID,
+      lease: { holderId: HOLDER, fence: lease!.fence },
+      halted: false,
+      newModelWorkHeldNow: async () => true,
+      nowIso: NOW,
+    });
+  }
+
+  it('a halt that begins during the gate step stops the review beside the gate', async () => {
+    const lane = await runningLane({ haltScope: 'new-model-work' });
+    lane.setBalance({ usd: 5 });
+    lane.endLane();
+    let gated = false;
+    for (let step = 0; step < 6 && !gated; step += 1) {
+      await stepWithLateHalt(lane);
+      gated = lane.calls.includes('gate');
+    }
+    expect(lane.calls).toEqual(['dispatch', 'collect', 'gate']);
+  });
+
+  it('a halt that begins during the dispatch step sends nothing and writes no intent', async () => {
+    const { fx, advance, dispatchRequests } = await realDispatchHarness();
+    const leased = await fx.repo.acquireLease(RUN_ID, { holderId: HOLDER, observedFence: 0, nowIso: NOW, leaseUntilIso: LATER });
+    if (leased.outcome !== 'saved') throw new Error('the run lease must be free');
+    const request = {
+      runId: RUN_ID, lease: { holderId: HOLDER, fence: leased.record.lease!.fence }, halted: false, nowIso: NOW,
+    };
+    await expect(advance.advanceLaneRun({ ...request, newModelWorkHeldNow: async () => true })).resolves.toEqual({
+      outcome: 'waiting', reason: 'halted',
+    });
+    expect(dispatchRequests).toEqual([]);
+    expect(await fx.journal.listForRun(RUN_ID)).toEqual([]);
+
+    await advance.advanceLaneRun({ ...request, newModelWorkHeldNow: async () => false });
+    expect(dispatchRequests).toHaveLength(1);
+  });
+});
+
 describe('a parked run while the credit floor holds the conductor', () => {
   /** A parked run with a resume the operator asked for, over the real resume step. */
-  async function parkedRun(requested: boolean) {
+  async function parkedRun(requested: boolean, haltScope?: 'new-model-work') {
     const fx = stores();
     const advance = new ScriptedAdvance();
     const automatic: string[] = [];
@@ -1102,7 +1243,10 @@ describe('a parked run while the credit floor holds the conductor', () => {
       resume,
       advance,
       now: () => PAST_LIMIT,
-      creditFloor: { minUsd: 10, readCredit: async () => balance, unusableReadings: counter, setHalt: fx.halt },
+      creditFloor: {
+        minUsd: 10, readCredit: async () => balance, unusableReadings: counter, setHalt: fx.halt,
+        ...(haltScope === undefined ? {} : { haltScope }),
+      },
       autoEscalate: {
         afterMinutes: 30,
         newUlid: () => '01JB0000000000000000000009',
@@ -1144,6 +1288,21 @@ describe('a parked run while the credit floor holds the conductor', () => {
     expect(await parked.isParked()).toBe(false);
   });
 
+  it.each([
+    ['a halt', { usd: 5 }],
+    ['a block', { unavailable: true }],
+  ] as const)('%s of new model work only applies a requested resume and asks for none itself', async (_name, held) => {
+    const parked = await parkedRun(true, 'new-model-work');
+    parked.setBalance(held);
+    expect(await parked.run()).toMatchObject({ halted: true });
+    expect(await parked.isParked()).toBe(false);
+
+    const unasked = await parkedRun(false, 'new-model-work');
+    unasked.setBalance(held);
+    await unasked.run();
+    expect(unasked.automatic).toEqual([]);
+  });
+
   it('an operator halt still applies a requested resume', async () => {
     const parked = await parkedRun(true);
     await parked.fx.halt.set({ halted: true, nowIso: PAST_LIMIT });
@@ -1162,6 +1321,18 @@ describe('a parked run while the credit floor holds the conductor', () => {
     expect(parked.automatic).toEqual([]);
 
     parked.setBalance({ usd: 50 });
+    await parked.fx.halt.set({ halted: false, nowIso: PAST_LIMIT });
+    await parked.run();
+    expect(parked.automatic).toEqual([RUN_ID]);
+  });
+
+  it("an operator's halt of new model work asks for no automatic resume", async () => {
+    const parked = await parkedRun(false);
+    parked.setBalance({ usd: 50 });
+    await parked.fx.halt.haltNewModelWork(NOW);
+    await parked.run();
+    expect(parked.automatic).toEqual([]);
+
     await parked.fx.halt.set({ halted: false, nowIso: PAST_LIMIT });
     await parked.run();
     expect(parked.automatic).toEqual([RUN_ID]);

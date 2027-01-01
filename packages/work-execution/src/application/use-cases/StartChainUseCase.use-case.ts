@@ -30,7 +30,7 @@ import type {
 import { START_CHAIN_REASONS } from '../ports/in/StartChainPort.in-port.js';
 import type { ChainRepositoryPort } from '../ports/out/ChainRepositoryPort.out-port.js';
 import { isChainPassHalted } from './chain-pass-halt.js';
-import type { IsProxy } from '@fleet/shared';
+import { sameRepositoryRef, type IsProxy } from '@fleet/shared';
 import type { ConductorHaltPort } from '../ports/out/ConductorHaltPort.out-port.js';
 import type { MergeForgeActionPort } from '../ports/out/MergeForgeActionPort.out-port.js';
 
@@ -157,8 +157,7 @@ export class StartChainUseCase implements StartChainPort {
     if (
       record.chainName !== command.chainName ||
       record.branchName !== command.branchName ||
-      record.repository.owner !== command.repository.owner ||
-      record.repository.repo !== command.repository.repo
+      !sameRepositoryRef(record.repository, command.repository)
     ) {
       return unresolved();
     }

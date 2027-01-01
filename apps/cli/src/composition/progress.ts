@@ -1,13 +1,9 @@
 /**
- * The CLI's read-only feature-progress read: builds the read-only board store
- * adapters the CLI has no board command for yet and composes the
- * `ReadFeatureProgressUseCase` over them. Called once by the composition root;
- * the command boundary never sees an adapter.
- *
- * Every store is opened `{ stateDir, readOnly: true }`, so a read never
- * quarantines or rewrites a state file; without a state directory the adapters
- * are the in-memory stores the CLI already uses for that case, and the answer
- * is a progress view without rows.
+ * The CLI's read-only board reads: the feature-progress view and the work-board
+ * view. Both are composed over fresh read-only board store adapters, so
+ * neither use case shares a run map or can quarantine or rewrite a state file;
+ * the command boundary never sees an adapter. Without a state directory the
+ * adapters are the in-memory stores the CLI already uses for that case.
  */
 import { types } from 'node:util';
 
@@ -21,13 +17,15 @@ import {
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
   MergeRecordRepositoryAdapter,
+  ReadFeatureProgressUseCase,
+  ReadWorkBoardUseCase,
   WorkOrderRepositoryAdapter,
   laneRunJournalState,
   type LaneRunJournalEntryRecord,
   type OwnerItemsReadPort,
   type ProjectProfileReadPort,
+  type ReadFeatureProgressDependencies,
 } from '@fleet/work-execution';
-import { ReadFeatureProgressUseCase } from '@fleet/work-execution';
 
 export interface ProgressCompositionInputs {
   /** Directory for file-backed state; every store is in-memory when omitted. */
@@ -39,12 +37,14 @@ export interface ProgressCompositionInputs {
 }
 
 /**
- * The read-only feature-progress read of one CLI process. The runs source
- * reads the runs and then their journal once per read (`listForRuns` over the
- * run ids) and keeps that map: `runStates` answers from it, `null` without
- * entries. A CLI process reads once, so no async context is needed.
+ * The read-only dependencies of one board read. Every call builds fresh store
+ * adapters and its own journal map, so two reads never share mutable state.
+ * The runs source reads the runs and then their journal once per read
+ * (`listForRuns` over the run ids) and keeps that map: `runStates` answers
+ * from it, `null` without entries. A CLI process reads once, so no async
+ * context is needed.
  */
-export function readFeatureProgressOf(inputs: ProgressCompositionInputs): ReadFeatureProgressUseCase {
+function readBoardDependencies(inputs: ProgressCompositionInputs): ReadFeatureProgressDependencies {
   const { stateDir, profileRead, ownerItems } = inputs;
   const readOnly = { stateDir, readOnly: true } as const;
   const laneRunRepository = new LaneRunRepositoryAdapter(readOnly);
@@ -76,7 +76,7 @@ export function readFeatureProgressOf(inputs: ProgressCompositionInputs): ReadFe
     };
   };
 
-  return new ReadFeatureProgressUseCase({
+  return {
     plans: new LanePlanRepositoryAdapter(readOnly),
     workOrders: new WorkOrderRepositoryAdapter(readOnly),
     attempts: new AttemptRepositoryAdapter(readOnly),
@@ -90,5 +90,15 @@ export function readFeatureProgressOf(inputs: ProgressCompositionInputs): ReadFe
     ownerItems,
     forgeObservations: () => forgeObservationRepository.listObservations(),
     isProxy: types.isProxy,
-  });
+  };
+}
+
+/** The read-only feature-progress read of one CLI process. */
+export function readFeatureProgressOf(inputs: ProgressCompositionInputs): ReadFeatureProgressUseCase {
+  return new ReadFeatureProgressUseCase(readBoardDependencies(inputs));
+}
+
+/** The read-only work-board read of one CLI process; it never calls a forge. */
+export function readWorkBoardOf(inputs: ProgressCompositionInputs): ReadWorkBoardUseCase {
+  return new ReadWorkBoardUseCase(readBoardDependencies(inputs));
 }

@@ -107,6 +107,7 @@ import { cutoverCommands } from './commands/cutover.js';
 import { scorecardCommands } from './commands/scorecard.js';
 import { spendCommands } from './commands/spend.js';
 import { progressCommand, progressHelpRequested, PROGRESS_HELP } from './commands/progress.js';
+import { boardCommand } from './board.js';
 import { laneCommand } from './commands/lane.js';
 import { tuiCommand, type TuiCommandOptions } from './tui/command.js';
 import { todoCommand, type TodoCliOptions } from './todo.js';
@@ -1262,6 +1263,12 @@ The progress command prints the read-only feature-progress view of the imported
 lane plans: each feature set with percent done and lane counts. It writes
 nothing and never calls a forge. Run 'fleet-v2 progress --help'.
 
+The board group prints the read-only work board: one line per source reading
+and the four columns (Done, Waiting, In flight, Queued), with stored forge
+observations included. 'board lane <ref>' prints one lane card with its
+waits-on lines. It writes nothing and never calls a forge. Run
+'fleet-v2 board --help'.
+
 The relaunch group reports what a relaunch would find and, under an owner
 grant, applies it. relaunch inventory lists, per lane host, the registered
 clones' worktrees, the runner's state per worktree directory, the conductor's
@@ -1338,6 +1345,8 @@ Commands:
   spend markers --month <YYYY-MM>
   spend clear-marker --month <YYYY-MM> --marker <64 hex> [--allow-unrecorded]
   progress [--project <id>]... [--now <iso>] [--json]
+  board [--project <id>] [--column done|in-flight|queued|waiting] [--plan <id>] [--package <name>] [--tier 0|1|2] [--since <iso>] [--json]
+  board lane <ref> [--json]
   lane diff-check <worktree> --allowed-path-prefixes '<json array>' [--base <value>]
   tui [--thread-id <id>] [--run-id <id>]
   brief prepare --acceptanceSpec '<json>' [--allowedPathPrefixes '["packages/x/src"]'] [--seatPlan '<json>' | --seatPlanFromInstallation] [--firstPassSeat auto]
@@ -1439,8 +1448,9 @@ function composeInstalledRuntime(stateDir: string | undefined, io: CliIo): Fleet
   });
 }
 
-/** `todo` refuses a missing state directory rather than creating it and reading it as an empty list. */
-function openTodoRuntime(
+/** `todo` and `board` refuse a missing state directory rather than creating it and reading it as empty. */
+function openExistingStateRuntime(
+  command: 'todo' | 'board',
   stateDir: string | undefined,
   io: CliIo,
   injected: FleetCliRuntime | undefined,
@@ -1453,7 +1463,8 @@ function openTodoRuntime(
     return injected;
   }
   if (stateDir === undefined) {
-    io.stderr('todo: no state directory is set: the list is held in memory and is therefore empty\n');
+    const view = command === 'todo' ? 'list' : 'board';
+    io.stderr(`${command}: no state directory is set: the ${view} is held in memory and is therefore empty\n`);
   }
   return composeInstalledRuntime(stateDir, io);
 }
@@ -1581,7 +1592,12 @@ export async function runCli(
       return await lifecycleCommand(restArgv.slice(1), io, { stateDir: lifecycleOptions?.stateDir ?? stateDir });
     }
     if (group === 'todo') {
-      return await todoCommand(restArgv.slice(1), io, () => openTodoRuntime(stateDir, io, runtime), todoOptions);
+      return await todoCommand(restArgv.slice(1), io, () => openExistingStateRuntime('todo', stateDir, io, runtime), todoOptions);
+    }
+    // `board` is read-only too: help and usage errors compose nothing, and a
+    // missing state directory is refused before anything is composed.
+    if (group === 'board') {
+      return await boardCommand(restArgv.slice(1), io, () => openExistingStateRuntime('board', stateDir, io, runtime));
     }
     // `trial` manages its own state directory record; it composes no runtime or installation.
     if (group === 'trial') {
