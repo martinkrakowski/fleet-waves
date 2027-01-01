@@ -346,6 +346,8 @@ interface Harness {
     stored: ShadowLedger | null;
   };
   readonly otherCalls: { legacy: number; legacyState: number; queue: number; journal: number; daemon: number; checkState: number; import: number };
+  /** The journal key prefixes asked by `listForKeyPrefix`, in order. */
+  readonly journalPrefixes: readonly string[];
   /** The `ms` value of every fake `sleep` call, in order. */
   readonly sleeps: readonly number[];
   setNow(iso: string): void;
@@ -356,7 +358,14 @@ interface Harness {
   forceConflicts(): void;
 }
 
-function makeHarness(fixture: Fixture, nowIso: string): Harness {
+function makeHarness(
+  fixture: Fixture,
+  nowIso: string,
+  options?: {
+    readonly repoDigestOf?: (repository: { owner: string; repo: string }) => string;
+    readonly filterJournalByPrefix?: boolean;
+  },
+): Harness {
   let now = nowIso;
   let ledgerReadOverride: ShadowLedgerReadResult | null = null;
   let importOverride: ImportTrainStateResult | null = null;
@@ -366,6 +375,7 @@ function makeHarness(fixture: Fixture, nowIso: string): Harness {
   const evidenceCalls = { read: 0, cas: 0 };
   const sleeps: number[] = [];
   const otherCalls = { legacy: 0, legacyState: 0, queue: 0, journal: 0, daemon: 0, checkState: 0, import: 0 };
+  const journalPrefixes: string[] = [];
 
   const evidence = {
     read: async (): Promise<ShadowLedgerReadResult> => {
@@ -423,8 +433,12 @@ function makeHarness(fixture: Fixture, nowIso: string): Harness {
       },
     },
     journal: {
-      listForKeyPrefix: async () => {
+      listForKeyPrefix: async (prefix: string) => {
         otherCalls.journal += 1;
+        journalPrefixes.push(prefix);
+        if (options?.filterJournalByPrefix) {
+          return fixture.journalEntries.filter((entry) => (entry.key ?? '').startsWith(prefix));
+        }
         return fixture.journalEntries;
       },
     },
@@ -451,7 +465,7 @@ function makeHarness(fixture: Fixture, nowIso: string): Harness {
       now = new Date(Date.parse(now) + ms).toISOString();
     },
     computeDigest: sha256HexDigest,
-    repoDigestOf: () => REPO_DIGEST,
+    repoDigestOf: options?.repoDigestOf ?? (() => REPO_DIGEST),
     releaseSha: async () => RELEASE,
     nowIso: () => now,
     settings: { excludeBatchMerges: false },
@@ -461,6 +475,7 @@ function makeHarness(fixture: Fixture, nowIso: string): Harness {
     deps,
     evidence,
     otherCalls,
+    journalPrefixes,
     sleeps,
     setNow: (iso) => {
       now = iso;
@@ -6296,5 +6311,158 @@ describe('RecordShadowDayUseCase hostile input, CAS retries and empty-day asymme
     expect(second).toMatchObject({ outcome: 'unchanged' });
     expect(second.unevaluated).toContainEqual({ criterion: 'S9', reason: 'invalid-input' });
     expect(harness.evidence.calls.cas).toBe(1);
+  });
+
+  const WAVES_REPO = { owner: 'martinkrakowski', repo: 'fleet-waves' };
+  const FLEET_V2_DIGEST = 'bbbbbbbbbbbb';
+  const wavesRepoDigestOf = (repository: { owner: string; repo: string }): string => {
+    if (repository.owner === 'martinkrakowski' && repository.repo === 'fleet-v2') return FLEET_V2_DIGEST;
+    if (repository.owner === 'martinkrakowski' && repository.repo === 'fleet-waves') return REPO_DIGEST;
+    return REPO_DIGEST;
+  };
+  const otherNameMergeKey = (action: 'merge-pr' | 'would-drop' | 'would-park' | 'would-supersede' | 'would-already-merged' = 'merge-pr'): string => {
+    const built = buildMergeKey({
+      repoDigest: FLEET_V2_DIGEST,
+      pullRequest: 7,
+      head12: HEAD_A.slice(0, 12),
+      action,
+      attemptOrdinal: null,
+      retry: null,
+      retryProof: null,
+    });
+    if (!built.ok) {
+      throw new Error(`fixture other-name merge key refused: ${built.error}`);
+    }
+    return built.key;
+  };
+
+  it('reads the journal once for a repository with one name', async () => {
+    const harness = makeHarness(cleanFixture(DAY), NOW);
+    const result = await new RecordShadowDayUseCase(harness.deps).execute(makeRequest());
+    expectRecorded(result);
+    expect(harness.journalPrefixes).toEqual([`merge/${REPO_DIGEST}/`]);
+    expect(result.recorded.S1).toBe('pass');
+  });
+
+  it('pairs a merge with a decision stored under the other name of the repository', async () => {
+    const fixture = cleanFixture(DAY);
+    const key = otherNameMergeKey();
+    fixture.journalEntries.splice(0, fixture.journalEntries.length,
+      journalEntry({ kind: 'intent', key, recordedAtIso: `${DAY}T09:59:00Z` }),
+      journalEntry({ kind: 'result', key, outcome: 'dry-run', reasonCode: 'would-merge', recordedAtIso: `${DAY}T09:59:30Z` }),
+    );
+    fixture.queueEntries.splice(0, fixture.queueEntries.length, {
+      entryId: ulid(2),
+      pullRequest: 7,
+      headOid: HEAD_A,
+      state: 'queued',
+      repository: WAVES_REPO,
+      repoDigest: FLEET_V2_DIGEST,
+    } as unknown as MergeQueueEntryRecord);
+    const harness = makeHarness(fixture, NOW, { repoDigestOf: wavesRepoDigestOf, filterJournalByPrefix: true });
+    const result = await new RecordShadowDayUseCase(harness.deps).execute(makeRequest({ repository: WAVES_REPO }));
+    expectRecorded(result);
+    expect(harness.journalPrefixes).toEqual([`merge/${REPO_DIGEST}/`, `merge/${FLEET_V2_DIGEST}/`]);
+    expect(result.recorded.S1).toBe('pass');
+    expect(result.recorded.S8).toBe('pass');
+    expect(result.recorded.S9).toBe('pass');
+  });
+
+  it('counts a head that was decided under both names once', async () => {
+    const fixture = cleanFixture(DAY);
+    const key = otherNameMergeKey();
+    fixture.journalEntries.push(
+      journalEntry({ kind: 'intent', key, recordedAtIso: `${DAY}T09:59:00Z` }),
+      journalEntry({ kind: 'result', key, outcome: 'dry-run', reasonCode: 'would-merge', recordedAtIso: `${DAY}T09:59:30Z` }),
+    );
+    const harness = makeHarness(fixture, NOW, { repoDigestOf: wavesRepoDigestOf, filterJournalByPrefix: true });
+    const result = await new RecordShadowDayUseCase(harness.deps).execute(makeRequest({ repository: WAVES_REPO }));
+    expectRecorded(result);
+    const dayRecord = harness.evidence.stored?.days.find((entry) => entry.day === DAY);
+    expect(dayRecord?.verdicts.S1?.verdict).toBe('pass');
+    expect(dayRecord?.verdicts.S9?.verdict).toBe('pass');
+    expect(dayRecord?.mergesCompared).toBe(1);
+  });
+
+  it('fails the day for a live action stored under the other name', async () => {
+    const fixture = cleanFixture(DAY);
+    const key = otherNameMergeKey();
+    fixture.journalEntries.splice(0, fixture.journalEntries.length,
+      journalEntry({ kind: 'intent', key, recordedAtIso: `${DAY}T09:59:00Z` }),
+      journalEntry({ kind: 'result', key, outcome: 'completed', reasonCode: 'would-merge', recordedAtIso: `${DAY}T09:59:30Z` }),
+    );
+    fixture.queueEntries.splice(0, fixture.queueEntries.length, {
+      entryId: ulid(2),
+      pullRequest: 7,
+      headOid: HEAD_A,
+      state: 'queued',
+      repository: WAVES_REPO,
+      repoDigest: FLEET_V2_DIGEST,
+    } as unknown as MergeQueueEntryRecord);
+    const harness = makeHarness(fixture, NOW, { repoDigestOf: wavesRepoDigestOf, filterJournalByPrefix: true });
+    const result = await new RecordShadowDayUseCase(harness.deps).execute(makeRequest({ repository: WAVES_REPO }));
+    expectRecorded(result);
+    expect(result.recorded.S1).toBe('fail');
+    const dayRecord = harness.evidence.stored?.days.find((entry) => entry.day === DAY);
+    expect(dayRecord?.verdicts.S1?.verdict).toBe('fail');
+    expect(dayRecord?.verdicts.S1?.reason).toBe('live-action-in-shadow');
+  });
+
+  it('treats the journal as unavailable when the read for one of the names fails', async () => {
+    const harness = makeHarness(cleanFixture(DAY), NOW, { repoDigestOf: wavesRepoDigestOf });
+    const original = harness.deps.journal.listForKeyPrefix?.bind(harness.deps.journal);
+    (harness.deps.journal as { listForKeyPrefix?: (prefix: string) => Promise<readonly LaneRunJournalEntryRecord[]> }).listForKeyPrefix = async (prefix: string) => {
+      if (prefix === `merge/${FLEET_V2_DIGEST}/`) {
+        throw new Error('journal read failed');
+      }
+      return original ? original(prefix) : [];
+    };
+    const result = await new RecordShadowDayUseCase(harness.deps).execute(makeRequest({ repository: WAVES_REPO }));
+    expectRecorded(result);
+    const reasons = new Map(result.unevaluated.map((entry) => [entry.criterion, entry.reason]));
+    expect(reasons.get('S1')).toBe('fleet-journal-unavailable');
+    expect(result.recorded.S1).toBeUndefined();
+    expect(result.recorded.S8).toBeUndefined();
+    expect(result.recorded.S9).toBeUndefined();
+    const dayRecord = harness.evidence.stored?.days.find((entry) => entry.day === DAY);
+    expect(dayRecord?.verdicts.S1).toBeUndefined();
+    expect(dayRecord?.verdicts.S8).toBeUndefined();
+    expect(dayRecord?.verdicts.S9).toBeUndefined();
+  });
+
+  it('writes nothing when the deadline passes between the two journal reads', async () => {
+    const harness = makeHarness(cleanFixture(DAY), NOW, { repoDigestOf: wavesRepoDigestOf });
+    const original = harness.deps.journal.listForKeyPrefix?.bind(harness.deps.journal);
+    (harness.deps.journal as { listForKeyPrefix?: (prefix: string) => Promise<readonly LaneRunJournalEntryRecord[]> }).listForKeyPrefix = async (prefix: string) => {
+      const rows = original ? await original(prefix) : [];
+      if (prefix === `merge/${REPO_DIGEST}/`) {
+        harness.setNow(DEADLINE);
+      }
+      return rows;
+    };
+    const result = await new RecordShadowDayUseCase(harness.deps).execute(makeRequest({ repository: WAVES_REPO }));
+    expect(result).toEqual({ outcome: 'unknown', reason: 'deadline-exceeded' });
+    expect(harness.evidence.stored).toBeNull();
+    expect(harness.evidence.calls.cas).toBe(0);
+  });
+
+  it('does not take a repository with a similar name for the renamed one', async () => {
+    const harness = makeHarness(conformingFixture(), NOW, { repoDigestOf: wavesRepoDigestOf, filterJournalByPrefix: true });
+    setConducted(harness, conductedFacts({ gateHeads: agreeingGateHeads(0), conformanceRuns: conformanceRunSpecs() }), { owner: 'martinkrakowski', repo: 'fleet-waves2' });
+    setChains(harness, chainStore(['landed', 'refused']));
+    const similar = await new RecordShadowDayUseCase(harness.deps).execute(makeRequest({ repository: WAVES_REPO }));
+    expectRecorded(similar);
+    const similarReasons = new Map(similar.unevaluated.map((entry) => [entry.criterion, entry.reason]));
+    expect(similarReasons.get('S4')).toBe('repository-not-conducted');
+    expect(similarReasons.get('S6')).toBe('repository-not-conducted');
+
+    const harness2 = makeHarness(conformingFixture(), NOW, { repoDigestOf: wavesRepoDigestOf, filterJournalByPrefix: true });
+    setConducted(harness2, conductedFacts({ gateHeads: agreeingGateHeads(0), conformanceRuns: conformanceRunSpecs() }), { owner: 'martinkrakowski', repo: 'fleet-v2' });
+    setChains(harness2, chainStore(['landed', 'refused']));
+    const renamed = await new RecordShadowDayUseCase(harness2.deps).execute(makeRequest({ repository: WAVES_REPO }));
+    expectRecorded(renamed);
+    const renamedReasons = new Map(renamed.unevaluated.map((entry) => [entry.criterion, entry.reason]));
+    expect(renamedReasons.get('S4')).not.toBe('repository-not-conducted');
+    expect(renamedReasons.get('S6')).not.toBe('repository-not-conducted');
   });
 });
