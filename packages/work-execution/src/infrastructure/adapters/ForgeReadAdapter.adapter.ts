@@ -92,6 +92,7 @@ import {
   snapshotPlainData,
   type IsProxy,
 } from '@fleet/shared';
+import { createHash } from 'node:crypto';
 import { types } from 'node:util';
 
 import type { GhInvocationResult } from './ForgeActionAdapter.adapter.js';
@@ -2015,12 +2016,15 @@ function screenChangedFiles(files: readonly unknown[], changedFiles: number): Re
 
 const COMMIT_CHANGES_JQ =
   '{mergeBaseSha: .merge_base_commit.sha, files: [.files[] | {path: .filename, status: .status, previousPath: .previous_filename}]}';
-const FILE_CONTENT_JQ = '{type: .type, encoding: .encoding, content: .content}';
+const FILE_CONTENT_JQ = '{type: .type, sha: .sha, encoding: .encoding, content: .content}';
 
 /** A first line above this many bytes is unreadable, never cut. */
 const MAX_FIRST_LINE_BYTES = 1_000;
 
 const BASE64_TEXT = /^[A-Za-z0-9+/]*={0,2}$/;
+
+/** Half of a surrogate pair: no file name has one, and it cannot be written into an address. */
+const LONE_SURROGATE = /\p{Surrogate}/u;
 
 interface MergeRuleUnavailable {
   readonly outcome: 'unavailable';
@@ -2045,7 +2049,7 @@ function isChangedFileStatus(value: unknown): value is ChangedFileStatus {
 
 /** A path exactly as the forge named it; `null` when it does not pass the screen unchanged. */
 function unchangedRepoPath(value: unknown): string | null {
-  return typeof value === 'string' && screenRepoRelativePath(value) === value ? value : null;
+  return typeof value === 'string' && !LONE_SURROGATE.test(value) && screenRepoRelativePath(value) === value ? value : null;
 }
 
 function readCommitChangedFile(value: unknown): CommitChangedFile | null {
@@ -2091,9 +2095,18 @@ function firstLineOf(bytes: Buffer): string | null {
   }
 }
 
-/** Pure parse of one file content answer: only a whole base64 file is read. */
+/** The id git gives a file with these bytes. */
+function gitBlobId(bytes: Buffer): string {
+  return createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+}
+
+/**
+ * Pure parse of one file content answer: only a whole base64 file is read. For a link to a file the forge
+ * answers type `file` with the content of the target, but with the id of the link: content whose id is not
+ * the one in the answer is not the content of the asked path.
+ */
 export function parseFileFirstLine(stdout: string): ReadFileFirstLineResult {
-  const record = readExactPlainRecord(parseJsonText(stdout), ['type', 'encoding', 'content']);
+  const record = readExactPlainRecord(parseJsonText(stdout), ['type', 'sha', 'encoding', 'content']);
   if (record === null || record.type !== 'file' || record.encoding !== 'base64' || typeof record.content !== 'string') {
     return mergeRuleUnavailable('unreadable-answer');
   }
@@ -2101,7 +2114,11 @@ export function parseFileFirstLine(stdout: string): ReadFileFirstLineResult {
   if (encoded.length % 4 !== 0 || !BASE64_TEXT.test(encoded)) {
     return mergeRuleUnavailable('unreadable-answer');
   }
-  const firstLine = firstLineOf(Buffer.from(encoded, 'base64'));
+  const bytes = Buffer.from(encoded, 'base64');
+  if (record.sha !== gitBlobId(bytes)) {
+    return mergeRuleUnavailable('unreadable-answer');
+  }
+  const firstLine = firstLineOf(bytes);
   return firstLine === null ? mergeRuleUnavailable('unreadable-answer') : { outcome: 'found', firstLine };
 }
 
@@ -4084,34 +4101,38 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
     if (read.outcome === 'read') {
       return parseFileFirstLine(read.stdout);
     }
-    return read.notFound ? { outcome: 'not-found' } : mergeRuleUnavailable(read.reason);
+    // The forge names a commit it does not have. Its other 404 is the same for a missing file, a missing
+    // repository and one it does not show, so that one proves nothing about the file.
+    return read.stderr.includes(`No commit found for the ref ${atSha} (HTTP 404)`)
+      ? { outcome: 'not-found' }
+      : mergeRuleUnavailable(read.reason);
   }
 
-  /** The bounded stdout of one call, or why there is none. `notFound` is the forge's 404. */
+  /** The bounded stdout of one call, or why there is none. `stderr` is only for the caller to compare, never to pass on. */
   private async readMergeRuleStdout(
     args: readonly string[],
     timeoutMs: number | undefined,
     maxBytes: number = READ_MAX_STDOUT_BYTES,
   ): Promise<
     | { readonly outcome: 'read'; readonly stdout: string }
-    | { readonly outcome: 'unavailable'; readonly reason: MergeRuleReadUnavailableReason; readonly notFound: boolean }
+    | { readonly outcome: 'unavailable'; readonly reason: MergeRuleReadUnavailableReason; readonly stderr: string }
   > {
     if (this.runGh === undefined) {
-      return { ...mergeRuleUnavailable('forge-not-configured'), notFound: false };
+      return { ...mergeRuleUnavailable('forge-not-configured'), stderr: '' };
     }
     const raced = await this.runGhWithinDeadline(args, timeoutMs);
     if (raced.kind !== 'ok') {
-      return { ...mergeRuleUnavailable(raced.kind === 'timed-out' ? 'timed-out' : 'forge-failed'), notFound: false };
+      return { ...mergeRuleUnavailable(raced.kind === 'timed-out' ? 'timed-out' : 'forge-failed'), stderr: '' };
     }
     const { exitCode, stdout, stderr } = raced.gh;
     if (exitCode !== 0) {
-      return { ...mergeRuleUnavailable('forge-failed'), notFound: String(stderr).includes('HTTP 404') };
+      return { ...mergeRuleUnavailable('forge-failed'), stderr: String(stderr) };
     }
     if (typeof stdout !== 'string') {
-      return { ...mergeRuleUnavailable('unreadable-answer'), notFound: false };
+      return { ...mergeRuleUnavailable('unreadable-answer'), stderr: '' };
     }
     if (Buffer.byteLength(stdout, 'utf8') > maxBytes) {
-      return { ...mergeRuleUnavailable('too-large'), notFound: false };
+      return { ...mergeRuleUnavailable('too-large'), stderr: '' };
     }
     return { outcome: 'read', stdout };
   }

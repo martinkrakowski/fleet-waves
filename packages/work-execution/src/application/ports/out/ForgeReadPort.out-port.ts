@@ -548,6 +548,10 @@ export interface ReadFileFirstLineRequest {
   readonly timeoutMs?: number;
 }
 
+/**
+ * `not-found`: the repository has no such commit. A missing file is `unavailable`: the forge answers it exactly
+ * like a repository that is missing or not shown. So is a link, whose content would be that of another file.
+ */
 export type ReadFileFirstLineResult =
   | { readonly outcome: 'found'; readonly firstLine: string }
   | { readonly outcome: 'not-found' }

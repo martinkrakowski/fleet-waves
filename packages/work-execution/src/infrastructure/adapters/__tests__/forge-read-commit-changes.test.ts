@@ -2,6 +2,8 @@
 // first line. A partial or unreadable answer is unavailable with a fixed code;
 // forge text never appears in a refusal.
 
+import { createHash } from 'node:crypto';
+
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { GhInvocationResult } from '../ForgeActionAdapter.adapter.js';
@@ -13,7 +15,7 @@ const MERGE_BASE = 'cccccccccccccccccccccccccccccccccccccccc';
 
 const CHANGES_JQ =
   '{mergeBaseSha: .merge_base_commit.sha, files: [.files[] | {path: .filename, status: .status, previousPath: .previous_filename}]}';
-const FILE_JQ = '{type: .type, encoding: .encoding, content: .content}';
+const FILE_JQ = '{type: .type, sha: .sha, encoding: .encoding, content: .content}';
 
 function ok(stdout: string): GhInvocationResult {
   return { exitCode: 0, stdout, stderr: '' };
@@ -32,8 +34,13 @@ function comparePayload(files: unknown[]): string {
   return JSON.stringify({ mergeBaseSha: MERGE_BASE, files });
 }
 
+function blobId(content: string): string {
+  const bytes = Buffer.from(content, 'base64');
+  return createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+}
+
 function filePayload(content: string): string {
-  return JSON.stringify({ type: 'file', encoding: 'base64', content });
+  return JSON.stringify({ type: 'file', sha: blobId(content), encoding: 'base64', content });
 }
 
 describe('ForgeReadAdapter merge-rule reads', () => {
@@ -143,6 +150,9 @@ describe('ForgeReadAdapter merge-rule reads', () => {
     });
     expect(calls).toEqual([['api', `repos/fleet/fleet-v2/contents/a%20b/c%23d.ts?ref=${TO}`, '--jq', FILE_JQ]]);
 
+    expect(await adapter.readFileFirstLine({ path: 'a\u{1f600}.ts', atSha: TO })).toEqual({ outcome: 'found', firstLine: '// first' });
+    expect(calls[1]?.[1]).toBe(`repos/fleet/fleet-v2/contents/a%F0%9F%98%80.ts?ref=${TO}`);
+
     const empty = makeAdapter({ runGh: async () => ok(filePayload(Buffer.from('', 'utf8').toString('base64'))) });
     expect(await empty.readFileFirstLine({ path: 'a.ts', atSha: TO })).toEqual({ outcome: 'found', firstLine: '' });
 
@@ -213,11 +223,43 @@ describe('ForgeReadAdapter merge-rule reads', () => {
     }
   });
 
-  it('tells a missing file from a failed read', async () => {
-    const missing = makeAdapter({
-      runGh: async () => ({ exitCode: 1, stdout: '', stderr: 'gh: Not Found (HTTP 404)' }),
+  // Two recorded answers of the forge for one public file and for a link to it. The link is a blob with the
+  // text `../input.txt`; the forge gives the content of the target and the id of the link.
+  it('refuses the content of another file that the forge gives for a link', async () => {
+    const content = 'aGVsbG8gZnJvbSBpbnB1dC50eHQK\n';
+    const answer = (sha: string) => JSON.stringify({ type: 'file', sha, encoding: 'base64', content });
+
+    const file = makeAdapter({ runGh: async () => ok(answer('4c380537647f19dc7f5c679c23e31db5c34a51eb')) });
+    expect(await file.readFileFirstLine({ path: 'test/fixtures/wasi/input.txt', atSha: TO })).toEqual({
+      outcome: 'found',
+      firstLine: 'hello from input.txt',
     });
-    expect(await missing.readFileFirstLine({ path: 'a.ts', atSha: TO })).toEqual({ outcome: 'not-found' });
+
+    const link = makeAdapter({ runGh: async () => ok(answer('4a6d09bf82379f2369f664ac2ab83ff703c586ab')) });
+    expect(await link.readFileFirstLine({ path: 'test/fixtures/wasi/subdir/input_link.txt', atSha: TO })).toEqual({
+      outcome: 'unavailable',
+      reason: 'unreadable-answer',
+    });
+  });
+
+  it('tells a missing commit from a 404 that may be a missing repository', async () => {
+    const answering = (stderr: string) => makeAdapter({ runGh: async () => ({ exitCode: 1, stdout: '', stderr }) });
+
+    const noCommit = answering(`gh: No commit found for the ref ${TO} (HTTP 404)\n`);
+    expect(await noCommit.readFileFirstLine({ path: 'a.ts', atSha: TO })).toEqual({ outcome: 'not-found' });
+
+    const otherCommit = answering(`gh: No commit found for the ref ${FROM} (HTTP 404)\n`);
+    expect(await otherCommit.readFileFirstLine({ path: 'a.ts', atSha: TO })).toEqual({
+      outcome: 'unavailable',
+      reason: 'forge-failed',
+    });
+
+    // The same text for a missing file and for a missing repository.
+    const missing = answering('gh: Not Found (HTTP 404)\n');
+    expect(await missing.readFileFirstLine({ path: 'a.ts', atSha: TO })).toEqual({
+      outcome: 'unavailable',
+      reason: 'forge-failed',
+    });
     expect(await missing.readCommitChanges({ fromSha: FROM, toSha: TO })).toEqual({
       outcome: 'unavailable',
       reason: 'forge-failed',
@@ -283,6 +325,8 @@ describe('ForgeReadAdapter merge-rule reads', () => {
       { path: '../a', atSha: TO },
       { path: '/a', atSha: TO },
       { path: ' a', atSha: TO },
+      { path: 'a\ud800.ts', atSha: TO },
+      { path: '\udc00/a.ts', atSha: TO },
       null,
       { atSha: TO },
       { path: 'a.ts' },
@@ -354,10 +398,12 @@ describe('ForgeReadAdapter merge-rule reads', () => {
 
     const badFiles = [
       filePayload('not base64!!!'),
-      JSON.stringify({ type: 'symlink', encoding: 'base64', content: Buffer.from('x').toString('base64') }),
-      JSON.stringify({ type: 'file', encoding: 'none', content: 'abc' }),
-      JSON.stringify({ type: 'file', encoding: 'base64', content: null }),
-      JSON.stringify({ type: 'file', encoding: 'base64', content: Buffer.from('x').toString('base64'), extra: true }),
+      JSON.stringify({ type: 'symlink', sha: blobId('eA=='), encoding: 'base64', content: 'eA==' }),
+      JSON.stringify({ type: 'file', sha: blobId('eA=='), encoding: 'none', content: 'eA==' }),
+      JSON.stringify({ type: 'file', sha: blobId('eA=='), encoding: 'base64', content: null }),
+      JSON.stringify({ type: 'file', sha: blobId('eA=='), encoding: 'base64', content: 'eA==', extra: true }),
+      JSON.stringify({ type: 'file', sha: null, encoding: 'base64', content: 'eA==' }),
+      JSON.stringify({ type: 'file', encoding: 'base64', content: 'eA==' }),
       filePayload(Buffer.from('x'.repeat(1001) + '\n', 'utf8').toString('base64')),
       filePayload(Buffer.from([0xff, 0xfe]).toString('base64')),
     ];
@@ -375,6 +421,7 @@ describe('ForgeReadAdapter merge-rule reads', () => {
     const badFiles: unknown[] = [
       { path: 'bad.ts', status: 'unknown', previousPath: null },
       { path: '../b', status: 'modified', previousPath: null },
+      { path: 'b\ud800.ts', status: 'modified', previousPath: null },
       { path: 'b.ts', status: 'renamed', previousPath: '/x' },
       { path: 'good.ts', status: 'modified', previousPath: null },
       { path: 'bad.ts', previousPath: null },
