@@ -1,7 +1,7 @@
 // Registry tests with a fake /v1 client (work order item 5): every tool and
 // resource calls exactly its route, errors map to isError payloads, no tool
 // accepts a path or URL input, and the registry contains only these names.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   createFleetApiClient,
   type ApiClientError,
@@ -15,9 +15,8 @@ import {
   FLEET_RESOURCE_URIS,
   FLEET_TOOL_NAMES,
   REQUEST_INPUT_MAX_BYTES,
+  REQUEST_INPUT_MAX_VALUES,
   requestInputExceedsBound,
-  requestInputExceedsByteBound,
-  requestInputExceedsKeyBound,
   toolAnnotationsFor,
   type FleetRegistry,
 } from "./registry.js";
@@ -1449,72 +1448,117 @@ describe("fleet_request tool", () => {
     expect(client.calls).toEqual([]);
   });
 
-  it("bounds the aggregate key count of request input before Zod parses it", async () => {
+  it("refuses input over the value or byte bound before the schema runs", async () => {
     const client = fakeClient({ "/v1/requests": OK_ENVELOPE });
-    const manyRootKeys: Record<string, unknown> = { ...REQUEST_BODY };
-    for (let i = 0; i < 100; i += 1) {
-      manyRootKeys[`unknownKey${i}`] = i;
+    const tool = toolNamed(buildRegistry(client), "fleet_request");
+    const safeParse = vi.spyOn(tool.inputSchema, "safeParse");
+    try {
+      const manyKeys = Object.fromEntries(
+        Array.from({ length: 100 }, (_, i) => [`unknownKey${i}`, i]),
+      );
+      const long = "x".repeat(REQUEST_INPUT_MAX_BYTES + 1);
+      for (const input of [
+        { ...REQUEST_BODY, ...manyKeys },
+        { ...REQUEST_BODY, target: { ...REQUEST_BODY.target, ...manyKeys } },
+        { ...REQUEST_BODY, unknown: long },
+        { ...REQUEST_BODY, target: { attemptId: long } },
+        { ...REQUEST_BODY, target: new Array(100).fill(0) },
+        new Array(100).fill(0),
+      ]) {
+        const result = await tool.handler(input);
+        expect(result.isError).toBe(true);
+        expect(JSON.parse(result.content[0]?.text ?? "")).toEqual({
+          code: "invalid-input",
+          message: "Input does not match the tool schema.",
+        });
+      }
+      expect(safeParse).not.toHaveBeenCalled();
+      expect(client.calls).toEqual([]);
+    } finally {
+      safeParse.mockRestore();
     }
-    const manyTargetKeys = {
-      ...REQUEST_BODY,
-      target: { ...REQUEST_BODY.target } as Record<string, unknown>,
-    };
-    for (let i = 0; i < 100; i += 1) {
-      manyTargetKeys.target[`unknownKey${i}`] = i;
-    }
-    expect(requestInputExceedsKeyBound(manyRootKeys)).toBe(true);
-    expect(requestInputExceedsKeyBound(manyTargetKeys)).toBe(true);
-    expect(requestInputExceedsKeyBound(REQUEST_BODY)).toBe(false);
-    expect(requestInputExceedsKeyBound({ ...REQUEST_BODY, extra: true })).toBe(
-      false,
-    );
-    for (const input of [manyRootKeys, manyTargetKeys]) {
-      const result = await toolNamed(
-        buildRegistry(client),
-        "fleet_request",
-      ).handler(input);
-      expect(result.isError).toBe(true);
-      expect(JSON.parse(result.content[0]?.text ?? "")).toEqual({
-        code: "invalid-input",
-        message: "Input does not match the tool schema.",
-      });
-    }
-    expect(client.calls).toEqual([]);
   });
 
-  it("refuses request input over the byte bound without calling the API", async () => {
-    const client = fakeClient({ "/v1/requests": OK_ENVELOPE });
+  it("runs the schema once on input within the bounds", async () => {
+    const tool = toolNamed(buildRegistry(fakeClient({})), "fleet_request");
+    const safeParse = vi.spyOn(tool.inputSchema, "safeParse");
+    try {
+      expect((await tool.handler(REQUEST_BODY)).isError).toBeUndefined();
+      expect(safeParse).toHaveBeenCalledTimes(1);
+    } finally {
+      safeParse.mockRestore();
+    }
+  });
+
+  it("counts keys and elements at every depth and accepts exactly the value bound", () => {
+    expect(REQUEST_INPUT_MAX_VALUES).toBe(16);
+    // The input itself is one value.
+    const array = (length: number): number[] => new Array(length).fill(0);
+    const object = (length: number): object =>
+      Object.fromEntries(array(length).map((_, i) => [`k${i}`, i]));
+    expect(requestInputExceedsBound(array(15))).toBe(false);
+    expect(requestInputExceedsBound(array(16))).toBe(true);
+    expect(requestInputExceedsBound(object(15))).toBe(false);
+    expect(requestInputExceedsBound(object(16))).toBe(true);
+    expect(requestInputExceedsBound({ a: array(14) })).toBe(false);
+    expect(requestInputExceedsBound({ a: array(15) })).toBe(true);
+    expect(requestInputExceedsBound([object(7), array(6)])).toBe(false);
+    expect(requestInputExceedsBound([object(7), array(7)])).toBe(true);
+  });
+
+  it("counts the UTF-8 bytes of keys and strings and accepts exactly the byte bound", () => {
     expect(REQUEST_INPUT_MAX_BYTES).toBe(4096);
-    const hugeValue = "x".repeat(REQUEST_INPUT_MAX_BYTES + 1);
-    const hugeUnknownKey = { ...REQUEST_BODY, unknown: hugeValue };
-    const hugeTargetValue = {
-      ...REQUEST_BODY,
-      target: { attemptId: hugeValue },
-    };
-    // The key count alone sees neither one: both hold few own keys.
-    expect(requestInputExceedsKeyBound(hugeUnknownKey)).toBe(false);
-    expect(requestInputExceedsKeyBound(hugeTargetValue)).toBe(false);
-    expect(requestInputExceedsByteBound(hugeUnknownKey)).toBe(true);
-    expect(requestInputExceedsByteBound(hugeTargetValue)).toBe(true);
-    expect(requestInputExceedsBound(hugeUnknownKey)).toBe(true);
-    expect(requestInputExceedsBound(hugeTargetValue)).toBe(true);
-    expect(requestInputExceedsByteBound(REQUEST_BODY)).toBe(false);
-    expect(requestInputExceedsBound(REQUEST_BODY)).toBe(false);
-    for (const input of [hugeUnknownKey, hugeTargetValue]) {
-      const result = await toolNamed(
-        buildRegistry(client),
-        "fleet_request",
-      ).handler(input);
-      expect(result.isError).toBe(true);
-      expect(JSON.parse(result.content[0]?.text ?? "")).toEqual({
-        code: "invalid-input",
-        message: "Input does not match the tool schema.",
-      });
-    }
-    expect(client.calls).toEqual([]);
+    expect(requestInputExceedsBound("x".repeat(4096))).toBe(false);
+    expect(requestInputExceedsBound("x".repeat(4097))).toBe(true);
+    // Two bytes for each character.
+    expect(requestInputExceedsBound("\u00e9".repeat(2048))).toBe(false);
+    expect(requestInputExceedsBound("\u00e9".repeat(2049))).toBe(true);
+    expect(requestInputExceedsBound({ ["k".repeat(4096)]: 0 })).toBe(false);
+    expect(requestInputExceedsBound({ ["k".repeat(4097)]: 0 })).toBe(true);
+    expect(requestInputExceedsBound({ abcd: "x".repeat(4092) })).toBe(false);
+    expect(requestInputExceedsBound({ abcd: "x".repeat(4093) })).toBe(true);
   });
 
-  it("refuses unknown and reserved keys in request input as invalid-input", async () => {
+  it("reads no element of an array that is over the value bound", () => {
+    let reads = 0;
+    const counted = (length: number): unknown[] =>
+      new Proxy(new Array<unknown>(length).fill(0), {
+        get(target, key, receiver) {
+          if (typeof key === "string" && /^\d+$/.test(key)) {
+            reads += 1;
+          }
+          return Reflect.get(target, key, receiver) as unknown;
+        },
+      });
+    for (const input of [
+      counted(10_000),
+      { ...REQUEST_BODY, target: counted(10_000) },
+      [[counted(10_000)]],
+    ]) {
+      expect(requestInputExceedsBound(input)).toBe(true);
+    }
+    expect(reads).toBe(0);
+    // The counter does see the reads of an array within the bound.
+    expect(requestInputExceedsBound(counted(3))).toBe(false);
+    expect(reads).toBe(3);
+  });
+
+  it("reads no more values of an object than the value bound", () => {
+    let reads = 0;
+    const wide = new Proxy(
+      Object.fromEntries(Array.from({ length: 10_000 }, (_, i) => [`k${i}`, i])),
+      {
+        get(target, key, receiver) {
+          reads += 1;
+          return Reflect.get(target, key, receiver) as unknown;
+        },
+      },
+    );
+    expect(requestInputExceedsBound(wide)).toBe(true);
+    expect(reads).toBe(REQUEST_INPUT_MAX_VALUES - 1);
+  });
+
+  it("refuses reserved keys in request input and changes no prototype", async () => {
     const client = fakeClient({ "/v1/requests": OK_ENVELOPE });
     for (const key of ["__proto__", "constructor", "prototype"]) {
       const atRoot = withOwnKey(
@@ -1530,7 +1574,15 @@ describe("fleet_request tool", () => {
           "dropped",
         ),
       };
-      for (const input of [atRoot, atTarget]) {
+      // The same key as parsed text holds it, with an object as its value.
+      const parsedText: unknown = JSON.parse(
+        JSON.stringify(REQUEST_BODY).replace(
+          "{",
+          `{"${key}":{"polluted":true},`,
+        ),
+      );
+      expect(Object.hasOwn(parsedText as object, key)).toBe(true);
+      for (const input of [atRoot, atTarget, parsedText]) {
         const result = await toolNamed(
           buildRegistry(client),
           "fleet_request",
@@ -1542,6 +1594,7 @@ describe("fleet_request tool", () => {
         });
       }
     }
+    expect(Object.hasOwn(Object.prototype, "polluted")).toBe(false);
     expect(client.calls).toEqual([]);
   });
 
@@ -1682,9 +1735,9 @@ describe("fleet_request tool", () => {
       },
       {
         ok: false,
-        code: "REQUEST_REFUSED",
+        code: "STORE_UNAVAILABLE",
         message: "API request failed.",
-        operationId: "op-refused",
+        operationId: "op-unavailable",
       },
     ];
     for (const failure of failures) {
@@ -1707,6 +1760,46 @@ describe("fleet_request tool", () => {
           : { operationId: failure.operationId }),
       });
     }
+  });
+
+  it("reports a refused shared token once, without retry, identity or token", async () => {
+    const token = "t".repeat(32);
+    const bodies: unknown[] = [];
+    const client = createFleetApiClient({
+      baseUrl: "http://127.0.0.1:3001",
+      readToken: () => token,
+      fetch: async (_url, init) => {
+        bodies.push(JSON.parse(String(init.body)));
+        return new Response(
+          JSON.stringify({
+            operationId: "op-refused",
+            code: "REFUSED",
+            result: { reason: "MARKER-REASON" },
+          }),
+          { status: 422 },
+        );
+      },
+    });
+    const result = await toolNamed(
+      buildRegistry(client),
+      "fleet_request",
+    ).handler({
+      ...REQUEST_BODY,
+      dry_run: false,
+      preview_digest: previewDigest(REQUEST_BODY),
+    });
+    // One call, and its body names no requester.
+    expect(bodies).toEqual([REQUEST_BODY]);
+    expect(result.isError).toBe(true);
+    const text = result.content[0]?.text ?? "";
+    expect(JSON.parse(text)).toEqual({
+      code: "REFUSED",
+      message:
+        "The API refused the request and stored nothing. A write needs a credential that belongs to a web session; the shared API token has none and is always refused. Do not retry it unchanged.",
+      operationId: "op-refused",
+    });
+    expect(text).not.toContain(token);
+    expect(text).not.toContain("MARKER");
   });
 
   it("reads a malformed answer as unknown", async () => {
@@ -1831,7 +1924,7 @@ describe("fleet_request tool", () => {
     expect(Object.hasOwn(parsed.result.request, "prototype")).toBe(false);
   });
 
-  it("reads missing, null and wrong-typed answer fields as unknown or null and keeps no array", async () => {
+  it("reads missing, null, wrong-typed and array fields of the answer as null", async () => {
     const client = fakeClient({
       "/v1/requests": {
         operationId: "op-request",
@@ -1842,6 +1935,8 @@ describe("fleet_request tool", () => {
             ...REQUEST_VIEW,
             revision: "2",
             state: null,
+            createdAtIso: undefined,
+            projectId: [REQUEST_PROJECT_ID],
             target: { length: 1, 0: "attempt-example-1" },
           },
         },
@@ -1860,31 +1955,26 @@ describe("fleet_request tool", () => {
         ...PROJECTED_REQUEST,
         revision: null,
         state: null,
+        createdAtIso: null,
+        projectId: null,
         target: null,
       },
     });
-    const values: unknown[] = [];
-    const collect = (value: unknown): void => {
-      if (Array.isArray(value)) {
-        values.push(value);
-      } else if (value !== null && typeof value === "object") {
-        for (const entry of Object.values(value as Record<string, unknown>)) {
-          collect(entry);
-        }
-      }
-    };
-    collect(parsed);
-    expect(values).toEqual([]);
   });
 
-  it("refuses an oversized response before parsing and returns an error result", async () => {
+  it("refuses an oversized response although it holds a valid answer", async () => {
     let fetchCalls = 0;
     const client = createFleetApiClient({
       baseUrl: "http://127.0.0.1:3001",
       readToken: () => "t".repeat(32),
       fetch: async () => {
         fetchCalls += 1;
-        return new Response("x".repeat(1024 * 1024 + 1), { status: 200 });
+        const answer = JSON.stringify({
+          operationId: "op-request",
+          code: "OK",
+          result: { outcome: "created", request: REQUEST_VIEW },
+        });
+        return new Response(answer + " ".repeat(1024 * 1024), { status: 200 });
       },
     });
     const registry = buildRegistry(client);
