@@ -19,12 +19,21 @@ import {
   type WatchLogWriterPort,
 } from '@fleet/work-execution';
 import type { FleetCliRuntime } from './composition.js';
+import { WatchLogRemovals, WatchLogSteps } from './conductor-watch-log-state.js';
 const MAX_RUNS_PER_CALL = 4;
 const WATCH_LOG_REMOVAL_BUDGET_MS = 1_000;
 /** The deadline of reading one run list from the stores, in milliseconds. */
 const RUN_LIST_DEADLINE_MS = 10_000;
 type CompletedPass = Extract<RunConductorPassResult, { readonly outcome: 'completed' }>;
 type ReapResult = ReapLaneWorktreesResult;
+interface ReadRunsResult {
+  readonly runs: readonly SyncWatchLogsRun[];
+  /** The runs without a record, or whose earlier read is still open. */
+  readonly missing: number;
+  /** The runs whose read failed. */
+  readonly failed: number;
+}
+type ReadRunResult = SyncWatchLogsRun | 'not-running' | 'missing' | 'failed';
 interface WatchLogRemoval {
   readonly outcome: 'removed' | 'absent' | 'refused';
   readonly reason?: string;
@@ -161,6 +170,9 @@ export class ConductorWatchLogs {
   private nextRun = 0;
   private extraErrors = 0;
   private extraOverlaps = 0;
+  private stopped = false;
+  private readonly steps = new WatchLogSteps();
+  private readonly removals = new WatchLogRemovals();
   constructor(dependencies: ConductorWatchLogsDependencies) {
     this.runtime = dependencies.runtime;
     this.sync = dependencies.sync;
@@ -172,8 +184,9 @@ export class ConductorWatchLogs {
   }
   /** Starts the side step without waiting for it. */
   start(pass: CompletedPass): void {
-    if (pass.halted) return;
+    if (this.stopped || pass.halted) return;
     const runIds = [...new Set(pass.runs.map((run) => run.runId))];
+    this.removals.reopen(runIds);
     if (this.pending !== null) {
       this.extraOverlaps += 1;
       return;
@@ -185,6 +198,19 @@ export class ConductorWatchLogs {
       () => this.finish(work),
       () => this.finish(work),
     );
+  }
+  /** Stops the side step and waits a bounded time for an open step. */
+  async stop(waitMs = 2_000): Promise<void> {
+    this.stopped = true;
+    this.steps.end();
+    const pending = this.pending;
+    if (pending === null) return;
+    const limit = Number.isFinite(waitMs) ? Math.max(0, waitMs) : 0;
+    try {
+      await within(pending, limit);
+    } catch {
+      // A failed or late side step never blocks driver exit.
+    }
   }
   /** Waits for the current side step; the driver never calls this. */
   async whenIdle(): Promise<void> {
@@ -225,39 +251,64 @@ export class ConductorWatchLogs {
    * by a call made after that one settled.
    *
    * Reading the list has a deadline. A list that is late is dropped and counted,
-   * its copy never starts, and the next pass starts a new step.
+   * its copy never starts, and the next pass starts a new step. A run that cannot
+   * be read skips the step, so its position is not forgotten; after three skipped
+   * steps in a row it is left out and the others are copied.
    */
   private async runStep(runIds: readonly string[]): Promise<void> {
     let result = emptyCounters();
-    const reading = { expired: false };
+    const step = this.steps.begin();
     try {
-      const runs = await within(this.readRuns(runIds, reading), RUN_LIST_DEADLINE_MS);
-      result = await this.sync.syncWatchLogs({ runs: this.turn(runs) });
+      const read = await within(this.readRuns(runIds, step), RUN_LIST_DEADLINE_MS);
+      if (!this.steps.isCurrent(step)) return;
+      this.extraErrors += read.failed;
+      result = { ...result, missing: read.missing };
+      if (!this.steps.commit(read.missing + read.failed)) return;
+      const synced = await this.sync.syncWatchLogs({ runs: this.turn(read.runs) });
+      result = { ...synced, missing: safeCounter(synced.missing) + read.missing };
     } catch (error) {
-      reading.expired = true;
       if (error instanceof DeadlineError) result = { ...result, skippedByDeadline: 1 };
       else this.extraErrors += 1;
     } finally {
+      if (this.steps.isCurrent(step)) this.steps.end();
       this.report(result);
     }
   }
-  private async readRuns(
-    runIds: readonly string[],
-    reading: { readonly expired: boolean },
-  ): Promise<readonly SyncWatchLogsRun[]> {
+  /** Reads the list and changes nothing but the places of its open reads. */
+  private async readRuns(runIds: readonly string[], step: number): Promise<ReadRunsResult> {
     const runs: SyncWatchLogsRun[] = [];
+    let missing = 0;
+    let failed = 0;
     for (const runId of runIds) {
-      if (reading.expired) break;
-      const record = await this.runtime.conductor.laneRunRepository.get(runId);
-      if (record === null || record.parked !== null) continue;
-      const attemptId = record.attemptIds.at(-1);
-      if (attemptId === undefined) continue;
-      const attempt = await this.runtime.execution.attemptRepository.findAttemptById(attemptId);
-      const running = runningRunOf(attempt);
-      if (running === null) continue;
-      runs.push({ ...running, runId });
+      const run = await this.readRun(runId, step);
+      if (!this.steps.isCurrent(step)) break;
+      if (run === 'missing') missing += 1;
+      else if (run === 'failed') failed += 1;
+      else if (run !== 'not-running') runs.push(run);
+      if (missing + failed > 0 && !this.steps.leavesOut) break;
     }
-    return runs;
+    return { runs, missing, failed };
+  }
+  private async readRun(runId: string, step: number): Promise<ReadRunResult> {
+    if (this.steps.isReading(runId)) return 'missing';
+    if (this.steps.readsFull) throw new DeadlineError('too many watch log reads are open');
+    try {
+      return await this.steps.read(runId, () => this.lookUp(runId, step));
+    } catch {
+      return 'failed';
+    }
+  }
+  private async lookUp(runId: string, step: number): Promise<ReadRunResult> {
+    const record = await this.runtime.conductor.laneRunRepository.get(runId);
+    if (record === null) return 'missing';
+    const attemptId = record.attemptIds.at(-1);
+    if (record.parked !== null || attemptId === undefined) return 'not-running';
+    // A step that is over reads nothing more.
+    if (!this.steps.isCurrent(step)) return 'not-running';
+    const attempt = await this.runtime.execution.attemptRepository.findAttemptById(attemptId);
+    if (attempt === null) return 'missing';
+    const running = runningRunOf(attempt);
+    return running === null ? 'not-running' : { ...running, runId };
   }
   /** Turns the whole list so the next call starts four runs after this one. */
   private turn(runs: readonly SyncWatchLogsRun[]): readonly SyncWatchLogsRun[] {
@@ -288,25 +339,40 @@ export class ConductorWatchLogs {
       // A failed diagnostic line never changes the pass.
     }
   }
+  /**
+   * Removes the logs of a clean-up within its budget. A removal that does not
+   * settle keeps its place and its run is not tried again while it is open; the
+   * other runs go on with the next clean-up.
+   */
   private async removeLogs(result: Extract<ReapResult, { readonly outcome: 'reaped' }>): Promise<void> {
-    const runIds = [
-      ...result.removed.map((entry) => entry.runId),
-      ...result.alreadyRemoved.map((entry) => entry.runId),
-    ];
+    const removed = result.removed.map((entry) => entry.runId);
+    this.removals.reopen(removed);
+    const due = this.removals.due(removed, result.alreadyRemoved.map((entry) => entry.runId));
     const deadline = this.nowMs() + WATCH_LOG_REMOVAL_BUDGET_MS;
-    for (const runId of runIds) {
+    for (const runId of due) {
+      if (this.removals.isOpen(runId)) {
+        this.extraErrors += 1;
+        continue;
+      }
       const remaining = deadline - this.nowMs();
-      if (remaining <= 0) {
+      if (remaining <= 0 || this.removals.full) {
         this.extraErrors += 1;
         return;
       }
-      try {
-        const removal = await within(this.writer.removeForRun(runId), remaining);
-        if (removal.outcome === 'refused') this.extraErrors += 1;
-      } catch (error) {
-        this.extraErrors += 1;
-        if (error instanceof DeadlineError || this.nowMs() >= deadline) return;
-      }
+      const end = await this.removeLog(runId, remaining);
+      if (end !== 'gone') this.extraErrors += 1;
+      if (end === 'late') return;
+    }
+  }
+  private async removeLog(runId: string, waitMs: number): Promise<'gone' | 'failed' | 'late'> {
+    const removal = this.removals.remove(runId, async () => {
+      const { outcome } = await this.writer.removeForRun(runId);
+      return outcome === 'removed' || outcome === 'absent';
+    });
+    try {
+      return (await within(removal, waitMs)) ? 'gone' : 'failed';
+    } catch (error) {
+      return error instanceof DeadlineError ? 'late' : 'failed';
     }
   }
 }
