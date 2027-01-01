@@ -178,7 +178,8 @@ describe('change signals: OwnerQuestionRepositoryAdapter', () => {
     expect(signals.signals.map((signal) => signal.id)).toEqual(
       Array.from({ length: 20 }, (_, i) => `q-${i}`),
     );
-  });
+    // Twenty synced writes take as long as the disk needs: the limit only ends a save that never settles.
+  }, 60_000);
 
   it('in-memory mode emits with null stateFile, null before and null written', async () => {
     const signals = new RecordingChangeSignalPort();

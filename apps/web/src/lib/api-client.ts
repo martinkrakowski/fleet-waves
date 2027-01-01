@@ -28,13 +28,11 @@ import { createOrchestratorReaders, type OrchestratorReaders } from "./api/orche
 import { createProgressReaders, type ProgressReaders } from "./api/progress";
 import { createProjectReaders, type ProjectReaders } from "./api/projects";
 import { createReaperReaders, type ReaperReaders } from "./api/reaper";
+import { createRequestReaders, type RequestReaders } from "./api/requests";
 import { createRunReaders, type RunReaders } from "./api/runs";
 import { createSeatReaders, type SeatReaders } from "./api/seats";
-import {
-  asTextBodyFetch,
-  createSettingsReaders,
-  type SettingsReaders,
-} from "./api/settings";
+import { createSettingsReaders, type SettingsReaders } from "./api/settings";
+import { asTextBodyFetch } from "./api/text-body";
 import { createTodoReaders, type TodoReaders } from "./api/todo";
 import { createWorkOrderReaders, type WorkOrderReaders } from "./api/work-orders";
 
@@ -62,6 +60,7 @@ export type FleetWebApiClient = WorkOrderReaders &
   ConductorPassReaders &
   ProjectReaders &
   ReaperReaders &
+  RequestReaders &
   RunReaders &
   OrchestratorReaders &
   SeatReaders &
@@ -137,6 +136,7 @@ export function createFleetWebApiClient(
     ...createConductorPassReaders(read),
     ...createProjectReaders(read),
     ...createReaperReaders(read),
+    ...createRequestReaders(readText),
     ...createRunReaders(read),
     ...createOrchestratorReaders(read),
     ...createSeatReaders(read),

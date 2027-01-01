@@ -3879,6 +3879,9 @@ function parseConductorPolicy(
   const gateSequence = Object.hasOwn(value, 'gateSequence')
     ? readRequiredBoolean(value, 'gateSequence', 'policy.conductor.gateSequence', errors)
     : undefined;
+  const attestAllowOldQualityFindings = Object.hasOwn(value, 'attestAllowOldQualityFindings')
+    ? readRequiredBoolean(value, 'attestAllowOldQualityFindings', 'policy.conductor.attestAllowOldQualityFindings', errors)
+    : undefined;
   const detachedReviews = Object.hasOwn(value, 'detachedReviews')
     ? readRequiredBoolean(value, 'detachedReviews', 'policy.conductor.detachedReviews', errors)
     : undefined;
@@ -3917,6 +3920,7 @@ function parseConductorPolicy(
     ...(maxDiffLines !== undefined ? { maxDiffLines } : {}),
     ...(maxDiffFiles !== undefined ? { maxDiffFiles } : {}),
     ...(gateSequence !== undefined ? { gateSequence } : {}),
+    ...(attestAllowOldQualityFindings !== undefined ? { attestAllowOldQualityFindings } : {}),
     ...(detachedReviews !== undefined ? { detachedReviews } : {}),
     ...(reviewQueueCap !== undefined ? { reviewQueueCap } : {}),
     ...(ciRerunFailedOnce !== undefined ? { ciRerunFailedOnce } : {}),
