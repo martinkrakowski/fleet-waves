@@ -55,6 +55,13 @@ function failRead(): never {
   throw Object.assign(new Error('denied'), { code: 'EACCES' });
 }
 
+/** Waits long enough for the file operations that are already started to finish. */
+async function settle(): Promise<void> {
+  await new Promise((resolve) => {
+    setTimeout(resolve, 50);
+  });
+}
+
 afterEach(async () => {
   vi.restoreAllMocks();
   await Promise.all(created.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true })));
@@ -235,7 +242,7 @@ describe('WatchLogWriterAdapter', () => {
     expect(await fs.readFile(log, 'utf8')).toBe('before\nafter\n');
   });
 
-  it('answers short-write without throwing when the cut back fails', async () => {
+  it('reports the bytes that stay in the log when the cut back fails', async () => {
     const { root } = await makeRoot();
     const truncate = vi.fn(async (_length: number): Promise<void> => {
       throw new Error('cut failed');
@@ -249,9 +256,96 @@ describe('WatchLogWriterAdapter', () => {
       }),
     });
 
-    await expect(writer.append(RUN_ID, 'abcdef\n')).resolves.toEqual(refused('short-write'));
+    // The two bytes of the call stay in the log: they are reported as written, so
+    // the caller's count covers them and the piece is never written a second time.
+    expect(await writer.append(RUN_ID, 'abcdef\n')).toEqual({ outcome: 'appended', bytes: 2 });
     expect(truncate).toHaveBeenCalledWith(0);
     expect(await fs.readFile(join(root, LOG_NAME), 'utf8')).toBe('ab');
+  });
+
+  it('answers short-write without cutting the log when nothing was written', async () => {
+    const { root } = await makeRoot();
+    const truncate = vi.fn(async (_length: number): Promise<void> => undefined);
+    const writer = new WatchLogWriterAdapter({
+      rootDir: root,
+      open: openWith((handle) => {
+        const real = handle.write.bind(handle);
+        handle.write = (async (buffer: Buffer) => real(buffer.subarray(0, 0))) as FileHandle['write'];
+        handle.truncate = truncate as FileHandle['truncate'];
+      }),
+    });
+
+    expect(await writer.append(RUN_ID, 'abcdef\n')).toEqual(refused('short-write'));
+    expect(truncate).not.toHaveBeenCalled();
+    expect(await fs.readFile(join(root, LOG_NAME), 'utf8')).toBe('');
+  });
+
+  it('does not cut away the bytes of another append', async () => {
+    const { root } = await makeRoot();
+    const log = join(root, LOG_NAME);
+    await fs.writeFile(log, 'other\n');
+    await fs.chmod(log, 0o600);
+    const writer = new WatchLogWriterAdapter({
+      rootDir: root,
+      open: openWith((handle) => {
+        const real = handle.write.bind(handle);
+        const realStat = handle.stat.bind(handle);
+        let stats = 0;
+        handle.stat = (async () => {
+          stats += 1;
+          const stat = await realStat();
+          // The second answer reports the bytes of another append behind ours.
+          if (stats === 2) stat.size += 5;
+          return stat;
+        }) as FileHandle['stat'];
+        handle.write = (async (buffer: Buffer) => real(buffer.subarray(0, 2))) as FileHandle['write'];
+      }),
+    });
+
+    // The log holds more than the bytes of this call: the cut back is not made, so
+    // the bytes of the other append stay in the log.
+    expect(await writer.append(RUN_ID, 'abcdef\n')).toEqual({ outcome: 'appended', bytes: 2 });
+    expect(await fs.readFile(log, 'utf8')).toBe('other\nab');
+  });
+
+  it('keeps the bytes of a later append when an earlier one is cut back', async () => {
+    const { root } = await makeRoot();
+    const log = join(root, LOG_NAME);
+    const started: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let writes = 0;
+    const writer = new WatchLogWriterAdapter({
+      rootDir: root,
+      open: openWith((handle) => {
+        const real = handle.write.bind(handle);
+        handle.write = (async (buffer: Buffer) => {
+          writes += 1;
+          const call = writes;
+          started.push(`write-${call}`);
+          if (call === 1) {
+            // The first write is short and waits until the test lets it go on.
+            await gate;
+            return real(buffer.subarray(0, 2));
+          }
+          return real(buffer);
+        }) as FileHandle['write'];
+      }),
+    });
+
+    const first = writer.append(RUN_ID, 'abcdef\n');
+    const second = writer.append(RUN_ID, 'second\n');
+    await settle();
+    // The second append waits for the first one, so the cut back of the first one
+    // cannot overlap it.
+    expect(started).toEqual(['write-1']);
+    release();
+
+    expect(await first).toEqual(refused('short-write'));
+    expect(await second).toEqual({ outcome: 'appended', bytes: 7 });
+    expect(await fs.readFile(log, 'utf8')).toBe('second\n');
   });
 
   it('answers io-error when the write fails', async () => {
