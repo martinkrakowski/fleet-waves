@@ -258,11 +258,14 @@ describe('the waiting start step of the conductor pass', () => {
     const started: StartLaneRunResult = { outcome: 'started', runId: RUN_A, attemptId: 'a', hostName: 'h', worktreePath: '/w' };
     let finishFirst: (() => void) | undefined;
     // The first start stays open until the test ends it; any further one answers at once.
-    const { store, start, step } = promotion(true, () =>
-      finishFirst === undefined
+    let reachedStart: (() => void) | undefined;
+    const atStart = new Promise<void>((resolve) => (reachedStart = resolve));
+    const { store, start, step } = promotion(true, () => {
+      reachedStart!();
+      return finishFirst === undefined
         ? new Promise<StartLaneRunResult>((resolve) => (finishFirst = () => resolve(started)))
-        : Promise.resolve(started),
-    );
+        : Promise.resolve(started);
+    });
     await seed(store, 'wo-a', RUN_A);
     await seed(store, 'wo-b', RUN_B);
     let answer: Promise<unknown> | undefined;
@@ -271,7 +274,13 @@ describe('the waiting start step of the conductor pass', () => {
       startWaitingUnits: (nowIso, mayStart) => (answer = step(nowIso, mayStart)),
     });
 
-    expect((await pass()).outcome).toBe('completed');
+    // The pass stops waiting at its deadline, which comes only once the step has reached its start, however slow the host.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    onTestFinished(() => void vi.useRealTimers());
+    const first = pass();
+    await atStart;
+    vi.advanceTimersByTime(500);
+    expect((await first).outcome).toBe('completed');
     expect(start.startLaneRun).toHaveBeenCalledTimes(1);
     finishFirst!();
     await answer;
