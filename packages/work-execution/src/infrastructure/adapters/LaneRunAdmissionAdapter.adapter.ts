@@ -215,7 +215,8 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
       return value;
     }
     try {
-      return value();
+      const counted = value();
+      return typeof counted === 'number' && Number.isSafeInteger(counted) && counted >= 0 ? counted : Number.NaN;
     } catch {
       return Number.NaN;
     }

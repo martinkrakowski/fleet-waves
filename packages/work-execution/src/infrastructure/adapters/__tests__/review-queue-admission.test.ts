@@ -242,13 +242,24 @@ describe('LaneRunAdmissionAdapter review queue cap (F4)', () => {
   });
 
   it('treats zero review seats as uncapped', async () => {
-    const harness = makeHarness({ reviewSeatCount: 0 });
+    let calls = 0;
+    const harness = makeHarness({
+      reviewSeatCount: () => {
+        calls += 1;
+        return 0;
+      },
+    });
+    harness.workOrders.set('wo-new-2', workOrder('wo-new-2'));
     await fillReviews(harness, 9);
 
-    const result = await harness.adapter.reserveFirst(firstStart());
+    const first = await harness.adapter.reserveFirst(firstStart());
+    expect(first.outcome).toBe('reserved');
+    harness.attempts.set('attempt-new-1', { workOrderId: 'wo-new' } as unknown as AttemptRecord);
 
-    expect(result.outcome).toBe('reserved');
-    expect(harness.reserveCalls).toHaveLength(1);
+    const second = await harness.adapter.reserveFirst(firstStart('attempt-new-2', 'wo-new-2'));
+    expect(second.outcome).toBe('reserved');
+    expect(harness.reserveCalls).toHaveLength(2);
+    expect(calls).toBe(2);
   });
 
   it('admits with zero review seats even when a numeric override is present', async () => {
