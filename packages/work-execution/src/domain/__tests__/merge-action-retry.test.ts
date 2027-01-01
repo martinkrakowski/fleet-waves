@@ -19,7 +19,24 @@ const RUN_ID = 'run-01JB0000000000000000000000';
 const BASE_KEY = `merge/${REPO_DIGEST}/42/${HEAD12}/merge-pr`;
 const BASE_RECORDED_AT = '2026-01-01T00:00:00.000Z';
 
-function mergeKey(retry: number | null): string {
+const DRY_RUN_PROOF: MergeKeyRetryProof = {
+  priorOutcome: 'dry-run',
+  priorReasonCode: null,
+  postconditionAbsent: true,
+};
+
+function proofOfResult(entry: LaneRunJournalEntryRecord): MergeKeyRetryProof {
+  if (entry.kind !== 'result' || entry.outcome === null) {
+    throw new Error('expected a journal result entry');
+  }
+  return {
+    priorOutcome: entry.outcome,
+    priorReasonCode: entry.reasonCode ?? null,
+    postconditionAbsent: true,
+  };
+}
+
+function mergeKey(retry: number | null, proof: MergeKeyRetryProof): string {
   const built = buildMergeKey({
     repoDigest: REPO_DIGEST,
     pullRequest: 42,
@@ -27,17 +44,14 @@ function mergeKey(retry: number | null): string {
     action: 'merge-pr',
     attemptOrdinal: null,
     retry,
-    retryProof:
-      retry === null
-        ? null
-        : { priorOutcome: 'dry-run', priorReasonCode: null, postconditionAbsent: true },
+    retryProof: retry === null ? null : proof,
   });
   if (!built.ok) throw new Error(built.error);
   return built.key;
 }
 
-function keyForOrdinal(ordinal: number): string {
-  return ordinal === 0 ? BASE_KEY : mergeKey(ordinal);
+function keyForOrdinal(ordinal: number, proof: MergeKeyRetryProof): string {
+  return ordinal === 0 ? BASE_KEY : mergeKey(ordinal, proof);
 }
 
 function intent(key: string, recordedAtIso: string, entryId: string): LaneRunJournalEntryRecord {
@@ -109,7 +123,7 @@ function expectAttemptWithProof(
     retry: plan.retry.ordinal,
     retryProof: plan.retry.proof,
   });
-  expect(built).toEqual({ ok: true, key: mergeKey(ordinal) });
+  expect(built).toEqual({ ok: true, key: `${BASE_KEY}/r${ordinal}` });
   // the proof must be exactly the one the key builder accepts for this ordinal
   const rejected = buildMergeKey({
     repoDigest: REPO_DIGEST,
@@ -120,7 +134,10 @@ function expectAttemptWithProof(
     retry: plan.retry.ordinal,
     retryProof: null,
   });
-  expect(rejected.ok).toBe(false);
+  expect(rejected).toEqual({
+    ok: false,
+    error: 'LaneRun merge key retry requires a postcondition-absent proof',
+  });
 }
 
 describe('planMergeActionAttempt', () => {
@@ -128,6 +145,14 @@ describe('planMergeActionAttempt', () => {
     expect(planMergeActionAttempt([], '2026-01-01T00:10:00.000Z')).toEqual({
       kind: 'attempt',
       retry: null,
+    });
+    expect(planMergeActionAttempt([[]], '2026-01-01T00:10:00.000Z')).toEqual({
+      kind: 'attempt',
+      retry: null,
+    });
+    // A non-empty base listing is judged by its result instead of starting over.
+    expect(planMergeActionAttempt([settled({ outcome: 'completed' })], '2026-01-01T00:10:00.000Z')).toEqual({
+      kind: 'settled',
     });
   });
 
@@ -146,6 +171,29 @@ describe('planMergeActionAttempt', () => {
         '2026-01-01T01:00:00.000Z',
       ),
     ).toEqual({ kind: 'settled' });
+
+    // Non-settled counterparts: a trial row advances at once, a fault waits then advances.
+    expectAttemptWithProof(
+      planMergeActionAttempt([settled({ outcome: 'dry-run' })], '2026-01-01T01:00:00.000Z'),
+      1,
+      DRY_RUN_PROOF,
+    );
+    const faultListings = [settled({ outcome: 'not-started' })];
+    const faultAtMs = Date.parse('2026-01-01T00:01:00.000Z');
+    expect(
+      planMergeActionAttempt(
+        faultListings,
+        new Date(faultAtMs + MERGE_ACTION_RETRY_WAIT_MS - 1).toISOString(),
+      ),
+    ).toEqual({ kind: 'wait' });
+    expectAttemptWithProof(
+      planMergeActionAttempt(
+        faultListings,
+        new Date(faultAtMs + MERGE_ACTION_RETRY_WAIT_MS).toISOString(),
+      ),
+      1,
+      { priorOutcome: 'not-started', priorReasonCode: null, postconditionAbsent: true },
+    );
   });
 
   it('a trial row leads to the first live attempt at once', () => {
@@ -219,8 +267,13 @@ describe('planMergeActionAttempt', () => {
     });
 
     // a crash left an intent on retry 2: retry 1 settled with a passing fault, retry 2 has intent only
-    const retry1Key = keyForOrdinal(1);
-    const retry2Key = keyForOrdinal(2);
+    const forgeErrorProof: MergeKeyRetryProof = {
+      priorOutcome: 'refused',
+      priorReasonCode: MERGE_KEY_TRANSIENT_REFUSAL_REASON,
+      postconditionAbsent: true,
+    };
+    const retry1Key = keyForOrdinal(1, DRY_RUN_PROOF);
+    const retry2Key = keyForOrdinal(2, forgeErrorProof);
     const crashOnRetry2 = [
       [
         intent(BASE_KEY, BASE_RECORDED_AT, '01JB0000000000000000000001'),
@@ -233,18 +286,15 @@ describe('planMergeActionAttempt', () => {
       [intent(retry2Key, '2026-01-01T00:10:00.000Z', '01JB0000000000000000000005')],
     ];
     const plan = planMergeActionAttempt(crashOnRetry2, '2026-01-01T00:20:00.000Z');
-    expectAttemptWithProof(plan, 2, {
-      priorOutcome: 'refused',
-      priorReasonCode: MERGE_KEY_TRANSIENT_REFUSAL_REASON,
-      postconditionAbsent: true,
-    });
+    expectAttemptWithProof(plan, 2, forgeErrorProof);
   });
 
   it('stops after nine retries', () => {
-    // build 10 listings: base + retries 1..9, each ending in dry-run (so next is allowed) except the last
+    // build 10 listings: base + retries 1..9, each ending in dry-run (so next is allowed)
     const listings: LaneRunJournalEntryRecord[][] = [];
     for (let ordinal = 0; ordinal <= MERGE_ACTION_MAX_RETRY; ordinal += 1) {
-      const key = keyForOrdinal(ordinal);
+      const proof = ordinal === 0 ? DRY_RUN_PROOF : proofOfResult(listings[ordinal - 1][1]);
+      const key = keyForOrdinal(ordinal, proof);
       listings.push([
         intent(key, `2026-01-01T00:${String(ordinal).padStart(2, '0')}:00.000Z`, `01JB00000000000000000000${String(ordinal * 2 + 1).padStart(2, '0')}`),
         result(key, `2026-01-01T00:${String(ordinal).padStart(2, '0')}:30.000Z`, `01JB00000000000000000000${String(ordinal * 2 + 2).padStart(2, '0')}`, 'dry-run', null),
@@ -268,9 +318,15 @@ describe('planMergeActionAttempt', () => {
       intent(BASE_KEY, BASE_RECORDED_AT, '01JB0000000000000000000001'),
       result(BASE_KEY, '2026-01-01T00:01:00.000Z', '01JB0000000000000000000002', 'dry-run', null),
     ];
-    const retry1Key = keyForOrdinal(1);
+    const retry1Key = keyForOrdinal(1, DRY_RUN_PROOF);
     const retry1Intent = [intent(retry1Key, '2026-01-01T00:02:00.000Z', '01JB0000000000000000000003')];
 
+    // control: a valid sequence is readable and plans the next attempt
+    expectAttemptWithProof(
+      planMergeActionAttempt([good], '2026-01-01T01:00:00.000Z'),
+      1,
+      DRY_RUN_PROOF,
+    );
     // an empty list before a filled one
     expect(planMergeActionAttempt([[], good], '2026-01-01T01:00:00.000Z')).toEqual({ kind: 'unreadable' });
     // a result first
