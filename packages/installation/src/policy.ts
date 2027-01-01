@@ -1928,6 +1928,8 @@ export const MERGE_POLICY_BOUNDS = Object.freeze({
   projectIdLength: Object.freeze({ min: 1, max: 128 }),
   requiredContexts: Object.freeze({ min: 1, max: 16 }),
   requiredContextLength: Object.freeze({ min: 1, max: 64 }),
+  /** The inclusive bounds of one app slug of a check-to-app map. */
+  requiredContextAppSlugLength: Object.freeze({ min: 1, max: 100 }),
   macosProcedureLength: Object.freeze({ min: 1, max: 200 }),
   maxAttempts: Object.freeze({ min: 1, max: 32 }),
   /** EV1a: GitHub login bounds (1-39 characters). */
@@ -2104,6 +2106,134 @@ function readMergeRequiredContexts(value: unknown): MergeReadResult<readonly str
     contexts.push(read.value);
   }
   return mergeOk(Object.freeze(contexts));
+}
+
+/**
+ * The names a check-to-app map may not hold: each of them is a key of the
+ * object itself, so a map that held one would change what the map means.
+ */
+const RESERVED_CONTEXT_APP_NAMES: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
+
+/**
+ * A GitHub app slug: lower-case letters, digits and hyphens, starting with a
+ * letter or a digit. The length of an app is checked before this pattern runs,
+ * so the pattern never reads more than 100 characters.
+ */
+const APP_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,99}$/;
+
+/**
+ * Why a check-to-app map is refused. Every name is a code: none of them holds
+ * a text of the file.
+ */
+export type RequiredContextAppsProblem =
+  | 'not-an-object'
+  | 'entry-count'
+  | 'not-plain-data'
+  | 'reserved-key'
+  | 'secret-shape'
+  | 'premerge'
+  | 'not-required'
+  | 'app-slug';
+
+/** The answer of the reader: the pairs it read, or the first problem it found. */
+export type RequiredContextAppsRead =
+  | { readonly ok: true; readonly entries: readonly (readonly [string, string])[] }
+  | { readonly ok: false; readonly problem: RequiredContextAppsProblem };
+
+/**
+ * Read the check-to-app map of a merge repository: the app slug that must
+ * have run each named check.
+ *
+ * The map names one app per required context. A name the map leaves out is
+ * still required, and it is matched by its name only: no app is named for it,
+ * so a check run of any app proves it.
+ *
+ * Pure, and it never throws: every refusal is an answer. The first problem
+ * found is the answer, in this order: the shape of the value, the number of
+ * entries, a key that is not plain data (a symbol, an accessor or a hidden
+ * property), and then, for each entry in written order, a reserved name, a
+ * length out of bounds, a secret shape, the commit status `premerge`, a name
+ * that is not required and an app that is not a slug. Every length is checked
+ * before any pattern runs, so an enormous string is refused in constant time.
+ */
+export function readRequiredContextApps(
+  value: unknown,
+  requiredContexts: readonly string[],
+): RequiredContextAppsRead {
+  if (!isPlainRecordSafe(value)) {
+    return { ok: false, problem: 'not-an-object' };
+  }
+  const record = value;
+  try {
+    // The own string keys are the entries of the map, in the order they are
+    // written. A symbol key is not an entry: it is refused below, with the
+    // other keys that are not plain data.
+    const names = Object.getOwnPropertyNames(record);
+    const bounds = MERGE_POLICY_BOUNDS.requiredContexts;
+    if (names.length < bounds.min || names.length > bounds.max) {
+      return { ok: false, problem: 'entry-count' };
+    }
+    if (Object.getOwnPropertySymbols(record).length > 0) {
+      return { ok: false, problem: 'not-plain-data' };
+    }
+    // Every entry must be an enumerable data property: an accessor is never
+    // run, and a hidden one is never seen.
+    for (const name of names) {
+      const descriptor = Object.getOwnPropertyDescriptor(record, name);
+      if (
+        descriptor === undefined ||
+        descriptor.get !== undefined ||
+        descriptor.set !== undefined ||
+        !descriptor.enumerable
+      ) {
+        return { ok: false, problem: 'not-plain-data' };
+      }
+    }
+    const required = new Set(requiredContexts);
+    const entries: (readonly [string, string])[] = [];
+    for (const name of names) {
+      const app = readOwnDataProperty(record, name);
+      if (
+        RESERVED_CONTEXT_APP_NAMES.has(name) ||
+        (typeof app === 'string' && RESERVED_CONTEXT_APP_NAMES.has(app))
+      ) {
+        return { ok: false, problem: 'reserved-key' };
+      }
+      // Every length is checked before any pattern runs: the bounds are read
+      // in constant time, so an enormous string never reaches a scan.
+      const nameBounds = MERGE_POLICY_BOUNDS.requiredContextLength;
+      if (name.length < nameBounds.min || name.length > nameBounds.max) {
+        return { ok: false, problem: 'not-required' };
+      }
+      const appBounds = MERGE_POLICY_BOUNDS.requiredContextAppSlugLength;
+      if (typeof app !== 'string' || app.length < appBounds.min || app.length > appBounds.max) {
+        return { ok: false, problem: 'app-slug' };
+      }
+      if (containsSecretShape(name) || containsSecretShape(app)) {
+        return { ok: false, problem: 'secret-shape' };
+      }
+      // `premerge` is a commit status, and no app check run can prove one.
+      if (name === 'premerge') {
+        return { ok: false, problem: 'premerge' };
+      }
+      if (!required.has(name)) {
+        return { ok: false, problem: 'not-required' };
+      }
+      if (!APP_SLUG_PATTERN.test(app)) {
+        return { ok: false, problem: 'app-slug' };
+      }
+      entries.push(Object.freeze([name, app] as const));
+    }
+    return { ok: true, entries: Object.freeze(entries) };
+  } catch {
+    // A value that cannot be read as plain data is refused, never read as a
+    // map with no entry.
+    return { ok: false, problem: 'not-plain-data' };
+  }
 }
 
 /**
