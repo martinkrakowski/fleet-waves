@@ -19,12 +19,18 @@ const sdkMocks = vi.hoisted(() => {
     uri: string;
     config: Record<string, unknown>;
   }> = [];
-  const state = { connectCalls: 0 };
+  const state = { connectCalls: 0, options: undefined as unknown };
   return { tools, resources, state };
 });
 
 vi.mock("./sdk.js", () => {
   class FakeMcpServer {
+    constructor(
+      _info: { name: string; version: string },
+      options?: unknown,
+    ) {
+      sdkMocks.state.options = options;
+    }
     registerTool(
       name: string,
       config: Record<string, unknown>,
@@ -65,6 +71,7 @@ describe("startServer", () => {
     sdkMocks.tools.length = 0;
     sdkMocks.resources.length = 0;
     sdkMocks.state.connectCalls = 0;
+    sdkMocks.state.options = undefined;
   });
 
   afterEach(() => {
@@ -103,6 +110,11 @@ describe("startServer", () => {
   it("connects exactly once and makes no network call at start", async () => {
     await startServer();
     expect(sdkMocks.state.connectCalls).toBe(1);
+  });
+
+  it("starts the server with a limit on the elements of a tool input", async () => {
+    await startServer();
+    expect(sdkMocks.state.options).toEqual({ maxToolInputElements: 32768 });
   });
 
   it("rejects an invalid --kind CLI arg before connecting stdio", async () => {

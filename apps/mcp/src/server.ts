@@ -23,6 +23,14 @@ function clientFromEnv(): FleetApiClient {
   });
 }
 
+/**
+ * The largest number of array elements and object members one tool input may
+ * hold. The API refuses a body over 64 KiB and every element needs at least
+ * two bytes, so no input that is accepted today can reach this number; the SDK
+ * answers an oversized input before the schema of the tool reads it.
+ */
+export const MAX_TOOL_INPUT_ELEMENTS = 32768;
+
 export interface StartServerOptions {
   argv?: readonly string[];
   client?: FleetApiClient;
@@ -37,7 +45,10 @@ export async function startServer(options?: StartServerOptions): Promise<void> {
   const client = options?.client ?? clientFromEnv();
   const { McpServer, StdioServerTransport } = await loadSdk();
   const registry = buildRegistry(client);
-  const server = new McpServer({ name: "fleet-v2", version: "0.1.0" });
+  const server = new McpServer(
+    { name: "fleet-v2", version: "0.1.0" },
+    { maxToolInputElements: MAX_TOOL_INPUT_ELEMENTS },
+  );
   for (const tool of registry.tools) {
     server.registerTool(
       tool.name,
