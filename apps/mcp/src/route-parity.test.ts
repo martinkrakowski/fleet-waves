@@ -34,6 +34,11 @@ const ROUTE_SCOPES_PATH = path.resolve(
 
 const ROUTE_SCOPES_SOURCE = readFileSync(ROUTE_SCOPES_PATH, "utf8");
 
+const RUNBOOK = readFileSync(
+  path.resolve(path.dirname(ROUTE_SCOPES_PATH), "../../../../docs/runbooks/mcp-server.md"),
+  "utf8",
+);
+
 /** The scope of every rule line in the source text, found without the parser under test. */
 function ruleLineScopes(source: string): string[] {
   return Array.from(
@@ -180,6 +185,8 @@ const TOOL_INPUTS: Record<string, unknown> = {
     dry_run: false,
     preview_digest: previewDigest(REQUEST_REQUEST_BODY),
   },
+  fleet_board: {},
+  fleet_board_lane: { ref: "wo:wo-1" },
 };
 
 /** The exact route each registered tool must call, in `:param` form. */
@@ -208,6 +215,8 @@ const EXPECTED_ROUTES: Record<string, { method: string; path: string }> = {
   },
   fleet_reaper_finding_list: { method: "GET", path: "/v1/reaper/findings" },
   fleet_request: { method: "POST", path: "/v1/requests" },
+  fleet_board: { method: "GET", path: "/v1/board" },
+  fleet_board_lane: { method: "GET", path: "/v1/board/lane" },
 };
 
 /** Concrete id segments used by the minimal tool inputs, for normalization. */
@@ -324,6 +333,34 @@ describe("MCP-to-API mutation route parity", () => {
       expect(seatClient.calls.slice(before)).toEqual([
         { method: "GET", path: seatCase.path },
       ]);
+    }
+  });
+
+  it("the runbook counts the tools and gives each one its route, its input names and its number ranges", () => {
+    const count = (kind: string) => registry.tools.filter((tool) => tool.kind === kind).length;
+    expect(RUNBOOK).toContain(
+      `exactly ${registry.tools.length} tools (${count("read")} \`read\`, ${count("mutating")} \`mutating\`)`,
+    );
+    expect(RUNBOOK).toContain(`lists ${registry.tools.length} tools and`);
+    const rows = Array.from(RUNBOOK.matchAll(/^\| `(fleet_\w+)` \| `([^`]+)` \| (.+) \|$/gm));
+    expect(rows.map(([, name]) => name).sort()).toEqual([...FLEET_TOOL_NAMES].sort());
+    for (const [, name = "", route = "", input = ""] of rows) {
+      const expected = EXPECTED_ROUTES[name];
+      expect(route.replace(/<\w+>/, ":param"), name).toBe(`${expected?.method} ${expected?.path}`);
+      // The brief request has a text of its own below the table.
+      if (name === "fleet_brief_preview") continue;
+      const { shape } = toolNamed(registry, name).inputSchema as unknown as {
+        shape: Record<string, { safeParse(value: unknown): { success: boolean } }>;
+      };
+      const names = Object.entries(shape).map(([key, schema]) => key + (schema.safeParse(undefined).success ? "?" : ""));
+      const documented = Array.from((input.split(" — ")[0] ?? "").matchAll(/`(\w+\??)`/g), (match) => match[1]);
+      expect(documented.sort(), name).toEqual(names.sort());
+      for (const [, key = "", low, high] of input.matchAll(/`(\w+)\??` \((\d+)–(\d+)\)/g)) {
+        const taken = [Number(low) - 1, Number(low), Number(high), Number(high) + 1].map(
+          (value) => shape[key]?.safeParse(value).success,
+        );
+        expect(taken, `${name} ${key}`).toEqual([false, true, true, false]);
+      }
     }
   });
 
