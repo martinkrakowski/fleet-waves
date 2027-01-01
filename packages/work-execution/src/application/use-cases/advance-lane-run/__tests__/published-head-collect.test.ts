@@ -90,6 +90,7 @@ async function setup(laneFolder?: LaneFolderRecord) {
   const remote = join(root, 'remote.git');
   const worktree = join(root, 'lane');
   execFileSync('git', ['init', '--quiet', '--bare', '--initial-branch=main', remote], { env: GIT_ENV });
+  git(remote, 'config', 'receive.autogc', 'false');
   execFileSync('git', ['init', '--quiet', '--initial-branch=main', worktree], { env: GIT_ENV });
   const base = commit(worktree, 'base\n');
   git(worktree, 'checkout', '--quiet', '-b', BRANCH);
