@@ -280,6 +280,53 @@ describe('listMergedPullRequests: refusal paths', () => {
   });
 });
 
+describe('readPullRequest merge-conflict facts', () => {
+  function prViewJson(fields: Record<string, unknown>): string {
+    return JSON.stringify({
+      baseRefName: 'main',
+      closedAt: null,
+      headRefName: 'fleet/run-example',
+      headRefOid: 'a'.repeat(40),
+      mergeCommit: null,
+      mergedAt: null,
+      isCrossRepository: false,
+      headRepositoryOwner: { login: 'fleet' },
+      number: 7,
+      state: 'OPEN',
+      ...fields,
+    });
+  }
+
+  function adapterAnswering(stdout: string): ForgeReadAdapter {
+    return makeAdapter({ runGh: async () => ok(stdout) });
+  }
+
+  it('returns mergeState blocked and conflicted true when gh reports DIRTY', async () => {
+    const result = await adapterAnswering(prViewJson({ mergeStateStatus: 'DIRTY' })).readPullRequest({
+      ref: { kind: 'number', number: 7 },
+    });
+    expect(result).toMatchObject({ outcome: 'found', pullRequest: { mergeState: 'blocked', conflicted: true } });
+  });
+
+  it('names no conflict in any other merge state', async () => {
+    for (const fields of [
+      { mergeStateStatus: 'CLEAN' },
+      { mergeStateStatus: 'BEHIND' },
+      { mergeStateStatus: 'BLOCKED' },
+      { mergeStateStatus: 'UNSTABLE' },
+      { mergeStateStatus: 'UNKNOWN' },
+      {},
+    ]) {
+      const result = await adapterAnswering(prViewJson(fields)).readPullRequest({ ref: { kind: 'number', number: 7 } });
+      const label = JSON.stringify(fields);
+      expect(result.outcome, label).toBe('found');
+      if (result.outcome === 'found') {
+        expect(Object.hasOwn(result.pullRequest, 'conflicted'), label).toBe(false);
+      }
+    }
+  });
+});
+
 describe('parseMergedPullRequestsPage', () => {
   it('fails a page whose pageInfo is missing or inconsistent', () => {
     const broken = JSON.stringify({
