@@ -105,4 +105,18 @@ describe('turboCacheCount', () => {
     // A task's own `Cached:` line alone is not a summary: no count.
     expect(turboCacheCount('@fleet/web:build: Cached:    10 cached, 12 total\n')).toBeUndefined();
   });
+
+  it('does not read a task summary after the window cuts off its prefix', () => {
+    const taskPrefix = '@fleet/web:build: ';
+    const taskSummary = 'Cached: 1 cached, 1 total\n';
+    // The 8 KiB window starts just after the task prefix, so its first line
+    // would otherwise look like turbo's summary even though the prefix was cut.
+    const output =
+      'x'.repeat(8 * 1024 - taskPrefix.length - 1) +
+      '\n' +
+      taskPrefix +
+      taskSummary +
+      'x'.repeat(8 * 1024 - taskSummary.length);
+    expect(turboCacheCount(output)).toBeUndefined();
+  });
 });
