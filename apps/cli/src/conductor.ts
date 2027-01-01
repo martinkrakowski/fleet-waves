@@ -156,6 +156,7 @@ import { RELEASE_HEARTBEAT_MS, RELEASE_LEASE_MS, startLeaseHeartbeat } from './c
 import { buildLiveConductorDriver, buildDryRunConductorDriver, type ConductorDriver, type DryRunStores } from './conductor-wiring.js';
 import { ConductorPassOutcomeStore, passOutcomeStoreOf, sanitizeOutcomeReasonCode, type ConductorPassOutcomeInput } from './conductor-pass-outcomes.js';
 import { withFileLock } from './file-store.js';
+import { noteStartRefusal } from './start-refusal-notice.js';
 import type { CliIo } from './index.js';
 import type { RunnerTunnelPort } from './runner-tunnel.js';
 
@@ -1003,6 +1004,9 @@ async function startCommand(
     nowIso: nowIsoOf(options),
     ...(resume === null ? {} : { resume }),
   });
+  if ((await noteStartRefusal(runtime, brief as never, result)) === 'failed') {
+    io.stderr('start-refusal-unrecorded\n');
+  }
   if (result.outcome === 'incomplete') {
     // The retry command and its optional flag are built before the print: the
     // printed template must not hold another template, or the static analysis
