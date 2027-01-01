@@ -41,7 +41,7 @@ import {
   type StoredReviewRun,
 } from '@fleet/work-execution';
 
-import { findMergeRepository } from '@fleet/installation';
+import { findMergeRepository, resolveConductorPolicy } from '@fleet/installation';
 
 import type { FleetCliRuntime } from './composition.js';
 import { forgeRepositoryOf, premergeCarryCommand } from './conductor-premerge-carry.js';
@@ -443,12 +443,17 @@ export async function attestationCiRule(runtime: FleetCliRuntime): Promise<Attes
   }
 }
 
-/** The CI step: CI must be green at the exact head, the conductor's own pending `premerge` aside. */
+/**
+ * The CI step: CI must be green at the exact head, the conductor's own pending `premerge` aside.
+ * With `attestAllowOldQualityFindings` explicitly on, a failed head whose only failing checks are
+ * non-required quality checks with no findings on the changed lines also passes.
+ */
 async function verifyCiGreen(
   runtime: FleetCliRuntime,
   headSha: string,
+  pullRequestNumber: number | undefined,
   runId: string,
-): Promise<AttestStep<undefined>> {
+): Promise<AttestStep<{ oldQualityFindingsOnly: boolean }>> {
   // CI passed at the exact head.
   const attestation = await attestationCiRule(runtime);
   const ciRead = await readPortSafely(() => runtime.conductor.ciState.readHeadCiState({ headSha, attestation }));
@@ -457,10 +462,40 @@ async function verifyCiGreen(
   if (ciSnapshot === null) {
     return { ok: false, refuse: { outcome: 'refused', reason: 'invalid-record', runId } };
   }
-  if (fieldOf(ciSnapshot, 'headSha') !== headSha || fieldOf(ciSnapshot, 'state') !== 'passed') {
-    return { ok: false, refuse: { outcome: 'refused', reason: 'ci-not-green', runId } };
+  const ciNotGreen = { ok: false, refuse: { outcome: 'refused', reason: 'ci-not-green', runId } } as const;
+  const sameHead = fieldOf(ciSnapshot, 'headSha') === headSha;
+  const state = fieldOf(ciSnapshot, 'state');
+  if (sameHead && state === 'passed') {
+    return { ok: true, value: { oldQualityFindingsOnly: false } };
   }
-  return { ok: true, value: undefined };
+  if (!sameHead || state !== 'failed') {
+    return ciNotGreen;
+  }
+  if (resolveConductorPolicy(runtime.installation?.policy).attestAllowOldQualityFindings !== true) {
+    return ciNotGreen;
+  }
+  if (pullRequestNumber === undefined) {
+    return ciNotGreen;
+  }
+  const ciFailureDetails = runtime.conductor.ciFailureDetails;
+  const readDetails = ciFailureDetails?.readHeadCiFailureDetails;
+  if (ciFailureDetails === undefined || typeof readDetails !== 'function') {
+    return ciNotGreen;
+  }
+  const detailsRead = await readPortSafely(() =>
+    readDetails.call(ciFailureDetails, { headSha, pullRequestNumber }),
+  );
+  const details = safePlainSnapshot(detailsRead);
+  if (
+    details === null ||
+    fieldOf(details, 'headSha') !== headSha ||
+    fieldOf(details, 'failureClass') !== 'quality-only' ||
+    fieldOf(details, 'qualityOnChangedLines') !== 'none' ||
+    fieldOf(details, 'qualityCheckRequired') !== false
+  ) {
+    return ciNotGreen;
+  }
+  return { ok: true, value: { oldQualityFindingsOnly: true } };
 }
 
 /** The assessment step: the acceptance assessment bound to the attempt. */
@@ -604,7 +639,8 @@ export async function premergeAttestCommand(
     return refuseRecord(io, reviewStep.refuse);
   }
 
-  const ciStep = await verifyCiGreen(runtime, headSha, runId);
+  const pullRequestNumber = ref.kind === 'number' ? ref.number : undefined;
+  const ciStep = await verifyCiGreen(runtime, headSha, pullRequestNumber, runId);
   if (!ciStep.ok) {
     return refuseRecord(io, ciStep.refuse);
   }
@@ -651,7 +687,15 @@ export async function premergeAttestCommand(
     return refuseRecord(io, recordStep.refuse);
   }
   io.stdout(
-    `${JSON.stringify({ outcome: 'attested', reason: 'attested', runId, attemptId, headSha, receiptId: receipt.id })}\n`,
+    `${JSON.stringify({
+      outcome: 'attested',
+      reason: 'attested',
+      runId,
+      attemptId,
+      headSha,
+      receiptId: receipt.id,
+      ...(ciStep.value.oldQualityFindingsOnly ? { oldQualityFindingsOnly: true } : {}),
+    })}\n`,
   );
   return 0;
 }

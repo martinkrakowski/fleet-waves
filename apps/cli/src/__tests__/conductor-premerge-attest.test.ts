@@ -123,6 +123,8 @@ interface PortAnswers {
   readonly review?: unknown;
   readonly ci?: unknown;
   readonly inspection?: unknown;
+  readonly installation?: unknown;
+  readonly ciFailureDetails?: unknown;
   /** The review receipt read the pass gate reads before the attestation. */
   readonly preMergeReceipt?: Record<string, unknown>;
   readonly journal?: () => Promise<unknown>;
@@ -135,7 +137,9 @@ interface SpiedCalls {
 function makeRuntime(answers: PortAnswers): { runtime: FleetCliRuntime; calls: SpiedCalls } {
   const recordedReceipts: ReviewReceiptRecord[] = [];
   const runtime = {
+    ...('installation' in answers ? { installation: answers.installation } : {}),
     conductor: {
+      ...('ciFailureDetails' in answers ? { ciFailureDetails: answers.ciFailureDetails } : {}),
       laneRunRepository: {
         get: async () => answers.run ?? runRecord(),
       },
@@ -648,5 +652,132 @@ describe('conductor premerge attest and its own pending premerge status', () => 
     const { io } = await runAttest(runtime, ['--run', RUN_ID, '--yes']);
     expect(lastOut(io)).toEqual({ outcome: 'refused', reason: 'pull-request-unreadable', runId: RUN_ID });
     expect(calls.recordedReceipts).toHaveLength(0);
+  });
+});
+
+describe('conductor premerge attest with old non-required quality findings', () => {
+  const RED_CI = { headSha: HEAD, state: 'failed', reason: 'read' };
+  const OLD_QUALITY_DETAILS = {
+    headSha: HEAD,
+    failureClass: 'quality-only',
+    qualityOnChangedLines: 'none',
+    qualityCheckRequired: false,
+    issues: [],
+  };
+  const installationWith = (attestAllowOldQualityFindings?: boolean) => ({
+    schemaVersion: 2,
+    policy: {
+      conductor: {
+        enabled: true,
+        ...(attestAllowOldQualityFindings === undefined ? {} : { attestAllowOldQualityFindings }),
+      },
+    },
+  });
+
+  it('passes and reports oldQualityFindingsOnly when opted in at the exact head with no findings on changed lines', async () => {
+    const { runtime, calls } = makeRuntime({
+      installation: installationWith(true),
+      ci: RED_CI,
+      ciFailureDetails: {
+        readHeadCiFailureDetails: async () => OLD_QUALITY_DETAILS,
+      },
+    });
+    const { code, io } = await runAttest(runtime, ['--run', RUN_ID, '--yes']);
+    expect(code).toBe(0);
+    expect(lastOut(io)).toMatchObject({
+      outcome: 'attested',
+      reason: 'attested',
+      runId: RUN_ID,
+      attemptId: ATTEMPT_ID,
+      headSha: HEAD,
+      oldQualityFindingsOnly: true,
+    });
+    expect(calls.recordedReceipts).toHaveLength(1);
+  });
+
+  it('refuses ci-not-green when attestAllowOldQualityFindings is off', async () => {
+    for (const installation of [undefined, installationWith(), installationWith(false)]) {
+      let reads = 0;
+      const { runtime, calls } = makeRuntime({
+        installation,
+        ci: RED_CI,
+        ciFailureDetails: {
+          readHeadCiFailureDetails: async () => {
+            reads += 1;
+            return OLD_QUALITY_DETAILS;
+          },
+        },
+      });
+      const { code, io } = await runAttest(runtime, ['--run', RUN_ID, '--yes']);
+      expect(code).toBe(1);
+      expect(lastOut(io)).toEqual({ outcome: 'refused', reason: 'ci-not-green', runId: RUN_ID });
+      expect(calls.recordedReceipts).toHaveLength(0);
+      expect(reads).toBe(0);
+    }
+  });
+
+  it('refuses ci-not-green when quality failure details do not prove non-required old findings on exact head', async () => {
+    const detailsCases: readonly [string, unknown][] = [
+      ['headSha mismatch', { ...OLD_QUALITY_DETAILS, headSha: OTHER_HEAD }],
+      ['failureClass other', { ...OLD_QUALITY_DETAILS, failureClass: 'other' }],
+      ['failureClass pending', { ...OLD_QUALITY_DETAILS, failureClass: 'pending' }],
+      ['failureClass unknown', { ...OLD_QUALITY_DETAILS, failureClass: 'unknown' }],
+      ['findings on changed lines', { ...OLD_QUALITY_DETAILS, qualityOnChangedLines: 'some' }],
+      ['changed lines unknown', { ...OLD_QUALITY_DETAILS, qualityOnChangedLines: 'unknown' }],
+      ['quality check required true', { ...OLD_QUALITY_DETAILS, qualityCheckRequired: true }],
+      ['quality check required unknown', { ...OLD_QUALITY_DETAILS, qualityCheckRequired: 'unknown' }],
+      ['quality check required undefined', { ...OLD_QUALITY_DETAILS, qualityCheckRequired: undefined }],
+      ['null details', null],
+    ];
+    const ciCases: readonly [string, Record<string, unknown>][] = [
+      ['pending', { ...RED_CI, state: 'pending' }],
+      ['unknown', { ...RED_CI, state: 'unknown' }],
+      ['head mismatch', { ...RED_CI, headSha: OTHER_HEAD }],
+    ];
+    for (const [name, details] of detailsCases) {
+      const { runtime, calls } = makeRuntime({
+        installation: installationWith(true),
+        ci: RED_CI,
+        ciFailureDetails: {
+          readHeadCiFailureDetails: async () => details,
+        },
+      });
+      const { code, io } = await runAttest(runtime, ['--run', RUN_ID, '--yes']);
+      expect(code, name).toBe(1);
+      expect(lastOut(io), name).toEqual({ outcome: 'refused', reason: 'ci-not-green', runId: RUN_ID });
+      expect(calls.recordedReceipts, name).toHaveLength(0);
+    }
+    for (const [name, ci] of ciCases) {
+      const { runtime, calls } = makeRuntime({
+        installation: installationWith(true),
+        ci,
+        ciFailureDetails: {
+          readHeadCiFailureDetails: async () => OLD_QUALITY_DETAILS,
+        },
+      });
+      const { code, io } = await runAttest(runtime, ['--run', RUN_ID, '--yes']);
+      expect(code, name).toBe(1);
+      expect(lastOut(io), name).toEqual({ outcome: 'refused', reason: 'ci-not-green', runId: RUN_ID });
+      expect(calls.recordedReceipts, name).toHaveLength(0);
+    }
+    for (const [name, ciFailureDetails] of [
+      ['throwing port', {
+        readHeadCiFailureDetails: async () => {
+          throw new Error('forge down');
+        },
+      }],
+      ['absent port', undefined],
+      ['unwired port', {}],
+    ] as const) {
+      const { runtime, calls } = makeRuntime({
+        installation: installationWith(true),
+        ci: RED_CI,
+        ...(ciFailureDetails === undefined ? {} : { ciFailureDetails }),
+      });
+      const { code, io } = await runAttest(runtime, ['--run', RUN_ID, '--yes']);
+      expect(code, name).toBe(1);
+      expect(lastOut(io), name).toEqual({ outcome: 'refused', reason: 'ci-not-green', runId: RUN_ID });
+      expect(calls.recordedReceipts, name).toHaveLength(0);
+    }
   });
 });
