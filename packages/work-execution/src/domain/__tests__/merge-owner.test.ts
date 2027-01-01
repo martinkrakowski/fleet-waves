@@ -162,4 +162,27 @@ describe('isShellStopAcknowledged', () => {
     const shellMark = 'shell 3 2027-01-01T00:00:00.000Z\n';
     expect(isShellStopAcknowledged(shellMark, shellMark)).toBe(false);
   });
+
+  it('an answer with the same revision but a different side or time is not an answer', () => {
+    const mark = 'platform 3 2027-01-01T00:00:00.000Z\n';
+    const differentTime = 'platform 3 2027-01-02T00:00:00.000Z\n';
+    const differentSide = 'shell 3 2027-01-01T00:00:00.000Z\n';
+    expect(isShellStopAcknowledged(mark, differentTime), 'different time').toBe(false);
+    expect(isShellStopAcknowledged(mark, differentSide), 'different side').toBe(false);
+    expect(isShellStopAcknowledged(mark, mark), 'same mark').toBe(true);
+  });
+
+  it('an answer must be the exact mark text, not just the same revision', () => {
+    const mark = 'platform 3 2027-01-01T00:00:00.000Z\n';
+    const nearMisses = [
+      'platform 3 2027-01-01T00:00:00.000Z', // no line feed
+      'platform  3 2027-01-01T00:00:00.000Z\n', // extra space
+      'platform 3 2027-02-30T00:00:00.000Z\n', // invalid time
+      'platform 3 2027-01-01T00:00:00.000Z\nx', // trailing bytes
+    ];
+    for (const ack of nearMisses) {
+      expect(isShellStopAcknowledged(mark, ack), JSON.stringify(ack)).toBe(false);
+    }
+    expect(isShellStopAcknowledged(mark, mark)).toBe(true);
+  });
 });
