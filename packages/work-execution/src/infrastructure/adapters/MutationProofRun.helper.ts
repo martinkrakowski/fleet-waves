@@ -100,6 +100,7 @@ const TIMEOUT_RUN: MutationProofTestRun = { result: 'timeout', testCount: 0 };
 const REFUSAL_WORDS = new Set(['no-slot', 'install-failed', 'setup-failed', 'worktree-changed', 'link-outside']);
 const SUITE_STATUSES = new Set(['passed', 'failed']);
 const ASSERTION_STATUSES = new Set(['passed', 'failed', 'pending', 'skipped', 'todo']);
+const RESERVED_JSON_KEYS = ['__proto__', 'constructor', 'prototype'] as const;
 
 /** A port whose answers are a shadow measurement and never the ground of a gate decision. */
 export interface ShadowMutationProofPort extends MutationProofPort {
@@ -177,6 +178,7 @@ abs_path "$wt" || exit 3
 while [ "$wt" != / ] && [ "${"$"}{wt%/}" != "$wt" ]; do wt=${"$"}{wt%/}; done
 wtparent=${"$"}{wt%/*}
 [ -n "$wtparent" ] || exit 3
+case $wtparent in /|*//*|*/.|*/./*|*/..|*/../*) exit 3;; esac
 work=$wtparent/${"$"}{tmp##*/}
 mkdir -m 700 -- "$work" || exit 3
 printf '%s\n' "$wtparent" > "$dir/workbase" || exit 3
@@ -540,6 +542,11 @@ function decodeAnswer(stdout: string): HostAnswer | null {
   return Number.isSafeInteger(value) ? { word: head[1]!, code: value, report: stdout.slice(second + 1) } : null;
 }
 
+function hasReservedJsonKey(value: unknown): boolean {
+  return value !== null && typeof value === 'object' &&
+    RESERVED_JSON_KEYS.some((key) => Object.hasOwn(value, key));
+}
+
 /** Decode the finished run once; only the fixed reporter's completion can turn a failed test into `fail`. */
 function decodeRun(answer: HostAnswer): MutationProofTestRun {
   const report = answer.report;
@@ -547,13 +554,17 @@ function decodeRun(answer: HostAnswer): MutationProofTestRun {
   let parsed: unknown;
   try { parsed = JSON.parse(report); } catch { return ERROR_RUN; }
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return ERROR_RUN;
+  if (hasReservedJsonKey(parsed)) return ERROR_RUN;
   const suites = (parsed as Record<string, unknown>)['testResults'];
   if (!Array.isArray(suites) || suites.length === 0) return ERROR_RUN;
   let passed = 0;
   let failed = 0;
   for (const suite of suites) {
+    if (hasReservedJsonKey(suite)) return ERROR_RUN;
     const assertions = decodeSuite(suite);
     if (assertions === null) return ERROR_RUN;
+    const rawAssertions = (suite as Record<string, unknown>)['assertionResults'];
+    if (Array.isArray(rawAssertions) && rawAssertions.some((entry) => hasReservedJsonKey(entry))) return ERROR_RUN;
     const status = (suite as Record<string, unknown>)['status'];
     if (typeof status !== 'string' || !SUITE_STATUSES.has(status)) return ERROR_RUN;
     const suiteFailed = assertions.filter((a) => a.status === 'failed').length;

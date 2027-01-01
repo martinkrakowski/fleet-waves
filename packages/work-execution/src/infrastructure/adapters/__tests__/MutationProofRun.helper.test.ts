@@ -288,12 +288,18 @@ it('source-independent test', () => expect(1 + 1).toBe(2));
     const reportSuffix = '","testResults":[{"status":"passed","assertionResults":[{"title":"t","status":"passed"}]}]}';
     const paddingBytes = MAX_REPORT_BYTES - Buffer.byteLength(reportPrefix + reportSuffix, 'utf8');
     const multibyteReport = `${reportPrefix}${'é'.repeat(Math.floor(paddingBytes / 2))}${'a'.repeat(paddingBytes % 2)}${reportSuffix} `;
+    const onePassingSuite = '{"status":"passed","assertionResults":[{"title":"t","status":"passed"}]}';
     const hostileReports: readonly (readonly [string, number])[] = [
       ['not json', 1],
       ['{}', 1],
       ['{"testResults":null}', 1],
       ['{"testResults":{}}', 1],
       ['{"testResults":[]}', 1],
+      [`{"__proto__":{},"testResults":[${onePassingSuite}]}`, 0],
+      [`{"constructor":{},"testResults":[${onePassingSuite}]}`, 0],
+      [`{"prototype":{},"testResults":[${onePassingSuite}]}`, 0],
+      [`{"testResults":[{"__proto__":{},${onePassingSuite.slice(1)}]}`, 0],
+      ['{"testResults":[{"status":"passed","assertionResults":[{"title":"t","status":"passed","constructor":{}}]}]}', 0],
       ['{"testResults":[{"status":"failed","assertionResults":[]}]}', 1],
       ['{"testResults":[{"status":"passed","assertionResults":[{"title":"t","status":"passed"}]}]}', 1],
       ['{"testResults":[{"status":"failed","assertionResults":[{"title":"t","status":"passed"}]}]}', 0],
@@ -917,6 +923,25 @@ exit $rc
     rmSync(taken, { recursive: true, force: true });
     rmSync(takenTmp, { recursive: true, force: true });
     rmSync(takenDir, { recursive: true, force: true });
+  });
+  it('refuses a worktree path whose parent is the filesystem root before making a folder', () => {
+    const h = harnessWithSnapshot();
+    const rootTmp = join(h.gateTmp, 'fleet-mutation-proof.Root01');
+    const rootDir = join(h.state, 'fleet-mutation-proof.Root01');
+    const shim = join(h.root, 'mkdir-shim');
+    mkdirSync(shim, { recursive: true });
+    scriptAt(join(shim, 'mkdir'), `printf '%s\\n' "$*" >> "${h.root}/mkdir-called"\nexit 1`);
+    mkdirSync(rootTmp);
+    mkdirSync(rootDir, { recursive: true });
+    writeFileSync(join(rootTmp, 'stdin'), '//repo\n');
+    const prep = spawnSync('sh', ['-c', MUTATION_PROOF_PREP_SCRIPT, 'fleet-mutation-proof-prep',
+      h.base, rootTmp, rootDir, '0', '0', 'no', 'sha1'],
+      { encoding: 'utf8', env: { PATH: `${shim}:${process.env.PATH ?? '/usr/bin:/bin'}` } });
+    expect(prep.status).toBe(3);
+    expect(existsSync(join(h.root, 'mkdir-called'))).toBe(false);
+    expect(existsSync(join(rootDir, 'workbase'))).toBe(false);
+    rmSync(rootTmp, { recursive: true, force: true });
+    rmSync(rootDir, { recursive: true, force: true });
   });
   it('answers no-slot when the slot program refuses the folder', async () => {
     const h = harnessWithSnapshot();
