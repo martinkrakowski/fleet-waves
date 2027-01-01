@@ -16,8 +16,11 @@ export type MergeIdentityResult =
   | { readonly outcome: 'refuse'; readonly reasons: readonly MergeIdentityReason[] }
   | { readonly outcome: 'undecided' };
 
+/** Count tier labels regardless of prefix casing; only the canonical label matches a tier. */
+const TIER_LABEL_PREFIX = /^tier:/i;
+
 function tierReason(labels: readonly string[], entryTier: 0 | 1 | 2): MergeIdentityReason | null {
-  const tierLabels = labels.filter((label) => label.startsWith('tier:'));
+  const tierLabels = labels.filter((label) => TIER_LABEL_PREFIX.test(label));
   if (tierLabels.length === 0) {
     return 'tier-unlabelled';
   }

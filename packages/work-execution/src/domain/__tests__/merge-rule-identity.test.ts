@@ -58,10 +58,14 @@ describe('evaluateMergeIdentity', () => {
       ...agreeingFor(2),
       labels: ['tier:2', 'tier:2'],
     })).toEqual({ outcome: 'refuse', reasons: ['tier-ambiguous'] });
+    expect(evaluateMergeIdentity({
+      ...agreeingFor(2),
+      labels: ['tier:2', 'Tier:1'],
+    })).toEqual({ outcome: 'refuse', reasons: ['tier-ambiguous'] });
   });
 
   it('refuses a tier label that is not exactly the tier of the entry', () => {
-    for (const label of ['tier:1', 'tier:22', 'tier:', 'tier:k', 'tier: 2']) {
+    for (const label of ['tier:1', 'tier:22', 'tier:', 'tier:k', 'tier: 2', 'Tier:2']) {
       expect(evaluateMergeIdentity({ ...agreeingFor(2), labels: [label] })).toEqual({
         outcome: 'refuse',
         reasons: ['tier-mismatch'],
@@ -86,7 +90,7 @@ describe('evaluateMergeIdentity', () => {
   });
 
   it('refuses a pull request without a tier label', () => {
-    for (const labels of [[], ['Tier:2'], ['x-tier:2']]) {
+    for (const labels of [[], ['x-tier:2']]) {
       expect(evaluateMergeIdentity({ ...agreeingFor(2), labels })).toEqual({
         outcome: 'refuse',
         reasons: ['tier-unlabelled'],
