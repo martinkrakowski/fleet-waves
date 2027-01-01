@@ -46,15 +46,26 @@ export function targetOf(root: string, clone: string, lane: string, base: string
   };
 }
 
+let template: string | undefined;
+/** The origin with its three commits, made once for a test file; every test copies it, which starts no process. */
+function originTemplate(): string {
+  if (template === undefined) {
+    const made = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'lane-origin-')));
+    roots.push(made);
+    git(made, 'init', '-q', '-b', 'main');
+    for (const name of ['one', 'two', 'three']) commitFile(made, name, name);
+    template = made;
+  }
+  return template;
+}
+
 /** A shallow clone (its oldest commit has a parent it does not hold) with a free path for a lane next to it. */
 export function setup(): Env {
   const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'lane-repository-')));
   roots.push(root);
   const origin = path.join(root, 'origin');
-  mkdirSync(origin);
+  cpSync(originTemplate(), origin, { recursive: true });
   mkdirSync(path.join(root, 'lanes'));
-  git(origin, 'init', '-q', '-b', 'main');
-  for (const name of ['one', 'two', 'three']) commitFile(origin, name, name);
   const clone = path.join(root, 'clone');
   git(root, 'clone', '-q', '--depth', '2', `file://${origin}`, clone);
   const base = git(clone, 'rev-parse', 'HEAD');
