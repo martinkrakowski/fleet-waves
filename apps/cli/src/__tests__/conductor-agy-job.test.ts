@@ -370,6 +370,69 @@ describe('conductor agy-job run', () => {
     });
   });
 
+  it('records the start outcome when taking guard checks throws', async () => {
+    const stub = stubRunner();
+    const broken = {
+      ...stub.runner,
+      takeAgyGuardChecks: () => {
+        throw new Error('the guard storage is unreadable');
+      },
+    };
+    const { code, out } = await run({ runtime: runtimeWith(broken) });
+
+    expect(code).toBe(0);
+    expect(out).toBe('started\n');
+    const result = resultOf();
+    expect(result).toEqual({
+      version: 1,
+      endedAtIso: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),
+      start: { outcome: 'started', sessionId: 'session-1' },
+      guardChecks: [],
+    });
+    expect(JSON.stringify(result)).not.toContain('the guard storage is unreadable');
+  });
+
+  it('records a blocked result when encoding the start outcome throws', async () => {
+    const stub = stubRunner();
+    const hostile = {
+      ...stub.runner,
+      startSession: () =>
+        Promise.resolve({
+          get outcome(): string {
+            throw new Error('the stored result is unreadable');
+          },
+        } as unknown as StartRunnerSessionResult),
+    };
+    const { code, out } = await run({ runtime: runtimeWith(hostile) });
+
+    expect(code).toBe(0);
+    expect(out).toBe('blocked\n');
+    const result = resultOf();
+    expect(result).toEqual({
+      version: 1,
+      endedAtIso: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),
+      start: { outcome: 'blocked', reason: 'the agy start result could not be encoded' },
+      guardChecks: [],
+    });
+    expect(JSON.stringify(result)).not.toContain('the stored result is unreadable');
+  });
+
+  it('records a blocked result for a start outcome it does not know', async () => {
+    const stub = stubRunner({
+      start: () => Promise.resolve({ outcome: 'enigmatic', reason: 'the runner invented it' } as unknown as StartRunnerSessionResult),
+    });
+    const { code, out } = await run({ runtime: runtimeWith(stub.runner) });
+
+    expect(code).toBe(0);
+    expect(out).toBe('blocked\n');
+    expect(resultOf()).toEqual({
+      version: 1,
+      endedAtIso: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),
+      start: { outcome: 'blocked', reason: 'the agy start result could not be encoded' },
+      guardChecks: [],
+    });
+  });
+
   it.each([
     ['no pid', null],
     ['the pid of another process', `${process.pid}\n`],
