@@ -30,13 +30,14 @@ export type ShellStopMark = {
 
 const MAX_REVISION = 1_000_000_000;
 const MAX_MARK_TEXT_LENGTH = 128;
+const NORMALIZED_AT_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const MARK_PATTERN = /^(platform|shell) ([1-9][0-9]{0,9}) (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\n$/;
 
 /**
  * Which side may merge now. The stop-mark read is required so no caller can
  * leave it out. `missing`/`shadow`/`rolled-back` => shell. `switched`/`retired`
- * => platform only when the shell has answered the same (or an older) revision
- * with a stopped mark. Anything unreadable, unknown, or mismatched => none.
+ * => platform only when the shell has answered the same revision with a stopped
+ * mark. Anything unreadable, unknown, or mismatched => none.
  */
 export function mergeOwnerOf(read: MergeOwnerRecordRead, stop: ShellStopRead): MergeOwner {
   switch (read.status) {
@@ -49,7 +50,7 @@ export function mergeOwnerOf(read: MergeOwnerRecordRead, stop: ShellStopRead): M
           return 'shell';
         case 'switched':
         case 'retired':
-          return stop.status === 'stopped' && stop.revision <= read.record.revision
+          return stop.status === 'stopped' && stop.revision === read.record.revision
             ? 'platform'
             : 'none';
         default:
@@ -73,6 +74,9 @@ export function formatShellStopMark(mark: ShellStopMark): string | null {
     return null;
   }
   const atIso = new Date(Date.parse(mark.atIso)).toISOString();
+  if (!NORMALIZED_AT_PATTERN.test(atIso)) {
+    return null;
+  }
   return `${mark.side} ${mark.revision} ${atIso}\n`;
 }
 

@@ -48,15 +48,23 @@ describe('mergeOwnerOf', () => {
   it('the platform merges only after a switch that the shell has answered', () => {
     for (const state of ['switched', 'retired'] as const) {
       for (const revision of [2, 3]) {
-        for (const stop of [
-          { status: 'stopped', revision: 2 } as const,
-          { status: 'stopped', revision: 1 } as const,
-        ]) {
-          expect(
-            mergeOwnerOf(recordRead(state, revision), stop),
-            `state=${state} revision=${revision} stop=${JSON.stringify(stop)}`,
-          ).toBe('platform');
-        }
+        const stop = { status: 'stopped', revision } as const;
+        expect(
+          mergeOwnerOf(recordRead(state, revision), stop),
+          `state=${state} revision=${revision} stop=${JSON.stringify(stop)}`,
+        ).toBe('platform');
+      }
+    }
+  });
+
+  it('nobody merges when the shell answered an older switch revision', () => {
+    for (const state of ['switched', 'retired'] as const) {
+      for (const revision of [2, 3]) {
+        const stop = { status: 'stopped', revision: revision - 1 } as const;
+        expect(
+          mergeOwnerOf(recordRead(state, revision), stop),
+          `state=${state} revision=${revision} stop=${JSON.stringify(stop)}`,
+        ).toBe('none');
       }
     }
   });
@@ -104,7 +112,13 @@ describe('formatShellStopMark / parseShellStopMark', () => {
         `revision=${String(revision)}`,
       ).toBeNull();
     }
-    for (const atIso of ['', 'no time', '2027-02-30T00:00:00.000Z', '2027-01-01T00:00:00.000']) {
+    for (const atIso of [
+      '',
+      'no time',
+      '2027-02-30T00:00:00.000Z',
+      '2027-01-01T00:00:00.000',
+      '9999-12-31T23:59:59.999-00:01',
+    ]) {
       expect(
         formatShellStopMark({ side: 'platform', revision: 1, atIso }),
         `atIso=${atIso}`,
