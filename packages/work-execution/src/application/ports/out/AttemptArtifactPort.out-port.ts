@@ -189,6 +189,16 @@ export interface AttemptArtifactPort {
     recordedHost?: AttemptRunnerRecord | null,
   ): Promise<number | null>;
 
+  /**
+   * The end of the output the runner wrote for this session, read locally or remotely: whole lines except perhaps the
+   * first. Null when there is none or it cannot be read.
+   */
+  readSessionOutputTail?(
+    worktreePath: string,
+    sessionId: string,
+    recordedHost?: AttemptRunnerRecord | null,
+  ): Promise<string | null>;
+
   /** Write the attempt's artifact manifest atomically and read it back (C1). */
   sealArtifactManifest?(request: SealArtifactManifestRequest): Promise<SealArtifactManifestResult>;
 

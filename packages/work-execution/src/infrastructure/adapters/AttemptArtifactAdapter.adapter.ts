@@ -176,6 +176,17 @@ const PRINT_BRIEF_FILE = [
   'exec cat -- "$2"',
 ].join('\n');
 
+/** How much of the end of a session's output is read, in bytes; one error record is far shorter. */
+const SESSION_TAIL_BYTES = 65_536;
+
+const SESSION_ID_PATTERN = /^ses_[A-Za-z0-9_-]{1,124}$/;
+
+/** Print the end of the file `$2`; a link there or at the lane folder `$1`, or no regular file, prints nothing. */
+const PRINT_SESSION_TAIL = [
+  'if [ -L "$1" ] || [ -L "$2" ] || [ ! -f "$2" ]; then exit 1; fi',
+  'exec tail -c "$3" -- "$2"',
+].join('\n');
+
 /** The refusal reason of one brief write, or null when the file was placed. */
 function briefWriteRefusal(label: 'prose' | 'manifest', write: CommandRunResult): string | null {
   if (write.exitCode === 0) return null;
@@ -887,6 +898,23 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
     if (result.exitCode === NOT_PLAIN_EXIT) {
       throw new Error(BRIEF_LINK_REFUSAL);
     }
+    return result.exitCode === 0 ? result.stdout : null;
+  }
+
+  async readSessionOutputTail(
+    worktreePath: string,
+    sessionId: string,
+    recordedHost?: AttemptRunnerRecord | null,
+  ): Promise<string | null> {
+    if (!SESSION_ID_PATTERN.test(sessionId)) {
+      return null;
+    }
+    const laneDirectory = path.join(worktreePath, '.lane');
+    const target = path.join(laneDirectory, `ocm-run.${sessionId}.log`);
+    const result = await this.executorFor(recordedHost).run(
+      ['sh', '-c', PRINT_SESSION_TAIL, 'sh', laneDirectory, target, String(SESSION_TAIL_BYTES)],
+      { timeoutMs: CAT_TIMEOUT_MS },
+    );
     return result.exitCode === 0 ? result.stdout : null;
   }
 

@@ -8,6 +8,7 @@
  */
 
 import type { ActionJournalEntryRecord, AttemptRecord } from '../../domain/execution-records.js';
+import { endedOnProviderRateLimit } from '../../domain/lane-end-limit.js';
 import { isStoppedWithReceipt } from '../../domain/stopped-attempt.js';
 import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
 import type { AttemptOutcomeValue } from '../../domain/value-objects/AttemptOutcome.vo.js';
@@ -257,7 +258,13 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
     const outcome: AttemptOutcomeValue = hasResult ? 'done' : 'no-commit';
     // S1: no commit is a stop reason a fallback seat may wait for. A specific reason already
     // recorded (a refusal or a limit such as length or step-cap) is kept, never replaced.
-    const collectedStopReason: StopReasonValue = outcome === 'no-commit' ? 'no-commit' : 'none';
+    // A lane without any commit that ended on a provider's rate limit was refused: its seat may rest.
+    const collectedStopReason: StopReasonValue =
+      outcome !== 'no-commit'
+        ? 'none'
+        : collected.artifacts.commitsSinceBase.length === 0 && (await endedOnRateLimit(this.deps.artifactPort, attempt))
+          ? 'rate-limited'
+          : 'no-commit';
     const stopReason = keptStopReason(attempt.stopReason, collectedStopReason);
 
     const nowIso = new Date().toISOString();
@@ -380,6 +387,22 @@ export async function changedNothingSinceBase(
   try {
     const changed = await port.readChangedPaths?.(attempt.worktreePath, attempt.baseCommit, headCommit, attempt.runner ?? null);
     return Array.isArray(changed) && changed.length === 0;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether the attempt's own session output ends on a provider's rate limit. An output that cannot be read never says so. */
+async function endedOnRateLimit(
+  port: Pick<AttemptArtifactPort, 'readSessionOutputTail'>,
+  attempt: AttemptRecord,
+): Promise<boolean> {
+  if (attempt.sessionId === null) {
+    return false;
+  }
+  try {
+    const tail = await port.readSessionOutputTail?.(attempt.worktreePath, attempt.sessionId, attempt.runner ?? null);
+    return typeof tail === 'string' && endedOnProviderRateLimit(tail, attempt.sessionId);
   } catch {
     return false;
   }
