@@ -5,6 +5,7 @@
  */
 
 import {
+  expectedArtifactsRefusalPlace,
   startAnswerNamesBrief,
   startBriefRefusal,
   startIncompleteReasonCode,
@@ -18,8 +19,15 @@ export const START_REFUSED_KIND = 'start-refused';
 
 const ACTOR = 'conductor';
 
-/** A path from the root of a host; a notice never names one. */
-const ABSOLUTE_PATH = /(?:^|[\s"'`(=:,])\/[^\s/]/u;
+/**
+ * What a notice says of a refusal: the closed code and, for the expected artifacts, the number of the refused entry. It
+ * never carries a text of the brief or of an error; the command that asked answers its caller with the full reason.
+ */
+function noticeTextOf(reason: string, brief: PrepareBriefPackageRequest): string {
+  const code = startIncompleteReasonCode(reason) ?? (startAnswerNamesBrief(reason) ? reason : 'brief-rejected');
+  const place = expectedArtifactsRefusalPlace(brief, reason.slice(`${code}: `.length));
+  return place === null ? code : `${code} (${place})`;
+}
 
 const summaryOf = (reason: string): string =>
   `The start of this work order was refused for its brief: ${reason}. The same brief is refused again: start it with a corrected brief, or close the work order.`;
@@ -53,15 +61,10 @@ export async function noteStartRefusal(
       return cleared.outcome === 'refused' ? 'failed' : 'done';
     }
     if (typeof reason !== 'string' || !namesBrief) return 'done';
-    // The code alone stands in for a reason that names a host's path or holds a text an item refuses.
-    const code = startIncompleteReasonCode(reason) ?? reason;
-    for (const text of new Set(ABSOLUTE_PATH.test(reason) ? [code] : [reason, code])) {
-      const summary = summaryOf(text);
-      if (open?.summary === summary) return 'done';
-      const raised = await recordAttentionItem.recordAttentionItem({ ...key, workOrderId, summary }, ACTOR);
-      if (raised.outcome !== 'refused') return 'done';
-    }
-    return 'failed';
+    const summary = summaryOf(noticeTextOf(reason, brief));
+    if (open?.summary === summary) return 'done';
+    const raised = await recordAttentionItem.recordAttentionItem({ ...key, workOrderId, summary }, ACTOR);
+    return raised.outcome === 'refused' ? 'failed' : 'done';
   } catch {
     return 'failed';
   }
