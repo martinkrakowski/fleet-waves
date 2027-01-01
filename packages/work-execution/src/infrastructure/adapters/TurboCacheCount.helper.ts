@@ -17,8 +17,20 @@ export interface TurboCacheCount {
   readonly total: number;
 }
 
-/** Only the last window of the output is parsed; a summary before it gives no count. */
+/** Only the last 8 KiB of the UTF-8 output is parsed; a summary before it gives no count. */
 const SUMMARY_WINDOW_BYTES = 8 * 1024;
+
+const OUTPUT_ENCODER = new TextEncoder();
+const OUTPUT_DECODER = new TextDecoder();
+
+/** The tail of the output whose UTF-8 encoding fits in the window. */
+function outputWindow(stdout: string): string {
+  const bytes = OUTPUT_ENCODER.encode(stdout);
+  if (bytes.byteLength <= SUMMARY_WINDOW_BYTES) {
+    return stdout;
+  }
+  return OUTPUT_DECODER.decode(bytes.subarray(bytes.byteLength - SUMMARY_WINDOW_BYTES));
+}
 
 /** ANSI colour codes are removed before the lines are matched. */
 const ANSI_CODES = new RegExp(String.fromCharCode(27) + '\\[[0-?]*[ -/]*[@-~]', 'g');
@@ -32,8 +44,7 @@ const SUMMARY_LINE = /^\s*Cached:\s+(\d+) cached, (\d+) total\s*$/;
  * integer range). Never throws.
  */
 export function turboCacheCount(stdout: string): TurboCacheCount | undefined {
-  const end = stdout.length > SUMMARY_WINDOW_BYTES ? stdout.slice(-SUMMARY_WINDOW_BYTES) : stdout;
-  const text = end.replace(ANSI_CODES, '');
+  const text = outputWindow(stdout).replace(ANSI_CODES, '');
   let match: RegExpMatchArray | null = null;
   for (const line of text.split('\n')) {
     const found = line.match(SUMMARY_LINE);

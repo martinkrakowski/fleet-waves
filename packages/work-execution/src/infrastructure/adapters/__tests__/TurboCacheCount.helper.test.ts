@@ -64,6 +64,11 @@ describe('turboCacheCount', () => {
     expect(turboCacheCount('Cached:    10 cached, 12 total now\n')).toBeUndefined();
     // A reserved key word in place of a number: `undefined`.
     expect(turboCacheCount('Cached:    __proto__ cached, 12 total\n')).toBeUndefined();
+    expect(turboCacheCount('Cached:    constructor cached, 12 total\n')).toBeUndefined();
+    expect(turboCacheCount('Cached:    prototype cached, 12 total\n')).toBeUndefined();
+    // A missing count field: `undefined`.
+    expect(turboCacheCount('Cached:    10 cached\n')).toBeUndefined();
+    expect(turboCacheCount('Cached:    10 cached,  total\n')).toBeUndefined();
     // An array-like text in place of a number: `undefined`.
     expect(turboCacheCount('Cached:    [1,2] cached, 12 total\n')).toBeUndefined();
     // A `null` in place of a number: `undefined`.
@@ -85,6 +90,12 @@ describe('turboCacheCount', () => {
     const padding = 'x'.repeat(8 * 1024);
     expect(turboCacheCount(padding + SUMMARY)).toEqual({ cached: 10, total: 12 });
     expect(turboCacheCount(padding + padding + SUMMARY)).toEqual({ cached: 10, total: 12 });
+    // The window is 8 KiB of UTF-8, not 8 Ki UTF-16 code units: multibyte text after a
+    // summary pushes it past 8 KiB even though its string length stays under the limit.
+    const multibyte = 'é'.repeat(5 * 1024);
+    expect(multibyte.length).toBeLessThan(8 * 1024);
+    expect(turboCacheCount(SUMMARY + multibyte)).toBeUndefined();
+    expect(turboCacheCount(multibyte + SUMMARY)).toEqual({ cached: 10, total: 12 });
   });
 
   it('ignores a summary line printed by a task', () => {
