@@ -91,27 +91,22 @@ import {
   boundedNoticeCall,
   CreditBalanceWarning,
   isRefusal,
+  NoticeWrites,
+  type CreditHaltNotice,
   type CreditWarningDependencies,
   type CreditWarningNoticeKind,
+  type PendingCreditNotice,
 } from './credit-balance-warning.js';
 
-type CreditHaltNoticeKind = 'credit-floor-halted' | 'credit-floor-config-invalid';
-interface PendingCreditNoticeRecord {
-  readonly kind: CreditHaltNoticeKind; readonly summary: string; readonly haltChangedAtIso: string;
-}
-/**
- * What the halt store holds for the halt in force: nothing, one notice, or a stored file it cannot read.
- * A file it cannot read is no notice of "nothing pending": the conductor stands still either way.
- */
-type PendingCreditNotice =
-  | { readonly status: 'none' }
-  | { readonly status: 'pending'; readonly notice: PendingCreditNoticeRecord }
-  | { readonly status: 'unreadable' };
+type CreditHaltNoticeKind = CreditHaltNotice['kind'];
 
-/**
- * The notice raised when the stored halt notice cannot be read: the conductor stands still and the owner
- * has to learn that, even when the stored reason is gone. It names no file content and no error text.
- */
+/** The stamp of the halt the store answered with; undefined when it names none. */
+function haltStampOf(answer: unknown): string | undefined {
+  const stamp = (answer as { readonly record?: { readonly changedAtIso?: unknown } } | null | undefined)?.record?.changedAtIso;
+  return typeof stamp === 'string' ? stamp : undefined;
+}
+
+/** Raised when the stored halt notice cannot be read: the owner has to learn of the halt even without its reason. */
 export const CREDIT_NOTICE_UNREADABLE_SUMMARY =
   'The conductor is halted by the credit floor and the stored halt notice could not be read, so the reason for the halt is not shown here. Read the provider credit balance and the credit floor setting, then lift the halt with: conductor halt --lift';
 
@@ -308,13 +303,14 @@ export interface RunConductorPassDependencies {
       readonly haltForCredit: (nowIso: string, scope?: ConductorHaltScope) => Promise<unknown>;
       /** Keeps when a pass was last blocked, for the approved-order limit and `conductor start`. */
       readonly noteCreditBlock: (blocked: boolean, nowIso: string) => Promise<void>;
-      /** Stores a pending halt notice beside the marker and answers the stamp of the credit halt in force. */
+      /** Stores a pending halt notice beside the marker, for the halt with this stamp only, and answers the stamp. */
       readonly noteCreditNotice?: (notice: {
         readonly kind: CreditHaltNoticeKind;
         readonly summary: string;
+        readonly haltChangedAtIso?: string;
       }) => Promise<string | null>;
       /** Reads the pending notice for this very credit halt, without writing or taking a lock. */
-      readonly pendingCreditNotice?: (state: ConductorHaltState) => Promise<PendingCreditNotice | null>;
+      readonly pendingCreditNotice?: (state: ConductorHaltState) => Promise<PendingCreditNotice>;
       /** Clears the pending notice only while it still names this stamp. */
       readonly clearCreditNotice?: (haltChangedAtIso: string) => Promise<void>;
     };
@@ -333,7 +329,7 @@ export interface RunConductorPassDependencies {
       actor: string,
     ) => Promise<unknown>;
     /** Resolves every open credit-floor notice; called when the balance is good again. */
-    readonly resolveAttentionItems?: () => Promise<void>;
+    readonly resolveAttentionItems?: (signal: AbortSignal) => Promise<void>;
     readonly attentionProjectId?: () => Promise<string | null>;
     readonly timeoutMs?: number;
     readonly configError?: true;
@@ -677,55 +673,44 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
 
   /** Whether an open credit-floor notice may exist: unknown after a start, so the first good reading looks once. */
   private creditNoticeMayBeOpen = true;
+  private readonly creditFloorWrites = new NoticeWrites();
 
   /** Set the floor's halt, note the notice, raise it, then clear only after it was stored. */
   private async haltForCreditWithNotice(
     floor: CreditFloorDependencies, passNowIso: string, kind: CreditHaltNoticeKind, summary: string,
   ): Promise<void> {
     const setHalt = floor.setHalt;
-    await setHalt.haltForCredit(passNowIso, floor.haltScope);
-    const mayNote =
-      floor.recordAttentionItem !== undefined &&
-      floor.attentionProjectId !== undefined &&
-      setHalt.noteCreditNotice !== undefined &&
-      setHalt.clearCreditNotice !== undefined;
+    const haltChangedAtIso = haltStampOf(await setHalt.haltForCredit(passNowIso, floor.haltScope));
+    const canRaise = floor.recordAttentionItem !== undefined && floor.attentionProjectId !== undefined;
     // The store's own methods are called on the store: the live ones use `this`.
-    const stamp = mayNote
-      ? await boundedNoticeCall(async () => (await setHalt.noteCreditNotice?.({ kind, summary })) ?? null).catch(() => null)
-      : null;
-    const stored = await this.recordCreditFloorAttention(floor, kind, summary);
-    if (stamp !== null && stored) {
-      await boundedNoticeCall(async () => {
-        await setHalt.clearCreditNotice?.(stamp);
-      }).catch(() => undefined);
+    const note = async () => (canRaise ? await setHalt.noteCreditNotice?.({ kind, summary, haltChangedAtIso }) : null) ?? null;
+    const stamp = await boundedNoticeCall(note).catch(() => null);
+    await this.raiseHaltNotice(floor, kind, summary, stamp);
+  }
+
+  /** Raise a halt notice; once it is stored, clear the pending record of the halt with this stamp, and no other. */
+  private async raiseHaltNotice(
+    floor: CreditFloorDependencies, kind: CreditHaltNoticeKind, summary: string, stamp: string | null,
+  ): Promise<void> {
+    if ((await this.recordCreditFloorAttention(floor, kind, summary)) && stamp !== null) {
+      await boundedNoticeCall(async () => await floor.setHalt.clearCreditNotice?.(stamp)).catch(() => undefined);
     }
   }
 
   /**
-   * One halted pass: raise and clear a notice left beside the marker by an earlier process. A stored
-   * notice that cannot be read raises one notice of its own instead: the conductor stands still, and the
-   * owner has to learn that even when the stored reason is gone. The file stays: a later pass says it
-   * again, and the store keeps one item for that kind and project.
+   * One halted pass: raise and clear a notice left beside the marker by an earlier process. A stored notice
+   * that cannot be read raises one of its own, on each pass: the store keeps one item for that kind and project.
    */
   private async repeatCreditNoticeIfPending(state: ConductorHaltState): Promise<void> {
     const floor = this.deps.creditFloor;
     if (floor === undefined) return;
-    const setHalt = floor.setHalt;
-    if (setHalt.pendingCreditNotice === undefined) return;
-    try {
-      const pending = await boundedNoticeCall(async () => (await setHalt.pendingCreditNotice?.(state)) ?? null);
-      if (pending === null || pending.status === 'none') return;
-      if (pending.status === 'unreadable') {
-        await this.recordCreditFloorAttention(floor, 'credit-floor-halted', CREDIT_NOTICE_UNREADABLE_SUMMARY);
-        return;
-      }
-      const notice = pending.notice;
-      if (!(await this.recordCreditFloorAttention(floor, notice.kind, notice.summary))) return;
-      await boundedNoticeCall(async () => {
-        await setHalt.clearCreditNotice?.(notice.haltChangedAtIso);
-      }).catch(() => undefined);
-    } catch {
-      // The repeat is advisory; it changes no decision of the pass.
+    // The repeat is advisory: a failure changes no decision of the pass.
+    const pending = await boundedNoticeCall(async () => await floor.setHalt.pendingCreditNotice?.(state)).catch(() => undefined);
+    if (pending?.status === 'unreadable') {
+      await this.raiseHaltNotice(floor, 'credit-floor-halted', CREDIT_NOTICE_UNREADABLE_SUMMARY, null);
+    } else if (pending?.status === 'pending') {
+      const { kind, summary, haltChangedAtIso } = pending.notice;
+      await this.raiseHaltNotice(floor, kind, summary, haltChangedAtIso);
     }
   }
 
@@ -735,9 +720,11 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     if (!this.creditNoticeMayBeOpen || resolve === undefined) {
       return;
     }
+    // A raise that is still running may land after this look: then the next good reading looks again.
+    const unsettled = this.creditFloorWrites.unsettled;
     try {
-      await boundedNoticeCall(() => resolve.call(floor));
-      this.creditNoticeMayBeOpen = false;
+      await this.creditFloorWrites.run((signal) => resolve.call(floor, signal));
+      this.creditNoticeMayBeOpen = unsettled;
     } catch {
       // The notice is advisory; the pass goes on.
     }
@@ -760,7 +747,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       if (projectId === null) {
         return false;
       }
-      const answer = await boundedNoticeCall(() =>
+      const answer = await this.creditFloorWrites.run(() =>
         record(
           {
             projectId,

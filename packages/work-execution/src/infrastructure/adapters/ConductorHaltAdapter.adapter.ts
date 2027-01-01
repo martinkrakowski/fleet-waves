@@ -19,11 +19,9 @@
  * A halt of new model work only is recorded the same way in `conductor-halt-scope.json`; without that
  * record, or with one that names another halt or cannot be read, a halt stops everything.
  * A halt notice that was not stored is kept beside it in `conductor-credit-notice.json`, named by the
- * same stamp, until a later pass raises and clears it; an older build ignores that file. That file is
- * read bounded: a symlink, a file that is not a regular file and a file over 8192 bytes are refused
- * before they are read. A file that is there but cannot be read as one record is no notice of "nothing
- * pending": it is reported as unreadable, so a later pass still tells the owner that the conductor
- * stands still.
+ * same stamp, until a later pass raises and clears it; an older build ignores that file. It is read
+ * bounded, and a file that is there but is not one valid record is reported as unreadable, never as nothing
+ * pending: the conductor stands still either way, and the owner has to learn that.
  */
 
 import { promises as fs } from 'node:fs';
@@ -43,6 +41,11 @@ import {
   type ConductorHaltScope,
   type ConductorHaltScopeRecord,
 } from '../../domain/new-model-work-hold.js';
+import {
+  CREDIT_HALT_NOTICE_KINDS,
+  type CreditHaltNotice,
+  type PendingCreditNotice,
+} from '../../application/use-cases/credit-balance-warning.js';
 import type {
   ConductorHaltCompareAndLiftPort,
   ConductorHaltLiftIfResult,
@@ -80,53 +83,23 @@ const CREDIT_NOTICE_MAX_SUMMARY = 1024;
 /** How long a noted block still counts when no pass renews or ends it (a stopped driver, a floor turned off). */
 const CREDIT_BLOCK_FRESH_MS = 30 * 60_000;
 
-export const CREDIT_HALT_NOTICE_KINDS = ['credit-floor-halted', 'credit-floor-config-invalid'] as const;
-export type CreditHaltNoticeKind = (typeof CREDIT_HALT_NOTICE_KINDS)[number];
-
-/** One credit halt notice that still has to be raised; a stamp names one change of the marker. */
-export interface CreditNoticeRecord {
+/** The stored notice; its stamp names one change of the marker. */
+interface CreditNoticeRecord extends CreditHaltNotice {
   readonly version: 1;
-  readonly haltChangedAtIso: string;
-  readonly kind: CreditHaltNoticeKind;
-  readonly summary: string;
 }
-
-/**
- * What the stored notice file holds for the halt in force: nothing, one record, or a file that cannot be
- * read as one record. A file that cannot be read is not "no notice pending": the conductor stands still
- * either way, and the owner has to learn that.
- */
-export type PendingCreditNotice =
-  | { readonly status: 'none' }
-  | { readonly status: 'pending'; readonly notice: CreditNoticeRecord }
-  | { readonly status: 'unreadable' };
-
-/** The stored file as it is read: the same three cases, with the record itself. */
-type StoredCreditNotice =
-  | { readonly status: 'none' }
-  | { readonly status: 'stored'; readonly record: CreditNoticeRecord }
-  | { readonly status: 'unreadable' };
 
 function parseCreditNoticeRecord(raw: unknown): CreditNoticeRecord | undefined {
   try {
     const snapshot = snapshotPlainDataRecord(raw);
     if (snapshot === null || Object.keys(snapshot).length !== 4) return undefined;
-    const { version, haltChangedAtIso, kind, summary } = snapshot;
-    if (version !== 1 || !isZonedIsoDateTime(haltChangedAtIso)) return undefined;
-    if (
-      typeof kind !== 'string' || !(CREDIT_HALT_NOTICE_KINDS as readonly string[]).includes(kind) ||
-      typeof summary !== 'string' || summary.length === 0 || summary.length > CREDIT_NOTICE_MAX_SUMMARY
-    ) return undefined;
-    return { version: 1, haltChangedAtIso, kind: kind as CreditHaltNoticeKind, summary };
+    const { version, haltChangedAtIso, kind: rawKind, summary } = snapshot;
+    const kind = CREDIT_HALT_NOTICE_KINDS.find((known) => known === rawKind);
+    if (version !== 1 || kind === undefined || !isZonedIsoDateTime(haltChangedAtIso)) return undefined;
+    if (typeof summary !== 'string' || summary.length === 0 || summary.length > CREDIT_NOTICE_MAX_SUMMARY) return undefined;
+    return { version, haltChangedAtIso, kind, summary };
   } catch {
     return undefined;
   }
-}
-
-/** Whether two zoned stamps name the same instant. */
-function sameHaltStamp(left: string, right: string): boolean {
-  const a = Date.parse(left);
-  return Number.isFinite(a) && a === Date.parse(right);
 }
 
 /** What a halt records beside the marker; a plain halt or a lift is neither. */
@@ -497,84 +470,72 @@ export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCom
     await (target === null ? apply() : withFileLock(`${target}.lock`, apply));
   }
 
-  /** Store one pending notice under the marker's lock; answers the stamp of the credit halt in force, else null. */
-  async noteCreditNotice(notice: { readonly kind: CreditHaltNoticeKind; readonly summary: string }): Promise<string | null> {
+  /**
+   * Store one pending notice under the marker's lock; answers the stamp of the credit halt in force, else null.
+   * With `haltChangedAtIso` only for that very halt, so a late call never replaces the notice of a newer one.
+   */
+  async noteCreditNotice(
+    notice: Omit<CreditHaltNotice, 'haltChangedAtIso'> & { readonly haltChangedAtIso?: string },
+  ): Promise<string | null> {
     assertStoreWritable(this.options?.readOnly === true, 'ConductorHaltAdapter');
-    if (!(CREDIT_HALT_NOTICE_KINDS as readonly string[]).includes(notice.kind) ||
-        notice.summary.length === 0 || notice.summary.length > CREDIT_NOTICE_MAX_SUMMARY) return null;
-    const apply = async (): Promise<string | null> => {
-      const target = this.statePath;
-      const state = stateOfRecord(
-        target === null ? this.inMemoryRecord : currentRecordOf(await this.readRecordsFromDisk(target)),
-      );
+    return await this.underMarkerLock(async () => {
+      const state = await this.read();
       if (state.state !== 'halted' || !(await this.isCreditHalt(state))) return null;
+      const { changedAtIso } = state.record;
+      if (notice.haltChangedAtIso !== undefined && notice.haltChangedAtIso !== changedAtIso) return null;
       const record: CreditNoticeRecord = {
-        version: 1, haltChangedAtIso: state.record.changedAtIso, kind: notice.kind, summary: notice.summary,
+        version: 1, haltChangedAtIso: changedAtIso, kind: notice.kind, summary: notice.summary,
       };
+      const target = this.besideMarker(CREDIT_NOTICE_FILE_NAME);
       if (target === null) this.inMemoryCreditNotice = record;
-      else await writeJsonAtomically(this.besideMarker(CREDIT_NOTICE_FILE_NAME)!, [record]);
-      return record.haltChangedAtIso;
-    };
-    const target = this.statePath;
-    return await (target === null ? apply() : withFileLock(`${target}.lock`, apply));
+      else await writeJsonAtomically(target, [record]);
+      return changedAtIso;
+    });
   }
 
-  /**
-   * The pending notice for this very credit halt: one record, none, or a stored file that cannot be read
-   * as one record. Takes no lock and writes nothing.
-   */
+  /** The pending notice of this very credit halt. Takes no lock and writes nothing. */
   async pendingCreditNotice(state: ConductorHaltState): Promise<PendingCreditNotice> {
     if (state.state !== 'halted' || !(await this.isCreditHalt(state))) return { status: 'none' };
     const stored = await this.readCreditNotice();
-    if (stored.status === 'none') return { status: 'none' };
-    if (stored.status === 'unreadable') return { status: 'unreadable' };
-    return sameHaltStamp(stored.record.haltChangedAtIso, state.record.changedAtIso)
-      ? { status: 'pending', notice: stored.record }
-      : { status: 'none' };
+    return stored.status === 'pending' && stored.notice.haltChangedAtIso !== state.record.changedAtIso
+      ? { status: 'none' }
+      : stored;
   }
 
   /** Remove the pending notice only when it still names this stamp; a missing or unreadable file is fine. */
   async clearCreditNotice(haltChangedAtIso: string): Promise<void> {
     assertStoreWritable(this.options?.readOnly === true, 'ConductorHaltAdapter');
-    const apply = async (): Promise<void> => {
+    await this.underMarkerLock(async () => {
       const stored = await this.readCreditNotice();
-      if (stored.status !== 'stored' || !sameHaltStamp(stored.record.haltChangedAtIso, haltChangedAtIso)) return;
+      if (stored.status !== 'pending' || stored.notice.haltChangedAtIso !== haltChangedAtIso) return;
       const target = this.besideMarker(CREDIT_NOTICE_FILE_NAME);
       if (target === null) this.inMemoryCreditNotice = null;
-      else await fs.unlink(target).catch((error: unknown) => {
-        if ((error as { code?: string }).code !== 'ENOENT') throw error;
-      });
-    };
-    const target = this.statePath;
-    await (target === null ? apply() : withFileLock(`${target}.lock`, apply));
+      else await fs.rm(target, { force: true });
+    });
   }
 
-  /**
-   * The one stored notice record. The read is bounded: a symlink, a file that is not a regular file and a
-   * file over the cap are refused before they are read, and at most the cap is read. A missing file is
-   * none; a file that is not exactly one valid record is unreadable, never "no notice pending".
-   */
-  private async readCreditNotice(): Promise<StoredCreditNotice> {
+  private async underMarkerLock<T>(apply: () => Promise<T>): Promise<T> {
+    const target = this.statePath;
+    return await (target === null ? apply() : withFileLock(`${target}.lock`, apply));
+  }
+
+  /** The stored notice, whichever halt it names. A symlink, another kind of file and one over the cap are never read. */
+  private async readCreditNotice(): Promise<PendingCreditNotice> {
     const target = this.besideMarker(CREDIT_NOTICE_FILE_NAME);
     if (target === null) {
-      return this.inMemoryCreditNotice === null
-        ? { status: 'none' }
-        : { status: 'stored', record: this.inMemoryCreditNotice };
+      const notice = this.inMemoryCreditNotice;
+      return notice === null ? { status: 'none' } : { status: 'pending', notice };
     }
-    let bytes: Buffer;
     try {
       const read = await readBoundedStoreBytes(target, CREDIT_NOTICE_MAX_BYTES);
       if (read.status === 'missing') return { status: 'none' };
       if (read.status !== 'ok') return { status: 'unreadable' };
-      bytes = read.bytes;
+      const stored = inspectRecordListBytes(read.bytes, parseCreditNoticeRecord);
+      if (stored.status !== 'ok' || stored.records.length > 1) return { status: 'unreadable' };
+      return stored.records.length === 0 ? { status: 'none' } : { status: 'pending', notice: stored.records[0] };
     } catch {
       return { status: 'unreadable' };
     }
-    const stored = inspectRecordListBytes(bytes, parseCreditNoticeRecord);
-    if (stored.status !== 'ok') return { status: 'unreadable' };
-    if (stored.records.length === 0) return { status: 'none' };
-    if (stored.records.length > 1) return { status: 'unreadable' };
-    return { status: 'stored', record: stored.records[0] };
   }
 
   /** Compare-and-lift: lifts the halt only while its stamp is the caller's; one critical section with `set`. */
