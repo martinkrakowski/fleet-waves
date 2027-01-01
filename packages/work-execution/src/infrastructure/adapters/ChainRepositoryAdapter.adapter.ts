@@ -19,6 +19,11 @@
  *    renamed repository and its earlier name are one): the file that exists
  *    is the record, an update goes back to the file the record was read from,
  *    and two files for one chain are refused as `identity-mismatch`;
+ *  - a record file that cannot be read is never skipped: it may hold the
+ *    chain under a spelling no key names, so the chain is `unreadable` and
+ *    never absent, and no second record is written for it;
+ *  - a listed record sits in the file named by its own stored identity, so
+ *    every listed chain can also be read;
  *  - the state directory is resolved once at construction; a symlinked
  *    `chains` directory is refused and record files are opened with
  *    O_NOFOLLOW, so no link leads out of the state directory;
@@ -107,6 +112,8 @@ const LOCK_FILE = '.store.lock';
 const DEFAULT_LOCK_TIMEOUT_MS = 5000;
 /** The names this adapter gives its temp files; nothing else in the directory is touched. */
 const ORPHAN_TEMP_PATTERN = /^[0-9a-f]{64}\.\d+-[0-9a-f]{12}\.tmp$/;
+/** A record file is named by the hash of `owner/repo/chain`; no other name holds a record. */
+const RECORD_FILE_PATTERN = /^[0-9a-f]{64}\.json$/;
 const DIR_FLAGS = fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW;
 
 type Refusal =
@@ -192,6 +199,20 @@ function identitiesOf(id: ChainIdentity): readonly ChainIdentity[] {
   return identities.length === 0 ? [id] : identities;
 }
 
+/**
+ * Whether a stored record sits under the key of its own identity: the file
+ * name of a record is the hash of `owner/repo/chain`, so a record under any
+ * other key is in the wrong place and its chain reads as `identity-mismatch`.
+ */
+function recordFitsKey(key: string, record: ChainRecord): boolean {
+  return key === chainKey(record.repository, record.chainName);
+}
+
+/** The key a record file name carries. */
+function keyOfFileName(name: string): string {
+  return name.slice(0, -'.json'.length);
+}
+
 function freshDeadline(value: unknown): 'ok' | 'invalid-deadline' | 'deadline-expired' {
   if (typeof value !== 'string' || !isZonedIsoDateTime(value)) return 'invalid-deadline';
   return Date.parse(value) > Date.now() ? 'ok' : 'deadline-expired';
@@ -207,7 +228,9 @@ interface Section {
   read(id: ChainIdentity): Promise<ChainRecordRead>;
   /**
    * Records of the same chain beyond the candidate keys already read, such as
-   * a stored record whose repository differs only in letter case.
+   * a stored record whose repository differs only in letter case. A record
+   * file that cannot be read is a refusal, never an absent chain: the file
+   * may hold the chain under a spelling no key names.
    */
   variants(id: ChainIdentity, knownKeys: ReadonlySet<string>): Promise<ListResult>;
   count(): Promise<number>;
@@ -639,6 +662,7 @@ export class ChainRepositoryAdapter implements ChainRepositoryPort {
         for (const [key, record] of this.memory) {
           if (knownKeys.has(key)) continue;
           if (record.chainName === id.chainName && sameRepositoryRef(record.repository, id.repository)) {
+            if (!recordFitsKey(key, record)) return { ok: false, reason: 'identity-mismatch' };
             records.push(record);
           }
         }
@@ -650,8 +674,11 @@ export class ChainRepositoryAdapter implements ChainRepositoryPort {
       },
       list: async (repository) => {
         const records: ChainRecord[] = [];
-        for (const record of this.memory.values()) {
+        for (const [key, record] of this.memory) {
           if (sameRepositoryRef(record.repository, repository)) {
+            // a listed record sits under its own identity, so a read of that
+            // chain finds the same record and not another one
+            if (!recordFitsKey(key, record)) return { ok: false, reason: 'identity-mismatch' };
             records.push(record);
           }
         }
@@ -768,6 +795,12 @@ export class ChainRepositoryAdapter implements ChainRepositoryPort {
             return { ok: false, reason: read.reason };
           }
           if (sameRepositoryRef(read.repository, repository)) {
+            // a listed record sits in the file named by its own identity, or a
+            // read of that chain answers `identity-mismatch` and the listing
+            // would name a chain nobody can read
+            if (!recordFitsKey(keyOfFileName(name), read)) {
+              return { ok: false, reason: 'identity-mismatch' };
+            }
             records.push(read);
             if (records.length > CHAIN_RECORD_MAX_COUNT) {
               return { ok: false, reason: 'record-limit' };
@@ -818,6 +851,10 @@ export class ChainRepositoryAdapter implements ChainRepositoryPort {
    * already read, such as a stored record whose repository differs only in
    * letter case. A matching record must sit in the file named by its own
    * stored repository and chain; a misplaced one is an identity mismatch.
+   *
+   * A record file that cannot be read is never skipped: it may hold this
+   * chain under a spelling no key names, so the chain is unreadable and
+   * never absent, and no second record is written for it.
    */
   private async variantRecords(
     dir: string,
@@ -828,12 +865,15 @@ export class ChainRepositoryAdapter implements ChainRepositoryPort {
     if (!listed.ok) return listed;
     const records: ChainRecord[] = [];
     for (const name of listed.names) {
-      const key = name.slice(0, -'.json'.length);
+      // only a file named like a record file can hold a record of this store
+      if (!RECORD_FILE_PATTERN.test(name)) continue;
+      const key = keyOfFileName(name);
       if (knownKeys.has(key)) continue;
       const read = await this.readRecordFile(join(dir, name));
-      if (read === 'not-found' || 'ok' in read) continue;
+      if (read === 'not-found') continue;
+      if ('ok' in read) return { ok: false, reason: read.reason };
       if (read.chainName !== id.chainName || !sameRepositoryRef(read.repository, id.repository)) continue;
-      if (key !== chainKey(read.repository, read.chainName)) return { ok: false, reason: 'identity-mismatch' };
+      if (!recordFitsKey(key, read)) return { ok: false, reason: 'identity-mismatch' };
       records.push(read);
       if (records.length > CHAIN_RECORD_MAX_COUNT) return { ok: false, reason: 'record-limit' };
     }
