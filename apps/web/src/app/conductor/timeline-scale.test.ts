@@ -335,4 +335,8 @@ describe("LANE_RUN_WAIT_REASONS", () => {
   it("carries the halted wait reason (CB20)", () => {
     expect(LANE_RUN_WAIT_REASONS.has("halted")).toBe(true);
   });
+
+  it("carries the wait on an unreadable quality check", () => {
+    expect(LANE_RUN_WAIT_REASONS.has("quality-check-unreadable")).toBe(true);
+  });
 });
