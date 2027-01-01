@@ -6,10 +6,19 @@
  * reads do. When a read has another reason, add one row to `ALLOWED_READS` with
  * its file, kind, exact count and true reason. Each row is checked on its own.
  *
+ * It also notices a raw `['git', ...]` list in a product source of the folder:
+ * a git call that carries none of the shared settings follows the repository's
+ * own configuration and can start a helper. Use `pinnedLocalGitArgv`,
+ * `pinnedGitFolderArgv` or `pinnedRemoteGitArgv` from `GitClonePinning.helper.ts`
+ * instead. A list that begins with `'env'` and names `git` later is not counted:
+ * it sets its own environment. A caller with another reason gets one row in
+ * `ALLOWED_PLAIN_GIT` with its file, exact count and true reason.
+ *
  * It is a tripwire, not a proof. It does not see:
  * - commands inside shell script text;
  * - lists built from variables.
- * A call with a spread of an unknown list is therefore not checked here.
+ * A call with a spread of an unknown list is therefore not checked here. Test
+ * files and declaration files are no product sources and are not scanned.
  */
 
 import { readdirSync, readFileSync } from 'node:fs';
@@ -56,18 +65,37 @@ function historyReadKind(node: ts.Node): string | null {
   return words.includes('-s') ? 'show -s' : 'show';
 }
 
-/** Uncovered history reads in one source text by kind. `reflog show` is one list, so it counts once. */
-function scanSourceText(text: string): Map<string, number> {
+/** An array literal whose first element is the string literal `git`: a raw git list. */
+function isPlainGitList(node: ts.Node): boolean {
+  if (!ts.isArrayLiteralExpression(node) || node.elements.length === 0) {
+    return false;
+  }
+  const first = node.elements[0];
+  return first !== undefined && ts.isStringLiteralLike(first) && first.text === 'git';
+}
+
+/** What one source holds: the uncovered history reads by kind, and the number of raw git lists. */
+interface SourceScan {
+  readonly reads: Map<string, number>;
+  readonly plainGit: number;
+}
+
+/** The uncovered history reads and the raw git lists of one source text. */
+function scanSource(text: string): SourceScan {
   const reads = new Map<string, number>();
+  let plainGit = 0;
   const visit = (node: ts.Node): void => {
     const kind = historyReadKind(node);
     if (kind !== null) {
       reads.set(kind, (reads.get(kind) ?? 0) + 1);
     }
+    if (isPlainGitList(node)) {
+      plainGit += 1;
+    }
     ts.forEachChild(node, visit);
   };
   visit(ts.createSourceFile('source.ts', text, PARSE_OPTIONS));
-  return reads;
+  return { reads, plainGit };
 }
 
 function isProductSource(path: string): boolean {
@@ -83,33 +111,52 @@ function sourcesInAdapters(): string[] {
   return files.map((file) => join(ADAPTERS, file));
 }
 
-function readsOfAdapters(): Map<string, number> {
-  const found = new Map<string, number>();
-  for (const path of sourcesInAdapters()) {
-    const file = relative(ADAPTERS, path).replaceAll('\\', '/');
-    for (const [kind, count] of scanSourceText(readFileSync(path, 'utf8'))) {
-      found.set(placeOf(file, kind), count);
-    }
-  }
-  return found;
+const placeOf = (file: string, what: string): string => `${file} ${what}`;
+
+/** What the whole folder holds. Every source is parsed once, for both scans. */
+interface AdaptersScan {
+  readonly reads: Map<string, number>;
+  readonly plainGit: Map<string, number>;
 }
 
-interface AllowedRead {
+function scanAdapters(): AdaptersScan {
+  const reads = new Map<string, number>();
+  const plainGit = new Map<string, number>();
+  for (const path of sourcesInAdapters()) {
+    const file = relative(ADAPTERS, path).replaceAll('\\', '/');
+    const scan = scanSource(readFileSync(path, 'utf8'));
+    for (const [kind, count] of scan.reads) {
+      reads.set(placeOf(file, kind), count);
+    }
+    if (scan.plainGit > 0) {
+      plainGit.set(placeOf(file, 'git'), scan.plainGit);
+    }
+  }
+  return { reads, plainGit };
+}
+
+/** One row of an allowlist: what it accounts for, how many, and why. */
+interface AllowedCount {
   /** Relative to the adapters folder, forward slashes. */
   readonly file: string;
-  /** The kind of read this row accounts for. */
+  /** What this row accounts for. */
   readonly what: string;
   readonly count: number;
   readonly reason: string;
 }
 
-const placeOf = (file: string, what: string): string => `${file} ${what}`;
+/** What to say when a count differs from its row: uncovered by a row, gone, or another number. */
+interface Advice {
+  readonly uncovered: string;
+  readonly gone: string;
+  readonly wrong: string;
+}
 
 const SHARED_PINS = 'the shared settings switch the signature output off';
 const BLOB = 'a blob is shown, no commit is shown';
 const SYSTEMCTL = 'systemctl show, not git';
 
-const ALLOWED_READS: readonly AllowedRead[] = [
+const ALLOWED_READS: readonly AllowedCount[] = [
   { file: 'WorkspaceAdapter.adapter.ts', what: 'reflog show', count: 1, reason: SHARED_PINS },
   { file: 'WorkspaceAdapter.adapter.ts', what: 'show -s', count: 2, reason: SHARED_PINS },
   { file: 'LaneArchiveAdapter.adapter.ts', what: 'log', count: 1, reason: SHARED_PINS },
@@ -119,8 +166,24 @@ const ALLOWED_READS: readonly AllowedRead[] = [
   { file: 'ScheduledJobsProbe.helper.ts', what: 'show', count: 1, reason: SYSTEMCTL },
 ];
 
-/** Every read whose count differs from its row, both ways, as a line that names the file and kind. */
-function differencesOf(found: ReadonlyMap<string, number>, allowed: readonly AllowedRead[]): string[] {
+const MIRROR_CWD = 'the mirror is named by cwd; the adapter builds its own argv';
+const WORKTREE_C = 'the worktree is named by -C; the adapter builds its own argv';
+const CLONE_C = 'the clone is named by -C; the probe adds --no-optional-locks';
+const OWN_SETTINGS = 'the call adds its own fixed settings';
+const OWN_OPTION = 'the log turns the signature output off itself';
+
+/** Every raw git list a product source holds: one row per file, its exact count and why the list is there. */
+const ALLOWED_PLAIN_GIT: readonly AllowedCount[] = [
+  { file: 'GitMirrorPatchIdentityAdapter.adapter.ts', what: 'git', count: 6, reason: MIRROR_CWD },
+  { file: 'GitMirrorReceiptCarryEvidenceAdapter.adapter.ts', what: 'git', count: 7, reason: MIRROR_CWD },
+  { file: 'InvariantSnapshotAdapter.adapter.ts', what: 'git', count: 2, reason: CLONE_C },
+  { file: 'ProjectProbeAdapter.adapter.ts', what: 'git', count: 1, reason: OWN_SETTINGS },
+  { file: 'WorkUnitFactsAdapter.adapter.ts', what: 'git', count: 1, reason: OWN_OPTION },
+  { file: 'WorkspaceAdapter.adapter.ts', what: 'git', count: 2, reason: WORKTREE_C },
+];
+
+/** Every count whose value differs from its row, both ways, as a line that names the file and kind. */
+function differencesOf(found: ReadonlyMap<string, number>, allowed: readonly AllowedCount[], advice: Advice): string[] {
   const rows = new Map(allowed.map((row) => [placeOf(row.file, row.what), row]));
   return [...new Set([...found.keys(), ...rows.keys()])].sort().flatMap((place) => {
     const count = found.get(place) ?? 0;
@@ -128,44 +191,84 @@ function differencesOf(found: ReadonlyMap<string, number>, allowed: readonly All
     if (count === want) {
       return [];
     }
-    let advice: string;
+    let text: string;
     if (want === 0) {
-      advice = `pass '${OPTION}' or add a row with this count and a true reason`;
+      text = advice.uncovered;
     } else if (count === 0) {
-      advice = 'the read is gone: remove or lower the row in ALLOWED_READS';
+      text = advice.gone;
     } else {
-      advice = `pass '${OPTION}' or give ALLOWED_READS the right count and a true reason`;
+      text = advice.wrong;
     }
-    return [`${place}: expected ${want}, found ${count}; ${advice}`];
+    return [`${place}: expected ${want}, found ${count}; ${text}`];
   });
 }
 
-describe('git history reads in the adapters', () => {
+const READ_ADVICE: Advice = {
+  uncovered: `pass '${OPTION}' or add a row with this count and a true reason`,
+  gone: 'the read is gone: remove or lower the row in ALLOWED_READS',
+  wrong: `pass '${OPTION}' or give ALLOWED_READS the right count and a true reason`,
+};
+
+const PLAIN_GIT_ADVICE: Advice = {
+  uncovered: 'use the shared pinned helper or add a row with this count and a true reason',
+  gone: 'the list is gone: remove or lower the row in ALLOWED_PLAIN_GIT',
+  wrong: 'use the shared pinned helper or give ALLOWED_PLAIN_GIT the right count and a true reason',
+};
+
+describe('git calls in the adapters', () => {
   it('every git history read in the adapters is covered', () => {
-    const found = readsOfAdapters();
+    const { reads } = scanAdapters();
     expect(new Set(ALLOWED_READS.map((row) => placeOf(row.file, row.what))).size).toBe(ALLOWED_READS.length);
-    const differences = differencesOf(found, ALLOWED_READS);
+    const differences = differencesOf(reads, ALLOWED_READS, READ_ADVICE);
     expect(differences, differences.join('\n')).toEqual([]);
 
     // Both ways: a read without its row and a row whose count is wrong each name the file and kind.
-    expect(differencesOf(new Map([...found, ['ReadyUnitSourceAdapter.adapter.ts log', 1]]), ALLOWED_READS)).toEqual([
+    expect(differencesOf(new Map([...reads, ['ReadyUnitSourceAdapter.adapter.ts log', 1]]), ALLOWED_READS, READ_ADVICE)).toEqual([
       `ReadyUnitSourceAdapter.adapter.ts log: expected 0, found 1; pass '${OPTION}' or add a row with this count and a true reason`,
     ]);
-    expect(differencesOf(found, ALLOWED_READS.map((row, index) => (index === 0 ? { ...row, count: row.count + 1 } : row)))).toEqual([
+    expect(differencesOf(reads, ALLOWED_READS.map((row, index) => (index === 0 ? { ...row, count: row.count + 1 } : row)), READ_ADVICE)).toEqual([
       expect.stringMatching(/^WorkspaceAdapter\.adapter\.ts reflog show: expected 2, found 1;/),
     ]);
     // Compensating changes between rows of one file do not pass: each row is checked on its own.
     expect(
       differencesOf(
-        found,
+        reads,
         ALLOWED_READS.map((row, index) => {
           if (index === 0) return { ...row, count: row.count - 1 };
           return index === 1 ? { ...row, count: row.count + 1 } : row;
         }),
+        READ_ADVICE,
       ),
     ).toEqual([
       expect.stringMatching(/^WorkspaceAdapter\.adapter\.ts reflog show: expected 0, found 1;/),
       expect.stringMatching(/^WorkspaceAdapter\.adapter\.ts show -s: expected 3, found 2;/),
+    ]);
+  }, SCAN_LIMIT_MS);
+
+  it('every raw git list in a product source is covered', () => {
+    const { plainGit } = scanAdapters();
+    expect(new Set(ALLOWED_PLAIN_GIT.map((row) => placeOf(row.file, row.what))).size).toBe(ALLOWED_PLAIN_GIT.length);
+    expect(ALLOWED_PLAIN_GIT.every((row) => row.reason !== '')).toBe(true);
+    const differences = differencesOf(plainGit, ALLOWED_PLAIN_GIT, PLAIN_GIT_ADVICE);
+    expect(differences, differences.join('\n')).toEqual([]);
+
+    // The adapter that reads the ready unit source goes through the shared helper.
+    expect(plainGit.get('ReadyUnitSourceAdapter.adapter.ts git') ?? 0).toBe(0);
+
+    // A new raw list names the file and the count.
+    expect(differencesOf(new Map([...plainGit, ['ReadyUnitSourceAdapter.adapter.ts git', 1]]), ALLOWED_PLAIN_GIT, PLAIN_GIT_ADVICE)).toEqual([
+      'ReadyUnitSourceAdapter.adapter.ts git: expected 0, found 1; use the shared pinned helper or add a row with this count and a true reason',
+    ]);
+    // A row whose count is wrong names the file and the count.
+    expect(
+      differencesOf(plainGit, ALLOWED_PLAIN_GIT.map((row, index) => (index === 0 ? { ...row, count: row.count + 1 } : row)), PLAIN_GIT_ADVICE),
+    ).toEqual([
+      expect.stringMatching(/^GitMirrorPatchIdentityAdapter\.adapter\.ts git: expected 7, found 6; use the shared pinned helper/),
+    ]);
+    // A row whose list is gone is named too, so the row is tightened.
+    const stale = ALLOWED_PLAIN_GIT.map((row) => (row.file === 'WorkUnitFactsAdapter.adapter.ts' ? { ...row, count: 0 } : row));
+    expect(differencesOf(plainGit, stale, PLAIN_GIT_ADVICE)).toEqual([
+      expect.stringMatching(/^WorkUnitFactsAdapter\.adapter\.ts git: expected 0, found 1; use the shared pinned helper/),
     ]);
   }, SCAN_LIMIT_MS);
 
@@ -188,8 +291,17 @@ describe('git history reads in the adapters', () => {
       ["run('show');", 0],
     ];
     for (const [text, count] of texts) {
-      const total = [...scanSourceText(text).values()].reduce((sum, value) => sum + value, 0);
+      const total = [...scanSource(text).reads.values()].reduce((sum, value) => sum + value, 0);
       expect(total, text).toBe(count);
     }
+  });
+
+  it('the scan finds a raw git list and leaves the pinned helper alone', () => {
+    const raw = "const argv = ['git', '-C', repo, 'rev-parse', 'HEAD'];";
+    expect(scanSource(raw).plainGit).toBe(1);
+    expect(scanSource("const argv = pinnedLocalGitArgv(repo, ['rev-parse', 'HEAD']);").plainGit).toBe(0);
+    // A list that begins with `env` sets its own environment and is not counted.
+    expect(scanSource("const argv = ['env', 'GIT_NO_REPLACE_OBJECTS=1', 'git', '-C', repo, 'rev-parse', 'HEAD'];").plainGit).toBe(0);
+    expect(scanSource("const argv = ['env', 'GIT_NO_REPLACE_OBJECTS=1', 'git', '-C', repo, ...pins, ...args];").plainGit).toBe(0);
   });
 });
