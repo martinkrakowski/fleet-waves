@@ -116,6 +116,20 @@ describe('mergeOwnerOf', () => {
   });
 });
 
+describe('mergeOwnerOf with an unknown read status', () => {
+  it('names nobody, whatever the record and the stop say', () => {
+    for (const state of ['shadow', 'switched', 'retired'] as const) {
+      const read = { status: 'surprise', record: { state, revision: 2 } } as unknown as MergeOwnerRecordRead;
+      for (const stop of stopReads(2)) {
+        expect(
+          mergeOwnerOf(read, stop),
+          `read=${JSON.stringify(read)} stop=${JSON.stringify(stop)}`,
+        ).toBe('none');
+      }
+    }
+  });
+});
+
 describe('formatShellStopMark / parseShellStopMark', () => {
   it('writes no mark for an invalid revision or time', () => {
     const validTime = '2027-01-01T00:00:00.000Z';

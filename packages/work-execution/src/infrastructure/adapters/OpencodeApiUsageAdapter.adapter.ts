@@ -89,8 +89,12 @@ function stringOrNull(value: unknown): string | null {
   return typeof value === 'string' ? value : null;
 }
 
+/** An object that is neither an array nor shaped like one (a numeric `length`): no record the server sends has that. */
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+  return (
+    typeof value === 'object' && value !== null && !Array.isArray(value) &&
+    typeof (value as Record<string, unknown>).length !== 'number'
+  );
 }
 
 /**
@@ -180,10 +184,24 @@ function statusOf(error: Record<string, unknown>): number | null {
   return null;
 }
 
+const BILLING_PHRASES = ['credit balance', 'insufficient credit', 'insufficient_quota'] as const;
+
+/** Whether a 400 names a billing refusal in any of its message fields. Only the message is matched; nothing is stored. */
+function isPaymentRefusal(status: number | null, error: Record<string, unknown>): boolean {
+  if (status !== 400) return false;
+  const data = isPlainRecord(error.data) ? error.data : null;
+  return [error.message, data?.message].some(
+    (message) =>
+      typeof message === 'string' &&
+      BILLING_PHRASES.some((phrase) => message.toLowerCase().includes(phrase)),
+  );
+}
+
 /**
- * CB34: why the session ended, as closed vocabularies only. The session body's `error`, else the
- * last assistant message's `error`, gives an error class from its identifier (`name`, or `type` as
- * opencode 2.x sends it) and numeric status; the last assistant message's `finish` gives a finish reason. No message text,
+ * CB34: why the session ended, as closed vocabularies only. The newest answer's error wins over the session body's
+ * error; the body's error is used only when the newest answer has none. The identifier (`name`, or `type` as opencode
+ * 2.x sends it) and numeric status give an error class, except a 400 whose message names a billing refusal: that is
+ * `payment` whatever the type gives. The last assistant message's `finish` gives a finish reason. No message text,
  * message part or prompt text is read into the result, so none can be stored.
  */
 function terminalFieldsFrom(
@@ -191,11 +209,13 @@ function terminalFieldsFrom(
   last: Record<string, unknown> | null,
 ): Partial<Pick<AttemptUsageRecord, 'terminalErrorClass' | 'finishReason' | 'terminalStatusCode'>> {
   const lastError = isPlainRecord(last?.error) ? last.error : null;
-  const error = isPlainRecord(data.error) ? data.error : lastError;
+  const error = lastError ?? (isPlainRecord(data.error) ? data.error : null);
   const out: { -readonly [K in keyof AttemptUsageRecord]?: AttemptUsageRecord[K] } = {};
   if (error !== null) {
     const status = statusOf(error);
-    out.terminalErrorClass = classifyTerminalError(error.name ?? error.type, status);
+    out.terminalErrorClass = isPaymentRefusal(status, error)
+      ? 'payment'
+      : classifyTerminalError(error.name ?? error.type, status);
     if (status !== null) out.terminalStatusCode = status;
   }
   const reason = classifyFinishReason(last?.finish);
