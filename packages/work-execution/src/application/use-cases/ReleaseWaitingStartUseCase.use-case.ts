@@ -7,6 +7,7 @@
 import { snapshotPlainData } from '@fleet/shared';
 import type { IsProxy, PlainDataLimits } from '@fleet/shared';
 
+import { isPlatformRepository } from '../../domain/ci-gate-parity.js';
 import type { WorkOrderRecord } from '../../domain/execution-records.js';
 import type { AdmitBriefRequest, AdmitBriefResult } from '../ports/in/AdmitBriefPort.in-port.js';
 import type {
@@ -148,7 +149,7 @@ export class ReleaseWaitingStartUseCase {
       if (!brief.ok) return refused(brief.reason);
       const order = await this.checkWorkOrder(request, input.batchIds);
       if (!order.ok) return refused(order.reason);
-      if (!(await this.admitted(request, input, brief.value))) return refused('brief-not-ready');
+      if (!(await this.admitted(request, input, brief.value, order.value))) return refused('brief-not-ready');
       return await this.record(request, input, brief.value);
     } catch {
       return refused('store-unavailable');
@@ -168,7 +169,10 @@ export class ReleaseWaitingStartUseCase {
     return text === undefined || text.trim() === '' ? fail('brief-missing') : { ok: true, value: text };
   }
 
-  private async checkWorkOrder(request: BriefRequest, batchIds: readonly string[]): Promise<Step<null>> {
+  private async checkWorkOrder(
+    request: BriefRequest,
+    batchIds: readonly string[],
+  ): Promise<Step<WorkOrderRecord>> {
     const order = await this.deps.findWorkOrder(request.workOrderId);
     const matches =
       order?.state === 'approved' &&
@@ -176,18 +180,23 @@ export class ReleaseWaitingStartUseCase {
       sameSet(order.ownedPaths, request.ownedPaths);
     if (!matches) return fail('work-order-mismatch');
     if (order.baseCommit !== request.baseCommit) return fail('base-commit-mismatch');
-    if (batchIds.length === 0) return { ok: true, value: null };
+    if (batchIds.length === 0) return { ok: true, value: order };
     const taskIds = new Set<string>();
     for (const id of order.prerequisiteWorkOrderIds) {
       const prerequisite = await this.deps.findWorkOrder(id);
       if (prerequisite !== null) taskIds.add(prerequisite.taskId.toLowerCase());
     }
     return batchIds.every((id) => taskIds.has(`task-${id}`.toLowerCase()))
-      ? { ok: true, value: null }
+      ? { ok: true, value: order }
       : fail('prerequisite-missing');
   }
 
-  private async admitted(request: BriefRequest, input: ReleaseWaitingStartInput, brief: string): Promise<boolean> {
+  private async admitted(
+    request: BriefRequest,
+    input: ReleaseWaitingStartInput,
+    brief: string,
+    order: WorkOrderRecord,
+  ): Promise<boolean> {
     try {
       const result = await this.deps.admit({
         workOrderId: request.workOrderId,
@@ -196,6 +205,7 @@ export class ReleaseWaitingStartUseCase {
         dispatch: brief,
         notes: input.notes,
         batchIds: input.batchIds,
+        ...(isPlatformRepository(order.repository) ? { platformGate: true } : {}),
       });
       return result.outcome === 'ready';
     } catch {

@@ -562,6 +562,9 @@ describe('DetachedReviewJobAdapter', () => {
         expect(await reserve(nth(n))).toEqual(FULL);
         age(`queue-${nth(n)}`, waited);
       }
+      // All three asked last at the same time: one that asked before the others did would be passed over.
+      const lastAsk = nowSec();
+      for (const n of [4, 3, 2]) utimesSync(slot(`queue-${nth(n)}`), lastAsk, lastAsk);
       rmSync(slot(`ticket-${nth(0)}`));
       expect(await reserve(nth(5))).toEqual(FULL);
       expect(await reserve(nth(2))).toEqual(FULL);

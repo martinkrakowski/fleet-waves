@@ -101,10 +101,12 @@ describe('AdmitBriefUseCase', () => {
     };
     done.mockImplementation(fail);
     vi.mocked(read.readText).mockClear().mockImplementation(fail);
+    vi.mocked(read.readKind).mockClear();
     done.mockClear();
     expect(await useCase.execute(request)).toEqual(first);
     expect(done).not.toHaveBeenCalled();
-    expect(read.readText).not.toHaveBeenCalled();
+    expect(read.readText).toHaveBeenCalledWith(expect.objectContaining({ path: 'src/a.ts' }));
+    expect(read.readKind).not.toHaveBeenCalled();
     expect(save).toHaveBeenCalledTimes(1);
   });
 
@@ -362,7 +364,8 @@ describe('AdmitBriefUseCase real command', () => {
     vi.mocked(read.readKind).mockClear();
     const second = await useCase.execute(brief);
     expect(second).toEqual(first);
-    expect(read.readText).not.toHaveBeenCalled();
+    expect(read.readText).toHaveBeenCalledTimes(1);
+    expect(read.readText).toHaveBeenCalledWith(expect.objectContaining({ path: RUNNER }));
     expect(read.readKind).not.toHaveBeenCalled();
     expect(read.findReferencingTests).toHaveBeenCalledTimes(2);
   });
@@ -1007,5 +1010,152 @@ describe('AdmitBriefUseCase work on base', () => {
       outcome: 'reported',
       findings: ['work-on-base: merged as 42'],
     });
+  });
+});
+
+describe('AdmitBriefUseCase measured brief rules', () => {
+  it('refuses non-boolean platformGate on AdmitBriefRequest', async () => {
+    for (const platformGate of ['true', 1, null, {}, []] as unknown[]) {
+      const { useCase, save, done } = setup();
+      const result = await useCase.execute({ ...request, platformGate } as AdmitBriefRequest);
+      expect(result).toEqual({ outcome: 'unknown', verdict: 'unknown', reason: 'invalid-input' });
+      expect(save).not.toHaveBeenCalled();
+      expect(done).not.toHaveBeenCalled();
+    }
+  });
+
+  it('records measured brief rule findings as warnings without refusing admission', async () => {
+    const { useCase, save } = setup();
+    const owned = ['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts', 'src/e.ts', 'src/f.ts', 'src/g.ts'];
+    const result = await useCase.execute({
+      ...request,
+      dispatch: [
+        'DEPENDS: GH-1',
+        '## Files',
+        '- `src/a.ts`',
+        '## Verification',
+        '- `yarn test`',
+      ].join('\n'),
+      notes: `TIER: 1\nOWNED: ${owned.join(', ')}\nDEPENDS: GH-1\n`,
+      platformGate: true,
+    });
+    expect(result).toMatchObject({ outcome: 'ready', verdict: 'ready', reason: 'admitted' });
+    expect(result.warnings).toEqual(
+      expect.arrayContaining([
+        'measured-rule: owned-cap',
+        'measured-rule: wide-test-command: yarn test',
+        'measured-rule: depends-unresolved: GH-1',
+      ]),
+    );
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not warn on wide-test-command when platformGate is absent or false', async () => {
+    const wide = {
+      ...request,
+      dispatch: [
+        'DEPENDS: none',
+        '## Files',
+        '- `src/a.ts`',
+        '## Verification',
+        '- `yarn test`',
+      ].join('\n'),
+      notes: 'TIER: 1\nOWNED: src/a.ts\nGATE: yarn test\nDEPENDS: none\n',
+    };
+    for (const platformGate of [undefined, false] as const) {
+      const { useCase } = setup();
+      const result = await useCase.execute(
+        platformGate === undefined ? wide : { ...wide, platformGate },
+      );
+      expect(result.outcome).toBe('ready');
+      expect(result.warnings ?? []).not.toContainEqual(
+        expect.stringMatching(/^measured-rule: wide-test-command/),
+      );
+    }
+    const enabled = await setup().useCase.execute({ ...wide, platformGate: true });
+    expect(enabled.warnings).toContain('measured-rule: wide-test-command: yarn test');
+  });
+
+  it('leaves unreadable base facts out without guessing or changing the admission verdict', async () => {
+    const unreadable = {
+      ...commitRead(),
+      readText: vi.fn(async () => ({ status: 'unreadable' as const })),
+      readKind: vi.fn(async () => 'unreadable' as const),
+    };
+    const before = setup({ commitRead: unreadable });
+    const result = await before.useCase.execute({
+      ...request,
+      dispatch: [
+        'DEPENDS: none',
+        '## Files',
+        '- `src/__tests__/new.test.ts`',
+      ].join('\n'),
+      notes: 'TIER: 1\nOWNED: src/__tests__/new.test.ts\nDEPENDS: none\n',
+    });
+    expect(result).toMatchObject({ outcome: 'unknown', verdict: 'unknown', reason: 'check-unknown' });
+    expect(result.warnings ?? []).not.toContainEqual(expect.stringMatching(/^measured-rule: size-estimate/));
+    expect(result.warnings ?? []).not.toContainEqual(expect.stringMatching(/^measured-rule: gate-tests/));
+
+    const invalid = await setup().useCase.execute({ ...request, workOrderId: 'w'.repeat(200) });
+    expect(invalid).toMatchObject({ outcome: 'ready', verdict: 'ready', reason: 'admitted' });
+    expect(invalid.warnings).toContain('measured-rules-check-unreadable');
+  });
+
+  it('re-reads measured base facts for a cached admission', async () => {
+    const read: PinnedCommitReadPort = {
+      ...commitRead(),
+      readText: vi.fn(async ({ path }) => {
+        if (path === 'src/big.ts') {
+          return { status: 'read' as const, text: 'line\n'.repeat(6_001) };
+        }
+        if (path === 'src/__tests__/new.test.ts') {
+          return { status: 'absent' as const };
+        }
+        if (path === 'src' || path === 'src/__tests__') {
+          return { status: 'unreadable' as const };
+        }
+        return { status: 'read' as const, text: 'export {};\n' };
+      }),
+      readKind: vi.fn(async () => 'tree' as const),
+    };
+    const { useCase, save } = setup({ commitRead: read });
+    const brief: AdmitBriefRequest = {
+      ...request,
+      dispatch: [
+        'DEPENDS: none',
+        '## Files',
+        '- `src/big.ts`',
+        '- `src/__tests__/new.test.ts`',
+      ].join('\n'),
+      notes: 'TIER: 1\nOWNED: src/big.ts, src/__tests__/new.test.ts\nDEPENDS: none\n',
+    };
+    const first = await useCase.execute(brief);
+    expect(first.warnings).toEqual(
+      expect.arrayContaining(['measured-rule: size-estimate', 'measured-rule: gate-tests: src/__tests__/new.test.ts']),
+    );
+    const second = await useCase.execute(brief);
+    expect(second).toEqual(first);
+    expect(second.warnings).toEqual(first.warnings);
+    expect(second.outcome).toBe('ready');
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads the base of no more owned paths than the measured checker accepts', async () => {
+    const read = commitRead();
+    const { useCase } = setup({ commitRead: read });
+    // More distinct owned paths than the tree check reads: the tree check's entries cannot be reused, so every
+    // owned path past the cap would be a commit read of its own. An `OWNED:` line at the brief's own length limit
+    // carries about twenty thousand paths, and the tree check reads none of them.
+    const owned = Array.from({ length: 20_000 }, (_, index) => (index < 100 ? `d${index}` : 'd0'));
+    const notes = `TIER: 1\nOWNED: ${owned.join(',')}\nDEPENDS: none\n`;
+    expect(notes.length).toBeGreaterThan(60_000);
+    expect(notes.length).toBeLessThanOrEqual(65_536);
+    const result = await useCase.execute({
+      ...request,
+      dispatch: 'DEPENDS: none\n## Files\n- `d0`\n',
+      notes,
+    });
+    expect(vi.mocked(read.readText).mock.calls).toHaveLength(64);
+    expect(result.warnings).toContain('measured-rule: owned-cap');
   });
 });
