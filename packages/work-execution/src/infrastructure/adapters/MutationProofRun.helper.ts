@@ -7,6 +7,11 @@
  * All host output is decoded once at this boundary. A lost host connection lets
  * the script run to its own limit; a test program that starts its own session is
  * outside `timeout`, and no process search or signalling is performed here.
+ *
+ * A fixed completion reporter marks the run complete only after the JSON report
+ * is whole, then ends the runner at once. Only that marked completion can turn
+ * a failed assertion into `fail`; a command that merely writes a report and
+ * then crashes remains `error`.
  */
 
 import {
@@ -51,9 +56,13 @@ const SLOT_WAIT_SECONDS = 600;
 const KILL_GRACE_SECONDS = 10;
 const BASE_COMMIT_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const MAX_COMMAND_ENTRIES = 64;
+const MAX_COMMAND_ENTRY_BYTES = 64 * 1024;
+const MUTATION_RUNNER_COMPLETE_CODE = 86;
 const ERROR_RUN: MutationProofTestRun = { result: 'error', testCount: 0 };
 const TIMEOUT_RUN: MutationProofTestRun = { result: 'timeout', testCount: 0 };
 const REFUSAL_WORDS = new Set(['no-slot', 'install-failed', 'setup-failed', 'worktree-changed', 'link-outside']);
+const SUITE_STATUSES = new Set(['passed', 'failed']);
+const ASSERTION_STATUSES = new Set(['passed', 'failed', 'pending', 'skipped', 'todo']);
 
 /** The one diff command used for the read, the name list and the copy's binding check. */
 export const MUTATION_DIFF_GIT_ARGS = [
@@ -85,7 +94,7 @@ head -c "$4" < "$tmp/stdin" > "$tmp/in/diff" || exit 3
 tail -c +"$(($4 + 1))" < "$tmp/stdin" > "$tmp/in/rest" || exit 3
 head -c "$5" < "$tmp/in/rest" > "$tmp/in/source.patch" || exit 3
 tail -c +"$(($5 + 1))" < "$tmp/in/rest" > "$tmp/in/args" || exit 3
-{ cat -- "$tmp/in/args"; printf '%s\0' --reporter=json "--outputFile=$tmp/report.json" --maxWorkers=2 --coverage.enabled=false; } > "$tmp/in/full-args" || exit 3
+{ cat -- "$tmp/in/args"; printf '%s\0' --reporter=json "--outputFile=$tmp/report.json" --maxWorkers=2 --coverage.enabled=false "--reporter=$tmp/mutation-reporter.mjs"; } > "$tmp/in/full-args" || exit 3
 cgit() { env ${COPY_GIT_ENV_SH} git -C "$work" ${GIT_PINS_SH} "$@"; }
 raw=$(env ${COPY_GIT_ENV_SH} git -C "$wt" ${GIT_PINS_SH} rev-parse --path-format=absolute --git-common-dir 2>/dev/null && printf x) || exit 3
 common=${"$"}{raw%x}
@@ -124,6 +133,26 @@ if [ "$6" = yes ]; then
   cgit apply -R --whitespace=nowarn "$tmp/in/source.patch" || exit 8
   cgit apply --check --whitespace=nowarn "$tmp/in/source.patch" || exit 8
 fi
+cat > "$tmp/mutation-reporter.mjs" <<'FLEET_MUTATION_REPORTER'
+import { readFile, writeFile } from "node:fs/promises";
+const prefix = "--outputFile=";
+const outputs = process.argv.filter((arg) => arg.startsWith(prefix));
+const report = outputs.at(-1)?.slice(prefix.length);
+export default class MutationReporter {
+  async onTestRunEnd(_modules, unhandledErrors) {
+    if (!report || (unhandledErrors?.length ?? 0) > 0) return;
+    for (let attempt = 0; attempt < 1000; attempt += 1) {
+      try {
+        const text = await readFile(report, "utf8");
+        JSON.parse(text);
+        await writeFile(report + ".complete", "complete\n", { flag: "wx" });
+        process.exit(${MUTATION_RUNNER_COMPLETE_CODE});
+      } catch {}
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+}
+FLEET_MUTATION_REPORTER
 PATH="$work/node_modules/.bin:$PATH"
 clean() { env -i PATH="$PATH" HOME="$HOME" ${"$"}{LANG:+"LANG=$LANG"} TMPDIR="$tmp/tmp" "$@"; }
 clean yarn install --immutable || exit 4
@@ -195,6 +224,11 @@ printf 'WORD %s\n' "$word"
 code=0
 if [ -f "$tmp/code" ] && [ ! -L "$tmp/code" ]; then IFS= read -r code < "$tmp/code"; fi
 case $code in ''|*[!0-9]*) code=0;; esac
+if [ -f "$tmp/report.json.complete" ] && [ ! -L "$tmp/report.json.complete" ]; then
+  [ "$code" = 86 ] || code=87
+else
+  [ "$code" = 86 ] && code=87
+fi
 printf 'CODE %s\n' "$code"
 if [ -f "$tmp/report.json" ] && [ ! -L "$tmp/report.json" ]; then head -c "${"$"}{10}" < "$tmp/report.json" || :; fi
 finish 0
@@ -243,18 +277,28 @@ function readFields(input: unknown, fields: readonly string[]): Record<string, u
     if (typeof path !== 'string' || !path.startsWith('/') || /[\0\r\n]/.test(path)) return null;
     const base = holder['baseCommit'];
     if (typeof base !== 'string' || !BASE_COMMIT_PATTERN.test(base)) return null;
+    const values: Record<string, unknown> = { worktreePath: path, baseCommit: base };
     if (fields.includes('testCommand')) {
       const command = holder['testCommand'];
-      if (!Array.isArray(command) || command.length < 1 || command.length > MAX_COMMAND_ENTRIES ||
-          command.some((entry) => typeof entry !== 'string' || entry.length === 0 || entry.includes('\0'))) return null;
+      if (!Array.isArray(command) || command.length < 1 || command.length > MAX_COMMAND_ENTRIES) return null;
+      const entries: string[] = [];
+      for (let index = 0; index < command.length; index += 1) {
+        if (!Object.hasOwn(command, index)) return null;
+        const entry = command[index];
+        if (typeof entry !== 'string' || entry.length === 0 || entry.includes('\0') ||
+            entry.length > MAX_COMMAND_ENTRY_BYTES || Buffer.byteLength(entry, 'utf8') > MAX_COMMAND_ENTRY_BYTES) return null;
+        entries.push(entry);
+      }
+      values['testCommand'] = entries;
     }
     for (const field of ['diff', 'sourcePatch']) {
       if (fields.includes(field)) {
         const value = holder[field];
-        if (typeof value !== 'string' || value.length > MUTATION_DIFF_MAX_LENGTH) return null;
+        if (typeof value !== 'string' || Buffer.byteLength(value, 'utf8') > MUTATION_DIFF_MAX_LENGTH) return null;
+        values[field] = value;
       }
     }
-    return holder;
+    return values;
   } catch { return null; }
 }
 
@@ -275,10 +319,10 @@ function decodeAnswer(stdout: string): HostAnswer | null {
   return Number.isSafeInteger(value) ? { word: head[1]!, code: value, report: stdout.slice(second + 1) } : null;
 }
 
-/** Decode the finished run once: suite status catches load errors decodeReport drops. */
+/** Decode the finished run once; only the fixed reporter's completion can attest a test failure. */
 function decodeRun(answer: HostAnswer): MutationProofTestRun {
   const report = answer.report;
-  if (answer.word !== 'done' || report.length === 0 || report.length > MAX_REPORT_BYTES || report.includes('\uFFFD')) return ERROR_RUN;
+  if (answer.word !== 'done' || report.length === 0 || Buffer.byteLength(report, 'utf8') > MAX_REPORT_BYTES || report.includes('\uFFFD')) return ERROR_RUN;
   let parsed: unknown;
   try { parsed = JSON.parse(report); } catch { return ERROR_RUN; }
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return ERROR_RUN;
@@ -290,17 +334,21 @@ function decodeRun(answer: HostAnswer): MutationProofTestRun {
     const assertions = decodeSuite(suite);
     if (assertions === null) return ERROR_RUN;
     const status = (suite as Record<string, unknown>)['status'];
-    if (typeof status !== 'string' || status.length > 64 || /[\r\n]/.test(status)) return ERROR_RUN;
+    if (typeof status !== 'string' || !SUITE_STATUSES.has(status)) return ERROR_RUN;
     const suiteFailed = assertions.filter((a) => a.status === 'failed').length;
-    if (status === 'failed' && suiteFailed === 0) return ERROR_RUN;
+    if ((status === 'failed') !== (suiteFailed > 0)) return ERROR_RUN;
     for (const assertion of assertions) {
+      if (!ASSERTION_STATUSES.has(assertion.status)) return ERROR_RUN;
       if (assertion.status === 'passed') passed += 1;
       else if (assertion.status === 'failed') failed += 1;
     }
   }
   if (passed + failed === 0) return ERROR_RUN;
-  if (answer.code === 0) return failed === 0 ? { result: 'pass', testCount: passed } : ERROR_RUN;
-  return failed > 0 ? { result: 'fail', testCount: passed + failed } : ERROR_RUN;
+  if (answer.code === MUTATION_RUNNER_COMPLETE_CODE) {
+    return failed > 0 ? { result: 'fail', testCount: passed + failed } : { result: 'pass', testCount: passed };
+  }
+  if (answer.code !== 0) return ERROR_RUN;
+  return failed === 0 ? { result: 'pass', testCount: passed } : ERROR_RUN;
 }
 
 function refusal(word: string, reverted: boolean): string {
@@ -360,7 +408,7 @@ export function createMutationProofPort(options: unknown): MutationProofPort {
           { timeoutMs, maxBufferBytes: 4 * MUTATION_DIFF_MAX_LENGTH });
         if (diff?.errorCode === 'max-buffer') return { ok: false, reason: 'diff-too-large' };
         if (diff === null || !isTransportOk(diff)) return { ok: false, reason: 'diff-unreadable' };
-        if (diff.stdout.length > MUTATION_DIFF_MAX_LENGTH) return { ok: false, reason: 'diff-too-large' };
+        if (Buffer.byteLength(diff.stdout, 'utf8') > MUTATION_DIFF_MAX_LENGTH) return { ok: false, reason: 'diff-too-large' };
         if (diff.stdout.includes('\uFFFD')) return { ok: false, reason: 'diff-not-text' };
         return { ok: true, diff: diff.stdout };
       } catch { return { ok: false, reason: 'diff-unreadable' }; }

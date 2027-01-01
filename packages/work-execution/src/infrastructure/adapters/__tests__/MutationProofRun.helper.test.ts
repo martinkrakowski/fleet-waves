@@ -15,6 +15,7 @@ import type {
   CommandExecutorPort, CommandRunOptions, CommandRunResult,
 } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
+import { MAX_REPORT_BYTES } from '../HostTestProof.helper.js';
 import {
   createMutationProofPort, MUTATION_PROOF_INNER_SCRIPT, MUTATION_PROOF_OUTER_SCRIPT,
 } from '../MutationProofRun.helper.js';
@@ -254,13 +255,22 @@ it('source-independent test', () => expect(1 + 1).toBe(2));
       return ['sh', '-c', 'cp "$HOME/payload" "${2#--outputFile=}"; exit ' + code, 'sh'];
     };
     const errorAnswer = { ok: true, run: { result: 'error', testCount: 0 } };
+    const reportPrefix = '{"padding":"';
+    const reportSuffix = '","testResults":[{"status":"passed","assertionResults":[{"title":"t","status":"passed"}]}]}';
+    const paddingBytes = MAX_REPORT_BYTES - Buffer.byteLength(reportPrefix + reportSuffix, 'utf8');
+    const multibyteReport = `${reportPrefix}${'é'.repeat(Math.floor(paddingBytes / 2))}${'a'.repeat(paddingBytes % 2)}${reportSuffix} `;
     const hostileReports: readonly (readonly [string, number])[] = [
       ['not json', 1],
       ['{"testResults":null}', 1],
       ['{"testResults":[{"status":"failed","assertionResults":[]}]}', 1],
       ['{"testResults":[{"status":"passed","assertionResults":[{"title":"t","status":"passed"}]}]}', 1],
       ['{"testResults":[{"status":"failed","assertionResults":[{"title":"t","status":"passed"}]}]}', 0],
-      ['x'.repeat(8 * 1024 * 1024 + 1), 1],
+      ['{"testResults":[{"status":"unknown","assertionResults":[{"title":"t","status":"passed"}]}]}', 0],
+      ['{"testResults":[{"status":"passed","assertionResults":[{"title":"t","status":"passed"},{"title":"u","status":"unknown"}]}]}', 0],
+      ['{"testResults":[{"status":"failed","assertionResults":[{"title":"t","status":"failed"}]}]}', 1],
+      ['{"testResults":[{"status":"failed","assertionResults":[{"title":"t","status":"failed"}]}]}', 86],
+      ['x'.repeat(MAX_REPORT_BYTES + 1), 1],
+      [multibyteReport, 0],
     ];
     for (const [payload, code] of hostileReports) {
       expect(await h.port().runBaselineTests({ worktreePath: h.repo, baseCommit: h.base, diff: diff.diff, testCommand: fake(payload, code) }))
@@ -441,26 +451,38 @@ for (const title of ['__proto__', 'constructor', 'prototype']) it(title, () => e
     expect(await h.port().runBaselineTests({ ...request, diff: diff.diff.replace('value = 2', 'value = 3') }))
       .toEqual({ ok: false, reason: 'worktree-changed' });
   });
+  it('refuses a multibyte diff over its byte limit', async () => {
+    const h = harnessWithSnapshot({ headExtra: { 'src/large.txt': 'é'.repeat(2_000_001) } });
+    expect(await h.readDiff()).toEqual({ ok: false, reason: 'diff-too-large' });
+  });
   it('refuses malformed requests before any command', async () => {
     const h = harnessWithSnapshot();
     const port = h.port();
     const good = { worktreePath: h.repo, baseCommit: h.base, diff: '', testCommand: COMMAND };
+    const sparseCommand: string[] = [];
+    sparseCommand.length = 1;
     const bad: unknown[] = [
       null, [], { ...good, extra: 1 },
       { ...good, worktreePath: 'relative/path' }, { ...good, worktreePath: `${h.repo}\nx` },
       { ...good, worktreePath: `${h.repo}\0` }, { ...good, baseCommit: h.base.toUpperCase() },
       { ...good, baseCommit: 'f'.repeat(39) }, { ...good, diff: null }, { ...good, diff: undefined },
       { ...good, diff: 42 }, { ...good, diff: 'x'.repeat(MUTATION_DIFF_MAX_LENGTH + 1) },
+      { ...good, diff: 'é'.repeat(2 * 1024 * 1024 + 1) },
       { ...good, testCommand: { 0: 'vitest', length: 1 } }, { ...good, testCommand: [] },
       { ...good, testCommand: [''] }, { ...good, testCommand: ['a\0b'] },
-      { ...good, testCommand: Array(65).fill('vitest') },
+      { ...good, testCommand: Array(65).fill('vitest') }, { ...good, testCommand: sparseCommand },
+      { ...good, testCommand: ['x'.repeat(64 * 1024 + 1)] },
+      { ...good, testCommand: ['é'.repeat(32 * 1024 + 1)] },
     ];
     for (const request of bad) {
-      expect((await port.readDiff(request as never)).ok).toBe(false);
-      expect((await port.runBaselineTests(request as never)).ok).toBe(false);
-      expect((await port.runRevertedTests({ ...(request as object), sourcePatch: '' } as never)).ok).toBe(false);
+      expect(await port.readDiff(request as never)).toEqual({ ok: false, reason: 'invalid-input' });
+      expect(await port.runBaselineTests(request as never)).toEqual({ ok: false, reason: 'invalid-input' });
+      expect(await port.runRevertedTests({ ...(request as object), sourcePatch: '' } as never))
+        .toEqual({ ok: false, reason: 'run-refused' });
     }
     expect(await port.runRevertedTests({ ...good, sourcePatch: 'x'.repeat(MUTATION_DIFF_MAX_LENGTH + 1) }))
+      .toEqual({ ok: false, reason: 'run-refused' });
+    expect(await port.runRevertedTests({ ...good, sourcePatch: 'é'.repeat(2 * 1024 * 1024 + 1) }))
       .toEqual({ ok: false, reason: 'run-refused' });
     expect(await createMutationProofPort({ executor: h.executor, gateSlot: { path: GATE_SLOT, slots: 2 }, workSeconds: 0 })
       .readDiff({ worktreePath: h.repo, baseCommit: h.base })).toEqual({ ok: false, reason: 'setup-failed' });
