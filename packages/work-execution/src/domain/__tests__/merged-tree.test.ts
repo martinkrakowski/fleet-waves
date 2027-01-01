@@ -91,10 +91,17 @@ describe('renderHandoverBrief with a merged-tree section', () => {
     expect(brief.ok && brief.numberedFixes).toEqual(['[gate] ci-failed']);
   });
 
-  it('keeps the section and the size limit when the original brief has to be cut', () => {
+  it('leaves the section out when the original brief has to be cut in any case', () => {
     const brief = render({ originalBrief: 'line of the brief\n'.repeat(5000) });
-    expect(brief.ok && brief.text).toContain(MERGE);
-    expect(brief.ok && new TextEncoder().encode(brief.text).byteLength).toBeLessThanOrEqual(MAX_HANDOVER_BRIEF_BYTES);
+    expect(brief.ok).toBe(true);
+    // The section should not be included
+    expect(brief.ok && brief.text).not.toContain(MERGED_TREE_SECTION_HEADING);
+    // The brief text should fit within the byte limit
+    const text = brief.ok ? brief.text! : '';
+    expect(new TextEncoder().encode(text).byteLength).toBeLessThanOrEqual(MAX_HANDOVER_BRIEF_BYTES);
+    // The result should equal rendering without the merged tree section
+    const withoutSection = render({ originalBrief: 'line of the brief\n'.repeat(5000), mergedTreeSection: [] });
+    expect(text).toEqual(withoutSection.text as string);
   });
 
   it('says the section is included when it is kept', () => {
