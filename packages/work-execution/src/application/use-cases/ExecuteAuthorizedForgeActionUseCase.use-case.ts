@@ -58,6 +58,7 @@ import {
   parseBaseBranch,
 } from "../../domain/base-branch.js";
 import { isPullRequestTierLabel } from "../../domain/pull-request-tier-label.js";
+import { repositoryKey } from "@fleet/shared";
 import { readExactPlainRecord } from "../../domain/plain-record-reads.js";
 
 /** A safe branch name, the forge read's rule (KF-5b): one safe git ref, never all digits. */
@@ -260,13 +261,13 @@ function parseGithubRepository(
   return { owner, repo };
 }
 
-/** The comparison key of a repository (WB5b2): one function for both sides, ASCII-lower-cased `owner/repo`. */
+/** The comparison key of a repository (WB5b2): `repositoryKey` of the parsed `owner/repo`; unparsable text stays null. */
 function canonicalRepositoryKey(raw: unknown): string | null {
   if (typeof raw !== "string") {
     return null;
   }
   const parsed = parseGithubRepository(raw);
-  return parsed === null ? null : asciiLower(`${parsed.owner}/${parsed.repo}`);
+  return parsed === null ? null : repositoryKey(`${parsed.owner}/${parsed.repo}`);
 }
 
 /**
