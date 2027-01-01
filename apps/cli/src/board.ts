@@ -32,6 +32,7 @@ import {
 import type { FleetCliRuntime } from './composition.js';
 import type { CliIo } from './index.js';
 import { CliUsageError } from './commands/payload.js';
+import { terminalJson } from './terminal-json.js';
 
 const BOARD_HELP = `Usage: fleet-v2 board [--project <id>] [--column done|in-flight|queued|waiting] [--plan <id>] [--package <name>] [--tier 0|1|2] [--since <iso>] [--json]
        fleet-v2 board lane <ref> [--tree] [--json]
@@ -206,7 +207,7 @@ function cardLine(card: BoardLaneCard): string {
 
 function ownerLine(entry: BoardOwnerEntry): string {
   return [
-    `  ${entry.origin === 'owner-item' ? 'owner' : 'question'} ${printable(entry.id)}`,
+    `  ${printable(entry.origin === 'owner-item' ? 'owner' : entry.origin)} ${printable(entry.id)}`,
     printable(entry.kind),
     entry.subject === null ? '(no subject)' : printable(entry.subject),
     `since ${printable(entry.sinceIso)}`,
@@ -309,7 +310,7 @@ function boardText(board: WorkBoard, only: BoardColumn | undefined): string {
       waiting.entries.map((entry) =>
         entry.kind === 'lane'
           ? laneLine(entry.key)
-          : (owners.get(ownerKey(entry)) ?? `  ${entry.origin} ${printable(entry.id)}`),
+          : (owners.get(ownerKey(entry)) ?? `  ${printable(entry.origin)} ${printable(entry.id)}`),
       ),
       '',
     ],
@@ -522,7 +523,7 @@ async function readBoard(runtime: FleetCliRuntime, selection: BoardSelection): P
 
 function printRefusal(refusal: Refusal, json: boolean, io: CliIo): number {
   if (json) {
-    io.stdout(`${JSON.stringify({ outcome: 'refused', ...refusal })}\n`);
+    io.stdout(`${terminalJson({ outcome: 'refused', ...refusal })}\n`);
   } else {
     io.stderr(`board: ${refusal.reason}\n`);
   }
@@ -547,6 +548,20 @@ const TREE_UNREADABLE = {
   code: 'lane-waits-unreadable',
   reason: 'the waits-for tree could not be derived',
 } as const;
+
+/**
+ * The lane is not on the board; the sources that were not read are named,
+ * since one of them may hold the lane that was looked for. A source that is
+ * not configured is not named.
+ */
+function unreadSourcesRefusal(sources: readonly SourceReading[]): Refusal {
+  const names = [...new Set(sources.filter(isUnread).map((reading) => printable(reading.source)))];
+  if (names.length === 0) return LANE_NOT_FOUND;
+  return {
+    code: LANE_NOT_FOUND.code,
+    reason: `${LANE_NOT_FOUND.reason}; not read: ${names.join(', ')}`,
+  };
+}
 
 /** The lanes of the first reading of `ref` that matches any: the full key, `wo:<id>`, a label, `plan/label`. */
 function lanesNamed(lanes: readonly BoardLaneCard[], ref: string): readonly BoardLaneCard[] {
@@ -576,19 +591,23 @@ async function printLane(
   if (!read.ok) return printRefusal(read.refusal, json, io);
   const { lanes, readAtIso, sources } = read.board;
   const [card, ...others] = lanesNamed(lanes, ref);
-  if (card === undefined) return printRefusal(LANE_NOT_FOUND, json, io);
+  if (card === undefined) return printRefusal(unreadSourcesRefusal(sources), json, io);
   if (others.length > 0) return printRefusal(LANE_AMBIGUOUS, json, io);
   let text: string;
   if (tree) {
     const view = deriveLaneWaits(read.board, card.ref);
     if (!view.ok) {
-      return printRefusal(view.reason === 'lane-not-on-board' ? LANE_NOT_FOUND : TREE_UNREADABLE, json, io);
+      return printRefusal(
+        view.reason === 'lane-not-on-board' ? unreadSourcesRefusal(sources) : TREE_UNREADABLE,
+        json,
+        io,
+      );
     }
     text = json
-      ? JSON.stringify({ outcome: 'read', card, waits: view.waits, noWaits: view.noWaits, unblocks: view.unblocks, readAtIso, sources })
+      ? terminalJson({ outcome: 'read', card, waits: view.waits, noWaits: view.noWaits, unblocks: view.unblocks, readAtIso, sources })
       : laneWaitsText(view, sources);
   } else {
-    text = json ? JSON.stringify({ outcome: 'read', card, readAtIso, sources }) : laneText(card, sources);
+    text = json ? terminalJson({ outcome: 'read', card, readAtIso, sources }) : laneText(card, sources);
   }
   io.stdout(`${text}\n`);
   return exitCodeOf(read.board);
@@ -619,7 +638,7 @@ export async function boardCommand(
   if (!read.ok) return printRefusal(read.refusal, decoded.json, io);
   const board = filterBoard(read.board, filters);
   io.stdout(
-    `${decoded.json ? JSON.stringify({ outcome: 'read', board }) : boardText(board, filters.column)}\n`,
+    `${decoded.json ? terminalJson({ outcome: 'read', board }) : boardText(board, filters.column)}\n`,
   );
   return exitCodeOf(read.board);
 }

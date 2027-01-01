@@ -10,10 +10,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { ProjectProfileRecord } from '@fleet/operator-coordination';
 import {
+  FEATURE_PROGRESS_SCHEMA_VERSION,
   LanePlanRepositoryAdapter,
   LaneRun,
   WorkOrderRepositoryAdapter,
   laneRunConductEntry,
+  type FeatureProgressRowStatus,
+  type FeatureProgressView,
   type LanePlanRecord,
   type LaneRunRecord,
   type WorkOrderRecord,
@@ -311,6 +314,60 @@ describe('fleet-v2 progress', () => {
     expect(plain.code).toBe(1);
     expect(plain.stdout).toContain('progress was refused: unreadable-facts');
     expect(plain.stderr).toBe('');
+  });
+
+  it('progress prints no raw control character in text or JSON', async () => {
+    const stateDir = tempStateDir();
+    const runtime = createFleetCliRuntime({ stateDir });
+    const hostile = '\u007f\u2028\u202e';
+    const view: FeatureProgressView = {
+      schemaVersion: FEATURE_PROGRESS_SCHEMA_VERSION,
+      readAtIso: NOW,
+      sources: [],
+      complete: true,
+      featureSets: [
+        {
+          featureSetId: 'alpha',
+          title: `Title ${hostile}`,
+          status: `ready${hostile}` as FeatureProgressRowStatus,
+          percentDone: 0,
+          counts: null,
+          unlinkedMergedCount: null,
+          planIds: [`project-a/plan-a${hostile}`],
+          notRead: [],
+        },
+      ],
+    };
+    vi.spyOn(runtime.execution.readFeatureProgress, 'readFeatureProgress').mockResolvedValue({
+      outcome: 'read',
+      progress: view,
+    });
+
+    const text = await cli(['--state-dir', stateDir, 'progress', '--project', 'project-a', '--now', NOW], runtime);
+    expect(text.code).toBe(0);
+    for (const character of hostile) {
+      expect(text.stdout, character).not.toContain(character);
+    }
+    expect(text.stdout).toContain('(unprintable)');
+
+    const json = await cli(
+      ['--state-dir', stateDir, 'progress', '--project', 'project-a', '--now', NOW, '--json'],
+      runtime,
+    );
+    expect(json.code).toBe(0);
+    for (const character of hostile) {
+      expect(json.stdout, character).not.toContain(character);
+    }
+    for (const escape of ['\\u007f', '\\u2028', '\\u202e']) {
+      expect(json.stdout, escape).toContain(escape);
+    }
+    const document = JSON.parse(json.stdout) as {
+      progress?: { featureSets: Array<{ title: string; status: string; planIds: string[] }> };
+    };
+    const row = document.progress?.featureSets[0];
+    expect(row?.title).toBe(`Title ${hostile}`);
+    expect(row?.status).toBe(`ready${hostile}`);
+    expect(row?.planIds).toEqual([`project-a/plan-a${hostile}`]);
   });
 
   it('shows the state of a run from its journal', async () => {
