@@ -174,8 +174,7 @@ describe('a stored lease without a usable end', () => {
   it('leaves the lease with its owner while another process waits for its end', async () => {
     const owner = newGate();
     expect(await owner.claim(AT, false, 60_000)).toBeNull();
-    const { runningUntilMs: _end, ...withoutEnd } = readSchedule(dir);
-    put(withoutEnd);
+    put({ ...readSchedule(dir), runningUntilMs: undefined }); // the field is not written at all
     expect(await sweepAt(AT + 1)).toBe('lock');
     expect(await owner.renew(AT + 2, 60_000)).toBe(true);
     await owner.release();
