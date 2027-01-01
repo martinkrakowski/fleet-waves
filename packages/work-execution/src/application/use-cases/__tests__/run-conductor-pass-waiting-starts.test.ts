@@ -20,6 +20,9 @@ import type { WaitingStartRecord } from '../../ports/out/WaitingStartStorePort.o
 import { PromoteWaitingStartsUseCase } from '../PromoteWaitingStartsUseCase.use-case.js';
 import { RunConductorPassUseCase } from '../RunConductorPassUseCase.use-case.js';
 
+// The passes work on real store files: up to 4.8 s when the disk is busy, next to the default limit of 5 s.
+vi.setConfig({ testTimeout: 30_000 });
+
 type Dependencies = ConstructorParameters<typeof RunConductorPassUseCase>[0];
 type Step = NonNullable<Dependencies['startWaitingUnits']>;
 type MayStart = Parameters<Step>[1];
