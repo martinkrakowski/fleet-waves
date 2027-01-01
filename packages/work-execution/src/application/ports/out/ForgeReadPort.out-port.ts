@@ -558,7 +558,45 @@ export type ReadFileFirstLineResult =
   | { readonly outcome: 'not-found' }
   | { readonly outcome: 'unavailable'; readonly reason: MergeRuleReadUnavailableReason };
 
+export interface ReadPullRequestSizeRequest {
+  readonly pullRequestNumber: number;
+  readonly repository?: ForgeRepositoryRef;
+  readonly timeoutMs?: number;
+}
+
+/** `changedLines` is additions plus deletions; all three facts belong to `headSha`. */
+export type ReadPullRequestSizeResult =
+  | {
+      readonly outcome: 'found';
+      readonly headSha: string;
+      readonly changedFiles: number;
+      readonly changedLines: number;
+    }
+  | { readonly outcome: 'unavailable'; readonly reason: MergeRuleReadUnavailableReason };
+
+export interface ListPullRequestFileSizesRequest extends ReadPullRequestSizeRequest {
+  /** The head the caller judges; a list of another head is `head-moved`. */
+  readonly expectedHeadSha: string;
+}
+
+export interface PullRequestFileSize {
+  readonly path: string;
+  readonly status: ChangedFileStatus;
+  readonly changedLines: number;
+}
+
+export type PullRequestFileSizesUnavailableReason = MergeRuleReadUnavailableReason | 'head-moved' | 'too-many-files';
+
+/** Every changed file of `headSha`, never a part of them. */
+export type ListPullRequestFileSizesResult =
+  | { readonly outcome: 'found'; readonly headSha: string; readonly files: readonly PullRequestFileSize[] }
+  | { readonly outcome: 'unavailable'; readonly reason: PullRequestFileSizesUnavailableReason };
+
 export interface ForgeReadPort {
+  /** The number of changed files and lines of one pull request with the head they belong to; mutates nothing. */
+  readPullRequestSize?(request: ReadPullRequestSizeRequest): Promise<ReadPullRequestSizeResult>;
+  /** Every changed file with its state and lines at one head, in three calls under one deadline; mutates nothing. */
+  listPullRequestFileSizes?(request: ListPullRequestFileSizesRequest): Promise<ListPullRequestFileSizesResult>;
   /** What changed between two commits, in one call; mutates nothing. One unreadable file makes the whole answer unavailable. */
   readCommitChanges?(request: ReadCommitChangesRequest): Promise<ReadCommitChangesResult>;
   /** The first line of one file at one commit, without its line end; mutates nothing. */

@@ -9,6 +9,7 @@
  * let the pass write its transition; `unavailable` and `refused` do not.
  */
 import type { MergeNotificationEvent } from '../../../domain/merge-pass-transitions.js';
+import type { MergeQueueRepositoryRef } from '../../../domain/merge-queue-records.js';
 
 export interface MergeNotificationRequest {
   readonly event: MergeNotificationEvent;
@@ -27,6 +28,22 @@ export type MergeNotificationOutcome =
   | { readonly outcome: 'unavailable'; readonly reason: string }
   | { readonly outcome: 'refused'; readonly reason: string };
 
+export interface MergeNotificationCatchUpRequest {
+  readonly repository: MergeQueueRepositoryRef;
+  readonly repoDigest: string;
+  readonly deadlineIso: string;
+  /** False closes every item that an earlier live pass opened, and forgets what was told. */
+  readonly live: boolean;
+}
+
+export interface MergeNotificationCatchUpResult {
+  /** `unavailable`: something stays due for the next call. */
+  readonly outcome: 'completed' | 'unavailable';
+  readonly told: number;
+}
+
 export interface MergeNotificationPort {
   notifyMergeEvent(request: MergeNotificationRequest): Promise<MergeNotificationOutcome>;
+  /** Tell what the stored entries stand for and was not told yet. Never throws. */
+  catchUpMergeNotifications?(request: MergeNotificationCatchUpRequest): Promise<MergeNotificationCatchUpResult>;
 }
