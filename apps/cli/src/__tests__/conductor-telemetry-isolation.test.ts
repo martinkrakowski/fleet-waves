@@ -582,7 +582,8 @@ const ISOLATION_FAULTS: readonly IsolationFault[] = [
   },
 ];
 
-describe('conductor telemetry isolation (OT5, plan §3.7)', () => {
+// Each test drives whole runs over real files: under 1 s on an idle machine, over the default limit of 5 s on a busy one.
+describe('conductor telemetry isolation (OT5, plan §3.7)', { timeout: 30_000 }, () => {
   it('the baseline run with telemetry off drives one fixture run', async () => {
     const dir = tempStateDir();
     const runtime = runtimeOf(dir, CONDUCTOR_ENABLED_INSTALLATION);
