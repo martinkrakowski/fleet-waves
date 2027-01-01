@@ -32,7 +32,7 @@ const SOURCE_FILE = /^(?:packages|apps)\/[^/]+\/.+\.(?:ts|tsx|js|mjs|cjs|py|sh)$
  * Copied on purpose from the rule in use today, which matches these folder names anywhere in a path: also
  * a package with such a name and a `docs` folder below `src`. Both rules must answer the same.
  */
-const NO_BEHAVIOUR = /\/(?:__tests__|test|tests|fixtures?|dist|node_modules|docs)\/|\.(?:test|spec)\.[a-z]+$/;
+const NO_BEHAVIOUR = /(?:\/(?:__tests__|test|tests|fixtures?|dist|node_modules|docs)\/)|(?:\.(?:test|spec)\.[a-z]+$)/;
 const DOCS_FILE = /^(?:packages|apps)\/[^/]+\/(?:README\.md$|docs\/.)/;
 const DOCS_LINE = /^[\s>*-]*docs:\s*unchanged because\s+\S+\s+\S+\s+\S/i;
 
@@ -80,6 +80,6 @@ export function evaluateDocsChange(input: DocsChangeInput): DescriptionRuleResul
   }
   const documented = new Set(changedPaths.filter((path) => DOCS_FILE.test(path)).map(packageOf));
   const changed = new Set(changedPaths.filter((path) => SOURCE_FILE.test(path) && !NO_BEHAVIOUR.test(path)).map(packageOf));
-  const packages = [...changed].filter((name) => packagesWithDocs.has(name) && !documented.has(name)).sort();
+  const packages = [...changed].filter((name) => packagesWithDocs.has(name) && !documented.has(name)).sort((a, b) => (a < b ? -1 : 1));
   return packages.length === 0 ? { outcome: 'pass' } : { outcome: 'refuse', reason: 'docs-not-updated', packages };
 }
