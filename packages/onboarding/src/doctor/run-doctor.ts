@@ -1469,7 +1469,7 @@ function apiReviewEnvProblem(
  * restored whole — the same rule the slot fix line follows (printed whole,
  * never shown with a hole).
  */
-function apiReviewEnvLine(
+function apiReviewCheckLine(
   seatId: string,
   status: DoctorStatus,
   detail: string,
@@ -1514,12 +1514,12 @@ async function singleSeatLines(
     const envProblem = apiReviewEnvProblem(options.env ?? {});
     lines.push(
       envProblem === undefined
-        ? apiReviewEnvLine(
+        ? apiReviewCheckLine(
             seat.id,
             'PASS',
             `${API_REVIEW_BASE_URL_VAR} and ${API_REVIEW_SCHEMA_VAR} configured`,
           )
-        : apiReviewEnvLine(seat.id, 'FAIL', envProblem),
+        : apiReviewCheckLine(seat.id, 'FAIL', envProblem),
     );
     if (envProblem !== undefined) {
       return lines;
