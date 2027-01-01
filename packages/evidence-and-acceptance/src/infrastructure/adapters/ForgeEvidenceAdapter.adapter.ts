@@ -398,14 +398,15 @@ function provesAppCheckRun(payload: unknown, context: string, appSlug: string, h
   });
 }
 
-/** Whether the statuses list holds no entry whose context is one of the app-named check names. */
+/** Whether every statuses entry is well formed and none carries one of the app-named check names. */
 function statusesHoldNoNamedContext(payload: unknown, contexts: ReadonlySet<string>): boolean {
   if (!Array.isArray(payload) || payload.length >= 100) {
     return false;
   }
-  return !payload.some(
-    (entry) => answerField(entry, 'context').ok && contexts.has(entry['context'] as string),
-  );
+  return payload.every((entry) => {
+    const context = answerField(entry, 'context');
+    return context.ok && typeof context.value === 'string' && !contexts.has(context.value);
+  });
 }
 
 /** The parsed JSON of one read-only forge answer, or null when the call was refused, oversized or unparsable. */
@@ -614,7 +615,16 @@ export class ForgeEvidenceAdapter implements ForgeEvidencePort {
 
     const staticStatus = this.options.statuses?.[candidateHeadSha];
     if (staticStatus !== undefined) {
-      return staticStatus;
+      if (attestation === null) {
+        return unreadable();
+      }
+      const needsAppProof =
+        attestation !== undefined &&
+        attestation.mustPassApps !== undefined &&
+        (staticStatus.ciState === 'pass' || staticStatus.ciState === 'pending');
+      if (!needsAppProof) {
+        return staticStatus;
+      }
     }
 
     const runGh = this.options.runGh;

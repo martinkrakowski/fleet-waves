@@ -823,6 +823,40 @@ describe('ForgeEvidenceAdapter attestation app rule', () => {
     expect(result.ciState).toBe('unknown');
   });
 
+  it('a malformed statuses entry yields unknown even with a successful app check', async () => {
+    for (const entry of [{ context: 7 }, {}, null, 'gate', []]) {
+      const result = await read(
+        {
+          checks: namedChecks([['gate', 'pass']]),
+          checkRuns: () => checkRunsAnswer([appCheckRun('gate', APP_SLUG)]),
+          statuses: { exitCode: 0, stdout: JSON.stringify([entry]) },
+        },
+        { attestation: { mustPass: ['gate'], mustPassApps: [APP_ENTRY] } },
+      );
+      expect(result.ciState, JSON.stringify(entry)).toBe('unknown');
+    }
+  });
+
+  it('a configured passing static status cannot satisfy an app-named attestation', async () => {
+    const adapter = new ForgeEvidenceAdapter({
+      statuses: {
+        [HEAD]: {
+          candidateHeadSha: HEAD,
+          ciState: 'pass',
+          unresolvedThreadCount: 0,
+          observedHeadSha: HEAD,
+        },
+      },
+    });
+    const status = await adapter.readForgeCheckStatus({
+      candidateHeadSha: HEAD,
+      attestation: { mustPass: ['gate'], mustPassApps: [APP_ENTRY] },
+    });
+    expect(status.ciState).toBe('unknown');
+    expect(status.unresolvedThreadCount).toBeNull();
+    expect(status.observedHeadSha).toBeNull();
+  });
+
   it('extra keys in the check runs answer change nothing', async () => {
     const run = { ...appCheckRun('gate', APP_SLUG), details_url: 'https://example.invalid', id: 9 };
     const payload = { total_count: 1, check_runs: [run], url: 'https://example.invalid/answer' };
