@@ -2,13 +2,14 @@
 /**
  * ClearAttentionItemUseCase implements ClearAttentionItemPort. It applies one
  * typed clear: the owner dismisses one item by id at the revision read; the
- * raiser resolves one by key as resolved or stale; a merged work order clears
+ * raiser resolves one by key as resolved or stale, optionally only at the
+ * revision read; a merged work order clears
  * every open item whose workOrderId matches in the project. Clearing a
  * cleared item writes nothing (`unchanged`). Nothing is ever deleted.
  */
 
 import { AttentionItem, attentionItemKey } from '../../domain/entities/AttentionItem.js';
-import { readPlainObject } from '../../domain/record-input.js';
+import { readPlainObject, readPlainObjectWithOptional } from '../../domain/record-input.js';
 import {
   ATTENTION_ITEM_CLEAR_VIAS,
   type AttentionItemClearVia,
@@ -125,7 +126,7 @@ export class ClearAttentionItemUseCase implements ClearAttentionItemPort {
   }
 
   /** Read the request against each action's exact key set; unknown action or extra keys → null. */
-  private readRequest(request: unknown): { readonly action: 'dismiss'; readonly itemId: unknown; readonly expectedRevision: unknown } | { readonly action: 'resolve'; readonly projectId: unknown; readonly kind: unknown; readonly subject: unknown; readonly reason: unknown } | { readonly action: 'work-order-merged'; readonly projectId: unknown; readonly workOrderId: unknown } | null {
+  private readRequest(request: unknown): { readonly action: 'dismiss'; readonly itemId: unknown; readonly expectedRevision: unknown } | { readonly action: 'resolve'; readonly projectId: unknown; readonly kind: unknown; readonly subject: unknown; readonly reason: unknown; readonly expectedRevision: unknown } | { readonly action: 'work-order-merged'; readonly projectId: unknown; readonly workOrderId: unknown } | null {
     const dismiss: Record<string, unknown> | null = (() => {
       try {
         return readPlainObject(request, ['action', 'itemId', 'expectedRevision']);
@@ -138,13 +139,14 @@ export class ClearAttentionItemUseCase implements ClearAttentionItemPort {
     }
     const resolve: Record<string, unknown> | null = (() => {
       try {
-        return readPlainObject(request, ['action', 'projectId', 'kind', 'subject', 'reason']);
+        const required = ['action', 'projectId', 'kind', 'subject', 'reason'];
+        return readPlainObjectWithOptional(request, required, [...required, 'expectedRevision'], { refuseOptionalAccessors: true });
       } catch {
         return null;
       }
     })();
     if (resolve !== null && resolve.action === 'resolve') {
-      return { action: 'resolve', projectId: resolve.projectId, kind: resolve.kind, subject: resolve.subject, reason: resolve.reason };
+      return { action: 'resolve', projectId: resolve.projectId, kind: resolve.kind, subject: resolve.subject, reason: resolve.reason, expectedRevision: resolve.expectedRevision };
     }
     const workOrder: Record<string, unknown> | null = (() => {
       try {
@@ -198,7 +200,7 @@ export class ClearAttentionItemUseCase implements ClearAttentionItemPort {
 
   /** resolve: the raiser clears one item by key as resolved or stale. */
   private async resolve(
-    parsed: { readonly action: 'resolve'; readonly projectId: unknown; readonly kind: unknown; readonly subject: unknown; readonly reason: unknown },
+    parsed: { readonly action: 'resolve'; readonly projectId: unknown; readonly kind: unknown; readonly subject: unknown; readonly reason: unknown; readonly expectedRevision: unknown },
     via: AttentionItemClearVia,
     actor: string,
     nowIso: string,
@@ -209,7 +211,8 @@ export class ClearAttentionItemUseCase implements ClearAttentionItemPort {
       typeof parsed.kind !== 'string' ||
       subject === null ||
       typeof parsed.reason !== 'string' ||
-      !RESOLVE_REASONS.includes(parsed.reason)
+      !RESOLVE_REASONS.includes(parsed.reason) ||
+      (parsed.expectedRevision !== undefined && !Number.isSafeInteger(parsed.expectedRevision))
     ) {
       return {
         outcome: 'refused',
@@ -229,6 +232,13 @@ export class ClearAttentionItemUseCase implements ClearAttentionItemPort {
     }
     if (stored === null) {
       return { outcome: 'not-found' };
+    }
+    if (parsed.expectedRevision !== undefined && stored.revision !== parsed.expectedRevision) {
+      return {
+        outcome: 'refused',
+        code: 'stale-revision',
+        reason: 'ClearAttentionItem the item moved since the revision read',
+      };
     }
     return this.clearAndSave(stored, { reason: parsed.reason, via, by: actor }, nowIso);
   }

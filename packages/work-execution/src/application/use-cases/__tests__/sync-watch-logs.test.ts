@@ -451,6 +451,7 @@ describe('SyncWatchLogsUseCase', () => {
 
     hold = true;
     const first = useCase.syncWatchLogs(both);
+    await vi.waitFor(() => expect(answerFirst).toBeDefined());
     const overlapped = { ...NO_COUNTERS, overlapped: 1 };
     // One names a further run, one names none: neither changes any state.
     expect(await useCase.syncWatchLogs({ runs: [run(THIRD_RUN_ID)] })).toEqual(overlapped);
@@ -760,6 +761,8 @@ describe('SyncWatchLogsUseCase', () => {
     expect(writer.appends).toEqual([]);
     await useCase.syncWatchLogs({ runs: [run(RUN_ID, 'ses_second')] });
     expect(writtenText(writer)).toBe('new session\n');
-    expect(writer.sizes).toHaveLength(1);
+    // One size before the first read, one before the next copy; the log stays.
+    expect(writer.sizes).toHaveLength(2);
+    expect(writer.removals).toEqual([]);
   });
 });
