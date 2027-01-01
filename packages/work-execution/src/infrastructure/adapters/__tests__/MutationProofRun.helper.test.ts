@@ -1211,14 +1211,15 @@ i=0; while [ ! -e "${h.root}/go" ] && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i + 
   ])('tells %s again to end when the first signal is lost', async (_what, from) => {
     const h = harnessWithSnapshot();
     const host = standInHost(h, 'host');
-    // A job that loses the first signal and ends at a later one, like one that is just starting.
-    const deaf = `trap 'trap "" TERM; sleep 0.3; trap "exit 143" TERM' TERM; : > "$HOME/job"
+    // A job that loses a signal in its first second and ends at a later one, like one that is just starting.
+    const deaf = `trap '' TERM; : > "$HOME/job"; sleep 1; trap 'exit 143' TERM
 i=0; while [ "$i" -lt 200 ]; do sleep 0.1; i=$((i + 1)); done; : > "$HOME/went-on"`;
     const [copy] = stoppedAfterEachLine(MUTATION_PROOF_OUTER_SCRIPT, from);
-    // The signal waits until the job listens.
+    // The signal waits until the job is in that second.
     const script = (copy?.script ?? '').replace('\nkill -TERM', '\nwhile [ ! -e "$HOME/job" ]; do sleep 0.05; done\nkill -TERM');
-    const inPrep = from === 'timeout -k';
-    const ended = await runOuter(h, host, plainDiff(h.repo, h.base), script, inPrep ? deaf : MUTATION_PROOF_PREP_SCRIPT, inPrep ? 'exit 0' : deaf);
+    // The limit program stands for the preparation: it is the process that gets the signal.
+    if (from === 'timeout -k') scriptAt(join(h.root, 'bin', 'timeout'), deaf);
+    const ended = await runOuter(h, host, plainDiff(h.repo, h.base), script, MUTATION_PROOF_PREP_SCRIPT, deaf);
     expect(ended.code).toBe(143);
     expect(existsSync(join(h.root, 'went-on'))).toBe(false);
     expect(host.changes()).toEqual([]);
