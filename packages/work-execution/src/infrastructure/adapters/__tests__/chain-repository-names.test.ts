@@ -13,7 +13,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { types } from 'node:util';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ReviewChainUseCase } from '../../../application/use-cases/ReviewChainUseCase.use-case.js';
 import { StartChainUseCase } from '../../../application/use-cases/StartChainUseCase.use-case.js';
@@ -537,6 +537,162 @@ describe('chain records under either name of the repository', () => {
     expect(await fs.readFile(target, 'utf8')).toBe(
       JSON.stringify({ ...recordOf(CHAIN, ACTION_KEY, mixed), unknownKey: 'x' }),
     );
+  });
+
+  /** What the folder holds: every name, and the bytes of each regular file. */
+  async function folderContent(): Promise<Record<string, string>> {
+    const dir = path.join(stateDir, 'chains');
+    const content: Record<string, string> = {};
+    for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+      content[entry.name] = entry.isFile() ? await fs.readFile(path.join(dir, entry.name), 'utf8') : 'not a file';
+    }
+    return content;
+  }
+
+  const MIXED: ChainRepositoryRef = { owner: 'MartinKrakowski', repo: 'Fleet-V2' };
+  const ANOTHER: ChainRepositoryRef = { owner: 'other', repo: 'app' };
+  const asText = (record: ChainRecord): string => `${JSON.stringify(record, null, 2)}\n`;
+  const hex = (digit: string): string => digit.repeat(64);
+
+  it.each([
+    ['a torn record under a name that is no hash', 'renamed.json', '{"torn":', 'identity-mismatch'],
+    ['this chain in another letter case under a name that is no hash', 'renamed.json', asText(recordOf(CHAIN, 'k', MIXED)), 'identity-mismatch'],
+    ['another chain under a name that is no hash', 'renamed.json', asText(recordOf('beta', 'k', ANOTHER)), 'identity-mismatch'],
+    ['a hash name in capital letters', `${hex('A')}.json`, '{"torn":', 'identity-mismatch'],
+    ['a hash name with a capital extension', `${hex('a')}.JSON`, '{"torn":', 'identity-mismatch'],
+    ['a hash name without an extension', hex('a'), '{"torn":', 'identity-mismatch'],
+    ['a copy of a record file', `${hex('a')}.json.bak`, '{"torn":', 'identity-mismatch'],
+    ['a temp name the store does not give', 'notes.tmp', '{"torn":', 'identity-mismatch'],
+    ['a lock name the store does not give', '.other.lock', '', 'identity-mismatch'],
+    ['this chain in another letter case under the hash of something else', `${hex('a')}.json`, asText(recordOf(CHAIN, 'k', MIXED)), 'identity-mismatch'],
+    ['another chain under the hash of something else', `${hex('a')}.json`, asText(recordOf('beta', 'k', ANOTHER)), 'identity-mismatch'],
+    ['an empty file under a hash name', `${hex('a')}.json`, '', 'not-valid-json'],
+  ])('%s refuses a chain that is not found, its first intent and the listing', async (_what, name, body, reason) => {
+    await writeRecordFile(ANOTHER, recordOf('readable', 'k', ANOTHER));
+    await fs.writeFile(path.join(stateDir, 'chains', name), body);
+    const before = await folderContent();
+
+    expect(await adapter.readChain(readCmd(CURRENT))).toEqual({ status: 'unreadable', reason });
+    expect(await adapter.recordChainIntent({ record: recordOf(), deadlineIso: deadline() })).toEqual({
+      outcome: 'refused',
+      reason: 'record-unreadable',
+    });
+    expect(await adapter.recordChainOutcome(outcomeCmd(CURRENT))).toEqual({ outcome: 'refused', reason: 'record-unreadable' });
+    expect(await adapter.listChains({ repository: CURRENT, deadlineIso: deadline() })).toEqual({ status: 'unreadable', reason });
+    expect(await folderContent()).toEqual(before);
+  });
+
+  it('a link or a directory under a hash name refuses a chain that is not found', async () => {
+    const entry = path.join(stateDir, 'chains', `${hex('a')}.json`);
+    await fs.mkdir(path.dirname(entry), { recursive: true });
+
+    await fs.symlink(path.join(stateDir, 'nowhere'), entry);
+    expect(await adapter.readChain(readCmd(CURRENT))).toEqual({ status: 'unreadable', reason: 'symlink-refused' });
+    await fs.rm(entry);
+
+    await fs.mkdir(entry);
+    expect(await adapter.readChain(readCmd(CURRENT))).toEqual({ status: 'unreadable', reason: 'not-a-regular-file' });
+    expect((await adapter.recordChainIntent({ record: recordOf(), deadlineIso: deadline() })).outcome).toBe('refused');
+    expect(existsSync(fileOf(CURRENT))).toBe(false);
+  });
+
+  it('a record that vanishes while the folder is scanned refuses a chain that is not found', async () => {
+    const other = await writeRecordFile(ANOTHER, recordOf('beta', 'k', ANOTHER));
+    const realOpen = fs.open;
+    const open = vi.spyOn(fs, 'open').mockImplementation(async (target, ...rest) => {
+      if (String(target).endsWith(path.basename(other))) await fs.rm(other, { force: true });
+      return realOpen(target, ...rest);
+    });
+    try {
+      expect(await adapter.readChain(readCmd(CURRENT))).toEqual({ status: 'unreadable', reason: 'store-unavailable' });
+    } finally {
+      open.mockRestore();
+    }
+    expect(existsSync(other)).toBe(false);
+  });
+
+  it('two records of one chain that differ only in letter case are refused under a third spelling', async () => {
+    await writeRecordFile(MIXED, recordOf(CHAIN, 'k-1', MIXED));
+    const upper: ChainRepositoryRef = { owner: 'MARTINKRAKOWSKI', repo: 'FLEET-WAVES' };
+    await writeRecordFile(upper, recordOf(CHAIN, 'k-2', upper));
+
+    expect(await adapter.readChain(readCmd(CURRENT))).toEqual({ status: 'unreadable', reason: 'identity-mismatch' });
+    expect(await adapter.recordChainIntent({ record: recordOf(), deadlineIso: deadline() })).toEqual({
+      outcome: 'refused',
+      reason: 'record-unreadable',
+    });
+    expect(existsSync(fileOf(CURRENT))).toBe(false);
+  });
+
+  it('the store lock, temp files of the store and records of other chains do not refuse a chain that is not found', async () => {
+    await writeRecordFile(ANOTHER, recordOf(CHAIN, 'k', ANOTHER));
+    await writeRecordFile(CURRENT, recordOf('beta', 'k', CURRENT));
+    const dir = path.join(stateDir, 'chains');
+    const lock = path.join(dir, '.store.lock');
+    const temp = path.join(dir, `${hex('a')}.99999-deadbeef0123.tmp`);
+    await fs.writeFile(lock, '');
+    await fs.writeFile(temp, '{"half":');
+
+    expect(await adapter.readChain(readCmd(CURRENT))).toEqual({ status: 'not-found' });
+    const reader = new ChainRepositoryAdapter({ stateDir, readOnly: true });
+    expect(listedNames(await reader.listChains({ repository: CURRENT, deadlineIso: deadline() }))).toEqual(['fleet-waves/beta']);
+
+    // once the other writer has gone, a first intent is recorded; the scan runs while this store holds its own lock
+    await fs.rm(lock);
+    expect(await adapter.recordChainIntent({ record: recordOf(), deadlineIso: deadline() })).toEqual({ outcome: 'recorded' });
+    expect((await adapter.readChain(readCmd(CURRENT))).status).toBe('ok');
+  });
+
+  it('a chain found under its key is read and repeated without a scan of the folder', async () => {
+    await writeRecordFile(CURRENT, recordOf());
+    const scan = vi.spyOn(fs, 'opendir');
+    try {
+      expect((await adapter.readChain(readCmd(CURRENT))).status).toBe('ok');
+      expect((await adapter.readChain(readCmd(EARLIER))).status).toBe('ok');
+      expect(await adapter.recordChainIntent({ record: recordOf(), deadlineIso: deadline() })).toEqual({
+        outcome: 'already-recorded',
+      });
+      expect(scan).not.toHaveBeenCalled();
+      // the counter does see the scan a missing chain needs
+      expect(await adapter.readChain(readCmd(CURRENT, 'missing'))).toEqual({ status: 'not-found' });
+      expect(scan).toHaveBeenCalledTimes(1);
+    } finally {
+      scan.mockRestore();
+    }
+  });
+
+  it('a start never follows a lookup that an unprovable entry refused', async () => {
+    await fs.mkdir(path.join(stateDir, 'chains'), { recursive: true });
+    await fs.writeFile(path.join(stateDir, 'chains', 'renamed.json'), asText(recordOf(CHAIN, ACTION_KEY, MIXED)));
+    const before = await folderContent();
+    const forgeCalls: string[] = [];
+    const useCase = new StartChainUseCase({
+      chains: adapter,
+      forge: {
+        isConfigured: () => true,
+        async performMergeForgeAction() {
+          forgeCalls.push('action');
+          throw new Error('not expected');
+        },
+        async readMergeBranchHead() {
+          forgeCalls.push('head');
+          throw new Error('not expected');
+        },
+      },
+      isProxy: types.isProxy,
+    });
+
+    const decision = await useCase.startChain({
+      repository: CURRENT,
+      chainName: CHAIN,
+      expectedHeadSha: SHA,
+      actionKey: ACTION_KEY,
+      nowIso: NOW,
+      deadlineIso: deadline(),
+    });
+    expect(decision.outcome).not.toBe('started');
+    expect(forgeCalls).toEqual([]);
+    expect(await folderContent()).toEqual(before);
   });
 
   it('refuses stored records carrying reserved keys as unreadable', async () => {

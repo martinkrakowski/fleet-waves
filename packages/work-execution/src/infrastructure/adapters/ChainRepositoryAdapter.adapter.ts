@@ -19,9 +19,11 @@
  *    renamed repository and its earlier name are one): the file that exists
  *    is the record, an update goes back to the file the record was read from,
  *    and two files for one chain are refused as `identity-mismatch`;
- *  - a record file that cannot be read is never skipped: it may hold the
- *    chain under a spelling no key names, so the chain is `unreadable` and
- *    never absent, and no second record is written for it;
+ *  - a chain is `not-found`, and a new one written, only when every entry of
+ *    the directory is proved harmless: the store lock, a temp file of this
+ *    store, or a readable record of another chain filed under its own name.
+ *    Anything else may hold the chain under a spelling no key names, so the
+ *    chain is `unreadable`. A chain found under its key needs no such scan;
  *  - a listed record sits in the file named by its own stored identity, so
  *    every listed chain can also be read;
  *  - the state directory is resolved once at construction; a symlinked
@@ -112,8 +114,8 @@ const LOCK_FILE = '.store.lock';
 const DEFAULT_LOCK_TIMEOUT_MS = 5000;
 /** The names this adapter gives its temp files; nothing else in the directory is touched. */
 const ORPHAN_TEMP_PATTERN = /^[0-9a-f]{64}\.\d+-[0-9a-f]{12}\.tmp$/;
-/** A record file is named by the hash of `owner/repo/chain`; no other name holds a record. */
-const RECORD_FILE_PATTERN = /^[0-9a-f]{64}\.json$/;
+/** A record file is named by the hash of `owner/repo/chain`. */
+const RECORD_FILE_PATTERN = /^([0-9a-f]{64})\.json$/;
 const DIR_FLAGS = fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW;
 
 type Refusal =
@@ -208,17 +210,17 @@ function recordFitsKey(key: string, record: ChainRecord): boolean {
   return key === chainKey(record.repository, record.chainName);
 }
 
-/** The key a record file name carries. */
-function keyOfFileName(name: string): string {
-  return name.slice(0, -'.json'.length);
-}
-
 function freshDeadline(value: unknown): 'ok' | 'invalid-deadline' | 'deadline-expired' {
   if (typeof value !== 'string' || !isZonedIsoDateTime(value)) return 'invalid-deadline';
   return Date.parse(value) > Date.now() ? 'ok' : 'deadline-expired';
 }
 
 /** The list result one section answers: records, or a fixed refusal reason. */
+/** The entries the store itself leaves beside its records: its lock and the temp files of its writes. */
+function isStoreOwnEntry(name: string): boolean {
+  return name === LOCK_FILE || ORPHAN_TEMP_PATTERN.test(name);
+}
+
 type ListResult =
   | { readonly ok: true; readonly records: readonly ChainRecord[] }
   | { readonly ok: false; readonly reason: string };
@@ -227,16 +229,14 @@ type ListResult =
 interface Section {
   read(id: ChainIdentity): Promise<ChainRecordRead>;
   /**
-   * Records of the same chain beyond the candidate keys already read, such as
-   * a stored record whose repository differs only in letter case. A record
-   * file that cannot be read is a refusal, never an absent chain: the file
-   * may hold the chain under a spelling no key names.
+   * Every record of the store. Refused when one entry cannot be proved to be a
+   * readable record filed under its own identity, so a chain missing from the
+   * answer is truly absent.
    */
-  variants(id: ChainIdentity, knownKeys: ReadonlySet<string>): Promise<ListResult>;
+  all(): Promise<ListResult>;
   count(): Promise<number>;
   /** The record is written under its own stored repository, never under a name from the command. */
   write(record: ChainRecord): Promise<void>;
-  list(repository: ChainRepositoryRef): Promise<ListResult>;
 }
 
 class StoreUnavailableError extends Error {}
@@ -428,12 +428,13 @@ export class ChainRepositoryAdapter implements ChainRepositoryPort {
    * repository: the file that exists is the record. Any unreadable lookup makes
    * the chain unreadable, and two files for one chain are an identity mismatch:
    * nothing is merged, renamed or written.
+   *
+   * Only when no key names the chain is the whole store read, for a record whose
+   * repository differs in letter case; `not-found` rests on that scan.
    */
   private async findChain(section: Section, id: ChainIdentity): Promise<ChainRecordRead> {
     let found: ChainRecord | undefined;
-    const knownKeys = new Set<string>();
     for (const candidate of identitiesOf(id)) {
-      knownKeys.add(candidate.key);
       const current = await section.read(candidate);
       if (current.status === 'unreadable') return current;
       if (current.status === 'ok') {
@@ -441,13 +442,21 @@ export class ChainRepositoryAdapter implements ChainRepositoryPort {
         found = current.record;
       }
     }
-    const variants = await section.variants(id, knownKeys);
-    if (!variants.ok) return unreadable(variants.reason);
-    for (const record of variants.records) {
-      if (found !== undefined) return unreadable('identity-mismatch');
-      found = record;
-    }
-    return found === undefined ? { status: 'not-found' } : { status: 'ok', record: found };
+    if (found !== undefined) return { status: 'ok', record: found };
+    const all = await section.all();
+    if (!all.ok) return unreadable(all.reason);
+    const [record, ...others] = all.records.filter(
+      (stored) => stored.chainName === id.chainName && sameRepositoryRef(stored.repository, id.repository),
+    );
+    if (record === undefined) return { status: 'not-found' };
+    return others.length > 0 ? unreadable('identity-mismatch') : { status: 'ok', record };
+  }
+
+  /** The records of one repository, under any of its spellings. */
+  private async listRecords(section: Section, repository: ChainRepositoryRef): Promise<ListResult> {
+    const all = await section.all();
+    if (!all.ok) return all;
+    return { ok: true, records: all.records.filter((record) => sameRepositoryRef(record.repository, repository)) };
   }
 
   /** List the chain records of one repository under the exclusive store lock; bounded by count and size. */
@@ -465,14 +474,14 @@ export class ChainRepositoryAdapter implements ChainRepositoryPort {
         // than creating anything.
         if (this.root === null) return { status: 'ok', records: [] };
         try {
-          const listed = await this.withChainsDir(false, (dir) => this.fileSection(dir).list(repository));
+          const listed = await this.withChainsDir(false, (dir) => this.listRecords(this.fileSection(dir), repository));
           if (listed === 'absent') return { status: 'ok', records: [] };
           return listed.ok ? { status: 'ok', records: listed.records } : { status: 'unreadable', reason: listed.reason };
         } catch {
           return { status: 'unreadable', reason: 'store-unavailable' };
         }
       }
-      const listed = await this.exclusive(own(command, 'deadlineIso') as string, (section) => section.list(repository));
+      const listed = await this.exclusive(own(command, 'deadlineIso') as string, (section) => this.listRecords(section, repository));
       return listed.ok ? { status: 'ok', records: listed.records } : { status: 'unreadable', reason: listed.reason };
     } catch {
       return { status: 'unreadable', reason: 'store-unavailable' };
@@ -657,32 +666,10 @@ export class ChainRepositoryAdapter implements ChainRepositoryPort {
   private memorySection(): Section {
     return {
       read: async (id) => this.readMemory(id),
-      variants: async (id, knownKeys) => {
-        const records: ChainRecord[] = [];
-        for (const [key, record] of this.memory) {
-          if (knownKeys.has(key)) continue;
-          if (record.chainName === id.chainName && sameRepositoryRef(record.repository, id.repository)) {
-            if (!recordFitsKey(key, record)) return { ok: false, reason: 'identity-mismatch' };
-            records.push(record);
-          }
-        }
-        return { ok: true, records };
-      },
+      all: async () => ({ ok: true, records: [...this.memory.values()] }),
       count: async () => this.memory.size,
       write: async (record) => {
         this.memory.set(chainKey(record.repository, record.chainName), record);
-      },
-      list: async (repository) => {
-        const records: ChainRecord[] = [];
-        for (const [key, record] of this.memory) {
-          if (sameRepositoryRef(record.repository, repository)) {
-            // a listed record sits under its own identity, so a read of that
-            // chain finds the same record and not another one
-            if (!recordFitsKey(key, record)) return { ok: false, reason: 'identity-mismatch' };
-            records.push(record);
-          }
-        }
-        return records.length > CHAIN_RECORD_MAX_COUNT ? { ok: false, reason: 'record-limit' } : { ok: true, records };
       },
     };
   }
@@ -779,45 +766,18 @@ export class ChainRepositoryAdapter implements ChainRepositoryPort {
   private fileSection(dir: string): Section {
     return {
       read: (id) => this.readFile(dir, id),
-      variants: (id, knownKeys) => this.variantRecords(dir, id, knownKeys),
+      all: () => this.allRecords(dir),
       count: async () => (await fs.readdir(dir)).filter((name) => name.endsWith('.json')).length,
       write: (record) => this.writeFile(dir, chainKey(record.repository, record.chainName), record),
-      list: async (repository) => {
-        const listed = await this.recordFileNames(dir);
-        if (!listed.ok) return listed;
-        const records: ChainRecord[] = [];
-        for (const name of listed.names) {
-          const read = await this.readRecordFile(join(dir, name));
-          if (read === 'not-found') {
-            continue;
-          }
-          if ('ok' in read) {
-            return { ok: false, reason: read.reason };
-          }
-          if (sameRepositoryRef(read.repository, repository)) {
-            // a listed record sits in the file named by its own identity, or a
-            // read of that chain answers `identity-mismatch` and the listing
-            // would name a chain nobody can read
-            if (!recordFitsKey(keyOfFileName(name), read)) {
-              return { ok: false, reason: 'identity-mismatch' };
-            }
-            records.push(read);
-            if (records.length > CHAIN_RECORD_MAX_COUNT) {
-              return { ok: false, reason: 'record-limit' };
-            }
-          }
-        }
-        return { ok: true, records };
-      },
     };
   }
 
   /**
-   * The `.json` entries of the chains directory, bounded by entries scanned
-   * and record files opened; past either cap the scan is refused, never
-   * truncated.
+   * The names in the chains directory except the store's own lock and temp
+   * files, bounded by entries scanned and files to open; past either cap the
+   * scan is refused, never truncated.
    */
-  private async recordFileNames(
+  private async candidateFileNames(
     dir: string,
   ): Promise<{ readonly ok: true; readonly names: readonly string[] } | { readonly ok: false; readonly reason: string }> {
     const names: string[] = [];
@@ -830,11 +790,10 @@ export class ChainRepositoryAdapter implements ChainRepositoryPort {
           if (entries > CHAIN_RECORD_MAX_COUNT * 2) {
             return { ok: false, reason: 'record-limit' };
           }
-          if (entry.name.endsWith('.json')) {
-            names.push(entry.name);
-            if (names.length > CHAIN_RECORD_MAX_COUNT) {
-              return { ok: false, reason: 'record-limit' };
-            }
+          if (isStoreOwnEntry(entry.name)) continue;
+          names.push(entry.name);
+          if (names.length > CHAIN_RECORD_MAX_COUNT) {
+            return { ok: false, reason: 'record-limit' };
           }
         }
       } finally {
@@ -847,35 +806,23 @@ export class ChainRepositoryAdapter implements ChainRepositoryPort {
   }
 
   /**
-   * Records of this chain in files whose key is not one of the candidate keys
-   * already read, such as a stored record whose repository differs only in
-   * letter case. A matching record must sit in the file named by its own
-   * stored repository and chain; a misplaced one is an identity mismatch.
-   *
-   * A record file that cannot be read is never skipped: it may hold this
-   * chain under a spelling no key names, so the chain is unreadable and
-   * never absent, and no second record is written for it.
+   * Every record of the directory. One entry that is not a readable record in
+   * the file named by its own identity refuses the scan: it may hold any chain,
+   * so nobody may conclude from the rest that a chain is absent. That includes
+   * an entry that vanished since it was listed; the store deletes no record.
    */
-  private async variantRecords(
-    dir: string,
-    id: ChainIdentity,
-    knownKeys: ReadonlySet<string>,
-  ): Promise<ListResult> {
-    const listed = await this.recordFileNames(dir);
+  private async allRecords(dir: string): Promise<ListResult> {
+    const listed = await this.candidateFileNames(dir);
     if (!listed.ok) return listed;
     const records: ChainRecord[] = [];
     for (const name of listed.names) {
-      // only a file named like a record file can hold a record of this store
-      if (!RECORD_FILE_PATTERN.test(name)) continue;
-      const key = keyOfFileName(name);
-      if (knownKeys.has(key)) continue;
+      const key = RECORD_FILE_PATTERN.exec(name)?.[1];
+      if (key === undefined) return { ok: false, reason: 'identity-mismatch' };
       const read = await this.readRecordFile(join(dir, name));
-      if (read === 'not-found') continue;
+      if (read === 'not-found') return { ok: false, reason: 'store-unavailable' };
       if ('ok' in read) return { ok: false, reason: read.reason };
-      if (read.chainName !== id.chainName || !sameRepositoryRef(read.repository, id.repository)) continue;
       if (!recordFitsKey(key, read)) return { ok: false, reason: 'identity-mismatch' };
       records.push(read);
-      if (records.length > CHAIN_RECORD_MAX_COUNT) return { ok: false, reason: 'record-limit' };
     }
     return { ok: true, records };
   }
