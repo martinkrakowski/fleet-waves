@@ -58,6 +58,7 @@ interface Harness {
   readonly consumed: string[];
   readonly executed: ForgeActionRequest[];
   readonly journalEntries: ActionJournalEntryRecord[];
+  readonly mergeRecords: MergeRecordRecord[];
   readonly reads: ReadPullRequestRequest[];
 }
 
@@ -210,6 +211,7 @@ function harness(options: {
     consumed,
     executed,
     journalEntries,
+    mergeRecords: savedRecords,
     reads,
   };
 }
@@ -239,6 +241,44 @@ describe("ExecuteAuthorizedForgeActionUseCase repository names", () => {
         expect(h.consumed).toEqual([`act-${kind}`]);
         expect(h.executed).toHaveLength(1);
       }
+    }
+  });
+
+  it("a bound work order under the other name keeps its own name in the records", async () => {
+    const cases: readonly {
+      readonly bound: { readonly owner: string; readonly repo: string };
+      readonly repository: string;
+      readonly stored: string;
+      readonly read: { readonly owner: string; readonly repo: string };
+    }[] = [
+      {
+        bound: CURRENT_REPOSITORY,
+        repository: EARLIER_WORK_ORDER_REPOSITORY,
+        stored: `${OWNER}/fleet-v2`,
+        read: EARLIER_REPOSITORY,
+      },
+      {
+        bound: EARLIER_REPOSITORY,
+        repository: CURRENT_WORK_ORDER_REPOSITORY,
+        stored: `${OWNER}/fleet-waves`,
+        read: CURRENT_REPOSITORY,
+      },
+    ];
+    for (const { bound, repository, stored, read } of cases) {
+      const h = harness({ bound, repository });
+      expect(
+        (
+          await h.useCase.executeAuthorizedForgeAction(makeRequest("merge-pr"))
+        ).outcome,
+      ).toBe("executed");
+      // The forge read, the completed journal entry and the merge record
+      // carry the work order's own name, never the other name of the pair.
+      expect(h.reads[0]?.repository).toEqual(read);
+      expect(
+        h.journalEntries.find((entry) => entry.status === "completed")
+          ?.pullRequest,
+      ).toEqual({ repository: stored, number: 7 });
+      expect(h.mergeRecords[0]?.repository).toBe(stored);
     }
   });
 
