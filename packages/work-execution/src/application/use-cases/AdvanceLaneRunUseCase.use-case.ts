@@ -99,6 +99,7 @@ import { isCalendarDateTime } from '../../domain/plain-record-reads.js';
 import type { LaneRunRecord } from '../../domain/lane-run-records.js';
 import type { LaneRunDecision } from '../../domain/lane-run-decider.js';
 import { nextLaneRunAction, nextLaneRunActionUnderCreditHold } from '../../domain/lane-run-decider.js';
+import { holdNewModelWork } from '../../domain/new-model-work-hold.js';
 import { ciUnreadableExhausted } from '../../domain/lane-run-records.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './advance-lane-run/step-context.js';
 import { OUTSIDE_OWNED_REPLACED_PARKS, outsideOwnedGateOf, parkFailingOutsideOwned } from './advance-lane-run/outside-owned.js';
@@ -465,6 +466,14 @@ function requestShapeError(request: AdvanceLaneRunRequest): AdvanceLaneRunRefusa
     if (haltedNow !== undefined && typeof haltedNow !== 'function') {
       return 'invalid-request';
     }
+    const newModelWorkHeld = read('newModelWorkHeld');
+    if (newModelWorkHeld !== undefined && typeof newModelWorkHeld !== 'boolean') {
+      return 'invalid-request';
+    }
+    const newModelWorkHeldNow = read('newModelWorkHeldNow');
+    if (newModelWorkHeldNow !== undefined && typeof newModelWorkHeldNow !== 'function') {
+      return 'invalid-request';
+    }
     const currentNowIso = read('currentNowIso');
     if (currentNowIso !== undefined && typeof currentNowIso !== 'function') {
       return 'invalid-request';
@@ -626,9 +635,11 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
       }
       decisionRecord = fresh;
     }
-    const decide = request.halted === true && request.creditHold === true
+    const decideFreely = request.halted === true && request.creditHold === true
       ? nextLaneRunActionUnderCreditHold
       : nextLaneRunAction;
+    const decide: typeof nextLaneRunAction = (...input) =>
+      request.newModelWorkHeld === true ? holdNewModelWork(decideFreely(...input)) : decideFreely(...input);
     let decision = decide(decisionRecord, gathered.facts, request.nowIso);
     const abandoned = await abandonAmbiguousIntentForStop(this.ctx, decisionRecord, gathered, decision, request);
     if (abandoned.kind === 'refused') {

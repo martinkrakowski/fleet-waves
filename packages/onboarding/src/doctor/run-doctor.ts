@@ -1378,6 +1378,106 @@ function seatOutcomeStatus(outcome: string): DoctorLine['status'] {
   return 'UNKNOWN';
 }
 
+/**
+ * RMD-138: the `api` review transport's environment, checked self-contained
+ * because `@fleet/onboarding` does not depend on `@fleet/evidence-and-acceptance`.
+ * The rules mirror `ApiReviewSettings.resolveApiReviewSettings`: both variables
+ * are required together, a set-but-invalid value is a problem rather than an
+ * unset one, and no detail ever carries a value — the problem text is a fixed
+ * string naming the variables and the rule only.
+ */
+const API_REVIEW_BASE_URL_VAR = 'FLEET_REVIEW_API_BASE_URL';
+const API_REVIEW_SCHEMA_VAR = 'FLEET_REVIEW_API_SCHEMA';
+
+const API_SCHEMA_ENFORCEMENTS: readonly string[] = ['native-json-schema', 'json-object'];
+
+type ApiReviewEnvProblem =
+  | 'base-url-not-a-url'
+  | 'base-url-not-http'
+  | 'base-url-embeds-credentials'
+  | 'schema-not-allowed'
+  | 'base-url-without-schema'
+  | 'schema-without-base-url';
+
+function describeApiReviewEnvProblem(code: ApiReviewEnvProblem): string {
+  switch (code) {
+    case 'base-url-not-a-url':
+      return `${API_REVIEW_BASE_URL_VAR} is not a URL`;
+    case 'base-url-not-http':
+      return `${API_REVIEW_BASE_URL_VAR} must be http or https`;
+    case 'base-url-embeds-credentials':
+      return `${API_REVIEW_BASE_URL_VAR} must not embed credentials`;
+    case 'schema-not-allowed':
+      return `${API_REVIEW_SCHEMA_VAR} must be one of ${API_SCHEMA_ENFORCEMENTS.join(', ')}`;
+    case 'base-url-without-schema':
+      return `${API_REVIEW_BASE_URL_VAR} is set without ${API_REVIEW_SCHEMA_VAR}`;
+    case 'schema-without-base-url':
+      return `${API_REVIEW_SCHEMA_VAR} is set without ${API_REVIEW_BASE_URL_VAR}`;
+  }
+}
+
+function apiReviewBaseProblem(base: string): ApiReviewEnvProblem | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(base);
+  } catch {
+    return 'base-url-not-a-url';
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return 'base-url-not-http';
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    return 'base-url-embeds-credentials';
+  }
+  return undefined;
+}
+
+/**
+ * The fixed problem text of the api review environment, or `undefined` when
+ * both variables are set and valid. `undefined` and whitespace-only count as
+ * unset; neither set is its own problem, not merely "nothing configured".
+ */
+function apiReviewEnvProblem(
+  env: Readonly<Record<string, string | undefined>>,
+): string | undefined {
+  const rawBase = env[API_REVIEW_BASE_URL_VAR];
+  const base = typeof rawBase === 'string' ? rawBase.trim() : '';
+  const rawSchema = env[API_REVIEW_SCHEMA_VAR];
+  const schema = typeof rawSchema === 'string' ? rawSchema.trim() : '';
+  if (base === '' && schema === '') {
+    return `${API_REVIEW_BASE_URL_VAR} and ${API_REVIEW_SCHEMA_VAR} are not set`;
+  }
+  const baseProblem = base === '' ? undefined : apiReviewBaseProblem(base);
+  const schemaProblem: ApiReviewEnvProblem | undefined =
+    schema !== '' && !API_SCHEMA_ENFORCEMENTS.includes(schema)
+      ? 'schema-not-allowed'
+      : undefined;
+  const pairProblem: ApiReviewEnvProblem | undefined =
+    base !== '' && schema === '' && baseProblem === undefined
+      ? 'base-url-without-schema'
+      : base === '' && schema !== '' && schemaProblem === undefined
+        ? 'schema-without-base-url'
+        : undefined;
+  const problemCode = baseProblem ?? schemaProblem ?? pairProblem;
+  return problemCode === undefined ? undefined : describeApiReviewEnvProblem(problemCode);
+}
+
+/**
+ * The api-review-env details are compile-time literals naming the two
+ * variables and the rule only, never a value; the detail boundary would hide
+ * the 25-character variable name as a token-shaped word, so a literal is
+ * restored whole — the same rule the slot fix line follows (printed whole,
+ * never shown with a hole).
+ */
+function apiReviewCheckLine(
+  seatId: string,
+  status: DoctorStatus,
+  detail: string,
+): DoctorLine {
+  const bounded = line('seat', seatId, 'api-review-env', status, detail);
+  return boundDoctorDetail(detail) === detail ? bounded : { ...bounded, detail };
+}
+
 async function singleSeatLines(
   seat: SeatModel,
   freeOff: boolean,
@@ -1407,6 +1507,23 @@ async function singleSeatLines(
       ),
     );
     return lines;
+  }
+  if (seat.tool === 'api') {
+    // RMD-138: the environment check is not a probe, so it runs whether or
+    // not seats are probed; a FAIL skips the seat probe entirely.
+    const envProblem = apiReviewEnvProblem(options.env ?? {});
+    lines.push(
+      envProblem === undefined
+        ? apiReviewCheckLine(
+            seat.id,
+            'PASS',
+            `${API_REVIEW_BASE_URL_VAR} and ${API_REVIEW_SCHEMA_VAR} configured`,
+          )
+        : apiReviewCheckLine(seat.id, 'FAIL', envProblem),
+    );
+    if (envProblem !== undefined) {
+      return lines;
+    }
   }
   if (!options.probeSeats) {
     lines.push(
