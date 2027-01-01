@@ -125,7 +125,7 @@ export function QuestionAnswerControls({ question }: { question: QuestionView })
           onClick={() =>
             openDialog({
               shape: "answer",
-              ...(optionId.length > 0 ? { optionId } : {}),
+              ...(optionId.trim().length > 0 ? { optionId } : {}),
               ...(text.trim().length > 0 ? { text } : {}),
             })
           }

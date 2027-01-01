@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { createElement, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AlertBox, Button } from "@fleet/ui";
+import { AlertBox, Button, Select } from "@fleet/ui";
 import {
   answerConfirmBody,
   type OwnerQuestionAnswerAction,
@@ -327,6 +327,34 @@ describe("QuestionAnswerControls and its flow", () => {
     expect(send).toHaveBeenCalledTimes(1);
   });
 
+  it("open keeps a copy of the action, not the caller's object", async () => {
+    const send = vi.fn<AnswerSender>(() => Promise.resolve(answered()));
+    const flow = createAnswerFlow({ send });
+    const action: { shape: "answer"; optionId: string; text: string } = {
+      shape: "answer",
+      optionId: "opt-1",
+      text: "ship it",
+    };
+    expect(flow.open(question, action)).toBe(true);
+    expect(flow.state.action).not.toBe(action);
+
+    action.optionId = "opt-2";
+    action.text = "changed after opening";
+
+    expect(flow.state.action).toEqual({
+      shape: "answer",
+      optionId: "opt-1",
+      text: "ship it",
+    });
+    expect(await flow.confirm(question)).toEqual(answered());
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith(snapshot, {
+      shape: "answer",
+      optionId: "opt-1",
+      text: "ship it",
+    });
+  });
+
   it("two confirms in the same tick send one answer", async () => {
     const pending = deferred();
     const send = vi.fn<AnswerSender>(() => pending.promise);
@@ -528,6 +556,35 @@ describe("QuestionAnswerControls and its flow", () => {
     expect(controls).toContain("busy={state.busy}");
     expect(controls).toContain("confirmDisabled={state.busy}");
     expect(flowSource).toContain("answerConfirmBody(question, action)");
+  });
+
+  it("a blank option id is not recorded with the answer", () => {
+    const send = vi.fn<AnswerSender>(() => Promise.resolve(answered()));
+    const flow = createAnswerFlow({ send });
+    primed.flow = flow;
+
+    let tree = mountInteractive(question);
+    const select = tree.find((node) => node.type === Select)!;
+    tree = act(question, tree, () => {
+      (select.props.onChange as (event: { target: { value: string } }) => void)({
+        target: { value: "   " },
+      });
+    });
+    const textInput = tree.find(
+      (node) =>
+        node.type === "input" &&
+        node.props.id === `question-answer-text-${question.questionId}`,
+    )!;
+    tree = act(question, tree, () => {
+      (textInput.props.onChange as (event: { target: { value: string } }) => void)({
+        target: { value: "hold the queue" },
+      });
+    });
+    tree = act(question, tree, findButton(tree, "Record answer").props.onClick as () => void);
+
+    expect(flow.state.action).toEqual({ shape: "answer", text: "hold the queue" });
+    expect(flow.state.open).toBe(true);
+    expect(send).not.toHaveBeenCalled();
   });
 
   it("a changed question closes the mounted dialog", () => {

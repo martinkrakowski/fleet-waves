@@ -80,6 +80,40 @@ function copyQuestion(question: AnswerableQuestion): AnswerFlowQuestion | null {
   }
 }
 
+/**
+ * A copy of the caller's action. The flow keeps this copy, so a later change
+ * to the caller's object cannot change what `confirm` sends. An action the
+ * flow cannot copy has no copy to keep, so it is refused.
+ */
+function copyAction(
+  action: OwnerQuestionAnswerAction | null | undefined,
+): OwnerQuestionAnswerAction | null {
+  try {
+    if (action === null || action === undefined || typeof action !== "object") {
+      return null;
+    }
+    if (action.shape === "accept") {
+      return { shape: "accept" };
+    }
+    if (action.shape === "reject") {
+      return {
+        shape: "reject",
+        ...(action.reason === undefined ? {} : { reason: action.reason }),
+      };
+    }
+    if (action.shape === "answer") {
+      return {
+        shape: "answer",
+        ...(action.optionId === undefined ? {} : { optionId: action.optionId }),
+        ...(action.text === undefined ? {} : { text: action.text }),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 function changed(a: AnswerFlowQuestion, b: AnswerFlowQuestion): boolean {
   return (
     a.questionId !== b.questionId ||
@@ -190,11 +224,12 @@ export function createAnswerFlow(options?: { readonly send?: AnswerSender }): An
         return false;
       }
       const copy = copyQuestion(question);
-      if (copy === null) {
+      const kept = copyAction(action);
+      if (copy === null || kept === null) {
         return false;
       }
       state.question = copy;
-      state.action = action;
+      state.action = kept;
       state.message = null;
       state.outcome = null;
       state.open = true;
