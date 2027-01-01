@@ -10,6 +10,14 @@
  * clock has not reached is the other case: the clock was set back, and the
  * tick's own time then replaces it, so the next tick waits for the interval
  * again instead of reading the forge on every tick until the clock catches up.
+ *
+ * Beside it, `<stateDir>/forge-sync-attempt.json` holds the time of the last
+ * attempt: the tick records it before it reads the forge and removes it once
+ * the journal holds that run. It stands in for the journal while the journal
+ * does not hold the run, so a journal write that fails, or a process that
+ * dies mid-read, still leaves a durable trace of the attempt. The trace is on
+ * disk, not in a process: the next invocation is a new process, and it must
+ * skip the interval instead of reading the forge again.
  */
 
 import { constants as fsConstants, promises as fs } from 'node:fs';
@@ -23,6 +31,10 @@ import { withFileLock, writeJsonAtomically } from './file-store.js';
 
 export const FORGE_SYNC_JOURNAL_FILE = 'forge-sync-journal.json';
 export const FORGE_SYNC_JOURNAL_MAX_BYTES = 4096;
+
+/** The attempt record: the time of the last forge read the journal does not hold yet. */
+export const FORGE_SYNC_ATTEMPT_FILE = 'forge-sync-attempt.json';
+export const FORGE_SYNC_ATTEMPT_MAX_BYTES = 256;
 
 export type ForgeSyncJournalOutcome = 'recorded' | 'unavailable' | 'refused' | 'threw';
 
@@ -61,11 +73,39 @@ const FORGE_SYNC_JOURNAL_CODEC = createCodec(
   { isProxy: types.isProxy },
 );
 
+const FORGE_SYNC_ATTEMPT_SCHEMA = {
+  kind: 'object',
+  exact: true,
+  fields: {
+    schemaVersion: { kind: 'literal', value: 1 },
+    atIso: { kind: 'string', maxLength: 64 },
+  },
+} as const;
+
+const FORGE_SYNC_ATTEMPT_CODEC = createCodec(
+  'cli.forge-sync-attempt',
+  FORGE_SYNC_ATTEMPT_SCHEMA,
+  { isProxy: types.isProxy },
+);
+
 function journalPath(stateDir: string): string {
   return join(stateDir, FORGE_SYNC_JOURNAL_FILE);
 }
 
-async function readBoundedText(filePath: string): Promise<string | null> {
+function attemptPath(stateDir: string): string {
+  return join(stateDir, FORGE_SYNC_ATTEMPT_FILE);
+}
+
+/**
+ * The text of a small record, or null when the file does not exist. The
+ * `subject` names the record in the fixed error, never a path: a link, an
+ * oversized file, unparsable text or any other shape throws.
+ */
+async function readBoundedText(
+  filePath: string,
+  subject: string,
+  maxBytes: number,
+): Promise<string | null> {
   let handle: fs.FileHandle;
   try {
     handle = await fs.open(
@@ -76,13 +116,13 @@ async function readBoundedText(filePath: string): Promise<string | null> {
     if ((error as { code?: unknown } | null)?.code === 'ENOENT') {
       return null;
     }
-    throw new Error('forge sync journal is unreadable');
+    throw new Error(`${subject} is unreadable`);
   }
   try {
     if (!(await handle.stat()).isFile()) {
-      throw new Error('forge sync journal is not a regular file');
+      throw new Error(`${subject} is not a regular file`);
     }
-    const buffer = Buffer.alloc(FORGE_SYNC_JOURNAL_MAX_BYTES + 1);
+    const buffer = Buffer.alloc(maxBytes + 1);
     let length = 0;
     while (length < buffer.length) {
       const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
@@ -91,15 +131,15 @@ async function readBoundedText(filePath: string): Promise<string | null> {
       }
       length += bytesRead;
     }
-    if (length > FORGE_SYNC_JOURNAL_MAX_BYTES) {
-      throw new Error('forge sync journal is too large');
+    if (length > maxBytes) {
+      throw new Error(`${subject} is too large`);
     }
     return buffer.toString('utf8', 0, length);
   } catch (error: unknown) {
-    if (error instanceof Error && error.message.startsWith('forge sync journal is')) {
+    if (error instanceof Error && error.message.startsWith(`${subject} is`)) {
       throw error;
     }
-    throw new Error('forge sync journal is unreadable');
+    throw new Error(`${subject} is unreadable`);
   } finally {
     await handle.close().catch(() => undefined);
   }
@@ -112,7 +152,11 @@ async function readBoundedText(filePath: string): Promise<string | null> {
 export async function readForgeSyncJournal(
   stateDir: string,
 ): Promise<ForgeSyncJournalEntry | null> {
-  const text = await readBoundedText(journalPath(stateDir));
+  const text = await readBoundedText(
+    journalPath(stateDir),
+    'forge sync journal',
+    FORGE_SYNC_JOURNAL_MAX_BYTES,
+  );
   if (text === null) {
     return null;
   }
@@ -137,6 +181,51 @@ function systemClock(): string {
   } catch {
     return '';
   }
+}
+
+/**
+ * The time of the last recorded attempt, or null when no attempt was
+ * recorded. An unreadable, oversized, linked or malformed record throws the
+ * fixed error of the attempt record, so the tick refuses without reading the
+ * forge: a record nobody can read must not make every tick read the forge.
+ */
+export async function readForgeSyncAttempt(stateDir: string): Promise<string | null> {
+  const text = await readBoundedText(
+    attemptPath(stateDir),
+    'forge sync attempt',
+    FORGE_SYNC_ATTEMPT_MAX_BYTES,
+  );
+  if (text === null) {
+    return null;
+  }
+  const decoded = decodeJsonDocument(text, FORGE_SYNC_ATTEMPT_CODEC, {
+    maxBytes: FORGE_SYNC_ATTEMPT_MAX_BYTES,
+  });
+  if (!decoded.ok || !isZonedIsoDateTime(decoded.value.atIso)) {
+    throw new Error('forge sync attempt is malformed');
+  }
+  return decoded.value.atIso;
+}
+
+/**
+ * Record the time of a tick's own forge read. The write is atomic, so a
+ * reader never sees half a record, and a time that is not a zoned instant is
+ * refused: a record nobody can read would fail every later tick.
+ */
+export async function writeForgeSyncAttempt(stateDir: string, atIso: string): Promise<void> {
+  if (!isZonedIsoDateTime(atIso)) {
+    throw new Error('forge sync attempt is not an instant');
+  }
+  await writeJsonAtomically(attemptPath(stateDir), { schemaVersion: 1, atIso });
+}
+
+/**
+ * Remove the attempt record once the journal holds the run it stands for. A
+ * record that stays behind is harmless: it says the same time as the journal,
+ * so the next tick skips for the same reason.
+ */
+export async function clearForgeSyncAttempt(stateDir: string): Promise<void> {
+  await fs.rm(attemptPath(stateDir), { force: true });
 }
 
 /**

@@ -619,7 +619,7 @@ describe('forge sync', () => {
     });
   });
 
-  it('forge sync --if-due remembers an attempt whose journal write failed on the next invocation', async () => {
+  it('forge sync --if-due remembers a failed journal write for a fresh invocation, not only in this process', async () => {
     const journalFile = join(stateDir, 'forge-sync-journal.json');
     const dueJournal = JSON.stringify({
       schemaVersion: 1,
@@ -632,7 +632,7 @@ describe('forge sync', () => {
     const requests: RecordForgeObservationRequest[] = [];
     const recordForgeObservation = async (request: RecordForgeObservationRequest) => {
       requests.push(request);
-      // Make the journal unreadable for the write after the forge was read.
+      // Make the journal unwritable for the write that follows the forge read.
       rmSync(journalFile, { recursive: true, force: true });
       mkdirSync(journalFile);
       return { outcome: 'recorded', repositories: [] };
@@ -646,13 +646,35 @@ describe('forge sync', () => {
     expect(first).toMatchObject({ outcome: 'refused', reason: 'journal-write-failed' });
     expect(requests).toHaveLength(1);
 
-    // The old journal still says the tick is due, but the remembered attempt
-    // stands in for the failed journal write on the next invocation.
+    // The old journal still says the tick is due, and the failed write left a
+    // durable trace of the attempt beside it.
     rmSync(journalFile, { recursive: true, force: true });
     writeFileSync(journalFile, dueJournal);
-    const second = await forgeSyncIfDue({ ifDue: true }, runtime, { stateDir });
+
+    // A fresh module is a fresh process: nothing of the first tick is left in
+    // memory, so only what is on disk can stop the second forge read.
+    vi.resetModules();
+    const fresh = await import('./forge.js');
+    expect(fresh.forgeSyncIfDue).not.toBe(forgeSyncIfDue);
+    const second = await fresh.forgeSyncIfDue({ ifDue: true }, runtime, { stateDir });
     expect(second).toMatchObject({ outcome: 'skipped', reason: 'not-due', syncOutcome: null });
     expect(requests).toHaveLength(1);
+  });
+
+  it('forge sync --if-due reads no forge when the attempt cannot be recorded', async () => {
+    const { runtime, requests } = periodicRuntime(async () => {
+      // The state directory turns unwritable before the forge is read, so the
+      // attempt cannot be recorded and the tick must not read the forge.
+      chmodSync(stateDir, 0o555);
+      return { state: 'clear', record: null };
+    });
+    try {
+      const result = await forgeSyncIfDue({ ifDue: true }, runtime, { stateDir });
+      expect(result).toMatchObject({ outcome: 'refused', reason: 'journal-write-failed' });
+      expect(requests).toEqual([]);
+    } finally {
+      chmodSync(stateDir, 0o755);
+    }
   });
 
   it('forge sync journal keeps the newer run time when an older write arrives last', async () => {

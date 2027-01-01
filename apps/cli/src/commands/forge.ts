@@ -13,8 +13,11 @@ import {
 
 import type { FleetCliRuntime } from '../composition.js';
 import {
+  clearForgeSyncAttempt,
+  readForgeSyncAttempt,
   readForgeSyncJournal,
   withForgeSyncJournalLock,
+  writeForgeSyncAttempt,
 } from '../forge-sync-journal.js';
 import { str, CliUsageError } from './payload.js';
 import type { CommandHandler, Payload } from './payload.js';
@@ -141,21 +144,17 @@ export interface ForgeSyncIfDueOptions {
 }
 
 /**
- * The time of a tick's own forge read when its journal write failed, per state
- * directory. The use case remembers its attempt for its own lifetime; a later
- * invocation builds a fresh use case, so the attempt is kept here until a tick
- * writes its journal.
- */
-const rememberedForgeSyncAttempts = new Map<string, string>();
-
-/**
  * One tick of the periodic forge sync behind `forge sync --if-due`: reads the
  * forge only when the journal says the interval elapsed and the conductor is
  * clear, and holds the journal lock from before that read until the journal
- * write, so two concurrent ticks cannot both read the forge. A missing state
- * directory or forge recorder is a typed refusal, an unreadable journal is
- * refused by the use case without reading the forge, and a journal lock that
- * cannot be acquired is refused the same way before anything is read.
+ * write, so two concurrent ticks cannot both read the forge. The attempt is
+ * recorded beside the journal before the forge is read, so a journal write
+ * that fails, or a process that dies mid-read, still leaves a durable trace
+ * of the attempt: the next invocation is a new process, and it skips the
+ * interval instead of reading the forge again. A missing state directory or
+ * forge recorder is a typed refusal, an unreadable journal is refused by the
+ * use case without reading the forge, and a journal lock that cannot be
+ * acquired is refused the same way before anything is read.
  */
 export async function forgeSyncIfDue(
   payload: Payload,
@@ -180,32 +179,42 @@ export async function forgeSyncIfDue(
     return await withForgeSyncJournalLock(stateDir, async (writeLocked) => {
       workStarted = true;
       const useCase = new RunPeriodicForgeSyncUseCase({
-        forgeSync: recorder,
+        forgeSync: {
+          recordForgeObservation: async (observation) => {
+            // The attempt is recorded before the forge is read, so a journal
+            // write that fails later, or a process that dies here, still
+            // leaves a durable trace of the attempt. A record that cannot be
+            // written stops the tick before the forge is read.
+            await writeForgeSyncAttempt(stateDir, nowIso());
+            return await recorder.recordForgeObservation(observation);
+          },
+        },
         readHaltState: async () => await readSyncHaltState(runtime),
         readLastRunAtIso: async () => {
           const journalAtIso = (await readForgeSyncJournal(stateDir))?.atIso ?? null;
-          const rememberedAtIso = rememberedForgeSyncAttempts.get(stateDir);
+          // The attempt stands in for the journal while the journal does not
+          // hold that run: when the attempt alone says the interval has not
+          // elapsed, it is the time that decides the schedule.
+          const attemptAtIso = await readForgeSyncAttempt(stateDir);
           if (
-            rememberedAtIso !== undefined &&
+            attemptAtIso !== null &&
             decidePeriodicForgeSync({
               haltState: 'clear',
               nowIso: nowIso(),
-              lastRunAtIso: rememberedAtIso,
+              lastRunAtIso: attemptAtIso,
               intervalMinutes: request.intervalMinutes,
             }).action === 'skip'
           ) {
-            return rememberedAtIso;
+            return attemptAtIso;
           }
           return journalAtIso;
         },
         recordSyncJournal: async (entry) => {
-          try {
-            await writeLocked(entry, { nowIso: nowIso() });
-            rememberedForgeSyncAttempts.delete(stateDir);
-          } catch (error: unknown) {
-            rememberedForgeSyncAttempts.set(stateDir, entry.atIso);
-            throw error;
-          }
+          await writeLocked(entry, { nowIso: nowIso() });
+          // The journal holds the run now, so the attempt record has done its
+          // work; a record that stays behind says the same time as the
+          // journal, so the next tick skips for the same reason.
+          await clearForgeSyncAttempt(stateDir).catch(() => undefined);
         },
         nowIso,
       });
