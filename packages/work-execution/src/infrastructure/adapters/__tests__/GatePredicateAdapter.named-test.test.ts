@@ -270,4 +270,42 @@ describe('the gate command that named a test file and ran none', { timeout: 30_0
     expect(results[2]?.verdict).toBe('unknown');
     expect(results[2]?.detail).toBe('exit 0, no test ran: the changed files could not be read');
   });
+
+  it('does not reuse a passing receipt for a command that names a test file', async () => {
+    write('packages/demo/src/other.test.ts', TEST_FILE);
+    baseCommit = commit('base');
+    head = commit('candidate');
+    let receiptLookups = 0;
+    const adapter = new GatePredicateAdapter({
+      executorForRecordedHost: () => ({ ok: true, executor: host }),
+      laneDiffCheckFor: () => ({ checkLaneDiff: async () => ({ outcome: 'clean' }) }),
+      receiptReuse: {
+        port: {
+          findGateReceipt: async () => {
+            receiptLookups += 1;
+            return { outcome: 'hit', verdict: 'pass', receiptRef: 'gate-pass:cached' };
+          },
+          recordGateReceipt: async () => ({ outcome: 'recorded' }),
+        },
+        toolchainVersions: async () => 'toolchain',
+        declaredEnvironmentDigest: async () => 'environment',
+      },
+    });
+    const result = await adapter.evaluateGatePredicates({
+      attemptId: 'attempt-1',
+      worktreePath: repo,
+      runner: null,
+      baseCommit,
+      candidateHeadSha: head,
+      allowedPathPrefixes: ['packages'],
+      spec: { commitRequired: true, diffCheck: true, commands: [{ argv: NAMED_COMMAND }] },
+    });
+    expect(result.outcome).toBe('evaluated');
+    if (result.outcome !== 'evaluated') {
+      throw new Error('expected an evaluated gate');
+    }
+    expect(receiptLookups).toBe(0);
+    expect(result.results[2]?.verdict).toBe('fail');
+    expect(result.results[2]?.detail).toBe('exit 0, no test ran: no test file matches src/missing.test.ts');
+  });
 });

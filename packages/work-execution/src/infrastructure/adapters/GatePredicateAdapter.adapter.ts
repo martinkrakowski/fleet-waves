@@ -3183,7 +3183,14 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // Unit GATE1: a command with CI-declared environment or the e2e
     // prerequisite and budget checks always runs; a reused receipt would
     // return before `runCommand` applies them.
-    const mustRun = restoresBuildOutput(command) || ciEnvPrefix(command, undefined).length > 0 || isBaseScopedGateCommand(command.argv);
+    // A command that names a test file always runs too: its own output decides
+    // whether a test ran, and a reused pass from another run would hide a file
+    // that matches no test.
+    const mustRun =
+      restoresBuildOutput(command) ||
+      ciEnvPrefix(command, undefined).length > 0 ||
+      isBaseScopedGateCommand(command.argv) ||
+      namedTestFiles(command.argv).length > 0;
     return this.receiptReuse === undefined || mustRun ? null : this.receiptKeyFor(command, name, contextOnce);
   }
 
