@@ -15,6 +15,7 @@ import {
   isCoveredByCiParity,
   isFilteredTestCommand,
   isPlatformRepository,
+  workspaceTestFiles,
 } from '../src/domain/ci-gate-parity.js';
 import { AcceptanceSpec, MAX_GATE_COMMANDS } from '../src/domain/value-objects/AcceptanceSpec.vo.js';
 
@@ -653,6 +654,135 @@ describe('applyCiGateParity — covered-command deduplication and hostile input 
       return;
     }
     expect(result.reason).toBe(CI_PARITY_LIMIT_REASON);
+  });
+});
+
+describe('workspace test commands (GATE1)', () => {
+  it('lists the test files a workspace test command names', () => {
+    const cases: readonly (readonly [string, readonly string[], readonly string[]])[] = [
+      ['one file', ['yarn', 'workspace', '@fleet/work-execution', 'test', 'tests/one.test.ts'], ['tests/one.test.ts']],
+      ['two files', ['yarn', 'workspace', '@fleet/work-execution', 'run', 'test', 'tests/one.test.ts', 'src/two.spec.tsx'], ['tests/one.test.ts', 'src/two.spec.tsx']],
+      ['a corepack front', ['corepack', 'yarn', 'workspace', '@fleet/work-execution', 'test', 'src/one.test.mts'], ['src/one.test.mts']],
+      ['an option beside a file', ['yarn', 'workspace', '@fleet/work-execution', 'test', '--coverage', 'src/one.test.ts'], ['src/one.test.ts']],
+      ['no file at all', ['yarn', 'workspace', '@fleet/work-execution', 'test'], []],
+      ['another script', ['yarn', 'workspace', '@fleet/work-execution', 'test:bin', 'src/one.test.ts'], []],
+      ['another command form', ['yarn', 'workspace', '@fleet/work-execution', 'exec', 'vitest', 'run', 'src/one.test.ts'], []],
+      ['a root test', ['yarn', 'test', 'src/one.test.ts'], []],
+      ['a file that names no test', ['yarn', 'workspace', '@fleet/work-execution', 'test', 'src/one.ts'], []],
+    ];
+    for (const [label, argv, files] of cases) {
+      expect(workspaceTestFiles(argv), label).toEqual(files);
+    }
+    // Every test extension names a test file, in both spellings.
+    for (const extension of ['ts', 'tsx', 'mts', 'cts', 'js', 'jsx', 'mjs', 'cjs']) {
+      expect(workspaceTestFiles(['yarn', 'workspace', '@fleet/work-execution', 'test', 'src/a.test.' + extension])).toEqual([
+        'src/a.test.' + extension,
+      ]);
+      expect(workspaceTestFiles(['yarn', 'workspace', '@fleet/work-execution', 'test', 'src/a.spec.' + extension])).toEqual([
+        'src/a.spec.' + extension,
+      ]);
+    }
+  });
+
+  it('refuses a workspace test command that names its file by the repository path and names the working path', () => {
+    const spec = specOf([
+      ['yarn', 'workspace', '@fleet/work-execution', 'test', 'packages/work-execution/tests/ci-gate-parity.test.ts'],
+    ]);
+    const result = applyCiGateParity({ acceptanceSpec: spec });
+    expect(result.ok).toBe(false);
+    if (result.ok) {
+      return;
+    }
+    expect(result.reason).toBe(
+      'acceptanceSpec command 1 names a test file by its repository path; use tests/ci-gate-parity.test.ts',
+    );
+    // The same path behind a `./` names the same file.
+    const dotted = applyCiGateParity({
+      acceptanceSpec: specOf([
+        ['yarn', 'workspace', '@fleet/work-execution', 'test', './packages/work-execution/tests/ci-gate-parity.test.ts'],
+      ]),
+    });
+    expect(dotted.ok).toBe(false);
+    if (!dotted.ok) {
+      expect(dotted.reason).toBe(
+        'acceptanceSpec command 1 names a test file by its repository path; use tests/ci-gate-parity.test.ts',
+      );
+    }
+  });
+
+  it('finds a repository path behind other files and options', () => {
+    const spec = specOf([
+      ['node', '--eval', 'process.exit(0)'],
+      [
+        'yarn', 'workspace', '@fleet/work-execution', 'test',
+        '--run', 'tests/one.test.ts', 'packages/work-execution/tests/two.test.ts',
+      ],
+    ]);
+    const result = applyCiGateParity({ acceptanceSpec: spec });
+    expect(result.ok).toBe(false);
+    if (result.ok) {
+      return;
+    }
+    expect(result.reason).toBe(
+      'acceptanceSpec command 2 names a test file by its repository path; use tests/two.test.ts',
+    );
+  });
+
+  it('accepts a path inside the package, a bare file name and a whole-package test', () => {
+    const spec = specOf([
+      ['yarn', 'workspace', '@fleet/work-execution', 'test', 'tests/ci-gate-parity.test.ts'],
+      ['yarn', 'workspace', '@fleet/work-execution', 'test', 'ci-gate-parity.test.ts'],
+      ['yarn', 'workspace', '@fleet/work-execution', 'test'],
+    ]);
+    const result = applyCiGateParity({ acceptanceSpec: spec });
+    expect(result.ok).toBe(true);
+  });
+
+  it('accepts a folder named packages inside a package', () => {
+    // The repository path is recognised at the start of the path, so a folder
+    // named `packages` inside the package is a path inside the package.
+    const spec = specOf([
+      ['yarn', 'workspace', '@fleet/work-execution', 'test', 'src/packages/inner/thing.test.ts'],
+    ]);
+    const result = applyCiGateParity({ acceptanceSpec: spec });
+    expect(result.ok).toBe(true);
+  });
+
+  it('keeps the reason of an invalid spec', () => {
+    const result = applyCiGateParity({
+      acceptanceSpec: {
+        commitRequired: true,
+        diffCheck: true,
+        commands: [
+          { argv: ['yarn', 'workspace', '@fleet/work-execution', 'test', 'packages/work-execution/tests/one.test.ts'] },
+          { argv: ['bash', '-c', 'echo hi'] },
+        ],
+      },
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) {
+      return;
+    }
+    expect(result.reason).toContain('must not run a shell');
+  });
+
+  it('still reads a frozen spec that names a repository path', () => {
+    const argv = ['yarn', 'workspace', '@fleet/work-execution', 'test', 'packages/work-execution/tests/one.test.ts'];
+    const created = AcceptanceSpec.create(specOf([argv]));
+    expect(created.success).toBe(true);
+    expect(created.value?.getCommands()[0]?.argv).toEqual(argv);
+  });
+
+  it('ends the reason after its fixed words when the path is too long to name', () => {
+    const longPath = 'packages/work-execution/' + 'a'.repeat(200) + '.test.ts';
+    const result = applyCiGateParity({
+      acceptanceSpec: specOf([['yarn', 'workspace', '@fleet/work-execution', 'test', longPath]]),
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) {
+      return;
+    }
+    expect(result.reason).toBe('acceptanceSpec command 1 names a test file by its repository path');
   });
 });
 

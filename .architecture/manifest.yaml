@@ -505,6 +505,8 @@ bounded_contexts:
           - DriverTakeoverPreflightUseCase
           - SettleMergeQueueUseCase
           - RunPeriodicForgeSyncUseCase
+          - EvaluateStopWhenUseCase
+          - SyncWatchLogsUseCase
         ports:
           in:
             - RegisterWorkOrderPort
@@ -629,6 +631,7 @@ bounded_contexts:
             - RunConductorPassPort
             - StartLaneRunPort
             - SyncPlanDecisionsPort
+            - SyncWatchLogsPort
           out:
             - WorkOrderRepositoryPort
             - DrainFactsPort
@@ -1133,6 +1136,7 @@ bounded_contexts:
       RunHealthLogPort: "Append, read and prune the per-run log of run-health samples; corrupt lines are skipped and counted, and every refusal is typed and echoes no input."
       SeatProbePort: "Run one trivial session on a seat key's own host and stop it at once; only a started session with a confirmed stop proves the seat answers, and it never rejects."
       StallAttentionPort: "Raise, clear and list one stall attention item per stalled run through operator coordination; a repeat refreshes the open item, a failure is a value, and the item grants and blocks nothing."
+      SyncWatchLogsPort: "Copy the new output of at most four running lanes into their watch logs, best effort and redacted before it is written; one call at a time, a failure is counted and never thrown, and the result holds counters only."
       WatchLogSourcePort: "Read the new bytes and the size of one lane session's output file on the lane host; a missing file is none and any other failure is unavailable with a fixed reason."
       WatchLogWriterPort: "Append to, measure and remove the append-only watch log of one lane run; it is never truncated or replaced, and a refusal carries a fixed reason only."
     adapter_bindings:
@@ -1443,10 +1447,10 @@ bounded_contexts:
         entities: [EvidenceAssessment, VerificationReceipt, ReviewReceipt, FindingDisposition]
         value_objects: [AssessmentState, EvidenceResult, FindingState, AcceptanceReceipt, EvidenceScope, ReceiptSubjectKind]
       application:
-        use_cases: [RequestVerificationUseCase, RequestIndependentReviewUseCase, RecordVerificationReceiptUseCase, RecordReviewReceiptUseCase, RecordFindingDispositionUseCase, RecordReviewSupersessionUseCase, AssessHeadAcceptanceUseCase, InspectAcceptanceEvidenceUseCase, InspectHeadCiStateUseCase, OpenEvidenceAssessmentUseCase, ClassifyFindingCausesUseCase]
+        use_cases: [RequestVerificationUseCase, RequestIndependentReviewUseCase, RecordVerificationReceiptUseCase, RecordReviewReceiptUseCase, RecordFindingDispositionUseCase, RecordReviewSupersessionUseCase, AssessHeadAcceptanceUseCase, InspectAcceptanceEvidenceUseCase, InspectHeadCiStateUseCase, OpenEvidenceAssessmentUseCase, ClassifyFindingCausesUseCase, RunMutationProofUseCase]
         ports:
           in: [RequestVerificationPort, RequestIndependentReviewPort, RecordVerificationReceiptPort, RecordReviewReceiptPort, RecordFindingDispositionPort, RecordReviewSupersessionPort, AssessHeadAcceptancePort, InspectAcceptanceEvidencePort, InspectHeadCiStatePort, OpenEvidenceAssessmentPort, ClassifyFindingCausesPort]
-          out: [EvidenceAssessmentRepositoryPort, EvidenceArchivePort, VerificationExecutorPort, ForgeEvidencePort, IndependentReviewPort, OwnerDecisionPort, AttemptOwnerDecisionPort, AttemptDiffFactsPort, CommandExecutorPort, EvidenceSeatPolicyPort]
+          out: [EvidenceAssessmentRepositoryPort, EvidenceArchivePort, VerificationExecutorPort, ForgeEvidencePort, IndependentReviewPort, OwnerDecisionPort, AttemptOwnerDecisionPort, AttemptDiffFactsPort, CommandExecutorPort, EvidenceSeatPolicyPort, MutationProofPort]
       infrastructure:
         adapters: [EvidenceAssessmentRepositoryAdapter, EvidenceArchiveAdapter, VerificationExecutorAdapter, ForgeEvidenceAdapter, IndependentReviewAdapter, OwnerDecisionAdapter, AttemptOwnerDecisionAdapter, LocalExecutor, SshExecutor, EvidenceSeatPolicyAdapter, ApiReviewTransport, CliReviewTransport, OcmReviewTransport]
     contracts:
@@ -1471,6 +1475,7 @@ bounded_contexts:
       AttemptDiffFactsPort: "Read the bounded changed-line count and repository-relative changed paths of one attempt's candidate head against its recorded base, read-only; an unreadable, over-bound or unrecorded diff is unavailable, never an empty diff."
       CommandExecutorPort: "Run one reviewed argv array without a shell through a local or ssh transport and report its completed outcome, never a launch as completion."
       EvidenceSeatPolicyPort: "Given the installation's seat catalogue and free-seat flag as a structural subset, say whether a reviewer model may be bound; with the flag false a free, unknown or ambiguous reviewer is refused."
+      MutationProofPort: "Read a worktree diff against its base commit, then run the tests on exactly that diff in a private copy, once as it is and once with the source patch reverted; the worktree is only read, and a changed worktree or a patch that does not revert completely is refused."
     adapter_bindings:
       - { adapter: EvidenceAssessmentRepositoryAdapter, implements: EvidenceAssessmentRepositoryPort, integration: local-transactional-store }
       - { adapter: EvidenceArchiveAdapter, implements: EvidenceArchivePort, integration: immutable-artifact-files }

@@ -609,6 +609,13 @@ export interface ConductorPolicy {
   /** C2: how the conductor treats approved work orders that never get a run. */
   readonly workOrders?: ConductorWorkOrdersPolicy;
   /**
+   * Whether the conductor keeps the watch logs of its runs; default off. Nothing acts on it yet; the
+   * conductor revision names the block only while it is on. Remove the key before rolling back to a
+   * build that does not know it: that build refuses the whole installation as invalid because of the
+   * unknown key.
+   */
+  readonly watchLogs?: ConductorWatchLogsPolicy;
+  /**
    * Whether the conductor starts approved work by itself, and within which limits; default off.
    * Nothing acts on it yet; the conductor revision names the block only while it is on. Remove the
    * key before rolling back to a build that does not know it: that build refuses the whole
@@ -642,10 +649,7 @@ export interface ResolvedConductorWorkOrdersPolicy {
   readonly approvedTtlMinutes: number;
 }
 
-/**
- * The v2 `policy.conductor.watchLogs` block as written; absent fields default. The installation
- * file does not accept the key yet, so no file carries the block.
- */
+/** The v2 `policy.conductor.watchLogs` block as written; absent fields default. */
 export interface ConductorWatchLogsPolicy {
   /** Whether the conductor keeps the watch logs of its runs; default false. */
   readonly enabled?: boolean;
@@ -811,12 +815,11 @@ export interface ResolvedConductorPolicy {
   readonly reaper: ResolvedConductorReaperPolicy;
   readonly workOrders: ResolvedConductorWorkOrdersPolicy;
   /**
-   * Whether the conductor keeps the watch logs of its runs (default off); not read yet. Every
-   * resolved policy answers the block, but it is not one of the data fields of the policy: the
-   * installation file does not accept the key yet, and the data of a resolved policy is pinned
-   * field by field by the fixtures that state it.
+   * Whether the conductor keeps the watch logs of its runs (default off); not read yet. Absent
+   * means off: the block is one of the data fields of the policy only while it is on, so a copy of a
+   * policy with the switch off does not have it. Read it as `policy.watchLogs?.enabled === true`.
    */
-  readonly watchLogs: ResolvedConductorWatchLogsPolicy;
+  readonly watchLogs?: ResolvedConductorWatchLogsPolicy;
   /** Whether new starts open automatically for approved work orders (default off); not read yet. */
   readonly autoStart: ResolvedConductorAutoStartPolicy;
 }
@@ -1044,6 +1047,12 @@ export interface MergeDaemonSection {
    * default 2.
    */
   readonly autoResumeMax?: number | (string & {}) | boolean | null;
+  /**
+   * Merge queue settle mode as written. The parser accepts `off` and `live` without a warning
+   * and warns on any other value. The raw value is kept verbatim so a write round-trips the
+   * operator's own text; only an exact `live` resolves to an active settle mode.
+   */
+  readonly settleMergeQueue?: 'off' | 'live' | (string & {});
 }
 
 /** A merge repository policy with every default applied (`resolveMergePolicy`). */
@@ -1094,6 +1103,8 @@ export interface ResolvedMergeDaemonPolicy {
   readonly stallAfterMinutes: number;
   /** PT1b1: the auto-resume budget with the default (2) applied. */
   readonly autoResumeMax: number;
+  /** Present only when the written settle mode is exactly `live`; absent otherwise. */
+  readonly settleMergeQueue?: 'live';
 }
 
 /** The result of `resolveMergePolicy`: the normalized sections at their revision, or a refusal code. */
