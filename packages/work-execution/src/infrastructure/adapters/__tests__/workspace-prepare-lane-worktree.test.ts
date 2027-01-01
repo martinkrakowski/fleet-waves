@@ -10,6 +10,7 @@ import type { AttemptRunnerRecord } from '../../../domain/execution-records.js';
 import type { PrepareLaneWorktreeRequest, ResolveBaseTipRequest } from '../../../application/ports/out/WorkspacePort.out-port.js';
 
 import { physicalPathArgv } from '../ResolvePhysicalPath.helper.js';
+import { CLONE_GIT_CONFIG_PINS } from '../GitClonePinning.helper.js';
 
 const BASE = 'a'.repeat(40);
 const CLONE = '/tmp/fleet-example-clone';
@@ -37,11 +38,7 @@ const defaultRequest: PrepareLaneWorktreeRequest = {
 
 const LOCAL_ENV = ['env', 'GIT_ALLOW_PROTOCOL=none', 'GIT_NO_LAZY_FETCH=1', 'GIT_TERMINAL_PROMPT=0', 'GIT_NO_REPLACE_OBJECTS=1', 'GIT_GRAFT_FILE=/nonexistent/fleet-v2-no-grafts'];
 const REMOTE_ENV = ['env', 'GIT_ALLOW_PROTOCOL=file:https:ssh', 'GIT_NO_LAZY_FETCH=1', 'GIT_TERMINAL_PROMPT=0', 'GIT_NO_REPLACE_OBJECTS=1', 'GIT_GRAFT_FILE=/nonexistent/fleet-v2-no-grafts'];
-const PINS = [
-  '-c', 'core.hooksPath=/dev/null',
-  '-c', 'core.fsmonitor=false',
-  '-c', 'core.sshCommand=ssh',
-];
+const PINS = [...CLONE_GIT_CONFIG_PINS];
 const localGit = (dir: string, ...args: string[]) => [...LOCAL_ENV, 'git', '-C', dir, ...PINS, ...args];
 const remoteGit = (dir: string, ...args: string[]) => [
   ...REMOTE_ENV, 'git', '-C', dir, ...PINS, args[0]!, '--upload-pack=git-upload-pack', ...args.slice(1),

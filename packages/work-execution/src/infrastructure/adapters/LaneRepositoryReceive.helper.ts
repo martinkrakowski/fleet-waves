@@ -24,7 +24,7 @@ import { randomUUID } from 'node:crypto';
 
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { ReceiveLaneCommitRequest, ReplaceLaneCommitRequest } from '../../application/ports/out/LaneRepositoryPort.out-port.js';
-import { CLONE_GIT_CONFIG_PINS, AS_RECORDED_GIT_ENV_VARS, pinnedLocalGitArgv } from './GitClonePinning.helper.js';
+import { CLONE_GIT_CONFIG_PINS, AS_RECORDED_GIT_ENV_VARS, pinnedGitFolderArgv, pinnedLocalGitArgv } from './GitClonePinning.helper.js';
 import { borrowHistory } from './LaneRepositoryCreate.helper.js';
 import {
   LANE_GIT_TIMEOUT_MS,
@@ -109,7 +109,7 @@ async function copyObjects(executor: CommandExecutorPort, limits: LaneReceiveLim
 
 async function nameByContent(executor: CommandExecutorPort, limits: LaneReceiveLimits, copy: string, store: string): Promise<void> {
   const run = await runLimited(
-    executor, limits, ['sh', '-c', RENAME_SCRIPT, 'fleet-rename', copy, store, ...pinnedLocalGitArgv('.', [])], 'objects-read',
+    executor, limits, ['sh', '-c', RENAME_SCRIPT, 'fleet-rename', copy, store, ...pinnedGitFolderArgv('.', [])], 'objects-read',
   );
   if (run.exitCode !== 0) {
     throw notKnown('objects-read-failed');
@@ -139,7 +139,7 @@ async function pushToClone(
 ): Promise<void> {
   const run = await runLimited(executor, limits, [
     'env', 'LC_ALL=C', 'GIT_ALLOW_PROTOCOL=file', 'GIT_NO_LAZY_FETCH=1', 'GIT_TERMINAL_PROMPT=0', ...AS_RECORDED_GIT_ENV_VARS,
-    'git', '-C', store, ...CLONE_GIT_CONFIG_PINS,
+    'git', '-C', store, ...CLONE_GIT_CONFIG_PINS, '--git-dir=.',
     'push', '--porcelain', '--atomic', '--no-verify', '--no-recurse-submodules', '--no-follow-tags', '--no-signed',
     ...moves.map(({ ref, from }) => `--force-with-lease=${ref}:${from ?? ''}`), `--receive-pack=${RECEIVE_PACK}`,
     '--', gitDir, ...moves.map(({ ref, to }) => `${to}:${ref}`),
@@ -187,7 +187,7 @@ async function withLaneObjects(
     await copyObjects(executor, limits, lane.path, copy);
     await nameByContent(executor, limits, copy, store);
     // Asked before anything is borrowed, so a commit that only the clone has is not taken for the lane's.
-    const type = await objectType(executor, store, commit, 'commit');
+    const type = await objectType(executor, store, commit, 'commit', pinnedGitFolderArgv);
     if (type !== 'commit') {
       throw refuse(type === null ? 'commit-missing' : 'not-a-commit');
     }
@@ -218,7 +218,7 @@ export async function receiveLaneCommit(
   }
   const clone = await readCloneFolders(executor, clonePath);
   await withLaneObjects(executor, limits, lane, clone, commit, async (store) => {
-    await checkHistory(executor, limits, store, request, tip);
+    await checkHistory(executor, limits, store, request, tip, pinnedGitFolderArgv);
     await pushToClone(executor, limits, store, clone.gitDir, [{ ref: branchRef, from: tip, to: commit }]);
   });
   if ((await readLaneRefs(executor, request, lane.path)).tip !== commit) {
@@ -243,7 +243,7 @@ export async function receiveLaneCommitAs(
   const lane = await physicalLanePath(executor, request);
   const clone = await readCloneFolders(executor, request.clonePath);
   await withLaneObjects(executor, limits, lane, clone, commit, async (store) => {
-    await checkHistory(executor, limits, store, request);
+    await checkHistory(executor, limits, store, request, undefined, pinnedGitFolderArgv);
     await pushToClone(executor, limits, store, clone.gitDir, [{ ref, from: undefined, to: commit }]);
   });
 }
@@ -309,7 +309,7 @@ export async function replaceLaneCommit(
   } else {
     const clone = await readCloneFolders(executor, clonePath);
     await withLaneObjects(executor, limits, lane, clone, commit, async (store) => {
-      await checkHistory(executor, limits, store, { baseCommit: newBaseCommit, commit });
+      await checkHistory(executor, limits, store, { baseCommit: newBaseCommit, commit }, undefined, pinnedGitFolderArgv);
       if (!archived) {
         // The zero id: only a ref that is not there yet is made. The read after it decides.
         await answered(

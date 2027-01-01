@@ -27,7 +27,6 @@ import type {
   CommandRunOptions,
   CommandRunResult,
 } from '../../application/ports/out/CommandExecutorPort.out-port.js';
-import { CLEANUP_SH } from './BaseTestRun.helper.js';
 import { readGateSlotCapacity } from './GateSlotBudget.helper.js';
 import {
   CLONE_GIT_CONFIG_PINS,
@@ -37,7 +36,7 @@ import {
   RECORDED_OBJECTS_GIT_ENV_VARS,
 } from './GitClonePinning.helper.js';
 import {
-  ABS_PATH_SH, decodeSuite, isTransportOk, MAX_PROTOCOL_SLACK, MAX_REPORT_BYTES,
+  ABS_PATH_SH, CLEANUP_SH, decodeSuite, isTransportOk, MAX_PROTOCOL_SLACK, MAX_REPORT_BYTES,
   STATE_ROOT_SH, TMP_BASE_SH,
 } from './HostTestProof.helper.js';
 

@@ -63,7 +63,7 @@ function findingsAnswer(state: GhState): string {
                 isResolved: false,
                 path: "src/widget.ts",
                 line: 12,
-                comments: { nodes: [{ body: state.body, author: { __typename: "User" } }] },
+                comments: { nodes: [{ body: state.body, author: { __typename: "User" }, authorAssociation: "OWNER" }] },
               },
             ],
           },

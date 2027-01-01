@@ -23,7 +23,7 @@ export function Banner({
 }: BannerProps) {
   const toneKey = toneClassKey(tone);
   return (
-    <aside
+    <div
       className={
         [
           classes.banner,
@@ -43,6 +43,6 @@ export function Banner({
           {actions != null ? <div className={classes.actions}>{actions}</div> : null}
         </div>
       ) : null}
-    </aside>
+    </div>
   );
 }

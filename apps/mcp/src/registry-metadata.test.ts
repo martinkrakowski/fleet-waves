@@ -105,11 +105,12 @@ describe("registry metadata (MX1; plan §3.3, §3.7, D10, D16)", () => {
     expect(Object.isFrozen(mutating)).toBe(true);
   });
 
-  it("the mutating tools are exactly the owner-ask and context-propose tools; every other tool is read", () => {
+  it("the mutating tools are exactly the owner-ask, context-propose and request tools; every other tool is read", () => {
     for (const tool of registry.tools) {
       if (
         tool.name === "fleet_owner_ask" ||
-        tool.name === "fleet_context_propose"
+        tool.name === "fleet_context_propose" ||
+        tool.name === "fleet_request"
       ) {
         expect(tool.kind).toBe("mutating");
         expect(tool.scope).toBe("message");
@@ -121,7 +122,7 @@ describe("registry metadata (MX1; plan §3.3, §3.7, D10, D16)", () => {
       registry.tools
         .filter((tool) => tool.kind === "mutating")
         .map((tool) => tool.name),
-    ).toEqual(["fleet_owner_ask", "fleet_context_propose"]);
+    ).toEqual(["fleet_owner_ask", "fleet_context_propose", "fleet_request"]);
   });
 
   it("every input schema is a strict object that refuses an extra key", () => {
