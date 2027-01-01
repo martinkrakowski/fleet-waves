@@ -171,7 +171,7 @@ export class ConductorWatchLogs {
   private extraOverlaps = 0;
   private stopped = false;
   private activeReading: { expired: boolean } | null = null;
-  private consecutiveMissing = 0;
+  private consecutiveMissingSteps = 0;
   private readonly cleanRemovals = new Set<string>();
   private openRemoval: Promise<void> | null = null;
   constructor(dependencies: ConductorWatchLogsDependencies) {
@@ -282,13 +282,14 @@ export class ConductorWatchLogs {
   ): Promise<ReadRunsResult> {
     const runs: SyncWatchLogsRun[] = [];
     let missing = 0;
+    const stepCount = { counted: false };
     for (const runId of runIds) {
       if (reading.expired) break;
       const record = await this.runtime.conductor.laneRunRepository.get(runId);
       if (reading.expired) break;
       if (record === null) {
         missing += 1;
-        if (this.noteMissing()) return { outcome: 'skipped' };
+        if (this.noteMissing(stepCount)) return { outcome: 'skipped' };
         continue;
       }
       if (record.parked !== null) continue;
@@ -298,20 +299,27 @@ export class ConductorWatchLogs {
       if (reading.expired) break;
       if (attempt === null) {
         missing += 1;
-        if (this.noteMissing()) return { outcome: 'skipped' };
+        if (this.noteMissing(stepCount)) return { outcome: 'skipped' };
         continue;
       }
       const running = runningRunOf(attempt);
       if (running === null) continue;
       runs.push({ ...running, runId });
     }
-    if (missing === 0) this.consecutiveMissing = 0;
+    if (missing === 0) this.consecutiveMissingSteps = 0;
     return { outcome: 'runs', runs, missing };
   }
-  /** Records a missing record and says whether this step must be skipped. */
-  private noteMissing(): boolean {
-    this.consecutiveMissing += 1;
-    return this.consecutiveMissing <= 3;
+  /**
+   * Records a missing record of this step and says whether the step must be
+   * skipped. The count is of steps, not of records: a read that finds several
+   * missing records counts once, so the threshold needs three such steps and
+   * a single read never reaches it on its own.
+   */
+  private noteMissing(stepCount: { counted: boolean }): boolean {
+    if (stepCount.counted) return false;
+    stepCount.counted = true;
+    this.consecutiveMissingSteps += 1;
+    return this.consecutiveMissingSteps <= 3;
   }
   /** Turns the whole list so the next call starts four runs after this one. */
   private turn(runs: readonly SyncWatchLogsRun[]): readonly SyncWatchLogsRun[] {

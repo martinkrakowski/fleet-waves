@@ -537,6 +537,25 @@ describe('conductor watch logs', () => {
     expect(thresholdSync.syncWatchLogs).toHaveBeenCalledTimes(1);
     expect(thresholdSync.syncWatchLogs.mock.calls[0]![0].runs.map((run) => run.runId)).toEqual([RUN_IDS[1]]);
     expect(JSON.parse(threshold.lines[3]!)).toMatchObject({ watchLogs: { missing: 1 } });
+
+    // A read that finds several missing records counts once, so the threshold needs three steps.
+    const manySync = {
+      syncWatchLogs: vi.fn(async (_request: SyncWatchLogsRequest) => counters()),
+    };
+    const manyRuntime = runtimeWith({
+      get: vi.fn(async (runId) => runId === RUN_IDS[1] || runId === RUN_IDS[2] ? null : runRecord(runId)),
+    });
+    const many = controllerWith(manyRuntime, manySync);
+    for (let index = 0; index < 3; index += 1) {
+      many.controller.start(passOf([RUN_IDS[0]!, RUN_IDS[1]!, RUN_IDS[2]!]));
+      await many.controller.whenIdle();
+    }
+    expect(manySync.syncWatchLogs).not.toHaveBeenCalled();
+    many.controller.start(passOf([RUN_IDS[0]!, RUN_IDS[1]!, RUN_IDS[2]!]));
+    await many.controller.whenIdle();
+    expect(manySync.syncWatchLogs).toHaveBeenCalledTimes(1);
+    expect(manySync.syncWatchLogs.mock.calls[0]![0].runs.map((run) => run.runId)).toEqual([RUN_IDS[0]]);
+    expect(JSON.parse(many.lines[3]!)).toMatchObject({ watchLogs: { missing: 2 } });
   });
   it('gives up a run list that does not settle and starts again on a later pass', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
