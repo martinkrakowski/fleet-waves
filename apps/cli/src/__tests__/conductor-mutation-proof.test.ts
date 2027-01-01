@@ -6,7 +6,7 @@
  */
 
 import {
-  existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -28,6 +28,7 @@ import type { CliIo } from '../index.js';
 const BASE_COMMIT = 'a'.repeat(40);
 const JOB_ID = '00000000-0000-4000-8000-000000000000';
 const OTHER_JOB_ID = '11111111-1111-4111-8111-111111111111';
+const THIRD_JOB_ID = '22222222-2222-4222-8222-222222222222';
 const NOW = Date.parse('2026-12-12T12:00:00.000Z');
 /** The deadline the job folders of this file carry. */
 const DEADLINE = NOW + 6100 * 1000;
@@ -40,9 +41,26 @@ const SOURCE_DIFF = [
 ].join('\n');
 
 const roots: string[] = [];
+/** What a test reached without giving it. The command turns a throw into an answer, so each is also kept here. */
+const strays: string[] = [];
+
+function stray(what: string): never {
+  strays.push(what);
+  throw new Error(`this test gave no ${what}`);
+}
+
+/** The seams of every call: a test that needs a port or an executor gives its own, and none falls back to a real one. */
+const NO_REAL_SEAMS: MutationProofSeams = {
+  now: () => NOW,
+  createPort: () => stray('port'),
+  executor: { run: async (argv) => stray(`executor for ${argv[0]}`) },
+  env: {},
+};
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  expect(strays.splice(0)).toEqual([]);
 });
 
 interface Capture {
@@ -151,7 +169,7 @@ async function call(
     io.io,
     runtime,
     stateDir === undefined ? {} : { stateDir },
-    { now: () => NOW, ...seams },
+    { ...NO_REAL_SEAMS, ...seams },
   );
   return { code, io };
 }
@@ -327,56 +345,28 @@ describe('conductor mutation-proof', () => {
 
   it('refuses wrong flags and values and writes nothing', async () => {
     const stateDir = stateDirOf();
-    const calls: unknown[][] = [];
-    const executor: CommandExecutorPort = {
-      run: async (argv) => {
-        calls.push([...argv]);
-        return { exitCode: 0, signal: null, stdout: '', stderr: '' };
-      },
-    };
-    const startBase = ['start', '--worktree', WORKTREE, '--base', BASE_COMMIT, '--host-name', 'lane'];
+    const { executor, calls } = makeServiceManager();
+    const seams = { executor, env: BUS };
+    const startBase = startFlags();
+    const command = ['--', 'yarn', 'test'];
     const badArgvs: readonly (readonly string[])[] = [
       [], ['run'], ['run', '--job'], ['run', '--job', 'not-a-uuid'], ['run', '--job', JOB_ID, '--extra'],
       ['run', '--job', JOB_ID, '--job', JOB_ID], ['status'], ['status', '--job', '0000000A-0000-4000-8000-000000000000'],
       ['status', '--job', JOB_ID, 'extra'], ['unknown-verb'],
-      // start: missing --, missing command after --, help
-      [...startBase, '--'],
-      [...startBase],
-      ['start', '--help'],
-      // repeated flags
-      [...startBase, '--worktree', WORKTREE, '--', 'yarn', 'test'],
-      // flag without value
-      ['start', '--worktree', WORKTREE, '--base', BASE_COMMIT, '--host-name', '--', 'yarn', 'test'],
-      ['start', '--worktree', '--base', BASE_COMMIT, '--host-name', 'lane', '--', 'yarn', 'test'],
-      // bad work-seconds
-      [...startBase, '--work-seconds', '0', '--', 'yarn', 'test'],
-      [...startBase, '--work-seconds', '1501', '--', 'yarn', 'test'],
-      [...startBase, '--work-seconds', '1.5', '--', 'yarn', 'test'],
-      [...startBase, '--work-seconds', '1e3', '--', 'yarn', 'test'],
-      [...startBase, '--work-seconds', '05', '--', 'yarn', 'test'],
-      [...startBase, '--work-seconds', ' 5', '--', 'yarn', 'test'],
-      // bad worktree
-      ['start', '--worktree', 'relative/path', '--base', BASE_COMMIT, '--host-name', 'lane', '--', 'yarn', 'test'],
-      ['start', '--worktree', '/srv/../x', '--base', BASE_COMMIT, '--host-name', 'lane', '--', 'yarn', 'test'],
-      ['start', '--worktree', '/srv/./x', '--base', BASE_COMMIT, '--host-name', 'lane', '--', 'yarn', 'test'],
-      ['start', '--worktree', '/srv//x', '--base', BASE_COMMIT, '--host-name', 'lane', '--', 'yarn', 'test'],
-      ['start', '--worktree', `/srv/${'a'.repeat(5000)}`, '--base', BASE_COMMIT, '--host-name', 'lane', '--', 'yarn', 'test'],
-      // bad base
-      ['start', '--worktree', WORKTREE, '--base', 'not-a-sha', '--host-name', 'lane', '--', 'yarn', 'test'],
-      ['start', '--worktree', WORKTREE, '--base', 'A'.repeat(40), '--host-name', 'lane', '--', 'yarn', 'test'],
-      // bad host names (usage-error ones)
-      ['start', '--worktree', WORKTREE, '--base', BASE_COMMIT, '--host-name', '-x', '--', 'yarn', 'test'],
-      ['start', '--worktree', WORKTREE, '--base', BASE_COMMIT, '--host-name', '../a', '--', 'yarn', 'test'],
-      ['start', '--worktree', WORKTREE, '--base', BASE_COMMIT, '--host-name', '__proto__', '--', 'yarn', 'test'],
-      // bad command
-      [...startBase, '--', ''],
-      [...startBase, '--', 'yarn', 'te\u0000st'],
-      [...startBase, '--', ...Array.from({ length: 65 }, () => 'a')],
-      [...startBase, '--', 'a'.repeat(64 * 1024 + 1)],
-      [...startBase, '--', '\u0001'.repeat(40_000)],
+      // No separator, nothing after it, help, a repeated flag, a flag without its value, an unknown flag, a word without one.
+      startBase, [...startBase, '--'], ['start', '--help'],
+      ...[['--worktree', WORKTREE], ['--work-seconds'], ['--unknown', '1'], ['extra', '1']].map((more) => [...startBase, ...more, ...command]),
+      // Each required flag without its value, and left out.
+      ...[1, 3, 5].flatMap((at) => [[at + 1], [at, at + 1]].map((gone) => [...startBase.filter((_, index) => !gone.includes(index)), ...command])),
+      ...['0', '1501', '1.5', '1e3', '05', ' 5'].map((seconds) => [...startBase, '--work-seconds', seconds, ...command]),
+      ...['relative/path', '/srv/../x', '/srv/./x', '/srv//x', `/srv/${'a'.repeat(5000)}`].map((path) => [...startFlags(path), ...command]),
+      ...['not-a-sha', 'A'.repeat(40)].map((base) => [...startFlags(WORKTREE, base), ...command]),
+      ...['-x', '../a', '__proto__'].map((host) => [...startFlags(WORKTREE, BASE_COMMIT, host), ...command]),
+      ...[[''], ['yarn', 'te\u0000st'], Array.from({ length: 65 }, () => 'a'), ['a'.repeat(64 * 1024 + 1)], ['\u0001'.repeat(40_000)]]
+        .map((words) => [...startBase, '--', ...words]),
     ];
     for (const argv of badArgvs) {
-      const { code, io } = await call(argv, stateDir, { executor, env: { XDG_RUNTIME_DIR: '/run/user/1' } });
+      const { code, io } = await call(argv, stateDir, seams, installationOf());
       expect(code, `argv ${JSON.stringify(argv)}`).toBe(2);
       expect(io.out, `stdout ${JSON.stringify(argv)}`).toEqual([]);
       expect(io.err.join(''), `stderr ${JSON.stringify(argv)}`).toContain('conductor mutation-proof');
@@ -386,8 +376,7 @@ describe('conductor mutation-proof', () => {
       expect(code, verb).toBe(2);
       expect(io.out).toEqual([]);
     }
-    // start with no state dir
-    const noState = await call([...startBase, '--', 'yarn', 'test'], undefined, { executor, env: { XDG_RUNTIME_DIR: '/run/user/1' } });
+    const noState = await call([...startBase, ...command], undefined, seams, installationOf());
     expect(noState.code).toBe(2);
     expect(noState.io.out).toEqual([]);
     expect(existsSync(join(stateDir, 'mutation-proofs'))).toBe(false);
@@ -564,607 +553,411 @@ describe('conductor mutation-proof', () => {
     });
   });
 
-  // --- start tests ---
-
   interface ServiceCall {
     readonly argv: readonly string[];
-    readonly env: Readonly<Record<string, string>>;
+    readonly env: Readonly<Record<string, string>> | undefined;
     readonly timeoutMs: number | undefined;
     readonly maxBufferBytes: number | undefined;
   }
 
-  interface ServiceManagerOptions {
-    readonly systemdRun?: Partial<CommandRunResult> | ((call: ServiceCall) => Partial<CommandRunResult>);
-    readonly systemctl?: Partial<CommandRunResult> | ((call: ServiceCall) => Partial<CommandRunResult>);
+  /** The environment of a start that needs no more than the address of the service manager. */
+  const BUS = { XDG_RUNTIME_DIR: '/run/user/1' };
+  const REFUSED = { exitCode: 1 };
+  const INACTIVE = shown('inactive', 'fleet-mutation-proof.service');
+
+  /** What `systemctl show` prints of the unit. */
+  function shown(state: string, description: string): Partial<CommandRunResult> {
+    return { stdout: `ActiveState=${state}\nDescription=${description}\n` };
   }
 
-  function makeServiceManager(options: ServiceManagerOptions = {}): {
-    readonly executor: CommandExecutorPort;
-    readonly calls: ServiceCall[];
-  } {
+  /**
+   * A stand-in service manager: it accepts one unit and refuses the next one, as the real one does, and keeps every
+   * call. A test may give the answer of either program instead.
+   */
+  function makeServiceManager(
+    systemdRun?: Partial<CommandRunResult>,
+    systemctl?: Partial<CommandRunResult> | (() => Partial<CommandRunResult>),
+  ): { readonly executor: CommandExecutorPort; readonly calls: ServiceCall[] } {
     const calls: ServiceCall[] = [];
-    let activeDescription: string | null = null;
+    let active: string | null = null;
+    const answerTo = (argv: readonly string[]): Partial<CommandRunResult> => {
+      if (argv[0] === 'systemctl') {
+        if (systemctl !== undefined) return typeof systemctl === 'function' ? systemctl() : systemctl;
+        return active === null ? INACTIVE : shown('active', active);
+      }
+      if (argv[0] !== 'systemd-run') return stray(`answer for ${argv[0]}`);
+      if (systemdRun !== undefined) return systemdRun;
+      if (active !== null) return REFUSED;
+      active = descriptionIn(argv);
+      return {};
+    };
     const executor: CommandExecutorPort = {
-      async run(argv, runOptions) {
-        const call: ServiceCall = {
-          argv: [...argv],
-          env: { ...(runOptions?.env ?? {}) },
-          timeoutMs: runOptions?.timeoutMs,
-          maxBufferBytes: runOptions?.maxBufferBytes,
-        };
-        calls.push(call);
-        const cmd = argv[0];
-        if (cmd === 'systemd-run') {
-          const descArg = argv.find((a) => a.startsWith('--description='));
-          const desc = descArg ? descArg.slice('--description='.length) : '';
-          const override = typeof options.systemdRun === 'function' ? options.systemdRun(call) : options.systemdRun;
-          if (override) return { exitCode: 1, signal: null, stdout: '', stderr: '', ...override };
-          if (activeDescription === null) {
-            activeDescription = desc;
-            return { exitCode: 0, signal: null, stdout: '', stderr: '' };
-          }
-          return { exitCode: 1, signal: null, stdout: 'already running', stderr: '' };
-        }
-        if (cmd === 'systemctl') {
-          const override = typeof options.systemctl === 'function' ? options.systemctl(call) : options.systemctl;
-          if (override) return { exitCode: 0, signal: null, stdout: '', stderr: '', ...override };
-          if (activeDescription === null) {
-            return { exitCode: 0, signal: null, stdout: 'ActiveState=inactive\nDescription=fleet-mutation-proof.service\n', stderr: '' };
-          }
-          return { exitCode: 0, signal: null, stdout: `ActiveState=active\nDescription=${activeDescription}\n`, stderr: '' };
-        }
-        return { exitCode: 1, signal: null, stdout: '', stderr: 'unexpected' };
+      run: async (argv, options) => {
+        calls.push({ argv: [...argv], env: options?.env, timeoutMs: options?.timeoutMs, maxBufferBytes: options?.maxBufferBytes });
+        return { exitCode: 0, signal: null, stdout: '', stderr: '', ...answerTo(argv) };
       },
     };
     return { executor, calls };
   }
 
-  function installationOf(host: Record<string, unknown> = {}): Pick<FleetCliRuntime, 'installation'> {
-    return {
-      installation: {
-        hosts: {
-          lane: {
-            transport: 'local',
-            worktreeRoot: '/srv/worktrees',
-            roles: ['lane-runner'],
-            runner: {
-              kind: 'opencode',
-              port: 4096,
-              gateSlot: { path: SLOT_PATH, slots: 8, cacheRoot: '/var/cache/fleet' },
-            },
-            ...host,
-          },
-        },
-      } as unknown as FleetCliRuntime['installation'],
+  /** The description a launch gives its unit. */
+  function descriptionIn(argv: readonly string[] = []): string {
+    return argv.find((arg) => arg.startsWith('--description='))?.slice('--description='.length) ?? '';
+  }
+
+  /** An installation with the given hosts. */
+  function hostsOf(hosts: unknown): Pick<FleetCliRuntime, 'installation'> {
+    return { installation: { hosts } as unknown as FleetCliRuntime['installation'] };
+  }
+
+  /** An installation with the host `lane`: local and usable, unless the test says otherwise. */
+  function installationOf(
+    host: Record<string, unknown> = {},
+    gateSlot: unknown = { path: SLOT_PATH, slots: 8, cacheRoot: '/var/cache/fleet' },
+  ): Pick<FleetCliRuntime, 'installation'> {
+    const runner = { kind: 'opencode', port: 4096, gateSlot };
+    return hostsOf({ lane: { transport: 'local', worktreeRoot: '/srv/worktrees', roles: ['lane-runner'], runner, ...host } });
+  }
+
+  function startFlags(worktree = WORKTREE, base = BASE_COMMIT, hostName = 'lane'): string[] {
+    return ['start', '--worktree', worktree, '--base', base, '--host-name', hostName];
+  }
+
+  /** The whole argv of a launch. */
+  function launchArgv(stateDir: string, limit: number, names: readonly string[]): string[] {
+    return [
+      'systemd-run', '--user', '--collect', '--quiet', '--expand-environment=no', '--unit=fleet-mutation-proof',
+      `--description=fleet-mutation-proof:${JOB_ID}`, '--property=KillMode=control-group', `--property=RuntimeMaxSec=${limit}`,
+      '--property=MemoryMax=12G', '--property=MemorySwapMax=0', '--property=TasksMax=1024',
+      ...names.map((name) => `--setenv=${name}`), '--', process.execPath, fileURLToPath(new URL('../bin.js', import.meta.url)),
+      '--state-dir', stateDir, 'conductor', 'mutation-proof', 'run', '--job', JOB_ID,
+    ];
+  }
+
+  interface StartOptions {
+    readonly jobId?: string;
+    readonly runtime?: Pick<FleetCliRuntime, 'installation'>;
+    readonly argv?: readonly string[];
+    readonly seams?: MutationProofSeams;
+    /** The seconds the service may take. */
+    readonly limit?: number;
+    /** Whether the answer names the job. */
+    readonly named?: boolean;
+  }
+
+  /** Starts a proof and expects the whole text it prints and its exit code. */
+  async function expectStart(
+    stateDir: string,
+    outcome: string,
+    executor: CommandExecutorPort = makeServiceManager().executor,
+    { jobId = JOB_ID, runtime = installationOf(), argv = [...startFlags(), '--', 'yarn', 'test'], seams, limit = 6100, named = true }: StartOptions = {},
+  ): Promise<void> {
+    const { code, io } = await call(argv, stateDir, { executor, env: BUS, newJobId: () => jobId, ...seams }, runtime);
+    const expected = {
+      outcome, mode: 'shadow', measurementOnly: true, ...(named ? { jobId } : {}),
+      ...(outcome === 'started' ? { deadlineAtIso: new Date(NOW + limit * 1000).toISOString() } : {}),
     };
+    expect([io.out.map((text) => JSON.parse(text) as unknown), io.err]).toEqual([[expected], []]);
+    expect(code).toBe(outcome === 'started' ? 0 : 1);
   }
 
-  function sshInstallation(alias?: string, roleAlias?: string): Pick<FleetCliRuntime, 'installation'> {
-    const host: Record<string, unknown> = {
-      transport: 'ssh',
-      worktreeRoot: '/srv/worktrees',
-      roles: ['lane-runner'],
-      runner: { kind: 'opencode', port: 4096, gateSlot: { path: SLOT_PATH, slots: 8 } },
-    };
-    if (alias !== undefined) host.sshAlias = alias;
-    if (roleAlias !== undefined) host.roleAliases = { 'lane-runner': roleAlias };
-    return { installation: { hosts: { lane: host } } as unknown as FleetCliRuntime['installation'] };
+  /** Everything in a folder: its names, and the text of its files. */
+  function contentOf(folder: string): readonly (readonly [string, string | null])[] {
+    return readdirSync(folder, { recursive: true }).map(String).sort()
+      .map((name) => [name, statSync(join(folder, name)).isFile() ? readFileSync(join(folder, name), 'utf8') : null] as const);
   }
 
-  function startArgv(overrides: readonly string[] = [], workSeconds?: number): string[] {
-    const args = ['start', '--worktree', WORKTREE, '--base', BASE_COMMIT, '--host-name', 'lane'];
-    if (workSeconds !== undefined) args.push('--work-seconds', String(workSeconds));
-    args.push('--', ...overrides.length ? overrides : ['yarn', 'test']);
-    return args;
+  /** One more start with no unit active: a job of its own, and every older folder keeps its exact files. */
+  async function expectOneMoreStart(stateDir: string): Promise<void> {
+    const root = join(stateDir, 'mutation-proofs');
+    const before = contentOf(root);
+    expect(before).not.toEqual([]);
+    await expectStart(stateDir, 'started', undefined, { jobId: THIRD_JOB_ID });
+    expect(contentOf(root).filter(([name]) => !name.startsWith(THIRD_JOB_ID))).toEqual(before);
+    expect(listFiles(jobFolderOf(stateDir, THIRD_JOB_ID))).toEqual(['request.json']);
   }
 
-  async function callStart(
-    stateDir: string | undefined,
-    seams: MutationProofSeams = {},
-    runtime: Pick<FleetCliRuntime, 'installation'> = installationOf(),
-    argv: readonly string[] = startArgv(),
-  ): Promise<{ code: number; io: Capture }> {
-    return call(argv, stateDir, seams, runtime);
+  /** Expects a job that holds its request only: waiting before its deadline, lost after it. */
+  async function expectLeftToBeLost(stateDir: string): Promise<void> {
+    expect(listFiles(jobFolderOf(stateDir))).toEqual(['request.json']);
+    await expectStatus(stateDir, EARLY, 'starting', 0);
+    await expectStatus(stateDir, LATE, 'lost', 1);
   }
 
-  function expectNoSecrets(text: string): void {
-    for (const hidden of [WORKTREE, BASE_COMMIT, 'lane-alias', 'yarn', SLOT_PATH, 'SECRET_VALUE', 'TOKEN_VALUE', 'LANG_VALUE', 'HOME_VALUE', 'PATH_VALUE', 'SSH_VALUE', 'DBUS_VALUE', 'XDG_VALUE']) {
-      expect(text).not.toContain(hidden);
-    }
+  /** Runs the job with the port of this file, as the service does, and expects its measurement. */
+  async function expectServiceCompletes(stateDir: string): Promise<void> {
+    expect(listFiles(jobFolderOf(stateDir))).toEqual(['request.json']);
+    const { io, ports } = await runOf(stateDir, EARLY);
+    expect(answerOf(io)).toMatchObject({ outcome: 'completed', jobId: JOB_ID, verdict: 'proves' });
+    expect(ports).toHaveLength(1);
+    await expectStatus(stateDir, EARLY, 'completed', 0);
   }
 
   it('starts one bounded background service and returns at once', async () => {
     const stateDir = stateDirOf();
-    const sm = makeServiceManager();
-    const { code, io } = await callStart(stateDir, { executor: sm.executor, env: { XDG_RUNTIME_DIR: '/run/user/1' }, newJobId: () => JOB_ID });
-    expect(code).toBe(0);
-    const answer = answerOf(io);
-    expect(answer).toEqual({
-      outcome: 'started',
-      mode: 'shadow',
-      measurementOnly: true,
-      jobId: JOB_ID,
-      deadlineAtIso: new Date(NOW + 6100 * 1000).toISOString(),
-    });
-    expect(sm.calls).toHaveLength(1);
-    const call0 = sm.calls[0] as ServiceCall;
-    expect(call0.argv).toEqual([
-      'systemd-run', '--user', '--collect', '--quiet', '--expand-environment=no',
-      '--unit=fleet-mutation-proof',
-      `--description=fleet-mutation-proof:${JOB_ID}`,
-      '--property=KillMode=control-group',
-      '--property=RuntimeMaxSec=6100',
-      '--property=MemoryMax=12G',
-      '--property=MemorySwapMax=0',
-      '--property=TasksMax=1024',
-      '--setenv=XDG_RUNTIME_DIR',
-      '--',
-      process.execPath,
-      fileURLToPath(new URL('../bin.js', import.meta.url)),
-      '--state-dir',
-      stateDir,
-      'conductor',
-      'mutation-proof',
-      'run',
-      '--job',
-      JOB_ID,
-    ]);
-    for (const prop of ['--property=KillMode=control-group', '--property=RuntimeMaxSec=6100', '--property=MemoryMax=12G', '--property=MemorySwapMax=0', '--property=TasksMax=1024']) {
-      expect(call0.argv).toContain(prop);
-    }
-    const folder = jobFolderOf(stateDir, JOB_ID);
-    expect(statSync(folder).mode & 0o777).toBe(0o700);
-    expect(listFiles(folder)).toEqual(['request.json']);
-    await expectStatus(stateDir, NOW + 1000, 'starting', 0, JOB_ID);
-    await expectStatus(stateDir, NOW + 6100 * 1000 + 1, 'lost', 1, JOB_ID);
+    const manager = makeServiceManager();
+    await expectStart(stateDir, 'started', manager.executor);
+    expect(manager.calls.map(({ argv }) => argv)).toEqual([launchArgv(stateDir, 6100, ['XDG_RUNTIME_DIR'])]);
+    expect(statSync(jobFolderOf(stateDir)).mode & 0o777).toBe(0o700);
+    await expectLeftToBeLost(stateDir);
+    await expectOneMoreStart(stateDir);
 
-    // with --work-seconds 1 the limit is 3102 and the deadline the start plus 3102 s, with the default 6100
-    const stateDir2 = stateDirOf();
-    const sm2 = makeServiceManager();
-    const r2 = await callStart(stateDir2, { executor: sm2.executor, env: { XDG_RUNTIME_DIR: '/run/user/1' }, newJobId: () => JOB_ID, now: () => NOW }, installationOf(), startArgv(['yarn', 'test'], 1));
-    expect(r2.code).toBe(0);
-    const a2 = answerOf(r2.io);
-    expect(a2).toMatchObject({ outcome: 'started', deadlineAtIso: new Date(NOW + 3102 * 1000).toISOString() });
-    const argv2 = (sm2.calls[0] as ServiceCall).argv;
-    expect(argv2).toContain('--property=RuntimeMaxSec=3102');
+    const shortDir = stateDirOf();
+    const short = makeServiceManager();
+    await expectStart(shortDir, 'started', short.executor, { argv: [...startFlags(), '--work-seconds', '1', '--', 'yarn', 'test'], limit: 3102 });
+    expect(short.calls.map(({ argv }) => argv)).toEqual([launchArgv(shortDir, 3102, ['XDG_RUNTIME_DIR'])]);
   });
 
   it('a launch that timed out keeps the folder for a service that began', async () => {
-    // Row 1: timeout, service began
-    {
+    const rows: readonly (readonly [Partial<CommandRunResult>, (stateDir: string) => Promise<void>])[] = [
+      [{ exitCode: null, errorCode: 'timeout' }, expectServiceCompletes],
+      [{ exitCode: null, errorCode: 'timeout' }, expectLeftToBeLost],
+      [{ exitCode: null, errorCode: 'spawn-error' }, expectLeftToBeLost],
+      [{ exitCode: null, signal: 'SIGTERM' }, expectLeftToBeLost],
+    ];
+    for (const [result, expectRest] of rows) {
       const stateDir = stateDirOf();
-      const sm = makeServiceManager({ systemdRun: { exitCode: null, errorCode: 'timeout', signal: null, stdout: '', stderr: '' } });
-      const { code, io } = await callStart(stateDir, { executor: sm.executor, env: { XDG_RUNTIME_DIR: '/run/user/1' }, newJobId: () => JOB_ID });
-      expect(code).toBe(1);
-      expect(answerOf(io)).toMatchObject({ outcome: 'launch-failed', jobId: JOB_ID });
-      expect(sm.calls).toHaveLength(1);
-      expect(listFiles(jobFolderOf(stateDir))).toEqual(['request.json']);
-      const run = await runOf(stateDir, EARLY);
-      expect(answerOf(run.io)).toMatchObject({ outcome: 'completed', jobId: JOB_ID });
-      const status = await statusOf(stateDir, EARLY);
-      expect(answerOf(status.io)).toMatchObject({ outcome: 'completed', jobId: JOB_ID });
-      const filesBefore = listFiles(jobFolderOf(stateDir));
-      const sm2 = makeServiceManager();
-      const more = await callStart(stateDir, { executor: sm2.executor, env: { XDG_RUNTIME_DIR: '/run/user/1' }, newJobId: () => OTHER_JOB_ID, now: () => NOW + 5000 });
-      expect(answerOf(more.io)).toMatchObject({ outcome: 'started', jobId: OTHER_JOB_ID });
-      expect(listFiles(jobFolderOf(stateDir))).toEqual(filesBefore);
-    }
-    // Row 2: timeout, nothing began
-    {
-      const stateDir = stateDirOf();
-      const sm = makeServiceManager({ systemdRun: { exitCode: null, errorCode: 'timeout', signal: null, stdout: '', stderr: '' } });
-      const r = await callStart(stateDir, { executor: sm.executor, env: { XDG_RUNTIME_DIR: '/run/user/1' }, newJobId: () => JOB_ID });
-      expect(answerOf(r.io)).toMatchObject({ outcome: 'launch-failed', jobId: JOB_ID });
-      await expectStatus(stateDir, EARLY, 'starting', 0);
-      await expectStatus(stateDir, LATE, 'lost', 1);
-      const sm2 = makeServiceManager();
-      const more = await callStart(stateDir, { executor: sm2.executor, env: { XDG_RUNTIME_DIR: '/run/user/1' }, newJobId: () => OTHER_JOB_ID, now: () => NOW + 5000 });
-      expect(answerOf(more.io)).toMatchObject({ outcome: 'started', jobId: OTHER_JOB_ID });
-    }
-    // Rows 3 and 4: spawn-error and signal
-    for (const over of [
-      { exitCode: null, errorCode: 'spawn-error' as const, signal: null, stdout: '', stderr: '' },
-      { exitCode: null, signal: 'SIGTERM' as const, stdout: '', stderr: '' },
-    ]) {
-      const stateDir = stateDirOf();
-      const sm = makeServiceManager({ systemdRun: over });
-      const r = await callStart(stateDir, { executor: sm.executor, env: { XDG_RUNTIME_DIR: '/run/user/1' }, newJobId: () => JOB_ID });
-      expect(answerOf(r.io)).toMatchObject({ outcome: 'launch-failed', jobId: JOB_ID });
-      expect(sm.calls).toHaveLength(1);
-      await expectStatus(stateDir, EARLY, 'starting', 0);
-      await expectStatus(stateDir, LATE, 'lost', 1);
-      const sm2 = makeServiceManager();
-      const more = await callStart(stateDir, { executor: sm2.executor, env: { XDG_RUNTIME_DIR: '/run/user/1' }, newJobId: () => OTHER_JOB_ID, now: () => NOW + 5000 });
-      expect(answerOf(more.io)).toMatchObject({ outcome: 'started', jobId: OTHER_JOB_ID });
+      const manager = makeServiceManager(result);
+      await expectStart(stateDir, 'launch-failed', manager.executor);
+      expect(manager.calls).toHaveLength(1);
+      await expectRest(stateDir);
+      await expectOneMoreStart(stateDir);
     }
   });
 
-  it('a refused launch without an active service keeps a job that becomes lost', async () => {
-    const rows: Array<{ name: string; sm: ReturnType<typeof makeServiceManager> }> = [
-      { name: 'inactive', sm: makeServiceManager({ systemdRun: { exitCode: 1, signal: null, stdout: '', stderr: '' }, systemctl: { exitCode: 0, stdout: 'ActiveState=inactive\nDescription=fleet-mutation-proof.service\n', signal: null, stderr: '' } }) },
-      { name: 'failed', sm: makeServiceManager({ systemdRun: { exitCode: 1, signal: null, stdout: '', stderr: '' }, systemctl: { exitCode: 0, stdout: 'ActiveState=failed\nDescription=fleet-mutation-proof.service\n', signal: null, stderr: '' } }) },
-      { name: 'deactivating', sm: makeServiceManager({ systemdRun: { exitCode: 1, signal: null, stdout: '', stderr: '' }, systemctl: { exitCode: 0, stdout: 'ActiveState=deactivating\nDescription=fleet-mutation-proof.service\n', signal: null, stderr: '' } }) },
-      { name: 'other-ended', sm: makeServiceManager({ systemdRun: { exitCode: 1, signal: null, stdout: '', stderr: '' }, systemctl: { exitCode: 0, stdout: 'ActiveState=inactive\nDescription=fleet-mutation-proof:other\n', signal: null, stderr: '' } }) },
-      { name: 'systemctl-exit1', sm: makeServiceManager({ systemdRun: { exitCode: 1, signal: null, stdout: '', stderr: '' }, systemctl: { exitCode: 1, stdout: '', signal: null, stderr: '' } }) },
-      { name: 'systemctl-timeout', sm: makeServiceManager({ systemdRun: { exitCode: 1, signal: null, stdout: '', stderr: '' }, systemctl: { exitCode: null, errorCode: 'timeout', stdout: '', signal: null, stderr: '' } }) },
-      { name: 'hostile-empty', sm: makeServiceManager({ systemdRun: { exitCode: 1, signal: null, stdout: '', stderr: '' }, systemctl: { exitCode: 0, stdout: '', signal: null, stderr: '' } }) },
-      { name: 'hostile-no-desc', sm: makeServiceManager({ systemdRun: { exitCode: 1, signal: null, stdout: '', stderr: '' }, systemctl: { exitCode: 0, stdout: 'ActiveState=active\n', signal: null, stderr: '' } }) },
-      { name: 'hostile-no-active', sm: makeServiceManager({ systemdRun: { exitCode: 1, signal: null, stdout: '', stderr: '' }, systemctl: { exitCode: 0, stdout: 'Description=something\n', signal: null, stderr: '' } }) },
-      { name: 'hostile-dup', sm: makeServiceManager({ systemdRun: { exitCode: 1, signal: null, stdout: '', stderr: '' }, systemctl: { exitCode: 0, stdout: 'ActiveState=active\nDescription=x\nActiveState=active\n', signal: null, stderr: '' } }) },
-      { name: 'hostile-activex', sm: makeServiceManager({ systemdRun: { exitCode: 1, signal: null, stdout: '', stderr: '' }, systemctl: { exitCode: 0, stdout: 'ActiveState=activex\nDescription=fleet-mutation-proof:other\n', signal: null, stderr: '' } }) },
-    ];
-    for (const row of rows) {
-      const stateDir = stateDirOf();
-      const { code, io } = await callStart(stateDir, { executor: row.sm.executor, env: { XDG_RUNTIME_DIR: '/run/user/1' }, newJobId: () => JOB_ID });
-      expect(code, row.name).toBe(1);
-      expect(answerOf(io), row.name).toMatchObject({ outcome: 'launch-failed', jobId: JOB_ID });
-      expect(listFiles(jobFolderOf(stateDir)), row.name).toEqual(['request.json']);
-      await expectStatus(stateDir, EARLY, 'starting', 0);
-      await expectStatus(stateDir, LATE, 'lost', 1);
-      const sm2 = makeServiceManager();
-      const more = await callStart(stateDir, { executor: sm2.executor, env: { XDG_RUNTIME_DIR: '/run/user/1' }, newJobId: () => OTHER_JOB_ID, now: () => NOW + 5000 });
-      expect(answerOf(more.io), row.name).toMatchObject({ outcome: 'started', jobId: OTHER_JOB_ID });
-    }
+  it.each<[string, Partial<CommandRunResult>]>([
+    ['inactive', INACTIVE],
+    ['failed', shown('failed', 'fleet-mutation-proof.service')],
+    ['deactivating', shown('deactivating', 'fleet-mutation-proof.service')],
+    ['another proof that has ended', shown('inactive', `fleet-mutation-proof:${OTHER_JOB_ID}`)],
+    ['an exit code of 1', { exitCode: 1 }],
+    ['no answer in time', { exitCode: null, errorCode: 'timeout' }],
+    ['nothing', { stdout: '' }],
+    ['no description', { stdout: 'ActiveState=active\n' }],
+    ['no state', { stdout: 'Description=something\n' }],
+    ['a state given twice', { stdout: 'ActiveState=active\nDescription=x\nActiveState=active\n' }],
+    ['a description given twice', { stdout: 'ActiveState=active\nDescription=x\nDescription=x\n' }],
+    ['an unknown state', shown('activex', `fleet-mutation-proof:${OTHER_JOB_ID}`)],
+  ])('a refused launch without an active service keeps a job that becomes lost: %s', async (_name, answer) => {
+    const stateDir = stateDirOf();
+    const manager = makeServiceManager(REFUSED, answer);
+    await expectStart(stateDir, 'launch-failed', manager.executor);
+    expect(manager.calls).toHaveLength(2);
+    await expectLeftToBeLost(stateDir);
+    await expectOneMoreStart(stateDir);
   });
 
   it('a refusal after the own service began keeps its folder', async () => {
     const stateDir = stateDirOf();
-    const sm = makeServiceManager();
-    const first = await callStart(stateDir, { executor: sm.executor, env: { XDG_RUNTIME_DIR: '/run/user/1' }, newJobId: () => JOB_ID });
-    expect(answerOf(first.io)).toMatchObject({ outcome: 'started', jobId: JOB_ID });
-
-    const sm2 = makeServiceManager({
-      systemdRun: { exitCode: 1, signal: null, stdout: '', stderr: '' },
-      systemctl: { exitCode: 0, stdout: `ActiveState=active\nDescription=fleet-mutation-proof:${OTHER_JOB_ID}\n`, signal: null, stderr: '' },
-    });
-    const { code, io } = await callStart(stateDir, { executor: sm2.executor, env: { XDG_RUNTIME_DIR: '/run/user/1' }, newJobId: () => OTHER_JOB_ID });
-    expect(code).toBe(1);
-    expect(answerOf(io)).toMatchObject({ outcome: 'launch-failed', jobId: OTHER_JOB_ID });
-    expect(listFiles(jobFolderOf(stateDir, OTHER_JOB_ID))).toEqual(['request.json']);
-
-    const runOther = await call(['run', '--job', OTHER_JOB_ID], stateDir);
-    expect(answerOf(runOther.io)).toMatchObject({ outcome: 'completed', jobId: OTHER_JOB_ID });
+    const manager = makeServiceManager(REFUSED, () => shown('active', descriptionIn(manager.calls[0]?.argv)));
+    await expectStart(stateDir, 'launch-failed', manager.executor);
+    expect(manager.calls).toHaveLength(2);
+    await expectServiceCompletes(stateDir);
+    await expectOneMoreStart(stateDir);
   });
 
-  it('refuses a second proof while one is active', async () => {
-    for (const activeState of ['active', 'activating']) {
-      const stateDir = stateDirOf();
-      const sm = makeServiceManager();
-      const first = await callStart(stateDir, { executor: sm.executor, env: { XDG_RUNTIME_DIR: '/run/user/1' }, newJobId: () => JOB_ID });
-      expect(answerOf(first.io)).toMatchObject({ outcome: 'started' });
-      const firstFiles = listFiles(jobFolderOf(stateDir));
-      const firstBytes = readFileSync(join(jobFolderOf(stateDir), 'request.json'), 'utf8');
+  it.each(['active', 'activating'])('refuses a second proof while one is %s', async (state) => {
+    const stateDir = stateDirOf();
+    await expectStart(stateDir, 'started');
+    const first = contentOf(join(stateDir, 'mutation-proofs'));
+    const manager = makeServiceManager(REFUSED, shown(state, `fleet-mutation-proof:${JOB_ID}`));
+    await expectStart(stateDir, 'busy', manager.executor, { jobId: OTHER_JOB_ID });
+    expect(contentOf(join(stateDir, 'mutation-proofs'))).toEqual(first);
+    await expectStatus(stateDir, EARLY, 'not-found', 1, OTHER_JOB_ID);
+    await expectOneMoreStart(stateDir);
+  });
 
-      const sm2 = makeServiceManager({
-        systemdRun: { exitCode: 1, signal: null, stdout: '', stderr: '' },
-        systemctl: { exitCode: 0, stdout: `ActiveState=${activeState}\nDescription=fleet-mutation-proof:${JOB_ID}\n`, signal: null, stderr: '' },
-      });
-      const second = await callStart(stateDir, { executor: sm2.executor, env: { XDG_RUNTIME_DIR: '/run/user/1' }, newJobId: () => OTHER_JOB_ID, now: () => NOW + 1000 });
-      expect(second.code).toBe(1);
-      expect(answerOf(second.io)).toMatchObject({ outcome: 'busy', jobId: OTHER_JOB_ID });
-      expect(existsSync(jobFolderOf(stateDir, OTHER_JOB_ID))).toBe(false);
-      expect(listFiles(jobFolderOf(stateDir))).toEqual(firstFiles);
-      expect(readFileSync(join(jobFolderOf(stateDir), 'request.json'), 'utf8')).toBe(firstBytes);
-      const statusSecond = await statusOf(stateDir, EARLY, OTHER_JOB_ID);
-      expect(answerOf(statusSecond.io)).toMatchObject({ outcome: 'not-found', jobId: OTHER_JOB_ID });
-
-      const sm3 = makeServiceManager();
-      const more = await callStart(stateDir, { executor: sm3.executor, env: { XDG_RUNTIME_DIR: '/run/user/1' }, newJobId: () => '22222222-2222-4222-8222-222222222222', now: () => NOW + 2000 });
-      expect(answerOf(more.io)).toMatchObject({ outcome: 'started' });
-    }
+  it.skipIf(process.getuid?.() === 0)('answers busy when its own folder cannot be removed', async () => {
+    const stateDir = stateDirOf();
+    const folder = jobFolderOf(stateDir);
+    const manager = makeServiceManager(REFUSED, () => {
+      // Without the right to write, no entry of the folder can be removed.
+      chmodSync(folder, 0o500);
+      return shown('active', `fleet-mutation-proof:${OTHER_JOB_ID}`);
+    });
+    await expectStart(stateDir, 'busy', manager.executor);
+    chmodSync(folder, 0o700);
+    await expectLeftToBeLost(stateDir);
+    await expectOneMoreStart(stateDir);
   });
 
   it('two starts at once leave one job', async () => {
     const stateDir = stateDirOf();
-    const sm = makeServiceManager();
-    let n = 0;
-    const ids = [JOB_ID, OTHER_JOB_ID];
-    const p1 = callStart(stateDir, { executor: sm.executor, env: { XDG_RUNTIME_DIR: '/run/user/1' }, newJobId: () => ids[n++] as string, now: () => NOW });
-    const p2 = callStart(stateDir, { executor: sm.executor, env: { XDG_RUNTIME_DIR: '/run/user/1' }, newJobId: () => ids[n++] as string, now: () => NOW });
-    const [r1, r2] = await Promise.all([p1, p2]);
-    const outcomes = [answerOf(r1.io).outcome, answerOf(r2.io).outcome].sort();
-    expect(outcomes).toEqual(['busy', 'started']);
-    const started = answerOf(r1.io).outcome === 'started' ? answerOf(r1.io) : answerOf(r2.io);
-    const startedId = started.jobId as string;
-    expect(readdirSync(join(stateDir, 'mutation-proofs'))).toEqual([startedId]);
+    const { executor } = makeServiceManager();
+    const argv = [...startFlags(), '--', 'yarn', 'test'];
+    const answers = (await Promise.all([JOB_ID, OTHER_JOB_ID].map((jobId) =>
+      call(argv, stateDir, { executor, env: BUS, newJobId: () => jobId }, installationOf())))).map(({ io }) => answerOf(io));
+    expect(answers.map(({ outcome }) => outcome).sort()).toEqual(['busy', 'started']);
+    expect(readdirSync(join(stateDir, 'mutation-proofs'))).toEqual([answers.find(({ outcome }) => outcome === 'started')?.['jobId']]);
+    await expectOneMoreStart(stateDir);
   });
 
   it('a folder that cannot take its request starts no service', async () => {
     const stateDir = stateDirOf();
-    const sm = makeServiceManager();
-    const now = () => {
-      // now() is called once after the job folder is created.
-      const folder = jobFolderOf(stateDir, JOB_ID);
-      if (existsSync(folder) && !existsSync(join(folder, 'request.json'))) {
-        mkdirSync(join(folder, 'request.json'));
-      }
+    // The clock is read once, after the job folder is made: a folder in the place of the request makes its write fail.
+    const now = (): number => {
+      mkdirSync(join(jobFolderOf(stateDir), 'request.json'));
       return NOW;
     };
-    const { code, io } = await callStart(stateDir, { executor: sm.executor, env: { XDG_RUNTIME_DIR: '/run/user/1' }, newJobId: () => JOB_ID, now }, installationOf());
-    expect(answerOf(io)).toMatchObject({ outcome: 'state-unwritable', jobId: JOB_ID });
-    expect(code).toBe(1);
-    expect(sm.calls).toHaveLength(0);
-    await expectStatus(stateDir, EARLY, 'state-unreadable', 1);
-    await expectStatus(stateDir, LATE, 'state-unreadable', 1);
-    // one more start
-    const sm2 = makeServiceManager();
-    const more = await callStart(stateDir, { executor: sm2.executor, env: { XDG_RUNTIME_DIR: '/run/user/1' }, newJobId: () => OTHER_JOB_ID, now: () => NOW + 5000 });
-    expect(answerOf(more.io)).toMatchObject({ outcome: 'started', jobId: OTHER_JOB_ID });
+    const manager = makeServiceManager();
+    await expectStart(stateDir, 'state-unwritable', manager.executor, { seams: { now } });
+    expect(manager.calls).toEqual([]);
+    for (const at of [EARLY, LATE]) await expectStatus(stateDir, at, 'state-unreadable', 1);
+    await expectOneMoreStart(stateDir);
   });
 
   it('a start that ended before the launch leaves a job that becomes lost', async () => {
     const stateDir = stateDirOf();
-    const sm: CommandExecutorPort = {
-      async run() {
-        // at this point request.json should exist
-        expect(existsSync(join(jobFolderOf(stateDir), 'request.json'))).toBe(true);
-        throw new Error('boom');
+    const seen: string[][] = [];
+    await expectStart(stateDir, 'launch-failed', {
+      run: async () => {
+        seen.push(listFiles(jobFolderOf(stateDir)));
+        throw new Error('the host said something private');
       },
-    };
-    const { code, io } = await callStart(stateDir, { executor: sm, env: { XDG_RUNTIME_DIR: '/run/user/1' }, newJobId: () => JOB_ID });
-    expect(code).toBe(1);
-    const ans = answerOf(io);
-    expect(ans).toMatchObject({ outcome: 'launch-failed', jobId: JOB_ID });
-    expect(JSON.stringify(ans)).not.toContain('boom');
-    await expectStatus(stateDir, EARLY, 'starting', 0);
-    await expectStatus(stateDir, LATE, 'lost', 1);
-    const sm2 = makeServiceManager();
-    const more = await callStart(stateDir, { executor: sm2.executor, env: { XDG_RUNTIME_DIR: '/run/user/1' }, newJobId: () => OTHER_JOB_ID, now: () => NOW + 5000 });
-    expect(answerOf(more.io)).toMatchObject({ outcome: 'started', jobId: OTHER_JOB_ID });
+    });
+    expect(seen).toEqual([['request.json']]);
+    await expectLeftToBeLost(stateDir);
+    await expectOneMoreStart(stateDir);
   });
 
   it('never reuses a job folder', async () => {
+    const { executor, calls } = makeServiceManager();
     const stateDir = stateDirOf();
-    mkdirSync(join(stateDir, 'mutation-proofs', JOB_ID), { recursive: true });
-    writeFileSync(join(stateDir, 'mutation-proofs', JOB_ID, 'keep.txt'), 'keep');
-    const sm = makeServiceManager();
-    const { code, io } = await callStart(stateDir, { executor: sm.executor, env: { XDG_RUNTIME_DIR: '/run/user/1' }, newJobId: () => JOB_ID });
-    expect(code).toBe(1);
-    expect(answerOf(io)).toMatchObject({ outcome: 'state-unwritable' });
-    expect(answerOf(io)).not.toHaveProperty('jobId');
-    expect(sm.calls).toHaveLength(0);
-    expect(readFileSync(join(stateDir, 'mutation-proofs', JOB_ID, 'keep.txt'), 'utf8')).toBe('keep');
+    mkdirSync(jobFolderOf(stateDir), { recursive: true });
+    writeFileSync(join(jobFolderOf(stateDir), 'keep.txt'), 'keep');
+    await expectStart(stateDir, 'state-unwritable', executor, { named: false });
+    expect(contentOf(jobFolderOf(stateDir))).toEqual([['keep.txt', 'keep']]);
 
-    // same when mutation-proofs is a link to another folder
-    const stateDir2 = stateDirOf();
-    const other = join(stateDir2, 'other');
+    const linkedDir = stateDirOf();
+    const other = join(linkedDir, 'other');
     mkdirSync(other);
-    symlinkSync(other, join(stateDir2, 'mutation-proofs'));
-    const sm2 = makeServiceManager();
-    const r2 = await callStart(stateDir2, { executor: sm2.executor, env: { XDG_RUNTIME_DIR: '/run/user/1' }, newJobId: () => JOB_ID });
-    expect(answerOf(r2.io)).toMatchObject({ outcome: 'state-unwritable' });
-    expect(sm2.calls).toHaveLength(0);
+    symlinkSync(other, join(linkedDir, 'mutation-proofs'));
+    await expectStart(linkedDir, 'state-unwritable', executor, { named: false });
     expect(readdirSync(other)).toEqual([]);
+    expect(calls).toEqual([]);
   });
 
-  it('gives both programs the named environment and no other', async () => {
-    const stateDir = stateDirOf();
-    const sm = makeServiceManager({
-      systemdRun: { exitCode: 1, signal: null, stdout: '', stderr: '' },
-      systemctl: { exitCode: 0, stdout: 'ActiveState=inactive\nDescription=fleet-mutation-proof.service\n', signal: null, stderr: '' },
-    });
-    const env = {
-      PATH: '/usr/bin',
-      HOME: '/home/me',
-      LANG: 'C',
-      SSH_AUTH_SOCK: '/tmp/ssh',
-      XDG_RUNTIME_DIR: '/run/user/1',
-      DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1/bus',
-      FLEET_INSTALLATION_FILE: '/etc/fleet.json',
-      SOME_API_TOKEN: 'secret',
-    };
-    await callStart(stateDir, { executor: sm.executor, env, newJobId: () => JOB_ID });
-    expect(sm.calls).toHaveLength(2);
-    const expected = {
-      PATH: '/usr/bin',
-      HOME: '/home/me',
-      LANG: 'C',
-      SSH_AUTH_SOCK: '/tmp/ssh',
-      XDG_RUNTIME_DIR: '/run/user/1',
-      DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1/bus',
-      FLEET_INSTALLATION_FILE: '/etc/fleet.json',
-    };
-    expect(sm.calls[0]?.env).toEqual(expected);
-    expect(sm.calls[1]?.env).toEqual(expected);
+  /** The seven names a service gets, each with a value that stands nowhere else. */
+  const NAMED_ENV = {
+    PATH: 'PATH_VALUE', HOME: 'HOME_VALUE', LANG: 'LANG_VALUE', SSH_AUTH_SOCK: 'SSH_VALUE', XDG_RUNTIME_DIR: 'XDG_VALUE',
+    DBUS_SESSION_BUS_ADDRESS: 'DBUS_VALUE', FLEET_INSTALLATION_FILE: 'INSTALLATION_VALUE',
+  };
 
-    // with LANG empty and SSH_AUTH_SOCK unset those two are in neither env nor argv
-    const stateDir2 = stateDirOf();
-    const sm2 = makeServiceManager();
-    await callStart(stateDir2, { executor: sm2.executor, env: { PATH: '/usr/bin', HOME: '/home/me', LANG: '', XDG_RUNTIME_DIR: '/run/user/1', DBUS_SESSION_BUS_ADDRESS: 'bus', FLEET_INSTALLATION_FILE: '/f' }, newJobId: () => JOB_ID });
-    const c0 = sm2.calls[0] as ServiceCall;
-    expect(c0.env).toEqual({ PATH: '/usr/bin', HOME: '/home/me', XDG_RUNTIME_DIR: '/run/user/1', DBUS_SESSION_BUS_ADDRESS: 'bus', FLEET_INSTALLATION_FILE: '/f' });
-    expect(c0.argv.join(' ')).not.toContain('--setenv=LANG');
-    expect(c0.argv.join(' ')).not.toContain('--setenv=SSH_AUTH_SOCK');
+  it('gives both programs the named environment and no other', async () => {
+    const both = makeServiceManager(REFUSED, INACTIVE);
+    await expectStart(stateDirOf(), 'launch-failed', both.executor, { seams: { env: { ...NAMED_ENV, SOME_API_TOKEN: 'TOKEN_VALUE' } } });
+    expect(both.calls.map(({ env }) => env)).toEqual([NAMED_ENV, NAMED_ENV]);
+
+    const stateDir = stateDirOf();
+    const set = Object.fromEntries(Object.entries(NAMED_ENV).filter(([name]) => name !== 'LANG' && name !== 'SSH_AUTH_SOCK'));
+    const fewer = makeServiceManager(REFUSED, INACTIVE);
+    await expectStart(stateDir, 'launch-failed', fewer.executor, { seams: { env: { ...set, LANG: '' } } });
+    expect(fewer.calls.map(({ env }) => env)).toEqual([set, set]);
+    expect(fewer.calls[0]?.argv).toEqual(launchArgv(stateDir, 6100, Object.keys(set)));
   });
 
   it('puts no environment value into an argument', async () => {
     const stateDir = stateDirOf();
-    const sm = makeServiceManager();
-    const values = {
-      PATH: 'PATH_VALUE',
-      HOME: 'HOME_VALUE',
-      LANG: 'LANG_VALUE',
-      SSH_AUTH_SOCK: 'SSH_VALUE',
-      XDG_RUNTIME_DIR: 'XDG_VALUE',
-      DBUS_SESSION_BUS_ADDRESS: 'DBUS_VALUE',
-      FLEET_INSTALLATION_FILE: '/tmp/fleet-install.json',
-    };
-    const { code, io } = await callStart(stateDir, { executor: sm.executor, env: values, newJobId: () => JOB_ID });
-    expect(code).toBe(0);
-    for (const call of sm.calls) {
-      for (const arg of call.argv) {
-        if (arg.startsWith('--setenv=')) {
-          expect(arg).toMatch(/^--setenv=[A-Z_]+$/);
-          expect(arg).not.toContain('=' + 'PATH_VALUE');
-        }
-        for (const v of Object.values(values)) {
-          expect(arg).not.toContain(v);
-        }
-        expect(arg).not.toContain(WORKTREE);
-        expect(arg).not.toContain(BASE_COMMIT);
-        expect(arg).not.toContain('lane');
-        expect(arg).not.toContain('yarn');
-      }
-    }
-    const out = io.out.join('') + io.err.join('');
-    expectNoSecrets(out);
+    const manager = makeServiceManager(REFUSED, INACTIVE);
+    // `expectStart` compares the whole of stdout and stderr, and the two lists below are the whole of both arguments.
+    await expectStart(stateDir, 'launch-failed', manager.executor, {
+      runtime: installationOf({ transport: 'ssh', sshAlias: 'ALIAS_VALUE' }),
+      argv: [...startFlags(), '--', 'COMMAND_VALUE', 'TOKEN_VALUE'],
+      seams: { env: { ...NAMED_ENV, SOME_API_TOKEN: 'TOKEN_VALUE' } },
+    });
+    expect(manager.calls.map(({ argv }) => argv)).toEqual([
+      launchArgv(stateDir, 6100, Object.keys(NAMED_ENV)),
+      ['systemctl', '--user', 'show', '-p', 'ActiveState', '-p', 'Description', 'fleet-mutation-proof.service'],
+    ]);
+    // The alias and the command did reach the request.
+    expect(JSON.parse(readFileSync(join(jobFolderOf(stateDir), 'request.json'), 'utf8'))).toMatchObject({
+      host: { sshAlias: 'ALIAS_VALUE' }, testCommand: ['COMMAND_VALUE', 'TOKEN_VALUE'],
+    });
   });
 
   it('finds the service manager through the real executor', async () => {
     const stateDir = stateDirOf();
     const binDir = join(stateDir, 'bin');
     mkdirSync(binDir);
-    const log = join(stateDir, 'log.txt');
-    const runLog = join(stateDir, 'run.env');
-    const ctlLog = join(stateDir, 'ctl.env');
-    const script = (name: string, body: string) => {
-      const p = join(binDir, name);
-      writeFileSync(p, `#!/bin/sh\n${body}\n`, { mode: 0o700 });
-      return p;
-    };
-    script('systemd-run', `printf '%s\\n' "$@" > ${JSON.stringify(log)}; env | sort | sed -n 's/=.*//p' > ${JSON.stringify(runLog)}.names; printf '%s\\n' "\${XDG_RUNTIME_DIR}" > ${JSON.stringify(runLog)}.xdg; printf '%s\\n' "\${DBUS_SESSION_BUS_ADDRESS}" > ${JSON.stringify(runLog)}.dbus; exit 1`);
-    script('systemctl', `printf '%s\\n' "$@" > ${JSON.stringify(log)}.ctl; env | sort | sed -n 's/=.*//p' > ${JSON.stringify(ctlLog)}.names; printf '%s\\n' "\${XDG_RUNTIME_DIR}" > ${JSON.stringify(ctlLog)}.xdg; printf '%s\\n' "\${DBUS_SESSION_BUS_ADDRESS}" > ${JSON.stringify(ctlLog)}.dbus; printf 'ActiveState=active\\nDescription=fleet-mutation-proof:someone-else\\n'`);
-
-    vi.stubEnv('PATH', `${binDir}:${process.env['PATH'] ?? ''}`);
-    vi.stubEnv('XDG_RUNTIME_DIR', 'XDG_VALUE');
-    vi.stubEnv('DBUS_SESSION_BUS_ADDRESS', 'DBUS_VALUE');
-    vi.stubEnv('SOME_API_TOKEN', 'TOKEN_VALUE');
-    vi.stubEnv('HOME', 'HOME_VALUE');
-
-    try {
-      const io = capture();
-      const code = await mutationProofCommand(
-        startArgv(),
-        io.io,
-        installationOf(),
-        { stateDir },
-        { now: () => NOW, newJobId: () => JOB_ID },
-      );
-      expect(code).toBe(1);
-      expect(answerOf(io)).toMatchObject({ outcome: 'busy' });
-      const runNames = readFileSync(`${runLog}.names`, 'utf8');
-      const ctlNames = readFileSync(`${ctlLog}.names`, 'utf8');
-      expect(readFileSync(`${runLog}.xdg`, 'utf8').trim()).toBe('XDG_VALUE');
-      expect(readFileSync(`${runLog}.dbus`, 'utf8').trim()).toBe('DBUS_VALUE');
-      expect(readFileSync(`${ctlLog}.xdg`, 'utf8').trim()).toBe('XDG_VALUE');
-      expect(readFileSync(`${ctlLog}.dbus`, 'utf8').trim()).toBe('DBUS_VALUE');
-      expect(runNames).not.toContain('SOME_API_TOKEN');
-      expect(ctlNames).not.toContain('SOME_API_TOKEN');
-      expect(runNames).toContain('XDG_RUNTIME_DIR');
-      expect(runNames).toContain('DBUS_SESSION_BUS_ADDRESS');
-      expect(ctlNames).toContain('XDG_RUNTIME_DIR');
-      expect(ctlNames).toContain('DBUS_SESSION_BUS_ADDRESS');
-    } finally {
-      vi.unstubAllEnvs();
+    const standIns = { 'systemd-run': 'exit 1', systemctl: "printf 'ActiveState=active\\nDescription=fleet-mutation-proof:someone-else\\n'" };
+    for (const [name, end] of Object.entries(standIns)) {
+      const report = `env | sed -n 's/=.*//p' > "$0.names"\nprintf '%s %s' "$XDG_RUNTIME_DIR" "$DBUS_SESSION_BUS_ADDRESS" > "$0.bus"`;
+      writeFileSync(join(binDir, name), `#!/bin/sh\n${report}\n${end}\n`, { mode: 0o700 });
+    }
+    // The stand-ins come first for this process too, so even a broken build never reaches the real programs.
+    const stubs = { ...NAMED_ENV, PATH: `${binDir}:${process.env['PATH'] ?? ''}`, SOME_API_TOKEN: 'TOKEN_VALUE' };
+    for (const [name, value] of Object.entries(stubs)) vi.stubEnv(name, value);
+    await expectStart(stateDir, 'busy', undefined, { seams: { executor: undefined, env: undefined } });
+    for (const name of Object.keys(standIns)) {
+      expect(readFileSync(join(binDir, `${name}.bus`), 'utf8')).toBe('XDG_VALUE DBUS_VALUE');
+      const names = readFileSync(join(binDir, `${name}.names`), 'utf8').split('\n');
+      expect(names).toEqual(expect.arrayContaining(['XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS']));
+      expect(names).not.toContain('SOME_API_TOKEN');
     }
   });
 
   it('bounds the launch and the question after it', async () => {
-    const stateDir = stateDirOf();
-    const sm = makeServiceManager({
-      systemdRun: { exitCode: 1, signal: null, stdout: '', stderr: '' },
-      systemctl: { exitCode: 0, stdout: 'ActiveState=inactive\nDescription=fleet-mutation-proof.service\n', signal: null, stderr: '' },
-    });
-    await callStart(stateDir, { executor: sm.executor, env: { XDG_RUNTIME_DIR: '/run/user/1' }, newJobId: () => JOB_ID });
-    expect(sm.calls[0]?.timeoutMs).toBe(30_000);
-    expect(sm.calls[1]?.timeoutMs).toBe(10_000);
-    expect(sm.calls[1]?.maxBufferBytes).toBe(65_536);
+    const { executor, calls } = makeServiceManager(REFUSED, INACTIVE);
+    await expectStart(stateDirOf(), 'launch-failed', executor);
+    expect(calls.map(({ timeoutMs }) => timeoutMs)).toEqual([30_000, 10_000]);
+    expect(calls[1]?.maxBufferBytes).toBe(65_536);
   });
 
   it('starts nothing without a service manager address', async () => {
-    for (const xdg of [undefined, '']) {
+    for (const env of [{ PATH: '/usr/bin' }, { PATH: '/usr/bin', XDG_RUNTIME_DIR: '' }]) {
       const stateDir = stateDirOf();
-      const sm = makeServiceManager();
-      const env: Record<string, string> = { PATH: '/usr/bin' };
-      if (xdg !== undefined) env['XDG_RUNTIME_DIR'] = xdg;
-      const { code, io } = await callStart(stateDir, { executor: sm.executor, env, newJobId: () => JOB_ID });
-      expect(code).toBe(1);
-      const ans = answerOf(io);
-      expect(ans).toEqual({ outcome: 'launch-failed', mode: 'shadow', measurementOnly: true });
-      expect(ans).not.toHaveProperty('jobId');
-      expect(sm.calls).toHaveLength(0);
-      expect(existsSync(join(stateDir, 'mutation-proofs'))).toBe(false);
+      const { executor, calls } = makeServiceManager();
+      await expectStart(stateDir, 'launch-failed', executor, { seams: { env }, named: false });
+      expect(calls).toEqual([]);
+      expect(readdirSync(stateDir)).toEqual([]);
     }
   });
 
-  it('refuses a host that is unknown or has no gate slot', async () => {
-    const sm = makeServiceManager();
-    const env = { XDG_RUNTIME_DIR: '/run/user/1' };
-    const cases: Array<{ name: string; runtime: Pick<FleetCliRuntime, 'installation'>; outcome: string }> = [
-      { name: 'no-hosts', runtime: {}, outcome: 'unknown-host' },
-      { name: 'empty-hosts', runtime: { installation: { hosts: {} } as unknown as FleetCliRuntime['installation'] }, outcome: 'unknown-host' },
-      { name: 'missing-host', runtime: { installation: { hosts: { other: { transport: 'local', worktreeRoot: '/w', roles: ['lane-runner'] } } } as unknown as FleetCliRuntime['installation'] }, outcome: 'unknown-host' },
-      { name: 'no-runner', runtime: { installation: { hosts: { lane: { transport: 'local', worktreeRoot: '/w', roles: ['lane-runner'] } } } as unknown as FleetCliRuntime['installation'] }, outcome: 'host-not-usable' },
-      { name: 'no-gateslot', runtime: { installation: { hosts: { lane: { transport: 'local', worktreeRoot: '/w', roles: ['lane-runner'], runner: { kind: 'opencode', port: 1 } } } } as unknown as FleetCliRuntime['installation'] }, outcome: 'host-not-usable' },
-      { name: 'relative-slot', runtime: { installation: { hosts: { lane: { transport: 'local', worktreeRoot: '/w', roles: ['lane-runner'], runner: { kind: 'opencode', port: 1, gateSlot: { path: 'relative', slots: 1 } } } } } as unknown as FleetCliRuntime['installation'] }, outcome: 'host-not-usable' },
-      { name: 'zero-slots', runtime: { installation: { hosts: { lane: { transport: 'local', worktreeRoot: '/w', roles: ['lane-runner'], runner: { kind: 'opencode', port: 1, gateSlot: { path: SLOT_PATH, slots: 0 } } } } } as unknown as FleetCliRuntime['installation'] }, outcome: 'host-not-usable' },
-      { name: '65-slots', runtime: { installation: { hosts: { lane: { transport: 'local', worktreeRoot: '/w', roles: ['lane-runner'], runner: { kind: 'opencode', port: 1, gateSlot: { path: SLOT_PATH, slots: 65 } } } } } as unknown as FleetCliRuntime['installation'] }, outcome: 'host-not-usable' },
-      { name: 'ssh-no-alias', runtime: { installation: { hosts: { lane: { transport: 'ssh', worktreeRoot: '/w', roles: ['lane-runner'], runner: { kind: 'opencode', port: 1, gateSlot: { path: SLOT_PATH, slots: 1 } } } } } as unknown as FleetCliRuntime['installation'] }, outcome: 'host-not-usable' },
-    ];
-    for (const c of cases) {
-      const stateDir = stateDirOf();
-      const { code, io } = await callStart(stateDir, { executor: sm.executor, env, newJobId: () => JOB_ID }, c.runtime);
-      expect(code, c.name).toBe(1);
-      expect(answerOf(io), c.name).toMatchObject({ outcome: c.outcome });
-      expect(existsSync(join(stateDir, 'mutation-proofs')), c.name).toBe(false);
-    }
-    // constructor/toString pass pattern but are unknown-host
-    for (const hostName of ['constructor', 'toString']) {
-      const stateDir = stateDirOf();
-      const { code, io } = await call(startArgv().map((t) => (t === 'lane' ? hostName : t)), stateDir, { executor: sm.executor, env, newJobId: () => JOB_ID }, installationOf());
-      expect(code, hostName).toBe(1);
-      expect(answerOf(io), hostName).toMatchObject({ outcome: 'unknown-host' });
-      expect(existsSync(join(stateDir, 'mutation-proofs')), hostName).toBe(false);
-    }
-    expect(sm.calls).toHaveLength(0);
+  it.each<[string, string, Pick<FleetCliRuntime, 'installation'>, string?]>([
+    ['no installation', 'unknown-host', {}],
+    ['an installation without hosts', 'unknown-host', hostsOf(undefined)],
+    ['no host at all', 'unknown-host', hostsOf({})],
+    ['another host only', 'unknown-host', installationOf(), 'other'],
+    ['constructor', 'unknown-host', installationOf(), 'constructor'],
+    ['toString', 'unknown-host', installationOf(), 'toString'],
+    ['no runner', 'host-not-usable', installationOf({ runner: undefined })],
+    ['no gate slot', 'host-not-usable', installationOf({ runner: { kind: 'opencode', port: 1 } })],
+    ['a relative slot path', 'host-not-usable', installationOf({}, { path: 'relative', slots: 1 })],
+    ['no slots', 'host-not-usable', installationOf({}, { path: SLOT_PATH, slots: 0 })],
+    ['65 slots', 'host-not-usable', installationOf({}, { path: SLOT_PATH, slots: 65 })],
+    ['ssh without an alias', 'host-not-usable', installationOf({ transport: 'ssh' })],
+  ])('refuses a host that is unknown or has no gate slot: %s', async (_name, outcome, runtime, hostName = 'lane') => {
+    const stateDir = stateDirOf();
+    const { executor, calls } = makeServiceManager();
+    const argv = [...startFlags(WORKTREE, BASE_COMMIT, hostName), '--', 'yarn', 'test'];
+    await expectStart(stateDir, outcome, executor, { runtime, argv, named: false });
+    expect(readdirSync(stateDir)).toEqual([]);
+    expect(calls).toEqual([]);
   });
 
   it('gives the whole text after the separator to the test command', async () => {
     const stateDir = stateDirOf();
-    const sm = makeServiceManager();
-    const argv = ['start', '--worktree', WORKTREE, '--base', BASE_COMMIT, '--host-name', 'lane', '--', 'yarn', 'test', '--base', 'x', '--', '--state-dir', '/other'];
-    const { code, io } = await callStart(stateDir, { executor: sm.executor, env: { XDG_RUNTIME_DIR: '/run/user/1' }, newJobId: () => JOB_ID }, installationOf(), argv);
-    expect(code).toBe(0);
-    expect(answerOf(io)).toMatchObject({ outcome: 'started' });
-    const req = JSON.parse(readFileSync(join(jobFolderOf(stateDir), 'request.json'), 'utf8')) as Record<string, unknown>;
-    expect(req.testCommand).toEqual(['yarn', 'test', '--base', 'x', '--', '--state-dir', '/other']);
+    const testCommand = ['yarn', 'test', '--base', 'x', '--', '--state-dir', '/other'];
+    await expectStart(stateDir, 'started', undefined, { argv: [...startFlags(), '--', ...testCommand] });
+    expect(JSON.parse(readFileSync(join(jobFolderOf(stateDir), 'request.json'), 'utf8'))).toMatchObject({ testCommand });
   });
 
-  it('writes a request that run accepts', async () => {
-    const cases: Array<{ name: string; runtime: Pick<FleetCliRuntime, 'installation'>; expectedHost: unknown; expectedSlot: unknown }> = [
-      { name: 'local', runtime: installationOf(), expectedHost: { transport: 'local', sshAlias: null }, expectedSlot: { path: SLOT_PATH, slots: 8 } },
-      { name: 'ssh', runtime: sshInstallation('my-alias'), expectedHost: { transport: 'ssh', sshAlias: 'my-alias' }, expectedSlot: { path: SLOT_PATH, slots: 8 } },
-      { name: 'ssh-role-alias', runtime: sshInstallation('plain-alias', 'lane-alias'), expectedHost: { transport: 'ssh', sshAlias: 'lane-alias' }, expectedSlot: { path: SLOT_PATH, slots: 8 } },
-      {
-        name: 'cacheRoot-omitted',
-        runtime: { installation: { hosts: { lane: { transport: 'local', worktreeRoot: '/w', roles: ['lane-runner'], runner: { kind: 'opencode', port: 1, gateSlot: { path: SLOT_PATH, slots: 2, cacheRoot: '/cache' } } } } } as unknown as FleetCliRuntime['installation'] },
-        expectedHost: { transport: 'local', sshAlias: null },
-        expectedSlot: { path: SLOT_PATH, slots: 2 },
-      },
-    ];
-    for (const c of cases) {
-      const stateDir = stateDirOf();
-      const sm = makeServiceManager();
-      const { code, io } = await callStart(stateDir, { executor: sm.executor, env: { XDG_RUNTIME_DIR: '/run/user/1' }, newJobId: () => JOB_ID }, c.runtime);
-      expect(code, c.name).toBe(0);
-      expect(answerOf(io), c.name).toMatchObject({ outcome: 'started' });
-      const req = JSON.parse(readFileSync(join(jobFolderOf(stateDir), 'request.json'), 'utf8')) as Record<string, unknown>;
-      expect(req.host, c.name).toEqual(c.expectedHost);
-      expect(req.gateSlot, c.name).toEqual(c.expectedSlot);
-      expect(Object.keys(req.gateSlot as object).sort(), c.name).toEqual(['path', 'slots']);
-
-      const run = await runOf(stateDir, EARLY);
-      expect(answerOf(run.io), c.name).toMatchObject({ outcome: 'completed', jobId: JOB_ID });
-      expect(run.ports, c.name).toHaveLength(1);
-      expect(run.ports[0]?.gateSlot, c.name).toEqual(c.expectedSlot);
-      expect(run.ports[0]?.workSeconds, c.name).toBe(1500);
-      if (c.expectedHost && (c.expectedHost as { transport: string }).transport === 'ssh') {
-        expect(run.ports[0]?.executor).toBeInstanceOf(SshExecutor);
-        expect((run.ports[0]?.executor as Partial<SshExecutor>).sshHost).toBe((c.expectedHost as { sshAlias: string }).sshAlias);
-      } else {
-        expect(run.ports[0]?.executor).toBeInstanceOf(LocalExecutor);
-      }
-    }
+  it.each<[string, Record<string, unknown>, unknown, string | null]>([
+    ['a local host', {}, { path: SLOT_PATH, slots: 8 }, null],
+    ['an ssh host', { transport: 'ssh', sshAlias: 'my-alias' }, { path: SLOT_PATH, slots: 8 }, 'my-alias'],
+    ['an ssh host with an alias of the role', { transport: 'ssh', sshAlias: 'my-alias', roleAliases: { 'lane-runner': 'lane-alias' } }, { path: SLOT_PATH, slots: 8 }, 'lane-alias'],
+    ['a slot with a cache', {}, { path: SLOT_PATH, slots: 2, cacheRoot: '/cache' }, null],
+  ])('writes a request that run accepts: %s', async (_name, host, slot, sshAlias) => {
+    const stateDir = stateDirOf();
+    await expectStart(stateDir, 'started', undefined, { runtime: installationOf(host, slot) });
+    const gateSlot = { ...(slot as Record<string, unknown>) };
+    delete gateSlot['cacheRoot'];
+    const request = JSON.parse(readFileSync(join(jobFolderOf(stateDir), 'request.json'), 'utf8')) as unknown;
+    expect(request).toEqual(requestObject({ host: { transport: sshAlias === null ? 'local' : 'ssh', sshAlias }, gateSlot }));
+    const { io, ports } = await runOf(stateDir, EARLY);
+    expect(answerOf(io)).toMatchObject({ outcome: 'completed', jobId: JOB_ID, verdict: 'proves' });
+    expect(ports).toEqual([{ executor: expect.any(sshAlias === null ? LocalExecutor : SshExecutor) as unknown, gateSlot, workSeconds: 1500 }]);
+    expect((ports[0]?.executor as Partial<SshExecutor>).sshHost).toBe(sshAlias ?? undefined);
   });
 
   it('is reached from the conductor command table only', () => {
