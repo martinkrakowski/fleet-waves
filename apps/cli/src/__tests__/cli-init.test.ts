@@ -20,7 +20,7 @@ import {
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   GH_BINARY_CANDIDATES,
@@ -37,6 +37,10 @@ afterAll(() => {
   for (const directory of createdDirs) {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
 });
 
 function makeTempDir(): string {
@@ -167,6 +171,22 @@ const EXAMPLE_COMMAND = [
   "none",
   "--yes",
 ];
+
+/**
+ * The same command without `--recommend`: the plan then names no seat, so the
+ * doctor reports no seat line. A seat is reported UNKNOWN while the seats are
+ * not probed, and such a line is a line that is not PASS.
+ */
+const NO_SEATS_COMMAND = EXAMPLE_COMMAND.filter(
+  (token) => token !== "--recommend",
+);
+
+/** The doctor lines init printed; each one starts with its status. */
+function doctorLinesOf(stdout: string): string[] {
+  return stdout
+    .split("\n")
+    .filter((line) => /^(PASS|FAIL|UNKNOWN) /.test(line));
+}
 
 describe("fleet-v2 init", () => {
   it("golden: init --recommend output is unchanged apart from the flag line", async () => {
@@ -589,5 +609,53 @@ describe("fleet-v2 init", () => {
     const result = await runInit(["--help"], directory);
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("--no-free-seats");
+  });
+
+  it("init prints no notice when only the sandbox versions line is not PASS", async () => {
+    for (const name of [
+      "OCM_HOST",
+      "OCM_REMOTE_PORT",
+      "FLEET_WORKTREE_SSH_HOST",
+    ]) {
+      vi.stubEnv(name, "");
+    }
+    const allPass = (): DoctorProbes => ({
+      ...passingDoctorProbes(),
+      ghAuth: async () => ({
+        tokenPresent: true,
+        authCheck: { outcome: "pass", reason: "authenticated" },
+      }),
+      pinnedBuild: async () => ({
+        pinnedCommit: "a".repeat(40),
+        baseTipCommit: "a".repeat(40),
+        behindCount: 0,
+      }),
+    });
+    for (const sandbox of [
+      { outcome: "unknown", reason: "no sandbox configuration" },
+      { outcome: "fail", reason: "node 22.1.0 is listed, the repository asks for 24" },
+    ] as const) {
+      const result = await runInit(NO_SEATS_COMMAND, makeTempDir(), {
+        doctorProbes: {
+          ...allPass(),
+          gateSandboxVersions: async () => sandbox,
+        },
+      });
+      expect(result.code).toBe(0);
+      expect(result.stderr).toBe("");
+      expect(result.stdout).toContain(`gate-sandbox-versions — ${sandbox.reason}`);
+      // The sandbox line is the only line that is not PASS here.
+      const notPass = doctorLinesOf(result.stdout).filter(
+        (line) => !line.startsWith("PASS "),
+      );
+      expect(notPass).toHaveLength(1);
+      expect(notPass[0]).toContain("gate-sandbox-versions");
+      expect(result.stdout).not.toContain("doctor reported non-PASS lines");
+    }
+    const other = await runInit(NO_SEATS_COMMAND, makeTempDir(), {
+      doctorProbes: { ...allPass(), hostReachable: async () => false },
+    });
+    expect(other.code).toBe(0);
+    expect(other.stdout).toContain("doctor reported non-PASS lines");
   });
 });
