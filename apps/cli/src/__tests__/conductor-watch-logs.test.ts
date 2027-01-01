@@ -261,6 +261,17 @@ describe('conductor watch logs', () => {
     expect(sync.syncWatchLogs.mock.calls[0]![0].runs).toHaveLength(1);
     expect(sync.syncWatchLogs.mock.calls[1]![0].runs).toEqual([]);
   });
+  it('clears the cached runs when the pass reports none', async () => {
+    const runtime = runtimeWith({ runs: new Map([[RUN_IDS[0]!, runRecord(RUN_IDS[0]!)]]) });
+    const sync = { syncWatchLogs: vi.fn(async (_request: SyncWatchLogsRequest) => counters()) };
+    const { controller } = controllerWith(runtime, sync);
+    controller.start(passOf([RUN_IDS[0]!]));
+    await controller.whenIdle();
+    controller.start(passOf([]));
+    await controller.whenIdle();
+    expect(sync.syncWatchLogs.mock.calls[0]![0].runs).toHaveLength(1);
+    expect(sync.syncWatchLogs.mock.calls[1]![0].runs).toEqual([]);
+  });
   it('removes a log again when an append settles after removal', async () => {
     let exists = false;
     let release: (() => void) | undefined;
@@ -364,5 +375,38 @@ describe('conductor watch logs', () => {
     expect(readFileSync(logPath, 'utf8')).toContain('[REDACTED:github-token]');
     expect(statSync(logPath).mode & 0o777).toBe(0o600);
     expect(JSON.parse(lines[0]!)).toMatchObject({ watchLogs: { synced: 1 } });
+  });
+  it('copies the early lines of a resumed lane whose source log was replaced', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-watch-logs-resumed-'));
+    const stateDir = join(root, 'state');
+    const worktreeRoot = join(root, 'worktrees');
+    const worktreePath = join(worktreeRoot, 'run');
+    mkdirSync(join(worktreePath, '.lane'), { recursive: true });
+    mkdirSync(stateDir, { recursive: true });
+    const laneLog = join(worktreePath, '.lane', `ocm-run.${SESSION_ID}.log`);
+    writeFileSync(laneLog, 'xxxxx\n', { mode: 0o600 });
+    const installationFile = join(root, 'fleet.json');
+    writeFileSync(installationFile, JSON.stringify(installationWith(true, worktreeRoot)));
+    const loaded = loadInstallation({ file: installationFile, env: {} });
+    if (loaded.status !== 'loaded') throw new Error('installation fixture did not load');
+    const runtime = runtimeWith({
+      installation: loaded.installation,
+      runs: new Map([[RUN_IDS[0]!, runRecord(RUN_IDS[0]!)]]),
+      attempt: attemptRecord(worktreePath),
+      executorForHostName: vi.fn(() => ({ ok: true as const, executor: new LocalExecutor() })),
+    });
+    const controller = composeConductorWatchLogs(runtime, stateDir, () => undefined);
+    expect(controller).not.toBeNull();
+    const watchLog = join(stateDir, 'watch-logs', `${RUN_IDS[0]}.log`);
+    controller?.start(passOf([RUN_IDS[0]!]));
+    await controller?.whenIdle();
+    expect(readFileSync(watchLog, 'utf8')).toBe('xxxxx\n');
+    // The lane is resumed: its source log is a new and longer file at the same path.
+    writeFileSync(laneLog, 'alpha\nbravo\ncharlie\n', { mode: 0o600 });
+    controller?.start(passOf([]));
+    await controller?.whenIdle();
+    controller?.start(passOf([RUN_IDS[0]!]));
+    await controller?.whenIdle();
+    expect(readFileSync(watchLog, 'utf8')).toBe('alpha\nbravo\ncharlie\n');
   });
 });

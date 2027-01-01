@@ -193,13 +193,16 @@ export class ConductorWatchLogs {
   private finish(work: Promise<void>): void {
     if (this.pending === work) this.pending = null;
   }
+  /**
+   * One copy of the pass's runs. An empty list still calls the use case: it
+   * forgets the runs it knows, so a lane whose source log was replaced starts
+   * again from zero and not from a position of the file that is gone.
+   */
   private async runStep(runIds: readonly string[]): Promise<void> {
     let result = emptyCounters();
     try {
-      if (runIds.length > 0) {
-        const runs = await this.readRuns(runIds);
-        result = await this.sync.syncWatchLogs({ runs: this.turn(runs) });
-      }
+      const runs = await this.readRuns(runIds);
+      result = await this.sync.syncWatchLogs({ runs: this.turn(runs) });
     } catch {
       this.extraErrors += 1;
     } finally {
