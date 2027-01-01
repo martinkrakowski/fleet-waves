@@ -56,6 +56,7 @@ import {
   ImportLanePlanUseCase,
   ImportTrainStateUseCase,
   LinkPullRequestUseCase,
+  OwnerItemsReadAdapter,
   OwnerItemsWriteAdapter,
   RecordBriefReadUseCase,
   SyncPlanDecisionsUseCase,
@@ -968,6 +969,16 @@ export function composeExecution(input: ComposeExecutionInput) {
           mergeRecords: mergeRecordRepository,
           links: lanePlanRepository,
           ownerItems: ownerItemsWrite,
+          ownerItemsRead: new OwnerItemsReadAdapter(
+            { listOwnerItems: (request) => coordination.listOwnerItemsReadOnly.listOwnerItems(request) },
+            () => new Date().toISOString(),
+            { isProxy: types.isProxy },
+          ),
+          // Read-only: a sync never moves an unreadable work order file aside.
+          workOrders:
+            stateDir === undefined || stateDir.trim().length === 0
+              ? workOrderRepository
+              : new WorkOrderRepositoryAdapter({ stateDir, readOnly: true }),
           profiles: readOnlyProfileRead(coordination),
           isProxy: types.isProxy,
           nowIso: () => new Date().toISOString(),

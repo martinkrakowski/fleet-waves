@@ -1576,6 +1576,7 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     reviewQueueCap: false,
     ciRerunFailedOnce: false,
     salvageResume: false,
+    mergeOwnerItems: false,
     laneRepository: 'worktree',
     orchestratorTick: freshDefaultConductorOrchestratorTick(),
     reaper: freshDefaultConductorReaper(),
@@ -1721,6 +1722,10 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
   if (Object.hasOwn(block, 'salvageResume') && typeof salvageResume !== 'boolean') {
     return freshDefaultConductorPolicy();
   }
+  const mergeOwnerItems = readOwnDataProperty(block, 'mergeOwnerItems');
+  if (Object.hasOwn(block, 'mergeOwnerItems') && typeof mergeOwnerItems !== 'boolean') {
+    return freshDefaultConductorPolicy();
+  }
   const laneRepository = Object.hasOwn(block, 'laneRepository') ? readOwnDataProperty(block, 'laneRepository') : 'worktree';
   if (laneRepository !== 'worktree' && laneRepository !== 'own') {
     return freshDefaultConductorPolicy();
@@ -1843,6 +1848,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     reviewQueueCap: reviewQueueCap === true,
     ciRerunFailedOnce: ciRerunFailedOnce === true,
     salvageResume: salvageResume === true,
+    mergeOwnerItems: mergeOwnerItems === true,
     laneRepository,
     orchestratorTick,
     reaper: reaper ?? freshDefaultConductorReaper(),
