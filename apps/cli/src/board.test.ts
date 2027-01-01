@@ -379,6 +379,34 @@ describe('fleet-v2 board', () => {
     expect(queued.stdout).toContain('Waiting (left out by --column)');
   });
 
+  it('board prints no raw control character with --json', async () => {
+    const stateDir = tempStateDir();
+    await new LanePlanRepositoryAdapter({ stateDir }).saveLanePlan(planRecord('project-a', 'plan-a'));
+    const runtime = createFleetCliRuntime({ stateDir });
+    const real = await runtime.execution.readWorkBoard.readWorkBoard({});
+    if (real.outcome !== 'read') throw new Error(real.reason);
+    const hostile = '\u007f\u2028\u202e\u2069';
+    vi.spyOn(runtime.execution.readWorkBoard, 'readWorkBoard').mockResolvedValue({
+      outcome: 'read',
+      board: {
+        ...real.board,
+        lanes: real.board.lanes.map((card, index) =>
+          index === 0 ? { ...card, label: `L1${hostile}` } : card,
+        ),
+      },
+    });
+
+    const json = await board(stateDir, ['--json'], runtime);
+    expect(json.code).toBe(0);
+    for (const character of hostile) {
+      expect(json.stdout, character).not.toContain(character);
+    }
+    for (const escape of ['\\u007f', '\\u2028', '\\u202e', '\\u2069']) {
+      expect(json.stdout, escape).toContain(escape);
+    }
+    expect(boardDocument(json.stdout).board.lanes[0]?.label).toBe(`L1${hostile}`);
+  });
+
   it('keeps an owner entry that names a lane of the chosen plan, in the waiting column too', async () => {
     const stateDir = tempStateDir();
     const plans = new LanePlanRepositoryAdapter({ stateDir });
@@ -417,6 +445,46 @@ describe('fleet-v2 board', () => {
     }
     const text = await board(stateDir, [], runtime);
     expect(text.stdout).toContain(`owner item-1  decision  (unprintable)  since ${NOW}`);
+  });
+
+  it('board prints an owner entry origin that is not plain as unprintable', async () => {
+    const stateDir = tempStateDir();
+    const runtime = createFleetCliRuntime({ stateDir });
+    const real = await runtime.execution.readWorkBoard.readWorkBoard({});
+    if (real.outcome !== 'read') throw new Error(real.reason);
+    const origin = 'owner-item\u0007';
+    const entry = {
+      origin,
+      id: 'item-1',
+      projectId: 'project-a',
+      kind: 'decision',
+      subject: null,
+      sinceIso: NOW,
+      gating: false,
+      gatesLanes: [],
+      namesLanes: [],
+      placement: 'own-card',
+      questionIds: [],
+    } as unknown as BoardOwnerEntry;
+    vi.spyOn(runtime.execution.readWorkBoard, 'readWorkBoard').mockResolvedValue({
+      outcome: 'read',
+      board: {
+        ...real.board,
+        ownerItems: [entry],
+        columns: {
+          ...real.board.columns,
+          waiting: {
+            ...real.board.columns.waiting,
+            entries: [{ kind: 'owner', origin, id: 'item-1' }] as unknown as WorkBoard['columns']['waiting']['entries'],
+          },
+        },
+      },
+    });
+
+    const text = await board(stateDir, [], runtime);
+    expect(text.code).toBe(0);
+    expect(text.stdout).toContain('(unprintable) item-1');
+    expect(text.stdout).not.toContain(origin);
   });
 
   it('forwards project, normalized since and only the three board policy fields', async () => {
@@ -660,6 +728,25 @@ describe('fleet-v2 board', () => {
     const json = await board(stateDir, ['lane', 'missing', '--json']);
     expect(json).toMatchObject({ code: 1, stderr: '' });
     expect(JSON.parse(json.stdout)).toEqual({ outcome: 'refused', code: 'lane-not-found', reason });
+  });
+
+  it('names the sources that were not read when the lane is not found', async () => {
+    const stateDir = tempStateDir();
+    await new LanePlanRepositoryAdapter({ stateDir }).saveLanePlan(planRecord('project-a', 'plan-a'));
+    writeFileSync(join(stateDir, 'forge-observations.json'), '{ not json');
+
+    const text = await board(stateDir, ['lane', 'missing']);
+    expect(text.code).toBe(1);
+    expect(text.stderr).toBe('board: the lane is not on the board; not read: forge-observation\n');
+    expect(text.stderr).not.toContain('not-configured');
+
+    const json = await board(stateDir, ['lane', 'missing', '--json']);
+    expect(json.code).toBe(1);
+    expect(JSON.parse(json.stdout)).toEqual({
+      outcome: 'refused',
+      code: 'lane-not-found',
+      reason: 'the lane is not on the board; not read: forge-observation',
+    });
   });
 
   it('exits 1 for a label that matches more than one lane', async () => {

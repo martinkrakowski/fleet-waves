@@ -200,12 +200,15 @@ describe.skipIf(process.platform === 'win32')('commandEnded after a timeout', ()
   });
 
   /**
-   * Times out a mocked child and scripts what the group probe reports. A child
-   * that does not reach `close` is settled by the drain deadline.
+   * Kills a mocked child — by the timeout or by an output overrun — and
+   * scripts what the group probe reports. A child that does not reach `close`
+   * is settled by the drain deadline. An overrun is caused by one stdout chunk
+   * above a tiny `maxBufferBytes`.
    */
   async function timeOutMockedChild(
     probeCode: string | undefined,
     reaches: 'close' | 'exit' | 'nothing',
+    cause: 'timeout' | 'overrun' = 'timeout',
   ) {
     vi.resetModules();
     const child = Object.assign(new EventEmitter(), {
@@ -230,7 +233,9 @@ describe.skipIf(process.platform === 'win32')('commandEnded after a timeout', ()
     });
     try {
       const { runSpawnOutcome: freshRun } = await import('../spawn-run.js');
-      return await freshRun('command', [], { timeoutMs: 20 });
+      const outcome = freshRun('command', [], cause === 'overrun' ? { timeoutMs: 20_000, maxBufferBytes: 8 } : { timeoutMs: 20 });
+      if (cause === 'overrun') setImmediate(() => child.stdout.emit('data', 'x'.repeat(64)));
+      return await outcome;
     } finally {
       kill.mockRestore();
       vi.doUnmock('node:child_process');
@@ -267,6 +272,43 @@ describe.skipIf(process.platform === 'win32')('commandEnded after a timeout', ()
     const outcome = await timeOutMockedChild('ESRCH', 'nothing');
     expect(outcome.error).toContain('had not exited');
     expect(outcome.commandEnded).toBeUndefined();
+  });
+
+  it('is true for a local command that printed too much and left no group member', async () => {
+    const result = await new LocalExecutor().run(['/bin/sh', '-c', 'exec yes'], { maxBufferBytes: 1000 });
+    expect(result.errorCode).toBe('max-buffer');
+    expect(result.commandEnded).toBe(true);
+  });
+
+  it('is unset for an overrun whose end is not proved', async () => {
+    const outcome = await timeOutMockedChild(undefined, 'close', 'overrun');
+    expect(outcome.errorCode).toBe('max-buffer');
+    expect(outcome.signal).toBe('SIGKILL');
+    expect(outcome.commandEnded).toBeUndefined();
+  });
+
+  it('is unset for an overrun when only the direct child may be signalled', async () => {
+    const result = await new LocalExecutor().run(['/bin/sh', '-c', 'exec yes'], {
+      maxBufferBytes: 1000,
+      killProcessTree: false,
+    });
+    expect(result.errorCode).toBe('max-buffer');
+    expect(result.commandEnded).toBeUndefined();
+  });
+
+  it('is unset for an ssh run that printed too much', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'fake-ssh-'));
+    try {
+      await writeFile(join(dir, 'ssh'), '#!/bin/sh\necho more than the cap\n');
+      await chmod(join(dir, 'ssh'), 0o755);
+      vi.stubEnv('PATH', dir);
+      const result = await new SshExecutor({ host: 'lanehost' }).run(['true'], { maxBufferBytes: 4 });
+      expect(result.errorCode).toBe('max-buffer');
+      expect(result.commandEnded).toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 

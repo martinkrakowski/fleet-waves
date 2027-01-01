@@ -160,6 +160,9 @@ async function inspect(walk: Partial<CommandRunResult>) {
 /** The scripted set that reaches the bounded activity check in `removeWorktree`. */
 async function remove(walkStdout: string) {
   const { executor, calls } = fakeExecutor({
+    // The removal asks the nested-commit probe too; it is scripted FIRST so
+    // the `find` in its own text is not read as the walk.
+    'fleet-nested-commits': { stdout: '' },
     'worktree list --porcelain': (callIndex) => ({
       stdout: callIndex === 0 ? worktreeList() : listWithoutWorktree(),
     }),
