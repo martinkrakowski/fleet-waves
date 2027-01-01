@@ -1,4 +1,4 @@
-import { describe, expect, it, afterAll, afterEach, beforeEach, vi } from 'vitest';
+import { describe, expect, it, afterAll, afterEach, beforeEach } from 'vitest';
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, promises as fs, rmSync, writeFileSync } from 'node:fs';
