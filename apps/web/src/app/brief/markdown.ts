@@ -27,7 +27,11 @@ const esc = (s: string): string =>
 
 const inline = (t: string): string =>
   esc(t)
-    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(
+      /`([^`]+)`/g,
+      (_match, content: string) =>
+        `<code>${content.replace(/\*/g, AMP + HASH + "42;")}</code>`,
+    )
     .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>");
 
 export function md(src: string): string {

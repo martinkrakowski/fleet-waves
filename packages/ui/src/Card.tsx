@@ -7,6 +7,8 @@ export interface CardProps {
   title?: ReactNode;
   className?: string;
   style?: CSSProperties;
+  'aria-label'?: string;
+  'aria-labelledby'?: string;
 }
 
 export interface CardHeaderProps {
@@ -39,13 +41,23 @@ export interface CardFooterProps {
  * Composable card surface on semantic tokens (`--bg-surface`,
  * `--border-color`, `--radius-card`, `--shadow-card`).
  */
-export function Card({ children, padded = false, title, className, style }: CardProps) {
+export function Card({
+  children,
+  padded = false,
+  title,
+  className,
+  style,
+  'aria-label': ariaLabel,
+  'aria-labelledby': ariaLabelledBy,
+}: CardProps) {
   return (
     <section
       className={[classes.card, padded && classes.padded, className]
         .filter(Boolean)
         .join(' ') || undefined}
       style={style}
+      aria-label={ariaLabel || undefined}
+      aria-labelledby={ariaLabelledBy || undefined}
     >
       {title ? <h2 className={classes.title}>{title}</h2> : null}
       {children}
