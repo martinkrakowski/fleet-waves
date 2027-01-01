@@ -83,6 +83,7 @@ async function failureOf(
       predicate.verdict === 'fail' &&
       predicate.failingFilesTruncated !== true &&
       predicate.failingFiles !== undefined &&
+      predicate.failingFiles.length > 0 &&
       predicate.failingFiles.every(
         (file) => isRenderableHandoverPath(file) && isPlacedPath(file) && !isOwnedPath(file, owned),
       ),
@@ -423,10 +424,12 @@ export async function parkFailingOutsideOwned(
     reasonCode: slow ? 'acceptance-rejected' : 'gate-failed',
     detail: slow ? 'slow-gate' : null,
     resumeHelps: false,
-    file: first!.file,
-    ...(first!.test === null ? {} : { test: first!.test }),
-    ...(first!.excerpt === null ? {} : { excerpt: first!.excerpt }),
-    ...(rest.length === 0 ? {} : { more: rest.length }),
+    ...(first === undefined ? {} : {
+      file: first.file,
+      ...(first.test === null ? {} : { test: first.test }),
+      ...(first.excerpt === null ? {} : { excerpt: first.excerpt }),
+      ...(rest.length === 0 ? {} : { more: rest.length }),
+    }),
   };
   const notice = ctx.deps.parkNotice;
   const named = (parkRequest: LaneRunParkRequest): LaneRunParkRequest => ({ ...parkRequest, causes: [cause], causesState: 'listed' });

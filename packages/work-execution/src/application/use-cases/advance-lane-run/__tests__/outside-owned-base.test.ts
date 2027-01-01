@@ -14,6 +14,7 @@ import { AttemptRepositoryAdapter } from '../../../../infrastructure/adapters/At
 import { ExecutionJournalAdapter } from '../../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { LaneRunRepositoryAdapter } from '../../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
+import { parkFailingOutsideOwned } from '../outside-owned.js';
 import { AdvanceLaneRunUseCase } from '../../AdvanceLaneRunUseCase.use-case.js';
 import type { AdvanceLaneRunDependencies, FailingTestsOnBaseRequest } from '../../AdvanceLaneRunUseCase.use-case.js';
 import { simpleDeterministicHexDigest } from '../../PrepareBriefPackageUseCase.use-case.js';
@@ -58,11 +59,11 @@ function attemptOf(index: number): AttemptRecord {
   };
 }
 
-const failedRow = (index: number): ActionJournalEntryRecord => ({
+const failedRow = (index: number, failingFiles: readonly string[] = [OUTSIDE]): ActionJournalEntryRecord => ({
   id: `attempt-${index}:accept:${headOf(index)}:0`, attemptId: `attempt-${index}`, workOrderId: 'wo-1', action: 'accept', baseCommit: BASE,
   recordedAtIso: FAILED, status: 'refused', sessionId: null,
   detail: JSON.stringify({
-    predicate: 'command 0', kind: 'command', verdict: 'fail', exitCode: 1, durationMs: 1, detail: 'exit 1', failingFiles: [OUTSIDE],
+    predicate: 'command 0', kind: 'command', verdict: 'fail', exitCode: 1, durationMs: 1, detail: 'exit 1', failingFiles,
   }),
 });
 
@@ -70,8 +71,13 @@ type Place = 'the next fix round' | 'the park after the last round';
 const PLACES: readonly Place[] = ['the next fix round', 'the park after the last round'];
 
 /** A run whose latest round failed on the same outside test as the one before. `answers` is null for a run that cannot ask. */
-async function spentRun(place: Place, answers: unknown[] | null) {
-  const round = place === 'the next fix round' ? 1 : 2;
+async function spentRun(
+  place: Place,
+  answers: unknown[] | null,
+  failingFiles: readonly string[] = [OUTSIDE],
+  roundOverride?: number,
+) {
+  const round = roundOverride ?? (place === 'the next fix round' ? 1 : 2);
   const attempts = Array.from({ length: round + 1 }, (_, index) => attemptOf(index + 1));
   const created = LaneRun.create({
     version: 1, runId: RUN_ID, workOrderId: 'wo-1', tier: 2, seatPlanRef: 'a'.repeat(64), cursors: { 'first-pass': 0, fix: 0, review: null },
@@ -89,7 +95,7 @@ async function spentRun(place: Place, answers: unknown[] | null) {
   await runRepo.create(created.value.toRecord());
   for (const [index, attempt] of attempts.entries()) {
     await attemptRepo.saveAttempt(attempt);
-    await executionJournal.appendJournalEntry(failedRow(index + 1));
+    await executionJournal.appendJournalEntry(failedRow(index + 1, failingFiles));
   }
   const key = `${RUN_ID}/r${round}/gate/0@${headOf(round + 1).slice(0, 12)}`;
   await runJournal.append(laneRunIntentEntry(newUlid(), RUN_ID, key, null, FAILED));
@@ -102,7 +108,8 @@ async function spentRun(place: Place, answers: unknown[] | null) {
     runRepo, runJournal, attemptRepo, executionJournal, newUlid, isProxy: types.isProxy,
     sameModelFamily: (left: string, right: string) => left === right,
     artifactPort: {
-      readChangedPaths: async () => null, readBriefManifest: async () => MANIFEST, readBriefFile: async () => HANDOVER,
+      readChangedPaths: async () => null, readBriefManifest: async () => MANIFEST,
+      readBriefFile: async () => (round === 0 ? PROSE : HANDOVER),
     },
     workOrderRepo: { findWorkOrderById: async () => ({ projectId: 'project-1', ownedPaths: ['packages/mine/src'] }) },
     worktreeInspect: { inspectWorktree: async () => ({ uncommittedPaths: [], untrackedPaths: [] }) },
@@ -116,7 +123,7 @@ async function spentRun(place: Place, answers: unknown[] | null) {
       },
     },
     prepareFixAttempt: freezingFixPort(async ({ fixAttemptId }) => {
-      const attempt: AttemptRecord = { ...attemptOf(3), id: fixAttemptId, state: 'intent-recorded', completionReceipt: null, artifacts: null };
+      const attempt: AttemptRecord = { ...attemptOf(round + 2), id: fixAttemptId, state: 'intent-recorded', completionReceipt: null, artifacts: null };
       await attemptRepo.saveAttempt(attempt);
       return { outcome: 'prepared', attempt };
     }),
@@ -136,7 +143,7 @@ async function spentRun(place: Place, answers: unknown[] | null) {
 
   let fence = 0;
   return {
-    asked, briefs, newest: headOf(round + 1),
+    asked, briefs, deps, newest: headOf(round + 1),
     entries: () => runJournal.listForRun(RUN_ID),
     parked: async () => (await runRepo.get(RUN_ID))?.parked?.reason ?? null,
     /** One pass under a lease of its own. */
@@ -177,6 +184,19 @@ describe.each(PLACES)('when the failure is found in %s', (place) => {
     await expect(run.advance(WAIT_OVER)).resolves.toMatchObject(UNRELATED);
     expect(run.asked).toHaveLength(0);
     expect(run.briefs).toHaveLength(0);
+  });
+
+  it('does not call the failure unrelated when the gate names no failing file', async () => {
+    const run = await spentRun(place, [SAME], []);
+    const result = await run.advance(SOON);
+    if (place === 'the next fix round') {
+      expect(result).toMatchObject({ outcome: 'acted', step: 'prepare', reasonCode: 'prepared' });
+      expect(run.briefs[0]).not.toContain('These failing tests are outside your owned paths');
+      expect(await run.parked()).toBeNull();
+    } else {
+      expect(result).toMatchObject({ outcome: 'parked', reason: 'blocker-after-round-2' });
+    }
+    expect(run.asked).toHaveLength(0);
   });
 
   it('parks when the same tests fail on the base, and stays parked', async () => {
@@ -232,5 +252,33 @@ describe.each(PLACES)('when the failure is found in %s', (place) => {
     await expect(run.advance(SOON)).resolves.toMatchObject(WAITING);
     await expectOwnPath(place, run, WAIT_OVER);
     expect(run.asked).toHaveLength(1);
+  });
+});
+
+describe('the first fix round', () => {
+  it('never asks the base', async () => {
+    const run = await spentRun('the next fix round', [SAME], [OUTSIDE], 0);
+    await expect(run.advance(SOON)).resolves.toMatchObject({ outcome: 'acted', step: 'prepare', reasonCode: 'prepared' });
+    expect(run.asked).toHaveLength(0);
+    expect(run.briefs[0]).toContain('If your source broke them, fix the source.');
+  });
+});
+
+describe('an empty spent list', () => {
+  it('parks without a named file instead of throwing', async () => {
+    const run = await spentRun('the park after the last round', null);
+    const { deps } = run;
+    await deps.runRepo.acquireLease(RUN_ID, {
+      holderId: 'driver', observedFence: 0, leaseUntilIso: new Date(Date.parse(SOON) + 1_000).toISOString(), nowIso: SOON,
+    });
+    const record = await deps.runRepo.get(RUN_ID);
+    if (record === null) {
+      throw new Error('the fixture must have a run');
+    }
+    const request = {
+      runId: RUN_ID, lease: { holderId: 'driver', fence: 1 }, halted: false, nowIso: SOON,
+    } as unknown as Parameters<typeof parkFailingOutsideOwned>[4];
+    await expect(parkFailingOutsideOwned({ deps }, record, { onlyOutside: true, spent: [] }, 'gating', request))
+      .resolves.toMatchObject(UNRELATED);
   });
 });
