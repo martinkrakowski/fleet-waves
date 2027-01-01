@@ -1663,6 +1663,21 @@ describe("LaneDiffCheckAdapter change lists", { timeout: 60_000 }, () => {
       }
     });
 
+    it("reads a file written again at the path of a staged rename", async () => {
+      const repo = makeRepo();
+      git(repo, "mv", SOURCE, MOVED);
+      write(repo, SOURCE, `const t = "${tok}";\n`);
+      expect(statusList(repo)).toBe(`R  ${MOVED}\0${SOURCE}\0?? ${SOURCE}\0`);
+      for (const { options } of strategies) {
+        expect(await checkRepo(repo, options)).toEqual({
+          outcome: "findings",
+          findings: [
+            { path: SOURCE, line: 1, rule: "secret-pattern:github-token" },
+          ],
+        });
+      }
+    });
+
     it("does not answer clean for a path that one side removed and the other changed", async () => {
       const repo = makeRepo();
       const blob = (text: string): string =>
@@ -1732,6 +1747,14 @@ describe("LaneDiffCheckAdapter change lists", { timeout: 60_000 }, () => {
             git(repo, "mv", SOURCE, MOVED);
           },
           [`C  ${COPY}\0${SOURCE}\0`, `R  ${MOVED}\0${SOURCE}\0`],
+        ],
+        [
+          "a file written again at the path of a staged rename",
+          (repo) => {
+            git(repo, "mv", SOURCE, MOVED);
+            write(repo, SOURCE, "export const a = 2;\n");
+          },
+          [`R  ${MOVED}\0${SOURCE}\0`, `?? ${SOURCE}\0`],
         ],
       ];
       for (const [form, change, records] of forms) {
