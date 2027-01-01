@@ -1,9 +1,9 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { DrainFactsAdapter } from './DrainFactsAdapter.adapter.js';
 
@@ -124,6 +124,33 @@ function holdFlock(path: string): Promise<void> {
   });
 }
 
+/** The lock table's own spelling of a file: hex `MAJ:MIN:INODE`, the device split as the kernel does. */
+function tableKey(file: string): { readonly key: string; readonly ino: number } {
+  const { dev, ino } = statSync(file);
+  const big = BigInt(dev);
+  const major = ((big >> 8n) & 0xfffn) | ((big >> 32n) & ~0xfffn);
+  const minor = (big & 0xffn) | ((big >> 12n) & ~0xffn);
+  return { key: `${major.toString(16).padStart(2, '0')}:${minor.toString(16).padStart(2, '0')}:${ino}`, ino };
+}
+
+type LockTableSeen = 'listed' | 'other-device' | 'absent';
+
+/** Poll `/proc/locks` for the real flock, under the stat device or another one. */
+async function waitForLockEntry(lock: string): Promise<LockTableSeen> {
+  const { key, ino } = tableKey(lock);
+  let table = '';
+  await vi.waitFor(
+    () => {
+      table = readFileSync('/proc/locks', 'utf8');
+      return table.includes(` ${key} `) || undefined;
+    },
+    { timeout: 2_000, interval: 25 },
+  ).catch(() => undefined);
+  if (table.includes(` ${key} `)) return 'listed';
+  if (new RegExp(`:${ino} `).test(table)) return 'other-device';
+  return 'absent';
+}
+
 describe('DrainFactsAdapter lock probe', () => {
   it('is unknown for an absent lock file and does not create it', async () => {
     const before = snapshot(root);
@@ -137,15 +164,35 @@ describe('DrainFactsAdapter lock probe', () => {
     expect(await adapter().probeConductorLock()).toBe('free');
   });
 
-  it('is held while another process flocks the file, and free after', async () => {
+  it('is held for a written table that lists the file and free for one that does not', async () => {
+    const lock = join(root, 'conductor.lock');
+    writeFileSync(lock, '');
+    const table = join(root, 'locks');
+    const { key, ino } = tableKey(lock);
+    writeFileSync(table, `1: FLOCK  ADVISORY  WRITE 99 ${key} 0 EOF\n`);
+    expect(await adapter({ procLocksPath: table }).probeConductorLock()).toBe('held');
+    writeFileSync(table, `1: FLOCK  ADVISORY  WRITE 99 ff:ff:${ino + 1} 0 EOF\n`);
+    expect(await adapter({ procLocksPath: table }).probeConductorLock()).toBe('free');
+  });
+
+  it('is held while another process flocks the file, and free after', async (context) => {
     const lock = join(root, 'conductor.lock');
     writeFileSync(lock, '');
     await holdFlock(lock);
+    const seen = await waitForLockEntry(lock);
+    if (seen === 'other-device') {
+      const reason = 'the lock table names the flock under another device than stat';
+      expect(await adapter().probeConductorLock()).toBe('unknown');
+      context.skip(reason);
+      return;
+    }
+    if (seen === 'absent') throw new Error('the lock table never listed the flock inode');
     expect(await adapter().probeConductorLock()).toBe('held');
     expect(await adapter().probeDriverLock()).toBe('unknown');
     children.splice(0).forEach(killGroup);
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    expect(await adapter().probeConductorLock()).toBe('free');
+    await vi.waitFor(async () => {
+      expect(await adapter().probeConductorLock()).toBe('free');
+    }, { timeout: 2_000 });
   });
 
   it('is unknown when /proc/locks cannot be read', async () => {
