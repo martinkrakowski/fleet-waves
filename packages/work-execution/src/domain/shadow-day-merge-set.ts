@@ -353,6 +353,11 @@ function shellSet(events: readonly ShellTrainEvent[], day: string, start: number
     if (!inWindow(event.atIso, start, end)) {
       continue;
     }
+    // A merge into a chain/<name> branch is left out of the comparison
+    // entirely: not an item, not counted, and never recorded as excluded.
+    if (event.detailCode === 'chain-base') {
+      continue;
+    }
     if (excludeBatchMerges && (event.detailCode === 'batch-member' || (event.pullRequest !== null && batchPullRequests.has(event.pullRequest)))) {
       excludedBatchMerges += 1;
       if (event.pullRequest !== null) {

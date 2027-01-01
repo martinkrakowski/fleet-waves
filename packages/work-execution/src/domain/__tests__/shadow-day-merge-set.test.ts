@@ -168,6 +168,33 @@ describe('evaluateShadowMergeSet (S1)', () => {
     expect(evaluateShadowMergeSet(input)).toEqual({ ...PASS_DAY, excludedBatchMerges: 1 });
   });
 
+  it.each([false, true])('leaves a merge into a chain branch out of the comparison and out of every count (excludeBatchMerges: %s)', (excludeBatchMerges) => {
+    const chainMerge = shellEvent({ line: 2, pullRequest: 9, headOid: HEAD_C, detailCode: 'chain-base' });
+    const input = dayInput({
+      excludeBatchMerges,
+      shell: { events: [shellEvent(), chainMerge], unknownLines: 0 },
+    });
+    expect(evaluateShadowMergeSet(input)).toEqual(PASS_DAY);
+  });
+
+  it('still fails a decision for main when the pull request merged into a chain branch', () => {
+    const chainMerge = shellEvent({ line: 2, pullRequest: 9, headOid: HEAD_C, detailCode: 'chain-base' });
+    const input = dayInput({
+      shell: { events: [shellEvent(), chainMerge], unknownLines: 0 },
+      fleet: {
+        results: [
+          fleetResult(),
+          fleetResult({ key: mergeKey(DIGEST, 9, HEAD_C.slice(0, 12)) }),
+        ],
+        entries: [fleetEntry(), fleetEntry({ pullRequest: 9, headOid: HEAD_C })],
+      },
+    });
+    const result = evaluateShadowMergeSet(input);
+    expect(result.status).toBe('fail');
+    expect(result.reason).toBe('merge-set-divergence');
+    expect(result.divergences).toBe(1);
+  });
+
   it('fails live-action-in-shadow for a live merge-pr result inside day D, before the set comparison runs', () => {
     const input = dayInput({
       fleet: { results: [fleetResult({ outcome: 'merged' })], entries: [fleetEntry()] },
@@ -765,6 +792,16 @@ describe('countedRunsForDay (cut-over certification streak)', () => {
         results: [batch.fleetResult, nonBatch.fleetResult],
         entries: [batch.fleetEntry, nonBatch.fleetEntry],
       },
+    });
+    expect(countedRunsForDay(input)).toEqual({ ok: true, countedRuns: 1, countedTier2: 0 });
+  });
+
+  it('does not count a Tier 2 run that merged into a chain branch and does not refuse the day', () => {
+    const tier1 = streakPair(1, 1, 1, 10);
+    const tier2 = streakPair(2, 2, 2, 11);
+    const chained = { ...tier2.shellEvent, detailCode: 'chain-base' };
+    const input = countedInputFor([tier1, tier2], {
+      shell: { events: [tier1.shellEvent, chained], unknownLines: 0 },
     });
     expect(countedRunsForDay(input)).toEqual({ ok: true, countedRuns: 1, countedTier2: 0 });
   });
