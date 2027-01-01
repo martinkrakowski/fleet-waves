@@ -340,6 +340,61 @@ export function buildMergedEntry(entry: unknown, input: MergedInput): MergeEntry
   }
 }
 
+/**
+ * Mark an entry as `merging`: from any live state except `parked` and
+ * `merging`, only with the audit for its own head (`policyRevision`,
+ * `verifiedBy` and `verifiedHeadOid` equal to the entry's own head), to
+ * `merging` with reason `null`. The revision moves exactly one. An entry
+ * the switch released from a park is `queued` with its audit, so `ready`
+ * alone is not enough.
+ */
+export function buildMergingEntry(entry: unknown): MergeEntryBuild {
+  try {
+    const current = validated(entry);
+    if (current === null) {
+      return { ok: false, reason: 'invalid-entry' };
+    }
+    if (terminal(current)) {
+      return { ok: false, reason: 'terminal-entry' };
+    }
+    if (current.state === 'parked' || current.state === 'merging') {
+      return { ok: false, reason: 'invalid-input' };
+    }
+    if (
+      current.policyRevision === null ||
+      current.verifiedBy === null ||
+      current.verifiedHeadOid !== current.headOid
+    ) {
+      return { ok: false, reason: 'audit-incomplete' };
+    }
+    return next(current, { state: 'merging', reason: null });
+  } catch {
+    return { ok: false, reason: 'invalid-entry' };
+  }
+}
+
+/**
+ * Return a marked entry to `ready`: only from `merging`, to `ready`, with
+ * reason `null`, every other field as it is.
+ */
+export function buildMergeReturnedEntry(entry: unknown): MergeEntryBuild {
+  try {
+    const current = validated(entry);
+    if (current === null) {
+      return { ok: false, reason: 'invalid-entry' };
+    }
+    if (terminal(current)) {
+      return { ok: false, reason: 'terminal-entry' };
+    }
+    if (current.state !== 'merging') {
+      return { ok: false, reason: 'invalid-input' };
+    }
+    return next(current, { state: 'ready', reason: null });
+  } catch {
+    return { ok: false, reason: 'invalid-entry' };
+  }
+}
+
 /** The bounded snapshot limits for the two-field external-merge input. */
 const EXTERNAL_MERGE_INPUT_LIMITS = {
   maxDepth: 1,

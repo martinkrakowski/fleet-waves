@@ -80,7 +80,7 @@ export type MergeDropDecision =
       readonly entries: readonly MergeQueueEntryRecord[];
       readonly record: MergeQueueEntryRecord;
     }
-  | { readonly outcome: 'refused'; readonly reason: 'unknown-entry' | 'invalid-deadline' };
+  | { readonly outcome: 'refused'; readonly reason: 'unknown-entry' | 'invalid-deadline' | 'merge-in-progress' };
 
 export type MergeRetryDecision =
   | {
@@ -429,6 +429,11 @@ export function decideMergeDrop(
         continue;
       }
       const entry = read.record;
+      if (entry.state === 'merging') {
+        // A drop could fall between the decision and the merge: the merge
+        // owns the write, so a marked entry is never dropped.
+        return { outcome: 'refused', reason: 'merge-in-progress' };
+      }
       const droppedRead = readMergeQueueEntryRecord({
         ...entry,
         state: 'dropped',
