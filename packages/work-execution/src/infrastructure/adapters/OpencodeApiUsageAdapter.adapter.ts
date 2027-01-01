@@ -268,6 +268,9 @@ export class OpencodeApiUsageAdapter implements UsagePort {
     if (data === null) {
       return this.unavailable('unparseable', attempt);
     }
+    if (data.id !== attempt.sessionId) {
+      return this.unavailable('another session', attempt);
+    }
 
     return {
       outcome: 'read',
