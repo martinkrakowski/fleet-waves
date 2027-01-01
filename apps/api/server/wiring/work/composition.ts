@@ -793,10 +793,15 @@ async function callKillallStopAgent(
   const deadline = new Promise<KillallStopAgentResult>((resolve) => {
     timer = setTimeout(() => resolve({ ok: false, reason: "timeout" }), timeoutMs);
   });
-  const call = stopAgent.stop({ haltedAtIso }).then(
-    (result): KillallStopAgentResult => result,
-    (): KillallStopAgentResult => ({ ok: false, reason: "transport-error" }),
-  );
+  let call: Promise<KillallStopAgentResult>;
+  try {
+    call = Promise.resolve(stopAgent.stop({ haltedAtIso })).then(
+      (result): KillallStopAgentResult => result,
+      (): KillallStopAgentResult => ({ ok: false, reason: "transport-error" }),
+    );
+  } catch {
+    call = Promise.resolve({ ok: false, reason: "transport-error" });
+  }
   try {
     return await Promise.race([call, deadline]);
   } finally {

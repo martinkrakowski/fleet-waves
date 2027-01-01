@@ -561,6 +561,23 @@ describe("POST /v1/killall", () => {
     expect(thrown.report?.marker).toBe("halted");
   });
 
+  it("names a synchronous agent throw as a transport error", async () => {
+    configureAgent({
+      stop: () => {
+        throw new Error("agent transport failed synchronously");
+      },
+    });
+
+    const response = await postJson({});
+    expect(response.status).toBe(200);
+    const result = resultOf(await envelopeOf(response));
+    expect(result).toMatchObject({
+      confirmed: false,
+      unconfirmedReason: "transport-error",
+    });
+    expect(result.report?.marker).toBe("halted");
+  });
+
   it("keeps a valid but unconfirmed report and names the halt-time mismatch", async () => {
     let mismatch = false;
     const agent = recordingAgent(async (request) => ({
