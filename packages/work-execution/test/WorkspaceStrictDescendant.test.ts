@@ -29,6 +29,7 @@ import type {
 import type { IsStrictDescendantRequest } from '../src/application/ports/out/WorkspacePort.out-port.js';
 import { WorkspaceAdapter } from '../src/infrastructure/adapters/WorkspaceAdapter.adapter.js';
 import { GIT_CONFIG_ARGS } from '../src/infrastructure/adapters/LaneDiffCheckAdapter.adapter.js';
+import { CLONE_GIT_CONFIG_PINS } from '../src/infrastructure/adapters/GitClonePinning.helper.js';
 
 const ANCESTOR = 'a'.repeat(40);
 const DESCENDANT = 'b'.repeat(40);
@@ -48,18 +49,9 @@ const HARDENED = [
   '--no-replace-objects',
 ];
 
-const CLONE_PINS = [
-  '-c',
-  'core.hooksPath=/dev/null',
-  '-c',
-  'core.fsmonitor=false',
-  '-c',
-  'core.sshCommand=ssh',
-];
-
 /** The full argv of one ancestry git call. */
 function pinned(...args: string[]): string[] {
-  return [...HARDENED, '-C', WORKTREE, ...GIT_CONFIG_ARGS, ...CLONE_PINS, ...args];
+  return [...HARDENED, '-C', WORKTREE, ...GIT_CONFIG_ARGS, ...CLONE_GIT_CONFIG_PINS, ...args];
 }
 
 function scriptedExecutor(script: (argv: readonly string[]) => CommandRunResult): {

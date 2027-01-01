@@ -24,6 +24,7 @@ import type {
 } from '../../../application/ports/out/WorkspacePort.out-port.js';
 import { WorkspaceAdapter } from '../WorkspaceAdapter.adapter.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
+import { CLONE_GIT_CONFIG_PINS } from '../GitClonePinning.helper.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -162,12 +163,7 @@ describe('worktree listing and removal-fact reads over a fake executor', () => {
         'GIT_GRAFT_FILE=/nonexistent/fleet-v2-no-grafts',
         'git',
         '--no-optional-locks',
-        '-c',
-        'core.hooksPath=/dev/null',
-        '-c',
-        'core.fsmonitor=false',
-        '-c',
-        'core.sshCommand=ssh',
+        ...CLONE_GIT_CONFIG_PINS,
         '-c',
         'protocol.allow=never',
         '-C',
@@ -281,12 +277,7 @@ describe('worktree listing and removal-fact reads over a fake executor', () => {
       'GIT_GRAFT_FILE=/nonexistent/fleet-v2-no-grafts',
       'git',
       '--no-optional-locks',
-      '-c',
-      'core.hooksPath=/dev/null',
-      '-c',
-      'core.fsmonitor=false',
-      '-c',
-      'core.sshCommand=ssh',
+      ...CLONE_GIT_CONFIG_PINS,
       '-c',
       'protocol.allow=never',
     ];
