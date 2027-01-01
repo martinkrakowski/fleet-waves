@@ -273,6 +273,25 @@ describe('conductor credit-floor configuration', () => {
     expect(await openKinds()).toEqual([]);
   });
 
+  it.each([
+    ['1', '', 'new-model-work'],
+    ['1', '15', 'new-model-work'],
+    ['', '', 'all'],
+    ['', '15', 'all'],
+  ])('with the new-work setting %j and the warning %j a pass below the floor halts %s', async (newWorkOnly, warnUsd, scope) => {
+    vi.stubEnv('FLEET_CREDIT_FLOOR_NEW_WORK_ONLY', newWorkOnly);
+    vi.stubEnv('FLEET_CREDIT_WARN_USD', warnUsd);
+    const { runtime, pass, openKinds } = driverWithBalance();
+    await expect(pass(12)).resolves.toMatchObject({ halted: false });
+    expect(await openKinds()).toEqual(warnUsd === '' ? [] : ['credit-warning-low']);
+
+    await expect(pass(5)).resolves.toMatchObject({ halted: true });
+    const { halt } = runtime.conductor;
+    const state = await halt.read();
+    expect(state.state).toBe('halted');
+    expect(await halt.haltScope(state)).toBe(scope);
+  });
+
   /** The live driver with the floor on, and the balance its next pass reads (null: unreadable). */
   function driverWithBalance() {
     vi.stubEnv('FLEET_CREDIT_FLOOR_USD', '10');
