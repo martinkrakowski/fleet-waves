@@ -40,9 +40,20 @@ describe('RunConductorPassUseCase orphan pull requests (H21)', () => {
 
   it('a reconciliation that never answers is abandoned at the deadline, so the pass is not blocked', async () => {
     const never = vi.fn(() => new Promise<never>(() => undefined));
-    const started = Date.now();
-    expect(await pass({ reconcileOrphanPullRequests: never }, 20)).toMatchObject({ outcome: 'completed' });
-    expect(Date.now() - started).toBeLessThan(2_000);
+    vi.useFakeTimers();
+    try {
+      let settled = false;
+      const passing = pass({ reconcileOrphanPullRequests: never }, 20).finally(() => {
+        settled = true;
+      });
+      await vi.advanceTimersByTimeAsync(19);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toBe(true);
+      expect(await passing).toMatchObject({ outcome: 'completed' });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('is a no-op when the port is not wired', async () => {

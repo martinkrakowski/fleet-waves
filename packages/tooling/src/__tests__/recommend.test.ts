@@ -740,9 +740,10 @@ describe('route patterns', () => {
     const ids = Array.from({ length: 700 }, (_, index) => `glm-${index}-${'a'.repeat(105)}`);
     expect(recommend(ids, Array(1_000).fill(slow))).toMatchObject({ reasons: [TOO_MUCH] });
     expect(recommend(ids, [], Array(1_000).fill(slow))).toMatchObject({ reasons: [TOO_MUCH] });
-    expect(recommend([`glm-${'a'.repeat(40_000)}`], [`*${'a'.repeat(20_000)}b`])).toMatchObject({
+    expect(recommend([`glm-${'a'.repeat(100_000)}`], [`*?${'a'.repeat(50_000)}b`])).toMatchObject({
       reasons: [TOO_MUCH],
     });
-    expect(performance.now() - started).toBeLessThan(4_000);
-  });
+    // Takes milliseconds; matching the long pair takes more than half a minute.
+    expect(performance.now() - started).toBeLessThan(10_000);
+  }, 60_000);
 });

@@ -9,7 +9,7 @@
 import type { ParkCauses, ParkCausesReader, ParkCausesView } from '../../domain/park-causes.js';
 import { parkCausesStateOf, parkReasonHasCauses, UNREADABLE_CAUSES } from '../../domain/park-causes.js';
 import { gitFolderChangeOf } from '../../domain/git-folder-change.js';
-import { ESCALATION_REFUSAL_PARK_REASONS, escalationRefusalOf, latestParkedConductId, parkDetailCodeOf, parkLabelOf } from '../../domain/park-label.js';
+import { ESCALATION_REFUSAL_PARK_REASONS, escalationRefusalOf, latestParkedConductId, PARK_DETAIL_REASONS, parkDetailCodeOf, parkLabelOf } from '../../domain/park-label.js';
 import type {
   CrashedStartView,
   InspectLaneRunsPort,
@@ -289,7 +289,7 @@ function parkRefusalDetailOf(record: LaneRunRecord, entries: readonly LaneRunJou
   if (parked !== null && ESCALATION_REFUSAL_PARK_REASONS.includes(parked.reason)) {
     return escalationRefusalOf(entries, record.runId);
   }
-  if (parked?.reason === 'ci-failed-no-rounds') {
+  if (parked !== null && PARK_DETAIL_REASONS.includes(parked.reason)) {
     return parkDetailCodeOf(entries, record.runId);
   }
   if (parked === null || parked.reason !== 'step-refused' || parked.qualifier === null) {

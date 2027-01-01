@@ -9,7 +9,7 @@
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
@@ -17,6 +17,7 @@ import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
 import {
   buildLaneRunStepKey,
+  laneRunParkLabelKey,
   laneRunResumeKey,
   laneRunStopForceKey,
   laneRunStopKey,
@@ -620,6 +621,17 @@ describe('LaneRunBoardReads.readRun', () => {
     expect(await h.reads.readRun({ runId: RUN_ID, nowIso: NOW })).toMatchObject({ run: { parkDetail: 'git-folder-changed-before-the-command' } });
   });
 
+  it('shows the merge conflict of a branch-behind park as its detail', async () => {
+    const h = makeHarness();
+    await h.laneRunRepository.create(runRecord({ parked: { reason: 'branch-behind', qualifier: null, parkedFrom: 'merging', questionId: null }, parkCount: 1 }));
+    const label = laneRunParkLabelKey(RUN_ID, '01JB0000000000000000000077');
+    if (!label.ok) throw new Error('fixture key');
+    await h.laneRunJournal.append(laneRunConductEntry('01JB0000000000000000000071', RUN_ID, 'parked', NOW));
+    await h.laneRunJournal.append(laneRunIntentEntry('01JB0000000000000000000072', RUN_ID, label.key, null, NOW));
+    await h.laneRunJournal.append(laneRunResultEntry('01JB0000000000000000000073', RUN_ID, label.key, 'completed', 'park-labelled', NOW, 'pr-merge-conflict'));
+    expect(await h.reads.readRun({ runId: RUN_ID, nowIso: NOW })).toMatchObject({ run: { parkDetail: 'pr-merge-conflict' } });
+  });
+
   it('lists a run with its bounded journal and halt/driver facts', async () => {
     const h = makeHarness();
     await h.laneRunRepository.create(runRecord());
@@ -870,10 +882,20 @@ describe('LaneRunBoardReads robustness', () => {
       } as unknown as LaneRunBoardReadsDependencies['runRepo'],
       readTimeoutMs: 20,
     });
-    const started = Date.now();
-    const result = await h.reads.readBoard({ nowIso: NOW });
-    expect(result).toEqual({ outcome: 'unknown', reason: 'store-unreadable' });
-    expect(Date.now() - started).toBeLessThan(1000);
+    vi.useFakeTimers();
+    try {
+      let settled = false;
+      const reading = h.reads.readBoard({ nowIso: NOW }).finally(() => {
+        settled = true;
+      });
+      await vi.advanceTimersByTimeAsync(19);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toBe(true);
+      expect(await reading).toEqual({ outcome: 'unknown', reason: 'store-unreadable' });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('reports unknown store-unreadable and unknown-schema-version instead of empty lists or not-found when any store throws', async () => {

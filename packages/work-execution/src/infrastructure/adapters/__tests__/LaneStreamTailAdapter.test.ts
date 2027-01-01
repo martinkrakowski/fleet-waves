@@ -578,25 +578,28 @@ describe('LaneStreamTailAdapter handle identity', () => {
 });
 
 describe('LaneStreamTailAdapter marker scan', () => {
-  it('handles a 256 KiB line of repeated BEGIN words in the window within two seconds', async () => {
+  it('handles a 256 KiB line of repeated BEGIN words in the window without a long scan', async () => {
     const root = await makeRoot();
     await writeLog(root, `${'BEGIN '.repeat(Math.ceil(LOOKBACK_BYTES / 6))}\nafter\n`);
     const started = Date.now();
     const result = await new LaneStreamTailAdapter({ rootDir: root }).tailLaneStream({ runId: RUN_ID });
     expect(result).toMatchObject({ outcome: 'ok' });
-    expect(Date.now() - started).toBeLessThan(2000);
-  });
+    // Takes milliseconds; a scan that starts again at each BEGIN takes about half a minute.
+    expect(Date.now() - started).toBeLessThan(10_000);
+  }, 60_000);
 
-  it('handles a 256 KiB line of repeated BEGIN words in the lookback region within two seconds', async () => {
+  it('handles a 256 KiB line of repeated BEGIN words in the lookback region without a long scan', async () => {
     const root = await makeRoot();
-    const huge = `${'BEGIN '.repeat(Math.ceil(LOOKBACK_BYTES / 6))}\n`;
+    // Just short of the region, so that the whole line lies in it: the first line of a region that is cut is dropped.
+    const huge = `${'BEGIN '.repeat(Math.floor(LOOKBACK_BYTES / 6) - 10)}\n`;
     await writeLog(root, `${huge}tail-one\ntail-two\n`);
     const adapter = new LaneStreamTailAdapter({ rootDir: root, maxBytes: 30, maxLines: 5 });
     const started = Date.now();
     const result = await adapter.tailLaneStream({ runId: RUN_ID });
     expect(result).toMatchObject({ outcome: 'ok', lines: ['tail-one', 'tail-two'] });
-    expect(Date.now() - started).toBeLessThan(2000);
-  });
+    // Takes milliseconds; a scan that starts again at each BEGIN takes about half a minute.
+    expect(Date.now() - started).toBeLessThan(10_000);
+  }, 60_000);
 
   it('bounds the marker reach to 64 characters and accepts the known forms', async () => {
     const root = await makeRoot();
