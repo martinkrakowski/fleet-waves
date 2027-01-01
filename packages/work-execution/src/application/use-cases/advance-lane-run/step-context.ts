@@ -25,7 +25,7 @@ import { decideStoredReviewOutcome, type StoredReviewRun } from '../../../domain
 import { buildLaneRunStepKey, laneRunParkLabelKey, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
 import { gitFolderChangeOf } from '../../../domain/git-folder-change.js';
 import type { ParkDetailCode } from '../../../domain/park-label.js';
-import { autoParkLabel, citationClearedAtLatestReviewHead, escalationRefusalOf, parkDetailCodeOf, parkLabelOf, seatParkCountOf } from '../../../domain/park-label.js';
+import { autoParkLabel, citationClearedAtLatestReviewHead, escalationRefusalOf, PARK_DETAIL_REASONS, parkDetailCodeOf, parkLabelOf, seatParkCountOf } from '../../../domain/park-label.js';
 import { CI_UNREADABLE_COUNT_CAP, ciUnreadableCountOf, laneRunFixRoundLimitOf, resolveLaneRunProvenance } from '../../../domain/lane-run-records.js';
 import { readBoundedDenseArray } from '../../../domain/plain-record-reads.js';
 import { canEnterLaneRunState, checkParkEscalation, workOrderReleaseFor } from '../../../domain/lane-run-transitions.js';
@@ -878,9 +878,9 @@ async function recordParkDetail(ctx: AdvanceStepContext, request: AdvanceLaneRun
   }
 }
 
-/** The code the notice carries: the park's qualifier, else the detail journalled for a CI park. */
+/** The code the notice carries: the park's qualifier, else the detail journalled for the park. */
 async function noticeQualifierOf(ctx: AdvanceStepContext, runId: string, reason: LaneRunParkReason, qualifier: string | null): Promise<string | null> {
-  return qualifier === null && reason === 'ci-failed-no-rounds'
+  return qualifier === null && PARK_DETAIL_REASONS.includes(reason)
     ? parkDetailCodeOf(await ctx.deps.runJournal.listForRun(runId), runId)
     : qualifier;
 }

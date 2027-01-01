@@ -49,6 +49,8 @@ interface Options {
   readonly isProxy?: CloseWorkOrderDependencies['isProxy'];
   readonly attempts?: readonly AttemptRecord[];
   readonly attemptJournal?: unknown;
+  /** The stored state of the work order; `approved` unless another one is named. */
+  readonly state?: WorkOrderRecord['state'];
 }
 
 function build(options: Options) {
@@ -58,11 +60,12 @@ function build(options: Options) {
     asked.push(runId);
     return options.journals?.[runId] ?? [];
   };
+  const stored = options.state === undefined ? workOrder : { ...workOrder, state: options.state };
   const useCase = new CloseWorkOrderUseCase({
     workOrderRepo: {
-      findWorkOrderById: async () => workOrder,
+      findWorkOrderById: async () => stored,
       saveWorkOrder: async (record) => { saved.push(record); },
-      listWorkOrdersByProject: async () => [workOrder],
+      listWorkOrdersByProject: async () => [stored],
     },
     attemptRepo: { listAttemptsByWorkOrder: async () => options.attempts ?? [] },
     runRepo: { list: async () => options.runs ?? [] },
@@ -102,6 +105,23 @@ function build(options: Options) {
 }
 
 const UNREADABLE = { outcome: 'refused', reason: 'pr-unverifiable' };
+
+/** The ids of the order's own runs, one per journal of the total. */
+const ownRunId = (index: number): string => `${OWN.slice(0, -1)}${'ABCDE'[index]}`;
+
+/** The order's own runs, one per journal, with the journal of each. */
+function ownRuns(count: number, journalOf: (runId: string, index: number) => unknown[]): {
+  readonly runs: readonly LaneRunRecord[];
+  readonly journals: Record<string, unknown[]>;
+} {
+  const journals: Record<string, unknown[]> = {};
+  const runs = Array.from({ length: count }, (_value, index) => {
+    const runId = ownRunId(index);
+    journals[runId] = journalOf(runId, index);
+    return run(runId, WO);
+  });
+  return { runs, journals };
+}
 
 describe('the run journals a close reads', () => {
   it.each([false, true])('closes an order without runs beside a long and an unreadable journal of other runs (one read per run: %s)', async (single) => {
@@ -176,6 +196,87 @@ describe('the bounds of one journal', () => {
     // 320,000 values in total at a little over 5,000 per entry.
     expect(looked).toBeLessThan(70);
   });
+});
+
+describe('the total of all journals of one read', () => {
+  /** The entries of a journal that hold a full carry: about 5,000 values each. */
+  const wide = (runId: string): Record<string, unknown> => ({
+    ...entry(runId, 0, 'stopped'),
+    carry: { paths: new Array(RECEIPT_CARRY_MAX_PATHS).fill('a') },
+  });
+  /** The entries one journal of full entries may hold: 63 of them stay under its own limit. */
+  const WIDE_ENTRIES = 63;
+  const isWide = (value: unknown): boolean =>
+    typeof value === 'object' && value !== null && 'carry' in value;
+
+  it('reads the journals of an order up to the total of all of them', async () => {
+    const { runs, journals } = ownRuns(4, (runId) => new Array(MAX_ENTRIES).fill(entry(runId, 0, 'stopped')));
+    const h = build({ runs, journals });
+    expect(await h.stop()).toMatchObject({ outcome: 'closed', state: 'stopped' });
+    expect(h.saved).toHaveLength(1);
+  }, 60_000);
+
+  it('refuses an order whose journals are together over the total', async () => {
+    const seen: unknown[] = [];
+    const isProxy = (value: unknown): boolean => {
+      seen.push(value);
+      return types.isProxy(value);
+    };
+    const { runs, journals } = ownRuns(5, (runId, index) =>
+      new Array(index === 4 ? 1 : MAX_ENTRIES).fill(entry(runId, 0, 'stopped')));
+    const h = build({ isProxy, runs, journals });
+    expect(await h.stop()).toMatchObject(UNREADABLE);
+    expect(h.saved).toEqual([]);
+    // The four first journals are read; the fifth breaks the total, so no entry of it is looked at.
+    expect(seen).toContain(journals[ownRunId(0)][0]);
+    expect(seen).not.toContain(journals[ownRunId(4)][0]);
+
+    // Without the grouped read, the journal that breaks the total is the last one asked for.
+    const oneAtATime = build({
+      single: true,
+      ...ownRuns(6, (runId, index) => new Array(index === 4 ? 1 : MAX_ENTRIES).fill(entry(runId, 0, 'stopped'))),
+    });
+    expect(await oneAtATime.stop()).toMatchObject(UNREADABLE);
+    expect(oneAtATime.asked).toEqual([0, 1, 2, 3, 4].map(ownRunId));
+
+    // Four journals of full entries are within the total of values; a fifth one is not.
+    expect(await build(ownRuns(4, (runId) => new Array(WIDE_ENTRIES).fill(wide(runId)))).stop())
+      .toMatchObject({ outcome: 'closed', state: 'stopped' });
+    let looked = 0;
+    const counting = (value: unknown): boolean => {
+      looked += isWide(value) ? 1 : 0;
+      return types.isProxy(value);
+    };
+    const over = build({ isProxy: counting, ...ownRuns(5, (runId) => new Array(WIDE_ENTRIES).fill(wide(runId))) });
+    expect(await over.stop()).toMatchObject(UNREADABLE);
+    expect(over.saved).toEqual([]);
+    // The fifth journal breaks the total of values, so it is not copied whole.
+    expect(looked).toBeLessThan(5 * WIDE_ENTRIES);
+  }, 120_000);
+
+  it('keeps already-terminal without the lists when the journals are over the total', async () => {
+    // The fifth journal breaks the total, so it is never read and its run never holds the order.
+    const { runs, journals } = ownRuns(5, (runId, index) =>
+      new Array(index === 4 ? 1 : MAX_ENTRIES).fill(entry(runId, 0, index === 4 ? 'implementing' : 'stopped')));
+    const h = build({ runs, journals, state: 'merged' });
+    expect(await h.stop()).toEqual({ outcome: 'refused', workOrderId: WO, reason: 'already-terminal' });
+    expect(h.saved).toEqual([]);
+  }, 60_000);
+
+  it('refuses attempt journals that are together over the total', async () => {
+    const entries = Array.from({ length: MAX_ENTRIES }, (_value, index) => ({
+      id: `e-${index}`, attemptId: 'attempt-1', workOrderId: WO, action: 'forge', baseCommit: 'a'.repeat(40),
+      recordedAtIso: NOW, status: 'completed', sessionId: null, detail: null,
+      pullRequest: { repository: 'github.com/example-owner/example-repo', number: 7 },
+    }));
+    const attempts = (count: number) => Array.from({ length: count }, (_value, index) =>
+      ({ id: `attempt-${index}`, state: 'ended' })) as unknown as readonly AttemptRecord[];
+    expect(await build({ attempts: attempts(4), attemptJournal: entries }).merge())
+      .toMatchObject({ outcome: 'closed' });
+    const h = build({ attempts: attempts(5), attemptJournal: entries });
+    expect(await h.merge()).toMatchObject(UNREADABLE);
+    expect(h.saved).toEqual([]);
+  }, 60_000);
 });
 
 describe('a pull-request close beside long journals', () => {

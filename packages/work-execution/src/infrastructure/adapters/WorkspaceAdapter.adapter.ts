@@ -26,6 +26,8 @@ import { types } from 'node:util';
 import {
   WorktreePathRefusedError,
   type CheckoutExistingBranchWorktreeRequest,
+  type ReadPullRequestMergeRequest,
+  type ReadPullRequestMergeResult,
   type CheckoutExistingBranchWorktreeResult,
   type IsStrictDescendantRequest,
   type IsStrictDescendantResult,
@@ -70,6 +72,7 @@ import {
   pinnedRemoteGitArgv,
 } from './GitClonePinning.helper.js';
 import { recordedFormOfFolder, type LaneFolderRecordSource } from './ReceivedCommitReads.helper.js';
+import { readNestedCommits } from './NestedCommits.helper.js';
 import { hostVerbsOf } from './HostVerbs.helper.js';
 import { noteShadowMismatch, noteVerbFallback } from './PassPhaseRecorder.adapter.js';
 import {
@@ -115,6 +118,7 @@ import { snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import type { LaneRepositoryTarget } from '../../application/ports/out/LaneRepositoryPort.out-port.js';
 import { AttemptArtifactAdapter } from './AttemptArtifactAdapter.adapter.js';
 import { targetIsValid } from './LaneRepositoryAdapter.adapter.js';
+import { readPullRequestMergeIn } from './PullRequestMergeRead.helper.js';
 import { LaneRepositoryStop } from './LaneRepositoryGit.helper.js';
 import { deleteLaneFolder, readLaneFolder, requireSecured, type LaneFolder } from './LaneRepositoryRemove.helper.js';
 import {
@@ -2960,6 +2964,15 @@ export class WorkspaceAdapter implements WorkspacePort {
     }
   }
 
+  /** Fetch a pull request's merge commit into the clone and read what it adds to the head. */
+  async readPullRequestMerge(request: ReadPullRequestMergeRequest): Promise<ReadPullRequestMergeResult> {
+    try {
+      return await readPullRequestMergeIn(this.executorFor(request.recordedHost), request);
+    } catch {
+      return { outcome: 'unknown' };
+    }
+  }
+
   /**
    * BASE1b: refresh one lane branch from `origin/main` by replaying the lane's
    * own commits (`oldBaseCommit..head`, merges excluded) onto the fetched tip,
@@ -4657,6 +4670,17 @@ export class WorkspaceAdapter implements WorkspacePort {
     const inProgressResult = await this.readInProgressOperations(executor, worktreePath, true);
     if (inProgressResult.outcome === 'unknown') {
       return inProgressResult;
+    }
+
+    // 9b. Nested repositories with commits that exist nowhere else. A `present`
+    // answer lands in the same list, so every caller keeps the worktree as
+    // busy; `unknown` keeps it too, as the method's own unknown above.
+    const nestedCommits = await readNestedCommits(executor, worktreePath);
+    if (nestedCommits === 'unknown') {
+      return { outcome: 'unknown', reason: 'the nested commit search could not answer' };
+    }
+    if (nestedCommits === 'present') {
+      inProgressResult.operations.push('nested-commits');
     }
 
     // 10. Last activity.
