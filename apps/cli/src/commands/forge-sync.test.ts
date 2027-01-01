@@ -5,6 +5,7 @@
  */
 
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -525,6 +526,155 @@ describe('forge sync', () => {
     const stored = await readForgeSyncJournal(stateDir);
     expect(stored).not.toBeNull();
     expect(Date.parse(stored!.atIso)).toBeGreaterThanOrEqual(haltFinishedAt);
+  });
+
+  it('forge sync --if-due holds the journal lock before it reads the forge, and a second tick waits and skips', async () => {
+    const lockFile = join(stateDir, 'forge-sync-journal.json.lock');
+    const requests: RecordForgeObservationRequest[] = [];
+    let releaseForge: (() => void) | undefined;
+    let forgeRead = 0;
+    const recordForgeObservation = async (request: RecordForgeObservationRequest) => {
+      requests.push(request);
+      forgeRead += 1;
+      await new Promise<void>((resolve) => {
+        releaseForge = resolve;
+      });
+      return {
+        outcome: 'recorded',
+        repositories: [
+          {
+            projectId: PROJECT,
+            repository: REPOSITORY,
+            pullRequests: 1,
+            mergeRecords: 0,
+            ownerItems: 0,
+            problems: [],
+          },
+        ],
+      };
+    };
+    const runtime = {
+      execution: { recordForgeObservation: { recordForgeObservation } },
+      conductor: { halt: { read: CLEAR_HALT } },
+    } as unknown as FleetCliRuntime;
+
+    const first = forgeSyncIfDue({ ifDue: true }, runtime, { stateDir });
+    // Wait until the first tick is inside the forge read, then check the lock.
+    await vi.waitFor(() => expect(forgeRead).toBe(1));
+    expect(existsSync(lockFile)).toBe(true);
+
+    const second = forgeSyncIfDue({ ifDue: true }, runtime, { stateDir });
+    // Give the second tick time to reach the lock; the forge is still unread a second time.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(forgeRead).toBe(1);
+
+    releaseForge!();
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    expect(firstResult).toMatchObject({ outcome: 'ran', syncOutcome: 'recorded' });
+    // The second tick waited for the lock, saw the first tick's journal entry and skipped.
+    expect(secondResult).toMatchObject({ outcome: 'skipped', reason: 'not-due', syncOutcome: null });
+    expect(requests).toHaveLength(1);
+  });
+
+  it('forge sync --if-due refuses journal-unreadable without reading the forge when the journal lock cannot be acquired', async () => {
+    const { runtime, requests } = periodicRuntime(CLEAR_HALT);
+    // A state directory the lock file cannot be created in: acquiring the lock
+    // fails before any work starts, so the tick refuses without reading the forge.
+    chmodSync(stateDir, 0o555);
+    try {
+      const result = await forgeSyncIfDue({ ifDue: true }, runtime, { stateDir });
+      expect(result).toEqual({ outcome: 'refused', reason: 'journal-unreadable' });
+      expect(requests).toEqual([]);
+    } finally {
+      chmodSync(stateDir, 0o755);
+    }
+  });
+
+  it('forge sync --if-due writes the journal with the tick clock, not an independent system clock', async () => {
+    const { runtime, requests } = periodicRuntime(CLEAR_HALT);
+    const journalFile = join(stateDir, 'forge-sync-journal.json');
+    // A stored time ahead of the tick clock (a rollback) but behind the real
+    // system clock: only the tick's own clock may decide which time stays.
+    const realNow = Date.now();
+    const storedIso = new Date(realNow - 60_000).toISOString();
+    const tickNowIso = new Date(realNow - 10 * 86_400_000).toISOString();
+    writeFileSync(
+      journalFile,
+      JSON.stringify({
+        schemaVersion: 1,
+        atIso: storedIso,
+        outcome: 'recorded',
+        repositoryCount: 1,
+        problemCount: 0,
+      }),
+    );
+    const result = await forgeSyncIfDue({ ifDue: true }, runtime, { stateDir, nowIso: tickNowIso });
+    expect(result).toMatchObject({ outcome: 'ran', syncOutcome: 'recorded' });
+    expect(requests).toHaveLength(1);
+    expect(await readForgeSyncJournal(stateDir)).toEqual({
+      atIso: tickNowIso,
+      outcome: 'recorded',
+      repositoryCount: 1,
+      problemCount: 0,
+    });
+  });
+
+  it('forge sync --if-due remembers a failed journal write for a fresh invocation, not only in this process', async () => {
+    const journalFile = join(stateDir, 'forge-sync-journal.json');
+    const dueJournal = JSON.stringify({
+      schemaVersion: 1,
+      atIso: '2020-01-01T00:00:00.000Z',
+      outcome: 'recorded',
+      repositoryCount: 1,
+      problemCount: 0,
+    });
+    writeFileSync(journalFile, dueJournal);
+    const requests: RecordForgeObservationRequest[] = [];
+    const recordForgeObservation = async (request: RecordForgeObservationRequest) => {
+      requests.push(request);
+      // Make the journal unwritable for the write that follows the forge read.
+      rmSync(journalFile, { recursive: true, force: true });
+      mkdirSync(journalFile);
+      return { outcome: 'recorded', repositories: [] };
+    };
+    const runtime = {
+      execution: { recordForgeObservation: { recordForgeObservation } },
+      conductor: { halt: { read: CLEAR_HALT } },
+    } as unknown as FleetCliRuntime;
+
+    const first = await forgeSyncIfDue({ ifDue: true }, runtime, { stateDir });
+    expect(first).toMatchObject({ outcome: 'refused', reason: 'journal-write-failed' });
+    expect(requests).toHaveLength(1);
+
+    // The old journal still says the tick is due, and the failed write left a
+    // durable trace of the attempt beside it.
+    rmSync(journalFile, { recursive: true, force: true });
+    writeFileSync(journalFile, dueJournal);
+
+    // A fresh module is a fresh process: nothing of the first tick is left in
+    // memory, so only what is on disk can stop the second forge read.
+    vi.resetModules();
+    const fresh = await import('./forge.js');
+    expect(fresh.forgeSyncIfDue).not.toBe(forgeSyncIfDue);
+    const second = await fresh.forgeSyncIfDue({ ifDue: true }, runtime, { stateDir });
+    expect(second).toMatchObject({ outcome: 'skipped', reason: 'not-due', syncOutcome: null });
+    expect(requests).toHaveLength(1);
+  });
+
+  it('forge sync --if-due reads no forge when the attempt cannot be recorded', async () => {
+    const { runtime, requests } = periodicRuntime(async () => {
+      // The state directory turns unwritable before the forge is read, so the
+      // attempt cannot be recorded and the tick must not read the forge.
+      chmodSync(stateDir, 0o555);
+      return { state: 'clear', record: null };
+    });
+    try {
+      const result = await forgeSyncIfDue({ ifDue: true }, runtime, { stateDir });
+      expect(result).toMatchObject({ outcome: 'refused', reason: 'journal-write-failed' });
+      expect(requests).toEqual([]);
+    } finally {
+      chmodSync(stateDir, 0o755);
+    }
   });
 
   it('forge sync journal keeps the newer run time when an older write arrives last', async () => {
