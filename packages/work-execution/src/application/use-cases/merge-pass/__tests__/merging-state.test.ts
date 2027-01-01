@@ -235,6 +235,16 @@ describe('decideMergingSettle', () => {
         expected: 'record-merge' as const,
       },
       {
+        name: 'merged pull request at a different head returns to ready',
+        input: { entry, pr: { status: 'merged' as const, headOid: OTHER_HEAD }, lastIntentAtIso: 'unreadable' as const, nowIso },
+        expected: 'return-to-ready' as const,
+      },
+      {
+        name: 'merged pull request at a different head returns to ready with a recent intent',
+        input: { entry, pr: { status: 'merged' as const, headOid: OTHER_HEAD }, lastIntentAtIso: nine59, nowIso },
+        expected: 'return-to-ready' as const,
+      },
+      {
         name: 'closed pull request returns to ready',
         input: { entry, pr: { status: 'closed' as const, headOid: HEAD }, lastIntentAtIso: 'unreadable' as const, nowIso },
         expected: 'return-to-ready' as const,

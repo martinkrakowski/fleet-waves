@@ -414,13 +414,15 @@ export interface MergeSettleInput {
 /**
  * Decide how a `merging` entry settles (pure). The pull request is read first:
  * a merged, closed or moved-head pull request settles at once, so an unreadable
- * intent never holds it back. Only an open pull request at the same head looks
- * at the intent's age.
+ * intent never holds it back. A merged pull request records a merge only when
+ * its head is the entry's own head; otherwise the merge was of another head and
+ * cannot be recorded as this entry's merge. Only an open pull request at the
+ * same head looks at the intent's age.
  */
 export function decideMergingSettle(input: MergeSettleInput): MergeSettleDecision {
   const { entry, pr, lastIntentAtIso, nowIso } = input;
   if (pr.status === 'merged') {
-    return 'record-merge';
+    return pr.headOid === entry.headOid ? 'record-merge' : 'return-to-ready';
   }
   if (pr.status === 'closed') {
     return 'return-to-ready';
