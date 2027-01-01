@@ -67,6 +67,8 @@ import type {
   MergeDaemonSection,
   MergePolicySection,
   MergeRepositoryPolicy,
+  MergeRuleMode,
+  MergeRuleName,
   MergeVetoConsumerSettings,
   MergeVetoPolicy,
   OwnerSection,
@@ -183,6 +185,8 @@ import {
   LOCAL_SHELF_KEYS,
   MERGE_KEYS,
   MERGE_REPO_KEYS,
+  MERGE_RULE_MODES,
+  MERGE_RULE_NAMES,
   MERGE_VETO_CONSUMER_KEYS,
   MERGE_VETO_KEYS,
   NO_DECISIONS_KEYS,
@@ -4394,6 +4398,37 @@ function readMergeLandAdoption(
   return value as MergeRepositoryPolicy['landAdoption'];
 }
 
+/**
+ * Read `mergeRules` through its own data property. A rejected name or value is
+ * never in a message, and one bad rule refuses the whole setting.
+ */
+function readMergeRules(
+  entry: JsonObject,
+  path: string,
+  errors: string[],
+): MergeRepositoryPolicy['mergeRules'] {
+  const value = readOwnDataProperty(entry as Record<string, unknown>, 'mergeRules');
+  if (!isPlainRecord(value)) {
+    errors.push(`${path}.mergeRules: must be an object`);
+    return undefined;
+  }
+  const before = errors.length;
+  if (hasUnknownKeys(value, MERGE_RULE_NAMES)) {
+    errors.push(`${path}.mergeRules: names must be among ${MERGE_RULE_NAMES.join(', ')}`);
+  }
+  const rules: Partial<Record<MergeRuleName, MergeRuleMode>> = {};
+  for (const name of MERGE_RULE_NAMES.filter((rule) => Object.hasOwn(value, rule))) {
+    const written = readOwnDataProperty(value, name);
+    const mode = MERGE_RULE_MODES.find((known) => known === written);
+    if (mode === undefined) {
+      errors.push(`${path}.mergeRules.${name}: must be one of ${MERGE_RULE_MODES.join(', ')}`);
+    } else {
+      rules[name] = mode;
+    }
+  }
+  return errors.length === before ? rules : undefined;
+}
+
 function readMergePremergePosterLogin(
   entry: JsonObject,
   path: string,
@@ -4528,7 +4563,7 @@ function buildMergeRepositoryPolicy(
 ): MergeRepositoryPolicy {
   const { shadow, unattended, requiredContexts, requiredContextApps, updateBranch } = fields;
   const { macosProcedure, maxAttempts, checksGraceMinutes, veto, prepare } = fields;
-  const { premergePosterLogin, landAdoption } = fields;
+  const { premergePosterLogin, landAdoption, mergeRules } = fields;
   return {
     projectId,
     ...(shadow !== undefined ? { shadow } : {}),
@@ -4540,6 +4575,7 @@ function buildMergeRepositoryPolicy(
     ...(maxAttempts !== undefined ? { maxAttempts } : {}),
     ...(premergePosterLogin !== undefined ? { premergePosterLogin } : {}),
     ...(landAdoption !== undefined ? { landAdoption } : {}),
+    ...(mergeRules !== undefined ? { mergeRules } : {}),
     ...(checksGraceMinutes !== undefined ? { checksGraceMinutes } : {}),
     ...(veto !== undefined ? { veto } : {}),
     ...(prepare !== undefined ? { prepare } : {}),
@@ -4598,6 +4634,7 @@ function parseMergeRepository(
     landAdoption: ifPresent(entry, 'landAdoption', () =>
       readMergeLandAdoption(entry, path, errors),
     ),
+    mergeRules: ifPresent(entry, 'mergeRules', () => readMergeRules(entry, path, errors)),
     checksGraceMinutes: ifPresent(entry, 'checksGraceMinutes', () =>
       readMergeInteger(
         entry,
