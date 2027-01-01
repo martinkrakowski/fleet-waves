@@ -211,20 +211,44 @@ describe('MergePolicyAdapter mergeRules', () => {
     expect(keyGets).toBe(0);
   });
 
-  it('answers for a proxy from its plain data and is unknown when it throws', async () => {
-    const proxied = new Proxy({ size: 'off' }, {});
-    const ok = await read(repository({ mergeRules: proxied }));
-    expect(ok).toEqual(knownWith({ size: 'off' }));
+  it('is unknown for a proxy, whose own keys it can hide', async () => {
+    // A Proxy's own-key report is a trap: over `{surprise:'off'}` it can report no own keys at
+    // all, and over `{size:'off', surprise:'off'}` it can report only `size`. A rule hidden that
+    // way would read as absent, and an absent rule reads as off, so the whole policy is refused
+    // instead of answering a policy that never carried the hidden rule.
+    const hiding = new Proxy({ surprise: 'off' }, { ownKeys: () => [] });
+    expect(await read(repository({ mergeRules: hiding }))).toEqual(UNKNOWN_INSTALLATION_INVALID);
 
+    const partial = new Proxy({ size: 'off', surprise: 'off' }, { ownKeys: () => ['size'] });
+    expect(await read(repository({ mergeRules: partial }))).toEqual(UNKNOWN_INSTALLATION_INVALID);
+
+    // A Proxy without traps reports plain data and is refused all the same: no reflection channel
+    // tells it apart from one that hides a key, so its data cannot be trusted to be all of it.
+    const plain = new Proxy({ size: 'off' }, {});
+    expect(await read(repository({ mergeRules: plain }))).toEqual(UNKNOWN_INSTALLATION_INVALID);
+
+    // The repository record may be a Proxy too: it can hide an extra own key from the key check
+    // that refuses every field the adapter does not know.
+    const record = repository({ surprise: 1 });
+    const hidingRecord = new Proxy(record, {
+      ownKeys: () => Object.keys(record).filter((key) => key !== 'surprise'),
+    });
+    expect(await read(hidingRecord)).toEqual(UNKNOWN_INSTALLATION_INVALID);
+  });
+
+  it('never runs a trap of a proxy', async () => {
+    // The Proxy is refused before any trap of it runs, so a throwing trap never runs either.
+    let trapRuns = 0;
     const throwing = new Proxy(
       { size: 'off' },
       {
         getPrototypeOf() {
+          trapRuns += 1;
           throw new Error('trap');
         },
       },
     );
-    const bad = await read(repository({ mergeRules: throwing }));
-    expect(bad).toEqual(UNKNOWN_INSTALLATION_INVALID);
+    expect(await read(repository({ mergeRules: throwing }))).toEqual(UNKNOWN_INSTALLATION_INVALID);
+    expect(trapRuns).toBe(0);
   });
 });

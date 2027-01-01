@@ -51,6 +51,9 @@ export interface MergePolicyRepository {
    * on: a rule left out has no mode here and reads as `off`, a permissive default with no
    * effect until a rule reads this setting. Before any rule consumes `mergeRules`, decide
    * whether omission should stay `off` or fail closed; never inherit `off` silently.
+   *
+   * A setting that is not plain data (a Proxy, an accessor, a non-object) makes the whole merge
+   * policy unknown, never a policy that carries no rule.
    */
   readonly mergeRules?: MergePolicyRules;
   /** The app that must post each named required check. Present only when the source carries the key. */
