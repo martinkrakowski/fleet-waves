@@ -7,7 +7,7 @@ import { terminalJson } from '../terminal-json.js';
 const HOSTILE = '\u007f\u0085\u2028\u2029\u202a\u202e\u2066\u2069';
 
 describe('terminalJson', () => {
-  it('escapes control and direction characters and parses to the same value', () => {
+  it('terminalJson escapes control and direction characters and parses to the same value', () => {
     const value = { text: `before${HOSTILE}after` };
     const json = terminalJson(value);
 
