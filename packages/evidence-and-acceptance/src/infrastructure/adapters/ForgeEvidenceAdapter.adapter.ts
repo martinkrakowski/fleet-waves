@@ -54,6 +54,12 @@ function parseJson(raw: string): unknown {
 const MAX_REQUIRED_CONTEXTS = 16;
 const MAX_CONTEXT_LENGTH = 64;
 const MAX_NON_REQUIRED_REPORTED = 64;
+const MAX_MUST_PASS_APPS = 16;
+const APP_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,99}$/;
+/** A forge answer larger than this is never parsed. */
+const MAX_FORGE_ANSWER_BYTES = 1024 * 1024;
+/** A check name or app slug one of these never matches anything. */
+const RESERVED_NAMES: readonly string[] = ['__proto__', 'constructor', 'prototype'];
 
 type RequiredContexts =
   | { readonly status: 'known'; readonly contexts: ReadonlySet<string> }
@@ -243,6 +249,39 @@ function readIgnoredStatus(
     : null;
 }
 
+/** A validated copy of the app-named checks; null when the field is present but unusable. */
+function readMustPassApps(
+  raw: unknown,
+  mustPass: ReadonlySet<string>,
+): AttestationCiRule['mustPassApps'] | null {
+  if (raw === undefined) {
+    return undefined;
+  }
+  try {
+    if (!Array.isArray(raw) || types.isProxy(raw) || raw.length === 0 || raw.length > MAX_MUST_PASS_APPS) {
+      return null;
+    }
+    const entries: { readonly context: string; readonly appSlug: string }[] = [];
+    const seen = new Set<string>();
+    for (let index = 0; index < raw.length; index += 1) {
+      const entry = dataValue(raw, String(index));
+      const context = entry.ok ? plainField(entry.value, 'context').value : undefined;
+      const appSlug = entry.ok ? plainField(entry.value, 'appSlug').value : undefined;
+      if (typeof context !== 'string' || !mustPass.has(context) || seen.has(context)) {
+        return null;
+      }
+      if (typeof appSlug !== 'string' || !APP_SLUG_PATTERN.test(appSlug)) {
+        return null;
+      }
+      seen.add(context);
+      entries.push({ context, appSlug });
+    }
+    return entries;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The request's attestation rule, read once into a plain copy: undefined when the request has none, null
  * when it has one that cannot be read or is malformed. Never throws and never runs a getter.
@@ -258,15 +297,27 @@ function readAttestationRule(request: unknown): AttestationCiRule | null | undef
     }
     const names = validateRequiredContexts(plainField(field.value, 'mustPass').value);
     const ignored = plainField(field.value, 'ignorePendingStatus');
-    if (names.status !== 'known' || !ignored.ok) {
+    const apps = plainField(field.value, 'mustPassApps');
+    if (names.status !== 'known' || !ignored.ok || !apps.ok) {
       return null;
     }
     const mustPass = [...names.contexts];
+    const mustPassApps = readMustPassApps(apps.value, names.contexts);
+    if (mustPassApps === null) {
+      return null;
+    }
     if (ignored.value === undefined) {
-      return { mustPass };
+      return { mustPass, ...(mustPassApps === undefined ? {} : { mustPassApps }) };
     }
     const ignorePendingStatus = readIgnoredStatus(ignored.value, names.contexts);
-    return ignorePendingStatus === null ? null : { mustPass, ignorePendingStatus };
+    if (ignorePendingStatus === null) {
+      return null;
+    }
+    return {
+      mustPass,
+      ignorePendingStatus,
+      ...(mustPassApps === undefined ? {} : { mustPassApps }),
+    };
   } catch {
     return null;
   }
@@ -283,6 +334,113 @@ function requirePassed(classified: CiClassification, parsed: unknown, mustPass: 
     return named.length > 0 && named.every((entry) => entry?.bucket === 'pass');
   });
   return passed ? classified : { ...classified, ciState: 'unknown' };
+}
+
+/** One named field of a parsed forge answer, read only when it is an own data property. */
+function answerField(source: unknown, key: string): { readonly ok: boolean; readonly value?: unknown } {
+  return source === null || typeof source !== 'object' || Array.isArray(source)
+    ? { ok: false }
+    : dataValue(source, key);
+}
+
+/** One check run of the check-runs answer as its named fields; null when a needed field is missing or mistyped. */
+function readCheckRunEntry(run: unknown): {
+  readonly name: unknown;
+  readonly headSha: unknown;
+  readonly appSlug: unknown;
+  readonly status: unknown;
+  readonly conclusion: unknown;
+} | null {
+  const name = answerField(run, 'name');
+  const headSha = answerField(run, 'head_sha');
+  const app = answerField(run, 'app');
+  const status = answerField(run, 'status');
+  const conclusion = answerField(run, 'conclusion');
+  if (!name.ok || !headSha.ok || !status.ok || !conclusion.ok || !app.ok) {
+    return null;
+  }
+  const slug = answerField(app.value, 'slug');
+  return slug.ok
+    ? { name: name.value, headSha: headSha.value, appSlug: slug.value, status: status.value, conclusion: conclusion.value }
+    : null;
+}
+
+/** A check name or app slug that matches nothing: the answer can never prove one of these. */
+function isReservedName(value: unknown): boolean {
+  return typeof value === 'string' && RESERVED_NAMES.includes(value);
+}
+
+/** Whether the check-runs answer proves that every run of this name was this app's and succeeded. */
+function provesAppCheckRun(payload: unknown, context: string, appSlug: string, headSha: string): boolean {
+  const runs = answerField(payload, 'check_runs');
+  const totalCount = answerField(payload, 'total_count');
+  if (!runs.ok || !Array.isArray(runs.value) || runs.value.length < 1) {
+    return false;
+  }
+  if (typeof totalCount.value !== 'number' || !Number.isInteger(totalCount.value)) {
+    return false;
+  }
+  if (totalCount.value !== runs.value.length) {
+    return false;
+  }
+  return runs.value.every((run) => {
+    const entry = readCheckRunEntry(run);
+    return (
+      entry !== null &&
+      !isReservedName(entry.name) &&
+      entry.name === context &&
+      entry.headSha === headSha &&
+      !isReservedName(entry.appSlug) &&
+      entry.appSlug === appSlug &&
+      entry.status === 'completed' &&
+      entry.conclusion === 'success'
+    );
+  });
+}
+
+/** Whether the statuses list holds no entry whose context is one of the app-named check names. */
+function statusesHoldNoNamedContext(payload: unknown, contexts: ReadonlySet<string>): boolean {
+  if (!Array.isArray(payload) || payload.length >= 100) {
+    return false;
+  }
+  return !payload.some(
+    (entry) => answerField(entry, 'context').ok && contexts.has(entry['context'] as string),
+  );
+}
+
+/** The parsed JSON of one read-only forge answer, or null when the call was refused, oversized or unparsable. */
+async function readForgeAnswer(
+  runGh: NonNullable<ForgeEvidenceOptions['runGh']>,
+  path: string,
+): Promise<unknown> {
+  const answer = await runGh(['api', path]);
+  if (answer.exitCode !== 0 || Buffer.byteLength(answer.stdout, 'utf8') > MAX_FORGE_ANSWER_BYTES) {
+    return null;
+  }
+  return parseJson(answer.stdout);
+}
+
+/**
+ * The forge proof for app-named checks: every asked name must be check runs of the named app that all
+ * succeeded, and no commit status may carry the name. Any doubt is false, so the CI state stays `unknown`.
+ */
+async function proveAppChecks(
+  runGh: NonNullable<ForgeEvidenceOptions['runGh']>,
+  commitPath: string,
+  headSha: string,
+  apps: NonNullable<AttestationCiRule['mustPassApps']>,
+): Promise<boolean> {
+  for (const { context, appSlug } of apps) {
+    const runs = await readForgeAnswer(
+      runGh,
+      `${commitPath}/check-runs?check_name=${encodeURIComponent(context)}&filter=latest&per_page=100`,
+    );
+    if (runs === null || !provesAppCheckRun(runs, context, appSlug, headSha)) {
+      return false;
+    }
+  }
+  const statuses = await readForgeAnswer(runGh, `${commitPath}/statuses?per_page=100`);
+  return statuses !== null && statusesHoldNoNamedContext(statuses, new Set(apps.map((entry) => entry.context)));
 }
 
 /** True only when the payload shows no check run at all under the asked name. */
@@ -374,6 +532,7 @@ export class ForgeEvidenceAdapter implements ForgeEvidencePort {
   private async classifyChecks(
     runGh: NonNullable<ForgeEvidenceOptions['runGh']>,
     commitPath: string,
+    headSha: string,
     parsed: unknown,
     required: RequiredContexts,
     rule: AttestationCiRule | null | undefined,
@@ -385,7 +544,16 @@ export class ForgeEvidenceAdapter implements ForgeEvidencePort {
       return { ciState: 'unknown' };
     }
     const counted = await this.withoutOwnPendingStatus(runGh, commitPath, parsed, rule.ignorePendingStatus);
-    return requirePassed(ciStateFromBuckets(counted, required), counted, rule.mustPass);
+    const classified = requirePassed(ciStateFromBuckets(counted, required), counted, rule.mustPass);
+    if (
+      rule.mustPassApps === undefined ||
+      (classified.ciState !== 'pass' && classified.ciState !== 'pending')
+    ) {
+      return classified;
+    }
+    return (await proveAppChecks(runGh, commitPath, headSha, rule.mustPassApps))
+      ? classified
+      : { ...classified, ciState: 'unknown' };
   }
 
   /**
@@ -493,7 +661,7 @@ export class ForgeEvidenceAdapter implements ForgeEvidencePort {
       ]);
       const classified: CiClassification =
         checks.exitCode === 0 || checks.exitCode === 8
-          ? await this.classifyChecks(runGh, `repos/${owner}/${repo}/commits/${candidateHeadSha}`, parseJson(checks.stdout), requiredContexts, attestation)
+          ? await this.classifyChecks(runGh, `repos/${owner}/${repo}/commits/${candidateHeadSha}`, candidateHeadSha, parseJson(checks.stdout), requiredContexts, attestation)
           : { ciState: 'unknown' };
       const { ciState } = classified;
 

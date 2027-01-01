@@ -13,6 +13,8 @@ export interface ReadHeadCiStateRequest {
   readonly attestation?: {
     readonly mustPass: readonly string[];
     readonly ignorePendingStatus?: { readonly context: string; readonly posterLogin: string };
+    /** For a name listed here the check passes only when that app made it; without the field the name alone decides. */
+    readonly mustPassApps?: readonly { readonly context: string; readonly appSlug: string }[];
   };
 }
 

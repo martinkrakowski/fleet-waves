@@ -668,6 +668,36 @@ async function readRollup(
 
 type AttestationRule = NonNullable<ReadHeadCiFailureDetailsRequest['attestation']>;
 
+const APP_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,99}$/;
+const MAX_MUST_PASS_APPS = 16;
+
+/**
+ * The app-named checks of the rule, read as `mustPassApps`; undefined when the rule names no app, and
+ * null when it names one in a way the rule cannot carry, which makes the whole field not passed.
+ */
+function readMustPassApps(
+  raw: AttestationRule['mustPassApps'],
+  mustPass: readonly string[],
+): AttestationRule['mustPassApps'] | null {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_MUST_PASS_APPS) {
+    return null;
+  }
+  const read = new Set<string>();
+  for (const entry of raw) {
+    if (!isRecord(entry) || typeof entry['context'] !== 'string' || typeof entry['appSlug'] !== 'string') {
+      return null;
+    }
+    if (!mustPass.includes(entry['context']) || read.has(entry['context']) || !APP_SLUG_PATTERN.test(entry['appSlug'])) {
+      return null;
+    }
+    read.add(entry['context']);
+  }
+  return raw;
+}
+
 /** True only when the answer shows no check run at all under the asked name. */
 function hasNoCheckRun(payload: unknown): boolean {
   return isRecord(payload) && payload['total_count'] === 0;
@@ -734,10 +764,20 @@ function mustPassField(contexts: readonly ContextFact[], attestation: Attestatio
   if (attestation === undefined) {
     return {};
   }
-  const { mustPass } = attestation;
+  const { mustPass, mustPassApps } = attestation;
+  const apps = readMustPassApps(mustPassApps, mustPass);
+  if (apps === null) {
+    return { mustPassPassed: false };
+  }
   const passed = (name: string): boolean => {
     const named = contexts.filter((context) => context.name === name);
-    return named.length > 0 && named.every((context) => context.passing);
+    if (named.length === 0) {
+      return false;
+    }
+    const app = apps?.find((entry) => entry.context === name);
+    return app === undefined
+      ? named.every((context) => context.passing)
+      : named.every((context) => context.kind === 'check-run' && context.appSlug === app.appSlug && context.passing);
   };
   return { mustPassPassed: mustPass.length > 0 && mustPass.every(passed) };
 }

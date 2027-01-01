@@ -23,6 +23,9 @@ type GhScript = {
   readonly pulls?: GhCommandResult | Error | readonly (GhCommandResult | Error)[];
   readonly checks?: GhCommandResult | Error;
   readonly threads?: GhCommandResult | Error;
+  /** One answer per `check-runs?check_name=` path; a missing name answers the default. */
+  readonly checkRuns?: (path: string) => GhCommandResult | Error | undefined;
+  readonly statuses?: GhCommandResult | Error;
 };
 
 function pullsResponse(entries: readonly unknown[]): GhCommandResult {
@@ -40,6 +43,27 @@ function checksResponse(buckets: readonly string[], exitCode = 0): GhCommandResu
 /** Named checks, as `gh pr checks --json name,bucket` answers them. */
 function namedChecks(entries: readonly (readonly [string, string])[], exitCode = 0): GhCommandResult {
   return { exitCode, stdout: JSON.stringify(entries.map(([name, bucket]) => ({ name, bucket }))) };
+}
+
+/** The check-runs answer of the forge for one `check_name` read. */
+function checkRunsAnswer(
+  runs: readonly Record<string, unknown>[],
+  totalCount: unknown = undefined,
+): GhCommandResult {
+  const payload: Record<string, unknown> = {
+    total_count: totalCount === undefined ? runs.length : totalCount,
+    check_runs: runs,
+  };
+  return { exitCode: 0, stdout: JSON.stringify(payload) };
+}
+
+/** One completed successful check run of one app, as the check-runs answer holds it. */
+function appCheckRun(name: string, slug: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return { name, head_sha: HEAD, app: { slug }, status: 'completed', conclusion: 'success', ...extra };
+}
+
+function statusesAnswer(entries: readonly Record<string, unknown>[]): GhCommandResult {
+  return { exitCode: 0, stdout: JSON.stringify(entries) };
 }
 
 function threadsResponse(totalCount: number, unresolvedCount: number): GhCommandResult {
@@ -70,7 +94,11 @@ function recordedGh(script: GhScript = {}): {
         ? script.checks
         : args[1] === 'graphql'
           ? script.threads
-          : pullsQueue[pullsIndex++];
+          : (args[1] ?? '').includes('/check-runs')
+            ? script.checkRuns?.(args[1] ?? '')
+            : (args[1] ?? '').includes('/statuses')
+              ? script.statuses
+              : pullsQueue[pullsIndex++];
     if (step instanceof Error) {
       throw step;
     }
@@ -580,5 +608,232 @@ describe('ForgeEvidenceAdapter attestation rule', () => {
     const adapter = new ForgeEvidenceAdapter({ owner: OWNER, repo: REPO, runGh });
     const request = accessor('attestation', { candidateHeadSha: HEAD }) as { candidateHeadSha: string };
     expect((await adapter.readForgeCheckStatus(request)).ciState).toBe('unknown');
+  });
+});
+
+describe('ForgeEvidenceAdapter attestation app rule', () => {
+  const APP_SLUG = 'github-actions';
+  const APP_ENTRY = { context: 'gate', appSlug: APP_SLUG };
+  /** The four gh calls of today for this request, before the app proof adds any. */
+  const BASE_CALLS = [
+    ['api', `repos/${OWNER}/${REPO}/commits/${HEAD}/pulls`],
+    ['pr', 'checks', String(PR_NUMBER), '-R', `${OWNER}/${REPO}`, '--json', 'name,bucket'],
+    ['api', `repos/${OWNER}/${REPO}/commits/${HEAD}/pulls`],
+    [
+      'api',
+      'graphql',
+      '-f',
+      `query=${UNRESOLVED_THREADS_QUERY}`,
+      '-F',
+      `owner=${OWNER}`,
+      '-F',
+      `repo=${REPO}`,
+      '-F',
+      `number=${PR_NUMBER}`,
+    ],
+  ];
+  const CHECK_RUNS_CALL = ['api', `repos/${OWNER}/${REPO}/commits/${HEAD}/check-runs?check_name=gate&filter=latest&per_page=100`];
+  const STATUSES_CALL = ['api', `repos/${OWNER}/${REPO}/commits/${HEAD}/statuses?per_page=100`];
+
+  const read = async (
+    script: GhScript,
+    request: object,
+  ): Promise<{ readonly ciState: string; readonly calls: readonly (readonly string[])[] }> => {
+    const { runGh, calls } = recordedGh(script);
+    const adapter = new ForgeEvidenceAdapter({ owner: OWNER, repo: REPO, runGh });
+    const status = await adapter.readForgeCheckStatus({
+      candidateHeadSha: HEAD,
+      ...request,
+    } as Parameters<ForgeEvidenceAdapter['readForgeCheckStatus']>[0]);
+    return { ciState: status.ciState, calls };
+  };
+
+  it('a rule without app names reads as before', async () => {
+    const result = await read({ checks: namedChecks([['gate', 'pass']]) }, { attestation: { mustPass: ['gate'] } });
+    expect(result.ciState).toBe('pass');
+    expect(result.calls).toEqual(BASE_CALLS);
+    const withAbsentField = await read(
+      { checks: namedChecks([['gate', 'pass']]) },
+      { attestation: { mustPass: ['gate'], mustPassApps: undefined } },
+    );
+    expect(withAbsentField.ciState).toBe('pass');
+    expect(withAbsentField.calls).toEqual(BASE_CALLS);
+  });
+
+  it('a required check by another app does not pass in the CI state read', async () => {
+    const byAnotherApp = await read(
+      {
+        checks: namedChecks([['gate', 'pass']]),
+        checkRuns: () => checkRunsAnswer([appCheckRun('gate', 'other-app')]),
+        statuses: statusesAnswer([]),
+      },
+      { attestation: { mustPass: ['gate'], mustPassApps: [APP_ENTRY] } },
+    );
+    expect(byAnotherApp.ciState).toBe('unknown');
+    const missingCheck = await read(
+      {
+        checks: namedChecks([['gate', 'pass']]),
+        checkRuns: () => checkRunsAnswer([]),
+        statuses: statusesAnswer([]),
+      },
+      { attestation: { mustPass: ['gate'], mustPassApps: [APP_ENTRY] } },
+    );
+    expect(missingCheck.ciState).toBe('unknown');
+  });
+
+  it('a commit status with the name of a required check does not pass when an app is named', async () => {
+    const withStatus = await read(
+      {
+        checks: namedChecks([['gate', 'pass']]),
+        checkRuns: () => checkRunsAnswer([appCheckRun('gate', APP_SLUG)]),
+        statuses: statusesAnswer([{ context: 'gate', state: 'success', creator: { login: 'example-poster' } }]),
+      },
+      { attestation: { mustPass: ['gate'], mustPassApps: [APP_ENTRY] } },
+    );
+    expect(withStatus.ciState).toBe('unknown');
+  });
+
+  it('a required check by the named app passes when no commit status carries the name, in the recorded call order', async () => {
+    const result = await read(
+      {
+        checks: namedChecks([['gate', 'pass']]),
+        checkRuns: () => checkRunsAnswer([appCheckRun('gate', APP_SLUG)]),
+        statuses: statusesAnswer([]),
+      },
+      { attestation: { mustPass: ['gate'], mustPassApps: [APP_ENTRY] } },
+    );
+    expect(result.ciState).toBe('pass');
+    expect(result.calls).toEqual([...BASE_CALLS.slice(0, 2), CHECK_RUNS_CALL, STATUSES_CALL, ...BASE_CALLS.slice(2)]);
+  });
+
+  it('a malformed app name in the rule answers unknown', async () => {
+    for (const badSlug of ['Gate', 'gate_', '-gate', 'a'.repeat(101), '', 5, null, { slug: APP_SLUG }]) {
+      const result = await read(
+        { checks: namedChecks([['gate', 'pass']]) },
+        { attestation: { mustPass: ['gate'], mustPassApps: [{ context: 'gate', appSlug: badSlug }] } },
+      );
+      expect(result.ciState, JSON.stringify(badSlug)).toBe('unknown');
+      expect(result.calls, JSON.stringify(badSlug)).toEqual(BASE_CALLS);
+    }
+  });
+
+  const accessor = (key: string, rest: object = {}): object =>
+    Object.defineProperty({ ...rest }, key, {
+      enumerable: true,
+      get() {
+        throw new Error('the getter must never run');
+      },
+    });
+  const namedApps = (entries: readonly (readonly [string, string])[]): readonly Record<string, unknown>[] =>
+    entries.map(([context, appSlug]) => ({ context, appSlug }));
+
+  it.each([
+    ['not an array', 'gate'],
+    ['an array-like object', { length: 1, 0: APP_ENTRY }],
+    ['a proxy', new Proxy([APP_ENTRY], {})],
+    ['an empty list', []],
+    ['seventeen entries', Array.from({ length: 17 }, () => APP_ENTRY)],
+    ['an entry that is no plain object', ['gate']],
+    ['an accessor entry', [accessor('context', { appSlug: APP_SLUG })]],
+    ['an accessor context', [accessor('context', { ...APP_ENTRY, context: undefined })]],
+    ['an accessor app slug', [accessor('appSlug', { ...APP_ENTRY, appSlug: undefined })]],
+    ['a name outside mustPass', namedApps([['other', APP_SLUG]])],
+    ['a name that stands twice', namedApps([['gate', APP_SLUG], ['gate', APP_SLUG]])],
+    ['an accessor field on the rule', accessor('mustPassApps', { mustPass: ['gate'] })],
+  ])('answers unknown, without throwing, for a bad app list: %s', async (_title, mustPassApps) => {
+    const result = await read(
+      { checks: namedChecks([['gate', 'pass']]) },
+      { attestation: { mustPass: ['gate'], mustPassApps } },
+    );
+    expect(result.ciState).toBe('unknown');
+    expect(result.calls).toEqual(BASE_CALLS);
+  });
+
+  it('answers unknown when the check runs of a named app cannot be read', async () => {
+    const refused = await read(
+      {
+        checks: namedChecks([['gate', 'pass']]),
+        checkRuns: () => ({ exitCode: 1, stdout: '' }),
+      },
+      { attestation: { mustPass: ['gate'], mustPassApps: [APP_ENTRY] } },
+    );
+    expect(refused.ciState).toBe('unknown');
+    const rejecting = await read(
+      {
+        checks: namedChecks([['gate', 'pass']]),
+        checkRuns: () => new Error('boom'),
+      },
+      { attestation: { mustPass: ['gate'], mustPassApps: [APP_ENTRY] } },
+    );
+    expect(rejecting.ciState).toBe('unknown');
+  });
+
+  it('an oversized check runs answer is refused before it is parsed', async () => {
+    const result = await read(
+      {
+        checks: namedChecks([['gate', 'pass']]),
+        checkRuns: () => ({ exitCode: 0, stdout: '['.repeat(1024 * 1024 + 1) }),
+      },
+      { attestation: { mustPass: ['gate'], mustPassApps: [APP_ENTRY] } },
+    );
+    expect(result.ciState).toBe('unknown');
+  });
+
+  it.each([
+    ['unparsable text', { exitCode: 0, stdout: '{' }],
+    ['a total_count that is a text', checkRunsAnswer([appCheckRun('gate', APP_SLUG)], '1')],
+    ['a truncated answer', checkRunsAnswer([appCheckRun('gate', APP_SLUG)], 2)],
+    ['an empty answer', checkRunsAnswer([])],
+    ['an array-like check_runs', { exitCode: 0, stdout: JSON.stringify({ total_count: 1, check_runs: { length: 1, 0: appCheckRun('gate', APP_SLUG) } }) }],
+    ['a run without app', { exitCode: 0, stdout: JSON.stringify({ total_count: 1, check_runs: [{ name: 'gate', head_sha: HEAD, status: 'completed', conclusion: 'success' }] }) }],
+    ['a run without head sha', { exitCode: 0, stdout: JSON.stringify({ total_count: 1, check_runs: [{ name: 'gate', app: { slug: APP_SLUG }, status: 'completed', conclusion: 'success' }] }) }],
+    ['a run without status', { exitCode: 0, stdout: JSON.stringify({ total_count: 1, check_runs: [{ name: 'gate', head_sha: HEAD, app: { slug: APP_SLUG }, conclusion: 'success' }] }) }],
+    ['a run without conclusion', { exitCode: 0, stdout: JSON.stringify({ total_count: 1, check_runs: [{ name: 'gate', head_sha: HEAD, app: { slug: APP_SLUG }, status: 'completed' }] }) }],
+    ['a run of another head', checkRunsAnswer([appCheckRun('gate', APP_SLUG, { head_sha: OTHER_HEAD })])],
+    ['an app that is null', checkRunsAnswer([appCheckRun('gate', APP_SLUG, { app: null })])],
+    ['a run that is not complete', checkRunsAnswer([appCheckRun('gate', APP_SLUG, { status: 'in_progress' })])],
+    ['a run that did not succeed', checkRunsAnswer([appCheckRun('gate', APP_SLUG, { conclusion: 'failure' })])],
+    ['a run with a reserved name', checkRunsAnswer([appCheckRun('__proto__', APP_SLUG)])],
+  ])('the check runs answer of %s proves nothing and reads unknown', async (_title, checkRuns) => {
+    const result = await read(
+      {
+        checks: namedChecks([['gate', 'pass']]),
+        checkRuns: () => checkRuns as GhCommandResult,
+        statuses: statusesAnswer([]),
+      },
+      { attestation: { mustPass: ['gate'], mustPassApps: [APP_ENTRY] } },
+    );
+    expect(result.ciState).toBe('unknown');
+  });
+
+  it.each([
+    ['a list of one hundred statuses', Array.from({ length: 100 }, () => ({ context: 'other', state: 'success' }))],
+    ['an array-like statuses answer', { length: 1, 0: { context: 'other', state: 'success' } }],
+    ['a refused statuses answer', { exitCode: 1, stdout: '' }],
+    ['unparsable statuses text', { exitCode: 0, stdout: '[' }],
+  ])('the statuses answer of %s proves nothing and reads unknown', async (_title, statuses) => {
+    const result = await read(
+      {
+        checks: namedChecks([['gate', 'pass']]),
+        checkRuns: () => checkRunsAnswer([appCheckRun('gate', APP_SLUG)]),
+        statuses: statuses as GhCommandResult,
+      },
+      { attestation: { mustPass: ['gate'], mustPassApps: [APP_ENTRY] } },
+    );
+    expect(result.ciState).toBe('unknown');
+  });
+
+  it('extra keys in the check runs answer change nothing', async () => {
+    const run = { ...appCheckRun('gate', APP_SLUG), details_url: 'https://example.invalid', id: 9 };
+    const payload = { total_count: 1, check_runs: [run], url: 'https://example.invalid/answer' };
+    const result = await read(
+      {
+        checks: namedChecks([['gate', 'pass']]),
+        checkRuns: () => ({ exitCode: 0, stdout: JSON.stringify(payload) }),
+        statuses: statusesAnswer([]),
+      },
+      { attestation: { mustPass: ['gate'], mustPassApps: [APP_ENTRY] } },
+    );
+    expect(result.ciState).toBe('pass');
   });
 });
