@@ -191,6 +191,13 @@ export function startIncompleteReasonCode(reason: string): StartIncompleteReason
   return null;
 }
 
+const BRIEF_CODES: readonly string[] = ['brief-rejected', 'brief-acceptance-spec-shell', 'no-acceptance-spec', 'pr-notes-missing'];
+
+/** Whether a start answered with a code for its brief. No proof against the brief: a failure of its host has the same code. */
+export function startAnswerNamesBrief(reason: unknown): boolean {
+  return typeof reason === 'string' && BRIEF_CODES.includes(startIncompleteReasonCode(reason) ?? reason);
+}
+
 /** The single-line summary for a crashed-start attention item. */
 export function crashedStartNoticeSummary(options: {
   readonly slotIndex: number | null;

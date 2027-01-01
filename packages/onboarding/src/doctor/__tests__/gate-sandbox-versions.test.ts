@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -259,5 +259,50 @@ describe('probeGateSandboxVersions', () => {
     commit('bump');
     expect(await probeGateSandboxVersions('local', deps, { configPath }))
       .toEqual({ outcome: 'fail', reason: 'node 22.1.0 is listed, the repository asks for 24' });
+  });
+  it('reports no configuration when its folder is absent', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'sandbox-versions-'));
+    const answer = { outcome: 'unknown', reason: 'no sandbox configuration' };
+    expect(await probeGateSandboxVersions('local', deps, { configPath: join(root, 'missing', 'gate-sandbox.conf') }))
+      .toEqual(answer);
+    expect(await probeGateSandboxVersions('local', deps, { configPath: join(root, 'a', 'b', 'c', 'gate-sandbox.conf') }))
+      .toEqual(answer);
+  });
+  it('reports a configuration behind a link or a closed folder as unreadable', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'sandbox-versions-'));
+    const answer = { outcome: 'unknown', reason: 'the sandbox configuration cannot be read' };
+    const dangling = join(root, 'dangling');
+    await symlink(join(root, 'nowhere'), dangling);
+    expect(await probeGateSandboxVersions('local', deps, { configPath: dangling })).toEqual(answer);
+    expect(await probeGateSandboxVersions('local', deps, { configPath: join(dangling, 'gate-sandbox.conf') })).toEqual(answer);
+    if (typeof process.getuid === 'function' && process.getuid() === 0) return;
+    const closed = join(root, 'closed');
+    await mkdir(closed);
+    await chmod(closed, 0o444);
+    try {
+      expect(await probeGateSandboxVersions('local', deps, { configPath: join(closed, 'gate-sandbox.conf') })).toEqual(answer);
+    } finally {
+      await chmod(closed, 0o700);
+    }
+  });
+  it('reads a configuration through a link and refuses a folder, a file parent or an unreadable file', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'sandbox-versions-'));
+    const configPath = join(root, 'gate-sandbox.conf');
+    const answer = { outcome: 'unknown', reason: 'the sandbox configuration cannot be read' };
+    await writeFile(configPath, CONFIG);
+    await symlink(configPath, join(root, 'link.conf'));
+    expect(await probeGateSandboxVersions('local', deps, { configPath: join(root, 'link.conf') }))
+      .toEqual({ outcome: 'unknown', reason: `${noNode}; ${noYarn}` });
+    expect(await probeGateSandboxVersions('local', deps, { configPath: root })).toEqual(answer);
+    expect(await probeGateSandboxVersions('local', deps, { configPath: join(configPath, 'nested') })).toEqual(answer);
+    if (typeof process.getuid === 'function' && process.getuid() === 0) return;
+    await chmod(configPath, 0o000);
+    try {
+      const result = await probeGateSandboxVersions('local', deps, { configPath });
+      expect(result.outcome).toBe('unknown');
+      expect(result.reason).not.toBe('no sandbox configuration');
+    } finally {
+      await chmod(configPath, 0o600);
+    }
   });
 });

@@ -574,8 +574,16 @@ describe('the real host over a throwaway repository', () => {
     }
   });
 
+  /**
+   * Git's automatic maintenance is off: newer versions detach it after a commit, and it then removes its lock file
+   * under `.git/objects` at a moment of its own, which gives that folder a fresh time after the test set it back.
+   */
   function git(cwd: string, ...args: string[]): string {
-    return execFileSync('git', ['-c', 'user.email=t@example.test', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8' });
+    return execFileSync(
+      'git',
+      ['-c', 'user.email=t@example.test', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', ...args],
+      { cwd, encoding: 'utf8' },
+    );
   }
 
   /** The real host, with the process table swapped for an empty one (this machine's own table has unreadable entries). */
@@ -603,6 +611,9 @@ describe('the real host over a throwaway repository', () => {
     const trees = join(base, 'trees');
     mkdirSync(trees);
     git(base, 'init', '-q', '--bare', '-b', 'main', origin);
+    // The receiving side of a push reads only its own configuration, not the settings of the command line.
+    git(origin, 'config', 'gc.auto', '0');
+    git(origin, 'config', 'maintenance.auto', 'false');
     git(base, 'clone', '-q', origin, clone);
     writeFileSync(join(clone, 'f.txt'), 'x\n');
     git(clone, 'add', 'f.txt');

@@ -20,7 +20,7 @@ import type {
   ChangeSignal,
   ChangeSignalPort,
 } from '../../../application/ports/out/ChangeSignalPort.out-port.js';
-import { StateFileUnreadableError } from '../file-store.js';
+import { StateFileUnreadableError, StateFileUnreadableReadOnlyError } from '../file-store.js';
 import {
   AttentionItemRepositoryAdapter,
   parseAttentionItemStateRecord,
@@ -363,5 +363,19 @@ describe('AttentionItemRepositoryAdapter', () => {
       revision: 1,
       item: raiseItem(),
     });
+  });
+
+  it('as a reader refuses a save and an unreadable file, and leaves the directory as it is', async () => {
+    const reader = new AttentionItemRepositoryAdapter({ stateDir: tempDir, readOnly: true });
+    expect(await reader.list()).toEqual([]);
+    await expect(reader.save(raiseItem(), 0)).rejects.toThrow();
+    const file = path.join(tempDir, 'attention-items.json');
+    const entry = (itemId: string): unknown => ({ revision: 1, item: raiseItem({ itemId }) });
+    for (const content of ['{', JSON.stringify([entry('att-1'), entry('att-2')])]) {
+      await fs.writeFile(file, content, 'utf8');
+      await expect(reader.list()).rejects.toThrow(StateFileUnreadableReadOnlyError);
+      expect(await fs.readFile(file, 'utf8')).toBe(content);
+      expect(await fs.readdir(tempDir)).toEqual(['attention-items.json']);
+    }
   });
 });

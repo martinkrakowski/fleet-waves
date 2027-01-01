@@ -5,6 +5,7 @@ import {
   MAX_STOP_WHEN_CLAIM_TTL_MS,
   MAX_STOP_WHEN_RECORDS,
   readStopWhenRecord,
+  readStoredStopWhenRecord,
 } from '../stop-when-records.js';
 
 function validDriverRecord(over: Record<string, unknown> = {}): Record<string, unknown> {
@@ -250,6 +251,7 @@ describe('StopWhen record validation', () => {
       for (const part of ['.', '..']) {
         const input = withNested(validDriverRecord(), 'repository', { [key]: part });
         expect(readStopWhenRecord(input)).toEqual({ ok: false, reason: 'StopWhen condition is invalid' });
+        expect(readStoredStopWhenRecord(input).ok).toBe(true);
       }
     }
   });

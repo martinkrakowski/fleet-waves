@@ -101,6 +101,13 @@ import {
   isBaseScopedGateCommand,
   gateArgvEquals,
 } from '../../domain/ci-gate-parity.js';
+import {
+  judgeNamedTestRun,
+  namedTestFiles,
+  namedTestRun,
+  packageFolderOfDeletedFile,
+} from './NamedTestRun.helper.js';
+import type { DeletedTestPath, NamedTestFile } from './NamedTestRun.helper.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { DetachedGateJobs, gateJobKeyHash, type BatchJobStatusResult, type DetachedPollRequest, type DetachedPollResult } from './DetachedGateJobs.helper.js';
 import type { DetachedGateJobsOptions } from './DetachedGateJobs.helper.js';
@@ -108,6 +115,12 @@ import { SEQUENCE_DEADLINE_SLACK_SECONDS, sequenceSupervisorRef } from './GateSe
 import { RECORDED_OBJECTS_GIT_ENV_VARS, ownRepositoryIsReadable } from './GitClonePinning.helper.js';
 import { hostVerbsOf } from './HostVerbs.helper.js';
 import type { GateJobRecord } from '../../application/ports/out/GatePredicatePort.out-port.js';
+
+/** One deleted path and whether the package.json of its matching folder could be read. */
+interface DeletedPathRead extends DeletedTestPath {
+  /** True when the path matched a named file but its package.json could not be read. */
+  readonly packageUnreadable: boolean;
+}
 
 /**
  * The operator-configured roots a relay gate may use. These values come from
@@ -941,6 +954,14 @@ function skipped(
     durationMs: 0,
     detail: `skipped (${reason})`,
   };
+}
+
+/**
+ * Whether a command's result stops the commands after it. A command that does
+ * not apply to the change decides nothing: the gate goes on with the next one.
+ */
+function blocksLaterCommands(result: GatePredicateResult): boolean {
+  return result.verdict !== 'pass' && result.verdict !== 'not-applicable';
 }
 
 function failingFileFields({ files, unplaced }: FailingFiles): {
@@ -2917,7 +2938,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       const staticEntries = entries.filter((entry) => entry.isStatic);
       const testEntries = entries.filter((entry) => !entry.isStatic);
       await runAll(staticEntries);
-      if (staticEntries.every(({ index }) => results.get(index)!.verdict === 'pass')) {
+      if (staticEntries.every(({ index }) => !blocksLaterCommands(results.get(index)!))) {
         await runAll(testEntries);
         return declaredResults();
       }
@@ -2940,10 +2961,11 @@ export class GatePredicateAdapter implements GatePredicatePort {
     }
     // One slot, or the ordered CI-parity set: the sequential gate of old. The
     // first non-pass stops the run and every later command is reported skipped
-    // and never executed.
+    // and never executed. A command that does not apply to the change decides
+    // nothing, so the run goes on with the next command.
     const results: GatePredicateResult[] = [];
     for (const [index, command] of commands.entries()) {
-      const blocked = gateReason !== null || results.some((result) => result.verdict !== 'pass');
+      const blocked = gateReason !== null || results.some((result) => blocksLaterCommands(result));
       results.push(
         blocked
           ? skipped(commandName(command, index), 'command', gateReason ?? 'earlier-command')
@@ -3113,7 +3135,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
           );
         }
         const run = await budget.run(() =>
-          this.runCommand(executor, request.worktreePath, command, index, gateSlot, ciRunState, request.baseCommit, request.platformRepository === true),
+          this.runCommand(executor, request.worktreePath, command, index, gateSlot, ciRunState, request.baseCommit, request.candidateHeadSha, request.platformRepository === true),
         );
         return run.ok
           ? run.value
@@ -3167,7 +3189,14 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // Unit GATE1: a command with CI-declared environment or the e2e
     // prerequisite and budget checks always runs; a reused receipt would
     // return before `runCommand` applies them.
-    const mustRun = restoresBuildOutput(command) || ciEnvPrefix(command, undefined).length > 0 || isBaseScopedGateCommand(command.argv);
+    // A command that names a test file always runs too: its own output decides
+    // whether a test ran, and a reused pass from another run would hide a file
+    // that matches no test.
+    const mustRun =
+      restoresBuildOutput(command) ||
+      ciEnvPrefix(command, undefined).length > 0 ||
+      isBaseScopedGateCommand(command.argv) ||
+      namedTestFiles(command.argv).length > 0;
     return this.receiptReuse === undefined || mustRun ? null : this.receiptKeyFor(command, name, contextOnce);
   }
 
@@ -3662,6 +3691,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     gateSlot: GateSlotConfiguration | undefined,
     ciRunState: CiGateRunState,
     baseCommit: string,
+    candidateHeadSha: string,
     platformRepository: boolean,
   ): Promise<GatePredicateResult> {
     let started = this.nowMs();
@@ -3844,6 +3874,25 @@ export class GatePredicateAdapter implements GatePredicatePort {
     }
 
     const raw = rawVerdict(run, this.isRemote(executor));
+    // A command that named a test file and ran none proved nothing: the
+    // runner's own line says so. Only a command without declared coverage is
+    // judged here: a declared count that was not read is never a pass.
+    if (
+      raw === 'pass' &&
+      command.coverage === undefined &&
+      namedTestRun(command.argv, run.stdout, run.stderr) === 'ran-none'
+    ) {
+      return await this.namedTestRunResult(
+        name,
+        run,
+        command,
+        executor,
+        worktreePath,
+        baseCommit,
+        candidateHeadSha,
+        started,
+      );
+    }
     // TP5A1: a failing `typecheck` whose worktree host probe confirms the
     // generated Next.js types are absent is a generated-artifact gap, not the
     // source's own error. Host-side state only: command output is never
@@ -3921,6 +3970,191 @@ export class GatePredicateAdapter implements GatePredicatePort {
       ...(coverageTail === undefined ? {} : { outputTail: coverageTail }),
     };
   }
+
+  /**
+   * The result of a command that named a test file and ran none: the change
+   * deleted that file (the command does not apply to this change), the
+   * command names it by its repository path (the command keeps its verdict)
+   * or no test file matches it (the command proved nothing and fails).
+   *
+   * The changed files are read through the same git helper as the other reads
+   * of this adapter, and only in this case.
+   */
+  private async namedTestRunResult(
+    name: string,
+    run: CommandRunResult,
+    command: GateCommand,
+    executor: CommandExecutorPort,
+    worktreePath: string,
+    baseCommit: string,
+    candidateHeadSha: string,
+    started: number,
+  ): Promise<GatePredicateResult> {
+    const files = namedTestFiles(command.argv);
+    const deleted = await this.deletedPathsOfChange(
+      executor,
+      worktreePath,
+      baseCommit,
+      candidateHeadSha,
+      files,
+    );
+    const durationMs = this.nowMs() - started;
+    if (deleted === null) {
+      return {
+        name,
+        kind: 'command',
+        verdict: 'unknown',
+        exitCode: run.exitCode,
+        durationMs,
+        detail: 'exit 0, no test ran: the changed files could not be read',
+      };
+    }
+    const judgement = judgeNamedTestRun(files, deleted);
+    if (judgement.kind === 'deleted') {
+      return {
+        name,
+        kind: 'command',
+        verdict: 'not-applicable',
+        exitCode: run.exitCode,
+        durationMs,
+        detail: 'exit 0, no test ran: the named test file was deleted by this change',
+      };
+    }
+    // A package.json that could not be read leaves the matching package
+    // unproven. It does not hide a deletion already proven in the command's own
+    // package, which the judgement above has accepted.
+    if (deleted.some((path) => path.packageUnreadable)) {
+      return {
+        name,
+        kind: 'command',
+        verdict: 'unknown',
+        exitCode: run.exitCode,
+        durationMs,
+        detail: 'exit 0, no test ran: the changed files could not be read',
+      };
+    }
+    if (judgement.kind === 'repository-path') {
+      return {
+        name,
+        kind: 'command',
+        verdict: 'pass',
+        exitCode: run.exitCode,
+        durationMs,
+        detail: 'exit 0, no test ran: the file is named by its repository path',
+      };
+    }
+    const tail = boundedRedactedOutputTail(run.stdout, run.stderr);
+    return {
+      name,
+      kind: 'command',
+      verdict: 'fail',
+      exitCode: run.exitCode,
+      durationMs,
+      detail: 'exit 0, no test ran: no test file matches ' + judgement.file,
+      ...(tail === undefined ? {} : { outputTail: tail }),
+    };
+  }
+
+  /**
+   * The paths the change deleted between the base and the candidate, each
+   * with the package it was in. Null when the deleted path list could not be
+   * read. A package.json of a matching folder that could not be read is kept
+   * as an unreadable match, so it can be ignored only after the command's own
+   * deletion has been proven.
+   */
+  private async deletedPathsOfChange(
+    executor: CommandExecutorPort,
+    worktreePath: string,
+    baseCommit: string,
+    candidateHeadSha: string,
+    files: readonly NamedTestFile[],
+  ): Promise<readonly DeletedPathRead[] | null> {
+    let run: CommandRunResult;
+    try {
+      run = await this.runGit(executor, worktreePath, [
+        'diff',
+        '--name-only',
+        '-z',
+        '--no-renames',
+        '--diff-filter=D',
+        baseCommit,
+        candidateHeadSha,
+      ]);
+    } catch {
+      return null;
+    }
+    if (gitFailed(run) || run.exitCode !== 0) {
+      return null;
+    }
+    const deleted: DeletedPathRead[] = [];
+    for (const path of run.stdout.split('\0').filter((entry) => entry !== '')) {
+      let packageName: string | null = null;
+      let packageUnreadable = false;
+      for (const file of files) {
+        const folder = packageFolderOfDeletedFile(path, file.path);
+        if (folder === null) {
+          continue;
+        }
+        packageName = await this.packageNameInFolder(executor, worktreePath, candidateHeadSha, folder);
+        packageUnreadable = packageName === null;
+        break;
+      }
+      deleted.push({ path, packageName, packageUnreadable });
+    }
+    return deleted;
+  }
+
+  /**
+   * The `name` of the package.json in a folder of the candidate commit, or
+   * null when it cannot be read: git failed, the folder names no package, or
+   * the text is no object with a string name.
+   */
+  private async packageNameInFolder(
+    executor: CommandExecutorPort,
+    worktreePath: string,
+    candidateHeadSha: string,
+    folder: string,
+  ): Promise<string | null> {
+    if (!PACKAGE_FOLDER.test(folder)) {
+      return null;
+    }
+    let run: CommandRunResult;
+    try {
+      run = await this.runGit(executor, worktreePath, [
+        'show',
+        '--no-show-signature',
+        candidateHeadSha + ':' + folder + '/package.json',
+      ]);
+    } catch {
+      return null;
+    }
+    if (gitFailed(run) || run.exitCode !== 0) {
+      return null;
+    }
+    return packageNameOf(run.stdout);
+  }
+}
+
+/** A package folder whose path git can address: `packages/<name>` or `apps/<name>`. */
+const PACKAGE_FOLDER = /^(?:packages|apps)\/[^/:]+$/;
+
+/**
+ * The `name` of a package.json text, or null when the text is no object with
+ * a string name. The text is parsed once, here; nothing is looked up in the
+ * parsed object but its own name.
+ */
+function packageNameOf(text: string): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  const name = (parsed as { readonly name?: unknown }).name;
+  return typeof name === 'string' ? name : null;
 }
 
 const PROBE_TIMEOUT_MS = 10_000;

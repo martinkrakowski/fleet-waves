@@ -1,0 +1,24 @@
+/**
+ * The JSON a terminal receives: the characters a terminal acts on are
+ * escaped, so a stored control or direction character cannot change what the
+ * printed line shows. The escaped forms stand only inside a JSON string, so
+ * the parsed value is the one `JSON.stringify` produced.
+ */
+
+import { isForbiddenTextCodePoint } from '@fleet/work-execution';
+
+/** The JSON of a value, safe to print on a terminal. */
+export function terminalJson(value: unknown): string {
+  const json: string | undefined = JSON.stringify(value);
+  if (json === undefined) return 'null';
+  const parts: string[] = [];
+  for (const character of json) {
+    const codePoint = character.codePointAt(0) ?? 0;
+    parts.push(
+      isForbiddenTextCodePoint(codePoint)
+        ? `\\u${codePoint.toString(16).padStart(4, '0')}`
+        : character,
+    );
+  }
+  return parts.join('');
+}
