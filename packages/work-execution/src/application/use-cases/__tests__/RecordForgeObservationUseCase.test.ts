@@ -833,7 +833,7 @@ describe('RecordForgeObservationUseCase', () => {
         expect(result, `${failedListing} ${invalid.headSha} ${invalid.mergedAtIso}`).toEqual({
           outcome: 'unavailable',
           reason: 'sync-incomplete',
-          repositories: [report({ pullRequests: 0, problems: ['forge-read-unavailable'] })],
+          repositories: [report({ problems: ['forge-read-unavailable'] })],
         });
         expect(source.reads).toEqual([3]);
         expect(await home.observations.findObservation(PROJECT, REPO), 'stored observation').toEqual(stored);
