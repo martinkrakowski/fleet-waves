@@ -615,22 +615,6 @@ export function nonPassingSlowGatePredicatesOfRun(
   return nonPassingGatePredicatesOf(entries, attemptId, headSha, GATE_SLOW_RUN_BASE + gateRun);
 }
 
-/** Whether a run of the slow phase later than run `gateRun` was started at the head, finished or not. */
-export function slowGateRunStartedAfter(
-  entries: readonly ActionJournalEntryRecord[],
-  attemptId: string,
-  headSha: string,
-  gateRun: number,
-): boolean {
-  for (let run = gateRun + 1; run <= GATE_RUN_MAX; run += 1) {
-    const prefix = gateRunPrefix(attemptId, headSha, GATE_SLOW_RUN_BASE + run);
-    if (entries.some((entry) => entry.id.startsWith(prefix))) {
-      return true;
-    }
-  }
-  return false;
-}
-
 /**
  * Journal detail for the retrievable projection: secret-shaped text is
  * withheld in full; other detail is cut to the same 300-character bound the

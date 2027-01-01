@@ -38,7 +38,7 @@ import { runFollowUpsOf } from './run-follow-ups.js';
 import { manifestAcceptanceChecks, PHASED_GATE_PASS_DETAIL, PHASED_RERUN_GATE_PASS_DETAIL, recordGateReceipts, suitesInCiOf } from './collect-gate.js';
 import { isCiCoveredSuite } from '../../../domain/gate-phases.js';
 import { ACCEPTANCE_REFUSAL_DETAILS, CI_OWED_DETAIL } from '../../../domain/park-causes.js';
-import { nonPassingGatePredicatesOf, nonPassingSlowGatePredicatesOfRun, hasUnreadableGateRow, slowGateRunStartedAfter, storedDetailOf } from '../RequestAttemptAcceptanceUseCase.use-case.js';
+import { nonPassingGatePredicatesOf, nonPassingSlowGatePredicatesOfRun, hasUnreadableGateRow, storedDetailOf } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
 import { conductedRunnerOf } from './conducted-host.js';
 import { normalizeWorkOrderRepository, recordPullRequestLink } from '../ExecuteAuthorizedForgeActionUseCase.use-case.js';
@@ -1428,28 +1428,23 @@ async function reportedFailingFilesOf(ctx: AdvanceStepContext, latest: AttemptRe
 
 /**
  * The files of the slow failure a base update may answer: the latest slow result at the head is a real failure (an
- * accept that ended unknown is no result), every failed check of it names a file, and no later run was started, which
- * would still be using the worktree.
+ * accept that ended unknown is no result) and every failed check names a file. A later run that was started and has no
+ * result yet reads as no failure, so the branch never moves under it.
  */
 async function filesOfLatestSlowFailure(
   ctx: AdvanceStepContext,
   entries: readonly LaneRunJournalEntryRecord[],
   latest: AttemptRecord,
 ): Promise<readonly string[] | null> {
-  const headCommit = latest.artifacts?.headCommit ?? null;
-  let failedRun: number | null = null;
-  for (const entry of entries) {
+  const head12 = head12Of(latest.artifacts?.headCommit ?? null);
+  const result = entries.filter((entry) => {
     const parsed = entry.kind !== 'result' || entry.key === null ? null : parseLaneRunKey(entry.key);
-    if (parsed?.kind !== 'step' || parsed.step !== 'accept' || parsed.head12 !== head12Of(headCommit) || entry.reasonCode === 'acceptance-unknown') {
-      continue;
-    }
-    failedRun = entry.reasonCode === 'acceptance-rejected' && entry.detail === SLOW_GATE_REJECTION_DETAIL ? (parsed.retry ?? 0) : null;
-  }
-  if (headCommit === null || failedRun === null || ctx.deps.executionJournal === undefined) {
+    return parsed?.kind === 'step' && parsed.step === 'accept' && parsed.head12 === head12 && entry.reasonCode !== 'acceptance-unknown';
+  }).at(-1);
+  if (result?.reasonCode !== 'acceptance-rejected' || result.detail !== SLOW_GATE_REJECTION_DETAIL) {
     return null;
   }
-  const journal = await ctx.deps.executionJournal.listJournalEntriesForAttempt(latest.id);
-  const files = slowGateRunStartedAfter(journal, latest.id, headCommit, failedRun) ? null : await reportedFailingFilesOf(ctx, latest);
+  const files = await reportedFailingFilesOf(ctx, latest);
   return files === null || files.some((named) => named.length === 0) ? null : [...new Set(files.flat())];
 }
 
