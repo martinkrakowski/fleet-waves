@@ -105,6 +105,13 @@ const CONTEXT_PROPOSE_REQUEST_BODY = {
   taskSummary: "Summarize the lane's task for context selection.",
 } as const;
 
+const REQUEST_REQUEST_BODY = {
+  requestId: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+  kind: "dispatch-attempt",
+  projectId: "proj-1",
+  target: { attemptId: "att-1" },
+} as const;
+
 const TOOL_INPUTS: Record<string, unknown> = {
   fleet_coordination: {},
   fleet_attempt: { attemptId: "att-1" },
@@ -168,6 +175,11 @@ const TOOL_INPUTS: Record<string, unknown> = {
   },
   fleet_seat_assignments: { workOrderId: "wo-1" },
   fleet_reaper_finding_list: {},
+  fleet_request: {
+    ...REQUEST_REQUEST_BODY,
+    dry_run: false,
+    preview_digest: previewDigest(REQUEST_REQUEST_BODY),
+  },
 };
 
 /** The exact route each registered tool must call, in `:param` form. */
@@ -195,6 +207,7 @@ const EXPECTED_ROUTES: Record<string, { method: string; path: string }> = {
     path: "/v1/work-orders/:param/seats",
   },
   fleet_reaper_finding_list: { method: "GET", path: "/v1/reaper/findings" },
+  fleet_request: { method: "POST", path: "/v1/requests" },
 };
 
 /** Concrete id segments used by the minimal tool inputs, for normalization. */
