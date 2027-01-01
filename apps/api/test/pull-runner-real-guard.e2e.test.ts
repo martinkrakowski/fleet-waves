@@ -11,7 +11,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { createServer, type Server } from "node:http";
+import { createServer, type Server, type ServerResponse } from "node:http";
 import { createServer as createNetServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -120,12 +120,12 @@ describe("pull runner against the real guard and routes", () => {
       stderr += chunk.toString("utf8");
     });
     const timer = setTimeout(() => child.kill("SIGKILL"), 20_000);
-    const killer = options.terminateAfterFirstPull
-      ? setTimeout(() => child.kill("SIGTERM"), 700)
-      : undefined;
+    if (options.terminateAfterFirstPull) {
+      // An answered pull proves that the agent is up and listens for signals.
+      server.once("request", (_request, response: ServerResponse) => response.once("finish", () => child.kill("SIGTERM")));
+    }
     const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
     clearTimeout(timer);
-    if (killer !== undefined) clearTimeout(killer);
     const audit = await readFile(path.join(stateDir, "audit.jsonl"), "utf8").catch(() => "");
     return { code, stderr, audit };
   }
