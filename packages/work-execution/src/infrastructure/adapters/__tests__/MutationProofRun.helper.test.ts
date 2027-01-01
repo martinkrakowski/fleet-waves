@@ -9,7 +9,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { MUTATION_DIFF_MAX_LENGTH, RunMutationProofUseCase } from '@fleet/evidence-and-acceptance';
+import { MUTATION_DIFF_MAX_LENGTH, partitionDiff, RunMutationProofUseCase } from '@fleet/evidence-and-acceptance';
 
 import type {
   CommandExecutorPort, CommandRunOptions, CommandRunResult,
@@ -44,6 +44,8 @@ interface HarnessOptions {
   readonly headExtra?: Record<string, string | Buffer>;
   readonly headTest?: string;
   readonly globalGitConfig?: boolean;
+  /** Start every host command inside the caller's checkout. */
+  readonly executorCwdIsRepo?: boolean;
 }
 
 interface Harness {
@@ -74,6 +76,12 @@ function sh(cwd: string, script: string, env?: Record<string, string>): string {
   });
   if (r.status !== 0) throw new Error(`setup failed: ${r.stderr || r.stdout}`);
   return r.stdout.trim();
+}
+
+function sourcePatchOf(diff: string): string {
+  const parts = partitionDiff(diff);
+  if (!parts.ok) throw new Error('unreachable');
+  return parts.sourcePatch;
 }
 
 function scriptAt(path: string, body: string): void {
@@ -143,7 +151,7 @@ exit 2`);
   const executor: CommandExecutorPort = {
     run(argv: readonly string[], runOptions?: CommandRunOptions): Promise<CommandRunResult> {
       calls.push([...argv]);
-      return local.run(argv, { ...runOptions, env });
+      return local.run(argv, { ...runOptions, env, ...(options.executorCwdIsRepo === true ? { cwd: repo } : {}) });
     },
   };
   const recordDir = join(state, 'fleet-v2', 'mutation-proof');
@@ -152,11 +160,11 @@ exit 2`);
     initialSnapshot: '', initialIndex: readFileSync(join(repo, '.git/index')),
     port: () => createMutationProofPort({
       executor, gateSlot: { path: GATE_SLOT, slots: 2 },
-      workSeconds: options.workSeconds ?? 30, commandTimeoutMs: 8000,
+      workSeconds: options.workSeconds ?? 120, commandTimeoutMs: 8000,
     }),
     useCase: () => new RunMutationProofUseCase({ port: createMutationProofPort({
       executor, gateSlot: { path: GATE_SLOT, slots: 2 },
-      workSeconds: options.workSeconds ?? 30, commandTimeoutMs: 8000,
+      workSeconds: options.workSeconds ?? 120, commandTimeoutMs: 8000,
     }) }),
     readDiff: () => harness.port().readDiff({ worktreePath: repo, baseCommit: base }),
     order: () => existsSync(join(root, 'order')) ? readFileSync(join(root, 'order'), 'utf8').trim().split('\n') : [],
@@ -299,11 +307,11 @@ it('source-independent test', () => expect(1 + 1).toBe(2));
   });
   it('ends the tests at the time limit and leaves no process and no folder', async () => {
     const h = harnessWithSnapshot({
-      workSeconds: 2,
+      workSeconds: 15,
       headExtra: { 'src/sleeper.test.mjs': `import { it } from 'vitest';
 import { writeFileSync } from 'node:fs';
 writeFileSync(process.env.HOME + '/sleeper.pid', String(process.pid));
-it('sleeps until the limit', () => new Promise(() => {}));
+it('sleeps until the limit', () => new Promise(() => {}), 600_000);
 ` },
     });
     const diff = await h.readDiff();
@@ -324,15 +332,15 @@ it('sleeps until the limit', () => new Promise(() => {}));
       headExtra: { 'src/hold.test.mjs': `import { it } from 'vitest';
 import { writeFileSync } from 'node:fs';
 writeFileSync(process.env.HOME + '/test-started', '1');
-it('holds until stopped', () => new Promise(() => {}));
+it('holds until stopped', () => new Promise(() => {}), 600_000);
 ` },
     });
     const diff = await h.readDiff();
     if (!diff.ok) throw new Error('unreachable');
-    const input = diff.diff + COMMAND.map((entry) => `${entry}\0`).join('');
+    const input = `${h.repo}\n${diff.diff}` + COMMAND.map((entry) => `${entry}\0`).join('');
     const answer = await new Promise<CommandRunResult>((done, fail) => {
       const child = spawn('sh', ['-c', MUTATION_PROOF_OUTER_SCRIPT, 'fleet-mutation-proof',
-        h.repo, h.base, GATE_SLOT, '2', '30', String(Buffer.byteLength(diff.diff)), '0', 'no', 'sha1',
+        h.base, GATE_SLOT, '2', '120', String(Buffer.byteLength(diff.diff)), '0', 'no', 'sha1',
         '8388609', MUTATION_PROOF_INNER_SCRIPT], {
         env: h.env, stdio: ['pipe', 'pipe', 'pipe'],
       });
@@ -513,6 +521,49 @@ it('clean environment', () => expect(2).toBe(2));
     expect(seen.LANG).toBe('C');
     expect(seen.PATH.startsWith('/')).toBe(true);
     expect(seen.PATH).toContain('/node_modules/.bin:');
+  });
+  it('gives the tests no path of the checkout in their process tree or private folder', async () => {
+    const h = harnessWithSnapshot({ executorCwdIsRepo: true });
+    scriptAt(join(h.root, 'probe.sh'), `repo=$HOME/repo
+pid=$$
+while [ "$pid" -gt 1 ] && [ -r "/proc/$pid/environ" ]; do
+  tr '\\0' '\\n' < "/proc/$pid/cmdline" > "$HOME/cmdline" || break
+  tr '\\0' '\\n' < "/proc/$pid/environ" > "$HOME/environ" || break
+  grep -q '^fleet-mutation-proof$' "$HOME/cmdline" && echo outer >> "$HOME/walked"
+  grep -q '^fleet-mutation-proof-inner$' "$HOME/cmdline" && echo inner >> "$HOME/walked"
+  grep -F -- "$repo" "$HOME/cmdline" "$HOME/environ" >> "$HOME/named"
+  pid=$(sed 's/^.*) . //' "/proc/$pid/stat" | cut -d' ' -f1)
+done
+grep -rlF -- "$repo" "$TMPDIR/.." >> "$HOME/named"
+git ls-files -s | cut -d' ' -f2 | git cat-file --batch-check > "$HOME/objects"
+exec "$@"`);
+    // Setup output that names the checkout must be gone as well.
+    scriptAt(join(h.root, 'slot.sh'), `echo "$HOME/repo" >&2\nexec "${GATE_SLOT}" "$@"`);
+    const port = createMutationProofPort({
+      executor: h.executor, gateSlot: { path: join(h.root, 'slot.sh'), slots: 2 }, workSeconds: 120,
+    });
+    const diff = await h.readDiff();
+    if (!diff.ok) throw new Error('unreachable');
+    const request = {
+      worktreePath: h.repo, baseCommit: h.base, diff: diff.diff,
+      testCommand: ['sh', '-c', 'exec "$HOME/probe.sh" "$@"', 'probe', ...COMMAND],
+    };
+    for (const reverted of [false, true]) {
+      for (const name of ['walked', 'named', 'objects']) rmSync(join(h.root, name), { force: true });
+      expect(reverted
+        ? await port.runRevertedTests({ ...request, sourcePatch: sourcePatchOf(diff.diff) })
+        : await port.runBaselineTests(request))
+        .toEqual({ ok: true, run: { result: reverted ? 'fail' : 'pass', testCount: 2 } });
+      expect(new Set(readFileSync(join(h.root, 'walked'), 'utf8').trim().split('\n'))).toEqual(new Set(['inner', 'outer']));
+      expect(readFileSync(join(h.root, 'named'), 'utf8')).toBe('');
+      const objects = readFileSync(join(h.root, 'objects'), 'utf8').trim().split('\n');
+      expect(objects.length).toBeGreaterThanOrEqual(4);
+      expect(objects.filter((line) => !/^[0-9a-f]{40} blob \d+$/.test(line))).toEqual([]);
+    }
+  });
+  it('names itself a shadow measurement, also when its options are refused', () => {
+    expect(makeHarness().port().mode).toBe('shadow');
+    expect(createMutationProofPort(null).mode).toBe('shadow');
   });
   it('runs no filter, hook or external diff that the clone configures', async () => {
     const h = harnessWithSnapshot({

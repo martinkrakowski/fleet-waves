@@ -12,6 +12,15 @@
  * is whole, then ends the runner at once. Only that marked completion can turn
  * a failed assertion into `fail`; a command that merely writes a report and
  * then crashes remains `error`.
+ *
+ * What this is for: a shadow measurement of a test command that the caller
+ * trusts to be honest, and may be wrong. The command gets no path of the
+ * caller's checkout: that path arrives on standard input, and before install,
+ * build and tests start the copy is made independent of the checkout and the
+ * files that name it are deleted. This is no sandbox. The command runs as the
+ * same user, and it makes the report the answer is read from, so an answer is
+ * not evidence against a command that sets out to mislead. It must not decide a
+ * gate, a review or a merge; `ShadowMutationProofPort.mode` says so in the type.
  */
 
 import {
@@ -63,6 +72,11 @@ const REFUSAL_WORDS = new Set(['no-slot', 'install-failed', 'setup-failed', 'wor
 const SUITE_STATUSES = new Set(['passed', 'failed']);
 const ASSERTION_STATUSES = new Set(['passed', 'failed', 'pending', 'skipped', 'todo']);
 
+/** A port whose answers are a shadow measurement and never the ground of a gate decision. */
+export interface ShadowMutationProofPort extends MutationProofPort {
+  readonly mode: 'shadow';
+}
+
 /** The one diff command used for the read, the name list and the copy's binding check. */
 export const MUTATION_DIFF_GIT_ARGS = [
   '-c', 'core.quotePath=true', 'diff', '--no-color', '--no-ext-diff', '--no-textconv',
@@ -84,16 +98,19 @@ export const MUTATION_PROOF_INNER_SCRIPT = String.raw`
 set -f
 umask 077
 trap 'exit 143' HUP INT TERM
-wt=$1; base=$2; tmp=$3; work=$tmp/work
+base=$1; tmp=$2; work=$tmp/work
 nl='
 '
 mkdir -p -- "$tmp/in" "$tmp/tmp" "$tmp/template" "$work" || exit 3
 cd -- "$work" || exit 3
-head -c "$4" < "$tmp/stdin" > "$tmp/in/diff" || exit 3
-tail -c +"$(($4 + 1))" < "$tmp/stdin" > "$tmp/in/rest" || exit 3
-head -c "$5" < "$tmp/in/rest" > "$tmp/in/source.patch" || exit 3
-tail -c +"$(($5 + 1))" < "$tmp/in/rest" > "$tmp/in/args" || exit 3
-{ cat -- "$tmp/in/args"; printf '%s\0' --reporter=json "--outputFile=$tmp/report.json" --maxWorkers=2 --coverage.enabled=false "--reporter=$tmp/mutation-reporter.mjs"; } > "$tmp/in/full-args" || exit 3
+IFS= read -r wt < "$tmp/stdin" || exit 3
+abs_path "$wt" || exit 3
+tail -n +2 < "$tmp/stdin" > "$tmp/in/body" || exit 3
+head -c "$3" < "$tmp/in/body" > "$tmp/in/diff" || exit 3
+tail -c +"$(($3 + 1))" < "$tmp/in/body" > "$tmp/in/rest" || exit 3
+head -c "$4" < "$tmp/in/rest" > "$tmp/in/source.patch" || exit 3
+tail -c +"$(($4 + 1))" < "$tmp/in/rest" > "$tmp/in/args" || exit 3
+{ cat -- "$tmp/in/args"; printf '%s\0' --reporter=json "--outputFile=$tmp/report.json" --maxWorkers=2 --coverage.enabled=false "--reporter=$tmp/mutation-reporter.mjs"; } > "$tmp/args" || exit 3
 cgit() { env ${COPY_GIT_ENV_SH} git -C "$work" ${GIT_PINS_SH} "$@"; }
 raw=$(env ${COPY_GIT_ENV_SH} git -C "$wt" ${GIT_PINS_SH} rev-parse --path-format=absolute --git-common-dir 2>/dev/null && printf x) || exit 3
 common=${"$"}{raw%x}
@@ -101,7 +118,7 @@ case $common in *"$nl") common=${"$"}{common%"$nl"};; *) exit 3;; esac
 case $common in *"$nl"*) exit 3;; esac
 abs_path "$common" || exit 3
 [ -d "$common/objects" ] || exit 3
-if [ "$7" = sha256 ]; then cgit init -q --template="$tmp/template" --object-format=sha256 "$work" || exit 3
+if [ "$6" = sha256 ]; then cgit init -q --template="$tmp/template" --object-format=sha256 "$work" || exit 3
 else cgit init -q --template="$tmp/template" "$work" || exit 3; fi
 mkdir -p -- "$work/.git/objects/info" || exit 3
 printf '%s\n' "$common/objects" > "$work/.git/objects/info/alternates" || exit 3
@@ -126,12 +143,16 @@ find "$work" -path "$work/.git" -prune -o -type l -exec sh -c '
 ' fleet-mutation-link "$work" {} + || exit 7
 cgit ${DIFF_FLAGS_SH} "$base" -- > "$tmp/in/copy.diff" || exit 3
 cmp -s -- "$tmp/in/diff" "$tmp/in/copy.diff" || exit 6
-if [ "$6" = yes ]; then
+if [ "$5" = yes ]; then
   [ -s "$tmp/in/source.patch" ] || exit 8
   cgit apply -R --check --whitespace=nowarn "$tmp/in/source.patch" || exit 8
   cgit apply -R --whitespace=nowarn "$tmp/in/source.patch" || exit 8
   cgit apply --check --whitespace=nowarn "$tmp/in/source.patch" || exit 8
 fi
+# From here on nothing needs the checkout: keep the objects of the index, then drop every file that names it.
+cgit pack-objects -q --indexed-objects --window=0 "$work/.git/objects/pack/pack" </dev/null >/dev/null || exit 3
+rm -f -- "$work/.git/objects/info/alternates" "$tmp/stdin" || exit 3
+: > "$tmp/stderr" || exit 3
 cat > "$tmp/mutation-reporter.mjs" <<'FLEET_MUTATION_REPORTER'
 import { readFile, writeFile } from "node:fs/promises";
 const prefix = "--outputFile=";
@@ -156,11 +177,11 @@ PATH="$work/node_modules/.bin:$PATH"
 clean() { env -i PATH="$PATH" HOME="$HOME" ${"$"}{LANG:+"LANG=$LANG"} TMPDIR="$tmp/tmp" "$@"; }
 clean yarn install --immutable || exit 4
 clean yarn build || exit 5
-xargs -0 -x -a "$tmp/in/full-args" env -i PATH="$PATH" HOME="$HOME" ${"$"}{LANG:+"LANG=$LANG"} TMPDIR="$tmp/tmp" sh -c '"$@"; printf "%s\n" "$?" > "'"$tmp"'/code"' fleet-test </dev/null >"$tmp/test.log" 2>&1
+xargs -0 -x -a "$tmp/args" env -i PATH="$PATH" HOME="$HOME" ${"$"}{LANG:+"LANG=$LANG"} TMPDIR="$tmp/tmp" sh -c '"$@"; printf "%s\n" "$?" > "'"$tmp"'/code"' fleet-test </dev/null >"$tmp/test.log" 2>&1
 exit 0
 `;
 
-/** One foreground host command; values travel as arguments, input on stdin. */
+/** One foreground host command; the worktree path, both patches and the test command travel on stdin. */
 export const MUTATION_PROOF_OUTER_SCRIPT = String.raw`
 ` + STATE_ROOT_SH + ABS_PATH_SH + TMP_BASE_SH + String.raw`
 ` + CLEANUP_SH + String.raw`root=$state/fleet-v2/mutation-proof
@@ -176,6 +197,7 @@ stop() { finish 143; }
 trap stop EXIT
 trap stop HUP INT TERM
 cd / || finish 3
+unset OLDPWD
 tmp_base_ok "$tmpbase" || finish 3
 mkdir -p -- "$root" 2>/dev/null || finish 3
 checked=0
@@ -207,7 +229,7 @@ printf '%s\n' "$tmpbase" > "$dir/tmpbase" || finish 3
 printf '%s\n' "$tmp" > "$dir/private" || finish 3
 date +%s > "$dir/started" || finish 3
 cat > "$tmp/stdin" || finish 3
-flock -o -w 600 -E 76 "$root/host.lock" env FLEET_V2_GATE_SLOTS="$4" FLEET_V2_GATE_WAIT_MAX_SECONDS=600 "$3" timeout -k 10 "$5" sh -c "${"$"}{11}" fleet-mutation-proof-inner "$1" "$2" "$tmp" "$6" "$7" "$8" "$9" 2>"$tmp/stderr" &
+flock -o -w 600 -E 76 "$root/host.lock" env FLEET_V2_GATE_SLOTS="$3" FLEET_V2_GATE_WAIT_MAX_SECONDS=600 "$2" timeout -k 10 "$4" sh -c "${"$"}{10}" fleet-mutation-proof-inner "$1" "$tmp" "$5" "$6" "$7" "$8" 2>"$tmp/stderr" &
 job=$!
 wait "$job"
 rc=$?; job=; word=
@@ -229,7 +251,7 @@ else
   [ "$code" = 86 ] && code=87
 fi
 printf 'CODE %s\n' "$code"
-if [ -f "$tmp/report.json" ] && [ ! -L "$tmp/report.json" ]; then head -c "${"$"}{10}" < "$tmp/report.json" || :; fi
+if [ -f "$tmp/report.json" ] && [ ! -L "$tmp/report.json" ]; then head -c "$9" < "$tmp/report.json" || :; fi
 finish 0
 `;
 
@@ -318,7 +340,7 @@ function decodeAnswer(stdout: string): HostAnswer | null {
   return Number.isSafeInteger(value) ? { word: head[1]!, code: value, report: stdout.slice(second + 1) } : null;
 }
 
-/** Decode the finished run once; only the fixed reporter's completion can attest a test failure. */
+/** Decode the finished run once; only the fixed reporter's completion can turn a failed test into `fail`. */
 function decodeRun(answer: HostAnswer): MutationProofTestRun {
   const report = answer.report;
   if (answer.word !== 'done' || report.length === 0 || Buffer.byteLength(report, 'utf8') > MAX_REPORT_BYTES || report.includes('\uFFFD')) return ERROR_RUN;
@@ -357,7 +379,7 @@ function refusal(word: string, reverted: boolean): string {
 }
 
 /** One mutation-proof port for the host that holds the caller's worktree; nothing is remembered between calls. */
-export function createMutationProofPort(options: unknown): MutationProofPort {
+export function createMutationProofPort(options: unknown): ShadowMutationProofPort {
   const valid = readOptions(options);
   const refuse = (reverted: boolean, reason: string) =>
     reverted ? { ok: false, reason: 'run-refused' as const } : { ok: false, reason };
@@ -369,9 +391,9 @@ export function createMutationProofPort(options: unknown): MutationProofPort {
     const sourcePatch = fields.includes('sourcePatch') ? (parsed['sourcePatch'] as string) : '';
     const command = parsed['testCommand'] as readonly string[];
     const timeoutMs = (LOCK_WAIT_SECONDS + SLOT_WAIT_SECONDS + valid.workSeconds + KILL_GRACE_SECONDS + 60) * 1000;
-    const input = diff + sourcePatch + command.map((entry) => `${entry}\0`).join('');
+    const input = `${parsed['worktreePath'] as string}\n` + diff + sourcePatch + command.map((entry) => `${entry}\0`).join('');
     const argv = ['sh', '-c', MUTATION_PROOF_OUTER_SCRIPT, 'fleet-mutation-proof',
-      parsed['worktreePath'] as string, parsed['baseCommit'] as string,
+      parsed['baseCommit'] as string,
       valid.gateSlot.path, String(readGateSlotCapacity(valid.gateSlot.slots)), String(valid.workSeconds),
       String(Buffer.byteLength(diff, 'utf8')), String(Buffer.byteLength(sourcePatch, 'utf8')),
       reverted ? 'yes' : 'no', (parsed['baseCommit'] as string).length === 64 ? 'sha256' : 'sha1',
@@ -387,6 +409,7 @@ export function createMutationProofPort(options: unknown): MutationProofPort {
   };
 
   return {
+    mode: 'shadow',
     async readDiff(request: unknown) {
       if (valid === null) return { ok: false, reason: 'setup-failed' };
       const parsed = readFields(request, ['worktreePath', 'baseCommit']);
