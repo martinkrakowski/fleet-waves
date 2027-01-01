@@ -1217,7 +1217,7 @@ function isStreakDay(entry: CutoverStreakDay): boolean {
   const { day, versionKey, clean, countedRuns, countedTier2 } = entry;
   if (typeof day !== 'string' || utcDayNumber(day) === null) return false;
   if (typeof clean !== 'boolean') return false;
-  if (versionKey !== null && !VERSION_KEY_PATTERN.test(versionKey)) return false;
+  if (versionKey !== null && (typeof versionKey !== 'string' || !VERSION_KEY_PATTERN.test(versionKey))) return false;
   if (!isStreakCount(countedRuns) || !isStreakCount(countedTier2)) return false;
   if (!isStreakCount(entry.s4AgreeingHeads) || !isStreakCount(entry.s6Tier1Runs) || !isStreakCount(entry.s6Tier2Runs)) return false;
   return countedTier2 <= countedRuns;
