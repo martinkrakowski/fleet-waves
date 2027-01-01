@@ -556,6 +556,55 @@ describe('NamedBreakRun.helper', () => {
     expect(dead.map(({ folder }) => existsSync(folder))).toEqual([...Array<boolean>(64).fill(false), true]);
   }, 20_000);
 
+  it.each(['an empty folder', 'a link to a folder', 'a link to a file'])(
+    'replaces a position that is %s, so that later sweeps go on behind the first 64 keys',
+    async (kind) => {
+      const h = makeHarness();
+      for (let index = 0; index < 64; index += 1) {
+        otherKey(h, String(100 + index).padStart(40, '0'), 'd'.repeat(64));
+      }
+      const dead = deadJob(h, '200', 'behind');
+      const position = join(h.root, 'state/fleet-v2/named-breaks/position');
+      const target = join(h.root, 'target');
+      // Read through the link, this text would start the sweep behind the first 64 keys.
+      const text = `${'163'.padStart(40, '0')}-${'d'.repeat(64)}\n`;
+      if (kind === 'an empty folder') {
+        mkdirSync(position);
+      } else {
+        if (kind === 'a link to a folder') {
+          mkdirSync(target);
+        } else {
+          writeFileSync(target, text);
+        }
+        symlinkSync(target, position);
+      }
+      await runJob(h, 'first');
+      expect(lstatSync(position).isFile()).toBe(true);
+      expect(existsSync(dead.folder)).toBe(true);
+      await runJob(h, 'second');
+      expect(existsSync(dead.folder)).toBe(false);
+      if (kind === 'a link to a folder') {
+        expect(readdirSync(target)).toEqual([]);
+      } else if (kind === 'a link to a file') {
+        expect(readFileSync(target, 'utf8')).toBe(text);
+      }
+    },
+    20_000,
+  );
+
+  it('leaves a position that is a folder with content alone and reports it', async () => {
+    const h = makeHarness();
+    const inside = join(h.root, 'state/fleet-v2/named-breaks/position/inner/file');
+    mkdirSync(dirname(inside), { recursive: true });
+    writeFileSync(inside, 'x');
+    const read = h.reader();
+    expect(await read()).toEqual(RUNNING);
+    expect(await ended(read)).toEqual({ state: 'judged', entries: [PROVES] });
+    expect(readFileSync(inside, 'utf8')).toBe('x');
+    expect(readdirSync(dirname(dirname(inside)))).toEqual(['inner']);
+    expect(readFileSync(join(resultDir(h), 'sweep-refused'), 'utf8')).toBe('position is a folder that is not empty\n');
+  }, 20_000);
+
   it('deletes the folder of a dead job that holds closed folders, and its record', async () => {
     const h = makeHarness();
     const { folder, record } = deadJob(h, '1', 'closed');
@@ -763,6 +812,40 @@ describe('NamedBreakRun.helper', () => {
       expect(existsSync(join(key, 'private'))).toBe(true);
     }
   }, 30_000);
+
+  it.each([
+    ['before the second test run starts', /^ {2}pre=exec clean timeout .*&$/gm, (line: string, stop: string) => `${stop}\n${line}`],
+    ['after the second test run was waited for', /^ {2}wait "\$run"$/gm, (line: string, stop: string) => `${line}\n${stop}`],
+  ])('sends no signal to a test run that has ended when it is stopped %s', async (_name, place, inject) => {
+    const h = makeHarness();
+    // The copy notes every signal it would send, and sends none but the one to its own shell.
+    const noted = 'kill() { echo "$*" >> "$HOME/signals"; }\n';
+    const stop = 'if [ "$1" = after ]; then was=$?; : > "$HOME/stopped"; command kill -TERM $$; (exit "$was"); fi';
+    let replaced = 0;
+    const stopper: CommandExecutorPort = {
+      run: (argv, options) =>
+        h.executor.run(
+          argv.map((part) => {
+            if (!part.startsWith('exec 9>&-\n')) {
+              return part;
+            }
+            return noted + part.replace(place, (line) => {
+              replaced += 1;
+              return inject(line, stop);
+            });
+          }),
+          options,
+        ),
+    };
+    expect(await h.reader(briefOf(BREAK), stopper)()).toEqual(RUNNING);
+    expect(replaced).toBe(1);
+    expect(await until(() => existsSync(join(h.root, 'stopped')), (reached) => reached)).toBe(true);
+    expect(await until(() => isLocked(`${resultDir(h)}.lock`), (locked) => !locked)).toBe(false);
+    expect(await leftovers(h)).toEqual([]);
+    expect(h.order().filter((line) => line === 'vitest')).toHaveLength(1 + Number(_name.startsWith('after')));
+    expect(existsSync(join(resultDir(h), 'word'))).toBe(false);
+    expect(existsSync(join(h.root, 'signals'))).toBe(false);
+  }, 20_000);
 
   it('ends a test run that is stopped at its start', async () => {
     const h = makeHarness('hold', 'slow-cleanup');

@@ -166,8 +166,10 @@ cleanup() {
  * next sweep starts behind it and wraps around, so no number of keys that
  * cannot be swept hides a later one. The position is written by rename and
  * before the key is looked at, so a key at which a job dies does not stop the
- * next one either. A missing or damaged position means the first key. One job
- * sweeps at a time; another one goes on without a sweep. Keys have one length
+ * next one either. A missing or damaged position means the first key, and so
+ * does anything that is not a plain file of this user; the next write replaces
+ * it. A folder there is removed only when it is empty. Otherwise it stays, and
+ * the file `sweep-refused` of the job says so. One job sweeps at a time; another one goes on without a sweep. Keys have one length
  * and only hexadecimal digits, so the order of their names is the same everywhere.
  *
  * `sweep_key` works under the lock of its key. It clears a record only when
@@ -187,7 +189,11 @@ sweep_key() (
 ) 6>>"$1.lock"
 sweep() {
   last=
-  [ ! -f "$root/position" ] || last=$(head -c 106 -- "$root/position")
+  if [ -d "$root/position" ] && [ ! -L "$root/position" ]; then
+    rmdir -- "$root/position" || printf 'position is a folder that is not empty\n' > "$dir/sweep-refused"
+  elif [ -f "$root/position" ] && [ ! -L "$root/position" ] && [ -O "$root/position" ]; then
+    last=$(head -c 106 -- "$root/position")
+  fi
   is_key "$last" || last=
   looked=0
   for part in behind before; do
@@ -243,10 +249,11 @@ flock -o -w 600 -E 76 "$root/host.lock" env FLEET_V2_GATE_SLOTS="$5" FLEET_V2_GA
  *
  * `timeout` puts a test run in a process group of its own, out of reach of the
  * limit on the whole work, so the run is a background child which the trap
- * ends. The note that a run is starting is set before the job starts and
- * cleared once `run` is set, so a stop between the two finds the note, takes
- * the last `$!` when it is a new one and ends it as today; the signal is sent
- * once more after a short pause so a wrapper that has only just started does
+ * ends. The trap asks the job table of the shell, not a variable: only a child
+ * that the shell still lists as running gets a signal, so a stop between the
+ * start of a run and the next line ends that run, and the number of a run that
+ * was already waited for is never used again. The signal is sent once more
+ * after a short pause so a wrapper that has only just started does
  * not lose it. A test run stopped at its limit before it wrote a report counts
  * as a report without tests. The changed text goes into a plain file only: with a
  * link anywhere on its path the write would leave the private folder. The path
@@ -258,12 +265,15 @@ flock -o -w 600 -E 76 "$root/host.lock" env FLEET_V2_GATE_SLOTS="$5" FLEET_V2_GA
 const NAMED_BREAK_INNER_SCRIPT = String.raw`exec 9>&-
 set -f
 umask 022
-run=
-starting=
-last=
 pre=
-trap 'if [ -z "$run" ] && [ -n "$starting" ] && [ "$last" != "$!" ]; then last=$!; run=$last; fi
-if [ -n "$run" ]; then kill -TERM "$run"; sleep 0.05; kill -TERM "$run" 2>/dev/null; wait "$run"; fi
+running() {
+  jobs -l > "$tmp/jobs" || return 1
+  while IFS= read -r line; do
+    case $line in *" $! Running"*) return 0;; esac
+  done < "$tmp/jobs"
+  return 1
+}
+trap 'if running; then kill -TERM "$!"; sleep 0.05; if running; then kill -TERM "$!"; fi; wait "$!"; fi
 exit 143' HUP INT TERM
 common=$1
 tmp=$3
@@ -289,14 +299,10 @@ run_test() {
   file=$test_file
   [ "$ws" = . ] || file=$(printf '%s\n' "$file" | cut -d/ -f3-)
   cd -- "$work/$ws" || exit 3
-  starting=1
-  last=$!
   pre=exec clean timeout -k 10 300 "$work/node_modules/.bin/vitest" run --reporter=json --outputFile="$report" --maxWorkers=2 --coverage.enabled=false "./$file" &
   run=$!
-  starting=
   wait "$run"
   rc=$?
-  run=
   cd -- "$work" || exit 3
   case $rc in
     0) word=pass;;
