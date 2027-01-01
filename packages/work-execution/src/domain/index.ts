@@ -5,6 +5,7 @@ export * from "./admission-tally.js";
 export * from "./adopted-carry.js";
 export * from "./advisory-condition.js";
 export * from "./advisory-gate-reason.js";
+export * from "./agent-handoff.js";
 export * from "./agy-guard-check.js";
 export * from "./agy-lane-job.js";
 export * from "./artifact-manifest.js";
