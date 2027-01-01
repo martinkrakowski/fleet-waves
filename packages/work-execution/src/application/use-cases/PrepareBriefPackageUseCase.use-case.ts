@@ -813,16 +813,17 @@ export function validateStaticBriefRequest(
   }
   // The attempt, the base commit and the drawn seat are not known yet, so they are left out of the measure: it is a
   // little below the real size and never refuses what the prepare takes. The prepare measures the exact text.
-  const manifest = frozenManifestOf(
-    { ...request, baseCommit: '', modelAssignment: undefined },
-    {
+  const manifest = {
+    ...frozenManifestOf(request, {
       attemptId: '',
       plan: reviewerCheck.plan,
       allowedPathPrefixes: pathsCheck.allowedPathPrefixes,
       acceptanceSpec: pathsCheck.acceptanceSpec,
       limits: frozenCheck.limits,
-    },
-  );
+    }),
+    baseCommit: '',
+    modelAssignment: undefined,
+  };
   if (manifestTooLarge(JSON.stringify(manifest, null, 2))) {
     return { ok: false, reason: MANIFEST_TOO_LARGE };
   }
