@@ -46,6 +46,41 @@ export interface AnswerFlow {
   cancel(): void;
   sync(question: AnswerableQuestion): void;
   confirm(question: AnswerableQuestion): Promise<QuestionAnswerOutcome | null>;
+  /** Listen for the end of a send; returns the function that ends the subscription. */
+  subscribe(listener: () => void): () => void;
+}
+
+export interface AnswerFlowOptions {
+  readonly send?: AnswerSender;
+}
+
+/** Flows kept for the life of the page, by question id, while a send or a lock is live. */
+const keptFlows = new Map<string, AnswerFlow>();
+
+function forget(flow: AnswerFlow, questionId: string): void {
+  if (keptFlows.get(questionId) === flow) {
+    keptFlows.delete(questionId);
+  }
+}
+
+/**
+ * The kept flow of this question id, or a fresh one. No flow is kept until a
+ * send starts, so rendering on the server keeps nothing.
+ */
+export function answerFlowFor(
+  question: AnswerableQuestion,
+  options?: AnswerFlowOptions,
+): AnswerFlow {
+  const copy = copyQuestion(question);
+  if (copy === null) {
+    return createAnswerFlow(options);
+  }
+  return keptFlows.get(copy.questionId) ?? createAnswerFlow(options);
+}
+
+/** For tests only: forget every kept flow between cases. */
+export function clearKeptAnswerFlows(): void {
+  keptFlows.clear();
 }
 
 export interface AnswerDialogCopy {
@@ -195,8 +230,9 @@ interface MutableFlowState {
   lockedFor: { readonly questionId: string; readonly revision: number } | null;
 }
 
-export function createAnswerFlow(options?: { readonly send?: AnswerSender }): AnswerFlow {
+export function createAnswerFlow(options?: AnswerFlowOptions): AnswerFlow {
   const send: AnswerSender = options?.send ?? answerQuestionViaProxy;
+  const listeners = new Set<() => void>();
   const state: MutableFlowState = {
     open: false,
     busy: false,
@@ -207,7 +243,54 @@ export function createAnswerFlow(options?: { readonly send?: AnswerSender }): An
     lockedFor: null,
   };
 
-  return {
+  function notify(): void {
+    for (const listener of [...listeners]) {
+      listener();
+    }
+  }
+
+  /** An old card of a question whose flow is already kept cannot send again. */
+  function takeOverKept(current: AnswerFlowQuestion): boolean {
+    const other = keptFlows.get(current.questionId);
+    if (other === undefined || other === flow) {
+      return false;
+    }
+    state.open = false;
+    state.action = null;
+    state.lockedFor = {
+      questionId: current.questionId,
+      revision: current.revision,
+    };
+    state.outcome = other.state.outcome;
+    state.message = other.state.message;
+    return true;
+  }
+
+  function finishSend(
+    copy: AnswerFlowQuestion,
+    result: QuestionAnswerOutcome,
+  ): void {
+    state.outcome = result;
+    state.message = answerOutcomeText(result);
+    const current = state.question;
+    if (
+      current !== null &&
+      (current.questionId !== copy.questionId || current.revision !== copy.revision)
+    ) {
+      // A newer revision arrived while the send was busy: the old send does not
+      // lock the revision now shown.
+      state.lockedFor = null;
+      forget(flow, copy.questionId);
+      return;
+    }
+    if (result.ok || result.recorded === "unknown") {
+      state.lockedFor = { questionId: copy.questionId, revision: copy.revision };
+    } else {
+      forget(flow, copy.questionId);
+    }
+  }
+
+  const flow: AnswerFlow = {
     get state(): AnswerFlowState {
       return {
         open: state.open,
@@ -243,21 +326,25 @@ export function createAnswerFlow(options?: { readonly send?: AnswerSender }): An
       state.action = null;
     },
     sync(question): void {
-      if (state.busy) {
-        return;
-      }
       const next = copyQuestion(question);
       if (next === null) {
         return;
       }
+      if (state.busy) {
+        // Record the current question while the send is in flight, so its
+        // completion can tell the sent revision from the one now shown.
+        state.question = next;
+        return;
+      }
+      const locked = state.lockedFor;
       if (
-        state.lockedFor !== null &&
-        (state.lockedFor.questionId !== next.questionId ||
-          state.lockedFor.revision !== next.revision)
+        locked !== null &&
+        (locked.questionId !== next.questionId || locked.revision !== next.revision)
       ) {
         state.lockedFor = null;
         state.message = null;
         state.outcome = null;
+        forget(flow, locked.questionId);
       }
       const previous = state.question;
       if (previous !== null && state.open && changed(previous, next)) {
@@ -268,6 +355,10 @@ export function createAnswerFlow(options?: { readonly send?: AnswerSender }): An
       state.question = next;
     },
     async confirm(question): Promise<QuestionAnswerOutcome | null> {
+      const current = copyQuestion(question);
+      if (current !== null && takeOverKept(current)) {
+        return null;
+      }
       if (state.busy || state.lockedFor !== null || !state.open) {
         return null;
       }
@@ -276,7 +367,6 @@ export function createAnswerFlow(options?: { readonly send?: AnswerSender }): An
       if (copy === null || action === null) {
         return null;
       }
-      const current = copyQuestion(question);
       if (current === null || changed(copy, current)) {
         state.open = false;
         state.action = null;
@@ -286,9 +376,10 @@ export function createAnswerFlow(options?: { readonly send?: AnswerSender }): An
         }
         return null;
       }
-      // The in-flight mark is set before the first await: a second confirm in
-      // the same tick cannot send a second answer.
+      // The in-flight mark and the kept flow are set before the first await: a
+      // remount takes over this flow and a second confirm cannot send again.
       state.busy = true;
+      keptFlows.set(copy.questionId, flow);
       let result: QuestionAnswerOutcome;
       try {
         result = await send(copy, action);
@@ -304,12 +395,16 @@ export function createAnswerFlow(options?: { readonly send?: AnswerSender }): An
         state.open = false;
         state.action = null;
       }
-      state.outcome = result;
-      state.message = answerOutcomeText(result);
-      if (result.ok || result.recorded === "unknown") {
-        state.lockedFor = { questionId: copy.questionId, revision: copy.revision };
-      }
+      finishSend(copy, result);
+      notify();
       return result;
     },
+    subscribe(listener): () => void {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
   };
+  return flow;
 }
