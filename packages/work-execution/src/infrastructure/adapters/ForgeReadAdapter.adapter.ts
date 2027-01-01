@@ -55,6 +55,13 @@ import type {
   ReadPullRequestRequest,
   ReadPullRequestResult,
   WorkflowCiCost,
+  ChangedFileStatus,
+  CommitChangedFile,
+  MergeRuleReadUnavailableReason,
+  ReadCommitChangesRequest,
+  ReadCommitChangesResult,
+  ReadFileFirstLineRequest,
+  ReadFileFirstLineResult,
 } from '../../application/ports/out/ForgeReadPort.out-port.js';
 import {
   MAX_PULL_REQUEST_CHANGED_FILES,
@@ -67,6 +74,8 @@ import {
   MAX_MERGED_PULL_REQUESTS_SINCE,
   MAX_OPEN_PULL_REQUEST_REVIEW_FACTS,
   MAX_PULL_REQUEST_DIFF_BYTES,
+  CHANGED_FILE_STATUSES,
+  MAX_COMMIT_CHANGED_FILES,
 } from '../../application/ports/out/ForgeReadPort.out-port.js';
 import { snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { isPlainRecordObject } from '../../domain/record-schema-version.js';
@@ -2002,6 +2011,100 @@ function screenChangedFiles(files: readonly unknown[], changedFiles: number): Re
   return { outcome: 'found', files: [...paths].sort(compareCodeUnits) };
 }
 
+// --- Reads for the merge rules ----------------------------------------------
+
+const COMMIT_CHANGES_JQ =
+  '{mergeBaseSha: .merge_base_commit.sha, files: [.files[] | {path: .filename, status: .status, previousPath: .previous_filename}]}';
+const FILE_CONTENT_JQ = '{type: .type, encoding: .encoding, content: .content}';
+
+/** A first line above this many bytes is unreadable, never cut. */
+const MAX_FIRST_LINE_BYTES = 1_000;
+
+const BASE64_TEXT = /^[A-Za-z0-9+/]*={0,2}$/;
+
+interface MergeRuleUnavailable {
+  readonly outcome: 'unavailable';
+  readonly reason: MergeRuleReadUnavailableReason;
+}
+
+function mergeRuleUnavailable(reason: MergeRuleReadUnavailableReason): MergeRuleUnavailable {
+  return { outcome: 'unavailable', reason };
+}
+
+function parseJsonText(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+function isChangedFileStatus(value: unknown): value is ChangedFileStatus {
+  return (CHANGED_FILE_STATUSES as readonly unknown[]).includes(value);
+}
+
+/** A path exactly as the forge named it; `null` when it does not pass the screen unchanged. */
+function unchangedRepoPath(value: unknown): string | null {
+  return typeof value === 'string' && screenRepoRelativePath(value) === value ? value : null;
+}
+
+function readCommitChangedFile(value: unknown): CommitChangedFile | null {
+  const record = readExactPlainRecord(value, ['path', 'status', 'previousPath']);
+  const path = unchangedRepoPath(record?.path);
+  const previousPath = record?.previousPath === null ? null : unchangedRepoPath(record?.previousPath);
+  const status = record?.status;
+  if (record === null || path === null || !isChangedFileStatus(status) || (previousPath === null && record.previousPath !== null)) {
+    return null;
+  }
+  return { path, status, previousPath };
+}
+
+/** Pure parse of one comparison: one unreadable or repeated file makes the whole answer unreadable. */
+export function parseCommitChanges(stdout: string): ReadCommitChangesResult {
+  const root = readExactPlainRecord(parseJsonText(stdout), ['mergeBaseSha', 'files']);
+  const mergeBaseSha = root?.mergeBaseSha;
+  const listed = root?.files;
+  if (typeof mergeBaseSha !== 'string' || !HEX_40.test(mergeBaseSha)) {
+    return mergeRuleUnavailable('unreadable-answer');
+  }
+  if (!Array.isArray(listed) || listed.length > MAX_COMMIT_CHANGED_FILES) {
+    return mergeRuleUnavailable('unreadable-answer');
+  }
+  const files = listed.map(readCommitChangedFile).filter((file) => file !== null);
+  if (new Set(files.map((file) => file.path)).size !== listed.length) {
+    return mergeRuleUnavailable('unreadable-answer');
+  }
+  return { outcome: 'found', mergeBaseSha, files, listMayBeCut: files.length >= MAX_COMMIT_CHANGED_FILES };
+}
+
+/** The first line of some bytes without its line end; `null` when it is too long or not UTF-8. */
+function firstLineOf(bytes: Buffer): string | null {
+  const end = bytes.indexOf(0x0a);
+  const line = end === -1 ? bytes : bytes.subarray(0, end);
+  if (line.length > MAX_FIRST_LINE_BYTES) {
+    return null;
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(line).replace(/\r$/, '');
+  } catch {
+    return null;
+  }
+}
+
+/** Pure parse of one file content answer: only a whole base64 file is read. */
+export function parseFileFirstLine(stdout: string): ReadFileFirstLineResult {
+  const record = readExactPlainRecord(parseJsonText(stdout), ['type', 'encoding', 'content']);
+  if (record === null || record.type !== 'file' || record.encoding !== 'base64' || typeof record.content !== 'string') {
+    return mergeRuleUnavailable('unreadable-answer');
+  }
+  const encoded = record.content.replaceAll('\n', '');
+  if (encoded.length % 4 !== 0 || !BASE64_TEXT.test(encoded)) {
+    return mergeRuleUnavailable('unreadable-answer');
+  }
+  const firstLine = firstLineOf(Buffer.from(encoded, 'base64'));
+  return firstLine === null ? mergeRuleUnavailable('unreadable-answer') : { outcome: 'found', firstLine };
+}
+
 // --- PREREQ-1: read-only pull-request body ----------------------------------
 
 /** Stdout above one mebibyte is not parsed; the body read is unavailable. */
@@ -3935,6 +4038,82 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
         clearTimeout(timer);
       }
     }
+  }
+
+  /** What changed between two commits: one comparison, read once. */
+  async readCommitChanges(request: ReadCommitChangesRequest): Promise<ReadCommitChangesResult> {
+    const record = readReviewFactRequest(request, ['fromSha', 'toSha'], ['repository', 'timeoutMs']);
+    const fromSha = record?.fromSha;
+    const toSha = record?.toSha;
+    if (record === null || typeof fromSha !== 'string' || !HEX_40.test(fromSha) || typeof toSha !== 'string' || !HEX_40.test(toSha)) {
+      return mergeRuleUnavailable('invalid-request');
+    }
+    const target = readReviewFactTarget(record, this.owner, this.repo);
+    if (target.kind === 'refused') {
+      return mergeRuleUnavailable(target.reason);
+    }
+    const { owner, repo } = target.repository;
+    // The pages of a comparison are pages of commits. Its files come whole with the first page, whatever the
+    // page size is, and a later page has none: so one call with the smallest page. Above 300 files the forge
+    // gives the first 300 and no hint, which `listMayBeCut` tells the caller.
+    const read = await this.readMergeRuleStdout(
+      ['api', `repos/${owner}/${repo}/compare/${fromSha}...${toSha}?per_page=1`, '--jq', COMMIT_CHANGES_JQ],
+      target.timeoutMs,
+    );
+    return read.outcome === 'read' ? parseCommitChanges(read.stdout) : mergeRuleUnavailable(read.reason);
+  }
+
+  /** The first line of one file at a commit. */
+  async readFileFirstLine(request: ReadFileFirstLineRequest): Promise<ReadFileFirstLineResult> {
+    const record = readReviewFactRequest(request, ['path', 'atSha'], ['repository', 'timeoutMs']);
+    const path = unchangedRepoPath(record?.path);
+    const atSha = record?.atSha;
+    if (record === null || path === null || typeof atSha !== 'string' || !HEX_40.test(atSha)) {
+      return mergeRuleUnavailable('invalid-request');
+    }
+    const target = readReviewFactTarget(record, this.owner, this.repo);
+    if (target.kind === 'refused') {
+      return mergeRuleUnavailable(target.reason);
+    }
+    const { owner, repo } = target.repository;
+    const encodedPath = path.split('/').map(encodeURIComponent).join('/');
+    const read = await this.readMergeRuleStdout(
+      ['api', `repos/${owner}/${repo}/contents/${encodedPath}?ref=${atSha}`, '--jq', FILE_CONTENT_JQ],
+      target.timeoutMs,
+    );
+    if (read.outcome === 'read') {
+      return parseFileFirstLine(read.stdout);
+    }
+    return read.notFound ? { outcome: 'not-found' } : mergeRuleUnavailable(read.reason);
+  }
+
+  /** The bounded stdout of one call, or why there is none. `notFound` is the forge's 404. */
+  private async readMergeRuleStdout(
+    args: readonly string[],
+    timeoutMs: number | undefined,
+    maxBytes: number = READ_MAX_STDOUT_BYTES,
+  ): Promise<
+    | { readonly outcome: 'read'; readonly stdout: string }
+    | { readonly outcome: 'unavailable'; readonly reason: MergeRuleReadUnavailableReason; readonly notFound: boolean }
+  > {
+    if (this.runGh === undefined) {
+      return { ...mergeRuleUnavailable('forge-not-configured'), notFound: false };
+    }
+    const raced = await this.runGhWithinDeadline(args, timeoutMs);
+    if (raced.kind !== 'ok') {
+      return { ...mergeRuleUnavailable(raced.kind === 'timed-out' ? 'timed-out' : 'forge-failed'), notFound: false };
+    }
+    const { exitCode, stdout, stderr } = raced.gh;
+    if (exitCode !== 0) {
+      return { ...mergeRuleUnavailable('forge-failed'), notFound: String(stderr).includes('HTTP 404') };
+    }
+    if (typeof stdout !== 'string') {
+      return { ...mergeRuleUnavailable('unreadable-answer'), notFound: false };
+    }
+    if (Buffer.byteLength(stdout, 'utf8') > maxBytes) {
+      return { ...mergeRuleUnavailable('too-large'), notFound: false };
+    }
+    return { outcome: 'read', stdout };
   }
 
   async containsCommit(request: ContainsCommitRequest): Promise<ContainsCommitResult> {
