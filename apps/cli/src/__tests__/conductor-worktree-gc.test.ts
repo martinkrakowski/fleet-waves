@@ -1889,7 +1889,7 @@ describe('GCU4: the log keeps the orphan counts when the run pass failed', () =>
 
 describe('GCW4: the gc lease is released on SIGTERM and SIGINT', () => {
   const tmpDir = (): string => mkdtempSync(join(tmpdir(), 'gcw4-'));
-  const OTHER = { nextDueMs: 1, lastRunMs: 1, runningUntilMs: Date.parse(NOW) + 10 * 24 * 3600 * 1000, ownerToken: 'other-holder' };
+  const OTHER = { nextDueMs: 1, lastRunMs: 1, runningUntilMs: Date.parse(NOW) + 30 * 60 * 1000, ownerToken: 'other-holder' };
   const sink = () => {
     const out: string[] = [];
     const err: string[] = [];

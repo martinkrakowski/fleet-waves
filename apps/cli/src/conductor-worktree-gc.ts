@@ -46,6 +46,8 @@ export const WORKTREE_GC_INTERVAL_MS = 60 * 60 * 1000;
 export const WORKTREE_GC_TERMINAL_SPACING_MS = 10 * 60 * 1000;
 /** The earliest a capped or failed sweep is retried. */
 export const WORKTREE_GC_RETRY_MS = 10 * 60 * 1000;
+/** No lease is longer than this (the longest taken is 15 minutes), so a stored end further away is not a real one. */
+export const WORKTREE_GC_MAX_LEASE_MS = 60 * 60 * 1000;
 /** Most removals one driver-scheduled sweep performs; the rest wait for the next. */
 export const WORKTREE_GC_MAX_REMOVALS = 20;
 /** The longest a sweep may run: past it no new project or removal batch starts, and the driver stops waiting. */
@@ -1317,6 +1319,11 @@ async function sweepIdleWorktrees(
   return totals;
 }
 
+/** True for a lease the schedule can hold and a later claim honours to its end. */
+function storableLease(nowMs: number, leaseMs: number): boolean {
+  return Number.isFinite(nowMs) && leaseMs <= WORKTREE_GC_MAX_LEASE_MS;
+}
+
 /**
  * The driver's time gate. `due` answers whether a sweep should start now;
  * `run` performs it at most once at a time, bounded by a deadline, and notes
@@ -1382,6 +1389,9 @@ export class WorktreeGcGate {
     /** False: take the lease only, and leave when the next sweep is due as it is. */
     reschedule = true,
   ): Promise<'lock' | 'not-due' | 'state-unwritable' | 'state-unreadable' | null> {
+    if (!storableLease(nowMs, leaseMs)) {
+      return 'state-unwritable';
+    }
     const store = this.store;
     if (store === undefined) {
       this.refusedMemo = clampRefusedMemo(this.refusedMemo, nowMs);
@@ -1397,6 +1407,10 @@ export class WorktreeGcGate {
     try {
       return await store.update((current) => {
         this.unreadable = false; // the store just read it successfully (an unreadable one threw before this)
+        if (current !== null && current.runningUntilMs > nowMs + WORKTREE_GC_MAX_LEASE_MS) {
+          // A lease end that is missing or too far away: it may be live, so wait, but only as long as a lease can last.
+          return { next: { ...current, runningUntilMs: nowMs + WORKTREE_GC_MAX_LEASE_MS }, result: 'lock' as const };
+        }
         if (current !== null) {
           this.nextDueMs = current.nextDueMs;
           this.lastRunMs = current.lastRunMs;
@@ -1576,6 +1590,9 @@ export class WorktreeGcGate {
    * expired or another owner's (the sweep must then stop removing).
    */
   async renew(nowMs: number, leaseMs: number): Promise<boolean> {
+    if (!storableLease(nowMs, leaseMs)) {
+      return false;
+    }
     if (this.store === undefined) {
       return this.owns;
     }
@@ -1603,6 +1620,9 @@ export class WorktreeGcGate {
   notDueReason(nowMs: number, terminal: boolean): 'lock' | 'not-due' | null {
     if (this.inFlight) {
       return 'lock';
+    }
+    if (this.nextDueMs > nowMs + this.intervalMs) {
+      return null; // no sweep is ever planned further ahead than one interval: a wrong time must not stop them
     }
     const due = terminal
       ? nowMs >= Math.min(this.nextDueMs, this.lastRunMs + this.terminalSpacingMs)
@@ -1649,7 +1669,13 @@ export class WorktreeGcGate {
     }
   }
 
-  private lastRunMs = Number.NEGATIVE_INFINITY;
+  /**
+   * 0 means "never ran": with `nextDueMs` at 0 this answers `notDueReason` exactly
+   * as the former `Number.NEGATIVE_INFINITY` did for every time from the epoch on
+   * (the terminal gate takes `min(nextDueMs, lastRunMs + spacing)`, and that min is
+   * `nextDueMs` = 0 either way), while staying a finite number the schedule file can hold.
+   */
+  private lastRunMs = 0;
 
   /** The runs earlier sweeps refused, while their memo entries are fresh (at most 4096). */
   skipList(nowMs: number): readonly string[] {
