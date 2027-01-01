@@ -7,7 +7,8 @@
  * lane diff must be unchanged, and the update must touch no file of the lane's
  * diff (§3.3.1). Both facts are computed with allow-listed read-only git argv
  * through CommandExecutorPort with `cwd` set to the mirror; the live checkout
- * is never resolved or touched.
+ * is never resolved or touched. Every call names the mirror as its git folder,
+ * carries the shared settings and reads each commit as it was recorded.
  */
 
 import { promises as fs } from 'node:fs';
@@ -22,6 +23,7 @@ import type {
   PatchIdentityRequest,
   PatchIdentityResult,
 } from '../../application/ports/out/PatchIdentityPort.out-port.js';
+import { pinnedGitFolderArgv } from './GitClonePinning.helper.js';
 import { LocalExecutor } from './LocalExecutor.adapter.js';
 
 /** The mirror digest matches `MergeQueueEntryRecord.repoDigest` (12 lowercase hex). */
@@ -225,7 +227,6 @@ export class GitMirrorPatchIdentityAdapter implements PatchIdentityPort {
     }
     const filesChangedByUpdate = await this.changedFiles(
       [
-        'git',
         'diff',
         '--name-only',
         '-z',
@@ -244,7 +245,6 @@ export class GitMirrorPatchIdentityAdapter implements PatchIdentityPort {
     }
     const laneDiffFiles = await this.changedFiles(
       [
-        'git',
         'diff',
         '--name-only',
         '-z',
@@ -301,7 +301,7 @@ export class GitMirrorPatchIdentityAdapter implements PatchIdentityPort {
     deadlineIso: string,
   ): Promise<'bare' | 'not-bare' | 'unknown'> {
     const outcome = await this.runGit(
-      ['git', 'rev-parse', '--is-bare-repository'],
+      ['rev-parse', '--is-bare-repository'],
       mirror,
       deadlineIso,
     );
@@ -332,7 +332,7 @@ export class GitMirrorPatchIdentityAdapter implements PatchIdentityPort {
     deadlineIso: string,
   ): Promise<string | null> {
     const outcome = await this.runGit(
-      ['git', 'rev-parse', `${newHeadSha}^1`, `${newHeadSha}^2`],
+      ['rev-parse', `${newHeadSha}^1`, `${newHeadSha}^2`],
       mirror,
       deadlineIso,
     );
@@ -358,7 +358,7 @@ export class GitMirrorPatchIdentityAdapter implements PatchIdentityPort {
     deadlineIso: string,
   ): Promise<string | null> {
     const diffOutcome = await this.runGit(
-      ['git', 'diff', '--no-renames', '--no-ext-diff', '--no-textconv', `${base}...${head}`, '--'],
+      ['diff', '--no-renames', '--no-ext-diff', '--no-textconv', `${base}...${head}`, '--'],
       mirror,
       deadlineIso,
     );
@@ -372,7 +372,7 @@ export class GitMirrorPatchIdentityAdapter implements PatchIdentityPort {
       return null;
     }
     const patchIdOutcome = await this.runGit(
-      ['git', 'patch-id', '--stable'],
+      ['patch-id', '--stable'],
       mirror,
       deadlineIso,
       { input: diffOutcome.stdout },
@@ -384,11 +384,11 @@ export class GitMirrorPatchIdentityAdapter implements PatchIdentityPort {
   }
 
   private async changedFiles(
-    argv: readonly string[],
+    gitArgs: readonly string[],
     mirror: string,
     deadlineIso: string,
   ): Promise<readonly string[] | null> {
-    const outcome = await this.runGit(argv, mirror, deadlineIso);
+    const outcome = await this.runGit(gitArgs, mirror, deadlineIso);
     if (outcome === null) {
       return null;
     }
@@ -396,7 +396,7 @@ export class GitMirrorPatchIdentityAdapter implements PatchIdentityPort {
   }
 
   private async runGit(
-    argv: readonly string[],
+    gitArgs: readonly string[],
     mirror: string,
     deadlineIso: string,
     options?: { readonly input?: string },
@@ -405,7 +405,7 @@ export class GitMirrorPatchIdentityAdapter implements PatchIdentityPort {
     if (timeoutMs === null) {
       return null;
     }
-    return this.executor.run(argv, {
+    return this.executor.run(pinnedGitFolderArgv(mirror, gitArgs), {
       cwd: mirror,
       timeoutMs,
       ...(options?.input !== undefined ? { input: options.input } : {}),

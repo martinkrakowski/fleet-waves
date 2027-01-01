@@ -13,7 +13,7 @@ import { LanePlanRepositoryAdapter } from '../../../infrastructure/adapters/Lane
 import { MergeRecordRepositoryAdapter } from '../../../infrastructure/adapters/MergeRecordRepositoryAdapter.adapter.js';
 import { OwnerItemsReadAdapter } from '../../../infrastructure/adapters/OwnerItemsReadAdapter.adapter.js';
 import { OwnerItemsWriteAdapter } from '../../../infrastructure/adapters/OwnerItemsWriteAdapter.adapter.js';
-import type { ForgeListedPullRequest, ListPullRequestsResult, ReadPullRequestResult } from '../../ports/out/ForgeReadPort.out-port.js';
+import type { ForgeListedPullRequest, ListPullRequestsResult, MergedPullRequestUnavailableReason, ReadPullRequestResult } from '../../ports/out/ForgeReadPort.out-port.js';
 import type { MergeRecordSaveOutcome } from '../../ports/out/MergeRecordRepositoryPort.out-port.js';
 import type { ObservePullRequestItemRequest } from '../../ports/out/OwnerItemsWritePort.out-port.js';
 import type { ProjectProfileView } from '../../ports/out/ProjectProfileReadPort.out-port.js';
@@ -73,6 +73,22 @@ function forge(listed: readonly ForgeListedPullRequest[] | 'unavailable', byNumb
       },
     },
   };
+}
+
+/** A forge that gives one listing answer per call, in order, and refuses a call beyond them. */
+function forgeAnswering(
+  answers: readonly (readonly ForgeListedPullRequest[] | MergedPullRequestUnavailableReason)[],
+  byNumber: readonly ForgeListedPullRequest[] = [],
+) {
+  const starts: string[] = [];
+  const { port, reads } = forge([], byNumber);
+  const listPullRequests = async ({ mergedSince }: { readonly mergedSince: string }): Promise<ListPullRequestsResult> => {
+    const answer = answers[starts.length];
+    starts.push(mergedSince);
+    if (answer === undefined) throw new Error('more listings than answers');
+    return typeof answer === 'string' ? { outcome: 'unavailable', reason: answer } : { outcome: 'listed', pullRequests: answer };
+  };
+  return { starts, reads, port: { ...port, listPullRequests } };
 }
 
 /** One installation: its stores live in memory and outlast the syncs that share them. */
@@ -1138,5 +1154,65 @@ describe('RecordForgeObservationUseCase', () => {
       expect(clockReads, state).toBe(1);
       expect(await home.item(), state).toMatchObject({ state: 'open', resolution: null });
     }
+  });
+
+  const WINDOW_BEFORE_T1 = '2026-12-06T10:00:00.000Z';
+  const DAY_BEFORE_T1 = '2026-12-19T10:00:00.000Z';
+  const TOO_MANY = 'partial-pull-requests';
+
+  it('lists the last day when the window holds too many, and reports the shorter window until the whole window was listed', async () => {
+    const home = installation();
+    await home.link(7);
+    const first = forgeAnswering([TOO_MANY, [pull(1, 'open'), pull(2, 'merged')]], [pull(7, 'merged')]);
+    expect(await home.sync(first.port, T1).execute({})).toEqual({
+      outcome: 'unavailable',
+      reason: 'sync-incomplete',
+      repositories: [report({ pullRequests: 3, mergeRecords: 2, problems: ['merge-window-shortened'] })],
+    });
+    expect(first.starts).toEqual([WINDOW_BEFORE_T1, DAY_BEFORE_T1]);
+    expect(first.reads).toEqual([7]);
+    expect(await home.observations.findObservation(PROJECT, REPO)).toMatchObject({ readAtIso: T1, outcome: 'read' });
+
+    // The observation stored a moment ago held one day only, so it covers nothing before it.
+    const second = forgeAnswering([TOO_MANY, [pull(1, 'open'), pull(2, 'merged')]]);
+    expect(await home.sync(second.port, T2).execute({})).toMatchObject({
+      outcome: 'unavailable',
+      repositories: [{ pullRequests: 2, problems: ['merge-window-shortened'] }],
+    });
+    const numbers = async () => (await home.mergeRecords.listMergeRecords()).map(({ number }) => number).sort();
+    expect(await numbers()).toEqual([2, 7]);
+
+    const whole = forgeAnswering([[pull(1, 'open'), pull(2, 'merged'), pull(3, 'merged')]]);
+    expect(await home.sync(whole.port, T3).execute({})).toEqual({
+      outcome: 'recorded',
+      repositories: [report({ pullRequests: 3, mergeRecords: 1 })],
+    });
+    expect(await numbers()).toEqual([2, 3, 7]);
+  });
+
+  it.each([TOO_MANY, 'timed-out'] as const)('stores an unavailable observation when the listing of the last day answers %s', async (reason) => {
+    const home = installation();
+    const source = forgeAnswering([TOO_MANY, reason]);
+    expect(await home.sync(source.port, T1).execute({})).toEqual({
+      outcome: 'unavailable',
+      reason: 'sync-incomplete',
+      repositories: [report({ pullRequests: 0, problems: ['forge-read-unavailable'] })],
+    });
+    expect(source.starts).toEqual([WINDOW_BEFORE_T1, DAY_BEFORE_T1]);
+    expect(await home.observations.findObservation(PROJECT, REPO)).toMatchObject({ outcome: 'unavailable', readAtIso: T1 });
+  });
+
+  it.each([
+    ['another failure', 'timed-out', {}, {}, WINDOW_BEFORE_T1],
+    ['a start the caller named', TOO_MANY, { mergedSinceIso: CREATED }, {}, CREATED],
+    ['a window of one day', TOO_MANY, {}, { mergeWindowDays: 1 }, DAY_BEFORE_T1],
+  ] as const)('lists once for %s, although a second listing would succeed', async (_name, reason, request, overrides, start) => {
+    const home = installation();
+    const source = forgeAnswering([reason, [pull(1, 'open')]]);
+    expect(await home.sync(source.port, T1, overrides).execute(request)).toMatchObject({
+      outcome: 'unavailable',
+      repositories: [{ pullRequests: 0, problems: ['forge-read-unavailable'] }],
+    });
+    expect(source.starts).toEqual([start]);
   });
 });

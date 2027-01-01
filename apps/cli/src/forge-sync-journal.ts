@@ -184,17 +184,57 @@ function systemClock(): string {
 }
 
 /**
+ * The file time of the attempt record as an ISO string. No file, anything but
+ * a plain file, or a time that is not finite throws the fixed error
+ * "forge sync attempt is unreadable".
+ */
+async function attemptFileTimeIso(stateDir: string): Promise<string> {
+  try {
+    const info = await fs.lstat(attemptPath(stateDir));
+    if (!info.isFile()) {
+      throw new Error('forge sync attempt is unreadable');
+    }
+    const ms = info.mtimeMs;
+    if (!Number.isFinite(ms)) {
+      throw new Error('forge sync attempt is unreadable');
+    }
+    return new Date(ms).toISOString();
+  } catch (error: unknown) {
+    if (error instanceof Error && error.message === 'forge sync attempt is unreadable') {
+      throw error;
+    }
+    throw new Error('forge sync attempt is unreadable');
+  }
+}
+
+/**
  * The time of the last recorded attempt, or null when no attempt was
- * recorded. An unreadable, oversized, linked or malformed record throws the
- * fixed error of the attempt record, so the tick refuses without reading the
- * forge: a record nobody can read must not make every tick read the forge.
+ * recorded. A link or a folder throws "forge sync attempt is unreadable" and
+ * the tick refuses. Text that is too large, does not parse, has a missing or
+ * wrong field, an unknown key, a reserved key, an array-like object, or an
+ * invalid instant uses the file time instead. The file time is used as the
+ * attempt time so the tick waits for the interval and then goes on; the next
+ * attempt replaces the file.
  */
 export async function readForgeSyncAttempt(stateDir: string): Promise<string | null> {
-  const text = await readBoundedText(
-    attemptPath(stateDir),
-    'forge sync attempt',
-    FORGE_SYNC_ATTEMPT_MAX_BYTES,
-  );
+  let text: string | null;
+  try {
+    text = await readBoundedText(
+      attemptPath(stateDir),
+      'forge sync attempt',
+      FORGE_SYNC_ATTEMPT_MAX_BYTES,
+    );
+  } catch (error: unknown) {
+    if (
+      error instanceof Error &&
+      error.message === 'forge sync attempt is too large'
+    ) {
+      // Text too large: use the file time
+      return attemptFileTimeIso(stateDir);
+    }
+    // Link, folder, or other unreadable: throw as before
+    throw error;
+  }
   if (text === null) {
     return null;
   }
@@ -202,7 +242,8 @@ export async function readForgeSyncAttempt(stateDir: string): Promise<string | n
     maxBytes: FORGE_SYNC_ATTEMPT_MAX_BYTES,
   });
   if (!decoded.ok || !isZonedIsoDateTime(decoded.value.atIso)) {
-    throw new Error('forge sync attempt is malformed');
+    // Damaged content: use the file time
+    return attemptFileTimeIso(stateDir);
   }
   return decoded.value.atIso;
 }

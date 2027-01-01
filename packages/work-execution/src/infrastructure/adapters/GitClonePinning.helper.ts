@@ -36,6 +36,7 @@ export {
   CLONE_HELPER_KEYS_SOURCE,
   CLONE_LOCAL_GIT_ENV_VARS,
   CLONE_UNTRUSTED_CONFIG_KEY_PATTERNS,
+  STATUS_NESTED_GIT_ARG,
   findUntrustedCloneConfigKeys,
 } from '@fleet/hostd-protocol';
 
@@ -265,10 +266,11 @@ export async function checkCloneConfigTrusted(
   timeoutMs: number,
   expectedRepository?: string,
   extraKeyPatterns: readonly RegExp[] = [],
+  gitArgv: (path: string, gitArgs: readonly string[]) => string[] = pinnedLocalGitArgv,
 ): Promise<CloneConfigCheck> {
   try {
     const run = await executor.run(
-      pinnedLocalGitArgv(clonePath, CLONE_CONFIG_NAMES_GIT_ARGS),
+      gitArgv(clonePath, CLONE_CONFIG_NAMES_GIT_ARGS),
       { timeoutMs, maxBufferBytes: CONFIG_READ_MAX_BUFFER_BYTES },
     );
     if (run.errorCode === 'max-buffer') {
@@ -287,6 +289,19 @@ export async function checkCloneConfigTrusted(
   } catch {
     return { outcome: 'unknown' };
   }
+}
+
+/** Every setting of a merge: how it is computed, and the program of a merge driver, which no fixed setting covers. */
+const MERGE_KEY_PATTERNS: readonly RegExp[] = [/^merge\..+$/is];
+
+/**
+ * Whether git may compute a merge in a repository that is named by its git folder: its settings are trusted and say
+ * nothing about merges. An attributes file can then only name one of git's own drivers, which start no program. False
+ * also when the settings could not be read.
+ */
+export async function gitFolderMayMerge(executor: CommandExecutorPort, gitFolder: string, timeoutMs: number): Promise<boolean> {
+  const check = await checkCloneConfigTrusted(executor, gitFolder, timeoutMs, undefined, MERGE_KEY_PATTERNS, pinnedGitFolderArgv);
+  return check.outcome === 'trusted';
 }
 
 /**

@@ -38,13 +38,6 @@ import {
   type RunnerForAttemptHostSpec,
 } from './ConfirmRecordedHost.js';
 
-/**
- * The worktree (and a full clone's .git/config) is lane-writable, so every git call disables the
- * lane's fsmonitor and hooks, as C1's artifact adapter does: `status` refreshes the index and would
- * otherwise run a planted `core.fsmonitor` command on the recorded host (Fable, RW2 review).
- */
-export const REVIEW_GIT_HARDENING: readonly string[] = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null'];
-
 export type AttemptReviewRoute =
   | { readonly kind: 'installation'; readonly remotePort: number; readonly remoteHost: string; readonly authFile?: string }
   | { readonly kind: 'legacy'; readonly remotePort?: number; readonly remoteHost?: string }
@@ -133,8 +126,8 @@ export class AttemptReviewLocator {
       return (args) => runGitInClone(executor, clonePath, commit, args, { timeoutMs, maxBufferBytes: MAX_BUFFER_BYTES });
     };
     const gateSlot = this.options.baseTests === true ? resolved.hostSpec?.runner?.gateSlot : undefined;
-    const baseTestsIn = (repositoryPath: string, gitHardening: readonly string[], slot: NonNullable<typeof gateSlot>) =>
-      createBaseTestReader({ executor, worktreePath: repositoryPath, baseCommit, gitHardening, gateSlot: slot });
+    const baseTestsIn = (repositoryPath: string, slot: NonNullable<typeof gateSlot>) =>
+      createBaseTestReader({ executor, worktreePath: repositoryPath, baseCommit, gitHardening: CLONE_GIT_CONFIG_PINS, gateSlot: slot });
     return {
       worktreePath,
       baseCommit,
@@ -156,13 +149,13 @@ export class AttemptReviewLocator {
                   try {
                     const clonePath = await cloneWithReceivedCommit(attempt, headSha, this.options.clonePathOf);
                     await assertCloneReadable(executor, clonePath, timeoutMs);
-                    return await baseTestsIn(clonePath, CLONE_GIT_CONFIG_PINS, gateSlot)(headSha);
+                    return await baseTestsIn(clonePath, gateSlot)(headSha);
                   } catch (error) {
                     const reason = error instanceof LaneCommitNotReceivedError ? 'head-not-received' : 'host-unanswered';
                     return { state: 'not-judged', reason };
                   }
                 }
-              : baseTestsIn(worktreePath, REVIEW_GIT_HARDENING, gateSlot),
+              : baseTestsIn(worktreePath, gateSlot),
           }),
     };
   }
@@ -239,7 +232,7 @@ export class AttemptReviewLocator {
     timeoutMs: number,
     args: readonly string[],
   ): Promise<CommandRunResult> {
-    return executor.run(['env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', worktreePath, ...REVIEW_GIT_HARDENING, ...args], {
+    return executor.run(['env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', worktreePath, ...CLONE_GIT_CONFIG_PINS, ...args], {
       timeoutMs,
       maxBufferBytes: MAX_BUFFER_BYTES,
     });

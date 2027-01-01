@@ -7,12 +7,13 @@
 
 import { isForbiddenTextCodePoint } from '@fleet/work-execution';
 
-/** The JSON of a value, safe to print on a terminal. */
-export function terminalJson(value: unknown): string {
-  const json: string | undefined = JSON.stringify(value);
-  if (json === undefined) return 'null';
+/**
+ * A text, safe to print on one line of a terminal: every line break, control and direction character is written as its
+ * JSON escape. It is for reading, not for parsing: a backslash of the text itself stays as it is.
+ */
+export function terminalText(text: string): string {
   const parts: string[] = [];
-  for (const character of json) {
+  for (const character of text) {
     const codePoint = character.codePointAt(0) ?? 0;
     parts.push(
       isForbiddenTextCodePoint(codePoint)
@@ -21,4 +22,11 @@ export function terminalJson(value: unknown): string {
     );
   }
   return parts.join('');
+}
+
+/** The JSON of a value, safe to print on a terminal. */
+export function terminalJson(value: unknown): string {
+  const json: string | undefined = JSON.stringify(value);
+  if (json === undefined) return 'null';
+  return terminalText(json);
 }

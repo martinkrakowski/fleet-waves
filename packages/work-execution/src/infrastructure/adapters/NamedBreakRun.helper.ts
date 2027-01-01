@@ -27,7 +27,7 @@ import {
 import type { NamedBreakRunObservation, NamedBreakRunStatus, NamedBreakSpec } from '@fleet/evidence-and-acceptance';
 
 import { readGateSlotCapacity } from './GateSlotBudget.helper.js';
-import { RECORDED_OBJECTS_GIT_ENV_VARS } from './GitClonePinning.helper.js';
+import { CLONE_GIT_CONFIG_PINS, RECORDED_OBJECTS_GIT_ENV_VARS } from './GitClonePinning.helper.js';
 import {
   ABS_PATH_SH,
   COMMAND_TIMEOUT_MS,
@@ -71,7 +71,6 @@ export interface NamedBreakRunOptions {
   readonly briefMarkdown: string;
   /** The owned paths every break's owned file must be covered by. */
   readonly ownedPaths: readonly string[];
-  readonly gitHardening: readonly string[];
   readonly gateSlot: { readonly path: string; readonly slots: number };
   /** Wall-clock budget of each short command; default 8000 ms. */
   readonly commandTimeoutMs?: number;
@@ -462,7 +461,7 @@ async function stagedBreak(
 ): Promise<string | NamedBreakRunAnswer> {
   const show = await run(
     [
-      'env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', options.worktreePath, ...options.gitHardening,
+      'env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', options.worktreePath, ...CLONE_GIT_CONFIG_PINS,
       'show', '--no-textconv', `${headSha}:${spec.ownedFile}`,
     ],
     MAX_SOURCE_BYTES,
