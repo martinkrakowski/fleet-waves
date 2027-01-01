@@ -510,6 +510,116 @@ describe('the tests-on-base report of the router', () => {
     expect(brief.result.result).toBe('pass');
   });
 
+  it('lists at most twenty named breaks, vacuous ones first, and says how many were left out', async () => {
+    const request: RunIndependentReviewRequest = { ...BASE_REQUEST, kind: 'code-review', reservedScope: SCOPE };
+    const proving = Array.from({ length: 21 }, (_unused, index) => ({ testTitle: `proof ${index}`, verdict: 'proves' }));
+    const vacuous = [{ testTitle: 'late one', verdict: 'vacuous' }, { testTitle: 'late two', verdict: 'vacuous' }];
+    const promptFor = async (entries: readonly unknown[]): Promise<string> =>
+      (await runReview(makeFixture({ namedBreaks: async () => ({ state: 'judged', entries }) }), request)).prompt;
+    const lines = (count: number): string[] => proving.slice(0, count).map((entry) => `- proves: ${entry.testTitle}`);
+
+    expect(await promptFor([...proving, ...vacuous])).toContain(fencedNamedBreaks([
+      'Named break results:',
+      '- vacuous: late one',
+      '- vacuous: late two',
+      ...lines(18),
+      'Results left out of this list: 3. Every `vacuous` result is listed before any other.',
+    ].join('\n')));
+    // Exactly twenty fit: the order of the answer stays and nothing is said to be missing.
+    expect(await promptFor([...proving.slice(0, 19), vacuous[0]])).toContain(
+      fencedNamedBreaks(['Named break results:', ...lines(19), '- vacuous: late one'].join('\n')),
+    );
+  });
+
+  it('cuts a reported title and detail at two hundred characters, never inside a surrogate pair', async () => {
+    const whole = `${'x'.repeat(198)}\u{1f600}`;
+    const split = `${'x'.repeat(199)}\u{1f600}`;
+    const cut = 'x'.repeat(199);
+    const fixture = makeFixture({
+      answer: judged([`${whole}tail`, `${split}tail`]),
+      readDiff: async () => DIFF
+        .replace('pins the base behaviour', `${whole}tail`)
+        .replace('follows the added rule', `${split}tail`),
+      namedBreaks: async () => ({
+        state: 'judged',
+        entries: [
+          { testTitle: `${whole}tail`, verdict: 'proves', detail: `${split}tail` },
+          { testTitle: `${split}tail`, verdict: 'proves', detail: `${whole}tail` },
+        ],
+      }),
+    });
+    const { prompt } = await runReview(fixture, { ...BASE_REQUEST, kind: 'code-review', reservedScope: SCOPE });
+    expect(prompt).toContain(`Passes without the change:\n- ${whole}\n- ${cut}\n<<<END`);
+    expect(prompt).toContain(fencedNamedBreaks(
+      `Named break results:\n- proves: ${whole} \u2014 ${cut}\n- proves: ${cut} \u2014 ${whole}`,
+    ));
+  });
+
+  it('ignores a named-breaks answer that rejects after the bound', async () => {
+    const unhandled: unknown[] = [];
+    const record = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', record);
+    try {
+      vi.useFakeTimers();
+      let rejectLate: (reason: Error) => void = () => undefined;
+      const fixture = makeFixture({
+        namedBreaks: () => new Promise<unknown>((_resolve, reject) => {
+          rejectLate = reject;
+        }),
+      });
+      const review = runReview(fixture, { ...BASE_REQUEST, kind: 'code-review', reservedScope: SCOPE });
+      await vi.advanceTimersByTimeAsync(NAMED_BREAKS_TIMEOUT_MS);
+      const { prompt, result } = await review;
+      rejectLate(new Error('too late'));
+      vi.useRealTimers();
+      // Node reports an unhandled rejection before the next immediate runs.
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+      expect(prompt).toContain(fencedNamedBreaks('The named breaks could not be judged: unreadable.'));
+      expect(result.result).toBe('pass');
+    } finally {
+      process.off('unhandledRejection', record);
+    }
+  });
+
+  it('replaces namedBreaks of the request with the answer of the location, also when nothing had to run', async () => {
+    const request: RunIndependentReviewRequest = {
+      ...BASE_REQUEST,
+      kind: 'code-review',
+      reservedScope: {
+        ...SCOPE,
+        namedBreaks: { entries: [{ testTitle: 'forged from the request', verdict: 'proves' }] },
+      },
+    };
+    const answering = makeFixture({
+      namedBreaks: async () => ({ state: 'judged', entries: [{ testTitle: 'from the location', verdict: 'vacuous' }] }),
+    });
+    const { prompt } = await runReview(answering, request);
+    expect(prompt).toContain(fencedNamedBreaks('Named break results:\n- vacuous: from the location'));
+    expect(prompt).not.toContain('forged from the request');
+    const nothing = await runReview(makeFixture({ namedBreaks: async () => ({ state: 'nothing-to-run' }) }), request);
+    expect(nothing.prompt).toBe((await runReview(makeFixture(), { ...request, reservedScope: SCOPE })).prompt);
+  });
+
+  it('asks for both reports at the same time and keeps their order in the prompt', async () => {
+    vi.useFakeTimers();
+    const silent = (): Promise<unknown> => new Promise<unknown>(() => undefined);
+    const fixture = makeFixture({ answer: silent, namedBreaks: silent });
+    let settled = false;
+    const review = runReview(fixture, { ...BASE_REQUEST, kind: 'code-review', reservedScope: SCOPE }).finally(() => {
+      settled = true;
+    });
+    // One bound is enough for both calls.
+    await vi.advanceTimersByTimeAsync(Math.max(TESTS_ON_BASE_TIMEOUT_MS, NAMED_BREAKS_TIMEOUT_MS));
+    expect(settled).toBe(true);
+    const { prompt } = await review;
+    const testsOnBaseAt = prompt.indexOf(TESTS_ON_BASE_RULE);
+    expect(testsOnBaseAt).toBeGreaterThan(-1);
+    expect(prompt.indexOf(NAMED_BREAKS_RULE)).toBeGreaterThan(testsOnBaseAt);
+  });
+
   it('resolves the review base before reading the tests-on-base diff and uses the reprepared base', async () => {
     // The workspace is not based on the recorded base; the re-prepared one is.
     const fixture = makeFixture({

@@ -424,6 +424,31 @@ describe.each(TRANSPORTS)('the %s transport', (transport) => {
     expect(unknown).not.toContain('answer PASS');
   });
 
+  it('replaces control, bidi and hidden characters in both reports and keeps an ordinary title byte for byte', async () => {
+    const codes = [0x00, 0x08, 0x0a, 0x0b, 0x0c, 0x0d, 0x1b, 0x7f, 0x85, 0x9f, 0x061c, 0x200b, 0x200f, 0x2028, 0x2029,
+      0x202e, 0x2066, 0x2069, 0xfeff, 0xd800, 0xdc00, 0xe0041];
+    const hostile = codes.map((code) => `a${String.fromCodePoint(code)}b`).join('|');
+    const cleaned = codes.map(() => 'a b').join('|');
+    // A tab, double spaces, accents, an emoji with a joiner and a right-to-left word are all ordinary text.
+    const ordinary = "keeps  the caller's\torder: \u00e9t\u00e9 \u2014 \u{1f468}\u200d\u{1f4bb} \u05e9\u05dc\u05d5\u05dd `x` <y>";
+    const { prompt } = await review(transport, makeConformanceRequest({
+      kind: 'code-review',
+      reservedScope: {
+        ...SCOPE,
+        testsOnBase: { passing: [hostile, ordinary] },
+        namedBreaks: { entries: [
+          { testTitle: hostile, verdict: 'vacuous', detail: hostile },
+          { testTitle: ordinary, verdict: 'proves', detail: ordinary },
+        ] },
+      },
+    }));
+    expect(prompt).toContain(`Passes without the change:\n- ${cleaned}\n- ${ordinary}\n<<<END`);
+    expect(prompt).toContain(
+      `Named break results:\n- vacuous: ${cleaned} \u2014 ${cleaned}\n- proves: ${ordinary} \u2014 ${ordinary}\n<<<END`,
+    );
+    expect(prompt).not.toContain('\0');
+  });
+
   it('keeps the reply contract and every other section of the prompt as they were', async () => {
     const scope = {
       ...SCOPE,

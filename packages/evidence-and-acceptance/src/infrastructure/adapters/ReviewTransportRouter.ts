@@ -34,6 +34,7 @@ import {
 import type { ReviewFallbackCode } from '../../domain/evidence-records.js';
 import { isSameModelFamily, underlyingModelFamily } from '../../domain/entities/ReviewReceipt.js';
 import { partitionDiff } from '../../domain/mutation-proof.js';
+import { oneReportLine } from '../../domain/review-reserved-scope.js';
 import type { NamedBreakEntry, NamedBreakReport, ReviewReservedScope } from '../../domain/review-reserved-scope.js';
 import { resolveReviewBase } from './ReviewBaseGuard.js';
 import { isProxy } from 'node:util/types';
@@ -809,7 +810,7 @@ function decodeNamedBreakEntry(value: unknown): NamedBreakEntry | null {
   } else if (detailRead.kind === 'unreadable') {
     return null;
   }
-  const cut = (text: string): string => text.slice(0, MAX_NAMED_BREAKS_TITLE_LENGTH).replace(/[\r\n\u2028\u2029]/g, ' ');
+  const cut = (text: string): string => oneReportLine(text, MAX_NAMED_BREAKS_TITLE_LENGTH);
   return detail === undefined
     ? { testTitle: cut(testTitle), verdict: verdict as NamedBreakEntry['verdict'] }
     : { testTitle: cut(testTitle), verdict: verdict as NamedBreakEntry['verdict'], detail: cut(detail) };
@@ -853,11 +854,24 @@ function decodeNamedBreakEntries(value: unknown): readonly NamedBreakEntry[] | n
     if (entry === null) {
       return null;
     }
-    if (entries.length < MAX_NAMED_BREAKS_REPORT_ENTRIES) {
-      entries.push(entry);
-    }
+    entries.push(entry);
   }
   return entries;
+}
+
+/**
+ * The report of a judged answer. A list over the report's bound keeps the
+ * vacuous results first, because they alone are evidence against a test, and
+ * says how many results it left out; a shorter list stays as it was answered.
+ */
+function namedBreakReportOf(entries: readonly NamedBreakEntry[]): NamedBreakReport {
+  const omitted = entries.length - MAX_NAMED_BREAKS_REPORT_ENTRIES;
+  if (omitted <= 0) {
+    return { entries };
+  }
+  const isVacuous = (entry: NamedBreakEntry): boolean => entry.verdict === 'vacuous';
+  const ordered = [...entries.filter(isVacuous), ...entries.filter((entry) => !isVacuous(entry))];
+  return { entries: ordered.slice(0, MAX_NAMED_BREAKS_REPORT_ENTRIES), omitted };
 }
 
 /**
@@ -931,11 +945,6 @@ function quotedSpansInAddedLines(testPatch: string): ReadonlySet<string> {
   return spans;
 }
 
-/** One title on one line: no line break survives the cut. */
-function oneReportLine(title: string): string {
-  return title.slice(0, MAX_TESTS_ON_BASE_TITLE_LENGTH).replace(/[\r\n\u2028\u2029]/g, ' ');
-}
-
 /**
  * The passing titles the change itself added, from the one read of the diff
  * against the resolved base: at most 20, each cut at 200 characters. A diff
@@ -961,7 +970,7 @@ async function titlesAddedByChange(
   const titles: string[] = [];
   for (const title of passing) {
     if (spans.has(title)) {
-      titles.push(oneReportLine(title));
+      titles.push(oneReportLine(title, MAX_TESTS_ON_BASE_TITLE_LENGTH));
       if (titles.length === MAX_TESTS_ON_BASE_REPORT_TITLES) {
         break;
       }
@@ -1008,23 +1017,6 @@ async function testsOnBaseFor(
 }
 
 /**
- * The request the transports receive: the same one, or a copy whose reserved
- * scope (an empty one when it has none) carries the location's own report. A
- * report that arrives in the request itself is always removed.
- */
-async function requestWithTestsOnBase(
-  location: ReviewLocation,
-  request: RunIndependentReviewRequest,
-): Promise<RunIndependentReviewRequest> {
-  const testsOnBase = await testsOnBaseFor(location, request);
-  if (testsOnBase === undefined && request.reservedScope?.testsOnBase === undefined) {
-    return request;
-  }
-  const scope: ReviewReservedScope = request.reservedScope ?? { reservedParts: [], ownedPaths: [] };
-  return { ...request, reservedScope: { ...scope, testsOnBase } };
-}
-
-/**
  * What the location's own named-breaks answer adds to the prompt of a change
  * review: undefined when it cannot answer or when nothing had to run. The call
  * is bounded and its answer decoded strictly; every refusal is a not-judged
@@ -1051,25 +1043,34 @@ async function namedBreaksFor(
   if (answer.state === 'not-judged') {
     return { notJudged: answer.reason };
   }
-  return { entries: answer.entries };
+  return namedBreakReportOf(answer.entries);
 }
 
 /**
  * The request the transports receive: the same one, or a copy whose reserved
- * scope carries the location's own named-breaks report. A report that arrives
- * in the request itself is always removed, whether or not the location can
- * answer, so a request can never forge one.
+ * scope (an empty one when it has none) carries the location's own reports. A
+ * report that arrives in the request itself is always removed, whether or not
+ * the location can answer. The location is asked for both at the same time, so
+ * the wait is the longer of the two bounds and not their sum; the prompt
+ * orders its sections itself.
  */
-async function requestWithNamedBreaks(
+async function requestWithLocationReports(
   location: ReviewLocation,
   request: RunIndependentReviewRequest,
 ): Promise<RunIndependentReviewRequest> {
-  const namedBreaks = await namedBreaksFor(location, request);
-  if (namedBreaks === undefined && request.reservedScope?.namedBreaks === undefined) {
+  const [testsOnBase, namedBreaks] = await Promise.all([
+    testsOnBaseFor(location, request),
+    namedBreaksFor(location, request),
+  ]);
+  const own = request.reservedScope;
+  if (
+    testsOnBase === undefined && namedBreaks === undefined &&
+    own?.testsOnBase === undefined && own?.namedBreaks === undefined
+  ) {
     return request;
   }
-  const scope: ReviewReservedScope = request.reservedScope ?? { reservedParts: [], ownedPaths: [] };
-  return { ...request, reservedScope: { ...scope, namedBreaks } };
+  const scope: ReviewReservedScope = own ?? { reservedParts: [], ownedPaths: [] };
+  return { ...request, reservedScope: { ...scope, testsOnBase, namedBreaks } };
 }
 
 export function createReviewTransportRouter(
@@ -1083,8 +1084,7 @@ export function createReviewTransportRouter(
 
     const seat = selected.seat;
     const location = await options.locate(request.attemptId);
-    const withTestsOnBase = await requestWithTestsOnBase(location, request);
-    const reviewRequest = await requestWithNamedBreaks(location, withTestsOnBase);
+    const reviewRequest = await requestWithLocationReports(location, request);
 
     if (Object.hasOwn(CLI_REVIEW_ARGV_TEMPLATES, seat.tool)) {
       if (seat.variant !== undefined) {
