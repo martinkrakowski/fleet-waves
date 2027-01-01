@@ -55,7 +55,36 @@ const blocks = `
   execFileSync('sh', ['-c', 'printf " %s" $$ >> "$0"; exec sleep 7002', ${'`${import.meta.dirname}/pids`'}]);
 `;
 
+/**
+ * The watch's clock stands still until the scenario has started its processes, so that on a busy host no limit
+ * passes before there is anything to find. Each child must have become its program: until then it is a copy of its
+ * parent. `programs` are those of the pids after the worker's own in the file `pids`.
+ */
+const holdClock = (programs: readonly string[]): string => `
+  import { readFileSync, readlinkSync } from 'node:fs';
+  import { basename } from 'node:path';
+  const programs = ${JSON.stringify(programs)};
+  const isStarted = () => {
+    try {
+      const pids = readFileSync(${'`${import.meta.dirname}/pids`'}, 'utf8').split(' ').slice(1);
+      return pids.length === programs.length && programs.every((name, at) => basename(readlinkSync('/proc/' + pids[at] + '/exe')) === name);
+    } catch {
+      return false;
+    }
+  };
+  const realNow = Date.now;
+  const heldAt = realNow();
+  Date.now = () => {
+    if (!isStarted()) return heldAt;
+    Date.now = realNow;
+    return realNow();
+  };
+`;
+const BLOCKS_PROGRAMS = ['sleep', 'sleep'];
+
 interface RunOptions {
+  /** The programs the scenario starts, when a limit may only pass once they run. */
+  readonly programs?: readonly string[];
   /** Where the run's files go; its own temp root is left out when the test gives it a shared one. */
   readonly folder?: string;
   readonly sharedTmp?: string;
@@ -64,11 +93,11 @@ interface RunOptions {
 async function runScenarios(
   files: Record<string, string>,
   limits: Limits,
-  { folder = directory, sharedTmp }: RunOptions = {},
+  { folder = directory, sharedTmp, programs }: RunOptions = {},
 ): Promise<{ code: number; output: string }> {
   await writeFile(
     join(folder, 'watch.ts'),
-    `import { startScenarioWatch } from ${JSON.stringify(watchUrl)};\nexport default () => startScenarioWatch(${JSON.stringify(limits)});\n`,
+    `import { startScenarioWatch } from ${JSON.stringify(watchUrl)};\n${programs === undefined ? '' : holdClock(programs)}\nexport default () => startScenarioWatch(${JSON.stringify(limits)});\n`,
   );
   await writeFile(
     join(folder, 'vitest.config.mjs'),
@@ -116,6 +145,7 @@ describe.skipIf(!existsSync('/proc/self/stat'))('the e2e time limits', () => {
           healthy: `it('is not disturbed', () => { expect(1).toBe(1); });`,
         },
         { graceMs: 1_000, betweenMs: NEVER_MS, runMs: NEVER_MS },
+        { programs: BLOCKS_PROGRAMS },
       );
       expect(code).toBe(1);
       expect(output).toContain('e2e time limit: waits for ever\n  file: blocked.scenario.ts');
@@ -142,10 +172,12 @@ describe.skipIf(!existsSync('/proc/self/stat'))('the e2e time limits', () => {
           blocked: `it('waits for ever', async () => {
             const { execFileSync } = await import('node:child_process');
             console.log('using ' + ${JSON.stringify(printed)});
-            execFileSync(process.execPath, ['-e', 'setInterval(() => {}, 1000)', '--', '--token=' + ${JSON.stringify(passed)}]);
+            const started = 'require("node:fs").writeFileSync("pids", process.ppid + " " + process.pid); setInterval(() => {}, 1000)';
+            execFileSync(process.execPath, ['-e', started, '--', '--token=' + ${JSON.stringify(passed)}]);
           }, 500);`,
         },
         { graceMs: 1_000, betweenMs: NEVER_MS, runMs: NEVER_MS },
+        { programs: ['node'] },
       );
       expect(code).toBe(1);
       // Vitest prints the scenario's console itself; only the report is judged here.
@@ -191,7 +223,7 @@ describe.skipIf(!existsSync('/proc/self/stat'))('the e2e time limits', () => {
         const expired = await runScenarios(
           { early: `${blocks}\nit('is never reached', () => {});` },
           { graceMs: NEVER_MS, betweenMs: 5_000, runMs: NEVER_MS },
-          { folder: blocked, sharedTmp },
+          { folder: blocked, sharedTmp, programs: BLOCKS_PROGRAMS },
         );
         expect(expired.code).toBe(1);
         expect(expired.output).toContain('file: early.scenario.ts');
@@ -234,6 +266,7 @@ describe.skipIf(!existsSync('/proc/self/stat'))('the e2e time limits', () => {
       const { code, output } = await runScenarios(
         { early: `${blocks}\nit('is never reached', () => {});` },
         { graceMs: NEVER_MS, betweenMs: 5_000, runMs: NEVER_MS },
+        { programs: BLOCKS_PROGRAMS },
       );
       expect(code).toBe(1);
       expect(output).toContain('e2e time limit: (before the first scenario)\n  file: early.scenario.ts');
@@ -248,6 +281,7 @@ describe.skipIf(!existsSync('/proc/self/stat'))('the e2e time limits', () => {
       const { code, output } = await runScenarios(
         { blocked: `it('waits for ever', async () => {${blocks}}, 500);` },
         { graceMs: NEVER_MS, betweenMs: NEVER_MS, runMs: 20_000 },
+        { programs: BLOCKS_PROGRAMS },
       );
       expect(code).toBe(1);
       expect(output).toContain('e2e time limit: waits for ever');

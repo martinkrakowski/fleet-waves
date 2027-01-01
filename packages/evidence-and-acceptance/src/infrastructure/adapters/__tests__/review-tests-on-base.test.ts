@@ -199,6 +199,9 @@ const PRODUCER_URL = new URL(
   import.meta.url,
 );
 
+/** The module that holds the result words the location method passes on. */
+const RESULT_WORDS_URL = new URL('./HostTestProof.helper.ts', PRODUCER_URL);
+
 interface CommandAnswer {
   readonly exitCode: number;
   readonly signal: null;
@@ -258,7 +261,11 @@ const finished = (...assertionResults: ReadonlyArray<{ readonly title: string; r
 function reasonsInProducerSource(): readonly string[] {
   const source = readFileSync(PRODUCER_URL, 'utf8');
   const words = (text: string): string[] => [...text.matchAll(/'([^']+)'/g)].map((match) => match[1] ?? '');
-  const reasons = words(/RESULT_WORDS: readonly string\[\] = \[([^\]]*)\]/.exec(source)?.[1] ?? '');
+  const list = /RESULT_WORDS: readonly string\[\] = \[([^\]]*)\]/.exec(readFileSync(RESULT_WORDS_URL, 'utf8'))?.[1];
+  if (list === undefined) {
+    throw new Error('the list of result words is not where this test reads it');
+  }
+  const reasons = words(list);
   for (const [, argument = ''] of source.matchAll(/\brefused\(([^)]*)\)/g)) {
     // The definition itself, and the one call that passes a word of the list above.
     if (argument === 'reason: string' || argument === 'outcome.word') {

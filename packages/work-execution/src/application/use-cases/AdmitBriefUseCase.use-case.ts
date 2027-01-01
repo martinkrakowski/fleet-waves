@@ -21,6 +21,8 @@ import {
   unlistedTestWarnings,
   unitIdOf,
 } from '../../domain/brief-test-references.js';
+import { checkMeasuredBriefRules } from '../../domain/brief-measured-rules.js';
+import type { MeasuredBriefFinding, MeasuredBriefRule } from '../../domain/brief-measured-rules.js';
 import { briefOwnedPaths, briefTreePaths, checkBriefTree } from '../../domain/brief-tree-check.js';
 import type { BriefTreeEntry } from '../../domain/brief-tree-check.js';
 import type {
@@ -49,9 +51,15 @@ const MAX_ID_LENGTH = 4096;
 const MAX_LOOKUPS = 128;
 /** The owned paths read for the real-command check when the tree check's entries cannot be reused. */
 const MAX_COMMAND_PATHS = 64;
+/**
+ * The owned paths the measured rules read. The cap is the measured checker's own cap for the list of owned files,
+ * so a brief that names more owned paths than that is measured on its first paths only: the paths past the cap keep
+ * no fact and are never asked of the base.
+ */
+const MAX_MEASURED_PATHS = 64;
 const REQUEST_LIMITS: PlainDataLimits = Object.freeze({
   maxDepth: 2,
-  maxKeys: 7,
+  maxKeys: 8,
   maxArrayLength: 1024,
   maxNodes: 2048,
   maxStringLength: 4 * 1024 * 1024,
@@ -64,7 +72,19 @@ const REPORT_LIMITS: PlainDataLimits = Object.freeze({
   maxStringLength: 4 * 1024 * 1024,
 });
 const REQUIRED_KEYS = ['workOrderId', 'repositoryPath', 'baseCommit', 'dispatch', 'notes', 'batchIds'] as const;
-const KEYS: readonly string[] = [...REQUIRED_KEYS, 'candidateNotes'];
+const KEYS: ReadonlySet<string> = new Set<string>([...REQUIRED_KEYS, 'candidateNotes', 'platformGate']);
+const TEST_FILE = /(?:(?:^|\/)__tests__\/|\.test\.(?:ts|tsx|js|mjs)$)/;
+const ALL_WARN_MODES: Readonly<Record<MeasuredBriefRule, 'warn'>> = Object.freeze({
+  'id-length': 'warn',
+  'owned-cap': 'warn',
+  'size-estimate': 'warn',
+  'gate-tests': 'warn',
+  'break-restore': 'warn',
+  'notes-missing': 'warn',
+  'depends-mismatch': 'warn',
+  'depends-unresolved': 'warn',
+  'wide-test-command': 'warn',
+});
 const REPORT_KEYS = ['repositoryPath', 'baseCommit', 'dispatch'] as const;
 const BASE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 /** A NUL separates the digest fields, and a lone surrogate encodes like any other. */
@@ -111,7 +131,7 @@ function isBatch(value: unknown): value is readonly string[] {
 }
 
 function hasExactKeys(record: object): boolean {
-  return Object.keys(record).every((key) => KEYS.includes(key)) && REQUIRED_KEYS.every((key) => Object.hasOwn(record, key));
+  return Object.keys(record).every((key) => KEYS.has(key)) && REQUIRED_KEYS.every((key) => Object.hasOwn(record, key));
 }
 
 function isRequest(value: unknown): value is AdmitBriefRequest {
@@ -119,10 +139,12 @@ function isRequest(value: unknown): value is AdmitBriefRequest {
     return false;
   }
   const request = value as Readonly<Record<string, unknown>>;
-  const { candidateNotes } = request;
+  const { candidateNotes, platformGate } = request;
   const candidate = !Object.hasOwn(request, 'candidateNotes') || (isText(candidateNotes) && candidateNotes !== '');
+  const platform = platformGate === undefined || typeof platformGate === 'boolean';
   return (
     candidate &&
+    platform &&
     isId(request.workOrderId) &&
     isId(request.repositoryPath) &&
     typeof request.baseCommit === 'string' &&
@@ -154,6 +176,168 @@ function isReportRequest(value: unknown): value is ReportWorkOnBaseRequest {
 function canonicalText(request: AdmitBriefRequest): string {
   const { workOrderId, dispatch, notes, candidateNotes = '', batchIds } = request;
   return [workOrderId, dispatch, notes, candidateNotes, [...batchIds].sort().join(',')].join('\0');
+}
+
+function lineCountOf(text: string): number {
+  if (text.length === 0) {
+    return 0;
+  }
+  return text.split('\n').length - (text.endsWith('\n') ? 1 : 0);
+}
+
+function gateCommandsOf(notes: string): readonly string[] {
+  return notes
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith('GATE:'))
+    .map((line) => line.slice('GATE:'.length).trim())
+    .filter((command) => command.length > 0);
+}
+
+const DEPENDS_ID = /^[A-Z][A-Z-]*\d[A-Za-z0-9-]*$/;
+
+function dependsIdsOf(text: string): readonly string[] {
+  const ids = new Set<string>();
+  for (const line of text.split('\n')) {
+    const at = line.indexOf('DEPENDS:');
+    if (at < 0) {
+      continue;
+    }
+    for (const match of line.slice(at + 'DEPENDS:'.length).matchAll(/[A-Za-z0-9-]+/g)) {
+      const word = match[0];
+      if (word.toLowerCase() !== 'none' && DEPENDS_ID.test(word)) {
+        ids.add(word);
+      }
+    }
+  }
+  return [...ids];
+}
+
+function commandInVerificationLine(raw: string): readonly string[] {
+  let line = raw.trim();
+  if (line === '') {
+    return [];
+  }
+  line = line.replace(/^(?:[-*+]|\d+[.)])\s+/, '');
+  if (line === '') {
+    return [];
+  }
+  if (/^`[^`]*`$/.test(line)) {
+    const command = line.slice(1, -1).trim();
+    return command === '' ? [] : [command];
+  }
+  const spans = [...line.matchAll(/`([^`]+)`/g)].map((match) => (match[1] ?? '').trim()).filter((text) => text !== '');
+  if (spans.length > 0) {
+    return spans;
+  }
+  if (/^[A-Za-z0-9_./-]+(?:\s|$)/.test(line) && !/[.!?]$/.test(line)) {
+    return [line];
+  }
+  return [];
+}
+
+interface FenceMarker {
+  readonly char: string;
+  readonly length: number;
+  readonly info: string;
+}
+
+interface OpenFence {
+  readonly char: string;
+  readonly length: number;
+}
+
+function fenceMarkerOf(raw: string): FenceMarker | null {
+  let index = 0;
+  while (index < 3 && raw.charAt(index) === ' ') {
+    index += 1;
+  }
+  const char = raw.charAt(index);
+  if (char !== '`' && char !== '~') {
+    return null;
+  }
+  let end = index;
+  while (raw.charAt(end) === char) {
+    end += 1;
+  }
+  const length = end - index;
+  return length < 3 ? null : { char, length, info: raw.slice(end) };
+}
+
+function closesFence(marker: FenceMarker | null, open: OpenFence): boolean {
+  return (
+    marker !== null &&
+    marker.char.startsWith(open.char) &&
+    marker.length >= open.length &&
+    marker.info.trim() === ''
+  );
+}
+
+function headingLevelOf(raw: string): number | null {
+  const heading = /^(#{1,6})(?:\s|$)/.exec(raw);
+  return heading === null ? null : (heading[1]?.length ?? 0);
+}
+
+function scanUnfencedLine(
+  raw: string,
+  sectionLevel: number,
+): { readonly sectionLevel: number; readonly commands: readonly string[] } {
+  const level = headingLevelOf(raw);
+  if (level === null) {
+    return { sectionLevel, commands: sectionLevel > 0 ? commandInVerificationLine(raw) : [] };
+  }
+  const title = raw.slice(level).trim().replace(/:$/, '').toLowerCase();
+  if (title === 'verification') {
+    return { sectionLevel: level, commands: [] };
+  }
+  const next = sectionLevel > 0 && level <= sectionLevel ? 0 : sectionLevel;
+  return { sectionLevel: next, commands: [] };
+}
+
+function scanFencedLine(raw: string, sectionLevel: number): readonly string[] {
+  const command = sectionLevel > 0 ? raw.trim() : '';
+  return command === '' ? [] : [command];
+}
+
+function laneCommandsOf(dispatch: string): readonly string[] {
+  const commands: string[] = [];
+  let sectionLevel = 0;
+  let fence: OpenFence | null = null;
+  for (const raw of dispatch.split('\n')) {
+    const marker = fenceMarkerOf(raw);
+    if (fence !== null) {
+      if (closesFence(marker, fence)) {
+        fence = null;
+      } else {
+        commands.push(...scanFencedLine(raw, sectionLevel));
+      }
+      continue;
+    }
+    if (marker !== null) {
+      fence = { char: marker.char, length: marker.length };
+      continue;
+    }
+    const scanned = scanUnfencedLine(raw, sectionLevel);
+    sectionLevel = scanned.sectionLevel;
+    commands.push(...scanned.commands);
+  }
+  return commands;
+}
+
+function hasBreakAndRestoreStep(dispatch: string): boolean {
+  return dispatch
+    .split('\n')
+    .some((line) => /\bbreak\b.{0,120}\brestore\b/i.test(line));
+}
+
+function hasSplitWaiver(dispatch: string): boolean {
+  return dispatch.split('\n').some((line) => line.trim().startsWith('SPLIT-WAIVER:'));
+}
+
+function warningOf(finding: MeasuredBriefFinding): string {
+  return finding.subject === null
+    ? `measured-rule: ${finding.rule}`
+    : `measured-rule: ${finding.rule}: ${finding.subject}`;
 }
 
 /** Every id-shaped word of a line that names the field: a superset of the ids the dependency check can ask about. */
@@ -205,7 +389,8 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
       const result = await this.admit(request, seen);
       const warnings = await this.testWarnings(request, seen);
       const baseWarnings = seen.commitUnreadable ? [] : await this.workOnBaseWarnings(request, seen.merged);
-      const all = [...warnings, ...baseWarnings];
+      const measuredWarnings = await this.measuredWarnings(request, seen);
+      const all = [...warnings, ...baseWarnings, ...measuredWarnings];
       return all.length === 0 ? result : Object.freeze({ ...result, warnings: Object.freeze([...all]) });
     } catch {
       return unknown('store-unreadable');
@@ -332,6 +517,82 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
     } catch {
       return ['test-reference-check-unreadable'];
     }
+  }
+
+  /** Measured brief rules are advice only: they never refuse and never alter the verdict, reason or outcome. */
+  private async measuredWarnings(request: AdmitBriefRequest, seen: CommitSeen): Promise<readonly string[]> {
+    try {
+      const facts = await this.measuredFacts(request, seen);
+      const checked = checkMeasuredBriefRules(facts, this.deps.isProxy);
+      if (!checked.ok) {
+        return ['measured-rules-check-unreadable'];
+      }
+      return checked.findings.map(warningOf);
+    } catch {
+      return ['measured-rules-check-unreadable'];
+    }
+  }
+
+  private async measuredBaseFacts(
+    request: AdmitBriefRequest,
+    path: string,
+    seen: CommitSeen,
+  ): Promise<{ readonly isNew: boolean; readonly lineCountAtBase: number | null }> {
+    if (seen.commitUnreadable) {
+      return { isNew: false, lineCountAtBase: null };
+    }
+    const entry = seen.treeChecked ? seen.treeEntries.find((candidate) => candidate.path === path) : undefined;
+    if (entry !== undefined) {
+      if (entry.kind === 'absent') {
+        return { isNew: true, lineCountAtBase: null };
+      }
+      if (entry.kind === 'blob') {
+        return { isNew: false, lineCountAtBase: lineCountOf(entry.text) };
+      }
+      return { isNew: false, lineCountAtBase: null };
+    }
+    try {
+      const read = await this.deps.commitRead.readText({
+        repositoryPath: request.repositoryPath,
+        commit: request.baseCommit,
+        path,
+      });
+      if (read.status === 'read') {
+        return { isNew: false, lineCountAtBase: lineCountOf(read.text) };
+      }
+      return { isNew: read.status === 'absent', lineCountAtBase: null };
+    } catch {
+      return { isNew: false, lineCountAtBase: null };
+    }
+  }
+
+  private async measuredFacts(request: AdmitBriefRequest, seen: CommitSeen): Promise<Readonly<Record<string, unknown>>> {
+    const { dispatch, notes } = request;
+    const owned: { path: string; isNew: boolean; lineCountAtBase: number | null }[] = [];
+    // The base is read for a bounded number of paths: a brief may name more owned paths than the tree check reads,
+    // and then the tree check's entries cannot be reused, so every path past the cap would be a commit read of its
+    // own. The paths past the cap keep no fact, and the checker would refuse them anyway.
+    for (const path of briefOwnedPaths(dispatch, notes).slice(0, MAX_MEASURED_PATHS)) {
+      const base = await this.measuredBaseFacts(request, path, seen);
+      owned.push({ path, ...base });
+    }
+    const addedTests = seen.commitUnreadable
+      ? []
+      : owned.filter((file) => file.isNew && TEST_FILE.test(file.path)).map((file) => file.path);
+    return {
+      unitId: unitIdOf(dispatch) ?? request.workOrderId,
+      owned,
+      addedTests,
+      gateCommands: gateCommandsOf(notes),
+      laneCommands: laneCommandsOf(dispatch),
+      hasBreakAndRestoreStep: hasBreakAndRestoreStep(dispatch),
+      platformGate: request.platformGate === true,
+      briefDepends: dependsIdsOf(dispatch),
+      resolvedUnitIds: request.batchIds,
+      notesDepends: notes.trim() === '' ? null : dependsIdsOf(notes),
+      splitWaiver: hasSplitWaiver(dispatch),
+      modes: ALL_WARN_MODES,
+    };
   }
 
   /**
