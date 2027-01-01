@@ -88,6 +88,7 @@ export * from "./land-pull-request-decider.js";
 export * from "./land-shadow-comparator.js";
 export * from "./lane-activity-records.js";
 export * from "./lane-diff-check.js";
+export * from "./lane-end-limit.js";
 export * from "./lane-exception.js";
 export * from "./lane-history.js";
 export * from "./lane-plan-graph.js";
