@@ -8,6 +8,7 @@ import {
   SHELL_EVENT_SECRET_SCAN_MAX_LENGTH,
   SHELL_DETAIL_CODES,
   SHELL_TRAIN_EVENT_KINDS,
+  type ShellTrainEventKind,
 } from '../shell-train-events.js';
 
 const HEAD = '0123456789abcdef0123456789abcdef01234567';
@@ -97,6 +98,7 @@ describe('parseShellTrainEvents', () => {
       eventJson({ detail: 'premerge re-posted twice' }),
       eventJson({ detail: 'not carried: chain/main' }),
       eventJson({ kind: 'batch', detail: 'batch #1234' }),
+      eventJson({ kind: 'result', detail: 'base chain/f223b-live' }),
       eventJson({ kind: 'head-moved', detail: `from ${OTHER_HEAD}` }),
       eventJson({ kind: 'park', detail: `from ${OTHER_HEAD}` }),
       eventJson({ kind: 'head-moved', detail: 'moved for an unrelated reason' }),
@@ -110,13 +112,50 @@ describe('parseShellTrainEvents', () => {
       'premerge-reposted',
       'premerge-not-carried',
       'batch-member',
+      'chain-base',
       'head-moved-from',
       'other',
       'other',
     ]);
-    expect(result.events[4]?.fromHeadOid).toBe(OTHER_HEAD);
-    expect(result.events[5]?.fromHeadOid).toBeNull();
+    expect(result.events[5]?.fromHeadOid).toBe(OTHER_HEAD);
     expect(result.events[6]?.fromHeadOid).toBeNull();
+    expect(result.events[7]?.fromHeadOid).toBeNull();
+  });
+
+  it('gives the chain code only to a result event', () => {
+    const codeFor = (detail: string, kind: ShellTrainEventKind): string => {
+      const result = parseShellTrainEvents([eventJson({ kind, detail })]);
+      expect(result.ok).toBe(true);
+      if (!result.ok) return 'unknown';
+      return result.events[0]?.detailCode ?? 'unknown';
+    };
+    for (const text of ['base chain/f223b-live', 'base chain/rv5']) {
+      expect(codeFor(text, 'result')).toBe('chain-base');
+      expect(codeFor(text, 'park')).toBe('other');
+      expect(codeFor(text, 'batch')).toBe('other');
+    }
+    // The event never holds the branch name itself.
+    const result = parseShellTrainEvents([eventJson({ detail: 'base chain/f223b-live' })]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(JSON.stringify(result)).not.toContain('chain/');
+    expect(JSON.stringify(result)).not.toContain('f223b-live');
+  });
+
+  it.each([
+    'base main',
+    'base chain/',
+    'base chain/A',
+    'base chain/a/b',
+    'base chain/a--b',
+    'base chain/a ',
+    ' base chain/a',
+    'base chain/a\n',
+  ])('reads a malformed base text as other: %s', (detail) => {
+    const result = parseShellTrainEvents([eventJson({ detail })]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.events[0]?.detailCode).toBe('other');
   });
 
   it('never echoes a detail holding what looks like a local filesystem path', () => {
@@ -533,7 +572,7 @@ describe('parseShellTrainEvents', () => {
     ]);
     expect(SHELL_DETAIL_CODES).toEqual([
       'none', 'premerge-carried', 'premerge-reposted', 'premerge-not-carried', 'batch-member',
-      'head-moved-from', 'other',
+      'chain-base', 'head-moved-from', 'other',
     ]);
     expect(SHELL_EVENTS_MAX_LINES).toBe(200_000);
     expect(SHELL_EVENT_MAX_LINE_LENGTH).toBe(4_096);
