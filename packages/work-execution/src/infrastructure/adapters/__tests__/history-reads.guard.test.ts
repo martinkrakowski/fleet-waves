@@ -5,7 +5,7 @@
  * 1. Every string literal that is the word `git`, or a path that ends in it, wherever it stands. The one accepted
  *    form is a list element directly followed by the shared settings: `'git', ...CLONE_GIT_CONFIG_PINS`, with only
  *    `-C <path>`, `--no-optional-locks` or `--no-replace-objects` in between, and no later literal that names a
- *    pinned setting again. Use `pinnedLocalGitArgv`, `pinnedGitFolderArgv` or `pinnedRemoteGitArgv`.
+ *    pinned setting again or includes a file with settings. Use `pinnedLocalGitArgv`, `pinnedGitFolderArgv` or `pinnedRemoteGitArgv`.
  * 2. Every list or call with the word `log`, `show` or `reflog` that does not pass `--no-show-signature`: such a read
  *    follows `log.showSignature` of the repository it reads and can start a signature program.
  *
@@ -67,12 +67,15 @@ function importsPins(source: ts.SourceFile): boolean {
   return imported && !redeclared;
 }
 
-/** True when a later word names a pinned setting: git takes the last value it is given. */
+/** Settings that read another file, which can hold any setting. */
+const INCLUDE_KEYS = ['include.path', 'includeif.'];
+
+/** True when a later word names a pinned setting, or a file with settings: git takes the last value it is given. */
 function namesPinnedKey(element: ts.Expression): boolean {
   let text = '';
   if (ts.isStringLiteralLike(element)) text = element.text;
   else if (ts.isTemplateExpression(element)) text = element.head.text;
-  return PINNED_KEYS.some((key) => text.toLowerCase().includes(key));
+  return [...PINNED_KEYS, ...INCLUDE_KEYS].some((key) => text.toLowerCase().includes(key));
 }
 
 /** The one accepted form: `git`, known options, the shared settings, and none of their keys again. */
@@ -137,11 +140,8 @@ function scanAdapters(): ReadonlyMap<string, Scan> {
 /** One accepted text of one file, and why it stands. */
 type Row = readonly [file: string, text: string, reason: string];
 
-const MIRROR = 'GitMirrorPatchIdentityAdapter.adapter.ts';
-const CARRY = 'GitMirrorReceiptCarryEvidenceAdapter.adapter.ts';
 const SNAPSHOT = 'InvariantSnapshotAdapter.adapter.ts';
 const WORKSPACE = 'WorkspaceAdapter.adapter.ts';
-const OWN_MIRROR = 'reads the bare mirror in the state folder, named by cwd; the shared settings refuse a bare folder that is not named';
 const OWN_LIST = 'its own list of fixed settings stands in the same file';
 const LIST_ONLY = 'lists refs or worktrees, reads no history and no index';
 const REWRITTEN = 'runs only through removalActivityExecutor, which puts the shared settings in';
@@ -160,19 +160,6 @@ const ALLOWED_GIT: readonly Row[] = [
   ['LaneEditSaveAdapter.adapter.ts', 'git ...GIT_CONFIG_ARGS -C dir ...args', OWN_LIST],
   ['ProjectProbeAdapter.adapter.ts', 'git ...GIT_HARDENING ...args', OWN_LIST],
   ['WorktreePoolAdapter.adapter.ts', 'git -c core.hooksPath=/dev/null -c protocol.allow=never -c core.fsmonitor=false -c core.pager=cat', OWN_LIST],
-  [MIRROR, 'git rev-parse --is-bare-repository', OWN_MIRROR],
-  [MIRROR, 'git rev-parse `${newHeadSha}^1` `${newHeadSha}^2`', OWN_MIRROR],
-  [MIRROR, 'git diff --name-only -z --no-renames --no-ext-diff --no-textconv request.oldHeadSha request.newHeadSha --', OWN_MIRROR],
-  [MIRROR, 'git diff --name-only -z --no-renames --no-ext-diff --no-textconv `${request.baseSha}...${request.oldHeadSha}` --', OWN_MIRROR],
-  [MIRROR, 'git diff --no-renames --no-ext-diff --no-textconv `${base}...${head}` --', OWN_MIRROR],
-  [MIRROR, 'git patch-id --stable', OWN_MIRROR],
-  [CARRY, 'git rev-parse --is-bare-repository', OWN_MIRROR],
-  [CARRY, 'git rev-parse `${request.newHeadSha}^{tree}`', OWN_MIRROR],
-  [CARRY, 'git diff --name-only -z --no-renames --no-ext-diff --no-textconv `${baseRef}...${request.newHeadSha}` --', OWN_MIRROR],
-  [CARRY, 'git merge-base request.reviewedHeadSha second', OWN_MIRROR],
-  [CARRY, 'git merge-base --is-ancestor ancestor ref', OWN_MIRROR],
-  [CARRY, 'git rev-list --parents -n 1 sha', OWN_MIRROR],
-  [CARRY, 'git merge-tree --write-tree first second', OWN_MIRROR],
   [SNAPSHOT, 'git --no-optional-locks -C o.worktreeClonePath for-each-ref --format=%(refname) `${LANE_BASE_REFS}/`', LIST_ONLY],
   [SNAPSHOT, 'git --no-optional-locks -C o.worktreeClonePath worktree list --porcelain', LIST_ONLY],
   [WORKSPACE, REFLOG, REWRITTEN],
@@ -263,6 +250,9 @@ describe('git calls in the adapters', () => {
     ['another list of settings', "run(['git', ...OTHER_PINS, 'log']);"],
     ['a pinned setting given again', "run(['git', ...CLONE_GIT_CONFIG_PINS, '-c', 'log.showsignature=true', 'log']);"],
     ['a pinned setting given again by a template', "run(['git', ...CLONE_GIT_CONFIG_PINS, '-c', `core.hooksPath=${dir}`, 'log']);"],
+    ['a file with settings', "run(['git', ...CLONE_GIT_CONFIG_PINS, '-c', 'include.path=/tmp/x', 'log']);"],
+    ['a file with settings by a template', "run(['git', ...CLONE_GIT_CONFIG_PINS, '-c', `Include.Path=${file}`, 'log']);"],
+    ['a file with settings on a condition', "run(['git', ...CLONE_GIT_CONFIG_PINS, '-c', 'includeIf.gitdir:/.path=/tmp/x', 'log']);"],
     ['a second git word without settings', "run(['git', ...CLONE_GIT_CONFIG_PINS, 'x', 'git', 'log']);"],
     ['a full path', "run(['/usr/bin/git', 'log']);"],
     ['a template literal', 'run([`git`, "log"]);'],
