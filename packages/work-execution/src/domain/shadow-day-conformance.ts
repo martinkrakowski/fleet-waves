@@ -958,7 +958,9 @@ function ruleCodeReview(run: ShadowConformanceRun, _merge: ShadowShellMerge, _co
 function rulePreMerge(run: ShadowConformanceRun, merge: ShadowShellMerge, _context: RuleContext): RuleVerdict {
   if (run.tier !== 2) return null;
   if (hasPassingReceipt(run, 'pre-merge')) return null;
-  if (hasOutsidePremerge(run, merge) && !hasReceiptResult(run, 'pre-merge', 'fail')) return null;
+  // A recorded pre-merge receipt of any non-passing result is never replaced by
+  // an outside status; only a run with no pre-merge receipt at all may use it.
+  if (hasOutsidePremerge(run, merge) && !hasReceipt(run, 'pre-merge')) return null;
   return 'pre-merge-missing';
 }
 
@@ -979,9 +981,9 @@ function hasPassingReceipt(run: ShadowConformanceRun, kind: ReviewKind): boolean
   return false;
 }
 
-function hasReceiptResult(run: ShadowConformanceRun, kind: ReviewKind, result: ReviewResult): boolean {
+function hasReceipt(run: ShadowConformanceRun, kind: ReviewKind): boolean {
   for (const receipt of run.reviewReceipts) {
-    if (receipt.kind === kind && receipt.result === result) return true;
+    if (receipt.kind === kind) return true;
   }
   return false;
 }

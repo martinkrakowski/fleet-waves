@@ -1348,6 +1348,20 @@ describe('outside premerge status (CUTMEAS-5)', () => {
     expect(evaluate(afterMerge)).toEqual(
       scored('fail', 'pre-merge-missing', T2_FAIL, { 'pre-merge-missing': 1 }),
     );
+
+    // Tier 1 skips rule 4, so rule 5 decides and the outside status must be refused there too.
+    const tier1 = outsideBaseTier1();
+    const tier1Merge = tier1.merge;
+    if (tier1Merge === null) throw new Error('fixture merge missing');
+    const TIER1_FAIL = { ...SIX_PASS, conforming: 5, conformingTier1: 3, nonconformingOnDay: 1 };
+    for (const atIso of [tier1Merge.atIso, shifted(tier1Merge.atIso, 1000)]) {
+      expect(evaluate(onTop(withOutside(tier1, { headOid: tier1.run.headOid, atIso })))).toEqual(
+        scored('fail', 'premerge-not-posted-before-merge', TIER1_FAIL, { 'premerge-not-posted-before-merge': 1 }),
+      );
+    }
+    expect(evaluate(onTop(withOutside(tier1, { headOid: tier1.run.headOid, atIso: shifted(tier1Merge.atIso, -60 * 1000) })))).toEqual(
+      scored('pass', 'conducted-runs-conform', SIX_PASS),
+    );
   });
 
   it('a premerge status on another head does not count', () => {
@@ -1359,6 +1373,17 @@ describe('outside premerge status (CUTMEAS-5)', () => {
     const otherHead = onTop(withOutside(base, { headOid: headFor(77), atIso: beforeMerge }));
     expect(evaluate(otherHead)).toEqual(
       scored('fail', 'pre-merge-missing', { mergedRuns: 6, conforming: 5, conformingTier1: 3, conformingTier2: 2, nonconformingOnDay: 1 }, { 'pre-merge-missing': 1 }),
+    );
+
+    // Tier 1 skips rule 4, so rule 5 decides and a status on another head must be refused there too.
+    const tier1 = outsideBaseTier1();
+    const tier1Merge = tier1.merge;
+    if (tier1Merge === null) throw new Error('fixture merge missing');
+    expect(evaluate(onTop(withOutside(tier1, { headOid: headFor(77), atIso: beforeMerge })))).toEqual(
+      scored('fail', 'premerge-not-posted-before-merge', { ...SIX_PASS, conforming: 5, conformingTier1: 3, nonconformingOnDay: 1 }, { 'premerge-not-posted-before-merge': 1 }),
+    );
+    expect(evaluate(onTop(withOutside(tier1, { headOid: tier1.run.headOid, atIso: beforeMerge })))).toEqual(
+      scored('pass', 'conducted-runs-conform', SIX_PASS),
     );
   });
 
@@ -1381,6 +1406,37 @@ describe('outside premerge status (CUTMEAS-5)', () => {
 
     expect(evaluate(onTop(failed))).toEqual(
       scored('fail', 'pre-merge-missing', { mergedRuns: 6, conforming: 5, conformingTier1: 3, conformingTier2: 2, nonconformingOnDay: 1 }, { 'pre-merge-missing': 1 }),
+    );
+  });
+
+  it('an outside premerge status does not replace a pending, unknown or not-applicable pre-merge review', () => {
+    const base = conforming(6, 2, iso(DAY, 16));
+    const merge = base.merge;
+    if (merge === null) throw new Error('fixture merge missing');
+    const gateAtIso = shifted(merge.atIso, -60 * 60 * 1000);
+    const beforeMerge = shifted(merge.atIso, -60 * 1000);
+    const T2_FAIL = { mergedRuns: 6, conforming: 5, conformingTier1: 3, conformingTier2: 2, nonconformingOnDay: 1 };
+
+    for (const result of ['pending', 'unknown', 'not-applicable'] as const) {
+      const reviewed = withOutside(
+        withJournal(
+          withReceipts(base, [
+            receipt('brief-check', 'pass'),
+            receipt('code-review', 'pass'),
+            receipt('pre-merge', result),
+          ]),
+          [resultEntry(gateKey(base.run.runId, base.run.headOid), 'gate-passed', gateAtIso)],
+        ),
+        { headOid: base.run.headOid, atIso: beforeMerge },
+      );
+      expect(evaluate(onTop(reviewed))).toEqual(
+        scored('fail', 'pre-merge-missing', T2_FAIL, { 'pre-merge-missing': 1 }),
+      );
+    }
+
+    // Positive control: the same outside status does conform when no pre-merge receipt exists.
+    expect(evaluate(onTop(withOutside(outsideBase(), { headOid: base.run.headOid, atIso: beforeMerge })))).toEqual(
+      scored('pass', 'conducted-runs-conform', { mergedRuns: 6, conforming: 6, conformingTier1: 3, conformingTier2: 3 }),
     );
   });
 
