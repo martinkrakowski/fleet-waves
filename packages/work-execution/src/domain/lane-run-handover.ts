@@ -99,11 +99,7 @@ export type RenderHandoverBriefResult =
       readonly ok: true;
       readonly text: string;
       readonly numberedFixes: readonly string[];
-      /**
-       * True only when the merged-tree section is really in the returned text.
-       * Absent when the section was dropped (size) or withheld (screening), so
-       * a caller can journal what the lane was actually told.
-       */
+      /** True only when the merged-tree section is really in the returned text. */
       readonly mergedTreeIncluded?: boolean;
     }
   | { readonly ok: false; readonly reason: HandoverBriefRefusalReason };
@@ -912,12 +908,7 @@ function pathLinesOf(entries: readonly PathEntry[], withheld: Withheld, screen: 
   return screen(lines.join('\n')) ? lines.map(() => WITHHELD_PATH) : lines;
 }
 
-/**
- * Whether the merged-tree section is part of the head: it is there when it has
- * lines, when the paths are not withheld and when the section is not screened
- * out. The one rule the head and the result share, so the flag never lies
- * about the text.
- */
+/** The one rule the head and the result share, so the flag never lies about the text. */
 function mergedTreeIncludedIn(parts: HandoverParts, withheld: Withheld, screen: SectionScreen): boolean {
   return parts.mergedTree.length > 0 && !withheld.has('paths') && !screen(parts.mergedTree.join('\n'));
 }
@@ -1130,10 +1121,9 @@ function assembleOnce(
 }
 
 /**
- * The assembly, with the merged-tree section as an optional part: when the
- * whole text does not fit, the section is dropped and the round is assembled
- * once more without it, so an optional section never refuses the round. Only
- * a brief that does not fit without the section at all refuses.
+ * The assembly with the merged-tree section as an optional part: when the text
+ * does not fit, the section is dropped and the brief is assembled once more
+ * without it, so an optional section never refuses the round.
  */
 function assemble(
   parts: HandoverParts,
@@ -1158,12 +1148,7 @@ function assemble(
  */
 function minorSectionResultOf(
   parts: HandoverParts,
-  whole: {
-    readonly ok: true;
-    readonly text: string;
-    readonly numberedFixes: readonly string[];
-    readonly mergedTreeIncluded?: boolean;
-  },
+  whole: Extract<RenderHandoverBriefResult, { readonly ok: true }>,
   findings: readonly HandoverFinding[],
 ): RenderHandoverBriefResult {
   if (parts.entries.length > MAX_NUMBERED_FIXES) {
@@ -1270,7 +1255,7 @@ export function renderHandoverBrief(input: RenderHandoverBriefInput): RenderHand
   }
   if (!flagged(whole.text)) {
     // A section the first assembly could not keep is not tried again: the minor
-    // findings are added to the brief as it is, without the dropped section.
+    // findings join the brief as it is.
     const kept = whole.mergedTreeIncluded === true ? parts : { ...parts, mergedTree: [] };
     return minorSectionResultOf(kept, whole, input.findings);
   }

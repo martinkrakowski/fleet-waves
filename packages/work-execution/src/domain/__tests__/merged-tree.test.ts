@@ -103,7 +103,7 @@ describe('renderHandoverBrief with a merged-tree section', () => {
     expect(brief.ok && brief.text).toContain(MERGED_TREE_SECTION_HEADING);
   });
 
-  it('drops the section when the whole brief would not fit, and prepares anyway', () => {
+  it('drops the section when the whole brief would not fit', () => {
     const brief = render({ mergedTreeSection: [MERGED_TREE_SECTION_HEADING, 'x'.repeat(MAX_HANDOVER_BRIEF_BYTES)] });
     expect(brief.ok).toBe(true);
     expect(brief.ok && brief.mergedTreeIncluded).not.toBe(true);
@@ -111,7 +111,7 @@ describe('renderHandoverBrief with a merged-tree section', () => {
     expect(brief.ok && new TextEncoder().encode(brief.text).byteLength).toBeLessThanOrEqual(MAX_HANDOVER_BRIEF_BYTES);
   });
 
-  it('drops the section when it is screened out, and prepares anyway', () => {
+  it('drops the section when it is screened out', () => {
     const secret = `gh${'p_'}${'A'.repeat(30)}`;
     const brief = render({ mergedTreeSection: [MERGED_TREE_SECTION_HEADING, `a token ${secret}`] });
     expect(brief.ok).toBe(true);
