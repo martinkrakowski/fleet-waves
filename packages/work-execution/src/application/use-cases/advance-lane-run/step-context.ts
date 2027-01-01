@@ -66,6 +66,9 @@ export function refusedResult(refusal: AdvanceStepRefusal): AdvanceLaneRunResult
   };
 }
 
+/** The detail token of a `ci-failed` result whose wanted rerun was not done: the forge was read and had nothing to rerun, or gave no usable answer. */
+export type CiRerunRefusal = 'ci-rerun-not-eligible' | 'ci-rerun-unknown';
+
 /**
  * One advance's facts plus what its decision hooks need. Kept per call, never on
  * the instance: one use case serves overlapping advances of different runs.
@@ -86,6 +89,8 @@ export interface GatheredLaneRunFacts {
   readonly inexpressibleSeatIds?: readonly string[];
   /** The review seats the installation has turned off (or that rest), read once with the facts. */
   readonly turnedOffReviewSeats?: readonly string[];
+  /** Why the wanted rerun of the failed CI jobs was not done in this pass; absent otherwise. */
+  readonly ciRerunRefusal?: CiRerunRefusal;
 }
 
 /**

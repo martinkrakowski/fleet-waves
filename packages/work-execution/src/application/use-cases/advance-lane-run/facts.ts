@@ -709,6 +709,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
   };
   return {
     facts, deadlineUnknown, latestAttempt: latest, attemptRecords, freeSeatBar, restingSeatIds, inexpressibleSeatIds, turnedOffReviewSeats,
+    ...(acceptance.ciRerunRefusal === undefined ? {} : { ciRerunRefusal: acceptance.ciRerunRefusal }),
   };
 }
 
