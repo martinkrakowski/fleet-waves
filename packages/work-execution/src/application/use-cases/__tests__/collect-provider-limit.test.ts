@@ -16,6 +16,7 @@ import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/Execut
 import { OpencodeApiUsageAdapter } from '../../../infrastructure/adapters/OpencodeApiUsageAdapter.adapter.js';
 import type { AttemptArtifactPort } from '../../ports/out/AttemptArtifactPort.out-port.js';
 import type { CommandExecutorPort } from '../../ports/out/CommandExecutorPort.out-port.js';
+import type { ReadUsageResult } from '../../ports/out/UsagePort.out-port.js';
 import { CollectAttemptArtifactsUseCase } from '../CollectAttemptArtifactsUseCase.use-case.js';
 import { seatBarResolver } from '../seat-bar.js';
 
@@ -77,10 +78,12 @@ interface EndedLaneOptions {
   readonly stoppedByRequest?: boolean;
   /** An earlier attempt of the work order names the same session. */
   readonly sharedSession?: boolean;
+  /** Changes what the usage port answers, after the real adapter read it. */
+  readonly reread?: (read: ReadUsageResult) => ReadUsageResult;
 }
 
 /** An ended lane and its collection; `served` is the server's answer about its session (null: it cannot be read). */
-function endedLane(served: string | null, { recorded = 'none', stoppedByRequest = false, sharedSession = false }: EndedLaneOptions = {}) {
+function endedLane(served: string | null, { recorded = 'none', stoppedByRequest = false, sharedSession = false, reread = (read) => read }: EndedLaneOptions = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'provider-limit-'));
   roots.push(dir);
   execFileSync('git', ['-C', dir, 'init', '--quiet'], { env: GIT_ENV });
@@ -119,7 +122,7 @@ function endedLane(served: string | null, { recorded = 'none', stoppedByRequest 
           ? { exitCode: 3, signal: null, stdout: '', stderr: 'could not read the session' }
           : { exitCode: 0, signal: null, stdout: served, stderr: '' },
       });
-      const result = await new CollectAttemptArtifactsUseCase({ attemptRepo, journal: new ExecutionJournalAdapter(), artifactPort, usage })
+      const result = await new CollectAttemptArtifactsUseCase({ attemptRepo, journal: new ExecutionJournalAdapter(), artifactPort, usage: { readUsage: async (request) => reread(await usage.readUsage(request)) } })
         .collectAttemptArtifacts({
           attemptId: 'attempt-1', workOrderId: 'wo-1', worktreePath: dir, baseCommit, expectedArtifacts: [], completionReceipt,
         });
@@ -207,6 +210,13 @@ describe('collecting a lane that ended on a provider rate limit', { timeout: 30_
     ['a server that cannot be read', null],
   ])('stays no-commit for %s', async (_, served) => {
     expect(await endedLane(served).collect()).toEqual(PLAIN);
+  });
+
+  it.each<[string, (read: ReadUsageResult) => ReadUsageResult]>([
+    ['names another session', (read) => ({ ...read, usage: { ...read.usage, sessionId: 'ses_example2' } })],
+    ['says that it failed', (read) => ({ outcome: 'unavailable', usage: read.usage })],
+  ])('stays no-commit when the usage read %s', async (_, reread) => {
+    expect(await endedLane(answer(REFUSED), { reread }).collect()).toEqual(PLAIN);
   });
 
   it('stays no-commit when another attempt names the same session', async () => {

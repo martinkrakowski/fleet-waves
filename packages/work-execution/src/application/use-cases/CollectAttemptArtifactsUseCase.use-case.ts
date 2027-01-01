@@ -424,7 +424,6 @@ function endedOnRateLimit(read: ReadUsageResult | undefined, sessionId: string |
   const { outcome, usage } = ownSessionRead(read, sessionId);
   return (
     outcome === 'read' &&
-    usage.source === 'opencode-api' &&
     usage.finishReason === 'error' &&
     usage.terminalErrorClass === 'rate-limit'
   );

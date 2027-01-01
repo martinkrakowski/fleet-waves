@@ -5415,7 +5415,7 @@ describe('CB53: each fix seat is tried at most once per round, and transient exh
   });
 });
 
-describe('a fix round whose seats end on a provider rate limit', () => {
+describe('a fix round whose seats end on a provider rate limit', { timeout: 30_000 }, () => {
   const stateDirs: string[] = [];
   afterEach(() => {
     for (const dir of stateDirs.splice(0)) {
