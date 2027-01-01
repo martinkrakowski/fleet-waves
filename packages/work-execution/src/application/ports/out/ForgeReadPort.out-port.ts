@@ -592,6 +592,28 @@ export type ListPullRequestFileSizesResult =
   | { readonly outcome: 'found'; readonly headSha: string; readonly files: readonly PullRequestFileSize[] }
   | { readonly outcome: 'unavailable'; readonly reason: PullRequestFileSizesUnavailableReason };
 
+/** Whether the repository is public, or private (including internal). */
+export type ReadRepositoryVisibilityResult =
+  | { readonly outcome: 'found'; readonly visibility: 'public' | 'private' }
+  | { readonly outcome: 'unavailable'; readonly reason: MergeRuleReadUnavailableReason };
+
+export interface ReadRepositoryVisibilityRequest {
+  readonly repository?: ForgeRepositoryRef;
+  readonly timeoutMs?: number;
+}
+
+/** `packages/<name>` or `apps/<name>` with a README.md or a docs folder, sorted by code units, each once. */
+export type ListDocumentedPackagesResult =
+  | { readonly outcome: 'found'; readonly packages: readonly string[] }
+  | { readonly outcome: 'unavailable'; readonly reason: MergeRuleReadUnavailableReason };
+
+export interface ListDocumentedPackagesRequest {
+  /** A full commit id. */
+  readonly atSha: string;
+  readonly repository?: ForgeRepositoryRef;
+  readonly timeoutMs?: number;
+}
+
 export interface ForgeReadPort {
   /** The number of changed files and lines of one pull request with the head they belong to; mutates nothing. */
   readPullRequestSize?(request: ReadPullRequestSizeRequest): Promise<ReadPullRequestSizeResult>;
@@ -601,6 +623,10 @@ export interface ForgeReadPort {
   readCommitChanges?(request: ReadCommitChangesRequest): Promise<ReadCommitChangesResult>;
   /** The first line of one file at one commit, without its line end; mutates nothing. */
   readFileFirstLine?(request: ReadFileFirstLineRequest): Promise<ReadFileFirstLineResult>;
+  /** Whether the repository is public or private (`internal` is private); mutates nothing. */
+  readRepositoryVisibility?(request: ReadRepositoryVisibilityRequest): Promise<ReadRepositoryVisibilityResult>;
+  /** The packages and apps with documentation at one commit; mutates nothing. */
+  listDocumentedPackages?(request: ListDocumentedPackagesRequest): Promise<ListDocumentedPackagesResult>;
   /**
    * Read one pull request's changed file paths (fewer than
    * `MAX_PULL_REQUEST_CHANGED_FILES`, every path screened); mutates nothing.
