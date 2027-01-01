@@ -590,4 +590,39 @@ describe("fleet-v2 init", () => {
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("--no-free-seats");
   });
+
+  it("init prints no notice when only the sandbox versions line is not PASS", async () => {
+    const allPass = (): DoctorProbes => ({
+      ...passingDoctorProbes(),
+      ghAuth: async () => ({
+        tokenPresent: true,
+        authCheck: { outcome: "pass", reason: "authenticated" },
+      }),
+      pinnedBuild: async () => ({
+        pinnedCommit: "a".repeat(40),
+        baseTipCommit: "a".repeat(40),
+        behindCount: 0,
+      }),
+    });
+    for (const sandbox of [
+      { outcome: "unknown", reason: "no sandbox configuration" },
+      { outcome: "fail", reason: "node 22.1.0 is listed, the repository asks for 24" },
+    ] as const) {
+      const result = await runInit(EXAMPLE_COMMAND, makeTempDir(), {
+        doctorProbes: {
+          ...allPass(),
+          gateSandboxVersions: async () => sandbox,
+        },
+      });
+      expect(result.code).toBe(0);
+      expect(result.stderr).toBe("");
+      expect(result.stdout).toContain(`gate-sandbox-versions — ${sandbox.reason}`);
+      expect(result.stdout).not.toContain("doctor reported non-PASS lines");
+    }
+    const other = await runInit(EXAMPLE_COMMAND, makeTempDir(), {
+      doctorProbes: { ...allPass(), hostReachable: async () => false },
+    });
+    expect(other.code).toBe(0);
+    expect(other.stdout).toContain("doctor reported non-PASS lines");
+  });
 });
