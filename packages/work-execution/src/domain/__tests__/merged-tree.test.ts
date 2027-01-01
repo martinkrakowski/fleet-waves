@@ -94,14 +94,19 @@ describe('renderHandoverBrief with a merged-tree section', () => {
   it('leaves the section out when the original brief has to be cut in any case', () => {
     const brief = render({ originalBrief: 'line of the brief\n'.repeat(5000) });
     expect(brief.ok).toBe(true);
+    if (!brief.ok) {
+      throw new Error('brief render failed');
+    }
     // The section should not be included
-    expect(brief.ok && brief.text).not.toContain(MERGED_TREE_SECTION_HEADING);
+    expect(brief.text).not.toContain(MERGED_TREE_SECTION_HEADING);
     // The brief text should fit within the byte limit
-    const text = brief.ok ? brief.text! : '';
-    expect(new TextEncoder().encode(text).byteLength).toBeLessThanOrEqual(MAX_HANDOVER_BRIEF_BYTES);
+    expect(new TextEncoder().encode(brief.text).byteLength).toBeLessThanOrEqual(MAX_HANDOVER_BRIEF_BYTES);
     // The result should equal rendering without the merged tree section
     const withoutSection = render({ originalBrief: 'line of the brief\n'.repeat(5000), mergedTreeSection: [] });
-    expect(text).toEqual(withoutSection.text as string);
+    if (!withoutSection.ok) {
+      throw new Error('withoutSection render failed');
+    }
+    expect(brief.text).toEqual(withoutSection.text);
   });
 
   it('says the section is included when it is kept', () => {
@@ -171,5 +176,68 @@ describe('renderHandoverBrief with a merged-tree section', () => {
     expect(dropped).toEqual(withPaths(most, []));
     expect(dropped.ok && dropped.text).not.toContain(MERGED_TREE_SECTION_HEADING);
     expect(withPaths(most + 1, section)).toEqual({ ok: false, reason: 'handover-too-large' });
+  });
+
+  it('keeps the section when the original brief fits beside it to the last byte', () => {
+    // The longest brief that fits beside the section:
+    // MAX_HANDOVER_BRIEF_BYTES - bytes(render({ originalBrief: 'x' }).text) + 1 bytes
+    const minimalBrief = render({ originalBrief: 'x' });
+    if (!minimalBrief.ok) {
+      throw new Error('minimalBrief render failed');
+    }
+    const maxBriefLength = MAX_HANDOVER_BRIEF_BYTES - new TextEncoder().encode(minimalBrief.text).byteLength + 1;
+    const brief = 'x'.repeat(maxBriefLength);
+    const result = render({ originalBrief: brief });
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      throw new Error('result render failed');
+    }
+    expect(result.mergedTreeIncluded).toBe(true);
+    // The whole text exactly fills the byte budget
+    expect(new TextEncoder().encode(result.text).byteLength).toBe(MAX_HANDOVER_BRIEF_BYTES);
+    // The original brief reads back unchanged
+    expect(originalBriefOf(result.text)).toBe(brief);
+  });
+
+  it('leaves the section out when only the section would cut the original brief', () => {
+    // One byte more than the maximum that fits beside the section
+    const minimalBrief = render({ originalBrief: 'x' });
+    if (!minimalBrief.ok) {
+      throw new Error('minimalBrief render failed');
+    }
+    const maxBriefLength = MAX_HANDOVER_BRIEF_BYTES - new TextEncoder().encode(minimalBrief.text).byteLength + 1;
+    const brief = 'x'.repeat(maxBriefLength + 1);
+    const result = render({ originalBrief: brief });
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      throw new Error('result render failed');
+    }
+    expect(result.mergedTreeIncluded).not.toBe(true);
+    // The result equals rendering without the merged tree section
+    const withoutSection = render({ originalBrief: brief, mergedTreeSection: [] });
+    if (!withoutSection.ok) {
+      throw new Error('withoutSection render failed');
+    }
+    expect(result.text).toEqual(withoutSection.text);
+    // The original brief reads back unchanged
+    expect(originalBriefOf(result.text)).toBe(brief);
+  });
+
+  it('leaves the section out when the original brief has to be cut in any case', () => {
+    const brief = 'line of the brief\n'.repeat(5000);
+    const result = render({ originalBrief: brief });
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      throw new Error('result render failed');
+    }
+    expect(result.mergedTreeIncluded).not.toBe(true);
+    // The result equals rendering without the merged tree section
+    const withoutSection = render({ originalBrief: brief, mergedTreeSection: [] });
+    if (!withoutSection.ok) {
+      throw new Error('withoutSection render failed');
+    }
+    expect(result.text).toEqual(withoutSection.text);
+    // The text fits within the byte limit
+    expect(new TextEncoder().encode(result.text).byteLength).toBeLessThanOrEqual(MAX_HANDOVER_BRIEF_BYTES);
   });
 });
