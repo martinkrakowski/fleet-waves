@@ -302,17 +302,17 @@ function readStreak(value: unknown): ShadowDayStreak | null {
   ) {
     return null;
   }
-  if ((countedTier2 as number) > (countedRuns as number)) {
+  if (countedTier2 > countedRuns) {
     return null;
   }
   return {
     clean,
-    versionKey: versionKey as string | null,
-    countedRuns: countedRuns as number,
-    countedTier2: countedTier2 as number,
-    s4AgreeingHeads: s4AgreeingHeads as number,
-    s6Tier1Runs: s6Tier1Runs as number,
-    s6Tier2Runs: s6Tier2Runs as number,
+    versionKey,
+    countedRuns,
+    countedTier2,
+    s4AgreeingHeads,
+    s6Tier1Runs,
+    s6Tier2Runs,
   };
 }
 
@@ -340,6 +340,11 @@ function streaksEqual(a: ShadowDayStreak, b: ShadowDayStreak): boolean {
   );
 }
 
+/**
+ * Whether the verdicts of a day allow its `clean` flag. S4 and S6 are left out on purpose: a day may be clean although
+ * one of them failed. The switch itself still refuses such a day, because `readCutoverShadowEvidence` asks for a pass
+ * of every criterion.
+ */
 function cleanStreakAllowed(
   streak: ShadowDayStreak,
   verdicts: Readonly<Partial<Record<CutoverShadowCriterion, ShadowCriterionVerdict>>>,
@@ -609,6 +614,7 @@ function mergeIntoDay(
   if (parsed.mergesCompared !== undefined && !carriesS1(day.verdicts, parsed.verdicts)) {
     return { ok: false, reason: 'invalid-input' };
   }
+  // On purpose: stored counts are evidence, so other counts for the same day are a conflict and never replace them.
   if (parsed.streak !== undefined && day.streak !== undefined && !streaksEqual(parsed.streak, day.streak)) {
     return { ok: false, reason: 'verdict-conflict' };
   }
