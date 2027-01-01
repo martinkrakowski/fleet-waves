@@ -14,6 +14,9 @@ import {
   FLEET_RESOURCE_NAMES,
   FLEET_RESOURCE_URIS,
   FLEET_TOOL_NAMES,
+  REQUEST_INPUT_MAX_BYTES,
+  requestInputExceedsBound,
+  requestInputExceedsByteBound,
   requestInputExceedsKeyBound,
   toolAnnotationsFor,
   type FleetRegistry,
@@ -1466,6 +1469,38 @@ describe("fleet_request tool", () => {
       false,
     );
     for (const input of [manyRootKeys, manyTargetKeys]) {
+      const result = await toolNamed(
+        buildRegistry(client),
+        "fleet_request",
+      ).handler(input);
+      expect(result.isError).toBe(true);
+      expect(JSON.parse(result.content[0]?.text ?? "")).toEqual({
+        code: "invalid-input",
+        message: "Input does not match the tool schema.",
+      });
+    }
+    expect(client.calls).toEqual([]);
+  });
+
+  it("refuses request input over the byte bound without calling the API", async () => {
+    const client = fakeClient({ "/v1/requests": OK_ENVELOPE });
+    expect(REQUEST_INPUT_MAX_BYTES).toBe(4096);
+    const hugeValue = "x".repeat(REQUEST_INPUT_MAX_BYTES + 1);
+    const hugeUnknownKey = { ...REQUEST_BODY, unknown: hugeValue };
+    const hugeTargetValue = {
+      ...REQUEST_BODY,
+      target: { attemptId: hugeValue },
+    };
+    // The key count alone sees neither one: both hold few own keys.
+    expect(requestInputExceedsKeyBound(hugeUnknownKey)).toBe(false);
+    expect(requestInputExceedsKeyBound(hugeTargetValue)).toBe(false);
+    expect(requestInputExceedsByteBound(hugeUnknownKey)).toBe(true);
+    expect(requestInputExceedsByteBound(hugeTargetValue)).toBe(true);
+    expect(requestInputExceedsBound(hugeUnknownKey)).toBe(true);
+    expect(requestInputExceedsBound(hugeTargetValue)).toBe(true);
+    expect(requestInputExceedsByteBound(REQUEST_BODY)).toBe(false);
+    expect(requestInputExceedsBound(REQUEST_BODY)).toBe(false);
+    for (const input of [hugeUnknownKey, hugeTargetValue]) {
       const result = await toolNamed(
         buildRegistry(client),
         "fleet_request",

@@ -194,27 +194,21 @@ describe("POST /v1/requests", () => {
     expect(res.body.code).toBe("NOT_IMPLEMENTED");
   });
 
-  it("creates for the shared bearer and refuses a token without a web session", async () => {
+  it("refuses create without a session", async () => {
     session = configureApi(["message"]);
     const create = vi.spyOn(getOperatorComposition().orchestratorRequestWrites, "create");
 
     const shared = await post(createBody(), VALID_TOKEN);
-    expect(shared.status).toBe(200);
-    expect(shared.body.code).toBe("OK");
-    expect(shared.body.result?.outcome).toBe("created");
-    expect(create).toHaveBeenCalledTimes(1);
-    expect(create.mock.calls[0]?.[1]).toEqual({ via: "web", sessionId: "shared-bearer" });
-    expect(storedRecords(tempDir)[0]?.requestedBy).toEqual({
-      via: "web",
-      sessionId: "shared-bearer",
-    });
+    expect(shared.status).toBe(422);
+    expect(shared.body.code).toBe("REFUSED");
+    expect(shared.body.result).toEqual({ reason: NO_SESSION });
 
     // A message-scoped token still has no web session: the token id is never a session id.
     configurePresentedTokenResolver(() => ({ tokenId: "token-without-session", scopes: ["message"] }));
     const noSession = await post(createBody(), session.token);
     expect(noSession.status).toBe(422);
     expect(noSession.body.result).toEqual({ reason: NO_SESSION });
-    expect(create).toHaveBeenCalledTimes(1);
+    expect(create).not.toHaveBeenCalled();
   });
 
   it("never takes the requester from the body", async () => {

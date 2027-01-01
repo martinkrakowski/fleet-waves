@@ -7,16 +7,12 @@ import {
 } from "../../../wiring/operator/errors.js";
 import { requestView } from "../../../wiring/operator/request-view.js";
 import { requestWriteHandler } from "../../../wiring/operator/request-write.js";
-import {
-  presentedToken,
-  SHARED_BEARER_TOKEN_ID,
-} from "../../../wiring/presented-token.js";
+import { presentedToken } from "../../../wiring/presented-token.js";
 
 // POST /v1/requests — opens an orchestrator request for the presenting web
-// session, or for the standard shared bearer used by the MCP client. The
-// requester comes only from the presented token; the body carries the closed
-// set of immutable fields. A repeated create with the same fields answers the
-// stored request without writing.
+// session. The requester comes only from the presented token; the body carries
+// the closed set of immutable fields. A repeated create with the same fields
+// answers the stored request without writing.
 
 const BODY_KEYS: ReadonlySet<string> = new Set(["requestId", "kind", "projectId", "target"]);
 const NO_SESSION = "orchestrator request create requires a web session";
@@ -25,11 +21,7 @@ const EXTRA_FIELDS =
 
 export default requestWriteHandler(async (event, operationId) => {
   const token = presentedToken(event);
-  const sessionId =
-    token.sessionId ??
-    (token.tokenId === SHARED_BEARER_TOKEN_ID
-      ? SHARED_BEARER_TOKEN_ID
-      : undefined);
+  const sessionId = token.sessionId;
   if (typeof sessionId !== "string" || sessionId.trim().length === 0) {
     return refusedEnvelope(operationId, NO_SESSION);
   }

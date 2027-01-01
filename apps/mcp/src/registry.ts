@@ -399,6 +399,21 @@ const REQUEST_TARGET_INPUT = z.union([
 /** Aggregate key bound for one fleet_request input: the root object and its target. */
 const REQUEST_INPUT_MAX_KEYS = 16;
 
+/**
+ * Aggregate byte bound for one fleet_request input: every own key name and
+ * every string it holds, at the root and in the target. A valid request is a
+ * few hundred bytes, so this leaves room for the longest ids and refuses one
+ * huge unknown string before the schema ever reads it.
+ */
+export const REQUEST_INPUT_MAX_BYTES = 4096;
+
+/**
+ * How many decoded values the byte walk may visit. A valid request holds a
+ * dozen, so the budget is never reached by a well-formed input; a wider tree
+ * is refused instead of walked.
+ */
+const REQUEST_INPUT_MAX_NODES = 64;
+
 function countOwnKeysWithin(value: object, remaining: number): number {
   for (const key in value) {
     if (!Object.hasOwn(value, key)) {
@@ -413,9 +428,9 @@ function countOwnKeysWithin(value: object, remaining: number): number {
 }
 
 /**
- * True when a fleet_request input holds more own keys than the aggregate bound,
- * checked before Zod parses the object so arbitrarily many unknown keys are
- * never traversed by the strict schema. Parsed text, so no accessor or trap.
+ * True when a fleet_request input holds more own keys than the aggregate key
+ * bound, checked before Zod parses the object so arbitrarily many unknown keys
+ * are never traversed by the strict schema. Parsed text, so no accessor or trap.
  */
 export function requestInputExceedsKeyBound(input: unknown): boolean {
   if (typeof input !== "object" || input === null || Array.isArray(input)) {
@@ -434,6 +449,67 @@ export function requestInputExceedsKeyBound(input: unknown): boolean {
     return countOwnKeysWithin(target, remaining) < 0;
   }
   return false;
+}
+
+/**
+ * True when a fleet_request input holds more UTF-8 bytes than the aggregate
+ * byte bound, checked before Zod parses the object so one huge unknown string
+ * is never read by the strict schema. The walk counts every own key name and
+ * every string it reaches and stops at the node budget. A string longer than
+ * the remaining budget is over the bound without its bytes being read: a
+ * UTF-8 encoding is never shorter than the string's UTF-16 length. Parsed
+ * text, so no accessor and no trap.
+ */
+export function requestInputExceedsByteBound(input: unknown): boolean {
+  const pending: unknown[] = [input];
+  let nodes = 0;
+  let bytes = 0;
+  while (pending.length > 0) {
+    const value = pending.pop();
+    nodes += 1;
+    if (nodes > REQUEST_INPUT_MAX_NODES) {
+      return true;
+    }
+    if (typeof value === "string") {
+      if (value.length > REQUEST_INPUT_MAX_BYTES - bytes) {
+        return true;
+      }
+      // The length check above keeps the byte count within the bound.
+      bytes += Buffer.byteLength(value, "utf8");
+      continue;
+    }
+    if (typeof value !== "object" || value === null) {
+      continue;
+    }
+    if (Array.isArray(value)) {
+      for (const entry of value) {
+        pending.push(entry);
+      }
+      continue;
+    }
+    for (const key in value) {
+      if (!Object.hasOwn(value, key)) {
+        continue;
+      }
+      bytes += Buffer.byteLength(key, "utf8");
+      if (bytes > REQUEST_INPUT_MAX_BYTES) {
+        return true;
+      }
+      pending.push((value as Record<string, unknown>)[key]);
+    }
+  }
+  return bytes > REQUEST_INPUT_MAX_BYTES;
+}
+
+/**
+ * True when a fleet_request input is outside either aggregate bound, checked
+ * before Zod parses the object so neither arbitrarily many unknown keys nor
+ * one huge unknown string is ever read by the strict schema.
+ */
+export function requestInputExceedsBound(input: unknown): boolean {
+  return (
+    requestInputExceedsKeyBound(input) || requestInputExceedsByteBound(input)
+  );
 }
 
 /** Input for fleet_request (MX6b): strict, no requester, seat, note, path or URL. */
@@ -1183,7 +1259,7 @@ export function buildRegistry(
             projectRequestResult,
           );
         },
-        requestInputExceedsKeyBound,
+        requestInputExceedsBound,
       ),
     },
   ];
