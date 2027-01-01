@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { ShadowLedgerFileAdapter } from "@fleet/work-execution";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ShadowPullClient, type ShadowPullFetch } from "../../../../cli/src/shadow-pull-client.js";
 import { hasUnfinishedShadowJob, ShadowPullObserver } from "../../../../cli/src/shadow-pull-observer.js";
@@ -30,6 +30,8 @@ describe("shadow pull against the real runner job handlers", () => {
   let posts = 0;
 
   beforeEach(() => {
+    // The ledger's files are real, so a pass may take long on a busy host; its time limits are tested with the observer.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
     dir = realpathSync(mkdtempSync(join(tmpdir(), "fleet-v2-shadow-real-")));
     worktree = join(dir, "worktrees", "a");
     mkdirSync(join(worktree, ".lane"), { recursive: true });
@@ -39,7 +41,10 @@ describe("shadow pull against the real runner job handlers", () => {
     store = new LeaseStore({ now: () => clock });
     ledger = new ShadowLedgerFileAdapter({ stateDir: join(dir, "state") });
   });
-  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+  afterEach(() => {
+    vi.useRealTimers();
+    rmSync(dir, { recursive: true, force: true });
+  });
 
   const file = (name: string, content: string): string => {
     const path = join(dir, name);

@@ -3,7 +3,9 @@
  * PullRequestFindingsReadPort: read, read-only, one pull request's unresolved
  * review threads at one exact head as typed fields. Any forge-sourced text is
  * returned for the caller to wrap as untrusted input; it is never an
- * instruction. An answer for another head, a pull request that is not open,
+ * instruction. Only a thread whose first comment is by someone with a role in
+ * the repository (owner, member or collaborator) is returned; a thread by
+ * anyone else is left out and counted. An answer for another head, a pull request that is not open,
  * an unreadable forge or a partial page is `unavailable`, never an empty list. The port never resolves or
  * comments on anything, and no credential crosses it.
  */
@@ -48,6 +50,12 @@ export type PullRequestFindingsResult =
       /** The repository the head branch lives in; null when the forge has none (a deleted fork). */
       readonly headRepository: { readonly owner: string; readonly repo: string } | null;
       readonly findings: readonly PullRequestFinding[];
+      /**
+       * The unresolved threads left out because their first comment is by
+       * someone without a role in the repository. The adapter always sets it,
+       * 0 included.
+       */
+      readonly leftOutCount?: number;
     }
   | {
       readonly outcome: 'unavailable';

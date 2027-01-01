@@ -676,6 +676,29 @@ describe('LaneArchiveAdapter', { timeout: 60_000 }, () => {
   });
 });
 
+describe('LaneArchiveAdapter under safe.bareRepository=explicit', { timeout: 60_000 }, () => {
+  /** Every git command of the call runs with the setting that makes git use a bare repository only when the call names it. */
+  const bareRepositoryExecutor: CommandExecutorPort = {
+    run: (argv, options) =>
+      new LocalExecutor().run(
+        argv.flatMap((arg) => (arg === 'git' ? ['git', '-c', 'safe.bareRepository=explicit'] : [arg])),
+        options,
+      ),
+  };
+
+  it('archives a lane when git uses only bare repositories that are named', async () => {
+    const l = await lane();
+    await dirty(l);
+    const result = await l.archive({}, bareRepositoryExecutor);
+    expect(result).toMatchObject({ outcome: 'archived', secretShaped: false });
+    const location = archivedAt(result);
+    expect((await fs.readdir(location)).sort()).toEqual([
+      'brief.md', 'changes.diff', 'left-out.json', 'meta.json', expect.stringMatching(/^run-.*\.bundle$/),
+    ]);
+    expect(await l.archive({}, bareRepositoryExecutor)).toEqual({ ...result, existing: true });
+  });
+});
+
 describe('LaneArchiveAdapter with a lane folder that is a repository of its own', { timeout: 60_000 }, () => {
   /** A lane with a repository of its own, whose default branch went on after it began; the clone holds its commit. */
   async function own() {

@@ -305,6 +305,26 @@ describe('CiFailureDetailsAdapter', () => {
     });
   }
 
+  it('says whether the named checks passed only when asked with an attestation rule', async () => {
+    const annotations = { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: 10, title: 't', message: 'm' }]) };
+    const read = (nodes: readonly Node[], mustPass?: readonly string[], oid: string = HEAD) => {
+      const answer = JSON.parse(rollup([...nodes, sonar({ isRequired: false, summary: RATING_SUMMARY })]).stdout) as { data: { repository: { object: Node } } };
+      answer.data.repository.object['oid'] = oid;
+      return prAdapterOver({ exitCode: 0, stdout: JSON.stringify(answer) }, annotations, prFiles(DIFF_ADDING_40_TO_42)).readHeadCiFailureDetails({
+        headSha: HEAD,
+        pullRequestNumber: 7,
+        ...(mustPass === undefined ? {} : { attestation: { mustPass } }),
+      });
+    };
+    const ci = run('ci', 'SUCCESS');
+    expect(await read([ci])).not.toHaveProperty('mustPassPassed');
+    expect((await read([ci], ['ci'])).mustPassPassed).toBe(true);
+    expect((await read([ci], ['ci', 'gate'])).mustPassPassed).toBe(false);
+    expect((await read([run('ci', 'SKIPPED')], ['ci'])).mustPassPassed).toBe(false);
+    expect((await read([ci], [])).mustPassPassed).toBe(false);
+    expect(await read([ci], ['ci'], 'b'.repeat(40))).toEqual(unknown());
+  });
+
   it('reports qualityOnChangedLines none and qualityCheckRequired false when every quality annotation lies outside PR changed lines and summary fails only on rating conditions', async () => {
     const annotations = { exitCode: 0, stdout: JSON.stringify([{ path: 'src/foo.ts', start_line: 10, end_line: 10, title: 't', message: 'm' }]) };
     const files = prFiles(DIFF_ADDING_40_TO_42);
