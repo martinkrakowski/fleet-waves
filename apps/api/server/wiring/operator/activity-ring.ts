@@ -128,6 +128,21 @@ export function list(orchestratorId: string): readonly ActivitySummary[] {
   return [...(sessions.get(orchestratorId) ?? [])];
 }
 
+/** Drop every summary of one session; an unknown session is left alone. */
+export function forget(orchestratorId: string): void {
+  sessions.delete(orchestratorId);
+}
+
+/** Take back exactly this recorded summary object; equal summaries of other requests stay. */
+export function withdraw(orchestratorId: string, summary: ActivitySummary): void {
+  const remaining = (sessions.get(orchestratorId) ?? []).filter((entry) => entry !== summary);
+  if (remaining.length === 0) {
+    sessions.delete(orchestratorId);
+  } else {
+    sessions.set(orchestratorId, remaining);
+  }
+}
+
 /** Test-only reset of the process-local ring. */
 export function resetActivityRing(): void {
   sessions.clear();
