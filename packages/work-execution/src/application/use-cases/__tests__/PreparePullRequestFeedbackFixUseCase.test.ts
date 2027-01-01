@@ -272,15 +272,26 @@ function authorizedForge(forge: ForgeActionPort, grants: FakeGrants, attempt: At
   return { execute, journal };
 }
 
-function atHead(head: string, findings: readonly PullRequestFinding[] = [finding()]) {
+function atHead(
+  head: string,
+  findings: readonly PullRequestFinding[] = [finding()],
+  leftOutCount?: number,
+) {
   return (request: PullRequestFindingsRequest): PullRequestFindingsResult =>
     request.expectedHeadSha === head
-      ? { outcome: 'available', headSha: head, headRefName: BRANCH, headRepository: REPOSITORY, findings }
+      ? {
+          outcome: 'available',
+          headSha: head,
+          headRefName: BRANCH,
+          headRepository: REPOSITORY,
+          findings,
+          ...(leftOutCount !== undefined ? { leftOutCount } : {}),
+        }
       : { outcome: 'unavailable', code: 'head-moved' };
 }
 
-function setup(options: { findings?: readonly PullRequestFinding[] } = {}) {
-  const findings = new FakeFindings(atHead(HEAD, options.findings));
+function setup(options: { findings?: readonly PullRequestFinding[]; leftOutCount?: number } = {}) {
+  const findings = new FakeFindings(atHead(HEAD, options.findings, options.leftOutCount));
   const fixAttempts = new FakeFixAttempts();
   const forge = new FakeForge((request) => ({ outcome: 'executed', headSha: request.expectedHeadSha }));
   const grants = new FakeGrants();
@@ -434,6 +445,112 @@ describe('PreparePullRequestFeedbackFixUseCase', () => {
     });
     expect(fixAttempts.calls).toHaveLength(0);
     expect(empty.fixAttempts.calls).toHaveLength(0);
+  });
+
+  it('says how many threads were left out when none remains', async () => {
+    const { fixAttempts, useCase } = setup({ findings: [], leftOutCount: 3 });
+    expect(await useCase.preparePullRequestFeedbackFix(prepareRequest())).toEqual({
+      outcome: 'refused',
+      code: 'no-unresolved-threads',
+      detail: '3 left out: author has no role',
+    });
+    expect(fixAttempts.calls).toHaveLength(0);
+  });
+
+  it('carries the left-out count beside the prepared findings', async () => {
+    const { fixAttempts, useCase } = setup({ leftOutCount: 2 });
+    expect(await useCase.preparePullRequestFeedbackFix(prepareRequest())).toEqual({
+      outcome: 'prepared',
+      key: KEY,
+      fixAttemptId: FIX_ATTEMPT_ID,
+      findingCount: 1,
+      leftOutCount: 2,
+    });
+    expect(fixAttempts.calls).toHaveLength(1);
+  });
+
+  it('carries the left-out count when the round was prepared before', async () => {
+    const { fixAttempts, useCase } = setup({ leftOutCount: 4 });
+    expect(await useCase.preparePullRequestFeedbackFix(prepareRequest())).toEqual({
+      outcome: 'prepared',
+      key: KEY,
+      fixAttemptId: FIX_ATTEMPT_ID,
+      findingCount: 1,
+      leftOutCount: 4,
+    });
+    expect(await useCase.preparePullRequestFeedbackFix(prepareRequest())).toEqual({
+      outcome: 'already-prepared',
+      key: KEY,
+      fixAttemptId: FIX_ATTEMPT_ID,
+      findingCount: 1,
+      leftOutCount: 4,
+    });
+    expect(fixAttempts.created).toBe(1);
+  });
+
+  it('keeps every answer as it was when nothing was left out', async () => {
+    const { useCase } = setup({ leftOutCount: 0 });
+    const prepared = await useCase.preparePullRequestFeedbackFix(prepareRequest());
+    expect(prepared).toEqual({ outcome: 'prepared', key: KEY, fixAttemptId: FIX_ATTEMPT_ID, findingCount: 1 });
+    expect(Object.keys(prepared)).toEqual(['outcome', 'key', 'fixAttemptId', 'findingCount']);
+
+    const empty = setup({ findings: [], leftOutCount: 0 });
+    const refused = await empty.useCase.preparePullRequestFeedbackFix(prepareRequest());
+    expect(refused).toEqual({ outcome: 'refused', code: 'no-unresolved-threads' });
+
+    const absent = setup({ findings: [] });
+    const absentRefused = await absent.useCase.preparePullRequestFeedbackFix(prepareRequest());
+    expect(absentRefused).toEqual({ outcome: 'refused', code: 'no-unresolved-threads' });
+    expect('leftOutCount' in prepared).toBe(false);
+  });
+
+  it('refuses a left-out count that is no whole number', async () => {
+    for (const bad of ['2', 2.5, -1, Number.NaN, 2 ** 53, [2], { length: 2 }] as unknown[]) {
+      const { fixAttempts, useCase } = setup({ findings: [], leftOutCount: bad as number });
+      expect(await useCase.preparePullRequestFeedbackFix(prepareRequest())).toEqual({
+        outcome: 'refused',
+        code: 'invalid-request',
+      });
+      expect(fixAttempts.calls).toHaveLength(0);
+    }
+  });
+
+  it('reads a prototype-only count as absent and never runs a count accessor', async () => {
+    // A count standing only on the prototype is absent, so 0.
+    const prototyped = setup({ findings: [] });
+    const result = Object.create({ leftOutCount: 5 }) as PullRequestFindingsResult;
+    Object.assign(result, {
+      outcome: 'available',
+      headSha: HEAD,
+      headRefName: BRANCH,
+      headRepository: REPOSITORY,
+      findings: [],
+    });
+    prototyped.findings.handler = () => result;
+    expect(await prototyped.useCase.preparePullRequestFeedbackFix(prepareRequest())).toEqual({
+      outcome: 'refused',
+      code: 'no-unresolved-threads',
+    });
+
+    // An accessor is never run: read as absent, so 0.
+    const accessed = setup({ findings: [] });
+    const withAccessor = {
+      outcome: 'available',
+      headSha: HEAD,
+      headRefName: BRANCH,
+      headRepository: REPOSITORY,
+      findings: [],
+    } as PullRequestFindingsResult;
+    Object.defineProperty(withAccessor, 'leftOutCount', {
+      get: () => {
+        throw new Error('getter ran');
+      },
+    });
+    accessed.findings.handler = () => withAccessor;
+    expect(await accessed.useCase.preparePullRequestFeedbackFix(prepareRequest())).toEqual({
+      outcome: 'refused',
+      code: 'no-unresolved-threads',
+    });
   });
 
   it('refuses with code redaction-refused when a finding carries secret-shaped text', async () => {

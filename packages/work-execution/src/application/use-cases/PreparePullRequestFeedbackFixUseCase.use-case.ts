@@ -102,6 +102,15 @@ function ownData(source: unknown, key: string): unknown {
   }
 }
 
+/** The findings answer's left-out count as a safe integer from 0, or null when it is unusable. */
+function leftOutCountOf(answer: unknown): number | null {
+  const value = ownData(answer, 'leftOutCount');
+  if (value === undefined) {
+    return 0;
+  }
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
@@ -424,7 +433,12 @@ function pushOutcome(
 }
 
 type ReadOutcome =
-  | { readonly kind: 'available'; readonly findings: readonly PullRequestFinding[] }
+  | {
+      readonly kind: 'available';
+      readonly findings: readonly PullRequestFinding[];
+      /** The count the read answer carried, decoded once here. */
+      readonly leftOutCount: number;
+    }
   | { readonly kind: 'refused'; readonly refusal: Refused };
 
 export class PreparePullRequestFeedbackFixUseCase implements PreparePullRequestFeedbackFixPort {
@@ -487,7 +501,10 @@ export class PreparePullRequestFeedbackFixUseCase implements PreparePullRequestF
     }
     const findings = read.findings.filter((finding) => finding.state === 'unresolved');
     if (findings.length === 0) {
-      return refuse('no-unresolved-threads');
+      return refuse(
+        'no-unresolved-threads',
+        read.leftOutCount > 0 ? `${read.leftOutCount} left out: author has no role` : undefined,
+      );
     }
     if (findings.length > PR_FEEDBACK_MAX_FINDINGS) {
       return refuse('too-large');
@@ -513,11 +530,23 @@ export class PreparePullRequestFeedbackFixUseCase implements PreparePullRequestF
       return refuse('fix-attempt-refused', 'prepare-failed');
     }
     if (answer.outcome === 'prepared') {
-      return { outcome: 'prepared', key, fixAttemptId, findingCount: findings.length };
+      return {
+        outcome: 'prepared',
+        key,
+        fixAttemptId,
+        findingCount: findings.length,
+        ...(read.leftOutCount > 0 ? { leftOutCount: read.leftOutCount } : {}),
+      };
     }
     if (answer.outcome === 'refused') {
       if (typeof answer.reason === 'string' && answer.reason.startsWith(ALREADY_EXISTS_PREFIX)) {
-        return { outcome: 'already-prepared', key, fixAttemptId, findingCount: findings.length };
+        return {
+          outcome: 'already-prepared',
+          key,
+          fixAttemptId,
+          findingCount: findings.length,
+          ...(read.leftOutCount > 0 ? { leftOutCount: read.leftOutCount } : {}),
+        };
       }
       return refuse('fix-attempt-refused', fixAttemptRefusalPhrase(answer.reason));
     }
@@ -743,6 +772,10 @@ export class PreparePullRequestFeedbackFixUseCase implements PreparePullRequestF
     if (result.outcome !== 'available' || !Array.isArray(result.findings)) {
       return { kind: 'refused', refusal: refuse('invalid-request') };
     }
+    const leftOutCount = leftOutCountOf(result);
+    if (leftOutCount === null) {
+      return { kind: 'refused', refusal: refuse('invalid-request') };
+    }
     if (!headMatches(result.headSha, target.headSha)) {
       return { kind: 'refused', refusal: refuse('head-moved') };
     }
@@ -757,7 +790,7 @@ export class PreparePullRequestFeedbackFixUseCase implements PreparePullRequestF
       }
       findings.push(checked);
     }
-    return { kind: 'available', findings };
+    return { kind: 'available', findings, leftOutCount };
   }
 
   /** One numbered, wrapped fix per finding, in thread order; or the refusal. */
