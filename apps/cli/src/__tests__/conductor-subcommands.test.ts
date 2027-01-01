@@ -44,6 +44,10 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor seat-health clear <key>|--all
        fleet-v2 conductor status --summary
        fleet-v2 conductor status --parked-holds
+       fleet-v2 conductor stop-after-merge add --id <id> --run-id <runId> --repo <owner/repo> --pr <n>
+       fleet-v2 conductor stop-after-merge list
+       fleet-v2 conductor stop-after-merge cancel --id <id>
+       fleet-v2 conductor stop-after-merge evaluate [--apply]
        fleet-v2 conductor takeover --run <runId> [--yes --handover <abs file>]
        fleet-v2 conductor takeover-close --run <runId> --pr <n> --merge-sha <sha> [--yes]
        fleet-v2 conductor waiting-starts
@@ -164,6 +168,17 @@ order as stopped; an order that waits for the merge needs close-work-order inste
 the run's own pull request or branch. Both are refused while a driver lease is live. The first 20 runs
 are checked, the others are unknown. At most 200 journals are read and 50 rows with 20 waiting
 orders each are shown; more and unread say how many are left out. It exits 0, 1 when a store cannot be read and 2 on a usage error.
+
+conductor stop-after-merge add, list, cancel and evaluate record "stop this run once
+that pull request is merged" as a rule of the state directory. Only an operator with a shell on
+the state directory calls it: there is no API route, no web button, no timer and no call from
+the conductor pass. evaluate says what it would do and writes nothing; evaluate --apply records
+the one graceful stop of a run whose pull request the forge reports as merged, inside the driver
+lease guard (a live driver lease refuses it), and marks that rule fired. It never forces, kills,
+halts, drains, closes a work order or touches a branch. The driver is no target here: --driver
+is refused and a stored driver rule is never applied. It prints one JSON document, exits 0 when
+done, 1 for a refusal, an unreadable store, a spent budget or any failure, and 2 on a usage
+error.
 
 conductor takeover prints, for a parked run, one JSON document with the
 host, clone, last collected commit, takeover branch and worktree path, frozen brief path,

@@ -21,6 +21,7 @@ import { releaseDueCommand } from './conductor-release-due.js';
 import { reviewJobRunCommand } from './conductor-review-job.js';
 import { seatHealthCommand } from './conductor-seat-health.js';
 import { statusSummaryCommand } from './conductor-status-summary.js';
+import { stopAfterMergeCommand } from './conductor-stop-after-merge.js';
 import { takeoverCommand } from './conductor-takeover.js';
 import { takeoverCloseCommand } from './conductor-takeover-close.js';
 import { releaseStartCommand, waitingStartsCommand } from './conductor-waiting-starts.js';
@@ -229,6 +230,26 @@ orders each are shown; more and unread say how many are left out. It exits 0, 1 
       argv.includes('--summary')
         ? statusSummaryCommand(argv, io, runtime, options)
         : parkedHoldsCommand(argv, io, runtime, options),
+  },
+  {
+    name: 'stop-after-merge',
+    usage: [
+      'fleet-v2 conductor stop-after-merge add --id <id> --run-id <runId> --repo <owner/repo> --pr <n>',
+      'fleet-v2 conductor stop-after-merge list',
+      'fleet-v2 conductor stop-after-merge cancel --id <id>',
+      'fleet-v2 conductor stop-after-merge evaluate [--apply]',
+    ],
+    help: `conductor stop-after-merge add, list, cancel and evaluate record "stop this run once
+that pull request is merged" as a rule of the state directory. Only an operator with a shell on
+the state directory calls it: there is no API route, no web button, no timer and no call from
+the conductor pass. evaluate says what it would do and writes nothing; evaluate --apply records
+the one graceful stop of a run whose pull request the forge reports as merged, inside the driver
+lease guard (a live driver lease refuses it), and marks that rule fired. It never forces, kills,
+halts, drains, closes a work order or touches a branch. The driver is no target here: --driver
+is refused and a stored driver rule is never applied. It prints one JSON document, exits 0 when
+done, 1 for a refusal, an unreadable store, a spent budget or any failure, and 2 on a usage
+error.`,
+    run: (argv, io, runtime, options) => stopAfterMergeCommand(argv, io, runtime, options),
   },
   {
     name: 'takeover',
