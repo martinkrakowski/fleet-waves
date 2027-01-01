@@ -250,7 +250,7 @@ describe('StopWhen record validation', () => {
       { repo: '..' },
     ];
     for (const part of dotParts) {
-      const input = withNested(withNested(validDriverRecord(), 'condition', {}), 'repository', part);
+      const input = withNested(validDriverRecord(), 'repository', part);
       const result = readStopWhenRecord(input);
       expect(result.ok).toBe(false);
     }

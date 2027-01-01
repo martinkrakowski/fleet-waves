@@ -10,13 +10,17 @@
  * pass asks again. A claim is taken before dispatch and released when the
  * action is refused; a rule already claimed or handled by another worker is
  * skipped without counting an action failure. That is safe because a drain and
- * a stop are idempotent (`already-draining`, `already-stopped`). A rule is read
- * once more right before its action; a cancel that lands after that read comes
- * too late. The caller runs one evaluation at a time, under the lease of the
- * conductor daemon.
+ * a stop are idempotent (`already-draining`, `already-stopped`). After the
+ * claim is taken, the rule is read once more before its action: it must still
+ * be pending, still carry this claim's time and the claim must not have
+ * expired, so a worker that resumes after its TTL cannot act on a rule that was
+ * cancelled or claimed by someone else. A cancel that lands after that check
+ * comes too late. The caller runs one evaluation at a time, under the lease of
+ * the conductor daemon.
  */
 
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
+import { DEFAULT_STOP_WHEN_CLAIM_TTL_MS } from '../../domain/stop-when-records.js';
 import { computeCallBudget } from '../../domain/daemon-tick.js';
 import type { DaemonCallBudgetDecision } from '../../domain/daemon-tick.js';
 import { spreadTurn } from '../../domain/merge-queue-settle.js';
@@ -221,8 +225,10 @@ export class EvaluateStopWhenUseCase {
 
   private async fire(record: StopWhenRecord, counts: EvaluateStopWhenCounts): Promise<void> {
     let claimed: StopWhenWriteResult;
+    let claimedAtIso: string;
     try {
-      claimed = await this.deps.stopWhenRepo.claim(record.id, this.deps.nowIso());
+      claimedAtIso = this.deps.nowIso();
+      claimed = await this.deps.stopWhenRepo.claim(record.id, claimedAtIso);
     } catch {
       counts.actionFailures += 1;
       return;
@@ -243,6 +249,9 @@ export class EvaluateStopWhenUseCase {
       counts.actionFailures += 1;
       return;
     }
+    if (!(await this.claimStillHeld(record.id, claimedAtIso))) {
+      return;
+    }
     if (!(await this.dispatch(record))) {
       await this.releaseClaim(record.id, claimToken);
       counts.actionFailures += 1;
@@ -253,6 +262,37 @@ export class EvaluateStopWhenUseCase {
       return;
     }
     counts.fired += 1;
+  }
+
+  /**
+   * True only while the rule is still pending, still carries this worker's
+   * claim time and the claim has not passed its TTL. A worker that paused past
+   * the TTL can no longer tell whether the rule was cancelled or claimed by
+   * another worker, so it must not dispatch.
+   */
+  private async claimStillHeld(id: string, claimedAtIso: string): Promise<boolean> {
+    try {
+      const records = await this.deps.stopWhenRepo.list();
+      if (!Array.isArray(records)) {
+        return false;
+      }
+      const current = records.find((record) => record.id === id);
+      if (
+        current === undefined ||
+        current.state !== 'pending' ||
+        current.claimedAtIso !== claimedAtIso
+      ) {
+        return false;
+      }
+      const nowMs = Date.parse(this.deps.nowIso());
+      const claimedMs = Date.parse(claimedAtIso);
+      if (!Number.isFinite(nowMs) || !Number.isFinite(claimedMs)) {
+        return false;
+      }
+      return nowMs - claimedMs < DEFAULT_STOP_WHEN_CLAIM_TTL_MS;
+    } catch {
+      return false;
+    }
   }
 
   /** A release failure never masks the refused action: the claim expires on its own. */

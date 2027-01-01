@@ -56,6 +56,7 @@ class FakeStopWhenRepo
   records: StopWhenRecord[] = [];
   listThrows = false;
   claimOverride: StopWhenWriteResult | 'throw' | null = null;
+  onClaim?: (id: string) => void;
   claimTokenFor: (id: string) => string = (id) => `claim-token-${id}`;
   releaseClaimThrows = false;
   markFiredResult: StopWhenWriteResult | 'throw' = {
@@ -94,6 +95,7 @@ class FakeStopWhenRepo
     }
     const claimed: StopWhenRecord = { ...current, claimedAtIso: nowIso };
     this.records = this.records.map((entry) => (entry.id === id ? claimed : entry));
+    this.onClaim?.(id);
     return { outcome: 'saved', record: claimed, claimToken: this.claimTokenFor(id) };
   }
 
@@ -690,6 +692,74 @@ describe('EvaluateStopWhenUseCase', () => {
       expect(repo.releaseClaimCalls).toHaveLength(0);
       expect(repo.markFiredCalls).toHaveLength(0);
     }
+  });
+
+  it('does not dispatch a stale claim after a pause past the claim TTL or a takeover', async () => {
+    // Cancelled after the claim expired: the resumed worker must not dispatch.
+    const cancelledRepo = new FakeStopWhenRepo();
+    cancelledRepo.records = [record({ id: 'a', condition: conditionPr(1) })];
+    let cancelledNow = NOW;
+    cancelledRepo.onClaim = () => {
+      cancelledNow = '2026-12-31T12:06:00.000Z';
+      cancelledRepo.records = cancelledRepo.records.map((entry) =>
+        entry.id === 'a' ? { ...entry, state: 'cancelled' } : entry,
+      );
+    };
+    const cancelledDrains: string[] = [];
+    const cancelled = await makeUseCase(cancelledRepo, mergedForge([1]), {
+      nowIso: () => cancelledNow,
+      drain: async () => {
+        cancelledDrains.push('drain');
+        return 'drained';
+      },
+    }).evaluate({ deadlineIso: '2026-12-31T12:10:00.000Z', maxChecksPerPass: 1 });
+    expect(cancelled.fired).toBe(0);
+    expect(cancelled.actionFailures).toBe(0);
+    expect(cancelledDrains).toHaveLength(0);
+    expect(cancelledRepo.markFiredCalls).toHaveLength(0);
+    expect(cancelledRepo.releaseClaimCalls).toHaveLength(0);
+
+    // Still pending but the claim window has passed: no dispatch either.
+    const expiredRepo = new FakeStopWhenRepo();
+    expiredRepo.records = [
+      record({ id: 'b', target: { kind: 'run', runId: 'run-42' }, condition: conditionPr(1) }),
+    ];
+    let expiredNow = NOW;
+    expiredRepo.onClaim = () => {
+      expiredNow = '2026-12-31T12:05:00.000Z';
+    };
+    const expiredStops: string[] = [];
+    const expired = await makeUseCase(expiredRepo, mergedForge([1]), {
+      nowIso: () => expiredNow,
+      stop: async (runId) => {
+        expiredStops.push(runId);
+        return 'stopped';
+      },
+    }).evaluate({ deadlineIso: '2026-12-31T12:10:00.000Z', maxChecksPerPass: 1 });
+    expect(expired.fired).toBe(0);
+    expect(expired.actionFailures).toBe(0);
+    expect(expiredStops).toHaveLength(0);
+    expect(expiredRepo.markFiredCalls).toHaveLength(0);
+
+    // Another worker took the claim over: the old holder must not dispatch.
+    const takenRepo = new FakeStopWhenRepo();
+    takenRepo.records = [record({ id: 'c', condition: conditionPr(1) })];
+    takenRepo.onClaim = () => {
+      takenRepo.records = takenRepo.records.map((entry) =>
+        entry.id === 'c' ? { ...entry, claimedAtIso: '2026-12-31T12:01:00.000Z' } : entry,
+      );
+    };
+    const takenDrains: string[] = [];
+    const taken = await makeUseCase(takenRepo, mergedForge([1]), {
+      drain: async () => {
+        takenDrains.push('drain');
+        return 'drained';
+      },
+    }).evaluate({ deadlineIso: DEADLINE, maxChecksPerPass: 1 });
+    expect(taken.fired).toBe(0);
+    expect(taken.actionFailures).toBe(0);
+    expect(takenDrains).toHaveLength(0);
+    expect(takenRepo.markFiredCalls).toHaveLength(0);
   });
 
   it('finishes cleanly when releaseClaim throws after a refused action', async () => {
