@@ -428,6 +428,31 @@ function callAllowed(nowIso: string, deadlineIso: string): boolean {
   return computeCallBudget({ nowIso, deadlineIso, normalTimeoutMs: NORMAL_CALL_TIMEOUT_MS }).allowed;
 }
 
+function countUpdateIntents(entries: readonly LaneRunJournalEntryRecord[], nowMs: number): number {
+  const results = entries.filter((candidate) => candidate.kind === 'result');
+  if (results.length > 0 && results.every((candidate) => candidate.outcome === 'dry-run')) return 0; // shadow trial
+  let count = 0;
+  for (const candidate of entries) {
+    const ageMs = nowMs - Date.parse(candidate.recordedAtIso);
+    if (candidate.kind === 'intent' && ageMs >= 0 && ageMs < UPDATE_WINDOW_MS) count += 1; // last hour only
+  }
+  return count;
+}
+
+function pendingSinceOwnHead(entries: readonly LaneRunJournalEntryRecord[] | null): string | null {
+  if (entries === null) return null;
+  let lastIntent: LaneRunJournalEntryRecord | null = null;
+  let lastResult: LaneRunJournalEntryRecord | null = null;
+  for (const candidate of entries) {
+    if (candidate.kind === 'result') lastResult = candidate;
+    else if (candidate.kind === 'intent') lastIntent = candidate;
+  }
+  if (lastIntent === null) return null;
+  if (lastResult === null) return lastIntent.recordedAtIso;
+  if (lastResult.outcome === 'ambiguous' || lastResult.outcome === 'completed') return lastIntent.recordedAtIso;
+  return null;
+}
+
 /** The queue adapter signals a passed deadline with a dedicated error. */
 function isQueueDeadlineError(error: unknown): boolean {
   return error instanceof Error && error.name === 'MergeQueueDeadlineError';
@@ -1882,8 +1907,7 @@ export class RunMergePassUseCase implements RunMergePassPort {
       headObservedAtIso: entry.enqueuedAtIso,
       contexts,
       unresolvedThreads,
-      updatesInLastHour: await this.updatesInLastHour(request, entry, repoRecords),
-      pendingUpdateSinceIso: undefined, // no live update in this lane
+      ...(await this.updateActivity(request, entry, repoRecords)),
       ...(await this.adoptedCarryFacts(request, entry)),
       disjointness: 'not-applicable', // deferred until KS5
       macosVerification,
@@ -1928,15 +1952,16 @@ export class RunMergePassUseCase implements RunMergePassPort {
 
   /**
    * The per-PR update count derived from the journal: every head12 known for
-   * the pull request (any state), the intents of its base `update-branch` key
+   * the pull request (any state), the intents of its `update-branch` keys
    * within the last hour. A key whose only result is `dry-run` is a shadow
    * trial, not an update, so it does not throttle itself.
    */
-  private async updatesInLastHour(
+  private async updateActivity(
     request: RunMergePassRequest,
     entry: MergeQueueEntryRecord,
     repoRecords: readonly MergeQueueEntryRecord[],
-  ): Promise<number | 'unknown'> {
+  ): Promise<{ updatesInLastHour: number | 'unknown'; pendingUpdateSinceIso: string | null | undefined }> {
+    const isShadow = request.policy.shadow === true;
     const head12s = new Set<string>();
     for (const record of repoRecords) {
       if (record.pullRequest !== entry.pullRequest) {
@@ -1947,11 +1972,13 @@ export class RunMergePassUseCase implements RunMergePassPort {
         head12s.add(head12);
       }
     }
+    const ownHead12 = head12Of(entry.headOid);
     if (head12s.size === 0) {
-      return 0;
+      return { updatesInLastHour: 0, pendingUpdateSinceIso: isShadow ? undefined : null };
     }
     const nowMs = Date.parse(this.deps.nowIso());
     let count = 0;
+    let pendingUpdateSinceIso: string | null | undefined = isShadow ? undefined : null;
     try {
       for (const head12 of head12s) {
         this.ensureBudget(request); // D-DT9: guard before each journal read
@@ -1966,26 +1993,37 @@ export class RunMergePassUseCase implements RunMergePassPort {
         if (!built.ok) {
           continue;
         }
-        const entries = await this.deps.journal.listForKey(built.key);
-        const results = entries.filter((candidate) => candidate.kind === 'result');
-        if (results.length > 0 && results.every((candidate) => candidate.outcome === 'dry-run')) {
-          continue; // a shadow trial is not an update
-        }
-        for (const candidate of entries) {
-          const ageMs = nowMs - Date.parse(candidate.recordedAtIso);
-          // Within the last hour only: a future-dated intent is not counted.
-          if (candidate.kind === 'intent' && ageMs >= 0 && ageMs < UPDATE_WINDOW_MS) {
-            count += 1;
+        const baseEntries = await this.deps.journal.listForKey(built.key);
+        count += countUpdateIntents(baseEntries, nowMs);
+
+        let newestOwnEntries: readonly LaneRunJournalEntryRecord[] | null =
+          !isShadow && head12 === ownHead12 && baseEntries.length > 0 ? baseEntries : null;
+
+        if (!isShadow) {
+          for (let retry = 1; retry <= 9; retry += 1) {
+            this.ensureBudget(request); // D-DT9: guard before each journal read
+            const retryEntries = await this.deps.journal.listForKey(`${built.key}/r${retry}`);
+            if (retryEntries.length === 0) {
+              break;
+            }
+            count += countUpdateIntents(retryEntries, nowMs);
+            if (head12 === ownHead12) {
+              newestOwnEntries = retryEntries;
+            }
           }
+        }
+
+        if (!isShadow && head12 === ownHead12) {
+          pendingUpdateSinceIso = pendingSinceOwnHead(newestOwnEntries);
         }
       }
     } catch (error) {
       if (error instanceof MergePassBudgetExhausted) {
         throw error; // a spent budget is the pass outcome, not an unknown count
       }
-      return 'unknown';
+      return { updatesInLastHour: 'unknown', pendingUpdateSinceIso: null };
     }
-    return count;
+    return { updatesInLastHour: count, pendingUpdateSinceIso };
   }
 
   private report(
