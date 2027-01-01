@@ -43,6 +43,7 @@ export const GET_ROUTE_PATTERNS: readonly string[] = [
   "/v1/attention",
   "/v1/progress",
   "/v1/board",
+  "/v1/board/lane",
   "/v1/plans",
   "/v1/capabilities",
   "/v1/snapshots",
