@@ -33,6 +33,14 @@
  * Neither program is handed the path of the checkout: it travels on standard
  * input, and every file that named it is gone before the command starts.
  *
+ * The copy is made where the worktree really is. The path of the caller is
+ * resolved before the folder beside it is named, so a link in that path cannot
+ * hide the copy from the command — the command sees the copy at the place the
+ * slot program shows it — and a path that ends in a dot does not put the copy
+ * inside the checkout. The folder of the command itself carries the name of
+ * the run, so a repository that holds a folder of that name is measured as
+ * well and its own folder is left untouched.
+ *
  * Git never reads a file of the checkout under the settings of the checkout:
  * - `readDiff` uses a private git folder with settings of its own, a copy of the
  *   index and the checkout's objects to read from. A filter or diff program that
@@ -161,8 +169,8 @@ done`;
 /**
  * Preparation, outside the slot and under its own short limit: make the copy in
  * a folder beside the caller's worktree, bind it to the diff, revert the source
- * patch, pack the objects, then hide the repository data below `.fleet-mutation`
- * and leave a plain `.git` file, so the slot program accepts the folder as a
+ * patch, pack the objects, then hide the repository data below the folder of the
+ * run and leave a plain `.git` file, so the slot program accepts the folder as a
  * linked worktree and the host runs no git in the copy afterwards.
  * Positional arguments: base commit, private folder, record folder, bytes of
  * the diff, bytes of the source patch, `yes` for the reverted run, object format.
@@ -171,18 +179,25 @@ export const MUTATION_PROOF_PREP_SCRIPT = String.raw`
 ` + ABS_PATH_SH + String.raw`exec >/dev/null 2>&1
 set -f
 umask 077
-trap 'exit 143' HUP INT TERM
 base=$1; tmp=$2; dir=$3
+# A copy that no record names is removed: the record is written once the folder is there, and a
+# folder that was there before is never touched, so only a copy of this run is ever removed.
+made=
+trap 'if [ -n "$made" ] && [ ! -f "$dir/workbase" ]; then rm -rf -- "$made"; fi; exit 143' HUP INT TERM
 ` + REV_PARSE_SH + String.raw`IFS= read -r wt < "$tmp/stdin" || exit 3
 abs_path "$wt" || exit 3
-while [ "$wt" != / ] && [ "${"$"}{wt%/}" != "$wt" ]; do wt=${"$"}{wt%/}; done
+# The worktree is taken where it really is: a link in the path of the caller would leave the copy
+# where the command cannot see it, and a path that ends in a dot would put the copy in the checkout.
+wt=$(cd -- "$wt" && pwd -P) || exit 3
 wtparent=${"$"}{wt%/*}
 [ -n "$wtparent" ] || exit 3
 case $wtparent in /|*//*|*/.|*/./*|*/..|*/../*) exit 3;; esac
-work=$wtparent/${"$"}{tmp##*/}
-mkdir -m 700 -- "$work" || exit 3
-printf '%s\n' "$wtparent" > "$dir/workbase" || exit 3
-mut=$work/.fleet-mutation
+proof=${"$"}{tmp##*/}
+work=$wtparent/$proof
+mkdir -m 700 -- "$work" && made=$work || exit 3
+printf '%s\n' "$wtparent" > "$dir/workbase" || { rm -rf -- "$made"; exit 3; }
+# The folder of the command carries the name of this run, so a repository cannot hold it.
+mut=$work/.$proof
 mkdir -p -- "$tmp/in" "$tmp/tmp" "$tmp/template" || exit 3
 cd -- "$work" || exit 3
 tail -n +2 < "$tmp/stdin" > "$tmp/in/body" || exit 3
@@ -262,7 +277,7 @@ FLEET_MUTATION_REPORTER
 mv -- "$work/.git" "$mut/git" || exit 3
 printf 'gitdir: %s\n' "$mut/git" > "$work/.git" || exit 3
 mkdir -p -- "$mut/git/info" || exit 3
-printf '/.fleet-mutation/\n' >> "$mut/git/info/exclude" || exit 3
+printf '/%s/\n' ".$proof" >> "$mut/git/info/exclude" || exit 3
 exit 0
 `;
 
@@ -280,7 +295,7 @@ umask 077
 trap 'exit 143' HUP INT TERM
 tmp=$2
 work=$(pwd -P)
-mut=$work/.fleet-mutation
+mut=$work/.${"$"}{work##*/}
 [ -f "$mut/args" ] || exit 3
 tmpdir=$TMPDIR
 [ -n "$tmpdir" ] || tmpdir=/tmp
@@ -424,11 +439,12 @@ if [ -n "$word" ]; then
   printf 'WORD %s\nCODE 0\n' "$word"
   finish 0
 fi
+proof=${"$"}{tmp##*/}
 work=
 [ -f "$dir/workbase" ] && [ ! -L "$dir/workbase" ] && IFS= read -r work < "$dir/workbase" || finish 3
 case $work in /*) ;; *) work=;; esac
 [ -n "$work" ] || finish 3
-work=$work/${"$"}{tmp##*/}
+work=$work/$proof
 [ -d "$work" ] || finish 3
 cd -- "$work" || finish 3
 flock -o -w ${LOCK_WAIT_SECONDS} -E 76 "$root/host.lock" env FLEET_V2_GATE_SLOTS="$3" FLEET_V2_GATE_WAIT_MAX_SECONDS=${SLOT_WAIT_SECONDS} "$2" timeout -k ${KILL_GRACE_SECONDS} "$4" sh -c "${"$"}{10}" fleet-mutation-proof-inner "$1" "$tmp" "$5" "$6" "$7" "$8" 2>"$tmp/stderr" &
@@ -443,7 +459,7 @@ case $rc in
 esac
 [ -n "$word" ] || word=setup-failed
 printf 'WORD %s\n' "$word"
-mut=$work/.fleet-mutation
+mut=$work/.$proof
 code=0
 if [ -d "$mut" ] && [ ! -L "$mut" ] && [ -f "$mut/code" ] && [ ! -L "$mut/code" ]; then IFS= read -r code < "$mut/code"; fi
 case $code in ''|*[!0-9]*) code=0;; esac
