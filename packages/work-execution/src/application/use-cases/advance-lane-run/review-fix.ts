@@ -94,6 +94,7 @@ import type { ConvergingReceiptReader, ConvergingScope } from './converging-revi
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunIntent, appendRunResult, intentMintedIdOf, performPark, refusedResult, saveOrRefuse } from './step-context.js';
 import { keyRecordedSeat } from './fix-seat-key.js';
+import { CI_MERGED_TREE_OFF, ciMergedTreeOf, type CiMergedTreeDetail } from './ci-merged-tree.js';
 import { lastDispatchLeftDirtyWorktree } from './dirty-handover.js';
 import { nonPassingGatePredicatesOf } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import { prepareBriefRejectionDetail, simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
@@ -3499,6 +3500,7 @@ interface FixRenderInput {
   readonly gate: FixGateFacts;
   readonly proof: FixProofCommands;
   readonly originalBrief: string;
+  readonly mergedTreeSection: readonly string[] | null;
 }
 
 /**
@@ -3557,6 +3559,7 @@ async function fixRenderHandoverStep(
     gatePredicates: input.gate.predicates,
     unownedFailingFiles: input.gate.unownedFailingFiles,
     diffRefusalPaths: input.gate.diffRefusalPaths,
+    ...(input.mergedTreeSection === null ? {} : { mergedTreeSection: input.mergedTreeSection }),
     isProxy: shared.ctx.deps.isProxy,
     proofCommands: input.proof.commands,
     suitesLeftToGate: input.proof.suitesLeftToGate,
@@ -3589,6 +3592,8 @@ interface FixDispatchInput {
   readonly recordedHost: AttemptRunnerRecord;
   readonly briefText: string;
   readonly numberedFixes: readonly string[];
+  /** What the completed prepare says about the merged tree of a CI failure; null when that is off or not asked. */
+  readonly mergedTreeDetail: CiMergedTreeDetail | null;
 }
 
 /** The seats the prepare request marks unhealthy. */
@@ -3702,7 +3707,7 @@ async function fixDispatchStep(shared: FixPrepareWired, input: FixDispatchInput)
     // appends the id to the run record (K4-7).
     return { outcome: 'refused', reason: saved.reason };
   }
-  const resultRefusal = await appendRunResult(shared.ctx, shared.request, shared.decision.key, 'completed', 'prepared');
+  const resultRefusal = await appendRunResult(shared.ctx, shared.request, shared.decision.key, 'completed', 'prepared', input.mergedTreeDetail);
   if (resultRefusal !== null) {
     return refusedResult(resultRefusal);
   }
@@ -3785,6 +3790,9 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
   if (original.status === 'refused') {
     return original.result;
   }
+  const mergedTree = context.failure.reasonCode === 'ci-failed'
+    ? await ciMergedTreeOf(ctx, record, context.prior, manifestOwnedPathsOf(verified.value.manifest))
+    : CI_MERGED_TREE_OFF;
   const rendered = await fixRenderHandoverStep(wired, {
     prior: context.prior,
     entries: context.entries,
@@ -3795,6 +3803,7 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
     gate: gate.value,
     proof: proof.value,
     originalBrief: original.value,
+    mergedTreeSection: mergedTree.section,
   });
   if (rendered.status === 'refused') {
     return rendered.result;
@@ -3807,5 +3816,6 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
     recordedHost: briefRead.value.recordedHost,
     briefText: outside?.onlyOutside === true ? outsideOwnedBriefText(rendered.value.briefText) : rendered.value.briefText,
     numberedFixes: rendered.value.numberedFixes,
+    mergedTreeDetail: mergedTree.detail,
   });
 }
