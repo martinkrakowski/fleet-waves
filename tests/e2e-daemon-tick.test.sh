@@ -67,7 +67,7 @@ finish() { replay_cleanup; }
 trap finish EXIT
 trap 'exit 1' INT TERM
 
-NOW=2027-01-01T00:00:00.000Z
+NOW=2099-01-01T00:00:00.000Z
 HEAD_B=1111111111111111111111111111111111111111
 
 # --- helpers over one finished tick ------------------------------------------
