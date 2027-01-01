@@ -575,7 +575,15 @@ export function decideMergeTransition(
     if (candidate === null) {
       return { outcome: 'refused', reason: 'invalid-successor' };
     }
-    const existing = entries.find((other) => isMergeQueueEntryLive(other) && sameMergeQueueIdentity(other, candidate));
+    // The successor search stays keyed by the stored digest: the pass of one
+    // digest never hands its place to an entry of the other, which it does not
+    // read, even though the identity now treats the renamed repository as one.
+    const existing = entries.find(
+      (other) =>
+        isMergeQueueEntryLive(other) &&
+        other.repoDigest === candidate.repoDigest &&
+        sameMergeQueueIdentity(other, candidate),
+    );
     if (existing === undefined) {
       return applied(entries, target, record, candidate, candidate);
     }
