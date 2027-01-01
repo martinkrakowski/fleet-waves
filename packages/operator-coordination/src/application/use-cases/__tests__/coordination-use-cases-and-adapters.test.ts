@@ -2036,6 +2036,25 @@ describe('PublishProjectObservationUseCase', () => {
     ).rejects.toThrow('Not implemented: PublishProjectObservationUseCase');
   });
 
+  it('answers a delivery gap for null, plain text and list inputs and publishes nothing', async () => {
+    const published: ObservationEnvelopeProps[] = [];
+    const adapter = new ObservationPublicationAdapter({
+      publish: (candidate) => {
+        published.push(candidate);
+      },
+    });
+    const useCase = new PublishProjectObservationUseCase({ publicationPort: adapter });
+    const missingFields = {
+      outcome: 'delivery-gap',
+      observationId: '',
+      reason: 'an observation requires observationId, projectId, eventKind and payloadSummary',
+    };
+    for (const input of [null, 'not-an-object', []]) {
+      await expect(useCase.execute(input)).resolves.toEqual(missingFields);
+    }
+    expect(published).toEqual([]);
+  });
+
   it('answers a delivery gap with a fixed reason for each missing or blank observation field and publishes nothing', async () => {
     const published: ObservationEnvelopeProps[] = [];
     const useCase = new PublishProjectObservationUseCase({
