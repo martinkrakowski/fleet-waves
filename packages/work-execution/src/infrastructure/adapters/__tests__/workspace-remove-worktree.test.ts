@@ -226,6 +226,8 @@ const TIED_WHOLE_SECOND_STAT = '1793923199 2026-11-05 23:59:59.000000000 +0000\n
 /** A fine stat answer after `ACTIVITY_ISO`. */
 const NEWER_FINE_STAT = '1793923200 2026-11-06 00:00:00.500000000 +0000\n';
 const INDEX_MARKER = 'rev-parse --git-path index';
+/** The nested-commit probe (it starts with `sh` and answers the removal too). */
+const NESTED_MARKER = 'fleet-nested-commits';
 
 /**
  * The canned answers for a quiet activity re-read: the physical-path questions
@@ -272,6 +274,10 @@ async function removeWith(
   ) => Promise<ArtifactManifestRemovalCheckResult> = sealedCheck(),
 ): Promise<{ result: Awaited<ReturnType<WorkspaceAdapter['removeWorktree']>>; calls: RunCall[] }> {
   const { executor, calls } = fakeExecutor({
+    // The nested-commit probe is asked after the last guard, so a scripted
+    // empty answer (no nested repository) must be matched FIRST: the probe's
+    // text holds `find`, which the walk marker would otherwise read.
+    [NESTED_MARKER]: { stdout: '' },
     [PWD_MARKER]: ({ argv }) => ({ stdout: `${argv[argv.length - 1]}\n` }),
     [PROCESS_MARKER]: { stdout: '' },
     ...canned,
@@ -297,7 +303,19 @@ describe('removeWorktree over a fake executor', () => {
       [REMOVE_MARKER]: { exitCode: 0 },
     });
     expect(result).toEqual({ outcome: 'removed', branchTip: HEAD });
-    expect(calls.map((call) => call.argv)).toEqual([
+    // The nested-commit probe is left out of the compared list by its marker
+    // and asserted separately: exactly once, after the last `test -e` of the
+    // in-progress operations and before the reflog read.
+    const argvs = calls.map((call) => call.argv);
+    const probe = calls.filter((call) => call.argv.includes(NESTED_MARKER));
+    expect(probe).toHaveLength(1);
+    expect(probe[0]!.argv[0]).toBe('sh');
+    expect(probe[0]!.options?.maxBufferBytes).toBe(64 * 1024);
+    const lastOperationProbe = argvs.findIndex((argv) => argv.join(' ').endsWith('BISECT_LOG'));
+    const reflogRead = argvs.findIndex((argv) => argv.includes('reflog'));
+    expect(argvs.indexOf(probe[0]!.argv)).toBe(lastOperationProbe + 1);
+    expect(argvs.indexOf(probe[0]!.argv)).toBeLessThan(reflogRead);
+    expect(calls.filter((call) => !call.argv.includes(NESTED_MARKER)).map((call) => call.argv)).toEqual([
       hardenedRead(CLONE, 'worktree', 'list', '--porcelain'),
       ['sh', '-c', 'cd -- "$1" && pwd -P', 'sh', CLONE],
       ['sh', '-c', 'cd -- "$1" && pwd -P', 'sh', WORKTREE_ROOT],
@@ -346,7 +364,7 @@ describe('removeWorktree over a fake executor', () => {
       ...quietActivityCanned(),
       [REMOVE_MARKER]: { exitCode: 0 },
     });
-    const gitCalls = calls.map((call) => call.argv).filter((argv) => argv.includes('git'));
+    const gitCalls = calls.map((call) => call.argv).filter((argv) => argv.includes('git') && !argv.includes(NESTED_MARKER));
     const reads = gitCalls.filter((argv) => !argv.includes('remove'));
     // list, HEAD, status, index entries, git-dir, reflog, index path, re-list.
     expect(reads).toHaveLength(8);
@@ -414,6 +432,58 @@ describe('removeWorktree over a fake executor', () => {
     });
     expect(result).toEqual({ outcome: 'refused', reason: 'busy' });
     expect(calls.some((call) => call.argv.includes('remove'))).toBe(false);
+  });
+
+  it('keeps a worktree that holds a repository with unpublished commits', async () => {
+    const { result, calls } = await removeWith({
+      [LIST_MARKER]: { stdout: worktreeList() },
+      [HEAD_MARKER]: { stdout: `${HEAD}\n` },
+      [STATUS_MARKER]: { stdout: '' },
+      [GIT_DIR_MARKER]: { stdout: `${WORKTREE}/.git\n` },
+      [TEST_E_MARKER]: { exitCode: 1 },
+      ...quietActivityCanned(),
+      [REMOVE_MARKER]: { exitCode: 0 },
+      [NESTED_MARKER]: { stdout: 'own\n' },
+    });
+    expect(result).toEqual({ outcome: 'refused', reason: 'busy' });
+    expect(calls.some((call) => call.argv.includes('remove'))).toBe(false);
+    // The probe is asked after the in-progress operations, exactly once.
+    expect(calls.filter((call) => call.argv.includes(NESTED_MARKER))).toHaveLength(1);
+  });
+
+  it('answers unknown when the nested search does not answer the removal', async () => {
+    for (const probe of [
+      { exitCode: 2 },
+      { exitCode: 1, stderr: 'lost' },
+      { exitCode: null, error: 'timeout' },
+      { stdout: 'unread\n' },
+      { stdout: 'unfamiliar\n' },
+    ]) {
+      const { result, calls } = await removeWith({
+        [LIST_MARKER]: { stdout: worktreeList() },
+        [HEAD_MARKER]: { stdout: `${HEAD}\n` },
+        [STATUS_MARKER]: { stdout: '' },
+        [GIT_DIR_MARKER]: { stdout: `${WORKTREE}/.git\n` },
+        [TEST_E_MARKER]: { exitCode: 1 },
+        ...quietActivityCanned(),
+        [REMOVE_MARKER]: { exitCode: 0 },
+        [NESTED_MARKER]: probe,
+      });
+      expect(result, JSON.stringify(probe)).toEqual({
+        outcome: 'unknown',
+        reason: 'the nested commit search could not answer',
+      });
+      expect(calls.some((call) => call.argv.includes('remove')), JSON.stringify(probe)).toBe(false);
+    }
+  });
+
+  it('does not ask the nested search when an earlier guard refuses', async () => {
+    const { calls } = await removeWith({
+      [LIST_MARKER]: { stdout: worktreeList() },
+      [HEAD_MARKER]: { stdout: `${HEAD}\n` },
+      [STATUS_MARKER]: { stdout: ' M src/a.ts\n' },
+    });
+    expect(calls.some((call) => call.argv.includes(NESTED_MARKER))).toBe(false);
   });
 
   it('refuses not-a-linked-worktree when the list does not carry the path', async () => {
@@ -1190,7 +1260,7 @@ describe('removeWorktree against real git', () => {
     await git(['worktree', 'add', '-b', branch, worktreePath, head.trim()]);
     // C2': `.lane/` is ignored in managed clones and every real-git test runs
     // with a real sealed manifest on disk.
-    await fs.appendFile(path.join(clonePath, '.git', 'info', 'exclude'), '\n.lane/\n', 'utf8');
+    await fs.appendFile(path.join(clonePath, '.git', 'info', 'exclude'), '\n.lane/\nscratch/\n', 'utf8');
     await fs.mkdir(path.join(worktreePath, '.lane'));
     await fs.writeFile(path.join(worktreePath, '.lane', 'notes.md'), 'notes\n', 'utf8');
     const artifactAdapter = new AttemptArtifactAdapter({ executor: new LocalExecutor() });
@@ -1394,6 +1464,48 @@ describe('removeWorktree against real git', () => {
     // A later write inside the same whole second: whole-second mtimes cannot tell it apart.
     const second = new Date('2030-01-01T00:00:00.750Z');
     await fs.utimes(ignored, second, second);
+    const result = await removeWorktree(s, { expectedLastActivityIso: baseline });
+    expect(result).toEqual({ outcome: 'refused', reason: 'busy' });
+    const listed = await execFileAsync('git', ['worktree', 'list', '--porcelain'], { cwd: s.clonePath });
+    expect(listed.stdout).toContain(s.physicalWorktreePath);
+  });
+
+  /** A nested repository in the ignored `scratch/` folder of the worktree: a clone, optionally with a commit of its own (an empty one, and nothing else in the folder). */
+  async function addNested(s: Awaited<ReturnType<typeof setup>>, commit: boolean): Promise<string> {
+    const nestedPath = path.join(s.worktreePath, 'scratch', 'clone');
+    await execFileAsync('git', ['clone', '-q', s.clonePath, nestedPath]);
+    if (commit) {
+      await execFileAsync(
+        'git',
+        ['-c', 'user.name=Fleet Test', '-c', 'user.email=fleet-test@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'own'],
+        { cwd: nestedPath },
+      );
+    }
+    return nestedPath;
+  }
+
+  it('removes a worktree that holds a clone without commits of its own', async () => {
+    const s = await setup();
+    await addNested(s, false);
+    const result = await removeWorktree(s);
+    expect(result).toEqual({ outcome: 'removed', branchTip: s.head });
+    const listed = await execFileAsync('git', ['worktree', 'list', '--porcelain'], { cwd: s.clonePath });
+    expect(listed.stdout).not.toContain(s.physicalWorktreePath);
+  });
+
+  it('keeps a worktree that holds a repository with unpublished commits', async () => {
+    const s = await setup();
+    await addNested(s, true);
+    const result = await removeWorktree(s);
+    expect(result).toEqual({ outcome: 'refused', reason: 'busy' });
+    const listed = await execFileAsync('git', ['worktree', 'list', '--porcelain'], { cwd: s.clonePath });
+    expect(listed.stdout).toContain(s.physicalWorktreePath);
+  });
+
+  it('refuses the removal when a repository appeared after the inspection', async () => {
+    const s = await setup();
+    const baseline = await lastActivityIso(s);
+    await addNested(s, true);
     const result = await removeWorktree(s, { expectedLastActivityIso: baseline });
     expect(result).toEqual({ outcome: 'refused', reason: 'busy' });
     const listed = await execFileAsync('git', ['worktree', 'list', '--porcelain'], { cwd: s.clonePath });
