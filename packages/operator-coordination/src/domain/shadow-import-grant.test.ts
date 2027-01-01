@@ -8,6 +8,7 @@ import {
   parseShadowImportGrant,
   shadowImportDigestPayload,
 } from './coordination-records.js';
+import { watchedArray } from './__tests__/watched-array.fixtures.js';
 
 const VALID_REPOSITORY = { owner: 'octo', repo: 'hello' } as const;
 const VALID_EXPIRES_AT_ISO = '2026-06-16T00:00:00Z';
@@ -70,10 +71,10 @@ describe('parseShadowImportGrant (GR1a1 hostile inputs)', () => {
   it('refuses an enormous-length sparse array in O(1) without traversal', () => {
     const enormous: unknown[] = [];
     Object.defineProperty(enormous, 'length', { value: 2 ** 32 - 1 });
-    const startedAt = Date.now();
-    const result = parseShadowImportGrant(enormous);
-    expect(result).toEqual({ ok: false, code: 'shadow-import-grant-not-object' });
-    expect(Date.now() - startedAt).toBeLessThan(1000);
+    const { array, traversals } = watchedArray(enormous);
+    expect(parseShadowImportGrant(array)).toEqual({ ok: false, code: 'shadow-import-grant-not-object' });
+    expect(traversals).toEqual([]);
+    expect(parseShadowImportGrant(enormous)).toEqual({ ok: false, code: 'shadow-import-grant-not-object' });
   });
 
   it('refuses a getter on the root without ever running it', () => {

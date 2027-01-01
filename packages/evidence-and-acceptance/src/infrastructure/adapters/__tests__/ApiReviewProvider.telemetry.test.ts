@@ -175,17 +175,22 @@ describe('onTelemetry hook is fire-and-forget and bounded', () => {
   });
 
   it('resolves promptly when the hook never settles', async () => {
+    let hookStarted = false;
     const generate = createSdkApiReviewGenerate(
       reviewOptions(model.baseURL, {
-        onTelemetry: () => new Promise<void>(() => {}),
+        onTelemetry: () => {
+          hookStarted = true;
+          return new Promise<void>(() => {});
+        },
       }),
     );
 
-    const started = Date.now();
     const result = await generate(CALL);
 
     expect(result.object).toEqual(VERDICT);
-    expect(Date.now() - started).toBeLessThan(900);
+    // The review was over before the hook began, so it waited neither for the hook nor for the hook's deadline.
+    expect(hookStarted).toBe(false);
+    await vi.waitFor(() => expect(hookStarted).toBe(true));
   });
 
   it('is unaffected by a hook that throws synchronously', async () => {
