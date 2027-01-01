@@ -187,6 +187,8 @@ describe('GitMirrorReceiptCarryEvidenceAdapter', () => {
     const marker = path.join(f.stateDir, 'started');
     git(f.mirror, 'config', 'merge.mark.driver', `: > '${marker}'; true`);
     if (key !== null) git(f.mirror, 'config', key, 'mark');
+    // Not every git version reads the attributes of HEAD in a bare repository without this setting (2.43 does, 2.56 does not).
+    if (attributes === 'tree') git(f.mirror, 'config', 'attr.tree', 'HEAD');
     if (attributes === 'info') await write(f.mirror, 'info/attributes', '* merge=mark\n');
     expect(await readBothSides(f)).toEqual({
       ok: true, newHeadParents: null, secondParentOnBase: null, mainRangeBaseSha: null,
