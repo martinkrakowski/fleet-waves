@@ -92,9 +92,12 @@ const RERUNNABLE_JOB_CONCLUSIONS: ReadonlySet<string> = new Set(['failure', 'can
 /** The statuses GitHub gives a workflow run; any other one cannot be read as ended or still running. */
 const RUN_STATUSES = ['queued', 'in_progress', 'completed', 'waiting', 'requested', 'pending'] as const;
 
-/** The gate runs of one head, projected to exactly the fields the rerun reads (`repository` from the head repository). */
+/**
+ * The gate runs of one head, projected to exactly the fields the rerun reads. The forge answers a renamed repository
+ * under its old name too, but always names it by the new one, so a fork is told by the run's own two repositories.
+ */
 const GATE_RUNS_JQ =
-  '{total: .total_count, runs: [.workflow_runs[] | {id, run_attempt, status, conclusion, head_sha, event, path, repository: .head_repository.full_name}]}';
+  '{total: .total_count, runs: [.workflow_runs[] | {id, run_attempt, status, conclusion, head_sha, event, path, head_repository: .head_repository.full_name, base_repository: .repository.full_name}]}';
 /** The jobs of a gate run's latest attempt, projected to exactly the fields the rerun reads. */
 const GATE_JOBS_JQ = '{total: .total_count, jobs: [.jobs[] | {name, conclusion, head_sha}]}';
 
@@ -119,7 +122,8 @@ const RERUN_GATE_RUNS = createCodec(
             head_sha: { kind: 'string', maxLength: 64, pattern: '^[0-9a-f]{40}$' },
             event: { kind: 'string', maxLength: 32 },
             path: { kind: 'string', maxLength: 300 },
-            repository: { kind: 'string', maxLength: 300 },
+            head_repository: { kind: 'string', maxLength: 300 },
+            base_repository: { kind: 'string', maxLength: 300 },
           },
         },
       },
@@ -312,10 +316,10 @@ function safeParse(text: string): unknown {
 }
 
 /**
- * The pull request runs of this workflow, head and repository, or null when the list is unreadable or incomplete,
+ * The pull request runs of this workflow and head, without a fork's, or null when the list is unreadable or incomplete,
  * or holds an ended run without a conclusion.
  */
-function rerunRunsOf(stdout: string, headSha: string, repository: string): readonly RerunRunFact[] | null {
+function rerunRunsOf(stdout: string, headSha: string): readonly RerunRunFact[] | null {
   if (Buffer.byteLength(stdout, 'utf8') > MAX_STDOUT_BYTES) {
     return null;
   }
@@ -329,7 +333,7 @@ function rerunRunsOf(stdout: string, headSha: string, repository: string): reado
     if (completed && run.conclusion === null) {
       return null;
     }
-    if (run.head_sha !== headSha || run.event !== 'pull_request' || run.path !== RERUN_WORKFLOW_PATH || run.repository !== repository) {
+    if (run.head_sha !== headSha || run.event !== 'pull_request' || run.path !== RERUN_WORKFLOW_PATH || run.head_repository !== run.base_repository) {
       continue;
     }
     runs.push({ id: run.id, attempt: run.run_attempt, completed });
@@ -1181,7 +1185,7 @@ async function rerunRunsAt(gh: GhApiRead, repository: string, headSha: string): 
   const text = await gh(
     [`repos/${repository}/actions/workflows/gate.yml/runs?head_sha=${headSha}&event=pull_request&per_page=${PAGE_SIZE}`, '--jq', GATE_RUNS_JQ],
   );
-  return text === null ? null : rerunRunsOf(text, headSha, repository);
+  return text === null ? null : rerunRunsOf(text, headSha);
 }
 
 /** Whether the forge took the POST; a throw counts as refused, because the request may still have arrived. */

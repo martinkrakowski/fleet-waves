@@ -131,28 +131,23 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted accept + park over
     expect((await fs.readFile(current.ghArgvLog, 'utf8'))).not.toContain('pr merge');
   }, TEST_TIMEOUT_MS);
 
-  it('scenario 7 (KS7b): a queue drop for a conflict with a round left sends the run to fixing', async () => {
+  it('scenario 7 (KS7b): a queue drop for a conflict parks the run from merging', async () => {
     const current = await startFixture({ committingLane: true, autoMerge: true });
     const startResult = await current.start(1);
     expect(startResult.code).toBe(0);
 
     await driveUntil(current, HAPPY_PATH_PASS_BUDGET, 'the merge hand-off', async () => (await enqueueIntentOf(current)) !== null);
     await current.settleQueueEntry({ state: 'dropped', reason: 'conflict' });
-    await driveUntil(current, HAPPY_PATH_PASS_BUDGET, 'the run entering fixing', async () =>
-      (await conductStatesOf(current)).includes('fixing'),
+    await driveUntil(current, HAPPY_PATH_PASS_BUDGET, 'the run parking from merging', async () =>
+      ((await runRecordOf(current))?.parked ?? null) !== null,
     );
 
     const journal = await journalOf(current);
     const dropped = journal.filter((entry) => entry.kind === 'result' && entry.reasonCode === 'merge-dropped');
     expect(dropped).toHaveLength(1);
     expect(dropped[0]).toMatchObject({ outcome: 'completed', detail: 'conflict' });
+    expect((await runRecordOf(current))!.parked).toMatchObject({ reason: 'branch-behind', parkedFrom: 'merging' });
+    expect(await conductStatesOf(current)).not.toContain('fixing');
     expect(await conductStatesOf(current)).not.toContain('merged');
-    // The fix round is the run's own business from here: this fixture's reviews passed, so there
-    // are no findings to hand over and the fix prepare itself may refuse (KF-9, scenario 4). Any
-    // park therefore comes from `fixing`, never from the merge.
-    const parked = (await runRecordOf(current))!.parked;
-    if (parked !== null) {
-      expect(parked.parkedFrom).toBe('fixing');
-    }
   }, TEST_TIMEOUT_MS);
 });

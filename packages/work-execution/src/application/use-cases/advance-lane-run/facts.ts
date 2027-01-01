@@ -25,6 +25,7 @@ import {
   laneRunPushRetry,
   laneRunFixRoundGateDriven,
   laneRunMergeEnqueueFact,
+  laneRunMergeEnqueueRetryOf,
   laneRunPremergePost,
   laneRunPrepareRefusedAtRound,
   laneRunRecordedSeatAdvance,
@@ -688,6 +689,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     premergeCarry: carryRead.carry,
     premergeCarryRefused: carryRead.refused,
     mergeEnqueue: laneRunMergeEnqueueFact(entries, record.runId, record.round, head12),
+    mergeEnqueueRetry: laneRunMergeEnqueueRetryOf(entries, record.runId, record.round, head12),
     acceptance: acceptance.acceptance,
     acceptanceRetry: acceptance.acceptanceRetry,
     acceptanceRejection: acceptance.acceptanceRejection,
@@ -706,6 +708,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
   };
   return {
     facts, deadlineUnknown, latestAttempt: latest, attemptRecords, freeSeatBar, restingSeatIds, inexpressibleSeatIds, turnedOffReviewSeats,
+    ...(acceptance.ciRerunRefusal === undefined ? {} : { ciRerunRefusal: acceptance.ciRerunRefusal }),
   };
 }
 
@@ -949,6 +952,7 @@ export function refreshGatheredJournalFacts(
           : head12Of(gathered.facts.premergeCarry.toHeadSha),
       ),
       mergeEnqueue: laneRunMergeEnqueueFact(entries, record.runId, record.round, head12),
+      mergeEnqueueRetry: laneRunMergeEnqueueRetryOf(entries, record.runId, record.round, head12),
       ...pushRetryFactOf(entries, record.runId, state, attempt, head12),
       ciFailureRecorded: laneRunCiFailureRecorded(entries, record.runId, record.round, head12),
       ...ciFixFactsOf(record, state, entries),

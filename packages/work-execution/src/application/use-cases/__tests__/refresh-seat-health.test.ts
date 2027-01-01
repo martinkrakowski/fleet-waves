@@ -120,6 +120,19 @@ describe('RefreshSeatHealthUseCase', () => {
     expect(run.save.mock.calls).toEqual([[REVISION, { marks: [kept, added], cleared }]]);
   });
 
+  it('counts a lane that ended on a billing refusal', async () => {
+    const run = setUp({
+      entries: [
+        refusal('one', 20, { action: 'collect', status: 'completed', detail: 'usage read', stopReason: 'payment' }),
+        refusal('two', 5, { action: 'collect', status: 'completed', detail: 'usage read', stopReason: 'payment' }),
+      ],
+    });
+    expect(await run.refresh()).toEqual({ outcome: 'marked', added: [KEY] });
+    expect(run.save.mock.calls[0]![1].marks).toEqual([
+      { key: KEY, markedAtIso: NOW, code: 'provider-billing', lastProbeAtIso: null },
+    ]);
+  });
+
   it.each<[string, readonly ActionJournalEntryRecord[]]>([
     ['one refusal', [refusal('one', 5)]],
     ['a refusal before the window', [refusal('one', 31), refusal('two', 5)]],
@@ -127,6 +140,8 @@ describe('RefreshSeatHealthUseCase', () => {
     ['a rate limit', [refusal('one', 6, { detail: 'rate-limit' }), refusal('two', 5)]],
     ['a detail that only contains a code', [refusal('one', 6, { detail: 'provider-billing: text' }), refusal('two', 5)]],
     ['another action', [refusal('one', 6, { action: 'collect' }), refusal('two', 5)]],
+    ['a collection without a stop reason', [refusal('one', 6, { action: 'collect', status: 'completed' }), refusal('two', 5)]],
+    ['a collection with another stop reason', [refusal('one', 6, { action: 'collect', status: 'completed', stopReason: 'rate-limited' }), refusal('two', 5)]],
     ['another status', [refusal('one', 6, { status: 'completed' }), refusal('two', 5)]],
   ])('does not count %s towards a mark', async (_, entries) => {
     const run = setUp({ entries });
@@ -214,6 +229,29 @@ describe('RefreshSeatHealthUseCase', () => {
     }
     const missing = setUp({ entries: twoRefusals, attempts: [attempt('two')] });
     expect(await missing.refresh()).toEqual({ outcome: 'unchanged', added: [] });
+  });
+
+  it('counts a repeated collection of one payment attempt only once', async () => {
+    const collected = (attemptId: string, minutes: number) =>
+      refusal(attemptId, minutes, { action: 'collect', status: 'completed', detail: 'usage read', stopReason: 'payment' });
+    for (const entries of [
+      [collected('one', 20), collected('one', 15)],
+      // The refused start of the same attempt is no second refusal either.
+      [refusal('one', 25), collected('one', 20)],
+      // The repeat of a refusal from before the window does not make it a new one.
+      [collected('one', 40), collected('one', 6), collected('two', 5)],
+    ]) {
+      const run = setUp({ entries });
+      expect(await run.refresh()).toEqual({ outcome: 'unchanged', added: [] });
+      expect(run.save).not.toHaveBeenCalled();
+    }
+    const other = setUp({ entries: [collected('one', 20), collected('one', 15), collected('two', 5)] });
+    expect(await other.refresh()).toEqual({ outcome: 'marked', added: [KEY] });
+  });
+
+  it('takes an attempt that no longer exists as a known absence, not as a failed read', async () => {
+    const run = setUp({ entries: twoRefusals, attempts: [] });
+    expect(await run.refresh()).toEqual({ outcome: 'unchanged', added: [] });
   });
 
   it('marks nothing when the time of the call cannot be read', async () => {

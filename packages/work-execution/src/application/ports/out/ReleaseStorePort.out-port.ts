@@ -55,6 +55,16 @@ export type ReleaseFilesInspection =
   | { readonly outcome: 'not-found' }
   | { readonly outcome: 'unreadable' };
 
+export type ReleaseCurrentChange = {
+  readonly sha: string;
+  readonly startedAtIso: string;
+  readonly finishedAtIso: string | null;
+};
+
+export type ReleaseCurrentChangesResult =
+  | { readonly outcome: 'read'; readonly current: string | null; readonly changes: readonly ReleaseCurrentChange[] }
+  | { readonly outcome: 'unreadable' };
+
 /** A fresh staging directory created by this `prepare` call; the paths stay inside the application. */
 export type ReleaseStagingResult =
   | {
@@ -154,6 +164,12 @@ export interface ReleaseStorePort {
      */
     readonly fence?: () => Promise<boolean>;
   }): Promise<ReleaseOrphanCurrentTempsResult>;
+  /**
+   * The finished and open swaps and rollbacks of this root, with `current`.
+   * An open change has no finish. One file that cannot be judged, or a store
+   * that keeps moving during the read, is `unreadable`, never a shorter list.
+   */
+  listCurrentChanges?(input: { readonly root: string }): Promise<ReleaseCurrentChangesResult>;
   /**
    * CO14 round 5: begin one release operation for (action, sha) under this
    * root. The durable intent carries a unique operation id that is NOT derivable

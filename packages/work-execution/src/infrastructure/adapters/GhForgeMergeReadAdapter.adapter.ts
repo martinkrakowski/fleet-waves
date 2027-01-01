@@ -18,10 +18,13 @@ import type { GhInvocationResult } from './ForgeActionAdapter.adapter.js';
 import { parseMergeStateStatus } from './ForgeReadAdapter.adapter.js';
 import { isValidRepositorySegment } from './gh-repository-ref.js';
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
+import type { MergeCheckConclusion } from '../../domain/merge-rule-checks.js';
 import type {
   ForgeMergeReadPort,
   ForgeMergeState,
+  ForgeMergeStateDetail,
   ForgePrState,
+  MergeCheckSnapshot,
   MergeContextSnapshot,
   ReadForgeMergeRequest,
   ReadForgeMergeResult,
@@ -92,6 +95,40 @@ const MERGE_READ_QUERY = `
   }
 `;
 
+/** The same query plus the start of a check run, only for a caller who asks for every check. */
+const MERGE_READ_ALL_CHECKS_QUERY = MERGE_READ_QUERY.replace('completedAt\n', 'completedAt\n                startedAt\n');
+
+// Maps, not objects: a word of the forge such as `constructor` must find nothing.
+const MERGE_STATE_DETAILS: ReadonlyMap<unknown, ForgeMergeStateDetail> = new Map([
+  ['CLEAN', 'clean'],
+  ['HAS_HOOKS', 'clean'],
+  ['BEHIND', 'behind'],
+  ['BLOCKED', 'blocked'],
+  ['DRAFT', 'blocked'],
+  ['DIRTY', 'dirty'],
+  ['UNSTABLE', 'unstable'],
+]);
+
+const CHECK_RUN_CONCLUSIONS: ReadonlyMap<unknown, MergeCheckConclusion> = new Map([
+  ['SUCCESS', 'success'],
+  ['FAILURE', 'failure'],
+  ['STARTUP_FAILURE', 'failure'],
+  ['CANCELLED', 'cancelled'],
+  ['SKIPPED', 'skipped'],
+  ['TIMED_OUT', 'timed-out'],
+  ['ACTION_REQUIRED', 'action-required'],
+  ['NEUTRAL', 'neutral'],
+  ['STALE', 'stale'],
+]);
+
+const STATUS_CONCLUSIONS: ReadonlyMap<unknown, MergeCheckConclusion> = new Map([
+  ['SUCCESS', 'success'],
+  ['FAILURE', 'failure'],
+  ['ERROR', 'failure'],
+  ['PENDING', 'pending'],
+  ['EXPECTED', 'pending'],
+]);
+
 /** One context node normalized from a rollup page. */
 export interface MergeContextNode {
   readonly name: string;
@@ -107,6 +144,8 @@ export type MergeContextsPageResult =
       readonly nodes: readonly MergeContextNode[];
       readonly hasNextPage: boolean;
       readonly endCursor: string | null;
+      /** Every check of the page, only when asked for. */
+      readonly checks?: readonly MergeCheckSnapshot[];
     }
   | { readonly kind: 'unreadable' }
   | { readonly kind: 'unknown'; readonly reason: string };
@@ -122,7 +161,7 @@ export type MergeThreadsPageResult =
   | { readonly kind: 'unknown'; readonly reason: string };
 
 export type MergePrMetaResult =
-  | { readonly kind: 'ok'; readonly prState: ForgePrState; readonly liveHeadSha: string; readonly mergeState: ForgeMergeState; readonly baseRef: string; readonly mergedAtIso: string | null; readonly mergeCommitOid: string | null }
+  | { readonly kind: 'ok'; readonly prState: ForgePrState; readonly liveHeadSha: string; readonly mergeState: ForgeMergeState; readonly mergeStateDetail?: ForgeMergeStateDetail; readonly baseRef: string; readonly mergedAtIso: string | null; readonly mergeCommitOid: string | null }
   | { readonly kind: 'unreadable' }
   | { readonly kind: 'unknown'; readonly reason: string };
 
@@ -130,6 +169,7 @@ interface MergePrMetaPayload {
   readonly prState: ForgePrState;
   readonly liveHeadSha: string;
   readonly mergeState: ForgeMergeState;
+  readonly mergeStateDetail?: ForgeMergeStateDetail;
   readonly baseRef: string;
   readonly mergedAtIso: string | null;
   readonly mergeCommitOid: string | null;
@@ -259,8 +299,41 @@ function normalizeContextNode(node: unknown): MergeContextNode | null {
   return { name, state, creatorLogin, createdAtIso };
 }
 
+/**
+ * The check behind a node that `normalizeContextNode` accepted. A run that has
+ * not ended has no conclusion yet, so only a completed run needs the field.
+ */
+function readCheck(node: unknown, name: string): MergeCheckSnapshot | null {
+  if (!isRecord(node)) {
+    return null;
+  }
+  if (node.__typename === 'StatusContext') {
+    return {
+      name,
+      conclusion: STATUS_CONCLUSIONS.get(node.state) ?? 'other',
+      startedAtIso: parseCreatedAtIso(node.createdAt),
+    };
+  }
+  const { status, conclusion } = node;
+  if (typeof status !== 'string' || status.length === 0) {
+    return null;
+  }
+  const isCompleted = status === 'COMPLETED';
+  const isNotYetThere = conclusion === undefined && !isCompleted;
+  if (typeof conclusion !== 'string' && conclusion !== null && !isNotYetThere) {
+    return null;
+  }
+  // The forge gives a run that still waits for a runner the time it was queued: that is no start.
+  const hasStarted = isCompleted || status === 'IN_PROGRESS';
+  return {
+    name,
+    conclusion: isCompleted ? (CHECK_RUN_CONCLUSIONS.get(conclusion) ?? 'other') : 'pending',
+    startedAtIso: hasStarted ? parseCreatedAtIso(node.startedAt) : null,
+  };
+}
+
 /** Pure parse of one page's contexts connection (`statusCheckRollup.contexts`). */
-export function parseMergeContextsPage(stdout: string): MergeContextsPageResult {
+export function parseMergeContextsPage(stdout: string, withAllChecks = false): MergeContextsPageResult {
   const pullRequest = readPullRequest(stdout);
   if (pullRequest === undefined) {
     return { kind: 'unreadable' };
@@ -271,7 +344,7 @@ export function parseMergeContextsPage(stdout: string): MergeContextsPageResult 
   }
   const contexts = rollup === null ? null : (rollup as Record<string, unknown>).contexts;
   if (contexts === null) {
-    return { kind: 'page', nodes: [], hasNextPage: false, endCursor: null };
+    return { kind: 'page', nodes: [], hasNextPage: false, endCursor: null, ...(withAllChecks ? { checks: [] } : {}) };
   }
   if (!isRecord(contexts)) {
     return { kind: 'unreadable' };
@@ -288,14 +361,28 @@ export function parseMergeContextsPage(stdout: string): MergeContextsPageResult 
     return { kind: 'unreadable' };
   }
   const nodes: MergeContextNode[] = [];
+  const checks: MergeCheckSnapshot[] = [];
   for (const raw of rawNodes) {
     const node = normalizeContextNode(raw);
     if (node === null) {
       return { kind: 'unknown', reason: 'a context node is malformed' };
     }
     nodes.push(node);
+    if (withAllChecks) {
+      const check = readCheck(raw, node.name);
+      if (check === null) {
+        return { kind: 'unknown', reason: 'a context node is malformed' };
+      }
+      checks.push(check);
+    }
   }
-  return { kind: 'page', nodes, hasNextPage: pageInfo.hasNextPage, endCursor: pageInfo.endCursor };
+  return {
+    kind: 'page',
+    nodes,
+    hasNextPage: pageInfo.hasNextPage,
+    endCursor: pageInfo.endCursor,
+    ...(withAllChecks ? { checks } : {}),
+  };
 }
 
 /** Pure parse of one page's review threads connection (`reviewThreads`). */
@@ -336,7 +423,7 @@ export function parseReviewThreadsPage(stdout: string): MergeThreadsPageResult {
 }
 
 /** Pure parse of the PR-level meta (`state`, `headRefOid`, `mergeStateStatus`, `baseRefName`). */
-export function parseMergePrMeta(stdout: string): MergePrMetaResult {
+export function parseMergePrMeta(stdout: string, withDetail = false): MergePrMetaResult {
   const pullRequest = readPullRequest(stdout);
   if (pullRequest === undefined) {
     return { kind: 'unreadable' };
@@ -372,7 +459,10 @@ export function parseMergePrMeta(stdout: string): MergePrMetaResult {
     isRecord(mergeCommit) && typeof mergeCommit.oid === 'string' && HEX_40.test(mergeCommit.oid)
       ? mergeCommit.oid
       : null;
-  return { kind: 'ok', prState, liveHeadSha: headRefOid, mergeState, baseRef, mergedAtIso, mergeCommitOid };
+  const detail = withDetail
+    ? { mergeStateDetail: MERGE_STATE_DETAILS.get(pullRequest.mergeStateStatus) ?? ('unknown' as const) }
+    : {};
+  return { kind: 'ok', prState, liveHeadSha: headRefOid, mergeState, ...detail, baseRef, mergedAtIso, mergeCommitOid };
 }
 
 function guardRequest(
@@ -392,6 +482,7 @@ function guardRequest(
 }
 
 interface ContextsPaginationState {
+  readonly checks: MergeCheckSnapshot[];
   hasNext: boolean;
   cursor: string | null;
   firstPage: string | null;
@@ -436,7 +527,7 @@ function applyRefusal(result: Exclude<PageApplyResult, 'ok'>): ReadForgeMergeRes
 }
 
 function contextsPageSignature(page: MergeContextsPageResult & { kind: 'page' }): string {
-  return JSON.stringify([page.nodes, page.hasNextPage, page.endCursor]);
+  return JSON.stringify([page.nodes, page.hasNextPage, page.endCursor, page.checks]);
 }
 
 function threadsPageSignature(page: MergeThreadsPageResult & { kind: 'page' }): string {
@@ -513,6 +604,7 @@ function applyContextsPage(
   for (const node of page.nodes) {
     contextsByName.set(node.name, combineContextNodes(contextsByName.get(node.name), node));
   }
+  state.checks.push(...(page.checks ?? []));
   state.hasNext = page.hasNextPage;
   state.cursor = next.cursor;
   return 'ok';
@@ -620,6 +712,7 @@ export class GhForgeMergeReadAdapter implements ForgeMergeReadPort {
 
     const contextsByName = new Map<string, MergeContextNode>();
     const contexts: ContextsPaginationState = {
+      checks: [],
       hasNext: true,
       cursor: null,
       firstPage: null,
@@ -674,6 +767,9 @@ export class GhForgeMergeReadAdapter implements ForgeMergeReadPort {
       prState: meta.prState,
       liveHeadSha: meta.liveHeadSha,
       mergeState: meta.mergeState,
+      ...(meta.mergeStateDetail === undefined
+        ? {}
+        : { mergeStateDetail: meta.mergeStateDetail, allChecks: contexts.checks }),
       baseRef: meta.baseRef,
       mergedAtIso: meta.mergedAtIso,
       mergeCommitOid: meta.mergeCommitOid,
@@ -709,13 +805,13 @@ export class GhForgeMergeReadAdapter implements ForgeMergeReadPort {
     if (Buffer.byteLength(gh.stdout, 'utf8') > GRAPHQL_MAX_STDOUT_BYTES) {
       return { kind: 'unavailable', code: 'forge-error', reason: 'gh api graphql output too large' };
     }
-    const meta = parseMergePrMeta(gh.stdout);
+    const meta = parseMergePrMeta(gh.stdout, request.withAllChecks);
     if (meta.kind !== 'ok') {
       return meta.kind === 'unreadable'
         ? { kind: 'unavailable', code: 'unreadable', reason: 'gh api graphql returned an unreadable answer' }
         : { kind: 'unavailable', code: 'unknown', reason: meta.reason };
     }
-    const contexts = parseMergeContextsPage(gh.stdout);
+    const contexts = parseMergeContextsPage(gh.stdout, request.withAllChecks);
     if (contexts.kind !== 'page') {
       return contexts.kind === 'unreadable'
         ? { kind: 'unavailable', code: 'unreadable', reason: 'gh api graphql returned an unreadable contexts page' }
@@ -750,7 +846,7 @@ export class GhForgeMergeReadAdapter implements ForgeMergeReadPort {
       'api',
       'graphql',
       '-f',
-      `query=${MERGE_READ_QUERY}`,
+      `query=${request.withAllChecks === true ? MERGE_READ_ALL_CHECKS_QUERY : MERGE_READ_QUERY}`,
       '-f',
       `owner=${request.repository.owner}`,
       '-f',
