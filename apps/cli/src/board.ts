@@ -1,6 +1,6 @@
 /**
- * The `board` command: the read-only work board over the composed
- * `ReadWorkBoardUseCase`. It decodes its flags once at the boundary, calls the
+ * The `board` command group: the read-only work board, and one lane card of
+ * it, over the composed `ReadWorkBoardUseCase`. It decodes its flags once at the boundary, calls the
  * use case once and prints the typed result. It performs no write and never
  * calls a forge: stored forge observations reach the board through the
  * read-only observation store. Every source that could not be read is named,
@@ -18,6 +18,7 @@ import {
   type BoardOwnerEntry,
   type ReadWorkBoardPort,
   type SourceReading,
+  type WaitGuard,
   type WorkBoard,
 } from '@fleet/work-execution';
 
@@ -26,10 +27,12 @@ import type { CliIo } from './index.js';
 import { CliUsageError } from './commands/payload.js';
 
 const BOARD_HELP = `Usage: fleet-v2 board [--project <id>] [--column done|in-flight|queued|waiting] [--plan <id>] [--package <name>] [--tier 0|1|2] [--since <iso>] [--json]
+       fleet-v2 board lane <ref> [--json]
 
 The read-only work board: one line per source reading, then the four columns
 (Done, Waiting, In flight, Queued). Stored forge observations are printed with
 the other sources; the command writes nothing and never calls a forge.
+'board lane' prints one lane card with its waits-on lines.
 
   --project <id>    only this project's board
   --column <name>   only lanes in done, in-flight, queued or waiting
@@ -38,8 +41,9 @@ the other sources; the command writes nothing and never calls a forge.
   --tier <n>        only lanes of tier 0, 1 or 2
   --since <iso>     show Done merges at or after this zoned ISO instant
   --json            print one JSON line
+  lane <ref>        one lane by full key, wo:<id>, unique label or plan/label
 
-Exit codes: 0 read, 1 refused or a source not read, 2 usage error.`;
+Exit codes: 0 read, 1 refused, unknown lane or a source not read, 2 usage error.`;
 
 const MAX_VALUE_BYTES = 256;
 const RESERVED_VALUES: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
@@ -73,7 +77,10 @@ interface DecodedArguments {
   readonly values: ReadonlyMap<string, string>;
 }
 
-function decodeArguments(argv: readonly string[]): DecodedArguments {
+/** The one positional of `board lane`, kept beside the flag values. */
+const LANE_REF = 'the lane reference';
+
+function decodeArguments(argv: readonly string[], command: 'board' | 'lane'): DecodedArguments {
   const switches = new Set<string>();
   const values = new Map<string, string>();
   for (let index = 0; index < argv.length; index += 1) {
@@ -81,6 +88,11 @@ function decodeArguments(argv: readonly string[]): DecodedArguments {
     if (token === '--json' || token === '--help' || token === '-h') {
       if (switches.has(token)) usageError(`${token} is given twice`);
       switches.add(token);
+      continue;
+    }
+    if (command === 'lane') {
+      if (token.startsWith('-') || values.has(LANE_REF)) usageError('unknown option or extra argument');
+      values.set(LANE_REF, checkedValue(LANE_REF, token));
       continue;
     }
     const equals = token.indexOf('=');
@@ -184,6 +196,24 @@ function ownerLine(entry: BoardOwnerEntry): string {
     `since ${printable(entry.sinceIso)}`,
     ...(entry.gatesLanes.length === 0 ? [] : [`gates ${printableList(entry.gatesLanes)}`]),
   ].join('  ');
+}
+
+function guardLine(guard: WaitGuard): string {
+  return [
+    `    ${printable(guard.reason)}`,
+    printable(guard.state),
+    printable(guard.clearedByText),
+    ...(guard.unreadBeside.length === 0 ? [] : [`not read beside: ${printableList(guard.unreadBeside)}`]),
+  ].join('  ');
+}
+
+/** One card with its waits; a source that could not be read is named, since it makes the exit code 1. */
+function laneText(card: BoardLaneCard, sources: readonly SourceReading[]): string {
+  const waits =
+    card.waitsOn.length === 0
+      ? ['  waits on: none']
+      : [`  waits on (${card.waitsOn.length}):`, ...card.waitsOn.map(guardLine)];
+  return [cardLine(card), ...waits, ...sources.filter(isUnread).map(sourceLine)].join('\n');
 }
 
 const ownerKey = (entry: { readonly origin: string; readonly id: string }): string =>
@@ -300,6 +330,16 @@ const isReading = (value: unknown): boolean =>
       (reading['reason'] === undefined || isText(reading['reason'])),
   );
 
+const isGuard = (value: unknown): boolean =>
+  isRecordWith(
+    value,
+    (guard) =>
+      isText(guard['reason']) &&
+      isText(guard['state']) &&
+      isText(guard['clearedByText']) &&
+      isListOf(guard['unreadBeside'], isText),
+  );
+
 const isCard = (value: unknown): boolean =>
   isRecordWith(
     value,
@@ -310,7 +350,9 @@ const isCard = (value: unknown): boolean =>
       isText(card['placement']) &&
       (card['tier'] === null || [0, 1, 2].includes(card['tier'] as number)) &&
       isListOf(card['packages'], isText) &&
+      isListOf(card['workOrderIds'], isText) &&
       isTextOrNull(card['stepText']) &&
+      isListOf(card['waitsOn'], isGuard) &&
       isText(card['summary']),
   );
 
@@ -420,12 +462,54 @@ function printRefusal(refusal: Refusal, json: boolean, io: CliIo): number {
   return 1;
 }
 
+function isUnread(reading: SourceReading): boolean {
+  return reading.status === 'not-read' && reading.reason !== 'not-configured';
+}
+
 /** Judged on the whole read, so a filter never hides a source that could not be read. */
 function exitCodeOf(board: WorkBoard): number {
-  const unread = board.sources.some(
-    (reading) => reading.status === 'not-read' && reading.reason !== 'not-configured',
-  );
-  return unread ? 1 : 0;
+  return board.sources.some(isUnread) ? 1 : 0;
+}
+
+const LANE_NOT_FOUND = { code: 'lane-not-found', reason: 'the lane is not on the board' } as const;
+const LANE_AMBIGUOUS = {
+  code: 'lane-ambiguous',
+  reason: 'the lane reference matches more than one lane',
+} as const;
+
+/** The lanes of the first reading of `ref` that matches any: the full key, `wo:<id>`, a label, `plan/label`. */
+function lanesNamed(lanes: readonly BoardLaneCard[], ref: string): readonly BoardLaneCard[] {
+  const readings: readonly ((card: BoardLaneCard) => boolean)[] = [
+    (card) => card.key === ref,
+    (card) => ref.startsWith('wo:') && card.workOrderIds.includes(ref.slice('wo:'.length)),
+    (card) => card.label === ref,
+    (card) => card.planId !== null && `${card.planId}/${card.label}` === ref,
+  ];
+  for (const matches of readings) {
+    const named = lanes.filter(matches);
+    if (named.length > 0) return named;
+  }
+  return [];
+}
+
+async function printLane(
+  { json, values }: DecodedArguments,
+  io: CliIo,
+  openRuntime: () => FleetCliRuntime | null,
+): Promise<number> {
+  const ref = values.get(LANE_REF);
+  if (ref === undefined) usageError('lane requires a lane reference');
+  const runtime = openRuntime();
+  if (runtime === null) return 2;
+  const read = await readBoard(runtime, {});
+  if (!read.ok) return printRefusal(read.refusal, json, io);
+  const { lanes, readAtIso, sources } = read.board;
+  const [card, ...others] = lanesNamed(lanes, ref);
+  if (card === undefined) return printRefusal(LANE_NOT_FOUND, json, io);
+  if (others.length > 0) return printRefusal(LANE_AMBIGUOUS, json, io);
+  const text = json ? JSON.stringify({ outcome: 'read', card, readAtIso, sources }) : laneText(card, sources);
+  io.stdout(`${text}\n`);
+  return exitCodeOf(read.board);
 }
 
 export async function boardCommand(
@@ -433,11 +517,17 @@ export async function boardCommand(
   io: CliIo,
   openRuntime: () => FleetCliRuntime | null,
 ): Promise<number> {
-  const decoded = decodeArguments(argv.length === 1 && argv[0] === 'help' ? ['--help'] : argv);
+  const lane = argv[0] === 'lane';
+  const rest = lane ? argv.slice(1) : argv;
+  const decoded = decodeArguments(
+    rest.length === 1 && rest[0] === 'help' ? ['--help'] : rest,
+    lane ? 'lane' : 'board',
+  );
   if (decoded.help) {
     io.stdout(`${BOARD_HELP}\n`);
     return 0;
   }
+  if (lane) return printLane(decoded, io, openRuntime);
   const filters = decodeFilters(decoded.values);
   const selection = decodeSelection(decoded.values);
   // Opened only now, so help and usage errors touch no installation and no state.
