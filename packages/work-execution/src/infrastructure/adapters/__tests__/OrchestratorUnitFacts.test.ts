@@ -1017,10 +1017,10 @@ describe('readUnitFacts', () => {
     });
     expect(facts.units[0]!.briefFiles).toBe(true);
     expect(facts.units[1]!.briefFiles).toBe(true);
-    expect(facts.units[0]!.approvedOrder).toBe(null);
-    expect(facts.units[0]!.pathsFree).toBe(null);
-    expect(facts.units[1]!.approvedOrder).toBe(null);
-    expect(facts.units[1]!.pathsFree).toBe(null);
+    expect(facts.units[0]!.approvedOrder).toBeNull();
+    expect(facts.units[0]!.pathsFree).toBeNull();
+    expect(facts.units[1]!.approvedOrder).toBeNull();
+    expect(facts.units[1]!.pathsFree).toBeNull();
   });
 
   it('reads malformed approved orders as unknown facts', async () => {
