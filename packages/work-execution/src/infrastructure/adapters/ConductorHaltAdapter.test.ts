@@ -3,9 +3,9 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { isConductorHalted, readConductorHaltRecord } from '../../domain/conductor-halt.js';
+import { MAX_HALT_HISTORY_ENTRIES, isConductorHalted, readConductorHaltRecord } from '../../domain/conductor-halt.js';
 import { ConductorHaltAdapter } from './ConductorHaltAdapter.adapter.js';
-import { ReadOnlyStateStoreError } from './file-store.js';
+import { FileLockTimeoutError, ReadOnlyStateStoreError } from './file-store.js';
 
 const NOW = '2026-10-27T10:00:00.000Z';
 const HALTED_RECORD = { version: 1, halted: true, changedAtIso: NOW };
@@ -484,5 +484,240 @@ describe('ConductorHaltAdapter compare-and-lift over one state directory', () =>
         expect(final.state).toBe('halted');
       }
     }
+  });
+});
+
+describe('ConductorHaltAdapter and the changes of the marker beside it', () => {
+  const LATER = '2026-10-27T10:30:00.000Z';
+  const AFTER = '2026-10-27T11:00:00.000Z';
+  const LIFTED_RECORD = { version: 1, halted: false, changedAtIso: LATER };
+  const CREDIT_RECORD = { version: 1, halted: true, changedAtIso: AFTER };
+  /** The bytes of a marker with one record: the marker keeps exactly these. */
+  const MARKER_BYTES = `[
+  {
+    "version": 1,
+    "halted": true,
+    "changedAtIso": "2026-10-27T10:00:00.000Z"
+  }
+]
+`;
+  let tempDir: string;
+
+  beforeEach(async () => {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-conductor-halt-history-'));
+  });
+
+  afterEach(async () => {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  const markerPath = (): string => path.join(tempDir, 'conductor-halt.json');
+  const historyPath = (): string => path.join(tempDir, 'conductor-halt-history.json');
+
+  it('appends every change of the marker on disk and in memory', async () => {
+    for (const adapter of [new ConductorHaltAdapter({ stateDir: tempDir }), new ConductorHaltAdapter()]) {
+      expect(await adapter.set({ halted: true, nowIso: NOW })).toEqual({ outcome: 'changed', record: HALTED_RECORD });
+      expect(await adapter.readHistory()).toEqual({ outcome: 'read', records: [HALTED_RECORD] });
+      expect(await adapter.liftIfChangedAt({ expectedChangedAtIso: NOW, nowIso: LATER })).toEqual({
+        outcome: 'lifted',
+        record: LIFTED_RECORD,
+      });
+      expect(await adapter.readHistory()).toEqual({ outcome: 'read', records: [HALTED_RECORD, LIFTED_RECORD] });
+      expect(await adapter.haltForCredit(AFTER)).toEqual({ outcome: 'changed', record: CREDIT_RECORD });
+      expect(await adapter.readHistory()).toEqual({
+        outcome: 'read',
+        records: [HALTED_RECORD, LIFTED_RECORD, CREDIT_RECORD],
+      });
+    }
+  });
+
+  it('serializes concurrent in-memory changes so the list ends with the marker', async () => {
+    const adapter = new ConductorHaltAdapter();
+    const [halted, lifted] = await Promise.all([
+      adapter.set({ halted: true, nowIso: NOW }),
+      adapter.liftIfChangedAt({ expectedChangedAtIso: NOW, nowIso: LATER }),
+    ]);
+    expect(halted).toEqual({ outcome: 'changed', record: HALTED_RECORD });
+    expect(lifted).toEqual({ outcome: 'lifted', record: LIFTED_RECORD });
+    expect(await adapter.read()).toEqual({ state: 'clear', record: LIFTED_RECORD });
+    expect(await adapter.readHistory()).toEqual({
+      outcome: 'read',
+      records: [HALTED_RECORD, LIFTED_RECORD],
+    });
+  });
+
+  it('writes the changes beside the marker and leaves the marker the bytes of its one record', async () => {
+    const adapter = new ConductorHaltAdapter({ stateDir: tempDir });
+    await adapter.set({ halted: false, nowIso: '2026-10-27T09:00:00.000Z' });
+    await adapter.set({ halted: true, nowIso: NOW });
+    expect(JSON.parse(await fs.readFile(historyPath(), 'utf8'))).toEqual([
+      { version: 1, halted: false, changedAtIso: '2026-10-27T09:00:00.000Z' },
+      HALTED_RECORD,
+    ]);
+    expect(await fs.readFile(markerPath(), 'utf8')).toBe(MARKER_BYTES);
+  });
+
+  it('a history that cannot be written fails neither a halt nor a lift', async () => {
+    await fs.mkdir(historyPath());
+    const adapter = new ConductorHaltAdapter({ stateDir: tempDir });
+    expect(await adapter.set({ halted: true, nowIso: NOW })).toEqual({ outcome: 'changed', record: HALTED_RECORD });
+    expect(await adapter.read()).toEqual({ state: 'halted', record: HALTED_RECORD });
+    expect(await adapter.liftIfChangedAt({ expectedChangedAtIso: NOW, nowIso: LATER })).toEqual({
+      outcome: 'lifted',
+      record: LIFTED_RECORD,
+    });
+    expect(await adapter.read()).toEqual({ state: 'clear', record: LIFTED_RECORD });
+    // The list is there but not readable as one list of changes.
+    expect(await adapter.readHistory()).toEqual({ outcome: 'unreadable' });
+  });
+
+  it('two adapters that change the marker leave a list that ends with the marker', async () => {
+    const a = new ConductorHaltAdapter({ stateDir: tempDir });
+    const b = new ConductorHaltAdapter({ stateDir: tempDir });
+    await Promise.all([a.set({ halted: true, nowIso: NOW }), b.set({ halted: false, nowIso: LATER })]);
+    const history = await a.readHistory();
+    const state = await a.read();
+    const last = history.outcome === 'read' ? history.records[history.records.length - 1] : null;
+    expect(last).not.toBeNull();
+    expect(last).toEqual(state.state === 'unreadable' ? null : state.record);
+  });
+
+  it('a change that waited for the lock is appended after the one before it', async () => {
+    const a = new ConductorHaltAdapter({ stateDir: tempDir });
+    const b = new ConductorHaltAdapter({ stateDir: tempDir });
+    const [halted, lifted] = await inLockOrder(
+      markerPath(),
+      () => a.set({ halted: true, nowIso: NOW }),
+      () => b.set({ halted: false, nowIso: LATER }),
+    );
+    expect(halted.outcome).toBe('changed');
+    expect(lifted.outcome).toBe('changed');
+    expect(await a.readHistory()).toEqual({ outcome: 'read', records: [HALTED_RECORD, LIFTED_RECORD] });
+  });
+
+  it('a late change that no longer applies appends nothing', async () => {
+    const adapter = new ConductorHaltAdapter({ stateDir: tempDir });
+    await adapter.set({ halted: true, nowIso: NOW });
+    const before = await adapter.readHistory();
+    // A halt that is already in force, and a lift of a halt that is not ours.
+    expect(await adapter.set({ halted: true, nowIso: AFTER })).toEqual({ outcome: 'unchanged', record: HALTED_RECORD });
+    expect(await adapter.liftIfChangedAt({ expectedChangedAtIso: LATER, nowIso: AFTER })).toEqual({
+      outcome: 'halt-not-ours',
+      record: HALTED_RECORD,
+    });
+    expect(await adapter.readHistory()).toEqual(before);
+  });
+
+  it('a change that never got the lock writes neither file', async () => {
+    const adapter = new ConductorHaltAdapter({ stateDir: tempDir });
+    await adapter.set({ halted: true, nowIso: NOW });
+    const markerBefore = await fs.readFile(markerPath(), 'utf8');
+    const historyBefore = await fs.readFile(historyPath(), 'utf8');
+    // A lock nobody may take: the wait ends in the error of today.
+    await fs.writeFile(path.join(tempDir, 'conductor-halt.json.lock'), 'another-holder-token');
+    await expect(adapter.set({ halted: false, nowIso: LATER })).rejects.toBeInstanceOf(FileLockTimeoutError);
+    expect(await fs.readFile(markerPath(), 'utf8')).toBe(markerBefore);
+    expect(await fs.readFile(historyPath(), 'utf8')).toBe(historyBefore);
+  }, 30_000);
+
+  it('starts the history again when one change was lost between the two files', async () => {
+    // The marker was written and the list was not: the list is one change behind.
+    await fs.writeFile(markerPath(), `${JSON.stringify([LIFTED_RECORD], null, 2)}\n`);
+    await fs.writeFile(historyPath(), `${JSON.stringify([HALTED_RECORD], null, 2)}\n`);
+    const adapter = new ConductorHaltAdapter({ stateDir: tempDir });
+    expect(await adapter.set({ halted: true, nowIso: AFTER })).toEqual({ outcome: 'changed', record: CREDIT_RECORD });
+    expect(await adapter.readHistory()).toEqual({
+      outcome: 'read',
+      records: [LIFTED_RECORD, CREDIT_RECORD],
+    });
+  });
+
+  it('starts the history again when more than one change was lost', async () => {
+    // The marker changed twice and the list once: the list is two changes behind.
+    await fs.writeFile(markerPath(), `${JSON.stringify([CREDIT_RECORD], null, 2)}\n`);
+    await fs.writeFile(historyPath(), `${JSON.stringify([HALTED_RECORD], null, 2)}\n`);
+    const adapter = new ConductorHaltAdapter({ stateDir: tempDir });
+    // The stamp of a change is later than the one it replaces, so the lift is one millisecond later.
+    const lifted = { version: 1, halted: false, changedAtIso: '2026-10-27T11:00:00.001Z' };
+    expect(await adapter.set({ halted: false, nowIso: AFTER })).toEqual({ outcome: 'changed', record: lifted });
+    expect(await adapter.readHistory()).toEqual({ outcome: 'read', records: [lifted] });
+  });
+
+  it('keeps the newest changes of the marker under the cap', async () => {
+    const adapter = new ConductorHaltAdapter();
+    for (let index = 0; index < 300; index += 1) {
+      await adapter.set({ halted: index % 2 === 0, nowIso: NOW });
+    }
+    const history = await adapter.readHistory();
+    expect(history.outcome).toBe('read');
+    if (history.outcome !== 'read') return;
+    expect(history.records.length).toBeLessThanOrEqual(MAX_HALT_HISTORY_ENTRIES);
+    expect(history.records.length).toBeGreaterThanOrEqual(MAX_HALT_HISTORY_ENTRIES - 1);
+    // A trimmed list starts with a lift, so omitted time is not counted as running.
+    expect(history.records[0]?.halted).toBe(false);
+    const stamps = history.records.map((entry) => Date.parse(entry.changedAtIso));
+    expect(stamps.every((stamp, index) => index === 0 || stamp > (stamps[index - 1] ?? stamp))).toBe(true);
+  });
+
+  it('reads the list beside the marker, and calls every kind of a broken one unreadable', async () => {
+    const adapter = new ConductorHaltAdapter({ stateDir: tempDir });
+    expect(await adapter.readHistory()).toEqual({ outcome: 'absent' });
+    const stamp = '2026-10-27T10:00:00.000Z';
+    const entry = (halted: boolean, changedAtIso: string): string => JSON.stringify({ version: 1, halted, changedAtIso });
+    const list = (...entries: readonly string[]): string => `[${entries.join(',')}]`;
+    const cases: readonly [string, string][] = [
+      ['an empty file', ''],
+      ['a cut off file', '[{'],
+      ['something that is not a list', '{"version":1}'],
+      ['an empty list', '[]'],
+      ['an entry with an unknown key', list(JSON.stringify({ version: 1, halted: true, changedAtIso: stamp, extra: 1 }))],
+      ['an entry with a missing key', list(JSON.stringify({ version: 1, halted: true }))],
+      ['a null entry', '[null]'],
+      ['two entries with the same stamp', list(entry(true, stamp), entry(false, stamp))],
+      ['two entries with falling stamps', list(entry(true, stamp), entry(false, '2026-10-27T09:00:00.000Z'))],
+      ['two halts in a row', list(entry(true, stamp), entry(true, '2026-10-27T10:30:00.000Z'))],
+    ];
+    for (const [name, content] of cases) {
+      await fs.writeFile(historyPath(), content);
+      expect(await adapter.readHistory(), name).toEqual({ outcome: 'unreadable' });
+      // The reader writes nothing and quarantines nothing.
+      expect(await fs.readFile(historyPath(), 'utf8'), name).toBe(content);
+    }
+    expect(await fs.readdir(path.join(tempDir, 'quarantine')).catch(() => [])).toEqual([]);
+  });
+
+  it('calls a list over the cap of entries or of bytes unreadable, and never reads a link or a folder', async () => {
+    const adapter = new ConductorHaltAdapter({ stateDir: tempDir });
+    const many = Array.from({ length: MAX_HALT_HISTORY_ENTRIES + 1 }, (_, index) => ({
+      version: 1,
+      halted: index % 2 === 0,
+      changedAtIso: new Date(Date.parse(NOW) + index).toISOString(),
+    }));
+    await fs.writeFile(historyPath(), JSON.stringify(many));
+    expect(await adapter.readHistory()).toEqual({ outcome: 'unreadable' });
+    const padded = `[${' '.repeat(128 * 1024)}${JSON.stringify(HALTED_RECORD)}]`;
+    await fs.writeFile(historyPath(), padded);
+    expect(await adapter.readHistory()).toEqual({ outcome: 'unreadable' });
+    await fs.rm(historyPath(), { force: true });
+    await fs.symlink(path.join(tempDir, 'nowhere'), historyPath());
+    expect(await adapter.readHistory()).toEqual({ outcome: 'unreadable' });
+    await fs.unlink(historyPath());
+    await fs.mkdir(historyPath());
+    expect(await adapter.readHistory()).toEqual({ outcome: 'unreadable' });
+    expect(await fs.readdir(path.join(tempDir, 'quarantine')).catch(() => [])).toEqual([]);
+  });
+
+  it('replaces an unreadable list with the lift, since the halt before it may not be the first', async () => {
+    const adapter = new ConductorHaltAdapter({ stateDir: tempDir });
+    await adapter.set({ halted: true, nowIso: NOW });
+    await fs.writeFile(historyPath(), 'not a list at all');
+    expect(await adapter.liftIfChangedAt({ expectedChangedAtIso: NOW, nowIso: LATER })).toEqual({
+      outcome: 'lifted',
+      record: LIFTED_RECORD,
+    });
+    expect(await adapter.readHistory()).toEqual({
+      outcome: 'read',
+      records: [LIFTED_RECORD],
+    });
   });
 });
