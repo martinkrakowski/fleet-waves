@@ -522,4 +522,81 @@ describe('planWatchLogAppend', () => {
     }
     expectAccepted(input({ chunk: 'kept\n' }));
   });
+
+  it('writes the cut sign alone when nothing fits beside it', () => {
+    const line = 'x'.repeat(40);
+    const capBytes = bytes(CUT_LINE);
+
+    const signOnly = planWatchLogAppend(input({ chunk: `${line}\n`, capBytes }), DETECTOR);
+
+    expect(signOnly).toEqual({
+      ok: true,
+      appendText: CUT_LINE,
+      inPem: false,
+      written: capBytes,
+      cut: true,
+      dropped: 0,
+    });
+
+    const tooSmall = planWatchLogAppend(
+      input({ chunk: `${line}\n`, capBytes: capBytes - 1 }),
+      DETECTOR,
+    );
+
+    expect(tooSmall).toEqual({
+      ok: true,
+      appendText: '',
+      inPem: false,
+      written: capBytes - 1,
+      cut: true,
+      dropped: 0,
+    });
+  });
+
+  it('keeps the counter of a log that is already above its cap', () => {
+    const result = planWatchLogAppend(
+      input({ chunk: 'one\n', inPem: true, written: 100, capBytes: 50 }),
+      DETECTOR,
+    );
+
+    expect(result).toEqual({
+      ok: true,
+      appendText: '',
+      inPem: true,
+      written: 100,
+      cut: true,
+      dropped: 0,
+    });
+  });
+
+  it('finds a key footer at every offset around a window border', () => {
+    const limit = WATCH_BUFFER_LIMITS.maxLineChars;
+    for (let offset = -100; offset <= 100; offset += 1) {
+      const long = `${'x'.repeat(limit + offset)}${KEY_FOOTER}${'x'.repeat(200)}`;
+      const result = planWatchLogAppend(
+        input({ chunk: `${long}\nplain\n`, inPem: true }),
+        DETECTOR,
+      );
+
+      expect(result).toEqual(appended('[watch line dropped: too long]\nplain\n'));
+    }
+  });
+
+  it('counts a refused line also when the text is cut', () => {
+    vi.mocked(redactInPemContext).mockImplementationOnce(() => ({ ok: false }));
+    const capBytes = bytes(CUT_LINE);
+    const result = planWatchLogAppend(
+      input({ chunk: 'refused\nsecond\nthird\n', capBytes }),
+      DETECTOR,
+    );
+
+    expect(result).toEqual({
+      ok: true,
+      appendText: CUT_LINE,
+      inPem: true,
+      written: capBytes,
+      cut: true,
+      dropped: 1,
+    });
+  });
 });
