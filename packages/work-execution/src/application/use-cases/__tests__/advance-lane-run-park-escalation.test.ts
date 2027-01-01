@@ -458,10 +458,11 @@ describe('park escalation from a fix-no-progress park', () => {
     expect(await parkIntents(harness)).toEqual([]);
   });
 
-  it('stays parked when the advance is halted', async () => {
+  it('stays parked when the advance is halted, for everything or for new model work only', async () => {
     const harness = await parkedHarness({ round: 1 });
     const wired = withInspect(harness, () => dirtyInspection());
     expect(await advance(wired.deps, { halted: true })).toEqual({ outcome: 'waiting', reason: 'parked' });
+    expect(await advance(wired.deps, { newModelWorkHeld: true })).toEqual({ outcome: 'waiting', reason: 'parked' });
     expect(wired.calls).toEqual([]);
     expect((await harness.runRepo.get(RUN_ID))?.parked).not.toBeNull();
     expect(await parkIntents(harness)).toEqual([]);

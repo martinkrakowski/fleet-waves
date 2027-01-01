@@ -82,6 +82,79 @@ const BASE_COMMIT_PATTERN = /^[0-9a-f]{40,64}$/;
 const MAX_SCAN_BUFFER_BYTES = 64 * 1024 * 1024;
 
 /**
+ * One entry of `git status --porcelain=v1 -z`: the XY pair, a space, the
+ * path. The pairs are the table of git-status(1) plus `DA`, `DR` and `DC`,
+ * which git prints for a path that left the index and was added again with
+ * `git add --intent-to-add`. `!!` is absent because ignored files are never
+ * asked for. A pair with an R or a C has the original path as the next field.
+ */
+const STATUS_ENTRY = /^(?: [ACDMRT]|[ACMRT][ DMT]|D[ ACDRU]|A[AU]|U[ADU]|\?\?) [^]/;
+
+/**
+ * The status field of one `git diff --name-status -z` record, as listed in
+ * git-diff(1). R and C always carry a three-digit score from 000 to 100 and
+ * name two paths; M, and T in the same way, carries one only for a rewrite.
+ */
+const NAME_STATUS = /^(?:[ADMTUX]|[CMRT](?:0[0-9]{2}|100))$/;
+
+/** One record of either list; `original` is the source of a rename or copy. */
+interface ListedChange {
+  readonly status: string;
+  readonly path: string;
+  readonly original?: string;
+}
+
+/** The fields of a NUL-terminated list, or null when it is not one. */
+function nulTerminatedFields(stdout: unknown): string[] | null {
+  if (typeof stdout !== "string") return null;
+  if (stdout === "") return [];
+  return stdout.endsWith("\0") ? stdout.slice(0, -1).split("\0") : null;
+}
+
+/** Every record of `git status --porcelain=v1 -z`, or null when any part is not one. */
+function parseStatusList(stdout: unknown): ListedChange[] | null {
+  const fields = nulTerminatedFields(stdout);
+  if (fields === null) return null;
+  const records: ListedChange[] = [];
+  for (let index = 0; index < fields.length; index += 1) {
+    const entry = fields[index];
+    if (!STATUS_ENTRY.test(entry)) return null;
+    const record = { status: entry.slice(0, 2), path: entry.slice(3) };
+    if (!/[RC]/.test(record.status)) {
+      records.push(record);
+      continue;
+    }
+    index += 1;
+    const original = fields[index];
+    if (!original) return null;
+    records.push({ ...record, original });
+  }
+  return records;
+}
+
+/** Every record of `git diff --name-status -z`, or null when any part is not one. */
+function parseNameStatusList(stdout: unknown): ListedChange[] | null {
+  const fields = nulTerminatedFields(stdout);
+  if (fields === null) return null;
+  const records: ListedChange[] = [];
+  for (let index = 0; index < fields.length; ) {
+    const field = fields[index];
+    if (!NAME_STATUS.test(field)) return null;
+    const status = field[0];
+    const pathCount = status === "R" || status === "C" ? 2 : 1;
+    const paths = fields.slice(index + 1, index + 1 + pathCount);
+    if (paths.length !== pathCount || paths.includes("")) return null;
+    records.push(
+      pathCount === 2
+        ? { status, path: paths[1], original: paths[0] }
+        : { status, path: paths[0] },
+    );
+    index += 1 + pathCount;
+  }
+  return records;
+}
+
+/**
  * Applied to every git command: the parser pin (no colors, no quoted paths,
  * no mnemonic or missing a/b prefixes) plus the hardening overrides — no
  * fsmonitor, no repository hooks, no attributes file, short submodule
@@ -500,7 +573,9 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
     // Paths whose worktree file is gone (porcelain Y is `D`): they are
     // scanned from the index blob alone, which is not an error.
     const worktreeDeleted = new Set<string>();
-    this.collectStatusEntries(status.stdout, changed, worktreeDeleted);
+    if (!this.collectStatusEntries(status.stdout, changed, worktreeDeleted)) {
+      return { outcome: "error", reason: "truncated-status" };
+    }
 
     // CB8: the two scanned versions of one path, kept separate. The worktree
     // bytes and the index blob are different versions of the file (the
@@ -544,7 +619,9 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
       "list the committed and staged files",
     );
     if (!nameStatus.ok) return { outcome: "error", reason: nameStatus.reason };
-    this.collectNameStatusEntries(nameStatus.stdout, changed);
+    if (!this.collectNameStatusEntries(nameStatus.stdout, changed)) {
+      return { outcome: "error", reason: "truncated-name-status" };
+    }
 
     // A secret that is staged and then reverted in the worktree never shows
     // in the worktree content; the index blob still has to be scanned.
@@ -554,7 +631,9 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
     );
     if (!cachedNames.ok)
       return { outcome: "error", reason: cachedNames.reason };
-    this.collectNameStatusEntries(cachedNames.stdout, changed);
+    if (!this.collectNameStatusEntries(cachedNames.stdout, changed)) {
+      return { outcome: "error", reason: "truncated-name-status" };
+    }
 
     // Fail closed on paths the content scan cannot handle, without echoing
     // the path anywhere.
@@ -834,7 +913,7 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
       counts: Readonly<Record<string, number>>,
       timeoutMs: number,
       input?: string,
-    ): Promise<BatchRecord[] | null> => {
+    ): Promise<BatchRecord[] | null | undefined> => {
       const run = await this.commandExecutor.run(
         ["sh", "-c", script, "sh", ...args],
         {
@@ -845,6 +924,9 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
         },
       );
       if (run.error !== undefined || run.exitCode !== 0) return null;
+      // An answer that is not text holds no list at all: undefined, so that
+      // round 1 refuses it as the per-call scan refuses its first list.
+      if (typeof run.stdout !== "string") return undefined;
       return parseBatchOutput(run.stdout, tags, counts);
     };
     const text = (record: BatchRecord): string => record.payload.toString("utf8");
@@ -864,6 +946,7 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
       ROUND_ONE_TIMEOUT_MS,
     );
     const failedList = "lane diff check: could not list the changed files";
+    if (one === undefined) return { outcome: "error", reason: "truncated-status" };
     if (one === null) return { outcome: "error", reason: failedList };
     const first = new Map(one.map((record) => [record.tag, record]));
     const bt = first.get("BT");
@@ -888,21 +971,27 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
     if (rc(status) !== 0) return { outcome: "error", reason: failedList };
     const changed = new Map<string, LaneDiffChangedPath>();
     const worktreeDeleted = new Set<string>();
-    this.collectStatusEntries(text(status), changed, worktreeDeleted);
+    if (!this.collectStatusEntries(text(status), changed, worktreeDeleted)) {
+      return { outcome: "error", reason: "truncated-status" };
+    }
     if (rc(nameStatus) !== 0) {
       return {
         outcome: "error",
         reason: "lane diff check: could not list the committed and staged files",
       };
     }
-    this.collectNameStatusEntries(text(nameStatus), changed);
+    if (!this.collectNameStatusEntries(text(nameStatus), changed)) {
+      return { outcome: "error", reason: "truncated-name-status" };
+    }
     if (rc(cachedNames) !== 0) {
       return {
         outcome: "error",
         reason: "lane diff check: could not list the staged files",
       };
     }
-    this.collectNameStatusEntries(text(cachedNames), changed);
+    if (!this.collectNameStatusEntries(text(cachedNames), changed)) {
+      return { outcome: "error", reason: "truncated-name-status" };
+    }
 
     for (const path of changed.keys()) {
       if (hasUnsupportedPathCharacters(path)) {
@@ -944,7 +1033,7 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
         ROUND_TWO_TIMEOUT_MS,
         lines.join(""),
       );
-      if (two === null) {
+      if (two === null || two === undefined) {
         return {
           outcome: "error",
           reason:
@@ -1204,7 +1293,9 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
     ]);
     if (!names.ok) return { outcome: "error", reason: names.reason };
     const changed = new Map<string, LaneDiffChangedPath>();
-    this.collectNameStatusEntries(names.stdout, changed);
+    if (!this.collectNameStatusEntries(names.stdout, changed)) {
+      return { outcome: "error", reason: "truncated-name-status" };
+    }
     for (const path of changed.keys()) {
       if (hasUnsupportedPathCharacters(path)) {
         return { outcome: "error", reason: "unsupported-path-characters" };
@@ -1236,37 +1327,29 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
   }
 
   /**
-   * Parse `git status --porcelain=v1 -z`: NUL-separated entries of two status
-   * letters, a space and the path. Renames carry the original path as a
-   * second NUL-separated field and are split into delete + add so a protected
-   * source path is seen, exactly like the script. `deleted` means the INDEX
-   * no longer has the path (porcelain X is `D`): a staged change whose
-   * worktree copy was then removed (`MD`, `AD`) stays scannable from its
-   * index blob, so it is classified by the index letter and its missing
+   * Add every `git status --porcelain=v1 -z` record to the changed set; false
+   * when the list is malformed. Renames are split into delete + add so a
+   * protected source path is seen, exactly like the script. `deleted` means
+   * the INDEX no longer has the path (porcelain X is `D`): a staged change
+   * whose worktree copy was then removed (`MD`, `AD`) stays scannable from
+   * its index blob, so it is classified by the index letter and its missing
    * worktree file is recorded in `worktreeDeleted`.
    */
   private collectStatusEntries(
-    stdout: string,
+    stdout: unknown,
     changed: Map<string, LaneDiffChangedPath>,
     worktreeDeleted: Set<string>,
-  ): void {
-    const fields = stdout.split("\0");
-    for (let index = 0; index < fields.length; index += 1) {
-      const entry = fields[index];
-      if (entry.length < 4) continue;
-      const x = entry[0];
-      const y = entry[1];
-      const path = entry.slice(3);
-      if (x === "?" && y === "?") {
+  ): boolean {
+    const records = parseStatusList(stdout);
+    if (records === null) return false;
+    for (const { status: pair, path, original } of records) {
+      const [x, y] = pair;
+      if (pair === "??") {
         changed.set(path, { path, status: "untracked" });
         continue;
       }
-      if (x === "R" || x === "C" || y === "R" || y === "C") {
-        const original = fields[index + 1] ?? "";
-        index += 1;
-        if (original !== "") {
-          changed.set(original, { path: original, status: "deleted" });
-        }
+      if (original !== undefined) {
+        changed.set(original, { path: original, status: "deleted" });
         changed.set(path, { path, status: "added" });
         continue;
       }
@@ -1275,40 +1358,38 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
         x === "D" ? "deleted" : x === "A" || y === "A" ? "added" : "modified";
       changed.set(path, { path, status });
     }
+    return true;
   }
 
   /**
-   * Parse `git diff --name-status -z`: NUL-separated status letters then
-   * paths. With `--no-renames` a rename arrives as a delete/add pair; a
-   * copy still carries a second path and is split the same way. Paths are
-   * merged into the changed set without overriding an entry the status
-   * already named.
+   * Add every `git diff --name-status -z` record to the changed set; false
+   * when the list is malformed. With `--no-renames` a rename arrives as a
+   * delete/add pair; a rename or copy record is split the same way, and only
+   * a copy keeps its source. Paths are merged without overriding an entry
+   * the status already named.
    */
   private collectNameStatusEntries(
-    stdout: string,
+    stdout: unknown,
     changed: Map<string, LaneDiffChangedPath>,
-  ): void {
-    const fields = stdout.split("\0");
-    for (let index = 0; index < fields.length; index += 1) {
-      const statusField = fields[index];
-      if (statusField === "") continue;
-      const x = statusField[0];
-      const path = fields[index + 1] ?? "";
-      index += 1;
-      if (path === "") continue;
-      if (x === "C") {
-        const copied = fields[index + 1] ?? "";
-        index += 1;
-        if (copied !== "") {
-          changed.set(copied, { path: copied, status: "added" });
+  ): boolean {
+    const records = parseNameStatusList(stdout);
+    if (records === null) return false;
+    for (const { status: letter, path, original } of records) {
+      if (original !== undefined) {
+        changed.set(path, { path, status: "added" });
+        if (!changed.has(original)) {
+          changed.set(original, {
+            path: original,
+            status: letter === "R" ? "deleted" : "modified",
+          });
         }
+        continue;
       }
       const status: LaneDiffFileStatus =
-        x === "A" ? "added" : x === "D" ? "deleted" : "modified";
-      if (!changed.has(path)) {
-        changed.set(path, { path, status });
-      }
+        letter === "A" ? "added" : letter === "D" ? "deleted" : "modified";
+      if (!changed.has(path)) changed.set(path, { path, status });
     }
+    return true;
   }
 }
 

@@ -54,7 +54,7 @@ export function WorkOrderListCard({
   onSelect,
 }: WorkOrderListCardProps) {
   return (
-    <Card className={styles.woCard} aria-label="Work orders">
+    <Card className={styles.woCard}>
       <CardHeader title="Work orders" subtitle={`${unfrozenIds.length} need a brief`} />
       <CardBody
         className={styles.woScroll}

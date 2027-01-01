@@ -61,6 +61,13 @@ export interface AdvanceLaneRunRequest {
    * acceptance asks right before it records its result. A failed read counts as halted. Absent: only `halted` counts.
    */
   readonly haltedNow?: () => Promise<boolean>;
+  /**
+   * With `halted` false: the halt in force holds new model work only. A run whose next step needs a lane, a fix
+   * round or a review waits where it is; every other step goes on. Absent or false: nothing is held.
+   */
+  readonly newModelWorkHeld?: boolean;
+  /** Whether such a halt began since `newModelWorkHeld` was read, asked right before a model is started. */
+  readonly newModelWorkHeldNow?: () => Promise<boolean>;
   readonly nowIso: string;
   /**
    * The time now, for a step that waited on something slow since `nowIso` was read: the code review that follows

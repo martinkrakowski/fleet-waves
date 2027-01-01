@@ -11,6 +11,7 @@ import { agyJobRunCommand } from './conductor-agy-job.js';
 import { closeWorkOrderCommand } from './conductor-close-work-order.js';
 import { drainCheckCommand } from './conductor-drain-check.js';
 import { haltLiftIfCommand } from './conductor-halt-lift.js';
+import { NEW_WORK_ONLY_FLAG, haltNewWorkCommand } from './conductor-halt-new-work.js';
 import { parkLabelCommand } from './conductor-park-label.js';
 import { parkedHoldsCommand } from './conductor-parked-holds.js';
 import { passHealthCommand } from './conductor-pass-health.js';
@@ -88,13 +89,24 @@ directory). It writes nothing and takes no lock.`,
   },
   {
     name: 'halt',
-    usage: ['fleet-v2 conductor halt --lift --if-changed-at <iso>'],
+    usage: ['fleet-v2 conductor halt --lift --if-changed-at <iso>', `fleet-v2 conductor halt ${NEW_WORK_ONLY_FLAG}`],
     help: `conductor halt --lift --if-changed-at lifts the halt only while the record still
 carries that stamp (the changedAtIso a halt that changed the record reported);
 it prints halt-not-ours and exits 1 otherwise, exits 0 when the halt is
-lifted or already clear, and 2 on a usage error.`,
-    claims: (argv) => argv.includes('--if-changed-at'),
-    run: (argv, io, runtime, options) => haltLiftIfCommand(argv, io, runtime, options),
+lifted or already clear, and 2 on a usage error.
+
+conductor halt --new-work-only starts no new lane, fix round, review or queued
+start, and lets collecting, gates, CI reads, merges and lane limits go on. A run
+that needs a model waits where it is until halt --lift. A halt already in force
+keeps its scope, which the scope field prints; a plain halt over this one makes
+it a full halt, unless an older build records it: then lift first and halt again.
+conductor land adopt is still refused. An unreadable halt marker is refused and
+goes on halting everything. Exit codes: 0 recorded, 1 refused, 2 usage error.`,
+    claims: (argv) => argv.includes('--if-changed-at') || argv.includes(NEW_WORK_ONLY_FLAG),
+    run: (argv, io, runtime, options) =>
+      argv.includes('--if-changed-at')
+        ? haltLiftIfCommand(argv, io, runtime, options)
+        : haltNewWorkCommand(argv, io, runtime, options),
   },
   {
     name: 'park',

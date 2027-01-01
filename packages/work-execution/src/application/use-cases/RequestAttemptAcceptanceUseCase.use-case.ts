@@ -488,14 +488,17 @@ function storedFailingFiles(entries: readonly unknown[]): string[] {
 /**
  * Whether the highest stored gate run of an attempt head holds a predicate row that does not parse, or one
  * naming a failing file the screen drops. The projection below leaves both out, so a caller that needs every
- * failure asks this too. A run's intent row is not a predicate row.
+ * failure asks this too. A run's intent row is not a predicate row. With `slowRun`, only that run of the slow
+ * phase is read (0 is its first).
  */
 export function hasUnreadableGateRow(
   entries: readonly ActionJournalEntryRecord[],
   attemptId: string,
   headSha: string,
+  slowRun?: number,
 ): boolean {
-  for (let run = GATE_SLOW_RUN_BASE + GATE_RUN_MAX; run >= 0; run -= 1) {
+  const onlyRun = slowRun === undefined ? undefined : GATE_SLOW_RUN_BASE + slowRun;
+  for (let run = onlyRun ?? GATE_SLOW_RUN_BASE + GATE_RUN_MAX; run >= (onlyRun ?? 0); run -= 1) {
     const prefix = gateRunPrefix(attemptId, headSha, run);
     const rows = entries.filter(
       (entry) =>

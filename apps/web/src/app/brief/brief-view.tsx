@@ -66,7 +66,7 @@ export function BriefView({ data }: { data: BriefPageData }) {
         actions={<RouteChip>live · GET /v1/work-orders · {data.entries.length} rows</RouteChip>}
       />
       <div className={styles.grid}>
-        <Card className={styles.woCard} aria-label="Work orders">
+        <Card className={styles.woCard}>
           <CardHeader title="Work orders" subtitle={`${data.entries.length} recorded`} />
           <CardBody className={styles.woScroll} tabIndex={0} role="region" aria-label="Work orders">
             {data.entries.map((entry) => (
