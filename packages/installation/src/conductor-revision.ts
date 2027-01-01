@@ -100,6 +100,7 @@ export function canonicalConductorJson(policy: ResolvedConductorPolicy): string 
     ...(policy.maxDiffFiles === 30 ? {} : { maxDiffFiles: policy.maxDiffFiles }),
     // Hashed only when it is on, so existing installations keep their revision.
     ...(policy.gateSequence ? { gateSequence: true } : {}),
+    ...(policy.attestAllowOldQualityFindings ? { attestAllowOldQualityFindings: true } : {}),
     // Hashed only when it is on, so existing installations keep their revision.
     ...(policy.detachedReviews ? { detachedReviews: true } : {}),
     // Hashed only when it is on, so existing installations keep their revision.

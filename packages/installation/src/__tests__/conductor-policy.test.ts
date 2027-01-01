@@ -914,6 +914,8 @@ describe('policy.conductor.gateSequence', () => {
 });
 
 describe('policy.conductor.attestAllowOldQualityFindings', () => {
+  const revision = (block: object): string => conductorRevision(resolveConductorPolicy({ conductor: { enabled: true, ...block } } as never));
+
   it('defaults attestAllowOldQualityFindings to false', () => {
     expect(DEFAULT_CONDUCTOR_POLICY.attestAllowOldQualityFindings).toBe(false);
     expect(resolveConductorPolicy({ conductor: { enabled: true } } as never).attestAllowOldQualityFindings).toBe(false);
@@ -921,6 +923,11 @@ describe('policy.conductor.attestAllowOldQualityFindings', () => {
       const parsed = parseV2Fixture(withConductor({ enabled: true, attestAllowOldQualityFindings }));
       expect(resolveConductorPolicy(parsed.policy).attestAllowOldQualityFindings).toBe(attestAllowOldQualityFindings);
     }
+  });
+
+  it('changes the conductor revision only when attestAllowOldQualityFindings is true', () => {
+    expect(revision({ attestAllowOldQualityFindings: false })).toBe(revision({}));
+    expect(revision({ attestAllowOldQualityFindings: true })).not.toBe(revision({}));
   });
 
   it('refuses anything but a boolean, and resolves a malformed value to the default policy', () => {
