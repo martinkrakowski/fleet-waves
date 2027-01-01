@@ -7,6 +7,7 @@
       "inputs": [
         "$TURBO_EXTENDS$",
         "$TURBO_ROOT$/bin/**",
+        "$TURBO_ROOT$/scripts/*-hash.txt",
         "$TURBO_ROOT$/tests/e2e/**",
         "$TURBO_ROOT$/apps/*/package.json",
         "$TURBO_ROOT$/apps/*/tsconfig.json",
