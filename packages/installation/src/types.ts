@@ -865,6 +865,10 @@ export interface SeatsPolicy {
    * No consumer reads this field yet; this change only parses and resolves it.
    */
   readonly skipUnhealthySeatKeys?: boolean;
+  /**
+   * every free seat of a provider rests while two different free models of that provider rest after a rate limit; it needs `restRefusedSeats`.
+   */
+  readonly restAccountLimitedSeats?: boolean;
 }
 
 /** The effective seat policy: every field present (`resolveSeatsPolicy`). */
@@ -874,6 +878,7 @@ export interface ResolvedSeatsPolicy {
   readonly observationCooldownMinutes: number;
   readonly restRefusedSeats: boolean;
   readonly skipUnhealthySeatKeys: boolean;
+  readonly restAccountLimitedSeats: boolean;
 }
 
 /**
