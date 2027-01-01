@@ -1263,9 +1263,10 @@ The progress command prints the read-only feature-progress view of the imported
 lane plans: each feature set with percent done and lane counts. It writes
 nothing and never calls a forge. Run 'fleet-v2 progress --help'.
 
-The board command prints the read-only work board: one line per source reading
+The board group prints the read-only work board: one line per source reading
 and the four columns (Done, Waiting, In flight, Queued), with stored forge
-observations included. It writes nothing and never calls a forge. Run
+observations included. 'board lane <ref>' prints one lane card with its
+waits-on lines. It writes nothing and never calls a forge. Run
 'fleet-v2 board --help'.
 
 The relaunch group reports what a relaunch would find and, under an owner
@@ -1345,6 +1346,7 @@ Commands:
   spend clear-marker --month <YYYY-MM> --marker <64 hex> [--allow-unrecorded]
   progress [--project <id>]... [--now <iso>] [--json]
   board [--project <id>] [--column done|in-flight|queued|waiting] [--plan <id>] [--package <name>] [--tier 0|1|2] [--since <iso>] [--json]
+  board lane <ref> [--json]
   lane diff-check <worktree> --allowed-path-prefixes '<json array>' [--base <value>]
   tui [--thread-id <id>] [--run-id <id>]
   brief prepare --acceptanceSpec '<json>' [--allowedPathPrefixes '["packages/x/src"]'] [--seatPlan '<json>' | --seatPlanFromInstallation] [--firstPassSeat auto]
