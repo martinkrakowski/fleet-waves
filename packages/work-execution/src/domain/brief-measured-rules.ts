@@ -63,12 +63,33 @@ const INPUT_KEYS: readonly string[] = [
 const OPTIONAL_INPUT_KEYS: readonly string[] = ['laneCommands', 'platformGate'];
 const OWNED_KEYS: readonly string[] = ['path', 'isNew', 'lineCountAtBase'];
 
-/** Root and its keys, 64 owned files of 3 facts, 5 lists of 64, 64 commands, 9 modes and one flag come to 598 nodes. */
+/** The values the root carries: the lists, the modes record and the scalars. */
+const ROOT_VALUE_COUNT = INPUT_KEYS.length + OPTIONAL_INPUT_KEYS.length;
+/** The lists of paths and ids, each of at most `MAX_LIST_ITEMS` strings; `owned` holds records, not strings. */
+const ID_LIST_COUNT = 4;
+/**
+ * The nodes of the largest input the shape allows: the root, one node per root value, the 64 owned records of
+ * three facts each, the four lists of 64 strings, the 64 commands and the modes with one value per entry. The
+ * count is derived from the declared limits of the shape, so it follows the shape it bounds.
+ */
+const MAX_VALID_NODES =
+  1
+  + ROOT_VALUE_COUNT
+  + MAX_LIST_ITEMS * (1 + OWNED_KEYS.length)
+  + ID_LIST_COUNT * MAX_LIST_ITEMS
+  + 2 * MAX_GATE_COMMANDS
+  + ROOT_VALUE_COUNT;
+/**
+ * The node cap: the largest valid input plus one list of nodes of headroom, so a brief at its declared limits is
+ * never refused by the node bound and a later growth of the shape does not reach the cap at once.
+ */
+const MAX_NODES = MAX_VALID_NODES + MAX_LIST_ITEMS;
+
 const SNAPSHOT_LIMITS: PlainDataLimits = Object.freeze({
   maxDepth: 3,
-  maxKeys: INPUT_KEYS.length + OPTIONAL_INPUT_KEYS.length,
+  maxKeys: ROOT_VALUE_COUNT,
   maxArrayLength: MAX_LIST_ITEMS,
-  maxNodes: 598,
+  maxNodes: MAX_NODES,
   maxStringLength: MAX_COMMAND_LENGTH,
 });
 

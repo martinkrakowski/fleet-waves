@@ -320,7 +320,7 @@ describe('checkMeasuredBriefRules', () => {
       expect(check(change(limit + 1)), label).toEqual(INVALID);
     }
 
-    // Every list at its limit at once still fits the bounds of the one read.
+    // Every list at its limit at once still fits the bounds of the one read: 598 nodes, below the node cap.
     const full = {
       owned: ownedFiles(64),
       addedTests: paths(64),
