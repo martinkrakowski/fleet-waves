@@ -509,7 +509,7 @@ const SIGNATURE_PROJECTIONS: Readonly<Record<InvariantId, (evidence: readonly st
       const match = line.match(/^stranded=(\d+)$/);
       return match ? [`stranded${bucketDigitRun(match[1] ?? '0')}`] : [];
     });
-    const codes = evidence.flatMap((line) => line.match(/(?<==)(?:dead-prerequisite|never-started)$/) ?? []);
+    const codes = evidence.flatMap((line) => line.match(/(?<==)(?:dead-prerequisite|never-started|start-refused)$/) ?? []);
     return [...counts, ...[...new Set(codes)].sort((a, b) => Number(a > b) - Number(a < b))];
   },
   // `check=reviewer-silence` and `silentSeats=<n>`: the marker and the count bucket; the seat

@@ -990,7 +990,7 @@ function freeSeatBarRefuses(
 function buildStartBrief(
   request: StartLaneRunRequest,
   modelAssignment: BriefModelAssignment,
-  start: ValidatedStart,
+  start: Pick<ValidatedStart, 'parity' | 'specOptions'>,
   overrides: { readonly proseMarkdown?: string; readonly seatRole?: 'first-pass' | 'fix' } = {},
 ): Proceed<PrepareBriefPackageUseCaseRequest> {
   const briefWithoutSeatAuto: PrepareBriefPackageRequest = { ...request.brief };
@@ -1013,6 +1013,57 @@ function buildStartBrief(
     };
   }
   return { ok: true, value: brief };
+}
+
+/** Stands for the assignment of a seat that is not known yet. */
+const UNDRAWN_ASSIGNMENT: BriefModelAssignment = {
+  model: 'drawn-at-start',
+  variant: 'default',
+  fallbackModel: '',
+  seatTool: 'opencode',
+};
+
+/**
+ * Why a start would refuse this brief whatever the state of the fleet, or null. It asks the checks a start runs
+ * itself, in the same order, so a registration can refuse the brief first. It is never stricter than the start: a
+ * refusal that depends on the seat counts only when every seat the start could give the brief is refused. `brief` is
+ * parsed JSON.
+ */
+export function startBriefRefusal(
+  brief: PrepareBriefPackageRequest,
+  profile: Pick<ProjectProfileView, 'repository' | 'shellTestRunner'>,
+): string | null {
+  const request: StartLaneRunRequest = {
+    runId: '', attemptId: '', tier: 1, runPolicyRevision: '', nowIso: '',
+    brief: { ...brief, modelAssignment: { ...UNDRAWN_ASSIGNMENT, ...brief.modelAssignment } },
+  };
+  if (brief.acceptanceSpec === undefined) {
+    return 'no-acceptance-spec';
+  }
+  const specOptions = { shellTestRunner: profile.shellTestRunner === true };
+  const parity = briefParityOf(request, brief.acceptanceSpec, isPlatformRepository(profile.repository), specOptions);
+  if (!parity.ok) {
+    return refusalReasonOf(parity.result);
+  }
+  if (brief.prNotes === undefined) {
+    return 'pr-notes-missing';
+  }
+  // Without a plan of its own the brief gets one at the start; the placeholder then stands for a seat that fits.
+  const seats = seatPlanOf(request)?.getSeats('first-pass');
+  const assignments = seats?.map((seat) => assignmentOfSeat(request, seat)) ?? [UNDRAWN_ASSIGNMENT];
+  let first: string | null = null;
+  for (const assignment of assignments) {
+    const built = buildStartBrief(request, assignment, { parity: parity.value, specOptions });
+    if (built.ok) {
+      return null;
+    }
+    first ??= refusalReasonOf(built.result);
+  }
+  return first;
+}
+
+function refusalReasonOf(result: StartLaneRunResult): string | null {
+  return result.outcome === 'incomplete' ? result.reason : null;
 }
 
 /** The refusal of a new start while the setting asks for something this start cannot make, or null. */

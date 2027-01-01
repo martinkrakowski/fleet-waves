@@ -1299,6 +1299,7 @@ exit. Run 'fleet-v2 lane diff-check --help'.
 
 Commands:
   work-order register|inspect|close|stale|rerun|held|drop-held
+  work-order register ... [--brief-request <file>]   refuse the order when a start would refuse this brief
   work-order size --tier 1|2 [--model <id>] [--owned-paths <a,b>] [--changed-lines <n>] [--brief <file>] [--read-tokens <n>]
   doctor [--probe-seats] [--host <name>] [--json]
   setup --ui [--web-port <n>]

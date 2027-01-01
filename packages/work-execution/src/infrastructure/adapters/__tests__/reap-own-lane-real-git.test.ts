@@ -189,6 +189,7 @@ describe('the lane reaper with a repository of its own', () => {
     let stopped = false;
     const { refused } = await reap(env, {}, storesFor(env, { executor: lost }));
     const [name] = readdirSync(env.target.worktreeRoot);
+    expect(refused).toEqual([{ runId: RUN, reason: expect.stringMatching(/^unknown:lane-set-aside:/) }]);
     expect(name).toMatch(/^\.fleet-held-/);
     expect(refused).toEqual([{ runId: RUN, reason: `unknown:lane-set-aside:${name}` }]);
     const stores = storesFor(env);

@@ -30,7 +30,7 @@ import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
 import { computeCallBudget } from '../../domain/daemon-tick.js';
 import type { DaemonCallBudgetDecision } from '../../domain/daemon-tick.js';
 import { spreadTurn } from '../../domain/merge-queue-settle.js';
-import type { StopWhenRecord } from '../../domain/stop-when-records.js';
+import { readStopWhenRecord, type StopWhenRecord } from '../../domain/stop-when-records.js';
 import type { ForgeMergeReadPort } from '../ports/out/ForgeMergeReadPort.out-port.js';
 import type {
   StopWhenRepositoryPort,
@@ -81,6 +81,14 @@ interface EvaluateStopWhenCounts {
   skippedNotPending: number;
   rereadUnreadable: number;
 }
+
+type HoldClaimResult =
+  | {
+      readonly outcome: 'saved';
+      readonly result: Extract<StopWhenWriteResult, { outcome: 'saved' }>;
+    }
+  | { readonly outcome: 'handled' }
+  | { readonly outcome: 'failed' };
 
 function emptyCounts(): EvaluateStopWhenCounts {
   return {
@@ -246,6 +254,9 @@ export class EvaluateStopWhenUseCase {
   }
 
   private async isConditionMerged(record: StopWhenRecord, deadlineIso: string): Promise<boolean> {
+    if (!readStopWhenRecord(record).ok) {
+      return false;
+    }
     try {
       const read = await this.deps.forge.readForgeMerge({
         repository: record.condition.repository,
@@ -274,10 +285,10 @@ export class EvaluateStopWhenUseCase {
       () => this.deps.stopWhenRepo.claim(record.id, this.deps.nowIso()),
       counts,
     );
-    if (claimed === null) {
+    if (claimed.outcome !== 'saved') {
       return true;
     }
-    const claimToken = claimed.claimToken;
+    const claimToken = claimed.result.claimToken;
     if (typeof claimToken !== 'string' || claimToken.length === 0) {
       counts.actionFailures += 1;
       return true;
@@ -286,7 +297,10 @@ export class EvaluateStopWhenUseCase {
       () => this.deps.stopWhenRepo.renewClaim(record.id, claimToken, this.deps.nowIso()),
       counts,
     );
-    if (renewed === null) {
+    if (renewed.outcome !== 'saved') {
+      if (renewed.outcome === 'failed') {
+        await this.releaseClaim(record.id, claimToken);
+      }
       return true;
     }
     if (!this.budget(deadlineIso).allowed) {
@@ -307,27 +321,27 @@ export class EvaluateStopWhenUseCase {
   }
 
   /**
-   * The saved result of one claim write, or null when the rule must not be
-   * acted on. A rule that another worker holds, or that is finished or gone, is
-   * skipped; any other answer, or a throw, counts as an action failure.
+   * The result of one claim write. A rule that another worker holds, or that
+   * is finished or gone, is skipped; any other answer, or a throw, counts as
+   * an action failure.
    */
   private async holdClaim(
     write: () => Promise<StopWhenWriteResult>,
     counts: EvaluateStopWhenCounts,
-  ): Promise<Extract<StopWhenWriteResult, { outcome: 'saved' }> | null> {
+  ): Promise<HoldClaimResult> {
     try {
       const result = await write();
       if (result.outcome === 'saved') {
-        return result;
+        return { outcome: 'saved', result };
       }
       if (result.outcome === 'refused' && HANDLED_ELSEWHERE.has(result.reason)) {
-        return null;
+        return { outcome: 'handled' };
       }
     } catch {
       // Counted below: a claim that could not be written is not held.
     }
     counts.actionFailures += 1;
-    return null;
+    return { outcome: 'failed' };
   }
 
   /** A release failure never masks the refused action: the claim expires on its own. */
