@@ -96,13 +96,14 @@ describe('boundSetupText', () => {
     expect(text(value, 2000)).toBe(`<redacted> ${'x'.repeat(500)}  … [cut]`);
   });
 
-  it('answers 1 MB without a line break quickly', () => {
+  it('answers 5 MB without a line break quickly', () => {
     const started = performance.now();
-    for (const value of ['a'.repeat(1_000_000), 'sk-'.repeat(300_000), 'Bearer '.repeat(150_000)]) {
+    for (const value of ['a'.repeat(5_000_000), 'sk-'.repeat(1_500_000), 'Bearer '.repeat(750_000)]) {
       expect(text(value).length).toBeLessThanOrEqual(500);
     }
-    expect(performance.now() - started).toBeLessThan(2000);
-  });
+    // Takes milliseconds; a pattern that starts again at each character of the whole text takes minutes.
+    expect(performance.now() - started).toBeLessThan(10_000);
+  }, 60_000);
 
   it('keeps ordinary texts as they are', () => {
     for (const value of [
@@ -354,8 +355,9 @@ describe('boundSetupDiff with a private key over several lines', () => {
   it('reads a very long line after a header quickly', () => {
     const started = performance.now();
     removed([HEADER, `${' '.repeat(200_000)}!`, HEADER, `Version: ${' '.repeat(200_000)}!`]);
-    expect(performance.now() - started).toBeLessThan(2000);
-  });
+    // Takes milliseconds; patterns that allow spaces at both ends take more than a minute.
+    expect(performance.now() - started).toBeLessThan(10_000);
+  }, 60_000);
 
   it('replaces a header line from the header text on', () => {
     expect(removed([`  "command": "/tmp/other ${HEADER}",`])).toEqual([`  "command": "/tmp/other ${HIDDEN}`]);

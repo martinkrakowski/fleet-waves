@@ -273,12 +273,14 @@ describe('fleet-v2 sentinel advisories and advisory ack', () => {
     const seenOptions = spyReadOptions();
     const saveSpy = vi.spyOn(AdvisoryStoreAdapter.prototype, 'save');
 
-    const started = Date.now();
+    // Every wait for a held lock sleeps on a timer between two tries.
+    const timers = vi.spyOn(globalThis, 'setTimeout');
     const text = capture();
     expect(await advisoriesCommand([], text.io, { stateDir }, usage)).toBe(0);
     const json = capture();
     expect(await advisoriesCommand(['--json'], json.io, { stateDir }, usage)).toBe(0);
-    expect(Date.now() - started).toBeLessThan(1000);
+    expect(timers).not.toHaveBeenCalled();
+    timers.mockRestore();
 
     expect(seenOptions).toEqual([true, true]);
     expect(saveSpy).not.toHaveBeenCalled();

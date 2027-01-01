@@ -7,7 +7,7 @@
 
 import { execFileSync, spawn } from 'node:child_process';
 import type * as NodeFs from 'node:fs';
-import { chmodSync, mkdtempSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -181,20 +181,22 @@ describe('readWakeToken (K9)', () => {
 
     const pipe = join(dir, 'pipe');
     execFileSync('mkfifo', ['-m', '600', pipe]);
-    // A late writer, so a reader that waits for one still comes back, only slowly.
+    // A late writer, so a reader that waits for one still comes back. It leaves a mark before it opens the pipe.
+    const writerCame = join(dir, 'writer-came');
     const writer = spawn(process.execPath, [
       '-e',
-      'setTimeout(() => require("node:fs").openSync(process.argv[1], "r+"), 3000)',
+      'setTimeout(() => { const fs = require("node:fs"); fs.writeFileSync(process.argv[2], ""); fs.openSync(process.argv[1], "r+"); }, 20000)',
       pipe,
+      writerCame,
     ]);
     try {
-      const started = Date.now();
       expect(readWakeToken(pipe)).toBeNull();
-      expect(Date.now() - started).toBeLessThan(2000);
+      // Takes no wait at all; a reader that waits returns only after the writer came, 20 s later.
+      expect(existsSync(writerCame)).toBe(false);
     } finally {
       writer.kill();
     }
-  }, 10_000);
+  }, 60_000);
 
   it('reads the token from the file it checked when the path changes afterwards', () => {
     const dir = mkdtempSync(join(tmpdir(), 'fleet-v2-wake-test-'));

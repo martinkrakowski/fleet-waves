@@ -400,15 +400,16 @@ describe("requiredScope and normalizePath hostile-input refusals", () => {
   });
 
   it("processes enormous path lengths in linear time without timeout", () => {
-    const huge = `/v1/questions/${"a".repeat(100_000)}`;
+    const huge = `/v1/questions/${"a".repeat(150_000)}`;
     const start = performance.now();
     // O(n) per matched pattern over O(patterns) patterns: linear scans, no
-    // regexes, no backtracking; 100k characters complete far under a second.
+    // regexes, no backtracking; 150k characters take milliseconds, a scan that
+    // starts again at each of them takes more than half a minute.
     const scope = requiredScope("GET", huge);
     const elapsedMs = performance.now() - start;
     expect(scope).toBe("read");
-    expect(elapsedMs).toBeLessThan(2_000);
-  });
+    expect(elapsedMs).toBeLessThan(10_000);
+  }, 60_000);
 
   it("normalizes hostile string shapes without widening the route table", () => {
     // Query strings and percent encoding combine with the null refusals: a
