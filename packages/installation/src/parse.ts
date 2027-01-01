@@ -30,6 +30,7 @@ import type {
   ConductorOrchestratorTickTool,
   ConductorPolicy,
   ConductorReviewFixRoundsPolicy,
+  ConductorWatchLogsPolicy,
   ConductorWorkOrdersPolicy,
   ConductorPremergeMode,
   ConductorLaneRepository,
@@ -153,6 +154,7 @@ import {
   CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_ENTRY_KEYS,
   CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_KEYS,
   CONDUCTOR_REVIEW_FIX_ROUNDS_KEYS,
+  CONDUCTOR_WATCH_LOGS_KEYS,
   CONDUCTOR_WORK_ORDERS_KEYS,
   DISPATCH_POLICY_KEYS,
   UNIT_SIZE_KEYS,
@@ -3900,6 +3902,7 @@ function parseConductorPolicy(
   refuseUnsafeLaneArchive(reaper, hosts, errors);
   const reviewFixRounds = parseConductorReviewFixRounds(value, errors);
   const workOrders = parseConductorWorkOrders(value, errors);
+  const watchLogs = parseConductorWatchLogs(value, errors);
   const autoStart = parseConductorAutoStart(value, errors);
   if (errors.length !== before || enabled === undefined) {
     return undefined;
@@ -3930,6 +3933,7 @@ function parseConductorPolicy(
     ...(reaper !== undefined ? { reaper } : {}),
     ...(reviewFixRounds !== undefined ? { reviewFixRounds } : {}),
     ...(workOrders !== undefined ? { workOrders } : {}),
+    ...(watchLogs !== undefined ? { watchLogs } : {}),
     ...(autoStart !== undefined ? { autoStart } : {}),
   };
 }
@@ -3968,6 +3972,24 @@ function parseConductorWorkOrders(conductor: JsonObject, errors: string[]): Cond
     errors,
   );
   return approvedTtlMinutes === undefined ? {} : { approvedTtlMinutes };
+}
+
+function parseConductorWatchLogs(conductor: JsonObject, errors: string[]): ConductorWatchLogsPolicy | undefined {
+  if (!Object.hasOwn(conductor, 'watchLogs')) {
+    return undefined;
+  }
+  const path = 'policy.conductor.watchLogs';
+  const value = conductor.watchLogs;
+  if (!isJsonObject(value)) {
+    errors.push(`${path}: must be an object`);
+    return undefined;
+  }
+  collectUnknownKeys(value, CONDUCTOR_WATCH_LOGS_KEYS, path, errors);
+  if (!Object.hasOwn(value, 'enabled')) {
+    return {};
+  }
+  const enabled = readRequiredBoolean(value, 'enabled', `${path}.enabled`, errors);
+  return enabled === undefined ? {} : { enabled };
 }
 
 function parseConductorAutoStart(conductor: JsonObject, errors: string[]): ConductorAutoStartPolicy | undefined {
