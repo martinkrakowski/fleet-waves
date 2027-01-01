@@ -2360,6 +2360,30 @@ function readMergeContextsField(
   return readMergeRequiredContexts(readOwnDataProperty(entry, 'requiredContexts'));
 }
 
+/**
+ * Read the optional check-to-app map of one merge repository. The key is
+ * absent-preserving. A present map is checked against the resolved contexts;
+ * a secret shape is its own refusal and every other problem is invalid.
+ * The resolved map is an ordinary frozen object whose keys are sorted.
+ */
+function readMergeRequiredContextAppsField(
+  entry: Record<string, unknown>,
+  requiredContexts: readonly string[],
+): MergeReadResult<Readonly<Record<string, string>> | undefined> {
+  if (!Object.hasOwn(entry, 'requiredContextApps')) {
+    return mergeOk(undefined);
+  }
+  const result = readRequiredContextApps(
+    readOwnDataProperty(entry, 'requiredContextApps'),
+    requiredContexts,
+  );
+  if (!result.ok) {
+    return result.problem === 'secret-shape' ? MERGE_SECRET : MERGE_INVALID;
+  }
+  const entries = [...result.entries].sort((left, right) => compareBytewise(left[0], right[0]));
+  return mergeOk(Object.freeze(Object.fromEntries(entries)));
+}
+
 function readMergeMacosField(
   entry: Record<string, unknown>,
   fallback: string | null,
@@ -2463,6 +2487,10 @@ function readMergeRepository(
   if (!requiredContexts.ok) {
     return requiredContexts;
   }
+  const requiredContextApps = readMergeRequiredContextAppsField(entry, requiredContexts.value);
+  if (!requiredContextApps.ok) {
+    return requiredContextApps;
+  }
   const macosProcedure = readMergeMacosField(entry, defaults.macosProcedure);
   if (!macosProcedure.ok) {
     return macosProcedure;
@@ -2516,6 +2544,9 @@ function readMergeRepository(
       shadow: shadow.value,
       unattended: unattended.value,
       requiredContexts: requiredContexts.value,
+      ...(requiredContextApps.value !== undefined
+        ? { requiredContextApps: requiredContextApps.value }
+        : {}),
       updateBranch: updateBranch.value,
       macosProcedure: macosProcedure.value,
       maxAttempts: maxAttempts.value,
@@ -2702,6 +2733,16 @@ export function resolveMergePolicy(policy: PolicySection | undefined): MergePoli
   }
 }
 
+function canonicalRequiredContextApps(
+  value: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const name of Object.keys(value).sort(compareBytewise)) {
+    out[name] = value[name];
+  }
+  return out;
+}
+
 /**
  * The canonical JSON the merge-policy revision hashes: `daemon` (`budgetSeconds`,
  * `intervalSeconds`, `settleSeconds`) then `merge.repos` keyed by `repositoryKey` in ascending
@@ -2715,6 +2756,9 @@ export function resolveMergePolicy(policy: PolicySection | undefined): MergePoli
  * since it only gates the merge queue settle mode.
  * `merge.repos[].landAdoption` is excluded likewise (F223B-B2): the digest is installation-wide and
  * readiness and macOS verification are keyed by it, so a mode flip must not re-verify queued entries.
+ * `merge.repos[].requiredContextApps` is included only when present, with its keys sorted. Writing,
+ * changing or removing it changes the installation-wide revision, so queued entries are verified
+ * again once against that revision.
  */
 export function canonicalMergePolicyJson(input: {
   readonly repositories: readonly ResolvedMergeRepositoryPolicy[];
@@ -2735,6 +2779,9 @@ export function canonicalMergePolicyJson(input: {
       // CO22: a prepared repository changes the revision; an omitted one keeps
       // the digest byte-identical to pre-CO22 revisions.
       ...(repository.prepare !== undefined ? { prepare: [...repository.prepare] } : {}),
+      ...(repository.requiredContextApps !== undefined
+        ? { requiredContextApps: canonicalRequiredContextApps(repository.requiredContextApps) }
+        : {}),
       requiredContexts: [...repository.requiredContexts].sort(compareBytewise),
       shadow: repository.shadow,
       unattended: repository.unattended,

@@ -1617,6 +1617,7 @@ describe('ReleaseParkedWorktreesUseCase against a real bare remote', () => {
     const bare = path.join(root, 'origin.git');
     const clone = path.join(root, 'clone');
     git(root, 'init', '--bare', '-q', bare);
+    git(bare, 'config', 'receive.autogc', 'false');
     git(root, 'init', '-q', clone);
     git(clone, 'config', 'user.email', 'test@example.com');
     git(clone, 'config', 'user.name', 'Test');
