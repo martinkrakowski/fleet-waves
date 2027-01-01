@@ -8,6 +8,7 @@ import * as path from 'node:path';
 import { promisify } from 'node:util';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 
+import { CLONE_GIT_CONFIG_PINS } from '../GitClonePinning.helper.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import { decodeNestedCommitsOutput, readNestedCommits } from '../NestedCommits.helper.js';
 
@@ -496,15 +497,17 @@ describe('readNestedCommits', { timeout: 120_000 }, () => {
     expect(argv).toBeDefined();
     const gitIndex = argv?.lastIndexOf('git') ?? -1;
     expect(gitIndex).toBeGreaterThan(0);
-    expect(argv?.slice(gitIndex + 1, gitIndex + 8)).toEqual([
+    // The shared pins come from their one list, whose own test spells them out; the settings of the probe are text here.
+    const pinned = [
       '--no-optional-locks',
-      '-c', 'core.hooksPath=/dev/null',
-      '-c', 'core.fsmonitor=false',
-      '-c', 'core.sshCommand=ssh',
-    ]);
+      ...CLONE_GIT_CONFIG_PINS,
+      '-c', 'protocol.allow=never',
+      '-c', 'core.commitGraph=false',
+      '-c', 'core.multiPackIndex=false',
+    ];
+    expect(argv?.slice(gitIndex + 1)).toEqual(pinned);
 
-    const prefix =
-      '--no-optional-locks -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.sshCommand=ssh -c protocol.allow=never -c core.commitGraph=false -c core.multiPackIndex=false --git-dir=';
+    const prefix = `${pinned.join(' ')} --git-dir=`;
     const lines = (await fs.readFile(calls, 'utf8')).trimEnd().split('\n');
     expect(lines.length).toBe(7);
     expect(lines.map((line) => {
