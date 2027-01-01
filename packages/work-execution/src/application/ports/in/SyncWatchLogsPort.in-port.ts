@@ -25,6 +25,8 @@ export interface SyncWatchLogsRequest {
 }
 
 export interface SyncWatchLogsResult {
+  /** 1 when an earlier call had not returned: this call did nothing at all. */
+  readonly overlapped: number;
   /** The runs whose new lines were written to their watch log. */
   readonly synced: number;
   /** The runs whose lane log does not exist: not an error, but not an empty log either. */
@@ -33,7 +35,7 @@ export interface SyncWatchLogsResult {
   readonly skippedByCap: number;
   /** The runs whose next step was not started because the call's deadline had passed. */
   readonly skippedByDeadline: number;
-  /** The runs with a read or write that had not settled, started by this call or an earlier one. */
+  /** The runs with a read or write that had not settled, of this call or an earlier one. */
   readonly unsettled: number;
   /** The answers the source reported as overlong. */
   readonly overlong: number;

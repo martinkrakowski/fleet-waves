@@ -8,27 +8,25 @@
  * a run: every fault is counted, the position of that run stays where it was,
  * and the next call tries again. Nothing is journalled.
  *
- * One operation at a time per run. An operation is a sequence of port calls:
- * measure and remove an old log (first time only), read, append. While it is
- * open the run is `busy`, and every other call skips the run and counts it
- * `unsettled`. So no piece is read or appended twice, and nothing can be
- * started for a run, a new session included, behind a port call that may
- * still take effect.
+ * One call at a time. A call that starts while another has not returned does
+ * nothing and says so in `overlapped`; every call returns within its deadline.
  *
  * Every port call is bounded by the time left of the call. One that does not
- * settle in time leaves the run busy, and the caller gets its answer. What
- * the late port call then does to the state, at the moment it settles:
+ * settle in time ends the work on its run, and the call goes on. The run stays
+ * `busy` until that port call settles: later calls skip it and count it
+ * `unsettled`, so nothing, a new session included, is started behind a port
+ * call that may still take effect. What it does to the state when it settles:
  * - append, `appended`: the position moves past the piece, as if in time;
  * - append, refused or failed: the position stays, the piece is read again;
  * - read: the answer is dropped and never written, the position stays;
- * - size or remove: the run is unknown again, the next call starts over.
+ * - size or remove: nothing, the next call measures the log again.
  * A port call that never settles keeps its run busy for the life of this
  * object: that watch log stops growing, which each call shows in `unsettled`.
  *
- * The state lives in memory. A run that leaves the caller's list loses it, at
- * once or when its open operation ends. A log that exists for an unknown run
- * was written by another process, or before the run was dropped: its key
- * context is lost, so it is removed and copied again from zero.
+ * The state lives in memory. A call drops the runs that are not in its list,
+ * except busy ones. A log that exists for an unknown run was written by another
+ * process, or before the run was dropped: its key context is lost, so it is
+ * removed and copied again from zero.
  */
 
 import type { IsProxy } from '@fleet/shared';
@@ -82,12 +80,10 @@ interface RunState {
    * than a window; null when the position is at the start of a line.
    */
   longLineTail: string | null;
-  /** An operation of this run is open; nothing else may be started for it. */
+  /** A port call of an earlier step is still open; nothing may be started for the run. */
   busy: boolean;
   /** The log is known to hold only what this object wrote. */
   ready: boolean;
-  /** The run left the caller's list while it was busy. */
-  forgotten: boolean;
 }
 
 type SyncCounters = { -readonly [Key in keyof SyncWatchLogsResult]: number };
@@ -98,8 +94,6 @@ interface Operation {
   readonly state: RunState;
   readonly deadlineAt: number;
   readonly counters: SyncCounters;
-  /** A port call did not settle in time; its late settlement ends the operation. */
-  late: boolean;
 }
 
 type WatchLogOkResult = Extract<WatchLogReadResult, { readonly outcome: 'ok' }>;
@@ -114,6 +108,7 @@ interface PlannedCopy {
 
 function emptyCounters(): SyncCounters {
   return {
+    overlapped: 0,
     synced: 0,
     missing: 0,
     skippedByCap: 0,
@@ -162,6 +157,7 @@ export interface SyncWatchLogsDependencies {
 }
 
 export class SyncWatchLogsUseCase implements SyncWatchLogsPort {
+  private calling = false;
   private readonly states = new Map<string, RunState>();
   private readonly writer: WatchLogWriterPort | null;
   private readonly source: WatchLogSourcePort | null;
@@ -182,21 +178,26 @@ export class SyncWatchLogsUseCase implements SyncWatchLogsPort {
     if (writer === null || source === null) {
       return Object.freeze(counters);
     }
+    if (this.calling) {
+      return Object.freeze({ ...counters, overlapped: 1 });
+    }
+    this.calling = true;
     try {
+      this.dropRunsNotIn(request.runs);
       const deadlineAt = this.now() + CALL_DEADLINE_MS;
       for (const run of request.runs.slice(0, MAX_RUNS_PER_CALL)) {
         await this.syncRun(writer, source, run, deadlineAt, counters);
       }
-      this.forgetRunsNotIn(request.runs);
     } catch {
       // The port never throws: a failing clock or a malformed request is counted.
       counters.errors += 1;
+    } finally {
+      this.calling = false;
     }
-    // A copy: an operation that ends late must not change a returned result.
-    return Object.freeze({ ...counters });
+    return Object.freeze(counters);
   }
 
-  /** Opens one operation on the run, unless one is open already. */
+  /** Copies one run, unless a port call of an earlier call is still open for it. */
   private async syncRun(
     writer: WatchLogWriterPort,
     source: WatchLogSourcePort,
@@ -215,30 +216,14 @@ export class SyncWatchLogsUseCase implements SyncWatchLogsPort {
       written: 0,
       inPem: false,
       longLineTail: null,
-      busy: true,
+      busy: false,
       ready: false,
-      forgotten: false,
     };
-    // Claimed before the first await, so that no other call can come between.
-    state.busy = true;
     this.states.set(run.runId, state);
-    const operation: Operation = { run, state, deadlineAt, counters, late: false };
     try {
-      await this.copyRun(writer, source, operation);
+      await this.copyRun(writer, source, { run, state, deadlineAt, counters });
     } catch {
       counters.errors += 1;
-    } finally {
-      if (!operation.late) {
-        this.release(operation);
-      }
-    }
-  }
-
-  /** Ends the operation. An entry that is forgotten or not ready goes with it. */
-  private release({ run, state }: Operation): void {
-    state.busy = false;
-    if (state.forgotten || !state.ready) {
-      this.states.delete(run.runId);
     }
   }
 
@@ -246,7 +231,7 @@ export class SyncWatchLogsUseCase implements SyncWatchLogsPort {
    * One port call, bounded by the time left. Null when there is no value to go
    * on with: no time was left and nothing was started, the port call failed,
    * or it is still open. An open one keeps the run busy until it settles;
-   * `onLate` then sees its value before the run is released.
+   * `onLate` then sees its value first.
    */
   private async bounded<T>(
     operation: Operation,
@@ -254,7 +239,7 @@ export class SyncWatchLogsUseCase implements SyncWatchLogsPort {
     start: () => Promise<T>,
     onLate?: (value: T) => void,
   ): Promise<T | null> {
-    const { counters } = operation;
+    const { state, counters } = operation;
     const budget = Math.min(limitMs, operation.deadlineAt - this.now());
     if (!(budget > 0)) {
       counters.skippedByDeadline += 1;
@@ -268,12 +253,14 @@ export class SyncWatchLogsUseCase implements SyncWatchLogsPort {
     const first = await Promise.race([pending, timeout]);
     clearTimeout(timer);
     if (first === 'timeout') {
-      operation.late = true;
+      state.busy = true;
       counters.unsettled += 1;
       void pending
         .then((settled) => settled !== null && onLate?.(settled.value))
         .catch(() => undefined)
-        .then(() => this.release(operation));
+        .then(() => {
+          state.busy = false;
+        });
       return null;
     }
     if (first === null) {
@@ -306,9 +293,9 @@ export class SyncWatchLogsUseCase implements SyncWatchLogsPort {
       return;
     }
     if (answer.outcome === 'none') {
-      // A log that appears later is a new one and is read from its start.
+      // The position stays: the log may be back at the next call. The source
+      // reports a shorter log as `reset`, and that one is read from zero.
       counters.missing += 1;
-      rewind(state);
       return;
     }
     if (answer.outcome !== 'ok') {
@@ -429,12 +416,11 @@ export class SyncWatchLogsUseCase implements SyncWatchLogsPort {
     counters.skippedByCap += copy.cut && copy.text === '' ? 1 : 0;
   }
 
-  /** Drops the runs that left the caller's list; a busy one goes when it is released. */
-  private forgetRunsNotIn(runs: readonly SyncWatchLogsRun[]): void {
+  /** Drops the runs that are not in the list; a busy one stays until nothing is open. */
+  private dropRunsNotIn(runs: readonly SyncWatchLogsRun[]): void {
     const live = new Set(runs.map((run) => run.runId));
     for (const [runId, state] of [...this.states.entries()]) {
-      state.forgotten = !live.has(runId);
-      if (state.forgotten && !state.busy) {
+      if (!live.has(runId) && !state.busy) {
         this.states.delete(runId);
       }
     }

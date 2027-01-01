@@ -26,6 +26,7 @@ const HOST = 'lane-host-1';
 const WORKTREE = '/srv/fleet/worktrees/run-1';
 const SESSION = 'ses_2f7a';
 const NO_COUNTERS = {
+  overlapped: 0,
   synced: 0,
   missing: 0,
   skippedByCap: 0,
@@ -164,37 +165,6 @@ function growingSource(): FakeSource {
   });
 }
 
-/**
- * A writer whose append stays open until it is released, with the promise
- * that reports the moment that append was started. The first append is held
- * open by default.
- */
-function writerWithHeldAppend(heldAt = 1): {
-  readonly writer: FakeWriter;
-  readonly appendStarted: Promise<void>;
-  readonly release: () => void;
-} {
-  let signalStarted: (() => void) | undefined;
-  let releaseAppend: (() => void) | undefined;
-  const appendStarted = new Promise<void>((resolve) => {
-    signalStarted = resolve;
-  });
-  let appends = 0;
-  const writer = new FakeWriter({
-    append: () => {
-      appends += 1;
-      if (appends === heldAt) {
-        signalStarted?.();
-        return new Promise<WatchLogAppendResult>((resolve) => {
-          releaseAppend = () => resolve({ outcome: 'appended', bytes: 7 });
-        });
-      }
-      return { outcome: 'appended', bytes: 6 };
-    },
-  });
-  return { writer, appendStarted, release: () => releaseAppend?.() };
-}
-
 /** Lets every settled promise run its handlers, without any time passing. */
 async function flush(): Promise<void> {
   await vi.advanceTimersByTimeAsync(0);
@@ -247,6 +217,24 @@ describe('SyncWatchLogsUseCase', () => {
         writer: new FakeWriter({ size: () => ({ outcome: 'refused', reason: 'io-error' }) }),
       },
       {
+        label: 'the writer throws on the append',
+        source: new FakeSource(() => okAnswer('hello\n')),
+        writer: new FakeWriter({ append: () => new Error('the disk is gone') }),
+      },
+      {
+        label: 'the writer throws on the size',
+        source: new FakeSource(() => okAnswer('hello\n')),
+        writer: new FakeWriter({ size: () => new Error('the disk is gone') }),
+      },
+      {
+        label: 'the writer throws on the removal',
+        source: new FakeSource(() => okAnswer('hello\n')),
+        writer: new FakeWriter({
+          size: () => ({ outcome: 'ok', size: 5 }),
+          remove: () => new Error('the disk is gone'),
+        }),
+      },
+      {
         label: 'the planner refuses the text',
         source: new FakeSource(() => okAnswer('a line without its feed')),
         writer: new FakeWriter(),
@@ -278,7 +266,9 @@ describe('SyncWatchLogsUseCase', () => {
     const source = scriptedSource([
       okAnswer('before\n'),
       { outcome: 'none' },
-      okAnswer('a new log\n'),
+      okAnswer('after\n', { nextOffset: 13 }),
+      okAnswer('', { nextOffset: 0, reset: true }),
+      okAnswer('new log\n'),
     ]);
     const writer = new FakeWriter();
     const useCase = new SyncWatchLogsUseCase({ source, writer, nowMs: () => 0 });
@@ -286,12 +276,13 @@ describe('SyncWatchLogsUseCase', () => {
     await useCase.syncWatchLogs({ runs: [run()] });
     const result = await useCase.syncWatchLogs({ runs: [run()] });
     expect(result).toEqual({ ...NO_COUNTERS, missing: 1 });
-    expect(writtenText(writer)).toBe('before\n');
 
-    // A log that appears later is read from its start.
-    await useCase.syncWatchLogs({ runs: [run()] });
-    expect(source.reads.map((read) => read.offset)).toEqual([0, 7, 0]);
-    expect(writtenText(writer)).toBe('before\na new log\n');
+    // The log is back: the copy goes on. Only a shorter log is read from zero.
+    for (let round = 0; round < 3; round += 1) {
+      await useCase.syncWatchLogs({ runs: [run()] });
+    }
+    expect(source.reads.map((read) => read.offset)).toEqual([0, 7, 7, 13, 0]);
+    expect(writtenText(writer)).toBe('before\nafter\nnew log\n');
   });
 
   it('tells an empty lane log from a missing one', async () => {
@@ -446,40 +437,70 @@ describe('SyncWatchLogsUseCase', () => {
     expect(results[2].synced).toBe(1);
   });
 
-  it('lets one concurrent call read a run while the other counts it unsettled', async () => {
-    let call = 0;
-    let resolveFirst: ((answer: WatchLogReadResult) => void) | undefined;
-    const source = new FakeSource(() => {
-      call += 1;
-      if (call === 1) {
-        return new Promise<WatchLogReadResult>((resolve) => {
-          resolveFirst = resolve;
-        });
-      }
-      return okAnswer('second\n');
+  it('does nothing but say so when a call starts before an earlier one has returned', async () => {
+    let hold = false;
+    let answerFirst: ((answer: WatchLogReadResult) => void) | undefined;
+    const source = new FakeSource(({ offset }) => {
+      const line = okAnswer('a line\n', { nextOffset: offset + 7 });
+      return hold ? new Promise((resolve) => (answerFirst = () => resolve(line))) : line;
     });
     const writer = new FakeWriter();
     const useCase = new SyncWatchLogsUseCase({ source, writer, nowMs: () => 0 });
+    const both = { runs: [run(RUN_ID), run(SECOND_RUN_ID)] };
+    await useCase.syncWatchLogs(both);
 
-    const first = useCase.syncWatchLogs({ runs: [run(RUN_ID, 'ses_first')] });
-    const second = useCase.syncWatchLogs({ runs: [run(RUN_ID, 'ses_second')] });
-    const secondResult = await second;
-    expect(secondResult.unsettled).toBe(1);
-    expect(secondResult.synced).toBe(0);
+    hold = true;
+    const first = useCase.syncWatchLogs(both);
+    const overlapped = { ...NO_COUNTERS, overlapped: 1 };
+    // One names a further run, one names none: neither changes any state.
+    expect(await useCase.syncWatchLogs({ runs: [run(THIRD_RUN_ID)] })).toEqual(overlapped);
+    expect(await useCase.syncWatchLogs({ runs: [] })).toEqual(overlapped);
+    expect(source.reads).toHaveLength(3);
+    hold = false;
+    answerFirst?.(okAnswer(''));
+    expect((await first).synced).toBe(2);
 
-    while (source.reads.length === 0) {
-      await Promise.resolve();
-    }
-    resolveFirst?.(okAnswer('first\n'));
-    const firstResult = await first;
-    expect(firstResult.synced).toBe(1);
-    expect(source.reads).toHaveLength(1);
+    expect(await useCase.syncWatchLogs(both)).toEqual({ ...NO_COUNTERS, synced: 2 });
+    expect(source.reads.map((read) => read.offset)).toEqual([0, 0, 7, 7, 14, 14]);
+    expect(writer.appends).toHaveLength(6);
+    expect(writer.removals).toEqual([]);
+  });
 
-    const third = await useCase.syncWatchLogs({ runs: [run(RUN_ID, 'ses_second')] });
-    expect(third.synced).toBe(1);
-    expect(source.reads.map((read) => read.sessionId)).toEqual(['ses_first', 'ses_second']);
-    expect(source.reads.map((read) => read.offset)).toEqual([0, 0]);
-    expect(writer.appends.map((entry) => entry.text)).toEqual(['first\n', 'second\n']);
+  it('starts no removal for a run that was omitted while its size was open', async () => {
+    vi.useFakeTimers();
+    let answerSize: ((result: WatchLogSizeResult) => void) | undefined;
+    const source = growingSource();
+    const writer = new FakeWriter({
+      size: () => new Promise<WatchLogSizeResult>((resolve) => (answerSize = resolve)),
+    });
+    const useCase = new SyncWatchLogsUseCase({ source, writer });
+
+    const first = useCase.syncWatchLogs({ runs: [run()] });
+    await vi.advanceTimersByTimeAsync(3000);
+    await first;
+    await useCase.syncWatchLogs({ runs: [] });
+    answerSize?.({ outcome: 'ok', size: 5 });
+    await flush();
+
+    expect(writer.removals).toEqual([]);
+    expect(source.reads).toEqual([]);
+  });
+
+  it('works again after a call that failed as a whole', async () => {
+    let readings = 0;
+    const nowMs = (): number => {
+      readings += 1;
+      if (readings === 1) throw new Error('no clock');
+      return 0;
+    };
+    const useCase = new SyncWatchLogsUseCase({
+      source: growingSource(),
+      writer: new FakeWriter(),
+      nowMs,
+    });
+
+    expect(await useCase.syncWatchLogs({ runs: [run()] })).toEqual({ ...NO_COUNTERS, errors: 1 });
+    expect((await useCase.syncWatchLogs({ runs: [run()] })).synced).toBe(1);
   });
 
   it('skips a read when setup consumes the remaining deadline', async () => {
@@ -538,79 +559,18 @@ describe('SyncWatchLogsUseCase', () => {
     ]);
   });
 
-  it('keeps the state of a run whose copy is in flight when another call omits it', async () => {
+  it('drops the state of an omitted run and copies its log again when it is named later', async () => {
     const source = growingSource();
-    const { writer, appendStarted, release } = writerWithHeldAppend(2);
+    const writer = new FakeWriter();
     const useCase = new SyncWatchLogsUseCase({ source, writer, nowMs: () => 0 });
 
-    await useCase.syncWatchLogs({ runs: [run(RUN_ID)] });
-
-    const inFlight = useCase.syncWatchLogs({ runs: [run(RUN_ID)] });
-    await appendStarted;
-
-    const omitted = await useCase.syncWatchLogs({ runs: [] });
-    expect(omitted.synced).toBe(0);
-
-    const duringAppend = await useCase.syncWatchLogs({ runs: [run(RUN_ID)] });
-    expect(duringAppend.unsettled).toBe(1);
-    expect(duringAppend.synced).toBe(0);
-    expect(writer.removals).toEqual([]);
-    expect(source.reads).toHaveLength(2);
-
-    release();
-    const finished = await inFlight;
-    expect(finished.synced).toBe(1);
-    expect(writer.appends.map((entry) => entry.text)).toEqual(['first\n', 'second\n']);
-    expect(writer.removals).toEqual([]);
-
-    const after = await useCase.syncWatchLogs({ runs: [run(RUN_ID)] });
-    expect(after.restarted).toBe(0);
-    expect(source.reads.map((read) => read.offset)).toEqual([0, 6, 13]);
-  });
-
-  it('does not write the same lane output twice when a call omits a run whose first copy is in flight', async () => {
-    const source = growingSource();
-    const { writer, appendStarted, release } = writerWithHeldAppend(1);
-    const useCase = new SyncWatchLogsUseCase({ source, writer, nowMs: () => 0 });
-
-    const inFlight = useCase.syncWatchLogs({ runs: [run(RUN_ID)] });
-    await appendStarted;
-
+    await useCase.syncWatchLogs({ runs: [run()] });
     await useCase.syncWatchLogs({ runs: [] });
+    const after = await useCase.syncWatchLogs({ runs: [run()] });
 
-    const duringAppend = await useCase.syncWatchLogs({ runs: [run(RUN_ID)] });
-    expect(duringAppend.unsettled).toBe(1);
-    expect(duringAppend.synced).toBe(0);
-    expect(source.reads).toHaveLength(1);
-    expect(source.reads.map((read) => read.offset)).toEqual([0]);
-    expect(writer.appends).toEqual([]);
-
-    release();
-    const finished = await inFlight;
-    expect(finished.synced).toBe(1);
-    expect(writer.appends.map((entry) => entry.text)).toEqual(['first\n']);
-  });
-
-  it('drops the state of an omitted run once its copy has settled', async () => {
-    const source = growingSource();
-    const { writer, appendStarted, release } = writerWithHeldAppend(2);
-    const useCase = new SyncWatchLogsUseCase({ source, writer, nowMs: () => 0 });
-
-    await useCase.syncWatchLogs({ runs: [run(RUN_ID)] });
-
-    const inFlight = useCase.syncWatchLogs({ runs: [run(RUN_ID)] });
-    await appendStarted;
-
-    await useCase.syncWatchLogs({ runs: [] });
-    release();
-    await inFlight;
-
-    // The entry is gone now, so the next call that names the run finds a log
-    // without an entry and copies the lane output again from zero.
-    const after = await useCase.syncWatchLogs({ runs: [run(RUN_ID)] });
     expect(after.restarted).toBe(1);
     expect(writer.removals).toEqual([RUN_ID]);
-    expect(source.reads.map((read) => read.offset)).toEqual([0, 6, 0]);
+    expect(source.reads.map((read) => read.offset)).toEqual([0, 0]);
   });
 
   it('keeps key lines redacted after a header split across skipped pieces with an empty read between', async () => {
