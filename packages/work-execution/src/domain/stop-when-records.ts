@@ -114,7 +114,10 @@ function readTarget(raw: unknown): TargetRead {
   return { ok: false, reason: 'StopWhen target kind must be driver or run' };
 }
 
-function readRepository(raw: unknown): StopWhenCondition['repository'] | null {
+function readRepository(
+  raw: unknown,
+  allowDotRepositoryParts: boolean,
+): StopWhenCondition['repository'] | null {
   const exact = readExactDataRecord(raw, REPOSITORY_KEYS);
   if (exact === null) {
     return null;
@@ -122,28 +125,29 @@ function readRepository(raw: unknown): StopWhenCondition['repository'] | null {
   if (
     typeof exact.owner !== 'string' ||
     !REPOSITORY_PART.test(exact.owner) ||
-    exact.owner === '.' ||
-    exact.owner === '..'
+    (!allowDotRepositoryParts && (exact.owner === '.' || exact.owner === '..'))
   ) {
     return null;
   }
   if (
     typeof exact.repo !== 'string' ||
     !REPOSITORY_PART.test(exact.repo) ||
-    exact.repo === '.' ||
-    exact.repo === '..'
+    (!allowDotRepositoryParts && (exact.repo === '.' || exact.repo === '..'))
   ) {
     return null;
   }
   return { owner: exact.owner, repo: exact.repo };
 }
 
-function readCondition(raw: unknown): StopWhenCondition | null {
+function readCondition(
+  raw: unknown,
+  allowDotRepositoryParts: boolean,
+): StopWhenCondition | null {
   const exact = readExactDataRecord(raw, CONDITION_KEYS);
   if (exact === null || exact.kind !== 'pr-merged') {
     return null;
   }
-  const repository = readRepository(exact.repository);
+  const repository = readRepository(exact.repository, allowDotRepositoryParts);
   if (repository === null) {
     return null;
   }
@@ -166,7 +170,10 @@ function isValidFiredAt(state: StopWhenState, firedAtIso: unknown): boolean {
 }
 
 /** Never throws: exact keys, valid target and condition, safe id, states and timestamps. */
-export function readStopWhenRecord(raw: unknown): StopWhenReadResult {
+function readStopWhenRecordWithPolicy(
+  raw: unknown,
+  allowDotRepositoryParts: boolean,
+): StopWhenReadResult {
   try {
     const exact = readExactDataRecord(raw, RECORD_KEYS, ['claimedAtIso']);
     if (exact === null) {
@@ -185,7 +192,7 @@ export function readStopWhenRecord(raw: unknown): StopWhenReadResult {
     if (!targetRead.ok) {
       return targetRead;
     }
-    const condition = readCondition(exact.condition);
+    const condition = readCondition(exact.condition, allowDotRepositoryParts);
     if (condition === null) {
       return { ok: false, reason: 'StopWhen condition is invalid' };
     }
@@ -218,4 +225,14 @@ export function readStopWhenRecord(raw: unknown): StopWhenReadResult {
   } catch {
     return { ok: false, reason: 'StopWhen input could not be read' };
   }
+}
+
+/** Read a rule offered for storage, where dot repository parts are refused. */
+export function readStopWhenRecord(raw: unknown): StopWhenReadResult {
+  return readStopWhenRecordWithPolicy(raw, false);
+}
+
+/** Read a rule already stored, where dot repository parts stay readable. */
+export function readStoredStopWhenRecord(raw: unknown): StopWhenReadResult {
+  return readStopWhenRecordWithPolicy(raw, true);
 }
