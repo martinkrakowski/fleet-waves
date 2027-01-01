@@ -22,6 +22,12 @@ export type MergePolicyVetoMode = 'off' | 'shadow' | 'live';
 
 export type MergePolicyLandAdoptionMode = 'off' | 'shadow' | 'live';
 
+export type MergePolicyRuleName = 'identity' | 'size' | 'description' | 'docs' | 'base-overlap' | 'checks';
+
+export type MergePolicyRuleMode = 'off' | 'shadow' | 'enforce';
+
+export type MergePolicyRules = Readonly<Partial<Record<MergePolicyRuleName, MergePolicyRuleMode>>>;
+
 export interface MergePolicyRepository {
   readonly owner: string;
   readonly repo: string;
@@ -40,6 +46,16 @@ export interface MergePolicyRepository {
   readonly premergePosterLogin?: string | null;
   /** F223B-B2: present only when the resolved source carries the key; absent means off. */
   readonly landAdoption?: MergePolicyLandAdoptionMode;
+  /**
+   * Present only when the resolved source carries the key. Only written rule names are handed
+   * on: a rule left out has no mode here and reads as `off`, a permissive default with no
+   * effect until a rule reads this setting. Before any rule consumes `mergeRules`, decide
+   * whether omission should stay `off` or fail closed; never inherit `off` silently.
+   *
+   * A setting that is not plain data (a Proxy, an accessor, a non-object) makes the whole merge
+   * policy unknown, never a policy that carries no rule.
+   */
+  readonly mergeRules?: MergePolicyRules;
   /** The app that must post each named required check. Present only when the source carries the key. */
   readonly requiredContextApps?: Readonly<Record<string, string>>;
   readonly veto: { readonly mode: MergePolicyVetoMode; readonly holdConfidence: number };
