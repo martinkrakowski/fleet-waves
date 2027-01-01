@@ -20,7 +20,7 @@ import {
   type AdoptedCarryRecord,
 } from '../../../domain/adopted-carry.js';
 import { resolveLaneRunBaseBranch } from '../../../domain/base-branch.js';
-import { readLandAdoption, type LandAdoptionRecord } from '../../../domain/land-adoption.js';
+import { readLandAdoption } from '../../../domain/land-adoption.js';
 import type { MergePremergeCarryFact } from '../../../domain/merge-queue-decider.js';
 import type { MergeQueueEntryRecord } from '../../../domain/merge-queue-records.js';
 import { qualifyBaseMergeCarryChain, RECEIPT_CARRY_MAX_CHAIN_LINKS } from '../../../domain/receipt-carry.js';
@@ -59,6 +59,8 @@ export interface AdoptedCarryResult {
   /** Whether the entry is an adopted one (a readable adoption record exists for it). */
   readonly adopted: boolean;
 }
+
+export type PremergeCarryAnchor = { readonly baseBranch: string; readonly reviewedHeadOid: string; readonly reviewedPaths: readonly string[] };
 
 const EVIDENCE_BUDGET_MS = 60_000;
 const SHA_40 = /^[0-9a-f]{40}$/;
@@ -131,21 +133,21 @@ export async function gatherAdoptedPremergeCarry(
     if (entry.headOid === adoption.reviewedHeadOid) {
       return eligible(adoption, [adoption.reviewedHeadOid], 'head-unchanged', now, deps.isProxy);
     }
-    return await walk(deps, evidencePort, request, adoption, deadlineIso, now);
+    return await walkPremergeCarry(deps, evidencePort, request, adoption, deadlineIso, now);
   } catch {
     return UNKNOWN;
   }
 }
 
 function eligible(
-  adoption: LandAdoptionRecord,
+  anchor: PremergeCarryAnchor,
   heads: readonly string[],
   reason: 'head-unchanged' | 'base-merge-clean',
   now: string,
   isProxy: IsProxy,
 ): AdoptedCarryResult {
   const carry = readAdoptedCarry({
-    reviewedHeadOid: adoption.reviewedHeadOid,
+    reviewedHeadOid: anchor.reviewedHeadOid,
     carriedHeadOid: heads[heads.length - 1],
     chainHeads: [...heads],
     reason,
@@ -155,16 +157,16 @@ function eligible(
     return refusal('record-unreadable', true);
   }
   return Object.freeze({
-    fact: Object.freeze({ status: 'eligible' as const, receiptHeadOid: adoption.reviewedHeadOid }),
+    fact: Object.freeze({ status: 'eligible' as const, receiptHeadOid: anchor.reviewedHeadOid }),
     reason: null,
     carry: carry.record,
     adopted: true,
   });
 }
 
-async function readEvidence(
+export async function readEvidence(
   port: ReceiptCarryEvidencePort,
-  request: AdoptedCarryRequest,
+  request: Pick<AdoptedCarryRequest, 'mirrorDigest'>,
   baseBranch: string,
   reviewedHeadSha: string,
   newHeadSha: string,
@@ -196,16 +198,16 @@ function isEvidence(value: Evidence | { readonly code: string }): value is Evide
   return (value as Evidence).ok === true;
 }
 
-async function walk(
-  deps: AdoptedCarryDependencies,
+export async function walkPremergeCarry(
+  deps: Pick<AdoptedCarryDependencies, 'ciState' | 'isProxy'>,
   port: ReceiptCarryEvidencePort,
-  request: AdoptedCarryRequest,
-  adoption: LandAdoptionRecord,
+  request: Pick<AdoptedCarryRequest, 'entry' | 'mirrorDigest'>,
+  anchor: PremergeCarryAnchor,
   deadlineIso: string,
   now: string,
 ): Promise<AdoptedCarryResult> {
-  const baseBranch = adoption.baseBranch;
-  const reviewed = adoption.reviewedHeadOid;
+  const baseBranch = anchor.baseBranch;
+  const reviewed = anchor.reviewedHeadOid;
   // Phase 1: first-parent walk from the entry head back to the reviewed head, one read per step.
   const nodes: string[] = [request.entry.headOid];
   let cached: { readonly newHead: string; readonly evidence: Evidence } | null = null;
@@ -267,7 +269,7 @@ async function walk(
       automaticMergeTreeSha: evidence.automaticMergeTreeSha,
       newHeadTreeSha: evidence.newHeadTreeSha,
       prChangedPaths: evidence.prChangedPaths,
-      laneChangedPaths: [...adoption.reviewedPaths],
+      laneChangedPaths: [...anchor.reviewedPaths],
       // CI is read at the final head only; an intermediate head's CI is never consulted.
       ci: to === ciHead ? ci : 'passed',
       decidedAtIso: now,
@@ -277,11 +279,11 @@ async function walk(
   if (!verdict.carry) {
     return refusal(verdict.reason, true);
   }
-  return eligible(adoption, heads, 'base-merge-clean', now, deps.isProxy);
+  return eligible(anchor, heads, 'base-merge-clean', now, deps.isProxy);
 }
 
 async function readCi(
-  deps: AdoptedCarryDependencies,
+  deps: Pick<AdoptedCarryDependencies, 'ciState'>,
   headSha: string,
 ): Promise<'passed' | 'failed' | 'pending' | 'unknown'> {
   try {
