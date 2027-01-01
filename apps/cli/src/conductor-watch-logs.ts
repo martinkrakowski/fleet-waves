@@ -21,6 +21,8 @@ import {
 import type { FleetCliRuntime } from './composition.js';
 const MAX_RUNS_PER_CALL = 4;
 const WATCH_LOG_REMOVAL_BUDGET_MS = 1_000;
+/** The deadline of reading one run list from the stores, in milliseconds. */
+const RUN_LIST_DEADLINE_MS = 10_000;
 type CompletedPass = Extract<RunConductorPassResult, { readonly outcome: 'completed' }>;
 type ReapResult = ReapLaneWorktreesResult;
 interface WatchLogRemoval {
@@ -34,31 +36,49 @@ export interface ConductorWatchLogsDependencies {
   readonly print: (line: string) => void;
   readonly nowMs?: () => number;
   readonly takeLateErrors?: () => number;
+  /** Called before a step reads its run list, when no other step is open. */
+  readonly beforeStep?: () => void;
+}
+/** One append that has not settled, and whether its log was removed meanwhile. */
+interface OpenAppend {
+  readonly runId: string;
+  removed: boolean;
 }
 /** Serialises log removal with an append that may still write an open handle. */
 export class CoordinatedWatchLogWriter implements WatchLogWriterPort {
-  private readonly epochs = new Map<string, number>();
+  private readonly open = new Set<OpenAppend>();
   private readonly closed = new Set<string>();
   private lateErrors = 0;
   constructor(private readonly inner: WatchLogWriterPort) {}
   async append(runId: string, appendText: string): Promise<WatchLogAppendResult> {
     if (this.closed.has(runId)) return { outcome: 'refused', reason: 'io-error' };
-    const epoch = this.epochs.get(runId) ?? 0;
+    const append: OpenAppend = { runId, removed: false };
+    this.open.add(append);
     try {
       return await this.inner.append(runId, appendText);
     } finally {
-      if ((this.epochs.get(runId) ?? 0) !== epoch) await this.removeAgain(runId);
+      this.open.delete(append);
+      if (append.removed) await this.removeAgain(runId);
     }
   }
   size(runId: string): Promise<WatchLogSizeResult> { return this.inner.size(runId); }
   removeForRun(runId: string): Promise<WatchLogRemoveResult> {
-    this.bump(runId); return this.inner.removeForRun(runId);
+    this.markRemoved(runId); return this.inner.removeForRun(runId);
   }
   removeForReap(runId: string): Promise<WatchLogRemoveResult> {
-    this.closed.add(runId); this.bump(runId); return this.inner.removeForRun(runId);
+    this.closed.add(runId); this.markRemoved(runId); return this.inner.removeForRun(runId);
   }
   takeLateErrors(): number { const count = this.lateErrors; this.lateErrors = 0; return count; }
-  private bump(runId: string): void { this.epochs.set(runId, (this.epochs.get(runId) ?? 0) + 1); }
+  /**
+   * Forgets the reaped runs. Only a step that was open at the reap can still name
+   * one, so this is called between two steps; an append that is still open keeps its own mark.
+   */
+  forgetReaped(): void { this.closed.clear(); }
+  /** The number of entries held: the reaped runs and the open appends. */
+  get tracked(): number { return this.closed.size + this.open.size; }
+  private markRemoved(runId: string): void {
+    for (const append of this.open) if (append.runId === runId) append.removed = true;
+  }
   private async removeAgain(runId: string): Promise<void> {
     try {
       const removal = await this.inner.removeForRun(runId);
@@ -113,10 +133,11 @@ function runningRunOf(attempt: AttemptRecord | null): SyncWatchLogsRun | null {
     sessionId: attempt.sessionId,
   };
 }
+class DeadlineError extends Error {}
 async function within<T>(promise: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error('watch log removal timed out')), ms);
+    timer = setTimeout(() => reject(new DeadlineError('watch log deadline passed')), ms);
   });
   try {
     return await Promise.race([promise, deadline]);
@@ -135,6 +156,7 @@ export class ConductorWatchLogs {
   private readonly print: (line: string) => void;
   private readonly nowMs: () => number;
   private readonly takeLateErrors: () => number;
+  private readonly beforeStep: () => void;
   private pending: Promise<void> | null = null;
   private nextRun = 0;
   private extraErrors = 0;
@@ -146,6 +168,7 @@ export class ConductorWatchLogs {
     this.print = dependencies.print;
     this.nowMs = dependencies.nowMs ?? Date.now;
     this.takeLateErrors = dependencies.takeLateErrors ?? (() => 0);
+    this.beforeStep = dependencies.beforeStep ?? (() => undefined);
   }
   /** Starts the side step without waiting for it. */
   start(pass: CompletedPass): void {
@@ -155,6 +178,7 @@ export class ConductorWatchLogs {
       this.extraOverlaps += 1;
       return;
     }
+    this.beforeStep();
     const work = this.runStep(runIds);
     this.pending = work;
     void work.then(
@@ -196,22 +220,34 @@ export class ConductorWatchLogs {
   /**
    * One copy of the pass's runs. An empty list still calls the use case: it
    * forgets the runs it knows, so a lane whose source log was replaced starts
-   * again from zero and not from a position of the file that is gone.
+   * again from zero and not from a position of the file that is gone. Every
+   * empty pass calls it, because a run with an open port call is only forgotten
+   * by a call made after that one settled.
+   *
+   * Reading the list has a deadline. A list that is late is dropped and counted,
+   * its copy never starts, and the next pass starts a new step.
    */
   private async runStep(runIds: readonly string[]): Promise<void> {
     let result = emptyCounters();
+    const reading = { expired: false };
     try {
-      const runs = await this.readRuns(runIds);
+      const runs = await within(this.readRuns(runIds, reading), RUN_LIST_DEADLINE_MS);
       result = await this.sync.syncWatchLogs({ runs: this.turn(runs) });
-    } catch {
-      this.extraErrors += 1;
+    } catch (error) {
+      reading.expired = true;
+      if (error instanceof DeadlineError) result = { ...result, skippedByDeadline: 1 };
+      else this.extraErrors += 1;
     } finally {
       this.report(result);
     }
   }
-  private async readRuns(runIds: readonly string[]): Promise<readonly SyncWatchLogsRun[]> {
+  private async readRuns(
+    runIds: readonly string[],
+    reading: { readonly expired: boolean },
+  ): Promise<readonly SyncWatchLogsRun[]> {
     const runs: SyncWatchLogsRun[] = [];
     for (const runId of runIds) {
+      if (reading.expired) break;
       const record = await this.runtime.conductor.laneRunRepository.get(runId);
       if (record === null || record.parked !== null) continue;
       const attemptId = record.attemptIds.at(-1);
@@ -267,9 +303,9 @@ export class ConductorWatchLogs {
       try {
         const removal = await within(this.writer.removeForRun(runId), remaining);
         if (removal.outcome === 'refused') this.extraErrors += 1;
-      } catch {
+      } catch (error) {
         this.extraErrors += 1;
-        if (this.nowMs() >= deadline) return;
+        if (error instanceof DeadlineError || this.nowMs() >= deadline) return;
       }
     }
   }
@@ -312,5 +348,6 @@ export function composeConductorWatchLogs(
     writer: { removeForRun: (runId) => writer.removeForReap(runId) },
     print,
     takeLateErrors: () => writer.takeLateErrors(),
+    beforeStep: () => writer.forgetReaped(),
   });
 }
