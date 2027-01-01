@@ -128,7 +128,7 @@ import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { DetachedGateJobs, gateJobKeyHash, type BatchJobStatusResult, type DetachedPollRequest, type DetachedPollResult } from './DetachedGateJobs.helper.js';
 import type { DetachedGateJobsOptions } from './DetachedGateJobs.helper.js';
 import { SEQUENCE_DEADLINE_SLACK_SECONDS, sequenceSupervisorRef } from './GateSequence.helper.js';
-import { RECORDED_OBJECTS_GIT_ENV_VARS, ownRepositoryIsReadable } from './GitClonePinning.helper.js';
+import { CLONE_GIT_CONFIG_PINS, RECORDED_OBJECTS_GIT_ENV_VARS, ownRepositoryIsReadable } from './GitClonePinning.helper.js';
 import { hostVerbsOf } from './HostVerbs.helper.js';
 import type { GateJobRecord } from '../../application/ports/out/GatePredicatePort.out-port.js';
 
@@ -478,12 +478,6 @@ async function withinMs<T>(work: Promise<T>, ms: number): Promise<T | null> {
 /** Yarn's marker that the worktree's dependencies are installed (node-modules linker). */
 const YARN_STATE_FILE = join('node_modules', '.yarn-state.yml');
 const YARN_INSTALL_ARGV: readonly string[] = ['yarn', 'install', '--immutable'];
-const GIT_HARDENING: readonly string[] = [
-  '-c',
-  'core.fsmonitor=false',
-  '-c',
-  'core.hooksPath=/dev/null',
-];
 
 /**
  * Reads one own data property of untrusted runtime input without ever
@@ -3342,7 +3336,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     argv: readonly string[],
   ): Promise<CommandRunResult> {
     return executor.run(
-      ['env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', worktreePath, ...GIT_HARDENING, ...argv],
+      ['env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', worktreePath, ...CLONE_GIT_CONFIG_PINS, ...argv],
       { cwd: worktreePath, timeoutMs: GIT_TIMEOUT_MS },
     );
   }
