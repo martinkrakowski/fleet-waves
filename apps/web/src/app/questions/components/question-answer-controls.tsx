@@ -11,7 +11,11 @@ import { useRouter } from "next/navigation";
 import { AlertBox, Button, Select } from "@fleet/ui";
 import { canAnswerQuestion } from "../../../lib/api/question-answers";
 import type { QuestionView } from "../map-question";
-import { answerDialogCopy, createAnswerFlow } from "./question-answer-flow";
+import {
+  answerDialogCopy,
+  createAnswerFlow,
+  type AnswerFlowState,
+} from "./question-answer-flow";
 import styles from "../questions.module.css";
 
 // 1365 * 3 UTF-8 bytes = 4095, always within the helper's 4096-byte limit.
@@ -20,12 +24,14 @@ const MAX_FIELD_LENGTH = 1365;
 export function QuestionAnswerControls({ question }: { question: QuestionView }) {
   const router = useRouter();
   const [flow] = useState(() => createAnswerFlow());
+  const [state, setState] = useState<AnswerFlowState>(() => flow.state);
   const [optionId, setOptionId] = useState("");
   const [text, setText] = useState("");
   const [reason, setReason] = useState("");
 
   useEffect(() => {
     flow.sync(question);
+    setState(flow.state);
   }, [flow, question]);
 
   useEffect(() => {
@@ -38,7 +44,6 @@ export function QuestionAnswerControls({ question }: { question: QuestionView })
     return null;
   }
 
-  const state = flow.state;
   const blocked = state.busy || state.locked;
   const answerBlank = optionId.trim().length === 0 && text.trim().length === 0;
   const copy =
@@ -53,8 +58,21 @@ export function QuestionAnswerControls({ question }: { question: QuestionView })
   const textId = `question-answer-text-${question.questionId}`;
   const reasonId = `question-answer-reason-${question.questionId}`;
 
+  function openDialog(action: Parameters<typeof flow.open>[1]): void {
+    flow.open(question, action);
+    setState(flow.state);
+  }
+
+  function cancelDialog(): void {
+    flow.cancel();
+    setState(flow.state);
+  }
+
   async function onConfirm(): Promise<void> {
-    const result = await flow.confirm(question);
+    const pending = flow.confirm(question);
+    setState(flow.state);
+    const result = await pending;
+    setState(flow.state);
     if (result !== null) {
       void router.refresh();
     }
@@ -68,7 +86,7 @@ export function QuestionAnswerControls({ question }: { question: QuestionView })
           variant="outline"
           size="sm"
           disabled={blocked}
-          onClick={() => flow.open(question, { shape: "accept" })}
+          onClick={() => openDialog({ shape: "accept" })}
         >
           Accept recommendation
         </Button>
@@ -105,7 +123,7 @@ export function QuestionAnswerControls({ question }: { question: QuestionView })
           size="sm"
           disabled={blocked || answerBlank}
           onClick={() =>
-            flow.open(question, {
+            openDialog({
               shape: "answer",
               ...(optionId.length > 0 ? { optionId } : {}),
               ...(text.trim().length > 0 ? { text } : {}),
@@ -132,7 +150,7 @@ export function QuestionAnswerControls({ question }: { question: QuestionView })
           size="sm"
           disabled={blocked}
           onClick={() =>
-            flow.open(question, {
+            openDialog({
               shape: "reject",
               ...(reason.trim().length > 0 ? { reason } : {}),
             })
@@ -150,7 +168,7 @@ export function QuestionAnswerControls({ question }: { question: QuestionView })
           busy={state.busy}
           confirmDisabled={state.busy}
           onConfirm={() => void onConfirm()}
-          onCancel={() => flow.cancel()}
+          onCancel={() => cancelDialog()}
         >
           <p>{copy.does}</p>
           <p>{copy.doesNot}</p>

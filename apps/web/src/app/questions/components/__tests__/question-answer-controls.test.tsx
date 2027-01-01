@@ -2,13 +2,15 @@
  * Contracts for the owner-question answer controls. There is no DOM testing
  * library in the web suite: every decision is tested on the pure flow with a
  * fake sender, the markup is rendered to static HTML with a mocked router,
- * and the wiring is pinned against component source.
+ * and a held-hook renderer presses the real controls to check the React
+ * wiring.
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { createElement } from "react";
+import { createElement, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AlertBox, Button } from "@fleet/ui";
 import {
   answerConfirmBody,
   type OwnerQuestionAnswerAction,
@@ -35,6 +37,54 @@ vi.mock("../question-answer-flow", async (load) => {
     ...actual,
     createAnswerFlow: (options?: { readonly send?: AnswerSender }) =>
       primed.flow ?? actual.createAnswerFlow(options),
+  };
+});
+
+const hooks = vi.hoisted(() => ({
+  slots: [] as {
+    kind?: "state" | "effect";
+    value?: unknown;
+    deps?: readonly unknown[];
+    effect?: () => void | (() => void);
+    pending?: boolean;
+  }[],
+  next: 0,
+  dirty: false,
+}));
+
+function sameDeps(a?: readonly unknown[], b?: readonly unknown[]): boolean {
+  if (a === undefined || b === undefined) return false;
+  return a.length === b.length && a.every((value, index) => Object.is(value, b[index]));
+}
+
+vi.mock("react", async (load) => {
+  const actual = await load<typeof import("react")>();
+  return {
+    ...actual,
+    useState: <T,>(initial: T | (() => T)) => {
+      const at = hooks.next++;
+      const slot = hooks.slots[at] ?? (hooks.slots[at] = { kind: "state" as const });
+      if (!("value" in slot)) {
+        slot.value = typeof initial === "function" ? (initial as () => T)() : initial;
+      }
+      const setValue = (next: T | ((previous: T) => T)): void => {
+        slot.value =
+          typeof next === "function"
+            ? (next as (previous: T) => T)(slot.value as T)
+            : next;
+        hooks.dirty = true;
+      };
+      return [slot.value as T, setValue] as const;
+    },
+    useEffect: (effect: () => void | (() => void), deps?: readonly unknown[]) => {
+      const at = hooks.next++;
+      const slot = hooks.slots[at] ?? (hooks.slots[at] = { kind: "effect" as const });
+      if (!sameDeps(slot.deps, deps)) {
+        slot.deps = deps;
+        slot.effect = effect;
+        slot.pending = true;
+      }
+    },
   };
 });
 
@@ -112,18 +162,116 @@ function primedFlow(
   };
 }
 
+type Props = Record<string, unknown> & { children?: ReactNode };
+type Node = ReactElement<Props>;
+
+function nodes(tree: ReactNode): Node[] {
+  if (Array.isArray(tree)) return tree.flatMap(nodes);
+  if (typeof tree !== "object" || tree === null || !("props" in tree)) return [];
+  const node = tree as Node;
+  return [node, ...nodes(node.props.children)];
+}
+
+function text(tree: ReactNode): string {
+  if (Array.isArray(tree)) return tree.map(text).join("");
+  if (typeof tree === "string" || typeof tree === "number") return String(tree);
+  if (typeof tree !== "object" || tree === null || !("props" in tree)) return "";
+  return text((tree as Node).props.children);
+}
+
+function resetHooks(): void {
+  hooks.slots = [];
+  hooks.next = 0;
+  hooks.dirty = false;
+}
+
+function runEffects(): void {
+  for (const slot of hooks.slots) {
+    if (slot.kind === "effect" && slot.pending === true && slot.effect !== undefined) {
+      slot.pending = false;
+      slot.effect();
+    }
+  }
+}
+
+function renderTree(input: QuestionView): Node[] {
+  hooks.next = 0;
+  hooks.dirty = false;
+  return nodes(QuestionAnswerControls({ question: input }));
+}
+
+/** Rerenders like React does: only when a state setter was called. */
+function settle(input: QuestionView, tree: Node[]): Node[] {
+  if (!hooks.dirty) return tree;
+  let current = renderTree(input);
+  runEffects();
+  if (hooks.dirty) current = renderTree(input);
+  return current;
+}
+
+function act(
+  input: QuestionView,
+  tree: Node[],
+  event: () => void,
+): Node[] {
+  hooks.dirty = false;
+  event();
+  return settle(input, tree);
+}
+
+function mountInteractive(input: QuestionView): Node[] {
+  resetHooks();
+  let tree = renderTree(input);
+  runEffects();
+  if (hooks.dirty) tree = renderTree(input);
+  return tree;
+}
+
+function updateInteractive(input: QuestionView): Node[] {
+  const next = renderTree(input);
+  runEffects();
+  return settle(input, next);
+}
+
+function staticMarkup(input: QuestionView): string {
+  resetHooks();
+  return renderToStaticMarkup(createElement(QuestionAnswerControls, { question: input }));
+}
+
+function findButton(tree: Node[], label: string): Node {
+  const button = tree.find((node) => node.type === Button && text(node) === label);
+  if (button === undefined) throw new Error(`missing button: ${label}`);
+  return button;
+}
+
+function findDialog(tree: Node[]): Node | undefined {
+  return tree.find((node) => node.type === AlertBox);
+}
+
 beforeEach(() => {
   router.refresh.mockClear();
+  resetHooks();
 });
 
 afterEach(() => {
   primed.flow = null;
+  resetHooks();
 });
 
 describe("QuestionAnswerControls and its flow", () => {
   it("opening a dialog sends nothing until it is confirmed", async () => {
     const send = vi.fn<AnswerSender>(() => Promise.resolve(answered()));
     const flow = createAnswerFlow({ send });
+    primed.flow = flow;
+    let tree = mountInteractive(question);
+    tree = act(
+      question,
+      tree,
+      findButton(tree, "Accept recommendation").props.onClick as () => void,
+    );
+    expect(findDialog(tree)?.props.open).toBe(true);
+    expect(send).not.toHaveBeenCalled();
+
     expect(flow.open(question, accept)).toBe(true);
     expect(flow.state.open).toBe(true);
     expect(flow.state.question).toEqual(snapshot);
@@ -307,7 +455,7 @@ describe("QuestionAnswerControls and its flow", () => {
   });
 
   it("renders controls for an open two-way question only", () => {
-    const html = renderToStaticMarkup(createElement(QuestionAnswerControls, { question }));
+    const html = staticMarkup(question);
     expect(html).toContain("Accept recommendation");
     expect(html).toContain("Record answer");
     expect(html).toContain("Reject question");
@@ -321,7 +469,7 @@ describe("QuestionAnswerControls and its flow", () => {
       { ...question, state: "answered" as const },
       { ...question, questionId: "../escape" },
     ]) {
-      expect(renderToStaticMarkup(createElement(QuestionAnswerControls, { question: closed }))).toBe("");
+      expect(staticMarkup(closed)).toBe("");
     }
 
     expect(controls.startsWith('"use client"')).toBe(true);
@@ -363,7 +511,7 @@ describe("QuestionAnswerControls and its flow", () => {
     const body = answerConfirmBody(question, accept);
     for (const item of cases) {
       primed.flow = primedFlow(item.action, "Answer recorded.");
-      const html = renderToStaticMarkup(createElement(QuestionAnswerControls, { question }));
+      const html = staticMarkup(question);
       const does = answerConfirmBody(question, item.action).does.replace(/"/g, "&quot;");
       expect(html).toContain(item.title);
       expect(html).toContain(item.label);
@@ -382,19 +530,91 @@ describe("QuestionAnswerControls and its flow", () => {
     expect(flowSource).toContain("answerConfirmBody(question, action)");
   });
 
-  it("buttons only open the dialog and only the dialog confirms", () => {
-    const buttons = controls.match(/<Button[\s\S]*?<\/Button>/g) ?? [];
-    expect(buttons).toHaveLength(3);
-    for (const button of buttons) {
-      expect(button).toContain("flow.open(");
-      expect(button).not.toContain("flow.confirm");
-      expect(button).not.toContain("send(");
-    }
+  it("a changed question closes the mounted dialog", () => {
+    const send = vi.fn<AnswerSender>(() => Promise.resolve(answered()));
+    const flow = createAnswerFlow({ send });
+    primed.flow = flow;
+
+    let tree = mountInteractive(question);
+    tree = act(question, tree, findButton(tree, "Accept recommendation").props.onClick as () => void);
+    expect(findDialog(tree)?.props.open).toBe(true);
+
+    tree = updateInteractive({ ...question, revision: 4 });
+    expect(findDialog(tree)).toBeUndefined();
+    expect(send).not.toHaveBeenCalled();
+    const status = tree.find((node) => node.props.role === "status");
+    expect(status).toBeDefined();
+    expect(text(status!.props.children)).toContain(QUESTION_CHANGED_MESSAGE);
+  });
+
+  it("buttons only open the dialog and only the dialog confirms", async () => {
+    const pending = deferred();
+    const send = vi.fn<AnswerSender>(() => pending.promise);
+    const flow = createAnswerFlow({ send });
+    primed.flow = flow;
+
+    let tree = mountInteractive(question);
+    expect(findDialog(tree)).toBeUndefined();
+
+    tree = act(question, tree, findButton(tree, "Accept recommendation").props.onClick as () => void);
+    expect(send).not.toHaveBeenCalled();
+    expect(findDialog(tree)?.props.open).toBe(true);
+    tree = act(question, tree, findDialog(tree)!.props.onCancel as () => void);
+    expect(findDialog(tree)).toBeUndefined();
+
+    const textInput = tree.find(
+      (node) =>
+        node.type === "input" &&
+        node.props.id === `question-answer-text-${question.questionId}`,
+    )!;
+    tree = act(question, tree, () => {
+      (textInput.props.onChange as (event: { target: { value: string } }) => void)({
+        target: { value: "hold the queue" },
+      });
+    });
+    tree = act(question, tree, findButton(tree, "Record answer").props.onClick as () => void);
+    expect(send).not.toHaveBeenCalled();
+    expect(findDialog(tree)?.props.confirmLabel).toBe("Record answer");
+    tree = act(question, tree, findDialog(tree)!.props.onCancel as () => void);
+
+    const reasonInput = tree.find(
+      (node) =>
+        node.type === "input" &&
+        node.props.id === `question-answer-reason-${question.questionId}`,
+    )!;
+    tree = act(question, tree, () => {
+      (reasonInput.props.onChange as (event: { target: { value: string } }) => void)({
+        target: { value: "already decided" },
+      });
+    });
+    tree = act(question, tree, findButton(tree, "Reject question").props.onClick as () => void);
+    expect(send).not.toHaveBeenCalled();
+    expect(findDialog(tree)?.props.confirmLabel).toBe("Reject question");
+    tree = act(question, tree, findDialog(tree)!.props.onCancel as () => void);
+
+    tree = act(question, tree, findButton(tree, "Accept recommendation").props.onClick as () => void);
+    const dialog = findDialog(tree)!;
+    expect(dialog.props.open).toBe(true);
+    expect(dialog.props).toMatchObject({ busy: false, confirmDisabled: false });
+    expect(send).not.toHaveBeenCalled();
+
+    tree = act(question, tree, dialog.props.onConfirm as () => void);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith(snapshot, accept);
+    expect(findDialog(tree)?.props).toMatchObject({
+      open: true,
+      busy: true,
+      confirmDisabled: true,
+    });
+
+    pending.resolve(answered());
+    await vi.waitFor(() => expect(router.refresh).toHaveBeenCalledTimes(1));
+    tree = settle(question, tree);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(findDialog(tree)).toBeUndefined();
+    expect(findButton(tree, "Accept recommendation").props.disabled).toBe(true);
     expect(controls).toContain("onConfirm={() => void onConfirm()}");
-    expect(controls).toContain("onCancel={() => flow.cancel()}");
-    expect(controls).toContain("await flow.confirm(question)");
-    expect(controls).toContain("void router.refresh()");
-    expect(controls).not.toMatch(/<Button[^>]*onClick=\{\(\) => void onConfirm/);
+    expect(controls).toContain("onCancel={() => cancelDialog()}");
     expect(flowSource).toContain("state.busy = true;");
     expect(flowSource.indexOf("state.busy = true;")).toBeLessThan(
       flowSource.indexOf("await send(copy, action);"),
