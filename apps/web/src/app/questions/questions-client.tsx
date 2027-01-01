@@ -93,7 +93,7 @@ export function QuestionsClient({ data }: { data: QuestionsData }) {
     <div className={styles.page}>
       <PageHeader
         title="Questions"
-        description="Questions the orchestrator asked the owner. Read-only: nothing here answers, approves or grants anything. A one-way question is answered only by the owner's signed decision for its linked request."
+        description="An open two-way question can be answered here after a confirmation; an answer grants, merges and starts nothing. A one-way question is answered only by the owner's signed decision for its linked request."
         actions={actions}
       />
       <p className={styles.meta}>
