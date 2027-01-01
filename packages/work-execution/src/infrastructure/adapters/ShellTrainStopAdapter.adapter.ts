@@ -37,15 +37,18 @@ export interface ShellTrainStopAdapterOptions {
   readonly legacyStateDir?: string;
 }
 
+/** `damaged` is known-invalid content; `unreadable` means the read failed and may hide a valid revision. */
 type BoundedTextRead =
   | { readonly status: 'missing' }
   | { readonly status: 'unreadable' }
+  | { readonly status: 'damaged' }
   | { readonly status: 'directory' }
   | { readonly status: 'ok'; readonly text: string };
 
 type MarkRead =
   | { readonly status: 'missing' }
   | { readonly status: 'unreadable' }
+  | { readonly status: 'damaged' }
   | { readonly status: 'directory' }
   | { readonly status: 'ok'; readonly text: string; readonly mark: ShellStopMark };
 
@@ -73,6 +76,9 @@ async function readBoundedText(target: string): Promise<BoundedTextRead> {
   if (result.status === 'ok') {
     return { status: 'ok', text: result.bytes.toString('utf8') };
   }
+  if (result.status === 'too-large') {
+    return { status: 'damaged' };
+  }
   if (result.status === 'not-regular-file') {
     try {
       const stats = await lstat(target);
@@ -82,6 +88,7 @@ async function readBoundedText(target: string): Promise<BoundedTextRead> {
     } catch {
       return { status: 'unreadable' };
     }
+    return { status: 'damaged' };
   }
   return { status: 'unreadable' };
 }
@@ -93,7 +100,7 @@ async function readMark(target: string): Promise<MarkRead> {
   }
   const mark = parseShellStopMark(read.text);
   if (mark === null) {
-    return { status: 'unreadable' };
+    return { status: 'damaged' };
   }
   return { status: 'ok', text: read.text, mark };
 }
@@ -113,7 +120,7 @@ function readFromSecondMark(second: MarkRead): ShellStopRead {
   if (second.status === 'missing') {
     return { status: 'running', revision: null };
   }
-  if (second.status === 'unreadable' || second.status === 'directory') {
+  if (second.status === 'unreadable' || second.status === 'damaged' || second.status === 'directory') {
     return { status: 'unreadable' };
   }
   if (second.mark.side === 'shell') {
@@ -193,18 +200,18 @@ export class ShellTrainStopAdapter implements ShellTrainStopPort {
   private async readLocked(dir: string): Promise<ShellStopRead> {
     const markPath = join(dir, MARK_FILE_NAME);
     const first = await readMark(markPath);
-    if (first.status === 'unreadable' || first.status === 'directory') {
+    if (first.status === 'unreadable' || first.status === 'damaged' || first.status === 'directory') {
       return { status: 'unreadable' };
     }
     if (first.status === 'ok' && first.mark.side === 'shell') {
       return readFromSecondMark(await readMark(markPath));
     }
     const answer = await readMark(join(dir, ACK_FILE_NAME));
-    if (answer.status === 'unreadable' || answer.status === 'directory') {
+    if (answer.status === 'unreadable' || answer.status === 'damaged' || answer.status === 'directory') {
       return { status: 'unreadable' };
     }
     const second = await readMark(markPath);
-    if (second.status === 'unreadable' || second.status === 'directory') {
+    if (second.status === 'unreadable' || second.status === 'damaged' || second.status === 'directory') {
       return { status: 'unreadable' };
     }
     if (!sameMark(first, second)) {
@@ -229,7 +236,7 @@ export class ShellTrainStopAdapter implements ShellTrainStopPort {
     if (current.status === 'directory') {
       return { outcome: 'refused', reason: 'write-failed' };
     }
-    if (current.status === 'unreadable') {
+    if (current.status === 'unreadable' || current.status === 'damaged') {
       return { outcome: 'refused', reason: 'unreadable' };
     }
     if (current.status === 'ok') {
@@ -255,6 +262,11 @@ export class ShellTrainStopAdapter implements ShellTrainStopPort {
     text: string,
   ): Promise<ShellTrainStopWriteResult> {
     const current = await readMark(join(dir, MARK_FILE_NAME));
+    if (current.status === 'unreadable') {
+      // The mark may hold a newer stop that cannot be checked. Fail closed: a
+      // writable directory must not let an older lift replace that mark.
+      return { outcome: 'refused', reason: 'unreadable' };
+    }
     if (current.status === 'ok') {
       if (current.mark.side === 'shell' && current.mark.revision >= revision) {
         return { outcome: 'unchanged' };

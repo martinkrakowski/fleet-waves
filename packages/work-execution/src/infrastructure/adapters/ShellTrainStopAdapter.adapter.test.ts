@@ -2,11 +2,30 @@ import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { formatShellStopMark } from '../../domain/merge-owner.js';
 import { ShellTrainStopAdapter } from './ShellTrainStopAdapter.adapter.js';
 import { withFileLock } from './file-store.js';
+
+/** Makes one bounded read fail as a temporary filesystem error. */
+const transientRead = vi.hoisted(() => ({
+  unreadablePath: undefined as string | undefined,
+}));
+
+vi.mock('./file-store.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./file-store.js')>();
+  return {
+    ...actual,
+    readBoundedStoreBytes: async (filePath: string, maxBytes?: number) => {
+      if (transientRead.unreadablePath === filePath) {
+        transientRead.unreadablePath = undefined;
+        throw new Error('temporarily unreadable');
+      }
+      return actual.readBoundedStoreBytes(filePath, maxBytes);
+    },
+  };
+});
 
 const MARK = 'merge-owner';
 const ACK = 'merge-owner.ack';
@@ -47,6 +66,7 @@ describe('ShellTrainStopAdapter', () => {
   const dirs: string[] = [];
 
   afterEach(async () => {
+    transientRead.unreadablePath = undefined;
     await Promise.all(dirs.splice(0).map((dir: string) => rm(dir, { recursive: true, force: true })));
   });
 
@@ -209,6 +229,23 @@ describe('ShellTrainStopAdapter', () => {
 
     const after = await snapshot(dir);
     expect(after).toEqual(before);
+  });
+
+  it('an older lift leaves a temporarily unreadable newer platform mark in place', async () => {
+    const dir = await makeDir();
+    const markPath = join(dir, MARK);
+    const newerMark = markText('platform', 9);
+    await writeMark(dir, newerMark);
+    transientRead.unreadablePath = markPath;
+    const adapter = new ShellTrainStopAdapter({ legacyStateDir: dir });
+
+    expect(await adapter.lift({ revision: 4, nowIso: AT2 })).toEqual({
+      outcome: 'refused',
+      reason: 'unreadable',
+    });
+
+    expect(await readFile(markPath, 'utf8')).toBe(newerMark);
+    expect(await adapter.read()).toEqual({ status: 'stopping', revision: 9 });
   });
 
   it('creates no folder and follows no link', async () => {
