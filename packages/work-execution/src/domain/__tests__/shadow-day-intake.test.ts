@@ -668,6 +668,30 @@ describe('shadow day intake (S8)', () => {
     });
   });
 
+  it('a named pull request with another base is not left out', () => {
+    const shellLive = [key(1), key(2)];
+    const importPresent = [key(1), key(2)];
+    const base = { shellLive, fleetLive: [key(1)], importPresent };
+    const otherBase = twoSamples(
+      { ...base, parkedAndDropped: [key(2, HEAD, 'chain/other')] },
+      { ...base, parkedAndDropped: [key(2, HEAD, 'chain/other')] },
+    );
+    expect(evaluateShadowIntake(otherBase)).toMatchObject({
+      status: 'fail',
+      reason: 'enqueue-coverage-divergence',
+      aShellCount: 2,
+    });
+    const sameBase = twoSamples(
+      { ...base, parkedAndDropped: [key(2, HEAD, 'main')] },
+      { ...base, parkedAndDropped: [key(2, HEAD, 'main')] },
+    );
+    expect(evaluateShadowIntake(sameBase)).toMatchObject({
+      status: 'pass',
+      reason: 'intake-equal',
+      aShellCount: 1,
+    });
+  });
+
   it('refuses a malformed list and a getter for it', () => {
     const shellLive = [key(1), key(2)];
     const importPresent = [key(1), key(2)];

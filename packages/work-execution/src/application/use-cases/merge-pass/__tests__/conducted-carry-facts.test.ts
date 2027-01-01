@@ -391,4 +391,92 @@ describe('gatherConductedPremergeCarry', () => {
     }).deps, { entry: current, repoRecords: [p4, p3, p2, p1, current], mirrorDigest: '0123456789ab', deadlineIso: DEADLINE });
     expect(threeBack).toEqual({ fact: { status: 'eligible', receiptHeadOid: H1 }, reason: null });
   });
+
+  it('does not carry a reviewed head that changes no path', async () => {
+    const reviewed = entry({ entryId: '01JB0000000000000000000000', headOid: REVIEWED, enqueuedBy: 'conductor', supersedes: null, state: 'superseded' });
+    const current = entry({ entryId: '01JB0000000000000000000001', headOid: H1, supersedes: reviewed.entryId });
+    const base = { entry: current, repoRecords: [reviewed, current], mirrorDigest: '0123456789ab', deadlineIso: DEADLINE };
+    const noPaths = clean(REVIEWED, { prChangedPaths: [] });
+    const journal = [premergeResult(REVIEWED, 'premerge-success')];
+
+    const ok = rig({ answers: { [`${REVIEWED}>${REVIEWED}`]: clean(REVIEWED), [`${REVIEWED}>${H1}`]: clean(REVIEWED) }, journal });
+    expect((await gatherConductedPremergeCarry(ok.deps, base)).fact).toEqual({ status: 'eligible', receiptHeadOid: REVIEWED });
+
+    const r = rig({ answers: { [`${REVIEWED}>${REVIEWED}`]: noPaths, [`${REVIEWED}>${H1}`]: noPaths }, journal });
+    expect(await gatherConductedPremergeCarry(r.deps, base)).toEqual({ fact: { status: 'unknown' }, reason: 'unknown-evidence' });
+    expect(r.evidenceCalls).toEqual([{ reviewedHeadSha: REVIEWED, newHeadSha: REVIEWED }]);
+    expect(r.ciCalls).toEqual([]);
+  });
+
+  it('does not carry when the read of the reviewed head throws', async () => {
+    const reviewed = entry({ entryId: '01JB0000000000000000000000', headOid: REVIEWED, enqueuedBy: 'conductor', supersedes: null, state: 'superseded' });
+    const current = entry({ entryId: '01JB0000000000000000000001', headOid: H1, supersedes: reviewed.entryId });
+    const base = { entry: current, repoRecords: [reviewed, current], mirrorDigest: '0123456789ab', deadlineIso: DEADLINE };
+    const journal = [premergeResult(REVIEWED, 'premerge-success')];
+
+    const ok = rig({ answers: { [`${REVIEWED}>${REVIEWED}`]: clean(REVIEWED), [`${REVIEWED}>${H1}`]: clean(REVIEWED) }, journal });
+    expect((await gatherConductedPremergeCarry(ok.deps, base)).fact).toEqual({ status: 'eligible', receiptHeadOid: REVIEWED });
+
+    const r = rig({ answers: { [`${REVIEWED}>${REVIEWED}`]: 'throw', [`${REVIEWED}>${H1}`]: clean(REVIEWED) }, journal });
+    expect(await gatherConductedPremergeCarry(r.deps, base)).toEqual({ fact: { status: 'unknown' }, reason: 'unknown-evidence' });
+    expect(r.evidenceCalls).toEqual([{ reviewedHeadSha: REVIEWED, newHeadSha: REVIEWED }]);
+    expect(r.ciCalls).toEqual([]);
+  });
+
+  it('does not carry a head whose own premerge was refused', async () => {
+    const reviewed = entry({ entryId: '01JB0000000000000000000000', headOid: REVIEWED, enqueuedBy: 'conductor', supersedes: null, state: 'superseded' });
+    const current = entry({ entryId: '01JB0000000000000000000001', headOid: H1, supersedes: reviewed.entryId });
+    const base = { entry: current, repoRecords: [reviewed, current], mirrorDigest: '0123456789ab', deadlineIso: DEADLINE };
+    const answers = { [`${REVIEWED}>${REVIEWED}`]: clean(REVIEWED), [`${REVIEWED}>${H1}`]: clean(REVIEWED) };
+
+    const ok = rig({ answers, journal: [premergeResult(REVIEWED, 'premerge-success')] });
+    expect((await gatherConductedPremergeCarry(ok.deps, base)).fact).toEqual({ status: 'eligible', receiptHeadOid: REVIEWED });
+
+    const r = rig({
+      answers,
+      journal: [premergeResult(REVIEWED, 'premerge-success'), premergeResult(H1, 'forge-refused', 'refused')],
+    });
+    expect(await gatherConductedPremergeCarry(r.deps, base)).toEqual({ fact: { status: 'unknown' }, reason: 'no-reviewed-head' });
+    expect(r.evidenceCalls).toEqual([]);
+    expect(r.ciCalls).toEqual([]);
+  });
+
+  it('answers deadline for a deadline that is no time', async () => {
+    const reviewed = entry({ entryId: '01JB0000000000000000000000', headOid: REVIEWED, enqueuedBy: 'conductor', supersedes: null, state: 'superseded' });
+    const current = entry({ entryId: '01JB0000000000000000000001', headOid: H1, supersedes: reviewed.entryId });
+    const base = { entry: current, repoRecords: [reviewed, current], mirrorDigest: '0123456789ab', deadlineIso: DEADLINE };
+    const answers = { [`${REVIEWED}>${REVIEWED}`]: clean(REVIEWED), [`${REVIEWED}>${H1}`]: clean(REVIEWED) };
+    const journal = [premergeResult(REVIEWED, 'premerge-success')];
+
+    const ok = rig({ answers, journal });
+    expect((await gatherConductedPremergeCarry(ok.deps, base)).fact).toEqual({ status: 'eligible', receiptHeadOid: REVIEWED });
+
+    const r = rig({ answers, journal });
+    expect(await gatherConductedPremergeCarry(r.deps, { ...base, deadlineIso: 'not-a-time' })).toEqual({ fact: { status: 'unknown' }, reason: 'deadline' });
+    expect(r.journalCalls).toEqual([]);
+    expect(r.evidenceCalls).toEqual([]);
+    expect(r.ciCalls).toEqual([]);
+  });
+
+  it('does not reach past a head in the middle whose premerge failed', async () => {
+    const reviewed = entry({ entryId: '01JB0000000000000000000000', headOid: REVIEWED, enqueuedBy: 'conductor', supersedes: null, state: 'superseded' });
+    const mid = entry({ entryId: '01JB0000000000000000000002', headOid: H1, supersedes: reviewed.entryId, state: 'superseded' });
+    const current = entry({ entryId: '01JB0000000000000000000003', headOid: H2, supersedes: mid.entryId });
+    const base = { entry: current, repoRecords: [reviewed, mid, current], mirrorDigest: '0123456789ab', deadlineIso: DEADLINE };
+    const answers = {
+      [`${REVIEWED}>${REVIEWED}`]: clean(REVIEWED),
+      [`${REVIEWED}>${H2}`]: clean(H1),
+      [`${REVIEWED}>${H1}`]: clean(REVIEWED),
+      [`${H1}>${H2}`]: clean(H1),
+    };
+    const success = [premergeResult(REVIEWED, 'premerge-success')];
+
+    const ok = rig({ answers, journal: success });
+    expect(await gatherConductedPremergeCarry(ok.deps, base)).toEqual({ fact: { status: 'eligible', receiptHeadOid: REVIEWED }, reason: null });
+
+    const r = rig({ answers, journal: [...success, premergeResult(H1, 'premerge-failure', 'completed')] });
+    expect(await gatherConductedPremergeCarry(r.deps, base)).toEqual({ fact: { status: 'unknown' }, reason: 'no-reviewed-head' });
+    expect(r.evidenceCalls).toEqual([]);
+    expect(r.ciCalls).toEqual([]);
+  });
 });
