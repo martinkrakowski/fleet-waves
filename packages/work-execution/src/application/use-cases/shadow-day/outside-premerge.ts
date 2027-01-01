@@ -4,6 +4,7 @@
 // touches the raw answer, so no getter or Proxy `get` trap can run.
 
 import { isZonedIsoDateTime } from '../../../domain/conductor-halt.js';
+import { premergeLoginsMatch } from '../../../domain/merge-queue-decider.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../../domain/plain-record-reads.js';
 import {
   createShadowRunConformanceContext,
@@ -21,6 +22,11 @@ import type {
 
 /** Cost bound: at most this many contexts are enumerated from one answer. */
 const MAX_CONTEXT_COUNT = 100;
+/** Settled check-rollup states that cannot turn green later (plus `missing`). */
+const CONTEXT_SETTLED_NOT_GREEN_STATES: ReadonlySet<string> = new Set([
+  'FAILURE', 'ERROR', 'CANCELLED', 'SKIPPED', 'NEUTRAL', 'TIMED_OUT',
+  'ACTION_REQUIRED', 'STALE', 'missing',
+]);
 const UNREAD: OutsidePremergeResult = { status: 'unknown', reason: 'premerge-status-unread' };
 const DEADLINE_EXCEEDED: OutsidePremergeResult = { status: 'unknown', reason: 'deadline-exceeded' };
 
@@ -59,7 +65,7 @@ function hasPollutingOwnKey(snapshot: Record<string, unknown>): boolean {
  * Decode one answer against the asked head: O(own keys), one enumeration per
  * record, at most `MAX_CONTEXT_COUNT` contexts. Never throws.
  */
-function decodeAnswer(raw: unknown, askedHeadOid: string): DecodedAnswer {
+function decodeAnswer(raw: unknown, askedHeadOid: string, posterLogin: string): DecodedAnswer {
   const snapshot = snapshotPlainDataRecord(raw);
   if (snapshot === null || hasPollutingOwnKey(snapshot)) return { kind: 'unread' };
   if (snapshot.outcome === 'budget-exhausted') return { kind: 'budget-exhausted' };
@@ -69,12 +75,26 @@ function decodeAnswer(raw: unknown, askedHeadOid: string): DecodedAnswer {
   const bounded = readBoundedDenseArray(snapshot.contexts, MAX_CONTEXT_COUNT);
   if (bounded === null || bounded.length !== 1) return { kind: 'unread' };
   const context = snapshotPlainDataRecord(bounded.array[0]);
-  if (context === null || hasPollutingOwnKey(context) || context.name !== 'premerge' || typeof context.isGreen !== 'boolean') {
+  if (
+    context === null || hasPollutingOwnKey(context) || context.name !== 'premerge'
+    || typeof context.isGreen !== 'boolean' || typeof context.state !== 'string'
+    || (context.creatorLogin !== null && typeof context.creatorLogin !== 'string')
+  ) {
     return { kind: 'unread' };
   }
-  if (!context.isGreen) return { kind: 'absent' };
-  if (!isZonedIsoDateTime(context.createdAtIso)) return { kind: 'unread' };
-  return { kind: 'green', atIso: context.createdAtIso };
+  // `isGreen` alone is untrusted: a green status belongs to the day only when
+  // the rollup is SUCCESS and its creator is the configured poster.
+  const byPoster = premergeLoginsMatch(context.creatorLogin, posterLogin);
+  if (context.isGreen && context.state === 'SUCCESS' && byPoster) {
+    if (!isZonedIsoDateTime(context.createdAtIso)) return { kind: 'unread' };
+    return { kind: 'green', atIso: context.createdAtIso };
+  }
+  if (!byPoster) return { kind: 'absent' };
+  // The poster's own status is not green yet: a PENDING (or otherwise
+  // unsettled) rollup may still turn green, and a SUCCESS with `isGreen: false`
+  // is self-contradictory. Neither may be stored as a final S6 failure.
+  if (!CONTEXT_SETTLED_NOT_GREEN_STATES.has(context.state)) return { kind: 'unread' };
+  return { kind: 'absent' };
 }
 
 function deadlineReached(nowIso: string, deadlineIso: string): boolean {
@@ -151,7 +171,7 @@ export async function addOutsidePremerge(
       } catch {
         return UNREAD;
       }
-      const decoded = decodeAnswer(answer, merge.headOid);
+      const decoded = decodeAnswer(answer, merge.headOid, deps.posterLogin);
       if (decoded.kind === 'budget-exhausted') return DEADLINE_EXCEEDED;
       if (decoded.kind === 'unread') return UNREAD;
       if (decoded.kind === 'green') observed.set(key, { headOid: merge.headOid, atIso: decoded.atIso });

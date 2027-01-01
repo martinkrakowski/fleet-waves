@@ -280,6 +280,45 @@ describe('RecordShadowDayUseCase with outside facts', () => {
     expect(harness.forgeRequests).toHaveLength(1);
   });
 
+  it('a green status from another login does not let a tier 2 run conform', async () => {
+    const harness = makeHarness(makeFixture(), {
+      outsideFacts: FORGE_DEP, runSpecs: outsideRunSpecs(),
+      answerFor: () => ({ ...okAnswer(), contexts: [{ name: 'premerge', state: 'SUCCESS', isGreen: true, creatorLogin: 'other-login', createdAtIso: POSTED_AT }] }),
+    });
+    const result = await new RecordShadowDayUseCase(harness.deps).execute(makeRequest());
+    expectRecorded(result);
+    expect(result.recorded).toEqual({ S1: 'pass', S6: 'fail', S8: 'pass', S9: 'pass', S12: 'pass' });
+    expect(storedVerdict(harness, 'S6')).toEqual(expectedS6Verdict('fail', 'pre-merge-missing'));
+    expect(harness.forgeRequests).toEqual([REQUEST_10]);
+  });
+
+  it('a pending status by the poster leaves S6 open for a later run', async () => {
+    let answer: unknown = {
+      ...okAnswer(),
+      contexts: [{ name: 'premerge', state: 'PENDING', isGreen: false, creatorLogin: POSTER, createdAtIso: POSTED_AT }],
+    };
+    const harness = makeHarness(makeFixture(), { outsideFacts: FORGE_DEP, runSpecs: outsideRunSpecs(), answerFor: () => answer });
+    const useCase = new RecordShadowDayUseCase(harness.deps);
+    const first = await useCase.execute(makeRequest());
+    expectRecorded(first);
+    expect(first.recorded).toEqual({ S1: 'pass', S8: 'pass', S9: 'pass', S12: 'pass' });
+    expect(first.unevaluated).toEqual(expectedUnevaluated(first, { S4: 'no-settled-heads', S6: 'premerge-status-unread' }));
+    expect(storedVerdict(harness, 'S6')).toBeUndefined();
+    const ledger = harness.stored() as { revision: number; days: readonly { verdicts: Record<string, unknown> }[] };
+    expect(ledger.revision).toBe(1);
+    expect(ledger.days[0]?.verdicts.S6).toBeUndefined();
+    answer = okAnswer(POSTED_AT);
+    const second = await useCase.execute(makeRequest({ deadlineIso: '2026-11-17T12:20:00.000Z' }));
+    expectRecorded(second);
+    expect(second.recorded.S6).toBe('pass');
+    expect(storedVerdict(harness, 'S6')).toEqual({
+      verdict: 'pass', reason: 'conducted-runs-conform',
+      digest: expectedDigest('S6', 'pass', 'conducted-runs-conform'), recordedAtIso: '2026-11-17T12:05:00.000Z',
+    });
+    expect(harness.forgeRequests).toHaveLength(2);
+    expect((harness.stored() as { revision: number }).revision).toBe(2);
+  });
+
   it('an unread status leaves S6 open for a later run', async () => {
     let answer: unknown = { outcome: 'unavailable', code: 'forge-error', reason: 'failed' };
     const harness = makeHarness(makeFixture(), { outsideFacts: FORGE_DEP, runSpecs: outsideRunSpecs(), answerFor: () => answer });
