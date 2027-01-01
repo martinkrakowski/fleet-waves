@@ -44,6 +44,8 @@ interface DepsOptions {
   /** The halt state a new start reads, and the last pass a credit block stopped. */
   readonly halt?: unknown;
   readonly blockedAtIso?: string;
+  /** The open notices of a refused start. */
+  readonly refused?: () => Promise<unknown>;
 }
 
 const haltState = (halted: boolean, changedAtIso: string): unknown => ({
@@ -58,6 +60,7 @@ function deps(orders: readonly unknown[], options: DepsOptions = {}): StrandedWo
     heldOrderRepo: {
       listHeldWorkOrders: async () => options.held ?? { outcome: 'ok', records: [] },
     } as never,
+    attentionRepo: { list: options.refused ?? (async () => []) } as never,
     halt: {
       readForStart: async () => options.halt ?? { state: 'clear', record: null },
       lastCreditBlockIso: async () => options.blockedAtIso ?? null,
@@ -85,6 +88,28 @@ describe('readStrandedWorkOrders', () => {
     expect(await readStrandedWorkOrders(deps([merged, waiting]))).toEqual([
       { workOrderId: 'wo-next', code: 'never-started', sinceIso: minutesAgo(20) },
     ]);
+  });
+
+  const notice = (workOrderId: unknown, lastRaisedAtIso: unknown): unknown => ({ revision: 1, item: { workOrderId, lastRaisedAtIso } });
+
+  it('reports an order whose start was refused from the refusal on, also while halted', async () => {
+    const orders = [order('wo-refused'), order('wo-idle')];
+    const refused = async () => [notice('wo-refused', minutesAgo(3)), notice('wo-gone', minutesAgo(9))];
+    expect(await readStrandedWorkOrders(deps(orders, { refused, halt: haltState(true, minutesAgo(1)) }))).toEqual([
+      { workOrderId: 'wo-refused', code: 'start-refused', sinceIso: minutesAgo(3) },
+      { workOrderId: 'wo-idle', code: 'never-started', sinceIso: NOW },
+    ]);
+    // A run took the order, or its prerequisite is dead: the refusal no longer decides.
+    expect(await readStrandedWorkOrders(deps([order('wo-refused')], { refused, runs: new Set(['wo-refused']) }))).toEqual([]);
+    const stopped = order('wo-blocker', { state: 'stopped' });
+    const dead = order('wo-refused', { prerequisiteWorkOrderIds: ['wo-blocker'] });
+    expect(await readStrandedWorkOrders(deps([stopped, dead], { refused }))).toMatchObject([{ code: 'dead-prerequisite' }]);
+  });
+
+  it('is unavailable when the notices of refused starts are not readable', async () => {
+    for (const rows of [null, [null], [{}], [notice(7, NOW)], [notice('wo-a', 'yesterday')]]) {
+      expect(await readStrandedWorkOrders(deps([order('wo-a')], { refused: async () => rows }))).toBeNull();
+    }
   });
 
   it('counts the wait from the last prerequisite that changed', async () => {

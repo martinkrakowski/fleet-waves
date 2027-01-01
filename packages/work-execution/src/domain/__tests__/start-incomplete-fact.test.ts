@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   crashedStartNoticeSummary,
+  finalStartRefusalReason,
   readStartIncompleteFact,
   readStartIncompleteFactList,
   startIncompleteReasonCode,
@@ -165,5 +166,27 @@ describe('startIncompleteReasonCode', () => {
     expect(startIncompleteReasonCode('brief-rejected:worktreePath is required')).toBeNull();
     expect(startIncompleteReasonCode('')).toBeNull();
     expect(startIncompleteReasonCode('brief-rejected: worktreePath is required')).toBe('brief-rejected');
+  });
+});
+
+describe('finalStartRefusalReason', () => {
+  it('names the reason of a refusal that depends on the brief alone, and nothing else', () => {
+    const cases: readonly (readonly [string, unknown, boolean])[] = [
+      ['incomplete', 'brief-rejected: a detail', true],
+      ['incomplete', 'brief-rejected', true],
+      ['incomplete', 'brief-acceptance-spec-shell: a detail', true],
+      ['incomplete', 'worktree-git-refused', false],
+      ['incomplete', 'no-first-pass-seat', false],
+      ['refused', 'pr-notes-missing', true],
+      ['refused', 'no-acceptance-spec', true],
+      ['refused', 'no-seat-plan', false],
+      ['refused', 'halted', false],
+      ['no-capacity', 'path-overlap', false],
+      ['started', undefined, false],
+      ['incomplete', 7, false],
+    ];
+    for (const [outcome, reason, final] of cases) {
+      expect(finalStartRefusalReason(outcome, reason), `${outcome} ${String(reason)}`).toBe(final ? reason : null);
+    }
   });
 });
