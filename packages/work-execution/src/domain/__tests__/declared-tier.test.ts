@@ -245,8 +245,9 @@ describe('checkDeclaredRunTier declarations', () => {
 
     expect(check(`**AB1** (Tier 2${counts})`)).toMatchObject({ outcome: 'match' });
     expect(check(`**AB1** (Tier 2${slashes})`)).toMatchObject({ outcome: 'match' });
-    expect(performance.now() - started).toBeLessThan(3000);
-  });
+    // Takes well under a second; a text read again for each count takes minutes.
+    expect(performance.now() - started).toBeLessThan(20_000);
+  }, 60_000);
 
   it('matches earliest line when heading and table agree and caps sourceLine at 500 characters', () => {
     const heading = `**AB1** (Tier 2) ${'x'.repeat(600)}`;

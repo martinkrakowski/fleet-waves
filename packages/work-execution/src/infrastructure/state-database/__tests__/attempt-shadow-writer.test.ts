@@ -31,12 +31,21 @@ import type * as NodeSqliteModule from '../node-sqlite.js';
 import { openStateDatabase, type StateDatabase } from '../state-database.js';
 import { ensureWorkExecutionSchema } from '../work-execution-schema.js';
 
-const sqliteModule = vi.hoisted(() => ({ missing: false, loads: 0 }));
+/** `budgets`: how long each connection to a file may wait for a lock, in the order they were opened. */
+const sqliteModule = vi.hoisted(() => ({ missing: false, loads: 0, budgets: [] as (number | undefined)[] }));
 vi.mock('../node-sqlite.js', async (importOriginal) => {
   const actual = await importOriginal<typeof NodeSqliteModule>();
   const loadNodeSqlite = () => {
     sqliteModule.loads += 1;
-    return sqliteModule.missing ? null : actual.loadNodeSqlite();
+    const loaded = sqliteModule.missing ? null : actual.loadNodeSqlite();
+    if (loaded === null) return null;
+    class WatchedDatabase extends loaded.DatabaseSync {
+      constructor(...args: ConstructorParameters<typeof loaded.DatabaseSync>) {
+        super(...args);
+        if (args[0] !== ':memory:') sqliteModule.budgets.push(args[1]?.timeout);
+      }
+    }
+    return { ...loaded, DatabaseSync: WatchedDatabase };
   };
   return { ...actual, loadNodeSqlite };
 });
@@ -286,11 +295,13 @@ describe('the attempt shadow writer', () => {
       const dir = stateDir();
       const release = prepare(dir);
       const { adapter, signals } = watched(dir);
-      const started = Date.now();
+      sqliteModule.budgets.length = 0;
 
       await adapter.saveAttempt(record('a-1'));
 
-      expect(Date.now() - started, reason).toBeLessThan(2_000);
+      // One connection at most, and it waits a quarter of a second for a lock where the default is 10 s.
+      expect([[], [250]], reason).toContainEqual(sqliteModule.budgets);
+      if (reason === 'busy') expect(sqliteModule.budgets).toEqual([250]);
       release();
       expect(inFile(dir).map((item) => item.id)).toEqual(['a-1']);
       expect(signals).toEqual(['a-1']);

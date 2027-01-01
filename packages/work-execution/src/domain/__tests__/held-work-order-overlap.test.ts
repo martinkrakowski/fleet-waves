@@ -240,19 +240,29 @@ describe('findFirstOverlappingOwnedPathCode', () => {
     expect(findFirstOverlappingOwnedPathCode([], [])).toBeNull();
   });
 
-  it('stays fast and exact over the full 256 x 256 cost bound, with and without a late overlap', () => {
+  it('compares each pair at most once and digests only the answer over the full 256 x 256 cost bound', () => {
     const owned = Array.from({ length: MAX_OWNED_PATHS }, (_, i) => `src/owned-${i}`);
-    const candidates = Array.from({ length: MAX_OWNED_PATHS }, (_, i) => `src/candidate-${i}`);
-    const startedNoOverlap = performance.now();
-    expect(findFirstOverlappingOwnedPathCode(owned, candidates)).toBeNull();
-    const noOverlapMs = performance.now() - startedNoOverlap;
-    expect(noOverlapMs).toBeLessThan(500);
+    let candidateReads = 0;
+    const candidates = new Proxy(Array.from({ length: MAX_OWNED_PATHS }, (_, i) => `src/candidate-${i}`), {
+      get(target, key, receiver) {
+        if (typeof key === 'string' && /^\d+$/.test(key)) candidateReads += 1;
+        return Reflect.get(target, key, receiver) as unknown;
+      },
+    });
+    const digested: string[] = [];
+    const digest = (text: string): string => {
+      digested.push(text);
+      return 'f'.repeat(64);
+    };
+    expect(findFirstOverlappingOwnedPathCode(owned, candidates, digest)).toBeNull();
+    expect(candidateReads).toBe(MAX_OWNED_PATHS * MAX_OWNED_PATHS);
+    expect(digested).toEqual([]);
 
     const lateOwned = [...owned.slice(0, MAX_OWNED_PATHS - 1), 'src/candidate-255/nested'];
-    const startedLate = performance.now();
-    const lateCode = findFirstOverlappingOwnedPathCode(lateOwned, candidates);
-    const lateMs = performance.now() - startedLate;
-    expect(lateCode).toBe(overlapPathCode('src/candidate-255/nested'));
-    expect(lateMs).toBeLessThan(500);
+    candidateReads = 0;
+    expect(findFirstOverlappingOwnedPathCode(lateOwned, candidates, digest)).toBe(`path-${'f'.repeat(12)}`);
+    expect(candidateReads).toBe(MAX_OWNED_PATHS * MAX_OWNED_PATHS);
+    expect(digested).toEqual(['src/candidate-255/nested']);
+    expect(findFirstOverlappingOwnedPathCode(lateOwned, candidates)).toBe(overlapPathCode('src/candidate-255/nested'));
   });
 });
