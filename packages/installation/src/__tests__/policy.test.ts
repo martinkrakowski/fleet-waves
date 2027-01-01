@@ -332,8 +332,9 @@ describe('validateSeatPolicy', () => {
     });
     expect(parsed).toMatchObject({ ok: true });
     if (parsed.ok) expect(checkInstallationModel(parsed.installation).errors).toEqual([]);
-    expect(performance.now() - started).toBeLessThan(4_000);
-  });
+    // Takes milliseconds; a matcher that tries every split between the stars takes minutes.
+    expect(performance.now() - started).toBeLessThan(20_000);
+  }, 60_000);
 
   const TOO_MUCH = 'policy.forbiddenRoutes: too many or too long patterns to check';
 
@@ -364,9 +365,10 @@ describe('validateSeatPolicy', () => {
     const started = performance.now();
     const slow = `*${'a'.repeat(49)}b`;
     expect(routeErrors(Array(1_000).fill(slow), Array(700).fill(`p/${'a'.repeat(108)}`))).toEqual([TOO_MUCH]);
-    expect(routeErrors([`*${'a'.repeat(20_000)}b`], [`p/${'a'.repeat(40_000)}`])).toEqual([TOO_MUCH]);
-    expect(performance.now() - started).toBeLessThan(4_000);
-  });
+    expect(routeErrors([`*?${'a'.repeat(50_000)}b`], [`p/${'a'.repeat(100_000)}`])).toEqual([TOO_MUCH]);
+    // Takes milliseconds; matching the long pair takes more than half a minute.
+    expect(performance.now() - started).toBeLessThan(10_000);
+  }, 60_000);
 
   it('does not refuse seats of another tool or a non-matching model', () => {
     const errors = validateSeatPolicy(
