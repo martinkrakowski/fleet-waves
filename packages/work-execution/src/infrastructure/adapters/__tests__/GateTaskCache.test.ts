@@ -17,6 +17,8 @@ import {
   cacheRootRefusal,
   gateTaskCachePrefix,
   parseCacheProbeFacts,
+  readTaskCacheKeepOut,
+  taskCacheKeepOutFolders,
 } from '../GateTaskCache.helper.js';
 import type { CacheRootFacts, GateTaskCacheDecision } from '../GateTaskCache.helper.js';
 import { GatePredicateAdapter } from '../GatePredicateAdapter.adapter.js';
@@ -273,6 +275,96 @@ describe('the task cache of a gate worktree', () => {
   });
 });
 
+describe('the keep-out list of the installation', () => {
+  it('names every folder a cache root may not be near', () => {
+    // The list the composition root hands to the gate: the state folder, the
+    // worktree root of every host and, for every clone of every project
+    // profile, the clone folder, the folder that holds it, its worktree root
+    // and its bare path.
+    const folders = taskCacheKeepOutFolders({
+      stateDir: '/srv/state',
+      hosts: {
+        one: { worktreeRoot: '/lanes' },
+        two: { worktreeRoot: '/srv/lanes' },
+        three: { worktreeRoot: undefined },
+      },
+      profiles: [
+        {
+          clones: {
+            main: {
+              path: '/mnt/pool/fleet',
+              worktreeRoot: '/mnt/pool/fleet/worktrees',
+              barePath: '/mnt/pool/fleet.git',
+            },
+          },
+        },
+        { clones: { other: { path: '/srv/other' } } },
+      ],
+    });
+    expect(folders).toEqual([
+      '/srv/state',
+      '/lanes',
+      '/srv/lanes',
+      '/mnt/pool/fleet',
+      '/mnt/pool',
+      '/mnt/pool/fleet/worktrees',
+      '/mnt/pool/fleet.git',
+      '/srv/other',
+      '/srv',
+    ]);
+  });
+
+  it('names no folder the installation does not have', () => {
+    expect(taskCacheKeepOutFolders({ stateDir: undefined, hosts: {}, profiles: [] })).toEqual([]);
+    expect(taskCacheKeepOutFolders({ stateDir: '  ', hosts: {}, profiles: [] })).toEqual([]);
+    expect(taskCacheKeepOutFolders({ stateDir: undefined, hosts: { one: { worktreeRoot: undefined } }, profiles: [{ clones: {} }] })).toEqual([]);
+  });
+
+  it('names the folders of the listed profiles', async () => {
+    const listed = await readTaskCacheKeepOut({
+      stateDir: '/srv/state',
+      hosts: { one: { worktreeRoot: '/lanes' } },
+      listProfiles: async () => ({
+        outcome: 'listed',
+        profiles: [
+          {
+            clones: {
+              main: {
+                path: '/mnt/pool/fleet',
+                worktreeRoot: '/mnt/pool/fleet/worktrees',
+                barePath: '/mnt/pool/fleet.git',
+              },
+            },
+          },
+        ],
+      }),
+    });
+    expect(listed).toEqual([
+      '/srv/state',
+      '/lanes',
+      '/mnt/pool/fleet',
+      '/mnt/pool',
+      '/mnt/pool/fleet/worktrees',
+      '/mnt/pool/fleet.git',
+    ]);
+  });
+
+  it('names no folder when the profiles cannot be listed', async () => {
+    const sources = { stateDir: '/srv/state', hosts: { one: { worktreeRoot: '/lanes' } } };
+    expect(
+      await readTaskCacheKeepOut({ ...sources, listProfiles: async () => ({ outcome: 'refused' }) }),
+    ).toBeNull();
+    expect(
+      await readTaskCacheKeepOut({
+        ...sources,
+        listProfiles: async () => {
+          throw new Error('the profile store is unreadable');
+        },
+      }),
+    ).toBeNull();
+  });
+});
+
 /** The temporary repository of the real-turbo tests: a clone and a linked worktree. */
 type TurboFixture = {
   readonly root: string;
@@ -378,7 +470,12 @@ function withTurboFixture(assert: (fixture: TurboFixture) => void): void {
 describe('the task cache of a gate worktree with the real turbo', () => {
   it('runs a task again that only the shared cache has passed', () => {
     withTurboFixture((fixture) => {
+      // The accepted root is a plain folder, so the script may make the folder
+      // of this worktree below it and point turbo at it.
+      mkdirSync(fixture.cacheRoot, { recursive: true });
       fillSharedCache(fixture);
+      const sharedBefore = sharedCacheFiles(fixture);
+      expect(sharedBefore).toBeGreaterThan(0);
       // Without the setting the worktree takes the result the clone stored.
       const shared = runTurbo(fixture.worktree, [], fixture.root);
       expect(shared.code).toBe(0);
@@ -390,6 +487,18 @@ describe('the task cache of a gate worktree with the real turbo', () => {
       const own = runTurbo(fixture.worktree, prefix, fixture.root);
       expect(own.code).not.toBe(0);
       expect(cachedTasks(own.stdout)).toBe(0);
+      // The folder of this worktree was made below the accepted root: the
+      // command took the cache of its own worktree, not the cache of the
+      // clone and not no cache at all.
+      expect(existsSync(path.join(fixture.cacheRoot, 'wt'))).toBe(true);
+      expect(statSync(path.join(fixture.cacheRoot, 'wt')).isDirectory()).toBe(true);
+      // The result the worktree produces is stored in that folder of its own:
+      // the cache every worktree of the clone shares does not grow.
+      writeFileSync(fixture.marker, 'present');
+      const passed = runTurbo(fixture.worktree, prefix, fixture.root);
+      expect(passed.code).toBe(0);
+      expect(readdirSync(path.join(fixture.cacheRoot, 'wt')).length).toBeGreaterThan(0);
+      expect(sharedCacheFiles(fixture)).toBe(sharedBefore);
     });
   }, REAL_TURBO_TIMEOUT_MS);
 
@@ -486,6 +595,19 @@ describe('the gate commands with the task cache', () => {
     for (const script of ['lint:arch', 'sync:check', 'test:bin', 'test:e2e', 'install']) {
       expect(commandArgv(host, script).includes('fleet-gate-cache'), script).toBe(false);
     }
+  });
+
+  it('probes the folders the installation keeps the cache root away from', async () => {
+    const host = new ScriptedHost();
+    const adapter = makeAdapter(host, {}, HOST_SPEC_WITH_CACHE);
+    await adapter.evaluateGatePredicates(REQUEST);
+    expect(host.probeRecords.length).toBe(1);
+    const probe = host.probeRecords[0] ?? [];
+    expect(probe[3]).toBe('fleet-gate-cache-probe');
+    expect(probe[4]).toBe(CACHE_ROOT);
+    // The worktree, the folder that holds it, the worktree root of the host
+    // and the keep-out list of the installation.
+    expect(probe.slice(5)).toEqual([WORKTREE, '/lanes', '/lanes', '/srv/fleet', '/srv/worktrees']);
   });
 
   it('keeps every command unchanged and runs no probe without the setting', async () => {

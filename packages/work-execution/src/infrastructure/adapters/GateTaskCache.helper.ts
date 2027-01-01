@@ -13,6 +13,8 @@
  * folders only keep the runs of two worktrees apart.
  */
 
+import { dirname } from 'node:path';
+
 import { invokesPackageScript } from '../../domain/ci-gate-parity.js';
 
 /** The fixed codes of a refused cache root. */
@@ -249,4 +251,99 @@ export function parseCacheProbeFacts(
     folders.push({ written: index < 2 ? null : written[index - 2] ?? null, resolved: line });
   }
   return { root: first === '-' ? null : first, folders };
+}
+
+/** One host of an installation, as the keep-out list reads it. */
+export interface TaskCacheKeepOutHost {
+  /** The folder holding the worktrees of the host; absent for a host that has none. */
+  readonly worktreeRoot?: string | undefined;
+}
+
+/** One clone of a project, as the keep-out list reads it. */
+export interface TaskCacheKeepOutClone {
+  /** The clone folder itself. */
+  readonly path: string;
+  /** The folder holding the worktrees of the clone. */
+  readonly worktreeRoot?: string | undefined;
+  /** The bare relay repository of the clone, when it declares one. */
+  readonly barePath?: string | undefined;
+}
+
+/** One project profile, as the keep-out list reads it. */
+export interface TaskCacheKeepOutProfile {
+  /** The clones of the profile, by name. */
+  readonly clones: Readonly<Record<string, TaskCacheKeepOutClone>>;
+}
+
+/**
+ * The installation the keep-out list is read from: the folders a cache root
+ * may not be, inside it or around it. The state folder and the hosts are
+ * named even when the installation has none, so a caller cannot leave one of
+ * them out by accident.
+ */
+export interface TaskCacheKeepOutInput {
+  /** The state folder of the installation; undefined when it has none. */
+  readonly stateDir: string | undefined;
+  /** The hosts of the installation, by name. */
+  readonly hosts: Readonly<Record<string, TaskCacheKeepOutHost>>;
+  /** The project profiles of the installation. */
+  readonly profiles: readonly TaskCacheKeepOutProfile[];
+}
+
+/** What the project profiles of an installation answer. */
+export type TaskCacheProfileListing =
+  | { readonly outcome: 'listed'; readonly profiles: readonly TaskCacheKeepOutProfile[] }
+  | { readonly outcome: 'refused' };
+
+/** The installation the keep-out list is read from, with the profiles still to be listed. */
+export interface TaskCacheKeepOutSources extends Omit<TaskCacheKeepOutInput, 'profiles'> {
+  /** The project profiles of the installation; a listing that fails answers `refused`. */
+  readonly listProfiles: () => Promise<TaskCacheProfileListing>;
+}
+
+/**
+ * The folders a gate's task cache root may not be, inside it or around it:
+ * the state folder of the installation, the worktree root of every host and,
+ * for every clone of every project profile, the clone folder, the folder that
+ * holds it, its worktree root and its bare path. A host or a clone that
+ * declares no such path names none of them, and a blank state folder names
+ * none either.
+ */
+export function taskCacheKeepOutFolders(input: TaskCacheKeepOutInput): readonly string[] {
+  const folders: string[] = [];
+  const stateDir = input.stateDir;
+  if (stateDir !== undefined && stateDir.trim() !== '') folders.push(stateDir);
+  for (const host of Object.values(input.hosts)) {
+    if (host.worktreeRoot !== undefined) folders.push(host.worktreeRoot);
+  }
+  for (const profile of input.profiles) {
+    for (const clone of Object.values(profile.clones)) {
+      folders.push(clone.path, dirname(clone.path));
+      if (clone.worktreeRoot !== undefined) folders.push(clone.worktreeRoot);
+      if (clone.barePath !== undefined) folders.push(clone.barePath);
+    }
+  }
+  return folders;
+}
+
+/**
+ * The keep-out list of the installation, or null when it cannot be read: a
+ * profile listing that is refused or that throws leaves the folders unknown,
+ * and the gate then runs its turbo commands without any cache.
+ */
+export async function readTaskCacheKeepOut(
+  sources: TaskCacheKeepOutSources,
+): Promise<readonly string[] | null> {
+  let listed: TaskCacheProfileListing;
+  try {
+    listed = await sources.listProfiles();
+  } catch {
+    return null;
+  }
+  if (listed.outcome !== 'listed') return null;
+  return taskCacheKeepOutFolders({
+    stateDir: sources.stateDir,
+    hosts: sources.hosts,
+    profiles: listed.profiles,
+  });
 }

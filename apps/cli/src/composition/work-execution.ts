@@ -6,7 +6,7 @@
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { types } from 'node:util';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 
 import { effectiveDispatchMode, MAX_RUNNER_REGISTRY_BYTES, parseRunnerRegistry, type RunnerRegistryEntry } from '@fleet/onboarding';
 
@@ -109,6 +109,7 @@ import {
   observationEventKind,
   readGateDeclaredEnvironmentDigest,
   readGateToolchainVersions,
+  readTaskCacheKeepOut,
   sha256HexDigest,
   flagAuditGap,
   gatherSeatSelectionFacts,
@@ -843,28 +844,20 @@ export function composeExecution(input: ComposeExecutionInput) {
         declaredEnvironmentDigest: readGateDeclaredEnvironmentDigest,
       },
       // The folders a gate's task cache root may not be, inside it or around
-      // it: the state folder, the worktree roots and the clone folders.
-      taskCacheKeepOut: async () => {
-        const folders: string[] = [];
-        if (stateDir !== undefined && stateDir.trim() !== '') folders.push(stateDir);
-        for (const host of Object.values(installationModel?.hosts ?? {})) {
-          if (host.worktreeRoot !== undefined) folders.push(host.worktreeRoot);
-        }
-        try {
-          const listed = await coordination.listProjectProfilesReadOnly.listProjectProfiles({});
-          if (listed.outcome !== 'listed') return null;
-          for (const profile of listed.profiles) {
-            for (const clone of Object.values(profile.clones)) {
-              folders.push(clone.path, dirname(clone.path));
-              if (clone.worktreeRoot !== undefined) folders.push(clone.worktreeRoot);
-              if (clone.barePath !== undefined) folders.push(clone.barePath);
-            }
-          }
-        } catch {
-          return null;
-        }
-        return folders;
-      },
+      // it: the state folder, the worktree roots and the clone folders. The
+      // list is built by the shared helper, so every folder it names is
+      // pinned by the tests of that helper.
+      taskCacheKeepOut: () =>
+        readTaskCacheKeepOut({
+          stateDir,
+          hosts: installationModel?.hosts ?? {},
+          listProfiles: async () => {
+            const listed = await coordination.listProjectProfilesReadOnly.listProjectProfiles({});
+            return listed.outcome === 'listed'
+              ? { outcome: 'listed', profiles: listed.profiles }
+              : { outcome: 'refused' };
+          },
+        }),
     }),
     journal: executionJournal,
     computeDigest: sha256HexDigest,
