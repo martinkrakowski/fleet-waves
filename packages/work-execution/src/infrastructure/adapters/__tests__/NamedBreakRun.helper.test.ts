@@ -444,6 +444,26 @@ describe('NamedBreakRun.helper', () => {
     expect(await leftovers(h)).toEqual([]);
   }, 20_000);
 
+  it('reaches a dead folder that comes after many finished records', async () => {
+    const h = makeHarness();
+    for (let i = 0; i < 70; i += 1) {
+      const finished = otherKey(h, String(i).padStart(40, '0'), 'a'.repeat(64));
+      writeFileSync(join(finished, 'word'), 'done\n');
+      const gone = `fleet-named-breaks.gone${String(i).padStart(2, '0')}`;
+      writeFileSync(join(finished, 'private'), `${join(h.gateTmp, gone)}\n`);
+    }
+    const deadFolder = join(h.gateTmp, 'fleet-named-breaks.dead02');
+    mkdirSync(deadFolder, { recursive: true });
+    writeFileSync(join(deadFolder, 'left-behind'), 'x');
+    const dead = otherKey(h, 'f'.repeat(40), 'e'.repeat(64));
+    writeFileSync(join(dead, 'private'), `${deadFolder}\n`);
+    const read = h.reader();
+    expect(await read()).toEqual(RUNNING);
+    expect(await ended(read)).toEqual({ state: 'judged', entries: [PROVES] });
+    expect(existsSync(deadFolder)).toBe(false);
+    expect(existsSync(join(dead, 'private'))).toBe(false);
+  }, 20_000);
+
   it('deletes no folder that another record names outside its own pattern', async () => {
     for (const place of ['root', 'name', 'nested', 'link'] as const) {
       const h = makeHarness();

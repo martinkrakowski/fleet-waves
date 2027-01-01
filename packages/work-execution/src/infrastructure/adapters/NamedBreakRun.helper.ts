@@ -182,8 +182,9 @@ for key in "$root"/*-*; do
   [ "$n" -lt 64 ] || break
   [ "$key" != "$dir" ] || continue
   [ -f "$key/private" ] || continue
+  flock -n "$key.lock" sh -c '` + SWEEP_ONE_SH + String.raw`' fleet-sweep-one "$key" "$tmpbase" || continue
+  [ ! -f "$key/private" ] || continue
   n=$((n + 1))
-  flock -n "$key.lock" sh -c '` + SWEEP_ONE_SH + String.raw`' fleet-sweep-one "$key" "$tmpbase"
 done
 tmp=$(mktemp -d "$tmpbase/fleet-named-breaks.XXXXXX") || end setup-failed
 printf '%s\n' "$tmp" > "$dir/private.tmp" && mv -f -- "$dir/private.tmp" "$dir/private" || end setup-failed
