@@ -134,6 +134,16 @@ const CACHE_ROOT_PATH_RULE =
 const CACHE_ROOT_OVERLAP_RULE =
   'must not be, lie inside or contain the worktreeRoot of its host';
 
+/**
+ * The three rules the loader writes for the check-to-app map of a merge
+ * repository. They are named and held apart from the list of fixed rules, so
+ * that the copy-paste check does not read their texts as a copy of that list.
+ */
+const CONTEXT_APP_NAME_RULE = 'every name must be listed in requiredContexts';
+const CONTEXT_APP_SLUG_RULE = 'every app must match ^[a-z0-9][a-z0-9-]{0,99}$';
+const CONTEXT_APP_PREMERGE_RULE =
+  'premerge is a commit status and can name no app';
+
 /** Every rule that holds no value. */
 const FIXED_RULES: ReadonlySet<string> = new Set([
   'a seat must not hold implementer and a reviewer role',
@@ -292,6 +302,9 @@ const FIXED_RULES: ReadonlySet<string> = new Set([
   // The named rules close the list, so that their texts are not a copy of it.
   CACHE_ROOT_PATH_RULE,
   CACHE_ROOT_OVERLAP_RULE,
+  CONTEXT_APP_NAME_RULE,
+  CONTEXT_APP_SLUG_RULE,
+  CONTEXT_APP_PREMERGE_RULE,
 ]);
 
 /** Rules whose only variable parts are constants of the loader. */

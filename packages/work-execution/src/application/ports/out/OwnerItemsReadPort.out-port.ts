@@ -40,6 +40,32 @@ export type OwnerQuestionsReadOutcome =
   | { readonly outcome: 'read'; readonly readAtIso: string; readonly questions: readonly BoardQuestionFact[] }
   | { readonly outcome: 'not-read'; readonly reason: SourceReadingReason };
 
+/** One pull request a merge item names, as the forge sync asks for it. */
+export interface AwaitedMerge {
+  readonly projectId: string;
+  readonly repository: string;
+  readonly number: number;
+}
+
+export type AwaitedMergesReadOutcome =
+  | {
+      readonly outcome: 'read';
+      /** Oldest item first, the open ones before the closed ones. */
+      readonly awaited: readonly AwaitedMerge[];
+      /** False when there are more items than the read takes. */
+      readonly complete: boolean;
+    }
+  | { readonly outcome: 'not-read'; readonly reason: SourceReadingReason };
+
+/** The merge items whose state the forge can still change. */
+export interface AwaitedMergesReader {
+  /**
+   * The pull requests of every open merge item, and of each one closed at or after `closedSinceIso`
+   * because its pull request was closed without a merge: that one may reopen.
+   */
+  readAwaitedMerges(request: { readonly closedSinceIso: string }): Promise<AwaitedMergesReadOutcome>;
+}
+
 export interface OwnerItemsReadPort {
   /** Read every open owner item as the board's facts. */
   readOwnerItems(): Promise<OwnerItemsReadOutcome>;

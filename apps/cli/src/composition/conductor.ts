@@ -127,6 +127,7 @@ export interface ComposeConductorInput {
     | 'listAttentionItems'
     | 'listProjectProfiles'
     | 'askOwnerQuestion'
+    | 'recordOwnerItem'
     | 'syncOneWayOwnerQuestions'
     | 'listOwnerQuestions'
     | 'resolveActionAuthorization'
@@ -873,6 +874,10 @@ export function composeConductor(input: ComposeConductorInput) {
         ),
       askOwnerQuestion: (request) =>
         coordination.askOwnerQuestion.askOwnerQuestion(request as AskOwnerQuestionRequest),
+      // `policy.conductor.mergeOwnerItems`: unbound unless it is on, and then no merge item is asked for.
+      ...(resolveConductorPolicy(installation?.policy).mergeOwnerItems
+        ? { recordOwnerItem: (body: unknown, actor: string) => coordination.recordOwnerItem.recordOwnerItem(body, actor) }
+        : {}),
     }),
     autoMergeEnabled,
     // What each required reviewer role's seats can embed in a review prompt; the collect step parks a head no

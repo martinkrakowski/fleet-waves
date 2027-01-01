@@ -54,6 +54,7 @@ async function parkedLane(maxArchiveBytes?: number, withArchive = true) {
   await git(clone, 'add', '.');
   await git(clone, 'commit', '-qm', 'base');
   await git(root, 'init', '-q', '--bare', origin);
+  await git(origin, 'config', 'receive.autogc', 'false');
   await git(clone, 'push', '-q', origin, 'main');
   await git(clone, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
   await git(clone, 'worktree', 'add', '-q', '-b', BRANCH, wt);

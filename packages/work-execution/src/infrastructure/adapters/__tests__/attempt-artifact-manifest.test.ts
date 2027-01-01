@@ -10,6 +10,7 @@ import {
   AttemptArtifactAdapter,
   sha256HexDigest,
 } from "../AttemptArtifactAdapter.adapter.js";
+import { CLONE_GIT_CONFIG_PINS } from "../GitClonePinning.helper.js";
 import { LocalExecutor } from "../LocalExecutor.adapter.js";
 import type { AttemptArtifactPort } from "../../../application/ports/out/AttemptArtifactPort.out-port.js";
 import type {
@@ -229,14 +230,11 @@ describe("AttemptArtifactAdapter artifact manifest (fake executor)", () => {
     const gitCalls = fake.calls.filter((c) => c.argv.includes("git"));
     expect(gitCalls).toHaveLength(5);
     for (const call of gitCalls) {
-      expect(call.argv.slice(call.argv.indexOf("git")).slice(0, 7)).toEqual([
+      expect(call.argv.slice(call.argv.indexOf("git")).slice(0, 3 + CLONE_GIT_CONFIG_PINS.length)).toEqual([
         "git",
         "-C",
         "/wt",
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "core.hooksPath=/dev/null",
+        ...CLONE_GIT_CONFIG_PINS,
       ]);
       expect(call.argv).toContain("core.fsmonitor=false");
       expect(call.argv).toContain("core.hooksPath=/dev/null");
