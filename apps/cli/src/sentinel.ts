@@ -38,6 +38,9 @@ import {
   isZonedIsoDateTime,
   presentDoctorFindings,
   isUnknownInvariantId,
+  unhaltedWaitStartMs,
+  type ConductorHaltHistoryRead,
+  type ConductorHaltState,
   LANE_RUN_TERMINAL_STATES,
   WorkOrderRepositoryAdapter,
   LaneRunJournalAdapter,
@@ -579,8 +582,9 @@ export interface StrandedWorkOrdersDeps {
   readonly heldOrderRepo: Pick<HeldWorkOrderRepositoryAdapter, 'listHeldWorkOrders'>;
   /** The open attention items: a start refused for its brief is recorded there, at its work order. */
   readonly attentionRepo: Pick<AttentionItemRepositoryAdapter, 'list'>;
-  /** The conductor's halt marker and credit block: no wait counts the time before the last of them ended. */
-  readonly halt: Pick<ConductorHaltAdapter, 'readForStart' | 'lastCreditBlockIso'>;
+  /** The conductor's halt marker, its credit block and the changes of the marker beside it. */
+  readonly halt: Pick<ConductorHaltAdapter, 'readForStart' | 'lastCreditBlockIso'> &
+    Partial<Pick<ConductorHaltAdapter, 'readHistory'>>;
   readonly nowIso: string;
 }
 
@@ -705,17 +709,29 @@ function laterIso(left: string, right: string): string {
 
 /**
  * The start of the current window in which the conductor could start orders: the last change of its halt marker
- * or the last pass a credit block stopped, whichever is later. While it is halted that is now, so halted time
- * never counts as waiting. `startIso` is null when it was never stopped; null as a whole when the marker cannot be read.
+ * or the last pass a credit block stopped, whichever is later. While it is halted that is now, so a wait that
+ * carries its own time (a dead prerequisite or a refused start) never counts the time before the last halt; a
+ * never-started order counts the time it waited without a halt instead.
  */
-async function activeWindow(halt: StrandedWorkOrdersDeps['halt'], nowIso: string): Promise<{ readonly startIso: string | null } | null> {
-  const state = await halt.readForStart(nowIso);
-  if (state.state === 'unreadable') return null;
+function activeWindow(
+  state: Exclude<ConductorHaltState, { readonly state: 'unreadable' }>,
+  blockedAtIso: string | null,
+  nowIso: string,
+): { readonly startIso: string | null } {
   if (state.state === 'halted') return { startIso: nowIso };
   const changedAtIso = state.record?.changedAtIso ?? null;
-  const blockedAtIso = await halt.lastCreditBlockIso();
   if (changedAtIso === null || blockedAtIso === null) return { startIso: changedAtIso ?? blockedAtIso };
   return { startIso: laterIso(changedAtIso, blockedAtIso) };
+}
+
+/**
+ * The changes of the halt marker, read beside it. An adapter without that method and a state directory without
+ * that file are the same answer: no changes are known. A file that is there but cannot be read is null, and the
+ * whole reading is unknown, never a shorter wait.
+ */
+async function readHaltHistory(halt: StrandedWorkOrdersDeps['halt']): Promise<ConductorHaltHistoryRead> {
+  if (halt.readHistory === undefined) return { outcome: 'absent' };
+  return await halt.readHistory();
 }
 
 /** When the order's wait began: the latest of its own update, its known prerequisites' and the active window's start. */
@@ -835,10 +851,11 @@ function compareStrandedRows(left: StrandedWorkOrderRow, right: StrandedWorkOrde
 /**
  * The approved work orders that no run names and that nothing will start: those whose wait is dead, those whose
  * start was refused for their brief, and those whose prerequisites all merged while no held record waits. Rows
- * carry an id, a code and the time the wait started (for a refused start the refusal; else the latest update among
- * the order and its known prerequisites, and never before the conductor's last halt or credit block ended), oldest
- * first, at most 64 of them. Read-only; null when a store or a record cannot be read or the dead waits would take
- * too many comparisons, never an empty list.
+ * carry an id, a code and the time the wait started: for a refused start the refusal, for a dead wait the latest
+ * update among the order and its known prerequisites (never before the conductor's last halt or credit block
+ * ended), and for a never-started order the time the accumulated wait without a halt began, so the time it waited
+ * through a halt still counts. Oldest first, at most 64 of them. Read-only; null when a store or a record cannot
+ * be read or the dead waits would take too many comparisons, never an empty list.
  */
 export async function readStrandedWorkOrders(deps: StrandedWorkOrdersDeps): Promise<readonly StrandedWorkOrderRow[] | null> {
   const snapshot = await deps.loadRuns();
@@ -851,17 +868,41 @@ export async function readStrandedWorkOrders(deps: StrandedWorkOrdersDeps): Prom
   if (heldIds === null) return null;
   const refused = await refusedStarts(deps.attentionRepo);
   if (refused === null) return null;
-  const window = await activeWindow(deps.halt, deps.nowIso);
-  if (window === null) return null;
+  // The changes of the marker are read before the marker itself: a change in between leaves the marker one change
+  // ahead, which the wait calculation reads as one lost change.
+  const history = await readHaltHistory(deps.halt);
+  if (history.outcome === 'unreadable') return null;
+  const state = await deps.halt.readForStart(deps.nowIso);
+  if (state.state === 'unreadable') return null;
+  const blockedAtIso = await deps.halt.lastCreditBlockIso();
+  const window = activeWindow(state, blockedAtIso, deps.nowIso);
   const waiting = [...byId.values()].filter((order) => order.state === 'approved' && !snapshot.listing.orderIdsWithRun.has(order.id));
   const deadIds = deadWaitIds(waiting, byId);
   if (deadIds === null) return null;
+  const nowMs = Date.parse(deps.nowIso);
   const rows: StrandedWorkOrderRow[] = [];
   for (const order of waiting) {
     const code = strandedOrderCode(order, deadIds, byId, heldIds, refused);
     if (code === null) continue;
     const refusedAtIso = code === 'start-refused' ? refused.get(order.id) : undefined;
-    rows.push({ workOrderId: order.id, code, sinceIso: refusedAtIso ?? waitStartIso(order, byId, window.startIso) });
+    if (refusedAtIso !== undefined) {
+      rows.push({ workOrderId: order.id, code, sinceIso: refusedAtIso });
+      continue;
+    }
+    if (code === 'dead-prerequisite') {
+      rows.push({ workOrderId: order.id, code, sinceIso: waitStartIso(order, byId, window.startIso) });
+      continue;
+    }
+    // A never-started order: the wait is the time it waited without a halt, not the time since the last change.
+    const sinceMs = unhaltedWaitStartMs({
+      startMs: Date.parse(waitStartIso(order, byId, null)),
+      nowMs,
+      currentState: state,
+      history: history.outcome === 'read' ? history.records : null,
+      creditBlockAtMs: blockedAtIso === null ? null : Date.parse(blockedAtIso),
+    });
+    if (sinceMs === null) return null;
+    rows.push({ workOrderId: order.id, code, sinceIso: new Date(sinceMs).toISOString() });
   }
   return rows.sort(compareStrandedRows).slice(0, STRANDED_WORK_ORDERS_MAX_ROWS);
 }

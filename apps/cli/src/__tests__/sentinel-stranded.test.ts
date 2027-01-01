@@ -305,19 +305,24 @@ describe('readStrandedWorkOrders', () => {
     const stateDir = mkdtempSync(join(tmpdir(), 'sentinel-stranded-'));
     const read = vi.spyOn(InvariantSnapshotAdapter.prototype, 'read');
     try {
-      await new WorkOrderRepositoryAdapter({ stateDir }).saveWorkOrder(order('wo-idle', { updatedAtIso: minutesAgo(500) }) as unknown as WorkOrderRecord);
+      const store = new WorkOrderRepositoryAdapter({ stateDir });
+      await store.saveWorkOrder(order('wo-idle', { updatedAtIso: minutesAgo(500) }) as unknown as WorkOrderRecord);
+      // Approved while the conductor is halted: that wait counts from the lift, not from the approval.
+      await store.saveWorkOrder(order('wo-late', { updatedAtIso: minutesAgo(250) }) as unknown as WorkOrderRecord);
       const env = { FLEET_SENTINEL_DRIVER_UNIT: 'fleet-v2-sentinel-test.service', FLEET_SENTINEL_WORKTREE_CLONE: tmpdir(), FLEET_SENTINEL_WORKTREE_LIMIT: '10' };
       const marker = new ConductorHaltAdapter({ stateDir });
       const composed = async (): Promise<unknown> => {
         await composeSentinelRun({ stateDir, now: () => NOW, env })({ nowIso: NOW, deadlineMs: 20_000 });
         return ((await read.mock.results.at(-1)?.value) as { snapshot?: { strandedWorkOrders?: unknown } }).snapshot?.strandedWorkOrders;
       };
-      const row = (sinceIso: string): unknown => ({ workOrderId: 'wo-idle', code: 'never-started', sinceIso });
-      expect(await composed()).toEqual([row(minutesAgo(500))]);
+      const row = (workOrderId: string, sinceIso: string): unknown => ({ workOrderId, code: 'never-started', sinceIso });
+      expect(await composed()).toEqual([row('wo-idle', minutesAgo(500)), row('wo-late', minutesAgo(250))]);
+      // The halt does not erase the wait the order had before it.
       await marker.set({ halted: true, nowIso: minutesAgo(300) });
-      expect(await composed()).toEqual([row(NOW)]);
+      expect(await composed()).toEqual([row('wo-idle', minutesAgo(200)), row('wo-late', NOW)]);
+      // The lift adds the time since it to the wait the order already had.
       await marker.set({ halted: false, nowIso: minutesAgo(30) });
-      expect(await composed()).toEqual([row(minutesAgo(30))]);
+      expect(await composed()).toEqual([row('wo-idle', minutesAgo(230)), row('wo-late', minutesAgo(30))]);
     } finally {
       read.mockRestore();
       rmSync(stateDir, { recursive: true, force: true });
@@ -351,7 +356,7 @@ describe('readStrandedWorkOrders', () => {
     const env = { FLEET_SENTINEL_DRIVER_UNIT: 'fleet-v2-sentinel-test.service', FLEET_SENTINEL_WORKTREE_CLONE: tmpdir(), FLEET_SENTINEL_WORKTREE_LIMIT: '10' };
     try {
       for (const { halted, updatedAtIso } of [
-        { halted: true, updatedAtIso: minutesAgo(500) },
+        { halted: true, updatedAtIso: minutesAgo(250) },
         { halted: false, updatedAtIso: readLater },
       ]) {
         const stateDir = mkdtempSync(join(tmpdir(), 'sentinel-stranded-'));
@@ -373,6 +378,58 @@ describe('readStrandedWorkOrders', () => {
       }
     } finally {
       read.mockRestore();
+    }
+  }, 60_000);
+
+  it('counts the wait an order had before and between the halts of the conductor', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'sentinel-stranded-'));
+    const read = vi.spyOn(InvariantSnapshotAdapter.prototype, 'read');
+    try {
+      await new WorkOrderRepositoryAdapter({ stateDir }).saveWorkOrder(order('wo-idle', { updatedAtIso: minutesAgo(100) }) as unknown as WorkOrderRecord);
+      const env = { FLEET_SENTINEL_DRIVER_UNIT: 'fleet-v2-sentinel-test.service', FLEET_SENTINEL_WORKTREE_CLONE: tmpdir(), FLEET_SENTINEL_WORKTREE_LIMIT: '10' };
+      const marker = new ConductorHaltAdapter({ stateDir });
+      const composed = async (): Promise<{ readonly rows: unknown; readonly inv24: unknown }> => {
+        const pass = await composeSentinelRun({ stateDir, now: () => NOW, env })({ nowIso: NOW, deadlineMs: 20_000 });
+        const { snapshot } = (await read.mock.results.at(-1)?.value) as { snapshot?: { strandedWorkOrders?: unknown } };
+        const result = pass.outcome === 'ok' ? pass.results.find((entry) => entry.id === 'INV24') : pass;
+        return { rows: snapshot?.strandedWorkOrders, inv24: result };
+      };
+      // 20 minutes of waiting, then a halt: the wait the order already had counts and is under the limit.
+      const rows = (sinceIso: string): unknown => [{ workOrderId: 'wo-idle', code: 'never-started', sinceIso }];
+      const failed = { verdict: 'fail', evidence: ['stranded=1', 'thresholdMin=60', 'wo-idle=never-started'] };
+      await marker.set({ halted: true, nowIso: minutesAgo(80) });
+      expect(await composed()).toMatchObject({ rows: rows(minutesAgo(20)), inv24: { verdict: 'ok', evidence: ['stranded=0', 'thresholdMin=60'] } });
+      // The lift adds the 70 minutes since it: 90 minutes of waiting, over the limit.
+      await marker.set({ halted: false, nowIso: minutesAgo(70) });
+      expect(await composed()).toMatchObject({ rows: rows(minutesAgo(90)), inv24: failed });
+      // A second halt covers the last 10 minutes: the wait happened, so the finding stays.
+      await marker.set({ halted: true, nowIso: minutesAgo(10) });
+      expect(await composed()).toMatchObject({ rows: rows(minutesAgo(80)), inv24: failed });
+      // The second lift adds the last 5 minutes: 85 minutes of waiting.
+      await marker.set({ halted: false, nowIso: minutesAgo(5) });
+      expect(await composed()).toMatchObject({ rows: rows(minutesAgo(85)), inv24: failed });
+    } finally {
+      read.mockRestore();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it('is unknown when the list of the changes of the marker cannot be read', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'sentinel-stranded-'));
+    try {
+      await new WorkOrderRepositoryAdapter({ stateDir }).saveWorkOrder(order('wo-idle', { updatedAtIso: minutesAgo(500) }) as unknown as WorkOrderRecord);
+      const env = { FLEET_SENTINEL_DRIVER_UNIT: 'fleet-v2-sentinel-test.service', FLEET_SENTINEL_WORKTREE_CLONE: tmpdir(), FLEET_SENTINEL_WORKTREE_LIMIT: '10' };
+      await new ConductorHaltAdapter({ stateDir }).set({ halted: true, nowIso: minutesAgo(300) });
+      const historyFile = join(stateDir, 'conductor-halt-history.json');
+      writeFileSync(historyFile, 'not a list of changes');
+      const pass = await composeSentinelRun({ stateDir, now: () => NOW, env })({ nowIso: NOW, deadlineMs: 20_000 });
+      const inv24 = pass.outcome === 'ok' ? pass.results.find((entry) => entry.id === 'INV24') : pass;
+      expect(inv24).toMatchObject({ verdict: 'unknown' });
+      // The reading writes nothing and quarantines nothing.
+      expect(readFileSync(historyFile, 'utf8')).toBe('not a list of changes');
+      expect(existsSync(join(stateDir, 'quarantine'))).toBe(false);
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
     }
   }, 60_000);
 });
