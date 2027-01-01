@@ -575,7 +575,16 @@ export function decideMergeTransition(
     if (candidate === null) {
       return { outcome: 'refused', reason: 'invalid-successor' };
     }
-    const existing = entries.find((other) => isMergeQueueEntryLive(other) && sameMergeQueueIdentity(other, candidate));
+    // The successor search compares the exact names, as the duplicate check of
+    // the stored list does: the pass of one name never hands its place to an
+    // entry of the other, and no second row of the same exact identity is appended.
+    const existing = entries.find(
+      (other) =>
+        isMergeQueueEntryLive(other) &&
+        other.repository.owner === candidate.repository.owner &&
+        other.repository.repo === candidate.repository.repo &&
+        sameMergeQueueIdentity(other, candidate),
+    );
     if (existing === undefined) {
       return applied(entries, target, record, candidate, candidate);
     }

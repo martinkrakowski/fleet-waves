@@ -8,7 +8,15 @@ const INVALID = { ok: false, reason: 'invalid-input' };
 const PASSED = { ok: true, refused: false, findings: [] };
 const TEST_PATH = 'packages/work-execution/src/domain/__tests__/sample.test.ts';
 const SHELL_PATH = 'tests/sample.test.sh';
-const LIST_KEYS = ['owned', 'addedTests', 'gateCommands', 'briefDepends', 'resolvedUnitIds', 'notesDepends'];
+const LIST_KEYS = [
+  'owned',
+  'addedTests',
+  'gateCommands',
+  'laneCommands',
+  'briefDepends',
+  'resolvedUnitIds',
+  'notesDepends',
+];
 
 type Facts = Record<string, unknown>;
 
@@ -192,6 +200,60 @@ describe('checkMeasuredBriefRules', () => {
     );
   });
 
+  it('warns on wide test commands in the lane of a platform-gated brief', () => {
+    const wide: readonly string[] = [
+      'yarn test',
+      'yarn test:bin',
+      'yarn test:e2e',
+      'turbo run test',
+      "npx turbo run test --filter='...[origin/main]'",
+      'yarn turbo run test --filter=...[origin/main]',
+      'yarn workspace @fleet/cli turbo run test --filter=...[origin/main]',
+      'yarn build && yarn test',
+      'yarn lint; yarn test:e2e',
+    ];
+    for (const command of wide) {
+      expect(check({ platformGate: true, laneCommands: [command] }), command).toEqual({
+        ok: true,
+        refused: false,
+        findings: [finding('wide-test-command', command, 'warn')],
+      });
+    }
+  });
+
+  it('does not warn on targeted workspace tests or build and lint commands', () => {
+    const laneCommands = [
+      'yarn workspace @fleet/cli test src/a.test.ts',
+      'yarn workspace @fleet/work-execution vitest run src/a.test.ts',
+      'yarn build',
+      'yarn typecheck',
+      'yarn lint',
+    ];
+    expect(check({ platformGate: true, laneCommands })).toEqual(PASSED);
+  });
+
+  it('does not inspect laneCommands unless the unit has the platform gate', () => {
+    expect(check({ platformGate: false, laneCommands: ['yarn test', 'turbo run test'] })).toEqual(PASSED);
+    expect(check({ laneCommands: ['yarn test', 'turbo run test'] })).toEqual(PASSED);
+  });
+
+  it('never reads the gate commands for the wide test command rule', () => {
+    expect(check({
+      platformGate: true,
+      addedTests: [],
+      gateCommands: ['yarn test', 'yarn test:bin', 'yarn test:e2e', 'turbo run test'],
+    })).toEqual(PASSED);
+  });
+
+  it('refuses a non-boolean platformGate and honours an explicit enforce mode', () => {
+    for (const platformGate of ['yes', 1, null, {}, []]) {
+      expect(check({ platformGate }), JSON.stringify(platformGate)).toEqual(INVALID);
+    }
+    expect(check({ platformGate: true, laneCommands: ['yarn test'], modes: { 'wide-test-command': 'enforce' } })).toEqual(
+      refusedWith(finding('wide-test-command', 'yarn test')),
+    );
+  });
+
   it('sets refused only for enforce findings', () => {
     const cases: readonly (readonly [string, Facts, string | null])[] = [
       ['id-length', { unitId: 'a b' }, 'a b'],
@@ -243,7 +305,9 @@ describe('checkMeasuredBriefRules', () => {
       ['owned', (size) => ({ owned: ownedFiles(size) }), 64],
       ['addedTests', (size) => ({ addedTests: paths(size) }), 64],
       ['gateCommands', (size) => ({ gateCommands: names(size) }), 32],
+      ['laneCommands', (size) => ({ laneCommands: names(size) }), 32],
       ['command length', (size) => ({ gateCommands: ['x'.repeat(size)] }), 1_024],
+      ['lane command length', (size) => ({ laneCommands: ['x'.repeat(size)] }), 1_024],
       ['briefDepends', (size) => ({ briefDepends: names(size) }), 64],
       ['notesDepends', (size) => ({ notesDepends: names(size) }), 64],
       ['resolvedUnitIds', (size) => ({ resolvedUnitIds: names(size) }), 64],
@@ -256,11 +320,13 @@ describe('checkMeasuredBriefRules', () => {
       expect(check(change(limit + 1)), label).toEqual(INVALID);
     }
 
-    // Every list at its limit at once still fits the bounds of the one read.
+    // Every list at its limit at once still fits the bounds of the one read: 598 nodes, below the node cap.
     const full = {
       owned: ownedFiles(64),
       addedTests: paths(64),
       gateCommands: [`vitest run ${paths(64).join(' ')}`.slice(0, 1_024), ...names(31)],
+      laneCommands: names(32),
+      platformGate: true,
       briefDepends: names(64),
       notesDepends: names(64),
       resolvedUnitIds: names(64),
@@ -273,6 +339,7 @@ describe('checkMeasuredBriefRules', () => {
         'notes-missing': 'warn',
         'depends-mismatch': 'warn',
         'depends-unresolved': 'warn',
+        'wide-test-command': 'warn',
       },
     };
     expect(check(full)).toMatchObject({ ok: true, refused: false });
@@ -341,7 +408,7 @@ describe('checkMeasuredBriefRules', () => {
       badLists.forEach((value, index) => {
         expect(check({ [key]: value }), `${key} row ${index}`).toEqual(INVALID);
       });
-      if (key !== 'gateCommands') {
+      if (key !== 'gateCommands' && key !== 'laneCommands') {
         expect(check({ [key]: [''] }), `${key} empty text`).toEqual(INVALID);
       }
       if (key !== 'notesDepends') {
