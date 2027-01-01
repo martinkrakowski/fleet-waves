@@ -208,7 +208,9 @@ describe('evaluateCutoverStreak', () => {
   });
 
   it('refuses a version key that is a list of one key', () => {
-    const bad = day({ day: '2026-10-03', countedRuns: 20, countedTier2: 4, versionKey: [VERSION] as unknown as string });
-    expect(evaluateCutoverStreak([bad], clock(NOW))).toEqual(refused('invalid-days'));
+    const base = day({ day: '2026-10-03', countedRuns: 20, countedTier2: 4 });
+    expect(evaluateCutoverStreak([base], clock(NOW))).toEqual(certified('2026-10-03', '2026-10-03', 1, 20, 4));
+    const bad = { ...base, versionKey: [VERSION] } as unknown as CutoverStreakDay;
+    expect(evaluateCutoverStreak([bad], clock(NOW)), `versionKey=[${VERSION}]`).toEqual(refused('invalid-days'));
   });
 });
