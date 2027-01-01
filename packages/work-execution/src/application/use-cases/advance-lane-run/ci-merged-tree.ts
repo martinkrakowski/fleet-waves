@@ -7,12 +7,9 @@ import type { ReadPullRequestMergeResult } from '../../ports/out/WorkspacePort.o
 import { conductedRunnerOf } from './conducted-host.js';
 import type { AdvanceStepContext } from './step-context.js';
 
-/**
- * Journalled on the completed prepare: the lane was told, the head already holds the base branch, the forge holds no
- * merge commit, it holds one of another head, or nothing could be read.
- */
+/** Journalled on the completed prepare: the lane was told, the section was built but left out of the brief, or the merged tree could not be read. */
 export type CiMergedTreeDetail =
-  | 'merged-tree-told' | 'merged-tree-same' | 'merged-tree-missing' | 'merged-tree-other-head' | 'merged-tree-unread';
+  | 'merged-tree-told' | 'merged-tree-omitted' | 'merged-tree-same' | 'merged-tree-missing' | 'merged-tree-other-head' | 'merged-tree-unread';
 
 export interface CiMergedTree {
   readonly section: readonly string[] | null;
@@ -60,6 +57,7 @@ export async function ciMergedTreeOf(
   record: LaneRunRecord,
   prior: AttemptRecord,
   ownedPaths: readonly string[],
+  options: { readonly uncommittedHandover: boolean },
 ): Promise<CiMergedTree> {
   if (ctx.deps.pullRequestMerge === undefined) {
     return CI_MERGED_TREE_OFF;
@@ -75,7 +73,7 @@ export async function ciMergedTreeOf(
     if (read.changedPaths.length === 0) {
       return { section: null, detail: 'merged-tree-same' };
     }
-    const section = mergedTreeSectionOf({ ...read, ownedPaths });
+    const section = mergedTreeSectionOf({ ...read, ownedPaths, uncommittedHandover: options.uncommittedHandover });
     return section === null ? UNREAD : { section, detail: 'merged-tree-told' };
   } catch {
     return UNREAD;
