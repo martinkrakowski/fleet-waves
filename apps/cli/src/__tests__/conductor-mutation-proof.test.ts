@@ -1,6 +1,6 @@
 /**
- * `fleet-v2 conductor mutation-proof run|status`: the exit-code contract of the
- * two verbs, the one JSON answer each of them prints, the files of the job
+ * `fleet-v2 conductor mutation-proof run|status|start`: the exit-code contract of the
+ * verbs, the one JSON answer each of them prints, the files of the job
  * folder, the refusals of a hostile job state, and the table of late and half
  * results. No test runs a real proof: the port and the clock are seams.
  */

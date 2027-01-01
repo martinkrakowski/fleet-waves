@@ -378,37 +378,49 @@ interface StartInput {
   readonly testCommand: readonly string[];
 }
 
-function parseStartArgv(argv: readonly string[]): StartInput | null {
-  const separator = argv.indexOf('--');
-  if (separator < 0) return null;
-  const testCommand = argv.slice(separator + 1);
-  if (!isCommand(testCommand) || !isCommandJsonBounded(testCommand)) return null;
-  const flags = argv.slice(1, separator);
+const START_FLAG_NAMES = new Set(['worktree', 'base', 'host-name', 'work-seconds']);
+
+function parseStartFlags(flags: readonly string[]): Map<string, string> | null {
   const seen = new Set<string>();
   const values = new Map<string, string>();
   for (let index = 0; index < flags.length; index += 1) {
     const token = flags[index] as string;
-    if (!token.startsWith('--') || token === '--help') return null;
-    const name = token.slice(2);
-    if (!['worktree', 'base', 'host-name', 'work-seconds'].includes(name)) return null;
-    if (seen.has(name)) return null;
+    const name = token.startsWith('--') ? token.slice(2) : '';
+    if (!START_FLAG_NAMES.has(name) || seen.has(name)) return null;
     const value = flags[index + 1];
     if (value === undefined || value.startsWith('--')) return null;
     seen.add(name);
     values.set(name, value);
     index += 1;
   }
+  return values;
+}
+
+function parseWorkSecondsValue(value: string | undefined): number | null {
+  if (value === undefined) return MUTATION_MAX_WORK_SECONDS;
+  return parseWorkSeconds(value);
+}
+
+function buildStartInput(values: ReadonlyMap<string, string>, testCommand: readonly string[]): StartInput | null {
   const worktree = values.get('worktree');
   const baseCommit = values.get('base');
   const hostName = values.get('host-name');
   if (worktree === undefined || baseCommit === undefined || hostName === undefined) return null;
   if (!isWorktreePath(worktree) || Buffer.byteLength(worktree, 'utf8') > MAX_WORKTREE_BYTES) return null;
-  if (!BASE_COMMIT_PATTERN.test(baseCommit)) return null;
-  if (!HOST_NAME_PATTERN.test(hostName)) return null;
-  const workSecondsText = values.get('work-seconds');
-  const workSeconds = workSecondsText === undefined ? MUTATION_MAX_WORK_SECONDS : parseWorkSeconds(workSecondsText);
+  if (!BASE_COMMIT_PATTERN.test(baseCommit) || !HOST_NAME_PATTERN.test(hostName)) return null;
+  const workSeconds = parseWorkSecondsValue(values.get('work-seconds'));
   if (workSeconds === null) return null;
   return { worktree, baseCommit, hostName, workSeconds, testCommand };
+}
+
+function parseStartArgv(argv: readonly string[]): StartInput | null {
+  const separator = argv.indexOf('--');
+  if (separator < 0) return null;
+  const testCommand = argv.slice(separator + 1);
+  if (!isCommand(testCommand) || !isCommandJsonBounded(testCommand)) return null;
+  const values = parseStartFlags(argv.slice(1, separator));
+  if (values === null) return null;
+  return buildStartInput(values, testCommand);
 }
 
 function parseWorkSeconds(value: string): number | null {
@@ -532,6 +544,74 @@ function safeRemoveFolder(folder: string): void {
   }
 }
 
+type PrepareStartResult =
+  | { readonly kind: 'state-unwritable'; readonly jobId?: string }
+  | { readonly kind: 'ok'; readonly jobId: string; readonly folder: string; readonly deadlineAtIso: string };
+
+function buildStartRecord(
+  jobId: string,
+  nowMs: number,
+  parsed: StartInput,
+  host: StartHost,
+): JobFile {
+  return {
+    version: 1,
+    mode: 'shadow',
+    measurementOnly: true,
+    jobId,
+    startedAtIso: new Date(nowMs).toISOString(),
+    deadlineAtIso: new Date(nowMs + limitSeconds(parsed.workSeconds) * 1000).toISOString(),
+    host: host.host,
+    gateSlot: host.gateSlot,
+    workSeconds: parsed.workSeconds,
+    worktreePath: parsed.worktree,
+    baseCommit: parsed.baseCommit,
+    testCommand: [...parsed.testCommand],
+  };
+}
+
+async function prepareStartJob(
+  stateDir: string,
+  parsed: StartInput,
+  host: StartHost,
+  seams: MutationProofSeams,
+): Promise<PrepareStartResult> {
+  const root = join(stateDir, JOB_ROOT);
+  if (ensureMutationProofRoot(root) !== 'ok') return { kind: 'state-unwritable' };
+  const jobId = (seams.newJobId ?? randomUUID)();
+  const folder = join(root, jobId);
+  try {
+    mkdirSync(folder, { mode: 0o700 });
+  } catch {
+    return { kind: 'state-unwritable' };
+  }
+  const nowMs = (seams.now ?? Date.now)();
+  const record = buildStartRecord(jobId, nowMs, parsed, host);
+  if (decodeJobFile(JSON.stringify(record), REQUEST_FIELDS) === null) {
+    return { kind: 'state-unwritable', jobId };
+  }
+  try {
+    await writeJsonAtomically(join(folder, REQUEST_FILE), record);
+  } catch {
+    return { kind: 'state-unwritable', jobId };
+  }
+  return { kind: 'ok', jobId, folder, deadlineAtIso: record['deadlineAtIso'] as string };
+}
+
+async function launchServiceSafe(
+  executor: CommandExecutorPort,
+  env: Readonly<Record<string, string | undefined>>,
+  stateDir: string,
+  jobId: string,
+  workSeconds: number,
+): Promise<'started' | 'busy' | 'launch-failed'> {
+  try {
+    return await launchService(executor, env, stateDir, jobId, workSeconds);
+  } catch {
+    return 'launch-failed';
+  }
+}
+
 async function startProof(
   argv: readonly string[],
   io: CliIo,
@@ -550,61 +630,25 @@ async function startProof(
     return 2;
   }
   const env = seams.env ?? process.env;
-  const xdg = env['XDG_RUNTIME_DIR'];
-  if (!hasSetEnvName(xdg)) return answer(io, 'launch-failed');
+  if (!hasSetEnvName(env['XDG_RUNTIME_DIR'])) return answer(io, 'launch-failed');
   const host = resolveStartHost(runtime, parsed.hostName);
   if (host.kind !== 'ok') return answer(io, host.kind);
 
-  const root = join(stateDir, JOB_ROOT);
-  if (ensureMutationProofRoot(root) !== 'ok') return answer(io, 'state-unwritable');
-  const jobId = (seams.newJobId ?? randomUUID)();
-  const folder = join(root, jobId);
-  try {
-    mkdirSync(folder, { mode: 0o700 });
-  } catch {
-    return answer(io, 'state-unwritable');
-  }
-  const nowMs = (seams.now ?? Date.now)();
-  const deadlineAtIso = new Date(nowMs + limitSeconds(parsed.workSeconds) * 1000).toISOString();
-  const record: JobFile = {
-    version: 1,
-    mode: 'shadow',
-    measurementOnly: true,
-    jobId,
-    startedAtIso: new Date(nowMs).toISOString(),
-    deadlineAtIso,
-    host: host.value.host,
-    gateSlot: host.value.gateSlot,
-    workSeconds: parsed.workSeconds,
-    worktreePath: parsed.worktree,
-    baseCommit: parsed.baseCommit,
-    testCommand: [...parsed.testCommand],
-  };
-  const decoded = decodeJobFile(JSON.stringify(record), REQUEST_FIELDS);
-  if (decoded === null) {
-    return answer(io, 'state-unwritable', { jobId });
-  }
-  try {
-    await writeJsonAtomically(join(folder, REQUEST_FILE), record);
-  } catch {
-    return answer(io, 'state-unwritable', { jobId });
+  const prepared = await prepareStartJob(stateDir, parsed, host.value, seams);
+  if (prepared.kind !== 'ok') {
+    return answer(io, prepared.kind, prepared.jobId === undefined ? {} : { jobId: prepared.jobId });
   }
 
   const executor = seams.executor ?? new LocalExecutor();
-  let outcome: 'started' | 'busy' | 'launch-failed';
-  try {
-    outcome = await launchService(executor, env, stateDir, jobId, parsed.workSeconds);
-  } catch {
-    outcome = 'launch-failed';
-  }
+  const outcome = await launchServiceSafe(executor, env, stateDir, prepared.jobId, parsed.workSeconds);
   if (outcome === 'busy') {
-    safeRemoveFolder(folder);
-    return answer(io, 'busy', { jobId });
+    safeRemoveFolder(prepared.folder);
+    return answer(io, 'busy', { jobId: prepared.jobId });
   }
   if (outcome === 'started') {
-    return answer(io, 'started', { jobId, deadlineAtIso });
+    return answer(io, 'started', { jobId: prepared.jobId, deadlineAtIso: prepared.deadlineAtIso });
   }
-  return answer(io, 'launch-failed', { jobId });
+  return answer(io, 'launch-failed', { jobId: prepared.jobId });
 }
 
 /** `fleet-v2 conductor mutation-proof run|status|start ...`. */
@@ -617,10 +661,6 @@ export async function mutationProofCommand(
 ): Promise<number> {
   const [verb] = argv;
   if (verb === 'start') {
-    if (argv.includes('--help')) {
-      io.stderr(`${START_USAGE}\n${CONDUCTOR_HELP}\n`);
-      return 2;
-    }
     return startProof(argv, io, runtime, options, seams);
   }
   const [, flag, jobId = ''] = argv;
