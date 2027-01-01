@@ -7,7 +7,9 @@ import {
   MERGE_NOTIFICATION_EVENTS,
   buildDroppedEntry,
   buildExternallyMergedEntry,
+  buildMergeReturnedEntry,
   buildMergedEntry,
+  buildMergingEntry,
   buildParkedEntry,
   buildReadyEntry,
   buildReleasedParkEntry,
@@ -500,5 +502,61 @@ describe('buildReleasedParkEntry', () => {
     // An identity echo (returning the entry) fails the shaped-success assertions.
     expect(buildReleasedParkEntry(parked())).not.toEqual(parked());
     expect(buildReleasedParkEntry(parked()).ok).toBe(true);
+  });
+});
+
+describe('merging state transitions', () => {
+  it('marks only a verified live entry', () => {
+    const ready = entry({
+      state: 'ready',
+      verifiedHeadOid: HEAD,
+      verifiedBy: 'contexts',
+      policyRevision: 'rev-1',
+      revision: 2,
+    });
+    const marked = buildMergingEntry(ready);
+    expect(marked).toMatchObject({
+      ok: true,
+      record: { state: 'merging', reason: null, revision: 3, headOid: HEAD },
+    });
+
+    const queuedAudited = entry({
+      state: 'queued',
+      verifiedHeadOid: HEAD,
+      verifiedBy: 'contexts',
+      policyRevision: 'rev-1',
+      revision: 1,
+    });
+    expect(buildMergingEntry(queuedAudited)).toMatchObject({
+      ok: true,
+      record: { state: 'merging', reason: null, revision: 2 },
+    });
+
+    expect(buildMergingEntry(entry({ state: 'ready', verifiedHeadOid: null, verifiedBy: null, policyRevision: 'rev-1' }))).toEqual({ ok: false, reason: 'audit-incomplete' });
+    expect(buildMergingEntry(entry({ state: 'ready', verifiedHeadOid: null, verifiedBy: null, policyRevision: null }))).toEqual({ ok: false, reason: 'audit-incomplete' });
+    expect(buildMergingEntry(entry({ state: 'ready', verifiedHeadOid: HEAD, verifiedBy: 'contexts', policyRevision: null }))).toEqual({ ok: false, reason: 'audit-incomplete' });
+    expect(buildMergingEntry(entry({ state: 'ready', verifiedHeadOid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', verifiedBy: 'contexts', policyRevision: 'rev-1' }))).toEqual({ ok: false, reason: 'audit-incomplete' });
+    expect(buildMergingEntry(entry({ state: 'parked', reason: 'checks', verifiedHeadOid: HEAD, verifiedBy: 'contexts', policyRevision: 'rev-1' }))).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(buildMergingEntry(entry({ state: 'merging', verifiedHeadOid: HEAD, verifiedBy: 'contexts', policyRevision: 'rev-1' }))).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(buildMergingEntry(entry({ state: 'merged', mergeCommitOid: MERGE_OID, mergedAtIso: '2026-11-01T11:00:00.000Z' }))).toEqual({ ok: false, reason: 'terminal-entry' });
+  });
+
+  it('returns only a marked entry', () => {
+    const merging = entry({
+      state: 'merging',
+      verifiedHeadOid: HEAD,
+      verifiedBy: 'contexts',
+      policyRevision: 'rev-1',
+      revision: 4,
+    });
+    const returned = buildMergeReturnedEntry(merging);
+    expect(returned).toMatchObject({
+      ok: true,
+      record: { state: 'ready', reason: null, revision: 5, headOid: HEAD, verifiedHeadOid: HEAD },
+    });
+
+    expect(buildMergeReturnedEntry(entry({ state: 'ready' }))).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(buildMergeReturnedEntry(entry({ state: 'queued' }))).toEqual({ ok: false, reason: 'invalid-input' });
+    expect(buildMergeReturnedEntry(entry({ state: 'merged', mergeCommitOid: MERGE_OID, mergedAtIso: '2026-11-01T11:00:00.000Z' }))).toEqual({ ok: false, reason: 'terminal-entry' });
   });
 });
