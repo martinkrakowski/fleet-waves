@@ -35,6 +35,37 @@ function stateOn(localDate: string): OwnerAlertPlanState {
   return { ...initialOwnerAlertPlanState(), lastMorningLineDate: localDate };
 }
 
+/** One enabled tick over the given state. */
+function creditTick(signals: OwnerAlertSignals, state: OwnerAlertPlanState, nowIso: string) {
+  return planOwnerAlerts(signals, { enabled: true }, state, nowIso);
+}
+
+describe('the credit halt', () => {
+  const minutesAfterNoon = (minutes: number): string => new Date(Date.parse(NOON) + minutes * 60_000).toISOString();
+
+  it('is told at the next tick although the low credit was told just before', () => {
+    const low = creditTick({ creditLow: true }, stateOn(DAY), NOON);
+    const halted = creditTick({ creditLow: true, creditHalted: true }, low.nextState, minutesAfterNoon(5));
+
+    expect(low.messages.map(({ topics }) => topics)).toEqual([['credit-low']]);
+    expect(halted.messages.map(({ kind, topics }) => [kind, topics])).toEqual([['alert', ['credit-halted']]]);
+    expect(creditTick({ creditLow: true, creditHalted: true }, halted.nextState, minutesAfterNoon(10)).messages).toEqual([]);
+  });
+
+  it('leaves an empty topic state two hours after its solved message', () => {
+    const topicOf = (state: OwnerAlertPlanState) => state.topics['credit-halted'];
+    const halted = creditTick({ creditHalted: true }, stateOn(DAY), NOON);
+    const closing = creditTick({}, halted.nextState, minutesAfterNoon(105));
+    const solved = creditTick({}, closing.nextState, minutesAfterNoon(120));
+    expect(solved.messages.map(({ kind }) => kind)).toEqual(['solved']);
+
+    const within = creditTick({}, solved.nextState, minutesAfterNoon(239));
+    expect(topicOf(within.nextState).lastSentAtIso).toBe(minutesAfterNoon(120));
+    const after = creditTick({}, within.nextState, minutesAfterNoon(240));
+    expect(topicOf(after.nextState)).toEqual(topicOf(initialOwnerAlertPlanState()));
+  });
+});
+
 /** The first `count` problems of the day, so an announced problem stays open. */
 function problemsUpTo(count: number): OwnerAlertSignals {
   const signals: {
@@ -552,6 +583,12 @@ describe('owner alert plan', () => {
             off: { agyLastActivityAtIso: ago(now, 60), agyExpectedOn: false },
             unreadable: { ...unreadable, agyLastActivityAtIso: ago(now, 60) },
           };
+        case 'credit-halted':
+          return {
+            open: { creditHalted: true },
+            clear: { creditHalted: false },
+            unreadable,
+          };
         case 'credit-low':
           return {
             open: { creditLow: true },
@@ -598,6 +635,10 @@ describe('owner alert plan', () => {
       'agy-quiet': [
         'The agy session has been quiet for an hour.',
         'The agy session is active again.',
+      ],
+      'credit-halted': [
+        'The conductor has stopped starting new work because of the model credit check.',
+        'The conductor is no longer stopped over the model credit.',
       ],
       'credit-low': ['The model credit is low.', 'The model credit is no longer low.'],
       'reviewer-silent': ['A reviewer is not answering.', 'The reviewer is answering again.'],
