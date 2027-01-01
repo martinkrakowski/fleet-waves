@@ -261,9 +261,14 @@ flock -o -w 600 -E 76 "$root/host.lock" env FLEET_V2_GATE_SLOTS="$5" FLEET_V2_GA
  * the start of a run and the next line ends that run, and the number of a run
  * that was already waited for is never used again. When the list cannot be
  * written it falls back to a run that has not been waited for, and the trap
- * marks the signalled run as waited so only one signal is sent. The signal is
- * sent once more after a short pause so a wrapper that has only just started
- * does not lose it. A test run stopped at its limit before it wrote a report
+ * marks the signalled run as waited so it is stopped only once. The signal goes
+ * to the run and then to the group that its `timeout` made: a `timeout` that is
+ * stopped between its fork and noting its child ends without passing the signal
+ * on. The number of that group is the recorded number of the run, and the shell
+ * collects no child between the two signals, so nobody else can have it; before
+ * the group exists the second signal reaches nothing. Both are sent once more
+ * after a short pause so a wrapper that has only just started does not lose
+ * them. A test run stopped at its limit before it wrote a report
  * counts as a report without tests. The changed text goes into a plain file
  * only: with a link anywhere on its path the write would leave the private
  * folder. The path is checked again before the file is restored, because a test
@@ -285,7 +290,8 @@ running() {
   fi
   [ -n "$!" ] && [ "$!" != "$waited" ]
 }
-trap 'if running; then kill -TERM "$!"; waited=$!; sleep 0.05; if running; then kill -TERM "$!"; fi; wait "$!"; fi
+stop_run() { kill -TERM "$!" && kill -TERM "-$!"; }
+trap 'if running; then stop_run; waited=$!; sleep 0.05; if running; then stop_run; fi; wait "$!"; fi
 exit 143' HUP INT TERM
 common=$1
 tmp=$3
