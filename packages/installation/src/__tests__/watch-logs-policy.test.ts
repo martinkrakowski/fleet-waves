@@ -123,6 +123,18 @@ describe('policy.conductor.watchLogs', () => {
     }
   });
 
+  it('reads off from a copy of a switched-off policy, which has no watchLogs', () => {
+    const isOn = (policy: ResolvedConductorPolicy): boolean => policy.watchLogs?.enabled === true;
+    for (const watchLogs of [undefined, {}, { enabled: false }]) {
+      const conductor = { enabled: true, ...(watchLogs === undefined ? {} : { watchLogs }) };
+      const copy = { ...resolveConductorPolicy(parsedWith(conductor).policy) };
+      expect('watchLogs' in copy).toBe(false);
+      expect(isOn(copy)).toBe(false);
+    }
+    const on = { ...resolveConductorPolicy(parsedWith({ enabled: true, watchLogs: { enabled: true } }).policy) };
+    expect(isOn(on)).toBe(true);
+  });
+
   it('keeps a switched-on block in a copy of the resolved policy', () => {
     const resolved = resolveConductorPolicy(parsedWith({ enabled: true, watchLogs: { enabled: true } }).policy);
     expect({ ...resolved }.watchLogs).toEqual({ enabled: true });

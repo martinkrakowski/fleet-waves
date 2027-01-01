@@ -815,11 +815,11 @@ export interface ResolvedConductorPolicy {
   readonly reaper: ResolvedConductorReaperPolicy;
   readonly workOrders: ResolvedConductorWorkOrdersPolicy;
   /**
-   * Whether the conductor keeps the watch logs of its runs (default off); not read yet. Every
-   * resolved policy answers the block, but it is one of the data fields of the policy only while
-   * it is on, so an installation that does not switch it on keeps the data it had.
+   * Whether the conductor keeps the watch logs of its runs (default off); not read yet. Absent
+   * means off: the block is one of the data fields of the policy only while it is on, so a copy of a
+   * policy with the switch off does not have it. Read it as `policy.watchLogs?.enabled === true`.
    */
-  readonly watchLogs: ResolvedConductorWatchLogsPolicy;
+  readonly watchLogs?: ResolvedConductorWatchLogsPolicy;
   /** Whether new starts open automatically for approved work orders (default off); not read yet. */
   readonly autoStart: ResolvedConductorAutoStartPolicy;
 }

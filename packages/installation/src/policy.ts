@@ -1541,15 +1541,15 @@ function readConductorWatchLogs(block: Record<string, unknown>): ResolvedConduct
 }
 
 /**
- * The resolved policy, frozen, with its watch log block answered.
+ * The resolved policy, frozen, with its watch log block a data field only while it is on.
  *
- * The block is always there, so a reader asks for `policy.watchLogs` and gets an answer. While it
- * is off it is a non-enumerable property: the data of the policy (its keys, its spread, its JSON)
- * stays what it was for every installation that does not switch it on. While it is on it is a data
- * field like the others, so a copy of the policy keeps it.
+ * While the block is off it is a non-enumerable property: the data of the policy (its keys, its
+ * spread, its JSON) stays what it was for every installation that does not switch it on, and a copy
+ * of the policy does not have the block. While it is on a copy keeps it. Absent therefore means
+ * off, and a reader asks `policy.watchLogs?.enabled === true`.
  */
 function withWatchLogs(policy: ResolvedConductorPolicy): ResolvedConductorPolicy {
-  Object.defineProperty(policy, 'watchLogs', { enumerable: policy.watchLogs.enabled });
+  Object.defineProperty(policy, 'watchLogs', { enumerable: policy.watchLogs?.enabled === true });
   return Object.freeze(policy);
 }
 
@@ -1599,8 +1599,8 @@ export const DEFAULT_CONDUCTOR_POLICY: ResolvedConductorPolicy = freshDefaultCon
  * CONDUCTOR_MINUTE_BOUNDS / CONDUCTOR_REAPER_WORKTREE_BOUNDS / CONDUCTOR_REAPER_DISK_BOUNDS,
  * only known repair kinds, and an ordered disk pair); absent or malformed anywhere is the
  * whole default (off, report-only). Always a fresh, deeply frozen object with the keys in
- * canonical order. Every resolved policy answers the watch log block; it is one of the data
- * fields of the policy only while it is on (see `withWatchLogs`).
+ * canonical order. The watch log block is one of the data fields of the policy only while
+ * it is on; absent means off (see `withWatchLogs`).
  */
 export function resolveConductorPolicy(policy: PolicySection | undefined): ResolvedConductorPolicy {
   if (!isPlainRecord(policy) || !Object.hasOwn(policy, 'conductor')) {
