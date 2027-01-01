@@ -386,4 +386,148 @@ describe('clearEndedAttentionItems', () => {
     ]);
     expect(stored.state).toBe('open');
   });
+
+  it('an attempt, a slot or a work order whose rows contradict each other keeps its item open in both row orders', async () => {
+    const cases: readonly HarnessOptions[] = [
+      {
+        items: [item('att-dead', 'dead-attempt', 'attempt', 'attempt-1')],
+        attempts: [attempt('attempt-1'), attempt('attempt-1', false)],
+      },
+      {
+        items: [item('att-leaked', 'leaked-slot', 'reservation', 'slot-1')],
+        reservations: [slot('slot-1', true, 'attempt-1'), slot('slot-1', false, 'attempt-1')],
+      },
+      {
+        items: [item('att-wo', 'work-order-waiting', 'work-order', 'wo-1')],
+        workOrders: [workOrder('wo-1'), workOrder('wo-1', false)],
+      },
+    ];
+
+    for (const sample of cases) {
+      for (const reversed of [false, true]) {
+        const harness = makeHarness({
+          items: sample.items,
+          attempts: reversed ? [...(sample.attempts ?? [])].reverse() : sample.attempts,
+          reservations: reversed ? [...(sample.reservations ?? [])].reverse() : sample.reservations,
+          workOrders: reversed ? [...(sample.workOrders ?? [])].reverse() : sample.workOrders,
+        });
+
+        expect(await clearEndedAttentionItems(harness.deps, { enabled: true })).toEqual(completed(0));
+        expect(harness.cleared).toEqual([]);
+      }
+    }
+  });
+
+  it('two equal rows for one ended subject still clear its item', async () => {
+    const harness = makeHarness({
+      items: [
+        item('att-dead', 'dead-attempt', 'attempt', 'attempt-1'),
+        item('att-leaked', 'leaked-slot', 'reservation', 'slot-1'),
+        item('att-wo', 'work-order-waiting', 'work-order', 'wo-1'),
+      ],
+      attempts: [attempt('attempt-1'), attempt('attempt-1')],
+      reservations: [slot('slot-1', true, 'attempt-1'), slot('slot-1', true, 'attempt-1')],
+      workOrders: [workOrder('wo-1'), workOrder('wo-1')],
+    });
+
+    expect(await clearEndedAttentionItems(harness.deps, { enabled: true })).toEqual(completed(3));
+    expect(clearedItemIds(harness.cleared)).toEqual(['att-dead', 'att-leaked', 'att-wo']);
+  });
+
+  it('a crashed start keeps its item while a slot it names has contradicting rows', async () => {
+    const items = [item('att-crashed', 'crashed-start', 'attempt', 'attempt-crashed')];
+    const released = slot('slot-crashed', true, 'attempt-crashed');
+    const unreleased = slot('slot-crashed', false);
+
+    for (const reservations of [
+      [released, unreleased],
+      [unreleased, released],
+    ]) {
+      const harness = makeHarness({ items, reservations });
+
+      expect(await clearEndedAttentionItems(harness.deps, { enabled: true })).toEqual(completed(0));
+      expect(harness.cleared).toEqual([]);
+    }
+  });
+
+  it('each store reader that throws clears nothing from that store and is named in the result', async () => {
+    const items: AttentionItemRecord[] = [
+      item('att-dead', 'dead-attempt', 'attempt', 'attempt-1'),
+      item('att-leaked', 'leaked-slot', 'reservation', 'slot-1'),
+      item('att-wo', 'work-order-waiting', 'work-order', 'wo-1'),
+    ];
+    const stores = {
+      attempts: [attempt('attempt-1')],
+      reservations: [slot('slot-1', true, 'attempt-1')],
+      workOrders: [workOrder('wo-1')],
+    };
+
+    const attention = makeHarness({ items, failing: 'items' });
+    expect(await clearEndedAttentionItems(attention.deps, { enabled: true })).toEqual({
+      outcome: 'unreadable',
+      store: 'attention',
+    });
+    expect(attention.cleared).toEqual([]);
+
+    const expectations = [
+      { store: 'attempts', cleared: ['att-leaked', 'att-wo'] },
+      { store: 'reservations', cleared: ['att-wo'] },
+      { store: 'work-orders', cleared: ['att-dead', 'att-leaked'] },
+    ] as const;
+    for (const expectation of expectations) {
+      const harness = makeHarness({ items, ...stores, failing: expectation.store });
+      expect(await clearEndedAttentionItems(harness.deps, { enabled: true })).toEqual(
+        completed(expectation.cleared.length, [expectation.store]),
+      );
+      expect(clearedItemIds(harness.cleared)).toEqual(expectation.cleared);
+    }
+  });
+
+  it('a clear that throws or answers failed is counted as failed and the pass goes on to the next item', async () => {
+    const harness = makeHarness({
+      items: [
+        item('att-throws', 'dead-attempt', 'attempt', 'attempt-1'),
+        item('att-failed', 'dead-attempt', 'attempt', 'attempt-2'),
+        item('att-ok', 'dead-attempt', 'attempt', 'attempt-3'),
+      ],
+      attempts: [attempt('attempt-1'), attempt('attempt-2'), attempt('attempt-3')],
+    });
+    const tried: string[] = [];
+    const deps: ClearEndedAttentionDeps = {
+      ...harness.deps,
+      clearItem: async (entry) => {
+        tried.push(entry.itemId);
+        if (entry.itemId === 'att-throws') {
+          throw new Error('the clear failed');
+        }
+        if (entry.itemId === 'att-failed') {
+          return 'failed';
+        }
+        return 'cleared';
+      },
+    };
+
+    const result = await clearEndedAttentionItems(deps, { enabled: true });
+
+    expect(result).toEqual({
+      outcome: 'completed',
+      cleared: 1,
+      unchanged: 0,
+      failed: 2,
+      unreadableStores: [],
+    });
+    expect(tried).toEqual(['att-throws', 'att-failed', 'att-ok']);
+  });
+
+  it('a missing options value answers disabled and reads no store', async () => {
+    const harness = makeHarness({
+      items: [item('att-dead', 'dead-attempt', 'attempt', 'attempt-1')],
+      attempts: [attempt('attempt-1')],
+    });
+
+    expect(await clearEndedAttentionItems(harness.deps, null)).toEqual({ outcome: 'disabled' });
+    expect(await clearEndedAttentionItems(harness.deps, undefined)).toEqual({ outcome: 'disabled' });
+    expect(harness.reads).toEqual([]);
+    expect(harness.cleared).toEqual([]);
+  });
 });

@@ -85,6 +85,44 @@ describe('OwnerAlertStateFileAdapter', () => {
     expect(await restarted.read()).toEqual({ outcome: 'ok', revision: 1, state });
   });
 
+  it('reads a file without the credit-halted topic as one where it is not open', async () => {
+    const topics = { ...fresh.planState.topics } as Record<string, unknown>;
+    delete topics['credit-halted'];
+    await writeStoreBytes(dir, planEnvelope({ topics }));
+
+    expect(await new OwnerAlertStateFileAdapter({ stateDir: dir }).read()).toEqual({ outcome: 'ok', revision: 1, state: fresh });
+  });
+
+  it('writes the credit-halted topic only while it says something', async () => {
+    const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir });
+    const writtenTopics = async (): Promise<string[]> =>
+      Object.keys(JSON.parse(await fs.readFile(storePath(dir), 'utf8')).state.planState.topics);
+    const withHalt = (over: object): OwnerAlertStoreState => ({
+      ...fresh,
+      planState: {
+        ...fresh.planState,
+        topics: { ...fresh.planState.topics, 'credit-halted': { ...fresh.planState.topics['credit-halted'], ...over } },
+      },
+    });
+
+    const says = [
+      { active: true },
+      { announced: true },
+      { firstEmptyAtIso: '2026-12-29T09:00:00.000Z' },
+      { lastSentAtIso: '2026-12-29T09:00:00.000Z' },
+    ];
+    let revision = 0;
+    for (const over of says) {
+      expect(await adapter.save(revision, withHalt(over))).toEqual({ outcome: 'saved', revision: revision + 1 });
+      revision += 1;
+      expect(await writtenTopics()).toContain('credit-halted');
+      expect(await adapter.read()).toEqual({ outcome: 'ok', revision, state: withHalt(over) });
+    }
+    expect(await adapter.save(revision, withHalt({ unreadableStreak: 3 }))).toMatchObject({ outcome: 'saved' });
+    expect(await writtenTopics()).not.toContain('credit-halted');
+    expect(await writtenTopics()).toHaveLength(Object.keys(fresh.planState.topics).length - 1);
+  });
+
   it('refuses stale expectedRevision saves with conflict and preserves the newer state', async () => {
     const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir });
     const newer: OwnerAlertStoreState = { ...fresh, lastSuccessAtIso: '2026-12-29T09:00:00.000Z' };
@@ -256,6 +294,68 @@ describe('OwnerAlertStateFileAdapter', () => {
 
     release();
     await holding;
+  });
+
+  it('a read-only store reads without creating a folder, a file or a lock', async () => {
+    const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir, readOnly: true });
+    const before = await fs.readdir(dir);
+
+    expect(before).toEqual([]);
+
+    expect(await adapter.read()).toEqual({
+      outcome: 'ok',
+      revision: 0,
+      state: initialOwnerAlertStoreState(),
+    });
+    expect(await fs.readdir(dir)).toEqual([]);
+
+    await writeStoreBytes(dir, envelope());
+
+    expect(await adapter.read()).toEqual({ outcome: 'ok', revision: 1, state: fresh });
+    expect(await fs.readdir(path.dirname(storePath(dir)))).toEqual(['state.json']);
+  });
+
+  it('a read-only store answers while another holder keeps the lock', async () => {
+    const lockPath = `${storePath(dir)}.lock`;
+    let release = (): void => undefined;
+    let markHeld = (): void => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const ready = new Promise<void>((resolve) => {
+      markHeld = resolve;
+    });
+    const holding = withFileLock(lockPath, async () => {
+      markHeld();
+      await held;
+    });
+    await ready;
+    const lockBytes = await fs.readFile(lockPath, 'utf8');
+    const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir, readOnly: true, lockTimeoutMs: 50 });
+
+    const result = await adapter.read();
+    const save = await adapter.save(0, fresh);
+
+    expect(result).toEqual({ outcome: 'ok', revision: 0, state: initialOwnerAlertStoreState() });
+    expect(save).toEqual({ outcome: 'write-failed', reason: 'io-error' });
+    expect(await fs.readFile(lockPath, 'utf8')).toBe(lockBytes);
+
+    release();
+    await holding;
+  });
+
+  it('a read-only store refuses a save and leaves the file bytes unchanged', async () => {
+    const writable = new OwnerAlertStateFileAdapter({ stateDir: dir });
+    expect(await writable.save(0, fresh)).toEqual({ outcome: 'saved', revision: 1 });
+    const bytesBefore = await fs.readFile(storePath(dir), 'utf8');
+    const readOnly = new OwnerAlertStateFileAdapter({ stateDir: dir, readOnly: true });
+
+    expect(await readOnly.save(1, { ...fresh, consecutiveSendFailures: 3 }))
+      .toEqual({ outcome: 'write-failed', reason: 'io-error' });
+
+    expect(await fs.readFile(storePath(dir), 'utf8')).toBe(bytesBefore);
+    expect(await fs.readdir(path.dirname(storePath(dir)))).toEqual(['state.json']);
+    expect(await readOnly.read()).toEqual({ outcome: 'ok', revision: 1, state: fresh });
   });
 
   it('keeps its state in its own alerts folder and refuses an empty state directory', async () => {

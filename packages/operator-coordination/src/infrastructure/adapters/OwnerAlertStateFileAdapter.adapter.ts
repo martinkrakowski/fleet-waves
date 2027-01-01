@@ -3,10 +3,12 @@
  * OwnerAlertStateFileAdapter: the owner-alert delivery state as one versioned
  * JSON file under the store's own lock. The file is always
  * `<stateDir>/alerts/state.json`, a folder no other store uses, and the lock of
- * the store is `<file>.lock`: every read and every save happens under that
- * lock, and every write replaces the whole file atomically. A damaged,
- * truncated, wrong-version or oversized file is unreadable: it is never read
- * as an empty state and never overwritten by a save.
+ * the store is `<file>.lock`: by default every read and every save happens under
+ * that lock, and every write replaces the whole file atomically. A store opened
+ * read-only reads the file directly without a lock and refuses every save, so it
+ * creates nothing and never waits on a running tick. A damaged, truncated,
+ * wrong-version or oversized file is unreadable: it is never read as an empty
+ * state and never overwritten by a save.
  *
  * The size of this store is bounded by its byte budget alone. How many sends
  * the store remembers is the planner's business: the planner keeps the sends
@@ -29,6 +31,7 @@ import {
 } from '../../application/ports/out/OwnerAlertStatePort.out-port.js';
 import {
   OWNER_ALERT_TOPICS,
+  initialOwnerAlertPlanState,
   type OwnerAlertMessageKind,
   type OwnerAlertTopic,
 } from '../../domain/owner-alert-plan.js';
@@ -114,6 +117,29 @@ const TOPIC_STATE_SHAPE: Shape = [
 ];
 const isTopicState = (value: unknown): boolean => hasShape(value, TOPIC_STATE_SHAPE);
 
+/**
+ * The topic added after the first release of this file. A file without it reads as one that never had it open,
+ * and it is written only while it says something, so a build that does not know it still reads the file.
+ */
+const LATER_TOPIC: OwnerAlertTopic = 'credit-halted';
+
+/** The parsed state with the later topic filled in when its file leaves it out; anything else is left for the shape check. */
+function withLaterTopic(state: unknown): unknown {
+  const root = asPlainObject(state);
+  const plan = asPlainObject(root?.['planState']);
+  const topics = asPlainObject(plan?.['topics']);
+  if (root === null || plan === null || topics === null || Object.hasOwn(topics, LATER_TOPIC)) return state;
+  const empty = initialOwnerAlertPlanState().topics[LATER_TOPIC];
+  return { ...root, planState: { ...plan, topics: { ...topics, [LATER_TOPIC]: empty } } };
+}
+
+/** The state as it is written: without the later topic when that says nothing. */
+function stateForDisk(state: OwnerAlertStoreState): unknown {
+  const { [LATER_TOPIC]: later, ...others } = state.planState.topics;
+  const silent = !later.active && !later.announced && later.firstEmptyAtIso === null && later.lastSentAtIso === null;
+  return silent ? { ...state, planState: { ...state.planState, topics: others } } : state;
+}
+
 /** Every known topic, with its own state; no other topic may be there. */
 const TOPICS_SHAPE: Shape = OWNER_ALERT_TOPICS.map((topic) => [topic, isTopicState]);
 const isTopics = (value: unknown): boolean => hasShape(value, TOPICS_SHAPE);
@@ -191,9 +217,9 @@ function parseStoreBytes(bytes: Buffer): DiskRead {
     typeof version === 'number' && Number.isInteger(version) && version !== OWNER_ALERT_STATE_SCHEMA_VERSION;
   if (wrongVersion) return { kind: 'unreadable', reason: 'unknown-schema-version' };
   const revision = root['revision'];
-  const state = root['state'];
+  const state = withLaterTopic(root['state']);
   if (version !== OWNER_ALERT_STATE_SCHEMA_VERSION) return { kind: 'unreadable', reason: 'invalid-schema' };
-  if (!hasShape(root, ENVELOPE_SHAPE) || !isRevision(revision) || !isState(state)) {
+  if (!hasShape({ ...root, state }, ENVELOPE_SHAPE) || !isRevision(revision) || !isState(state)) {
     return { kind: 'unreadable', reason: 'invalid-schema' };
   }
   return { kind: 'ok', revision, state };
@@ -258,12 +284,15 @@ export interface OwnerAlertStateFileAdapterOptions {
   readonly stateDir: string;
   /** Wait budget for the lock of the store; defaults to 10s, bounded 1s–60s. */
   readonly lockTimeoutMs?: number;
+  /** Read without taking a lock or creating any folder or file; refuses every save. Defaults to `false`. */
+  readonly readOnly?: boolean;
 }
 
 export class OwnerAlertStateFileAdapter implements OwnerAlertStatePort {
   private readonly filePath: string;
   private readonly lockPath: string;
   private readonly lockTimeoutMs: number;
+  private readonly readOnly: boolean;
 
   constructor(options: OwnerAlertStateFileAdapterOptions) {
     const stateDir = options?.stateDir;
@@ -281,12 +310,15 @@ export class OwnerAlertStateFileAdapter implements OwnerAlertStatePort {
     this.filePath = path.join(resolved, OWNER_ALERT_STATE_FILE);
     this.lockPath = `${this.filePath}.lock`;
     this.lockTimeoutMs = timeout;
+    this.readOnly = options?.readOnly === true;
   }
 
   async read(): Promise<OwnerAlertStateReadResult> {
     const lock = { timeoutMs: this.lockTimeoutMs };
     try {
-      const disk = await withFileLock(this.lockPath, () => readStoreFile(this.filePath), lock);
+      const disk = this.readOnly
+        ? await readStoreFile(this.filePath)
+        : await withFileLock(this.lockPath, () => readStoreFile(this.filePath), lock);
       if (disk.kind === 'missing') return { outcome: 'ok', revision: 0, state: initialOwnerAlertStoreState() };
       if (disk.kind === 'ok') return { outcome: 'ok', revision: disk.revision, state: disk.state };
       return { outcome: 'unreadable', reason: disk.reason };
@@ -297,6 +329,7 @@ export class OwnerAlertStateFileAdapter implements OwnerAlertStatePort {
   }
 
   async save(expectedRevision: number, nextState: OwnerAlertStoreState): Promise<OwnerAlertStateSaveResult> {
+    if (this.readOnly) return { outcome: 'write-failed', reason: 'io-error' };
     const state = prepareState(expectedRevision, nextState);
     if (state === null) return { outcome: 'invalid-input' };
     const lock = { timeoutMs: this.lockTimeoutMs };
@@ -309,7 +342,7 @@ export class OwnerAlertStateFileAdapter implements OwnerAlertStatePort {
           const currentRevision = disk.kind === 'missing' ? 0 : disk.revision;
           if (currentRevision !== expectedRevision) return { outcome: 'conflict', currentRevision };
           const revision = expectedRevision + 1;
-          const envelope = { schemaVersion: OWNER_ALERT_STATE_SCHEMA_VERSION, revision, state };
+          const envelope = { schemaVersion: OWNER_ALERT_STATE_SCHEMA_VERSION, revision, state: stateForDisk(state) };
           await writeJsonAtomically(this.filePath, envelope);
           return { outcome: 'saved', revision };
         },
