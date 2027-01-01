@@ -63,6 +63,7 @@ beforeEach(() => {
   lane = join(root, 'lane');
   mkdirSync(forge);
   git(forge, 'init', '-q', '-b', 'main');
+  git(forge, 'config', 'receive.autogc', 'false');
   commit(forge, { 'packages/example/src/list.txt': 'one\n' }, 'start');
   git(root, 'clone', '-q', '--depth', '1', `file://${forge}`, clone);
   git(clone, 'worktree', 'add', '-q', '-b', 'fleet/run-example', lane);

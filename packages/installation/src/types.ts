@@ -1010,6 +1010,23 @@ export interface MergeRepositoryPolicy {
   readonly shadow?: boolean;
   readonly unattended?: boolean;
   readonly requiredContexts?: readonly string[];
+  /**
+   * The GitHub app that must have run each named required check. A check left
+   * out of the map is still required and is matched by its name only, so name
+   * every check that must be pinned to an app.
+   *
+   * This key is absent by default: when it is not written it is omitted, never
+   * `null`, and the resolved entry and `mergePolicyRevision` stay unchanged.
+   *
+   * A build without this unit refuses the whole installation file as an unknown
+   * key, so no file may hold it until every host that reads that file runs a
+   * build with this unit; remove it before a rollback to an older build. A
+   * build with this unit but without CIAPP-2b resolves the key, but
+   * `MergePolicyAdapter` refuses the extra key and the whole merge policy reads
+   * as unknown. Write it only after CIAPP-2b is released too. This unit writes
+   * it into no live or example file.
+   */
+  readonly requiredContextApps?: Readonly<Record<string, string>>;
   readonly updateBranch?: boolean;
   readonly macosProcedure?: string;
   readonly maxAttempts?: number;
@@ -1080,6 +1097,25 @@ export interface ResolvedMergeRepositoryPolicy {
   readonly shadow: boolean;
   readonly unattended: boolean;
   readonly requiredContexts: readonly string[];
+  /**
+   * The app required for each named check, present only when the written entry
+   * carries `requiredContextApps`. A check left out is still required and is
+   * matched by its name only, so name every check that must be pinned to an
+   * app.
+   *
+   * This field is absent-preserving: when the written entry omits the key it
+   * is omitted here, never `null`, and the resolved entry and
+   * `mergePolicyRevision` stay unchanged.
+   *
+   * A build without this unit refuses the whole installation file as an unknown
+   * key, so no file may hold it until every host that reads that file runs a
+   * build with this unit; remove it before a rollback to an older build. A
+   * build with this unit but without CIAPP-2b resolves the key, but
+   * `MergePolicyAdapter` refuses the extra key and the whole merge policy reads
+   * as unknown. Write it only after CIAPP-2b is released too. This unit writes
+   * it into no live or example file.
+   */
+  readonly requiredContextApps?: Readonly<Record<string, string>>;
   readonly updateBranch: boolean;
   /** Null means none. */
   readonly macosProcedure: string | null;

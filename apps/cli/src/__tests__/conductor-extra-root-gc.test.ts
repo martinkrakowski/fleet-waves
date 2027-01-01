@@ -676,6 +676,89 @@ describe('the real host over a throwaway repository', () => {
     expect(await host.removeWorktree(clone, join(trees, 'missing'))).toBe(false);
   });
 
+  /** A program that leaves a marker file when it is started, and passes its input on. */
+  function markerProgram(base: string): { readonly program: string; readonly marker: string } {
+    const program = join(base, 'helper.sh');
+    const marker = join(base, 'started');
+    writeFileSync(program, `#!/bin/sh\n: > '${marker}'\ncat\n`);
+    chmodSync(program, 0o755);
+    return { program, marker };
+  }
+
+  function sweepInput(clone: string, trees: string): ExtraRootsInput {
+    return {
+      roots: [{ path: trees, repository: clone }],
+      homeDir: '/nonexistent-home',
+      poolRoots: [],
+      records: { paths: new Set(), runIds: new Set() },
+      host: quietHost(),
+      nowMs: Date.now(),
+      dryRun: false,
+    };
+  }
+
+  /** Gives the file another time, so that git reads its content again. */
+  function touch(path: string): void {
+    utimesSync(path, new Date('2026-01-01T00:00:00Z'), new Date('2026-01-01T00:00:00Z'));
+  }
+
+  it.each([
+    ['core.fsmonitor', null],
+    ['filter.mark.clean', '* filter=mark\n'],
+    ['filter.mark.process', '* filter=mark\n'],
+  ])('starts no program that %s names, and keeps the worktree', async (key, attributes) => {
+    const { base, clone, trees, one } = fixture();
+    const { program, marker } = markerProgram(base);
+    git(clone, 'config', key, program);
+    if (attributes !== null) {
+      writeFileSync(join(clone, '.git', 'info', 'attributes'), attributes);
+    }
+    age(one, new Date('2026-01-01T00:00:00Z'));
+    const host = quietHost();
+    const head = git(one, 'rev-parse', 'HEAD').trim();
+    const answers = {
+      head: await host.readHead(one),
+      listed: await host.listWorktrees(clone),
+      clean: await host.isTrackedClean(one),
+      merged: await host.isAncestorOfOriginMain(clone, head),
+      pushed: await host.isInRemoteBranch(clone, head),
+      nested: await host.nestedCommits(one),
+      removed: await host.removeWorktree(clone, one),
+    };
+    await sweepExtraRoots(sweepInput(clone, trees));
+    expect(existsSync(marker)).toBe(false);
+    expect(answers).toEqual({ head, listed: null, clean: null, merged: true, pushed: true, nested: 'none', removed: false });
+    expect(existsSync(one)).toBe(true);
+    // The program does start for a plain call, so the missing marker above says something.
+    touch(join(one, 'f.txt'));
+    try {
+      git(one, 'status', '--porcelain');
+    } catch {
+      // A program that does not speak the filter protocol ends the call.
+    }
+    expect(existsSync(marker)).toBe(true);
+  });
+
+  it('keeps a worktree whose .git file names another repository, and starts none of its programs', async () => {
+    const { base, clone, trees, one } = fixture();
+    const { program, marker } = markerProgram(base);
+    const other = join(base, 'other');
+    git(base, 'clone', '-q', join(base, 'origin.git'), other);
+    writeFileSync(join(one, '.git'), `gitdir: ${join(other, '.git')}\n`);
+    const old = new Date('2026-01-01T00:00:00Z');
+    age(one, old);
+    // The other repository answers clean with the same commit; git itself then refuses the removal.
+    const plain = completed(await sweepExtraRoots(sweepInput(clone, trees)));
+    expect(plain).toMatchObject({ registered: 1, candidates: 1, removed: 0, refused: 1 });
+    expect(existsSync(join(one, 'f.txt'))).toBe(true);
+    git(other, 'config', 'core.fsmonitor', program);
+    const named = completed(await sweepExtraRoots(sweepInput(clone, trees)));
+    expect(existsSync(marker)).toBe(false);
+    expect(named.refusedByCode).toEqual({ unknown: 1 });
+    expect(named.removed).toBe(0);
+    expect(existsSync(join(one, 'f.txt'))).toBe(true);
+  });
+
   it('keeps a real worktree with a nested repository that holds its own commit', async () => {
     const { clone, trees, one } = fixture();
     const host = quietHost();
