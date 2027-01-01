@@ -55,8 +55,9 @@ function setup(deps: Partial<RegisterWorkOrderDependencies> = {}, options: Setup
       return hidden.has(id) ? null : workOrderRepo.findWorkOrderById(id);
     },
     listWorkOrdersByProject: async (projectId?: string) => {
-      if (failures.list) throw new Error('boom');
-      return workOrderRepo.listWorkOrdersByProject(projectId);
+      // One store answers both reads: a hidden order is missing from the list, and an unreadable one fails it.
+      if (failures.list || throwFor.size > 0) throw new Error('boom');
+      return (await workOrderRepo.listWorkOrdersByProject(projectId)).filter((order) => !hidden.has(order.id));
     },
     saveWorkOrder: async (record: WorkOrderRecord) => {
       if (failures.save) throw new Error('boom');
