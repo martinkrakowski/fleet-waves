@@ -27,6 +27,8 @@ import { conductedRunnerOf } from './conducted-host.js';
 export interface PremergeCarryRead {
   readonly carry: PremergeCarry | null;
   readonly refused: boolean;
+  /** The new head carries but for a red quality check that is not settled yet; absent otherwise. */
+  readonly qualityUnresolved?: true;
 }
 
 export const NO_PREMERGE_CARRY: PremergeCarryRead = Object.freeze({ carry: null, refused: false });
@@ -93,6 +95,7 @@ export async function premergeCarryFactsOf(
       return NO_PREMERGE_CARRY;
     }
     const lanePaths = await laneChangedPathsOf(ctx, latest, laneHead);
+    const ci = await ciOf(ctx, pr.headSha, record.prNumber);
     const result = qualifyBaseMergeCarry({
       attemptId: latest.id,
       reviewedHeadSha: laneHead,
@@ -104,24 +107,71 @@ export async function premergeCarryFactsOf(
       newHeadTreeSha: evidence.newHeadTreeSha,
       prChangedPaths: evidence.prChangedPaths,
       laneChangedPaths: lanePaths,
-      ci: await ciOf(ctx, pr.headSha),
+      ci: ci === 'quality-unresolved' ? 'unknown' : ci,
       decidedAtIso: nowIso,
     });
     if (result.carry) {
       return { carry: result.premergeCarry, refused: false };
     }
-    return { carry: null, refused: !receiptCarryRefusalIsTransient(result.reason) };
+    return {
+      carry: null,
+      refused: !receiptCarryRefusalIsTransient(result.reason),
+      ...(ci === 'quality-unresolved' && result.reason === 'ci-not-ready' ? { qualityUnresolved: true as const } : {}),
+    };
   } catch {
     return NO_PREMERGE_CARRY;
   }
 }
 
-async function ciOf(ctx: AdvanceStepContext, headSha: string): Promise<'passed' | 'failed' | 'pending' | 'unknown'> {
+type CarryCi = 'passed' | 'failed' | 'pending' | 'unknown' | 'quality-unresolved';
+
+async function ciOf(ctx: AdvanceStepContext, headSha: string, prNumber: number | null): Promise<CarryCi> {
+  let state: Exclude<CarryCi, 'quality-unresolved'>;
   try {
     const read = await ctx.deps.ciState?.readHeadCiState({ headSha });
-    return read !== undefined && read.headSha === headSha ? read.state : 'unknown';
+    state = read !== undefined && read.headSha === headSha ? read.state : 'unknown';
   } catch {
     return 'unknown';
+  }
+  return state === 'failed' ? await failedCiOf(ctx, headSha, prNumber) : state;
+}
+
+/**
+ * What a failed CI read means for the carry. That read counts every red check, so the failure details decide:
+ * a red check that is required, or is no quality check, stays `failed`. When only quality checks that are not
+ * required are red, the head passes once every other check ended, each check of the CI rule passed and no finding
+ * is on a line the pull request changed; until the checks ended it is `pending`. Findings on changed lines and an
+ * answer that cannot be read are `quality-unresolved`: the run waits and says so. Unwired details: `failed`.
+ */
+async function failedCiOf(ctx: AdvanceStepContext, headSha: string, prNumber: number | null): Promise<CarryCi> {
+  const port = ctx.deps.ciFailureDetails;
+  if (port === undefined || prNumber === null) {
+    return 'failed';
+  }
+  try {
+    const attestation = await ctx.deps.readCiRule?.();
+    const details = await port.readHeadCiFailureDetails({
+      headSha,
+      pullRequestNumber: prNumber,
+      ...(attestation === undefined ? {} : { attestation }),
+    });
+    if (details.headSha !== headSha) {
+      return 'quality-unresolved';
+    }
+    if (details.failureClass === 'other' || details.qualityCheckRequired === true) {
+      return 'failed';
+    }
+    if (details.failureClass === 'unknown') {
+      // `unknown` is an unreadable answer or a red check beside unfinished ones: this read names the red ones.
+      const red = await port.readHeadCiFailureDetails({ headSha, forFixRound: true });
+      return red.headSha === headSha && (red.failedChecks ?? []).length > 0 ? 'failed' : 'quality-unresolved';
+    }
+    if (details.qualityCheckRequired !== false || details.qualityOnChangedLines !== 'none') {
+      return 'quality-unresolved';
+    }
+    return details.failureClass === 'quality-only' && details.mustPassPassed === true ? 'passed' : 'pending';
+  } catch {
+    return 'quality-unresolved';
   }
 }
 

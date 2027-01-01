@@ -401,6 +401,8 @@ export interface LaneRunFacts {
   readonly premergeCarry?: PremergeCarry | null;
   /** U6: the head move was definitively refused by the carry evidence (not merely unanswered); absent reads as false. */
   readonly premergeCarryRefused?: boolean;
+  /** Only a red quality check, not settled as harmless, keeps the release from carrying; absent reads as false. */
+  readonly premergeCarryQualityUnresolved?: boolean;
   /** KS7b: what the merge queue made of the run's enqueued head at (round, `head12`), from the journal. */
   readonly mergeEnqueue: LaneRunMergeEnqueueFact;
   /** `AssessHeadAcceptance` at `head12` (K6). */
@@ -537,6 +539,8 @@ export type LaneRunWaitReason =
   | 'session-stagger'
   | 'stop-unconfirmed' | 'facts-inconsistent' | 'stop-draining' | 'stop-grace-exceeded'
   | 'gate-congested'
+  // The release would carry to the moved head but for a red quality check that is not settled as harmless.
+  | 'quality-check-unresolved'
   | 'review-seat-unavailable' | 'manifest-unreadable'
   // CB20: a conductor halt is in force and no stop is pending: the run waits, and continues when the halt lifts.
   | 'halted';
@@ -845,7 +849,10 @@ function laneRunPremergeDecision(record: LaneRunRecord, facts: LaneRunFacts): La
     facts.pr !== null && laneRunPrHeadMovedOf(facts)
   ) {
     if (!premergeCarryMatches(facts.premergeCarry, facts.headSha, facts.pr.headSha)) {
-      return laneRunHeadMoveRefusedPark(facts) ?? { kind: 'wait', reason: 'premerge-pending' };
+      return laneRunHeadMoveRefusedPark(facts) ?? {
+        kind: 'wait',
+        reason: facts.premergeCarryQualityUnresolved === true ? 'quality-check-unresolved' : 'premerge-pending',
+      };
     }
     postHead12 = facts.pr.head12;
   }

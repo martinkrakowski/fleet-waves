@@ -8,6 +8,7 @@
  * keeps waiting. Every store is in-memory; no forge, no subprocess, no network.
  */
 
+import { ForgeEvidenceAdapter, InspectHeadCiStateUseCase } from '@fleet/evidence-and-acceptance';
 import { describe, expect, it } from 'vitest';
 
 import type { AttemptRecord, CollectedAttemptArtifacts, WorkOrderRecord } from '../../../../domain/execution-records.js';
@@ -32,6 +33,8 @@ import type { PremergeMode } from '../../../../domain/lane-run-transitions.js';
 import { LaneRunRepositoryAdapter } from '../../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { AttemptRepositoryAdapter } from '../../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
+import { CiFailureDetailsAdapter } from '../../../../infrastructure/adapters/CiFailureDetailsAdapter.adapter.js';
+import { CiStateAdapter } from '../../../../infrastructure/adapters/CiStateAdapter.adapter.js';
 import { ExecutionJournalAdapter } from '../../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
 
 const RUN_ID = 'run-01JB0000000000000000000000';
@@ -497,8 +500,10 @@ async function carryRig(options: {
   readonly ci?: 'passed' | 'failed' | 'pending' | 'unknown';
   readonly lanePaths?: readonly string[] | null;
   readonly prBaseRef?: string;
+  /** The CI ports of the run, in place of the plain `ci` answer. */
+  readonly forge?: Partial<Pick<AdvanceLaneRunDependencies, 'ciState' | 'ciFailureDetails' | 'readCiRule'>>;
 } = {}): Promise<CarryRig> {
-  const harness = await mergingHarness({ premergeMode: 'auto-attest', prHeadSha: NEW_HEAD });
+  const harness = await mergingHarness({ premergeMode: 'auto-attest', prHeadSha: NEW_HEAD }, runRecord({ prNumber: 7 }));
   harness.setReceiptAnswer(ownerReceipt());
   const evidenceCalls = { count: 0 };
   let evidence = options.evidence ?? cleanEvidence();
@@ -537,6 +542,7 @@ async function carryRig(options: {
     ...(evidence === 'absent' ? {} : { receiptCarryEvidence: port, repositoryDigest: '0123456789ab' }),
     artifactPort: { ...harness.deps.artifactPort, readChangedPaths: async () => lanePaths },
     ciState: { readHeadCiState: async (request) => ({ headSha: request.headSha, state: ci, reason: 'read' }) },
+    ...options.forge,
   };
   return {
     harness,
@@ -761,5 +767,181 @@ describe('premerge carry (U6): the Tier 2 release across a base-merge head move'
     const result = await rig.run();
     expect(result).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
     expect(successStatuses(rig.harness)).toHaveLength(0);
+  });
+});
+
+describe('a red quality check at the moved head, read through the real CI readers', () => {
+  const SONAR = 'SonarCloud Code Analysis';
+  interface Check {
+    readonly name: string;
+    readonly conclusion: 'SUCCESS' | 'FAILURE' | 'CANCELLED' | 'SKIPPED' | null;
+    readonly required?: boolean | null;
+    readonly app?: string;
+  }
+  const check = (name: string, conclusion: Check['conclusion'], over: Partial<Check> = {}): Check => ({ name, conclusion, ...over });
+  const redQuality = (over: Partial<Check> = {}): Check => check(SONAR, 'FAILURE', { app: 'sonarqubecloud', required: false, ...over });
+  /** The checks as they stood when the merge train had just merged the base: nothing red but the quality check. */
+  const JUST_MERGED: readonly Check[] = [
+    check('check', 'SUCCESS'), check('sync', 'SUCCESS'), check('build', 'SKIPPED'),
+    check('build-test', null), check('tests (cli)', null), check('e2e', null), redQuality(),
+  ];
+  const ENDED: readonly Check[] = [
+    check('check', 'SUCCESS'), check('sync', 'SUCCESS'), check('build', 'SKIPPED'),
+    check('build-test', 'SUCCESS'), check('tests (cli)', 'SUCCESS'), check('e2e', 'SUCCESS'),
+    check('gate', 'SUCCESS', { required: true }), redQuality(),
+  ];
+  const BUCKETS = { SUCCESS: 'pass', FAILURE: 'fail', CANCELLED: 'cancel', SKIPPED: 'skipping' } as const;
+  const OLD_LINE = 40;
+  const CHANGED_LINE = 2;
+
+  interface ForgeAnswers {
+    readonly checks: readonly Check[];
+    /** The line of the one finding. */
+    readonly findingLine?: number;
+    /** What the failure details read meets instead of the checks. */
+    readonly rollup?: 'refused' | 'throw';
+    readonly rule?: 'absent';
+  }
+
+  /** The production readers over one recorded set of forge answers; no process, no network. */
+  function forgeOf(answers: ForgeAnswers) {
+    const ok = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: '' });
+    const nodes = answers.checks.map(({ name, conclusion, required, app }, index) => ({
+      __typename: 'CheckRun', databaseId: index + 1, name, status: conclusion === null ? 'IN_PROGRESS' : 'COMPLETED', conclusion,
+      title: '', isRequired: required === undefined ? false : required, checkSuite: { app: { slug: app ?? 'github-actions' } },
+      summary: name === SONAR ? 'Failed conditions  \n![](https://example.test/f.svg \'\') [B Maintainability Rating on New Code](https://example.test/i) (required ≥ A)' : null,
+    }));
+    const runGh = async (args: readonly string[]) => {
+      const call = args.join(' ');
+      if (args[0] === 'pr') {
+        return ok(answers.checks.map(({ name, conclusion }) => ({ name, bucket: conclusion === null ? 'pending' : BUCKETS[conclusion] })));
+      }
+      if (call.includes('statusCheckRollup')) {
+        if (answers.rollup === 'throw') {
+          throw new Error('forge down');
+        }
+        return answers.rollup === 'refused'
+          ? { exitCode: 1, stdout: '', stderr: '' }
+          : ok({ data: { repository: { object: { oid: NEW_HEAD, statusCheckRollup: { contexts: { pageInfo: { hasNextPage: false }, nodes } } } } } });
+      }
+      if (call.includes('/annotations')) {
+        return ok([{ path: 'src/example.ts', start_line: answers.findingLine ?? OLD_LINE, end_line: answers.findingLine ?? OLD_LINE, message: 'a finding' }]);
+      }
+      if (call.includes('/pulls/7/files')) {
+        return ok([{ filename: 'src/example.ts', patch: '@@ -1,2 +1,3 @@\n one\n+two\n three' }]);
+      }
+      if (call.includes('/pulls/7')) {
+        return { exitCode: 0, stdout: `${NEW_HEAD}\n`, stderr: '' };
+      }
+      return call.endsWith('/pulls') ? ok([{ number: 7, state: 'open', head: { sha: NEW_HEAD } }]) : { exitCode: 1, stdout: '', stderr: '' };
+    };
+    const forgeEvidence = new ForgeEvidenceAdapter({ owner: 'owner-example', repo: 'repo-example', runGh });
+    const inspect = new InspectHeadCiStateUseCase({ forgeEvidence });
+    return {
+      ciState: new CiStateAdapter({ inspectHeadCiState: (request) => inspect.inspectHeadCiState(request) }),
+      ciFailureDetails: new CiFailureDetailsAdapter({ owner: 'owner-example', repo: 'repo-example', runGh }),
+      ...(answers.rule === 'absent' ? {} : { readCiRule: async () => ({ mustPass: ['gate'] }) }),
+    };
+  }
+  const runWith = async (answers: ForgeAnswers, evidence = cleanEvidence()) => {
+    const rig = await carryRig({ forge: forgeOf(answers), evidence });
+    const result = await rig.run();
+    return { rig, result };
+  };
+  const PARKED = { outcome: 'parked', reason: 'branch-behind' };
+  const PENDING = { outcome: 'waiting', reason: 'premerge-pending' };
+  const UNRESOLVED = { outcome: 'waiting', reason: 'quality-check-unresolved' };
+
+  it('the plain CI read calls the head failed while its required checks still run', async () => {
+    const read = await forgeOf({ checks: JUST_MERGED }).ciState.readHeadCiState({ headSha: NEW_HEAD });
+    expect(read.state).toBe('failed');
+  });
+
+  it('waits, not parks, while the other checks of the head still run', async () => {
+    const { rig, result } = await runWith({ checks: JUST_MERGED });
+    expect(result).toEqual(PENDING);
+    expect(rig.harness.forgeRequests).toHaveLength(0);
+    const gateFirst = [...JUST_MERGED, check('gate', 'SUCCESS', { required: true })];
+    expect((await runWith({ checks: gateFirst })).result).toEqual(PENDING);
+  });
+
+  it('carries once every check ended, the gate passed and the finding is on an old line', async () => {
+    const { rig, result } = await runWith({ checks: ENDED });
+    expect(result).toMatchObject({ outcome: 'acted', step: 'premerge', key: carriedKey(), reasonCode: 'premerge-success' });
+    expect(rig.harness.forgeRequests[0]).toMatchObject({ expectedHeadSha: NEW_HEAD, carriedFromHeadSha: COMMIT });
+  });
+
+  it('waits while a check of the CI rule is not listed, was skipped, or the rule is not known', async () => {
+    const withGate = (gate: readonly Check[]) => [...ENDED.filter(({ name }) => name !== 'gate'), ...gate];
+    expect((await runWith({ checks: withGate([]) })).result).toEqual(PENDING);
+    expect((await runWith({ checks: withGate([check('gate', 'SKIPPED', { required: true })]) })).result).toEqual(PENDING);
+    expect((await runWith({ checks: ENDED, rule: 'absent' })).result).toEqual(PENDING);
+  });
+
+  it('waits with its own reason when a finding is on a changed line, also while checks still run', async () => {
+    for (const checks of [ENDED, JUST_MERGED]) {
+      const { rig, result } = await runWith({ checks, findingLine: CHANGED_LINE });
+      expect(result).toEqual(UNRESOLVED);
+      expect(rig.harness.forgeRequests).toHaveLength(0);
+    }
+  });
+
+  it('waits with its own reason when the forge does not say whether the check is required', async () => {
+    const checks = [...ENDED.filter(({ name }) => name !== SONAR), redQuality({ required: null })];
+    expect((await runWith({ checks })).result).toEqual(UNRESOLVED);
+  });
+
+  it('waits with its own reason when the failure details cannot be read', async () => {
+    for (const rollup of ['refused', 'throw'] as const) {
+      expect((await runWith({ checks: ENDED, rollup })).result, rollup).toEqual(UNRESOLVED);
+    }
+  });
+
+  it('still parks on a required quality check, whether or not the other checks ended', async () => {
+    for (const checks of [ENDED, JUST_MERGED]) {
+      const required = [...checks.filter(({ name }) => name !== SONAR), redQuality({ required: true })];
+      expect((await runWith({ checks: required })).result).toMatchObject(PARKED);
+    }
+  });
+
+  it('still parks on any other red check, whether or not the other checks ended', async () => {
+    for (const conclusion of ['FAILURE', 'CANCELLED'] as const) {
+      for (const checks of [ENDED, JUST_MERGED]) {
+        const red = checks.map((entry) => (entry.name === 'sync' ? check('sync', conclusion) : entry));
+        expect((await runWith({ checks: red })).result, conclusion).toMatchObject(PARKED);
+      }
+    }
+  });
+
+  it('still parks on a move that is no clean base merge, whatever the quality check says', async () => {
+    for (const findingLine of [OLD_LINE, CHANGED_LINE]) {
+      const { result } = await runWith({ checks: ENDED, findingLine }, cleanEvidence({ newHeadTreeSha: 'f'.repeat(40) }));
+      expect(result).toMatchObject(PARKED);
+    }
+  });
+
+  it('names the quality check only when it is all that keeps the release from carrying', async () => {
+    const { result } = await runWith({ checks: ENDED, findingLine: CHANGED_LINE }, cleanEvidence({ automaticMergeTreeSha: null }));
+    expect(result).toEqual(PENDING);
+  });
+
+  it('waits with its own reason when the details reader throws', async () => {
+    const ciFailureDetails = {
+      readHeadCiFailureDetails: async () => {
+        throw new Error('reader down');
+      },
+    };
+    const rig = await carryRig({ forge: { ...forgeOf({ checks: ENDED }), ciFailureDetails } });
+    expect(await rig.run()).toEqual(UNRESOLVED);
+  });
+
+  it('never takes the answer for another head', async () => {
+    const forge = forgeOf({ checks: ENDED });
+    const ciFailureDetails = {
+      readHeadCiFailureDetails: async (request: Parameters<CiFailureDetailsAdapter['readHeadCiFailureDetails']>[0]) =>
+        ({ ...(await forge.ciFailureDetails.readHeadCiFailureDetails(request)), headSha: MAIN_PARENT }),
+    };
+    const rig = await carryRig({ forge: { ...forge, ciFailureDetails } });
+    expect(await rig.run()).toEqual(UNRESOLVED);
   });
 });

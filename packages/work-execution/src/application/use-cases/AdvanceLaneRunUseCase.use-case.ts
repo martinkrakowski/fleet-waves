@@ -76,7 +76,7 @@ import type { PrepareBriefPackagePort } from '../ports/in/PrepareBriefPackagePor
 import type { ReviewAssessmentPort } from '../ports/out/ReviewAssessmentPort.out-port.js';
 import type { AcceptanceAssessmentPort } from '../ports/out/AcceptanceAssessmentPort.out-port.js';
 import type { CiFailureDetailsPort } from '../ports/out/CiFailureDetailsPort.out-port.js';
-import type { CiStatePort } from '../ports/out/CiStatePort.out-port.js';
+import type { CiStatePort, ReadHeadCiStateRequest } from '../ports/out/CiStatePort.out-port.js';
 import type { ForgeReadPort } from '../ports/out/ForgeReadPort.out-port.js';
 import type { ForgeAncestryPort } from '../ports/out/ForgeAncestryPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
@@ -450,6 +450,11 @@ export interface AdvanceLaneRunDependencies {
    * → a CI failure after the review rounds are spent parks `ci-failed-no-rounds` as before.
    */
   readonly ciFailureDetails?: CiFailureDetailsPort;
+  /**
+   * The checks that must have passed, as the owner attestation reads them from the merge policy. Absent → a red
+   * quality check never lets a premerge release carry to a new head.
+   */
+  readonly readCiRule?: () => Promise<NonNullable<ReadHeadCiStateRequest['attestation']>>;
   /** CB41: the CI-fix round budget (`policy.conductor.ciFixRounds`); absent → 1, 0 turns the round off. */
   readonly ciFixRounds?: number;
   /**
