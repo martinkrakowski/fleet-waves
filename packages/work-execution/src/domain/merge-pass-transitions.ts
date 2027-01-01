@@ -395,6 +395,63 @@ export function buildMergeReturnedEntry(entry: unknown): MergeEntryBuild {
   }
 }
 
+/** Ten minutes: the same limit the rollback idle rule uses. */
+export const MERGE_SETTLE_MS = 10 * 60 * 1000;
+
+export type MergeSettlePr =
+  | { readonly status: 'open' | 'closed' | 'merged'; readonly headOid: string }
+  | { readonly status: 'unknown' };
+
+export type MergeSettleDecision = 'record-merge' | 'return-to-ready' | 'wait';
+
+export interface MergeSettleInput {
+  readonly entry: MergeQueueEntryRecord;
+  readonly pr: MergeSettlePr;
+  readonly lastIntentAtIso: string | null | 'unreadable';
+  readonly nowIso: string;
+}
+
+/**
+ * Decide how a `merging` entry settles (pure). The pull request is read first:
+ * a merged, closed or moved-head pull request settles at once, so an unreadable
+ * intent never holds it back. Only an open pull request at the same head looks
+ * at the intent's age.
+ */
+export function decideMergingSettle(input: MergeSettleInput): MergeSettleDecision {
+  const { entry, pr, lastIntentAtIso, nowIso } = input;
+  if (pr.status === 'merged') {
+    return 'record-merge';
+  }
+  if (pr.status === 'closed') {
+    return 'return-to-ready';
+  }
+  if (pr.status === 'open' && pr.headOid !== entry.headOid) {
+    return 'return-to-ready';
+  }
+  if (pr.status === 'unknown') {
+    return 'wait';
+  }
+  // Open with the same head: the intent age decides.
+  if (lastIntentAtIso === 'unreadable' || lastIntentAtIso === null) {
+    if (lastIntentAtIso === 'unreadable') {
+      return 'wait';
+    }
+    return 'return-to-ready';
+  }
+  const intentMs = Date.parse(lastIntentAtIso);
+  const nowMs = Date.parse(nowIso);
+  if (!Number.isFinite(intentMs) || !Number.isFinite(nowMs)) {
+    return 'wait';
+  }
+  if (intentMs > nowMs) {
+    return 'wait';
+  }
+  if (nowMs - intentMs >= MERGE_SETTLE_MS) {
+    return 'return-to-ready';
+  }
+  return 'wait';
+}
+
 /** The bounded snapshot limits for the two-field external-merge input. */
 const EXTERNAL_MERGE_INPUT_LIMITS = {
   maxDepth: 1,
