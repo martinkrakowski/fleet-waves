@@ -241,6 +241,30 @@ describe('planMergeActionAttempt', () => {
     expectAttemptWithProof(planMergeActionAttempt(closedBy(null), '2026-01-01T00:01:00.001Z'), 1, proof);
   });
 
+  it('asks for a reconcile when the trial row closed a live intent on a later key than the base', () => {
+    const notStartedProof: MergeKeyRetryProof = {
+      priorOutcome: 'not-started',
+      priorReasonCode: null,
+      postconditionAbsent: true,
+    };
+    const retry1Key = keyForOrdinal(1, notStartedProof);
+    const base = [
+      intent(BASE_KEY, BASE_RECORDED_AT, '01JB0000000000000000000001'),
+      result(BASE_KEY, '2026-01-01T00:01:00.000Z', '01JB0000000000000000000002', 'not-started', null),
+    ];
+    const withMinted = (mintedId: string | null): LaneRunJournalEntryRecord[][] => [
+      base,
+      [
+        { ...intent(retry1Key, '2026-01-01T00:02:00.000Z', '01JB0000000000000000000003'), mintedId },
+        result(retry1Key, '2026-01-01T00:03:00.000Z', '01JB0000000000000000000004', 'dry-run', null),
+      ],
+    ];
+    const sent = withMinted('01JB0000000000000000000009');
+    expect(planMergeActionAttempt(sent, '2026-01-01T00:07:59.999Z')).toEqual({ kind: 'wait' });
+    expectAttemptWithProof(planMergeActionAttempt(sent, '2026-01-01T00:08:00.000Z'), 2, DRY_RUN_PROOF, true);
+    expectAttemptWithProof(planMergeActionAttempt(withMinted(null), '2026-01-01T00:03:00.001Z'), 2, DRY_RUN_PROOF);
+  });
+
   it('waits five minutes after a passing fault, then takes the next key', () => {
     const recordedAtMs = Date.parse('2026-01-01T00:01:00.000Z');
     const nowWait = new Date(recordedAtMs + MERGE_ACTION_RETRY_WAIT_MS - 1).toISOString();
