@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { CommandExecutorPort, CommandRunResult } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import { DetachedGateJobs, gateJobKeyHash } from '../DetachedGateJobs.helper.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
+import { withProcessTable } from './process-table-fake.js';
 
 const RUN_A = 'a'.repeat(64);
 const MAC = 'c'.repeat(64);
@@ -92,28 +93,24 @@ describe('DetachedGateJobs.readStatuses against a real shell', () => {
     });
   });
 
-  it('reports DIED, never RUNNING, when the process answers kill -0 but its /proc cmdline is unreadable', async () => {
+  it('reports UNKNOWN, neither RUNNING nor DIED, when the process answers but cannot be identified', async () => {
     const hash = gateJobKeyHash('run-opaque');
     const now = Math.floor(Date.now() / 1000);
     const start = now - 100;
     const deadline = now + 300;
-    // pid `-1` passes `kill -0` (the caller may signal) while `/proc/-1/cmdline` does not
-    // exist, so alive() cannot confirm the job directory there. The batch must not report
-    // RUNNING on an unverified cmdline: it reports DIED and the caller falls through to the
-    // per-job poll, which alone decides.
-    job(root, `${hash}-c0`, `${start} ${deadline} ${RUN_A}\n`, { pid: '-1\n' });
-    const batch = await new DetachedGateJobs(new LocalExecutor(), { root }).readStatuses([hash]);
+    // The arguments of a process that is there cannot be read, and `-1` is no pid a job can have. Neither says
+    // that the job runs or that it ended: the caller falls through to the per-job poll, which alone decides.
+    job(root, `${hash}-c0`, `${start} ${deadline} ${RUN_A}\n`, { pid: `${process.pid}\n` });
+    job(root, `${hash}-c1`, `${start} ${deadline} ${RUN_A}\n`, { pid: '-1\n' });
+    const opaque = withProcessTable(new LocalExecutor(), base, process.pid, { args: null, state: 'S' });
+    const batch = await new DetachedGateJobs(opaque, { root }).readStatuses([hash]);
     expect(batch.ok).toBe(true);
     if (!batch.ok) return;
-    expect(batch.statuses.get(`${hash}-c0`)).toEqual({
-      jobRef: `${hash}-c0`,
-      state: 'DIED',
-      startSec: start,
-      deadlineSec: deadline,
-      exitCode: null,
-      endedSec: null,
-      mac: null,
-    });
+    const unknown = { state: 'UNKNOWN', startSec: start, deadlineSec: deadline, exitCode: null, endedSec: null, mac: null };
+    expect([...batch.statuses.values()]).toEqual([
+      { jobRef: `${hash}-c0`, ...unknown },
+      { jobRef: `${hash}-c1`, ...unknown },
+    ]);
   });
 
   /** A job directory whose recorded pid is a live process that carries the directory on its command line. */

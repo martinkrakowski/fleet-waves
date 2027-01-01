@@ -963,6 +963,95 @@ echo > ${held}; n=0; while [ ! -e ${go} ] && [ $n -lt 300 ]; do sleep 0.1; n=$((
     }, 30_000);
   });
 
+  describe('a start that is ended or refused while it holds its new directory', () => {
+    const real = (name: string): string => `/usr/bin/${name}`;
+    const there = async (name: string): Promise<void> => {
+      await until(() => existsSync(join(base, name)), (ok) => ok);
+      expect(existsSync(join(base, name)), name).toBe(true);
+    };
+    /** Shell text that notes `name` and then waits for the test, or for the end of its base directory. */
+    const hold = (name: string): string =>
+      `: > "${base}/${name}"; while [ ! -e "${base}/release" ] && [ -d "${base}" ]; do sleep 0.05; done`;
+    /** The real start script, run by this test so that it knows the pid and holds its stdin. `bin` shadows commands. */
+    async function startScript(bin: Readonly<Record<string, string>>, launcher?: string) {
+      let argv: readonly string[] = [];
+      const spy: CommandExecutorPort = {
+        run: async (call) => {
+          argv = call;
+          return { exitCode: 0, signal: null, stdout: 'ERROR\n', stderr: '' };
+        },
+      };
+      const cliArgv = [join(base, 'sleeper.sh'), '--state-dir', join(base, 'state')];
+      await new DetachedReviewJobAdapter(spy, { root, cliArgv, ...(launcher === undefined ? {} : { launcherArgv: [launcher] }) }).start(jobOf());
+      mkdirSync(join(base, 'bin'));
+      for (const [name, body] of Object.entries(bin)) writeFileSync(join(base, 'bin', name), `#!/bin/sh\n${body}\n`, { mode: 0o700 });
+      expect(await adapter.reserve({ seatKey: 'seat-1', requestId: ID })).toEqual({ outcome: 'reserved' });
+      const child = spawn(argv[0]!, argv.slice(1), {
+        stdio: ['pipe', 'pipe', 'ignore'],
+        env: { PATH: `${join(base, 'bin')}:/usr/bin:/bin` },
+      });
+      let stdout = '';
+      child.stdout.on('data', (chunk: Buffer) => (stdout += chunk.toString()));
+      const ended = new Promise<{ code: number | null; stdout: string }>((resolve) => child.on('close', (code) => resolve({ code, stdout })));
+      /** Signals the one process this test started, after a check that it still is that one. */
+      const signal = (name: 'SIGTERM' | 'SIGINT' | 'SIGHUP'): void => {
+        expect(readFileSync(`/proc/${child.pid}/cmdline`, 'utf8')).toContain(root);
+        child.kill(name);
+      };
+      return { child, ended, signal };
+    }
+    const release = (): void => writeFileSync(join(base, 'release'), '');
+
+    it.each([['SIGTERM', 143], ['SIGINT', 130], ['SIGHUP', 129]] as const)(
+      'ends on %s, removes its directory, and neither answers nor launches anything',
+      async (name, code) => {
+        const launcher = fakeCli('launcher.sh', `if [ "$1" = true ]; then ${hold('probing')}; else : > "${base}/launched"; fi\nexec "$@"`);
+        const start = await startScript({}, launcher);
+        start.child.stdin.end('{}');
+        await there('probing');
+        start.signal(name);
+        release();
+        expect(await start.ended).toEqual({ code, stdout: '' });
+        expect(existsSync(dirOf())).toBe(false);
+        expect(existsSync(join(base, 'launched'))).toBe(false);
+      },
+    );
+
+    it('removes the directory when the signal comes before the start has noted that it made it', async () => {
+      const start = await startScript({ mkdir: `${real('mkdir')} "$@" || exit\nif [ "$1" = -m ]; then ${hold('made')}; fi` });
+      start.child.stdin.end('{}');
+      await there('made');
+      start.signal('SIGTERM');
+      release();
+      expect(await start.ended).toEqual({ code: 143, stdout: '' });
+      expect(existsSync(dirOf())).toBe(false);
+    });
+
+    it('a start that failed does not remove the directory of a later start of the same request', async () => {
+      const start = await startScript({
+        mv: `case "$*" in */meta) exit 1;; esac\nexec ${real('mv')} "$@"`,
+        cat: `: > "${base}/draining"\nexec ${real('cat')}`,
+      });
+      await there('draining');
+      // The first start has failed and waits for the end of its request. Until it is over no other one gets the id.
+      const during = await startReserved(adapter, jobOf());
+      start.child.stdin.end('{}');
+      expect(await start.ended).toEqual({ code: 0, stdout: 'ERROR\n' });
+      if (during.outcome === 'refused') expect((await startReserved(adapter, jobOf())).outcome).toBe('started');
+      await started();
+      expect((await adapter.status({ requestId: ID })).state).toBe('running');
+      expect(during).toEqual({ outcome: 'refused', reason: 'job-dir-exists-other-head' });
+    });
+
+    it('a refused start leaves a directory it did not make', async () => {
+      writeJobDir(ID, { meta: 'not a record\n' });
+      const start = await startScript({});
+      start.child.stdin.end('{}');
+      expect(await start.ended).toEqual({ code: 0, stdout: 'OTHER\n' });
+      expect(readdirSync(dirOf())).toEqual(['meta']);
+    });
+  });
+
   describe('what the recorded process shows', () => {
     const NO_ARGUMENTS: ShownProcess = { args: [], state: 'R' };
     const nowSec = (): number => Math.floor(Date.now() / 1000);
