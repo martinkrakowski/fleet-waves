@@ -112,6 +112,7 @@ export * from "./lane-usage-summary.js";
 export * from "./lane-waits.js";
 export * from "./legacy-train-queue.js";
 export * from "./lifecycle-operation.js";
+export * from "./merge-action-retry.js";
 export * from "./merge-pass-transitions.js";
 export * from "./merge-queue-decider.js";
 export * from "./merge-queue-operations.js";
