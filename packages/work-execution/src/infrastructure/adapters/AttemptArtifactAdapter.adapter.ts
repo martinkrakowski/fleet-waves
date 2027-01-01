@@ -187,6 +187,36 @@ const PRINT_SESSION_TAIL = [
   'exec tail -c "$3" -- "$2"',
 ].join('\n');
 
+/**
+ * Whether the end of a session's output is the runner's own record of a provider rate limit. Only the last line counts,
+ * and only as a record of exactly this session: a limit that was followed by work is not how the session ended, and the
+ * same words inside a model's answer or a tool result sit in a record of another type.
+ */
+function endsOnRateLimitRecord(tail: string, sessionId: string): boolean {
+  // A last line without its line feed may be cut off.
+  if (!tail.endsWith('\n')) {
+    return false;
+  }
+  const lines = tail.trimEnd().split('\n');
+  const last = jsonObjectOf(lines[lines.length - 1] ?? '');
+  const error = last?.['error'] as Readonly<Record<string, unknown>> | null | undefined;
+  return (
+    last?.['type'] === 'error' &&
+    last['sessionID'] === sessionId &&
+    error?.['type'] === 'provider.rate-limit' &&
+    error['status'] === 429
+  );
+}
+
+function jsonObjectOf(line: string): Readonly<Record<string, unknown>> | null {
+  try {
+    const value: unknown = JSON.parse(line);
+    return typeof value === 'object' && value !== null ? (value as Readonly<Record<string, unknown>>) : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The refusal reason of one brief write, or null when the file was placed. */
 function briefWriteRefusal(label: 'prose' | 'manifest', write: CommandRunResult): string | null {
   if (write.exitCode === 0) return null;
@@ -901,13 +931,13 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
     return result.exitCode === 0 ? result.stdout : null;
   }
 
-  async readSessionOutputTail(
+  async sessionEndedOnRateLimit(
     worktreePath: string,
     sessionId: string,
     recordedHost?: AttemptRunnerRecord | null,
-  ): Promise<string | null> {
+  ): Promise<boolean> {
     if (!SESSION_ID_PATTERN.test(sessionId)) {
-      return null;
+      return false;
     }
     const laneDirectory = path.join(worktreePath, '.lane');
     const target = path.join(laneDirectory, `ocm-run.${sessionId}.log`);
@@ -915,7 +945,7 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
       ['sh', '-c', PRINT_SESSION_TAIL, 'sh', laneDirectory, target, String(SESSION_TAIL_BYTES)],
       { timeoutMs: CAT_TIMEOUT_MS },
     );
-    return result.exitCode === 0 ? result.stdout : null;
+    return result.exitCode === 0 && endsOnRateLimitRecord(result.stdout, sessionId);
   }
 
   /**

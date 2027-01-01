@@ -190,14 +190,14 @@ export interface AttemptArtifactPort {
   ): Promise<number | null>;
 
   /**
-   * The end of the output the runner wrote for this session, read locally or remotely: whole lines except perhaps the
-   * first. Null when there is none or it cannot be read.
+   * Whether the output the runner wrote for this session ends with its own record of a provider rate limit, read
+   * locally or remotely. False for any other end and for an output that is missing or cannot be read.
    */
-  readSessionOutputTail?(
+  sessionEndedOnRateLimit?(
     worktreePath: string,
     sessionId: string,
     recordedHost?: AttemptRunnerRecord | null,
-  ): Promise<string | null>;
+  ): Promise<boolean>;
 
   /** Write the attempt's artifact manifest atomically and read it back (C1). */
   sealArtifactManifest?(request: SealArtifactManifestRequest): Promise<SealArtifactManifestResult>;

@@ -94,7 +94,7 @@ function endedLane(log: string | null, recorded: StopReasonValue = 'none') {
         placeFrozenBrief: real.placeFrozenBrief.bind(real),
         collectCompletedAttemptArtifacts: real.collectCompletedAttemptArtifacts.bind(real),
         readChangedPaths: real.readChangedPaths.bind(real),
-        readSessionOutputTail: real.readSessionOutputTail.bind(real),
+        sessionEndedOnRateLimit: real.sessionEndedOnRateLimit.bind(real),
       };
       const result = await new CollectAttemptArtifactsUseCase({ attemptRepo, journal: new ExecutionJournalAdapter(), artifactPort })
         .collectAttemptArtifacts({

@@ -80,14 +80,14 @@ interface LaneOptions {
   readonly stopReason?: StopReasonValue;
   /** The last seat's start was refused, and the refusal named the first seat as the next one. */
   readonly startRefused?: boolean;
-  /** What the last attempt's session wrote last. */
-  readonly sessionTail?: string;
+  /** The last attempt's session ended on a provider rate limit. */
+  readonly rateLimited?: boolean;
   /** The run's journalled states; the last one is `collecting`, or `seat-failed` after a refused start. */
   readonly states?: readonly LaneRunStateValue[];
 }
 
 /** A run whose latest attempt has ended in a real worktree and is not collected yet. */
-async function setup({ earlier = [], last = 'first-pass', stopReason = 'none', startRefused = false, states = [], sessionTail }: LaneOptions = {}) {
+async function setup({ earlier = [], last = 'first-pass', stopReason = 'none', startRefused = false, states = [], rateLimited = false }: LaneOptions = {}) {
   const worktree = mkdtempSync(join(tmpdir(), 'empty-result-'));
   roots.push(worktree);
   git(worktree, 'init', '--quiet', '--initial-branch=main');
@@ -140,7 +140,7 @@ async function setup({ earlier = [], last = 'first-pass', stopReason = 'none', s
     verifyArtifactManifest: async () => ({ outcome: 'sealed' }),
     collectCompletedAttemptArtifacts: real.collectCompletedAttemptArtifacts.bind(real),
     readChangedPaths: real.readChangedPaths.bind(real),
-    readSessionOutputTail: async () => sessionTail ?? null,
+    sessionEndedOnRateLimit: async () => rateLimited,
   } as unknown as AttemptArtifactPort;
 
   const runRepo = new LaneRunRepositoryAdapter();
@@ -175,7 +175,7 @@ async function setup({ earlier = [], last = 'first-pass', stopReason = 'none', s
     }),
     collectAttemptArtifacts: new CollectAttemptArtifactsUseCase({ attemptRepo, journal: executionJournal, artifactPort }),
     // Only the key of a fix prepare is looked at, and it is written before these are asked.
-    ...(sessionTail === undefined ? {} : { prepareFixAttempt: {}, reviewRequest: {}, prepareBrief: {} } as unknown as Partial<AdvanceLaneRunDependencies>),
+    ...(!rateLimited ? {} : { prepareFixAttempt: {}, reviewRequest: {}, prepareBrief: {} } as unknown as Partial<AdvanceLaneRunDependencies>),
   };
   return {
     worktree, failing,
@@ -291,11 +291,7 @@ describe('collecting a fix round that adds an empty commit to real work', () => 
 
 describe('collecting a fix round that ended on a provider rate limit', () => {
   const work = (dir: string) => commit(dir, 'work\n');
-  const sessionTail = JSON.stringify({
-    type: 'error', timestamp: 1798823587510, sessionID: 'session-1',
-    error: { type: 'provider.rate-limit', message: 'Rate limit exceeded', status: 429 },
-  }) + '\n';
-  const fixRound = (states: readonly LaneRunStateValue[]) => setup({ earlier: [work], last: 'fix', states, sessionTail });
+  const fixRound = (states: readonly LaneRunStateValue[]) => setup({ earlier: [work], last: 'fix', states, rateLimited: true });
 
   it.each([['review', 'code-review'], ['gate', 'gating']] as const)(
     'gives the same round to the next seat when a failed %s drove it, without a new gate or review',

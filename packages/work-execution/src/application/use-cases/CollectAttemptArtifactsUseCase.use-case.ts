@@ -8,7 +8,6 @@
  */
 
 import type { ActionJournalEntryRecord, AttemptRecord, CollectedAttemptArtifacts } from '../../domain/execution-records.js';
-import { endedOnProviderRateLimit } from '../../domain/lane-end-limit.js';
 import { isStoppedWithReceipt } from '../../domain/stopped-attempt.js';
 import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
 import type { AttemptOutcomeValue } from '../../domain/value-objects/AttemptOutcome.vo.js';
@@ -410,15 +409,14 @@ async function addedNoCommit(
 
 /** Whether the attempt's own session output ends on a provider's rate limit. An output that cannot be read never says so. */
 async function endedOnRateLimit(
-  port: Pick<AttemptArtifactPort, 'readSessionOutputTail'>,
+  port: Pick<AttemptArtifactPort, 'sessionEndedOnRateLimit'>,
   attempt: AttemptRecord,
 ): Promise<boolean> {
   if (attempt.sessionId === null) {
     return false;
   }
   try {
-    const tail = await port.readSessionOutputTail?.(attempt.worktreePath, attempt.sessionId, attempt.runner ?? null);
-    return typeof tail === 'string' && endedOnProviderRateLimit(tail, attempt.sessionId);
+    return (await port.sessionEndedOnRateLimit?.(attempt.worktreePath, attempt.sessionId, attempt.runner ?? null)) === true;
   } catch {
     return false;
   }
