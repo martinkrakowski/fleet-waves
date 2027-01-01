@@ -252,6 +252,7 @@ const fullV2File = {
       maxDiffLines: 1500,
       maxDiffFiles: 30,
       gateSequence: true,
+      attestAllowOldQualityFindings: true,
       detachedReviews: true,
       reviewQueueCap: true,
       ciRerunFailedOnce: true,

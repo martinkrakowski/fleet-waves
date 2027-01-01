@@ -119,10 +119,20 @@ function readRepository(raw: unknown): StopWhenCondition['repository'] | null {
   if (exact === null) {
     return null;
   }
-  if (typeof exact.owner !== 'string' || !REPOSITORY_PART.test(exact.owner)) {
+  if (
+    typeof exact.owner !== 'string' ||
+    !REPOSITORY_PART.test(exact.owner) ||
+    exact.owner === '.' ||
+    exact.owner === '..'
+  ) {
     return null;
   }
-  if (typeof exact.repo !== 'string' || !REPOSITORY_PART.test(exact.repo)) {
+  if (
+    typeof exact.repo !== 'string' ||
+    !REPOSITORY_PART.test(exact.repo) ||
+    exact.repo === '.' ||
+    exact.repo === '..'
+  ) {
     return null;
   }
   return { owner: exact.owner, repo: exact.repo };
