@@ -1,11 +1,11 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { FleetInstallationModel } from '@fleet/installation';
 import { GATE_SANDBOX_CONF_PATH, MAX_SANDBOX_TEXT_BYTES, NO_GATE_SANDBOX_VERSIONS_PROBE,
-  compareSandboxVersions, gateSandboxVersionsVerdict, namedSandboxVersions } from '../gate-sandbox-versions.js';
+  compareSandboxVersions, gateSandboxVersionsVerdict, namedSandboxVersions, repositoryGitDir } from '../gate-sandbox-versions.js';
 import type { DoctorProbes } from '../probes.js';
 import { createNodeDoctorExecutor, probeGateSandboxVersions, type DoctorCommandExecutor,
   type DoctorCommandRunResult } from '../probes-node.js';
@@ -83,6 +83,48 @@ describe('pure sandbox version comparison', () => {
     unknown('no yarn version in the sandbox configuration', CONFIG.replace('ro /srv/work/corepack/yarn/4.12.0', 'ro /srv/work/corepack'));
     pass(EQUAL);
   });
+  it.each([
+    ['a yarn folder without a version', ['ro /srv/work/yarn/cache', 'rw /srv/work/yarn/berry']],
+    ['a folder below a yarn version', ['ro /srv/work/yarn/4.13.0/bin']],
+    ['a version below another folder than yarn', ['ro /srv/work/node/20.0.0', 'ro /srv/work/myyarn/4.13.0']],
+    ['a node folder that the path line does not name', ['ro /opt/node/v20.0.0', 'ro /opt/node/cache']],
+    ['a prerelease', ['ro /srv/work/yarn/4.13.0-rc.1']],
+    ['text after the version', ['ro /srv/work/yarn/4.13.0 # old', 'ro /srv/work/yarn/4.13.0/', 'ro /srv/work/yarn/4.13.0x']],
+    ['two or four numbers', ['ro /srv/work/yarn/4.13', 'ro /srv/work/yarn/4.13.0.1']],
+    ['a path that is not plain', ['ro srv/yarn/4.13.0', 'ro /srv/../yarn/4.13.0', 'ro /srv/a:b/yarn/4.13.0']],
+    ['a comment', ['# ro /srv/work/yarn/4.13.0', '#ro /srv/work/yarn/4.13.0', '  # path /opt/node/v20.0.0/bin']],
+    ['another word', ['set YARN_HOME /srv/work/yarn/4.13.0', 'objects /srv/work/yarn/4.13.0', 'RO /srv/work/yarn/4.13.0']],
+    ['a carriage return at the end', ['ro /srv/work/yarn/4.13.0\r', '\r']],
+  ])('ignores lines with %s', (_name, lines) => {
+    for (const c of [[CONFIG, ...lines], [...lines, CONFIG]]) expect(cmp(c.join('\n'), NVMRC, PKG)).toEqual({ outcome: 'pass', reason: EQUAL });
+    const alone = [CONFIG.replace('ro /srv/work/corepack/yarn/4.12.0', 'ro /srv/work/corepack'), ...lines].join('\n');
+    expect(cmp(alone, NVMRC, PKG)).toEqual({ outcome: 'unknown', reason: 'no yarn version in the sandbox configuration' });
+  });
+  it.each([
+    ['two equal Yarn versions', 'ro /srv/other/yarn/4.12.0', 'more than one yarn version in the sandbox configuration'],
+    ['two different Yarn versions', 'rw /srv/other/yarn/4.13.0', 'more than one yarn version in the sandbox configuration'],
+    ['a Yarn version written with a leading zero as a second one', 'ro /srv/other/yarn/4.12.00', 'more than one yarn version in the sandbox configuration'],
+    ['two equal Node versions in one folder', 'path /opt/node/v22.1.0/22.1.0', 'more than one node version in the sandbox configuration'],
+    ['a last path line without a Node version', 'path /usr/bin:/bin', 'no node version in the sandbox configuration'],
+    ['a Node prerelease', 'ro /opt/n\npath /opt/n/v22.1.0-rc.1/bin', 'no node version in the sandbox configuration'],
+    ['a first listed folder without a version', 'ro /opt/tools\npath /opt/tools:/opt/node/v22.1.0/bin', 'no node version in the sandbox configuration'],
+    ['a path line with a folder that is not plain', 'path /opt/node/v22.1.0/../v20.0.0/bin:/opt/node/v22.1.0/bin', 'no node version in the sandbox configuration'],
+    ['a path line that ends in a carriage return', 'path /opt/node/v22.1.0/bin\r', 'no node version in the sandbox configuration'],
+  ])('reports unknown for %s', (_name, line, reason) => unknown(reason, `${CONFIG}\n${line}`));
+  it('reads blanks around a word and its value as the wrapper does', () => {
+    const c = CONFIG.split('\n').map((l) => ` \t${l.replace(' ', ' \t ')}\t `).join('\n');
+    expect(cmp(c, NVMRC, PKG)).toEqual({ outcome: 'pass', reason: EQUAL });
+    expect(repositoryGitDir(c)).toBe('/srv/work/clone/.git');
+  });
+  it('reports unknown for a configuration with carriage returns on every line', () => {
+    const c = CONFIG.replaceAll('\n', '\r\n') + '\r\n';
+    unknown('no node version in the sandbox configuration; no yarn version in the sandbox configuration', c);
+    expect(repositoryGitDir(c)).toBeUndefined();
+  });
+  it('compares leading zeros as numbers for Node and as written for Yarn', () => {
+    expect(cmp(CONFIG.replaceAll('v22.1.0', 'v22.01.0'), '022.1\n', PKG).outcome).toBe('pass');
+    expect(cmp(CONFIG.replace('/yarn/4.12.0', '/yarn/4.12.00'), NVMRC, PKG)).toEqual({ outcome: 'fail', reason: 'yarn 4.12.00 is listed, the repository asks for 4.12.0' });
+  });
   it('reports unknown when the repository names no usable version', () => {
     unknown(noNode, CONFIG, 'lts/*\n');
     for (const p of ['{}', '{"packageManager":"npm@10.0.0"}', '{"packageManager":"yarn@4.12.0+sha224.abc"}'])
@@ -119,7 +161,7 @@ describe('pure sandbox version comparison', () => {
   it('reads only an own packageManager and ignores reserved keys', () => {
     for (const p of ['{"__proto__":{"packageManager":"yarn@4.12.0"}}', '{"constructor":{"packageManager":"yarn@4.12.0"}}', '{"prototype":{"packageManager":"yarn@4.12.0"}}'])
       unknown(noYarn, CONFIG, NVMRC, p);
-    for (const p of ['{"packageManager":"yarn@4.12.0","__proto__":{}}', '{"packageManager":"yarn@4.12.0","constructor":{}}', '{"packageManager":"yarn@4.12.0","prototype":{}}'])
+    for (const p of ['{"packageManager":"yarn@4.12.0","__proto__":{"packageManager":"yarn@9.9.9"}}', '{"packageManager":"yarn@4.12.0","constructor":{}}', '{"packageManager":"yarn@4.12.0","prototype":{}}'])
       expect(cmp(CONFIG, NVMRC, p)).toEqual({ outcome: 'pass', reason: EQUAL });
   });
   it('bounds each text to 64 KiB with a typed result', () => {
@@ -185,8 +227,19 @@ describe('runDoctor gate-sandbox-versions line', () => {
 });
 describe('probeGateSandboxVersions', () => {
   it('treats a failed git before the pipe as unknown', async () => {
-    const local = { ...deps, localExecutor: scriptedExecutor([okRun(CONFIG), okRun('22\n', 'git-status:128\n'), okRun(PKG, 'git-status:0\n')]) };
-    expect(await probeGateSandboxVersions('local', local)).toEqual({ outcome: 'unknown', reason: noNode });
+    const root = await mkdtemp(join(tmpdir(), 'sandbox-versions-')), configPath = join(root, 'gate-sandbox.conf');
+    await writeFile(configPath, CONFIG);
+    // The stand-in prints the whole valid text of each file and then ends with the given status.
+    const probeWith = async (status: number) => {
+      await writeFile(join(root, 'git'), `#!/bin/sh\ncase "$*" in *.nvmrc) echo 22 ;; *) echo '${PKG.trim()}' ;; esac\nexit ${status}\n`, { mode: 0o755 });
+      const localExecutor: DoctorCommandExecutor = { async run(argv) {
+        const r = spawnSync(argv[0]!, argv.slice(1), { encoding: 'utf8', env: { ...process.env, PATH: `${root}:${process.env['PATH']}` } });
+        return { exitCode: r.status, signal: r.signal, stdout: r.stdout, stderr: r.stderr };
+      } };
+      return probeGateSandboxVersions('local', { ...deps, localExecutor }, { configPath });
+    };
+    expect(await probeWith(0)).toEqual({ outcome: 'pass', reason: EQUAL });
+    expect(await probeWith(128)).toEqual({ outcome: 'unknown', reason: `${noNode}; ${noYarn}` });
   });
   it('reads a real configuration and a real repository', async () => {
     const root = await mkdtemp(join(tmpdir(), 'sandbox-versions-')), clone = join(root, 'clone');

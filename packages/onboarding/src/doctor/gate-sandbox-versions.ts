@@ -15,8 +15,8 @@ const EXCLUDED_MOUNTS = new Set(['/usr', '/bin', '/sbin']);
 const VERSION_CHARS = /^[0-9]+(?:\.[0-9]+)*$/;
 const plainPath = (v: string): boolean => PLAIN_PATH.test(v) && !NO_DOT_SEGMENT.test(v);
 const overLimit = (t: string): boolean => Buffer.byteLength(t, 'utf8') > MAX_SANDBOX_TEXT_BYTES;
-const versionParts = (text: string, min: number, max: number): readonly bigint[] | undefined => {
-  if (text.length > 20 || !VERSION_CHARS.test(text)) return undefined;
+const versionParts = (text: string | undefined, min: number, max: number): readonly bigint[] | undefined => {
+  if (text === undefined || text.length > 20 || !VERSION_CHARS.test(text)) return undefined;
   const pieces = text.split('.');
   return pieces.length >= min && pieces.length <= max ? pieces.map(BigInt) : undefined;
 };
@@ -37,43 +37,53 @@ type NamedVersion =
   | { readonly outcome: 'known'; readonly version: string }
   | { readonly outcome: 'unknown'; readonly reason: string };
 interface NamedVersionDetails { readonly node: NamedVersion; readonly yarn: NamedVersion }
-const namedNodeVersion = (versions: readonly string[]): NamedVersion => {
-  if (versions.length === 0)
-    return { outcome: 'unknown', reason: 'no node version in the sandbox configuration' };
-  if (versions.length > 1)
-    return { outcome: 'unknown', reason: 'more than one node version in the sandbox configuration' };
-  return { outcome: 'known', version: versions[0] };
+const namedVersion = (tool: string, versions: readonly string[]): NamedVersion => {
+  const [version] = versions;
+  if (version === undefined) return { outcome: 'unknown', reason: `no ${tool} version in the sandbox configuration` };
+  if (versions.length > 1) return { outcome: 'unknown', reason: `more than one ${tool} version in the sandbox configuration` };
+  return { outcome: 'known', version };
 };
-const namedYarnVersion = (yarns: readonly string[]): NamedVersion => {
-  if (yarns.length > 1)
-    return { outcome: 'unknown', reason: 'more than one yarn version in the sandbox configuration' };
-  if (yarns.length === 0 || versionParts(yarns[0], 3, 3) === undefined)
-    return { outcome: 'unknown', reason: 'no yarn version in the sandbox configuration' };
-  return { outcome: 'known', version: yarns[0] };
+/**
+ * The lines that count, in the grammar of `bin/gate-sandbox` (`blank` is a space or a tab, as
+ * in its `read -r word rest`; a carriage return is no blank and so belongs to the value):
+ *
+ *   entry = [blanks] word blanks value [blanks]
+ *   mount = ("ro" | "rw") plain-path
+ *   yarn  = a mount whose path ends in "/yarn/" number "." number "." number
+ *   repo  = "ro" and a plain path that ends in "/.git"
+ *   path  = "path" plain-path *(":" plain-path); the last line of this word counts
+ *
+ * A matcher takes a whole line or ignores it. Comments, other words and any other path are ignored.
+ */
+interface ConfigEntry { readonly word: string; readonly value: string }
+const configEntries = (text: string): readonly ConfigEntry[] => text.split('\n').map((line) => {
+  const [word = '', ...rest] = line.split(/[ \t]+/).filter((piece) => piece !== '');
+  return { word, value: rest.join(' ') };
+});
+const mountPath = ({ word, value }: ConfigEntry): string | undefined =>
+  (word === 'ro' || word === 'rw') && plainPath(value) ? value : undefined;
+const yarnMountVersion = (entry: ConfigEntry): string | undefined => {
+  const [folder, version] = mountPath(entry)?.split('/').slice(-2) ?? [];
+  return folder === 'yarn' && versionParts(version, 3, 3) !== undefined ? version : undefined;
+};
+const repositoryMount = (entry: ConfigEntry): string | undefined =>
+  entry.word === 'ro' && entry.value.endsWith('/.git') ? mountPath(entry) : undefined;
+const isDefined = (value: string | undefined): value is string => value !== undefined;
+/** The versions in the first `path` folder that lies in a listed folder of its own. */
+const nodePathVersions = (entries: readonly ConfigEntry[]): readonly string[] => {
+  const folders = entries.filter((entry) => entry.word === 'path').at(-1)?.value.split(':') ?? [];
+  if (!folders.every(plainPath)) return [];
+  const mounts = entries.map(mountPath).filter(isDefined).filter((mount) => !EXCLUDED_MOUNTS.has(mount));
+  const first = folders.find((folder) => mounts.some((mount) => `${folder}/`.startsWith(`${mount}/`)));
+  return (first ?? '').split('/').map((segment) => segment.replace(/^v/, ''))
+    .filter((segment) => versionParts(segment, 3, 3) !== undefined);
 };
 const parseNamedSandboxVersions = (text: string): NamedVersionDetails => {
-  const mounts: string[] = [], yarns: string[] = [];
-  let viewPath = '';
-  for (const raw of text.split('\n')) {
-    const match = /^([a-z-]+) (.+)$/.exec(raw.replace(/\r$/, ''));
-    if (match === null) continue;
-    const [, word, value] = match;
-    if (word === 'path') viewPath = value;
-    else if ((word === 'ro' || word === 'rw') && plainPath(value)) {
-      mounts.push(value);
-      const yarn = /\/yarn\/([^/]+)$/.exec(value);
-      if (yarn !== null) yarns.push(yarn[1]);
-    }
-  }
-  const folders = viewPath.split(':').filter((f) => plainPath(f) && mounts.some((m) =>
-    !EXCLUDED_MOUNTS.has(m) && (f === m || f.startsWith(`${m}/`))));
-  const versions = folders.length === 0 ? [] : folders[0].split('/')
-    .filter((s) => /^v?[0-9.]+$/.test(s) && s.length <= 21)
-    .map((s) => s.startsWith('v') ? s.slice(1) : s)
-    .filter((v) => versionParts(v, 3, 3) !== undefined);
-  const node = namedNodeVersion(versions);
-  const yarn = namedYarnVersion(yarns);
-  return { node, yarn };
+  const entries = configEntries(text);
+  return {
+    node: namedVersion('node', nodePathVersions(entries)),
+    yarn: namedVersion('yarn', entries.map(yarnMountVersion).filter(isDefined)),
+  };
 };
 export function namedSandboxVersions(text: string): NamedSandboxVersions {
   if (overLimit(text)) return { outcome: 'unknown', reason: 'the sandbox configuration cannot be read' };
@@ -84,8 +94,7 @@ export function namedSandboxVersions(text: string): NamedSandboxVersions {
 }
 export const repositoryGitDir = (text: string): string | undefined => {
   if (overLimit(text)) return undefined;
-  const dirs = text.split('\n').map((line) => /^ro (\S+)$/.exec(line.replace(/\r$/, ''))?.[1])
-    .filter((d): d is string => d !== undefined && plainPath(d) && d.endsWith('/.git'));
+  const dirs = configEntries(text).map(repositoryMount).filter(isDefined);
   return dirs.length === 1 ? dirs[0] : undefined;
 };
 const nvmrcVersion = (text: string | undefined): string | undefined => {
