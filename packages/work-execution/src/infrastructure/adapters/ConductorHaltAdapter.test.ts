@@ -546,9 +546,14 @@ describe('ConductorHaltAdapter and the changes of the marker beside it', () => {
     });
   });
 
-  it('keeps the marker the one record it always was', async () => {
+  it('writes the changes beside the marker and leaves the marker the bytes of its one record', async () => {
     const adapter = new ConductorHaltAdapter({ stateDir: tempDir });
+    await adapter.set({ halted: false, nowIso: '2026-10-27T09:00:00.000Z' });
     await adapter.set({ halted: true, nowIso: NOW });
+    expect(JSON.parse(await fs.readFile(historyPath(), 'utf8'))).toEqual([
+      { version: 1, halted: false, changedAtIso: '2026-10-27T09:00:00.000Z' },
+      HALTED_RECORD,
+    ]);
     expect(await fs.readFile(markerPath(), 'utf8')).toBe(MARKER_BYTES);
   });
 

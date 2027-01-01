@@ -66,6 +66,7 @@ function deps(orders: readonly unknown[], options: DepsOptions = {}): StrandedWo
       readForStart: async () => options.halt ?? { state: 'clear', record: null },
       lastCreditBlockIso: async () => options.blockedAtIso ?? null,
     } as never,
+    strandedOrderMinutes: 60,
     nowIso: NOW,
   };
 }
@@ -230,10 +231,11 @@ describe('readStrandedWorkOrders', () => {
   it.each([
     ['without a halt', undefined, 40],
     ['after the last halt', haltState(false, minutesAgo(90)), 40],
-    ['before the last halt', haltState(false, minutesAgo(20)), 20],
-  ])('counts the wait from the last credit block or halt, whichever is later: a block %s', async (_name, halt, expected) => {
+    ['before the last halt', haltState(false, minutesAgo(61)), 61],
+  ])('counts the wait from the last credit block or halt, whichever is later: a block %s', async (name, halt, expected) => {
     const idle = order('wo-idle', { updatedAtIso: minutesAgo(500) });
-    expect(await readStrandedWorkOrders(deps([idle], { halt, blockedAtIso: minutesAgo(40) }))).toEqual([
+    const blockedAtIso = minutesAgo(name === 'before the last halt' ? 90 : 40);
+    expect(await readStrandedWorkOrders(deps([idle], { halt, blockedAtIso }))).toEqual([
       { workOrderId: 'wo-idle', code: 'never-started', sinceIso: minutesAgo(expected) },
     ]);
   });
@@ -410,6 +412,26 @@ describe('readStrandedWorkOrders', () => {
       read.mockRestore();
       rmSync(stateDir, { recursive: true, force: true });
     }
+  }, 60_000);
+
+  it('is unknown, not ok, for an order older than a list that starts with a lift, until the recorded part is enough', async () => {
+    const change = (halted: boolean, minutes: number): unknown => ({ version: 1, halted, changedAtIso: minutesAgo(minutes) });
+    const verdictOf = async (age: number, changes: readonly unknown[]): Promise<unknown> => {
+      const stateDir = mkdtempSync(join(tmpdir(), 'sentinel-stranded-'));
+      try {
+        await new WorkOrderRepositoryAdapter({ stateDir }).saveWorkOrder(order('wo-idle', { updatedAtIso: minutesAgo(age) }) as unknown as WorkOrderRecord);
+        writeFileSync(join(stateDir, 'conductor-halt.json'), JSON.stringify(changes.slice(-1)));
+        writeFileSync(join(stateDir, 'conductor-halt-history.json'), JSON.stringify(changes));
+        const env = { FLEET_SENTINEL_DRIVER_UNIT: 'fleet-v2-sentinel-test.service', FLEET_SENTINEL_WORKTREE_CLONE: tmpdir(), FLEET_SENTINEL_WORKTREE_LIMIT: '10' };
+        const pass = await composeSentinelRun({ stateDir, now: () => NOW, env })({ nowIso: NOW, deadlineMs: 20_000 });
+        return pass.outcome === 'ok' ? pass.results.find((entry) => entry.id === 'INV24')?.verdict : pass;
+      } finally {
+        rmSync(stateDir, { recursive: true, force: true });
+      }
+    };
+    expect(await verdictOf(500, [change(false, 40), change(true, 30), change(false, 20)])).toBe('unknown');
+    expect(await verdictOf(35, [change(false, 40), change(true, 30), change(false, 20)])).toBe('ok');
+    expect(await verdictOf(500, [change(false, 100), change(true, 30), change(false, 20)])).toBe('fail');
   }, 60_000);
 
   it('is unknown when the list of the changes of the marker cannot be read', async () => {

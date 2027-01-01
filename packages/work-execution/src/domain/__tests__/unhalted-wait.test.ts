@@ -10,6 +10,8 @@ import {
 const NOW = '2026-12-02T12:00:00.000Z';
 const NOW_MS = Date.parse(NOW);
 const MINUTE = 60_000;
+/** The limit of the check: 60 minutes of waiting. */
+const LIMIT_MS = 60 * MINUTE;
 
 const minutesAgo = (minutes: number): string => new Date(NOW_MS - minutes * MINUTE).toISOString();
 const minutesAfter = (minutes: number): string => new Date(NOW_MS + minutes * MINUTE).toISOString();
@@ -38,6 +40,7 @@ const waitedMinutes = (input: WaitInput): number | null => {
   const start = unhaltedWaitStartMs({
     startMs: NOW_MS - input.startMinutesAgo * MINUTE,
     nowMs: NOW_MS,
+    limitMs: LIMIT_MS,
     currentState: input.state,
     history: input.history,
     creditBlockAtMs: creditBlock === null ? null : NOW_MS - creditBlock * MINUTE,
@@ -128,19 +131,21 @@ describe('unhaltedWaitStartMs', () => {
     expect(waitedMinutes({ startMinutesAgo: 500, state: haltedSince(minutesAgo(5)), history })).toBe(95);
   });
 
-  it('counts the minutes of today when the marker does not follow from the list', () => {
+  it('is unknown when the marker does not follow from the list and the time since its lift is under the limit', () => {
     // The list ends with a lift and the marker is a lift too: an older build or a restore changed it.
     const history = [haltedAt(minutesAgo(120)), liftedAt(minutesAgo(90))];
-    expect(waitedMinutes({ startMinutesAgo: 500, state: clearAt(minutesAgo(30)), history })).toBe(30);
+    expect(waitedMinutes({ startMinutesAgo: 500, state: clearAt(minutesAgo(30)), history })).toBeNull();
+    expect(waitedMinutes({ startMinutesAgo: 20, state: clearAt(minutesAgo(30)), history })).toBe(20);
   });
 
-  it('counts the minutes of today while the conductor is halted and the marker does not follow from the list', () => {
+  it('is unknown while the conductor is halted, the marker does not follow from the list and the order is older', () => {
     // The list ends with a halt and the marker is a halt too: the list cannot be read as the marker's changes.
     const history = [haltedAt(minutesAgo(120)), liftedAt(minutesAgo(90)), haltedAt(minutesAgo(60))];
-    expect(waitedMinutes({ startMinutesAgo: 500, state: haltedSince(minutesAgo(30)), history })).toBe(0);
+    expect(waitedMinutes({ startMinutesAgo: 500, state: haltedSince(minutesAgo(30)), history })).toBeNull();
+    expect(waitedMinutes({ startMinutesAgo: 20, state: haltedSince(minutesAgo(30)), history })).toBe(0);
   });
 
-  it('counts the minutes of today when the marker is older than the list', () => {
+  it('counts the minutes since the lift of the marker when it is older than the list and they reach the limit', () => {
     // The marker is the earlier one: the list cannot be read as the marker's changes.
     const history = [haltedAt(minutesAgo(30)), liftedAt(minutesAgo(10))];
     expect(waitedMinutes({ startMinutesAgo: 500, state: clearAt(minutesAgo(60)), history })).toBe(60);
@@ -152,6 +157,7 @@ describe('unhaltedWaitStartMs', () => {
     const start = unhaltedWaitStartMs({
       startMs: NOW_MS - 500 * MINUTE,
       nowMs: NOW_MS,
+      limitMs: LIMIT_MS,
       currentState: clearAt(minutesAfter(180)),
       history,
       creditBlockAtMs: null,
@@ -166,6 +172,7 @@ describe('unhaltedWaitStartMs', () => {
     const start = unhaltedWaitStartMs({
       startMs: NOW_MS - 100 * MINUTE,
       nowMs: NOW_MS,
+      limitMs: LIMIT_MS,
       currentState: clearAt(new Date(liftMs).toISOString()),
       history,
       creditBlockAtMs: null,
@@ -200,6 +207,7 @@ describe('unhaltedWaitStartMs', () => {
     const history = [haltedAt(minutesAgo(30)), liftedAt(minutesAgo(10))];
     const input = {
       nowMs: NOW_MS,
+      limitMs: LIMIT_MS,
       currentState: clearAt(minutesAgo(10)),
       history,
       creditBlockAtMs: null,
@@ -209,6 +217,103 @@ describe('unhaltedWaitStartMs', () => {
     expect(unhaltedWaitStartMs({ ...input, startMs: NOW_MS, creditBlockAtMs: Number.NaN })).toBeNull();
     const broken = [haltedAt('not a time'), liftedAt(minutesAgo(10))];
     expect(unhaltedWaitStartMs({ ...input, startMs: NOW_MS, history: broken })).toBeNull();
+  });
+});
+
+describe('the recorded boundary of the changes', () => {
+  /** 300 changes, one a minute, the last one a lift ten minutes ago, stored one after the other under the cap. */
+  const capped = (): readonly ConductorHaltRecord[] => {
+    let history: readonly ConductorHaltRecord[] | null = null;
+    let previous: ConductorHaltRecord | null = null;
+    for (let index = 0; index < 300; index += 1) {
+      const stamp = minutesAgo(309 - index);
+      const record = index % 2 === 0 ? haltedAt(stamp) : liftedAt(stamp);
+      history = nextHaltHistory(history, previous, record);
+      previous = record;
+    }
+    return history ?? [];
+  };
+  const startsWithHalt = [haltedAt(minutesAgo(40)), liftedAt(minutesAgo(30))];
+  const startsWithLift = [liftedAt(minutesAgo(40)), haltedAt(minutesAgo(30)), liftedAt(minutesAgo(20))];
+  const haltedNow = [liftedAt(minutesAgo(40)), haltedAt(minutesAgo(30))];
+  const longLift = [liftedAt(minutesAgo(90)), haltedAt(minutesAgo(10))];
+
+  it.each<readonly [string, WaitInput, number | null]>([
+    ['no list, no marker', { startMinutesAgo: 45, state: clearAt(null), history: null }, 45],
+    ['no list, lifted, order younger than the lift', { startMinutesAgo: 20, state: clearAt(minutesAgo(30)), history: null }, 20],
+    ['no list, lifted, order older, under the limit since', { startMinutesAgo: 500, state: clearAt(minutesAgo(30)), history: null }, null],
+    ['no list, lifted, order older, over the limit since', { startMinutesAgo: 500, state: clearAt(minutesAgo(61)), history: null }, 61],
+    ['no list, lifted, order older, exactly the limit since', { startMinutesAgo: 500, state: clearAt(minutesAgo(60)), history: null }, 60],
+    ['an empty list is no list', { startMinutesAgo: 500, state: clearAt(minutesAgo(30)), history: [] }, null],
+    ['no list, halted, order older', { startMinutesAgo: 500, state: haltedSince(minutesAgo(300)), history: null }, null],
+    ['no list, halted, order younger', { startMinutesAgo: 50, state: haltedSince(minutesAgo(300)), history: null }, 0],
+    ['starts with a halt, order older', { startMinutesAgo: 60, state: clearAt(minutesAgo(30)), history: startsWithHalt }, 50],
+    ['starts with a halt, order younger', { startMinutesAgo: 35, state: clearAt(minutesAgo(30)), history: startsWithHalt }, 30],
+    ['starts with a lift, order older', { startMinutesAgo: 500, state: clearAt(minutesAgo(20)), history: startsWithLift }, null],
+    ['starts with a lift, order as old as the lift', { startMinutesAgo: 40, state: clearAt(minutesAgo(20)), history: startsWithLift }, 30],
+    ['starts with a lift, order younger', { startMinutesAgo: 35, state: clearAt(minutesAgo(20)), history: startsWithLift }, 25],
+    ['starts with a lift, halted now, order older', { startMinutesAgo: 500, state: haltedSince(minutesAgo(30)), history: haltedNow }, null],
+    ['starts with a lift, halted now, order younger', { startMinutesAgo: 35, state: haltedSince(minutesAgo(30)), history: haltedNow }, 5],
+    ['starts with a lift, the recorded part reaches the limit', { startMinutesAgo: 500, state: haltedSince(minutesAgo(10)), history: longLift }, 80],
+    ['starts with a lift, a credit block after it', { startMinutesAgo: 500, state: clearAt(minutesAgo(20)), history: startsWithLift, creditBlockMinutesAgo: 35 }, 25],
+    ['clock back, lift after now, order older', { startMinutesAgo: 500, state: clearAt(minutesAfter(180)), history: [liftedAt(minutesAfter(180))] }, -180],
+    ['clock back, no list', { startMinutesAgo: 500, state: clearAt(minutesAfter(180)), history: null }, -180],
+  ])('%s', (_name, input, expected) => {
+    expect(waitedMinutes(input)).toBe(expected);
+  });
+
+  it('is unknown for an order older than a list that was cut at the cap, and exact for a younger one', () => {
+    const history = capped();
+    const first = history[0];
+    expect([history.length, first?.halted]).toEqual([MAX_HALT_HISTORY_ENTRIES - 1, false]);
+    const boundary = (NOW_MS - Date.parse(first?.changedAtIso ?? '')) / MINUTE;
+    const state = clearAt(minutesAgo(10));
+    // Every second minute ran: 127 before the last lift and ten after it, over the limit on their own.
+    expect(waitedMinutes({ startMinutesAgo: 1000, state, history })).toBe(137);
+    expect(waitedMinutes({ startMinutesAgo: boundary, state, history })).toBe(137);
+    const start = (limitMs: number, minutes: number): number | null =>
+      unhaltedWaitStartMs({ startMs: NOW_MS - minutes * MINUTE, nowMs: NOW_MS, limitMs, currentState: state, history, creditBlockAtMs: null });
+    expect(start(138 * MINUTE, boundary + 1)).toBeNull();
+    expect(start(138 * MINUTE, boundary)).toBe(NOW_MS - 137 * MINUTE);
+  });
+
+  it('never answers a wait under the limit that is not the real one, wherever the list was cut', () => {
+    // Changes at pseudo-random minutes; the real wait is counted minute by minute over all of them.
+    let seed = 11;
+    const pick = (n: number): number => {
+      seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
+      return Math.floor((seed / 2_147_483_648) * n);
+    };
+    const seen = { unknown: 0, under: 0, over: 0 };
+    for (let round = 0; round < 500; round += 1) {
+      const all: ConductorHaltRecord[] = [];
+      for (let minute = 200; minute > 0; minute -= 1 + pick(40)) {
+        all.push(all.length % 2 === 0 ? haltedAt(minutesAgo(minute)) : liftedAt(minutesAgo(minute)));
+      }
+      const last = all[all.length - 1] ?? haltedAt(NOW);
+      // A cut list starts with a lift, as the cap leaves it.
+      const cut = pick(2) === 0 ? 0 : 1 + 2 * pick(Math.floor(all.length / 2));
+      const history = all.slice(cut);
+      const startMinutesAgo = 1 + pick(250);
+      let real = 0;
+      for (let minute = startMinutesAgo; minute > 0; minute -= 1) {
+        const before = all.filter((entry) => Date.parse(entry.changedAtIso) <= NOW_MS - minute * MINUTE);
+        if (!(before[before.length - 1]?.halted ?? false)) real += 1;
+      }
+      const state = last.halted ? haltedSince(last.changedAtIso) : clearAt(last.changedAtIso);
+      const waited = waitedMinutes({ startMinutesAgo, state, history });
+      if (waited === null) {
+        seen.unknown += 1;
+        expect(cut, `round ${round}`).toBeGreaterThan(0);
+      } else if (waited < 60) {
+        seen.under += 1;
+        expect(waited, `round ${round}`).toBe(real);
+      } else {
+        seen.over += 1;
+        expect(real, `round ${round}`).toBeGreaterThanOrEqual(waited);
+      }
+    }
+    expect(Math.min(seen.unknown, seen.under, seen.over)).toBeGreaterThan(20);
   });
 });
 
@@ -249,7 +354,7 @@ describe('nextHaltHistory', () => {
     expect(nextHaltHistory([], liftedAt(minutesAgo(30)), record)).toEqual([liftedAt(minutesAgo(30)), record]);
   });
 
-  it('leaves a lift at the trimmed boundary so an omitted halt is not counted as running', () => {
+  it('leaves a lift at the trimmed boundary, and the wait of an older order is unknown', () => {
     const history: ConductorHaltRecord[] = [
       haltedAt(minutesAgo(300)),
       liftedAt(minutesAgo(299)),
@@ -264,17 +369,18 @@ describe('nextHaltHistory', () => {
     const record = haltedAt(NOW);
     const next = nextHaltHistory(history, previous, record);
 
-    // The oldest kept change is a lift, so the time before it is not counted as running.
+    // The oldest kept change is a lift, so the time before it is not read as running.
     expect(next[0]?.halted).toBe(false);
     const start = unhaltedWaitStartMs({
       startMs: NOW_MS - 80 * MINUTE,
       nowMs: NOW_MS,
+      limitMs: LIMIT_MS,
       currentState: haltedSince(NOW),
       history: next,
       creditBlockAtMs: null,
     });
-    // Five minutes before the first retained halt and 4 minutes 59.873 seconds after its lift.
-    expect(start).toBe(NOW_MS - 599_873);
+    // The order is older than the first kept change, and the kept part is under ten minutes: the wait is not known.
+    expect(start).toBeNull();
   });
 
   it('keeps the newest changes and leaves a lift at the trimmed boundary', () => {

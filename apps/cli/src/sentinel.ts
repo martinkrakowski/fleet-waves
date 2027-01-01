@@ -38,6 +38,7 @@ import {
   isZonedIsoDateTime,
   presentDoctorFindings,
   isUnknownInvariantId,
+  DEFAULT_INVARIANT_THRESHOLDS,
   unhaltedWaitStartMs,
   type ConductorHaltHistoryRead,
   type ConductorHaltState,
@@ -585,6 +586,8 @@ export interface StrandedWorkOrdersDeps {
   /** The conductor's halt marker, its credit block and the changes of the marker beside it. */
   readonly halt: Pick<ConductorHaltAdapter, 'readForStart' | 'lastCreditBlockIso'> &
     Partial<Pick<ConductorHaltAdapter, 'readHistory'>>;
+  /** INV24's limit in minutes for a never-started order. */
+  readonly strandedOrderMinutes: number;
   readonly nowIso: string;
 }
 
@@ -854,8 +857,10 @@ function compareStrandedRows(left: StrandedWorkOrderRow, right: StrandedWorkOrde
  * carry an id, a code and the time the wait started: for a refused start the refusal, for a dead wait the latest
  * update among the order and its known prerequisites (never before the conductor's last halt or credit block
  * ended), and for a never-started order the time the accumulated wait without a halt began, so the time it waited
- * through a halt still counts. Oldest first, at most 64 of them. Read-only; null when a store or a record cannot
- * be read or the dead waits would take too many comparisons, never an empty list.
+ * before a halt still counts. Oldest first, at most 64 of them. Read-only; null, never an empty list, when a store
+ * or a record (the halt marker and the changes beside it included) cannot be read, when the dead waits would take too
+ * many comparisons, or when a never-started order is older than the recorded changes of the marker and the recorded
+ * part of its wait does not reach the limit.
  */
 export async function readStrandedWorkOrders(deps: StrandedWorkOrdersDeps): Promise<readonly StrandedWorkOrderRow[] | null> {
   const snapshot = await deps.loadRuns();
@@ -897,6 +902,7 @@ export async function readStrandedWorkOrders(deps: StrandedWorkOrdersDeps): Prom
     const sinceMs = unhaltedWaitStartMs({
       startMs: Date.parse(waitStartIso(order, byId, null)),
       nowMs,
+      limitMs: deps.strandedOrderMinutes * 60_000,
       currentState: state,
       history: history.outcome === 'read' ? history.records : null,
       creditBlockAtMs: blockedAtIso === null ? null : Date.parse(blockedAtIso),
@@ -1382,13 +1388,14 @@ export function composeSentinelRun(
   };
   // The approved work orders nothing will start, from the pass's shared run listing, the work order and held-order stores and the halt marker.
   const attentionRepo = stateDir === undefined ? undefined : new AttentionItemRepositoryAdapter({ stateDir, readOnly: true });
+  const strandedOrderMinutes = sentinelThresholds(options).strandedOrderMinutes ?? DEFAULT_INVARIANT_THRESHOLDS.strandedOrderMinutes;
   readers.strandedWorkOrders = async () => {
     if (attentionRepo === undefined || runRepo === undefined || runJournal === undefined || workOrderRepo === undefined || heldOrderRepo === undefined || halt === undefined) {
       return unavailable;
     }
     try {
       const nowIso = new Date(passNowMs()).toISOString();
-      return (await readStrandedWorkOrders({ loadRuns, workOrderRepo, heldOrderRepo, attentionRepo, halt, nowIso })) ?? unavailable;
+      return (await readStrandedWorkOrders({ loadRuns, workOrderRepo, heldOrderRepo, attentionRepo, halt, strandedOrderMinutes, nowIso })) ?? unavailable;
     } catch {
       return unavailable;
     }
