@@ -33,6 +33,7 @@ function setup(): { base: string; clone: string; remote: string; head: string } 
   const remote = path.join(base, 'remote.git');
   const clone = path.join(base, 'clone');
   execFileSync('git', ['init', '-q', '--bare', '-b', 'main', remote]);
+  git(remote, 'config', 'receive.autogc', 'false');
   mkdirSync(clone);
   execFileSync('git', ['init', '-q', '-b', 'main', clone]);
   git(clone, 'remote', 'add', 'origin', remote);

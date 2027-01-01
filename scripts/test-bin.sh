@@ -128,6 +128,16 @@ if [ "$list_only" = 0 ]; then
   check_pin bin/gate-sandbox scripts/gate-sandbox-hash.txt
 fi
 
+# Newer git versions detach their automatic maintenance after a commit: it writes and removes files
+# in .git while a test reads or deletes that folder. Off for every git a test starts, after any
+# settings already given this way. These do not reach the receiving side of a local push, or a test
+# that sets GIT_CONFIG_COUNT itself: such a test names a global configuration with the settings.
+count=${GIT_CONFIG_COUNT:-0}
+export "GIT_CONFIG_KEY_$count=maintenance.auto" "GIT_CONFIG_VALUE_$count=false"
+count=$((count + 1))
+export "GIT_CONFIG_KEY_$count=gc.auto" "GIT_CONFIG_VALUE_$count=0"
+export GIT_CONFIG_COUNT=$((count + 1))
+
 # The test files, one per line. Unsharded: the glob's own order, as before. Sharded:
 # sorted bytewise, so every shard of one run computes the same list on any locale.
 files=$(for t in tests/*.test.sh; do
