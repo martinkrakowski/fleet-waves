@@ -73,18 +73,28 @@ export function normalisedRepoPathOf(filePath: string, worktreePath: string | nu
 /**
  * The literal files and directories the owned paths name, or null when that is not known: no list, an empty
  * one, or an entry that is not a plain path with at most a trailing `/*` or `/**` (another wildcard, a dot segment).
+ * When `worktreePath` is non-null, an absolute entry inside it loses its worktree prefix first: an owned entry
+ * `/wt/src/x.ts` with `worktreePath = '/wt'` names the repository-relative `src/x.ts`. An absolute entry outside
+ * `worktreePath` (or any absolute entry when `worktreePath` is null) names nothing: `ownedRootOf` rejects it, which
+ * fails closed.
  */
-function ownedRootsOf(ownedPaths: readonly string[] | null): readonly string[] | null {
+function ownedRootsOf(ownedPaths: readonly string[] | null, worktreePath: string | null = null): readonly string[] | null {
   if (ownedPaths === null || ownedPaths.length === 0) {
     return null;
   }
+  // Never strip when `worktreePath` is empty or `/`.
+  const prefix = worktreePath === null ? null : worktreePath.replace(/\/+$/u, '') || '/';
   const roots: string[] = [];
   for (const ownedPath of ownedPaths) {
-    const root = ownedRootOf(ownedPath);
+    let entry = ownedPath.trim();
+    if (prefix !== null && prefix !== '' && prefix !== '/' && entry.startsWith(`${prefix}/`)) {
+      entry = entry.slice(prefix.length + 1);
+    }
+    const root = ownedRootOf(entry);
     if (
       root === null ||
       root.includes('*') ||
-      /[^/*]\*+$/u.test(ownedPath.trim()) ||
+      /[^/*]\*+$/u.test(entry) ||
       root.split('/').some((segment) => segment === '.' || segment === '..')
     ) {
       return null;
@@ -98,7 +108,10 @@ function ownedRootsOf(ownedPaths: readonly string[] | null): readonly string[] |
  * Partition findings into in-scope and out-of-scope against the changed-path
  * set, preserving order in both lists. `changedPaths === null` (the set could
  * not be read) puts every finding in scope, and so does an unknown
- * `ownedPaths` (null, empty, or an entry that names no literal root). A finding
+ * `ownedPaths` (null, empty, or an entry that names no literal root). An
+ * absolute owned entry inside `worktreePath` is normalised to its
+ * repository-relative spelling first; an absolute owned entry outside
+ * `worktreePath` (or any absolute entry when it is null) names nothing. A finding
  * on an owned path is in scope whether or not the lane changed it. Each finding path is normalised
  * against the prior attempt's `worktreePath` (when given) before comparing;
  * only an exact match with a changed path counts — a path that is merely a prefix of a changed
@@ -116,7 +129,7 @@ export function partitionFindingsByScope<T extends ScopedFinding>(
   worktreePath: string | null = null,
   trackedPaths?: readonly string[] | null,
 ): { readonly inScope: readonly T[]; readonly outOfScope: readonly T[] } {
-  const ownedRoots = ownedRootsOf(ownedPaths);
+  const ownedRoots = ownedRootsOf(ownedPaths, worktreePath);
   if (changedPaths === null || ownedRoots === null) {
     return { inScope: [...findings], outOfScope: [] };
   }

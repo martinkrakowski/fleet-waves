@@ -265,6 +265,48 @@ describe('fleet-v2 alerts commands', () => {
     });
   });
 
+  it('takes a low-balance warning for low credit', async () => {
+    const repo = await seed(state.make(), [
+      item({ itemId: 'warn-1', kind: 'credit-warning-low', subject: { kind: 'project', ref: PROJECT } }),
+      item({ itemId: 'warn-2', kind: 'credit-warning-config-invalid', subject: { kind: 'project', ref: PROJECT } }),
+    ]);
+
+    expect(await attentionSignalReader(repo).readSignals(NOW)).toEqual({ outcome: 'ok', signals: { creditLow: true } });
+  });
+
+  it.each([
+    ['credit-floor-halted', '10', 1],
+    ['credit-floor-config-invalid', '10', 1],
+    ['credit-floor-unreadable', '10', 0],
+    ['credit-floor-halted', undefined, 0],
+    ['credit-floor-halted', '', 0],
+  ])('sends %s at the first tick after it with the warning setting %s: %i message(s)', async (kind, warnUsd, sent) => {
+    const dir = state.make();
+    const repo = await seed(dir, [
+      item({
+        itemId: 'halt-1',
+        kind,
+        subject: { kind: 'project', ref: PROJECT },
+        summary:
+          'Provider credit balance $14.98 is below the configured floor $15.00; conductor dispatch is halted; running lanes are still stopped at their limits and collected. After a top-up, lift it with: conductor halt --lift',
+        raisedBy: 'fleet-v2-conductor',
+      }),
+    ]);
+    const delivery = new FakeDelivery({ outcome: 'delivered' });
+
+    const tick = await runAlerts(['tick', '--json'], {
+      stateDir: dir,
+      env: { ...ntfyEnv(dir), ...(warnUsd === undefined ? {} : { FLEET_CREDIT_WARN_USD: warnUsd }) },
+      loadInstallation: () => installWithAlerts(true, dir),
+      attentionItemRepo: repo,
+      delivery,
+      readLiveness: async () => ({ haltedOnPurpose: true }),
+      now: () => NOW,
+    });
+
+    expect(tick.json).toMatchObject({ outcome: 'completed', sent });
+  });
+
   it('raises one delivery item after three failed sends and exits 1', async () => {
     const dir = state.make();
     const repo = await seed(dir, [
