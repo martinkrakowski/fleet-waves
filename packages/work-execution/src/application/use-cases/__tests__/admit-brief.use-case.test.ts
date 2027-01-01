@@ -1158,4 +1158,124 @@ describe('AdmitBriefUseCase measured brief rules', () => {
     expect(vi.mocked(read.readText).mock.calls).toHaveLength(64);
     expect(result.warnings).toContain('measured-rule: owned-cap');
   });
+
+  it('a measured warning is one clean line of limited length', async () => {
+    // A lane command that runs whole-repository tests, with a tab, an escape character, U+202E and 1000 letters.
+    const junk = (separators: string): string => `yarn test && x${separators}${'a'.repeat(1000)}`;
+    const { useCase } = setup();
+    const result = await useCase.execute({
+      ...request,
+      workOrderId: 'wo\t1',
+      platformGate: true,
+      dispatch: [
+        'DEPENDS: none',
+        '## Files',
+        '- `src/a.ts`',
+        '## Verification',
+        `- \`${junk('\t\x1b\u202e')}\``,
+        `- \`${junk('\x1b\u202e\t')}\``,
+      ].join('\n'),
+    });
+    expect(result).toMatchObject({ outcome: 'ready', verdict: 'ready', reason: 'admitted' });
+    const cleaned = `yarn test && x ${'a'.repeat(1000)}`;
+    expect([...cleaned].length).toBeGreaterThan(160);
+    // The two commands read the same after the subject is cleaned, so they are one warning.
+    expect(result.warnings).toEqual([
+      'measured-rule: id-length: wo 1',
+      `measured-rule: wide-test-command: ${cleaned.slice(0, 159)}…`,
+    ]);
+  });
+
+  it('does not report a dependency that is merged on the base as unresolved', async () => {
+    const mergedUnitOrder = vi.fn(async () => ({ status: 'read' as const, order: '42' as string | null }));
+    const { useCase } = setup({ commitRead: { ...commitRead(), mergedUnitOrder } });
+    const brief = 'DEPENDS: GH-1\n## Files\n- `src/a.ts`\n';
+    const result = await useCase.execute({
+      ...request,
+      dispatch: brief,
+      notes: 'TIER: 1\nOWNED: src/a.ts\nDEPENDS: GH-1\n',
+    });
+    expect(result).toMatchObject({ outcome: 'ready', verdict: 'ready', reason: 'admitted' });
+    expect(result.warnings).toBeUndefined();
+    expect(mergedUnitOrder).toHaveBeenCalledTimes(1);
+    expect(mergedUnitOrder).toHaveBeenCalledWith({ repositoryPath: '/repo', commit: BASE, id: 'GH-1' });
+  });
+
+  it('keeps a dependency reported when the merged order cannot be read', async () => {
+    const answers = [
+      undefined,
+      { status: 'unreadable' },
+      { status: 'read', order: null },
+      { status: 'read', order: '' },
+      { status: 'read', order: 42 },
+    ] as readonly (PinnedMergedOrderRead | undefined)[];
+    for (const answer of answers) {
+      const mergedUnitOrder = answer === undefined ? undefined : vi.fn(async () => answer as PinnedMergedOrderRead);
+      const read: PinnedCommitReadPort = { ...commitRead(), mergedUnitOrder };
+      const { useCase } = setup({ commitRead: read });
+      const result = await useCase.execute({
+        ...request,
+        dispatch: 'DEPENDS: GH-1\n## Files\n- `src/a.ts`\n',
+        notes: 'TIER: 1\nOWNED: src/a.ts\nDEPENDS: GH-1\n',
+      });
+      expect(result).toMatchObject({ outcome: 'ready', verdict: 'ready', reason: 'admitted' });
+      expect(result.warnings).toContain('measured-rule: depends-unresolved: GH-1');
+    }
+    const thrown = { ...commitRead(), mergedUnitOrder: vi.fn(async () => Promise.reject(new Error('git failed'))) };
+    const { useCase } = setup({ commitRead: thrown });
+    const result = await useCase.execute({
+      ...request,
+      dispatch: 'DEPENDS: GH-1\n## Files\n- `src/a.ts`\n',
+      notes: 'TIER: 1\nOWNED: src/a.ts\nDEPENDS: GH-1\n',
+    });
+    expect(result.warnings).toContain('measured-rule: depends-unresolved: GH-1');
+  });
+
+  it('asks for the merged order of at most eight dependency ids in one admission', async () => {
+    const mergedUnitOrder = vi.fn(async () => ({ status: 'read' as const, order: null as string | null }));
+    const { useCase } = setup({ commitRead: { ...commitRead(), mergedUnitOrder } });
+    const deps = Array.from({ length: 9 }, (_, index) => `GH-${index + 1}`).join(' ');
+    const brief = `DEPENDS: ${deps}\n## Files\n- \`src/a.ts\`\n`;
+    const result = await useCase.execute({
+      ...request,
+      dispatch: brief,
+      notes: `TIER: 1\nOWNED: src/a.ts\nDEPENDS: ${deps}\n`,
+    });
+    expect(result).toMatchObject({ outcome: 'ready', verdict: 'ready', reason: 'admitted' });
+    expect(mergedUnitOrder).toHaveBeenCalledTimes(8);
+    expect(mergedUnitOrder).toHaveBeenLastCalledWith({ repositoryPath: '/repo', commit: BASE, id: 'GH-8' });
+    for (let index = 1; index <= 9; index += 1) {
+      expect(result.warnings).toContain(`measured-rule: depends-unresolved: GH-${index}`);
+    }
+  });
+
+  it.each([57, 64])('keeps the measured warnings of a batch of %i ids with merged dependencies outside it', async (size) => {
+    const mergedUnitOrder = vi.fn(async () => ({ status: 'read' as const, order: '42' as string | null }));
+    const { useCase } = setup({ commitRead: { ...commitRead(), mergedUnitOrder } });
+    const batchIds = Array.from({ length: size }, (_, index) => `UNIT-${index + 1}`);
+    const depends = ['UNIT-1', ...Array.from({ length: 8 }, (_, index) => `GH-${index + 1}`)].join(' ');
+    const result = await useCase.execute({
+      ...request,
+      workOrderId: 'a-work-order-with-a-long-id',
+      batchIds,
+      dispatch: `DEPENDS: ${depends}\n## Files\n- \`src/a.ts\`\n`,
+      notes: `TIER: 1\nOWNED: src/a.ts\nDEPENDS: ${depends}\n`,
+    });
+    expect(result).toMatchObject({ outcome: 'ready', verdict: 'ready', reason: 'admitted' });
+    expect(result.warnings).toEqual(['measured-rule: id-length: a-work-order-with-a-long-id']);
+  });
+
+  it('asks no merged order for a dependency that is in the batch', async () => {
+    const mergedUnitOrder = vi.fn(async () => ({ status: 'read' as const, order: '42' as string | null }));
+    const { useCase } = setup({ commitRead: { ...commitRead(), mergedUnitOrder } });
+    const result = await useCase.execute({
+      ...request,
+      batchIds: ['GH-1'],
+      dispatch: 'DEPENDS: GH-1\n## Files\n- `src/a.ts`\n',
+      notes: 'TIER: 1\nOWNED: src/a.ts\nDEPENDS: GH-1\n',
+    });
+    expect(result).toMatchObject({ outcome: 'ready', verdict: 'ready', reason: 'admitted' });
+    expect(result.warnings).toBeUndefined();
+    expect(mergedUnitOrder).not.toHaveBeenCalled();
+  });
 });
