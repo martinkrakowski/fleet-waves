@@ -4222,6 +4222,8 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
     const read = await this.readMergeRuleStdout(
       ['api', `repos/${owner}/${repo}`, '--jq', REPOSITORY_VISIBILITY_JQ],
       target.timeoutMs,
+      READ_MAX_STDOUT_BYTES,
+      'unreadable-answer',
     );
     return read.outcome === 'read' ? parseRepositoryVisibility(read.stdout) : mergeRuleUnavailable(read.reason);
   }
@@ -4241,6 +4243,8 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
     const read = await this.readMergeRuleStdout(
       ['api', `repos/${owner}/${repo}/git/trees/${atSha}?recursive=1`, '--jq', DOCUMENTED_PACKAGES_JQ],
       target.timeoutMs,
+      READ_MAX_STDOUT_BYTES,
+      'unreadable-answer',
     );
     return read.outcome === 'read' ? parseDocumentedPackages(read.stdout) : mergeRuleUnavailable(read.reason);
   }
@@ -4317,6 +4321,8 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
     args: readonly string[],
     timeoutMs: number | undefined,
     maxBytes: number = READ_MAX_STDOUT_BYTES,
+    /** For the visibility and documented-package reads a cut tree is `too-large`, so oversized text is unreadable. */
+    oversizeReason: MergeRuleReadUnavailableReason = 'too-large',
   ): Promise<
     | { readonly outcome: 'read'; readonly stdout: string }
     | { readonly outcome: 'unavailable'; readonly reason: MergeRuleReadUnavailableReason; readonly stdout: string }
@@ -4336,7 +4342,7 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
       return { ...mergeRuleUnavailable(exitCode === 0 ? 'unreadable-answer' : 'forge-failed'), stdout: '' };
     }
     if (Buffer.byteLength(stdout, 'utf8') > maxBytes) {
-      return { ...mergeRuleUnavailable(exitCode === 0 ? 'too-large' : 'forge-failed'), stdout: '' };
+      return { ...mergeRuleUnavailable(exitCode === 0 ? oversizeReason : 'forge-failed'), stdout: '' };
     }
     if (exitCode !== 0) {
       return { ...mergeRuleUnavailable('forge-failed'), stdout };

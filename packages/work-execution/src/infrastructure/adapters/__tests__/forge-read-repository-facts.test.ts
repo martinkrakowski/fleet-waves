@@ -137,7 +137,7 @@ describe('ForgeReadAdapter repository facts', () => {
     const rows: readonly (readonly [string, string, string, MergeRuleReadUnavailableReason])[] = [
       ['text that does not parse', '{"visibility":', '{"truncated":', 'unreadable-answer'],
       ['empty text', '', '', 'unreadable-answer'],
-      ['text above the bound', aboveBound, aboveBound, 'too-large'],
+      ['text above the bound', aboveBound, aboveBound, 'unreadable-answer'],
       ['null', 'null', 'null', 'unreadable-answer'],
       ['a missing field', '{}', '{"truncated":false}', 'unreadable-answer'],
       ['a field of the wrong type', '{"visibility":1}', '{"truncated":false,"paths":null}', 'unreadable-answer'],
