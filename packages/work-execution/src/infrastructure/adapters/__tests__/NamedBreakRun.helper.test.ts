@@ -72,7 +72,8 @@ esac`;
 
 // Like the real one: it runs in the workspace, refuses an unknown option without a report, fails
 // when a test failed, and writes every key of the JSON reporter.
-const VITEST_STAND_IN = `echo $$ > "$HOME/vitest.pid"
+const VITEST_STAND_IN = `[ ! -f "$HOME/no-job-list" ] || mkdir -p -- "$TMPDIR/../jobs"
+echo $$ > "$HOME/vitest.pid"
 while [ -f "$HOME/hold" ]; do sleep 0.05; done
 echo vitest >> "$HOME/order"
 [ "$1" = run ] || exit 2
@@ -396,6 +397,16 @@ describe('NamedBreakRun.helper', () => {
     expect(await leftovers(h)).toEqual([]);
   }, 20_000);
 
+  it('ends a test run also when the list of jobs cannot be written', async () => {
+    const h = makeHarness('short-limit', 'hold', 'no-job-list');
+    const read = h.reader();
+    await read();
+    const test = await heldTest(h);
+    expect(await ended(read)).toEqual({ state: 'not-judged', reason: 'timeout' });
+    expect(() => process.kill(test, 0)).toThrow('ESRCH');
+    expect(await leftovers(h)).toEqual([]);
+  }, 20_000);
+
   it('runs a killed job again, but only once the work it left behind has ended', async () => {
     const h = makeHarness('hold');
     const read = h.reader();
@@ -601,7 +612,7 @@ describe('NamedBreakRun.helper', () => {
     expect(await ended(read)).toEqual({ state: 'judged', entries: [PROVES] });
     expect(readFileSync(inside, 'utf8')).toBe('x');
     expect(readdirSync(dirname(dirname(inside)))).toEqual(['inner']);
-    expect(readFileSync(join(resultDir(h), 'sweep-refused'), 'utf8')).toBe('position is a folder that is not empty\n');
+    expect(readFileSync(join(resultDir(h), 'sweep-refused'), 'utf8')).toBe('position is a folder that could not be removed\n');
   }, 20_000);
 
   it('deletes the folder of a dead job that holds closed folders, and its record', async () => {
@@ -813,10 +824,16 @@ describe('NamedBreakRun.helper', () => {
   }, 30_000);
 
   it.each([
-    ['before the second test run starts', /^ {2}pre=exec clean timeout .*&$/gm, (line: string, stop: string) => `${stop}\n${line}`],
-    ['after the second test run was waited for', /^ {2}wait "\$run"$/gm, (line: string, stop: string) => `${line}\n${stop}`],
-  ])('sends no signal to a test run that has ended when it is stopped %s', async (_name, place, inject) => {
-    const h = makeHarness();
+    ['before the second test run starts', /^ {2}pre=exec clean timeout .*&$/gm, (line: string, stop: string) => `${stop}\n${line}`, [] as readonly string[]],
+    ['after the second test run was waited for', /^ {2}wait "\$run"$/gm, (line: string, stop: string) => `${line}\n${stop}`, [] as readonly string[]],
+    [
+      'after the second test run was noted as waited for, without a list of jobs',
+      /^ {2}waited=\$run$/gm,
+      (line: string, stop: string) => `${line}\n${stop}`,
+      ['no-job-list'] as readonly string[],
+    ],
+  ])('sends no signal to a test run that has ended when it is stopped %s', async (_name, place, inject, switches) => {
+    const h = makeHarness(...switches);
     // The copy notes every signal it would send, and sends none but the one to its own shell.
     const noted = 'kill() { echo "$*" >> "$HOME/signals"; }\n';
     const stop = 'if [ "$1" = after ]; then was=$?; : > "$HOME/stopped"; command kill -TERM $$; (exit "$was"); fi';
@@ -913,6 +930,47 @@ describe('NamedBreakRun.helper', () => {
     expect(h.order()).toEqual([]);
     // Nothing of it stays: with the whole text the same key runs.
     expect(await ended(h.reader())).toEqual({ state: 'judged', entries: [PROVES] });
+  }, 20_000);
+
+  it.each([
+    [
+      'input cut short',
+      (h: Harness): CommandExecutorPort => ({
+        run: (argv, options) =>
+          h.executor.run(argv, { ...options, ...(options?.input ? { input: options.input.slice(0, -4) } : {}) }),
+      }),
+      (_h: Harness): void => {},
+    ],
+    [
+      'no folder can be made',
+      (h: Harness): CommandExecutorPort => {
+        writeFileSync(
+          join(h.root, 'bin/mkdir'),
+          '#!/bin/sh\nfor a in "$@"; do case $a in */meta) exit 1;; esac; done\nexec /bin/mkdir "$@"\n',
+          { mode: 0o755 },
+        );
+        return h.executor;
+      },
+      (h: Harness): void => {
+        rmSync(join(h.root, 'bin/mkdir'), { force: true });
+      },
+    ],
+  ])('keeps the record of a dead job when the restart fails: %s', async (_name, wrap, afterFirst) => {
+    const h = makeHarness();
+    const dead = join(h.gateTmp, 'fleet-named-breaks.dead01');
+    mkdirSync(dead);
+    writeFileSync(join(dead, 'left-behind'), 'x');
+    mkdirSync(resultDir(h), { recursive: true });
+    writeFileSync(join(resultDir(h), 'private'), `${dead}\n`);
+    const before = readFileSync(join(resultDir(h), 'private'), 'utf8');
+
+    expect(await h.reader(briefOf(BREAK), wrap(h))()).toEqual({ state: 'not-judged', reason: 'setup-failed' });
+    afterFirst(h);
+    expect(readFileSync(join(resultDir(h), 'private'), 'utf8')).toBe(before);
+    expect(existsSync(join(dead, 'left-behind'))).toBe(true);
+
+    expect(await ended(h.reader())).toEqual({ state: 'judged', entries: [PROVES] });
+    expect(await leftovers(h)).toEqual([]);
   }, 20_000);
 });
 
