@@ -21,6 +21,9 @@ describe('policy.daemon.settleMergeQueue', () => {
   });
 
   it('resolves an absent, off or unknown settle mode to no settle mode', () => {
+    const live = resolveWith({ settleMergeQueue: 'live' }).daemon;
+    expect(Object.hasOwn(live, 'settleMergeQueue')).toBe(true);
+    expect(live.settleMergeQueue).toBe('live');
     for (const daemon of [{}, { settleMergeQueue: 'off' }, ...['LIVE', ' live', '', 1, null].map((value) => ({ settleMergeQueue: value }))]) {
       const resolved = resolveWith(daemon).daemon;
       expect(Object.hasOwn(resolved, 'settleMergeQueue')).toBe(false);
