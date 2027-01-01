@@ -11,7 +11,9 @@
  *  5. its tracked tree is clean;
  *  6. its HEAD is an ancestor of origin/main, or a merged-or-closed pull request of its branch has exactly this head,
  *     or (neither) a remote branch contains the HEAD;
- *  7. no file in it changed within the idle window: one hour for merged or closed work, 24 hours otherwise.
+ *  7. no file in it changed within the idle window: one hour for merged or closed work, 24 hours otherwise;
+ *  8. no repository nested in it holds a commit of its own: the search must answer `none`, and an answer that is not
+ *     known refuses the entry.
  * Removal is `git worktree remove` without force: never a recursive delete, never a repository-wide prune. Any
  * answer that cannot be read refuses the entry. Counts and codes are reported; a dry run also lists the names that
  * would be removed.
@@ -20,6 +22,7 @@
  */
 
 import type { ConductorReaperExtraRoot } from '@fleet/installation';
+import type { NestedCommitsAnswer } from '@fleet/work-execution';
 
 /** One worktree of a repository, as `git worktree list --porcelain` reports it. */
 export interface ExtraRootWorktree {
@@ -50,6 +53,11 @@ export interface ExtraRootHost {
   realPath(path: string): Promise<string | null>;
   /** The commit the worktree's HEAD names now; null when unreadable. */
   readHead(path: string): Promise<string | null>;
+  /**
+   * Whether a repository nested in the worktree holds a commit that is on no remote branch: `none` when it is proven
+   * that there is none, `present` when one may hold one, `unknown` when anything about the answer is uncertain.
+   */
+  nestedCommits(path: string): Promise<NestedCommitsAnswer>;
   /** `git worktree remove` (no force). */
   removeWorktree(repository: string, path: string): Promise<boolean>;
 }
@@ -230,6 +238,17 @@ async function mergedOrPushed(
   return pushed ? { merged: false } : { keep: 'unpushed' };
 }
 
+/**
+ * The refusal code of the nested-commit search: `nested-commits` when a nested repository may hold a commit of its
+ * own, `unknown` when the answer is not known, null when the search proved that no nested repository holds one.
+ */
+function nestedRefusal(answer: NestedCommitsAnswer): string | null {
+  if (answer === 'present') {
+    return 'nested-commits';
+  }
+  return answer === 'none' ? null : 'unknown';
+}
+
 /** Applies the guards in order, cheapest first; `keep` is the refusal code, null when every guard held. */
 async function judge(
   input: ExtraRootsInput,
@@ -277,10 +296,16 @@ async function judge(
   if (state.merged && !uncertain) {
     strictOk = (await host.anyModifiedSince(worktree.path, nowMs - EXTRA_ROOT_MERGED_UNCERTAIN_IDLE_MS)) === false;
   }
+  // The last guard: the search for nested commits is the slow one, so it runs only for an entry every other guard
+  // accepted. It belongs here, in the judgment, so a dry run lists the same entries as a live run.
+  const nested = nestedRefusal(await host.nestedCommits(worktree.path));
+  if (nested !== null) {
+    return { keep: nested, uncertain };
+  }
   return { keep: null, uncertain, strictOk };
 }
 
-/** Just before removal: the process table and the tracked tree are looked at once more; a change refuses the entry. */
+/** Just before removal: the nested repositories, the process table and the tracked tree are looked at once more. */
 async function recheckBeforeRemove(
   input: ExtraRootsInput,
   worktree: ExtraRootWorktree,
@@ -288,6 +313,11 @@ async function recheckBeforeRemove(
 ): Promise<string | null> {
   const path = worktree.path;
   try {
+    // The slow question comes first: the quick ones stay closest to the removal.
+    const nested = nestedRefusal(await input.host.nestedCommits(path));
+    if (nested !== null) {
+      return nested;
+    }
     // A commit made since the judgment changes what is being removed: the entry is not removed.
     if ((await input.host.readHead(path)) !== worktree.head) {
       return 'head-moved';
