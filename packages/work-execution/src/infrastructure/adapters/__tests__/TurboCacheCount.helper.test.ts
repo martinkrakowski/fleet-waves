@@ -11,7 +11,7 @@ const TURBO_BIN = path.resolve(__dirname, '..', '..', '..', '..', '..', '..', 'n
 const SUMMARY = ' Tasks:    12 successful, 12 total\nCached:    10 cached, 12 total\n  Time:    4.2s \n';
 
 describe('turboCacheCount', () => {
-  it('reads the count from the summary of the real turbo', () => {
+  const withRealTurboFixture = (assert: (run: () => string) => void): void => {
     const fixture = mkdtempSync(path.join(tmpdir(), 'turbo-cache-count-'));
     try {
       const repo = path.join(fixture, 'repo');
@@ -36,17 +36,44 @@ describe('turboCacheCount', () => {
       git(['config', 'user.name', 'test']);
       git(['add', '-A']);
       git(['commit', '-qm', 'fixture']);
-      // Nothing is inherited but the path: these tests run under turbo themselves, and a setting of that run, such
-      // as TURBO_FORCE, would reach the turbo here and keep it from reading its cache.
-      const run = (): string =>
-        execFileSync(TURBO_BIN, ['run', 'build'], {
+      // Copy the caller's environment without its turbo settings: this test runs under turbo itself, and a
+      // setting of that run, such as TURBO_FORCE or TURBO_CACHE, would keep the turbo here from reading the cache.
+      const run = (): string => {
+        const inherited = Object.fromEntries(
+          Object.entries(process.env).filter(([key]) => !key.startsWith('TURBO_')),
+        );
+        return execFileSync(TURBO_BIN, ['run', 'build'], {
           cwd: repo,
-          env: { PATH: process.env['PATH'], HOME: fixture, TURBO_TELEMETRY_DISABLED: '1', TURBO_CACHE_DIR: cacheDir },
+          env: { ...inherited, HOME: fixture, TURBO_TELEMETRY_DISABLED: '1', TURBO_CACHE_DIR: cacheDir },
         }).toString();
-      expect(turboCacheCount(run())).toEqual({ cached: 0, total: 1 });
-      expect(turboCacheCount(run())).toEqual({ cached: 1, total: 1 });
+      };
+      assert(run);
     } finally {
       rmSync(fixture, { recursive: true, force: true });
+    }
+  };
+
+  it('reads the count from the summary of the real turbo', () => {
+    withRealTurboFixture((run) => {
+      expect(turboCacheCount(run())).toEqual({ cached: 0, total: 1 });
+      expect(turboCacheCount(run())).toEqual({ cached: 1, total: 1 });
+    });
+  });
+
+  it('reads the count when the caller runs without a cache', () => {
+    const previous = process.env['TURBO_CACHE'];
+    process.env['TURBO_CACHE'] = 'local:,remote:';
+    try {
+      withRealTurboFixture((run) => {
+        expect(turboCacheCount(run())).toEqual({ cached: 0, total: 1 });
+        expect(turboCacheCount(run())).toEqual({ cached: 1, total: 1 });
+      });
+    } finally {
+      if (previous === undefined) {
+        delete process.env['TURBO_CACHE'];
+      } else {
+        process.env['TURBO_CACHE'] = previous;
+      }
     }
   });
 

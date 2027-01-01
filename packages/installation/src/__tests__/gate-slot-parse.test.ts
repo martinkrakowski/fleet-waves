@@ -162,15 +162,71 @@ describe('parseInstallation runner.gateSlot cacheRoot', () => {
     }
   });
 
-  it('refuses the root folder as cacheRoot', () => {
-    // The root folder is refused as the normalised path, so `//` and `/.` are
-    // refused as well and not only the text `/`.
-    for (const cacheRoot of ['/', '//', '/.']) {
+  it('refuses a cacheRoot that is not a clean path', () => {
+    // The root folder is refused as well, also when written as `//` or `/.`.
+    for (const cacheRoot of [
+      '/',
+      '//',
+      '/.',
+      '/srv//cache',
+      '/srv/./cache',
+      '/srv/../cache',
+      '/srv/cache/',
+      '/srv/ca\u0001che',
+      `/${'a'.repeat(4096)}`,
+    ]) {
       const result = parseInstallation(withGateSlot(gateSlotWith(cacheRoot)));
       expect(result).toEqual({
         ok: false,
-        errors: ['hosts.lane-host.runner.gateSlot.cacheRoot: must not be the root folder'],
+        errors: [
+          'hosts.lane-host.runner.gateSlot.cacheRoot: must be an absolute path other than "/" with no empty, "." or ".." segment, trailing slash or control character',
+        ],
       });
+    }
+  });
+
+  it('refuses an accessor as cacheRoot and does not run it', () => {
+    let ran = false;
+    const block = { path: '/usr/local/bin/gate-slot', slots: 8 };
+    Object.defineProperty(block, 'cacheRoot', {
+      enumerable: true,
+      get() {
+        ran = true;
+        return '/srv/fleet/cache';
+      },
+    });
+    const result = parseInstallation(withGateSlot(block));
+    expect(ran).toBe(false);
+    expect(result).toEqual({
+      ok: false,
+      errors: ['hosts.lane-host.runner.gateSlot.cacheRoot: must be a plain data property'],
+    });
+  });
+
+  it('refuses a cacheRoot that overlaps the worktreeRoot of its host', () => {
+    for (const cacheRoot of [
+      '/srv/fleet/worktrees',
+      '/srv/fleet/worktrees/cache',
+      '/srv/fleet',
+    ]) {
+      const result = parseInstallation(withGateSlot(gateSlotWith(cacheRoot)));
+      expect(result).toEqual({
+        ok: false,
+        errors: [
+          'hosts.lane-host.runner.gateSlot.cacheRoot: must not be, lie inside or contain the worktreeRoot of its host',
+        ],
+      });
+    }
+  });
+
+  it('accepts a cacheRoot beside the worktreeRoot with the same first letters', () => {
+    for (const cacheRoot of ['/srv/fleet/worktrees-cache', '/srv/fleet/worktrees2']) {
+      const result = parseInstallation(withGateSlot(gateSlotWith(cacheRoot)));
+      expect(result.ok).toBe(true);
+      if (!result.ok) {
+        return;
+      }
+      expect(result.installation.hosts?.['lane-host']?.runner?.gateSlot?.cacheRoot).toBe(cacheRoot);
     }
   });
 });
