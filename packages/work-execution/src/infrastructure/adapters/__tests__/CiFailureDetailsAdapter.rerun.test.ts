@@ -1,6 +1,7 @@
 // The once-per-head rerun of the failed jobs of a watched head's required workflow.
 import { describe, expect, it } from 'vitest';
 
+import { RENAMED_REPOSITORY_ANSWERS } from './fixtures/renamed-repository-gate-answers.js';
 import { CiFailureDetailsAdapter } from '../CiFailureDetailsAdapter.adapter.js';
 import type { GhInvocationResult } from '../ForgeActionAdapter.adapter.js';
 
@@ -28,7 +29,7 @@ const rollup = (nodes: readonly Node[]): { exitCode: number; stdout: string } =>
 });
 
 const GATE_RUNS_JQ =
-  '{total: .total_count, runs: [.workflow_runs[] | {id, run_attempt, status, conclusion, head_sha, event, path, repository: .head_repository.full_name}]}';
+  '{total: .total_count, runs: [.workflow_runs[] | {id, run_attempt, status, conclusion, head_sha, event, path, head_repository: .head_repository.full_name, base_repository: .repository.full_name}]}';
 const GATE_JOBS_JQ = '{total: .total_count, jobs: [.jobs[] | {name, conclusion, head_sha}]}';
 
 const gateRun = (over: Node = {}): Node => ({
@@ -39,7 +40,8 @@ const gateRun = (over: Node = {}): Node => ({
   head_sha: HEAD,
   event: 'pull_request',
   path: '.github/workflows/gate.yml',
-  repository: REPOSITORY,
+  head_repository: REPOSITORY,
+  base_repository: REPOSITORY,
   ...over,
 });
 const runsAnswer = (runs: readonly Node[], over: Node = {}): { exitCode: number; stdout: string } => ({
@@ -127,6 +129,38 @@ describe('CiFailureDetailsAdapter rerunFailedJobsOnce', () => {
       'POST',
       `repos/${REPOSITORY}/actions/runs/30/rerun-failed-jobs`,
     ]);
+  });
+
+  it('reruns the recorded failure of a renamed repository that is configured under its old name', async () => {
+    const { head, rollupNodes, runs, jobs } = RENAMED_REPOSITORY_ANSWERS;
+    const calls: Call[] = [];
+    // The forge answers the old name with the new one; each answer holds exactly the fields the query asks for.
+    const project = (query: string, raw: unknown): Node =>
+      Object.fromEntries(
+        query.split(',').map((part) => {
+          const [name = '', path = `.${name}`] = part.trim().split(': ');
+          return [name, path.split('.').slice(1).reduce<unknown>((value, key) => (value as Node)[key], raw)];
+        }),
+      );
+    const adapter = new CiFailureDetailsAdapter({
+      owner: 'martinkrakowski',
+      repo: 'fleet-v2',
+      runGh: async (args) => {
+        calls.push(args);
+        const answer = { exitCode: 0, stderr: '' };
+        if (args.includes('graphql')) {
+          return { ...answer, ...rollup(rollupNodes) };
+        }
+        if (args.includes('--method')) {
+          return { ...answer, stdout: '' };
+        }
+        const fields = /\| \{(.*?)\}\]/.exec(args[args.indexOf('--jq') + 1] ?? '')?.[1] ?? '';
+        const [list, raw] = args[1]?.includes('/jobs?') === true ? ['jobs', jobs] as const : ['runs', runs] as const;
+        return { ...answer, stdout: JSON.stringify({ total: raw.length, [list]: raw.map((item) => project(fields, item)) }) };
+      },
+    });
+    expect(await adapter.rerunFailedJobsOnce({ headSha: head })).toEqual({ outcome: 'rerunning' });
+    expect(reruns(calls)?.at(-1)).toBe(`repos/martinkrakowski/fleet-v2/actions/runs/${runs[0].id}/rerun-failed-jobs`);
   });
 
   it('does not rerun a head a second time', async () => {
@@ -299,14 +333,14 @@ describe('CiFailureDetailsAdapter rerunFailedJobsOnce', () => {
     const boundaries = [
       {
         name: 'runs', list: 'runs', valid: validRuns, posts: false,
-        fields: ['id', 'run_attempt', 'status', 'conclusion', 'head_sha', 'event', 'path', 'repository'],
+        fields: ['id', 'run_attempt', 'status', 'conclusion', 'head_sha', 'event', 'path', 'head_repository', 'base_repository'],
         nullable: ['conclusion'],
         bad: badRuns,
         over: (text: string): Partial<Forge> => ({ runs: answer(text) }),
       },
       {
         name: 'runs after a refused POST', list: 'runs', valid: validAfter, posts: true,
-        fields: ['id', 'run_attempt', 'status', 'conclusion', 'head_sha', 'event', 'path', 'repository'],
+        fields: ['id', 'run_attempt', 'status', 'conclusion', 'head_sha', 'event', 'path', 'head_repository', 'base_repository'],
         nullable: ['conclusion'],
         bad: badRuns,
         over: (text: string): Partial<Forge> => ({ post: null, runAnswers: [answer(JSON.stringify(validRuns)), answer(text)] }),
@@ -398,7 +432,7 @@ describe('CiFailureDetailsAdapter rerunFailedJobsOnce', () => {
   });
 
   it('counts only a pull request run of this head, workflow and repository', async () => {
-    for (const other of [{ head_sha: 'b'.repeat(40) }, { event: 'push' }, { path: '.github/workflows/other.yml' }, { repository: 'fork/r' }]) {
+    for (const other of [{ head_sha: 'b'.repeat(40) }, { event: 'push' }, { path: '.github/workflows/other.yml' }, { head_repository: 'fork/r' }]) {
       const { adapter, forge: state } = forge({ runs: runsAnswer([gateRun(other)]) });
       expect(await adapter.rerunFailedJobsOnce({ headSha: HEAD }), JSON.stringify(other)).toEqual({ outcome: 'not-eligible' });
       expect(state.calls).toHaveLength(2);

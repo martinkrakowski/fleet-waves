@@ -4587,6 +4587,35 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
     expect(harness.fixRequests[0]!.numberedFixes.some((fix) => fix.includes('typescript:S3776'))).toBe(true);
   });
 
+  it('a CI failure records in one fixed code why its wanted rerun was not done, and nothing when none was wanted', async () => {
+    const answers = [
+      ['not-eligible', true, 'ci-rerun-not-eligible'],
+      ['unknown', true, 'ci-rerun-unknown'],
+      ['throws', true, 'ci-rerun-unknown'],
+      ['not-eligible', false, null],
+    ] as const;
+    for (const [answer, ciRerunFailedOnce, detail] of answers) {
+      const { harness } = await spentRoundsHarness(SONAR_ISSUES);
+      Object.assign(harness.deps, {
+        ciRerunFailedOnce,
+        ciFailureDetails: {
+          readHeadCiFailureDetails: async () => SONAR_ISSUES,
+          rerunFailedJobsOnce: async () => {
+            if (answer === 'throws') {
+              throw new Error('forge down');
+            }
+            return { outcome: answer };
+          },
+        },
+      });
+      expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'ci', reasonCode: 'ci-failed' });
+      const results = (await harness.runJournal.listForKey(ciKeyAtRound(2))).filter((entry) => entry.kind === 'result');
+      expect(results.map((entry) => [entry.reasonCode, entry.detail]), `${answer} ${ciRerunFailedOnce}`).toEqual([['ci-failed', detail]]);
+      // The record never changes what the failure leads to: the same fix round is prepared.
+      expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', reasonCode: 'prepared' });
+    }
+  });
+
   it('a second CI failure after the CI-fix round parks ci-failed-no-rounds after reading the details once more', async () => {
     const { harness, detailReads } = await spentRoundsHarness(SONAR_ISSUES);
     // The CI-fix round already ran for an earlier head of this run.

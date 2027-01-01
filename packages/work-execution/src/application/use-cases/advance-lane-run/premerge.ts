@@ -734,7 +734,7 @@ async function resolveCiFailureKey(
  * writes a second one). The write order is result, then the conduct entry
  * of the transition, so a crash between the two leaves the run in
  * `watching-ci` with the result recorded — the decider's `ciFailureRecorded`
- * fact then resumes only the transition.
+ * fact then resumes only the transition. The result's detail names why a wanted rerun was not done, else null.
  */
 export async function recordCiFailure(ctx: AdvanceStepContext,
   record: LaneRunRecord,
@@ -742,7 +742,7 @@ export async function recordCiFailure(ctx: AdvanceStepContext,
   decision: ActDecision | ReconcileDecision,
   request: AdvanceLaneRunRequest,
 ): Promise<AdvanceLaneRunResult> {
-  const resultRefusal = await appendRunResult(ctx, request, decision.key, 'refused', 'ci-failed');
+  const resultRefusal = await appendRunResult(ctx, request, decision.key, 'refused', 'ci-failed', gathered.ciRerunRefusal ?? null);
   if (resultRefusal !== null) {
     return refusedResult(resultRefusal);
   }
