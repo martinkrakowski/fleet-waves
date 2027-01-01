@@ -13,7 +13,8 @@
  *
  * A claim that is not given back stays with the rule until its window passes,
  * and no pass can act on the rule before that. The count `leftClaimed` names
- * the rules this pass leaves that way.
+ * the rules this pass leaves in that state, a rule another worker holds in the
+ * meantime included.
  *
  * Right before the action the claim is renewed by its token. The store does
  * that in one atomic step and only while the rule is pending and this very
@@ -75,7 +76,11 @@ export interface EvaluateStopWhenResult {
   readonly fired: number;
   readonly keptPending: number;
   readonly actionFailures: number;
-  /** The rules this pass leaves claimed: the claim ended in neither a saved fire nor a saved release. */
+  /**
+   * The rules this pass leaves pending and claimed: the claim ended in neither
+   * a saved fire nor a saved release, so no pass can act on the rule before
+   * that claim's window passes.
+   */
   readonly leftClaimed: number;
   readonly skippedNotPending: number;
   readonly rereadUnreadable: number;
@@ -364,7 +369,11 @@ export class EvaluateStopWhenUseCase {
     return { outcome: 'failed' };
   }
 
-  /** A release failure never masks the refused action: the claim expires on its own, and the rule is counted. */
+  /**
+   * A release failure never masks the refused action: the claim expires on its
+   * own, and the rule is counted. Only a refusal that leaves no claim behind is
+   * not counted; a rule another worker holds stays claimed and is counted.
+   */
   private async releaseClaim(
     id: string,
     claimToken: string,
@@ -375,7 +384,7 @@ export class EvaluateStopWhenUseCase {
       if (result.outcome === 'saved') {
         return;
       }
-      if (result.outcome === 'refused' && HANDLED_ELSEWHERE.has(result.reason)) {
+      if (result.outcome === 'refused' && NO_CLAIM_LEFT.has(result.reason)) {
         return;
       }
       counts.leftClaimed += 1;

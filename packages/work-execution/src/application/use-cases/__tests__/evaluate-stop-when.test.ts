@@ -1041,13 +1041,36 @@ describe('EvaluateStopWhenUseCase', () => {
       );
       expect(releaseRefused.result.leftClaimed).toBe(0);
     }
+
+    // A release refused because another worker holds the claim leaves the
+    // rule claimed, so it is counted.
     const releaseOfAnother = await passOverOneRule(
       (repo) => {
         repo.releaseOverride = { outcome: 'refused', reason: 'already-claimed' };
       },
       async () => 'refused',
     );
-    expect(releaseOfAnother.result.leftClaimed).toBe(0);
+    expect(releaseOfAnother.result.leftClaimed).toBe(1);
+  });
+
+  it('counts a rule another worker holds when the release is refused', async () => {
+    // The action was refused and the release with it: another worker holds
+    // the claim, so the rule stays claimed and no pass can act on it before
+    // that claim passes.
+    const repo = new FakeStopWhenRepo();
+    repo.records = [record({ id: 'a', condition: conditionPr(1) })];
+    repo.releaseOverride = { outcome: 'refused', reason: 'already-claimed' };
+
+    const result = await makeUseCase(repo, mergedForge([1]), {
+      drain: async () => 'refused',
+    }).evaluate({ deadlineIso: DEADLINE, maxChecksPerPass: 1 });
+
+    expect(result.leftClaimed).toBe(1);
+    expect(result.fired).toBe(0);
+    expect(result.actionFailures).toBe(1);
+    expect(repo.releaseClaimCalls).toHaveLength(1);
+    expect(repo.records[0].state).toBe('pending');
+    expect(repo.records[0].claimedAtIso).toBe(NOW);
   });
 
   it('counts only the named action answers, and no others, as a dispatched action', async () => {
