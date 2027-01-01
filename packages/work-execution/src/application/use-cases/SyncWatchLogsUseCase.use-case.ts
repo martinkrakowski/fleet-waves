@@ -8,6 +8,13 @@
  * a run: every fault is counted, the position of that run stays where it was,
  * and the next call tries again. Nothing is journalled.
  *
+ * Before each copy the real size of the log is compared with the bytes counted
+ * for it, so the cap always counts what the file holds. After an append without
+ * a known end the size tells how much of the piece arrived: none, and the lane
+ * log is read again; a part, and only the rest is written; all, and the position
+ * moves. Any other size means the log was removed or replaced: it is removed and
+ * copied again from zero.
+ *
  * One call at a time. A call that starts while another has not returned does
  * nothing and says so in `overlapped`; every call returns within its deadline.
  *
@@ -17,7 +24,7 @@
  * `unsettled`, so nothing, a new session included, is started behind a port
  * call that may still take effect. What it does to the state when it settles:
  * - append, `appended`: the position moves past the piece, as if in time;
- * - append, refused or failed: the position stays, the piece is read again;
+ * - append, refused or failed: the position stays, the next call measures the log;
  * - read: the answer is dropped and never written, the position stays;
  * - size or remove: nothing, the next call measures the log again.
  * A port call that never settles keeps its run busy for the life of this
@@ -50,6 +57,7 @@ import type {
 } from '../ports/out/WatchLogSourcePort.out-port.js';
 import type {
   WatchLogAppendResult,
+  WatchLogPiece,
   WatchLogWriterPort,
 } from '../ports/out/WatchLogWriterPort.out-port.js';
 
@@ -63,8 +71,15 @@ const LOG_CAP_BYTES = 2_097_152;
 const CALL_DEADLINE_MS = 3_000;
 /** The budget of one read, in milliseconds. */
 const READ_BUDGET_MS = 2_000;
+const UTF8_ENCODER = new TextEncoder();
 /** The fixed line written in place of a source line that is too long. */
 const DROPPED_SIGN_LINE = `${WATCH_LINE_DROPPED_SIGN}\n`;
+
+/** One append: its bytes and what they stand for. */
+interface Piece {
+  readonly bytes: Uint8Array;
+  readonly copy: PlannedCopy;
+}
 
 /** What is remembered of one run between the calls. */
 interface RunState {
@@ -84,6 +99,10 @@ interface RunState {
   busy: boolean;
   /** The log is known to hold only what this object wrote. */
   ready: boolean;
+  /** The bytes of the log that are behind the position. */
+  size: number;
+  /** The last append while it is not known to be whole; its bytes start at `size`. */
+  unfinished: Piece | null;
 }
 
 type SyncCounters = { -readonly [Key in keyof SyncWatchLogsResult]: number };
@@ -126,6 +145,13 @@ function rewind(state: RunState): void {
   state.offset = 0;
   state.inPem = false;
   state.longLineTail = null;
+}
+
+/** Moves the position past a copy whose bytes are all in the log. */
+function moveTo(state: RunState, copy: PlannedCopy): void {
+  Object.assign(state, copy.next);
+  state.size += state.unfinished?.bytes.length ?? 0;
+  state.unfinished = null;
 }
 
 /**
@@ -218,6 +244,8 @@ export class SyncWatchLogsUseCase implements SyncWatchLogsPort {
       longLineTail: null,
       busy: false,
       ready: false,
+      size: 0,
+      unfinished: null,
     };
     this.states.set(run.runId, state);
     try {
@@ -277,7 +305,10 @@ export class SyncWatchLogsUseCase implements SyncWatchLogsPort {
     operation: Operation,
   ): Promise<void> {
     const { run, state, counters } = operation;
-    if (!state.ready && !(await this.prepareLog(writer, operation))) {
+    const ready = state.ready
+      ? await this.settleLog(writer, operation)
+      : await this.prepareLog(writer, operation);
+    if (!ready) {
       return;
     }
     if (state.sessionId !== run.sessionId) {
@@ -331,6 +362,37 @@ export class SyncWatchLogsUseCase implements SyncWatchLogsPort {
     return state.ready;
   }
 
+  /**
+   * Compares the log with what is known of it and finishes an append that
+   * stopped halfway. True when the lane log may be read.
+   */
+  private async settleLog(writer: WatchLogWriterPort, operation: Operation): Promise<boolean> {
+    const { run, state, counters } = operation;
+    const found = await this.bounded(operation, CALL_DEADLINE_MS, () => writer.size(run.runId));
+    if (found === null) {
+      return false;
+    }
+    if (found.outcome === 'refused') {
+      counters.errors += 1;
+      return false;
+    }
+    const arrived = (found.outcome === 'ok' ? found.size : 0) - state.size;
+    const piece = state.unfinished;
+    const length = piece?.bytes.length ?? 0;
+    if (arrived < 0 || arrived > length) {
+      rewind(state);
+      Object.assign(state, { ready: false, written: 0, size: 0, unfinished: null });
+      return this.prepareLog(writer, operation);
+    }
+    if (piece !== null && arrived > 0) {
+      // When all of it arrived the rest is empty, and the writer confirms just that.
+      await this.appendPiece(writer, operation, piece, piece.bytes.subarray(arrived));
+      return false;
+    }
+    state.unfinished = null;
+    return true;
+  }
+
   /** What to write for one answer; null when there is nothing to write or to move past. */
   private planAnswer({ state, counters }: Operation, answer: WatchLogOkResult): PlannedCopy | null {
     if (answer.reset) {
@@ -380,37 +442,58 @@ export class SyncWatchLogsUseCase implements SyncWatchLogsPort {
     return planWatchLogAppend({ chunk, inPem, written, capBytes: LOG_CAP_BYTES }, this.isProxy);
   }
 
-  /** One append; the position moves only when the writer says it was made, in time or late. */
+  /** Writes one copy, or only moves the position when there is nothing to write. */
   private async writeCopy(
     writer: WatchLogWriterPort,
     operation: Operation,
     copy: PlannedCopy,
   ): Promise<void> {
-    const { run, state, counters } = operation;
-    if (copy.text !== '') {
-      const settle = (result: WatchLogAppendResult): boolean => {
-        const appended = result.outcome === 'appended';
-        if (appended) {
-          Object.assign(state, copy.next);
-        }
-        return appended;
-      };
-      const result = await this.bounded(
-        operation,
-        CALL_DEADLINE_MS,
-        () => writer.append(run.runId, copy.text),
-        settle,
-      );
-      if (result === null) {
-        return;
-      }
-      if (!settle(result)) {
-        counters.errors += 1;
-        return;
-      }
-    } else {
-      Object.assign(state, copy.next);
+    if (copy.text === '') {
+      moveTo(operation.state, copy);
+      this.countCopy(operation.counters, copy);
+      return;
     }
+    const piece = { bytes: UTF8_ENCODER.encode(copy.text), copy };
+    operation.state.unfinished = piece;
+    await this.appendPiece(writer, operation, piece, copy.text);
+  }
+
+  /**
+   * Appends a piece or the rest of it. The position moves only when the writer
+   * says every byte was written, in time or late; until then the piece stays
+   * unfinished and the next call measures the log.
+   */
+  private async appendPiece(
+    writer: WatchLogWriterPort,
+    operation: Operation,
+    piece: Piece,
+    rest: WatchLogPiece,
+  ): Promise<void> {
+    const { run, state, counters } = operation;
+    const settle = (result: WatchLogAppendResult): boolean => {
+      const appended = result.outcome === 'appended';
+      if (appended) {
+        moveTo(state, piece.copy);
+      }
+      return appended;
+    };
+    const result = await this.bounded(
+      operation,
+      CALL_DEADLINE_MS,
+      () => writer.append(run.runId, rest),
+      settle,
+    );
+    if (result === null) {
+      return;
+    }
+    if (!settle(result)) {
+      counters.errors += 1;
+      return;
+    }
+    this.countCopy(counters, piece.copy);
+  }
+
+  private countCopy(counters: SyncCounters, copy: PlannedCopy): void {
     counters.synced += copy.hasLines ? 1 : 0;
     counters.cut += copy.cut ? 1 : 0;
     counters.skippedByCap += copy.cut && copy.text === '' ? 1 : 0;

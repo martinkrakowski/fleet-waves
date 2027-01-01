@@ -25,6 +25,16 @@ const MAX_CHUNK_CHARS = 262_144;
 /** The fixed line appended after the log's byte cap is reached. */
 const CUT_SIGN = '[watch log cut: size limit]';
 
+/**
+ * Control characters other than tab, the Unicode line separators, and the
+ * bidi controls that may reorder displayed text.
+ */
+const UNSAFE_LOG_CHARACTER =
+  /(?!\t)[\p{Cc}\u2028\u2029\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/gu;
+
+/** The one-character replacement for every unsafe log character. */
+const REPLACEMENT_CHARACTER = '\uFFFD';
+
 const INPUT_KEYS: readonly string[] = ['chunk', 'inPem', 'written', 'capBytes'];
 
 /**
@@ -241,6 +251,15 @@ function redactLines(lines: readonly string[], inPem: boolean): RedactedLines {
   return { lines: redacted, dropped, inPem: currentPem };
 }
 
+/**
+ * Replaces each unsafe character with one replacement character. The text is
+ * never shortened at that point, so parts separated by one cannot join and
+ * the writer's character bound still holds.
+ */
+function replaceUnsafeCharacters(line: string): string {
+  return line.replace(UNSAFE_LOG_CHARACTER, REPLACEMENT_CHARACTER);
+}
+
 /** Joins complete lines, with one line feed after every line. */
 function joinLines(lines: readonly string[]): string {
   if (lines.length === 0) {
@@ -324,7 +343,8 @@ export function planWatchLogAppend(input: unknown, isProxy: IsProxy): WatchLogAp
     }
 
     const redacted = redactLines(lines, valid.inPem);
-    const capped = capLines(redacted.lines, valid.written, valid.capBytes);
+    const safeLines = redacted.lines.map(replaceUnsafeCharacters);
+    const capped = capLines(safeLines, valid.written, valid.capBytes);
     return Object.freeze({
       ok: true as const,
       appendText: capped.appendText,
