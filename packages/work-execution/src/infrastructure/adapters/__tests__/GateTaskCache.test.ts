@@ -3,7 +3,7 @@
 // worktree of a clone shares. The real turbo runs in a temporary repository
 // with a linked worktree; the probe is the real script on the real host.
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -20,7 +20,7 @@ import {
   readTaskCacheKeepOut,
   taskCacheKeepOutFolders,
 } from '../GateTaskCache.helper.js';
-import type { CacheRootFacts, GateTaskCacheDecision } from '../GateTaskCache.helper.js';
+import type { CacheRootFacts, GateTaskCacheDecision, TaskCacheKeepOutProfile } from '../GateTaskCache.helper.js';
 import { GatePredicateAdapter } from '../GatePredicateAdapter.adapter.js';
 import type { GatePredicateAdapterOptions } from '../GatePredicateAdapter.adapter.js';
 import type { RunnerForAttemptHostSpec } from '../ConfirmRecordedHost.js';
@@ -49,7 +49,7 @@ const CACHE_ROOT = '/srv/fleet-cache';
 const INSTALLATION_FOLDERS: readonly string[] = [HOME, STATE, CLONE, WORKTREE_ROOT, POOL_ROOT];
 /** The roots that are not a plain absolute folder path. */
 const DIRTY_ROOTS: readonly string[] = [
-  '/srv/ca\tche', '/srv/ca\u001bche', '/srv/ca\nche', '/srv/ca\u0000che',
+  '/srv/ca\tche', '/srv/ca\rche', '/srv/ca\u0085che', '/srv/ca\u001bche', '/srv/ca\nche', '/srv/ca\u0000che',
   '/', '//', '/srv//cache', '/srv/./cache', '/srv/../cache', '/srv/cache/',
 ];
 /** The answer of every git call the scripted host sees. */
@@ -89,10 +89,17 @@ class ScriptedHost implements CommandExecutorPort {
   readonly argvRecords: string[][] = [];
   readonly probeRecords: string[][] = [];
 
+  /** The exit code of every gate command, and the answer of the probe when it is not the usual one. */
+  constructor(
+    private readonly exitCode = 0,
+    private readonly probeAnswer?: () => CommandRunResult,
+  ) {}
+
   async run(argv: readonly string[], _options?: CommandRunOptions): Promise<CommandRunResult> {
     this.argvRecords.push([...argv]);
     if (argv[3] === 'fleet-gate-cache-probe') {
       this.probeRecords.push([...argv]);
+      if (this.probeAnswer !== undefined) return this.probeAnswer();
       // The answer of the probe: the root, the home and state folders, then
       // every folder it was given.
       const answer = [argv[4] ?? '', HOME, STATE, ...argv.slice(5)].join('\n') + '\n';
@@ -101,9 +108,42 @@ class ScriptedHost implements CommandExecutorPort {
     for (const [sub, stdout] of Object.entries(GIT_ANSWERS)) {
       if (argv.includes(sub)) return { exitCode: 0, signal: null, stdout, stderr: '' };
     }
-    return { exitCode: 0, signal: null, stdout: '', stderr: '' };
+    const exitCode = argv.includes('fleet-gate') && argv.includes('yarn') ? this.exitCode : 0;
+    return { exitCode, signal: null, stdout: '', stderr: '' };
   }
 }
+
+/** The environment of the real scripts: nothing of the caller but its path. */
+const scriptEnv = (home: string) => ({ PATH: path.join(home, 'bin') + ':' + (process.env['PATH'] ?? ''), HOME: home });
+
+/** The facts the real probe reads for a root and one folder. */
+function probeFacts(root: string, home: string): CacheRootFacts | null {
+  const argv = ['-c', GATE_TASK_CACHE_PROBE_SCRIPT, 'fleet-gate-cache-probe', root, '/lanes'];
+  return parseCacheProbeFacts(execFileSync('sh', argv, { encoding: 'utf8', env: scriptEnv(home) }), ['/lanes']);
+}
+
+/** The cache variables a command sees under the real script. */
+function cacheVariables(cacheDir: string, home: string): string[] {
+  const argv = ['-c', GATE_TASK_CACHE_SCRIPT, 'fleet-gate-cache', cacheDir, '/usr/bin/env'];
+  const text = execFileSync('sh', argv, { encoding: 'utf8', env: scriptEnv(home) });
+  return text.split('\n').filter((line) => line.startsWith('TURBO_')).sort();
+}
+
+/** Run one assertion with a temporary folder that holds a home and a cache root, removed afterwards. */
+function withCacheRoot(assert: (paths: { fixture: string; home: string; cacheRoot: string }) => void): void {
+  const fixture = realpathSync(mkdtempSync(path.join(tmpdir(), 'gate-cache-root-')));
+  const home = path.join(fixture, 'home');
+  const cacheRoot = path.join(fixture, 'cache-root');
+  try {
+    mkdirSync(home);
+    mkdirSync(cacheRoot, { mode: 0o700 });
+    assert({ fixture, home, cacheRoot });
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+}
+
+const NO_CACHE = ['TURBO_CACHE=local:,remote:'];
 
 const REQUEST: EvaluateGatePredicatesRequest = {
   attemptId: 'attempt-1', worktreePath: WORKTREE, runner: null,
@@ -143,6 +183,17 @@ function commandArgv(host: ScriptedHost, needle: string): string[] {
   return found;
 }
 
+/** The result and the argv of the build of a host that declares a cache root. */
+async function gateBuild(
+  host: ScriptedHost,
+  options: Partial<GatePredicateAdapterOptions> = {},
+  hostSpec: RunnerForAttemptHostSpec = HOST_SPEC_WITH_CACHE,
+) {
+  const result = await makeAdapter(host, options, hostSpec).evaluateGatePredicates(REQUEST);
+  const build = result.outcome === 'evaluated' ? result.results.find(({ kind }) => kind === 'command') : undefined;
+  return { build, argv: commandArgv(host, 'build') };
+}
+
 describe('the task cache of a gate worktree', () => {
   it('refuses every dangerous root with its code', () => {
     for (const row of DANGEROUS_ROWS) {
@@ -165,75 +216,82 @@ describe('the task cache of a gate worktree', () => {
   });
 
   it('refuses a root with a link on the way', () => {
-    const fixture = mkdtempSync(path.join(tmpdir(), 'gate-cache-link-'));
-    try {
-      const real = path.join(fixture, 'real');
+    withCacheRoot(({ fixture, home, cacheRoot }) => {
       const link = path.join(fixture, 'link');
-      mkdirSync(real, { recursive: true });
-      symlinkSync(real, link);
+      symlinkSync(cacheRoot, link);
+      mkdirSync(path.join(cacheRoot, 'cache'), { mode: 0o700 });
       const root = path.join(link, 'cache');
-      mkdirSync(root, { recursive: true });
-      const text = execFileSync('sh', ['-c', GATE_TASK_CACHE_PROBE_SCRIPT, 'fleet-gate-cache-probe', root, '/lanes'], {
-        encoding: 'utf8',
-        env: { PATH: process.env['PATH'] ?? '', HOME: fixture },
-      });
-      const facts = parseCacheProbeFacts(text, ['/lanes']);
-      expect(facts).not.toBeNull();
-      // The host resolved the root through the link, so the written root and
-      // the resolved one differ: the root is not a plain folder.
-      expect(facts?.root).toBe(path.join(real, 'cache'));
-      expect(cacheRootRefusal(root, factsOf(facts?.root ?? null, [HOME, STATE]))).toBe('not-a-plain-folder');
-    } finally {
-      rmSync(fixture, { recursive: true, force: true });
-    }
+      const facts = probeFacts(root, home);
+      // The host resolved the root through the link, so it differs from the written one.
+      expect(facts?.root).toBe(path.join(cacheRoot, 'cache'));
+      expect(cacheRootRefusal(root, facts)).toBe('not-a-plain-folder');
+      expect(cacheRootRefusal(path.join(cacheRoot, 'cache'), probeFacts(path.join(cacheRoot, 'cache'), home))).toBeNull();
+    });
   });
 
-  it('does not use a cache root replaced by a link after the probe', () => {
-    const fixture = mkdtempSync(path.join(tmpdir(), 'gate-cache-replaced-'));
-    try {
-      const cacheRoot = path.join(fixture, 'cache-root');
-      const originalRoot = path.join(fixture, 'cache-root-before');
-      const shared = path.join(fixture, 'shared');
-      const home = path.join(fixture, 'home');
-      mkdirSync(cacheRoot);
-      mkdirSync(shared);
-      mkdirSync(home);
-      const probe = execFileSync(
-        'sh',
-        ['-c', GATE_TASK_CACHE_PROBE_SCRIPT, 'fleet-gate-cache-probe', cacheRoot, '/lanes'],
-        { encoding: 'utf8', env: { PATH: process.env['PATH'] ?? '', HOME: home } },
-      );
-      const facts = parseCacheProbeFacts(probe, ['/lanes']);
-      expect(cacheRootRefusal(cacheRoot, facts)).toBeNull();
+  it('refuses a root that is missing, a file, open to other users or of another user', () => {
+    withCacheRoot(({ fixture, home, cacheRoot }) => {
+      expect(cacheRootRefusal(cacheRoot, probeFacts(cacheRoot, home))).toBeNull();
+      const file = path.join(fixture, 'file');
+      writeFileSync(file, '');
+      for (const root of [path.join(fixture, 'missing'), file]) {
+        expect(cacheRootRefusal(root, probeFacts(root, home)), root).toBe('not-a-plain-folder');
+      }
+      for (const mode of [0o770, 0o702, 0o1777, 0o500]) {
+        chmodSync(cacheRoot, mode);
+        expect(cacheRootRefusal(cacheRoot, probeFacts(cacheRoot, home)), mode.toString(8)).toBe('not-a-plain-folder');
+      }
+      // The caller is another user than the owner of the folder, at the probe and at the command.
+      chmodSync(cacheRoot, 0o700);
+      mkdirSync(path.join(home, 'bin'));
+      writeFileSync(path.join(home, 'bin', 'id'), '#!/bin/sh\necho 4294967294\n', { mode: 0o755 });
+      expect(cacheRootRefusal(cacheRoot, probeFacts(cacheRoot, home))).toBe('not-a-plain-folder');
+      expect(cacheVariables(path.join(cacheRoot, 'w1'), home)).toEqual(NO_CACHE);
+    });
+  });
 
-      // The root was plain when it was probed, but a link replaces it before
-      // the command starts. The command must not create or use a folder below
-      // the link's target.
-      renameSync(cacheRoot, originalRoot);
-      symlinkSync(shared, cacheRoot);
+  it('uses no cache when a link replaces the root or the folder after the probe', () => {
+    withCacheRoot(({ fixture, home, cacheRoot }) => {
       const cacheDir = path.join(cacheRoot, 'w1');
-      const environment = execFileSync(
-        'sh',
-        ['-c', GATE_TASK_CACHE_SCRIPT, 'fleet-gate-cache', cacheDir, '/usr/bin/env'],
-        { encoding: 'utf8', env: { PATH: process.env['PATH'] ?? '', HOME: home } },
-      );
-      const variables = environment.split('\n');
-      expect(variables).not.toContain('TURBO_CACHE_DIR=' + cacheDir);
-      expect(variables).toContain('TURBO_CACHE=local:,remote:');
-      expect(existsSync(path.join(shared, 'w1'))).toBe(false);
-    } finally {
-      rmSync(fixture, { recursive: true, force: true });
+      const foreign = path.join(fixture, 'foreign');
+      mkdirSync(foreign, { mode: 0o700 });
+      expect(cacheRootRefusal(cacheRoot, probeFacts(cacheRoot, home))).toBeNull();
+      // The control: the folder is made, and it is the only cache the command gets.
+      const own = ['TURBO_CACHE=local:rw,remote:', 'TURBO_CACHE_DIR=' + cacheDir];
+      expect(cacheVariables(cacheDir, home)).toEqual(own);
+      expect(statSync(cacheDir).mode & 0o777).toBe(0o700);
+      // The folder itself is a link to another folder, then one to nothing.
+      for (const target of [foreign, path.join(fixture, 'nothing')]) {
+        rmSync(cacheDir, { recursive: true });
+        symlinkSync(target, cacheDir);
+        expect(cacheVariables(cacheDir, home), target).toEqual(NO_CACHE);
+      }
+      expect(existsSync(path.join(fixture, 'nothing'))).toBe(false);
+      // The folder is open to other users.
+      rmSync(cacheDir);
+      mkdirSync(cacheDir);
+      chmodSync(cacheDir, 0o777);
+      expect(cacheVariables(cacheDir, home)).toEqual(NO_CACHE);
+      // The root is a link: nothing is made below its target.
+      renameSync(cacheRoot, cacheRoot + '-before');
+      symlinkSync(foreign, cacheRoot);
+      expect(cacheVariables(cacheDir, home)).toEqual(NO_CACHE);
+      expect(readdirSync(foreign)).toEqual([]);
+    });
+  });
+
+  it('refuses a path with a control character', () => {
+    const read = (home: string, named = '/lanes') =>
+      parseCacheProbeFacts(['/srv/cache', home, '/home/dev/.local/state', '/lanes', ''].join('\n'), [named]);
+    expect(cacheRootRefusal('/srv/cache', read('/home/dev'))).toBeNull();
+    for (const character of ['\r', '\t', '\u0000', '\u001b', '\u007f', '\u0085']) {
+      expect(read('/home/dev' + character), JSON.stringify(character)).toBeNull();
+      expect(read('/home/dev', '/lanes' + character), JSON.stringify(character)).toBeNull();
     }
+    expect(read('/home/dev', 'lanes')).toBeNull();
   });
 
-  it('refuses a probe path with a control character', () => {
-    const hostile = '/home/dev/cache\n/home/dev' + '\r' + '\n/home/dev/.local/state\n/lanes\n';
-    const facts = parseCacheProbeFacts(hostile, ['/lanes']);
-    expect(facts).toBeNull();
-    expect(cacheRootRefusal('/home/dev/cache', facts)).toBe('folders-unknown');
-  });
-
-  it('uses no cache when the folders cannot be read', () => {
+  it('uses no cache when the folders cannot be read', async () => {
     // The probe text is parsed, never interpreted: a count of lines other than
     // the one the probe prints, a line that is neither `-` nor an absolute path
     // and a `-` for a folder all leave the folders unknown.
@@ -252,6 +310,28 @@ describe('the task cache of a gate worktree', () => {
     // More than 64 KiB of answer is refused before it is split.
     const oversized = '/srv/' + 'a'.repeat(CACHE_PROBE_MAX_BYTES) + '\n' + answer;
     expect(parseCacheProbeFacts(oversized, named)).toBeNull();
+    for (const wrong of [null, 42]) expect(parseCacheProbeFacts(wrong as unknown as string, named)).toBeNull();
+    // In the gate: a folder list or a probe without a usable answer, and the command still passes.
+    const answers = (result: Partial<CommandRunResult>) => () => ({ exitCode: 0, signal: null, stdout: '', stderr: '', ...result });
+    const full = [CACHE_ROOT, HOME, STATE, WORKTREE, '/lanes', '/lanes', '/srv/fleet', '/srv/worktrees', ''].join('\n');
+    const rows: [string, ScriptedHost, Partial<GatePredicateAdapterOptions>][] = [
+      ['no list', new ScriptedHost(), { taskCacheKeepOut: async () => null }],
+      ['a list that throws', new ScriptedHost(), { taskCacheKeepOut: async () => { throw new Error('unreadable'); } }],
+      ['a list with no text', new ScriptedHost(), { taskCacheKeepOut: async () => ['/srv/fleet', undefined as unknown as string] }],
+      ['an empty folder', new ScriptedHost(), { taskCacheKeepOut: async () => ['/srv/fleet', ''] }],
+      ['an empty answer', new ScriptedHost(0, answers({})), {}],
+      ['a failed probe', new ScriptedHost(0, answers({ exitCode: 1, stdout: full })), {}],
+      ['a probe that throws', new ScriptedHost(0, () => { throw new Error('no connection'); }), {}],
+    ];
+    for (const [label, host, options] of rows) {
+      const { build, argv } = await gateBuild(host, options);
+      expect(build, label).toMatchObject({ verdict: 'pass', detail: 'exit 0, no task cache: folders-unknown' });
+      expect(argv, label).toContain('TURBO_CACHE=local:,remote:');
+      expect(argv, label).not.toContain('fleet-gate-cache');
+    }
+    const usable = await gateBuild(new ScriptedHost(0, answers({ stdout: full })));
+    expect(usable.build?.detail).toBe('exit 0');
+    expect(usable.argv).toContain('fleet-gate-cache');
     // A refused root answers the words that turn the cache off, never a path.
     const refused: GateTaskCacheDecision = { kind: 'refused', code: 'folders-unknown' };
     expect(gateTaskCachePrefix(['yarn', 'build'], WORKTREE, refused)).toEqual(['/usr/bin/env', 'TURBO_CACHE=local:,remote:']);
@@ -276,41 +356,18 @@ describe('the task cache of a gate worktree', () => {
 });
 
 describe('the keep-out list of the installation', () => {
-  it('names every folder a cache root may not be near', () => {
-    // The list the composition root hands to the gate: the state folder, the
-    // worktree root of every host and, for every clone of every project
-    // profile, the clone folder, the folder that holds it, its worktree root
-    // and its bare path.
-    const folders = taskCacheKeepOutFolders({
-      stateDir: '/srv/state',
-      hosts: {
-        one: { worktreeRoot: '/lanes' },
-        two: { worktreeRoot: '/srv/lanes' },
-        three: { worktreeRoot: undefined },
-      },
-      profiles: [
-        {
-          clones: {
-            main: {
-              path: '/mnt/pool/fleet',
-              worktreeRoot: '/mnt/pool/fleet/worktrees',
-              barePath: '/mnt/pool/fleet.git',
-            },
-          },
-        },
-        { clones: { other: { path: '/srv/other' } } },
-      ],
-    });
-    expect(folders).toEqual([
-      '/srv/state',
-      '/lanes',
-      '/srv/lanes',
-      '/mnt/pool/fleet',
-      '/mnt/pool',
-      '/mnt/pool/fleet/worktrees',
-      '/mnt/pool/fleet.git',
-      '/srv/other',
-      '/srv',
+  const main = { path: '/mnt/pool/fleet', worktreeRoot: '/mnt/pool/fleet-lanes', barePath: '/mnt/bare/fleet.git' };
+  const sources = {
+    stateDir: '/srv/state',
+    hosts: { one: { worktreeRoot: '/lanes' }, two: { worktreeRoot: '/srv/lanes' }, three: { worktreeRoot: undefined } },
+  };
+
+  it('names every folder a cache root may not be near', async () => {
+    const profiles: TaskCacheKeepOutProfile[] = [{ clones: { main } }, { clones: { other: { path: '/opt/other' } } }];
+    expect(await readTaskCacheKeepOut({ ...sources, listProfiles: async () => ({ outcome: 'listed', profiles }) })).toEqual([
+      '/srv/state', '/lanes', '/srv/lanes',
+      '/mnt/pool/fleet', '/mnt/pool', '/mnt/pool/fleet-lanes', '/mnt/bare/fleet.git',
+      '/opt/other', '/opt',
     ]);
   });
 
@@ -320,48 +377,12 @@ describe('the keep-out list of the installation', () => {
     expect(taskCacheKeepOutFolders({ stateDir: undefined, hosts: { one: { worktreeRoot: undefined } }, profiles: [{ clones: {} }] })).toEqual([]);
   });
 
-  it('names the folders of the listed profiles', async () => {
-    const listed = await readTaskCacheKeepOut({
-      stateDir: '/srv/state',
-      hosts: { one: { worktreeRoot: '/lanes' } },
-      listProfiles: async () => ({
-        outcome: 'listed',
-        profiles: [
-          {
-            clones: {
-              main: {
-                path: '/mnt/pool/fleet',
-                worktreeRoot: '/mnt/pool/fleet/worktrees',
-                barePath: '/mnt/pool/fleet.git',
-              },
-            },
-          },
-        ],
-      }),
-    });
-    expect(listed).toEqual([
-      '/srv/state',
-      '/lanes',
-      '/mnt/pool/fleet',
-      '/mnt/pool',
-      '/mnt/pool/fleet/worktrees',
-      '/mnt/pool/fleet.git',
-    ]);
-  });
-
-  it('names no folder when the profiles cannot be listed', async () => {
-    const sources = { stateDir: '/srv/state', hosts: { one: { worktreeRoot: '/lanes' } } };
-    expect(
-      await readTaskCacheKeepOut({ ...sources, listProfiles: async () => ({ outcome: 'refused' }) }),
-    ).toBeNull();
-    expect(
-      await readTaskCacheKeepOut({
-        ...sources,
-        listProfiles: async () => {
-          throw new Error('the profile store is unreadable');
-        },
-      }),
-    ).toBeNull();
+  it('answers that the folders are unknown when the profiles cannot be listed', async () => {
+    const refused = async () => ({ outcome: 'refused' as const });
+    const throwing = async () => { throw new Error('the profile store is unreadable'); };
+    for (const listProfiles of [refused, throwing]) {
+      expect(await readTaskCacheKeepOut({ ...sources, listProfiles })).toBeNull();
+    }
   });
 });
 
@@ -382,7 +403,7 @@ function sharedCacheFiles(fixture: TurboFixture): number {
 
 /** A clone and a linked worktree whose build task passes only while the marker exists. */
 function makeTurboFixture(): TurboFixture {
-  const root = mkdtempSync(path.join(tmpdir(), 'gate-task-cache-'));
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'gate-task-cache-')));
   const repo = path.join(root, 'repo');
   const worktree = path.join(root, 'wt');
   const marker = path.join(root, 'marker');
@@ -472,7 +493,7 @@ describe('the task cache of a gate worktree with the real turbo', () => {
     withTurboFixture((fixture) => {
       // The accepted root is a plain folder, so the script may make the folder
       // of this worktree below it and point turbo at it.
-      mkdirSync(fixture.cacheRoot, { recursive: true });
+      mkdirSync(fixture.cacheRoot, { mode: 0o700 });
       fillSharedCache(fixture);
       const sharedBefore = sharedCacheFiles(fixture);
       expect(sharedBefore).toBeGreaterThan(0);
@@ -504,27 +525,22 @@ describe('the task cache of a gate worktree with the real turbo', () => {
 
   it('takes the second run from the cache of the same worktree', () => {
     withTurboFixture((fixture) => {
-      mkdirSync(fixture.cacheRoot, { recursive: true });
+      mkdirSync(fixture.cacheRoot, { mode: 0o700 });
       fillSharedCache(fixture);
       const sharedBefore = sharedCacheFiles(fixture);
       expect(sharedBefore).toBeGreaterThan(0);
       const accepted = acceptedFor(fixture);
       const prefix = prefixOf(accepted, fixture.worktree);
-      // The first run has no marker, so the task runs again and fails: the
-      // result the clone stored is not taken.
-      const first = runTurbo(fixture.worktree, prefix, fixture.root);
-      expect(first.code).not.toBe(0);
-      expect(cachedTasks(first.stdout)).toBe(0);
-      // With the marker back the task runs and its result is stored in the
-      // folder of this worktree; the third run takes it from there.
+      // The first run passes and stores its result in the folder of this
+      // worktree; the second has no marker and takes it from there.
       writeFileSync(fixture.marker, 'present');
+      const first = runTurbo(fixture.worktree, prefix, fixture.root);
+      expect(first.code).toBe(0);
+      expect(cachedTasks(first.stdout)).toBe(0);
+      rmSync(fixture.marker);
       const second = runTurbo(fixture.worktree, prefix, fixture.root);
       expect(second.code).toBe(0);
-      expect(cachedTasks(second.stdout)).toBe(0);
-      rmSync(fixture.marker);
-      const third = runTurbo(fixture.worktree, prefix, fixture.root);
-      expect(third.code).toBe(0);
-      expect(cachedTasks(third.stdout)).toBe(1);
+      expect(cachedTasks(second.stdout)).toBe(1);
       // The cache every worktree shares did not grow: the result came from
       // the folder of this worktree.
       expect(sharedCacheFiles(fixture)).toBe(sharedBefore);
@@ -561,15 +577,6 @@ describe('the task cache of a gate worktree with the real turbo', () => {
     });
   }, REAL_TURBO_TIMEOUT_MS);
 
-  it('gives the verdict of the command when the root is refused', () => {
-    withTurboFixture((fixture) => {
-      fillSharedCache(fixture);
-      const refused: GateTaskCacheDecision = { kind: 'refused', code: 'not-clean' };
-      const prefix = prefixOf(refused, fixture.worktree);
-      // The command runs in full and its own verdict is the one of the run.
-      runsWithoutCache(fixture, prefix);
-    });
-  }, REAL_TURBO_TIMEOUT_MS);
 });
 
 describe('the gate commands with the task cache', () => {
@@ -594,6 +601,21 @@ describe('the gate commands with the task cache', () => {
     expect(commandArgv(host, 'turbo').includes('fleet-gate-cache')).toBe(true);
     for (const script of ['lint:arch', 'sync:check', 'test:bin', 'test:e2e', 'install']) {
       expect(commandArgv(host, script).includes('fleet-gate-cache'), script).toBe(false);
+    }
+  });
+
+  it('gives the verdict of the command when the root is refused', async () => {
+    const overlapping = { taskCacheKeepOut: async () => [CACHE_ROOT] };
+    for (const [exitCode, verdict, detail] of [
+      [0, 'pass', 'exit 0'],
+      [1, 'fail', 'exit 1'],
+      [137, 'unknown', 'resource exhausted (exit 137, SIGKILL)'],
+      [143, 'unknown', 'resource exhausted (exit 143, SIGTERM)'],
+    ] as const) {
+      const refused = await gateBuild(new ScriptedHost(exitCode), overlapping);
+      expect(refused.build).toMatchObject({ verdict, exitCode, detail: detail + ', no task cache: overlap' });
+      const accepted = await gateBuild(new ScriptedHost(exitCode));
+      expect(accepted.build).toMatchObject({ verdict, exitCode, detail });
     }
   });
 

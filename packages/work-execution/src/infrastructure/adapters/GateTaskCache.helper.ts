@@ -15,6 +15,7 @@
 
 import { dirname } from 'node:path';
 
+import type { GatePredicateResult } from '../../application/ports/out/GatePredicatePort.out-port.js';
 import { invokesPackageScript } from '../../domain/ci-gate-parity.js';
 
 /** The fixed codes of a refused cache root. */
@@ -56,11 +57,11 @@ const MAX_CACHE_ROOT_LENGTH = 4096;
 /** The folder name of a worktree that may be used as a cache folder. */
 const CACHE_FOLDER_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
-/** Whether a path carries a C0 or DEL control character. */
+/** Whether a path carries a C0, DEL or C1 control character. */
 function hasControlCharacter(value: string): boolean {
   for (const character of value) {
     const code = character.codePointAt(0) ?? 0;
-    if (code < 0x20 || code === 0x7f) return true;
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return true;
   }
   return false;
 }
@@ -140,24 +141,30 @@ export function isTurboCacheCommand(commandArgv: readonly string[]): boolean {
 }
 
 /**
+ * Shell functions both scripts share. `own` is true for a folder that belongs
+ * to the caller, is writable and that no other user may write to; `plain` adds
+ * that no link is on the way to it.
+ */
+const FOLDER_CHECKS: readonly string[] = [
+  'own() { [ -d "$1" ] && [ -w "$1" ] && m=$(stat -c "%u %a" -- "$1" 2>/dev/null) && [ "${m% *}" = "$(id -u)" ] && [ $((0${m#* } & 022)) -eq 0 ]; }',
+  'plain() { p=$(realpath -e -- "$1" 2>/dev/null) && [ "$p" = "$1" ] && own "$1"; }',
+];
+
+/**
  * The fixed script a turbo command runs under: it makes the one folder of this
  * worktree when it is absent and points turbo at it, or turns the cache off
- * when that folder cannot be used. The cache root and the folder are resolved
- * again before use, so a link that replaces the root after the probe cannot
- * redirect turbo to another cache. The exit code is the one of the command.
+ * when that folder cannot be used. The root and the folder are checked again
+ * right before use, so a link that replaces one of them after the probe means
+ * no cache. Only the local cache is named, so no remote one is read either.
+ * The exit code is the one of the command.
  */
 export const GATE_TASK_CACHE_SCRIPT = [
-  'd="$1"; r="${d%/*}"; shift',
-  'plain() { p=$(realpath -e -- "$1" 2>/dev/null) || return 1; [ "$p" = "$1" ] && [ -d "$1" ] && [ ! -L "$1" ] && [ -w "$1" ]; }',
-  'if plain "$r"; then',
-  '  if [ ! -d "$d" ]; then mkdir -m 700 "$d" 2>/dev/null || :; fi',
-  '  if plain "$d"; then',
-  '    export TURBO_CACHE_DIR="$d"',
-  '  else',
-  '    export TURBO_CACHE=local:,remote:',
-  '  fi',
-  'else',
-  '  export TURBO_CACHE=local:,remote:',
+  'd="$1"; shift',
+  ...FOLDER_CHECKS,
+  'export TURBO_CACHE=local:,remote:',
+  'if plain "${d%/*}"; then',
+  '  [ -e "$d" ] || [ -L "$d" ] || mkdir -m 700 -- "$d" 2>/dev/null || :',
+  '  if plain "$d"; then export TURBO_CACHE=local:rw,remote: TURBO_CACHE_DIR="$d"; fi',
   'fi',
   'exec "$@"',
 ].join('\n');
@@ -183,14 +190,16 @@ export function gateTaskCachePrefix(
   return ['sh', '-c', GATE_TASK_CACHE_SCRIPT, 'fleet-gate-cache', decision.cacheDir];
 }
 
-/** The text a turbo command's detail carries when it ran without a cache. */
-export function taskCacheDetailSuffix(
+/** The result of a command, its detail naming the code when it ran without a cache. */
+export function withTaskCacheDetail(
+  result: GatePredicateResult,
   commandArgv: readonly string[],
   decision: GateTaskCacheDecision,
-): string {
-  if (decision.kind !== 'refused') return '';
-  if (!isTurboCacheCommand(commandArgv)) return '';
-  return ', no task cache: ' + decision.code;
+): GatePredicateResult {
+  if (decision.kind !== 'refused' || !isTurboCacheCommand(commandArgv)) return result;
+  // A job that still runs has no result yet, and a wait for a gate slot never started the command.
+  if (result.detail === 'gate job still running' || result.cause === 'gate-slot-wait-limit') return result;
+  return { ...result, detail: result.detail + ', no task cache: ' + decision.code };
 }
 
 /** The most probe output the platform reads; a bigger one is refused whole. */
@@ -203,14 +212,15 @@ export const CACHE_PROBE_TIMEOUT_MS = 30_000;
  * The fixed script that reads the cache root and the folders around it on the
  * gate host. It changes nothing: it only resolves the paths it was given and
  * prints one line for each of them. The root is resolved with `realpath -e`
- * and is printed only when it is a writable folder; every other path is
- * resolved with `realpath -m`, and a path that cannot be read is printed as
+ * and is printed only when it is a writable folder of the caller that no other
+ * user may write to; every other path is resolved with `realpath -m`, and a path that cannot be read is printed as
  * `-`.
  */
 export const GATE_TASK_CACHE_PROBE_SCRIPT = [
+  ...FOLDER_CHECKS,
   'root=$1; shift',
   'r=$(realpath -e -- "$root" 2>/dev/null) || r=',
-  'if [ -n "$r" ] && [ -d "$r" ] && [ -w "$r" ]; then printf "%s\\n" "$r"; else printf "%s\\n" "-"; fi',
+  'if [ -n "$r" ] && own "$r"; then printf "%s\\n" "$r"; else printf "%s\\n" "-"; fi',
   'p() { v=$(realpath -m -- "$1" 2>/dev/null) || v=; [ -n "$v" ] || v=-; printf "%s\\n" "$v"; }',
   'p "${HOME:-}"',
   's=${XDG_STATE_HOME:-}',
@@ -230,7 +240,8 @@ function isPlainProbePath(value: string): boolean {
  * cannot be used. The text is parsed, never interpreted: more than 64 KiB of
  * it is refused before it is split, a count of lines other than the one the
  * probe prints is refused, and a line that is neither `-` nor an absolute path
- * without a control character is refused. A `-` is read for the root (a root
+ * without a control character is refused, as is a written folder of that kind.
+ * A `-` is read for the root (a root
  * that is not a plain folder) but never for a folder. Nothing here throws.
  * `written` names the folders the probe was given, in the order they follow
  * the home and state folders.
@@ -239,7 +250,8 @@ export function parseCacheProbeFacts(
   stdout: string,
   written: readonly (string | null)[],
 ): CacheRootFacts | null {
-  if (Buffer.byteLength(stdout, 'utf8') > CACHE_PROBE_MAX_BYTES) return null;
+  if (typeof stdout !== 'string' || Buffer.byteLength(stdout, 'utf8') > CACHE_PROBE_MAX_BYTES) return null;
+  if (!written.every((folder) => folder !== null && isPlainProbePath(folder))) return null;
   const lines = stdout.split('\n');
   if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
   if (lines.length !== written.length + 3) return null;

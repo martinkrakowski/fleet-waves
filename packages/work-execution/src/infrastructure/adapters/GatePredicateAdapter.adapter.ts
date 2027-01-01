@@ -69,7 +69,7 @@ import {
   gateTaskCachePrefix,
   isCleanCacheRoot,
   parseCacheProbeFacts,
-  taskCacheDetailSuffix,
+  withTaskCacheDetail,
   type CacheRootFacts,
   type GateTaskCacheDecision,
 } from './GateTaskCache.helper.js';
@@ -1113,7 +1113,6 @@ function missingGeneratedTypesResult(
   run: CommandRunResult,
   command: GateCommand,
   durationMs: number,
-  taskCache?: GateTaskCacheDecision,
 ): GatePredicateResult {
   const outputTail = boundedRedactedOutputTail(run.stdout, run.stderr);
   return {
@@ -1122,7 +1121,7 @@ function missingGeneratedTypesResult(
     verdict: 'fail',
     exitCode: run.exitCode,
     durationMs,
-    detail: detailForCommand(run, command, undefined, '', taskCache),
+    detail: detailForCommand(run, command, undefined),
     cause: 'missing-generated-types',
     ...(outputTail === undefined ? {} : { outputTail }),
   };
@@ -1342,13 +1341,11 @@ function detailForCommand(
   command: GateCommand,
   coverage: CheckCoverage | undefined,
   worktreePath = '',
-  taskCache?: GateTaskCacheDecision,
 ): string {
   const cache = cacheDetailSuffix(run);
   const exit = exitDetail(run, worktreePath);
-  const noCache = taskCache === undefined ? '' : taskCacheDetailSuffix(command.argv, taskCache);
   if (command.coverage === undefined) {
-    return exit + cache + noCache;
+    return exit + cache;
   }
   if (coverage !== undefined && coverage.ran) {
     return (
@@ -1360,12 +1357,11 @@ function detailForCommand(
       ' (at least ' +
       command.coverage.minUnits +
       ')' +
-      cache +
-      noCache
+      cache
     );
   }
   const reason = coverage !== undefined ? coverage.reason : 'coverage reader returned a malformed value';
-  return exit + ', coverage not read (' + reason + ')' + cache + noCache;
+  return exit + ', coverage not read (' + reason + ')' + cache;
 }
 
 /** A detail that is cut to the bound and withheld whole when it looks like a secret. Never throws. */
@@ -3200,7 +3196,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
           this.runCommand(executor, request.worktreePath, command, index, gateSlot, ciRunState, request.baseCommit, request.candidateHeadSha, request.platformRepository === true, taskCache),
         );
         return run.ok
-          ? run.value
+          ? withTaskCacheDetail(run.value, command.argv, taskCache)
           : unknownResult(name, 'command', 'command did not complete', this.nowMs() - started);
       };
       const wiring = this.receiptReuse;
@@ -3739,8 +3735,8 @@ export class GatePredicateAdapter implements GatePredicatePort {
     if (this.taskCacheKeepOut === undefined) return null;
     try {
       const folders = await this.taskCacheKeepOut();
-      if (folders === null || !Array.isArray(folders)) return null;
-      return folders.filter((folder) => typeof folder === 'string' && folder !== '');
+      // One folder that is no text leaves the whole list unknown; the probe refuses one that is no path.
+      return Array.isArray(folders) && folders.every((folder) => typeof folder === 'string') ? folders : null;
     } catch {
       return null;
     }
@@ -4028,7 +4024,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // source's own error. Host-side state only: command output is never
     // matched for `TS6053` or `.next/types`.
     if (raw === 'fail' && isTypecheckCommand(command) && (await this.nextTypesAbsent(executor, worktreePath))) {
-      return missingGeneratedTypesResult(name, run, command, this.nowMs() - started, taskCache);
+      return missingGeneratedTypesResult(name, run, command, this.nowMs() - started);
     }
     // A command that failed while naming a missing module is the worktree
     // environment's failure, not the command's own verdict — but only when
@@ -4069,7 +4065,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
         verdict,
         exitCode: run.exitCode,
         durationMs: this.nowMs() - started,
-        detail: detailForCommand(run, command, undefined, worktreePath, taskCache),
+        detail: detailForCommand(run, command, undefined, worktreePath),
         ...failing,
         ...(tail === undefined ? {} : { outputTail: tail }),
       };
@@ -4092,7 +4088,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       verdict: coverageVerdict,
       exitCode: run.exitCode,
       durationMs: this.nowMs() - started,
-      detail: detailForCommand(run, command, coverage, worktreePath, taskCache),
+      detail: detailForCommand(run, command, coverage, worktreePath),
       coverage,
       ...(coverageVerdict === 'fail'
         ? failingFileFields(readFailingFiles(run.stdout, run.stderr, worktreePath, command.argv, platformRepository))

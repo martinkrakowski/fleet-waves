@@ -845,9 +845,7 @@ export function composeExecution(input: ComposeExecutionInput) {
         declaredEnvironmentDigest: readGateDeclaredEnvironmentDigest,
       },
       // The folders a gate's task cache root may not be, inside it or around
-      // it: the state folder, the worktree roots and the clone folders. The
-      // list is built by the shared helper, so every folder it names is
-      // pinned by the tests of that helper.
+      // it: the state folder, the worktree roots and the clone folders.
       taskCacheKeepOut: () =>
         readTaskCacheKeepOut({
           stateDir,
