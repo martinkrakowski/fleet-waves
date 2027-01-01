@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -339,7 +339,7 @@ describe('readStrandedWorkOrders', () => {
       writeFileSync(join(stateDir, 'attention-items.json'), '{');
       expect(await inv24()).toMatchObject({ verdict: 'unknown' });
       expect(readFileSync(join(stateDir, 'attention-items.json'), 'utf8')).toBe('{');
-      expect(readdirSync(stateDir).filter((name) => name.startsWith('attention-items.json'))).toEqual(['attention-items.json']);
+      expect(existsSync(join(stateDir, 'quarantine'))).toBe(false);
     } finally {
       rmSync(stateDir, { recursive: true, force: true });
     }
