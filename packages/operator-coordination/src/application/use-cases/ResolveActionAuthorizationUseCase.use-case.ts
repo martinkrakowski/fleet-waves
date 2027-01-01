@@ -53,6 +53,7 @@ import type { CoordinationRequestRepositoryPort } from '../ports/out/Coordinatio
 import { CoordinationRequestRevisionConflictError } from '../ports/out/CoordinationRequestRepositoryPort.out-port.js';
 import type { AttemptFactsReadPort } from '../ports/out/AttemptFactsReadPort.out-port.js';
 import type { DecisionTransportPort } from '../ports/out/DecisionTransportPort.out-port.js';
+import { sameRepositoryRef } from '@fleet/shared';
 
 export interface ResolveActionAuthorizationDependencies {
   readonly requestRepo: CoordinationRequestRepositoryPort;
@@ -764,8 +765,7 @@ export class ResolveActionAuthorizationUseCase implements ResolveActionAuthoriza
       if (
         targetRepo === null ||
         targetPr === null ||
-        mergeGrant.repository.owner !== targetRepo.owner ||
-        mergeGrant.repository.repo !== targetRepo.repo ||
+        !sameRepositoryRef(mergeGrant.repository, targetRepo) ||
         mergeGrant.pullRequestNumber !== targetPr
       ) {
         return blocked(
@@ -903,10 +903,7 @@ export class ResolveActionAuthorizationUseCase implements ResolveActionAuthoriza
     if (refreshed.projectId !== request.projectId.trim()) {
       return blocked('grant-wrong-project');
     }
-    if (
-      shadowGrant.repository.owner !== requestedRepository.owner ||
-      shadowGrant.repository.repo !== requestedRepository.repo
-    ) {
+    if (!sameRepositoryRef(shadowGrant.repository, requestedRepository)) {
       return blocked('grant-wrong-repository');
     }
     // The expiry is measured with the trusted clock alone: a request-supplied
@@ -1406,8 +1403,7 @@ export class ResolveActionAuthorizationUseCase implements ResolveActionAuthoriza
       return false;
     }
     return (
-      record.mergeGrant.repository.owner === targetRepo.owner &&
-      record.mergeGrant.repository.repo === targetRepo.repo &&
+      sameRepositoryRef(record.mergeGrant.repository, targetRepo) &&
       record.mergeGrant.pullRequestNumber === targetPr
     );
   }

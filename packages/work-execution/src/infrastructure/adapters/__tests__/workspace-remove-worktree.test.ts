@@ -33,6 +33,7 @@ import type {
 import { WorkspaceAdapter } from '../WorkspaceAdapter.adapter.js';
 import { AttemptArtifactAdapter } from '../AttemptArtifactAdapter.adapter.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
+import { CLONE_GIT_CONFIG_PINS } from '../GitClonePinning.helper.js';
 
 // The last describe runs real git and shell probes: up to 170 processes in one test, one after the other.
 vi.setConfig({ testTimeout: 30_000 });
@@ -127,12 +128,7 @@ const GIT_READ_PREFIX = [
   'GIT_GRAFT_FILE=/nonexistent/fleet-v2-no-grafts',
   'git',
   '--no-optional-locks',
-  '-c',
-  'core.hooksPath=/dev/null',
-  '-c',
-  'core.fsmonitor=false',
-  '-c',
-  'core.sshCommand=ssh',
+  ...CLONE_GIT_CONFIG_PINS,
   '-c',
   'protocol.allow=never',
 ] as const;
@@ -154,12 +150,7 @@ function pinnedRemove(): string[] {
     'git',
     '-C',
     CLONE,
-    '-c',
-    'core.hooksPath=/dev/null',
-    '-c',
-    'core.fsmonitor=false',
-    '-c',
-    'core.sshCommand=ssh',
+    ...CLONE_GIT_CONFIG_PINS,
     'worktree',
     'remove',
     WORKTREE,

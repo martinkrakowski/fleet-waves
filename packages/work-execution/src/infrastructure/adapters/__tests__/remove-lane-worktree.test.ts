@@ -21,6 +21,7 @@ import type { RemoveLaneWorktreeRequest } from '../../../application/ports/out/W
 import { WorkspaceAdapter } from '../WorkspaceAdapter.adapter.js';
 import { physicalPathArgv } from '../ResolvePhysicalPath.helper.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
+import { CLONE_GIT_CONFIG_PINS } from '../GitClonePinning.helper.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -120,12 +121,7 @@ function pinned(atPath: string, ...args: string[]): string[] {
     'git',
     '-C',
     atPath,
-    '-c',
-    'core.hooksPath=/dev/null',
-    '-c',
-    'core.fsmonitor=false',
-    '-c',
-    'core.sshCommand=ssh',
+    ...CLONE_GIT_CONFIG_PINS,
     ...args,
   ];
 }

@@ -1045,7 +1045,7 @@ baseRef: 'main',
                           path: 'src/widget.ts',
                           line: 12,
                           comments: {
-                            nodes: [{ body: 'Rename this.', author: { __typename: 'User' } }],
+                            nodes: [{ body: 'Rename this.', author: { __typename: 'User' }, authorAssociation: 'OWNER' }],
                           },
                         },
                         {
@@ -1054,7 +1054,7 @@ baseRef: 'main',
                           path: 'src/other.ts',
                           line: null,
                           comments: {
-                            nodes: [{ body: 'Done.', author: { __typename: 'Bot' } }],
+                            nodes: [{ body: 'Done.', author: { __typename: 'Bot' }, authorAssociation: 'OWNER' }],
                           },
                         },
                       ],
