@@ -25,6 +25,8 @@ const MAX_RUNS_PER_CALL = 4;
 const WATCH_LOG_REMOVAL_BUDGET_MS = 1_000;
 /** The deadline of reading one run list from the stores, in milliseconds. */
 const RUN_LIST_DEADLINE_MS = 10_000;
+/** The deadline of reading one run from the stores, in milliseconds. */
+const RUN_READ_DEADLINE_MS = 3_000;
 type CompletedPass = Extract<RunConductorPassResult, { readonly outcome: 'completed' }>;
 type ReapResult = ReapLaneWorktreesResult;
 interface ReadRunsResult {
@@ -294,9 +296,9 @@ export class ConductorWatchLogs {
     if (this.steps.isReading(runId)) return 'missing';
     if (this.steps.readsFull) throw new DeadlineError('too many watch log reads are open');
     try {
-      return await this.steps.read(runId, () => this.lookUp(runId, step));
-    } catch {
-      return 'failed';
+      return await within(this.steps.read(runId, () => this.lookUp(runId, step)), RUN_READ_DEADLINE_MS);
+    } catch (error) {
+      return error instanceof DeadlineError ? 'missing' : 'failed';
     }
   }
   private async lookUp(runId: string, step: number): Promise<ReadRunResult> {
