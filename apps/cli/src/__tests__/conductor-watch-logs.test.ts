@@ -5,6 +5,7 @@ import { loadInstallation, resolveConductorPolicy, type FleetInstallation } from
 import {
   LocalExecutor,
   SyncWatchLogsUseCase,
+  WatchLogWriterAdapter,
   type AttemptRecord,
   type LaneRunRecord,
   type ReapLaneWorktreesRequest,
@@ -14,7 +15,6 @@ import {
   type SyncWatchLogsRequest,
   type SyncWatchLogsResult,
   type WatchLogSourcePort,
-  type WatchLogWriterPort,
 } from '@fleet/work-execution';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
@@ -509,11 +509,9 @@ describe('conductor watch logs', () => {
       },
       sizeOf: async () => ({ outcome: 'none' }),
     };
-    const writer: WatchLogWriterPort = {
-      append: vi.fn(async () => ({ outcome: 'appended' as const, bytes: 5 })),
-      size: vi.fn(async () => ({ outcome: 'absent' as const })),
-      removeForRun: vi.fn(async () => ({ outcome: 'absent' as const })),
-    };
+    // Real files: an offset is kept only while the log still holds what was written.
+    const rootDir = join(mkdtempSync(join(tmpdir(), 'fleet-watch-logs-offsets-')), 'watch-logs');
+    const writer = new WatchLogWriterAdapter({ rootDir });
     let missing = false;
     const runtime = runtimeWith({
       get: vi.fn(async () => missing ? null : runRecord(RUN_IDS[0]!)),
@@ -529,6 +527,7 @@ describe('conductor watch logs', () => {
     controller.start(passOf([RUN_IDS[0]!]));
     await controller.whenIdle();
     expect(offsets).toEqual([0, 5]);
+    expect(readFileSync(join(rootDir, `${RUN_IDS[0]!}.log`), 'utf8')).toBe('line\nline\n');
     expect(JSON.parse(lines[1]!)).toMatchObject({ watchLogs: { missing: 1, errors: 0 } });
 
     const attemptSync = { syncWatchLogs: vi.fn(async () => counters()) };
