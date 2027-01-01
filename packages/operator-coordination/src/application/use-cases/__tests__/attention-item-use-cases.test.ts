@@ -534,6 +534,24 @@ describe('ClearAttentionItemUseCase', () => {
     expect(await repo.list()).toHaveLength(1);
   });
 
+  it('resolves by key only at the expected revision, so an item raised again since stays open', async () => {
+    const repo = new AttentionItemRepositoryAdapter();
+    const record = new RecordAttentionItemUseCase({ itemRepo: repo, clock: clock(), ids: ids() });
+    const uc = new ClearAttentionItemUseCase({ itemRepo: repo, clock: clock(LATER_ISO) });
+    const { projectId, kind, subject } = RAISE_BODY;
+    const resolveAt = (expectedRevision: unknown) =>
+      uc.clearAttentionItem({ action: 'resolve', projectId, kind, subject, reason: 'resolved', expectedRevision }, 'machine', 'conductor');
+    await record.recordAttentionItem(RAISE_BODY, 'conductor');
+    await record.recordAttentionItem(RAISE_BODY, 'conductor');
+
+    expect(await resolveAt(1)).toMatchObject({ outcome: 'refused', code: 'stale-revision' });
+    for (const malformed of ['2', 1.5, null]) {
+      expect(await resolveAt(malformed)).toMatchObject({ outcome: 'refused', code: 'request' });
+    }
+    expect(await repo.list({ state: 'open' })).toMatchObject([{ revision: 2 }]);
+    expect(await resolveAt(2)).toMatchObject({ outcome: 'cleared', items: [{ revision: 3 }] });
+  });
+
   it('clears every open item of a merged work order, and again is unchanged with an empty list', async () => {
     const repo = new AttentionItemRepositoryAdapter();
     const uc = new ClearAttentionItemUseCase({ itemRepo: repo, clock: clock(NOW_ISO) });
