@@ -15,6 +15,11 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { GatePredicateAdapter } from '../GatePredicateAdapter.adapter.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
+import { simpleDeterministicHexDigest } from '../../../application/use-cases/PrepareBriefPackageUseCase.use-case.js';
+import { RequestAttemptAcceptanceUseCase } from '../../../application/use-cases/RequestAttemptAcceptanceUseCase.use-case.js';
+import type { RequestAttemptAcceptanceDependencies } from '../../../application/use-cases/RequestAttemptAcceptanceUseCase.use-case.js';
+import type { EvaluateAttemptGateResult } from '../../../application/ports/in/EvaluateAttemptGatePort.in-port.js';
+import type { ActionJournalEntryRecord } from '../../../domain/execution-records.js';
 import type { GateCommand } from '../../../domain/value-objects/AcceptanceSpec.vo.js';
 import type {
   CommandExecutorPort,
@@ -22,6 +27,7 @@ import type {
   CommandRunResult,
 } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import type {
+  EvaluateGatePredicatesRequest,
   EvaluateGatePredicatesResult,
   GatePredicateResult,
 } from '../../../application/ports/out/GatePredicatePort.out-port.js';
@@ -171,6 +177,55 @@ describe('the gate command that named a test file and ran none', { timeout: 30_0
   ): Promise<readonly GatePredicateResult[]> =>
     evaluateCommands(commands.map((argv) => ({ argv })));
 
+  /** One gate run through the acceptance use case: its verdict, and the results it was read from. */
+  const evaluateGate = async (
+    commands: readonly (readonly string[])[],
+  ): Promise<{ readonly gate: EvaluateAttemptGateResult; readonly results: readonly GatePredicateResult[] }> => {
+    const prose = '# Brief\n';
+    const manifest = JSON.stringify({
+      baseCommit,
+      allowedPathPrefixes: ['packages'],
+      acceptanceSpec: { commitRequired: true, diffCheck: true, commands: commands.map((argv) => ({ argv })) },
+    });
+    const attempt = {
+      id: 'attempt-1',
+      workOrderId: 'wo-1',
+      worktreePath: repo,
+      baseCommit,
+      state: 'collected',
+      outcome: 'done',
+      briefDigest: simpleDeterministicHexDigest(prose + '\n' + manifest),
+      briefPackagePath: '.lane/brief.md',
+      sessionId: 'session-1',
+      artifacts: { headCommit: head, commitsSinceBase: [head], collectedArtifactPaths: [], notes: 'present' },
+      runner: null,
+    };
+    const adapter = new GatePredicateAdapter({
+      executorForRecordedHost: () => ({ ok: true, executor: host }),
+      laneDiffCheckFor: () => ({ checkLaneDiff: async () => ({ outcome: 'clean' }) }),
+    });
+    let results: readonly GatePredicateResult[] = [];
+    const entries: ActionJournalEntryRecord[] = [];
+    const useCase = new RequestAttemptAcceptanceUseCase({
+      attemptRepo: { findAttemptById: async () => attempt },
+      workOrderRepo: { findWorkOrderById: async () => null },
+      artifactPort: { readBriefFile: async () => prose, readBriefManifest: async () => manifest },
+      gatePredicates: {
+        evaluateGatePredicates: async (request: EvaluateGatePredicatesRequest) => {
+          const evaluated = await adapter.evaluateGatePredicates(request);
+          results = evaluated.outcome === 'evaluated' ? evaluated.results : [];
+          return evaluated;
+        },
+      },
+      journal: {
+        appendJournalEntry: async (entry: ActionJournalEntryRecord) => void entries.push(entry),
+        listJournalEntriesForAttempt: async () => entries,
+      },
+    } as unknown as RequestAttemptAcceptanceDependencies);
+    const gate = await useCase.evaluateAttemptGate({ attemptId: 'attempt-1', candidateHeadSha: head });
+    return { gate, results };
+  };
+
   beforeEach(() => {
     base = mkdtempSync(join(tmpdir(), 'gate-named-test-'));
     repo = join(base, 'repo');
@@ -198,7 +253,7 @@ describe('the gate command that named a test file and ran none', { timeout: 30_0
     write('packages/demo/src/other.test.ts', TEST_FILE);
     baseCommit = commit('base');
     head = commit('candidate');
-    const results = await evaluate([NAMED_COMMAND, WHOLE_COMMAND]);
+    const { gate, results } = await evaluateGate([NAMED_COMMAND, WHOLE_COMMAND]);
     const command = results[2];
     expect(command?.verdict).toBe('fail');
     expect(command?.detail).toBe('exit 0, no test ran: no test file matches src/missing.test.ts');
@@ -206,6 +261,11 @@ describe('the gate command that named a test file and ran none', { timeout: 30_0
     expect(command?.outputTail).toContain('No test files found, exiting with code 0');
     // The gate ends at the first failure: the next command never ran.
     expect(results[3]?.verdict).toBe('skipped');
+    expect(gate.verdict).toBe('failed');
+    expect(gate).toHaveProperty(
+      'reason',
+      expect.stringContaining('exit 0, no test ran: no test file matches src/missing.test.ts'),
+    );
   });
 
   it('does not apply a command whose named test file was deleted by the change', async () => {
@@ -301,18 +361,38 @@ describe('the gate command that named a test file and ran none', { timeout: 30_0
     baseCommit = commit('base');
     unlinkSync(join(repo, 'packages', 'demo', 'src', 'missing.test.ts'));
     head = commit('candidate');
-    const results = await evaluate([NAMED_COMMAND, WHOLE_COMMAND]);
+    const { gate, results } = await evaluateGate([NAMED_COMMAND, WHOLE_COMMAND]);
     expect(results[2]?.verdict).toBe('not-applicable');
-    // The command after it ran and passed: every result is a pass or does not
-    // apply, which is what the acceptance use case reads as a passed gate.
     expect(results[3]?.verdict).toBe('pass');
     expect(results[3]?.detail).toBe('exit 0');
+    expect(gate.verdict).toBe('passed');
   });
 
   it('answers unknown when the deleted files cannot be read', async () => {
     baseCommit = commit('base');
     head = commit('candidate');
     host.unreadableChange = true;
+    const results = await evaluate([NAMED_COMMAND]);
+    expect(results[2]?.verdict).toBe('unknown');
+    expect(results[2]?.detail).toBe('exit 0, no test ran: the changed files could not be read');
+  });
+
+  it.each([
+    ['is malformed', '{'],
+    ['has no string name', '{"name":1}'],
+    ['is missing', null],
+  ])('answers unknown when the package.json of the candidate %s', async (_case, text) => {
+    write('packages/demo/src/missing.test.ts', TEST_FILE);
+    baseCommit = commit('base');
+    unlinkSync(join(repo, 'packages', 'demo', 'src', 'missing.test.ts'));
+    // The folder stays in the worktree, so the command still runs there.
+    write('packages/demo/src/kept.ts', 'export {};\n');
+    if (text === null) {
+      unlinkSync(join(repo, 'packages', 'demo', 'package.json'));
+    } else {
+      write('packages/demo/package.json', text);
+    }
+    head = commit('candidate');
     const results = await evaluate([NAMED_COMMAND]);
     expect(results[2]?.verdict).toBe('unknown');
     expect(results[2]?.detail).toBe('exit 0, no test ran: the changed files could not be read');

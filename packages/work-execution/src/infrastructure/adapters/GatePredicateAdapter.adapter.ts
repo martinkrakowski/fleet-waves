@@ -4121,6 +4121,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     try {
       run = await this.runGit(executor, worktreePath, [
         'show',
+        '--no-show-signature',
         candidateHeadSha + ':' + folder + '/package.json',
       ]);
     } catch {
