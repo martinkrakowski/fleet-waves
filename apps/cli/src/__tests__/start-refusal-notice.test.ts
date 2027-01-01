@@ -129,4 +129,35 @@ describe('noteStartRefusal', () => {
       expect(await shown(id)).toContain('open: The start of this work order was refused for its brief: brief-rejected. ');
     }
   });
+
+  it('records a malformed list of expected artifacts and leaves the open notice open', async () => {
+    await raise('wo-list', 'proj-1');
+    expect(await note('wo-list', { expectedArtifacts: ['../escape'] }, incomplete('brief-rejected: a detail'))).toBe('done');
+    expect(await shown('wo-list')).toContain(
+      'open: The start of this work order was refused for its brief: brief-rejected: expectedArtifacts entry is not a valid worktree-relative path: ../escape. ',
+    );
+    await raise('wo-absolute', 'proj-1');
+    expect(await note('wo-absolute', { expectedArtifacts: ['/etc/a'] }, incomplete('brief-rejected: a detail'))).toBe('done');
+    expect(await shown('wo-absolute')).toContain('open: The start of this work order was refused for its brief: brief-rejected. ');
+    expect(await shown('wo-absolute')).not.toContain('/etc/a');
+  });
+
+  it('names only the code for a file address, a path in brackets and a path from the home folder', async () => {
+    for (const [id, key] of [['wo-file', 'file:///home/op/x'], ['wo-bracket', '[/etc/hosts]'], ['wo-home', '~/work/x']] as const) {
+      const over = { acceptanceChecks: undefined, acceptanceSpec: { ...GOOD.acceptanceSpec, [key]: true } };
+      expect(await note(id, over, incomplete('brief-rejected: a detail'))).toBe('done');
+      expect(await shown(id)).toContain('open: The start of this work order was refused for its brief: brief-rejected. ');
+      expect(await shown(id)).not.toContain(key);
+    }
+  });
+
+  it('keeps the full reason for a path inside the repository and for a web address', async () => {
+    for (const [id, key] of [['wo-repo', 'packages/a/b.ts'], ['wo-web', 'https://example.com/a']] as const) {
+      const over = { acceptanceChecks: undefined, acceptanceSpec: { ...GOOD.acceptanceSpec, [key]: true } };
+      expect(await note(id, over, incomplete('brief-rejected: a detail'))).toBe('done');
+      expect(await shown(id)).toContain(
+        `open: The start of this work order was refused for its brief: brief-rejected: AcceptanceSpec has an unknown key: ${key}. `,
+      );
+    }
+  });
 });

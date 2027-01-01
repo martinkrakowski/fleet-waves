@@ -582,6 +582,42 @@ function validatePathsAndSpec(
 }
 
 /**
+ * The text of an expected artifact entry: the entry's own text, or `an object`
+ * for an entry that is an object. A brief parsed from JSON can hold an object
+ * whose `toString` is not a function, and `String(entry)` throws on such an
+ * entry, so an object is named by its kind and never by its text.
+ */
+function expectedArtifactText(artifact: unknown): string {
+  return typeof artifact === 'object' && artifact !== null ? 'an object' : String(artifact);
+}
+
+/**
+ * The expected artifacts of a brief: the paths the frozen package promises to
+ * leave in the worktree. A list that is not an array, a hole in the list, an
+ * entry that is not a string and an entry that escapes the worktree or names
+ * an absolute path are refused, each with the reason the prepare gives. The
+ * check never throws and never answers "valid" for what it cannot read: an
+ * entry it cannot turn into text is named by its kind.
+ */
+function expectedArtifactsError(
+  request: PrepareBriefPackageUseCaseRequest,
+  forPreview = false,
+): string | null {
+  if (!Array.isArray(request.expectedArtifacts)) {
+    return 'expectedArtifacts must be an array of strings';
+  }
+  for (const artifact of request.expectedArtifacts) {
+    const refusedReason = validateWorktreeRelativePath(artifact);
+    if (refusedReason !== null) {
+      return forPreview
+        ? 'an expected artifact path is invalid'
+        : `expectedArtifacts entry is not a valid worktree-relative path: ${expectedArtifactText(artifact)}`;
+    }
+  }
+  return null;
+}
+
+/**
  * The worktree path names where the frozen package lands. It is required and
  * never defaulted to the process's current directory; the request wins over
  * the composition root, and both must be a non-empty absolute path that is
@@ -604,18 +640,9 @@ function validatePlacement(
       reason: 'worktreePath must be an absolute path that is not the filesystem root',
     };
   }
-  if (!Array.isArray(request.expectedArtifacts)) {
-    return { reason: 'expectedArtifacts must be an array of strings' };
-  }
-  for (const artifact of request.expectedArtifacts) {
-    const refusedReason = validateWorktreeRelativePath(artifact);
-    if (refusedReason !== null) {
-      return {
-        reason: forPreview
-          ? 'an expected artifact path is invalid'
-          : `expectedArtifacts entry is not a valid worktree-relative path: ${String(artifact)}`,
-      };
-    }
+  const artifactsError = expectedArtifactsError(request, forPreview);
+  if (artifactsError !== null) {
+    return { reason: artifactsError };
   }
   return { worktreePath };
 }
@@ -693,17 +720,18 @@ function validateReviewerAndPlan(
  * worktree, no file read, no authoring call — run before a start reserves
  * capacity. It replays, in `build`'s order, `validateBriefFields` (without
  * the `baseCommit` requirement: the worktree's tip is unknown before the
- * reservation), `validateFrozenInputs`, `validatePathsAndSpec` and
- * `validateReviewerAndPlan`; `validatePlacement` (`worktreePath`,
- * `expectedArtifacts`) is skipped because the start supplies the worktree
- * path from its reservation. The reasons are byte-identical to the ones
- * `prepareBriefPackage` returns for the same request, so a start refusal
- * reads exactly like the brief refusal it would have become.
+ * reservation), `validateFrozenInputs`, `validatePathsAndSpec`, the expected
+ * artifacts of the request and `validateReviewerAndPlan`; only the
+ * `worktreePath` part of `validatePlacement` is left out, because the start
+ * supplies the worktree path from its reservation. The reasons are
+ * byte-identical to the ones `prepareBriefPackage` returns for the same
+ * request, so a start refusal reads exactly like the brief refusal it would
+ * have become.
  *
  * Pure: no I/O, no port calls, no mutation of the request. Cost bound: one
  * pass over a bounded set of own properties per check (field list, prefix
- * array, decision and reference arrays), each string comparison length-
- * bounded by the same constants prepare uses; `AcceptanceSpec.create`,
+ * array, artifact list, decision and reference arrays), each string comparison
+ * length-bounded by the same constants prepare uses; `AcceptanceSpec.create`,
  * `SeatPlan.create` and `snapshotPlainDataRecord` read own descriptors only
  * and never invoke getters. A request that is not a non-null, non-array
  * object is refused (`request must be an object`), as is `null`,
@@ -736,6 +764,13 @@ export function validateStaticBriefRequest(
       reason: pathsCheck.reason,
       ...(pathsCheck.reasonClass !== undefined ? { reasonClass: pathsCheck.reasonClass } : {}),
     };
+  }
+  // The expected artifacts belong to the brief, not to the reservation, so
+  // they are judged here as well: `build` judges them in the same place, and
+  // a brief with two faults gets the same reason from both.
+  const artifactsError = expectedArtifactsError(request);
+  if (artifactsError !== null) {
+    return { ok: false, reason: artifactsError };
   }
   const reviewerCheck = validateReviewerAndPlan(request);
   if ('reason' in reviewerCheck) {
