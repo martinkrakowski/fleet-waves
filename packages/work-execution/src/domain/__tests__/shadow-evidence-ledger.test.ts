@@ -11,6 +11,7 @@ import {
   readShadowLedger,
   SHADOW_LEDGER_MAX_DAYS,
   type ShadowCriterionVerdict,
+  type ShadowDayStreak,
   type ShadowLedger,
   type ShadowVerdictsInput,
 } from '../shadow-evidence-ledger.js';
@@ -880,6 +881,200 @@ describe('shadow evidence ledger (SH1)', () => {
     it('(i) an old ledger day carrying a legacy S13 entry composes and reads with S13 stripped', () => {
       const ledger = buildLedger([dayInput(D3, 20, { ...allPassVerdicts(), S13: passVerdict() })]);
       expect(feed(ledger)).toEqual({ ok: true });
+    });
+  });
+
+  describe('day streak counts (CUTDAYS-2)', () => {
+    const STREAK: ShadowDayStreak = {
+      clean: true,
+      versionKey: RELEASE_SHA,
+      countedRuns: 10,
+      countedTier2: 3,
+      s4AgreeingHeads: 5,
+      s6Tier1Runs: 2,
+      s6Tier2Runs: 1,
+    };
+
+    function dayWithStreak(day: string, merges: number | undefined, streak: unknown): Record<string, unknown> {
+      return { day, releaseSha: RELEASE_SHA, mergesCompared: merges, verdicts: allPassVerdicts(), streak };
+    }
+
+    function ledgerWithDayStreak(streak: unknown): unknown {
+      return { schemaVersion: 1, revision: 1, days: [dayWithStreak(D1, 7, streak)] };
+    }
+
+    it('stores the counts of a day, reads them back and treats an equal second write as no change', () => {
+      const first = recordShadowVerdicts(null, { ...dayInput(D1, 7), streak: STREAK });
+      if (!first.ok) {
+        throw new Error(`expected ok, got ${first.reason}`);
+      }
+      expect(first.changed).toBe(true);
+      expect(first.ledger.revision).toBe(1);
+      const stored = first.ledger.days[0];
+      expect(stored.streak).toEqual(STREAK);
+      expect(stored.streak).not.toBe(STREAK);
+
+      const read = readShadowLedger(JSON.parse(JSON.stringify(first.ledger)));
+      expect(read).toEqual({ ok: true, ledger: first.ledger });
+
+      const again = recordShadowVerdicts(first.ledger, { ...dayInput(D1, 7), streak: { ...STREAK } });
+      expect(again).toEqual({ ok: true, ledger: { ...first.ledger, revision: first.ledger.revision }, changed: false });
+
+      const next = recordShadowVerdicts(first.ledger, { ...dayInput(D2, 7) });
+      if (!next.ok) {
+        throw new Error(`expected ok, got ${next.reason}`);
+      }
+      expect(next.ledger.days[0].streak).toEqual(STREAK);
+
+      const withCounts = buildLedger([{ ...dayInput(D3, 20), streak: STREAK } as ShadowVerdictsInput]);
+      const withoutCounts = buildLedger([dayInput(D3, 20)]);
+      const composedWithCounts = composeCutoverShadowEvidence(withCounts, NOW, { requireSingleRelease: false });
+      const composedWithoutCounts = composeCutoverShadowEvidence(withoutCounts, NOW, { requireSingleRelease: false });
+      expect(composedWithCounts).toEqual(composedWithoutCounts);
+      if (composedWithCounts.status === 'ok') {
+        expect(Object.hasOwn(composedWithCounts.evidence.days[0], 'streak')).toBe(false);
+      }
+    });
+
+    it('adds counts to a day that was recorded without them', () => {
+      const first = recordShadowVerdicts(null, dayInput(D1, 7));
+      if (!first.ok) {
+        throw new Error(`expected ok, got ${first.reason}`);
+      }
+      const beforeVerdicts = JSON.stringify(first.ledger.days[0].verdicts);
+      const second = recordShadowVerdicts(first.ledger, { ...dayInput(D1, 7), streak: STREAK });
+      if (!second.ok) {
+        throw new Error(`expected ok, got ${second.reason}`);
+      }
+      expect(second.changed).toBe(true);
+      expect(second.ledger.revision).toBe(first.ledger.revision + 1);
+      expect(JSON.stringify(second.ledger.days[0].verdicts)).toBe(beforeVerdicts);
+      expect(second.ledger.days[0].streak).toEqual(STREAK);
+    });
+
+    it('refuses other counts for a day that has counts', () => {
+      const base = buildLedger([{ ...dayInput(D1, 7), streak: STREAK } as ShadowVerdictsInput]);
+      const variants: ShadowDayStreak[] = [
+        { ...STREAK, clean: false },
+        { ...STREAK, versionKey: OTHER_RELEASE_SHA },
+        { ...STREAK, versionKey: null },
+        { ...STREAK, countedRuns: 11 },
+        { ...STREAK, countedTier2: 4 },
+        { ...STREAK, s4AgreeingHeads: 6 },
+        { ...STREAK, s6Tier1Runs: 3 },
+        { ...STREAK, s6Tier2Runs: 2 },
+      ];
+      for (const variant of variants) {
+        expect(recordShadowVerdicts(base, { ...dayInput(D1, 7), streak: variant })).toEqual({
+          ok: false,
+          reason: 'verdict-conflict',
+        });
+      }
+    });
+
+    it('refuses malformed counts in the input and in the stored ledger', () => {
+      const bad: unknown[] = [
+        null,
+        undefined,
+        [],
+        { 0: STREAK.clean, length: 1 },
+        {},
+        { ...STREAK, extra: 1 },
+        { clean: true, versionKey: RELEASE_SHA, countedRuns: 10, countedTier2: 3, s4AgreeingHeads: 5, s6Tier1Runs: 2 },
+        { ...STREAK, ['__proto__']: 1 },
+        { ...STREAK, clean: 'true' },
+        { ...STREAK, versionKey: 'not-a-sha' },
+        { ...STREAK, countedRuns: -1 },
+        { ...STREAK, countedRuns: 1.5 },
+        { ...STREAK, countedRuns: 10_001 },
+        { ...STREAK, countedRuns: 1, countedTier2: 2 },
+      ];
+      for (const streak of bad) {
+        expect(recordShadowVerdicts(null, { ...dayInput(D1, 7), streak })).toEqual({
+          ok: false,
+          reason: 'invalid-input',
+        });
+        expect(readShadowLedger(ledgerWithDayStreak(streak))).toEqual({
+          ok: false,
+          reason: 'invalid-ledger',
+        });
+      }
+    });
+
+    it('refuses a clean day whose verdicts are missing or failed', () => {
+      const cleanStreak: ShadowDayStreak = { ...STREAK, clean: true };
+      const criteria = ['S1', 'S2', 'S3', 'S5', 'S7', 'S8', 'S9', 'S10', 'S11', 'S12'] as const;
+      for (const criterion of criteria) {
+        const missing = verdictsMissing(criterion);
+        const failed = { ...allPassVerdicts(), [criterion]: passVerdict({ verdict: 'fail', reason: 'bad' }) };
+        for (const verdicts of [missing, failed]) {
+          const mergesCompared = criterion === 'S1' ? undefined : 7;
+          const input = { day: D1, releaseSha: RELEASE_SHA, mergesCompared, verdicts, streak: cleanStreak };
+
+          // appendDay / new day (invalid-input)
+          expect(recordShadowVerdicts(null, input)).toEqual({ ok: false, reason: 'invalid-input' });
+
+          // readDayRecord / stored ledger (invalid-ledger)
+          const storedDay: Record<string, unknown> = {
+            day: D1,
+            releaseSha: RELEASE_SHA,
+            mergesCompared: criterion === 'S1' ? null : 7,
+            verdicts,
+            streak: cleanStreak,
+          };
+          expect(readShadowLedger({ schemaVersion: 1, revision: 1, days: [storedDay] })).toEqual({
+            ok: false,
+            reason: 'invalid-ledger',
+          });
+
+          // mergeIntoDay over the merged verdicts (verdict-conflict)
+          const base = buildLedger([{ ...dayInput(D1, mergesCompared), verdicts: verdictsMissing(criterion) } as ShadowVerdictsInput]);
+          const mergeResult = recordShadowVerdicts(base, input);
+          expect(mergeResult).toEqual({ ok: false, reason: 'verdict-conflict' });
+
+          // the same day with clean: false is stored
+          const dirtyStreak: ShadowDayStreak = { ...STREAK, clean: false };
+          const dirtyInput = { ...input, streak: dirtyStreak };
+          const storedDirty = recordShadowVerdicts(null, dirtyInput);
+          expect(storedDirty.ok).toBe(true);
+        }
+      }
+
+      const s4s6Failed = {
+        ...allPassVerdicts(),
+        S4: passVerdict({ verdict: 'fail', reason: 'drift' }),
+        S6: passVerdict({ verdict: 'fail', reason: 'gate' }),
+      };
+      const ok = recordShadowVerdicts(null, { ...dayInput(D1, 7, s4s6Failed), streak: { ...STREAK, clean: true } });
+      expect(ok.ok).toBe(true);
+      if (ok.ok) {
+        expect(ok.ledger.days[0].streak?.clean).toBe(true);
+      }
+    });
+
+    it('keeps stored counts when the day is recorded again without them', () => {
+      const base = buildLedger([{ ...dayInput(D1, 7), streak: STREAK } as ShadowVerdictsInput]);
+      const again = recordShadowVerdicts(base, dayInput(D1, 7));
+      expect(again).toEqual({ ok: true, ledger: { ...base, revision: base.revision }, changed: false });
+      if (again.ok) {
+        expect(again.ledger.days[0].streak).toEqual(STREAK);
+      }
+    });
+
+    it('writes no counts key when none are given', () => {
+      const result = recordShadowVerdicts(null, dayInput(D1, 7));
+      if (!result.ok) {
+        throw new Error(`expected ok, got ${result.reason}`);
+      }
+      expect(Object.hasOwn(result.ledger.days[0], 'streak')).toBe(false);
+      const read = readShadowLedger(JSON.parse(JSON.stringify(result.ledger)));
+      if (!read.ok) {
+        throw new Error(`expected ok, got ${read.reason}`);
+      }
+      expect(Object.hasOwn(read.ledger.days[0], 'streak')).toBe(false);
+
+      const todayStyle = buildLedger([dayInput(D1, 7)]);
+      expect(JSON.stringify(result.ledger)).toBe(JSON.stringify(todayStyle));
     });
   });
 });
