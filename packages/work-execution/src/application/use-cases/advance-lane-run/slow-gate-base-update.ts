@@ -1,0 +1,372 @@
+/**
+ * The accept's base update. When the slow checks failed only in test files that fail on the base as well, the one
+ * granted repeat moves the unit's commits onto the current `main` instead of running at the same head again. The
+ * replayed head gets an attempt of its own and is collected, checked and reviewed like any other; nothing recorded
+ * for the old head counts for it. Without the two dependencies the accept is unchanged.
+ */
+
+import { snapshotPlainData } from '@fleet/shared';
+import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
+import type { RefreshFromMainResult } from '../../ports/out/WorkspacePort.out-port.js';
+import { resolveLaneRunBaseBranch } from '../../../domain/base-branch.js';
+import { BASE_REFRESH_REASON_CODE, decideBaseRefresh } from '../../../domain/base-refresh.js';
+import { inheritedLaneFolder, laneFolderFormOf, parseSeatTool } from '../../../domain/execution-records.js';
+import type { AttemptRecord, CommandCompletionReceipt } from '../../../domain/execution-records.js';
+import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
+import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
+import { buildLaneRunStepKey, head12Of, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
+import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
+import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
+import { conductedRunnerOf } from './conducted-host.js';
+import { journalPreparedKey } from './fix-seat-key.js';
+import { readFrozenBriefVerified } from './frozen-manifest.js';
+import { briefRequestFromManifest } from './review-fix.js';
+import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
+import { appendRunResult, performEnter, performPark, refusedResult, saveOrRefuse } from './step-context.js';
+
+/** What the two runs of the failing files say about the unit. */
+export type BaseJudgement = 'unrelated' | 'related' | 'unknown' | 'chance' | 'pending';
+
+/** One pass of the accept body under its open key. */
+export interface AcceptPass {
+  readonly ctx: AdvanceStepContext;
+  readonly record: LaneRunRecord;
+  readonly gathered: GatheredLaneRunFacts;
+  readonly decision: Extract<LaneRunDecision, { kind: 'act' | 'reconcile' }>;
+  readonly request: AdvanceLaneRunRequest;
+  readonly key: string;
+}
+
+/** The files the latest real slow failure at the latest attempt's head names, or null when one may be missing. */
+export type FailingFilesReader = (entries: readonly LaneRunJournalEntryRecord[]) => Promise<readonly string[] | null>;
+
+/** The round, seat and head of the accept key a pass holds. */
+interface AcceptKeyPlace {
+  readonly round: number;
+  readonly seatIndex: number;
+  readonly head12: string;
+}
+
+const WIRED = ['acceptanceBaseUpdate', 'failingTestsOnBase', 'profileRead', 'prepareBrief', 'workOrderRepo', 'executionJournal', 'isProxy'] as const;
+
+type WiredDeps = AdvanceLaneRunDependencies & Required<Pick<AdvanceLaneRunDependencies, (typeof WIRED)[number]>>;
+
+function isWired(deps: AdvanceLaneRunDependencies): deps is WiredDeps {
+  return WIRED.every((name) => deps[name] !== undefined) &&
+    deps.acceptanceBaseUpdate?.refreshFromMain !== undefined && deps.acceptanceBaseUpdate.resolveBaseTip !== undefined;
+}
+
+/**
+ * The base the unit's own change is read from: the first attempt's, or the latest attempt's once an accept key of the
+ * run ended with a base update, because the first one would then also show what `main` changed. Null when unreadable.
+ */
+export function laneDiffBaseOf(entries: readonly LaneRunJournalEntryRecord[], latest: AttemptRecord, firstBase: string): string | null {
+  const updated = entries.some((entry) => {
+    if (entry.kind !== 'result' || entry.outcome !== 'completed' || entry.reasonCode !== BASE_REFRESH_REASON_CODE) {
+      return false;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    return parsed?.kind === 'step' && parsed.step === 'accept';
+  });
+  const base = updated ? latest.baseCommit : firstBase;
+  return head12Of(base) === null ? null : base;
+}
+
+function isTestList(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every((test) => typeof test === 'string' && test.length > 0);
+}
+
+/** The word of one file's two lists. A side that is no list of test names is unknown, whatever the other side says. */
+function judgeFile(row: { readonly onBase?: unknown; readonly onHead?: unknown }): Exclude<BaseJudgement, 'pending'> {
+  const { onBase, onHead } = row;
+  if (!isTestList(onHead) || (onBase !== 'absent' && !isTestList(onBase))) {
+    return 'unknown';
+  }
+  if (onHead.length === 0) {
+    return 'chance';
+  }
+  return onBase !== 'absent' && onHead.every((test) => onBase.includes(test)) ? 'unrelated' : 'related';
+}
+
+/**
+ * Judge a plain copy of the answer of `failingTestsOnBase` for the `asked` files (each once). A test that passes on
+ * the base and fails on the head is the unit's, whichever file it is in. `unrelated` only when every file is; else the
+ * first of `related`, `unknown`, `chance` that any file has. A missing, repeated or foreign row is unknown.
+ */
+export function judgeAgainstBase(asked: readonly string[], answer: unknown): BaseJudgement {
+  const { state, files } = (answer ?? {}) as { readonly state?: unknown; readonly files?: unknown };
+  if (state === 'pending') {
+    return 'pending';
+  }
+  if (state !== 'judged' || !Array.isArray(files) || asked.length === 0) {
+    return 'unknown';
+  }
+  const words = asked.map((file) => {
+    const rows = files.filter((row: { readonly file?: unknown } | null) => row?.file === file);
+    return rows.length === 1 ? judgeFile(rows[0]) : 'unknown';
+  });
+  if (files.length !== asked.length) {
+    words.push('unknown');
+  }
+  return (['related', 'unknown', 'chance'] as const).find((word) => words.includes(word)) ?? 'unrelated';
+}
+
+/**
+ * Decide and carry out the base update for a repeated accept key, or answer null: the accept then goes on as without
+ * it. An update that an earlier pass began is finished first, also when a dependency is gone since.
+ */
+export async function acceptBaseUpdateOf(pass: AcceptPass, readFailingFiles: FailingFilesReader): Promise<AdvanceLaneRunResult | null> {
+  const { ctx, record, gathered } = pass;
+  const parsed = parseLaneRunKey(pass.key);
+  if (parsed?.kind !== 'step' || parsed.head12 === null || parsed.retry === null || parsed.retry < 1) {
+    return null;
+  }
+  const place: AcceptKeyPlace = { round: parsed.round, seatIndex: parsed.seatIndex, head12: parsed.head12 };
+  const prior = gathered.attemptRecords.filter((attempt) => head12Of(attempt?.artifacts?.headCommit ?? null) === place.head12).at(-1) ?? null;
+  if (prior === null) {
+    return null;
+  }
+  const listed = updateOf(gathered.attemptRecords, prior);
+  if (listed !== null) {
+    return finishUpdate(pass, place, listed);
+  }
+  const { deps } = ctx;
+  if (!isWired(deps)) {
+    return null;
+  }
+  // Not caught: without this answer the branch may already have moved, and the next pass asks again.
+  const unlisted = updateOf(await deps.attemptRepo.listAttemptsByWorkOrder(record.workOrderId), prior);
+  if (unlisted !== null) {
+    return finishUpdate(pass, place, unlisted);
+  }
+  const receipt = prior.completionReceipt;
+  if (receipt?.authoritative !== true) {
+    return null;
+  }
+  const judgement = await judgePrior(pass, deps, prior, readFailingFiles);
+  if (judgement === 'pending') {
+    return { outcome: 'waiting', reason: 'gate-pending' };
+  }
+  return judgement === 'unrelated' ? moveOntoMain(pass, deps, place, prior, receipt) : null;
+}
+
+/** The attempt an update saved after `prior`: no session ran for it and its base is another one. Every fix round keeps the base. */
+function updateOf(attempts: readonly (AttemptRecord | null)[], prior: AttemptRecord): AttemptRecord | null {
+  return attempts.find((attempt) =>
+    attempt !== null && attempt.priorAttemptId === prior.id && attempt.baseCommit !== prior.baseCommit &&
+    attempt.sessionId === null && attempt.artifacts !== null) ?? null;
+}
+
+/** Whether the unit may move: every cheap condition first, the two test runs last. Whatever cannot be read is unknown. */
+async function judgePrior(
+  pass: AcceptPass, deps: WiredDeps, prior: AttemptRecord, readFailingFiles: FailingFilesReader,
+): Promise<BaseJudgement> {
+  const { record, gathered } = pass;
+  const movable = gathered.facts.state === 'accepting' && gathered.latestAttempt?.id === prior.id &&
+    resolveLaneRunBaseBranch(record) === 'main' && laneFolderFormOf(prior) === 'worktree' &&
+    (parseSeatTool(prior.seatSelection?.tool) ?? 'opencode') !== 'agy';
+  if (!movable) {
+    return 'unknown';
+  }
+  try {
+    const entries = await deps.runJournal.listForRun(record.runId);
+    const failingFiles = isPublished(entries) ? null : await readFailingFiles(entries);
+    if (failingFiles === null || !(await mayRefresh(deps, record, prior, entries, failingFiles))) {
+      return 'unknown';
+    }
+    const raw: unknown = await deps.failingTestsOnBase.failingTestsOnBase({
+      attemptId: prior.id, baseCommit: prior.baseCommit, headCommit: prior.artifacts!.headCommit, failingFiles,
+    });
+    const answer = snapshotPlainData(raw, deps.isProxy);
+    return answer.ok ? judgeAgainstBase(failingFiles, answer.value) : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+/** Whether the run has a push or a pull request, done or only begun: a rewritten branch could not be pushed any more. */
+function isPublished(entries: readonly LaneRunJournalEntryRecord[]): boolean {
+  return entries.some((entry) => {
+    const parsed = entry.key === null ? null : parseLaneRunKey(entry.key);
+    return parsed?.kind === 'step' && (parsed.step === 'push' || parsed.step === 'open-pr');
+  });
+}
+
+/** `decideBaseRefresh` over the run's facts: `main` has moved, no failing file is owned, no update in this round yet. */
+async function mayRefresh(
+  deps: WiredDeps, record: LaneRunRecord, prior: AttemptRecord,
+  entries: readonly LaneRunJournalEntryRecord[], failingFiles: readonly string[],
+): Promise<boolean> {
+  const workOrder = await deps.workOrderRepo.findWorkOrderById(record.workOrderId);
+  const recordedHost = conductedRunnerOf(prior);
+  const hostName = recordedHost?.hostName;
+  if (workOrder === null || recordedHost === null || typeof hostName !== 'string') {
+    return false;
+  }
+  const profile = await deps.profileRead.readProjectProfile(workOrder.projectId);
+  const clone = profile?.clones[hostName];
+  if (profile === null || clone === undefined) {
+    return false;
+  }
+  const tip = await deps.acceptanceBaseUpdate.resolveBaseTip!({
+    clonePath: clone.path, baseBranch: 'main', recordedHost, expectedRepository: profile.repository,
+  });
+  return tip.outcome === 'resolved' && decideBaseRefresh({
+    trigger: 'gate-failed',
+    runId: record.runId,
+    round: record.round,
+    history: entries.filter((entry) => entry.kind === 'result' && entry.reasonCode === BASE_REFRESH_REASON_CODE)
+      .map(({ key }) => ({ kind: 'result', key, reasonCode: BASE_REFRESH_REASON_CODE })),
+    runBaseSha: prior.baseCommit,
+    currentMainSha: tip.tip,
+    failingFiles,
+    failingFilesTruncated: false,
+    ownedPaths: [...workOrder.ownedPaths],
+  }, deps.isProxy).kind === 'refresh';
+}
+
+/** Replay the commits onto `main`, freeze the brief for the new base and save the attempt of the new head. */
+async function moveOntoMain(
+  pass: AcceptPass, deps: WiredDeps, place: AcceptKeyPlace, prior: AttemptRecord, receipt: CommandCompletionReceipt,
+): Promise<AdvanceLaneRunResult | null> {
+  const headCommit = prior.artifacts!.headCommit;
+  let moved: RefreshFromMainResult;
+  try {
+    moved = await deps.acceptanceBaseUpdate.refreshFromMain!({
+      worktreePath: prior.worktreePath, oldBaseCommit: prior.baseCommit, headCommit, recordedHost: prior.runner ?? null,
+    });
+  } catch {
+    moved = { outcome: 'unknown', reason: 'the update did not complete' };
+  }
+  if (moved.outcome === 'unknown') {
+    return closeUnknown(pass);
+  }
+  if (moved.outcome === 'refused' && moved.reason === 'head-moved') {
+    return parkMoved(pass);
+  }
+  if (moved.outcome !== 'refreshed' || moved.newHeadCommit === headCommit) {
+    return null;
+  }
+  const attemptId = 'attempt-' + deps.newUlid();
+  const brief = await refreezeBrief(pass.ctx, deps, prior, attemptId, moved.newBaseCommit);
+  if (brief === null) {
+    return parkMoved(pass);
+  }
+  const { nowIso } = pass.request;
+  const isFix = prior.kind === 'fix';
+  const attempt: AttemptRecord = {
+    ...(prior.runner === undefined ? {} : { runner: prior.runner }),
+    id: attemptId,
+    workOrderId: prior.workOrderId,
+    kind: prior.kind,
+    fixNumber: isFix ? prior.fixNumber + 1 : 0,
+    priorAttemptId: prior.id,
+    ...(isFix && prior.resumedFromHead !== undefined ? { resumedFromHead: prior.resumedFromHead } : {}),
+    worktreePath: prior.worktreePath,
+    baseCommit: moved.newBaseCommit,
+    ...inheritedLaneFolder(prior),
+    state: 'ended',
+    outcome: 'partial',
+    revision: 0,
+    ...brief,
+    // No session ran for this attempt: the receipt is the one of the work that was replayed. Without an
+    // authoritative receipt the collection would refuse the attempt.
+    sessionId: null,
+    completionReceipt: { ...receipt, attemptId, endedAtIso: nowIso },
+    artifacts: { headCommit: moved.newHeadCommit, commitsSinceBase: [moved.newHeadCommit], collectedArtifactPaths: [], notes: 'missing' },
+    seatPlan: prior.seatPlan ?? null,
+    seatSelection: prior.seatSelection ?? null,
+    reviewerSeat: prior.reviewerSeat ?? null,
+    // Otherwise recorded at the dispatch, which this attempt never has; an absent list blocks the acceptance.
+    ...(prior.ownerDecisionReferences === undefined ? {} : { ownerDecisionReferences: prior.ownerDecisionReferences }),
+    createdAtIso: nowIso,
+    updatedAtIso: nowIso,
+  };
+  // A throw leaves the key open: the next pass finds the attempt, or a branch that moved without one and parks.
+  await deps.attemptRepo.saveAttempt(attempt);
+  return finishUpdate(pass, place, attempt);
+}
+
+/** The brief of `prior` frozen again with the new base; null when it cannot be read, verified or frozen. */
+async function refreezeBrief(
+  ctx: AdvanceStepContext, deps: WiredDeps, prior: AttemptRecord, attemptId: string, baseCommit: string,
+): Promise<Pick<AttemptRecord, 'briefDigest' | 'briefPackagePath'> | null> {
+  try {
+    const read = await readFrozenBriefVerified(prior, deps.artifactPort, deps.computeDigest);
+    const briefRequest = read.kind !== 'verified' ? null : briefRequestFromManifest({
+      manifest: read.manifest, fixAttemptId: attemptId, worktreePath: prior.worktreePath,
+      proseMarkdown: read.prose, recordedHost: conductedRunnerOf(prior),
+    });
+    if (briefRequest === null) {
+      return null;
+    }
+    const runnerTool = parseSeatTool(prior.seatSelection?.tool);
+    const frozen = await deps.prepareBrief.prepareBriefPackage({
+      ...briefRequest, baseCommit, ...(runnerTool === undefined ? {} : { runnerTool }),
+    });
+    return frozen.outcome === 'prepared'
+      ? { briefDigest: frozen.prepared.briefDigest, briefPackagePath: frozen.prepared.prosePath }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The writes after the saved attempt, each only when it is missing: the run lists the attempt, a prepare key places it
+ * in the key's round and seat, the run enters `collecting`, and only then the accept key closes. A stop after any of
+ * them never leaves the new head in `accepting` without an open key, which leads back here.
+ */
+async function finishUpdate(pass: AcceptPass, place: AcceptKeyPlace, update: AttemptRecord): Promise<AdvanceLaneRunResult> {
+  const { ctx, gathered, decision, request, key } = pass;
+  const { state } = gathered.facts;
+  if (state !== 'accepting' && state !== 'collecting') {
+    return closeUnknown(pass);
+  }
+  let record = pass.record;
+  if (!record.attemptIds.includes(update.id)) {
+    const saved = await saveOrRefuse(ctx, { ...record, attemptIds: [...record.attemptIds, update.id], revision: record.revision + 1 }, request);
+    if (!saved.ok) {
+      return { outcome: 'refused', reason: saved.reason };
+    }
+    record = saved.record ?? record;
+  }
+  const placing = buildLaneRunStepKey({
+    runId: record.runId, round: place.round, step: 'prepare', seatIndex: place.seatIndex,
+    attemptOrdinal: record.attemptIds.indexOf(update.id) + 1, head12: null, retry: null,
+  });
+  const placed = placing.ok
+    ? await journalPreparedKey(ctx, request, placing.key, update.id)
+    : { reason: 'journal-refused' as const, detail: placing.error };
+  if (placed !== null) {
+    return refusedResult(placed);
+  }
+  if (state === 'accepting') {
+    const entered = await performEnter(ctx, record, state, 'collecting', request);
+    if (entered.outcome !== 'entered') {
+      return entered;
+    }
+  }
+  // The journal takes only a token that starts with a letter, which a commit id need not.
+  const detail = `head-${update.artifacts!.headCommit.slice(0, 40)}`;
+  const refusal = await appendRunResult(ctx, request, key, 'completed', BASE_REFRESH_REASON_CODE, detail);
+  return refusal !== null
+    ? refusedResult(refusal)
+    : { outcome: 'acted', step: decision.step, key, result: 'completed', reasonCode: BASE_REFRESH_REASON_CODE, detail };
+}
+
+/** Close the key as unknown: the bounded repeat of an unknown acceptance decides what follows. */
+async function closeUnknown({ ctx, decision, request, key }: AcceptPass): Promise<AdvanceLaneRunResult> {
+  const refusal = await appendRunResult(ctx, request, key, 'ambiguous', 'acceptance-unknown');
+  return refusal !== null
+    ? refusedResult(refusal)
+    : { outcome: 'acted', step: decision.step, key, result: 'ambiguous', reasonCode: 'acceptance-unknown' };
+}
+
+/** The branch has moved and no attempt says so. The key closes first: a parked run with an open key would park again on every pass. */
+async function parkMoved(pass: AcceptPass): Promise<AdvanceLaneRunResult> {
+  const closed = await closeUnknown(pass);
+  return closed.outcome === 'acted'
+    ? performPark(pass.ctx, pass.record, 'ambiguous', 'accept', pass.gathered.facts.state, pass.request)
+    : closed;
+}

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { loadInstallation, resolveConductorPolicy, type FleetInstallation } from '@fleet/installation';
 import {
   LocalExecutor,
+  SyncWatchLogsUseCase,
   type AttemptRecord,
   type LaneRunRecord,
   type ReapLaneWorktreesRequest,
@@ -12,8 +13,10 @@ import {
   type SyncWatchLogsPort,
   type SyncWatchLogsRequest,
   type SyncWatchLogsResult,
+  type WatchLogSourcePort,
+  type WatchLogWriterPort,
 } from '@fleet/work-execution';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
 import { conductorCommand } from '../conductor.js';
 import type { ConductorDriver } from '../conductor-wiring.js';
@@ -23,6 +26,7 @@ import {
   CoordinatedWatchLogWriter,
   watchLogsStepAllowed,
 } from '../conductor-watch-logs.js';
+import { MAX_REMEMBERED_REMOVALS, WatchLogRemovals } from '../conductor-watch-log-state.js';
 const RUN_IDS = Array.from({ length: 5 }, (_, index) => `run-01JB${index.toString().padStart(22, '0')}`);
 const ATTEMPT_ID = 'attempt-watch-log';
 const SESSION_ID = 'ses_watch_log';
@@ -90,6 +94,7 @@ function controllerWith(
   removeForRun: (runId: string) => Promise<{ readonly outcome: 'removed' | 'absent' | 'refused' }> = async () => ({
     outcome: 'removed',
   }),
+  nowMs?: () => number,
 ): { readonly controller: ConductorWatchLogs; readonly lines: string[] } {
   const lines: string[] = [];
   const controller = new ConductorWatchLogs({
@@ -97,10 +102,11 @@ function controllerWith(
     sync,
     writer: { removeForRun },
     print: (line) => lines.push(line),
+    ...(nowMs === undefined ? {} : { nowMs }),
   });
   return { controller, lines };
 }
-function installationWith(watchLogs: boolean, worktreeRoot = '/worktrees'): FleetInstallation {
+function installationWith(watchLogs: boolean | undefined, worktreeRoot = '/worktrees'): FleetInstallation {
   return {
     schemaVersion: 2,
     hosts: {
@@ -116,7 +122,12 @@ function installationWith(watchLogs: boolean, worktreeRoot = '/worktrees'): Flee
       },
     },
     forge: { mode: 'none' },
-    policy: { conductor: { enabled: true, watchLogs: { enabled: watchLogs } } },
+    policy: {
+      conductor: {
+        enabled: true,
+        ...(watchLogs === undefined ? {} : { watchLogs: { enabled: watchLogs } }),
+      },
+    },
   };
 }
 function writeWatchLog(stateDir: string, runId: string): string {
@@ -132,10 +143,11 @@ function driverRun(options: {
   readonly get?: (runId: string) => Promise<LaneRunRecord | null>;
   readonly reap?: (request: ReapLaneWorktreesRequest) => Promise<ReapLaneWorktreesResult>;
   readonly reapMerged?: boolean;
+  readonly watchLogs?: boolean | 'absent';
   readonly atSleep?: (lineWith: (part: string) => Promise<void>) => Promise<void>;
 }): { readonly code: Promise<number>; readonly output: readonly string[]; readonly stateDir: string } {
   const stateDir = mkdtempSync(join(tmpdir(), 'fleet-watch-logs-driver-'));
-  const installation = installationWith(true);
+  const installation = installationWith(options.watchLogs === 'absent' ? undefined : options.watchLogs ?? true);
   const runtime = createFleetCliRuntime({
     stateDir,
     installation,
@@ -285,11 +297,125 @@ describe('conductor watch logs', () => {
     expect(get).toHaveBeenCalledWith(RUN_IDS[0]);
     expect(printedAtSleep).toBe(false);
   });
+  it('waits for or cancels an open watch-log step when the driver stops', async () => {
+    let releaseRead: ((record: LaneRunRecord | null) => void) | undefined;
+    const heldRead = new Promise<LaneRunRecord | null>((resolve) => {
+      releaseRead = resolve;
+    });
+    const get = vi.fn(() => heldRead);
+    const sync = { syncWatchLogs: vi.fn(async () => counters()) };
+    const { controller } = controllerWith(runtimeWith({ get }), sync);
+    controller.start(passOf([RUN_IDS[0]!]));
+    await vi.waitFor(() => expect(get).toHaveBeenCalled());
+    const stopping = controller.stop(100);
+    let stopSettled = false;
+    void stopping.then(() => {
+      stopSettled = true;
+    });
+    await Promise.resolve();
+    expect(stopSettled).toBe(false);
+    releaseRead?.(runRecord(RUN_IDS[0]!));
+    await stopping;
+    expect(sync.syncWatchLogs).not.toHaveBeenCalled();
+    controller.start(passOf([RUN_IDS[0]!]));
+    await controller.whenIdle();
+    expect(sync.syncWatchLogs).not.toHaveBeenCalled();
+
+    const open = new Promise<SyncWatchLogsResult>(() => undefined);
+    const openSync = { syncWatchLogs: vi.fn(() => open) };
+    const openController = controllerWith(
+      runtimeWith({ runs: new Map([[RUN_IDS[0]!, runRecord(RUN_IDS[0]!)]]) }),
+      openSync,
+    );
+    openController.controller.start(passOf([RUN_IDS[0]!]));
+    await vi.waitFor(() => expect(openSync.syncWatchLogs).toHaveBeenCalled());
+    const startedAt = Date.now();
+    await openController.controller.stop(1);
+    expect(Date.now() - startedAt).toBeLessThan(100);
+
+    let releaseDriver: ((record: LaneRunRecord | null) => void) | undefined;
+    const driverRead = new Promise<LaneRunRecord | null>((resolve) => {
+      releaseDriver = resolve;
+    });
+    const order: string[] = [];
+    const realStop = ConductorWatchLogs.prototype.stop;
+    const stopSpy = vi.spyOn(ConductorWatchLogs.prototype, 'stop').mockImplementation(async function (
+      this: ConductorWatchLogs,
+      waitMs?: number,
+    ) {
+      await realStop.call(this, waitMs);
+      order.push('step stopped');
+    });
+    try {
+      const driven = driverRun({ get: vi.fn(() => driverRead), runPass: () => passOf([RUN_IDS[0]!]) });
+      const ended = driven.code.then((code) => {
+        order.push('driver ended');
+        return code;
+      });
+      await vi.waitFor(() => expect(stopSpy).toHaveBeenCalledTimes(1));
+      expect(order).toEqual([]);
+      releaseDriver?.(runRecord(RUN_IDS[0]!));
+      expect(await ended).toBe(0);
+      expect(order).toEqual(['step stopped', 'driver ended']);
+      expect(driven.output.some((line) => line.includes('"watchLogs"'))).toBe(false);
+    } finally {
+      stopSpy.mockRestore();
+    }
+  });
   it('starts no watch log step in a driver that runs once', async () => {
     const get = vi.fn(async () => runRecord(RUN_IDS[0]!));
     const driven = driverRun({ argv: ['run', '--live', '--once'], get, runPass: () => passOf([RUN_IDS[0]!]) });
     expect(await driven.code).toBe(0);
     expect(get).not.toHaveBeenCalled();
+  });
+  it('starts no watch-log step in the driver during dry-run, halt, or when the key is off', async () => {
+    const startSpy = vi.spyOn(ConductorWatchLogs.prototype, 'start');
+    const cleanupSpy = vi.spyOn(ConductorWatchLogs.prototype, 'runtimeForCleanup');
+    let sleeps = 0;
+    try {
+      // Without --once: the loop goes on to its sleep, so only the dry run can keep the step away.
+      const dryRun = driverRun({
+        argv: ['run', '--dry-run'],
+        runPass: () => passOf([RUN_IDS[0]!]),
+        atSleep: async () => {
+          sleeps += 1;
+        },
+      });
+      const dryRunLog = writeWatchLog(dryRun.stateDir, RUN_IDS[0]!);
+      expect(await dryRun.code).toBe(0);
+      expect(sleeps).toBe(1);
+      expect(dryRun.output.some((line) => line.includes('"outcome":"completed"'))).toBe(true);
+      expect(cleanupSpy).not.toHaveBeenCalled();
+      expect(startSpy).not.toHaveBeenCalled();
+      expect(readFileSync(dryRunLog, 'utf8')).toBe('line\n');
+      expect(existsSync(join(dryRun.stateDir, 'watch-logs', `${RUN_IDS[1]!}.log`))).toBe(false);
+      expect(dryRun.output.some((line) => line.includes('"watchLogs"'))).toBe(false);
+    } finally {
+      startSpy.mockRestore();
+      cleanupSpy.mockRestore();
+    }
+
+    const haltedGet = vi.fn(async () => runRecord(RUN_IDS[0]!));
+    const halted = driverRun({ get: haltedGet, runPass: () => passOf([RUN_IDS[0]!], true) });
+    const haltedLog = writeWatchLog(halted.stateDir, RUN_IDS[0]!);
+    expect(await halted.code).toBe(0);
+    expect(haltedGet).not.toHaveBeenCalled();
+    expect(existsSync(haltedLog)).toBe(true);
+    expect(existsSync(join(halted.stateDir, 'watch-logs', `${RUN_IDS[1]!}.log`))).toBe(false);
+    expect(halted.output.some((line) => line.includes('"watchLogs"'))).toBe(false);
+
+    for (const setting of [false, 'absent'] as const) {
+      const get = vi.fn(async () => runRecord(RUN_IDS[0]!));
+      const driven = driverRun({ watchLogs: setting, get, runPass: () => passOf([RUN_IDS[0]!]) });
+      const logPath = writeWatchLog(driven.stateDir, RUN_IDS[0]!);
+      expect(await driven.code).toBe(0);
+      expect(get).not.toHaveBeenCalled();
+      expect(existsSync(logPath)).toBe(true);
+      expect(existsSync(join(driven.stateDir, 'watch-logs', `${RUN_IDS[1]!}.log`))).toBe(false);
+      expect(driven.output.some((line) => line.includes('"watchLogs"'))).toBe(false);
+    }
+    const stateDir = mkdtempSync(join(tmpdir(), 'fleet-watch-logs-absent-'));
+    expect(composeConductorWatchLogs(runtimeWith({ installation: installationWith(undefined) }), stateDir, vi.fn())).toBeNull();
   });
   it('removes the watch log when the driver cleans up a merged run', async () => {
     const reap = vi.fn(async (request: ReapLaneWorktreesRequest) => reaped(request.runIds ?? []));
@@ -371,6 +497,87 @@ describe('conductor watch logs', () => {
     expect(sync.syncWatchLogs).not.toHaveBeenCalled();
     expect(JSON.parse(lines[0]!)).toMatchObject({ watchLogs: { errors: 1 } });
   });
+  it('skips the watch-log step without forgetting offsets when a run or attempt record is null', async () => {
+    const offsets: number[] = [];
+    const source: WatchLogSourcePort = {
+      readNew: async (request) => {
+        offsets.push(request.offset);
+        return {
+          outcome: 'ok', text: 'line\n', skipped: '', nextOffset: request.offset + 5,
+          reset: false, misaligned: false, overlong: false,
+        };
+      },
+      sizeOf: async () => ({ outcome: 'none' }),
+    };
+    const writer: WatchLogWriterPort = {
+      append: vi.fn(async () => ({ outcome: 'appended' as const, bytes: 5 })),
+      size: vi.fn(async () => ({ outcome: 'absent' as const })),
+      removeForRun: vi.fn(async () => ({ outcome: 'absent' as const })),
+    };
+    let missing = false;
+    const runtime = runtimeWith({
+      get: vi.fn(async () => missing ? null : runRecord(RUN_IDS[0]!)),
+      attempt: attemptRecord(),
+    });
+    const { controller, lines } = controllerWith(runtime, new SyncWatchLogsUseCase({ source, writer }));
+    controller.start(passOf([RUN_IDS[0]!]));
+    await controller.whenIdle();
+    missing = true;
+    controller.start(passOf([RUN_IDS[0]!]));
+    await controller.whenIdle();
+    missing = false;
+    controller.start(passOf([RUN_IDS[0]!]));
+    await controller.whenIdle();
+    expect(offsets).toEqual([0, 5]);
+    expect(JSON.parse(lines[1]!)).toMatchObject({ watchLogs: { missing: 1, errors: 0 } });
+
+    const attemptSync = { syncWatchLogs: vi.fn(async () => counters()) };
+    const attemptController = controllerWith(
+      runtimeWith({ get: vi.fn(async () => runRecord(RUN_IDS[0]!)), find: vi.fn(async () => null) }),
+      attemptSync,
+    );
+    attemptController.controller.start(passOf([RUN_IDS[0]!]));
+    await attemptController.controller.whenIdle();
+    expect(attemptSync.syncWatchLogs).not.toHaveBeenCalled();
+    expect(JSON.parse(attemptController.lines[0]!)).toMatchObject({ watchLogs: { missing: 1, errors: 0 } });
+
+    const thresholdSync = {
+      syncWatchLogs: vi.fn(async (_request: SyncWatchLogsRequest) => counters()),
+    };
+    const thresholdRuntime = runtimeWith({
+      get: vi.fn(async (runId) => runId === RUN_IDS[0] ? null : runRecord(runId)),
+    });
+    const threshold = controllerWith(thresholdRuntime, thresholdSync);
+    for (let index = 0; index < 3; index += 1) {
+      threshold.controller.start(passOf([RUN_IDS[0]!]));
+      await threshold.controller.whenIdle();
+    }
+    expect(thresholdSync.syncWatchLogs).not.toHaveBeenCalled();
+    threshold.controller.start(passOf([RUN_IDS[0]!, RUN_IDS[1]!]));
+    await threshold.controller.whenIdle();
+    expect(thresholdSync.syncWatchLogs).toHaveBeenCalledTimes(1);
+    expect(thresholdSync.syncWatchLogs.mock.calls[0]![0].runs.map((run) => run.runId)).toEqual([RUN_IDS[1]]);
+    expect(JSON.parse(threshold.lines[3]!)).toMatchObject({ watchLogs: { missing: 1 } });
+
+    // A read that finds several missing records counts once, so the threshold needs three steps.
+    const manySync = {
+      syncWatchLogs: vi.fn(async (_request: SyncWatchLogsRequest) => counters()),
+    };
+    const manyRuntime = runtimeWith({
+      get: vi.fn(async (runId) => runId === RUN_IDS[1] || runId === RUN_IDS[2] ? null : runRecord(runId)),
+    });
+    const many = controllerWith(manyRuntime, manySync);
+    for (let index = 0; index < 3; index += 1) {
+      many.controller.start(passOf([RUN_IDS[0]!, RUN_IDS[1]!, RUN_IDS[2]!]));
+      await many.controller.whenIdle();
+    }
+    expect(manySync.syncWatchLogs).not.toHaveBeenCalled();
+    many.controller.start(passOf([RUN_IDS[0]!, RUN_IDS[1]!, RUN_IDS[2]!]));
+    await many.controller.whenIdle();
+    expect(manySync.syncWatchLogs).toHaveBeenCalledTimes(1);
+    expect(manySync.syncWatchLogs.mock.calls[0]![0].runs.map((run) => run.runId)).toEqual([RUN_IDS[0]]);
+    expect(JSON.parse(many.lines[3]!)).toMatchObject({ watchLogs: { missing: 2 } });
+  });
   it('gives up a run list that does not settle and starts again on a later pass', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
@@ -396,6 +603,40 @@ describe('conductor watch logs', () => {
       expect(get.mock.calls.map(([runId]) => runId)).toEqual([RUN_IDS[0], RUN_IDS[2]]);
       expect(sync.syncWatchLogs).toHaveBeenCalledTimes(1);
       expect(sync.syncWatchLogs.mock.calls[0]![0].runs.map((run) => run.runId)).toEqual([RUN_IDS[2]]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it('keeps consecutive missing-step recovery after a timed-out read settles late', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      let release: ((record: LaneRunRecord) => void) | undefined;
+      const held = new Promise<LaneRunRecord>((resolve) => {
+        release = resolve;
+      });
+      const get = vi.fn(async (runId: string): Promise<LaneRunRecord | null> =>
+        runId === RUN_IDS[0] ? null : runRecord(runId),
+      ).mockImplementationOnce(() => held);
+      const sync = { syncWatchLogs: vi.fn(async (_request: SyncWatchLogsRequest) => counters()) };
+      const { controller } = controllerWith(runtimeWith({ get }), sync);
+
+      controller.start(passOf([RUN_IDS[0]!]));
+      await vi.advanceTimersByTimeAsync(10_000);
+      await controller.whenIdle();
+
+      for (let index = 0; index < 3; index += 1) {
+        controller.start(passOf([RUN_IDS[0]!]));
+        await controller.whenIdle();
+      }
+      expect(sync.syncWatchLogs).not.toHaveBeenCalled();
+
+      release?.(runRecord(RUN_IDS[0]!));
+      await vi.advanceTimersByTimeAsync(0);
+
+      controller.start(passOf([RUN_IDS[0]!, RUN_IDS[1]!]));
+      await controller.whenIdle();
+      expect(sync.syncWatchLogs).toHaveBeenCalledTimes(1);
+      expect(sync.syncWatchLogs.mock.calls[0]![0].runs.map((run) => run.runId)).toEqual([RUN_IDS[1]]);
     } finally {
       vi.useRealTimers();
     }
@@ -517,6 +758,32 @@ describe('conductor watch logs', () => {
     expect(removeForRun).toHaveBeenCalledTimes(2);
     expect(writer.tracked).toBe(0);
   });
+  it('progresses watch-log cleanup past already-removed runs across budget-limited reaps', async () => {
+    let now = 0;
+    const calls: string[] = [];
+    const removeForRun = vi.fn(async (runId: string) => {
+      calls.push(runId);
+      now += 400;
+      return { outcome: 'removed' as const };
+    });
+    const result = reaped([], RUN_IDS);
+    const runtime = runtimeWith({ reap: vi.fn(async () => result) });
+    const { controller } = controllerWith(
+      runtime,
+      { syncWatchLogs: vi.fn(async () => counters()) },
+      removeForRun,
+      () => now,
+    );
+    const reap = controller.runtimeForCleanup(runtime).conductor.reapLaneWorktrees.reapLaneWorktrees;
+    await reap({ dryRun: false });
+    expect(calls).toEqual([RUN_IDS[0], RUN_IDS[1], RUN_IDS[2]]);
+    await reap({ dryRun: false });
+    expect(calls).toEqual([...RUN_IDS]);
+    controller.start(passOf([RUN_IDS[0]!]));
+    await controller.whenIdle();
+    await reap({ dryRun: false });
+    expect(calls.at(-1)).toBe(RUN_IDS[0]);
+  });
   it('removes the watch log when the run worktree is removed', async () => {
     const result = reaped([RUN_IDS[0]!], [RUN_IDS[1]!]);
     const runtime = runtimeWith({ reap: vi.fn(async () => result) });
@@ -536,15 +803,11 @@ describe('conductor watch logs', () => {
     expect(removeForRun).not.toHaveBeenCalled();
   });
   it('counts a failed removal and never refuses the clean-up because of it', async () => {
-    for (const failure of ['refused', 'throw', 'timeout'] as const) {
-      const result = reaped(failure === 'timeout' ? [RUN_IDS[0]!, RUN_IDS[1]!] : [RUN_IDS[0]!]);
-      const runtime = runtimeWith({
-        runs: new Map([[RUN_IDS[0]!, runRecord(RUN_IDS[0]!)]]),
-        reap: vi.fn(async () => result),
-      });
+    for (const failure of ['refused', 'throw'] as const) {
+      const result = reaped([RUN_IDS[0]!]);
+      const runtime = runtimeWith({ reap: vi.fn(async () => result) });
       const removeForRun = vi.fn(async (_runId: string) => {
         if (failure === 'throw') throw new Error('failed');
-        if (failure === 'timeout') return new Promise<never>(() => undefined);
         return { outcome: 'refused' as const };
       });
       const { controller, lines } = controllerWith(
@@ -553,13 +816,7 @@ describe('conductor watch logs', () => {
         removeForRun,
       );
       const wrapped = controller.runtimeForCleanup(runtime);
-      const startedAt = Date.now();
-      const answer = await wrapped.conductor.reapLaneWorktrees.reapLaneWorktrees({ dryRun: false });
-      expect(answer).toBe(result);
-      if (failure === 'timeout') {
-        expect(removeForRun).toHaveBeenCalledTimes(1);
-        expect(Date.now() - startedAt).toBeLessThan(1_900);
-      }
+      expect(await wrapped.conductor.reapLaneWorktrees.reapLaneWorktrees({ dryRun: false })).toBe(result);
       controller.start(passOf([]));
       await controller.whenIdle();
       expect(JSON.parse(lines[0]!)).toMatchObject({ watchLogs: { errors: 1 } });
@@ -619,5 +876,214 @@ describe('conductor watch logs', () => {
     controller.start(passOf([RUN_IDS[0]!]));
     await controller.whenIdle();
     expect(readFileSync(watchLog, 'utf8')).toBe('alpha\n');
+  });
+});
+/** One answer of a store or of the disk; a late one is given when the test says so. */
+type Answer<T> = { readonly value: T } | { readonly error: true };
+function answer<T>(given: Answer<T>): Promise<T> {
+  return 'error' in given ? Promise.reject(new Error('failed')) : Promise.resolve(given.value);
+}
+function heldAnswer<T>(): { readonly promise: Promise<T>; readonly give: (given: Answer<T>) => Promise<void> } {
+  let settle: ((value: Promise<T>) => void) | undefined;
+  const promise = new Promise<T>((resolve) => {
+    settle = resolve;
+  });
+  return {
+    promise,
+    give: async (given) => {
+      settle?.(answer(given));
+      await vi.advanceTimersByTimeAsync(0);
+    },
+  };
+}
+describe('conductor watch logs over several passes', () => {
+  const [X, Y, Z, V, W] = RUN_IDS as [string, string, string, string, string];
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+  /** A controller whose passes answer with the runs they copied (null: no copy) and their counters. */
+  function passesOver(read: (runId: string) => Promise<LaneRunRecord | null>) {
+    const get = vi.fn(read);
+    const sync = { syncWatchLogs: vi.fn(async (_request: SyncWatchLogsRequest) => counters()) };
+    const { controller, lines } = controllerWith(runtimeWith({ get }), sync);
+    const pass = async (runIds: readonly string[], waitMs = 0) => {
+      sync.syncWatchLogs.mockClear();
+      lines.length = 0;
+      controller.start(passOf(runIds));
+      await vi.advanceTimersByTimeAsync(waitMs);
+      await controller.whenIdle();
+      const copied = sync.syncWatchLogs.mock.calls[0]?.[0].runs.map((run) => run.runId).sort() ?? null;
+      const counted = lines[0] === undefined
+        ? {}
+        : Object.fromEntries(Object.entries(JSON.parse(lines[0]).watchLogs).filter(([, count]) => count !== 0));
+      return { copied, counted };
+    };
+    return { get, pass };
+  }
+  const ok = { value: runRecord(X) };
+  it.each<{
+    readonly name: string;
+    readonly first: Answer<LaneRunRecord | null> | 'held';
+    readonly late?: Answer<LaneRunRecord | null>;
+    readonly passes: readonly { readonly copied: readonly string[] | null; readonly counted: object }[];
+  }>([
+    { name: 'is there', first: ok, passes: [{ copied: [X, Y], counted: {} }, { copied: [X, Y], counted: {} }, { copied: [X, Y], counted: {} }] },
+    { name: 'is null', first: { value: null }, passes: [{ copied: null, counted: { missing: 1 } }, { copied: [X, Y], counted: {} }, { copied: [X, Y], counted: {} }] },
+    { name: 'throws', first: { error: true }, passes: [{ copied: null, counted: { errors: 1 } }, { copied: [X, Y], counted: {} }, { copied: [X, Y], counted: {} }] },
+    ...([['comes late', ok], ['is null and late', { value: null }], ['throws late', { error: true }]] as const).map(([name, late]) => ({
+      name, first: 'held' as const, late,
+      passes: [{ copied: null, counted: { skippedByDeadline: 1 } }, { copied: null, counted: { missing: 1 } }, { copied: [X, Y], counted: {} }],
+    })),
+    { name: 'never comes', first: 'held', passes: [{ copied: null, counted: { skippedByDeadline: 1 } }, { copied: null, counted: { missing: 1 } }, { copied: null, counted: { missing: 1 } }] },
+  ])('reads on in the next two passes when a record $name', async ({ first, late, passes }) => {
+    const held = heldAnswer<LaneRunRecord | null>();
+    const { get, pass } = passesOver(async (runId) => runRecord(runId));
+    get.mockImplementationOnce(() => (first === 'held' ? held.promise : answer(first)));
+    expect(await pass([X, Y], 10_000)).toEqual(passes[0]);
+    expect(await pass([X, Y])).toEqual(passes[1]);
+    if (late !== undefined) await held.give(late);
+    expect(await pass([X, Y])).toEqual(passes[2]);
+  });
+  it.each([
+    ['is null', async (): Promise<null> => null, 0],
+    ['throws', async (): Promise<null> => Promise.reject(new Error('failed')), 0],
+    ['never comes', () => new Promise<null>(() => undefined), 1],
+  ])('copies the other runs after three skipped steps when a record always %s', async (_name, read, timedOut) => {
+    const { get, pass } = passesOver(async (runId) => (runId === X ? read() : runRecord(runId)));
+    for (let index = 0; index < timedOut; index += 1) {
+      expect(await pass([X, Y], 10_000)).toEqual({ copied: null, counted: { skippedByDeadline: 1 } });
+    }
+    for (let index = 0; index < 3; index += 1) expect((await pass([X, Y])).copied).toBeNull();
+    expect((await pass([X, Y])).copied).toEqual([Y]);
+    expect((await pass([Y, X])).copied).toEqual([Y]);
+    if (timedOut === 1) expect(get.mock.calls.filter(([runId]) => runId === X)).toHaveLength(1);
+  });
+  it.each<[string, Answer<LaneRunRecord | null>]>([
+    ['a record', ok],
+    ['null', { value: null }],
+    ['an error', { error: true }],
+  ])('keeps the count of skipped steps when a late read ends with %s', async (_name, late) => {
+    const held = heldAnswer<LaneRunRecord | null>();
+    const { get, pass } = passesOver(async (runId) => (runId === X ? null : runRecord(runId)));
+    get.mockImplementationOnce(() => held.promise);
+    await pass([X, Y], 10_000);
+    for (let index = 0; index < 2; index += 1) expect((await pass([X, Y])).copied).toBeNull();
+    await held.give(late);
+    // Neither set back nor counted up: this is the third skipped step, the next one copies.
+    expect((await pass([X, Y])).copied).toBeNull();
+    expect((await pass([X, Y])).copied).toEqual([Y]);
+  });
+  it('starts no further read while three are open and reads again when one of them ends', async () => {
+    const held = heldAnswer<LaneRunRecord | null>();
+    const never = new Promise<null>(() => undefined);
+    const open = new Map([[X, held.promise], [Y, never], [Z, never]]);
+    const { get, pass } = passesOver((runId) => open.get(runId) ?? Promise.resolve(runRecord(runId)));
+    for (const runId of [X, Y, Z]) await pass([runId], 10_000);
+    expect(await pass([V])).toEqual({ copied: null, counted: { skippedByDeadline: 1 } });
+    expect(get).toHaveBeenCalledTimes(3);
+    await held.give(ok);
+    expect(await pass([V])).toEqual({ copied: [V], counted: {} });
+  });
+  type Removal = { readonly outcome: 'removed' | 'absent' | 'refused' };
+  /** A controller whose clean-ups answer with the runs they tried, their errors and the time they took. */
+  function cleanupsOver(remove: (runId: string) => Promise<Removal>, lists: () => ReapLaneWorktreesResult) {
+    const removeForRun = vi.fn(remove);
+    const runtime = runtimeWith({ reap: async () => lists() });
+    const { controller, lines } = controllerWith(runtime, { syncWatchLogs: async () => counters() }, removeForRun);
+    const reap = controller.runtimeForCleanup(runtime).conductor.reapLaneWorktrees.reapLaneWorktrees;
+    const cleanup = async () => {
+      removeForRun.mockClear();
+      lines.length = 0;
+      const startedAt = Date.now();
+      let tookMs = -1;
+      void reap({ dryRun: false }).then(() => {
+        tookMs = Date.now() - startedAt;
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
+      controller.start(passOf([]));
+      await controller.whenIdle();
+      const errors: number = lines[0] === undefined ? 0 : JSON.parse(lines[0]).watchLogs.errors;
+      return { tried: removeForRun.mock.calls.map(([runId]) => runId), errors, tookMs };
+    };
+    return { controller, removeForRun, cleanup };
+  }
+  const gone: Answer<Removal> = { value: { outcome: 'removed' } };
+  const quiet = { tried: [], errors: 0, tookMs: 0 };
+  const retried = { tried: [X], errors: 0, tookMs: 0 };
+  const late = { tried: [X], errors: 1, tookMs: 1_000 };
+  const others = { tried: [Y, Z], errors: 1, tookMs: 0 };
+  it.each<{
+    readonly name: string;
+    readonly first: Answer<Removal> | 'held';
+    readonly late?: Answer<Removal>;
+    readonly cleanups: readonly object[];
+  }>([
+    { name: 'works', first: gone, cleanups: [{ tried: [X, Y, Z], errors: 0, tookMs: 0 }, quiet, quiet] },
+    { name: 'finds no log', first: { value: { outcome: 'absent' } }, cleanups: [{ tried: [X, Y, Z], errors: 0, tookMs: 0 }, quiet, quiet] },
+    { name: 'is refused', first: { value: { outcome: 'refused' } }, cleanups: [{ tried: [X, Y, Z], errors: 1, tookMs: 0 }, retried, quiet] },
+    { name: 'throws', first: { error: true }, cleanups: [{ tried: [X, Y, Z], errors: 1, tookMs: 0 }, retried, quiet] },
+    { name: 'works late', first: 'held', late: gone, cleanups: [late, others, quiet] },
+    { name: 'is refused late', first: 'held', late: { value: { outcome: 'refused' } }, cleanups: [late, others, retried] },
+    { name: 'throws late', first: 'held', late: { error: true }, cleanups: [late, others, retried] },
+    { name: 'never ends', first: 'held', cleanups: [late, others, { tried: [], errors: 1, tookMs: 0 }] },
+  ])('cleans up the other runs in the next two clean-ups when a removal $name', async ({ first, late: given, cleanups }) => {
+    const held = heldAnswer<Removal>();
+    const { removeForRun, cleanup } = cleanupsOver(async () => ({ outcome: 'removed' }), () => reaped([], [X, Y, Z]));
+    removeForRun.mockImplementationOnce(() => (first === 'held' ? held.promise : answer(first)));
+    expect(await cleanup()).toEqual(cleanups[0]);
+    expect(await cleanup()).toEqual(cleanups[1]);
+    if (given !== undefined) await held.give(given);
+    expect(await cleanup()).toEqual(cleanups[2]);
+  });
+  it('tries a run again when its late removal ends after the run went on', async () => {
+    const held = heldAnswer<Removal>();
+    const { controller, removeForRun, cleanup } = cleanupsOver(async () => ({ outcome: 'removed' }), () => reaped([], [X]));
+    removeForRun.mockImplementationOnce(() => held.promise);
+    await cleanup();
+    controller.start(passOf([X]));
+    await controller.whenIdle();
+    await held.give(gone);
+    expect((await cleanup()).tried).toEqual([X]);
+    expect((await cleanup()).tried).toEqual([]);
+  });
+  it('removes the log of a newly removed run again although it was clean before', async () => {
+    let lists = reaped([], [X, Y]);
+    const { cleanup } = cleanupsOver(async () => ({ outcome: 'removed' }), () => lists);
+    await cleanup();
+    lists = reaped([Y], [X]);
+    expect((await cleanup()).tried).toEqual([Y]);
+  });
+  it('reaches every run while every removal takes longer than the budget', async () => {
+    const remove = (): Promise<Removal> =>
+      new Promise((resolve) => {
+        setTimeout(() => resolve({ outcome: 'refused' }), 1_500);
+      });
+    const { cleanup } = cleanupsOver(remove, () => reaped([], RUN_IDS));
+    const tried: string[] = [];
+    for (let index = 0; index < 8; index += 1) tried.push(...(await cleanup()).tried);
+    expect(tried).toEqual([...RUN_IDS, X, Y, Z]);
+  });
+  it('keeps at most three removals open and goes on when one of them ends', async () => {
+    const held = heldAnswer<Removal>();
+    const never = new Promise<Removal>(() => undefined);
+    const open = new Map([[X, held.promise], [Y, never], [Z, never]]);
+    const { cleanup } = cleanupsOver(
+      (runId) => open.get(runId) ?? Promise.resolve({ outcome: 'removed' }),
+      () => reaped([], RUN_IDS),
+    );
+    for (const runId of [X, Y, Z]) expect((await cleanup()).tried).toEqual([runId]);
+    expect(await cleanup()).toEqual({ tried: [], errors: 1, tookMs: 0 });
+    await held.give(gone);
+    expect(await cleanup()).toEqual({ tried: [V, W], errors: 2, tookMs: 0 });
+  });
+  it('remembers a bounded number of removals and forgets the oldest first', async () => {
+    const removals = new WatchLogRemovals();
+    const ids = Array.from({ length: MAX_REMEMBERED_REMOVALS + 2 }, (_, index) => `run-${index}`);
+    for (const runId of ids) await removals.remove(runId, async () => true);
+    expect(removals.remembered).toBe(MAX_REMEMBERED_REMOVALS);
+    expect(removals.due([], ids)).toEqual(['run-0', 'run-1']);
   });
 });

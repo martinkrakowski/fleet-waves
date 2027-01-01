@@ -98,6 +98,7 @@ import { resolveGateJobsOptions } from './gate-jobs-root.js';
 import { creditTransportFrom } from './credit-proxy.js';
 import { GH_BINARY_CANDIDATES } from './gh-binary.js';
 import { denseList, ownData, readGateRepeatFailures } from './sentinel-gate-failures.js';
+import { START_REFUSED_KIND } from './start-refusal-notice.js';
 import { ADVISORIES_HELP_LINES, advisoriesCommand, advisoriesHelpRequested, advisoryCommand } from './sentinel-advisories.js';
 import type { CliIo } from './index.js';
 
@@ -562,7 +563,7 @@ const STRANDED_WORK_ORDERS_MAX_ROWS = 64;
 /** The most record comparisons one reading spends on dead waits; it keeps the event loop free for the pass deadline. */
 const DEAD_WAIT_MAX_COMPARISONS = 2_000_000;
 
-export type StrandedWorkOrderCode = 'dead-prerequisite' | 'never-started';
+export type StrandedWorkOrderCode = 'dead-prerequisite' | 'never-started' | 'start-refused';
 
 /** One approved work order that nothing will start: its id, the reason, and when its wait began. */
 export interface StrandedWorkOrderRow {
@@ -576,6 +577,8 @@ export interface StrandedWorkOrdersDeps {
   readonly loadRuns: () => Promise<{ readonly listing: { readonly orderIdsWithRun: ReadonlySet<string> } } | null>;
   readonly workOrderRepo: Pick<WorkOrderRepositoryAdapter, 'listWorkOrdersByProject'>;
   readonly heldOrderRepo: Pick<HeldWorkOrderRepositoryAdapter, 'listHeldWorkOrders'>;
+  /** The open attention items: a start refused for its brief is recorded there, at its work order. */
+  readonly attentionRepo: Pick<AttentionItemRepositoryAdapter, 'list'>;
   /** The conductor's halt marker and credit block: no wait counts the time before the last of them ended. */
   readonly halt: Pick<ConductorHaltAdapter, 'readForStart' | 'lastCreditBlockIso'>;
   readonly nowIso: string;
@@ -678,6 +681,21 @@ async function heldOrderIds(heldOrderRepo: StrandedWorkOrdersDeps['heldOrderRepo
     ids.add(id);
   }
   return ids;
+}
+
+/** The work orders with an open notice of a refused start, each with the time of its last refusal; null when one is not readable. */
+async function refusedStarts(attentionRepo: StrandedWorkOrdersDeps['attentionRepo']): Promise<Map<string, string> | null> {
+  const listed = denseList(await attentionRepo.list({ state: 'open', kind: START_REFUSED_KIND }), BACKLOG_MAX_RECORDS);
+  if (listed === null) return null;
+  const refused = new Map<string, string>();
+  for (const entry of listed) {
+    const item = ownData(entry, 'item');
+    const id = ownData(item, 'workOrderId');
+    const raisedAtIso = ownData(item, 'lastRaisedAtIso');
+    if (typeof id !== 'string' || !isZonedIsoDateTime(raisedAtIso)) return null;
+    refused.set(id, raisedAtIso);
+  }
+  return refused;
 }
 
 /** The later of two readable times; the first one when they are the same instant. */
@@ -795,9 +813,11 @@ function strandedOrderCode(
   deadIds: ReadonlySet<string>,
   byId: ReadonlyMap<string, WorkOrderRecord>,
   heldIds: ReadonlySet<string>,
+  refused: ReadonlyMap<string, string>,
 ): StrandedWorkOrderCode | null {
   // A dead wait wins over every other reason: its prerequisite can never end.
   if (deadIds.has(order.id)) return 'dead-prerequisite';
+  if (refused.has(order.id)) return 'start-refused';
   // A held order waits for an overlap or a slot, which can still free.
   if (heldIds.has(order.id)) return null;
   return everyPrerequisiteMerged(order, byId) ? 'never-started' : null;
@@ -813,11 +833,12 @@ function compareStrandedRows(left: StrandedWorkOrderRow, right: StrandedWorkOrde
 }
 
 /**
- * The approved work orders that no run names and that nothing will start: those whose wait is dead, and those
- * whose prerequisites all merged while no held record waits. Rows carry an id, a code and the time the wait
- * started (the latest update among the order and its known prerequisites, and never before the conductor's last
- * halt or credit block ended), oldest first, at most 64 of them. Read-only; null when a store or a record cannot
- * be read or the dead waits would take too many comparisons, never an empty list.
+ * The approved work orders that no run names and that nothing will start: those whose wait is dead, those whose
+ * start was refused for their brief, and those whose prerequisites all merged while no held record waits. Rows
+ * carry an id, a code and the time the wait started (for a refused start the refusal; else the latest update among
+ * the order and its known prerequisites, and never before the conductor's last halt or credit block ended), oldest
+ * first, at most 64 of them. Read-only; null when a store or a record cannot be read or the dead waits would take
+ * too many comparisons, never an empty list.
  */
 export async function readStrandedWorkOrders(deps: StrandedWorkOrdersDeps): Promise<readonly StrandedWorkOrderRow[] | null> {
   const snapshot = await deps.loadRuns();
@@ -828,6 +849,8 @@ export async function readStrandedWorkOrders(deps: StrandedWorkOrdersDeps): Prom
   if (byId === null) return null;
   const heldIds = await heldOrderIds(deps.heldOrderRepo);
   if (heldIds === null) return null;
+  const refused = await refusedStarts(deps.attentionRepo);
+  if (refused === null) return null;
   const window = await activeWindow(deps.halt, deps.nowIso);
   if (window === null) return null;
   const waiting = [...byId.values()].filter((order) => order.state === 'approved' && !snapshot.listing.orderIdsWithRun.has(order.id));
@@ -835,9 +858,10 @@ export async function readStrandedWorkOrders(deps: StrandedWorkOrdersDeps): Prom
   if (deadIds === null) return null;
   const rows: StrandedWorkOrderRow[] = [];
   for (const order of waiting) {
-    const code = strandedOrderCode(order, deadIds, byId, heldIds);
+    const code = strandedOrderCode(order, deadIds, byId, heldIds, refused);
     if (code === null) continue;
-    rows.push({ workOrderId: order.id, code, sinceIso: waitStartIso(order, byId, window.startIso) });
+    const refusedAtIso = code === 'start-refused' ? refused.get(order.id) : undefined;
+    rows.push({ workOrderId: order.id, code, sinceIso: refusedAtIso ?? waitStartIso(order, byId, window.startIso) });
   }
   return rows.sort(compareStrandedRows).slice(0, STRANDED_WORK_ORDERS_MAX_ROWS);
 }
@@ -1316,13 +1340,14 @@ export function composeSentinelRun(
     }
   };
   // The approved work orders nothing will start, from the pass's shared run listing, the work order and held-order stores and the halt marker.
+  const attentionRepo = stateDir === undefined ? undefined : new AttentionItemRepositoryAdapter({ stateDir, readOnly: true });
   readers.strandedWorkOrders = async () => {
-    if (runRepo === undefined || runJournal === undefined || workOrderRepo === undefined || heldOrderRepo === undefined || halt === undefined) {
+    if (attentionRepo === undefined || runRepo === undefined || runJournal === undefined || workOrderRepo === undefined || heldOrderRepo === undefined || halt === undefined) {
       return unavailable;
     }
     try {
       const nowIso = new Date(passNowMs()).toISOString();
-      return (await readStrandedWorkOrders({ loadRuns, workOrderRepo, heldOrderRepo, halt, nowIso })) ?? unavailable;
+      return (await readStrandedWorkOrders({ loadRuns, workOrderRepo, heldOrderRepo, attentionRepo, halt, nowIso })) ?? unavailable;
     } catch {
       return unavailable;
     }

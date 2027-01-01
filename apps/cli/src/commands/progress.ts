@@ -14,6 +14,7 @@ import {
 
 import type { FleetCliRuntime } from '../composition.js';
 import type { CliIo } from '../index.js';
+import { terminalJson } from '../terminal-json.js';
 import { CliUsageError } from './payload.js';
 
 export const PROGRESS_HELP = `Usage: fleet-v2 progress [--project <id>]... [--now <iso>] [--json]
@@ -124,7 +125,9 @@ function progressText(progress: FeatureProgressView): string {
       row.counts === null
         ? ''
         : ` (merged ${row.counts.merged}, in flight ${row.counts.inFlight}, parked ${row.counts.parked}, queued ${row.counts.queued})`;
-    lines.push(`${printable(title)}  ${row.status}  ${percent}${counts}  plans: ${row.planIds.join(', ') || '-'}`);
+    lines.push(
+      `${printable(title)}  ${printable(row.status)}  ${percent}${counts}  plans: ${row.planIds.map(printable).join(', ') || '-'}`,
+    );
   }
   return lines.join('\n');
 }
@@ -165,10 +168,10 @@ async function defaultProjectIds(runtime: FleetCliRuntime, io: CliIo): Promise<D
 /** Prints one typed result and answers its exit code: 0 for a read, 1 for a rejection. */
 function printResult(result: ReadFeatureProgressResult, json: boolean, io: CliIo): number {
   if (result.outcome === 'rejected') {
-    io.stdout(json ? `${JSON.stringify(result)}\n` : `progress was refused: ${result.reason}\n`);
+    io.stdout(json ? `${terminalJson(result)}\n` : `progress was refused: ${result.reason}\n`);
     return 1;
   }
-  io.stdout(`${json ? JSON.stringify(result) : progressText(result.progress)}\n`);
+  io.stdout(`${json ? terminalJson(result) : progressText(result.progress)}\n`);
   return 0;
 }
 
