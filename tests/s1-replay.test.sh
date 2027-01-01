@@ -130,6 +130,24 @@ case $stdout in
   *) bad 'batch-day snapshot reports excludedBatchMerges 1 (stdout: '"$stdout"')' ;;
 esac
 
+# (5b) A merge into a chain branch is left out of the comparison, so synthesis
+# makes no row for it. Without a pull request its key is refused as before.
+chain_log() { # $1 pull request of the merge into the chain branch
+  printf '{"at":"%sT10:00:00Z","kind":"result","outcome":"merged","pr":501,"headOid":"abababababababababababababababababababab","detail":""}\n' "$DAY"
+  printf '{"at":"%sT11:00:00Z","kind":"result","outcome":"merged","pr":%s,"headOid":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","detail":"base chain/demo"}\n' "$DAY" "$1"
+}
+chain_log 502 >"$T/chain-merge.jsonl"
+run --events "$T/chain-merge.jsonl" --day "$DAY" --repo-digest "$DIGEST" --synthesize-before-merge 1
+want='{"status":"pass","reason":"merge-set-equal","mergesCompared":1,"excludedBatchMerges":0,"compared":1,"divergences":0}'
+if [ "$rc" -eq 0 ] && [ "$stdout" = "$want" ]; then
+  ok 'synthesis makes no row for a merge into a chain branch'
+else
+  bad "synthesis makes no row for a merge into a chain branch (rc $rc, stdout: $stdout)"
+fi
+chain_log 0 >"$T/chain-merge-no-pr.jsonl"
+expect_pass 'refusal: synthesis over a merge into a chain branch without a pull request' 2 \
+  --events "$T/chain-merge-no-pr.jsonl" --day "$DAY" --repo-digest "$DIGEST" --synthesize-before-merge 1
+
 # (6) The input file checksum is unchanged by a synthesizing run.
 before=$(cksum "$FIX/day-without-fleet-rows.json")
 run --input "$FIX/day-without-fleet-rows.json" --synthesize-before-merge 1

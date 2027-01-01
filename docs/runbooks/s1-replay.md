@@ -36,7 +36,8 @@ Both modes accept:
   the own merges of batch-opened PRs from both sides before comparing.
 - `--synthesize-before-merge <seconds>` — a signed integer within ±3600. For
   each counted shell merge, synthesize a fleet `would-merge` row recorded
-  that many seconds before the merge. Omit it to evaluate the day as
+  that many seconds before the merge. A merge into a chain branch gets no row,
+  because the comparison leaves it out. Omit it to evaluate the day as
   recorded.
 
 `--input` and `--events` are mutually exclusive; `--day`, `--repo-digest` and

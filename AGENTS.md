@@ -135,6 +135,8 @@ runner environment allowlist to smuggle a setting through.
 
 - `FLEET_GATE_PHASES` — set to `1` on the operator host to split a conducted run's gate: fast commands (build, typecheck, lint, architecture lint, sync check, and any unclassified command) run beside review, slow ones (tests, shell tests, e2e, duplication) run at acceptance after both reviews pass, keyed to the exact head. Off by default; off leaves the single gate unchanged, and a run gated in phases while it was on fails closed at acceptance if it has been turned off. Owner OK 2026-12-18.
 
+- `FLEET_CI_FIX_MERGED_TREE` — `1` on the operator host makes the brief of a CI-fix round name the merged tree its checks ran on. Off by default.
+
 - `FLEET_GC_GRACE_HOURS` (default 72; a set but empty or invalid value turns the rule off) and `FLEET_GC_BUNDLE_DIR` (an
   absolute directory, default `<pool root>/../worktree-bundles`) — the operator-host configuration of the conductor
   worktree gc's grace-period reap. A clean worktree of a terminal run whose HEAD was never published, with no open pull
