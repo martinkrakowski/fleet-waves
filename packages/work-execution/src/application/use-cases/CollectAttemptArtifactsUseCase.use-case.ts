@@ -7,7 +7,7 @@
  * fact, never as success; a first pass whose commits change nothing is one.
  */
 
-import type { ActionJournalEntryRecord, AttemptRecord } from '../../domain/execution-records.js';
+import type { ActionJournalEntryRecord, AttemptRecord, CollectedAttemptArtifacts } from '../../domain/execution-records.js';
 import { endedOnProviderRateLimit } from '../../domain/lane-end-limit.js';
 import { isStoppedWithReceipt } from '../../domain/stopped-attempt.js';
 import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
@@ -255,16 +255,16 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
     const hasResult =
       collected.artifacts.commitsSinceBase.length > 0 &&
       !(await changedNothingSinceBase(this.deps.artifactPort, attempt, collected.artifacts.headCommit));
-    const outcome: AttemptOutcomeValue = hasResult ? 'done' : 'no-commit';
+    // A lane that added no commit and ended on a provider's rate limit was refused: its seat may rest, and a fix round
+    // goes to its next seat instead of counting as a round without progress.
+    const limited =
+      (await addedNoCommit(this.deps.attemptRepo, attempt, collected.artifacts)) &&
+      (await endedOnRateLimit(this.deps.artifactPort, attempt));
+    const outcome: AttemptOutcomeValue = hasResult && !limited ? 'done' : 'no-commit';
     // S1: no commit is a stop reason a fallback seat may wait for. A specific reason already
     // recorded (a refusal or a limit such as length or step-cap) is kept, never replaced.
-    // A lane without any commit that ended on a provider's rate limit was refused: its seat may rest.
-    const collectedStopReason: StopReasonValue =
-      outcome !== 'no-commit'
-        ? 'none'
-        : collected.artifacts.commitsSinceBase.length === 0 && (await endedOnRateLimit(this.deps.artifactPort, attempt))
-          ? 'rate-limited'
-          : 'no-commit';
+    const withoutResult: StopReasonValue = limited ? 'rate-limited' : 'no-commit';
+    const collectedStopReason: StopReasonValue = outcome === 'no-commit' ? withoutResult : 'none';
     const stopReason = keptStopReason(attempt.stopReason, collectedStopReason);
 
     const nowIso = new Date().toISOString();
@@ -390,6 +390,22 @@ export async function changedNothingSinceBase(
   } catch {
     return false;
   }
+}
+
+/** Whether the lane stands where the attempt found it: at the base, or for a fix at the head its prior was collected at. */
+async function addedNoCommit(
+  attempts: Pick<AttemptRepositoryPort, 'findAttemptById'>,
+  attempt: AttemptRecord,
+  artifacts: Pick<CollectedAttemptArtifacts, 'commitsSinceBase' | 'headCommit'>,
+): Promise<boolean> {
+  if (artifacts.commitsSinceBase.length === 0) {
+    return true;
+  }
+  if (attempt.kind !== 'fix' || attempt.priorAttemptId === null) {
+    return false;
+  }
+  const prior = await attempts.findAttemptById(attempt.priorAttemptId);
+  return prior?.artifacts?.headCommit === artifacts.headCommit;
 }
 
 /** Whether the attempt's own session output ends on a provider's rate limit. An output that cannot be read never says so. */

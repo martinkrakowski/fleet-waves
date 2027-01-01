@@ -13,6 +13,7 @@ import type { StopReasonValue } from '../../../domain/value-objects/StopReason.v
 import { AttemptArtifactAdapter } from '../../../infrastructure/adapters/AttemptArtifactAdapter.adapter.js';
 import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
 import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
+import type { AttemptArtifactPort } from '../../ports/out/AttemptArtifactPort.out-port.js';
 import type { CommandExecutorPort } from '../../ports/out/CommandExecutorPort.out-port.js';
 import { CollectAttemptArtifactsUseCase } from '../CollectAttemptArtifactsUseCase.use-case.js';
 import { seatBarResolver } from '../seat-bar.js';
@@ -86,9 +87,19 @@ function endedLane(log: string | null, recorded: StopReasonValue = 'none') {
     dir, logPath, attemptRepo,
     collect: async () => {
       await attemptRepo.saveAttempt(attempt);
-      const artifactPort = new AttemptArtifactAdapter({ executor });
+      const real = new AttemptArtifactAdapter({ executor });
+      // Without the sealing of the manifest, which is not looked at here.
+      const artifactPort: AttemptArtifactPort = {
+        verifyIgnoredPaths: real.verifyIgnoredPaths.bind(real),
+        placeFrozenBrief: real.placeFrozenBrief.bind(real),
+        collectCompletedAttemptArtifacts: real.collectCompletedAttemptArtifacts.bind(real),
+        readChangedPaths: real.readChangedPaths.bind(real),
+        readSessionOutputTail: real.readSessionOutputTail.bind(real),
+      };
       const result = await new CollectAttemptArtifactsUseCase({ attemptRepo, journal: new ExecutionJournalAdapter(), artifactPort })
-        .collectAttemptArtifacts({ attemptId: 'attempt-1', completionReceipt });
+        .collectAttemptArtifacts({
+          attemptId: 'attempt-1', workOrderId: 'wo-1', worktreePath: dir, baseCommit, expectedArtifacts: [], completionReceipt,
+        });
       expect(result.outcome).toBe('collected');
       const saved = await attemptRepo.findAttemptById('attempt-1');
       return { outcome: saved?.outcome, stopReason: saved?.stopReason };
@@ -99,7 +110,7 @@ function endedLane(log: string | null, recorded: StopReasonValue = 'none') {
 const LIMITED = { outcome: 'no-commit', stopReason: 'rate-limited' };
 const PLAIN = { outcome: 'no-commit', stopReason: 'no-commit' };
 
-describe('collecting a lane that ended on a provider rate limit', () => {
+describe('collecting a lane that ended on a provider rate limit', { timeout: 30_000 }, () => {
   it('records the limit as the stop reason when there is no commit', async () => {
     expect(await endedLane(output(START, RETRY, ERROR)).collect()).toEqual(LIMITED);
   });

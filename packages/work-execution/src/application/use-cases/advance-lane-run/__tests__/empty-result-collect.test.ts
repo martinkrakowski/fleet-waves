@@ -80,12 +80,14 @@ interface LaneOptions {
   readonly stopReason?: StopReasonValue;
   /** The last seat's start was refused, and the refusal named the first seat as the next one. */
   readonly startRefused?: boolean;
+  /** What the last attempt's session wrote last. */
+  readonly sessionTail?: string;
   /** The run's journalled states; the last one is `collecting`, or `seat-failed` after a refused start. */
   readonly states?: readonly LaneRunStateValue[];
 }
 
 /** A run whose latest attempt has ended in a real worktree and is not collected yet. */
-async function setup({ earlier = [], last = 'first-pass', stopReason = 'none', startRefused = false, states = [] }: LaneOptions = {}) {
+async function setup({ earlier = [], last = 'first-pass', stopReason = 'none', startRefused = false, states = [], sessionTail }: LaneOptions = {}) {
   const worktree = mkdtempSync(join(tmpdir(), 'empty-result-'));
   roots.push(worktree);
   git(worktree, 'init', '--quiet', '--initial-branch=main');
@@ -138,6 +140,7 @@ async function setup({ earlier = [], last = 'first-pass', stopReason = 'none', s
     verifyArtifactManifest: async () => ({ outcome: 'sealed' }),
     collectCompletedAttemptArtifacts: real.collectCompletedAttemptArtifacts.bind(real),
     readChangedPaths: real.readChangedPaths.bind(real),
+    readSessionOutputTail: async () => sessionTail ?? null,
   } as unknown as AttemptArtifactPort;
 
   const runRepo = new LaneRunRepositoryAdapter();
@@ -171,6 +174,8 @@ async function setup({ earlier = [], last = 'first-pass', stopReason = 'none', s
       laneDiffCheckFor: () => null, editOnlyModeOf: () => 'not-edit-only',
     }),
     collectAttemptArtifacts: new CollectAttemptArtifactsUseCase({ attemptRepo, journal: executionJournal, artifactPort }),
+    // Only the key of a fix prepare is looked at, and it is written before these are asked.
+    ...(sessionTail === undefined ? {} : { prepareFixAttempt: {}, reviewRequest: {}, prepareBrief: {} } as unknown as Partial<AdvanceLaneRunDependencies>),
   };
   return {
     worktree, failing,
@@ -280,6 +285,35 @@ describe('collecting a fix round that adds an empty commit to real work', () => 
     emptyCommit(lane.worktree);
     lane.failing.diff = true;
     expect(await lane.advance()).toMatchObject(COLLECTED);
+    expect(await lane.advance()).toEqual({ outcome: 'entered', state: 'gating' });
+  }, 30_000);
+});
+
+describe('collecting a fix round that ended on a provider rate limit', () => {
+  const work = (dir: string) => commit(dir, 'work\n');
+  const sessionTail = JSON.stringify({
+    type: 'error', timestamp: 1798823587510, sessionID: 'session-1',
+    error: { type: 'provider.rate-limit', message: 'Rate limit exceeded', status: 429 },
+  }) + '\n';
+  const fixRound = (states: readonly LaneRunStateValue[]) => setup({ earlier: [work], last: 'fix', states, sessionTail });
+
+  it.each([['review', 'code-review'], ['gate', 'gating']] as const)(
+    'gives the same round to the next seat when a failed %s drove it, without a new gate or review',
+    async (_name, source) => {
+      const lane = await fixRound([source, 'fixing']);
+      expect(await lane.advance()).toMatchObject(COLLECTED);
+      expect(await lane.attempt()).toMatchObject({ outcome: 'no-commit', stopReason: 'rate-limited' });
+      expect(await lane.advance()).toEqual({ outcome: 'entered', state: 'seat-failed' });
+      expect(await lane.advance()).toMatchObject({ step: 'prepare', key: `${RUN_ID}/r1/prepare/1/a3` });
+    },
+    30_000,
+  );
+
+  it('goes to the gate when the round added a commit before the limit', async () => {
+    const lane = await fixRound(['code-review', 'fixing']);
+    commit(lane.worktree, 'fixed\n');
+    expect(await lane.advance()).toMatchObject(COLLECTED);
+    expect(await lane.attempt()).toMatchObject({ outcome: 'done', stopReason: 'none' });
     expect(await lane.advance()).toEqual({ outcome: 'entered', state: 'gating' });
   }, 30_000);
 });
