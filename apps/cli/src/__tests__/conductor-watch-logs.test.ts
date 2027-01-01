@@ -338,11 +338,16 @@ describe('conductor watch logs', () => {
       releaseDriver = resolve;
     });
     const order: string[] = [];
+    let stopCalled: (() => void) | undefined;
+    const driverStopping = new Promise<void>((resolve) => {
+      stopCalled = resolve;
+    });
     const realStop = ConductorWatchLogs.prototype.stop;
     const stopSpy = vi.spyOn(ConductorWatchLogs.prototype, 'stop').mockImplementation(async function (
       this: ConductorWatchLogs,
       waitMs?: number,
     ) {
+      stopCalled?.();
       await realStop.call(this, waitMs);
       order.push('step stopped');
     });
@@ -352,7 +357,10 @@ describe('conductor watch logs', () => {
         order.push('driver ended');
         return code;
       });
-      await vi.waitFor(() => expect(stopSpy).toHaveBeenCalledTimes(1));
+      // The real driver writes its state to the disk before it stops, so the wait ends with the stop itself or,
+      // without one, with the driver, and not after a fixed time.
+      await Promise.race([driverStopping, ended]);
+      expect(stopSpy).toHaveBeenCalledTimes(1);
       expect(order).toEqual([]);
       releaseDriver?.(runRecord(RUN_IDS[0]!));
       expect(await ended).toBe(0);
