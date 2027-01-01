@@ -458,17 +458,25 @@ export const BOARD_RUN_JOURNAL_READ_TIMEOUT_MS = 15_000;
  * The read's own answer, or a rejection once it runs past the deadline. The
  * timer is always cleared, and the losing promise's later rejection is handled
  * by the race, so nothing is left dangling.
+ *
+ * The read is told whether the deadline has already passed (`isExpired`), so a
+ * read that answers late can give up instead of doing more work for a pass
+ * that has already failed closed.
  */
 async function withJournalReadDeadline<T>(
   timeoutMs: number,
-  read: () => Promise<T>,
+  read: (isExpired: () => boolean) => Promise<T>,
 ): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let expired = false;
   const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error("board run-journal read timed out")), timeoutMs);
+    timer = setTimeout(() => {
+      expired = true;
+      reject(new Error("board run-journal read timed out"));
+    }, timeoutMs);
   });
   try {
-    return await Promise.race([read(), deadline]);
+    return await Promise.race([read(() => expired), deadline]);
   } finally {
     if (timer !== undefined) {
       clearTimeout(timer);
@@ -978,7 +986,8 @@ export function createConfiguredWorkComposition(
   // not-read instead of reading as complete.
   // The run list and the journal read share one deadline: a store that never
   // answers marks the runs source unavailable instead of holding the whole
-  // pass open.
+  // pass open. A run list that answers after the deadline does not start the
+  // journal read: that pass has already failed closed.
   // The map belongs to the pass that read it, so it travels in that pass's own
   // async context: two concurrent passes would otherwise overwrite one map
   // between the per-run awaits, and the first pass would read the second's run
@@ -988,8 +997,14 @@ export function createConfiguredWorkComposition(
     list: async () => {
       const { records, runStates } = await withJournalReadDeadline(
         BOARD_RUN_JOURNAL_READ_TIMEOUT_MS,
-        async () => {
+        async (isExpired) => {
           const listed = await laneRunRepo.list();
+          // A run list that answers after the deadline leaves this pass already
+          // failed closed: the journal read would serve a pass that has given
+          // up, so it is not started.
+          if (isExpired()) {
+            throw new Error("board run-journal read timed out");
+          }
           const states = await laneRunJournal.readRunStates(
             listed.map((record) => record.runId),
           );
