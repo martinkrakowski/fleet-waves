@@ -1,0 +1,450 @@
+/**
+ * A chain record's file name is a hash of `owner/repo/chain`, so a chain
+ * recorded under the earlier name of the repository was not found under the
+ * current one. These tests pin the two-name lookup of the chain store: a chain
+ * is read and updated under either name, a new chain keeps the name it was
+ * given, two files for one chain are refused, and a look-alike name finds
+ * nothing.
+ */
+
+import { createHash } from 'node:crypto';
+import { existsSync, promises as fs } from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { types } from 'node:util';
+
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import { ReviewChainUseCase } from '../../../application/use-cases/ReviewChainUseCase.use-case.js';
+import { StartChainUseCase } from '../../../application/use-cases/StartChainUseCase.use-case.js';
+import { createChainRecord } from '../../../domain/chain-records.js';
+import type { ChainRecord, ChainRepositoryRef } from '../../../domain/chain-records.js';
+import { ChainRepositoryAdapter } from '../ChainRepositoryAdapter.adapter.js';
+
+/** The earlier name of this repository, and its current one. */
+const EARLIER: ChainRepositoryRef = { owner: 'martinkrakowski', repo: 'fleet-v2' };
+const CURRENT: ChainRepositoryRef = { owner: 'martinkrakowski', repo: 'fleet-waves' };
+const SHA = '0123456789abcdef0123456789abcdef01234567';
+const TIP = 'fedcba9876543210fedcba9876543210fedcba98';
+const NOW = '2026-11-05T10:00:00.000Z';
+const CHAIN = 'example';
+const ACTION_KEY = 'chain-start-1';
+const REVIEWER = 'provider/grok-4.7';
+const IMPLEMENTER = 'provider/glm-5.3';
+const KEY = `chain-review/${CHAIN}@${TIP.slice(0, 12)}`;
+const REQUEST_ID = `chain-review:${CHAIN}:${TIP.slice(0, 12)}`;
+
+function deadline(ms = 60_000): string {
+  return new Date(Date.now() + ms).toISOString();
+}
+
+describe('chain records under either name of the repository', () => {
+  let stateDir: string;
+  let adapter: ChainRepositoryAdapter;
+
+  beforeEach(async () => {
+    stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-chain-names-'));
+    adapter = new ChainRepositoryAdapter({ stateDir });
+  });
+
+  afterEach(async () => {
+    await fs.rm(stateDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  /** The file a chain of one name is stored in. */
+  function fileOf(repository: ChainRepositoryRef, chainName = CHAIN): string {
+    const key = createHash('sha256').update(`${repository.owner}/${repository.repo}/${chainName}`).digest('hex');
+    return path.join(stateDir, 'chains', `${key}.json`);
+  }
+
+  function recordOf(
+    chainName = CHAIN,
+    actionKey = ACTION_KEY,
+    repository: ChainRepositoryRef = CURRENT,
+  ): ChainRecord {
+    const created = createChainRecord({
+      repository,
+      chainName,
+      expectedHeadSha: SHA,
+      actionKey,
+      createdAtIso: NOW,
+    });
+    if (!created.ok) throw new Error('setup');
+    return created.record;
+  }
+
+  /** The bytes the store itself writes for one record. */
+  async function writeRecordFile(repository: ChainRepositoryRef, record: ChainRecord): Promise<string> {
+    await fs.mkdir(path.join(stateDir, 'chains'), { recursive: true });
+    const target = fileOf(repository, record.chainName);
+    await fs.writeFile(target, `${JSON.stringify(record, null, 2)}\n`);
+    return target;
+  }
+
+  function readCmd(repository: ChainRepositoryRef, chainName = CHAIN) {
+    return { repository, chainName, deadlineIso: deadline() };
+  }
+
+  function outcomeCmd(repository: ChainRepositoryRef, actionKey = ACTION_KEY) {
+    return {
+      repository,
+      chainName: CHAIN,
+      actionKey,
+      expectedRevision: 1,
+      state: 'started',
+      reason: null,
+      deadlineIso: deadline(),
+    } as never;
+  }
+
+  function pinCmd(repository: ChainRepositoryRef) {
+    return {
+      repository,
+      chainName: CHAIN,
+      expectedRevision: 2,
+      pin: {
+        headSha: TIP,
+        requestId: REQUEST_ID,
+        key: KEY,
+        pinnedAtIso: NOW,
+      },
+      deadlineIso: deadline(),
+    } as never;
+  }
+
+  function refreshIntentCmd(repository: ChainRepositoryRef) {
+    return {
+      repository,
+      chainName: CHAIN,
+      key: `chain-refresh/${CHAIN}@${SHA.slice(0, 12)}`,
+      mainSha: SHA,
+      expectedRevision: 2,
+      atIso: NOW,
+      deadlineIso: deadline(),
+    } as never;
+  }
+
+  function refreshOutcomeCmd(repository: ChainRepositoryRef) {
+    return {
+      repository,
+      chainName: CHAIN,
+      key: `chain-refresh/${CHAIN}@${SHA.slice(0, 12)}`,
+      expectedRevision: 3,
+      outcome: 'merged',
+      atIso: NOW,
+      deadlineIso: deadline(),
+    } as never;
+  }
+
+  function sweptCmd(repository: ChainRepositoryRef) {
+    return {
+      repository,
+      chainName: CHAIN,
+      expectedRevision: 4,
+      sweptAtIso: NOW,
+      deadlineIso: deadline(),
+    } as never;
+  }
+
+  /** The names of the listed records, so the order of the scan never decides the answer. */
+  function listedNames(result: { readonly status: string; readonly records?: readonly ChainRecord[] }): string[] {
+    return (result.records ?? []).map((record) => `${record.repository.repo}/${record.chainName}`).sort();
+  }
+
+  it('a chain stored under the earlier name is read and updated under the current one', async () => {
+    const record = recordOf(CHAIN, ACTION_KEY, EARLIER);
+    expect(await adapter.recordChainIntent({ record, deadlineIso: deadline() })).toEqual({ outcome: 'recorded' });
+    expect(existsSync(fileOf(EARLIER))).toBe(true);
+
+    const read = await adapter.readChain(readCmd(CURRENT));
+    expect(read).toEqual({ status: 'ok', record });
+    expect(read.status === 'ok' && read.record.repository).toEqual(EARLIER);
+
+    expect(await adapter.recordChainOutcome(outcomeCmd(CURRENT))).toEqual({ outcome: 'recorded' });
+
+    // the update went back to the file the record was read from
+    const stored = JSON.parse(await fs.readFile(fileOf(EARLIER), 'utf8')) as ChainRecord;
+    expect(stored).toMatchObject({ state: 'started', revision: 2, repository: EARLIER });
+    expect(existsSync(fileOf(CURRENT))).toBe(false);
+  });
+
+  it('an active chain under one name blocks a second intent under the other', async () => {
+    expect(await adapter.recordChainIntent({ record: recordOf(CHAIN, ACTION_KEY, EARLIER), deadlineIso: deadline() })).toEqual({
+      outcome: 'recorded',
+    });
+    expect(await adapter.recordChainOutcome(outcomeCmd(EARLIER))).toEqual({ outcome: 'recorded' });
+
+    const second = recordOf(CHAIN, 'chain-start-2', CURRENT);
+    expect(await adapter.recordChainIntent({ record: second, deadlineIso: deadline() })).toEqual({
+      outcome: 'refused',
+      reason: 'chain-exists',
+    });
+
+    // the first record stands and nothing was written under the current name
+    expect(existsSync(fileOf(CURRENT))).toBe(false);
+    const stored = JSON.parse(await fs.readFile(fileOf(EARLIER), 'utf8')) as ChainRecord;
+    expect(stored).toMatchObject({ state: 'started', revision: 2, actionKey: ACTION_KEY });
+  });
+
+  it('listing under either name returns both', async () => {
+    // one chain under the earlier name, one under the current name
+    await adapter.recordChainIntent({ record: recordOf('alpha', 'k-alpha', EARLIER), deadlineIso: deadline() });
+    await adapter.recordChainIntent({ record: recordOf('beta', 'k-beta', CURRENT), deadlineIso: deadline() });
+
+    const underEarlier = await adapter.listChains({ repository: EARLIER, deadlineIso: deadline() });
+    const underCurrent = await adapter.listChains({ repository: CURRENT, deadlineIso: deadline() });
+    expect(underEarlier.status).toBe('ok');
+    expect(underCurrent.status).toBe('ok');
+    expect(listedNames(underEarlier)).toEqual(['fleet-v2/alpha', 'fleet-waves/beta']);
+    expect(listedNames(underCurrent)).toEqual(['fleet-v2/alpha', 'fleet-waves/beta']);
+
+    // a chain with two files is listed as both records
+    await writeRecordFile(CURRENT, recordOf('alpha', 'k-alpha', CURRENT));
+    const withTwoFiles = await adapter.listChains({ repository: EARLIER, deadlineIso: deadline() });
+    expect(listedNames(withTwoFiles)).toEqual(['fleet-v2/alpha', 'fleet-waves/alpha', 'fleet-waves/beta']);
+
+    // the memory store answers the same way
+    const memory = new ChainRepositoryAdapter();
+    await memory.recordChainIntent({ record: recordOf('alpha', 'k-alpha', EARLIER), deadlineIso: deadline() });
+    await memory.recordChainIntent({ record: recordOf('beta', 'k-beta', CURRENT), deadlineIso: deadline() });
+    expect(listedNames(await memory.listChains({ repository: EARLIER, deadlineIso: deadline() }))).toEqual([
+      'fleet-v2/alpha',
+      'fleet-waves/beta',
+    ]);
+    expect(listedNames(await memory.listChains({ repository: CURRENT, deadlineIso: deadline() }))).toEqual([
+      'fleet-v2/alpha',
+      'fleet-waves/beta',
+    ]);
+  });
+
+  it('a new chain keeps the given name in its file name', async () => {
+    expect(await adapter.recordChainIntent({ record: recordOf(CHAIN, ACTION_KEY, CURRENT), deadlineIso: deadline() })).toEqual({
+      outcome: 'recorded',
+    });
+    expect(existsSync(fileOf(CURRENT))).toBe(true);
+    expect(existsSync(fileOf(EARLIER))).toBe(false);
+    const stored = JSON.parse(await fs.readFile(fileOf(CURRENT), 'utf8')) as ChainRecord;
+    expect(stored.repository).toEqual(CURRENT);
+  });
+
+  it('two files for one chain are refused', async () => {
+    const earlierFile = await writeRecordFile(EARLIER, recordOf(CHAIN, 'k-earlier', EARLIER));
+    const currentFile = await writeRecordFile(CURRENT, recordOf(CHAIN, 'k-current', CURRENT));
+    const earlierBytes = await fs.readFile(earlierFile, 'utf8');
+    const currentBytes = await fs.readFile(currentFile, 'utf8');
+
+    // a read refuses: two files hold one chain
+    expect(await adapter.readChain(readCmd(CURRENT))).toEqual({ status: 'unreadable', reason: 'identity-mismatch' });
+    expect(await adapter.readChain(readCmd(EARLIER))).toEqual({ status: 'unreadable', reason: 'identity-mismatch' });
+
+    // every write refuses with the refusal an unreadable record gives today
+    expect(await adapter.recordChainIntent({ record: recordOf(CHAIN, 'k-new', CURRENT), deadlineIso: deadline() })).toEqual({
+      outcome: 'refused',
+      reason: 'record-unreadable',
+    });
+    expect(await adapter.recordChainOutcome(outcomeCmd(CURRENT))).toEqual({
+      outcome: 'refused',
+      reason: 'record-unreadable',
+    });
+    expect(await adapter.recordChainReviewPin(pinCmd(CURRENT))).toEqual({
+      outcome: 'refused',
+      reason: 'chain-unreadable',
+    });
+    expect(await adapter.recordChainRefreshIntent(refreshIntentCmd(CURRENT))).toEqual({
+      outcome: 'refused',
+      reason: 'record-unreadable',
+    });
+    expect(await adapter.recordChainRefreshOutcome(refreshOutcomeCmd(CURRENT))).toEqual({
+      outcome: 'refused',
+      reason: 'record-unreadable',
+    });
+    expect(await adapter.recordChainSwept(sweptCmd(CURRENT))).toEqual({
+      outcome: 'refused',
+      reason: 'record-unreadable',
+    });
+
+    // nothing was written, merged or renamed
+    expect(await fs.readFile(earlierFile, 'utf8')).toBe(earlierBytes);
+    expect(await fs.readFile(currentFile, 'utf8')).toBe(currentBytes);
+    expect((await fs.readdir(path.join(stateDir, 'chains'))).sort()).toEqual(
+      [path.basename(earlierFile), path.basename(currentFile)].sort(),
+    );
+  });
+
+  it('a record of another repository is still refused', async () => {
+    const other: ChainRepositoryRef = { owner: 'other', repo: 'app' };
+    await writeRecordFile(CURRENT, recordOf(CHAIN, ACTION_KEY, other));
+
+    expect(await adapter.readChain(readCmd(CURRENT))).toEqual({ status: 'unreadable', reason: 'identity-mismatch' });
+    expect(await adapter.recordChainOutcome(outcomeCmd(CURRENT))).toEqual({
+      outcome: 'refused',
+      reason: 'record-unreadable',
+    });
+    expect(await fs.readdir(path.join(stateDir, 'chains'))).toEqual([path.basename(fileOf(CURRENT))]);
+  });
+
+  it('a look-alike name finds no chain', async () => {
+    const other: ChainRepositoryRef = { owner: 'other', repo: 'fleet-waves' };
+    expect(await adapter.recordChainIntent({ record: recordOf(CHAIN, ACTION_KEY, other), deadlineIso: deadline() })).toEqual({
+      outcome: 'recorded',
+    });
+
+    const lookAlike: ChainRepositoryRef = { owner: 'other', repo: 'fleet-v2' };
+    expect(await adapter.readChain(readCmd(lookAlike))).toEqual({ status: 'not-found' });
+    expect(await adapter.listChains({ repository: lookAlike, deadlineIso: deadline() })).toEqual({
+      status: 'ok',
+      records: [],
+    });
+  });
+
+  it('starting a chain recorded under the earlier name answers its record', async () => {
+    expect(await adapter.recordChainIntent({ record: recordOf(CHAIN, ACTION_KEY, EARLIER), deadlineIso: deadline() })).toEqual({
+      outcome: 'recorded',
+    });
+    expect(await adapter.recordChainOutcome(outcomeCmd(EARLIER))).toEqual({ outcome: 'recorded' });
+
+    const useCase = new StartChainUseCase({
+      chains: adapter,
+      forge: {
+        isConfigured: () => true,
+        async performMergeForgeAction() {
+          throw new Error('the chain was started already');
+        },
+        async readMergeBranchHead() {
+          throw new Error('the chain was started already');
+        },
+      },
+      isProxy: types.isProxy,
+    });
+
+    const decision = await useCase.startChain({
+      repository: CURRENT,
+      chainName: CHAIN,
+      expectedHeadSha: SHA,
+      actionKey: ACTION_KEY,
+      nowIso: NOW,
+      deadlineIso: deadline(),
+    });
+    expect(decision.outcome).toBe('started');
+    expect(decision.record).toMatchObject({ state: 'started', revision: 2, repository: EARLIER });
+  });
+
+  it('a chain review finds the record under the earlier name', async () => {
+    expect(await adapter.recordChainIntent({ record: recordOf(CHAIN, ACTION_KEY, EARLIER), deadlineIso: deadline() })).toEqual({
+      outcome: 'recorded',
+    });
+    expect(await adapter.recordChainOutcome(outcomeCmd(EARLIER))).toEqual({ outcome: 'recorded' });
+
+    const useCase = new ReviewChainUseCase({
+      chains: adapter,
+      forge: {
+        isConfigured: () => true,
+        async readPullRequest() {
+          throw new Error('not used');
+        },
+        async listOpenPullRequestsByBase() {
+          return { outcome: 'listed', pullRequests: [] };
+        },
+      },
+      branches: {
+        async readMergeBranchHead() {
+          return { outcome: 'found', headSha: TIP };
+        },
+      },
+      reviews: {
+        async requestReview() {
+          return {
+            outcome: 'receipt',
+            receipt: {
+              receiptId: 'rr-chain-1',
+              requestId: REQUEST_ID,
+              kind: 'pre-merge',
+              reviewerModel: REVIEWER,
+              candidateHeadSha: TIP,
+              verdict: 'passed',
+              findings: [],
+            },
+          };
+        },
+        async findReviewReceipt() {
+          throw new Error('not used');
+        },
+        async findLatestReceiptOfKind() {
+          throw new Error('not used');
+        },
+      },
+      receipts: {
+        async readReceiptsForHead() {
+          throw new Error('not used');
+        },
+      },
+      laneRuns: {
+        async list() {
+          return [
+            {
+              runId: 'run-1',
+              workOrderId: 'wo-1',
+              prNumber: 11,
+              attemptIds: ['attempt-1'],
+              baseBranch: `chain/${CHAIN}`,
+            },
+          ] as never;
+        },
+      },
+      attempts: {
+        async findAttemptById() {
+          return {
+            id: 'attempt-1',
+            workOrderId: 'wo-1',
+            seatSelection: {
+              role: 'implement',
+              seatIndex: 0,
+              seatId: 'seat-1',
+              model: IMPLEMENTER,
+              tool: null,
+              variant: null,
+              agent: null,
+            },
+            completionReceipt: {
+              attemptId: 'attempt-1',
+              sessionId: 'session-1',
+              endedAtIso: NOW,
+              authoritative: true,
+              exitStatus: 0,
+              stoppedByRequest: false,
+            },
+            artifacts: { headCommit: TIP, commitsSinceBase: [], collectedArtifactPaths: [], notes: 'present' },
+          } as never;
+        },
+      },
+      mergeQueue: {
+        async listMergeEntries() {
+          return [{ entryId: 'entry-1', pullRequest: 11, state: 'merged' }] as never;
+        },
+      },
+    });
+
+    const result = await useCase.startChainReview({
+      projectId: 'project-1',
+      repository: CURRENT,
+      chainName: CHAIN,
+      chainHeadSha: TIP,
+      policyRevision: 'policy-1',
+      reviewerModel: REVIEWER,
+      nowIso: NOW,
+      deadlineIso: deadline(),
+    });
+    expect(result).toEqual({
+      outcome: 'started',
+      requestId: REQUEST_ID,
+      key: KEY,
+      headSha: TIP,
+      reviewerModel: REVIEWER,
+    });
+
+    // the pin went onto the record stored under the earlier name
+    const stored = JSON.parse(await fs.readFile(fileOf(EARLIER), 'utf8')) as ChainRecord;
+    expect(stored).toMatchObject({ revision: 3, repository: EARLIER });
+    expect(stored.reviewPin).toMatchObject({ headSha: TIP, key: KEY });
+  });
+});
