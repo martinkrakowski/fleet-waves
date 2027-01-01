@@ -471,9 +471,8 @@ describe('the base update of a failed slow gate', () => {
 
   it('waits while the run on the base is pending and starts no second one', async () => {
     const run = await rejectedRun({ answers: [{ state: 'pending' }, { state: 'pending' }] });
-    for (const _pass of [1, 2]) {
-      expect(await run.advance()).toEqual({ outcome: 'waiting', reason: 'gate-pending' });
-    }
+    const waiting = { outcome: 'waiting', reason: 'gate-pending' };
+    expect([await run.advance(), await run.advance()]).toEqual([waiting, waiting]);
     expect([run.replays, run.briefs]).toEqual([[], []]);
     expect((await run.entries()).filter((entry) => entry.key === run.repeatKey)).toMatchObject([{ kind: 'intent' }]);
     expect(await run.advance()).toMatchObject(UPDATED);
