@@ -1,0 +1,375 @@
+/**
+ * Mutation-proof host run: one foreground command copies a caller's worktree
+ * into a private folder, binds that copy to the exact diff the caller gave,
+ * optionally reverts the source patch, and runs the test command there.
+ * The caller's repository is read only; no `git worktree add` is ever used.
+ *
+ * All host output is decoded once at this boundary. A lost host connection lets
+ * the script run to its own limit; a test program that starts its own session is
+ * outside `timeout`, and no process search or signalling is performed here.
+ */
+
+import {
+  MUTATION_DIFF_MAX_LENGTH,
+  type MutationProofPort,
+  type MutationProofRevertedRunRead,
+  type MutationProofRunRead,
+  type MutationProofTestRun,
+} from '@fleet/evidence-and-acceptance';
+
+import type {
+  CommandExecutorPort,
+  CommandRunOptions,
+  CommandRunResult,
+} from '../../application/ports/out/CommandExecutorPort.out-port.js';
+import { CLEANUP_SH } from './BaseTestRun.helper.js';
+import { readGateSlotCapacity } from './GateSlotBudget.helper.js';
+import {
+  CLONE_GIT_CONFIG_PINS,
+  CLONE_LOCAL_GIT_ENV_VARS,
+  filesAreReadable,
+  pinnedLocalGitArgv,
+  RECORDED_OBJECTS_GIT_ENV_VARS,
+} from './GitClonePinning.helper.js';
+import {
+  ABS_PATH_SH, decodeSuite, isTransportOk, MAX_PROTOCOL_SLACK, MAX_REPORT_BYTES,
+  STATE_ROOT_SH, TMP_BASE_SH,
+} from './HostTestProof.helper.js';
+
+export interface MutationProofRunOptions {
+  /** Executor of the host that holds the worktree. */
+  readonly executor: CommandExecutorPort;
+  readonly gateSlot: { readonly path: string; readonly slots: number };
+  /** Wall-clock budget of each short read; default 30 000 ms. */
+  readonly commandTimeoutMs?: number;
+  /** Wall-clock budget of the copy, install, build and tests; 1..1500 s, default 1500. */
+  readonly workSeconds?: number;
+}
+
+const LOCK_WAIT_SECONDS = 600;
+const SLOT_WAIT_SECONDS = 600;
+const KILL_GRACE_SECONDS = 10;
+const BASE_COMMIT_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const MAX_COMMAND_ENTRIES = 64;
+const ERROR_RUN: MutationProofTestRun = { result: 'error', testCount: 0 };
+const TIMEOUT_RUN: MutationProofTestRun = { result: 'timeout', testCount: 0 };
+const REFUSAL_WORDS = new Set(['no-slot', 'install-failed', 'setup-failed', 'worktree-changed', 'link-outside']);
+
+/** The one diff command used for the read, the name list and the copy's binding check. */
+export const MUTATION_DIFF_GIT_ARGS = [
+  '-c', 'core.quotePath=true', 'diff', '--no-color', '--no-ext-diff', '--no-textconv',
+  '--full-index', '--no-renames', '--src-prefix=a/', '--dst-prefix=b/', '-U3',
+  '--diff-algorithm=myers', '--no-indent-heuristic', '--ignore-submodules=none',
+] as const;
+
+const HOST_DIFF_ENV = ['env', 'GIT_CONFIG_NOSYSTEM=1', 'GIT_CONFIG_GLOBAL=/dev/null', 'GIT_OPTIONAL_LOCKS=0'];
+const GIT_PINS_SH = CLONE_GIT_CONFIG_PINS.join(' ');
+const DIFF_FLAGS_SH = MUTATION_DIFF_GIT_ARGS.join(' ');
+const COPY_GIT_ENV_SH = [
+  'GIT_CONFIG_NOSYSTEM=1', 'GIT_CONFIG_GLOBAL=/dev/null', 'GIT_OPTIONAL_LOCKS=0',
+  ...CLONE_LOCAL_GIT_ENV_VARS, ...RECORDED_OBJECTS_GIT_ENV_VARS,
+].filter((value, index, all) => all.indexOf(value) === index).join(' ');
+
+/** Copy, binding, revert, install, build and test command, under the work limit. */
+export const MUTATION_PROOF_INNER_SCRIPT = String.raw`
+` + ABS_PATH_SH + String.raw`exec 9>&-
+set -f
+umask 077
+trap 'exit 143' HUP INT TERM
+wt=$1; base=$2; tmp=$3; work=$tmp/work
+nl='
+'
+mkdir -p -- "$tmp/in" "$tmp/tmp" "$tmp/template" "$work" || exit 3
+cd -- "$work" || exit 3
+head -c "$4" < "$tmp/stdin" > "$tmp/in/diff" || exit 3
+tail -c +"$(($4 + 1))" < "$tmp/stdin" > "$tmp/in/rest" || exit 3
+head -c "$5" < "$tmp/in/rest" > "$tmp/in/source.patch" || exit 3
+tail -c +"$(($5 + 1))" < "$tmp/in/rest" > "$tmp/in/args" || exit 3
+{ cat -- "$tmp/in/args"; printf '%s\0' --reporter=json "--outputFile=$tmp/report.json" --maxWorkers=2 --coverage.enabled=false; } > "$tmp/in/full-args" || exit 3
+cgit() { env ${COPY_GIT_ENV_SH} git -C "$work" ${GIT_PINS_SH} "$@"; }
+raw=$(env ${COPY_GIT_ENV_SH} git -C "$wt" ${GIT_PINS_SH} rev-parse --path-format=absolute --git-common-dir 2>/dev/null && printf x) || exit 3
+common=${"$"}{raw%x}
+case $common in *"$nl") common=${"$"}{common%"$nl"};; *) exit 3;; esac
+case $common in *"$nl"*) exit 3;; esac
+abs_path "$common" || exit 3
+[ -d "$common/objects" ] || exit 3
+if [ "$7" = sha256 ]; then cgit init -q --template="$tmp/template" --object-format=sha256 "$work" || exit 3
+else cgit init -q --template="$tmp/template" "$work" || exit 3; fi
+mkdir -p -- "$work/.git/objects/info" || exit 3
+printf '%s\n' "$common/objects" > "$work/.git/objects/info/alternates" || exit 3
+cgit read-tree "$base" || exit 3
+cgit checkout-index -a || exit 3
+env ${COPY_GIT_ENV_SH} git -C "$wt" ${GIT_PINS_SH} ${DIFF_FLAGS_SH} --name-status -z "$base" -- > "$tmp/in/status" || exit 3
+awk -v del="$tmp/in/delete.names" -v add="$tmp/in/copy.names" 'BEGIN{RS="\0"} { if (NR%2==1) st=$0; else if (st=="D") printf "%s\0",$0>del; else printf "%s\0",$0>add }' "$tmp/in/status" || exit 3
+if [ -s "$tmp/in/delete.names" ]; then xargs -0 -r -a "$tmp/in/delete.names" rm -f -- || exit 3; fi
+if [ -s "$tmp/in/copy.names" ]; then
+  tar -C "$wt" --null --verbatim-files-from --no-recursion -T "$tmp/in/copy.names" -cf - | tar -C "$work" --no-recursion -xf - || exit 3
+  GIT_LITERAL_PATHSPECS=1 cgit add -A -f -N --pathspec-from-file="$tmp/in/copy.names" --pathspec-file-nul || exit 3
+fi
+find "$work" -path "$work/.git" -prune -o -type l -exec sh -c '
+  work=$1; shift
+  for link do
+    target=$(readlink -- "$link") || exit 1
+    case $target in /*) exit 1;; esac
+    dir=${"$"}{link%/*}
+    resolved=$(realpath -m -- "$dir/$target") || exit 1
+    case $resolved in "$work"/*) ;; *) exit 1;; esac
+  done
+' fleet-mutation-link "$work" {} + || exit 7
+cgit ${DIFF_FLAGS_SH} "$base" -- > "$tmp/in/copy.diff" || exit 3
+cmp -s -- "$tmp/in/diff" "$tmp/in/copy.diff" || exit 6
+if [ "$6" = yes ]; then
+  [ -s "$tmp/in/source.patch" ] || exit 8
+  cgit apply -R --check --whitespace=nowarn "$tmp/in/source.patch" || exit 8
+  cgit apply -R --whitespace=nowarn "$tmp/in/source.patch" || exit 8
+  cgit apply --check --whitespace=nowarn "$tmp/in/source.patch" || exit 8
+fi
+PATH="$work/node_modules/.bin:$PATH"
+clean() { env -i PATH="$PATH" HOME="$HOME" ${"$"}{LANG:+"LANG=$LANG"} TMPDIR="$tmp/tmp" "$@"; }
+clean yarn install --immutable || exit 4
+clean yarn build || exit 5
+xargs -0 -x -a "$tmp/in/full-args" env -i PATH="$PATH" HOME="$HOME" ${"$"}{LANG:+"LANG=$LANG"} TMPDIR="$tmp/tmp" sh -c '"$@"; printf "%s\n" "$?" > "'"$tmp"'/code"' fleet-test </dev/null >"$tmp/test.log" 2>&1
+exit 0
+`;
+
+/** One foreground host command; values travel as arguments, input on stdin. */
+export const MUTATION_PROOF_OUTER_SCRIPT = String.raw`
+` + STATE_ROOT_SH + ABS_PATH_SH + TMP_BASE_SH + String.raw`
+` + CLEANUP_SH + String.raw`root=$state/fleet-v2/mutation-proof
+tmp=; dir=; job=
+finish() {
+  trap '' EXIT HUP INT TERM
+  if [ -n "$job" ]; then pkill -TERM -P "$job" || kill -TERM "$job"; wait "$job"; fi
+  cleanup
+  [ -z "$dir" ] || rm -rf -- "$dir"
+  exit "$1"
+}
+stop() { finish 143; }
+trap stop EXIT
+trap stop HUP INT TERM
+cd / || finish 3
+tmp_base_ok "$tmpbase" || finish 3
+mkdir -p -- "$root" 2>/dev/null || finish 3
+checked=0
+for rec in "$root"/*; do
+  [ -d "$rec" ] && [ ! -L "$rec" ] || continue
+  checked=$((checked + 1)); [ "$checked" -le 8 ] || break
+  recbase=; recpath=
+  if [ -f "$rec/tmpbase" ] && [ ! -L "$rec/tmpbase" ]; then IFS= read -r recbase < "$rec/tmpbase"; fi
+  if [ -f "$rec/private" ] && [ ! -L "$rec/private" ]; then IFS= read -r recpath < "$rec/private"; fi
+  [ "$recbase" = "$tmpbase" ] && tmp_base_ok "$recbase" || continue
+  parent=${"$"}{recpath%/*}; name=${"$"}{recpath##*/}; suffix=${"$"}{name#fleet-mutation-proof.}
+  case $name in fleet-mutation-proof.??????) case $suffix in *[!A-Za-z0-9._-]*) continue;; esac;; *) continue;; esac
+  [ "$parent" = "$recbase" ] || continue
+  started=
+  if [ -f "$rec/started" ] && [ ! -L "$rec/started" ]; then IFS= read -r started < "$rec/started"; fi
+  case $started in ''|*[!0-9]*) started=$(stat -c %Y -- "$rec" 2>/dev/null) ;; esac
+  case $started in ''|*[!0-9]*) continue;; esac
+  age=$(($(date +%s) - started)); [ "$age" -lt 0 ] && age=0
+  [ "$age" -gt 3000 ] || continue
+  [ -d "$recpath" ] && [ ! -L "$recpath" ] || continue
+  mv -f -- "$rec/private" "$rec/private.lost" 2>/dev/null || continue
+  (trap '' HUP; tmp=$recpath; cleanup) </dev/null >/dev/null 2>&1 &
+  rm -rf -- "$rec"
+done
+tmp=$(mktemp -d "$tmpbase/fleet-mutation-proof.XXXXXX") || finish 3
+dir=$root/${"$"}{tmp##*/}
+mkdir -m 700 -- "$dir" || finish 3
+printf '%s\n' "$tmpbase" > "$dir/tmpbase" || finish 3
+printf '%s\n' "$tmp" > "$dir/private" || finish 3
+date +%s > "$dir/started" || finish 3
+cat > "$tmp/stdin" || finish 3
+flock -o -w 600 -E 76 "$root/host.lock" env FLEET_V2_GATE_SLOTS="$4" FLEET_V2_GATE_WAIT_MAX_SECONDS=600 "$3" timeout -k 10 "$5" sh -c "${"$"}{11}" fleet-mutation-proof-inner "$1" "$2" "$tmp" "$6" "$7" "$8" "$9" 2>"$tmp/stderr" &
+job=$!
+wait "$job"
+rc=$?; job=; word=
+case $rc in
+  0) word=done;; 3) word=setup-failed;; 4) word=install-failed;; 5) word=build-failed;;
+  6) word=worktree-changed;; 7) word=link-outside;; 8) word=patch-not-reverted;;
+  75) if [ "$(tail -n 1 -- "$tmp/stderr")" = 'gate-slot: no slot within the wait limit' ]; then word=no-slot; fi;;
+  76) word=no-slot;; 124|137) word=timeout;;
+  *) if [ "$rc" -gt 128 ]; then word=setup-failed; fi;;
+esac
+[ -n "$word" ] || word=setup-failed
+printf 'WORD %s\n' "$word"
+code=0
+if [ -f "$tmp/code" ] && [ ! -L "$tmp/code" ]; then IFS= read -r code < "$tmp/code"; fi
+case $code in ''|*[!0-9]*) code=0;; esac
+printf 'CODE %s\n' "$code"
+if [ -f "$tmp/report.json" ] && [ ! -L "$tmp/report.json" ]; then head -c "${"$"}{10}" < "$tmp/report.json" || :; fi
+finish 0
+`;
+
+type ValidOptions = {
+  readonly executor: CommandExecutorPort;
+  readonly gateSlot: { readonly path: string; readonly slots: number };
+  readonly commandTimeoutMs: number;
+  readonly workSeconds: number;
+};
+
+function readOptions(input: unknown): ValidOptions | null {
+  try {
+    if (input === null || typeof input !== 'object' || Array.isArray(input)) return null;
+    const o = input as Record<string, unknown>;
+    if (Object.keys(o).some((key) => !['executor', 'gateSlot', 'commandTimeoutMs', 'workSeconds'].includes(key))) return null;
+    const executor = o['executor'];
+    if (executor === null || typeof executor !== 'object' || typeof (executor as { run?: unknown }).run !== 'function') return null;
+    const slot = o['gateSlot'];
+    if (slot === null || typeof slot !== 'object' || Array.isArray(slot)) return null;
+    const fields = slot as Record<string, unknown>;
+    const keys = Object.keys(fields);
+    if (keys.length !== 2 || !keys.includes('path') || !keys.includes('slots')) return null;
+    const path = fields['path'];
+    const slots = fields['slots'];
+    if (typeof path !== 'string' || !path.startsWith('/') || /[\0\r\n]/.test(path)) return null;
+    if (!Number.isSafeInteger(slots) || (slots as number) < 1 || (slots as number) > 64) return null;
+    const timeout = o['commandTimeoutMs'];
+    if (timeout !== undefined && (!Number.isSafeInteger(timeout) || (timeout as number) < 1)) return null;
+    const work = o['workSeconds'];
+    if (work !== undefined && (!Number.isSafeInteger(work) || (work as number) < 1 || (work as number) > 1500)) return null;
+    return { executor: executor as CommandExecutorPort, gateSlot: { path, slots: slots as number },
+      commandTimeoutMs: (timeout as number | undefined) ?? 30_000, workSeconds: (work as number | undefined) ?? 1500 };
+  } catch { return null; }
+}
+
+/** Exact keys and typed fields of one port request; never runs a throwing getter outward. */
+function readFields(input: unknown, fields: readonly string[]): Record<string, unknown> | null {
+  try {
+    if (input === null || typeof input !== 'object' || Array.isArray(input)) return null;
+    const keys = Object.keys(input);
+    if (keys.length !== fields.length || fields.some((field) => !keys.includes(field))) return null;
+    const holder = input as Record<string, unknown>;
+    const path = holder['worktreePath'];
+    if (typeof path !== 'string' || !path.startsWith('/') || /[\0\r\n]/.test(path)) return null;
+    const base = holder['baseCommit'];
+    if (typeof base !== 'string' || !BASE_COMMIT_PATTERN.test(base)) return null;
+    if (fields.includes('testCommand')) {
+      const command = holder['testCommand'];
+      if (!Array.isArray(command) || command.length < 1 || command.length > MAX_COMMAND_ENTRIES ||
+          command.some((entry) => typeof entry !== 'string' || entry.length === 0 || entry.includes('\0'))) return null;
+    }
+    for (const field of ['diff', 'sourcePatch']) {
+      if (fields.includes(field)) {
+        const value = holder[field];
+        if (typeof value !== 'string' || value.length > MUTATION_DIFF_MAX_LENGTH) return null;
+      }
+    }
+    return holder;
+  } catch { return null; }
+}
+
+async function call(executor: CommandExecutorPort, argv: readonly string[], options: CommandRunOptions): Promise<CommandRunResult | null> {
+  try { return await executor.run(argv, options); } catch { return null; }
+}
+
+interface HostAnswer { readonly word: string; readonly code: number; readonly report: string; }
+
+function decodeAnswer(stdout: string): HostAnswer | null {
+  const first = stdout.indexOf('\n');
+  const second = stdout.indexOf('\n', first + 1);
+  if (first < 0 || second < 0) return null;
+  const head = /^WORD ([a-z-]+)$/.exec(stdout.slice(0, first));
+  const code = /^CODE (\d{1,9})$/.exec(stdout.slice(first + 1, second));
+  if (head === null || code === null) return null;
+  const value = Number(code[1]);
+  return Number.isSafeInteger(value) ? { word: head[1]!, code: value, report: stdout.slice(second + 1) } : null;
+}
+
+/** Decode the finished run once: suite status catches load errors decodeReport drops. */
+function decodeRun(answer: HostAnswer): MutationProofTestRun {
+  const report = answer.report;
+  if (answer.word !== 'done' || report.length === 0 || report.length > MAX_REPORT_BYTES || report.includes('\uFFFD')) return ERROR_RUN;
+  let parsed: unknown;
+  try { parsed = JSON.parse(report); } catch { return ERROR_RUN; }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return ERROR_RUN;
+  const suites = (parsed as Record<string, unknown>)['testResults'];
+  if (!Array.isArray(suites) || suites.length === 0) return ERROR_RUN;
+  let passed = 0;
+  let failed = 0;
+  for (const suite of suites) {
+    const assertions = decodeSuite(suite);
+    if (assertions === null) return ERROR_RUN;
+    const status = (suite as Record<string, unknown>)['status'];
+    if (typeof status !== 'string' || status.length > 64 || /[\r\n]/.test(status)) return ERROR_RUN;
+    const suiteFailed = assertions.filter((a) => a.status === 'failed').length;
+    if (status === 'failed' && suiteFailed === 0) return ERROR_RUN;
+    for (const assertion of assertions) {
+      if (assertion.status === 'passed') passed += 1;
+      else if (assertion.status === 'failed') failed += 1;
+    }
+  }
+  if (passed + failed === 0) return ERROR_RUN;
+  if (answer.code === 0) return failed === 0 ? { result: 'pass', testCount: passed } : ERROR_RUN;
+  return failed > 0 ? { result: 'fail', testCount: passed + failed } : ERROR_RUN;
+}
+
+function refusal(word: string, reverted: boolean): string {
+  if (reverted) return word === 'patch-not-reverted' ? 'source-patch-not-reverted' : 'run-refused';
+  if (word === 'patch-not-reverted') return 'source-patch-not-reverted';
+  return REFUSAL_WORDS.has(word) ? word : 'unknown-word';
+}
+
+/** One mutation-proof port for the host that holds the caller's worktree; nothing is remembered between calls. */
+export function createMutationProofPort(options: unknown): MutationProofPort {
+  const valid = readOptions(options);
+  const refuse = (reverted: boolean, reason: string) =>
+    reverted ? { ok: false, reason: 'run-refused' as const } : { ok: false, reason };
+  const runOne = async (request: unknown, fields: readonly string[], reverted: boolean) => {
+    if (valid === null) return refuse(reverted, 'setup-failed');
+    const parsed = readFields(request, fields);
+    if (parsed === null) return refuse(reverted, 'invalid-input');
+    const diff = parsed['diff'] as string;
+    const sourcePatch = fields.includes('sourcePatch') ? (parsed['sourcePatch'] as string) : '';
+    const command = parsed['testCommand'] as readonly string[];
+    const timeoutMs = (LOCK_WAIT_SECONDS + SLOT_WAIT_SECONDS + valid.workSeconds + KILL_GRACE_SECONDS + 60) * 1000;
+    const input = diff + sourcePatch + command.map((entry) => `${entry}\0`).join('');
+    const argv = ['sh', '-c', MUTATION_PROOF_OUTER_SCRIPT, 'fleet-mutation-proof',
+      parsed['worktreePath'] as string, parsed['baseCommit'] as string,
+      valid.gateSlot.path, String(readGateSlotCapacity(valid.gateSlot.slots)), String(valid.workSeconds),
+      String(Buffer.byteLength(diff, 'utf8')), String(Buffer.byteLength(sourcePatch, 'utf8')),
+      reverted ? 'yes' : 'no', (parsed['baseCommit'] as string).length === 64 ? 'sha256' : 'sha1',
+      String(MAX_REPORT_BYTES + 1), MUTATION_PROOF_INNER_SCRIPT];
+    const result = await call(valid.executor, argv, { timeoutMs, maxBufferBytes: MAX_REPORT_BYTES + MAX_PROTOCOL_SLACK, input });
+    if (result === null || !isTransportOk(result)) return refuse(reverted, 'host-unanswered');
+    const answer = decodeAnswer(result.stdout);
+    if (answer === null) return refuse(reverted, 'unknown-word');
+    if (answer.word === 'timeout') return { ok: true, run: TIMEOUT_RUN };
+    if (answer.word === 'build-failed') return { ok: true, run: ERROR_RUN };
+    if (answer.word === 'done') return { ok: true, run: decodeRun(answer) };
+    return { ok: false, reason: refusal(answer.word, reverted) };
+  };
+
+  return {
+    async readDiff(request: unknown) {
+      if (valid === null) return { ok: false, reason: 'setup-failed' };
+      const parsed = readFields(request, ['worktreePath', 'baseCommit']);
+      if (parsed === null) return { ok: false, reason: 'invalid-input' };
+      const worktreePath = parsed['worktreePath'] as string;
+      const baseCommit = parsed['baseCommit'] as string;
+      const timeoutMs = valid.commandTimeoutMs;
+      try {
+        if (!(await filesAreReadable(valid.executor, worktreePath, timeoutMs))) return { ok: false, reason: 'worktree-untrusted' };
+        const untracked = await call(valid.executor,
+          [...HOST_DIFF_ENV, ...pinnedLocalGitArgv(worktreePath, ['ls-files', '--others', '--exclude-standard', '-z'])],
+          { timeoutMs, maxBufferBytes: 1024 * 1024 + 1 });
+        if (untracked?.errorCode === 'max-buffer') return { ok: false, reason: 'untracked-files-present' };
+        if (untracked === null || !isTransportOk(untracked)) return { ok: false, reason: 'diff-unreadable' };
+        if (untracked.stdout !== '') return { ok: false, reason: 'untracked-files-present' };
+        const diff = await call(valid.executor,
+          [...HOST_DIFF_ENV, ...pinnedLocalGitArgv(worktreePath, [...MUTATION_DIFF_GIT_ARGS, baseCommit, '--'])],
+          { timeoutMs, maxBufferBytes: 4 * MUTATION_DIFF_MAX_LENGTH });
+        if (diff?.errorCode === 'max-buffer') return { ok: false, reason: 'diff-too-large' };
+        if (diff === null || !isTransportOk(diff)) return { ok: false, reason: 'diff-unreadable' };
+        if (diff.stdout.length > MUTATION_DIFF_MAX_LENGTH) return { ok: false, reason: 'diff-too-large' };
+        if (diff.stdout.includes('\uFFFD')) return { ok: false, reason: 'diff-not-text' };
+        return { ok: true, diff: diff.stdout };
+      } catch { return { ok: false, reason: 'diff-unreadable' }; }
+    },
+    async runBaselineTests(request: unknown) {
+      return (await runOne(request, ['worktreePath', 'baseCommit', 'diff', 'testCommand'], false)) as MutationProofRunRead;
+    },
+    async runRevertedTests(request: unknown) {
+      return (await runOne(request, ['worktreePath', 'baseCommit', 'diff', 'sourcePatch', 'testCommand'], true)) as MutationProofRevertedRunRead;
+    },
+  };
+}

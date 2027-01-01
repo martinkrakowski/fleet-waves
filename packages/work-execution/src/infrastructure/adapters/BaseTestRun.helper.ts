@@ -58,7 +58,7 @@ const MAX_PASSING_TITLES = 500;
 const LOST_AGE_SECONDS = 3000;
 
 /** Delete the private folder `$tmp`, also when a test left a closed folder in it. */
-const CLEANUP_SH = String.raw`cleanup() {
+export const CLEANUP_SH = String.raw`cleanup() {
   [ -n "$tmp" ] || return 0
   rm -rf -- "$tmp" && return 0
   chmod -R u+rwX -- "$tmp"
