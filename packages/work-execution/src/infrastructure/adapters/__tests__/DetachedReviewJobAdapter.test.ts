@@ -49,7 +49,8 @@ async function until<T>(read: () => Promise<T> | T, done: (value: T) => boolean,
   return value;
 }
 
-describe('DetachedReviewJobAdapter', () => {
+// These tests start shell scripts and wait for them: up to 6 s on an idle machine, so the default of 5 s is too tight.
+describe('DetachedReviewJobAdapter', { timeout: 30_000 }, () => {
   let base: string;
   let root: string;
   let adapter: DetachedReviewJobAdapter;
