@@ -61,6 +61,9 @@ import type {
 } from '../../domain/work-board-facts.js';
 import { OWNER_QUESTIONS_PAGE_SIZE, OWNER_QUESTIONS_READ_LIMIT } from '../../application/ports/out/OwnerItemsReadPort.out-port.js';
 import type {
+  AwaitedMerge,
+  AwaitedMergesReader,
+  AwaitedMergesReadOutcome,
   OwnerItemsReadOutcome,
   OwnerItemsReadPort,
   OwnerQuestionsReadOutcome,
@@ -544,7 +547,40 @@ function continuesQuestionWalk(
     && !seenCursors.has(nextBefore);
 }
 
-export class OwnerItemsReadAdapter implements OwnerItemsReadPort {
+/** The most pages of merge items one read takes; what lies past them is reported, never dropped in silence. */
+const AWAITED_MERGE_PAGES = 10;
+
+/** One listed page: each element beside its mapped fact; null when any part cannot be trusted. */
+function validatedPage(
+  raw: unknown,
+  isProxy: ProxyDetector,
+): { readonly entries: readonly { readonly fact: BoardOwnerItemFact; readonly element: unknown }[]; readonly truncated: boolean } | null {
+  const snapped = snap(raw, isProxy);
+  if (snapped === null || snapped.outcome !== 'listed' || !hasExactKeys(snapped, ['outcome', 'items', 'truncated'])) {
+    return null;
+  }
+  const elements = denseElements(snapped.items, LIST_OWNER_ITEMS_LIMIT, isProxy);
+  if (elements === null || typeof snapped.truncated !== 'boolean') {
+    return null;
+  }
+  const entries: { fact: BoardOwnerItemFact; element: unknown }[] = [];
+  for (const element of elements) {
+    const fact = validatedEntry(element, isProxy);
+    if (fact === null) {
+      return null;
+    }
+    entries.push({ fact, element });
+  }
+  return { entries, truncated: snapped.truncated };
+}
+
+/** True when the listed item is closed because its pull request was closed without a merge. */
+function closedWithoutMerge(element: unknown, isProxy: ProxyDetector): boolean {
+  const item = snap(snap(element, isProxy)?.item, isProxy);
+  return snap(item?.resolution, isProxy)?.kind === 'pr-closed';
+}
+
+export class OwnerItemsReadAdapter implements OwnerItemsReadPort, AwaitedMergesReader {
   private readonly delegate: OwnerItemsReadDelegate | undefined;
   private readonly nowIso: () => string;
   private readonly isProxy: ProxyDetector;
@@ -584,31 +620,51 @@ export class OwnerItemsReadAdapter implements OwnerItemsReadPort {
       return UNAVAILABLE_ITEMS;
     }
     const readAtIso = this.readNowIso();
-    const snapped = snap(raw, this.isProxy);
-    if (snapped === null || snapped.outcome !== 'listed') {
-      return UNAVAILABLE_ITEMS;
-    }
-    if (!hasExactKeys(snapped, ['outcome', 'items', 'truncated'])) {
-      return UNAVAILABLE_ITEMS;
-    }
+    const page = validatedPage(raw, this.isProxy);
     // Strict rule: a truncated, omitted or non-boolean `truncated` never reads
     // as a complete list.
-    if (snapped.truncated !== false) {
+    if (page === null || page.truncated) {
       return UNAVAILABLE_ITEMS;
     }
-    const elements = denseElements(snapped.items, LIST_OWNER_ITEMS_LIMIT, this.isProxy);
-    if (elements === null) {
-      return UNAVAILABLE_ITEMS;
+    return { outcome: 'read', readAtIso, items: page.entries.map(({ fact }) => fact) };
+  }
+
+  async readAwaitedMerges({ closedSinceIso }: { readonly closedSinceIso: string }): Promise<AwaitedMergesReadOutcome> {
+    const listOwnerItems = this.delegate?.listOwnerItems;
+    if (typeof listOwnerItems !== 'function') {
+      return { outcome: 'not-read', reason: 'not-configured' };
     }
-    const items: BoardOwnerItemFact[] = [];
-    for (const element of elements) {
-      const fact = validatedEntry(element, this.isProxy);
-      if (fact === null) {
-        return UNAVAILABLE_ITEMS;
+    const awaited: AwaitedMerge[] = [];
+    let complete = true;
+    try {
+      for (const filter of [{ state: 'open' }, { state: 'closed', leftSinceIso: closedSinceIso }] as const) {
+        const facts: BoardOwnerItemFact[] = [];
+        let more = true;
+        for (let page = 0; more && page < AWAITED_MERGE_PAGES; page += 1) {
+          const request = { ...filter, kind: 'merge' as const, offset: page * LIST_OWNER_ITEMS_LIMIT };
+          const read = validatedPage(
+            await withDelegateDeadline(() => Promise.resolve(listOwnerItems(request)), this.deadlineMs),
+            this.isProxy,
+          );
+          if (read === null) {
+            return { outcome: 'not-read', reason: 'unavailable' };
+          }
+          const wanted = read.entries.filter(({ element }) => filter.state === 'open' || closedWithoutMerge(element, this.isProxy));
+          facts.push(...wanted.map(({ fact }) => fact));
+          more = read.truncated;
+        }
+        complete = complete && !more;
+        facts.sort((left, right) => Date.parse(left.createdAtIso) - Date.parse(right.createdAtIso));
+        for (const { projectId, refs } of facts) {
+          for (const ref of refs) {
+            if (ref.kind === 'pr') awaited.push({ projectId, repository: ref.repository, number: ref.number });
+          }
+        }
       }
-      items.push(fact);
+    } catch {
+      return { outcome: 'not-read', reason: 'unavailable' };
     }
-    return { outcome: 'read', readAtIso, items };
+    return { outcome: 'read', awaited, complete };
   }
 
   async readQuestions(): Promise<OwnerQuestionsReadOutcome> {

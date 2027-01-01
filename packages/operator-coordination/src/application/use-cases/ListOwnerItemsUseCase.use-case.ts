@@ -33,7 +33,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 /** The only keys a filter may carry; any other key is a malformed filter, never an unfiltered read. */
-const FILTER_KEYS: ReadonlySet<string | symbol> = new Set(['projectId', 'state', 'kind', 'leftSinceIso']);
+const FILTER_KEYS: ReadonlySet<string | symbol> = new Set(['projectId', 'state', 'kind', 'leftSinceIso', 'offset']);
 
 /** The refusal reason for a `leftSinceIso`, or null when it is absent or usable with this state. */
 function leftSinceError(leftSinceIso: unknown, state: unknown): string | null {
@@ -91,6 +91,7 @@ export class ListOwnerItemsUseCase implements ListOwnerItemsPort {
     let state: unknown;
     let kind: unknown;
     let leftSinceIso: unknown;
+    let offset: unknown;
     let unknownKey = false;
     try {
       unknownKey = Reflect.ownKeys(request).some((key) => !FILTER_KEYS.has(key));
@@ -98,6 +99,7 @@ export class ListOwnerItemsUseCase implements ListOwnerItemsPort {
       state = request.state;
       kind = request.kind;
       leftSinceIso = request.leftSinceIso;
+      offset = request.offset ?? 0;
     } catch {
       return {
         outcome: 'refused',
@@ -115,7 +117,9 @@ export class ListOwnerItemsUseCase implements ListOwnerItemsPort {
     if (
       (projectId !== undefined && (typeof projectId !== 'string' || projectId.length === 0)) ||
       (state !== undefined && !OWNER_ITEM_STATES.includes(state as never)) ||
-      (kind !== undefined && !OWNER_ITEM_KINDS.includes(kind as never))
+      (kind !== undefined && !OWNER_ITEM_KINDS.includes(kind as never)) ||
+      !Number.isSafeInteger(offset) ||
+      (offset as number) < 0
     ) {
       return {
         outcome: 'refused',
@@ -156,8 +160,8 @@ export class ListOwnerItemsUseCase implements ListOwnerItemsPort {
     }
     return {
       outcome: 'listed',
-      items: items.slice(0, LIST_OWNER_ITEMS_LIMIT),
-      truncated: items.length > LIST_OWNER_ITEMS_LIMIT,
+      items: items.slice(offset as number, (offset as number) + LIST_OWNER_ITEMS_LIMIT),
+      truncated: items.length > (offset as number) + LIST_OWNER_ITEMS_LIMIT,
     };
   }
 }

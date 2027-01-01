@@ -56,6 +56,7 @@ import {
   ImportLanePlanUseCase,
   ImportTrainStateUseCase,
   LinkPullRequestUseCase,
+  OwnerItemsReadAdapter,
   OwnerItemsWriteAdapter,
   RecordBriefReadUseCase,
   SyncPlanDecisionsUseCase,
@@ -109,6 +110,7 @@ import {
   observationEventKind,
   readGateDeclaredEnvironmentDigest,
   readGateToolchainVersions,
+  readTaskCacheKeepOut,
   sha256HexDigest,
   flagAuditGap,
   gatherSeatSelectionFacts,
@@ -842,6 +844,19 @@ export function composeExecution(input: ComposeExecutionInput) {
         toolchainVersions: readGateToolchainVersions,
         declaredEnvironmentDigest: readGateDeclaredEnvironmentDigest,
       },
+      // The folders a gate's task cache root may not be, inside it or around
+      // it: the state folder, the worktree roots and the clone folders.
+      taskCacheKeepOut: () =>
+        readTaskCacheKeepOut({
+          stateDir,
+          hosts: installationModel?.hosts ?? {},
+          listProfiles: async () => {
+            const listed = await coordination.listProjectProfilesReadOnly.listProjectProfiles({});
+            return listed.outcome === 'listed'
+              ? { outcome: 'listed', profiles: listed.profiles }
+              : { outcome: 'refused' };
+          },
+        }),
     }),
     journal: executionJournal,
     computeDigest: sha256HexDigest,
@@ -968,6 +983,16 @@ export function composeExecution(input: ComposeExecutionInput) {
           mergeRecords: mergeRecordRepository,
           links: lanePlanRepository,
           ownerItems: ownerItemsWrite,
+          ownerItemsRead: new OwnerItemsReadAdapter(
+            { listOwnerItems: (request) => coordination.listOwnerItemsReadOnly.listOwnerItems(request) },
+            () => new Date().toISOString(),
+            { isProxy: types.isProxy },
+          ),
+          // Read-only: a sync never moves an unreadable work order file aside.
+          workOrders:
+            stateDir === undefined || stateDir.trim().length === 0
+              ? workOrderRepository
+              : new WorkOrderRepositoryAdapter({ stateDir, readOnly: true }),
           profiles: readOnlyProfileRead(coordination),
           isProxy: types.isProxy,
           nowIso: () => new Date().toISOString(),

@@ -128,6 +128,7 @@ async function resolveCreditFloorItems(
   runtime: FleetCliRuntime,
   attentionProjectId: (() => Promise<string | null>) | undefined,
   warningConfigured: boolean,
+  signal?: AbortSignal,
 ): Promise<void> {
   const projectId = (await attentionProjectId?.().catch(() => null)) ?? null;
   if (projectId === null) {
@@ -137,21 +138,37 @@ async function resolveCreditFloorItems(
     runtime,
     projectId,
     (kind) => kind.startsWith('credit-floor-') || (!warningConfigured && kind.startsWith('credit-warning-')),
+    signal,
   );
 }
 
-/** Resolve the open notices of one project whose kind matches; a refused resolve throws. */
+/**
+ * Resolve the open notices of one project whose kind matches; a refused resolve throws. Each is resolved only at
+ * the revision listed, and nothing is resolved from a list that came after the caller stopped waiting, so a late
+ * call never closes a notice raised since.
+ */
 async function resolveCreditItems(
   runtime: FleetCliRuntime,
   projectId: string,
   matches: (kind: string) => boolean,
+  signal?: AbortSignal,
 ): Promise<void> {
   const { listAttentionItems, clearAttentionItem } = runtime.coordination;
   const { items } = await listAttentionItems.listAttentionItems({ state: 'open', projectId });
-  for (const { item } of items) {
+  if (signal?.aborted === true) {
+    throw new Error(CREDIT_NOTICE_UNRESOLVED);
+  }
+  for (const { item, revision } of items) {
     if (item.projectId === projectId && matches(item.kind)) {
       const result = await clearAttentionItem.clearAttentionItem(
-        { action: 'resolve', projectId: item.projectId, kind: item.kind, subject: item.subject, reason: 'resolved' },
+        {
+          action: 'resolve',
+          projectId: item.projectId,
+          kind: item.kind,
+          subject: item.subject,
+          reason: 'resolved',
+          expectedRevision: revision,
+        },
         'machine',
         'fleet-v2-conductor',
       );
@@ -170,8 +187,8 @@ function creditWarningOf(runtime: FleetCliRuntime, warnUsd: number): NonNullable
       const { items } = await runtime.coordination.listAttentionItems.listAttentionItems({ state: 'open', projectId });
       return items.some(({ item }) => item.projectId === projectId && item.kind === kind);
     },
-    closeNotices: (projectId, kinds) =>
-      resolveCreditItems(runtime, projectId, (kind) => (kinds as readonly string[]).includes(kind)),
+    closeNotices: (projectId, kinds, signal) =>
+      resolveCreditItems(runtime, projectId, (kind) => (kinds as readonly string[]).includes(kind), signal),
   };
 }
 
@@ -931,8 +948,8 @@ export function buildLiveConductorDriver(
               setHalt: conductor.halt,
               recordAttentionItem: (body, actor) => conductor.recordAttentionItem(body, actor),
               // A method, not an arrow: the project is the one this object names when the pass asks.
-              resolveAttentionItems() {
-                return resolveCreditFloorItems(runtime, this.attentionProjectId, creditFloor.warnUsd !== undefined);
+              resolveAttentionItems(signal) {
+                return resolveCreditFloorItems(runtime, this.attentionProjectId, creditFloor.warnUsd !== undefined, signal);
               },
               attentionProjectId,
             },

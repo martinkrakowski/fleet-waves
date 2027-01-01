@@ -378,10 +378,12 @@ export interface AdvanceLaneRunDependencies {
   /** BASE1b: the project profile read that names the clone to resolve the base tip against; absent → no refresh park. */
   readonly profileRead?: Pick<ProjectProfileReadPort, 'readProjectProfile'>;
   /**
-   * When it is present, a run whose slow checks failed only in files outside the unit is replayed onto a newer
-   * `main` once per round, and is checked and reviewed again; absent means off. Nothing reads it yet.
+   * When it is present together with `failingTestsOnBase`, a run whose slow checks failed only in tests that fail on
+   * the base too is replayed onto a newer `main` once per round, and is checked and reviewed again; absent means off.
    */
   readonly acceptanceBaseUpdate?: Pick<WorkspacePort, 'refreshFromMain' | 'resolveBaseTip'>;
+  /** Tells `acceptanceBaseUpdate` whether the unit broke the failing tests; absent means off. */
+  readonly failingTestsOnBase?: FailingTestsOnBasePort;
   /**
    * When it is present, the brief of a fix round that a CI failure opened names the merged tree the checks ran on;
    * absent means off. The brief only gains a section: no tree, head or base changes.

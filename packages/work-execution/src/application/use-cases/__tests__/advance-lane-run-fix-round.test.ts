@@ -65,7 +65,7 @@ import type {
   PrepareBriefPackageResult,
 } from '../../ports/in/PrepareBriefPackagePort.in-port.js';
 import type { PrepareBriefPackageUseCaseRequest } from '../PrepareBriefPackageUseCase.use-case.js';
-import { ORIGINAL_BRIEF_MARKER, originalBriefOf, renderHandoverBrief, SUITES_LEFT_TO_GATE_NOTE } from '../../../domain/lane-run-handover.js';
+import { isRenderableHandoverPath, MAX_HANDOVER_BRIEF_BYTES, ORIGINAL_BRIEF_MARKER, originalBriefOf, renderHandoverBrief, SUITES_LEFT_TO_GATE_NOTE } from '../../../domain/lane-run-handover.js';
 import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
 import type {
   DispatchAttemptRequest,
@@ -325,6 +325,24 @@ function acceptKeyAt(head12: string): string {
   expect(built.ok).toBe(true);
   if (!built.ok) {
     throw new Error('fixture must build an accept key');
+  }
+  return built.key;
+}
+
+/** The key of the CI read at a head: the step the run acts on while it watches the CI. */
+function ciKeyAt(head12: string): string {
+  const built = buildLaneRunStepKey({
+    runId: RUN_ID,
+    round: 0,
+    step: 'ci',
+    seatIndex: 0,
+    attemptOrdinal: null,
+    head12,
+    retry: null,
+  });
+  expect(built.ok).toBe(true);
+  if (!built.ok) {
+    throw new Error('fixture must build a ci key');
   }
   return built.key;
 }
@@ -4698,8 +4716,11 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
   async function roundZeroHarness(
     details: HeadCiFailureDetails | null,
     wiring: { readonly ciFixRounds?: number } = {},
+    manifest: string = FULL_MANIFEST_JSON,
   ): Promise<{ readonly harness: Harness; readonly detailReads: ReadHeadCiFailureDetailsRequest[] }> {
-    const harness = await makeHarness(runRecord({ prNumber: 7 }), [collectedAttempt()], { wireParkNotice: true });
+    const attempt = { ...collectedAttempt(), briefDigest: simpleDeterministicHexDigest(DEFAULT_PROSE + '\n' + manifest) };
+    const harness = await makeHarness(runRecord({ prNumber: 7 }), [attempt], { wireParkNotice: true });
+    harness.setManifest(manifest);
     const accept = acceptKeyAt(HEAD12_A);
     await appendIntent(harness, accept, null, NOW);
     await appendResult(harness, accept, 'completed', 'accepted', NOW);
@@ -4716,6 +4737,31 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
     return { harness, detailReads };
   }
 
+  /** A cancelled fix attempt over the collected one: the previous seat left its work behind. */
+  function cancelledFixAttempt(): AttemptRecord {
+    return {
+      ...collectedAttempt(),
+      id: 'attempt-fix-cancelled',
+      kind: 'fix',
+      fixNumber: 1,
+      priorAttemptId: 'attempt-example-1',
+      state: 'cancelled',
+      outcome: 'stopped',
+      briefDigest: simpleDeterministicHexDigest(NORMALIZED_HANDOVER + '\n' + FULL_MANIFEST_JSON),
+      completionReceipt: null,
+      artifacts: null,
+      seatSelection: {
+        role: 'fix',
+        seatIndex: 0,
+        seatId: 'fx-1',
+        model: 'fix-model-1',
+        tool: 'opencode',
+        variant: null,
+        agent: null,
+      },
+    };
+  }
+
   describe('the merged tree the checks ran on', () => {
     const READ: ReadPullRequestMergeResult = {
       outcome: 'read', mergeCommit: 'd'.repeat(40), baseCommit: 'b'.repeat(40), changedPaths: ['packages/example/src/list.ts'],
@@ -4723,8 +4769,12 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
     const PROFILE = { repository: 'https://forge.example/example/repo', clones: { 'lane-host-example': { path: '/srv/clone' } } };
 
     /** The CI failure and its prepare, with the switch on unless `answer` is undefined. */
-    async function prepareWith(answer: (() => Promise<ReadPullRequestMergeResult>) | undefined, profile: unknown = PROFILE) {
-      const { harness } = await roundZeroHarness({ headSha: COMMIT_A, failureClass: 'other', issues: [] });
+    async function prepareWith(
+      answer: (() => Promise<ReadPullRequestMergeResult>) | undefined,
+      profile: unknown = PROFILE,
+      manifest: string = FULL_MANIFEST_JSON,
+    ) {
+      const { harness } = await roundZeroHarness({ headSha: COMMIT_A, failureClass: 'other', issues: [] }, {}, manifest);
       const requests: ReadPullRequestMergeRequest[] = [];
       Object.assign(harness.deps, {
         profileRead: { readProjectProfile: async () => profile },
@@ -4790,6 +4840,91 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
       });
       expect(await advance(harness)).toMatchObject({ step: 'prepare', reasonCode: 'prepared' });
       expect(readPullRequestMerge).not.toHaveBeenCalled();
+    });
+
+    it('tells the lane about the uncommitted work of the previous seat, without the commands that overwrite it', async () => {
+      // A CI fix round whose previous fix seat was cancelled after a dispatch
+      // refused for a dirty worktree: that seat left its uncommitted work
+      // behind, so the merged-tree section must not tell the lane to apply the
+      // base branch over it.
+      const harness = await makeHarness(
+        runRecord({ prNumber: 7, round: 1, attemptIds: ['attempt-example-1', 'attempt-fix-cancelled'] }),
+        [collectedAttempt(), cancelledFixAttempt()],
+        { wireParkNotice: true },
+      );
+      const accept = acceptKeyAt(HEAD12_A);
+      await appendIntent(harness, accept, null, NOW);
+      await appendResult(harness, accept, 'completed', 'accepted', NOW);
+      const ci = ciKeyAt(HEAD12_A);
+      await appendIntent(harness, ci, null, NOW);
+      await appendResult(harness, ci, 'refused', 'ci-failed', NOW);
+      await conduct(harness, 'fixing', NOW);
+      const dispatch = dispatchKey(1, 0, 2);
+      await appendIntent(harness, dispatch, 'attempt-fix-cancelled', NOW);
+      await appendResult(harness, dispatch, 'refused', 'dispatch-refused', NOW, 'worktree-uncommitted');
+      // The cancelled seat wrote its own handover over the brief.
+      harness.setProse(NORMALIZED_HANDOVER);
+      Object.assign(harness.deps, {
+        profileRead: { readProjectProfile: async () => PROFILE },
+        pullRequestMerge: { readPullRequestMerge: async () => READ },
+      });
+      expect(await advance(harness)).toMatchObject({ step: 'prepare', result: 'completed', reasonCode: 'prepared' });
+      const prose = harness.briefRequests[0]!.proseMarkdown!;
+      expect(prose).toContain('uncommitted edits from the previous seat');
+      expect(prose).not.toContain(`git diff --binary HEAD ${'d'.repeat(40)} | git apply`);
+      expect(prose).not.toContain('must be empty before you edit');
+      const entries = await harness.runJournal.listForRun(RUN_ID);
+      expect(entries.filter((entry) => entry.kind === 'result' && entry.reasonCode === 'prepared').map((entry) => entry.detail))
+        .toEqual(['merged-tree-told']);
+    });
+
+    it('journals the section as omitted when it does not fit, and still prepares the round', async () => {
+      /** A manifest whose proof commands carry about `size` bytes of arguments. */
+      const manifestOf = (size: number) => {
+        const argument = 'x'.repeat(199);
+        const words = Array.from({ length: Math.floor(size / 200) }, () => argument);
+        const commands = Array.from({ length: Math.ceil(words.length / 50) }, (_, index) => ({
+          argv: ['yarn', 'build', ...words.slice(index * 50, (index + 1) * 50)],
+        }));
+        return JSON.stringify({
+          ...(JSON.parse(FULL_MANIFEST_JSON) as Record<string, unknown>),
+          acceptanceSpec: { commitRequired: true, diffCheck: true, commands },
+        });
+      };
+      const bytesOf = (text: string) => new TextEncoder().encode(text).byteLength;
+      const fits = await prepareWith(async () => READ, PROFILE, manifestOf(50_000));
+      expect(fits.prose).toContain(MERGED_TREE_SECTION_HEADING);
+      expect(fits.details).toEqual(['merged-tree-told']);
+
+      // About 700 bytes more than the free room: less than the section itself takes.
+      const room = MAX_HANDOVER_BRIEF_BYTES - bytesOf(fits.prose);
+      const tooLong = await prepareWith(async () => READ, PROFILE, manifestOf(50_000 + room + 800));
+      expect(tooLong.prose).not.toContain(MERGED_TREE_SECTION_HEADING);
+      expect(tooLong.prose).not.toContain('d'.repeat(40));
+      expect(originalBriefOf(tooLong.prose)).toBe(DEFAULT_PROSE);
+      expect(bytesOf(tooLong.prose)).toBeLessThanOrEqual(MAX_HANDOVER_BRIEF_BYTES);
+      expect(tooLong.details).toEqual(['merged-tree-omitted']);
+    });
+
+    it('counts a file with a token-shaped name without naming it', async () => {
+      // The name is assembled at runtime, so this source holds no such literal.
+      const tokenShapedPath = `src/${'gh'}${'p_'}${'A'.repeat(30)}.ts`;
+      const told = await prepareWith(async () => ({ ...READ, changedPaths: [...READ.changedPaths, tokenShapedPath] }));
+      expect(told.prose).toContain('packages/example/src/list.ts\n… and 1 more files');
+      expect(told.prose).not.toContain(tokenShapedPath);
+      expect(told.details).toEqual(['merged-tree-told']);
+    });
+
+    it('journals the section as omitted when the screen leaves it out', async () => {
+      // The path rule lets this credential-shaped name through, so the section
+      // names it and only the screen of the renderer keeps it from the lane.
+      // Assembled at runtime, so this source holds no such literal.
+      const credentialShapedPath = `src/${['antigravity', 'oauth', 'token'].join('-')}.ts`;
+      expect(isRenderableHandoverPath(credentialShapedPath)).toBe(true);
+      const screened = await prepareWith(async () => ({ ...READ, changedPaths: [credentialShapedPath] }));
+      expect(screened.prose).not.toContain(credentialShapedPath);
+      expect(screened.prose).not.toContain(MERGED_TREE_SECTION_HEADING);
+      expect(screened.details).toEqual(['merged-tree-omitted']);
     });
   });
 
