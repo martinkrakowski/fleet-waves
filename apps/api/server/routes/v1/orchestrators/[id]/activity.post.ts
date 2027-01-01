@@ -3,7 +3,7 @@
 import { createError, setResponseStatus } from "h3";
 
 import { readObjectBody, routeParam } from "../../../../wiring/http-input.js";
-import { parseActivitySummary, record } from "../../../../wiring/operator/activity-ring.js";
+import { parseActivitySummary, record, withdraw } from "../../../../wiring/operator/activity-ring.js";
 import { getOperatorComposition } from "../../../../wiring/operator/composition.js";
 import {
   errorEnvelope,
@@ -37,11 +37,11 @@ function sessionRefusal(
   if (found === undefined) {
     return notFoundEnvelope(operationId);
   }
-  if (found.session.status !== "active") {
-    return refusedEnvelope(operationId, RETIRED_REASON);
-  }
   if (found.session.registeredByTokenId !== tokenId) {
     return forbiddenEnvelope(operationId, NOT_OWNER_REASON);
+  }
+  if (found.session.status !== "active") {
+    return refusedEnvelope(operationId, RETIRED_REASON);
   }
   return undefined;
 }
@@ -89,6 +89,21 @@ export default defineEventHandler(async (event) => {
       return finalRefusal.body;
     }
     record(orchestratorId, parsed.summary);
+    // A retirement commits first and drops the summaries afterwards. This read starts after the
+    // record, so it sees the retirement, or the retirement drops the summary after this read.
+    let kept = false;
+    try {
+      const refusal = sessionRefusal(operationId, await snapshotSessions(), orchestratorId, token.tokenId);
+      if (refusal !== undefined) {
+        setResponseStatus(event, refusal.statusCode);
+        return refusal.body;
+      }
+      kept = true;
+    } finally {
+      if (!kept) {
+        withdraw(orchestratorId, parsed.summary);
+      }
+    }
     return successEnvelope(operationId, { outcome: "recorded" });
   } catch (error) {
     const failure = errorEnvelope(operationId, error);
