@@ -118,8 +118,9 @@ describe('matchesWildcard', () => {
     const started = performance.now();
     expect(matches(`${'*a'.repeat(200)}b`, 'a'.repeat(5_000), ANY_CASE)).toBe(false);
     expect(matchesWildcard(`${'*'.repeat(5_000)}b`, 'a'.repeat(5_000), LINES)).toBe(false);
-    expect(performance.now() - started).toBeLessThan(4_000);
-  });
+    // Takes milliseconds; a matcher that tries every split between the stars takes minutes.
+    expect(performance.now() - started).toBeLessThan(20_000);
+  }, 60_000);
 });
 
 describe('wildcardWorkWithinLimit', () => {

@@ -29,6 +29,7 @@ export interface RunMutationProofRequest {
 }
 
 export interface RunMutationProofResult {
+  /** A measurement for shadow use, as MutationProofPort states; never the ground of a gate decision. */
   readonly mode: 'shadow';
   readonly verdict: MutationVerdict;
   readonly reason:

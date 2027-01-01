@@ -2217,9 +2217,35 @@ describe('CO18a3b brief-verify attempt resolution', () => {
     const huge = `brief:${'a'.repeat(2_000_000)}:${BRIEF_DIGEST}`;
     expect(huge.length).toBeGreaterThan(MAX_BRIEF_ATTEMPT_ID_LENGTH);
     const lookup = briefLookup({ findThrows: true, list: async () => { throw new Error('listed'); } });
-    const started = Date.now();
-    await expect(findAttemptForReview(huge, lookup.attempts, lookup.orders)).resolves.toBeNull();
-    expect(Date.now() - started).toBeLessThan(500);
+    // The length decides alone: apart from the look at its first characters, no string method and no regular
+    // expression may touch the long id.
+    // A read by index (`id[0]`) cannot be watched on a plain string.
+    const bodyReads: string[] = [];
+    const restore: (() => void)[] = [];
+    const watch = (owner: object, key: string | symbol): void => {
+      const original = Object.getOwnPropertyDescriptor(owner, key);
+      const method: unknown = original?.value;
+      if (original === undefined || typeof method !== 'function' || key === 'constructor') return;
+      Object.defineProperty(owner, key, {
+        ...original,
+        value(this: unknown, ...args: unknown[]): unknown {
+          const prefixLook = key === 'startsWith' && String(args[0]).length <= 'brief:'.length;
+          if (!prefixLook && [this, ...args].includes(huge)) bodyReads.push(String(key));
+          return Reflect.apply(method, this, args) as unknown;
+        },
+      });
+      restore.push(() => Object.defineProperty(owner, key, original));
+    };
+    let found: unknown;
+    try {
+      for (const key of Reflect.ownKeys(String.prototype)) watch(String.prototype, key);
+      watch(RegExp.prototype, 'exec');
+      found = await findAttemptForReview(huge, lookup.attempts, lookup.orders);
+    } finally {
+      for (const undo of restore) undo();
+    }
+    expect(found).toBeNull();
+    expect(bodyReads).toEqual([]);
     expect(lookup.log).toEqual({ findIds: [], listed: 0, ordersListed: 0 });
   });
 

@@ -159,10 +159,24 @@ describe('hostile inputs', () => {
   });
 
   it('decisionsReportLine formats an empty object with enormous length in O(1)', () => {
-    const arrayLike = { length: 1e9 } as unknown as Record<string, number>;
-    const start = Date.now();
+    const reads: PropertyKey[] = [];
+    const note = (key: PropertyKey): void => {
+      reads.push(key);
+      // A walk over the length ends at its first step instead of a thousand million steps later.
+      if (key !== 'length') throw new Error(`read ${String(key)}`);
+    };
+    const arrayLike = new Proxy({ length: 1e9 } as Record<string, number>, {
+      has(target, key) {
+        note(key);
+        return Reflect.has(target, key);
+      },
+      get(target, key, receiver) {
+        note(key);
+        return Reflect.get(target, key, receiver) as unknown;
+      },
+    });
     const line = decisionsReportLine(makeFigure({ unknownRateByReason: arrayLike }));
-    expect(Date.now() - start).toBeLessThan(1000);
+    expect(reads).toEqual(['length']);
     expect(line).toContain('unknown=length:1000000000');
     expect(line).not.toContain('unknown=none');
   });
