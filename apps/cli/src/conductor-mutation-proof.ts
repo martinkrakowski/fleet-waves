@@ -1,35 +1,41 @@
 /**
- * `fleet-v2 conductor mutation-proof run|status`: runs the shadow mutation
- * proof of one job folder, and reads the state of one. No command creates a
- * job yet.
+ * `fleet-v2 conductor mutation-proof run|status|start`: runs the shadow
+ * mutation proof of one job folder, reads the state of one, and starts one in
+ * the background as a systemd user service.
  *
  * A measurement only: the verdict decides no gate, no review and no merge. The
  * command takes no lease, writes no run record, journal entry, work order,
  * receipt or attention item, and everything it writes lies in the job folder
  * under the state directory.
  *
- * The job folder owns the state. `request.json` is only read here; `run` alone
- * writes `claimed` and `result.json`, each once. `status` reads the files and
- * the clock and stores nothing. Every answer is one JSON document with
- * `outcome`, `mode: "shadow"` and `measurementOnly: true`; it never shows a
- * path, an alias, the test command or an error text. Exit codes: 0 completed,
- * starting or running, 1 refused or unknown, 2 a usage error.
+ * The job folder owns the state. `request.json` is written once by `start` and
+ * only read here; `run` alone writes `claimed` and `result.json`, each once.
+ * `status` reads the files and the clock and stores nothing. Every answer is
+ * one JSON document with `outcome`, `mode: "shadow"` and `measurementOnly:
+ * true`; it never shows a path, an alias, the test command or an error text.
+ * Exit codes: 0 completed, starting, running or started, 1 refused or unknown,
+ * 2 a usage error.
  */
 
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { RunMutationProofUseCase, type MutationProofPort } from '@fleet/evidence-and-acceptance';
 import {
-  MUTATION_MAX_WORK_SECONDS, LocalExecutor, SshExecutor, createMutationProofPort, isCalendarDateTime,
+  MUTATION_MAX_WORK_SECONDS, LOCK_WAIT_SECONDS, SLOT_WAIT_SECONDS, MUTATION_PREP_SECONDS, KILL_GRACE_SECONDS,
+  LocalExecutor, SshExecutor, createMutationProofPort, isCalendarDateTime,
   readBoundedDenseArray, readExactPlainRecord, type CommandExecutorPort,
 } from '@fleet/work-execution';
 
+import type { FleetCliRuntime } from './composition.js';
 import { CONDUCTOR_HELP, type ConductorCliOptions } from './conductor.js';
 import { writeJsonAtomically } from './file-store.js';
 import type { CliIo } from './index.js';
 
 const USAGE = 'conductor mutation-proof run|status --job <uuid>';
+const START_USAGE = 'conductor mutation-proof start --worktree <abs> --base <sha> --host-name <name> [--work-seconds <n>] -- <test command...>';
 /** The folder of the jobs, under the state directory. */
 const JOB_ROOT = 'mutation-proofs';
 const REQUEST_FILE = 'request.json';
@@ -42,9 +48,13 @@ const RESULT_MAX_BYTES = 64 * 1024;
 const MAX_SLOTS = 64;
 const MAX_COMMAND_ENTRIES = 64;
 const MAX_COMMAND_BYTES = 64 * 1024;
+const MAX_WORKTREE_BYTES = 4096;
+const MAX_REQUEST_JSON_BYTES = 192 * 1024;
 
 const JOB_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const BASE_COMMIT_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const HOST_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const WORK_SECONDS_PATTERN = /^[1-9][0-9]{0,3}$/;
 const VERDICTS = ['proves', 'vacuous', 'inconclusive', 'not-applicable'];
 const REASONS = [
   'invalid-input', 'no-source-change', 'binary-source-only', 'baseline-not-green', 'mutated-run-broke',
@@ -53,6 +63,14 @@ const REASONS = [
   'baseline-run-failed', 'mutated-run-failed', 'runner-error',
 ];
 const RUN_RESULTS = ['pass', 'fail', 'error', 'timeout'];
+/** Names passed to the background service, by name only. */
+const START_ENV_NAMES = ['PATH', 'HOME', 'LANG', 'SSH_AUTH_SOCK', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'FLEET_INSTALLATION_FILE'] as const;
+const UNIT_NAME = 'fleet-mutation-proof';
+const SERVICE_NAME = `${UNIT_NAME}.service`;
+const SYSTEMD_RUN_TIMEOUT_MS = 30_000;
+const SYSTEMCTL_TIMEOUT_MS = 10_000;
+const SYSTEMCTL_MAX_BUFFER = 65_536;
+const PREP_SECONDS = LOCK_WAIT_SECONDS + SLOT_WAIT_SECONDS + MUTATION_PREP_SECONDS + 2 * KILL_GRACE_SECONDS + 60;
 
 /** The options the port is built with. */
 export interface MutationProofPortOptions {
@@ -66,13 +84,19 @@ export interface MutationProofSeams {
   readonly createPort?: (options: MutationProofPortOptions) => MutationProofPort;
   /** The clock, in epoch milliseconds. */
   readonly now?: () => number;
+  /** Makes the job id. */
+  readonly newJobId?: () => string;
+  /** Runs the service-manager commands. */
+  readonly executor?: CommandExecutorPort;
+  /** The environment the service-manager commands read names from. */
+  readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
 /** One job file, read once: every field was checked before the record was made. */
 type JobFile = Record<string, unknown>;
 
 /** The outcomes with exit code 0. */
-const COMPLETED_OUTCOMES = new Set(['completed', 'starting', 'running']);
+const COMPLETED_OUTCOMES = new Set(['completed', 'starting', 'running', 'started']);
 
 /** Prints the one answer of a call and answers with its exit code. */
 function answer(io: CliIo, outcome: string, extra: Record<string, unknown> = {}): number {
@@ -96,6 +120,11 @@ function isCommand(value: readonly unknown[]): boolean {
     if (typeof entry !== 'string' || entry.length === 0 || entry.includes('\u0000')) return false;
   }
   return Buffer.byteLength(value.join('\u0000'), 'utf8') <= MAX_COMMAND_BYTES;
+}
+
+/** Whether the command's JSON form stays within the request budget. */
+function isCommandJsonBounded(command: readonly string[]): boolean {
+  return Buffer.byteLength(JSON.stringify(command, null, 2), 'utf8') <= MAX_REQUEST_JSON_BYTES;
 }
 
 /** The check one field of a job file must pass. */
@@ -328,14 +357,273 @@ function statusProof(stateDir: string, jobId: string, io: CliIo, seams: Mutation
   return answer(io, job.claimed ? 'running' : 'starting', { jobId });
 }
 
-/** `fleet-v2 conductor mutation-proof run|status --job <uuid>`. */
+function hasSetEnvName(value: string | undefined): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function startEnvOf(env: Readonly<Record<string, string | undefined>>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const name of START_ENV_NAMES) {
+    const value = env[name];
+    if (hasSetEnvName(value)) out[name] = value;
+  }
+  return out;
+}
+
+interface StartInput {
+  readonly worktree: string;
+  readonly baseCommit: string;
+  readonly hostName: string;
+  readonly workSeconds: number;
+  readonly testCommand: readonly string[];
+}
+
+function parseStartArgv(argv: readonly string[]): StartInput | null {
+  const separator = argv.indexOf('--');
+  if (separator < 0) return null;
+  const testCommand = argv.slice(separator + 1);
+  if (!isCommand(testCommand) || !isCommandJsonBounded(testCommand)) return null;
+  const flags = argv.slice(1, separator);
+  const seen = new Set<string>();
+  const values = new Map<string, string>();
+  for (let index = 0; index < flags.length; index += 1) {
+    const token = flags[index] as string;
+    if (!token.startsWith('--') || token === '--help') return null;
+    const name = token.slice(2);
+    if (!['worktree', 'base', 'host-name', 'work-seconds'].includes(name)) return null;
+    if (seen.has(name)) return null;
+    const value = flags[index + 1];
+    if (value === undefined || value.startsWith('--')) return null;
+    seen.add(name);
+    values.set(name, value);
+    index += 1;
+  }
+  const worktree = values.get('worktree');
+  const baseCommit = values.get('base');
+  const hostName = values.get('host-name');
+  if (worktree === undefined || baseCommit === undefined || hostName === undefined) return null;
+  if (!isWorktreePath(worktree) || Buffer.byteLength(worktree, 'utf8') > MAX_WORKTREE_BYTES) return null;
+  if (!BASE_COMMIT_PATTERN.test(baseCommit)) return null;
+  if (!HOST_NAME_PATTERN.test(hostName)) return null;
+  const workSecondsText = values.get('work-seconds');
+  const workSeconds = workSecondsText === undefined ? MUTATION_MAX_WORK_SECONDS : parseWorkSeconds(workSecondsText);
+  if (workSeconds === null) return null;
+  return { worktree, baseCommit, hostName, workSeconds, testCommand };
+}
+
+function parseWorkSeconds(value: string): number | null {
+  if (!WORK_SECONDS_PATTERN.test(value)) return null;
+  const n = Number(value);
+  if (!Number.isSafeInteger(n) || n < 1 || n > MUTATION_MAX_WORK_SECONDS) return null;
+  return n;
+}
+
+interface StartHost {
+  readonly host: { readonly transport: 'local' | 'ssh'; readonly sshAlias: string | null };
+  readonly gateSlot: { readonly path: string; readonly slots: number };
+}
+
+function resolveStartHost(
+  runtime: Pick<FleetCliRuntime, 'installation'>,
+  hostName: string,
+): { kind: 'ok'; value: StartHost } | { kind: 'unknown-host' | 'host-not-usable' } {
+  const hosts = runtime.installation?.hosts;
+  if (hosts === undefined || !Object.hasOwn(hosts, hostName)) return { kind: 'unknown-host' };
+  const host = hosts[hostName];
+  if (host === undefined) return { kind: 'unknown-host' };
+  const gateSlot = host.runner?.gateSlot;
+  if (gateSlot === undefined) return { kind: 'host-not-usable' };
+  if (typeof gateSlot.path !== 'string' || !gateSlot.path.startsWith('/')) return { kind: 'host-not-usable' };
+  if (!isCount(1, MAX_SLOTS)(gateSlot.slots)) return { kind: 'host-not-usable' };
+  if (host.transport === 'local') {
+    return { kind: 'ok', value: { host: { transport: 'local', sshAlias: null }, gateSlot: { path: gateSlot.path, slots: gateSlot.slots } } };
+  }
+  const alias = host.roleAliases?.['lane-runner'] ?? host.sshAlias;
+  if (typeof alias !== 'string' || alias.length === 0) return { kind: 'host-not-usable' };
+  return { kind: 'ok', value: { host: { transport: 'ssh', sshAlias: alias }, gateSlot: { path: gateSlot.path, slots: gateSlot.slots } } };
+}
+
+function limitSeconds(workSeconds: number): number {
+  return 2 * (workSeconds + PREP_SECONDS) + 300;
+}
+
+function isBusyShow(stdout: string, ownDescription: string): boolean {
+  let activeState: string | null = null;
+  let description: string | null = null;
+  for (const line of stdout.split('\n')) {
+    if (line.startsWith('ActiveState=')) {
+      if (activeState !== null) return false;
+      activeState = line.slice('ActiveState='.length);
+    } else if (line.startsWith('Description=')) {
+      if (description !== null) return false;
+      description = line.slice('Description='.length);
+    } else if (line.length > 0) {
+      return false;
+    }
+  }
+  if (activeState === null || description === null) return false;
+  if (activeState !== 'active' && activeState !== 'activating') return false;
+  return description !== ownDescription;
+}
+
+async function launchService(
+  executor: CommandExecutorPort,
+  env: Readonly<Record<string, string | undefined>>,
+  stateDir: string,
+  jobId: string,
+  workSeconds: number,
+): Promise<'started' | 'busy' | 'launch-failed'> {
+  const childEnv = startEnvOf(env);
+  const ownDescription = `fleet-mutation-proof:${jobId}`;
+  const limit = limitSeconds(workSeconds);
+  const cliBin = fileURLToPath(new URL('./bin.js', import.meta.url));
+  const argv = [
+    'systemd-run', '--user', '--collect', '--quiet', '--expand-environment=no',
+    `--unit=${UNIT_NAME}`,
+    `--description=${ownDescription}`,
+    '--property=KillMode=control-group',
+    `--property=RuntimeMaxSec=${limit}`,
+    '--property=MemoryMax=12G',
+    '--property=MemorySwapMax=0',
+    '--property=TasksMax=1024',
+    ...Object.keys(childEnv).map((name) => `--setenv=${name}`),
+    '--',
+    process.execPath,
+    cliBin,
+    '--state-dir',
+    stateDir,
+    'conductor',
+    'mutation-proof',
+    'run',
+    '--job',
+    jobId,
+  ];
+  const run = await executor.run(argv, { env: childEnv, timeoutMs: SYSTEMD_RUN_TIMEOUT_MS });
+  if (run.exitCode === 0) return 'started';
+  if (run.exitCode === null) return 'launch-failed';
+  const show = await executor.run(
+    ['systemctl', '--user', 'show', '-p', 'ActiveState', '-p', 'Description', SERVICE_NAME],
+    { env: childEnv, timeoutMs: SYSTEMCTL_TIMEOUT_MS, maxBufferBytes: SYSTEMCTL_MAX_BUFFER },
+  );
+  if (show.exitCode !== 0) return 'launch-failed';
+  return isBusyShow(show.stdout, ownDescription) ? 'busy' : 'launch-failed';
+}
+
+function ensureMutationProofRoot(root: string): 'ok' | 'state-unwritable' {
+  try {
+    const stat = lstatSync(root);
+    return stat.isDirectory() ? 'ok' : 'state-unwritable';
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return 'state-unwritable';
+  }
+  try {
+    mkdirSync(root, { mode: 0o700 });
+    return 'ok';
+  } catch {
+    return 'state-unwritable';
+  }
+}
+
+function safeRemoveFolder(folder: string): void {
+  try {
+    rmSync(folder, { recursive: true, force: true });
+  } catch {
+    // The answer stays busy even when the empty folder cannot be removed.
+  }
+}
+
+async function startProof(
+  argv: readonly string[],
+  io: CliIo,
+  runtime: Pick<FleetCliRuntime, 'installation'>,
+  options: ConductorCliOptions,
+  seams: MutationProofSeams,
+): Promise<number> {
+  const { stateDir } = options;
+  if (stateDir === undefined) {
+    io.stderr(`${START_USAGE}\n${CONDUCTOR_HELP}\n`);
+    return 2;
+  }
+  const parsed = parseStartArgv(argv);
+  if (parsed === null) {
+    io.stderr(`${START_USAGE}\n${CONDUCTOR_HELP}\n`);
+    return 2;
+  }
+  const env = seams.env ?? process.env;
+  const xdg = env['XDG_RUNTIME_DIR'];
+  if (!hasSetEnvName(xdg)) return answer(io, 'launch-failed');
+  const host = resolveStartHost(runtime, parsed.hostName);
+  if (host.kind !== 'ok') return answer(io, host.kind);
+
+  const root = join(stateDir, JOB_ROOT);
+  if (ensureMutationProofRoot(root) !== 'ok') return answer(io, 'state-unwritable');
+  const jobId = (seams.newJobId ?? randomUUID)();
+  const folder = join(root, jobId);
+  try {
+    mkdirSync(folder, { mode: 0o700 });
+  } catch {
+    return answer(io, 'state-unwritable');
+  }
+  const nowMs = (seams.now ?? Date.now)();
+  const deadlineAtIso = new Date(nowMs + limitSeconds(parsed.workSeconds) * 1000).toISOString();
+  const record: JobFile = {
+    version: 1,
+    mode: 'shadow',
+    measurementOnly: true,
+    jobId,
+    startedAtIso: new Date(nowMs).toISOString(),
+    deadlineAtIso,
+    host: host.value.host,
+    gateSlot: host.value.gateSlot,
+    workSeconds: parsed.workSeconds,
+    worktreePath: parsed.worktree,
+    baseCommit: parsed.baseCommit,
+    testCommand: [...parsed.testCommand],
+  };
+  const decoded = decodeJobFile(JSON.stringify(record), REQUEST_FIELDS);
+  if (decoded === null) {
+    return answer(io, 'state-unwritable', { jobId });
+  }
+  try {
+    await writeJsonAtomically(join(folder, REQUEST_FILE), record);
+  } catch {
+    return answer(io, 'state-unwritable', { jobId });
+  }
+
+  const executor = seams.executor ?? new LocalExecutor();
+  let outcome: 'started' | 'busy' | 'launch-failed';
+  try {
+    outcome = await launchService(executor, env, stateDir, jobId, parsed.workSeconds);
+  } catch {
+    outcome = 'launch-failed';
+  }
+  if (outcome === 'busy') {
+    safeRemoveFolder(folder);
+    return answer(io, 'busy', { jobId });
+  }
+  if (outcome === 'started') {
+    return answer(io, 'started', { jobId, deadlineAtIso });
+  }
+  return answer(io, 'launch-failed', { jobId });
+}
+
+/** `fleet-v2 conductor mutation-proof run|status|start ...`. */
 export async function mutationProofCommand(
   argv: readonly string[],
   io: CliIo,
+  runtime: Pick<FleetCliRuntime, 'installation'>,
   options: ConductorCliOptions,
   seams: MutationProofSeams = {},
 ): Promise<number> {
-  const [verb, flag, jobId = ''] = argv;
+  const [verb] = argv;
+  if (verb === 'start') {
+    if (argv.includes('--help')) {
+      io.stderr(`${START_USAGE}\n${CONDUCTOR_HELP}\n`);
+      return 2;
+    }
+    return startProof(argv, io, runtime, options, seams);
+  }
+  const [, flag, jobId = ''] = argv;
   const { stateDir } = options;
   const known = (verb === 'run' || verb === 'status') && flag === '--job' && argv.length === 3;
   if (!known || !JOB_ID_PATTERN.test(jobId) || stateDir === undefined) {
