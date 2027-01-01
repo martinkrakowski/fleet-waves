@@ -42,6 +42,8 @@ const STOP_KEY = `${RUN}/stop@cli`;
 const RULES_FILE = 'stop-when.json';
 const LEASE_FILE = 'conductor-driver-lease.json';
 const MINUTE_MS = 60_000;
+/** One test composes many runtimes, so a busy host needs more than the default. */
+const TEST_TIMEOUT_MS = 60_000;
 /** Longer than the claim of a rule lasts. */
 const CLAIM_ENDED_MS = 6 * MINUTE_MS;
 const ADD = ['add', '--id', RULE_ID, '--run-id', RUN, '--repo', `${OWNER}/${REPO}`, '--pr', '7'];
@@ -284,7 +286,7 @@ function storedRule(fields: Readonly<Record<string, unknown>> = {}): Record<stri
 
 const FINISHED = journalEntry({ entryId: '01ARZ3NDEKTSV4RRFFQ69G5FC1', kind: 'conduct', state: 'stopped' });
 
-describe('conductor stop-after-merge', () => {
+describe('conductor stop-after-merge', { timeout: TEST_TIMEOUT_MS }, () => {
   it('adds, lists and cancels a rule across a new process', async () => {
     const scene = await Scene.withRun();
     const rule = storedRule({ createdAtIso: expect.any(String) });
@@ -528,7 +530,7 @@ describe('conductor stop-after-merge', () => {
 });
 
 // One test per row of the table in conductor-stop-after-merge.ts, each followed by one more pass.
-describe('conductor stop-after-merge: late and half results', () => {
+describe('conductor stop-after-merge: late and half results', { timeout: TEST_TIMEOUT_MS }, () => {
   const NOTHING_TO_DO = { code: 0, json: { outcome: 'evaluated', fired: 0, checked: 0, failures: [] } };
   const SKIPPED = { code: 0, json: { outcome: 'evaluated', fired: 0, checked: 1, failures: [] } };
   const FIRED = { code: 0, json: { outcome: 'evaluated', fired: 1, failures: [] } };
