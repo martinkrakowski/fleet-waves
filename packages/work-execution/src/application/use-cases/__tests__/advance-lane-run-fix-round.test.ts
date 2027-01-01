@@ -329,6 +329,24 @@ function acceptKeyAt(head12: string): string {
   return built.key;
 }
 
+/** The key of the CI read at a head: the step the run acts on while it watches the CI. */
+function ciKeyAt(head12: string): string {
+  const built = buildLaneRunStepKey({
+    runId: RUN_ID,
+    round: 0,
+    step: 'ci',
+    seatIndex: 0,
+    attemptOrdinal: null,
+    head12,
+    retry: null,
+  });
+  expect(built.ok).toBe(true);
+  if (!built.ok) {
+    throw new Error('fixture must build a ci key');
+  }
+  return built.key;
+}
+
 function attemptStepKey(step: 'prepare' | 'dispatch' | 'collect', round: number, seatIndex: number, attemptOrdinal: number): string {
   const built = buildLaneRunStepKey({
     runId: RUN_ID,
@@ -4716,6 +4734,31 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
     return { harness, detailReads };
   }
 
+  /** A cancelled fix attempt over the collected one: the previous seat left its work behind. */
+  function cancelledFixAttempt(): AttemptRecord {
+    return {
+      ...collectedAttempt(),
+      id: 'attempt-fix-cancelled',
+      kind: 'fix',
+      fixNumber: 1,
+      priorAttemptId: 'attempt-example-1',
+      state: 'cancelled',
+      outcome: 'stopped',
+      briefDigest: simpleDeterministicHexDigest(NORMALIZED_HANDOVER + '\n' + FULL_MANIFEST_JSON),
+      completionReceipt: null,
+      artifacts: null,
+      seatSelection: {
+        role: 'fix',
+        seatIndex: 0,
+        seatId: 'fx-1',
+        model: 'fix-model-1',
+        tool: 'opencode',
+        variant: null,
+        agent: null,
+      },
+    };
+  }
+
   describe('the merged tree the checks ran on', () => {
     const READ: ReadPullRequestMergeResult = {
       outcome: 'read', mergeCommit: 'd'.repeat(40), baseCommit: 'b'.repeat(40), changedPaths: ['packages/example/src/list.ts'],
@@ -4790,6 +4833,51 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
       });
       expect(await advance(harness)).toMatchObject({ step: 'prepare', reasonCode: 'prepared' });
       expect(readPullRequestMerge).not.toHaveBeenCalled();
+    });
+
+    it('tells the lane about the uncommitted work of the previous seat, without the commands that overwrite it', async () => {
+      // A CI fix round whose previous fix seat was cancelled after a dispatch
+      // refused for a dirty worktree: that seat left its uncommitted work
+      // behind, so the merged-tree section must not tell the lane to apply the
+      // base branch over it.
+      const harness = await makeHarness(
+        runRecord({ prNumber: 7, round: 1, attemptIds: ['attempt-example-1', 'attempt-fix-cancelled'] }),
+        [collectedAttempt(), cancelledFixAttempt()],
+        { wireParkNotice: true },
+      );
+      const accept = acceptKeyAt(HEAD12_A);
+      await appendIntent(harness, accept, null, NOW);
+      await appendResult(harness, accept, 'completed', 'accepted', NOW);
+      const ci = ciKeyAt(HEAD12_A);
+      await appendIntent(harness, ci, null, NOW);
+      await appendResult(harness, ci, 'refused', 'ci-failed', NOW);
+      await conduct(harness, 'fixing', NOW);
+      const dispatch = dispatchKey(1, 0, 2);
+      await appendIntent(harness, dispatch, 'attempt-fix-cancelled', NOW);
+      await appendResult(harness, dispatch, 'refused', 'dispatch-refused', NOW, 'worktree-uncommitted');
+      // The cancelled seat wrote its own handover over the brief.
+      harness.setProse(NORMALIZED_HANDOVER);
+      Object.assign(harness.deps, {
+        profileRead: { readProjectProfile: async () => PROFILE },
+        pullRequestMerge: { readPullRequestMerge: async () => READ },
+      });
+      expect(await advance(harness)).toMatchObject({ step: 'prepare', result: 'completed', reasonCode: 'prepared' });
+      const prose = harness.briefRequests[0]!.proseMarkdown!;
+      expect(prose).toContain('uncommitted edits from the previous seat');
+      expect(prose).not.toContain(`git diff --binary HEAD ${'d'.repeat(40)} | git apply`);
+      expect(prose).not.toContain('must be empty before you edit');
+      const entries = await harness.runJournal.listForRun(RUN_ID);
+      expect(entries.filter((entry) => entry.kind === 'result' && entry.reasonCode === 'prepared').map((entry) => entry.detail))
+        .toEqual(['merged-tree-told']);
+    });
+
+    it('journals the section as omitted when the renderer leaves it out', async () => {
+      // The named file carries a credential-shaped name: the renderer screens
+      // the whole section out, so the lane is told nothing about the merged
+      // tree — and the journal says so.
+      const screened = await prepareWith(async () => ({ ...READ, changedPaths: ['src/antigravity-oauth-token.ts'] }));
+      expect(screened.prose).not.toContain(MERGED_TREE_SECTION_HEADING);
+      expect(screened.details).toEqual(['merged-tree-omitted']);
     });
   });
 

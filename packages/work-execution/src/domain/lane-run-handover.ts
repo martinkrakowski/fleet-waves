@@ -95,7 +95,17 @@ export interface RenderHandoverBriefInput {
 }
 
 export type RenderHandoverBriefResult =
-  | { readonly ok: true; readonly text: string; readonly numberedFixes: readonly string[] }
+  | {
+      readonly ok: true;
+      readonly text: string;
+      readonly numberedFixes: readonly string[];
+      /**
+       * True only when the merged-tree section is really in the returned text.
+       * Absent when the section was dropped (size) or withheld (screening), so
+       * a caller can journal what the lane was actually told.
+       */
+      readonly mergedTreeIncluded?: boolean;
+    }
   | { readonly ok: false; readonly reason: HandoverBriefRefusalReason };
 
 /**
@@ -902,6 +912,16 @@ function pathLinesOf(entries: readonly PathEntry[], withheld: Withheld, screen: 
   return screen(lines.join('\n')) ? lines.map(() => WITHHELD_PATH) : lines;
 }
 
+/**
+ * Whether the merged-tree section is part of the head: it is there when it has
+ * lines, when the paths are not withheld and when the section is not screened
+ * out. The one rule the head and the result share, so the flag never lies
+ * about the text.
+ */
+function mergedTreeIncludedIn(parts: HandoverParts, withheld: Withheld, screen: SectionScreen): boolean {
+  return parts.mergedTree.length > 0 && !withheld.has('paths') && !screen(parts.mergedTree.join('\n'));
+}
+
 /** Everything above the tail section. */
 function headLinesOf(parts: HandoverParts, numbered: readonly string[], withheld: Withheld, screen: SectionScreen): string[] {
   const [runId, branchName, head12] = parts.header.map((value) =>
@@ -946,7 +966,7 @@ function headLinesOf(parts: HandoverParts, numbered: readonly string[], withheld
       '```',
     );
   }
-  if (parts.mergedTree.length > 0 && !withheld.has('paths') && !screen(parts.mergedTree.join('\n'))) {
+  if (mergedTreeIncludedIn(parts, withheld, screen)) {
     textLines.push('', ...parts.mergedTree);
   }
   return textLines;
@@ -1077,11 +1097,11 @@ function tailSectionOf(tailLines: readonly string[], usedBytes: number): string[
  * size check over the whole text sees them, so a minor never cuts, shortens or replaces
  * another part of the brief.
  */
-function assemble(
+function assembleOnce(
   parts: HandoverParts,
   withheld: Withheld,
-  screen: SectionScreen = flagged,
-  minorSection: readonly string[] = [],
+  screen: SectionScreen,
+  minorSection: readonly string[],
 ): RenderHandoverBriefResult {
   const numberedFixes = numberedFixesOf(parts.entries, withheld);
   const textLines = headLinesOf(parts, numberedFixes, withheld, screen);
@@ -1103,7 +1123,29 @@ function assemble(
   if (utf8ByteLength(text) > MAX_HANDOVER_BRIEF_BYTES) {
     return { ok: false, reason: 'handover-too-large' };
   }
+  if (mergedTreeIncludedIn(parts, withheld, screen)) {
+    return { ok: true, text, numberedFixes, mergedTreeIncluded: true };
+  }
   return { ok: true, text, numberedFixes };
+}
+
+/**
+ * The assembly, with the merged-tree section as an optional part: when the
+ * whole text does not fit, the section is dropped and the round is assembled
+ * once more without it, so an optional section never refuses the round. Only
+ * a brief that does not fit without the section at all refuses.
+ */
+function assemble(
+  parts: HandoverParts,
+  withheld: Withheld,
+  screen: SectionScreen = flagged,
+  minorSection: readonly string[] = [],
+): RenderHandoverBriefResult {
+  const attempt = assembleOnce(parts, withheld, screen, minorSection);
+  if (attempt.ok || attempt.reason !== 'handover-too-large' || parts.mergedTree.length === 0) {
+    return attempt;
+  }
+  return assembleOnce({ ...parts, mergedTree: [] }, withheld, screen, minorSection);
 }
 
 /**
@@ -1116,7 +1158,12 @@ function assemble(
  */
 function minorSectionResultOf(
   parts: HandoverParts,
-  whole: { readonly ok: true; readonly text: string; readonly numberedFixes: readonly string[] },
+  whole: {
+    readonly ok: true;
+    readonly text: string;
+    readonly numberedFixes: readonly string[];
+    readonly mergedTreeIncluded?: boolean;
+  },
   findings: readonly HandoverFinding[],
 ): RenderHandoverBriefResult {
   if (parts.entries.length > MAX_NUMBERED_FIXES) {
@@ -1222,7 +1269,10 @@ export function renderHandoverBrief(input: RenderHandoverBriefInput): RenderHand
     return whole;
   }
   if (!flagged(whole.text)) {
-    return minorSectionResultOf(parts, whole, input.findings);
+    // A section the first assembly could not keep is not tried again: the minor
+    // findings are added to the brief as it is, without the dropped section.
+    const kept = whole.mergedTreeIncluded === true ? parts : { ...parts, mergedTree: [] };
+    return minorSectionResultOf(kept, whole, input.findings);
   }
   for (const withheld of ATTEMPTS.slice(0, -1)) {
     const attempt = assemble(parts, withheld);

@@ -3492,7 +3492,6 @@ async function fixPrepareOriginalBriefStep(
 /** The inputs of the handover render step. */
 interface FixRenderInput {
   readonly prior: AttemptRecord;
-  readonly entries: readonly LaneRunJournalEntryRecord[];
   readonly round: 1 | 2;
   readonly head: string;
   readonly failure: FixingSource;
@@ -3501,6 +3500,29 @@ interface FixRenderInput {
   readonly proof: FixProofCommands;
   readonly originalBrief: string;
   readonly mergedTreeSection: readonly string[] | null;
+  /** The previous fix seat left uncommitted work in this worktree. */
+  readonly uncommittedHandover: boolean;
+}
+
+/**
+ * GB3a: whether the previous FIX seat left the worktree dirty — its last
+ * dispatch refused with a dirty detail and the attempt was cancelled. The
+ * handover note and the merged-tree wording read the same fact, so it is
+ * asked once.
+ */
+function dirtyWorktreeHandoverOf(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  prior: AttemptRecord,
+  latestAttempt: AttemptRecord | null,
+): boolean {
+  return (
+    lastDispatchLeftDirtyWorktree(entries, runId) &&
+    latestAttempt !== null &&
+    latestAttempt.kind === 'fix' &&
+    latestAttempt.state === 'cancelled' &&
+    latestAttempt.priorAttemptId === prior.id
+  );
 }
 
 /**
@@ -3533,21 +3555,18 @@ function relativeWorktreeFindingsOf(
 async function fixRenderHandoverStep(
   shared: FixPrepareWired,
   input: FixRenderInput,
-): Promise<FixPrepareStepOutcome<{ readonly briefText: string; readonly numberedFixes: readonly string[] }>> {
+): Promise<FixPrepareStepOutcome<{
+  readonly briefText: string;
+  readonly numberedFixes: readonly string[];
+  readonly mergedTreeIncluded: boolean;
+}>> {
   // The run's recorded branch wins (KF-5b); old records without it fall back
   // to the prior worktree path's last segment (the conductor names
   // worktrees after their branch).
   const branchName = shared.record.branchName ?? input.prior.worktreePath.split('/').pop() ?? '';
-  // GB3a: when the previous FIX seat left the worktree dirty (its last
-  // dispatch refused with a dirty detail and the attempt was cancelled), the
-  // next fix brief opens with the handover note: finish the work and commit.
-  const latestAttempt = shared.gathered.latestAttempt;
-  const handover =
-    lastDispatchLeftDirtyWorktree(input.entries, shared.record.runId) &&
-    latestAttempt !== null &&
-    latestAttempt.kind === 'fix' &&
-    latestAttempt.state === 'cancelled' &&
-    latestAttempt.priorAttemptId === input.prior.id;
+  // GB3a: when the previous FIX seat left the worktree dirty, the next fix
+  // brief opens with the handover note: finish the work and commit.
+  const handover = input.uncommittedHandover;
   const brief = renderHandoverBrief({
     runId: shared.record.runId,
     round: input.round,
@@ -3580,7 +3599,14 @@ async function fixRenderHandoverStep(
   if (brief.numberedFixes.length === 0) {
     return { status: 'refused', result: await shared.refuse('prepare-refused', 'prepare-nothing-to-fix') };
   }
-  return { status: 'ok', value: { briefText: brief.text, numberedFixes: brief.numberedFixes } };
+  return {
+    status: 'ok',
+    value: {
+      briefText: brief.text,
+      numberedFixes: brief.numberedFixes,
+      mergedTreeIncluded: brief.mergedTreeIncluded === true,
+    },
+  };
 }
 
 /** The inputs of the dispatch step. */
@@ -3790,12 +3816,21 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
   if (original.status === 'refused') {
     return original.result;
   }
+  // GB3a: the previous fix seat left uncommitted work in this worktree. The
+  // handover note and the merged-tree wording read the same fact.
+  const uncommittedHandover = dirtyWorktreeHandoverOf(
+    context.entries,
+    record.runId,
+    context.prior,
+    wired.gathered.latestAttempt,
+  );
   const mergedTree = context.failure.reasonCode === 'ci-failed'
-    ? await ciMergedTreeOf(ctx, record, context.prior, manifestOwnedPathsOf(verified.value.manifest))
+    ? await ciMergedTreeOf(ctx, record, context.prior, manifestOwnedPathsOf(verified.value.manifest), {
+      uncommittedHandover,
+    })
     : CI_MERGED_TREE_OFF;
   const rendered = await fixRenderHandoverStep(wired, {
     prior: context.prior,
-    entries: context.entries,
     round: context.round,
     head: context.head,
     failure: context.failure,
@@ -3804,10 +3839,17 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
     proof: proof.value,
     originalBrief: original.value,
     mergedTreeSection: mergedTree.section,
+    uncommittedHandover,
   });
   if (rendered.status === 'refused') {
     return rendered.result;
   }
+  // The journal says what the lane was told: a section that was built but left
+  // out of the brief was omitted, never told.
+  const mergedTreeDetail: CiMergedTreeDetail | null =
+    mergedTree.detail === 'merged-tree-told' && rendered.value.mergedTreeIncluded !== true
+      ? 'merged-tree-omitted'
+      : mergedTree.detail;
   return fixDispatchStep(wired, {
     prior: context.prior,
     entries: context.entries,
@@ -3816,6 +3858,6 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
     recordedHost: briefRead.value.recordedHost,
     briefText: outside?.onlyOutside === true ? outsideOwnedBriefText(rendered.value.briefText) : rendered.value.briefText,
     numberedFixes: rendered.value.numberedFixes,
-    mergedTreeDetail: mergedTree.detail,
+    mergedTreeDetail,
   });
 }

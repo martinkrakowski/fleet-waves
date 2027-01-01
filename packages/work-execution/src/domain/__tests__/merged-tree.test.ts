@@ -40,6 +40,41 @@ describe('mergedTreeSectionOf', () => {
     expect(mergedTreeSectionOf({ ...INPUT, mergeCommit: 'HEAD; true' })).toBeNull();
     expect(mergedTreeSectionOf({ ...INPUT, baseCommit: BASE.slice(1) })).toBeNull();
   });
+
+  it('names the merge commit of the moment in both wordings', () => {
+    const clean = mergedTreeSectionOf(INPUT)!.join('\n');
+    const dirty = mergedTreeSectionOf({ ...INPUT, uncommittedHandover: true })!.join('\n');
+    for (const text of [clean, dirty]) {
+      expect(text).toContain("This is the forge's merge commit from when this brief was written.");
+      expect(text).toContain('they can have run on an earlier merge commit');
+    }
+  });
+
+  it('keeps the clean wording for a clean worktree', () => {
+    const text = mergedTreeSectionOf(INPUT)!.join('\n');
+    expect(text).toContain(`git diff --binary HEAD ${MERGE} | git apply`);
+    expect(text).toContain(`git diff --binary HEAD ${MERGE} | git apply -R`);
+    expect(text).toContain('`git status --porcelain` must be empty before you edit.');
+  });
+
+  it('keeps the commits, the files and the read-only command in the dirty wording', () => {
+    const section = mergedTreeSectionOf({ ...INPUT, uncommittedHandover: true })!;
+    const text = section.join('\n');
+    expect(text).toContain(`(${BASE})`);
+    expect(text).toContain(MERGE);
+    expect(text).toContain(`git diff HEAD ${MERGE} -- <file>`);
+    expect(namedIn(section)).toEqual(['packages/example/src/list.ts', 'apps/web/a.ts']);
+  });
+
+  it('omits the commands that would overwrite the uncommitted work in the dirty wording', () => {
+    const text = mergedTreeSectionOf({ ...INPUT, uncommittedHandover: true })!.join('\n');
+    expect(text).not.toContain(`git diff --binary HEAD ${MERGE} | git apply`);
+    expect(text).not.toContain(`git diff --binary HEAD ${MERGE} | git apply -R`);
+    expect(text).not.toContain('`git status --porcelain` must be empty before you edit');
+    expect(text).toContain('uncommitted edits from the previous seat');
+    expect(text).toContain('do not discard them');
+    expect(text).toContain('Never merge the base branch and never commit its files.');
+  });
 });
 
 describe('renderHandoverBrief with a merged-tree section', () => {
@@ -60,5 +95,38 @@ describe('renderHandoverBrief with a merged-tree section', () => {
     const brief = render({ originalBrief: 'line of the brief\n'.repeat(5000) });
     expect(brief.ok && brief.text).toContain(MERGE);
     expect(brief.ok && new TextEncoder().encode(brief.text).byteLength).toBeLessThanOrEqual(MAX_HANDOVER_BRIEF_BYTES);
+  });
+
+  it('says the section is included when it is kept', () => {
+    const brief = render();
+    expect(brief.ok && brief.mergedTreeIncluded).toBe(true);
+    expect(brief.ok && brief.text).toContain(MERGED_TREE_SECTION_HEADING);
+  });
+
+  it('drops the section when the whole brief would not fit, and prepares anyway', () => {
+    const brief = render({ mergedTreeSection: [MERGED_TREE_SECTION_HEADING, 'x'.repeat(MAX_HANDOVER_BRIEF_BYTES)] });
+    expect(brief.ok).toBe(true);
+    expect(brief.ok && brief.mergedTreeIncluded).not.toBe(true);
+    expect(brief.ok && brief.text).not.toContain(MERGED_TREE_SECTION_HEADING);
+    expect(brief.ok && new TextEncoder().encode(brief.text).byteLength).toBeLessThanOrEqual(MAX_HANDOVER_BRIEF_BYTES);
+  });
+
+  it('drops the section when it is screened out, and prepares anyway', () => {
+    const secret = `gh${'p_'}${'A'.repeat(30)}`;
+    const brief = render({ mergedTreeSection: [MERGED_TREE_SECTION_HEADING, `a token ${secret}`] });
+    expect(brief.ok).toBe(true);
+    expect(brief.ok && brief.mergedTreeIncluded).not.toBe(true);
+    expect(brief.ok && brief.text).not.toContain(secret);
+  });
+
+  it('refuses when the brief does not fit without the section either', () => {
+    const paths = (prefix: string) =>
+      Array.from({ length: 150 }, (_, index) => `src/${prefix}${index}${'a'.repeat(280)}`);
+    const brief = render({
+      unownedFailingFiles: paths('u'),
+      diffRefusalPaths: paths('d'),
+      mergedTreeSection: [],
+    });
+    expect(brief).toEqual({ ok: false, reason: 'handover-too-large' });
   });
 });

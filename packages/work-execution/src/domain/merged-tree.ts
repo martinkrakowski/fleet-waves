@@ -25,7 +25,17 @@ export interface MergedTreeInput {
   readonly changedPaths: readonly string[];
   /** The unit's own paths: files of the same workspaces are named first. */
   readonly ownedPaths: readonly string[];
+  /** The worktree already holds uncommitted edits from the previous seat. */
+  readonly uncommittedHandover?: boolean;
 }
+
+/**
+ * The merge commit is the one the forge had when the brief was written; the base
+ * branch may have moved while the checks ran, so the checks can have run on an
+ * earlier merge commit.
+ */
+const MERGE_COMMIT_MOMENT_NOTE =
+  "This is the forge's merge commit from when this brief was written. The base branch may have moved while the checks ran, so they can have run on an earlier merge commit.";
 
 /** The first two segments, which name a workspace of this kind of repository. */
 function workspaceOf(path: string): string {
@@ -60,11 +70,12 @@ export function mergedTreeSectionOf(input: MergedTreeInput): readonly string[] |
   }
   const named = namedPathsOf(input);
   const more = input.changedPaths.length - named.length;
-  return [
+  const head = [
     MERGED_TREE_SECTION_HEADING,
     '',
     `The checks did not run on this branch alone. They ran on this branch merged with a newer base branch (${baseCommit}), so a test that fails there can pass here.`,
     `The merged tree is commit ${mergeCommit}. Git can read it in this worktree. The base branch brings these files with it:`,
+    MERGE_COMMIT_MOMENT_NOTE,
     '```',
     ...named,
     ...(more > 0 ? [`… and ${more} more files`] : []),
@@ -73,12 +84,28 @@ export function mergedTreeSectionOf(input: MergedTreeInput): readonly string[] |
     '```',
     `git diff HEAD ${mergeCommit} -- <file>`,
     '```',
-    'To see the failure, before your first edit, put the merged files into the clean worktree, run the failing test, and take them out again with the second command:',
-    '```',
-    `git diff --binary HEAD ${mergeCommit} | git apply`,
-    `git diff --binary HEAD ${mergeCommit} | git apply -R`,
-    '```',
-    '`git status --porcelain` must be empty before you edit. Never merge the base branch and never commit its files.',
+  ];
+  // The clean worktree and the dirty one need different instructions: the
+  // commands that put the merged files into the worktree would overwrite the
+  // uncommitted work of the previous seat.
+  const worktree =
+    input.uncommittedHandover === true
+      ? [
+          'This worktree already holds uncommitted edits from the previous seat. Do not run `git apply` over them and do not discard them.',
+          `Inspect what the base branch changed with \`git diff HEAD ${mergeCommit} -- <file>\`, finish the uncommitted work, and commit it.`,
+          'Never merge the base branch and never commit its files.',
+        ]
+      : [
+          'To see the failure, before your first edit, put the merged files into the clean worktree, run the failing test, and take them out again with the second command:',
+          '```',
+          `git diff --binary HEAD ${mergeCommit} | git apply`,
+          `git diff --binary HEAD ${mergeCommit} | git apply -R`,
+          '```',
+          '`git status --porcelain` must be empty before you edit. Never merge the base branch and never commit its files.',
+        ];
+  return [
+    ...head,
+    ...worktree,
     'The gate runs on this branch alone and the checks run on the merged tree, so the fix must pass in both. Do not write a value that is right in only one of them: where a test holds a copy of a list, read the list from its source instead. If one fix cannot pass in both, change nothing for it and say so in your final message.',
   ];
 }
