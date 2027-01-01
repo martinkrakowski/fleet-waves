@@ -31,6 +31,7 @@ import {
 } from '../../application/ports/out/OwnerAlertStatePort.out-port.js';
 import {
   OWNER_ALERT_TOPICS,
+  initialOwnerAlertPlanState,
   type OwnerAlertMessageKind,
   type OwnerAlertTopic,
 } from '../../domain/owner-alert-plan.js';
@@ -116,6 +117,29 @@ const TOPIC_STATE_SHAPE: Shape = [
 ];
 const isTopicState = (value: unknown): boolean => hasShape(value, TOPIC_STATE_SHAPE);
 
+/**
+ * The topic added after the first release of this file. A file without it reads as one that never had it open,
+ * and it is written only while it says something, so a build that does not know it still reads the file.
+ */
+const LATER_TOPIC: OwnerAlertTopic = 'credit-halted';
+
+/** The parsed state with the later topic filled in when its file leaves it out; anything else is left for the shape check. */
+function withLaterTopic(state: unknown): unknown {
+  const root = asPlainObject(state);
+  const plan = asPlainObject(root?.['planState']);
+  const topics = asPlainObject(plan?.['topics']);
+  if (root === null || plan === null || topics === null || Object.hasOwn(topics, LATER_TOPIC)) return state;
+  const empty = initialOwnerAlertPlanState().topics[LATER_TOPIC];
+  return { ...root, planState: { ...plan, topics: { ...topics, [LATER_TOPIC]: empty } } };
+}
+
+/** The state as it is written: without the later topic when that says nothing. */
+function stateForDisk(state: OwnerAlertStoreState): unknown {
+  const { [LATER_TOPIC]: later, ...others } = state.planState.topics;
+  const silent = !later.active && !later.announced && later.firstEmptyAtIso === null && later.lastSentAtIso === null;
+  return silent ? { ...state, planState: { ...state.planState, topics: others } } : state;
+}
+
 /** Every known topic, with its own state; no other topic may be there. */
 const TOPICS_SHAPE: Shape = OWNER_ALERT_TOPICS.map((topic) => [topic, isTopicState]);
 const isTopics = (value: unknown): boolean => hasShape(value, TOPICS_SHAPE);
@@ -193,9 +217,9 @@ function parseStoreBytes(bytes: Buffer): DiskRead {
     typeof version === 'number' && Number.isInteger(version) && version !== OWNER_ALERT_STATE_SCHEMA_VERSION;
   if (wrongVersion) return { kind: 'unreadable', reason: 'unknown-schema-version' };
   const revision = root['revision'];
-  const state = root['state'];
+  const state = withLaterTopic(root['state']);
   if (version !== OWNER_ALERT_STATE_SCHEMA_VERSION) return { kind: 'unreadable', reason: 'invalid-schema' };
-  if (!hasShape(root, ENVELOPE_SHAPE) || !isRevision(revision) || !isState(state)) {
+  if (!hasShape({ ...root, state }, ENVELOPE_SHAPE) || !isRevision(revision) || !isState(state)) {
     return { kind: 'unreadable', reason: 'invalid-schema' };
   }
   return { kind: 'ok', revision, state };
@@ -318,7 +342,7 @@ export class OwnerAlertStateFileAdapter implements OwnerAlertStatePort {
           const currentRevision = disk.kind === 'missing' ? 0 : disk.revision;
           if (currentRevision !== expectedRevision) return { outcome: 'conflict', currentRevision };
           const revision = expectedRevision + 1;
-          const envelope = { schemaVersion: OWNER_ALERT_STATE_SCHEMA_VERSION, revision, state };
+          const envelope = { schemaVersion: OWNER_ALERT_STATE_SCHEMA_VERSION, revision, state: stateForDisk(state) };
           await writeJsonAtomically(this.filePath, envelope);
           return { outcome: 'saved', revision };
         },
