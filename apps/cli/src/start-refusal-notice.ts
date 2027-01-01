@@ -5,6 +5,7 @@
  */
 
 import {
+  expectedArtifactsRefusalPlace,
   startAnswerNamesBrief,
   startBriefRefusal,
   startIncompleteReasonCode,
@@ -19,16 +20,14 @@ export const START_REFUSED_KIND = 'start-refused';
 const ACTOR = 'conductor';
 
 /**
- * A path outside the repository, in every form a refusal reason can carry it: `/srv/lanes/one` at the start of the
- * reason or after a delimiter, `//runner-a/private` with a second slash, `~/work/x` from the home folder,
- * `[/etc/hosts]` in brackets and `file:///home/op/x` as a file address, and `../escape`, which leaves the repository
- * and may name the host itself. The tilde belongs to the path and not to the delimiter, so `a~/b` names no path
- * outside the repository; a path inside the repository (`packages/a/b.ts`) and a web address (`https://example.com/a`)
- * name none either, and a notice keeps them. The second slash of a web address follows the name of its scheme
- * (`https:`), so it names no path outside the repository either.
+ * What a notice says of a refusal: the closed code and, for the expected artifacts, the number of the refused entry. It
+ * never carries a text of the brief or of an error; the command that asked answers its caller with the full reason.
  */
-const PATH_OUTSIDE_THE_REPOSITORY =
-  /(?:^|[\s"'`(=:,[\]])(?:~?\/[^\s/])|(?:^|[\s"'`(=:,[\]])(?<![\w.-]:)\/\/[^\s/]|file:\/\/\/?[^\s]|(?:^|[\s"'`(=:,[\]/])\.\.(?=$|[\s/\\])/iu;
+function noticeTextOf(reason: string, brief: PrepareBriefPackageRequest): string {
+  const code = startIncompleteReasonCode(reason) ?? (startAnswerNamesBrief(reason) ? reason : 'brief-rejected');
+  const place = expectedArtifactsRefusalPlace(brief, reason.slice(`${code}: `.length));
+  return place === null ? code : `${code} (${place})`;
+}
 
 const summaryOf = (reason: string): string =>
   `The start of this work order was refused for its brief: ${reason}. The same brief is refused again: start it with a corrected brief, or close the work order.`;
@@ -62,15 +61,10 @@ export async function noteStartRefusal(
       return cleared.outcome === 'refused' ? 'failed' : 'done';
     }
     if (typeof reason !== 'string' || !namesBrief) return 'done';
-    // The code alone stands in for a reason that names a path outside the repository or holds a text an item refuses.
-    const code = startIncompleteReasonCode(reason) ?? reason;
-    for (const text of new Set(PATH_OUTSIDE_THE_REPOSITORY.test(reason) ? [code] : [reason, code])) {
-      const summary = summaryOf(text);
-      if (open?.summary === summary) return 'done';
-      const raised = await recordAttentionItem.recordAttentionItem({ ...key, workOrderId, summary }, ACTOR);
-      if (raised.outcome !== 'refused') return 'done';
-    }
-    return 'failed';
+    const summary = summaryOf(noticeTextOf(reason, brief));
+    if (open?.summary === summary) return 'done';
+    const raised = await recordAttentionItem.recordAttentionItem({ ...key, workOrderId, summary }, ACTOR);
+    return raised.outcome === 'refused' ? 'failed' : 'done';
   } catch {
     return 'failed';
   }

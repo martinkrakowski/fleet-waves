@@ -2202,7 +2202,7 @@ describe('GatePredicateAdapter owned paths and expected artifacts (OWN1b)', () =
     }
   });
 
-  it('accepts an expected artifact of 16384 characters and refuses one of 16385', async () => {
+  it('still accepts, as before, an expected artifact of 16384 characters and refuses one of 16385', async () => {
     for (const [length, outcome] of [[16_384, 'evaluated'], [16_385, 'unavailable']] as const) {
       const { adapter } = makeAdapter(happyGit);
       const result = await adapter.evaluateGatePredicates({ ...REQUEST, expectedArtifacts: ['d'.repeat(length)] });

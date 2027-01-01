@@ -37,6 +37,7 @@ import { resolveShellTestRunner } from './shell-test-runner-opt-in.js';
 import { ExecutionLimits } from '../../domain/value-objects/ExecutionLimits.vo.js';
 import {
   BRIEF_PACKAGE_SCHEMA_VERSION,
+  BRIEF_PACKAGE_MAX_MANIFEST_BYTES,
   BRIEF_PACKAGE_MAX_STEP_LIMIT,
   BRIEF_PACKAGE_MAX_TIME_LIMIT_SECONDS,
   BRIEF_PACKAGE_MAX_RESOURCE_BOUNDS,
@@ -606,31 +607,49 @@ function expectedArtifactText(artifact: unknown): string {
  * check never throws and never answers "valid" for what it cannot read: an
  * entry it cannot turn into text is named by its kind.
  */
-function expectedArtifactsError(
-  request: PrepareBriefPackageUseCaseRequest,
+function expectedArtifactsFault(
+  request: Pick<PrepareBriefPackageUseCaseRequest, 'expectedArtifacts'>,
   forPreview = false,
-): string | null {
+): { readonly reason: string; readonly entry: number | null } | null {
   if (!Array.isArray(request.expectedArtifacts)) {
-    return 'expectedArtifacts must be an array of strings';
+    return { reason: 'expectedArtifacts must be an array of strings', entry: null };
   }
   if (request.expectedArtifacts.length > EXPECTED_ARTIFACTS_MAX_ENTRIES) {
-    return `expectedArtifacts must not hold more than ${EXPECTED_ARTIFACTS_MAX_ENTRIES} entries`;
+    return { reason: `expectedArtifacts must not hold more than ${EXPECTED_ARTIFACTS_MAX_ENTRIES} entries`, entry: null };
   }
+  let entry = 0;
   for (const artifact of request.expectedArtifacts) {
+    entry += 1;
     if (typeof artifact === 'string' && artifact.length > EXPECTED_ARTIFACT_MAX_CHARS) {
-      return `an expectedArtifacts entry must not be longer than ${EXPECTED_ARTIFACT_MAX_CHARS} characters`;
+      return { reason: `an expectedArtifacts entry must not be longer than ${EXPECTED_ARTIFACT_MAX_CHARS} characters`, entry };
     }
     const refusedReason = validateWorktreeRelativePath(artifact);
     if (refusedReason !== null) {
-      return forPreview
+      const reason = forPreview
         ? 'an expected artifact path is invalid'
         : `expectedArtifacts entry is not a valid worktree-relative path: ${expectedArtifactText(artifact)}`;
+      return { reason, entry };
     }
     if (artifact.trim() === '' || RESERVED_PATH_LIST_ENTRIES.includes(artifact)) {
-      return 'an expectedArtifacts entry must not be blank or a reserved name';
+      return { reason: 'an expectedArtifacts entry must not be blank or a reserved name', entry };
     }
   }
   return null;
+}
+
+/**
+ * Where the list of expected artifacts is refused for exactly this reason: fixed words and the number of the entry,
+ * never its text. Null when the reason is about something else.
+ */
+export function expectedArtifactsRefusalPlace(
+  request: Pick<PrepareBriefPackageUseCaseRequest, 'expectedArtifacts'>,
+  reason: string,
+): string | null {
+  const fault = expectedArtifactsFault(request);
+  if (fault === null || fault.reason !== reason) {
+    return null;
+  }
+  return fault.entry === null ? 'expectedArtifacts' : `expectedArtifacts, entry ${fault.entry}`;
 }
 
 /**
@@ -656,9 +675,9 @@ function validatePlacement(
       reason: 'worktreePath must be an absolute path that is not the filesystem root',
     };
   }
-  const artifactsError = expectedArtifactsError(request, forPreview);
-  if (artifactsError !== null) {
-    return { reason: artifactsError };
+  const artifactsFault = expectedArtifactsFault(request, forPreview);
+  if (artifactsFault !== null) {
+    return { reason: artifactsFault.reason };
   }
   return { worktreePath };
 }
@@ -784,15 +803,90 @@ export function validateStaticBriefRequest(
   // The expected artifacts belong to the brief, not to the reservation, so
   // they are judged here as well: `build` judges them in the same place, and
   // a brief with two faults gets the same reason from both.
-  const artifactsError = expectedArtifactsError(request);
-  if (artifactsError !== null) {
-    return { ok: false, reason: artifactsError };
+  const artifactsFault = expectedArtifactsFault(request);
+  if (artifactsFault !== null) {
+    return { ok: false, reason: artifactsFault.reason };
   }
   const reviewerCheck = validateReviewerAndPlan(request);
   if ('reason' in reviewerCheck) {
     return { ok: false, reason: reviewerCheck.reason };
   }
+  // The attempt, the base commit and the drawn seat are not known yet, so they are left out of the measure: it is a
+  // little below the real size and never refuses what the prepare takes. The prepare measures the exact text.
+  const manifest = frozenManifestOf(
+    { ...request, baseCommit: '', modelAssignment: undefined },
+    {
+      attemptId: '',
+      plan: reviewerCheck.plan,
+      allowedPathPrefixes: pathsCheck.allowedPathPrefixes,
+      acceptanceSpec: pathsCheck.acceptanceSpec,
+      limits: frozenCheck.limits,
+    },
+  );
+  if (manifestTooLarge(JSON.stringify(manifest, null, 2))) {
+    return { ok: false, reason: MANIFEST_TOO_LARGE };
+  }
   return { ok: true };
+}
+
+const MANIFEST_TOO_LARGE = `the frozen manifest of this brief must be at most ${BRIEF_PACKAGE_MAX_MANIFEST_BYTES} bytes`;
+
+/** Measured as the review of a frozen brief measures it: the encoded bytes of the stored text. */
+function manifestTooLarge(manifestJson: string): boolean {
+  return new TextEncoder().encode(manifestJson).byteLength > BRIEF_PACKAGE_MAX_MANIFEST_BYTES;
+}
+
+function selectedKnowledgeVersionsOf(request: PrepareBriefPackageUseCaseRequest): readonly SelectedKnowledgeVersion[] {
+  return (request.contextDecisions ?? [])
+    .filter((decision) => decision.accepted)
+    .map((decision) => ({ knowledgeEntryId: decision.knowledgeEntryId, version: decision.version }));
+}
+
+/** The manifest a validated request freezes. The bounds come from the limits, which own a sorted copy of them. */
+function frozenManifestOf(
+  request: PrepareBriefPackageUseCaseRequest,
+  parts: {
+    readonly attemptId: string;
+    readonly plan: SeatPlan | undefined;
+    readonly allowedPathPrefixes: readonly string[];
+    readonly acceptanceSpec: AcceptanceSpec;
+    readonly limits: ExecutionLimits;
+  },
+): Record<string, unknown> {
+  return {
+    schemaVersion: BRIEF_PACKAGE_SCHEMA_VERSION,
+    attemptId: parts.attemptId,
+    workOrderId: request.workOrderId,
+    projectId: request.projectId,
+    taskId: request.taskId,
+    laneId: request.laneId,
+    repository: request.repository,
+    baseCommit: request.baseCommit,
+    policyRevision: request.policyRevision,
+    modelAssignment: request.modelAssignment,
+    ...(parts.plan !== undefined ? { seatPlan: parts.plan.toJSON() } : {}),
+    independentReviewer: request.independentReviewer,
+    ownedPaths: request.ownedPaths,
+    allowedPathPrefixes: parts.allowedPathPrefixes,
+    permissions: request.permissions,
+    acceptanceChecks: request.acceptanceChecks,
+    acceptanceSpec: parts.acceptanceSpec.toJSON(),
+    stepLimit: request.stepLimit,
+    timeLimitSeconds: request.timeLimitSeconds,
+    resourceBounds: parts.limits.getResourceBounds(),
+    expectedArtifacts: request.expectedArtifacts,
+    ownerDecisionReferences: request.ownerDecisionReferences,
+    ...(request.prNotes !== undefined
+      ? {
+          prNotes: {
+            hardToUndo: request.prNotes.hardToUndo,
+            assumptions: request.prNotes.assumptions,
+            challengeThis: request.prNotes.challengeThis,
+          },
+        }
+      : {}),
+    selectedKnowledgeVersions: selectedKnowledgeVersionsOf(request),
+  };
 }
 
 /** Everything a prepare would write or freeze, or the reason it would refuse. */
@@ -980,49 +1074,19 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
     }
 
     const decisions = request.contextDecisions ?? [];
-    const selectedKnowledgeVersions: readonly SelectedKnowledgeVersion[] = decisions
-      .filter((decision) => decision.accepted)
-      .map((decision) => ({ knowledgeEntryId: decision.knowledgeEntryId, version: decision.version }));
+    const selectedKnowledgeVersions = selectedKnowledgeVersionsOf(request);
 
-    // The bounds were validated and sorted before any outbound call; the
-    // limits instance owns its own copy, so the manifest reads from it.
-    const sortedResourceBounds: Readonly<Record<string, string>> = frozenCheck.limits.getResourceBounds();
-
-    const manifestObject: Record<string, unknown> = {
-        schemaVersion: BRIEF_PACKAGE_SCHEMA_VERSION,
-        attemptId,
-        workOrderId: request.workOrderId,
-        projectId: request.projectId,
-        taskId: request.taskId,
-        laneId: request.laneId,
-        repository: request.repository,
-        baseCommit: request.baseCommit,
-        policyRevision: request.policyRevision,
-        modelAssignment: request.modelAssignment,
-        ...(reviewerCheck.plan !== undefined ? { seatPlan: reviewerCheck.plan.toJSON() } : {}),
-        independentReviewer: request.independentReviewer,
-        ownedPaths: request.ownedPaths,
-        allowedPathPrefixes: pathsCheck.allowedPathPrefixes,
-        permissions: request.permissions,
-        acceptanceChecks: request.acceptanceChecks,
-        acceptanceSpec: pathsCheck.acceptanceSpec.toJSON(),
-        stepLimit: request.stepLimit,
-        timeLimitSeconds: request.timeLimitSeconds,
-        resourceBounds: sortedResourceBounds,
-        expectedArtifacts: request.expectedArtifacts,
-        ownerDecisionReferences: request.ownerDecisionReferences,
-        ...(request.prNotes !== undefined
-          ? {
-              prNotes: {
-                hardToUndo: request.prNotes.hardToUndo,
-                assumptions: request.prNotes.assumptions,
-                challengeThis: request.prNotes.challengeThis,
-              },
-            }
-          : {}),
-        selectedKnowledgeVersions,
-    };
+    const manifestObject = frozenManifestOf(request, {
+      attemptId,
+      plan: reviewerCheck.plan,
+      allowedPathPrefixes: pathsCheck.allowedPathPrefixes,
+      acceptanceSpec: pathsCheck.acceptanceSpec,
+      limits: frozenCheck.limits,
+    });
     const manifestJson = JSON.stringify({ ...manifestObject, ...instructed.manifestFields }, null, 2);
+    if (manifestTooLarge(manifestJson)) {
+      return { reason: MANIFEST_TOO_LARGE };
+    }
 
     const briefContent = instructed.proseMarkdown + '\n' + manifestJson;
     const briefDigest = deps.computeDigest

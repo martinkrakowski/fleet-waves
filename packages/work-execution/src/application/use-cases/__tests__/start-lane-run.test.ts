@@ -46,6 +46,7 @@ import type { DispatchAttemptPort } from '../../ports/in/DispatchAttemptPort.in-
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
 import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
 import { CancelPreparedAttemptUseCase } from '../CancelPreparedAttemptUseCase.use-case.js';
+import { BRIEF_PACKAGE_MAX_MANIFEST_BYTES, computeBriefPackageDigest } from '../../../domain/value-objects/BriefPackage.vo.js';
 import { startBriefRefusal, StartLaneRunUseCase } from '../StartLaneRunUseCase.use-case.js';
 import type { StartLaneRunDependencies } from '../StartLaneRunUseCase.use-case.js';
 import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
@@ -1761,6 +1762,45 @@ describe('StartLaneRunUseCase', () => {
       const prepared = await useCase.previewBriefPackage({ ...brief, worktreePath: '/wt', proseMarkdown: '# Brief' });
       expect(prepared.outcome, name).toBe(reason === null ? 'previewed' : 'rejected');
     }
+  });
+
+  it('takes a brief whose frozen manifest the review can read and refuses a larger one, in encoded bytes', async () => {
+    const profile = { repository: 'https://example.com/other.git' };
+    const reason = `the frozen manifest of this brief must be at most ${BRIEF_PACKAGE_MAX_MANIFEST_BYTES} bytes`;
+    const placed: string[] = [];
+    const useCase = new PrepareBriefPackageUseCase({
+      ...PREPARE_PORTS,
+      worktreePath: '/wt',
+      artifactPort: {
+        ...PREPARE_PORTS.artifactPort,
+        async verifyIgnoredPaths({ candidatePaths }) {
+          return { outcome: 'ignored', checkedPaths: [...candidatePaths] };
+        },
+        async placeFrozenBrief({ manifestJson }) {
+          placed.push(manifestJson);
+          return { outcome: 'refused', reason: 'only the text is read here' };
+        },
+      },
+    });
+    const bytesOf = (text: string) => new TextEncoder().encode(text).byteLength;
+    // Most of the text is two-byte letters, so a count of characters would stay far below the limit.
+    const briefOf = (padding: number) =>
+      briefFixture({ expectedArtifacts: [...Array.from({ length: 7 }, () => '\u00e9'.repeat(16_384)), ...['a', 'b'].map((name) => name.repeat(8_000)), 'd'.repeat(padding)] });
+    const prepare = (padding: number) => useCase.prepareBriefPackage({ ...briefOf(padding), worktreePath: '/wt', proseMarkdown: '# Brief' });
+    await prepare(1);
+    const full = 1 + BRIEF_PACKAGE_MAX_MANIFEST_BYTES - bytesOf(placed[0] ?? '');
+    expect(full).toBeGreaterThan(1);
+
+    await prepare(full);
+    expect(placed).toHaveLength(2);
+    expect(bytesOf(placed[1] ?? '')).toBe(BRIEF_PACKAGE_MAX_MANIFEST_BYTES);
+    expect(computeBriefPackageDigest({ prose: '# Brief', manifestRaw: placed[1] })).toMatchObject({ ok: true });
+    expect(startBriefRefusal(briefOf(full), profile)).toBeNull();
+
+    expect(await prepare(full + 1)).toEqual({ outcome: 'rejected', reason });
+    expect(placed).toHaveLength(2);
+    // The start knows neither the attempt nor the seat, so it refuses from a few hundred bytes further on.
+    expect(startBriefRefusal(briefOf(full + 400), profile)).toBe(`brief-rejected: ${reason}`);
   });
 
   it('never throws for an entry that cannot be turned into text', async () => {
