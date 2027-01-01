@@ -6,7 +6,6 @@
  */
 
 import {
-  isPlainText,
   READ_FEATURE_PROGRESS_MAX_PROJECTS,
   type FeatureProgressView,
   type ReadFeatureProgressResult,
@@ -14,7 +13,7 @@ import {
 
 import type { FleetCliRuntime } from '../composition.js';
 import type { CliIo } from '../index.js';
-import { terminalJson } from '../terminal-json.js';
+import { printableText as printable, terminalJson } from '../terminal-json.js';
 import { CliUsageError } from './payload.js';
 
 export const PROGRESS_HELP = `Usage: fleet-v2 progress [--project <id>]... [--now <iso>] [--json]
@@ -101,10 +100,6 @@ function parseProgressFlags(argv: readonly string[]): ProgressFlags {
   };
 }
 
-/** Store-supplied text reaches a terminal, so only plain text is printed. */
-function printable(text: string): string {
-  return isPlainText(text) ? text : '(unprintable)';
-}
 
 function progressText(progress: FeatureProgressView): string {
   const lines: string[] = [];
