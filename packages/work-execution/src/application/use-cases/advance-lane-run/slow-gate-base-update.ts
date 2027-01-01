@@ -10,7 +10,7 @@ import type { RefreshFromMainResult } from '../../ports/out/WorkspacePort.out-po
 import { resolveLaneRunBaseBranch } from '../../../domain/base-branch.js';
 import { BASE_REFRESH_REASON_CODE, decideBaseRefresh } from '../../../domain/base-refresh.js';
 import { inheritedLaneFolder, laneFolderFormOf, parseSeatTool } from '../../../domain/execution-records.js';
-import type { AttemptRecord, CommandCompletionReceipt } from '../../../domain/execution-records.js';
+import type { ActionJournalEntryRecord, AttemptRecord, CommandCompletionReceipt } from '../../../domain/execution-records.js';
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import { buildLaneRunStepKey, head12Of, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
@@ -47,6 +47,9 @@ interface AcceptKeyPlace {
 }
 
 const WIRED = ['acceptanceBaseUpdate', 'failingTestsOnBase', 'profileRead', 'prepareBrief', 'workOrderRepo', 'executionJournal', 'isProxy', 'worktreeInspect'] as const;
+
+/** The rows of one gate run of a head: the run's number and the index of the row in it. */
+const GATE_RUN_ROW = /^(?:\/g(\d+))?:(\d+)$/;
 
 type WiredDeps = AdvanceLaneRunDependencies & Required<Pick<AdvanceLaneRunDependencies, (typeof WIRED)[number]>>;
 
@@ -109,7 +112,7 @@ export async function acceptBaseUpdateOf(pass: AcceptPass, readFailingFiles: Fai
     return parkMoved(pass);
   }
   if (branch === 'unknown') {
-    return unreadableHead(waitOver);
+    return unreadableHead(pass, deps, prior, waitOver);
   }
   const judgement = await judgePrior(pass, deps, prior, readFailingFiles, waitOver);
   if (judgement === 'pending') {
@@ -119,15 +122,61 @@ export async function acceptBaseUpdateOf(pass: AcceptPass, readFailingFiles: Fai
 }
 
 /**
- * What an unreadable head of the worktree means: nothing is asked and nothing moves. The key waits while the wait
- * for the base lasts; once that wait is over the slow checks run at the old head and their result is read. An
- * unreadable head spends no repeat of the acceptance and parks nothing: the run keeps the result it has.
+ * What an unreadable head of the worktree means: nothing is asked and nothing moves. The key waits while the wait for
+ * the base lasts. Once that wait is over the slow checks may not start at a head that cannot be read: the key closes
+ * `acceptance-unknown`, whose bounded repeat follows. A slow repeat that is already running is read instead: it runs
+ * at the recorded head, and the gate reads that run instead of starting another one.
  */
-function unreadableHead(waitOver: boolean): AdvanceLaneRunResult | null {
+async function unreadableHead(
+  pass: AcceptPass, deps: WiredDeps, prior: AttemptRecord, waitOver: boolean,
+): Promise<AdvanceLaneRunResult | null> {
   if (!waitOver) {
     return { outcome: 'waiting', reason: 'gate-pending' };
   }
-  return null;
+  return (await slowRepeatRuns(deps, prior)) ? null : closeUnknown(pass);
+}
+
+/**
+ * Whether a slow repeat of the checks is running at the head of `prior`: the gate reads such a run instead of starting
+ * another one. The journal of the attempt holds the run's intent and no result of it yet.
+ */
+async function slowRepeatRuns(deps: WiredDeps, prior: AttemptRecord): Promise<boolean> {
+  try {
+    const entries = await deps.executionJournal.listJournalEntriesForAttempt(prior.id);
+    return gateRunInFlight(entries, prior.id, prior.artifacts!.headCommit);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether the gate run of the attempt at this head is still running: the highest run that stored a row stored its
+ * intent and no result yet. The ids of a run are `<attempt>:accept:<head>:<n>` (its first run) and
+ * `<attempt>:accept:<head>/g<n>:<n>` (a later one); the row `0` is the run's intent, the rows from `1` on are its
+ * results. A row that is none of these belongs to no run.
+ */
+function gateRunInFlight(entries: readonly ActionJournalEntryRecord[], attemptId: string, head: string): boolean {
+  const prefix = `${attemptId}:accept:${head}`;
+  const runs = new Map<number, { intent: boolean; result: boolean }>();
+  for (const entry of entries) {
+    if (entry.attemptId !== attemptId || entry.action !== 'accept' || !entry.id.startsWith(prefix)) {
+      continue;
+    }
+    const match = GATE_RUN_ROW.exec(entry.id.slice(prefix.length));
+    if (match === null) {
+      continue;
+    }
+    const run = Number(match[1] ?? '0');
+    const state = runs.get(run) ?? { intent: false, result: false };
+    if (match[2] === '0') {
+      state.intent = true;
+    } else {
+      state.result = true;
+    }
+    runs.set(run, state);
+  }
+  const state = runs.get(Math.max(...runs.keys()));
+  return state !== undefined && state.intent && !state.result;
 }
 
 /** When the accept key was opened: the wait for an answer is counted from there, over every pass and restart. */

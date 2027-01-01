@@ -585,37 +585,28 @@ describe('the base update of a failed slow gate', () => {
   it.each([
     ['a throw', async () => { throw new Error('no head'); }],
     ['no commit', async () => ({ checkedOutCommit: 'no commit' })],
-  ])('asks nothing and moves nothing while the head of the worktree cannot be read: %s', async (_case, inspectWorktree) => {
+  ])('asks nothing and runs nothing while the head of the worktree cannot be read: %s', async (_case, inspectWorktree) => {
     const run = await rejectedRun();
     Object.assign(run.deps.worktreeInspect!, { inspectWorktree });
     expect(await run.advance()).toEqual(WAITING);
     expect(await run.advanceAt(LAST_WAIT)).toEqual(WAITING);
     expect(run.asked).toEqual([]);
     expect(run.gates).toHaveLength(1);
+    // The wait is over: the key closes as unknown, so no slow check runs at the head that cannot be read.
+    expect(await run.advance(WAIT_OVER)).toMatchObject(UNKNOWN);
+    expect(run.gates).toHaveLength(1);
     expect(run.replays).toEqual([]);
-  });
-
-  it.each([
-    ['a throw', async () => { throw new Error('no head'); }],
-    ['no commit', async () => ({ checkedOutCommit: 'no commit' })],
-  ])('runs the slow checks at the old head once the wait is over, though the head of the worktree cannot be read: %s', async (_case, inspectWorktree) => {
-    const run = await rejectedRun();
-    Object.assign(run.deps.worktreeInspect!, { inspectWorktree });
-    expect(await run.advance()).toEqual(WAITING);
-    expect(await run.advanceAt(LAST_WAIT)).toEqual(WAITING);
-    // The wait is over: the slow checks run at the old head and their result is read. No repeat of the
-    // acceptance is spent and nothing parks.
-    expect(await run.advance(WAIT_OVER)).toMatchObject(ACCEPTED);
-    expect(run.gates).toMatchObject([{ phase: 'slow' }, { attemptId: run.latest.id, phase: 'slow', gateRun: 1 }]);
-    expect(await run.run()).toMatchObject({ parked: null, parkCount: 0 });
   });
 
   it('reads the result of the slow run that is going on when the head of the worktree cannot be read', async () => {
     const run = await rejectedRun({ answers: [{ state: 'pending' }] });
     // The wait for the run on the base: it is pending.
     expect(await run.advance()).toEqual(WAITING);
-    // The wait is over: the slow checks run at the old head and are still going.
-    Object.assign(run.deps.evaluateAttemptGate!, { evaluateAttemptGate: async () => ({ verdict: 'pending', reason: 'running' }) });
+    // The wait is over: the slow checks run at the old head and are still going. The gate wrote the run's intent.
+    Object.assign(run.deps.evaluateAttemptGate!, { evaluateAttemptGate: async () => {
+      await run.row('g11:0', 'gate: 1 predicates', 'intent-recorded');
+      return { verdict: 'pending', reason: 'running' };
+    } });
     expect(await run.advanceAt(WAIT_OVER)).toEqual(WAITING);
     // The head of the worktree cannot be read any more: the result of the slow run is read anyway.
     Object.assign(run.deps.worktreeInspect!, { inspectWorktree: async () => { throw new Error('no head'); } });
