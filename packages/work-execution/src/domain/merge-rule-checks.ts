@@ -41,6 +41,14 @@ function verdictOf(conclusions: ReadonlySet<MergeCheckConclusion>): NameVerdict 
   return [...conclusions].every((word) => word === 'skipped' || word === 'neutral') ? 'skipped' : 'unclear';
 }
 
+/** The same order on every host: by code units, never by the language of the machine. */
+function byCodeUnits(left: string, right: string): number {
+  if (left === right) {
+    return 0;
+  }
+  return left < right ? -1 : 1;
+}
+
 type ByName = ReadonlyMap<string, ReadonlySet<MergeCheckConclusion>>;
 
 function conclusionsByName(checks: readonly MergeCheckFact[]): ByName {
@@ -57,7 +65,7 @@ function judgeEnded(
 ): MergeChecksResult {
   const verdicts = [...byName].map(([name, conclusions]) => ({ name, verdict: verdictOf(conclusions) }));
   const namesThat = (test: (verdict: NameVerdict, name: string) => boolean): readonly string[] =>
-    verdicts.filter(({ name, verdict }) => test(verdict, name)).map(({ name }) => name).sort();
+    verdicts.filter(({ name, verdict }) => test(verdict, name)).map(({ name }) => name).sort(byCodeUnits);
   const counts = (name: string): boolean => everyFailureBlocks || required.has(name);
   const isFailed = (verdict: NameVerdict, name: string): boolean =>
     verdict === 'failed' || verdict === 'stopped' || (verdict === 'skipped' && required.has(name));
@@ -87,8 +95,8 @@ export function evaluateMergeChecks(input: MergeChecksInput): MergeChecksResult 
     return { outcome: 'undecided', reason: 'no-required-names' };
   }
   const byName = conclusionsByName(input.checks);
-  const missing = [...required].filter((name) => !byName.has(name)).sort();
-  const pending = [...byName].filter(([, conclusions]) => conclusions.has('pending')).map(([name]) => name).sort();
+  const missing = [...required].filter((name) => !byName.has(name)).sort(byCodeUnits);
+  const pending = [...byName].filter(([, conclusions]) => conclusions.has('pending')).map(([name]) => name).sort(byCodeUnits);
   if (pending.length > 0) {
     return { outcome: 'wait', pending, missing };
   }
