@@ -1561,6 +1561,7 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     maxDiffLines: DEFAULT_CONDUCTOR_MAX_DIFF_LINES,
     maxDiffFiles: DEFAULT_CONDUCTOR_MAX_DIFF_FILES,
     gateSequence: false,
+    attestAllowOldQualityFindings: false,
     detachedReviews: false,
     reviewQueueCap: false,
     ciRerunFailedOnce: false,
@@ -1688,6 +1689,10 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
   }
   const gateSequence = readOwnDataProperty(block, 'gateSequence');
   if (Object.hasOwn(block, 'gateSequence') && typeof gateSequence !== 'boolean') {
+    return freshDefaultConductorPolicy();
+  }
+  const attestAllowOldQualityFindings = readOwnDataProperty(block, 'attestAllowOldQualityFindings');
+  if (Object.hasOwn(block, 'attestAllowOldQualityFindings') && typeof attestAllowOldQualityFindings !== 'boolean') {
     return freshDefaultConductorPolicy();
   }
   const detachedReviews = readOwnDataProperty(block, 'detachedReviews');
@@ -1819,6 +1824,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     maxDiffLines: maxDiffLines ?? DEFAULT_CONDUCTOR_MAX_DIFF_LINES,
     maxDiffFiles: maxDiffFiles ?? DEFAULT_CONDUCTOR_MAX_DIFF_FILES,
     gateSequence: gateSequence === true,
+    attestAllowOldQualityFindings: attestAllowOldQualityFindings === true,
     detachedReviews: detachedReviews === true,
     reviewQueueCap: reviewQueueCap === true,
     ciRerunFailedOnce: ciRerunFailedOnce === true,

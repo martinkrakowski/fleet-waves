@@ -553,6 +553,78 @@ describe('StopWhenRepositoryAdapter', () => {
     });
   });
 
+  it('renews only the current claim, even when a newer claim has the same timestamp', async () => {
+    const dir = tempDir();
+    const adapter = new StopWhenRepositoryAdapter({ stateDir: dir });
+    await adapter.add(pendingRecord('stop-renew'));
+    const first = await adapter.claim('stop-renew', T0);
+    const firstToken = first.outcome === 'saved' ? first.claimToken : undefined;
+    await adapter.releaseClaim('stop-renew', firstToken as string);
+    const second = await adapter.claim('stop-renew', T0);
+    const secondToken = second.outcome === 'saved' ? second.claimToken : undefined;
+    const before = [readFileSync(storedFile(dir), 'utf8'), readFileSync(claimsFile(dir), 'utf8')];
+
+    expect(await adapter.renewClaim('stop-renew', firstToken as string, T0)).toEqual({
+      outcome: 'refused',
+      reason: 'already-claimed',
+    });
+    expect([readFileSync(storedFile(dir), 'utf8'), readFileSync(claimsFile(dir), 'utf8')]).toEqual(before);
+
+    expect(await adapter.renewClaim('stop-renew', secondToken as string, isoAt(60_000))).toEqual({
+      outcome: 'saved',
+      record: { ...pendingRecord('stop-renew'), claimedAtIso: isoAt(60_000) },
+      claimToken: secondToken,
+    });
+    expect(rawStoredLeases(dir)).toEqual([
+      {
+        id: 'stop-renew',
+        claimedAtIso: isoAt(60_000),
+        expiresAtIso: isoAt(60_000 + DEFAULT_STOP_WHEN_CLAIM_TTL_MS),
+        token: secondToken,
+      },
+    ]);
+    // The renewed window holds past the end of the first one.
+    expect(await adapter.claim('stop-renew', isoAt(DEFAULT_STOP_WHEN_CLAIM_TTL_MS))).toEqual({
+      outcome: 'refused',
+      reason: 'already-claimed',
+    });
+  });
+
+  it('refuses to renew a claim at the end of its window and a rule that was cancelled', async () => {
+    const dir = tempDir();
+    const adapter = new StopWhenRepositoryAdapter({ stateDir: dir });
+    await adapter.add(pendingRecord('stop-late'));
+    const claimed = await adapter.claim('stop-late', T0);
+    const token = (claimed.outcome === 'saved' ? claimed.claimToken : undefined) as string;
+    const end = isoAt(DEFAULT_STOP_WHEN_CLAIM_TTL_MS);
+
+    expect(await adapter.renewClaim('stop-late', token, end)).toEqual({
+      outcome: 'refused',
+      reason: 'already-claimed',
+    });
+    expect((await adapter.cancel('stop-late', end)).outcome).toBe('saved');
+    expect(await adapter.renewClaim('stop-late', token, T0)).toEqual({
+      outcome: 'refused',
+      reason: 'already-terminal',
+    });
+  });
+
+  it('refuses to renew with invalid input or a read-only store', async () => {
+    const dir = tempDir();
+    const adapter = new StopWhenRepositoryAdapter({ stateDir: dir });
+    await adapter.add(pendingRecord('stop-input'));
+    const claimed = await adapter.claim('stop-input', T0);
+    const token = (claimed.outcome === 'saved' ? claimed.claimToken : undefined) as string;
+    const invalid = { outcome: 'refused', reason: 'invalid-record' };
+
+    expect(await adapter.renewClaim('stop-input', 'not a token', T0)).toEqual(invalid);
+    expect(await adapter.renewClaim('stop-input', token, 'not-a-time')).toEqual(invalid);
+    expect(await adapter.renewClaim('stop-input', token, T0, 0)).toEqual(invalid);
+    expect(
+      await new StopWhenRepositoryAdapter({ stateDir: dir, readOnly: true }).renewClaim('stop-input', token, T0),
+    ).toEqual({ outcome: 'refused', reason: 'read-only' });
+  });
+
   it('refuses to release a claim of a terminal rule or of a rule without one', async () => {
     const dir = tempDir();
     const adapter = new StopWhenRepositoryAdapter({ stateDir: dir });

@@ -344,6 +344,15 @@
   },
   {
     "method": "POST",
+    "path": "/v1/orchestrators/[id]/activity",
+    "envelope": [
+      "operationId",
+      "code",
+      "result"
+    ]
+  },
+  {
+    "method": "POST",
     "path": "/v1/orchestrators/[id]/heartbeat",
     "envelope": [
       "operationId",
