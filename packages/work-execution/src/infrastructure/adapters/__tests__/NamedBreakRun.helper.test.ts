@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
@@ -25,6 +25,7 @@ import { createNamedBreakReader, type NamedBreakRunAnswer } from '../NamedBreakR
 
 const HEAD = 'b'.repeat(40);
 const PROD = 'packages/demo/src/prod.ts';
+const OWNED_PATHS = ['packages'];
 const RUNNING = { state: 'not-judged', reason: 'running' };
 const PROVES = { testTitle: 'demo proves', verdict: 'proves', detail: 'named-test-flipped' };
 
@@ -64,7 +65,8 @@ function sh(cwd: string, script: string): string {
 const YARN_STAND_IN = `echo "$1" >> "$HOME/order"
 case $1 in
   install) mkdir -p node_modules/.bin && ln -s "$HOME/bin/vitest" node_modules/.bin/vitest;;
-  build) [ ! -f "$HOME/link-folder" ] || { mv packages/demo/src "$HOME/outside" && ln -s "$HOME/outside" packages/demo/src; };;
+  build) [ ! -f "$HOME/link-folder" ] || { mv packages/demo/src "$HOME/outside" && ln -s "$HOME/outside" packages/demo/src; }
+    if [ -f "$HOME/slow-cleanup" ]; then chmod -R a-w node_modules; fi;;
   *) exit 2;;
 esac`;
 
@@ -104,7 +106,7 @@ interface Harness {
   readonly gateTmp: string;
   readonly executor: CommandExecutorPort;
   head(): string;
-  reader(brief?: string, executor?: CommandExecutorPort): () => Promise<NamedBreakRunAnswer>;
+  reader(brief?: string, executor?: CommandExecutorPort, ownedPaths?: readonly string[]): () => Promise<NamedBreakRunAnswer>;
   order(): readonly string[];
 }
 
@@ -161,20 +163,26 @@ function makeHarness(...switches: readonly string[]): Harness {
     gateTmp,
     executor: host,
     head,
-    reader: (brief = briefOf(BREAK), executor = host) => {
-      const read = readerOf(brief, executor, repo, join(root, 'bin/gate-slot'));
+    reader: (brief = briefOf(BREAK), executor = host, ownedPaths?: readonly string[]) => {
+      const read = readerOf(brief, executor, repo, join(root, 'bin/gate-slot'), ownedPaths);
       return () => read(head());
     },
     order: () => (existsSync(join(root, 'order')) ? readFileSync(join(root, 'order'), 'utf8').trim().split('\n') : []),
   };
 }
 
-function readerOf(briefMarkdown: string, executor: CommandExecutorPort, worktreePath = '/srv/worktree', path = 'gate-slot') {
+function readerOf(
+  briefMarkdown: string,
+  executor: CommandExecutorPort,
+  worktreePath = '/srv/worktree',
+  path = 'gate-slot',
+  ownedPaths: readonly string[] = OWNED_PATHS,
+) {
   return createNamedBreakReader({
     executor,
     worktreePath,
     briefMarkdown,
-    ownedPaths: ['packages'],
+    ownedPaths,
     gitHardening: ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null'],
     gateSlot: { path, slots: 2 },
   });
@@ -215,9 +223,9 @@ const ended = (read: () => Promise<NamedBreakRunAnswer>): Promise<NamedBreakRunA
 const leftovers = (h: Harness): Promise<readonly string[]> =>
   until(() => readdirSync(h.gateTmp), (names) => names.length === 0);
 
-/** The host's folder for the result of `BREAK` at the head. */
+/** The host's folder for the result of `BREAK` at the head, keyed by breaks and owned paths. */
 function resultDir(h: Harness): string {
-  const digest = createHash('sha256').update(JSON.stringify([BREAK])).digest('hex');
+  const digest = createHash('sha256').update(JSON.stringify([[BREAK], OWNED_PATHS])).digest('hex');
   return join(h.root, 'state/fleet-v2/named-breaks', `${h.head()}-${digest}`);
 }
 
@@ -225,6 +233,13 @@ function resultDir(h: Harness): string {
 async function heldTest(h: Harness): Promise<number> {
   const file = join(h.root, 'vitest.pid');
   return Number(await until(() => (existsSync(file) ? readFileSync(file, 'utf8') : ''), (text) => text.endsWith('\n')));
+}
+
+/** A folder of another key in the host's named-break state, with its files to come. */
+function otherKey(h: Harness, head: string, digest: string): string {
+  const dir = join(h.root, 'state/fleet-v2/named-breaks', `${head}-${digest}`);
+  mkdirSync(dir, { recursive: true });
+  return dir;
 }
 
 /** Every path, mode, link target and byte of a folder tree. */
@@ -255,6 +270,9 @@ const doneWith = (after: string): string => done(['1-before pass', PASSED], ['1-
 
 afterEach(() => {
   for (const root of roots.splice(0)) {
+    // A tree a test made partially unreadable (a folder a job could not sweep
+    // at its first try) is still the test's own: make it removable again.
+    spawnSync('chmod', ['-R', 'u+rwX', root]);
     rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
@@ -373,6 +391,152 @@ describe('NamedBreakRun.helper', () => {
     },
     20_000,
   );
+
+  it('gives no recorded result for other owned paths', async () => {
+    const h = makeHarness();
+    const first = h.reader();
+    expect(await first()).toEqual(RUNNING);
+    expect(await ended(first)).toEqual({ state: 'judged', entries: [PROVES] });
+    // The same head and breaks under another set of owned paths is another job.
+    const second = h.reader(briefOf(BREAK), h.executor, [...OWNED_PATHS, 'packages/demo']);
+    expect(await second()).toEqual(RUNNING);
+    expect(await ended(second)).toEqual({ state: 'judged', entries: [PROVES] });
+    expect(h.order().filter((line) => line === 'install')).toHaveLength(2);
+    // The first set of paths still finds its own recorded result, without a new job.
+    expect(await first()).toEqual({ state: 'judged', entries: [PROVES] });
+    expect(h.order().filter((line) => line === 'install')).toHaveLength(2);
+  }, 20_000);
+
+  it('deletes the folder of a dead job of another key and no folder of a live one', async () => {
+    const h = makeHarness('hold');
+    const deadFolder = join(h.gateTmp, 'fleet-named-breaks.dead01');
+    mkdirSync(deadFolder, { recursive: true });
+    writeFileSync(join(deadFolder, 'left-behind'), 'x');
+    const dead = otherKey(h, 'c'.repeat(40), 'd'.repeat(64));
+    writeFileSync(join(dead, 'private'), `${deadFolder}\n`);
+    const finished = otherKey(h, 'e'.repeat(40), 'f'.repeat(64));
+    mkdirSync(join(finished, 'reports'), { recursive: true });
+    writeFileSync(join(finished, 'word'), 'done\n');
+    writeFileSync(join(finished, 'reports/1-before'), 'kept\n');
+    const liveFolder = join(h.gateTmp, 'fleet-named-breaks.live01');
+    mkdirSync(liveFolder, { recursive: true });
+    writeFileSync(join(liveFolder, 'keep-me'), 'x');
+    const live = otherKey(h, 'a'.repeat(40), '9'.repeat(64));
+    writeFileSync(join(live, 'private'), `${liveFolder}\n`);
+    const holder = spawn('sh', ['-c', 'flock "$1" sleep 30', 'holder', `${live}.lock`], { stdio: 'ignore' });
+    // The holder is slow to start; wait until it holds the lock of the live key.
+    sh(h.root, `until ! flock -n '${live}.lock' true; do sleep 0.05; done`);
+    try {
+      const read = h.reader();
+      expect(await read()).toEqual(RUNNING);
+      rmSync(join(h.root, 'hold'));
+      expect(await ended(read)).toEqual({ state: 'judged', entries: [PROVES] });
+      expect(existsSync(deadFolder)).toBe(false);
+      expect(existsSync(join(dead, 'private'))).toBe(false);
+      expect(existsSync(join(liveFolder, 'keep-me'))).toBe(true);
+      expect(existsSync(join(live, 'private'))).toBe(true);
+      expect(readFileSync(join(finished, 'word'), 'utf8')).toBe('done\n');
+      expect(readFileSync(join(finished, 'reports/1-before'), 'utf8')).toBe('kept\n');
+    } finally {
+      holder.kill('SIGKILL');
+    }
+    rmSync(liveFolder, { recursive: true, force: true });
+    expect(await leftovers(h)).toEqual([]);
+  }, 20_000);
+
+  it('deletes no folder that another record names outside its own pattern', async () => {
+    for (const place of ['root', 'name', 'nested', 'link'] as const) {
+      const h = makeHarness();
+      let path: string;
+      let target: string | undefined;
+      if (place === 'root') {
+        path = join(h.root, 'fleet-named-breaks.aaaaaa');
+      } else if (place === 'name') {
+        path = join(h.gateTmp, 'keep');
+      } else if (place === 'nested') {
+        path = join(h.gateTmp, 'keep', 'fleet-named-breaks.abcdef');
+      } else {
+        target = join(h.gateTmp, 'target');
+        path = join(h.gateTmp, 'fleet-named-breaks.cafe01');
+      }
+      if (target === undefined) {
+        mkdirSync(path, { recursive: true });
+        writeFileSync(join(path, 'keep'), 'x');
+      } else {
+        mkdirSync(target, { recursive: true });
+        writeFileSync(join(target, 'keep'), 'x');
+        symlinkSync(target, path);
+      }
+      const key = otherKey(h, 'c'.repeat(40), 'd'.repeat(64));
+      writeFileSync(join(key, 'private'), `${path}\n`);
+      const read = h.reader();
+      expect(await read()).toEqual(RUNNING);
+      expect(await ended(read)).toEqual({ state: 'judged', entries: [PROVES] });
+      expect(existsSync(join(target ?? path, 'keep'))).toBe(true);
+      if (target !== undefined) {
+        expect(lstatSync(path).isSymbolicLink()).toBe(true);
+      }
+      expect(existsSync(join(key, 'private'))).toBe(true);
+    }
+  }, 30_000);
+
+  it('ends a test run that is stopped at its start', async () => {
+    const h = makeHarness('hold', 'slow-cleanup');
+    let replaced = 0;
+    let armed = true;
+    const stopper: CommandExecutorPort = {
+      run: (argv, options) => {
+        let rewritten = argv;
+        if (armed) {
+          rewritten = argv.map((part) =>
+            part.replace(/run=\$!/g, () => {
+              replaced += 1;
+              return 'kill -TERM $$\nrun=$!';
+            }),
+          );
+          if (replaced > 0) {
+            armed = false;
+          }
+        }
+        return h.executor.run(rewritten, options);
+      },
+    };
+    const read = h.reader(briefOf(BREAK), stopper);
+    expect(await read()).toEqual(RUNNING);
+    expect(replaced).toBe(1);
+    // The stopped job took its own folder with it and wrote no word. A test
+    // run the trap did not end starts here and waits for `hold` for good; the
+    // tests signal only ids they recorded themselves.
+    await until(() => readdirSync(h.gateTmp).length, (left) => left === 0);
+    expect(existsSync(resultDir(h))).toBe(true);
+    expect(existsSync(join(resultDir(h), 'word'))).toBe(false);
+    const pidFile = join(h.root, 'vitest.pid');
+    const upBy = Date.now() + 1000;
+    while (!existsSync(pidFile) && Date.now() < upBy) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    }
+    if (existsSync(pidFile)) {
+      const pid = Number(readFileSync(pidFile, 'utf8'));
+      const gone = await until(
+        () => {
+          try {
+            process.kill(pid, 0);
+            return false;
+          } catch {
+            return true;
+          }
+        },
+        (ended_) => ended_,
+      );
+      expect(gone).toBe(true);
+    }
+    rmSync(join(h.root, 'hold'));
+    rmSync(join(h.root, 'slow-cleanup'));
+    // A job that starts after the stop runs the breaks to the end.
+    expect(await ended(read)).toEqual({ state: 'judged', entries: [PROVES] });
+    expect(h.order().filter((line) => line === 'install')).toHaveLength(2);
+    expect(await leftovers(h)).toEqual([]);
+  }, 30_000);
 
   it('starts no job when the changed text arrives cut short', async () => {
     const h = makeHarness();

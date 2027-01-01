@@ -128,23 +128,63 @@ answer STARTED
 `;
 
 /**
+ * The check one recorded private folder must pass before a job deletes it: a
+ * direct child of the temporary base, with the name pattern of this script,
+ * and no link.
+ */
+const OURS_LEFT_SH = String.raw`case ${"$"}{1%/*} in
+  "$tmpbase") ;;
+  *) return 1;;
+esac
+[ ! -L "$1" ] || return 1
+case ${"$"}{1##*/} in fleet-named-breaks.??????) return 0;; esac
+return 1
+`;
+
+/**
+ * The sweep of one other key, run by `flock` under that key's lock. It reads
+ * the folder the dead job recorded and deletes it only when it is one of this
+ * script's own folders, then deletes the record. A folder already gone, an
+ * empty record and every check that fails leave everything as it is.
+ */
+const SWEEP_ONE_SH = String.raw`tmpbase=$2
+ours() {
+` + OURS_LEFT_SH + String.raw`}
+left=
+IFS= read -r left < "$1/private" || left=
+[ -d "$left" ] || exit 0
+ours "$left" || exit 0
+rm -rf -- "$left" && rm -f -- "$1/private"
+`;
+
+/**
  * The outer job script. Positional arguments: head, breaks digest, the resolved
  * common git directory, gate-slot path, slots, break count, inner script, most
- * bytes of reports to keep, and the private folder a dead job left, if any;
- * that one is deleted only as a direct child of the temporary base with the
- * name this script gives. It works from `/`, records its own private folder,
- * takes one host-wide lock and one gate slot, bounds the inner work to 1500
- * seconds from the moment the slot is taken, and writes one result word by
- * rename. A stopped or crashed job leaves no word on purpose: the next call
- * runs it again.
+ * bytes of reports to keep, and the private folder a dead job of this key
+ * left, if any. It works from `/`, first sweeps the private folders that dead
+ * jobs of other keys left, records its own private folder, takes one host-wide
+ * lock and one gate slot, bounds the inner work to 1500 seconds from the
+ * moment the slot is taken, and writes one result word by rename. A stopped or
+ * crashed job leaves no word on purpose: the next call runs it again.
  */
 const NAMED_BREAK_OUTER_SCRIPT = STATE_ROOT_SH + ABS_PATH_SH + TMP_BASE_SH + String.raw`root=$state/fleet-v2/named-breaks
 dir=$root/$1-$2
 tmp=
 job=
-` + CLEANUP_SH + JOB_END_SH + JOB_SETUP_SH + String.raw`if [ "${"$"}{9%/*}" = "$tmpbase" ] && [ ! -L "$9" ]; then
-  case ${"$"}{9##*/} in fleet-named-breaks.??????) tmp=$9; cleanup;; esac
+` + CLEANUP_SH + JOB_END_SH + JOB_SETUP_SH + String.raw`ours() {
+` + OURS_LEFT_SH + String.raw`}
+if ours "${"$"}9"; then
+  tmp=$9
+  cleanup
 fi
+n=0
+for key in "$root"/*-*; do
+  [ "$n" -lt 64 ] || break
+  [ "$key" != "$dir" ] || continue
+  [ -f "$key/private" ] || continue
+  n=$((n + 1))
+  flock -n "$key.lock" sh -c '` + SWEEP_ONE_SH + String.raw`' fleet-sweep-one "$key" "$tmpbase"
+done
 tmp=$(mktemp -d "$tmpbase/fleet-named-breaks.XXXXXX") || end setup-failed
 printf '%s\n' "$tmp" > "$dir/private.tmp" && mv -f -- "$dir/private.tmp" "$dir/private" || end setup-failed
 flock -o -w 600 -E 76 "$root/host.lock" env FLEET_V2_GATE_SLOTS="$5" FLEET_V2_GATE_WAIT_MAX_SECONDS=600 "$4" timeout -k 10 1500 sh -c "$7" fleet-named-break-inner "$common" "$1" "$tmp" "$6" "$dir" "$8" 2>"$dir/stderr" &
@@ -158,8 +198,12 @@ flock -o -w 600 -E 76 "$root/host.lock" env FLEET_V2_GATE_SLOTS="$5" FLEET_V2_GA
  *
  * `timeout` puts a test run in a process group of its own, out of reach of the
  * limit on the whole work, so the run is a background child which the trap
- * ends. A test run stopped at its limit before it wrote a report counts as a
- * report without tests. The changed text goes into a plain file only: with a
+ * ends. The note that a run is starting is set before the job starts and
+ * cleared once `run` is set, so a stop between the two finds the note, takes
+ * the last `$!` when it is a new one and ends it as today; the signal is sent
+ * once more after a short pause so a wrapper that has only just started does
+ * not lose it. A test run stopped at its limit before it wrote a report counts
+ * as a report without tests. The changed text goes into a plain file only: with a
  * link anywhere on its path the write would leave the private folder. The path
  * is checked again before the file is restored, because a test ran in between.
  * Each report follows a line with its break, its kind and the word of its run,
@@ -170,8 +214,12 @@ const NAMED_BREAK_INNER_SCRIPT = String.raw`exec 9>&-
 set -f
 umask 022
 run=
+starting=
+last=
 pre=
-trap 'if [ -n "$run" ]; then kill -TERM "$run"; wait "$run"; fi; exit 143' HUP INT TERM
+trap 'if [ -z "$run" ] && [ -n "$starting" ] && [ "$last" != "$!" ]; then last=$!; run=$last; fi
+if [ -n "$run" ]; then kill -TERM "$run"; sleep 0.05; kill -TERM "$run" 2>/dev/null; wait "$run"; fi
+exit 143' HUP INT TERM
 common=$1
 tmp=$3
 res=$5
@@ -196,8 +244,11 @@ run_test() {
   file=$test_file
   [ "$ws" = . ] || file=$(printf '%s\n' "$file" | cut -d/ -f3-)
   cd -- "$work/$ws" || exit 3
+  starting=1
+  last=$!
   pre=exec clean timeout -k 10 300 "$work/node_modules/.bin/vitest" run --reporter=json --outputFile="$report" --maxWorkers=2 --coverage.enabled=false "./$file" &
   run=$!
+  starting=
   wait "$run"
   rc=$?
   run=
@@ -443,7 +494,11 @@ export function createNamedBreakReader(
       if (parsed.breaks.length === 0) {
         return { state: 'nothing-to-run' };
       }
-      const digest = createHash('sha256').update(JSON.stringify(parsed.breaks)).digest('hex');
+      // The owned paths belong to the key: another set of paths is another job,
+      // and its start checks every break again. Their order does not matter.
+      const digest = createHash('sha256')
+        .update(JSON.stringify([parsed.breaks, [...new Set(options.ownedPaths)].sort()]))
+        .digest('hex');
       return await readRecorded(headSha, digest, parsed.breaks, run)
         ?? await stageAndStart(options, parsed.breaks, headSha, digest, run);
     } catch {
