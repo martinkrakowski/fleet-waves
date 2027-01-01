@@ -133,9 +133,8 @@ describe('noteStartRefusal', () => {
   it('records a malformed list of expected artifacts and leaves the open notice open', async () => {
     await raise('wo-list', 'proj-1');
     expect(await note('wo-list', { expectedArtifacts: ['../escape'] }, incomplete('brief-rejected: a detail'))).toBe('done');
-    expect(await shown('wo-list')).toContain(
-      'open: The start of this work order was refused for its brief: brief-rejected: expectedArtifacts entry is not a valid worktree-relative path: ../escape. ',
-    );
+    expect(await shown('wo-list')).toContain('open: The start of this work order was refused for its brief: brief-rejected. ');
+    expect(await shown('wo-list')).not.toContain('../escape');
     await raise('wo-absolute', 'proj-1');
     expect(await note('wo-absolute', { expectedArtifacts: ['/etc/a'] }, incomplete('brief-rejected: a detail'))).toBe('done');
     expect(await shown('wo-absolute')).toContain('open: The start of this work order was refused for its brief: brief-rejected. ');
@@ -144,6 +143,12 @@ describe('noteStartRefusal', () => {
     expect(await note('wo-double-slash', { expectedArtifacts: ['//runner-a/private'] }, incomplete('brief-rejected: a detail'))).toBe('done');
     expect(await shown('wo-double-slash')).toContain('open: The start of this work order was refused for its brief: brief-rejected. ');
     expect(await shown('wo-double-slash')).not.toContain('//runner-a/private');
+    // A detail that names no path is no path of a host: the notice keeps it.
+    await raise('wo-entry', 'proj-1');
+    expect(await note('wo-entry', { expectedArtifacts: [42] }, incomplete('brief-rejected: a detail'))).toBe('done');
+    expect(await shown('wo-entry')).toContain(
+      'open: The start of this work order was refused for its brief: brief-rejected: expectedArtifacts entry is not a valid worktree-relative path: 42. ',
+    );
   });
 
   it('names only the code for a file address, a path in brackets and a path from the home folder', async () => {
