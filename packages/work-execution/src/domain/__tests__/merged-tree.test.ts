@@ -119,14 +119,50 @@ describe('renderHandoverBrief with a merged-tree section', () => {
     expect(brief.ok && brief.text).not.toContain(secret);
   });
 
-  it('refuses when the brief does not fit without the section either', () => {
-    const paths = (prefix: string) =>
-      Array.from({ length: 150 }, (_, index) => `src/${prefix}${index}${'a'.repeat(280)}`);
+  it('leaves the section out when it names a file the screen withholds, and keeps the other paths', () => {
+    // Assembled at runtime, so this source holds no credential-shaped literal.
+    const withheldPath = `src/${['antigravity', 'oauth', 'token'].join('-')}.ts`;
+    const section = mergedTreeSectionOf({ ...INPUT, changedPaths: [withheldPath] })!;
+    expect(namedIn(section)).toEqual([withheldPath]);
+    const brief = render({ mergedTreeSection: section, unownedFailingFiles: ['packages/other/src/broken.test.ts'] });
+    expect(brief.ok).toBe(true);
+    expect(brief.ok && brief.mergedTreeIncluded).not.toBe(true);
+    expect(brief.ok && brief.text).not.toContain(withheldPath);
+    expect(brief.ok && brief.text).not.toContain(MERGED_TREE_SECTION_HEADING);
+    expect(brief.ok && brief.text).toContain('packages/other/src/broken.test.ts');
+  });
+
+  it('leaves the section out with the other paths when only the whole text matches the screen', () => {
+    // The quote opens in the section and closes in the fixed line after it.
+    const opening = `${'Pass'}${'word'}='`;
     const brief = render({
-      unownedFailingFiles: paths('u'),
-      diffRefusalPaths: paths('d'),
-      mergedTreeSection: [],
+      mergedTreeSection: [MERGED_TREE_SECTION_HEADING, opening], proofCommands: [],
+      unownedFailingFiles: ['packages/other/src/broken.test.ts'],
     });
-    expect(brief).toEqual({ ok: false, reason: 'handover-too-large' });
+    expect(brief.ok).toBe(true);
+    expect(brief.ok && brief.mergedTreeIncluded).not.toBe(true);
+    expect(brief.ok && brief.text).not.toContain(opening);
+    expect(brief.ok && brief.text).toContain('[path withheld]');
+    expect(brief.ok && originalBriefOf(brief.text)).toBe('# Task\n');
+  });
+
+  it('refuses when the brief does not fit without the section either', () => {
+    const paths = (prefix: string, count: number) =>
+      Array.from({ length: count }, (_, index) => `src/${prefix}${index}${'a'.repeat(280)}`);
+    const withPaths = (count: number, mergedTreeSection: readonly string[]) => render({
+      unownedFailingFiles: paths('u', 100), diffRefusalPaths: paths('d', count), mergedTreeSection,
+    });
+    const section = mergedTreeSectionOf(INPUT)!;
+    let most = 50;
+    while (most < 150 && withPaths(most + 1, []).ok) {
+      most += 1;
+    }
+    expect(most).toBeGreaterThan(50);
+    expect(most).toBeLessThan(150);
+    // The last brief that fits only without the section, then the first that does not fit at all.
+    const dropped = withPaths(most, section);
+    expect(dropped).toEqual(withPaths(most, []));
+    expect(dropped.ok && dropped.text).not.toContain(MERGED_TREE_SECTION_HEADING);
+    expect(withPaths(most + 1, section)).toEqual({ ok: false, reason: 'handover-too-large' });
   });
 });
