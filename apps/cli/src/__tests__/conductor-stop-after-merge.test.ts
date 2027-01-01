@@ -287,7 +287,7 @@ const FINISHED = journalEntry({ entryId: '01ARZ3NDEKTSV4RRFFQ69G5FC1', kind: 'co
 describe('conductor stop-after-merge', () => {
   it('adds, lists and cancels a rule across a new process', async () => {
     const scene = await Scene.withRun();
-    const { createdAtIso: _created, ...rule } = storedRule();
+    const rule = storedRule({ createdAtIso: expect.any(String) });
 
     expect(await scene.run(...ADD)).toMatchObject({ code: 0, json: { outcome: 'saved', record: rule } });
     expect(await scene.run('list')).toMatchObject({ code: 0, json: { outcome: 'listed', records: [rule] } });
@@ -499,7 +499,8 @@ describe('conductor stop-after-merge', () => {
 
   it('refuses to evaluate without a configured forge', async () => {
     const scene = await Scene.withRun('rule');
-    const { forge: _forge, ...withoutForge } = installation();
+    const withoutForge: FleetInstallation = { ...installation() };
+    delete (withoutForge as { forge?: unknown }).forge;
     expect(await scene.runWith(scene.runtime(withoutForge), ['evaluate', '--apply'])).toMatchObject({
       code: 1,
       json: { outcome: 'refused', reason: 'forge-not-configured' },
