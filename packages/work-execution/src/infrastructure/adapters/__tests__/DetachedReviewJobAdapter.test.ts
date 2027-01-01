@@ -465,6 +465,76 @@ describe('DetachedReviewJobAdapter', () => {
       expect(await reserve(nth(5), 'seat-2')).toEqual(RESERVED);
     });
 
+    describe('waiting reviews that no longer ask', () => {
+      /** Places a waiting review: first refused `waited` seconds ago, asked last `asked` seconds ago. */
+      function waiting(n: number, waited: number, asked: number, seat = 'seat-1'): void {
+        mkdirSync(join(root, 'slots'), { recursive: true, mode: 0o700 });
+        const name = slot(`queue-${nth(n)}`);
+        const digest = createHash('sha256').update(seat).digest('hex').slice(0, 16);
+        writeFileSync(name, `${nowSec() - waited} ${digest} ${nth(n)}\n`, { mode: 0o600 });
+        utimesSync(name, nowSec() - asked, nowSec() - asked);
+      }
+
+      it('a recorded queue: no job on the seat, three older reviews asked once, the fourth asks in every pass and is served', async () => {
+        waiting(1, 715, 715);
+        waiting(2, 710, 710);
+        waiting(3, 508, 508);
+        waiting(4, 501, 75);
+        expect(await reserve(nth(4))).toEqual(RESERVED);
+        // The others keep their places: the next one that asks goes before a newcomer.
+        for (const n of [1, 2, 3]) expect(existsSync(slot(`queue-${nth(n)}`))).toBe(true);
+        expect(await reserve(nth(5))).toEqual(FULL);
+        expect(await reserve(nth(1))).toEqual(RESERVED);
+        expect(await reserve(nth(2))).toEqual(FULL);
+      });
+
+      it('two reviews that no longer ask do not use up the total for another seat', async () => {
+        for (let n = 10; n < 15; n += 1) expect(await reserve(nth(n), `seat-${n}`)).toEqual(RESERVED);
+        waiting(1, 700, 700, 'seat-2');
+        waiting(2, 600, 90);
+        expect(await reserve(nth(2))).toEqual(RESERVED);
+        expect(await reserve(nth(3), 'seat-3')).toEqual(FULL);
+      });
+
+      it('an older review that asked since the last ask of the caller, or in the same second, keeps its turn', async () => {
+        for (const asked of [60, 90]) {
+          rmSync(root, { recursive: true, force: true });
+          waiting(1, 700, asked);
+          waiting(2, 650, asked);
+          waiting(3, 600, 90);
+          expect(await reserve(nth(3))).toEqual(FULL);
+          expect(await reserve(nth(1))).toEqual(RESERVED);
+          expect(await reserve(nth(2))).toEqual(RESERVED);
+        }
+      });
+
+      it('a review that asks for the first time passes over nobody', async () => {
+        waiting(1, 700, 700);
+        waiting(2, 600, 600);
+        expect(await reserve(nth(3))).toEqual(FULL);
+      });
+
+      it('a refused ask is noted without moving the place', async () => {
+        await reserve(nth(10));
+        await reserve(nth(11));
+        waiting(1, 700, 700);
+        const placed = readFileSync(slot(`queue-${nth(1)}`), 'utf8');
+        expect(await reserve(nth(1))).toEqual(FULL);
+        expect(nowSec() - statSync(slot(`queue-${nth(1)}`)).mtimeMs / 1000).toBeLessThan(60);
+        expect(readFileSync(slot(`queue-${nth(1)}`), 'utf8')).toBe(placed);
+      });
+    });
+
+    it('a review that holds a reservation keeps it when it asks again behind waiting reviews', async () => {
+      await reserve(nth(0));
+      await reserve(nth(1));
+      expect(await reserve(nth(2))).toEqual(FULL);
+      age(`queue-${nth(2)}`, 30);
+      expect(await reserve(nth(1))).toEqual(RESERVED);
+      expect(existsSync(slot(`queue-${nth(1)}`))).toBe(false);
+      expect(await reserve(nth(2))).toEqual(FULL);
+    });
+
     it('grants exactly one of two concurrent reservations for the last slot', async () => {
       for (let round = 0; round < 5; round += 1) {
         rmSync(root, { recursive: true, force: true });
@@ -492,6 +562,9 @@ describe('DetachedReviewJobAdapter', () => {
         expect(await reserve(nth(n))).toEqual(FULL);
         age(`queue-${nth(n)}`, waited);
       }
+      // All three asked last at the same time: one that asked before the others did would be passed over.
+      const lastAsk = nowSec();
+      for (const n of [4, 3, 2]) utimesSync(slot(`queue-${nth(n)}`), lastAsk, lastAsk);
       rmSync(slot(`ticket-${nth(0)}`));
       expect(await reserve(nth(5))).toEqual(FULL);
       expect(await reserve(nth(2))).toEqual(FULL);

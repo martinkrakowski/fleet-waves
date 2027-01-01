@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
-import { conductorRevision } from '../conductor-revision.js';
+import type { ResolvedConductorPolicy } from '../types.js';
+import { canonicalConductorJson, conductorRevision } from '../conductor-revision.js';
 import { DEFAULT_CONDUCTOR_POLICY, resolveConductorPolicy } from '../policy.js';
 import { parseInstallation } from '../parse.js';
 
@@ -90,5 +91,35 @@ describe('policy.conductor.watchLogs', () => {
     expect(parseInstallation(fileWith(conductor))).toEqual({ ok: false, errors: ['policy.conductor: unknown key'] });
     // The resolver fails closed: the whole default policy, not a merged one.
     expect(resolveConductorPolicy({ conductor } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
+  });
+
+  it('includes watchLogs in the conductor revision only when enabled', () => {
+    // The installation file does not accept the key yet, so hand-built resolved policies
+    // stand in for the enabled and disabled blocks.
+    const base = resolveConductorPolicy({ conductor: { enabled: true } } as never);
+    const policyWith = (enabled: boolean): ResolvedConductorPolicy => ({
+      ...base,
+      watchLogs: Object.freeze({ enabled }),
+    });
+    const off = policyWith(false);
+    const on = policyWith(true);
+    expect(conductorRevision(DEFAULT_CONDUCTOR_POLICY)).toBe('78cc1fdb1b30');
+    expect(conductorRevision(base)).toBe('ed656a35e15c');
+    expect(conductorRevision(off)).toBe(conductorRevision(base));
+    expect(canonicalConductorJson(off)).not.toContain('"watchLogs"');
+    expect(canonicalConductorJson(on)).toContain('"watchLogs"');
+    expect(conductorRevision(on)).not.toBe(conductorRevision(off));
+    expect(conductorRevision(policyWith(true))).toBe(conductorRevision(on));
+  });
+
+  it('a malformed watchLogs block gives the default revision', () => {
+    const defaultRevision = conductorRevision(DEFAULT_CONDUCTOR_POLICY);
+    // The conductor around the setting is on, so an answer that only dropped the setting would differ.
+    expect(conductorRevision(resolveConductorPolicy({ conductor: { enabled: true } } as never))).not.toBe(defaultRevision);
+    for (const watchLogs of ['true', 1, null, [], {}, { enabled: 'yes' }, { enabled: 1 }]) {
+      expect(
+        conductorRevision(resolveConductorPolicy({ conductor: { enabled: true, watchLogs } } as never)),
+      ).toBe(defaultRevision);
+    }
   });
 });

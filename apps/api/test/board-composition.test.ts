@@ -755,6 +755,53 @@ describe("read-only board composition", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("a run list that answers after the deadline starts no journal read", async () => {
+    const runId = "run-01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    const listing = deferred();
+    const release = deferred();
+    vi.spyOn(LaneRunRepositoryAdapter.prototype, "list").mockImplementation(async () => {
+      listing.resolve();
+      await release.promise;
+      return [runRecord(runId, "wo-1")];
+    });
+    const readRunStates = vi.spyOn(LaneRunJournalAdapter.prototype, "readRunStates");
+    let unhandled: unknown = null;
+    const onUnhandled = (reason: unknown) => {
+      unhandled = reason;
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      configureFleetApiRuntime({ stateDir: tempDir });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const pending = board().readWorkBoard({ nowIso: NOW });
+      await listing.promise;
+      await vi.advanceTimersByTimeAsync(BOARD_RUN_JOURNAL_READ_TIMEOUT_MS);
+      const result = await pending;
+      expect(result.outcome).toBe("read");
+      if (result.outcome !== "read") {
+        return;
+      }
+      // The pass has failed closed: the runs source reads as unavailable.
+      expect(readingOf(result.board, "runs")).toEqual({
+        source: "runs",
+        repository: null,
+        readAtIso: null,
+        status: "not-read",
+        reason: "unavailable",
+      });
+      // The run list answers only after the pass already answered: the
+      // journal read is never started for that dead pass.
+      release.resolve();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(readRunStates).not.toHaveBeenCalled();
+      // The late answer leaves no unhandled rejection behind.
+      expect(unhandled).toBeNull();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
   it("two concurrent board reads keep their own run state map", async () => {
     const workOrderRepo = new WorkOrderRepositoryAdapter({ stateDir: tempDir });
     const runsRepo = new LaneRunRepositoryAdapter({ stateDir: tempDir });

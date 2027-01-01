@@ -1,11 +1,40 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, openSync, promises as fs, renameSync, symlinkSync } from 'node:fs';
+import { promises as fs, renameSync, symlinkSync } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { readUnitFacts, type OrchestratorUnitFactsOrder } from '../OrchestratorUnitFacts.helper.js';
+
+/**
+ * While `total` is set, a folder listing goes on after its real entries with made-up names up to that many, so a
+ * listing at the entry cap needs no folder of that size. `listed` counts the names handed out.
+ */
+const listing = vi.hoisted(() => ({ total: undefined as number | undefined, listed: 0 }));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    opendir: async (...args: Parameters<typeof actual.opendir>) => {
+      const directory = await actual.opendir(...args);
+      const { total } = listing;
+      if (total === undefined) return directory;
+      const readReal = directory.read.bind(directory) as () => Promise<{ readonly name: string } | null>;
+      let realEnded = false;
+      listing.listed = 0;
+      const read = async (): Promise<{ readonly name: string } | null> => {
+        const entry = realEnded ? null : await readReal();
+        realEnded = entry === null;
+        if (entry === null && listing.listed >= total) return null;
+        listing.listed += 1;
+        return entry ?? { name: `e-${listing.listed}` };
+      };
+      return Object.assign(directory, { read });
+    },
+  };
+});
 
 let root: string;
 
@@ -14,6 +43,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  listing.total = undefined;
   await fs.rm(root, { recursive: true, force: true });
   await fs.rm(movedRoot(), { recursive: true, force: true });
 });
@@ -715,31 +745,19 @@ describe('readUnitFacts', () => {
     await fs.writeFile(path.join(briefs, 'lane-a.dispatch.md'), DISPATCH);
     await fs.writeFile(path.join(briefs, 'lane-a.notes.md'), notesText({ tier: '1' }));
     await fs.writeFile(path.join(briefs, 'lane-a.HELD'), '');
-    try {
-      for (let i = 0; i < 65_533; i++) {
-        closeSync(openSync(path.join(briefs, `e-${i}`), 'wx'));
-      }
-      const atCap = await readUnitFacts({
-        ...EMPTY_INPUT,
-        dir: root,
-        lanes: [laneOf({ lane: 'lane-a' })],
-        sha256: sha256Of,
-      });
-      expect(atCap.units[0]!.held).toBe(true);
-      expect(atCap.units[0]!.briefFiles).toBe(true);
-      closeSync(openSync(path.join(briefs, 'e-65533'), 'wx'));
-      const overCap = await readUnitFacts({
-        ...EMPTY_INPUT,
-        dir: root,
-        lanes: [laneOf({ lane: 'lane-a' })],
-        sha256: sha256Of,
-      });
-      expect(overCap.units[0]!.held).toBe(null);
-      expect(overCap.units[0]!.briefFiles).toBe(true);
-    } finally {
-      await fs.rm(briefs, { recursive: true, force: true });
-    }
-  }, 30_000);
+    const input = { ...EMPTY_INPUT, dir: root, lanes: [laneOf({ lane: 'lane-a' })], sha256: sha256Of };
+    listing.total = 65_536;
+    const atCap = await readUnitFacts(input);
+    expect(listing.listed).toBe(65_536);
+    expect(atCap.units[0]!.held).toBe(true);
+    expect(atCap.units[0]!.briefFiles).toBe(true);
+    listing.total = 70_000;
+    const overCap = await readUnitFacts(input);
+    // The first entry over the cap ends the listing.
+    expect(listing.listed).toBe(65_537);
+    expect(overCap.units[0]!.held).toBe(null);
+    expect(overCap.units[0]!.briefFiles).toBe(true);
+  });
 
   it('separates briefs, receipts, dependencies, and orders when two plans share a lane id', async () => {
     const flatBriefs = path.join(root, 'briefs');

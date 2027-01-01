@@ -146,8 +146,9 @@ export function fileWorktreeGcScheduleStore(stateDir: string): WorktreeGcSchedul
             throw new WorktreeGcStateUnreadableError();
           }
           memo = {};
+          let memoCount = 0;
           for (const [key, expiry] of Object.entries(refusedMemo)) {
-            if (Object.keys(memo).length >= WORKTREE_GC_MAX_MEMO_ENTRIES) {
+            if (memoCount >= WORKTREE_GC_MAX_MEMO_ENTRIES) {
               break;
             }
             if (
@@ -158,9 +159,11 @@ export function fileWorktreeGcScheduleStore(stateDir: string): WorktreeGcSchedul
               key !== 'prototype' &&
               typeof expiry === 'number' &&
               Number.isSafeInteger(expiry) &&
-              expiry >= 0
+              expiry >= 0 &&
+              !Object.hasOwn(memo, key)
             ) {
               memo[key] = expiry;
+              memoCount += 1;
             }
           }
         }
@@ -170,13 +173,15 @@ export function fileWorktreeGcScheduleStore(stateDir: string): WorktreeGcSchedul
             throw new WorktreeGcStateUnreadableError();
           }
           history = {};
+          let historyCount = 0;
           for (const [key, raw] of Object.entries(refusedHistory)) {
-            if (Object.keys(history).length >= WORKTREE_GC_MAX_MEMO_ENTRIES) {
+            if (historyCount >= WORKTREE_GC_MAX_MEMO_ENTRIES) {
               break;
             }
             const entry = validHistoryEntry(key, raw);
-            if (entry !== null) {
+            if (entry !== null && !Object.hasOwn(history, key)) {
               history[key] = entry;
+              historyCount += 1;
             }
           }
         }
