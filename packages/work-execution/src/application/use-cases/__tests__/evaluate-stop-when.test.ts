@@ -38,15 +38,35 @@ function conditionPr(number: number): StopWhenRecord['condition'] {
   };
 }
 
-class FakeStopWhenRepo implements Pick<StopWhenRepositoryPort, 'list' | 'markFired'> {
+function withoutClaim(record: StopWhenRecord): StopWhenRecord {
+  return {
+    version: record.version,
+    id: record.id,
+    target: record.target,
+    condition: record.condition,
+    state: record.state,
+    createdAtIso: record.createdAtIso,
+    firedAtIso: record.firedAtIso,
+  };
+}
+
+class FakeStopWhenRepo
+  implements Pick<StopWhenRepositoryPort, 'list' | 'claim' | 'releaseClaim' | 'markFired'>
+{
   records: StopWhenRecord[] = [];
   listThrows = false;
+  claimOverride: StopWhenWriteResult | 'throw' | null = null;
+  claimTokenFor: (id: string) => string = (id) => `claim-token-${id}`;
+  releaseClaimThrows = false;
   markFiredResult: StopWhenWriteResult | 'throw' = {
     outcome: 'refused',
     reason: 'read-only',
   };
-  markFiredCalls: Array<{ id: string; firedAtIso: string }> = [];
   listCalls = 0;
+  claimCalls: Array<{ id: string; nowIso: string }> = [];
+  releaseClaimCalls: Array<{ id: string; claimToken: string }> = [];
+  markFiredCalls: Array<{ id: string; firedAtIso: string }> = [];
+  events: string[] = [];
 
   async list(): Promise<readonly StopWhenRecord[]> {
     this.listCalls += 1;
@@ -56,8 +76,45 @@ class FakeStopWhenRepo implements Pick<StopWhenRepositoryPort, 'list' | 'markFir
     return this.records;
   }
 
+  async claim(id: string, nowIso: string): Promise<StopWhenWriteResult> {
+    this.claimCalls.push({ id, nowIso });
+    this.events.push(`claim:${id}`);
+    if (this.claimOverride === 'throw') {
+      throw new Error('claim failed');
+    }
+    if (this.claimOverride !== null) {
+      return this.claimOverride;
+    }
+    const current = this.records.find((entry) => entry.id === id);
+    if (current === undefined) {
+      return { outcome: 'refused', reason: 'not-found' };
+    }
+    if (current.state !== 'pending') {
+      return { outcome: 'refused', reason: 'already-terminal' };
+    }
+    const claimed: StopWhenRecord = { ...current, claimedAtIso: nowIso };
+    this.records = this.records.map((entry) => (entry.id === id ? claimed : entry));
+    return { outcome: 'saved', record: claimed, claimToken: this.claimTokenFor(id) };
+  }
+
+  async releaseClaim(id: string, claimToken: string): Promise<StopWhenWriteResult> {
+    this.releaseClaimCalls.push({ id, claimToken });
+    this.events.push(`release:${id}:${claimToken}`);
+    if (this.releaseClaimThrows) {
+      throw new Error('release failed');
+    }
+    const current = this.records.find((entry) => entry.id === id);
+    if (current === undefined) {
+      return { outcome: 'refused', reason: 'not-found' };
+    }
+    const released = withoutClaim(current);
+    this.records = this.records.map((entry) => (entry.id === id ? released : entry));
+    return { outcome: 'saved', record: released };
+  }
+
   async markFired(id: string, firedAtIso: string): Promise<StopWhenWriteResult> {
     this.markFiredCalls.push({ id, firedAtIso });
+    this.events.push(`markFired:${id}`);
     if (this.markFiredResult === 'throw') {
       throw new Error('store write failed');
     }
@@ -493,5 +550,159 @@ describe('EvaluateStopWhenUseCase', () => {
     expect(repo.listCalls).toBe(0);
     expect(forge.requests).toHaveLength(0);
     expect(drains).toHaveLength(0);
+  });
+
+  it('claims before dispatch and marks fired after an accepted action', async () => {
+    const driverRepo = new FakeStopWhenRepo();
+    driverRepo.records = [record({ id: 'driver-1', condition: conditionPr(1) })];
+    driverRepo.markFiredResult = { outcome: 'saved', record: driverRepo.records[0] };
+    const driverResult = await makeUseCase(driverRepo, mergedForge([1]), {
+      drain: async () => {
+        driverRepo.events.push('drain');
+        return 'drained';
+      },
+    }).evaluate({ deadlineIso: DEADLINE, maxChecksPerPass: 1 });
+
+    expect(driverResult.fired).toBe(1);
+    expect(driverResult.actionFailures).toBe(0);
+    expect(driverRepo.events).toEqual(['claim:driver-1', 'drain', 'markFired:driver-1']);
+    expect(driverRepo.claimCalls).toEqual([{ id: 'driver-1', nowIso: NOW }]);
+    expect(driverRepo.releaseClaimCalls).toHaveLength(0);
+
+    const runRepo = new FakeStopWhenRepo();
+    runRepo.records = [
+      record({ id: 'run-1', target: { kind: 'run', runId: 'run-42' }, condition: conditionPr(2) }),
+    ];
+    runRepo.markFiredResult = { outcome: 'saved', record: runRepo.records[0] };
+    const runResult = await makeUseCase(runRepo, mergedForge([2]), {
+      stop: async (runId) => {
+        runRepo.events.push(`stop:${runId}`);
+        return 'stopped';
+      },
+    }).evaluate({ deadlineIso: DEADLINE, maxChecksPerPass: 1 });
+
+    expect(runResult.fired).toBe(1);
+    expect(runRepo.events).toEqual(['claim:run-1', 'stop:run-42', 'markFired:run-1']);
+    expect(runRepo.claimCalls).toEqual([{ id: 'run-1', nowIso: NOW }]);
+    expect(runRepo.releaseClaimCalls).toHaveLength(0);
+  });
+
+  it('releases the claim with its exact token and keeps the rule pending when the action fails', async () => {
+    const scenarios: Array<{
+      id: string;
+      target: StopWhenRecord['target'];
+      drain?: () => Promise<'drained' | 'already-draining' | 'refused'>;
+      stop?: (runId: string) => Promise<'stopped' | 'already-stopped' | 'refused'>;
+    }> = [
+      {
+        id: 'refused-drain',
+        target: { kind: 'driver' } as const,
+        drain: async () => 'refused' as const,
+      },
+      {
+        id: 'throwing-drain',
+        target: { kind: 'driver' } as const,
+        drain: async () => {
+          throw new Error('drain failed');
+        },
+      },
+      {
+        id: 'refused-stop',
+        target: { kind: 'run', runId: 'run-42' } as const,
+        stop: async () => 'refused' as const,
+      },
+    ];
+    for (const scenario of scenarios) {
+      const repo = new FakeStopWhenRepo();
+      repo.records = [
+        record({ id: scenario.id, target: scenario.target, condition: conditionPr(1) }),
+      ];
+      repo.claimTokenFor = () => 'tok-a1';
+      const result = await makeUseCase(repo, mergedForge([1]), {
+        drain: scenario.drain,
+        stop: scenario.stop,
+      }).evaluate({ deadlineIso: DEADLINE, maxChecksPerPass: 1 });
+
+      expect(result.actionFailures).toBe(1);
+      expect(result.fired).toBe(0);
+      expect(repo.releaseClaimCalls).toEqual([
+        { id: scenario.id, claimToken: 'tok-a1' },
+      ]);
+      expect(repo.markFiredCalls).toHaveLength(0);
+      expect(repo.records[0].state).toBe('pending');
+      expect(repo.records[0].claimedAtIso).toBeUndefined();
+      expect(repo.events[0]).toBe(`claim:${scenario.id}`);
+      expect(repo.events[1]).toBe(`release:${scenario.id}:tok-a1`);
+    }
+  });
+
+  it('does not dispatch when the claim is already held or the rule is terminal', async () => {
+    for (const reason of ['already-claimed', 'already-terminal'] as const) {
+      const repo = new FakeStopWhenRepo();
+      repo.records = [record({ id: 'a', condition: conditionPr(1) })];
+      repo.claimOverride = { outcome: 'refused', reason };
+      const drains: string[] = [];
+      const result = await makeUseCase(repo, mergedForge([1]), {
+        drain: async () => {
+          drains.push('drain');
+          return 'drained';
+        },
+      }).evaluate({ deadlineIso: DEADLINE, maxChecksPerPass: 1 });
+
+      expect(result).toEqual({
+        outcome: 'completed',
+        reasonCode: null,
+        checked: 1,
+        fired: 0,
+        keptPending: 0,
+        actionFailures: 0,
+      });
+      expect(drains).toHaveLength(0);
+      expect(repo.releaseClaimCalls).toHaveLength(0);
+      expect(repo.markFiredCalls).toHaveLength(0);
+      expect(repo.records[0].state).toBe('pending');
+    }
+  });
+
+  it('counts a failed or tokenless claim as an action failure without dispatching', async () => {
+    const overrides: Array<StopWhenWriteResult | 'throw'> = [
+      'throw',
+      { outcome: 'refused', reason: 'read-only' },
+      { outcome: 'saved', record: record({ id: 'a' }) },
+      { outcome: 'saved', record: record({ id: 'a' }), claimToken: '' },
+      { outcome: 'duplicate', record: record({ id: 'a' }) },
+    ];
+    for (const claimOverride of overrides) {
+      const repo = new FakeStopWhenRepo();
+      repo.records = [record({ id: 'a', condition: conditionPr(1) })];
+      repo.claimOverride = claimOverride;
+      const drains: string[] = [];
+      const result = await makeUseCase(repo, mergedForge([1]), {
+        drain: async () => {
+          drains.push('drain');
+          return 'drained';
+        },
+      }).evaluate({ deadlineIso: DEADLINE, maxChecksPerPass: 1 });
+
+      expect(result.actionFailures).toBe(1);
+      expect(result.fired).toBe(0);
+      expect(drains).toHaveLength(0);
+      expect(repo.releaseClaimCalls).toHaveLength(0);
+      expect(repo.markFiredCalls).toHaveLength(0);
+    }
+  });
+
+  it('finishes cleanly when releaseClaim throws after a refused action', async () => {
+    const repo = new FakeStopWhenRepo();
+    repo.records = [record({ id: 'a', condition: conditionPr(1) })];
+    repo.releaseClaimThrows = true;
+    const result = await makeUseCase(repo, mergedForge([1]), {
+      drain: async () => 'refused',
+    }).evaluate({ deadlineIso: DEADLINE, maxChecksPerPass: 1 });
+
+    expect(result.actionFailures).toBe(1);
+    expect(result.fired).toBe(0);
+    expect(repo.releaseClaimCalls).toEqual([{ id: 'a', claimToken: 'claim-token-a' }]);
+    expect(repo.markFiredCalls).toHaveLength(0);
   });
 });

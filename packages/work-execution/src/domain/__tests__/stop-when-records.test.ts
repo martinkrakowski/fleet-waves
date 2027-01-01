@@ -241,4 +241,18 @@ describe('StopWhen record validation', () => {
       expect(readStopWhenRecord(input).ok).toBe(false);
     }
   });
+
+  it('refuses dot repository parts in owner or repo', () => {
+    const dotParts: Array<{ owner?: unknown; repo?: unknown }> = [
+      { owner: '.' },
+      { owner: '..' },
+      { repo: '.' },
+      { repo: '..' },
+    ];
+    for (const part of dotParts) {
+      const input = withNested(withNested(validDriverRecord(), 'condition', {}), 'repository', part);
+      const result = readStopWhenRecord(input);
+      expect(result.ok).toBe(false);
+    }
+  });
 });

@@ -7,10 +7,13 @@
  *
  * The rule is marked fired after its action was accepted, never before: a
  * refused action or a crash between the two leaves it pending, and the next
- * pass asks again. That is safe because a drain and a stop are idempotent
- * (`already-draining`, `already-stopped`). A rule is read once more right before
- * its action; a cancel that lands after that read comes too late. The caller
- * runs one evaluation at a time, under the lease of the conductor daemon.
+ * pass asks again. A claim is taken before dispatch and released when the
+ * action is refused; a rule already claimed or handled by another worker is
+ * skipped without counting an action failure. That is safe because a drain and
+ * a stop are idempotent (`already-draining`, `already-stopped`). A rule is read
+ * once more right before its action; a cancel that lands after that read comes
+ * too late. The caller runs one evaluation at a time, under the lease of the
+ * conductor daemon.
  */
 
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
@@ -19,7 +22,10 @@ import type { DaemonCallBudgetDecision } from '../../domain/daemon-tick.js';
 import { spreadTurn } from '../../domain/merge-queue-settle.js';
 import type { StopWhenRecord } from '../../domain/stop-when-records.js';
 import type { ForgeMergeReadPort } from '../ports/out/ForgeMergeReadPort.out-port.js';
-import type { StopWhenRepositoryPort } from '../ports/out/StopWhenRepositoryPort.out-port.js';
+import type {
+  StopWhenRepositoryPort,
+  StopWhenWriteResult,
+} from '../ports/out/StopWhenRepositoryPort.out-port.js';
 
 export const DEFAULT_STOP_WHEN_CHECKS_PER_PASS = 5;
 export const MAX_STOP_WHEN_CHECKS_PER_PASS = 20;
@@ -29,7 +35,7 @@ const MINUTE_MS = 60_000;
 const PLACEHOLDER_HEAD_SHA = '0'.repeat(40);
 
 export interface EvaluateStopWhenDependencies {
-  readonly stopWhenRepo: Pick<StopWhenRepositoryPort, 'list' | 'markFired'>;
+  readonly stopWhenRepo: Pick<StopWhenRepositoryPort, 'list' | 'claim' | 'releaseClaim' | 'markFired'>;
   readonly forge: Pick<ForgeMergeReadPort, 'readForgeMerge'>;
   readonly requestDriverDrain: () => Promise<'drained' | 'already-draining' | 'refused'>;
   readonly requestRunStop: (runId: string) => Promise<'stopped' | 'already-stopped' | 'refused'>;
@@ -214,7 +220,31 @@ export class EvaluateStopWhenUseCase {
   }
 
   private async fire(record: StopWhenRecord, counts: EvaluateStopWhenCounts): Promise<void> {
+    let claimed: StopWhenWriteResult;
+    try {
+      claimed = await this.deps.stopWhenRepo.claim(record.id, this.deps.nowIso());
+    } catch {
+      counts.actionFailures += 1;
+      return;
+    }
+    if (claimed.outcome === 'refused') {
+      if (
+        claimed.reason === 'already-claimed' ||
+        claimed.reason === 'already-terminal' ||
+        claimed.reason === 'not-found'
+      ) {
+        return;
+      }
+      counts.actionFailures += 1;
+      return;
+    }
+    const claimToken = claimed.outcome === 'saved' ? claimed.claimToken : undefined;
+    if (typeof claimToken !== 'string' || claimToken.length === 0) {
+      counts.actionFailures += 1;
+      return;
+    }
     if (!(await this.dispatch(record))) {
+      await this.releaseClaim(record.id, claimToken);
       counts.actionFailures += 1;
       return;
     }
@@ -223,6 +253,15 @@ export class EvaluateStopWhenUseCase {
       return;
     }
     counts.fired += 1;
+  }
+
+  /** A release failure never masks the refused action: the claim expires on its own. */
+  private async releaseClaim(id: string, claimToken: string): Promise<void> {
+    try {
+      await this.deps.stopWhenRepo.releaseClaim(id, claimToken);
+    } catch {
+      return;
+    }
   }
 
   private async dispatch(record: StopWhenRecord): Promise<boolean> {
