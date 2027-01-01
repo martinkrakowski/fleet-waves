@@ -1,7 +1,7 @@
 // The extra-root worktree cleanup: every guard, the happy path, the idle windows, the forge read and the dry run,
 // over a fake host; plus the real host over a throwaway git repository.
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, symlinkSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, symlinkSync, mkdtempSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -21,6 +21,7 @@ import {
 import { createExtraRootHost, isCwdOfLiveProcess, parseWorktreeList } from '../conductor-extra-root-host.js';
 import { decisionOfSummary, sweepWorktrees } from '../conductor-worktree-gc.js';
 import type { ResolvedConductorReaperPolicy } from '@fleet/installation';
+import type { NestedCommitsAnswer } from '@fleet/work-execution';
 import type { FleetCliRuntime } from '../composition.js';
 
 const NOW_MS = Date.parse('2026-12-14T12:00:00.000Z');
@@ -44,6 +45,8 @@ interface Knobs {
   real?: Record<string, string | null>;
   /** The HEAD read just before removal (default: unchanged). */
   headAtRemove?: string | null;
+  /** The answer of the search for nested commits (default: none). */
+  nested?: NestedCommitsAnswer;
 }
 
 function fakeHost(knobs: Knobs = {}): ExtraRootHost & { removed: string[]; calls: string[] } {
@@ -66,6 +69,7 @@ function fakeHost(knobs: Knobs = {}): ExtraRootHost & { removed: string[]; calls
     async isCwdOfLiveProcess() { return pick(knobs.busy, 'free' as CwdProbe | null); },
     async realPath(path) { return knobs.real !== undefined && path in knobs.real ? (knobs.real[path] as string | null) : path; },
     async readHead() { return pick(knobs.headAtRemove, SHA); },
+    async nestedCommits() { return pick(knobs.nested, 'none' as NestedCommitsAnswer); },
     async removeWorktree(_repo, path) { removed.push(path); return pick(knobs.removeOk, true); },
   };
 }
@@ -380,6 +384,46 @@ describe('the check just before removal', () => {
   });
 });
 
+describe('repositories nested in an extra-root worktree', () => {
+  it('keeps an extra-root worktree with unpublished nested commits', async () => {
+    const host = fakeHost({ nested: 'present' });
+    const summary = completed(await run(host));
+    expect(summary).toMatchObject({ candidates: 0, removed: 0, refused: 1, refusedByCode: { 'nested-commits': 1 } });
+    expect(host.removed).toEqual([]);
+  });
+
+  it('keeps an extra-root worktree when the search does not answer', async () => {
+    const unknown = fakeHost({ nested: 'unknown' });
+    expect(completed(await run(unknown)).refusedByCode).toEqual({ unknown: 1 });
+    expect(unknown.removed).toEqual([]);
+    const throwing = fakeHost();
+    throwing.nestedCommits = async () => { throw new Error('the search did not answer'); };
+    expect(completed(await run(throwing)).refusedByCode).toEqual({ unknown: 1 });
+    expect(throwing.removed).toEqual([]);
+  });
+
+  it('keeps a worktree whose repository appeared before the removal', async () => {
+    const host = fakeHost();
+    let answers = 0;
+    host.nestedCommits = async () => (++answers === 1 ? 'none' : 'present');
+    const summary = completed(await run(host));
+    expect(summary).toMatchObject({ candidates: 1, removed: 0, refused: 1, refusedByCode: { 'nested-commits': 1 } });
+    expect(host.removed).toEqual([]);
+  });
+
+  it('lists the same worktrees in a dry run as in a live run', async () => {
+    const dry = completed(await run(fakeHost(), { dryRun: true }));
+    const live = completed(await run(fakeHost()));
+    expect(dry.wouldRemove).toEqual(['one']);
+    expect(live.removed).toBe(1);
+    // A worktree with a nested repository is in neither list.
+    const keptDry = completed(await run(fakeHost({ nested: 'present' }), { dryRun: true }));
+    const keptLive = completed(await run(fakeHost({ nested: 'present' })));
+    expect(keptDry.wouldRemove).toEqual([]);
+    expect(keptLive.removed).toBe(0);
+  });
+});
+
 describe('real paths and a moved HEAD', () => {
   it('refuses an entry whose HEAD moved after the judgment, though the tree is clean and old', async () => {
     const host = fakeHost({ headAtRemove: 'c'.repeat(40) });
@@ -518,6 +562,16 @@ describe('the real host over a throwaway repository', () => {
     return { ...createExtraRootHost(), isCwdOfLiveProcess: (path) => isCwdOfLiveProcess(path, proc) };
   }
 
+  /** Sets the times of a tree back, so the idle window sees the whole worktree as old. */
+  function age(path: string, when: Date): void {
+    if (lstatSync(path).isDirectory()) {
+      for (const entry of readdirSync(path)) {
+        age(join(path, entry), when);
+      }
+    }
+    utimesSync(path, when, when);
+  }
+
   function fixture() {
     const base = realpathSync(mkdtempSync(join(tmpdir(), 'extra-root-')));
     dirs.push(base);
@@ -586,6 +640,33 @@ describe('the real host over a throwaway repository', () => {
     expect(await host.isAncestorOfOriginMain(clone, head)).toBe(false);
     expect(await host.isInRemoteBranch(clone, head)).toBe(false);
     expect(await host.removeWorktree(clone, join(trees, 'missing'))).toBe(false);
+  });
+
+  it('keeps a real worktree with a nested repository that holds its own commit', async () => {
+    const { clone, trees, one } = fixture();
+    const host = quietHost();
+    // The nested repository is ignored, so the worktree itself is removable; only the search keeps it.
+    writeFileSync(join(clone, '.git', 'info', 'exclude'), 'nested/\n');
+    const nested = join(one, 'nested');
+    mkdirSync(nested);
+    git(nested, 'init', '-q', '-b', 'main');
+    writeFileSync(join(nested, 'n.txt'), 'n\n');
+    git(nested, 'add', 'n.txt');
+    git(nested, 'commit', '-q', '-m', 'own work');
+    const old = new Date('2026-01-01T00:00:00Z');
+    age(one, old);
+    const summary = completed(await sweepExtraRoots({
+      roots: [{ path: trees, repository: clone }],
+      homeDir: '/nonexistent-home',
+      poolRoots: [],
+      records: { paths: new Set(), runIds: new Set() },
+      host,
+      nowMs: Date.now(),
+      dryRun: false,
+    }));
+    expect(summary.refusedByCode).toEqual({ 'nested-commits': 1 });
+    expect(summary.removed).toBe(0);
+    expect(existsSync(one)).toBe(true);
   });
 });
 

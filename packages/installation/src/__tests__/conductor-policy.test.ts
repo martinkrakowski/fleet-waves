@@ -1023,6 +1023,14 @@ describe('policy.conductor.reviewQueueCap', () => {
       expect(parseInstallation(withConductor(block))).toEqual({ ok: false, errors: ['policy.conductor: unknown key'] });
     }
   });
+
+  it('the review queue cap changes the conductor revision only when it is true', () => {
+    const revision = (block: object): string => conductorRevision(resolveConductorPolicy({ conductor: { enabled: true, ...block } } as never));
+    const before = revision({});
+    expect(revision({ reviewQueueCap: false })).toBe(before);
+    expect(revision({ reviewQueueCap: true })).not.toBe(before);
+    expect(revision({ reviewQueueCap: true })).toBe(revision({ reviewQueueCap: true }));
+  });
 });
 
 describe('policy.conductor.ciRerunFailedOnce', () => {

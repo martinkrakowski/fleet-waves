@@ -116,6 +116,8 @@ function canonicalSwitchOptions(policy: ResolvedConductorPolicy): Record<string,
     ...(policy.attestAllowOldQualityFindings ? { attestAllowOldQualityFindings: true } : {}),
     // Hashed only when it is on, so existing installations keep their revision.
     ...(policy.detachedReviews ? { detachedReviews: true } : {}),
+    // F4w: hashed only when it is on, so existing installations keep their revision.
+    ...(policy.reviewQueueCap ? { reviewQueueCap: true } : {}),
     // Hashed only when it is on, so existing installations keep their revision.
     ...(policy.ciRerunFailedOnce ? { ciRerunFailedOnce: true } : {}),
     // Hashed only when it is on, so existing installations keep their revision.

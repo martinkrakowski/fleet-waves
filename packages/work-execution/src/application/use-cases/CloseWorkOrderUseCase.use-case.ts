@@ -17,6 +17,10 @@
  * a terminal state: this transition is the operator's explicit, audited act
  * with checked evidence, not a run's end, so the use case answers `merged` for
  * a stopped order itself and leaves the domain rule alone.
+ *
+ * The close reads the journals of the order's own runs and of its attempts.
+ * Every journal keeps its own limit, and one read keeps a total of its own:
+ * four full journals of entries and of values.
  */
 import { snapshotPlainData } from '@fleet/shared';
 import type { IsProxy, PlainDataLimits } from '@fleet/shared';
@@ -205,6 +209,15 @@ interface RowListBounds {
 }
 
 /**
+ * The total of one read: the rows and the values it may still copy. A list is copied beside this
+ * total, so the lists of one read are bounded together as well as one by one.
+ */
+interface RowListTotal {
+  rows: number;
+  values: number;
+}
+
+/**
  * The bounds of one store list. A store keeps every run, so `maxRows` is far above
  * `maxArrayLength`, which holds for the arrays inside one row.
  */
@@ -240,6 +253,27 @@ const JOURNAL_LIST_BOUNDS: RowListBounds = Object.freeze({
   maxRows: JOURNAL_MAX_ENTRIES,
   maxValues: JOURNAL_MAX_ENTRIES * JOURNAL_ENTRY_MAX_KEYS,
 });
+
+/** How many journals one read of the order's journals may copy in all: four full journals. */
+const JOURNAL_READ_MAX_JOURNALS = 4;
+
+/** The entries one read of the order's journals may copy in all. */
+const JOURNAL_READ_MAX_ENTRIES = JOURNAL_READ_MAX_JOURNALS * JOURNAL_MAX_ENTRIES;
+
+/** The values one read of the order's journals may copy in all. */
+const JOURNAL_READ_MAX_VALUES = JOURNAL_READ_MAX_JOURNALS * JOURNAL_LIST_BOUNDS.maxValues;
+
+/**
+ * A fresh total for one read of the order's journals: four full journals of entries and of values.
+ * The limit of one journal stays.
+ *
+ * One total belongs to one read. A close reads the runs again before and after the save, and each
+ * of those reads has a total of its own: a total for the whole close could pass before the save
+ * and fail after it, and the answer would then name a late run that does not exist.
+ */
+function journalReadTotal(): RowListTotal {
+  return { rows: JOURNAL_READ_MAX_ENTRIES, values: JOURNAL_READ_MAX_VALUES };
+}
 
 export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
   constructor(private readonly deps?: CloseWorkOrderDependencies) {}
@@ -656,16 +690,21 @@ function valueCountOf(value: unknown): number {
 /**
  * One frozen list, or null: a hostile list is never a shorter list. Each row is checked alone, so
  * the length of the list does not use up the bounds of a row; one bad row still makes the whole
- * list unreadable.
+ * list unreadable. A running total, when one is given, bounds the lists of one read together: the
+ * rows are counted before they are looked at, the values while they are copied. Without a total
+ * nothing changes, so the store lists keep their own limits.
  */
-function snapshotRowList(value: unknown, isProxy: IsProxy, bounds: RowListBounds): readonly unknown[] | null {
+function snapshotRowList(value: unknown, isProxy: IsProxy, bounds: RowListBounds, total?: RowListTotal): readonly unknown[] | null {
   try {
     const length = rowListLength(value, isProxy, bounds.maxRows);
     if (length === null) {
       return null;
     }
+    if (total !== undefined && total.rows < length) {
+      return null;
+    }
     const rows: unknown[] = [];
-    let total = 0;
+    let count = 0;
     for (let index = 0; index < length; index += 1) {
       const descriptor = Object.getOwnPropertyDescriptor(value, index);
       if (descriptor === undefined || !('value' in descriptor) || !descriptor.enumerable) {
@@ -675,11 +714,18 @@ function snapshotRowList(value: unknown, isProxy: IsProxy, bounds: RowListBounds
       if (!row.ok) {
         return null;
       }
-      total += valueCountOf(row.value);
-      if (total > bounds.maxValues) {
+      count += valueCountOf(row.value);
+      if (count > bounds.maxValues) {
+        return null;
+      }
+      if (total !== undefined && total.values < count) {
         return null;
       }
       rows.push(row.value);
+    }
+    if (total !== undefined) {
+      total.rows -= length;
+      total.values -= count;
     }
     return Object.freeze(rows);
   } catch {
@@ -837,25 +883,40 @@ function isWellFormedJournalEntry(value: Record<string, unknown>): boolean {
       || (typeof state === 'string' && (LANE_RUN_STATES as readonly string[]).includes(state)));
 }
 
-async function readSafeRunStates(deps: CloseWorkOrderDependencies, runs: readonly SafeRun[], strict: boolean):
-  Promise<ReadonlyMap<string, LaneRunStateValue> | null> {
-  let raw: unknown;
-  try {
-    const listForRuns = deps.runJournal.listForRuns;
-    if (listForRuns === undefined) {
-      const grouped = new Map<string, unknown>();
-      for (const run of runs) {
-        grouped.set(run.runId, await deps.runJournal.listForRun(run.runId));
-      }
-      raw = grouped;
-    } else {
-      raw = await listForRuns.call(deps.runJournal, runs.map((run) => run.runId));
-    }
-  } catch {
+/** The state of one run journal copied beside a running total; null when the journal is unreadable. */
+function readSafeRunState(entries: unknown, runId: string, strict: boolean,
+  detector: IsProxy, total: RowListTotal): LaneRunStateValue | null {
+  const values = snapshotRowList(entries, detector, JOURNAL_LIST_BOUNDS, total);
+  if (values === null) {
     return null;
   }
+  return safeRunStateOf(values, runId, strict);
+}
+
+/**
+ * The state of every run of the order, read from its own journal. One read copies the journals of
+ * the runs together under one total, and it stops at the first journal that breaks it: no further
+ * journal is copied.
+ */
+async function readSafeRunStates(deps: CloseWorkOrderDependencies, runs: readonly SafeRun[], strict: boolean):
+  Promise<ReadonlyMap<string, LaneRunStateValue> | null> {
   const detector = deps.isProxy;
   try {
+    const total = journalReadTotal();
+    const listForRuns = deps.runJournal.listForRuns;
+    if (listForRuns === undefined) {
+      const states = new Map<string, LaneRunStateValue>();
+      for (const run of runs) {
+        const entries = await deps.runJournal.listForRun(run.runId);
+        const state = readSafeRunState(entries, run.runId, strict, detector, total);
+        if (state === null) {
+          return null;
+        }
+        states.set(run.runId, state);
+      }
+      return states;
+    }
+    const raw: unknown = await listForRuns.call(deps.runJournal, runs.map((run) => run.runId));
     if (typeof raw !== 'object' || raw === null || detector(raw) || !(raw instanceof Map)) {
       return null;
     }
@@ -869,11 +930,7 @@ async function readSafeRunStates(deps: CloseWorkOrderDependencies, runs: readonl
         return null;
       }
       const entries = Map.prototype.get.call(receiver, run.runId);
-      const values = snapshotRowList(entries, detector, JOURNAL_LIST_BOUNDS);
-      if (values === null) {
-        return null;
-      }
-      const state = safeRunStateOf(values, run.runId, strict);
+      const state = readSafeRunState(entries, run.runId, strict, detector, total);
       if (state === null) {
         return null;
       }
@@ -1441,7 +1498,10 @@ async function readOtherPullRequestClaims(deps: CloseWorkOrderDependencies): Pro
   return claims;
 }
 
-/** The pull requests this work order's attempts already carry. */
+/**
+ * The pull requests this work order's attempts already carry. One read copies the journals of the
+ * attempts together under one total, and it stops at the first journal that breaks it.
+ */
 async function readBoundPullRequestNumbers(deps: CloseWorkOrderDependencies,
   workOrderId: string,
   repositoryKey: string,
@@ -1455,6 +1515,7 @@ async function readBoundPullRequestNumbers(deps: CloseWorkOrderDependencies,
     return null;
   }
   const bound = new Set<number>();
+  const total = journalReadTotal();
   for (const attempt of attempts) {
     let raw: unknown;
     try {
@@ -1462,7 +1523,7 @@ async function readBoundPullRequestNumbers(deps: CloseWorkOrderDependencies,
     } catch {
       return null;
     }
-    const entries = snapshotRowList(raw, deps.isProxy, JOURNAL_LIST_BOUNDS);
+    const entries = snapshotRowList(raw, deps.isProxy, JOURNAL_LIST_BOUNDS, total);
     if (entries === null) {
       return null;
     }

@@ -35,6 +35,7 @@ const MERGE_SHA = 'c'.repeat(40);
 const BASE_SHA = 'e'.repeat(40);
 const OTHER_SHA = 'f'.repeat(40);
 const RUN_ID = 'run-01JB000000000000000000000A';
+const OTHER_RUN_ID = 'run-01JB000000000000000000000B';
 const BODY = `Helper change\n\nWork order: ${WORK_ORDER_ID}\n`;
 
 interface ForgeOptions {
@@ -597,6 +598,34 @@ describe('close a stopped prerequisite as merged', () => {
     expect(reasonOf(result)).toBe('pr-unverifiable');
     expect(harness.records.get(WORK_ORDER_ID)?.state).toBe('stopped');
     expect(harness.saves).toBe(0);
+  });
+
+  it('closes a stopped order as merged beside malformed journals of other orders', async () => {
+    const ownRun = { runId: RUN_ID, workOrderId: WORK_ORDER_ID, attemptIds: [], prNumber: null };
+    const otherRun = { runId: OTHER_RUN_ID, workOrderId: 'wo-fleet-v2-other-2', attemptIds: [], prNumber: null };
+    const ownJournal = [{
+      kind: 'conduct', version: 1, entryId: 'entry-own', recordedAtIso: NOW, runId: RUN_ID, state: 'stopped',
+    }];
+    const malformed = ['not a journal', new Proxy([], {})];
+
+    // The journal of a run of another order is never read: it is not a list, it holds a Proxy, or
+    // the map does not carry it at all.
+    for (const journal of [
+      ...malformed.map((value) => new Map<string, unknown>([[RUN_ID, ownJournal], [OTHER_RUN_ID, value]])),
+      new Map<string, unknown>([[RUN_ID, ownJournal]]),
+    ]) {
+      const harness = buildHarness({ runs: [ownRun, otherRun], journal });
+      const result = await harness.close();
+      expect(result).toMatchObject({ outcome: 'closed', state: 'merged' });
+      expect(harness.saves).toBe(1);
+    }
+
+    // The same journal on a run of the order itself refuses.
+    for (const value of malformed) {
+      const harness = buildHarness({ runs: [ownRun], journal: new Map<string, unknown>([[RUN_ID, value]]) });
+      expect(reasonOf(await harness.close())).toBe('pr-unverifiable');
+      expect(harness.saves).toBe(0);
+    }
   });
 
   it('refuses hostile store lists as pr-unverifiable without throwing', async () => {
