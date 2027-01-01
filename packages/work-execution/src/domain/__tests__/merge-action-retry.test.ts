@@ -115,8 +115,13 @@ function expectAttemptWithProof(
   plan: ReturnType<typeof planMergeActionAttempt>,
   ordinal: number,
   proof: MergeKeyRetryProof,
+  reconcileFirst = false,
 ): void {
-  expect(plan).toEqual({ kind: 'attempt', retry: { ordinal, proof } });
+  expect(plan).toStrictEqual({
+    kind: 'attempt',
+    retry: { ordinal, proof },
+    ...(reconcileFirst ? { reconcileFirst: true } : {}),
+  });
   const expectedKey = RETRY_KEYS[ordinal];
   if (expectedKey === undefined) throw new Error(`no fixed key for ordinal ${ordinal}`);
   if (plan.kind !== 'attempt' || plan.retry === null) {
@@ -215,6 +220,25 @@ describe('planMergeActionAttempt', () => {
       priorReasonCode: null,
       postconditionAbsent: true,
     });
+  });
+
+  it('waits and asks for a reconcile when a trial row closed an intent that a live pass had written', () => {
+    // A live pass wrote the intent and may have called the forge; a pass under a shadow policy closed it as a trial.
+    const closedBy = (mintedId: string | null) => [[
+      { ...intent(BASE_KEY, BASE_RECORDED_AT, '01JB0000000000000000000001'), mintedId },
+      result(BASE_KEY, '2026-01-01T00:01:00.000Z', '01JB0000000000000000000002', 'dry-run', 'shadow-intent-closed'),
+    ]];
+    const proof: MergeKeyRetryProof = {
+      priorOutcome: 'dry-run',
+      priorReasonCode: 'shadow-intent-closed',
+      postconditionAbsent: true,
+    };
+    const sent = closedBy('01JB0000000000000000000009');
+    expect(planMergeActionAttempt(sent, '2026-01-01T00:01:00.001Z')).toEqual({ kind: 'wait' });
+    expect(planMergeActionAttempt(sent, '2026-01-01T00:05:59.999Z')).toEqual({ kind: 'wait' });
+    expectAttemptWithProof(planMergeActionAttempt(sent, '2026-01-01T00:06:00.000Z'), 1, proof, true);
+    // control: the same row on an intent that sent nothing goes on at once and asks for no reconcile
+    expectAttemptWithProof(planMergeActionAttempt(closedBy(null), '2026-01-01T00:01:00.001Z'), 1, proof);
   });
 
   it('waits five minutes after a passing fault, then takes the next key', () => {
@@ -366,6 +390,9 @@ describe('planMergeActionAttempt', () => {
       ]);
     }
     expect(planMergeActionAttempt(listings, '2026-01-01T09:06:00.000Z')).toEqual({ kind: 'exhausted' });
+    // at once too, and with a last result dated in the future: no wait ends in another key
+    expect(planMergeActionAttempt(listings, '2026-01-01T09:01:00.001Z')).toEqual({ kind: 'exhausted' });
+    expect(planMergeActionAttempt(listings, '2026-01-01T09:00:30.000Z')).toEqual({ kind: 'exhausted' });
     // control: one key earlier the ninth retry is still planned
     expectAttemptWithProof(planMergeActionAttempt(listings.slice(0, 9), '2026-01-01T08:06:00.000Z'), 9, {
       priorOutcome: outcome,
