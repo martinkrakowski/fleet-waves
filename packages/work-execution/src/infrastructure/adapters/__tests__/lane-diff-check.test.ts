@@ -1306,6 +1306,20 @@ describe("LaneDiffCheckAdapter truncated output", () => {
     }
   });
 
+  it("returns an error when name-status output is only a NUL byte", async () => {
+    for (const { options } of strategies) {
+      const repo = changesDirtyRepo();
+      const { adapter: cut, state } = cutAdapter(options, "name-status", () => "\0");
+      const result = await cut.checkLaneDiff({
+        worktreePath: repo,
+        baseCommit: base(repo),
+        allowedPathPrefixes: PREFIXES,
+      });
+      expect(state.cut).toBe(true);
+      expect(result).toEqual({ outcome: "error", reason: "truncated-name-status" });
+    }
+  });
+
   it("returns an error when a name-status record is missing its path", async () => {
     for (const { options } of strategies) {
       const repo = changesDirtyRepo();
@@ -1349,6 +1363,20 @@ describe("LaneDiffCheckAdapter truncated output", () => {
       const { adapter: cut, state } = cutAdapter(options, "status", (payload) =>
         payload.endsWith("\0") ? payload.slice(0, -1) : payload,
       );
+      const result = await cut.checkLaneDiff({
+        worktreePath: repo,
+        baseCommit: base(repo),
+        allowedPathPrefixes: PREFIXES,
+      });
+      expect(state.cut).toBe(true);
+      expect(result).toEqual({ outcome: "error", reason: "truncated-status" });
+    }
+  });
+
+  it("returns an error when status output is only a NUL byte", async () => {
+    for (const { options } of strategies) {
+      const repo = changesDirtyRepo();
+      const { adapter: cut, state } = cutAdapter(options, "status", () => "\0");
       const result = await cut.checkLaneDiff({
         worktreePath: repo,
         baseCommit: base(repo),

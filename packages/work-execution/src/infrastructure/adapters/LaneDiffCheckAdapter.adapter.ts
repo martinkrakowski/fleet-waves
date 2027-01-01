@@ -1264,11 +1264,12 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
     changed: Map<string, LaneDiffChangedPath>,
     worktreeDeleted: Set<string>,
   ): boolean {
-    if (stdout !== "" && !stdout.endsWith("\0")) return false;
-    const fields = stdout.split("\0");
+    if (stdout === "") return true;
+    if (!stdout.endsWith("\0")) return false;
+    const fields = stdout.slice(0, -1).split("\0");
     for (let index = 0; index < fields.length; index += 1) {
       const entry = fields[index];
-      if (entry === "") continue;
+      if (entry === "") return false;
       if (entry.length < 4) return false;
       const x = entry[0];
       const y = entry[1];
@@ -1304,11 +1305,12 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
     stdout: string,
     changed: Map<string, LaneDiffChangedPath>,
   ): boolean {
-    if (stdout !== "" && !stdout.endsWith("\0")) return false;
-    const fields = stdout.split("\0");
+    if (stdout === "") return true;
+    if (!stdout.endsWith("\0")) return false;
+    const fields = stdout.slice(0, -1).split("\0");
     for (let index = 0; index < fields.length; index += 1) {
       const statusField = fields[index];
-      if (statusField === "") continue;
+      if (statusField === "") return false;
       const x = statusField[0];
       const path = fields[index + 1] ?? "";
       index += 1;
