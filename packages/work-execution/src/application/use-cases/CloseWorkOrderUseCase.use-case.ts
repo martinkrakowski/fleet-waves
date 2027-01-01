@@ -29,6 +29,7 @@ import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js
 import { laneRunJournalState, LANE_RUN_JOURNAL_ENTRY_VERSION } from '../../domain/lane-run-journal.js';
 import type { LaneRunRecord } from '../../domain/lane-run-records.js';
 import { workOrderReleaseFor } from '../../domain/lane-run-transitions.js';
+import { RECEIPT_CARRY_MAX_PATHS } from '../../domain/receipt-carry.js';
 import type { LaneRunStateValue } from '../../domain/value-objects/LaneRunState.vo.js';
 import { LANE_RUN_STATES, LANE_RUN_TERMINAL_STATES } from '../../domain/value-objects/LaneRunState.vo.js';
 import type { WorkOrderStateValue } from '../../domain/value-objects/WorkOrderState.vo.js';
@@ -196,28 +197,48 @@ const SMALL_ANSWER_LIMITS: PlainDataLimits = Object.freeze({
   maxStringLength: 4096,
 });
 
-const STORE_LIST_LIMITS: PlainDataLimits = Object.freeze({
-  maxDepth: 8,
-  maxKeys: 64,
-  maxArrayLength: 4096,
-  maxNodes: 20_000,
-  maxStringLength: 8192,
-});
+/** The bounds of one list: what one row may hold, how many rows, and the values of all rows together. */
+interface RowListBounds {
+  readonly row: PlainDataLimits;
+  readonly maxRows: number;
+  readonly maxValues: number;
+}
 
 /**
- * The rows one store list may hold. A store keeps every run, so this is far above the array
- * bound of `STORE_LIST_LIMITS`, which holds for the arrays inside one row.
+ * The bounds of one store list. A store keeps every run, so `maxRows` is far above
+ * `maxArrayLength`, which holds for the arrays inside one row.
  */
-const STORE_LIST_MAX_ROWS = 20_000;
-/** The values all rows of one store list may hold together. */
-const STORE_LIST_MAX_VALUES = 2_000_000;
+const STORE_LIST_BOUNDS: RowListBounds = Object.freeze({
+  row: Object.freeze({
+    maxDepth: 8,
+    maxKeys: 64,
+    maxArrayLength: 4096,
+    maxNodes: 20_000,
+    maxStringLength: 8192,
+  }),
+  maxRows: 20_000,
+  maxValues: 2_000_000,
+});
 
-const JOURNAL_LIST_LIMITS: PlainDataLimits = Object.freeze({
-  maxDepth: 5,
-  maxKeys: 32,
-  maxArrayLength: 1024,
-  maxNodes: 4096,
-  maxStringLength: 8192,
+/** The fields one journal entry may have. */
+const JOURNAL_ENTRY_MAX_KEYS = 32;
+/** The entries the journal of one run or one attempt may hold. */
+const JOURNAL_MAX_ENTRIES = 10_000;
+
+/**
+ * The bounds of one journal: entries times fields in total, so a long journal stays readable. One
+ * entry may hold a carry with its full list of paths, and 64 values for its other fields.
+ */
+const JOURNAL_LIST_BOUNDS: RowListBounds = Object.freeze({
+  row: Object.freeze({
+    maxDepth: 4,
+    maxKeys: JOURNAL_ENTRY_MAX_KEYS,
+    maxArrayLength: RECEIPT_CARRY_MAX_PATHS,
+    maxNodes: RECEIPT_CARRY_MAX_PATHS + 64,
+    maxStringLength: 8192,
+  }),
+  maxRows: JOURNAL_MAX_ENTRIES,
+  maxValues: JOURNAL_MAX_ENTRIES * JOURNAL_ENTRY_MAX_KEYS,
 });
 
 export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
@@ -614,20 +635,14 @@ function staysTerminal(workOrder: WorkOrderRecord, bindExternal: boolean, state:
   return workOrder.state === 'stopped' && (!bindExternal || state !== 'merged');
 }
 
-/** One frozen list of store rows, or null: a hostile list is never a shorter list. */
-function snapshotList(value: unknown, isProxy: IsProxy, limits: PlainDataLimits): readonly unknown[] | null {
-  const snapshot = snapshotPlainData(value, isProxy, limits);
-  return snapshot.ok && Array.isArray(snapshot.value) ? snapshot.value : null;
-}
-
-/** The row count of a store list, or null: only a real, dense array within the row bound has one. */
-function storeListLength(value: unknown, isProxy: IsProxy): number | null {
-  if (isProxy(value) !== false || !Array.isArray(value)) {
+/** The row count of a list, or null: only a plain, dense array within the row bound has one. */
+function rowListLength(value: unknown, isProxy: IsProxy, maxRows: number): number | null {
+  if (isProxy(value) !== false || !Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype) {
     return null;
   }
   const length = value.length;
   // Every index is read later, so a key count of the rows plus `length` leaves no room for an extra key.
-  return length <= STORE_LIST_MAX_ROWS && Reflect.ownKeys(value).length === length + 1 ? length : null;
+  return length <= maxRows && Reflect.ownKeys(value).length === length + 1 ? length : null;
 }
 
 /** The values one frozen row holds, itself included. */
@@ -639,12 +654,13 @@ function valueCountOf(value: unknown): number {
 }
 
 /**
- * One frozen store list, or null. Each row is checked alone, so the size of the store does not
- * use up the bounds of a row; one bad row still makes the whole list unreadable.
+ * One frozen list, or null: a hostile list is never a shorter list. Each row is checked alone, so
+ * the length of the list does not use up the bounds of a row; one bad row still makes the whole
+ * list unreadable.
  */
-function snapshotStoreList(value: unknown, isProxy: IsProxy): readonly unknown[] | null {
+function snapshotRowList(value: unknown, isProxy: IsProxy, bounds: RowListBounds): readonly unknown[] | null {
   try {
-    const length = storeListLength(value, isProxy);
+    const length = rowListLength(value, isProxy, bounds.maxRows);
     if (length === null) {
       return null;
     }
@@ -655,12 +671,12 @@ function snapshotStoreList(value: unknown, isProxy: IsProxy): readonly unknown[]
       if (descriptor === undefined || !('value' in descriptor) || !descriptor.enumerable) {
         return null;
       }
-      const row = snapshotPlainData(descriptor.value, isProxy, STORE_LIST_LIMITS);
+      const row = snapshotPlainData(descriptor.value, isProxy, bounds.row);
       if (!row.ok) {
         return null;
       }
       total += valueCountOf(row.value);
-      if (total > STORE_LIST_MAX_VALUES) {
+      if (total > bounds.maxValues) {
         return null;
       }
       rows.push(row.value);
@@ -704,7 +720,7 @@ async function readSafeAttempts(deps: CloseWorkOrderDependencies, workOrderId: s
   } catch {
     return null;
   }
-  const values = snapshotStoreList(raw, deps.isProxy);
+  const values = snapshotRowList(raw, deps.isProxy, STORE_LIST_BOUNDS);
   if (values === null) {
     return null;
   }
@@ -730,7 +746,7 @@ async function readSafeRuns(deps: CloseWorkOrderDependencies): Promise<readonly 
   } catch {
     return null;
   }
-  const values = snapshotStoreList(raw, deps.isProxy);
+  const values = snapshotRowList(raw, deps.isProxy, STORE_LIST_BOUNDS);
   if (values === null) {
     return null;
   }
@@ -769,7 +785,7 @@ async function readSafeReservations(deps: CloseWorkOrderDependencies): Promise<r
   } catch {
     return null;
   }
-  const values = snapshotStoreList(raw, deps.isProxy);
+  const values = snapshotRowList(raw, deps.isProxy, STORE_LIST_BOUNDS);
   if (values === null) {
     return null;
   }
@@ -853,7 +869,7 @@ async function readSafeRunStates(deps: CloseWorkOrderDependencies, runs: readonl
         return null;
       }
       const entries = Map.prototype.get.call(receiver, run.runId);
-      const values = snapshotList(entries, detector, JOURNAL_LIST_LIMITS);
+      const values = snapshotRowList(entries, detector, JOURNAL_LIST_BOUNDS);
       if (values === null) {
         return null;
       }
@@ -869,7 +885,11 @@ async function readSafeRunStates(deps: CloseWorkOrderDependencies, runs: readonl
   }
 }
 
-/** What holds the work order, read from frozen store answers only. */
+/**
+ * What holds the work order, read from frozen store answers only. Only the journals of its own
+ * runs are read: no decision uses the state of another run, so an unreadable journal elsewhere in
+ * the store never holds this work order.
+ */
 async function readSafeHoldFacts(deps: CloseWorkOrderDependencies, workOrderId: string, strictJournal: boolean): Promise<SafeHoldFacts | null> {
   const attempts = await readSafeAttempts(deps, workOrderId);
   const runs = await readSafeRuns(deps);
@@ -877,7 +897,8 @@ async function readSafeHoldFacts(deps: CloseWorkOrderDependencies, workOrderId: 
   if (attempts === null || runs === null || reservations === null) {
     return null;
   }
-  const states = await readSafeRunStates(deps, runs, strictJournal);
+  const ownRuns = runs.filter((run) => run.workOrderId === workOrderId);
+  const states = await readSafeRunStates(deps, ownRuns, strictJournal);
   if (states === null) {
     return null;
   }
@@ -889,10 +910,7 @@ async function readSafeHoldFacts(deps: CloseWorkOrderDependencies, workOrderId: 
   const nonTerminalRunIds: string[] = [];
   const mergedRunIds: string[] = [];
   const parkedRunIds: string[] = [];
-  for (const run of runs) {
-    if (run.workOrderId !== workOrderId) {
-      continue;
-    }
+  for (const run of ownRuns) {
     const state = states.get(run.runId) ?? 'ready';
     if ((LANE_RUN_TERMINAL_STATES as readonly string[]).includes(state)) {
       if (state === 'merged') {
@@ -1396,7 +1414,7 @@ async function readOtherPullRequestClaims(deps: CloseWorkOrderDependencies): Pro
   } catch {
     return null;
   }
-  const values = snapshotStoreList(raw, deps.isProxy);
+  const values = snapshotRowList(raw, deps.isProxy, STORE_LIST_BOUNDS);
   if (values === null) {
     return null;
   }
@@ -1444,7 +1462,7 @@ async function readBoundPullRequestNumbers(deps: CloseWorkOrderDependencies,
     } catch {
       return null;
     }
-    const entries = snapshotList(raw, deps.isProxy, JOURNAL_LIST_LIMITS);
+    const entries = snapshotRowList(raw, deps.isProxy, JOURNAL_LIST_BOUNDS);
     if (entries === null) {
       return null;
     }

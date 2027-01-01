@@ -14,6 +14,9 @@ import {
   GateReceiptReuseAdapter,
 } from '../GateReceiptReuseAdapter.adapter.js';
 
+// One test waits 2.5 s on purpose, which leaves little of the default limit of 5 s on a busy host.
+vi.setConfig({ testTimeout: 30_000 });
+
 const TREE = 'a'.repeat(40);
 const DIGEST_A = 'b'.repeat(64);
 const DIGEST_B = 'c'.repeat(64);

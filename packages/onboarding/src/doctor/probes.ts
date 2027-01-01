@@ -9,6 +9,7 @@
 
 import type { GhAuthObservation, GhPrChecksJsonObservation } from './gh-binary.js';
 import type { GateToolchainProbeResult } from './gate-toolchain.js';
+import type { GateSandboxVersionsProbeResult } from './gate-sandbox-versions.js';
 
 import type { SeatModel } from '@fleet/installation';
 import type { ToolId } from '@fleet/tooling';
@@ -153,4 +154,6 @@ export interface DoctorProbes {
    * `UNKNOWN` per ssh lane-runner host that declares a worktree root.
    */
   gateToolchain?(host: string, worktreeRoot: string): Promise<GateToolchainProbeResult>;
+  /** The named sandbox versions compared with `origin/main`; absent emits no line. */
+  gateSandboxVersions?(host: string): Promise<GateSandboxVersionsProbeResult>;
 }
