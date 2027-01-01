@@ -10,7 +10,7 @@
  * `invalid-record` without ever invoking a getter.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   ForgeEvidenceAdapter,
@@ -19,7 +19,7 @@ import {
   readOwnDataProperty,
   type ReviewReceiptRecord,
 } from '@fleet/evidence-and-acceptance';
-import { CiStateAdapter, laneRunIntentEntry, laneRunResultEntry } from '@fleet/work-execution';
+import { CiFailureDetailsAdapter, CiStateAdapter, laneRunIntentEntry, laneRunResultEntry } from '@fleet/work-execution';
 
 import type { FleetCliRuntime } from '../composition.js';
 import { premergeAttestCommand, readPremergeAttestFlags } from '../conductor-premerge-attest.js';
@@ -662,6 +662,7 @@ describe('conductor premerge attest with old non-required quality findings', () 
     failureClass: 'quality-only',
     qualityOnChangedLines: 'none',
     qualityCheckRequired: false,
+    mustPassPassed: true,
     issues: [],
   };
   const installationWith = (attestAllowOldQualityFindings?: boolean) => ({
@@ -727,6 +728,8 @@ describe('conductor premerge attest with old non-required quality findings', () 
       ['quality check required true', { ...OLD_QUALITY_DETAILS, qualityCheckRequired: true }],
       ['quality check required unknown', { ...OLD_QUALITY_DETAILS, qualityCheckRequired: 'unknown' }],
       ['quality check required undefined', { ...OLD_QUALITY_DETAILS, qualityCheckRequired: undefined }],
+      ['a required check not passed', { ...OLD_QUALITY_DETAILS, mustPassPassed: false }],
+      ['required checks not reported', { ...OLD_QUALITY_DETAILS, mustPassPassed: undefined }],
       ['null details', null],
     ];
     const ciCases: readonly [string, Record<string, unknown>][] = [
@@ -779,5 +782,241 @@ describe('conductor premerge attest with old non-required quality findings', () 
       expect(lastOut(io), name).toEqual({ outcome: 'refused', reason: 'ci-not-green', runId: RUN_ID });
       expect(calls.recordedReceipts, name).toHaveLength(0);
     }
+  });
+
+  it('refuses ci-not-green when the details read never answers', async () => {
+    vi.useFakeTimers();
+    try {
+      let asked = (): void => undefined;
+      const reading = new Promise<void>((resolve) => {
+        asked = resolve;
+      });
+      const { runtime, calls } = makeRuntime({
+        installation: installationWith(true),
+        ci: RED_CI,
+        ciFailureDetails: {
+          readHeadCiFailureDetails: () => {
+            asked();
+            return new Promise(() => undefined);
+          },
+        },
+      });
+      const attest = runAttest(runtime, ['--run', RUN_ID, '--yes']);
+      await reading;
+      await vi.runAllTimersAsync();
+      const { code, io } = await attest;
+      expect(code).toBe(1);
+      expect(lastOut(io)).toEqual({ outcome: 'refused', reason: 'ci-not-green', runId: RUN_ID });
+      expect(calls.recordedReceipts).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('refuses ci-not-green without a details read when the run names its pull request by branch only', async () => {
+    let reads = 0;
+    const { runtime, calls } = makeRuntime({
+      run: runRecord({ prNumber: null }),
+      installation: installationWith(true),
+      ci: RED_CI,
+      ciFailureDetails: {
+        readHeadCiFailureDetails: async () => {
+          reads += 1;
+          return OLD_QUALITY_DETAILS;
+        },
+      },
+    });
+    const { io } = await runAttest(runtime, ['--run', RUN_ID, '--yes']);
+    expect(lastOut(io)).toEqual({ outcome: 'refused', reason: 'ci-not-green', runId: RUN_ID });
+    expect(calls.recordedReceipts).toHaveLength(0);
+    expect(reads).toBe(0);
+  });
+
+  it('says so in every later refusal and in the stored receipt', async () => {
+    const base = {
+      installation: installationWith(true),
+      ci: RED_CI,
+      ciFailureDetails: { readHeadCiFailureDetails: async () => OLD_QUALITY_DETAILS },
+    };
+    const refusalOf = async (answers: PortAnswers, args: readonly string[], rejectWrite = false) => {
+      const { runtime } = makeRuntime({ ...base, ...answers });
+      if (rejectWrite) {
+        Object.assign(runtime.evidence.recordReviewReceipt, { recordReviewReceipt: async () => ({ outcome: 'rejected' }) });
+      }
+      return lastOut((await runAttest(runtime, ['--run', RUN_ID, ...args])).io);
+    };
+    const noted = { outcome: 'refused', runId: RUN_ID, oldQualityFindingsOnly: true };
+    expect(await refusalOf({}, [])).toEqual({ ...noted, reason: 'no---yes', attemptId: ATTEMPT_ID, headSha: HEAD });
+    expect(await refusalOf({ inspection: { outcome: 'not-found' } }, ['--yes'])).toEqual({ ...noted, reason: 'invalid-record' });
+    expect(
+      await refusalOf({ inspection: { outcome: 'found', assessment: assessmentRecord({ implementerModel: '' }) } }, ['--yes']),
+    ).toEqual({ ...noted, reason: 'reviewer-unavailable' });
+    expect(await refusalOf({}, ['--yes'], true)).toEqual({ ...noted, reason: 'rejected' });
+
+    const { runtime, calls } = makeRuntime(base);
+    await runAttest(runtime, ['--run', RUN_ID, '--yes']);
+    expect(calls.recordedReceipts[0]!.evidenceRef).toBe(
+      `conductor-premerge-attest:${RUN_ID}@${HEAD.slice(0, 12)}#old-quality-findings-only`,
+    );
+  });
+
+  describe('over the real CI readers', () => {
+    const SONAR = 'SonarCloud Code Analysis';
+    type Result = 'pass' | 'fail' | 'skipping' | 'pending';
+    interface Check {
+      readonly name: string;
+      readonly result: Result;
+      /** A commit status instead of a check run. */
+      readonly status?: true;
+    }
+    interface Forge {
+      readonly checks: readonly Check[];
+      readonly installed?: boolean;
+      readonly posterLogin?: string;
+      readonly statuses?: readonly unknown[];
+      readonly premergeCheckRuns?: number;
+      /** The head the check list is answered for. */
+      readonly oid?: string;
+      readonly hasNextPage?: boolean;
+      readonly requiredContexts?: readonly string[];
+    }
+    const check = (name: string, result: Result = 'pass'): Check => ({ name, result });
+    const quality = check(SONAR, 'fail');
+    const ownPremerge: Check = { name: 'premerge', result: 'pending', status: true };
+    const CONCLUSIONS = { pass: 'SUCCESS', fail: 'FAILURE', skipping: 'SKIPPED', pending: null } as const;
+    const nodeOf = ({ name, result, status }: Check, index: number): Record<string, unknown> =>
+      status === true
+        ? { __typename: 'StatusContext', context: name, state: CONCLUSIONS[result] ?? 'PENDING' }
+        : {
+            __typename: 'CheckRun',
+            databaseId: index + 1,
+            name,
+            status: result === 'pending' ? 'IN_PROGRESS' : 'COMPLETED',
+            conclusion: CONCLUSIONS[result],
+            title: null,
+            summary: 'Failed conditions\n[B Maintainability Rating on New Code](https://example.invalid/p) (required ≥ A)\n',
+            isRequired: name !== SONAR,
+            checkSuite: { app: { slug: name === SONAR ? 'sonarqubecloud' : 'github-actions' } },
+          };
+
+    /** What `gh` answers for the forge above; both readers ask the same one. */
+    function ghOver(forge: Forge, calls: string[]) {
+      const contexts = { pageInfo: { hasNextPage: forge.hasNextPage ?? false }, nodes: forge.checks.map(nodeOf) };
+      const routes: readonly (readonly [string, unknown])[] = [
+        ['statusCheckRollup', { data: { repository: { object: { oid: forge.oid ?? HEAD, statusCheckRollup: { contexts } } } } }],
+        ['reviewThreads', { data: { repository: { pullRequest: { reviewThreads: { totalCount: 0, nodes: [] } } } } }],
+        [`/commits/${HEAD}/pulls`, [{ number: 7, state: 'open', head: { sha: HEAD } }]],
+        [`/commits/${HEAD}/check-runs?check_name=premerge&`, { total_count: forge.premergeCheckRuns ?? 0 }],
+        [`/commits/${HEAD}/statuses?`, forge.statuses ?? [{ context: 'premerge', state: 'pending', creator: { login: 'example-poster' } }]],
+        ['/annotations?', [{ path: 'src/a.ts', start_line: 90, title: 't', message: 'm' }]],
+        ['/pulls/7/files?', [{ filename: 'src/a.ts', patch: '@@ -1 +1 @@\n-old\n+new\n' }]],
+      ];
+      return async (args: readonly string[]) => {
+        const line = args.join(' ');
+        calls.push(line);
+        if (args[0] === 'pr') {
+          return { exitCode: 0, stdout: JSON.stringify(forge.checks.map(({ name, result }) => ({ name, bucket: result }))), stderr: '' };
+        }
+        if (line.endsWith('/pulls/7 --jq .head.sha')) {
+          return { exitCode: 0, stdout: `${HEAD}\n`, stderr: '' };
+        }
+        const route = routes.find(([part]) => line.includes(part));
+        return route === undefined
+          ? { exitCode: 1, stdout: '', stderr: '' }
+          : { exitCode: 0, stdout: JSON.stringify(route[1]), stderr: '' };
+      };
+    }
+
+    /** The attestation over the real classification; only `gh` and the merge policy are fakes. */
+    async function attestOver(forge: Forge) {
+      const ghCalls: string[] = [];
+      const source = { owner: 'example-owner', repo: 'example-repo', runGh: ghOver(forge, ghCalls) };
+      const useCase = new InspectHeadCiStateUseCase({
+        forgeEvidence: new ForgeEvidenceAdapter(source),
+        readOwnData: readOwnDataProperty,
+      });
+      const { runtime, calls } = makeRuntime({
+        installation: {
+          ...installationWith(forge.installed ?? true),
+          forge: { mode: 'github', owner: 'example-owner', repo: 'example-repo' },
+        },
+        ciFailureDetails: new CiFailureDetailsAdapter(source),
+      });
+      Object.assign(runtime.conductor, {
+        ciState: new CiStateAdapter({ inspectHeadCiState: (request) => useCase.inspectHeadCiState(request) }),
+      });
+      const repository = {
+        owner: 'example-owner',
+        repo: 'example-repo',
+        requiredContexts: forge.requiredContexts ?? ['gate', 'build', 'premerge'],
+        premergePosterLogin: forge.posterLogin ?? null,
+      };
+      Object.assign(runtime, {
+        daemon: { mergePolicy: { readMergePolicy: async () => ({ outcome: 'known', repositories: [repository] }) } },
+      });
+      const { io } = await runAttest(runtime, ['--run', RUN_ID, '--yes']);
+      return { out: lastOut(io), recorded: calls.recordedReceipts.length, ghCalls };
+    }
+
+    const green = [check('gate'), check('build')];
+    const poster = { posterLogin: 'example-poster' };
+
+    it.each<[string, Forge]>([
+      ['every required check passed', { checks: [...green, quality] }],
+      ['a check that is not required was skipped', { checks: [...green, check('docs', 'skipping'), quality] }],
+      ['the own premerge status is pending', { checks: [...green, quality, ownPremerge], ...poster }],
+    ])('attests a failed quality check without new findings when %s', async (_title, forge) => {
+      const { out, recorded } = await attestOver(forge);
+      expect(out).toMatchObject({ outcome: 'attested', oldQualityFindingsOnly: true });
+      expect(recorded).toBe(1);
+    });
+
+    it.each<[string, Forge]>([
+      ['gate was skipped', { checks: [check('gate', 'skipping'), check('build'), quality] }],
+      ['gate is absent', { checks: [check('build'), quality] }],
+      ['gate is pending', { checks: [check('gate', 'pending'), check('build'), quality] }],
+      ['gate failed', { checks: [check('gate', 'fail'), check('build'), quality] }],
+      ['gate is listed twice and failed once', { checks: [check('gate'), check('gate', 'fail'), check('build'), quality] }],
+      ['gate is listed twice and was skipped once', { checks: [check('gate'), check('gate', 'skipping'), check('build'), quality] }],
+      ['another required check is absent', { checks: [check('gate'), quality] }],
+      ['another required check was skipped', { checks: [check('gate'), check('build', 'skipping'), quality] }],
+      ['two checks failed', { checks: [...green, check('lint', 'fail'), quality] }],
+      ['the merge policy requires the quality check', { checks: [...green, quality], requiredContexts: ['gate', SONAR] }],
+      ['the check list is for another head', { checks: [...green, quality], oid: OTHER_HEAD }],
+      ['the check list is cut', { checks: [...green, quality], hasNextPage: true }],
+      ['another check is pending beside the own premerge', { checks: [...green, check('docs', 'pending'), quality, ownPremerge], ...poster }],
+      ['another status is pending', { checks: [...green, quality, { ...ownPremerge, name: 'deploy' }], ...poster }],
+      ['no poster is configured for the pending premerge', { checks: [...green, quality, ownPremerge] }],
+      [
+        'someone else posted the pending premerge',
+        {
+          checks: [...green, quality, ownPremerge],
+          ...poster,
+          statuses: [{ context: 'premerge', state: 'pending', creator: { login: 'example-other' } }],
+        },
+      ],
+      [
+        'the newest premerge status is no longer pending',
+        {
+          checks: [...green, quality, ownPremerge],
+          ...poster,
+          statuses: ['failure', 'pending'].map((state) => ({ context: 'premerge', state, creator: { login: 'example-poster' } })),
+        },
+      ],
+      ['a check run carries the premerge name', { checks: [...green, quality, ownPremerge], ...poster, premergeCheckRuns: 1 }],
+      ['the pending premerge is a check run', { checks: [...green, quality, check('premerge', 'pending')], ...poster }],
+      ['the own premerge status failed', { checks: [...green, quality, { ...ownPremerge, result: 'fail' }], ...poster }],
+    ])('refuses ci-not-green beside a failed quality check when %s', async (_title, forge) => {
+      const { out, recorded } = await attestOver(forge);
+      expect(out).toEqual({ outcome: 'refused', reason: 'ci-not-green', runId: RUN_ID });
+      expect(recorded).toBe(0);
+    });
+
+    it('asks the forge nothing more while the setting is off', async () => {
+      const { out, ghCalls } = await attestOver({ checks: [...green, quality], installed: false });
+      expect(out).toEqual({ outcome: 'refused', reason: 'ci-not-green', runId: RUN_ID });
+      expect(ghCalls.filter((line) => line.includes('statusCheckRollup') || line.includes('/annotations'))).toEqual([]);
+      expect(ghCalls).toHaveLength(4);
+    });
   });
 });
