@@ -142,7 +142,7 @@ async function waitForLockEntry(lock: string): Promise<LockTableSeen> {
   await vi.waitFor(
     () => {
       table = readFileSync('/proc/locks', 'utf8');
-      return table.includes(` ${key} `) || undefined;
+      if (!table.includes(` ${key} `)) throw new Error('the flock is not listed yet');
     },
     { timeout: 2_000, interval: 25 },
   ).catch(() => undefined);
