@@ -173,6 +173,37 @@ describe('StopWhenRepositoryAdapter', () => {
     ]);
   });
 
+  it('a stored rule with a dot name keeps the store readable and can be cancelled', async () => {
+    const repositories = [
+      { owner: '.', repo: 'v2' },
+      { owner: 'fleet', repo: '.' },
+      { owner: '..', repo: 'v2' },
+      { owner: 'fleet', repo: '..' },
+    ];
+    for (const repository of repositories) {
+      const dir = tempDir();
+      const stored = pendingRecord('stop-dot', {
+        condition: { kind: 'pr-merged', repository, pullRequest: 7 },
+      });
+      writeFileSync(storedFile(dir), JSON.stringify([stored]));
+      const adapter = new StopWhenRepositoryAdapter({ stateDir: dir });
+
+      expect(await adapter.list()).toEqual([stored]);
+      expect(
+        await adapter.add(
+          pendingRecord('stop-dot-new', {
+            condition: { kind: 'pr-merged', repository, pullRequest: 8 },
+          }),
+        ),
+      ).toEqual({ outcome: 'refused', reason: 'invalid-record' });
+      expect(await adapter.cancel('stop-dot')).toEqual({
+        outcome: 'saved',
+        record: { ...stored, state: 'cancelled' },
+      });
+      expect(await adapter.list()).toEqual([{ ...stored, state: 'cancelled' }]);
+    }
+  });
+
   it('refuses corrupt files and symlinks and leaves the file bytes unchanged', async () => {
     const corruptDir = tempDir();
     const stopFile = storedFile(corruptDir);
@@ -553,10 +584,11 @@ describe('StopWhenRepositoryAdapter', () => {
     });
   });
 
-  it('renews only the current claim, even when a newer claim has the same timestamp', async () => {
+  it('a renewal changes only the end of the claim window', async () => {
     const dir = tempDir();
     const adapter = new StopWhenRepositoryAdapter({ stateDir: dir });
-    await adapter.add(pendingRecord('stop-renew'));
+    const rule = pendingRecord('stop-renew');
+    await adapter.add(rule);
     const first = await adapter.claim('stop-renew', T0);
     const firstToken = first.outcome === 'saved' ? first.claimToken : undefined;
     await adapter.releaseClaim('stop-renew', firstToken as string);
@@ -572,13 +604,14 @@ describe('StopWhenRepositoryAdapter', () => {
 
     expect(await adapter.renewClaim('stop-renew', secondToken as string, isoAt(60_000))).toEqual({
       outcome: 'saved',
-      record: { ...pendingRecord('stop-renew'), claimedAtIso: isoAt(60_000) },
+      record: { ...rule, claimedAtIso: T0 },
       claimToken: secondToken,
     });
+    expect(rawStoredRecords(dir)).toEqual([{ ...rule, claimedAtIso: T0 }]);
     expect(rawStoredLeases(dir)).toEqual([
       {
         id: 'stop-renew',
-        claimedAtIso: isoAt(60_000),
+        claimedAtIso: T0,
         expiresAtIso: isoAt(60_000 + DEFAULT_STOP_WHEN_CLAIM_TTL_MS),
         token: secondToken,
       },
@@ -587,6 +620,69 @@ describe('StopWhenRepositoryAdapter', () => {
     expect(await adapter.claim('stop-renew', isoAt(DEFAULT_STOP_WHEN_CLAIM_TTL_MS))).toEqual({
       outcome: 'refused',
       reason: 'already-claimed',
+    });
+  });
+
+  it('a renewal never shortens the claim window', async () => {
+    const dir = tempDir();
+    const adapter = new StopWhenRepositoryAdapter({ stateDir: dir });
+    const rule = pendingRecord('stop-renew-short');
+    await adapter.add(rule);
+    const claimed = await adapter.claim('stop-renew-short', T0, 60_000);
+    const token = claimed.outcome === 'saved' ? claimed.claimToken : undefined;
+
+    expect(await adapter.renewClaim('stop-renew-short', token as string, isoAt(1_000), 1)).toEqual({
+      outcome: 'saved',
+      record: { ...rule, claimedAtIso: T0 },
+      claimToken: token,
+    });
+    expect(rawStoredLeases(dir)).toEqual([
+      {
+        id: 'stop-renew-short',
+        claimedAtIso: T0,
+        expiresAtIso: isoAt(60_000),
+        token,
+      },
+    ]);
+    expect(await adapter.claim('stop-renew-short', isoAt(59_999))).toEqual({
+      outcome: 'refused',
+      reason: 'already-claimed',
+    });
+    expect(await adapter.claim('stop-renew-short', isoAt(60_000))).toEqual({
+      outcome: 'saved',
+      record: { ...rule, claimedAtIso: isoAt(60_000) },
+      claimToken: expect.any(String),
+    });
+  });
+
+  it('a renewal written only to the claims file still ends at its own expiry', async () => {
+    const dir = tempDir();
+    const adapter = new StopWhenRepositoryAdapter({ stateDir: dir });
+    const rule = pendingRecord('stop-renew-partial');
+    await adapter.add(rule);
+    const claimed = await adapter.claim('stop-renew-partial', T0);
+    const token = claimed.outcome === 'saved' ? claimed.claimToken : undefined;
+    const earlierRuleFile = readFileSync(storedFile(dir));
+
+    const renewed = await adapter.renewClaim(
+      'stop-renew-partial',
+      token as string,
+      isoAt(1_000),
+    );
+    expect(renewed.outcome).toBe('saved');
+    const renewedExpiry = isoAt(1_000 + DEFAULT_STOP_WHEN_CLAIM_TTL_MS);
+    // Keep the renewed claims file, but restore the earlier rule file to model
+    // a stop after the first of the two writes.
+    writeFileSync(storedFile(dir), earlierRuleFile);
+
+    expect(await adapter.claim('stop-renew-partial', isoAt(1_000 + DEFAULT_STOP_WHEN_CLAIM_TTL_MS - 1))).toEqual({
+      outcome: 'refused',
+      reason: 'already-claimed',
+    });
+    expect(await adapter.claim('stop-renew-partial', renewedExpiry)).toEqual({
+      outcome: 'saved',
+      record: { ...rule, claimedAtIso: renewedExpiry },
+      claimToken: expect.any(String),
     });
   });
 

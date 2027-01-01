@@ -165,6 +165,34 @@ export interface TargetedGateRerunPort {
   targetedGateRerun(request: TargetedGateRerunRequest): Promise<TargetedGateRerunResult>;
 }
 
+/**
+ * Runs the failing test files on the commit of the base and on the head, on the attempt's recorded host. Asked again
+ * with the same values while it answers `pending`, it starts nothing new.
+ */
+export interface FailingTestsOnBaseRequest {
+  readonly attemptId: string;
+  readonly baseCommit: string;
+  readonly headCommit: string;
+  /** Repo-relative test files to run, each once. */
+  readonly failingFiles: readonly string[];
+}
+
+export interface FailingTestsOnBaseFile {
+  readonly file: string;
+  /** Every failing test name on that side; null when it gave no list (the file does not load, or the run was stopped). */
+  readonly onBase: readonly string[] | null | 'absent';
+  readonly onHead: readonly string[] | null;
+}
+
+export type FailingTestsOnBaseResult =
+  | { readonly state: 'pending' }
+  | { readonly state: 'judged'; readonly files: readonly FailingTestsOnBaseFile[] }
+  | { readonly state: 'unknown' };
+
+export interface FailingTestsOnBasePort {
+  failingTestsOnBase(request: FailingTestsOnBaseRequest): Promise<FailingTestsOnBaseResult>;
+}
+
 export interface AdvanceLaneRunDependencies {
   /** Reads a park's causes from the run's journal for the notice; optional so unwired callers keep today's notice (no causes). */
   readonly parkCauses?: ParkCausesReader;
