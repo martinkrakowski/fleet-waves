@@ -1789,6 +1789,57 @@ describe("projectRequestResult", () => {
     });
   });
 
+  it("reads a request answer whose target key does not match its kind as unknown", () => {
+    for (const [kind, target] of [
+      ["resume-run", { attemptId: "attempt-example-1" }],
+      ["dispatch-attempt", { runId: "run-example-1" }],
+      ["start-lane-run", { attemptId: "attempt-example-1" }],
+      ["prepare-fix", { workOrderId: "work-order-example-1" }],
+      ["request-review", { runId: "run-example-1" }],
+    ] as const) {
+      expect(
+        projectRequestResult({
+          outcome: "created",
+          request: { ...REQUEST_VIEW, kind, target },
+        }),
+      ).toEqual({ outcome: "unknown" });
+    }
+    expect(
+      projectRequestResult({
+        outcome: "exists",
+        request: {
+          ...REQUEST_VIEW,
+          kind: "resume-run",
+          target: { runId: "run-example-1", attemptId: "dropped" },
+        },
+      }),
+    ).toEqual({
+      outcome: "exists",
+      request: {
+        ...PROJECTED_REQUEST_VIEW,
+        kind: "resume-run",
+        target: { runId: "run-example-1" },
+      },
+    });
+    expect(
+      projectRequestResult({
+        outcome: "created",
+        request: {
+          ...REQUEST_VIEW,
+          kind: "start-lane-run",
+          target: { workOrderId: "work-order-example-1" },
+        },
+      }),
+    ).toEqual({
+      outcome: "created",
+      request: {
+        ...PROJECTED_REQUEST_VIEW,
+        kind: "start-lane-run",
+        target: { workOrderId: "work-order-example-1" },
+      },
+    });
+  });
+
   it("reads a malformed request answer as unknown", () => {
     const validRequest = { requestId: "request-example-1" };
     for (const input of [

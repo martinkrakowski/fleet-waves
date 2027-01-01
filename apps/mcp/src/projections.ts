@@ -1937,9 +1937,37 @@ export type RequestResultProjection =
     }
   | { readonly outcome: "unknown" };
 
-function projectRequestTarget(value: unknown): RequestTargetProjection | null {
+const REQUEST_TARGET_KEY = {
+  "dispatch-attempt": "attemptId",
+  "start-lane-run": "workOrderId",
+  "prepare-fix": "attemptId",
+  "request-review": "attemptId",
+  "resume-run": "runId",
+} as const;
+
+const REQUEST_TARGET_KEYS = ["attemptId", "workOrderId", "runId"] as const;
+
+const MALFORMED_TARGET = Symbol("malformed-target");
+
+function projectRequestTarget(
+  value: unknown,
+  kind: string | null,
+): RequestTargetProjection | null | typeof MALFORMED_TARGET {
   const target = asRecord(value);
   if (!target) {
+    return null;
+  }
+  const expected =
+    kind !== null && Object.hasOwn(REQUEST_TARGET_KEY, kind)
+      ? REQUEST_TARGET_KEY[kind as keyof typeof REQUEST_TARGET_KEY]
+      : null;
+  if (expected !== null) {
+    if (Object.hasOwn(target, expected)) {
+      return { [expected]: asString(target[expected]) } as RequestTargetProjection;
+    }
+    if (REQUEST_TARGET_KEYS.some((key) => Object.hasOwn(target, key))) {
+      return MALFORMED_TARGET;
+    }
     return null;
   }
   if (Object.hasOwn(target, "attemptId")) {
@@ -1974,14 +2002,19 @@ export function projectRequestResult(
     if (requestId === null || requestId.trim().length === 0) {
       return { outcome: "unknown" };
     }
+    const kind = asString(request?.kind);
+    const target = projectRequestTarget(request?.target, kind);
+    if (target === MALFORMED_TARGET) {
+      return { outcome: "unknown" };
+    }
     return {
       outcome,
       request: {
         requestId,
         revision: asNumber(request?.revision),
-        kind: asString(request?.kind),
+        kind,
         projectId: asString(request?.projectId),
-        target: projectRequestTarget(request?.target),
+        target,
         state: asString(request?.state),
         createdAtIso: asString(request?.createdAtIso),
         expiresAtIso: asString(request?.expiresAtIso),
