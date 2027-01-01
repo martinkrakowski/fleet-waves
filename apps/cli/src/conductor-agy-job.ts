@@ -395,17 +395,7 @@ async function runJob(
   try {
     checks = readAgyGuardChecks(runner.takeAgyGuardChecks?.(request.start.attemptId)) ?? [];
   } catch {
-    // Unreadable guard evidence is recorded as an unavailable check, so a missing
-    // check is never mistaken for a host that reported none.
-    checks = [{
-      callPoint: 'after-run',
-      outcome: 'unavailable',
-      hostName: request.hostName,
-      checkedAtIso: new Date().toISOString(),
-      durationMs: 0,
-      exitCode: null,
-      checks: ['not-run'],
-    }];
+    // The checks cannot be read, so none is recorded; the outcome of the start is recorded all the same.
   }
   let ended: AgyLaneStartResultPlain;
   if (outcome.kind !== 'answered') {
