@@ -14,6 +14,7 @@ import { LANE_RUN_MAX_RETRY, buildLaneRunStepKey, parseLaneRunKey } from './lane
 import type { ParsedLaneRunKey } from './lane-run-keys.js';
 import { LANE_RECEIVE_REFUSALS, LANE_RUN_ID_PATTERN, LANE_RUN_MAX_ROUND } from './lane-run-records.js';
 import type { LaneReceiveRefusal, LaneRunKeyStep } from './lane-run-records.js';
+import { PR_MERGE_CONFLICT } from './park-label.js';
 import { SEAT_ESCALATION_MODE } from './park-escalation.js';
 import type { ParkEscalationMode } from './park-escalation.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from './plain-record-reads.js';
@@ -1108,10 +1109,10 @@ export function laneRunRecordedPremergeCarry(
 }
 
 /** What the merge queue made of the run's enqueued head, read from the journal (KS7b). */
-export type LaneRunMergeEnqueueFact = 'none' | 'merged' | 'dropped-fixable' | 'held' | 'stuck';
+export type LaneRunMergeEnqueueFact = 'none' | 'merged' | 'dropped-conflict' | 'dropped-fixable' | 'held' | 'stuck';
 
-/** The queue drop reasons that a fix round can answer: the head conflicts, fails its checks or the macOS verify. */
-export const LANE_RUN_MERGE_DROP_FIXABLE = ['conflict', 'checks', 'macos'] as const;
+/** The queue drop reasons that a fix round can answer: the head fails its checks or the macOS verify. */
+export const LANE_RUN_MERGE_DROP_FIXABLE = ['checks', 'macos'] as const;
 
 /** The fact of one final `merge-enqueue` result. Pure; never throws. */
 function mergeEnqueueFactOfResult(entry: LaneRunJournalEntryRecord): LaneRunMergeEnqueueFact {
@@ -1120,6 +1121,9 @@ function mergeEnqueueFactOfResult(entry: LaneRunJournalEntryRecord): LaneRunMerg
   }
   if (entry.reasonCode === 'merge-held') {
     return 'held';
+  }
+  if (entry.reasonCode === 'merge-dropped' && entry.detail === 'conflict') {
+    return 'dropped-conflict';
   }
   if (
     entry.reasonCode === 'merge-dropped' &&
@@ -1133,28 +1137,32 @@ function mergeEnqueueFactOfResult(entry: LaneRunJournalEntryRecord): LaneRunMerg
 /** The last final result of one hand-off of a head to the merge queue, or null while it has none. */
 type MergeEnqueueHandOffResult = LaneRunJournalEntryRecord | null;
 
+/** The newest hand-off of one round and head: its number (0 for the first) and its final result, or null while it has none. */
+interface NewestMergeEnqueueHandOff {
+  readonly ordinal: number;
+  readonly result: MergeEnqueueHandOffResult;
+}
+
 /**
- * KS7b: the newest hand-off's final result of the run's `merge-enqueue` keys at (`round`, `head12`)
- * (`<runId>/r<round>/merge-enqueue@<head12>[/retry<n>]`), as the merging rules read it.
+ * KS7b: the newest hand-off of the run's `merge-enqueue` keys at (`round`, `head12`)
+ * (`<runId>/r<round>/merge-enqueue@<head12>[/retry<n>]`), with its number and its final result.
  *
  * Both forms belong to the same round and head. The first hand-off has no retry number and every
  * repeated one adds `/retry<n>`, so the newest hand-off is the one with the greatest retry number,
  * and only its own final result answers for it: a result of an earlier hand-off that arrives late
- * never speaks for the newer one. A hand-off without a final result of its own reads `none`, so a
- * hand-off that has just been started reads `none` until it has its own final result.
+ * never speaks for the newer one. A hand-off without a final result of its own has a null result,
+ * so a hand-off that has just been started reads as unanswered until it has its own final result.
  *
- * `merged` → `merged`; `merge-dropped` with detail conflict, checks or macos → `dropped-fixable`;
- * `merge-held` → `held`; any other final result (a refusal, another drop reason, an unknown
- * detail) → `stuck`; no final result, a moved head or another round → `none`. Pure; never throws.
+ * Null for a moved head, another round or no hand-off at all. Pure; never throws.
  */
-export function laneRunMergeEnqueueFact(
+function newestMergeEnqueueHandOffOf(
   entries: readonly LaneRunJournalEntryRecord[],
   runId: string,
   round: number,
   head12: string | null,
-): LaneRunMergeEnqueueFact {
+): NewestMergeEnqueueHandOff | null {
   if (typeof head12 !== 'string' || !PREMERGE_HEAD12_PATTERN.test(head12)) {
-    return 'none';
+    return null;
   }
   const handOffs = new Map<number, MergeEnqueueHandOffResult>();
   for (const entry of entries) {
@@ -1188,7 +1196,70 @@ export function laneRunMergeEnqueueFact(
       newest = result;
     }
   }
-  return newest === null ? 'none' : mergeEnqueueFactOfResult(newest);
+  if (newestOrdinal < 0) {
+    return null;
+  }
+  return { ordinal: newestOrdinal, result: newest };
+}
+
+/**
+ * KS7b: the newest hand-off's final result of the run's `merge-enqueue` keys at (`round`, `head12`),
+ * as the merging rules read it.
+ *
+ * `merged` → `merged`; `merge-dropped` with detail conflict → `dropped-conflict`; `merge-dropped`
+ * with detail checks or macos → `dropped-fixable`; `merge-held` → `held`; any other final result
+ * (a refusal, another drop reason, an unknown detail) → `stuck`; no final result, a moved head or
+ * another round → `none`. Pure; never throws.
+ */
+export function laneRunMergeEnqueueFact(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  round: number,
+  head12: string | null,
+): LaneRunMergeEnqueueFact {
+  const newest = newestMergeEnqueueHandOffOf(entries, runId, round, head12);
+  if (newest === null || newest.result === null) {
+    return 'none';
+  }
+  return mergeEnqueueFactOfResult(newest.result);
+}
+
+/** The number of the next hand-off of the same head, `'used-up'` when the limit is reached, or null when there is none. */
+export type LaneRunMergeEnqueueRetry = number | 'used-up' | null;
+
+/**
+ * The number of the next hand-off of the run's `merge-enqueue` keys at (`round`, `head12`).
+ *
+ * The rule: the newest hand-off must have dropped the head for a conflict, and the run must have
+ * recorded the cause of its park for that conflict after the drop. Only then is there a next
+ * hand-off, and its number is the newest hand-off's number plus one; at the limit
+ * (`LANE_RUN_MAX_RETRY`) the numbers are used up.
+ *
+ * The park is recognised by the record of its cause, not by the state `parked`: a park for another
+ * reason, such as a halt of the conductor, must not start another hand-off. Every other case
+ * answers `null` and never throws.
+ */
+export function laneRunMergeEnqueueRetryOf(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  round: number,
+  head12: string | null,
+): LaneRunMergeEnqueueRetry {
+  const newest = newestMergeEnqueueHandOffOf(entries, runId, round, head12);
+  if (newest === null || newest.result === null || mergeEnqueueFactOfResult(newest.result) !== 'dropped-conflict') {
+    return null;
+  }
+  const parkedSince = entries.slice(entries.indexOf(newest.result) + 1).some(
+    (entry) =>
+      entry.kind === 'result' &&
+      entry.runId === runId &&
+      entry.reasonCode === 'park-labelled' &&
+      entry.detail === PR_MERGE_CONFLICT,
+  );
+  if (!parkedSince) {
+    return null;
+  }
+  return newest.ordinal >= LANE_RUN_MAX_RETRY ? 'used-up' : newest.ordinal + 1;
 }
 
 /**

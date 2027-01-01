@@ -2584,6 +2584,29 @@ describe("INV24 stranded work orders", () => {
     }
   });
 
+  it("INV24 is unknown for a wait that is not known, and names a halt only when the marker was read as halted", () => {
+    const unknown = row("wo-unknown", "wait-unknown", 500);
+    const evidenceWith = (haltMarker: unknown) => {
+      const result = run({ strandedWorkOrders: [unknown, idle("wo-young", 5)], haltMarker }).find((r) => r.id === "INV24")!;
+      expect(result.verdict).toBe("unknown");
+      return result.evidence;
+    };
+    expect(evidenceWith({ state: "halted" })).toEqual(["refusal:wait-unknown", "waitUnknown=1", "conductor=halted"]);
+    for (const marker of [{ state: "clear" }, { state: "unreadable" }, UNAVAILABLE, null, "halted"]) {
+      expect(evidenceWith(marker), JSON.stringify(marker)).toEqual(["refusal:wait-unknown", "waitUnknown=1"]);
+    }
+  });
+
+  it("INV24 fails for a stranded order beside a wait that is not known, and a future time stays its own cause", () => {
+    const unknown = row("wo-unknown", "wait-unknown", 500);
+    expect(inv24([unknown, dead("wo-dead")])).toMatchObject({
+      verdict: "fail",
+      evidence: ["stranded=1", "thresholdMin=60", "waitUnknown=1", "wo-dead=dead-prerequisite"],
+    });
+    expect(signatureFor([unknown, dead("wo-dead")]).projectedTokens).toEqual(signatureFor([dead("wo-dead")]).projectedTokens);
+    expect(inv24([unknown, idle("wo-future", -10)])).toMatchObject(refused("future-run-timestamp"));
+  });
+
   it("INV24 is unknown as malformed when a malformed row stands beside a future one", () => {
     const future = idle("wo-future", -10);
     const bad = { ...idle("wo-bad", 90), code: "held" };

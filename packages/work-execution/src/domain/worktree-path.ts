@@ -69,3 +69,10 @@ export function validateWorktreeRelativePath(path: unknown): string | null {
   }
   return null;
 }
+
+/** The most entries the acceptance gate reads from a list of expected artifacts; a start takes no longer one. */
+export const EXPECTED_ARTIFACTS_MAX_ENTRIES = 1024;
+/** The most characters the acceptance gate reads in one expected artifact; a start takes no longer one. */
+export const EXPECTED_ARTIFACT_MAX_CHARS = 16_384;
+/** Entries no path list of the acceptance gate may carry: prototype-polluting names. */
+export const RESERVED_PATH_LIST_ENTRIES: readonly string[] = Object.freeze(['__proto__', 'constructor', 'prototype']);

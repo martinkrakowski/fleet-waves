@@ -14,8 +14,8 @@ import {
   laneRunJournalState,
 } from '../lane-run-journal.js';
 import type { LaneRunJournalEntryRecord } from '../lane-run-journal.js';
-import { laneRunMergeEnqueueFact } from '../lane-run-step-facts.js';
-import { laneRunMergeEnqueueKey, parseLaneRunKey } from '../lane-run-keys.js';
+import { laneRunMergeEnqueueFact, laneRunMergeEnqueueRetryOf } from '../lane-run-step-facts.js';
+import { laneRunMergeEnqueueKey, laneRunParkLabelKey, parseLaneRunKey } from '../lane-run-keys.js';
 
 const RUN_ID = 'run-01JB0000000000000000000000';
 const HEAD12 = 'aaaaaaaaaaaa';
@@ -116,7 +116,7 @@ describe('laneRunMergeEnqueueFact', () => {
 
   it.each([
     ['merged', 'completed', 'merged', null, 'merged'],
-    ['a fixable drop', 'completed', 'merge-dropped', 'conflict', 'dropped-fixable'],
+    ['a conflict drop', 'completed', 'merge-dropped', 'conflict', 'dropped-conflict'],
     ['a macos drop', 'completed', 'merge-dropped', 'macos', 'dropped-fixable'],
     ['a forge-error drop', 'completed', 'merge-dropped', 'forge-error-exhausted', 'stuck'],
     ['an unknown drop token', 'completed', 'merge-dropped', 'unknown', 'stuck'],
@@ -189,7 +189,7 @@ describe('a repeated merge hand-off of the same head', () => {
     for (const [outcome, reasonCode, detail, expected] of [
       ['completed', 'merged', null, 'merged'],
       ['completed', 'merge-held', 'veto-hold', 'held'],
-      ['completed', 'merge-dropped', 'conflict', 'dropped-fixable'],
+      ['completed', 'merge-dropped', 'conflict', 'dropped-conflict'],
       ['refused', 'merge-enqueue-refused', 'invalid-head', 'stuck'],
       ['overtaken', 'merge-overtaken', null, 'none'],
       ['ambiguous', 'forge-ambiguous', null, 'none'],
@@ -238,5 +238,118 @@ describe('a repeated merge hand-off of the same head', () => {
     ]);
     expect(laneRunJournalPendingIntent(closed, RUN_ID)).toBeNull();
     expect(laneRunMergeEnqueueFact(closed, RUN_ID, 0, HEAD12)).toBe('held');
+  });
+});
+
+describe('laneRunMergeEnqueueRetryOf', () => {
+  const OTHER_HEAD = 'bbbbbbbbbbbb';
+  const OTHER_RUN = 'run-01JB0000000000000000000001';
+  let minted = 0;
+  const id = (): string => '01JB' + '1'.repeat(19) + String((minted += 1)).padStart(3, '0');
+  const enqueueKey = (retry: number | null, runId = RUN_ID, round = 0, head = HEAD12): string =>
+    must(laneRunMergeEnqueueKey(runId, round, head, retry)).key;
+  const intent = (key: string, runId = RUN_ID): Record<string, unknown> =>
+    rawEntry(id(), 'intent', key, { runId });
+  const drop = (key: string, detail: string, runId = RUN_ID): Record<string, unknown> =>
+    rawEntry(id(), 'result', key, { runId, outcome: 'completed', reasonCode: 'merge-dropped', detail });
+  /** The record of the cause of the park: an intent and its `completed` result on a park-label key. */
+  const cause = (runId = RUN_ID): Record<string, unknown>[] => {
+    const key = must(laneRunParkLabelKey(runId, id())).key;
+    return [
+      rawEntry(id(), 'intent', key, { runId }),
+      rawEntry(id(), 'result', key, { runId, outcome: 'completed', reasonCode: 'park-labelled', detail: 'pr-merge-conflict' }),
+    ];
+  };
+
+  it('names the next hand-off only after the run parked for the conflict', () => {
+    const key = enqueueKey(null);
+    const dropped = appendAll([intent(key), drop(key, 'conflict')]);
+    expect(laneRunMergeEnqueueFact(dropped, RUN_ID, 0, HEAD12)).toBe('dropped-conflict');
+    expect(laneRunMergeEnqueueRetryOf(dropped, RUN_ID, 0, HEAD12)).toBeNull();
+    const parked = appendAll([intent(key), drop(key, 'conflict'), ...cause()]);
+    expect(laneRunMergeEnqueueFact(parked, RUN_ID, 0, HEAD12)).toBe('dropped-conflict');
+    expect(laneRunMergeEnqueueRetryOf(parked, RUN_ID, 0, HEAD12)).toBe(1);
+  });
+
+  it('a late answer of an earlier hand-off gives no number', () => {
+    const first = enqueueKey(null);
+    const second = enqueueKey(1);
+    const late = appendAll([intent(first), intent(second), drop(first, 'conflict'), ...cause()]);
+    expect(laneRunMergeEnqueueFact(late, RUN_ID, 0, HEAD12)).toBe('none');
+    expect(laneRunMergeEnqueueRetryOf(late, RUN_ID, 0, HEAD12)).toBeNull();
+    const answered = appendAll([
+      intent(first), intent(second), drop(first, 'conflict'), ...cause(),
+      drop(second, 'conflict'), ...cause(),
+    ]);
+    expect(laneRunMergeEnqueueFact(answered, RUN_ID, 0, HEAD12)).toBe('dropped-conflict');
+    expect(laneRunMergeEnqueueRetryOf(answered, RUN_ID, 0, HEAD12)).toBe(2);
+  });
+
+  it('a hand-off without a final result is never followed by another one', () => {
+    const first = enqueueKey(null);
+    const second = enqueueKey(1);
+    const withoutFinal = (extra: readonly Record<string, unknown>[]) =>
+      appendAll([intent(first), intent(second), ...extra]);
+    for (const extra of [
+      [rawEntry(id(), 'result', second, { outcome: 'ambiguous', reasonCode: 'forge-ambiguous' })],
+      [rawEntry(id(), 'result', second, { outcome: 'uncertain', reasonCode: 'forge-ambiguous' })],
+      [rawEntry(id(), 'result', first, { outcome: 'ambiguous', reasonCode: 'forge-ambiguous' })],
+      [],
+      [rawEntry(id(), 'result', second, { outcome: 'overtaken', reasonCode: 'merge-overtaken' })],
+    ]) {
+      const entries = withoutFinal(extra);
+      expect(laneRunMergeEnqueueFact(entries, RUN_ID, 0, HEAD12)).toBe('none');
+      expect(laneRunMergeEnqueueRetryOf(entries, RUN_ID, 0, HEAD12)).toBeNull();
+    }
+    const answered = appendAll([
+      intent(first), intent(second),
+      rawEntry(id(), 'result', second, { outcome: 'ambiguous', reasonCode: 'forge-ambiguous' }),
+      drop(second, 'conflict'), ...cause(),
+    ]);
+    expect(laneRunMergeEnqueueFact(answered, RUN_ID, 0, HEAD12)).toBe('dropped-conflict');
+    expect(laneRunMergeEnqueueRetryOf(answered, RUN_ID, 0, HEAD12)).toBe(2);
+  });
+
+  it('a park for another reason gives no number', () => {
+    const key = enqueueKey(null);
+    const parked = appendAll([
+      rawEntry(id(), 'conduct', null, { state: 'parked' }),
+      intent(key), drop(key, 'conflict'),
+    ]);
+    expect(laneRunMergeEnqueueFact(parked, RUN_ID, 0, HEAD12)).toBe('dropped-conflict');
+    expect(laneRunMergeEnqueueRetryOf(parked, RUN_ID, 0, HEAD12)).toBeNull();
+    const before = appendAll([...cause(), intent(key), drop(key, 'conflict')]);
+    expect(laneRunMergeEnqueueFact(before, RUN_ID, 0, HEAD12)).toBe('dropped-conflict');
+    expect(laneRunMergeEnqueueRetryOf(before, RUN_ID, 0, HEAD12)).toBeNull();
+  });
+
+  it('numbers are given in ascending order and end at the limit', () => {
+    const raws: Record<string, unknown>[] = [];
+    for (let ordinal = 0; ordinal <= 9; ordinal += 1) {
+      const key = enqueueKey(ordinal === 0 ? null : ordinal);
+      raws.push(intent(key), drop(key, 'conflict'), ...cause());
+      const entries = appendAll(raws);
+      expect(laneRunMergeEnqueueFact(entries, RUN_ID, 0, HEAD12)).toBe('dropped-conflict');
+      expect(laneRunMergeEnqueueRetryOf(entries, RUN_ID, 0, HEAD12)).toBe(ordinal >= 9 ? 'used-up' : ordinal + 1);
+    }
+  });
+
+  it('gives no number for another drop, round, head or run', () => {
+    const key = enqueueKey(null);
+    const fixable = appendAll([intent(key), drop(key, 'checks'), ...cause()]);
+    expect(laneRunMergeEnqueueFact(fixable, RUN_ID, 0, HEAD12)).toBe('dropped-fixable');
+    expect(laneRunMergeEnqueueRetryOf(fixable, RUN_ID, 0, HEAD12)).toBeNull();
+    const roundKey = enqueueKey(null, RUN_ID, 1);
+    const round = appendAll([intent(roundKey), drop(roundKey, 'conflict'), ...cause()]);
+    expect(laneRunMergeEnqueueFact(round, RUN_ID, 0, HEAD12)).toBe('none');
+    expect(laneRunMergeEnqueueRetryOf(round, RUN_ID, 0, HEAD12)).toBeNull();
+    const headKey = enqueueKey(null, RUN_ID, 0, OTHER_HEAD);
+    const head = appendAll([intent(headKey), drop(headKey, 'conflict'), ...cause()]);
+    expect(laneRunMergeEnqueueFact(head, RUN_ID, 0, HEAD12)).toBe('none');
+    expect(laneRunMergeEnqueueRetryOf(head, RUN_ID, 0, HEAD12)).toBeNull();
+    const runKey = enqueueKey(null, OTHER_RUN);
+    const run = appendAll([intent(runKey, OTHER_RUN), drop(runKey, 'conflict', OTHER_RUN), ...cause(OTHER_RUN)]);
+    expect(laneRunMergeEnqueueFact(run, RUN_ID, 0, HEAD12)).toBe('none');
+    expect(laneRunMergeEnqueueRetryOf(run, RUN_ID, 0, HEAD12)).toBeNull();
   });
 });
