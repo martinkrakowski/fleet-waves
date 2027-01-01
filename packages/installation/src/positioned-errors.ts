@@ -82,7 +82,12 @@ const POLICY = obj(K.POLICY_KEYS, {
     repos: {
       names: {
         form: 'quoted',
-        node: obj(K.MERGE_REPO_KEYS, { veto: obj(K.MERGE_VETO_KEYS), prepare: list(), requiredContexts: list() }),
+        node: obj(K.MERGE_REPO_KEYS, {
+          mergeRules: obj(K.MERGE_RULE_NAMES),
+          veto: obj(K.MERGE_VETO_KEYS),
+          prepare: list(),
+          requiredContexts: list(),
+        }),
       },
     },
   }),
@@ -323,6 +328,8 @@ const CONSTANT_RULES: readonly RegExp[] = [
   /^at most \d+ entries$/,
   /^only the first \d+ errors are listed$/,
   new RegExp(`^must be one of ${RUNNER_AVAILABILITY_VALUES.join(', ')}$`),
+  new RegExp(`^names must be among ${K.MERGE_RULE_NAMES.join(', ')}$`),
+  new RegExp(`^must be one of ${K.MERGE_RULE_MODES.join(', ')}$`),
   /^must be one of active, inactive(, trial)?$/,
   /^must be (a short plain text|an ISO date and time with a zone)$/,
   /^must name a lane-runner host with runner kind "(opencode|agy)"$/,
