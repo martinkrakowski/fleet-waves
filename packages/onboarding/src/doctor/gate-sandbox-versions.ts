@@ -13,7 +13,6 @@ const PLAIN_PATH = /^(\/[A-Za-z0-9._@+-]+)+$/;
 const NO_DOT_SEGMENT = /\/\.\.?(?:\/|$)/;
 const EXCLUDED_MOUNTS = new Set(['/usr', '/bin', '/sbin']);
 const VERSION_CHARS = /^[0-9]+(?:\.[0-9]+)*$/;
-const BANNED_KEYS = ['__proto__', 'constructor', 'prototype'];
 const plainPath = (v: string): boolean => PLAIN_PATH.test(v) && !NO_DOT_SEGMENT.test(v);
 const overLimit = (t: string): boolean => Buffer.byteLength(t, 'utf8') > MAX_SANDBOX_TEXT_BYTES;
 const versionParts = (text: string, min: number, max: number): readonly bigint[] | undefined => {
@@ -28,15 +27,31 @@ const fits = (named: string, wanted: string): boolean => {
 const plainRecord = (value: unknown): value is Record<string, unknown> => {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
-  return (proto === Object.prototype || proto === null) &&
-    BANNED_KEYS.every((key) => Object.getOwnPropertyDescriptor(value, key) === undefined);
+  return proto === Object.prototype || proto === null;
 };
 const ownString = (value: object, key: string): string | undefined => {
   const d = Object.getOwnPropertyDescriptor(value, key);
   return d !== undefined && 'value' in d && typeof d.value === 'string' ? d.value : undefined;
 };
-export function namedSandboxVersions(text: string): NamedSandboxVersions {
-  if (overLimit(text)) return { outcome: 'unknown', reason: 'the sandbox configuration cannot be read' };
+type NamedVersion =
+  | { readonly outcome: 'known'; readonly version: string }
+  | { readonly outcome: 'unknown'; readonly reason: string };
+interface NamedVersionDetails { readonly node: NamedVersion; readonly yarn: NamedVersion }
+const namedNodeVersion = (versions: readonly string[]): NamedVersion => {
+  if (versions.length === 0)
+    return { outcome: 'unknown', reason: 'no node version in the sandbox configuration' };
+  if (versions.length > 1)
+    return { outcome: 'unknown', reason: 'more than one node version in the sandbox configuration' };
+  return { outcome: 'known', version: versions[0] };
+};
+const namedYarnVersion = (yarns: readonly string[]): NamedVersion => {
+  if (yarns.length > 1)
+    return { outcome: 'unknown', reason: 'more than one yarn version in the sandbox configuration' };
+  if (yarns.length === 0 || versionParts(yarns[0], 3, 3) === undefined)
+    return { outcome: 'unknown', reason: 'no yarn version in the sandbox configuration' };
+  return { outcome: 'known', version: yarns[0] };
+};
+const parseNamedSandboxVersions = (text: string): NamedVersionDetails => {
   const mounts: string[] = [], yarns: string[] = [];
   let viewPath = '';
   for (const raw of text.split('\n')) {
@@ -56,12 +71,16 @@ export function namedSandboxVersions(text: string): NamedSandboxVersions {
     .filter((s) => /^v?[0-9.]+$/.test(s) && s.length <= 21)
     .map((s) => s.startsWith('v') ? s.slice(1) : s)
     .filter((v) => versionParts(v, 3, 3) !== undefined);
-  if (versions.length === 0) return { outcome: 'unknown', reason: 'no node version in the sandbox configuration' };
-  if (versions.length > 1) return { outcome: 'unknown', reason: 'more than one node version in the sandbox configuration' };
-  if (yarns.length > 1) return { outcome: 'unknown', reason: 'more than one yarn version in the sandbox configuration' };
-  if (yarns.length === 0 || versionParts(yarns[0], 3, 3) === undefined)
-    return { outcome: 'unknown', reason: 'no yarn version in the sandbox configuration' };
-  return { outcome: 'ok', node: versions[0], yarn: yarns[0] };
+  const node = namedNodeVersion(versions);
+  const yarn = namedYarnVersion(yarns);
+  return { node, yarn };
+};
+export function namedSandboxVersions(text: string): NamedSandboxVersions {
+  if (overLimit(text)) return { outcome: 'unknown', reason: 'the sandbox configuration cannot be read' };
+  const named = parseNamedSandboxVersions(text);
+  if (named.node.outcome === 'unknown') return { outcome: 'unknown', reason: named.node.reason };
+  if (named.yarn.outcome === 'unknown') return { outcome: 'unknown', reason: named.yarn.reason };
+  return { outcome: 'ok', node: named.node.version, yarn: named.yarn.version };
 }
 export const repositoryGitDir = (text: string): string | undefined => {
   if (overLimit(text)) return undefined;
@@ -84,12 +103,20 @@ const packageManagerVersion = (text: string | undefined): string | undefined => 
   return match !== null && versionParts(match[1], 3, 3) !== undefined ? match[1] : undefined;
 };
 const same = (named: string, wanted: string): boolean => named === wanted;
+interface ToolVerdict { readonly kind: 'fit' | 'differ' | 'unknown'; readonly phrase: string }
 const toolVerdict = (
   tool: string, named: string, wanted: string | undefined, missing: string, matches: (a: string, b: string) => boolean,
-) => {
-  if (wanted === undefined) return { kind: 'unknown' as const, phrase: missing };
-  if (matches(named, wanted)) return { kind: 'fit' as const, phrase: `${tool} ${named} fits ${wanted}` };
-  return { kind: 'differ' as const, phrase: `${tool} ${named} is listed, the repository asks for ${wanted}` };
+): ToolVerdict => {
+  if (wanted === undefined) return { kind: 'unknown', phrase: missing };
+  if (matches(named, wanted)) return { kind: 'fit', phrase: `${tool} ${named} fits ${wanted}` };
+  return { kind: 'differ', phrase: `${tool} ${named} is listed, the repository asks for ${wanted}` };
+};
+const namedToolVerdict = (
+  tool: string, named: NamedVersion, wanted: string | undefined, missing: string,
+  matches: (a: string, b: string) => boolean,
+): ToolVerdict => {
+  if (named.outcome === 'unknown') return { kind: 'unknown', phrase: named.reason };
+  return toolVerdict(tool, named.version, wanted, missing, matches);
 };
 /** Compare the three bounded host texts; a proven difference wins over unknown. */
 export function compareSandboxVersions(
@@ -97,11 +124,10 @@ export function compareSandboxVersions(
 ): GateSandboxVersionsProbeResult {
   if (config === undefined) return { outcome: 'unknown', reason: 'no sandbox configuration' };
   if (overLimit(config)) return { outcome: 'unknown', reason: 'the sandbox configuration cannot be read' };
-  const named = namedSandboxVersions(config);
-  if (named.outcome === 'unknown') return { outcome: 'unknown', reason: named.reason };
+  const named = parseNamedSandboxVersions(config);
   const verdicts = [
-    toolVerdict('node', named.node, nvmrcVersion(nvmrc), 'no usable node version in the repository', fits),
-    toolVerdict('yarn', named.yarn, packageManagerVersion(packageJson), 'no usable yarn version in the repository', same),
+    namedToolVerdict('node', named.node, nvmrcVersion(nvmrc), 'no usable node version in the repository', fits),
+    namedToolVerdict('yarn', named.yarn, packageManagerVersion(packageJson), 'no usable yarn version in the repository', same),
   ];
   if (verdicts.every((v) => v.kind === 'fit'))
     return { outcome: 'pass', reason: verdicts.map((v) => v.phrase).join(', ') };

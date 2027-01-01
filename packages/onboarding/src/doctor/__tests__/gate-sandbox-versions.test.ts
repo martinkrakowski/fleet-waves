@@ -47,6 +47,16 @@ describe('pure sandbox version comparison', () => {
   it('reports a difference of one tool when the other is unknown', () => {
     fail(`node 22.1.0 is listed, the repository asks for 24; ${noYarn}`, '24\n', '{"packageManager":"npm@10.0.0"}');
     fail(`${noNode}; yarn 4.12.0 is listed, the repository asks for 4.13.0`, 'lts/*\n', '{"packageManager":"yarn@4.13.0"}');
+    const withoutNode = CONFIG.replace('path /opt/node/v22.1.0/bin:/usr/bin:/bin', 'path /usr/bin:/bin');
+    const withoutYarn = CONFIG.replace('ro /srv/work/corepack/yarn/4.12.0', 'ro /srv/work/corepack');
+    expect(cmp(withoutNode, NVMRC, '{"packageManager":"yarn@4.13.0"}')).toEqual({
+      outcome: 'fail',
+      reason: 'no node version in the sandbox configuration; yarn 4.12.0 is listed, the repository asks for 4.13.0',
+    });
+    expect(cmp(withoutYarn, '24\n', PKG)).toEqual({
+      outcome: 'fail',
+      reason: 'node 22.1.0 is listed, the repository asks for 24; no yarn version in the sandbox configuration',
+    });
   });
   it('compares only the parts of the Node version the repository gives', () => {
     for (const spec of ['22', 'v22', '22.1', 'v22.1', '22.1.0']) {
@@ -106,10 +116,11 @@ describe('pure sandbox version comparison', () => {
     expect(cmp(c, '24\n', p).outcome).toBe('fail');
     expect(cmp(c, NVMRC, '{"packageManager":"yarn@4.13.0"}').outcome).toBe('fail');
   });
-  it('reads only an own packageManager and never reserved keys', () => {
-    for (const p of ['{"__proto__":{"packageManager":"yarn@4.12.0"}}', '{"constructor":{"packageManager":"yarn@4.12.0"}}', '{"prototype":{"packageManager":"yarn@4.12.0"}}', '{"packageManager":"yarn@4.12.0","__proto__":{}}'])
+  it('reads only an own packageManager and ignores reserved keys', () => {
+    for (const p of ['{"__proto__":{"packageManager":"yarn@4.12.0"}}', '{"constructor":{"packageManager":"yarn@4.12.0"}}', '{"prototype":{"packageManager":"yarn@4.12.0"}}'])
       unknown(noYarn, CONFIG, NVMRC, p);
-    pass(EQUAL);
+    for (const p of ['{"packageManager":"yarn@4.12.0","__proto__":{}}', '{"packageManager":"yarn@4.12.0","constructor":{}}', '{"packageManager":"yarn@4.12.0","prototype":{}}'])
+      expect(cmp(CONFIG, NVMRC, p)).toEqual({ outcome: 'pass', reason: EQUAL });
   });
   it('bounds each text to 64 KiB with a typed result', () => {
     unknown('the sandbox configuration cannot be read', 'x'.repeat(MAX_SANDBOX_TEXT_BYTES + 1));
