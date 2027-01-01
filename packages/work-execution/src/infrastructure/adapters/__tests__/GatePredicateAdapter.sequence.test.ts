@@ -13,6 +13,7 @@ import type { EvaluateGatePredicatesResult, GateJobRecord } from '../../../appli
 import { gateJobKeyHash } from '../DetachedGateJobs.helper.js';
 import { GatePredicateAdapter } from '../GatePredicateAdapter.adapter.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
+import { withProcessTable } from './process-table-fake.js';
 
 const JOB_KEY = 'run-sequence';
 const KEY_HASH = gateJobKeyHash(JOB_KEY);
@@ -246,6 +247,28 @@ describe('GatePredicateAdapter gate sequence', { timeout: 30_000 }, () => {
     }
     expect(await settle(commands)).toEqual([['pass', 0], ['pass', 0], ['pass', 0]]);
     expect(log()).toEqual(['a', 'b', 'c']);
+  });
+
+  it('keeps waiting for a supervisor that is there but cannot be identified, and starts nothing', async () => {
+    const gateFile = join(base, 'release-a');
+    const commands = [step('a', barrier(gateFile)), step('b')];
+    try {
+      await pass(commands);
+      await pidOf('c0');
+      later();
+      const local = new LocalExecutor();
+      const opaque = withProcessTable(local, base, await pidOf('c900'), { args: null, state: 'S' });
+      host.intercept = (argv) => (argv[3]?.startsWith('fleet-gate') === true ? opaque.run(argv) : undefined);
+      host.calls.length = 0;
+      const waiting = await pass(commands);
+      expect(waiting.outcome === 'pending' && waiting.jobs.map((job) => job.jobRef.slice(25))).toEqual(['c900']);
+      expect(host.calls).toEqual(['fleet-gate-status', 'read:c900']);
+    } finally {
+      host.intercept = () => undefined;
+      writeFileSync(gateFile, '');
+    }
+    expect(await settle(commands)).toEqual([['pass', 0], ['pass', 0]]);
+    expect(log()).toEqual(['a', 'b']);
   });
 
   it('never passes a command that was cut off with its supervisor, and does not run the rest', async () => {
