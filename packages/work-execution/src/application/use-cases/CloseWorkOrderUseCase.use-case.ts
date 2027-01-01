@@ -883,6 +883,16 @@ function isWellFormedJournalEntry(value: Record<string, unknown>): boolean {
       || (typeof state === 'string' && (LANE_RUN_STATES as readonly string[]).includes(state)));
 }
 
+/** The state of one run journal copied beside a running total; null when the journal is unreadable. */
+function readSafeRunState(entries: unknown, runId: string, strict: boolean,
+  detector: IsProxy, total: RowListTotal): LaneRunStateValue | null {
+  const values = snapshotRowList(entries, detector, JOURNAL_LIST_BOUNDS, total);
+  if (values === null) {
+    return null;
+  }
+  return safeRunStateOf(values, runId, strict);
+}
+
 /**
  * The state of every run of the order, read from its own journal. One read copies the journals of
  * the runs together under one total, and it stops at the first journal that breaks it: no further
@@ -890,29 +900,28 @@ function isWellFormedJournalEntry(value: Record<string, unknown>): boolean {
  */
 async function readSafeRunStates(deps: CloseWorkOrderDependencies, runs: readonly SafeRun[], strict: boolean):
   Promise<ReadonlyMap<string, LaneRunStateValue> | null> {
-  let raw: unknown;
-  try {
-    const listForRuns = deps.runJournal.listForRuns;
-    if (listForRuns === undefined) {
-      const grouped = new Map<string, unknown>();
-      for (const run of runs) {
-        grouped.set(run.runId, await deps.runJournal.listForRun(run.runId));
-      }
-      raw = grouped;
-    } else {
-      raw = await listForRuns.call(deps.runJournal, runs.map((run) => run.runId));
-    }
-  } catch {
-    return null;
-  }
   const detector = deps.isProxy;
   try {
+    const total = journalReadTotal();
+    const listForRuns = deps.runJournal.listForRuns;
+    if (listForRuns === undefined) {
+      const states = new Map<string, LaneRunStateValue>();
+      for (const run of runs) {
+        const entries = await deps.runJournal.listForRun(run.runId);
+        const state = readSafeRunState(entries, run.runId, strict, detector, total);
+        if (state === null) {
+          return null;
+        }
+        states.set(run.runId, state);
+      }
+      return states;
+    }
+    const raw: unknown = await listForRuns.call(deps.runJournal, runs.map((run) => run.runId));
     if (typeof raw !== 'object' || raw === null || detector(raw) || !(raw instanceof Map)) {
       return null;
     }
     const receiver = raw as Map<unknown, unknown>;
     const states = new Map<string, LaneRunStateValue>();
-    const total = journalReadTotal();
     for (const run of runs) {
       // Read only the requested ids through Map's genuine methods. An own
       // iterator, getter or method override is never consulted, and no map
@@ -921,11 +930,7 @@ async function readSafeRunStates(deps: CloseWorkOrderDependencies, runs: readonl
         return null;
       }
       const entries = Map.prototype.get.call(receiver, run.runId);
-      const values = snapshotRowList(entries, detector, JOURNAL_LIST_BOUNDS, total);
-      if (values === null) {
-        return null;
-      }
-      const state = safeRunStateOf(values, run.runId, strict);
+      const state = readSafeRunState(entries, run.runId, strict, detector, total);
       if (state === null) {
         return null;
       }

@@ -231,6 +231,14 @@ describe('the total of all journals of one read', () => {
     expect(seen).toContain(journals[ownRunId(0)][0]);
     expect(seen).not.toContain(journals[ownRunId(4)][0]);
 
+    // Without the grouped read, the journal that breaks the total is the last one asked for.
+    const oneAtATime = build({
+      single: true,
+      ...ownRuns(6, (runId, index) => new Array(index === 4 ? 1 : MAX_ENTRIES).fill(entry(runId, 0, 'stopped'))),
+    });
+    expect(await oneAtATime.stop()).toMatchObject(UNREADABLE);
+    expect(oneAtATime.asked).toEqual([0, 1, 2, 3, 4].map(ownRunId));
+
     // Four journals of full entries are within the total of values; a fifth one is not.
     expect(await build(ownRuns(4, (runId) => new Array(WIDE_ENTRIES).fill(wide(runId)))).stop())
       .toMatchObject({ outcome: 'closed', state: 'stopped' });
