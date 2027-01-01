@@ -1,8 +1,8 @@
 /**
  * T3a: the frozen eight scopes and the route -> scope mapping enforced by the
  * security middleware. Every existing /v1 route maps to exactly one of the
- * eight; any path without a mapping fails closed (null). No route maps to
- * `halt` yet.
+ * eight; any path without a mapping fails closed (null). Only
+ * `POST /v1/killall` maps to `halt`.
  */
 
 export const FROZEN_SCOPES = [
@@ -87,6 +87,8 @@ export const MUTATION_ROUTE_RULES: ReadonlyArray<readonly [string, string, strin
   ["POST", "/v1/threads/:id/permissions/:requestId/verdict", "verdict"],
   ["GET", "/v1/attempts/:id/tail", "tail"],
   ["POST", "/v1/attempts/:id/stop", "operate"],
+  // The web can halt but never lift or dispatch.
+  ["POST", "/v1/killall", "halt"],
   // A-C: direct conductor run-control writes (operate scope)
   ["POST", "/v1/runs/halt", "operate"],
   ["POST", "/v1/runs/:id/stop", "operate"],
