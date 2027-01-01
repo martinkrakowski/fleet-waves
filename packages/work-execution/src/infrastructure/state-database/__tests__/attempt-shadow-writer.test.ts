@@ -39,8 +39,9 @@ vi.mock('../node-sqlite.js', async (importOriginal) => {
     sqliteModule.loads += 1;
     const loaded = sqliteModule.missing ? null : actual.loadNodeSqlite();
     if (loaded === null) return null;
-    class WatchedDatabase extends loaded.DatabaseSync {
-      constructor(...args: ConstructorParameters<typeof loaded.DatabaseSync>) {
+    const { DatabaseSync: RealDatabase } = loaded;
+    class WatchedDatabase extends RealDatabase {
+      constructor(...args: ConstructorParameters<typeof RealDatabase>) {
         super(...args);
         if (args[0] !== ':memory:') sqliteModule.budgets.push(args[1]?.timeout);
       }
