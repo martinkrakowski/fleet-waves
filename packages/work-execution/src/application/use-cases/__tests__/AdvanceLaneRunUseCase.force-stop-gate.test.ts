@@ -462,7 +462,7 @@ function parkedMergeQueueEntry(mintedEntryId: string): MergeQueueEntryRecord {
 /** A minted queue entry id distinct from the harness ULID counter's ids. */
 const MINTED_ENTRY_ID = '01HZ0000000000000000000009';
 
-async function heldMergeEntryHarness(options: { readonly unreadableJournal?: boolean } = {}): Promise<{
+async function heldMergeEntryHarness(options: { readonly throwOnKey?: string } = {}): Promise<{
   harness: Harness;
   enqueueKey: string;
   mintedEntryId: string;
@@ -489,11 +489,14 @@ async function heldMergeEntryHarness(options: { readonly unreadableJournal?: boo
         return { outcome: 'dropped', entries: [], record: parkedMergeQueueEntry(MINTED_ENTRY_ID) };
       },
     };
-    if (options.unreadableJournal === true) {
+    if (options.throwOnKey !== undefined) {
       const real = deps.runJournal;
       deps.runJournal = Object.assign(Object.create(real) as LaneRunJournalAdapter, {
-        listForRun: async () => {
-          throw new Error('journal unreadable');
+        listForKey: async (key: string) => {
+          if (key === options.throwOnKey) {
+            throw new Error('journal unreadable');
+          }
+          return (real.listForKey as (...a: unknown[]) => Promise<unknown>)(key);
         },
       });
     }
@@ -508,11 +511,16 @@ async function heldMergeEntryHarness(options: { readonly unreadableJournal?: boo
 }
 
 describe('AdvanceLaneRunUseCase force stop with a held merge entry', () => {
-  it('force stop with a held merge entry waits and drops nothing when the journal read throws', async () => {
+  it('force stop with a held merge entry waits on merge-train when the journal key read throws', async () => {
+    const built = laneRunMergeEnqueueKey(RUN_ID, 0, HEAD12);
+    expect(built.ok).toBe(true);
+    if (!built.ok) {
+      throw new Error('fixture must build a merge-enqueue key');
+    }
     const { harness, listMergeEntriesCalls, dropMergeEntryCalls } =
-      await heldMergeEntryHarness({ unreadableJournal: true });
+      await heldMergeEntryHarness({ throwOnKey: built.key });
 
-    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'facts-inconsistent' });
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'merge-train' });
 
     expect(listMergeEntriesCalls).toHaveLength(0);
     expect(dropMergeEntryCalls).toHaveLength(0);
