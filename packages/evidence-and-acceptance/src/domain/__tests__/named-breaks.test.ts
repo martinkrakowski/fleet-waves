@@ -124,6 +124,31 @@ describe('parseNamedBreaks', () => {
     expect(parseNamedBreaks(md)).toEqual({ ok: false, reason: 'invalid-json' });
   });
 
+  it('refuses a repeated key at any depth, also when one is written as an escape', () => {
+    const entry = JSON.stringify(spec());
+    const block = (json: string) => `## Named breaks\n\`\`\`named-breaks\n${json}\n\`\`\`\n`;
+    expect(parseNamedBreaks(block(`[${entry}]`))).toEqual({ ok: true, breaks: [spec()] });
+    for (const repeated of ['"find":"return value;"', '"\\u0066ind":"return value;"']) {
+      expect(parseNamedBreaks(block(`[${entry.slice(0, -1)},${repeated}}]`))).toEqual({
+        ok: false,
+        reason: 'invalid-json',
+      });
+    }
+    expect(parseNamedBreaks(block(`[${entry.slice(0, -1)},"extra":{"a":1,"a":1}}]`))).toEqual({
+      ok: false,
+      reason: 'invalid-json',
+    });
+  });
+
+  it('refuses JSON nested past the depth limit', () => {
+    const nested = (levels: number) =>
+      `## Named breaks\n\`\`\`named-breaks\n${'['.repeat(levels)}${']'.repeat(levels)}\n\`\`\`\n`;
+    // Within the limit the text is read, and refused only for what the entry is.
+    expect(parseNamedBreaks(nested(65))).toEqual({ ok: false, reason: 'invalid-entry' });
+    expect(parseNamedBreaks(nested(66))).toEqual({ ok: false, reason: 'invalid-json' });
+    expect(parseNamedBreaks(nested(100_000))).toEqual({ ok: false, reason: 'invalid-json' });
+  });
+
   it('refuses a missing field', () => {
     const bad = { ...spec() } as Record<string, unknown>;
     delete bad.testTitle;
@@ -170,6 +195,31 @@ describe('parseNamedBreaks', () => {
       ok: false,
       reason: 'control-character',
     });
+  });
+
+  it('refuses a backslash anywhere in either path', () => {
+    for (const path of ['pkg\\..\\outside', 'packages/a\\thing', '\\thing']) {
+      for (const bad of [spec({ ownedFile: `${path}.ts` }), spec({ testFile: `${path}.test.ts` })]) {
+        expect(parseNamedBreaks(markdownWith([bad]))).toEqual({ ok: false, reason: 'invalid-path' });
+      }
+    }
+  });
+
+  it('refuses DEL and the C1 controls in every field and accepts their neighbours', () => {
+    const fields = ['ownedFile', 'find', 'replace', 'testFile', 'testTitle'] as const;
+    for (const field of fields) {
+      const withCharacter = (character: string) => spec({ [field]: `a${character}${spec()[field]}` });
+      for (const character of ['\u007f', '\u0080', '\u0085', '\u009f']) {
+        expect(parseNamedBreaks(markdownWith([withCharacter(character)]))).toEqual({
+          ok: false,
+          reason: 'control-character',
+        });
+      }
+      for (const character of ['~', '\u00a0', '\u2028', '\u2029']) {
+        const entry = withCharacter(character);
+        expect(parseNamedBreaks(markdownWith([entry]))).toEqual({ ok: true, breaks: [entry] });
+      }
+    }
   });
 
   it('refuses an owned test file and a testFile that is not a test', () => {
@@ -270,6 +320,17 @@ describe('checkNamedBreakAgainstSource', () => {
     ).toEqual({ ok: false, reason: 'file-not-owned' });
   });
 
+  it('accepts a file under an owned folder and refuses a sibling or a parent segment', () => {
+    const check = (ownedFile: string, owned: string) =>
+      checkNamedBreakAgainstSource(spec({ ownedFile }), [owned], 'return value;').ok;
+    for (const owned of ['packages/a', 'packages/a/', 'packages/a/**']) {
+      expect(check('packages/a/src/thing.ts', owned)).toBe(true);
+      expect(check('packages/ab/thing.ts', owned)).toBe(false);
+      expect(check('packages/a/../b/thing.ts', owned)).toBe(false);
+    }
+    expect(check('packages/a/src/thing.ts', '/')).toBe(false);
+  });
+
   it('never mutates inputs', () => {
     const owned = ['packages/a/src/thing.ts'];
     const input = spec();
@@ -354,6 +415,16 @@ describe('judgeNamedBreak', () => {
         cleanBefore({ status: 'fail', otherTestsFailed: true }),
       ),
     ).toEqual({ verdict: 'inconclusive', reason: 'other-test-failed' });
+  });
+
+  it('reports a run error when the mutated run contradicts itself or is malformed', () => {
+    const runError = { verdict: 'inconclusive', reason: 'run-error' };
+    expect(judgeNamedBreak(cleanBefore(), cleanBefore({ namedTestOutcome: 'failed' }))).toEqual(runError);
+    expect(
+      judgeNamedBreak(cleanBefore(), cleanBefore({ namedTestOutcome: 'failed', otherTestsFailed: true })),
+    ).toEqual(runError);
+    expect(judgeNamedBreak(cleanBefore(), cleanBefore({ status: 'fail' }))).toEqual(runError);
+    expect(judgeNamedBreak(cleanBefore(), null as unknown as NamedBreakRunObservation)).toEqual(runError);
   });
 
   it('never mutates observations', () => {

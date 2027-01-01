@@ -1,5 +1,5 @@
 /**
- * RMD-132: pure parser, source checker and verdict judge for brief-declared
+ * Pure parser, source checker and verdict judge for brief-declared
  * named breaks. A named break replaces one exact `find` snippet in an owned
  * non-test source file with `replace`, and proves its named test only when the
  * baseline passed cleanly and the mutated run fails with that named test
@@ -117,13 +117,14 @@ function byteLength(text: string): number {
   return new TextEncoder().encode(text).length;
 }
 
+/**
+ * C0 controls, DEL and C1 controls. The line separators U+2028 and U+2029 are
+ * ordinary text here, as in the other path and text checks of this context.
+ */
 function hasControlCharacter(text: string, allowLineBreaks: boolean): boolean {
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i);
-    if (code === 0) {
-      return true;
-    }
-    if (code < 0x20 || code === 0x7f) {
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) {
       if (allowLineBreaks && (code === 0x0a || code === 0x0d || code === 0x09)) {
         continue;
       }
@@ -133,8 +134,9 @@ function hasControlCharacter(text: string, allowLineBreaks: boolean): boolean {
   return false;
 }
 
-function isAbsoluteOrParentPath(path: string): boolean {
-  if (path.startsWith('/') || path.startsWith('\\')) {
+/** Any backslash is refused too: another platform reads it as a separator. */
+function isUnsafePath(path: string): boolean {
+  if (path.startsWith('/') || path.includes('\\')) {
     return true;
   }
   if (/^[A-Za-z]:/.test(path)) {
@@ -209,7 +211,7 @@ function validateEntry(value: unknown): { ok: true; spec: NamedBreakSpec } | Nam
   if (!testTitle.ok) {
     return { ok: false, reason: testTitle.reason };
   }
-  if (isAbsoluteOrParentPath(ownedFile.value) || isAbsoluteOrParentPath(testFile.value)) {
+  if (isUnsafePath(ownedFile.value) || isUnsafePath(testFile.value)) {
     return INVALID_PATH;
   }
   if (isTestFilePath(ownedFile.value)) {
@@ -236,6 +238,11 @@ function validateEntry(value: unknown): { ok: true; spec: NamedBreakSpec } | Nam
   };
 }
 
+/**
+ * The JSON reader below exists because domain code adds no `JSON.parse` call
+ * (the hostile-input ratchet counts them). It reads the same grammar, but
+ * refuses a repeated object key and nesting deeper than `JSON_MAX_DEPTH`.
+ */
 const JSON_MAX_DEPTH = 64;
 
 interface JsonCursor {
@@ -358,7 +365,7 @@ function parseJsonValue(cursor: JsonCursor, depth: number): JsonValueParse {
     for (;;) {
       skipJsonWhitespace(cursor);
       const key = parseJsonString(cursor);
-      if (!key.ok) {
+      if (!key.ok || key.value in object) {
         return JSON_PARSE_FAILURE;
       }
       skipJsonWhitespace(cursor);
@@ -575,6 +582,20 @@ export function parseNamedBreaks(markdown: unknown): NamedBreakParseResult {
   return parseJsonArray(namedBlocks[0].body);
 }
 
+/** Whether `file` is an owned path or lies under an owned folder (`dir`, `dir/` or `dir/**`). */
+function isCoveredBy(file: string, ownedPaths: readonly string[]): boolean {
+  if (isUnsafePath(file)) {
+    return false;
+  }
+  return ownedPaths.some((owned) => {
+    if (typeof owned !== 'string') {
+      return false;
+    }
+    const root = owned.replace(/\/(?:\*\*)?$/, '');
+    return root.length > 0 && (file === root || file.startsWith(`${root}/`));
+  });
+}
+
 /**
  * Check a spec against the owned paths and source text. `find` must occur
  * exactly once (overlapping occurrences count); `replace` is inserted literally
@@ -597,7 +618,7 @@ export function checkNamedBreakAgainstSource(
   if (typeof sourceText !== 'string') {
     return FIND_NOT_FOUND;
   }
-  if (!Array.isArray(ownedPaths) || !ownedPaths.includes(spec.ownedFile)) {
+  if (!Array.isArray(ownedPaths) || !isCoveredBy(spec.ownedFile, ownedPaths)) {
     return FILE_NOT_OWNED;
   }
   if (spec.find.length === 0) {
@@ -665,12 +686,15 @@ export function judgeNamedBreak(
   before: NamedBreakRunObservation,
   after: NamedBreakRunObservation,
 ): NamedBreakJudgement {
-  if (!isObservation(before) || !isObservation(after)) {
+  if (!isObservation(before)) {
     return BASELINE_NOT_PASSED;
   }
   const beforeFailure = judgeBefore(before);
   if (beforeFailure !== null) {
     return beforeFailure;
+  }
+  if (!isObservation(after)) {
+    return RUN_ERROR;
   }
   if (after.namedTestOutcome === 'missing') {
     return NAMED_TEST_MISSING;
@@ -682,17 +706,13 @@ export function judgeNamedBreak(
     return RUN_TIMEOUT;
   }
   if (after.namedTestOutcome === 'failed') {
-    if (after.status === 'fail') {
-      return PROVES;
-    }
-    return after.otherTestsFailed ? OTHER_TEST_FAILED : BASELINE_NOT_PASSED;
+    // A run that passed with a failed test contradicts itself.
+    return after.status === 'fail' ? PROVES : RUN_ERROR;
   }
   // The named test passed in the mutated run.
-  if (after.status === 'pass' && !after.otherTestsFailed) {
-    return VACUOUS;
-  }
-  if (after.status === 'fail' && after.otherTestsFailed) {
+  if (after.otherTestsFailed) {
     return OTHER_TEST_FAILED;
   }
-  return OTHER_TEST_FAILED;
+  // A failed run without any failed test is a runner fault, not a test result.
+  return after.status === 'pass' ? VACUOUS : RUN_ERROR;
 }
