@@ -100,6 +100,7 @@ export * from "./GhLandPullRequestMetaReadAdapter.adapter.js";
 export * from "./GhMergeVetoStateAdapter.adapter.js";
 export * from "./GhReviewThreadHelperAdapter.adapter.js";
 export * from "./GitClonePinning.helper.js";
+export * from "./GitMirrorMainHistoryAdapter.adapter.js";
 export * from "./GitMirrorPatchIdentityAdapter.adapter.js";
 export * from "./GitMirrorReceiptCarryEvidenceAdapter.adapter.js";
 export * from "./HeldWorkOrderRepositoryAdapter.adapter.js";
