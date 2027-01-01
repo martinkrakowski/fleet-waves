@@ -71,6 +71,18 @@ export function pinnedLocalGitArgv(repoOrWorktreePath: string, gitArgs: readonly
 }
 
 /**
+ * One local git call pinned, in a bare repository: `--git-dir=.` names the
+ * folder's own repository, which git with `safe.bareRepository=explicit` uses
+ * only when the call names it.
+ */
+export function pinnedGitFolderArgv(gitFolder: string, gitArgs: readonly string[]): string[] {
+  return [
+    'env', ...CLONE_LOCAL_GIT_ENV_VARS, ...AS_RECORDED_GIT_ENV_VARS,
+    'git', '-C', gitFolder, ...CLONE_GIT_CONFIG_PINS, '--git-dir=.', ...gitArgs,
+  ];
+}
+
+/**
  * One git call that reaches the remote, pinned. A `push` runs the fixed
  * receive-pack, no hooks, no submodule recursion, no tags pushed along and no signed push; the caller passes the
  * literal remote `origin` and one refspec as the trailing arguments.

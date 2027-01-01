@@ -30,6 +30,7 @@ import type {
   ConductorOrchestratorTickTool,
   ConductorPolicy,
   ConductorReviewFixRoundsPolicy,
+  ConductorWatchLogsPolicy,
   ConductorWorkOrdersPolicy,
   ConductorPremergeMode,
   ConductorLaneRepository,
@@ -153,6 +154,7 @@ import {
   CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_ENTRY_KEYS,
   CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_KEYS,
   CONDUCTOR_REVIEW_FIX_ROUNDS_KEYS,
+  CONDUCTOR_WATCH_LOGS_KEYS,
   CONDUCTOR_WORK_ORDERS_KEYS,
   DISPATCH_POLICY_KEYS,
   UNIT_SIZE_KEYS,
@@ -3900,6 +3902,7 @@ function parseConductorPolicy(
   refuseUnsafeLaneArchive(reaper, hosts, errors);
   const reviewFixRounds = parseConductorReviewFixRounds(value, errors);
   const workOrders = parseConductorWorkOrders(value, errors);
+  const watchLogs = parseConductorWatchLogs(value, errors);
   const autoStart = parseConductorAutoStart(value, errors);
   if (errors.length !== before || enabled === undefined) {
     return undefined;
@@ -3930,6 +3933,7 @@ function parseConductorPolicy(
     ...(reaper !== undefined ? { reaper } : {}),
     ...(reviewFixRounds !== undefined ? { reviewFixRounds } : {}),
     ...(workOrders !== undefined ? { workOrders } : {}),
+    ...(watchLogs !== undefined ? { watchLogs } : {}),
     ...(autoStart !== undefined ? { autoStart } : {}),
   };
 }
@@ -3968,6 +3972,24 @@ function parseConductorWorkOrders(conductor: JsonObject, errors: string[]): Cond
     errors,
   );
   return approvedTtlMinutes === undefined ? {} : { approvedTtlMinutes };
+}
+
+function parseConductorWatchLogs(conductor: JsonObject, errors: string[]): ConductorWatchLogsPolicy | undefined {
+  if (!Object.hasOwn(conductor, 'watchLogs')) {
+    return undefined;
+  }
+  const path = 'policy.conductor.watchLogs';
+  const value = conductor.watchLogs;
+  if (!isJsonObject(value)) {
+    errors.push(`${path}: must be an object`);
+    return undefined;
+  }
+  collectUnknownKeys(value, CONDUCTOR_WATCH_LOGS_KEYS, path, errors);
+  if (!Object.hasOwn(value, 'enabled')) {
+    return {};
+  }
+  const enabled = readRequiredBoolean(value, 'enabled', `${path}.enabled`, errors);
+  return enabled === undefined ? {} : { enabled };
 }
 
 function parseConductorAutoStart(conductor: JsonObject, errors: string[]): ConductorAutoStartPolicy | undefined {
@@ -4583,6 +4605,16 @@ function parseMergeDaemonPolicy(
   if (Object.hasOwn(value, 'chainRefresh') && value.chainRefresh !== 'shadow' && value.chainRefresh !== 'off') {
     warnings.push('policy.daemon.chainRefresh: chain-refresh-mode-invalid');
   }
+  // A `settleMergeQueue` other than `off` or `live` is a warning, never an error: the file still
+  // parses and the raw value round-trips so the operator sees and fixes their own text. The
+  // warning names the key and the reason code only, never the value.
+  if (
+    Object.hasOwn(value, 'settleMergeQueue') &&
+    value.settleMergeQueue !== 'off' &&
+    value.settleMergeQueue !== 'live'
+  ) {
+    warnings.push('policy.daemon.settleMergeQueue: settle-merge-queue-mode-invalid');
+  }
   if (
     errors.length === before &&
     (budgetSeconds ?? DEFAULT_MERGE_DAEMON_POLICY.budgetSeconds) >=
@@ -4605,6 +4637,9 @@ function parseMergeDaemonPolicy(
       : {}),
     ...(Object.hasOwn(value, 'chainRefresh')
       ? { chainRefresh: value.chainRefresh as MergeDaemonSection['chainRefresh'] }
+      : {}),
+    ...(Object.hasOwn(value, 'settleMergeQueue')
+      ? { settleMergeQueue: value.settleMergeQueue as MergeDaemonSection['settleMergeQueue'] }
       : {}),
   };
 }

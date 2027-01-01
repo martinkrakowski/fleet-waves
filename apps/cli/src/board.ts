@@ -5,20 +5,27 @@
  * calls a forge: stored forge observations reach the board through the
  * read-only observation store. Every source that could not be read is named,
  * and any source not read for a reason other than `not-configured` exits 1.
+ * `board lane --tree` derives the lane's transitive waits-for tree with the
+ * pure `deriveLaneWaits` of `@fleet/work-execution` and prints it indented.
  */
 
 import { resolveBoardPolicy } from '@fleet/installation';
 import {
   BOARD_COLUMNS,
   WORK_BOARD_SCHEMA_VERSION,
+  deriveLaneWaits,
   isPlainText,
   isZonedIsoDateTime,
   type BoardColumn,
   type BoardLaneCard,
   type BoardOwnerEntry,
+  type LaneGlance,
+  type LaneWaitsView,
   type ReadWorkBoardPort,
   type SourceReading,
   type WaitGuard,
+  type WaitNode,
+  type WaitNodeStop,
   type WorkBoard,
 } from '@fleet/work-execution';
 
@@ -27,12 +34,13 @@ import type { CliIo } from './index.js';
 import { CliUsageError } from './commands/payload.js';
 
 const BOARD_HELP = `Usage: fleet-v2 board [--project <id>] [--column done|in-flight|queued|waiting] [--plan <id>] [--package <name>] [--tier 0|1|2] [--since <iso>] [--json]
-       fleet-v2 board lane <ref> [--json]
+       fleet-v2 board lane <ref> [--tree] [--json]
 
 The read-only work board: one line per source reading, then the four columns
 (Done, Waiting, In flight, Queued). Stored forge observations are printed with
 the other sources; the command writes nothing and never calls a forge.
-'board lane' prints one lane card with its waits-on lines.
+'board lane' prints one lane card with its waits-on lines; with --tree it
+prints the lane's transitive waits-for tree as well.
 
   --project <id>    only this project's board
   --column <name>   only lanes in done, in-flight, queued or waiting
@@ -41,6 +49,7 @@ the other sources; the command writes nothing and never calls a forge.
   --tier <n>        only lanes of tier 0, 1 or 2
   --since <iso>     show Done merges at or after this zoned ISO instant
   --json            print one JSON line
+  --tree            with 'board lane', print the transitive waits-for tree
   lane <ref>        one lane by full key, wo:<id>, unique label or plan/label
 
 Exit codes: 0 read, 1 refused, unknown lane or a source not read, 2 usage error.`;
@@ -74,6 +83,7 @@ function checkedValue(name: string, raw: string | undefined): string {
 interface DecodedArguments {
   readonly help: boolean;
   readonly json: boolean;
+  readonly tree: boolean;
   readonly values: ReadonlyMap<string, string>;
 }
 
@@ -91,6 +101,11 @@ function decodeArguments(argv: readonly string[], command: 'board' | 'lane'): De
       continue;
     }
     if (command === 'lane') {
+      if (token === '--tree') {
+        if (switches.has(token)) usageError(`${token} is given twice`);
+        switches.add(token);
+        continue;
+      }
       if (token.startsWith('-') || values.has(LANE_REF)) usageError('unknown option or extra argument');
       values.set(LANE_REF, checkedValue(LANE_REF, token));
       continue;
@@ -105,6 +120,7 @@ function decodeArguments(argv: readonly string[], command: 'board' | 'lane'): De
   return {
     help: switches.has('--help') || switches.has('-h'),
     json: switches.has('--json'),
+    tree: switches.has('--tree'),
     values,
   };
 }
@@ -214,6 +230,57 @@ function laneText(card: BoardLaneCard, sources: readonly SourceReading[]): strin
       ? ['  waits on: none']
       : [`  waits on (${card.waitsOn.length}):`, ...card.waitsOn.map(guardLine)];
   return [cardLine(card), ...waits, ...sources.filter(isUnread).map(sourceLine)].join('\n');
+}
+
+// --- The transitive waits-for tree of `board lane --tree` --------------------
+
+const TREE_STOP_MARKS: Readonly<Record<WaitNodeStop, string>> = {
+  expanded: '',
+  leaf: '  [leaf]',
+  deduplicated: '  [deduplicated]',
+  cycle: '  [cycle]',
+  cap: '  [cap]',
+};
+
+function glanceLine(lane: LaneGlance): string {
+  const column = lane.column === 'in-flight' ? 'in flight' : lane.column;
+  const step = lane.step === undefined ? '' : `, ${printable(lane.step)}`;
+  return `${printable(lane.label)} (${printable(column)}${step})`;
+}
+
+/** One edge of the tree: the guard, the lane it points at when it names one, and its stop mark. */
+function treeGuardLine(guard: WaitGuard, stop: WaitNodeStop): string {
+  const beside = guard.unreadBeside.length === 0 ? [] : [`not read beside: ${printableList(guard.unreadBeside)}`];
+  const subject = guard.subject.kind === 'lane' ? [`-> ${glanceLine(guard.subject.lane)}`] : [];
+  return `${[printable(guard.reason), printable(guard.state), printable(guard.clearedByText), ...beside, ...subject].join('  ')}${TREE_STOP_MARKS[stop]}`;
+}
+
+/** Indented walk of the waits-for tree; every text field passes through `printable`. */
+function treeLines(node: WaitNode, indent: string, lines: string[]): void {
+  lines.push(`${indent}${glanceLine(node.lane)}`);
+  for (const child of node.children) {
+    lines.push(`${indent}  ${treeGuardLine(child.guard, child.stop)}`);
+    if (child.node !== null) treeLines(child.node, `${indent}    `, lines);
+  }
+}
+
+/** One card with its verdict line, its waits-for tree, its unblocks and its unread sources. */
+function laneWaitsText(view: LaneWaitsView, sources: readonly SourceReading[]): string {
+  const lines: string[] = [cardLine(view.card)];
+  if (view.waits === null) {
+    lines.push(`  waits on: none (${printable(view.noWaits ?? '-')})`);
+  } else {
+    lines.push(`  waits-for verdict: ${printable(view.waits.verdict)}`);
+    if (view.waits.truncated.nodeCap) lines.push('  waits-for tree truncated at the node cap');
+    lines.push('  waits-for tree:');
+    treeLines(view.waits.tree, '    ', lines);
+  }
+  if (view.unblocks.length > 0) {
+    lines.push(`  unblocks (${view.unblocks.length}):`);
+    for (const lane of view.unblocks) lines.push(`    ${glanceLine(lane)}`);
+  }
+  lines.push(...sources.filter(isUnread).map(sourceLine));
+  return lines.join('\n');
 }
 
 const ownerKey = (entry: { readonly origin: string; readonly id: string }): string =>
@@ -476,6 +543,10 @@ const LANE_AMBIGUOUS = {
   code: 'lane-ambiguous',
   reason: 'the lane reference matches more than one lane',
 } as const;
+const TREE_UNREADABLE = {
+  code: 'lane-waits-unreadable',
+  reason: 'the waits-for tree could not be derived',
+} as const;
 
 /** The lanes of the first reading of `ref` that matches any: the full key, `wo:<id>`, a label, `plan/label`. */
 function lanesNamed(lanes: readonly BoardLaneCard[], ref: string): readonly BoardLaneCard[] {
@@ -493,7 +564,7 @@ function lanesNamed(lanes: readonly BoardLaneCard[], ref: string): readonly Boar
 }
 
 async function printLane(
-  { json, values }: DecodedArguments,
+  { json, tree, values }: DecodedArguments,
   io: CliIo,
   openRuntime: () => FleetCliRuntime | null,
 ): Promise<number> {
@@ -507,7 +578,18 @@ async function printLane(
   const [card, ...others] = lanesNamed(lanes, ref);
   if (card === undefined) return printRefusal(LANE_NOT_FOUND, json, io);
   if (others.length > 0) return printRefusal(LANE_AMBIGUOUS, json, io);
-  const text = json ? JSON.stringify({ outcome: 'read', card, readAtIso, sources }) : laneText(card, sources);
+  let text: string;
+  if (tree) {
+    const view = deriveLaneWaits(read.board, card.ref);
+    if (!view.ok) {
+      return printRefusal(view.reason === 'lane-not-on-board' ? LANE_NOT_FOUND : TREE_UNREADABLE, json, io);
+    }
+    text = json
+      ? JSON.stringify({ outcome: 'read', card, waits: view.waits, noWaits: view.noWaits, unblocks: view.unblocks, readAtIso, sources })
+      : laneWaitsText(view, sources);
+  } else {
+    text = json ? JSON.stringify({ outcome: 'read', card, readAtIso, sources }) : laneText(card, sources);
+  }
   io.stdout(`${text}\n`);
   return exitCodeOf(read.board);
 }

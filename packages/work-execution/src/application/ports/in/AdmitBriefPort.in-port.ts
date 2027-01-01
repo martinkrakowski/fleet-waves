@@ -13,6 +13,8 @@ export interface AdmitBriefRequest {
   /** Absent compares `notes` with itself; an empty string is refused. */
   readonly candidateNotes?: string;
   readonly batchIds: readonly string[];
+  /** Whether the unit's project is gated by the platform's own CI gate; absent means `false`, never guessed. */
+  readonly platformGate?: boolean;
 }
 
 export type AdmitBriefOutcome = 'ready' | 'blocked' | 'unknown';
@@ -31,8 +33,9 @@ export interface AdmitBriefResult {
    * owned module that the brief does not own, `test-reference-check-unreadable`,
    * `real-command-not-tested: <path>` for an owned source file that starts this repository's own program while no
    * required test title names a run of it, `real-command-check-unreadable: <path>` when such a file could not be
-   * read, `work-on-base: all <n> required test titles exist`, `work-on-base: merged as <order>`, or
-   * `work-on-base-check-unreadable`.
+   * read, `work-on-base: all <n> required test titles exist`, `work-on-base: merged as <order>`,
+   * `work-on-base-check-unreadable`, `measured-rule: <rule>` or `measured-rule: <rule>: <subject>` for a measured
+   * brief rule, or `measured-rules-check-unreadable`.
    */
   readonly warnings?: readonly string[];
 }

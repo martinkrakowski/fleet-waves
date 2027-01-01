@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { withFileLock } from './file-store.js';
 import { emptyTelemetryDispositionRecord } from '../../domain/run-telemetry-dispositions.js';
@@ -307,21 +307,27 @@ describe('TelemetryDispositionAdapter file mode details', () => {
     const acquired = new Promise<void>((resolve) => {
       resolveAcquired = resolve;
     });
-    const release = new Promise<void>((resolve) => {
-      void withFileLock(`${file}.lock`, () => {
-        resolveAcquired?.();
-        return new Promise((r) => setTimeout(r, 1500));
-      }).then(() => resolve());
+    let releaseLock: (() => void) | undefined;
+    const released = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    const holding = withFileLock(`${file}.lock`, () => {
+      resolveAcquired?.();
+      return released;
     });
     await acquired;
-    const started = Date.now();
+    const timers = vi.spyOn(globalThis, 'setTimeout');
     const busy = new TelemetryDispositionAdapter({ stateDir: tempDir, lockTimeoutMs: 200 });
     expect(await busy.write(pendingWrite(TRACE_A, spanId(SPAN_PREFIX_A, 1)))).toEqual({
       outcome: 'skipped',
       reason: 'lock-busy',
     });
-    expect(Date.now() - started).toBeLessThan(1000);
-    await release;
+    // The pauses it asks for, so a slow machine cannot lengthen them; the default budget would ask for 500 ms.
+    const waitedMs = timers.mock.calls.reduce((sum, [, ms]) => sum + (ms ?? 0), 0);
+    timers.mockRestore();
+    expect(waitedMs).toBeLessThanOrEqual(250);
+    releaseLock?.();
+    await holding;
 
     expect(await fs.readFile(file, 'utf8')).toBe(before);
   });
