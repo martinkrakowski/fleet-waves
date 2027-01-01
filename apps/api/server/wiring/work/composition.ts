@@ -30,6 +30,9 @@ import {
   ConductorHaltAdapter,
   ConductorDriverLeaseAdapter,
   ConductorPassTraceAdapter,
+  KillallHaltMarkerAdapter,
+  KillallStopAgentUnavailableAdapter,
+  KillallTrainPauseAdapter,
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
   LaneDiffCheckAdapter,
@@ -78,7 +81,17 @@ import {
   type RequestLaneRunStopPort,
   type StopAttemptRequest,
   AuthorityEventJournalAdapter,
+  authorityEventForStop,
+  killallStopReportConfirmed,
+  readKillallStopReportRecord,
   type AuthorityEventSinkPort,
+  type ConductorHaltRecord,
+  type KillallHaltMarkerPort,
+  type KillallStopAgentPort,
+  type KillallStopAgentResult,
+  type KillallStopReportRecord,
+  type KillallTrainPausePort,
+  type KillallTrainPauseStoreRecord,
   worktreeHostNameOf,
 } from "@fleet/work-execution";
 import type {
@@ -159,6 +172,31 @@ export type AttemptImplementerSeatResolver = (
   attemptId: string,
 ) => Promise<ImplementerSeatResolution>;
 
+/** Why a completed halt could not confirm that every lane stopped. */
+export type KillallUnconfirmedReason =
+  | "unavailable"
+  | "timeout"
+  | "transport-error"
+  | "report-unreadable"
+  | "halted-at-mismatch"
+  | "not-confirmed";
+
+/** The completed halt answer carried by POST /v1/killall. */
+export interface KillallHaltResult {
+  readonly marker: "halted";
+  readonly train: KillallTrainPauseStoreRecord;
+  readonly report: KillallStopReportRecord | null;
+  readonly confirmed: boolean;
+  readonly unconfirmedReason: KillallUnconfirmedReason | null;
+  /** Present only when the authority event could not be recorded. */
+  readonly auditGap?: true;
+}
+
+/** The halt boundary exposed by the API composition. */
+export interface KillallHalt {
+  halt(): Promise<KillallHaltResult>;
+}
+
 export interface WorkComposition {
   /** The parsed installation the composition was configured with, if any. */
   readonly installation?: FleetInstallation;
@@ -210,6 +248,13 @@ export interface WorkComposition {
   };
   // POST /v1/runs/halt: the durable conductor halt marker write (A-C)
   setConductorHalt: Pick<ConductorHaltPort, "set">;
+  /** POST /v1/killall: the durable marker, train pause, stop agent and report. */
+  killall: KillallHalt;
+  /**
+   * Throttles killall requests independently of the four shared run-control
+   * slots, so a halt never waits behind another run-control action.
+   */
+  killallLimiter: ProbeLimiter;
   // POST /v1/runs/:id/stop: the keyed run-journal stop intent write (A-C)
   requestLaneRunStop: RequestLaneRunStopPort;
   /**
@@ -284,6 +329,11 @@ export interface WorkCompositionOptions {
   readonly runnerRemoteHost?: string;
   /** SSH host alias holding the worktree when it is not on this host. */
   readonly worktreeSshHost?: string;
+  /**
+   * The stop-agent port used by POST /v1/killall. The runtime supplies none
+   * until the live stop agent exists; tests can inject a fake.
+   */
+  readonly killallStopAgent?: KillallStopAgentPort;
 }
 
 export interface ResolvedWorkRunnerSettings {
@@ -435,6 +485,174 @@ const API_STOP_AUTHORITY_CONTEXT: StopAuthorityEventContext = {
   organizationId: null,
 };
 
+/** The fixed store failures the killall route may name. */
+export type KillallStoreFailureReason =
+  | "killall-marker-unavailable"
+  | "killall-pause-unavailable";
+
+/**
+ * A named killall store failure. Its message is the fixed reason, never the
+ * underlying filesystem or adapter message.
+ */
+export class KillallStoreError extends Error {
+  constructor(readonly reason: KillallStoreFailureReason) {
+    super(reason);
+    this.name = "KillallStoreError";
+  }
+}
+
+/** Writes the marker first and turns every storage failure into a named refusal. */
+async function writeKillallHaltMarker(
+  marker: KillallHaltMarkerPort,
+): Promise<ConductorHaltRecord> {
+  try {
+    const result = await marker.set({ halted: true, nowIso: new Date().toISOString() });
+    if (result.outcome === "refused") {
+      throw new KillallStoreError("killall-marker-unavailable");
+    }
+    return result.record;
+  } catch (error: unknown) {
+    if (error instanceof KillallStoreError) {
+      throw error;
+    }
+    throw new KillallStoreError("killall-marker-unavailable");
+  }
+}
+
+/** Writes the train pause after the marker and names every storage failure. */
+async function writeKillallTrainPause(
+  trainPause: KillallTrainPausePort,
+): Promise<KillallTrainPauseStoreRecord> {
+  try {
+    const result = await trainPause.set({ paused: true, nowIso: new Date().toISOString() });
+    if (result.outcome === "refused") {
+      throw new KillallStoreError("killall-pause-unavailable");
+    }
+    return result.record;
+  } catch (error: unknown) {
+    if (error instanceof KillallStoreError) {
+      throw error;
+    }
+    throw new KillallStoreError("killall-pause-unavailable");
+  }
+}
+
+/**
+ * Records the stop authority event after the marker is set. A refused or
+ * thrown audit write never stops the halt; it reports an audit gap instead.
+ */
+async function recordKillallAuthorityEvent(
+  sink: AuthorityEventSinkPort,
+  haltedAtIso: string,
+): Promise<boolean> {
+  try {
+    const mapped = authorityEventForStop({
+      eventId: `stop-killall/${haltedAtIso}`,
+      actor: API_STOP_AUTHORITY_CONTEXT.actor,
+      organizationId: API_STOP_AUTHORITY_CONTEXT.organizationId,
+      atIso: haltedAtIso,
+    });
+    if (!mapped.ok) {
+      return true;
+    }
+    const recorded = await sink.record(mapped.event);
+    return recorded.outcome === "refused";
+  } catch {
+    return true;
+  }
+}
+
+/** The command's own unconfirmed report when the stop agent did not answer. */
+function unconfirmedKillallReport(haltedAtIso: string): KillallStopReportRecord {
+  return {
+    version: 1,
+    haltedAtIso,
+    marker: "halted",
+    cleanSweeps: 0,
+    lanes: [],
+    train: { paused: true, acknowledged: false, unconfirmedReason: "sweep-unreachable" },
+  };
+}
+
+/** A thrown stop-agent call is a transport error, never a confirmation. */
+async function callKillallStopAgent(
+  stopAgent: KillallStopAgentPort,
+  haltedAtIso: string,
+): Promise<KillallStopAgentResult> {
+  try {
+    return await stopAgent.stop({ haltedAtIso });
+  } catch {
+    return { ok: false, reason: "transport-error" };
+  }
+}
+
+interface KillallHaltDependencies {
+  readonly stateDir: string;
+  readonly stopAgent: KillallStopAgentPort;
+  readonly auditSink: AuthorityEventSinkPort;
+}
+
+/**
+ * The API killall flow: marker, train pause, stop agent, then the validated
+ * report. The marker time is the stop agent's halt identity and the audit
+ * event's idempotency key, so a repeated request keeps the first halt time.
+ */
+function createKillallHalt(deps: KillallHaltDependencies): KillallHalt {
+  const marker = new KillallHaltMarkerAdapter({ stateDir: deps.stateDir });
+  const trainPause = new KillallTrainPauseAdapter({ stateDir: deps.stateDir });
+  return {
+    halt: async (): Promise<KillallHaltResult> => {
+      const markerRecord = await writeKillallHaltMarker(marker);
+      const auditGap = await recordKillallAuthorityEvent(deps.auditSink, markerRecord.changedAtIso);
+      const train = await writeKillallTrainPause(trainPause);
+      const agent = await callKillallStopAgent(deps.stopAgent, markerRecord.changedAtIso);
+      if (!agent.ok) {
+        return {
+          marker: "halted",
+          train,
+          report: unconfirmedKillallReport(markerRecord.changedAtIso),
+          confirmed: false,
+          unconfirmedReason: agent.reason,
+          ...(auditGap ? { auditGap: true } : {}),
+        };
+      }
+      const read = readKillallStopReportRecord(agent.payload);
+      if (!read.ok) {
+        return {
+          marker: "halted",
+          train,
+          report: null,
+          confirmed: false,
+          unconfirmedReason: "report-unreadable",
+          ...(auditGap ? { auditGap: true } : {}),
+        };
+      }
+      const haltedAtMismatch = read.record.haltedAtIso !== markerRecord.changedAtIso;
+      const confirmed =
+        !haltedAtMismatch && killallStopReportConfirmed(read.record, markerRecord.changedAtIso);
+      let unconfirmedReason: KillallUnconfirmedReason | null = null;
+      if (!confirmed) {
+        unconfirmedReason = haltedAtMismatch ? "halted-at-mismatch" : "not-confirmed";
+      }
+      return {
+        marker: "halted",
+        train,
+        report: read.record,
+        confirmed,
+        unconfirmedReason,
+        ...(auditGap ? { auditGap: true } : {}),
+      };
+    },
+  };
+}
+
+/** The in-memory composition has no durable killall state and must refuse. */
+function unavailableKillallHalt(): KillallHalt {
+  return {
+    halt: () => Promise.reject(new Error("Not implemented: KillallHalt")),
+  };
+}
+
 /**
  * One board pass's run-journal map. The board reads the journal once per
  * pass, so the map belongs to the pass that read it: two concurrent passes
@@ -569,6 +787,8 @@ function unconfiguredWorkComposition(): WorkComposition {
         return Promise.reject(new Error("Not implemented: ConductorHaltPort"));
       },
     },
+    killall: unavailableKillallHalt(),
+    killallLimiter: new ProbeLimiter(1),
     requestLaneRunStop: new RequestLaneRunStopUseCase(),
     runControlLimiter: new ProbeLimiter(4),
     collectAttemptArtifacts: new CollectAttemptArtifactsUseCase(),
@@ -1043,6 +1263,18 @@ export function createConfiguredWorkComposition(
     forgeObservations: () => readOnlyForgeObservationRepo.listObservations(),
   };
 
+  // The killall marker, train pause and authority journal share the durable
+  // state directory. Without one, the halt stays unimplemented rather than
+  // writing a disposable in-memory halt.
+  const killall = hasDurableStateDir
+    ? createKillallHalt({
+        stateDir: stateDir as string,
+        stopAgent:
+          options?.killallStopAgent ?? new KillallStopAgentUnavailableAdapter(),
+        auditSink: new AuthorityEventJournalAdapter({ stateDir: stateDir as string }),
+      })
+    : unavailableKillallHalt();
+
   return {
     installation: options?.installation,
     ...(runnerHost !== undefined ? { runnerHost } : {}),
@@ -1278,6 +1510,8 @@ export function createConfiguredWorkComposition(
             API_STOP_AUTHORITY_CONTEXT,
           ),
         }),
+    killall,
+    killallLimiter: new ProbeLimiter(1),
     runControlLimiter: new ProbeLimiter(4),
     collectAttemptArtifacts: new CollectAttemptArtifactsUseCase({
       attemptRepo,
