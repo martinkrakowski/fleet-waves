@@ -539,6 +539,21 @@ async function writeKillallTrainPause(
 }
 
 /**
+ * Re-reads the marker after the stop agent answers. The report's halt time
+ * identifies the marker record, but an owner lift can clear that record while
+ * the agent is running. A clear marker, or a failed read, cannot confirm the
+ * halt; an unreadable marker remains a fail-closed halt.
+ */
+async function killallMarkerStillHalted(marker: KillallHaltMarkerPort): Promise<boolean> {
+  try {
+    const current = await marker.read();
+    return current.state === "halted" || current.state === "unreadable";
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Records the stop authority event after the marker is set. A refused or
  * thrown audit write never stops the halt; it reports an audit gap instead.
  */
@@ -694,8 +709,9 @@ function createKillallHalt(deps: KillallHaltDependencies): KillallHalt {
         };
       }
       const haltedAtMismatch = read.record.haltedAtIso !== markerRecord.changedAtIso;
-      const confirmed =
+      const reportConfirmed =
         !haltedAtMismatch && killallStopReportConfirmed(read.record, markerRecord.changedAtIso);
+      const confirmed = reportConfirmed && (await killallMarkerStillHalted(marker));
       let unconfirmedReason: KillallUnconfirmedReason | null = null;
       if (!confirmed) {
         unconfirmedReason = haltedAtMismatch ? "halted-at-mismatch" : "not-confirmed";

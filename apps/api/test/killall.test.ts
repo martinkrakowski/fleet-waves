@@ -17,9 +17,10 @@ import {
   type EventHandler,
 } from "h3";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import type {
-  KillallStopAgentPort,
-  KillallStopAgentResult,
+import {
+  KillallHaltMarkerAdapter,
+  type KillallStopAgentPort,
+  type KillallStopAgentResult,
 } from "@fleet/work-execution";
 import securityMiddleware from "../server/middleware/security.js";
 import { MAX_JSON_BODY_BYTES } from "../server/wiring/http-input.js";
@@ -564,6 +565,36 @@ describe("POST /v1/killall", () => {
     expect(mismatched.confirmed).toBe(false);
     expect(mismatched.unconfirmedReason).toBe("halted-at-mismatch");
     expect(mismatched.report?.haltedAtIso).toBe("2026-12-31T00:00:01.000Z");
+  });
+
+  it("does not confirm after the halt marker is lifted while the stop agent runs", async () => {
+    const started = deferred();
+    const release = deferred();
+    const agent = recordingAgent(async (request) => {
+      started.resolve();
+      await release.promise;
+      return { ok: true, payload: validReport(request.haltedAtIso) };
+    });
+    configureAgent(agent.port);
+
+    const responsePromise = postJson({});
+    await started.promise;
+
+    const marker = new KillallHaltMarkerAdapter({ stateDir: tempDir });
+    const lift = await marker.set({
+      halted: false,
+      nowIso: "2026-12-31T00:00:01.000Z",
+    });
+    expect(lift.outcome).toBe("changed");
+
+    release.resolve();
+    const response = await responsePromise;
+    expect(response.status).toBe(200);
+    expect(resultOf(await envelopeOf(response))).toMatchObject({
+      confirmed: false,
+      unconfirmedReason: "not-confirmed",
+    });
+    expect((await marker.read()).state).toBe("clear");
   });
 
   it("answers a second concurrent killall as busy while the first runs", async () => {
