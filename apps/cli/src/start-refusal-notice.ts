@@ -20,12 +20,14 @@ const ACTOR = 'conductor';
 
 /**
  * A path from the root of a host, in every form a refusal reason can carry it: `/srv/lanes/one` at the start of the
- * reason or after a delimiter, `~/work/x` from the home folder, `[/etc/hosts]` in brackets and `file:///home/op/x` as
- * a file address. The tilde belongs to the path and not to the delimiter, so `a~/b` names no path of a host; a path
- * inside the repository (`packages/a/b.ts`) and a web address (`https://example.com/a`) name none either, and a
- * notice keeps them.
+ * reason or after a delimiter, `//runner-a/private` with a second slash, `~/work/x` from the home folder,
+ * `[/etc/hosts]` in brackets and `file:///home/op/x` as a file address. The tilde belongs to the path and not to the
+ * delimiter, so `a~/b` names no path of a host; a path inside the repository (`packages/a/b.ts`) and a web address
+ * (`https://example.com/a`) name none either, and a notice keeps them. The second slash of a web address follows the
+ * name of its scheme (`https:`), so it names no path of a host either.
  */
-const ABSOLUTE_PATH = /(?:^|[\s"'`(=:,[\]])(?:~?\/[^\s/])|file:\/\/\/?[^\s]/iu;
+const ABSOLUTE_PATH =
+  /(?:^|[\s"'`(=:,[\]])(?:~?\/[^\s/])|(?:^|[\s"'`(=:,[\]])(?<![\w.-]:)\/\/[^\s/]|file:\/\/\/?[^\s]/iu;
 
 const summaryOf = (reason: string): string =>
   `The start of this work order was refused for its brief: ${reason}. The same brief is refused again: start it with a corrected brief, or close the work order.`;

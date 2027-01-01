@@ -140,6 +140,10 @@ describe('noteStartRefusal', () => {
     expect(await note('wo-absolute', { expectedArtifacts: ['/etc/a'] }, incomplete('brief-rejected: a detail'))).toBe('done');
     expect(await shown('wo-absolute')).toContain('open: The start of this work order was refused for its brief: brief-rejected. ');
     expect(await shown('wo-absolute')).not.toContain('/etc/a');
+    await raise('wo-double-slash', 'proj-1');
+    expect(await note('wo-double-slash', { expectedArtifacts: ['//runner-a/private'] }, incomplete('brief-rejected: a detail'))).toBe('done');
+    expect(await shown('wo-double-slash')).toContain('open: The start of this work order was refused for its brief: brief-rejected. ');
+    expect(await shown('wo-double-slash')).not.toContain('//runner-a/private');
   });
 
   it('names only the code for a file address, a path in brackets and a path from the home folder', async () => {
