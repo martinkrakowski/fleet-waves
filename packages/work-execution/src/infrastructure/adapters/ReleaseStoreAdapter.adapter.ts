@@ -26,6 +26,8 @@ import { randomBytes } from 'node:crypto';
 
 import type {
   ReleaseBuildRecord,
+  ReleaseCurrentChange,
+  ReleaseCurrentChangesResult,
   ReleaseDriverBinding,
   ReleaseLastCurrentOpResult,
   ReleaseFileFact,
@@ -42,6 +44,7 @@ import type {
 } from '../../application/ports/out/ReleaseStorePort.out-port.js';
 import { parseIsoInstantMs } from '@fleet/shared';
 
+import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
 import { isCalendarDateTime, readExactPlainRecord } from '../../domain/plain-record-reads.js';
 import { FileLockTimeoutError, withFileLock } from './file-store.js';
 import { runWithinDeadline } from './OrchestratorModelDeadline.helper.js';
@@ -92,6 +95,16 @@ const DIRECTORY_SYNC_UNSUPPORTED: ReadonlySet<string> = new Set(['EINVAL', 'ENOT
  */
 const CURRENT_OP_NAME = 'current-op.json';
 const CURRENT_OP_KEYS = ['version', 'sha', 'opId'] as const;
+/** No release writes these keys; any other unknown key may come from a newer release and is accepted. */
+const RESERVED_KEYS = ['__proto__', 'constructor', 'prototype'] as const;
+/** The operation files that stand for a change of `current`: finished or open, never an install. */
+const CHANGE_NAME_PATTERN = /^(?:swap|rollback)-.*\.(?:done|intent)$/s;
+/** More names than this in the operations folder are not judged. */
+const MAX_OP_NAMES = 20_000;
+/** Operation files read at the same time. */
+const CHANGE_READ_BATCH = 32;
+/** A finish may lie this far before the start: two clocks of one host, never more. */
+const CHANGE_CLOCK_SLACK_MS = 1_000;
 const OP_ID_PATTERN = /^[0-9a-f]{32}$/;
 /** A claim older than this is a crashed run's; the longest build budget is well inside it. */
 const CLAIM_STALE_MS = 2 * 60 * 60 * 1000;
@@ -741,6 +754,19 @@ export class ReleaseStoreAdapter implements ReleaseStorePort {
     return { outcome: 'cleaned', removed, findings };
   }
 
+  async listCurrentChanges(input: { readonly root: string }): Promise<ReleaseCurrentChangesResult> {
+    try {
+      if (!isAbsoluteRoot(input.root)) {
+        return { outcome: 'unreadable' };
+      }
+      // A release that moves during the read is read once more, then refused.
+      const first = await readChangesOnce(input.root, this.fsOps);
+      return first ?? (await readChangesOnce(input.root, this.fsOps)) ?? { outcome: 'unreadable' };
+    } catch {
+      return { outcome: 'unreadable' };
+    }
+  }
+
   /**
    * Report whether each named path of one verified build is present and
    * quarantined. Cost is linear in the capped path count
@@ -772,6 +798,85 @@ export class ReleaseStoreAdapter implements ReleaseStorePort {
   }
 }
 
+/** One pass over `current` and the operation files; null when either moved meanwhile, a throw when unreadable. */
+async function readChangesOnce(root: string, ops: ReleaseStoreFs): Promise<ReleaseCurrentChangesResult | null> {
+  const before = await readCurrent(root, ops);
+  const names = await listChangeNames(root, ops);
+  const changes: ReleaseCurrentChange[] = [];
+  for (let index = 0; index < names.length; index += CHANGE_READ_BATCH) {
+    const batch = names.slice(index, index + CHANGE_READ_BATCH);
+    for (const change of await Promise.all(batch.map((name) => readChange(root, name, ops)))) {
+      if (change === null) {
+        return null;
+      }
+      changes.push(change);
+    }
+  }
+  const after = await readCurrent(root, ops);
+  const namesAfter = await listChangeNames(root, ops);
+  if (!before.ok || !after.ok) {
+    return { outcome: 'unreadable' };
+  }
+  const moved =
+    before.sha !== after.sha || names.length !== namesAfter.length || names.some((name, at) => name !== namesAfter[at]);
+  return moved ? null : { outcome: 'read', current: after.sha, changes };
+}
+
+/** The sorted names of the change files; none without a folder. A linked folder or one over the cap throws. */
+async function listChangeNames(root: string, ops: ReleaseStoreFs): Promise<readonly string[]> {
+  const opsDir = path.join(root, OPS_DIR);
+  const stat = await lstatOrNull(opsDir, ops);
+  if (stat === null) {
+    return [];
+  }
+  if (!stat.isDirectory()) {
+    throw new Error('not a folder');
+  }
+  const entries: Dirent[] = await ops.readdir(opsDir, { withFileTypes: true });
+  if (entries.length > MAX_OP_NAMES) {
+    throw new Error('too many names');
+  }
+  return entries
+    .map((entry) => entry.name)
+    .filter((name) => CHANGE_NAME_PATTERN.test(name))
+    .sort(compareBytewise);
+}
+
+/** The change one operation file stands for; null when the file is gone, a throw when it is damaged. */
+async function readChange(root: string, name: string, ops: ReleaseStoreFs): Promise<ReleaseCurrentChange | null> {
+  const file = path.join(root, OPS_DIR, name);
+  const stat = await lstatOrNull(file, ops);
+  if (stat === null) {
+    return null;
+  }
+  if (!stat.isFile()) {
+    throw new Error('not a regular file');
+  }
+  const text = await readSmallBounded(file, ops);
+  if (text === null) {
+    return null;
+  }
+  const action = name.startsWith('swap-') ? 'swap' : 'rollback';
+  const parsed = parseOpIdAndSha(text, action);
+  const startedAtIso = parsed?.openedAtIso;
+  if (
+    parsed === null ||
+    !isZonedIsoDateTime(startedAtIso) ||
+    RESERVED_KEYS.some((key) => Object.hasOwn(JSON.parse(text), key))
+  ) {
+    throw new Error('damaged');
+  }
+  const names = opNames(root, action, parsed.sha);
+  if (file === names.intent) {
+    return { sha: parsed.sha, startedAtIso, finishedAtIso: null };
+  }
+  // The rename to `.done` ends the operation and nothing touches the file later.
+  if (file !== names.done(parsed.opId) || stat.ctimeMs < Date.parse(startedAtIso) - CHANGE_CLOCK_SLACK_MS) {
+    throw new Error('does not fit');
+  }
+  return { sha: parsed.sha, startedAtIso, finishedAtIso: new Date(stat.ctimeMs).toISOString() };
+}
+
 function opNames(root: string, action: string, sha: string) {
   const base = path.join(root, OPS_DIR, `${action}-${sha}`);
   return {
@@ -798,6 +903,28 @@ async function readSmall(file: string, ops: ReleaseStoreFs = fs): Promise<string
       return null;
     }
     throw error;
+  }
+}
+
+/** Like `readSmall`, but never loads more than one byte over the cap and never follows a link. */
+async function readSmallBounded(file: string, ops: ReleaseStoreFs): Promise<string | null> {
+  let handle: FileHandle;
+  try {
+    handle = await ops.open(file, RELEASE_INSPECT_OPEN_FLAGS);
+  } catch (error) {
+    if (isErrno(error, 'ENOENT')) {
+      return null;
+    }
+    throw error;
+  }
+  try {
+    const text = await readCappedText(handle, MARKER_MAX_BYTES);
+    if (text === null) {
+      throw new Error('too large');
+    }
+    return text;
+  } finally {
+    await handle.close().catch(() => undefined);
   }
 }
 
@@ -1628,13 +1755,11 @@ async function openedFileMatchesPath(target: string, buildReal: string, opened: 
 }
 
 /**
- * Linear in the capped byte count. More than `RELEASE_INSPECT_MAX_FILE_BYTES`
- * is unjudgeable. One `read` may return fewer bytes than requested, so this
+ * Linear in the capped byte count. More than `cap` bytes is unjudgeable. One `read` may return fewer bytes than requested, so this
  * accumulates until EOF (`bytesRead === 0`) or until `cap + 1` bytes are in
  * hand, then judges exactly the bytes read.
  */
-async function readCappedText(handle: FileHandle): Promise<string | null> {
-  const cap = RELEASE_INSPECT_MAX_FILE_BYTES;
+async function readCappedText(handle: FileHandle, cap = RELEASE_INSPECT_MAX_FILE_BYTES): Promise<string | null> {
   const buffer = Buffer.alloc(cap + 1);
   let filled = 0;
   while (filled <= cap) {
