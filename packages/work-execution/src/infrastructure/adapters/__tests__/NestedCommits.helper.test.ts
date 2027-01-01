@@ -1,5 +1,5 @@
 // The nested-commit probe: a nested repository with a commit of its own is
-// found, a clone without one is not, the git folder of the worktree itself is
+// found, a clean clone answers `none`, the git folder of the worktree itself is
 // left out, and every uncertainty about the answer is `unknown`.
 import { execFile } from 'node:child_process';
 import { promises as fs } from 'node:fs';
@@ -11,6 +11,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import { decodeNestedCommitsOutput, readNestedCommits } from '../NestedCommits.helper.js';
 
+import type { NestedCommitsAnswer } from '../NestedCommits.helper.js';
 import type {
   CommandExecutorPort,
   CommandRunResult,
@@ -44,32 +45,37 @@ async function git(cwd: string, args: readonly string[]): Promise<string> {
   return run.stdout.trim();
 }
 
-/**
- * An origin with one commit on `main` and a tag on a commit that is on no
- * branch: the tag is the only way to that commit.
- */
-async function origin(root: string): Promise<string> {
-  const source = path.join(root, 'source');
-  await fs.mkdir(source);
-  await git(source, ['init', '-q', '-b', 'main']);
-  await git(source, ['commit', '-q', '--allow-empty', '-m', 'base']);
-  await git(source, ['checkout', '-q', '-b', 'tagged']);
-  await git(source, ['commit', '-q', '--allow-empty', '-m', 'tagged']);
-  await git(source, ['tag', 'v1']);
-  await git(source, ['checkout', '-q', 'main']);
-  await git(source, ['branch', '-q', '-D', 'tagged']);
+/** A published repository with one commit on `main`, outside every searched folder. */
+async function origin(): Promise<string> {
+  const root = await scratch();
   const bare = path.join(root, 'origin.git');
+  const source = await repository(root, 'source');
   await git(root, ['init', '-q', '-b', 'main', '--bare', bare]);
-  await git(source, ['remote', 'add', 'origin', bare]);
-  await git(source, ['push', '-q', 'origin', 'main', '--tags']);
+  await git(source, ['push', '-q', bare, 'main']);
   return bare;
+}
+
+/** A new repository `name` inside `worktree`, with one commit unless it stays empty. */
+async function repository(worktree: string, name = 'nested', commits = true): Promise<string> {
+  const target = path.join(worktree, name);
+  await fs.mkdir(target, { recursive: true });
+  await git(target, ['init', '-q', '-b', 'main']);
+  if (commits) {
+    await commit(target);
+  }
+  return target;
+}
+
+/** One more commit on whatever is checked out. */
+async function commit(target: string): Promise<void> {
+  await git(target, ['commit', '-q', '--allow-empty', '-m', 'work']);
 }
 
 /** A clone of `source` inside `worktree`, named `name`. */
 async function cloneInto(
   worktree: string,
   source: string,
-  name: string,
+  name = 'nested',
   options: readonly string[] = [],
 ): Promise<string> {
   const target = path.join(worktree, name);
@@ -97,213 +103,295 @@ const failingHost: CommandExecutorPort = {
   },
 };
 
-describe('readNestedCommits', () => {
+/** The answer for a worktree that holds one repository, made and then changed by the test. */
+async function answerFor(
+  make: (worktree: string) => Promise<string>,
+  change: (repo: string, worktree: string) => Promise<unknown> = async () => undefined,
+): Promise<NestedCommitsAnswer> {
+  const root = await scratch();
+  const repo = await make(root);
+  await change(repo, root);
+  return readNestedCommits(executor, root);
+}
+
+const cloned = async (worktree: string): Promise<string> => cloneInto(worktree, await origin());
+const empty = (worktree: string): Promise<string> => repository(worktree, 'nested', false);
+
+// Each test starts many git processes, which a busy host answers slowly.
+describe('readNestedCommits', { timeout: 120_000 }, () => {
   it('finds a commit that is on no remote branch or tag', async () => {
-    // A repository of its own with a commit nobody published.
-    const own = await scratch();
-    expect(await readNestedCommits(executor, own)).toBe('none');
-    await fs.mkdir(path.join(own, 'nested'));
-    await git(path.join(own, 'nested'), ['init', '-q', '-b', 'main']);
-    await git(path.join(own, 'nested'), ['commit', '-q', '--allow-empty', '-m', 'base']);
-    expect(await readNestedCommits(executor, own)).toBe('present');
+    // A repository of its own, and a clone with a commit on its branch.
+    expect(await answerFor((root) => repository(root))).toBe('present');
+    expect(await answerFor(cloned, commit)).toBe('present');
 
-    // A clone with a commit on its own branch.
-    const onBranch = await scratch();
-    const branchOrigin = await origin(onBranch);
-    const branchClone = await cloneInto(onBranch, branchOrigin, 'nested');
-    await git(branchClone, ['commit', '-q', '--allow-empty', '-m', 'work']);
-    expect(await readNestedCommits(executor, onBranch)).toBe('present');
+    // On another branch than the one checked out.
+    expect(
+      await answerFor(cloned, async (repo) => {
+        await git(repo, ['checkout', '-q', '-b', 'other']);
+        await commit(repo);
+        await git(repo, ['checkout', '-q', 'main']);
+      }),
+    ).toBe('present');
 
-    // A clone with a commit on another branch.
-    const onOther = await scratch();
-    const otherOrigin = await origin(onOther);
-    const otherClone = await cloneInto(onOther, otherOrigin, 'nested');
-    await git(otherClone, ['checkout', '-q', '-b', 'other']);
-    await git(otherClone, ['commit', '-q', '--allow-empty', '-m', 'other']);
-    expect(await readNestedCommits(executor, onOther)).toBe('present');
+    // In a stash.
+    expect(
+      await answerFor(cloned, async (repo) => {
+        await fs.writeFile(path.join(repo, 'work.txt'), 'work\n');
+        await git(repo, ['add', '.']);
+        await git(repo, ['stash', '-q']);
+      }),
+    ).toBe('present');
+  });
 
-    // A clone with a commit on a detached head.
-    const detached = await scratch();
-    const detachedOrigin = await origin(detached);
-    const detachedClone = await cloneInto(detached, detachedOrigin, 'nested');
-    await git(detachedClone, ['checkout', '-q', '--detach', 'HEAD']);
-    await git(detachedClone, ['commit', '-q', '--allow-empty', '-m', 'detached']);
-    expect(await readNestedCommits(executor, detached)).toBe('present');
+  it('finds a commit on a detached head, in a reflog only, and one that nothing names', async () => {
+    const detach = async (repo: string): Promise<void> => {
+      await git(repo, ['checkout', '-q', '--detach']);
+      await commit(repo);
+    };
+    expect(await answerFor(cloned, detach)).toBe('present');
 
-    // A clone with a commit in its stash.
-    const stashed = await scratch();
-    const stashOrigin = await origin(stashed);
-    const stashClone = await cloneInto(stashed, stashOrigin, 'nested');
-    await fs.writeFile(path.join(stashClone, 'work.txt'), 'work\n');
-    await git(stashClone, ['add', '.']);
-    await git(stashClone, ['stash', '-q']);
-    expect(await readNestedCommits(executor, stashed)).toBe('present');
+    const leave = async (repo: string): Promise<void> => {
+      await detach(repo);
+      await git(repo, ['checkout', '-q', 'main']);
+    };
+    expect(await answerFor(cloned, leave)).toBe('present');
+
+    const forget = async (repo: string): Promise<void> => {
+      await leave(repo);
+      await fs.rm(path.join(repo, '.git', 'logs'), { recursive: true });
+    };
+    expect(await answerFor(cloned, forget)).toBe('present');
   });
 
   it('finds a repository whose path holds a newline', async () => {
-    const root = await scratch();
-    const nested = path.join(root, 'nested\nname');
-    await fs.mkdir(nested);
-    await git(nested, ['init', '-q', '-b', 'main']);
-    await git(nested, ['commit', '-q', '--allow-empty', '-m', 'base']);
-    expect(await readNestedCommits(executor, root)).toBe('present');
+    expect(await answerFor((root) => repository(root, 'nested\nname'))).toBe('present');
+  });
+
+  it('finds a bare repository, and a repository inside another git folder', async () => {
+    const bare = async (root: string): Promise<string> => cloneInto(root, await origin(), 'bare', ['--bare']);
+    expect(await answerFor(bare)).toBe('present');
+
+    // The git folder that a removed submodule leaves behind in a clean clone.
+    expect(
+      await answerFor(cloned, async (repo) => {
+        const inner = await repository(await scratch());
+        await fs.mkdir(path.join(repo, '.git', 'modules'));
+        await fs.rename(path.join(inner, '.git'), path.join(repo, '.git', 'modules', 'inner'));
+      }),
+    ).toBe('present');
   });
 
   it('finds nothing in a clone without commits of its own', async () => {
-    // A repository with no commit at all.
-    const empty = await scratch();
-    await fs.mkdir(path.join(empty, 'nested'));
-    await git(path.join(empty, 'nested'), ['init', '-q', '-b', 'main']);
-    expect(await readNestedCommits(executor, empty)).toBe('none');
+    expect(await answerFor(empty)).toBe('none');
+    expect(await answerFor(cloned)).toBe('none');
+    expect(
+      await answerFor(async (root) => cloneInto(root, `file://${await origin()}`, 'nested', ['--depth', '1'])),
+    ).toBe('none');
 
-    // A clone that is up to date with its origin.
-    const upToDate = await scratch();
-    const upToDateOrigin = await origin(upToDate);
-    const upToDateClone = await cloneInto(upToDate, upToDateOrigin, 'nested');
-    expect(await readNestedCommits(executor, upToDate)).toBe('none');
-
-    // The same clone with a commit of its own answers the other way.
-    await git(upToDateClone, ['commit', '-q', '--allow-empty', '-m', 'work']);
-    expect(await readNestedCommits(executor, upToDate)).toBe('present');
-
-    // A shallow clone.
-    const shallow = await scratch();
-    const shallowOrigin = await origin(shallow);
-    await cloneInto(shallow, `file://${shallowOrigin}`, 'nested', ['--depth', '1']);
-    expect(await readNestedCommits(executor, shallow)).toBe('none');
-
-    // A clone of a tag: the commit of the tag is on no branch.
-    const tagged = await scratch();
-    const taggedOrigin = await origin(tagged);
-    await cloneInto(tagged, taggedOrigin, 'nested', ['--branch', 'v1']);
-    expect(await readNestedCommits(executor, tagged)).toBe('none');
-
-    // A repository with one fetched commit: the commit came from a remote, so
-    // a branch pointing at it is not a commit of its own.
-    const fetched = await scratch();
-    const fetchedOrigin = await origin(fetched);
-    const fetchedRepository = path.join(fetched, 'nested');
-    await fs.mkdir(fetchedRepository);
-    await git(fetchedRepository, ['init', '-q', '-b', 'main']);
-    await git(fetchedRepository, ['fetch', '-q', fetchedOrigin, 'main']);
-    await git(fetchedRepository, ['checkout', '-q', '-b', 'fetched', 'FETCH_HEAD']);
-    expect(await readNestedCommits(executor, fetched)).toBe('none');
-
-    // A clone whose branch is pushed: the commit is on a remote branch.
-    const pushed = await scratch();
-    const pushedOrigin = await origin(pushed);
-    const pushedClone = await cloneInto(pushed, pushedOrigin, 'nested');
-    await git(pushedClone, ['commit', '-q', '--allow-empty', '-m', 'work']);
-    await git(pushedClone, ['push', '-q', 'origin', 'main']);
-    expect(await readNestedCommits(executor, pushed)).toBe('none');
+    // Work that was pushed, with packed references.
+    expect(
+      await answerFor(cloned, async (repo) => {
+        await commit(repo);
+        await git(repo, ['push', '-q', 'origin', 'main']);
+        await git(repo, ['pack-refs', '--all']);
+      }),
+    ).toBe('none');
   });
 
-  it('leaves out linked worktrees, submodules and folders that are no repository', async () => {
+  it('searches a worktree that is named by a symbolic link', async () => {
     const root = await scratch();
-    const remote = await origin(root);
-    const clone = await cloneInto(root, remote, 'nested');
+    await repository(root);
+    const link = path.join(await scratch(), 'link');
+    await fs.symlink(root, link);
+    expect(await readNestedCommits(executor, link)).toBe('present');
+  });
 
-    // A linked worktree of the clone: its `.git` is a file, not a folder.
-    await git(clone, ['worktree', 'add', '-q', '-b', 'linked', path.join(root, 'linked')]);
+  it('answers unknown for a commit that only a local tag or a fetch explains', async () => {
+    expect(
+      await answerFor(cloned, async (repo) => {
+        await commit(repo);
+        await git(repo, ['tag', 'v1']);
+      }),
+    ).toBe('unknown');
+    expect(
+      await answerFor(empty, async (repo) => {
+        await git(repo, ['fetch', '-q', await origin(), 'main']);
+        await git(repo, ['reset', '-q', '--hard', 'FETCH_HEAD']);
+      }),
+    ).toBe('unknown');
+  });
 
-    // A submodule of the clone: its `.git` is a file as well.
-    await git(clone, [
-      '-c',
-      'protocol.file.allow=always',
-      'submodule',
-      'add',
-      '-q',
-      remote,
-      path.join(clone, 'submodule'),
-    ]);
-
-    // A folder that is no repository at all.
-    await fs.mkdir(path.join(root, 'plain', 'deeper'), { recursive: true });
-
-    // A folder named `.git` that holds no repository.
+  it('leaves out folders that are no repository', async () => {
+    const root = await scratch();
+    await fs.mkdir(path.join(root, 'plain', 'objects'), { recursive: true });
     await fs.mkdir(path.join(root, 'empty-git', '.git'), { recursive: true });
-
+    await fs.mkdir(path.join(root, 'file'));
+    await fs.writeFile(path.join(root, 'file', 'HEAD'), 'text\n');
     expect(await readNestedCommits(executor, root)).toBe('none');
+  });
 
-    // The clone of the worktree is read: it holds a commit of its own.
-    await git(clone, ['commit', '-q', '--allow-empty', '-m', 'work']);
-    expect(await readNestedCommits(executor, root)).toBe('present');
+  it('answers unknown for a git folder that is a file or a symbolic link', async () => {
+    // A linked worktree of a clean repository elsewhere.
+    const clean = await cloned(await scratch());
+    expect(
+      await answerFor(async (root) => {
+        await git(clean, ['worktree', 'add', '-q', '--detach', path.join(root, 'linked')]);
+        return root;
+      }),
+    ).toBe('unknown');
+
+    // A submodule of the worktree.
+    expect(
+      await answerFor(async (root) => {
+        await git(root, ['init', '-q', '-b', 'main']);
+        await git(root, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', await origin(), 'sub']);
+        return root;
+      }),
+    ).toBe('unknown');
+
+    // A link to the git folder of a clean clone.
+    const linked = await cloned(await scratch());
+    expect(
+      await answerFor(async (root) => {
+        await fs.mkdir(path.join(root, 'nested'));
+        await fs.symlink(path.join(linked, '.git'), path.join(root, 'nested', '.git'));
+        return root;
+      }),
+    ).toBe('unknown');
+  });
+
+  it('answers unknown for a folder that only looks like a bare repository', async () => {
+    const root = await scratch();
+    await fs.mkdir(path.join(root, 'looks', 'objects'), { recursive: true });
+    await fs.writeFile(path.join(root, 'looks', 'HEAD'), 'ref: refs/heads/main\n');
+    expect(await readNestedCommits(executor, root)).toBe('unknown');
+  });
+
+  // Every change is made to a repository that answers `none` without it.
+  const inGit = (file: string, text: string) => async (repo: string): Promise<void> => {
+    const target = path.join(repo, '.git', file);
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(target, text);
+  };
+  const noObject = '1'.repeat(40);
+
+  it.each([
+    ['a malformed branch', inGit('refs/heads/main', 'not-a-sha\n')],
+    ['an empty branch file', inGit('refs/heads/main', '')],
+    ['a malformed branch that is not checked out', inGit('refs/heads/other', 'not-a-sha\n')],
+    ['a branch that names a missing object', inGit('refs/heads/other', `${noObject}\n`)],
+    ['a reference that points at nothing', inGit('refs/heads/other', 'ref: refs/heads/gone\n')],
+    ['malformed packed references', inGit('packed-refs', 'garbage\n')],
+    ['a malformed reflog', inGit('logs/HEAD', 'garbage\n')],
+    ['a malformed HEAD', inGit('HEAD', 'garbage\n')],
+    ['a HEAD that names no branch', inGit('HEAD', 'ref: refs/heads/\n')],
+    ['a HEAD outside the branches', inGit('HEAD', 'ref: refs/other/main\n')],
+    ['a detached HEAD on a missing object', inGit('HEAD', `${noObject}\n`)],
+    ['a stray object file', inGit('objects/11/garbage', 'x')],
+    ['a lock', inGit('index.lock', '')],
+    ['staged work', async (repo: string) => {
+      await fs.writeFile(path.join(repo, 'work.txt'), 'work\n');
+      await git(repo, ['add', '.']);
+    }],
+  ])('answers unknown for an empty repository with %s', async (_name, change) => {
+    expect(await answerFor(empty, change)).toBe('unknown');
+  });
+
+  it.each([
+    ['a malformed branch', inGit('refs/heads/other', 'not-a-sha\n')],
+    ['a HEAD on a branch that does not exist', inGit('HEAD', 'ref: refs/heads/gone\n')],
+    ['a reflog that names a missing object', inGit('logs/HEAD', `${noObject} ${noObject} t <t@t> 1 +0000\tx\n`)],
+    ['objects borrowed from another repository', async (repo: string) => {
+      const lender = path.join(await cloned(await scratch()), '.git', 'objects');
+      await inGit('objects/info/alternates', `${lender}\n`)(repo);
+    }],
+    ['its own commit hidden behind the folder of another clone', async (repo: string) => {
+      await commit(repo);
+      await fs.rm(path.join(repo, '.git', 'logs'), { recursive: true });
+      const other = path.join(await cloned(await scratch()), '.git');
+      await inGit('commondir', `${other}\n`)(repo);
+    }],
+    ['a stray object file', inGit('objects/11/garbage', 'x')],
+    ['an unreadable object', inGit(`objects/11/${'1'.repeat(38)}`, 'x')],
+    ['a remote branch that follows a local one', async (repo: string) => {
+      await commit(repo);
+      await git(repo, ['symbolic-ref', 'refs/remotes/origin/main', 'refs/heads/main']);
+    }],
+    ['another worktree', async (repo: string) => {
+      // Its folder is gone; only the record inside the clone is left.
+      const other = path.join(await scratch(), 'other');
+      await git(repo, ['worktree', 'add', '-q', '--detach', other]);
+      await fs.rm(other, { recursive: true });
+    }],
+  ])('answers unknown for a clean clone with %s', async (_name, change) => {
+    expect(await answerFor(cloned, change)).toBe('unknown');
   });
 
   it('answers unknown for a repository git cannot read', async () => {
-    // A nested repository git can read answers the other way.
-    const readable = await scratch();
-    await git(readable, ['init', '-q', '-b', 'main']);
-    await git(readable, ['commit', '-q', '--allow-empty', '-m', 'base']);
-    await fs.mkdir(path.join(readable, 'nested'));
-    await git(path.join(readable, 'nested'), ['init', '-q', '-b', 'main']);
-    await git(path.join(readable, 'nested'), ['commit', '-q', '--allow-empty', '-m', 'base']);
-    expect(await readNestedCommits(executor, readable)).toBe('present');
-
+    // Git passes over an invalid folder and goes on above it, where the
+    // worktree is a clean clone; that one must not be read instead.
     const root = await scratch();
-    // The worktree is a repository of its own, with a commit of its own.
-    await git(root, ['init', '-q', '-b', 'main']);
-    await git(root, ['commit', '-q', '--allow-empty', '-m', 'base']);
-
-    // A nested repository whose HEAD is no reference git can read.
-    const nested = path.join(root, 'nested');
-    await fs.mkdir(nested);
-    await git(nested, ['init', '-q', '-b', 'main']);
+    const worktree = await cloneInto(root, await origin());
+    const nested = await repository(worktree);
+    expect(await readNestedCommits(executor, worktree)).toBe('present');
     await fs.writeFile(path.join(nested, '.git', 'HEAD'), 'garbage\n');
-
-    expect(await readNestedCommits(executor, root)).toBe('unknown');
-
-    // A nested repository whose HEAD is malformed but names no readable ref.
-    const malformedRoot = await scratch();
-    const malformed = path.join(malformedRoot, 'nested');
-    await fs.mkdir(malformed);
-    await git(malformed, ['init', '-q', '-b', 'main']);
-    await fs.writeFile(path.join(malformed, '.git', 'HEAD'), 'ref: refs/heads/\n');
-    expect(await readNestedCommits(executor, malformedRoot)).toBe('unknown');
-
-    // A nested repository folder the search cannot read.
-    const unreadableRoot = await scratch();
-    const unreadable = path.join(unreadableRoot, 'nested', '.git');
-    await fs.mkdir(path.join(unreadable, 'objects'), { recursive: true });
-    await fs.writeFile(path.join(unreadable, 'HEAD'), 'ref: refs/heads/main\n');
-    await fs.chmod(unreadable, 0o000);
-    try {
-      expect(await readNestedCommits(executor, unreadableRoot)).toBe('unknown');
-    } finally {
-      await fs.chmod(unreadable, 0o755);
-    }
+    expect(await readNestedCommits(executor, worktree)).toBe('unknown');
 
     // The word the probe prints for such a repository is the same answer.
     expect(await readNestedCommits(host({ stdout: 'unread\n' }), root)).toBe('unknown');
   });
 
-  it('answers unknown for a malformed branch-shaped HEAD', async () => {
-    // The branch named by HEAD exists in the object store but has no readable
-    // ref. The missing target must not be hidden by the revision walk.
-    const missingRoot = await scratch();
-    const missing = path.join(missingRoot, 'nested');
-    await fs.mkdir(missing);
-    await git(missing, ['init', '-q', '-b', 'main']);
-    await git(missing, ['commit', '-q', '--allow-empty', '-m', 'base']);
-    await git(missing, ['update-ref', '-d', 'refs/heads/main']);
-    expect(await readNestedCommits(executor, missingRoot)).toBe('unknown');
+  it.each(['.git', '.git/refs/heads', '.git/packed-refs', '.'])(
+    'answers unknown when %s of a clean clone cannot be read',
+    async (name) => {
+      const root = await scratch();
+      const clone = await cloned(root);
+      await git(clone, ['pack-refs', '--all']);
+      expect(await readNestedCommits(executor, root)).toBe('none');
+      const target = path.join(clone, name);
+      await fs.chmod(target, 0o000);
+      try {
+        expect(await readNestedCommits(executor, root)).toBe('unknown');
+      } finally {
+        await fs.chmod(target, 0o755);
+      }
+    },
+  );
 
-    // The branch-shaped HEAD names a ref whose recorded object is malformed.
-    const malformedRoot = await scratch();
-    const malformed = path.join(malformedRoot, 'nested');
-    await fs.mkdir(malformed);
-    await git(malformed, ['init', '-q', '-b', 'main']);
-    await git(malformed, ['commit', '-q', '--allow-empty', '-m', 'base']);
-    await fs.writeFile(path.join(malformed, '.git', 'refs', 'heads', 'main'), 'not-a-sha\n');
-    expect(await readNestedCommits(executor, malformedRoot)).toBe('unknown');
+  it('runs nothing that the settings of the nested repository name', async () => {
+    const root = await scratch();
+    const clone = await cloned(root);
+    const ran = path.join(await scratch(), 'ran');
+    const program = path.join(clone, 'program');
+    await fs.writeFile(program, `#!/bin/sh\necho x >> '${ran}'\n`, { mode: 0o755 });
+    for (const key of [
+      'core.fsmonitor', 'core.sshCommand', 'core.pager', 'core.editor', 'core.alternateRefsCommand',
+      'pager.rev-list', 'pager.for-each-ref', 'alias.rev-list', 'credential.helper', 'gpg.program',
+      'diff.external', 'gc.recentObjectsHook',
+    ]) {
+      await git(clone, ['config', key, program]);
+    }
+    await git(clone, ['config', 'core.hooksPath', clone]);
+    expect(await readNestedCommits(executor, root)).toBe('none');
+    await expect(fs.access(ran)).rejects.toThrow();
+  });
 
-    // The same malformed ref is unread even when the object store is empty.
-    const emptyMalformedRoot = await scratch();
-    const emptyMalformed = path.join(emptyMalformedRoot, 'nested');
-    await fs.mkdir(emptyMalformed);
-    await git(emptyMalformed, ['init', '-q', '-b', 'main']);
-    await fs.writeFile(path.join(emptyMalformed, '.git', 'refs', 'heads', 'main'), 'not-a-sha\n');
-    expect(await readNestedCommits(executor, emptyMalformedRoot)).toBe('unknown');
+  it('reads the repository itself whatever the environment of the caller names', async () => {
+    const root = await scratch();
+    await repository(root);
+    const other = await repository(await scratch(), 'other', false);
+    const misled: CommandExecutorPort = {
+      run: (argv, options) =>
+        executor.run(argv, {
+          ...options,
+          env: {
+            GIT_DIR: path.join(other, '.git'),
+            GIT_COMMON_DIR: path.join(other, '.git'),
+            GIT_OBJECT_DIRECTORY: path.join(other, '.git', 'objects'),
+          },
+        }),
+    };
+    expect(await readNestedCommits(misled, root)).toBe('present');
   });
 
   it('answers unknown when the search does not answer', async () => {
@@ -332,9 +420,11 @@ describe('readNestedCommits', () => {
     const root = await scratch();
 
     // More nested repository folders than the cap allows.
-    for (let index = 0; index < 201; index += 1) {
+    for (let index = 0; index < 200; index += 1) {
       await fs.mkdir(path.join(root, `r${String(index)}`, '.git'), { recursive: true });
     }
+    expect(await readNestedCommits(executor, root)).toBe('none');
+    await fs.mkdir(path.join(root, 'r200', '.git'), { recursive: true });
     expect(await readNestedCommits(executor, root)).toBe('unknown');
 
     // The same host answering with more repositories than the cap allows.

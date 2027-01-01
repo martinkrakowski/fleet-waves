@@ -1,26 +1,21 @@
 /**
- * Nested repositories with commits that are on no remote branch and no tag.
+ * Nested repositories with commits that are on no remote branch.
  *
  * Removing a worktree deletes the repositories nested in it, ignored folders
- * included, and their commits with it. This probe finds the nested
- * repositories of one worktree and answers whether one of them holds a
- * commit that is on no remote branch and no tag.
+ * included, and their commits with it. This probe is one fixed command on the
+ * host: it searches the worktree for nested repositories and prints one word
+ * for each that may hold something: `own` when a commit is on no remote
+ * branch, no tag and was not fetched, `unread` for every doubt. It never
+ * prints a path or an id, and it removes, fetches and pushes nothing.
  *
- * The probe is one command on the host: a fixed script that searches the
- * worktree for nested `.git` folders and asks git about each of them. The
- * script prints one word per repository it read — `own` when the repository
- * names a commit of its own, `unread` when git could not read it — and never
- * a path or an id. A repository that names no commit of its own prints
- * nothing at all.
+ * The answer is `none` only when every nested repository is proven to hold no
+ * commit of its own. Everything uncertain is `unknown`, and `unknown` keeps
+ * the worktree: a failed, timed out or unanswered probe, a folder that could
+ * not be read, a layout the probe does not understand, and more repositories
+ * than the cap.
  *
- * The output is decoded once, here, against the closed list of those two
- * words, and every later read uses the decoded answer.
- *
- * Everything uncertain is `unknown`, and `unknown` keeps the worktree: a
- * failed, timed out or unanswered probe, a repository git could not read, a
- * word outside the closed list, output over the byte limit, more
- * repositories than the cap, and a search that could not read a folder. The
- * probe removes, fetches and pushes nothing.
+ * Not covered: edits and staged files that are in no commit, and a remote
+ * branch that is recorded here but no longer exists on the remote.
  */
 
 import {
@@ -44,113 +39,102 @@ const MAX_OUTPUT_BYTES = 64 * 1024;
 const PROBE_TIMEOUT_MS = 60 * 1000;
 
 /**
- * The fixed probe script. `$1` is the worktree and the rest is the pinned git
- * prefix; a path never travels inside the script.
+ * The fixed search. `$1` is the worktree, `$2` the reader below and the rest
+ * is the pinned git prefix; a path never travels inside a script.
  *
- * The search finds the nested `.git` folders. The folder of the worktree
- * itself is left out: it is one level down, and the commits of a lane that is
- * a repository of its own are read elsewhere. A folder that holds no `HEAD`
- * file and no `objects` folder is not a repository and is left out as well, as
- * is a linked worktree and a submodule, whose `.git` is a file and not a
- * folder. A folder the search cannot read is unread, never absent. The search
- * hands each path to the reader as an argument, so a path holding a newline is
- * never split.
+ * A candidate is every entry named `.git` except the worktree's own, and every
+ * folder that holds `HEAD` beside `objects` (a bare repository, or the git
+ * folder of a submodule). Nothing is pruned, so git folders inside another git
+ * folder are found too. Symbolic links are not followed.
  *
- * The cap counts the folders the search found. A first search counts them and
- * stops at the cap before the reader is started, so a tree with more folders
- * than the cap allows cannot spend the probe's timeout on repository reads.
- * The refusal is a non-zero exit, which the caller reads as an uncertainty.
- *
- * A symbolic HEAD is read only when its branch target resolves to a commit.
- * An empty repository has an unborn branch and is quiet; a missing or
- * malformed target in a repository that still holds objects is unread.
+ * The first search only counts and stops at the cap, before any repository is
+ * read. In the second one `find` itself prints `unread` whenever the reader
+ * does not end with exit 0, so a reader that fails or is stopped is never read
+ * as silence, and its own exit tells of a folder it could not read.
  */
-const NESTED_COMMITS_SCRIPT = String.raw`root=$1
-shift
-# Count first. The marker carries no path, and the pipe closes at the cap.
-find "$root" -mindepth 2 -type d -name .git -prune -printf 'fleet-nested-repository\n' 2>&1 |
-awk '
-$0 == "fleet-nested-repository" {
-  count += 1
-  if (count > ${String(MAX_REPOSITORIES)}) {
-    exit 3
-  }
-  next
+const SEARCH_SCRIPT = String.raw`unset GIT_DIR GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_SHALLOW_FILE GIT_NAMESPACE
+cd -P -- "$1" || exit 1
+reader=$2
+shift 2
+search() {
+  find . \( -name .git ! -path ./.git -o -name HEAD ! -path '*/.git/HEAD' \
+    -exec sh -c 'd=${'$'}{1%/*}; [ -e "$d/objects" ] || [ -L "$d/objects" ]' fleet-nested-shape {} \; \) "$@"
 }
-{ exit 4 }
-'
-count_rc=$?
-[ "$count_rc" -eq 0 ] || exit "$count_rc"
-records=$(find "$root" -mindepth 2 -type d -name .git -prune -exec sh -c '
-d=$1
+search -printf 'found\n' | awk '++count > ${String(MAX_REPOSITORIES)} { exit 3 }' || exit
+search \( -exec sh -c "$reader" fleet-nested-reader {} "$@" \; -o -printf 'unread\n' \)
+`;
+
+/**
+ * Reads one candidate (`$1`; the rest is the git prefix). Exit 0 in silence is
+ * the proof that it holds no commit of its own; any other exit is a doubt.
+ *
+ * The proof does not depend on what names a commit. It lists every commit in
+ * the object store, so branches, tags, a detached HEAD, the stash, reflogs and
+ * commits nothing names any more are all in the list, and it asks for each to
+ * be reachable from a remote branch. Before that, the layout must be fully
+ * understood: only real, readable files and folders, no lock, no borrowed
+ * objects, no other worktrees, no stray object files, and no reference or
+ * HEAD that git complains about. Messages of git are read together with its
+ * output, because git only warns about a broken reference and exits with 0.
+ *
+ * A HEAD without a commit is accepted only in a repository that holds nothing:
+ * no object, no reference, no reflog.
+ *
+ * A commit that only a tag or a fetch explains may be local work too, since a
+ * local tag looks the same as a fetched one; that is a doubt.
+ */
+const READER_SCRIPT = String.raw`d=$1
+case "$d" in */HEAD) d=${'$'}{d%/HEAD} ;; esac
 shift
-[ -r "$d" ] && [ -x "$d" ] || { printf "unread\n"; exit 0; }
-[ -f "$d/HEAD" ] && [ -d "$d/objects" ] || { printf "skip\n"; exit 0; }
-ref=$("$@" --git-dir="$d" symbolic-ref -q HEAD 2>/dev/null)
-rc=$?
-if [ "$rc" -eq 0 ]; then
-  case "$ref" in
-    refs/heads/?*) ;;
-    *) printf "unread\n"; exit 0 ;;
-  esac
-  if ! "$@" --git-dir="$d" rev-parse --verify -q "HEAD^{commit}" >/dev/null 2>&1; then
-    # Only a truly empty object store makes an unborn branch quiet.
-    counts=$("$@" --git-dir="$d" count-objects -v 2>/dev/null) || { printf "unread\n"; exit 0; }
-    summary=$(printf "%s\n" "$counts" | awk '\''
-      $1 == "count:" { count = $2 }
-      $1 == "in-pack:" { packed = $2 }
-      $1 == "packs:" { packs = $2 }
-      $1 == "garbage:" { garbage = $2 }
-      END { print count ":" packed ":" packs ":" garbage }
-    '\'')
-    if [ "$summary" = "0:0:0:0" ]; then
-      printf "quiet\n"
-    else
-      printf "unread\n"
-    fi
-    exit 0
-  fi
-elif [ "$rc" -ne 1 ]; then
-  printf "unread\n"; exit 0
-else
-  "$@" --git-dir="$d" rev-parse --verify -q HEAD >/dev/null 2>&1 || { printf "unread\n"; exit 0; }
-fi
-out=$("$@" --git-dir="$d" rev-list -n 1 --ignore-missing HEAD --all --not --remotes --tags FETCH_HEAD 2>/dev/null) || { printf "unread\n"; exit 0; }
-if [ -n "$out" ]; then
-  printf "own\n"
-else
-  printf "quiet\n"
-fi
-' fleet-nested-reader {} "$@" \;) || exit 1
-count=0
-own=0
-unread=0
-oldifs=$IFS
-IFS='
+nl='
 '
-for record in $records; do
-  count=$((count + 1))
-  [ "$count" -le ${String(MAX_REPOSITORIES)} ] || exit 3
-  case "$record" in
-    own) own=1 ;;
-    unread) unread=1 ;;
-    skip|quiet) ;;
-    *) exit 1 ;;
-  esac
+[ ! -L "$d" ] && [ -d "$d" ] || exit 1
+first=$(find "$d" -mindepth 1 -print -quit 2>&1) || exit 1
+[ -n "$first" ] || exit 0
+odd=$(find "$d" \( ! -readable -o -name '*.lock' -o ! -type d ! -type f \) -print -quit 2>&1) || exit 1
+[ -z "$odd" ] || exit 1
+for name in commondir worktrees objects/info/alternates; do
+  [ ! -e "$d/$name" ] || exit 1
 done
-IFS=$oldifs
-if [ "$own" -eq 1 ]; then
-  printf 'own\n'
-elif [ "$unread" -eq 1 ]; then
-  printf 'unread\n'
+counts=$("$@" --git-dir="$d" count-objects -v 2>&1) || exit 1
+case "$counts" in "count: "*) ;; *) exit 1 ;; esac
+refs=$("$@" --git-dir="$d" for-each-ref --format='%(refname) %(symref)' 2>/dev/null) || exit 1
+printf '%s\n' "$refs" | awk '
+  $1 ~ /^refs\/remotes\// && NF > 1 && $2 !~ /^refs\/remotes\// { exit 1 }
+' || exit 1
+if ! "$@" --git-dir="$d" rev-parse --verify -q 'HEAD^{commit}' >/dev/null 2>&1; then
+  ref=$("$@" --git-dir="$d" symbolic-ref -q HEAD 2>&1) || exit 1
+  case "$ref" in refs/heads/?*) ;; *) exit 1 ;; esac
+  case "$counts" in "count: 0$nl"*"$nl"in-pack:\ 0"$nl"packs:\ 0"$nl"*) ;; *) exit 1 ;; esac
+  [ ! -e "$d/logs" ] && [ ! -e "$d/packed-refs" ] || exit 1
+  first=$(find "$d/refs" ! -type d -print -quit 2>&1) || exit 1
+  [ -z "$first" ] || exit 1
+  exit 0
 fi
-exit 0
+commits=$({
+  "$@" --git-dir="$d" cat-file --batch-all-objects --batch-check='%(objecttype) %(objectname)' 2>&1 && echo end
+} | awk '
+  /^commit [0-9a-f]+$/ { print $2; next }
+  /^(tree|blob|tag) [0-9a-f]+$/ { next }
+  $0 == "end" { ended = 1; next }
+  { ended = 0; exit }
+  END { exit !ended }
+') || exit 1
+own=$(printf '%s\n' "$commits" |
+  "$@" --git-dir="$d" rev-list -n 1 --stdin --all --reflog --not --remotes -- 2>&1) || exit 1
+[ -n "$own" ] || exit 0
+case "$own" in *[!0-9a-f]*) exit 1 ;; esac
+own=$(printf '%s\n' "$commits" |
+  "$@" --git-dir="$d" rev-list -n 1 --ignore-missing --stdin --not --remotes --tags FETCH_HEAD -- 2>/dev/null) || exit 1
+[ -n "$own" ] || exit 1
+echo own
 `;
 
 /**
  * The pinned git prefix of the probe: the clone pins of the start path, no
  * optional locks and `protocol.allow=never`. The probe runs no hook, fetches
- * nothing and reaches no network.
+ * nothing and reaches no network. Commits are read from the objects alone,
+ * never from an index file beside them that could say something else.
  */
 const NESTED_GIT_PREFIX = [
   'env',
@@ -161,17 +145,21 @@ const NESTED_GIT_PREFIX = [
   ...CLONE_GIT_CONFIG_PINS,
   '-c',
   'protocol.allow=never',
+  '-c',
+  'core.commitGraph=false',
+  '-c',
+  'core.multiPackIndex=false',
 ] as const;
 
 /** The full argv of one probe. */
 function nestedCommitsProbeArgv(worktreePath: string): string[] {
-  return ['sh', '-c', NESTED_COMMITS_SCRIPT, 'fleet-nested-commits', worktreePath, ...NESTED_GIT_PREFIX];
+  return ['sh', '-c', SEARCH_SCRIPT, 'fleet-nested-commits', worktreePath, READER_SCRIPT, ...NESTED_GIT_PREFIX];
 }
 
 /**
  * Decode the probe output once, at the boundary, against the closed list
  * `own` and `unread`: one word per line, and an empty output is no
- * repository at all.
+ * repository with anything of its own.
  *
  * Every refusal is the `unknown` answer and nothing throws:
  *
@@ -217,9 +205,9 @@ export function decodeNestedCommitsOutput(raw: string): NestedCommitsAnswer {
 }
 
 /**
- * Whether a nested repository of the worktree holds a commit that is on no
- * remote branch and no tag: `present`, `none`, or `unknown` when anything
- * about the answer is uncertain. An uncertain answer keeps the worktree.
+ * Whether a nested repository of the worktree holds a commit that exists
+ * nowhere else: `present`, `none` when it is proven that there is none, or
+ * `unknown` when anything about the answer is uncertain. An uncertain answer keeps the worktree.
  */
 export async function readNestedCommits(
   executor: CommandExecutorPort,
