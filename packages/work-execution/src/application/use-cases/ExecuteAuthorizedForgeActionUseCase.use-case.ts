@@ -261,7 +261,7 @@ function parseGithubRepository(
   return { owner, repo };
 }
 
-/** The comparison key of a repository (WB5b2): `repositoryKey` of the parsed `owner/repo`; unparsable text stays null. */
+/** The comparison key of a repository: `repositoryKey` of the parsed `owner/repo`; unparsable text stays null. */
 function canonicalRepositoryKey(raw: unknown): string | null {
   if (typeof raw !== "string") {
     return null;

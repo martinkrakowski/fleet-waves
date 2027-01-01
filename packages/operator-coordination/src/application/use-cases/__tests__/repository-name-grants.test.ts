@@ -1,6 +1,6 @@
 /**
- * STORE1-B2-c: merge grants, owner items and the shadow-import check accept
- * either repository name. A grant or item recorded under the earlier name
+ * Merge grants, owner items and the shadow-import check accept either
+ * repository name. A grant or item recorded under the earlier name
  * authorizes the same pull request under the current one and the other way
  * round, while a look-alike owner or name and a different repository stay
  * blocked. The clock and id source are always injected; the in-memory
@@ -439,18 +439,31 @@ describe('repository-name owner items', () => {
   });
 
   it('an item holding both names as refs stays readable', () => {
-    const underEarlier = mergeItem(EARLIER);
-    const underCurrent = mergeItem(CURRENT);
-    // Each stored record keeps the name its writer gave and reads back as is.
-    expect(underEarlier.refs[0]).toMatchObject({ repository: 'martinkrakowski/fleet-v2' });
-    expect(underCurrent.refs[0]).toMatchObject({ repository: 'martinkrakowski/fleet-waves' });
-    const readEarlier = OwnerItem.create(JSON.parse(JSON.stringify(underEarlier)));
-    const readCurrent = OwnerItem.create(JSON.parse(JSON.stringify(underCurrent)));
-    expect(readEarlier.success).toBe(true);
-    expect(readCurrent.success).toBe(true);
-    if (readEarlier.success && readCurrent.success) {
-      expect(readEarlier.value.toRecord()).toEqual(underEarlier);
-      expect(readCurrent.value.toRecord()).toEqual(underCurrent);
+    const opened = OwnerItem.open(
+      {
+        itemId: 'oi-example-2',
+        projectId: 'example-project',
+        kind: 'decision',
+        subject: null,
+        refs: [
+          { kind: 'question', id: 'q-example-1' },
+          { kind: 'pr', repository: `${EARLIER.owner}/${EARLIER.repo}`, number: 251 },
+          { kind: 'pr', repository: `${CURRENT.owner}/${CURRENT.repo}`, number: 251 },
+        ],
+        blocks: [{ kind: 'lane', ref: '2026-10-27_example/A1' }],
+        createdBy: 'orch-example-1',
+      },
+      ITEM_NOW,
+    );
+    if (!opened.success) {
+      throw new Error('expected the owner item with both names as refs to open');
+    }
+    const record = opened.value.toRecord();
+    expect(record.refs).toHaveLength(3);
+    const read = OwnerItem.create(JSON.parse(JSON.stringify(record)));
+    expect(read.success).toBe(true);
+    if (read.success) {
+      expect(read.value.toRecord()).toEqual(record);
     }
   });
 });

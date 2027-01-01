@@ -1,6 +1,6 @@
-// STORE1-B2-c: the forge action accepts a bound work order under the other
-// repository name — the earlier and the current name of the declared pair are
-// one repository for every canonical-key comparison.
+// The forge action accepts a bound work order under the other repository name:
+// the earlier and the current name of the declared pair are one repository for
+// every canonical-key comparison.
 
 import { describe, expect, it } from "vitest";
 import type { ForgeActionKind } from "../../../domain/coordination-keys.js";
