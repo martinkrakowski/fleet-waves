@@ -20,9 +20,12 @@ import type { QuestionView } from "../../map-question";
 import { QuestionAnswerControls } from "../question-answer-controls";
 import {
   QUESTION_CHANGED_MESSAGE,
+  answerFlowFor,
   answerOutcomeText,
+  clearKeptAnswerFlows,
   createAnswerFlow,
   type AnswerFlow,
+  type AnswerFlowOptions,
   type AnswerFlowQuestion,
   type AnswerSender,
 } from "../question-answer-flow";
@@ -35,8 +38,10 @@ vi.mock("../question-answer-flow", async (load) => {
   const actual = await load<typeof import("../question-answer-flow")>();
   return {
     ...actual,
-    createAnswerFlow: (options?: { readonly send?: AnswerSender }) =>
-      primed.flow ?? actual.createAnswerFlow(options),
+    answerFlowFor: (
+      question: Parameters<typeof actual.answerFlowFor>[0],
+      options?: AnswerFlowOptions,
+    ) => primed.flow ?? actual.answerFlowFor(question, options),
   };
 });
 
@@ -46,6 +51,7 @@ const hooks = vi.hoisted(() => ({
     value?: unknown;
     deps?: readonly unknown[];
     effect?: () => void | (() => void);
+    cleanup?: () => void;
     pending?: boolean;
   }[],
   next: 0,
@@ -80,6 +86,8 @@ vi.mock("react", async (load) => {
       const at = hooks.next++;
       const slot = hooks.slots[at] ?? (hooks.slots[at] = { kind: "effect" as const });
       if (!sameDeps(slot.deps, deps)) {
+        slot.cleanup?.();
+        slot.cleanup = undefined;
         slot.deps = deps;
         slot.effect = effect;
         slot.pending = true;
@@ -159,6 +167,7 @@ function primedFlow(
     cancel: () => {},
     sync: () => {},
     confirm: () => Promise.resolve(null),
+    subscribe: () => () => {},
   };
 }
 
@@ -180,6 +189,9 @@ function text(tree: ReactNode): string {
 }
 
 function resetHooks(): void {
+  for (const slot of hooks.slots) {
+    slot.cleanup?.();
+  }
   hooks.slots = [];
   hooks.next = 0;
   hooks.dirty = false;
@@ -189,7 +201,8 @@ function runEffects(): void {
   for (const slot of hooks.slots) {
     if (slot.kind === "effect" && slot.pending === true && slot.effect !== undefined) {
       slot.pending = false;
-      slot.effect();
+      const cleanup = slot.effect();
+      slot.cleanup = typeof cleanup === "function" ? cleanup : undefined;
     }
   }
 }
@@ -255,6 +268,7 @@ beforeEach(() => {
 
 afterEach(() => {
   primed.flow = null;
+  clearKeptAnswerFlows();
   resetHooks();
 });
 
@@ -435,8 +449,10 @@ describe("QuestionAnswerControls and its flow", () => {
     flow.sync(question);
     expect(flow.state.locked).toBe(true);
 
+    expect(answerFlowFor({ ...question, questionId: "q-2" })).not.toBe(flow);
     flow.sync({ ...question, revision: 4 });
     expect(flow.state.locked).toBe(false);
+    expect(answerFlowFor({ ...question, revision: 4 })).not.toBe(flow);
     expect(flow.open({ ...question, revision: 4 }, accept)).toBe(true);
     expect(await flow.confirm({ ...question, revision: 4 })).toEqual(answered());
     expect(send).toHaveBeenCalledTimes(2);
@@ -474,12 +490,14 @@ describe("QuestionAnswerControls and its flow", () => {
     expect(await flow.confirm(question)).toEqual(refusal);
     expect(flow.state.message).toBe("Not recorded (forbidden): scope missing");
     expect(flow.state.locked).toBe(false);
+    expect(answerFlowFor(question)).not.toBe(flow);
     expect(await flow.confirm(question)).toBeNull();
 
     expect(flow.open(question, accept)).toBe(true);
     expect(await flow.confirm(question)).toEqual(answered());
     expect(send).toHaveBeenCalledTimes(2);
     expect(flow.state.message).toBe("Answer recorded.");
+    expect(answerFlowFor(question)).toBe(flow);
   });
 
   it("renders controls for an open two-way question only", () => {
@@ -501,7 +519,7 @@ describe("QuestionAnswerControls and its flow", () => {
     }
 
     expect(controls.startsWith('"use client"')).toBe(true);
-    expect(controls).toContain("useState(() => createAnswerFlow())");
+    expect(controls).toContain("useState(() => answerFlowFor(question))");
     expect(controls).toContain("flow.sync(question)");
     expect(controls).toContain("[question.questionId, question.revision]");
     expect(controls).toContain("useRouter()");
@@ -679,5 +697,215 @@ describe("QuestionAnswerControls and its flow", () => {
     expect(flowSource).toContain("if (current === null || changed(copy, current))");
     expect(card).not.toContain("AlertBox");
     expect(card).not.toContain("onConfirm");
+  });
+
+  it("the lock of an answered question survives a filter change and a remount", async () => {
+    const send = vi.fn<AnswerSender>(() => Promise.resolve(answered()));
+    primed.flow = createAnswerFlow({ send });
+    let tree = mountInteractive(question);
+    tree = act(question, tree, findButton(tree, "Accept recommendation").props.onClick as () => void);
+    tree = act(question, tree, findDialog(tree)!.props.onConfirm as () => void);
+    await vi.waitFor(() => expect(router.refresh).toHaveBeenCalledTimes(1));
+    tree = settle(question, tree);
+    expect(text(tree.find((node) => node.props.role === "status")!.props.children)).toBe(
+      "Answer recorded.",
+    );
+    expect(findButton(tree, "Accept recommendation").props.disabled).toBe(true);
+
+    // A filter change takes the card away; the next mount takes over the kept flow.
+    primed.flow = null;
+    tree = mountInteractive(question);
+    expect(findDialog(tree)).toBeUndefined();
+    expect(text(tree.find((node) => node.props.role === "status")!.props.children)).toBe(
+      "Answer recorded.",
+    );
+    expect(findButton(tree, "Accept recommendation").props.disabled).toBe(true);
+    tree = act(question, tree, findButton(tree, "Accept recommendation").props.onClick as () => void);
+    expect(findDialog(tree)).toBeUndefined();
+    expect(send).toHaveBeenCalledTimes(1);
+
+    const unknown = failed("timeout", "the request timed out", "unknown");
+    const other = { ...question, questionId: "q-2" };
+    primed.flow = createAnswerFlow({ send: () => Promise.resolve(unknown) });
+    let unknownTree = mountInteractive(other);
+    unknownTree = act(other, unknownTree, findButton(unknownTree, "Accept recommendation").props.onClick as () => void);
+    unknownTree = act(other, unknownTree, findDialog(unknownTree)!.props.onConfirm as () => void);
+    await vi.waitFor(() => expect(router.refresh).toHaveBeenCalledTimes(2));
+    unknownTree = settle(other, unknownTree);
+    const outcomeText = text(unknownTree.find((node) => node.props.role === "status")!.props.children);
+    expect(outcomeText).toContain("This may or may not have been recorded");
+    expect(findButton(unknownTree, "Accept recommendation").props.disabled).toBe(true);
+
+    primed.flow = null;
+    unknownTree = mountInteractive(other);
+    expect(text(unknownTree.find((node) => node.props.role === "status")!.props.children)).toBe(
+      outcomeText,
+    );
+    expect(findButton(unknownTree, "Accept recommendation").props.disabled).toBe(true);
+    unknownTree = act(other, unknownTree, findButton(unknownTree, "Accept recommendation").props.onClick as () => void);
+    expect(findDialog(unknownTree)).toBeUndefined();
+  });
+
+  it("a remount while an answer is being sent sends no second answer and shows the outcome", async () => {
+    const pending = deferred();
+    const send = vi.fn<AnswerSender>(() => pending.promise);
+    primed.flow = createAnswerFlow({ send });
+    let tree = mountInteractive(question);
+    tree = act(question, tree, findButton(tree, "Accept recommendation").props.onClick as () => void);
+    tree = act(question, tree, findDialog(tree)!.props.onConfirm as () => void);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(router.refresh).not.toHaveBeenCalled();
+
+    // A new card mounts during the send and takes over the kept flow.
+    primed.flow = null;
+    tree = mountInteractive(question);
+    expect(findButton(tree, "Accept recommendation").props.disabled).toBe(true);
+    expect(findDialog(tree)?.props).toMatchObject({
+      open: true,
+      busy: true,
+      confirmDisabled: true,
+    });
+    tree = act(question, tree, findButton(tree, "Accept recommendation").props.onClick as () => void);
+    expect(findDialog(tree)?.props.busy).toBe(true);
+    expect(send).toHaveBeenCalledTimes(1);
+
+    // Another flow of the same question id cannot send while one is kept.
+    const stale = createAnswerFlow({ send });
+    expect(stale.open(question, accept)).toBe(true);
+    expect(await stale.confirm(question)).toBeNull();
+    expect(send).toHaveBeenCalledTimes(1);
+
+    pending.resolve(answered());
+    await vi.waitFor(() => expect(router.refresh).toHaveBeenCalledTimes(1));
+    tree = settle(question, tree);
+    expect(text(tree.find((node) => node.props.role === "status")!.props.children)).toBe(
+      "Answer recorded.",
+    );
+    expect(findButton(tree, "Accept recommendation").props.disabled).toBe(true);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("a new revision releases the kept lock", async () => {
+    const send = vi.fn<AnswerSender>(() => Promise.resolve(answered()));
+    primed.flow = createAnswerFlow({ send });
+    let tree = mountInteractive(question);
+    tree = act(question, tree, findButton(tree, "Accept recommendation").props.onClick as () => void);
+    tree = act(question, tree, findDialog(tree)!.props.onConfirm as () => void);
+    await vi.waitFor(() => expect(router.refresh).toHaveBeenCalledTimes(1));
+    tree = settle(question, tree);
+    expect(findButton(tree, "Accept recommendation").props.disabled).toBe(true);
+
+    const revised = { ...question, revision: 4 };
+    tree = updateInteractive(revised);
+    expect(findButton(tree, "Accept recommendation").props.disabled).toBe(false);
+    expect(primed.flow!.state.locked).toBe(false);
+    const lockedFlow = primed.flow;
+    primed.flow = null;
+    expect(answerFlowFor(revised)).not.toBe(lockedFlow);
+
+    primed.flow = createAnswerFlow({ send });
+    tree = mountInteractive(revised);
+    expect(findButton(tree, "Accept recommendation").props.disabled).toBe(false);
+    tree = act(revised, tree, findButton(tree, "Accept recommendation").props.onClick as () => void);
+    tree = act(revised, tree, findDialog(tree)!.props.onConfirm as () => void);
+    await vi.waitFor(() => expect(router.refresh).toHaveBeenCalledTimes(2));
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it("a sender that throws leaves the question locked with an unknown outcome", async () => {
+    const send = vi.fn<AnswerSender>(() => Promise.reject(new Error("offline")));
+    primed.flow = createAnswerFlow({ send });
+    let tree = mountInteractive(question);
+    tree = act(question, tree, findButton(tree, "Accept recommendation").props.onClick as () => void);
+    tree = act(question, tree, findDialog(tree)!.props.onConfirm as () => void);
+    await vi.waitFor(() => expect(router.refresh).toHaveBeenCalledTimes(1));
+    tree = settle(question, tree);
+    const outcomeText = text(tree.find((node) => node.props.role === "status")!.props.children);
+    expect(outcomeText).toContain("This may or may not have been recorded");
+    expect(outcomeText).not.toContain("Answer recorded");
+    expect(findButton(tree, "Accept recommendation").props.disabled).toBe(true);
+
+    primed.flow = null;
+    tree = mountInteractive(question);
+    expect(text(tree.find((node) => node.props.role === "status")!.props.children)).toBe(
+      outcomeText,
+    );
+    expect(findButton(tree, "Accept recommendation").props.disabled).toBe(true);
+    tree = act(question, tree, findButton(tree, "Accept recommendation").props.onClick as () => void);
+    expect(findDialog(tree)).toBeUndefined();
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("the fields are cleared when the id or the revision changes", () => {
+    const findInput = (current: Node[], id: string) =>
+      current.find((node) => node.type === "input" && node.props.id === id)!;
+    primed.flow = createAnswerFlow({ send: () => Promise.resolve(answered()) });
+    let tree = mountInteractive(question);
+    tree = act(question, tree, () => {
+      (tree.find((node) => node.type === Select)!.props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: "opt-2" },
+      });
+    });
+    tree = act(question, tree, () => {
+      (findInput(tree, `question-answer-text-${question.questionId}`).props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: "hold" },
+      });
+    });
+    tree = act(question, tree, () => {
+      (findInput(tree, `question-answer-reason-${question.questionId}`).props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: "later" },
+      });
+    });
+    expect(findInput(tree, `question-answer-text-${question.questionId}`).props.value).toBe("hold");
+
+    tree = updateInteractive({ ...question, revision: 4 });
+    expect(tree.find((node) => node.type === Select)!.props.value).toBe("");
+    expect(findInput(tree, `question-answer-text-${question.questionId}`).props.value).toBe("");
+    expect(findInput(tree, `question-answer-reason-${question.questionId}`).props.value).toBe("");
+
+    const revised = { ...question, revision: 4 };
+    tree = act(revised, tree, () => {
+      (findInput(tree, `question-answer-text-${question.questionId}`).props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: "again" },
+      });
+    });
+    const next = { ...question, questionId: "q-2" };
+    tree = updateInteractive(next);
+    expect(tree.find((node) => node.type === Select)!.props.value).toBe("");
+    expect(findInput(tree, "question-answer-text-q-2").props.value).toBe("");
+    expect(findInput(tree, "question-answer-reason-q-2").props.value).toBe("");
+  });
+
+  it("accept is disabled when the recommended option is not in the list", () => {
+    const broken = {
+      ...question,
+      recommendation: { optionId: "opt-missing", because: "smaller step" },
+    };
+    const html = staticMarkup(broken);
+    expect(html).toContain("The recommended option is not in the list.");
+
+    const send = vi.fn<AnswerSender>(() => Promise.resolve(answered()));
+    primed.flow = createAnswerFlow({ send });
+    let tree = mountInteractive(broken);
+    expect(findButton(tree, "Accept recommendation").props.disabled).toBe(true);
+    tree = act(broken, tree, findButton(tree, "Accept recommendation").props.onClick as () => void);
+    expect(findDialog(tree)).toBeUndefined();
+    expect(send).not.toHaveBeenCalled();
+
+    const textInput = tree.find(
+      (node) =>
+        node.type === "input" &&
+        node.props.id === `question-answer-text-${broken.questionId}`,
+    )!;
+    tree = act(broken, tree, () => {
+      (textInput.props.onChange as (event: { target: { value: string } }) => void)({
+        target: { value: "hold the queue" },
+      });
+    });
+    expect(findButton(tree, "Record answer").props.disabled).toBe(false);
+    expect(findButton(tree, "Reject question").props.disabled).toBe(false);
+    tree = act(broken, tree, findButton(tree, "Reject question").props.onClick as () => void);
+    expect(findDialog(tree)?.props.open).toBe(true);
+    expect(send).not.toHaveBeenCalled();
   });
 });
