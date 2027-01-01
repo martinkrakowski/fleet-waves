@@ -52,58 +52,65 @@ function readChange(value: unknown): ReleaseDayChange | null {
   return { sha, startedAtIso, finishedAtIso };
 }
 
+type SplitChanges = { readonly finished: readonly FinishedChange[]; readonly open: readonly ReleaseDayChange[] };
+
+/** The finished changes in order and the open ones; null when one has a wrong form. */
+function splitChanges(changes: unknown): SplitChanges | null {
+  if (!Array.isArray(changes) || changes.length > MAX_CHANGES) return null;
+  const finished: FinishedChange[] = [];
+  const open: ReleaseDayChange[] = [];
+  for (const item of changes) {
+    const change = readChange(item);
+    if (change === null) return null;
+    const { sha, startedAtIso, finishedAtIso } = change;
+    if (finishedAtIso === null) {
+      open.push(change);
+      continue;
+    }
+    const startedMs = Date.parse(startedAtIso);
+    const finishedMs = Date.parse(finishedAtIso);
+    if (finishedMs < startedMs - 1000) return null;
+    finished.push({ sha, startedAtIso, finishedAtIso, startedMs, finishedMs });
+  }
+  finished.sort(compareFinishedChanges);
+  return { finished, open };
+}
+
+/** Each change counts from its start until the finish of the next one. */
+function releasesBetween(finished: readonly FinishedChange[], dayStartMs: number, dayEndMs: number): readonly string[] {
+  const inDay = finished.filter((change, index) => {
+    const next = finished[index + 1];
+    return change.startedMs < dayEndMs && (next === undefined || next.finishedMs >= dayStartMs);
+  });
+  return [...new Set(inDay.map((change) => change.sha))];
+}
+
+function judgeDay(current: string, changes: SplitChanges, dayStartMs: number, dayEndMs: number): ReleaseDayResult {
+  const { finished, open } = changes;
+  if (open.some((change) => Date.parse(change.startedAtIso) < dayEndMs)) {
+    return { outcome: 'unknown', reason: 'change-open' };
+  }
+  if (!finished.some((change) => change.finishedMs <= dayStartMs)) {
+    return { outcome: 'unknown', reason: 'history-incomplete' };
+  }
+  // Every open change left here started after the day; `current` may already be its sha.
+  if (finished.at(-1)?.sha !== current && !open.some((change) => change.sha === current)) {
+    return { outcome: 'unknown', reason: 'current-differs' };
+  }
+  return { outcome: 'known', releases: releasesBetween(finished, dayStartMs, dayEndMs) };
+}
+
 export function releasesOfDay(input: unknown): ReleaseDayResult {
   try {
     const record = readExactPlainRecord(input, ['current', 'changes', 'dayStartIso', 'dayEndIso']);
     if (record === null) return INVALID;
-    const { current, changes, dayStartIso, dayEndIso } = record;
+    const { current, dayStartIso, dayEndIso } = record;
     if (!isSha(current) || !isZonedIsoDateTime(dayStartIso) || !isZonedIsoDateTime(dayEndIso)) return INVALID;
     const dayStartMs = Date.parse(dayStartIso);
     const dayEndMs = Date.parse(dayEndIso);
     if (!(dayEndMs > dayStartMs) || dayEndMs - dayStartMs > DAY_MS) return INVALID;
-    if (!Array.isArray(changes) || changes.length > MAX_CHANGES) return INVALID;
-
-    const finished: FinishedChange[] = [];
-    const open: ReleaseDayChange[] = [];
-    for (const item of changes) {
-      const change = readChange(item);
-      if (change === null) return INVALID;
-      if (change.finishedAtIso === null) {
-        open.push(change);
-      } else {
-        const startedMs = Date.parse(change.startedAtIso);
-        const finishedMs = Date.parse(change.finishedAtIso);
-        if (finishedMs < startedMs - 1000) return INVALID;
-        finished.push({ sha: change.sha, startedAtIso: change.startedAtIso, finishedAtIso: change.finishedAtIso, startedMs, finishedMs });
-      }
-    }
-
-    for (const change of open) {
-      if (Date.parse(change.startedAtIso) < dayEndMs) return { outcome: 'unknown', reason: 'change-open' };
-    }
-
-    finished.sort(compareFinishedChanges);
-    const hasBeforeOrAtDayStart = finished.some((change) => change.finishedMs <= dayStartMs);
-    if (!hasBeforeOrAtDayStart) return { outcome: 'unknown', reason: 'history-incomplete' };
-    const lastFinished = finished[finished.length - 1];
-    if (lastFinished === undefined) return { outcome: 'unknown', reason: 'history-incomplete' };
-
-    const currentExcusedByLaterOpen = open.some((change) => Date.parse(change.startedAtIso) >= dayEndMs && change.sha === current);
-    if (lastFinished.sha !== current && !currentExcusedByLaterOpen) return { outcome: 'unknown', reason: 'current-differs' };
-
-    const releases: string[] = [];
-    const seen = new Set<string>();
-    for (let index = 0; index < finished.length; index += 1) {
-      const change = finished[index];
-      if (change === undefined || change.startedMs >= dayEndMs) continue;
-      const next = finished[index + 1];
-      if (next !== undefined && next.finishedMs < dayStartMs) continue;
-      if (!seen.has(change.sha)) {
-        seen.add(change.sha);
-        releases.push(change.sha);
-      }
-    }
-    return { outcome: 'known', releases };
+    const changes = splitChanges(record.changes);
+    return changes === null ? INVALID : judgeDay(current, changes, dayStartMs, dayEndMs);
   } catch {
     return INVALID;
   }

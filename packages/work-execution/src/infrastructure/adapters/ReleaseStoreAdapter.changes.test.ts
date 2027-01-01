@@ -3,6 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+import { releasesOfDay } from '../../domain/release-day.js';
 import { ReleaseStoreAdapter, type ReleaseStoreFs } from './ReleaseStoreAdapter.adapter.js';
 
 const A = 'a'.repeat(40);
@@ -107,7 +108,6 @@ describe('ReleaseStoreAdapter.listCurrentChanges', () => {
       ['null', 'null'],
       ['an array', '[1,2,3]'],
       ['an array-like object', JSON.stringify({ 0: 1, 1: 2, length: 2 })],
-      ['a record that is also array-like', JSON.stringify({ ...valid, 0: 1, length: 1 })],
       ['a missing field', JSON.stringify({ ...valid, createdAtIso: undefined })],
       ['a wrong type', JSON.stringify({ ...valid, opId: 7 })],
       ['a time without a zone', JSON.stringify({ ...valid, createdAtIso: '2026-01-02T00:00:00' })],
@@ -115,7 +115,6 @@ describe('ReleaseStoreAdapter.listCurrentChanges', () => {
       ['action __proto__', JSON.stringify({ ...valid, action: '__proto__' })],
       ['action constructor', JSON.stringify({ ...valid, action: 'constructor' })],
       ['action prototype', JSON.stringify({ ...valid, action: 'prototype' })],
-      ['an unknown key', withKey('extra')],
       ['key __proto__', withKey('__proto__')],
       ['key constructor', withKey('constructor')],
       ['key prototype', withKey('prototype')],
@@ -147,6 +146,33 @@ describe('ReleaseStoreAdapter.listCurrentChanges', () => {
     await fs.symlink(path.join(tempDir, 'elsewhere'), path.join(opsDir, damagedName));
     expect(await new ReleaseStoreAdapter({ open } as unknown as Partial<ReleaseStoreFs>).listCurrentChanges({ root })).toEqual(UNREADABLE);
     expect(opened).not.toContain(damagedName);
+  });
+
+  it('gives the same known day when an operation file has an unknown key', async () => {
+    const good = await writeGood();
+    const dayOf = async (finishedAtIso: string) => {
+      const read = await adapter.listCurrentChanges({ root });
+      expect(read).toEqual({ outcome: 'read', current: B, changes: [{ ...good, finishedAtIso }] });
+      if (read.outcome !== 'read') throw new Error('not read');
+      const dayStartMs = Date.parse(finishedAtIso) + 1_000;
+      return releasesOfDay({
+        current: read.current,
+        changes: read.changes,
+        dayStartIso: new Date(dayStartMs).toISOString(),
+        dayEndIso: new Date(dayStartMs + 86_400_000).toISOString(),
+      });
+    };
+    expect(await dayOf(good.finishedAtIso)).toEqual({ outcome: 'known', releases: [B] });
+    const name = `swap-${B}.${OP}.done`;
+    await fs.writeFile(path.join(opsDir, name), JSON.stringify(record(B, OP, { extra: { a: 1 } })));
+    expect(await dayOf(await finishOf(name))).toEqual({ outcome: 'known', releases: [B] });
+  });
+
+  it('reads unreadable when current is not a link into the store', async () => {
+    const good = await writeGood();
+    expect(await adapter.listCurrentChanges({ root })).toEqual({ outcome: 'read', current: B, changes: [good] });
+    await point(path.join(tempDir, B));
+    expect(await adapter.listCurrentChanges({ root })).toEqual(UNREADABLE);
   });
 
   it('reads unreadable for more than 20,000 names in the folder', async () => {

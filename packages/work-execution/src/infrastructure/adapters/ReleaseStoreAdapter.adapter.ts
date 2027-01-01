@@ -95,8 +95,8 @@ const DIRECTORY_SYNC_UNSUPPORTED: ReadonlySet<string> = new Set(['EINVAL', 'ENOT
  */
 const CURRENT_OP_NAME = 'current-op.json';
 const CURRENT_OP_KEYS = ['version', 'sha', 'opId'] as const;
-/** The exact keys of one operation file, as `beginOperation` and `markRepointed` write them. */
-const OP_RECORD_KEYS = ['version', 'opId', 'action', 'sha', 'createdAtIso', 'repointed'] as const;
+/** No release writes these keys; any other unknown key may come from a newer release and is accepted. */
+const RESERVED_KEYS = ['__proto__', 'constructor', 'prototype'] as const;
 /** The operation files that stand for a change of `current`: finished or open, never an install. */
 const CHANGE_NAME_PATTERN = /^(?:swap|rollback)-.*\.(?:done|intent)$/s;
 /** More names than this in the operations folder are not judged. */
@@ -862,7 +862,7 @@ async function readChange(root: string, name: string, ops: ReleaseStoreFs): Prom
   if (
     parsed === null ||
     !isZonedIsoDateTime(startedAtIso) ||
-    readExactPlainRecord(JSON.parse(text), OP_RECORD_KEYS) === null
+    RESERVED_KEYS.some((key) => Object.hasOwn(JSON.parse(text), key))
   ) {
     throw new Error('damaged');
   }

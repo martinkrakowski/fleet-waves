@@ -66,6 +66,14 @@ describe('releasesOfDay', () => {
     });
   });
 
+  it('orders two changes of the same moment by sha', () => {
+    const moment = { startedAtIso: '2026-01-01T00:00:00Z', finishedAtIso: '2026-01-01T00:01:00Z' };
+    const day = { dayStartIso: '2026-01-02T00:00:00Z', dayEndIso: '2026-01-03T00:00:00Z' };
+    for (const changes of [[{ sha: A, ...moment }, { sha: B, ...moment }], [{ sha: B, ...moment }, { sha: A, ...moment }]]) {
+      expect(releasesOfDay({ current: B, changes, ...day })).toEqual({ outcome: 'known', releases: [B] });
+    }
+  });
+
   it('answers unknown while a change of the day is open', () => {
     const changes = [
       { sha: A, startedAtIso: '2026-01-01T00:00:00Z', finishedAtIso: '2026-01-01T00:01:00Z' },
