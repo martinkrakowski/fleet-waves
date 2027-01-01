@@ -116,6 +116,12 @@ import { RECORDED_OBJECTS_GIT_ENV_VARS, ownRepositoryIsReadable } from './GitClo
 import { hostVerbsOf } from './HostVerbs.helper.js';
 import type { GateJobRecord } from '../../application/ports/out/GatePredicatePort.out-port.js';
 
+/** One deleted path and whether the package.json of its matching folder could be read. */
+interface DeletedPathRead extends DeletedTestPath {
+  /** True when the path matched a named file but its package.json could not be read. */
+  readonly packageUnreadable: boolean;
+}
+
 /**
  * The operator-configured roots a relay gate may use. These values come from
  * installation configuration, never from the gate request. The adapter refuses
@@ -3869,11 +3875,10 @@ export class GatePredicateAdapter implements GatePredicatePort {
 
     const raw = rawVerdict(run, this.isRemote(executor));
     // A command that named a test file and ran none proved nothing: the
-    // runner's own line says so. Only a command without a declared coverage
-    // is read that way — a covered command reads its own count instead.
+    // runner's own line says so. Declared coverage does not change this: a
+    // coverage reader cannot tell this line from a missing summary.
     if (
       raw === 'pass' &&
-      command.coverage === undefined &&
       namedTestRun(command.argv, run.stdout, run.stderr) === 'ran-none'
     ) {
       return await this.namedTestRunResult(
@@ -4014,6 +4019,19 @@ export class GatePredicateAdapter implements GatePredicatePort {
         detail: 'exit 0, no test ran: the named test file was deleted by this change',
       };
     }
+    // A package.json that could not be read leaves the matching package
+    // unproven. It does not hide a deletion already proven in the command's own
+    // package, which the judgement above has accepted.
+    if (deleted.some((path) => path.packageUnreadable)) {
+      return {
+        name,
+        kind: 'command',
+        verdict: 'unknown',
+        exitCode: run.exitCode,
+        durationMs,
+        detail: 'exit 0, no test ran: the changed files could not be read',
+      };
+    }
     if (judgement.kind === 'repository-path') {
       return {
         name,
@@ -4038,9 +4056,10 @@ export class GatePredicateAdapter implements GatePredicatePort {
 
   /**
    * The paths the change deleted between the base and the candidate, each
-   * with the package it was in. Null when the change could not be read: git
-   * failed, timed out, or the package.json of a matching entry is no object
-   * with a string name.
+   * with the package it was in. Null when the deleted path list could not be
+   * read. A package.json of a matching folder that could not be read is kept
+   * as an unreadable match, so it can be ignored only after the command's own
+   * deletion has been proven.
    */
   private async deletedPathsOfChange(
     executor: CommandExecutorPort,
@@ -4048,7 +4067,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     baseCommit: string,
     candidateHeadSha: string,
     files: readonly NamedTestFile[],
-  ): Promise<readonly DeletedTestPath[] | null> {
+  ): Promise<readonly DeletedPathRead[] | null> {
     let run: CommandRunResult;
     try {
       run = await this.runGit(executor, worktreePath, [
@@ -4066,21 +4085,20 @@ export class GatePredicateAdapter implements GatePredicatePort {
     if (gitFailed(run) || run.exitCode !== 0) {
       return null;
     }
-    const deleted: DeletedTestPath[] = [];
+    const deleted: DeletedPathRead[] = [];
     for (const path of run.stdout.split('\0').filter((entry) => entry !== '')) {
       let packageName: string | null = null;
+      let packageUnreadable = false;
       for (const file of files) {
         const folder = packageFolderOfDeletedFile(path, file.path);
         if (folder === null) {
           continue;
         }
         packageName = await this.packageNameInFolder(executor, worktreePath, candidateHeadSha, folder);
-        if (packageName === null) {
-          return null;
-        }
+        packageUnreadable = packageName === null;
         break;
       }
-      deleted.push({ path, packageName });
+      deleted.push({ path, packageName, packageUnreadable });
     }
     return deleted;
   }

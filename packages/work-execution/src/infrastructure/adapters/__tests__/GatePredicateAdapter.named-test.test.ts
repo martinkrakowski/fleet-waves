@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { GatePredicateAdapter } from '../GatePredicateAdapter.adapter.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
+import type { GateCommand } from '../../../domain/value-objects/AcceptanceSpec.vo.js';
 import type {
   CommandExecutorPort,
   CommandRunOptions,
@@ -40,6 +41,18 @@ const SKIPPED_TEST_FILE = 'import { it } from "vitest";\nit.skip("does not run",
 
 /** The command that names the test file of the package. */
 const NAMED_COMMAND = ['yarn', 'workspace', PACKAGE, 'test', 'src/missing.test.ts'];
+
+/** The command that names the test file by its repository path. */
+const REPOSITORY_PATH_COMMAND = [
+  'yarn',
+  'workspace',
+  PACKAGE,
+  'test',
+  'packages/demo/src/missing.test.ts',
+];
+
+/** Coverage declared by a command that names a test file. */
+const COVERAGE = { reader: 'vitest-summary', unitKind: 'tests', minUnits: 1 } as const;
 
 /** The command that runs the whole package. */
 const WHOLE_COMMAND = ['yarn', 'workspace', PACKAGE, 'test'];
@@ -125,8 +138,8 @@ describe('the gate command that named a test file and ran none', { timeout: 30_0
   };
 
   /** The results of one gate run: the commit, the diff check and every command. */
-  const evaluate = async (
-    commands: readonly (readonly string[])[],
+  const evaluateCommands = async (
+    commands: readonly GateCommand[],
   ): Promise<readonly GatePredicateResult[]> => {
     const adapter = new GatePredicateAdapter({
       executorForRecordedHost: () => ({ ok: true, executor: host }),
@@ -142,7 +155,7 @@ describe('the gate command that named a test file and ran none', { timeout: 30_0
       spec: {
         commitRequired: true,
         diffCheck: true,
-        commands: commands.map((argv) => ({ argv })),
+        commands,
       },
     });
     expect(result.outcome).toBe('evaluated');
@@ -151,6 +164,12 @@ describe('the gate command that named a test file and ran none', { timeout: 30_0
     }
     return result.results;
   };
+
+  /** The results of one gate run whose commands name only their argv. */
+  const evaluate = async (
+    commands: readonly (readonly string[])[],
+  ): Promise<readonly GatePredicateResult[]> =>
+    evaluateCommands(commands.map((argv) => ({ argv })));
 
   beforeEach(() => {
     base = mkdtempSync(join(tmpdir(), 'gate-named-test-'));
@@ -199,6 +218,21 @@ describe('the gate command that named a test file and ran none', { timeout: 30_0
     expect(results[2]?.detail).toBe('exit 0, no test ran: the named test file was deleted by this change');
   });
 
+  it('applies the named test judgement to commands with declared coverage', async () => {
+    write('packages/demo/src/missing.test.ts', TEST_FILE);
+    baseCommit = commit('base');
+    unlinkSync(join(repo, 'packages', 'demo', 'src', 'missing.test.ts'));
+    head = commit('candidate');
+    const results = await evaluateCommands([
+      { argv: NAMED_COMMAND, coverage: COVERAGE },
+      { argv: REPOSITORY_PATH_COMMAND, coverage: COVERAGE },
+    ]);
+    expect(results[2]?.verdict).toBe('not-applicable');
+    expect(results[2]?.detail).toBe('exit 0, no test ran: the named test file was deleted by this change');
+    expect(results[3]?.verdict).toBe('pass');
+    expect(results[3]?.detail).toBe('exit 0, no test ran: the file is named by its repository path');
+  });
+
   it('fails when the deleted file of that name belongs to another package', async () => {
     write('packages/other/src/missing.test.ts', TEST_FILE);
     baseCommit = commit('base');
@@ -207,6 +241,19 @@ describe('the gate command that named a test file and ran none', { timeout: 30_0
     const results = await evaluate([NAMED_COMMAND]);
     expect(results[2]?.verdict).toBe('fail');
     expect(results[2]?.detail).toBe('exit 0, no test ran: no test file matches src/missing.test.ts');
+  });
+
+  it('keeps the deleted-file verdict when another package of the same name cannot be read', async () => {
+    write('packages/demo/src/missing.test.ts', TEST_FILE);
+    write('packages/other/src/missing.test.ts', TEST_FILE);
+    baseCommit = commit('base');
+    unlinkSync(join(repo, 'packages', 'demo', 'src', 'missing.test.ts'));
+    unlinkSync(join(repo, 'packages', 'other', 'src', 'missing.test.ts'));
+    write('packages/other/package.json', '{');
+    head = commit('candidate');
+    const results = await evaluate([NAMED_COMMAND]);
+    expect(results[2]?.verdict).toBe('not-applicable');
+    expect(results[2]?.detail).toBe('exit 0, no test ran: the named test file was deleted by this change');
   });
 
   it('keeps the verdict of a command frozen with a repository path and says that no test ran', async () => {
