@@ -111,7 +111,7 @@ export class ReadyUnitSourceAdapter implements ReadyUnitSourcePort {
     if (!/^[0-9a-f]{40}$/.test(commit)) {
       return { outcome: 'unreadable' };
     }
-    const log = await git('log', '--format=%s%x1f%b%x1e', commit);
+    const log = await git('log', '--no-show-signature', '--format=%s%x1f%b%x1e', commit);
     const tree = await git('ls-tree', '-r', '-z', '--name-only', commit);
     if (log === null || tree === null) {
       return { outcome: 'unreadable' };

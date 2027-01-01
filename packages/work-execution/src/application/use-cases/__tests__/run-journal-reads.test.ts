@@ -17,6 +17,7 @@ import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
 import {
   buildLaneRunStepKey,
+  laneRunParkLabelKey,
   laneRunResumeKey,
   laneRunStopForceKey,
   laneRunStopKey,
@@ -618,6 +619,17 @@ describe('LaneRunBoardReads.readRun', () => {
     await h.laneRunJournal.append(laneRunIntentEntry(ENTRY_1, RUN_ID, gate.key, null, NOW));
     await h.laneRunJournal.append(laneRunResultEntry(ENTRY_2, RUN_ID, gate.key, 'completed', 'gate-run-refused', NOW, 'git-folder-changed-before-the-command'));
     expect(await h.reads.readRun({ runId: RUN_ID, nowIso: NOW })).toMatchObject({ run: { parkDetail: 'git-folder-changed-before-the-command' } });
+  });
+
+  it('shows the merge conflict of a branch-behind park as its detail', async () => {
+    const h = makeHarness();
+    await h.laneRunRepository.create(runRecord({ parked: { reason: 'branch-behind', qualifier: null, parkedFrom: 'merging', questionId: null }, parkCount: 1 }));
+    const label = laneRunParkLabelKey(RUN_ID, '01JB0000000000000000000077');
+    if (!label.ok) throw new Error('fixture key');
+    await h.laneRunJournal.append(laneRunConductEntry('01JB0000000000000000000071', RUN_ID, 'parked', NOW));
+    await h.laneRunJournal.append(laneRunIntentEntry('01JB0000000000000000000072', RUN_ID, label.key, null, NOW));
+    await h.laneRunJournal.append(laneRunResultEntry('01JB0000000000000000000073', RUN_ID, label.key, 'completed', 'park-labelled', NOW, 'pr-merge-conflict'));
+    expect(await h.reads.readRun({ runId: RUN_ID, nowIso: NOW })).toMatchObject({ run: { parkDetail: 'pr-merge-conflict' } });
   });
 
   it('lists a run with its bounded journal and halt/driver facts', async () => {

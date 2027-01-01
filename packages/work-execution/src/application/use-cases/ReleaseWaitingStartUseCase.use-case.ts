@@ -58,7 +58,7 @@ export type ReleaseWaitingStartRefusal =
   | 'store-unavailable';
 
 export type ReleaseWaitingStartResult =
-  | { readonly outcome: StoredOutcome; readonly record: WaitingStartRecord }
+  | { readonly outcome: StoredOutcome; readonly record: WaitingStartRecord; readonly warnings?: readonly string[] }
   | { readonly outcome: 'refused'; readonly reason: ReleaseWaitingStartRefusal };
 
 const MAX_PROSE_BYTES = 64 * 1024;
@@ -90,6 +90,19 @@ const fail = (reason: ReleaseWaitingStartRefusal): { readonly ok: false; readonl
 });
 
 const refused = (reason: ReleaseWaitingStartRefusal): ReleaseWaitingStartResult => ({ outcome: 'refused', reason });
+
+/** The admission's warnings when it carried a non-empty list of texts; any other or unreadable value is left out. */
+function warningsOf(admission: AdmitBriefResult): readonly string[] | undefined {
+  try {
+    const { warnings } = admission;
+    if (!Array.isArray(warnings) || warnings.length === 0 || !warnings.every((text) => typeof text === 'string')) {
+      return undefined;
+    }
+    return Object.freeze([...warnings]);
+  } catch {
+    return undefined;
+  }
+}
 
 function hasReservedKey(value: unknown): boolean {
   if (typeof value !== 'object' || value === null) return false;
@@ -149,8 +162,9 @@ export class ReleaseWaitingStartUseCase {
       if (!brief.ok) return refused(brief.reason);
       const order = await this.checkWorkOrder(request, input.batchIds);
       if (!order.ok) return refused(order.reason);
-      if (!(await this.admitted(request, input, brief.value, order.value))) return refused('brief-not-ready');
-      return await this.record(request, input, brief.value);
+      const admission = await this.admitted(request, input, brief.value, order.value);
+      if (admission === null) return refused('brief-not-ready');
+      return await this.record(request, input, brief.value, admission);
     } catch {
       return refused('store-unavailable');
     }
@@ -191,12 +205,13 @@ export class ReleaseWaitingStartUseCase {
       : fail('prerequisite-missing');
   }
 
+  /** The admission when it called the brief ready, else null; a refusal carries no warnings. */
   private async admitted(
     request: BriefRequest,
     input: ReleaseWaitingStartInput,
     brief: string,
     order: WorkOrderRecord,
-  ): Promise<boolean> {
+  ): Promise<AdmitBriefResult | null> {
     try {
       const result = await this.deps.admit({
         workOrderId: request.workOrderId,
@@ -207,9 +222,9 @@ export class ReleaseWaitingStartUseCase {
         batchIds: input.batchIds,
         ...(isPlatformRepository(order.repository) ? { platformGate: true } : {}),
       });
-      return result.outcome === 'ready';
+      return result.outcome === 'ready' ? result : null;
     } catch {
-      return false;
+      return null;
     }
   }
 
@@ -217,9 +232,12 @@ export class ReleaseWaitingStartUseCase {
     request: BriefRequest,
     input: ReleaseWaitingStartInput,
     brief: string,
+    admission: AdmitBriefResult,
   ): Promise<ReleaseWaitingStartResult> {
     const fields = Object.entries(request.fields).filter(([key]) => key !== 'handWrittenBriefPath');
     const payload = JSON.stringify({ ...Object.fromEntries(fields), proseMarkdown: brief });
+    // Read before the write: once the start is stored, nothing may turn the answer into a refusal.
+    const warnings = warningsOf(admission);
     const result = await this.deps.store.release(
       {
         workOrderId: request.workOrderId,
@@ -239,7 +257,11 @@ export class ReleaseWaitingStartUseCase {
       },
       payload,
     );
-    if ('record' in result) return { outcome: result.outcome, record: result.record };
+    if ('record' in result) {
+      return warnings === undefined
+        ? { outcome: result.outcome, record: result.record }
+        : { outcome: result.outcome, record: result.record, warnings };
+    }
     const { outcome } = result;
     return refused(outcome === 'unreadable' || outcome === 'unavailable' ? 'store-unavailable' : outcome);
   }
