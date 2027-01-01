@@ -17,7 +17,9 @@ import { secondRunClaimEntryId, secondRunPassEntryId } from '../../../domain/exe
 import type { ActionJournalEntryRecord, AttemptRecord } from '../../../domain/execution-records.js';
 import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { LaneRunParkRequest } from '../../ports/out/LaneRunParkNoticePort.out-port.js';
-import { hasUnreadableGateRow, nonPassingGatePredicatesOf, storedDetailOf } from '../RequestAttemptAcceptanceUseCase.use-case.js';
+import {
+  hasUnreadableGateRow, nonPassingGatePredicatesOf, nonPassingSlowGatePredicatesOfRun, storedDetailOf,
+} from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import { fixingFailureSourceOf } from './fixing-source.js';
 import { readVerifiedFrozenManifest } from './frozen-manifest.js';
 import { performPark } from './step-context.js';
@@ -48,23 +50,32 @@ interface AttemptFailure {
 }
 
 /**
- * Whether a failing file is known to be repo-relative: under a workspace directory. Any other path, such as
- * `src/x.test.ts`, may be relative to a package as much as to the repository, so it counts as unknown.
+ * Whether a failing file is known to be repo-relative: under a workspace directory, or a shell test, which only the
+ * repository's own shell test runner names. Any other path, such as `src/x.test.ts`, may be relative to a package as
+ * much as to the repository, so it counts as unknown.
  */
 function isPlacedPath(file: string): boolean {
-  return /^(?:apps|packages)\/[^/]+\//.test(file);
+  return /^(?:apps|packages)\/[^/]+\//.test(file) || /^tests\/[^/]+\.test\.sh$/.test(file);
 }
 
-async function failureOf(ctx: AdvanceStepContext, attempt: AttemptRecord, owned: readonly string[]): Promise<AttemptFailure> {
+/** The failure of the attempt's latest gate run, or of its slow-gate run `slowRun` alone (0 is the first). */
+async function failureOf(
+  ctx: AdvanceStepContext,
+  attempt: AttemptRecord,
+  owned: readonly string[],
+  slowRun?: number,
+): Promise<AttemptFailure> {
   const head = attempt.artifacts!.headCommit;
   const journal = await ctx.deps.executionJournal!.listJournalEntriesForAttempt(attempt.id);
-  const predicates = nonPassingGatePredicatesOf(journal, attempt.id, head);
+  const predicates = slowRun === undefined
+    ? nonPassingGatePredicatesOf(journal, attempt.id, head)
+    : nonPassingSlowGatePredicatesOfRun(journal, attempt.id, head, slowRun);
   const prefix = `${attempt.id}:accept:${head}:`;
   const gated = journal.some(
     (entry) => entry.action === 'accept' && entry.attemptId === attempt.id && entry.id.startsWith(prefix),
   );
   // A row that cannot be read may be a failure of any kind, so the files are then unknown.
-  const onlyOutside = !hasUnreadableGateRow(journal, attempt.id, head) && predicates.length > 0 && predicates.every(
+  const onlyOutside = !hasUnreadableGateRow(journal, attempt.id, head, slowRun) && predicates.length > 0 && predicates.every(
     (predicate) =>
       predicate.kind === 'command' &&
       predicate.verdict === 'fail' &&
@@ -100,7 +111,7 @@ export interface OutsideOwnedGate {
   readonly spent: readonly FailingTestReport[] | null;
 }
 
-/** The accept detail of a head whose slow gate passed only on the second run. */
+/** The accept detail of a head whose slow gate passed only when run again after an unchanged fix round. */
 export const SECOND_RUN_PASS_DETAIL = 'passed-on-second-run';
 
 const NOT_OUTSIDE: OutsideOwnedGate = { onlyOutside: false, spent: null };
@@ -143,17 +154,17 @@ export async function outsideOwnedGateOf(
   }
 }
 
-/** The accept keys at the head whose slow gate failed. */
-function slowRejectionsAt(entries: readonly LaneRunJournalEntryRecord[], runId: string, head: string, detail: string): number {
-  const keys = new Set<string>();
+/** The slow-gate run numbers (0 is the first) of the accept keys at the head that ended with `detail`, in order. */
+function slowRunsAt(entries: readonly LaneRunJournalEntryRecord[], runId: string, head: string, detail: string): readonly number[] {
+  const runs = new Map<string, number>();
   for (const entry of entries) {
     if (entry.kind !== 'result' || entry.runId !== runId || entry.key === null || entry.detail !== detail) continue;
     const parsed = parseLaneRunKey(entry.key);
     if (parsed !== null && parsed.kind === 'step' && parsed.step === 'accept' && parsed.head12 === head.slice(0, 12)) {
-      keys.add(entry.key);
+      runs.set(entry.key, parsed.retry ?? 0);
     }
   }
-  return keys.size;
+  return [...runs.values()].sort((a, b) => a - b);
 }
 
 interface SecondRunClaim {
@@ -175,9 +186,10 @@ async function claimAt(ctx: AdvanceStepContext, record: LaneRunRecord, head: str
 }
 
 /**
- * The tests a fix round that changed nothing was handed, when its head is owed one more slow-gate run: exactly one
- * slow-gate failure at the head, and every failing test known and none in an owned path. Throws when a fact it
- * needs cannot be read.
+ * The tests that failed at the head of a fix round that changed nothing, when that head is owed one more slow-gate
+ * run: every failing test known and none in an owned path, after one slow-gate failure, or after two (the first and
+ * its immediate retry) that have no failing file in common. A file that failed twice is no chance failure, so it is
+ * owed nothing. Throws when a fact it needs cannot be read.
  */
 async function owedRerunOf(
   ctx: AdvanceStepContext,
@@ -188,11 +200,27 @@ async function owedRerunOf(
 ): Promise<readonly FailingTestReport[] | null> {
   const previous = await ctx.deps.attemptRepo.findAttemptById(latest.priorAttemptId!);
   if (previous === null || previous.artifacts === null) throw new Error('the prior attempt cannot be read');
-  if (previous.artifacts.headCommit !== head || slowRejectionsAt(entries, record.runId, head, 'slow-gate') !== 1) return null;
+  const failedRuns = slowRunsAt(entries, record.runId, head, 'slow-gate');
+  if (previous.artifacts.headCommit !== head || failedRuns.length < 1 || failedRuns.length > 2) return null;
   const owned = (await ctx.deps.workOrderRepo?.findWorkOrderById(record.workOrderId))?.ownedPaths;
   if (owned === undefined || owned.length === 0) throw new Error('the owned paths cannot be read');
-  const before = await failureOf(ctx, previous, owned);
-  return before.files === null ? null : failingTestReportsOf(before.files, before.tails);
+  if (failedRuns.length === 1) {
+    const before = await failureOf(ctx, previous, owned);
+    return before.files === null ? null : allReportsOf(before.files, before.tails);
+  }
+  const first = await failureOf(ctx, previous, owned, failedRuns[0]);
+  const retry = await failureOf(ctx, previous, owned, failedRuns[1]);
+  if (first.files === null || retry.files === null || first.files.some((file) => retry.files!.includes(file))) return null;
+  // Read apart: a file has its test name and excerpt from the run it failed in.
+  const firstReports = allReportsOf(first.files, first.tails);
+  const retryReports = allReportsOf(retry.files, retry.tails);
+  return firstReports === null || retryReports === null ? null : [...firstReports, ...retryReports];
+}
+
+/** One report per file, or null when the list is too long to report whole: the callers compare each with the lane's diff. */
+function allReportsOf(files: readonly string[], tails: readonly string[]): readonly FailingTestReport[] | null {
+  const reports = failingTestReportsOf(files, tails);
+  return reports.length < files.length ? null : reports;
 }
 
 /** The head of an unchanged-or-not fix round that may be a second run, else null: an unknown head never is. */
@@ -241,8 +269,9 @@ async function frozenChecksOf(ctx: AdvanceStepContext, attempt: AttemptRecord | 
 
 /**
  * What the accept may run at this head. A re-run is recorded here, before the slow gate is asked. The limit is on
- * results, not runs: at most two slow-gate results (passed or failed) per head. A run that stopped before its result
- * was stored, or answered `unknown`, gave no result, so running again then is right.
+ * results, not runs: at most two slow-gate results (passed or failed) per head, and a third only when the first two
+ * failed in different unowned files. A run that stopped before its result was stored, or answered `unknown`, gave no
+ * result, so running again then is right.
  */
 export async function slowRunKindOf(
   ctx: AdvanceStepContext,
@@ -254,11 +283,11 @@ export async function slowRunKindOf(
     const head = rerunHeadOf(ctx, latest);
     if (head === null) return { kind: 'usual' };
     const entries = await ctx.deps.runJournal.listForRun(record.runId);
-    if (slowRejectionsAt(entries, record.runId, head, 'slow-gate') === 0) return { kind: 'usual' };
+    if (slowRunsAt(entries, record.runId, head, 'slow-gate').length === 0) return { kind: 'usual' };
     const claim = await claimAt(ctx, record, head);
     if (claim !== null) {
       if (claim.attemptId === latest.id) return { kind: 'second', failedFirst: claim.failedFirst };
-      if (slowRejectionsAt(entries, record.runId, head, SECOND_RUN_PASS_DETAIL) === 0) return { kind: 'spent' };
+      if (slowRunsAt(entries, record.runId, head, SECOND_RUN_PASS_DETAIL).length === 0) return { kind: 'spent' };
       // The stored pass stands only for the same checks.
       const claimed = await ctx.deps.attemptRepo.findAttemptById(claim.attemptId);
       if ((await frozenChecksOf(ctx, claimed)) !== (await frozenChecksOf(ctx, latest))) return { kind: 'unknown' };
@@ -266,7 +295,7 @@ export async function slowRunKindOf(
     }
     const failedFirst = await owedRerunOf(ctx, record, entries, latest, head);
     if (failedFirst === null) {
-      return slowRejectionsAt(entries, record.runId, head, 'slow-gate') > 1 ? { kind: 'spent' } : { kind: 'usual' };
+      return slowRunsAt(entries, record.runId, head, 'slow-gate').length > 1 ? { kind: 'spent' } : { kind: 'usual' };
     }
     await ctx.deps.executionJournal!.appendJournalEntry!(
       secondRunEntry(record, latest, secondRunClaimEntryId(latest.id, head), { secondRun: 'started', failedFirst: namesOf(failedFirst) }, recordedAtIso),

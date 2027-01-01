@@ -407,8 +407,9 @@ function pullRequestSnapshot(value: unknown, isProxy: IsProxy): PullRequestSnaps
   if (answer === null || answer.outcome !== 'found') {
     return null;
   }
-  const pr = readExactPlainRecord(answer.pullRequest, [...PR_KEYS]);
-  if (pr === null || typeof pr.number !== 'number' || !Number.isSafeInteger(pr.number) || pr.number < 1 || !['open', 'merged', 'closed'].includes(pr.state as string) || !['clean', 'behind', 'blocked', 'unknown'].includes(pr.mergeState as string) || typeof pr.headSha !== 'string' || !SHA_40.test(pr.headSha) || !validBranch(pr.headRef) || typeof pr.baseRef !== 'string' || pr.baseRef.length === 0 || typeof pr.isCrossRepository !== 'boolean' || typeof pr.headRepositoryOwner !== 'string' || (pr.mergedAtIso !== null && typeof pr.mergedAtIso !== 'string') || (pr.closedAtIso !== null && typeof pr.closedAtIso !== 'string') || (pr.mergeCommitSha !== null && typeof pr.mergeCommitSha !== 'string')) {
+  // `conflicted` is there only for a pull request that conflicts with its base, and then it is true.
+  const pr = readExactPlainRecord(answer.pullRequest, [...PR_KEYS]) ?? readExactPlainRecord(answer.pullRequest, [...PR_KEYS, 'conflicted']);
+  if (pr === null || (Object.hasOwn(pr, 'conflicted') && pr.conflicted !== true) || typeof pr.number !== 'number' || !Number.isSafeInteger(pr.number) || pr.number < 1 || !['open', 'merged', 'closed'].includes(pr.state as string) || !['clean', 'behind', 'blocked', 'unknown'].includes(pr.mergeState as string) || typeof pr.headSha !== 'string' || !SHA_40.test(pr.headSha) || !validBranch(pr.headRef) || typeof pr.baseRef !== 'string' || pr.baseRef.length === 0 || typeof pr.isCrossRepository !== 'boolean' || typeof pr.headRepositoryOwner !== 'string' || (pr.mergedAtIso !== null && typeof pr.mergedAtIso !== 'string') || (pr.closedAtIso !== null && typeof pr.closedAtIso !== 'string') || (pr.mergeCommitSha !== null && typeof pr.mergeCommitSha !== 'string')) {
     return null;
   }
   return pr as unknown as PullRequestSnapshot;

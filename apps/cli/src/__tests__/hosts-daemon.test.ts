@@ -886,6 +886,10 @@ describe("fleet-v2 hosts daemon", () => {
         error: "--unit must be given only once\n",
       },
       {
+        argv: ["uninstall", "--scheduler", "systemd", "--unit=driver", "--unit=daemon", "--apply"],
+        error: "--unit must be given only once\n",
+      },
+      {
         argv: ["uninstall", "--scheduler", "systemd", "--unit", "driver", "--unit=daemon", "--apply"],
         error: "--unit must be given only once\n",
       },
@@ -898,7 +902,15 @@ describe("fleet-v2 hosts daemon", () => {
         error: "--scheduler must be given only once\n",
       },
       {
+        argv: ["install", "--scheduler=systemd", "--scheduler=systemd"],
+        error: "--scheduler must be given only once\n",
+      },
+      {
         argv: ["show", "--scheduler=systemd", "--scheduler", "systemd"],
+        error: "--scheduler must be given only once\n",
+      },
+      {
+        argv: ["show", "--scheduler", "systemd", "--scheduler", "systemd"],
         error: "--scheduler must be given only once\n",
       },
     ];
@@ -917,15 +929,56 @@ describe("fleet-v2 hosts daemon", () => {
       expect(readFileSync(daemonService, "utf8")).toBe(daemonServiceText);
       expect(readFileSync(daemonTimer, "utf8")).toBe(daemonTimerText);
     }
-    const { io, stdout, stderr } = mockIo();
-    const helpCode = await hostsCommand(
-      ["daemon", "install", "--help", "--unit", "driver", "--unit", "daemon"],
-      io,
-      { installationFile: file },
+    for (const helpToken of ["--help", "-h"]) {
+      const { io, stdout, stderr } = mockIo();
+      const helpCode = await hostsCommand(
+        ["daemon", "install", helpToken, "--unit", "driver", "--unit", "daemon"],
+        io,
+        { installationFile: file },
+      );
+      expect(helpCode).toBe(0);
+      expect(stdout.join("")).toContain("Usage: fleet-v2 hosts");
+      expect(stderr.join("")).toBe("");
+    }
+  });
+
+  it("hosts daemon refuses a repeated option before reading the installation file and leaves the unit directory unchanged", async () => {
+    const dir = makeTempDir();
+    const missingFile = path.join(dir, "missing-fleet.json");
+    const unitDir = path.join(dir, "units");
+    mkdirSync(unitDir);
+    writeFileSync(
+      path.join(unitDir, "fleet-v2-daemon.service"),
+      "[Unit]\nDescription=existing daemon service\n",
+      "utf8",
     );
-    expect(helpCode).toBe(0);
-    expect(stdout.join("")).toContain("Usage: fleet-v2 hosts");
-    expect(stderr.join("")).toBe("");
+    writeFileSync(
+      path.join(unitDir, "fleet-v2-daemon.timer"),
+      "[Unit]\nDescription=existing daemon timer\n",
+      "utf8",
+    );
+    const before = readdirSync(unitDir).sort();
+    const cases: ReadonlyArray<{ readonly argv: readonly string[]; readonly error: string }> = [
+      {
+        argv: ["uninstall", "--scheduler", "systemd", "--unit", "driver", "--unit", "daemon", "--apply"],
+        error: "--unit must be given only once\n",
+      },
+      {
+        argv: ["install", "--scheduler", "systemd", "--scheduler", "systemd"],
+        error: "--scheduler must be given only once\n",
+      },
+    ];
+    for (const sample of cases) {
+      const { io, stdout, stderr } = mockIo();
+      const code = await hostsCommand(["daemon", ...sample.argv], io, {
+        installationFile: missingFile,
+      });
+      expect(code).toBe(2);
+      expect(stdout.join("")).toBe("");
+      expect(stderr.join("")).toContain(sample.error);
+      expect(stderr.join("")).not.toContain("installation: absent");
+      expect(readdirSync(unitDir).sort()).toEqual(before);
+    }
   });
 
   it("hosts daemon accepts a repeated --apply", async () => {

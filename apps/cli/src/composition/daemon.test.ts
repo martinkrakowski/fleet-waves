@@ -92,6 +92,27 @@ function makeInput(overrides: Partial<ComposeDaemonInput> = {}): ComposeDaemonIn
 
 afterAll(() => {});
 
+describe('composeDaemon and the scope of the conductor halt', () => {
+  it.each([
+    ['new-model-work', false],
+    ['all', true],
+  ] as const)('a halt of scope %s makes the tick halted: %s', async (scope, halted) => {
+    const input = makeInput({});
+    const composed = composeDaemon({
+      ...input,
+      conductor: {
+        ...input.conductor,
+        halt: {
+          read: async () => ({ state: 'halted', record: { version: 1, halted: true, changedAtIso: FRESH_NOW } }),
+          haltScope: async () => scope,
+        },
+      },
+    } as unknown as ComposeDaemonInput);
+    const tick = await composed.runDaemonTick.runTick({ tickId: `tick-0${'1'.repeat(25)}`, repositories: [], forgeReachable: true });
+    expect(tick.status?.halted).toBe(halted);
+  });
+});
+
 describe('composeDaemon killall marker wiring (KA3-1)', () => {
   it('composeDaemon wires killallHalt and killallTrainPause read-only when stateDir is set so halted or paused markers stop tick and merge pass without mutating disk', async () => {
     // Guard: the `durable ? ... readOnly: true` wiring. The daemon reads the

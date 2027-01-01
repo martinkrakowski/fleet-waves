@@ -315,6 +315,22 @@ describe('OwnerAlertStateFileAdapter', () => {
     expect(await fs.readdir(path.dirname(storePath(dir)))).toEqual(['state.json']);
   });
 
+  it('a read-only store reports a damaged state file as unreadable without creating a lock or other file', async () => {
+    const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir, readOnly: true });
+    const cases: readonly (readonly [string, string, string])[] = [
+      ['corrupt json', '{damaged', 'corrupt-json'],
+      ['invalid schema', envelope({ state: null }), 'invalid-schema'],
+    ];
+
+    for (const [name, text, reason] of cases) {
+      await writeStoreBytes(dir, text);
+
+      expect(await adapter.read(), name).toEqual({ outcome: 'unreadable', reason });
+      expect(await fs.readFile(storePath(dir), 'utf8'), name).toBe(text);
+      expect(await fs.readdir(path.dirname(storePath(dir))), name).toEqual(['state.json']);
+    }
+  });
+
   it('a read-only store answers while another holder keeps the lock', async () => {
     const lockPath = `${storePath(dir)}.lock`;
     let release = (): void => undefined;

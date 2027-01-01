@@ -62,6 +62,7 @@ import {
   InspectAttemptUseCase,
   InspectWorkOrderUseCase,
   KillallHaltMarkerAdapter,
+  haltForWorkWithoutModel,
   KillallTrainPauseAdapter,
   AttemptDiffFactsAdapter,
   cloneForAttemptFromProfiles,
@@ -883,7 +884,8 @@ export function composeExecution(input: ComposeExecutionInput) {
     : new LandAdoptionFileRepositoryAdapter({ isProxy: types.isProxy });
   const enqueueMerge = new EnqueueMergeUseCase({
     queue: mergeQueueRepository,
-    halt: conductorHalt,
+    // A merge calls no model, so a halt of new model work only does not stop it.
+    halt: haltForWorkWithoutModel(conductorHalt),
     killallHalt,
     killallTrainPause,
     isProxy: types.isProxy,

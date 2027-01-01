@@ -12,6 +12,7 @@ export * from "./finding-causes.js";
 export * from "./finding-citations.js";
 export * from "./json-duplicate-keys.js";
 export * from "./mutation-proof.js";
+export * from "./named-breaks.js";
 export * from "./placeholder-evidence.js";
 export * from "./required-receipts.js";
 export * from "./review-answer-schema.js";
