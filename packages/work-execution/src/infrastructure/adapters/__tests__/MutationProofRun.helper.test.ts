@@ -2,7 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
-  rmSync, symlinkSync, writeFileSync,
+  rmSync, symlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -33,6 +33,8 @@ const HEAD_TEST = `import { it, expect } from 'vitest';
 import { value } from './prod.mjs';
 it('head test depends on source', () => expect(value).toBe(2));
 `;
+/** Prints 2 MB on each output stream. */
+const NOISE = 'head -c 2000000 /dev/zero | tr "\\0" x; echo; head -c 2000000 /dev/zero | tr "\\0" x >&2\n';
 const COMMAND = ['vitest', 'run', 'src'];
 
 interface HarnessOptions {
@@ -44,6 +46,10 @@ interface HarnessOptions {
   readonly headExtra?: Record<string, string | Buffer>;
   readonly headTest?: string;
   readonly globalGitConfig?: boolean;
+  /** Links of the base commit: name and target. */
+  readonly baseLinks?: Record<string, string>;
+  /** Install and build print 2 MB on each stream. */
+  readonly noisyYarn?: boolean;
   /** Start every host command inside the caller's checkout. */
   readonly executorCwdIsRepo?: boolean;
 }
@@ -103,7 +109,7 @@ function makeHarness(options: HarnessOptions = {}): Harness {
   const gateTmp = join(root, 'gate-tmp');
   const lockDir = join(root, 'locks');
   for (const dir of [repo, bin, state, gateTmp, lockDir]) mkdirSync(dir, { recursive: true });
-  scriptAt(join(bin, 'yarn'), `if [ "$1" = install ]; then
+  scriptAt(join(bin, 'yarn'), `${options.noisyYarn === true ? NOISE : ''}if [ "$1" = install ]; then
   echo install >> "$HOME/order"
   [ -f "$HOME/fail-install" ] && exit 4
   [ -e node_modules ] || ln -s "${NODE_MODULES}" node_modules
@@ -122,6 +128,7 @@ exit 2`);
   writeFile(repo, 'src/prod.mjs', 'export const value = 1;\n');
   writeFile(repo, 'src/base.test.mjs', BASE_TEST);
   for (const [name, content] of Object.entries(options.baseExtra ?? {})) writeFile(repo, name, content);
+  for (const [name, target] of Object.entries(options.baseLinks ?? {})) symlinkSync(target, join(repo, name));
   sh(repo, 'git add -A && git commit -qm base');
   const base = sh(repo, 'git rev-parse HEAD');
 
@@ -560,6 +567,114 @@ exec "$@"`);
       expect(objects.length).toBeGreaterThanOrEqual(4);
       expect(objects.filter((line) => !/^[0-9a-f]{40} blob \d+$/.test(line))).toEqual([]);
     }
+  });
+  it('runs no filter or diff program that the checkout configures, with or without an earlier read', async () => {
+    for (const readFirst of [true, false]) {
+      const h = harnessWithSnapshot({ baseExtra: { '.gitattributes': '*.mjs filter=probe diff=probe\n' } });
+      const marker = join(h.root, 'marker');
+      const configPath = join(h.repo, '.git/config');
+      const config = readFileSync(configPath);
+      scriptAt(join(h.root, 'ran.sh'), `echo ran >> "${marker}"\ncat`);
+      writeFile(h.repo, 'src/prod.mjs', 'export const value = 2; // not staged\n');
+      let diff = sh(h.repo, `git -c diff.autoRefreshIndex=false diff --no-color --full-index --no-renames ${h.base} --`) + '\n';
+      if (readFirst) {
+        const read = await h.readDiff();
+        if (!read.ok) throw new Error('unreachable');
+        expect(read.diff).toBe(diff);
+        diff = read.diff;
+      }
+      for (const key of ['filter.probe.clean', 'filter.probe.smudge', 'filter.probe.process', 'diff.probe.textconv', 'diff.probe.command', 'diff.external']) {
+        sh(h.repo, `git config ${key} "${join(h.root, 'ran.sh')}"`);
+      }
+      expect(await h.readDiff()).toEqual({ ok: false, reason: 'worktree-untrusted' });
+      const request = { worktreePath: h.repo, baseCommit: h.base, diff, testCommand: COMMAND };
+      expect(await h.port().runBaselineTests(request)).toEqual({ ok: true, run: { result: 'pass', testCount: 2 } });
+      expect(await h.port().runRevertedTests({ ...request, sourcePatch: sourcePatchOf(diff) }))
+        .toEqual({ ok: true, run: { result: 'fail', testCount: 2 } });
+      expect(existsSync(marker)).toBe(false);
+      // The same read by plain git does run them, so the marker can appear.
+      spawnSync('git', ['-c', 'diff.autoRefreshIndex=false', 'diff', h.base, '--'], { cwd: h.repo });
+      expect(existsSync(marker)).toBe(true);
+      writeFileSync(configPath, config);
+      writeFile(h.repo, 'src/prod.mjs', 'export const value = 2;\n');
+    }
+  });
+  it('refuses a diff that names git data or a file behind a link, and touches neither', async () => {
+    const victims = mkdtempSync(join(tmpdir(), 'fleet-mutation-proof-victims-'));
+    try {
+      writeFile(victims, 'file', 'kept\n');
+      const h = harnessWithSnapshot({
+        baseExtra: { '.gitattributes': '*.mjs filter=probe\n' }, baseLinks: { out: victims }, removeBaseFiles: ['out'],
+      });
+      const configPath = join(h.repo, '.git/config');
+      const config = readFileSync(configPath);
+      const real = await h.readDiff();
+      if (!real.ok) throw new Error('unreachable');
+      scriptAt(join(h.root, 'ran.sh'), `echo ran >> "${join(h.root, 'marker')}"\ncat`);
+      sh(h.repo, `git config filter.probe.clean "${join(h.root, 'ran.sh')}"`);
+      const section = (name: string) =>
+        `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -1 +1 @@\n-x\n+y\n`;
+      for (const diff of [section('.git/config') + real.diff, section('src/../.git/config') + real.diff, section('out/file')]) {
+        expect(await h.port().runBaselineTests({ worktreePath: h.repo, baseCommit: h.base, diff, testCommand: COMMAND }))
+          .toEqual({ ok: false, reason: 'worktree-changed' });
+      }
+      expect(existsSync(join(h.root, 'marker'))).toBe(false);
+      expect(readFileSync(join(victims, 'file'), 'utf8')).toBe('kept\n');
+      expect(h.order()).toEqual([]);
+      writeFileSync(configPath, config);
+    } finally {
+      rmSync(victims, { recursive: true, force: true });
+    }
+  });
+  it('reads a touched but unchanged file as unchanged and does not rewrite the index', async () => {
+    const h = harnessWithSnapshot({ baseExtra: { 'bin.dat': Buffer.from([0, 1, 2]) } });
+    const touched = ['bin.dat', 'package.json', 'src/base.test.mjs', 'src/prod.mjs'];
+    const before = await h.readDiff();
+    if (!before.ok) throw new Error('unreachable');
+    for (const name of touched) utimesSync(join(h.repo, name), 1_000_000, 1_000_000);
+    expect(sh(h.repo, 'git diff-files --name-only').split('\n')).toEqual(touched);
+    expect(await h.readDiff()).toEqual(before);
+    expect(await h.port().runBaselineTests({ worktreePath: h.repo, baseCommit: h.base, diff: before.diff, testCommand: COMMAND }))
+      .toEqual({ ok: true, run: { result: 'pass', testCount: 2 } });
+    expect(readFileSync(join(h.repo, '.git/index')).equals(h.initialIndex)).toBe(true);
+  });
+  it('still sweeps behind many records that cannot be swept, and drops those without a folder', async () => {
+    const h = harnessWithSnapshot();
+    const otherBase = join(h.root, 'other-tmp');
+    const record = (name: string, base: string, makeFolder: boolean) => {
+      writeFile(h.state, `${name}/tmpbase`, `${base}\n`);
+      writeFile(h.state, `${name}/private`, `${join(base, name)}\n`);
+      writeFile(h.state, `${name}/started`, `${Math.floor(Date.now() / 1000) - 4000}\n`);
+      if (makeFolder) mkdirSync(join(base, name), { recursive: true });
+    };
+    const other: string[] = [];
+    for (let i = 0; i < 9; i += 1) {
+      record(`fleet-mutation-proof.Agone${i}`, h.gateTmp, false);
+      record(`fleet-mutation-proof.Bgone${i}`, otherBase, false);
+      other.push(`fleet-mutation-proof.Other${i}`);
+      record(other[i]!, otherBase, true);
+    }
+    record('fleet-mutation-proof.Zlast0', h.gateTmp, true);
+    const diff = await h.readDiff();
+    if (!diff.ok) throw new Error('unreachable');
+    expect(await h.port().runBaselineTests({ worktreePath: h.repo, baseCommit: h.base, diff: diff.diff, testCommand: COMMAND }))
+      .toEqual({ ok: true, run: { result: 'pass', testCount: 2 } });
+    const left = [...h.records()].sort();
+    rmSync(h.state, { recursive: true, force: true });
+    expect(h.folders()).toEqual([]);
+    expect(left).toEqual(other);
+    expect(readdirSync(otherBase).sort()).toEqual(other);
+  });
+  it('keeps no output of install, build or tests, and answers as without it', async () => {
+    const h = harnessWithSnapshot({ noisyYarn: true });
+    scriptAt(join(h.root, 'noisy.sh'), `${NOISE}find "$TMPDIR/.." -maxdepth 1 -type f -size +64k > "$HOME/large"\nexec "$@"`);
+    const diff = await h.readDiff();
+    if (!diff.ok) throw new Error('unreachable');
+    expect(await h.port().runBaselineTests({
+      worktreePath: h.repo, baseCommit: h.base, diff: diff.diff,
+      testCommand: ['sh', '-c', 'exec "$HOME/noisy.sh" "$@"', 'noisy', ...COMMAND],
+    })).toEqual({ ok: true, run: { result: 'pass', testCount: 2 } });
+    expect(readFileSync(join(h.root, 'large'), 'utf8')).toBe('');
   });
   it('names itself a shadow measurement, also when its options are refused', () => {
     expect(makeHarness().port().mode).toBe('shadow');

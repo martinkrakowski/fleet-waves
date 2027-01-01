@@ -21,6 +21,17 @@
  * same user, and it makes the report the answer is read from, so an answer is
  * not evidence against a command that sets out to mislead. It must not decide a
  * gate, a review or a merge; `ShadowMutationProofPort.mode` says so in the type.
+ *
+ * Git calls in the caller's checkout, and why none runs a program it configures:
+ * - `readDiff` first refuses untrusted settings (filters, external diff, text
+ *   conversion, hooks) and checked-out nested repositories. Only then does it
+ *   list untracked names and read the diff, which also passes `--no-ext-diff`
+ *   and `--no-textconv` and leaves the index alone.
+ * - A run makes one call, `rev-parse --git-common-dir`. It reads no file of the
+ *   checkout, no attribute and no nested repository, so settings that change
+ *   after the read do not matter.
+ * Every other git call of a run works in the copy, which has settings of its own
+ * and no filter; a diff that names anything in a `.git` folder is refused.
  */
 
 import {
@@ -77,12 +88,18 @@ export interface ShadowMutationProofPort extends MutationProofPort {
   readonly mode: 'shadow';
 }
 
-/** The one diff command used for the read, the name list and the copy's binding check. */
+/** The one diff command used for the read and the copy's binding check. */
 export const MUTATION_DIFF_GIT_ARGS = [
   '-c', 'core.quotePath=true', 'diff', '--no-color', '--no-ext-diff', '--no-textconv',
   '--full-index', '--no-renames', '--src-prefix=a/', '--dst-prefix=b/', '-U3',
   '--diff-algorithm=myers', '--no-indent-heuristic', '--ignore-submodules=none',
 ] as const;
+
+/**
+ * Without this, `git diff` rewrites the index of the checkout when a file was
+ * touched but not changed, whatever `GIT_OPTIONAL_LOCKS` says.
+ */
+const KEEP_INDEX_GIT_ARGS = ['-c', 'diff.autoRefreshIndex=false'] as const;
 
 const HOST_DIFF_ENV = ['env', 'GIT_CONFIG_NOSYSTEM=1', 'GIT_CONFIG_GLOBAL=/dev/null', 'GIT_OPTIONAL_LOCKS=0'];
 const GIT_PINS_SH = CLONE_GIT_CONFIG_PINS.join(' ');
@@ -92,9 +109,37 @@ const COPY_GIT_ENV_SH = [
   ...CLONE_LOCAL_GIT_ENV_VARS, ...RECORDED_OBJECTS_GIT_ENV_VARS,
 ].filter((value, index, all) => all.indexOf(value) === index).join(' ');
 
+/** Walk the folders above `$name`; `$linked` is yes when one of them is a link under the folder `$1`. */
+const LINKED_PARENT_SH = String.raw`linked_parent() {
+  linked=no; p=$name
+  while :; do
+    case $p in */*) p=${"$"}{p%/*};; *) break;; esac
+    [ ! -L "$1/$p" ] || linked=yes
+  done
+}
+`;
+
+/** Sort the changed names: what the checkout holds as a file or link is copied, the rest is deleted. */
+const SORT_NAMES_SH = LINKED_PARENT_SH + String.raw`wt=$1; in=$2; shift 2
+for name do
+  case /$name/ in *//*|*/./*|*/../*|*/.git/*) exit 1;; esac
+  linked_parent "$wt"
+  if [ "$linked" = no ] && { [ -L "$wt/$name" ] || [ -f "$wt/$name" ]; }; then printf "%s\0" "$name" >> "$in/copy.names"
+  else printf "%s\0" "$name" >> "$in/delete.names"; fi
+done`;
+
+/** Refuse a name behind a link of the copy; with `delete`, remove the others. */
+const PLACE_NAMES_SH = LINKED_PARENT_SH + String.raw`work=$1; act=$2; shift 2
+for name do
+  linked_parent "$work"
+  [ "$linked" = no ] || exit 1
+  [ "$act" != delete ] || rm -f -- "$work/$name" || exit 1
+done`;
+
 /** Copy, binding, revert, install, build and test command, under the work limit. */
 export const MUTATION_PROOF_INNER_SCRIPT = String.raw`
 ` + ABS_PATH_SH + String.raw`exec 9>&-
+exec >/dev/null 2>&1
 set -f
 umask 077
 trap 'exit 143' HUP INT TERM
@@ -124,10 +169,16 @@ mkdir -p -- "$work/.git/objects/info" || exit 3
 printf '%s\n' "$common/objects" > "$work/.git/objects/info/alternates" || exit 3
 cgit read-tree "$base" || exit 3
 cgit checkout-index -a || exit 3
-env ${COPY_GIT_ENV_SH} git -C "$wt" ${GIT_PINS_SH} ${DIFF_FLAGS_SH} --name-status -z "$base" -- > "$tmp/in/status" || exit 3
-awk -v del="$tmp/in/delete.names" -v add="$tmp/in/copy.names" 'BEGIN{RS="\0"} { if (NR%2==1) st=$0; else if (st=="D") printf "%s\0",$0>del; else printf "%s\0",$0>add }' "$tmp/in/status" || exit 3
-if [ -s "$tmp/in/delete.names" ]; then xargs -0 -r -a "$tmp/in/delete.names" rm -f -- || exit 3; fi
+# The names come from the given diff, never from a read of the checkout; the binding below proves them complete.
+: > "$tmp/in/names"
+if [ -s "$tmp/in/diff" ]; then
+  cgit apply --numstat -z --whitespace=nowarn "$tmp/in/diff" > "$tmp/in/numstat" || exit 6
+  awk 'BEGIN{RS="\0"} { sub(/^[^\t]*\t[^\t]*\t/, ""); printf "%s\0", $0 }' "$tmp/in/numstat" > "$tmp/in/names" || exit 3
+fi
+xargs -0 -r -a "$tmp/in/names" sh -c '${SORT_NAMES_SH}' fleet-mutation-sort "$wt" "$tmp/in" || exit 6
+if [ -s "$tmp/in/delete.names" ]; then xargs -0 -r -a "$tmp/in/delete.names" sh -c '${PLACE_NAMES_SH}' fleet-mutation-place "$work" delete || exit 6; fi
 if [ -s "$tmp/in/copy.names" ]; then
+  xargs -0 -r -a "$tmp/in/copy.names" sh -c '${PLACE_NAMES_SH}' fleet-mutation-place "$work" check || exit 6
   tar -C "$wt" --null --verbatim-files-from --no-recursion -T "$tmp/in/copy.names" -cf - | tar -C "$work" --no-recursion -xf - || exit 3
   GIT_LITERAL_PATHSPECS=1 cgit add -A -f -N --pathspec-from-file="$tmp/in/copy.names" --pathspec-file-nul || exit 3
 fi
@@ -177,7 +228,7 @@ PATH="$work/node_modules/.bin:$PATH"
 clean() { env -i PATH="$PATH" HOME="$HOME" ${"$"}{LANG:+"LANG=$LANG"} TMPDIR="$tmp/tmp" "$@"; }
 clean yarn install --immutable || exit 4
 clean yarn build || exit 5
-xargs -0 -x -a "$tmp/args" env -i PATH="$PATH" HOME="$HOME" ${"$"}{LANG:+"LANG=$LANG"} TMPDIR="$tmp/tmp" sh -c '"$@"; printf "%s\n" "$?" > "'"$tmp"'/code"' fleet-test </dev/null >"$tmp/test.log" 2>&1
+xargs -0 -x -a "$tmp/args" env -i PATH="$PATH" HOME="$HOME" ${"$"}{LANG:+"LANG=$LANG"} TMPDIR="$tmp/tmp" sh -c '"$@"; printf "%s\n" "$?" > "'"$tmp"'/code"' fleet-test </dev/null
 exit 0
 `;
 
@@ -200,24 +251,23 @@ cd / || finish 3
 unset OLDPWD
 tmp_base_ok "$tmpbase" || finish 3
 mkdir -p -- "$root" 2>/dev/null || finish 3
-checked=0
+swept=0
 for rec in "$root"/*; do
   [ -d "$rec" ] && [ ! -L "$rec" ] || continue
-  checked=$((checked + 1)); [ "$checked" -le 8 ] || break
-  recbase=; recpath=
+  recbase=; recpath=; started=
+  if [ -f "$rec/started" ] && [ ! -L "$rec/started" ]; then IFS= read -r started < "$rec/started"; fi
+  case $started in ''|*[!0-9]*) started=$(stat -c %Y -- "$rec" 2>/dev/null) ;; esac
+  case $started in ''|*[!0-9]*) continue;; esac
+  [ "$(($(date +%s) - started))" -gt 3000 ] || continue
   if [ -f "$rec/tmpbase" ] && [ ! -L "$rec/tmpbase" ]; then IFS= read -r recbase < "$rec/tmpbase"; fi
   if [ -f "$rec/private" ] && [ ! -L "$rec/private" ]; then IFS= read -r recpath < "$rec/private"; fi
+  # An old record without a folder has nothing left to sweep; it goes, and never counts.
+  if [ -z "$recpath" ] || [ -L "$recpath" ] || [ ! -d "$recpath" ]; then rm -rf -- "$rec"; continue; fi
   [ "$recbase" = "$tmpbase" ] && tmp_base_ok "$recbase" || continue
   parent=${"$"}{recpath%/*}; name=${"$"}{recpath##*/}; suffix=${"$"}{name#fleet-mutation-proof.}
   case $name in fleet-mutation-proof.??????) case $suffix in *[!A-Za-z0-9._-]*) continue;; esac;; *) continue;; esac
   [ "$parent" = "$recbase" ] || continue
-  started=
-  if [ -f "$rec/started" ] && [ ! -L "$rec/started" ]; then IFS= read -r started < "$rec/started"; fi
-  case $started in ''|*[!0-9]*) started=$(stat -c %Y -- "$rec" 2>/dev/null) ;; esac
-  case $started in ''|*[!0-9]*) continue;; esac
-  age=$(($(date +%s) - started)); [ "$age" -lt 0 ] && age=0
-  [ "$age" -gt 3000 ] || continue
-  [ -d "$recpath" ] && [ ! -L "$recpath" ] || continue
+  swept=$((swept + 1)); [ "$swept" -le 8 ] || break
   mv -f -- "$rec/private" "$rec/private.lost" 2>/dev/null || continue
   (trap '' HUP; tmp=$recpath; cleanup) </dev/null >/dev/null 2>&1 &
   rm -rf -- "$rec"
@@ -426,7 +476,7 @@ export function createMutationProofPort(options: unknown): ShadowMutationProofPo
         if (untracked === null || !isTransportOk(untracked)) return { ok: false, reason: 'diff-unreadable' };
         if (untracked.stdout !== '') return { ok: false, reason: 'untracked-files-present' };
         const diff = await call(valid.executor,
-          [...HOST_DIFF_ENV, ...pinnedLocalGitArgv(worktreePath, [...MUTATION_DIFF_GIT_ARGS, baseCommit, '--'])],
+          [...HOST_DIFF_ENV, ...pinnedLocalGitArgv(worktreePath, [...KEEP_INDEX_GIT_ARGS, ...MUTATION_DIFF_GIT_ARGS, baseCommit, '--'])],
           { timeoutMs, maxBufferBytes: 4 * MUTATION_DIFF_MAX_LENGTH });
         if (diff?.errorCode === 'max-buffer') return { ok: false, reason: 'diff-too-large' };
         if (diff === null || !isTransportOk(diff)) return { ok: false, reason: 'diff-unreadable' };
