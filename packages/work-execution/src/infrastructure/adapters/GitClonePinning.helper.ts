@@ -36,6 +36,7 @@ export {
   CLONE_HELPER_KEYS_SOURCE,
   CLONE_LOCAL_GIT_ENV_VARS,
   CLONE_UNTRUSTED_CONFIG_KEY_PATTERNS,
+  STATUS_NESTED_GIT_ARG,
   findUntrustedCloneConfigKeys,
 } from '@fleet/hostd-protocol';
 
