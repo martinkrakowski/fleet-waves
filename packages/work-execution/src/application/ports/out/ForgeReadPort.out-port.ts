@@ -549,8 +549,9 @@ export interface ReadFileFirstLineRequest {
 }
 
 /**
- * `not-found`: the repository has no such commit. A missing file is `unavailable`: the forge answers it exactly
- * like a repository that is missing or not shown. So is a link, whose content would be that of another file.
+ * `not-found`: the forge shows the repository, and it has no such commit or the commit has no such file. A
+ * repository that is missing or not shown is `unavailable`, and so is a path that is a link and not a file.
+ * The line is the text as the forge decodes it.
  */
 export type ReadFileFirstLineResult =
   | { readonly outcome: 'found'; readonly firstLine: string }

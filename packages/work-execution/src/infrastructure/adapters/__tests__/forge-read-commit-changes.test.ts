@@ -2,8 +2,6 @@
 // first line. A partial or unreadable answer is unavailable with a fixed code;
 // forge text never appears in a refusal.
 
-import { createHash } from 'node:crypto';
-
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { GhInvocationResult } from '../ForgeActionAdapter.adapter.js';
@@ -15,7 +13,12 @@ const MERGE_BASE = 'cccccccccccccccccccccccccccccccccccccccc';
 
 const CHANGES_JQ =
   '{mergeBaseSha: .merge_base_commit.sha, files: [.files[] | {path: .filename, status: .status, previousPath: .previous_filename}]}';
-const FILE_JQ = '{type: .type, sha: .sha, encoding: .encoding, content: .content}';
+const FILE_QUERY =
+  'query($owner:String!,$repo:String!,$oid:GitObjectID!,$path:String!){repository(owner:$owner,name:$repo){object(oid:$oid){... on Commit{file(path:$path){mode object{... on Blob{text}}}}}}}';
+
+function fileCall(path: string): string[] {
+  return ['api', 'graphql', '-f', `query=${FILE_QUERY}`, '-f', 'owner=fleet', '-f', 'repo=fleet-v2', '-f', `oid=${TO}`, '-f', `path=${path}`];
+}
 
 function ok(stdout: string): GhInvocationResult {
   return { exitCode: 0, stdout, stderr: '' };
@@ -34,13 +37,12 @@ function comparePayload(files: unknown[]): string {
   return JSON.stringify({ mergeBaseSha: MERGE_BASE, files });
 }
 
-function blobId(content: string): string {
-  const bytes = Buffer.from(content, 'base64');
-  return createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+function entryPayload(file: unknown): string {
+  return JSON.stringify({ data: { repository: { object: { file } } } });
 }
 
-function filePayload(content: string): string {
-  return JSON.stringify({ type: 'file', sha: blobId(content), encoding: 'base64', content });
+function filePayload(text: unknown, mode: unknown = 0o100644): string {
+  return entryPayload({ mode, object: { text } });
 }
 
 describe('ForgeReadAdapter merge-rule reads', () => {
@@ -138,38 +140,29 @@ describe('ForgeReadAdapter merge-rule reads', () => {
     const adapter = makeAdapter({
       runGh: async (args) => {
         calls.push(args);
-        const encoded = Buffer.from(`// first\r\n${'second '.repeat(20)}`, 'utf8').toString('base64');
-        // The forge wraps the text and ends it with a line feed.
-        return ok(filePayload(encoded.replace(/.{1,60}/g, '$&\n')));
+        return ok(filePayload('// first\r\nsecond\n'));
       },
     });
 
-    expect(await adapter.readFileFirstLine({ path: 'a b/c#d.ts', atSha: TO })).toEqual({
-      outcome: 'found',
-      firstLine: '// first',
-    });
-    expect(calls).toEqual([['api', `repos/fleet/fleet-v2/contents/a%20b/c%23d.ts?ref=${TO}`, '--jq', FILE_JQ]]);
-
-    expect(await adapter.readFileFirstLine({ path: 'a\u{1f600}.ts', atSha: TO })).toEqual({ outcome: 'found', firstLine: '// first' });
-    expect(calls[1]?.[1]).toBe(`repos/fleet/fleet-v2/contents/a%F0%9F%98%80.ts?ref=${TO}`);
-
-    const empty = makeAdapter({ runGh: async () => ok(filePayload(Buffer.from('', 'utf8').toString('base64'))) });
-    expect(await empty.readFileFirstLine({ path: 'a.ts', atSha: TO })).toEqual({ outcome: 'found', firstLine: '' });
-
-    const noNewline = makeAdapter({ runGh: async () => ok(filePayload(Buffer.from('only line', 'utf8').toString('base64'))) });
-    expect(await noNewline.readFileFirstLine({ path: 'a.ts', atSha: TO })).toEqual({
-      outcome: 'found',
-      firstLine: 'only line',
-    });
+    for (const path of ['a b/c#d.ts', 'a\u{1f600}.ts']) {
+      expect(await adapter.readFileFirstLine({ path, atSha: TO })).toEqual({ outcome: 'found', firstLine: '// first' });
+    }
+    expect(calls).toEqual([fileCall('a b/c#d.ts'), fileCall('a\u{1f600}.ts')]);
 
     const thousand = 'x'.repeat(1000);
-    const atLimit = makeAdapter({ runGh: async () => ok(filePayload(Buffer.from(thousand + '\nrest', 'utf8').toString('base64'))) });
-    expect(await atLimit.readFileFirstLine({ path: 'a.ts', atSha: TO })).toEqual({ outcome: 'found', firstLine: thousand });
+    const readable: [string, string][] = [
+      ['', ''],
+      ['only line', 'only line'],
+      [`${thousand}\nrest`, thousand],
+      ['ok\n\uFFFD', 'ok'],
+    ];
+    for (const [text, firstLine] of readable) {
+      const other = makeAdapter({ runGh: async () => ok(filePayload(text)) });
+      expect(await other.readFileFirstLine({ path: 'a.ts', atSha: TO })).toEqual({ outcome: 'found', firstLine });
+    }
 
-    const brokenAfter = makeAdapter({
-      runGh: async () => ok(filePayload(Buffer.concat([Buffer.from('ok\n', 'utf8'), Buffer.from([0xff, 0xfe])]).toString('base64'))),
-    });
-    expect(await brokenAfter.readFileFirstLine({ path: 'a.ts', atSha: TO })).toEqual({ outcome: 'found', firstLine: 'ok' });
+    const program = makeAdapter({ runGh: async () => ok(filePayload('#!/bin/sh\n', 0o100755)) });
+    expect(await program.readFileFirstLine({ path: 'run', atSha: TO })).toEqual({ outcome: 'found', firstLine: '#!/bin/sh' });
   });
 
   it('answers timed-out when the forge is late and ignores the late answer', async () => {
@@ -223,42 +216,60 @@ describe('ForgeReadAdapter merge-rule reads', () => {
     }
   });
 
-  // Two recorded answers of the forge for one public file and for a link to it. The link is a blob with the
-  // text `../input.txt`; the forge gives the content of the target and the id of the link.
-  it('refuses the content of another file that the forge gives for a link', async () => {
-    const content = 'aGVsbG8gZnJvbSBpbnB1dC50eHQK\n';
-    const answer = (sha: string) => JSON.stringify({ type: 'file', sha, encoding: 'base64', content });
+  // Recorded answers of the forge for a public repository: a file, a link to it, a folder, a submodule, a binary file.
+  it('reads a file but not a link, a folder, a submodule or a binary file', async () => {
+    const reading = (stdout: string) => makeAdapter({ runGh: async () => ok(stdout) }).readFileFirstLine({ path: 'a', atSha: TO });
 
-    const file = makeAdapter({ runGh: async () => ok(answer('4c380537647f19dc7f5c679c23e31db5c34a51eb')) });
-    expect(await file.readFileFirstLine({ path: 'test/fixtures/wasi/input.txt', atSha: TO })).toEqual({
-      outcome: 'found',
-      firstLine: 'hello from input.txt',
-    });
+    expect(
+      await reading('{"data":{"repository":{"object":{"file":{"mode":33188,"object":{"text":"hello from input.txt\\n"}}}}}}'),
+    ).toEqual({ outcome: 'found', firstLine: 'hello from input.txt' });
 
-    const link = makeAdapter({ runGh: async () => ok(answer('4a6d09bf82379f2369f664ac2ab83ff703c586ab')) });
-    expect(await link.readFileFirstLine({ path: 'test/fixtures/wasi/subdir/input_link.txt', atSha: TO })).toEqual({
-      outcome: 'unavailable',
-      reason: 'unreadable-answer',
-    });
+    const others = [
+      '{"data":{"repository":{"object":{"file":{"mode":40960,"object":{"text":"../input.txt"}}}}}}',
+      '{"data":{"repository":{"object":{"file":{"mode":16384,"object":{}}}}}}',
+      '{"data":{"repository":{"object":{"file":{"mode":57344,"object":null}}}}}',
+      '{"data":{"repository":{"object":{"file":{"mode":33188,"object":{"text":null}}}}}}',
+    ];
+    for (const stdout of others) {
+      expect(await reading(stdout)).toEqual({ outcome: 'unavailable', reason: 'unreadable-answer' });
+    }
   });
 
-  it('tells a missing commit from a 404 that may be a missing repository', async () => {
-    const answering = (stderr: string) => makeAdapter({ runGh: async () => ({ exitCode: 1, stdout: '', stderr }) });
+  // Recorded answers too.
+  it('tells a missing file and a missing commit from a missing repository', async () => {
+    const reading = (exitCode: number, stdout: string) =>
+      makeAdapter({ runGh: async () => ({ exitCode, stdout, stderr: '' }) }).readFileFirstLine({ path: 'nope/x.txt', atSha: TO });
+    const noFile =
+      '{"data":{"repository":{"object":{"file":null}}},"errors":[{"type":"NOT_FOUND","path":["repository","object","file"],"locations":[{"line":1,"column":136}],"message":"Could not resolve file for path \'nope/x.txt\'."}]}';
+    const noRepository =
+      '{"data":{"repository":null},"errors":[{"type":"NOT_FOUND","path":["repository"],"locations":[{"line":1,"column":69}],"message":"Could not resolve to a Repository with the name \'nodejs/node-nope-xyz\'."}]}';
 
-    const noCommit = answering(`gh: No commit found for the ref ${TO} (HTTP 404)\n`);
-    expect(await noCommit.readFileFirstLine({ path: 'a.ts', atSha: TO })).toEqual({ outcome: 'not-found' });
+    expect(await reading(1, noFile)).toEqual({ outcome: 'not-found' });
+    expect(await reading(0, '{"data":{"repository":{"object":null}}}')).toEqual({ outcome: 'not-found' });
 
-    const otherCommit = answering(`gh: No commit found for the ref ${FROM} (HTTP 404)\n`);
-    expect(await otherCommit.readFileFirstLine({ path: 'a.ts', atSha: TO })).toEqual({
-      outcome: 'unavailable',
-      reason: 'forge-failed',
-    });
+    const withErrors = (errors: unknown, object: unknown = { file: null }) => JSON.stringify({ data: { repository: { object } }, errors });
+    const notFound = { type: 'NOT_FOUND', path: ['repository', 'object', 'file'] };
+    const unproven = [
+      noRepository,
+      '',
+      '{"message":"Not Found","status":"404"}',
+      withErrors([{ ...notFound, type: 'FORBIDDEN' }]),
+      withErrors([{ ...notFound, path: ['repository', 'object'] }], null),
+      withErrors([{ ...notFound, path: ['repository', 'object'] }]),
+      withErrors([notFound, { type: 'FORBIDDEN', path: ['repository'] }]),
+      withErrors([]),
+      withErrors([notFound], { file: { mode: 33188, object: null } }),
+    ];
+    for (const stdout of unproven) {
+      expect(await reading(1, stdout)).toEqual({ outcome: 'unavailable', reason: 'forge-failed' });
+    }
+    expect(await reading(0, noRepository)).toEqual({ outcome: 'unavailable', reason: 'unreadable-answer' });
+    expect(await reading(0, '{"data":{"repository":null}}')).toEqual({ outcome: 'unavailable', reason: 'unreadable-answer' });
+  });
 
-    // The same text for a missing file and for a missing repository.
-    const missing = answering('gh: Not Found (HTTP 404)\n');
-    expect(await missing.readFileFirstLine({ path: 'a.ts', atSha: TO })).toEqual({
-      outcome: 'unavailable',
-      reason: 'forge-failed',
+  it('answers forge-failed for a call that fails', async () => {
+    const missing = makeAdapter({
+      runGh: async () => ({ exitCode: 1, stdout: '', stderr: 'gh: Not Found (HTTP 404)' }),
     });
     expect(await missing.readCommitChanges({ fromSha: FROM, toSha: TO })).toEqual({
       outcome: 'unavailable',
@@ -382,7 +393,7 @@ describe('ForgeReadAdapter merge-rule reads', () => {
     });
   });
 
-  it('refuses a cut answer and a file without base64 content', async () => {
+  it('refuses a cut answer and a file answer of another form', async () => {
     const badStdouts = ['', 'null', '[]', '{"mergeBaseSha":"'];
     for (const stdout of badStdouts) {
       const adapter = makeAdapter({ runGh: async () => ok(stdout) });
@@ -397,15 +408,15 @@ describe('ForgeReadAdapter merge-rule reads', () => {
     }
 
     const badFiles = [
-      filePayload('not base64!!!'),
-      JSON.stringify({ type: 'symlink', sha: blobId('eA=='), encoding: 'base64', content: 'eA==' }),
-      JSON.stringify({ type: 'file', sha: blobId('eA=='), encoding: 'none', content: 'eA==' }),
-      JSON.stringify({ type: 'file', sha: blobId('eA=='), encoding: 'base64', content: null }),
-      JSON.stringify({ type: 'file', sha: blobId('eA=='), encoding: 'base64', content: 'eA==', extra: true }),
-      JSON.stringify({ type: 'file', sha: null, encoding: 'base64', content: 'eA==' }),
-      JSON.stringify({ type: 'file', encoding: 'base64', content: 'eA==' }),
-      filePayload(Buffer.from('x'.repeat(1001) + '\n', 'utf8').toString('base64')),
-      filePayload(Buffer.from([0xff, 0xfe]).toString('base64')),
+      entryPayload(null),
+      entryPayload({ object: { text: 'x' } }),
+      entryPayload({ mode: 0o100644, object: { text: 'x' }, extra: true }),
+      filePayload('x', '33188'),
+      filePayload(1),
+      filePayload('x'.repeat(1001) + '\n'),
+      filePayload('\u00e9'.repeat(501)),
+      filePayload('a\uFFFD'),
+      JSON.stringify({ data: { repository: { object: {} } } }),
     ];
     for (const stdout of badFiles) {
       const adapter = makeAdapter({ runGh: async () => ok(stdout) });

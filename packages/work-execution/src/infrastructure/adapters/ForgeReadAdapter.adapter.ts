@@ -92,7 +92,6 @@ import {
   snapshotPlainData,
   type IsProxy,
 } from '@fleet/shared';
-import { createHash } from 'node:crypto';
 import { types } from 'node:util';
 
 import type { GhInvocationResult } from './ForgeActionAdapter.adapter.js';
@@ -2016,14 +2015,25 @@ function screenChangedFiles(files: readonly unknown[], changedFiles: number): Re
 
 const COMMIT_CHANGES_JQ =
   '{mergeBaseSha: .merge_base_commit.sha, files: [.files[] | {path: .filename, status: .status, previousPath: .previous_filename}]}';
-const FILE_CONTENT_JQ = '{type: .type, sha: .sha, encoding: .encoding, content: .content}';
+
+/**
+ * One entry of the tree of one commit. The contents call of the forge follows a link and does not say so, and its
+ * 404 is the same for a missing file and a missing repository; this answer tells all of them apart.
+ */
+const FILE_AT_COMMIT_QUERY =
+  'query($owner:String!,$repo:String!,$oid:GitObjectID!,$path:String!){repository(owner:$owner,name:$repo){object(oid:$oid){... on Commit{file(path:$path){mode object{... on Blob{text}}}}}}}';
+
+/** The path of the one error with which the forge says that the commit has no such entry. */
+const MISSING_FILE_ERROR_PATH = 'repository.object.file';
+
+/** The file type bits of a git mode, and their value for a regular file: a link, a folder and a submodule differ. */
+const MODE_TYPE_BITS = 0o170000;
+const MODE_REGULAR_FILE = 0o100000;
 
 /** A first line above this many bytes is unreadable, never cut. */
 const MAX_FIRST_LINE_BYTES = 1_000;
 
-const BASE64_TEXT = /^[A-Za-z0-9+/]*={0,2}$/;
-
-/** Half of a surrogate pair: no file name has one, and it cannot be written into an address. */
+/** Half of a surrogate pair: no file name has one, and it would reach the forge as another character. */
 const LONE_SURROGATE = /\p{Surrogate}/u;
 
 interface MergeRuleUnavailable {
@@ -2081,45 +2091,44 @@ export function parseCommitChanges(stdout: string): ReadCommitChangesResult {
   return { outcome: 'found', mergeBaseSha, files, listMayBeCut: files.length >= MAX_COMMIT_CHANGED_FILES };
 }
 
-/** The first line of some bytes without its line end; `null` when it is too long or not UTF-8. */
-function firstLineOf(bytes: Buffer): string | null {
-  const end = bytes.indexOf(0x0a);
-  const line = end === -1 ? bytes : bytes.subarray(0, end);
-  if (line.length > MAX_FIRST_LINE_BYTES) {
-    return null;
-  }
-  try {
-    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(line).replace(/\r$/, '');
-  } catch {
-    return null;
-  }
+/** The first line of a text without its line end; `null` when it is too long or holds a character the forge could not decode. */
+function firstLineOf(text: string): string | null {
+  const end = text.indexOf('\n');
+  const line = end === -1 ? text : text.slice(0, end);
+  return Buffer.byteLength(line, 'utf8') > MAX_FIRST_LINE_BYTES || line.includes('\uFFFD') ? null : line.replace(/\r$/, '');
 }
 
-/** The id git gives a file with these bytes. */
-function gitBlobId(bytes: Buffer): string {
-  return createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+/** The one record under `data.repository.object`; `undefined` when the answer has another form. */
+function objectAtCommit(data: unknown): unknown {
+  const repository = readExactPlainRecord(readExactPlainRecord(data, ['repository'])?.repository, ['object']);
+  return repository === null ? undefined : repository.object;
 }
 
-/**
- * Pure parse of one file content answer: only a whole base64 file is read. For a link to a file the forge
- * answers type `file` with the content of the target, but with the id of the link: content whose id is not
- * the one in the answer is not the content of the asked path.
- */
+/** Pure parse of one file answer: only the text of a regular file is read. */
 export function parseFileFirstLine(stdout: string): ReadFileFirstLineResult {
-  const record = readExactPlainRecord(parseJsonText(stdout), ['type', 'sha', 'encoding', 'content']);
-  if (record === null || record.type !== 'file' || record.encoding !== 'base64' || typeof record.content !== 'string') {
+  const object = objectAtCommit(readExactPlainRecord(parseJsonText(stdout), ['data'])?.data);
+  if (object === null) {
+    return { outcome: 'not-found' };
+  }
+  const file = readExactPlainRecord(readExactPlainRecord(object, ['file'])?.file, ['mode', 'object']);
+  const mode = file?.mode;
+  const text = readExactPlainRecord(file?.object, ['text'])?.text;
+  if (typeof mode !== 'number' || (mode & MODE_TYPE_BITS) !== MODE_REGULAR_FILE || typeof text !== 'string') {
     return mergeRuleUnavailable('unreadable-answer');
   }
-  const encoded = record.content.replaceAll('\n', '');
-  if (encoded.length % 4 !== 0 || !BASE64_TEXT.test(encoded)) {
-    return mergeRuleUnavailable('unreadable-answer');
-  }
-  const bytes = Buffer.from(encoded, 'base64');
-  if (record.sha !== gitBlobId(bytes)) {
-    return mergeRuleUnavailable('unreadable-answer');
-  }
-  const firstLine = firstLineOf(bytes);
+  const firstLine = firstLineOf(text);
   return firstLine === null ? mergeRuleUnavailable('unreadable-answer') : { outcome: 'found', firstLine };
+}
+
+/** Whether a failed answer says that the commit is there and has no such entry, and nothing else went wrong. */
+function saysFileIsMissing(stdout: string): boolean {
+  const root = readExactPlainRecord(parseJsonText(stdout), ['data', 'errors']);
+  const object = readExactPlainRecord(objectAtCommit(root?.data), ['file']);
+  if (object?.file !== null || !Array.isArray(root?.errors) || root.errors.length !== 1) {
+    return false;
+  }
+  const error = objectAt(root.errors[0]);
+  return error?.type === 'NOT_FOUND' && Array.isArray(error.path) && error.path.join('.') === MISSING_FILE_ERROR_PATH;
 }
 
 // --- PREREQ-1: read-only pull-request body ----------------------------------
@@ -4093,46 +4102,41 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
       return mergeRuleUnavailable(target.reason);
     }
     const { owner, repo } = target.repository;
-    const encodedPath = path.split('/').map(encodeURIComponent).join('/');
     const read = await this.readMergeRuleStdout(
-      ['api', `repos/${owner}/${repo}/contents/${encodedPath}?ref=${atSha}`, '--jq', FILE_CONTENT_JQ],
+      graphqlPageArgs(FILE_AT_COMMIT_QUERY, owner, repo, [['-f', `oid=${atSha}`], ['-f', `path=${path}`]], null),
       target.timeoutMs,
     );
     if (read.outcome === 'read') {
       return parseFileFirstLine(read.stdout);
     }
-    // The forge names a commit it does not have. Its other 404 is the same for a missing file, a missing
-    // repository and one it does not show, so that one proves nothing about the file.
-    return read.stderr.includes(`No commit found for the ref ${atSha} (HTTP 404)`)
-      ? { outcome: 'not-found' }
-      : mergeRuleUnavailable(read.reason);
+    return saysFileIsMissing(read.stdout) ? { outcome: 'not-found' } : mergeRuleUnavailable(read.reason);
   }
 
-  /** The bounded stdout of one call, or why there is none. `stderr` is only for the caller to compare, never to pass on. */
+  /** The bounded stdout of one call, or why there is none. A failed call may have printed an answer that says why. */
   private async readMergeRuleStdout(
     args: readonly string[],
     timeoutMs: number | undefined,
     maxBytes: number = READ_MAX_STDOUT_BYTES,
   ): Promise<
     | { readonly outcome: 'read'; readonly stdout: string }
-    | { readonly outcome: 'unavailable'; readonly reason: MergeRuleReadUnavailableReason; readonly stderr: string }
+    | { readonly outcome: 'unavailable'; readonly reason: MergeRuleReadUnavailableReason; readonly stdout: string }
   > {
     if (this.runGh === undefined) {
-      return { ...mergeRuleUnavailable('forge-not-configured'), stderr: '' };
+      return { ...mergeRuleUnavailable('forge-not-configured'), stdout: '' };
     }
     const raced = await this.runGhWithinDeadline(args, timeoutMs);
     if (raced.kind !== 'ok') {
-      return { ...mergeRuleUnavailable(raced.kind === 'timed-out' ? 'timed-out' : 'forge-failed'), stderr: '' };
+      return { ...mergeRuleUnavailable(raced.kind === 'timed-out' ? 'timed-out' : 'forge-failed'), stdout: '' };
     }
-    const { exitCode, stdout, stderr } = raced.gh;
-    if (exitCode !== 0) {
-      return { ...mergeRuleUnavailable('forge-failed'), stderr: String(stderr) };
-    }
+    const { exitCode, stdout } = raced.gh;
     if (typeof stdout !== 'string') {
-      return { ...mergeRuleUnavailable('unreadable-answer'), stderr: '' };
+      return { ...mergeRuleUnavailable(exitCode === 0 ? 'unreadable-answer' : 'forge-failed'), stdout: '' };
     }
     if (Buffer.byteLength(stdout, 'utf8') > maxBytes) {
-      return { ...mergeRuleUnavailable('too-large'), stderr: '' };
+      return { ...mergeRuleUnavailable(exitCode === 0 ? 'too-large' : 'forge-failed'), stdout: '' };
+    }
+    if (exitCode !== 0) {
+      return { ...mergeRuleUnavailable('forge-failed'), stdout };
     }
     return { outcome: 'read', stdout };
   }
