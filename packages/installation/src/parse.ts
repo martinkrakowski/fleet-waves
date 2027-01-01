@@ -123,11 +123,13 @@ import {
   isArchiveProjectIdList,
   CONDUCTOR_REAPER_WORKTREE_BOUNDS,
   DEFAULT_MERGE_DAEMON_POLICY,
+  DEFAULT_MERGE_REPOSITORY_SETTINGS,
   MERGE_POLICY_BOUNDS,
   PREPARE_FORBIDDEN_CHAR_RE,
   PREPARE_PARENT_TRAVERSAL_RE,
   isValidGithubLogin,
   parseMergeRepositoryKey,
+  readRequiredContextApps,
   SEAT_CONTEXT_TOKENS_BOUNDS,
   UNIT_SIZE_BOUNDS,
 } from './policy.js';
@@ -4268,6 +4270,56 @@ function readMergeRequiredContexts(
   return valid ? contexts : undefined;
 }
 
+/**
+ * Read the optional check-to-app map of one merge repository. The map is
+ * checked against the contexts written beside it, or against the default
+ * contexts when that key is absent. The returned object is ordinary and keeps
+ * the written key order; an error names only the field and a fixed rule.
+ */
+function readMergeRequiredContextApps(
+  entry: JsonObject,
+  path: string,
+  requiredContexts: readonly string[],
+  errors: string[],
+): Readonly<Record<string, string>> | undefined {
+  const field = `${path}.requiredContextApps`;
+  const bounds = MERGE_POLICY_BOUNDS.requiredContexts;
+  const value = readOwnDataProperty(entry as Record<string, unknown>, 'requiredContextApps');
+  const result = readRequiredContextApps(value, requiredContexts);
+  if (!result.ok) {
+    switch (result.problem) {
+      case 'not-an-object':
+        errors.push(`${field}: must be an object`);
+        break;
+      case 'entry-count':
+        errors.push(
+          `${field}: must hold ${bounds.min} to ${bounds.max} entries`,
+        );
+        break;
+      case 'not-plain-data':
+        errors.push(`${field}: must hold plain data properties only`);
+        break;
+      case 'reserved-key':
+        errors.push(`${field}: must not use a reserved key`);
+        break;
+      case 'secret-shape':
+        errors.push(`${field}: must not contain secret-shaped text`);
+        break;
+      case 'premerge':
+        errors.push(`${field}: premerge is a commit status and can name no app`);
+        break;
+      case 'not-required':
+        errors.push(`${field}: every name must be listed in requiredContexts`);
+        break;
+      case 'app-slug':
+        errors.push(`${field}: every app must match ^[a-z0-9][a-z0-9-]{0,99}$`);
+        break;
+    }
+    return undefined;
+  }
+  return Object.fromEntries(result.entries);
+}
+
 function parseMergeVeto(
   record: JsonObject,
   path: string,
@@ -4474,7 +4526,7 @@ function buildMergeRepositoryPolicy(
   projectId: string,
   fields: MergeRepositoryFields,
 ): MergeRepositoryPolicy {
-  const { shadow, unattended, requiredContexts, updateBranch } = fields;
+  const { shadow, unattended, requiredContexts, requiredContextApps, updateBranch } = fields;
   const { macosProcedure, maxAttempts, checksGraceMinutes, veto, prepare } = fields;
   const { premergePosterLogin, landAdoption } = fields;
   return {
@@ -4482,6 +4534,7 @@ function buildMergeRepositoryPolicy(
     ...(shadow !== undefined ? { shadow } : {}),
     ...(unattended !== undefined ? { unattended } : {}),
     ...(requiredContexts !== undefined ? { requiredContexts } : {}),
+    ...(requiredContextApps !== undefined ? { requiredContextApps } : {}),
     ...(updateBranch !== undefined ? { updateBranch } : {}),
     ...(macosProcedure !== undefined ? { macosProcedure } : {}),
     ...(maxAttempts !== undefined ? { maxAttempts } : {}),
@@ -4508,14 +4561,28 @@ function parseMergeRepository(
   }
   collectUnknownKeys(entry, MERGE_REPO_KEYS, path, errors);
   const projectId = readMergeProjectId(entry, path, errors);
+  const requiredContextsWritten = Object.hasOwn(entry, 'requiredContexts');
+  const requiredContexts = requiredContextsWritten
+    ? readMergeRequiredContexts(entry, path, errors)
+    : undefined;
+  const requiredContextsInvalid = requiredContextsWritten && requiredContexts === undefined;
+  const requiredContextApps = requiredContextsInvalid
+    ? undefined
+    : ifPresent(entry, 'requiredContextApps', () =>
+        readMergeRequiredContextApps(
+          entry,
+          path,
+          requiredContexts ?? DEFAULT_MERGE_REPOSITORY_SETTINGS.requiredContexts,
+          errors,
+        ),
+      );
   const fields: MergeRepositoryFields = {
     shadow: ifPresent(entry, 'shadow', () => readMergeBoolean(entry, 'shadow', path, errors)),
     unattended: ifPresent(entry, 'unattended', () =>
       readMergeBoolean(entry, 'unattended', path, errors),
     ),
-    requiredContexts: ifPresent(entry, 'requiredContexts', () =>
-      readMergeRequiredContexts(entry, path, errors),
-    ),
+    requiredContexts,
+    requiredContextApps,
     updateBranch: ifPresent(entry, 'updateBranch', () =>
       readMergeBoolean(entry, 'updateBranch', path, errors),
     ),
