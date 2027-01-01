@@ -2541,6 +2541,15 @@ describe("INV24 stranded work orders", () => {
     }
   });
 
+  it("INV24 fails at once for an order whose start was refused, as a condition of its own", () => {
+    const refusedStart = row("wo-a", "start-refused", 0);
+    expect(inv24([refusedStart])).toMatchObject({
+      verdict: "fail",
+      evidence: ["stranded=1", "thresholdMin=60", "wo-a=start-refused"],
+    });
+    expect(signatureFor([refusedStart]).projectedTokens).toEqual(["stranded#1-4", "start-refused"]);
+  });
+
   it("INV24 fails for a never-started order at exactly the threshold and is ok a millisecond earlier", () => {
     expect(inv24([idle("wo-a", 60)])).toMatchObject({
       verdict: "fail",

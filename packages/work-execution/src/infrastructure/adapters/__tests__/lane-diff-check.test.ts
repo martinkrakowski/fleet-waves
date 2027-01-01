@@ -1588,4 +1588,162 @@ describe("LaneDiffCheckAdapter change lists", { timeout: 60_000 }, () => {
       });
     }
   });
+
+  /*
+   * The versions a path still has: a path that left the index and was added
+   * again, the source of a rename or a copy, and the unmerged pair one side
+   * removed and the other changed.
+   */
+  describe("the versions a path still has", () => {
+    const SOURCE = "packages/x/src/a.ts";
+    const MOVED = "packages/x/src/moved.ts";
+    const COPY = "packages/x/src/copy.ts";
+
+    /** The check of one repository in one strategy. */
+    async function checkRepo(repo: string, options: StrategyOptions) {
+      return new LaneDiffCheckAdapter(new LocalExecutor(), options).checkLaneDiff({
+        worktreePath: repo,
+        baseCommit: base(repo),
+        allowedPathPrefixes: PREFIXES,
+      });
+    }
+
+    it("reads a removed path that was added again with intent-to-add", async () => {
+      const repo = makeRepo();
+      write(repo, SOURCE, `const t = "${tok}";\n`);
+      git(repo, "rm", "-q", "--cached", SOURCE);
+      git(repo, "add", "-N", SOURCE);
+      expect(statusList(repo)).toContain(`DA ${SOURCE}\0`);
+      for (const { options } of strategies) {
+        expect(await checkRepo(repo, options)).toEqual({
+          outcome: "findings",
+          findings: [
+            { path: SOURCE, line: 1, rule: "secret-pattern:github-token" },
+          ],
+        });
+      }
+    });
+
+    it("reads the staged version of a file that was renamed in the worktree", async () => {
+      const repo = makeRepo();
+      const body = "export const a = 1;\n".repeat(20);
+      write(repo, SOURCE, `${body}const t = "${tok}";\n`);
+      git(repo, "add", SOURCE);
+      renameSync(join(repo, SOURCE), join(repo, MOVED));
+      // The worktree copy under the new name carries no token, so the only
+      // finding is the staged version of the old name.
+      write(repo, MOVED, body);
+      git(repo, "add", "-N", MOVED);
+      expect(statusList(repo)).toContain(` R ${MOVED}\0${SOURCE}\0`);
+      expect(statusList(repo)).toContain(`M  ${SOURCE}\0`);
+      for (const { options } of strategies) {
+        expect(await checkRepo(repo, options)).toEqual({
+          outcome: "findings",
+          findings: [
+            { path: SOURCE, line: 21, rule: "secret-pattern:github-token" },
+          ],
+        });
+      }
+    });
+
+    it("keeps the changes of a file that is the source of a copy", async () => {
+      const repo = makeRepo();
+      git(repo, "config", "status.renames", "copies");
+      cpSync(join(repo, SOURCE), join(repo, COPY));
+      write(repo, SOURCE, `const t = "${tok}";\n`);
+      git(repo, "add", ".");
+      expect(statusList(repo)).toContain(`C  ${COPY}\0${SOURCE}\0`);
+      for (const { options } of strategies) {
+        expect(await checkRepo(repo, options)).toEqual({
+          outcome: "findings",
+          findings: [
+            { path: SOURCE, line: 1, rule: "secret-pattern:github-token" },
+          ],
+        });
+      }
+    });
+
+    it("does not answer clean for a path that one side removed and the other changed", async () => {
+      const repo = makeRepo();
+      const blob = (text: string): string =>
+        execFileSync("git", ["hash-object", "-w", "--stdin"], {
+          cwd: repo,
+          input: text,
+          encoding: "utf8",
+        }).trim();
+      // One side removed the path and the other changed it: the index has no
+      // entry to read, only the two stages of the conflict.
+      execFileSync("git", ["update-index", "--index-info"], {
+        cwd: repo,
+        input:
+          `0 ${"0".repeat(40)}\t${SOURCE}\n` +
+          `100644 ${blob("1\n")} 1\t${SOURCE}\n` +
+          `100644 ${blob("3\n")} 3\t${SOURCE}\n`,
+      });
+      expect(statusList(repo)).toContain(`DU ${SOURCE}\0`);
+      for (const { options } of strategies) {
+        expect(await checkRepo(repo, options)).toEqual({
+          outcome: "error",
+          reason:
+            "lane diff check: could not probe a changed file's index blob",
+        });
+      }
+    });
+
+    it("gives no finding for the same forms without a token", async () => {
+      const forms: readonly [
+        string,
+        (repo: string) => void,
+        readonly string[],
+      ][] = [
+        [
+          "a removed path added again with intent-to-add",
+          (repo) => {
+            git(repo, "rm", "-q", "--cached", SOURCE);
+            git(repo, "add", "-N", SOURCE);
+          },
+          [`DA ${SOURCE}\0`],
+        ],
+        [
+          "a file renamed in the worktree",
+          (repo) => {
+            renameSync(join(repo, SOURCE), join(repo, MOVED));
+            git(repo, "add", "-N", MOVED);
+          },
+          [` R ${MOVED}\0${SOURCE}\0`],
+        ],
+        [
+          "the source of a copy",
+          (repo) => {
+            git(repo, "config", "status.renames", "copies");
+            cpSync(join(repo, SOURCE), join(repo, COPY));
+            // The source changed too, so git names the copy as a copy.
+            write(repo, SOURCE, "export const a = 2;\n");
+            git(repo, "add", ".");
+          },
+          [`C  ${COPY}\0${SOURCE}\0`],
+        ],
+        [
+          "a file that was copied and then moved",
+          (repo) => {
+            git(repo, "config", "status.renames", "copies");
+            cpSync(join(repo, SOURCE), join(repo, COPY));
+            git(repo, "add", COPY);
+            git(repo, "mv", SOURCE, MOVED);
+          },
+          [`C  ${COPY}\0${SOURCE}\0`, `R  ${MOVED}\0${SOURCE}\0`],
+        ],
+      ];
+      for (const [form, change, records] of forms) {
+        const repo = makeRepo();
+        change(repo);
+        for (const record of records) expect(statusList(repo)).toContain(record);
+        for (const { options } of strategies) {
+          expect(await checkRepo(repo, options), form).toEqual({
+            outcome: "clean",
+          });
+        }
+      }
+    });
+  });
 });

@@ -8,18 +8,25 @@
     "test": {
       "inputs": [
         "$TURBO_EXTENDS$",
-        "$TURBO_ROOT$/apps/api/server/wiring/file-store.ts",
-        "$TURBO_ROOT$/apps/cli/src/file-store.ts",
+        "$TURBO_ROOT$/apps/*/*.config.ts",
+        "$TURBO_ROOT$/apps/*/package.json",
+        "$TURBO_ROOT$/apps/*/eslint-rules/**",
+        "$TURBO_ROOT$/apps/*/server/**",
+        "$TURBO_ROOT$/apps/*/src/**",
+        "$TURBO_ROOT$/apps/*/test/**",
+        "$TURBO_ROOT$/packages/*/package.json",
+        "$TURBO_ROOT$/packages/*/__tests__/**",
+        "$TURBO_ROOT$/packages/*/src/**",
+        "$TURBO_ROOT$/packages/*/test/**",
+        "$TURBO_ROOT$/packages/*/tests/**",
         "$TURBO_ROOT$/deploy/systemd/**",
-        "$TURBO_ROOT$/bin/kill-worktree-tree",
+        "$TURBO_ROOT$/docs/planning/*-plan.md",
+        "$TURBO_ROOT$/docs/planning/*.workbook.json",
+        "$TURBO_ROOT$/bin/**",
+        "$TURBO_ROOT$/scripts/lane-diff-check.*",
         "$TURBO_ROOT$/scripts/test-groups.mjs",
-        "$TURBO_ROOT$/scripts/lane-diff-check.sh",
-        "$TURBO_ROOT$/.github/workflows/gate.yml",
         "$TURBO_ROOT$/turbo.json",
-        "$TURBO_ROOT$/packages/evidence-and-acceptance/turbo.json",
-        "$TURBO_ROOT$/packages/work-execution/turbo.json",
-        "$TURBO_ROOT$/apps/mcp/turbo.json",
-        "$TURBO_ROOT$/apps/web/turbo.json"
+        "$TURBO_ROOT$/.github/workflows/gate.yml"
       ]
     }
   }

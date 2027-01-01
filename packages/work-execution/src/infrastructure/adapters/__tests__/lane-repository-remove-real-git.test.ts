@@ -327,6 +327,18 @@ describe('removing a lane repository', () => {
     expect(existsSync(env.lane)).toBe(true);
   });
 
+  it('keeps a lane folder that holds a repository with unpublished commits', async () => {
+    const env = await withLane();
+    commitFile(env.lane, '.gitignore', 'held\n');
+    await secure(env);
+    const nested = path.join(env.lane, 'held', 'clone');
+    mkdirSync(path.join(env.lane, 'held'));
+    execFileSync('git', ['clone', '-q', env.clone, nested]);
+    git(nested, 'commit', '-q', '--allow-empty', '-m', 'own');
+    expect(await remove(env)).toEqual({ outcome: 'refused', reason: 'busy' });
+    expect(existsSync(env.lane)).toBe(true);
+  });
+
   it('refuses while a process works inside the folder', async () => {
     const env = await securedLane();
     const child = spawn('sleep', ['60'], { cwd: env.lane, stdio: 'ignore' });
