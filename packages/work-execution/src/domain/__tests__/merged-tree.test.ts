@@ -91,10 +91,32 @@ describe('renderHandoverBrief with a merged-tree section', () => {
     expect(brief.ok && brief.numberedFixes).toEqual(['[gate] ci-failed']);
   });
 
-  it('keeps the section and the size limit when the original brief has to be cut', () => {
-    const brief = render({ originalBrief: 'line of the brief\n'.repeat(5000) });
-    expect(brief.ok && brief.text).toContain(MERGE);
-    expect(brief.ok && new TextEncoder().encode(brief.text).byteLength).toBeLessThanOrEqual(MAX_HANDOVER_BRIEF_BYTES);
+  const bytesOf = (brief: ReturnType<typeof render>) => brief.ok && new TextEncoder().encode(brief.text).byteLength;
+  /** The length of the longest one-line original brief that fits beside the section. */
+  const longestBeside = () => MAX_HANDOVER_BRIEF_BYTES - Number(bytesOf(render({ originalBrief: 'x' }))) + 1;
+
+  it('keeps the section when the original brief fits beside it to the last byte', () => {
+    const originalBrief = 'x'.repeat(longestBeside());
+    const brief = render({ originalBrief });
+    expect(brief).toMatchObject({ ok: true, mergedTreeIncluded: true });
+    expect(brief.ok && brief.text).toContain(MERGED_TREE_SECTION_HEADING);
+    expect(bytesOf(brief)).toBe(MAX_HANDOVER_BRIEF_BYTES);
+    expect(brief.ok && originalBriefOf(brief.text)).toBe(originalBrief);
+  });
+
+  it('leaves the section out when only the section would cut the original brief', () => {
+    const originalBrief = 'x'.repeat(longestBeside() + 1);
+    const brief = render({ originalBrief });
+    expect(brief).toEqual(render({ originalBrief, mergedTreeSection: [] }));
+    expect(brief.ok && originalBriefOf(brief.text)).toBe(originalBrief);
+  });
+
+  it('leaves the section out when the original brief has to be cut in any case', () => {
+    const originalBrief = 'line of the brief\n'.repeat(5000);
+    const brief = render({ originalBrief });
+    expect(brief.ok).toBe(true);
+    expect(brief).toEqual(render({ originalBrief, mergedTreeSection: [] }));
+    expect(bytesOf(brief)).toBeLessThanOrEqual(MAX_HANDOVER_BRIEF_BYTES);
   });
 
   it('says the section is included when it is kept', () => {
