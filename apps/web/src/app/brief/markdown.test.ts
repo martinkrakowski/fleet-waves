@@ -146,6 +146,32 @@ describe("escaping contract", () => {
   });
 });
 
+describe("inline code and bold interaction", () => {
+  it("keeps asterisks literal inside inline code spans", () => {
+    expect(md("`**literal**`")).toBe(
+      "<p><code>&#42;&#42;literal&#42;&#42;</code></p>",
+    );
+    expect(md("`packages/**/src/**`")).toBe(
+      "<p><code>packages/&#42;&#42;/src/&#42;&#42;</code></p>",
+    );
+    const output = md("`**literal**` and `packages/**/src/**`");
+    expect(output).not.toContain("<b>");
+  });
+
+  it("escapes html inside code spans and bold text while keeping bold outside code", () => {
+    expect(md("`<script>alert(1)</script>` and **<img src=x onerror=alert(1)>**")).toBe(
+      "<p><code>&lt;script&gt;alert(1)&lt;/script&gt;</code> and <b>&lt;img src=x onerror=alert(1)&gt;</b></p>",
+    );
+    expect(md("**bold** outside `**code**`")).toBe(
+      "<p><b>bold</b> outside <code>&#42;&#42;code&#42;&#42;</code></p>",
+    );
+  });
+
+  it("keeps bold around an inline code span", () => {
+    expect(md("**use `x` now**")).toBe("<p><b>use <code>x</code> now</b></p>");
+  });
+});
+
 describe("structure", () => {
   it("consumes the rest of the text into one pre/code block for an unterminated fence", () => {
     expect(md("```\nline one\nline two")).toBe(
