@@ -641,7 +641,7 @@ async function runOnHost(
   return runTrusted(deps.sshExecutor, remote.argv, budget);
 }
 
-const SANDBOX_CONFIG_SCRIPT = 'if [ -f "$1" ]; then head -c 65537 -- "$1"; elif [ ! -e "$1" ] && [ -r "$(dirname -- "$1")" ]; then exit 2; else exit 1; fi';
+const SANDBOX_CONFIG_SCRIPT = 'p=$1; if [ -f "$p" ]; then head -c 65537 -- "$p"; elif [ -e "$p" ] || [ -L "$p" ]; then exit 1; else while :; do p=$(dirname -- "$p"); if [ -e "$p" ] || [ -L "$p" ]; then [ -d "$p" ] && [ -x "$p" ] && exit 2; exit 1; fi; [ "$p" = / ] && exit 1; done; fi';
 const SANDBOX_BLOB_SCRIPT =
   '{ GIT_NO_LAZY_FETCH=1 git --no-optional-locks --git-dir="$1" cat-file blob "origin/main:$2" 2>/dev/null; printf "git-status:%s\\n" "$?" >&2; } | head -c 65537';
 export interface GateSandboxVersionsProbeOptions {
