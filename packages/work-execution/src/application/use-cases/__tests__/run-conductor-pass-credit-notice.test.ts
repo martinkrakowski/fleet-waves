@@ -1,4 +1,5 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, promises as fsPromises, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -12,7 +13,11 @@ import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJ
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { creditFloorUnusableCount } from '../../../infrastructure/adapters/CreditFloorUnusableCount.helper.js';
 import { CREDIT_NOTICE_CALL_TIMEOUT_MS } from '../credit-balance-warning.js';
-import { RunConductorPassUseCase, type RunConductorPassDependencies } from '../RunConductorPassUseCase.use-case.js';
+import {
+  CREDIT_NOTICE_UNREADABLE_SUMMARY,
+  RunConductorPassUseCase,
+  type RunConductorPassDependencies,
+} from '../RunConductorPassUseCase.use-case.js';
 
 const NOW = '2026-12-20T10:00:00.000Z';
 const FILE = 'conductor-credit-notice.json';
@@ -107,7 +112,7 @@ function harness(memory = false) {
 }
 
 const hasRecord = async (h: ReturnType<typeof harness>): Promise<boolean> =>
-  (await h.halt.pendingCreditNotice(await h.halt.read())) !== null;
+  (await h.halt.pendingCreditNotice(await h.halt.read())).status === 'pending';
 /** The stamp of the halt in force; the marker must be halted. */
 async function haltStamp(halt: ConductorHaltAdapter): Promise<string> {
   const state = await halt.read();
@@ -180,7 +185,10 @@ describe('the pending credit halt notice', () => {
     await h.halt.noteCreditNotice({ kind: 'credit-floor-halted', summary: 'second notice' });
     await h.halt.clearCreditNotice(first);
     expect(second).not.toBe(first);
-    expect((await h.halt.pendingCreditNotice(await h.halt.read()))?.summary).toBe('second notice');
+    expect(await h.halt.pendingCreditNotice(await h.halt.read())).toMatchObject({
+      status: 'pending',
+      notice: { summary: 'second notice' },
+    });
     expect(await h.run()).toBe(true);
     expect(h.attention.map((item) => item.summary)).toEqual(['second notice']);
     expect(existsSync(h.noticePath)).toBe(false);
@@ -197,7 +205,7 @@ describe('the pending credit halt notice', () => {
     expect({ ...h.calls }).toEqual({ note: 1, pending: 2, clear: 1, balance: 1, resolve: 0 });
   });
 
-  it('takes a malformed pending notice for none and goes on with the pass', async () => {
+  it('raises one notice of its own for a pending notice it cannot read, and goes on with the pass', async () => {
     const h = harness();
     h.config.fail = 'raise';
     expect(await h.run()).toBe(true);
@@ -205,7 +213,7 @@ describe('the pending credit halt notice', () => {
     const row = (patch: object) => JSON.stringify([{ ...valid, ...patch }]);
     const withKey = (key: string) => `[${JSON.stringify(valid).replace('}', `,"${key}":1}`)}]`;
     const cases = [
-      'x'.repeat(9000), 'not json', '[]', '[null]', JSON.stringify([valid, valid]),
+      'x'.repeat(9000), 'not json', '[null]', JSON.stringify([valid, valid]),
       JSON.stringify({ 0: valid, length: 1 }),
       JSON.stringify([{ version: 1, kind: 'credit-floor-halted', summary: 'stored' }]),
       row({ version: 2 }), row({ kind: 'credit-warning-low' }),
@@ -216,15 +224,65 @@ describe('the pending credit halt notice', () => {
     h.config.fail = '';
     for (const bytes of cases) {
       writeFileSync(h.noticePath, bytes);
+      h.attention.length = 0;
       expect(await h.run()).toBe(true);
       expect(readFileSync(h.noticePath, 'utf8')).toBe(bytes);
+      expect(h.attention).toHaveLength(1);
+      expect(h.attention[0]?.kind).toBe('credit-floor-halted');
+      expect(h.attention[0]?.summary).toBe(CREDIT_NOTICE_UNREADABLE_SUMMARY);
     }
-    expect(h.attention).toEqual([]);
     expect(h.calls.note).toBe(1);
     writeFileSync(h.noticePath, JSON.stringify([valid]));
+    h.attention.length = 0;
     expect(await h.run()).toBe(true);
     expect(h.attention.map((item) => item.summary)).toEqual(['stored']);
     expect(existsSync(h.noticePath)).toBe(false);
+  });
+
+  it('takes an empty pending notice for none, and the file stays', async () => {
+    const h = harness();
+    h.config.fail = 'raise';
+    expect(await h.run()).toBe(true);
+    h.config.fail = '';
+    writeFileSync(h.noticePath, '[]');
+    expect(await h.run()).toBe(true);
+    expect(h.attention).toEqual([]);
+    expect(readFileSync(h.noticePath, 'utf8')).toBe('[]');
+  });
+
+  it('reads the pending notice bounded: an oversized file is refused before it is read', async () => {
+    const h = harness();
+    h.config.fail = 'raise';
+    expect(await h.run()).toBe(true);
+    const readFile = vi.spyOn(fsPromises, 'readFile');
+    try {
+      writeFileSync(h.noticePath, 'x'.repeat(4 * 1024 * 1024));
+      h.config.fail = '';
+      expect(await h.run()).toBe(true);
+      expect(readFile.mock.calls.map(([path]) => path)).not.toContain(h.noticePath);
+      expect(h.attention).toHaveLength(1);
+      expect(h.attention[0]?.summary).toBe(CREDIT_NOTICE_UNREADABLE_SUMMARY);
+    } finally {
+      readFile.mockRestore();
+    }
+  });
+
+  it('refuses a pending notice that is not a regular file without reading it', async () => {
+    const h = harness();
+    h.config.fail = 'raise';
+    expect(await h.run()).toBe(true);
+    rmSync(h.noticePath);
+    execFileSync('mkfifo', [h.noticePath]);
+    const readFile = vi.spyOn(fsPromises, 'readFile');
+    try {
+      h.config.fail = '';
+      expect(await h.run()).toBe(true);
+      expect(readFile.mock.calls.map(([path]) => path)).not.toContain(h.noticePath);
+      expect(h.attention).toHaveLength(1);
+      expect(h.attention[0]?.summary).toBe(CREDIT_NOTICE_UNREADABLE_SUMMARY);
+    } finally {
+      readFile.mockRestore();
+    }
   });
 
   it('tries again on every pass while nothing is stored, once per pass and without a limit', async () => {
@@ -344,9 +402,9 @@ describe('the pending credit halt notice', () => {
         this.calls.push(`note:${notice.kind}`);
         return 'stamp-1';
       }
-      async pendingCreditNotice(): Promise<null> {
+      async pendingCreditNotice(): Promise<{ readonly status: 'none' }> {
         this.calls.push('pending');
-        return null;
+        return { status: 'none' };
       }
       async clearCreditNotice(haltChangedAtIso: string): Promise<void> {
         this.calls.push(`clear:${haltChangedAtIso}`);

@@ -96,9 +96,24 @@ import {
 } from './credit-balance-warning.js';
 
 type CreditHaltNoticeKind = 'credit-floor-halted' | 'credit-floor-config-invalid';
-interface PendingCreditNotice {
+interface PendingCreditNoticeRecord {
   readonly kind: CreditHaltNoticeKind; readonly summary: string; readonly haltChangedAtIso: string;
 }
+/**
+ * What the halt store holds for the halt in force: nothing, one notice, or a stored file it cannot read.
+ * A file it cannot read is no notice of "nothing pending": the conductor stands still either way.
+ */
+type PendingCreditNotice =
+  | { readonly status: 'none' }
+  | { readonly status: 'pending'; readonly notice: PendingCreditNoticeRecord }
+  | { readonly status: 'unreadable' };
+
+/**
+ * The notice raised when the stored halt notice cannot be read: the conductor stands still and the owner
+ * has to learn that, even when the stored reason is gone. It names no file content and no error text.
+ */
+export const CREDIT_NOTICE_UNREADABLE_SUMMARY =
+  'The conductor is halted by the credit floor and the stored halt notice could not be read, so the reason for the halt is not shown here. Read the provider credit balance and the credit floor setting, then lift the halt with: conductor halt --lift';
 
 /**
  * PASSDECIDE-1: the kinds of awaited port call the pass times inside `decide`.
@@ -686,18 +701,28 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     }
   }
 
-  /** One halted pass: raise and clear a notice left beside the marker by an earlier process. */
+  /**
+   * One halted pass: raise and clear a notice left beside the marker by an earlier process. A stored
+   * notice that cannot be read raises one notice of its own instead: the conductor stands still, and the
+   * owner has to learn that even when the stored reason is gone. The file stays: a later pass says it
+   * again, and the store keeps one item for that kind and project.
+   */
   private async repeatCreditNoticeIfPending(state: ConductorHaltState): Promise<void> {
     const floor = this.deps.creditFloor;
     if (floor === undefined) return;
     const setHalt = floor.setHalt;
-    if (setHalt.pendingCreditNotice === undefined || setHalt.clearCreditNotice === undefined) return;
+    if (setHalt.pendingCreditNotice === undefined) return;
     try {
-      const record = await boundedNoticeCall(async () => (await setHalt.pendingCreditNotice?.(state)) ?? null);
-      if (record === null) return;
-      if (!(await this.recordCreditFloorAttention(floor, record.kind, record.summary))) return;
+      const pending = await boundedNoticeCall(async () => (await setHalt.pendingCreditNotice?.(state)) ?? null);
+      if (pending === null || pending.status === 'none') return;
+      if (pending.status === 'unreadable') {
+        await this.recordCreditFloorAttention(floor, 'credit-floor-halted', CREDIT_NOTICE_UNREADABLE_SUMMARY);
+        return;
+      }
+      const notice = pending.notice;
+      if (!(await this.recordCreditFloorAttention(floor, notice.kind, notice.summary))) return;
       await boundedNoticeCall(async () => {
-        await setHalt.clearCreditNotice?.(record.haltChangedAtIso);
+        await setHalt.clearCreditNotice?.(notice.haltChangedAtIso);
       }).catch(() => undefined);
     } catch {
       // The repeat is advisory; it changes no decision of the pass.

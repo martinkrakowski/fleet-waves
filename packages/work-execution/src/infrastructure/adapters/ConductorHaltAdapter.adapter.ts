@@ -19,7 +19,11 @@
  * A halt of new model work only is recorded the same way in `conductor-halt-scope.json`; without that
  * record, or with one that names another halt or cannot be read, a halt stops everything.
  * A halt notice that was not stored is kept beside it in `conductor-credit-notice.json`, named by the
- * same stamp, until a later pass raises and clears it; an older build ignores that file.
+ * same stamp, until a later pass raises and clears it; an older build ignores that file. That file is
+ * read bounded: a symlink, a file that is not a regular file and a file over 8192 bytes are refused
+ * before they are read. A file that is there but cannot be read as one record is no notice of "nothing
+ * pending": it is reported as unreadable, so a later pass still tells the owner that the conductor
+ * stands still.
  */
 
 import { promises as fs } from 'node:fs';
@@ -52,6 +56,7 @@ import {
   StateFileUnreadableReadOnlyError,
   assertStoreWritable,
   inspectRecordListBytes,
+  readBoundedStoreBytes,
   rejectUnreadableStateFile,
   withFileLock,
   writeJsonAtomically,
@@ -85,6 +90,22 @@ export interface CreditNoticeRecord {
   readonly kind: CreditHaltNoticeKind;
   readonly summary: string;
 }
+
+/**
+ * What the stored notice file holds for the halt in force: nothing, one record, or a file that cannot be
+ * read as one record. A file that cannot be read is not "no notice pending": the conductor stands still
+ * either way, and the owner has to learn that.
+ */
+export type PendingCreditNotice =
+  | { readonly status: 'none' }
+  | { readonly status: 'pending'; readonly notice: CreditNoticeRecord }
+  | { readonly status: 'unreadable' };
+
+/** The stored file as it is read: the same three cases, with the record itself. */
+type StoredCreditNotice =
+  | { readonly status: 'none' }
+  | { readonly status: 'stored'; readonly record: CreditNoticeRecord }
+  | { readonly status: 'unreadable' };
 
 function parseCreditNoticeRecord(raw: unknown): CreditNoticeRecord | undefined {
   try {
@@ -498,19 +519,26 @@ export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCom
     return await (target === null ? apply() : withFileLock(`${target}.lock`, apply));
   }
 
-  /** The pending notice for this very credit halt, or null; takes no lock and writes nothing. */
-  async pendingCreditNotice(state: ConductorHaltState): Promise<CreditNoticeRecord | null> {
-    if (state.state !== 'halted' || !(await this.isCreditHalt(state))) return null;
-    const record = await this.readCreditNotice();
-    return record !== null && sameHaltStamp(record.haltChangedAtIso, state.record.changedAtIso) ? record : null;
+  /**
+   * The pending notice for this very credit halt: one record, none, or a stored file that cannot be read
+   * as one record. Takes no lock and writes nothing.
+   */
+  async pendingCreditNotice(state: ConductorHaltState): Promise<PendingCreditNotice> {
+    if (state.state !== 'halted' || !(await this.isCreditHalt(state))) return { status: 'none' };
+    const stored = await this.readCreditNotice();
+    if (stored.status === 'none') return { status: 'none' };
+    if (stored.status === 'unreadable') return { status: 'unreadable' };
+    return sameHaltStamp(stored.record.haltChangedAtIso, state.record.changedAtIso)
+      ? { status: 'pending', notice: stored.record }
+      : { status: 'none' };
   }
 
-  /** Remove the pending notice only when it still names this stamp; a missing or malformed file is fine. */
+  /** Remove the pending notice only when it still names this stamp; a missing or unreadable file is fine. */
   async clearCreditNotice(haltChangedAtIso: string): Promise<void> {
     assertStoreWritable(this.options?.readOnly === true, 'ConductorHaltAdapter');
     const apply = async (): Promise<void> => {
-      const record = await this.readCreditNotice();
-      if (record === null || !sameHaltStamp(record.haltChangedAtIso, haltChangedAtIso)) return;
+      const stored = await this.readCreditNotice();
+      if (stored.status !== 'stored' || !sameHaltStamp(stored.record.haltChangedAtIso, haltChangedAtIso)) return;
       const target = this.besideMarker(CREDIT_NOTICE_FILE_NAME);
       if (target === null) this.inMemoryCreditNotice = null;
       else await fs.unlink(target).catch((error: unknown) => {
@@ -521,14 +549,32 @@ export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCom
     await (target === null ? apply() : withFileLock(`${target}.lock`, apply));
   }
 
-  /** The one decoded notice record, or null for a missing, over-large or malformed file. */
-  private async readCreditNotice(): Promise<CreditNoticeRecord | null> {
+  /**
+   * The one stored notice record. The read is bounded: a symlink, a file that is not a regular file and a
+   * file over the cap are refused before they are read, and at most the cap is read. A missing file is
+   * none; a file that is not exactly one valid record is unreadable, never "no notice pending".
+   */
+  private async readCreditNotice(): Promise<StoredCreditNotice> {
     const target = this.besideMarker(CREDIT_NOTICE_FILE_NAME);
-    if (target === null) return this.inMemoryCreditNotice;
-    const buffer = await fs.readFile(target).catch(() => null);
-    if (buffer === null || buffer.byteLength > CREDIT_NOTICE_MAX_BYTES) return null;
-    const stored = inspectRecordListBytes(buffer, parseCreditNoticeRecord);
-    return stored.status === 'ok' && stored.records.length === 1 ? stored.records[0] : null;
+    if (target === null) {
+      return this.inMemoryCreditNotice === null
+        ? { status: 'none' }
+        : { status: 'stored', record: this.inMemoryCreditNotice };
+    }
+    let bytes: Buffer;
+    try {
+      const read = await readBoundedStoreBytes(target, CREDIT_NOTICE_MAX_BYTES);
+      if (read.status === 'missing') return { status: 'none' };
+      if (read.status !== 'ok') return { status: 'unreadable' };
+      bytes = read.bytes;
+    } catch {
+      return { status: 'unreadable' };
+    }
+    const stored = inspectRecordListBytes(bytes, parseCreditNoticeRecord);
+    if (stored.status !== 'ok') return { status: 'unreadable' };
+    if (stored.records.length === 0) return { status: 'none' };
+    if (stored.records.length > 1) return { status: 'unreadable' };
+    return { status: 'stored', record: stored.records[0] };
   }
 
   /** Compare-and-lift: lifts the halt only while its stamp is the caller's; one critical section with `set`. */
