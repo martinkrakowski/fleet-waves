@@ -1,5 +1,7 @@
 // CiFailureDetailsPort: why the CI of one exact head failed, as a class plus a bounded issue list (CB41). Unknown is never a quality failure.
 
+import type { ReadHeadCiStateRequest } from './CiStatePort.out-port.js';
+
 /**
  * `quality-only`: every failing check is a non-test quality check; `other`: a test or build check failed too;
  * `pending`: so far `quality-only`, but other checks of the head still run, so a later read decides.
@@ -30,6 +32,12 @@ export interface ReadHeadCiFailureDetailsRequest {
    * while other checks of the head still run, and carries no pull request fields. Absent for every other read.
    */
   readonly forFixRound?: true;
+  /**
+   * The owner attestation's CI rule, as the CI state read takes it. With it the answer is for exactly the asked
+   * head, leaves the proven own pending status out of the class and carries `mustPassPassed`. Absent for every
+   * other read, which then stays as it is.
+   */
+  readonly attestation?: NonNullable<ReadHeadCiStateRequest['attestation']>;
 }
 
 /** Whether any failing quality check annotates a line the pull request changed; `unknown` when unreadable. */
@@ -49,6 +57,11 @@ export interface HeadCiFailureDetails {
   readonly qualityOnChangedLines?: QualityOnChangedLines;
   /** Whether any failing quality check is required on that pull request; `unknown` when the forge did not answer. */
   readonly qualityCheckRequired?: boolean | 'unknown';
+  /**
+   * Whether every `mustPass` check of the request's `attestation` is listed at this head and passed each time it is
+   * listed. Present only beside the two pull request fields of an attestation read; absent is never a pass.
+   */
+  readonly mustPassPassed?: boolean;
 }
 
 export const MAX_CI_QUALITY_ISSUES = 20;
