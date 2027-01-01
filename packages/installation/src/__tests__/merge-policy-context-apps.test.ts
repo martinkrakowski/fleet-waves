@@ -239,17 +239,37 @@ describe('requiredContextApps in the installation policy', () => {
     ]);
   });
 
-  it('accepts a partial map and checks an absent requiredContexts key against the defaults', () => {
+  it('accepts a partial map, resolves it against the written contexts and changes the revision', () => {
     const partial = parsedRepo({
       requiredContexts: ['gate', 'build', 'premerge'], requiredContextApps: { gate: 'github-actions' },
     });
     expect(partial?.requiredContextApps).toEqual({ gate: 'github-actions' });
-    expect(resolvedRepo({
+    const resolved = resolvedRepo({
       requiredContexts: ['gate', 'build', 'premerge'], requiredContextApps: { gate: 'github-actions' },
-    }).repositories[0].requiredContextApps).toEqual({ gate: 'github-actions' });
-    expect(parsedRepo({ requiredContextApps: { gate: 'github-actions' } })?.requiredContextApps).toEqual(
-      { gate: 'github-actions' },
-    );
+    });
+    expect(resolved.repositories[0].requiredContextApps).toEqual({ gate: 'github-actions' });
+    // The comparison is the same repository without the map, so the revision
+    // change is the map's and nothing else.
+    const withoutMap = resolvedRepo({ requiredContexts: ['gate', 'build', 'premerge'] });
+    expect(resolved.policyRevision).not.toBe(withoutMap.policyRevision);
+  });
+
+  it('checks a map against the default contexts when requiredContexts is not written and changes the revision', () => {
+    const parsed = parsedRepo({ requiredContextApps: { gate: 'github-actions' } });
+    expect(parsed?.requiredContextApps).toEqual({ gate: 'github-actions' });
+
+    const resolved = resolvedRepo({ requiredContextApps: { gate: 'github-actions' } });
+    expect(resolved.repositories[0].requiredContexts).toEqual(['gate', 'premerge']);
+    const map = resolved.repositories[0].requiredContextApps;
+    expect(map).toEqual({ gate: 'github-actions' });
+    expect(Object.isFrozen(map)).toBe(true);
+    expect(resolved.policyRevision).not.toBe(resolvedRepo({}).policyRevision);
+
+    const canonical = JSON.parse(canonicalMergePolicyJson(resolved)) as {
+      readonly merge: { readonly repos: Record<string, Record<string, unknown>> };
+    };
+    expect(canonical.merge.repos['owner/repo'].requiredContextApps).toEqual({ gate: 'github-actions' });
+    expect(canonical.merge.repos['owner/repo'].requiredContexts).toEqual(['gate', 'premerge']);
   });
 
   it('gives the same revision for two map key orders and a different revision for a changed map', () => {
@@ -269,6 +289,9 @@ describe('requiredContextApps in the installation policy', () => {
   it('keeps the last value of a name written twice in the JSON text', () => {
     const map = JSON.parse('{"gate":"first","gate":"github-actions"}') as Record<string, string>;
     expect(parsedRepo({ requiredContextApps: map })?.requiredContextApps).toEqual({ gate: 'github-actions' });
+    expect(resolvedRepo({ requiredContextApps: map }).repositories[0].requiredContextApps).toEqual({
+      gate: 'github-actions',
+    });
   });
 
   it('refuses a map of the wrong shape or an entry count outside one to sixteen', () => {
