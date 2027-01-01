@@ -56,12 +56,31 @@ const PROBE_TIMEOUT_MS = 60 * 1000;
  * hands each path to the reader as an argument, so a path holding a newline is
  * never split.
  *
- * The cap counts the folders the search found, so the probe refuses before it
- * reads more than the cap allows. The refusal is a non-zero exit, which the
- * caller reads as an uncertainty.
+ * The cap counts the folders the search found. A first search counts them and
+ * stops at the cap before the reader is started, so a tree with more folders
+ * than the cap allows cannot spend the probe's timeout on repository reads.
+ * The refusal is a non-zero exit, which the caller reads as an uncertainty.
+ *
+ * A symbolic HEAD is read only when its branch target resolves to a commit.
+ * An empty repository has an unborn branch and is quiet; a missing or
+ * malformed target in a repository that still holds objects is unread.
  */
 const NESTED_COMMITS_SCRIPT = String.raw`root=$1
 shift
+# Count first. The marker carries no path, and the pipe closes at the cap.
+find "$root" -mindepth 2 -type d -name .git -prune -printf 'fleet-nested-repository\n' 2>&1 |
+awk '
+$0 == "fleet-nested-repository" {
+  count += 1
+  if (count > ${String(MAX_REPOSITORIES)}) {
+    exit 3
+  }
+  next
+}
+{ exit 4 }
+'
+count_rc=$?
+[ "$count_rc" -eq 0 ] || exit "$count_rc"
 records=$(find "$root" -mindepth 2 -type d -name .git -prune -exec sh -c '
 d=$1
 shift
@@ -74,6 +93,23 @@ if [ "$rc" -eq 0 ]; then
     refs/heads/?*) ;;
     *) printf "unread\n"; exit 0 ;;
   esac
+  if ! "$@" --git-dir="$d" rev-parse --verify -q "HEAD^{commit}" >/dev/null 2>&1; then
+    # Only a truly empty object store makes an unborn branch quiet.
+    counts=$("$@" --git-dir="$d" count-objects -v 2>/dev/null) || { printf "unread\n"; exit 0; }
+    summary=$(printf "%s\n" "$counts" | awk '\''
+      $1 == "count:" { count = $2 }
+      $1 == "in-pack:" { packed = $2 }
+      $1 == "packs:" { packs = $2 }
+      $1 == "garbage:" { garbage = $2 }
+      END { print count ":" packed ":" packs ":" garbage }
+    '\'')
+    if [ "$summary" = "0:0:0:0" ]; then
+      printf "quiet\n"
+    else
+      printf "unread\n"
+    fi
+    exit 0
+  fi
 elif [ "$rc" -ne 1 ]; then
   printf "unread\n"; exit 0
 else

@@ -277,6 +277,35 @@ describe('readNestedCommits', () => {
     expect(await readNestedCommits(host({ stdout: 'unread\n' }), root)).toBe('unknown');
   });
 
+  it('answers unknown for a malformed branch-shaped HEAD', async () => {
+    // The branch named by HEAD exists in the object store but has no readable
+    // ref. The missing target must not be hidden by the revision walk.
+    const missingRoot = await scratch();
+    const missing = path.join(missingRoot, 'nested');
+    await fs.mkdir(missing);
+    await git(missing, ['init', '-q', '-b', 'main']);
+    await git(missing, ['commit', '-q', '--allow-empty', '-m', 'base']);
+    await git(missing, ['update-ref', '-d', 'refs/heads/main']);
+    expect(await readNestedCommits(executor, missingRoot)).toBe('unknown');
+
+    // The branch-shaped HEAD names a ref whose recorded object is malformed.
+    const malformedRoot = await scratch();
+    const malformed = path.join(malformedRoot, 'nested');
+    await fs.mkdir(malformed);
+    await git(malformed, ['init', '-q', '-b', 'main']);
+    await git(malformed, ['commit', '-q', '--allow-empty', '-m', 'base']);
+    await fs.writeFile(path.join(malformed, '.git', 'refs', 'heads', 'main'), 'not-a-sha\n');
+    expect(await readNestedCommits(executor, malformedRoot)).toBe('unknown');
+
+    // The same malformed ref is unread even when the object store is empty.
+    const emptyMalformedRoot = await scratch();
+    const emptyMalformed = path.join(emptyMalformedRoot, 'nested');
+    await fs.mkdir(emptyMalformed);
+    await git(emptyMalformed, ['init', '-q', '-b', 'main']);
+    await fs.writeFile(path.join(emptyMalformed, '.git', 'refs', 'heads', 'main'), 'not-a-sha\n');
+    expect(await readNestedCommits(executor, emptyMalformedRoot)).toBe('unknown');
+  });
+
   it('answers unknown when the search does not answer', async () => {
     const root = await scratch();
     const answered = 'own\n';
@@ -313,6 +342,41 @@ describe('readNestedCommits', () => {
 
     // At the cap the answer stands.
     expect(await readNestedCommits(host({ stdout: 'own\n'.repeat(200) }), root)).toBe('present');
+  });
+
+  it('checks the repository cap before reading any repository', async () => {
+    const root = await scratch();
+    const bin = path.join(root, 'bin');
+    const calls = path.join(root, 'git-calls');
+    await fs.mkdir(bin);
+    await fs.writeFile(calls, '');
+    await fs.writeFile(
+      path.join(bin, 'git'),
+      '#!/bin/sh\nprintf x >> "$FLEET_NESTED_TEST_CALLS"\nexit 0\n',
+      { mode: 0o755 },
+    );
+
+    // Every folder is shaped like a repository, so a reader that ran before
+    // the cap was checked would call git for it.
+    for (let index = 0; index < 201; index += 1) {
+      const gitFolder = path.join(root, `r${String(index)}`, '.git');
+      await fs.mkdir(path.join(gitFolder, 'objects'), { recursive: true });
+      await fs.writeFile(path.join(gitFolder, 'HEAD'), 'ref: refs/heads/main\n');
+    }
+
+    const countingExecutor: CommandExecutorPort = {
+      run: (argv, options) =>
+        executor.run(argv, {
+          ...options,
+          env: {
+            PATH: `${bin}${path.delimiter}${process.env['PATH'] ?? ''}`,
+            FLEET_NESTED_TEST_CALLS: calls,
+          },
+        }),
+    };
+
+    expect(await readNestedCommits(countingExecutor, root)).toBe('unknown');
+    expect(await fs.readFile(calls, 'utf8')).toBe('');
   });
 
   it('answers unknown for output outside the two words or over the limit', async () => {
