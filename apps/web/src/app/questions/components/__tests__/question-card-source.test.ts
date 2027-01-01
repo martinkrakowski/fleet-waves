@@ -261,12 +261,12 @@ describe("questions components source contracts", () => {
   it("pins the one-way door and CLI-boundary copy in question-card.tsx", () => {
     // Cost bound: two substring checks over one file.
     expect(card).toContain("One-way door: answered only by the owner's signed decision");
-    expect(card).toContain("Answer with the CLI until the web can (Q5):");
+    expect(card).toContain("Or answer with the CLI:");
   });
 
   it("pins the read-only copy in questions-client.tsx", () => {
     // Cost bound: one substring check over one file.
-    expect(client).toContain("Read-only: nothing here answers, approves or grants anything.");
+    expect(client).toContain("An open two-way question can be answered here after a confirmation; an answer grants, merges and starts nothing.");
   });
 
   it("keeps each Select and Switch view control immediate with an onChange in its tag", () => {
