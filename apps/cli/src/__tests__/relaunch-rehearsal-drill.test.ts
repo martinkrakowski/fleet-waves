@@ -589,6 +589,7 @@ describe('relaunch rehearsal drill', () => {
     const refsBefore = await git(fx.clonePath, ['for-each-ref']);
     const journalBefore = await journal(fx, planDigest);
     const attemptsBefore = [
+      await fx.runtime.execution.attemptRepository.findAttemptById('attempt-cond'),
       await fx.runtime.execution.attemptRepository.findAttemptById(ATT_ATTEMPT_ID),
       await fx.runtime.execution.attemptRepository.findAttemptById(FREE_ATTEMPT_ID),
     ];
@@ -601,8 +602,9 @@ describe('relaunch rehearsal drill', () => {
 
     expect(await git(fx.clonePath, ['for-each-ref'])).toBe(refsBefore);
     expect(await journal(fx, planDigest)).toEqual(journalBefore);
-    expect(await fx.runtime.execution.attemptRepository.findAttemptById(ATT_ATTEMPT_ID)).toEqual(attemptsBefore[0]);
-    expect(await fx.runtime.execution.attemptRepository.findAttemptById(FREE_ATTEMPT_ID)).toEqual(attemptsBefore[1]);
+    expect(await fx.runtime.execution.attemptRepository.findAttemptById('attempt-cond')).toEqual(attemptsBefore[0]);
+    expect(await fx.runtime.execution.attemptRepository.findAttemptById(ATT_ATTEMPT_ID)).toEqual(attemptsBefore[1]);
+    expect(await fx.runtime.execution.attemptRepository.findAttemptById(FREE_ATTEMPT_ID)).toEqual(attemptsBefore[2]);
     expect(await fx.runtime.conductor.laneRunRepository.list()).toEqual(runsBefore);
     expect(await abortLog(fx)).toEqual(logBefore);
   }, 120_000);
