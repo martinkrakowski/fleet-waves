@@ -11,9 +11,10 @@
  * control key `claim/<runId>/<action>@<eventId>` with action `claims-released` or `claims-reacquired`
  * and a ULID event id,
  * the premerge receipt key `<runId>/r<round>/premerge@<head12>` (KS7a-1, PR #571),
- * the merge-enqueue key `<runId>/r<round>/merge-enqueue@<head12>` (KS7b; the two-way
- * hand-off to the merge queue that replaces the one-way `merge` step key, which is still
- * parsed so a journal written before KS7b replays),
+ * the merge-enqueue key `<runId>/r<round>/merge-enqueue@<head12>[/retry<n>]` (KS7b; the
+ * two-way hand-off to the merge queue that replaces the one-way `merge` step key, which is
+ * still parsed so a journal written before KS7b replays; `/retry<n>`, 1 to 9, names a
+ * repeated hand-off of the same head),
  * and the `merge/` family: `merge/<repoDigest>/<pr>/<head12>/<action>[/r<n>]`
  * for one-way actions with proof-gated retry, and
  * `merge/<repoDigest>/<pr>/<head12>/<action>/a<n>` for two-way actions
@@ -111,6 +112,7 @@ const ROUND_SEGMENT_PATTERN = /^r[0-2]$/;
 const SEAT_INDEX_TEXT_PATTERN = /^(?:0|[1-9][0-9]{0,2})$/;
 const ATTEMPT_SEGMENT_PATTERN = /^a[1-9][0-9]*$/;
 const RETRY_SEGMENT_PATTERN = /^retry[1-9][0-9]?$/;
+const MERGE_ENQUEUE_RETRY_SEGMENT_PATTERN = /^retry[1-9]$/;
 const PARK_ORDINAL_TEXT_PATTERN = /^[1-9][0-9]*$/;
 const MERGE_RETRY_SEGMENT_PATTERN = /^r[1-9]$/;
 const MERGE_REASON_CODE_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
@@ -186,6 +188,7 @@ export type ParsedLaneRunKey =
       readonly runId: string;
       readonly round: number;
       readonly head12: string;
+      readonly retry?: number; // 1..9; only on a repeated hand-off
     }
   | ({ readonly kind: 'merge' } & ParsedMergeKeyParts)
   | ParsedStartResumeKey
@@ -435,11 +438,17 @@ export function laneRunPremergeKey(runId: string, round: number, head12: string)
 }
 
 /**
- * The merge-enqueue key `<runId>/r<round>/merge-enqueue@<head12>` (KS7b): the
- * conducted run's hand-off to the daemon's merge queue, one per round and head.
- * No seat index, no attempt ordinal, no retry. Never throws.
+ * The merge-enqueue key `<runId>/r<round>/merge-enqueue@<head12>[/retry<n>]` (KS7b): the
+ * conducted run's hand-off to the daemon's merge queue, once per round and head for the first
+ * hand-off and with `/retry<n>` (1 to `LANE_RUN_MAX_RETRY`) for each repeated one. No seat
+ * index or attempt ordinal. Never throws.
  */
-export function laneRunMergeEnqueueKey(runId: string, round: number, head12: string): LaneRunKeyResult {
+export function laneRunMergeEnqueueKey(
+  runId: string,
+  round: number,
+  head12: string,
+  retry: number | null = null,
+): LaneRunKeyResult {
   if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId)) {
     return { ok: false, error: 'LaneRun key runId must be run- followed by a ULID' };
   }
@@ -449,7 +458,13 @@ export function laneRunMergeEnqueueKey(runId: string, round: number, head12: str
   if (typeof head12 !== 'string' || !HEAD12_PATTERN.test(head12)) {
     return { ok: false, error: 'LaneRun key head12 must be 12 lowercase hex characters' };
   }
-  return { ok: true, key: runId + '/r' + round + '/merge-enqueue@' + head12 };
+  if (retry !== null && (!Number.isInteger(retry) || retry < 1 || retry > LANE_RUN_MAX_RETRY)) {
+    return { ok: false, error: 'LaneRun key merge-enqueue retry must be an integer from 1 to 9' };
+  }
+  return {
+    ok: true,
+    key: runId + '/r' + round + '/merge-enqueue@' + head12 + (retry === null ? '' : '/retry' + retry),
+  };
 }
 
 /**
@@ -768,54 +783,57 @@ function parseStopKeySegments(segments: string[], key: string): ParsedLaneRunKey
   return { kind: 'stop', runId: segments[0], via: via as LaneRunKeyVia, mode };
 }
 
-/** The three-segment premerge key `<runId>/r<round>/premerge@<head12>`; null for any other shape. */
-function parsePremergeKeySegments(segments: string[], key: string): ParsedLaneRunKey | null {
-  if (segments[0] === 'reaper') {
-    return null;
-  }
-  if (!ROUND_SEGMENT_PATTERN.test(segments[1])) {
+/** Read `<runId>/r<round>/<label>@<head12>` from three segments; null for any other shape. */
+function readHead12KeySegments(
+  segments: string[],
+  label: string,
+): { readonly runId: string; readonly round: number; readonly head12: string } | null {
+  if (segments[0] === 'reaper' || !ROUND_SEGMENT_PATTERN.test(segments[1])) {
     return null;
   }
   const tail = segments[2];
   const atIndex = tail.indexOf('@');
-  if (atIndex === -1 || tail.indexOf('@', atIndex + 1) !== -1) {
+  if (atIndex === -1 || tail.indexOf('@', atIndex + 1) !== -1 || tail.slice(0, atIndex) !== label) {
     return null;
   }
-  if (tail.slice(0, atIndex) !== 'premerge') {
-    return null;
-  }
-  const round = Number(segments[1].slice(1));
-  const head12 = tail.slice(atIndex + 1);
-  const built = laneRunPremergeKey(segments[0], round, head12);
-  if (!built.ok || built.key !== key) {
-    return null;
-  }
-  return { kind: 'premerge', runId: segments[0], round, head12 };
+  return { runId: segments[0], round: Number(segments[1].slice(1)), head12: tail.slice(atIndex + 1) };
 }
 
-/** The three-segment merge-enqueue key `<runId>/r<round>/merge-enqueue@<head12>`; null for any other shape. */
-function parseMergeEnqueueKeySegments(segments: string[], key: string): ParsedLaneRunKey | null {
-  if (segments[0] === 'reaper') {
+/** The three-segment premerge key `<runId>/r<round>/premerge@<head12>`; null for any other shape. */
+function parsePremergeKeySegments(segments: string[], key: string): ParsedLaneRunKey | null {
+  const parts = readHead12KeySegments(segments, 'premerge');
+  if (parts === null) {
     return null;
   }
-  if (!ROUND_SEGMENT_PATTERN.test(segments[1])) {
-    return null;
-  }
-  const tail = segments[2];
-  const atIndex = tail.indexOf('@');
-  if (atIndex === -1 || tail.indexOf('@', atIndex + 1) !== -1) {
-    return null;
-  }
-  if (tail.slice(0, atIndex) !== 'merge-enqueue') {
-    return null;
-  }
-  const round = Number(segments[1].slice(1));
-  const head12 = tail.slice(atIndex + 1);
-  const built = laneRunMergeEnqueueKey(segments[0], round, head12);
+  const built = laneRunPremergeKey(parts.runId, parts.round, parts.head12);
   if (!built.ok || built.key !== key) {
     return null;
   }
-  return { kind: 'merge-enqueue', runId: segments[0], round, head12 };
+  return { kind: 'premerge', ...parts };
+}
+
+/** The three- or four-segment merge-enqueue key `<runId>/r<round>/merge-enqueue@<head12>[/retry<n>]`; null for any other shape. */
+function parseMergeEnqueueKeySegments(segments: string[], key: string): ParsedLaneRunKey | null {
+  if (segments.length !== 3 && segments.length !== 4) {
+    return null;
+  }
+  const parts = readHead12KeySegments(segments, 'merge-enqueue');
+  if (parts === null) {
+    return null;
+  }
+  const retrySegment = segments[3];
+  let retry: number | null = null;
+  if (segments.length === 4) {
+    if (retrySegment === undefined || !MERGE_ENQUEUE_RETRY_SEGMENT_PATTERN.test(retrySegment)) {
+      return null;
+    }
+    retry = Number(retrySegment.slice('retry'.length));
+  }
+  const built = laneRunMergeEnqueueKey(parts.runId, parts.round, parts.head12, retry);
+  if (!built.ok || built.key !== key) {
+    return null;
+  }
+  return { kind: 'merge-enqueue', ...parts, ...(retry === null ? {} : { retry }) };
 }
 
 function parseReaperKeySegments(segments: string[], key: string): ParsedLaneRunKey | null {
@@ -984,6 +1002,12 @@ export function parseLaneRunKey(key: unknown): ParsedLaneRunKey | null {
   }
   if (segments.length === 4 && segments[1] === 'park') {
     return parseResumeKeySegments(segments, key);
+  }
+  if (segments.length === 4) {
+    const mergeEnqueue = parseMergeEnqueueKeySegments(segments, key);
+    if (mergeEnqueue !== null) {
+      return mergeEnqueue;
+    }
   }
   if (segments.length === 4 || segments.length === 5 || segments.length === 6) {
     return parseStepKeySegments(segments, key);
