@@ -85,6 +85,44 @@ describe('OwnerAlertStateFileAdapter', () => {
     expect(await restarted.read()).toEqual({ outcome: 'ok', revision: 1, state });
   });
 
+  it('reads a file without the credit-halted topic as one where it is not open', async () => {
+    const topics = { ...fresh.planState.topics } as Record<string, unknown>;
+    delete topics['credit-halted'];
+    await writeStoreBytes(dir, planEnvelope({ topics }));
+
+    expect(await new OwnerAlertStateFileAdapter({ stateDir: dir }).read()).toEqual({ outcome: 'ok', revision: 1, state: fresh });
+  });
+
+  it('writes the credit-halted topic only while it says something', async () => {
+    const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir });
+    const writtenTopics = async (): Promise<string[]> =>
+      Object.keys(JSON.parse(await fs.readFile(storePath(dir), 'utf8')).state.planState.topics);
+    const withHalt = (over: object): OwnerAlertStoreState => ({
+      ...fresh,
+      planState: {
+        ...fresh.planState,
+        topics: { ...fresh.planState.topics, 'credit-halted': { ...fresh.planState.topics['credit-halted'], ...over } },
+      },
+    });
+
+    const says = [
+      { active: true },
+      { announced: true },
+      { firstEmptyAtIso: '2026-12-29T09:00:00.000Z' },
+      { lastSentAtIso: '2026-12-29T09:00:00.000Z' },
+    ];
+    let revision = 0;
+    for (const over of says) {
+      expect(await adapter.save(revision, withHalt(over))).toEqual({ outcome: 'saved', revision: revision + 1 });
+      revision += 1;
+      expect(await writtenTopics()).toContain('credit-halted');
+      expect(await adapter.read()).toEqual({ outcome: 'ok', revision, state: withHalt(over) });
+    }
+    expect(await adapter.save(revision, withHalt({ unreadableStreak: 3 }))).toMatchObject({ outcome: 'saved' });
+    expect(await writtenTopics()).not.toContain('credit-halted');
+    expect(await writtenTopics()).toHaveLength(Object.keys(fresh.planState.topics).length - 1);
+  });
+
   it('refuses stale expectedRevision saves with conflict and preserves the newer state', async () => {
     const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir });
     const newer: OwnerAlertStoreState = { ...fresh, lastSuccessAtIso: '2026-12-29T09:00:00.000Z' };

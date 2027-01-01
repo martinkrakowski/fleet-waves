@@ -81,6 +81,11 @@ import { ConductorDriverLeaseRenewal, type ConductorLeaseTimers } from './conduc
 import { isKillallHalted, isRequiredPassHalted } from './chain-pass-halt.js';
 import type { IsProxy } from '@fleet/shared';
 import type { KillallHaltMarkerPort } from '../ports/out/KillallHaltMarkerPort.out-port.js';
+import {
+  CreditBalanceWarning,
+  type CreditWarningDependencies,
+  type CreditWarningNoticeKind,
+} from './credit-balance-warning.js';
 
 /**
  * PASSDECIDE-1: the kinds of awaited port call the pass times inside `decide`.
@@ -277,7 +282,11 @@ export interface RunConductorPassDependencies {
     readonly recordAttentionItem?: (
       body: {
         readonly projectId: string;
-        readonly kind: 'credit-floor-config-invalid' | 'credit-floor-halted' | 'credit-floor-unreadable';
+        readonly kind:
+          | 'credit-floor-config-invalid'
+          | 'credit-floor-halted'
+          | 'credit-floor-unreadable'
+          | CreditWarningNoticeKind;
         readonly subject: { readonly kind: 'project'; readonly ref: string };
         readonly workOrderId: null;
         readonly summary: string;
@@ -289,6 +298,8 @@ export interface RunConductorPassDependencies {
     readonly attentionProjectId?: () => Promise<string | null>;
     readonly timeoutMs?: number;
     readonly configError?: true;
+    /** The optional warning level above the floor; it raises a notice and halts nothing. */
+    readonly warning?: CreditWarningDependencies;
   };
   /** LCY4: the killall halt marker; absent reads as not killall-halted. */
   readonly killallHalt?: Pick<KillallHaltMarkerPort, 'read'> | null;
@@ -619,8 +630,11 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       return true;
     }
     await this.resolveCreditFloorAttention(floor);
+    await this.creditWarning.observe(floor, usd);
     return false;
   }
+
+  private readonly creditWarning = new CreditBalanceWarning();
 
   /** Whether an open credit-floor notice may exist: unknown after a start, so the first good reading looks once. */
   private creditNoticeMayBeOpen = true;
