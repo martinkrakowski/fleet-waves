@@ -49,7 +49,7 @@ import type { WorkspacePort } from '../../application/ports/out/WorkspacePort.ou
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
 import type { ExecutorForRecordedHostResult } from './ExecutorForHost.helper.js';
-import { CLONE_GIT_CONFIG_PINS, CLONE_LOCAL_GIT_ENV_VARS, RECORDED_OBJECTS_GIT_ENV_VARS, nestedRepositoryState } from './GitClonePinning.helper.js';
+import { nestedRepositoryState, pinnedGitFolderArgv, pinnedLocalGitArgv } from './GitClonePinning.helper.js';
 import { judgeLaneArchiveRoot } from './LaneArchiveRoot.helper.js';
 import { targetIsValid } from './LaneRepositoryAdapter.adapter.js';
 import { LaneRepositoryStop } from './LaneRepositoryGit.helper.js';
@@ -622,7 +622,7 @@ class LaneArchiveRun {
       throw refused(otherwise);
     }
     if (commits !== '') {
-      const held = await this.gitOk(`${this.work}/proof`, ['cat-file', '--batch-check=%(objecttype)'], 'bundle-commits', [`GIT_OBJECT_DIRECTORY=${objects}`], commits);
+      const held = await this.gitOk(`${this.work}/proof`, ['cat-file', '--batch-check=%(objecttype)'], 'bundle-commits', [`GIT_OBJECT_DIRECTORY=${objects}`], commits, true);
       if (held.trimEnd().split('\n').some((type) => type !== 'commit')) {
         throw refused(otherwise);
       }
@@ -640,17 +640,17 @@ class LaneArchiveRun {
     // when that is the clone's and the archive is on another disk.
     await this.gitOk(worktreePath, ['pack-objects', '-q', `${proof}/objects/pack/pack`], 'proof-pack', this.objectsEnv(`${proof}/objects`), objects);
     const baseTree = this.objectId(await this.git(worktreePath, ['rev-parse', '--verify', `${base}^{tree}`]), 'base-tree');
-    await this.gitOk(proof, ['read-tree', baseTree], 'proof-read-tree');
+    await this.gitOk(proof, ['read-tree', baseTree], 'proof-read-tree', [], undefined, true);
     const size = await this.run(['test', '-s', diff]);
     if (size.exitCode === 0) {
-      const applied = await this.git(proof, ['apply', '--cached', '--whitespace=nowarn', diff]);
+      const applied = await this.git(proof, ['apply', '--cached', '--whitespace=nowarn', diff], [], undefined, true);
       if (applied.exitCode !== 0) {
         throw refused(otherwise);
       }
     } else if (size.exitCode !== 1) {
       throw unknown('diff-size');
     }
-    if (this.objectId(await this.git(proof, ['write-tree']), 'proof-write-tree') !== treeId) {
+    if (this.objectId(await this.git(proof, ['write-tree'], [], undefined, true), 'proof-write-tree') !== treeId) {
       throw refused(otherwise);
     }
   }
@@ -777,16 +777,23 @@ class LaneArchiveRun {
     return [`GIT_OBJECT_DIRECTORY=${dir}`, `GIT_ALTERNATE_OBJECT_DIRECTORIES=${this.gitDir}/objects`];
   }
 
-  private gitArgv(dir: string, args: readonly string[], env: readonly string[]): string[] {
-    return ['env', ...CLONE_LOCAL_GIT_ENV_VARS, ...RECORDED_OBJECTS_GIT_ENV_VARS, ...env, 'git', '-C', dir, ...CLONE_GIT_CONFIG_PINS, ...RECOVERY_GIT_CONFIG, ...LFS_OFF, ...args];
+  /**
+   * One pinned git call in `dir`; with `bare`, the call names `dir`'s own
+   * bare repository (`--git-dir=.`), which git with `safe.bareRepository=explicit`
+   * uses only then. The extra settings and the environment keep their places.
+   */
+  private gitArgv(dir: string, args: readonly string[], env: readonly string[], bare = false): string[] {
+    const pinned = (bare ? pinnedGitFolderArgv : pinnedLocalGitArgv)(dir, [...RECOVERY_GIT_CONFIG, ...LFS_OFF, ...args]);
+    const atGit = pinned.indexOf('git');
+    return [...pinned.slice(0, atGit), ...env, ...pinned.slice(atGit)];
   }
 
-  private async git(dir: string, args: readonly string[], env: readonly string[] = [], input?: string): Promise<AnsweredRun> {
-    return this.run(this.gitArgv(dir, args, env), input);
+  private async git(dir: string, args: readonly string[], env: readonly string[] = [], input?: string, bare = false): Promise<AnsweredRun> {
+    return this.run(this.gitArgv(dir, args, env, bare), input);
   }
 
-  private async gitOk(dir: string, args: readonly string[], step: string, env: readonly string[] = [], input?: string): Promise<string> {
-    return this.ok(this.gitArgv(dir, args, env), step, input);
+  private async gitOk(dir: string, args: readonly string[], step: string, env: readonly string[] = [], input?: string, bare = false): Promise<string> {
+    return this.ok(this.gitArgv(dir, args, env, bare), step, input);
   }
 
   private async ok(argv: readonly string[], step: string, input?: string): Promise<string> {

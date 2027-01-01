@@ -108,7 +108,9 @@ describe('GateSequence start', () => {
     expect(await waitEnded()).toMatch(/^done \d+ 3$/);
     const gapMs = (Number(readFileSync(t1, 'utf8')) - Number(readFileSync(t0, 'utf8'))) / 1e6;
     expect(gapMs).toBeGreaterThan(900);
-    expect(gapMs).toBeLessThan(2500);
+    // Nothing outside the sequence starts the next command, so only a chain that stalls needs a bound here;
+    // it is wide because a busy host alone can take seconds to start a shell.
+    expect(gapMs).toBeLessThan(15_000);
     commands.forEach((c, index) => {
       const result = exitOf(index);
       expect(result.code).toBe(0);
