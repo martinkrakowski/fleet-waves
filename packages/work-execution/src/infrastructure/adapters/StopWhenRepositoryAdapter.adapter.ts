@@ -194,6 +194,17 @@ function claimMayBeTakenOver(
   return nowMs >= endMs || endMs - nowMs > 2 * MAX_STOP_WHEN_CLAIM_TTL_MS;
 }
 
+/** Orders leases by the plain character codes of their ids, independent of any locale. */
+function compareLeaseIds(left: StopWhenClaimLease, right: StopWhenClaimLease): number {
+  if (left.id < right.id) {
+    return -1;
+  }
+  if (left.id > right.id) {
+    return 1;
+  }
+  return 0;
+}
+
 /** The leases of the rules that still exist, in a stable order. */
 function leasesOf(
   records: readonly StopWhenRecord[],
@@ -202,7 +213,7 @@ function leasesOf(
   const ids = new Set(records.map((record) => record.id));
   return leases
     .filter((lease) => ids.has(lease.id))
-    .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+    .sort(compareLeaseIds);
 }
 
 /** True when two lease lists name the same claims with the same windows. */
@@ -411,7 +422,7 @@ export class StopWhenRepositoryAdapter implements StopWhenRepositoryPort {
     }
     return this.transitionPending(id, (current, leases) => {
       const lease = leaseFor(leases, current);
-      if (lease === undefined || lease.token === undefined || lease.token !== claimToken) {
+      if (lease?.token !== claimToken) {
         return { refusal: 'already-claimed' };
       }
       return {

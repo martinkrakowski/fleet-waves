@@ -95,9 +95,10 @@ const NAMED_BREAK_READ_SCRIPT = STATE_ROOT_SH + String.raw`dir=$state/fleet-v2/n
  * changed text, then that text) and start the constant outer script detached.
  * The job inherits the lock on descriptor 8, so there is no moment between the
  * two at which another call could take it. Whoever gets the lock and finds a
- * folder without a word has found a dead job: the folder is made anew, and the
- * private folder that job recorded is handed on for deletion. Its record stays
- * until the new job has one of its own, so a job that dies early loses nothing.
+ * folder without a word has found a dead job: its staging is cleared, and the
+ * private folder that job recorded is handed on for deletion. The record is
+ * read only when the folder is no symbolic link and never leaves its place, so
+ * a job that dies early loses nothing.
  */
 const NAMED_BREAK_START_SCRIPT = String.raw`script=$1
 shift
@@ -110,10 +111,17 @@ command exec 8>>"$dir.lock" || answer FAILED
 flock -n 8 || answer RUNNING
 [ ! -f "$dir/word" ] || answer RUNNING
 old=
-[ ! -f "$dir/private" ] || IFS= read -r old < "$dir/private" || old=
-rm -rf -- "$dir"
-mkdir -m 700 -- "$dir" "$dir/meta" "$dir/payload" "$dir/reports" || answer FAILED
-[ -z "$old" ] || printf '%s\n' "$old" > "$dir/private" || answer FAILED
+[ -L "$dir" ] || [ ! -f "$dir/private" ] || IFS= read -r old < "$dir/private" || old=
+clear_run() {
+  if [ -n "$old" ]; then
+    rm -rf -- "$dir/meta" "$dir/payload" "$dir/reports" "$dir/sweep-refused"
+  else
+    rm -rf -- "$dir"
+  fi
+}
+clear_run
+[ -d "$dir" ] || mkdir -m 700 -- "$dir" || answer FAILED
+mkdir -m 700 -- "$dir/meta" "$dir/payload" "$dir/reports" || answer FAILED
 i=0
 while [ "$i" -lt "$6" ]; do
   i=$((i + 1))
@@ -121,7 +129,7 @@ while [ "$i" -lt "$6" ]; do
     printf '%s %s\n' "$owned" "$test_file" > "$dir/meta/$i" &&
     head -c "$len" > "$dir/payload/$i" &&
     [ "$(wc -c < "$dir/payload/$i")" -eq "$len" ] &&
-    IFS= read -r _ || { rm -rf -- "$dir"; answer FAILED; }
+    IFS= read -r _ || { clear_run; answer FAILED; }
 done
 setsid sh -c "$script" fleet-named-break-run "$1" "$2" "$common" "$4" "$5" "$6" "$7" "$8" "$old" "$3" </dev/null >/dev/null 2>&1 &
 answer STARTED
@@ -189,7 +197,7 @@ sweep_key() (
 sweep() {
   last=
   if [ -d "$root/position" ] && [ ! -L "$root/position" ]; then
-    rmdir -- "$root/position" || printf 'position is a folder that is not empty\n' > "$dir/sweep-refused"
+    rmdir -- "$root/position" || printf 'position is a folder that could not be removed\n' > "$dir/sweep-refused"
   elif [ -f "$root/position" ] && [ ! -L "$root/position" ] && [ -O "$root/position" ]; then
     last=$(head -c 106 -- "$root/position")
   fi
@@ -248,31 +256,42 @@ flock -o -w 600 -E 76 "$root/host.lock" env FLEET_V2_GATE_SLOTS="$5" FLEET_V2_GA
  *
  * `timeout` puts a test run in a process group of its own, out of reach of the
  * limit on the whole work, so the run is a background child which the trap
- * ends. The trap asks the job table of the shell, not a variable: only a child
- * that the shell still lists as running gets a signal, so a stop between the
- * start of a run and the next line ends that run, and the number of a run that
- * was already waited for is never used again. The signal is sent once more
- * after a short pause so a wrapper that has only just started does
- * not lose it. A test run stopped at its limit before it wrote a report counts
- * as a report without tests. The changed text goes into a plain file only: with a
- * link anywhere on its path the write would leave the private folder. The path
- * is checked again before the file is restored, because a test ran in between.
- * Each report follows a line with its break, its kind and the word of its run,
- * and the reports are cut one byte over the reader's limit, so that the reader
- * still refuses them.
+ * ends. The trap asks the job table of the shell when it can be written: only a
+ * child that the shell still lists as running gets a signal, so a stop between
+ * the start of a run and the next line ends that run, and the number of a run
+ * that was already waited for is never used again. When the list cannot be
+ * written it falls back to a run that has not been waited for, and the trap
+ * marks the signalled run as waited so it is stopped only once. The signal goes
+ * to the run and then to the group that its `timeout` made: a `timeout` that is
+ * stopped between its fork and noting its child ends without passing the signal
+ * on. The number of that group is the recorded number of the run, and the shell
+ * collects no child between the two signals, so nobody else can have it; before
+ * the group exists the second signal reaches nothing. Both are sent once more
+ * after a short pause so a wrapper that has only just started does not lose
+ * them. A test run stopped at its limit before it wrote a report
+ * counts as a report without tests. The changed text goes into a plain file
+ * only: with a link anywhere on its path the write would leave the private
+ * folder. The path is checked again before the file is restored, because a test
+ * ran in between. Each report follows a line with its break, its kind and the
+ * word of its run, and the reports are cut one byte over the reader's limit, so
+ * that the reader still refuses them.
  */
 const NAMED_BREAK_INNER_SCRIPT = String.raw`exec 9>&-
 set -f
 umask 022
 pre=
+waited=
 running() {
-  jobs -l > "$tmp/jobs" || return 1
-  while IFS= read -r line; do
-    case $line in *" $! Running"*) return 0;; esac
-  done < "$tmp/jobs"
-  return 1
+  if jobs -l > "$tmp/jobs"; then
+    while IFS= read -r line; do
+      case $line in *" $! Running"*) return 0;; esac
+    done < "$tmp/jobs"
+    return 1
+  fi
+  [ -n "$!" ] && [ "$!" != "$waited" ]
 }
-trap 'if running; then kill -TERM "$!"; sleep 0.05; if running; then kill -TERM "$!"; fi; wait "$!"; fi
+stop_run() { kill -TERM "$!" && kill -TERM "-$!"; }
+trap 'if running; then stop_run; waited=$!; sleep 0.05; if running; then stop_run; fi; wait "$!"; fi
 exit 143' HUP INT TERM
 common=$1
 tmp=$3
@@ -302,6 +321,7 @@ run_test() {
   run=$!
   wait "$run"
   rc=$?
+  waited=$run
   cd -- "$work" || exit 3
   case $rc in
     0) word=pass;;

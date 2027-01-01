@@ -317,7 +317,7 @@ export function agyLaneSeatActive(installation: FleetInstallation | undefined, n
  * F4w: the number of distinct reviewer-chain seats turned on now — neither the
  * step nor the seat inactive, as `isSeatInactive` reads it. No reviewer chain
  * or no active seat gives 0, which the review queue cap reads as off. The
- * caller takes the count once, when the wiring is built.
+ * caller reads the count at each first start that reaches the cap.
  */
 export function activeReviewerSeatCountOf(installation: FleetInstallation | undefined, nowIso: string): number {
   const steps = installation?.chains?.reviewer ?? [];
@@ -697,12 +697,10 @@ export function buildLiveConductorDriver(
         runtime.runnerTunnel.upHosts?.bind(runtime.runnerTunnel),
       ),
     isPairQuarantined: (pair, nowIso) => preflightPairs.isQuarantinedForAdmission(pair, nowIso),
-    // F4w: the review queue cap counts the active reviewer seats once, at the
-    // build of the wiring; a seat turned on or off later counts from the next
-    // driver start. With the setting off, no seat count is passed and nothing
-    // changes. `reviewQueueDepthOverride` stays unset.
+    // F4w: the review queue cap counts the active reviewer seats at each first start that reaches the cap.
+    // With the setting off, no seat count is passed and nothing changes. `reviewQueueDepthOverride` stays unset.
     ...(policy.reviewQueueCap
-      ? { reviewSeatCount: activeReviewerSeatCountOf(runtime.installation, new Date().toISOString()) }
+      ? { reviewSeatCount: () => activeReviewerSeatCountOf(runtime.installation, new Date().toISOString()) }
       : {}),
     // B3: one admission at a time per state directory, so parallel starts do not race check, reserve and re-check.
     admissionSerializer,

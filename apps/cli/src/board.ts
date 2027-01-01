@@ -14,7 +14,6 @@ import {
   BOARD_COLUMNS,
   WORK_BOARD_SCHEMA_VERSION,
   deriveLaneWaits,
-  isPlainText,
   isZonedIsoDateTime,
   type BoardColumn,
   type BoardLaneCard,
@@ -32,7 +31,7 @@ import {
 import type { FleetCliRuntime } from './composition.js';
 import type { CliIo } from './index.js';
 import { CliUsageError } from './commands/payload.js';
-import { terminalJson } from './terminal-json.js';
+import { printableText as printable, terminalJson } from './terminal-json.js';
 
 const BOARD_HELP = `Usage: fleet-v2 board [--project <id>] [--column done|in-flight|queued|waiting] [--plan <id>] [--package <name>] [--tier 0|1|2] [--since <iso>] [--json]
        fleet-v2 board lane <ref> [--tree] [--json]
@@ -175,10 +174,6 @@ function decodeSelection(values: ReadonlyMap<string, string>): BoardSelection {
   };
 }
 
-/** Store-supplied text reaches a terminal, so only plain text is printed. */
-function printable(text: string): string {
-  return isPlainText(text) ? text : '(unprintable)';
-}
 
 function printableList(names: readonly string[]): string {
   return names.map(printable).join(',');

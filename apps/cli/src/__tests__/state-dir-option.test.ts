@@ -92,4 +92,24 @@ describe('extractStateDirOption', () => {
       'y',
     ]);
   });
+
+  it('leaves everything after a separator alone', () => {
+    const { stateDir, restArgv } = extractStateDirOption(
+      ['--state-dir', '/a', 'x', '--', '--state-dir', '/b', '--state-dir=/c'],
+    );
+    expect(stateDir).toBe(resolve('/a'));
+    expect(restArgv).toEqual(['x', '--', '--state-dir', '/b', '--state-dir=/c']);
+
+    const fromEnv = extractStateDirOption(['x', '--', '--state-dir', '/b'], '/env');
+    expect(fromEnv.stateDir).toBe(resolve('/env'));
+    expect(fromEnv.restArgv).toEqual(['x', '--', '--state-dir', '/b']);
+
+    const noDup = extractStateDirOption(
+      ['--state-dir', '/a', '--', '--state-dir=/c'],
+      undefined,
+      true,
+    );
+    expect(noDup.stateDir).toBe(resolve('/a'));
+    expect(noDup.restArgv).toEqual(['--', '--state-dir=/c']);
+  });
 });
