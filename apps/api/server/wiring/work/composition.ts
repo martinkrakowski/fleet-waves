@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { constants, promises as fs } from "node:fs";
 import { join, resolve } from "node:path";
 import { types } from "node:util";
 import {
@@ -30,6 +31,9 @@ import {
   ConductorHaltAdapter,
   ConductorDriverLeaseAdapter,
   ConductorPassTraceAdapter,
+  KillallHaltMarkerAdapter,
+  KillallStopAgentUnavailableAdapter,
+  KillallTrainPauseAdapter,
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
   LaneDiffCheckAdapter,
@@ -78,7 +82,21 @@ import {
   type RequestLaneRunStopPort,
   type StopAttemptRequest,
   AuthorityEventJournalAdapter,
+  authorityEventForStop,
+  inspectRecordListBytes,
+  killallStopReportConfirmed,
+  parseKillallHaltMarkerStateRecord,
+  parseKillallTrainPauseStateRecord,
+  readBoundedDenseArray,
+  readKillallStopReportRecord,
   type AuthorityEventSinkPort,
+  type ConductorHaltRecord,
+  type KillallHaltMarkerPort,
+  type KillallStopAgentPort,
+  type KillallStopAgentResult,
+  type KillallStopReportRecord,
+  type KillallTrainPausePort,
+  type KillallTrainPauseStoreRecord,
   worktreeHostNameOf,
 } from "@fleet/work-execution";
 import type {
@@ -159,6 +177,31 @@ export type AttemptImplementerSeatResolver = (
   attemptId: string,
 ) => Promise<ImplementerSeatResolution>;
 
+/** Why a completed halt could not confirm that every lane stopped. */
+export type KillallUnconfirmedReason =
+  | "unavailable"
+  | "timeout"
+  | "transport-error"
+  | "report-unreadable"
+  | "halted-at-mismatch"
+  | "not-confirmed";
+
+/** The completed halt answer carried by POST /v1/killall. */
+export interface KillallHaltResult {
+  readonly marker: "halted";
+  readonly train: KillallTrainPauseStoreRecord;
+  readonly report: KillallStopReportRecord | null;
+  readonly confirmed: boolean;
+  readonly unconfirmedReason: KillallUnconfirmedReason | null;
+  /** Present only when the authority event could not be recorded. */
+  readonly auditGap?: true;
+}
+
+/** The halt boundary exposed by the API composition. */
+export interface KillallHalt {
+  halt(): Promise<KillallHaltResult>;
+}
+
 export interface WorkComposition {
   /** The parsed installation the composition was configured with, if any. */
   readonly installation?: FleetInstallation;
@@ -210,6 +253,13 @@ export interface WorkComposition {
   };
   // POST /v1/runs/halt: the durable conductor halt marker write (A-C)
   setConductorHalt: Pick<ConductorHaltPort, "set">;
+  /** POST /v1/killall: the durable marker, train pause, stop agent and report. */
+  killall: KillallHalt;
+  /**
+   * Throttles killall requests independently of the four shared run-control
+   * slots, so a halt never waits behind another run-control action.
+   */
+  killallLimiter: ProbeLimiter;
   // POST /v1/runs/:id/stop: the keyed run-journal stop intent write (A-C)
   requestLaneRunStop: RequestLaneRunStopPort;
   /**
@@ -284,6 +334,11 @@ export interface WorkCompositionOptions {
   readonly runnerRemoteHost?: string;
   /** SSH host alias holding the worktree when it is not on this host. */
   readonly worktreeSshHost?: string;
+  /**
+   * The stop-agent port used by POST /v1/killall. The runtime supplies none
+   * until the live stop agent exists; tests can inject a fake.
+   */
+  readonly killallStopAgent?: KillallStopAgentPort;
 }
 
 export interface ResolvedWorkRunnerSettings {
@@ -435,6 +490,376 @@ const API_STOP_AUTHORITY_CONTEXT: StopAuthorityEventContext = {
   organizationId: null,
 };
 
+/** The fixed store failures the killall route may name. */
+export type KillallStoreFailureReason =
+  | "killall-marker-unavailable"
+  | "killall-pause-unavailable";
+
+/**
+ * A named killall store failure. Its message is the fixed reason, never the
+ * underlying filesystem or adapter message.
+ */
+export class KillallStoreError extends Error {
+  constructor(readonly reason: KillallStoreFailureReason) {
+    super(reason);
+    this.name = "KillallStoreError";
+  }
+}
+
+/** Writes the marker first and turns every storage failure into a named refusal. */
+async function writeKillallHaltMarker(
+  marker: KillallHaltMarkerPort,
+): Promise<ConductorHaltRecord> {
+  try {
+    const result = await marker.set({ halted: true, nowIso: new Date().toISOString() });
+    if (result.outcome === "refused") {
+      throw new KillallStoreError("killall-marker-unavailable");
+    }
+    return result.record;
+  } catch (error: unknown) {
+    if (error instanceof KillallStoreError) {
+      throw error;
+    }
+    throw new KillallStoreError("killall-marker-unavailable");
+  }
+}
+
+/** Writes the train pause after the marker and names every storage failure. */
+async function writeKillallTrainPause(
+  trainPause: KillallTrainPausePort,
+): Promise<KillallTrainPauseStoreRecord> {
+  try {
+    const result = await trainPause.set({ paused: true, nowIso: new Date().toISOString() });
+    if (result.outcome === "refused") {
+      throw new KillallStoreError("killall-pause-unavailable");
+    }
+    return result.record;
+  } catch (error: unknown) {
+    if (error instanceof KillallStoreError) {
+      throw error;
+    }
+    throw new KillallStoreError("killall-pause-unavailable");
+  }
+}
+
+const KILLALL_MARKER_FILE = "killall-halt.json";
+const KILLALL_TRAIN_PAUSE_FILE = "killall-train-pause.json";
+/** Both files hold one record of three short fields; anything longer is foreign. */
+const KILLALL_RECORD_MAX_BYTES = 4096;
+
+interface OpenKillallRecordFile {
+  readonly device: bigint;
+  readonly inode: bigint;
+  readonly bytes: Buffer;
+  close(): Promise<void>;
+}
+
+/** Opens one record file and reads it; null when it is absent, foreign or unreadable. */
+async function openKillallRecordFile(path: string): Promise<OpenKillallRecordFile | null> {
+  let handle: fs.FileHandle | undefined;
+  try {
+    handle = await fs.open(
+      path,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    const opened = handle;
+    const close = (): Promise<void> => opened.close().catch(() => undefined);
+    const stat = await opened.stat({ bigint: true });
+    const buffer = Buffer.alloc(KILLALL_RECORD_MAX_BYTES + 1);
+    const { bytesRead } = await opened.read(buffer, 0, buffer.length, 0);
+    if (!stat.isFile() || bytesRead > KILLALL_RECORD_MAX_BYTES) {
+      await close();
+      return null;
+    }
+    return {
+      device: stat.dev,
+      inode: stat.ino,
+      bytes: buffer.subarray(0, bytesRead),
+      close,
+    };
+  } catch {
+    await handle?.close().catch(() => undefined);
+    return null;
+  }
+}
+
+/** One stored record, held open so that it stays recognisable across a long call. */
+interface HeldKillallRecord {
+  /** True only while the path still names the held file with the same bytes. */
+  stillStored(): Promise<boolean>;
+  release(): Promise<void>;
+}
+
+/**
+ * Holds the file that stores a record. The record carries nothing but a time,
+ * so two writes in the same millisecond are equal in content. Every write
+ * renames a new file over the path, though, and the inode of an open file is
+ * never reused: the held file itself therefore identifies exactly one write.
+ * Null when the file does not hold the expected record.
+ */
+async function holdKillallRecord<T>(
+  path: string,
+  parseRecord: (raw: unknown) => T | undefined,
+  isExpected: (record: T) => boolean,
+): Promise<HeldKillallRecord | null> {
+  const held = await openKillallRecordFile(path);
+  if (held === null) {
+    return null;
+  }
+  const inspection = inspectRecordListBytes(held.bytes, parseRecord);
+  const record = inspection.status === "ok" ? inspection.records.at(-1) : undefined;
+  if (record === undefined || !isExpected(record)) {
+    await held.close();
+    return null;
+  }
+  return {
+    stillStored: async () => {
+      const current = await openKillallRecordFile(path);
+      if (current === null) {
+        return false;
+      }
+      await current.close();
+      return (
+        current.device === held.device &&
+        current.inode === held.inode &&
+        current.bytes.equals(held.bytes)
+      );
+    },
+    release: () => held.close(),
+  };
+}
+
+/**
+ * Holds the halt marker and the train pause this request is about to report on.
+ * Taken before the stop agent is asked; a halt or pause that was lifted or set
+ * again since then is no longer the one the agent's report speaks about.
+ */
+async function holdKillallState(
+  stateDir: string,
+  marker: ConductorHaltRecord,
+  train: KillallTrainPauseStoreRecord,
+): Promise<HeldKillallRecord> {
+  const heldMarker = await holdKillallRecord(
+    join(stateDir, KILLALL_MARKER_FILE),
+    parseKillallHaltMarkerStateRecord,
+    (record) => record.halted && record.changedAtIso === marker.changedAtIso,
+  );
+  const heldTrain = await holdKillallRecord(
+    join(stateDir, KILLALL_TRAIN_PAUSE_FILE),
+    parseKillallTrainPauseStateRecord,
+    (record) => record.paused && record.requestedAtIso === train.requestedAtIso,
+  );
+  return {
+    stillStored: async () =>
+      heldMarker !== null &&
+      heldTrain !== null &&
+      (await heldMarker.stillStored()) &&
+      (await heldTrain.stillStored()),
+    release: async () => {
+      await heldMarker?.release();
+      await heldTrain?.release();
+    },
+  };
+}
+
+/**
+ * Records the stop authority event after the marker is set. A refused or
+ * thrown audit write never stops the halt; it reports an audit gap instead.
+ */
+async function recordKillallAuthorityEvent(
+  sink: AuthorityEventSinkPort,
+  haltedAtIso: string,
+): Promise<boolean> {
+  try {
+    const mapped = authorityEventForStop({
+      eventId: `stop-killall/${haltedAtIso}`,
+      actor: API_STOP_AUTHORITY_CONTEXT.actor,
+      organizationId: API_STOP_AUTHORITY_CONTEXT.organizationId,
+      atIso: haltedAtIso,
+    });
+    if (!mapped.ok) {
+      return true;
+    }
+    const recorded = await sink.record(mapped.event);
+    return recorded.outcome === "refused";
+  } catch {
+    return true;
+  }
+}
+
+/** The command's own unconfirmed report when the stop agent did not answer. */
+function unconfirmedKillallReport(haltedAtIso: string): KillallStopReportRecord {
+  return {
+    version: 1,
+    haltedAtIso,
+    marker: "halted",
+    cleanSweeps: 0,
+    lanes: [],
+    train: { paused: true, acknowledged: false, unconfirmedReason: "sweep-unreachable" },
+  };
+}
+
+export const KILLALL_REPORT_MAX_LANES = 512;
+export const KILLALL_REPORT_MAX_SESSION_RESULTS = 512;
+export const KILLALL_REPORT_MAX_SESSION_RESULTS_TOTAL = 4096;
+
+/** A lane identifier is an opaque name, never an absolute host path. */
+function isPlainKillallIdentifier(value: unknown): boolean {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 256 &&
+    !value.startsWith("/") &&
+    !value.startsWith("\\") &&
+    !/^[A-Za-z]:[\\/]/.test(value)
+  );
+}
+
+/**
+ * Bounds the stop report's collections before validation walks them. The
+ * report comes from the stop agent as an in-process value, not as bounded
+ * request bytes, so its lane and session arrays are capped by descriptor
+ * reads: an oversized or malformed collection reads as an unreadable report.
+ */
+function killallReportCollectionsWithinLimits(payload: unknown): boolean {
+  if (typeof payload !== "object" || payload === null) {
+    return false;
+  }
+  try {
+    const lanes = readBoundedDenseArray(
+      Object.getOwnPropertyDescriptor(payload, "lanes")?.value,
+      KILLALL_REPORT_MAX_LANES,
+    );
+    if (lanes === null) {
+      return false;
+    }
+    let totalSessionResults = 0;
+    for (const lane of lanes.array) {
+      if (typeof lane !== "object" || lane === null) {
+        return false;
+      }
+      if (
+        !isPlainKillallIdentifier(Object.getOwnPropertyDescriptor(lane, "projectId")?.value) ||
+        !isPlainKillallIdentifier(Object.getOwnPropertyDescriptor(lane, "laneId")?.value)
+      ) {
+        return false;
+      }
+      const sessionResults = readBoundedDenseArray(
+        Object.getOwnPropertyDescriptor(lane, "sessionResults")?.value,
+        KILLALL_REPORT_MAX_SESSION_RESULTS,
+      );
+      if (sessionResults === null) {
+        return false;
+      }
+      totalSessionResults += sessionResults.length;
+      if (totalSessionResults > KILLALL_REPORT_MAX_SESSION_RESULTS_TOTAL) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** A thrown stop-agent call is a transport error, never a confirmation. */
+async function callKillallStopAgent(
+  stopAgent: KillallStopAgentPort,
+  haltedAtIso: string,
+): Promise<KillallStopAgentResult> {
+  try {
+    return await stopAgent.stop({ haltedAtIso });
+  } catch {
+    return { ok: false, reason: "transport-error" };
+  }
+}
+
+interface KillallHaltDependencies {
+  readonly stateDir: string;
+  readonly stopAgent: KillallStopAgentPort;
+  readonly auditSink: AuthorityEventSinkPort;
+}
+
+type KillallReportOutcome = Pick<
+  KillallHaltResult,
+  "report" | "confirmed" | "unconfirmedReason"
+>;
+
+/** Reads the agent's answer; only a confirming report asks whether the halt still stands. */
+async function killallReportOutcome(
+  agent: KillallStopAgentResult,
+  haltedAtIso: string,
+  haltStillStands: () => Promise<boolean>,
+): Promise<KillallReportOutcome> {
+  if (!agent.ok) {
+    return {
+      report: unconfirmedKillallReport(haltedAtIso),
+      confirmed: false,
+      unconfirmedReason: agent.reason,
+    };
+  }
+  const read = killallReportCollectionsWithinLimits(agent.payload)
+    ? readKillallStopReportRecord(agent.payload)
+    : { ok: false as const, error: "KillallStopReport collections exceed limits" };
+  if (!read.ok) {
+    return { report: null, confirmed: false, unconfirmedReason: "report-unreadable" };
+  }
+  const report = read.record;
+  if (report.haltedAtIso !== haltedAtIso) {
+    return { report, confirmed: false, unconfirmedReason: "halted-at-mismatch" };
+  }
+  if (!killallStopReportConfirmed(report, haltedAtIso) || !(await haltStillStands())) {
+    return { report, confirmed: false, unconfirmedReason: "not-confirmed" };
+  }
+  return { report, confirmed: true, unconfirmedReason: null };
+}
+
+/**
+ * The API killall flow: marker, train pause, stop agent, then the validated
+ * report. The marker time names the halt to the stop agent and is the audit
+ * event's idempotency key, so a repeated request keeps the first halt time.
+ * The answer confirms only the very halt that was stored when the agent was
+ * asked.
+ */
+function createKillallHalt(deps: KillallHaltDependencies): KillallHalt {
+  const marker = new KillallHaltMarkerAdapter({
+    stateDir: deps.stateDir,
+    fileName: KILLALL_MARKER_FILE,
+  });
+  const trainPause = new KillallTrainPauseAdapter({
+    stateDir: deps.stateDir,
+    fileName: KILLALL_TRAIN_PAUSE_FILE,
+  });
+  return {
+    halt: async (): Promise<KillallHaltResult> => {
+      const markerRecord = await writeKillallHaltMarker(marker);
+      const haltedAtIso = markerRecord.changedAtIso;
+      const auditGap = await recordKillallAuthorityEvent(deps.auditSink, haltedAtIso);
+      const train = await writeKillallTrainPause(trainPause);
+      const held = await holdKillallState(deps.stateDir, markerRecord, train);
+      try {
+        const agent = await callKillallStopAgent(deps.stopAgent, haltedAtIso);
+        const outcome = await killallReportOutcome(agent, haltedAtIso, held.stillStored);
+        return {
+          marker: "halted",
+          train,
+          ...outcome,
+          ...(auditGap ? { auditGap: true } : {}),
+        };
+      } finally {
+        await held.release();
+      }
+    },
+  };
+}
+
+/** The in-memory composition has no durable killall state and must refuse. */
+function unavailableKillallHalt(): KillallHalt {
+  return {
+    halt: () => Promise.reject(new Error("Not implemented: KillallHalt")),
+  };
+}
+
 /**
  * One board pass's run-journal map. The board reads the journal once per
  * pass, so the map belongs to the pass that read it: two concurrent passes
@@ -569,6 +994,8 @@ function unconfiguredWorkComposition(): WorkComposition {
         return Promise.reject(new Error("Not implemented: ConductorHaltPort"));
       },
     },
+    killall: unavailableKillallHalt(),
+    killallLimiter: new ProbeLimiter(1),
     requestLaneRunStop: new RequestLaneRunStopUseCase(),
     runControlLimiter: new ProbeLimiter(4),
     collectAttemptArtifacts: new CollectAttemptArtifactsUseCase(),
@@ -1043,6 +1470,18 @@ export function createConfiguredWorkComposition(
     forgeObservations: () => readOnlyForgeObservationRepo.listObservations(),
   };
 
+  // The killall marker, train pause and authority journal share the durable
+  // state directory. Without one, the halt stays unimplemented rather than
+  // writing a disposable in-memory halt.
+  const killall = hasDurableStateDir
+    ? createKillallHalt({
+        stateDir: stateDir as string,
+        stopAgent:
+          options?.killallStopAgent ?? new KillallStopAgentUnavailableAdapter(),
+        auditSink: new AuthorityEventJournalAdapter({ stateDir: stateDir as string }),
+      })
+    : unavailableKillallHalt();
+
   return {
     installation: options?.installation,
     ...(runnerHost !== undefined ? { runnerHost } : {}),
@@ -1278,6 +1717,8 @@ export function createConfiguredWorkComposition(
             API_STOP_AUTHORITY_CONTEXT,
           ),
         }),
+    killall,
+    killallLimiter: new ProbeLimiter(1),
     runControlLimiter: new ProbeLimiter(4),
     collectAttemptArtifacts: new CollectAttemptArtifactsUseCase({
       attemptRepo,

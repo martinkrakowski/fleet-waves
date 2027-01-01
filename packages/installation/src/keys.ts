@@ -262,6 +262,7 @@ export const CAPABILITY_KEYS: readonly string[] = freezeKeys<RunnerCapabilityDec
 export const GATE_SLOT_KEYS: readonly string[] = freezeKeys<GateSlotSection>()([
   'path',
   'slots',
+  'cacheRoot',
 ]);
 
 export const V2_SEAT_KEYS: readonly string[] = freezeKeys<SeatSection>()([
