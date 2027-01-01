@@ -297,7 +297,7 @@ exit 0
  * is still visible there. The install asks no network.
  */
 export const MUTATION_PROOF_INNER_SCRIPT = String.raw`
-exec 9>&-
+exec 8>&- 9>&-
 exec >/dev/null 2>&1
 set -f
 umask 077
@@ -362,9 +362,18 @@ finish() {
   cd / || :
   # A stage is named before its job starts; the job is there once the last background pid is a new one.
   if [ -n "$stage" ] && [ "$!" != "$before" ]; then
-    # The limit of the preparation is the job itself and passes the signal on to all it runs.
-    if [ "$stage" = prep ]; then kill -TERM "$!"; else pkill -TERM -P "$!" || kill -TERM "$!"; fi
+    # Every job is one process, which passes the signal on to all it runs. A job that is just
+    # starting can lose a signal, so it is told again until it has ended.
+    while kill -TERM "$!" 2>/dev/null; do sleep 0.1; done
     wait "$!"
+    # A limit program that is stopped just as it starts its command leaves that command in its own group,
+    # without a limit. The group gets the same grace; a group that is not there ends this at once.
+    told=0
+    while [ "$told" -lt ${KILL_GRACE_SECONDS * 20} ] && kill -s TERM -- "-$!" 2>/dev/null; do
+      told=$((told + 1))
+      [ "$told" -le ${KILL_GRACE_SECONDS * 10} ] || kill -s KILL -- "-$!" 2>/dev/null
+      sleep 0.1
+    done
   fi
   if [ -n "$dir" ]; then
     read_line "$dir/workbase"
@@ -485,15 +494,27 @@ tmp_base_ok "$line" || finish 3
 work=$line/$proof
 [ -d "$work" ] || finish 3
 cd -- "$work" || finish 3
+# This shell takes the lock and its job inherits it: a program that waits for the lock and then starts
+# the job could be stopped just as it starts it, and the job would go on alone.
+command exec 8>>"$root/host.lock" || finish 3
+before=$!; stage=lock
+flock -w ${LOCK_WAIT_SECONDS} -E 76 8 &
+wait "$!"
+rc=$?; stage=
+case $rc in
+  0) ;;
+  76) printf 'WORD no-slot\nCODE 0\n'; finish 0;;
+  *) printf 'WORD setup-failed\nCODE 0\n'; finish 0;;
+esac
 before=$!; stage=slot
 # The two settings stand before the program: env would take a path of the slot program with "=" for a setting.
-FLEET_V2_GATE_SLOTS="$3" FLEET_V2_GATE_WAIT_MAX_SECONDS=${SLOT_WAIT_SECONDS} flock -o -w ${LOCK_WAIT_SECONDS} -E 76 "$root/host.lock" "$2" timeout -k ${KILL_GRACE_SECONDS} "$4" sh -c "${"$"}{10}" fleet-mutation-proof-inner "$1" "$tmp" "$5" "$6" "$7" "$8" 2>"$tmp/stderr" &
+FLEET_V2_GATE_SLOTS="$3" FLEET_V2_GATE_WAIT_MAX_SECONDS=${SLOT_WAIT_SECONDS} "$2" timeout -k ${KILL_GRACE_SECONDS} "$4" sh -c "${"$"}{10}" fleet-mutation-proof-inner "$1" "$tmp" "$5" "$6" "$7" "$8" 2>"$tmp/stderr" &
 wait "$!"
 rc=$?; stage=; word=
 case $rc in
   0) word=done;; 4) word=install-failed;; 5) word=build-failed;;
   75) if [ "$(tail -n 1 -- "$tmp/stderr")" = 'gate-slot: no slot within the wait limit' ]; then word=no-slot; fi;;
-  76) word=no-slot;; 124|137) word=timeout;;
+  124|137) word=timeout;;
   *) word=setup-failed;;
 esac
 [ -n "$word" ] || word=setup-failed
