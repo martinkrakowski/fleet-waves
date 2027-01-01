@@ -462,12 +462,16 @@ function parkedMergeQueueEntry(mintedEntryId: string): MergeQueueEntryRecord {
 /** A minted queue entry id distinct from the harness ULID counter's ids. */
 const MINTED_ENTRY_ID = '01HZ0000000000000000000009';
 
-async function heldMergeEntryHarness(options: { readonly throwOnKey?: string } = {}): Promise<{
+async function heldMergeEntryHarness(): Promise<{
   harness: Harness;
   enqueueKey: string;
   mintedEntryId: string;
   listMergeEntriesCalls: unknown[];
   dropMergeEntryCalls: unknown[];
+  /** How many reads of the run's journal came before the first read of the queue; null before one. */
+  runReadsBeforeQueue: () => number | null;
+  /** Make the n-th read of the run's journal from now on throw; null repairs the journal. */
+  failRunRead: (nth: number | null) => void;
 }> {
   const built = laneRunMergeEnqueueKey(RUN_ID, 0, HEAD12);
   expect(built.ok).toBe(true);
@@ -477,11 +481,15 @@ async function heldMergeEntryHarness(options: { readonly throwOnKey?: string } =
   const enqueueKey = built.key;
   const listMergeEntriesCalls: unknown[] = [];
   const dropMergeEntryCalls: unknown[] = [];
+  let runReads = 0;
+  let readsBeforeQueue: number | null = null;
+  let failingRead: number | null = null;
   const harness = await makeHarness(runRecord({ prNumber: 42 }), false, (deps) => {
     deps.forgeRepository = { owner: 'org-example', repo: 'repo-example' };
     deps.mergeQueue = {
       listMergeEntries: async (query) => {
         listMergeEntriesCalls.push(query);
+        readsBeforeQueue ??= runReads;
         return [parkedMergeQueueEntry(MINTED_ENTRY_ID)];
       },
       dropMergeEntry: async (command) => {
@@ -489,17 +497,16 @@ async function heldMergeEntryHarness(options: { readonly throwOnKey?: string } =
         return { outcome: 'dropped', entries: [], record: parkedMergeQueueEntry(MINTED_ENTRY_ID) };
       },
     };
-    if (options.throwOnKey !== undefined) {
-      const real = deps.runJournal;
-      deps.runJournal = Object.assign(Object.create(real) as LaneRunJournalAdapter, {
-        listForKey: async (key: string) => {
-          if (key === options.throwOnKey) {
-            throw new Error('journal unreadable');
-          }
-          return (real.listForKey as (...a: unknown[]) => Promise<unknown>)(key);
-        },
-      });
-    }
+    const real = deps.runJournal;
+    deps.runJournal = Object.assign(Object.create(real) as LaneRunJournalAdapter, {
+      listForRun: async (runId: string) => {
+        runReads += 1;
+        if (runReads === failingRead) {
+          throw new Error('journal unreadable');
+        }
+        return real.listForRun(runId);
+      },
+    });
   });
   await conduct(harness, 'merging');
   await harness.runJournal.append(laneRunIntentEntry(harness.deps.newUlid(), RUN_ID, enqueueKey, MINTED_ENTRY_ID, NOW));
@@ -507,26 +514,45 @@ async function heldMergeEntryHarness(options: { readonly throwOnKey?: string } =
     laneRunResultEntry(harness.deps.newUlid(), RUN_ID, enqueueKey, 'completed', 'merge-held', NOW, 'veto-hold'),
   );
   await appendStopIntent(harness, 'force');
-  return { harness, enqueueKey, mintedEntryId: MINTED_ENTRY_ID, listMergeEntriesCalls, dropMergeEntryCalls };
+  runReads = 0;
+  return {
+    harness,
+    enqueueKey,
+    mintedEntryId: MINTED_ENTRY_ID,
+    listMergeEntriesCalls,
+    dropMergeEntryCalls,
+    runReadsBeforeQueue: () => readsBeforeQueue,
+    failRunRead: (nth) => {
+      runReads = 0;
+      failingRead = nth;
+    },
+  };
 }
 
 describe('AdvanceLaneRunUseCase force stop with a held merge entry', () => {
-  it('force stop with a held merge entry waits on merge-train when the journal key read throws', async () => {
-    const built = laneRunMergeEnqueueKey(RUN_ID, 0, HEAD12);
-    expect(built.ok).toBe(true);
-    if (!built.ok) {
-      throw new Error('fixture must build a merge-enqueue key');
+  it('force stop with a held merge entry waits without a drop when any journal read before the queue throws, and stops once it reads again', async () => {
+    // A readable run counts the journal reads before the queue; the last one finds the hand-off's entry id.
+    const readable = await heldMergeEntryHarness();
+    expect(await advance(readable.harness)).toEqual({ outcome: 'entered', state: 'stopped' });
+    const handOffRead = readable.runReadsBeforeQueue() ?? 0;
+    expect(handOffRead).toBeGreaterThan(1);
+
+    for (let nth = 1; nth <= handOffRead; nth += 1) {
+      const { harness, mintedEntryId, listMergeEntriesCalls, dropMergeEntryCalls, failRunRead } = await heldMergeEntryHarness();
+      failRunRead(nth);
+
+      const reason = nth === handOffRead ? 'merge-train' : 'facts-inconsistent';
+      expect(await advance(harness)).toEqual({ outcome: 'waiting', reason });
+      expect(listMergeEntriesCalls).toHaveLength(0);
+      expect(dropMergeEntryCalls).toHaveLength(0);
+      failRunRead(null);
+      const entries = await harness.runJournal.listForRun(RUN_ID);
+      expect(laneRunJournalState(entries, RUN_ID)).toBe('merging');
+      expect(harness.workOrders.get('wo-example-1')).toMatchObject({ state: 'approved' });
+
+      expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'stopped' });
+      expect(dropMergeEntryCalls).toMatchObject([{ entryId: mintedEntryId }]);
     }
-    const { harness, listMergeEntriesCalls, dropMergeEntryCalls } =
-      await heldMergeEntryHarness({ throwOnKey: built.key });
-
-    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'merge-train' });
-
-    expect(listMergeEntriesCalls).toHaveLength(0);
-    expect(dropMergeEntryCalls).toHaveLength(0);
-    const entries = await harness.runJournal.listForRun(RUN_ID);
-    expect(laneRunJournalState(entries, RUN_ID)).toBe('merging');
-    expect(harness.workOrders.get('wo-example-1')).toMatchObject({ state: 'approved' });
   });
 
   it('force stop with a held merge entry drops the parked entry and enters stopped when the journal read succeeds', async () => {
