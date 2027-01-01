@@ -144,6 +144,41 @@ describe('evaluateMergeChecks', () => {
     ).toEqual({ outcome: 'clean' });
   });
 
+  it('names an unknown conclusion of a check that is not required instead of treating it as clean', () => {
+    expect(
+      evaluateMergeChecks(
+        input([
+          fact('gate', 'success'),
+          fact('premerge', 'success'),
+          fact('z', 'unknown' as MergeCheckConclusion),
+        ]),
+      ),
+    ).toEqual({ outcome: 'proceed', otherFailed: ['z'] });
+    expect(
+      evaluateMergeChecks(
+        input([fact('gate', 'unknown' as MergeCheckConclusion), fact('premerge', 'success')]),
+      ),
+    ).toEqual({ outcome: 'undecided', reason: 'unclear-conclusion' });
+    expect(
+      evaluateMergeChecks(
+        input([
+          fact('gate', 'success'),
+          fact('premerge', 'success'),
+          fact('z', 'unknown' as MergeCheckConclusion),
+        ], ['gate', 'premerge'], true),
+      ),
+    ).toEqual({ outcome: 'undecided', reason: 'unclear-conclusion' });
+    expect(
+      evaluateMergeChecks(
+        input([
+          fact('gate', 'success'),
+          fact('premerge', 'success'),
+          fact('gate', 'unknown' as MergeCheckConclusion),
+        ]),
+      ),
+    ).toEqual({ outcome: 'clean' });
+  });
+
   it('is undecided without readable checks or without required names', () => {
     expect(evaluateMergeChecks(input(null, []))).toEqual({ outcome: 'undecided', reason: 'checks-unreadable' });
     expect(evaluateMergeChecks(input([fact('gate', 'success'), fact('premerge', 'success')], []))).toEqual({

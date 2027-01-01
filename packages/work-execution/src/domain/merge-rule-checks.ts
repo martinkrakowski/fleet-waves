@@ -38,7 +38,7 @@ function verdictOf(conclusions: ReadonlySet<MergeCheckConclusion>): NameVerdict 
   if (has('success')) {
     return 'good';
   }
-  return has('stale', 'other') ? 'unclear' : 'skipped';
+  return [...conclusions].every((word) => word === 'skipped' || word === 'neutral') ? 'skipped' : 'unclear';
 }
 
 type ByName = ReadonlyMap<string, ReadonlySet<MergeCheckConclusion>>;
