@@ -172,6 +172,22 @@ const EXAMPLE_COMMAND = [
   "--yes",
 ];
 
+/**
+ * The same command without `--recommend`: the plan then names no seat, so the
+ * doctor reports no seat line. A seat is reported UNKNOWN while the seats are
+ * not probed, and such a line is a line that is not PASS.
+ */
+const NO_SEATS_COMMAND = EXAMPLE_COMMAND.filter(
+  (token) => token !== "--recommend",
+);
+
+/** The doctor lines init printed; each one starts with its status. */
+function doctorLinesOf(stdout: string): string[] {
+  return stdout
+    .split("\n")
+    .filter((line) => /^(PASS|FAIL|UNKNOWN) /.test(line));
+}
+
 describe("fleet-v2 init", () => {
   it("golden: init --recommend output is unchanged apart from the flag line", async () => {
     const directory = makeTempDir();
@@ -619,7 +635,7 @@ describe("fleet-v2 init", () => {
       { outcome: "unknown", reason: "no sandbox configuration" },
       { outcome: "fail", reason: "node 22.1.0 is listed, the repository asks for 24" },
     ] as const) {
-      const result = await runInit(EXAMPLE_COMMAND, makeTempDir(), {
+      const result = await runInit(NO_SEATS_COMMAND, makeTempDir(), {
         doctorProbes: {
           ...allPass(),
           gateSandboxVersions: async () => sandbox,
@@ -628,9 +644,15 @@ describe("fleet-v2 init", () => {
       expect(result.code).toBe(0);
       expect(result.stderr).toBe("");
       expect(result.stdout).toContain(`gate-sandbox-versions — ${sandbox.reason}`);
+      // The sandbox line is the only line that is not PASS here.
+      const notPass = doctorLinesOf(result.stdout).filter(
+        (line) => !line.startsWith("PASS "),
+      );
+      expect(notPass).toHaveLength(1);
+      expect(notPass[0]).toContain("gate-sandbox-versions");
       expect(result.stdout).not.toContain("doctor reported non-PASS lines");
     }
-    const other = await runInit(EXAMPLE_COMMAND, makeTempDir(), {
+    const other = await runInit(NO_SEATS_COMMAND, makeTempDir(), {
       doctorProbes: { ...allPass(), hostReachable: async () => false },
     });
     expect(other.code).toBe(0);
