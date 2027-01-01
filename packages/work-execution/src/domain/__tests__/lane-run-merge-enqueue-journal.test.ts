@@ -206,6 +206,20 @@ describe('a repeated merge hand-off of the same head', () => {
     }
   });
 
+  it('a late result of an earlier hand-off does not answer for the newest one', () => {
+    const entries = appendAll([
+      firstIntent,
+      secondIntent,
+      rawEntry('01JB0000000000000000000066', 'result', second.key, {
+        outcome: 'completed', reasonCode: 'merge-held', detail: 'veto-hold',
+      }),
+      rawEntry('01JB0000000000000000000067', 'result', first.key, {
+        outcome: 'completed', reasonCode: 'merge-dropped', detail: 'checks',
+      }),
+    ]);
+    expect(laneRunMergeEnqueueFact(entries, RUN_ID, 0, HEAD12)).toBe('held');
+  });
+
   it('an open repeated hand-off is the pending step of the run', () => {
     const raws = [
       rawEntry('01JB0000000000000000000060', 'conduct', null, { state: 'merging' }),
