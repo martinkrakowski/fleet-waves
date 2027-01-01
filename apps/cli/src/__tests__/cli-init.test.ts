@@ -20,7 +20,7 @@ import {
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   GH_BINARY_CANDIDATES,
@@ -37,6 +37,10 @@ afterAll(() => {
   for (const directory of createdDirs) {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
 });
 
 function makeTempDir(): string {
@@ -592,6 +596,13 @@ describe("fleet-v2 init", () => {
   });
 
   it("init prints no notice when only the sandbox versions line is not PASS", async () => {
+    for (const name of [
+      "OCM_HOST",
+      "OCM_REMOTE_PORT",
+      "FLEET_WORKTREE_SSH_HOST",
+    ]) {
+      vi.stubEnv(name, "");
+    }
     const allPass = (): DoctorProbes => ({
       ...passingDoctorProbes(),
       ghAuth: async () => ({
