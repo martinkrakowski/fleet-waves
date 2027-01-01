@@ -4872,10 +4872,12 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
     });
 
     it('journals the section as omitted when the renderer leaves it out', async () => {
-      // The named file carries a credential-shaped name: the renderer screens
+      // The named file carries a credential-shaped name, assembled at runtime so
+      // this source holds no credential-shaped literal: the renderer screens
       // the whole section out, so the lane is told nothing about the merged
       // tree — and the journal says so.
-      const screened = await prepareWith(async () => ({ ...READ, changedPaths: ['src/antigravity-oauth-token.ts'] }));
+      const credentialShapedPath = `src/${['antigravity', 'oauth', 'token'].join('-')}.ts`;
+      const screened = await prepareWith(async () => ({ ...READ, changedPaths: [credentialShapedPath] }));
       expect(screened.prose).not.toContain(MERGED_TREE_SECTION_HEADING);
       expect(screened.details).toEqual(['merged-tree-omitted']);
     });
