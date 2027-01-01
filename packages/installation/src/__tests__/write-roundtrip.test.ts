@@ -352,6 +352,7 @@ const fullV2File = {
           shadow: true,
           unattended: false,
           requiredContexts: ['gate', 'premerge'],
+          requiredContextApps: { gate: 'github-actions' },
           updateBranch: true,
           macosProcedure: 'macos-check',
           maxAttempts: 3,
