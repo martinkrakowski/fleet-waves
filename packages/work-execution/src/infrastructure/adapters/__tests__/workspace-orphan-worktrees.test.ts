@@ -81,6 +81,10 @@ const listingWithout = `worktree ${CLONE}\nHEAD ${'c'.repeat(40)}\nbranch refs/h
 /** Every answer a clean, quiet, removable worktree needs; `overrides` replace single markers. */
 function cleanCanned(overrides: Readonly<Record<string, CannedSpec>> = {}): Readonly<Record<string, CannedSpec>> {
   return {
+    // The nested-commit probe is asked after the last guard; its answer is
+    // scripted FIRST because its text holds `find`, which the walk marker
+    // would otherwise read.
+    'fleet-nested-commits': { stdout: '' },
     // GCU4: the live-process probe (a clean scan prints nothing and exits 0); it must come before `find`.
     '/proc': { stdout: '', exitCode: 0 },
     'worktree list --porcelain': ({ callIndex }) => ({ stdout: callIndex === 0 ? listing : listingWithout }),
@@ -132,6 +136,12 @@ describe('removeOrphanWorktree', () => {
         WORKTREE,
       ],
     ]);
+  });
+
+  it('keeps an orphan worktree that holds a repository with unpublished commits', async () => {
+    const { executor, calls } = fakeExecutor(cleanCanned({ 'fleet-nested-commits': { stdout: 'own\n' } }));
+    expect(await adapterFor(executor).removeOrphanWorktree(request())).toEqual({ outcome: 'refused', reason: 'busy' });
+    expect(calls.some((call) => call.argv.includes('remove'))).toBe(false);
   });
 
   it('GCU4: refuses busy, and removes nothing, when a live process is inside or the probe cannot answer', async () => {
