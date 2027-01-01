@@ -639,36 +639,35 @@ describe("fleet-v2 seats check api-review-env (RMD-138)", () => {
     };
   }
 
-  it("m: fails with the api-review-env FAIL line when an api seat lacks valid review env vars", async () => {
+  it("seats check fails with api-review-env line when an api seat lacks valid review env vars", async () => {
     vi.stubEnv("FLEET_REVIEW_API_BASE_URL", undefined);
     vi.stubEnv("FLEET_REVIEW_API_SCHEMA", undefined);
     const dir = makeTempDir();
     const file = path.join(dir, "fleet.json");
     writeCanonical(file, apiSeatFixture());
+    const failedCalls: string[] = [];
 
-    const { code, stdout } = await runSeatsGroup(["seats", "check"], file, {
-      probes: fakeProbes({ outcome: "pass", reason: "answered" }),
+    const failed = await runSeatsGroup(["seats", "check"], file, {
+      probes: fakeProbes({ outcome: "pass", reason: "answered" }, failedCalls),
     });
-    expect(code).toBe(1);
-    expect(stdout).toContain(
+    expect(failed.code).toBe(1);
+    expect(failed.stdout).toContain(
       "FAIL seat api-rev api-review-env — FLEET_REVIEW_API_BASE_URL and FLEET_REVIEW_API_SCHEMA are not set",
     );
-  });
+    expect(failedCalls).toHaveLength(0);
 
-  it("m: prints PASS on api-review-env when both env vars are valid", async () => {
     vi.stubEnv("FLEET_REVIEW_API_BASE_URL", "http://127.0.0.1:8787/v1");
     vi.stubEnv("FLEET_REVIEW_API_SCHEMA", "native-json-schema");
-    const dir = makeTempDir();
-    const file = path.join(dir, "fleet.json");
-    writeCanonical(file, apiSeatFixture());
+    const passedCalls: string[] = [];
 
-    const { code, stdout } = await runSeatsGroup(["seats", "check"], file, {
-      probes: fakeProbes({ outcome: "pass", reason: "answered" }),
+    const passed = await runSeatsGroup(["seats", "check"], file, {
+      probes: fakeProbes({ outcome: "pass", reason: "answered" }, passedCalls),
     });
-    expect(code).toBe(0);
-    expect(stdout).toContain(
+    expect(passed.code).toBe(0);
+    expect(passed.stdout).toContain(
       "PASS seat api-rev api-review-env — FLEET_REVIEW_API_BASE_URL and FLEET_REVIEW_API_SCHEMA configured",
     );
+    expect(passedCalls).toHaveLength(1);
   });
 });
 

@@ -3270,29 +3270,48 @@ describe('runDoctor api-review-env check (RMD-138)', () => {
 
   it('fails api-review-env for malformed URL, embedded credentials, or unknown schema without echoing values', async () => {
     const model = sampleModel({ seats: [apiSeat] });
-    const { probes } = fakeProbes();
-    const cases: [Record<string, string>, string][] = [
-      [
-        { FLEET_REVIEW_API_BASE_URL: 'not a url at all' },
-        'FLEET_REVIEW_API_BASE_URL is not a URL',
-      ],
-      [
-        { FLEET_REVIEW_API_BASE_URL: 'ftp://127.0.0.1:8787/v1' },
-        'FLEET_REVIEW_API_BASE_URL must be http or https',
-      ],
-      [
-        { FLEET_REVIEW_API_BASE_URL: 'http://user:pass@127.0.0.1:8080/v1' },
-        'FLEET_REVIEW_API_BASE_URL must not embed credentials',
-      ],
-      [
-        {
+    const { probes, calls } = fakeProbes();
+    // Every case keeps the other half of the pair valid, so the reported
+    // problem belongs to the invalid half alone.
+    const cases: {
+      env: Record<string, string>;
+      detail: string;
+      secrets: string[];
+    }[] = [
+      {
+        env: {
+          FLEET_REVIEW_API_BASE_URL: 'not a url at all',
+          FLEET_REVIEW_API_SCHEMA: 'native-json-schema',
+        },
+        detail: 'FLEET_REVIEW_API_BASE_URL is not a URL',
+        secrets: ['not a url at all'],
+      },
+      {
+        env: {
+          FLEET_REVIEW_API_BASE_URL: 'ftp://127.0.0.1:8787/v1',
+          FLEET_REVIEW_API_SCHEMA: 'native-json-schema',
+        },
+        detail: 'FLEET_REVIEW_API_BASE_URL must be http or https',
+        secrets: ['ftp://127.0.0.1:8787/v1', 'ftp'],
+      },
+      {
+        env: {
+          FLEET_REVIEW_API_BASE_URL: 'http://user:pass@127.0.0.1:8080/v1',
+          FLEET_REVIEW_API_SCHEMA: 'native-json-schema',
+        },
+        detail: 'FLEET_REVIEW_API_BASE_URL must not embed credentials',
+        secrets: ['http://user:pass@127.0.0.1:8080/v1', 'user', 'pass'],
+      },
+      {
+        env: {
           FLEET_REVIEW_API_BASE_URL: 'http://127.0.0.1:8787/v1',
           FLEET_REVIEW_API_SCHEMA: 'other',
         },
-        'FLEET_REVIEW_API_SCHEMA must be one of native-json-schema, json-object',
-      ],
+        detail: 'FLEET_REVIEW_API_SCHEMA must be one of native-json-schema, json-object',
+        secrets: ['other'],
+      },
     ];
-    for (const [env, detail] of cases) {
+    for (const { env, detail, secrets } of cases) {
       const lines = await collect(loadedResult(model), probes, {
         probeSeats: true,
         env,
@@ -3304,7 +3323,12 @@ describe('runDoctor api-review-env check (RMD-138)', () => {
         status: 'FAIL',
         detail,
       });
+      // The detail names the rule, never the value it rejected.
+      for (const secret of secrets) {
+        expect(apiReview?.detail ?? '').not.toContain(secret);
+      }
     }
+    expect(calls).not.toContain('seatProbe:api1');
   });
 
   it('passes api-review-env for valid base URL and schema and preserves non-api seat behaviour', async () => {
