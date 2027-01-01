@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 import { parseInstallation } from '../parse.js';
-import { MERGE_POLICY_BOUNDS, readRequiredContextApps, resolveMergePolicy } from '../policy.js';
+import { canonicalMergePolicyJson, MERGE_POLICY_BOUNDS, readRequiredContextApps, resolveMergePolicy } from '../policy.js';
 import type { RequiredContextAppsProblem, RequiredContextAppsRead } from '../policy.js';
 import { positionedRule } from '../positioned-errors.js';
 import type { PolicySection } from '../types.js';
@@ -27,15 +27,64 @@ function entriesOf(result: RequiredContextAppsRead): readonly (readonly [string,
   return result.entries;
 }
 
-/** A tracked installation file with a merge repository that holds the map. */
-function fileWithMap(): Record<string, unknown> {
+/** A tracked installation file with one merge repository entry. */
+function fileWithEntry(entry: Record<string, unknown>): Record<string, unknown> {
   const file = JSON.parse(
     readFileSync(new URL('../../../../installation.example/multi-machine/fleet.json', import.meta.url), 'utf8'),
   ) as Record<string, unknown>;
   const policy = file.policy as Record<string, unknown>;
-  const map = { gate: 'github-actions' };
-  policy.merge = { repos: { 'owner/repo': { projectId: 'p', requiredContextApps: map } } };
+  policy.merge = { repos: { 'owner/repo': entry } };
   return file;
+}
+
+/** A tracked installation file with one ordinary merge repository entry. */
+function fileWithRepo(repo: Record<string, unknown>): Record<string, unknown> {
+  return fileWithEntry({ projectId: 'p', ...repo });
+}
+
+/** The policy-only shape of one merge repository entry. */
+function policyWithEntry(entry: Record<string, unknown>): PolicySection {
+  return { merge: { repos: { 'owner/repo': entry } } } as unknown as PolicySection;
+}
+
+/** The parsed repository entry, when the file is valid. */
+function parsedRepo(repo: Record<string, unknown>) {
+  const parsed = parseInstallation(fileWithRepo(repo));
+  if (!parsed.ok) {
+    throw new Error(parsed.errors.join('; '));
+  }
+  return parsed.installation.policy?.merge?.repos?.['owner/repo'];
+}
+
+/** The resolved policy, when the repository is valid. */
+function resolvedRepo(repo: Record<string, unknown>) {
+  const resolved = resolveMergePolicy(policyWithEntry({ projectId: 'p', ...repo }));
+  if (resolved.outcome !== 'resolved') {
+    throw new Error(resolved.reason);
+  }
+  return resolved;
+}
+
+/** The parse and policy refusals of one invalid map, without echoing either value. */
+function expectMapRefusal(
+  repo: Record<string, unknown>,
+  rule: string,
+  rejected: readonly string[] = [],
+  reason = 'policy-merge-invalid',
+): void {
+  const parsed = parseInstallation(fileWithRepo(repo));
+  expect(parsed.ok).toBe(false);
+  if (!parsed.ok) {
+    expect(parsed.errors).toContain(`policy.merge.repos["owner/repo"].requiredContextApps: ${rule}`);
+    for (const value of rejected) {
+      if (value.length > 0) {
+        expect(parsed.errors.join('\n')).not.toContain(value);
+      }
+    }
+  }
+  expect(resolveMergePolicy(policyWithEntry({ projectId: 'p', ...repo }))).toEqual({
+    outcome: 'invalid', reason,
+  });
 }
 
 describe('readRequiredContextApps', () => {
@@ -148,22 +197,176 @@ describe('readRequiredContextApps', () => {
     ]);
     expectProblem({ gate: `a${'b'.repeat(100)}` }, 'app-slug');
   });
+});
 
-  it('refuses a file that holds the map, as an unknown key', () => {
-    const parsed = parseInstallation(fileWithMap());
-    expect(parsed.ok).toBe(false);
-    if (!parsed.ok) {
-      expect(parsed.errors).toContain('policy.merge.repos["owner/repo"]: unknown key');
-    }
+describe('requiredContextApps in the installation policy', () => {
+  it('omits the key when it is absent and keeps the resolved entry and revision byte-identical', () => {
+    const parsed = parsedRepo({});
+    expect(parsed).toEqual({ projectId: 'p' });
+    expect(Object.hasOwn(parsed ?? {}, 'requiredContextApps')).toBe(false);
+
+    const resolved = resolvedRepo({});
+    expect(Object.hasOwn(resolved.repositories[0], 'requiredContextApps')).toBe(false);
+    expect(canonicalMergePolicyJson(resolved)).toBe(
+      '{"daemon":{"budgetSeconds":45,"intervalSeconds":60,"settleSeconds":20},"merge":{"repos":{"owner/repo":{"checksGraceMinutes":30,"macosProcedure":null,"maxAttempts":9,"projectId":"p","requiredContexts":["gate","premerge"],"shadow":true,"unattended":false,"updateBranch":false,"veto":{"holdConfidence":0.8,"mode":"off"}}}}}',
+    );
+    expect(resolved.policyRevision).toBe('a63d06362c6a');
   });
 
-  it('reads nothing of the map outside the reader', () => {
-    const section = {
-      merge: { repos: { 'owner/repo': { projectId: 'p', requiredContextApps: { gate: 'github-actions' } } } },
-    } as unknown as PolicySection;
-    expect(resolveMergePolicy(section)).toEqual({
-      outcome: 'invalid',
-      reason: 'policy-merge-invalid',
+  it('preserves a valid map, freezes the resolved map and sorts only the resolved keys', () => {
+    const map = { gate: 'github-actions', build: 'app-b' };
+    const parsed = parsedRepo({ requiredContexts: ['build', 'gate'], requiredContextApps: map });
+    expect(parsed?.requiredContextApps).toEqual(map);
+    expect(Object.keys(parsed?.requiredContextApps ?? {})).toEqual(['gate', 'build']);
+
+    const resolved = resolvedRepo({ requiredContexts: ['build', 'gate'], requiredContextApps: map });
+    const resolvedMap = resolved.repositories[0].requiredContextApps;
+    if (resolvedMap === undefined) {
+      throw new Error('the resolved repository must carry the map');
+    }
+    expect(resolvedMap).toEqual(map);
+    expect(Object.isFrozen(resolvedMap)).toBe(true);
+    expect(Object.getPrototypeOf(resolvedMap)).toBe(Object.prototype);
+    expect(Object.keys(resolvedMap)).toEqual(['build', 'gate']);
+    expect(resolved.policyRevision).not.toBe(resolvedRepo({}).policyRevision);
+
+    const canonical = JSON.parse(canonicalMergePolicyJson(resolved)) as {
+      readonly merge: { readonly repos: Record<string, Record<string, unknown>> };
+    };
+    expect(Object.keys(canonical.merge.repos['owner/repo'].requiredContextApps as object)).toEqual([
+      'build',
+      'gate',
+    ]);
+  });
+
+  it('accepts a partial map and checks an absent requiredContexts key against the defaults', () => {
+    const partial = parsedRepo({
+      requiredContexts: ['gate', 'build', 'premerge'], requiredContextApps: { gate: 'github-actions' },
+    });
+    expect(partial?.requiredContextApps).toEqual({ gate: 'github-actions' });
+    expect(resolvedRepo({
+      requiredContexts: ['gate', 'build', 'premerge'], requiredContextApps: { gate: 'github-actions' },
+    }).repositories[0].requiredContextApps).toEqual({ gate: 'github-actions' });
+    expect(parsedRepo({ requiredContextApps: { gate: 'github-actions' } })?.requiredContextApps).toEqual(
+      { gate: 'github-actions' },
+    );
+  });
+
+  it('gives the same revision for two map key orders and a different revision for a changed map', () => {
+    const first = resolvedRepo({
+      requiredContexts: ['build', 'gate'], requiredContextApps: { build: 'app-b', gate: 'app-g' },
+    });
+    const second = resolvedRepo({
+      requiredContexts: ['build', 'gate'], requiredContextApps: { gate: 'app-g', build: 'app-b' },
+    });
+    const changed = resolvedRepo({
+      requiredContexts: ['build', 'gate'], requiredContextApps: { build: 'app-b', gate: 'app-h' },
+    });
+    expect(first.policyRevision).toBe(second.policyRevision);
+    expect(first.policyRevision).not.toBe(changed.policyRevision);
+  });
+
+  it('keeps the last value of a name written twice in the JSON text', () => {
+    const map = JSON.parse('{"gate":"first","gate":"github-actions"}') as Record<string, string>;
+    expect(parsedRepo({ requiredContextApps: map })?.requiredContextApps).toEqual({ gate: 'github-actions' });
+  });
+
+  it('refuses a map of the wrong shape or an entry count outside one to sixteen', () => {
+    const arrayLike = Object.assign(Object.create(Array.prototype) as Record<string, unknown>, {
+      0: 'gate',
+      length: 1,
+    });
+    for (const value of [null, [], arrayLike, 'gate', 7, true]) {
+      expectMapRefusal({ requiredContextApps: value }, 'must be an object');
+    }
+    expectMapRefusal({ requiredContextApps: {} }, 'must hold 1 to 16 entries');
+    const seventeen = Object.fromEntries(
+      Array.from({ length: 17 }, (_, at) => [`ctx-${at}`, 'github-actions']),
+    );
+    expectMapRefusal({ requiredContextApps: seventeen }, 'must hold 1 to 16 entries');
+  });
+
+  it('refuses reserved or symbol keys, an unlisted context and an invalid app slug', () => {
+    for (const reserved of ['__proto__', 'constructor', 'prototype']) {
+      const map = Object.defineProperty({}, reserved, {
+        value: 'github-actions',
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+      expectMapRefusal({ requiredContextApps: map }, 'must not use a reserved key');
+    }
+    expectMapRefusal({ requiredContextApps: { gate: 'github-actions', [Symbol('app')]: 'x' } }, 'must hold plain data properties only');
+    expectMapRefusal({ requiredContextApps: { build: 'github-actions' } }, 'every name must be listed in requiredContexts', ['build']);
+    for (const app of ['', 'GitHub-Actions', 'github actions', '..', '-github-actions', 'a'.repeat(101)]) {
+      expectMapRefusal(
+        { requiredContextApps: { gate: app } }, 'every app must match ^[a-z0-9][a-z0-9-]{0,99}$', [app],
+      );
+    }
+    expectMapRefusal({ requiredContextApps: { gate: 'constructor' } }, 'must not use a reserved key');
+  });
+
+  it('refuses premerge alone or beside another named check', () => {
+    expectMapRefusal({ requiredContextApps: { premerge: 'github-actions' } }, 'premerge is a commit status and can name no app');
+    expectMapRefusal({ requiredContextApps: { gate: 'github-actions', premerge: 'github-actions' } }, 'premerge is a commit status and can name no app');
+  });
+
+  it('reports only the requiredContexts error when the written contexts are invalid', () => {
+    const parsed = parseInstallation(fileWithRepo({
+      requiredContexts: [], requiredContextApps: { gate: 'github-actions' },
+    }));
+    expect(parsed.ok).toBe(false);
+    if (!parsed.ok) {
+      expect(parsed.errors).toEqual([
+        'policy.merge.repos["owner/repo"].requiredContexts: must hold 1 to 16 entries',
+      ]);
+    }
+    expect(resolveMergePolicy(policyWithEntry({
+      projectId: 'p', requiredContexts: [], requiredContextApps: { gate: 'github-actions' },
+    }))).toEqual({ outcome: 'invalid', reason: 'policy-merge-invalid' });
+  });
+
+  it('refuses a secret-shaped context or app without echoing it and reports a secret refusal', () => {
+    const secret = `ghp_${'a'.repeat(20)}`;
+    expectMapRefusal(
+      { requiredContextApps: { [secret]: 'github-actions' } }, 'must not contain secret-shaped text', [secret], 'policy-secret-shape',
+    );
+    expectMapRefusal(
+      { requiredContextApps: { gate: secret } }, 'must not contain secret-shaped text', [secret], 'policy-secret-shape',
+    );
+  });
+
+  it('refuses a getter on the entry or inside the map without invoking either getter', () => {
+    let entryRuns = 0;
+    const entry: Record<string, unknown> = { projectId: 'p' };
+    Object.defineProperty(entry, 'requiredContextApps', {
+      enumerable: true,
+      get() {
+        entryRuns += 1;
+        return { gate: 'github-actions' };
+      },
+    });
+    const parsed = parseInstallation(fileWithEntry(entry));
+    expect(parsed.ok).toBe(false);
+    expect(entryRuns).toBe(0);
+    expect(resolveMergePolicy(policyWithEntry(entry))).toEqual({
+      outcome: 'invalid', reason: 'policy-merge-invalid',
+    });
+
+    let mapRuns = 0;
+    const map = {};
+    Object.defineProperty(map, 'gate', {
+      enumerable: true,
+      get() {
+        mapRuns += 1;
+        return 'github-actions';
+      },
+    });
+    const mapParsed = parseInstallation(fileWithRepo({ requiredContextApps: map }));
+    expect(mapParsed.ok).toBe(false);
+    expect(mapRuns).toBe(0);
+    expect(resolveMergePolicy(policyWithEntry({ projectId: 'p', requiredContextApps: map }))).toEqual({
+      outcome: 'invalid', reason: 'policy-merge-invalid',
     });
   });
 
