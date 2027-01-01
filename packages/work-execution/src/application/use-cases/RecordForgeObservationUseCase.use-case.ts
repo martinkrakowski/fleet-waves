@@ -78,6 +78,8 @@ export interface RecordForgeObservationDependencies {
 
 const DEFAULT_MERGE_WINDOW_DAYS = 14;
 const DAY_MS = 86_400_000;
+/** The window of a second listing, when the whole window holds more than one answer carries. */
+const SHORT_MERGE_WINDOW_MS = DAY_MS;
 /** Newer observations applied after an overtaken update before the sync gives up and says so. */
 const MAX_NEWER_OBSERVATIONS = 3;
 /** The most pull requests one sync reads for merge items, over every project. */
@@ -193,6 +195,10 @@ export class RecordForgeObservationUseCase implements RecordForgeObservationPort
 
     const windowMs = (deps.mergeWindowDays ?? DEFAULT_MERGE_WINDOW_DAYS) * DAY_MS;
     const mergedSince = request.mergedSinceIso ?? new Date(Date.parse(nowIso) - windowMs).toISOString();
+    const shorterSince =
+      request.mergedSinceIso === undefined && windowMs > SHORT_MERGE_WINDOW_MS
+        ? new Date(Date.parse(nowIso) - SHORT_MERGE_WINDOW_MS).toISOString()
+        : null;
     const accounts = new SyncAccounts();
     for (const projectId of projects) {
       if (!targets.some((target) => target.projectId === projectId)) {
@@ -204,7 +210,7 @@ export class RecordForgeObservationUseCase implements RecordForgeObservationPort
     for (const target of targets) {
       const account = accounts.of(target);
       if (request.pr === undefined) {
-        const numbers = await syncRepository(deps, target, mergedSince, nowIso, account);
+        const numbers = await syncRepository(deps, target, mergedSince, shorterSince, nowIso, account);
         if (numbers === null) notStored.push(target);
         for (const number of numbers ?? []) applied.add(awaitedKey({ ...target, number }));
       } else {
@@ -397,10 +403,11 @@ async function syncRepository(
   deps: RecordForgeObservationDependencies,
   target: Target,
   mergedSince: string,
+  shorterSince: string | null,
   readAtIso: string,
   account: SyncAccount,
 ): Promise<readonly number[] | null> {
-  const read = await readRepository(deps, target, mergedSince, account);
+  const read = await readRepository(deps, target, mergedSince, shorterSince, account);
   let observation = read === null ? null : createObservation(deps, target, readAtIso, read);
   const pullRequests = observation === null ? null : observation.toRecord().pullRequests;
   if (observation === null) {
@@ -594,21 +601,42 @@ function createObservation(
   return created.success ? created.value : null;
 }
 
+/**
+ * The listing from the start of the merge window. A window that holds more than one answer carries is
+ * listed once more from the later start, and the account says so: a stored read may itself hold one day
+ * only, so it never stands in for the days before. Null when nothing could be listed.
+ */
+async function listRepository(
+  deps: RecordForgeObservationDependencies,
+  target: Target,
+  mergedSince: string,
+  shorterSince: string | null,
+  account: SyncAccount,
+): Promise<PullRequests> {
+  try {
+    const listed = await deps.forgeRead.listPullRequests?.({ repository: target.ref, mergedSince });
+    if (listed?.outcome === 'listed') return listed.pullRequests;
+    if (listed?.reason !== 'partial-pull-requests' || shorterSince === null) return null;
+    const recent = await deps.forgeRead.listPullRequests?.({ repository: target.ref, mergedSince: shorterSince });
+    if (recent?.outcome !== 'listed') return null;
+    account.problems.add('merge-window-shortened');
+    return recent.pullRequests;
+  } catch {
+    return null;
+  }
+}
+
 /** The listing, plus each linked pull request it does not hold; null when any read failed. */
 async function readRepository(
   deps: RecordForgeObservationDependencies,
   target: Target,
   mergedSince: string,
+  shorterSince: string | null,
   account: SyncAccount,
 ): Promise<PullRequests> {
-  const pullRequests: ForgeObservationPullRequestRecord[] = [];
-  try {
-    const listed = await deps.forgeRead.listPullRequests?.({ repository: target.ref, mergedSince });
-    if (listed?.outcome !== 'listed') return null;
-    pullRequests.push(...listed.pullRequests);
-  } catch {
-    return null;
-  }
+  const listed = await listRepository(deps, target, mergedSince, shorterSince, account);
+  if (listed === null) return null;
+  const pullRequests: ForgeObservationPullRequestRecord[] = [...listed];
   const held = new Set(pullRequests.map((pullRequest) => pullRequest.number));
   for (const number of target.linked) {
     if (held.has(number)) continue;
