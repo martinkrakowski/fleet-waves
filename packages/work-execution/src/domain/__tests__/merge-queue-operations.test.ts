@@ -366,6 +366,12 @@ describe('decideMergeDrop', () => {
       expectAllValid(decision.entries);
     }
   });
+
+  it('refuses to drop an entry that is merging', () => {
+    const merging = makeEntry({ state: 'merging' });
+    const decision = decideMergeDrop([merging], merging.entryId);
+    expect(decision).toEqual({ outcome: 'refused', reason: 'merge-in-progress' });
+  });
 });
 
 describe('decideMergeRetry', () => {

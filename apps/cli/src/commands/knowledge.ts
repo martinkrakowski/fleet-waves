@@ -112,7 +112,7 @@ export const knowledgeCommands: Readonly<Record<string, CommandHandler>> = {
           const score = scores?.[candidate.id];
           const scoreText =
             typeof score === 'number' && Number.isFinite(score) ? String(score) : '-';
-          return `${candidate.id}  score=${scoreText}  ${terminalText(candidate.claimText)}`;
+          return `${terminalText(candidate.id)}  score=${scoreText}  ${terminalText(candidate.claimText)}`;
         }),
       };
     },

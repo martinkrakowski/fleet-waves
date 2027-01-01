@@ -1,19 +1,28 @@
 // Extracted refusal classifier shared by the attempt-bound ForgeActionAdapter
-// and the repo-scoped merge path (DT6a). Permission wins over protection,
-// protection over conflict; anything unrecognised is `other`.
+// and the repo-scoped merge path (DT6a). A limit wins over permission,
+// permission over protection, protection over conflict. HTTP 403 alone is none
+// of them; anything unrecognised is `other`.
 
 import type { ForgeRefusalKind } from '../../domain/coordination-keys.js';
 
-/** Lower-case needles checked in this order: permission, then protection, then conflict. */
+/** Lower-case needles checked in this order: limit, then permission, then protection, then conflict. */
+export const LIMIT_NEEDLES: readonly string[] = [
+  'rate limit',
+  'abuse detection',
+  'http 429',
+];
+/** Texts that name a missing right. HTTP 403 is not one: the forge answers a limit with it too. */
 export const PERMISSION_NEEDLES: readonly string[] = [
   'resource not accessible by integration',
+  'resource not accessible by personal access token',
   'does not have the correct permissions',
   'must have admin rights',
   'must have write access',
+  'must have push access',
+  'saml enforcement',
   'permission denied',
   'bad credentials',
   'http 401',
-  'http 403',
   'gh auth login',
 ];
 export const PROTECTION_NEEDLES: readonly string[] = [
@@ -32,11 +41,16 @@ export const CONFLICT_NEEDLES: readonly string[] = [
 ];
 
 /**
- * Classify a failed `gh` run by its whole output (plan AM4b). Permission wins
- * over protection, protection over conflict; anything unrecognised is `other`.
+ * Classify a failed `gh` run by its whole output (plan AM4b). A limit wins
+ * over permission, permission over protection, protection over conflict. HTTP
+ * 403 alone is none of them; anything unrecognised is `other`, which means not
+ * known and is never an approval.
  */
 export function classifyGhRefusal(stderr: string, stdout: string): ForgeRefusalKind {
   const text = (stderr + '\n' + stdout).toLowerCase();
+  if (LIMIT_NEEDLES.some((needle) => text.includes(needle))) {
+    return 'other';
+  }
   if (PERMISSION_NEEDLES.some((needle) => text.includes(needle))) {
     return 'permission';
   }
