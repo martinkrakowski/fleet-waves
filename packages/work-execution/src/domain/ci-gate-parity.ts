@@ -197,27 +197,102 @@ function isBareInstallCommand(argv: readonly string[]): boolean {
 }
 
 /**
- * The workspace script one argv invokes through
- * `yarn workspace <pkg> [run] <script>` (or the `corepack yarn` form), or
- * `null` when argv is not such a workspace command.
+ * The index of the workspace script one argv invokes through
+ * `yarn workspace <pkg> [run] <script>` (or the `corepack yarn` form), or -1
+ * when argv is not such a workspace command.
  */
-function invokedWorkspaceScript(argv: readonly string[]): string | null {
+function workspaceScriptIndex(argv: readonly string[]): number {
   let runnerIndex = 0;
   if (argv[0] === 'corepack' && argv[1] === 'yarn') {
     runnerIndex = 1;
   }
   if (argv[runnerIndex] !== 'yarn' || argv[runnerIndex + 1] !== 'workspace') {
-    return null;
+    return -1;
   }
   const pkg = argv[runnerIndex + 2];
   if (pkg === undefined || pkg.startsWith('-')) {
-    return null;
+    return -1;
   }
   let scriptIndex = runnerIndex + 3;
   if (argv[scriptIndex] === 'run') {
     scriptIndex += 1;
   }
-  return argv[scriptIndex] ?? null;
+  return scriptIndex;
+}
+
+/**
+ * The workspace script one argv invokes through
+ * `yarn workspace <pkg> [run] <script>` (or the `corepack yarn` form), or
+ * `null` when argv is not such a workspace command.
+ */
+function invokedWorkspaceScript(argv: readonly string[]): string | null {
+  const scriptIndex = workspaceScriptIndex(argv);
+  return scriptIndex < 0 ? null : argv[scriptIndex] ?? null;
+}
+
+/** A named test file: a `.test` or `.spec` file with a JavaScript or TypeScript extension. */
+const NAMED_TEST_FILE = /\.(?:test|spec)\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
+
+/**
+ * The named test files of a `yarn workspace <pkg> [run] test ...` command, or
+ * an empty list when argv names no such command. A named test file is an
+ * argument after `test` that is not an option and names a test file; every
+ * other argument (a flag, a folder, a whole-suite selector) names none.
+ */
+export function workspaceTestFiles(argv: readonly string[]): readonly string[] {
+  const scriptIndex = workspaceScriptIndex(argv);
+  if (scriptIndex < 0 || argv[scriptIndex] !== 'test') {
+    return [];
+  }
+  return argv.slice(scriptIndex + 1).filter((arg) => !arg.startsWith('-') && NAMED_TEST_FILE.test(arg));
+}
+
+/**
+ * A test file named by its repository path (`packages/<name>/…` or
+ * `apps/<name>/…`, optionally behind `./`): the runner reads the file from
+ * the package folder, where that path names no file. The path must start
+ * with it, so a folder named `packages` deeper in a path inside the package
+ * stays a path inside the package. The capture is the path inside the
+ * package, the one the runner can read.
+ */
+const REPOSITORY_TEST_PATH = /^(?:\.\/)?(?:packages|apps)\/[^/]+\/(.+)$/;
+
+/** The longest path a refusal reason names; a longer path ends the reason after its fixed words. */
+const MAX_REASON_PATH_CHARACTERS = 200;
+
+/**
+ * The path inside the package a named test file names when it is written as a
+ * repository path, or null when the path is not one.
+ */
+function packageRelativeTestPath(path: string): string | null {
+  return REPOSITORY_TEST_PATH.exec(path)?.[1] ?? null;
+}
+
+/**
+ * The refusal reason for a command that names its test file by its repository
+ * path: the command's number and the path that works inside the package. A
+ * path too long to name ends the reason after its fixed words.
+ */
+function repositoryPathReason(commandNumber: number, path: string, insidePath: string): string {
+  const head = 'acceptanceSpec command ' + String(commandNumber) + ' names a test file by its repository path';
+  return path.length > MAX_REASON_PATH_CHARACTERS ? head : head + '; use ' + insidePath;
+}
+
+/**
+ * The refusal reason for a command list that names a test file by its
+ * repository path, or null when no command does. The command number counts
+ * the commands of the list from 1.
+ */
+function repositoryPathRefusal(commands: readonly GateCommand[]): string | null {
+  for (let index = 0; index < commands.length; index += 1) {
+    for (const path of workspaceTestFiles(commands[index].argv)) {
+      const insidePath = packageRelativeTestPath(path);
+      if (insidePath !== null) {
+        return repositoryPathReason(index + 1, path, insidePath);
+      }
+    }
+  }
+  return null;
 }
 
 /**
@@ -325,10 +400,12 @@ const CHECK_NAME_PREFIX = 'ci-gate ';
  * Validate and augment a brief's acceptance spec so every CI-parity gate
  * command is present, in the canonical order, deduplicating identical argv
  * entries, upgrading a filtered `test` command to the full `yarn test`, and
- * refusing when the merged list would exceed `MAX_GATE_COMMANDS`. When
- * `acceptanceChecks` is declared it is rebuilt to name one check per
- * augmented command, in order, keeping each declared name on its own command
- * and generating distinct `ci-gate <argv>` names for the inserted ones.
+ * refusing when the merged list would exceed `MAX_GATE_COMMANDS`. A command
+ * that names a test file by its repository path is refused before the merge,
+ * with the path that works inside the package. When `acceptanceChecks` is
+ * declared it is rebuilt to name one check per augmented command, in order,
+ * keeping each declared name on its own command and generating distinct
+ * `ci-gate <argv>` names for the inserted ones.
  *
  * Pure: the untrusted `input` is read once through `snapshotPlainData`
  * (with the caller-supplied `isProxy` detector, defaulting to one that
@@ -389,6 +466,15 @@ export function applyCiGateParity(
   }
   if (declaredChecks !== undefined && declaredChecks.length > 0 && declaredChecks.length !== original.length) {
     return { ok: false, reason: 'acceptanceChecks must name one check per acceptanceSpec command, in order' };
+  }
+
+  // A workspace test command that names its test file by the repository path
+  // proves nothing: the runner reads the file from the package folder, where
+  // that path names no file. The refusal comes before the merge, so nothing is
+  // registered, and it names the path that works inside the package.
+  const repositoryPath = repositoryPathRefusal(original);
+  if (repositoryPath !== null) {
+    return { ok: false, reason: repositoryPath };
   }
 
   const byArgv = new Map<string, number>();
