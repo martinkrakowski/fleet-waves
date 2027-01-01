@@ -4,7 +4,7 @@ import {
   type FleetWebApiClient,
   type LiveEndpointResult,
 } from "../../lib/api-client";
-import { loadBoardData, type BoardLoadResult } from "./live";
+import { loadBoardData, MAX_BOARD_LANES, type BoardLoadResult } from "./live";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -634,5 +634,148 @@ describe("loadBoardData", () => {
       throw new Error("boom");
     });
     expectNotRead(await loadBoardData(throwing), "read-failed");
+  });
+
+  it("refuses a board that names one lane key twice", async () => {
+    const { client } = composedClient(() =>
+      boardEnvelope({
+        ...validBoard(),
+        lanes: [
+          laneCard({ key: "proj-a/plan-a/L1", label: "L1" }),
+          laneCard({ key: "proj-a/plan-a/L1", label: "L1 named twice" }),
+        ],
+      }),
+    );
+
+    expectNotRead(await loadBoardData(client), BOARD_SHAPE_REASON);
+  });
+
+  it("accepts lanes up to the limit and refuses one more", async () => {
+    const lanesAtLimit = Array.from({ length: MAX_BOARD_LANES }, (_unused, index) =>
+      laneCard({
+        key: `proj-a/plan-a/L${index}`,
+        label: `L${index}`,
+      }),
+    );
+    const atLimit = composedClient(() =>
+      boardEnvelope({ ...validBoard(), lanes: lanesAtLimit }),
+    );
+
+    const listed = await loadBoardData(atLimit.client);
+    expect(listed.status).toBe("listed");
+    if (listed.status !== "listed") return;
+    expect(listed.data.lanes).toHaveLength(MAX_BOARD_LANES);
+    expect(Object.keys(listed.data.lanesByKey)).toHaveLength(MAX_BOARD_LANES);
+    expect(listed.data.lanesByKey["proj-a/plan-a/L9999"].label).toBe("L9999");
+
+    const overLimit = composedClient(() =>
+      boardEnvelope({
+        ...validBoard(),
+        lanes: [
+          ...lanesAtLimit,
+          laneCard({ key: "proj-a/plan-a/L10000", label: "L10000" }),
+        ],
+      }),
+    );
+
+    expectNotRead(await loadBoardData(overLimit.client), BOARD_SHAPE_REASON);
+  });
+
+  it("refuses a malformed notRead list or hidden count in each column", async () => {
+    const columns = validBoard().columns as Record<string, JsonRecord>;
+
+    for (const column of ["done", "waiting", "inFlight", "queued"]) {
+      const { client } = composedClient(() =>
+        boardEnvelope({
+          ...validBoard(),
+          columns: {
+            ...columns,
+            [column]: { ...columns[column], notRead: [{ source: "plans" }] },
+          },
+        }),
+      );
+
+      expectNotRead(await loadBoardData(client), BOARD_SHAPE_REASON);
+    }
+
+    for (const hiddenByWindow of [-1, 1.5, "2"]) {
+      const { client } = composedClient(() =>
+        boardEnvelope({
+          ...validBoard(),
+          columns: {
+            ...columns,
+            done: { ...columns["done"], hiddenByWindow },
+          },
+        }),
+      );
+
+      expectNotRead(await loadBoardData(client), BOARD_SHAPE_REASON);
+    }
+  });
+
+  it("keeps the tiers 0, 1, 2 and null and refuses any other", async () => {
+    const tiers = [0, 1, 2, null];
+    const { client } = composedClient(() =>
+      boardEnvelope({
+        ...validBoard(),
+        lanes: tiers.map((tier, index) =>
+          laneCard({ key: `proj-a/plan-a/T${index}`, label: `T${index}`, tier }),
+        ),
+      }),
+    );
+
+    const listed = await loadBoardData(client);
+    expect(listed.status).toBe("listed");
+    if (listed.status !== "listed") return;
+    expect(listed.data.lanes.map((lane) => lane.tier)).toEqual(tiers);
+
+    for (const tier of [3, "1"]) {
+      const refused = composedClient(() =>
+        boardEnvelope({
+          ...validBoard(),
+          lanes: [laneCard({ key: "proj-a/plan-a/T0", label: "T0", tier })],
+        }),
+      );
+
+      expectNotRead(await loadBoardData(refused.client), BOARD_SHAPE_REASON);
+    }
+  });
+
+  it("calls a board stale when one of its unread sources is set up", async () => {
+    const staleWith = async (
+      changes: readonly (JsonRecord | undefined)[],
+      complete: boolean,
+    ): Promise<boolean | string> => {
+      const sources = boardSources().map((source, index) => changes[index] ?? source);
+      const { client } = composedClient(() =>
+        boardEnvelope({ ...validBoard(), complete, sources }),
+      );
+      const result = await loadBoardData(client);
+      return result.status === "listed" ? result.stale : result.reason;
+    };
+
+    const notConfigured = {
+      source: "plans",
+      repository: null,
+      readAtIso: null,
+      status: "not-read",
+      reason: "not-configured",
+    };
+    const unavailable = {
+      source: "work-orders",
+      repository: null,
+      readAtIso: null,
+      status: "not-read",
+      reason: "unavailable",
+    };
+    const withoutReason = {
+      source: "plans",
+      repository: null,
+      readAtIso: null,
+      status: "not-read",
+    };
+
+    expect(await staleWith([notConfigured, unavailable], false)).toBe(true);
+    expect(await staleWith([withoutReason], true)).toBe(true);
   });
 });
