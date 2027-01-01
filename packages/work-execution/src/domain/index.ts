@@ -39,6 +39,7 @@ export * from "./collect-dead-ends.js";
 export * from "./conductor-halt.js";
 export * from "./conductor-pass-timing.js";
 export * from "./conductor-pass-trace.js";
+export * from "./conductor-review-outcome.js";
 export * from "./conductor-schedule.js";
 export * from "./conflict-graph.js";
 export * from "./converging-review.js";

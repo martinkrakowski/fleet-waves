@@ -626,6 +626,7 @@ export const POLICY_DAEMON_KEYS: readonly string[] = freezeKeys<MergeDaemonSecti
   'chainRefresh',
   'stallAfterMinutes',
   'autoResumeMax',
+  'settleMergeQueue',
 ]);
 
 /** The optional `policy.dispatch` block. */

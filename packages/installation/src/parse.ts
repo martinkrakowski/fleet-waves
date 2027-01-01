@@ -4583,6 +4583,16 @@ function parseMergeDaemonPolicy(
   if (Object.hasOwn(value, 'chainRefresh') && value.chainRefresh !== 'shadow' && value.chainRefresh !== 'off') {
     warnings.push('policy.daemon.chainRefresh: chain-refresh-mode-invalid');
   }
+  // A `settleMergeQueue` other than `off` or `live` is a warning, never an error: the file still
+  // parses and the raw value round-trips so the operator sees and fixes their own text. The
+  // warning names the key and the reason code only, never the value.
+  if (
+    Object.hasOwn(value, 'settleMergeQueue') &&
+    value.settleMergeQueue !== 'off' &&
+    value.settleMergeQueue !== 'live'
+  ) {
+    warnings.push('policy.daemon.settleMergeQueue: settle-merge-queue-mode-invalid');
+  }
   if (
     errors.length === before &&
     (budgetSeconds ?? DEFAULT_MERGE_DAEMON_POLICY.budgetSeconds) >=
@@ -4605,6 +4615,9 @@ function parseMergeDaemonPolicy(
       : {}),
     ...(Object.hasOwn(value, 'chainRefresh')
       ? { chainRefresh: value.chainRefresh as MergeDaemonSection['chainRefresh'] }
+      : {}),
+    ...(Object.hasOwn(value, 'settleMergeQueue')
+      ? { settleMergeQueue: value.settleMergeQueue as MergeDaemonSection['settleMergeQueue'] }
       : {}),
   };
 }
