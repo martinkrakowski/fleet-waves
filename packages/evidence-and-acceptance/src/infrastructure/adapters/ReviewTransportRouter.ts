@@ -34,7 +34,7 @@ import {
 import type { ReviewFallbackCode } from '../../domain/evidence-records.js';
 import { isSameModelFamily, underlyingModelFamily } from '../../domain/entities/ReviewReceipt.js';
 import { partitionDiff } from '../../domain/mutation-proof.js';
-import type { ReviewReservedScope } from '../../domain/review-reserved-scope.js';
+import type { NamedBreakEntry, NamedBreakReport, ReviewReservedScope } from '../../domain/review-reserved-scope.js';
 import { resolveReviewBase } from './ReviewBaseGuard.js';
 import { isProxy } from 'node:util/types';
 import type { OcmReviewTransportOptions, OcmReviewTransportSpawn } from './OcmReviewTransport.adapter.js';
@@ -92,6 +92,14 @@ export interface ReviewLocation {
    * or `{ state: 'nothing-to-run' }`; anything else reads as not judged.
    */
   testsPassingOnBase?(headSha: string): Promise<unknown>;
+  /**
+   * The report-only results of running the brief's named breaks in a scratch
+   * worktree; absent when the location cannot answer. The answer is decoded
+   * once at this boundary, one of `{ state: 'judged', entries: [...] }`,
+   * `{ state: 'not-judged', reason: string }` or `{ state: 'nothing-to-run' }`;
+   * anything else reads as not judged with `unreadable`.
+   */
+  namedBreaksOnHead?(headSha: string): Promise<unknown>;
 }
 
 /**
@@ -728,17 +736,133 @@ function decodeTestsOnBaseAnswer(answer: unknown): TestsOnBaseAnswer | null {
  * The answer of the call within the bound: a call that throws, answers late
  * or never answers gives null, and the timer never outlives the call.
  */
-function boundedTestsOnBaseAnswer(call: () => Promise<unknown>): Promise<unknown> {
+function boundedLocationAnswer(call: () => Promise<unknown>, timeoutMs: number): Promise<unknown> {
   return new Promise((resolve) => {
     const settle = (value: unknown): void => {
       clearTimeout(timer);
       resolve(value);
     };
-    const timer = setTimeout(() => resolve(null), TESTS_ON_BASE_TIMEOUT_MS);
+    const timer = setTimeout(() => resolve(null), timeoutMs);
     Promise.resolve()
       .then(call)
       .then(settle, () => settle(null));
   });
+}
+
+function boundedTestsOnBaseAnswer(call: () => Promise<unknown>): Promise<unknown> {
+  return boundedLocationAnswer(call, TESTS_ON_BASE_TIMEOUT_MS);
+}
+
+/**
+ * The kinds whose change the location is asked about named breaks: a brief
+ * check only starts its own run early, and neither a manual review nor a
+ * brief-verify is told anything.
+ */
+const NAMED_BREAKS_KINDS: readonly string[] = ['code-review', 'pre-merge'];
+
+/** How long the location may take to answer the named breaks; past it the report is not judged. */
+export const NAMED_BREAKS_TIMEOUT_MS = 30_000;
+
+const MAX_NAMED_BREAKS_ANSWER_ENTRIES = 500;
+const MAX_NAMED_BREAKS_REPORT_ENTRIES = 20;
+const MAX_NAMED_BREAKS_TITLE_LENGTH = 200;
+const MAX_NAMED_BREAKS_ANSWER_STRING_LENGTH = 16_384;
+const MAX_NAMED_BREAKS_REASON_LENGTH = 64;
+const NAMED_BREAK_VERDICTS: ReadonlySet<string> = new Set(['proves', 'vacuous', 'inconclusive']);
+const NAMED_BREAK_ENTRY_KEYS: ReadonlySet<string> = new Set(['testTitle', 'verdict', 'detail']);
+
+type NamedBreaksAnswer =
+  | { readonly state: 'judged'; readonly entries: readonly NamedBreakEntry[] }
+  | { readonly state: 'not-judged'; readonly reason: string }
+  | { readonly state: 'nothing-to-run' };
+
+/** One entry of a judged answer: exact own data fields, bounded strings, known verdict. */
+function decodeNamedBreakEntry(value: unknown): NamedBreakEntry | null {
+  if (isProxy(value) || !isPlainObject(value)) {
+    return null;
+  }
+  let keys: (string | symbol)[];
+  try {
+    keys = Reflect.ownKeys(value);
+  } catch {
+    return null;
+  }
+  if (
+    keys.length < 2 || keys.length > 3 ||
+    !keys.every((key) => typeof key === 'string' && NAMED_BREAK_ENTRY_KEYS.has(key))
+  ) {
+    return null;
+  }
+  const testTitle = ownString(value, 'testTitle');
+  const verdict = ownString(value, 'verdict');
+  if (testTitle === null || verdict === null || !NAMED_BREAK_VERDICTS.has(verdict) ||
+      testTitle.length > MAX_NAMED_BREAKS_ANSWER_STRING_LENGTH) {
+    return null;
+  }
+  const detailRead = readOwn(value, 'detail');
+  let detail: string | undefined;
+  if (detailRead.kind === 'value') {
+    if (typeof detailRead.value !== 'string' || detailRead.value.length > MAX_NAMED_BREAKS_ANSWER_STRING_LENGTH) {
+      return null;
+    }
+    detail = detailRead.value;
+  } else if (detailRead.kind === 'unreadable') {
+    return null;
+  }
+  const cut = (text: string): string => text.slice(0, MAX_NAMED_BREAKS_TITLE_LENGTH).replace(/[\r\n\u2028\u2029]/g, ' ');
+  return detail === undefined
+    ? { testTitle: cut(testTitle), verdict: verdict as NamedBreakEntry['verdict'] }
+    : { testTitle: cut(testTitle), verdict: verdict as NamedBreakEntry['verdict'], detail: cut(detail) };
+}
+
+/** The entries of a judged answer: a true array of bounded plain objects, refused from its length first. */
+function decodeNamedBreakEntries(value: unknown): readonly NamedBreakEntry[] | null {
+  const items = isProxy(value) ? null : ownArrayItems(value, MAX_NAMED_BREAKS_ANSWER_ENTRIES);
+  if (items === null) {
+    return null;
+  }
+  const entries: NamedBreakEntry[] = [];
+  for (const item of items) {
+    const entry = decodeNamedBreakEntry(item);
+    if (entry === null) {
+      return null;
+    }
+    if (entries.length < MAX_NAMED_BREAKS_REPORT_ENTRIES) {
+      entries.push(entry);
+    }
+  }
+  return entries;
+}
+
+/**
+ * The location's named-breaks answer, decoded once at this boundary from its
+ * own data fields. Every refusal is the typed result null, which the caller
+ * reports as not judged with `unreadable`, and never a thrown error.
+ */
+function decodeNamedBreaksAnswer(answer: unknown): NamedBreaksAnswer | null {
+  if (isProxy(answer) || !isPlainObject(answer)) {
+    return null;
+  }
+  const state = ownString(answer, 'state');
+  let fields: number;
+  try {
+    fields = Reflect.ownKeys(answer).length;
+  } catch {
+    return null;
+  }
+  if (state === 'nothing-to-run') {
+    return fields === 1 ? { state } : null;
+  }
+  if (fields !== 2) {
+    return null;
+  }
+  if (state === 'not-judged') {
+    const reason = ownString(answer, 'reason');
+    return reason !== null && reason.length <= MAX_NAMED_BREAKS_REASON_LENGTH ? { state, reason } : null;
+  }
+  const list = readOwn(answer, 'entries');
+  const entries = state === 'judged' && list.kind === 'value' ? decodeNamedBreakEntries(list.value) : null;
+  return entries === null ? null : { state: 'judged', entries };
 }
 
 /** The index of the quote that closes the one at `open`, past every escaped character; -1 when none does. */
@@ -874,6 +998,54 @@ async function requestWithTestsOnBase(
   return { ...request, reservedScope: { ...scope, testsOnBase } };
 }
 
+/**
+ * What the location's own named-breaks answer adds to the prompt of a change
+ * review: undefined when it cannot answer or when nothing had to run. The call
+ * is bounded and its answer decoded strictly; every refusal is a not-judged
+ * report, never a thrown error and never a failed or blocked review.
+ */
+async function namedBreaksFor(
+  location: ReviewLocation,
+  request: RunIndependentReviewRequest,
+): Promise<NamedBreakReport | undefined> {
+  if (location.namedBreaksOnHead === undefined || !NAMED_BREAKS_KINDS.includes(request.kind ?? '')) {
+    return undefined;
+  }
+  const raw = await boundedLocationAnswer(
+    async () => location.namedBreaksOnHead?.(request.candidateHeadSha),
+    NAMED_BREAKS_TIMEOUT_MS,
+  );
+  const answer = decodeNamedBreaksAnswer(raw);
+  if (answer === null) {
+    return { notJudged: 'unreadable' };
+  }
+  if (answer.state === 'nothing-to-run') {
+    return undefined;
+  }
+  if (answer.state === 'not-judged') {
+    return { notJudged: answer.reason };
+  }
+  return { entries: answer.entries };
+}
+
+/**
+ * The request the transports receive: the same one, or a copy whose reserved
+ * scope carries the location's own named-breaks report. A report that arrives
+ * in the request itself is always removed, whether or not the location can
+ * answer, so a request can never forge one.
+ */
+async function requestWithNamedBreaks(
+  location: ReviewLocation,
+  request: RunIndependentReviewRequest,
+): Promise<RunIndependentReviewRequest> {
+  const namedBreaks = await namedBreaksFor(location, request);
+  if (namedBreaks === undefined && request.reservedScope?.namedBreaks === undefined) {
+    return request;
+  }
+  const scope: ReviewReservedScope = request.reservedScope ?? { reservedParts: [], ownedPaths: [] };
+  return { ...request, reservedScope: { ...scope, namedBreaks } };
+}
+
 export function createReviewTransportRouter(
   options: ReviewTransportRouterOptions,
 ): (request: RunIndependentReviewRequest) => Promise<IndependentReviewTransportResult> {
@@ -885,7 +1057,8 @@ export function createReviewTransportRouter(
 
     const seat = selected.seat;
     const location = await options.locate(request.attemptId);
-    const reviewRequest = await requestWithTestsOnBase(location, request);
+    const withTestsOnBase = await requestWithTestsOnBase(location, request);
+    const reviewRequest = await requestWithNamedBreaks(location, withTestsOnBase);
 
     if (Object.hasOwn(CLI_REVIEW_ARGV_TEMPLATES, seat.tool)) {
       if (seat.variant !== undefined) {
