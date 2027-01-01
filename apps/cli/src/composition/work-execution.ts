@@ -6,7 +6,7 @@
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { types } from 'node:util';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import { effectiveDispatchMode, MAX_RUNNER_REGISTRY_BYTES, parseRunnerRegistry, type RunnerRegistryEntry } from '@fleet/onboarding';
 
@@ -841,6 +841,29 @@ export function composeExecution(input: ComposeExecutionInput) {
         port: new GateReceiptReuseAdapter({ stateDir }),
         toolchainVersions: readGateToolchainVersions,
         declaredEnvironmentDigest: readGateDeclaredEnvironmentDigest,
+      },
+      // The folders a gate's task cache root may not be, inside it or around
+      // it: the state folder, the worktree roots and the clone folders.
+      taskCacheKeepOut: async () => {
+        const folders: string[] = [];
+        if (stateDir !== undefined && stateDir.trim() !== '') folders.push(stateDir);
+        for (const host of Object.values(installationModel?.hosts ?? {})) {
+          if (host.worktreeRoot !== undefined) folders.push(host.worktreeRoot);
+        }
+        try {
+          const listed = await coordination.listProjectProfilesReadOnly.listProjectProfiles({});
+          if (listed.outcome !== 'listed') return null;
+          for (const profile of listed.profiles) {
+            for (const clone of Object.values(profile.clones)) {
+              folders.push(clone.path, dirname(clone.path));
+              if (clone.worktreeRoot !== undefined) folders.push(clone.worktreeRoot);
+              if (clone.barePath !== undefined) folders.push(clone.barePath);
+            }
+          }
+        } catch {
+          return null;
+        }
+        return folders;
       },
     }),
     journal: executionJournal,
