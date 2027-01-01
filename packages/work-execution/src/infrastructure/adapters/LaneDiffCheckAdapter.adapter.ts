@@ -340,6 +340,76 @@ export type LaneDiffBaselineOffRequest = Omit<
   "baseCommit"
 >;
 
+/**
+ * The state of one `git status --porcelain=v1 -z` record without a second
+ * path. `deleted` means the path has no version left to read: the index no
+ * longer has it (`D `) or the path is deleted on both sides (`DD`). `DA` and
+ * `DU` keep a worktree copy, so the path is modified and read from the
+ * worktree and from the index, whose entry is there (`DA`) or cannot be read
+ * (`DU`), like the other unmerged pairs. Every other pair keeps its present
+ * state.
+ */
+function plainStatus(pair: string): LaneDiffFileStatus {
+  if (pair === "D " || pair === "DD") return "deleted";
+  if (pair === "DA" || pair === "DU") return "modified";
+  const [x, y] = pair;
+  if (x === "A" || y === "A") return "added";
+  return "modified";
+}
+
+/** What a rename or a copy record says about the path it names as its source. */
+interface SourceState {
+  /** The state of the source path. */
+  readonly status: LaneDiffFileStatus;
+  /** True when the source's worktree copy is gone and the index still has it. */
+  readonly goneFromWorktree: boolean;
+  /** True when the entry the list already gave the source gives way to this record. */
+  readonly givesWay: boolean;
+  /** True when the record is a copy, so a source the list did not name before exists only because of it. */
+  readonly fromCopy: boolean;
+}
+
+/**
+ * The state of the source of a rename or a copy record. The entry the list
+ * already gave the source is kept, with one exception: an entry that exists
+ * only because the path was the source of a copy gives way to a staged
+ * rename away, because the source is then gone from the index and the
+ * worktree. A staged rename took the source out of the index, so the source
+ * is deleted unless the list gave it an entry; a rename in the worktree
+ * column left the source in the index, so the source is modified unless the
+ * list gave it an entry, and its worktree copy is gone; a copy keeps its
+ * source, so the source is modified unless the list gave it an entry.
+ */
+function sourceState(
+  pair: string,
+  earlier: LaneDiffChangedPath | undefined,
+  copyOnly: boolean,
+): SourceState {
+  const [x, y] = pair;
+  if (x === "C" || y === "C") {
+    return {
+      status: earlier?.status ?? "modified",
+      goneFromWorktree: false,
+      givesWay: false,
+      fromCopy: true,
+    };
+  }
+  if (x === "R") {
+    return {
+      status: copyOnly ? "deleted" : (earlier?.status ?? "deleted"),
+      goneFromWorktree: false,
+      givesWay: copyOnly,
+      fromCopy: false,
+    };
+  }
+  return {
+    status: earlier?.status ?? "modified",
+    goneFromWorktree: true,
+    givesWay: false,
+    fromCopy: false,
+  };
+}
+
 export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
   constructor(
     private readonly commandExecutor: CommandExecutorPort,
@@ -1328,12 +1398,18 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
 
   /**
    * Add every `git status --porcelain=v1 -z` record to the changed set; false
-   * when the list is malformed. Renames are split into delete + add so a
-   * protected source path is seen, exactly like the script. `deleted` means
-   * the INDEX no longer has the path (porcelain X is `D`): a staged change
-   * whose worktree copy was then removed (`MD`, `AD`) stays scannable from
-   * its index blob, so it is classified by the index letter and its missing
-   * worktree file is recorded in `worktreeDeleted`.
+   * when the list is malformed. `deleted` means the path has no version left
+   * to read: the index no longer has it (`D `) or the path is deleted on
+   * both sides (`DD`). Every other state reads the version the record points
+   * at: a staged change whose worktree copy was then removed (`MD`, `AD`)
+   * stays scannable from its index blob, so it is classified by the index
+   * letter and its missing worktree file is recorded in `worktreeDeleted`; a
+   * path that left the index and was added again (`DA`) or is unmerged (`DU`)
+   * keeps its worktree copy and is read from there and from the index. A
+   * record with a second path is a rename or a copy: its destination is
+   * added, and its source keeps the entry the list already gave it, unless
+   * that entry exists only because the path was the source of a copy and a
+   * later record renames the same path away.
    */
   private collectStatusEntries(
     stdout: unknown,
@@ -1342,21 +1418,36 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
   ): boolean {
     const records = parseStatusList(stdout);
     if (records === null) return false;
+    // The paths whose entry exists only because a record named them as the
+    // source of a copy: a later record that renames such a path away takes
+    // the entry with it, because the path is then gone from the index and
+    // the worktree.
+    const copySources = new Set<string>();
     for (const { status: pair, path, original } of records) {
-      const [x, y] = pair;
       if (pair === "??") {
         changed.set(path, { path, status: "untracked" });
+        copySources.delete(path);
+        // The file is in the worktree, so it is read from there.
+        worktreeDeleted.delete(path);
         continue;
       }
       if (original !== undefined) {
-        changed.set(original, { path: original, status: "deleted" });
+        // The destination of a rename or a copy is added, as today.
         changed.set(path, { path, status: "added" });
+        copySources.delete(path);
+        const earlier = changed.get(original);
+        const state = sourceState(pair, earlier, copySources.has(original));
+        if (state.givesWay || earlier === undefined) {
+          changed.set(original, { path: original, status: state.status });
+        }
+        if (state.givesWay) copySources.delete(original);
+        if (earlier === undefined && state.fromCopy) copySources.add(original);
+        if (state.goneFromWorktree) worktreeDeleted.add(original);
         continue;
       }
-      if (y === "D") worktreeDeleted.add(path);
-      const status: LaneDiffFileStatus =
-        x === "D" ? "deleted" : x === "A" || y === "A" ? "added" : "modified";
-      changed.set(path, { path, status });
+      if (pair[1] === "D") worktreeDeleted.add(path);
+      changed.set(path, { path, status: plainStatus(pair) });
+      copySources.delete(path);
     }
     return true;
   }
