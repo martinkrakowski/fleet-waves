@@ -70,6 +70,16 @@ function isClaimToken(value: unknown): value is string {
   return typeof value === 'string' && CLAIM_TOKEN.test(value);
 }
 
+/** A claim starts at a zoned time and lasts from one millisecond to the longest window. */
+function isClaimWindow(nowIso: string, claimTtlMs: number): boolean {
+  return (
+    isZonedIsoDateTime(nowIso) &&
+    Number.isSafeInteger(claimTtlMs) &&
+    claimTtlMs >= 1 &&
+    claimTtlMs <= MAX_STOP_WHEN_CLAIM_TTL_MS
+  );
+}
+
 export interface StopWhenRepositoryAdapterOptions {
   readonly stateDir: string;
   readonly readOnly?: boolean;
@@ -328,12 +338,7 @@ export class StopWhenRepositoryAdapter implements StopWhenRepositoryPort {
     if (this.readOnly) {
       return { outcome: 'refused', reason: 'read-only' };
     }
-    if (
-      !isZonedIsoDateTime(nowIso) ||
-      !Number.isSafeInteger(claimTtlMs) ||
-      claimTtlMs < 1 ||
-      claimTtlMs > MAX_STOP_WHEN_CLAIM_TTL_MS
-    ) {
+    if (!isClaimWindow(nowIso, claimTtlMs)) {
       return { outcome: 'refused', reason: 'invalid-record' };
     }
     const nowMs = Date.parse(nowIso);
@@ -352,6 +357,36 @@ export class StopWhenRepositoryAdapter implements StopWhenRepositoryPort {
           { id, claimedAtIso: nowIso, expiresAtIso, token },
         ],
         claimToken: token,
+      };
+    });
+  }
+
+  async renewClaim(
+    id: string,
+    claimToken: string,
+    nowIso: string,
+    claimTtlMs: number = DEFAULT_STOP_WHEN_CLAIM_TTL_MS,
+  ): Promise<StopWhenWriteResult> {
+    if (this.readOnly) {
+      return { outcome: 'refused', reason: 'read-only' };
+    }
+    if (!isClaimToken(claimToken) || !isClaimWindow(nowIso, claimTtlMs)) {
+      return { outcome: 'refused', reason: 'invalid-record' };
+    }
+    const nowMs = Date.parse(nowIso);
+    return this.transitionPending(id, (current, leases) => {
+      const lease = leaseFor(leases, current);
+      if (lease?.token !== claimToken || nowMs >= Date.parse(lease.expiresAtIso)) {
+        return { refusal: 'already-claimed' };
+      }
+      const expiresAtIso = new Date(nowMs + claimTtlMs).toISOString();
+      return {
+        updated: { ...current, claimedAtIso: nowIso },
+        leases: [
+          ...leases.filter((entry) => entry.id !== id),
+          { id, claimedAtIso: nowIso, expiresAtIso, token: claimToken },
+        ],
+        claimToken,
       };
     });
   }

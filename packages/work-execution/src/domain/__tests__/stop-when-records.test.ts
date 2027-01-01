@@ -243,16 +243,14 @@ describe('StopWhen record validation', () => {
   });
 
   it('refuses dot repository parts in owner or repo', () => {
-    const dotParts: Array<{ owner?: unknown; repo?: unknown }> = [
-      { owner: '.' },
-      { owner: '..' },
-      { repo: '.' },
-      { repo: '..' },
-    ];
-    for (const part of dotParts) {
-      const input = withNested(validDriverRecord(), 'repository', part);
-      const result = readStopWhenRecord(input);
-      expect(result.ok).toBe(false);
+    for (const key of ['owner', 'repo']) {
+      // The same record with a dot inside the name is valid, so only the dot rule can refuse below.
+      const control = readStopWhenRecord(withNested(validDriverRecord(), 'repository', { [key]: 'a.b' }));
+      expect(control.ok).toBe(true);
+      for (const part of ['.', '..']) {
+        const input = withNested(validDriverRecord(), 'repository', { [key]: part });
+        expect(readStopWhenRecord(input)).toEqual({ ok: false, reason: 'StopWhen condition is invalid' });
+      }
     }
   });
 });

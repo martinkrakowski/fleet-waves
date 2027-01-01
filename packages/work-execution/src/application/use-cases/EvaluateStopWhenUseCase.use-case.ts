@@ -9,18 +9,21 @@
  * refused action or a crash between the two leaves it pending, and the next
  * pass asks again. A claim is taken before dispatch and released when the
  * action is refused; a rule already claimed or handled by another worker is
- * skipped without counting an action failure. That is safe because a drain and
- * a stop are idempotent (`already-draining`, `already-stopped`). After the
- * claim is taken, the rule is read once more before its action: it must still
- * be pending, still carry this claim's time and the claim must not have
- * expired, so a worker that resumes after its TTL cannot act on a rule that was
- * cancelled or claimed by someone else. A cancel that lands after that check
- * comes too late. The caller runs one evaluation at a time, under the lease of
- * the conductor daemon.
+ * skipped without counting an action failure.
+ *
+ * Right before the action the claim is renewed by its token. The store does
+ * that in one atomic step and only while the rule is pending and this very
+ * claim is current and unexpired, so a worker that paused cannot act on a rule
+ * that was cancelled or taken over in the meantime, and the action starts with
+ * a full claim window. One gap remains: a worker that pauses between the
+ * renewal and the action for longer than that window can still act late.
+ * Nothing here can close it, so both actions must be idempotent: their ports
+ * answer `already-draining` and `already-stopped` for a repeated request.
+ * The caller runs one evaluation at a time, under the lease of the conductor
+ * daemon.
  */
 
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
-import { DEFAULT_STOP_WHEN_CLAIM_TTL_MS } from '../../domain/stop-when-records.js';
 import { computeCallBudget } from '../../domain/daemon-tick.js';
 import type { DaemonCallBudgetDecision } from '../../domain/daemon-tick.js';
 import { spreadTurn } from '../../domain/merge-queue-settle.js';
@@ -37,9 +40,14 @@ export const MAX_STOP_WHEN_CHECKS_PER_PASS = 20;
 const NORMAL_CALL_TIMEOUT_MS = 30_000;
 const MINUTE_MS = 60_000;
 const PLACEHOLDER_HEAD_SHA = '0'.repeat(40);
+/** Claim refusals that mean another worker holds the rule, or that it needs no action any more. */
+const HANDLED_ELSEWHERE: ReadonlySet<string> = new Set(['already-claimed', 'already-terminal', 'not-found']);
 
 export interface EvaluateStopWhenDependencies {
-  readonly stopWhenRepo: Pick<StopWhenRepositoryPort, 'list' | 'claim' | 'releaseClaim' | 'markFired'>;
+  readonly stopWhenRepo: Pick<
+    StopWhenRepositoryPort,
+    'list' | 'claim' | 'renewClaim' | 'releaseClaim' | 'markFired'
+  >;
   readonly forge: Pick<ForgeMergeReadPort, 'readForgeMerge'>;
   readonly requestDriverDrain: () => Promise<'drained' | 'already-draining' | 'refused'>;
   readonly requestRunStop: (runId: string) => Promise<'stopped' | 'already-stopped' | 'refused'>;
@@ -224,32 +232,23 @@ export class EvaluateStopWhenUseCase {
   }
 
   private async fire(record: StopWhenRecord, counts: EvaluateStopWhenCounts): Promise<void> {
-    let claimed: StopWhenWriteResult;
-    let claimedAtIso: string;
-    try {
-      claimedAtIso = this.deps.nowIso();
-      claimed = await this.deps.stopWhenRepo.claim(record.id, claimedAtIso);
-    } catch {
-      counts.actionFailures += 1;
+    const claimed = await this.holdClaim(
+      () => this.deps.stopWhenRepo.claim(record.id, this.deps.nowIso()),
+      counts,
+    );
+    if (claimed === null) {
       return;
     }
-    if (claimed.outcome === 'refused') {
-      if (
-        claimed.reason === 'already-claimed' ||
-        claimed.reason === 'already-terminal' ||
-        claimed.reason === 'not-found'
-      ) {
-        return;
-      }
-      counts.actionFailures += 1;
-      return;
-    }
-    const claimToken = claimed.outcome === 'saved' ? claimed.claimToken : undefined;
+    const claimToken = claimed.claimToken;
     if (typeof claimToken !== 'string' || claimToken.length === 0) {
       counts.actionFailures += 1;
       return;
     }
-    if (!(await this.claimStillHeld(record.id, claimedAtIso))) {
+    const renewed = await this.holdClaim(
+      () => this.deps.stopWhenRepo.renewClaim(record.id, claimToken, this.deps.nowIso()),
+      counts,
+    );
+    if (renewed === null) {
       return;
     }
     if (!(await this.dispatch(record))) {
@@ -265,34 +264,27 @@ export class EvaluateStopWhenUseCase {
   }
 
   /**
-   * True only while the rule is still pending, still carries this worker's
-   * claim time and the claim has not passed its TTL. A worker that paused past
-   * the TTL can no longer tell whether the rule was cancelled or claimed by
-   * another worker, so it must not dispatch.
+   * The saved result of one claim write, or null when the rule must not be
+   * acted on. A rule that another worker holds, or that is finished or gone, is
+   * skipped; any other answer, or a throw, counts as an action failure.
    */
-  private async claimStillHeld(id: string, claimedAtIso: string): Promise<boolean> {
+  private async holdClaim(
+    write: () => Promise<StopWhenWriteResult>,
+    counts: EvaluateStopWhenCounts,
+  ): Promise<Extract<StopWhenWriteResult, { outcome: 'saved' }> | null> {
     try {
-      const records = await this.deps.stopWhenRepo.list();
-      if (!Array.isArray(records)) {
-        return false;
+      const result = await write();
+      if (result.outcome === 'saved') {
+        return result;
       }
-      const current = records.find((record) => record.id === id);
-      if (
-        current === undefined ||
-        current.state !== 'pending' ||
-        current.claimedAtIso !== claimedAtIso
-      ) {
-        return false;
+      if (result.outcome === 'refused' && HANDLED_ELSEWHERE.has(result.reason)) {
+        return null;
       }
-      const nowMs = Date.parse(this.deps.nowIso());
-      const claimedMs = Date.parse(claimedAtIso);
-      if (!Number.isFinite(nowMs) || !Number.isFinite(claimedMs)) {
-        return false;
-      }
-      return nowMs - claimedMs < DEFAULT_STOP_WHEN_CLAIM_TTL_MS;
     } catch {
-      return false;
+      // Counted below: a claim that could not be written is not held.
     }
+    counts.actionFailures += 1;
+    return null;
   }
 
   /** A release failure never masks the refused action: the claim expires on its own. */
