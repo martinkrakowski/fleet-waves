@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  CUTOVER_STREAK_MAX_NEWEST_AGE_DAYS,
   CUTOVER_STREAK_MIN_NEWEST_S4_HEADS,
   CUTOVER_STREAK_MIN_NEWEST_S6_TIER1,
   CUTOVER_STREAK_MIN_NEWEST_S6_TIER2,
@@ -94,34 +95,52 @@ describe('evaluateCutoverStreak', () => {
   it('starts the period after a missing day, an unclean day and another version', () => {
     const oldest = day({ day: '2026-10-01', countedRuns: 100, countedTier2: 20 });
     const newest = day({ day: '2026-10-03' }); // 7 runs, 2 tier2
+    const sufficientNewest = day({ day: '2026-10-03', countedRuns: 20, countedTier2: 4 });
+    const certifiedFromNewest = {
+      certified: true as const,
+      startDay: '2026-10-03',
+      endDay: '2026-10-03',
+      spanDays: 1,
+      versionKey: VERSION,
+      countedRuns: 20,
+      countedTier2: 4,
+    };
     const now = clock('2026-10-04T00:00:01Z');
 
-    // A missing middle day gives `counted-runs-below-floor`
+    // A missing middle day gives `counted-runs-below-floor`, and a certified
+    // period then starts after it.
     expect(evaluateCutoverStreak([oldest, newest], now)).toEqual({
       certified: false,
       reason: 'counted-runs-below-floor',
     });
+    expect(evaluateCutoverStreak([oldest, sufficientNewest], now)).toEqual(certifiedFromNewest);
 
-    // An unclean middle day gives `counted-runs-below-floor`
+    // An unclean middle day gives `counted-runs-below-floor`, and a certified
+    // period then starts after it.
     const uncleanMiddle = day({ day: '2026-10-02', clean: false });
     expect(evaluateCutoverStreak([oldest, uncleanMiddle, newest], now)).toEqual({
       certified: false,
       reason: 'counted-runs-below-floor',
     });
+    expect(evaluateCutoverStreak([oldest, uncleanMiddle, sufficientNewest], now)).toEqual(certifiedFromNewest);
 
-    // A middle day with another key gives `version-changed`
+    // A middle day with another key gives `version-changed`, and a certified
+    // period then starts after it.
     const otherKeyMiddle = day({ day: '2026-10-02', versionKey: OTHER_VERSION });
     expect(evaluateCutoverStreak([oldest, otherKeyMiddle, newest], now)).toEqual({
       certified: false,
       reason: 'version-changed',
     });
+    expect(evaluateCutoverStreak([oldest, otherKeyMiddle, sufficientNewest], now)).toEqual(certifiedFromNewest);
 
-    // A middle day with null versionKey gives `version-changed`
+    // A middle day with null versionKey gives `version-changed`, and a certified
+    // period then starts after it.
     const nullKeyMiddle = day({ day: '2026-10-02', versionKey: null });
     expect(evaluateCutoverStreak([oldest, nullKeyMiddle, newest], now)).toEqual({
       certified: false,
       reason: 'version-changed',
     });
+    expect(evaluateCutoverStreak([oldest, nullKeyMiddle, sufficientNewest], now)).toEqual(certifiedFromNewest);
   });
 
   it('refuses an unclean newest day and one without a version', () => {
@@ -236,7 +255,17 @@ describe('evaluateCutoverStreak', () => {
   });
 
   it('refuses an empty list', () => {
-    expect(evaluateCutoverStreak([], clock('2026-10-04T00:00:01Z'))).toEqual({ certified: false, reason: 'no-days' });
+    const now = clock('2026-10-04T00:00:01Z');
+    expect(evaluateCutoverStreak([], now)).toEqual({ certified: false, reason: 'no-days' });
+    expect(evaluateCutoverStreak([day({ day: '2026-10-03', countedRuns: 20, countedTier2: 4 })], now)).toEqual({
+      certified: true,
+      startDay: '2026-10-03',
+      endDay: '2026-10-03',
+      spanDays: 1,
+      versionKey: VERSION,
+      countedRuns: 20,
+      countedTier2: 4,
+    });
   });
 
   it('counts at most the newest seven days', () => {
@@ -333,5 +362,25 @@ describe('evaluateCutoverStreak', () => {
     expect(CUTOVER_STREAK_MIN_NEWEST_S4_HEADS).toBe(SHADOW_GATE_MIN_AGREEING_HEADS);
     expect(CUTOVER_STREAK_MIN_NEWEST_S6_TIER1).toBe(SHADOW_CONFORMANCE_MIN_TIER1);
     expect(CUTOVER_STREAK_MIN_NEWEST_S6_TIER2).toBe(SHADOW_CONFORMANCE_MIN_TIER2);
+  });
+
+  it('uses the exported maximum newest-day age', () => {
+    expect(CUTOVER_STREAK_MAX_NEWEST_AGE_DAYS).toBe(1);
+    const sufficient = day({ day: '2026-10-03', countedRuns: 20, countedTier2: 4 });
+    const certified = {
+      certified: true as const,
+      startDay: '2026-10-03',
+      endDay: '2026-10-03',
+      spanDays: 1,
+      versionKey: VERSION,
+      countedRuns: 20,
+      countedTier2: 4,
+    };
+    const dayStartMs = Date.parse('2026-10-03T00:00:00Z');
+    const dayMs = 86_400_000;
+    const inTime = clock(new Date(dayStartMs + CUTOVER_STREAK_MAX_NEWEST_AGE_DAYS * dayMs + 1000).toISOString());
+    const tooOld = clock(new Date(dayStartMs + (CUTOVER_STREAK_MAX_NEWEST_AGE_DAYS + 1) * dayMs + 1000).toISOString());
+    expect(evaluateCutoverStreak([sufficient], inTime)).toEqual(certified);
+    expect(evaluateCutoverStreak([sufficient], tooOld)).toEqual({ certified: false, reason: 'newest-day-stale' });
   });
 });

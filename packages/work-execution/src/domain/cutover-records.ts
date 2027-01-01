@@ -1142,6 +1142,7 @@ function isShadowParkJournalKey(value: string): boolean {
 // Compares one versionKey per day; the caller decides what that key is.
 
 export const CUTOVER_STREAK_MAX_DAYS = 7;
+export const CUTOVER_STREAK_MAX_NEWEST_AGE_DAYS = 1;
 export const CUTOVER_STREAK_MIN_COUNTED_RUNS = 20;
 export const CUTOVER_STREAK_MIN_TIER2_RUNS = 4;
 export const CUTOVER_STREAK_MIN_NEWEST_S4_HEADS = 30;
@@ -1314,7 +1315,9 @@ export function evaluateCutoverStreak(
     if (newest.versionKey === null) return { certified: false, reason: 'version-unknown' };
 
     const newestDayNumber = utcDayNumber(newest.day) as number;
-    if (newestDayNumber !== clockRead.nowDay - 1) return { certified: false, reason: 'newest-day-stale' };
+    if (newestDayNumber !== clockRead.nowDay - CUTOVER_STREAK_MAX_NEWEST_AGE_DAYS) {
+      return { certified: false, reason: 'newest-day-stale' };
+    }
 
     const walk = walkCutoverStreak(eligible, eligible.length - 1);
 
