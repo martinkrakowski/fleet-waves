@@ -20,7 +20,12 @@
 import { parseSeatTool } from '../../domain/execution-records.js';
 import type { AttemptRunnerRecord, RunnerKind } from '../../domain/execution-records.js';
 import { validateAllowedPathPrefix } from '../../domain/lane-diff-check.js';
-import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
+import {
+  EXPECTED_ARTIFACT_MAX_CHARS,
+  EXPECTED_ARTIFACTS_MAX_ENTRIES,
+  RESERVED_PATH_LIST_ENTRIES,
+  validateWorktreeRelativePath,
+} from '../../domain/worktree-path.js';
 import { isPlanSecretShaped } from '../../domain/lane-plan-sidecar.js';
 import { applyCiGateParity } from '../../domain/ci-gate-parity.js';
 import { isPlainRecordObject } from '../../domain/record-schema-version.js';
@@ -32,6 +37,7 @@ import { resolveShellTestRunner } from './shell-test-runner-opt-in.js';
 import { ExecutionLimits } from '../../domain/value-objects/ExecutionLimits.vo.js';
 import {
   BRIEF_PACKAGE_SCHEMA_VERSION,
+  BRIEF_PACKAGE_MAX_MANIFEST_BYTES,
   BRIEF_PACKAGE_MAX_STEP_LIMIT,
   BRIEF_PACKAGE_MAX_TIME_LIMIT_SECONDS,
   BRIEF_PACKAGE_MAX_RESOURCE_BOUNDS,
@@ -582,6 +588,71 @@ function validatePathsAndSpec(
 }
 
 /**
+ * The text of an expected artifact entry: the entry's own text, or `an object`
+ * for an entry that is an object. A brief parsed from JSON can hold an object
+ * whose `toString` is not a function, and `String(entry)` throws on such an
+ * entry, so an object is named by its kind and never by its text.
+ */
+function expectedArtifactText(artifact: unknown): string {
+  return typeof artifact === 'object' && artifact !== null ? 'an object' : String(artifact);
+}
+
+/**
+ * The expected artifacts of a brief: the paths the frozen package promises to
+ * leave in the worktree. A list that is not an array, a hole in the list, an
+ * entry that is not a string and an entry that escapes the worktree or names
+ * an absolute path are refused, each with the reason the prepare gives. So is
+ * what the acceptance gate cannot read: a list or an entry over its limits, a
+ * blank entry and a reserved name. The
+ * check never throws and never answers "valid" for what it cannot read: an
+ * entry it cannot turn into text is named by its kind.
+ */
+function expectedArtifactsFault(
+  request: Pick<PrepareBriefPackageUseCaseRequest, 'expectedArtifacts'>,
+  forPreview = false,
+): { readonly reason: string; readonly entry: number | null } | null {
+  if (!Array.isArray(request.expectedArtifacts)) {
+    return { reason: 'expectedArtifacts must be an array of strings', entry: null };
+  }
+  if (request.expectedArtifacts.length > EXPECTED_ARTIFACTS_MAX_ENTRIES) {
+    return { reason: `expectedArtifacts must not hold more than ${EXPECTED_ARTIFACTS_MAX_ENTRIES} entries`, entry: null };
+  }
+  let entry = 0;
+  for (const artifact of request.expectedArtifacts) {
+    entry += 1;
+    if (typeof artifact === 'string' && artifact.length > EXPECTED_ARTIFACT_MAX_CHARS) {
+      return { reason: `an expectedArtifacts entry must not be longer than ${EXPECTED_ARTIFACT_MAX_CHARS} characters`, entry };
+    }
+    const refusedReason = validateWorktreeRelativePath(artifact);
+    if (refusedReason !== null) {
+      const reason = forPreview
+        ? 'an expected artifact path is invalid'
+        : `expectedArtifacts entry is not a valid worktree-relative path: ${expectedArtifactText(artifact)}`;
+      return { reason, entry };
+    }
+    if (artifact.trim() === '' || RESERVED_PATH_LIST_ENTRIES.includes(artifact)) {
+      return { reason: 'an expectedArtifacts entry must not be blank or a reserved name', entry };
+    }
+  }
+  return null;
+}
+
+/**
+ * Where the list of expected artifacts is refused for exactly this reason: fixed words and the number of the entry,
+ * never its text. Null when the reason is about something else.
+ */
+export function expectedArtifactsRefusalPlace(
+  request: Pick<PrepareBriefPackageUseCaseRequest, 'expectedArtifacts'>,
+  reason: string,
+): string | null {
+  const fault = expectedArtifactsFault(request);
+  if (fault === null || fault.reason !== reason) {
+    return null;
+  }
+  return fault.entry === null ? 'expectedArtifacts' : `expectedArtifacts, entry ${fault.entry}`;
+}
+
+/**
  * The worktree path names where the frozen package lands. It is required and
  * never defaulted to the process's current directory; the request wins over
  * the composition root, and both must be a non-empty absolute path that is
@@ -604,18 +675,9 @@ function validatePlacement(
       reason: 'worktreePath must be an absolute path that is not the filesystem root',
     };
   }
-  if (!Array.isArray(request.expectedArtifacts)) {
-    return { reason: 'expectedArtifacts must be an array of strings' };
-  }
-  for (const artifact of request.expectedArtifacts) {
-    const refusedReason = validateWorktreeRelativePath(artifact);
-    if (refusedReason !== null) {
-      return {
-        reason: forPreview
-          ? 'an expected artifact path is invalid'
-          : `expectedArtifacts entry is not a valid worktree-relative path: ${String(artifact)}`,
-      };
-    }
+  const artifactsFault = expectedArtifactsFault(request, forPreview);
+  if (artifactsFault !== null) {
+    return { reason: artifactsFault.reason };
   }
   return { worktreePath };
 }
@@ -693,17 +755,18 @@ function validateReviewerAndPlan(
  * worktree, no file read, no authoring call — run before a start reserves
  * capacity. It replays, in `build`'s order, `validateBriefFields` (without
  * the `baseCommit` requirement: the worktree's tip is unknown before the
- * reservation), `validateFrozenInputs`, `validatePathsAndSpec` and
- * `validateReviewerAndPlan`; `validatePlacement` (`worktreePath`,
- * `expectedArtifacts`) is skipped because the start supplies the worktree
- * path from its reservation. The reasons are byte-identical to the ones
- * `prepareBriefPackage` returns for the same request, so a start refusal
- * reads exactly like the brief refusal it would have become.
+ * reservation), `validateFrozenInputs`, `validatePathsAndSpec`, the expected
+ * artifacts of the request and `validateReviewerAndPlan`; only the
+ * `worktreePath` part of `validatePlacement` is left out, because the start
+ * supplies the worktree path from its reservation. The reasons are
+ * byte-identical to the ones `prepareBriefPackage` returns for the same
+ * request, so a start refusal reads exactly like the brief refusal it would
+ * have become.
  *
  * Pure: no I/O, no port calls, no mutation of the request. Cost bound: one
  * pass over a bounded set of own properties per check (field list, prefix
- * array, decision and reference arrays), each string comparison length-
- * bounded by the same constants prepare uses; `AcceptanceSpec.create`,
+ * array, artifact list, decision and reference arrays), each string comparison
+ * length-bounded by the same constants prepare uses; `AcceptanceSpec.create`,
  * `SeatPlan.create` and `snapshotPlainDataRecord` read own descriptors only
  * and never invoke getters. A request that is not a non-null, non-array
  * object is refused (`request must be an object`), as is `null`,
@@ -737,11 +800,94 @@ export function validateStaticBriefRequest(
       ...(pathsCheck.reasonClass !== undefined ? { reasonClass: pathsCheck.reasonClass } : {}),
     };
   }
+  // The expected artifacts belong to the brief, not to the reservation, so
+  // they are judged here as well: `build` judges them in the same place, and
+  // a brief with two faults gets the same reason from both.
+  const artifactsFault = expectedArtifactsFault(request);
+  if (artifactsFault !== null) {
+    return { ok: false, reason: artifactsFault.reason };
+  }
   const reviewerCheck = validateReviewerAndPlan(request);
   if ('reason' in reviewerCheck) {
     return { ok: false, reason: reviewerCheck.reason };
   }
+  // The attempt, the base commit and the drawn seat are not known yet, so they are left out of the measure: it is a
+  // little below the real size and never refuses what the prepare takes. The prepare measures the exact text.
+  const manifest = {
+    ...frozenManifestOf(request, {
+      attemptId: '',
+      plan: reviewerCheck.plan,
+      allowedPathPrefixes: pathsCheck.allowedPathPrefixes,
+      acceptanceSpec: pathsCheck.acceptanceSpec,
+      limits: frozenCheck.limits,
+    }),
+    baseCommit: '',
+    modelAssignment: undefined,
+  };
+  if (manifestTooLarge(JSON.stringify(manifest, null, 2))) {
+    return { ok: false, reason: MANIFEST_TOO_LARGE };
+  }
   return { ok: true };
+}
+
+const MANIFEST_TOO_LARGE = `the frozen manifest of this brief must be at most ${BRIEF_PACKAGE_MAX_MANIFEST_BYTES} bytes`;
+
+/** Measured as the review of a frozen brief measures it: the encoded bytes of the stored text. */
+function manifestTooLarge(manifestJson: string): boolean {
+  return new TextEncoder().encode(manifestJson).byteLength > BRIEF_PACKAGE_MAX_MANIFEST_BYTES;
+}
+
+function selectedKnowledgeVersionsOf(request: PrepareBriefPackageUseCaseRequest): readonly SelectedKnowledgeVersion[] {
+  return (request.contextDecisions ?? [])
+    .filter((decision) => decision.accepted)
+    .map((decision) => ({ knowledgeEntryId: decision.knowledgeEntryId, version: decision.version }));
+}
+
+/** The manifest a validated request freezes. The bounds come from the limits, which own a sorted copy of them. */
+function frozenManifestOf(
+  request: PrepareBriefPackageUseCaseRequest,
+  parts: {
+    readonly attemptId: string;
+    readonly plan: SeatPlan | undefined;
+    readonly allowedPathPrefixes: readonly string[];
+    readonly acceptanceSpec: AcceptanceSpec;
+    readonly limits: ExecutionLimits;
+  },
+): Record<string, unknown> {
+  return {
+    schemaVersion: BRIEF_PACKAGE_SCHEMA_VERSION,
+    attemptId: parts.attemptId,
+    workOrderId: request.workOrderId,
+    projectId: request.projectId,
+    taskId: request.taskId,
+    laneId: request.laneId,
+    repository: request.repository,
+    baseCommit: request.baseCommit,
+    policyRevision: request.policyRevision,
+    modelAssignment: request.modelAssignment,
+    ...(parts.plan !== undefined ? { seatPlan: parts.plan.toJSON() } : {}),
+    independentReviewer: request.independentReviewer,
+    ownedPaths: request.ownedPaths,
+    allowedPathPrefixes: parts.allowedPathPrefixes,
+    permissions: request.permissions,
+    acceptanceChecks: request.acceptanceChecks,
+    acceptanceSpec: parts.acceptanceSpec.toJSON(),
+    stepLimit: request.stepLimit,
+    timeLimitSeconds: request.timeLimitSeconds,
+    resourceBounds: parts.limits.getResourceBounds(),
+    expectedArtifacts: request.expectedArtifacts,
+    ownerDecisionReferences: request.ownerDecisionReferences,
+    ...(request.prNotes !== undefined
+      ? {
+          prNotes: {
+            hardToUndo: request.prNotes.hardToUndo,
+            assumptions: request.prNotes.assumptions,
+            challengeThis: request.prNotes.challengeThis,
+          },
+        }
+      : {}),
+    selectedKnowledgeVersions: selectedKnowledgeVersionsOf(request),
+  };
 }
 
 /** Everything a prepare would write or freeze, or the reason it would refuse. */
@@ -929,49 +1075,19 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
     }
 
     const decisions = request.contextDecisions ?? [];
-    const selectedKnowledgeVersions: readonly SelectedKnowledgeVersion[] = decisions
-      .filter((decision) => decision.accepted)
-      .map((decision) => ({ knowledgeEntryId: decision.knowledgeEntryId, version: decision.version }));
+    const selectedKnowledgeVersions = selectedKnowledgeVersionsOf(request);
 
-    // The bounds were validated and sorted before any outbound call; the
-    // limits instance owns its own copy, so the manifest reads from it.
-    const sortedResourceBounds: Readonly<Record<string, string>> = frozenCheck.limits.getResourceBounds();
-
-    const manifestObject: Record<string, unknown> = {
-        schemaVersion: BRIEF_PACKAGE_SCHEMA_VERSION,
-        attemptId,
-        workOrderId: request.workOrderId,
-        projectId: request.projectId,
-        taskId: request.taskId,
-        laneId: request.laneId,
-        repository: request.repository,
-        baseCommit: request.baseCommit,
-        policyRevision: request.policyRevision,
-        modelAssignment: request.modelAssignment,
-        ...(reviewerCheck.plan !== undefined ? { seatPlan: reviewerCheck.plan.toJSON() } : {}),
-        independentReviewer: request.independentReviewer,
-        ownedPaths: request.ownedPaths,
-        allowedPathPrefixes: pathsCheck.allowedPathPrefixes,
-        permissions: request.permissions,
-        acceptanceChecks: request.acceptanceChecks,
-        acceptanceSpec: pathsCheck.acceptanceSpec.toJSON(),
-        stepLimit: request.stepLimit,
-        timeLimitSeconds: request.timeLimitSeconds,
-        resourceBounds: sortedResourceBounds,
-        expectedArtifacts: request.expectedArtifacts,
-        ownerDecisionReferences: request.ownerDecisionReferences,
-        ...(request.prNotes !== undefined
-          ? {
-              prNotes: {
-                hardToUndo: request.prNotes.hardToUndo,
-                assumptions: request.prNotes.assumptions,
-                challengeThis: request.prNotes.challengeThis,
-              },
-            }
-          : {}),
-        selectedKnowledgeVersions,
-    };
+    const manifestObject = frozenManifestOf(request, {
+      attemptId,
+      plan: reviewerCheck.plan,
+      allowedPathPrefixes: pathsCheck.allowedPathPrefixes,
+      acceptanceSpec: pathsCheck.acceptanceSpec,
+      limits: frozenCheck.limits,
+    });
     const manifestJson = JSON.stringify({ ...manifestObject, ...instructed.manifestFields }, null, 2);
+    if (manifestTooLarge(manifestJson)) {
+      return { reason: MANIFEST_TOO_LARGE };
+    }
 
     const briefContent = instructed.proseMarkdown + '\n' + manifestJson;
     const briefDigest = deps.computeDigest
