@@ -98,7 +98,11 @@ const fullV2File = {
           filesystemScope: 'scoped-worktree',
         },
         maxLanes: 3,
-        gateSlot: { path: '/usr/local/bin/gate-slot', slots: 2 },
+        gateSlot: {
+          path: '/usr/local/bin/gate-slot',
+          slots: 2,
+          cacheRoot: '/srv/fleet/cache/here',
+        },
       },
     },
     sshfull: {
@@ -125,7 +129,11 @@ const fullV2File = {
           filesystemScope: 'scoped-worktree',
         },
         maxLanes: 2,
-        gateSlot: { path: '/usr/local/bin/gate-slot', slots: 2 },
+        gateSlot: {
+          path: '/usr/local/bin/gate-slot',
+          slots: 2,
+          cacheRoot: '/srv/fleet/cache/remote',
+        },
         optional: true,
         rank: 100,
         availability: 'available',
@@ -150,7 +158,11 @@ const fullV2File = {
           filesystemScope: 'scoped-worktree',
         },
         maxLanes: 2,
-        gateSlot: { path: '/usr/local/bin/gate-slot', slots: 2 },
+        gateSlot: {
+          path: '/usr/local/bin/gate-slot',
+          slots: 2,
+          cacheRoot: '/srv/fleet/cache/agy-full',
+        },
         optional: true,
         rank: 250,
         availability: 'draining',

@@ -6,8 +6,9 @@ import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 
+import { CLONE_GIT_CONFIG_PINS } from '../GitClonePinning.helper.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import { decodeNestedCommitsOutput, readNestedCommits } from '../NestedCommits.helper.js';
 
@@ -119,6 +120,93 @@ const empty = (worktree: string): Promise<string> => repository(worktree, 'neste
 
 // Each test starts many git processes, which a busy host answers slowly.
 describe('readNestedCommits', { timeout: 120_000 }, () => {
+  it('answers unknown for an empty or relative worktree path and runs nothing', async () => {
+    const root = await scratch();
+    await repository(root);
+    const relative = path.relative(process.cwd(), root);
+    expect(path.posix.isAbsolute(relative)).toBe(false);
+
+    let calls = 0;
+    const counting: CommandExecutorPort = {
+      run: (argv, options) => {
+        calls += 1;
+        return executor.run(argv, options);
+      },
+    };
+    expect(await readNestedCommits(counting, '')).toBe('unknown');
+    expect(await readNestedCommits(counting, relative)).toBe('unknown');
+    expect(calls).toBe(0);
+  });
+
+  it('answers unknown for a HEAD on a remote-tracking reference, with and without a commit of its own', async () => {
+    const onRemote = async (repo: string): Promise<void> => {
+      await git(repo, ['symbolic-ref', 'HEAD', 'refs/remotes/origin/main']);
+    };
+    expect(await answerFor(cloned, onRemote)).toBe('unknown');
+    expect(
+      await answerFor(cloned, async (repo) => {
+        await onRemote(repo);
+        await commit(repo);
+      }),
+    ).toBe('unknown');
+  });
+
+  it('answers unknown for a local branch that is a symbolic reference, with and without a commit of its own', async () => {
+    // A commit on a symbolic local branch moves the reference it names, so it
+    // can look published even though it is new.
+    // A clean clone with ordinary branches holds no commit of its own.
+    expect(await answerFor(cloned)).toBe('none');
+    const viaRemote = async (repo: string): Promise<void> => {
+      await git(repo, ['symbolic-ref', 'refs/heads/side', 'refs/remotes/origin/main']);
+      await git(repo, ['checkout', '-q', 'side']);
+      await commit(repo);
+      await git(repo, ['checkout', '-q', 'main']);
+    };
+    expect(
+      await answerFor(cloned, async (repo) => {
+        await viaRemote(repo);
+        expect(await git(repo, ['log', '--format=%H', 'side', '--not', '--remotes'])).toBe('');
+      }),
+    ).toBe('unknown');
+
+    const viaChain = async (repo: string): Promise<void> => {
+      await git(repo, ['symbolic-ref', 'refs/heads/other', 'refs/remotes/origin/main']);
+      await git(repo, ['symbolic-ref', 'refs/heads/side', 'refs/heads/other']);
+      await git(repo, ['checkout', '-q', 'side']);
+      await commit(repo);
+      await git(repo, ['checkout', '-q', 'main']);
+    };
+    expect(
+      await answerFor(cloned, async (repo) => {
+        await viaChain(repo);
+        expect(await git(repo, ['log', '--format=%H', 'side', '--not', '--remotes'])).toBe('');
+      }),
+    ).toBe('unknown');
+
+    // A symbolic local branch with no commit of its own.
+    expect(
+      await answerFor(cloned, async (repo) => {
+        await git(repo, ['symbolic-ref', 'refs/heads/side', 'refs/heads/main']);
+      }),
+    ).toBe('unknown');
+
+    // The checked-out branch itself is symbolic, and HEAD follows the chain.
+    expect(
+      await answerFor(cloned, async (repo) => {
+        await git(repo, ['symbolic-ref', 'refs/heads/main', 'refs/remotes/origin/main']);
+        await commit(repo);
+      }),
+    ).toBe('unknown');
+  });
+
+  it('finds nothing in a clean clone with a detached HEAD', async () => {
+    expect(
+      await answerFor(cloned, async (repo) => {
+        await git(repo, ['checkout', '-q', '--detach']);
+      }),
+    ).toBe('none');
+  });
+
   it('finds a commit that is on no remote branch or tag', async () => {
     // A repository of its own, and a clone with a commit on its branch.
     expect(await answerFor((root) => repository(root))).toBe('present');
@@ -341,8 +429,8 @@ describe('readNestedCommits', { timeout: 120_000 }, () => {
     expect(await readNestedCommits(host({ stdout: 'unread\n' }), root)).toBe('unknown');
   });
 
-  it.each(['.git', '.git/refs/heads', '.git/packed-refs', '.'])(
-    'answers unknown when %s of a clean clone cannot be read',
+  it.skipIf(process.getuid?.() === 0).each(['.git', '.git/refs/heads', '.git/packed-refs', '.'])(
+    'answers unknown when %s of a clean clone cannot be read (skipped for root: root reads every folder)',
     async (name) => {
       const root = await scratch();
       const clone = await cloned(root);
@@ -358,7 +446,7 @@ describe('readNestedCommits', { timeout: 120_000 }, () => {
     },
   );
 
-  it('runs nothing that the settings of the nested repository name', async () => {
+  it('starts none of the programs the settings of a nested repository name', async () => {
     const root = await scratch();
     const clone = await cloned(root);
     const ran = path.join(await scratch(), 'ran');
@@ -374,6 +462,66 @@ describe('readNestedCommits', { timeout: 120_000 }, () => {
     await git(clone, ['config', 'core.hooksPath', clone]);
     expect(await readNestedCommits(executor, root)).toBe('none');
     await expect(fs.access(ran)).rejects.toThrow();
+  });
+
+  it('passes the pinned settings to every git command of the probe', async () => {
+    const root = await scratch();
+    const clone = await cloned(root);
+    await commit(clone);
+    const bin = path.join(await scratch(), 'bin');
+    const calls = path.join(await scratch(), 'git-calls');
+    await fs.mkdir(bin);
+    await fs.writeFile(calls, '');
+    await fs.writeFile(
+      path.join(bin, 'git'),
+      '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$FLEET_NESTED_TEST_CALLS"\nPATH="$FLEET_NESTED_TEST_PATH"\nexport PATH\nexec git "$@"\n',
+      { mode: 0o755 },
+    );
+
+    const originalPath = process.env['PATH'] ?? '';
+    let argv: readonly string[] | undefined;
+    const recording: CommandExecutorPort = {
+      run: (command, options) => {
+        argv = command;
+        return executor.run(command, {
+          ...options,
+          env: {
+            PATH: `${bin}${path.delimiter}${originalPath}`,
+            FLEET_NESTED_TEST_PATH: originalPath,
+            FLEET_NESTED_TEST_CALLS: calls,
+          },
+        });
+      },
+    };
+    expect(await readNestedCommits(recording, root)).toBe('present');
+    expect(argv).toBeDefined();
+    const gitIndex = argv?.lastIndexOf('git') ?? -1;
+    expect(gitIndex).toBeGreaterThan(0);
+    // The shared pins come from their one list, whose own test spells them out; the settings of the probe are text here.
+    const pinned = [
+      '--no-optional-locks',
+      ...CLONE_GIT_CONFIG_PINS,
+      '-c', 'protocol.allow=never',
+      '-c', 'core.commitGraph=false',
+      '-c', 'core.multiPackIndex=false',
+    ];
+    expect(argv?.slice(gitIndex + 1)).toEqual(pinned);
+
+    const prefix = `${pinned.join(' ')} --git-dir=`;
+    const lines = (await fs.readFile(calls, 'utf8')).trimEnd().split('\n');
+    expect(lines.length).toBe(7);
+    expect(lines.map((line) => {
+      expect(line.startsWith(prefix)).toBe(true);
+      return /^\S+ (\S+)/.exec(line.slice(prefix.length))?.[1];
+    })).toEqual([
+      'count-objects',
+      'for-each-ref',
+      'symbolic-ref',
+      'rev-parse',
+      'cat-file',
+      'rev-list',
+      'rev-list',
+    ]);
   });
 
   it('reads the repository itself whatever the environment of the caller names', async () => {
@@ -467,6 +615,18 @@ describe('readNestedCommits', { timeout: 120_000 }, () => {
 
     expect(await readNestedCommits(countingExecutor, root)).toBe('unknown');
     expect(await fs.readFile(calls, 'utf8')).toBe('');
+  });
+
+  it('refuses valid output over the byte limit before it is split', () => {
+    // Valid words over 64 KiB would also exceed the repository cap, so the
+    // answer alone cannot show that the byte check came first.
+    const split = vi.spyOn(String.prototype, 'split');
+    try {
+      expect(decodeNestedCommitsOutput('own\n'.repeat(20_000))).toBe('unknown');
+      expect(split).not.toHaveBeenCalled();
+    } finally {
+      split.mockRestore();
+    }
   });
 
   it('answers unknown for output outside the two words or over the limit', async () => {

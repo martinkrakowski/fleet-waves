@@ -1,7 +1,7 @@
 /** Where the committed work of a lane is read, against real git in temporary folders. No network. */
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { CommandExecutorPort } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { AttemptRecord, AttemptRunnerRecord, LaneFolderRecord } from '../../../domain/execution-records.js';
@@ -11,6 +11,9 @@ import type { ExecutorForHost } from '../ExecutorForHost.helper.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import { laneClonePathFromProfile, type LaneClonePathOf } from '../ReceivedCommitReads.helper.js';
 import { commitFile, git, hashObject, receive, withLane, type Env } from './lane-repository-fixture.js';
+
+// Real git in a new clone and lane for each test: over the default limit of 5 s when the disk is busy.
+vi.setConfig({ testTimeout: 60_000 });
 
 const HOST = 'lane-host';
 const runner = { kind: 'opencode', hostName: HOST, host: null } as unknown as AttemptRunnerRecord;

@@ -6,6 +6,7 @@ import {
   parseReleaseGrantCoordinates,
   releaseGrantDigestPayload,
 } from './coordination-records.js';
+import { watchedArray } from './__tests__/watched-array.fixtures.js';
 
 const SCOPE = 'release:install';
 const PROJECT = 'proj-1';
@@ -70,10 +71,10 @@ describe('parseReleaseGrantCoordinates (RR1 hostile inputs)', () => {
   it(`refuses an enormous-length sparse array in O(1) without traversal (cap ${MAX_RELEASE_ROOT_LENGTH})`, () => {
     const enormous: unknown[] = [];
     Object.defineProperty(enormous, 'length', { value: 2 ** 32 - 1 });
-    const startedAt = Date.now();
-    const result = parseReleaseGrantCoordinates(enormous);
-    expect(result).toEqual({ ok: false, code: 'release-grant-not-object' });
-    expect(Date.now() - startedAt).toBeLessThan(1000);
+    const { array, traversals } = watchedArray(enormous);
+    expect(parseReleaseGrantCoordinates(array)).toEqual({ ok: false, code: 'release-grant-not-object' });
+    expect(traversals).toEqual([]);
+    expect(parseReleaseGrantCoordinates(enormous)).toEqual({ ok: false, code: 'release-grant-not-object' });
   });
 
   it('refuses a getter on the root without ever running it', () => {

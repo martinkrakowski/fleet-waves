@@ -89,9 +89,11 @@ describe('release canary API start', () => {
     rmSync(join(paths.runDir, 'state'), { recursive: true });
     rmSync(join(paths.runDir, 'gh-config'), { recursive: true });
     const slow = makeFake({ neverReady: true });
-    const started = Date.now();
     expect(await open(slow)).toEqual({ ok: false, reason: 'not-ready', cleanup: 'done', step: null });
-    expect(Date.now() - started).toBeLessThan(2000);
+    // One question per pause, and a pause of `pollMs` takes at least a millisecond less than that: a slow machine
+    // asks less often, never more often.
+    expect(slow.urls.length).toBeGreaterThan(0);
+    expect(slow.urls.length).toBeLessThanOrEqual(TIMING.readyMs / (TIMING.pollMs - 1) + 1);
     expect(slow.signals).toEqual(['SIGTERM']);
     expect(existsSync(tokenPath())).toBe(false);
     expect(existsSync(loginPath())).toBe(false);

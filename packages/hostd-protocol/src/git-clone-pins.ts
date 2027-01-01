@@ -9,6 +9,12 @@ export const CLONE_GIT_CONFIG_PINS = [
   '-c', 'core.hooksPath=/dev/null',
   '-c', 'core.fsmonitor=false',
   '-c', 'core.sshCommand=ssh',
+  // A folder that only looks like a repository is not read as one; git reads
+  // this setting from the command line, never from a repository.
+  '-c', 'safe.bareRepository=explicit',
+  // `log`, `show` and `reflog show` give the fields asked for and start no
+  // signature program, whatever the repository's own display setting says.
+  '-c', 'log.showSignature=false',
 ] as const;
 
 /** Environment of the local calls: config, rev-parse, cat-file, status, worktree. */

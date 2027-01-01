@@ -56,12 +56,16 @@ export type PreparePullRequestFeedbackFixResult =
       readonly key: string;
       readonly fixAttemptId: string;
       readonly findingCount: number;
+      /** Present only above 0: unresolved threads left out because their author has no role. */
+      readonly leftOutCount?: number;
     }
   | {
       readonly outcome: 'already-prepared';
       readonly key: string;
       readonly fixAttemptId: string;
       readonly findingCount: number;
+      /** Present only above 0: unresolved threads left out because their author has no role. */
+      readonly leftOutCount?: number;
     }
   | {
       readonly outcome: 'refused';

@@ -23,6 +23,7 @@ import { renderAutoMergeStatus, summariseAutoMerge } from '../policy/auto-merge.
 
 import { checkGhAuthNonInteractive, checkGhPrChecksJson } from './gh-binary.js';
 import { NO_GATE_TOOLCHAIN_PROBE, gateToolchainVerdict } from './gate-toolchain.js';
+import { gateSandboxVersionsVerdict } from './gate-sandbox-versions.js';
 import type { DoctorLine, DoctorStatus } from './types.js';
 import type { DoctorProbes, DiskQuotaUsage } from './probes.js';
 
@@ -701,6 +702,23 @@ async function gateToolchainLine(
   return line('host', name, 'gate-toolchain', status, detail);
 }
 
+/** Own data descriptor of the optional sandbox probe, if usable. */
+function sandboxProbeDescriptor(probes: DoctorProbes): PropertyDescriptor | undefined {
+  try {
+    const d = Object.getOwnPropertyDescriptor(probes, 'gateSandboxVersions');
+    return d !== undefined && 'value' in d && typeof d.value === 'function' ? d : undefined;
+  } catch { return undefined; }
+}
+async function gateSandboxVersionsLine(
+  name: string, host: HostModel, probeHost: string, probes: DoctorProbes,
+): Promise<DoctorLine | undefined> {
+  const descriptor = sandboxProbeDescriptor(probes);
+  if (!host.roles.includes('lane-runner') || descriptor === undefined) return undefined;
+  const raw: unknown = await safely(async () =>
+    await (descriptor.value as (host: string) => Promise<unknown>).call(probes, probeHost));
+  const [status, detail] = gateSandboxVersionsVerdict(raw);
+  return line('host', name, 'gate-sandbox-versions', status, detail);
+}
 /** Detail of every unprobed line of a host whose login shell failed the canary. */
 const NOT_PROBED_DETAIL = 'not probed: login shell failed the canary';
 
@@ -820,7 +838,7 @@ function runnerConfigLines(name: string, host: HostModel): DoctorLine[] {
  * probed host reports them: every remote check UNKNOWN and unprobed, the
  * runner configuration lines unchanged.
  */
-function skippedHostLines(name: string, host: HostModel): DoctorLine[] {
+function skippedHostLines(name: string, host: HostModel, probes: DoctorProbes): DoctorLine[] {
   const skipped = (check: string): DoctorLine =>
     line('host', name, check, 'UNKNOWN', NOT_PROBED_DETAIL);
   const checks: string[] = [
@@ -842,6 +860,7 @@ function skippedHostLines(name: string, host: HostModel): DoctorLine[] {
   if (host.transport === 'ssh' && host.roles.includes('lane-runner') && host.worktreeRoot !== undefined) {
     lines.push(skipped('gate-toolchain'));
   }
+  if (host.roles.includes('lane-runner') && sandboxProbeDescriptor(probes) !== undefined) lines.push(skipped('gate-sandbox-versions'));
   return lines;
 }
 
@@ -954,7 +973,7 @@ async function singleHostLines(
     const [status, detail] = loginShellVerdict(shell, probeHost);
     lines.push(line('host', name, 'login-shell', status, detail));
     if (shell === 'mangled') {
-      return [...lines, ...skippedHostLines(name, host)];
+      return [...lines, ...skippedHostLines(name, host, probes)];
     }
   }
 
@@ -974,6 +993,8 @@ async function singleHostLines(
   if (gateToolchain !== undefined) {
     lines.push(gateToolchain);
   }
+  const sandboxVersions = await gateSandboxVersionsLine(name, host, probeHost, probes);
+  if (sandboxVersions !== undefined) lines.push(sandboxVersions);
   return lines;
 }
 
@@ -1814,5 +1835,5 @@ export async function pinnedBuildLines(probes: DoctorProbes): Promise<DoctorLine
  * belongs to the CLI, not the engine).
  */
 export function doctorExitCode(lines: readonly DoctorLine[]): 0 | 1 {
-  return lines.every((doctorLine) => doctorLine.status === 'PASS') ? 0 : 1;
+  return lines.filter((l) => l.check !== 'gate-sandbox-versions').every((l) => l.status === 'PASS') ? 0 : 1;
 }

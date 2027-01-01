@@ -412,11 +412,12 @@ function derivedEntryId(entryId: string): string {
 /**
  * Assert that `withFileLock(lockPath, cb, { timeoutMs: 50 })` refuses the held
  * lock: it rejects with `FileLockTimeoutError` naming the holder pid and the
- * lock's age in its message and fields, never runs the callback, and costs no
- * more than the 50 ms budget (bounded: at most a handful of 25 ms polls).
+ * lock's age in its message and fields, never runs the callback, and waits no
+ * longer than the 50 ms budget. The wait is the sum of the pauses it asks for,
+ * so a slow machine cannot lengthen it; the default budget would ask for 10 s.
  */
 async function expectLockTimeoutRefusal(lockPath: string, holderPid: number): Promise<void> {
-  const started = Date.now();
+  const timers = vi.spyOn(globalThis, 'setTimeout');
   let callbackRan = false;
   let rejection: unknown = null;
   try {
@@ -431,6 +432,8 @@ async function expectLockTimeoutRefusal(lockPath: string, holderPid: number): Pr
   } catch (error) {
     rejection = error;
   }
+  const waitedMs = timers.mock.calls.reduce((sum, [, ms]) => sum + (ms ?? 0), 0);
+  timers.mockRestore();
   expect(rejection).toBeInstanceOf(FileLockTimeoutError);
   const lockError = rejection as FileLockTimeoutError;
   expect(lockError.lockPath).toBe(lockPath);
@@ -440,7 +443,8 @@ async function expectLockTimeoutRefusal(lockPath: string, holderPid: number): Pr
   expect(String(lockError.message)).toContain(String(holderPid));
   expect(String(lockError.message)).toContain('ms');
   expect(callbackRan).toBe(false);
-  expect(Date.now() - started).toBeLessThan(2_000);
+  // A timer may end a millisecond early, which asks for that millisecond again.
+  expect(waitedMs).toBeLessThanOrEqual(100);
 }
 
 /**

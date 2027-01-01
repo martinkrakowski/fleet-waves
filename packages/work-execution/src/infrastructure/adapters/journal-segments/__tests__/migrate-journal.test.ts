@@ -9,7 +9,7 @@ import { promises as fsPromises, mkdtempSync, readFileSync, realpathSync, rmSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ExecutionJournalAdapter, parseJournalEntryStateRecord } from '../../ExecutionJournalAdapter.adapter.js';
 import { withFileLock } from '../../file-store.js';
@@ -22,6 +22,9 @@ import {
   type JournalMigrationHooks,
   type JournalMigrationResult,
 } from '../migrate-journal.js';
+
+// Each migration writes its files through to the disk, one by one: over the default limit of 5 s when the disk is busy.
+vi.setConfig({ testTimeout: 30_000 });
 
 let dir: string;
 

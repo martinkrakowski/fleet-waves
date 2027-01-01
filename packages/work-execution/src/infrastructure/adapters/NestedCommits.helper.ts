@@ -18,6 +18,8 @@
  * branch that is recorded here but no longer exists on the remote.
  */
 
+import * as path from 'node:path';
+
 import {
   AS_RECORDED_GIT_ENV_VARS,
   CLONE_GIT_CONFIG_PINS,
@@ -77,6 +79,10 @@ search \( -exec sh -c "$reader" fleet-nested-reader {} "$@" \; -o -printf 'unrea
  * HEAD that git complains about. Messages of git are read together with its
  * output, because git only warns about a broken reference and exits with 0.
  *
+ * A HEAD must name a branch, or be detached: a symbolic reference outside
+ * `refs/heads/` is a doubt because a local commit on it can look published.
+ * A local branch that is itself a symbolic reference is also a doubt because a commit made on it moves the reference it names.
+ *
  * A HEAD without a commit is accepted only in a repository that holds nothing:
  * no object, no reference, no reflog.
  *
@@ -100,10 +106,17 @@ counts=$("$@" --git-dir="$d" count-objects -v 2>&1) || exit 1
 case "$counts" in "count: "*) ;; *) exit 1 ;; esac
 refs=$("$@" --git-dir="$d" for-each-ref --format='%(refname) %(symref)' 2>/dev/null) || exit 1
 printf '%s\n' "$refs" | awk '
+  $1 ~ /^refs\/heads\// && NF > 1 { exit 1 }
   $1 ~ /^refs\/remotes\// && NF > 1 && $2 !~ /^refs\/remotes\// { exit 1 }
 ' || exit 1
+status=0
+ref=$("$@" --git-dir="$d" symbolic-ref -q HEAD 2>&1) || status=$?
+case "$status:$ref" in
+  0:refs/heads/?*) ;;
+  1:) ;;
+  *) exit 1 ;;
+esac
 if ! "$@" --git-dir="$d" rev-parse --verify -q 'HEAD^{commit}' >/dev/null 2>&1; then
-  ref=$("$@" --git-dir="$d" symbolic-ref -q HEAD 2>&1) || exit 1
   case "$ref" in refs/heads/?*) ;; *) exit 1 ;; esac
   case "$counts" in "count: 0$nl"*"$nl"in-pack:\ 0"$nl"packs:\ 0"$nl"*) ;; *) exit 1 ;; esac
   [ ! -e "$d/logs" ] && [ ! -e "$d/packed-refs" ] || exit 1
@@ -208,12 +221,18 @@ export function decodeNestedCommitsOutput(raw: string): NestedCommitsAnswer {
  * Whether a nested repository of the worktree holds a commit that exists
  * nowhere else: `present`, `none` when it is proven that there is none, or
  * `unknown` when anything about the answer is uncertain. An uncertain answer keeps the worktree.
+ *
+ * An empty or relative path is refused before any command runs: in `sh`,
+ * `cd -P -- ""` stays where the caller was.
  */
 export async function readNestedCommits(
   executor: CommandExecutorPort,
   worktreePath: string,
   timeoutMs: number = PROBE_TIMEOUT_MS,
 ): Promise<NestedCommitsAnswer> {
+  if (!path.posix.isAbsolute(worktreePath)) {
+    return 'unknown';
+  }
   try {
     const run = await executor.run(nestedCommitsProbeArgv(worktreePath), {
       timeoutMs,
