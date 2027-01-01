@@ -36,10 +36,12 @@ describe('turboCacheCount', () => {
       git(['config', 'user.name', 'test']);
       git(['add', '-A']);
       git(['commit', '-qm', 'fixture']);
+      // Nothing is inherited but the path: these tests run under turbo themselves, and a setting of that run, such
+      // as TURBO_FORCE, would reach the turbo here and keep it from reading its cache.
       const run = (): string =>
         execFileSync(TURBO_BIN, ['run', 'build'], {
           cwd: repo,
-          env: { ...process.env, TURBO_TELEMETRY_DISABLED: '1', TURBO_CACHE_DIR: cacheDir },
+          env: { PATH: process.env['PATH'], HOME: fixture, TURBO_TELEMETRY_DISABLED: '1', TURBO_CACHE_DIR: cacheDir },
         }).toString();
       expect(turboCacheCount(run())).toEqual({ cached: 0, total: 1 });
       expect(turboCacheCount(run())).toEqual({ cached: 1, total: 1 });
