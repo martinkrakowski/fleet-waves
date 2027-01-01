@@ -253,8 +253,6 @@ const fullV2File = {
       maxDiffFiles: 30,
       gateSequence: true,
       detachedReviews: true,
-      detachedReviewMaxTotal: 10,
-      detachedReviewMaxPerSeat: 6,
       reviewQueueCap: true,
       ciRerunFailedOnce: true,
       salvageResume: true,

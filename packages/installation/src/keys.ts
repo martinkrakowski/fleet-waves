@@ -443,8 +443,6 @@ export const CONDUCTOR_KEYS: readonly string[] = freezeKeys<ConductorPolicy>()([
   'maxDiffFiles',
   'gateSequence',
   'detachedReviews',
-  'detachedReviewMaxTotal',
-  'detachedReviewMaxPerSeat',
   'reviewQueueCap',
   'ciRerunFailedOnce',
   'salvageResume',

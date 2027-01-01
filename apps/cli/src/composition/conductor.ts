@@ -251,8 +251,7 @@ export function detachedReviewWiringOf(
   env: Readonly<Record<string, string | undefined>> = process.env,
   executor: CommandExecutorPort = new LocalExecutor(),
 ): { readonly detachedReviews?: true; readonly reviewJobs?: ReviewJobPort } {
-  const policy = resolveConductorPolicy(installation?.policy);
-  if (!policy.detachedReviews || stateDir === undefined) {
+  if (!resolveConductorPolicy(installation?.policy).detachedReviews || stateDir === undefined) {
     return {};
   }
   return {
@@ -262,8 +261,6 @@ export function detachedReviewWiringOf(
       cliArgv: [process.execPath, fileURLToPath(new URL('../bin.js', import.meta.url)), '--state-dir', stateDir],
       env: reviewJobEnvironmentOf(env),
       launcherArgv: AGY_LANE_JOB_DEFAULT_LAUNCHER,
-      maxTotal: policy.detachedReviewMaxTotal,
-      maxPerSeat: policy.detachedReviewMaxPerSeat,
     }),
   };
 }

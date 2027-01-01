@@ -758,12 +758,6 @@ export const UNIT_SIZE_BOUNDS = Object.freeze({
 export const CONDUCTOR_MAX_SEAT_PARKS_BOUNDS = Object.freeze({ min: 1, max: 20 });
 export const DEFAULT_CONDUCTOR_MAX_SEAT_PARKS = 3;
 
-/** Inclusive bounds and defaults of `policy.conductor.detachedReviewMaxTotal` and `detachedReviewMaxPerSeat`. */
-export const CONDUCTOR_DETACHED_REVIEW_MAX_TOTAL_BOUNDS = Object.freeze({ min: 1, max: 24 });
-export const DEFAULT_CONDUCTOR_DETACHED_REVIEW_MAX_TOTAL = 6;
-export const CONDUCTOR_DETACHED_REVIEW_MAX_PER_SEAT_BOUNDS = Object.freeze({ min: 1, max: 12 });
-export const DEFAULT_CONDUCTOR_DETACHED_REVIEW_MAX_PER_SEAT = 2;
-
 /** Inclusive bounds and default of `policy.conductor.waitAttentionHours`. */
 export const CONDUCTOR_WAIT_ATTENTION_HOURS_BOUNDS = Object.freeze({ min: 1, max: 168 });
 export const DEFAULT_CONDUCTOR_WAIT_ATTENTION_HOURS = 24;
@@ -1568,8 +1562,6 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     maxDiffFiles: DEFAULT_CONDUCTOR_MAX_DIFF_FILES,
     gateSequence: false,
     detachedReviews: false,
-    detachedReviewMaxTotal: DEFAULT_CONDUCTOR_DETACHED_REVIEW_MAX_TOTAL,
-    detachedReviewMaxPerSeat: DEFAULT_CONDUCTOR_DETACHED_REVIEW_MAX_PER_SEAT,
     reviewQueueCap: false,
     ciRerunFailedOnce: false,
     salvageResume: false,
@@ -1702,20 +1694,6 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
   if (Object.hasOwn(block, 'detachedReviews') && typeof detachedReviews !== 'boolean') {
     return freshDefaultConductorPolicy();
   }
-  const detachedReviewMaxTotal = readBoundedInteger(
-    readOwnDataProperty(block, 'detachedReviewMaxTotal'),
-    CONDUCTOR_DETACHED_REVIEW_MAX_TOTAL_BOUNDS,
-  );
-  if (Object.hasOwn(block, 'detachedReviewMaxTotal') && detachedReviewMaxTotal === undefined) {
-    return freshDefaultConductorPolicy();
-  }
-  const detachedReviewMaxPerSeat = readBoundedInteger(
-    readOwnDataProperty(block, 'detachedReviewMaxPerSeat'),
-    CONDUCTOR_DETACHED_REVIEW_MAX_PER_SEAT_BOUNDS,
-  );
-  if (Object.hasOwn(block, 'detachedReviewMaxPerSeat') && detachedReviewMaxPerSeat === undefined) {
-    return freshDefaultConductorPolicy();
-  }
   const reviewQueueCap = readOwnDataProperty(block, 'reviewQueueCap');
   if (Object.hasOwn(block, 'reviewQueueCap') && typeof reviewQueueCap !== 'boolean') {
     return freshDefaultConductorPolicy();
@@ -1842,8 +1820,6 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     maxDiffFiles: maxDiffFiles ?? DEFAULT_CONDUCTOR_MAX_DIFF_FILES,
     gateSequence: gateSequence === true,
     detachedReviews: detachedReviews === true,
-    detachedReviewMaxTotal: detachedReviewMaxTotal ?? DEFAULT_CONDUCTOR_DETACHED_REVIEW_MAX_TOTAL,
-    detachedReviewMaxPerSeat: detachedReviewMaxPerSeat ?? DEFAULT_CONDUCTOR_DETACHED_REVIEW_MAX_PER_SEAT,
     reviewQueueCap: reviewQueueCap === true,
     ciRerunFailedOnce: ciRerunFailedOnce === true,
     salvageResume: salvageResume === true,

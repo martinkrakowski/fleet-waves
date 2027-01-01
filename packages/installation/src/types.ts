@@ -577,13 +577,6 @@ export interface ConductorPolicy {
    */
   readonly detachedReviews?: boolean;
   /**
-   * How many detached reviews may run at once; 1..24, default 6. Read only with `detachedReviews` on. The rollback
-   * and revision notes of `detachedReviews` hold for this key and the next one too.
-   */
-  readonly detachedReviewMaxTotal?: number;
-  /** How many detached reviews may run at once on one reviewer seat; 1..12, default 2. The total bounds it as well. */
-  readonly detachedReviewMaxPerSeat?: number;
-  /**
    * Whether the conductor caps new starts while too many reviews are unfinished; default false.
    * Nothing reads it yet. Remove the key before rolling back to a build that does not know it: that
    * build refuses the whole installation as invalid because of the unknown key.
@@ -802,10 +795,6 @@ export interface ResolvedConductorPolicy {
   readonly gateSequence: boolean;
   /** Whether a review runs as a detached job that a later pass accepts from its receipt (default false). */
   readonly detachedReviews: boolean;
-  /** How many detached reviews may run at once (1..24, default 6). */
-  readonly detachedReviewMaxTotal: number;
-  /** How many detached reviews may run at once on one reviewer seat (1..12, default 2). */
-  readonly detachedReviewMaxPerSeat: number;
   /** Whether new starts are capped while too many reviews are unfinished (default false); not read yet. */
   readonly reviewQueueCap: boolean;
   /** Whether the live conductor may rerun the failed CI jobs of a run once (default false). */

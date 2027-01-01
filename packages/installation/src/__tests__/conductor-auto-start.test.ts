@@ -93,8 +93,6 @@ const RESOLVED_WITHOUT_CONDUCTOR = {
   maxDiffFiles: 30,
   gateSequence: false,
   detachedReviews: false,
-  detachedReviewMaxTotal: 6,
-  detachedReviewMaxPerSeat: 2,
   reviewQueueCap: false,
   ciRerunFailedOnce: false,
   salvageResume: false,
