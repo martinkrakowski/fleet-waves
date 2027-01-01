@@ -16,6 +16,8 @@
  * `conductor-credit-hold.json`, so an older build reads the marker as before: the stamp of the halt the
  * floor set (a stamp names one change of the marker), and the last pass an unreadable balance blocked.
  * A `halted: true` from anyone else over a credit halt takes the stamp away: it is an ordinary halt then.
+ * A halt of new model work only is recorded the same way in `conductor-halt-scope.json`; without that
+ * record, or with one that names another halt or cannot be read, a halt stops everything.
  */
 
 import { promises as fs } from 'node:fs';
@@ -28,6 +30,13 @@ import {
   type ConductorHaltRecord,
   type ConductorHaltState,
 } from '../../domain/conductor-halt.js';
+import {
+  NEW_MODEL_WORK_SCOPE,
+  conductorHaltScopeOf,
+  parseConductorHaltScopeRecord,
+  type ConductorHaltScope,
+  type ConductorHaltScopeRecord,
+} from '../../domain/new-model-work-hold.js';
 import type {
   ConductorHaltCompareAndLiftPort,
   ConductorHaltLiftIfResult,
@@ -57,8 +66,21 @@ export interface ConductorHaltAdapterOptions {
 
 const DEFAULT_FILE_NAME = 'conductor-halt.json';
 const CREDIT_HOLD_FILE_NAME = 'conductor-credit-hold.json';
+const HALT_SCOPE_FILE_NAME = 'conductor-halt-scope.json';
 /** How long a noted block still counts when no pass renews or ends it (a stopped driver, a floor turned off). */
 const CREDIT_BLOCK_FRESH_MS = 30 * 60_000;
+
+/** What a halt records beside the marker; a plain halt or a lift is neither. */
+interface HaltKind {
+  readonly credit: boolean;
+  readonly scope: ConductorHaltScope;
+}
+
+const PLAIN_HALT: HaltKind = { credit: false, scope: 'all' };
+
+function isPlainHalt(kind: HaltKind): boolean {
+  return !kind.credit && kind.scope === 'all';
+}
 
 /** What the credit floor recorded beside the marker. */
 interface CreditHoldRecord {
@@ -136,6 +158,7 @@ function stateOfRecord(record: ConductorHaltRecord | null): ConductorHaltState {
 export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCompareAndLiftPort {
   private inMemoryRecord: ConductorHaltRecord | null = null;
   private inMemoryCreditHold: CreditHoldRecord = NO_CREDIT_HOLD;
+  private inMemoryHaltScope: ConductorHaltScopeRecord | null = null;
 
   constructor(private readonly options: ConductorHaltAdapterOptions = {}) {
     const { fileName } = options;
@@ -168,17 +191,22 @@ export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCom
   }
 
   async set(request: { readonly halted: boolean; readonly nowIso: string }): Promise<ConductorHaltSetResult> {
-    return this.change(request, false);
+    return this.change(request, PLAIN_HALT);
   }
 
   /** Halt for the credit floor; a halt already in force stays whose it is. */
-  async haltForCredit(nowIso: string): Promise<ConductorHaltSetResult> {
-    return this.change({ halted: true, nowIso }, true);
+  async haltForCredit(nowIso: string, scope: ConductorHaltScope = 'all'): Promise<ConductorHaltSetResult> {
+    return this.change({ halted: true, nowIso }, { credit: true, scope });
+  }
+
+  /** Halt new model work only; a halt already in force keeps its scope and its owner. */
+  async haltNewModelWork(nowIso: string): Promise<ConductorHaltSetResult> {
+    return this.change({ halted: true, nowIso }, { credit: false, scope: NEW_MODEL_WORK_SCOPE });
   }
 
   private async change(
     request: { readonly halted: boolean; readonly nowIso: string },
-    forCredit: boolean,
+    kind: HaltKind,
   ): Promise<ConductorHaltSetResult> {
     assertStoreWritable(this.options?.readOnly === true, 'ConductorHaltAdapter');
     // F96: snapshot and validate every field before any state is read or
@@ -205,67 +233,110 @@ export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCom
     const valid = { halted: snapshot.halted, nowIso: snapshot.nowIso };
     const target = this.statePath;
     if (target === null) {
-      return this.mutateInMemory(valid, forCredit);
+      return this.mutateInMemory(valid, kind);
     }
-    return this.mutateOnDisk(target, valid, forCredit);
+    return this.mutateOnDisk(target, valid, kind);
   }
 
   /** Memory mode: one field; nothing stored and `halted: false` still writes the record. */
   private async mutateInMemory(
     request: { readonly halted: boolean; readonly nowIso: string },
-    forCredit: boolean,
+    kind: HaltKind,
   ): Promise<ConductorHaltSetResult> {
     const current = this.inMemoryRecord;
     if (current !== null && current.halted === request.halted) {
-      if (!forCredit) {
-        await this.stampCreditHalt(null);
+      if (isPlainHalt(kind)) {
+        await this.recordKind(null, kind);
       }
       return { outcome: 'unchanged', record: current };
     }
     const record = recordFor(request, current);
     this.inMemoryRecord = record;
-    if (forCredit) {
-      await this.stampCreditHalt(record.changedAtIso);
-    }
+    await this.recordKind(record.changedAtIso, kind);
     return { outcome: 'changed', record };
   }
 
   /**
    * File mode: under the store's lock. An unreadable file is quarantined by
-   * the read; halting over it writes anyway, lifting refuses it.
+   * the read; halting over it writes a full halt, lifting refuses it. A halt of new
+   * model work only refuses it too: the unreadable marker already halts everything.
    */
   private async mutateOnDisk(
     target: string,
     request: { readonly halted: boolean; readonly nowIso: string },
-    forCredit: boolean,
+    kind: HaltKind,
   ): Promise<ConductorHaltSetResult> {
     return withFileLock(`${target}.lock`, async () => {
       let current: ConductorHaltRecord | null;
+      let scope = kind.scope;
       try {
         current = currentRecordOf(await this.readRecordsFromDisk(target));
       } catch (error: unknown) {
         if (!(error instanceof StateFileUnreadableError)) {
           throw error;
         }
-        if (!request.halted) {
+        if (!request.halted || (!kind.credit && scope !== 'all')) {
           return { outcome: 'refused', reason: 'marker-unreadable' };
         }
         current = null;
+        scope = 'all';
       }
       if (current !== null && current.halted === request.halted) {
-        if (!forCredit) {
-          await this.stampCreditHalt(null);
+        if (isPlainHalt(kind)) {
+          await this.recordKind(null, kind);
         }
         return { outcome: 'unchanged', record: current };
       }
       const record = recordFor(request, current);
       await writeJsonAtomically(target, [record]);
-      if (forCredit) {
-        // After the marker: a crash in between leaves an ordinary halt.
-        await this.stampCreditHalt(record.changedAtIso);
-      }
+      // After the marker: a crash in between leaves an ordinary halt.
+      await this.recordKind(record.changedAtIso, { credit: kind.credit, scope });
       return { outcome: 'changed', record };
     });
+  }
+
+  /** Record what this change of the marker is, under the marker's lock; null takes both records away from the halt in force. */
+  private async recordKind(changedAtIso: string | null, kind: HaltKind): Promise<void> {
+    // The scope first: when a full halt is asked for, nothing may fail before the narrow scope is gone.
+    await this.stampHaltScope(kind.scope === 'all' ? null : changedAtIso);
+    if (kind.credit || changedAtIso === null) {
+      await this.stampCreditHalt(kind.credit ? changedAtIso : null);
+    }
+  }
+
+  /** Record which halt holds new model work only, null for none; an unchanged answer is not written. */
+  private async stampHaltScope(haltChangedAtIso: string | null): Promise<void> {
+    const current = await this.readHaltScope();
+    if ((current?.haltChangedAtIso ?? null) === haltChangedAtIso) {
+      return;
+    }
+    const next: ConductorHaltScopeRecord | null =
+      haltChangedAtIso === null ? null : { version: 1, haltChangedAtIso, scope: NEW_MODEL_WORK_SCOPE };
+    const target = this.besideMarker(HALT_SCOPE_FILE_NAME);
+    if (target === null) {
+      this.inMemoryHaltScope = next;
+    } else {
+      await writeJsonAtomically(target, next === null ? [] : [next]);
+    }
+  }
+
+  /** The stored scope record; an absent, unreadable or unknown one is null, which means a halt of everything. */
+  private async readHaltScope(): Promise<ConductorHaltScopeRecord | null> {
+    const target = this.besideMarker(HALT_SCOPE_FILE_NAME);
+    if (target === null) {
+      return this.inMemoryHaltScope;
+    }
+    try {
+      const stored = inspectRecordListBytes(await fs.readFile(target), parseConductorHaltScopeRecord);
+      return stored.status === 'ok' && stored.records.length === 1 ? stored.records[0] : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** The scope of this halt: `all` unless the scope record names this very halt. */
+  async haltScope(state: ConductorHaltState): Promise<ConductorHaltScope> {
+    return state.state === 'halted' ? conductorHaltScopeOf(state, await this.readHaltScope()) : 'all';
   }
 
   /** Record which halt is the credit floor's, null for none. Under the marker's lock; an absent stamp is not written. */
@@ -326,13 +397,13 @@ export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCom
       : state;
   }
 
-  private creditHoldPath(): string | null {
+  private besideMarker(name: string): string | null {
     const target = this.statePath;
-    return target === null ? null : join(dirname(target), CREDIT_HOLD_FILE_NAME);
+    return target === null ? null : join(dirname(target), name);
   }
 
   private async readCreditHold(): Promise<CreditHoldRecord | 'unreadable'> {
-    const target = this.creditHoldPath();
+    const target = this.besideMarker(CREDIT_HOLD_FILE_NAME);
     if (target === null) {
       return this.inMemoryCreditHold;
     }
@@ -347,7 +418,7 @@ export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCom
   }
 
   private async writeCreditHold(next: CreditHoldRecord): Promise<void> {
-    const target = this.creditHoldPath();
+    const target = this.besideMarker(CREDIT_HOLD_FILE_NAME);
     if (target === null) {
       this.inMemoryCreditHold = next;
     } else {
