@@ -1382,6 +1382,11 @@ export class WorktreeGcGate {
     /** False: take the lease only, and leave when the next sweep is due as it is. */
     reschedule = true,
   ): Promise<'lock' | 'not-due' | 'state-unwritable' | 'state-unreadable' | null> {
+    // A lease that does not end has no finite end to store, and a stored lease end
+    // that is not finite makes the whole schedule unreadable: the claim is refused.
+    if (!Number.isFinite(nowMs + leaseMs)) {
+      return 'state-unwritable';
+    }
     const store = this.store;
     if (store === undefined) {
       this.refusedMemo = clampRefusedMemo(this.refusedMemo, nowMs);
@@ -1576,6 +1581,10 @@ export class WorktreeGcGate {
    * expired or another owner's (the sweep must then stop removing).
    */
   async renew(nowMs: number, leaseMs: number): Promise<boolean> {
+    // A lease that does not end cannot be stored, so the lease stays as it is.
+    if (!Number.isFinite(nowMs + leaseMs)) {
+      return false;
+    }
     if (this.store === undefined) {
       return this.owns;
     }

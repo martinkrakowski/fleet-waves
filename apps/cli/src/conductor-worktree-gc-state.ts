@@ -216,7 +216,8 @@ export function fileWorktreeGcScheduleStore(stateDir: string): WorktreeGcSchedul
     save: (schedule) => {
       // A time that is not finite would serialise as null and make the next read refuse
       // the file, so it is refused before it is written and the stored file stays as it was.
-      if (!finite(schedule.nextDueMs) || !finite(schedule.lastRunMs)) {
+      // The lease end counts: a lease that does not end would write a null the next read refuses.
+      if (!finite(schedule.nextDueMs) || !finite(schedule.lastRunMs) || !finite(schedule.runningUntilMs)) {
         throw new WorktreeGcStateUnwritableError();
       }
       // Atomic temp + rename; a failure propagates (a claim that was not recorded must not look claimed).

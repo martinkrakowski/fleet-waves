@@ -190,11 +190,30 @@ describe('the schedule file store refuses what it cannot read or write', () => {
       for (const schedule of [
         { nextDueMs: Number.POSITIVE_INFINITY, lastRunMs: 0, runningUntilMs: 0, ownerToken: '' },
         { nextDueMs: 0, lastRunMs: Number.NEGATIVE_INFINITY, runningUntilMs: 0, ownerToken: '' },
+        { nextDueMs: 0, lastRunMs: 0, runningUntilMs: Number.POSITIVE_INFINITY, ownerToken: '' },
       ]) {
         await expect(store.update(() => ({ next: schedule, result: 'written' as const })))
           .rejects.toThrow(WorktreeGcStateUnwritableError);
       }
       expect(store.load()).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a lease that does not end and leaves the schedule readable', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'gc-first-run-'));
+    try {
+      const store = fileWorktreeGcScheduleStore(dir);
+      const endless = new WorktreeGcGate(undefined, undefined, undefined, store);
+      expect(await endless.claim(1, false, Number.POSITIVE_INFINITY)).toBe('state-unwritable');
+      // Nothing was written, so the schedule is still readable and the next pass may sweep.
+      expect(store.load()).toBeNull();
+
+      const gate = new WorktreeGcGate(undefined, undefined, undefined, store);
+      expect(await gate.claim(1, false, 1_000)).toBeNull();
+      expect(await gate.renew(2, Number.POSITIVE_INFINITY)).toBe(false);
+      expect(store.load()).toMatchObject({ lastRunMs: 1, runningUntilMs: 1_001 });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
