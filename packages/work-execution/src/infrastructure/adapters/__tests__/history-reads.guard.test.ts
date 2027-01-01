@@ -1,5 +1,5 @@
 /**
- * Two checks of the product sources in the adapters folder, both on the syntax tree and both closed: what a check
+ * Two checks of the product sources in the adapters folder and in the command line application, both on the syntax tree and both closed: what a check
  * does not recognise is reported, and only a row below, with the exact text and a reason, lets it stand.
  *
  * 1. Every string literal that is the word `git`, or a path that ends in it, wherever it stands. The one accepted
@@ -26,10 +26,13 @@ import { describe, expect, it } from 'vitest';
 import { CLONE_GIT_CONFIG_PINS } from '../GitClonePinning.helper.js';
 
 const ADAPTERS = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const CLI = 'apps/cli/src/';
+/** Each folder with what stands in front of its file names in a row. */
+const FOLDERS = [[ADAPTERS, ''], [resolve(ADAPTERS, '../../../../..', CLI), CLI]] as const;
 const OPTION = '--no-show-signature';
 const HISTORY_COMMANDS = new Set(['log', 'show', 'reflog']);
 const PINS = 'CLONE_GIT_CONFIG_PINS';
-const PINS_MODULES = new Set(['./GitClonePinning.helper.js', '@fleet/hostd-protocol']);
+const PINS_MODULES = new Set(['./GitClonePinning.helper.js', '@fleet/hostd-protocol', '@fleet/work-execution']);
 const PINNED_KEYS = CLONE_GIT_CONFIG_PINS.filter((word) => word !== '-c').map((word) => word.split('=')[0]!.toLowerCase());
 /** The scan parses several hundred sources, which takes some seconds on a busy host. */
 const SCAN_LIMIT_MS = 60_000;
@@ -105,8 +108,8 @@ interface Scan {
   readonly reads: readonly string[];
 }
 
-function scanSource(text: string): Scan {
-  const source = ts.createSourceFile('source.ts', text, PARSE_OPTIONS, true);
+function scanSource(text: string, name = 'source.ts'): Scan {
+  const source = ts.createSourceFile(name, text, PARSE_OPTIONS, true);
   const pinsAreShared = importsPins(source);
   const git: string[] = [];
   const reads: string[] = [];
@@ -129,12 +132,13 @@ function scanSource(text: string): Scan {
   return { git, reads };
 }
 
-/** Every product source in the adapters folder with what it holds. A folder without them leaves every row without its text. */
-function scanAdapters(): ReadonlyMap<string, Scan> {
-  const files = readdirSync(ADAPTERS, { recursive: true, encoding: 'utf8' })
-    .map((path) => path.replaceAll('\\', '/'))
-    .filter((path) => /(?<!\.test|\.d)\.ts$/.test(path) && !path.split('/').includes('__tests__'));
-  return new Map(files.map((file) => [file, scanSource(readFileSync(join(ADAPTERS, file), 'utf8'))]));
+/** Every product source in the folders with what it holds. A folder without them leaves every row without its text. */
+function scanFolders(): ReadonlyMap<string, Scan> {
+  return new Map(FOLDERS.flatMap(([folder, prefix]) =>
+    readdirSync(folder, { recursive: true, encoding: 'utf8' })
+      .map((path) => path.replaceAll('\\', '/'))
+      .filter((path) => /(?<!\.test|\.d)\.tsx?$/.test(path) && !path.split('/').includes('__tests__'))
+      .map((file) => [prefix + file, scanSource(readFileSync(join(folder, file), 'utf8'), file)] as const)));
 }
 
 /** One accepted text of one file, and why it stands. */
@@ -208,7 +212,7 @@ const gitIn = (code: string, head = IMPORT): readonly string[] => scanSource(hea
 
 describe('git calls in the adapters', () => {
   it('accepts every git word and every history read of the real sources, and has no row without its text', () => {
-    const scans = scanAdapters();
+    const scans = scanFolders();
     const differences = [...differencesOf(scans, 'git', ALLOWED_GIT), ...differencesOf(scans, 'reads', ALLOWED_READS)];
     expect(differences, differences.join('\n')).toEqual([]);
     expect(scans.get('ReadyUnitSourceAdapter.adapter.ts')).toEqual({ git: [], reads: [] });
