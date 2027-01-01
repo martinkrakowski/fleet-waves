@@ -306,7 +306,8 @@ export interface InvariantSnapshot {
   readonly strandedWorkOrders?: InvariantProbe<
     readonly {
       readonly workOrderId: string;
-      readonly code: "dead-prerequisite" | "never-started" | "start-refused";
+      /** `wait-unknown`: a never-started order whose wait is not known; its time is the one it was approved at. */
+      readonly code: "dead-prerequisite" | "never-started" | "start-refused" | "wait-unknown";
       readonly sinceIso: string;
     }[]
   >;
@@ -1333,7 +1334,7 @@ function inv23(p: unknown): Outcome {
 }
 
 const STRANDED_ROW_KEYS: readonly string[] = ["workOrderId", "code", "sinceIso"];
-const STRANDED_CODES: readonly string[] = ["dead-prerequisite", "never-started", "start-refused"];
+const STRANDED_CODES: readonly string[] = ["dead-prerequisite", "never-started", "start-refused", "wait-unknown"];
 const STRANDED_MAX_ROWS = 64;
 const STRANDED_EVIDENCE_ROWS = 6;
 
@@ -1363,26 +1364,36 @@ function byWaitThenId(a: StrandedRow, b: StrandedRow): number {
  * order counts from the configured minutes of waiting. One unreadable row makes the whole reading unknown.
  * A never-started time up to the clock slack after now is a wait of zero, since the reading is taken after the
  * pass's clock. Further ahead it is never `ok`: it is unknown, unless another row already fails the check.
+ * The same holds for a wait that is not known, as a cause of its own (`refusal:wait-unknown`). `conductor=halted`
+ * stands beside it only when the halt marker was read as halted: a marker that cannot be read is no halt here.
  */
-function inv24(p: unknown, t: Thresholds, nowMs: number): Outcome {
+function inv24(p: unknown, t: Thresholds, nowMs: number, haltMarker: unknown): Outcome {
   if (!Array.isArray(p) || p.length > STRANDED_MAX_ROWS) return MALFORMED;
   const limitMs = t.strandedOrderMinutes * 60_000;
   const counted: StrandedRow[] = [];
   let future = false;
+  let waitUnknown = 0;
   for (const raw of p as unknown[]) {
     const row = strandedRow(raw);
     if (row === null) return MALFORMED;
-    if (row.code !== "never-started") counted.push(row);
+    if (row.code === "wait-unknown") waitUnknown += 1;
+    else if (row.code !== "never-started") counted.push(row);
     else if (row.sinceMs > nowMs + GATE_CLOCK_SLACK_MS) future = true;
     else if (nowMs - row.sinceMs >= limitMs) counted.push(row);
   }
   if (future && counted.length === 0) return FUTURE_RUN;
+  const unknownCount = waitUnknown > 0 ? [`waitUnknown=${waitUnknown}`] : [];
+  if (waitUnknown > 0 && counted.length === 0) {
+    const halted = isRec(haltMarker) && own(haltMarker, "state") === "halted";
+    return { verdict: "unknown", evidence: ["refusal:wait-unknown", ...unknownCount, ...(halted ? ["conductor=halted"] : [])] };
+  }
   counted.sort(byWaitThenId);
   return {
     verdict: counted.length > 0 ? "fail" : "ok",
     evidence: [
       `stranded=${counted.length}`,
       `thresholdMin=${t.strandedOrderMinutes}`,
+      ...unknownCount,
       ...counted.slice(0, STRANDED_EVIDENCE_ROWS).map((row) => `${row.workOrderId}=${row.code}`),
     ],
   };
@@ -1702,7 +1713,7 @@ export function evaluateInvariants(
             outcome = inv23(probe);
             break;
           case "INV24":
-            outcome = inv24(probe, t, nowMs);
+            outcome = inv24(probe, t, nowMs, own(s, "haltMarker"));
             break;
           case "INV25":
             outcome = inv25(probe);

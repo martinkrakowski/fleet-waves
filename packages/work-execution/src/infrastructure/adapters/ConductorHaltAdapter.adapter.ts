@@ -22,6 +22,11 @@
  * same stamp, until a later pass raises and clears it; an older build ignores that file. It is read
  * bounded, and a file that is there but is not one valid record is reported as unreadable, never as nothing
  * pending: the conductor stands still either way, and the owner has to learn that.
+ *
+ * The changes of the marker are kept beside it in `conductor-halt-history.json`, oldest change first, so
+ * the time an approved order waited without a halt can be told from the time it waited through one. The
+ * list is derived data: the marker alone decides whether the conductor is halted, and a list that cannot
+ * be read or written never changes the answer of a halt or a lift.
  */
 
 import { promises as fs } from 'node:fs';
@@ -29,8 +34,11 @@ import { dirname, join } from 'node:path';
 
 import {
   CONDUCTOR_HALT_RECORD_VERSION,
+  MAX_HALT_HISTORY_ENTRIES,
   isZonedIsoDateTime,
+  nextHaltHistory,
   readConductorHaltRecord,
+  type ConductorHaltHistoryRead,
   type ConductorHaltRecord,
   type ConductorHaltState,
 } from '../../domain/conductor-halt.js';
@@ -78,6 +86,10 @@ const DEFAULT_FILE_NAME = 'conductor-halt.json';
 const CREDIT_HOLD_FILE_NAME = 'conductor-credit-hold.json';
 const CREDIT_NOTICE_FILE_NAME = 'conductor-credit-notice.json';
 const HALT_SCOPE_FILE_NAME = 'conductor-halt-scope.json';
+/** The list of changes of the marker, beside it; an older build ignores it. */
+const HALT_HISTORY_FILE_NAME = 'conductor-halt-history.json';
+/** The cap on the bytes of that list; a bigger file is never read. */
+const MAX_HALT_HISTORY_BYTES = 128 * 1024;
 const CREDIT_NOTICE_MAX_BYTES = 8192;
 const CREDIT_NOTICE_MAX_SUMMARY = 1024;
 /** How long a noted block still counts when no pass renews or ends it (a stopped driver, a floor turned off). */
@@ -179,6 +191,38 @@ function currentRecordOf(records: readonly ConductorHaltRecord[]): ConductorHalt
   return records[records.length - 1];
 }
 
+/**
+ * The changes of the marker in the bytes of the list beside it. Only a list of
+ * records with strictly later stamps and alternating halts is readable; an
+ * empty list, a list over the cap and anything that is not a list at all are
+ * unreadable, never an absent list.
+ */
+function readHaltHistoryBytes(bytes: Buffer): ConductorHaltHistoryRead {
+  const inspection = inspectRecordListBytes(bytes, parseConductorHaltStateRecord);
+  if (inspection.status !== 'ok') {
+    return { outcome: 'unreadable' };
+  }
+  const records = inspection.records;
+  if (records.length === 0 || records.length > MAX_HALT_HISTORY_ENTRIES) {
+    return { outcome: 'unreadable' };
+  }
+  for (const [index, record] of records.entries()) {
+    const previous = index === 0 ? null : records[index - 1];
+    if (previous === null) {
+      continue;
+    }
+    const previousMs = Date.parse(previous.changedAtIso);
+    const ms = Date.parse(record.changedAtIso);
+    if (!Number.isFinite(ms) || !Number.isFinite(previousMs) || ms <= previousMs) {
+      return { outcome: 'unreadable' };
+    }
+    if (record.halted === previous.halted) {
+      return { outcome: 'unreadable' };
+    }
+  }
+  return { outcome: 'read', records };
+}
+
 /** The stored record's state: a halted record is a halt, any other is clear. */
 function stateOfRecord(record: ConductorHaltRecord | null): ConductorHaltState {
   if (record === null) {
@@ -192,6 +236,9 @@ export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCom
   private inMemoryCreditHold: CreditHoldRecord = NO_CREDIT_HOLD;
   private inMemoryCreditNotice: CreditNoticeRecord | null = null;
   private inMemoryHaltScope: ConductorHaltScopeRecord | null = null;
+  private inMemoryHistory: readonly ConductorHaltRecord[] | null = null;
+  /** Serializes in-memory marker changes so their history appends keep the same order. */
+  private inMemoryMutationTail: Promise<void> = Promise.resolve();
 
   constructor(private readonly options: ConductorHaltAdapterOptions = {}) {
     const { fileName } = options;
@@ -220,6 +267,32 @@ export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCom
         return { state: 'unreadable' };
       }
       throw error;
+    }
+  }
+
+  /**
+   * The changes of the marker, oldest change first, as they are stored beside
+   * it. The reader takes no lock, writes nothing, quarantines nothing and never
+   * throws: a list that is there but cannot be read as one list of changes is
+   * `unreadable`, never `absent`.
+   */
+  async readHistory(): Promise<ConductorHaltHistoryRead> {
+    const target = this.besideMarker(HALT_HISTORY_FILE_NAME);
+    if (target === null) {
+      const records = this.inMemoryHistory;
+      return records === null || records.length === 0 ? { outcome: 'absent' } : { outcome: 'read', records };
+    }
+    try {
+      const read = await readBoundedStoreBytes(target, MAX_HALT_HISTORY_BYTES);
+      if (read.status === 'missing') {
+        return { outcome: 'absent' };
+      }
+      if (read.status !== 'ok') {
+        return { outcome: 'unreadable' };
+      }
+      return readHaltHistoryBytes(read.bytes);
+    } catch {
+      return { outcome: 'unreadable' };
     }
   }
 
@@ -276,17 +349,39 @@ export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCom
     request: { readonly halted: boolean; readonly nowIso: string },
     kind: HaltKind,
   ): Promise<ConductorHaltSetResult> {
-    const current = this.inMemoryRecord;
-    if (current !== null && current.halted === request.halted) {
-      if (isPlainHalt(kind)) {
-        await this.recordKind(null, kind);
+    return this.withInMemoryMutation(async () => {
+      const current = this.inMemoryRecord;
+      if (current !== null && current.halted === request.halted) {
+        if (isPlainHalt(kind)) {
+          await this.recordKind(null, kind);
+        }
+        return { outcome: 'unchanged', record: current };
       }
-      return { outcome: 'unchanged', record: current };
+      const record = recordFor(request, current);
+      this.inMemoryRecord = record;
+      await this.recordKind(record.changedAtIso, kind);
+      await this.appendHaltHistory(current, record);
+      return { outcome: 'changed', record };
+    });
+  }
+
+  /**
+   * Run one in-memory marker change after every earlier change. The marker and
+   * its history are one ordered pair of facts, so a later append can never
+   * overtake an earlier one.
+   */
+  private async withInMemoryMutation<T>(apply: () => Promise<T>): Promise<T> {
+    const previous = this.inMemoryMutationTail;
+    let release = (): void => undefined;
+    this.inMemoryMutationTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      return await apply();
+    } finally {
+      release();
     }
-    const record = recordFor(request, current);
-    this.inMemoryRecord = record;
-    await this.recordKind(record.changedAtIso, kind);
-    return { outcome: 'changed', record };
   }
 
   /**
@@ -324,8 +419,34 @@ export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCom
       await writeJsonAtomically(target, [record]);
       // After the marker: a crash in between leaves an ordinary halt.
       await this.recordKind(record.changedAtIso, { credit: kind.credit, scope });
+      // Last, under the marker's lock: the change of the marker joins the changes beside it.
+      await this.appendHaltHistory(current, record);
       return { outcome: 'changed', record };
     });
+  }
+
+  /**
+   * Add one change of the marker to the changes beside it. The marker is
+   * already stored when this runs, so a list that cannot be read or written
+   * never changes the answer of a halt or a lift and never fails a pass: an
+   * unreadable list is replaced, not quarantined, because it is derived data.
+   */
+  private async appendHaltHistory(
+    previous: ConductorHaltRecord | null,
+    record: ConductorHaltRecord,
+  ): Promise<void> {
+    try {
+      const target = this.besideMarker(HALT_HISTORY_FILE_NAME);
+      if (target === null) {
+        this.inMemoryHistory = nextHaltHistory(this.inMemoryHistory, previous, record);
+        return;
+      }
+      const read = await this.readHistory();
+      const history = read.outcome === 'read' ? read.records : null;
+      await writeJsonAtomically(target, nextHaltHistory(history, previous, record));
+    } catch {
+      // The marker is stored; the list beside it is derived and never decides the halt.
+    }
   }
 
   /** Record what this change of the marker is, under the marker's lock; null takes both records away from the halt in force. */
@@ -568,8 +689,15 @@ export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCom
     const valid = { halted: false, nowIso: snapshot.nowIso };
     const target = this.statePath;
     if (target === null) {
-      return this.compareAndLift(this.inMemoryRecord, expectedMs, valid, (record) => {
-        this.inMemoryRecord = record;
+      return this.withInMemoryMutation(async () => {
+        const previous = this.inMemoryRecord;
+        const decided = this.compareAndLift(previous, expectedMs, valid, (record) => {
+          this.inMemoryRecord = record;
+        });
+        if (decided.outcome === 'lifted') {
+          await this.appendHaltHistory(previous, decided.record);
+        }
+        return decided;
       });
     }
     return withFileLock(`${target}.lock`, async () => {
@@ -585,6 +713,8 @@ export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCom
       const decided = this.compareAndLift(current, expectedMs, valid, () => {});
       if (decided.outcome === 'lifted') {
         await writeJsonAtomically(target, [decided.record]);
+        // Last, under the marker's lock: the lift joins the changes beside it.
+        await this.appendHaltHistory(current, decided.record);
       }
       return decided;
     });
