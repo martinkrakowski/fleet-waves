@@ -97,8 +97,9 @@ export interface LaneRunAdmissionAdapterOptions {
   /**
    * F4: the number of review seats. A first start is deferred (`no-capacity`, a wait) while the
    * unfinished reviews outnumber this times 3. Absent or `0`: no review queue cap. `reserveFirst` only.
+   * A function is called once for each first start that reaches the cap.
    */
-  readonly reviewSeatCount?: number;
+  readonly reviewSeatCount?: number | (() => number);
   /**
    * F4: replaces the seat count times 3 as the review queue threshold.
    * Read only with a non-zero `reviewSeatCount`.
@@ -205,6 +206,21 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     return serialized.outcome === 'ran' ? serialized.value : { outcome: 'no-capacity' };
   }
 
+  private currentReviewSeatCount(): number | undefined {
+    const value = this.options.reviewSeatCount;
+    if (value === undefined) {
+      return undefined;
+    }
+    if (typeof value === 'number') {
+      return value;
+    }
+    try {
+      return value();
+    } catch {
+      return Number.NaN;
+    }
+  }
+
   private async reserveFirstUnserialized(
     request: LaneRunFirstReservationRequest,
   ): Promise<LaneRunFirstReservationResult> {
@@ -216,7 +232,7 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
         blockedBy: verdict.blockers,
       };
     }
-    const reviewSeatCount = this.options.reviewSeatCount;
+    const reviewSeatCount = this.currentReviewSeatCount();
     if (
       reviewSeatCount !== undefined &&
       reviewQueueCap(verdict.reviewQueueDepth, reviewSeatCount, this.options.reviewQueueDepthOverride) === 'defer'

@@ -106,7 +106,7 @@ function runIdFor(index: number): string {
 }
 
 interface HarnessOptions {
-  readonly reviewSeatCount?: number;
+  readonly reviewSeatCount?: number | (() => number);
   readonly reviewQueueDepthOverride?: number;
 }
 
@@ -303,6 +303,58 @@ describe('LaneRunAdmissionAdapter review queue cap (F4)', () => {
     const uncapped = makeHarness();
     await fillReviews(uncapped, 9);
     expect((await uncapped.adapter.reserveFirst(firstStart())).outcome).toBe('reserved');
+  });
+
+  it('reads the seat count at each first start', async () => {
+    let seats = 1;
+    let calls = 0;
+    const harness = makeHarness({
+      reviewSeatCount: () => {
+        calls += 1;
+        return seats;
+      },
+    });
+    await fillReviews(harness, 4);
+
+    const first = await harness.adapter.reserveFirst(firstStart());
+    expect(first).toEqual({
+      outcome: 'no-capacity',
+      blockedBy: {
+        runIds: [runIdFor(1), runIdFor(2), runIdFor(3), runIdFor(4)],
+        attemptIds: [],
+      },
+    });
+    expect(harness.reserveCalls).toHaveLength(0);
+
+    seats = 2;
+    const second = await harness.adapter.reserveFirst(firstStart('attempt-new-2', 'wo-new'));
+
+    expect(second.outcome).toBe('reserved');
+    expect(harness.reserveCalls).toHaveLength(1);
+    expect(calls).toBe(2);
+  });
+
+  it('waits when the seats cannot be counted', async () => {
+    const throwing = makeHarness({
+      reviewSeatCount: () => {
+        throw new Error('boom');
+      },
+    });
+
+    const thrown = await throwing.adapter.reserveFirst(firstStart());
+    expect(thrown).toEqual({
+      outcome: 'no-capacity',
+      blockedBy: { runIds: [], attemptIds: [] },
+    });
+    expect(throwing.reserveCalls).toHaveLength(0);
+
+    const negative = makeHarness({ reviewSeatCount: () => -1 });
+    const badCount = await negative.adapter.reserveFirst(firstStart('attempt-new-3', 'wo-new'));
+    expect(badCount).toEqual({
+      outcome: 'no-capacity',
+      blockedBy: { runIds: [], attemptIds: [] },
+    });
+    expect(negative.reserveCalls).toHaveLength(0);
   });
 
   it('counts a run in gating, which may hold both review intents in flight', async () => {
