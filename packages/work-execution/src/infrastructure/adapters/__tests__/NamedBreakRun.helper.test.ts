@@ -96,9 +96,12 @@ exit $code`;
 
 const GATE_SLOT_STAND_IN = 'echo slot >> "$HOME/order"\nexec "$@"';
 
-// The limit of the whole work becomes two seconds, or that of one test run is over at once.
+// The limit of the whole work becomes two seconds, or that of one test run is over at once. With
+// `deaf-wrapper` the wrapper of a test run leads a group of its own, like the real one, but ends at
+// a signal without passing it on: the real one does so between its fork and noting its child.
 const TIMEOUT_STAND_IN = `if [ -f "$HOME/short-limit" ] && [ "$3" = 1500 ]; then shift 3; exec /usr/bin/timeout -k 1 2 "$@"; fi
 if [ -f "$HOME/slow-test" ] && [ "$3" = 300 ]; then exit 124; fi
+if [ -f "$HOME/deaf-wrapper" ] && [ "$3" = 300 ]; then shift 3; exec setsid sh -c 'trap "exit 143" TERM; "$@" & wait "$!"' wrapper "$@"; fi
 exec /usr/bin/timeout "$@"`;
 
 interface Harness {
@@ -250,6 +253,16 @@ function deadJob(h: Harness, head: string, name: string) {
   writeFileSync(record, `${folder}\n`);
   return { folder, record };
 }
+
+/** The processes, test runs included, whose command line names the temporary base of this harness. */
+const working = (h: Harness): readonly string[] =>
+  readdirSync('/proc').filter((name) => {
+    try {
+      return /^\d+$/.test(name) && readFileSync(`/proc/${name}/cmdline`, 'utf8').includes(`${h.gateTmp}/`);
+    } catch {
+      return false;
+    }
+  });
 
 const isLocked = (path: string): boolean => spawnSync('flock', ['-n', path, 'true']).status !== 0;
 
@@ -863,8 +876,15 @@ describe('NamedBreakRun.helper', () => {
     expect(existsSync(join(h.root, 'signals'))).toBe(false);
   }, 20_000);
 
-  it('ends a test run that is stopped at its start', async () => {
-    const h = makeHarness('hold', 'slow-cleanup');
+  it.each([
+    ['at its start', [] as readonly string[], ''],
+    [
+      'while its wrapper passes no signal on',
+      ['deaf-wrapper'] as readonly string[],
+      'while [ -f "$HOME/hold" ] && ! grep -q . "$HOME/vitest.pid"; do sleep 0.05; done\n',
+    ],
+  ])('ends a test run that is stopped %s', async (_name, switches, before) => {
+    const h = makeHarness('hold', 'slow-cleanup', ...switches);
     let replaced = 0;
     let armed = true;
     const stopper: CommandExecutorPort = {
@@ -874,7 +894,7 @@ describe('NamedBreakRun.helper', () => {
           rewritten = argv.map((part) =>
             part.replace(/run=\$!/g, () => {
               replaced += 1;
-              return 'kill -TERM $$\nrun=$!';
+              return `${before}kill -TERM $$\nrun=$!`;
             }),
           );
           if (replaced > 0) {
@@ -887,31 +907,14 @@ describe('NamedBreakRun.helper', () => {
     const read = h.reader(briefOf(BREAK), stopper);
     expect(await read()).toEqual(RUNNING);
     expect(replaced).toBe(1);
-    // The stopped job took its own folder with it and wrote no word. A test
-    // run the trap did not end starts here and waits for `hold` for good; the
-    // tests signal only ids they recorded themselves.
-    await until(() => readdirSync(h.gateTmp).length, (left) => left === 0);
-    expect(existsSync(resultDir(h))).toBe(true);
+    // The job holds the lock of its key from before the first answer until its
+    // last process has ended. A test run that it did not end waits for `hold`.
+    expect(await until(() => isLocked(`${resultDir(h)}.lock`), (locked) => !locked)).toBe(false);
+    expect(await until(() => working(h), (left) => left.length === 0)).toEqual([]);
+    expect(readdirSync(h.gateTmp)).toEqual([]);
     expect(existsSync(join(resultDir(h), 'word'))).toBe(false);
-    const pidFile = join(h.root, 'vitest.pid');
-    const upBy = Date.now() + 1000;
-    while (!existsSync(pidFile) && Date.now() < upBy) {
-      await new Promise<void>((resolve) => setTimeout(resolve, 20));
-    }
-    if (existsSync(pidFile)) {
-      const pid = Number(readFileSync(pidFile, 'utf8'));
-      const gone = await until(
-        () => {
-          try {
-            process.kill(pid, 0);
-            return false;
-          } catch {
-            return true;
-          }
-        },
-        (ended_) => ended_,
-      );
-      expect(gone).toBe(true);
+    if (before !== '') {
+      expect(await heldTest(h)).toBeGreaterThan(0);
     }
     rmSync(join(h.root, 'hold'));
     rmSync(join(h.root, 'slow-cleanup'));
