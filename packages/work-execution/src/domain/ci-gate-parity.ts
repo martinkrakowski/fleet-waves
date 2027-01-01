@@ -237,14 +237,17 @@ const NAMED_TEST_FILE = /\.(?:test|spec)\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
  * The named test files of a `yarn workspace <pkg> [run] test ...` command, or
  * an empty list when argv names no such command. A named test file is an
  * argument after `test` that is not an option and names a test file; every
- * other argument (a flag, a folder, a whole-suite selector) names none.
+ * other argument (a flag, a folder, a whole-suite selector, the value of
+ * `--exclude`) names none.
  */
 export function workspaceTestFiles(argv: readonly string[]): readonly string[] {
   const scriptIndex = workspaceScriptIndex(argv);
   if (scriptIndex < 0 || argv[scriptIndex] !== 'test') {
     return [];
   }
-  return argv.slice(scriptIndex + 1).filter((arg) => !arg.startsWith('-') && NAMED_TEST_FILE.test(arg));
+  return argv
+    .slice(scriptIndex + 1)
+    .filter((arg, index, rest) => rest[index - 1] !== '--exclude' && !arg.startsWith('-') && NAMED_TEST_FILE.test(arg));
 }
 
 /**
@@ -257,8 +260,8 @@ export function workspaceTestFiles(argv: readonly string[]): readonly string[] {
  */
 const REPOSITORY_TEST_PATH = /^(?:\.\/)?(?:packages|apps)\/[^/]+\/(.+)$/;
 
-/** The longest path a refusal reason names; a longer path ends the reason after its fixed words. */
-const MAX_REASON_PATH_CHARACTERS = 200;
+/** The longest refusal reason the start of a run keeps; a longer reason ends after its fixed words. */
+const MAX_REASON_CHARACTERS = 200;
 
 /**
  * The path inside the package a named test file names when it is written as a
@@ -270,12 +273,14 @@ function packageRelativeTestPath(path: string): string | null {
 
 /**
  * The refusal reason for a command that names its test file by its repository
- * path: the command's number and the path that works inside the package. A
- * path too long to name ends the reason after its fixed words.
+ * path: the command's number and the path that works inside the package. The
+ * whole reason must fit the length the start of a run keeps; one that does not
+ * ends after its fixed words.
  */
-function repositoryPathReason(commandNumber: number, path: string, insidePath: string): string {
+function repositoryPathReason(commandNumber: number, insidePath: string): string {
   const head = 'acceptanceSpec command ' + String(commandNumber) + ' names a test file by its repository path';
-  return path.length > MAX_REASON_PATH_CHARACTERS ? head : head + '; use ' + insidePath;
+  const whole = head + '; use ' + insidePath;
+  return whole.length > MAX_REASON_CHARACTERS ? head : whole;
 }
 
 /**
@@ -288,7 +293,7 @@ function repositoryPathRefusal(commands: readonly GateCommand[]): string | null 
     for (const path of workspaceTestFiles(commands[index].argv)) {
       const insidePath = packageRelativeTestPath(path);
       if (insidePath !== null) {
-        return repositoryPathReason(index + 1, path, insidePath);
+        return repositoryPathReason(index + 1, insidePath);
       }
     }
   }

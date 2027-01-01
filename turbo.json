@@ -1,6 +1,7 @@
 {
   "$schema": "https://turbo.build/schema.json",
   "agentGuidance": false,
+  "futureFlags": { "filterUsingTasks": true },
   "envMode": "strict",
   "globalDependencies": [".nvmrc", "tsconfig.base.json", "yarn.lock"],
   "globalPassThroughEnv": ["HOME", "PATH", "USER", "SHELL", "LANG", "TERM", "CI", "GITHUB_ACTIONS"],
