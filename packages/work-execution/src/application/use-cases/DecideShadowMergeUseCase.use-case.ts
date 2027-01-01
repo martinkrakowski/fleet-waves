@@ -68,6 +68,7 @@ interface JournalRowView {
   readonly kind: string;
   /** True when the row has a non-null `mintedId`: only a live attempt writes one. */
   readonly live: boolean;
+  readonly runId: string | null;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -141,9 +142,11 @@ function readJournalRows(value: unknown): JournalRowView[] | null {
       return null;
     }
     const mintedId: unknown = row.mintedId;
+    const runId: unknown = row.runId;
     rows.push({
       kind,
       live: mintedId !== undefined && mintedId !== null,
+      runId: typeof runId === 'string' ? runId : null,
     });
   }
   return rows;
@@ -384,7 +387,7 @@ export class DecideShadowMergeUseCase implements DecideShadowMergePort {
       entryId: this.deps.newUlid(),
       kind: 'result',
       key: expectedKey,
-      runId: null,
+      runId: openIntent.runId,
       recordedAtIso: this.deps.nowIso(),
       mode: null,
       expectedRevision: null,

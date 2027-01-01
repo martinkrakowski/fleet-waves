@@ -275,6 +275,25 @@ describe('shadow passes and open live merge intents', () => {
     expect(await decide.useCase.decideShadowMerge(decide.request))
       .toEqual({ outcome: 'budget-exhausted', reasonCode: 'budget-exhausted', journalKey: null });
     expect(rowsShape(await command.listForKey(MERGE_KEY))).toEqual(trialRows({ reasonCode: 'shadow-intent-closed' }));
+
+    // When the inner pass runs out of budget before closing the intent itself,
+    // the command's own closing result carries the open trial intent's runId.
+    const commandClose = newStore();
+    await seed(commandClose, journalRow('intent', MERGE_KEY));
+    let clock = NOW, readKey = false;
+    const journal: ShadowJournalPort = {
+      append: (entry) => commandClose.append(entry),
+      async listForKey(key) {
+        if (key === MERGE_KEY && !readKey) { readKey = true; clock = JUMPED; }
+        return commandClose.listForKey(key);
+      },
+      listForKeyPrefix: (prefix) => commandClose.listForKeyPrefix(prefix),
+    };
+    const closeDecide = makeDecide(journal, forgeReadResult(), () => clock);
+    expect(await closeDecide.useCase.decideShadowMerge(closeDecide.request))
+      .toEqual({ outcome: 'budget-exhausted', reasonCode: 'budget-exhausted', journalKey: null });
+    expect(rowsShape(await commandClose.listForKey(MERGE_KEY)))
+      .toEqual(trialRows({ recordedAtIso: JUMPED, reasonCode: 'shadow-intent-closed' }));
   });
 
   it('leaves a settled live attempt alone', async () => {
