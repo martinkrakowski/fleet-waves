@@ -16,6 +16,12 @@
  * caller's list loses its entry, and a log that exists without an entry means
  * another process wrote it: the log is removed and the copy starts again at
  * zero.
+ *
+ * An entry whose copy is still in flight is never dropped: the run waits for
+ * that copy and is skipped meanwhile. A run that left the list while its copy
+ * was in flight loses its entry once that copy has settled, so a later call
+ * can neither remove the log under the copy that is still appending nor read
+ * the same run at the old offset and write it twice.
  */
 
 import type { IsProxy } from '@fleet/shared';
@@ -64,6 +70,8 @@ interface RunState {
   pemTail: string;
   lastOverlong: boolean;
   unsettled: boolean;
+  /** The run left the caller's list while its copy was still in flight. */
+  forgotten: boolean;
 }
 
 /** The counters one call adds up. */
@@ -192,7 +200,7 @@ export class SyncWatchLogsUseCase implements SyncWatchLogsPort {
     // starting the read, and keep the cached reading only when nothing awaited.
     const readAt = known === undefined ? this.now() : startedAt;
     if (readAt >= deadlineAt) {
-      state.unsettled = false;
+      this.settle(run.runId, state);
       counters.skippedByDeadline += 1;
       return;
     }
@@ -200,35 +208,35 @@ export class SyncWatchLogsUseCase implements SyncWatchLogsPort {
     this.startSession(state, run.sessionId);
     state.unsettled = true;
     const outcome = await this.read(source, run, state.offset, budget, () => {
-      state.unsettled = false;
+      this.settle(run.runId, state);
     });
     if (outcome.kind === 'timeout') {
       counters.unsettled += 1;
       return;
     }
     if (outcome.kind === 'failed') {
-      state.unsettled = false;
+      this.settle(run.runId, state);
       counters.errors += 1;
       return;
     }
     const answer = outcome.answer;
     if (answer.outcome === 'none') {
-      state.unsettled = false;
+      this.settle(run.runId, state);
       return;
     }
     if (answer.outcome === 'unavailable') {
-      state.unsettled = false;
+      this.settle(run.runId, state);
       counters.errors += 1;
       return;
     }
     if (this.states.get(run.runId) !== state) {
-      state.unsettled = false;
+      this.settle(run.runId, state);
       return;
     }
     try {
       await this.applyAnswer(writer, run.runId, state, answer, counters);
     } finally {
-      state.unsettled = false;
+      this.settle(run.runId, state);
     }
   }
 
@@ -250,6 +258,7 @@ export class SyncWatchLogsUseCase implements SyncWatchLogsPort {
       pemTail: '',
       lastOverlong: false,
       unsettled: true,
+      forgotten: false,
     };
     this.states.set(run.runId, state);
     let size: WatchLogSizeResult;
@@ -276,10 +285,22 @@ export class SyncWatchLogsUseCase implements SyncWatchLogsPort {
     return state;
   }
 
-  /** Removes a claimed entry after setup failed, keeping any newer entry. */
+  /** Removes an entry, keeping any newer entry that replaced it. */
   private dropPending(runId: string, state: RunState): void {
     if (this.states.get(runId) === state) {
       this.states.delete(runId);
+    }
+  }
+
+  /**
+   * Marks one run as settled. A run that left the caller's list while its
+   * copy was in flight loses its entry now: the copy has written its lines,
+   * so a later call may start the run again without racing that copy.
+   */
+  private settle(runId: string, state: RunState): void {
+    state.unsettled = false;
+    if (state.forgotten) {
+      this.dropPending(runId, state);
     }
   }
 
@@ -458,13 +479,24 @@ export class SyncWatchLogsUseCase implements SyncWatchLogsPort {
     }
   }
 
-  /** The entries of the runs that left the caller's list are dropped. */
+  /**
+   * The entries of the runs that left the caller's list are dropped. An entry
+   * whose copy is still in flight stays until that copy settles: dropping it
+   * now would let a later call start the same run again while the copy is
+   * still appending, and the two would race over the same log.
+   */
   private forgetRunsNotIn(runs: readonly SyncWatchLogsRun[]): void {
     const live = new Set(runs.map((run) => run.runId));
-    for (const runId of [...this.states.keys()]) {
-      if (!live.has(runId)) {
-        this.states.delete(runId);
+    for (const [runId, state] of [...this.states.entries()]) {
+      if (live.has(runId)) {
+        state.forgotten = false;
+        continue;
       }
+      if (state.unsettled) {
+        state.forgotten = true;
+        continue;
+      }
+      this.states.delete(runId);
     }
   }
 }
