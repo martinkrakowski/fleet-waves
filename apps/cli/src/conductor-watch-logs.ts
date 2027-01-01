@@ -306,7 +306,7 @@ export class ConductorWatchLogs {
       if (running === null) continue;
       runs.push({ ...running, runId });
     }
-    if (missing === 0) this.consecutiveMissingSteps = 0;
+    if (missing === 0 && !reading.expired) this.consecutiveMissingSteps = 0;
     return { outcome: 'runs', runs, missing };
   }
   /**

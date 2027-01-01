@@ -586,6 +586,40 @@ describe('conductor watch logs', () => {
       vi.useRealTimers();
     }
   });
+  it('keeps consecutive missing-step recovery after a timed-out read settles late', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      let release: ((record: LaneRunRecord) => void) | undefined;
+      const held = new Promise<LaneRunRecord>((resolve) => {
+        release = resolve;
+      });
+      const get = vi.fn(async (runId: string): Promise<LaneRunRecord | null> =>
+        runId === RUN_IDS[0] ? null : runRecord(runId),
+      ).mockImplementationOnce(() => held);
+      const sync = { syncWatchLogs: vi.fn(async (_request: SyncWatchLogsRequest) => counters()) };
+      const { controller } = controllerWith(runtimeWith({ get }), sync);
+
+      controller.start(passOf([RUN_IDS[0]!]));
+      await vi.advanceTimersByTimeAsync(10_000);
+      await controller.whenIdle();
+
+      for (let index = 0; index < 3; index += 1) {
+        controller.start(passOf([RUN_IDS[0]!]));
+        await controller.whenIdle();
+      }
+      expect(sync.syncWatchLogs).not.toHaveBeenCalled();
+
+      release?.(runRecord(RUN_IDS[0]!));
+      await vi.advanceTimersByTimeAsync(0);
+
+      controller.start(passOf([RUN_IDS[0]!, RUN_IDS[1]!]));
+      await controller.whenIdle();
+      expect(sync.syncWatchLogs).toHaveBeenCalledTimes(1);
+      expect(sync.syncWatchLogs.mock.calls[0]![0].runs.map((run) => run.runId)).toEqual([RUN_IDS[1]]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it('hands over every running run and turns the order', async () => {
     const runs = new Map(RUN_IDS.map((runId) => [runId, runRecord(runId)]));
     const runtime = runtimeWith({ runs });
