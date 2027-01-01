@@ -82,7 +82,7 @@ function installation(chains: object, seat: object = {}, policy?: unknown): Flee
   } as unknown as FleetInstallation;
 }
 
-function admissionReviewSeatCountOf(
+function admissionReviewSeatCountRaw(
   policy?: unknown,
   chains: object = { reviewer: [{ seatId: 'r1' }, { seatId: 'r2' }] },
   seat: object = {},
@@ -94,6 +94,15 @@ function admissionReviewSeatCountOf(
   buildLiveConductorDriver(runtime, { maxActiveRuns: 1 });
   expect(admissionDeps.length).toBeGreaterThan(0);
   return (admissionDeps[admissionDeps.length - 1] as { reviewSeatCount?: unknown }).reviewSeatCount;
+}
+
+function admissionReviewSeatCountOf(
+  policy?: unknown,
+  chains: object = { reviewer: [{ seatId: 'r1' }, { seatId: 'r2' }] },
+  seat: object = {},
+): unknown {
+  const value = admissionReviewSeatCountRaw(policy, chains, seat);
+  return typeof value === 'function' ? (value as () => number)() : value;
 }
 
 beforeEach(() => {
@@ -123,7 +132,7 @@ describe('live conductor policy.conductor.reviewQueueCap wiring', () => {
         { reviewer: [{ seatId: 'r1' }, { seatId: 'r2', state: 'inactive', until: '2026-12-27T00:00:00.000Z' }] },
       ),
     ).toBe(1);
-    // A paused seat: distinct steps of one seat still count once, and the paused seat not at all.
+    // A paused seat counts not at all.
     expect(
       admissionReviewSeatCountOf(
         { conductor: { enabled: true, reviewQueueCap: true } },
@@ -131,6 +140,35 @@ describe('live conductor policy.conductor.reviewQueueCap wiring', () => {
         { state: 'inactive', until: '2026-12-27T00:00:00.000Z' },
       ),
     ).toBe(0);
+  });
+
+  it('counts a seat that stands twice in the chain once', () => {
+    vi.useFakeTimers({ now: new Date(NOW) });
+    // Distinct steps of one seat still count once.
+    expect(
+      admissionReviewSeatCountOf(
+        { conductor: { enabled: true, reviewQueueCap: true } },
+        { reviewer: [{ seatId: 'r1' }, { seatId: 'r1' }] },
+      ),
+    ).toBe(1);
+  });
+
+  it('counts a reviewer seat again after its pause ended', () => {
+    vi.useFakeTimers({ now: new Date(NOW) });
+    const reviewSeatCount = admissionReviewSeatCountRaw(
+      { conductor: { enabled: true, reviewQueueCap: true } },
+      {
+        reviewer: [
+          { seatId: 'r1', state: 'inactive', until: '2026-12-27T00:00:00.000Z' },
+          { seatId: 'r2', state: 'inactive', until: '2026-12-27T00:00:00.000Z' },
+        ],
+      },
+    );
+    expect(typeof reviewSeatCount).toBe('function');
+    const count = reviewSeatCount as () => number;
+    expect(count()).toBe(0);
+    vi.setSystemTime(new Date('2026-12-28T00:00:00.000Z'));
+    expect(count()).toBe(2);
   });
 
   it('leaves the cap off with no active reviewer seat', () => {

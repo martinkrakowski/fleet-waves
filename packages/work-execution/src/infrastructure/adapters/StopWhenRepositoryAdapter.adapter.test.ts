@@ -900,6 +900,33 @@ describe('StopWhenRepositoryAdapter', () => {
     });
   });
 
+  it.each([
+    ['without a token', [{ id: 'stop-no-token', claimedAtIso: T0, expiresAtIso: isoAt(1000) }]],
+    ['without a remembered window', []],
+  ])('refuses to release a claim %s and changes nothing', async (_what, leases) => {
+    const dir = tempDir();
+    writeFileSync(storedFile(dir), JSON.stringify([{ ...pendingRecord('stop-no-token'), claimedAtIso: T0 }]));
+    writeFileSync(claimsFile(dir), JSON.stringify(leases));
+    const before = [readFileSync(storedFile(dir), 'utf8'), readFileSync(claimsFile(dir), 'utf8')];
+
+    expect(await new StopWhenRepositoryAdapter({ stateDir: dir }).releaseClaim('stop-no-token', 'some-token')).toEqual({
+      outcome: 'refused',
+      reason: 'already-claimed',
+    });
+    expect([readFileSync(storedFile(dir), 'utf8'), readFileSync(claimsFile(dir), 'utf8')]).toEqual(before);
+  });
+
+  it('stores the claims by the character codes of their ids, whatever the order of claiming', async () => {
+    const dir = tempDir();
+    const adapter = new StopWhenRepositoryAdapter({ stateDir: dir });
+    for (const id of ['b', 'B', 'a', 'a-1']) {
+      await adapter.add(pendingRecord(id));
+      expect((await adapter.claim(id, T0)).outcome).toBe('saved');
+    }
+    // A locale would put 'B' next to 'b'.
+    expect(rawStoredLeases(dir).map((lease) => lease.id)).toEqual(['B', 'a', 'a-1', 'b']);
+  });
+
   it('refuses a release without a valid token and leaves the file bytes unchanged', async () => {
     const dir = tempDir();
     const adapter = new StopWhenRepositoryAdapter({ stateDir: dir });
