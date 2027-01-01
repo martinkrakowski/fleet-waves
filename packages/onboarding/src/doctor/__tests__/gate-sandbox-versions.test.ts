@@ -40,6 +40,10 @@ describe('pure sandbox version comparison', () => {
       '24\n', '{"packageManager":"yarn@4.13.0"}');
     pass(EQUAL);
   });
+  it('compares the Yarn version in full, not numerically', () => {
+    fail('yarn 4.12.0 is listed, the repository asks for 4.12.00', NVMRC, '{"packageManager":"yarn@4.12.00"}');
+    pass(EQUAL);
+  });
   it('reports a difference of one tool when the other is unknown', () => {
     fail(`node 22.1.0 is listed, the repository asks for 24; ${noYarn}`, '24\n', '{"packageManager":"npm@10.0.0"}');
     fail(`${noNode}; yarn 4.12.0 is listed, the repository asks for 4.13.0`, 'lts/*\n', '{"packageManager":"yarn@4.13.0"}');
@@ -97,7 +101,7 @@ describe('pure sandbox version comparison', () => {
   });
   it('ignores other keys of package.json and other lines of the configuration', () => {
     const c = `${CONFIG}\n# comment\nset YARN_GLOBAL_FOLDER /srv/work/cache\nenv LANG\n`;
-    const p = '{"name":"other","private":true,"packageManager":"yarn@4.12.0","scripts":{"x":"y"}}';
+    const p = '{"name":"other","private":true,"length":3,"packageManager":"yarn@4.12.0","scripts":{"x":"y"}}';
     expect(cmp(c, NVMRC, p)).toEqual({ outcome: 'pass', reason: EQUAL });
     expect(cmp(c, '24\n', p).outcome).toBe('fail');
     expect(cmp(c, NVMRC, '{"packageManager":"yarn@4.13.0"}').outcome).toBe('fail');
@@ -170,7 +174,7 @@ describe('runDoctor gate-sandbox-versions line', () => {
 });
 describe('probeGateSandboxVersions', () => {
   it('treats a failed git before the pipe as unknown', async () => {
-    const local = { ...deps, localExecutor: scriptedExecutor([okRun(CONFIG), okRun('', 'git-status:128\n'), okRun(PKG, 'git-status:0\n')]) };
+    const local = { ...deps, localExecutor: scriptedExecutor([okRun(CONFIG), okRun('22\n', 'git-status:128\n'), okRun(PKG, 'git-status:0\n')]) };
     expect(await probeGateSandboxVersions('local', local)).toEqual({ outcome: 'unknown', reason: noNode });
   });
   it('reads a real configuration and a real repository', async () => {

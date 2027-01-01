@@ -13,7 +13,7 @@ const PLAIN_PATH = /^(\/[A-Za-z0-9._@+-]+)+$/;
 const NO_DOT_SEGMENT = /\/\.\.?(?:\/|$)/;
 const EXCLUDED_MOUNTS = new Set(['/usr', '/bin', '/sbin']);
 const VERSION_CHARS = /^[0-9]+(?:\.[0-9]+)*$/;
-const BANNED_KEYS = ['__proto__', 'constructor', 'prototype', 'length'];
+const BANNED_KEYS = ['__proto__', 'constructor', 'prototype'];
 const plainPath = (v: string): boolean => PLAIN_PATH.test(v) && !NO_DOT_SEGMENT.test(v);
 const overLimit = (t: string): boolean => Buffer.byteLength(t, 'utf8') > MAX_SANDBOX_TEXT_BYTES;
 const versionParts = (text: string, min: number, max: number): readonly bigint[] | undefined => {
@@ -83,9 +83,12 @@ const packageManagerVersion = (text: string | undefined): string | undefined => 
   const match = value === undefined ? null : /^yarn@([0-9.]+)$/.exec(value);
   return match !== null && versionParts(match[1], 3, 3) !== undefined ? match[1] : undefined;
 };
-const toolVerdict = (tool: string, named: string, wanted: string | undefined, missing: string) => {
+const same = (named: string, wanted: string): boolean => named === wanted;
+const toolVerdict = (
+  tool: string, named: string, wanted: string | undefined, missing: string, matches: (a: string, b: string) => boolean,
+) => {
   if (wanted === undefined) return { kind: 'unknown' as const, phrase: missing };
-  if (fits(named, wanted)) return { kind: 'fit' as const, phrase: `${tool} ${named} fits ${wanted}` };
+  if (matches(named, wanted)) return { kind: 'fit' as const, phrase: `${tool} ${named} fits ${wanted}` };
   return { kind: 'differ' as const, phrase: `${tool} ${named} is listed, the repository asks for ${wanted}` };
 };
 /** Compare the three bounded host texts; a proven difference wins over unknown. */
@@ -97,8 +100,8 @@ export function compareSandboxVersions(
   const named = namedSandboxVersions(config);
   if (named.outcome === 'unknown') return { outcome: 'unknown', reason: named.reason };
   const verdicts = [
-    toolVerdict('node', named.node, nvmrcVersion(nvmrc), 'no usable node version in the repository'),
-    toolVerdict('yarn', named.yarn, packageManagerVersion(packageJson), 'no usable yarn version in the repository'),
+    toolVerdict('node', named.node, nvmrcVersion(nvmrc), 'no usable node version in the repository', fits),
+    toolVerdict('yarn', named.yarn, packageManagerVersion(packageJson), 'no usable yarn version in the repository', same),
   ];
   if (verdicts.every((v) => v.kind === 'fit'))
     return { outcome: 'pass', reason: verdicts.map((v) => v.phrase).join(', ') };
