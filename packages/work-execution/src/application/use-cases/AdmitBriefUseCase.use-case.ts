@@ -197,7 +197,7 @@ function gateCommandsOf(notes: string): readonly string[] {
 const DEPENDS_ID = /^[A-Z][A-Z-]*\d[A-Za-z0-9-]*$/;
 
 function dependsIdsOf(text: string): readonly string[] {
-  const ids: string[] = [];
+  const ids = new Set<string>();
   for (const line of text.split('\n')) {
     const at = line.indexOf('DEPENDS:');
     if (at < 0) {
@@ -205,12 +205,12 @@ function dependsIdsOf(text: string): readonly string[] {
     }
     for (const match of line.slice(at + 'DEPENDS:'.length).matchAll(/[A-Za-z0-9-]+/g)) {
       const word = match[0];
-      if (word.toLowerCase() !== 'none' && DEPENDS_ID.test(word) && !ids.includes(word)) {
-        ids.push(word);
+      if (word.toLowerCase() !== 'none' && DEPENDS_ID.test(word)) {
+        ids.add(word);
       }
     }
   }
-  return ids;
+  return [...ids];
 }
 
 function commandInVerificationLine(raw: string): readonly string[] {
