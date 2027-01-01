@@ -7,7 +7,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { resolveConductorPolicy, type FleetInstallation, type ForgeSectionV2 } from '@fleet/installation';
 import type { StartLaneRunResult } from '@fleet/work-execution';
@@ -334,10 +334,7 @@ describe('conductor start incomplete ledger (AD-2)', () => {
     }));
 
     expect(result.code).toBe(1);
-    expect(result.stderr).toEqual([
-      'start-refusal-unrecorded\n',
-      'start-incomplete-unrecorded step=brief reason=brief-rejected\n',
-    ]);
+    expect(result.stderr).toEqual(['start-incomplete-unrecorded step=brief reason=brief-rejected\n']);
     expect(JSON.parse(result.stdout[0]!)).toMatchObject({
       outcome: 'incomplete',
       step: 'brief',
@@ -489,59 +486,17 @@ describe('conductor start incomplete ledger (AD-2)', () => {
 });
 
 describe('conductor start refused for its brief', () => {
-  const REASON = 'brief-rejected: acceptanceSpec command 8 names a test file by its repository path; use server/example.test.ts';
-  const refusal = (attemptId: string, reason = REASON): StartLaneRunResult => ({
-    outcome: 'incomplete', runId: RUN_ID, attemptId, step: 'brief', reason,
-  });
-
-  async function startsOf(results: readonly StartLaneRunResult[]) {
+  it('leaves one notice at the work order, and prints one line when it cannot', async () => {
     const dir = tempStateDir();
     const briefPath = join(dir, BRIEF_FILE);
-    writeFileSync(briefPath, JSON.stringify(briefFixture()), 'utf8');
+    writeFileSync(briefPath, JSON.stringify({ ...briefFixture(), prNotes: undefined }), 'utf8');
     const runtime = runtimeOf(dir);
-    for (const result of results) {
-      const { stderr } = await runStart(runtime, dir, ['--brief-request', briefPath, '--tier', '2'], fakeDriver(result));
-      expect(stderr).toEqual([]);
-    }
+    vi.spyOn(runtime.conductor.profileRead, 'readProjectProfile').mockResolvedValue({ repository: 'repo-example-1' } as never);
+    const start = () => runStart(runtime, dir, ['--brief-request', briefPath, '--tier', '2'], fakeDriver({ outcome: 'refused', reason: 'pr-notes-missing' }));
+    expect(await start()).toMatchObject({ code: 1, stderr: [] });
     const { items } = await runtime.coordination.listAttentionItems.listAttentionItems({ kind: 'start-refused' });
-    return items.map(({ item }) => item);
-  }
-
-  it('leaves one notice at the work order with the reason, however often the start is tried', async () => {
-    const items = await startsOf([refusal('attempt-1'), refusal('attempt-2'), refusal('attempt-3')]);
-    expect(items).toHaveLength(1);
-    expect(items[0]).toMatchObject({
-      state: 'open',
-      workOrderId: 'wo-example-1',
-      subject: { kind: 'work-order', ref: 'wo-example-1' },
-      raisedCount: 1,
-    });
-    expect(items[0]!.summary).toContain(REASON);
-  });
-
-  it('names only the code when the reason holds a text the notice may not carry', async () => {
-    const items = await startsOf([refusal('attempt-1', `brief-rejected: token ghp_${'a'.repeat(36)}`)]);
-    expect(items).toHaveLength(1);
-    expect(items[0]!.summary).toContain('brief: brief-rejected. ');
-  });
-
-  it('closes the notice when a later start gets past the brief, and only then', async () => {
-    const started: StartLaneRunResult = {
-      outcome: 'started', runId: RUN_ID, attemptId: 'attempt-2', hostName: 'host-example-1', worktreePath: '/tmp/example',
-    };
-    const cases: readonly (readonly [StartLaneRunResult, string])[] = [
-      [started, 'cleared'],
-      [{ outcome: 'no-capacity' } as StartLaneRunResult, 'cleared'],
-      [{ outcome: 'no-capacity', reason: 'base-red' } as StartLaneRunResult, 'open'],
-      [{ outcome: 'refused', reason: 'halted' }, 'open'],
-    ];
-    for (const [later, state] of cases) {
-      expect(await startsOf([refusal('attempt-1'), later]), JSON.stringify(later)).toMatchObject([{ state }]);
-    }
-  });
-
-  it('leaves a notice for a brief without its required parts and none for a refusal that may pass later', async () => {
-    expect(await startsOf([{ outcome: 'refused', reason: 'pr-notes-missing' }])).toHaveLength(1);
-    expect(await startsOf([{ outcome: 'refused', reason: 'halted' }, { outcome: 'no-capacity' } as StartLaneRunResult])).toEqual([]);
+    expect(items).toMatchObject([{ item: { state: 'open', workOrderId: 'wo-example-1', subject: { kind: 'work-order', ref: 'wo-example-1' } } }]);
+    vi.spyOn(runtime.coordination.listAttentionItems, 'listAttentionItems').mockRejectedValue(new Error('example store failure'));
+    expect(await start()).toMatchObject({ code: 1, stderr: ['start-refusal-unrecorded\n'] });
   });
 });

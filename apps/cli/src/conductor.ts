@@ -1003,8 +1003,7 @@ async function startCommand(
     nowIso: nowIsoOf(options),
     ...(resume === null ? {} : { resume }),
   });
-  const order = { projectId: brief.projectId as string, workOrderId: brief.workOrderId as string };
-  if ((await noteStartRefusal(runtime.coordination, order, result)) === 'failed') {
+  if ((await noteStartRefusal(runtime, brief as never, result)) === 'failed') {
     io.stderr('start-refusal-unrecorded\n');
   }
   if (result.outcome === 'incomplete') {

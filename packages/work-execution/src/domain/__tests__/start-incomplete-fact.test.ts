@@ -7,9 +7,9 @@ import { describe, expect, it } from 'vitest';
 
 import {
   crashedStartNoticeSummary,
-  finalStartRefusalReason,
   readStartIncompleteFact,
   readStartIncompleteFactList,
+  startAnswerNamesBrief,
   startIncompleteReasonCode,
   type StartIncompleteFact,
 } from '../start-incomplete-fact.js';
@@ -169,24 +169,11 @@ describe('startIncompleteReasonCode', () => {
   });
 });
 
-describe('finalStartRefusalReason', () => {
-  it('names the reason of a refusal that depends on the brief alone, and nothing else', () => {
-    const cases: readonly (readonly [string, unknown, boolean])[] = [
-      ['incomplete', 'brief-rejected: a detail', true],
-      ['incomplete', 'brief-rejected', true],
-      ['incomplete', 'brief-acceptance-spec-shell: a detail', true],
-      ['incomplete', 'worktree-git-refused', false],
-      ['incomplete', 'no-first-pass-seat', false],
-      ['refused', 'pr-notes-missing', true],
-      ['refused', 'no-acceptance-spec', true],
-      ['refused', 'no-seat-plan', false],
-      ['refused', 'halted', false],
-      ['no-capacity', 'path-overlap', false],
-      ['started', undefined, false],
-      ['incomplete', 7, false],
-    ];
-    for (const [outcome, reason, final] of cases) {
-      expect(finalStartRefusalReason(outcome, reason), `${outcome} ${String(reason)}`).toBe(final ? reason : null);
-    }
+describe('startAnswerNamesBrief', () => {
+  it('is true for the codes of a brief, with or without a detail, and for nothing else', () => {
+    const named = ['brief-rejected: a detail', 'brief-rejected', 'brief-acceptance-spec-shell: a detail', 'no-acceptance-spec', 'pr-notes-missing'];
+    const others = ['brief-rejected-later', 'worktree-git-refused', 'no-first-pass-seat', 'no-seat-plan', 'halted', '', undefined, 7];
+    expect(named.filter((reason) => !startAnswerNamesBrief(reason))).toEqual([]);
+    expect(others.filter(startAnswerNamesBrief)).toEqual([]);
   });
 });

@@ -1,10 +1,11 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { ConductorHaltAdapter, InvariantSnapshotAdapter, WorkOrderRepositoryAdapter, deadWaitOf, type WorkOrderRecord } from '@fleet/work-execution';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { createFleetCliRuntime } from '../composition.js';
 import { composeSentinelRun, readStrandedWorkOrders, type StrandedWorkOrdersDeps } from '../sentinel.js';
 
 // The real rule, wrapped so a test can count the records it is given.
@@ -319,6 +320,27 @@ describe('readStrandedWorkOrders', () => {
       expect(await composed()).toEqual([row(minutesAgo(30))]);
     } finally {
       read.mockRestore();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it('reads the notices of refused starts in a composed pass, and never writes to a file it cannot read', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'sentinel-stranded-'));
+    try {
+      await new WorkOrderRepositoryAdapter({ stateDir }).saveWorkOrder(order('wo-refused', { updatedAtIso: minutesAgo(1) }) as unknown as WorkOrderRecord);
+      const body = { projectId: 'proj-1', kind: 'start-refused', subject: { kind: 'work-order', ref: 'wo-refused' }, workOrderId: 'wo-refused', summary: 'refused' };
+      await createFleetCliRuntime({ stateDir }).coordination.recordAttentionItem.recordAttentionItem(body, 'conductor');
+      const env = { FLEET_SENTINEL_DRIVER_UNIT: 'fleet-v2-sentinel-test.service', FLEET_SENTINEL_WORKTREE_CLONE: tmpdir(), FLEET_SENTINEL_WORKTREE_LIMIT: '10' };
+      const inv24 = async (): Promise<unknown> => {
+        const pass = await composeSentinelRun({ stateDir, now: () => NOW, env })({ nowIso: NOW, deadlineMs: 20_000 });
+        return pass.outcome === 'ok' ? pass.results.find((entry) => entry.id === 'INV24') : pass;
+      };
+      expect(await inv24()).toMatchObject({ verdict: 'fail', evidence: ['stranded=1', 'thresholdMin=60', 'wo-refused=start-refused'] });
+      writeFileSync(join(stateDir, 'attention-items.json'), '{');
+      expect(await inv24()).toMatchObject({ verdict: 'unknown' });
+      expect(readFileSync(join(stateDir, 'attention-items.json'), 'utf8')).toBe('{');
+      expect(readdirSync(stateDir).filter((name) => name.startsWith('attention-items.json'))).toEqual(['attention-items.json']);
+    } finally {
       rmSync(stateDir, { recursive: true, force: true });
     }
   }, 60_000);

@@ -191,18 +191,11 @@ export function startIncompleteReasonCode(reason: string): StartIncompleteReason
   return null;
 }
 
-/** The refusals of a start that depend on the brief alone: the same brief is refused again on every later start. */
-const FINAL_START_CODES: readonly string[] = ['brief-rejected', 'brief-acceptance-spec-shell', 'no-acceptance-spec', 'pr-notes-missing'];
+const BRIEF_CODES: readonly string[] = ['brief-rejected', 'brief-acceptance-spec-shell', 'no-acceptance-spec', 'pr-notes-missing'];
 
-/** The reason of a start the same brief can never pass, or null when a later start may still succeed. */
-export function finalStartRefusalReason(outcome: string, reason: unknown): string | null {
-  if (typeof reason !== 'string') {
-    return null;
-  }
-  if (outcome === 'refused') {
-    return FINAL_START_CODES.includes(reason) ? reason : null;
-  }
-  return outcome === 'incomplete' && FINAL_START_CODES.includes(startIncompleteReasonCode(reason) ?? '') ? reason : null;
+/** Whether a start answered with a code for its brief. No proof against the brief: a failure of its host has the same code. */
+export function startAnswerNamesBrief(reason: unknown): boolean {
+  return typeof reason === 'string' && BRIEF_CODES.includes(startIncompleteReasonCode(reason) ?? reason);
 }
 
 /** The single-line summary for a crashed-start attention item. */

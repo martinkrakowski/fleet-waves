@@ -92,10 +92,10 @@ describe('work-order register --brief-request', () => {
     rmSync(stateDir, { recursive: true, force: true });
   });
 
-  const register = async (content: unknown): Promise<unknown> => {
+  const register = async (content: unknown, over: Record<string, unknown> = {}): Promise<unknown> => {
     const file = path.join(stateDir, 'brief-request.json');
     writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content), 'utf8');
-    return workOrderCommands.register({ ...REQUEST, briefRequest: file }, runtime);
+    return workOrderCommands.register({ ...REQUEST, ...over, briefRequest: file }, runtime);
   };
   const stored = () => runtime.execution.workOrderRepository.findWorkOrderById(REQUEST.workOrderId);
 
@@ -107,6 +107,21 @@ describe('work-order register --brief-request', () => {
     });
     expect(await stored()).toBeNull();
     expect(await runtime.execution.listHeldWorkOrders.listHeldWorkOrders({})).toMatchObject({ held: [] });
+  });
+
+  it('keeps the predecessor of an order it refuses', async () => {
+    await workOrderCommands.register({ ...REQUEST }, runtime);
+    const next = { workOrderId: 'wo-example-2', supersedesWorkOrderId: REQUEST.workOrderId, retirePredecessor: true };
+    expect(await register(brief({ workOrderId: 'wo-example-2', acceptanceSpec: RECORDED_SPEC }), next)).toMatchObject({ outcome: 'refused' });
+    expect(await stored()).toMatchObject({ state: 'approved', revision: 1 });
+    expect(await register(brief({ workOrderId: 'wo-example-2' }), next)).toMatchObject({ outcome: 'registered' });
+    expect(await stored()).toMatchObject({ state: 'stopped' });
+  });
+
+  it('leaves a project without a profile to the answer of the registration itself', async () => {
+    const own = await workOrderCommands.register({ ...REQUEST, projectId: 'proj-2' }, runtime);
+    expect(own).not.toMatchObject({ outcome: 'registered' });
+    expect(await register(brief({ projectId: 'proj-2', acceptanceSpec: RECORDED_SPEC }), { projectId: 'proj-2' })).toEqual(own);
   });
 
   it('registers the same brief once its test files are named inside the package', async () => {
