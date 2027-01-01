@@ -10,10 +10,10 @@
  * and only while the log still ends with those bytes: the bytes another append
  * acknowledged are never erased.
  *
- * A cut back that is not made leaves the bytes of the append in the log. Those
- * bytes are then reported as written, with the count of bytes that are really in
- * the log: the count the caller holds covers every byte of the log, so the piece
- * is never written a second time and the log never grows past that count.
+ * A short write is refused, whether or not the cut back was made. The position
+ * of the caller stays where it was, so the unwritten part of the piece is never
+ * passed over and no data is lost. A cut back that is not made leaves the bytes
+ * of the append in the log: they are read again with the piece.
  */
 
 import { constants as fsConstants, promises as fs, type Stats } from 'node:fs';
@@ -137,19 +137,15 @@ export class WatchLogWriterAdapter implements WatchLogWriterPort {
         if (bytesWritten === bytes.length) {
           return { outcome: 'appended', bytes: bytesWritten };
         }
-        if (bytesWritten === 0) {
-          // Nothing was written: the log is as it was before the call.
-          return refusal('short-write');
+        if (bytesWritten > 0) {
+          // The bytes that were written are cut back, so the log is as it was
+          // before the call. A cut back that is not made changes nothing in the
+          // answer: those bytes stay in the log and are read again with the piece.
+          await this.cutBack(handle, stat.size, bytesWritten);
         }
-        if (await this.cutBack(handle, stat.size, bytesWritten)) {
-          // The bytes of this call are cut back: the log is as it was before the call.
-          return refusal('short-write');
-        }
-        // The cut back failed: the bytes of this call stay in the log. They are
-        // reported as written, with the count of bytes that are really in the log,
-        // so the caller's count covers them: the piece is never written a second
-        // time and the log never grows past the count the caller holds.
-        return { outcome: 'appended', bytes: bytesWritten };
+        // A short write is refused: the position of the caller stays where it
+        // was, so the unwritten part of the piece is never passed over.
+        return refusal('short-write');
       } finally {
         await handle.close();
       }
@@ -181,19 +177,18 @@ export class WatchLogWriterAdapter implements WatchLogWriterPort {
   /**
    * Cuts the bytes of one append back from the end of the log, so the log is as
    * it was before the call. The cut is made only while the log still ends with
-   * those bytes: the bytes another append acknowledged are never erased. False
-   * when the cut was not made.
+   * those bytes: the bytes another append acknowledged are never erased. A cut
+   * that fails leaves the bytes in the log and is not an error.
    */
-  private async cutBack(handle: FileHandle, before: number, written: number): Promise<boolean> {
+  private async cutBack(handle: FileHandle, before: number, written: number): Promise<void> {
     try {
       const now = await handle.stat();
       if (now.size !== before + written) {
-        return false;
+        return;
       }
       await handle.truncate(before);
-      return true;
     } catch {
-      return false;
+      // The bytes stay in the log; the answer of the append does not change.
     }
   }
 
