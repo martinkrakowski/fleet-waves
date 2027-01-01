@@ -1,4 +1,4 @@
-import { isAbsolute } from 'node:path';
+import { isAbsolute, normalize } from 'node:path';
 import { types } from 'node:util';
 
 import {
@@ -1437,6 +1437,37 @@ function parseAgyGuard(
 /** The largest gate slot count `runner.gateSlot.slots` accepts. */
 const MAX_GATE_SLOTS = 4096;
 
+/**
+ * The optional `runner.gateSlot.cacheRoot`: the absolute folder on that host
+ * below which every worktree gets a task cache of its own. Absent means no
+ * cache folder is declared, and nothing is filled in. The root folder is
+ * refused, also when it is written as `//` or `/.`, so the normalised path
+ * decides and not the text.
+ */
+function readGateSlotCacheRoot(
+  section: JsonObject,
+  fieldPath: string,
+  errors: string[],
+): { readonly value: string | undefined; readonly refused: boolean } {
+  if (!Object.hasOwn(section, 'cacheRoot')) {
+    return { value: undefined, refused: false };
+  }
+  const cacheRoot = readOptionalAbsolutePath(section, 'cacheRoot', `${fieldPath}.cacheRoot`, errors);
+  if (cacheRoot === undefined) {
+    return { value: undefined, refused: true };
+  }
+  if (normalize(cacheRoot) === '/') {
+    // The rule text is held in a local value on purpose: the positioned-error
+    // table (positioned-errors.ts) is outside this unit's files, and a rule it
+    // does not list is answered with the closed default ("not valid") instead
+    // of the reason. The line itself names the field.
+    const refusal = `${fieldPath}.cacheRoot: must not be the root folder`;
+    errors.push(refusal);
+    return { value: undefined, refused: true };
+  }
+  return { value: cacheRoot, refused: false };
+}
+
 function parseGateSlot(
   runner: JsonObject,
   runnerPath: string,
@@ -1457,7 +1488,8 @@ function parseGateSlot(
     errors.push(`${fieldPath}.slots: required`);
   }
   const slots = readOptionalPositiveInteger(section, 'slots', `${fieldPath}.slots`, errors);
-  if (path === undefined || slots === undefined) {
+  const cacheRoot = readGateSlotCacheRoot(section, fieldPath, errors);
+  if (path === undefined || slots === undefined || cacheRoot.refused) {
     return undefined;
   }
   // gate-slot opens one lock file per slot on every poll: keep the count small and exact.
@@ -1465,7 +1497,11 @@ function parseGateSlot(
     errors.push(`${fieldPath}.slots: must be an integer from 1 to ${MAX_GATE_SLOTS}`);
     return undefined;
   }
-  return { path, slots };
+  return {
+    path,
+    slots,
+    ...(cacheRoot.value !== undefined ? { cacheRoot: cacheRoot.value } : {}),
+  };
 }
 
 /**
