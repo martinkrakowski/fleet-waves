@@ -327,71 +327,145 @@ describe('CiFailureDetailsAdapter', () => {
   });
 
   describe('attestation app rule', () => {
-    const annotations = { exitCode: 0, stdout: '[]' };
-    const status = (name: string, state = 'SUCCESS'): Node => ({ __typename: 'StatusContext', context: name, state });
-    const readApps = async (
-      nodes: readonly Node[],
-      mustPassApps: unknown,
-      mustPass: readonly string[] = ['ci'],
-    ): Promise<HeadCiFailureDetails> => {
-      const answer = JSON.parse(rollup([...nodes, sonar({ isRequired: false, summary: RATING_SUMMARY })]).stdout) as {
+    const APP = 'github-actions';
+    const NAMED = { context: 'ci', appSlug: APP };
+    const status = (state: string): Node => ({ __typename: 'StatusContext', context: 'ci', state });
+    const byOther = (conclusion: string | null): Node => run('ci', conclusion, { databaseId: 5, checkSuite: { app: { slug: 'other-app' } } });
+    const readRule = async (nodes: readonly Node[], attestation: unknown, hasNextPage = false, calls: Call[] = []): Promise<HeadCiFailureDetails> => {
+      const answer = JSON.parse(rollup([...nodes, sonar({ isRequired: false, summary: RATING_SUMMARY })], hasNextPage).stdout) as {
         data: { repository: { object: Node } };
       };
       answer.data.repository.object['oid'] = HEAD;
-      return prAdapterOver({ exitCode: 0, stdout: JSON.stringify(answer) }, annotations, prFiles(DIFF_ADDING_40_TO_42)).readHeadCiFailureDetails({
-        headSha: HEAD,
-        pullRequestNumber: 7,
-        attestation: { mustPass, mustPassApps } as ReadHeadCiFailureDetailsRequest['attestation'],
-      });
+      const adapter = prAdapterOver({ exitCode: 0, stdout: JSON.stringify(answer) }, { exitCode: 0, stdout: '[]' }, prFiles(DIFF_ADDING_40_TO_42), calls);
+      return adapter.readHeadCiFailureDetails({ headSha: HEAD, pullRequestNumber: 7, attestation: attestation as ReadHeadCiFailureDetailsRequest['attestation'] });
     };
 
+    // [case, the contexts named ci, the class, passed by name alone, passed with the app]; undefined: the answer carries no verdict.
+    it.each<[string, readonly Node[], string, boolean | undefined, boolean | undefined]>([
+      ['absent', [], 'quality-only', false, false],
+      ['queued', [run('ci', null, { status: 'QUEUED' })], 'pending', false, false],
+      ['in progress', [run('ci', null)], 'pending', false, false],
+      ['passed', [run('ci', 'SUCCESS')], 'quality-only', true, true],
+      ['failed', [run('ci', 'FAILURE')], 'other', undefined, undefined],
+      ['neutral', [run('ci', 'NEUTRAL')], 'unknown', undefined, undefined],
+      ['skipped', [run('ci', 'SKIPPED')], 'quality-only', false, false],
+      ['cancelled', [run('ci', 'CANCELLED')], 'unknown', undefined, undefined],
+      ['passed twice', [run('ci', 'SUCCESS'), run('ci', 'SUCCESS')], 'quality-only', true, true],
+      ['passed once and queued once', [run('ci', 'SUCCESS'), run('ci', null, { status: 'QUEUED' })], 'pending', false, false],
+      ['passed once and skipped once', [run('ci', 'SUCCESS'), run('ci', 'SKIPPED')], 'quality-only', false, false],
+      ['passed by another app', [byOther('SUCCESS')], 'quality-only', true, false],
+      ['passed by each app', [run('ci', 'SUCCESS'), byOther('SUCCESS')], 'quality-only', true, false],
+      ['passed by the app and running by another', [run('ci', 'SUCCESS'), byOther(null)], 'pending', false, false],
+      ['passed by a run without an app', [run('ci', 'SUCCESS', { checkSuite: null })], 'quality-only', true, false],
+      ['a passed commit status', [status('SUCCESS')], 'quality-only', true, false],
+      ['a passed run beside a passed commit status', [run('ci', 'SUCCESS'), status('SUCCESS')], 'quality-only', true, false],
+      ['a malformed run', [run('ci', 'SUCCESS', { checkSuite: { app: { slug: 5 } } })], 'unknown', undefined, undefined],
+    ])('a named check that is %s', async (_title, nodes, failureClass, byName, withApp) => {
+      const nameCalls: Call[] = [];
+      const appCalls: Call[] = [];
+      const plain = await readRule(nodes, { mustPass: ['ci'] }, false, nameCalls);
+      const named = await readRule(nodes, { mustPass: ['ci'], mustPassApps: [NAMED] }, false, appCalls);
+      expect([plain.failureClass, plain.mustPassPassed]).toEqual([failureClass, byName]);
+      expect([named.failureClass, named.mustPassPassed]).toEqual([failureClass, withApp]);
+      expect(appCalls).toEqual(nameCalls);
+    });
+
+    it('an answer of more than one page carries no verdict with or without an app', async () => {
+      for (const rule of [{ mustPass: ['ci'] }, { mustPass: ['ci'], mustPassApps: [NAMED] }]) {
+        expect(await readRule([run('ci', 'SUCCESS')], rule, true)).toEqual(unknown());
+      }
+    });
+
     it('a required check by another app does not pass in the failure details read', async () => {
-      const ci = run('ci', 'SUCCESS');
-      expect((await readApps([ci], [{ context: 'ci', appSlug: 'github-actions' }])).mustPassPassed).toBe(true);
-      expect((await readApps([ci], [{ context: 'ci', appSlug: 'other-app' }])).mustPassPassed).toBe(false);
-      expect(await readApps([ci], [{ context: 'ci', appSlug: 'other-app' }, { context: 'gate', appSlug: 'github-actions' }])).toMatchObject({ mustPassPassed: false });
+      expect((await readRule([byOther('SUCCESS')], { mustPass: ['ci'], mustPassApps: [NAMED] })).mustPassPassed).toBe(false);
+      expect((await readRule([byOther('SUCCESS')], { mustPass: ['ci'], mustPassApps: [{ ...NAMED, appSlug: 'other-app' }] })).mustPassPassed).toBe(true);
     });
 
-    it('a commit status with the name of a required check does not pass when an app is named', async () => {
-      const ci = run('ci', 'SUCCESS');
-      expect((await readApps([ci, status('ci')], [{ context: 'ci', appSlug: 'github-actions' }])).mustPassPassed).toBe(false);
-      expect((await readApps([status('ci')], [{ context: 'ci', appSlug: 'github-actions' }])).mustPassPassed).toBe(false);
+    it('an app named for one check leaves the other checks to their names', async () => {
+      const gate = run('gate', 'SUCCESS', { checkSuite: { app: { slug: 'other-app' } } });
+      const rule = { mustPass: ['ci', 'gate'], mustPassApps: [NAMED] };
+      expect((await readRule([run('ci', 'SUCCESS'), gate], rule)).mustPassPassed).toBe(true);
+      expect((await readRule([byOther('SUCCESS'), gate], rule)).mustPassPassed).toBe(false);
     });
 
-    it('the same name once by each app does not pass, and a skipped run of the app does not either', async () => {
-      const byEachApp = [run('ci', 'SUCCESS'), run('ci', 'SUCCESS', { databaseId: 5, checkSuite: { app: { slug: 'other-app' } } })];
-      expect((await readApps(byEachApp, [{ context: 'ci', appSlug: 'github-actions' }])).mustPassPassed).toBe(false);
-      expect((await readApps(byEachApp, [{ context: 'ci', appSlug: 'other-app' }])).mustPassPassed).toBe(false);
-      expect((await readApps([run('ci', 'SKIPPED')], [{ context: 'ci', appSlug: 'github-actions' }])).mustPassPassed).toBe(false);
+    let executed = 0;
+    const accessor = (target: object, key: string, value: unknown): object =>
+      Object.defineProperty(target, key, {
+        enumerable: true,
+        get() {
+          executed += 1;
+          return value;
+        },
+      });
+    const trapped = <T extends object>(target: T): T =>
+      new Proxy(target, {
+        get(object, key) {
+          executed += 1;
+          return Reflect.get(object, key) as unknown;
+        },
+        getOwnPropertyDescriptor(object, key) {
+          executed += 1;
+          return Reflect.getOwnPropertyDescriptor(object, key);
+        },
+      });
+    const revoked = Proxy.revocable([NAMED], {});
+    revoked.revoke();
+
+    // Every accessor and trap here would hand out a usable value, so only refusing to run it answers false.
+    it.each<[string, unknown]>([
+      ['null', null],
+      ['a text', 'ci'],
+      ['an empty list', []],
+      ['an array-like object', { length: 1, 0: NAMED }],
+      ['a proxy', trapped([NAMED])],
+      ['a revoked proxy', revoked.proxy],
+      ['a hole', Array.from<unknown>({ length: 1 })],
+      ['an entry that is null', [null]],
+      ['an entry that is a text', ['ci']],
+      ['an entry that is a proxy', [trapped({ ...NAMED })]],
+      ['an entry behind an accessor', accessor([NAMED], '0', NAMED)],
+      ['an accessor context', [accessor({ ...NAMED }, 'context', 'ci')]],
+      ['an accessor app slug', [accessor({ ...NAMED }, 'appSlug', APP)]],
+      ['an entry without context', [{ appSlug: APP }]],
+      ['an entry without app slug', [{ context: 'ci' }]],
+      ['a name outside mustPass', [NAMED, { context: 'gate', appSlug: APP }]],
+      ['a name that stands twice', [NAMED, NAMED]],
+      ['a slug with a capital', [{ ...NAMED, appSlug: 'GitHub-actions' }]],
+      ['a slug that is a number', [{ ...NAMED, appSlug: 5 }]],
+    ])('a bad app list reads as not passed, without running or throwing anything: %s', async (_title, mustPassApps) => {
+      executed = 0;
+      const details = await readRule([run('ci', 'SUCCESS')], { mustPass: ['ci'], mustPassApps });
+      expect([details.failureClass, details.mustPassPassed, executed]).toEqual(['quality-only', false, 0]);
     });
 
-    it('a bad app list reads as not passed, never thrown', async () => {
-      const cases: readonly unknown[] = [
-        'ci',
-        { length: 1, 0: { context: 'ci', appSlug: 'github-actions' } },
-        Array.from({ length: 17 }, () => ({ context: 'ci', appSlug: 'github-actions' })),
-        ['ci'],
-        [{ context: 'gate', appSlug: 'github-actions' }],
-        [{ context: 'ci', appSlug: 'github-actions' }, { context: 'ci', appSlug: 'other-app' }],
-        [{ context: 'ci', appSlug: 'GitHub-actions' }],
-        [{ context: 'ci', appSlug: 'github_' }],
-        [{ context: 'ci', appSlug: 5 }],
-        [{ context: 'ci' }],
-        [{ appSlug: 'github-actions' }],
-        [null],
-      ];
-      for (const mustPassApps of cases) {
-        const details = await readApps([run('ci', 'SUCCESS')], mustPassApps);
-        expect(details.mustPassPassed, JSON.stringify(mustPassApps)).toBe(false);
+    it('sixteen named apps are read and seventeen are refused', async () => {
+      for (const [count, expected] of [[16, true], [17, false]] as const) {
+        const mustPass = Array.from({ length: count }, (_, index) => `job ${index}`);
+        const mustPassApps = mustPass.map((context) => ({ context, appSlug: APP }));
+        expect((await readRule(mustPass.map((name) => run(name, 'SUCCESS')), { mustPass, mustPassApps })).mustPassPassed).toBe(expected);
+      }
+    });
+
+    it('an app list behind an accessor reads as not passed and is not run', async () => {
+      executed = 0;
+      const details = await readRule([run('ci', 'SUCCESS')], accessor({ mustPass: ['ci'] }, 'mustPassApps', [NAMED]));
+      expect([details.failureClass, details.mustPassPassed, executed]).toEqual(['quality-only', false, 0]);
+    });
+
+    it('a reserved check name or app slug in the app list reads as not passed', async () => {
+      for (const reserved of ['__proto__', 'constructor', 'prototype']) {
+        const byReservedApp = run('ci', 'SUCCESS', { checkSuite: { app: { slug: reserved } } });
+        expect((await readRule([byReservedApp], { mustPass: ['ci'], mustPassApps: [{ ...NAMED, appSlug: reserved }] })).mustPassPassed).toBe(false);
+        const withReservedName = [run(reserved, 'SUCCESS')];
+        expect((await readRule(withReservedName, { mustPass: [reserved] })).mustPassPassed).toBe(true);
+        expect((await readRule(withReservedName, { mustPass: [reserved], mustPassApps: [{ context: reserved, appSlug: APP }] })).mustPassPassed).toBe(false);
       }
     });
 
     it('a rule without app names still reads the pass by name alone', async () => {
-      expect((await readApps([run('ci', 'SUCCESS')], undefined)).mustPassPassed).toBe(true);
-    });
-
-    it('an empty app list names no app and still reads the pass by name alone', async () => {
-      expect((await readApps([run('ci', 'SUCCESS')], [])).mustPassPassed).toBe(true);
+      for (const rule of [{ mustPass: ['ci'] }, { mustPass: ['ci'], mustPassApps: undefined }]) {
+        expect((await readRule([run('ci', 'SUCCESS')], rule)).mustPassPassed).toBe(true);
+      }
     });
   });
 

@@ -58,8 +58,10 @@ const MAX_MUST_PASS_APPS = 16;
 const APP_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,99}$/;
 /** A forge answer larger than this is never parsed. */
 const MAX_FORGE_ANSWER_BYTES = 1024 * 1024;
-/** A check name or app slug one of these never matches anything. */
-const RESERVED_NAMES: readonly string[] = ['__proto__', 'constructor', 'prototype'];
+/** The check run statuses of a run that has not ended. */
+const RUNNING_RUN_STATUSES: ReadonlySet<string> = new Set(['queued', 'in_progress', 'waiting', 'pending', 'requested']);
+/** A rule that names one of these as a check or an app is refused. */
+const RESERVED_NAMES: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 
 type RequiredContexts =
   | { readonly status: 'known'; readonly contexts: ReadonlySet<string> }
@@ -249,43 +251,48 @@ function readIgnoredStatus(
     : null;
 }
 
-/**
- * A validated copy of the app-named checks; null when the field is present but unusable. An empty list
- * names no app at all, so it reads as the absent field and the rule keeps its name-only meaning.
- */
-function readMustPassApps(
+type NamedApps = NonNullable<AttestationCiRule['mustPassApps']>;
+
+/** A validated copy of one app-named check; null for anything unusable, a name in `seen` included. */
+function readNamedApp(
   raw: unknown,
   mustPass: ReadonlySet<string>,
-): AttestationCiRule['mustPassApps'] | null {
+  seen: ReadonlySet<string>,
+): NamedApps[number] | null {
+  const context = plainField(raw, 'context').value;
+  const appSlug = plainField(raw, 'appSlug').value;
+  if (typeof context !== 'string' || !mustPass.has(context) || seen.has(context)) {
+    return null;
+  }
+  if (typeof appSlug !== 'string' || !APP_SLUG_PATTERN.test(appSlug)) {
+    return null;
+  }
+  return RESERVED_NAMES.has(context) || RESERVED_NAMES.has(appSlug) ? null : { context, appSlug };
+}
+
+/**
+ * A validated copy of the app-named checks, undefined when the field is absent and null when it is present
+ * but unusable. An empty list is unusable: a rule that means to name an app and names none is not loosened.
+ * May throw on a revoked Proxy; the caller reads that as unusable.
+ */
+function readMustPassApps(raw: unknown, mustPass: ReadonlySet<string>): NamedApps | null | undefined {
   if (raw === undefined) {
     return undefined;
   }
-  try {
-    if (!Array.isArray(raw) || types.isProxy(raw) || raw.length > MAX_MUST_PASS_APPS) {
-      return null;
-    }
-    if (raw.length === 0) {
-      return undefined;
-    }
-    const entries: { readonly context: string; readonly appSlug: string }[] = [];
-    const seen = new Set<string>();
-    for (let index = 0; index < raw.length; index += 1) {
-      const entry = dataValue(raw, String(index));
-      const context = entry.ok ? plainField(entry.value, 'context').value : undefined;
-      const appSlug = entry.ok ? plainField(entry.value, 'appSlug').value : undefined;
-      if (typeof context !== 'string' || !mustPass.has(context) || seen.has(context)) {
-        return null;
-      }
-      if (typeof appSlug !== 'string' || !APP_SLUG_PATTERN.test(appSlug)) {
-        return null;
-      }
-      seen.add(context);
-      entries.push({ context, appSlug });
-    }
-    return entries;
-  } catch {
+  if (!Array.isArray(raw) || types.isProxy(raw) || raw.length === 0 || raw.length > MAX_MUST_PASS_APPS) {
     return null;
   }
+  const entries: NamedApps[number][] = [];
+  const seen = new Set<string>();
+  for (let index = 0; index < raw.length; index += 1) {
+    const entry = readNamedApp(dataValue(raw, String(index)).value, mustPass, seen);
+    if (entry === null) {
+      return null;
+    }
+    seen.add(entry.context);
+    entries.push(entry);
+  }
+  return entries;
 }
 
 /**
@@ -349,59 +356,43 @@ function answerField(source: unknown, key: string): { readonly ok: boolean; read
     : dataValue(source, key);
 }
 
-/** One check run of the check-runs answer as its named fields; null when a needed field is missing or mistyped. */
-function readCheckRunEntry(run: unknown): {
-  readonly name: unknown;
-  readonly headSha: unknown;
-  readonly appSlug: unknown;
-  readonly status: unknown;
-  readonly conclusion: unknown;
-} | null {
-  const name = answerField(run, 'name');
-  const headSha = answerField(run, 'head_sha');
-  const app = answerField(run, 'app');
-  const status = answerField(run, 'status');
-  const conclusion = answerField(run, 'conclusion');
-  if (!name.ok || !headSha.ok || !status.ok || !conclusion.ok || !app.ok) {
-    return null;
+/** What the forge shows for the app-named checks: all passed, one still runs, or anything else. */
+type AppProof = 'passed' | 'running' | 'unproven';
+
+/** One check run of the asked name: only a run of this app at this head counts, and only a success passes. */
+function proofOfRun(run: unknown, { context, appSlug }: NamedApps[number], headSha: string): AppProof {
+  const isAskedRun =
+    answerField(run, 'name').value === context &&
+    answerField(run, 'head_sha').value === headSha &&
+    answerField(answerField(run, 'app').value, 'slug').value === appSlug;
+  if (!isAskedRun) {
+    return 'unproven';
   }
-  const slug = answerField(app.value, 'slug');
-  return slug.ok
-    ? { name: name.value, headSha: headSha.value, appSlug: slug.value, status: status.value, conclusion: conclusion.value }
-    : null;
+  const status = answerField(run, 'status').value;
+  const conclusion = answerField(run, 'conclusion').value;
+  if (status === 'completed') {
+    return conclusion === 'success' ? 'passed' : 'unproven';
+  }
+  return typeof status === 'string' && RUNNING_RUN_STATUSES.has(status) && conclusion === null
+    ? 'running'
+    : 'unproven';
 }
 
-/** A check name or app slug that matches nothing: the answer can never prove one of these. */
-function isReservedName(value: unknown): boolean {
-  return typeof value === 'string' && RESERVED_NAMES.includes(value);
+/** All proofs as one: a single unproven one outranks a running one, which outranks a passed one. */
+function weakestProof(proofs: readonly AppProof[]): AppProof {
+  if (proofs.length === 0 || proofs.includes('unproven')) {
+    return 'unproven';
+  }
+  return proofs.includes('running') ? 'running' : 'passed';
 }
 
-/** Whether the check-runs answer proves that every run of this name was this app's and succeeded. */
-function provesAppCheckRun(payload: unknown, context: string, appSlug: string, headSha: string): boolean {
-  const runs = answerField(payload, 'check_runs');
-  const totalCount = answerField(payload, 'total_count');
-  if (!runs.ok || !Array.isArray(runs.value) || runs.value.length < 1) {
-    return false;
+/** The proof of one complete check-runs answer; an empty, truncated or malformed one is unproven. */
+function proofOfRuns(payload: unknown, named: NamedApps[number], headSha: string): AppProof {
+  const runs = answerField(payload, 'check_runs').value;
+  if (!Array.isArray(runs) || answerField(payload, 'total_count').value !== runs.length) {
+    return 'unproven';
   }
-  if (typeof totalCount.value !== 'number' || !Number.isInteger(totalCount.value)) {
-    return false;
-  }
-  if (totalCount.value !== runs.value.length) {
-    return false;
-  }
-  return runs.value.every((run) => {
-    const entry = readCheckRunEntry(run);
-    return (
-      entry !== null &&
-      !isReservedName(entry.name) &&
-      entry.name === context &&
-      entry.headSha === headSha &&
-      !isReservedName(entry.appSlug) &&
-      entry.appSlug === appSlug &&
-      entry.status === 'completed' &&
-      entry.conclusion === 'success'
-    );
-  });
+  return weakestProof(runs.map((run) => proofOfRun(run, named, headSha)));
 }
 
 /** Whether every statuses entry is well formed and none carries one of the app-named check names. */
@@ -428,26 +419,39 @@ async function readForgeAnswer(
 }
 
 /**
- * The forge proof for app-named checks: every asked name must be check runs of the named app that all
- * succeeded, and no commit status may carry the name. Any doubt is false, so the CI state stays `unknown`.
+ * The forge proof for app-named checks: every run of every asked name is the named app's, and no commit
+ * status carries the name. Any doubt is `unproven`; `running` needs the same proof with a run not ended yet.
  */
 async function proveAppChecks(
   runGh: NonNullable<ForgeEvidenceOptions['runGh']>,
   commitPath: string,
   headSha: string,
-  apps: NonNullable<AttestationCiRule['mustPassApps']>,
-): Promise<boolean> {
-  for (const { context, appSlug } of apps) {
+  apps: NamedApps,
+): Promise<AppProof> {
+  const proofs: AppProof[] = [];
+  for (const named of apps) {
     const runs = await readForgeAnswer(
       runGh,
-      `${commitPath}/check-runs?check_name=${encodeURIComponent(context)}&filter=latest&per_page=100`,
+      `${commitPath}/check-runs?check_name=${encodeURIComponent(named.context)}&filter=latest&per_page=100`,
     );
-    if (runs === null || !provesAppCheckRun(runs, context, appSlug, headSha)) {
-      return false;
+    const proof = proofOfRuns(runs, named, headSha);
+    if (proof === 'unproven') {
+      return proof;
     }
+    proofs.push(proof);
   }
   const statuses = await readForgeAnswer(runGh, `${commitPath}/statuses?per_page=100`);
-  return statuses !== null && statusesHoldNoNamedContext(statuses, new Set(apps.map((entry) => entry.context)));
+  return statusesHoldNoNamedContext(statuses, new Set(apps.map((entry) => entry.context)))
+    ? weakestProof(proofs)
+    : 'unproven';
+}
+
+/** The answer after the app proof: it only ever narrows, a pass to a wait and either of them to `unknown`. */
+function narrowedBy(proof: AppProof, classified: CiClassification): CiClassification {
+  if (proof === 'passed') {
+    return classified;
+  }
+  return { ...classified, ciState: proof === 'running' ? 'pending' : 'unknown' };
 }
 
 /** True only when the payload shows no check run at all under the asked name. */
@@ -558,9 +562,7 @@ export class ForgeEvidenceAdapter implements ForgeEvidencePort {
     ) {
       return classified;
     }
-    return (await proveAppChecks(runGh, commitPath, headSha, rule.mustPassApps))
-      ? classified
-      : { ...classified, ciState: 'unknown' };
+    return narrowedBy(await proveAppChecks(runGh, commitPath, headSha, rule.mustPassApps), classified);
   }
 
   /**
@@ -624,11 +626,8 @@ export class ForgeEvidenceAdapter implements ForgeEvidencePort {
       if (attestation === null) {
         return unreadable();
       }
-      const needsAppProof =
-        attestation !== undefined &&
-        attestation.mustPassApps !== undefined &&
-        (staticStatus.ciState === 'pass' || staticStatus.ciState === 'pending');
-      if (!needsAppProof) {
+      // A static status names no app, so its pass is no proof; a static wait or failure passes nothing.
+      if (attestation?.mustPassApps === undefined || staticStatus.ciState !== 'pass') {
         return staticStatus;
       }
     }

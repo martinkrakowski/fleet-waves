@@ -671,35 +671,56 @@ type AttestationRule = NonNullable<ReadHeadCiFailureDetailsRequest['attestation'
 const APP_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,99}$/;
 const MAX_MUST_PASS_APPS = 16;
 
-/**
- * The app-named checks of the rule, read as `mustPassApps`; undefined when the rule names no app, and
- * null when it names one in a way the rule cannot carry, which makes the whole field not passed. An empty
- * list names no app at all, so it reads as the absent field and the names decide alone.
- */
-function readMustPassApps(
-  raw: AttestationRule['mustPassApps'],
-  mustPass: readonly string[],
-): AttestationRule['mustPassApps'] | null {
-  if (raw === undefined) {
-    return undefined;
+/** A rule that names one of these as a check or an app is refused. */
+const RESERVED_NAMES: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+
+/** One own data property, never running a getter or a Proxy trap; `ok` is false for either of those. */
+function ownDataOf(source: unknown, key: string): { readonly ok: boolean; readonly value?: unknown } {
+  if (typeof source !== 'object' || source === null || types.isProxy(source)) {
+    return { ok: false };
   }
-  if (!Array.isArray(raw) || raw.length > MAX_MUST_PASS_APPS) {
+  const descriptor = Object.getOwnPropertyDescriptor(source, key);
+  if (descriptor === undefined) {
+    return { ok: true };
+  }
+  return 'value' in descriptor ? { ok: true, value: descriptor.value } : { ok: false };
+}
+
+/**
+ * The app of each app-named check of the rule, by check name: empty when the rule has no such field, and null
+ * when it has one that is unusable (an empty list included), which makes the whole rule not passed.
+ */
+function namedAppsOf(attestation: AttestationRule): ReadonlyMap<string, string> | null {
+  const apps = new Map<string, string>();
+  const field = ownDataOf(attestation, 'mustPassApps');
+  if (!field.ok) {
     return null;
   }
-  if (raw.length === 0) {
-    return undefined;
+  const raw = field.value;
+  if (raw === undefined) {
+    return apps;
   }
-  const read = new Set<string>();
-  for (const entry of raw) {
-    if (!isRecord(entry) || typeof entry['context'] !== 'string' || typeof entry['appSlug'] !== 'string') {
+  if (types.isProxy(raw) || !Array.isArray(raw) || raw.length === 0 || raw.length > MAX_MUST_PASS_APPS) {
+    return null;
+  }
+  for (let index = 0; index < raw.length; index += 1) {
+    const entry = ownDataOf(raw, String(index)).value;
+    const context = ownDataOf(entry, 'context').value;
+    const appSlug = ownDataOf(entry, 'appSlug').value;
+    if (!isNewCheckName(context, attestation.mustPass, apps) || !isAppSlug(appSlug)) {
       return null;
     }
-    if (!mustPass.includes(entry['context']) || read.has(entry['context']) || !APP_SLUG_PATTERN.test(entry['appSlug'])) {
-      return null;
-    }
-    read.add(entry['context']);
+    apps.set(context, appSlug);
   }
-  return raw;
+  return apps;
+}
+
+function isNewCheckName(value: unknown, mustPass: readonly string[], seen: ReadonlyMap<string, string>): value is string {
+  return typeof value === 'string' && mustPass.includes(value) && !seen.has(value) && !RESERVED_NAMES.has(value);
+}
+
+function isAppSlug(value: unknown): value is string {
+  return typeof value === 'string' && APP_SLUG_PATTERN.test(value) && !RESERVED_NAMES.has(value);
 }
 
 /** True only when the answer shows no check run at all under the asked name. */
@@ -763,25 +784,24 @@ async function countedContextsOf(
   return read.oid === headSha ? await withoutOwnPendingStatus(read.contexts, attestation.ignorePendingStatus, gh, commitPath) : null;
 }
 
-/** Whether every check the rule names is listed and passed each time it is listed; a skipped one is not passed. */
+/**
+ * Whether every check the rule names is listed and passed each time it is listed; a skipped one is not passed.
+ * Where the rule names an app, each listed one must also be a check run of that app.
+ */
 function mustPassField(contexts: readonly ContextFact[], attestation: AttestationRule | undefined): { readonly mustPassPassed?: boolean } {
   if (attestation === undefined) {
     return {};
   }
-  const { mustPass, mustPassApps } = attestation;
-  const apps = readMustPassApps(mustPassApps, mustPass);
+  const apps = namedAppsOf(attestation);
   if (apps === null) {
     return { mustPassPassed: false };
   }
+  const { mustPass } = attestation;
   const passed = (name: string): boolean => {
     const named = contexts.filter((context) => context.name === name);
-    if (named.length === 0) {
-      return false;
-    }
-    const app = apps?.find((entry) => entry.context === name);
-    return app === undefined
-      ? named.every((context) => context.passing)
-      : named.every((context) => context.kind === 'check-run' && context.appSlug === app.appSlug && context.passing);
+    const app = apps.get(name);
+    const byApp = (context: ContextFact): boolean => app === undefined || (context.kind === 'check-run' && context.appSlug === app);
+    return named.length > 0 && named.every((context) => context.passing && byApp(context));
   };
   return { mustPassPassed: mustPass.length > 0 && mustPass.every(passed) };
 }

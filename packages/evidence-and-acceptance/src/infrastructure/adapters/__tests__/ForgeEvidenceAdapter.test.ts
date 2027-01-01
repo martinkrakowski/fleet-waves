@@ -45,25 +45,18 @@ function namedChecks(entries: readonly (readonly [string, string])[], exitCode =
   return { exitCode, stdout: JSON.stringify(entries.map(([name, bucket]) => ({ name, bucket }))) };
 }
 
-/** The check-runs answer of the forge for one `check_name` read. */
-function checkRunsAnswer(
-  runs: readonly Record<string, unknown>[],
-  totalCount: unknown = undefined,
-): GhCommandResult {
-  const payload: Record<string, unknown> = {
-    total_count: totalCount === undefined ? runs.length : totalCount,
-    check_runs: runs,
-  };
+function jsonAnswer(payload: unknown): GhCommandResult {
   return { exitCode: 0, stdout: JSON.stringify(payload) };
+}
+
+/** The check-runs answer of the forge for one `check_name` read. */
+function checkRunsAnswer(runs: readonly unknown[], totalCount: unknown = runs.length): GhCommandResult {
+  return jsonAnswer({ total_count: totalCount, check_runs: runs });
 }
 
 /** One completed successful check run of one app, as the check-runs answer holds it. */
 function appCheckRun(name: string, slug: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
   return { name, head_sha: HEAD, app: { slug }, status: 'completed', conclusion: 'success', ...extra };
-}
-
-function statusesAnswer(entries: readonly Record<string, unknown>[]): GhCommandResult {
-  return { exitCode: 0, stdout: JSON.stringify(entries) };
 }
 
 function threadsResponse(totalCount: number, unresolvedCount: number): GhCommandResult {
@@ -612,270 +605,254 @@ describe('ForgeEvidenceAdapter attestation rule', () => {
 });
 
 describe('ForgeEvidenceAdapter attestation app rule', () => {
-  const APP_SLUG = 'github-actions';
-  const APP_ENTRY = { context: 'gate', appSlug: APP_SLUG };
-  /** The four gh calls of today for this request, before the app proof adds any. */
-  const BASE_CALLS = [
-    ['api', `repos/${OWNER}/${REPO}/commits/${HEAD}/pulls`],
-    ['pr', 'checks', String(PR_NUMBER), '-R', `${OWNER}/${REPO}`, '--json', 'name,bucket'],
-    ['api', `repos/${OWNER}/${REPO}/commits/${HEAD}/pulls`],
-    [
-      'api',
-      'graphql',
-      '-f',
-      `query=${UNRESOLVED_THREADS_QUERY}`,
-      '-F',
-      `owner=${OWNER}`,
-      '-F',
-      `repo=${REPO}`,
-      '-F',
-      `number=${PR_NUMBER}`,
-    ],
+  const APP = 'github-actions';
+  const NAMED = { context: 'gate', appSlug: APP };
+  const COMMIT_PATH = `repos/${OWNER}/${REPO}/commits/${HEAD}`;
+  const PULLS_CALL = ['api', `${COMMIT_PATH}/pulls`];
+  const CHECKS_CALL = ['pr', 'checks', String(PR_NUMBER), '-R', `${OWNER}/${REPO}`, '--json', 'name,bucket'];
+  const THREADS_CALL = [
+    'api', 'graphql', '-f', `query=${UNRESOLVED_THREADS_QUERY}`,
+    '-F', `owner=${OWNER}`, '-F', `repo=${REPO}`, '-F', `number=${PR_NUMBER}`,
   ];
-  const CHECK_RUNS_CALL = ['api', `repos/${OWNER}/${REPO}/commits/${HEAD}/check-runs?check_name=gate&filter=latest&per_page=100`];
-  const STATUSES_CALL = ['api', `repos/${OWNER}/${REPO}/commits/${HEAD}/statuses?per_page=100`];
+  /** Every gh call of a read whose rule names no app. */
+  const BASE_CALLS = [PULLS_CALL, CHECKS_CALL, PULLS_CALL, THREADS_CALL];
+  const runsCall = (name: string): readonly string[] => ['api', `${COMMIT_PATH}/check-runs?check_name=${name}&filter=latest&per_page=100`];
+  const STATUSES_CALL = ['api', `${COMMIT_PATH}/statuses?per_page=100`];
+  const NO_STATUSES = jsonAnswer([]);
 
-  const read = async (
-    script: GhScript,
-    request: object,
-  ): Promise<{ readonly ciState: string; readonly calls: readonly (readonly string[])[] }> => {
-    const { runGh, calls } = recordedGh(script);
+  const read = async (script: GhScript, attestation: unknown): Promise<{ readonly ciState: string; readonly calls: readonly (readonly string[])[] }> => {
+    const { runGh, calls } = recordedGh({ statuses: NO_STATUSES, ...script });
     const adapter = new ForgeEvidenceAdapter({ owner: OWNER, repo: REPO, runGh });
-    const status = await adapter.readForgeCheckStatus({
-      candidateHeadSha: HEAD,
-      ...request,
-    } as Parameters<ForgeEvidenceAdapter['readForgeCheckStatus']>[0]);
-    return { ciState: status.ciState, calls };
+    const request = { candidateHeadSha: HEAD, attestation } as Parameters<ForgeEvidenceAdapter['readForgeCheckStatus']>[0];
+    return { ciState: (await adapter.readForgeCheckStatus(request)).ciState, calls };
   };
 
-  it('a rule without app names reads as before', async () => {
-    const result = await read({ checks: namedChecks([['gate', 'pass']]) }, { attestation: { mustPass: ['gate'] } });
-    expect(result.ciState).toBe('pass');
-    expect(result.calls).toEqual(BASE_CALLS);
-    const withAbsentField = await read(
-      { checks: namedChecks([['gate', 'pass']]) },
-      { attestation: { mustPass: ['gate'], mustPassApps: undefined } },
-    );
-    expect(withAbsentField.ciState).toBe('pass');
-    expect(withAbsentField.calls).toEqual(BASE_CALLS);
-  });
+  const byApp = (extra: Record<string, unknown> = {}): Record<string, unknown> => appCheckRun('gate', APP, extra);
+  const running = (status: string): Record<string, unknown> => byApp({ status, conclusion: null });
+  const ended = (conclusion: string): Record<string, unknown> => byApp({ conclusion });
+  const without = (key: string): Record<string, unknown> => Object.fromEntries(Object.entries(byApp()).filter(([name]) => name !== key));
+  const byOther = (extra: Record<string, unknown> = {}): Record<string, unknown> => appCheckRun('gate', 'other-app', extra);
 
-  it('an empty app list names no app and reads as before', async () => {
-    const result = await read(
-      { checks: namedChecks([['gate', 'pass']]) },
-      { attestation: { mustPass: ['gate'], mustPassApps: [] } },
-    );
-    expect(result.ciState).toBe('pass');
-    expect(result.calls).toEqual(BASE_CALLS);
-  });
+  type Listed = readonly (readonly [string, string])[];
+  const PASSED: Listed = [['gate', 'pass']];
+  const PASSED_BESIDE_A_WAIT: Listed = [['gate', 'pass'], ['lint', 'pending']];
 
-  it('a required check by another app does not pass in the CI state read', async () => {
-    const byAnotherApp = await read(
-      {
-        checks: namedChecks([['gate', 'pass']]),
-        checkRuns: () => checkRunsAnswer([appCheckRun('gate', 'other-app')]),
-        statuses: statusesAnswer([]),
-      },
-      { attestation: { mustPass: ['gate'], mustPassApps: [APP_ENTRY] } },
-    );
-    expect(byAnotherApp.ciState).toBe('unknown');
-    const missingCheck = await read(
-      {
-        checks: namedChecks([['gate', 'pass']]),
-        checkRuns: () => checkRunsAnswer([]),
-        statuses: statusesAnswer([]),
-      },
-      { attestation: { mustPass: ['gate'], mustPassApps: [APP_ENTRY] } },
-    );
-    expect(missingCheck.ciState).toBe('unknown');
-  });
-
-  it('a commit status with the name of a required check does not pass when an app is named', async () => {
-    const withStatus = await read(
-      {
-        checks: namedChecks([['gate', 'pass']]),
-        checkRuns: () => checkRunsAnswer([appCheckRun('gate', APP_SLUG)]),
-        statuses: statusesAnswer([{ context: 'gate', state: 'success', creator: { login: 'example-poster' } }]),
-      },
-      { attestation: { mustPass: ['gate'], mustPassApps: [APP_ENTRY] } },
-    );
-    expect(withStatus.ciState).toBe('unknown');
-  });
-
-  it('a required check by the named app passes when no commit status carries the name, in the recorded call order', async () => {
-    const result = await read(
-      {
-        checks: namedChecks([['gate', 'pass']]),
-        checkRuns: () => checkRunsAnswer([appCheckRun('gate', APP_SLUG)]),
-        statuses: statusesAnswer([]),
-      },
-      { attestation: { mustPass: ['gate'], mustPassApps: [APP_ENTRY] } },
-    );
-    expect(result.ciState).toBe('pass');
-    expect(result.calls).toEqual([...BASE_CALLS.slice(0, 2), CHECK_RUNS_CALL, STATUSES_CALL, ...BASE_CALLS.slice(2)]);
-  });
-
-  it('a malformed app name in the rule answers unknown', async () => {
-    for (const badSlug of ['Gate', 'gate_', '-gate', 'a'.repeat(101), '', 5, null, { slug: APP_SLUG }]) {
-      const result = await read(
-        { checks: namedChecks([['gate', 'pass']]) },
-        { attestation: { mustPass: ['gate'], mustPassApps: [{ context: 'gate', appSlug: badSlug }] } },
-      );
-      expect(result.ciState, JSON.stringify(badSlug)).toBe('unknown');
-      expect(result.calls, JSON.stringify(badSlug)).toEqual(BASE_CALLS);
+  // The answer by name alone settles these: the app proof is not read, and the app changes nothing.
+  it.each<[string, Listed, string]>([
+    ['absent', [['lint', 'pass']], 'unknown'],
+    ['queued or in progress', [['gate', 'pending']], 'unknown'],
+    ['failed', [['gate', 'fail']], 'fail'],
+    ['neutral or skipped', [['gate', 'skipping']], 'unknown'],
+    ['cancelled', [['gate', 'cancel']], 'fail'],
+    ['listed twice, once still running', [['gate', 'pass'], ['gate', 'pending']], 'unknown'],
+    ['listed twice, once failed', [['gate', 'pass'], ['gate', 'fail']], 'fail'],
+    ['passed beside another failed check', [['gate', 'pass'], ['lint', 'fail']], 'fail'],
+  ])('a check listed as %s answers the same with and without an app, with no further call', async (_title, listed, expected) => {
+    for (const rule of [{ mustPass: ['gate'] }, { mustPass: ['gate'], mustPassApps: [NAMED] }]) {
+      const result = await read({ checks: namedChecks(listed), checkRuns: () => checkRunsAnswer([byApp()]) }, rule);
+      expect(result).toEqual({ ciState: expected, calls: BASE_CALLS });
     }
   });
 
-  const accessor = (key: string, rest: object = {}): object =>
-    Object.defineProperty({ ...rest }, key, {
+  // Listed as passed: [case, check-runs answer, answer with the app beside ended checks, the same beside a running check].
+  it.each<[string, GhCommandResult, string, string]>([
+    ['one success', checkRunsAnswer([byApp()]), 'pass', 'pending'],
+    ['two successes', checkRunsAnswer([byApp(), byApp()]), 'pass', 'pending'],
+    ['a full page of successes', checkRunsAnswer(Array.from({ length: 100 }, () => byApp())), 'pass', 'pending'],
+    ...['queued', 'in_progress', 'waiting', 'pending', 'requested'].map(
+      (status): [string, GhCommandResult, string, string] => [`a run that is ${status}`, checkRunsAnswer([running(status)]), 'pending', 'pending'],
+    ),
+    ['a success and a queued run', checkRunsAnswer([byApp(), running('queued')]), 'pending', 'pending'],
+    ...['failure', 'neutral', 'skipped', 'cancelled', 'timed_out', 'action_required', 'stale'].map(
+      (conclusion): [string, GhCommandResult, string, string] => [`a run that ended as ${conclusion}`, checkRunsAnswer([ended(conclusion)]), 'unknown', 'unknown'],
+    ),
+    ['a success and a failure', checkRunsAnswer([byApp(), ended('failure')]), 'unknown', 'unknown'],
+    ['a queued run and a failure', checkRunsAnswer([running('queued'), ended('failure')]), 'unknown', 'unknown'],
+    ['no run', checkRunsAnswer([]), 'unknown', 'unknown'],
+    ['a success of another app', checkRunsAnswer([byOther()]), 'unknown', 'unknown'],
+    ['a queued run of another app', checkRunsAnswer([byOther({ status: 'queued', conclusion: null })]), 'unknown', 'unknown'],
+    ['a success by each app', checkRunsAnswer([byApp(), byOther()]), 'unknown', 'unknown'],
+    ['a queued run beside a success of another app', checkRunsAnswer([running('queued'), byOther()]), 'unknown', 'unknown'],
+    ['a second page', checkRunsAnswer([byApp()], 101), 'unknown', 'unknown'],
+    ['a queued run with a second page', checkRunsAnswer([running('queued')], 101), 'unknown', 'unknown'],
+    ['a total_count that is a text', checkRunsAnswer([byApp()], '1'), 'unknown', 'unknown'],
+    ['no total_count', jsonAnswer({ check_runs: [byApp()] }), 'unknown', 'unknown'],
+    ['an array-like check_runs', jsonAnswer({ total_count: 1, check_runs: { length: 1, 0: byApp() } }), 'unknown', 'unknown'],
+    ['a run that is null', checkRunsAnswer([null]), 'unknown', 'unknown'],
+    ...['name', 'head_sha', 'app', 'status', 'conclusion'].map(
+      (key): [string, GhCommandResult, string, string] => [`a run without ${key}`, checkRunsAnswer([without(key)]), 'unknown', 'unknown'],
+    ),
+    ['a queued run without conclusion', checkRunsAnswer([{ ...without('conclusion'), status: 'queued' }]), 'unknown', 'unknown'],
+    ['a run with another name', checkRunsAnswer([byApp({ name: 'other' })]), 'unknown', 'unknown'],
+    ['a run of another head', checkRunsAnswer([byApp({ head_sha: OTHER_HEAD })]), 'unknown', 'unknown'],
+    ['a queued run of another head', checkRunsAnswer([byApp({ head_sha: OTHER_HEAD, status: 'queued', conclusion: null })]), 'unknown', 'unknown'],
+    ['an app that is null', checkRunsAnswer([byApp({ app: null })]), 'unknown', 'unknown'],
+    ['an app slug that is a number', checkRunsAnswer([byApp({ app: { slug: 5 } })]), 'unknown', 'unknown'],
+    ['an app slug that is a reserved name', checkRunsAnswer([byApp({ app: { slug: 'constructor' } })]), 'unknown', 'unknown'],
+    ['an unnamed status', checkRunsAnswer([running('paused')]), 'unknown', 'unknown'],
+    ['a running status with a conclusion', checkRunsAnswer([byApp({ status: 'queued' })]), 'unknown', 'unknown'],
+    ['unparsable text', { exitCode: 0, stdout: '{' }, 'unknown', 'unknown'],
+    ['a refused call that still printed a proof', { ...checkRunsAnswer([byApp()]), exitCode: 1 }, 'unknown', 'unknown'],
+    ['a proof over one MiB', { exitCode: 0, stdout: checkRunsAnswer([byApp()]).stdout + ' '.repeat(1024 * 1024) }, 'unknown', 'unknown'],
+  ])('a check listed as passed whose app read holds %s', async (_title, checkRuns, expected, besideWait) => {
+    const rule = { mustPass: ['gate'], mustPassApps: [NAMED] };
+    for (const [listed, byName, withApp] of [[PASSED, 'pass', expected], [PASSED_BESIDE_A_WAIT, 'pending', besideWait]] as const) {
+      const script = { checks: namedChecks(listed), checkRuns: () => checkRuns };
+      expect(await read(script, { mustPass: ['gate'] })).toEqual({ ciState: byName, calls: BASE_CALLS });
+      expect((await read(script, rule)).ciState).toBe(withApp);
+    }
+  });
+
+  it.each<[string, GhCommandResult, string, string]>([
+    ['no status', NO_STATUSES, 'pass', 'pending'],
+    ['ninety-nine other statuses', jsonAnswer(Array.from({ length: 99 }, () => ({ context: 'other' }))), 'pass', 'pending'],
+    ['a full page of other statuses', jsonAnswer(Array.from({ length: 100 }, () => ({ context: 'other' }))), 'unknown', 'unknown'],
+    ['a status with the name', jsonAnswer([{ context: 'other' }, { context: 'gate', state: 'success' }]), 'unknown', 'unknown'],
+    ['an array-like list', jsonAnswer({ length: 1, 0: { context: 'other' } }), 'unknown', 'unknown'],
+    ...[{ context: 7 }, {}, null, 'gate', []].map(
+      (entry): [string, GhCommandResult, string, string] => [`the entry ${JSON.stringify(entry)}`, jsonAnswer([entry]), 'unknown', 'unknown'],
+    ),
+    ['unparsable text', { exitCode: 0, stdout: '[' }, 'unknown', 'unknown'],
+    ['a refused call that still printed a list', { exitCode: 1, stdout: '[]' }, 'unknown', 'unknown'],
+  ])('the statuses read beside the app read holds %s', async (_title, statuses, whenPassed, whenRunning) => {
+    const rule = { mustPass: ['gate'], mustPassApps: [NAMED] };
+    for (const [run, expected] of [[byApp(), whenPassed], [running('queued'), whenRunning]] as const) {
+      const result = await read({ checks: namedChecks(PASSED), checkRuns: () => checkRunsAnswer([run]), statuses }, rule);
+      expect(result.ciState).toBe(expected);
+    }
+  });
+
+  it('several named apps answer as the weakest of them, with one statuses read', async () => {
+    const rule = { mustPass: ['gate', 'a b'], mustPassApps: [NAMED, { context: 'a b', appSlug: 'second-app' }] };
+    const second = (extra: Record<string, unknown> = {}, slug = 'second-app'): Record<string, unknown> => appCheckRun('a b', slug, extra);
+    for (const [first, last, expected] of [
+      [byApp(), second(), 'pass'],
+      [running('queued'), second(), 'pending'],
+      [byApp(), second({ status: 'queued', conclusion: null }), 'pending'],
+      [running('queued'), second({}, APP), 'unknown'],
+    ] as const) {
+      const result = await read(
+        {
+          checks: namedChecks([['gate', 'pass'], ['a b', 'pass']]),
+          checkRuns: (path) => checkRunsAnswer([path.includes('check_name=gate&') ? first : last]),
+        },
+        rule,
+      );
+      expect(result.ciState).toBe(expected);
+      const statusesCalls = expected === 'unknown' ? [] : [STATUSES_CALL];
+      expect(result.calls).toEqual([PULLS_CALL, CHECKS_CALL, runsCall('gate'), runsCall('a%20b'), ...statusesCalls, PULLS_CALL, THREADS_CALL]);
+    }
+  });
+
+  it('a required check by another app does not pass in the CI state read', async () => {
+    const script = { checks: namedChecks(PASSED), checkRuns: () => checkRunsAnswer([byOther()]) };
+    expect((await read(script, { mustPass: ['gate'], mustPassApps: [NAMED] })).ciState).toBe('unknown');
+    expect((await read(script, { mustPass: ['gate'], mustPassApps: [{ ...NAMED, appSlug: 'other-app' }] })).ciState).toBe('pass');
+  });
+
+  it('a commit status with the name of a required check does not pass when an app is named', async () => {
+    const script = { checks: namedChecks(PASSED), checkRuns: () => checkRunsAnswer([byApp()]) };
+    const rule = { mustPass: ['gate'], mustPassApps: [NAMED] };
+    expect((await read({ ...script, statuses: jsonAnswer([{ context: 'gate', state: 'success' }]) }, rule)).ciState).toBe('unknown');
+    expect((await read({ ...script, statuses: jsonAnswer([{ context: 'other', state: 'success' }]) }, rule)).ciState).toBe('pass');
+  });
+
+  it('a rule without app names reads as before', async () => {
+    for (const rule of [{ mustPass: ['gate'] }, { mustPass: ['gate'], mustPassApps: undefined }]) {
+      expect(await read({ checks: namedChecks(PASSED) }, rule)).toEqual({ ciState: 'pass', calls: BASE_CALLS });
+      expect(await read({ checks: namedChecks(PASSED_BESIDE_A_WAIT) }, rule)).toEqual({ ciState: 'pending', calls: BASE_CALLS });
+    }
+  });
+
+  /** Reads a rule over a head that passes by name and by app, so only the rule can refuse it. */
+  const readBadRule = (rule: unknown, name = 'gate', slug = APP): ReturnType<typeof read> =>
+    read({ checks: namedChecks([[name, 'pass']]), checkRuns: () => checkRunsAnswer([appCheckRun(name, slug)]) }, rule);
+
+  it('a malformed app name in the rule answers unknown', async () => {
+    for (const appSlug of ['Gate', 'gate_', '-gate', 'a'.repeat(101), '', 5, null, { slug: APP }, 'constructor', 'prototype', '__proto__']) {
+      const result = await readBadRule({ mustPass: ['gate'], mustPassApps: [{ context: 'gate', appSlug }] }, 'gate', String(appSlug));
+      expect(result, JSON.stringify(appSlug)).toEqual({ ciState: 'unknown', calls: BASE_CALLS });
+    }
+  });
+
+  it('a reserved check name in the app list answers unknown', async () => {
+    for (const context of ['__proto__', 'constructor', 'prototype']) {
+      expect((await readBadRule({ mustPass: [context] }, context)).ciState).toBe('pass');
+      const result = await readBadRule({ mustPass: [context], mustPassApps: [{ context, appSlug: APP }] }, context);
+      expect(result, context).toEqual({ ciState: 'unknown', calls: BASE_CALLS });
+    }
+  });
+
+  const accessor = (target: object, key: string): object =>
+    Object.defineProperty(target, key, {
       enumerable: true,
       get() {
         throw new Error('the getter must never run');
       },
     });
-  const namedApps = (entries: readonly (readonly [string, string])[]): readonly Record<string, unknown>[] =>
-    entries.map(([context, appSlug]) => ({ context, appSlug }));
+  const trapped = (target: object): object =>
+    new Proxy(target, {
+      get() {
+        throw new Error('the trap must never run');
+      },
+      getOwnPropertyDescriptor() {
+        throw new Error('the trap must never run');
+      },
+    });
 
-  it.each([
-    ['not an array', 'gate'],
-    ['an array-like object', { length: 1, 0: APP_ENTRY }],
-    ['a proxy', new Proxy([APP_ENTRY], {})],
-    ['seventeen entries', Array.from({ length: 17 }, () => APP_ENTRY)],
-    ['an entry that is no plain object', ['gate']],
-    ['an accessor entry', [accessor('context', { appSlug: APP_SLUG })]],
-    ['an accessor context', [accessor('context', { ...APP_ENTRY, context: undefined })]],
-    ['an accessor app slug', [accessor('appSlug', { ...APP_ENTRY, appSlug: undefined })]],
-    ['a name outside mustPass', namedApps([['other', APP_SLUG]])],
-    ['a name that stands twice', namedApps([['gate', APP_SLUG], ['gate', APP_SLUG]])],
-    ['an accessor field on the rule', accessor('mustPassApps', { mustPass: ['gate'] })],
+  it.each<[string, unknown]>([
+    ['null', null],
+    ['a text', 'gate'],
+    ['an empty list', []],
+    ['an array-like object', { length: 1, 0: NAMED }],
+    ['a proxy', trapped([NAMED])],
+    ['seventeen entries', Array.from({ length: 17 }, () => NAMED)],
+    ['a hole', Array.from<unknown>({ length: 1 })],
+    ['an entry that is a text', ['gate']],
+    ['an entry that is a list', [[NAMED]]],
+    ['an entry that is a proxy', [trapped({ ...NAMED })]],
+    ['an entry behind an accessor', accessor([NAMED], '0')],
+    ['an accessor context', [accessor({ ...NAMED }, 'context')]],
+    ['an accessor app slug', [accessor({ ...NAMED }, 'appSlug')]],
+    ['an entry without context', [{ appSlug: APP }]],
+    ['an entry without app slug', [{ context: 'gate' }]],
+    ['a name outside mustPass', [NAMED, { context: 'other', appSlug: APP }]],
+    ['a name that stands twice', [NAMED, NAMED]],
   ])('answers unknown, without throwing, for a bad app list: %s', async (_title, mustPassApps) => {
-    const result = await read(
-      { checks: namedChecks([['gate', 'pass']]) },
-      { attestation: { mustPass: ['gate'], mustPassApps } },
-    );
-    expect(result.ciState).toBe('unknown');
-    expect(result.calls).toEqual(BASE_CALLS);
+    expect(await readBadRule({ mustPass: ['gate'], mustPassApps })).toEqual({ ciState: 'unknown', calls: BASE_CALLS });
+  });
+
+  it('answers unknown, without running it, when the app list itself is an accessor', async () => {
+    expect(await readBadRule(accessor({ mustPass: ['gate'] }, 'mustPassApps'))).toEqual({ ciState: 'unknown', calls: BASE_CALLS });
   });
 
   it('answers unknown when the check runs of a named app cannot be read', async () => {
-    const refused = await read(
-      {
-        checks: namedChecks([['gate', 'pass']]),
-        checkRuns: () => ({ exitCode: 1, stdout: '' }),
-      },
-      { attestation: { mustPass: ['gate'], mustPassApps: [APP_ENTRY] } },
-    );
-    expect(refused.ciState).toBe('unknown');
-    const rejecting = await read(
-      {
-        checks: namedChecks([['gate', 'pass']]),
-        checkRuns: () => new Error('boom'),
-      },
-      { attestation: { mustPass: ['gate'], mustPassApps: [APP_ENTRY] } },
-    );
-    expect(rejecting.ciState).toBe('unknown');
-  });
-
-  it('an oversized check runs answer is refused before it is parsed', async () => {
-    const result = await read(
-      {
-        checks: namedChecks([['gate', 'pass']]),
-        checkRuns: () => ({ exitCode: 0, stdout: '['.repeat(1024 * 1024 + 1) }),
-      },
-      { attestation: { mustPass: ['gate'], mustPassApps: [APP_ENTRY] } },
-    );
-    expect(result.ciState).toBe('unknown');
-  });
-
-  it.each([
-    ['unparsable text', { exitCode: 0, stdout: '{' }],
-    ['a total_count that is a text', checkRunsAnswer([appCheckRun('gate', APP_SLUG)], '1')],
-    ['a truncated answer', checkRunsAnswer([appCheckRun('gate', APP_SLUG)], 2)],
-    ['an empty answer', checkRunsAnswer([])],
-    ['an array-like check_runs', { exitCode: 0, stdout: JSON.stringify({ total_count: 1, check_runs: { length: 1, 0: appCheckRun('gate', APP_SLUG) } }) }],
-    ['a run without app', { exitCode: 0, stdout: JSON.stringify({ total_count: 1, check_runs: [{ name: 'gate', head_sha: HEAD, status: 'completed', conclusion: 'success' }] }) }],
-    ['a run without head sha', { exitCode: 0, stdout: JSON.stringify({ total_count: 1, check_runs: [{ name: 'gate', app: { slug: APP_SLUG }, status: 'completed', conclusion: 'success' }] }) }],
-    ['a run without status', { exitCode: 0, stdout: JSON.stringify({ total_count: 1, check_runs: [{ name: 'gate', head_sha: HEAD, app: { slug: APP_SLUG }, conclusion: 'success' }] }) }],
-    ['a run without conclusion', { exitCode: 0, stdout: JSON.stringify({ total_count: 1, check_runs: [{ name: 'gate', head_sha: HEAD, app: { slug: APP_SLUG }, status: 'completed' }] }) }],
-    ['a run of another head', checkRunsAnswer([appCheckRun('gate', APP_SLUG, { head_sha: OTHER_HEAD })])],
-    ['an app that is null', checkRunsAnswer([appCheckRun('gate', APP_SLUG, { app: null })])],
-    ['a run that is not complete', checkRunsAnswer([appCheckRun('gate', APP_SLUG, { status: 'in_progress' })])],
-    ['a run that did not succeed', checkRunsAnswer([appCheckRun('gate', APP_SLUG, { conclusion: 'failure' })])],
-    ['a run with a reserved name', checkRunsAnswer([appCheckRun('__proto__', APP_SLUG)])],
-  ])('the check runs answer of %s proves nothing and reads unknown', async (_title, checkRuns) => {
-    const result = await read(
-      {
-        checks: namedChecks([['gate', 'pass']]),
-        checkRuns: () => checkRuns as GhCommandResult,
-        statuses: statusesAnswer([]),
-      },
-      { attestation: { mustPass: ['gate'], mustPassApps: [APP_ENTRY] } },
-    );
-    expect(result.ciState).toBe('unknown');
-  });
-
-  it.each([
-    ['a list of one hundred statuses', Array.from({ length: 100 }, () => ({ context: 'other', state: 'success' }))],
-    ['an array-like statuses answer', { length: 1, 0: { context: 'other', state: 'success' } }],
-    ['a refused statuses answer', { exitCode: 1, stdout: '' }],
-    ['unparsable statuses text', { exitCode: 0, stdout: '[' }],
-  ])('the statuses answer of %s proves nothing and reads unknown', async (_title, statuses) => {
-    const result = await read(
-      {
-        checks: namedChecks([['gate', 'pass']]),
-        checkRuns: () => checkRunsAnswer([appCheckRun('gate', APP_SLUG)]),
-        statuses: statuses as GhCommandResult,
-      },
-      { attestation: { mustPass: ['gate'], mustPassApps: [APP_ENTRY] } },
-    );
-    expect(result.ciState).toBe('unknown');
-  });
-
-  it('a malformed statuses entry yields unknown even with a successful app check', async () => {
-    for (const entry of [{ context: 7 }, {}, null, 'gate', []]) {
-      const result = await read(
-        {
-          checks: namedChecks([['gate', 'pass']]),
-          checkRuns: () => checkRunsAnswer([appCheckRun('gate', APP_SLUG)]),
-          statuses: { exitCode: 0, stdout: JSON.stringify([entry]) },
-        },
-        { attestation: { mustPass: ['gate'], mustPassApps: [APP_ENTRY] } },
-      );
-      expect(result.ciState, JSON.stringify(entry)).toBe('unknown');
+    for (const answer of [{ exitCode: 1, stdout: '' }, new Error('boom')]) {
+      const result = await read({ checks: namedChecks(PASSED), checkRuns: () => answer }, { mustPass: ['gate'], mustPassApps: [NAMED] });
+      expect(result.ciState).toBe('unknown');
+      expect(result.calls).toContainEqual(runsCall('gate'));
     }
   });
 
-  it('a configured passing static status cannot satisfy an app-named attestation', async () => {
-    const adapter = new ForgeEvidenceAdapter({
-      statuses: {
-        [HEAD]: {
-          candidateHeadSha: HEAD,
-          ciState: 'pass',
-          unresolvedThreadCount: 0,
-          observedHeadSha: HEAD,
-        },
-      },
-    });
-    const status = await adapter.readForgeCheckStatus({
-      candidateHeadSha: HEAD,
-      attestation: { mustPass: ['gate'], mustPassApps: [APP_ENTRY] },
-    });
-    expect(status.ciState).toBe('unknown');
-    expect(status.unresolvedThreadCount).toBeNull();
-    expect(status.observedHeadSha).toBeNull();
+  it('extra keys in the check runs answer change neither a proof nor a refusal', async () => {
+    const extra = { id: 9, slug: APP, app_slug: APP };
+    for (const [slug, expected] of [[APP, 'pass'], ['other-app', 'unknown']] as const) {
+      const run = { ...appCheckRun('gate', slug), ...extra, app: { slug, name: APP, owner: { slug: APP } } };
+      const result = await read(
+        { checks: namedChecks(PASSED), checkRuns: () => jsonAnswer({ total_count: 1, check_runs: [run], ...extra }) },
+        { mustPass: ['gate'], mustPassApps: [NAMED] },
+      );
+      expect(result.ciState, slug).toBe(expected);
+      expect(result.calls).toContainEqual(runsCall('gate'));
+    }
   });
 
-  it('extra keys in the check runs answer change nothing', async () => {
-    const run = { ...appCheckRun('gate', APP_SLUG), details_url: 'https://example.invalid', id: 9 };
-    const payload = { total_count: 1, check_runs: [run], url: 'https://example.invalid/answer' };
-    const result = await read(
-      {
-        checks: namedChecks([['gate', 'pass']]),
-        checkRuns: () => ({ exitCode: 0, stdout: JSON.stringify(payload) }),
-        statuses: statusesAnswer([]),
-      },
-      { attestation: { mustPass: ['gate'], mustPassApps: [APP_ENTRY] } },
-    );
-    expect(result.ciState).toBe('pass');
+  it('a static pass proves no app, while a static wait or failure stays as it is', async () => {
+    for (const [ciState, expected] of [['pass', 'unknown'], ['pending', 'pending'], ['fail', 'fail']] as const) {
+      const status = { candidateHeadSha: HEAD, ciState, unresolvedThreadCount: 0, observedHeadSha: HEAD };
+      const adapter = new ForgeEvidenceAdapter({ statuses: { [HEAD]: status } });
+      const answer = await adapter.readForgeCheckStatus({ candidateHeadSha: HEAD, attestation: { mustPass: ['gate'], mustPassApps: [NAMED] } });
+      expect(answer.ciState).toBe(expected);
+    }
   });
 });

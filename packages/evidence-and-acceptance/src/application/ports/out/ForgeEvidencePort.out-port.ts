@@ -26,9 +26,9 @@ export interface AttestationCiRule {
    */
   readonly ignorePendingStatus?: { readonly context: string; readonly posterLogin: string };
   /**
-   * For a name listed here, the check passes only when it was made by that app: each entry stands for one
-   * `mustPass` name once, a commit status never passes, and without the field every check passes by name alone.
-   * An empty list names no app, so it reads like the absent field.
+   * For a name listed here, the check passes only when that app made it: each entry stands for one `mustPass`
+   * name once, and a commit status never passes. Without the field every check passes by name alone; a list
+   * that is present but empty or malformed makes the rule unusable.
    */
   readonly mustPassApps?: readonly { readonly context: string; readonly appSlug: string }[];
 }
