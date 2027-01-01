@@ -165,6 +165,7 @@ export * from "./record-schema-version.js";
 export * from "./relaunch-apply.js";
 export * from "./relaunch-plan-validation.js";
 export * from "./relaunch-step-ledger.js";
+export * from "./release-day.js";
 export * from "./release-due.js";
 export * from "./repeated-failure-report.js";
 export * from "./retry-held-dispatch.js";

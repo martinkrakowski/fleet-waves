@@ -1407,6 +1407,10 @@ describe('outside premerge status (CUTMEAS-5)', () => {
     expect(evaluate(onTop(failed))).toEqual(
       scored('fail', 'pre-merge-missing', { mergedRuns: 6, conforming: 5, conformingTier1: 3, conformingTier2: 2, nonconformingOnDay: 1 }, { 'pre-merge-missing': 1 }),
     );
+    const withoutFailedReceipt = withReceipts(failed, failed.run.reviewReceipts.filter((item) => item.kind !== 'pre-merge'));
+    expect(evaluate(onTop(withoutFailedReceipt))).toEqual(
+      scored('pass', 'conducted-runs-conform', { mergedRuns: 6, conforming: 6, conformingTier1: 3, conformingTier2: 3 }),
+    );
   });
 
   it('an outside premerge status does not replace a pending, unknown or not-applicable pre-merge review', () => {
@@ -1458,6 +1462,9 @@ describe('outside premerge status (CUTMEAS-5)', () => {
     const noGateRun = withOutside(withJournal(base, []), { headOid: base.run.headOid, atIso: beforeMerge });
     expect(evaluate(onTop(noGateRun))).toEqual(
       scored('fail', 'gate-not-passed', T2_FAIL, { 'gate-not-passed': 1 }),
+    );
+    expect(evaluate(onTop(withOutside(base, { headOid: base.run.headOid, atIso: beforeMerge })))).toEqual(
+      scored('pass', 'conducted-runs-conform', { mergedRuns: 6, conforming: 6, conformingTier1: 3, conformingTier2: 3 }),
     );
   });
 
