@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp, createRouter, toNodeListener, type EventHandler } from "h3";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import securityMiddleware from "../../middleware/security.js";
 import { setActiveApiToken } from "../token.js";
@@ -251,6 +251,179 @@ describe("POST /v1/orchestrators/:id/activity", () => {
     expect(body.code).toBe("REFUSED");
     expect(body.result.reason).toBe(RETIRED_REASON);
     expect(list(SESSION_ID)).toEqual([]);
+  });
+
+  async function retire(status = 200): Promise<void> {
+    expect((await post(`/v1/orchestrators/${SESSION_ID}/retire`, {})).status).toBe(status);
+  }
+
+  it("answers another token on a retired session as not its own", async () => {
+    await registerSession();
+    await retire();
+    record(SESSION_ID, VALID_SUMMARY);
+    presentAs("token-activity-other", ["orchestrate"]);
+
+    const res = await postSummary();
+    expect(res.status).toBe(403);
+    expect((await res.json()).result.reason).toBe(NOT_OWNER_REASON);
+    expect(list(SESSION_ID)).toEqual([VALID_SUMMARY]);
+  });
+
+  it("drops the summaries of a session when it is retired", async () => {
+    await registerSession();
+    record("orch-activity-2", VALID_SUMMARY);
+    // The second round is a repeated retire, which answers the same.
+    for (let round = 0; round < 2; round += 1) {
+      record(SESSION_ID, VALID_SUMMARY);
+      await retire();
+      expect(list(SESSION_ID)).toEqual([]);
+    }
+    expect(list("orch-activity-2")).toEqual([VALID_SUMMARY]);
+  });
+
+  it("keeps the summaries when another token asks to retire the session", async () => {
+    await registerSession();
+    record(SESSION_ID, VALID_SUMMARY);
+    presentAs("token-activity-other", ["orchestrate"]);
+    await retire(403);
+    expect(list(SESSION_ID)).toEqual([VALID_SUMMARY]);
+
+    presentAs(OWNER_TOKEN_ID, ["orchestrate"]);
+    await retire();
+    expect(list(SESSION_ID)).toEqual([]);
+  });
+
+  it("keeps the summaries until a retirement succeeds", async () => {
+    await registerSession();
+    record(SESSION_ID, VALID_SUMMARY);
+    vi.spyOn(getOperatorComposition().retireOrchestratorSession, "retireOrchestratorSession")
+      .mockResolvedValueOnce({ outcome: "refused", reason: "refused" })
+      .mockRejectedValueOnce(new Error("store unavailable"));
+    for (const status of [422, 500]) {
+      await retire(status);
+      expect(list(SESSION_ID)).toEqual([VALID_SUMMARY]);
+    }
+    await retire();
+    expect(list(SESSION_ID)).toEqual([]);
+  });
+
+  /** Named promises that a test opens by hand. */
+  function gates() {
+    const made = new Map<string, { promise: Promise<void>; open: () => void }>();
+    const gate = (name: string) => {
+      let open = (): void => undefined;
+      const promise = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      const found = made.get(name) ?? { promise, open };
+      made.set(name, found);
+      return found;
+    };
+    return { open: (name: string) => gate(name).open(), opened: (name: string) => gate(name).promise };
+  }
+
+  // "read" is the last read before the record, "reread" the one after it. A commit before "read"
+  // refuses there, so nothing is recorded or read again; the other rows are every remaining order.
+  // The answer of "reread" is held back until all steps are done.
+  it.each([
+    ["read record reread commit forget", 200],
+    ["read record commit reread forget", 422],
+    ["read record commit forget reread", 422],
+    ["read commit record reread forget", 422],
+    ["read commit record forget reread", 422],
+    ["read commit forget record reread", 422],
+    ["commit read forget", 422],
+    ["commit forget read", 422],
+    ["read commit forget record failed-reread", 500],
+  ])("leaves no summary of a retired session: %s", async (order, status) => {
+    await registerSession();
+    record(SESSION_ID, VALID_SUMMARY);
+    record("orch-activity-2", VALID_SUMMARY);
+    const { open, opened } = gates();
+    const { listOrchestratorSessions: sessions, retireOrchestratorSession: retirement } = getOperatorComposition();
+    const readNow = sessions.listOrchestratorSessions.bind(sessions);
+    const retireNow = retirement.retireOrchestratorSession.bind(retirement);
+    const heldRead = (step: string, answer: string) => async () => {
+      open(`${step} reached`);
+      await opened(step);
+      const snapshot = await readNow({});
+      open(`${step} done`);
+      await opened(answer);
+      if (step === "reread" && order.endsWith("failed-reread")) {
+        throw new Error("store unavailable");
+      }
+      return snapshot;
+    };
+    vi.spyOn(sessions, "listOrchestratorSessions")
+      .mockImplementationOnce(() => readNow({}))
+      .mockImplementationOnce(heldRead("read", "record"))
+      .mockImplementationOnce(heldRead("reread", "end"));
+    vi.spyOn(retirement, "retireOrchestratorSession").mockImplementationOnce(async (...args) => {
+      const result = await retireNow(...args);
+      open("commit done");
+      await opened("forget");
+      return result;
+    });
+
+    const activity = postSummary({ ...VALID_SUMMARY, toolName: "git.diff" });
+    await opened("read reached");
+    let retired: Promise<void> | undefined;
+    const reread = async () => {
+      open("reread");
+      await opened("reread done");
+    };
+    const steps: Record<string, () => Promise<void> | undefined> = {
+      read: async () => {
+        open("read");
+        await opened("read done");
+      },
+      record: async () => {
+        open("record");
+        await opened("reread reached");
+      },
+      reread,
+      "failed-reread": reread,
+      commit: async () => {
+        retired = retire();
+        await opened("commit done");
+      },
+      forget: () => {
+        open("forget");
+        return retired;
+      },
+    };
+    for (const step of order.split(" ")) {
+      await steps[step]();
+    }
+    open("record");
+    open("end");
+    expect((await activity).status).toBe(status);
+    expect(list(SESSION_ID)).toEqual([]);
+    expect(list("orch-activity-2")).toEqual([VALID_SUMMARY]);
+  });
+
+  it("takes back only the summary of the request whose second read failed", async () => {
+    await registerSession();
+    const { open, opened } = gates();
+    const sessions = getOperatorComposition().listOrchestratorSessions;
+    const readNow = sessions.listOrchestratorSessions.bind(sessions);
+    vi.spyOn(sessions, "listOrchestratorSessions")
+      .mockImplementationOnce(() => readNow({}))
+      .mockImplementationOnce(() => readNow({}))
+      .mockImplementationOnce(async () => {
+        open("first recorded");
+        await opened("second answered");
+        throw new Error("store unavailable");
+      });
+
+    const first = postSummary();
+    await opened("first recorded");
+    const [earlier] = list(SESSION_ID);
+    expect((await postSummary()).status).toBe(200);
+    open("second answered");
+    expect((await first).status).toBe(500);
+    expect(list(SESSION_ID)).toEqual([VALID_SUMMARY]);
+    expect(list(SESSION_ID)[0]).not.toBe(earlier);
   });
 
   it("refuses a missing, mistyped or out-of-range field", async () => {
