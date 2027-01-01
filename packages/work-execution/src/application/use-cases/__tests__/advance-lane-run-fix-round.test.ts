@@ -7,7 +7,7 @@
  * network.
  */
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { AttemptRecord, AttemptRunnerRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
@@ -89,6 +89,8 @@ import type {
   RecordGateReceiptsResult,
 } from '../../ports/out/GateReceiptPort.out-port.js';
 import type { ReadGateFailingFileResult } from '../../ports/out/GateFailingFilePort.out-port.js';
+import type { ReadPullRequestMergeRequest, ReadPullRequestMergeResult } from '../../ports/out/WorkspacePort.out-port.js';
+import { MERGED_TREE_SECTION_HEADING } from '../../../domain/merged-tree.js';
 import { freezingFixPort } from './frozen-fix-request.js';
 
 const RUN_ID = 'run-01JB0000000000000000000000';
@@ -4713,6 +4715,83 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
     Object.assign(harness.deps, { ciFailureDetails: port, ...wiring });
     return { harness, detailReads };
   }
+
+  describe('the merged tree the checks ran on', () => {
+    const READ: ReadPullRequestMergeResult = {
+      outcome: 'read', mergeCommit: 'd'.repeat(40), baseCommit: 'b'.repeat(40), changedPaths: ['packages/example/src/list.ts'],
+    };
+    const PROFILE = { repository: 'https://forge.example/example/repo', clones: { 'lane-host-example': { path: '/srv/clone' } } };
+
+    /** The CI failure and its prepare, with the switch on unless `answer` is undefined. */
+    async function prepareWith(answer: (() => Promise<ReadPullRequestMergeResult>) | undefined, profile: unknown = PROFILE) {
+      const { harness } = await roundZeroHarness({ headSha: COMMIT_A, failureClass: 'other', issues: [] });
+      const requests: ReadPullRequestMergeRequest[] = [];
+      Object.assign(harness.deps, {
+        profileRead: { readProjectProfile: async () => profile },
+        ...(answer === undefined ? {} : {
+          pullRequestMerge: {
+            readPullRequestMerge: (request: ReadPullRequestMergeRequest) => { requests.push(request); return answer(); },
+          },
+        }),
+      });
+      expect(await advance(harness)).toMatchObject({ step: 'ci', reasonCode: 'ci-failed' });
+      expect(await advance(harness)).toMatchObject({ step: 'prepare', result: 'completed', reasonCode: 'prepared' });
+      const entries = await harness.runJournal.listForRun(RUN_ID);
+      return {
+        harness, requests, prose: harness.briefRequests[0]!.proseMarkdown!,
+        details: entries.filter((entry) => entry.kind === 'result' && entry.reasonCode === 'prepared').map((entry) => entry.detail),
+      };
+    }
+
+    it('is named in the brief of the fix round, at the head the checks failed at', async () => {
+      const told = await prepareWith(async () => READ);
+      expect(told.requests).toEqual([{
+        clonePath: '/srv/clone', pullRequestNumber: 7, headCommit: COMMIT_A, recordedHost: CONDUCTED_RUNNER,
+        expectedRepository: PROFILE.repository,
+      }]);
+      expect(told.prose).toContain(MERGED_TREE_SECTION_HEADING);
+      expect(told.prose).toContain('d'.repeat(40));
+      expect(told.details).toEqual(['merged-tree-told']);
+      expect(told.harness.fixRequests[0]).not.toHaveProperty('baseCommit');
+      expect(told.harness.fixRequests[0]!.numberedFixes).toEqual(['[gate] ci-failed']);
+    });
+
+    it('leaves brief and journal as they are while the switch is off', async () => {
+      const off = await prepareWith(undefined);
+      expect(off.prose).not.toContain(MERGED_TREE_SECTION_HEADING);
+      expect(off.details).toEqual([null]);
+    });
+
+    it.each<[string, () => Promise<ReadPullRequestMergeResult>, string]>([
+      ['the head contains the base branch', async () => ({ ...READ, changedPaths: [] }), 'merged-tree-same'],
+      ['there is no merge commit', async () => ({ outcome: 'missing' }), 'merged-tree-missing'],
+      ['the merge commit holds another head', async () => ({ outcome: 'other-head' }), 'merged-tree-other-head'],
+      ['nothing could be read', async () => ({ outcome: 'unknown' }), 'merged-tree-unread'],
+      ['the read throws', async () => { throw new Error('no connection'); }, 'merged-tree-unread'],
+    ])('prepares the round with the brief of today and says why when %s', async (_case, answer, detail) => {
+      const off = await prepareWith(undefined);
+      const on = await prepareWith(answer);
+      expect(on.prose).toBe(off.prose);
+      expect(on.details).toEqual([detail]);
+    });
+
+    it('asks nothing without a clone on the host of the attempt', async () => {
+      const without = await prepareWith(async () => READ, { ...PROFILE, clones: {} });
+      expect(without.requests).toEqual([]);
+      expect(without.details).toEqual(['merged-tree-unread']);
+    });
+
+    it('is not asked for by a round that a review opened', async () => {
+      const harness = await makeHarness(runRecord({ prNumber: 7 }), [collectedAttempt()]);
+      await seedReviewFailure(harness, [blockerFinding()]);
+      const readPullRequestMerge = vi.fn(async () => READ);
+      Object.assign(harness.deps, {
+        profileRead: { readProjectProfile: async () => PROFILE }, pullRequestMerge: { readPullRequestMerge },
+      });
+      expect(await advance(harness)).toMatchObject({ step: 'prepare', reasonCode: 'prepared' });
+      expect(readPullRequestMerge).not.toHaveBeenCalled();
+    });
+  });
 
   const UNCHANGED_PASS: HeadCiFailureDetails = {
     headSha: COMMIT_A,
