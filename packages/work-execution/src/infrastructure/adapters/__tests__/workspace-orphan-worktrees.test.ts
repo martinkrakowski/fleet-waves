@@ -14,6 +14,7 @@ import type { AttemptRunnerRecord } from '../../../domain/execution-records.js';
 import type { RemoveOrphanWorktreeRequest } from '../../../application/ports/out/WorkspacePort.out-port.js';
 import type { ExecutorForRecordedHostResult } from '../ExecutorForHost.helper.js';
 import { WorkspaceAdapter } from '../WorkspaceAdapter.adapter.js';
+import { CLONE_GIT_CONFIG_PINS } from '../GitClonePinning.helper.js';
 
 type RunCall = { argv: readonly string[]; options?: CommandRunOptions };
 type CannedSpec =
@@ -125,12 +126,7 @@ describe('removeOrphanWorktree', () => {
         'git',
         '-C',
         CLONE,
-        '-c',
-        'core.hooksPath=/dev/null',
-        '-c',
-        'core.fsmonitor=false',
-        '-c',
-        'core.sshCommand=ssh',
+        ...CLONE_GIT_CONFIG_PINS,
         'worktree',
         'remove',
         WORKTREE,
