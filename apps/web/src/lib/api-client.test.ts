@@ -1055,4 +1055,95 @@ describe("createFleetWebApiClient", () => {
       expect(view.data.findings).toEqual([]);
     });
   });
+
+  describe("request readers", () => {
+    const requestReaders = (client: ReturnType<typeof createFleetWebApiClient>) => ({
+      list: client.fetchRequestList!,
+      view: client.fetchRequestView!,
+    });
+
+    it("uses /v1/requests with no query when none is given", async () => {
+      requestedUrls = [];
+      const client = clientWith(() =>
+        Promise.resolve(jsonResponse(200, { ok: true })),
+      );
+
+      await requestReaders(client).list({}, null);
+
+      expect(requestedUrls).toEqual([`${BASE_URL}/v1/requests`]);
+    });
+
+    it("encodes query and id", async () => {
+      requestedUrls = [];
+      const client = clientWith(() =>
+        Promise.resolve(jsonResponse(200, { ok: true })),
+      );
+
+      await requestReaders(client).list(
+        {
+          projectId: "fleet v2/x",
+          state: "queued",
+          states: ["deferred", "claimed"],
+          kind: "dispatch-attempt",
+          limit: 25,
+        },
+        null,
+      );
+      await requestReaders(client).list({ states: ["queued"] }, null);
+      await requestReaders(client).view("request 01/../x", null);
+
+      expect(requestedUrls).toEqual([
+        `${BASE_URL}/v1/requests?projectId=fleet+v2%2Fx&state=queued&states=deferred&states=claimed&kind=dispatch-attempt&limit=25`,
+        // The API refuses a `states` key that is not repeated.
+        `${BASE_URL}/v1/requests?states=queued&states=queued`,
+        `${BASE_URL}/v1/requests/request%2001%2F..%2Fx`,
+      ]);
+    });
+
+    it("keeps a successful answer serialized for the strict parser", async () => {
+      const live = { operationId: "operation-one", code: "OK", result: null };
+      const client = clientWith(() => Promise.resolve(jsonResponse(200, live)));
+
+      const result = await requestReaders(client).list({}, null);
+
+      expect(result.source).toBe("api");
+      expect(result.data).toBe(JSON.stringify(live));
+    });
+
+    it("requests no-store for a request list read", async () => {
+      let capturedInit: RequestInit | undefined;
+      const client = createFleetWebApiClient({
+        baseUrl: BASE_URL,
+        fetchImpl: async (_input, init) => {
+          capturedInit = init;
+          return jsonResponse(200, { ok: true });
+        },
+      });
+
+      await requestReaders(client).list({}, null);
+
+      expect(capturedInit?.cache).toBe("no-store");
+    });
+
+    it("falls back to the fixture when request reads are not served", async () => {
+      const client = clientWith(() =>
+        Promise.resolve(
+          jsonResponse(NOT_IMPLEMENTED_STATUS, {
+            operationId: "operation-one",
+            code: "NOT_IMPLEMENTED",
+            result: null,
+          }),
+        ),
+      );
+      const fallback = { requests: [] };
+
+      const list = await requestReaders(client).list({}, fallback);
+      const view = await requestReaders(client).view("request-one", fallback);
+
+      expect(list.source).toBe("fixture-fallback");
+      expect(list.data).toBe(fallback);
+      expect(view.source).toBe("fixture-fallback");
+      expect(view.data).toBe(fallback);
+    });
+  });
 });
