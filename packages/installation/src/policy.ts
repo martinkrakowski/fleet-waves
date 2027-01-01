@@ -2486,6 +2486,13 @@ function readDaemonSection(
     const written = readOwnDataProperty(block, 'chainRefresh');
     chainRefresh = written === 'shadow' || written === 'off' ? written : 'invalid';
   }
+  // The settle mode is absent-preserving so installations that omit it keep the exact resolved
+  // record. Only an exact `live` opts in; `off` and every other value stay off without refusing
+  // the merge policy.
+  const settleMergeQueue: 'live' | undefined =
+    Object.hasOwn(block, 'settleMergeQueue') && readOwnDataProperty(block, 'settleMergeQueue') === 'live'
+      ? 'live'
+      : undefined;
   if (budgetSeconds.value >= intervalSeconds.value) {
     return DAEMON_INVALID;
   }
@@ -2497,6 +2504,7 @@ function readDaemonSection(
       chainRefresh,
       stallAfterMinutes,
       autoResumeMax,
+      ...(settleMergeQueue !== undefined ? { settleMergeQueue } : {}),
     }),
   );
 }
@@ -2567,7 +2575,8 @@ export function resolveMergePolicy(policy: PolicySection | undefined): MergePoli
  * and `daemon.autoResumeMax` likewise (it gates only the auto-resume budget).
  * `daemon.chainRefresh` is deliberately excluded: it only gates the chain-refresh job, not the
  * merge policy, so adding it here would change the revision for every existing installation even
- * when the key is absent and defaults to `shadow`.
+ * when the key is absent and defaults to `shadow`. `daemon.settleMergeQueue` is excluded likewise,
+ * since it only gates the merge queue settle mode.
  * `merge.repos[].landAdoption` is excluded likewise (F223B-B2): the digest is installation-wide and
  * readiness and macOS verification are keyed by it, so a mode flip must not re-verify queued entries.
  */

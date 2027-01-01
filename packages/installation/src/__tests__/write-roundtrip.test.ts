@@ -351,7 +351,7 @@ const fullV2File = {
         'example-owner/second-repo': { projectId: 'second-project' },
       },
     },
-    daemon: { intervalSeconds: 90, budgetSeconds: 60, settleSeconds: 30, chainRefresh: 'shadow', stallAfterMinutes: 45, autoResumeMax: 3 },
+    daemon: { intervalSeconds: 90, budgetSeconds: 60, settleSeconds: 30, chainRefresh: 'shadow', stallAfterMinutes: 45, autoResumeMax: 3, settleMergeQueue: 'off' },
     unitSize: { tier1: { maxOwnedFiles: 4, maxChangedLines: 450 }, tier2: { maxOwnedFiles: 3, maxChangedLines: 300 } },
     dispatch: { holdOnRedBase: true },
     alerts: {
