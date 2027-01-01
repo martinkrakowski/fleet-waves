@@ -382,12 +382,22 @@ describe('conductor agy-job run', () => {
 
     expect(code).toBe(0);
     expect(out).toBe('started\n');
-    expect(resultOf()).toEqual({
+    const result = resultOf();
+    expect(result).toEqual({
       version: 1,
       endedAtIso: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),
       start: { outcome: 'started', sessionId: 'session-1' },
-      guardChecks: [],
+      guardChecks: [{
+        callPoint: 'after-run',
+        outcome: 'unavailable',
+        hostName: HOST,
+        checkedAtIso: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),
+        durationMs: 0,
+        exitCode: null,
+        checks: ['not-run'],
+      }],
     });
+    expect(JSON.stringify(result)).not.toContain('the guard storage is unreadable');
   });
 
   it('records a blocked result when encoding the start outcome throws', async () => {
