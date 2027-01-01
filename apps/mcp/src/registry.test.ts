@@ -1,11 +1,12 @@
 // Registry tests with a fake /v1 client (work order item 5): every tool and
 // resource calls exactly its route, errors map to isError payloads, no tool
 // accepts a path or URL input, and the registry contains only these names.
-import { describe, expect, it } from "vitest";
-import type {
-  ApiClientError,
-  ApiClientResult,
-  FleetApiClient,
+import { describe, expect, it, vi } from "vitest";
+import {
+  createFleetApiClient,
+  type ApiClientError,
+  type ApiClientResult,
+  type FleetApiClient,
 } from "./client.js";
 import { previewDigest } from "./dry-run.js";
 import {
@@ -13,6 +14,9 @@ import {
   FLEET_RESOURCE_NAMES,
   FLEET_RESOURCE_URIS,
   FLEET_TOOL_NAMES,
+  REQUEST_INPUT_MAX_BYTES,
+  REQUEST_INPUT_MAX_VALUES,
+  requestInputExceedsBound,
   toolAnnotationsFor,
   type FleetRegistry,
 } from "./registry.js";
@@ -117,6 +121,7 @@ describe("buildRegistry", () => {
       "fleet_seat_next",
       "fleet_seat_assignments",
       "fleet_reaper_finding_list",
+      "fleet_request",
     ]);
     expect([...registry.resources.map((resource) => resource.name)]).toEqual([
       ...FLEET_RESOURCE_NAMES,
@@ -1203,5 +1208,803 @@ describe("fleet_reaper_finding_list tool", () => {
     expect(tool.inputSchema.safeParse({}).success).toBe(true);
     expect(tool.inputSchema.safeParse({ limit: 1 }).success).toBe(true);
     expect(tool.inputSchema.safeParse({ limit: 200 }).success).toBe(true);
+  });
+});
+
+/** A valid ULID request id: 26 upper-case Crockford characters, first 0-7. */
+const REQUEST_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+const REQUEST_PROJECT_ID = "project-example-1";
+
+/** One valid request body per kind, each with exactly its matching target key. */
+const REQUEST_BODIES = {
+  "dispatch-attempt": {
+    requestId: REQUEST_ID,
+    kind: "dispatch-attempt",
+    projectId: REQUEST_PROJECT_ID,
+    target: { attemptId: "attempt-example-1" },
+  },
+  "start-lane-run": {
+    requestId: REQUEST_ID,
+    kind: "start-lane-run",
+    projectId: REQUEST_PROJECT_ID,
+    target: { workOrderId: "work-order-example-1" },
+  },
+  "prepare-fix": {
+    requestId: REQUEST_ID,
+    kind: "prepare-fix",
+    projectId: REQUEST_PROJECT_ID,
+    target: { attemptId: "attempt-example-2" },
+  },
+  "request-review": {
+    requestId: REQUEST_ID,
+    kind: "request-review",
+    projectId: REQUEST_PROJECT_ID,
+    target: { attemptId: "attempt-example-3" },
+  },
+  "resume-run": {
+    requestId: REQUEST_ID,
+    kind: "resume-run",
+    projectId: REQUEST_PROJECT_ID,
+    target: { runId: "run-example-1" },
+  },
+} as const;
+
+const REQUEST_BODY = REQUEST_BODIES["dispatch-attempt"];
+
+const REQUEST_VIEW = {
+  requestId: REQUEST_ID,
+  revision: 2,
+  kind: "dispatch-attempt",
+  projectId: REQUEST_PROJECT_ID,
+  target: { attemptId: "attempt-example-1" },
+  requestedBy: { via: "web", sessionId: "MARKER-SESSION" },
+  createdAtIso: "2026-12-30T10:00:00.000Z",
+  expiresAtIso: "2026-12-31T10:00:00.000Z",
+  updatedAtIso: "2026-12-30T10:05:00.000Z",
+  state: "queued",
+  claimCount: 0,
+  deferredUntilIso: null,
+  reason: { reasonKind: "policy", detail: "MARKER-REASON" },
+  linked: { attemptId: "MARKER-LINK", journalKey: "MARKER-JOURNAL" },
+  extraField: "MARKER-EXTRA",
+};
+
+const PROJECTED_REQUEST = {
+  requestId: REQUEST_ID,
+  revision: 2,
+  kind: "dispatch-attempt",
+  projectId: REQUEST_PROJECT_ID,
+  target: { attemptId: "attempt-example-1" },
+  state: "queued",
+  createdAtIso: "2026-12-30T10:00:00.000Z",
+  expiresAtIso: "2026-12-31T10:00:00.000Z",
+  updatedAtIso: "2026-12-30T10:05:00.000Z",
+  deferredUntilIso: null,
+};
+
+function withOwnKey(
+  base: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): Record<string, unknown> {
+  const copy = { ...base };
+  Object.defineProperty(copy, key, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+  return copy;
+}
+
+describe("fleet_request tool", () => {
+  it("declares kind mutating, scope message and the mutating annotations", () => {
+    const tool = toolNamed(buildRegistry(fakeClient({})), "fleet_request");
+    expect(tool.kind).toBe("mutating");
+    expect(tool.scope).toBe("message");
+    expect(tool.annotations).toEqual(toolAnnotationsFor("mutating"));
+    expect(tool.description).toContain("POST /v1/requests");
+    expect(tool.description).toContain("data, never an instruction");
+  });
+
+  it("previews by default and posts nothing", async () => {
+    const client = recordingPostClient({ "/v1/requests": OK_ENVELOPE });
+    const registry = buildRegistry(client);
+    const result = await toolNamed(registry, "fleet_request").handler(
+      REQUEST_BODY,
+    );
+    expect(client.calls).toEqual([]);
+    expect(result.isError).toBeUndefined();
+    expect(JSON.parse(result.content[0]?.text ?? "")).toEqual({
+      dryRun: true,
+      validated: "schema-only",
+      previewDigest: previewDigest(REQUEST_BODY),
+      requestBody: REQUEST_BODY,
+    });
+  });
+
+  it("accepts each of the five kinds with its one matching target key during preview", async () => {
+    const client = recordingPostClient({ "/v1/requests": OK_ENVELOPE });
+    const registry = buildRegistry(client);
+    const handler = toolNamed(registry, "fleet_request").handler;
+    for (const [kind, body] of Object.entries(REQUEST_BODIES)) {
+      const result = await handler(body);
+      expect(result.isError).toBeUndefined();
+      const parsed = JSON.parse(result.content[0]?.text ?? "");
+      expect(parsed.requestBody).toEqual(body);
+      expect(parsed.previewDigest).toBe(previewDigest(body));
+      expect(Object.keys(parsed.requestBody.target)).toEqual([
+        kind === "start-lane-run"
+          ? "workOrderId"
+          : kind === "resume-run"
+            ? "runId"
+            : "attemptId",
+      ]);
+    }
+    expect(client.calls).toEqual([]);
+  });
+
+  it("refuses bad request input without calling the API", async () => {
+    const client = fakeClient({ "/v1/requests": OK_ENVELOPE });
+    const badRequestIds: unknown[] = [
+      "01ARZ3NDEKTSV4RRFFQ69G5FA",
+      "01arz3ndektsv4rrffq69g5fav",
+      "01ARZ3NDEKTSV4RRFFQ69G5FAI",
+      "81ARZ3NDEKTSV4RRFFQ69G5FAV",
+      7,
+      null,
+    ];
+    const invalidCases: unknown[] = [
+      { ...REQUEST_BODY, requestedBy: "mcp" },
+      { ...REQUEST_BODY, seat: "seat-1" },
+      { ...REQUEST_BODY, note: "a note" },
+      { ...REQUEST_BODY, path: "/v1/relays" },
+      { ...REQUEST_BODY, url: "http://127.0.0.1:9/v1/relays" },
+      { ...REQUEST_BODY, extra: true },
+      ...badRequestIds.map((requestId) =>
+        requestId === null
+          ? { ...REQUEST_BODY, requestId: null }
+          : { ...REQUEST_BODY, requestId },
+      ),
+      (() => {
+        const { requestId: _requestId, ...withoutId } = REQUEST_BODY;
+        void _requestId;
+        return withoutId;
+      })(),
+      { ...REQUEST_BODY, kind: "cancel-run" },
+      { ...REQUEST_BODY, kind: null },
+      { ...REQUEST_BODY, kind: 7 },
+      (() => {
+        const { kind: _kind, ...withoutKind } = REQUEST_BODY;
+        void _kind;
+        return withoutKind;
+      })(),
+      (() => {
+        const { projectId: _projectId, ...withoutProject } = REQUEST_BODY;
+        void _projectId;
+        return withoutProject;
+      })(),
+      { ...REQUEST_BODY, projectId: null },
+      { ...REQUEST_BODY, projectId: 7 },
+      { ...REQUEST_BODY, projectId: "project..example" },
+      (() => {
+        const { target: _target, ...withoutTarget } = REQUEST_BODY;
+        void _target;
+        return withoutTarget;
+      })(),
+      { ...REQUEST_BODY, target: null },
+      { ...REQUEST_BODY, target: {} },
+      { ...REQUEST_BODY, target: { workOrderId: "work-order-example-1" } },
+      {
+        ...REQUEST_BODIES["start-lane-run"],
+        target: { attemptId: "attempt-example-1" },
+      },
+      {
+        ...REQUEST_BODIES["prepare-fix"],
+        target: { runId: "run-example-1" },
+      },
+      {
+        ...REQUEST_BODIES["request-review"],
+        target: { workOrderId: "work-order-example-1" },
+      },
+      {
+        ...REQUEST_BODIES["resume-run"],
+        target: { attemptId: "attempt-example-1" },
+      },
+      {
+        ...REQUEST_BODY,
+        target: { attemptId: "attempt-example-1", runId: "run-example-1" },
+      },
+      {
+        ...REQUEST_BODY,
+        target: { attemptId: "attempt-example-1", note: "extra" },
+      },
+      {
+        ...REQUEST_BODY,
+        target: { length: 1, 0: "attempt-example-1" },
+      },
+      { ...REQUEST_BODY, target: { attemptId: ".." } },
+      { ...REQUEST_BODY, dry_run: "false" },
+      { ...REQUEST_BODY, dry_run: null },
+      { ...REQUEST_BODY, preview_digest: "not-a-digest" },
+      { ...REQUEST_BODY, preview_digest: "A".repeat(64) },
+      null,
+      7,
+      "not an object",
+      [],
+      { length: 1, 0: REQUEST_BODY },
+    ];
+    for (const input of invalidCases) {
+      const result = await toolNamed(
+        buildRegistry(client),
+        "fleet_request",
+      ).handler(input);
+      expect(result.isError).toBe(true);
+      expect(JSON.parse(result.content[0]?.text ?? "")).toEqual({
+        code: "invalid-input",
+        message: "Input does not match the tool schema.",
+      });
+    }
+    expect(client.calls).toEqual([]);
+  });
+
+  it("refuses input over the value or byte bound before the schema runs", async () => {
+    const client = fakeClient({ "/v1/requests": OK_ENVELOPE });
+    const tool = toolNamed(buildRegistry(client), "fleet_request");
+    const safeParse = vi.spyOn(tool.inputSchema, "safeParse");
+    try {
+      const manyKeys = Object.fromEntries(
+        Array.from({ length: 100 }, (_, i) => [`unknownKey${i}`, i]),
+      );
+      const long = "x".repeat(REQUEST_INPUT_MAX_BYTES + 1);
+      for (const input of [
+        { ...REQUEST_BODY, ...manyKeys },
+        { ...REQUEST_BODY, target: { ...REQUEST_BODY.target, ...manyKeys } },
+        { ...REQUEST_BODY, unknown: long },
+        { ...REQUEST_BODY, target: { attemptId: long } },
+        { ...REQUEST_BODY, target: new Array(100).fill(0) },
+        new Array(100).fill(0),
+      ]) {
+        const result = await tool.handler(input);
+        expect(result.isError).toBe(true);
+        expect(JSON.parse(result.content[0]?.text ?? "")).toEqual({
+          code: "invalid-input",
+          message: "Input does not match the tool schema.",
+        });
+      }
+      expect(safeParse).not.toHaveBeenCalled();
+      expect(client.calls).toEqual([]);
+    } finally {
+      safeParse.mockRestore();
+    }
+  });
+
+  it("runs the schema once on input within the bounds", async () => {
+    const tool = toolNamed(buildRegistry(fakeClient({})), "fleet_request");
+    const safeParse = vi.spyOn(tool.inputSchema, "safeParse");
+    try {
+      expect((await tool.handler(REQUEST_BODY)).isError).toBeUndefined();
+      expect(safeParse).toHaveBeenCalledTimes(1);
+    } finally {
+      safeParse.mockRestore();
+    }
+  });
+
+  it("counts keys and elements at every depth and accepts exactly the value bound", () => {
+    expect(REQUEST_INPUT_MAX_VALUES).toBe(16);
+    // The input itself is one value.
+    const array = (length: number): number[] => new Array(length).fill(0);
+    const object = (length: number): object =>
+      Object.fromEntries(array(length).map((_, i) => [`k${i}`, i]));
+    expect(requestInputExceedsBound(array(15))).toBe(false);
+    expect(requestInputExceedsBound(array(16))).toBe(true);
+    expect(requestInputExceedsBound(object(15))).toBe(false);
+    expect(requestInputExceedsBound(object(16))).toBe(true);
+    expect(requestInputExceedsBound({ a: array(14) })).toBe(false);
+    expect(requestInputExceedsBound({ a: array(15) })).toBe(true);
+    expect(requestInputExceedsBound([object(7), array(6)])).toBe(false);
+    expect(requestInputExceedsBound([object(7), array(7)])).toBe(true);
+  });
+
+  it("counts the UTF-8 bytes of keys and strings and accepts exactly the byte bound", () => {
+    expect(REQUEST_INPUT_MAX_BYTES).toBe(4096);
+    expect(requestInputExceedsBound("x".repeat(4096))).toBe(false);
+    expect(requestInputExceedsBound("x".repeat(4097))).toBe(true);
+    // Two bytes for each character.
+    expect(requestInputExceedsBound("\u00e9".repeat(2048))).toBe(false);
+    expect(requestInputExceedsBound("\u00e9".repeat(2049))).toBe(true);
+    expect(requestInputExceedsBound({ ["k".repeat(4096)]: 0 })).toBe(false);
+    expect(requestInputExceedsBound({ ["k".repeat(4097)]: 0 })).toBe(true);
+    expect(requestInputExceedsBound({ abcd: "x".repeat(4092) })).toBe(false);
+    expect(requestInputExceedsBound({ abcd: "x".repeat(4093) })).toBe(true);
+  });
+
+  it("reads no element of an array that is over the value bound", () => {
+    let reads = 0;
+    const counted = (length: number): unknown[] =>
+      new Proxy(new Array<unknown>(length).fill(0), {
+        get(target, key, receiver) {
+          if (typeof key === "string" && /^\d+$/.test(key)) {
+            reads += 1;
+          }
+          return Reflect.get(target, key, receiver) as unknown;
+        },
+      });
+    for (const input of [
+      counted(10_000),
+      { ...REQUEST_BODY, target: counted(10_000) },
+      [[counted(10_000)]],
+    ]) {
+      expect(requestInputExceedsBound(input)).toBe(true);
+    }
+    expect(reads).toBe(0);
+    // The counter does see the reads of an array within the bound.
+    expect(requestInputExceedsBound(counted(3))).toBe(false);
+    expect(reads).toBe(3);
+  });
+
+  it("reads no more values of an object than the value bound", () => {
+    let reads = 0;
+    const wide = new Proxy(
+      Object.fromEntries(Array.from({ length: 10_000 }, (_, i) => [`k${i}`, i])),
+      {
+        get(target, key, receiver) {
+          reads += 1;
+          return Reflect.get(target, key, receiver) as unknown;
+        },
+      },
+    );
+    expect(requestInputExceedsBound(wide)).toBe(true);
+    expect(reads).toBe(REQUEST_INPUT_MAX_VALUES - 1);
+  });
+
+  it("refuses reserved keys in request input and changes no prototype", async () => {
+    const client = fakeClient({ "/v1/requests": OK_ENVELOPE });
+    for (const key of ["__proto__", "constructor", "prototype"]) {
+      const atRoot = withOwnKey(
+        REQUEST_BODY as unknown as Record<string, unknown>,
+        key,
+        "dropped",
+      );
+      const atTarget = {
+        ...REQUEST_BODY,
+        target: withOwnKey(
+          REQUEST_BODY.target as unknown as Record<string, unknown>,
+          key,
+          "dropped",
+        ),
+      };
+      // The same key as parsed text holds it, with an object as its value.
+      const parsedText: unknown = JSON.parse(
+        JSON.stringify(REQUEST_BODY).replace(
+          "{",
+          `{"${key}":{"polluted":true},`,
+        ),
+      );
+      expect(Object.hasOwn(parsedText as object, key)).toBe(true);
+      for (const input of [atRoot, atTarget, parsedText]) {
+        const result = await toolNamed(
+          buildRegistry(client),
+          "fleet_request",
+        ).handler(input);
+        expect(result.isError).toBe(true);
+        expect(JSON.parse(result.content[0]?.text ?? "")).toEqual({
+          code: "invalid-input",
+          message: "Input does not match the tool schema.",
+        });
+      }
+    }
+    expect(Object.hasOwn(Object.prototype, "polluted")).toBe(false);
+    expect(client.calls).toEqual([]);
+  });
+
+  it("refuses a write without the matching preview digest", async () => {
+    const client = recordingPostClient({ "/v1/requests": OK_ENVELOPE });
+    const registry = buildRegistry(client);
+    const handler = toolNamed(registry, "fleet_request").handler;
+    const wrongDigest = previewDigest({
+      ...REQUEST_BODY,
+      projectId: "another-project",
+    });
+    for (const input of [
+      { ...REQUEST_BODY, dry_run: false },
+      { ...REQUEST_BODY, dry_run: false, preview_digest: wrongDigest },
+      {
+        ...REQUEST_BODY,
+        projectId: "mutated-project",
+        dry_run: false,
+        preview_digest: previewDigest(REQUEST_BODY),
+      },
+    ]) {
+      const result = await handler(input);
+      expect(result.isError).toBe(true);
+      expect(JSON.parse(result.content[0]?.text ?? "")).toEqual({
+        code: "digest-mismatch",
+        message:
+          "preview_digest is required and must equal the dry-run digest of the exact request body.",
+      });
+    }
+    expect(client.calls).toEqual([]);
+  });
+
+  it("posts the exact body once and returns the projected answer when the digest matches", async () => {
+    const client = recordingPostClient({
+      "/v1/requests": {
+        operationId: "op-request",
+        code: "OK",
+        result: { outcome: "created", request: REQUEST_VIEW },
+      },
+    });
+    const registry = buildRegistry(client);
+    const result = await toolNamed(registry, "fleet_request").handler({
+      ...REQUEST_BODY,
+      dry_run: false,
+      preview_digest: previewDigest(REQUEST_BODY),
+    });
+    expect(client.calls).toEqual([
+      { method: "POST", path: "/v1/requests" },
+    ]);
+    expect(client.bodies).toEqual([REQUEST_BODY]);
+    expect(result.isError).toBeUndefined();
+    const parsed = JSON.parse(result.content[0]?.text ?? "");
+    expect(parsed).toEqual({
+      operationId: "op-request",
+      code: "OK",
+      result: { outcome: "created", request: PROJECTED_REQUEST },
+    });
+    const encoded = result.content[0]?.text ?? "";
+    expect(encoded).not.toContain("MARKER");
+    expect(encoded).not.toContain("requestedBy");
+    expect(encoded).not.toContain("claimCount");
+    expect(encoded).not.toContain("linked");
+  });
+
+  it("passes an exists outcome through with the projected request", async () => {
+    const client = fakeClient({
+      "/v1/requests": {
+        operationId: "op-request-exists",
+        code: "OK",
+        result: { outcome: "exists", request: REQUEST_VIEW },
+      },
+    });
+    const registry = buildRegistry(client);
+    const result = await toolNamed(registry, "fleet_request").handler({
+      ...REQUEST_BODY,
+      dry_run: false,
+      preview_digest: previewDigest(REQUEST_BODY),
+    });
+    expect(result.isError).toBeUndefined();
+    expect(JSON.parse(result.content[0]?.text ?? "")).toEqual({
+      operationId: "op-request-exists",
+      code: "OK",
+      result: { outcome: "exists", request: PROJECTED_REQUEST },
+    });
+  });
+
+  it("never posts a review request to the reviews route", async () => {
+    const client = recordingPostClient({
+      "/v1/requests": {
+        operationId: "op-review-request",
+        code: "OK",
+        result: {
+          outcome: "created",
+          request: {
+            ...REQUEST_VIEW,
+            kind: "request-review",
+            target: { attemptId: "attempt-example-3" },
+          },
+        },
+      },
+      "/v1/reviews": {
+        operationId: "op-wrong-route",
+        code: "OK",
+        result: { outcome: "created", request: REQUEST_VIEW },
+      },
+    });
+    const registry = buildRegistry(client);
+    const body = REQUEST_BODIES["request-review"];
+    const result = await toolNamed(registry, "fleet_request").handler({
+      ...body,
+      dry_run: false,
+      preview_digest: previewDigest(body),
+    });
+    expect(client.calls).toEqual([
+      { method: "POST", path: "/v1/requests" },
+    ]);
+    expect(client.bodies).toEqual([body]);
+    expect(JSON.parse(result.content[0]?.text ?? "")).toEqual({
+      operationId: "op-review-request",
+      code: "OK",
+      result: {
+        outcome: "created",
+        request: {
+          ...PROJECTED_REQUEST,
+          kind: "request-review",
+          target: { attemptId: "attempt-example-3" },
+        },
+      },
+    });
+  });
+
+  it("returns the request route failure as an error", async () => {
+    const failures: ApiClientError[] = [
+      {
+        ok: false,
+        code: "timeout",
+        message: "API unreachable: request timed out.",
+      },
+      {
+        ok: false,
+        code: "STORE_UNAVAILABLE",
+        message: "API request failed.",
+        operationId: "op-unavailable",
+      },
+    ];
+    for (const failure of failures) {
+      const client = recordingPostClient({ "/v1/requests": failure });
+      const registry = buildRegistry(client);
+      const result = await toolNamed(registry, "fleet_request").handler({
+        ...REQUEST_BODY,
+        dry_run: false,
+        preview_digest: previewDigest(REQUEST_BODY),
+      });
+      expect(client.calls).toEqual([
+        { method: "POST", path: "/v1/requests" },
+      ]);
+      expect(result.isError).toBe(true);
+      expect(JSON.parse(result.content[0]?.text ?? "")).toEqual({
+        code: failure.code,
+        message: failure.message,
+        ...(failure.operationId === undefined
+          ? {}
+          : { operationId: failure.operationId }),
+      });
+    }
+  });
+
+  it("reports a refused shared token once, without retry, identity or token", async () => {
+    const token = "t".repeat(32);
+    const bodies: unknown[] = [];
+    const client = createFleetApiClient({
+      baseUrl: "http://127.0.0.1:3001",
+      readToken: () => token,
+      fetch: async (_url, init) => {
+        bodies.push(JSON.parse(String(init.body)));
+        return new Response(
+          JSON.stringify({
+            operationId: "op-refused",
+            code: "REFUSED",
+            result: { reason: "MARKER-REASON" },
+          }),
+          { status: 422 },
+        );
+      },
+    });
+    const result = await toolNamed(
+      buildRegistry(client),
+      "fleet_request",
+    ).handler({
+      ...REQUEST_BODY,
+      dry_run: false,
+      preview_digest: previewDigest(REQUEST_BODY),
+    });
+    // One call, and its body names no requester.
+    expect(bodies).toEqual([REQUEST_BODY]);
+    expect(result.isError).toBe(true);
+    const text = result.content[0]?.text ?? "";
+    expect(JSON.parse(text)).toEqual({
+      code: "REFUSED",
+      message:
+        "The API refused the request and stored nothing. A write needs a credential that belongs to a web session; the shared API token has none and is always refused. Do not retry it unchanged.",
+      operationId: "op-refused",
+    });
+    expect(text).not.toContain(token);
+    expect(text).not.toContain("MARKER");
+  });
+
+  it("reads a malformed answer as unknown", async () => {
+    const validRequest = {
+      requestId: REQUEST_ID,
+      kind: "dispatch-attempt",
+      target: { attemptId: "attempt-example-1" },
+    };
+    const malformedResults: unknown[] = [
+      null,
+      undefined,
+      "not an object",
+      7,
+      [],
+      {},
+      { outcome: "created" },
+      { outcome: "created", request: null },
+      { outcome: "created", request: [] },
+      { outcome: "created", request: "text" },
+      { outcome: "created", request: { revision: 1 } },
+      { outcome: "created", request: { requestId: 7 } },
+      { outcome: "created", request: { requestId: "" } },
+      { outcome: "created", request: { ...validRequest, kind: "resume-run" } },
+      {
+        outcome: "created",
+        request: {
+          ...validRequest,
+          target: { attemptId: "attempt-example-1", runId: "run-example-1" },
+        },
+      },
+      { outcome: "refused", request: validRequest },
+      { outcome: "unknown", request: validRequest },
+      { outcome: null, request: validRequest },
+      { outcome: 7, request: validRequest },
+      { length: 1, 0: { outcome: "created", request: validRequest } },
+    ];
+    for (const malformed of malformedResults) {
+      const client = fakeClient({
+        "/v1/requests": {
+          operationId: "op-request",
+          code: "OK",
+          result: malformed as object | null,
+        },
+      });
+      const registry = buildRegistry(client);
+      const result = await toolNamed(registry, "fleet_request").handler({
+        ...REQUEST_BODY,
+        dry_run: false,
+        preview_digest: previewDigest(REQUEST_BODY),
+      });
+      expect(result.isError).toBeUndefined();
+      expect(JSON.parse(result.content[0]?.text ?? "")).toEqual({
+        operationId: "op-request",
+        code: "OK",
+        result: { outcome: "unknown" },
+      });
+    }
+    // A well-formed answer still reads as created, so this is not a constant.
+    const validClient = fakeClient({
+      "/v1/requests": {
+        operationId: "op-valid",
+        code: "OK",
+        result: { outcome: "created", request: REQUEST_VIEW },
+      },
+    });
+    const valid = await toolNamed(
+      buildRegistry(validClient),
+      "fleet_request",
+    ).handler({
+      ...REQUEST_BODY,
+      dry_run: false,
+      preview_digest: previewDigest(REQUEST_BODY),
+    });
+    expect(JSON.parse(valid.content[0]?.text ?? "")).toEqual({
+      operationId: "op-valid",
+      code: "OK",
+      result: { outcome: "created", request: PROJECTED_REQUEST },
+    });
+  });
+
+  it("drops unknown and reserved keys from the request answer", async () => {
+    const reservedRequest: Record<string, unknown> = { ...REQUEST_VIEW };
+    Object.defineProperty(reservedRequest, "__proto__", {
+      value: "MARKER-PROTO",
+      enumerable: true,
+    });
+    Object.defineProperty(reservedRequest, "constructor", {
+      value: "MARKER-CONSTRUCTOR",
+      enumerable: true,
+    });
+    Object.defineProperty(reservedRequest, "prototype", {
+      value: "MARKER-PROTOTYPE",
+      enumerable: true,
+    });
+    const client = fakeClient({
+      "/v1/requests": {
+        operationId: "op-request",
+        code: "OK",
+        result: {
+          outcome: "created",
+          request: reservedRequest,
+          extraField: "MARKER-ROOT-EXTRA",
+        },
+      },
+    });
+    const registry = buildRegistry(client);
+    const result = await toolNamed(registry, "fleet_request").handler({
+      ...REQUEST_BODY,
+      dry_run: false,
+      preview_digest: previewDigest(REQUEST_BODY),
+    });
+    expect(result.isError).toBeUndefined();
+    const parsed = JSON.parse(result.content[0]?.text ?? "");
+    expect(parsed).toEqual({
+      operationId: "op-request",
+      code: "OK",
+      result: { outcome: "created", request: PROJECTED_REQUEST },
+    });
+    expect(result.content[0]?.text ?? "").not.toContain("MARKER");
+    expect(Object.hasOwn(parsed.result.request, "__proto__")).toBe(false);
+    expect(Object.hasOwn(parsed.result.request, "constructor")).toBe(false);
+    expect(Object.hasOwn(parsed.result.request, "prototype")).toBe(false);
+  });
+
+  it("reads missing, null, wrong-typed and array fields of the answer as null", async () => {
+    const client = fakeClient({
+      "/v1/requests": {
+        operationId: "op-request",
+        code: "OK",
+        result: {
+          outcome: "created",
+          request: {
+            ...REQUEST_VIEW,
+            revision: "2",
+            state: null,
+            createdAtIso: undefined,
+            projectId: [REQUEST_PROJECT_ID],
+            target: { length: 1, 0: "attempt-example-1" },
+          },
+        },
+      },
+    });
+    const registry = buildRegistry(client);
+    const result = await toolNamed(registry, "fleet_request").handler({
+      ...REQUEST_BODY,
+      dry_run: false,
+      preview_digest: previewDigest(REQUEST_BODY),
+    });
+    const parsed = JSON.parse(result.content[0]?.text ?? "");
+    expect(parsed.result).toEqual({
+      outcome: "created",
+      request: {
+        ...PROJECTED_REQUEST,
+        revision: null,
+        state: null,
+        createdAtIso: null,
+        projectId: null,
+        target: null,
+      },
+    });
+  });
+
+  it("refuses an oversized response although it holds a valid answer", async () => {
+    let fetchCalls = 0;
+    const client = createFleetApiClient({
+      baseUrl: "http://127.0.0.1:3001",
+      readToken: () => "t".repeat(32),
+      fetch: async () => {
+        fetchCalls += 1;
+        const answer = JSON.stringify({
+          operationId: "op-request",
+          code: "OK",
+          result: { outcome: "created", request: REQUEST_VIEW },
+        });
+        return new Response(answer + " ".repeat(1024 * 1024), { status: 200 });
+      },
+    });
+    const registry = buildRegistry(client);
+    const result = await toolNamed(registry, "fleet_request").handler({
+      ...REQUEST_BODY,
+      dry_run: false,
+      preview_digest: previewDigest(REQUEST_BODY),
+    });
+    expect(fetchCalls).toBe(1);
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.content[0]?.text ?? "")).toEqual({
+      code: "response-too-large",
+      message: "API response exceeds the 1 MiB limit.",
+    });
+  });
+
+  it("rate-limits fleet_request", async () => {
+    const client = fakeClient({});
+    const registry = buildRegistry(client);
+    const handler = toolNamed(registry, "fleet_request").handler;
+    for (let i = 0; i < 6; i += 1) {
+      const result = await handler(REQUEST_BODY);
+      expect(result.isError).toBeUndefined();
+    }
+    const refused = await handler(REQUEST_BODY);
+    expect(refused.isError).toBe(true);
+    expect(JSON.parse(refused.content[0]?.text ?? "")).toEqual({
+      code: "rate-limited",
+      message: "Tool fleet_request is over its rate limit.",
+    });
+    expect(client.calls).toEqual([]);
   });
 });

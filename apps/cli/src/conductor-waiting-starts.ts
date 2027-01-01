@@ -186,7 +186,8 @@ async function release(
     store,
     isProxy: types.isProxy,
     findWorkOrder: (id) => runtime.execution.workOrderRepository.findWorkOrderById(id),
-    admit: (request) => runtime.execution.admitBrief.execute(request),
+    admit: (request) =>
+      runtime.execution.admitBrief.execute({ ...request, platformGate: request.platformGate === true }),
     readBriefFile,
     newUlid: () => runtime.conductor.newUlid(),
     nowIso: () => nowOf(options),

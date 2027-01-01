@@ -41,10 +41,11 @@ import {
   type StoredReviewRun,
 } from '@fleet/work-execution';
 
-import { findMergeRepository } from '@fleet/installation';
+import { findMergeRepository, resolveConductorPolicy } from '@fleet/installation';
 
 import type { FleetCliRuntime } from './composition.js';
 import { forgeRepositoryOf, premergeCarryCommand } from './conductor-premerge-carry.js';
+import { withTimeout } from './conductor-worktree-gc.js';
 import { CONDUCTOR_HELP, type ConductorCliOptions } from './conductor.js';
 import type { CliIo } from './index.js';
 
@@ -443,12 +444,59 @@ export async function attestationCiRule(runtime: FleetCliRuntime): Promise<Attes
   }
 }
 
-/** The CI step: CI must be green at the exact head, the conductor's own pending `premerge` aside. */
+/** The longest wait for the details of a failed head; each forge call inside has its own shorter limit. */
+const CI_DETAILS_TIMEOUT_MS = 300_000;
+
+/**
+ * Whether `attestAllowOldQualityFindings` is explicitly on and the details read for the exact head show that only
+ * non-required quality checks failed, none with a finding on the changed lines, while every check the rule names
+ * is present and passed. Nothing is read while the setting is off; a missing, late or partial answer is `false`.
+ */
+async function hasOldQualityFindingsOnly(
+  runtime: FleetCliRuntime,
+  headSha: string,
+  pullRequestNumber: number | undefined,
+  attestation: AttestationCi,
+): Promise<boolean> {
+  if (
+    resolveConductorPolicy(runtime.installation?.policy).attestAllowOldQualityFindings !== true ||
+    pullRequestNumber === undefined
+  ) {
+    return false;
+  }
+  const ciFailureDetails = runtime.conductor.ciFailureDetails;
+  if (typeof ciFailureDetails?.readHeadCiFailureDetails !== 'function') {
+    return false;
+  }
+  const details = safePlainSnapshot(
+    await readPortSafely(() =>
+      withTimeout(
+        ciFailureDetails.readHeadCiFailureDetails({ headSha, pullRequestNumber, attestation }),
+        CI_DETAILS_TIMEOUT_MS,
+      ),
+    ),
+  );
+  return (
+    details !== null &&
+    fieldOf(details, 'headSha') === headSha &&
+    fieldOf(details, 'failureClass') === 'quality-only' &&
+    fieldOf(details, 'qualityOnChangedLines') === 'none' &&
+    fieldOf(details, 'qualityCheckRequired') === false &&
+    fieldOf(details, 'mustPassPassed') === true
+  );
+}
+
+/**
+ * The CI step: CI must be green at the exact head, the conductor's own pending `premerge` aside.
+ * With `attestAllowOldQualityFindings` explicitly on, a failed head whose only failing checks are
+ * non-required quality checks with no findings on the changed lines also passes, when the required checks passed.
+ */
 async function verifyCiGreen(
   runtime: FleetCliRuntime,
   headSha: string,
+  pullRequestNumber: number | undefined,
   runId: string,
-): Promise<AttestStep<undefined>> {
+): Promise<AttestStep<{ oldQualityFindingsOnly: boolean }>> {
   // CI passed at the exact head.
   const attestation = await attestationCiRule(runtime);
   const ciRead = await readPortSafely(() => runtime.conductor.ciState.readHeadCiState({ headSha, attestation }));
@@ -457,10 +505,18 @@ async function verifyCiGreen(
   if (ciSnapshot === null) {
     return { ok: false, refuse: { outcome: 'refused', reason: 'invalid-record', runId } };
   }
-  if (fieldOf(ciSnapshot, 'headSha') !== headSha || fieldOf(ciSnapshot, 'state') !== 'passed') {
-    return { ok: false, refuse: { outcome: 'refused', reason: 'ci-not-green', runId } };
+  const ciNotGreen = { ok: false, refuse: { outcome: 'refused', reason: 'ci-not-green', runId } } as const;
+  const sameHead = fieldOf(ciSnapshot, 'headSha') === headSha;
+  const state = fieldOf(ciSnapshot, 'state');
+  if (sameHead && state === 'passed') {
+    return { ok: true, value: { oldQualityFindingsOnly: false } };
   }
-  return { ok: true, value: undefined };
+  if (!sameHead || state !== 'failed') {
+    return ciNotGreen;
+  }
+  return (await hasOldQualityFindingsOnly(runtime, headSha, pullRequestNumber, attestation))
+    ? { ok: true, value: { oldQualityFindingsOnly: true } }
+    : ciNotGreen;
 }
 
 /** The assessment step: the acceptance assessment bound to the attempt. */
@@ -604,25 +660,28 @@ export async function premergeAttestCommand(
     return refuseRecord(io, reviewStep.refuse);
   }
 
-  const ciStep = await verifyCiGreen(runtime, headSha, runId);
+  const pullRequestNumber = ref.kind === 'number' ? ref.number : undefined;
+  const ciStep = await verifyCiGreen(runtime, headSha, pullRequestNumber, runId);
   if (!ciStep.ok) {
     return refuseRecord(io, ciStep.refuse);
   }
+  // Every answer from here on says so when CI passed only because old quality findings are allowed.
+  const ciNote = ciStep.value.oldQualityFindingsOnly ? { oldQualityFindingsOnly: true } : {};
 
   // Confirmation gate: without --yes nothing is written and nothing changes.
   if (!flags.yes) {
-    io.stdout(`${JSON.stringify({ outcome: 'refused', reason: 'no---yes', runId, attemptId, headSha })}\n`);
+    io.stdout(`${JSON.stringify({ outcome: 'refused', reason: 'no---yes', runId, attemptId, headSha, ...ciNote })}\n`);
     return 1;
   }
 
   const assessmentStep = await loadAcceptanceAssessment(runtime.evidence, attemptId, runId);
   if (!assessmentStep.ok) {
-    return refuseRecord(io, assessmentStep.refuse);
+    return refuseRecord(io, { ...assessmentStep.refuse, ...ciNote });
   }
 
   const reviewerStep = resolveReviewerModel(assessmentStep.value.assessment, reviewStep.value.receipt, runId);
   if (!reviewerStep.ok) {
-    return refuseRecord(io, reviewerStep.refuse);
+    return refuseRecord(io, { ...reviewerStep.refuse, ...ciNote });
   }
 
   // The manual receipt: no requestId (that is what makes it an owner
@@ -640,7 +699,13 @@ export async function premergeAttestCommand(
     readOnlyVerified: true,
     result: 'pass',
     findings: [],
-    evidenceRef: 'conductor-premerge-attest:' + runId + '@' + headSha.slice(0, 12),
+    // The receipt's keys are a closed set, so the note is part of this free text.
+    evidenceRef:
+      'conductor-premerge-attest:' +
+      runId +
+      '@' +
+      headSha.slice(0, 12) +
+      (ciStep.value.oldQualityFindingsOnly ? '#old-quality-findings-only' : ''),
     policyRevision: fieldOf(assessment, 'policyRevision') as string,
     completedAtIso: nowIso,
     kind: 'pre-merge',
@@ -648,10 +713,18 @@ export async function premergeAttestCommand(
 
   const recordStep = await recordOwnerReceipt(runtime.evidence, receipt, nowIso, runId);
   if (!recordStep.ok) {
-    return refuseRecord(io, recordStep.refuse);
+    return refuseRecord(io, { ...recordStep.refuse, ...ciNote });
   }
   io.stdout(
-    `${JSON.stringify({ outcome: 'attested', reason: 'attested', runId, attemptId, headSha, receiptId: receipt.id })}\n`,
+    `${JSON.stringify({
+      outcome: 'attested',
+      reason: 'attested',
+      runId,
+      attemptId,
+      headSha,
+      receiptId: receipt.id,
+      ...ciNote,
+    })}\n`,
   );
   return 0;
 }

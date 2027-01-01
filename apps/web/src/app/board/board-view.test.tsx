@@ -77,6 +77,16 @@ function listItems(html: string): string[] {
   return [...html.matchAll(/<li[^>]*>(.*?)<\/li>/g)].map((match) => match[1] ?? "");
 }
 
+/** The stale-notice banner, from its title through the first list after it. */
+function staleBanner(html: string): { markup: string; end: number } {
+  const start = html.indexOf("Incomplete board view");
+  expect(start, "banner title missing").toBeGreaterThanOrEqual(0);
+  const listEnd = html.indexOf("</ul>", start);
+  expect(listEnd, "banner list missing").toBeGreaterThan(start);
+  const end = listEnd + "</ul>".length;
+  return { markup: html.slice(start, end), end };
+}
+
 describe("BoardView", () => {
   it("renders four columns from columns.* with unlinked-merge, owner lines, hiddenByWindow, and 200-card cap", () => {
     const queuedKeys = Array.from({ length: 201 }, (_, index) => `q-${index}`);
@@ -242,10 +252,7 @@ describe("BoardView", () => {
     expect(staleHtml).toContain("runs");
     expect(staleHtml).toContain("unavailable");
     expect(staleHtml).toContain("Card in-1");
-    const banner = staleHtml.slice(
-      staleHtml.indexOf("<aside"),
-      staleHtml.indexOf("</aside>"),
-    );
+    const { markup: banner } = staleBanner(staleHtml);
     expect(banner).toContain("runs");
     expect(banner).not.toContain("forge");
     expect(banner).not.toContain("not set up");
@@ -275,8 +282,7 @@ describe("BoardView", () => {
         ],
       }),
     });
-    const bannerEnd = html.indexOf("</aside>");
-    const banner = html.slice(html.indexOf("<aside"), bannerEnd);
+    const { markup: banner, end: bannerEnd } = staleBanner(html);
     expect(listItems(banner)).toEqual([
       "forge-observation (acme/unread): unavailable",
     ]);

@@ -58,6 +58,7 @@ import {
   parseBaseBranch,
 } from "../../domain/base-branch.js";
 import { isPullRequestTierLabel } from "../../domain/pull-request-tier-label.js";
+import { repositoryKey } from "@fleet/shared";
 import { readExactPlainRecord } from "../../domain/plain-record-reads.js";
 
 /** A safe branch name, the forge read's rule (KF-5b): one safe git ref, never all digits. */
@@ -260,8 +261,13 @@ function parseGithubRepository(
   return { owner, repo };
 }
 
-/** The comparison key of a repository (WB5b2): one function for both sides, ASCII-lower-cased `owner/repo`. */
-function canonicalRepositoryKey(raw: unknown): string | null {
+/**
+ * The repository text of a record: the parsed `owner/repo`, ASCII lower-cased.
+ * The name the caller gave is kept — the earlier and the current name of the
+ * declared pair are two texts here, and only a comparison makes them one.
+ * Unparsable text stays null.
+ */
+function repositoryText(raw: unknown): string | null {
   if (typeof raw !== "string") {
     return null;
   }
@@ -270,14 +276,26 @@ function canonicalRepositoryKey(raw: unknown): string | null {
 }
 
 /**
- * Whether two repository references name the same repository on the canonical
- * (ASCII-lower-cased) key: stored journal entries and links may carry the
- * pre-WB5b3 case of `owner/repo`, so the comparison never trusts the raw case.
- * An unreadable side is never equal to anything.
+ * The comparison key of a repository: `repositoryKey` of the parsed
+ * `owner/repo`; unparsable text stays null. It is a comparison key only —
+ * nothing is stored under it, so a record keeps the name its caller gave.
+ */
+function repositoryComparisonKey(raw: unknown): string | null {
+  const text = repositoryText(raw);
+  return text === null ? null : repositoryKey(text);
+}
+
+/**
+ * Whether two repository references name the same repository on the comparison
+ * key: the earlier and the current name of the declared pair are one
+ * repository, while a look-alike owner or name stays another. Stored journal
+ * entries and links may carry the pre-WB5b3 case of `owner/repo`, so the
+ * comparison never trusts the raw case. An unreadable side is never equal to
+ * anything.
  */
 function sameCanonicalRepository(left: unknown, right: unknown): boolean {
-  const leftKey = canonicalRepositoryKey(left);
-  return leftKey !== null && leftKey === canonicalRepositoryKey(right);
+  const leftKey = repositoryComparisonKey(left);
+  return leftKey !== null && leftKey === repositoryComparisonKey(right);
 }
 
 /**
@@ -298,7 +316,7 @@ function boundRepositoryOwner(
   if (bound === undefined) {
     return null;
   }
-  return canonicalRepositoryKey(`${bound.owner}/x`) === null ? null : asciiLower(bound.owner);
+  return repositoryText(`${bound.owner}/x`) === null ? null : asciiLower(bound.owner);
 }
 
 /** The longest `actionId` whose completed journal id still fits the merge record's `actionRef`. */
@@ -482,22 +500,20 @@ function canonicalTimestampIso(now: (() => string) | undefined): string | null {
 }
 
 /**
- * The work order's repository in canonical `owner/repo` form (WB5b3): the
- * case is ASCII-lowered so everything written from it — the typed journal
- * reference, the merge record, the pull-request link — stores the canonical
- * key, whatever case the work order named. A leading `github.com/` prefix is
+ * The work order's repository as `owner/repo` (WB5b3): the case is
+ * ASCII-lowered so everything written from it — the typed journal reference,
+ * the merge record, the pull-request link — stores the same text, whatever
+ * case the work order named. The name the work order gave is kept: the
+ * earlier and the current name of the declared pair stay two texts here, and
+ * only a comparison makes them one. A leading `github.com/` prefix is
  * stripped, and the result must satisfy the shared pull-request repository
  * rules. Anything else is null (unknown stays unknown).
  */
 export function normalizeWorkOrderRepository(raw: unknown): string | null {
-  if (typeof raw !== "string") {
+  const candidate = repositoryText(raw);
+  if (candidate === null) {
     return null;
   }
-  const parsed = parseGithubRepository(raw);
-  if (parsed === null) {
-    return null;
-  }
-  const candidate = asciiLower(`${parsed.owner}/${parsed.repo}`);
   if (
     pullRequestRefError("pr", { repository: candidate, number: 1 }) !== null
   ) {
@@ -833,6 +849,9 @@ export class ExecuteAuthorizedForgeActionUseCase implements ExecuteAuthorizedFor
       };
     }
 
+    // The repository text every record of this action carries: the work
+    // order's own name, ASCII-lower-cased. It is never the other name of the
+    // declared pair — only a comparison treats the two as one repository.
     const normalizedRepository = normalizeWorkOrderRepository(
       workOrder.repository,
     );
@@ -1391,7 +1410,9 @@ export class ExecuteAuthorizedForgeActionUseCase implements ExecuteAuthorizedFor
   /**
    * `repository-unbound`, `repository-invalid` or `repository-mismatch` when
    * the port's bound repository is not the work order's; null when they match.
-   * Both sides go through one normalisation.
+   * Both sides go through one comparison key, so the earlier and the current
+   * name of the declared pair are one repository while a look-alike owner or
+   * name stays another.
    */
   private boundRepositoryRefusal(
     deps: ExecuteAuthorizedForgeActionDependencies,
@@ -1406,8 +1427,8 @@ export class ExecuteAuthorizedForgeActionUseCase implements ExecuteAuthorizedFor
     if (bound === undefined) {
       return "repository-unbound";
     }
-    const boundKey = canonicalRepositoryKey(`${bound.owner}/${bound.repo}`);
-    const workOrderKey = canonicalRepositoryKey(workOrderRepository);
+    const boundKey = repositoryComparisonKey(`${bound.owner}/${bound.repo}`);
+    const workOrderKey = repositoryComparisonKey(workOrderRepository);
     if (boundKey === null || workOrderKey === null) {
       return "repository-invalid";
     }

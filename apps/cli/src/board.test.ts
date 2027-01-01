@@ -19,9 +19,13 @@ import {
   laneRunConductEntry,
   type BoardOwnerEntry,
   type ForgeObservationRecord,
+  type LaneGlance,
   type LanePlanRecord,
   type LaneRunRecord,
+  type LaneWaits,
+  type NoWaitsReason,
   type PlannedLaneRecord,
+  type SourceReading,
   type WorkBoard,
   type WorkOrderRecord,
 } from '@fleet/work-execution';
@@ -186,6 +190,35 @@ function boardDocument(stdout: string): { outcome: string; board: WorkBoard } {
   return JSON.parse(stdout) as { outcome: string; board: WorkBoard };
 }
 
+/** The JSON answer of `board lane <ref> --tree --json`. */
+interface LaneTreeDocument {
+  readonly outcome: string;
+  readonly card: { readonly key: string };
+  readonly waits: LaneWaits | null;
+  readonly noWaits: NoWaitsReason | null;
+  readonly unblocks: readonly LaneGlance[];
+  readonly readAtIso: string;
+  readonly sources: readonly SourceReading[];
+}
+
+function laneTreeDocument(stdout: string): LaneTreeDocument {
+  return JSON.parse(stdout) as LaneTreeDocument;
+}
+
+/** A plan whose lanes wait on one another: L2 and L4 after L1, L3 after L2 and L4. */
+async function treeState(): Promise<{ stateDir: string; runtime: FleetCliRuntime }> {
+  const stateDir = tempStateDir();
+  const after = (laneId: string) => ({ projectId: 'project-a', planId: 'plan-a', laneId });
+  const lanes = [
+    planLane('L1'),
+    planLane('L2', { after: [after('L1')] }),
+    planLane('L4', { after: [after('L1')] }),
+    planLane('L3', { after: [after('L2'), after('L4')] }),
+  ];
+  await new LanePlanRepositoryAdapter({ stateDir }).saveLanePlan(planRecord('project-a', 'plan-a', lanes));
+  return { stateDir, runtime: createFleetCliRuntime({ stateDir }) };
+}
+
 const laneKeys = (stdout: string): readonly string[] =>
   boardDocument(stdout).board.lanes.map((lane) => lane.key);
 
@@ -291,8 +324,8 @@ describe('fleet-v2 board', () => {
     const badInstallation = join(tempStateDir(), 'invalid-installation.json');
     writeFileSync(badInstallation, '{ definitely not json');
     vi.stubEnv('FLEET_INSTALLATION_FILE', badInstallation);
-    for (const token of ['--help', '-h', 'help']) {
-      const help = await cli(['board', token]);
+    for (const token of ['--help', '-h', 'help', 'lane --help', 'lane -h', 'lane help']) {
+      const help = await cli(['board', ...token.split(' ')]);
       expect(help, token).toMatchObject({ code: 0, stderr: '' });
       expect(help.stdout, token).toContain('Usage: fleet-v2 board');
     }
@@ -301,6 +334,7 @@ describe('fleet-v2 board', () => {
     const root = await cli(['--help']);
     expect(root.code).toBe(0);
     expect(root.stdout).toContain('board [--project <id>]');
+    expect(root.stdout).toContain('board lane <ref>');
   });
 
   it('prints the filtered board as JSON and applies --plan, --package, --tier and --column', async () => {
@@ -434,6 +468,11 @@ describe('fleet-v2 board', () => {
       ['stray'],
       ['--json=1'],
       ['--json', '--json'],
+      ['lane'],
+      ['lane', '--json'],
+      ['lane', 'a', 'b'],
+      ['lane', 'a', '--project', 'b'],
+      ['lane', '  '],
     ]) {
       const refused = await board(stateDir, argv, runtime);
       expect(refused, argv.join(' ')).toMatchObject({ code: 2, stdout: '' });
@@ -474,6 +513,11 @@ describe('fleet-v2 board', () => {
         expect(refused, `${flag} ${value}`).toMatchObject({ code: 2, stdout: '' });
         expect(refused.stderr).toContain(`${flag} is a reserved name`);
       }
+    }
+    for (const ref of ['a'.repeat(257), 'é'.repeat(129), '__proto__', 'constructor', 'prototype']) {
+      const refused = await board(stateDir, ['lane', ref], runtime);
+      expect(refused, ref).toMatchObject({ code: 2, stdout: '' });
+      expect(refused.stderr).toMatch(/the lane reference is (too long|a reserved name)/);
     }
     expect(read).not.toHaveBeenCalled();
     expect((await board(stateDir, ['--plan', 'é'.repeat(128)], runtime)).code).toBe(0);
@@ -564,5 +608,196 @@ describe('fleet-v2 board', () => {
     const json = await board(stateDir, ['--json'], runtime);
     expect(json).toMatchObject({ code: 1, stderr: '' });
     expect(JSON.parse(json.stdout)).toEqual({ outcome: 'refused', code: 'board-not-configured', reason });
+  });
+
+  it('prints one lane card with its waitsOn lines and returns the card as JSON', async () => {
+    const stateDir = tempStateDir();
+    const after = [{ projectId: 'project-a', planId: 'plan-a', laneId: 'L1' }];
+    const lanes = [planLane('L1'), planLane('L2', { tier: 2, packages: ['pkg-b'], after })];
+    await new LanePlanRepositoryAdapter({ stateDir }).saveLanePlan(planRecord('project-a', 'plan-a', lanes));
+    const runtime = createFleetCliRuntime({ stateDir });
+
+    const json = await board(stateDir, ['lane', 'L2', '--json'], runtime);
+    expect(json).toMatchObject({ code: 0, stderr: '' });
+    const document = JSON.parse(json.stdout) as Record<string, unknown> & { card: WorkBoard['lanes'][number] };
+    expect(Object.keys(document)).toEqual(['outcome', 'card', 'readAtIso', 'sources']);
+    expect(document.card.key).toBe('project-a/plan-a/L2');
+
+    const text = await board(stateDir, ['lane', 'project-a/plan-a/L2'], runtime);
+    expect(text).toMatchObject({ code: 0, stderr: '' });
+    const [card, heading, ...guards] = text.stdout.trimEnd().split('\n');
+    expect(card).toContain('project-a/plan-a/L2  L2  queued  tier 2  packages pkg-b');
+    expect(heading).toBe(`  waits on (${document.card.waitsOn.length}):`);
+    expect(guards).toHaveLength(document.card.waitsOn.length);
+    expect(guards).toContainEqual(expect.stringMatching(/^ {4}after-not-done {2}blocked {2}.*L1 is done/));
+  });
+
+  it('finds a lane by its key, its work order, its label or its plan and label', async () => {
+    const stateDir = tempStateDir();
+    const runtime = createFleetCliRuntime({ stateDir });
+    await new LanePlanRepositoryAdapter({ stateDir }).saveLanePlan(planRecord('project-a', 'plan-a'));
+    await runtime.execution.workOrderRepository.saveWorkOrder(workOrderRecord('wo-1'));
+    for (const [ref, key] of [
+      ['project-a/plan-a/L1', 'project-a/plan-a/L1'],
+      ['plan-a/L1', 'project-a/plan-a/L1'],
+      ['L1', 'project-a/plan-a/L1'],
+      ['wo:wo-1', 'wo:wo-1'],
+      ['lane-wo-1', 'wo:wo-1'],
+    ] as const) {
+      const found = await board(stateDir, ['lane', ref], runtime);
+      expect(found.code, ref).toBe(0);
+      expect(found.stdout.startsWith(`  ${key}  `), ref).toBe(true);
+    }
+  });
+
+  it('exits 1 for a lane that is not on the board', async () => {
+    const stateDir = tempStateDir();
+    await new LanePlanRepositoryAdapter({ stateDir }).saveLanePlan(planRecord('project-a', 'plan-a'));
+    const reason = 'the lane is not on the board';
+    for (const ref of ['project-a/plan-a/missing', 'plan-b/L1', 'wo:wo-missing', 'missing']) {
+      expect(await board(stateDir, ['lane', ref]), ref).toEqual({ code: 1, stdout: '', stderr: `board: ${reason}\n` });
+    }
+    const json = await board(stateDir, ['lane', 'missing', '--json']);
+    expect(json).toMatchObject({ code: 1, stderr: '' });
+    expect(JSON.parse(json.stdout)).toEqual({ outcome: 'refused', code: 'lane-not-found', reason });
+  });
+
+  it('exits 1 for a label that matches more than one lane', async () => {
+    const stateDir = tempStateDir();
+    const plans = new LanePlanRepositoryAdapter({ stateDir });
+    await plans.saveLanePlan(planRecord('project-a', 'plan-a'));
+    await plans.saveLanePlan(planRecord('project-b', 'plan-b'));
+    expect(await board(stateDir, ['lane', 'L1'])).toEqual({
+      code: 1,
+      stdout: '',
+      stderr: 'board: the lane reference matches more than one lane\n',
+    });
+    expect((await board(stateDir, ['lane', 'plan-b/L1'])).code).toBe(0);
+  });
+
+  it('prints the lane, names the unread source and exits 1 when a source could not be read', async () => {
+    const stateDir = tempStateDir();
+    await new LanePlanRepositoryAdapter({ stateDir }).saveLanePlan(planRecord('project-a', 'plan-a'));
+    writeFileSync(join(stateDir, 'forge-observations.json'), '{ not json');
+    const before = snapshotFiles(stateDir);
+    const read = await board(stateDir, ['lane', 'L1']);
+    expect(read).toMatchObject({ code: 1, stderr: '' });
+    expect(read.stdout).toContain('project-a/plan-a/L1');
+    expect(read.stdout).toContain('forge-observation: not read (unavailable)');
+    expect(read.stdout).not.toContain('not-configured');
+    expect(snapshotFiles(stateDir)).toEqual(before);
+  });
+
+  it('prints the indented waits-for tree of a waiting lane', async () => {
+    const { stateDir, runtime } = await treeState();
+
+    const text = await board(stateDir, ['lane', 'L3', '--tree'], runtime);
+    expect(text).toMatchObject({ code: 0, stderr: '' });
+    expect(text.stdout).toContain('project-a/plan-a/L3  L3  queued');
+    expect(text.stdout).toContain('  waits-for verdict: blocked');
+    expect(text.stdout).toContain('  waits-for tree:');
+    expect(text.stdout).toMatch(/ {4}L3 \(queued\)\n {6}after-not-done {2}blocked[^\n]*\n {8}L2 \(queued\)/);
+    expect(text.stdout).toMatch(/seat {2}unknown {2}[^\n]*\[leaf\]/);
+    expect(text.stdout).toMatch(/-> L1 \(queued\) {2}\[deduplicated\]/);
+
+    const unblocking = await board(stateDir, ['lane', 'L2', '--tree'], runtime);
+    expect(unblocking).toMatchObject({ code: 0, stderr: '' });
+    expect(unblocking.stdout).toContain('  unblocks (1):');
+    expect(unblocking.stdout).toMatch(/ {4}L3 \(queued\)/);
+  });
+
+  it('prints the whole tree in the JSON answer', async () => {
+    const { stateDir, runtime } = await treeState();
+
+    const json = await board(stateDir, ['lane', 'L3', '--tree', '--json'], runtime);
+    expect(json).toMatchObject({ code: 0, stderr: '' });
+    const document = laneTreeDocument(json.stdout);
+    expect(Object.keys(document)).toEqual(['outcome', 'card', 'waits', 'noWaits', 'unblocks', 'readAtIso', 'sources']);
+    expect(document.outcome).toBe('read');
+    expect(document.card.key).toBe('project-a/plan-a/L3');
+    expect(document.waits?.verdict).toBe('blocked');
+    expect(document.waits?.chains).toHaveLength(2);
+    const dependencies = (document.waits?.tree.children ?? []).filter(
+      (child) => child.guard.reason === 'after-not-done',
+    );
+    expect(dependencies).toHaveLength(2);
+    expect(dependencies[0]?.stop).toBe('expanded');
+    const firstL1 = dependencies[0]?.node?.children.find((child) => child.guard.reason === 'after-not-done');
+    expect(firstL1?.stop).toBe('expanded');
+    expect(firstL1?.node?.lane.label).toBe('L1');
+    expect(firstL1?.node?.children[0]?.stop).toBe('leaf');
+    expect(dependencies[1]?.node?.children.find((child) => child.guard.reason === 'after-not-done')?.stop).toBe('deduplicated');
+    expect(document.noWaits).toBeNull();
+    expect(document.unblocks).toEqual([]);
+
+    const none = await board(stateDir, ['lane', 'L2', '--tree', '--json'], runtime);
+    expect(laneTreeDocument(none.stdout).unblocks).toHaveLength(1);
+  });
+
+  it('keeps the text and JSON answers as they were without the flag', async () => {
+    const { stateDir, runtime } = await treeState();
+
+    const json = await board(stateDir, ['lane', 'L2', '--json'], runtime);
+    expect(json.code).toBe(0);
+    expect(Object.keys(JSON.parse(json.stdout))).toEqual(['outcome', 'card', 'readAtIso', 'sources']);
+
+    const text = await board(stateDir, ['lane', 'L2'], runtime);
+    expect(text.code).toBe(0);
+    expect(text.stdout).toMatch(/ {2}waits on \(\d+\):/);
+    expect(text.stdout).not.toContain('waits-for tree');
+    expect(text.stdout).not.toContain('unblocks');
+  });
+
+  it('refuses the flag without a lane or with a value', async () => {
+    const { stateDir, runtime } = await treeState();
+    const read = vi.spyOn(runtime.execution.readWorkBoard, 'readWorkBoard');
+    for (const argv of [
+      ['--tree'],
+      ['--tree=foo'],
+      ['lane', 'L2', '--tree=foo'],
+      ['lane', 'L2', '--tree', '--tree'],
+    ] as const) {
+      const refused = await board(stateDir, [...argv], runtime);
+      expect(refused, argv.join(' ')).toMatchObject({ code: 2, stdout: '' });
+      expect(refused.stderr, argv.join(' ')).toMatch(/^board: .*see 'fleet-v2 board --help'\n$/);
+    }
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('exits 1 for the tree when a source was not read', async () => {
+    const stateDir = tempStateDir();
+    const after = { projectId: 'project-a', planId: 'plan-a', laneId: 'L1' };
+    await new LanePlanRepositoryAdapter({ stateDir }).saveLanePlan(
+      planRecord('project-a', 'plan-a', [planLane('L1'), planLane('L2', { after: [after] })]),
+    );
+    writeFileSync(join(stateDir, 'forge-observations.json'), '{ not json');
+    const before = snapshotFiles(stateDir);
+
+    const read = await board(stateDir, ['lane', 'L2', '--tree']);
+    expect(read).toMatchObject({ code: 1, stderr: '' });
+    expect(read.stdout).toContain('project-a/plan-a/L2');
+    expect(read.stdout).toContain('waits-for tree:');
+    expect(read.stdout).toContain('forge-observation: not read (unavailable)');
+    expect(read.stdout).not.toContain('not-configured');
+    expect(snapshotFiles(stateDir)).toEqual(before);
+  });
+
+  it('names the reason when the lane waits on nothing', async () => {
+    const stateDir = tempStateDir();
+    await new LanePlanRepositoryAdapter({ stateDir }).saveLanePlan(
+      planRecord('project-a', 'plan-a', [planLane('L1', { status: 'deferred' })]),
+    );
+    const runtime = createFleetCliRuntime({ stateDir });
+
+    const text = await board(stateDir, ['lane', 'L1', '--tree'], runtime);
+    expect(text).toMatchObject({ code: 0, stderr: '' });
+    expect(text.stdout).toContain('project-a/plan-a/L1');
+    expect(text.stdout).toContain('  waits on: none (deferred)');
+
+    const json = await board(stateDir, ['lane', 'L1', '--tree', '--json'], runtime);
+    expect(json.code).toBe(0);
+    const document = laneTreeDocument(json.stdout);
+    expect(document.waits).toBeNull();
+    expect(document.noWaits).toBe('deferred');
   });
 });
