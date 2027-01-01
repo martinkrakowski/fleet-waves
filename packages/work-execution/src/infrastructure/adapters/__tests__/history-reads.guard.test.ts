@@ -150,6 +150,7 @@ const OWN_LIST = 'its own list of fixed settings stands in the same file';
 const LIST_ONLY = 'lists refs or worktrees, reads no history and no index';
 const REWRITTEN = 'runs only through removalActivityExecutor, which puts the shared settings in';
 const NO_COMMAND = 'compares or lists the word, runs nothing';
+const NAME_ONLY = 'resolves one name to a commit id, reads no history and no index';
 const OWN_PREFIX =
   'git --no-replace-objects -c core.pager=cat -c core.fsmonitor=false -c core.hooksPath=/dev/null ' +
   '-c core.attributesFile=/dev/null -c protocol.allow=never -C';
@@ -177,11 +178,22 @@ const ALLOWED_GIT: readonly Row[] = [
       "tmo want worktree wrapper ...Array.from({ length: SEQUENCE_MAX_COMMANDS }, (_, index) => 'k' + String(index))",
     NO_COMMAND,
   ],
+  [`${CLI}composition/subprocess.ts`, 'git -C worktreePath rev-parse HEAD', NAME_ONLY],
+  [
+    `${CLI}composition/subprocess.ts`,
+    "execFile('git', [...args], { encoding: 'utf8', timeout, env }, (error, stdout) => { if (error === null) { " +
+      'resolve(String(stdout).trim()); return; } reject(error); })',
+    'fetches and pushes as well, which the settings of a local read do not allow; it reads commits as they were recorded',
+  ],
+  [`${CLI}conductor-release-due.ts`, 'git -C checkout rev-parse --verify refs/remotes/origin/main^{commit}', NAME_ONLY],
+  [`${CLI}init.ts`, 'shelf !== "git"', NO_COMMAND],
+  [`${CLI}init.ts`, 'shelf === "git"', NO_COMMAND],
 ];
 
 const SHARED = 'the caller puts the shared settings in front; they switch the signature output off';
 const BLOB = 'a blob is shown, no commit is shown';
 const SYSTEMCTL = 'systemctl show, not git';
+const SUBCOMMAND = 'a subcommand of the application itself, not git';
 
 const ALLOWED_READS: readonly Row[] = [
   [WORKSPACE, REFLOG, SHARED],
@@ -196,6 +208,10 @@ const ALLOWED_READS: readonly Row[] = [
   ],
   [SNAPSHOT, 'systemctl --user show o.driverUnitName --property=ActiveState,NRestarts', SYSTEMCTL],
   ['ScheduledJobsProbe.helper.ts', "...manager('systemctl', scope) show --no-pager -p PROPERTIES -- ...asked", SYSTEMCTL],
+  [`${CLI}commands/payload.ts`, 'show answer acknowledge wait', SUBCOMMAND],
+  [`${CLI}commands/questions.ts`, 'p show', SUBCOMMAND],
+  [`${CLI}projects.ts`, 'tokens show io', SUBCOMMAND],
+  [`${CLI}seats.ts`, 'show new Map([["json", false]])', SUBCOMMAND],
 ];
 
 function differencesOf(scans: ReadonlyMap<string, Scan>, kind: keyof Scan, rows: readonly Row[]): string[] {
@@ -210,7 +226,7 @@ function differencesOf(scans: ReadonlyMap<string, Scan>, kind: keyof Scan, rows:
 const IMPORT = `import { ${PINS} } from './GitClonePinning.helper.js';\n`;
 const gitIn = (code: string, head = IMPORT): readonly string[] => scanSource(head + code).git;
 
-describe('git calls in the adapters', () => {
+describe('git calls in the adapters and the application', () => {
   it('accepts every git word and every history read of the real sources, and has no row without its text', () => {
     const scans = scanFolders();
     const differences = [...differencesOf(scans, 'git', ALLOWED_GIT), ...differencesOf(scans, 'reads', ALLOWED_READS)];
