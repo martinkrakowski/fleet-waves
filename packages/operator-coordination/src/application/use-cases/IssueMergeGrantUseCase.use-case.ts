@@ -30,6 +30,7 @@ import type {
 } from '../ports/in/IssueMergeGrantPort.in-port.js';
 import type { CoordinationRequestRepositoryPort } from '../ports/out/CoordinationRequestRepositoryPort.out-port.js';
 import type { ProjectProfileRepositoryPort } from '../ports/out/ProjectProfileRepositoryPort.out-port.js';
+import { sameRepositoryRef } from '@fleet/shared';
 import {
   cancelGrantTargets,
   mintUniqueGrantIds,
@@ -197,8 +198,8 @@ export class IssueMergeGrantUseCase implements IssueMergeGrantPort {
       record.state === 'approved' &&
       record.consumptions.length === 0 &&
       record.actionScope === actionScope &&
-      record.mergeGrant?.repository.owner === owner &&
-      record.mergeGrant.repository.repo === repo &&
+      record.mergeGrant !== undefined &&
+      sameRepositoryRef(record.mergeGrant.repository, { owner, repo }) &&
       record.mergeGrant.pullRequestNumber === pullRequestNumber
     );
   }
