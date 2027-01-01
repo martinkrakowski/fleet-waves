@@ -119,6 +119,7 @@ export * from "./merge-queue-decider.js";
 export * from "./merge-queue-operations.js";
 export * from "./merge-queue-records.js";
 export * from "./merge-queue-settle.js";
+export * from "./merge-rule-base-overlap.js";
 export * from "./merge-rule-checks.js";
 export * from "./merge-rule-description.js";
 export * from "./merge-rule-identity.js";
