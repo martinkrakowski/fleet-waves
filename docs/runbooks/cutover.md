@@ -84,7 +84,7 @@ When turning shadow off, disable `fleet-v2-shadow-record-day.timer` alongside `f
 
 A window that passes the evidence gate then runs the last closed gate, `countUnrecordedLanes` (CO30c), wired in `apps/cli/src/composition.ts` over the read-only relaunch inventory and the read-only project-profile listing. Gate order: shadow evidence, lanes, daemon status, daemon pause, train pause. The gate:
 
-- refuses `unrecorded-lanes` when any listed worktree of an active profile's clone is unrecorded — idle leftovers included (relaunch apply/adopt does not exist yet, so every unrecorded worktree is lane work nothing explains). Remove leftover worktrees from the clone's `worktreeRoot` (with `git worktree remove`) before running `cutover switch`.
+- refuses `unrecorded-lanes` when any listed worktree of an active profile's clone is unrecorded — idle leftovers included (an unrecorded worktree is lane work nothing explains until `relaunch apply` has adopted it). Remove leftover worktrees from the clone's `worktreeRoot` (with `git worktree remove`) before running `cutover switch`.
 - refuses `unknown` / `unrecorded-lanes-unknown` when the listed worktrees outnumber the lanes the inventory accounted for beyond each clone's own main worktree: a worktree listed outside the clone's declared `worktreeRoot` is silently dropped by the inventory, so the switch is never performed on an inventory that cannot vouch for what it did not see.
 - refuses `conductor-driver-live` while the driver lease is live: a driver is still active on the installation, so the switch does not proceed under it. (The `conductor-halted` flag is different: it is read from the halt marker, which means the conductor is halted — a pause state, not an active driver — so it does not refuse this gate; an unreadable halt marker is already `unknown`.) An unreadable or unknown driver-lease state refuses as `unknown` / `unrecorded-lanes-unknown`.
 - answers `unknown` / `unrecorded-lanes-unknown` when lane coverage cannot be read: zero active project profiles (a missing `project-profiles.json` reads as empty and never passes 0/0), an unreadable `project-profiles.json`, `lane-runs.json`, `attempts.json`, `conductor-halt.json` or `conductor-driver-lease.json`, a clone whose host is absent from the installation (`unknown-worktree-read`), a failed worktree listing (`unknown-worktree-read`), or a failed runner read or unavailable runner (`unknown-runner-state`).
@@ -142,7 +142,7 @@ Checks the operator can run today, each of which is not itself a completed switc
 - Before the first `release install`: create the release root directory yourself — the install never creates it, and a missing root is refused (`release-root-missing`). The installation's `daemon.cliPath` must be `<root>/current/apps/cli/dist/bin.js`, and the `--root` you pass must resolve to that same root.
 - `release install` without `--apply` — it writes nothing; `--apply` is deployment authority and still does not record a cutover switch.
 - `hosts daemon install --scheduler systemd` without `--apply` — it prints `would-write` and the enable and linger lines, and does not run them.
-- `relaunch inventory` is the only relaunch command. `relaunch plan` and `relaunch apply` are not commands (exit 2).
+- `relaunch inventory` and `relaunch plan` change no lane, `relaunch apply` without `--apply` is a dry run, see `relaunch.md`.
 
 ## Rollback
 
