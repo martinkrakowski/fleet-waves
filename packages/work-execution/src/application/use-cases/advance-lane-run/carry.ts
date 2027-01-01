@@ -42,7 +42,7 @@ export async function premergeCarryFactsOf(
   state: LaneRunStateValue,
   entries: readonly LaneRunJournalEntryRecord[],
   latest: AttemptRecord | null,
-  attemptRecords: readonly (AttemptRecord | null)[],
+  _attemptRecords: readonly (AttemptRecord | null)[],
   acceptance: {
     readonly preMerge: 'none' | 'passed' | 'failed' | 'unknown';
     readonly pr: { readonly state: string; readonly head12: string; readonly headSha?: string; readonly baseRef?: string } | null;
@@ -92,7 +92,7 @@ export async function premergeCarryFactsOf(
     if (evidence === null || evidence.ok !== true) {
       return NO_PREMERGE_CARRY;
     }
-    const lanePaths = await laneChangedPathsOf(ctx, attemptRecords, latest, laneHead);
+    const lanePaths = await laneChangedPathsOf(ctx, latest, laneHead);
     const result = qualifyBaseMergeCarry({
       attemptId: latest.id,
       reviewedHeadSha: laneHead,
@@ -125,16 +125,19 @@ async function ciOf(ctx: AdvanceStepContext, headSha: string): Promise<'passed' 
   }
 }
 
-/** The lane's collected changed paths (base of the first attempt to the collected head); null when unreadable. */
+/**
+ * The collected changed paths from the head's own attempt base to the collected
+ * head (a fix attempt has a base of its own, not the first attempt's); null when
+ * the base is missing, invalid or the paths cannot be read.
+ */
 async function laneChangedPathsOf(
   ctx: AdvanceStepContext,
-  attemptRecords: readonly (AttemptRecord | null)[],
   latest: AttemptRecord,
   laneHead: string,
 ): Promise<readonly string[] | null> {
-  const laneBase = attemptRecords.find((entry) => entry !== null)?.baseCommit ?? null;
+  const laneBase = latest.baseCommit;
   const host = conductedRunnerOf(latest);
-  if (laneBase === null || host === null) {
+  if (!HEX_40_PATTERN.test(laneBase) || host === null) {
     return null;
   }
   try {
