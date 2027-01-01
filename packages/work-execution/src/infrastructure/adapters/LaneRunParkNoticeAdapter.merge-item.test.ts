@@ -132,6 +132,39 @@ describe('LaneRunParkNoticeAdapter merge owner item', () => {
     });
   });
 
+  it('opens no item when the pull request was already observed closed or merged', async () => {
+    for (const pullRequestState of ['closed', 'merged']) {
+      const recordOwnerItem = vi.fn(async () => ({ outcome: 'recorded' }));
+      const adapter = new LaneRunParkNoticeAdapter({
+        recordAttentionItem: async () => ({ outcome: 'raised' }),
+        recordOwnerItem,
+        pullRequestState: async () => pullRequestState,
+      });
+      expect(await adapter.recordParkAttention(MERGE_REQUEST)).toEqual({ outcome: 'recorded' });
+      expect(recordOwnerItem).not.toHaveBeenCalled();
+    }
+
+    const recordOwnerItem = vi.fn(async () => ({ outcome: 'recorded' }));
+    const openAdapter = new LaneRunParkNoticeAdapter({
+      recordAttentionItem: async () => ({ outcome: 'raised' }),
+      recordOwnerItem,
+      pullRequestState: async () => 'open',
+    });
+    expect(await openAdapter.recordParkAttention(MERGE_REQUEST)).toEqual({ outcome: 'recorded' });
+    expect(recordOwnerItem).toHaveBeenCalledTimes(1);
+
+    const unreadableRecorder = vi.fn(async () => ({ outcome: 'recorded' }));
+    const unreadableAdapter = new LaneRunParkNoticeAdapter({
+      recordAttentionItem: async () => ({ outcome: 'raised' }),
+      recordOwnerItem: unreadableRecorder,
+      pullRequestState: async () => {
+        throw new Error('observation store down');
+      },
+    });
+    expect(await unreadableAdapter.recordParkAttention(MERGE_REQUEST)).toEqual({ outcome: 'recorded' });
+    expect(unreadableRecorder).toHaveBeenCalledTimes(1);
+  });
+
   it('a repeat park of the same pull request never opens a second item', async () => {
     const store = ownerItemStore();
     const save = vi.spyOn(store.itemRepo, 'save');

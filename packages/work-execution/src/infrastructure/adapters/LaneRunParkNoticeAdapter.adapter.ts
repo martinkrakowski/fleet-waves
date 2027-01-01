@@ -47,6 +47,11 @@ export interface LaneRunParkNoticeDelegate {
     idempotencyKey: string;
   }) => Promise<unknown>;
   readonly recordOwnerItem?: (body: unknown, actor: string) => Promise<unknown>;
+  readonly pullRequestState?: (request: {
+    readonly projectId: string;
+    readonly repository: string;
+    readonly number: number;
+  }) => Promise<unknown>;
 }
 
 /** The attention kind every conductor park notice carries. */
@@ -621,6 +626,9 @@ export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
     if (!recordOwnerItem) {
       return;
     }
+    if (await this.mergeItemAlreadyResolved(mergeItem, request.projectId)) {
+      return;
+    }
     const subject = Array.from(`Merge pull request ${mergeItem.repository}#${mergeItem.number}`).slice(0, 120).join('');
     const refs = [
       { kind: 'pr', repository: mergeItem.repository, number: mergeItem.number },
@@ -637,6 +645,27 @@ export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
       );
     } catch {
       // A failure to record the merge item never changes the attention result.
+    }
+  }
+
+  /** True when the latest forge observation already saw this pull request closed or merged. */
+  private async mergeItemAlreadyResolved(
+    mergeItem: NonNullable<LaneRunParkRequest['mergeItem']>,
+    projectId: string,
+  ): Promise<boolean> {
+    const readState = this.delegate?.pullRequestState;
+    if (!readState) {
+      return false;
+    }
+    try {
+      const state = await readState({
+        projectId,
+        repository: mergeItem.repository,
+        number: mergeItem.number,
+      });
+      return state === 'closed' || state === 'merged';
+    } catch {
+      return false;
     }
   }
 

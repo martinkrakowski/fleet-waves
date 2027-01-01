@@ -25,6 +25,7 @@ import {
   AGY_LANE_JOB_DEFAULT_LAUNCHER,
   DetachedReviewJobAdapter,
   ExecutionJournalAdapter,
+  ForgeObservationRepositoryAdapter,
   GateFailingFileAdapter,
   GateReceiptAdapter,
   InspectLaneRunsUseCase,
@@ -341,6 +342,7 @@ export function composeConductor(input: ComposeConductorInput) {
   // K7: the conductor's stores and its record-only controls. Nothing here
   // dispatches.
   const laneRunRepository = input.laneRunRepository ?? new LaneRunRepositoryAdapter({ stateDir });
+  const parkNoticeForgeObservations = new ForgeObservationRepositoryAdapter({ stateDir });
   // FT2: the lease adapter is built first so the journal can verify the fence
   // token each fenced append presents against the current driver lease.
   const conductorDriverLease = new ConductorDriverLeaseAdapter({ stateDir });
@@ -875,6 +877,17 @@ export function composeConductor(input: ComposeConductorInput) {
       askOwnerQuestion: (request) =>
         coordination.askOwnerQuestion.askOwnerQuestion(request as AskOwnerQuestionRequest),
       recordOwnerItem: (body, actor) => coordination.recordOwnerItem.recordOwnerItem(body, actor),
+      pullRequestState: async ({ projectId, repository, number }) => {
+        try {
+          const observation = await parkNoticeForgeObservations.findObservation(projectId, repository);
+          if (observation === null || observation.outcome !== 'read') {
+            return 'unknown';
+          }
+          return observation.pullRequests.find((pullRequest) => pullRequest.number === number)?.state ?? 'unknown';
+        } catch {
+          return 'unknown';
+        }
+      },
     }),
     autoMergeEnabled,
     // What each required reviewer role's seats can embed in a review prompt; the collect step parks a head no
