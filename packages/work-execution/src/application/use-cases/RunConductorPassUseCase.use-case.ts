@@ -667,29 +667,38 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
   private async haltForCreditWithNotice(
     floor: CreditFloorDependencies, passNowIso: string, kind: CreditHaltNoticeKind, summary: string,
   ): Promise<void> {
-    await floor.setHalt.haltForCredit(passNowIso, floor.haltScope);
-    const note = floor.setHalt.noteCreditNotice;
-    const clear = floor.setHalt.clearCreditNotice;
-    const stamp = floor.recordAttentionItem !== undefined && floor.attentionProjectId !== undefined &&
-      note !== undefined && clear !== undefined
-      ? await boundedNoticeCall(() => note({ kind, summary })).catch(() => null) : null;
+    const setHalt = floor.setHalt;
+    await setHalt.haltForCredit(passNowIso, floor.haltScope);
+    const mayNote =
+      floor.recordAttentionItem !== undefined &&
+      floor.attentionProjectId !== undefined &&
+      setHalt.noteCreditNotice !== undefined &&
+      setHalt.clearCreditNotice !== undefined;
+    // The store's own methods are called on the store: the live ones use `this`.
+    const stamp = mayNote
+      ? await boundedNoticeCall(async () => (await setHalt.noteCreditNotice?.({ kind, summary })) ?? null).catch(() => null)
+      : null;
     const stored = await this.recordCreditFloorAttention(floor, kind, summary);
-    if (stamp !== null && stored && clear !== undefined) {
-      await boundedNoticeCall(() => clear(stamp)).catch(() => undefined);
+    if (stamp !== null && stored) {
+      await boundedNoticeCall(async () => {
+        await setHalt.clearCreditNotice?.(stamp);
+      }).catch(() => undefined);
     }
   }
 
   /** One halted pass: raise and clear a notice left beside the marker by an earlier process. */
   private async repeatCreditNoticeIfPending(state: ConductorHaltState): Promise<void> {
     const floor = this.deps.creditFloor;
-    const pending = floor?.setHalt.pendingCreditNotice;
-    if (floor === undefined || pending === undefined) return;
+    if (floor === undefined) return;
+    const setHalt = floor.setHalt;
+    if (setHalt.pendingCreditNotice === undefined || setHalt.clearCreditNotice === undefined) return;
     try {
-      const record = await boundedNoticeCall(() => pending(state));
-      const clear = floor.setHalt.clearCreditNotice;
-      if (record === null || clear === undefined ||
-          !(await this.recordCreditFloorAttention(floor, record.kind, record.summary))) return;
-      await boundedNoticeCall(() => clear(record.haltChangedAtIso)).catch(() => undefined);
+      const record = await boundedNoticeCall(async () => (await setHalt.pendingCreditNotice?.(state)) ?? null);
+      if (record === null) return;
+      if (!(await this.recordCreditFloorAttention(floor, record.kind, record.summary))) return;
+      await boundedNoticeCall(async () => {
+        await setHalt.clearCreditNotice?.(record.haltChangedAtIso);
+      }).catch(() => undefined);
     } catch {
       // The repeat is advisory; it changes no decision of the pass.
     }

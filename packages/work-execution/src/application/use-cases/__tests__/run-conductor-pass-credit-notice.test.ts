@@ -4,7 +4,10 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ConductorDriverLeaseAdapter } from '../../../infrastructure/adapters/ConductorDriverLeaseAdapter.adapter.js';
-import { ConductorHaltAdapter } from '../../../infrastructure/adapters/ConductorHaltAdapter.adapter.js';
+import {
+  ConductorHaltAdapter,
+  type CreditHaltNoticeKind,
+} from '../../../infrastructure/adapters/ConductorHaltAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { creditFloorUnusableCount } from '../../../infrastructure/adapters/CreditFloorUnusableCount.helper.js';
@@ -95,13 +98,24 @@ function harness(memory = false) {
       now: () => NOW, creditFloor: floor(),
     });
     const result = await useCase.runPass({ holderId: 'driver-1', nowIso: NOW });
-    return result.outcome === 'completed' ? result.halted : result.outcome;
+    if (result.outcome !== 'completed') {
+      throw new Error(`the pass must complete: ${result.reason}`);
+    }
+    return result.halted;
   };
   return { halt, attention, calls, config, noticePath, late, run };
 }
 
 const hasRecord = async (h: ReturnType<typeof harness>): Promise<boolean> =>
   (await h.halt.pendingCreditNotice(await h.halt.read())) !== null;
+/** The stamp of the halt in force; the marker must be halted. */
+async function haltStamp(halt: ConductorHaltAdapter): Promise<string> {
+  const state = await halt.read();
+  if (state.state !== 'halted') {
+    throw new Error('the halt marker must be halted');
+  }
+  return state.record.changedAtIso;
+}
 async function timedOutPass(run: () => Promise<boolean>): Promise<boolean> {
   let done = false;
   const pending = run().finally(() => { done = true; });
@@ -158,11 +172,11 @@ describe('the pending credit halt notice', () => {
   it('a late clear leaves the record of a newer halt', async () => {
     const h = harness();
     await h.halt.haltForCredit(NOW);
-    const first = String((await h.halt.read()).record?.changedAtIso);
+    const first = await haltStamp(h.halt);
     await h.halt.noteCreditNotice({ kind: 'credit-floor-halted', summary: 'first notice' });
     await h.halt.set({ halted: false, nowIso: NOW });
     await h.halt.haltForCredit(NOW);
-    const second = String((await h.halt.read()).record?.changedAtIso);
+    const second = await haltStamp(h.halt);
     await h.halt.noteCreditNotice({ kind: 'credit-floor-halted', summary: 'second notice' });
     await h.halt.clearCreditNotice(first);
     expect(second).not.toBe(first);
@@ -187,7 +201,7 @@ describe('the pending credit halt notice', () => {
     const h = harness();
     h.config.fail = 'raise';
     expect(await h.run()).toBe(true);
-    const valid = { version: 1, haltChangedAtIso: String((await h.halt.read()).record?.changedAtIso), kind: 'credit-floor-halted', summary: 'stored' };
+    const valid = { version: 1, haltChangedAtIso: await haltStamp(h.halt), kind: 'credit-floor-halted', summary: 'stored' };
     const row = (patch: object) => JSON.stringify([{ ...valid, ...patch }]);
     const withKey = (key: string) => `[${JSON.stringify(valid).replace('}', `,"${key}":1}`)}]`;
     const cases = [
@@ -314,5 +328,53 @@ describe('the pending credit halt notice', () => {
     expect(h.attention).toEqual([]);
     expect(h.calls.note).toBe(1);
     expect(await hasRecord(h)).toBe(true);
+  });
+
+  it('calls the halt store on the store itself, so a store whose methods use `this` still works', async () => {
+    class Store {
+      readonly calls: string[] = [];
+      async haltForCredit(): Promise<unknown> {
+        this.calls.push('halt');
+        return { outcome: 'changed' };
+      }
+      async noteCreditBlock(): Promise<void> {
+        this.calls.push('block');
+      }
+      async noteCreditNotice(notice: { readonly kind: CreditHaltNoticeKind; readonly summary: string }): Promise<string | null> {
+        this.calls.push(`note:${notice.kind}`);
+        return 'stamp-1';
+      }
+      async pendingCreditNotice(): Promise<null> {
+        this.calls.push('pending');
+        return null;
+      }
+      async clearCreditNotice(haltChangedAtIso: string): Promise<void> {
+        this.calls.push(`clear:${haltChangedAtIso}`);
+      }
+    }
+    const store = new Store();
+    const useCase = new RunConductorPassUseCase({
+      isProxy: () => false,
+      driverLease: new ConductorDriverLeaseAdapter(),
+      runRepo: new LaneRunRepositoryAdapter(),
+      runJournal: new LaneRunJournalAdapter({ verifyFence: async () => null }),
+      halt: new ConductorHaltAdapter(),
+      resume: { applyPendingResume: async () => ({ outcome: 'none' }) },
+      advance: { advanceLaneRun: async () => ({ outcome: 'waiting', reason: 'admission' }) },
+      now: () => NOW,
+      creditFloor: {
+        minUsd: 10,
+        readCredit: async () => ({ usd: 5 }),
+        unusableReadings: creditFloorUnusableCount(),
+        setHalt: store,
+        recordAttentionItem: async () => ({ outcome: 'recorded' }),
+        attentionProjectId: async () => 'project-1',
+      },
+    });
+
+    const result = await useCase.runPass({ holderId: 'driver-1', nowIso: NOW });
+
+    expect(result).toMatchObject({ outcome: 'completed', halted: true });
+    expect(store.calls).toEqual(['block', 'halt', 'note:credit-floor-halted', 'clear:stamp-1']);
   });
 });
