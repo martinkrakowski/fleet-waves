@@ -81,6 +81,7 @@ search \( -exec sh -c "$reader" fleet-nested-reader {} "$@" \; -o -printf 'unrea
  *
  * A HEAD must name a branch, or be detached: a symbolic reference outside
  * `refs/heads/` is a doubt because a local commit on it can look published.
+ * A local branch that is itself a symbolic reference is also a doubt because a commit made on it moves the reference it names.
  *
  * A HEAD without a commit is accepted only in a repository that holds nothing:
  * no object, no reference, no reflog.
@@ -105,6 +106,7 @@ counts=$("$@" --git-dir="$d" count-objects -v 2>&1) || exit 1
 case "$counts" in "count: "*) ;; *) exit 1 ;; esac
 refs=$("$@" --git-dir="$d" for-each-ref --format='%(refname) %(symref)' 2>/dev/null) || exit 1
 printf '%s\n' "$refs" | awk '
+  $1 ~ /^refs\/heads\// && NF > 1 { exit 1 }
   $1 ~ /^refs\/remotes\// && NF > 1 && $2 !~ /^refs\/remotes\// { exit 1 }
 ' || exit 1
 status=0
