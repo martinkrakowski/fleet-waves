@@ -183,7 +183,6 @@ function readerOf(
     worktreePath,
     briefMarkdown,
     ownedPaths,
-    gitHardening: ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null'],
     gateSlot: { path, slots: 2 },
   });
 }

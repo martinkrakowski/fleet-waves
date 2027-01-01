@@ -11,7 +11,7 @@ import { describe, expect, it } from 'vitest';
 
 import { AttemptArtifactAdapter } from './AttemptArtifactAdapter.adapter.js';
 import { LocalExecutor } from './LocalExecutor.adapter.js';
-import { RECORDED_OBJECTS_GIT_ENV_VARS } from './GitClonePinning.helper.js';
+import { CLONE_GIT_CONFIG_PINS, RECORDED_OBJECTS_GIT_ENV_VARS } from './GitClonePinning.helper.js';
 import type {
   CommandRunOptions,
   CommandRunResult,
@@ -21,7 +21,6 @@ import type {
 const WORKTREE = '/tmp/opencode/wo-example-1/wt-example-1';
 const BASE = 'a'.repeat(40);
 const HEAD = 'b'.repeat(40);
-const HARDENING = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null'];
 
 /** The identity every git call carries, so no commit depends on the host's git config. */
 const GIT_IDENTITY = [
@@ -101,7 +100,7 @@ describe('AttemptArtifactAdapter.readChangedPaths', () => {
     expect(await adapter.readChangedPaths!(WORKTREE, BASE, HEAD)).toEqual(['sub']);
     expect(calls).toHaveLength(1);
     expect(calls[0]).toEqual([
-      'env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', WORKTREE, ...HARDENING,
+      'env', ...RECORDED_OBJECTS_GIT_ENV_VARS, 'git', '-C', WORKTREE, ...CLONE_GIT_CONFIG_PINS,
       'diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', BASE, HEAD, '--',
     ]);
 
