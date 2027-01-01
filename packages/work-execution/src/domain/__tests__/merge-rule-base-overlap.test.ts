@@ -62,6 +62,11 @@ describe('evaluateBaseOverlap', () => {
     expect(evaluate(own, base)).toEqual(refusal('a', 'b', 'yarn.lock'));
   });
 
+  it('sorts the shared paths by code units, so capitals come first', () => {
+    const lists = [file('b'), file('a'), file('B'), file('é')];
+    expect(evaluate(lists, lists)).toEqual(refusal('B', 'a', 'b', 'é'));
+  });
+
   it('leaves out a generated path only when both sides modified it', () => {
     const path = 'g/index.ts';
     const generated = { generatedPaths: new Set([path]) };

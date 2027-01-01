@@ -34,6 +34,17 @@ function listProblem(files: readonly MergeRuleChangedFile[] | null): BaseOverlap
 
 const isRenamed = (file: MergeRuleChangedFile): boolean => file.status === 'renamed' || file.previousPath !== null;
 
+/** The order of a sort without a compare function: by code units, the same on every host. */
+function byCodeUnits(left: string, right: string): number {
+  if (left < right) {
+    return -1;
+  }
+  if (left > right) {
+    return 1;
+  }
+  return 0;
+}
+
 /**
  * The paths both sides changed, sorted, each once. A generated export list that both sides only modified is left out on
  * purpose: a clean merge of two such lists keeps the lines of both sides, so it is no untested combination of code.
@@ -45,7 +56,7 @@ function sharedPaths(
   const onBase = new Map(base.map((file) => [file.path, file.status]));
   const shared = own.filter(({ path, status }) =>
     onBase.has(path) && !(generatedPaths.has(path) && status === 'modified' && onBase.get(path) === 'modified'));
-  return [...new Set(shared.map(({ path }) => path))].sort();
+  return [...new Set(shared.map(({ path }) => path))].sort(byCodeUnits);
 }
 
 const undecided = (reason: BaseOverlapUndecidedReason): BaseOverlapResult => ({ outcome: 'undecided', reason });
