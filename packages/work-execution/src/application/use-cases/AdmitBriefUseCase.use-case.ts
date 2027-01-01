@@ -336,14 +336,14 @@ function hasSplitWaiver(dispatch: string): boolean {
   return dispatch.split('\n').some((line) => line.trim().startsWith('SPLIT-WAIVER:'));
 }
 
-/** The most code points a quoted subject keeps; a longer one is cut there and ends with an ellipsis. */
+/** The most code points a quoted subject keeps; the last one of a longer, cut subject is an ellipsis. */
 const WARNING_SUBJECT_LENGTH = 160;
 
 /** One clean line: control, format and separator characters become blanks, runs of blanks become one, ends trimmed. */
 function cleanSubjectOf(subject: string): string {
   const line = subject.replace(/[\p{C}\p{Z}]/gu, ' ').replace(/\s+/g, ' ').trim();
   const points = [...line];
-  return points.length > WARNING_SUBJECT_LENGTH ? `${points.slice(0, WARNING_SUBJECT_LENGTH).join('')}…` : line;
+  return points.length > WARNING_SUBJECT_LENGTH ? `${points.slice(0, WARNING_SUBJECT_LENGTH - 1).join('')}…` : line;
 }
 
 function warningOf(finding: MeasuredBriefFinding): string {
@@ -580,24 +580,25 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
   }
 
   /**
-   * The ids the dependency check may treat as resolved: the batch, plus the dependency ids of the brief and the
-   * notes that a merged order on the base carries. When the commit cannot be read nothing is asked and only the
-   * batch answers. An id past the cap, and one whose answer is not a read order, stays reported.
+   * The ids the dependency check may treat as resolved: the dependency ids of the brief and the notes that are in
+   * the batch or that a merged order on the base carries. The rest of the batch is left out, because the checker
+   * takes a bounded list. When the commit cannot be read nothing is asked and only the batch answers. An id past
+   * the cap, and one whose answer is not a read order, stays reported.
    */
   private async resolvedUnitIds(request: AdmitBriefRequest, seen: CommitSeen): Promise<readonly string[]> {
+    const depends = [...new Set([...dependsIdsOf(request.dispatch), ...dependsIdsOf(request.notes)])];
+    const inBatch = depends.filter((id) => request.batchIds.includes(id));
     if (seen.commitUnreadable) {
-      return request.batchIds;
+      return inBatch;
     }
-    const candidates = [...new Set([...dependsIdsOf(request.dispatch), ...dependsIdsOf(request.notes)])].filter(
-      (id) => !request.batchIds.includes(id),
-    );
+    const candidates = depends.filter((id) => !request.batchIds.includes(id));
     const merged: string[] = [];
     for (const id of candidates.slice(0, MAX_MERGED_DEPENDENCIES)) {
       if (await this.mergedOnBase(request, id)) {
         merged.push(id);
       }
     }
-    return [...request.batchIds, ...merged];
+    return [...inBatch, ...merged];
   }
 
   /** One question per id: a throw, a missing reader, an unreadable answer or an empty order is not merged. */

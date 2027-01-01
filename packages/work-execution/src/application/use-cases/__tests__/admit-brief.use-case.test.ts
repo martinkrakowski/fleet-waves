@@ -1182,7 +1182,7 @@ describe('AdmitBriefUseCase measured brief rules', () => {
     // The two commands read the same after the subject is cleaned, so they are one warning.
     expect(result.warnings).toEqual([
       'measured-rule: id-length: wo 1',
-      `measured-rule: wide-test-command: ${cleaned.slice(0, 160)}…`,
+      `measured-rule: wide-test-command: ${cleaned.slice(0, 159)}…`,
     ]);
   });
 
@@ -1247,6 +1247,22 @@ describe('AdmitBriefUseCase measured brief rules', () => {
     for (let index = 1; index <= 9; index += 1) {
       expect(result.warnings).toContain(`measured-rule: depends-unresolved: GH-${index}`);
     }
+  });
+
+  it.each([57, 64])('keeps the measured warnings of a batch of %i ids with merged dependencies outside it', async (size) => {
+    const mergedUnitOrder = vi.fn(async () => ({ status: 'read' as const, order: '42' as string | null }));
+    const { useCase } = setup({ commitRead: { ...commitRead(), mergedUnitOrder } });
+    const batchIds = Array.from({ length: size }, (_, index) => `UNIT-${index + 1}`);
+    const depends = ['UNIT-1', ...Array.from({ length: 8 }, (_, index) => `GH-${index + 1}`)].join(' ');
+    const result = await useCase.execute({
+      ...request,
+      workOrderId: 'a-work-order-with-a-long-id',
+      batchIds,
+      dispatch: `DEPENDS: ${depends}\n## Files\n- \`src/a.ts\`\n`,
+      notes: `TIER: 1\nOWNED: src/a.ts\nDEPENDS: ${depends}\n`,
+    });
+    expect(result).toMatchObject({ outcome: 'ready', verdict: 'ready', reason: 'admitted' });
+    expect(result.warnings).toEqual(['measured-rule: id-length: a-work-order-with-a-long-id']);
   });
 
   it('asks no merged order for a dependency that is in the batch', async () => {

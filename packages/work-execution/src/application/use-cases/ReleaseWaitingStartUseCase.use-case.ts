@@ -91,13 +91,17 @@ const fail = (reason: ReleaseWaitingStartRefusal): { readonly ok: false; readonl
 
 const refused = (reason: ReleaseWaitingStartRefusal): ReleaseWaitingStartResult => ({ outcome: 'refused', reason });
 
-/** The admission's warnings when it carried a non-empty list of texts; any other value is left out. */
+/** The admission's warnings when it carried a non-empty list of texts; any other or unreadable value is left out. */
 function warningsOf(admission: AdmitBriefResult): readonly string[] | undefined {
-  const { warnings } = admission;
-  if (!Array.isArray(warnings) || warnings.length === 0 || !warnings.every((text) => typeof text === 'string')) {
+  try {
+    const { warnings } = admission;
+    if (!Array.isArray(warnings) || warnings.length === 0 || !warnings.every((text) => typeof text === 'string')) {
+      return undefined;
+    }
+    return Object.freeze([...warnings]);
+  } catch {
     return undefined;
   }
-  return Object.freeze([...warnings]);
 }
 
 function hasReservedKey(value: unknown): boolean {
@@ -232,6 +236,8 @@ export class ReleaseWaitingStartUseCase {
   ): Promise<ReleaseWaitingStartResult> {
     const fields = Object.entries(request.fields).filter(([key]) => key !== 'handWrittenBriefPath');
     const payload = JSON.stringify({ ...Object.fromEntries(fields), proseMarkdown: brief });
+    // Read before the write: once the start is stored, nothing may turn the answer into a refusal.
+    const warnings = warningsOf(admission);
     const result = await this.deps.store.release(
       {
         workOrderId: request.workOrderId,
@@ -252,11 +258,10 @@ export class ReleaseWaitingStartUseCase {
       payload,
     );
     if ('record' in result) {
-    const warnings = warningsOf(admission);
-    return warnings === undefined
-      ? { outcome: result.outcome, record: result.record }
-      : { outcome: result.outcome, record: result.record, warnings };
-  }
+      return warnings === undefined
+        ? { outcome: result.outcome, record: result.record }
+        : { outcome: result.outcome, record: result.record, warnings };
+    }
     const { outcome } = result;
     return refused(outcome === 'unreadable' || outcome === 'unavailable' ? 'store-unavailable' : outcome);
   }

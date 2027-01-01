@@ -283,6 +283,36 @@ describe('release a waiting start', () => {
     }
   });
 
+  it('releases the start when the warnings of its admission cannot be read', async () => {
+    const storedAtRead: number[] = [];
+    const stored = { count: 0 };
+    const counting = {
+      release: async (...args: Parameters<WaitingStartStorePort['release']>) => {
+        const result = await store.release(...args);
+        stored.count += 1;
+        return result;
+      },
+    } as unknown as WaitingStartStorePort;
+    const throwing = useCase({
+      store: counting,
+      admit: async () => ({
+        outcome: 'ready',
+        verdict: 'ready',
+        reason: 'admitted',
+        get warnings(): readonly string[] {
+          storedAtRead.push(stored.count);
+          throw new Error('unreadable');
+        },
+      }),
+    });
+    const result = await throwing.execute(input());
+    expect(result.outcome).toBe('released');
+    expect(result).not.toHaveProperty('warnings');
+    expect(await records()).toHaveLength(1);
+    // The warnings are read before the write.
+    expect(storedAtRead).toEqual([0]);
+  });
+
   it('a refused start carries no warnings', async () => {
     const blocked = useCase({
       admit: async () => ({ outcome: 'blocked', verdict: 'format', reason: 'too-long', warnings: ['x'] }) as AdmitBriefResult,
