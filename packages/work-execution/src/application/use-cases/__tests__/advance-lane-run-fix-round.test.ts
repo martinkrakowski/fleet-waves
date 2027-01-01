@@ -13,6 +13,7 @@ import type { AttemptRecord, AttemptRunnerRecord, WorkOrderRecord } from '../../
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import { LANE_RUN_JOURNAL_REASON_CODE_PATTERN } from '../../../domain/lane-run-journal.js';
 import { dispatchRefusalDetail, fixSeatForDispatch } from '../advance-lane-run/prepare-dispatch.js';
+import { ciFailedAtIsoOf } from '../advance-lane-run/ci-merged-tree.js';
 import { performFixPrepare } from '../advance-lane-run/review-fix.js';
 import { keyRecordedSeat } from '../advance-lane-run/fix-seat-key.js';
 import { reconcilePrepare } from '../advance-lane-run/reconcile.js';
@@ -34,7 +35,7 @@ import {
   laneRunResultEntry,
   type LaneRunResultReasonCode,
 } from '../../../domain/lane-run-step-facts.js';
-import type { LaneRunJournalOutcome } from '../../../domain/lane-run-journal.js';
+import type { LaneRunJournalEntryRecord, LaneRunJournalOutcome } from '../../../domain/lane-run-journal.js';
 import type { SameModelFamily } from '../../../domain/seat-selection.js';
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
@@ -4764,7 +4765,8 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
 
   describe('the merged tree the checks ran on', () => {
     const READ: ReadPullRequestMergeResult = {
-      outcome: 'read', mergeCommit: 'd'.repeat(40), baseCommit: 'b'.repeat(40), changedPaths: ['packages/example/src/list.ts'],
+      outcome: 'read', mergeCommit: 'd'.repeat(40), baseCommit: 'b'.repeat(40), committedAtMs: Date.parse(NOW),
+      changedPaths: ['packages/example/src/list.ts'],
     };
     const PROFILE = { repository: 'https://forge.example/example/repo', clones: { 'lane-host-example': { path: '/srv/clone' } } };
 
@@ -4773,6 +4775,7 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
       answer: (() => Promise<ReadPullRequestMergeResult>) | undefined,
       profile: unknown = PROFILE,
       manifest: string = FULL_MANIFEST_JSON,
+      entriesForRun?: (entries: readonly LaneRunJournalEntryRecord[]) => readonly LaneRunJournalEntryRecord[],
     ) {
       const { harness } = await roundZeroHarness({ headSha: COMMIT_A, failureClass: 'other', issues: [] }, {}, manifest);
       const requests: ReadPullRequestMergeRequest[] = [];
@@ -4785,6 +4788,16 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
         }),
       });
       expect(await advance(harness)).toMatchObject({ step: 'ci', reasonCode: 'ci-failed' });
+      if (entriesForRun !== undefined) {
+        const journal = harness.runJournal;
+        Object.assign(harness.deps, {
+          runJournal: {
+            append: journal.append.bind(journal),
+            listForRun: async (runId: string) => entriesForRun(await journal.listForRun(runId)),
+            listForKey: journal.listForKey.bind(journal),
+          },
+        });
+      }
       expect(await advance(harness)).toMatchObject({ step: 'prepare', result: 'completed', reasonCode: 'prepared' });
       const entries = await harness.runJournal.listForRun(RUN_ID);
       return {
@@ -4804,6 +4817,28 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
       expect(told.details).toEqual(['merged-tree-told']);
       expect(told.harness.fixRequests[0]).not.toHaveProperty('baseCommit');
       expect(told.harness.fixRequests[0]!.numberedFixes).toEqual(['[gate] ci-failed']);
+    });
+
+    it('omits the merged tree and journals it newer when the merge commit is newer than the CI failure', async () => {
+      const newer = await prepareWith(async () => ({ ...READ, committedAtMs: Date.parse('2100-01-01T00:00:00.000Z') }));
+      expect(newer.prose).not.toContain(MERGED_TREE_SECTION_HEADING);
+      expect(newer.details).toEqual(['merged-tree-newer']);
+    });
+
+    it.each([
+      ['missing', undefined],
+      ['invalid', 'not-a-date'],
+    ])('omits the merged tree and journals it unread when the recorded CI failure time is %s', async (_case, recordedAtIso) => {
+      const unread = await prepareWith(
+        async () => READ,
+        PROFILE,
+        FULL_MANIFEST_JSON,
+        (entries) => entries.map((entry) => entry.reasonCode === 'ci-failed'
+          ? { ...entry, recordedAtIso: recordedAtIso as string }
+          : entry),
+      );
+      expect(unread.prose).not.toContain(MERGED_TREE_SECTION_HEADING);
+      expect(unread.details).toEqual(['merged-tree-unread']);
     });
 
     it('leaves brief and journal as they are while the switch is off', async () => {
@@ -4925,6 +4960,46 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
       expect(screened.prose).not.toContain(credentialShapedPath);
       expect(screened.prose).not.toContain(MERGED_TREE_SECTION_HEADING);
       expect(screened.details).toEqual(['merged-tree-omitted']);
+    });
+  });
+
+  describe('the recorded CI failure time', () => {
+    const failure = (recordedAtIso: string = NOW, key: string = 'failure-key'): LaneRunJournalEntryRecord =>
+      laneRunResultEntry('entry-example', RUN_ID, key, 'refused', 'ci-failed', recordedAtIso);
+
+    it('uses the last matching CI failure and ignores a later result for another key', () => {
+      const earlier = failure(NOW);
+      const later = failure(LATER);
+      const other = failure('2026-10-27T10:02:00.000Z', 'other-key');
+      expect(ciFailedAtIsoOf([earlier, later], 'failure-key')).toBe(LATER);
+      expect(ciFailedAtIsoOf([earlier, other], 'failure-key')).toBe(NOW);
+    });
+
+    it('answers null for a null key, no matching entry, an accessor, a wrong type, a hole, an array-like listing or a throwing trap', () => {
+      let accessorReads = 0;
+      const accessor = {
+        ...failure(),
+        get recordedAtIso(): string {
+          accessorReads += 1;
+          return LATER;
+        },
+      };
+      const wrongType = { ...failure(), recordedAtIso: 123 } as unknown as LaneRunJournalEntryRecord;
+      const sparse: LaneRunJournalEntryRecord[] = [];
+      sparse[1] = failure();
+      const arrayLike = { 0: failure(), length: 1 } as unknown as readonly LaneRunJournalEntryRecord[];
+      const throwing = new Proxy(failure(), {
+        getOwnPropertyDescriptor: () => { throw new Error('hostile descriptor'); },
+      });
+
+      expect(ciFailedAtIsoOf([failure()], null)).toBeNull();
+      expect(ciFailedAtIsoOf([], 'failure-key')).toBeNull();
+      expect(ciFailedAtIsoOf([accessor], 'failure-key')).toBeNull();
+      expect(accessorReads).toBe(0);
+      expect(ciFailedAtIsoOf([wrongType], 'failure-key')).toBeNull();
+      expect(ciFailedAtIsoOf(sparse, 'failure-key')).toBeNull();
+      expect(ciFailedAtIsoOf(arrayLike, 'failure-key')).toBeNull();
+      expect(ciFailedAtIsoOf([throwing], 'failure-key')).toBeNull();
     });
   });
 
