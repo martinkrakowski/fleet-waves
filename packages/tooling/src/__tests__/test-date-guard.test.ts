@@ -67,12 +67,36 @@ describe('findTimeBombDates input refusals', () => {
     });
     const enormous: unknown[] = [];
     enormous.length = 2 ** 32 - 1;
-    const startedAt = Date.now();
+    // Only the length may be read. The watched array is a Proxy, so this one call passes a detector that does not say so.
+    const traversals: string[] = [];
+    const read = (key: PropertyKey): void => {
+      if (key === 'length') return;
+      traversals.push(String(key));
+      throw new Error('traversed');
+    };
+    const watched = new Proxy(enormous, {
+      ownKeys: () => {
+        read('own keys');
+        return [];
+      },
+      get: (target, key) => {
+        read(key);
+        return Reflect.get(target, key) as unknown;
+      },
+      getOwnPropertyDescriptor: (target, key) => {
+        read(key);
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+    });
+    expect(scanTimeBombs(watched as TimeBombFile[], TODAY, DEFAULT_DAYS, () => false)).toEqual({
+      ok: false,
+      code: 'snapshot-refused',
+    });
+    expect(traversals).toEqual([]);
     expect(findTimeBombDates(enormous, TODAY)).toEqual({
       ok: false,
       code: 'snapshot-refused',
     });
-    expect(Date.now() - startedAt).toBeLessThan(1000);
 
     // Every slot of an over-limit array is a throwing getter. The length bound
     // is checked before any slot is read, so no getter runs.

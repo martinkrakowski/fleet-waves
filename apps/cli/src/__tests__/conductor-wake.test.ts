@@ -184,17 +184,18 @@ describe('readWakeToken (K9)', () => {
     // A late writer, so a reader that waits for one still comes back, only slowly.
     const writer = spawn(process.execPath, [
       '-e',
-      'setTimeout(() => require("node:fs").openSync(process.argv[1], "r+"), 3000)',
+      'setTimeout(() => require("node:fs").openSync(process.argv[1], "r+"), 60000)',
       pipe,
     ]);
     try {
       const started = Date.now();
       expect(readWakeToken(pipe)).toBeNull();
-      expect(Date.now() - started).toBeLessThan(2000);
+      // Takes no wait at all; waiting for the writer takes 60 s.
+      expect(Date.now() - started).toBeLessThan(20_000);
     } finally {
       writer.kill();
     }
-  }, 10_000);
+  }, 90_000);
 
   it('reads the token from the file it checked when the path changes afterwards', () => {
     const dir = mkdtempSync(join(tmpdir(), 'fleet-v2-wake-test-'));

@@ -7,11 +7,11 @@
  * of the group so nothing outlives the probe.
  */
 
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   createNodeDeployCommandProbe,
@@ -35,6 +35,23 @@ describe('node deploy command probe', () => {
     const path = join(dirPath, name);
     writeFileSync(path, '#!/bin/sh\n' + body + '\n', { mode: 0o755 });
     return path;
+  }
+
+  /** Whether the process still runs the sleep, or the stub about to become it; one that has ended has no command line. */
+  function isSleeping(pid: number): boolean {
+    try {
+      const command = readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+      return command.includes('sleep') || command.includes(dir);
+    } catch {
+      return false;
+    }
+  }
+
+  /** The sleeping background process whose id the stub wrote is gone long before its 60 s are over. */
+  async function expectKilled(pidFile: string): Promise<void> {
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    expect(pid).toBeGreaterThan(1);
+    await vi.waitFor(() => expect(isSleeping(pid)).toBe(false), { timeout: 20_000, interval: 20 });
   }
 
   function probe(overrides?: Partial<NodeDeployCommandDeps>) {
@@ -133,34 +150,34 @@ describe('node deploy command probe', () => {
   }, 5000);
 
   it('reports the real exit code when a background process keeps the output open', async () => {
-    const run = probe();
-    const marker = join(dir, 'MARKER');
-    const stub = script(dir, 'bg', `(/bin/sleep 1; echo alive > ${marker}) &\necho started; exit 0`);
+    const run = probe({ budgetMs: 80_000 });
+    const pidFile = join(dir, 'PID');
+    const stub = script(dir, 'bg', `/bin/sleep 60 &\necho $! > ${pidFile}\necho started; exit 0`);
     const started = Date.now();
     const result = await run([stub], dir);
     expect(result.exitCode).toBe(0);
     expect(result.outcome).toBe('exited');
-    expect(Date.now() - started).toBeLessThan(2500);
-    await new Promise((resolvePromise) => setTimeout(resolvePromise, 800));
-    expect(existsSync(marker)).toBe(false);
-  }, 5000);
+    // Takes the grace of 0.5 s; waiting for the output to close takes 60 s.
+    expect(Date.now() - started).toBeLessThan(20_000);
+    await expectKilled(pidFile);
+  }, 90_000);
 
   it('kills a background process that redirected its output once the command exits', async () => {
-    const run = probe();
-    const marker = join(dir, 'MARKER');
+    const run = probe({ budgetMs: 80_000 });
+    const pidFile = join(dir, 'PID');
     const stub = script(
       dir,
       'redirect',
-      `(/bin/sleep 1; echo alive > ${marker}) >/dev/null 2>&1 &\necho started; exit 0`,
+      `/bin/sleep 60 >/dev/null 2>&1 &\necho $! > ${pidFile}\necho started; exit 0`,
     );
     const started = Date.now();
     const result = await run([stub], dir);
     expect(result.exitCode).toBe(0);
     expect(result.outcome).toBe('exited');
-    expect(Date.now() - started).toBeLessThan(2500);
-    await new Promise((resolvePromise) => setTimeout(resolvePromise, 1500));
-    expect(existsSync(marker)).toBe(false);
-  }, 5000);
+    // Takes no wait at all; waiting for the background process takes 60 s.
+    expect(Date.now() - started).toBeLessThan(20_000);
+    await expectKilled(pidFile);
+  }, 90_000);
 
   it('reports budget-exhausted without spawning once the deadline has passed', async () => {
     let tick = 0;
@@ -183,15 +200,16 @@ describe('node deploy command probe', () => {
   it('gives a later command only the time left of the one budget', async () => {
     let tick = 0;
     const run = probe({
-      budgetMs: 10_000,
-      now: () => (tick++ === 0 ? 0 : 9_800),
+      budgetMs: 60_000,
+      now: () => (tick++ === 0 ? 0 : 59_800),
     });
-    const stub = script(dir, 'sleepy', '/bin/sleep 2');
+    const stub = script(dir, 'sleepy', '/bin/sleep 70');
     const started = Date.now();
     const result = await run([stub], dir);
     expect(result.outcome).toBe('timed-out');
-    expect(Date.now() - started).toBeLessThan(1500);
-  }, 5000);
+    // Takes the 0.2 s left; the whole budget is 60 s.
+    expect(Date.now() - started).toBeLessThan(20_000);
+  }, 90_000);
 
   it('keeps only the tail of a long output and says it was truncated', async () => {
     const run = probe({ outputTailBytes: 1024 });

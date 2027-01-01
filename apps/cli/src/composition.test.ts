@@ -1,4 +1,4 @@
-import { describe, expect, it, afterAll, afterEach, beforeEach } from 'vitest';
+import { describe, expect, it, afterAll, afterEach, beforeEach, vi } from 'vitest';
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, promises as fs, rmSync, writeFileSync } from 'node:fs';
@@ -2217,9 +2217,26 @@ describe('CO18a3b brief-verify attempt resolution', () => {
     const huge = `brief:${'a'.repeat(2_000_000)}:${BRIEF_DIGEST}`;
     expect(huge.length).toBeGreaterThan(MAX_BRIEF_ATTEMPT_ID_LENGTH);
     const lookup = briefLookup({ findThrows: true, list: async () => { throw new Error('listed'); } });
-    const started = Date.now();
-    await expect(findAttemptForReview(huge, lookup.attempts, lookup.orders)).resolves.toBeNull();
-    expect(Date.now() - started).toBeLessThan(500);
+    // The length decides alone: no slice and no search of the long body.
+    let bodyReads = 0;
+    const { slice, lastIndexOf } = String.prototype;
+    const sliceSpy = vi.spyOn(String.prototype, 'slice').mockImplementation(function (this: string, ...args) {
+      if (this.length > MAX_BRIEF_ATTEMPT_ID_LENGTH) bodyReads += 1;
+      return slice.apply(this, args);
+    });
+    const searchSpy = vi.spyOn(String.prototype, 'lastIndexOf').mockImplementation(function (this: string, ...args) {
+      if (this.length > MAX_BRIEF_ATTEMPT_ID_LENGTH) bodyReads += 1;
+      return lastIndexOf.apply(this, args);
+    });
+    let found: unknown;
+    try {
+      found = await findAttemptForReview(huge, lookup.attempts, lookup.orders);
+    } finally {
+      sliceSpy.mockRestore();
+      searchSpy.mockRestore();
+    }
+    expect(found).toBeNull();
+    expect(bodyReads).toBe(0);
     expect(lookup.log).toEqual({ findIds: [], listed: 0, ordersListed: 0 });
   });
 
