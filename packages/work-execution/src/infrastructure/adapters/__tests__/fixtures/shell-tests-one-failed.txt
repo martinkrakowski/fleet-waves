@@ -1,0 +1,199 @@
+ok   seams: packages/work-execution/src/domain/lane-run-keys.ts exists
+ok   seams: packages/work-execution/src/domain/lane-run-journal.ts is repository-relative
+ok   seams: packages/work-execution/src/domain/lane-run-journal.ts exists
+ok   seams: packages/work-execution/src/infrastructure/adapters/LaneRunJournalAdapter.adapter.ts is repository-relative
+ok   seams: packages/work-execution/src/infrastructure/adapters/LaneRunJournalAdapter.adapter.ts exists
+ok   seams: list has at least one entry
+ok   seams: no line repeats
+
+0 failed
+== tests/shell-interpreter.test.sh
+ok   inspected 44 shell file(s)
+ok   every shell file has an allowed shebang, no zsh/bash-only construct under sh, and passes sh -n
+ok   fixture: no shebang is reported
+ok   fixture: a disallowed shebang is reported
+ok   fixture: a clean sh file passes (comments and [[:class:]] ignored)
+ok   fixture: a bash shebang file may use [[
+ok   fixture: double bracket under sh is reported
+ok   fixture: zsh case modifier is reported
+ok   fixture: glob qualifier is reported
+ok   fixture: typeset is reported
+ok   fixture: setopt is reported
+ok   fixture: function keyword is reported
+ok   fixture: here-string is reported
+ok   fixture: array assignment is reported
+ok   fixture: array expansion is reported
+ok   fixture: process substitution is reported
+ok   fixture: a syntax error is reported
+ok   this test file passes its own rules
+ok   an unlisted file is never excepted
+ok   fixture: an exception table entry suppresses exactly that rule
+shell-interpreter: all checks passed
+== tests/test-bin-jobs.test.sh
+ok   jobs '-': serial, stops at the first failure with its exit code
+ok   jobs '1': serial, stops at the first failure with its exit code
+ok   jobs '': serial, stops at the first failure with its exit code
+ok   jobs '0' is a usage error (2) and runs nothing
+ok   jobs '17' is a usage error (2) and runs nothing
+ok   jobs '02' is a usage error (2) and runs nothing
+ok   jobs 'x' is a usage error (2) and runs nothing
+ok   jobs '-1' is a usage error (2) and runs nothing
+ok   jobs '2 3' is a usage error (2) and runs nothing
+ok   jobs '100' is a usage error (2) and runs nothing
+ok   every file runs exactly once, also after a failure
+ok   the exit code is that of the first failing file in serial order
+ok   each output is whole and in one piece, the failures last
+ok   the failed files are named on stderr
+ok   a file whose worker was killed is a failure with exit 1
+ok   the other worker still runs every other file
+ok   files that no worker reached are failures too
+ok   a recorded status of '256' is a failure with exit 1
+ok   a recorded status of '512' is a failure with exit 1
+ok   a recorded status of '00' is a failure with exit 1
+ok   a recorded status of '007' is a failure with exit 1
+ok   a recorded status of '-1' is a failure with exit 1
+ok   a recorded status of '0x' is a failure with exit 1
+ok   a recorded status of '99999999999999999999' is a failure with exit 1
+ok   exit code 255 is passed on
+ok   jobs '-': the file name 'a*' is refused with exit 1, nothing runs
+ok   jobs '2': the file name 'a*' is refused with exit 1, nothing runs
+ok   jobs '-': the file name 'a?' is refused with exit 1, nothing runs
+ok   jobs '2': the file name 'a?' is refused with exit 1, nothing runs
+ok   jobs '-': the file name 'a[b]' is refused with exit 1, nothing runs
+ok   jobs '2': the file name 'a[b]' is refused with exit 1, nothing runs
+ok   jobs '-': the file name 'a\b' is refused with exit 1, nothing runs
+ok   jobs '2': the file name 'a\b' is refused with exit 1, nothing runs
+ok   two files that wait for each other both pass with 2 jobs
+ok   no more files overlap than the limit
+ok   a file in ALONE_TESTS overlaps nothing
+ok   the longest file is taken first, an unknown one counts as 60 seconds
+ok   --shard with jobs runs exactly the files of that shard
+ok   the setting is not passed on to the tests
+ok   TERM: exit 143, and no file is started after it
+ok   TERM: the descendants are gone, also one that ignores TERM
+ok   TERM: a test that traps it can clean up
+ok   TERM: a process this run did not start is left alone
+ok   no run leaves its work directory behind
+ok   every ALONE_TESTS line names an existing test file and a reason
+
+0 failed
+== tests/test-bin-shard.test.sh
+ok   the repository has test files to shard
+ok   n=1: every shard lists exactly its greedy balanced files
+ok   n=1: the shards together list every file exactly once
+ok   n=2: every shard lists exactly its greedy balanced files
+ok   n=2: the shards together list every file exactly once
+ok   n=3: every shard lists exactly its greedy balanced files
+ok   n=3: the shards together list every file exactly once
+ok   n=4: every shard lists exactly its greedy balanced files
+ok   n=4: the shards together list every file exactly once
+ok   n=5: every shard lists exactly its greedy balanced files
+ok   n=5: the shards together list every file exactly once
+ok   n=6: every shard lists exactly its greedy balanced files
+ok   n=6: the shards together list every file exactly once
+ok   n=7: every shard lists exactly its greedy balanced files
+ok   n=7: the shards together list every file exactly once
+ok   n=8: every shard lists exactly its greedy balanced files
+ok   n=8: the shards together list every file exactly once
+ok   n=9: every shard lists exactly its greedy balanced files
+ok   n=9: the shards together list every file exactly once
+ok   n=10: every shard lists exactly its greedy balanced files
+ok   n=10: the shards together list every file exactly once
+ok   n=11: every shard lists exactly its greedy balanced files
+ok   n=11: the shards together list every file exactly once
+ok   n=12: every shard lists exactly its greedy balanced files
+ok   n=12: the shards together list every file exactly once
+ok   n=13: every shard lists exactly its greedy balanced files
+ok   n=13: the shards together list every file exactly once
+ok   n=14: every shard lists exactly its greedy balanced files
+ok   n=14: the shards together list every file exactly once
+ok   n=15: every shard lists exactly its greedy balanced files
+ok   n=15: the shards together list every file exactly once
+ok   n=16: every shard lists exactly its greedy balanced files
+ok   n=16: the shards together list every file exactly once
+ok   n=17: every shard lists exactly its greedy balanced files
+ok   n=17: the shards together list every file exactly once
+ok   n=18: every shard lists exactly its greedy balanced files
+ok   n=18: the shards together list every file exactly once
+ok   n=19: every shard lists exactly its greedy balanced files
+ok   n=19: the shards together list every file exactly once
+ok   n=20: every shard lists exactly its greedy balanced files
+ok   n=20: the shards together list every file exactly once
+ok   n=21: every shard lists exactly its greedy balanced files
+ok   n=21: the shards together list every file exactly once
+ok   n=22: every shard lists exactly its greedy balanced files
+ok   n=22: the shards together list every file exactly once
+ok   n=23: every shard lists exactly its greedy balanced files
+ok   n=23: the shards together list every file exactly once
+ok   n=24: every shard lists exactly its greedy balanced files
+ok   n=24: the shards together list every file exactly once
+ok   n=25: every shard lists exactly its greedy balanced files
+ok   n=25: the shards together list every file exactly once
+ok   n=26: every shard lists exactly its greedy balanced files
+ok   n=26: the shards together list every file exactly once
+ok   n=27: every shard lists exactly its greedy balanced files
+ok   n=27: the shards together list every file exactly once
+ok   n=28: every shard lists exactly its greedy balanced files
+ok   n=28: the shards together list every file exactly once
+ok   n=29: every shard lists exactly its greedy balanced files
+ok   n=29: the shards together list every file exactly once
+ok   n=30: every shard lists exactly its greedy balanced files
+ok   n=30: the shards together list every file exactly once
+ok   --shard=<i>/<n> is the same as --shard <i>/<n>
+ok   the 60-second fallback splits unknown files like 60s rows
+ok   the fallback split still covers every file exactly once
+ok   the fallback put the one heavy file alone in shard 1
+ok   a missing FLEET_TEST_BIN_TIMINGS file is the fallback, never an error
+ok   comment lines and blank lines in the timings file are ignored
+ok   the checked-in timings file names every tests/*.test.sh
+ok   two runs of --list 1/4 print identical output
+ok   the sort block still runs only when sharded
+ok   a shard that selects no file exits 1 and says so
+ok   --shard 0/3 is a usage error (exit 2)
+ok   --shard 4/3 is a usage error (exit 2)
+ok   --shard a/3 is a usage error (exit 2)
+ok   --shard 1/b is a usage error (exit 2)
+ok   --shard 1/0 is a usage error (exit 2)
+ok   --shard 01/3 is a usage error (exit 2)
+ok   --shard 1/03 is a usage error (exit 2)
+ok   --shard 3 is a usage error (exit 2)
+ok   --shard /3 is a usage error (exit 2)
+ok   --shard 1/ is a usage error (exit 2)
+ok   --shard -1/3 is a usage error (exit 2)
+ok   --shard 1/3/2 is a usage error (exit 2)
+ok   --shard 99999/99999 is a usage error (exit 2)
+ok   --shard with no value is a usage error
+ok   a second --shard is a usage error
+ok   --list without --shard is a usage error
+ok   an unknown argument is a usage error, and nothing runs
+
+0 failed
+== tests/ocm-run-refusals.test.sh
+ok   guard: the server on the test port is the fake
+ok   guard: opencode on the test PATH is the fake
+ok   guard: nothing listens on the remote port, and the ssh alias does not resolve
+ok   a billing error event before the session lists exits 76 with the single stdout line start-refused: provider-billing
+ok   the refusal never prints the provider message, cleans up (the created id is aborted) and leaves no session
+ok   a billing phrase with status 400 is provider-billing
+ok   an auth error event exits 76 with start-refused: provider-auth
+ok   a 403 error event is provider-auth too
+ok   a rate-limit event exits 76 with start-refused: rate-limit
+ok   an error line of another session id never counts
+ok   an error line of an id that only begins like this one never counts
+ok   a billing400-plain event matches no fixed code: the existing budget decides (exit 1, no start-refused)
+ok   a other500 event matches no fixed code: the existing budget decides (exit 1, no start-refused)
+ok   a forged line in an unrelated file or in stderr never counts
+ok   no error event keeps the existing poll and budget unchanged
+ok   a session still listed after the cleanup is reported started, never refused (abort mode: fail-busy)
+ok   a session still listed after the cleanup is reported started, never refused (abort mode: revive)
+ok   a session still listed after the cleanup is reported started, never refused (abort mode: fail)
+ok   a session that appears only in the second status read is reported started, never refused
+ok   an unreadable second status read is exit 1 with no start-refused line
+ok   an unreadable status after the cleanup is exit 1 with no start-refused line
+ok   an own -s id with a billing error never gives 76 or start-refused: exit 1 as before, and it is never aborted
+FAIL an own -s id that lists after the error is reported started, never refused, and is never aborted
+ok   no fake server, client or pause waited in vain
+1 failed
+test-bin: FAILED tests/ocm-run-refusals.test.sh (exit 1)
+
+test-bin: 29 test file(s) passed; failed: tests/ocm-run-refusals.test.sh

@@ -33,6 +33,7 @@ import {
   RunMergePassUseCase,
   DecideShadowMergeUseCase,
   KillallHaltMarkerAdapter,
+  haltForWorkWithoutModel,
   KillallTrainPauseAdapter,
   computeCallBudget,
   isZonedIsoDateTime,
@@ -368,6 +369,8 @@ export function composeDaemon(input: ComposeDaemonInput): ComposedDaemon {
   const notifier = new MergeNotificationAdapter();
   const now = options?.daemonNow ?? (() => new Date().toISOString());
 
+  // The daemon calls no model, so a halt of new model work only does not stop it.
+  const conductorHalt = haltForWorkWithoutModel(input.conductor.halt);
   const runMergePass = new RunMergePassUseCase({
     queue: input.mergeQueueRepository,
     queueWriter: input.mergeQueueRepository,
@@ -375,7 +378,7 @@ export function composeDaemon(input: ComposeDaemonInput): ComposedDaemon {
     forgeRead: input.mergeForgeRead,
     verification,
     journal: input.conductor.laneRunJournal,
-    halt: input.conductor.halt,
+    halt: conductorHalt,
     killallHalt,
     killallTrainPause,
     isProxy: types.isProxy,
@@ -390,7 +393,7 @@ export function composeDaemon(input: ComposeDaemonInput): ComposedDaemon {
     forgeRead: input.mergeForgeRead,
     verification,
     journal: input.conductor.laneRunJournal,
-    halt: input.conductor.halt,
+    halt: conductorHalt,
     isProxy: types.isProxy,
     newUlid: () => newUlid(),
     nowIso: now,
@@ -415,7 +418,7 @@ export function composeDaemon(input: ComposeDaemonInput): ComposedDaemon {
           chains: durable ? new ChainRepositoryAdapter({ stateDir }) : new ChainRepositoryAdapter(),
           forge: shadowForge,
           attention: chainAttention,
-          halt: input.conductor.halt,
+          halt: conductorHalt,
           isProxy: types.isProxy,
           now,
           mode: 'shadow',
@@ -423,7 +426,7 @@ export function composeDaemon(input: ComposeDaemonInput): ComposedDaemon {
       : undefined;
   const runDaemonTick = new RunDaemonTickUseCase({
     pause,
-    halt: input.conductor.halt,
+    halt: conductorHalt,
     killallHalt,
     killallTrainPause,
     status,
