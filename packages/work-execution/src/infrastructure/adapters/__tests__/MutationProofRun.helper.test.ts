@@ -1231,7 +1231,7 @@ i=0; while [ "$i" -lt 200 ]; do sleep 0.1; i=$((i + 1)); done; : > "$HOME/went-o
     const host = standInHost(h, 'host');
     // Like the real one, the stand-in leads a group of its own; it ends at the signal without its command.
     scriptAt(join(h.root, 'bin', 'timeout'), `exec setsid sh -c 'trap "exit 143" TERM
-sh -c "$1" & : > "$HOME/job"; wait' sh "${ignore}sleep 30; : > \"\$HOME/went-on\""`);
+sh -c "$1" & : > "$HOME/job"; wait' sh "${ignore}sleep 30; : > $HOME/went-on"`);
     const [copy] = stoppedAfterEachLine(MUTATION_PROOF_OUTER_SCRIPT, 'timeout -k');
     const script = (copy?.script ?? '').replace('\nkill -TERM', '\nwhile [ ! -e "$HOME/job" ]; do sleep 0.05; done\nkill -TERM');
     const ended = await runOuter(h, host, plainDiff(h.repo, h.base), script, MUTATION_PROOF_PREP_SCRIPT);
