@@ -23,6 +23,7 @@ import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { buildLaneRunStepKey, laneRunMergeEnqueueKey, laneRunPremergeKey, laneRunStopForceKey } from '../../../domain/lane-run-keys.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
+import { parkDetailCodeOf } from '../../../domain/park-label.js';
 import type { MergeQueueEnqueueCommand, MergeQueueListQuery } from '../../ports/out/MergeQueueRepositoryPort.out-port.js';
 import type { MergeEnqueueDecision } from '../../../domain/merge-queue-operations.js';
 import { MERGE_QUEUE_ORDER_CAP } from '../../../domain/merge-queue-records.js';
@@ -184,7 +185,7 @@ function runRecord(overrides: Record<string, unknown> = {}): LaneRunRecord {
 function makeUlidMinter(): () => string {
   let next = 0;
   return () => {
-    const id = '01JB00000000000000000000' + String(next).padStart(2, '0');
+    const id = '01JB000000000000000000' + String(next).padStart(4, '0');
     next += 1;
     return id;
   };
@@ -223,8 +224,8 @@ function mergeKey(): string {
 }
 
 /** The merge-enqueue key at a round and head (no seat index, KS7b). */
-function enqueueKey(head12: string = HEAD12, round = 0): string {
-  const built = laneRunMergeEnqueueKey(RUN_ID, round, head12);
+function enqueueKey(head12: string = HEAD12, round = 0, retry: number | null = null): string {
+  const built = laneRunMergeEnqueueKey(RUN_ID, round, head12, retry);
   expect(built.ok).toBe(true);
   if (!built.ok) {
     throw new Error('fixture must build a merge-enqueue key');
@@ -1111,7 +1112,7 @@ describe('AdvanceLaneRunUseCase merge-enqueue (KS7b)', () => {
     expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'merged' });
   });
 
-  it.each(['conflict', 'checks', 'macos'] as const)('a queue drop for %s with a round left maps to fixing', async (reason) => {
+  it.each(['checks', 'macos'] as const)('a queue drop for %s with a round left maps to fixing', async (reason) => {
     const harness = await queueHarness();
     await advance(harness);
     harness.queue[0] = queueEntry({ entryId: harness.queue[0]!.entryId, state: 'dropped', reason });
@@ -1147,6 +1148,343 @@ describe('AdvanceLaneRunUseCase merge-enqueue (KS7b)', () => {
     harness.queue[0] = queueEntry({ entryId: harness.queue[0]!.entryId, state: 'dropped', reason });
     expect(await advance(harness)).toMatchObject({ reasonCode: 'merge-dropped', detail: reason });
     expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'step-refused', qualifier: 'merge-enqueue' });
+  });
+
+  const MOVED_OPEN_PULL_REQUEST: ReadPullRequestResult = {
+    outcome: 'found',
+    pullRequest: { ...(openPullRequestAtHead(7) as { pullRequest: object }).pullRequest, headSha: MOVED_COMMIT } as never,
+  };
+  const IN_QUEUE = { outcome: 'waiting', reason: 'merge-train' };
+  const PARKED_BEHIND = { outcome: 'parked', reason: 'branch-behind', qualifier: null };
+
+  /** The queue drops the run's newest entry for a conflict, and one pass stores that answer. */
+  async function dropForConflict(harness: Harness, key: string = enqueueKey()): Promise<void> {
+    const last = harness.queue.length - 1;
+    const { entryId, headOid } = harness.queue[last]!;
+    harness.queue[last] = queueEntry({ entryId, headOid, state: 'dropped', reason: 'conflict' });
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted', step: 'merge-enqueue', key, result: 'completed', reasonCode: 'merge-dropped', detail: 'conflict',
+    });
+  }
+
+  /** The head was handed over once and dropped for a conflict; the drop is stored and the run is not parked yet. */
+  async function droppedHarness(record?: LaneRunRecord, key?: string): Promise<Harness> {
+    const harness = await queueHarness({}, record);
+    expect(await advance(harness)).toEqual(IN_QUEUE);
+    await dropForConflict(harness, key);
+    return harness;
+  }
+
+  /** As `droppedHarness`, then parked with its cause and resumed: the one repeat is due. */
+  async function resumedAfterDrop(): Promise<Harness> {
+    const harness = await droppedHarness();
+    expect(await advance(harness)).toEqual(PARKED_BEHIND);
+    await resumeParked(harness);
+    return harness;
+  }
+
+  /** The run stands parked in the store for `reason`, without a stored cause. */
+  async function parkWithoutCause(harness: Harness, reason: 'halted' | 'branch-behind'): Promise<void> {
+    const current = (await harness.runRepo.get(RUN_ID))!;
+    const saved = await harness.runRepo.save({
+      ...current,
+      parked: { reason, qualifier: null, parkedFrom: 'merging', questionId: null },
+      parkCount: current.parkCount + 1,
+      revision: current.revision + 1,
+    } as never, { holderId: HOLDER, fence: 1, nowIso: NOW });
+    expect(saved.outcome).toBe('saved');
+    await conduct(harness, 'parked', NOW);
+  }
+
+  /** The minted ids of every stored hand-off of the head, in order, as `[key, id]`. */
+  async function handOffsOf(harness: Harness) {
+    return (await journalOf(harness))
+      .filter((entry) => entry.kind === 'intent' && entry.key?.includes('/merge-enqueue@') === true)
+      .map((entry) => [entry.key, entry.mintedId]);
+  }
+
+  /** The harness with some members of its journal replaced. */
+  function withJournal(harness: Harness, replaced: Partial<LaneRunJournalAdapter>): Harness {
+    const runJournal = new Proxy(harness.runJournal, {
+      get: (target, name) => {
+        const member: unknown = Reflect.get(name in replaced ? replaced : target, name);
+        return typeof member === 'function' ? member.bind(target) : member;
+      },
+    });
+    return { ...harness, deps: { ...harness.deps, runJournal } };
+  }
+
+  const askedIds = (harness: Harness) => harness.enqueueRequests.map((request) => request.entryId);
+  const queuedIds = (harness: Harness) => harness.queue.map((entry) => entry.entryId);
+  const causeOf = async (harness: Harness) => parkDetailCodeOf(await journalOf(harness), RUN_ID);
+
+  it('parks a head that the queue dropped for a conflict with its cause', async () => {
+    const harness = await droppedHarness();
+    expect(await advance(harness)).toEqual(PARKED_BEHIND);
+    expect((await harness.runRepo.get(RUN_ID))?.parked).toMatchObject({ reason: 'branch-behind', parkedFrom: 'merging' });
+    expect(await causeOf(harness)).toBe('pr-merge-conflict');
+    expect(harness.enqueueRequests).toHaveLength(1);
+  });
+
+  it('parks a head that the queue dropped for a conflict also when no fix round is left', async () => {
+    const harness = await droppedHarness(
+      runRecord({ prNumber: 7, round: 2, attemptIds: ['attempt-r0', 'attempt-r1', 'attempt-example-1'] }), enqueueKey(HEAD12, 2),
+    );
+    expect(await advance(harness)).toEqual(PARKED_BEHIND);
+    expect(await causeOf(harness)).toBe('pr-merge-conflict');
+  });
+
+  it('hands a dropped head over again only after a resume', async () => {
+    const harness = await droppedHarness();
+    expect(await advance(harness)).toEqual(PARKED_BEHIND);
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'parked' });
+    expect(harness.enqueueRequests).toHaveLength(1);
+
+    await resumeParked(harness);
+    expect(await advance(harness)).toEqual(IN_QUEUE);
+    expect(harness.enqueueRequests.map((request) => request.headOid)).toEqual([COMMIT, COMMIT]);
+    const [first, second] = askedIds(harness);
+    expect(second).not.toBe(first);
+    expect(await handOffsOf(harness)).toEqual([[enqueueKey(), first], [enqueueKey(HEAD12, 0, 1), second]]);
+
+    harness.queue[1] = queueEntry({ entryId: second!, state: 'merged' });
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'merge-enqueue', key: enqueueKey(HEAD12, 0, 1), reasonCode: 'merged' });
+    harness.setForgeReadAnswer(mergedPullRequestAtHead(7));
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'merged' });
+    expect(await advance(harness)).toEqual({ outcome: 'done' });
+    expect(harness.enqueueRequests).toHaveLength(2);
+  });
+
+  it('parks when every repeated hand-off is used', async () => {
+    const harness = await droppedHarness();
+    for (let n = 1; n <= 9; n += 1) {
+      expect(await advance(harness)).toEqual(PARKED_BEHIND);
+      expect(await causeOf(harness)).toBe('pr-merge-conflict');
+      await resumeParked(harness, `01JB0000000000000000000A0${n}`);
+      expect(await advance(harness)).toEqual(IN_QUEUE);
+      expect(harness.enqueueRequests).toHaveLength(n + 1);
+      await dropForConflict(harness, enqueueKey(HEAD12, 0, n));
+    }
+    expect(await advance(harness)).toEqual(PARKED_BEHIND);
+    await resumeParked(harness, '01JB0000000000000000000A0F');
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'step-refused', qualifier: 'merge-enqueue' });
+    expect(harness.enqueueRequests).toHaveLength(10);
+  });
+
+  it('does not hand over the old head when the pull request moved', async () => {
+    for (const harness of [await droppedHarness(), await resumedAfterDrop()]) {
+      harness.setForgeReadAnswer(MOVED_OPEN_PULL_REQUEST);
+      expect(await advance(harness)).toEqual(PARKED_BEHIND);
+      expect(await causeOf(harness)).toBeNull();
+      expect(harness.enqueueRequests).toHaveLength(1);
+    }
+  });
+
+  it('a conflict drop on a pull request head with a matching carry parks, is repeated after a resume and parks again', async () => {
+    const harness = await droppedHarness();
+    harness.setForgeReadAnswer(MOVED_OPEN_PULL_REQUEST);
+    const key = premergeKey(MOVED_HEAD12);
+    const carry = laneRunIntentEntry(harness.deps.newUlid(), RUN_ID, key, null, NOW, {
+      attemptId: 'attempt-example-1',
+      fromHeadSha: COMMIT,
+      toHeadSha: MOVED_COMMIT,
+      mainParentSha: 'd'.repeat(40),
+      mainRangeBaseSha: 'e'.repeat(40),
+      changedPaths: [],
+      decidedAtIso: NOW,
+      reason: 'base-merge-clean',
+    });
+    expect((await harness.runJournal.append(carry)).outcome).toBe('appended');
+    await appendResult(harness, key, 'completed', 'premerge-success', NOW);
+    expect(await advance(harness)).toEqual(PARKED_BEHIND);
+    expect(await causeOf(harness)).toBe('pr-merge-conflict');
+    expect(harness.enqueueRequests).toHaveLength(1);
+
+    await resumeParked(harness);
+    expect(await advance(harness)).toEqual(IN_QUEUE);
+    expect((await handOffsOf(harness)).map(([handOff]) => handOff)).toEqual([enqueueKey(), enqueueKey(HEAD12, 0, 1)]);
+    await dropForConflict(harness, enqueueKey(HEAD12, 0, 1));
+    expect(await advance(harness)).toEqual(PARKED_BEHIND);
+    expect(await causeOf(harness)).toBe('pr-merge-conflict');
+    expect(harness.enqueueRequests).toHaveLength(2);
+  });
+
+  it('a new lane head after a fix round is a first hand-off again', async () => {
+    const harness = await resumedAfterDrop();
+    await harness.updateAttempt(collectedAttempt({
+      id: 'attempt-example-2', kind: 'fix', fixNumber: 1, priorAttemptId: 'attempt-example-1',
+      artifacts: { ...COLLECTED_ARTIFACTS, headCommit: MOVED_COMMIT, commitsSinceBase: [MOVED_COMMIT] },
+    }));
+    const current = (await harness.runRepo.get(RUN_ID))!;
+    const saved = await harness.runRepo.save(
+      { ...current, round: 1, attemptIds: ['attempt-example-1', 'attempt-example-2'], revision: current.revision + 1 },
+      { holderId: HOLDER, fence: 1, nowIso: NOW },
+    );
+    expect(saved.outcome).toBe('saved');
+    await conduct(harness, 'fixing', NOW);
+    await conduct(harness, 'merging', NOW);
+    const accept = stepKey({ round: 1, step: 'accept', seatIndex: 0, attemptOrdinal: null, head12: MOVED_HEAD12 });
+    await appendIntent(harness, accept, null, NOW);
+    await appendResult(harness, accept, 'completed', 'accepted', NOW);
+    const premerge = laneRunPremergeKey(RUN_ID, 1, MOVED_HEAD12);
+    await appendIntent(harness, premerge.ok ? premerge.key : '', 'forge-01JB00000000000000000000', NOW);
+    await appendResult(harness, premerge.ok ? premerge.key : '', 'completed', 'premerge-success', NOW);
+    harness.setForgeReadAnswer(MOVED_OPEN_PULL_REQUEST);
+
+    expect(await advance(harness)).toEqual(IN_QUEUE);
+    expect(harness.enqueueRequests.map((request) => request.headOid)).toEqual([COMMIT, MOVED_COMMIT]);
+    const [first, second] = askedIds(harness);
+    expect(second).not.toBe(first);
+    expect(await handOffsOf(harness)).toEqual([[enqueueKey(), first], [enqueueKey(MOVED_HEAD12, 1), second]]);
+    // The park of the earlier head gives this one no repeat: its own drop parks first.
+    await dropForConflict(harness, enqueueKey(MOVED_HEAD12, 1));
+    expect(await advance(harness)).toEqual(PARKED_BEHIND);
+    expect(harness.enqueueRequests).toHaveLength(2);
+  });
+
+  it('a merge at the lane head while parked ends the run as merged', async () => {
+    const harness = await droppedHarness();
+    expect(await advance(harness)).toEqual(PARKED_BEHIND);
+    harness.setForgeReadAnswer(mergedPullRequestAtHead(7));
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'merged' });
+  });
+
+  it('a pull request closed after a conflict drop parks as an ambiguous merge and is not handed over again', async () => {
+    for (const harness of [await droppedHarness(), await resumedAfterDrop()]) {
+      harness.setForgeReadAnswer({
+        outcome: 'found',
+        pullRequest: { ...(openPullRequestAtHead(7) as { pullRequest: object }).pullRequest, state: 'closed', closedAtIso: LATER } as never,
+      });
+      expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'ambiguous', qualifier: 'merge' });
+      expect(harness.enqueueRequests).toHaveLength(1);
+    }
+  });
+
+  it('a conflict drop with failed CI keeps the CI path', async () => {
+    const lastRound = runRecord({ prNumber: 7, round: 2, attemptIds: ['attempt-r0', 'attempt-r1', 'attempt-example-1'] });
+    for (const [harness, state] of [
+      [await droppedHarness(), 'fixing'],
+      [await resumedAfterDrop(), 'fixing'],
+      [await droppedHarness(lastRound, enqueueKey(HEAD12, 2)), 'watching-ci'],
+    ] as const) {
+      harness.setCiAnswer('failed');
+      expect(await advance(harness)).toEqual({ outcome: 'entered', state });
+      expect(harness.enqueueRequests).toHaveLength(1);
+    }
+  });
+
+  it('a repeat that stopped after its intent is handed over once', async () => {
+    // The process ended after the intent, before the queue was asked.
+    const stopped = await resumedAfterDrop();
+    await appendIntent(stopped, enqueueKey(HEAD12, 0, 1), 'MINTED00000000000000000099', NOW);
+    // The queue call failed and made no entry.
+    const failed = await resumedAfterDrop();
+    failed.setEnqueueAnswer('throw');
+    expect(await advance(failed)).toEqual(IN_QUEUE);
+    expect(failed.queue).toHaveLength(1);
+    failed.setEnqueueAnswer(undefined);
+
+    for (const [harness, calls] of [[stopped, 1], [failed, 2]] as const) {
+      const [first, repeat] = await handOffsOf(harness);
+      expect(repeat![0]).toBe(enqueueKey(HEAD12, 0, 1));
+      expect(await advance(harness)).toEqual(IN_QUEUE);
+      expect(await advance(harness)).toEqual(IN_QUEUE);
+      expect(askedIds(harness)).toEqual([first![1], ...Array.from({ length: calls }, () => repeat![1])]);
+      expect(queuedIds(harness)).toEqual([first![1], repeat![1]]);
+      expect(await handOffsOf(harness)).toEqual([first, repeat]);
+    }
+  });
+
+  it('a repeat whose answer was late finds its own entry', async () => {
+    const harness = await resumedAfterDrop();
+    const enqueueMerge = harness.deps.enqueueMerge!;
+    // The queue makes the entry, and the answer of that call is lost.
+    const lateAnswer = { ...harness.deps, enqueueMerge: { enqueue: async (request: MergeQueueEnqueueCommand) => {
+      await enqueueMerge.enqueue(request);
+      throw new Error('no answer within the limit');
+    } } };
+    expect(await advance({ ...harness, deps: lateAnswer })).toEqual(IN_QUEUE);
+    expect(await advance(harness)).toEqual(IN_QUEUE);
+    expect(harness.enqueueRequests).toHaveLength(2);
+    expect(queuedIds(harness)).toEqual(askedIds(harness));
+    expect(await handOffsOf(harness)).toHaveLength(2);
+  });
+
+  it('an open repeat is never followed by another one', async () => {
+    const harness = await resumedAfterDrop();
+    for (let pass = 0; pass < 3; pass += 1) {
+      expect(await advance(harness)).toEqual(IN_QUEUE);
+      expect(harness.enqueueRequests).toHaveLength(2);
+      expect(await handOffsOf(harness)).toHaveLength(2);
+    }
+  });
+
+  it('a late answer of an earlier hand-off changes nothing', async () => {
+    const harness = await resumedAfterDrop();
+    expect(await advance(harness)).toEqual(IN_QUEUE);
+    for (const [reasonCode, detail] of [['merged', null], ['merge-dropped', 'conflict']] as const) {
+      const late = laneRunResultEntry(harness.deps.newUlid(), RUN_ID, enqueueKey(), 'completed', reasonCode, LATER, detail);
+      // The store refuses a second answer for a settled key; a journal that holds one all the same reads the same.
+      expect(await harness.runJournal.append(late)).toMatchObject({ outcome: 'refused', reason: 'result-after-final' });
+      const holdingLate = withJournal(harness, { listForRun: async () => [...(await journalOf(harness)), late] });
+      expect(await advance(holdingLate)).toEqual(IN_QUEUE);
+      expect(await advance(harness)).toEqual(IN_QUEUE);
+    }
+    expect(harness.enqueueRequests).toHaveLength(2);
+    expect(await handOffsOf(harness)).toHaveLength(2);
+    expect((await harness.runRepo.get(RUN_ID))?.parked).toBeNull();
+  });
+
+  it('a drop that was stored without its park parks on the next pass', async () => {
+    const harness = await droppedHarness();
+    expect((await harness.runRepo.get(RUN_ID))?.parked).toBeNull();
+    expect(await resultsOf(harness, enqueueKey())).toHaveLength(1);
+    expect(await advance(harness)).toEqual(PARKED_BEHIND);
+    expect(harness.enqueueRequests).toHaveLength(1);
+  });
+
+  it('a park without its stored cause parks once more before the repeat', async () => {
+    const harness = await droppedHarness();
+    await parkWithoutCause(harness, 'branch-behind');
+    await resumeParked(harness, '01JB00000000000000000000AA');
+    expect(await advance(harness)).toEqual(PARKED_BEHIND);
+    expect(await causeOf(harness)).toBe('pr-merge-conflict');
+    expect(harness.enqueueRequests).toHaveLength(1);
+    await resumeParked(harness, '01JB00000000000000000000AB');
+    expect(await advance(harness)).toEqual(IN_QUEUE);
+    expect(harness.enqueueRequests).toHaveLength(2);
+  });
+
+  it('a lifted halt does not hand a dropped head over again', async () => {
+    const harness = await droppedHarness();
+    await parkWithoutCause(harness, 'halted');
+    // The halt is lifted: the run leaves that park by itself, without a resume.
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'merging' });
+    expect(await advance(harness)).toEqual(PARKED_BEHIND);
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'parked' });
+    expect(harness.enqueueRequests).toHaveLength(1);
+  });
+
+  it('a resume that stopped before the hand-off still gives one repeat', async () => {
+    const harness = await resumedAfterDrop();
+    // The pass after the resume ends before the intent of the repeat is stored.
+    const stopping = withJournal(harness, {
+      append: async (entry, fence) => {
+        if (entry.kind === 'intent') {
+          throw new Error('stopped before the intent');
+        }
+        return harness.runJournal.append(entry, fence);
+      },
+    });
+    await advance(stopping).catch(() => undefined);
+    expect(await handOffsOf(harness)).toHaveLength(1);
+    expect(harness.enqueueRequests).toHaveLength(1);
+
+    expect(await advance(harness)).toEqual(IN_QUEUE);
+    expect(await advance(harness)).toEqual(IN_QUEUE);
+    const [first, second] = askedIds(harness);
+    expect(harness.enqueueRequests).toHaveLength(2);
+    expect(await handOffsOf(harness)).toEqual([[enqueueKey(), first], [enqueueKey(HEAD12, 0, 1), second]]);
   });
 
   it('a drop with an unknown reason token journals the closed token unknown and parks, never merged', async () => {
