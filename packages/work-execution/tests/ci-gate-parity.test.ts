@@ -784,6 +784,71 @@ describe('workspace test commands (GATE1)', () => {
     }
     expect(result.reason).toBe('acceptanceSpec command 1 names a test file by its repository path');
   });
+
+  it('names the working path for a test file under apps', () => {
+    const result = applyCiGateParity({
+      acceptanceSpec: specOf([['yarn', 'workspace', '@fleet/cli', 'test', 'apps/cli/src/__tests__/a.test.ts']]),
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) {
+      return;
+    }
+    expect(result.reason).toBe(
+      'acceptanceSpec command 1 names a test file by its repository path; use src/__tests__/a.test.ts',
+    );
+  });
+
+  it('keeps the whole refusal reason within 200 characters', () => {
+    // `; use ` plus this inside path makes the reason exactly 200 characters.
+    const fitting = 'packages/work-execution/tests/' + 'a'.repeat(115) + '.test.ts';
+    const fittingResult = applyCiGateParity({
+      acceptanceSpec: specOf([['yarn', 'workspace', '@fleet/work-execution', 'test', fitting]]),
+    });
+    expect(fittingResult.ok).toBe(false);
+    if (!fittingResult.ok) {
+      expect(fittingResult.reason).toHaveLength(200);
+      expect(fittingResult.reason).toBe(
+        'acceptanceSpec command 1 names a test file by its repository path; use tests/' + 'a'.repeat(115) + '.test.ts',
+      );
+    }
+    // One character more and the reason no longer fits whole.
+    const overflowing = 'packages/work-execution/tests/' + 'a'.repeat(116) + '.test.ts';
+    const overflowingResult = applyCiGateParity({
+      acceptanceSpec: specOf([['yarn', 'workspace', '@fleet/work-execution', 'test', overflowing]]),
+    });
+    expect(overflowingResult.ok).toBe(false);
+    if (!overflowingResult.ok) {
+      expect(overflowingResult.reason).toBe('acceptanceSpec command 1 names a test file by its repository path');
+    }
+  });
+
+  it('accepts a repository path that is only the value of --exclude', () => {
+    const excluded = specOf([
+      ['yarn', 'workspace', '@fleet/work-execution', 'test', '--exclude', 'packages/work-execution/tests/one.test.ts'],
+    ]);
+    expect(applyCiGateParity({ acceptanceSpec: excluded }).ok).toBe(true);
+    // A repository path before or after that pair still names its file.
+    const before = specOf([
+      [
+        'yarn', 'workspace', '@fleet/work-execution', 'test',
+        'packages/work-execution/tests/one.test.ts', '--exclude', 'packages/work-execution/tests/two.test.ts',
+      ],
+    ]);
+    expect(applyCiGateParity({ acceptanceSpec: before }).ok).toBe(false);
+    const after = specOf([
+      [
+        'yarn', 'workspace', '@fleet/work-execution', 'test',
+        '--exclude', 'packages/work-execution/tests/two.test.ts', 'packages/work-execution/tests/one.test.ts',
+      ],
+    ]);
+    const afterResult = applyCiGateParity({ acceptanceSpec: after });
+    expect(afterResult.ok).toBe(false);
+    if (!afterResult.ok) {
+      expect(afterResult.reason).toBe(
+        'acceptanceSpec command 1 names a test file by its repository path; use tests/one.test.ts',
+      );
+    }
+  });
 });
 
 describe('isPlatformRepository (GATE1)', () => {

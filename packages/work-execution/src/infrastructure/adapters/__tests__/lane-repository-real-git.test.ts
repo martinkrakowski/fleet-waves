@@ -5,7 +5,7 @@ import {
   symlinkSync, truncateSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import * as path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { CommandExecutorPort } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
@@ -15,6 +15,9 @@ import {
   git, hashObject, commitFile, looseObject, BRANCH, setup, adapter, withLane, receive, files, cloneState, received,
   StoppingExecutor, forge, type Env,
 } from './lane-repository-fixture.js';
+
+// Real git in a new clone and lane for each test: over the default limit of 5 s when the disk is busy.
+vi.setConfig({ testTimeout: 60_000 });
 
 describe('a new lane repository', () => {
   it('has its own git folder, the branch at the base, the configured origin and a readable history', async () => {

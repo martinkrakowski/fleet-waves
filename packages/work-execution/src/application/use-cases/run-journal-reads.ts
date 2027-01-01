@@ -41,7 +41,7 @@ import { LANE_RUN_STOP_KEY_MODES, parseLaneRunKey } from '../../domain/lane-run-
 import type { LaneRunStopKeyMode, ParsedLaneRunKey } from '../../domain/lane-run-keys.js';
 import { PARK_ESCALATION_MODES, SEAT_ESCALATION_MODE } from '../../domain/park-escalation.js';
 import { gitFolderChangeOf } from '../../domain/git-folder-change.js';
-import { ESCALATION_REFUSAL_PARK_REASONS, escalationRefusalOf, parkDetailCodeOf } from '../../domain/park-label.js';
+import { ESCALATION_REFUSAL_PARK_REASONS, escalationRefusalOf, PARK_DETAIL_REASONS, parkDetailCodeOf } from '../../domain/park-label.js';
 import type { ParkEscalationMode } from '../../domain/park-escalation.js';
 import { LANE_RUN_STATES } from '../../domain/value-objects/LaneRunState.vo.js';
 import type { LaneRunStateValue } from '../../domain/value-objects/LaneRunState.vo.js';
@@ -735,7 +735,7 @@ function parkRefusalDetailOf(record: LaneRunRecord, entries: readonly LaneRunJou
   if (parked !== null && parked !== undefined && ESCALATION_REFUSAL_PARK_REASONS.includes(parked.reason)) {
     return escalationRefusalOf(entries, record.runId);
   }
-  if (parked?.reason === 'ci-failed-no-rounds') {
+  if (parked !== null && parked !== undefined && PARK_DETAIL_REASONS.includes(parked.reason)) {
     return parkDetailCodeOf(entries, record.runId);
   }
   if (parked?.reason !== 'step-refused' || parked.qualifier === null) {

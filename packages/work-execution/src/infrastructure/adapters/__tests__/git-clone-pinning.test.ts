@@ -72,15 +72,16 @@ function recordingExecutor(answer: (argv: string[]) => CommandRunResult | Promis
 const names = (...keys: string[]): string => keys.map((key) => key + '\0').join('');
 
 describe('pinned argv builders', () => {
-  it('builds a local call with the local environment and the three config pins', () => {
+  it('builds a local call with the local environment and the five config pins', () => {
     expect(pinnedLocalGitArgv('/x', ['status'])).toEqual([
       'env', 'GIT_ALLOW_PROTOCOL=none', 'GIT_NO_LAZY_FETCH=1', 'GIT_TERMINAL_PROMPT=0',
       'GIT_NO_REPLACE_OBJECTS=1', 'GIT_GRAFT_FILE=/nonexistent/fleet-v2-no-grafts',
       'git', '-C', '/x',
       '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.sshCommand=ssh',
+      '-c', 'safe.bareRepository=explicit', '-c', 'log.showSignature=false',
       'status',
     ]);
-    expect(CLONE_GIT_CONFIG_PINS).toHaveLength(6);
+    expect(CLONE_GIT_CONFIG_PINS).toHaveLength(10);
   });
 
   it('builds fetch and ls-remote with the remote environment and the upload-pack option', () => {
@@ -90,6 +91,7 @@ describe('pinned argv builders', () => {
       'GIT_NO_REPLACE_OBJECTS=1', 'GIT_GRAFT_FILE=/nonexistent/fleet-v2-no-grafts',
       'git', '-C', '/x',
       '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.sshCommand=ssh',
+      '-c', 'safe.bareRepository=explicit', '-c', 'log.showSignature=false',
       'fetch', '--upload-pack=git-upload-pack', '--no-auto-maintenance', '--no-recurse-submodules',
       '--quiet', 'origin',
     ]);
@@ -105,6 +107,7 @@ describe('pinned argv builders', () => {
       'GIT_NO_REPLACE_OBJECTS=1', 'GIT_GRAFT_FILE=/nonexistent/fleet-v2-no-grafts',
       'git', '-C', '/x',
       '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.sshCommand=ssh',
+      '-c', 'safe.bareRepository=explicit', '-c', 'log.showSignature=false',
       'push', '--receive-pack=git-receive-pack', '--no-verify', '--no-recurse-submodules', '--no-follow-tags', '--no-signed',
       'origin', 'a'.repeat(40) + ':refs/heads/fleet/run-1',
     ]);
@@ -124,7 +127,7 @@ describe('start-path argv equals its pinned argv', () => {
     let catFileRuns = 0;
     const { adapter, calls } = recordingExecutor((argv) => {
       if (argv[0] === 'test') return failed(1);
-      const sub = argv[argv.indexOf('core.sshCommand=ssh') + 1];
+      const sub = argv[argv.indexOf('log.showSignature=false') + 1];
       if (sub === 'config') return ok();
       if (sub === 'rev-parse') return failed(1);
       if (sub === 'cat-file') return catFileRuns++ === 0 ? failed(1) : ok();
@@ -145,7 +148,7 @@ describe('start-path argv equals its pinned argv', () => {
   it('pins rev-parse, status and worktree list of an already prepared worktree', async () => {
     const { adapter, calls } = recordingExecutor((argv) => {
       if (argv[0] === 'test') return ok();
-      const sub = argv[argv.indexOf('core.sshCommand=ssh') + 1];
+      const sub = argv[argv.indexOf('log.showSignature=false') + 1];
       if (sub === 'rev-parse') return ok(`${WORKTREE}\n${BASE}\n${BRANCH}\n`);
       if (sub === 'worktree') return ok(`worktree ${CLONE}\n\nworktree ${WORKTREE}\n`);
       return ok();

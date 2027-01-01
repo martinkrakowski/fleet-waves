@@ -350,6 +350,11 @@ export interface AdvanceLaneRunDependencies {
   /** BASE1b: the project profile read that names the clone to resolve the base tip against; absent → no refresh park. */
   readonly profileRead?: Pick<ProjectProfileReadPort, 'readProjectProfile'>;
   /**
+   * When it is present, a run whose slow checks failed only in files outside the unit is replayed onto a newer
+   * `main` once per round, and is checked and reviewed again; absent means off. Nothing reads it yet.
+   */
+  readonly acceptanceBaseUpdate?: Pick<WorkspacePort, 'refreshFromMain' | 'resolveBaseTip'>;
+  /**
    * CB17: the free seat ids the run's project may not use (`allowFreeSeats` is not true). The seat
    * fact, the escalation seat and the next-seat advance skip them as they skip an unhealthy seat.
    * Absent: nothing is barred here and the dispatch check is the only guard.

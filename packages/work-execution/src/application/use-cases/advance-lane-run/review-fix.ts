@@ -442,28 +442,27 @@ function overBoundReceiptResultOf(receipt: {
 }
 
 /**
- * KF-33a: the lane's changed-path set between the run's original base (the
- * FIRST non-null attempt record's baseCommit; a fix attempt's own base is not
- * the lane base) and `prior`'s collected head, read through the prior's
- * recorded host. One helper shared by the review step and the fix prepare;
- * they never duplicate the read. An absent method, a null host, a throw or a
- * null answer fail closed: the set is null (unknown), which keeps every
- * finding in scope, exactly as before the rule existed.
+ * KF-33a: the changed-path set between `prior`'s own baseCommit (a fix attempt
+ * has a base of its own, not the run's original base) and `prior`'s collected
+ * head, read through the prior's recorded host. One helper shared by the review
+ * step and the fix prepare; they never duplicate the read. A missing or invalid
+ * base, an absent method, a null host, a throw or a null answer fail closed:
+ * the set is null (unknown), which keeps every finding in scope, exactly as
+ * before the rule existed.
  */
 async function changedPathsOf(
   ctx: AdvanceStepContext,
-  gathered: GatheredLaneRunFacts,
   prior: AttemptRecord,
   headCommit: string,
 ): Promise<readonly string[] | null> {
-  const laneBase = gathered.attemptRecords.find((entry) => entry !== null)?.baseCommit ?? null;
+  const priorBase = prior.baseCommit;
   const priorHost = conductedRunnerOf(prior);
-  if (laneBase === null || priorHost === null) {
+  if (!REVIEW_HEAD_PATTERN.test(priorBase) || priorHost === null) {
     return null;
   }
   try {
     return (
-      (await ctx.deps.artifactPort.readChangedPaths?.(prior.worktreePath, laneBase, headCommit, priorHost)) ?? null
+      (await ctx.deps.artifactPort.readChangedPaths?.(prior.worktreePath, priorBase, headCommit, priorHost)) ?? null
     );
   } catch {
     return null;
@@ -527,7 +526,7 @@ async function reviewScopeDispositionOf(
   const blocking = receipt.findings.filter(
     (finding) => finding.severity === 'blocker' || finding.severity === 'major',
   );
-  const changed = await changedPathsOf(ctx, gathered, latest, head);
+  const changed = await changedPathsOf(ctx, latest, head);
   const partition = partitionFindingsByScope(
     blocking.map((finding) => ({ findingId: finding.findingId, filePath: finding.filePath })),
     changed,
@@ -735,7 +734,7 @@ async function openFindingsOf(
     const blocking = entry.receipt.findings.filter(
       (finding) => finding.severity === 'blocker' || finding.severity === 'major',
     );
-    const changed = await changedPathsOf(ctx, gathered, entry.segment, segmentHead);
+    const changed = await changedPathsOf(ctx, entry.segment, segmentHead);
     if (ownedPaths === undefined) {
       ownedPaths = await ownedPathsOf(ctx, entry.segment);
     }
@@ -2573,7 +2572,7 @@ function isPresentBriefManifestField(value: unknown): boolean {
  * `worktreePath`, which the fix round supplies; null when the manifest lacks
  * a required field, so the act refuses `prepare-refused`.
  */
-function briefRequestFromManifest(input: {
+export function briefRequestFromManifest(input: {
   readonly manifest: Record<string, unknown>;
   readonly fixAttemptId: string;
   readonly worktreePath: string;
@@ -2779,11 +2778,11 @@ async function fixPreparePriorSourceStep(shared: FixPrepareWired): Promise<FixPr
   if (failure === null) {
     return { status: 'refused', result: await shared.refuse('prepare-refused', 'prepare-no-failure-source') };
   }
-  const { ctx, gathered } = shared;
+  const { ctx } = shared;
   const source = prior;
   let read: Promise<readonly string[] | null> | null = null;
   const changedPaths = (): Promise<readonly string[] | null> => {
-    read ??= isArtifactBearing(source) ? changedPathsOf(ctx, gathered, source, source.artifacts.headCommit) : Promise.resolve(null);
+    read ??= isArtifactBearing(source) ? changedPathsOf(ctx, source, source.artifacts.headCommit) : Promise.resolve(null);
     return read;
   };
   return { status: 'ok', value: { round, prior, head, entries, failure, changedPaths } };
