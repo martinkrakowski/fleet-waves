@@ -17,8 +17,42 @@ function thread(id: string, overrides: Node = {}): Node {
     isResolved: false,
     path: `src/${id}.ts`,
     line: 7,
-    comments: { nodes: [{ body: `body of ${id}`, author: { __typename: 'User' } }] },
+    comments: { nodes: [{ body: `body of ${id}`, author: { __typename: 'User' }, authorAssociation: 'OWNER' }] },
     ...overrides,
+  };
+}
+
+/** One thread whose first comment carries the given author association and author kind. */
+function threadBy(id: string, association: string, typename: 'User' | 'Bot' = 'User'): Node {
+  return thread(id, {
+    comments: { nodes: [{ body: `body of ${id}`, author: { __typename: typename }, authorAssociation: association }] },
+  });
+}
+
+/**
+ * One comment whose `authorAssociation` is an own data property, so a reserved
+ * key such as `__proto__` is a word and not a missing field.
+ */
+function commentWith(association: unknown): Node {
+  const comment: Node = { body: 'text', author: { __typename: 'User' } };
+  Object.defineProperty(comment, 'authorAssociation', {
+    value: association,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+  return comment;
+}
+
+/** The available answer with the given findings and left-out count. */
+function available(findings: readonly unknown[], leftOutCount: number) {
+  return {
+    outcome: 'available' as const,
+    headSha: HEAD,
+    headRefName: 'fleet/lane-co24',
+    headRepository: { owner: 'fleet', repo: 'v2' },
+    findings,
+    leftOutCount,
   };
 }
 
@@ -92,7 +126,7 @@ describe('PullRequestFindingsReadAdapter', () => {
         thread('PRRT_b', { isResolved: true }),
         thread('PRRT_c', {
           line: null,
-          comments: { nodes: [{ body: 'bot says', author: { __typename: 'Bot' } }] },
+          comments: { nodes: [{ body: 'bot says', author: { __typename: 'Bot' }, authorAssociation: 'OWNER' }] },
         }),
       ]),
     );
@@ -122,6 +156,7 @@ describe('PullRequestFindingsReadAdapter', () => {
           text: 'bot says',
         },
       ],
+      leftOutCount: 0,
     });
     expect(calls).toHaveLength(1);
     const args = calls[0].args;
@@ -137,6 +172,7 @@ describe('PullRequestFindingsReadAdapter', () => {
     expect(query).toContain('headRepository { name owner { login } }');
     expect(query).toMatch(/pullRequest\(number: \$number\) \{\s+state/);
     expect(query).toContain('totalCount');
+    expect(query).toMatch(/comments\(first: 1\) \{\s+nodes \{ body author \{ __typename \} authorAssociation \}/);
     expect(calls[0].timeoutMs).toBe(30_000);
   });
 
@@ -280,7 +316,9 @@ describe('PullRequestFindingsReadAdapter', () => {
     const kinds: unknown[] = [{ __typename: 'Organization' }, { __typename: 'Mannequin' }, null, {}];
 
     for (const author of kinds) {
-      const answer = page([thread('PRRT_1', { comments: { nodes: [{ body: 'text', author }] } })]);
+      const answer = page([
+        thread('PRRT_1', { comments: { nodes: [{ body: 'text', author, authorAssociation: 'OWNER' }] } }),
+      ]);
       expect(await adapterFor(scripted(answer).runGh).readPullRequestFindings(request())).toMatchObject({
         outcome: 'unavailable',
         code: 'unreadable',
@@ -288,7 +326,10 @@ describe('PullRequestFindingsReadAdapter', () => {
     }
     const resolvedUnknown = page([
       thread('PRRT_0'),
-      thread('PRRT_1', { isResolved: true, comments: { nodes: [{ body: 'text', author: null }] } }),
+      thread('PRRT_1', {
+        isResolved: true,
+        comments: { nodes: [{ body: 'text', author: null, authorAssociation: 'OWNER' }] },
+      }),
     ]);
     expect(await adapterFor(scripted(resolvedUnknown).runGh).readPullRequestFindings(request())).toMatchObject({
       outcome: 'unavailable',
@@ -298,6 +339,218 @@ describe('PullRequestFindingsReadAdapter', () => {
     expect(await adapterFor(scripted(noComment).runGh).readPullRequestFindings(request())).toMatchObject({
       outcome: 'unavailable',
       code: 'unreadable',
+    });
+  });
+
+  it('takes threads by an owner, member or collaborator', async () => {
+    for (const association of ['OWNER', 'MEMBER', 'COLLABORATOR']) {
+      for (const typename of ['User', 'Bot'] as const) {
+        const answer = page([threadBy('PRRT_taken', association, typename)]);
+        const result = await adapterFor(scripted(answer).runGh).readPullRequestFindings(request());
+
+        expect(result).toEqual(
+          available(
+            [
+              {
+                threadId: 'PRRT_taken',
+                path: 'src/PRRT_taken.ts',
+                line: 7,
+                authorKind: typename === 'User' ? 'user' : 'bot',
+                state: 'unresolved',
+                text: 'body of PRRT_taken',
+              },
+            ],
+            0,
+          ),
+        );
+      }
+    }
+  });
+
+  it('leaves out and counts threads by anyone else', async () => {
+    for (const association of ['CONTRIBUTOR', 'FIRST_TIMER', 'FIRST_TIME_CONTRIBUTOR', 'MANNEQUIN', 'NONE']) {
+      for (const typename of ['User', 'Bot'] as const) {
+        const answer = page([threadBy('PRRT_other', association, typename)]);
+        const result = await adapterFor(scripted(answer).runGh).readPullRequestFindings(request());
+
+        expect(result).toEqual(available([], 1));
+      }
+    }
+
+    const mixed = page([threadBy('PRRT_owner', 'OWNER'), threadBy('PRRT_contributor', 'CONTRIBUTOR')]);
+    expect(await adapterFor(scripted(mixed).runGh).readPullRequestFindings(request())).toEqual(
+      available(
+        [
+          {
+            threadId: 'PRRT_owner',
+            path: 'src/PRRT_owner.ts',
+            line: 7,
+            authorKind: 'user',
+            state: 'unresolved',
+            text: 'body of PRRT_owner',
+          },
+        ],
+        1,
+      ),
+    );
+  });
+
+  it('reports a missing or unknown author association as unreadable', async () => {
+    const words: unknown[] = [undefined, null, 7, 'owner', 'MAINTAINER', '__proto__', 'constructor', 'prototype'];
+
+    for (const word of words) {
+      const answer = page([thread('PRRT_1', { comments: { nodes: [commentWith(word)] } })]);
+      expect(await adapterFor(scripted(answer).runGh).readPullRequestFindings(request())).toMatchObject({
+        outcome: 'unavailable',
+        code: 'unreadable',
+      });
+    }
+
+    const resolved = page([
+      thread('PRRT_1', { isResolved: true, comments: { nodes: [commentWith(undefined)] } }),
+    ]);
+    expect(await adapterFor(scripted(resolved).runGh).readPullRequestFindings(request())).toMatchObject({
+      outcome: 'unavailable',
+      code: 'unreadable',
+    });
+
+    const known = page([thread('PRRT_1', { comments: { nodes: [commentWith('OWNER')] } })]);
+    expect(await adapterFor(scripted(known).runGh).readPullRequestFindings(request())).toMatchObject({
+      outcome: 'available',
+      leftOutCount: 0,
+    });
+  });
+
+  it('does not check the body size of a thread that is left out', async () => {
+    const huge = 'y'.repeat(4_097);
+
+    const leftOut = page([
+      thread('PRRT_other', {
+        comments: { nodes: [{ body: huge, author: { __typename: 'User' }, authorAssociation: 'CONTRIBUTOR' }] },
+      }),
+    ]);
+    expect(await adapterFor(scripted(leftOut).runGh).readPullRequestFindings(request())).toEqual(available([], 1));
+
+    const taken = page([
+      thread('PRRT_owner', {
+        comments: { nodes: [{ body: huge, author: { __typename: 'User' }, authorAssociation: 'OWNER' }] },
+      }),
+    ]);
+    expect(await adapterFor(scripted(taken).runGh).readPullRequestFindings(request())).toMatchObject({
+      outcome: 'unavailable',
+      code: 'too-large',
+    });
+  });
+
+  it('counts no resolved thread as left out', async () => {
+    const resolved = page([
+      thread('PRRT_resolved', {
+        isResolved: true,
+        comments: { nodes: [{ body: 'text', author: { __typename: 'User' }, authorAssociation: 'CONTRIBUTOR' }] },
+      }),
+    ]);
+    expect(await adapterFor(scripted(resolved).runGh).readPullRequestFindings(request())).toEqual(available([], 0));
+
+    const mixed = page([
+      thread('PRRT_resolved', {
+        isResolved: true,
+        comments: { nodes: [{ body: 'text', author: { __typename: 'User' }, authorAssociation: 'CONTRIBUTOR' }] },
+      }),
+      threadBy('PRRT_other', 'CONTRIBUTOR'),
+    ]);
+    expect(await adapterFor(scripted(mixed).runGh).readPullRequestFindings(request())).toEqual(available([], 1));
+  });
+
+  it('gives an empty list with the count when every thread is left out', async () => {
+    const answer = page([
+      threadBy('PRRT_a', 'CONTRIBUTOR'),
+      threadBy('PRRT_b', 'FIRST_TIMER'),
+      threadBy('PRRT_c', 'NONE'),
+    ]);
+
+    expect(await adapterFor(scripted(answer).runGh).readPullRequestFindings(request())).toEqual(available([], 3));
+  });
+
+  it('ignores an unknown key in the answer and reads the known fields', async () => {
+    const answer = page([
+      thread('PRRT_1', {
+        unknownNodeKey: 'ignored',
+        comments: {
+          unknownCommentsKey: 'ignored',
+          nodes: [
+            {
+              body: 'body of PRRT_1',
+              author: { __typename: 'User', unknownAuthorKey: 'ignored' },
+              authorAssociation: 'OWNER',
+              unknownCommentKey: 'ignored',
+            },
+          ],
+        },
+      }),
+    ]);
+
+    expect(await adapterFor(scripted(answer).runGh).readPullRequestFindings(request())).toEqual(
+      available(
+        [
+          {
+            threadId: 'PRRT_1',
+            path: 'src/PRRT_1.ts',
+            line: 7,
+            authorKind: 'user',
+            state: 'unresolved',
+            text: 'body of PRRT_1',
+          },
+        ],
+        0,
+      ),
+    );
+  });
+
+  it('reports an array-like threads or comments object as unreadable', async () => {
+    const answerWith = (reviewThreads: unknown): GhInvocationResult => ({
+      exitCode: 0,
+      stderr: '',
+      stdout: JSON.stringify({
+        data: {
+          repository: {
+            pullRequest: {
+              state: 'OPEN',
+              headRefOid: HEAD,
+              headRefName: 'fleet/lane-co24',
+              headRepository: { name: 'v2', owner: { login: 'fleet' } },
+              reviewThreads,
+            },
+          },
+        },
+      }),
+    });
+
+    const threadsAsArray = answerWith([thread('PRRT_1')]);
+    expect(await adapterFor(scripted(threadsAsArray).runGh).readPullRequestFindings(request())).toMatchObject({
+      outcome: 'unavailable',
+      code: 'unreadable',
+    });
+
+    const commentsAsArray = page([thread('PRRT_1', { comments: [thread('PRRT_1')] })]);
+    expect(await adapterFor(scripted(commentsAsArray).runGh).readPullRequestFindings(request())).toMatchObject({
+      outcome: 'unavailable',
+      code: 'unreadable',
+    });
+
+    const nodesNotAnArray = page([thread('PRRT_1', { comments: { nodes: { first: 'text' } } })]);
+    expect(await adapterFor(scripted(nodesNotAnArray).runGh).readPullRequestFindings(request())).toMatchObject({
+      outcome: 'unavailable',
+      code: 'unreadable',
+    });
+
+    const threadsAsRecord = answerWith({
+      totalCount: 1,
+      pageInfo: { hasNextPage: false, endCursor: null },
+      nodes: [thread('PRRT_1')],
+    });
+    expect(await adapterFor(scripted(threadsAsRecord).runGh).readPullRequestFindings(request())).toMatchObject({
+      outcome: 'available',
+      leftOutCount: 0,
     });
   });
 
@@ -356,7 +609,9 @@ describe('PullRequestFindingsReadAdapter', () => {
     });
 
     const hugeBody = page([
-      thread('PRRT_1', { comments: { nodes: [{ body: 'y'.repeat(4_097), author: { __typename: 'User' } }] } }),
+      thread('PRRT_1', {
+        comments: { nodes: [{ body: 'y'.repeat(4_097), author: { __typename: 'User' }, authorAssociation: 'OWNER' }] },
+      }),
     ]);
     expect(await adapterFor(scripted(hugeBody).runGh).readPullRequestFindings(request())).toMatchObject({
       outcome: 'unavailable',
@@ -364,7 +619,9 @@ describe('PullRequestFindingsReadAdapter', () => {
     });
 
     const edgeBody = page([
-      thread('PRRT_1', { comments: { nodes: [{ body: 'y'.repeat(4_096), author: { __typename: 'User' } }] } }),
+      thread('PRRT_1', {
+        comments: { nodes: [{ body: 'y'.repeat(4_096), author: { __typename: 'User' }, authorAssociation: 'OWNER' }] },
+      }),
     ]);
     expect((await adapterFor(scripted(edgeBody).runGh).readPullRequestFindings(request())).outcome).toBe('available');
 
@@ -430,7 +687,14 @@ describe('PullRequestFindingsReadAdapter', () => {
     expect(adapter.isConfigured()).toBe(true);
     expect(result.outcome).toBe('available');
     if (result.outcome === 'available') {
-      expect(Object.keys(result).sort()).toEqual(['findings', 'headRefName', 'headRepository', 'headSha', 'outcome']);
+      expect(Object.keys(result).sort()).toEqual([
+        'findings',
+        'headRefName',
+        'headRepository',
+        'headSha',
+        'leftOutCount',
+        'outcome',
+      ]);
       for (const entry of result.findings) {
         expect(Object.keys(entry).sort()).toEqual(['authorKind', 'line', 'path', 'state', 'text', 'threadId']);
       }

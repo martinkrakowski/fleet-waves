@@ -1,5 +1,5 @@
 // C4: the per-(host, runner) preflight quarantines a failing pair only, with one notice, bounded by a time limit.
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { ActionJournalEntryRecord } from '../../../domain/execution-records.js';
 import type { PreflightVerdict, RunnerPair } from '../../../domain/runner-preflight.js';
@@ -34,6 +34,19 @@ function harness(probe: (pair: RunnerPair) => Promise<PreflightVerdict>, timeout
 
 const agyFails = async (pair: RunnerPair): Promise<PreflightVerdict> => (pair.kind === 'agy' ? { ok: false, check: 'cli' } : { ok: true });
 
+/** Whether the answer has come, asked without waiting for it. */
+function watch(answer: Promise<unknown>): { settled: boolean } {
+  const seen = { settled: false };
+  void answer.then(() => {
+    seen.settled = true;
+  });
+  return seen;
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 describe('PreflightRunnerPairsUseCase (C4)', () => {
   it('quarantines the failing agy pair only; the opencode pair on the same host stays admitted', async () => {
     const { useCase } = harness(agyFails);
@@ -64,9 +77,14 @@ describe('PreflightRunnerPairsUseCase (C4)', () => {
       (pair) => (pair.kind === 'agy' ? new Promise<PreflightVerdict>(() => undefined) : Promise.resolve({ ok: true })),
       25,
     );
-    const started = Date.now();
-    expect(await useCase.preflightRunnerPairs(T1)).toEqual({ quarantined: ['sol/agy'], readmitted: [] });
-    expect(Date.now() - started).toBeLessThan(1_000);
+    vi.useFakeTimers();
+    const pass = useCase.preflightRunnerPairs(T1);
+    const seen = watch(pass);
+    await vi.advanceTimersByTimeAsync(24);
+    expect(seen.settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(seen.settled).toBe(true);
+    expect(await pass).toEqual({ quarantined: ['sol/agy'], readmitted: [] });
     expect(useCase.isQuarantined(AGY)).toBe(true);
     expect(useCase.isQuarantined(OPENCODE)).toBe(false);
     expect(journal[0]?.detail).toBe('pair=sol/agy change=quarantined check=timeout');
@@ -137,9 +155,13 @@ describe('PreflightRunnerPairsUseCase first admission after a restart (C4)', () 
       attentionProjectId: () => hang,
       timeoutMs: 25,
     });
-    const started = Date.now();
-    expect(await useCase.isQuarantinedForAdmission(AGY, T1)).toBe(true);
-    expect(Date.now() - started).toBeLessThan(500);
+    vi.useFakeTimers();
+    const admission = useCase.isQuarantinedForAdmission(AGY, T1);
+    const seen = watch(admission);
+    // The probe has answered at once, so no time has to pass.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(seen.settled).toBe(true);
+    expect(await admission).toBe(true);
   });
 });
 

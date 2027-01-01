@@ -3040,14 +3040,26 @@ describe('RunConductorPassUseCase orphan capacity reservations (ORR1)', () => {
     for (const [name, answer, deadlineMs] of outcomes) {
       const fx = stores();
       const reap = vi.fn(answer);
-      const started = Date.now();
-      const result = await passOver(fx, { reapOrphanReservations: reap as never }, deadlineMs === undefined ? {} : { orphanReservationsDeadlineMs: deadlineMs }).runPass({
-        holderId: HOLDER,
-        nowIso: NOW,
-      });
-      expect(result, name).toMatchObject({ outcome: 'completed', halted: false });
+      let settled = false;
+      vi.useFakeTimers();
+      try {
+        const passing = passOver(fx, { reapOrphanReservations: reap as never }, deadlineMs === undefined ? {} : { orphanReservationsDeadlineMs: deadlineMs })
+          .runPass({ holderId: HOLDER, nowIso: NOW })
+          .finally(() => {
+            settled = true;
+          });
+        if (deadlineMs !== undefined) {
+          await vi.advanceTimersByTimeAsync(deadlineMs - 1);
+          expect(settled, name).toBe(false);
+        }
+        // An answer needs no time to pass, a missing one only the deadline.
+        await vi.advanceTimersByTimeAsync(deadlineMs === undefined ? 0 : 1);
+        expect(settled, name).toBe(true);
+        expect(await passing, name).toMatchObject({ outcome: 'completed', halted: false });
+      } finally {
+        vi.useRealTimers();
+      }
       expect(reap, name).toHaveBeenCalledTimes(1);
-      expect(Date.now() - started, name).toBeLessThan(2_000);
     }
     // A port that throws before it returns a promise is swallowed the same way.
     const synchronous = vi.fn(() => {
