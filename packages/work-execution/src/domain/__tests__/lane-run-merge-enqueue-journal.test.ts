@@ -7,7 +7,12 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { readLaneRunJournalEntry, laneRunJournalPendingIntent, laneRunJournalState } from '../lane-run-journal.js';
+import {
+  prepareLaneRunJournalAppend,
+  readLaneRunJournalEntry,
+  laneRunJournalPendingIntent,
+  laneRunJournalState,
+} from '../lane-run-journal.js';
 import type { LaneRunJournalEntryRecord } from '../lane-run-journal.js';
 import { laneRunMergeEnqueueFact } from '../lane-run-step-facts.js';
 import { laneRunMergeEnqueueKey, parseLaneRunKey } from '../lane-run-keys.js';
@@ -129,5 +134,95 @@ describe('laneRunMergeEnqueueFact', () => {
     expect(laneRunMergeEnqueueFact([], RUN_ID, 0, null)).toBe('none');
     expect(laneRunMergeEnqueueFact([result('completed', 'merged', null)], RUN_ID, 0, 'xyz')).toBe('none');
     expect(laneRunMergeEnqueueFact([result('completed', 'merged', null)], 'run-other', 0, HEAD12)).toBe('none');
+  });
+});
+
+const NOW = '2026-11-01T10:00:00.000Z';
+const FIRST_MINTED = '01JB0000000000000000000051';
+const SECOND_MINTED = '01JB0000000000000000000052';
+
+function must(built: { readonly ok: boolean }): { readonly ok: true; readonly key: string } {
+  expect(built.ok).toBe(true);
+  return built as { readonly ok: true; readonly key: string };
+}
+
+function rawEntry(
+  entryId: string,
+  kind: 'conduct' | 'intent' | 'result',
+  key: string | null,
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    version: 1, entryId, kind, key, runId: RUN_ID, recordedAtIso: NOW,
+    mode: null, expectedRevision: null, mintedId: null, outcome: null, reasonCode: null,
+    detail: null, grantId: null, state: null,
+    ...overrides,
+  };
+}
+
+/** Append each raw entry through the journal rules, so the fixture proves the entries are valid. */
+function appendAll(raws: readonly Record<string, unknown>[]): LaneRunJournalEntryRecord[] {
+  const entries: LaneRunJournalEntryRecord[] = [];
+  for (const raw of raws) {
+    const decided = prepareLaneRunJournalAppend(entries, raw);
+    expect(decided.ok, JSON.stringify(decided)).toBe(true);
+    if (!decided.ok) {
+      throw new Error('fixture entry must append');
+    }
+    entries.push(decided.entry);
+  }
+  return entries;
+}
+
+describe('a repeated merge hand-off of the same head', () => {
+  const first = must(laneRunMergeEnqueueKey(RUN_ID, 0, HEAD12));
+  const second = must(laneRunMergeEnqueueKey(RUN_ID, 0, HEAD12, 1));
+  const firstIntent = rawEntry('01JB0000000000000000000061', 'intent', first.key, { mintedId: FIRST_MINTED });
+  const firstResult = rawEntry('01JB0000000000000000000062', 'result', first.key, {
+    outcome: 'completed', reasonCode: 'merge-dropped', detail: 'checks',
+  });
+  const secondIntent = rawEntry('01JB0000000000000000000063', 'intent', second.key, { mintedId: SECOND_MINTED });
+
+  it('reads the last hand-off of a head and not an earlier result', () => {
+    expect(laneRunMergeEnqueueFact(appendAll([firstIntent, firstResult]), RUN_ID, 0, HEAD12)).toBe('dropped-fixable');
+    expect(laneRunMergeEnqueueFact(appendAll([firstIntent, firstResult, secondIntent]), RUN_ID, 0, HEAD12)).toBe('none');
+    for (const [outcome, reasonCode, detail, expected] of [
+      ['completed', 'merged', null, 'merged'],
+      ['completed', 'merge-held', 'veto-hold', 'held'],
+      ['completed', 'merge-dropped', 'conflict', 'dropped-fixable'],
+      ['refused', 'merge-enqueue-refused', 'invalid-head', 'stuck'],
+      ['overtaken', 'merge-overtaken', null, 'none'],
+      ['ambiguous', 'forge-ambiguous', null, 'none'],
+    ] as const) {
+      const entries = appendAll([
+        firstIntent, firstResult, secondIntent,
+        rawEntry('01JB0000000000000000000064', 'result', second.key, { outcome, reasonCode, detail }),
+      ]);
+      expect(laneRunMergeEnqueueFact(entries, RUN_ID, 0, HEAD12)).toBe(expected);
+      // A result of another round, head or run is ignored.
+      expect(laneRunMergeEnqueueFact(entries, RUN_ID, 1, HEAD12)).toBe('none');
+      expect(laneRunMergeEnqueueFact(entries, RUN_ID, 0, 'bbbbbbbbbbbb')).toBe('none');
+      expect(laneRunMergeEnqueueFact(entries, 'run-01JB0000000000000000000001', 0, HEAD12)).toBe('none');
+    }
+  });
+
+  it('an open repeated hand-off is the pending step of the run', () => {
+    const raws = [
+      rawEntry('01JB0000000000000000000060', 'conduct', null, { state: 'merging' }),
+      firstIntent, firstResult, secondIntent,
+    ];
+    const open = appendAll(raws);
+    expect(laneRunJournalPendingIntent(open, RUN_ID)).toEqual({
+      key: second.key, step: 'merge-enqueue', reconciliation: 'unread',
+    });
+    expect(laneRunJournalState(open, RUN_ID)).toBe('merging');
+    const closed = appendAll([
+      ...raws,
+      rawEntry('01JB0000000000000000000065', 'result', second.key, {
+        outcome: 'completed', reasonCode: 'merge-held', detail: 'veto-hold',
+      }),
+    ]);
+    expect(laneRunJournalPendingIntent(closed, RUN_ID)).toBeNull();
+    expect(laneRunMergeEnqueueFact(closed, RUN_ID, 0, HEAD12)).toBe('held');
   });
 });
