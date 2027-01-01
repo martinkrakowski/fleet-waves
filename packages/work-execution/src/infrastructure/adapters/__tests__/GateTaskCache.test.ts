@@ -3,7 +3,7 @@
 // worktree of a clone shares. The real turbo runs in a temporary repository
 // with a linked worktree; the probe is the real script on the real host.
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -184,6 +184,51 @@ describe('the task cache of a gate worktree', () => {
     } finally {
       rmSync(fixture, { recursive: true, force: true });
     }
+  });
+
+  it('does not use a cache root replaced by a link after the probe', () => {
+    const fixture = mkdtempSync(path.join(tmpdir(), 'gate-cache-replaced-'));
+    try {
+      const cacheRoot = path.join(fixture, 'cache-root');
+      const originalRoot = path.join(fixture, 'cache-root-before');
+      const shared = path.join(fixture, 'shared');
+      const home = path.join(fixture, 'home');
+      mkdirSync(cacheRoot);
+      mkdirSync(shared);
+      mkdirSync(home);
+      const probe = execFileSync(
+        'sh',
+        ['-c', GATE_TASK_CACHE_PROBE_SCRIPT, 'fleet-gate-cache-probe', cacheRoot, '/lanes'],
+        { encoding: 'utf8', env: { PATH: process.env['PATH'] ?? '', HOME: home } },
+      );
+      const facts = parseCacheProbeFacts(probe, ['/lanes']);
+      expect(cacheRootRefusal(cacheRoot, facts)).toBeNull();
+
+      // The root was plain when it was probed, but a link replaces it before
+      // the command starts. The command must not create or use a folder below
+      // the link's target.
+      renameSync(cacheRoot, originalRoot);
+      symlinkSync(shared, cacheRoot);
+      const cacheDir = path.join(cacheRoot, 'w1');
+      const environment = execFileSync(
+        'sh',
+        ['-c', GATE_TASK_CACHE_SCRIPT, 'fleet-gate-cache', cacheDir, '/usr/bin/env'],
+        { encoding: 'utf8', env: { PATH: process.env['PATH'] ?? '', HOME: home } },
+      );
+      const variables = environment.split('\n');
+      expect(variables).not.toContain('TURBO_CACHE_DIR=' + cacheDir);
+      expect(variables).toContain('TURBO_CACHE=local:,remote:');
+      expect(existsSync(path.join(shared, 'w1'))).toBe(false);
+    } finally {
+      rmSync(fixture, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a probe path with a control character', () => {
+    const hostile = '/home/dev/cache\n/home/dev' + '\r' + '\n/home/dev/.local/state\n/lanes\n';
+    const facts = parseCacheProbeFacts(hostile, ['/lanes']);
+    expect(facts).toBeNull();
+    expect(cacheRootRefusal('/home/dev/cache', facts)).toBe('folders-unknown');
   });
 
   it('uses no cache when the folders cannot be read', () => {

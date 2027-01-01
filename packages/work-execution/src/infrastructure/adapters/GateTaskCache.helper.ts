@@ -54,6 +54,15 @@ const MAX_CACHE_ROOT_LENGTH = 4096;
 /** The folder name of a worktree that may be used as a cache folder. */
 const CACHE_FOLDER_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
+/** Whether a path carries a C0 or DEL control character. */
+function hasControlCharacter(value: string): boolean {
+  for (const character of value) {
+    const code = character.codePointAt(0) ?? 0;
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
 /**
  * Whether the written cache root is a plain absolute folder path: not `/`,
  * with no empty, `.` or `..` segment, no trailing slash, no control character
@@ -62,10 +71,7 @@ const CACHE_FOLDER_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 export function isCleanCacheRoot(value: string): boolean {
   if (value.length === 0 || value.length > MAX_CACHE_ROOT_LENGTH) return false;
   if (!value.startsWith('/') || value.endsWith('/')) return false;
-  for (const character of value) {
-    const code = character.codePointAt(0) ?? 0;
-    if (code < 0x20 || code === 0x7f) return false;
-  }
+  if (hasControlCharacter(value)) return false;
   return value
     .slice(1)
     .split('/')
@@ -134,13 +140,20 @@ export function isTurboCacheCommand(commandArgv: readonly string[]): boolean {
 /**
  * The fixed script a turbo command runs under: it makes the one folder of this
  * worktree when it is absent and points turbo at it, or turns the cache off
- * when that folder cannot be used. The exit code is the one of the command.
+ * when that folder cannot be used. The cache root and the folder are resolved
+ * again before use, so a link that replaces the root after the probe cannot
+ * redirect turbo to another cache. The exit code is the one of the command.
  */
 export const GATE_TASK_CACHE_SCRIPT = [
-  'd="$1"; shift',
-  'if [ ! -d "$d" ]; then mkdir -m 700 "$d" 2>/dev/null || :; fi',
-  'if [ -d "$d" ] && [ ! -L "$d" ] && [ -w "$d" ]; then',
-  '  export TURBO_CACHE_DIR="$d"',
+  'd="$1"; r="${d%/*}"; shift',
+  'plain() { p=$(realpath -e -- "$1" 2>/dev/null) || return 1; [ "$p" = "$1" ] && [ -d "$1" ] && [ ! -L "$1" ] && [ -w "$1" ]; }',
+  'if plain "$r"; then',
+  '  if [ ! -d "$d" ]; then mkdir -m 700 "$d" 2>/dev/null || :; fi',
+  '  if plain "$d"; then',
+  '    export TURBO_CACHE_DIR="$d"',
+  '  else',
+  '    export TURBO_CACHE=local:,remote:',
+  '  fi',
   'else',
   '  export TURBO_CACHE=local:,remote:',
   'fi',
@@ -205,14 +218,20 @@ export const GATE_TASK_CACHE_PROBE_SCRIPT = [
   'for f in "$@"; do p "$f"; done',
 ].join('\n');
 
+/** Whether one probe line is an absolute path without a control character. */
+function isPlainProbePath(value: string): boolean {
+  return value.startsWith('/') && !hasControlCharacter(value);
+}
+
 /**
  * The answer of the probe in the text the host printed, or null when the text
  * cannot be used. The text is parsed, never interpreted: more than 64 KiB of
  * it is refused before it is split, a count of lines other than the one the
  * probe prints is refused, and a line that is neither `-` nor an absolute path
- * is refused. A `-` is read for the root (a root that is not a plain folder)
- * but never for a folder. Nothing here throws. `written` names the folders the
- * probe was given, in the order they follow the home and state folders.
+ * without a control character is refused. A `-` is read for the root (a root
+ * that is not a plain folder) but never for a folder. Nothing here throws.
+ * `written` names the folders the probe was given, in the order they follow
+ * the home and state folders.
  */
 export function parseCacheProbeFacts(
   stdout: string,
@@ -223,10 +242,10 @@ export function parseCacheProbeFacts(
   if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
   if (lines.length !== written.length + 3) return null;
   const first = lines[0] ?? '';
-  if (first !== '-' && !first.startsWith('/')) return null;
+  if (first !== '-' && !isPlainProbePath(first)) return null;
   const folders: CacheRootFolderFact[] = [];
   for (const [index, line] of lines.slice(1).entries()) {
-    if (!line.startsWith('/')) return null;
+    if (!isPlainProbePath(line)) return null;
     folders.push({ written: index < 2 ? null : written[index - 2] ?? null, resolved: line });
   }
   return { root: first === '-' ? null : first, folders };
