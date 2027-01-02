@@ -134,8 +134,8 @@ describe('classifyGhRefusal', () => {
   });
 
   it('a quote that does not end on its line hides nothing behind it', () => {
-    expect(classifyGhRefusal('warning: odd " sign\nHTTP 403: Must have admin rights to Repository.\n"', '')).toBe('permission');
-    expect(classifyGhRefusal('warning: odd " sign\nX Pull request org/repo#1 is not mergeable: the merge commit cannot be cleanly created.\n"', '')).toBe('conflict');
+    expect(classifyGhRefusal('warning: odd " sign\nHTTP 403: Must have admin rights to Repository.\n"rate limit"', '')).toBe('permission');
+    expect(classifyGhRefusal('warning: odd " sign\nX Pull request org/repo#1 is not mergeable: the merge commit cannot be cleanly created.\n"permission denied"', '')).toBe('conflict');
   });
 
   it.each(FIXTURES)('classifies stderr %j as %s', (stderr, kind) => {
