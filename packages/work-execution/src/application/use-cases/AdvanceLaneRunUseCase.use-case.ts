@@ -390,6 +390,11 @@ export interface AdvanceLaneRunDependencies {
    */
   readonly failingTestsOnBase?: FailingTestsOnBasePort;
   /**
+   * When it is present, a run that is about to be accepted and conflicts with `main` only in generated lists is
+   * replayed onto `main` once per round and is checked and reviewed again; absent means off.
+   */
+  readonly listConflictUpdate?: Pick<WorkspacePort, 'readMainConflict' | 'refreshFromMain'>;
+  /**
    * When it is present, the brief of a fix round that a CI failure opened names the merged tree the checks ran on;
    * absent means off. The brief only gains a section: no tree, head or base changes.
    */
