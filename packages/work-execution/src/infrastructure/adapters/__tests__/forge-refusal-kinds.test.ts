@@ -76,6 +76,34 @@ const FIXTURES: ReadonlyArray<readonly [string, string]> = [
 ];
 
 describe('classifyGhRefusal', () => {
+  it.each([
+    [
+      'Post "https://api.github.com/graphql": dial tcp 192.0.2.1:443: connect: permission denied',
+      'Resource not accessible by integration (mergePullRequest)',
+      'permission',
+    ],
+    [
+      'error connecting to api.github.com\ncheck your internet connection: permission denied',
+      'check your internet connection: permission denied',
+      'permission',
+    ],
+    [
+      'HTTP 502: Required status check could not be read (https://api.github.com/graphql)',
+      'Required status check could not be read (https://api.github.com/graphql)',
+      'protection',
+    ],
+    [
+      'HTTP 503: merge conflict state is not available (https://api.github.com/graphql)',
+      'merge conflict state is not available (https://api.github.com/graphql)',
+      'conflict',
+    ],
+  ] as const)('knows nothing from a call that the forge did not answer: %j', (stderr, withoutUnreached, maskedKind) => {
+    expect(classifyGhRefusal(stderr, '')).toBe('other');
+    expect(classifyGhRefusal('', stderr)).toBe('other');
+    // The same kind-bearing text is named when the call did reach the forge.
+    expect(classifyGhRefusal(withoutUnreached, '')).toBe(maskedKind);
+  });
+
   it.each(FIXTURES)('classifies stderr %j as %s', (stderr, kind) => {
     expect(classifyGhRefusal(stderr, '')).toBe(kind);
   });

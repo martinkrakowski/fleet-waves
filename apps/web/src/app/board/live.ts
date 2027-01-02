@@ -33,6 +33,25 @@ const WORK_BOARD_KEYS = [
   "columns",
   "ownerItems",
 ] as const;
+/** The sources that the API answers with one reading each, also when it did not read them; the forge has one for each repository. */
+const ALWAYS_ANSWERED = [
+  "plans",
+  "work-orders",
+  "attempts",
+  "runs",
+  "declarations",
+  "pr-links",
+  "link-conflicts",
+  "merge-records",
+  "owner-items",
+  "questions",
+  "attention",
+  "review-evidence",
+  "reservations",
+  "project-profiles",
+  "brief-reads",
+  "installation",
+] as const;
 const SOURCE_KEYS = [
   "source",
   "repository",
@@ -490,6 +509,22 @@ function readOwnerItems(raw: unknown): BoardOwnerEntryView[] | null {
   return entries;
 }
 
+/** One unread reading for each source that the answer leaves out. */
+function missingSources(
+  sources: readonly BoardSourceReading[],
+): BoardSourceReading[] {
+  const answered = new Set(sources.map(({ source }) => source));
+  return ALWAYS_ANSWERED.filter((source) => !answered.has(source)).map(
+    (source) => ({
+      source,
+      repository: null,
+      readAtIso: null,
+      status: "not-read",
+      reason: "unavailable",
+    }),
+  );
+}
+
 function readBoard(raw: unknown): BoardViewData | null {
   const board = snapshotPlainRecord(raw, WORK_BOARD_KEYS);
   if (board === null) return null;
@@ -520,11 +555,12 @@ function readBoard(raw: unknown): BoardViewData | null {
     if (Object.hasOwn(lanesByKey, lane.key)) return null;
     lanesByKey[lane.key] = lane;
   }
+  const missing = missingSources(sources);
   return {
     readAtIso: board.readAtIso,
     doneCutoffIso: board.doneCutoffIso,
-    complete: board.complete,
-    sources,
+    complete: board.complete && missing.length === 0,
+    sources: [...sources, ...missing],
     lanes,
     lanesByKey,
     columns,
