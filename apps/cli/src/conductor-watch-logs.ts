@@ -287,7 +287,7 @@ export class ConductorWatchLogs {
     const runs: SyncWatchLogsRun[] = [];
     let missing = 0;
     let failed = 0;
-    for (const runId of [...this.answered.keys()]) if (!runIds.includes(runId)) this.answered.delete(runId);
+    this.forgetAbsent(runIds);
     for (const runId of runIds) {
       const run = this.answered.get(runId) ?? (await this.readRun(runId, step));
       if (!this.steps.isCurrent(step)) break;
@@ -298,6 +298,12 @@ export class ConductorWatchLogs {
       if (missing + failed > 0 && !this.steps.leavesOut) break;
     }
     return { runs, missing, failed };
+  }
+
+  private forgetAbsent(runIds: readonly string[]): void {
+    for (const runId of this.answered.keys()) {
+      if (!runIds.includes(runId)) this.answered.delete(runId);
+    }
   }
   private async readRun(runId: string, step: number): Promise<ReadRunResult> {
     if (this.steps.isReading(runId)) return 'missing';
