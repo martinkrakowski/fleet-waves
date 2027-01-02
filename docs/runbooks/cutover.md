@@ -90,14 +90,14 @@ A window that passes the evidence gate then runs the last closed gate, `countUnr
 - answers `unknown` / `unrecorded-lanes-unknown` when lane coverage cannot be read: zero active project profiles (a missing `project-profiles.json` reads as empty and never passes 0/0), an unreadable `project-profiles.json`, `lane-runs.json`, `attempts.json`, `conductor-halt.json` or `conductor-driver-lease.json`, a clone whose host is absent from the installation (`unknown-worktree-read`), a failed worktree listing (`unknown-worktree-read`), or a failed runner read or unavailable runner (`unknown-runner-state`).
 - never refuses on `unproven-lane-records`: an unproven record is listed in `relaunch inventory` output and counted there, but it does not block the switch.
 
-The gate reads only read-only store instances, so a corrupt store file is answered `unreadable` and never quarantined, and a refused or `unknown` switch writes no `cutover.json` and no `cutover-journal.json`. When every gate passes, the switch appends its intent, sets the train pause, saves the `switched` record and appends its result — a real `switched` record is reachable.
+The gate reads only read-only store instances, so a corrupt store file is answered `unreadable` and never quarantined. A switch that one of these gates refuses, or answers `unknown`, writes nothing itself; what an earlier try has written stays. Once every gate has passed, the switch appends its intent, writes the stop mark of the shell train, waits for its answer, saves the `switched` record and appends its result. `shell-not-stopped` comes after the intent and the mark: the journal then holds the intent, and the shell train stays stopped. Repeat the same command, or give up with `cutover release-shell`.
 
 ### Operator sequence and shadow-park handling
 
 The switch runs while the daemon is paused, and the flip happens after it:
 
 1. `fleet-v2 daemon pause`
-2. `fleet-v2 cutover switch --expected-revision <n> --operation-id <id> --relaunch-plan-digest <64 hex>`
+2. `fleet-v2 cutover switch --expected-revision <n> --operation-id <id> --relaunch-plan-digest <64 hex>`. The first call normally answers `shell-not-stopped`; repeat the same command after a minute until it answers `completed`. Never go on to step 3 before that.
 3. Set `shadow: false, unattended: true` in the installation policy (the flip).
 4. `fleet-v2 daemon resume`
 
@@ -106,7 +106,7 @@ Two orderings are never acceptable:
 - Never flip before the switch: repositories already marked live when the switch runs are not shadow parks, so their parked entries are not released by the switch and are stranded parked.
 - Never resume before the flip: a resumed shadow daemon re-parks released entries silently, and a stored `switched` record cannot switch again (`not-shadow`), so the parks would never be released by a switch.
 
-Rollback is the reverse: `fleet-v2 daemon pause`, then set `unattended: false, shadow: true` (back to shadow).
+Rollback is the reverse: 1. `fleet-v2 daemon pause`; 2. `fleet-v2 cutover rollback --expected-revision <n> --operation-id <id>`, repeated until it answers `completed`, because only then the shell train merges again; 3. set `unattended: false, shadow: true` (back to shadow); 4. `fleet-v2 daemon resume`. Each other answer is explained under `Who merges, and the way out`.
 
 During `cutover switch` itself, the shadow parks are handled as follows:
 
@@ -144,11 +144,73 @@ Checks the operator can run today, each of which is not itself a completed switc
 - `hosts daemon install --scheduler systemd` without `--apply` — it prints `would-write` and the enable and linger lines, and does not run them.
 - `relaunch inventory` and `relaunch plan` change no lane, `relaunch apply` without `--apply` is a dry run, see `relaunch.md`.
 
+## Who merges, and the way out
+
+Two trains can merge: the shell train (the old scripts) and the platform (`fleet-v2-daemon`). Never both. The cutover record says whose turn it is. The stop mark, the file `merge-owner` in the folder of the shell train (`daemon.shadow.legacyStateDir` in the installation file), holds the shell train, and `merge-owner.ack` is its answer.
+
+### Nothing merges: what to do
+
+Run the commands on the host of the daemon, with the same state folder (`--state-dir` or `FLEET_STATE_DIR`) as the daemon. Each command may be repeated. Exit code 0 with `completed` is done; any other answer is in the table below.
+
+1. `fleet-v2 cutover status`. Write down `state`, `revision`, `daemonPause` and `trainPause`. When it answers `unknown`, look up its reason in the table.
+2. `trainPause` is `paused`: somebody has stopped everything on purpose, or a switch of an older build was cut short. Read the row `kill-all-pause-set` before you go on.
+3. `state` is `switched`: the platform merges, but not while `daemonPause` is `paused`. When nobody paused it on purpose and the policy says `shadow: false`, `fleet-v2 daemon resume` is enough. To give merging back to the shell train, run `fleet-v2 cutover rollback --expected-revision <revision> --operation-id <id>`. The id is any new name, such as `rollback-1`; use the same one when you repeat the command.
+4. `state` is `shadow` or `rolled-back`: the shell train should merge. When it does not, run `fleet-v2 daemon pause`, then `fleet-v2 cutover release-shell --expected-revision <revision>`.
+5. `state` is `retired`: the platform merges, with the same two checks as for `switched`, and there is no way back by command while the stop mark is in order. Look for the fault in the platform (`fleet-v2 daemon status`).
+
+After `completed` the shell train merges at its next tick. The daemon stays paused. Before `fleet-v2 daemon resume` set the policy back to `unattended: false, shadow: true`.
+
+### What an answer means
+
+| Answer | Command | What to do |
+| --- | --- | --- |
+| `daemon-not-paused` | switch, `release-shell` | `fleet-v2 daemon pause`, then the same command. |
+| `shell-not-stopped` | switch | The shell train has not answered yet. Repeat the same command after a minute, or give up with `release-shell`. Until then the shell train stays stopped. |
+| `platform-not-stopped` | rollback, `release-shell` | A merge of the platform still runs or may still finish. Repeat the same command every minute; it can take ten minutes. |
+| `platform-state-unreadable` | rollback, `release-shell` | The merge policy (the installation file) or a lease file under `daemon/leases/merge` in the state folder cannot be read. The same answer comes when a lease file is missing and the run journal `run-journal.json` cannot be read. `fleet-v2 state check` names the damaged file. Put a lease file right as under `A file that stays unreadable`, with the wait named there. Put the run journal back from a backup. Only when there is none: stop the conductor too, because it writes this file, do steps 1 to 3 there, then move the run journal out of the state folder; the history of all lanes is then gone from the state. Then the same command. |
+| `kill-all-pause-set` | rollback, `release-shell` | Somebody has stopped everything with `fleet-v2 killall`. Find out why first. Nobody merges until the pause is lifted. 1. When lanes have to stay stopped: `fleet-v2 conductor halt`. 2. `fleet-v2 killall --lift`. It clears the kill-all pause and the kill-all halt, never the conductor halt of step 1. 3. The same command again. |
+| `train-pause-unreadable` | status, switch, rollback, `release-shell` | `killall-train-pause.json` in the state folder cannot be read. Put it right, then the same command. |
+| `revision-conflict` | all | The revision is not the stored one. Take it from `cutover status`. When it was right, the answer file of the shell train was damaged, or the stop mark is far ahead: repeat the same `release-shell` after the next tick of the shell train. |
+| `intent-digest-mismatch` | switch, rollback | The operation id is not the one of the first try. Use that one. When it is lost: `release-shell` with the revision that `cutover status` shows. |
+| `not-switched` | rollback, retire | There is no switch to end at this revision. After a rollback that was cut short, or when the shell train does not merge: step 4 above. |
+| `not-shadow` | switch | The switch is saved already. Go on at step 3 above. A repeated switch with its first revision answers `revision-conflict` in the same case. |
+| `shadow-evidence-absent`, `shadow-criteria-failed`, `unrecorded-lanes`, `conductor-driver-live` or another reason of a gate | switch | On the first try nothing was changed. After a `shell-not-stopped` the shell train stays stopped: put the reason right and repeat the same command, or give up with `release-shell` and the revision that `cutover status` shows. |
+| `platform-merges` | `release-shell` | The cutover is retired and complete; the platform merges. Nothing is changed. |
+| `shell-stop-mixed` | rollback, retire | The switch was made by a build without the stop mark. Run `release-shell`. |
+| `shell-stop-mixed` | switch | A kill-all pause was set since the first try. Lift it as under `kill-all-pause-set`, then the same command. |
+| `shell-stop-not-bound` | rollback, retire, `release-shell` | This build does not know the stop mark. Use the build that began the move. |
+| `shell-stop-write-failed`, `shell-stop-unreadable` | switch, rollback, `release-shell` | The folder of the shell train is not set (`daemon.shadow.legacyStateDir`) or cannot be written or read. Put it right, then the same command. |
+| `cutover-record-unreadable` | all | See `A file that stays unreadable`. Nothing was changed. |
+| `cutover-record-unknown-version` | status, switch, rollback, retire | A newer build wrote the record. Use that build. Without it: do steps 1 to 3 under `A file that stays unreadable` (stop the timer, see that the last run has ended, wait ten minutes), then `fleet-v2 daemon pause`, then `release-shell`, then start the timer again. Without the wait both trains could merge. `cutover status` shows no revision then; any whole number from 0 works, such as `--expected-revision 0`. |
+| `journal-unreadable`, `journal-append-failed` | switch, rollback, retire | `cutover-journal.json` cannot be read or written. `release-shell` does not need it: use that to give merging back. |
+| another answer that ends in `-unreadable` or `-write-failed` | all | The disk is full or a file is damaged. `fleet-v2 state check` names the file. Put it right, then the same command. |
+
+`release-shell` gives merging back from every state but two: a retire that is complete (`platform-merges`) and a record that cannot be read (`cutover-record-unreadable`).
+
+A `completed` answer of `release-shell` with a `nextStep` says that a kill-all pause was set, or became unreadable, during the command. The shell train merges all the same, because it does not read that pause.
+
+### A file that stays unreadable
+
+1. Stop the timer of the daemon: `systemctl --user stop fleet-v2-daemon.timer`. Start no `daemon tick` by hand.
+2. See when the last run ended: `systemctl --user show fleet-v2-daemon.service -p ActiveState -p InactiveEnterTimestamp`. While `ActiveState` is `activating`, a run is active: ask again.
+3. Wait until ten minutes have passed since `InactiveEnterTimestamp`; when it is empty, ten minutes from now. A merge that the last run sent may take effect that long, and without its lease file a command sees it only in the run journal. Too short a wait can let both trains merge.
+4. Put the file back from a backup. Without one, move it out of the state folder; do not delete it.
+5. For the record `cutover.json`: `fleet-v2 daemon pause`, then `fleet-v2 cutover release-shell --expected-revision <n>`. After moving it away `<n>` is 0; after putting it back it is the revision that `cutover status` shows. For any other file: the command that was refused.
+6. `systemctl --user start fleet-v2-daemon.timer`.
+
+### Before you change something
+
+- Before the state folder or the folder of the shell train is restored from a backup, stop the timer of the daemon and the timer of the shell train, and wait as in steps 2 and 3 above: the backup does not hold the lease of the last run. Afterwards run `daemon pause` and `release-shell`, then start both timers.
+- Set `daemon.shadow.legacyStateDir` before the switch and keep it. Without it a rollback saves the record and then stays at `shell-stop-write-failed`.
+- Finish a switch, or run `release-shell`, before an older build or a new version of the shell train is installed.
+- Keep the folder of the shell train with `merge-owner` and `merge-owner.ack` after a retire: the platform merges only while both are there.
+- An entry `ambiguous` with the code `shell-stop-bound` in `cutover-journal.json` is no error: a switch begun without the stop mark went on with it.
+
 ## Rollback
 
 The rollback window is 14 days (`CUTOVER_ROLLBACK_WINDOW_DAYS`).
 
-`fleet-v2 cutover rollback --expected-revision <n> --operation-id <id>` exists, with optional `--now-iso` and `--deadline-iso`. It pauses the daemon and lifts only a train pause the cutover itself set, and it requires a stored `switched` record. A record that was never switched is refused `not-switched` (exit 1). `cutover switch` is mounted and, with `countUnrecordedLanes` wired (CO30c), can write `switched` when the evidence gate, the lanes gate, the daemon-status gate, the daemon-pause gate and the train-pause gate all pass. An unreadable store is `unknown` (exit 1), not success.
+`fleet-v2 cutover rollback --expected-revision <n> --operation-id <id>` exists, with optional `--now-iso` and `--deadline-iso`. It pauses the daemon, requires a stored `switched` record, saves the `rolled-back` record, waits until no merge pass of the platform can still write, and then lifts the stop mark of the shell train; neither sets nor lifts a kill-all pause. A record that was never switched is refused `not-switched` (exit 1). `cutover switch` is mounted and, with `countUnrecordedLanes` wired (CO30c), can write `switched` when the evidence gate, the lanes gate, the daemon-status gate, the daemon-pause gate and the train-pause gate all pass. An unreadable store is `unknown` (exit 1), not success.
 
 `fleet-v2 daemon pause` exists as its own command.
 
@@ -156,7 +218,7 @@ The rollback window is 14 days (`CUTOVER_ROLLBACK_WINDOW_DAYS`).
 
 ## Retirement
 
-`cutover retire` is mounted. It requires `--expected-revision` and `--operation-id`, with optional `--now-iso` and `--deadline-iso`. A bare `cutover retire` exits 2. With no stored `switched` record it refuses `not-switched` (exit 1) and writes no journal. After the 14-day rollback window it saves `retired` and lifts a train pause the cutover itself set.
+`cutover retire` is mounted. It requires `--expected-revision` and `--operation-id`, with optional `--now-iso` and `--deadline-iso`. A bare `cutover retire` exits 2. With no stored `switched` record it refuses `not-switched` (exit 1) and writes no journal. After the 14-day rollback window it saves `retired`; it lifts no stop mark, and neither sets nor lifts a kill-all pause.
 
 S13 (every §1 cutover-plan ledger row has an evidence link / `verified`) moved from the shadow switch window to this retirement gate per owner decision 2026-11-18, and is implemented (BL14b): `cutover switch` reads S1–S12 only, and `cutover retire` now demands the §1 cutover-plan retirement ledger at `<stateDir>/cutover-retirement-ledger.json` before it writes anything. The ledger is read only (no lock, no quarantine; a symlink or an over-large file is refused) and must record one row per script in the §1 inventory of `docs/planning/2026-11-03_cutover-plan.md`, each row `{ script, verified, evidenceLink }` with `verified` true and a non-empty `evidenceLink`. Fail-closed codes (all exit 1, no writes, no path echo):
 

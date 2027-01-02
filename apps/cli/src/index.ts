@@ -1344,7 +1344,9 @@ Commands:
   cutover shadow report --repository owner/repo --legacy-state-dir <path>
   cutover shadow record-day --repository owner/repo --legacy-state-dir <path> [--day YYYY-MM-DD]
   cutover shadow attest --fact <id> --note <text> --expected-revision <n> --operation-id <id> --authority <label> [--evidence <text>] [--deadline-iso <iso>]
+  cutover rollback --expected-revision <n> --operation-id <id> [--now-iso <iso>] [--deadline-iso <iso>]
   cutover switch --expected-revision <n> --operation-id <id> --relaunch-plan-digest <64 hex> [--now-iso <iso>] [--deadline-iso <iso>]
+  cutover release-shell --expected-revision <n> [--now-iso <iso>] [--deadline-iso <iso>]
   cutover retire --expected-revision <n> --operation-id <id> [--now-iso <iso>] [--deadline-iso <iso>]
   scorecard append --run-id <id> [--now-iso <iso>]
   scorecard compare --split <date|iso> [--from <date|iso>] [--to <date|iso>] [--budget-ms <ms>]
