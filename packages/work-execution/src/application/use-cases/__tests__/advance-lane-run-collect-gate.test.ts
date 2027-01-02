@@ -3595,6 +3595,19 @@ describe('gate-infrastructure parks (AB-CB17B)', () => {
     }));
   });
 
+  it('parks without a fix round when the packages cannot be repaired, also after a command that passed', async () => {
+    const harness = await infraHarness([0]);
+    const reason = 'packages link out of the worktree again after an install';
+    const unrepaired = { ...gateResults([0, 127])[1]!, cause: 'environment-not-installed' as const, outputTail: reason };
+    harness.setGateAnswer({ verdict: 'failed', reason: 'gate failed', results: [...gateResults([0]), unrepaired] });
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'gate-infrastructure', qualifier: null });
+    const record = await harness.runRepo.get(RUN_ID);
+    expect(record?.round).toBe(0);
+    expect(record?.cursors.fix).toBeNull();
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(entries.find((entry) => entry.reasonCode === 'gate-failed')?.gateFailure).toMatchObject({ outputTail: reason });
+  });
+
   it('test 23a: a transparent Proxy around a 127 command element keeps the ordinary gate-failed path', async () => {
     const trapReads: string[] = [];
     const proxied = new Proxy(gateResults([127])[0], {

@@ -314,6 +314,14 @@ describe('persistent environment-not-installed classification (CB1b)', () => {
     }
   });
 
+  it('a second refusal to repair the packages (exit 127) fails the gate with its reason', async () => {
+    const gate = new FakeGatePredicatePort([evaluated(envResult(127, TAIL)), evaluated(envResult(127, TAIL))]);
+    const useCase = new RequestAttemptAcceptanceUseCase(makeDeps({ gate }).deps);
+    expect(await useCase.evaluateAttemptGate(gateRequest())).toMatchObject({ verdict: 'unknown', congested: true });
+    const second = await useCase.evaluateAttemptGate(gateRequest(1));
+    expect(second).toMatchObject({ verdict: 'failed', results: [{}, {}, { verdict: 'fail', exitCode: 127, outputTail: TAIL }] });
+  });
+
   it('second consecutive environment-not-installed at same head fails gate and archives tail', async () => {
     const archive = new FakeArchive();
     const journal = new InMemoryJournal();
