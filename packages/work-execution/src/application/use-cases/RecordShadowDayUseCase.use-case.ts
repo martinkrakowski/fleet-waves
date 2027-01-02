@@ -566,18 +566,73 @@ function isShadowDroppedEntry(
   return entry.state === 'dropped' || hasBoundShadowResult(entry, journalEntries, ['would-drop']);
 }
 
+/**
+ * Whether the newest row of one key is a dropped row.
+ * One row: its own answer. More rows: only the rows at the latest `enqueuedAtIso` time answer.
+ * Returns null when the order cannot be told (an unreadable time among several rows, or same-latest rows that disagree).
+ */
+function newestRowDropped(
+  rows: readonly MergeQueueEntryRecord[],
+  journalEntries: readonly LaneRunJournalEntryRecord[],
+): boolean | null {
+  if (rows.length === 0) {
+    return false;
+  }
+  if (rows.length === 1) {
+    const [row] = rows;
+    if (row === undefined) {
+      return false;
+    }
+    return isShadowDroppedEntry(row, journalEntries);
+  }
+  let latestMs: number | null = null;
+  let latest: MergeQueueEntryRecord[] = [];
+  for (const row of rows) {
+    const ms = Date.parse(row.enqueuedAtIso);
+    if (Number.isNaN(ms)) {
+      return null;
+    }
+    if (latestMs === null || ms > latestMs) {
+      latestMs = ms;
+      latest = [row];
+      continue;
+    }
+    if (ms === latestMs) {
+      latest.push(row);
+    }
+  }
+  let answer: boolean | null = null;
+  for (const row of latest) {
+    const dropped = isShadowDroppedEntry(row, journalEntries);
+    if (answer === null) {
+      answer = dropped;
+      continue;
+    }
+    if (answer !== dropped) {
+      return null;
+    }
+  }
+  return answer;
+}
+
 /** The parked keys of the shell that the queue dropped and does not hold as live, each named once. */
 function parkedAndDroppedKeys(
   parkedKeys: readonly IntakeKey[],
   queueEntries: readonly MergeQueueEntryRecord[],
   journalEntries: readonly LaneRunJournalEntryRecord[],
-): readonly IntakeKey[] {
+): readonly IntakeKey[] | null {
   const named = new Map<string, IntakeKey>();
   for (const key of parkedKeys) {
     const matching = queueEntries.filter((entry) =>
       entry.pullRequest === key.pullRequest && entry.headOid === key.headOid && (entry.baseBranch ?? 'main') === key.base);
     if (matching.some((entry) => isShadowEffectivelyLive(entry, journalEntries))) continue;
-    if (matching.some((entry) => isShadowDroppedEntry(entry, journalEntries))) named.set(intakeKeyIdentity(key), key);
+    const dropped = newestRowDropped(matching, journalEntries);
+    if (dropped === null) {
+      return null;
+    }
+    if (dropped) {
+      named.set(intakeKeyIdentity(key), key);
+    }
   }
   return [...named.values()];
 }
@@ -2193,7 +2248,13 @@ export class RecordShadowDayUseCase implements RecordShadowDayPort {
       return { sample, chains };
     }
     // Without the journal a drop cannot be told from a later re-enqueue: name nothing.
-    const parkedAndDropped = journal.kind === 'ok' ? parkedAndDroppedKeys(parkedKeys, queueEntries, journalEntries) : [];
+    if (journal.kind !== 'ok') {
+      return { sample: { ...sample, parkedAndDropped: [] }, chains };
+    }
+    const parkedAndDropped = parkedAndDroppedKeys(parkedKeys, queueEntries, journalEntries);
+    if (parkedAndDropped === null) {
+      return { sample: { ...sample, complete: false, parkedAndDropped: [] }, chains };
+    }
     return { sample: { ...sample, parkedAndDropped }, chains };
   }
 
