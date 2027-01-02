@@ -12,7 +12,7 @@
  * 2 * RECEIPT_CARRY_MAX_CHAIN_LINKS - 1 evidence reads and one CI read.
  */
 
-import type { IsProxy } from '@fleet/shared';
+import { repositorySpellings, type IsProxy } from '@fleet/shared';
 
 import {
   adoptedCarryFactKindOf,
@@ -61,6 +61,8 @@ export interface AdoptedCarryResult {
   readonly carry: AdoptedCarryRecord | null;
   /** Whether the entry is an adopted one (a readable adoption record exists for it). */
   readonly adopted: boolean;
+  /** Whether every spelling of the repository answered `missing` for the adoption; false means not certain. */
+  readonly adoptionMissing: boolean;
 }
 
 export type PremergeCarryAnchor = { readonly baseBranch: string; readonly reviewedHeadOid: string; readonly reviewedPaths: readonly string[] };
@@ -71,14 +73,14 @@ const PORT_REFUSAL_CODES: ReadonlySet<string> = new Set(['bad-digest', 'bad-sha'
 /** A fixed label for the qualifier's required attempt field; adopted pull requests have no attempt and none is recorded. */
 const QUALIFIER_ATTEMPT_LABEL = 'adopted-landing';
 
-const UNKNOWN: AdoptedCarryResult = Object.freeze({ fact: Object.freeze({ status: 'unknown' as const }), reason: null, carry: null, adopted: false });
+const UNKNOWN: AdoptedCarryResult = Object.freeze({ fact: Object.freeze({ status: 'unknown' as const }), reason: null, carry: null, adopted: false, adoptionMissing: false });
 
 function result(
   kind: 'unknown' | 'ineligible',
   reason: string,
   adopted: boolean,
 ): AdoptedCarryResult {
-  return Object.freeze({ fact: Object.freeze({ status: kind } as MergePremergeCarryFact), reason, carry: null, adopted });
+  return Object.freeze({ fact: Object.freeze({ status: kind } as MergePremergeCarryFact), reason, carry: null, adopted, adoptionMissing: false });
 }
 
 function refusal(reason: string, adopted: boolean): AdoptedCarryResult {
@@ -110,7 +112,10 @@ export async function gatherAdoptedPremergeCarry(
     }
     const read = await repository.read({ repositoryDigest: digest, pullRequest: entry.pullRequest });
     if (read.status !== 'ok') {
-      return UNKNOWN; // missing, unreadable or unknown version: never eligible, never ineligible
+      // missing, unreadable or unknown version: never eligible, never ineligible
+      const adoptionMissing =
+        read.status === 'missing' && await allSpellingsMissing(deps.adoptionRepositoryDigest, repository, request);
+      return adoptionMissing ? Object.freeze({ ...UNKNOWN, adoptionMissing: true }) : UNKNOWN;
     }
     const parsed = readLandAdoption(read.record, deps.isProxy);
     if (!parsed.ok) {
@@ -142,6 +147,33 @@ export async function gatherAdoptedPremergeCarry(
   }
 }
 
+/** Certain `missing` only when every spelling answers `missing`; a null digest, throw or other answer stops it. */
+async function allSpellingsMissing(
+  digestOf: NonNullable<AdoptedCarryDependencies['adoptionRepositoryDigest']>,
+  repository: Pick<LandAdoptionRepositoryPort, 'read'>,
+  request: AdoptedCarryRequest,
+): Promise<boolean> {
+  const spellings = repositorySpellings(`${request.repository.owner}/${request.repository.repo}`);
+  for (let index = 1; index < spellings.length; index += 1) {
+    const parts = spellings[index].split('/');
+    if (parts.length !== 2) return false;
+    let digest: string | null;
+    try {
+      digest = digestOf({ owner: parts[0], repo: parts[1] });
+    } catch {
+      return false;
+    }
+    if (typeof digest !== 'string') return false;
+    try {
+      const answer = await repository.read({ repositoryDigest: digest, pullRequest: request.entry.pullRequest });
+      if (answer.status !== 'missing') return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
 function eligible(
   anchor: PremergeCarryAnchor,
   heads: readonly string[],
@@ -164,6 +196,7 @@ function eligible(
     reason: null,
     carry: carry.record,
     adopted: true,
+    adoptionMissing: false,
   });
 }
 

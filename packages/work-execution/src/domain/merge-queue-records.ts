@@ -33,7 +33,8 @@ export type MergeQueueEntryState = (typeof MERGE_QUEUE_ENTRY_STATES)[number];
 export const MERGE_QUEUE_TERMINAL_STATES = ['merged', 'dropped', 'superseded'] as const;
 export type MergeQueueTerminalState = (typeof MERGE_QUEUE_TERMINAL_STATES)[number];
 
-export const MERGE_QUEUE_ENQUEUED_BY = ['conductor', 'cli', 'update', 'adopt'] as const;
+/** An explicit command of an operator; `cli` is none, because the import of the earlier train writes it too. */
+export const MERGE_QUEUE_ENQUEUED_BY = ['conductor', 'cli', 'update', 'adopt', 'operator'] as const;
 export type MergeQueueEnqueuedBy = (typeof MERGE_QUEUE_ENQUEUED_BY)[number];
 
 export const MERGE_VERIFIED_BY = ['contexts', 'procedure'] as const;
@@ -438,7 +439,7 @@ function lifecycleError(snapshot: Record<string, unknown>): string | null {
     return 'MergeQueueEntry timestamps must be zoned ISO-8601 instants';
   }
   if (!MERGE_QUEUE_ENQUEUED_BY.includes(snapshot.enqueuedBy as MergeQueueEnqueuedBy)) {
-    return 'MergeQueueEntry enqueuedBy must be conductor, cli, update or adopt';
+    return 'MergeQueueEntry enqueuedBy must be conductor, cli, update, adopt or operator';
   }
   if (!Number.isSafeInteger(snapshot.revision) || (snapshot.revision as number) < 1) {
     return 'MergeQueueEntry revision must be a positive integer';
