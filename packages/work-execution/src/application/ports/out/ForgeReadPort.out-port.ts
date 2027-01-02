@@ -426,8 +426,11 @@ export const MAX_MERGED_PULL_REQUESTS = 500;
 /** The result bound of one since-listing when the request names no `limit`. */
 export const DEFAULT_MERGED_PULL_REQUESTS_SINCE_LIMIT = 200;
 
-/** The largest `limit` a since-listing accepts. */
+/** The largest `limit` the callers that decide on one merge ask for. */
 export const MAX_MERGED_PULL_REQUESTS_SINCE = 500;
+
+/** The largest `limit` a since-listing accepts: for recording the merges of a whole window. */
+export const MAX_MERGE_RECORD_BACKFILL = 2500;
 
 /** One merged pull request: number, head branch and commit, base branch and merge time. */
 export interface MergedPullRequestSinceSummary {
@@ -444,7 +447,7 @@ export interface ListMergedPullRequestsSinceRequest {
   readonly sinceIso: string;
   /** Overrides the adapter's configured repository for one read. */
   readonly repository?: ForgeRepositoryRef;
-  /** A safe integer in `1..MAX_MERGED_PULL_REQUESTS_SINCE`; absent reads up to `DEFAULT_MERGED_PULL_REQUESTS_SINCE_LIMIT`. */
+  /** A safe integer in `1..MAX_MERGE_RECORD_BACKFILL`; absent reads up to `DEFAULT_MERGED_PULL_REQUESTS_SINCE_LIMIT`. */
   readonly limit?: number;
   /** Optional per-read timeout cap (ms), as for `ReadPullRequestRequest`. */
   readonly timeoutMs?: number;

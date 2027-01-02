@@ -80,6 +80,7 @@ import {
 import {
   DEFAULT_MERGED_PULL_REQUESTS_SINCE_LIMIT,
   MAX_MERGED_PULL_REQUESTS,
+  MAX_MERGE_RECORD_BACKFILL,
   MAX_MERGED_PULL_REQUESTS_SINCE,
   MAX_OPEN_PULL_REQUEST_REVIEW_FACTS,
   MAX_PULL_REQUEST_DIFF_BYTES,
@@ -2539,6 +2540,9 @@ export const MERGED_PULL_REQUESTS_SINCE_QUERY = `query($owner: String!, $repo: S
 /** Pages above this are never read: a since-listing still paginated after them is partial. */
 export const MAX_MERGED_PULL_REQUESTS_SINCE_PAGES = 10;
 
+/** The page bound of a since-listing whose `limit` is above `MAX_MERGED_PULL_REQUESTS_SINCE`. */
+export const MAX_MERGE_RECORD_BACKFILL_PAGES = 30;
+
 /** A page whose every PR was last updated before `since` minus this margin ends the read. */
 const MERGED_SINCE_STOP_MARGIN_MS = 86_400_000;
 
@@ -3487,7 +3491,7 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
         typeof limit !== 'number' ||
         !Number.isSafeInteger(limit) ||
         limit < 1 ||
-        limit > MAX_MERGED_PULL_REQUESTS_SINCE
+        limit > MAX_MERGE_RECORD_BACKFILL
       ) {
         return { outcome: 'unavailable', reason: 'invalid-request' };
       }
@@ -3518,10 +3522,12 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
       }
       const deadlineMs = this.readDeadlineMs(timeoutMs);
       const stopBeforeMs = sinceMs - MERGED_SINCE_STOP_MARGIN_MS;
+      const maxPages =
+        limit > MAX_MERGED_PULL_REQUESTS_SINCE ? MAX_MERGE_RECORD_BACKFILL_PAGES : MAX_MERGED_PULL_REQUESTS_SINCE_PAGES;
       const matches: MergedPullRequestSinceSummary[] = [];
       const seen = new Set<number>();
       let cursor: string | null = null;
-      for (let pageIndex = 0; pageIndex < MAX_MERGED_PULL_REQUESTS_SINCE_PAGES; pageIndex += 1) {
+      for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
         const args = graphqlPageArgs(MERGED_PULL_REQUESTS_SINCE_QUERY, repository.owner, repository.repo, [], cursor);
         const fetched = await this.readGraphqlStdout(args, deadlineMs - Date.now());
         if (fetched.kind !== 'stdout') {

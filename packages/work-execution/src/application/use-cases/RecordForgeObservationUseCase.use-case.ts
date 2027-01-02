@@ -51,7 +51,12 @@ import type {
   ForgeObservationRepositoryPort,
   ForgeObservationSaveOutcome,
 } from '../ports/out/ForgeObservationRepositoryPort.out-port.js';
-import type { ForgeReadPort, ForgeRepositoryRef } from '../ports/out/ForgeReadPort.out-port.js';
+import {
+  MAX_MERGE_RECORD_BACKFILL,
+  type ForgeReadPort,
+  type ForgeRepositoryRef,
+  type MergedPullRequestSinceSummary,
+} from '../ports/out/ForgeReadPort.out-port.js';
 import type { LanePlanRepositoryPort } from '../ports/out/LanePlanRepositoryPort.out-port.js';
 import type { MergeRecordRepositoryPort } from '../ports/out/MergeRecordRepositoryPort.out-port.js';
 import type { AwaitedMerge, AwaitedMergesReader } from '../ports/out/OwnerItemsReadPort.out-port.js';
@@ -60,7 +65,8 @@ import type { ProjectProfileReadPort, ProjectProfileView } from '../ports/out/Pr
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
 
 export interface RecordForgeObservationDependencies {
-  readonly forgeRead: Pick<ForgeReadPort, 'listPullRequests' | 'readPullRequest'>;
+  readonly forgeRead: Pick<ForgeReadPort, 'listPullRequests' | 'readPullRequest'> &
+    Partial<Pick<ForgeReadPort, 'listMergedPullRequestsSince'>>;
   readonly observations: Pick<ForgeObservationRepositoryPort, 'saveObservation' | 'findObservation'>;
   readonly mergeRecords: Pick<MergeRecordRepositoryPort, 'saveMergeRecord' | 'listMergeRecords'>;
   readonly links: Pick<LanePlanRepositoryPort, 'listPullRequestLinks'>;
@@ -96,6 +102,8 @@ interface Target {
   readonly ref: ForgeRepositoryRef;
   /** The linked pull requests of the repository that have no merge record, newest first. */
   readonly linked: readonly number[];
+  /** The `pullRequestKey` of every merge that had a record before the forge was read. */
+  readonly recorded: ReadonlySet<string>;
 }
 
 /** The pull requests of one read, or null when the forge could not be read in full. */
@@ -282,7 +290,7 @@ async function resolveTargets(
         .filter((link) => !merged.has(pullRequestKey(link.repository, link.number)))
         .map((link) => link.number)
         .sort((left, right) => right - left);
-      targets.push({ projectId, repository, ref, linked: [...new Set(linked)] });
+      targets.push({ projectId, repository, ref, linked: [...new Set(linked)], recorded: merged });
     }
   } catch {
     return 'links-unreadable';
@@ -336,7 +344,7 @@ async function settleAwaited(
     const key = awaitedKey({ projectId, repository: address.repository, number });
     if (seen.has(key)) continue;
     seen.add(key);
-    const target: Target = { projectId, ...address, linked: [] };
+    const target: Target = { projectId, ...address, linked: [], recorded: new Set() };
     if (holdsRepository(scope.notStored, target)) continue;
     const account = accounts.of(target);
     const problem = reads >= MAX_AWAITED_READS ? 'awaited-pull-requests-left' : await repositoryProblem(target);
@@ -431,6 +439,9 @@ async function syncRepository(
   }
   if (pullRequests === null) return [];
   await applyPullRequests(deps, target, pullRequests, readAtIso, account);
+  if (account.problems.has('merge-window-shortened')) {
+    await recordWindowMerges(deps, target, mergedSince, readAtIso, account);
+  }
   return pullRequests.map(({ number }) => number);
 }
 
@@ -686,11 +697,44 @@ async function applyPullRequests(
   await updateOwnerItems(deps, target, pullRequests, readAtIso, account, mergedRecorded);
 }
 
+/**
+ * After a shortened listing: saves the merge record of every merge of the whole window that has none yet.
+ * The shorter window is reported no more only when all of them are recorded; a read that is missing, fails
+ * or is partial leaves the report as it is. Neither the observation nor an owner item changes here.
+ */
+async function recordWindowMerges(
+  deps: RecordForgeObservationDependencies,
+  target: Target,
+  mergedSince: string,
+  readAtIso: string,
+  account: SyncAccount,
+): Promise<void> {
+  let merges: readonly MergedPullRequestSinceSummary[];
+  try {
+    const read = await deps.forgeRead.listMergedPullRequestsSince?.({
+      repository: target.ref,
+      sinceIso: mergedSince,
+      limit: MAX_MERGE_RECORD_BACKFILL,
+    });
+    if (read?.outcome !== 'listed') return;
+    merges = read.pullRequests;
+  } catch {
+    return;
+  }
+  let complete = true;
+  for (const { number, headRefOid, mergedAtIso } of merges) {
+    if (target.recorded.has(pullRequestKey(target.repository, number))) continue;
+    const saved = await saveMerge(deps, target, { number, headSha: headRefOid, mergedAtIso }, readAtIso, account);
+    complete = complete && saved;
+  }
+  if (complete) account.problems.delete('merge-window-shortened');
+}
+
 /** True when the merge record store accepted the sighting (created, unchanged or merger-upgraded). */
 async function saveMerge(
   deps: RecordForgeObservationDependencies,
   target: Target,
-  pullRequest: ForgeObservationPullRequestRecord,
+  pullRequest: Pick<ForgeObservationPullRequestRecord, 'number' | 'headSha' | 'mergedAtIso'>,
   readAtIso: string,
   account: SyncAccount,
 ): Promise<boolean> {

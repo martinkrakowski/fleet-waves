@@ -9,11 +9,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { GhInvocationResult } from '../ForgeActionAdapter.adapter.js';
 import {
   ForgeReadAdapter,
+  MAX_MERGE_RECORD_BACKFILL_PAGES,
   MAX_MERGED_PULL_REQUESTS_SINCE_PAGES,
   MERGED_PULL_REQUESTS_SINCE_QUERY,
   type ForgeReadAdapterOptions,
 } from '../ForgeReadAdapter.adapter.js';
 import {
+  MAX_MERGE_RECORD_BACKFILL,
   MAX_MERGED_PULL_REQUESTS_SINCE,
   type ListMergedPullRequestsSinceResult,
 } from '../../../application/ports/out/ForgeReadPort.out-port.js';
@@ -382,7 +384,7 @@ describe('listMergedPullRequestsSince: refusal paths', () => {
 
   it('refuses invalid limit with invalid-request', async () => {
     const { adapter, calls } = countingAdapter(pageJson([]));
-    for (const limit of [0, -1, 1.5, MAX_MERGED_PULL_REQUESTS_SINCE + 1, Number.NaN, '5', null]) {
+    for (const limit of [0, -1, 1.5, MAX_MERGE_RECORD_BACKFILL + 1, Number.NaN, '5', null]) {
       expect(await read(adapter, { sinceIso: SINCE_ISO, limit })).toEqual(unavailable('invalid-request'));
     }
     expect(calls()).toBe(0);
@@ -551,5 +553,36 @@ describe('listMergedPullRequestsSince: refusal paths', () => {
     expect(await read(adapter, { sinceIso: SINCE_ISO })).toEqual(unavailable('partial-pull-requests'));
     expect(calls).toBe(MAX_MERGED_PULL_REQUESTS_SINCE_PAGES);
     expect(MAX_MERGED_PULL_REQUESTS_SINCE_PAGES).toBe(10);
+  });
+
+  it('refuses a limit above the backfill bound', async () => {
+    const { adapter, calls } = countingAdapter(pageJson([prNode(1)]));
+    expect(await read(adapter, { sinceIso: SINCE_ISO, limit: MAX_MERGE_RECORD_BACKFILL + 1 })).toEqual(unavailable('invalid-request'));
+    expect(calls()).toBe(0);
+    const result = await read(adapter, { sinceIso: SINCE_ISO, limit: MAX_MERGE_RECORD_BACKFILL });
+    expect(result).toEqual({
+      outcome: 'listed',
+      pullRequests: [{ number: 1, headRef: 'PV1', headRefOid: oid(1), baseRefName: 'main', mergedAtIso: isoAt(HOUR_MS) }],
+    });
+    expect(calls()).toBe(1);
+    expect(MAX_MERGE_RECORD_BACKFILL).toBe(2500);
+  });
+
+  it.each([
+    [MAX_MERGED_PULL_REQUESTS_SINCE, MAX_MERGED_PULL_REQUESTS_SINCE_PAGES],
+    [MAX_MERGED_PULL_REQUESTS_SINCE + 1, MAX_MERGE_RECORD_BACKFILL_PAGES],
+  ] as const)('reads for a limit of %i at most %i pages', async (limit, maxPages) => {
+    let calls = 0;
+    const adapter = makeAdapter({
+      runGh: async () => {
+        calls += 1;
+        return ok(pageJson([prNode(calls)], { hasNextPage: true, endCursor: `c${calls}` }));
+      },
+    });
+    expect(await read(adapter, { sinceIso: SINCE_ISO, limit })).toEqual(unavailable('partial-pull-requests'));
+    expect(calls).toBe(maxPages);
+  });
+  it('records the backfill page bound as 30', () => {
+    expect(MAX_MERGE_RECORD_BACKFILL_PAGES).toBe(30);
   });
 });
