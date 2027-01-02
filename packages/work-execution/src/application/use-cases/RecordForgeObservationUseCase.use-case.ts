@@ -65,7 +65,8 @@ import type { ProjectProfileReadPort, ProjectProfileView } from '../ports/out/Pr
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
 
 export interface RecordForgeObservationDependencies {
-  readonly forgeRead: Pick<ForgeReadPort, 'listPullRequests' | 'readPullRequest' | 'listMergedPullRequestsSince'>;
+  readonly forgeRead: Pick<ForgeReadPort, 'listPullRequests' | 'readPullRequest'> &
+    Partial<Pick<ForgeReadPort, 'listMergedPullRequestsSince'>>;
   readonly observations: Pick<ForgeObservationRepositoryPort, 'saveObservation' | 'findObservation'>;
   readonly mergeRecords: Pick<MergeRecordRepositoryPort, 'saveMergeRecord' | 'listMergeRecords'>;
   readonly links: Pick<LanePlanRepositoryPort, 'listPullRequestLinks'>;
