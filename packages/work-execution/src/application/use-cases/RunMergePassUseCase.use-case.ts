@@ -696,6 +696,11 @@ export class RunMergePassUseCase implements RunMergePassPort {
       nowIso: this.deps.nowIso(),
     });
     if (decision === 'record-merge') {
+      // A merged pull request without the observable merge-commit oid and time
+      // cannot be recorded: leave the entry merging and report the outcome unknown.
+      if (!isMergeHex40(facts.mergeCommitOid) || !isZonedIsoDateTime(facts.mergedAtIso)) {
+        return this.report(entry, 'no-action', 'unknown', null);
+      }
       return this.recordExternalMerge(request, entry, facts);
     }
     if (decision === 'return-to-ready') {

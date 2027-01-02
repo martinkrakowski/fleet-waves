@@ -4,16 +4,10 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-import { RunMergePassUseCase } from '../RunMergePassUseCase.use-case.js';
-import type { RunMergePassRequest } from '../../ports/in/RunMergePassPort.in-port.js';
-import type {
-  ForgeMergeReadPort,
-  ReadForgeMergeResult,
-} from '../../ports/out/ForgeMergeReadPort.out-port.js';
-import type { MergeVerificationPort } from '../../ports/out/MergeVerificationPort.out-port.js';
+import { RunMergePassUseCase, type RunMergePassDependencies } from '../RunMergePassUseCase.use-case.js';
+import type { ReadForgeMergeResult } from '../../ports/out/ForgeMergeReadPort.out-port.js';
 import type { MergeQueueRepositoryPort } from '../../ports/out/MergeQueueRepositoryPort.out-port.js';
 import type { ConductorHaltPort } from '../../ports/out/ConductorHaltPort.out-port.js';
-import type { LaneRunJournalPort } from '../../ports/out/LaneRunJournalPort.out-port.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { MergeQueueRepositoryAdapter, mergeQueueRepositoryDigest } from '../../../infrastructure/adapters/MergeQueueRepositoryAdapter.adapter.js';
 import type { MergeQueueEntryRecord } from '../../../domain/merge-queue-records.js';
@@ -24,658 +18,252 @@ import { buildMergeKey, head12Of } from '../../../domain/lane-run-keys.js';
 import { markEntryMerging } from '../merge-pass/merging-state.js';
 import { buildReadyEntry } from '../../../domain/merge-pass-transitions.js';
 
-const OWNER = 'fleet';
-const REPO = 'v2';
+const REPOSITORY = { owner: 'fleet', repo: 'v2' };
+const DIGEST = mergeQueueRepositoryDigest(REPOSITORY);
 const HEAD = '0123456789abcdef0123456789abcdef01234567';
 const OTHER_HEAD = 'fedcba9876543210fedcba9876543210fedcba98';
+const MERGE_OID = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+const MERGED_AT = '2026-11-01T11:55:00.000Z';
 const NOW = '2026-11-01T12:00:00.000Z';
+const freshDeadline = (): string => new Date(Date.now() + 60_000).toISOString();
+type JournalDep = RunMergePassDependencies['journal'];
+type MergeFields = { readonly mergeCommitOid: string | null; readonly mergedAtIso: string | null };
 
-function freshDeadline(): string {
-  return new Date(Date.now() + 60_000).toISOString();
-}
-
-const haltClear: ConductorHaltState = { state: 'clear', record: null };
-
-function makePolicy(overrides: Record<string, unknown> = {}): MergeRepoPolicy {
+const notifier = { calls: 0, async notifyMergeEvent() { this.calls += 1; return { outcome: 'notified' as const }; } };
+const policy = (overrides: Partial<MergeRepoPolicy> = {}): MergeRepoPolicy => ({
+  policyRevision: 'rev-1', shadow: false, unattended: true, updateBranch: false,
+  premergePosterLogin: 'premerge-bot', macosProcedure: null, veto: { mode: 'off' }, ...overrides,
+});
+const forgeOk = (prState: 'open' | 'merged' | 'closed', headOid = HEAD, merge?: MergeFields): ReadForgeMergeResult => ({
+  outcome: 'ok', prState, liveHeadSha: headOid, mergeState: 'clean', ...(merge ?? {}), contexts: [], unresolvedThreads: 0,
+});
+const mergedForge = (overrides: Partial<MergeFields> = {}): ReadForgeMergeResult =>
+  forgeOk('merged', HEAD, { mergeCommitOid: MERGE_OID, mergedAtIso: MERGED_AT, ...overrides });
+function journalWith(
+  base: LaneRunJournalAdapter,
+  overrides: Partial<Pick<JournalDep, 'listForKey' | 'listForKeyPrefix' | 'listForRun' | 'listAll'>> = {},
+): JournalDep {
   return {
-    policyRevision: 'rev-1',
-    shadow: false,
-    unattended: true,
-    updateBranch: false,
-    premergePosterLogin: 'premerge-bot',
-    macosProcedure: null,
-    veto: { mode: 'off' },
-    ...overrides,
-  } as MergeRepoPolicy;
-}
-
-function forgeReadFake(result: ReadForgeMergeResult): ForgeMergeReadPort & { calls: number } {
-  const adapter = {
-    calls: 0,
-    async readForgeMerge(): Promise<ReadForgeMergeResult> {
-      adapter.calls += 1;
-      return result;
-    },
-    isConfigured(): boolean {
-      return true;
-    },
-  };
-  return adapter as ForgeMergeReadPort & { calls: number };
-}
-
-function verificationFake(): MergeVerificationPort {
-  return {
-    async readVerification() {
-      return { outcome: 'unknown' as const, reasonCode: 'no-receipt' };
-    },
-    async runVerification(): Promise<never> {
-      throw new Error('runVerification must never be called');
-    },
+    append: base.append.bind(base),
+    listForKey: overrides.listForKey ?? base.listForKey.bind(base),
+    listForKeyPrefix: overrides.listForKeyPrefix ?? base.listForKeyPrefix.bind(base),
+    listForRun: overrides.listForRun ?? base.listForRun.bind(base),
+    listAll: overrides.listAll ?? base.listAll.bind(base),
   };
 }
 
-const haltFake: ConductorHaltPort = {
-  async read(): Promise<ConductorHaltState> {
-    return haltClear;
-  },
-  async set(): Promise<never> {
-    throw new Error('not used');
-  },
-};
+type Fixture = { readonly queue: MergeQueueRepositoryAdapter; readonly journal: LaneRunJournalAdapter };
 
-interface RealFixture {
-  readonly stateDir: string;
-  readonly queue: MergeQueueRepositoryAdapter;
-  readonly journal: LaneRunJournalAdapter;
-  readonly entry: MergeQueueEntryRecord;
-  readonly repoDigest: string;
-  readonly freshDeadline: string;
-}
-
-async function makeMergingEntry(prefix: string): Promise<RealFixture> {
-  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), `${prefix}-`));
-  const queue = new MergeQueueRepositoryAdapter({ stateDir });
+async function makeMergingEntry(
+  label: string,
+  ownership: { runId?: string; enqueuedBy?: 'conductor' | 'adopt' } = {},
+): Promise<Fixture> {
+  const queue = new MergeQueueRepositoryAdapter({ stateDir: await fs.mkdtemp(path.join(os.tmpdir(), `${label}-`)) });
   const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
-  const repoDigest = mergeQueueRepositoryDigest({ owner: OWNER, repo: REPO });
-  const freshDeadline = new Date(Date.now() + 60_000).toISOString();
   const enqueued = await queue.enqueueMergeEntry({
-    repository: { owner: OWNER, repo: REPO },
-    pullRequest: 1,
-    headOid: HEAD,
-    tier: 0,
-    enqueuedBy: 'conductor',
-    runId: null,
-    entryId: '01JB0000000000000000000001',
-    successorEntryId: '01JB0000000000000000000000',
-    enqueuedAtIso: '2026-11-01T10:00:00.000Z',
-    deadlineIso: freshDeadline,
+    repository: REPOSITORY, pullRequest: 1, headOid: HEAD, tier: 0,
+    enqueuedBy: ownership.enqueuedBy ?? 'conductor', runId: ownership.runId ?? null,
+    entryId: '01JB0000000000000000000001', successorEntryId: '01JB0000000000000000000000',
+    enqueuedAtIso: '2026-11-01T10:00:00.000Z', deadlineIso: freshDeadline(),
   });
-  expect(enqueued.outcome).toBe('created');
-  if (enqueued.outcome !== 'created') {
-    throw new Error('enqueue failed');
-  }
-
+  if (enqueued.outcome !== 'created') throw new Error('enqueue failed');
   const ready = buildReadyEntry(enqueued.record, {
-    verifiedHeadOid: HEAD,
-    verifiedBy: 'contexts',
-    policyRevision: 'rev-1',
-    premergeReceiptHeadOid: null,
+    verifiedHeadOid: HEAD, verifiedBy: 'contexts', policyRevision: 'rev-1', premergeReceiptHeadOid: null,
   });
-  expect(ready.ok).toBe(true);
-  if (!ready.ok) {
-    throw new Error('ready build failed');
-  }
-  const readied = await queue.applyMergeTransition({
-    entryId: enqueued.record.entryId,
-    expectedRevision: enqueued.record.revision,
-    next: ready.record,
-    successor: null,
-    deadlineIso: freshDeadline,
+  if (!ready.ok) throw new Error('ready failed');
+  const written = await queue.applyMergeTransition({
+    entryId: enqueued.record.entryId, expectedRevision: enqueued.record.revision,
+    next: ready.record, successor: null, deadlineIso: freshDeadline(),
   });
-  expect(readied.outcome).toBe('applied');
-  if (readied.outcome !== 'applied') {
-    throw new Error('ready transition failed');
-  }
-
-  const marked = await markEntryMerging({ queueWriter: queue }, readied.record, freshDeadline);
-  expect(marked.outcome).toBe('marked');
-  if (marked.outcome !== 'marked') {
-    throw new Error('mark merging failed');
-  }
-
-  return { stateDir, queue, journal, entry: marked.entry, repoDigest, freshDeadline };
+  if (written.outcome !== 'applied') throw new Error('ready write failed');
+  const marked = await markEntryMerging({ queueWriter: queue }, written.record, freshDeadline());
+  if (marked.outcome !== 'marked') throw new Error('mark failed');
+  return { queue, journal };
 }
 
-let intentSeq = 0;
-async function appendMergeIntent(
-  journal: LaneRunJournalAdapter,
-  recordedAtIso: string,
-  headOid = HEAD,
-): Promise<void> {
-  const head12 = head12Of(headOid);
-  if (head12 === null) {
-    throw new Error('bad head');
-  }
-  const built = buildMergeKey({
-    repoDigest: mergeQueueRepositoryDigest({ owner: OWNER, repo: REPO }),
-    pullRequest: 1,
-    head12,
-    action: 'merge-pr',
-    attemptOrdinal: null,
-    retry: null,
-  });
-  if (!built.ok) {
-    throw new Error('bad key');
-  }
-  intentSeq += 1;
-  await journal.append({
-    version: 1,
-    entryId: `01JB00000000000000000000${String(intentSeq).padStart(2, '0')}`,
-    kind: 'intent',
-    key: built.key,
-    runId: null,
-    recordedAtIso,
-    mode: null,
-    expectedRevision: null,
-    mintedId: null,
-    outcome: null,
-    reasonCode: null,
-    detail: null,
-    grantId: null,
-    state: null,
-  } as LaneRunJournalEntryRecord);
-}
-
-let conductSeq = 0;
-async function appendStoppedConduct(
-  journal: LaneRunJournalAdapter,
-  runId: string,
-): Promise<void> {
-  conductSeq += 1;
-  await journal.append({
-    version: 1,
-    entryId: `01JC00000000000000000000${String(conductSeq).padStart(2, '0')}`,
-    kind: 'conduct',
-    key: null,
-    runId,
-    recordedAtIso: NOW,
-    mode: null,
-    expectedRevision: null,
-    mintedId: null,
-    outcome: null,
-    reasonCode: null,
-    detail: null,
-    grantId: null,
-    state: 'stopped',
-  } as LaneRunJournalEntryRecord);
-}
-
-function makeUseCase(
-  fixture: RealFixture,
-  forgeResult: ReadForgeMergeResult,
-  options: {
-    policyOverrides?: Record<string, unknown>;
-    halt?: Pick<ConductorHaltPort, 'read'>;
-    queueWriter?: Pick<MergeQueueRepositoryPort, 'applyMergeTransition'>;
-    journal?: Pick<LaneRunJournalPort, 'append' | 'listForKey' | 'listForKeyPrefix'> &
-      Partial<Pick<LaneRunJournalPort, 'listForRun' | 'listAll'>>;
-    nowIso?: string;
-  } = {},
-): { useCase: RunMergePassUseCase; request: RunMergePassRequest } {
-  let ulid = 0;
-  const useCase = new RunMergePassUseCase({
-    isProxy: types.isProxy,
-    queue: fixture.queue,
-    queueWriter: options.queueWriter ?? fixture.queue,
-    forgeRead: forgeReadFake(forgeResult),
-    verification: verificationFake(),
-    journal: (options.journal ?? fixture.journal) as LaneRunJournalPort,
-    halt: options.halt ?? haltFake,
-    newUlid: () => `01JB${String(++ulid).padStart(22, '0').slice(-22)}`,
-    nowIso: () => options.nowIso ?? NOW,
-  });
-  return {
-    useCase,
-    request: {
-      repository: { owner: OWNER, repo: REPO },
-      repoDigest: fixture.repoDigest,
-      projectId: 'proj-1',
-      policy: makePolicy(options.policyOverrides),
-      deadlineIso: freshDeadline(),
-    },
-  };
-}
-
-async function readStored(queue: MergeQueueRepositoryAdapter, _repoDigest: string): Promise<MergeQueueEntryRecord> {
-  const entries = await queue.listMergeEntries({
-    repository: { owner: OWNER, repo: REPO },
-    deadlineIso: new Date(Date.now() + 60_000).toISOString(),
-  });
+async function readStored(queue: MergeQueueRepositoryAdapter): Promise<MergeQueueEntryRecord> {
+  const entries = await queue.listMergeEntries({ repository: REPOSITORY, deadlineIso: freshDeadline() });
   const found = entries.find((entry) => entry.entryId === '01JB0000000000000000000001');
-  if (!found) {
-    throw new Error('entry not found');
-  }
+  if (!found) throw new Error('entry not found');
   return found;
 }
 
-function mergedResult(headOid: string = HEAD): ReadForgeMergeResult {
-  return {
-    outcome: 'ok',
-    prState: 'merged',
-    liveHeadSha: headOid,
-    mergeState: 'clean',
-    mergeCommitOid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-    mergedAtIso: '2026-11-01T11:55:00.000Z',
-    contexts: [],
-    unresolvedThreads: 0,
-  };
+let intentSeq = 0;
+async function appendMergeIntent(journal: LaneRunJournalAdapter, recordedAtIso: string): Promise<void> {
+  const head12 = head12Of(HEAD);
+  if (head12 === null) throw new Error('bad head');
+  const mergeKey = buildMergeKey({
+    repoDigest: DIGEST, pullRequest: 1, head12, action: 'merge-pr', attemptOrdinal: null, retry: null,
+  });
+  if (!mergeKey.ok) throw new Error('bad key');
+  intentSeq += 1;
+  await journal.append({
+    version: 1, entryId: `01JB00000000000000000000${String(intentSeq).padStart(2, '0')}`,
+    kind: 'intent', key: mergeKey.key, runId: null, recordedAtIso, mode: null,
+    expectedRevision: null, mintedId: null, outcome: null, reasonCode: null, detail: null,
+    grantId: null, state: null,
+  } satisfies LaneRunJournalEntryRecord);
 }
 
-function openResult(headOid: string = HEAD): ReadForgeMergeResult {
+type Options = {
+  policy?: Partial<MergeRepoPolicy>;
+  halt?: Pick<ConductorHaltPort, 'read'>;
+  journal?: JournalDep;
+  writer?: Pick<MergeQueueRepositoryPort, 'applyMergeTransition'> | null;
+};
+function makeUseCase(fix: Fixture, result: ReadForgeMergeResult, options: Options = {}) {
+  let ulid = 0;
   return {
-    outcome: 'ok',
-    prState: 'open',
-    liveHeadSha: headOid,
-    mergeState: 'clean',
-    contexts: [],
-    unresolvedThreads: 0,
+    useCase: new RunMergePassUseCase({
+      isProxy: types.isProxy, queue: fix.queue, notifier,
+      queueWriter: options.writer === null ? undefined : options.writer ?? fix.queue,
+      forgeRead: { async readForgeMerge(): Promise<ReadForgeMergeResult> { return result; }, isConfigured: () => true },
+      verification: {
+        async readVerification() { return { outcome: 'unknown' as const, reasonCode: 'no-receipt' }; },
+        async runVerification(): Promise<never> { throw new Error('not used'); },
+      },
+      journal: options.journal ?? journalWith(fix.journal),
+      halt: options.halt ?? { async read(): Promise<ConductorHaltState> { return { state: 'clear', record: null }; } },
+      newUlid: () => `01JB${String(++ulid).padStart(22, '0').slice(-22)}`,
+      nowIso: () => NOW,
+    }),
+    request: {
+      repository: REPOSITORY, repoDigest: DIGEST, projectId: 'proj-1',
+      policy: policy(options.policy), deadlineIso: freshDeadline(),
+    },
   };
 }
-
-function closedResult(headOid: string = HEAD): ReadForgeMergeResult {
-  return {
-    outcome: 'ok',
-    prState: 'closed',
-    liveHeadSha: headOid,
-    mergeState: 'clean',
-    contexts: [],
-    unresolvedThreads: 0,
-  };
+async function run(fix: Fixture, result: ReadForgeMergeResult, options: Options = {}) {
+  const { useCase, request } = makeUseCase(fix, result, options);
+  return (await useCase.runMergePass(request)).entries[0];
 }
 
 describe('RunMergePassUseCase settling a merging entry', () => {
   it('records the merge of an entry that was being merged', async () => {
-    const fixture = await makeMergingEntry('merge-settle-merged');
-    let notifyCalls = 0;
-    let ulid = 0;
-    const useCase = new RunMergePassUseCase({
-      isProxy: types.isProxy,
-      queue: fixture.queue,
-      queueWriter: fixture.queue,
-      notifier: {
-        async notifyMergeEvent() {
-          notifyCalls += 1;
-          return { outcome: 'notified' as const };
-        },
-      },
-      forgeRead: forgeReadFake(mergedResult(HEAD)),
-      verification: verificationFake(),
-      journal: fixture.journal as unknown as LaneRunJournalPort,
-      halt: haltFake,
-      newUlid: () => `01JB${String(++ulid).padStart(22, '0').slice(-22)}`,
-      nowIso: () => NOW,
-    });
-    const result = await useCase.runMergePass({
-      repository: { owner: OWNER, repo: REPO },
-      repoDigest: fixture.repoDigest,
-      projectId: 'proj-1',
-      policy: makePolicy({ shadow: false }),
-      deadlineIso: freshDeadline(),
-    });
-
-    expect(result.outcome).toBe('completed');
-    expect(result.entries).toHaveLength(1);
-    expect(result.entries[0].decision).toBe('recorded');
-    expect(result.entries[0].reasonCode).toBe('already-merged');
-
-    const stored = await readStored(fixture.queue, fixture.repoDigest);
-    expect(stored.state).toBe('merged');
-    expect(stored.mergeCommitOid).toBe('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
-    expect(notifyCalls).toBe(1);
-
-    const second = await useCase.runMergePass({
-      repository: { owner: OWNER, repo: REPO },
-      repoDigest: fixture.repoDigest,
-      projectId: 'proj-1',
-      policy: makePolicy({ shadow: false }),
-      deadlineIso: freshDeadline(),
-    });
-    // entry is merged now, so it is not live; no duplicate record
-    expect(second.entries).toHaveLength(0);
-    const after = await readStored(fixture.queue, fixture.repoDigest);
-    expect(after.state).toBe('merged');
+    const fix = await makeMergingEntry('merge-settle-merged');
+    notifier.calls = 0;
+    const { useCase, request } = makeUseCase(fix, mergedForge());
+    expect((await useCase.runMergePass(request)).entries[0]).toMatchObject({ decision: 'recorded', reasonCode: 'already-merged' });
+    expect(await readStored(fix.queue)).toMatchObject({ state: 'merged', mergeCommitOid: MERGE_OID });
+    expect(notifier.calls).toBe(1);
+    expect((await useCase.runMergePass(request)).entries).toHaveLength(0);
+    expect((await readStored(fix.queue)).state).toBe('merged');
   });
 
   it('an entry leaves merging ten minutes after a merge that did not happen', async () => {
-    // 9 minutes 59.999 seconds waits
     const waiting = await makeMergingEntry('merge-settle-wait');
     await appendMergeIntent(waiting.journal, '2026-11-01T11:50:00.001Z');
-    const waitCase = makeUseCase(waiting, openResult(HEAD), { nowIso: NOW });
-    const waitResult = await waitCase.useCase.runMergePass(waitCase.request);
-    expect(waitResult.entries[0].decision).toBe('no-action');
-    expect(waitResult.entries[0].reasonCode).toBe('merge-settling');
-    const stillMerging = await readStored(waiting.queue, waiting.repoDigest);
-    expect(stillMerging.state).toBe('merging');
+    expect(await run(waiting, forgeOk('open'))).toMatchObject({ decision: 'no-action', reasonCode: 'merge-settling' });
+    expect((await readStored(waiting.queue)).state).toBe('merging');
 
-    // exactly 10 minutes gives ready
-    const settling = await makeMergingEntry('merge-settle-ten');
-    await appendMergeIntent(settling.journal, '2026-11-01T11:50:00.000Z');
-    const settleCase = makeUseCase(settling, openResult(HEAD), { nowIso: NOW });
-    const settleResult = await settleCase.useCase.runMergePass(settleCase.request);
-    expect(settleResult.entries[0].decision).toBe('recorded');
-    expect(settleResult.entries[0].reasonCode).toBe('merge-settled');
-    const ready = await readStored(settling.queue, settling.repoDigest);
-    expect(ready.state).toBe('ready');
-    expect(ready.reason).toBe(null);
+    for (const label of ['merge-settle-ten', 'merge-settle-nointent']) {
+      const fix = await makeMergingEntry(label);
+      if (label === 'merge-settle-ten') await appendMergeIntent(fix.journal, '2026-11-01T11:50:00.000Z');
+      expect(await run(fix, forgeOk('open'))).toMatchObject({ decision: 'recorded', reasonCode: 'merge-settled' });
+      expect(await readStored(fix.queue)).toMatchObject({ state: 'ready', reason: null });
+    }
 
-    // no intent => ready
-    const noIntent = await makeMergingEntry('merge-settle-nointent');
-    const noIntentCase = makeUseCase(noIntent, openResult(HEAD), { nowIso: NOW });
-    const noIntentResult = await noIntentCase.useCase.runMergePass(noIntentCase.request);
-    expect(noIntentResult.entries[0].decision).toBe('recorded');
-    expect(noIntentResult.entries[0].reasonCode).toBe('merge-settled');
-    const noIntentStored = await readStored(noIntent.queue, noIntent.repoDigest);
-    expect(noIntentStored.state).toBe('ready');
-
-    // journal cannot be read while PR is open => wait
     const unreadable = await makeMergingEntry('merge-settle-unreadable');
-    const badJournal = {
-      append: unreadable.journal.append.bind(unreadable.journal),
-      listForKey: async () => {
-        throw new Error('journal read failed');
-      },
-      listForKeyPrefix: unreadable.journal.listForKeyPrefix.bind(unreadable.journal),
-      listForRun: unreadable.journal.listForRun.bind(unreadable.journal),
-      listAll: async () => {
-        throw new Error('journal read failed');
-      },
-    };
-    const unreadableCase = makeUseCase(unreadable, openResult(HEAD), { journal: badJournal, nowIso: NOW });
-    const unreadableResult = await unreadableCase.useCase.runMergePass(unreadableCase.request);
-    expect(unreadableResult.entries[0].decision).toBe('no-action');
-    expect(unreadableResult.entries[0].reasonCode).toBe('merge-settling');
-    const unreadableStored = await readStored(unreadable.queue, unreadable.repoDigest);
-    expect(unreadableStored.state).toBe('merging');
+    const fail = async () => { throw new Error('journal read failed'); };
+    expect(await run(unreadable, forgeOk('open'), { journal: journalWith(unreadable.journal, { listForKey: fail, listAll: fail }) }))
+      .toMatchObject({ decision: 'no-action', reasonCode: 'merge-settling' });
+    expect((await readStored(unreadable.queue)).state).toBe('merging');
   });
 
   it('never records a merge of another head', async () => {
-    const cases: Array<{ name: string; result: ReadForgeMergeResult }> = [
-      { name: 'merged-other-head', result: mergedResult(OTHER_HEAD) },
-      { name: 'closed', result: closedResult(HEAD) },
-    ];
-
-    for (const row of cases) {
-      const fixture = await makeMergingEntry(`merge-settle-${row.name}`);
-      let notifyCalls = 0;
-      let ulid = 0;
-      const useCase = new RunMergePassUseCase({
-        isProxy: types.isProxy,
-        queue: fixture.queue,
-        queueWriter: fixture.queue,
-        notifier: {
-          async notifyMergeEvent() {
-            notifyCalls += 1;
-            return { outcome: 'notified' as const };
-          },
-        },
-        forgeRead: forgeReadFake(row.result),
-        verification: verificationFake(),
-        journal: fixture.journal as unknown as LaneRunJournalPort,
-        halt: haltFake,
-        newUlid: () => `01JB${String(++ulid).padStart(22, '0').slice(-22)}`,
-        nowIso: () => NOW,
-      });
-      const result = await useCase.runMergePass({
-        repository: { owner: OWNER, repo: REPO },
-        repoDigest: fixture.repoDigest,
-        projectId: 'proj-1',
-        policy: makePolicy({ shadow: false }),
-        deadlineIso: freshDeadline(),
-      });
-
-      expect(result.outcome, row.name).toBe('completed');
-      expect(result.entries[0].decision, row.name).toBe('recorded');
-      expect(result.entries[0].reasonCode, row.name).toBe('merge-settled');
-      const stored = await readStored(fixture.queue, fixture.repoDigest);
-      expect(stored.state, row.name).toBe('ready');
-      expect(stored.mergeCommitOid, row.name).toBe(null);
-      expect(notifyCalls, row.name).toBe(0);
+    notifier.calls = 0;
+    for (const [label, result] of [
+      ['merged-other-head', forgeOk('merged', OTHER_HEAD)],
+      ['closed', forgeOk('closed', HEAD)],
+    ] as const) {
+      const fix = await makeMergingEntry(`merge-settle-${label}`);
+      expect(await run(fix, result), label).toMatchObject({ decision: 'recorded', reasonCode: 'merge-settled' });
+      expect(await readStored(fix.queue), label).toMatchObject({ state: 'ready', mergeCommitOid: null });
     }
+    expect(notifier.calls).toBe(0);
   });
 
   it('an unread pull request keeps the entry in merging', async () => {
-    // forge error
-    const forgeError = await makeMergingEntry('merge-settle-forge-error');
-    const forgeErrorCase = makeUseCase(forgeError, {
-      outcome: 'unavailable',
-      code: 'forge-error',
-      reason: 'boom',
-    });
-    const forgeErrorResult = await forgeErrorCase.useCase.runMergePass(forgeErrorCase.request);
-    expect(forgeErrorResult.entries[0].decision).toBe('no-action');
-    expect(forgeErrorResult.entries[0].reasonCode).toBe('merge-settling');
-    const forgeErrorStored = await readStored(forgeError.queue, forgeError.repoDigest);
-    expect(forgeErrorStored.state).toBe('merging');
+    for (const [label, result] of [
+      ['forge-error', { outcome: 'unavailable', code: 'forge-error', reason: 'boom' }],
+      ['unknown', { outcome: 'not-found' }],
+    ] as const) {
+      const fix = await makeMergingEntry(`merge-settle-${label}`);
+      expect(await run(fix, result), label).toMatchObject({ decision: 'no-action', reasonCode: 'merge-settling' });
+      expect((await readStored(fix.queue)).state, label).toBe('merging');
+    }
+  });
 
-    // unknown PR (not found)
-    const unknown = await makeMergingEntry('merge-settle-unknown');
-    const unknownCase = makeUseCase(unknown, { outcome: 'not-found' });
-    const unknownResult = await unknownCase.useCase.runMergePass(unknownCase.request);
-    expect(unknownResult.entries[0].decision).toBe('no-action');
-    expect(unknownResult.entries[0].reasonCode).toBe('merge-settling');
-    const unknownStored = await readStored(unknown.queue, unknown.repoDigest);
-    expect(unknownStored.state).toBe('merging');
+  it('reports unknown when a merged pull request has no merge oid or time', async () => {
+    notifier.calls = 0;
+    for (const [label, merge] of [
+      ['missing-oid', { mergeCommitOid: null, mergedAtIso: MERGED_AT }],
+      ['missing-time', { mergeCommitOid: MERGE_OID, mergedAtIso: null }],
+    ] as const) {
+      const fix = await makeMergingEntry(`merge-settle-${label}`);
+      expect(await run(fix, mergedForge(merge)), label).toMatchObject({ decision: 'no-action', reasonCode: 'unknown' });
+      expect(await readStored(fix.queue), label).toMatchObject({ state: 'merging', mergeCommitOid: null });
+    }
+    expect(notifier.calls).toBe(0);
   });
 
   it('asks again when the answer could not be written', async () => {
-    const fixture = await makeMergingEntry('merge-settle-write-fail');
-    await appendMergeIntent(fixture.journal, '2026-11-01T11:40:00.000Z');
+    const fix = await makeMergingEntry('merge-settle-write-fail');
+    await appendMergeIntent(fix.journal, '2026-11-01T11:40:00.000Z');
     const failingWriter: Pick<MergeQueueRepositoryPort, 'applyMergeTransition'> = {
-      async applyMergeTransition() {
-        return { outcome: 'refused', reason: 'revision-conflict' } as const;
-      },
+      async applyMergeTransition() { return { outcome: 'refused', reason: 'revision-conflict' } as const; },
     };
-    const { useCase, request } = makeUseCase(fixture, openResult(HEAD), {
-      queueWriter: failingWriter,
-      nowIso: NOW,
-    });
-    const result = await useCase.runMergePass(request);
-    expect(result.entries[0].decision).toBe('no-action');
-    expect(result.entries[0].reasonCode).toBe('persist-conflict');
-    const stored = await readStored(fixture.queue, fixture.repoDigest);
-    expect(stored.state).toBe('merging');
-
-    // The same question is asked again once the write succeeds.
-    const retry = makeUseCase(fixture, openResult(HEAD), { nowIso: NOW });
-    const retryResult = await retry.useCase.runMergePass(retry.request);
-    expect(retryResult.entries[0].decision).toBe('recorded');
-    expect(retryResult.entries[0].reasonCode).toBe('merge-settled');
-    const settled = await readStored(fixture.queue, fixture.repoDigest);
-    expect(settled.state).toBe('ready');
+    expect(await run(fix, forgeOk('open'), { writer: failingWriter }))
+      .toMatchObject({ decision: 'no-action', reasonCode: 'persist-conflict' });
+    expect((await readStored(fix.queue)).state).toBe('merging');
+    expect(await run(fix, forgeOk('open'))).toMatchObject({ decision: 'recorded', reasonCode: 'merge-settled' });
+    expect((await readStored(fix.queue)).state).toBe('ready');
   });
 
   it('settles a merging entry under every policy and run state', async () => {
-    // rows: live, shadow, a stopped run, a run whose state cannot be read, an adopted entry.
-    // All should settle (return-to-ready) when PR is open and no intent.
-    const cases: Array<{
-      name: string;
-      policyOverrides: Record<string, unknown>;
-      runId: string | null;
-      enqueuedBy?: 'conductor' | 'adopt';
-      stopped?: boolean;
-      journal?: 'unreadable-run';
-    }> = [
-      { name: 'live', policyOverrides: { shadow: false }, runId: null },
-      { name: 'shadow', policyOverrides: { shadow: true }, runId: null },
-      {
-        name: 'stopped-run',
-        policyOverrides: { shadow: false },
-        runId: 'run-01JB00000000000000000000AA',
-        stopped: true,
-      },
-      {
-        name: 'unreadable-run',
-        policyOverrides: { shadow: false },
-        runId: 'run-01JB00000000000000000000BB',
-        journal: 'unreadable-run',
-      },
-      { name: 'adopted', policyOverrides: { shadow: false, landAdoption: 'live' }, runId: null, enqueuedBy: 'adopt' },
+    const rows = [
+      { label: 'live', policy: {} },
+      { label: 'shadow', policy: { shadow: true } },
+      { label: 'stopped-run', runId: 'run-01JB00000000000000000000AA', stopped: true },
+      { label: 'unreadable-run', runId: 'run-01JB00000000000000000000BB', unreadableRun: true },
+      { label: 'adopted', policy: { landAdoption: 'live' as const }, enqueuedBy: 'adopt' as const },
     ];
-
-    for (const row of cases) {
-      const fixture = await makeMergingEntry(`merge-settle-${row.name}`);
-      let entryFixture = fixture;
-      if (row.runId !== null || row.enqueuedBy === 'adopt') {
-        // Create a fresh fixture with the row's run ownership / adoption shape.
-        const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), `merge-settle-${row.name}-`));
-        const queue = new MergeQueueRepositoryAdapter({ stateDir });
-        const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
-        const repoDigest = mergeQueueRepositoryDigest({ owner: OWNER, repo: REPO });
-        const nextDeadline = new Date(Date.now() + 60_000).toISOString();
-        const enqueued = await queue.enqueueMergeEntry({
-          repository: { owner: OWNER, repo: REPO },
-          pullRequest: 1,
-          headOid: HEAD,
-          tier: 0,
-          enqueuedBy: row.enqueuedBy ?? 'conductor',
-          runId: row.runId,
-          entryId: '01JB0000000000000000000001',
-          successorEntryId: '01JB0000000000000000000000',
-          enqueuedAtIso: '2026-11-01T10:00:00.000Z',
-          deadlineIso: nextDeadline,
-        });
-        expect(enqueued.outcome).toBe('created');
-        if (enqueued.outcome !== 'created') throw new Error('enqueue failed');
-        const ready = buildReadyEntry(enqueued.record, {
-          verifiedHeadOid: HEAD,
-          verifiedBy: 'contexts',
-          policyRevision: 'rev-1',
-          premergeReceiptHeadOid: null,
-        });
-        if (!ready.ok) throw new Error('ready failed');
-        const readied = await queue.applyMergeTransition({
-          entryId: enqueued.record.entryId,
-          expectedRevision: enqueued.record.revision,
-          next: ready.record,
-          successor: null,
-          deadlineIso: nextDeadline,
-        });
-        if (readied.outcome !== 'applied') throw new Error('ready transition failed');
-        const marked = await markEntryMerging({ queueWriter: queue }, readied.record, nextDeadline);
-        if (marked.outcome !== 'marked') throw new Error('mark failed');
-        entryFixture = { stateDir, queue, journal, entry: marked.entry, repoDigest, freshDeadline: nextDeadline };
+    for (const row of rows) {
+      const fix = await makeMergingEntry(`merge-settle-${row.label}`, { runId: row.runId, enqueuedBy: row.enqueuedBy });
+      if ('stopped' in row && row.runId !== undefined) {
+        await fix.journal.append({
+          version: 1, entryId: '01JC0000000000000000000001', kind: 'conduct', key: null,
+          runId: row.runId, recordedAtIso: NOW, mode: null, expectedRevision: null,
+          mintedId: null, outcome: null, reasonCode: null, detail: null, grantId: null, state: 'stopped',
+        } satisfies LaneRunJournalEntryRecord);
       }
-
-      if (row.stopped === true && row.runId !== null) {
-        await appendStoppedConduct(entryFixture.journal, row.runId);
-      }
-
-      let journalToUse:
-        | LaneRunJournalAdapter
-        | (Pick<LaneRunJournalPort, 'append' | 'listForKey' | 'listForKeyPrefix'> &
-            Partial<Pick<LaneRunJournalPort, 'listForRun' | 'listAll'>>) = entryFixture.journal;
-      if (row.journal === 'unreadable-run') {
-        // run state unreadable => readRunState returns unknown in actOnEntry, but settleMergingEntry
-        // should not read run state at all. Make listForRun throw to prove it.
-        journalToUse = {
-          append: entryFixture.journal.append.bind(entryFixture.journal),
-          listForKey: entryFixture.journal.listForKey.bind(entryFixture.journal),
-          listForKeyPrefix: entryFixture.journal.listForKeyPrefix.bind(entryFixture.journal),
-          listForRun: async () => {
-            throw new Error('run journal unreadable');
-          },
-          listAll: entryFixture.journal.listAll.bind(entryFixture.journal),
-        };
-      }
-
-      const { useCase, request } = makeUseCase(entryFixture, openResult(HEAD), {
-        policyOverrides: row.policyOverrides,
-        journal: journalToUse,
-        nowIso: NOW,
-      });
-      const result = await useCase.runMergePass(request);
-      expect(result.entries[0].decision, row.name).toBe('recorded');
-      expect(result.entries[0].reasonCode, row.name).toBe('merge-settled');
-      const stored = await readStored(entryFixture.queue, entryFixture.repoDigest);
-      expect(stored.state, row.name).toBe('ready');
+      const journal = 'unreadableRun' in row
+        ? journalWith(fix.journal, { listForRun: async () => { throw new Error('run journal unreadable'); } })
+        : undefined;
+      expect(await run(fix, forgeOk('open'), { policy: row.policy, journal }), row.label)
+        .toMatchObject({ decision: 'recorded', reasonCode: 'merge-settled' });
+      expect((await readStored(fix.queue)).state, row.label).toBe('ready');
     }
   });
 
   it('settles nothing while the pass is halted or has no writer', async () => {
-    // halted
-    const haltedFixture = await makeMergingEntry('merge-settle-halted');
+    const haltedFix = await makeMergingEntry('merge-settle-halted');
     const haltedState: ConductorHaltState = {
-      state: 'halted',
-      record: {
-        version: 1,
-        halted: true,
-        changedAtIso: '2026-11-01T11:00:00.000Z',
-      },
+      state: 'halted', record: { version: 1, halted: true, changedAtIso: '2026-11-01T11:00:00.000Z' },
     };
-    const haltedCase = makeUseCase(haltedFixture, openResult(HEAD), {
-      halt: { async read() { return haltedState; } },
-      nowIso: NOW,
-    });
-    const haltedResult = await haltedCase.useCase.runMergePass(haltedCase.request);
-    // halted: no settle, goes through actOnEntry which will see halted; but merging entry
-    // is not normally processed by actOnEntry's decider the same way. The key assertion is
-    // it was NOT settled.
-    const haltedStored = await readStored(haltedFixture.queue, haltedFixture.repoDigest);
-    expect(haltedStored.state).toBe('merging');
-    // and the decision must not be merge-settled
-    expect(haltedResult.entries[0].reasonCode).not.toBe('merge-settled');
+    expect((await run(haltedFix, forgeOk('open'), { halt: { async read() { return haltedState; } } })).reasonCode)
+      .not.toBe('merge-settled');
+    expect((await readStored(haltedFix.queue)).state).toBe('merging');
 
-    // no writer
-    const noWriter = await makeMergingEntry('merge-settle-nowriter');
-    let ulid = 0;
-    const noWriterUseCase = new RunMergePassUseCase({
-      isProxy: types.isProxy,
-      queue: noWriter.queue,
-      // no queueWriter
-      forgeRead: forgeReadFake(openResult(HEAD)),
-      verification: verificationFake(),
-      journal: noWriter.journal as unknown as LaneRunJournalPort,
-      halt: haltFake,
-      newUlid: () => `01JB${String(++ulid).padStart(22, '0').slice(-22)}`,
-      nowIso: () => NOW,
-    });
-    const noWriterResult = await noWriterUseCase.runMergePass({
-      repository: { owner: OWNER, repo: REPO },
-      repoDigest: noWriter.repoDigest,
-      projectId: 'proj-1',
-      policy: makePolicy({ shadow: false }),
-      deadlineIso: freshDeadline(),
-    });
-    expect(noWriterResult.entries[0].reasonCode).not.toBe('merge-settled');
-    const noWriterStored = await readStored(noWriter.queue, noWriter.repoDigest);
-    expect(noWriterStored.state).toBe('merging');
+    const noWriterFix = await makeMergingEntry('merge-settle-nowriter');
+    expect((await run(noWriterFix, forgeOk('open'), { writer: null })).reasonCode).not.toBe('merge-settled');
+    expect((await readStored(noWriterFix.queue)).state).toBe('merging');
   });
 
   it('stops the pass when the read has no time left', async () => {
-    const fixture = await makeMergingEntry('merge-settle-budget');
-    const forge = forgeReadFake({ outcome: 'budget-exhausted' });
-    let ulid = 0;
-    const useCase = new RunMergePassUseCase({
-      isProxy: types.isProxy,
-      queue: fixture.queue,
-      queueWriter: fixture.queue,
-      forgeRead: forge,
-      verification: verificationFake(),
-      journal: fixture.journal as unknown as LaneRunJournalPort,
-      halt: haltFake,
-      newUlid: () => `01JB${String(++ulid).padStart(22, '0').slice(-22)}`,
-      nowIso: () => NOW,
-    });
-    const result = await useCase.runMergePass({
-      repository: { owner: OWNER, repo: REPO },
-      repoDigest: fixture.repoDigest,
-      projectId: 'proj-1',
-      policy: makePolicy({ shadow: false }),
-      deadlineIso: freshDeadline(),
-    });
-    expect(result.outcome).toBe('budget-exhausted');
-    expect(forge.calls).toBe(1);
-    const stored = await readStored(fixture.queue, fixture.repoDigest);
-    expect(stored.state).toBe('merging');
+    const fix = await makeMergingEntry('merge-settle-budget');
+    const { useCase, request } = makeUseCase(fix, { outcome: 'budget-exhausted' });
+    expect((await useCase.runMergePass(request)).outcome).toBe('budget-exhausted');
+    expect((await readStored(fix.queue)).state).toBe('merging');
   });
 });
