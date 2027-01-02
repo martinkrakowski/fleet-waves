@@ -831,37 +831,68 @@ describe('WorkspaceAdapter refreshFromMain, real git', () => {
     it.each(['lane', 'main', 'both'] as const)(
       'keeps the conflict when a side changed the mode of the list: %s',
       async (changed) => {
-        const { origin, worktree, baseCommit } = listRepos(['merge-queue-settle', 'merge-train-candidate']);
-        // lane adds one line at the same place and may set the list to mode 755
-        writeFileSync(join(worktree, 'packages/work-execution/src/domain/merge-rule-checks.ts'), 'export {};\n');
-        writeFileSync(join(worktree, BARREL), listText('merge-queue-settle', 'merge-rule-checks', 'merge-train-candidate'));
-        if (changed === 'lane' || changed === 'both') {
-          chmodSync(join(worktree, BARREL), 0o755);
-        }
-        git(worktree, 'add', '-A');
-        git(worktree, 'commit', '--quiet', '-m', 'lane adds');
-        const laneHead = git(worktree, 'rev-parse', 'HEAD');
-        // main adds one line at the same place and may set the list to mode 755
-        writeFileSync(join(origin, 'packages/work-execution/src/domain/merge-rule-size.ts'), 'export {};\n');
-        writeFileSync(join(origin, BARREL), listText('merge-queue-settle', 'merge-rule-size', 'merge-train-candidate'));
-        if (changed === 'main' || changed === 'both') {
-          chmodSync(join(origin, BARREL), 0o755);
-        }
-        git(origin, 'add', '-A');
-        git(origin, 'commit', '--quiet', '-m', 'main adds');
+        // The same edits with plain 100644 modes are joined, so a constant refusal cannot satisfy this test.
+        const prepare = async (mode: 0o644 | 0o755) => {
+          const { origin, worktree, baseCommit } = listRepos(['merge-queue-settle', 'merge-train-candidate']);
+          // lane adds one line at the same place and may set the list to mode 755
+          writeFileSync(join(worktree, 'packages/work-execution/src/domain/merge-rule-checks.ts'), 'export {};\n');
+          writeFileSync(join(worktree, BARREL), listText('merge-queue-settle', 'merge-rule-checks', 'merge-train-candidate'));
+          if (mode === 0o755 && (changed === 'lane' || changed === 'both')) {
+            chmodSync(join(worktree, BARREL), 0o755);
+          }
+          git(worktree, 'add', '-A');
+          git(worktree, 'commit', '--quiet', '-m', 'lane adds');
+          const laneHead = git(worktree, 'rev-parse', 'HEAD');
+          // main adds one line at the same place and may set the list to mode 755
+          writeFileSync(join(origin, 'packages/work-execution/src/domain/merge-rule-size.ts'), 'export {};\n');
+          writeFileSync(join(origin, BARREL), listText('merge-queue-settle', 'merge-rule-size', 'merge-train-candidate'));
+          if (mode === 0o755 && (changed === 'main' || changed === 'both')) {
+            chmodSync(join(origin, BARREL), 0o755);
+          }
+          git(origin, 'add', '-A');
+          git(origin, 'commit', '--quiet', '-m', 'main adds');
+          const newMain = git(origin, 'rev-parse', 'HEAD');
 
-        const result = await new WorkspaceAdapter({ executor: inputExecutor, barrelRegenerationArgv: ['false'] }).refreshFromMain({
-          worktreePath: worktree,
-          oldBaseCommit: baseCommit,
-          headCommit: laneHead,
-        });
+          let stagesChecked = 0;
+          let stagesRead = 0;
+          const executor: CommandExecutorPort = {
+            async run(argv, options) {
+              const command = subcommandOf(argv);
+              if (command.startsWith('ls-files --stage -z -- ' + BARREL)) {
+                stagesChecked += 1;
+              }
+              if (command.startsWith('show :1:' + BARREL)) {
+                stagesRead += 1;
+              }
+              return inputExecutor.run(argv, options);
+            },
+          };
+          const result = await new WorkspaceAdapter({ executor, barrelRegenerationArgv: ['false'] }).refreshFromMain({
+            worktreePath: worktree,
+            oldBaseCommit: baseCommit,
+            headCommit: laneHead,
+          });
+          return { worktree, laneHead, newMain, result, stagesChecked, stagesRead };
+        };
 
-        expect(result).toEqual({ outcome: 'conflict' });
-        expect(git(worktree, 'rev-parse', 'HEAD')).toBe(laneHead);
-        expect(git(worktree, 'status', '--porcelain')).toBe('');
-        expect(git(worktree, 'symbolic-ref', 'HEAD')).toBe('refs/heads/fleet/run-example');
+        const plain = await prepare(0o644);
+        expect(plain.result).toMatchObject({ outcome: 'refreshed', newBaseCommit: plain.newMain });
+        expect(plain.stagesChecked).toBe(1);
+        expect(plain.stagesRead).toBe(1);
+        const allNames = ['merge-queue-settle', 'merge-rule-checks', 'merge-rule-size', 'merge-train-candidate'].sort((a, b) =>
+          a.toLowerCase().localeCompare(b.toLowerCase()),
+        );
+        expect(git(plain.worktree, 'show', 'HEAD:' + BARREL)).toBe(listText(...allNames).trimEnd());
+
+        const modeChanged = await prepare(0o755);
+        expect(modeChanged.result).toEqual({ outcome: 'conflict' });
+        expect(modeChanged.stagesChecked).toBe(1);
+        expect(modeChanged.stagesRead).toBe(0);
+        expect(git(modeChanged.worktree, 'rev-parse', 'HEAD')).toBe(modeChanged.laneHead);
+        expect(git(modeChanged.worktree, 'status', '--porcelain')).toBe('');
+        expect(git(modeChanged.worktree, 'symbolic-ref', 'HEAD')).toBe(BRANCH_REF);
       },
-      60_000,
+      120_000,
     );
 
     it.each(['hash-object', 'update-index', 'checkout-index'])(
