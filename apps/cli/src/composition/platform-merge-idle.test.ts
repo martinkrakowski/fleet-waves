@@ -39,14 +39,14 @@ function lease(scope: string, leaseUntilIso: string): DaemonLeaseRecord {
   return { version: 1, scope, holderId: 'tick-01ARZ3NDEKTSV4RRFFQ69G5FAV', fence: 1, leaseUntilIso };
 }
 
-function intent(key: string): LaneRunJournalEntryRecord {
+function intent(key: string, recordedAtMs = 0): LaneRunJournalEntryRecord {
   return {
     version: 1,
     entryId: '01ARZ3NDEKTSV4RRFFQ69G5FAV',
     kind: 'intent',
     key,
     runId: 'run-01ARZ3NDEKTSV4RRFFQ69G5FAV',
-    recordedAtIso: END_ISO,
+    recordedAtIso: new Date(END_MS + recordedAtMs).toISOString(),
     mode: null,
     expectedRevision: null,
     mintedId: null,
@@ -62,16 +62,21 @@ function result(
   key: string,
   outcome: LaneRunJournalEntryRecord['outcome'],
   reasonCode: string | null = null,
+  recordedAtMs = 0,
 ): LaneRunJournalEntryRecord {
-  return { ...intent(key), kind: 'result', outcome, reasonCode };
+  return { ...intent(key, recordedAtMs), kind: 'result', outcome, reasonCode };
 }
 
-/** The answer for one repository, `afterMs` after the end of its lease. */
-async function statusAfter(afterMs: number, entries: readonly LaneRunJournalEntryRecord[] | 'throw'): Promise<string> {
+/** The answer for one repository, `afterMs` after the end of its lease. `null` is a missing lease file. */
+async function statusAfter(
+  afterMs: number,
+  entries: readonly LaneRunJournalEntryRecord[] | 'throw',
+  storedLease: DaemonLeaseRecord | null = lease(SCOPE_A, END_ISO),
+): Promise<string> {
   const answer = await createPlatformMergeIdle({
     shellFolderConfigured: true,
     readMergePolicy: async () => policyOf(REPO_A),
-    readLease: async () => lease(SCOPE_A, END_ISO),
+    readLease: async () => storedLease,
     listMergeEntries: async () => {
       if (entries === 'throw') {
         throw new Error('unreadable');
@@ -92,6 +97,7 @@ describe('createPlatformMergeIdle', () => {
     let policyCalls = 0;
     let leaseCalls = 0;
     let journalCalls = 0;
+    const prefixes: string[] = [];
     const answer = await createPlatformMergeIdle({
       shellFolderConfigured: true,
       readMergePolicy: async () => {
@@ -102,7 +108,8 @@ describe('createPlatformMergeIdle', () => {
         leaseCalls += 1;
         return null;
       },
-      listMergeEntries: async () => {
+      listMergeEntries: async (prefix) => {
+        prefixes.push(prefix);
         journalCalls += 1;
         return [];
       },
@@ -111,7 +118,8 @@ describe('createPlatformMergeIdle', () => {
     expect(answer).toEqual({ status: 'idle' });
     expect(policyCalls).toBe(1);
     expect(leaseCalls).toBe(1);
-    expect(journalCalls).toBe(0);
+    expect(journalCalls).toBe(1);
+    expect(prefixes).toEqual([`merge/${DIGEST_A}/`]);
   });
 
   it('is busy until 60 seconds after a merge lease has ended', async () => {
@@ -427,5 +435,82 @@ describe('createPlatformMergeIdle', () => {
     expect(policyCalls).toBe(1);
     expect(leaseCalls).toBe(1);
     expect(journalCalls).toBe(0);
+  });
+
+  it('without a lease file waits until ten minutes after the intent of an open write', async () => {
+    const mergePr = mergeKey(DIGEST_A, 'merge-pr');
+    const updateBranch = mergeKey(DIGEST_A, 'update-branch');
+    const postStatus = mergeKey(DIGEST_A, 'post-status');
+    const old = -20 * MINUTE_MS;
+    const open: readonly (readonly [string, readonly LaneRunJournalEntryRecord[]])[] = [
+      ['a merge without a result', [intent(mergePr)]],
+      ['a branch update without a result', [intent(updateBranch)]],
+      ['a status post without a result', [intent(postStatus)]],
+      ['an ambiguous merge', [intent(mergePr), result(mergePr, 'ambiguous')]],
+      ['a young retry beside an old base key', [intent(mergePr, old), result(mergePr, 'not-started', 'absent', old), intent(`${mergePr}/r1`)]],
+      ['a result without an intent', [result(mergePr, 'ambiguous')]],
+      ['a late ambiguous result nine minutes after the intent', [intent(mergePr), result(mergePr, 'ambiguous', null, 9 * MINUTE_MS)]],
+    ];
+    for (const [name, entries] of open) {
+      expect(await statusAfter(0, entries, null), name).toBe('busy');
+      expect(await statusAfter(10 * MINUTE_MS - 1, entries, null), name).toBe('busy');
+      expect(await statusAfter(10 * MINUTE_MS, entries, null), name).toBe('idle');
+    }
+  });
+
+  it('without a lease file is idle when no write is open', async () => {
+    const mergePr = mergeKey(DIGEST_A, 'merge-pr');
+    const settled: readonly (readonly [string, readonly LaneRunJournalEntryRecord[]])[] = [
+      ['nothing was written', []],
+      ['a completed merge', [intent(mergePr), result(mergePr, 'completed')]],
+      ['a clear no of the forge', [intent(mergePr), result(mergePr, 'not-started', 'forge-conflict')]],
+      ['an open check, which writes nothing at the forge', [intent(`merge/${DIGEST_A}/42/001122334455/macos-verify/a1`)]],
+      ['a damaged key without an intent that is ten minutes old', [result(mergePr, 'ambiguous', null, -10 * MINUTE_MS)]],
+    ];
+    for (const [name, entries] of settled) {
+      expect(await statusAfter(0, entries, null), name).toBe('idle');
+      expect(await statusAfter(5 * MINUTE_MS, entries, null), name).toBe('idle');
+    }
+    expect(await statusAfter(0, [intent(mergePr)])).toBe('busy');
+  });
+
+  it('without a lease file is unknown when the journal cannot be read, also beside a busy repository', async () => {
+    const busyLease = lease(SCOPE_B, END_ISO);
+    for (const repos of [[REPO_A, REPO_B], [REPO_B, REPO_A]]) {
+      const make = (throwJournal: boolean) => createPlatformMergeIdle({
+        shellFolderConfigured: true,
+        readMergePolicy: async () => policyOf(...repos),
+        readLease: async (scope: string) => (scope === SCOPE_B ? busyLease : null),
+        listMergeEntries: async () => { if (throwJournal) throw new Error('unreadable'); return []; },
+        nowIso: () => END_ISO,
+      });
+      expect(await make(true)).toEqual({ status: 'unknown' });
+      expect(await make(false)).toEqual({ status: 'busy' });
+    }
+  });
+
+  it('beside a lease an old open write waits for the end of the lease, without one it does not', async () => {
+    const old = [intent(mergeKey(DIGEST_A, 'merge-pr'), -20 * MINUTE_MS)];
+    expect(await statusAfter(60_000, old)).toBe('busy');
+    expect(await statusAfter(10 * MINUTE_MS - 1, old)).toBe('busy');
+    expect(await statusAfter(10 * MINUTE_MS, old)).toBe('idle');
+    expect(await statusAfter(0, old, null)).toBe('idle');
+    expect(await statusAfter(60_000, old, null)).toBe('idle');
+  });
+
+  it('without a lease file asks for the merge keys of each repository with its own prefix', async () => {
+    const prefixes: string[] = [];
+    const entries = [intent(mergeKey(DIGEST_B, 'merge-pr'))];
+    const ask = (...repos: readonly { readonly owner: string; readonly repo: string }[]) => createPlatformMergeIdle({
+      shellFolderConfigured: true,
+      readMergePolicy: async () => policyOf(...repos),
+      readLease: async () => null,
+      listMergeEntries: async (prefix) => { prefixes.push(prefix); return entries.filter((entry) => entry.key?.startsWith(prefix)); },
+      nowIso: () => END_ISO,
+    });
+    expect(await ask(REPO_A)).toEqual({ status: 'idle' });
+    expect(await ask(REPO_A, REPO_B)).toEqual({ status: 'busy' });
+    expect(await ask(REPO_B, REPO_A)).toEqual({ status: 'busy' });
+    expect(prefixes).toEqual([`merge/${DIGEST_A}/`, `merge/${DIGEST_A}/`, `merge/${DIGEST_B}/`, `merge/${DIGEST_B}/`, `merge/${DIGEST_A}/`]);
   });
 });
