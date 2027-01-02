@@ -232,6 +232,8 @@ describe('merge-pass builders', () => {
     expect(dropNotificationEvent('forge-error-exhausted')).toBe('forge-error-exhausted');
     expect(dropNotificationEvent('closed')).toBe('dropped');
     expect(parkNotificationEvent('veto-hold')).toBe('veto-hold');
+    expect(parkNotificationEvent('forge-refused')).toBe('forge-error-exhausted');
+    expect(parkNotificationEvent('forge-error')).toBe('parked');
     expect(parkNotificationEvent('threads')).toBe('parked');
   });
 });
