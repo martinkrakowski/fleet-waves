@@ -2,7 +2,9 @@
  * CiSuiteResultsAdapter: the whole test suites of one exact head, read from CI's required `gate`.
  *
  * The evidence is the newest `pull_request` run of `.github/workflows/gate.yml` for that head in this
- * repository. The suites pass only when that run is finished, its one job named exactly `gate` succeeded and
+ * repository, under its earlier or its current name. A run of a fork or of another repository is left out; when
+ * the newest run does not say readably whose it is, the answer is unreadable and no older run stands in for it.
+ * The suites pass only when that run is finished, its one job named exactly `gate` succeeded and
  * every suite job did too. `gate` also succeeds when CI skipped the suites of a documents-only change; then the
  * files of the pull request are read here as well, and the suites are `not-applicable`, never passed. Suites
  * left out of any other change are `unavailable`.
@@ -11,8 +13,11 @@
  *
  * On a failed `gate` each failing job is counted against the suite it runs. The first attempt is run again
  * once, failed jobs only, when a job ended without a result or when every file the failing logs name is on
- * the gate flake list. Log text is bounded and screened as a local command's output is.
+ * the gate flake list. A suite with a job that ended without a result is never reported as passed. Log text is
+ * bounded and screened as a local command's output is.
  */
+
+import { sameRepository } from '@fleet/shared';
 
 import type { GhInvocationResult } from './ForgeActionAdapter.adapter.js';
 import { extractFailingFiles } from './GateFailingFile.helper.js';
@@ -120,6 +125,17 @@ function suiteJobsOf(jobs: readonly JobFact[]): 'succeeded' | 'skipped' | 'neith
   return all('success') ? 'succeeded' : all('skipped') ? 'skipped' : 'neither';
 }
 
+function isRepositoryName(value: unknown): value is string {
+  const parts = typeof value === 'string' ? value.split('/') : [];
+  return parts.length === 2 && parts.every(isValidRepositorySegment);
+}
+
+/** Whether a run and its head both belong to the repository asked for; null when one of the two names is unreadable. */
+function isOwnRun(run: Record<string, unknown>, repository: string): boolean | null {
+  const names = [run.head_repository, run.repository].map((named) => (isRecord(named) ? named.full_name : undefined));
+  return names.every(isRepositoryName) ? names.every((name) => sameRepository(name, repository)) : null;
+}
+
 /** The newest gate run of this head, `null` when there is none, `undefined` when the answer cannot be read. */
 function newestRunOf(text: string, headSha: string, repository: string): RunFact | null | undefined {
   const runs = parseObject(text)?.workflow_runs;
@@ -127,19 +143,29 @@ function newestRunOf(text: string, headSha: string, repository: string): RunFact
     return undefined;
   }
   let newest: RunFact | null = null;
+  let newestUnreadable = 0;
   for (const run of runs as unknown[]) {
     if (!isRecord(run) || !isId(run.id) || !isId(run.run_attempt)) {
       return undefined;
     }
-    const from = isRecord(run.head_repository) ? run.head_repository.full_name : undefined;
-    if (run.head_sha !== headSha || run.event !== 'pull_request' || run.path !== WORKFLOW_PATH || from !== repository) {
+    if ([run.head_sha, run.event, run.path].some((field) => typeof field !== 'string')) {
+      return undefined;
+    }
+    if (run.head_sha !== headSha || run.event !== 'pull_request' || run.path !== WORKFLOW_PATH) {
+      continue;
+    }
+    const own = isOwnRun(run, repository);
+    if (own === null) {
+      newestUnreadable = Math.max(newestUnreadable, run.id);
+    }
+    if (own !== true) {
       continue;
     }
     if (newest === null || run.id > newest.id) {
       newest = { id: run.id, attempt: run.run_attempt, completed: run.status === 'completed', baseSha: baseShaOf(run, headSha) };
     }
   }
-  return newest;
+  return newestUnreadable > (newest?.id ?? 0) ? undefined : newest;
 }
 
 /** Every job of the run's latest attempt, or null when the list is unreadable, incomplete or of another head. */
@@ -288,8 +314,13 @@ export class CiSuiteResultsAdapter implements CiSuiteResultsPort {
       if (started !== null || (after !== null && after !== undefined && (after.attempt > 1 || !after.completed))) {
         return { outcome: 'pending', reason: `gate run ${run.id} is being run again` };
       }
+      if (after?.id !== run.id) {
+        return { outcome: 'pending', reason: `the state of gate run ${run.id} could not be read again` };
+      }
     }
-    if (failed.length === 0) {
+    // A suite whose job ended without a result is unknown, unless another of its jobs failed.
+    const failedSuites = new Set(failed.map(({ job }) => suiteIndexOf(suites, job.name)));
+    if (failed.length === 0 || notPassed.some((job) => !failedSuites.has(suiteIndexOf(suites, job.name)))) {
       return { outcome: 'unavailable', reason: `gate run ${run.id} ended without a test result` };
     }
     return { outcome: 'evaluated', results: suiteResults(suites, failed, run.id) };
@@ -323,16 +354,19 @@ export class CiSuiteResultsAdapter implements CiSuiteResultsPort {
   }
 }
 
-/** One result per suite asked for. A failure no asked suite explains counts against the first, so a red gate never reads as passed. */
+/** The asked suite a job counts against. One that no asked suite explains counts against the first, so a red gate never reads as passed. */
+function suiteIndexOf(suites: readonly (readonly string[])[], jobName: string): number {
+  return Math.max(0, suites.findIndex((argv) => argv[argv.length - 1] === suiteOfJob(jobName)));
+}
+
+/** One result per suite asked for. */
 function suiteResults(
   suites: readonly (readonly string[])[],
   failed: readonly FailedJob[],
   runId: number,
 ): readonly CiSuiteResult[] {
-  const indexOfJob = ({ job }: FailedJob): number =>
-    Math.max(0, suites.findIndex((argv) => argv[argv.length - 1] === suiteOfJob(job.name)));
   return suites.map((_, index) => {
-    const mine = failed.filter((entry) => indexOfJob(entry) === index);
+    const mine = failed.filter((entry) => suiteIndexOf(suites, entry.job.name) === index);
     if (mine.length === 0) {
       return { verdict: 'pass', detail: `its jobs succeeded in CI run ${runId}` };
     }
