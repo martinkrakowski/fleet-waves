@@ -119,7 +119,8 @@ export type ManageCutoverRefusalReason =
   | 'journal-capacity-exceeded'
   | 'park-digest-mismatch'
   | 'park-journal-append-failed'
-  | 'park-release-conflict';
+  | 'park-release-conflict'
+  | 'shell-not-stopped';
 
 export type ManageCutoverUnknownReason =
   | 'deadline-exceeded'
@@ -140,7 +141,9 @@ export type ManageCutoverUnknownReason =
   | 'retirement-ledger-unknown-version'
   | 'merge-policy-unreadable'
   | 'merge-queue-unreadable'
-  | 'merge-queue-write-failed';
+  | 'merge-queue-write-failed'
+  | 'shell-stop-write-failed'
+  | 'shell-stop-unreadable';
 
 export type ManageCutoverResult =
   | ManageCutoverStatusResult
