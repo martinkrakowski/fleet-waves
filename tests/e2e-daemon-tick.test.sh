@@ -2,7 +2,7 @@
 # End-to-end tests of the daemon tick over a fake `gh` (lane DT14, daemon-tick
 # plan §4.3). Run it as `sh tests/e2e-daemon-tick.test.sh` after `yarn build`.
 #
-# Coverage of `MERGE_PARK_REASONS` is 13 of 13, split by what is reachable today:
+# Coverage of `MERGE_PARK_REASONS` is 14 of 14, split by what is reachable today:
 #   - through `daemon tick` + tests/e2e/fake-gh.sh (real CLI composition, real
 #     merge pass, real queue/journal/status files): `checks`, `threads`,
 #     `forge-error`, `update-refused` and `owner-merge`. A DIRTY pull
@@ -13,7 +13,8 @@
 #     still defers `macos-verify`, `veto`, premerge carry and disjointness to
 #     DT9b/KS5 and always reports `premergeCarry: unknown` and
 #     `disjointness: not-applicable`): `conflict`, `premerge`, `macos`,
-#     `update-churn`, `disjointness`, `veto-hold`, `policy-unreadable`, `carry-evidence-timeout`, plus
+#     `update-churn`, `disjointness`, `veto-hold`, `policy-unreadable`, `carry-evidence-timeout`,
+#     `forge-refused` (written only after a live merge attempt), plus
 #     `veto.mode: shadow` (`would-hold`).
 # The tick tests also cover the forge-unreachable wake probe (§4.3(4)),
 # concurrent-tick lease contention, the §4.3(1) shadow `would-merge`
@@ -417,6 +418,9 @@ expect 'decider veto shadow: marked would-hold' "$(json_eval "$DECISION" d.vetoS
 
 decision_case 'refusal_non_array_required_contexts: a non-array parks policy-unreadable' '{"policy":{"requiredContexts":"gate"}}' park policy-unreadable policy-unreadable
 
+decision_case 'decider forge-refused: a held entry waits with green facts' "{\"entry\":{$READY_ENTRY,\"state\":\"parked\",\"reason\":\"forge-refused\"}}" wait forge-refused forge-refused
+decision_case 'decider forge-refused: another park without a pause is taken up again' "{\"entry\":{$READY_ENTRY,\"state\":\"parked\",\"reason\":\"forge-error\"}}" enter ''
+
 decision_case 'refusal_null_entry_and_null_head: a null entry waits' '{"hostile":"null-entry"}' wait facts-inconsistent
 decision_case 'refusal_null_entry_and_null_head: a null head waits' '{"hostile":"null-head"}' wait facts-inconsistent
 decision_case 'refusal_throwing_getter_never_throws: a throwing getter waits' '{"hostile":"throwing-getter"}' wait facts-inconsistent
@@ -458,7 +462,7 @@ for reason in $reasons; do
     *) bad "MERGE_PARK_REASONS: $reason has no test" ;;
   esac
 done
-expect 'MERGE_PARK_REASONS: the list still has 13 codes' "$count" 13
+expect 'MERGE_PARK_REASONS: the list still has 14 codes' "$count" 14
 
 if [ "$fails" -eq 0 ]; then
   echo 'e2e-daemon-tick: all tests passed'

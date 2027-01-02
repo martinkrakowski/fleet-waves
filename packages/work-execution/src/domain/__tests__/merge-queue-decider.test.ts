@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   MERGE_QUEUE_DEFAULT_MAX_ATTEMPTS,
   computeMergeBackoffIso,
+  decideAfterForgeAction,
   decideMergeStep,
 } from '../merge-queue-decider.js';
 import type { MergeRepoPolicy, MergeStepDecision, MergeStepFacts } from '../merge-queue-decider.js';
@@ -1010,6 +1011,112 @@ describe('backoff helper', () => {
 describe('defaults', () => {
   it('defaults maxAttempts to the lane retry cap', () => {
     expect(MERGE_QUEUE_DEFAULT_MAX_ATTEMPTS).toBe(9);
+  });
+});
+
+describe('after a merge the forge did not do', () => {
+  const held = {
+    kind: 'park',
+    reason: 'forge-refused',
+    detail: null,
+    backoff: false,
+    notBeforeIso: null,
+  } as const;
+
+  it('pauses longer after every merge that did not happen', () => {
+    const expected = [
+      '2026-11-01T12:08:00.000Z',
+      '2026-11-01T12:16:00.000Z',
+      '2026-11-01T12:30:00.000Z',
+      '2026-11-01T12:30:00.000Z',
+      '2026-11-01T12:30:00.000Z',
+    ];
+    let entry = makeEntry({ attempt: 0 });
+    for (const notBeforeIso of expected) {
+      const decision = decideAfterForgeAction(entry, 'again', NOW);
+      expect(decision).toEqual({
+        kind: 'park',
+        reason: 'forge-error',
+        detail: null,
+        backoff: true,
+        notBeforeIso,
+        nextAttempt: entry.attempt + 1,
+      });
+      if (decision.kind !== 'park') {
+        throw new Error('expected a park');
+      }
+      entry = makeEntry({ attempt: decision.nextAttempt });
+    }
+  });
+
+  it('holds the entry after six tries', () => {
+    expect(decideAfterForgeAction(makeEntry({ attempt: 4 }), 'again', NOW)).toEqual({
+      kind: 'park',
+      reason: 'forge-error',
+      detail: null,
+      backoff: true,
+      notBeforeIso: '2026-11-01T12:30:00.000Z',
+      nextAttempt: 5,
+    });
+    expect(decideAfterForgeAction(makeEntry({ attempt: 5 }), 'again', NOW)).toEqual({ ...held, nextAttempt: 5 });
+  });
+
+  it('drops for a conflict and holds for a clear no', () => {
+    expect(decideAfterForgeAction(makeEntry({ attempt: 3 }), 'conflict', NOW)).toEqual({
+      kind: 'drop',
+      reason: 'conflict',
+      detail: null,
+    });
+    expect(decideAfterForgeAction(makeEntry({ attempt: 3 }), 'hold', NOW)).toEqual({ ...held, nextAttempt: 3 });
+  });
+
+  it('holds the entry when it cannot work out a pause', () => {
+    expect(decideAfterForgeAction(makeEntry({ attempt: 2 }), 'again', 'not-a-time')).toEqual({ ...held, nextAttempt: 2 });
+    // @ts-expect-error an unrecognized follow-up is held, not thrown
+    expect(decideAfterForgeAction(makeEntry({ attempt: 2 }), 'unknown', NOW)).toEqual({ ...held, nextAttempt: 2 });
+    expect(decideAfterForgeAction(makeEntry({ attempt: 2 }), 'again', NOW)).toEqual({
+      kind: 'park',
+      reason: 'forge-error',
+      detail: null,
+      backoff: true,
+      notBeforeIso: '2026-11-01T12:30:00.000Z',
+      nextAttempt: 3,
+    });
+  });
+
+  it('never merges a held entry', () => {
+    expectWait(decideMergeStep(makeReadyEntry({ state: 'parked', reason: 'forge-refused' }), makeOpenFacts(), makePolicy(), NOW), 'forge-refused');
+    const ordinary = makeReadyEntry({ state: 'parked', reason: 'forge-error', notBeforeIso: null });
+    expect(decideMergeStep(ordinary, makeOpenFacts(), makePolicy(), NOW)).toEqual({
+      kind: 'enter',
+      state: 'ready',
+      verifiedHeadOid: HEAD,
+      verifiedBy: 'contexts',
+      policyRevision: 'rev-1',
+    });
+    expect(decideMergeStep({ ...ordinary, state: 'ready' }, makeOpenFacts(), makePolicy(), NOW)).toMatchObject({
+      kind: 'act',
+      action: 'merge-pr',
+    });
+  });
+
+  it('a held entry still follows the pull request', () => {
+    const parked = makeReadyEntry({ state: 'parked', reason: 'forge-refused' });
+    expectWait(
+      decideMergeStep(parked, makeOpenFacts({ pr: { status: 'merged', headOid: HEAD } }), makePolicy(), NOW),
+      'already-merged',
+    );
+    expect(
+      decideMergeStep(parked, makeOpenFacts({ pr: { status: 'closed', headOid: HEAD } }), makePolicy(), NOW),
+    ).toEqual({ kind: 'drop', reason: 'closed', detail: null });
+    expect(
+      decideMergeStep(
+        parked,
+        makeOpenFacts({ pr: { status: 'open', headOid: HEAD_2, mergeStateStatus: 'CLEAN' }, reReadHeadOid: HEAD_2 }),
+        makePolicy(),
+        NOW,
+      ),
+    ).toEqual({ kind: 'supersede', liveHeadOid: HEAD_2 });
   });
 });
 
