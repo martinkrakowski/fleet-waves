@@ -258,14 +258,11 @@ describe('ManageCutoverUseCase rollback', () => {
     }
     resetSpies(h);
     const result = await (setByCutover ? h.useCase : useCaseWithStop(h)).execute(rollbackRequest());
-    expect(result).toMatchObject({
-      outcome: 'completed',
-      move: 'rollback',
-      key: 'cutover/rollback@1',
-      replayed: false,
-      state: 'rolled-back',
-      revision: 2,
-    });
+    expect(result).toEqual(
+      setByCutover
+        ? expect.objectContaining({ outcome: 'completed', move: 'rollback', key: 'cutover/rollback@1', replayed: false, state: 'rolled-back', revision: 2 })
+        : { outcome: 'refused', reason: 'kill-all-pause-set' },
+    );
     expect((await h.daemonPause.read()).state).toBe('paused');
     expect((await h.trainPause.read()).status).toBe(setByCutover ? 'clear' : 'paused');
     expect(h.spies.trainPauseSet).toHaveBeenCalledTimes(setByCutover ? 1 : 0);
@@ -273,10 +270,11 @@ describe('ManageCutoverUseCase rollback', () => {
       status: 'ok',
       record: { state: 'rolled-back', revision: 2, trainPauseSetByCutover: false, rolledBackAtIso: NOW, switchedAtIso: SWITCHED_AT },
     });
-    expect(await journalEntries(h, 'cutover/rollback@1')).toEqual([
-      expect.objectContaining({ kind: 'intent' }),
-      expect.objectContaining({ kind: 'result', outcome: 'completed' }),
-    ]);
+    expect(await journalEntries(h, 'cutover/rollback@1')).toEqual(
+      setByCutover
+        ? [expect.objectContaining({ kind: 'intent' }), expect.objectContaining({ kind: 'result', outcome: 'completed' })]
+        : [expect.objectContaining({ kind: 'intent' })],
+    );
   });
 
   it('refuses before recording an intent when there is nothing to roll back', async () => {
@@ -483,11 +481,8 @@ describe('ManageCutoverUseCase switch', () => {
 
     // A later rollback leaves the pre-existing pause alone.
     resetSpies(h);
-    expect(await useCaseWithStop(h).execute(rollbackRequest())).toMatchObject({
-      outcome: 'completed',
-      state: 'rolled-back',
-      revision: 2,
-    });
+    expect(await useCaseWithStop(h).execute(rollbackRequest())).toEqual({ outcome: 'refused', reason: 'kill-all-pause-set' });
+    expect(await h.repo.read()).toMatchObject({ status: 'ok', record: { state: 'rolled-back', revision: 2 } });
     expect(h.spies.trainPauseSet).not.toHaveBeenCalled();
     expect((await h.trainPause.read()).status).toBe('paused');
   });
@@ -1454,7 +1449,8 @@ describe('ManageCutoverUseCase switch pause ownership', () => {
     expect(await savedPauseOwnership(h)).toBe(false);
 
     resetSpies(h);
-    expect(await useCaseWithStop(h).execute(rollbackRequest())).toMatchObject({ outcome: 'completed', state: 'rolled-back' });
+    expect(await useCaseWithStop(h).execute(rollbackRequest())).toEqual({ outcome: 'refused', reason: 'kill-all-pause-set' });
+    expect(await h.repo.read()).toMatchObject({ status: 'ok', record: { state: 'rolled-back', revision: 2 } });
     expect(h.spies.trainPauseSet).not.toHaveBeenCalled();
     expect((await h.trainPause.read()).status).toBe('paused');
   });
@@ -1485,7 +1481,8 @@ describe('ManageCutoverUseCase switch pause ownership', () => {
     expect(await savedPauseOwnership(h)).toBe(false);
 
     resetSpies(h);
-    expect(await useCaseWithStop(h).execute(rollbackRequest())).toMatchObject({ outcome: 'completed', state: 'rolled-back' });
+    expect(await useCaseWithStop(h).execute(rollbackRequest())).toEqual({ outcome: 'refused', reason: 'kill-all-pause-set' });
+    expect(await h.repo.read()).toMatchObject({ status: 'ok', record: { state: 'rolled-back', revision: 2 } });
     expect(h.spies.trainPauseSet).not.toHaveBeenCalled();
     expect((await h.trainPause.read()).status).toBe('paused');
   });
