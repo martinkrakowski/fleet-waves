@@ -135,6 +135,8 @@ import type { DetachedGateJobsOptions } from './DetachedGateJobs.helper.js';
 import { SEQUENCE_DEADLINE_SLACK_SECONDS, sequenceSupervisorRef } from './GateSequence.helper.js';
 import { CLONE_GIT_CONFIG_PINS, RECORDED_OBJECTS_GIT_ENV_VARS, ownRepositoryIsReadable } from './GitClonePinning.helper.js';
 import { hostVerbsOf } from './HostVerbs.helper.js';
+import { readPackageLinks, removeLinkedPackages } from './LinkedPackages.helper.js';
+import type { HostRead } from './LinkedPackages.helper.js';
 import type { GateJobRecord } from '../../application/ports/out/GatePredicatePort.out-port.js';
 
 /** One deleted path and whether the package.json of its matching folder could be read. */
@@ -890,6 +892,11 @@ function isUsableRun(run: unknown): run is CommandRunResult {
     return false;
   }
   return true;
+}
+
+/** What a usable run that succeeded printed, or null. */
+function succeededOutput(run: unknown): string | null {
+  return isUsableRun(run) && run.error === undefined && run.exitCode === 0 ? run.stdout : null;
 }
 
 /** The typed error codes a `CommandRunResult.errorCode` may carry. */
@@ -3443,7 +3450,10 @@ export class GatePredicateAdapter implements GatePredicatePort {
    * `yarn install --immutable` through the same executor and gate-slot
    * wrapper as the commands, then probe again. Ready when the state file is
    * (or becomes) present; otherwise not ready, with the install's exit code
-   * and duration. The returned closure is per `evaluateGatePredicates` call
+   * and duration. Packages that are links out of the worktree do not count as
+   * installed: they are removed, without following a link, before that one
+   * install. When they cannot be read or removed safely, nothing is
+   * installed. The returned closure is per `evaluateGatePredicates` call
    * and never shared across gate runs.
    */
   private environmentInstaller(
@@ -3467,7 +3477,10 @@ export class GatePredicateAdapter implements GatePredicatePort {
     budget: GateSlotBudget,
     detached?: DetachedGateContext,
   ): Promise<EnvironmentReadiness> {
-    if (await this.stateFilePresent(executor, worktreePath)) {
+    const statePresent = await this.stateFilePresent(executor, worktreePath);
+    const host: HostRead = async (argv, options) => succeededOutput(await executor.run(argv, options));
+    const links = await readPackageLinks(host, worktreePath);
+    if (statePresent && links !== 'outside') {
       return { ready: true };
     }
     // Only a yarn project can need an install: a worktree without a
@@ -3477,6 +3490,17 @@ export class GatePredicateAdapter implements GatePredicatePort {
       return { ready: true };
     }
     const started = this.nowMs();
+    // An install that this gate run already started is never pulled away from under itself.
+    const installStarted = detached?.known.has(detached.keyHash + '-install') === true;
+    const trackedFiles = async (pathspecs: readonly string[]): Promise<string | null> =>
+      succeededOutput(await this.runGit(executor, worktreePath, ['ls-files', '-z', '--', ...pathspecs]));
+    const installable =
+      installStarted ||
+      links === 'inside' ||
+      (links === 'outside' && (await removeLinkedPackages(host, worktreePath, trackedFiles)));
+    if (!installable) {
+      return { ready: false, exitCode: null, durationMs: this.nowMs() - started };
+    }
     let installExitCode: number | null = null;
     let installRun: unknown;
     try {
@@ -3521,7 +3545,9 @@ export class GatePredicateAdapter implements GatePredicatePort {
     }
     const outputTail = boundedInstallOutputTail(installRun);
     const installed =
-      installExitCode === 0 && (await this.stateFilePresent(executor, worktreePath));
+      installExitCode === 0 &&
+      (await this.stateFilePresent(executor, worktreePath)) &&
+      (links !== 'outside' || (await readPackageLinks(host, worktreePath)) === 'inside');
     if (installed) {
       return { ready: true };
     }

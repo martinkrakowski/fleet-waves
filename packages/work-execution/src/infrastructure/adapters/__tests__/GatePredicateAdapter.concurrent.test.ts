@@ -86,7 +86,7 @@ class RecordingExecutor implements CommandExecutorPort {
 
   async run(argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> {
     // The environment probe is not a command predicate; it never counts.
-    if (argv[0] === 'test') {
+    if (argv[0] === 'test' || argv[0] === 'find') {
       return { exitCode: 0, signal: null, stdout: '', stderr: '' };
     }
     if (argv.includes('git')) {
@@ -753,7 +753,7 @@ describe('GatePredicateAdapter static commands before tests', () => {
 
     async run(argv: readonly string[]): Promise<CommandRunResult> {
       const ok = (stdout: string): CommandRunResult => ({ exitCode: 0, signal: null, stdout, stderr: '' });
-      if (argv[0] === 'test') return ok('');
+      if (argv[0] === 'test' || argv[0] === 'find') return ok('');
       if (argv.includes('git')) {
         return ok(argv.includes('--verify') ? TREE + '\n' : argv.includes('rev-parse') ? HEAD + '\n' : argv.includes('rev-list') ? '2\n' : '');
       }
