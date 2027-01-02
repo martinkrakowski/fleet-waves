@@ -1859,7 +1859,7 @@ type EnvironmentReadiness =
     };
 
 /**
- * Packages that no further try can repair, reported like a missing tool (exit 127): when a second gate finds the same,
+ * Packages that this gate could not repair, reported like a missing tool (exit 127): when a second gate finds the same,
  * the run stops for a person and no fix round is spent.
  */
 function unrepairable(refusal: PackageRefusal, durationMs: number): EnvironmentReadiness {
@@ -3521,9 +3521,6 @@ export class GatePredicateAdapter implements GatePredicatePort {
       succeededOutput(await this.runGit(executor, worktreePath, ['ls-files', '-z', '--', ...pathspecs]));
     if (links === 'outside' && !installStarted) {
       const removal = await removeLinkedPackages(host, worktreePath, trackedFiles);
-      if (removal === 'unanswered') {
-        return { ready: false, exitCode: null, durationMs: this.nowMs() - started };
-      }
       if (removal !== 'removed') {
         return unrepairable(removal, this.nowMs() - started);
       }

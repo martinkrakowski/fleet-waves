@@ -3,7 +3,7 @@
 // gate command are stand-ins.
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -28,6 +28,7 @@ let root: string;
 let worktree: string;
 let shared: string;
 let installs: number;
+let removal: readonly string[];
 
 function write(path: string, text = 'x'): void {
   mkdirSync(dirname(path), { recursive: true });
@@ -88,6 +89,7 @@ async function gate(
       }
       const cutOff = other.cutOff === true && argv.includes('fleet-remove-packages');
       const env = cutOff ? { ...process.env, PATH: `${rmThatOnlyTakesLinks()}:${process.env.PATH}` } : process.env;
+      if (argv.includes('fleet-remove-packages')) removal = argv;
       const run = spawnSync(argv[0]!, argv.slice(1), { cwd: options?.cwd, encoding: 'utf8', env });
       if (cutOff) return { exitCode: null, signal: null, stdout: '', stderr: '', error: 'timed out', errorCode: 'timeout' };
       return { exitCode: run.status, signal: run.signal, stdout: run.stdout, stderr: run.stderr };
@@ -120,6 +122,7 @@ beforeEach(() => {
   worktree = join(root, 'worktree');
   shared = join(root, 'shared');
   installs = 0;
+  removal = [];
   for (const folder of [worktree, shared]) {
     for (const file of ['package.json', 'yarn.lock', 'packages/shared/package.json', 'apps/cli/package.json']) {
       write(join(folder, file));
@@ -188,7 +191,7 @@ describe('a gate on a worktree with linked packages', () => {
 
   it('installs at the next gate when a removal was cut off after the links were gone', async () => {
     linkEveryEntry();
-    expect(await gate(undefined, worktree, { cutOff: true })).toMatchObject({ ...NOT_INSTALLED, exitCode: null });
+    expect(await gate(undefined, worktree, { cutOff: true })).toMatchObject(refused('packages link out of the worktree, and their removal gave no answer in time'));
     expect(existsSync(join(worktree, 'node_modules/typescript'))).toBe(false);
     expect(lstatSync(join(worktree, 'node_modules/@fleet/shared')).isSymbolicLink()).toBe(true);
     expect(installs).toBe(0);
@@ -252,6 +255,25 @@ describe('a gate on a worktree with linked packages', () => {
     const before = contentOf(shared);
     expect(await gate()).toMatchObject(INSTALLED);
     expect(contentOf(shared)).toEqual(before);
+  });
+
+  it('ends the removal on its own host before the caller gives up on it', async () => {
+    linkEveryEntry();
+    expect(await gate()).toMatchObject(INSTALLED);
+    expect(removal.slice(0, 5)).toEqual(['timeout', '-k', '5', '100', 'sh']);
+  });
+
+  it.skipIf(process.getuid?.() === 0)('installs nothing and gives the reason when the packages cannot be removed', async () => {
+    linkEveryEntry();
+    write(join(worktree, 'apps/cli/node_modules/closed/index.js'));
+    chmodSync(join(worktree, 'apps/cli/node_modules/closed'), 0o555);
+    try {
+      expect(await gate()).toMatchObject(refused('packages link out of the worktree, and node_modules could not be removed'));
+      expect(installs).toBe(0);
+      expect(readFileSync(join(shared, 'node_modules/typescript/index.js'), 'utf8')).toBe('x');
+    } finally {
+      chmodSync(join(worktree, 'apps/cli/node_modules/closed'), 0o755);
+    }
   });
 
   it('removes and installs nothing and gives the reason when git tracks a file among the packages', async () => {
