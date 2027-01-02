@@ -32,15 +32,19 @@ import {
   computeMergeBackoffIso,
   decideMergeStep,
   MergeNotificationAdapter,
+  MERGE_LONG_WAIT_REASONS,
   MERGE_PARK_REASONS,
+  MERGE_RULE_PARK_REASONS,
   MERGE_QUEUE_UPDATE_HOURLY_CAP,
   RunMergePassUseCase,
   sha256HexDigest,
   type GhInvocationResult,
+  type MergePolicyRules,
   type MergeRepoPolicy,
+  type MergeRuleModes,
   type MergeStepFacts,
 } from '@fleet/work-execution';
-import type { FleetInstallation } from '@fleet/installation';
+import { MERGE_RULE_MODES, MERGE_RULE_NAMES, type FleetInstallation, type MergeRulesPolicy } from '@fleet/installation';
 
 import { createFleetCliRuntime, type FleetCliRuntime, type FleetCliRuntimeOptions } from '../../composition.js';
 import { runCli, type CliIo } from '../../index.js';
@@ -76,7 +80,11 @@ interface RepoConfig {
   readonly shadow?: boolean;
   readonly unattended?: boolean;
   readonly updateBranch?: boolean;
+  readonly mergeRules?: unknown;
 }
+
+/** True only when each of two types takes the other. */
+type Same<Left, Right> = [Left, Right] extends [Right, Left] ? true : false;
 
 function installation(repo: RepoConfig = {}): FleetInstallation {
   return {
@@ -597,6 +605,9 @@ describe('S2 shadow park-reasons e2e (narrowed per owner decision 2026-11-17)', 
       'carry-evidence-timeout',
       // Written only after a live merge attempt.
       'forge-refused',
+      // Only for a merge rule in `enforce` and for waits that last too long; no tick of this file writes one.
+      ...MERGE_RULE_PARK_REASONS,
+      ...MERGE_LONG_WAIT_REASONS,
     ];
     for (const reason of MERGE_PARK_REASONS) {
       expect([...tested, ...deferredOrDropping], reason).toContain(reason);
@@ -608,6 +619,37 @@ describe('S2 shadow park-reasons e2e (narrowed per owner decision 2026-11-17)', 
 });
 
 describe('S2 refusal paths fail closed', () => {
+  it('refuses the tick for malformed merge rules and never reads them as off', async () => {
+    const run = async (mergeRules: unknown) => {
+      const h = harness({ mergeRules });
+      await enqueue(h.runtime, 1);
+      const result = await tick(h);
+      const asked = h.stub.calls.some((call) => call.args[1] === 'graphql');
+      return [result.code, lastJson(result.out).reasonCode ?? null, asked, entryFor(h.stateDir, 1).state];
+    };
+    const malformed: readonly unknown[] = [
+      null, 'off', 1, true, [], ['size'], { strange: 'off' }, { Size: 'off' }, { size: 'maybe' }, { size: null }, { size: true },
+      { size: undefined }, { size: 'Enforce' }, { size: 'off', strange: 'off' }, JSON.parse('{"__proto__":"off"}'),
+    ];
+    for (const mergeRules of malformed) {
+      expect(await run(mergeRules), JSON.stringify(mergeRules)).toEqual([1, 'policy-invalid', false, 'queued']);
+    }
+    for (const mergeRules of [{}, { size: 'off' }]) expect(await run(mergeRules)).toEqual([0, null, true, 'ready']);
+  });
+
+  it('knows the same merge rules and modes in the settings and in the merge pass', async () => {
+    // The compiler holds the types together: one rule or mode more on one side makes a line `false`.
+    const sameInPass: Same<Required<MergeRuleModes>, Required<MergePolicyRules>> = true;
+    const sameInFile: Same<Required<MergePolicyRules>, Required<MergeRulesPolicy>> = true;
+    expect([sameInPass, sameInFile]).toEqual([true, true]);
+    for (const name of MERGE_RULE_NAMES) {
+      if (name !== 'checks') expect(MERGE_PARK_REASONS, name).toContain(`rule-${name}`);
+      for (const mode of MERGE_RULE_MODES) {
+        expectTickExit(await tick(harness({ mergeRules: { [name]: mode } })), 0, `${name} ${mode}`);
+      }
+    }
+  });
+
   it('refuses the tick with installation-unreadable when the installation load throws', async () => {
     const h = harness({}, {
       loadInstallationForMergePolicy: (): never => {
