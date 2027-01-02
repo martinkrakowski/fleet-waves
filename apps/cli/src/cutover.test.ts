@@ -1055,3 +1055,30 @@ describe('cutover switch reads the recorded shadow ledger (SH8b)', () => {
     expect(result.out).not.toContain(stateDir);
   });
 });
+
+describe('fleet-v2 --help cutover lines', () => {
+  it('the help names every cutover move with its flags', async () => {
+    const result = await run(runtimeFor(), ['--help']);
+    expect(result.code).toBe(0);
+    const byMove = new Map<string, string[]>();
+    for (const line of result.out.split('\n')) {
+      if (!line.startsWith('  cutover ')) continue;
+      const move = line.trim().split(' ')[1];
+      const lines = byMove.get(move) ?? [];
+      lines.push(line);
+      byMove.set(move, lines);
+    }
+    const times = ['--now-iso', '--deadline-iso'];
+    const flagsOf: Readonly<Record<string, readonly string[]>> = {
+      switch: ['--expected-revision', '--operation-id', '--relaunch-plan-digest', ...times],
+      rollback: ['--expected-revision', '--operation-id', ...times],
+      retire: ['--expected-revision', '--operation-id', ...times],
+      'release-shell': ['--expected-revision', ...times],
+    };
+    for (const [move, flags] of Object.entries(flagsOf)) {
+      const lines = byMove.get(move) ?? [];
+      expect(lines, move).toHaveLength(1);
+      expect(lines[0]?.match(/--[a-z-]+/g), move).toEqual(flags);
+    }
+  });
+});
