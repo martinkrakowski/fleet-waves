@@ -19,10 +19,17 @@ export const OWNER_ALERT_TOPICS = [
   'credit-halted',
   'credit-low',
   'reviewer-silent',
+  'merge-held',
   'source-unreadable',
 ] as const;
 
 export type OwnerAlertTopic = (typeof OWNER_ALERT_TOPICS)[number];
+
+/**
+ * The topics added after the first release of the stored state. A state without one reads as never open, and
+ * one that says nothing is not stored, so a build that does not know it still reads the file.
+ */
+export const LATER_OWNER_ALERT_TOPICS: readonly OwnerAlertTopic[] = ['credit-halted', 'merge-held'];
 
 export type OwnerAlertMessageKind = 'alert' | 'reminder' | 'solved' | 'morning';
 
@@ -54,6 +61,8 @@ export interface OwnerAlertSignals {
   readonly creditHalted?: boolean;
   readonly creditLow?: boolean;
   readonly reviewerSilent?: boolean;
+  /** One key for each raise of a held merge, see `isHeldMergeKey`; each key is told once, without a waiting time. */
+  readonly mergesHeld?: readonly string[];
   readonly unreadableSources?: readonly string[];
   readonly activeRunsCount?: number;
 }
@@ -109,6 +118,8 @@ export interface OwnerAlertPlanState {
   readonly topics: Readonly<Record<OwnerAlertTopic, OwnerAlertTopicState>>;
   readonly recentSentAtIsos: readonly string[];
   readonly lastMorningLineDate: string | null;
+  /** The keys of the open held merges the owner was told about. */
+  readonly toldHolds: readonly string[];
 }
 
 export interface OwnerAlertMessage {
@@ -138,7 +149,7 @@ export function initialOwnerAlertPlanState(): OwnerAlertPlanState {
   for (const topic of OWNER_ALERT_TOPICS) {
     topics[topic] = emptyTopicState();
   }
-  return { topics, recentSentAtIsos: [], lastMorningLineDate: null };
+  return { topics, recentSentAtIsos: [], lastMorningLineDate: null, toldHolds: [] };
 }
 
 type ResolvedPolicy = Required<OwnerAlertPlanPolicy>;
@@ -160,6 +171,7 @@ interface NormalisedSignals {
   readonly creditHalted: boolean;
   readonly creditLow: boolean;
   readonly reviewerSilent: boolean;
+  readonly heldKeys: readonly string[];
   readonly unreadable: boolean;
   /** `null` when unknown: the morning line then has no number to name. */
   readonly activeRunsCount: number | null;
@@ -202,6 +214,14 @@ const HOUR_MS = 60 * MINUTE_MS;
 /** An ISO time that names its zone; without one it would be read in the zone of the host. */
 const ZONED_TIME_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+const HELD_MERGE_KEY_PATTERN = /^[0-9a-f]{16}$/;
+/** With keys of a fixed length this bounds what the stored state can hold of them. */
+export const MAX_HELD_MERGES = 2_000;
+
+/** Whether a value is the key of one raise of a held merge: 16 hexadecimal digits. */
+export function isHeldMergeKey(value: unknown): value is string {
+  return typeof value === 'string' && HELD_MERGE_KEY_PATTERN.test(value);
+}
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
@@ -304,6 +324,11 @@ function normaliseSignals(signalsInput: unknown): NormalisedSignals {
     if (total === null || (total > 0 && oldest === null)) return null;
     return { count: total, oldest: oldest ?? 0 };
   };
+  const held = read(raw.mergesHeld, (value) =>
+    Array.isArray(value) && value.length <= MAX_HELD_MERGES && value.every(isHeldMergeKey)
+      ? [...new Set(value)]
+      : null,
+  );
   const runs = read(raw.runsStopped, items);
   const signoff = read(raw.signoffWaiting, items);
   const sources = read(raw.unreadableSources, (value) =>
@@ -324,6 +349,7 @@ function normaliseSignals(signalsInput: unknown): NormalisedSignals {
     creditHalted: read(raw.creditHalted, flag) === true,
     creditLow: read(raw.creditLow, flag) === true,
     reviewerSilent: read(raw.reviewerSilent, flag) === true,
+    heldKeys: held ?? [],
     activeRunsCount: read(raw.activeRunsCount, count),
   };
   return { ...signals, unreadable: malformed || (sources ?? 0) > 0 };
@@ -354,6 +380,7 @@ function normaliseState(stateInput: unknown): {
   topics: Record<OwnerAlertTopic, WorkingTopic>;
   recentSentAtIsos: string[];
   lastMorningLineDate: string | null;
+  toldHolds: string[];
 } {
   const raw = asRecord(stateInput) ?? {};
   const rawTopics = asRecord(raw.topics) ?? {};
@@ -386,7 +413,8 @@ function normaliseState(stateInput: unknown): {
     typeof rawDate === 'string' && rawDate.length === 10 && DATE_PATTERN.test(rawDate)
       ? rawDate
       : null;
-  return { topics, recentSentAtIsos: recent, lastMorningLineDate };
+  const toldHolds = Array.isArray(raw.toldHolds) ? raw.toldHolds.filter(isHeldMergeKey) : [];
+  return { topics, recentSentAtIsos: recent, lastMorningLineDate, toldHolds };
 }
 
 function localTime(nowMs: number, timeZone: string): { hour: number; date: string } {
@@ -451,6 +479,12 @@ function signoffWaitingText(count: number, overdue: boolean): string {
   return `${subject} ${safeCount === 1 ? 'It is' : 'They are'} overdue.`;
 }
 
+function mergesHeldText(count: number): string {
+  return count <= 1
+    ? '1 merge is held and needs a decision.'
+    : `${count} merges are held and need a decision.`;
+}
+
 const SOLVED_TEXTS: Readonly<Record<OwnerAlertTopic, string>> = {
   'runs-stopped': 'Runs are moving again.',
   'signoff-waiting': 'Sign-offs are no longer waiting.',
@@ -461,6 +495,7 @@ const SOLVED_TEXTS: Readonly<Record<OwnerAlertTopic, string>> = {
   'credit-halted': 'The conductor is no longer stopped over the model credit.',
   'credit-low': 'The model credit is no longer low.',
   'reviewer-silent': 'The reviewer is answering again.',
+  'merge-held': 'No merge is held any more.',
   'source-unreadable': 'The list of problems can be read again.',
 };
 
@@ -495,6 +530,8 @@ function openText(
       return 'The model credit is low.';
     case 'reviewer-silent':
       return 'A reviewer is not answering.';
+    case 'merge-held':
+      return mergesHeldText(signals.heldKeys.length);
     case 'source-unreadable':
       return 'I cannot read the list of problems.';
   }
@@ -541,6 +578,8 @@ function readTopic(
       return signals.creditLow ? 'open' : nothing;
     case 'reviewer-silent':
       return signals.reviewerSilent ? 'open' : nothing;
+    case 'merge-held':
+      return signals.heldKeys.length > 0 ? 'open' : nothing;
     case 'source-unreadable':
       if (!signals.unreadable) return 'clear';
       return unreadableStreak >= policy.sourceUnreadableTicks ? 'open' : 'waiting';
@@ -631,6 +670,11 @@ export function planOwnerAlerts(
     const joinWindowMs = policy.joinWindowMinutes * MINUTE_MS;
     const reminderMs = policy.reminderMinutes * MINUTE_MS;
     const solvedClearMs = policy.solvedClearMinutes * MINUTE_MS;
+    // A lifted hold is forgotten, so the list never outgrows the open ones; what cannot be read stays as it was.
+    let toldHolds: readonly string[] = normalised.toldHolds;
+    if (signals.heldKeys.length > 0 || !signals.unreadable) {
+      toldHolds = toldHolds.filter((key) => signals.heldKeys.includes(key));
+    }
 
     const candidates: TopicCandidate[] = [];
     let nothingOpen = !signals.unreadable;
@@ -658,8 +702,10 @@ export function planOwnerAlerts(
       }
 
       if (reading === 'open') {
-        const kind = entry.announced ? 'reminder' : 'alert';
-        const due = sentBefore(joinWindowMs) && (kind === 'alert' || sentBefore(reminderMs));
+        // A hold the owner was not told about is told at once, also while a told one is open.
+        const untold = topic === 'merge-held' && signals.heldKeys.some((key) => !toldHolds.includes(key));
+        const kind = entry.announced && !untold ? 'reminder' : 'alert';
+        const due = untold || (sentBefore(joinWindowMs) && (kind === 'alert' || sentBefore(reminderMs)));
         if (due)
           candidates.push({
             topic,
@@ -677,11 +723,13 @@ export function planOwnerAlerts(
         }
       }
     }
-    // A closed credit halt outside the join window says nothing more: emptied, it leaves the stored file again.
-    const halted = working['credit-halted'];
-    const haltSentMs = parseIsoMs(halted.lastSentAtIso);
-    if (!halted.active && !halted.announced && haltSentMs !== null && nowMs - haltSentMs >= joinWindowMs) {
-      halted.lastSentAtIso = null;
+    // A closed later topic outside the join window says nothing more: emptied, it leaves the stored file again.
+    for (const topic of LATER_OWNER_ALERT_TOPICS) {
+      const later = working[topic];
+      const sentMs = parseIsoMs(later.lastSentAtIso);
+      if (!later.active && !later.announced && sentMs !== null && nowMs - sentMs >= joinWindowMs) {
+        later.lastSentAtIso = null;
+      }
     }
     // An announced problem is over for the owner only with its solved message.
     const allQuiet =
@@ -726,6 +774,7 @@ export function planOwnerAlerts(
         topicState.announced = update.kind !== 'solved';
         topicState.firstEmptyAtIso = null;
         topicState.lastSentAtIso = nowIso;
+        if (update.topic === 'merge-held') toldHolds = signals.heldKeys;
       }
       if (delivery.message.kind === 'morning') {
         lastMorningLineDate = local.date;
@@ -738,6 +787,7 @@ export function planOwnerAlerts(
         topics: working,
         recentSentAtIsos: recent,
         lastMorningLineDate,
+        toldHolds,
       },
     };
   } catch {

@@ -196,6 +196,30 @@ describe('SendOwnerAlertsUseCase', () => {  it('returns disabled without calling
     expect(await useCase.execute(req(at(NOON, 5)))).toEqual(done());
     expect(delivery.attempts).toHaveLength(1);
   });
+  it('keeps a held merge untold when its message fails and tells it at the next try', async () => {
+    const mergesHeld = ['00000000000000a1'];
+    const { useCase, store, delivery } = setup({ signals: { outcome: 'ok', signals: { mergesHeld } } });
+    delivery.answers = [{ outcome: 'unavailable', reason: 'delivery-failed' }];
+    expect(await useCase.execute(req())).toEqual(done(0, 1));
+    expect(store.state.planState.toldHolds).toEqual([]);
+    expect(await useCase.execute(req(at(NOON, 5)))).toEqual(done(1));
+    expect(store.state.planState.toldHolds).toEqual(mergesHeld);
+    expect(await useCase.execute(req(at(NOON, 10)))).toEqual(done());
+    expect(delivery.attempts).toHaveLength(2);
+  });
+  it('tells a held merge at the next tick when a second repeat was left out', async () => {
+    const mergesHeld = ['00000000000000a1'];
+    const { useCase, store, delivery } = setup({
+      state: storeState({ pendingClaim: {
+        claimId: 'crashed.again', kind: 'alert', topics: ['merge-held'], claimedAtIso: at(NOON, -4) } }),
+      signals: { outcome: 'ok', signals: { mergesHeld } },
+    });
+    expect(await useCase.execute(req())).toEqual(done(1));
+    expect(delivery.attempts).toEqual([]);
+    for (const minute of [5, 10]) await useCase.execute(req(at(NOON, minute)));
+    expect(delivery.attempts.map(({ body }) => body)).toEqual(['1 merge is held and needs a decision.']);
+    expect(store.state.planState.toldHolds).toEqual(mergesHeld);
+  });
   it('marks the repeat as such and repeats no more when it fails first and crashes later', async () => {
     const { useCase, store, delivery } = setup({
       state: storeState({ pendingClaim: {
