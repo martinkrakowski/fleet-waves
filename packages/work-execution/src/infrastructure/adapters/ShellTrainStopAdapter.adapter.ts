@@ -108,7 +108,10 @@ export class ShellTrainStopAdapter implements ShellTrainStopPort {
     if (answer.status !== 'ok') {
       return { status: 'unreadable' };
     }
-    return { status: isShellStopAcknowledged(mark.text, answer.text) ? 'stopped' : 'stopping', revision };
+    if (isShellStopAcknowledged(mark.text, answer.text)) {
+      return { status: 'stopped', revision, atIso: mark.mark.atIso };
+    }
+    return { status: 'stopping', revision };
   }
 
   async requestStop(request: MoveRequest): Promise<ShellTrainStopWriteResult> {

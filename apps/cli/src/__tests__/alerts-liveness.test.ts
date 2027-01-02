@@ -575,13 +575,25 @@ describe('the stop mark of the train', () => {
   const LIFTED = 'shell 3 2026-12-29T13:00:00.000Z\n';
   const OLD_TICK = '2026-12-29T13:00:00.000Z';
   const QUIET = ['The merge train has been quiet for an hour.'];
+  const SWITCHED_RECORD_REV2 = {
+    schemaVersion: 1,
+    revision: 2,
+    state: 'switched',
+    updatedAtIso: '2026-12-29T12:00:00.000Z',
+    switchedAtIso: '2026-12-29T12:00:00.000Z',
+    rolledBackAtIso: null,
+    retiredAtIso: null,
+    relaunchPlanDigest: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    trainPauseSetByCutover: true,
+  };
 
   /** A train folder with its last tick, and the mark and the answer when given. */
-  function trainDir(files: { tick?: string; mark?: string; answer?: string }): string {
+  function trainDir(files: { tick?: string; mark?: string; answer?: string; cutover?: unknown }): string {
     const dir = makeStateDir();
     if (files.tick !== undefined) writeFileSync(join(dir, 'status.json'), JSON.stringify({ at: files.tick }));
     if (files.mark !== undefined) writeFileSync(join(dir, 'merge-owner'), files.mark);
     if (files.answer !== undefined) writeFileSync(join(dir, 'merge-owner.ack'), files.answer);
+    if (files.cutover !== undefined) writeFileSync(join(dir, 'cutover.json'), JSON.stringify(files.cutover));
     return dir;
   }
 
@@ -625,14 +637,21 @@ describe('the stop mark of the train', () => {
 
   it('reports no quiet train once the stop is answered', async () => {
     for (const tick of [TICK_ISO, OLD_TICK, undefined]) {
-      const signals = await readTrain(trainDir({ tick, mark: MARK, answer: MARK }));
+      const signals = await readTrain(trainDir({ tick, mark: MARK, answer: MARK, cutover: SWITCHED_RECORD_REV2 }));
       expect(signals).toStrictEqual(STOPPED);
       expect(told(signals)).toEqual([]);
     }
+    // The record decides: the same answered mark is not a stop on purpose when no platform merge owns it.
+    const noRecord = await readTrain(trainDir({ tick: OLD_TICK, mark: MARK, answer: MARK }));
+    expect(noRecord).toStrictEqual({
+      conductorLastFinishedPassAtIso: PASS_ISO,
+      trainLastTickAtIso: '2026-12-29T12:00:00.000Z',
+    });
+    expect(told(noRecord)).toEqual(['The merge train has been quiet for 2 hours.']);
   });
 
   it('watches the train again after the stop is lifted', async () => {
-    const dir = trainDir({ tick: OLD_TICK, mark: MARK, answer: MARK });
+    const dir = trainDir({ tick: OLD_TICK, mark: MARK, answer: MARK, cutover: SWITCHED_RECORD_REV2 });
     expect(await readTrain(dir)).toStrictEqual(STOPPED);
 
     writeFileSync(join(dir, 'merge-owner'), LIFTED);
@@ -663,12 +682,235 @@ describe('the stop mark of the train', () => {
 
   it('finds the mark in a folder named by a link or by a relative path', async () => {
     const plain = trainDir({ tick: TICK_ISO });
-    const stopped = trainDir({ tick: TICK_ISO, mark: MARK, answer: MARK });
+    const stopped = trainDir({ tick: TICK_ISO, mark: MARK, answer: MARK, cutover: SWITCHED_RECORD_REV2 });
     for (const [dir, expected] of [[plain, watched(TICK_ISO)], [stopped, STOPPED]] as const) {
       const link = join(makeStateDir(), 'train');
       symlinkSync(dir, link);
       expect(await readTrain(link)).toStrictEqual(expected);
       expect(await readTrain(relative(process.cwd(), dir))).toStrictEqual(expected);
     }
+  });
+
+  it('reports no quiet train while the platform merges', async () => {
+    const retiredRecordRev3 = {
+      schemaVersion: 1,
+      revision: 3,
+      state: 'retired',
+      updatedAtIso: '2026-12-29T12:30:00.000Z',
+      switchedAtIso: '2026-12-29T12:00:00.000Z',
+      rolledBackAtIso: null,
+      retiredAtIso: '2026-12-29T12:30:00.000Z',
+      relaunchPlanDigest: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      trainPauseSetByCutover: false,
+    };
+    for (const cutover of [SWITCHED_RECORD_REV2, retiredRecordRev3]) {
+      const signals = await readTrain(trainDir({ tick: OLD_TICK, mark: MARK, answer: MARK, cutover }));
+      expect(signals).toEqual(STOPPED);
+      expect(told(signals)).toEqual([]);
+    }
+  });
+
+  it('reports a stopped train that still ticks while nobody merges', async () => {
+    const shadow = {
+      schemaVersion: 1,
+      revision: 1,
+      state: 'shadow',
+      updatedAtIso: '2026-12-29T11:00:00.000Z',
+      switchedAtIso: null,
+      rolledBackAtIso: null,
+      retiredAtIso: null,
+      relaunchPlanDigest: null,
+      trainPauseSetByCutover: false,
+    };
+    const rolledBack = {
+      schemaVersion: 1,
+      revision: 3,
+      state: 'rolled-back',
+      updatedAtIso: '2026-12-29T11:30:00.000Z',
+      switchedAtIso: '2026-12-29T11:00:00.000Z',
+      rolledBackAtIso: '2026-12-29T11:30:00.000Z',
+      retiredAtIso: null,
+      relaunchPlanDigest: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      trainPauseSetByCutover: false,
+    };
+    const switchedLower = { ...SWITCHED_RECORD_REV2, revision: 1, updatedAtIso: '2026-12-29T11:00:00.000Z', switchedAtIso: '2026-12-29T11:00:00.000Z' };
+    const switchedHigher = { ...SWITCHED_RECORD_REV2, revision: 3, updatedAtIso: '2026-12-29T11:00:00.000Z', switchedAtIso: '2026-12-29T11:00:00.000Z' };
+    for (const cutover of [undefined, shadow, rolledBack, switchedLower, switchedHigher]) {
+      const signals = await readTrain(
+        trainDir({ tick: TICK_ISO, mark: MARK, answer: MARK, ...(cutover === undefined ? {} : { cutover }) }),
+      );
+      expect(signals).toEqual({
+        conductorLastFinishedPassAtIso: PASS_ISO,
+        trainLastTickAtIso: '2026-12-29T12:00:00.000Z',
+      });
+      expect(told(signals)).toEqual(['The merge train has been quiet for 2 hours.']);
+    }
+  });
+
+  it('waits for the limit after a fresh stop mark', async () => {
+    const recentMark = 'platform 2 2026-12-29T13:30:01.000Z\n';
+    const recentAnswer = recentMark;
+    const below = await readTrain(trainDir({ tick: TICK_ISO, mark: recentMark, answer: recentAnswer }));
+    expect(below).toEqual({
+      conductorLastFinishedPassAtIso: PASS_ISO,
+      trainLastTickAtIso: '2026-12-29T13:30:01.000Z',
+    });
+    expect(told(below)).toEqual([]);
+
+    const atMark = 'platform 2 2026-12-29T13:30:00.000Z\n';
+    const at = await readTrain(trainDir({ tick: TICK_ISO, mark: atMark, answer: atMark }));
+    expect(at).toEqual({
+      conductorLastFinishedPassAtIso: PASS_ISO,
+      trainLastTickAtIso: '2026-12-29T13:30:00.000Z',
+    });
+    expect(told(at)).toEqual(['The merge train has been quiet for 30 minutes.']);
+  });
+
+  it('counts a rollback under way from its record and not from the old mark', async () => {
+    const oldMark = 'platform 2 2026-12-29T12:00:00.000Z\n';
+    const rolledBack = {
+      schemaVersion: 1,
+      revision: 3,
+      state: 'rolled-back',
+      updatedAtIso: '2026-12-29T13:30:01.000Z',
+      switchedAtIso: '2026-12-29T11:00:00.000Z',
+      rolledBackAtIso: '2026-12-29T13:30:01.000Z',
+      retiredAtIso: null,
+      relaunchPlanDigest: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      trainPauseSetByCutover: false,
+    };
+    const below = await readTrain(trainDir({ tick: TICK_ISO, mark: oldMark, answer: oldMark, cutover: rolledBack }));
+    expect(below).toEqual({
+      conductorLastFinishedPassAtIso: PASS_ISO,
+      trainLastTickAtIso: '2026-12-29T13:30:01.000Z',
+    });
+    expect(told(below)).toEqual([]);
+
+    const atLimit = {
+      ...rolledBack,
+      updatedAtIso: '2026-12-29T13:30:00.000Z',
+      rolledBackAtIso: '2026-12-29T13:30:00.000Z',
+    };
+    const at = await readTrain(trainDir({ tick: TICK_ISO, mark: oldMark, answer: oldMark, cutover: atLimit }));
+    expect(at).toEqual({
+      conductorLastFinishedPassAtIso: PASS_ISO,
+      trainLastTickAtIso: '2026-12-29T13:30:00.000Z',
+    });
+    expect(told(at)).toEqual(['The merge train has been quiet for 30 minutes.']);
+
+    const beforeMark = {
+      ...rolledBack,
+      updatedAtIso: '2026-12-29T11:00:00.000Z',
+      rolledBackAtIso: '2026-12-29T11:00:00.000Z',
+    };
+    const olderRecord = await readTrain(trainDir({ tick: TICK_ISO, mark: oldMark, answer: oldMark, cutover: beforeMark }));
+    expect(olderRecord).toEqual({
+      conductorLastFinishedPassAtIso: PASS_ISO,
+      trainLastTickAtIso: '2026-12-29T12:00:00.000Z',
+    });
+    expect(told(olderRecord)).toEqual(['The merge train has been quiet for 2 hours.']);
+
+    const futureRecord = {
+      ...rolledBack,
+      updatedAtIso: '2026-12-29T14:05:00.000Z',
+      rolledBackAtIso: '2026-12-29T14:05:00.000Z',
+    };
+    const future = await readTrain(trainDir({ tick: TICK_ISO, mark: oldMark, answer: oldMark, cutover: futureRecord }));
+    expect(future).toEqual({
+      conductorLastFinishedPassAtIso: PASS_ISO,
+      trainLastTickAtIso: '2026-12-29T12:00:00.000Z',
+    });
+    expect(told(future)).toEqual(['The merge train has been quiet for 2 hours.']);
+  });
+
+  it('names a stop mark without a usable time', async () => {
+    const futureAt = new Date(NOW_MS + 5 * 60_000).toISOString();
+    const cases: Array<Pick<ShellTrainStopPort, 'read'>> = [
+      { read: async () => ({ status: 'stopped', revision: 2, atIso: futureAt }) },
+      { read: async () => ({ status: 'stopped', revision: 2 }) },
+      { read: async () => ({ status: 'stopped', revision: 2, atIso: 'not-a-time' }) },
+    ];
+    for (const trainStop of cases) {
+      const signals = await readTrain(trainDir({ tick: TICK_ISO, mark: MARK, answer: MARK }), trainStop);
+      expect(signals).toEqual({
+        conductorLastFinishedPassAtIso: PASS_ISO,
+        unreadableSources: ['train-stop'],
+      });
+      let state = { ...initialOwnerAlertPlanState(), lastMorningLineDate: '2026-12-29' as string | null };
+      const ticks = ['2026-12-29T14:00:00.000Z', '2026-12-29T14:15:00.000Z', '2026-12-29T14:30:00.000Z'];
+      let messages: string[] = [];
+      for (const nowIso of ticks) {
+        const plan = planOwnerAlerts(signals, { enabled: true }, state, nowIso);
+        messages = plan.messages.map(({ text }) => text);
+        state = plan.nextState;
+      }
+      expect(messages).toEqual(['I cannot read the list of problems.']);
+    }
+  });
+
+  it('names an unreadable cutover record', async () => {
+    const damaged = trainDir({ tick: TICK_ISO, mark: MARK, answer: MARK });
+    writeFileSync(join(damaged, 'cutover.json'), '{not json');
+    const damagedSignals = await readTrain(damaged);
+    expect(damagedSignals).toEqual({
+      conductorLastFinishedPassAtIso: PASS_ISO,
+      trainLastTickAtIso: '2026-12-29T12:00:00.000Z',
+      unreadableSources: ['cutover-record'],
+    });
+
+    const unknown = trainDir({ tick: TICK_ISO, mark: MARK, answer: MARK, cutover: { ...SWITCHED_RECORD_REV2, schemaVersion: 99 } });
+    const unknownSignals = await readTrain(unknown);
+    expect(unknownSignals).toEqual({
+      conductorLastFinishedPassAtIso: PASS_ISO,
+      trainLastTickAtIso: '2026-12-29T12:00:00.000Z',
+      unreadableSources: ['cutover-record'],
+    });
+
+    const throwing = trainDir({ tick: TICK_ISO, mark: MARK, answer: MARK });
+    const throwingSignals = await readOwnerAlertLivenessSignals({
+      stateDir: throwing,
+      nowIso: NOW,
+      trainStateDir: throwing,
+      passTrace: fakePassTrace({ outcome: 'listed', traces: [validTraceRow(PASS_ISO)] }),
+      halt: fakeHalt(CLEAR),
+      cutoverRecord: {
+        read: async () => {
+          throw new Error('boom');
+        },
+      },
+    });
+    expect(throwingSignals).toEqual({
+      conductorLastFinishedPassAtIso: PASS_ISO,
+      trainLastTickAtIso: '2026-12-29T12:00:00.000Z',
+      unreadableSources: ['cutover-record'],
+    });
+  });
+
+  it('does not read the cutover record without an answered mark', async () => {
+    let calls = 0;
+    const cutoverRecord = {
+      read: async () => {
+        calls += 1;
+        return { status: 'unreadable' as const };
+      },
+    };
+    const cases = [
+      trainDir({ tick: OLD_TICK }),
+      trainDir({ tick: OLD_TICK, mark: LIFTED, answer: MARK }),
+      trainDir({ tick: OLD_TICK, mark: MARK }),
+      trainDir({ tick: OLD_TICK, mark: '', answer: '' }),
+    ];
+    for (const dir of cases) {
+      const signals = await readOwnerAlertLivenessSignals({
+        stateDir: dir,
+        nowIso: NOW,
+        trainStateDir: dir,
+        passTrace: fakePassTrace({ outcome: 'listed', traces: [validTraceRow(PASS_ISO)] }),
+        halt: fakeHalt(CLEAR),
+        cutoverRecord,
+      });
+      expect(signals.trainStoppedOnPurpose).toBeUndefined();
+    }
+    expect(calls).toBe(0);
   });
 });
