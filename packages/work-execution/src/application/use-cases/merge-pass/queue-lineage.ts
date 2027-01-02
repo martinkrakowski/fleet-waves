@@ -113,7 +113,9 @@ function hasLiftingOperator(
  * Second, over the entry itself and then the `supersedes` chain: a `null`, a
  * record of another `repoDigest` or `pullRequest`, or `adopt` gives false;
  * `operator` ends the walk with true; `conductor`, `cli` and `update` go on
- * until the chain ends without an adopted entry.
+ * until the chain ends without an adopted entry. `records` must be the whole
+ * queue list: an empty or stale list that does not contain the entry itself
+ * gives false, rather than assuming there is no adoption.
  */
 export function hasOrdinaryOrigin(
   entry: MergeQueueEntryRecord,
@@ -125,6 +127,7 @@ export function hasOrdinaryOrigin(
   const first = current.record;
   const byId = new Map<string, MergeQueueEntryRecord>();
   if (!hasLiftingOperator(first, records, nowIso, byId)) return false;
+  if (!byId.has(first.entryId)) return false;
   for (const value of [first, ...predecessorsOf(first, [...byId.values()])]) {
     if (value === null) return false;
     const record = byId.get(value.entryId) ?? value;

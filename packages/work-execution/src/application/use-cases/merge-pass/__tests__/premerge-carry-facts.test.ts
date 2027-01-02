@@ -316,13 +316,14 @@ describe('gatherAdoptedPremergeCarry', () => {
     const earlier = { owner: 'martinkrakowski', repo: 'fleet-v2' };
     const currentDigest = 'a'.repeat(64);
     const earlierDigest = 'd'.repeat(64);
-    const rows: Array<{ second: LandAdoptionReadResult | 'throw' | 'no-digest'; expected: boolean }> = [
+    const rows: Array<{ second: LandAdoptionReadResult | 'throw' | 'no-digest' | 'digest-throw'; expected: boolean }> = [
       { second: { status: 'missing' }, expected: true },
       { second: { status: 'ok', record: adoption({ repositoryDigest: earlierDigest }) }, expected: false },
       { second: { status: 'unreadable' }, expected: false },
       { second: { status: 'unknown-version' }, expected: false },
       { second: 'throw', expected: false },
       { second: 'no-digest', expected: false },
+      { second: 'digest-throw', expected: false },
     ];
 
     for (const row of rows) {
@@ -340,12 +341,15 @@ describe('gatherAdoptedPremergeCarry', () => {
             if (row.second === 'throw') {
               throw new Error('adoption store exploded');
             }
-            return row.second === 'no-digest' ? { status: 'missing' } : row.second;
+            return row.second === 'no-digest' || row.second === 'digest-throw' ? { status: 'missing' } : row.second;
           },
         },
         receiptCarryEvidence: rig().deps.receiptCarryEvidence,
         adoptionRepositoryDigest: (repository) => {
           digests.push(repository);
+          if (row.second === 'digest-throw' && repository.repo === earlier.repo) {
+            throw new Error('digest exploded');
+          }
           if (row.second === 'no-digest' && repository.repo === earlier.repo) {
             return null;
           }
@@ -357,7 +361,7 @@ describe('gatherAdoptedPremergeCarry', () => {
       expect(out.fact).toEqual({ status: 'unknown' });
       expect(out.adopted).toBe(false);
       const expectedCalls = [{ repositoryDigest: currentDigest, pullRequest: 12 }];
-      if (row.second !== 'no-digest') {
+      if (row.second !== 'no-digest' && row.second !== 'digest-throw') {
         expectedCalls.push({ repositoryDigest: earlierDigest, pullRequest: 12 });
       }
       expect(calls).toEqual(expectedCalls);

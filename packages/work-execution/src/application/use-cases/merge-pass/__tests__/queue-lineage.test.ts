@@ -188,13 +188,15 @@ describe('hasOrdinaryOrigin', () => {
     expect(hasOrdinaryOrigin(current, [current, adopt, droppedAt(4, 'operator', 2), secondAdopt], LATER_NOW)).toBe(false);
   });
 
-  it('accepts an entry again after a later operator entry, as a retry makes one', () => {
+  it('accepts an entry again after a later operator entry, as a retry makes one, and refuses without it', () => {
     const current = lineEntry();
     const adopt = droppedAt(3, 'adopt', 1);
     const operate = droppedAt(4, 'operator', 2, { state: 'queued', reason: null, attempt: 1 });
     const records = [adopt, operate, current];
     expect(hasOrdinaryOrigin(current, records, LATER_NOW)).toBe(true);
     expect(hasOrdinaryOrigin(operate, records, LATER_NOW)).toBe(true);
+    expect(hasOrdinaryOrigin(current, [adopt, current], LATER_NOW)).toBe(false);
+    expect(hasOrdinaryOrigin(current, [adopt, droppedAt(2, 'operator', 3), current], LATER_NOW)).toBe(false);
   });
 
   it('does not take a later cli entry, as an import makes one, for an operator entry', () => {
@@ -232,10 +234,12 @@ describe('hasOrdinaryOrigin', () => {
     }
   });
 
-  it('keeps an entry ordinary beside an adopted entry of another pull request or repository', () => {
+  it('keeps an entry ordinary beside an adopted entry of another pull request or repository, and refuses one of its own', () => {
     const current = lineEntry();
     expect(hasOrdinaryOrigin(current, [current, droppedAt(3, 'adopt', 1, { pullRequest: 99 })], LATER_NOW)).toBe(true);
+    expect(hasOrdinaryOrigin(current, [current, droppedAt(3, 'adopt', 1, { pullRequest: 12 })], LATER_NOW)).toBe(false);
     expect(hasOrdinaryOrigin(current, [current, droppedAt(3, 'adopt', 1, { repository: { owner: 'o', repo: 'other' }, repoDigest: 'fedcba987654' })], LATER_NOW)).toBe(true);
+    expect(hasOrdinaryOrigin(current, [current, droppedAt(3, 'adopt', 1, { repository: current.repository, repoDigest: 'fedcba987654' })], LATER_NOW)).toBe(false);
   });
 
   it('counts an adopted entry under the other name of the repository', () => {
@@ -252,8 +256,9 @@ describe('hasOrdinaryOrigin', () => {
     expect(hasOrdinaryOrigin(current, [current, unreadable], LATER_NOW)).toBe(false);
   });
 
-  it('accepts an entry whose chain reaches an operator entry or ends without an adopted one', () => {
+  it('accepts an entry whose chain reaches an operator entry or ends without an adopted one, and refuses beside an unlifted adopt', () => {
     const absent = idAt(60, 99);
+    const laterAdopt = droppedAt(65, 'adopt', 98);
     const rows: MergeQueueEntryRecord[][] = [
       [linkAt(60, 10, 'cli', null)],
       [linkAt(60, 10, 'conductor', null)],
@@ -266,6 +271,7 @@ describe('hasOrdinaryOrigin', () => {
     ];
     for (const records of rows) {
       expect(hasOrdinaryOrigin(records[0], records, LATER_NOW)).toBe(true);
+      expect(hasOrdinaryOrigin(records[0], [...records, laterAdopt], LATER_NOW)).toBe(false);
     }
   });
 
@@ -287,12 +293,24 @@ describe('hasOrdinaryOrigin', () => {
     }
   });
 
-  it('ends the walk at an operator entry, also when that one replaced an adopted entry', () => {
+  it('ends the walk at an operator entry, also when that one replaced an adopted entry, and goes on past a cli one', () => {
     const adopt = droppedAt(3, 'adopt', 1);
+    const lift = droppedAt(4, 'operator', 3);
     const operate = droppedAt(4, 'operator', 2, { state: 'queued', reason: null, attempt: 1, supersedes: adopt.entryId });
+    const cliInstead = { ...operate, enqueuedBy: 'cli' as const };
     const update = lineEntry({ entryId: idAt(60, 30), enqueuedBy: 'update', supersedes: operate.entryId });
-    expect(hasOrdinaryOrigin(operate, [adopt, operate], LATER_NOW)).toBe(true);
-    expect(hasOrdinaryOrigin(update, [adopt, operate, update], LATER_NOW)).toBe(true);
+    expect(hasOrdinaryOrigin(operate, [adopt, lift, operate], LATER_NOW)).toBe(true);
+    expect(hasOrdinaryOrigin(update, [adopt, lift, operate, update], LATER_NOW)).toBe(true);
+    expect(hasOrdinaryOrigin(cliInstead, [adopt, lift, cliInstead], LATER_NOW)).toBe(false);
+    expect(hasOrdinaryOrigin(update, [adopt, lift, cliInstead, update], LATER_NOW)).toBe(false);
+    expect(hasOrdinaryOrigin(update, [adopt, lift, update], LATER_NOW)).toBe(false);
+  });
+
+  it('refuses an empty or stale queue list that does not contain the entry', () => {
+    const current = lineEntry();
+    expect(hasOrdinaryOrigin(current, [current], LATER_NOW)).toBe(true);
+    expect(hasOrdinaryOrigin(current, [], LATER_NOW)).toBe(false);
+    expect(hasOrdinaryOrigin(current, [lineEntry({ entryId: idAt(60, 77), pullRequest: 99 })], LATER_NOW)).toBe(false);
   });
 
   it('refuses a predecessor that is missing, unreadable, in a loop or of another pull request', () => {
