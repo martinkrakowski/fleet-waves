@@ -475,6 +475,24 @@ async function premergeVerdictOf(
   }
 }
 
+/**
+ * Whether the run's release rests on a sign-off of this exact head: Tier 2, and the latest pre-merge receipt there is a
+ * passed one without a review request, which only a sign-off records. A Tier 1 run is released by the conductor itself
+ * and never counts. Anything missing or unreadable is `false`.
+ */
+export async function signedOffAt(
+  ctx: AdvanceStepContext,
+  latest: { readonly id: string } | null,
+  headSha: string,
+  record: LaneRunRecord,
+): Promise<boolean> {
+  if (record.tier !== 2 || latest === null) {
+    return false;
+  }
+  const { receipt, verdict } = await premergeVerdictOf(ctx, latest, headSha, record);
+  return verdict === 'passed' && receipt?.requestId === null;
+}
+
 /** Mint the action id, append the intent (act only), issue the grant and
  * execute the post. The `wait` and `released` posts are authorised by the
  * receipts pass (`premergeReceiptIdOf`); the `fail` post is authorised by the
