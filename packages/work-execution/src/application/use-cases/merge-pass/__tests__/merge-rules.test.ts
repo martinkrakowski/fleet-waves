@@ -229,6 +229,7 @@ describe('evaluateMergeRules', () => {
     const prototypeAnswer = { outcome: 'found', prototype: 1, meta: { labels: ['tier:2'], isDraft: false, headBranch: 'h', baseBranch: 'main', isForkPullRequest: false } };
     const constructorMeta = { outcome: 'found', meta: { labels: ['tier:2'], isDraft: false, headBranch: 'h', baseBranch: 'main', isForkPullRequest: false, constructor: 1 } };
     const prototypeMeta = { outcome: 'found', meta: { labels: ['tier:2'], isDraft: false, headBranch: 'h', baseBranch: 'main', isForkPullRequest: false, prototype: 1 } };
+    const extraKeyMeta = { outcome: 'found', meta: { labels: ['tier:2'], isDraft: false, headBranch: 'h', baseBranch: 'main', isForkPullRequest: false, listMayBeCut: false } };
     const cases: Array<[Record<string, unknown>, readonly MergeFactRuleName[], unknown]> = [
       [{ meta: null }, ['identity'], openFor('identity')],
       [{ meta: undefined }, ['identity'], openFor('identity')],
@@ -245,15 +246,30 @@ describe('evaluateMergeRules', () => {
       [{ meta: prototypeAnswer }, ['identity'], openFor('identity')],
       [{ meta: constructorMeta }, ['identity'], openFor('identity')],
       [{ meta: prototypeMeta }, ['identity'], openFor('identity')],
+      [{ meta: extraKeyMeta }, ['identity'], openFor('identity')],
+      [{ meta: { outcome: 'found', meta: { labels: ['tier:2'], isDraft: false, headBranch: 'h', baseBranch: 'main', isForkPullRequest: false }, truncated: true } }, ['identity'], openFor('identity')],
       [{ body: null }, ['description'], openFor('description')],
       [{ body: undefined }, ['description'], openFor('description')],
       [{ body: { outcome: 'found', body: 5 } }, ['description'], openFor('description')],
+      [{ body: { outcome: 'found', body: 'A description line', listMayBeCut: true } }, ['description'], openFor('description')],
+      [{ visibility: { outcome: 'found', visibility: 'public', truncated: true } }, ['description'], openFor('description')],
+      [{ baseHead: { outcome: 'found', headSha: BASE, truncated: true } }, ['docs'], openFor('docs')],
       [{ changes: { outcome: 'found', mergeBaseSha: BASE, files: 5, listMayBeCut: false } }, ['docs'], openFor('docs')],
       [{ changes: { outcome: 'found', mergeBaseSha: BASE, files: hole, listMayBeCut: false } }, ['docs'], openFor('docs')],
+      [{ changes: { outcome: 'found', mergeBaseSha: BASE, files: [], listMayBeCut: false, truncated: true } }, ['docs'], openFor('docs')],
+      [{ changes: { outcome: 'found', mergeBaseSha: BASE, files: [{ path: 'packages/foo/src/a.ts', status: 'added', previousPath: null, truncated: true }], listMayBeCut: false } }, ['docs'], openFor('docs')],
+      [{ changes: { outcome: 'found', mergeBaseSha: BASE, files: [{ path: 'packages/../packages/bar/src/a.ts', status: 'added', previousPath: null }], listMayBeCut: false } }, ['docs'], openFor('docs')],
+      [{ changes: { outcome: 'found', mergeBaseSha: BASE, files: [{ path: 'packages/foo/src/a.ts', status: 'renamed', previousPath: 'packages/../packages/bar/README.md' }], listMayBeCut: false } }, ['docs'], openFor('docs')],
+      [{ changes: { outcome: 'found', mergeBaseSha: BASE, files: [{ path: '/packages/bar/src/a.ts', status: 'added', previousPath: null }], listMayBeCut: false } }, ['docs'], openFor('docs')],
+      [{ changes: { outcome: 'found', mergeBaseSha: BASE, files: [{ path: 'packages//bar/src/a.ts', status: 'added', previousPath: null }], listMayBeCut: false } }, ['docs'], openFor('docs')],
+      [{ changes: { outcome: 'found', mergeBaseSha: BASE, files: [{ path: 'packages\\bar\\src\\a.ts', status: 'added', previousPath: null }], listMayBeCut: false } }, ['docs'], openFor('docs')],
+      [{ changes: { outcome: 'found', mergeBaseSha: BASE, files: [{ path: 'packages/bar/src/a\0.ts', status: 'added', previousPath: null }], listMayBeCut: false } }, ['docs'], openFor('docs')],
       [{ packages: { outcome: 'found', packages: 5 } }, ['docs'], openFor('docs')],
       [{ packages: { outcome: 'found', packages: hole } }, ['docs'], openFor('docs')],
       [{ packages: { outcome: 'found', packages: overCapPackages } }, ['docs'], openFor('docs')],
       [{ packages: { outcome: 'found', packages: enormousLengthPackages } }, ['docs'], openFor('docs')],
+      [{ packages: { outcome: 'found', packages: [], truncated: true } }, ['docs'], openFor('docs')],
+      [{ packages: { outcome: 'found', packages: ['packages/..'] } }, ['docs'], openFor('docs')],
     ];
     for (const [overrides, rules, expected] of cases) {
       const rig = makeRig({ overrides, rules });
@@ -331,5 +347,71 @@ describe('evaluateMergeRules', () => {
       { rule: 'docs', verdict: 'refuse', reason: 'docs-not-updated' },
     ]);
     expect(JSON.stringify(result)).not.toContain('MARK');
+  });
+
+  it('refuses to judge a docs-sensitive change hidden behind a traversal path', async () => {
+    const traversal = makeRig({
+      overrides: {
+        changes: {
+          outcome: 'found',
+          mergeBaseSha: BASE,
+          files: [{ path: 'packages/../packages/bar/src/a.ts', status: 'added', previousPath: null }],
+          listMayBeCut: false,
+        },
+        packages: { outcome: 'found', packages: ['packages/bar'] },
+      },
+      rules: ['docs'],
+    });
+    expect(await traversal.run()).toEqual([{ rule: 'docs', verdict: 'open', reason: 'fact-unread' }]);
+
+    const safe = makeRig({
+      overrides: {
+        changes: {
+          outcome: 'found',
+          mergeBaseSha: BASE,
+          files: [{ path: 'packages/bar/src/a.ts', status: 'added', previousPath: null }],
+          listMayBeCut: false,
+        },
+        packages: { outcome: 'found', packages: ['packages/bar'] },
+      },
+      rules: ['docs'],
+    });
+    expect(await safe.run()).toEqual([{ rule: 'docs', verdict: 'refuse', reason: 'docs-not-updated' }]);
+  });
+
+  it('holds at the full changed-file cap even when listMayBeCut is false', async () => {
+    const files = Array.from({ length: 300 }, (_, index) => ({
+      path: `packages/other/src/f${String(index)}.ts`,
+      status: 'added',
+      previousPath: null,
+    }));
+    const capped = makeRig({
+      overrides: {
+        changes: { outcome: 'found', mergeBaseSha: BASE, files, listMayBeCut: false },
+        packages: { outcome: 'found', packages: ['packages/bar'] },
+      },
+      rules: ['docs'],
+    });
+    expect(await capped.run()).toEqual([{ rule: 'docs', verdict: 'hold', reason: 'files-may-be-cut' }]);
+    expect(capped.calls).toEqual(['base:main', CHANGES_CALL]);
+
+    const cappedWithLine = makeRig({
+      overrides: {
+        changes: { outcome: 'found', mergeBaseSha: BASE, files, listMayBeCut: false },
+        body: { outcome: 'found', body: 'docs: unchanged because a b c' },
+      },
+      rules: ['docs'],
+    });
+    expect(await cappedWithLine.run()).toEqual([{ rule: 'docs', verdict: 'hold', reason: 'files-may-be-cut' }]);
+
+    const belowCap = makeRig({
+      overrides: {
+        changes: { outcome: 'found', mergeBaseSha: BASE, files: files.slice(0, 299), listMayBeCut: false },
+        packages: { outcome: 'found', packages: ['packages/bar'] },
+      },
+      rules: ['docs'],
+    });
+    expect(await belowCap.run()).toEqual([{ rule: 'docs', verdict: 'pass' }]);
+    expect(belowCap.calls).toEqual(['base:main', CHANGES_CALL, PACKAGES_CALL, 'body:7']);
   });
 });
