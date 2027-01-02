@@ -295,7 +295,8 @@ async function parkCausesFor(
 }
 
 const OUTSIDE_SCOPE_DETAILS: readonly string[] = ['diff-check-outside-owned-paths', 'diff-check-outside-allowed-paths'];
-const OUTSIDE_SCOPE_RULES: readonly string[] = ['outside-owned-paths', 'outside-allowed-paths'];
+/** The diff-check rules that refuse a file for its place; every other rule refuses what a file holds or what kind it is. */
+export const OUTSIDE_SCOPE_RULES: readonly string[] = ['outside-owned-paths', 'outside-allowed-paths'];
 const FINDINGS_DETAIL = /^\d+ finding\(s\): (.+)$/;
 const DIFF_FINDINGS_PREFIX = 'edit-only commit refused: diff-findings (';
 const SAFE_SCOPE_PATH = /^[A-Za-z0-9][A-Za-z0-9._/()[\]-]{0,199}$/;

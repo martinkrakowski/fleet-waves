@@ -9,6 +9,8 @@ import {
 } from '../merge-queue-operations.js';
 import type { MergeEnqueueInput } from '../merge-queue-operations.js';
 import {
+  MERGE_PARK_REASONS,
+  MERGE_QUEUE_ENTRY_STATES,
   MERGE_QUEUE_ENTRY_VERSION,
   MERGE_QUEUE_ENTRY_V2_VERSION,
   MERGE_QUEUE_ORDER_CAP,
@@ -17,6 +19,7 @@ import {
   readMergeQueueEntryRecord,
 } from '../merge-queue-records.js';
 import type { MergeQueueEntryRecord } from '../merge-queue-records.js';
+import { decideMergeTransition } from '../merge-pass-transitions.js';
 
 const HEAD_A = '0123456789abcdef0123456789abcdef01234567';
 const HEAD_B = '0123456789abcdef0123456789abcdef01234568';
@@ -557,6 +560,93 @@ describe('decideMergeRetry', () => {
       enqueuedAtIso: '2026-11-01T12:00:00.000Z',
     });
     expect(decision).toEqual({ outcome: 'refused', reason: 'invalid-entry' });
+  });
+
+  it('lifts a held entry in place', () => {
+    const first = makeEntry({ entryId: idOf(1) });
+    const held = makeEntry({
+      entryId: idOf(2),
+      state: 'parked',
+      reason: 'forge-refused',
+      runId: `run-${idOf(4)}`,
+      attempt: 5,
+      notBeforeIso: '2026-11-01T12:00:00.000Z',
+      verifiedHeadOid: HEAD_A,
+      verifiedBy: 'contexts',
+      policyRevision: 'policy-1',
+      premergeReceiptHeadOid: HEAD_A,
+      revision: 4,
+    });
+    const third = makeEntry({ entryId: idOf(3) });
+    const entries = [first, held, third];
+    const snapshot = structuredClone(entries);
+    const decision = decideMergeRetry(entries, held.entryId, {
+      entryId: nextEntryId(),
+      enqueuedAtIso: RETRY_AT,
+    });
+    const expected: MergeQueueEntryRecord = {
+      ...held,
+      state: 'queued',
+      reason: null,
+      notBeforeIso: null,
+      attempt: 0,
+      revision: held.revision + 1,
+    };
+    expect(decision).toEqual({ outcome: 'retried', entries: [first, expected, third], record: expected });
+    if (decision.outcome === 'retried') {
+      expect(decision.record.entryId).toBe(held.entryId);
+      expect(decision.record.runId).toBe(held.runId);
+      expect(decision.record.verifiedHeadOid).toBe(HEAD_A);
+      expect(decision.record.verifiedBy).toBe('contexts');
+      expect(decision.entries.map((entry) => entry.entryId)).toEqual([first.entryId, held.entryId, third.entryId]);
+      expectAllValid(decision.entries);
+    }
+    expect(entries).toEqual(snapshot);
+  });
+
+  it('lifts nothing but a held entry', () => {
+    for (const reason of MERGE_PARK_REASONS) {
+      const entry = makeEntry({ state: 'parked', reason });
+      const decision = decideMergeRetry([entry], entry.entryId, {
+        entryId: nextEntryId(),
+        enqueuedAtIso: RETRY_AT,
+      });
+      if (reason === 'forge-refused') {
+        expect(decision.outcome).toBe('retried');
+      } else {
+        expect(decision).toEqual({ outcome: 'refused', reason: 'not-dropped' });
+      }
+    }
+    const otherLiveStates = MERGE_QUEUE_ENTRY_STATES.filter(
+      (state) => state !== 'parked' && isMergeQueueEntryLive({ state }),
+    );
+    for (const state of otherLiveStates) {
+      const entry = makeEntry({ state });
+      const decision = decideMergeRetry([entry], entry.entryId, {
+        entryId: nextEntryId(),
+        enqueuedAtIso: RETRY_AT,
+      });
+      expect(decision).toEqual({ outcome: 'refused', reason: 'not-dropped' });
+    }
+  });
+
+  it('a write with the old revision loses against the lift', () => {
+    const held = makeEntry({ state: 'parked', reason: 'forge-refused', revision: 4 });
+    const retried = decideMergeRetry([held], held.entryId, {
+      entryId: nextEntryId(),
+      enqueuedAtIso: RETRY_AT,
+    });
+    expect(retried.outcome).toBe('retried');
+    if (retried.outcome !== 'retried') {
+      return;
+    }
+    const stale = decideMergeTransition(retried.entries, {
+      entryId: held.entryId,
+      expectedRevision: held.revision,
+      next: { ...held, state: 'queued', reason: null, revision: held.revision + 1 },
+      successor: null,
+    });
+    expect(stale).toEqual({ outcome: 'refused', reason: 'revision-conflict' });
   });
 });
 
