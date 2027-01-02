@@ -420,7 +420,7 @@ describe('RelaunchPlanRepositoryAdapter', () => {
     if (replay.outcome !== 'unchanged') throw new Error('expected unchanged');
     expect(replay.plan.lanes[0]).toEqual(found.plan.lanes[0]);
     (replay.plan.lanes[0].steps[0] as { idempotencyKey: string }).idempotencyKey = 'mutated-again';
-    expect((await adapter.findByDigest(plan.planDigest)).outcome === 'found');
+    expect((await adapter.findByDigest(plan.planDigest)).outcome).toBe('found');
     const after = await adapter.findByDigest(plan.planDigest);
     if (after.outcome !== 'found') throw new Error('expected found');
     expect(after.plan.lanes[0].steps[0].idempotencyKey).toBe(relaunchStepKey(plan.planDigest, 'lane-a', 'save'));
