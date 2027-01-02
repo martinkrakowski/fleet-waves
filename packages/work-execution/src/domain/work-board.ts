@@ -6,6 +6,8 @@
  * `__tests__/work-board.test.ts`.
  */
 
+import { isOldReading, sameRepository } from '@fleet/shared';
+
 import {
   BOARD_SOURCES,
   DEFAULT_BOARD_POLICY,
@@ -33,6 +35,7 @@ import type {
   LaneRef,
   SourceReading,
 } from './work-board-facts.js';
+import { parseForgeRepositoryCoordinates } from './held-work-order.js';
 import { deriveOwnerEntries } from './owner-entries.js';
 import type { BoardOwnerEntry } from './owner-entries.js';
 import {
@@ -653,6 +656,37 @@ function gatherReadings(facts: BoardFacts, forgeRepos: readonly string[] = []): 
     }
   }
   return readings;
+}
+
+/** Whether an active project has this repository, its address read as the forge sync reads it. */
+function hasActiveProject(repository: string, facts: BoardFacts): boolean {
+  return facts.projects.some((project) => {
+    if (project.status !== 'active') return false;
+    const address = parseForgeRepositoryCoordinates(project.repository);
+    return sameRepository(address === null ? project.repository : `${address.owner}/${address.repo}`, repository);
+  });
+}
+
+/**
+ * The readings the board answers for. The forge sync renews active projects only, so an old stored observation of a
+ * repository that no active project has stays old for ever: it is left out. In doubt (the projects were not read, or
+ * no stored observation shows the age) the reading stays. The cards still see every reading.
+ */
+function withoutEndedForgeReadings(
+  readings: readonly SourceReading[],
+  facts: BoardFacts,
+  readAtIso: string,
+  policy: BoardPolicy,
+): readonly SourceReading[] {
+  if (readingOf(readings, 'project-profiles')?.status !== 'read') return readings;
+  return readings.filter(({ source, repository }) => {
+    if (source !== 'forge-observation' || repository === null || hasActiveProject(repository, facts)) return true;
+    const stored = facts.forgeObservations.filter((observation) => observation.repository === repository);
+    return (
+      stored.length === 0 ||
+      stored.some((observation) => !isOldReading(observation.readAtIso, readAtIso, policy.forgeStaleMinutes))
+    );
+  });
 }
 
 // --- WB2b: the wait guards of the queued and waiting cards (work-board plan §3.6, §3.7; waits-for §3.1, §3.2). ---
@@ -1298,14 +1332,15 @@ function computeBoard(facts: BoardFacts, readAtIso: string, sinceIso: string | n
   };
 
   entries.sort(entryOrderCompare);
+  const sources = withoutEndedForgeReadings(readings, facts, readAtIso, policy);
 
   return {
     schemaVersion: WORK_BOARD_SCHEMA_VERSION,
     readAtIso,
     policy,
     doneCutoffIso,
-    sources: readings,
-    complete: readings.every((r) => r.status === 'read'),
+    sources,
+    complete: sources.every((r) => r.status === 'read'),
     lanes,
     columns: {
       done,

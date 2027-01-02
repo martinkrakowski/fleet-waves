@@ -304,15 +304,17 @@ describe('malformed refusals', () => {
     expectMalformed(rawEntry({ entryId: id, supersedes: id }), 'MergeQueueEntry cannot supersede itself');
   });
 
-  it('accepts adopt and rejects an unknown enqueuedBy value', () => {
-    const result = readMergeQueueEntryRecord(rawEntry({ enqueuedBy: 'adopt', supersedes: null }));
-    expect(result.ok).toBe(true);
-    if (result.ok) {
-      expect(result.record.enqueuedBy).toBe('adopt');
+  it('accepts adopt and operator and rejects an unknown enqueuedBy value', () => {
+    for (const value of ['adopt', 'operator'] as const) {
+      const result = readMergeQueueEntryRecord(rawEntry({ enqueuedBy: value, supersedes: null }));
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.record.enqueuedBy).toBe(value);
+      }
     }
     expectMalformed(
       rawEntry({ enqueuedBy: 'op' }),
-      'MergeQueueEntry enqueuedBy must be conductor, cli, update or adopt',
+      'MergeQueueEntry enqueuedBy must be conductor, cli, update, adopt or operator',
     );
   });
 
@@ -322,7 +324,7 @@ describe('malformed refusals', () => {
     expectMalformed(missing, 'MergeQueueEntry must have exactly the v1 entry keys');
     expectMalformed(
       rawEntry({ enqueuedBy: 7 }),
-      'MergeQueueEntry enqueuedBy must be conductor, cli, update or adopt',
+      'MergeQueueEntry enqueuedBy must be conductor, cli, update, adopt or operator',
     );
   });
 
