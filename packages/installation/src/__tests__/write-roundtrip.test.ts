@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 
 import { AGY_SECURITY_TEXT_VERSION } from '../agy-security.js';
@@ -64,6 +68,7 @@ import {
   V2_VERIFICATION_KEYS,
   WAVES_KEYS,
 } from '../keys.js';
+import { loadInstallation } from '../load.js';
 import { parseInstallation } from '../parse.js';
 import { deriveInstallationModel } from '../model.js';
 import {
@@ -1414,28 +1419,22 @@ describe('optional root stateDir', () => {
 });
 
 describe('policy.conductor.testsOnlyFixRound', () => {
-  const conductorFile = (testsOnlyFixRound: unknown): unknown =>
-    ({
-      ...minimalV2File,
-      policy: { conductor: { enabled: true, testsOnlyFixRound } },
-    }) as Record<string, unknown>;
-
-  const conductorBlock = (result: ReturnType<typeof parseInstallation>): unknown => {
-    if (!result.ok) {
-      throw new Error('the fixture must parse');
-    }
-    return result.installation.policy?.conductor;
-  };
+  const conductorFile = (testsOnlyFixRound: unknown): unknown => ({
+    ...minimalV2File,
+    policy: { conductor: { enabled: true, testsOnlyFixRound } },
+  });
 
   it('keeps the value as written', () => {
     for (const testsOnlyFixRound of [true, false]) {
       const result = parseInstallation(conductorFile(testsOnlyFixRound));
-      expect(() => parseInstallation(conductorFile(testsOnlyFixRound))).not.toThrow();
       expect(result.ok).toBe(true);
       if (!result.ok) {
         throw new Error('the fixture must parse');
       }
-      expect(conductorBlock(result)).toStrictEqual({ enabled: true, testsOnlyFixRound });
+      expect(result.installation.policy?.conductor).toStrictEqual({
+        enabled: true,
+        testsOnlyFixRound,
+      });
     }
   });
 
@@ -1454,34 +1453,67 @@ describe('policy.conductor.testsOnlyFixRound', () => {
   });
 
   it('refuses every value that is no boolean', () => {
-    for (const testsOnlyFixRound of [
-      'true',
-      '{ not json',
-      '',
-      'x'.repeat(4097),
-      1,
-      null,
-      [],
-      [true],
-      {},
-      { 0: true, length: 1 },
-    ]) {
-      const result = parseInstallation(conductorFile(testsOnlyFixRound));
-      expect(result).toEqual({
-        ok: false,
-        errors: ['policy.conductor.testsOnlyFixRound: must be a boolean'],
-      });
-      expect(() => parseInstallation(conductorFile(testsOnlyFixRound))).not.toThrow();
-    }
-    // A key that is not expected, and reserved keys, are refused at the object level.
-    for (const key of ['testsOnlyFixRoundExtra', '__proto__', 'constructor', 'prototype']) {
-      const block: unknown = JSON.parse(
-        `{"enabled":true,"testsOnlyFixRound":true,"${key}":true}`,
-      );
-      expect(parseInstallation({ ...minimalV2File, policy: { conductor: block } })).toEqual({
-        ok: false,
-        errors: ['policy.conductor: unknown key'],
-      });
+    const named = 'policy.conductor.testsOnlyFixRound: must be a boolean';
+    const fileText = (conductor: unknown): string =>
+      JSON.stringify({ ...minimalV2File, policy: { conductor } });
+    const valueCases: ReadonlyArray<readonly [string, unknown]> = [
+      ['a string', 'true'],
+      ['a number', 1],
+      ['null', null],
+      ['an empty array', []],
+      ['an array with a boolean', [true]],
+      ['an empty object', {}],
+      ['an array-like object', { 0: true, length: 1 }],
+    ];
+    const cases: ReadonlyArray<{
+      name: string;
+      text: string;
+      expected: (file: string) => readonly string[];
+    }> = [
+      ...valueCases.map(([name, testsOnlyFixRound]) => ({
+        name: `a non-boolean field: ${name}`,
+        text: fileText({ enabled: true, testsOnlyFixRound }),
+        expected: () => [named],
+      })),
+      {
+        name: 'unparsable text',
+        text: '{ not json',
+        expected: (file) => [`${file}: invalid JSON`],
+      },
+      {
+        name: 'empty text',
+        text: '',
+        expected: (file) => [`${file}: invalid JSON`],
+      },
+      {
+        name: 'text above the 1 MiB bound',
+        text: `${fileText({ enabled: true, testsOnlyFixRound: true })}${' '.repeat(1024 * 1024)}`,
+        expected: (file) => [`${file}: unreadable`],
+      },
+      // An unexpected or reserved key beside a non-boolean value must be refused
+      // both for the unknown key and with the named field error.
+      ...['testsOnlyFixRoundExtra', '__proto__', 'constructor', 'prototype'].map((key) => ({
+        name: `an unexpected or reserved key: ${key}`,
+        text: fileText(JSON.parse(`{"enabled":true,"testsOnlyFixRound":1,"${key}":true}`)),
+        expected: () => ['policy.conductor: unknown key', named],
+      })),
+    ];
+
+    const directory = mkdtempSync(join(tmpdir(), 'tests-only-fix-round-'));
+    try {
+      let index = 0;
+      for (const { name, text, expected } of cases) {
+        const file = join(directory, `fleet-${index++}.json`);
+        writeFileSync(file, text, 'utf8');
+        const result = loadInstallation({ file, env: {} });
+        expect(result.status, name).toBe('invalid');
+        if (result.status !== 'invalid') {
+          throw new Error('the text must be refused');
+        }
+        expect(result.errors, name).toEqual(expected(file));
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
     }
   });
 
