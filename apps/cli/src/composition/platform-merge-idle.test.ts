@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { mergeQueueRepositoryDigest, type DaemonLeaseRecord, type LaneRunJournalEntryRecord, type MergePolicyAnswer } from '@fleet/work-execution';
-import { createPlatformMergeIdle } from './platform-merge-idle.js';
+import { createPlatformMergeIdle, MERGE_LEASE_SETTLE_MS } from './platform-merge-idle.js';
 
 const REPO_A = { owner: 'fleet', repo: 'v2' } as const;
 const REPO_B = { owner: 'fleet', repo: 'other' } as const;
@@ -472,8 +472,8 @@ describe('createPlatformMergeIdle', () => {
       expect(await statusAfter(0, entries, null), name).toBe('idle');
       expect(await statusAfter(5 * MINUTE_MS, entries, null), name).toBe('idle');
     }
-    // readable control: an open write on the no-lease path is busy
-    expect(await statusAfter(0, [intent(mergePr)], null)).toBe('busy');
+    // the refusal of the same answer is the sibling test: without a lease file waits until ten minutes after the
+    // intent of an open write
   });
 
   it('without a lease file waits for a young intent in a damaged key sequence', async () => {
@@ -506,12 +506,18 @@ describe('createPlatformMergeIdle', () => {
   });
 
   it('beside a lease an old open write waits for the end of the lease, without one it does not', async () => {
-    const old = [intent(mergeKey(DIGEST_A, 'merge-pr'), -20 * MINUTE_MS)];
-    expect(await statusAfter(60_000, old)).toBe('busy');
+    const mergePr = mergeKey(DIGEST_A, 'merge-pr');
+    const old = [intent(mergePr, -20 * MINUTE_MS)];
+    // Beside a lease the wait is anchored at the end of the lease and not at the age of the intent: the write has no
+    // result, so it is open, and the journal is read from the end of the lease until ten minutes after it.
+    expect(await statusAfter(MERGE_LEASE_SETTLE_MS, old)).toBe('busy');
     expect(await statusAfter(10 * MINUTE_MS - 1, old)).toBe('busy');
     expect(await statusAfter(10 * MINUTE_MS, old)).toBe('idle');
+    // The journal decides in that window: the same old write with a known result is idle beside the lease.
+    expect(await statusAfter(MERGE_LEASE_SETTLE_MS, [intent(mergePr, -20 * MINUTE_MS), result(mergePr, 'completed')])).toBe('idle');
+    // Without a lease the wait is anchored at the intent, whose own window closed ten minutes after it was written.
     expect(await statusAfter(0, old, null)).toBe('idle');
-    expect(await statusAfter(60_000, old, null)).toBe('idle');
+    expect(await statusAfter(MERGE_LEASE_SETTLE_MS, old, null)).toBe('idle');
   });
 
   it('without a lease file asks for the merge keys of each repository with its own prefix', async () => {
