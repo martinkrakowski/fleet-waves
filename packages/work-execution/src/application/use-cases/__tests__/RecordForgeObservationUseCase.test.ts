@@ -1326,10 +1326,50 @@ describe('RecordForgeObservationUseCase', () => {
     expect(await home.mergeRecords.listMergeRecords()).toEqual([expect.objectContaining({ repository: REPO, number: 2 })]);
   });
 
+  it('keeps reporting the shorter window when the whole window lacks a merge that the listing holds', async () => {
+    const merge = (number: number) => ({ number, headRef: `feature-${number}`, headRefOid: 'a'.repeat(40), baseRefName: 'main', mergedAtIso: MERGED_AT });
+    const rows = [
+      [[pull(1, 'open'), pull(2, 'merged')], [], 1, ['merge-window-shortened']],
+      [[pull(1, 'open')], [], 0, ['merge-window-shortened']],
+      [[pull(1, 'open'), pull(2, 'merged')], [merge(3)], 2, ['merge-window-shortened']],
+      [[pull(1, 'open'), pull(2, 'merged')], [merge(2)], 1, []],
+    ] as const;
+    for (const [listed, merges, mergeRecords, problems] of rows) {
+      const home = installation();
+      const source = forgeAnswering([TOO_MANY, [...listed]], [], [...merges]);
+      const unavailable = problems.length > 0;
+      expect(await home.sync(source.port, T1).execute({})).toEqual({
+        outcome: unavailable ? 'unavailable' : 'recorded',
+        ...(unavailable ? { reason: 'sync-incomplete' } : {}),
+        repositories: [report({ pullRequests: listed.length, mergeRecords, problems: [...problems] })],
+      });
+    }
+  });
+
+  it('counts the whole window as read beside an older merge that the sync read by its number', async () => {
+    const home = installation();
+    const old = { ...pull(7, 'merged'), mergedAtIso: '2020-01-01T00:00:00.000Z' };
+    const merges = [{ number: 2, headRef: 'feature-2', headRefOid: 'a'.repeat(40), baseRefName: 'main', mergedAtIso: MERGED_AT }];
+    const source = forgeAnswering([TOO_MANY, [old, pull(2, 'merged')]], [], merges);
+    expect(await home.sync(source.port, T1).execute({})).toEqual({
+      outcome: 'recorded',
+      repositories: [report({ pullRequests: 2, mergeRecords: 2 })],
+    });
+  });
+
+  it('keeps reporting the shorter window when the reader has no list of merges', async () => {
+    const home = installation();
+    const { port } = forgeAnswering([TOO_MANY, [pull(1, 'open'), pull(2, 'merged')]]);
+    expect(await home.sync({ ...port, listMergedPullRequestsSince: undefined }, T1).execute({})).toMatchObject({
+      outcome: 'unavailable', repositories: [{ pullRequests: 2, mergeRecords: 1, problems: ['merge-window-shortened'] }],
+    });
+  });
+
   it('saves the rest when one merge record cannot be saved, and finishes in the next sync', async () => {
     const home = installation();
     const saves: number[] = [];
     const windowMerges = [
+      { number: 2, headRef: 'feature-2', headRefOid: 'a'.repeat(40), baseRefName: 'main', mergedAtIso: MERGED_AT },
       { number: 3, headRef: 'feature-3', headRefOid: 'a'.repeat(40), baseRefName: 'main', mergedAtIso: MERGED_AT },
       { number: 4, headRef: 'feature-4', headRefOid: 'a'.repeat(40), baseRefName: 'main', mergedAtIso: MERGED_AT },
     ];
@@ -1352,7 +1392,7 @@ describe('RecordForgeObservationUseCase', () => {
       reason: 'sync-incomplete',
       repositories: [{ pullRequests: 2, mergeRecords: 2, problems: ['merge-window-shortened', 'merge-record-not-saved'] }],
     });
-    expect(saves).toEqual([2, 3, 4]);
+    expect(saves).toEqual([2, 2, 3, 4]);
     expect((await home.mergeRecords.listMergeRecords()).map(({ number }) => number).sort()).toEqual([2, 4]);
 
     const second = forgeAnswering([TOO_MANY, [pull(1, 'open'), pull(2, 'merged')]], [], windowMerges);
@@ -1371,7 +1411,7 @@ describe('RecordForgeObservationUseCase', () => {
       outcome: 'recorded',
       repositories: [report({ pullRequests: 2, mergeRecords: 1 })],
     });
-    expect(saves).toEqual([2, 3, 4, 2, 3]);
+    expect(saves).toEqual([2, 2, 3, 4, 2, 3]);
     expect((await home.mergeRecords.listMergeRecords()).map(({ number }) => number).sort()).toEqual([2, 3, 4]);
   });
 
