@@ -12,7 +12,7 @@ import { DaemonPauseAdapter } from '../../../infrastructure/adapters/DaemonPause
 import { KillallTrainPauseAdapter } from '../../../infrastructure/adapters/KillallTrainPauseAdapter.adapter.js';
 import { MergeQueueRepositoryAdapter } from '../../../infrastructure/adapters/MergeQueueRepositoryAdapter.adapter.js';
 import { ShellTrainStopAdapter } from '../../../infrastructure/adapters/ShellTrainStopAdapter.adapter.js';
-import { CUTOVER_SHADOW_CRITERIA, CUTOVER_SHADOW_MIN_MERGES, type CutoverRecord } from '../../../domain/cutover-records.js';
+import { CUTOVER_RETIREMENT_SCRIPTS, CUTOVER_SHADOW_CRITERIA, CUTOVER_SHADOW_MIN_MERGES, type CutoverRecord } from '../../../domain/cutover-records.js';
 import { mergeOwnerOf, type MergeOwner, type ShellStopRead } from '../../../domain/merge-owner.js';
 import type { ShellTrainStopPort, ShellTrainStopWriteResult } from '../../ports/out/ShellTrainStopPort.out-port.js';
 import { ManageCutoverUseCase, type ManageCutoverDependencies } from '../ManageCutoverUseCase.use-case.js';
@@ -989,6 +989,168 @@ describe('ManageCutoverUseCase rollback with the shell stop mark', () => {
       expect(await readFile(mark, 'utf8')).toBe(`shell 2 ${NOW}\n`);
     } finally {
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('ManageCutoverUseCase moves and the way a switch was begun', () => {
+  const RETIRE = { move: 'retire', expectedRevision: 1, operationId: 'op-1', nowIso: '2026-11-20T12:00:00.000Z' };
+  const NOT_BOUND = { outcome: 'refused', reason: 'shell-stop-not-bound' };
+  const MIXED = { outcome: 'refused', reason: 'shell-stop-mixed' };
+  const SWITCHED = { outcome: 'completed', move: 'switch', state: 'switched', revision: 1 };
+  const SAVE_FAILED = { outcome: 'unknown', reason: 'cutover-record-write-failed' };
+  const ROLLED_BACK = { outcome: 'completed', move: 'rollback', state: 'rolled-back', revision: 2 };
+  const RETIRED = { outcome: 'completed', move: 'retire', state: 'retired', revision: 2 };
+
+  /** The same stores behind a use case with the stop port and behind one without it. */
+  async function bothWays(): Promise<{ h: Harness; withPort: ManageCutoverUseCase; withoutPort: ManageCutoverUseCase }> {
+    const h = await harness({ daemonPaused: true, platformMergeIdle: async () => ({ status: 'idle' }) });
+    const rows = CUTOVER_RETIREMENT_SCRIPTS.map((script) => ({ script, verified: true, evidenceLink: `docs/${script} adopted attempt` }));
+    const deps: ManageCutoverDependencies = {
+      ...h.deps, mergeQueue: h.mergeQueue, ...readers(),
+      readRetirementLedger: async () => ({ status: 'ok', ledger: { schemaVersion: 1, rows } }),
+    };
+    return { h, withPort: new ManageCutoverUseCase(deps), withoutPort: new ManageCutoverUseCase({ ...deps, shellStop: undefined }) };
+  }
+
+  async function stored(h: Harness): Promise<unknown> {
+    return {
+      record: await h.repo.read(), trainPause: await h.trainPause.read(), daemonPause: await h.deps.daemonPauseRead.read(),
+      mark: [h.shell.revision, h.shell.lifted], journal: await h.journal.listByKeyPrefix('cutover/'),
+    };
+  }
+
+  /** Sends the request twice: the same refusal each time, no call that writes, and nothing stored has changed. */
+  async function expectRefusedTwice(h: Harness, useCase: ManageCutoverUseCase, request: unknown, refusal: unknown): Promise<void> {
+    const before = await stored(h);
+    for (const spy of Object.values(h.spies)) spy.mockClear();
+    h.shell.events.length = 0;
+    expect(await useCase.execute(request)).toEqual(refusal);
+    expect(await useCase.execute(request)).toEqual(refusal);
+    expect(h.shell.events).toEqual([]);
+    for (const spy of Object.values(h.spies)) expect(spy).not.toHaveBeenCalled();
+    expect(await stored(h)).toEqual(before);
+  }
+
+  /** Cuts a rollback short right after its intent: the first write behind the intent fails. */
+  async function recordRollbackIntent(h: Harness, useCase: ManageCutoverUseCase): Promise<void> {
+    vi.spyOn(h.deps.daemonPause, 'write').mockRejectedValueOnce(new Error('disk gone'));
+    expect(await useCase.execute(rollbackRequest())).toEqual({ outcome: 'unknown', reason: 'daemon-pause-write-failed' });
+    expect(await journalEntries(h, 'cutover/rollback@1')).toEqual([expect.objectContaining({ kind: 'intent' })]);
+  }
+
+  it('refuses to end a switch that was begun without the port', async () => {
+    const { h, withPort, withoutPort } = await bothWays();
+    expect(await withoutPort.execute(switchRequest())).toMatchObject(SWITCHED);
+    await expectRefusedTwice(h, withPort, rollbackRequest(), MIXED);
+    await expectRefusedTwice(h, withPort, RETIRE, MIXED);
+    await recordRollbackIntent(h, withoutPort);
+    await expectRefusedTwice(h, withPort, rollbackRequest(), MIXED);
+    expect((await h.trainPause.read()).status).toBe('paused');
+  });
+
+  it('refuses to end a switch without the port it was begun with', async () => {
+    const rows = [
+      { request: rollbackRequest(), intent: false, done: ROLLED_BACK },
+      { request: rollbackRequest(), intent: true, done: ROLLED_BACK },
+      { request: RETIRE, intent: false, done: RETIRED },
+    ];
+    for (const { request, intent, done } of rows) {
+      const { h, withPort, withoutPort } = await bothWays();
+      h.shell.autoAnswer = true;
+      expect(await withPort.execute(switchRequest())).toMatchObject(SWITCHED);
+      if (intent) await recordRollbackIntent(h, withPort);
+      await expectRefusedTwice(h, withoutPort, request, NOT_BOUND);
+      expect(await withPort.execute(request)).toMatchObject(done);
+    }
+  });
+
+  it('refuses to finish a switch that was begun without the port', async () => {
+    const { h, withPort, withoutPort } = await bothWays();
+    h.spies.compareAndSet.mockRejectedValueOnce(new Error('disk gone'));
+    expect(await withoutPort.execute(switchRequest())).toEqual(SAVE_FAILED);
+    expect((await h.trainPause.read()).status).toBe('paused');
+    await expectRefusedTwice(h, withPort, switchRequest(), MIXED);
+    expect(h.shell.revision).toBeNull();
+
+    await h.trainPause.set({ paused: false, nowIso: NOW });
+    expect(await withPort.execute(switchRequest())).toEqual({ outcome: 'refused', reason: 'shell-not-stopped' });
+    h.shell.answer = true;
+    expect(await withPort.execute(switchRequest())).toMatchObject(SWITCHED);
+    expect(await h.repo.read()).toMatchObject({ record: { state: 'switched', trainPauseSetByCutover: false } });
+    expect((await h.trainPause.read()).status).toBe('clear');
+  });
+
+  it.each(['clear', 'paused'] as const)('refuses to finish a switch without the port it was begun with (train %s at first)', async (trainAtFirst) => {
+    const cuts: readonly ((h: Harness) => void)[] = [
+      (h) => { h.shell.requestStopThrows = true; },
+      (h) => { h.shell.autoAnswer = false; },
+      (h) => { h.spies.compareAndSet.mockRejectedValueOnce(new Error('disk gone')); },
+    ];
+    for (const cut of cuts) {
+      const { h, withPort, withoutPort } = await bothWays();
+      if (trainAtFirst === 'paused') await h.trainPause.set({ paused: true, nowIso: NOW });
+      h.shell.autoAnswer = true;
+      cut(h);
+      expect(await withPort.execute(switchRequest())).not.toMatchObject({ outcome: 'completed' });
+      await expectRefusedTwice(h, withoutPort, switchRequest(), NOT_BOUND);
+      // A kill-all pause that is set or lifted by hand since does not hide how the switch was begun.
+      await h.trainPause.set({ paused: trainAtFirst === 'clear', nowIso: NOW });
+      await expectRefusedTwice(h, withoutPort, switchRequest(), NOT_BOUND);
+
+      await h.trainPause.set({ paused: trainAtFirst === 'paused', nowIso: NOW });
+      h.shell.requestStopThrows = false;
+      h.shell.autoAnswer = true;
+      h.shell.answer = h.shell.revision !== null;
+      expect(await withPort.execute(switchRequest())).toMatchObject(SWITCHED);
+      expect(await ownerOf(h)).toBe('platform');
+    }
+  });
+
+  it('a switch begun without the port that went on with it is not finished without it', async () => {
+    for (const markFails of [true, false]) {
+      const { h, withPort, withoutPort } = await bothWays();
+      h.spies.trainPauseSet.mockRejectedValueOnce(new Error('disk gone'));
+      expect(await withoutPort.execute(switchRequest())).toEqual({ outcome: 'unknown', reason: 'train-pause-write-failed' });
+      h.shell.requestStopThrows = markFails;
+      expect(await withPort.execute(switchRequest())).not.toMatchObject({ outcome: 'completed' });
+      await expectRefusedTwice(h, withoutPort, switchRequest(), NOT_BOUND);
+
+      h.shell.requestStopThrows = false;
+      h.shell.autoAnswer = true;
+      h.shell.answer = !markFails;
+      expect(await withPort.execute(switchRequest())).toMatchObject(SWITCHED);
+      expect(await journalEntries(h, 'cutover/switch@0')).toEqual([
+        expect.objectContaining({ kind: 'intent' }),
+        expect.objectContaining({ kind: 'result', outcome: 'ambiguous', reasonCode: 'shell-stop-bound' }),
+        expect.objectContaining({ kind: 'result', outcome: 'completed' }),
+      ]);
+      expect((await h.trainPause.read()).status).toBe('clear');
+    }
+  });
+
+  it('writes no stop mark when the journal cannot say that the switch goes on with the port', async () => {
+    const { h, withPort, withoutPort } = await bothWays();
+    h.spies.trainPauseSet.mockRejectedValueOnce(new Error('disk gone'));
+    await withoutPort.execute(switchRequest());
+    h.spies.journalAppend.mockResolvedValueOnce({ outcome: 'refused', reason: 'store-unreadable' });
+    expect(await withPort.execute(switchRequest())).toEqual({ outcome: 'unknown', reason: 'journal-append-failed' });
+    expect(h.shell.events).toEqual([]);
+    h.shell.autoAnswer = true;
+    expect(await withPort.execute(switchRequest())).toMatchObject(SWITCHED);
+  });
+
+  it('ends a switch in the way it was begun', async () => {
+    for (const port of [true, false]) {
+      for (const [request, done] of [[rollbackRequest(), ROLLED_BACK], [RETIRE, RETIRED]] as const) {
+        const { h, withPort, withoutPort } = await bothWays();
+        h.shell.autoAnswer = true;
+        const useCase = port ? withPort : withoutPort;
+        expect(await useCase.execute(switchRequest())).toMatchObject({ ...SWITCHED, record: { trainPauseSetByCutover: !port } });
+        expect((await h.trainPause.read()).status).toBe(port ? 'clear' : 'paused');
+        expect(await useCase.execute(request)).toMatchObject(done);
+        expect((await h.trainPause.read()).status).toBe('clear');
+      }
     }
   });
 });
