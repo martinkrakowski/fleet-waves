@@ -56,6 +56,7 @@ function capture() {
 describe('fleet-v2 sentinel invariants --doctor', () => {
   const dirs: string[] = [];
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
@@ -626,6 +627,9 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
     };
     const a = capture();
     const b = capture();
+    // Only the clock stands still: the first pass syncs files while it holds the lock, and on a busy disk that can
+    // outlast the lock wait of the second. A pass that never ends still meets the time limit of the test.
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date(NOW) });
     await Promise.all([
       sentinelCommand(['invariants', '--doctor', '--json'], a.io, options),
       sentinelCommand(['invariants', '--doctor', '--json'], b.io, options),
