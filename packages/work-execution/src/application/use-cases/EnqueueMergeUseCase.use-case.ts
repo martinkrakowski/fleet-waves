@@ -17,7 +17,7 @@ const COMMAND_KEYS = [
   'entryId', 'successorEntryId', 'enqueuedAtIso', 'deadlineIso',
 ] as const;
 const REPOSITORY_KEYS = ['owner', 'repo'] as const;
-const ENQUEUED_BY = ['conductor', 'cli', 'adopt'] as const;
+const ENQUEUED_BY = ['conductor', 'cli', 'adopt', 'operator'] as const;
 /** One bounded snapshot per enqueue command; the command declares no array. */
 const REQUEST_LIMITS = Object.freeze({
   maxDepth: 3,
