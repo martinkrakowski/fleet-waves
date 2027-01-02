@@ -1,7 +1,7 @@
 // Extracted refusal classifier shared by the attempt-bound ForgeActionAdapter
-// and the repo-scoped merge path (DT6a). A limit wins over permission,
-// permission over protection, protection over conflict. HTTP 403 alone is none
-// of them; anything unrecognised is `other`.
+// and the repo-scoped merge path (DT6a). A call that did not reach the forge,
+// and a limit, win over permission, permission over protection, protection over
+// conflict. HTTP 403 alone is none of them; anything unrecognised is `other`.
 
 import type { ForgeRefusalKind } from '../../domain/coordination-keys.js';
 
