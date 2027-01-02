@@ -66,6 +66,7 @@ import { reviewFactsOf } from './review-fix.js';
 import { acceptanceFactsOf } from './merge.js';
 import { laneDiffBaseOf } from './slow-gate-base-update.js';
 import { premergeCarryFactsOf, readCarryCi } from './carry.js';
+import { signedOffAt } from './premerge.js';
 import { unownedSlowRerunOf } from './outside-owned.js';
 import {
   definiteLateStartForAttempt,
@@ -568,13 +569,17 @@ export async function gatherFacts(ctx: AdvanceStepContext,
   const premergeHead12 = carryRead.carry === null ? head12 : head12Of(carryRead.carry.toHeadSha);
   const premergePost = laneRunPremergePost(entries, record.runId, premergeHead12);
   const mergeEnqueue = laneRunMergeEnqueueFact(entries, record.runId, record.round, head12);
-  // A released head in `merging` whose red checks pass by the rule of its sign-off is not failed: the one reader of that
+  // A signed-off head in `merging` whose red checks pass by the rule of its sign-off is not failed: the one reader of that
   // rule is asked again at this exact head, so the merge step never drops what the sign-off passed. Only with the setting
-  // on, the release standing at the pull request's head and no drop for a failure recorded; any other answer changes nothing.
+  // on, the release standing at the pull request's head, the sign-off on record there and no drop for a failure recorded;
+  // any other answer, and a release the conductor gave by itself (Tier 1), changes nothing.
   const releasedRedHead =
     ctx.deps.attestAllowOldQualityFindings === true && state === 'merging' && acceptance.ci === 'failed' &&
     premergePost === 'success' && mergeEnqueue !== 'dropped-fixable' && headSha !== null && acceptance.pr?.headSha === headSha;
-  const ci = releasedRedHead && (await readCarryCi(ctx.deps, headSha, record.prNumber)) === 'passed' ? 'passed' : acceptance.ci;
+  const passesSignOffRule =
+    releasedRedHead && (await signedOffAt(ctx, latest, headSha, record)) &&
+    (await readCarryCi(ctx.deps, headSha, record.prNumber)) === 'passed';
+  const ci = passesSignOffRule ? 'passed' : acceptance.ci;
 
   const reservations = await ctx.deps.executionJournal.listActiveReservations();
   const admitted = latestId !== null && reservations.some((reservation) => reservation.attemptId === latestId);

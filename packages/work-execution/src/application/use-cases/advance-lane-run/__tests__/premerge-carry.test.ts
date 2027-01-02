@@ -500,13 +500,14 @@ async function carryRig(options: {
   readonly ci?: 'passed' | 'failed' | 'pending' | 'unknown';
   readonly lanePaths?: readonly string[] | null;
   readonly prBaseRef?: string;
+  readonly tier?: 1 | 2;
   /** The CI ports of the run, in place of the plain `ci` answer. */
   readonly forge?: Partial<Pick<
     AdvanceLaneRunDependencies,
     'ciState' | 'ciFailureDetails' | 'readCiRule' | 'attestAllowOldQualityFindings' | 'autoMergeEnabled' | 'enqueueMerge' | 'mergeQueue'
   >>;
 } = {}): Promise<CarryRig> {
-  const harness = await mergingHarness({ premergeMode: 'auto-attest', prHeadSha: NEW_HEAD }, runRecord({ prNumber: 7 }));
+  const harness = await mergingHarness({ premergeMode: 'auto-attest', prHeadSha: NEW_HEAD }, runRecord({ prNumber: 7, tier: options.tier ?? 2 }));
   harness.setReceiptAnswer(ownerReceipt());
   const evidenceCalls = { count: 0 };
   let evidence = options.evidence ?? cleanEvidence();
@@ -1017,8 +1018,10 @@ describe('a red quality check at the moved head, read through the real CI reader
     const withGate = (gate: readonly Check[]) => [...ENDED.filter(({ name }) => name !== 'gate'), ...gate];
     const withQuality = (over: Partial<Check>) => [...ENDED.filter(({ name }) => name !== SONAR), redQuality(over)];
 
+    // A title that starts with `guard:` holds without the correction too; it keeps the correction from going too far.
+
     /** A run on its pull request whose only red check is the quality check, beside an in-memory merge queue. */
-    async function releasedRig(first: Partial<ForgeAnswers> = {}) {
+    async function releasedRig(first: Partial<ForgeAnswers> = {}, tier: 1 | 2 = 2) {
       const forge = (next: Partial<ForgeAnswers>) => forgeOf({ checks: ENDED, head: COMMIT, ...next });
       let current = forge(first);
       const detailReads: string[] = [];
@@ -1032,6 +1035,7 @@ describe('a red quality check at the moved head, read through the real CI reader
         },
       } as unknown as Queue;
       const rig = await carryRig({
+        tier,
         forge: {
           ...current,
           ciState: { readHeadCiState: (request) => current.ciState.readHeadCiState(request) },
@@ -1079,7 +1083,27 @@ describe('a red quality check at the moved head, read through the real CI reader
       expect(rig.queue[0]).toMatchObject({ headOid: COMMIT, state: 'queued' });
     });
 
-    it('is dropped for its checks and sent to a fix round as before, with the setting off or absent', async () => {
+    it('of a Tier 1 run, released without a sign-off, is dropped and sent to a fix round as before', async () => {
+      for (const receipt of [{ outcome: 'not-found' } as const, ownerReceipt()]) {
+        const rig = await releasedRig({}, 1);
+        rig.harness.setReceiptAnswer(receipt);
+        expect(await rig.run()).toMatchObject({ key: premergeKey(), reasonCode: 'premerge-success' });
+        expect(await rig.run()).toMatchObject(DROPPED);
+        expect(await rig.run()).toEqual({ outcome: 'entered', state: 'fixing' });
+        expect(rig.queue).toHaveLength(0);
+        expect(rig.detailReads).toHaveLength(0);
+      }
+    });
+
+    it('is dropped when the receipt at the head is the one of a review, not of a sign-off', async () => {
+      const rig = await signedOff();
+      rig.harness.setReceiptAnswer(automatedReceipt());
+      expect(await rig.run()).toMatchObject(DROPPED);
+      expect(rig.queue).toHaveLength(0);
+      expect(rig.detailReads).toHaveLength(0);
+    });
+
+    it('guard: is dropped for its checks and sent to a fix round as before, with the setting off or absent', async () => {
       for (const setting of [false, 'absent'] as const) {
         const rig = await signedOff({ setting });
         expect(await rig.run(), String(setting)).toMatchObject(DROPPED);
@@ -1104,7 +1128,7 @@ describe('a red quality check at the moved head, read through the real CI reader
       ['a pull request that moved meanwhile', { movedTo: NEW_HEAD }],
     ];
 
-    it.each(REFUSED)('never enters the queue with %s', async (_name, answers) => {
+    it.each(REFUSED)('guard: never enters the queue with %s', async (_name, answers) => {
       const rig = await signedOff(answers);
       expect(await rig.run()).toMatchObject(DROPPED);
       expect(rig.queue).toHaveLength(0);
@@ -1119,20 +1143,20 @@ describe('a red quality check at the moved head, read through the real CI reader
       expect(rig.queue).toMatchObject([{ state: 'dropped' }]);
     });
 
-    it('never enters the queue when the CI rule is not known', async () => {
+    it('guard: never enters the queue when the CI rule is not known', async () => {
       const rig = await signedOff({ rule: 'absent' });
       expect(await rig.run()).toMatchObject(DROPPED);
       expect(rig.queue).toHaveLength(0);
     });
 
-    it('never enters the queue when the details reader itself throws', async () => {
+    it('guard: never enters the queue when the details reader itself throws', async () => {
       const rig = await signedOff();
       rig.reader.down = true;
       expect(await rig.run()).toMatchObject(DROPPED);
       expect(rig.queue).toHaveLength(0);
     });
 
-    it('is neither judged nor handed over before its own release', async () => {
+    it('guard: is neither judged nor handed over before its own release', async () => {
       const rig = await releasedRig();
       rig.harness.setReceiptAnswer({ outcome: 'not-found' });
       for (let pass = 0; pass < 3; pass += 1) {
@@ -1148,11 +1172,12 @@ describe('a red quality check at the moved head, read through the real CI reader
       expect(await rig.run()).toEqual(IN_QUEUE);
       const reads = rig.detailReads.length;
       rig.movePrHead(NEW_HEAD, { ok: false, reason: 'refused', code: 'no-mirror' });
-      await rig.run();
+      expect(await rig.run()).toEqual(IN_QUEUE);
+      expect(rig.queue).toMatchObject([{ headOid: COMMIT, state: 'queued' }]);
       expect(rig.detailReads.slice(reads)).not.toContain(COMMIT);
     });
 
-    it('keeps a recorded drop: a later good answer does not judge the head again', async () => {
+    it('guard: keeps a recorded drop: a later good answer does not judge the head again', async () => {
       const rig = await signedOff({ rollup: 'refused' });
       expect(await rig.run()).toMatchObject(DROPPED);
       const reads = rig.detailReads.length;
