@@ -65,7 +65,7 @@ import { inexpressibleFixSeatIdsOf } from './run-assignment.js';
 import { reviewFactsOf } from './review-fix.js';
 import { acceptanceFactsOf } from './merge.js';
 import { laneDiffBaseOf } from './slow-gate-base-update.js';
-import { premergeCarryFactsOf } from './carry.js';
+import { premergeCarryFactsOf, readCarryCi } from './carry.js';
 import { unownedSlowRerunOf } from './outside-owned.js';
 import {
   definiteLateStartForAttempt,
@@ -566,6 +566,15 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     ctx, record, state, entries, latest, attemptRecords, acceptance, request.halted, request.nowIso,
   );
   const premergeHead12 = carryRead.carry === null ? head12 : head12Of(carryRead.carry.toHeadSha);
+  const premergePost = laneRunPremergePost(entries, record.runId, premergeHead12);
+  const mergeEnqueue = laneRunMergeEnqueueFact(entries, record.runId, record.round, head12);
+  // A released head in `merging` whose red checks pass by the rule of its sign-off is not failed: the one reader of that
+  // rule is asked again at this exact head, so the merge step never drops what the sign-off passed. Only with the setting
+  // on, the release standing at the pull request's head and no drop for a failure recorded; any other answer changes nothing.
+  const releasedRedHead =
+    ctx.deps.attestAllowOldQualityFindings === true && state === 'merging' && acceptance.ci === 'failed' &&
+    premergePost === 'success' && mergeEnqueue !== 'dropped-fixable' && headSha !== null && acceptance.pr?.headSha === headSha;
+  const ci = releasedRedHead && (await readCarryCi(ctx.deps, headSha, record.prNumber)) === 'passed' ? 'passed' : acceptance.ci;
 
   const reservations = await ctx.deps.executionJournal.listActiveReservations();
   const admitted = latestId !== null && reservations.some((reservation) => reservation.attemptId === latestId);
@@ -685,17 +694,17 @@ export async function gatherFacts(ctx: AdvanceStepContext,
       ctx.deps.reviewAssessment !== undefined &&
       ctx.deps.workOrderRepo !== undefined,
     preMerge: acceptance.preMerge,
-    premergePost: laneRunPremergePost(entries, record.runId, premergeHead12),
+    premergePost,
     premergeCarry: carryRead.carry,
     premergeCarryRefused: carryRead.refused,
     ...(carryRead.qualityUnreadable === true ? { premergeCarryQualityUnreadable: true } : {}),
-    mergeEnqueue: laneRunMergeEnqueueFact(entries, record.runId, record.round, head12),
+    mergeEnqueue,
     mergeEnqueueRetry: laneRunMergeEnqueueRetryOf(entries, record.runId, record.round, head12),
     acceptance: acceptance.acceptance,
     acceptanceRetry: acceptance.acceptanceRetry,
     acceptanceRejection: acceptance.acceptanceRejection,
     ciOwedAccept: acceptance.ciOwedAccept,
-    ci: acceptance.ci,
+    ci,
     ciFailureRecorded: laneRunCiFailureRecorded(entries, record.runId, record.round, head12),
     ...ciFixFactsOf(record, state, entries),
     ...(await ciFixAvailableOf(ctx, record, state, entries, acceptance.ci, headSha, head12)),

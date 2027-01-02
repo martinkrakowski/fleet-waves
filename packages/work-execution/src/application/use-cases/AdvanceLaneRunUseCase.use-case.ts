@@ -456,7 +456,8 @@ export interface AdvanceLaneRunDependencies {
   readonly ciFailureDetails?: CiFailureDetailsPort;
   /**
    * `policy.conductor.attestAllowOldQualityFindings`: only when `true` may a premerge release carry to a head with a red
-   * quality check whose findings are all on old lines, as for the owner attestation; absent → such a head parks.
+   * quality check whose findings are all on old lines, as for the owner attestation, and a released head like that reach
+   * the merge queue; absent → such a head parks or is dropped.
    */
   readonly attestAllowOldQualityFindings?: boolean;
   /**

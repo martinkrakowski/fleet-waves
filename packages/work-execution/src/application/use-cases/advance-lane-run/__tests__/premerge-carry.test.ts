@@ -501,7 +501,10 @@ async function carryRig(options: {
   readonly lanePaths?: readonly string[] | null;
   readonly prBaseRef?: string;
   /** The CI ports of the run, in place of the plain `ci` answer. */
-  readonly forge?: Partial<Pick<AdvanceLaneRunDependencies, 'ciState' | 'ciFailureDetails' | 'readCiRule' | 'attestAllowOldQualityFindings'>>;
+  readonly forge?: Partial<Pick<
+    AdvanceLaneRunDependencies,
+    'ciState' | 'ciFailureDetails' | 'readCiRule' | 'attestAllowOldQualityFindings' | 'autoMergeEnabled' | 'enqueueMerge' | 'mergeQueue'
+  >>;
 } = {}): Promise<CarryRig> {
   const harness = await mergingHarness({ premergeMode: 'auto-attest', prHeadSha: NEW_HEAD }, runRecord({ prNumber: 7 }));
   harness.setReceiptAnswer(ownerReceipt());
@@ -805,6 +808,8 @@ describe('a red quality check at the moved head, read through the real CI reader
     readonly movedTo?: string;
     /** `policy.conductor.attestAllowOldQualityFindings`; on unless a test says otherwise. */
     readonly setting?: boolean | 'absent';
+    /** The head the checks are of; the moved head unless a test says otherwise. */
+    readonly head?: string;
   }
 
   /** The production readers over one recorded set of forge answers; no process, no network. */
@@ -827,7 +832,7 @@ describe('a red quality check at the moved head, read through the real CI reader
         return answers.rollup === 'refused'
           ? { exitCode: 1, stdout: '', stderr: '' }
           : ok({ data: { repository: { object: {
-            oid: answers.rollup === 'another-commit' ? MAIN_PARENT : NEW_HEAD,
+            oid: answers.rollup === 'another-commit' ? MAIN_PARENT : answers.head ?? NEW_HEAD,
             statusCheckRollup: { contexts: { pageInfo: { hasNextPage: answers.rollup === 'truncated' }, nodes } },
           } } } });
       }
@@ -838,7 +843,7 @@ describe('a red quality check at the moved head, read through the real CI reader
         return ok([{ filename: 'src/example.ts', patch: '@@ -1,2 +1,3 @@\n one\n+two\n three' }]);
       }
       if (call.includes('/pulls/7')) {
-        return { exitCode: 0, stdout: `${answers.movedTo ?? NEW_HEAD}\n`, stderr: '' };
+        return { exitCode: 0, stdout: `${answers.movedTo ?? answers.head ?? NEW_HEAD}\n`, stderr: '' };
       }
       return call.endsWith('/pulls') ? ok([{ number: 7, state: 'open', head: { sha: args[1]?.split('/')[4] } }]) : { exitCode: 1, stdout: '', stderr: '' };
     };
@@ -1002,5 +1007,170 @@ describe('a red quality check at the moved head, read through the real CI reader
     };
     const rig = await carryRig({ forge: { ...forgeOf({ checks: ENDED }), ciFailureDetails } });
     expect(await rig.run()).toEqual(UNREADABLE);
+  });
+
+  describe('at the signed-off head itself, in the merge step', () => {
+    type Queue = NonNullable<AdvanceLaneRunDependencies['mergeQueue']>;
+    const ENQUEUE_KEY = `${RUN_ID}/r0/merge-enqueue@${HEAD12}`;
+    const DROPPED = { outcome: 'acted', step: 'merge-enqueue', key: ENQUEUE_KEY, reasonCode: 'merge-dropped', detail: 'checks' };
+    const IN_QUEUE = { outcome: 'waiting', reason: 'merge-train' };
+    const withGate = (gate: readonly Check[]) => [...ENDED.filter(({ name }) => name !== 'gate'), ...gate];
+    const withQuality = (over: Partial<Check>) => [...ENDED.filter(({ name }) => name !== SONAR), redQuality(over)];
+
+    /** A run on its pull request whose only red check is the quality check, beside an in-memory merge queue. */
+    async function releasedRig(first: Partial<ForgeAnswers> = {}) {
+      const forge = (next: Partial<ForgeAnswers>) => forgeOf({ checks: ENDED, head: COMMIT, ...next });
+      let current = forge(first);
+      const detailReads: string[] = [];
+      const reader = { down: false };
+      const queue: Record<string, unknown>[] = [];
+      const mergeQueue = {
+        listMergeEntries: async () => queue,
+        dropMergeEntry: async ({ entryId }: { readonly entryId: string }) => {
+          Object.assign(queue.find((entry) => entry.entryId === entryId) ?? {}, { state: 'dropped', reason: 'operator-dropped' });
+          return { outcome: 'dropped' };
+        },
+      } as unknown as Queue;
+      const rig = await carryRig({
+        forge: {
+          ...current,
+          ciState: { readHeadCiState: (request) => current.ciState.readHeadCiState(request) },
+          ciFailureDetails: {
+            readHeadCiFailureDetails: (request) => {
+              detailReads.push(request.headSha);
+              if (reader.down) {
+                throw new Error('reader down');
+              }
+              return current.ciFailureDetails.readHeadCiFailureDetails(request);
+            },
+          },
+          autoMergeEnabled: true,
+          enqueueMerge: {
+            enqueue: async (command) => {
+              queue.push({ ...command, state: 'queued', reason: null, supersedes: null });
+              return { outcome: 'created' } as never;
+            },
+          },
+          mergeQueue,
+        },
+      });
+      rig.movePrHead(COMMIT, cleanEvidence());
+      const change = (next: Partial<ForgeAnswers>) => {
+        current = forge(next);
+      };
+      return { ...rig, queue, detailReads, reader, change };
+    }
+    /** The release posted at the run's own head; the next pass is the hand-off to the merge queue. */
+    async function signedOff(first: Partial<ForgeAnswers> = {}) {
+      const rig = await releasedRig(first);
+      expect(await rig.run()).toMatchObject({ outcome: 'acted', key: premergeKey(), reasonCode: 'premerge-success' });
+      return rig;
+    }
+
+    it('goes from the checks through the sign-off into the queue and stays there, with the setting on', async () => {
+      const rig = await releasedRig();
+      await conduct(rig.harness, 'watching-ci', NOW);
+      expect(await rig.run()).toEqual({ outcome: 'entered', state: 'merging' });
+      expect(await rig.run()).toMatchObject({ key: premergeKey(), reasonCode: 'premerge-success' });
+      for (let pass = 0; pass < 3; pass += 1) {
+        expect(await rig.run()).toEqual(IN_QUEUE);
+      }
+      expect(rig.queue).toHaveLength(1);
+      expect(rig.queue[0]).toMatchObject({ headOid: COMMIT, state: 'queued' });
+    });
+
+    it('is dropped for its checks and sent to a fix round as before, with the setting off or absent', async () => {
+      for (const setting of [false, 'absent'] as const) {
+        const rig = await signedOff({ setting });
+        expect(await rig.run(), String(setting)).toMatchObject(DROPPED);
+        expect(await rig.run(), String(setting)).toEqual({ outcome: 'entered', state: 'fixing' });
+        expect(rig.queue).toHaveLength(0);
+        expect(rig.detailReads).toHaveLength(0);
+      }
+    });
+
+    const REFUSED: readonly (readonly [string, Partial<ForgeAnswers>])[] = [
+      ['a finding on a changed line', { findingLine: CHANGED_LINE }],
+      ['a required quality check', { checks: withQuality({ required: true }) }],
+      ['a quality check not known to be optional', { checks: withQuality({ required: null }) }],
+      ['a red check of another kind', { checks: [...ENDED, check('lint', 'FAILURE')] }],
+      ['a check that still runs', { checks: [...ENDED, check('slow', null)] }],
+      ['a check of the CI rule that is absent', { checks: withGate([]) }],
+      ['a red check of the CI rule', { checks: withGate([check('gate', 'FAILURE', { required: true })]) }],
+      ['a refused read', { rollup: 'refused' }],
+      ['a failing read', { rollup: 'throw' }],
+      ['an answer cut short', { rollup: 'truncated' }],
+      ['an answer of another commit', { rollup: 'another-commit' }],
+      ['a pull request that moved meanwhile', { movedTo: NEW_HEAD }],
+    ];
+
+    it.each(REFUSED)('never enters the queue with %s', async (_name, answers) => {
+      const rig = await signedOff(answers);
+      expect(await rig.run()).toMatchObject(DROPPED);
+      expect(rig.queue).toHaveLength(0);
+    });
+
+    it.each(REFUSED)('leaves the queue again with %s', async (_name, answers) => {
+      const rig = await signedOff();
+      expect(await rig.run()).toEqual(IN_QUEUE);
+      expect(rig.queue).toMatchObject([{ state: 'queued' }]);
+      rig.change(answers);
+      expect(await rig.run()).toMatchObject(DROPPED);
+      expect(rig.queue).toMatchObject([{ state: 'dropped' }]);
+    });
+
+    it('never enters the queue when the CI rule is not known', async () => {
+      const rig = await signedOff({ rule: 'absent' });
+      expect(await rig.run()).toMatchObject(DROPPED);
+      expect(rig.queue).toHaveLength(0);
+    });
+
+    it('never enters the queue when the details reader itself throws', async () => {
+      const rig = await signedOff();
+      rig.reader.down = true;
+      expect(await rig.run()).toMatchObject(DROPPED);
+      expect(rig.queue).toHaveLength(0);
+    });
+
+    it('is neither judged nor handed over before its own release', async () => {
+      const rig = await releasedRig();
+      rig.harness.setReceiptAnswer({ outcome: 'not-found' });
+      for (let pass = 0; pass < 3; pass += 1) {
+        await rig.run();
+      }
+      expect(successStatuses(rig.harness)).toHaveLength(0);
+      expect(rig.detailReads).toHaveLength(0);
+      expect(rig.queue).toHaveLength(0);
+    });
+
+    it('is not judged at the old head once the pull request moved on', async () => {
+      const rig = await signedOff();
+      expect(await rig.run()).toEqual(IN_QUEUE);
+      const reads = rig.detailReads.length;
+      rig.movePrHead(NEW_HEAD, { ok: false, reason: 'refused', code: 'no-mirror' });
+      await rig.run();
+      expect(rig.detailReads.slice(reads)).not.toContain(COMMIT);
+    });
+
+    it('keeps a recorded drop: a later good answer does not judge the head again', async () => {
+      const rig = await signedOff({ rollup: 'refused' });
+      expect(await rig.run()).toMatchObject(DROPPED);
+      const reads = rig.detailReads.length;
+      rig.change({});
+      expect(await rig.run()).toEqual({ outcome: 'entered', state: 'fixing' });
+      expect(rig.detailReads).toHaveLength(reads);
+    });
+
+    it('after a conflict drop parks for the conflict, and for a fix round only with the setting off', async () => {
+      for (const setting of [true, false]) {
+        const rig = await signedOff({ setting });
+        rig.change({ checks: ENDED.filter(({ name }) => name !== SONAR) });
+        expect(await rig.run()).toEqual(IN_QUEUE);
+        Object.assign(rig.queue[0]!, { state: 'dropped', reason: 'conflict' });
+        rig.change({});
+        expect(await rig.run()).toMatchObject({ reasonCode: 'merge-dropped', detail: 'conflict' });
+        expect(await rig.run()).toMatchObject(setting ? PARKED : { outcome: 'entered', state: 'fixing' });
+      }
+    });
   });
 });
