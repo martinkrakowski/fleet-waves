@@ -7,6 +7,7 @@
  * and never live board data.
  */
 
+import { BOARD_SOURCES, isOldReading } from "@fleet/shared";
 import type { BoardQueryParams } from "../../lib/api/board";
 import type { FleetWebApiClient } from "../../lib/api-client";
 import {
@@ -34,23 +35,13 @@ const WORK_BOARD_KEYS = [
   "ownerItems",
 ] as const;
 /** The sources that the API answers with one reading each, also when it did not read them; the forge has one for each repository. */
-const ALWAYS_ANSWERED = [
-  "plans",
-  "work-orders",
-  "attempts",
-  "runs",
-  "declarations",
-  "pr-links",
-  "link-conflicts",
-  "merge-records",
-  "owner-items",
-  "questions",
-  "attention",
-  "review-evidence",
-  "reservations",
-  "project-profiles",
-  "brief-reads",
-  "installation",
+const ALWAYS_ANSWERED = BOARD_SOURCES.filter(
+  (source) => source !== "forge-observation",
+);
+const POLICY_KEYS = [
+  "forgeStaleMinutes",
+  "declarationTtlMinutes",
+  "doneWindowDays",
 ] as const;
 const SOURCE_KEYS = [
   "source",
@@ -509,6 +500,24 @@ function readOwnerItems(raw: unknown): BoardOwnerEntryView[] | null {
   return entries;
 }
 
+/**
+ * A reading that is older than the board's own limit says nothing about now: it counts as unread, and keeps its
+ * time so that the page can name it.
+ */
+function withoutOldReadings(
+  sources: readonly BoardSourceReading[],
+  boardReadAtIso: string,
+  staleMinutes: number,
+): BoardSourceReading[] {
+  return sources.map((source) =>
+    source.status === "read" &&
+    source.readAtIso !== null &&
+    isOldReading(source.readAtIso, boardReadAtIso, staleMinutes)
+      ? { ...source, status: "not-read", reason: "too-old" }
+      : source,
+  );
+}
+
 /** One unread reading for each source that the answer leaves out. */
 function missingSources(
   sources: readonly BoardSourceReading[],
@@ -536,6 +545,11 @@ function readBoard(raw: unknown): BoardViewData | null {
   ) {
     return null;
   }
+  const staleMinutes = snapshotPlainRecord(
+    board.policy,
+    POLICY_KEYS,
+  )?.forgeStaleMinutes;
+  if (!isCount(staleMinutes)) return null;
   const sources = readSourceList(board.sources);
   const lanes = readLaneCards(board.lanes);
   const columns = readColumns(board.columns);
@@ -556,11 +570,12 @@ function readBoard(raw: unknown): BoardViewData | null {
     lanesByKey[lane.key] = lane;
   }
   const missing = missingSources(sources);
+  const readings = withoutOldReadings(sources, board.readAtIso, staleMinutes);
   return {
     readAtIso: board.readAtIso,
     doneCutoffIso: board.doneCutoffIso,
     complete: board.complete && missing.length === 0,
-    sources: [...sources, ...missing],
+    sources: [...readings, ...missing],
     lanes,
     lanesByKey,
     columns,
