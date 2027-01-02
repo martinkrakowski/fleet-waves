@@ -72,7 +72,12 @@ const unread = (): RuleStop => new RuleStop('open', 'fact-unread');
 /** The one reader of a port answer: a copy of a plain record with the wanted outcome, else the rule is open. */
 function readAnswer(raw: unknown): PlainRecord {
   const record = snapshotPlainDataRecord(raw);
-  if (record === null || record.outcome !== 'found') {
+  if (
+    record === null ||
+    record.outcome !== 'found' ||
+    Object.hasOwn(record, 'constructor') ||
+    Object.hasOwn(record, 'prototype')
+  ) {
     throw unread();
   }
   return record;
@@ -118,7 +123,7 @@ function readStatus(value: unknown): string {
 
 function readRecord(raw: unknown): PlainRecord {
   const record = snapshotPlainDataRecord(raw);
-  if (record === null) {
+  if (record === null || Object.hasOwn(record, 'constructor') || Object.hasOwn(record, 'prototype')) {
     throw unread();
   }
   return record;

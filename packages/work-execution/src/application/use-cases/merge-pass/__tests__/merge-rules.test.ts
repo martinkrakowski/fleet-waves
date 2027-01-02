@@ -64,8 +64,6 @@ const CHANGES: ReadCommitChangesResult = { outcome: 'found', mergeBaseSha: BASE,
 const PACKAGES: ListDocumentedPackagesResult = { outcome: 'found', packages: [] };
 const PHRASES: readonly string[] = ['forbidden-phrase'];
 
-const getterRecord = { get labels() { throw new Error('boom'); } };
-const throwingProxy = new Proxy({}, { get() { throw new Error('boom'); } });
 const arrayLikeLabels = { 0: 'x', length: 9 };
 const polluted: Record<string, unknown> = { outcome: 'found', meta: { labels: [], isDraft: false, headBranch: 'h', baseBranch: 'main', isForkPullRequest: false } };
 Object.defineProperty(polluted, '__proto__', { value: 1, enumerable: true });
@@ -208,6 +206,29 @@ describe('evaluateMergeRules', () => {
   it('answers open for a malformed answer', async () => {
     const openFor = (rule: MergeFactRuleName) => [{ rule, verdict: 'open', reason: 'fact-unread' }];
     const hole = Array(1) as unknown[];
+    let getterReadCount = 0;
+    const getterRecord: { readonly labels: unknown } = {
+      get labels() {
+        getterReadCount += 1;
+        throw new Error('boom');
+      },
+    };
+    const throwingProxy = new Proxy(
+      { outcome: 'found', meta: { labels: ['tier:2'], isDraft: false, headBranch: 'h', baseBranch: 'main', isForkPullRequest: false } },
+      {
+        ownKeys() {
+          throw new Error('boom');
+        },
+      },
+    );
+    const overCapLabels = Array.from({ length: 65 }, () => 'tier:2');
+    const enormousLengthLabels = { 0: 'tier:2', length: Number.MAX_SAFE_INTEGER };
+    const overCapPackages = Array.from({ length: 5001 }, (_, index) => `packages/p${String(index)}`);
+    const enormousLengthPackages = { 0: 'packages/foo', length: Number.MAX_SAFE_INTEGER };
+    const constructorAnswer = { outcome: 'found', constructor: 1, meta: { labels: ['tier:2'], isDraft: false, headBranch: 'h', baseBranch: 'main', isForkPullRequest: false } };
+    const prototypeAnswer = { outcome: 'found', prototype: 1, meta: { labels: ['tier:2'], isDraft: false, headBranch: 'h', baseBranch: 'main', isForkPullRequest: false } };
+    const constructorMeta = { outcome: 'found', meta: { labels: ['tier:2'], isDraft: false, headBranch: 'h', baseBranch: 'main', isForkPullRequest: false, constructor: 1 } };
+    const prototypeMeta = { outcome: 'found', meta: { labels: ['tier:2'], isDraft: false, headBranch: 'h', baseBranch: 'main', isForkPullRequest: false, prototype: 1 } };
     const cases: Array<[Record<string, unknown>, readonly MergeFactRuleName[], unknown]> = [
       [{ meta: null }, ['identity'], openFor('identity')],
       [{ meta: undefined }, ['identity'], openFor('identity')],
@@ -217,7 +238,13 @@ describe('evaluateMergeRules', () => {
       [{ meta: { outcome: 'found', meta: getterRecord } }, ['identity'], openFor('identity')],
       [{ meta: throwingProxy }, ['identity'], openFor('identity')],
       [{ meta: { outcome: 'found', meta: { labels: arrayLikeLabels, isDraft: false, headBranch: 'h', baseBranch: 'main', isForkPullRequest: false } } }, ['identity'], openFor('identity')],
+      [{ meta: { outcome: 'found', meta: { labels: enormousLengthLabels, isDraft: false, headBranch: 'h', baseBranch: 'main', isForkPullRequest: false } } }, ['identity'], openFor('identity')],
+      [{ meta: { outcome: 'found', meta: { labels: overCapLabels, isDraft: false, headBranch: 'h', baseBranch: 'main', isForkPullRequest: false } } }, ['identity'], openFor('identity')],
       [{ meta: polluted }, ['identity'], openFor('identity')],
+      [{ meta: constructorAnswer }, ['identity'], openFor('identity')],
+      [{ meta: prototypeAnswer }, ['identity'], openFor('identity')],
+      [{ meta: constructorMeta }, ['identity'], openFor('identity')],
+      [{ meta: prototypeMeta }, ['identity'], openFor('identity')],
       [{ body: null }, ['description'], openFor('description')],
       [{ body: undefined }, ['description'], openFor('description')],
       [{ body: { outcome: 'found', body: 5 } }, ['description'], openFor('description')],
@@ -225,11 +252,14 @@ describe('evaluateMergeRules', () => {
       [{ changes: { outcome: 'found', mergeBaseSha: BASE, files: hole, listMayBeCut: false } }, ['docs'], openFor('docs')],
       [{ packages: { outcome: 'found', packages: 5 } }, ['docs'], openFor('docs')],
       [{ packages: { outcome: 'found', packages: hole } }, ['docs'], openFor('docs')],
+      [{ packages: { outcome: 'found', packages: overCapPackages } }, ['docs'], openFor('docs')],
+      [{ packages: { outcome: 'found', packages: enormousLengthPackages } }, ['docs'], openFor('docs')],
     ];
     for (const [overrides, rules, expected] of cases) {
       const rig = makeRig({ overrides, rules });
       expect(await rig.run()).toEqual(expected);
     }
+    expect(getterReadCount).toBe(0);
     const rig = makeRig({ overrides: { meta: new Proxy(META, {}) }, rules: ['identity'] });
     expect(await rig.run()).toEqual([{ rule: 'identity', verdict: 'pass' }]);
   });
