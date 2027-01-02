@@ -626,7 +626,11 @@ export class RunMergePassUseCase implements RunMergePassPort {
       return { outcome: 'budget-exhausted', reasonCode: null, entries };
     }
 
-    this.mergeOpen = !ordered.some((record) => record.state === 'merging');
+    // The whole list, not `ordered`: a merging entry stored under another
+    // spelling of the repository still holds this base's one merge slot.
+    this.mergeOpen = !this.queueRecords.some(
+      (record) => typeof record === 'object' && record !== null && record.state === 'merging',
+    );
     for (const entry of live) {
       if (!callAllowed(this.deps.nowIso(), request.deadlineIso)) {
         return { outcome: 'budget-exhausted', reasonCode: null, entries };

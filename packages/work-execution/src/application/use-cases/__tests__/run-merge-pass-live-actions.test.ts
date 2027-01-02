@@ -8,15 +8,24 @@ import { describe, expect, it } from 'vitest';
 import { RunMergePassUseCase } from '../RunMergePassUseCase.use-case.js';
 import type { RunMergePassDependencies } from '../RunMergePassUseCase.use-case.js';
 import type { RunMergePassRequest, RunMergePassResult } from '../../ports/in/RunMergePassPort.in-port.js';
-import type { MergeQueueRepositoryPort } from '../../ports/out/MergeQueueRepositoryPort.out-port.js';
 import type { MergeForgeActionRequest } from '../../ports/out/MergeForgeActionPort.out-port.js';
+import type { ForgeMergeReadPort, ReadForgeMergeRequest } from '../../ports/out/ForgeMergeReadPort.out-port.js';
+import type { ForgeReadPort, ReadPullRequestRequest } from '../../ports/out/ForgeReadPort.out-port.js';
+import type { MergeGrantResult } from '../../ports/out/MergeGrantPort.out-port.js';
+import type { ReceiptCarryEvidenceResult } from '../../ports/out/ReceiptCarryEvidencePort.out-port.js';
+import type { LandAdoptionReadResult } from '../../ports/out/LandAdoptionRepositoryPort.out-port.js';
 import type { AdoptionsGuard } from '../EnqueueMergeUseCase.use-case.js';
 import type { AdoptedCarryDependencies } from '../merge-pass/premerge-carry-facts.js';
 import type { LandAdoptionRecord } from '../../../domain/land-adoption.js';
 import type { MergeRepoPolicy } from '../../../domain/merge-queue-decider.js';
 import type { MergeQueueEntryRecord } from '../../../domain/merge-queue-records.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
-import { buildReadyEntry, buildReleasedParkEntry } from '../../../domain/merge-pass-transitions.js';
+import {
+  buildMergeReturnedEntry,
+  buildMergingEntry,
+  buildReadyEntry,
+  buildReleasedParkEntry,
+} from '../../../domain/merge-pass-transitions.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import {
   MergeQueueRepositoryAdapter,
@@ -88,17 +97,32 @@ type ForgeAnswer =
   | { readonly outcome: 'ambiguous'; readonly reason: string }
   | { readonly outcome: 'refused'; readonly refusalKind: 'conflict' | 'protection' | 'permission' | 'other'; readonly reason: string };
 
+type MergeWriteRequest = MergeForgeActionRequest & {
+  readonly pullRequestNumber: number;
+  readonly expectedHeadSha: string;
+};
+
 type PassLiveActions = NonNullable<RunMergePassDependencies['liveActions']>;
 type AdoptedCarry = Pick<AdoptedCarryDependencies, 'landAdoptionRepository' | 'adoptionRepositoryDigest' | 'receiptCarryEvidence'>;
-const NO_EVIDENCE = { readCarryEvidence: async () => ({ ok: false, reason: 'refused', code: 'no-mirror' as const }) };
+const NO_EVIDENCE = {
+  readCarryEvidence: async (): Promise<ReceiptCarryEvidenceResult> => ({ ok: false, reason: 'refused', code: 'no-mirror' }),
+};
+const GRANT_ISSUED = {
+  outcome: 'issued', requestId: 'request-1', grantId: 'grant-1',
+  decisionRevision: `policy:merge@${POLICY}`, cancelledGrantIds: [],
+} as const;
 
 function liveActionsBag(overrides: Partial<PassLiveActions> = {}): PassLiveActions {
   const full: PassLiveActions = {
     journal: new LaneRunJournalAdapter(),
-    forgeAction: { performMergeForgeAction: async () => ({ outcome: 'executed' }) },
-    forgeRead: { readForgeMerge: async () => ({ outcome: 'not-found' }) },
+    forgeAction: {
+      performMergeForgeAction: async () => ({ outcome: 'executed', headSha: HEAD }),
+      readMergeBranchHead: async () => ({ outcome: 'not-found' }),
+      isConfigured: () => true,
+    },
+    forgeRead: { readForgeMerge: async () => ({ outcome: 'not-found' }), isConfigured: () => true },
     mintId: () => '01JB0000000000000000000001',
-    mergeGrant: { issueMergeGrant: async () => ({ outcome: 'issued' }) },
+    mergeGrant: { issueMergeGrant: async () => GRANT_ISSUED },
     forgePrRead: { readPullRequest: async () => ({ outcome: 'not-found' }) },
     readCutoverRecord: async () => ({ status: 'ok', record: { state: 'switched', revision: 3 } }),
     shellStop: { read: async () => ({ status: 'stopped', revision: 3 }) },
@@ -113,6 +137,8 @@ interface RigOptions {
   readonly liveActions?: false | Partial<PassLiveActions>;
   readonly queueWriter?: boolean;
   readonly adoptionAnswer?: AdoptionAnswer;
+  readonly carryAnswer?: AdoptionAnswer;
+  readonly adoptionStore?: AdoptionsGuard['store'];
   readonly adoptedCarry?: false | AdoptedCarry;
   readonly listOverride?: (records: readonly MergeQueueEntryRecord[]) => readonly MergeQueueEntryRecord[];
 }
@@ -126,11 +152,11 @@ function rig(options: RigOptions = {}) {
   const prs = new Map<number, { state: 'open' | 'merged' | 'closed'; headSha: string; mergedAtIso: string | null; mergeCommitOid: string | null }>();
   const asked: AdoptionQuery[] = [];
   const notifications = { calls: 0 };
-  const writes: MergeForgeActionRequest[] = [];
+  const writes: MergeWriteRequest[] = [];
   const grants: unknown[] = [];
   const a = {
-    forge: ((request: MergeForgeActionRequest): ForgeAnswer | Promise<ForgeAnswer> => ({ outcome: 'executed', headSha: request.expectedHeadSha })),
-    grant: ((_request: unknown): unknown => ({ outcome: 'issued', requestId: 'request-1', grantId: 'grant-1', decisionRevision: `policy:merge@${POLICY}`, cancelledGrantIds: [] })),
+    forge: ((request: MergeWriteRequest): ForgeAnswer | Promise<ForgeAnswer> => ({ outcome: 'executed', headSha: request.expectedHeadSha })),
+    grant: ((_request: unknown): unknown => GRANT_ISSUED),
     adoption: options.adoptionAnswer ?? ((_query: AdoptionQuery): unknown => ({ status: 'missing' })),
     beforeGrant: null as null | (() => void | Promise<void>),
     beforeForge: null as null | (() => void | Promise<void>),
@@ -138,17 +164,19 @@ function rig(options: RigOptions = {}) {
   };
   const adoptionGuard: AdoptionsGuard = {
     store: {
-      async read(query) {
+      async read(query): Promise<LandAdoptionReadResult> {
         asked.push(query);
-        return a.adoption(query);
+        return (options.adoptionStore === undefined ? a.adoption(query) : options.adoptionStore.read(query)) as LandAdoptionReadResult;
       },
     },
     repositoryDigest: digestOf,
   };
+  // The carry read has its own stand-in: the tests of the new question leave it
+  // empty so that only the verdict of `adoptions` can defer an entry.
+  const carryAnswer = options.carryAnswer ?? ((): unknown => ({ status: 'missing' }));
   const carryRepository = {
-    async read(query: AdoptionQuery) {
-      asked.push(query);
-      return a.adoption(query);
+    async read(query: AdoptionQuery): Promise<LandAdoptionReadResult> {
+      return carryAnswer(query) as LandAdoptionReadResult;
     },
   };
   const adoptedCarry: AdoptedCarry = options.adoptedCarry === false ? undefined as unknown as AdoptedCarry :
@@ -159,8 +187,9 @@ function rig(options: RigOptions = {}) {
     };
   const isProxy = types.isProxy;
   const mintId = ulid;
-  const forgeRead = {
-    async readForgeMerge(request: { pullRequestNumber: number }) {
+  const forgeRead: ForgeMergeReadPort = {
+    isConfigured: () => true,
+    async readForgeMerge(request: ReadForgeMergeRequest) {
       const pr = prs.get(request.pullRequestNumber) ?? { state: 'open' as const, headSha: HEAD, mergedAtIso: null, mergeCommitOid: null };
       return {
         outcome: 'ok', prState: pr.state, liveHeadSha: pr.headSha, mergeState: 'clean',
@@ -174,11 +203,13 @@ function rig(options: RigOptions = {}) {
       };
     },
   };
-  const forgePrRead = {
-    async readPullRequest(request: { ref: { number: number } }) {
-      const pr = prs.get(request.ref.number) ?? { state: 'open' as const, headSha: HEAD, mergedAtIso: null, mergeCommitOid: null };
+  const forgePrRead: Pick<ForgeReadPort, 'readPullRequest'> = {
+    async readPullRequest(request: ReadPullRequestRequest) {
+      const number = request.ref.kind === 'number' ? request.ref.number : null;
+      const pr = number === null ? undefined : prs.get(number);
+      if (number === null || pr === undefined) return { outcome: 'not-found' };
       return { outcome: 'found', pullRequest: {
-        number: request.ref.number, state: pr.state, mergeState: 'clean', headSha: pr.headSha,
+        number, state: pr.state, mergeState: 'clean', headSha: pr.headSha,
         headRef: 'feature/branch', baseRef: 'main', isCrossRepository: false,
         headRepositoryOwner: OWNER, mergedAtIso: pr.mergedAtIso, closedAtIso: null, mergeCommitSha: pr.mergeCommitOid,
       } };
@@ -189,17 +220,19 @@ function rig(options: RigOptions = {}) {
       adoptions: adoptionGuard,
       journal, forgeRead, forgePrRead, mintId,
       mergeGrant: {
-        async issueMergeGrant(request: unknown) {
+        async issueMergeGrant(request) {
           grants.push(request);
           if (a.beforeGrant !== null) await a.beforeGrant();
-          return a.grant(request);
+          return a.grant(request) as MergeGrantResult;
         },
       },
       forgeAction: {
-        async performMergeForgeAction(request: MergeForgeActionRequest) {
-          writes.push(request);
+        isConfigured: () => true,
+        readMergeBranchHead: async () => ({ outcome: 'not-found' }),
+        async performMergeForgeAction(request) {
+          writes.push(request as MergeWriteRequest);
           if (a.beforeForge !== null) await a.beforeForge();
-          return a.forge(request);
+          return a.forge(request as MergeWriteRequest);
         },
       },
       ...(options.liveActions ?? {}),
@@ -216,7 +249,7 @@ function rig(options: RigOptions = {}) {
     queueWriter: writer,
     notifier: {
       async notifyMergeEvent() {
-        if (a.notifyFails) return { outcome: 'failed' };
+        if (a.notifyFails) return { outcome: 'unavailable', reason: 'test' };
         notifications.calls += 1;
         return { outcome: 'notified' };
       },
@@ -224,7 +257,7 @@ function rig(options: RigOptions = {}) {
     forgeRead,
     verification: { readVerification: async () => ({ outcome: 'unknown', reasonCode: 'no-receipt' }), runVerification: async () => ({ outcome: 'unknown', reasonCode: 'no-receipt' }) },
     journal,
-    halt: { read: async () => ({ state: 'clear', record: null }), set: async () => ({ outcome: 'set' }) },
+    halt: { read: async () => ({ state: 'clear', record: null }) },
     newUlid: ulid,
     nowIso: () => new Date(clock.ms).toISOString(),
     adoptedCarry: options.adoptedCarry === false ? undefined : adoptedCarry,
@@ -251,6 +284,7 @@ function rig(options: RigOptions = {}) {
         entryId: ulid(), successorEntryId: ulid(), enqueuedAtIso: ENQUEUED_AT, deadlineIso: DEADLINE,
       });
       expect(decision.outcome).not.toBe('refused');
+      if (decision.outcome === 'refused') throw new Error('enqueue refused');
       let record = decision.record;
       if (spec.ready === true) {
         const built = buildReadyEntry(record, {
@@ -274,6 +308,7 @@ function rig(options: RigOptions = {}) {
     async lift(entryId: string) {
       const entry = (await queue.listMergeEntries({ repository: REPOSITORY, deadlineIso: DEADLINE })).find((row) => row.entryId === entryId);
       expect(entry?.state).toBe('parked');
+      if (entry === undefined) throw new Error('parked entry not found');
       const built = buildReleasedParkEntry(entry);
       expect(built.ok).toBe(true);
       if (!built.ok) return;
@@ -288,7 +323,7 @@ function rig(options: RigOptions = {}) {
     async stored(entryId: string): Promise<MergeQueueEntryRecord | undefined> {
       return (await queue.listMergeEntries({ deadlineIso: DEADLINE })).find((row) => row.entryId === entryId);
     },
-    async journalRows(key: string): Promise<LaneRunJournalEntryRecord[]> {
+    async journalRows(key: string): Promise<readonly LaneRunJournalEntryRecord[]> {
       return journal.listForKey(key);
     },
   };
@@ -329,7 +364,7 @@ describe('RunMergePassUseCase live actions', () => {
   it('a merge with a lost answer is recorded, not repeated', async () => {
     for (const outcome of ['merged', 'open'] as const) {
       const r = rig();
-      const entry = await r.enqueue({ pullRequest: 1, ready: true });
+      await r.enqueue({ pullRequest: 1, ready: true });
       r.a.forge = () => ({ outcome: 'ambiguous', reason: 'time limit' });
 
       const first = await r.pass();
@@ -421,6 +456,44 @@ describe('RunMergePassUseCase live actions', () => {
     r.a.forge = (request) => ({ outcome: 'executed', headSha: request.expectedHeadSha });
     expect((await r.pass()).entries[0]).toMatchObject({ decision: 'recorded', reasonCode: 'merge-pr', journalKey: keyOf(1, HEAD, 1) });
     expect(r.writes).toHaveLength(2);
+  });
+
+  it('a ready entry of the same base merges while another entry is paused or held', async () => {
+    for (const refusalKind of ['protection', 'permission'] as const) {
+      const r = rig();
+      const blocked = await r.enqueue({ pullRequest: 1, headOid: HEAD, ready: true });
+      const ready = await r.enqueue({ pullRequest: 2, headOid: HEAD2, ready: true });
+      const parkedReason = refusalKind === 'protection' ? 'forge-error' : 'forge-refused';
+      r.a.forge = (request) => request.pullRequestNumber === 1
+        ? { outcome: 'refused', refusalKind, reason: 'blocked' }
+        : { outcome: 'executed', headSha: request.expectedHeadSha };
+
+      const first = await r.pass();
+      expect(first.entries.map((row) => [row.entryId, row.decision, row.reasonCode])).toEqual([
+        [blocked.entryId, 'recorded', parkedReason],
+        [ready.entryId, 'no-action', 'merge-waits'],
+      ]);
+      expect(r.writes.map((write) => write.pullRequestNumber)).toEqual([1]);
+      expect(await r.stored(blocked.entryId)).toMatchObject({ state: 'parked', reason: parkedReason });
+
+      const second = await r.pass();
+      expect(second.entries.map((row) => [row.entryId, row.decision, row.reasonCode])).toEqual([
+        [blocked.entryId, 'no-action', refusalKind === 'protection' ? 'backoff' : 'forge-refused'],
+        [ready.entryId, 'recorded', 'merge-pr'],
+      ]);
+      expect(r.writes.map((write) => write.pullRequestNumber)).toEqual([1, 2]);
+      expect((await r.stored(blocked.entryId))?.state).toBe('parked');
+
+      merged(r, 2);
+      expect((await r.pass()).entries[1]).toMatchObject({ decision: 'recorded', reasonCode: 'already-merged' });
+      r.clock.ms += 8 * 60_000;
+      await r.lift(blocked.entryId);
+      r.a.forge = (request) => ({ outcome: 'executed', headSha: request.expectedHeadSha });
+      expect((await r.pass()).entries[0]).toMatchObject({
+        entryId: blocked.entryId, decision: 'recorded', reasonCode: 'merge-pr', journalKey: keyOf(1, HEAD, 1),
+      });
+      expect(r.writes.map((write) => write.pullRequestNumber)).toEqual([1, 2, 1]);
+    }
   });
 
   it('an unreadable action input holds the entry once', async () => {
@@ -516,6 +589,36 @@ describe('RunMergePassUseCase live actions', () => {
     expect(refused.writes.map((write) => write.pullRequestNumber)).toEqual([2]);
   });
 
+  it('a merging entry under another repository name holds the next merge', async () => {
+    const r = rig();
+    const other = await r.enqueue({ pullRequest: 1, headOid: HEAD, repo: OLD_REPO, ready: true });
+    expect(other.repoDigest).toBe(OLD_DIGEST);
+    const marked = buildMergingEntry(other);
+    expect(marked.ok).toBe(true);
+    if (!marked.ok) return;
+    const applied = await r.queue.applyMergeTransition({
+      entryId: other.entryId, expectedRevision: other.revision, next: marked.record, successor: null, deadlineIso: DEADLINE,
+    });
+    expect(applied.outcome).toBe('applied');
+    const entry = await r.enqueue({ pullRequest: 2, headOid: HEAD2, ready: true });
+
+    expect((await r.pass()).entries.map((row) => [row.entryId, row.decision, row.reasonCode])).toEqual([
+      [entry.entryId, 'no-action', 'merge-waits'],
+    ]);
+    expect(r.writes).toHaveLength(0);
+    expect((await r.stored(entry.entryId))?.state).toBe('ready');
+
+    const returned = buildMergeReturnedEntry(marked.record);
+    expect(returned.ok).toBe(true);
+    if (!returned.ok) return;
+    const released = await r.queue.applyMergeTransition({
+      entryId: other.entryId, expectedRevision: marked.record.revision, next: returned.record, successor: null, deadlineIso: DEADLINE,
+    });
+    expect(released.outcome).toBe('applied');
+    expect((await r.pass()).entries[0]).toMatchObject({ decision: 'recorded', reasonCode: 'merge-pr', journalKey: keyOf(2, HEAD2) });
+    expect(r.writes.map((write) => write.pullRequestNumber)).toEqual([2]);
+  });
+
   it('a drop before the mark stops the merge', async () => {
     const r = rig();
     const entry = await r.enqueue({ pullRequest: 1, ready: true });
@@ -596,11 +699,14 @@ describe('RunMergePassUseCase live actions', () => {
 
   it('keeps an adopted entry deferred', async () => {
     const off = rig({ policy: { landAdoption: undefined }, adoptedCarry: false });
-    const adopted = await off.enqueue({ pullRequest: 1, enqueuedBy: 'adopt', ready: true });
+    await off.enqueue({ pullRequest: 1, enqueuedBy: 'adopt', ready: true });
     expect((await off.pass()).entries[0]).toMatchObject({ decision: 'live-deferred', reasonCode: 'needs-operator-entry' });
     expect(off.writes).toHaveLength(0);
 
-    const on = rig({ policy: { landAdoption: 'live' }, adoptionAnswer: (query) => ({ status: 'ok', record: adoptionRecord(query, 'shadow') }) });
+    const on = rig({
+      policy: { landAdoption: 'live' },
+      carryAnswer: (query) => ({ status: 'ok', record: adoptionRecord(query, 'shadow') }),
+    });
     const landed = await on.enqueue({ pullRequest: 1, ready: true });
     expect((await on.pass()).entries[0]).toMatchObject({ decision: 'live-deferred', reasonCode: 'merge-pr' });
     expect(on.writes).toHaveLength(0);
@@ -608,17 +714,19 @@ describe('RunMergePassUseCase live actions', () => {
   });
 
   it('keeps an entry with a stored adoption deferred', async () => {
-    const r = rig({
-      policy: { landAdoption: 'live' },
-      adoptionAnswer: (query) => query.repositoryDigest === digestOf(`${OWNER}/${REPO}`) && query.pullRequest === 1
-        ? { status: 'ok', record: adoptionRecord(query, 'shadow') }
-        : { status: 'missing' },
-    });
-    const entry = await r.enqueue({ pullRequest: 1, ready: true });
+    for (const landAdoption of landPolicies) {
+      const r = rig({
+        policy: { landAdoption },
+        adoptionAnswer: (query) => query.repositoryDigest === digestOf(`${OWNER}/${REPO}`) && query.pullRequest === 1
+          ? { status: 'ok', record: adoptionRecord(query, 'live') }
+          : { status: 'missing' },
+      });
+      const entry = await r.enqueue({ pullRequest: 1, ready: true });
 
-    expect((await r.pass()).entries[0]).toMatchObject({ decision: 'live-deferred', reasonCode: 'merge-pr' });
-    expect(r.writes).toHaveLength(0);
-    expect((await r.stored(entry.entryId))?.state).toBe('ready');
+      expect((await r.pass()).entries[0]).toMatchObject({ decision: 'live-deferred', reasonCode: 'adopted-live' });
+      expect(r.writes).toHaveLength(0);
+      expect((await r.stored(entry.entryId))?.state).toBe('ready');
+    }
   });
 
   it('keeps an entry deferred while its adoption cannot be read', async () => {
@@ -643,7 +751,7 @@ describe('RunMergePassUseCase live actions', () => {
       expect((await r.stored(entry.entryId))?.state).toBe('ready');
     }
     const unbound = rig({ policy: { landAdoption: 'live' }, adoptedCarry: false });
-    const withoutCarry = await unbound.enqueue({ pullRequest: 1, ready: true });
+    await unbound.enqueue({ pullRequest: 1, ready: true });
     expect((await unbound.pass()).entries[0]).toMatchObject({ decision: 'live-deferred', reasonCode: 'merge-pr' });
     expect(unbound.writes).toHaveLength(0);
 
@@ -664,16 +772,19 @@ describe('RunMergePassUseCase live actions', () => {
   });
 
   it('keeps an entry deferred while an adoption is stored under the other repository name', async () => {
-    const r = rig({
-      policy: { landAdoption: 'live' },
-      adoptionAnswer: (query) => query.repositoryDigest === digestOf(`${OWNER}/${OLD_REPO}`)
-        ? { status: 'ok', record: adoptionRecord(query, 'shadow') }
-        : { status: 'missing' },
-    });
-    const entry = await r.enqueue({ pullRequest: 1, ready: true });
-    expect((await r.pass()).entries[0]).toMatchObject({ decision: 'live-deferred', reasonCode: 'merge-pr' });
-    expect(r.writes).toHaveLength(0);
-    expect(r.asked.map((query) => query.repositoryDigest)).toContain(digestOf(`${OWNER}/${OLD_REPO}`));
+    for (const landAdoption of landPolicies) {
+      const r = rig({
+        policy: { landAdoption },
+        adoptionAnswer: (query) => query.repositoryDigest === digestOf(`${OWNER}/${OLD_REPO}`)
+          ? { status: 'ok', record: adoptionRecord(query, 'live') }
+          : { status: 'missing' },
+      });
+      const entry = await r.enqueue({ pullRequest: 1, ready: true });
+      expect((await r.pass()).entries[0]).toMatchObject({ decision: 'live-deferred', reasonCode: 'adopted-live' });
+      expect(r.writes).toHaveLength(0);
+      expect(r.asked.map((query) => query.repositoryDigest)).toContain(digestOf(`${OWNER}/${OLD_REPO}`));
+      expect((await r.stored(entry.entryId))?.state).toBe('ready');
+    }
 
     const clear = rig({ policy: { landAdoption: 'live' } });
     await clear.enqueue({ pullRequest: 1, ready: true });
@@ -877,14 +988,25 @@ describe('RunMergePassUseCase live actions', () => {
   it('merges as before when there is no store of adoptions', async () => {
     const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-live-adoptions-'));
     const store = new LandAdoptionFileRepositoryAdapter({ stateDir, readOnly: true, isProxy: types.isProxy });
+    let storeReads = 0;
+    const countedStore = {
+      async read(query: AdoptionQuery) {
+        storeReads += 1;
+        return store.read(query);
+      },
+    };
     const r = rig({
       policy: { landAdoption: 'live' },
+      adoptionStore: countedStore,
       adoptedCarry: { landAdoptionRepository: store, receiptCarryEvidence: NO_EVIDENCE, adoptionRepositoryDigest: (repository) => digestOf(`${repository.owner}/${repository.repo}`) },
     });
     await r.enqueue({ pullRequest: 1, ready: true });
 
     expect((await r.pass()).entries[0]).toMatchObject({ decision: 'recorded', reasonCode: 'merge-pr' });
     expect(r.writes).toHaveLength(1);
+    expect(storeReads).toBeGreaterThanOrEqual(2);
+    expect(r.asked).toContainEqual({ repositoryDigest: digestOf(`${OWNER}/${REPO}`), pullRequest: 1 });
+    expect(r.asked).toContainEqual({ repositoryDigest: digestOf(`${OWNER}/${OLD_REPO}`), pullRequest: 1 });
     expect(await fs.readdir(stateDir)).toEqual([]);
   });
 });
