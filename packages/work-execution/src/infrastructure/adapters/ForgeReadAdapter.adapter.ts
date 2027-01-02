@@ -2154,11 +2154,11 @@ export function parseDocumentedPackages(stdout: string): ListDocumentedPackagesR
   return { outcome: 'found', packages: [...packages].sort(compareCodeUnits) };
 }
 
-/** The first line of a text without its line end; `null` when it is too long or holds a character the forge could not decode. */
+/** The first line of a text without its line feed; `null` when it is too long or holds a character the forge could not decode. */
 function firstLineOf(text: string): string | null {
   const end = text.indexOf('\n');
   const line = end === -1 ? text : text.slice(0, end);
-  return Buffer.byteLength(line, 'utf8') > MAX_FIRST_LINE_BYTES || line.includes('\uFFFD') ? null : line.replace(/\r$/, '');
+  return Buffer.byteLength(line, 'utf8') > MAX_FIRST_LINE_BYTES || line.includes('\uFFFD') ? null : line;
 }
 
 /** The one record under `data.repository.object`; `undefined` when the answer has another form. */

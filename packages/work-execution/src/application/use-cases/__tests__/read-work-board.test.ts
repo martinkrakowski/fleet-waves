@@ -810,6 +810,72 @@ describe('ReadWorkBoardUseCase', () => {
     expect((result as { code?: string }).code).toBeDefined();
   });
 
+  describe('an old forge reading', () => {
+    const REPOSITORY = 'example-org/example-repo';
+    const AT_LIMIT = '2026-10-27T09:45:00.000Z';
+    const OLD = '2026-10-27T09:44:59.999Z';
+
+    /** The forge readings of the board, and the linked pull request as its card shows it. */
+    async function forgeReadings(
+      profiles: unknown,
+      observation: { readonly readAtIso: string; readonly outcome?: 'read' | 'unavailable' },
+    ) {
+      const useCase = new ReadWorkBoardUseCase({
+        ...completeDeps(),
+        plans: {
+          ...completeDeps().plans,
+          listPullRequestLinks: async () => [{ ...LINK_RECORD, repository: REPOSITORY }],
+        },
+        profiles: new ProjectProfileReadAdapter({
+          list: (async () => profiles) as unknown as ListProjectProfilesPort['listProjectProfiles'],
+        }),
+        forgeObservations: async () => [{ ...FORGE_OBSERVATION, repository: REPOSITORY, ...observation }],
+        nowIso: () => NOW,
+      });
+      const result = await useCase.readWorkBoard({ slotBudget: 4 });
+      if (result.outcome !== 'read') throw new Error(result.reason);
+      const { sources, complete, lanes } = result.board;
+      expect(complete).toBe(sources.every(({ status }) => status === 'read'));
+      const card = lanes.find((lane) => lane.key === `${PROJECT_ID}/${PLAN_ID}/A1`);
+      return {
+        forge: sources
+          .filter(({ source }) => source === 'forge-observation')
+          .map(({ repository, readAtIso, status }) => [repository, readAtIso, status]),
+        pullRequest: card?.pullRequests.map(({ asOfIso, stale }) => [asOfIso, stale]),
+      };
+    }
+
+    const listed = (...repositories: string[]) => ({
+      outcome: 'listed',
+      profiles: repositories.map((repository) => ({ ...PROFILE_VIEW, repository })),
+    });
+
+    it('leaves the board when no active project has its repository, and the card keeps its old pull request', async () => {
+      for (const profiles of [listed(), listed('example-org/other-repo')]) {
+        expect(await forgeReadings(profiles, { readAtIso: OLD })).toEqual({ forge: [], pullRequest: [[OLD, true]] });
+        expect((await forgeReadings(profiles, { readAtIso: OLD, outcome: 'unavailable' })).forge).toEqual([]);
+        expect((await forgeReadings(profiles, { readAtIso: AT_LIMIT })).forge).toEqual([[REPOSITORY, AT_LIMIT, 'read']]);
+      }
+    });
+
+    it('stays on the board while an active project has its repository, however its address is written', async () => {
+      for (const address of [
+        REPOSITORY,
+        'Example-Org/Example-Repo',
+        `github.com/${REPOSITORY}`,
+        `https://github.com/${REPOSITORY}.git`,
+      ]) {
+        const { forge } = await forgeReadings(listed('example-org/other-repo', address), { readAtIso: OLD });
+        expect(forge, address).toEqual([[REPOSITORY, OLD, 'read']]);
+      }
+    });
+
+    it('stays on the board when the active projects could not be read', async () => {
+      const { forge } = await forgeReadings({ outcome: 'rejected', reason: 'no list' }, { readAtIso: OLD });
+      expect(forge).toEqual([[REPOSITORY, OLD, 'read']]);
+    });
+  });
+
   it('keeps complete false and the lane visible when a source is not read', async () => {
     const useCase = new ReadWorkBoardUseCase({ ...completeDeps(), nowIso: () => NOW });
     const result = await useCase.readWorkBoard({ slotBudget: 4 });
