@@ -36,7 +36,7 @@ function allowsNextAttempt(record: LaneRunJournalEntryRecord): boolean {
  * True when a trial row closed an intent that a live pass had written. Only a live intent carries a `mintedId`, the id
  * of the forge action, and it is written before the call. So the action may have been sent, although the row says trial.
  */
-function mayHaveBeenSent(entries: readonly LaneRunJournalEntryRecord[], finalResult: LaneRunJournalEntryRecord): boolean {
+export function mayHaveBeenSent(entries: readonly LaneRunJournalEntryRecord[], finalResult: LaneRunJournalEntryRecord): boolean {
   return finalResult.outcome === 'dry-run' && entries[0].mintedId !== null;
 }
 
