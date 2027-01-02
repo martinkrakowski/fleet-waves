@@ -49,7 +49,7 @@ export interface CommitEditOnlyAttemptDependencies {
    * Absent `inspectWorktree` makes that normalization `unknown`.
    */
   readonly workspace: Pick<WorkspacePort, 'commitLaneOutput'> &
-    Partial<Pick<WorkspacePort, 'inspectWorktree'>>;
+    Partial<Pick<WorkspacePort, 'inspectWorktree' | 'cleanCommitMessages'>>;
   readonly artifactPort: Pick<AttemptArtifactPort, 'readBriefManifest' | 'readBriefFile'>;
   /** The diff check on the attempt's recorded host; null when that host cannot be reached. */
   readonly laneDiffCheckFor: (attempt: AttemptRecord) => LaneDiffCheckPort | null;
@@ -352,6 +352,7 @@ export class CommitEditOnlyAttemptUseCase {
     deps: CommitEditOnlyAttemptDependencies,
     attempt: AttemptRecord,
     expectedHead: string,
+    nowIso: string,
   ): Promise<CommitEditOnlyAttemptResult | null> {
     // Fix round 1 item 1: bind the port method to `deps.workspace` so the
     // real `WorkspaceAdapter.inspectWorktree`, which reads `this`, never runs
@@ -381,12 +382,57 @@ export class CommitEditOnlyAttemptUseCase {
       return { outcome: 'unknown', reason: 'worktree inspection was malformed', step: 'inspect', code: 'inspection-malformed' };
     }
     if (snapshot.checkedOutCommit !== expectedHead) {
+      await this.cleanCommitMessages(deps, attempt, expectedHead, nowIso);
       return { outcome: 'not-applicable' };
     }
     if (snapshot.uncommittedPaths.length === 0 && snapshot.untrackedPaths.length === 0) {
       return { outcome: 'not-applicable' };
     }
     return null;
+  }
+
+  /**
+   * Take co-author lines, session lines and tool credits out of the commits the lane made itself since the head it
+   * was dispatched at, before collection records the head and anything is gated or reviewed. Never changes the
+   * outcome of the step: commits that cannot be rewritten safely are collected as they are, with a journal note. The
+   * clone does not hold the commits of a lane that works in a repository of its own, so those are not touched.
+   */
+  private async cleanCommitMessages(
+    deps: CommitEditOnlyAttemptDependencies,
+    attempt: AttemptRecord,
+    sinceCommit: string,
+    nowIso: string,
+  ): Promise<void> {
+    if (deps.workspace.cleanCommitMessages === undefined || laneFolderFormOf(attempt) === 'own') {
+      return;
+    }
+    let detail = 'commit messages left as they are: no answer';
+    try {
+      const result = await deps.workspace.cleanCommitMessages({
+        worktreePath: attempt.worktreePath, sinceCommit, recordedHost: attempt.runner ?? null,
+      });
+      if (result.outcome === 'clean') {
+        return;
+      }
+      if (result.outcome === 'cleaned') {
+        detail = 'commit messages cleaned, head ' + result.headCommit.slice(0, 12);
+      } else if (result.outcome === 'left') {
+        detail = 'commit messages left as they are: ' + result.reason;
+      }
+    } catch {
+      // No answer: noted like a failed git command.
+    }
+    try {
+      // A repeated collection finds the same commits again: one note per attempt says it.
+      const entries = await deps.journal.listJournalEntriesForAttempt(attempt.id);
+      if (!entries.some((entry) => entry.detail === detail)) {
+        await appendEditOnlyJournalEntry(
+          deps.journal, attempt, attempt.baseCommit, attempt.sessionId ?? null, nowIso, 'completed', detail,
+        );
+      }
+    } catch {
+      // A message line or its note never stops a collection.
+    }
   }
 
   /**
@@ -531,7 +577,7 @@ export class CommitEditOnlyAttemptUseCase {
     // checked out at the dispatch head AND dirty; a clean worktree (or a
     // moved head) keeps this step not-applicable — the seat commits itself.
     if (editOnly === 'not-edit-only') {
-      const normalized = await this.normalizeDirtyWorktree(deps, attempt, expectedHead);
+      const normalized = await this.normalizeDirtyWorktree(deps, attempt, expectedHead, nowIso);
       if (normalized !== null) {
         return journalUnknown(normalized);
       }

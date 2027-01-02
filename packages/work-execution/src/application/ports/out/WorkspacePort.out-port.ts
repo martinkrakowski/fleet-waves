@@ -737,6 +737,28 @@ export type KeepPublishedHeadResult =
   /** A malformed request, or a git command without a usable answer. */
   | { readonly outcome: 'error'; readonly reason: string };
 
+/** The request to take unwanted lines out of the messages of the commits a lane made itself. */
+export interface CleanCommitMessagesRequest {
+  readonly worktreePath: string;
+  /** The full id of the head the round was dispatched at; it and everything before it stay as they are. */
+  readonly sinceCommit: string;
+  /** The attempt's recorded runner block: the commands run on that host's executor. */
+  readonly recordedHost?: AttemptRunnerRecord | null;
+}
+
+export type CleanCommitMessagesResult =
+  /** No commit of the round carries such a line; nothing was written. */
+  | { readonly outcome: 'clean' }
+  /** The branch holds the same commits (tree, author, committer, dates, order) without those lines. */
+  | { readonly outcome: 'cleaned'; readonly headCommit: string }
+  /** The commits cannot be rewritten safely; the branch was not moved. */
+  | {
+      readonly outcome: 'left';
+      readonly reason: 'not-linear' | 'too-many-commits' | 'already-pushed' | 'message-fixed' | 'worktree-busy' | 'head-moved';
+    }
+  /** A malformed request, or a git command without a usable answer; the branch was not moved. */
+  | { readonly outcome: 'error' };
+
 /**
  * GCU3: the request to list the entries directly under one worktree root, so
  * the orphan sweep can report directories and files git does not know. A
@@ -853,6 +875,13 @@ export interface WorkspacePort {
    * compare-and-swap; index and files stay as they are. Never pushes, never fetches.
    */
   keepPublishedHead?(request: KeepPublishedHeadRequest): Promise<KeepPublishedHeadResult>;
+
+  /**
+   * Write the lane's own commits since `sinceCommit` again without co-author lines, session lines and tool credits,
+   * and move the checked-out branch by compare-and-swap once the new head is proved to hold the same tree; index and
+   * files stay as they are. Never pushes. Safe to repeat: cleaned commits read as `clean`.
+   */
+  cleanCommitMessages?(request: CleanCommitMessagesRequest): Promise<CleanCommitMessagesResult>;
 
   /**
    * K7-5a (K7-D7): create the run's worktree at the reserved path on a new
