@@ -1454,10 +1454,18 @@ describe('policy.conductor.testsOnlyFixRound', () => {
   });
 
   it('refuses every value that is no boolean', () => {
-    for (const testsOnlyFixRound of ['true', '{ not json', 1, null, [], [true], {}, '', {
-      0: true,
-      length: 1,
-    }]) {
+    for (const testsOnlyFixRound of [
+      'true',
+      '{ not json',
+      '',
+      'x'.repeat(4097),
+      1,
+      null,
+      [],
+      [true],
+      {},
+      { 0: true, length: 1 },
+    ]) {
       const result = parseInstallation(conductorFile(testsOnlyFixRound));
       expect(result).toEqual({
         ok: false,
@@ -1465,14 +1473,15 @@ describe('policy.conductor.testsOnlyFixRound', () => {
       });
       expect(() => parseInstallation(conductorFile(testsOnlyFixRound))).not.toThrow();
     }
-    // Text that does not parse, and empty text, never reach the readers: the file
-    // is JSON.parsed first, and parseInstallation refuses a non-object without throwing.
-    for (const text of ['', '{ not json']) {
-      expect(parseInstallation(text)).toEqual({
+    // A key that is not expected, and reserved keys, are refused at the object level.
+    for (const key of ['testsOnlyFixRoundExtra', '__proto__', 'constructor', 'prototype']) {
+      const block: unknown = JSON.parse(
+        `{"enabled":true,"testsOnlyFixRound":true,"${key}":true}`,
+      );
+      expect(parseInstallation({ ...minimalV2File, policy: { conductor: block } })).toEqual({
         ok: false,
-        errors: ['installation: must be an object'],
+        errors: ['policy.conductor: unknown key'],
       });
-      expect(() => parseInstallation(text)).not.toThrow();
     }
   });
 
@@ -1489,6 +1498,11 @@ describe('policy.conductor.testsOnlyFixRound', () => {
     expect(conductorRevision(resolved({ testsOnlyFixRound: false }))).toBe(
       conductorRevision(resolved({})),
     );
+  });
+
+  it('on gives another revision', () => {
+    const resolved = (block: object) =>
+      resolveConductorPolicy({ conductor: { enabled: true, ...block } } as never);
     expect(resolved({ testsOnlyFixRound: true })).toEqual({
       ...DEFAULT_CONDUCTOR_POLICY,
       enabled: true,
