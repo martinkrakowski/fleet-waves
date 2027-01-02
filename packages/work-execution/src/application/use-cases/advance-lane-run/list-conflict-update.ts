@@ -30,6 +30,8 @@ function isReady(deps: AdvanceLaneRunDependencies): deps is ReadyDeps {
 /**
  * Ask whether the accepted head conflicts with `main` only in generated lists and, when it does, replay it once.
  * Answers null to leave the accept as it is; the two reads of stored state are not caught, so the open key asks again.
+ * The head of the worktree is read before the conflict: a head the branch has moved past is never accepted, and no
+ * pull request opens from commits that were never checked.
  */
 export async function listConflictUpdateOf(pass: AcceptPass): Promise<AdvanceLaneRunResult | null> {
   const { ctx, record, gathered } = pass;
@@ -63,16 +65,26 @@ export async function listConflictUpdateOf(pass: AcceptPass): Promise<AdvanceLan
   })) {
     return null;
   }
+  // The head of the worktree is read before the conflict: the accept goes on at that head, so a head the branch has
+  // moved past is never accepted, whatever the read of the conflict answers.
+  const branch = await branchOf(deps, prior);
+  if (branch === 'moved') {
+    return parkMoved(pass);
+  }
+  if (branch === 'unknown') {
+    return closeUnknown(pass);
+  }
+  // Without the clone of the host the conflict cannot be read: the accept closes as unknown rather than as if there
+  // were no conflict at all.
   let at: Awaited<ReturnType<typeof unitCloneOf>>;
   try {
     at = await unitCloneOf(deps, record, prior);
   } catch {
-    return null;
+    return closeUnknown(pass);
   }
   if (at === null) {
-    return null;
+    return closeUnknown(pass);
   }
-  // Ask before inspecting the worktree: a moved or unreadable head only matters when a replay is going to happen.
   let conflict: ReadMainConflictResult;
   try {
     conflict = await listConflictUpdate.readMainConflict({
@@ -86,13 +98,6 @@ export async function listConflictUpdateOf(pass: AcceptPass): Promise<AdvanceLan
   }
   if (conflict.outcome !== 'lists-only') {
     return null;
-  }
-  const branch = await branchOf(deps, prior);
-  if (branch === 'moved') {
-    return parkMoved(pass);
-  }
-  if (branch === 'unknown') {
-    return closeUnknown(pass);
   }
   return moveOntoMain(pass, deps, place, prior, prior.completionReceipt, listConflictUpdate);
 }
