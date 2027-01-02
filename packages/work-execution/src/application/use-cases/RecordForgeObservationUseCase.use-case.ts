@@ -440,7 +440,7 @@ async function syncRepository(
   if (pullRequests === null) return [];
   await applyPullRequests(deps, target, pullRequests, readAtIso, account);
   if (account.problems.has('merge-window-shortened')) {
-    await recordWindowMerges(deps, target, mergedSince, readAtIso, account);
+    await recordWindowMerges(deps, target, mergedSince, pullRequests, readAtIso, account);
   }
   return pullRequests.map(({ number }) => number);
 }
@@ -699,13 +699,15 @@ async function applyPullRequests(
 
 /**
  * After a shortened listing: saves the merge record of every merge of the whole window that has none yet.
- * The shorter window is reported no more only when all of them are recorded; a read that is missing, fails
- * or is partial leaves the report as it is. Neither the observation nor an owner item changes here.
+ * The shorter window is reported no more only when all of them are recorded; a read that is missing, fails,
+ * is partial, or does not hold every merge of the shortened listing leaves the report as it is. Neither the
+ * observation nor an owner item changes here.
  */
 async function recordWindowMerges(
   deps: RecordForgeObservationDependencies,
   target: Target,
   mergedSince: string,
+  listed: readonly ForgeObservationPullRequestRecord[],
   readAtIso: string,
   account: SyncAccount,
 ): Promise<void> {
@@ -721,13 +723,20 @@ async function recordWindowMerges(
   } catch {
     return;
   }
-  let complete = true;
+  // The shortened listing is part of the window: a whole window that lacks one of its merges, or has none, is not whole.
+  const inWindow = new Set(merges.map(({ number }) => number));
+  let complete = merges.length > 0 && listed.every((pull) => !mergedWithin(pull, mergedSince) || inWindow.has(pull.number));
   for (const { number, headRefOid, mergedAtIso } of merges) {
     if (target.recorded.has(pullRequestKey(target.repository, number))) continue;
     const saved = await saveMerge(deps, target, { number, headSha: headRefOid, mergedAtIso }, readAtIso, account);
     complete = complete && saved;
   }
   if (complete) account.problems.delete('merge-window-shortened');
+}
+
+/** Whether the pull request was merged in the window that begins at `sinceIso`. */
+function mergedWithin({ state, mergedAtIso }: ForgeObservationPullRequestRecord, sinceIso: string): boolean {
+  return state === 'merged' && mergedAtIso !== null && Date.parse(mergedAtIso) >= Date.parse(sinceIso);
 }
 
 /** True when the merge record store accepted the sighting (created, unchanged or merger-upgraded). */
