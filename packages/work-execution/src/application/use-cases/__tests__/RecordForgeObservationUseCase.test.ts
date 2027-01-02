@@ -1329,16 +1329,19 @@ describe('RecordForgeObservationUseCase', () => {
   it('keeps reporting the shorter window when the whole window lacks a merge that the listing holds', async () => {
     const merge = (number: number) => ({ number, headRef: `feature-${number}`, headRefOid: 'a'.repeat(40), baseRefName: 'main', mergedAtIso: MERGED_AT });
     const rows = [
-      [[pull(1, 'open'), pull(2, 'merged')], [], 1], [[pull(1, 'open')], [], 0],
-      [[pull(1, 'open'), pull(2, 'merged')], [merge(3)], 2],
+      [[pull(1, 'open'), pull(2, 'merged')], [], 1, ['merge-window-shortened']],
+      [[pull(1, 'open')], [], 0, ['merge-window-shortened']],
+      [[pull(1, 'open'), pull(2, 'merged')], [merge(3)], 2, ['merge-window-shortened']],
+      [[pull(1, 'open'), pull(2, 'merged')], [merge(2)], 1, []],
     ] as const;
-    for (const [listed, merges, mergeRecords] of rows) {
+    for (const [listed, merges, mergeRecords, problems] of rows) {
       const home = installation();
       const source = forgeAnswering([TOO_MANY, [...listed]], [], [...merges]);
+      const unavailable = problems.length > 0;
       expect(await home.sync(source.port, T1).execute({})).toEqual({
-        outcome: 'unavailable',
-        reason: 'sync-incomplete',
-        repositories: [report({ pullRequests: listed.length, mergeRecords, problems: ['merge-window-shortened'] })],
+        outcome: unavailable ? 'unavailable' : 'recorded',
+        ...(unavailable ? { reason: 'sync-incomplete' } : {}),
+        repositories: [report({ pullRequests: listed.length, mergeRecords, problems: [...problems] })],
       });
     }
   });
