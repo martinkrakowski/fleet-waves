@@ -46,6 +46,8 @@ export interface OwnerAlertSignals {
   readonly conductorLastFinishedPassAtIso?: string | null;
   readonly haltedOnPurpose?: boolean;
   readonly trainLastTickAtIso?: string | null;
+  /** The merge train was asked to stop and has answered. */
+  readonly trainStoppedOnPurpose?: boolean;
   readonly agyLastActivityAtIso?: string | null;
   readonly agyExpectedOn?: boolean;
   /** The conductor halted itself over the model credit; reported without a waiting time. */
@@ -152,6 +154,7 @@ interface NormalisedSignals {
   /** `null` when the flag was not given. */
   readonly haltedOnPurpose: boolean | null;
   readonly trainLastMs: number | null;
+  readonly trainStoppedOnPurpose: boolean | null;
   readonly agyLastMs: number | null;
   readonly agyExpectedOn: boolean | null;
   readonly creditHalted: boolean;
@@ -315,6 +318,7 @@ function normaliseSignals(signalsInput: unknown): NormalisedSignals {
     conductorLastMs: read(raw.conductorLastFinishedPassAtIso, parseIsoMs),
     haltedOnPurpose: read(raw.haltedOnPurpose, flag),
     trainLastMs: read(raw.trainLastTickAtIso, parseIsoMs),
+    trainStoppedOnPurpose: read(raw.trainStoppedOnPurpose, flag),
     agyLastMs: read(raw.agyLastActivityAtIso, parseIsoMs),
     agyExpectedOn: read(raw.agyExpectedOn, flag),
     creditHalted: read(raw.creditHalted, flag) === true,
@@ -339,7 +343,9 @@ function lostBasis(
       signals.haltedOnPurpose !== true &&
       open('conductor-quiet')) ||
     (signals.releaseConsecutiveFailures === null && open('release-failed')) ||
-    (signals.trainLastMs === null && open('train-quiet')) ||
+    (signals.trainLastMs === null &&
+      signals.trainStoppedOnPurpose !== true &&
+      open('train-quiet')) ||
     (signals.agyLastMs === null && signals.agyExpectedOn === true && open('agy-quiet'))
   );
 }
@@ -524,6 +530,7 @@ function readTopic(
       if (signals.haltedOnPurpose === null && signals.unreadable) return 'unknown';
       return quiet(signals.conductorLastMs, policy.conductorQuietMinutes);
     case 'train-quiet':
+      if (signals.trainStoppedOnPurpose === true) return 'off';
       return quiet(signals.trainLastMs, policy.trainQuietMinutes);
     case 'agy-quiet':
       if (signals.agyExpectedOn === true) return quiet(signals.agyLastMs, policy.agyQuietMinutes);
