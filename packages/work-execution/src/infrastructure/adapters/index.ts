@@ -234,6 +234,7 @@ export * from "./ShadowAttestationAdapter.adapter.js";
 export * from "./ShadowEvidenceAdapter.adapter.js";
 export * from "./ShadowLedgerFileAdapter.adapter.js";
 export * from "./ShadowPullRunnerAdapter.adapter.js";
+export * from "./ShellTrainStopAdapter.adapter.js";
 export * from "./single-record-cas-store.js";
 export * from "./SingleRecordStore.helper.js";
 export * from "./spawn-run.js";
