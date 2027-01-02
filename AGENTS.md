@@ -114,6 +114,8 @@ runner environment allowlist to smuggle a setting through.
 
 - `policy.conductor.maxSeatParks` (installation config, integer 1 to 20, default 3) — after this many `review-seat-unavailable` or `second-review-unavailable` parks of one run (counted per reason from the journal), the park carries a `seat-park-cap-*` label and the conductor pass never auto-resumes it; only an operator resume continues it. Owner OK 2026-12-18.
 
+- `policy.conductor.attestAllowOldQualityFindings` (installation config, boolean, default false) — a premerge sign-off, and its carry to a new head, may pass a head whose only red checks are non-required quality checks, when every check has ended, no finding is on a line the pull request changed and every check of the CI rule passed for that exact head; a missing or partial answer refuses as before. Remove the key before installing a build that does not know it. Owner OK 2027-01-01.
+
 - `policy.conductor.maxDiffLines` (installation config, 100 to 20000, default 1500) and `policy.conductor.maxDiffFiles` (1 to 200, default 30) — the largest diff of one conducted run. A run whose collected diff is above either number parks `diff-too-large` before any review; an operator resume lets that exact head go on. Owner OK 2026-12-29.
 
 - The conductor resumes a parked run by itself at most once per run (a resume from the web interface uses that one up), and only when the cause can pass without a change to the work: `ambiguous` and `review-seat-unavailable` after `policy.daemon.stallAfterMinutes` (default 30), and `seat-plan-exhausted` in a fix round after at least 240 minutes. Every other park waits for an operator. Owner OK 2026-12-29.
