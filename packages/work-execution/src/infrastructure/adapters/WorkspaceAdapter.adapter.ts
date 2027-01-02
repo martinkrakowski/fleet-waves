@@ -28,6 +28,8 @@ import {
   type CheckoutExistingBranchWorktreeRequest,
   type ReadPullRequestMergeRequest,
   type ReadPullRequestMergeResult,
+  type ReadMainConflictRequest,
+  type ReadMainConflictResult,
   type CheckoutExistingBranchWorktreeResult,
   type IsStrictDescendantRequest,
   type IsStrictDescendantResult,
@@ -119,6 +121,7 @@ import type { LaneRepositoryTarget } from '../../application/ports/out/LaneRepos
 import { AttemptArtifactAdapter } from './AttemptArtifactAdapter.adapter.js';
 import { targetIsValid } from './LaneRepositoryAdapter.adapter.js';
 import { readPullRequestMergeIn } from './PullRequestMergeRead.helper.js';
+import { joinExportLists, readMainConflictIn } from './ExportListConflict.helper.js';
 import { LaneRepositoryStop } from './LaneRepositoryGit.helper.js';
 import { deleteLaneFolder, readLaneFolder, requireSecured, type LaneFolder } from './LaneRepositoryRemove.helper.js';
 import {
@@ -2973,6 +2976,15 @@ export class WorkspaceAdapter implements WorkspacePort {
     }
   }
 
+  /** Read whether the branch conflicts with the forge's `main`, and where. */
+  async readMainConflict(request: ReadMainConflictRequest): Promise<ReadMainConflictResult> {
+    try {
+      return await readMainConflictIn(this.executorFor(request.recordedHost), request);
+    } catch {
+      return { outcome: 'unknown' };
+    }
+  }
+
   /**
    * BASE1b: refresh one lane branch from `origin/main` by replaying the lane's
    * own commits (`oldBaseCommit..head`, merges excluded) onto the fetched tip,
@@ -3204,6 +3216,54 @@ export class WorkspaceAdapter implements WorkspacePort {
           await git(line.startsWith('??') ? ['clean', '-f', '-q', '--', file] : ['checkout', '--', file]);
         }
       };
+      // Join the conflicted lists when both sides only added lines; no program of the branch runs for it. A list that
+      // cannot be written is put back as a conflict, so that the pick can be aborted.
+      const joinBarrels = async (barrels: readonly string[]): Promise<boolean> => {
+        // A command that cannot run counts as failed, so the caller still aborts the pick and restores the branch.
+        const attempt = (args: readonly string[]): ReturnType<typeof git> => git(args).catch(() => null);
+        const joined: { barrel: string; text: string }[] = [];
+        for (const barrel of barrels) {
+          const sides: string[] = [];
+          for (const stage of [':1:', ':2:', ':3:']) {
+            const shown = await attempt(['show', stage + barrel]);
+            if (shown === null || shown.exitCode !== 0) {
+              return false;
+            }
+            sides.push(shown.stdout);
+          }
+          const text = joinExportLists(sides[0]!, sides[1]!, sides[2]!);
+          if (text === null) {
+            return false;
+          }
+          joined.push({ barrel, text });
+        }
+        for (const { barrel, text } of joined) {
+          let hashed: { exitCode: number | null; stdout: string; error?: string };
+          try {
+            hashed = await executor.run(pinnedLocalGitArgv(worktreePath, ['hash-object', '-w', '--stdin']), {
+              input: text,
+              timeoutMs: GIT_TIMEOUT_MS,
+            });
+          } catch {
+            return false;
+          }
+          const blob = hashed.stdout.trim();
+          if (hashed.exitCode !== 0 || hashed.error !== undefined || !BASE_COMMIT_PATTERN.test(blob)) {
+            return false;
+          }
+          const indexed = await attempt(['update-index', '--cacheinfo', '100644,' + blob + ',' + barrel]);
+          if (indexed === null || indexed.exitCode !== 0) {
+            await attempt(['checkout', '--merge', '--', ...barrels]);
+            return false;
+          }
+          const checked = await attempt(['checkout-index', '-f', '--', barrel]);
+          if (checked === null || checked.exitCode !== 0) {
+            await attempt(['checkout', '--merge', '--', ...barrels]);
+            return false;
+          }
+        }
+        return stageAndContinue(barrels).catch(() => false);
+      };
       const regenerateBarrels = async (barrels: readonly string[]): Promise<boolean> => {
         if (!(await barrelsAreGenerated(barrels))) {
           return false;
@@ -3242,12 +3302,12 @@ export class WorkspaceAdapter implements WorkspacePort {
         if (picked.exitCode === 0) {
           continue;
         }
-        // A conflict on sync-generated barrels alone is two concurrent export additions: regenerate
-        // them from the folder instead of parking. Anything else stays a conflict.
+        // A conflict on sync-generated barrels alone may be two concurrent export additions: join
+        // their lists, or regenerate them from the folder instead of parking. Anything else stays a conflict.
         const barrelProbe = await git(['diff', '--name-only', '--diff-filter=U']);
         if (barrelProbe !== null && barrelProbe.exitCode === 0 && barrelProbe.stdout.trim() !== '') {
           const conflicted = barrelProbe.stdout.split('\n').filter((line) => line !== '');
-          if (conflicted.every((file) => isSyncGeneratedBarrelPath(file)) && (await regenerateBarrels(conflicted))) {
+          if (conflicted.every((file) => isSyncGeneratedBarrelPath(file)) && ((await joinBarrels(conflicted)) || (await regenerateBarrels(conflicted)))) {
             continue;
           }
         }
