@@ -3380,6 +3380,12 @@ export class WorkspaceAdapter implements WorkspacePort {
         const attempt = (args: readonly string[]): ReturnType<typeof git> => git(args).catch(() => null);
         const joined: { barrel: string; text: string }[] = [];
         for (const barrel of barrels) {
+          // The joined list is written as a plain file, so a side with another mode stays a conflict.
+          const staged = await attempt(['ls-files', '--stage', '-z', '--', barrel]);
+          const entries = staged?.exitCode === 0 ? staged.stdout.split('\0').filter((entry) => entry !== '') : [];
+          if (entries.length !== 3 || !entries.every((entry) => entry.startsWith('100644 '))) {
+            return false;
+          }
           const sides: string[] = [];
           for (const stage of [':1:', ':2:', ':3:']) {
             const shown = await attempt(['show', stage + barrel]);
