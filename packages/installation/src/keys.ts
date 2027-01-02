@@ -383,7 +383,7 @@ export const DAEMON_KEYS: readonly string[] = freezeKeys<DaemonSection>()([
 
 /** The optional `daemon.shadow` block (OD7a1). */
 export const DAEMON_SHADOW_KEYS: readonly string[] =
-  freezeKeys<DaemonShadowSection>()(['legacyStateDir', 'grantId']);
+  freezeKeys<DaemonShadowSection>()(['legacyStateDir', 'grantId', 'proofPeriod']);
 
 // ---------------------------------------------------------------------------
 // v2 `policy` and sub-blocks

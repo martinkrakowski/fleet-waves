@@ -43,6 +43,7 @@ import type {
   CostClass,
   CoverageReaderName,
   CoverageUnitKind,
+  DaemonProofPeriodMode,
   DaemonSection,
   DaemonShadowSection,
   DecisionConsumers,
@@ -5349,11 +5350,12 @@ function parseV2Daemon(
 
 /**
  * The optional `daemon.shadow` block (OD7a1): a plain object with only
- * `legacyStateDir` (required absolute path, same rules as the daemon paths)
- * and `grantId` (optional non-secret handle: non-empty, trimmed, no
- * whitespace or unit/shell metacharacter, no credential shape). Unknown keys
- * are refused; messages name only the field, never a value. Cost is linear in
- * the capped section size (the daemon section's own key cap).
+ * `legacyStateDir` (required absolute path, same rules as the daemon paths),
+ * `grantId` (optional non-secret handle: non-empty, trimmed, no whitespace or
+ * unit/shell metacharacter, no credential shape) and `proofPeriod` (optional
+ * mode: `off`, `record` or `require`). Unknown keys are refused; messages name
+ * only the field, never a value. Cost is linear in the capped section size
+ * (the daemon section's own key cap).
  */
 function parseV2DaemonShadow(
   section: JsonObject,
@@ -5396,10 +5398,30 @@ function parseV2DaemonShadow(
       }
     }
   }
+  let proofPeriod: DaemonProofPeriodMode | undefined;
+  if (Object.hasOwn(raw, 'proofPeriod')) {
+    const value = readOwnDataProperty(raw, 'proofPeriod');
+    if (value !== 'off' && value !== 'record' && value !== 'require') {
+      errors.push('daemon.shadow.proofPeriod: must be off, record or require');
+    } else {
+      proofPeriod = value;
+    }
+  }
   if (legacyStateDir === undefined) {
     return undefined;
   }
-  return grantId !== undefined ? { legacyStateDir, grantId } : { legacyStateDir };
+  const shadow: {
+    legacyStateDir: string;
+    grantId?: string;
+    proofPeriod?: DaemonProofPeriodMode;
+  } = { legacyStateDir };
+  if (grantId !== undefined) {
+    shadow.grantId = grantId;
+  }
+  if (proofPeriod !== undefined) {
+    shadow.proofPeriod = proofPeriod;
+  }
+  return shadow;
 }
 
 function parseV2Verification(
