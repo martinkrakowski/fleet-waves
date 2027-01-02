@@ -1628,10 +1628,7 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
     const saved = await this.saveReleasedRecord(cutover.record, expectedRevision, markRevision, nowIso, deadlineIso);
     if ('outcome' in saved) return saved;
     const { record } = saved;
-    const failure =
-      (await this.platformIdleFailure(deadlineIso)) ??
-      (await this.standingPauseFailure(deadlineIso)) ??
-      (await this.liftShellStop(record.revision, nowIso, deadlineIso));
+    const failure = await this.releaseShell(record.revision, nowIso, deadlineIso);
     return failure ?? this.releasedResult('shadow', record, deadlineIso);
   }
 
@@ -1715,9 +1712,9 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
   }
 
   /**
-   * Lifts the shell stop only when no platform merge pass can still act. Absent, thrown, unknown or any other
-   * answer is `platform-state-unreadable`; a running pass is `platform-not-stopped`. An `unchanged` lift is
-   * accepted only when the stop mark itself confirms a shell-side release.
+   * Lifts the shell stop only when no platform merge pass can still act and no kill-all pause stands. Both the rollback
+   * and the release use it, since the shell train reads only the mark. An `unchanged` lift is accepted only when the
+   * stop mark itself confirms a shell-side release.
    */
   private async releaseShell(
     revision: number,
@@ -1725,7 +1722,7 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
     deadlineIso: string | undefined,
   ): Promise<ManageCutoverResult | null> {
     const idleFailure = await this.platformIdleFailure(deadlineIso);
-    return idleFailure ?? this.liftShellStop(revision, nowIso, deadlineIso);
+    return idleFailure ?? (await this.standingPauseFailure(deadlineIso)) ?? this.liftShellStop(revision, nowIso, deadlineIso);
   }
 
   /** The lift itself; the caller has asked before whether the platform is idle. */
