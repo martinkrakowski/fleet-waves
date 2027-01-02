@@ -40,12 +40,14 @@ import {
   type CutoverRecord,
   type CutoverShadowParkRecord,
 } from '../../domain/cutover-records.js';
+import { mergeOwnerOf, type ShellStopRead } from '../../domain/merge-owner.js';
 import { buildReleasedParkEntry } from '../../domain/merge-pass-transitions.js';
 import { readMergeQueueEntryRecord, type MergeQueueEntryRecord } from '../../domain/merge-queue-records.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import type {
   ManageCutoverPort,
   ManageCutoverRefusalReason,
+  ManageCutoverReleaseShellRequest,
   ManageCutoverResult,
   ManageCutoverRetireRequest,
   ManageCutoverRollbackRequest,
@@ -144,6 +146,9 @@ const ROLLBACK_KEYS: readonly string[] = ['move', 'expectedRevision', 'operation
 const SWITCH_KEYS: readonly string[] = [
   'move', 'expectedRevision', 'operationId', 'relaunchPlanDigest', 'nowIso', 'deadlineIso',
 ];
+const RELEASE_SHELL_KEYS: readonly string[] = ['move', 'expectedRevision', 'nowIso', 'deadlineIso'];
+/** The most saves of one release: the store takes only the next revision, and a call has to stay short. */
+const MAX_RELEASE_SAVES = 100;
 const RETIRE_KEYS: readonly string[] = ['move', 'expectedRevision', 'operationId', 'nowIso', 'deadlineIso'];
 /**
  * SW2b2: the deadline every shadow-park queue read and write carries when the
@@ -186,7 +191,8 @@ type ParsedRequest =
         | ManageCutoverStatusRequest
         | ManageCutoverRollbackRequest
         | ManageCutoverSwitchRequest
-        | ManageCutoverRetireRequest;
+        | ManageCutoverRetireRequest
+        | ManageCutoverReleaseShellRequest;
     }
   | { readonly ok: false; readonly reason: ManageCutoverRefusalReason };
 
@@ -250,6 +256,9 @@ function parseRequest(input: unknown): ParsedRequest {
   }
   if (move === 'retire') {
     return parseRetire(snapshot);
+  }
+  if (move === 'release-shell') {
+    return parseReleaseShell(snapshot);
   }
   return { ok: false, reason: 'invalid-request' };
 }
@@ -345,6 +354,26 @@ function parseRetire(snapshot: Record<string, unknown>): ParsedRequest {
   return moveRequestFrom(snapshot, 'retire', {});
 }
 
+/** A release raises the revision, so the highest one is not accepted; it has no operation id. */
+function parseReleaseShell(snapshot: Record<string, unknown>): ParsedRequest {
+  const { expectedRevision, nowIso, deadlineIso } = snapshot;
+  if (
+    !hasOnlyKeys(snapshot, RELEASE_SHELL_KEYS) ||
+    typeof expectedRevision !== 'number' ||
+    !Number.isSafeInteger(expectedRevision) ||
+    expectedRevision < 0 ||
+    expectedRevision >= MAX_REVISION ||
+    !isBoundedIso(nowIso) ||
+    (deadlineIso !== undefined && !isBoundedIso(deadlineIso))
+  ) {
+    return { ok: false, reason: 'invalid-request' };
+  }
+  return {
+    ok: true,
+    request: { move: 'release-shell', expectedRevision, nowIso, ...(deadlineIso === undefined ? {} : { deadlineIso }) },
+  };
+}
+
 /** A completed switch or retire result, keys in the order the shipped moves print them. */
 function completedResult(
   kind: MoveKind,
@@ -434,6 +463,24 @@ type MoveKind = { readonly move: 'switch'; readonly state: 'switched' } | { read
 const SWITCH_KIND: MoveKind = { move: 'switch', state: 'switched' };
 const RETIRE_KIND: MoveKind = { move: 'retire', state: 'retired' };
 
+function isUnknownVersion(result: ManageCutoverResult): boolean {
+  return result.outcome === 'unknown' && result.reason === 'cutover-record-unknown-version';
+}
+
+function releasedRecord(revision: number, updatedAtIso: string): CutoverRecord {
+  return {
+    schemaVersion: 1,
+    revision,
+    state: 'shadow',
+    updatedAtIso,
+    switchedAtIso: null,
+    rolledBackAtIso: null,
+    retiredAtIso: null,
+    relaunchPlanDigest: null,
+    trainPauseSetByCutover: false,
+  };
+}
+
 export class ManageCutoverUseCase implements ManageCutoverPort {
   constructor(private readonly deps: ManageCutoverDependencies) {}
 
@@ -452,6 +499,8 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
           return await this.switchMove(parsed.request);
         case 'retire':
           return await this.retireMove(parsed.request);
+        case 'release-shell':
+          return await this.releaseShellMove(parsed.request);
       }
     } catch {
       return refuse('invalid-request');
@@ -773,13 +822,8 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
       return { record };
     }
 
-    if (record.trainPauseSetByCutover) {
-      const lifted = await this.guarded(deadlineIso, () =>
-        this.deps.trainPause.set({ paused: false, nowIso: normalizedNowIso }),
-      );
-      if (lifted.kind === 'deadline') return unknown('deadline-exceeded');
-      if (lifted.kind === 'threw' || lifted.value.outcome === 'refused') return unknown('train-pause-write-failed');
-    }
+    const pauseFailure = await this.liftCreditedTrainPause(record, normalizedNowIso, deadlineIso);
+    if (pauseFailure !== null) return pauseFailure;
 
     const nextRecord: CutoverRecord = {
       schemaVersion: 1,
@@ -1456,7 +1500,7 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
     return null;
   }
 
-  /** The train-pause store must read `paused` or `clear` before a switch moves anything. */
+  /** The train-pause store must read `paused` or `clear` before a switch moves anything or a release lifts the stop mark. */
   private async readTrainPausedBefore(
     deadlineIso: string | undefined,
   ): Promise<ManageCutoverResult | { readonly trainPausedBefore: boolean }> {
@@ -1516,16 +1560,21 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
     return this.swapCutoverRecord(expectedRevision, nextRecord, deadlineIso);
   }
 
-  /**
-   * Lifts the shell stop only when no platform merge pass can still act. Absent, thrown, unknown or any other
-   * answer is `platform-state-unreadable`; a running pass is `platform-not-stopped`. An `unchanged` lift is
-   * accepted only when the stop mark itself confirms a shell-side release.
-   */
-  private async releaseShell(
-    revision: number,
+  /** Lifts the kill-all pause only when the record credits it to the cutover. */
+  private async liftCreditedTrainPause(
+    record: CutoverRecord,
     nowIso: string,
     deadlineIso: string | undefined,
   ): Promise<ManageCutoverResult | null> {
+    if (!record.trainPauseSetByCutover) return null;
+    const lifted = await this.guarded(deadlineIso, () => this.deps.trainPause.set({ paused: false, nowIso }));
+    if (lifted.kind === 'deadline') return unknown('deadline-exceeded');
+    if (lifted.kind === 'threw' || lifted.value.outcome === 'refused') return unknown('train-pause-write-failed');
+    return null;
+  }
+
+  /** Null only when no platform merge pass can still act. */
+  private async platformIdleFailure(deadlineIso: string | undefined): Promise<ManageCutoverResult | null> {
     const idle = await this.guarded(deadlineIso, () => {
       const check = this.deps.platformMergeIdle;
       if (check === undefined) {
@@ -1540,7 +1589,148 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
     const { status } = idle.value;
     if (status === 'busy') return refuse('platform-not-stopped');
     if (status !== 'idle') return unknown('platform-state-unreadable');
+    return null;
+  }
 
+  /**
+   * Gives merging back to the shell train from every state. The record goes to `shadow` at a higher revision, so that
+   * no unfinished move can complete, and up to the revision of the stop mark; then the mark is lifted.
+   *
+   * A kill-all pause that the record credits to the cutover is lifted before the save, because the save ends the credit:
+   * after it the same request could not tell that pause from the operator's. Cut short between the two, the record is
+   * as it was, nobody new may merge, and the same request goes on.
+   */
+  private async releaseShellMove(request: ManageCutoverReleaseShellRequest): Promise<ManageCutoverResult> {
+    const { expectedRevision, deadlineIso } = request;
+    const { shellStop } = this.deps;
+    if (shellStop === undefined) return refuse('shell-stop-not-bound');
+    const daemonFailure = await this.daemonPauseFailure(deadlineIso);
+    if (daemonFailure !== null) return daemonFailure;
+    const markRead = await this.guarded(deadlineIso, () => shellStop.read());
+    if (markRead.kind === 'deadline') return unknown('deadline-exceeded');
+    const mark: ShellStopRead = markRead.kind === 'value' ? markRead.value : { status: 'unreadable' };
+    const markRevision = mark.status === 'unreadable' ? 0 : (mark.revision ?? 0);
+    const nowIso = normalizeIso(request.nowIso);
+
+    const cutover = await this.readCutover(deadlineIso);
+    if ('stop' in cutover) {
+      if (!isUnknownVersion(cutover.stop)) return cutover.stop;
+      return this.releaseBesideNewerRecord(Math.max(markRevision, 1), nowIso, deadlineIso);
+    }
+    const refusal = this.releaseStateRefusal(cutover.record, expectedRevision, mark);
+    if (refusal !== null) return refusal;
+    if (cutover.record?.trainPauseSetByCutover === true) {
+      const failure =
+        (await this.platformIdleFailure(deadlineIso)) ??
+        (await this.liftCreditedTrainPause(cutover.record, nowIso, deadlineIso));
+      if (failure !== null) return failure;
+    }
+    const saved = await this.saveReleasedRecord(cutover.record, expectedRevision, markRevision, nowIso, deadlineIso);
+    if ('outcome' in saved) return saved;
+    const { record } = saved;
+    const failure = await this.releaseShell(record.revision, nowIso, deadlineIso);
+    return failure ?? this.releasedResult('shadow', record, deadlineIso);
+  }
+
+  /**
+   * A record of a newer build can neither be saved over nor give this build the right to merge. A read that only failed
+   * may hide a `switched` record under which a pass still merges, so it never comes here. The record is read again
+   * directly before the lift, because it may have been put back since.
+   */
+  private async releaseBesideNewerRecord(
+    revision: number,
+    nowIso: string,
+    deadlineIso: string | undefined,
+  ): Promise<ManageCutoverResult> {
+    const failure = (await this.platformIdleFailure(deadlineIso)) ?? (await this.standingPauseFailure(deadlineIso));
+    if (failure !== null) return failure;
+    const again = await this.readCutover(deadlineIso);
+    if (!('stop' in again)) return refuse('revision-conflict');
+    if (!isUnknownVersion(again.stop)) return again.stop;
+    const lifted = await this.liftShellStop(revision, nowIso, deadlineIso);
+    return lifted ?? this.releasedResult('unknown-version', null, deadlineIso);
+  }
+
+  /**
+   * The shell train does not read the kill-all pause, only the stop mark holds it. So a release keeps the mark until the
+   * pause is clear. No lock covers both files: a pause set after this read is like one set after the release, and
+   * `releasedResult` names it.
+   */
+  private async standingPauseFailure(deadlineIso: string | undefined): Promise<ManageCutoverResult | null> {
+    const pause = await this.readTrainPausedBefore(deadlineIso);
+    if ('outcome' in pause) return pause;
+    return pause.trainPausedBefore ? refuse('kill-all-pause-set') : null;
+  }
+
+  /** Reads the kill-all pause once more, after the lift. */
+  private async releasedResult(
+    state: 'shadow' | 'unknown-version',
+    record: CutoverRecord | null,
+    deadlineIso: string | undefined,
+  ): Promise<ManageCutoverResult> {
+    const pause = await this.guarded(deadlineIso, () => this.deps.trainPauseRead.read());
+    const status = pause.kind === 'value' ? pause.value.status : 'unreadable';
+    const left = status === 'paused' ? 'lift-kill-all-pause' : 'check-kill-all-pause';
+    const nextStep = status === 'clear' ? null : left;
+    return { outcome: 'completed', move: 'release-shell', state, revision: record?.revision ?? null, record, nextStep };
+  }
+
+  /** A `shadow` record may be ahead of the request: an earlier call has saved it. Every other state must match. */
+  private releaseStateRefusal(
+    record: CutoverRecord | null,
+    expectedRevision: number,
+    mark: ShellStopRead,
+  ): ManageCutoverResult | null {
+    const revision = record?.revision ?? 0;
+    const inShadow = record === null || record.state === 'shadow';
+    if (revision !== expectedRevision && !(inShadow && revision > expectedRevision)) {
+      return refuse('revision-conflict');
+    }
+    if (record?.state === 'retired' && mergeOwnerOf({ status: 'ok', record }, mark) === 'platform') {
+      return refuse('platform-merges');
+    }
+    return null;
+  }
+
+  /** Saves `shadow` at the next revision, and goes on up to the mark; the saves of a call that stops early stay. */
+  private async saveReleasedRecord(
+    stored: CutoverRecord | null,
+    expectedRevision: number,
+    markRevision: number,
+    nowIso: string,
+    deadlineIso: string | undefined,
+  ): Promise<ManageCutoverResult | { readonly record: CutoverRecord }> {
+    let record = stored;
+    for (let saves = 0; saves < MAX_RELEASE_SAVES; saves += 1) {
+      if (record !== null && record.revision > expectedRevision && record.revision >= markRevision) break;
+      const revision: number = record?.revision ?? 0;
+      const swapped = await this.swapCutoverRecord(revision, releasedRecord(revision + 1, nowIso), deadlineIso);
+      if ('outcome' in swapped) return swapped;
+      record = swapped.record;
+    }
+    return record === null || record.revision < markRevision ? refuse('revision-conflict') : { record };
+  }
+
+  /**
+   * Lifts the shell stop only when no platform merge pass can still act and no kill-all pause stands. Both the rollback
+   * and the release use it, since the shell train reads only the mark. An `unchanged` lift is accepted only when the
+   * stop mark itself confirms a shell-side release.
+   */
+  private async releaseShell(
+    revision: number,
+    nowIso: string,
+    deadlineIso: string | undefined,
+  ): Promise<ManageCutoverResult | null> {
+    const idleFailure = await this.platformIdleFailure(deadlineIso);
+    return idleFailure ?? (await this.standingPauseFailure(deadlineIso)) ?? this.liftShellStop(revision, nowIso, deadlineIso);
+  }
+
+  /** The lift itself; the caller has asked before whether the platform is idle. */
+  private async liftShellStop(
+    revision: number,
+    nowIso: string,
+    deadlineIso: string | undefined,
+  ): Promise<ManageCutoverResult | null> {
     const { shellStop } = this.deps;
     if (shellStop === undefined) return unknown('shell-stop-write-failed');
     const lifted = await this.guarded(deadlineIso, () => shellStop.lift({ revision, nowIso }));
@@ -1777,13 +1967,8 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
       return refuse('invalid-clock');
     }
 
-    if (record.trainPauseSetByCutover) {
-      const lifted = await this.guarded(deadlineIso, () =>
-        this.deps.trainPause.set({ paused: false, nowIso: normalizedNowIso }),
-      );
-      if (lifted.kind === 'deadline') return unknown('deadline-exceeded');
-      if (lifted.kind === 'threw' || lifted.value.outcome === 'refused') return unknown('train-pause-write-failed');
-    }
+    const pauseFailure = await this.liftCreditedTrainPause(record, normalizedNowIso, deadlineIso);
+    if (pauseFailure !== null) return pauseFailure;
 
     const nextRecord: CutoverRecord = {
       schemaVersion: 1,

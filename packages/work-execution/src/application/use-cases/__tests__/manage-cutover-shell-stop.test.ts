@@ -576,6 +576,115 @@ describe('ManageCutoverUseCase switch with the shell stop mark', () => {
 });
 
 describe('ManageCutoverUseCase rollback with the shell stop mark', () => {
+  /** A complete switch with the port, an idle platform, and no kill-all pause. */
+  async function switchedWithPort(): Promise<{ h: Harness; useCase: ManageCutoverUseCase }> {
+    const shell = new ShellStopStandIn();
+    shell.autoAnswer = true;
+    const h = await harness({ daemonPaused: true, shell, platformMergeIdle: async () => ({ status: 'idle' as const }) });
+    const useCase = useCaseWithReaders(h);
+    expect(await useCase.execute(switchRequest())).toMatchObject({ outcome: 'completed', state: 'switched', revision: 1 });
+    expect(await ownerOf(h)).toBe('platform');
+    await expectNoTrainPause(h);
+    return { h, useCase };
+  }
+
+  const setPause = (h: Harness, paused: boolean) =>
+    (Object.getPrototypeOf(h.trainPause).set as KillallTrainPauseAdapter['set']).call(h.trainPause, { paused, nowIso: NOW });
+
+  /** While a pause holds the rollback: saved record, kept mark, no result, no pause or lift write. */
+  async function expectHeld(h: Harness, pauseStatus: 'paused' | 'clear' = 'paused'): Promise<void> {
+    expect(await h.repo.read()).toMatchObject({ status: 'ok', record: { state: 'rolled-back', revision: 2 } });
+    expect(h.shell.revision).toBe(1);
+    expect(await ownerOf(h)).not.toBe('platform');
+    expect((await h.deps.daemonPauseRead.read()).state).toBe('paused');
+    expect((await h.trainPause.read()).status).toBe(pauseStatus);
+    expect(h.spies.compareAndSet).toHaveBeenCalledTimes(2);
+    expect(h.spies.trainPauseSet).not.toHaveBeenCalled();
+    expect(h.shell.events).not.toContain('lift');
+    expect(await journalEntries(h, 'cutover/rollback@1')).toEqual([expect.objectContaining({ kind: 'intent' })]);
+  }
+
+  it('a rollback keeps the stop mark while a kill-all pause stands, and the same request ends it after the lift', async () => {
+    const { h, useCase } = await switchedWithPort();
+    await setPause(h, true);
+    for (let call = 0; call < 2; call += 1) {
+      expect(await useCase.execute(rollbackRequest())).toEqual({ outcome: 'refused', reason: 'kill-all-pause-set' });
+      await expectHeld(h);
+    }
+    await setPause(h, false);
+    expect(await useCase.execute(rollbackRequest())).toMatchObject({ outcome: 'completed', move: 'rollback', state: 'rolled-back', revision: 2, replayed: false });
+    expect([h.shell.revision, h.shell.lifted]).toEqual([null, 2]);
+    expect(await ownerOf(h)).not.toBe('platform');
+    expect(h.spies.trainPauseSet).not.toHaveBeenCalled();
+    expect(await journalEntries(h, 'cutover/rollback@1')).toEqual([expect.objectContaining({ kind: 'intent' }), expect.objectContaining({ kind: 'result', outcome: 'completed' })]);
+  });
+
+  it('a pause that is set or becomes unreadable after the rollback is saved keeps the stop mark', async () => {
+    for (const late of ['paused', 'unreadable'] as const) {
+      const { h, useCase } = await switchedWithPort();
+      const realCas = Object.getPrototypeOf(h.repo).compareAndSet as CutoverRecordRepositoryAdapter['compareAndSet'];
+      h.spies.compareAndSet.mockImplementation(async (request) => {
+        const saved = await realCas.call(h.repo, request);
+        if (late === 'paused') await setPause(h, true);
+        else vi.spyOn(h.trainPause, 'read').mockResolvedValueOnce({ status: 'unreadable' });
+        return saved;
+      });
+      expect(await useCase.execute(rollbackRequest())).toEqual(
+        late === 'paused' ? { outcome: 'refused', reason: 'kill-all-pause-set' } : { outcome: 'unknown', reason: 'train-pause-unreadable' },
+      );
+      await expectHeld(h, late === 'paused' ? 'paused' : 'clear');
+      if (late === 'paused') await setPause(h, false);
+      expect(await useCase.execute(rollbackRequest())).toMatchObject({ outcome: 'completed', move: 'rollback', state: 'rolled-back', revision: 2, replayed: false });
+      expect([h.shell.revision, h.shell.lifted]).toEqual([null, 2]);
+      expect(await ownerOf(h)).not.toBe('platform');
+      expect(h.spies.trainPauseSet).not.toHaveBeenCalled();
+    }
+  });
+
+  it('a release ends a rollback that a kill-all pause held and whose operation id is lost', async () => {
+    const { h, useCase } = await switchedWithPort();
+    await setPause(h, true);
+    expect(await useCase.execute(rollbackRequest())).toEqual({ outcome: 'refused', reason: 'kill-all-pause-set' });
+    await expectHeld(h);
+    const lost = rollbackRequest({ operationId: 'op-2' });
+    expect(await useCase.execute(lost)).toEqual({ outcome: 'refused', reason: 'intent-digest-mismatch' });
+    expect(h.shell.revision).toBe(1);
+    await setPause(h, false);
+    const release = { move: 'release-shell', expectedRevision: 2, nowIso: NOW };
+    expect(await useCase.execute(release)).toMatchObject({ outcome: 'completed', move: 'release-shell', state: 'shadow', revision: 3 });
+    expect(await ownerOf(h)).toBe('shell');
+    expect([h.shell.revision, h.shell.lifted]).toEqual([null, 3]);
+    const saves = h.spies.compareAndSet.mock.calls.length;
+    expect(await useCase.execute(release)).toMatchObject({ outcome: 'completed', move: 'release-shell', state: 'shadow', revision: 3 });
+    expect(h.spies.compareAndSet).toHaveBeenCalledTimes(saves);
+    expect(await useCase.execute(lost)).toEqual({ outcome: 'refused', reason: 'intent-digest-mismatch' });
+    expect(h.spies.trainPauseSet).not.toHaveBeenCalled();
+  });
+
+  it('a retire beside a kill-all pause lifts neither the pause nor the stop mark', async () => {
+    const { h } = await switchedWithPort();
+    await setPause(h, true);
+    const retire = new ManageCutoverUseCase({
+      ...h.deps, mergeQueue: h.mergeQueue, ...readers(),
+      readRetirementLedger: async () => ({
+        status: 'ok',
+        ledger: { schemaVersion: 1, rows: CUTOVER_RETIREMENT_SCRIPTS.map((script) => ({ script, verified: true, evidenceLink: `docs/${script} adopted attempt` })) },
+      }),
+    });
+    const request = { move: 'retire', expectedRevision: 1, operationId: 'op-1', nowIso: '2026-11-23T12:00:00.000Z' };
+    expect(await retire.execute(request)).toMatchObject({ outcome: 'completed', move: 'retire', state: 'retired', revision: 2 });
+    expect(await h.repo.read()).toMatchObject({ status: 'ok', record: { state: 'retired', revision: 2 } });
+    expect(await ownerOf(h)).toBe('platform');
+    expect([h.shell.revision, h.shell.lifted]).toEqual([1, null]);
+    expect((await h.trainPause.read()).status).toBe('paused');
+    expect(h.spies.trainPauseSet).not.toHaveBeenCalled();
+    expect(h.shell.events).not.toContain('lift');
+    const saves = h.spies.compareAndSet.mock.calls.length;
+    expect(await retire.execute(request)).toMatchObject({ outcome: 'completed', move: 'retire', state: 'retired', revision: 2 });
+    expect(h.spies.compareAndSet).toHaveBeenCalledTimes(saves);
+    expect([h.shell.revision, h.shell.lifted, (await h.trainPause.read()).status]).toEqual([1, null, 'paused']);
+  });
+
   it('lifts the stop only after the record is saved and the platform is idle', async () => {
     const events: string[] = [];
     const shell = new ShellStopStandIn(events);
@@ -1152,5 +1261,452 @@ describe('ManageCutoverUseCase moves and the way a switch was begun', () => {
         expect((await h.trainPause.read()).status).toBe('clear');
       }
     }
+  });
+});
+
+describe('ManageCutoverUseCase release of the shell train', () => {
+  type Idle = 'idle' | 'busy' | 'unknown';
+  const release = (expectedRevision: number): Record<string, unknown> => ({ move: 'release-shell', expectedRevision, nowIso: NOW });
+  const done = (revision: number): Record<string, unknown> => ({
+    outcome: 'completed', move: 'release-shell', state: 'shadow', revision, record: { ...shadowRecord(revision), updatedAtIso: NOW }, nextStep: null,
+  });
+  const refused = (reason: string): Record<string, unknown> => ({ outcome: 'refused', reason });
+  const unknownBecause = (reason: string): Record<string, unknown> => ({ outcome: 'unknown', reason });
+  const retiredRecord = (revision: number): CutoverRecord => ({ ...switchedRecord(revision), state: 'retired', retiredAtIso: SWITCHED_AT });
+  const rolledBackRecord = (revision: number): CutoverRecord => ({ ...switchedRecord(revision), state: 'rolled-back', rolledBackAtIso: SWITCHED_AT });
+
+  /** Stores with the given record and mark (`platform n`, `shell n`); the platform gives its answers in turn, the last one stays. */
+  async function setup(
+    options: { record?: CutoverRecord; mark?: readonly ['platform' | 'shell', number]; answered?: boolean; idle?: readonly Idle[]; paused?: boolean } = {},
+  ): Promise<{ h: Harness; useCase: ManageCutoverUseCase; events: string[] }> {
+    const answers = [...(options.idle ?? ['idle'])];
+    const events: string[] = [];
+    const h = await harness({
+      daemonPaused: options.paused !== false,
+      shell: new ShellStopStandIn(events),
+      platformMergeIdle: async () => {
+        events.push('idle');
+        return { status: answers.length > 1 ? (answers.shift() as Idle) : answers[0] };
+      },
+    });
+    const { record, mark } = options;
+    for (let revision = 1; record !== undefined && revision < record.revision; revision += 1) {
+      await h.repo.compareAndSet({ expectedRevision: revision - 1, next: shadowRecord(revision) });
+    }
+    if (record !== undefined) await h.repo.compareAndSet({ expectedRevision: record.revision - 1, next: record });
+    if (record?.trainPauseSetByCutover === true) await h.trainPause.set({ paused: true, nowIso: SWITCHED_AT });
+    if (mark?.[0] === 'platform') h.shell.revision = mark[1];
+    if (mark?.[0] === 'shell') h.shell.lifted = mark[1];
+    h.shell.answer = options.answered !== false;
+    for (const spy of Object.values(h.spies)) spy.mockClear();
+    return { h, useCase: useCaseWithReaders(h), events };
+  }
+
+  async function storedRevision(h: Harness): Promise<number | null> {
+    const read = await h.repo.read();
+    return read.status === 'ok' ? read.record.revision : null;
+  }
+
+  const state = async (h: Harness): Promise<unknown> => [await h.repo.read(), await h.trainPause.read(), h.shell.revision, h.shell.lifted];
+
+  async function expectNothingChanged(h: Harness, call: () => Promise<unknown>, answer: unknown): Promise<void> {
+    const before = await state(h);
+    expect(await call()).toEqual(answer);
+    expect(await state(h)).toEqual(before);
+  }
+
+  /** The release completes at `revision`, the mark is lifted there, and the same request changes nothing more. */
+  async function expectReleased(h: Harness, useCase: ManageCutoverUseCase, request: unknown, revision: number): Promise<void> {
+    expect(await useCase.execute(request)).toEqual(done(revision));
+    expect(await ownerOf(h)).toBe('shell');
+    expect([h.shell.revision, h.shell.lifted]).toEqual([null, revision]);
+    await expectNothingChanged(h, () => useCase.execute(request), done(revision));
+  }
+
+  it('gives merging back after an abandoned switch', async () => {
+    const { h, useCase } = await setup();
+    expect(await useCase.execute(switchRequest())).toEqual(refused('shell-not-stopped'));
+    await expectReleased(h, useCase, release(0), 1);
+  });
+
+  it('a rolled back record can switch again after a release', async () => {
+    const { h, useCase } = await setup();
+    h.shell.autoAnswer = true;
+    expect(await useCase.execute(switchRequest())).toMatchObject({ outcome: 'completed', revision: 1 });
+    expect(await useCase.execute(rollbackRequest())).toMatchObject({ outcome: 'completed', revision: 2 });
+    expect(await useCase.execute(release(2))).toEqual(done(3));
+    expect(await useCase.execute(switchRequest({ expectedRevision: 3 }))).toMatchObject({ outcome: 'completed', revision: 4 });
+    expect(await ownerOf(h)).toBe('platform');
+  });
+
+  it('releases from switched when a rollback cannot go on', async () => {
+    const rows: readonly { request: Record<string, unknown>; answer: unknown; prepare: (h: Harness) => Promise<void> }[] = [
+      {
+        request: rollbackRequest({ expectedRevision: 3 }), answer: refused('intent-digest-mismatch'),
+        prepare: async (h) => {
+          await h.journal.append({ key: 'cutover/rollback@3', kind: 'intent', entryId: ulid(700), recordedAtIso: NOW, digest: 'a'.repeat(64) });
+        },
+      },
+      {
+        request: rollbackRequest({ expectedRevision: 3 }), answer: unknownBecause('journal-unreadable'),
+        prepare: async (h) => {
+          vi.spyOn(h.journal, 'listByKeyPrefix').mockRejectedValue(new Error('journal gone'));
+          h.spies.journalAppend.mockRejectedValue(new Error('journal gone'));
+        },
+      },
+      { request: rollbackRequest({ expectedRevision: 3, nowIso: '2026-11-02T12:00:00.000Z' }), answer: refused('invalid-clock'), prepare: async () => undefined },
+    ];
+    for (const { request, answer, prepare } of rows) {
+      const { h, useCase } = await setup({ record: switchedRecord(3), mark: ['platform', 3] });
+      await prepare(h);
+      await expectNothingChanged(h, () => useCase.execute(request), answer);
+      await expectReleased(h, useCase, release(3), 4);
+    }
+  });
+
+  it('a switch that wrote no mark yet cannot stop the shell after a release', async () => {
+    const { h, useCase } = await setup();
+    const requestStop = h.shell.requestStop.bind(h.shell);
+    vi.spyOn(h.shell, 'requestStop').mockImplementationOnce(async (request) => {
+      expect(await useCase.execute(release(0))).toEqual(done(1));
+      return requestStop(request);
+    });
+    expect(await useCase.execute(switchRequest())).toEqual(refused('revision-conflict'));
+    expect([h.shell.revision, h.shell.lifted]).toEqual([null, 1]);
+    expect(await h.repo.read()).toMatchObject({ record: { state: 'shadow', revision: 1 } });
+  });
+
+  it('an unfinished switch cannot complete after a release', async () => {
+    const { h, useCase } = await setup();
+    expect(await useCase.execute(switchRequest())).toEqual(refused('shell-not-stopped'));
+    expect(await useCase.execute(release(0))).toEqual(done(1));
+    h.shell.answer = true;
+    await expectNothingChanged(h, () => useCase.execute(switchRequest()), refused('revision-conflict'));
+    expect([h.shell.revision, h.shell.lifted]).toEqual([null, 1]);
+  });
+
+  it('lifts the stop beside a record of a newer version', async () => {
+    for (const [mark, lifted] of [[['platform', 5], 5], [undefined, 1]] as const) {
+      const { h, useCase } = await setup({ mark });
+      vi.spyOn(h.repo, 'read').mockResolvedValue({ status: 'unknown-version' });
+      const answer = { outcome: 'completed', move: 'release-shell', state: 'unknown-version', revision: null, record: null, nextStep: null };
+      expect(await useCase.execute(release(3))).toEqual(answer);
+      expect([h.shell.revision, h.shell.lifted]).toEqual([null, lifted]);
+      expect(await useCase.execute(release(3))).toEqual(answer);
+      expect(h.spies.compareAndSet).not.toHaveBeenCalled();
+    }
+  });
+
+  it('lifts nothing when a read of the record fails, and goes on once it can be read', async () => {
+    const { h, useCase } = await setup({ record: switchedRecord(3), mark: ['platform', 3] });
+    const read = vi.spyOn(h.repo, 'read');
+    for (const fail of [() => read.mockResolvedValueOnce({ status: 'unreadable' }), () => read.mockRejectedValueOnce(new Error('disk gone'))]) {
+      fail();
+      expect(await useCase.execute(release(3))).toEqual(unknownBecause('cutover-record-unreadable'));
+      expect(await ownerOf(h)).toBe('platform');
+      expect(h.spies.compareAndSet).not.toHaveBeenCalled();
+    }
+    await expectReleased(h, useCase, release(3), 4);
+  });
+
+  it('reads a record of a newer version again directly before the lift', async () => {
+    const rows = [
+      { again: { status: 'ok', record: switchedRecord(3) }, answer: refused('revision-conflict') },
+      { again: { status: 'missing' }, answer: refused('revision-conflict') },
+      { again: { status: 'unreadable' }, answer: unknownBecause('cutover-record-unreadable') },
+    ] as const;
+    for (const { again, answer } of rows) {
+      const { h, useCase, events } = await setup({ mark: ['platform', 3] });
+      vi.spyOn(h.repo, 'read').mockImplementation(async () => {
+        events.push('record');
+        return events.includes('idle') ? again : { status: 'unknown-version' };
+      });
+      expect(await useCase.execute(release(3))).toEqual(answer);
+      expect(events.filter((event) => event !== 'read')).toEqual(['record', 'idle', 'record']);
+      expect(h.shell.revision).toBe(3);
+    }
+  });
+
+  it('keeps the stop mark while a kill-all pause stands that no record credits', async () => {
+    const { h, useCase } = await setup({ mark: ['platform', 1] });
+    const withoutPort = new ManageCutoverUseCase({ ...h.deps, mergeQueue: h.mergeQueue, ...readers(), shellStop: undefined });
+    h.spies.compareAndSet.mockRejectedValueOnce(new Error('disk gone'));
+    expect(await withoutPort.execute(switchRequest())).toEqual(unknownBecause('cutover-record-write-failed'));
+    h.spies.trainPauseSet.mockClear();
+    for (let call = 0; call < 2; call += 1) {
+      expect(await useCase.execute(release(0))).toEqual(refused('kill-all-pause-set'));
+      expect([await storedRevision(h), h.shell.revision]).toEqual([1, 1]);
+    }
+    const read = vi.spyOn(h.trainPause, 'read').mockRejectedValueOnce(new Error('disk gone'));
+    expect(await useCase.execute(release(0))).toEqual(unknownBecause('train-pause-unreadable'));
+    expect(h.shell.revision).toBe(1);
+    read.mockRestore();
+    expect(h.spies.trainPauseSet).not.toHaveBeenCalled();
+    await h.trainPause.set({ paused: false, nowIso: NOW });
+    await expectReleased(h, useCase, release(0), 1);
+  });
+
+  it('keeps the stop mark beside a record of a newer version while a kill-all pause stands', async () => {
+    const { h, useCase } = await setup({ mark: ['platform', 5] });
+    vi.spyOn(h.repo, 'read').mockResolvedValue({ status: 'unknown-version' });
+    await h.trainPause.set({ paused: true, nowIso: NOW });
+    h.spies.trainPauseSet.mockClear();
+    await expectNothingChanged(h, () => useCase.execute(release(3)), refused('kill-all-pause-set'));
+    vi.spyOn(h.trainPause, 'read').mockResolvedValueOnce({ status: 'unreadable' });
+    expect(await useCase.execute(release(3))).toEqual(unknownBecause('train-pause-unreadable'));
+    expect([h.shell.revision, h.shell.lifted]).toEqual([5, null]);
+    expect(h.spies.trainPauseSet).not.toHaveBeenCalled();
+    await h.trainPause.set({ paused: false, nowIso: NOW });
+    expect(await useCase.execute(release(3))).toMatchObject({ outcome: 'completed', state: 'unknown-version', nextStep: null });
+    expect([h.shell.revision, h.shell.lifted]).toEqual([null, 5]);
+  });
+
+  it('names a kill-all pause that was set or became unreadable while the mark was lifted', async () => {
+    for (const [status, nextStep] of [['paused', 'lift-kill-all-pause'], ['unreadable', 'check-kill-all-pause']] as const) {
+      for (const newer of [false, true]) {
+        const { h, useCase } = await setup({ mark: ['platform', 1] });
+        if (newer) vi.spyOn(h.repo, 'read').mockResolvedValue({ status: 'unknown-version' });
+        h.shell.liftHook = () => { vi.spyOn(h.trainPause, 'read').mockResolvedValue({ status }); };
+        expect(await useCase.execute(release(0))).toMatchObject({ outcome: 'completed', nextStep });
+        expect([h.shell.revision, h.shell.lifted]).toEqual([null, 1]);
+        expect(h.spies.trainPauseSet).not.toHaveBeenCalled();
+      }
+    }
+  });
+
+  it('a release cut short at any write leaves at most one side merging, and the same request ends it', async () => {
+    type Write = 'pause' | 'save' | 'lift';
+    const rows = (['pause', 'save', 'lift'] as const).flatMap((write) => [false, true].map((landed) => ({ write, landed })));
+    for (const { write, landed } of rows) {
+      for (const mark of [undefined, ['platform', 3]] as const) {
+        const { h, useCase } = await setup({ record: switchedRecord(3, true), mark });
+        const cut = async <T>(at: Write, work: () => Promise<T>): Promise<T> => {
+          if (at !== write) return work();
+          if (landed) await work();
+          throw new Error('cut short');
+        };
+        const setPause = Object.getPrototypeOf(h.trainPause).set as KillallTrainPauseAdapter['set'];
+        const save = Object.getPrototypeOf(h.repo).compareAndSet as CutoverRecordRepositoryAdapter['compareAndSet'];
+        const lift = h.shell.lift.bind(h.shell);
+        h.spies.trainPauseSet.mockImplementationOnce((request) => cut('pause', () => setPause.call(h.trainPause, request)));
+        h.spies.compareAndSet.mockImplementationOnce((request) => cut('save', () => save.call(h.repo, request)));
+        vi.spyOn(h.shell, 'lift').mockImplementationOnce((request) => cut('lift', () => lift(request)));
+        expect(await useCase.execute(release(3))).toMatchObject({ outcome: 'unknown' });
+
+        const read = await h.repo.read();
+        const shellMerges = h.shell.revision === null;
+        expect(shellMerges && (await ownerOf(h)) === 'platform').toBe(false);
+        if ((await h.trainPause.read()).status === 'paused') {
+          expect(read).toMatchObject({ record: { state: 'switched', trainPauseSetByCutover: true } });
+        }
+        await expectReleased(h, useCase, release(3), 4);
+        expect((await h.trainPause.read()).status).toBe('clear');
+      }
+    }
+  });
+
+  it('a switch that was cut short before its mark cannot complete after a release from a shadow record', async () => {
+    const { h, useCase } = await setup({ record: shadowRecord(2) });
+    h.shell.requestStopThrows = true;
+    expect(await useCase.execute(switchRequest({ expectedRevision: 2 }))).toEqual(unknownBecause('shell-stop-write-failed'));
+    h.shell.requestStopThrows = false;
+    h.shell.autoAnswer = true;
+    await expectReleased(h, useCase, release(2), 3);
+    await expectNothingChanged(h, () => useCase.execute(switchRequest({ expectedRevision: 2 })), refused('revision-conflict'));
+  });
+
+  it('brings an older record up to the stop mark', async () => {
+    const rows = [
+      { expected: 0, mark: 5, revision: 5 },
+      { record: shadowRecord(2), expected: 2, mark: 5, revision: 5 },
+      { record: switchedRecord(3), expected: 3, mark: 5, revision: 5 },
+      { record: switchedRecord(3), expected: 3, mark: 2, revision: 4 },
+    ];
+    for (const { record, expected, mark, revision } of rows) {
+      const { h, useCase } = await setup({ record, mark: ['platform', mark] });
+      await expectReleased(h, useCase, release(expected), revision);
+    }
+  });
+
+  it('a switch works again after a record was lost beside a lifted mark', async () => {
+    const { h, useCase } = await setup({ mark: ['shell', 5] });
+    h.shell.autoAnswer = true;
+    expect(await useCase.execute(switchRequest())).toEqual(refused('revision-conflict'));
+    await expectReleased(h, useCase, release(0), 5);
+    expect(await useCase.execute(switchRequest({ expectedRevision: 5 }))).toMatchObject({ outcome: 'completed', revision: 6 });
+  });
+
+  it('keeps the shell stopped on a release while a merge pass runs', async () => {
+    const { h, useCase } = await setup({ record: switchedRecord(3), mark: ['platform', 3], idle: ['busy', 'unknown', 'idle'] });
+    for (const answer of [refused('platform-not-stopped'), unknownBecause('platform-state-unreadable')]) {
+      expect(await useCase.execute(release(3))).toEqual(answer);
+      expect(h.shell.revision).toBe(3);
+      expect(await storedRevision(h)).toBe(4);
+    }
+    await expectReleased(h, useCase, release(3), 4);
+    expect(h.spies.compareAndSet).toHaveBeenCalledTimes(1);
+  });
+
+  it('an unreadable platform state keeps the shell stopped on a release', async () => {
+    const { h, useCase } = await setup({ record: switchedRecord(3), mark: ['platform', 3], idle: ['unknown'] });
+    for (let call = 0; call < 2; call += 1) {
+      expect(await useCase.execute(release(3))).toEqual(unknownBecause('platform-state-unreadable'));
+      expect(h.shell.revision).toBe(3);
+      expect(await ownerOf(h)).not.toBe('platform');
+    }
+  });
+
+  it('the same release request goes on when the mark is far ahead', async () => {
+    const { h, useCase } = await setup({ record: switchedRecord(3), mark: ['platform', 250] });
+    for (const revision of [103, 203]) {
+      expect(await useCase.execute(release(3))).toEqual(refused('revision-conflict'));
+      expect(await storedRevision(h)).toBe(revision);
+      expect(h.shell.revision).toBe(250);
+    }
+    await expectReleased(h, useCase, release(3), 250);
+  });
+
+  it('lifts the kill-all pause only when the platform is idle', async () => {
+    const { h, useCase, events } = await setup({ record: switchedRecord(3, true), mark: ['platform', 3], idle: ['busy', 'unknown', 'idle'] });
+    const setPause = Object.getPrototypeOf(h.trainPause).set as KillallTrainPauseAdapter['set'];
+    const save = Object.getPrototypeOf(h.repo).compareAndSet as CutoverRecordRepositoryAdapter['compareAndSet'];
+    await expectNothingChanged(h, () => useCase.execute(rollbackRequest({ expectedRevision: 3 })), refused('shell-stop-mixed'));
+    await expectNothingChanged(h, () => useCase.execute(release(3)), refused('platform-not-stopped'));
+    await expectNothingChanged(h, () => useCase.execute(release(3)), unknownBecause('platform-state-unreadable'));
+    h.spies.trainPauseSet.mockImplementation(async (request) => { events.push('pause'); return setPause.call(h.trainPause, request); });
+    h.spies.compareAndSet.mockImplementation(async (request) => { events.push('save'); return save.call(h.repo, request); });
+    events.length = 0;
+    expect(await useCase.execute(release(3))).toEqual(done(4));
+    expect(events.filter((event) => event !== 'read')).toEqual(['idle', 'pause', 'save', 'idle', 'lift']);
+    expect((await h.trainPause.read()).status).toBe('clear');
+    expect(await ownerOf(h)).toBe('shell');
+  });
+
+  it('releases nothing while the kill-all pause cannot be read', async () => {
+    const { h, useCase } = await setup({ record: switchedRecord(3, true), mark: ['platform', 3] });
+    h.spies.trainPauseSet.mockResolvedValueOnce({ outcome: 'refused', reason: 'pause-unreadable' });
+    await expectNothingChanged(h, () => useCase.execute(release(3)), unknownBecause('train-pause-write-failed'));
+    await expectReleased(h, useCase, release(3), 4);
+    expect((await h.trainPause.read()).status).toBe('clear');
+  });
+
+  it('a repeated switch whose intent does not name the port goes on without it, and a release ends it', async () => {
+    const { h, useCase } = await setup();
+    const withoutPort = new ManageCutoverUseCase({ ...h.deps, mergeQueue: h.mergeQueue, ...readers(), shellStop: undefined });
+    h.spies.trainPauseSet.mockRejectedValueOnce(new Error('disk gone'));
+    expect(await withoutPort.execute(switchRequest())).toEqual(unknownBecause('train-pause-write-failed'));
+    // What a build that did not name the port in the intent left behind: that intent, and an answered mark.
+    h.shell.revision = 1;
+    h.shell.answer = true;
+    expect(await withoutPort.execute(switchRequest())).toMatchObject({ outcome: 'completed', record: { trainPauseSetByCutover: true } });
+    expect(h.shell.revision).toBe(1);
+    expect(await useCase.execute(rollbackRequest())).toEqual(refused('shell-stop-mixed'));
+    await expectReleased(h, useCase, release(1), 2);
+    expect((await h.trainPause.read()).status).toBe('clear');
+  });
+
+  it('releases with a damaged or missing stop mark', async () => {
+    for (const prepare of [
+      (h: Harness) => { h.shell.readResult = { status: 'unreadable' }; },
+      (h: Harness) => { h.shell.readThrows = true; },
+      () => undefined,
+    ]) {
+      const { h, useCase } = await setup({ record: retiredRecord(3) });
+      prepare(h);
+      h.shell.liftHook = () => { h.shell.readResult = null; h.shell.readThrows = false; };
+      await expectReleased(h, useCase, release(3), 4);
+    }
+  });
+
+  it('goes on with a release after the shell has answered again', async () => {
+    const { h, useCase } = await setup({ record: switchedRecord(3), mark: ['platform', 5] });
+    h.shell.readResult = { status: 'unreadable' };
+    expect(await useCase.execute(release(3))).toEqual(refused('revision-conflict'));
+    expect(await h.repo.read()).toMatchObject({ record: { state: 'shadow', revision: 4 } });
+    expect(h.shell.revision).toBe(5);
+    h.shell.readResult = null;
+    await expectReleased(h, useCase, release(3), 5);
+  });
+
+  it('lifts nothing when the record cannot be saved', async () => {
+    const { h, useCase } = await setup({ record: switchedRecord(3), mark: ['platform', 3] });
+    h.spies.compareAndSet.mockRejectedValueOnce(new Error('disk gone'));
+    await expectNothingChanged(h, () => useCase.execute(release(3)), unknownBecause('cutover-record-write-failed'));
+    await expectReleased(h, useCase, release(3), 4);
+  });
+
+  it('finishes a release cut short after any save', async () => {
+    for (const saves of [1, 2, 3]) {
+      const { h, useCase } = await setup({ record: shadowRecord(2), mark: ['platform', 5] });
+      const save = Object.getPrototypeOf(h.repo).compareAndSet as CutoverRecordRepositoryAdapter['compareAndSet'];
+      h.spies.compareAndSet.mockImplementation(async (request) => {
+        const result = await save.call(h.repo, request);
+        if (request.next.revision === 2 + saves) throw new Error('cut short');
+        return result;
+      });
+      expect(await useCase.execute(release(2))).toEqual(unknownBecause('cutover-record-write-failed'));
+      expect(await storedRevision(h)).toBe(2 + saves);
+      expect(h.shell.revision).toBe(5);
+      await expectReleased(h, useCase, release(2), 5);
+    }
+  });
+
+  it('refuses a release while the daemon runs', async () => {
+    for (const record of [undefined, shadowRecord(3), switchedRecord(3), rolledBackRecord(3), retiredRecord(3)]) {
+      const { h, useCase } = await setup({ record, mark: ['platform', 3], paused: false });
+      await expectNothingChanged(h, () => useCase.execute(release(record === undefined ? 0 : 3)), refused('daemon-not-paused'));
+      await h.deps.daemonPause.write(true, NOW);
+      await expectReleased(h, useCase, release(record === undefined ? 0 : 3), record === undefined ? 3 : 4);
+    }
+  });
+
+  it('refuses a release from an intact retired state', async () => {
+    const { h, useCase } = await setup({ record: retiredRecord(3), mark: ['platform', 2] });
+    await expectNothingChanged(h, () => useCase.execute(release(3)), refused('platform-merges'));
+    expect(await ownerOf(h)).toBe('platform');
+    h.shell.answer = false;
+    await expectReleased(h, useCase, release(3), 4);
+  });
+
+  it('refuses a release without a stop store', async () => {
+    const { h, useCase } = await setup({ record: switchedRecord(3) });
+    const unbound = new ManageCutoverUseCase({ ...h.deps, shellStop: undefined });
+    await expectNothingChanged(h, () => unbound.execute(release(3)), refused('shell-stop-not-bound'));
+    const withoutFolder = new ManageCutoverUseCase({ ...h.deps, shellStop: new ShellTrainStopAdapter() });
+    expect(await withoutFolder.execute(release(3))).toEqual(unknownBecause('shell-stop-write-failed'));
+    expect(await h.repo.read()).toMatchObject({ record: { state: 'shadow', revision: 4 } });
+    await expectReleased(h, useCase, release(3), 4);
+  });
+
+  it('refuses a release that names another revision', async () => {
+    const rows: readonly (readonly [CutoverRecord | undefined, number])[] = [
+      [switchedRecord(3), 2], [switchedRecord(3), 4], [rolledBackRecord(3), 2], [retiredRecord(3), 2], [shadowRecord(2), 3], [undefined, 1],
+    ];
+    for (const [record, expected] of rows) {
+      const { h, useCase } = await setup({ record, mark: ['platform', 3] });
+      await expectNothingChanged(h, () => useCase.execute(release(expected)), refused('revision-conflict'));
+      const stored = record?.revision ?? 0;
+      await expectReleased(h, useCase, release(stored), Math.max(stored + 1, 3));
+    }
+  });
+
+  it('refuses a malformed release request', async () => {
+    const valid = release(3);
+    const sparse: unknown[] = [];
+    sparse[2] = valid;
+    const throwing = Object.defineProperty({ ...valid }, 'expectedRevision', { enumerable: true, get: () => { throw new Error('getter'); } });
+    const trap = (): never => { throw new Error('trap'); };
+    const rows: readonly unknown[] = [
+      null, undefined, [valid], sparse, throwing, new Proxy(valid, { ownKeys: trap, get: trap, getOwnPropertyDescriptor: trap }),
+      { ...valid, expectedRevision: '3' }, { ...valid, expectedRevision: -1 }, { ...valid, expectedRevision: 1.5 },
+      { ...valid, expectedRevision: 1_000_000_000 }, { ...valid, nowIso: 5 }, { ...valid, nowIso: 'today' }, { ...valid, deadlineIso: 5 },
+      { ...valid, operationId: 'op-1' }, { move: 'release-shell', nowIso: NOW }, { move: 'release-shell', expectedRevision: 3 },
+      { ...valid, length: 4_294_967_295 },
+      ...['__proto__', 'constructor', 'prototype'].map((key) => JSON.parse(`{"${key}":{},${JSON.stringify(valid).slice(1)}`) as unknown),
+      Object.fromEntries([...Object.entries(valid), ...Array.from({ length: 10_000 }, (_, index) => [`k${index}`, index])]),
+    ];
+    const { h, useCase } = await setup({ record: switchedRecord(3), mark: ['platform', 3] });
+    for (const row of rows) await expectNothingChanged(h, () => useCase.execute(row), refused('invalid-request'));
+    await expectReleased(h, useCase, valid, 4);
   });
 });

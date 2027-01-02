@@ -55,6 +55,7 @@ The deny rules, identical to `CLAUDE_CODE_OUTWARD_TOOL_DENY_RULES`:
 - `Bash(cargo publish:*)`
 - `Bash(fleet-v2 forge execute:*)`
 - `Bash(fleet-v2 merge enqueue:*)`
+- `Bash(fleet-v2 merge retry:*)`
 
 Why both mechanisms: the deny rules refuse the action in every permission
 mode; the `PreToolUse` guard refuses it even when the command is composed so

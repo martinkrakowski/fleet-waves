@@ -73,6 +73,7 @@ export const CLAUDE_CODE_OUTWARD_TOOL_DENY_RULES: readonly string[] = [
   'Bash(cargo publish:*)',
   'Bash(fleet-v2 forge execute:*)',
   'Bash(fleet-v2 merge enqueue:*)',
+  'Bash(fleet-v2 merge retry:*)',
 ];
 
 type VersionTriple = readonly [number, number, number];
