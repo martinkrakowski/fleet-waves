@@ -30,11 +30,14 @@ import type {
   ReceiptCarryEvidencePort,
   ReceiptCarryEvidenceResult,
 } from '../../ports/out/ReceiptCarryEvidencePort.out-port.js';
+import { readCarryCi, type CarryCi, type CarryQualityPorts } from '../advance-lane-run/index.js';
 
 export interface AdoptedCarryDependencies {
   readonly landAdoptionRepository?: Pick<LandAdoptionRepositoryPort, 'read'>;
   readonly receiptCarryEvidence?: ReceiptCarryEvidencePort;
   readonly ciState?: CiStatePort;
+  /** Optional ports for the shared carry CI read (QUALITY-2). When absent, every red check counts as today. */
+  readonly carryQuality?: CarryQualityPorts;
   /** The 64-hex key digest of the adoption store for one repository; null when it cannot be derived. */
   readonly adoptionRepositoryDigest?: (repository: { readonly owner: string; readonly repo: string }) => string | null;
   readonly isProxy: IsProxy;
@@ -199,7 +202,7 @@ function isEvidence(value: Evidence | { readonly code: string }): value is Evide
 }
 
 export async function walkPremergeCarry(
-  deps: Pick<AdoptedCarryDependencies, 'ciState' | 'isProxy'>,
+  deps: Pick<AdoptedCarryDependencies, 'ciState' | 'isProxy' | 'carryQuality'>,
   port: ReceiptCarryEvidencePort,
   request: Pick<AdoptedCarryRequest, 'entry' | 'mirrorDigest'>,
   anchor: PremergeCarryAnchor,
@@ -243,7 +246,7 @@ export async function walkPremergeCarry(
   // Phase 2: one evidence answer per link (the link nearest the reviewed head is already read).
   const links: Record<string, unknown>[] = [];
   const ciHead = heads[heads.length - 1] as string;
-  let ci: 'passed' | 'failed' | 'pending' | 'unknown' = 'unknown';
+  let ci: CarryCi = 'unknown';
   for (let index = 0; index < heads.length - 1; index += 1) {
     const from = heads[index] as string;
     const to = heads[index + 1] as string;
@@ -257,7 +260,7 @@ export async function walkPremergeCarry(
       return refusal(evidence.code, true);
     }
     if (to === ciHead) {
-      ci = await readCi(deps, ciHead);
+      ci = await readCarryCi({ ...deps.carryQuality, ciState: deps.ciState }, ciHead, request.entry.pullRequest);
     }
     links.push({
       attemptId: QUALIFIER_ATTEMPT_LABEL,
@@ -271,7 +274,7 @@ export async function walkPremergeCarry(
       prChangedPaths: evidence.prChangedPaths,
       laneChangedPaths: [...anchor.reviewedPaths],
       // CI is read at the final head only; an intermediate head's CI is never consulted.
-      ci: to === ciHead ? ci : 'passed',
+      ci: to === ciHead ? (ci === 'quality-unreadable' ? 'unknown' : ci) : 'passed',
       decidedAtIso: now,
     });
   }
@@ -280,16 +283,4 @@ export async function walkPremergeCarry(
     return refusal(verdict.reason, true);
   }
   return eligible(anchor, heads, 'base-merge-clean', now, deps.isProxy);
-}
-
-async function readCi(
-  deps: Pick<AdoptedCarryDependencies, 'ciState'>,
-  headSha: string,
-): Promise<'passed' | 'failed' | 'pending' | 'unknown'> {
-  try {
-    const read = await deps.ciState?.readHeadCiState({ headSha });
-    return read !== undefined && read.headSha === headSha ? read.state : 'unknown';
-  } catch {
-    return 'unknown';
-  }
 }
