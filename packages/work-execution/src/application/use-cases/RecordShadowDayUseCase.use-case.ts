@@ -593,21 +593,18 @@ function rowsOfKey(queueEntries: readonly MergeQueueEntryRecord[], key: IntakeKe
 }
 
 /**
- * The live rows of each key whose newest row is live; null when the order of such a key cannot be told.
- * Every live row stays in the list: a key that is live twice is a divergence, which the evaluation must see.
+ * Whether a newer row of the same parked key ended, so that this live row is only left over.
+ * False for a key that is not parked, and when the order cannot be told: `parkedAndDroppedKeys` then leaves the sample open.
  */
-function currentLiveRows(
+function isLeftOverParkedRow(
+  entry: MergeQueueEntryRecord,
+  parkedKeys: readonly IntakeKey[],
   queueEntries: readonly MergeQueueEntryRecord[],
   journalEntries: readonly LaneRunJournalEntryRecord[],
-): readonly MergeQueueEntryRecord[] | null {
-  const current: MergeQueueEntryRecord[] = [];
-  for (const entry of queueEntries.filter((row) => isShadowEffectivelyLive(row, journalEntries))) {
-    const { pullRequest, headOid, baseBranch } = entry;
-    const newest = newestRows(rowsOfKey(queueEntries, { pullRequest, headOid, base: baseBranch ?? 'main' }));
-    if (newest === null) return null;
-    if (newest.some((row) => isShadowEffectivelyLive(row, journalEntries))) current.push(entry);
-  }
-  return current;
+): boolean {
+  const key = parkedKeys.find((parked) => rowsOfKey([entry], parked).length > 0);
+  if (key === undefined) return false;
+  return newestRows(rowsOfKey(queueEntries, key))?.some((row) => isShadowEffectivelyLive(row, journalEntries)) === false;
 }
 
 /** The parked keys whose newest row the queue dropped, each named once; null when an order cannot be told. */
@@ -2199,19 +2196,19 @@ export class RecordShadowDayUseCase implements RecordShadowDayPort {
       fleetRead.kind === 'threw'
         ? []
         : fleetRead.value.filter((entry) => context.repoDigests.includes(entry.repoDigest));
-    // SH24b: shadow-effective liveness — entries a journaled
-    // `would-drop`, `would-supersede` or `would-already-merged`
-    // result named are no longer shadow-effectively live even
-    // though they stay unmutated in `merge-queue.json`.
-    const liveRows = this.deps.outsideFacts === undefined
-      ? queueEntries.filter((entry) => isShadowEffectivelyLive(entry, journalEntries))
-      : currentLiveRows(queueEntries, journalEntries);
-    complete = complete && liveRows !== null;
-    const fleetLive = (liveRows ?? []).map((entry) => ({
-      pullRequest: entry.pullRequest,
-      headOid: entry.headOid,
-      base: entry.baseBranch ?? 'main',
-    }));
+    const newestOnly = this.deps.outsideFacts === undefined ? [] : parkedKeys;
+    const fleetLive = queueEntries
+      // SH24b: shadow-effective liveness — entries a journaled
+      // `would-drop`, `would-supersede` or `would-already-merged`
+      // result named are no longer shadow-effectively live even
+      // though they stay unmutated in `merge-queue.json`.
+      .filter((entry) => isShadowEffectivelyLive(entry, journalEntries))
+      .filter((entry) => !isLeftOverParkedRow(entry, newestOnly, queueEntries, journalEntries))
+      .map((entry) => ({
+        pullRequest: entry.pullRequest,
+        headOid: entry.headOid,
+        base: entry.baseBranch ?? 'main',
+      }));
     // Dry-run only, never apply; no grant is exercised for a dry run.
     const importRead = await this.call(context.deadlineIso, () =>
       this.deps.importDryRun.importTrainState({

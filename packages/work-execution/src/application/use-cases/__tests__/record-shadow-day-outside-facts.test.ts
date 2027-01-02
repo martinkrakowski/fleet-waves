@@ -352,14 +352,22 @@ describe('RecordShadowDayUseCase with outside facts', () => {
     await expectS8('one unreadable time', [parkedRow('dropped', EARLY), parkedRow('dropped', 'not-a-time')], 'open');
   });
 
-  it('lets a live row count only when no newer row ended, and leaves S8 open when that cannot be told', async () => {
+  it('lets a live row of a parked key count only when no newer row ended', async () => {
     await expectS8('queued, then merged', [parkedRow('queued', EARLY), parkedRow('merged', LATE)], 'fail');
     await expectS8('queued, then dropped', [parkedRow('queued', EARLY), parkedRow('dropped', LATE)], 'pass', NAMED);
     await expectS8('the same time, superseded and queued', [parkedRow('superseded', EARLY), parkedRow('queued', EARLY)], 'pass');
     await expectS8('the same time, merged and queued', [parkedRow('merged', EARLY), parkedRow('queued', EARLY)], 'pass');
+    await expectS8('queued, one unreadable time', [parkedRow('queued', EARLY), parkedRow('merged', 'not-a-time')], 'open');
+  });
+
+  it('counts every live row of a key that is not parked', async () => {
+    // Pull request 7 is in the shell queue, and the fixture holds a live row of it from before these rows.
     const other = (state: string, atIso: string): MergeQueueEntryRecord => queueEntry(7, mergeHead(7), state, atIso);
-    await expectS8('not parked, the same time, dropped and queued', [parkedRow('dropped', EARLY), other('dropped', ENQUEUED_AT)], 'pass', NAMED);
-    await expectS8('not parked, one unreadable time', [parkedRow('dropped', EARLY), other('merged', 'not-a-time')], 'open', NAMED);
+    const parked = parkedRow('dropped', EARLY);
+    await expectS8('queued, then merged', [parked, other('merged', LATE)], 'pass', NAMED);
+    await expectS8('queued, then superseded', [parked, other('superseded', LATE)], 'pass', NAMED);
+    await expectS8('the same time, dropped and queued', [parked, other('dropped', ENQUEUED_AT)], 'pass', NAMED);
+    await expectS8('one unreadable time', [parked, other('merged', 'not-a-time')], 'pass', NAMED);
   });
 
   it('fails a key that the queue holds as live twice', async () => {
