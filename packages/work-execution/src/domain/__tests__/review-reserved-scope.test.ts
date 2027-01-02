@@ -276,7 +276,14 @@ describe('the reserved scope of a brief', () => {
       expect(reviewReservedScopeOf(prose, MANIFEST)?.acceptedGaps).toEqual(['short one', atLimit, 'after one']);
     });
 
-    it('carries only the first twelve accepted gaps', () => {
+    it('carries all thirty-two decisions of a brief and one of 412 characters', () => {
+      const gaps = Array.from({ length: 32 }, (_, index) => `decision ${index}: ${'why '.repeat(index === 16 ? 100 : 30).trim()}`);
+      expect(gaps[16]).toHaveLength(412);
+      expect(reviewReservedScopeOf(brief('## Not a finding', '', ...gaps.map((gap) => `- ${gap}`)), MANIFEST)?.acceptedGaps).toEqual(gaps);
+    });
+
+    it('carries only the first forty accepted gaps', () => {
+      expect(MAX_ACCEPTED_GAPS).toBe(40);
       const gaps = Array.from({ length: MAX_ACCEPTED_GAPS + 2 }, (_, index) => `- gap ${index}`);
       const scope = reviewReservedScopeOf(brief('## Not a finding', '', ...gaps), MANIFEST);
       expect(scope?.acceptedGaps).toEqual(Array.from({ length: MAX_ACCEPTED_GAPS }, (_, index) => `gap ${index}`));

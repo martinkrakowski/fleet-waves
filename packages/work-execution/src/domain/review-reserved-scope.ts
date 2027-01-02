@@ -73,8 +73,9 @@ export const INVISIBLE_CHARACTER = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/u;
 export const MAX_REVIEW_GOAL_LENGTH = 12_000;
 export const MAX_RESERVED_PARTS = 10;
 export const MAX_RESERVED_OWNED_PATHS = 20;
-export const MAX_ACCEPTED_GAPS = 12;
-export const MAX_ACCEPTED_GAP_LENGTH = 400;
+/** Decisions carried to the review. A longer list loses its end, so the limit stands well above the longest list in use (32). */
+export const MAX_ACCEPTED_GAPS = 40;
+export const MAX_ACCEPTED_GAP_LENGTH = 500;
 /** Characters of one line of the extract; a longer one is cut. */
 export const MAX_RESERVED_LINE_LENGTH = 200;
 
