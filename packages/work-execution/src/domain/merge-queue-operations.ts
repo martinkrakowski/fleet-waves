@@ -458,6 +458,11 @@ export function decideMergeDrop(
   }
 }
 
+/**
+ * Retry works in two ways. A dropped entry is queued again as a fresh record
+ * with the command's new entry id. An entry held for `forge-refused` is lifted
+ * in place: it keeps its id, its run and its audit, and moves one revision on.
+ */
 export function decideMergeRetry(
   entries: readonly MergeQueueEntryRecord[],
   entryId: unknown,
@@ -468,7 +473,8 @@ export function decideMergeRetry(
       return { outcome: 'refused', reason: 'unknown-entry' };
     }
     let target: MergeQueueEntryRecord | undefined = undefined;
-    for (const element of entries) {
+    let targetIndex = -1;
+    for (const [index, element] of entries.entries()) {
       const read = readMergeQueueEntryRecord(element);
       if (!read.ok) {
         // A malformed record whose entry id matches the request is not
@@ -480,11 +486,27 @@ export function decideMergeRetry(
       }
       if (read.record.entryId === entryId) {
         target = read.record;
+        targetIndex = index;
         break;
       }
     }
     if (target === undefined) {
       return { outcome: 'refused', reason: 'unknown-entry' };
+    }
+    if (target.state === 'parked' && target.reason === 'forge-refused') {
+      const liftedRead = readMergeQueueEntryRecord({
+        ...target,
+        state: 'queued',
+        reason: null,
+        notBeforeIso: null,
+        attempt: 0,
+        revision: target.revision + 1,
+      });
+      if (!liftedRead.ok) {
+        return { outcome: 'refused', reason: 'invalid-entry' };
+      }
+      const liftedEntries = entries.map((entry, index) => (index === targetIndex ? liftedRead.record : entry));
+      return { outcome: 'retried', entries: liftedEntries, record: liftedRead.record };
     }
     if (target.state !== 'dropped') {
       return { outcome: 'refused', reason: 'not-dropped' };

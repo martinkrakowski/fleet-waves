@@ -22,6 +22,7 @@ import { signOffPassesOldQualityFindings } from '../../../domain/old-quality-fin
 import { snapshotPlainDataRecord } from '../../../domain/plain-record-reads.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import type { CiFailureDetailsPort, ReadHeadCiFailureDetailsRequest } from '../../ports/out/CiFailureDetailsPort.out-port.js';
+import type { CiStatePort } from '../../ports/out/CiStatePort.out-port.js';
 import type { AdvanceStepContext } from './step-context.js';
 import { conductedRunnerOf } from './conducted-host.js';
 
@@ -97,7 +98,7 @@ export async function premergeCarryFactsOf(
       return NO_PREMERGE_CARRY;
     }
     const lanePaths = await laneChangedPathsOf(ctx, latest, laneHead);
-    const ci = await ciOf(ctx, pr.headSha, record.prNumber);
+    const ci = await readCarryCi(ctx.deps, pr.headSha, record.prNumber);
     const result = qualifyBaseMergeCarry({
       attemptId: latest.id,
       reviewedHeadSha: laneHead,
@@ -125,34 +126,48 @@ export async function premergeCarryFactsOf(
   }
 }
 
-type CarryCi = 'passed' | 'failed' | 'pending' | 'unknown' | 'quality-unreadable';
+/** The CI verdict for a carry read. */
+export type CarryCi = 'passed' | 'failed' | 'pending' | 'unknown' | 'quality-unreadable';
 
-async function ciOf(ctx: AdvanceStepContext, headSha: string, prNumber: number | null): Promise<CarryCi> {
+/** Ports needed to read carry CI with the shared rule. */
+export interface CarryQualityPorts {
+  readonly ciFailureDetails?: Pick<CiFailureDetailsPort, 'readHeadCiFailureDetails'>;
+  readonly readCiRule?: () => Promise<ReadHeadCiFailureDetailsRequest['attestation']> | ReadHeadCiFailureDetailsRequest['attestation'];
+  readonly attestAllowOldQualityFindings?: unknown;
+}
+
+/**
+ * Reads the CI state and failure details for a carry decision, applying the shared
+ * `signOffPassesOldQualityFindings` rule. Keeps every catch the original logic had.
+ * @param ports - The ports needed for the read. `ciState` is optional; when absent the
+ *   state is treated as `unknown`. `ciFailureDetails`, `readCiRule`, and
+ *   `attestAllowOldQualityFindings` come from `CarryQualityPorts`.
+ * @param headSha - The full 40-hex commit SHA to read CI for.
+ * @param prNumber - The pull request number; when null the failure details are not read.
+ * @returns The carry CI verdict.
+ */
+export async function readCarryCi(
+  ports: CarryQualityPorts & { readonly ciState?: Pick<CiStatePort, 'readHeadCiState'> },
+  headSha: string,
+  prNumber: number | null,
+): Promise<CarryCi> {
   let state: Exclude<CarryCi, 'quality-unreadable'>;
   try {
-    const read = await ctx.deps.ciState?.readHeadCiState({ headSha });
+    const read = await ports.ciState?.readHeadCiState({ headSha });
     state = read !== undefined && read.headSha === headSha ? read.state : 'unknown';
   } catch {
     return 'unknown';
   }
-  return state === 'failed' ? await failedCiOf(ctx, headSha, prNumber) : state;
-}
-
-/**
- * What a failed CI read means for the carry. That read counts every red check, also while others still run, so the
- * failure details decide. A red check that is required, or is no quality check, is `failed` at once. A red quality
- * check that is not required is `pending` until every check ended; then the head passes only by the rule of the owner
- * attestation (`signOffPassesOldQualityFindings`) and is `failed` otherwise. An answer that cannot be read, or a check
- * of the CI rule that is not shown to have passed, is `quality-unreadable`, a wait with an end. Unwired: `failed`.
- */
-async function failedCiOf(ctx: AdvanceStepContext, headSha: string, prNumber: number | null): Promise<CarryCi> {
-  const port = ctx.deps.ciFailureDetails;
-  if (port === undefined || prNumber === null) {
+  if (state !== 'failed') {
+    return state;
+  }
+  const failurePort = ports.ciFailureDetails;
+  if (failurePort === undefined || prNumber === null) {
     return 'failed';
   }
   try {
-    const attestation = await ctx.deps.readCiRule?.();
-    const details = await port.readHeadCiFailureDetails({
+    const attestation = await ports.readCiRule?.();
+    const details = await failurePort.readHeadCiFailureDetails({
       headSha,
       pullRequestNumber: prNumber,
       ...(attestation === undefined ? {} : { attestation }),
@@ -167,9 +182,11 @@ async function failedCiOf(ctx: AdvanceStepContext, headSha: string, prNumber: nu
       return 'pending';
     }
     if (details.failureClass === 'unknown') {
-      return await unclassifiedCiOf(port, headSha, attestation);
+      const red = await failurePort.readHeadCiFailureDetails({ headSha, forFixRound: true, ...(attestation === undefined ? {} : { attestation }) });
+      const readable = red.headSha === headSha && (red.issues.length > 0 || (red.failedChecks ?? []).length > 0);
+      return readable ? 'failed' : 'quality-unreadable';
     }
-    const setting = ctx.deps.attestAllowOldQualityFindings;
+    const setting = ports.attestAllowOldQualityFindings;
     if (signOffPassesOldQualityFindings(setting, details, headSha)) {
       return 'passed';
     }
@@ -178,18 +195,6 @@ async function failedCiOf(ctx: AdvanceStepContext, headSha: string, prNumber: nu
   } catch {
     return 'quality-unreadable';
   }
-}
-
-/** An `unknown` class is an unreadable answer, or red checks beside one that is neither passed nor failed: this read tells. */
-async function unclassifiedCiOf(
-  port: CiFailureDetailsPort,
-  headSha: string,
-  attestation: ReadHeadCiFailureDetailsRequest['attestation'],
-): Promise<CarryCi> {
-  // With the rule the answer is only for the asked head, as in the first read.
-  const red = await port.readHeadCiFailureDetails({ headSha, forFixRound: true, ...(attestation === undefined ? {} : { attestation }) });
-  const readable = red.headSha === headSha && (red.issues.length > 0 || (red.failedChecks ?? []).length > 0);
-  return readable ? 'failed' : 'quality-unreadable';
 }
 
 /**

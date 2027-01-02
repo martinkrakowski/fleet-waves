@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -37,12 +37,14 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   return { ...actual, open, lstat };
 });
 
+import { initialOwnerAlertPlanState, planOwnerAlerts, type OwnerAlertSignals } from '@fleet/operator-coordination';
 import type {
   ConductorHaltPort,
   ConductorHaltState,
   ConductorPassTraceListResult,
   ConductorPassTracePort,
   ConductorPassTraceRecord,
+  ShellTrainStopPort,
 } from '@fleet/work-execution';
 
 import { readOwnerAlertLivenessSignals } from '../alerts-liveness.js';
@@ -564,5 +566,109 @@ describe('readOwnerAlertLivenessSignals', () => {
     });
     expect(fifoSignals.unreadableSources).toContain('agy-activity');
     expect(fifoSignals.agyLastActivityAtIso).toBeUndefined();
+  });
+});
+
+describe('the stop mark of the train', () => {
+  const MARK = 'platform 2 2026-12-29T12:00:00.000Z\n';
+  const OLD_ANSWER = 'platform 1 2026-12-28T12:00:00.000Z\n';
+  const LIFTED = 'shell 3 2026-12-29T13:00:00.000Z\n';
+  const OLD_TICK = '2026-12-29T13:00:00.000Z';
+  const QUIET = ['The merge train has been quiet for an hour.'];
+
+  /** A train folder with its last tick, and the mark and the answer when given. */
+  function trainDir(files: { tick?: string; mark?: string; answer?: string }): string {
+    const dir = makeStateDir();
+    if (files.tick !== undefined) writeFileSync(join(dir, 'status.json'), JSON.stringify({ at: files.tick }));
+    if (files.mark !== undefined) writeFileSync(join(dir, 'merge-owner'), files.mark);
+    if (files.answer !== undefined) writeFileSync(join(dir, 'merge-owner.ack'), files.answer);
+    return dir;
+  }
+
+  function readTrain(trainStateDir: string, trainStop?: Pick<ShellTrainStopPort, 'read'>): Promise<OwnerAlertSignals> {
+    return readOwnerAlertLivenessSignals({
+      stateDir: trainStateDir,
+      nowIso: NOW,
+      trainStateDir,
+      passTrace: fakePassTrace({ outcome: 'listed', traces: [validTraceRow(PASS_ISO)] }),
+      halt: fakeHalt(CLEAR),
+      ...(trainStop === undefined ? {} : { trainStop }),
+    });
+  }
+
+  /** What the owner hears about these signals at the first tick. */
+  function told(signals: OwnerAlertSignals): string[] {
+    const state = { ...initialOwnerAlertPlanState(), lastMorningLineDate: '2026-12-29' };
+    return planOwnerAlerts(signals, { enabled: true }, state, NOW).messages.map(({ text }) => text);
+  }
+
+  const watched = (at: string) => ({ conductorLastFinishedPassAtIso: PASS_ISO, trainLastTickAtIso: at });
+  const STOPPED = { conductorLastFinishedPassAtIso: PASS_ISO, trainStoppedOnPurpose: true };
+
+  it('reads the train as today without a stop mark', async () => {
+    const running = { read: async () => ({ status: 'running' as const, revision: null }) };
+    for (const dir of [trainDir({ tick: OLD_TICK }), trainDir({ tick: OLD_TICK, mark: LIFTED, answer: MARK })]) {
+      const signals = await readTrain(dir);
+      expect(signals).toStrictEqual(watched(OLD_TICK));
+      expect(signals).toStrictEqual(await readTrain(dir, running));
+      expect(told(signals)).toEqual(QUIET);
+    }
+  });
+
+  it('keeps watching a train that has not answered the stop', async () => {
+    for (const answer of [undefined, OLD_ANSWER]) {
+      const signals = await readTrain(trainDir({ tick: OLD_TICK, mark: MARK, answer }));
+      expect(signals).toStrictEqual(watched(OLD_TICK));
+      expect(told(signals)).toEqual(QUIET);
+    }
+  });
+
+  it('reports no quiet train once the stop is answered', async () => {
+    for (const tick of [TICK_ISO, OLD_TICK, undefined]) {
+      const signals = await readTrain(trainDir({ tick, mark: MARK, answer: MARK }));
+      expect(signals).toStrictEqual(STOPPED);
+      expect(told(signals)).toEqual([]);
+    }
+  });
+
+  it('watches the train again after the stop is lifted', async () => {
+    const dir = trainDir({ tick: OLD_TICK, mark: MARK, answer: MARK });
+    expect(await readTrain(dir)).toStrictEqual(STOPPED);
+
+    writeFileSync(join(dir, 'merge-owner'), LIFTED);
+    const lifted = await readTrain(dir);
+    expect(lifted).toStrictEqual(watched(OLD_TICK));
+    expect(told(lifted)).toEqual(QUIET);
+  });
+
+  it('names a damaged stop mark as unreadable', async () => {
+    const throwing = {
+      read: async () => {
+        throw new Error('no answer');
+      },
+    };
+    const damaged = { ...watched(OLD_TICK), unreadableSources: ['train-stop'] };
+    for (const signals of [
+      await readTrain(trainDir({ tick: OLD_TICK, mark: '', answer: '' })),
+      await readTrain(trainDir({ tick: OLD_TICK, mark: 'stop\n', answer: 'stop\n' })),
+      await readTrain(trainDir({ tick: OLD_TICK, mark: MARK, answer: 'stop\n' })),
+      await readTrain(trainDir({ tick: OLD_TICK }), throwing),
+    ]) {
+      expect(signals).toStrictEqual(damaged);
+      expect(told(signals)).toEqual(QUIET);
+    }
+    const missing = await readTrain(join(makeStateDir(), 'missing'));
+    expect(missing.unreadableSources).toEqual(['train-status', 'train-stop']);
+  });
+
+  it('finds the mark in a folder named by a link or by a relative path', async () => {
+    const plain = trainDir({ tick: TICK_ISO });
+    const stopped = trainDir({ tick: TICK_ISO, mark: MARK, answer: MARK });
+    for (const [dir, expected] of [[plain, watched(TICK_ISO)], [stopped, STOPPED]] as const) {
+      const link = join(makeStateDir(), 'train');
+      symlinkSync(dir, link);
+      expect(await readTrain(link)).toStrictEqual(expected);
+      expect(await readTrain(relative(process.cwd(), dir))).toStrictEqual(expected);
+    }
   });
 });

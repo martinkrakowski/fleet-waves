@@ -63,6 +63,7 @@ import type { DaemonStatusPort } from '../ports/out/DaemonStatusPort.out-port.js
 import type { KillallTrainPausePort } from '../ports/out/KillallTrainPausePort.out-port.js';
 import type { MergePolicyPort } from '../ports/out/MergePolicyPort.out-port.js';
 import type { MergeQueueRepositoryPort } from '../ports/out/MergeQueueRepositoryPort.out-port.js';
+import type { ShellTrainStopPort } from '../ports/out/ShellTrainStopPort.out-port.js';
 
 export interface ManageCutoverDependencies {
   readonly cutoverRepo: CutoverRecordRepositoryPort;
@@ -119,6 +120,13 @@ export interface ManageCutoverDependencies {
    * Never the cutover journal; a missing journal is a refusal, never a pass.
    */
   readonly shadowParkJournal?: CutoverJournalPort;
+  /**
+   * Optional: the shell train's stop mark. Present, the switch
+   * writes the mark and records `switched` only once the shell has answered
+   * at the revision the new record has; absent, the switch behaves as before
+   * and sets the kill-all train pause.
+   */
+  readonly shellStop?: ShellTrainStopPort;
 }
 
 const MAX_REQUEST_KEYS = 8;
@@ -1382,10 +1390,17 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
       return refuse('revision-conflict');
     }
 
-    const paused = await this.guarded(deadlineIso, () => this.deps.trainPause.set({ paused: true, nowIso: normalizedNowIso }));
-    if (paused.kind === 'deadline') return unknown('deadline-exceeded');
-    if (paused.kind === 'threw' || paused.value.outcome === 'refused') return unknown('train-pause-write-failed');
-    const trainPauseSetByCutover = switchOwnsTrainPause(paused.value.outcome, plan);
+    const { shellStop } = this.deps;
+    let trainPauseSetByCutover = false;
+    if (shellStop === undefined) {
+      const paused = await this.guarded(deadlineIso, () => this.deps.trainPause.set({ paused: true, nowIso: normalizedNowIso }));
+      if (paused.kind === 'deadline') return unknown('deadline-exceeded');
+      if (paused.kind === 'threw' || paused.value.outcome === 'refused') return unknown('train-pause-write-failed');
+      trainPauseSetByCutover = switchOwnsTrainPause(paused.value.outcome, plan);
+    } else {
+      const stopped = await this.stopShell(shellStop, expectedRevision + 1, normalizedNowIso, deadlineIso);
+      if (stopped !== null) return stopped;
+    }
 
     const nextRecord: CutoverRecord = {
       schemaVersion: 1,
@@ -1399,6 +1414,37 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
       trainPauseSetByCutover,
     };
     return this.swapCutoverRecord(expectedRevision, nextRecord, deadlineIso);
+  }
+
+  /**
+   * Asks the shell train to stop at the revision the switched record
+   * will have and passes only once the shell has answered that exact mark.
+   */
+  private async stopShell(
+    shellStop: ShellTrainStopPort,
+    revision: number,
+    nowIso: string,
+    deadlineIso: string | undefined,
+  ): Promise<ManageCutoverResult | null> {
+    const requested = await this.guarded(deadlineIso, () => shellStop.requestStop({ revision, nowIso }));
+    if (requested.kind === 'deadline') return unknown('deadline-exceeded');
+    if (requested.kind === 'threw') return unknown('shell-stop-write-failed');
+    if (requested.value.outcome === 'refused') {
+      return requested.value.reason === 'newer-stop'
+        ? refuse('revision-conflict')
+        : unknown('shell-stop-write-failed');
+    }
+    const read = await this.guarded(deadlineIso, () => shellStop.read());
+    if (read.kind === 'deadline') return unknown('deadline-exceeded');
+    if (read.kind === 'threw') return unknown('shell-stop-unreadable');
+    const status = read.value;
+    if (status.status === 'stopped' && status.revision === revision) {
+      return null;
+    }
+    if (status.status === 'stopped' || status.status === 'stopping') {
+      return refuse('shell-not-stopped');
+    }
+    return unknown('shell-stop-unreadable');
   }
 
   /** The compare-and-set every switch or retire ends with, mapped to the move's refusals. */
