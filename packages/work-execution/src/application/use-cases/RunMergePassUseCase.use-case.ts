@@ -1558,7 +1558,8 @@ export class RunMergePassUseCase implements RunMergePassPort {
     Partial<Pick<MergeStepFacts, 'headObservedAtIso'>>
   > {
     const evidence = this.deps.conductedCarry;
-    const listForRun = this.deps.journal.listForRun;
+    const journal = this.deps.journal;
+    const listForRun = journal.listForRun;
     if (
       evidence === undefined ||
       entry.runId === null ||
@@ -1585,7 +1586,12 @@ export class RunMergePassUseCase implements RunMergePassPort {
     }
     this.ensureBudget(request); // D-DT9: guard before the evidence reads
     const gathered = await gatherConductedPremergeCarry(
-      { ...evidence, journal: { listForRun }, isProxy: this.deps.isProxy, nowIso: this.deps.nowIso },
+      {
+        ...evidence,
+        journal: { listForRun: (runId: string) => listForRun.call(journal, runId) },
+        isProxy: this.deps.isProxy,
+        nowIso: this.deps.nowIso,
+      },
       { entry, repoRecords, mirrorDigest: request.repoDigest, deadlineIso: request.deadlineIso },
     );
     return {

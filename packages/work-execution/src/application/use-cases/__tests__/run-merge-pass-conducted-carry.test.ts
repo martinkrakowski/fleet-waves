@@ -16,6 +16,9 @@ import type { MergeRepoPolicy } from '../../../domain/merge-queue-decider.js';
 import type { MergeQueueEntryRecord } from '../../../domain/merge-queue-records.js';
 import { buildReadyEntry, buildSupersession } from '../../../domain/merge-pass-transitions.js';
 import { laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
+import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
+import type { FenceToken } from '../../../domain/fence-token.js';
+import type { LaneRunJournalAppendResult } from '../../ports/out/LaneRunJournalPort.out-port.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { MergeQueueRepositoryAdapter, mergeQueueRepositoryDigest } from '../../../infrastructure/adapters/MergeQueueRepositoryAdapter.adapter.js';
 
@@ -58,6 +61,31 @@ function defaultEvidence(request: EvidenceRequest): ReceiptCarryEvidenceResult {
   return unknownEvidence();
 }
 
+/**
+ * Mirrors the real journal adapter's `this`-dependent `listForRun` while
+ * omitting `listAll`, so the pass reads the journal directly instead of through
+ * its scoped snapshot wrapper. A detached `listForRun` throws here as it does
+ * on the real adapter.
+ */
+class ThisDependentJournal {
+  private readonly inner = new LaneRunJournalAdapter();
+  async append(
+    entry: LaneRunJournalEntryRecord,
+    fence?: FenceToken,
+  ): Promise<LaneRunJournalAppendResult> {
+    return this.inner.append(entry, fence);
+  }
+  listForKey(key: string): Promise<readonly LaneRunJournalEntryRecord[]> {
+    return this.inner.listForKey(key);
+  }
+  listForKeyPrefix(prefix: string): Promise<readonly LaneRunJournalEntryRecord[]> {
+    return this.inner.listForKeyPrefix(prefix);
+  }
+  listForRun(runId: string): Promise<readonly LaneRunJournalEntryRecord[]> {
+    return this.inner.listForRun(runId);
+  }
+}
+
 interface RigOptions {
   readonly tier?: 0 | 1 | 2; readonly policy?: Record<string, unknown>; readonly noConductedCarry?: boolean;
   readonly evidence?: (request: EvidenceRequest) => ReceiptCarryEvidenceResult;
@@ -68,7 +96,7 @@ interface RigOptions {
 
 function rig(options: RigOptions = {}) {
   const queue = new MergeQueueRepositoryAdapter();
-  const journal = new LaneRunJournalAdapter();
+  const journal = new ThisDependentJournal();
   const clock = { ms: BASE_MS };
   let ordinal = 1;
   const mintId = (): string => ulid(ordinal++);
@@ -333,6 +361,7 @@ describe('RunMergePassUseCase conducted carry', () => {
     await lastLook.seed();
     expect((await lastLook.pass()).entries[0]).toMatchObject({ decision: 'no-action', reasonCode: 'merge-owner-changed' });
     expect(lastLook.cutoverCalls.length).toBe(2);
+    expect(lastLook.evidenceCalls.length).toBeGreaterThan(0);
     expect(lastLook.postStatusCalls()).toBe(0);
 
     for (const kind of ['adopted-live', 'adoption-unreadable'] as const) {
@@ -346,6 +375,7 @@ describe('RunMergePassUseCase conducted carry', () => {
       });
       await r.seed();
       expect((await r.pass()).entries[0]).toMatchObject({ decision: 'live-deferred', reasonCode: kind });
+      expect(r.evidenceCalls.length).toBeGreaterThan(0);
       expect(r.postStatusCalls()).toBe(0);
       expect(r.writes).toHaveLength(0);
     }
@@ -360,13 +390,28 @@ describe('RunMergePassUseCase conducted carry', () => {
       updateIntentAtIso: minutesAgo(1),
     });
     await r.seed();
+    const beforeFailingPass = r.evidenceCalls.length;
     expect((await r.pass()).entries[0]?.reasonCode).toBe('premerge-carry-unknown');
+    const afterFailingPass = r.evidenceCalls.length;
+    expect(afterFailingPass).toBeGreaterThan(beforeFailingPass);
     expect(r.postStatusCalls()).toBe(0);
+
+    // The same rig recovers once the evidence port answers, so the unknown above came from the failure.
+    r.a.evidence = defaultEvidence;
+    expect((await r.pass()).entries[0]).toMatchObject({ decision: 'recorded', reasonCode: 'post-status' });
+    expect(r.evidenceCalls.length).toBeGreaterThan(afterFailingPass);
+    expect(r.postStatusCalls()).toBe(1);
   });
 
   it('gathers nothing under a shadow policy or without the dependency', async () => {
+    const control = rig();
+    await control.seed();
+    expect((await control.pass()).entries[0]).toMatchObject({ decision: 'recorded', reasonCode: 'post-status' });
+    expect(control.evidenceCalls.length).toBeGreaterThan(0);
+    expect(control.postStatusCalls()).toBe(1);
+
     for (const variant of ['shadow', 'unbound'] as const) {
-      const r = rig({ policy: { shadow: true }, noConductedCarry: variant === 'unbound' });
+      const r = rig({ policy: { shadow: variant === 'shadow' }, noConductedCarry: variant === 'unbound' });
       await r.seed();
       expect((await r.pass()).entries[0]?.reasonCode).toBe('premerge-carry-unknown');
       expect(r.evidenceCalls).toHaveLength(0);
