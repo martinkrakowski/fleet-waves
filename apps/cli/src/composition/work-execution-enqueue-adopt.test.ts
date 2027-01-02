@@ -58,7 +58,7 @@ function command(overrides: Partial<MergeQueueEnqueueCommand> = {}): MergeQueueE
   };
 }
 
-function composedEnqueue(stateDir?: string) {
+function composedExecution(stateDir?: string) {
   const input = {
     stateDir,
     evidence: {},
@@ -68,7 +68,11 @@ function composedEnqueue(stateDir?: string) {
     readJsonRecord: (() => ({})) as typeof readJsonRecord,
     executorForHostName: () => ({ ok: false, reason: 'unconfigured' }),
   } as unknown as ComposeExecutionInput;
-  return composeExecution(input).execution.enqueueMerge;
+  return composeExecution(input).execution;
+}
+
+function composedEnqueue(stateDir?: string) {
+  return composedExecution(stateDir).enqueueMerge;
 }
 
 async function writeAdoption(stateDir: string, slug: string, text: string): Promise<void> {
@@ -159,5 +163,51 @@ describe('composed enqueue live-adoption guard', () => {
     }))).resolves.toMatchObject({ outcome: 'supersedes' });
 
     await expect(composedEnqueue().enqueue(command())).resolves.toMatchObject({ outcome: 'created' });
+  });
+
+  it('the composed import leaves out what the composed enqueue refuses, without any landAdoption setting', async () => {
+    const otherPr = 8;
+    const otherHead = 'b'.repeat(40);
+    const rows: readonly [string, string | null, 'would-import' | 'adopted-live' | 'adoption-unreadable', boolean][] = [
+      ['no file', null, 'would-import', false],
+      ['shadow', recordText(SLUG, { mode: 'shadow' }), 'would-import', false],
+      ['live', recordText(SLUG, { mode: 'live' }), 'adopted-live', true],
+      ['text that is no JSON', '{not json', 'adoption-unreadable', true],
+    ];
+    for (const [label, text, disposition, refused] of rows) {
+      const importDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-import-adopt-'));
+      const enqueueDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-enqueue-adopt-'));
+      try {
+        await fs.writeFile(
+          path.join(importDir, 'queue'),
+          `${PR} ${HEAD} main\n${otherPr} ${otherHead} main\n`,
+          'utf8',
+        );
+        if (text !== null) {
+          await writeAdoption(importDir, SLUG, text);
+          await writeAdoption(enqueueDir, SLUG, text);
+        }
+
+        const dry = await composedExecution(importDir).importTrainState.importTrainState({
+          repository: REPOSITORY,
+          stateDir: importDir,
+          apply: false,
+        });
+        expect(dry, label).toMatchObject({
+          outcome: 'dry-run',
+          wouldImport: disposition === 'would-import' ? 2 : 1,
+        });
+        expect(dry.outcome === 'dry-run' ? dry.keys : [], label).toEqual([
+          { pullRequest: PR, headOid: HEAD, base: 'main', source: 'queue', disposition },
+          { pullRequest: otherPr, headOid: otherHead, base: 'main', source: 'queue', disposition: 'would-import' },
+        ]);
+
+        const enqueued = await composedEnqueue(enqueueDir).enqueue(command());
+        expect(enqueued.outcome === 'refused', label).toBe(refused);
+      } finally {
+        await fs.rm(importDir, { recursive: true, force: true });
+        await fs.rm(enqueueDir, { recursive: true, force: true });
+      }
+    }
   });
 });

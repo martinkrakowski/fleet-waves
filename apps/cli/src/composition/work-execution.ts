@@ -897,6 +897,12 @@ export function composeExecution(input: ComposeExecutionInput) {
   const landAdoptions = enqueueDurable
     ? new LandAdoptionFileRepositoryAdapter({ stateDir, readOnly: true, isProxy: types.isProxy })
     : new LandAdoptionFileRepositoryAdapter({ isProxy: types.isProxy });
+  // One guard shared by the enqueue and the import: the full SHA-256 of one
+  // `owner/repo` spelling, as `landRepositoryDigest` in conductor-land-ports.ts.
+  const adoptionsGuard = {
+    store: landAdoptions,
+    repositoryDigest: (spelling: string) => createHash('sha256').update(spelling).digest('hex'),
+  };
   const enqueueMerge = new EnqueueMergeUseCase({
     queue: mergeQueueRepository,
     // A merge calls no model, so a halt of new model work only does not stop it.
@@ -904,11 +910,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     killallHalt,
     killallTrainPause,
     isProxy: types.isProxy,
-    adoptions: {
-      store: landAdoptions,
-      // The full SHA-256 of one `owner/repo` spelling, as `landRepositoryDigest` in conductor-land-ports.ts.
-      repositoryDigest: (spelling) => createHash('sha256').update(spelling).digest('hex'),
-    },
+    adoptions: adoptionsGuard,
   });
   const listMergeQueue = new ListMergeQueueUseCase({ queue: mergeQueueRepository });
   const legacyTrainState = new LegacyTrainStateReadAdapter();
@@ -937,6 +939,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     authorization: actionAuthorization,
     journal: shadowIntakeJournal,
     computeDigest: sha256HexDigest,
+    adoptions: adoptionsGuard,
   });
 
   // WB4a: the lane-plan store — one adapter is both stores (in-memory when

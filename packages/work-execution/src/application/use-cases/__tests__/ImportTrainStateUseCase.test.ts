@@ -1,9 +1,13 @@
 // Lane CO5: import of the legacy shell merge-train state.
 import { describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 
+import { readAdoptionVerdict, type AdoptionsGuard } from '../EnqueueMergeUseCase.use-case.js';
+import type { LandAdoptionRecord } from '../../../domain/land-adoption.js';
+import type { LandAdoptionReadResult } from '../../ports/out/LandAdoptionRepositoryPort.out-port.js';
 import { MergeQueueRepositoryAdapter } from '../../../infrastructure/adapters/MergeQueueRepositoryAdapter.adapter.js';
 import { CutoverJournalAdapter } from '../../../infrastructure/adapters/CutoverJournalAdapter.adapter.js';
 import type {
@@ -32,10 +36,11 @@ const PARKED_B = `7 ${HEAD_B} flaky-tests 2 1000 main`;
 const PARKED_CHAIN = `9 ${'c'.repeat(40)} chain-conflict 2 1000 chain/example-1`;
 
 /** Successive ULID literals matching /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/. */
+const ULID_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 function createMintUlid(): () => string {
   let sequence = 0;
   return () => {
-    const suffix = String(sequence).padStart(2, '0');
+    const suffix = ULID_ALPHABET[Math.floor(sequence / 32) % 32]! + ULID_ALPHABET[sequence % 32]!;
     sequence += 1;
     return `01ARZ3NDEKTSV4RRFFAT69F9${suffix}`;
   };
@@ -85,7 +90,9 @@ function keyFor(
   pullRequest: number,
   headOid: string,
   base: string,
-  disposition: 'would-import' | 'already-queued' | 'not-importable-base' | 'legacy-in-progress',
+  disposition:
+    | 'would-import' | 'already-queued' | 'not-importable-base' | 'legacy-in-progress'
+    | 'adopted-live' | 'adoption-unreadable',
   source: 'queue' | 'parked' | 'inprogress' = 'queue',
 ): Record<string, unknown> {
   return { pullRequest, headOid, base, source, disposition };
@@ -100,6 +107,7 @@ function makeUseCase(
     readonly computeDigest?: (payload: string) => string;
     readonly nowIso?: () => string;
     readonly mintUlid?: () => string;
+    readonly adoptions?: AdoptionsGuard | null;
   } = {},
 ): ImportTrainStateUseCase {
   // An explicitly absent dependency (key present with `undefined`) means the
@@ -117,6 +125,7 @@ function makeUseCase(
     authorization: has('authorization') ? overrides.authorization : defaultAuthorization,
     journal: has('journal') ? overrides.journal : new CutoverJournalAdapter(),
     computeDigest: has('computeDigest') ? overrides.computeDigest : (() => GRANT_DIGEST),
+    adoptions: has('adoptions') ? overrides.adoptions : undefined,
     ...(has('nowIso') ? { nowIso: overrides.nowIso } : {}),
     ...(has('mintUlid') ? { mintUlid: overrides.mintUlid } : {}),
   });
@@ -1603,5 +1612,191 @@ describe('validateImportTrainStateRequest (GR1b)', () => {
       ok: false,
       reason: 'invalid-state-dir',
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Stored adoption guard, shared with EnqueueMergeUseCase.
+// ---------------------------------------------------------------------------
+
+const digestOf = (spelling: string): string => createHash('sha256').update(spelling).digest('hex');
+const ADOPT_DIGEST = digestOf('fleet/v2');
+const WAVES_ADOPT_DIGEST = digestOf('martinkrakowski/fleet-waves');
+const EARLIER_ADOPT_DIGEST = digestOf('martinkrakowski/fleet-v2');
+const APPLY_REQUEST = { repository: REPO, stateDir: '/tmp/legacy', apply: true, grantId: GRANT_ID, projectId: PROJECT_ID } as const;
+
+function adoptionAnswer(overrides: Record<string, unknown> = {}): LandAdoptionReadResult {
+  return {
+    status: 'ok',
+    record: {
+      schemaVersion: 1, repositoryDigest: ADOPT_DIGEST, pullRequest: 42, baseBranch: 'main', tier: 0,
+      reviewedHeadOid: HEAD_A, receiptDigest: null, receiptKind: null, receiptModelFamily: null,
+      reviewedPaths: ['src/a.ts'], ownerOk: [], adopter: 'orchestrator',
+      adoptedAtIso: '2026-12-12T11:00:00.000Z', status: 'adopted', ...overrides,
+    } as unknown as LandAdoptionRecord,
+  };
+}
+
+type AdoptionAnswer = LandAdoptionReadResult | Error;
+type AskedQuestion = { readonly repositoryDigest: string; readonly pullRequest: number };
+
+/** A guard stand-in answering by (digest, pullRequest), `missing` for everything else, and keeping its questions. */
+function fakeAdoptions(
+  answers: Readonly<Record<string, AdoptionAnswer>>,
+  options: { readonly digest?: (spelling: string) => string } = {},
+): AdoptionsGuard & { readonly questions: AskedQuestion[] } {
+  const questions: AskedQuestion[] = [];
+  return {
+    questions,
+    store: {
+      read: async (key) => {
+        questions.push({ repositoryDigest: key.repositoryDigest, pullRequest: key.pullRequest });
+        const answer = answers[`${key.repositoryDigest}:${key.pullRequest}`];
+        if (answer instanceof Error) throw answer;
+        return answer ?? { status: 'missing' };
+      },
+    },
+    repositoryDigest: options.digest ?? digestOf,
+  };
+}
+
+describe('ImportTrainStateUseCase live-adoption guard', () => {
+  it('leaves out a pull request adopted live, says so, and imports the others', async () => {
+    const queue = new MergeQueueRepositoryAdapter();
+    const reader = new FakeLegacyTrainStateReadPort(readState([MAIN_A, MAIN_B]));
+    const adoptions = fakeAdoptions({ [`${ADOPT_DIGEST}:42`]: adoptionAnswer({ mode: 'live' }) });
+    const useCase = makeUseCase(reader, queue, { adoptions });
+    const keys = [keyFor(42, HEAD_A, 'main', 'adopted-live'), keyFor(7, HEAD_B, 'main', 'would-import')];
+
+    const dry = await useCase.importTrainState({ repository: REPO, stateDir: '/tmp/legacy', apply: false });
+    expect(dry).toMatchObject({ outcome: 'dry-run', wouldImport: 1, keys });
+
+    const applied = await useCase.importTrainState(APPLY_REQUEST);
+    expect(applied).toMatchObject({ outcome: 'applied', imported: 1, refused: 1, alreadyQueued: 0, keys });
+    const entries = await queue.listMergeEntries({ repository: REPO, deadlineIso: futureDeadline() });
+    expect(entries.map((entry) => entry.pullRequest)).toEqual([7]);
+  });
+
+  it('leaves out a pull request whose adoption cannot be read with its own reason, and imports the others', async () => {
+    const cases: readonly [string, AdoptionAnswer][] = [
+      ['unreadable', { status: 'unreadable' }],
+      ['unknown-version', { status: 'unknown-version' }],
+      ['a mode of another text', adoptionAnswer({ mode: 'other' })],
+      ['a mode that is null', adoptionAnswer({ mode: null })],
+      ['a throwing read', new Error('read-boom')],
+    ];
+    for (const [label, answer] of cases) {
+      const queue = new MergeQueueRepositoryAdapter();
+      const reader = new FakeLegacyTrainStateReadPort(readState([MAIN_A, MAIN_B]));
+      const adoptions = fakeAdoptions({ [`${ADOPT_DIGEST}:42`]: answer });
+      const useCase = makeUseCase(reader, queue, { adoptions });
+
+      const result = await useCase.importTrainState(APPLY_REQUEST);
+      expect(result, label).toMatchObject({ outcome: 'applied', imported: 1, refused: 1,
+        keys: [keyFor(42, HEAD_A, 'main', 'adoption-unreadable'), keyFor(7, HEAD_B, 'main', 'would-import')] });
+      const entries = await queue.listMergeEntries({ repository: REPO, deadlineIso: futureDeadline() });
+      expect(entries.map((entry) => entry.pullRequest), label).toEqual([7]);
+    }
+
+    const queue = new MergeQueueRepositoryAdapter();
+    const reader = new FakeLegacyTrainStateReadPort(readState([MAIN_A, MAIN_B]));
+    const useCase = makeUseCase(reader, queue, { adoptions: fakeAdoptions({}, { digest: () => 'not-a-digest' }) });
+    const result = await useCase.importTrainState(APPLY_REQUEST);
+    expect(result).toMatchObject({ outcome: 'applied', imported: 0, refused: 2,
+      keys: [keyFor(42, HEAD_A, 'main', 'adoption-unreadable'), keyFor(7, HEAD_B, 'main', 'adoption-unreadable')] });
+    expect(await queue.listMergeEntries({ repository: REPO, deadlineIso: futureDeadline() })).toEqual([]);
+  });
+
+  it('imports a pull request with no adoption or one that is only observed', async () => {
+    const cases: readonly [string, AdoptionAnswer | undefined][] = [
+      ['missing', { status: 'missing' }],
+      ['a record without mode', adoptionAnswer()],
+      ['shadow', adoptionAnswer({ mode: 'shadow' })],
+      ['no answer', undefined],
+    ];
+    for (const [label, answer] of cases) {
+      const queue = new MergeQueueRepositoryAdapter();
+      const reader = new FakeLegacyTrainStateReadPort(readState([MAIN_A]));
+      const answers = answer === undefined ? {} : { [`${ADOPT_DIGEST}:42`]: answer };
+      const result = await makeUseCase(reader, queue, { adoptions: fakeAdoptions(answers) })
+        .importTrainState(APPLY_REQUEST);
+      expect(result, label).toMatchObject({ outcome: 'applied', imported: 1, refused: 0,
+        keys: [keyFor(42, HEAD_A, 'main', 'would-import')] });
+      const entries = await queue.listMergeEntries({ repository: REPO, deadlineIso: futureDeadline() });
+      expect(entries.map((entry) => entry.pullRequest), label).toEqual([42]);
+    }
+    // A constant-clear guard would pass the loop above; this control on the same
+    // guard answer shape proves the clear cases are not an identity function.
+    const live = fakeAdoptions({ [`${ADOPT_DIGEST}:42`]: adoptionAnswer({ mode: 'live' }) });
+    await expect(readAdoptionVerdict({ repository: REPO, pullRequest: 42 }, live)).resolves.toBe('adopted-live');
+  });
+
+  it('finds an adoption under the other name of the repository', async () => {
+    const queue = new MergeQueueRepositoryAdapter();
+    const reader = new FakeLegacyTrainStateReadPort(readState([MAIN_A, MAIN_B]));
+    const adoptions = fakeAdoptions({
+      [`${EARLIER_ADOPT_DIGEST}:42`]: adoptionAnswer({ repositoryDigest: EARLIER_ADOPT_DIGEST, mode: 'live' }),
+    });
+    const useCase = makeUseCase(reader, queue, { adoptions });
+
+    const result = await useCase.importTrainState({
+      ...APPLY_REQUEST, repository: { owner: 'martinkrakowski', repo: 'fleet-waves' },
+    });
+    expect(result).toMatchObject({ outcome: 'applied', imported: 1, refused: 1,
+      keys: [keyFor(42, HEAD_A, 'main', 'adopted-live'), keyFor(7, HEAD_B, 'main', 'would-import')] });
+    expect(adoptions.questions).toEqual([
+      { repositoryDigest: WAVES_ADOPT_DIGEST, pullRequest: 42 },
+      { repositoryDigest: EARLIER_ADOPT_DIGEST, pullRequest: 42 },
+      { repositoryDigest: WAVES_ADOPT_DIGEST, pullRequest: 7 },
+      { repositoryDigest: EARLIER_ADOPT_DIGEST, pullRequest: 7 },
+    ]);
+  });
+
+  it('journals nothing when every pull request is left out, and asks nothing for one that is not to import', async () => {
+    const queue = new MergeQueueRepositoryAdapter();
+    const reader = new FakeLegacyTrainStateReadPort(readState([MAIN_A, CHAIN_LINE]));
+    const journal = new FakeJournal();
+    const adoptions = fakeAdoptions({ [`${ADOPT_DIGEST}:42`]: adoptionAnswer({ mode: 'live' }) });
+    const useCase = makeUseCase(reader, queue, { adoptions, journal: journal as unknown as CutoverJournalPort });
+
+    const result = await useCase.importTrainState(APPLY_REQUEST);
+    expect(result).toMatchObject({ outcome: 'applied', imported: 0, refused: 1, keys: [
+      keyFor(42, HEAD_A, 'main', 'adopted-live'),
+      keyFor(9, 'c'.repeat(40), 'chain/example-1', 'not-importable-base'),
+    ] });
+    expect(journal.entries).toEqual([]);
+    expect(adoptions.questions).toEqual([{ repositoryDigest: ADOPT_DIGEST, pullRequest: 42 }]);
+    expect(await queue.listMergeEntries({ repository: REPO, deadlineIso: futureDeadline() })).toEqual([]);
+  });
+
+  it('readAdoptionVerdict gives the first non-clear answer under every spelling and never throws', async () => {
+    const target = { repository: { owner: 'martinkrakowski', repo: 'fleet-waves' }, pullRequest: 42 };
+    const both = [WAVES_ADOPT_DIGEST, EARLIER_ADOPT_DIGEST];
+    type Case = readonly [string, Record<string, AdoptionAnswer>, 'clear' | 'adopted-live' | 'adoption-unreadable', readonly string[]];
+    const cases: readonly Case[] = [
+      ['live on the second spelling', { [`${EARLIER_ADOPT_DIGEST}:42`]: adoptionAnswer({ mode: 'live' }) }, 'adopted-live', both],
+      ['unreadable on the second spelling', { [`${EARLIER_ADOPT_DIGEST}:42`]: { status: 'unreadable' } }, 'adoption-unreadable', both],
+      ['throw on the second spelling', { [`${EARLIER_ADOPT_DIGEST}:42`]: new Error('boom') }, 'adoption-unreadable', both],
+      [
+        'first non-clear wins',
+        {
+          [`${WAVES_ADOPT_DIGEST}:42`]: adoptionAnswer({ mode: 'live' }),
+          [`${EARLIER_ADOPT_DIGEST}:42`]: new Error('boom'),
+        },
+        'adopted-live',
+        [WAVES_ADOPT_DIGEST],
+      ],
+      ['all clear', {}, 'clear', both],
+    ];
+    for (const [label, answers, expected, asked] of cases) {
+      const adoptions = fakeAdoptions(answers);
+      await expect(readAdoptionVerdict(target, adoptions), label).resolves.toBe(expected);
+      expect(adoptions.questions.map((question) => question.repositoryDigest), label).toEqual(asked);
+    }
+    const throwingDigest: AdoptionsGuard = {
+      store: { read: async () => ({ status: 'missing' }) },
+      repositoryDigest: () => { throw new Error('digest-boom'); },
+    };
+    await expect(readAdoptionVerdict(target, throwingDigest)).resolves.toBe('adoption-unreadable');
   });
 });
