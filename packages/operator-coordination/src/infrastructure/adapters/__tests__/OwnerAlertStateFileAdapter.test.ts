@@ -14,6 +14,7 @@ import {
   OwnerAlertStateFileAdapter,
   type OwnerAlertStateFileAdapterOptions,
 } from '../OwnerAlertStateFileAdapter.adapter.js';
+import { LATER_OWNER_ALERT_TOPICS } from '../../../domain/owner-alert-plan.js';
 import { withFileLock } from '../file-store.js';
 
 const fresh = initialOwnerAlertStoreState();
@@ -85,15 +86,15 @@ describe('OwnerAlertStateFileAdapter', () => {
     expect(await restarted.read()).toEqual({ outcome: 'ok', revision: 1, state });
   });
 
-  it('reads a file without the credit-halted topic as one where it is not open', async () => {
+  it.each(LATER_OWNER_ALERT_TOPICS)('reads a file without the %s topic as one where it is not open', async (topic) => {
     const topics = { ...fresh.planState.topics } as Record<string, unknown>;
-    delete topics['credit-halted'];
+    delete topics[topic];
     await writeStoreBytes(dir, planEnvelope({ topics }));
 
     expect(await new OwnerAlertStateFileAdapter({ stateDir: dir }).read()).toEqual({ outcome: 'ok', revision: 1, state: fresh });
   });
 
-  it('writes the credit-halted topic only while it says something', async () => {
+  it.each(LATER_OWNER_ALERT_TOPICS)('writes the %s topic only while it says something', async (topic) => {
     const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir });
     const writtenTopics = async (): Promise<string[]> =>
       Object.keys(JSON.parse(await fs.readFile(storePath(dir), 'utf8')).state.planState.topics);
@@ -101,7 +102,7 @@ describe('OwnerAlertStateFileAdapter', () => {
       ...fresh,
       planState: {
         ...fresh.planState,
-        topics: { ...fresh.planState.topics, 'credit-halted': { ...fresh.planState.topics['credit-halted'], ...over } },
+        topics: { ...fresh.planState.topics, [topic]: { ...fresh.planState.topics[topic], ...over } },
       },
     });
 
@@ -115,12 +116,44 @@ describe('OwnerAlertStateFileAdapter', () => {
     for (const over of says) {
       expect(await adapter.save(revision, withHalt(over))).toEqual({ outcome: 'saved', revision: revision + 1 });
       revision += 1;
-      expect(await writtenTopics()).toContain('credit-halted');
+      expect(await writtenTopics()).toContain(topic);
       expect(await adapter.read()).toEqual({ outcome: 'ok', revision, state: withHalt(over) });
     }
     expect(await adapter.save(revision, withHalt({ unreadableStreak: 3 }))).toMatchObject({ outcome: 'saved' });
-    expect(await writtenTopics()).not.toContain('credit-halted');
-    expect(await writtenTopics()).toHaveLength(Object.keys(fresh.planState.topics).length - 1);
+    expect(await writtenTopics()).not.toContain(topic);
+    expect(await writtenTopics()).toHaveLength(Object.keys(fresh.planState.topics).length - LATER_OWNER_ALERT_TOPICS.length);
+  });
+
+  it('reads a file without the list of told holds as one where none was told', async () => {
+    const planState: Record<string, unknown> = { ...fresh.planState };
+    delete planState['toldHolds'];
+    await writeStoreBytes(dir, envelope({ state: { ...fresh, planState } }));
+
+    expect(await new OwnerAlertStateFileAdapter({ stateDir: dir }).read()).toEqual({ outcome: 'ok', revision: 1, state: fresh });
+  });
+
+  it('writes the list of told holds only while it names one', async () => {
+    const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir });
+    const writtenPlan = async () => JSON.parse(await fs.readFile(storePath(dir), 'utf8')).state.planState;
+    const told = { ...fresh, planState: { ...fresh.planState, toldHolds: ['00000000000000a1'] } };
+
+    expect(await adapter.save(0, told)).toEqual({ outcome: 'saved', revision: 1 });
+    expect((await writtenPlan()).toldHolds).toEqual(['00000000000000a1']);
+    expect(await adapter.read()).toEqual({ outcome: 'ok', revision: 1, state: told });
+
+    expect(await adapter.save(1, fresh)).toEqual({ outcome: 'saved', revision: 2 });
+    expect(await writtenPlan()).not.toHaveProperty('toldHolds');
+  });
+
+  it('refuses a list of told holds that is malformed or too long and stores the longest one', async () => {
+    const keys = Array.from({ length: 2_001 }, (_, number) => number.toString(16).padStart(16, '0'));
+    for (const toldHolds of [null, 'x', ['acme/app#1'], [7], keys]) {
+      await writeStoreBytes(dir, planEnvelope({ toldHolds }));
+      expect(await new OwnerAlertStateFileAdapter({ stateDir: dir }).read()).toEqual({ outcome: 'unreadable', reason: 'invalid-schema' });
+      await fs.rm(storePath(dir));
+    }
+    const longest = { ...fresh, planState: { ...fresh.planState, toldHolds: keys.slice(1) } };
+    expect(await new OwnerAlertStateFileAdapter({ stateDir: dir }).save(0, longest)).toEqual({ outcome: 'saved', revision: 1 });
   });
 
   it('refuses stale expectedRevision saves with conflict and preserves the newer state', async () => {
