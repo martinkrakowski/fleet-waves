@@ -195,7 +195,10 @@ describe.each(PARSERS)('%s, a closed block whose json breaks off behind a whole 
   });
 
   it('reads a PASS verdict that carries a blocker as fail, like a whole answer', () => {
-    expect(parse(block(head('PASS') + list(finding('blocker')))).result).toBe('fail');
+    const repaired = parse(block(head('PASS') + list(finding('blocker'))));
+    const whole = parse(block(answer('PASS', [finding('blocker')])));
+    expect(repaired.result).toBe('fail');
+    expect(repaired).toEqual(whole);
   });
 
   it.each(BROKEN_ENDS)('never reads an answer without a blocker or major that ends in %j', (end) => {
@@ -209,6 +212,11 @@ describe.each(PARSERS)('%s, a closed block whose json breaks off behind a whole 
   it('keeps an answer unread when its last finding is cut, at every length', () => {
     const first = head('FAIL') + list(finding('major'));
     const second = `,${list(finding('major', 'The second defect.'))}`;
+    // Lengths 0 (`""`) and 1 (`","`) are repairable ends behind the first whole
+    // major finding, so they read as fail; from `,{` on, every cut stays unread.
+    for (const end of ['', ',']) {
+      expect(parse(block(first + end)).result, JSON.stringify(end)).toBe('fail');
+    }
     for (let length = 2; length < second.length; length += 1) {
       expect(parse(block(first + second.slice(0, length))), String(length)).toEqual({ result: 'unknown', findings: [], unknownReason: CUT_OFF });
     }
@@ -217,6 +225,12 @@ describe.each(PARSERS)('%s, a closed block whose json breaks off behind a whole 
 
   it('keeps an answer unread when a repaired end would hide another fault', () => {
     const major = list(finding('major'));
+    // Positive control: a whole major finding behind a repairable broken end
+    // reads as fail, so the unknowns below come from the hidden faults.
+    expect(parse(block(`${head('FAIL')}${major}],"}`)), 'repairable end').toEqual({
+      result: 'fail',
+      findings: [expect.objectContaining({ severity: 'major' })],
+    });
     const broken = [
       `${head('FAIL')}${major}],"note":"x"`,
       `${head('FAIL')}${major}] and more text`,
@@ -234,6 +248,7 @@ describe.each(PARSERS)('%s, a closed block whose json breaks off behind a whole 
   });
 
   it('keeps a broken end unread when the block itself is not closed', () => {
+    expect(parse(block(head('FAIL') + TWO)).result).toBe('fail');
     expect(parse(damaged(head('FAIL') + TWO, ''))).toEqual(UNREAD);
   });
 });
