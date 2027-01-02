@@ -507,6 +507,8 @@ describe('the lines a commit message must not carry', () => {
     ['Generated with Claude', true],
     ['https://claude.ai/code/session_1', true],
     ['Session: https://claude.ai/code/session_1', true],
+    ['- Session: https://claude.ai/code/session_1', true],
+    ['--Session-Link: <https://claude.ai/code/session_1>', true],
     ['Implemented-By: agy model-1', false],
     ['Fleet-Attempt: attempt-3', false],
     ['Generated with the sync command.', false],
@@ -519,6 +521,17 @@ describe('the lines a commit message must not carry', () => {
     expect(await lane.advance()).toMatchObject(COLLECTED);
     expect(rawCommit(lane, lane.headOf())).toBe(removed ? rawCommit(lane, head).replace(line + '\n', '') : rawCommit(lane, head));
     expect(lane.headOf() === head).toBe(!removed);
+  }, 30_000);
+
+  it('are found beside a line of 200,000 hyphens, which is read in linear time and stays', async () => {
+    const lane = await setup();
+    const long = '-'.repeat(200_000);
+    // Too long for an argument of `git commit`, so the object is written from its text.
+    const raw = rawCommit(lane, commit(lane.worktree, 'third\n')) + `\n${long}\n${CO_AUTHOR}\n`;
+    const head = execFileSync('git', ['-C', lane.worktree, 'hash-object', '-t', 'commit', '-w', '--stdin'], { env: GIT_ENV, input: raw });
+    git(lane.worktree, 'update-ref', 'HEAD', head.toString().trim());
+    expect(await lane.advance()).toMatchObject(COLLECTED);
+    expect(rawCommit(lane, lane.headOf())).toBe(raw.replace(CO_AUTHOR + '\n', ''));
   }, 30_000);
 
   it('stay out of a commit of an earlier round, which is never written again', async () => {
