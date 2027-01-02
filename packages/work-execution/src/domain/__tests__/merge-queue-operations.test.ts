@@ -14,6 +14,7 @@ import {
   MERGE_QUEUE_ENTRY_VERSION,
   MERGE_QUEUE_ENTRY_V2_VERSION,
   MERGE_QUEUE_ORDER_CAP,
+  createUpdateSuccessorEntry,
   isMergeQueueEntryLive,
   orderMergeQueue,
   readMergeQueueEntryRecord,
@@ -331,6 +332,25 @@ describe('decideMergeEnqueue', () => {
       expectAllValid(decision.entries);
     }
   });
+
+  it('a successor carries who asked for it and never takes operator over from the entry it replaces', () => {
+    const liveOperator = makeEntry({ enqueuedBy: 'operator' });
+    const wanted = ['cli', 'conductor', 'adopt', 'operator'] as const;
+    const seen: string[] = [];
+    for (const enqueuedBy of wanted) {
+      const decision = decideMergeEnqueue([liveOperator], input({ headOid: HEAD_B, enqueuedBy, entryId: nextEntryId(), successorEntryId: nextEntryId() }));
+      expect(decision.outcome).toBe('supersedes');
+      if (decision.outcome !== 'supersedes') continue;
+      expect(decision.record.enqueuedBy).toBe(enqueuedBy);
+      expect(decision.record.supersedes).toBe(liveOperator.entryId);
+      expect(decision.entries.find((entry) => entry.entryId === liveOperator.entryId)?.enqueuedBy).toBe('operator');
+      expectAllValid(decision.entries);
+      seen.push(decision.record.enqueuedBy);
+    }
+    expect(seen).toEqual([...wanted]);
+    const update = createUpdateSuccessorEntry(liveOperator, { entryId: nextEntryId(), headOid: HEAD_B });
+    expect(update.ok && update.record.enqueuedBy).toBe('update');
+  });
 });
 
 describe('decideMergeDrop', () => {
@@ -420,7 +440,7 @@ describe('decideMergeRetry', () => {
       expect(decision.record.entryId).toBe(retryEntryId);
       expect(decision.record.state).toBe('queued');
       expect(decision.record.attempt).toBe(dropped.attempt + 1);
-      expect(decision.record.enqueuedBy).toBe('cli');
+      expect(decision.record.enqueuedBy).toBe('operator');
       expect(decision.record.supersedes).toBeNull();
       expect(decision.record.revision).toBe(1);
       expect(decision.record.headOid).toBe(dropped.headOid);
@@ -602,6 +622,19 @@ describe('decideMergeRetry', () => {
       expectAllValid(decision.entries);
     }
     expect(entries).toEqual(snapshot);
+  });
+
+  it('a lifted entry keeps who enqueued it', () => {
+    for (const enqueuedBy of ['conductor', 'cli', 'adopt', 'operator'] as const) {
+      const held = makeEntry({ state: 'parked', reason: 'forge-refused', enqueuedBy, runId: `run-${idOf(4)}`, revision: 3 });
+      const decision = decideMergeRetry([held], held.entryId, { entryId: nextEntryId(), enqueuedAtIso: RETRY_AT });
+      expect(decision.outcome).toBe('retried');
+      if (decision.outcome !== 'retried') continue;
+      expect(decision.record.entryId).toBe(held.entryId);
+      expect(decision.record.enqueuedBy).toBe(enqueuedBy);
+      expect(decision.record.revision).toBe(held.revision + 1);
+      expectAllValid(decision.entries);
+    }
   });
 
   it('lifts nothing but a held entry', () => {

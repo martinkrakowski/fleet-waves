@@ -27,6 +27,7 @@ import { parseBaseBranch } from '@fleet/work-execution';
 import { findMergeRepository } from '@fleet/installation';
 import { toDaemonRepositoryRefs } from './composition/daemon.js';
 import type { FleetCliRuntime } from './composition.js';
+import { newUlid } from './ulid.js';
 
 const REPOSITORY_SEGMENT_PATTERN = /^[A-Za-z0-9_.-]{1,100}$/;
 const HEAD40_PATTERN = /^[0-9a-f]{40}$/;
@@ -248,8 +249,10 @@ function skippedResult(reason: string): {
 }
 
 export const mergeCommands: Readonly<Record<string, CommandHandler>> = { enqueue: async (p, rt) => {
-    const nowIso = new Date().toISOString();
-    const deadlineIso = new Date(Date.now() + 60_000).toISOString();
+    // One reading of the clock: a second one could step back, and an id older than its enqueuedAtIso never counts.
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const deadlineIso = new Date(nowMs + 60_000).toISOString();
     const repository = repositoryFromPayload(p);
     if (repository === undefined) {
       throw new CliUsageError('merge enqueue requires --repository owner/repo');
@@ -277,15 +280,16 @@ export const mergeCommands: Readonly<Record<string, CommandHandler>> = { enqueue
       }
       tier = Number(tierRaw);
     }
+    // `operator` says that somebody ordered this entry: the import, a run and the merge pass never write it.
     return rt.execution.enqueueMerge.enqueue({
       repository,
       pullRequest,
       headOid: head,
       tier,
-      enqueuedBy: 'cli',
+      enqueuedBy: 'operator',
       runId: null,
-      entryId: rt.conductor.newUlid(),
-      successorEntryId: rt.conductor.newUlid(),
+      entryId: newUlid(nowMs),
+      successorEntryId: newUlid(nowMs),
       enqueuedAtIso: nowIso,
       deadlineIso,
     });
@@ -305,12 +309,14 @@ export const mergeCommands: Readonly<Record<string, CommandHandler>> = { enqueue
     return decision;
   },
   retry: async (p, rt) => {
-    const nowIso = new Date().toISOString();
-    const deadlineIso = new Date(Date.now() + 60_000).toISOString();
+    // One reading of the clock: a second one could step back, and an id older than its enqueuedAtIso never counts.
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const deadlineIso = new Date(nowMs + 60_000).toISOString();
     const entryId = requiredEntryId(p, 'retry');
     return rt.execution.mergeQueueRepository.retryMergeEntry({
       entryId,
-      retryEntryId: rt.conductor.newUlid(),
+      retryEntryId: newUlid(nowMs),
       enqueuedAtIso: nowIso,
       deadlineIso,
     });
