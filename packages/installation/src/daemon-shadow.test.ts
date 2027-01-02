@@ -8,7 +8,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { parseInstallation } from './parse.js';
-import type { FleetInstallationV2 } from './types.js';
+import { DAEMON_PROOF_PERIOD_MODES, type FleetInstallationV2 } from './types.js';
 import {
   DAEMON_KEYS,
   DAEMON_SHADOW_KEYS,
@@ -36,6 +36,7 @@ const BASE = {
 };
 
 const SHADOW = { legacyStateDir: '/srv/fleet/legacy-state' };
+const PROOF_PERIOD_ERROR = 'daemon.shadow.proofPeriod: must be off, record or require';
 
 function parseWithShadow(
   shadow: unknown,
@@ -224,6 +225,100 @@ describe('daemon.shadow (OD7a1)', () => {
     );
   });
 
+  it('keeps each written mode of the proof period', () => {
+    expect([...DAEMON_PROOF_PERIOD_MODES]).toEqual(['off', 'record', 'require']);
+    for (const proofPeriod of DAEMON_PROOF_PERIOD_MODES) {
+      for (const grantId of [undefined, 'grant-1'] as const) {
+        const shadow =
+          grantId === undefined
+            ? { ...SHADOW, proofPeriod }
+            : { ...SHADOW, grantId, proofPeriod };
+        const result = parseWithShadow(shadow);
+        expect(result.ok).toBe(true);
+        if (!result.ok) {
+          continue;
+        }
+        expect(result.installation.daemon?.shadow).toEqual(shadow);
+        const text = writeInstallationV2(result.installation);
+        expect(JSON.parse(text)).toEqual({ ...BASE, daemon: { ...BASE.daemon, shadow } });
+        expect(parseInstallation(JSON.parse(text))).toEqual({
+          ok: true,
+          installation: result.installation,
+        });
+      }
+    }
+  });
+
+  it('adds no proof period that was not written', () => {
+    for (const shadow of [SHADOW, { ...SHADOW, grantId: 'grant-1' }]) {
+      const result = parseWithShadow(shadow);
+      expect(result.ok).toBe(true);
+      if (!result.ok) {
+        continue;
+      }
+      expect(result.installation.daemon?.shadow).toEqual(shadow);
+      expect(Object.hasOwn(result.installation.daemon?.shadow ?? {}, 'proofPeriod')).toBe(false);
+      const text = writeInstallationV2(result.installation);
+      expect(JSON.parse(text)).toEqual({ ...BASE, daemon: { ...BASE.daemon, shadow } });
+      expect(parseInstallation(JSON.parse(text))).toEqual({
+        ok: true,
+        installation: result.installation,
+      });
+    }
+  });
+
+  it('refuses another proof period without repeating it', () => {
+    const invalid: readonly unknown[] = [
+      'on',
+      'Record',
+      '',
+      ' record',
+      1,
+      true,
+      null,
+      [],
+      ['record'],
+      { length: 1, 0: 'record' },
+      '__proto__',
+      'constructor',
+      'prototype',
+    ];
+    for (const proofPeriod of invalid) {
+      const result = parseWithShadow({ ...SHADOW, proofPeriod });
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors).toEqual([PROOF_PERIOD_ERROR]);
+      }
+    }
+  });
+
+  it('refuses a proof period without the folder it belongs to', () => {
+    for (const proofPeriod of DAEMON_PROOF_PERIOD_MODES) {
+      const result = parseWithShadow({ proofPeriod });
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors).toEqual(['daemon.shadow.legacyStateDir: required']);
+      }
+    }
+  });
+
+  it('never runs a getter for the proof period', () => {
+    let runs = 0;
+    const shadow = Object.defineProperty({ ...SHADOW }, 'proofPeriod', {
+      enumerable: true,
+      get: (): string => {
+        runs += 1;
+        return 'record';
+      },
+    });
+    const result = parseWithShadow(shadow);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors).toEqual([PROOF_PERIOD_ERROR]);
+    }
+    expect(runs).toBe(0);
+  });
+
   it('keeps the key lists in sync with the types', () => {
     expect([...DAEMON_KEYS]).toEqual([
       'nodePath',
@@ -233,6 +328,6 @@ describe('daemon.shadow (OD7a1)', () => {
       'installationFile',
       'shadow',
     ]);
-    expect([...DAEMON_SHADOW_KEYS]).toEqual(['legacyStateDir', 'grantId']);
+    expect([...DAEMON_SHADOW_KEYS]).toEqual(['legacyStateDir', 'grantId', 'proofPeriod']);
   });
 });

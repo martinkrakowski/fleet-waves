@@ -62,6 +62,10 @@ import type {
   ReadCommitChangesResult,
   ReadFileFirstLineRequest,
   ReadFileFirstLineResult,
+  ReadRepositoryVisibilityRequest,
+  ReadRepositoryVisibilityResult,
+  ListDocumentedPackagesRequest,
+  ListDocumentedPackagesResult,
   ListPullRequestFileSizesRequest,
   ListPullRequestFileSizesResult,
   PullRequestFileSize,
@@ -2021,6 +2025,18 @@ function screenChangedFiles(files: readonly unknown[], changedFiles: number): Re
 const COMMIT_CHANGES_JQ =
   '{mergeBaseSha: .merge_base_commit.sha, files: [.files[] | {path: .filename, status: .status, previousPath: .previous_filename}]}';
 
+const REPOSITORY_VISIBILITY_JQ = '{visibility: .visibility}';
+
+/** The tree of one commit: the forge's tree read takes the id of a tree, never the id of a commit. */
+const COMMIT_TREE_JQ = '{treeSha: .tree.sha}';
+
+/** Only blobs of package/app documentation: a README.md or a file under docs/. */
+const DOCUMENTED_PACKAGES_JQ =
+  '{truncated: .truncated, paths: [.tree[] | select(.type == "blob" and (.path | test("^(packages|apps)/[^/]+/(README\\\\.md|docs/.+)$"))) | .path]}';
+
+/** The same paths the tree filter asks for, checked again on the answer. */
+const DOCUMENTED_PATH = /^(?:packages|apps)\/[^/]+\/(?:README\.md|docs\/.+)$/;
+
 /**
  * One entry of the tree of one commit. The contents call of the forge follows a link and does not say so, and its
  * 404 is the same for a missing file and a missing repository; this answer tells all of them apart.
@@ -2094,6 +2110,47 @@ export function parseCommitChanges(stdout: string): ReadCommitChangesResult {
     return mergeRuleUnavailable('unreadable-answer');
   }
   return { outcome: 'found', mergeBaseSha, files, listMayBeCut: files.length >= MAX_COMMIT_CHANGED_FILES };
+}
+
+/** Pure parse of one repository visibility answer: `internal` counts as private, any other word is unreadable. */
+export function parseRepositoryVisibility(stdout: string): ReadRepositoryVisibilityResult {
+  const visibility = readExactPlainRecord(parseJsonText(stdout), ['visibility'])?.visibility;
+  if (visibility === 'public' || visibility === 'private') {
+    return { outcome: 'found', visibility };
+  }
+  if (visibility === 'internal') {
+    return { outcome: 'found', visibility: 'private' };
+  }
+  return mergeRuleUnavailable('unreadable-answer');
+}
+
+/** Pure parse of one commit answer: the id of the tree the commit names, or `null` when it names none. */
+export function parseCommitTreeSha(stdout: string): string | null {
+  const treeSha = readExactPlainRecord(parseJsonText(stdout), ['treeSha'])?.treeSha;
+  return typeof treeSha === 'string' && HEX_40.test(treeSha) ? treeSha : null;
+}
+
+/** Pure parse of one commit tree answer: a cut tree or one unusable path makes the whole answer unavailable. */
+export function parseDocumentedPackages(stdout: string): ListDocumentedPackagesResult {
+  const root = readExactPlainRecord(parseJsonText(stdout), ['truncated', 'paths']);
+  if (root === null) {
+    return mergeRuleUnavailable('unreadable-answer');
+  }
+  if (root.truncated === true) {
+    return mergeRuleUnavailable('too-large');
+  }
+  if (root.truncated !== false || !Array.isArray(root.paths)) {
+    return mergeRuleUnavailable('unreadable-answer');
+  }
+  const packages = new Set<string>();
+  for (const value of root.paths) {
+    const path = unchangedRepoPath(value);
+    if (path === null || !DOCUMENTED_PATH.test(path)) {
+      return mergeRuleUnavailable('unreadable-answer');
+    }
+    packages.add(path.split('/').slice(0, 2).join('/'));
+  }
+  return { outcome: 'found', packages: [...packages].sort(compareCodeUnits) };
 }
 
 /** The first line of a text without its line end; `null` when it is too long or holds a character the forge could not decode. */
@@ -4160,6 +4217,62 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
     return saysFileIsMissing(read.stdout) ? { outcome: 'not-found' } : mergeRuleUnavailable(read.reason);
   }
 
+  /** Whether the repository is public or private. */
+  async readRepositoryVisibility(request: ReadRepositoryVisibilityRequest): Promise<ReadRepositoryVisibilityResult> {
+    const record = readReviewFactRequest(request, [], ['repository', 'timeoutMs']);
+    if (record === null) {
+      return mergeRuleUnavailable('invalid-request');
+    }
+    const target = readReviewFactTarget(record, this.owner, this.repo);
+    if (target.kind === 'refused') {
+      return mergeRuleUnavailable(target.reason);
+    }
+    const { owner, repo } = target.repository;
+    const read = await this.readMergeRuleStdout(
+      ['api', `repos/${owner}/${repo}`, '--jq', REPOSITORY_VISIBILITY_JQ],
+      target.timeoutMs,
+      READ_MAX_STDOUT_BYTES,
+      'unreadable-answer',
+    );
+    return read.outcome === 'read' ? parseRepositoryVisibility(read.stdout) : mergeRuleUnavailable(read.reason);
+  }
+
+  /** The packages and apps with documentation at one commit, sorted by code units, each once. */
+  async listDocumentedPackages(request: ListDocumentedPackagesRequest): Promise<ListDocumentedPackagesResult> {
+    const record = readReviewFactRequest(request, ['atSha'], ['repository', 'timeoutMs']);
+    const atSha = record?.atSha;
+    if (record === null || typeof atSha !== 'string' || !HEX_40.test(atSha)) {
+      return mergeRuleUnavailable('invalid-request');
+    }
+    const target = readReviewFactTarget(record, this.owner, this.repo);
+    if (target.kind === 'refused') {
+      return mergeRuleUnavailable(target.reason);
+    }
+    const { owner, repo } = target.repository;
+    const deadlineMs = this.readDeadlineMs(target.timeoutMs);
+    // The forge's tree read takes the id of a tree, not the id of a commit: the commit names its tree first.
+    const commit = await this.readMergeRuleStdout(
+      ['api', `repos/${owner}/${repo}/git/commits/${atSha}`, '--jq', COMMIT_TREE_JQ],
+      deadlineMs - Date.now(),
+      READ_MAX_STDOUT_BYTES,
+      'unreadable-answer',
+    );
+    if (commit.outcome !== 'read') {
+      return mergeRuleUnavailable(commit.reason);
+    }
+    const treeSha = parseCommitTreeSha(commit.stdout);
+    if (treeSha === null) {
+      return mergeRuleUnavailable('unreadable-answer');
+    }
+    const tree = await this.readMergeRuleStdout(
+      ['api', `repos/${owner}/${repo}/git/trees/${treeSha}?recursive=1`, '--jq', DOCUMENTED_PACKAGES_JQ],
+      deadlineMs - Date.now(),
+      READ_MAX_STDOUT_BYTES,
+      'unreadable-answer',
+    );
+    return tree.outcome === 'read' ? parseDocumentedPackages(tree.stdout) : mergeRuleUnavailable(tree.reason);
+  }
+
   /** The number of changed files and lines of one pull request, and its head. */
   async readPullRequestSize(request: ReadPullRequestSizeRequest): Promise<ReadPullRequestSizeResult> {
     const record = readReviewFactRequest(request, ['pullRequestNumber'], ['repository', 'timeoutMs']);
@@ -4232,6 +4345,8 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
     args: readonly string[],
     timeoutMs: number | undefined,
     maxBytes: number = READ_MAX_STDOUT_BYTES,
+    /** For the visibility and documented-package reads a cut tree is `too-large`, so oversized text is unreadable. */
+    oversizeReason: MergeRuleReadUnavailableReason = 'too-large',
   ): Promise<
     | { readonly outcome: 'read'; readonly stdout: string }
     | { readonly outcome: 'unavailable'; readonly reason: MergeRuleReadUnavailableReason; readonly stdout: string }
@@ -4251,7 +4366,7 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
       return { ...mergeRuleUnavailable(exitCode === 0 ? 'unreadable-answer' : 'forge-failed'), stdout: '' };
     }
     if (Buffer.byteLength(stdout, 'utf8') > maxBytes) {
-      return { ...mergeRuleUnavailable(exitCode === 0 ? 'too-large' : 'forge-failed'), stdout: '' };
+      return { ...mergeRuleUnavailable(exitCode === 0 ? oversizeReason : 'forge-failed'), stdout: '' };
     }
     if (exitCode !== 0) {
       return { ...mergeRuleUnavailable('forge-failed'), stdout };

@@ -1401,6 +1401,10 @@ export type DecisionsSectionV2 =
   | JevDecisionsSection
   | AnswerFileDecisionsSection;
 
+/** The modes of `daemon.shadow.proofPeriod`. */
+export const DAEMON_PROOF_PERIOD_MODES = ['off', 'record', 'require'] as const;
+export type DaemonProofPeriodMode = (typeof DAEMON_PROOF_PERIOD_MODES)[number];
+
 /**
  * The optional v2 `daemon.shadow` section (OD7a1): the shadow intake's legacy
  * state directory plus the non-secret grant handle. `legacyStateDir` is
@@ -1410,6 +1414,11 @@ export type DecisionsSectionV2 =
 export interface DaemonShadowSection {
   readonly legacyStateDir: string;
   readonly grantId?: string;
+  /**
+   * `record` stores the counts of a day, `require` also lets the switch ask for
+   * the proof period, absent is off.
+   */
+  readonly proofPeriod?: DaemonProofPeriodMode;
 }
 
 /** The optional v2 `daemon` section: paths for the user-scope scheduler units. */

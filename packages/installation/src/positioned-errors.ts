@@ -229,6 +229,7 @@ const FIXED_RULES: ReadonlySet<string> = new Set([
   'must be an ssh alias',
   'must be base64 of exactly 32 bytes',
   'must be healthy or unhealthy',
+  'must be off, record or require',
   'must be one of ask-owner, hold',
   'must be one of collector, phoenix',
   'must be one of human-gate, auto-attest',
