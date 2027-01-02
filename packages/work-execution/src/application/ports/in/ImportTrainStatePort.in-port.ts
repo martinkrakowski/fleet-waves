@@ -64,13 +64,24 @@ export const IMPORT_KEYS_MAX = 500;
  * `already-queued`: `already-queued` means the entry is already live in
  * the FLEET queue, a different fact entirely. Nothing disposed
  * `legacy-in-progress` is ever enqueued, even under `apply: true`.
+ *
+ * `adopted-live` and `adoption-unreadable` report the stored adoption verdict
+ * for an entry that would otherwise be imported. Such a pull request is never
+ * enqueued, and an apply counts it in `refused`. An observed (`shadow`) or
+ * absent adoption is clear and does not hold the pull request out.
  */
 export interface ImportTrainStateKey {
   readonly pullRequest: number;
   readonly headOid: string;
   readonly base: string;
   readonly source: 'queue' | 'parked' | 'inprogress';
-  readonly disposition: 'would-import' | 'already-queued' | 'not-importable-base' | 'legacy-in-progress';
+  readonly disposition:
+    | 'would-import'
+    | 'already-queued'
+    | 'not-importable-base'
+    | 'legacy-in-progress'
+    | 'adopted-live'
+    | 'adoption-unreadable';
 }
 
 export interface ImportTrainStateReport {

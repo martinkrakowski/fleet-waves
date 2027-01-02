@@ -20,6 +20,7 @@ import type { LegacyTrainStateRead, LegacyTrainStateReadPort } from '../ports/ou
 import type { MergeQueueRepositoryPort } from '../ports/out/MergeQueueRepositoryPort.out-port.js';
 import type { ActionAuthorizationPort, AuthorizeShadowImportResult } from '../ports/out/ActionAuthorizationPort.out-port.js';
 import type { CutoverJournalAppendResult, CutoverJournalPort } from '../ports/out/CutoverJournalPort.out-port.js';
+import { readAdoptionVerdict, type AdoptionsGuard } from './EnqueueMergeUseCase.use-case.js';
 
 const REPOSITORY_SEGMENT_PATTERN = /^[A-Za-z0-9_.-]{1,100}$/;
 
@@ -92,6 +93,8 @@ export interface ImportTrainStateDependencies {
   readonly journal?: CutoverJournalPort;
   /** Hex digest of the grant handle journaled with each intent and result. */
   readonly computeDigest?: (payload: string) => string;
+  /** Optional stored-adoption guard, shared with EnqueueMergeUseCase; absent leaves the import unchanged. */
+  readonly adoptions?: AdoptionsGuard | null;
 }
 
 export type ImportTrainStateRequestValidation =
@@ -272,6 +275,7 @@ interface ClassifiedEntries {
   readonly allKeys: ImportTrainStateKey[];
   readonly alreadyQueued: number;
   readonly notImportableBase: number;
+  readonly adoptedRefused: number;
 }
 
 const pairKey = (entry: LegacyTrainQueueEntry): string => `${entry.pullRequest}:${entry.headOid}`;
@@ -306,7 +310,7 @@ export class ImportTrainStateUseCase implements ImportTrainStatePort {
     }
 
     if (plan.classified.candidates.length === 0) {
-      return { outcome: 'applied', imported: 0, refused: 0, ...plan.report };
+      return { outcome: 'applied', imported: 0, refused: plan.classified.adoptedRefused, ...plan.report };
     }
 
     return this.applyWithShadowJournal(request_, plan);
@@ -365,7 +369,7 @@ export class ImportTrainStateUseCase implements ImportTrainStatePort {
     const liveEntries = (
       await this.deps.queue.listMergeEntries({ repository: request.repository, deadlineIso })
     ).filter(isMergeQueueEntryLive);
-    const classified = this.classifyEntries(parsed.parsedBySource, liveEntries, request.repository);
+    const classified = await this.classifyEntries(parsed.parsedBySource, liveEntries, request.repository);
     return { ok: true, classified, report: this.buildReport(parsed, classified), deadlineIso };
   }
 
@@ -453,7 +457,7 @@ export class ImportTrainStateUseCase implements ImportTrainStatePort {
       return {
         outcome: 'applied',
         imported,
-        refused,
+        refused: refused + plan.classified.adoptedRefused,
         ...plan.report,
         alreadyQueued: plan.classified.alreadyQueued + appliedDuplicates,
       };
@@ -603,12 +607,17 @@ export class ImportTrainStateUseCase implements ImportTrainStatePort {
    * fleet-side entry. The (pullRequest, headOid) pair stays the identity
    * for everything else here (dedup, `already-queued`); only this hazard
    * check is scoped to the PR number alone.
+   *
+   * An entry that would be imported is then asked about through the shared
+   * stored-adoption verdict: `adopted-live` and `adoption-unreadable` keep it
+   * out of `candidates` and are counted in `adoptedRefused`, which an apply
+   * adds to `refused`.
    */
-  private classifyEntries(
+  private async classifyEntries(
     parsedBySource: ParsedBySource,
     liveEntries: readonly MergeQueueEntryRecord[],
     repository: ImportTrainStateRequest['repository'],
-  ): ClassifiedEntries {
+  ): Promise<ClassifiedEntries> {
     const inProgressPullRequests = new Set<number>();
     for (const line of parsedBySource.inprogress) {
       if (line.ok) {
@@ -618,6 +627,7 @@ export class ImportTrainStateUseCase implements ImportTrainStatePort {
 
     let notImportableBase = 0;
     let alreadyQueued = 0;
+    let adoptedRefused = 0;
     const candidates: LegacyTrainQueueEntry[] = [];
     const allKeys: ImportTrainStateKey[] = [];
     for (const { source, entry } of this.dedupeBySource(parsedBySource)) {
@@ -631,12 +641,21 @@ export class ImportTrainStateUseCase implements ImportTrainStatePort {
       } else if (inProgressPullRequests.has(entry.pullRequest)) {
         disposition = 'legacy-in-progress';
       } else {
-        disposition = 'would-import';
-        candidates.push(entry);
+        const adoptions = this.deps.adoptions;
+        const verdict = adoptions === undefined || adoptions === null
+          ? 'clear'
+          : await readAdoptionVerdict({ repository, pullRequest: entry.pullRequest }, adoptions);
+        if (verdict === 'clear') {
+          disposition = 'would-import';
+          candidates.push(entry);
+        } else {
+          disposition = verdict;
+          adoptedRefused += 1;
+        }
       }
       allKeys.push({ pullRequest: entry.pullRequest, headOid: entry.headOid, base: entry.base, source, disposition });
     }
-    return { candidates, allKeys, alreadyQueued, notImportableBase };
+    return { candidates, allKeys, alreadyQueued, notImportableBase, adoptedRefused };
   }
 
   private isAlreadyLive(

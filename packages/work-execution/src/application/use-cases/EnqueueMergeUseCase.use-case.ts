@@ -27,7 +27,10 @@ const REQUEST_LIMITS = Object.freeze({
   maxStringLength: 256,
 });
 
-type AdoptionsGuard = {
+/** The verdict of asking the adoption store about one pull request. */
+export type AdoptionVerdict = 'clear' | 'adopted-live' | 'adoption-unreadable';
+
+export type AdoptionsGuard = {
   readonly store: Pick<LandAdoptionRepositoryPort, 'read'>;
   readonly repositoryDigest: (spelling: string) => string;
 };
@@ -92,53 +95,50 @@ function asCommand(snapshot: PlainDataSnapshot): MergeQueueEnqueueCommand | null
   });
 }
 
-/** Whether one spelling's adoption answer allows another enqueuer. */
-function adoptionAllows(answer: unknown): boolean {
-  try {
-    const envelope = snapshotPlainDataRecord(answer);
-    if (envelope === null) return false;
-    const status = envelope['status'];
-    if (status === 'missing') return true;
-    if (status !== 'ok') return false;
-    // The repository adapter owns the stored record's single boundary decode.
-    const record = envelope['record'];
-    if (!isPlainRecord(record)) return false;
-    const mode = record['mode'];
-    return mode === undefined || mode === 'shadow';
-  } catch {
-    return false;
-  }
-}
-
 /**
- * A pull request adopted live is landed only by the adoption path. Every
- * accepted spelling of its repository is checked; a missing record, an absent
- * or `shadow` mode admits, and any unreadable, unknown-version or malformed
- * answer fails closed.
+ * Ask the adoption store under every accepted spelling of the target's
+ * repository and give the first verdict that is not `clear`. A missing record
+ * and an absent or `shadow` mode are clear; `live` is `adopted-live`; any other
+ * answer, a digest that is not 64 hex or a throw fails closed as
+ * `adoption-unreadable`. This function never throws.
  */
-async function isAdoptionBlocked(
-  copy: MergeQueueEnqueueCommand,
+export async function readAdoptionVerdict(
+  target: Pick<MergeQueueEnqueueCommand, 'repository' | 'pullRequest'>,
   adoptions: AdoptionsGuard,
-): Promise<boolean> {
-  if (copy.enqueuedBy === 'adopt') return false;
-  const slug = `${copy.repository.owner}/${copy.repository.repo}`;
+): Promise<AdoptionVerdict> {
+  const slug = `${target.repository.owner}/${target.repository.repo}`;
   for (const spelling of repositorySpellings(slug)) {
     let digest: string;
     try {
       digest = adoptions.repositoryDigest(spelling);
     } catch {
-      return true;
+      return 'adoption-unreadable';
     }
-    if (typeof digest !== 'string' || !HEX_DIGEST.test(digest)) return true;
+    if (typeof digest !== 'string' || !HEX_DIGEST.test(digest)) return 'adoption-unreadable';
     let answer: unknown;
     try {
-      answer = await adoptions.store.read({ repositoryDigest: digest, pullRequest: copy.pullRequest });
+      answer = await adoptions.store.read({ repositoryDigest: digest, pullRequest: target.pullRequest });
     } catch {
-      return true;
+      return 'adoption-unreadable';
     }
-    if (!adoptionAllows(answer)) return true;
+    try {
+      const envelope = snapshotPlainDataRecord(answer);
+      if (envelope === null) return 'adoption-unreadable';
+      const status = envelope['status'];
+      if (status === 'missing') continue;
+      if (status !== 'ok') return 'adoption-unreadable';
+      // The repository adapter owns the stored record's single boundary decode.
+      const record = envelope['record'];
+      if (!isPlainRecord(record)) return 'adoption-unreadable';
+      const mode = record['mode'];
+      if (mode === undefined || mode === 'shadow') continue;
+      if (mode === 'live') return 'adopted-live';
+      return 'adoption-unreadable';
+    } catch {
+      return 'adoption-unreadable';
+    }
   }
-  return false;
+  return 'clear';
 }
 
 /** Enqueue one pull request head; validates the request envelope before delegating. */
@@ -183,7 +183,8 @@ export class EnqueueMergeUseCase implements EnqueueMergePort {
     }
     if (
       this.deps.adoptions !== undefined && this.deps.adoptions !== null &&
-      await isAdoptionBlocked(copy, this.deps.adoptions)
+      copy.enqueuedBy !== 'adopt' &&
+      (await readAdoptionVerdict(copy, this.deps.adoptions)) !== 'clear'
     ) {
       return { outcome: 'refused', reason: 'adopted-live' };
     }
