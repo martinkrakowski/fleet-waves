@@ -31,6 +31,9 @@ import type {
   MergeForgeCreateBranchRequest,
   MergeForgeDeleteBranchRequest,
   MergeForgeMergeMainIntoBranchRequest,
+  RestartCancelledChecksReason,
+  RestartCancelledChecksRequest,
+  RestartCancelledChecksResult,
 } from '../../application/ports/out/MergeForgeActionPort.out-port.js';
 import type {
   ForgeReadPort,
@@ -39,6 +42,8 @@ import type {
   ReadPullRequestResult,
 } from '../../application/ports/out/ForgeReadPort.out-port.js';
 import { containsSecretShape } from '@fleet/shared';
+import { readBoundedDenseArray } from '../../domain/plain-record-reads.js';
+import { restartCancelledChecks } from './restart-cancelled-checks.js';
 import type { ForgeRefusalKind } from '../../domain/coordination-keys.js';
 import { matchLaneRunBaseBranch, parseBaseBranch } from '../../domain/base-branch.js';
 import type { PullRequestBaseMatch } from '../../domain/base-branch.js';
@@ -1776,6 +1781,38 @@ export class ForgeActionAdapter implements ForgeActionPort, MergeForgeActionPort
       return { outcome: 'refused', reason: 'merge into the chain branch was refused', refusalKind };
     }
     return { outcome: 'ambiguous', reason: 'gh api merge-main-into-branch failed with an unrecognised answer' };
+  }
+
+  /** Request, identity and per-call budget only; reads, choice and writes live in restart-cancelled-checks.ts. Never throws. */
+  async restartCancelledChecks(rawRequest: RestartCancelledChecksRequest): Promise<RestartCancelledChecksResult> {
+    const unavailable = (reason: RestartCancelledChecksReason): RestartCancelledChecksResult => ({ outcome: 'unavailable', reason });
+    const deadlineIso = ownData(rawRequest, 'deadlineIso');
+    const repository = ownData(rawRequest, 'repository');
+    const headSha = ownData(rawRequest, 'headSha');
+    const rawNames = readBoundedDenseArray(ownData(rawRequest, 'checkNames'), 20);
+    if (typeof deadlineIso !== 'string' || !Number.isFinite(Date.parse(deadlineIso)) || !this.isValidRepositoryRef(repository) ||
+        typeof headSha !== 'string' || !HEX_40_PATTERN.test(headSha) || rawNames === null || rawNames.length === 0) {
+      return unavailable('invalid-request');
+    }
+    const checkNames: string[] = [];
+    for (const name of rawNames.array) {
+      if (typeof name !== 'string' || name.length < 1 || [...name].length > 200) return unavailable('invalid-request');
+      checkNames.push(name);
+    }
+    const configDir = this.mergeConfigDir();
+    const runGh = this.delegate?.runGh;
+    if (configDir === null || runGh === undefined) return unavailable('no-identity');
+    const deadlineMs = Date.parse(deadlineIso);
+    return restartCancelledChecks(
+      { repository: { owner: repository.owner, repo: repository.repo }, headSha, checkNames, deadlineIso },
+      {
+        call: async (args) => {
+          const budget = this.budgetCallTimeoutMs(deadlineIso);
+          return budget.ok ? runGh(args, configDir, budget.timeoutMs) : null;
+        },
+        deadlinePassed: () => Date.parse(this.nowIso()) >= deadlineMs,
+      },
+    );
   }
 
   async readMergeBranchHead(request: MergeBranchHeadRequest): Promise<MergeBranchHeadResult> {
