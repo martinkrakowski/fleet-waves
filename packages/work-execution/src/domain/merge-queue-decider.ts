@@ -173,7 +173,7 @@ export type MergeStepWaitReason =
   | 'threads-unknown' | 'not-queue-head' | 'already-merged' | 'pr-unknown'
   | 'checks-unknown' | 'updates-unknown' | 'premerge-carry-unknown' | 'ruleset-unknown' | 'disjointness-unknown'
   | 'merge-state-unknown' | 'merge-state-blocked' | 'macos-unknown' | 'head-reread-unknown'
-  | 'unverified-head' | 'facts-inconsistent' | 'base-unobserved' | 'base-mismatch';
+  | 'unverified-head' | 'facts-inconsistent' | 'base-unobserved' | 'base-mismatch' | 'forge-refused';
 
 export type MergeStepDecision =
   | {
@@ -304,6 +304,47 @@ function parkOrDrop(
     notBeforeIso,
     nextAttempt: entry.attempt + 1,
   };
+}
+
+/** The number of tries of an entry after which it waits for an operator. */
+export const MERGE_FORGE_TRY_LIMIT = 6;
+
+/** Added to the entry's attempt to work out the pause, so that the first one is 8 minutes. */
+export const MERGE_FORGE_BACKOFF_STEP = 4;
+
+/**
+ * What follows a merge that the forge did not do: a growing pause, a drop for a
+ * conflict, or a park that waits for an operator. An unparsable time or an
+ * unrecognized follow-up holds the entry too.
+ */
+export function decideAfterForgeAction(
+  entry: MergeQueueEntryRecord,
+  followUp: 'again' | 'conflict' | 'hold',
+  nowIso: string,
+): Extract<MergeStepDecision, { kind: 'park' | 'drop' }> {
+  const hold: Extract<MergeStepDecision, { kind: 'park' | 'drop' }> = {
+    kind: 'park',
+    reason: 'forge-refused',
+    detail: null,
+    backoff: false,
+    notBeforeIso: null,
+    nextAttempt: entry.attempt,
+  };
+  if (followUp === 'conflict') {
+    return { kind: 'drop', reason: 'conflict', detail: null };
+  }
+  if (followUp !== 'again') {
+    return hold;
+  }
+  const nextAttempt = entry.attempt + 1;
+  if (nextAttempt >= MERGE_FORGE_TRY_LIMIT) {
+    return hold;
+  }
+  const notBeforeIso = computeMergeBackoffIso(nowIso, entry.attempt + MERGE_FORGE_BACKOFF_STEP);
+  if (notBeforeIso === null) {
+    return hold;
+  }
+  return { kind: 'park', reason: 'forge-error', detail: null, backoff: true, notBeforeIso, nextAttempt };
 }
 
 interface ActInput {
@@ -603,9 +644,9 @@ function decideLifecycleGuards(facts: MergeStepFacts): MergeStepDecision | null 
 }
 
 /**
- * Terminal PR facts win over the backoff park, so an externally merged or
- * closed pull request never waits out its backoff before the reconciliation
- * can act on it.
+ * Terminal PR facts win over the backoff park and over an operator-held entry,
+ * so an externally merged or closed pull request never waits out its backoff
+ * before the reconciliation can act on it.
  */
 function decideGuards(entry: MergeQueueEntryRecord, facts: MergeStepFacts, nowIso: string): MergeStepDecision | null {
   const status = facts.pr.status;
@@ -614,6 +655,9 @@ function decideGuards(entry: MergeQueueEntryRecord, facts: MergeStepFacts, nowIs
   }
   if (status === 'closed') {
     return { kind: 'drop', reason: 'closed', detail: null };
+  }
+  if (entry.state === 'parked' && entry.reason === 'forge-refused') {
+    return waitDecision('forge-refused');
   }
   const notBeforeIso = entry.notBeforeIso;
   if (notBeforeIso !== null && Date.parse(nowIso) < Date.parse(notBeforeIso)) {
