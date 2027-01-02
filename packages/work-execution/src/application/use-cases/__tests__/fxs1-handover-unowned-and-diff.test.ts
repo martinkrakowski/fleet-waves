@@ -728,6 +728,13 @@ describe('fix handover after a failed review whose head the diff check refused t
     );
   });
 
+  it('keeps, in the order for a cut list, every kind of file the gate accepts beside the listed ones', async () => {
+    const { prose } = await prepare(refusedRun(many(11, 'docs/x.md outside-owned-paths')));
+    expect(prose).toContain(
+      'restore every other one from the base in the same way. A new or changed test beside a listed file or in its `__tests__` folder, anything under a listed folder, a generated index file and a file the brief asks for stay.\n',
+    );
+  });
+
   it('still hands over the finding when the stored gate results cannot be read', async () => {
     const { reasonCode, prose } = await prepare(refusedRun(THREE), { journalUnreadable: true });
     expect(reasonCode).toBe('prepared');

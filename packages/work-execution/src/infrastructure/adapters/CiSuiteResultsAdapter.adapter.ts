@@ -2,7 +2,9 @@
  * CiSuiteResultsAdapter: the whole test suites of one exact head, read from CI's required `gate`.
  *
  * The evidence is the newest `pull_request` run of `.github/workflows/gate.yml` for that head in this
- * repository. The suites pass only when that run is finished, its one job named exactly `gate` succeeded and
+ * repository: a run whose head repository is not named, or is not the one the run belongs to, is left out. The
+ * forge answers under an earlier name of the repository too, but names it by the current one in both places.
+ * The suites pass only when that run is finished, its one job named exactly `gate` succeeded and
  * every suite job did too. `gate` also succeeds when CI skipped the suites of a documents-only change; then the
  * files of the pull request are read here as well, and the suites are `not-applicable`, never passed. Suites
  * left out of any other change are `unavailable`.
@@ -11,7 +13,8 @@
  *
  * On a failed `gate` each failing job is counted against the suite it runs. The first attempt is run again
  * once, failed jobs only, when a job ended without a result or when every file the failing logs name is on
- * the gate flake list. Log text is bounded and screened as a local command's output is.
+ * the gate flake list. A suite with a job that ended without a result is never reported as passed. Log text is
+ * bounded and screened as a local command's output is.
  */
 
 import type { GhInvocationResult } from './ForgeActionAdapter.adapter.js';
@@ -121,7 +124,7 @@ function suiteJobsOf(jobs: readonly JobFact[]): 'succeeded' | 'skipped' | 'neith
 }
 
 /** The newest gate run of this head, `null` when there is none, `undefined` when the answer cannot be read. */
-function newestRunOf(text: string, headSha: string, repository: string): RunFact | null | undefined {
+function newestRunOf(text: string, headSha: string): RunFact | null | undefined {
   const runs = parseObject(text)?.workflow_runs;
   if (!Array.isArray(runs)) {
     return undefined;
@@ -131,8 +134,12 @@ function newestRunOf(text: string, headSha: string, repository: string): RunFact
     if (!isRecord(run) || !isId(run.id) || !isId(run.run_attempt)) {
       return undefined;
     }
+    if (run.head_sha !== headSha || run.event !== 'pull_request' || run.path !== WORKFLOW_PATH) {
+      continue;
+    }
     const from = isRecord(run.head_repository) ? run.head_repository.full_name : undefined;
-    if (run.head_sha !== headSha || run.event !== 'pull_request' || run.path !== WORKFLOW_PATH || from !== repository) {
+    const own = isRecord(run.repository) ? run.repository.full_name : undefined;
+    if (typeof from !== 'string' || from !== own) {
       continue;
     }
     if (newest === null || run.id > newest.id) {
@@ -241,7 +248,7 @@ export class CiSuiteResultsAdapter implements CiSuiteResultsPort {
       const text = await gh(
         `repos/${repository}/actions/workflows/gate.yml/runs?head_sha=${headSha}&event=pull_request&per_page=${PAGE_SIZE}`,
       );
-      return text === null ? undefined : newestRunOf(text, headSha, repository);
+      return text === null ? undefined : newestRunOf(text, headSha);
     };
 
     const run = await readRun();
@@ -288,8 +295,13 @@ export class CiSuiteResultsAdapter implements CiSuiteResultsPort {
       if (started !== null || (after !== null && after !== undefined && (after.attempt > 1 || !after.completed))) {
         return { outcome: 'pending', reason: `gate run ${run.id} is being run again` };
       }
+      if (after?.id !== run.id) {
+        return { outcome: 'pending', reason: `the state of gate run ${run.id} could not be read again` };
+      }
     }
-    if (failed.length === 0) {
+    // A suite whose job ended without a result is unknown, unless another of its jobs failed.
+    const failedSuites = new Set(failed.map(({ job }) => suiteIndexOf(suites, job.name)));
+    if (failed.length === 0 || notPassed.some((job) => !failedSuites.has(suiteIndexOf(suites, job.name)))) {
       return { outcome: 'unavailable', reason: `gate run ${run.id} ended without a test result` };
     }
     return { outcome: 'evaluated', results: suiteResults(suites, failed, run.id) };
@@ -323,16 +335,19 @@ export class CiSuiteResultsAdapter implements CiSuiteResultsPort {
   }
 }
 
-/** One result per suite asked for. A failure no asked suite explains counts against the first, so a red gate never reads as passed. */
+/** The asked suite a job counts against. One that no asked suite explains counts against the first, so a red gate never reads as passed. */
+function suiteIndexOf(suites: readonly (readonly string[])[], jobName: string): number {
+  return Math.max(0, suites.findIndex((argv) => argv[argv.length - 1] === suiteOfJob(jobName)));
+}
+
+/** One result per suite asked for. */
 function suiteResults(
   suites: readonly (readonly string[])[],
   failed: readonly FailedJob[],
   runId: number,
 ): readonly CiSuiteResult[] {
-  const indexOfJob = ({ job }: FailedJob): number =>
-    Math.max(0, suites.findIndex((argv) => argv[argv.length - 1] === suiteOfJob(job.name)));
   return suites.map((_, index) => {
-    const mine = failed.filter((entry) => indexOfJob(entry) === index);
+    const mine = failed.filter((entry) => suiteIndexOf(suites, entry.job.name) === index);
     if (mine.length === 0) {
       return { verdict: 'pass', detail: `its jobs succeeded in CI run ${runId}` };
     }
