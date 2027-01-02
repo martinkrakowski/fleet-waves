@@ -242,6 +242,24 @@ export type ReadPullRequestMergeResult =
   /** Something did not answer, refused or answered unreadably: nothing is known. */
   | { readonly outcome: 'unknown' };
 
+/** The request to read whether the branch conflicts with the forge's `main`, and where. */
+export interface ReadMainConflictRequest {
+  /** The project profile's clone on the reserved host (absolute, normalised). */
+  readonly clonePath: string;
+  /** The head to compare (40 lowercase hex). */
+  readonly headCommit: string;
+  /** Routes the executor to the reserved host. */
+  readonly recordedHost: AttemptRunnerRecord;
+  /** The project's repository address; the clone's `origin` URL must name it. */
+  readonly expectedRepository: string;
+}
+
+export type ReadMainConflictResult =
+  | { readonly outcome: 'none' }
+  | { readonly outcome: 'lists-only' }
+  | { readonly outcome: 'other' }
+  | { readonly outcome: 'unknown' };
+
 /**
  * BASE1b: the request to refresh one lane branch from `origin/main`: the lane's
  * own commits (`oldBaseCommit..headCommit`) are replayed onto the fetched tip of
@@ -867,6 +885,12 @@ export interface WorkspacePort {
    * index and no file changes, and nothing runs in the lane's folder.
    */
   readPullRequestMerge?(request: ReadPullRequestMergeRequest): Promise<ReadPullRequestMergeResult>;
+
+  /**
+   * Read whether the branch conflicts with the forge's `main`, and where. Writes no ref, no index and no file, and
+   * nothing runs in the lane's folder.
+   */
+  readMainConflict?(request: ReadMainConflictRequest): Promise<ReadMainConflictResult>;
 
   /**
    * BASE1b: replay the lane's commits onto the fetched tip of `origin/main`

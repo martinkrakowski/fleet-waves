@@ -23,6 +23,7 @@ import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-fact
 import { laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
 import { buildLaneRunStepKey } from '../../../domain/lane-run-keys.js';
 import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
+import type { SeatPlanSeat } from '../../../domain/value-objects/SeatPlan.vo.js';
 import type { SeatCatalogPort, SeatCatalogRead } from '../../ports/out/SeatCatalogPort.out-port.js';
 import type {
   PreviewSeatSelectionRequest,
@@ -1385,6 +1386,119 @@ describe('PreviewSeatSelectionUseCase', () => {
       await useCase.execute(previewRequest({ role: 'review', kind: 'pre-merge', workOrderId: WORK_ORDER_ID }));
       expectNoWrites(store);
       expect(snapshotOf(store)).toBe(before);
+    });
+  });
+
+  describe('the rest of a limited provider', () => {
+    type Seat = SeatPlanSeat & { readonly tool: string };
+    type Overrides = Partial<PreviewSeatSelectionDependencies>;
+    const ROLES = ['first-pass', 'fix'] as const;
+    const RULE_ON = { cooldownMinutes: 60, restRefusedSeats: true, restAccountLimitedSeats: true };
+    const RULE_ABSENT = { cooldownMinutes: 60 };
+    const FREE: Seat[] = [1, 2, 3].map((n) => ({ id: 'free-' + n, model: 'acme/model-' + n, tool: 'opencode' }));
+    const PAID: Seat = { id: 'paid', model: 'acme/model-paid', tool: 'opencode' };
+    const OTHER: Seat = { id: 'other', model: 'other/model-paid', tool: 'agy' };
+    const planOf = (seats: Seat[]) => ({ version: 1 as const, 'first-pass': seats, fix: seats, review: SEAT_PLAN.review });
+
+    function boundTo(seat: Seat, seatIndex: number, overrides: Partial<AttemptRecord>): AttemptRecord {
+      const seatSelection = { role: 'first-pass' as const, seatIndex, seatId: seat.id, model: seat.model, tool: seat.tool, variant: null, agent: null };
+      return attemptFixture({ id: 'attempt-' + seat.id, seatSelection, ...overrides });
+    }
+
+    /** Two free models were limited 50 and 10 minutes ago, in another lane. */
+    function limitedStore(...laneAttempts: AttemptRecord[]): Store {
+      const store = makeStore();
+      const limited = { workOrderId: 'wo-other', stopReason: 'rate-limited' as const };
+      store.attempts.push(
+        boundTo(FREE[0]!, 0, { ...limited, updatedAtIso: '2026-10-27T09:10:00.000Z' }),
+        boundTo(FREE[1]!, 1, { ...limited, updatedAtIso: '2026-10-27T09:50:00.000Z' }),
+        ...laneAttempts,
+      );
+      return store;
+    }
+
+    function preview(
+      store: Store,
+      seats: Seat[],
+      seatsPolicy: unknown,
+      overrides: Overrides = {},
+      input: Record<string, unknown> = {},
+    ): Promise<PreviewSeatSelectionResult> {
+      const catalogSeats = [...FREE.map((seat) => ({ ...seat, costClass: 'free' })), { ...PAID, costClass: 'paid' }, { ...OTHER, costClass: 'paid' }];
+      const deps = depsOf(store, {
+        catalog: {
+          seats: catalogSeats.map((seat) => ({ ...seat, health: 'healthy' })),
+          planAnswer: () => ({ plan: planOf(seats) }) as SeatPlanFromCatalogResult,
+        },
+        seatsPolicy,
+        profileRead: { readProjectProfile: async () => ({ projectId: PROJECT, status: 'active', allowFreeSeats: true }) as never },
+        ...overrides,
+      });
+      return new PreviewSeatSelectionUseCase(deps).execute(previewRequest(input));
+    }
+
+    it.each(ROLES)('the preview names the end for every free seat of a limited provider (%s)', async (role) => {
+      const result = await preview(limitedStore(), [...FREE, PAID], RULE_ON, {}, { role });
+      expect(result).toMatchObject({ outcome: 'selected', seat: { id: 'paid' } });
+      expect(result.skipped.map(({ id, reason, until }) => [id, reason, until])).toEqual([
+        ['free-1', 'cooling', '2026-10-27T10:10:00.000Z'],
+        ['free-2', 'cooling', '2026-10-27T10:50:00.000Z'],
+        ['free-3', 'cooling', '2026-10-27T10:10:00.000Z'],
+      ]);
+
+      const later = await preview(limitedStore(), [...FREE, PAID], RULE_ON, {}, { role, nowIso: '2026-10-27T10:10:00.000Z' });
+      expect(later.skipped.map((entry) => entry.id)).toEqual(['free-2']);
+    });
+
+    it.each(ROLES)('the preview shows only the refused seats while a setting is off (%s)', async (role) => {
+      const absent = await preview(limitedStore(), [...FREE, PAID], RULE_ABSENT, {}, { role });
+      expect(absent.skipped.map((entry) => entry.id)).toEqual(['free-1', 'free-2']);
+      for (const off of [{ restRefusedSeats: false }, { restAccountLimitedSeats: false }, { restAccountLimitedSeats: 'true' }]) {
+        expect(await preview(limitedStore(), [...FREE, PAID], { ...RULE_ON, ...off }, {}, { role })).toEqual(absent);
+      }
+      expect(await preview(limitedStore(), [...FREE, PAID], RULE_ON, {}, { role })).not.toEqual(absent);
+    });
+
+    // A guard: it also holds without the rule, and turns red when the rule may empty a role.
+    it.each(ROLES)('the preview keeps a seat when the limit would empty the role (%s)', async (role) => {
+      const kept = await preview(limitedStore(), FREE, RULE_ON, {}, { role });
+      expect(kept).toMatchObject({ outcome: 'selected', seat: { id: 'free-3' } });
+      expect(kept).toEqual(await preview(limitedStore(), FREE, RULE_ABSENT, {}, { role }));
+    });
+
+    const inLane = { workOrderId: WORK_ORDER_ID };
+    const laneOf = (last: Seat, stopReason: AttemptRecord['stopReason']): AttemptRecord =>
+      boundTo(last, 3, { stopReason, seatPlan: planOf([...FREE, last]), runner: null, updatedAtIso: '2026-10-27T07:00:00.000Z' });
+    const fallback: Seat = { ...OTHER, on: ['rate-limited'] };
+    const fullHost: Overrides = { hosts: [{ name: 'host-example', kind: 'agy', maxLanes: 1 }] };
+    const spent: Overrides = {
+      spendBudget: {
+        checkProvider: async ({ provider }: { provider: string }) =>
+          provider === 'other' ? { allowed: false, reason: 'budget-exhausted' } : { allowed: true },
+      } as never,
+    };
+    // Guards as above: in each case the only seat beside the free ones cannot be chosen.
+    it.each<[string, Seat, () => Store, Overrides, Record<string, unknown>]>([
+      ['made no progress in the lane', OTHER, () => limitedStore(laneOf(OTHER, 'no-commit')), {}, inLane],
+      ['runs a model refused in the lane', OTHER, () => limitedStore(laneOf(OTHER, 'rate-limited')), {}, inLane],
+      ['is busy', OTHER, () => {
+        const store = limitedStore();
+        store.reservations.push({ held: true, hostName: 'host-example' } as CapacityReservationRecord);
+        return store;
+      }, fullHost, {}],
+      ['has no budget left', OTHER, () => limitedStore(), spent, {}],
+      ['is a fallback that waits for its trigger', fallback, () => limitedStore(), {}, {}],
+    ])('the preview keeps the last free seat when the other seat %s', async (_why, last, storeOf, overrides, input) => {
+      const kept = await preview(storeOf(), [...FREE, last], RULE_ON, overrides, input);
+      expect(kept).toMatchObject({ outcome: 'selected', seat: { id: 'free-3' } });
+      expect(kept).toEqual(await preview(storeOf(), [...FREE, last], RULE_ABSENT, overrides, input));
+    });
+
+    it('without an attempt store the preview is refused only while the rest applies', async () => {
+      const unwired: Overrides = { attemptRepo: undefined };
+      const refused = { outcome: 'refused', reason: 'store-unreadable' };
+      expect(await preview(limitedStore(), [...FREE, PAID], RULE_ON, unwired)).toMatchObject(refused);
+      expect(await preview(limitedStore(), [...FREE, PAID], RULE_ABSENT, unwired)).toMatchObject({ outcome: 'selected' });
     });
   });
 });

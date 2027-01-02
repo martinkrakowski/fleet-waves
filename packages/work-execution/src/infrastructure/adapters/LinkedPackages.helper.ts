@@ -9,6 +9,8 @@ import type { CommandRunOptions } from '../../application/ports/out/CommandExecu
 
 const READ_TIMEOUT_MS = 60_000;
 const REMOVE_TIMEOUT_MS = 120_000;
+/** The removal ends itself on its host before the caller gives up, so a removal that was given up is over. */
+const REMOVE_HOST_LIMIT = ['timeout', '-k', '5', '100'] as const;
 
 /** How many folders down from the worktree the packages are looked for, and removed. */
 const DEPTH = 5;
@@ -29,11 +31,12 @@ function linkTargetsArgv(worktreePath: string): string[] {
   ];
 }
 
-/** Why the packages were not repaired and will not be by another try; a person has to look at the worktree. */
+/** Why the packages were not repaired. The same end at two gates in a row stops the run for a person. */
 export const PACKAGE_REFUSALS = {
   'odd-path': 'packages link out of the worktree, and its path is not its real path or not a checkout',
   'tracked-files': 'packages link out of the worktree, and git tracks files in node_modules',
   'not-removable': 'packages link out of the worktree, and node_modules could not be removed',
+  'no-answer': 'packages link out of the worktree, and their removal gave no answer in time',
   'links-again': 'packages link out of the worktree again after an install',
 } as const;
 export type PackageRefusal = keyof typeof PACKAGE_REFUSALS;
@@ -78,29 +81,29 @@ export async function readPackageLinks(
 
 /**
  * Removes the worktree's `node_modules` folders, never what a link leads to. `trackedFiles` lists what git tracks in
- * them: with any such file, or without a clear answer, nothing is removed. `unanswered` is a host that gave no answer
- * in time, so another try may succeed.
+ * them: with any such file, or without a clear answer, nothing is removed. `no-answer` may pass: the next gate tries once
+ * more, and only the same end there stops the run.
  */
 export async function removeLinkedPackages(
   host: HostRead,
   worktreePath: string,
   trackedFiles: (pathspecs: readonly string[]) => Promise<string | null>,
-): Promise<'removed' | 'unanswered' | PackageRefusal> {
+): Promise<'removed' | PackageRefusal> {
   try {
     const tracked = await trackedFiles([':(glob)**/node_modules', ':(glob)**/node_modules/**']);
     if (tracked === null) {
-      return 'unanswered';
+      return 'no-answer';
     }
     if (tracked !== '') {
       return 'tracked-files';
     }
-    const answer = await host(['sh', '-c', REMOVE_SCRIPT, 'fleet-remove-packages', worktreePath], {
+    const answer = await host([...REMOVE_HOST_LIMIT, 'sh', '-c', REMOVE_SCRIPT, 'fleet-remove-packages', worktreePath], {
       cwd: worktreePath,
       timeoutMs: REMOVE_TIMEOUT_MS,
     });
     const end = answer?.trim();
-    return end === 'removed' || end === 'odd-path' || end === 'not-removable' ? end : 'unanswered';
+    return end === 'removed' || end === 'odd-path' || end === 'not-removable' ? end : 'no-answer';
   } catch {
-    return 'unanswered';
+    return 'no-answer';
   }
 }

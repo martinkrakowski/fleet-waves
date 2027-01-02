@@ -18,6 +18,7 @@ import type {
   SeatTicketRecord,
   WorkOrderRecord,
 } from '../../../domain/execution-records.js';
+import type { StopReasonValue } from '../../../domain/value-objects/StopReason.vo.js';
 import type { SeatCatalogPort, SeatCatalogRead } from '../../ports/out/SeatCatalogPort.out-port.js';
 import type { SeatCatalogSeat, SeatPlanFromCatalogResult } from '../../../domain/seat-selection.js';
 import type {
@@ -547,4 +548,59 @@ describe('CommitSeatSelectionUseCase', () => {
     });
   });
 });
+
+  describe('the rest of a limited provider', () => {
+    type Seat = { id: string; model: string; tool: string; on?: StopReasonValue[] };
+    const RULE_ABSENT = { rotate: ['first-pass'], cooldownMinutes: 60, observationCooldownMinutes: 0 };
+    const RULE_ON = { ...RULE_ABSENT, restRefusedSeats: true, restAccountLimitedSeats: true };
+    const FREE: Seat[] = [1, 2, 3].map((n) => ({ id: 'free-' + n, model: 'acme/model-' + n, tool: 'opencode' }));
+    const PAID: Seat = { id: 'paid', model: 'acme/model-paid', tool: 'opencode' };
+    const planOf = (seats: Seat[]) => ({ version: 1 as const, 'first-pass': seats, fix: seats, review: SEAT_PLAN.review });
+
+    /** Two free models were limited 50 and 10 minutes ago, in another lane; `extra` are this lane's attempts. */
+    function commit(seats: Seat[], seatsPolicy: unknown, input: Record<string, unknown> = {}, extra: AttemptRecord[] = []) {
+      const limited = ['09:10', '09:50'].map((time, index) => {
+        const { id: seatId, model, tool } = FREE[index]!;
+        const seatSelection = { role: 'first-pass' as const, seatIndex: index, seatId, model, tool, variant: null, agent: null };
+        return refusalAttempt(seatId, index, { workOrderId: 'wo-other', seatSelection, updatedAtIso: '2026-10-27T' + time + ':00.000Z' });
+      });
+      const catalogSeats = [...FREE.map((seat) => ({ ...seat, costClass: 'free' })), { ...PAID, costClass: 'paid' }];
+      const deps = depsOf(makeStore({ attempts: [...limited, ...extra] }), {
+        catalog: {
+          seats: catalogSeats.map((seat) => ({ ...seat, health: 'healthy' })) as SeatCatalogSeat[],
+          planAnswer: () => ({ plan: planOf(seats) }) as SeatPlanFromCatalogResult,
+        },
+        seatsPolicy: seatsPolicy as SeatsPolicySnapshot,
+        profileRead: { readProjectProfile: async () => ({ projectId: PROJECT, status: 'active', allowFreeSeats: true }) as never },
+      });
+      return new CommitSeatSelectionUseCase(deps).commitSeatSelection(request(input) as never);
+    }
+
+    it('the committed seat is none of its free seats, and with a setting off as before', async () => {
+      const absent = await commit([...FREE, PAID], RULE_ABSENT);
+      expect(absent).toMatchObject({ outcome: 'selected', seat: { id: 'free-3' } });
+      for (const off of [{ restRefusedSeats: false }, { restAccountLimitedSeats: false }]) {
+        expect(await commit([...FREE, PAID], { ...RULE_ON, ...off })).toEqual(absent);
+      }
+      expect(await commit([...FREE, PAID], RULE_ON)).toMatchObject({ outcome: 'selected', seat: { id: 'paid' } });
+    });
+
+    it('a seat plan given with the request keeps a seat when the limit would empty it', async () => {
+      const kept = await commit([...FREE, PAID], RULE_ON, { seatPlan: planOf(FREE) });
+      expect(kept).toMatchObject({ outcome: 'selected', seat: { id: 'free-3' } });
+      expect(kept).toEqual(await commit([...FREE, PAID], RULE_ABSENT, { seatPlan: planOf(FREE) }));
+      // With a paid seat in the plan of the request the same limit does rest the free ones.
+      const rested = await commit([...FREE, PAID], RULE_ON, { seatPlan: planOf([...FREE, PAID]) });
+      expect(rested).toMatchObject({ outcome: 'selected', seat: { id: 'paid' } });
+    });
+
+    // A guard: it also holds without the rule. The commit never counts a fallback as an available seat.
+    it('the committed seat stays a free seat when only a triggered fallback would be left', async () => {
+      const seats = [...FREE, { ...PAID, on: ['timeout' as const] }];
+      const timedOut = { ...usedSeatAttempt('free-1', 0), stopReason: 'timeout' as const, updatedAtIso: '2026-10-27T07:00:00.000Z' };
+      const kept = await commit(seats, RULE_ON, {}, [timedOut]);
+      expect(kept).toMatchObject({ outcome: 'selected', seat: { id: 'free-3' } });
+      expect(kept).toEqual(await commit(seats, RULE_ABSENT, {}, [timedOut]));
+    });
+  });
 });
