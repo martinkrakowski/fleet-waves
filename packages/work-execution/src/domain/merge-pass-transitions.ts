@@ -61,9 +61,12 @@ export function dropNotificationEvent(reason: MergeDropReason): MergeNotificatio
   return reason === 'forge-error-exhausted' ? 'forge-error-exhausted' : 'dropped';
 }
 
-/** The event a park raises: a veto hold has its own line. */
+/** The event a park raises: a veto hold and an exhausted forge both have their own line. */
 export function parkNotificationEvent(reason: MergeParkReason): MergeNotificationEvent {
-  return reason === 'veto-hold' ? 'veto-hold' : 'parked';
+  if (reason === 'veto-hold') {
+    return 'veto-hold';
+  }
+  return reason === 'forge-refused' ? 'forge-error-exhausted' : 'parked';
 }
 
 export function isMergeParkReason(value: unknown): value is MergeParkReason {
