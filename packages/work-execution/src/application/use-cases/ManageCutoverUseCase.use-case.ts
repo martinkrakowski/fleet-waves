@@ -127,6 +127,10 @@ export interface ManageCutoverDependencies {
    * and sets the kill-all train pause.
    */
   readonly shellStop?: ShellTrainStopPort;
+  /**
+   * Whether no merge pass runs and none can have left a forge write behind that may still finish. `CUTLIVE-9` gives the rule.
+   */
+  readonly platformMergeIdle?: () => Promise<{ readonly status: 'idle' | 'busy' | 'unknown' }>;
 }
 
 const MAX_REQUEST_KEYS = 8;
@@ -732,6 +736,10 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
     if (paused.kind === 'deadline') return unknown('deadline-exceeded');
     if (paused.kind === 'threw' || !paused.value.ok) return unknown('daemon-pause-write-failed');
     if (caseB) {
+      if (this.deps.shellStop !== undefined) {
+        const released = await this.releaseShell(expectedRevision + 1, normalizedNowIso, deadlineIso);
+        if (released !== null) return released;
+      }
       return { record };
     }
 
@@ -760,6 +768,10 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
     if (swapped.kind === 'deadline') return unknown('deadline-exceeded');
     if (swapped.kind === 'threw' || swapped.value.outcome === 'refused') return unknown('cutover-record-write-failed');
     if (swapped.value.outcome === 'conflict') return refuse('revision-conflict');
+    if (this.deps.shellStop !== undefined) {
+      const released = await this.releaseShell(expectedRevision + 1, normalizedNowIso, deadlineIso);
+      if (released !== null) return released;
+    }
     return { record: swapped.value.record };
   }
 
@@ -1414,6 +1426,41 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
       trainPauseSetByCutover,
     };
     return this.swapCutoverRecord(expectedRevision, nextRecord, deadlineIso);
+  }
+
+  /**
+   * Lifts the shell stop only when no platform merge pass can still act. Absent, thrown, unknown or any other
+   * answer is `platform-state-unreadable`; a running pass is `platform-not-stopped`.
+   */
+  private async releaseShell(
+    revision: number,
+    nowIso: string,
+    deadlineIso: string | undefined,
+  ): Promise<ManageCutoverResult | null> {
+    const idle = await this.guarded(deadlineIso, () => {
+      const check = this.deps.platformMergeIdle;
+      if (check === undefined) {
+        return Promise.reject(new Error('platform-merge-idle-missing'));
+      }
+      return check();
+    });
+    if (idle.kind === 'deadline') return unknown('deadline-exceeded');
+    if (idle.kind === 'threw') return unknown('platform-state-unreadable');
+    const { status } = idle.value;
+    if (status === 'busy') return refuse('platform-not-stopped');
+    if (status !== 'idle') return unknown('platform-state-unreadable');
+
+    const { shellStop } = this.deps;
+    if (shellStop === undefined) return unknown('shell-stop-write-failed');
+    const lifted = await this.guarded(deadlineIso, () => shellStop.lift({ revision, nowIso }));
+    if (lifted.kind === 'deadline') return unknown('deadline-exceeded');
+    if (lifted.kind === 'threw') return unknown('shell-stop-write-failed');
+    if (lifted.value.outcome === 'refused') {
+      return lifted.value.reason === 'newer-stop'
+        ? refuse('revision-conflict')
+        : unknown('shell-stop-write-failed');
+    }
+    return null;
   }
 
   /**

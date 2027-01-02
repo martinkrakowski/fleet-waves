@@ -36,6 +36,24 @@ function switchRequest(overrides: Record<string, unknown> = {}): Record<string, 
   return { move: 'switch', expectedRevision: 0, operationId: 'op-1', relaunchPlanDigest: PLAN_DIGEST, nowIso: NOW, ...overrides };
 }
 
+function switchedRecord(revision = 1, trainPauseSetByCutover = false): CutoverRecord {
+  return {
+    schemaVersion: 1,
+    revision,
+    state: 'switched',
+    updatedAtIso: SWITCHED_AT,
+    switchedAtIso: SWITCHED_AT,
+    rolledBackAtIso: null,
+    retiredAtIso: null,
+    relaunchPlanDigest: PLAN_DIGEST,
+    trainPauseSetByCutover,
+  };
+}
+
+function rollbackRequest(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return { move: 'rollback', expectedRevision: 1, operationId: 'op-1', nowIso: NOW, ...overrides };
+}
+
 /** One all-pass day on the UTC date of `NOW`. */
 function shadowEvidence(): Record<string, unknown> {
   const verdicts: Record<string, string> = {};
@@ -59,6 +77,10 @@ class ShellStopStandIn implements ShellTrainStopPort {
   readThrows = false;
   requestHook: (() => void) | null = null;
   readHook: (() => Promise<void> | void) | null = null;
+  liftThrows = false;
+  liftThrowsOnce = false;
+  nextLiftResult: ShellTrainStopWriteResult | null = null;
+  liftHook: (() => void) | null = null;
 
   constructor(readonly events: string[] = []) {}
 
@@ -83,8 +105,27 @@ class ShellStopStandIn implements ShellTrainStopPort {
     return { status: this.answer ? 'stopped' : 'stopping', revision: this.revision };
   }
 
-  async lift(): Promise<ShellTrainStopWriteResult> {
-    return { outcome: 'unchanged' };
+  async lift(request: { readonly revision: number; readonly nowIso: string }): Promise<ShellTrainStopWriteResult> {
+    this.events.push('lift');
+    this.liftHook?.();
+    if (this.liftThrowsOnce) {
+      this.liftThrowsOnce = false;
+      throw new Error('lift failed once');
+    }
+    if (this.liftThrows) throw new Error('lift failed');
+    if (this.nextLiftResult !== null) return this.nextLiftResult;
+    if (this.revision !== null && this.revision > request.revision) {
+      return { outcome: 'refused', reason: 'newer-stop' };
+    }
+    if (this.revision === null) {
+      if (this.lifted === request.revision) return { outcome: 'unchanged' };
+      this.lifted = request.revision;
+      return { outcome: 'unchanged' };
+    }
+    this.lifted = request.revision;
+    this.revision = null;
+    this.answer = false;
+    return { outcome: 'changed' };
   }
 }
 
@@ -102,7 +143,13 @@ interface Harness {
   };
 }
 
-async function harness(options: { readonly daemonPaused?: boolean; readonly shell?: ShellStopStandIn } = {}): Promise<Harness> {
+async function harness(
+  options: {
+    readonly daemonPaused?: boolean;
+    readonly shell?: ShellStopStandIn;
+    readonly platformMergeIdle?: ManageCutoverDependencies['platformMergeIdle'];
+  } = {},
+): Promise<Harness> {
   const shell = options.shell ?? new ShellStopStandIn();
   const repo = new CutoverRecordRepositoryAdapter({ nowIso: () => NOW });
   const journal = new CutoverJournalAdapter({});
@@ -115,6 +162,7 @@ async function harness(options: { readonly daemonPaused?: boolean; readonly shel
     cutoverRepo: repo, cutoverJournal: journal, daemonStatus: { read: async () => ({ status: 'missing' }) },
     daemonPauseRead: daemonPause, daemonPause, trainPauseRead: trainPause, trainPause, shadowParkJournal,
     computeDigest: sha256HexDigest, mintEntryId: () => ulid((sequence += 1)), nowIso: () => NOW, shellStop: shell,
+    ...(options.platformMergeIdle === undefined ? {} : { platformMergeIdle: options.platformMergeIdle }),
   };
   if (options.daemonPaused === true) await daemonPause.write(true, NOW);
   const spies = {
@@ -523,6 +571,321 @@ describe('ManageCutoverUseCase switch with the shell stop mark', () => {
       await expectNoTrainPause(h);
     } finally {
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('ManageCutoverUseCase rollback with the shell stop mark', () => {
+  it('lifts the stop only after the record is saved and the platform is idle', async () => {
+    const events: string[] = [];
+    const shell = new ShellStopStandIn(events);
+    shell.revision = 1;
+    shell.answer = true;
+    const h = await harness({
+      daemonPaused: true,
+      shell,
+      platformMergeIdle: async () => {
+        events.push('idleCheck');
+        return { status: 'idle' as const };
+      },
+    });
+    await h.repo.compareAndSet({ expectedRevision: 0, next: switchedRecord(1) });
+    const realPause = h.deps.daemonPause.write.bind(h.deps.daemonPause);
+    vi.spyOn(h.deps.daemonPause, 'write').mockImplementation(async (paused, changedAtIso) => {
+      events.push('daemonPause');
+      return realPause(paused, changedAtIso);
+    });
+    const realCas = Object.getPrototypeOf(h.repo).compareAndSet as CutoverRecordRepositoryAdapter['compareAndSet'];
+    h.spies.compareAndSet.mockImplementation(async (request) => {
+      events.push('save');
+      return realCas.call(h.repo, request);
+    });
+    const realAppend = Object.getPrototypeOf(h.journal).append as CutoverJournalAdapter['append'];
+    h.spies.journalAppend.mockImplementation(async (entry) => {
+      if (entry.kind === 'result') events.push('result');
+      return realAppend.call(h.journal, entry);
+    });
+
+    const result = await new ManageCutoverUseCase(h.deps).execute(rollbackRequest());
+    expect(result).toMatchObject({
+      outcome: 'completed',
+      move: 'rollback',
+      state: 'rolled-back',
+      revision: 2,
+      replayed: false,
+    });
+    expect(events).toEqual(['daemonPause', 'save', 'idleCheck', 'lift', 'result']);
+    expect(await ownerOf(h)).not.toBe('platform');
+
+    const liftCalls = shell.events.filter((event) => event === 'lift').length;
+    const saveCalls = h.spies.compareAndSet.mock.calls.length;
+    const appendCalls = h.spies.journalAppend.mock.calls.length;
+    const replay = await new ManageCutoverUseCase(h.deps).execute(rollbackRequest());
+    expect(replay).toMatchObject({ outcome: 'completed', replayed: true, state: 'rolled-back', revision: 2 });
+    expect(shell.events.filter((event) => event === 'lift').length).toBe(liftCalls);
+    expect(h.spies.compareAndSet.mock.calls.length).toBe(saveCalls);
+    expect(h.spies.journalAppend.mock.calls.length).toBe(appendCalls);
+  });
+
+  it('keeps the shell stopped while a merge pass runs', async () => {
+    const shell = new ShellStopStandIn();
+    shell.revision = 1;
+    shell.answer = true;
+    const idleAnswers: Array<{ readonly status: 'idle' | 'busy' | 'unknown' }> = [
+      { status: 'busy' },
+      { status: 'busy' },
+      { status: 'idle' },
+    ];
+    let idleIndex = 0;
+    const h = await harness({
+      daemonPaused: true,
+      shell,
+      platformMergeIdle: async () => idleAnswers[Math.min(idleIndex++, idleAnswers.length - 1)],
+    });
+    await h.repo.compareAndSet({ expectedRevision: 0, next: switchedRecord(1) });
+
+    const first = await new ManageCutoverUseCase(h.deps).execute(rollbackRequest());
+    expect(first).toEqual({ outcome: 'refused', reason: 'platform-not-stopped' });
+    expect(await h.repo.read()).toMatchObject({ status: 'ok', record: { state: 'rolled-back', revision: 2 } });
+    expect(shell.revision).toBe(1);
+    expect(shell.answer).toBe(true);
+    expect(await ownerOf(h)).not.toBe('platform');
+
+    const second = await new ManageCutoverUseCase(h.deps).execute(rollbackRequest());
+    expect(second).toEqual({ outcome: 'refused', reason: 'platform-not-stopped' });
+    expect(shell.revision).toBe(1);
+
+    const third = await new ManageCutoverUseCase(h.deps).execute(rollbackRequest());
+    expect(third).toMatchObject({ outcome: 'completed', replayed: false, state: 'rolled-back', revision: 2 });
+    expect(shell.revision).toBeNull();
+    expect(await ownerOf(h)).not.toBe('platform');
+  });
+
+  it('an unreadable platform state keeps the shell stopped', async () => {
+    const cases: Array<{
+      readonly label: string;
+      readonly platformMergeIdle: ManageCutoverDependencies['platformMergeIdle'];
+    }> = [
+      { label: 'unknown', platformMergeIdle: async () => ({ status: 'unknown' as const }) },
+      {
+        label: 'throw',
+        platformMergeIdle: async () => {
+          throw new Error('boom');
+        },
+      },
+      { label: 'unknown-status', platformMergeIdle: async () => ({ status: 'later' } as never) },
+      { label: 'missing', platformMergeIdle: undefined },
+    ];
+
+    for (const row of cases) {
+      const shell = new ShellStopStandIn();
+      shell.revision = 1;
+      shell.answer = true;
+      const h = await harness({ daemonPaused: true, shell, platformMergeIdle: row.platformMergeIdle });
+      await h.repo.compareAndSet({ expectedRevision: 0, next: switchedRecord(1) });
+
+      const result = await new ManageCutoverUseCase(h.deps).execute(rollbackRequest());
+      expect({ label: row.label, result }).toEqual({
+        label: row.label,
+        result: { outcome: 'unknown', reason: 'platform-state-unreadable' },
+      });
+      expect(await h.repo.read()).toMatchObject({ status: 'ok', record: { state: 'rolled-back', revision: 2 } });
+      expect(shell.revision).toBe(1);
+      expect(shell.answer).toBe(true);
+      expect(await ownerOf(h)).not.toBe('platform');
+    }
+  });
+
+  it('a lift that fails is done by the next try', async () => {
+    const shell = new ShellStopStandIn();
+    shell.revision = 1;
+    shell.answer = true;
+    shell.liftThrowsOnce = true;
+    const h = await harness({
+      daemonPaused: true,
+      shell,
+      platformMergeIdle: async () => ({ status: 'idle' as const }),
+    });
+    await h.repo.compareAndSet({ expectedRevision: 0, next: switchedRecord(1) });
+
+    const first = await new ManageCutoverUseCase(h.deps).execute(rollbackRequest());
+    expect(first).toEqual({ outcome: 'unknown', reason: 'shell-stop-write-failed' });
+    expect(await h.repo.read()).toMatchObject({ status: 'ok', record: { state: 'rolled-back', revision: 2 } });
+    expect(shell.revision).toBe(1);
+    expect(shell.answer).toBe(true);
+    expect(await ownerOf(h)).not.toBe('platform');
+
+    const second = await new ManageCutoverUseCase(h.deps).execute(rollbackRequest());
+    expect(second).toMatchObject({ outcome: 'completed', replayed: false, state: 'rolled-back', revision: 2 });
+    expect(shell.revision).toBeNull();
+    expect(await ownerOf(h)).not.toBe('platform');
+  });
+
+  it('finishes after a crash between the record and the lift', async () => {
+    const shell = new ShellStopStandIn();
+    shell.revision = 1;
+    shell.answer = true;
+    let idleCalls = 0;
+    const h = await harness({
+      daemonPaused: true,
+      shell,
+      platformMergeIdle: async () => {
+        idleCalls += 1;
+        if (idleCalls === 1) throw new Error('disk gone');
+        return { status: 'idle' as const };
+      },
+    });
+    await h.repo.compareAndSet({ expectedRevision: 0, next: switchedRecord(1) });
+
+    const first = await new ManageCutoverUseCase(h.deps).execute(rollbackRequest());
+    expect(first).toEqual({ outcome: 'unknown', reason: 'platform-state-unreadable' });
+    expect(await h.repo.read()).toMatchObject({ status: 'ok', record: { state: 'rolled-back', revision: 2 } });
+    expect(shell.events.filter((event) => event === 'lift').length).toBe(0);
+    expect(shell.revision).toBe(1);
+    expect(await ownerOf(h)).not.toBe('platform');
+
+    const second = await new ManageCutoverUseCase(h.deps).execute(rollbackRequest());
+    expect(second).toMatchObject({ outcome: 'completed', replayed: false, state: 'rolled-back', revision: 2 });
+    expect(shell.events.filter((event) => event === 'lift').length).toBe(1);
+    expect(shell.revision).toBeNull();
+    expect(await ownerOf(h)).not.toBe('platform');
+  });
+
+  it('finishes after a crash between the lift and the result', async () => {
+    const shell = new ShellStopStandIn();
+    shell.revision = 1;
+    shell.answer = true;
+    const h = await harness({
+      daemonPaused: true,
+      shell,
+      platformMergeIdle: async () => ({ status: 'idle' as const }),
+    });
+    await h.repo.compareAndSet({ expectedRevision: 0, next: switchedRecord(1) });
+    const liftResults: ShellTrainStopWriteResult[] = [];
+    const realLift = shell.lift.bind(shell);
+    vi.spyOn(shell, 'lift').mockImplementation(async (request) => {
+      const value = await realLift(request);
+      liftResults.push(value);
+      return value;
+    });
+
+    const realAppend = Object.getPrototypeOf(h.journal).append as CutoverJournalAdapter['append'];
+    h.spies.journalAppend.mockImplementation(async (entry) => {
+      if (entry.kind === 'result') {
+        h.spies.journalAppend.mockImplementation(async (next) => realAppend.call(h.journal, next));
+        return { outcome: 'refused', reason: 'store-unreadable' };
+      }
+      return realAppend.call(h.journal, entry);
+    });
+
+    const first = await new ManageCutoverUseCase(h.deps).execute(rollbackRequest());
+    expect(first).toEqual({ outcome: 'unknown', reason: 'journal-append-failed' });
+    expect(await h.repo.read()).toMatchObject({ status: 'ok', record: { state: 'rolled-back', revision: 2 } });
+    expect(shell.revision).toBeNull();
+    expect(shell.lifted).toBe(2);
+    expect(liftResults).toEqual([{ outcome: 'changed' }]);
+
+    const second = await new ManageCutoverUseCase(h.deps).execute(rollbackRequest());
+    expect(second).toMatchObject({ outcome: 'completed', replayed: false, state: 'rolled-back', revision: 2 });
+    expect(liftResults).toEqual([{ outcome: 'changed' }, { outcome: 'unchanged' }]);
+    expect(await ownerOf(h)).not.toBe('platform');
+  });
+
+  it('a record that cannot be saved keeps the shell stopped', async () => {
+    const shell = new ShellStopStandIn();
+    shell.revision = 1;
+    shell.answer = true;
+    const h = await harness({
+      daemonPaused: true,
+      shell,
+      platformMergeIdle: async () => ({ status: 'idle' as const }),
+    });
+    await h.repo.compareAndSet({ expectedRevision: 0, next: switchedRecord(1) });
+    h.spies.compareAndSet.mockResolvedValueOnce({ outcome: 'refused', reason: 'unreadable' });
+
+    const result = await new ManageCutoverUseCase(h.deps).execute(rollbackRequest());
+    expect(result).toEqual({ outcome: 'unknown', reason: 'cutover-record-write-failed' });
+    expect(await h.repo.read()).toMatchObject({ status: 'ok', record: { state: 'switched', revision: 1 } });
+    expect(shell.revision).toBe(1);
+    expect(shell.events).not.toContain('lift');
+    expect(await ownerOf(h)).toBe('platform');
+  });
+
+  it('a rollback never lifts a newer stop', async () => {
+    const shell = new ShellStopStandIn();
+    shell.revision = 3;
+    shell.answer = true;
+    const h = await harness({
+      daemonPaused: true,
+      shell,
+      platformMergeIdle: async () => ({ status: 'idle' as const }),
+    });
+    await h.repo.compareAndSet({ expectedRevision: 0, next: switchedRecord(1) });
+
+    const result = await new ManageCutoverUseCase(h.deps).execute(rollbackRequest());
+    expect(result).toEqual({ outcome: 'refused', reason: 'revision-conflict' });
+    expect(await h.repo.read()).toMatchObject({ status: 'ok', record: { state: 'rolled-back', revision: 2 } });
+    expect(shell.revision).toBe(3);
+    expect(shell.answer).toBe(true);
+    expect(await ownerOf(h)).not.toBe('platform');
+  });
+
+  it('a rollback with another operation id or an earlier time changes nothing', async () => {
+    {
+      const shell = new ShellStopStandIn();
+      shell.revision = 1;
+      shell.answer = true;
+      const h = await harness({
+        daemonPaused: true,
+        shell,
+        platformMergeIdle: async () => ({ status: 'idle' as const }),
+      });
+      await h.repo.compareAndSet({ expectedRevision: 0, next: switchedRecord(1) });
+      const digest = sha256HexDigest('{"move":"rollback","expectedRevision":1,"operationId":"op-1"}');
+      await h.journal.append({ key: 'cutover/rollback@1', kind: 'intent', entryId: ulid(900), recordedAtIso: NOW, digest });
+      const daemonPauseWrite = vi.spyOn(h.deps.daemonPause, 'write');
+      const pauseBefore = (await h.deps.daemonPauseRead.read()).state;
+      const journalBefore = await journalEntries(h, 'cutover/rollback@1');
+      const recordBefore = await h.repo.read();
+      const trainPauseWrites = h.spies.trainPauseSet.mock.calls.length;
+
+      const result = await new ManageCutoverUseCase(h.deps).execute(rollbackRequest({ operationId: 'op-2' }));
+      expect(result).toEqual({ outcome: 'refused', reason: 'intent-digest-mismatch' });
+      expect(await h.repo.read()).toEqual(recordBefore);
+      expect((await h.deps.daemonPauseRead.read()).state).toBe(pauseBefore);
+      expect(daemonPauseWrite).not.toHaveBeenCalled();
+      expect(await journalEntries(h, 'cutover/rollback@1')).toEqual(journalBefore);
+      expect(h.spies.trainPauseSet.mock.calls.length).toBe(trainPauseWrites);
+      expect(shell.revision).toBe(1);
+      expect(shell.events).not.toContain('lift');
+      expect(await ownerOf(h)).toBe('platform');
+    }
+
+    {
+      const shell = new ShellStopStandIn();
+      shell.revision = 1;
+      shell.answer = true;
+      const h = await harness({
+        daemonPaused: true,
+        shell,
+        platformMergeIdle: async () => ({ status: 'idle' as const }),
+      });
+      await h.repo.compareAndSet({ expectedRevision: 0, next: switchedRecord(1) });
+      const daemonPauseWrite = vi.spyOn(h.deps.daemonPause, 'write');
+      const pauseBefore = (await h.deps.daemonPauseRead.read()).state;
+      const recordBefore = await h.repo.read();
+      const trainPauseWrites = h.spies.trainPauseSet.mock.calls.length;
+
+      const result = await new ManageCutoverUseCase(h.deps).execute(rollbackRequest({ nowIso: '2026-11-01T00:00:00.000Z' }));
+      expect(result).toEqual({ outcome: 'refused', reason: 'invalid-clock' });
+      expect(await h.repo.read()).toEqual(recordBefore);
+      expect((await h.deps.daemonPauseRead.read()).state).toBe(pauseBefore);
+      expect(daemonPauseWrite).not.toHaveBeenCalled();
+      expect(await journalEntries(h, 'cutover/rollback@1')).toEqual([]);
+      expect(h.spies.trainPauseSet.mock.calls.length).toBe(trainPauseWrites);
+      expect(shell.revision).toBe(1);
+      expect(shell.events).not.toContain('lift');
+      expect(await ownerOf(h)).toBe('platform');
     }
   });
 });
