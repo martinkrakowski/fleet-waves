@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { AGY_SECURITY_TEXT_VERSION } from '../agy-security.js';
 import { ALERTS_POLICY_KEYS } from '../alerts-policy.js';
+import { conductorRevision } from '../conductor-revision.js';
 import {
   AGY_ACKNOWLEDGEMENT_KEYS,
   AGY_GUARD_KEYS,
@@ -65,7 +66,11 @@ import {
 } from '../keys.js';
 import { parseInstallation } from '../parse.js';
 import { deriveInstallationModel } from '../model.js';
-import { resolveMergePolicy } from '../policy.js';
+import {
+  DEFAULT_CONDUCTOR_POLICY,
+  resolveConductorPolicy,
+  resolveMergePolicy,
+} from '../policy.js';
 import { isFleetInstallationV2, writeInstallationV2 } from '../write.js';
 import type { FleetInstallationV2, HostSection, PolicySection } from '../types.js';
 
@@ -256,6 +261,7 @@ const fullV2File = {
       reviewSeatUnavailableWindowMinutes: 90,
       codeReviewBesideBriefCheck: true,
       convergingReviews: true,
+      testsOnlyFixRound: true,
       premergeMode: 'auto-attest',
       ciFixRounds: 1,
       slowSuites: 'ci',
@@ -1404,5 +1410,103 @@ describe('optional root stateDir', () => {
     const model = deriveInstallationModel(result.installation);
     expect(model.model).not.toHaveProperty('stateDir');
     expect(model.model.daemon?.stateDir).toBe('/var/lib/fleet');
+  });
+});
+
+describe('policy.conductor.testsOnlyFixRound', () => {
+  const conductorFile = (testsOnlyFixRound: unknown): unknown =>
+    ({
+      ...minimalV2File,
+      policy: { conductor: { enabled: true, testsOnlyFixRound } },
+    }) as Record<string, unknown>;
+
+  const conductorBlock = (result: ReturnType<typeof parseInstallation>): unknown => {
+    if (!result.ok) {
+      throw new Error('the fixture must parse');
+    }
+    return result.installation.policy?.conductor;
+  };
+
+  it('keeps the value as written', () => {
+    for (const testsOnlyFixRound of [true, false]) {
+      const result = parseInstallation(conductorFile(testsOnlyFixRound));
+      expect(() => parseInstallation(conductorFile(testsOnlyFixRound))).not.toThrow();
+      expect(result.ok).toBe(true);
+      if (!result.ok) {
+        throw new Error('the fixture must parse');
+      }
+      expect(conductorBlock(result)).toStrictEqual({ enabled: true, testsOnlyFixRound });
+    }
+  });
+
+  it('stays absent when it is absent', () => {
+    const result = parseInstallation({
+      ...minimalV2File,
+      policy: { conductor: { enabled: true } },
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      throw new Error('the fixture must parse');
+    }
+    expect(Object.hasOwn(result.installation.policy?.conductor ?? {}, 'testsOnlyFixRound')).toBe(
+      false,
+    );
+  });
+
+  it('refuses every value that is no boolean', () => {
+    for (const testsOnlyFixRound of ['true', '{ not json', 1, null, [], [true], {}, '', {
+      0: true,
+      length: 1,
+    }]) {
+      const result = parseInstallation(conductorFile(testsOnlyFixRound));
+      expect(result).toEqual({
+        ok: false,
+        errors: ['policy.conductor.testsOnlyFixRound: must be a boolean'],
+      });
+      expect(() => parseInstallation(conductorFile(testsOnlyFixRound))).not.toThrow();
+    }
+    // Text that does not parse, and empty text, never reach the readers: the file
+    // is JSON.parsed first, and parseInstallation refuses a non-object without throwing.
+    for (const text of ['', '{ not json']) {
+      expect(parseInstallation(text)).toEqual({
+        ok: false,
+        errors: ['installation: must be an object'],
+      });
+      expect(() => parseInstallation(text)).not.toThrow();
+    }
+  });
+
+  it('off and absent are the same as today', () => {
+    const resolved = (block: object) =>
+      resolveConductorPolicy({ conductor: { enabled: true, ...block } } as never);
+    expect(DEFAULT_CONDUCTOR_POLICY.testsOnlyFixRound).toBeUndefined();
+    expect(resolved({}).testsOnlyFixRound).toBeUndefined();
+    expect(resolved({})).toEqual({ ...DEFAULT_CONDUCTOR_POLICY, enabled: true });
+    expect(resolved({ testsOnlyFixRound: false })).toEqual({
+      ...DEFAULT_CONDUCTOR_POLICY,
+      enabled: true,
+    });
+    expect(conductorRevision(resolved({ testsOnlyFixRound: false }))).toBe(
+      conductorRevision(resolved({})),
+    );
+    expect(resolved({ testsOnlyFixRound: true })).toEqual({
+      ...DEFAULT_CONDUCTOR_POLICY,
+      enabled: true,
+      testsOnlyFixRound: true,
+    });
+    expect(conductorRevision(resolved({ testsOnlyFixRound: true }))).not.toBe(
+      conductorRevision(resolved({})),
+    );
+  });
+
+  it('a wrong value that passed the parser gives the default policy', () => {
+    for (const testsOnlyFixRound of ['true', 1, null, undefined, [], [true], {}, {
+      0: true,
+      length: 1,
+    }]) {
+      expect(
+        resolveConductorPolicy({ conductor: { enabled: true, testsOnlyFixRound } } as never),
+      ).toEqual(DEFAULT_CONDUCTOR_POLICY);
+    }
   });
 });
