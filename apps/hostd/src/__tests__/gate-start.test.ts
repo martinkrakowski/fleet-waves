@@ -113,6 +113,15 @@ function alive(pid: number): boolean {
   return statFields(pid)?.[0] !== 'Z';
 }
 
+/** Ends a process, or a group when `target` is negative; one that has ended by itself in the meantime is no fault. */
+function end(target: number): void {
+  try {
+    process.kill(target, 'SIGKILL');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+  }
+}
+
 function groupOf(pid: number): number | undefined {
   const pgrp = statFields(pid)?.[2];
   return pgrp === undefined ? undefined : Number(pgrp);
@@ -806,7 +815,7 @@ describe('gate.start handler', () => {
       expect(polled['mac']).toMatch(/^[0-9a-f]{64}$/);
       expect(verifies(FLEET_TEST_CANARY_A, JOB_REF, 0, String(polled['ended']), String(polled['mac']))).toBe(true);
     } finally {
-      if (supervisorPid !== undefined && alive(supervisorPid)) process.kill(supervisorPid, 'SIGKILL');
+      if (supervisorPid !== undefined && alive(supervisorPid)) end(supervisorPid);
     }
   });
 
@@ -866,7 +875,7 @@ describe('gate.start handler', () => {
       await until(() => !alive(target), 3000);
       expect(alive(grandchild)).toBe(false);
     } finally {
-      if (grandchild !== undefined && alive(grandchild)) process.kill(grandchild, 'SIGKILL');
+      if (grandchild !== undefined && alive(grandchild)) end(grandchild);
     }
   });
 
@@ -921,7 +930,7 @@ describe('gate.start handler', () => {
       expect(polled).toMatchObject({ state: 'DIED', start: expect.any(Number), deadline: expect.any(Number), code: null, ended: null, mac: null });
     } finally {
       const group = job === undefined ? undefined : groupOf(job);
-      if (group !== undefined) process.kill(-group, 'SIGKILL');
+      if (group !== undefined) end(-group);
     }
   });
 

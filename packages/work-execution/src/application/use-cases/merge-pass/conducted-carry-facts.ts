@@ -17,6 +17,7 @@ import { RECEIPT_CARRY_MAX_CHAIN_LINKS } from '../../../domain/receipt-carry.js'
 import type { CiStatePort } from '../../ports/out/CiStatePort.out-port.js';
 import type { ReceiptCarryEvidencePort } from '../../ports/out/ReceiptCarryEvidencePort.out-port.js';
 import { readEvidence, walkPremergeCarry, type PremergeCarryAnchor } from './premerge-carry-facts.js';
+import { predecessorsOf } from './queue-lineage.js';
 import { type CarryQualityPorts } from '../advance-lane-run/index.js';
 
 export interface ConductedCarryDependencies {
@@ -80,21 +81,14 @@ export async function gatherConductedPremergeCarry(
       return unknown('no-reviewed-head');
     }
 
-    const byId = new Map<string, MergeQueueEntryRecord>();
-    for (const record of request.repoRecords) {
-      if (record !== null && typeof record === 'object' && typeof (record as { entryId?: unknown }).entryId === 'string') {
-        byId.set((record as { entryId: string }).entryId, record);
-      }
-    }
-
     let reviewedHeadOid: string | null = null;
-    let cursor: string | null = entry.supersedes;
+    let links = 0;
     const baseBranch = resolveLaneRunBaseBranch(entry);
-    for (let step = 0; step < RECEIPT_CARRY_MAX_CHAIN_LINKS && cursor !== null; step += 1) {
-      const record = byId.get(cursor);
-      if (record === undefined) {
+    for (const record of predecessorsOf(entry, request.repoRecords)) {
+      if (record === null || links === RECEIPT_CARRY_MAX_CHAIN_LINKS) {
         return unknown('no-reviewed-head');
       }
+      links += 1;
       if (
         record.state !== 'superseded' ||
         record.pullRequest !== entry.pullRequest ||
@@ -113,7 +107,6 @@ export async function gatherConductedPremergeCarry(
       if (post === 'failure' || post === 'refused') {
         return unknown('no-reviewed-head');
       }
-      cursor = typeof record.supersedes === 'string' ? record.supersedes : null;
     }
     if (reviewedHeadOid === null) {
       return unknown('no-reviewed-head');
