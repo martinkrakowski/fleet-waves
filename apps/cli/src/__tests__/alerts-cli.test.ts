@@ -9,6 +9,7 @@ import {
   AttentionItemRepositoryAdapter,
   OwnerAlertStateFileAdapter,
   initialOwnerAlertStoreState,
+  isHeldMergeKey,
   type AttentionItemRecord,
   type AttentionItemRepositoryPort,
   type OwnerNotificationDeliveryOutcome,
@@ -263,6 +264,84 @@ describe('fleet-v2 alerts commands', () => {
         reviewerSilent: true,
       },
     });
+  });
+
+  it('names each raise of a held merge, also one later than the tick, and ignores a parked entry', async () => {
+    const pull = (number: number) => ({ kind: 'pr' as const, ref: `acme/app#${number}` });
+    const held = item({ itemId: 'held-1', kind: 'merge-held', subject: pull(1) });
+    const others = [
+      item({ itemId: 'held-later', kind: 'merge-held', subject: pull(2), firstRaisedAtIso: minutesAgo(-5), lastRaisedAtIso: minutesAgo(-5) }),
+      item({ itemId: 'parked', kind: 'merge-entry', subject: pull(3) }),
+      item({ itemId: 'wrong-subject', kind: 'merge-held', subject: { kind: 'run', ref: 'run-1' } }),
+    ];
+    const keysOf = async (first: AttentionItemRecord) => {
+      const read = await attentionSignalReader(await seed(state.make(), [first, ...others])).readSignals(NOW);
+      expect(read).toEqual({ outcome: 'ok', signals: { mergesHeld: [expect.any(String), expect.any(String)] } });
+      const keys = read.outcome === 'ok' ? read.signals.mergesHeld ?? [] : [];
+      expect(keys.every(isHeldMergeKey)).toBe(true);
+      return new Set(keys);
+    };
+
+    const before = await keysOf(held);
+    expect(before.size).toBe(2);
+    expect(await keysOf(held)).toEqual(before);
+    const raisedAgain = await keysOf({ ...held, raisedCount: 2 });
+    expect([...raisedAgain].filter((key) => before.has(key))).toHaveLength(1);
+  });
+
+  it('sends one message for each hold, without a name, also while a run is stopped', async () => {
+    const dir = state.make();
+    const repo = await seed(dir, [
+      item({ itemId: 'park-1', kind: 'conductor-park', subject: { kind: 'run', ref: 'run-1' }, firstRaisedAtIso: minutesAgo(200), lastRaisedAtIso: minutesAgo(200) }),
+    ]);
+    const delivery = new FakeDelivery();
+    const tick = async (minute: number) => {
+      const answer = await runAlerts(['tick', '--json'], {
+        stateDir: dir, env: ntfyEnv(dir), loadInstallation: () => installWithAlerts(true, dir),
+        attentionItemRepo: repo, delivery, now: () => minutesAgo(-minute), readLiveness: async () => ({}),
+      });
+      expect(answer.code).toBe(0);
+    };
+    const hold = item({
+      itemId: 'held-1', kind: 'merge-held', subject: { kind: 'pr', ref: 'acme/app#7' },
+      firstRaisedAtIso: minutesAgo(-2), lastRaisedAtIso: minutesAgo(-2),
+    });
+    await tick(0);
+    await repo.save(hold, 0);
+    for (const minute of [5, 10, 15]) await tick(minute);
+    await repo.save({ ...hold, state: 'cleared', clearance: { reason: 'resolved', via: 'machine', by: 'merge-queue', atIso: minutesAgo(-16) } }, 1);
+    await tick(20);
+    await repo.save({ ...hold, lastRaisedAtIso: minutesAgo(-22), raisedCount: 2 }, 2);
+    for (const minute of [25, 30]) await tick(minute);
+
+    expect(delivery.messages.map(({ body }) => body)).toEqual([
+      '1 run has stopped and needs a decision. The oldest has waited 3 hours.',
+      '1 merge is held and needs a decision.',
+      '1 merge is held and needs a decision.',
+    ]);
+  });
+
+  it('tells a hold written late once and never as solved while the clock of its writer is ahead', async () => {
+    const dir = state.make();
+    const repo = await seed(dir, []);
+    const delivery = new FakeDelivery();
+    const tick = async (minute: number) => runAlerts(['tick', '--json'], {
+      stateDir: dir, env: ntfyEnv(dir), loadInstallation: () => installWithAlerts(true, dir),
+      attentionItemRepo: repo, delivery, now: () => minutesAgo(-minute), readLiveness: async () => ({}),
+    });
+    const hold = (number: number, minute: number) => item({
+      itemId: `held-${number}`, kind: 'merge-held', subject: { kind: 'pr', ref: `acme/app#${number}` },
+      firstRaisedAtIso: minutesAgo(-minute), lastRaisedAtIso: minutesAgo(-minute),
+    });
+    await repo.save(hold(1, 300), 0);
+    await tick(0);
+    await repo.save(hold(2, -10), 0);
+    for (let minute = 5; minute <= 180; minute += 5) await tick(minute);
+
+    expect(delivery.messages.map(({ body }) => body)).toEqual([
+      '1 merge is held and needs a decision.',
+      '2 merges are held and need a decision.',
+    ]);
   });
 
   it('takes a low-balance warning for low credit', async () => {

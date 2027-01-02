@@ -20,6 +20,8 @@
  *   the installation's `policy.seats`;
  * - daily budget: a seat whose `budgetRestingSeats` sum of today reached its
  *   budget is reported as cooling until the next 00:00 UTC;
+ * - limited provider: with both rest settings on, its free seats are cooling for an implementer role, unless
+ *   the selection would then pick no seat;
  * - busy (D6): a seat is busy only when every host whose runner kind equals the
  *   seat's tool is at its `maxLanes`, counting live held reservations; when the
  *   reservations cannot be read or a matching host declares no `maxLanes`, no
@@ -56,6 +58,7 @@ import type {
 } from '../../domain/value-objects/SeatPlan.vo.js';
 import {
   coolingSeatIds,
+  accountLimitedSeatIds,
   historyEntryOf,
   stopReasonOf,
   implementerModelsOf as strictImplementerModelsOf,
@@ -792,6 +795,64 @@ async function addBudgetUnavailable(
   }
 }
 
+/** Whether the free seats of a limited provider rest: both settings must be exactly `true`. */
+function restsLimitedProvidersOf(raw: unknown): boolean {
+  if (typeof raw !== 'object' || raw === null) {
+    return false;
+  }
+  const record = raw as { restRefusedSeats?: unknown; restAccountLimitedSeats?: unknown };
+  return record.restRefusedSeats === true && record.restAccountLimitedSeats === true;
+}
+
+/**
+ * Add the resting free seats of a limited provider as cooling; a seat that is already unavailable keeps its
+ * entry. None is added unless `selectSeat` itself still picks a seat with all of them left out, from the role's
+ * seats and from the seats of a request's own plan. Fallback (`on`) seats do not count as a seat left: the
+ * committed choice answers `exhausted` when only those remain, whatever triggered them.
+ */
+function addLimitedProviderRest(
+  unavailable: Map<string, SeatUnavailability>,
+  input: {
+    readonly resting: ReadonlyMap<string, string>;
+    readonly plan: SeatPlan;
+    readonly role: ImplementerSeatRole;
+    readonly requestSeats: readonly SeatPlanSeat[] | undefined;
+    readonly history: readonly SeatHistoryEntry[];
+    readonly unhealthySeatIds: readonly string[];
+    readonly ineligibleSeatIds: readonly string[];
+  },
+): void {
+  const { plan, role, requestSeats } = input;
+  const plans: (SeatPlan | undefined)[] = [plan];
+  if (requestSeats !== undefined) {
+    plans.push(SeatPlan.create({ ...plan.toJSON(), [role]: requestSeats }).value);
+  }
+  const rested = new Map(unavailable);
+  for (const seat of [...plan.getSeats(role), ...(requestSeats ?? [])]) {
+    const until = input.resting.get(seat.id);
+    if (until !== undefined && lookupSeatUnavailability(rested, seat) === undefined) {
+      rested.set(seatUnavailabilityKey(seat), { reason: 'cooling', until });
+    }
+  }
+  const leavesSeat = (candidate: SeatPlan | undefined): boolean => {
+    if (candidate === undefined) {
+      return false;
+    }
+    const fallbackIds = candidate.getSeats(role).filter((seat) => seat.on !== undefined).map((seat) => seat.id);
+    return selectSeat({
+      plan: candidate,
+      role,
+      history: input.history,
+      unhealthySeatIds: input.unhealthySeatIds,
+      ineligibleSeatIds: [...input.ineligibleSeatIds, ...fallbackIds],
+      unavailable: rested,
+    }).ok;
+  };
+  if (plans.every(leavesSeat)) {
+    rested.forEach((entry, key) => unavailable.set(key, entry));
+  }
+}
+
 // ---------------------------------------------------------------------------
 // The async gathering.
 // ---------------------------------------------------------------------------
@@ -869,6 +930,11 @@ export async function gatherSeatSelectionFacts(
   }
   let allAttempts: readonly AttemptRecord[] = [];
   const attemptRepo = deps.attemptRepo;
+  const restsLimitedProviders = request.role !== 'review' && restsLimitedProvidersOf(deps.seatsPolicy);
+  if (attemptRepo === undefined && restsLimitedProviders) {
+    // The rest is read from the attempts: without them the answer would silently leave it out.
+    return { outcome: 'refused', reason: 'store-unreadable' };
+  }
   if (attemptRepo !== undefined) {
     const allRead = await readStore(() => attemptRepo.listAllAttempts());
     if (!allRead.ok) {
@@ -995,6 +1061,24 @@ export async function gatherSeatSelectionFacts(
     journalWired && request.workOrderId !== undefined
       ? laneSeatHistoryOf(laneAttempts, entries, deps.runId!)
       : laneAttempts.map((attempt) => historyEntryOf(attempt));
+
+  // After every other refusal and the history, so that the selection asked below sees what the callers see.
+  if (restsLimitedProviders) {
+    addLimitedProviderRest(unavailable, {
+      resting: accountLimitedSeatIds({
+        attempts: allAttempts,
+        seats: catalog.seats ?? [],
+        nowIso,
+        restMinutes: policy.cooldownMinutes,
+      }),
+      plan,
+      role: request.role,
+      requestSeats: request.requestSeats,
+      history,
+      unhealthySeatIds,
+      ineligibleSeatIds,
+    });
+  }
 
   const headCommit =
     latestAttempt !== null &&
