@@ -70,9 +70,6 @@ const RUNTIME_ONLY = new Set([
   // Operator-host switch of the merged-tree section in the brief of a CI-fix round, read once when the conductor is
   // composed (apps/cli/src/conductor-wiring.ts); a runtime setting, not a build or test input.
   "FLEET_CI_FIX_MERGED_TREE",
-  // Operator-host switch of the update of an accepted unit with a generated-list conflict, read once when the conductor is
-  // composed (apps/cli/src/conductor-wiring.ts); a runtime setting, not a build or test input.
-  "FLEET_LIST_CONFLICT_UPDATE",
   // Operator-host switch of the base run of the changed tests, read once when the execution hosts are composed
   // (apps/cli/src/composition/work-execution-hosts.ts); a runtime setting, no build or test output depends on it.
   "FLEET_TEST_PROOF",
@@ -230,6 +227,9 @@ const RUNTIME_ONLY = new Set([
   // Web process switch allowing the live relays to mint session tokens, read per request; tests set it for themselves, so no ambient task output depends on it.
   String("FLEET_WEB_LIVE_SESSION_TOKENS"),
 ]);
+// Operator-host switch of the update of an accepted unit with a generated-list conflict, read once when the conductor is
+// composed (apps/cli/src/conductor-wiring.ts); a runtime setting, not a build or test input.
+RUNTIME_ONLY.add("FLEET_LIST_CONFLICT_UPDATE");
 
 // Credential-shaped names (or their file paths and sockets): never declared in turbo.json, never
 // hashed and never passed into a task. Code reads them only at runtime; tests plant fakes.
