@@ -5,13 +5,13 @@
  * here writes, and no configuration file is changed.
  */
 
-import { parseSeatTool } from '../../domain/execution-records.js';
+import { parseSeatTool, type AttemptRecord } from '../../domain/execution-records.js';
 import { seatIdsMarkedOnEveryHost } from '../../domain/seat-health.js';
-import { coolingSeatIds } from '../../domain/seat-selection.js';
+import { accountLimitedSeatIds, coolingSeatIds } from '../../domain/seat-selection.js';
 import { isSeatInactive } from '../../domain/seat-availability.js';
 import { MODEL_REFUSAL_CLASSES } from '../../domain/value-objects/StopReason.vo.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
-import type { SeatCatalogPort } from '../ports/out/SeatCatalogPort.out-port.js';
+import type { SeatCatalogPort, SeatCatalogRead } from '../ports/out/SeatCatalogPort.out-port.js';
 import type { SeatHealthStorePort } from '../ports/out/SeatHealthStorePort.out-port.js';
 import { SeatBarUnreadableError, type FreeSeatBarResolver, type SeatBarRole } from './free-seat-eligibility.js';
 
@@ -94,29 +94,26 @@ async function markedSeatIdsOf(
   }
 }
 
-/** The seats resting after a refusal; throws when the attempts cannot be read. */
-async function restingSeatIdsOf(
-  attempts: Pick<AttemptRepositoryPort, 'listAllAttempts'>,
-  restMinutes: number,
-  nowIso: string,
-): Promise<string[]> {
-  if (restMinutes <= 0) {
-    return [];
-  }
+/** The seats resting after a refusal. */
+function restingSeatIdsOf(attempts: readonly AttemptRecord[], restMinutes: number, nowIso: string): string[] {
+  return [
+    ...coolingSeatIds({
+      attempts,
+      observations: [],
+      nowIso,
+      cooldownMinutes: restMinutes,
+      observationCooldownMinutes: 0,
+      classes: [...MODEL_REFUSAL_CLASSES, 'runner-refused', 'runner-unavailable'],
+    }).keys(),
+  ];
+}
+
+/** One read of the catalogue; a read that throws is unknown, never an empty catalogue. */
+function readOnce(seatCatalog: Pick<SeatCatalogPort, 'readSeatCatalog'>): SeatCatalogRead {
   try {
-    return [
-      ...coolingSeatIds({
-        attempts: await attempts.listAllAttempts(),
-        observations: [],
-        nowIso,
-        cooldownMinutes: restMinutes,
-        observationCooldownMinutes: 0,
-        classes: [...MODEL_REFUSAL_CLASSES, 'runner-refused', 'runner-unavailable'],
-      }).keys(),
-    ];
+    return seatCatalog.readSeatCatalog();
   } catch {
-    // A seat refused a moment ago could be given again: with resting asked for, give none.
-    throw new SeatBarUnreadableError();
+    return { outcome: 'unknown', reason: 'The seat catalogue could not be read' };
   }
 }
 
@@ -126,6 +123,8 @@ export function seatBarResolver(deps: {
   readonly attempts: Pick<AttemptRepositoryPort, 'listAllAttempts'>;
   /** Minutes a refused seat rests; 0 or absent: no resting. */
   readonly restMinutes?: number;
+  /** With both switches on, rest every free seat of a provider after two of its models are rate-limited. */
+  readonly restAccountLimited?: boolean;
   /** Absent: no seat is skipped for a marked key. */
   readonly health?: SeatBarHealth;
   readonly nowIso: () => string;
@@ -137,19 +136,39 @@ export function seatBarResolver(deps: {
       return free;
     }
     const nowIso = deps.nowIso();
-    const { chain, off, unreadable } = turnedOffSeatsOf(deps.seatCatalog, role, nowIso);
+    // One read of the catalogue and one of the attempts serve the whole answer, so its parts cannot disagree.
+    const catalogue = readOnce(deps.seatCatalog);
+    const seatCatalog = { readSeatCatalog: () => catalogue };
+    const { chain, off, unreadable } = turnedOffSeatsOf(seatCatalog, role, nowIso);
     if (unreadable) {
       // A frozen plan may name a seat that was turned off: with no way to tell, no seat is given.
       throw new SeatBarUnreadableError();
     }
     const barred = [...new Set([...free, ...off])];
-    const resting = await restingSeatIdsOf(deps.attempts, deps.restMinutes ?? 0, nowIso);
+    const restMinutes = deps.restMinutes ?? 0;
+    let resting: readonly string[] = [];
+    let limited: readonly string[] = [];
+    if (restMinutes > 0) {
+      try {
+        const attempts = await deps.attempts.listAllAttempts();
+        resting = restingSeatIdsOf(attempts, restMinutes, nowIso);
+        if (deps.restAccountLimited === true && role !== 'reviewer') {
+          const seats = catalogue.outcome === 'ok' ? (catalogue.catalog.seats ?? []) : [];
+          limited = [...accountLimitedSeatIds({ attempts, seats, nowIso, restMinutes }).keys()];
+        }
+      } catch {
+        // A seat refused a moment ago could be given again: with resting asked for, give none.
+        throw new SeatBarUnreadableError();
+      }
+    }
     const leavesNone = (held: readonly string[]) => chain.every((id) => barred.includes(id) || held.includes(id));
     // Resting never empties a role: with no other seat left, the resting one is tried again.
     const given = leavesNone(resting) ? barred : [...new Set([...barred, ...resting])];
     // Review seats are not judged by their key.
-    const marked = role === 'reviewer' ? [] : await markedSeatIdsOf(deps.health, deps.seatCatalog, chain);
+    const marked = role === 'reviewer' ? [] : await markedSeatIdsOf(deps.health, seatCatalog, chain);
     // Marks never empty a role either. This looks at the catalogue's chain, not at a run's frozen plan.
-    return leavesNone([...resting, ...marked]) ? given : [...new Set([...given, ...marked])];
+    const answer = leavesNone([...resting, ...marked]) ? given : [...new Set([...given, ...marked])];
+    // Nor does the rest of a provider's free seats.
+    return leavesNone([...resting, ...marked, ...limited]) ? answer : [...new Set([...answer, ...limited])];
   };
 }
