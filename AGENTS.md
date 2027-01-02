@@ -141,6 +141,9 @@ runner environment allowlist to smuggle a setting through.
 
 - `FLEET_CI_FIX_MERGED_TREE` — `1` on the operator host makes the brief of a CI-fix round name the merged tree its checks ran on. Off by default.
 
+- `FLEET_LIST_CONFLICT_UPDATE` — `1` on the operator host lets the conductor bring an accepted unit up to date when it conflicts
+  with `main` only in generated lists, and check it again. Off by default.
+
 - `FLEET_GC_GRACE_HOURS` (default 72; a set but empty or invalid value turns the rule off) and `FLEET_GC_BUNDLE_DIR` (an
   absolute directory, default `<pool root>/../worktree-bundles`) — the operator-host configuration of the conductor
   worktree gc's grace-period reap. A clean worktree of a terminal run whose HEAD was never published, with no open pull
