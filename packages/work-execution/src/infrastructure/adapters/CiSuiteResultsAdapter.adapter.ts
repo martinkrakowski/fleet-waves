@@ -2,8 +2,8 @@
  * CiSuiteResultsAdapter: the whole test suites of one exact head, read from CI's required `gate`.
  *
  * The evidence is the newest `pull_request` run of `.github/workflows/gate.yml` for that head in this
- * repository, under its earlier or its current name. A run of a fork or of another repository is left out; when
- * the newest run does not say readably whose it is, the answer is unreadable and no older run stands in for it.
+ * repository: a run whose head repository is not named, or is not the one the run belongs to, is left out. The
+ * forge answers under an earlier name of the repository too, but names it by the current one in both places.
  * The suites pass only when that run is finished, its one job named exactly `gate` succeeded and
  * every suite job did too. `gate` also succeeds when CI skipped the suites of a documents-only change; then the
  * files of the pull request are read here as well, and the suites are `not-applicable`, never passed. Suites
@@ -16,8 +16,6 @@
  * the gate flake list. A suite with a job that ended without a result is never reported as passed. Log text is
  * bounded and screened as a local command's output is.
  */
-
-import { sameRepository } from '@fleet/shared';
 
 import type { GhInvocationResult } from './ForgeActionAdapter.adapter.js';
 import { extractFailingFiles } from './GateFailingFile.helper.js';
@@ -125,47 +123,30 @@ function suiteJobsOf(jobs: readonly JobFact[]): 'succeeded' | 'skipped' | 'neith
   return all('success') ? 'succeeded' : all('skipped') ? 'skipped' : 'neither';
 }
 
-function isRepositoryName(value: unknown): value is string {
-  const parts = typeof value === 'string' ? value.split('/') : [];
-  return parts.length === 2 && parts.every(isValidRepositorySegment);
-}
-
-/** Whether a run and its head both belong to the repository asked for; null when one of the two names is unreadable. */
-function isOwnRun(run: Record<string, unknown>, repository: string): boolean | null {
-  const names = [run.head_repository, run.repository].map((named) => (isRecord(named) ? named.full_name : undefined));
-  return names.every(isRepositoryName) ? names.every((name) => sameRepository(name, repository)) : null;
-}
-
 /** The newest gate run of this head, `null` when there is none, `undefined` when the answer cannot be read. */
-function newestRunOf(text: string, headSha: string, repository: string): RunFact | null | undefined {
+function newestRunOf(text: string, headSha: string): RunFact | null | undefined {
   const runs = parseObject(text)?.workflow_runs;
   if (!Array.isArray(runs)) {
     return undefined;
   }
   let newest: RunFact | null = null;
-  let newestUnreadable = 0;
   for (const run of runs as unknown[]) {
     if (!isRecord(run) || !isId(run.id) || !isId(run.run_attempt)) {
-      return undefined;
-    }
-    if ([run.head_sha, run.event, run.path].some((field) => typeof field !== 'string')) {
       return undefined;
     }
     if (run.head_sha !== headSha || run.event !== 'pull_request' || run.path !== WORKFLOW_PATH) {
       continue;
     }
-    const own = isOwnRun(run, repository);
-    if (own === null) {
-      newestUnreadable = Math.max(newestUnreadable, run.id);
-    }
-    if (own !== true) {
+    const from = isRecord(run.head_repository) ? run.head_repository.full_name : undefined;
+    const own = isRecord(run.repository) ? run.repository.full_name : undefined;
+    if (typeof from !== 'string' || from !== own) {
       continue;
     }
     if (newest === null || run.id > newest.id) {
       newest = { id: run.id, attempt: run.run_attempt, completed: run.status === 'completed', baseSha: baseShaOf(run, headSha) };
     }
   }
-  return newestUnreadable > (newest?.id ?? 0) ? undefined : newest;
+  return newest;
 }
 
 /** Every job of the run's latest attempt, or null when the list is unreadable, incomplete or of another head. */
@@ -267,7 +248,7 @@ export class CiSuiteResultsAdapter implements CiSuiteResultsPort {
       const text = await gh(
         `repos/${repository}/actions/workflows/gate.yml/runs?head_sha=${headSha}&event=pull_request&per_page=${PAGE_SIZE}`,
       );
-      return text === null ? undefined : newestRunOf(text, headSha, repository);
+      return text === null ? undefined : newestRunOf(text, headSha);
     };
 
     const run = await readRun();

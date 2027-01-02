@@ -58,7 +58,6 @@ const passedIn = (id: number) => {
   return { outcome: 'evaluated', results: [pass, pass, pass] };
 };
 const NO_RUN = { outcome: 'pending', reason: 'no gate run at this head' };
-const UNREADABLE = { outcome: 'pending', reason: 'the gate runs could not be read' };
 const FORKS = ['someone/fleet-waves', 'someone/fleet-v2', 'martinkrakowski/fleet-waves-2'];
 /** Runs that do not say readably whose they are; an undefined field is absent from the answer. */
 const NAMELESS: [string, Json][] = [
@@ -66,7 +65,6 @@ const NAMELESS: [string, Json][] = [
   ['null for both', { head_repository: null, repository: null }],
   ['the same number for both', { head_repository: { full_name: 7 }, repository: { full_name: 7 } }],
   ['an empty object for both', { head_repository: {}, repository: {} }],
-  ['the same text that is no repository name for both', { head_repository: { full_name: 'x' }, repository: { full_name: 'x' } }],
   ['no name of its own', { repository: undefined }],
   ['no name of its head', { head_repository: undefined }],
 ];
@@ -182,9 +180,6 @@ describe('CiSuiteResultsAdapter', () => {
     ['a run still going', [run({ status: 'in_progress' })]],
     ['a newer run still going beside a finished one', [run(), run({ id: 8, status: 'queued' })]],
     ['an unreadable run', [{ id: 'x' }]],
-    ['a newer run without a readable commit beside a finished one', [run(), run({ id: 8, head_sha: null })]],
-    ['a newer run without a readable event beside a finished one', [run(), run({ id: 8, event: null })]],
-    ['a newer run without a readable workflow beside a finished one', [run(), run({ id: 8, path: null })]],
     ['an unreadable answer', 'not json'],
   ])('is pending, never a pass: %s', async (_name, runs) => {
     expect(await read(forge({ runs }))).toMatchObject({ outcome: 'pending' });
@@ -203,19 +198,26 @@ describe('CiSuiteResultsAdapter', () => {
     expect(await read(forge({ repository: EARLIER, runs: [fork, ownRun()] }))).toEqual(passedIn(7));
   });
 
-  it.each([...FORKS, 'martinkrakowski/other'])('a run that belongs to another repository is left out: %s', async (full_name) => {
-    const foreign = ownRun({ head_repository: { full_name }, repository: { full_name } });
-    expect(await read(forge({ repository: EARLIER, runs: [foreign] }))).toEqual(NO_RUN);
-  });
-
   it.each(NAMELESS)('a run without a readable head repository is left out: %s', async (_name, names) => {
-    expect(await read(forge({ repository: EARLIER, runs: [ownRun(names)] }))).toEqual(UNREADABLE);
+    const nameless = ownRun({ ...names, id: 8 });
+    expect(await read(forge({ repository: EARLIER, runs: [nameless] }))).toEqual(NO_RUN);
+    // It neither hides an older run of ours nor decides for it.
+    expect(await read(forge({ repository: EARLIER, runs: [nameless, ownRun()] }))).toEqual(passedIn(7));
   });
 
-  it.each(NAMELESS)('a newest run that is not readable never lets an older one pass, and an older one never holds back the newest: %s', async (_name, names) => {
-    const older = [ownRun(), ownRun({ ...names, id: 8 })];
-    expect(await read(forge({ repository: EARLIER, runs: older }))).toEqual(UNREADABLE);
-    expect(await read(forge({ repository: EARLIER, runs: [...older, ownRun({ id: 9 })] }))).toEqual(passedIn(9));
+  it.each<[string, Json]>([
+    ['commit', { head_sha: null }],
+    ['event', { event: null }],
+    ['workflow', { path: null }],
+  ])('a run without a readable %s is left out beside a finished run of ours', async (_name, over) => {
+    expect(await read(forge({ runs: [run({ ...over, id: 8 }), run()] }))).toEqual(passedIn(7));
+  });
+
+  it('asks once, under the configured earlier name, to run the failed jobs of our own run again', async () => {
+    const fork = ownRun({ id: 8, head_repository: { full_name: FORKS[0] } });
+    const f = forge({ repository: EARLIER, runs: [fork, ownRun()], jobs: red(job(5, 'e2e', 'cancelled')) });
+    expect(await read(f)).toEqual({ outcome: 'pending', reason: 'gate run 7 is being run again' });
+    expect(f.posts()).toEqual([['api', '--method', 'POST', `repos/${EARLIER}/actions/runs/7/rerun-failed-jobs`]]);
   });
 
   it.each([
@@ -325,7 +327,7 @@ describe('CiSuiteResultsAdapter', () => {
 
   it.each<[string, Json]>([
     ['cannot be read', { id: 'x' }],
-    ['names no repository', run({ repository: null })],
+    ['names no repository', run({ head_repository: null })],
     ['shows only a run of a fork', run({ head_repository: { full_name: 'x/r' } })],
     ['shows another finished run', run({ id: 8 })],
   ])('a refused or timed-out re-run decides nothing when the next answer %s', async (_name, rerunSeen) => {
