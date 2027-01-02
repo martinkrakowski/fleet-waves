@@ -312,6 +312,8 @@ describe('DetachedReviewJobAdapter', { timeout: 30_000 }, () => {
     expect(await adapter.status({ requestId: ID })).toEqual({ state: 'lost' });
     await startReserved(adapter, jobOf());
     await started();
+    // The copy is the last file the job makes: a removal beside a job that still writes fails.
+    expect(await until(() => existsSync(join(dirOf(), 'stdin.copy')), (ok) => ok)).toBe(true);
     rmSync(dirOf(), { recursive: true, force: true });
     expect(await adapter.status({ requestId: ID })).toEqual({ state: 'lost' });
   });
@@ -467,13 +469,18 @@ describe('DetachedReviewJobAdapter', { timeout: 30_000 }, () => {
     });
 
     describe('waiting reviews that no longer ask', () => {
+      /** One time for all reviews of a test, so that "the same second" stays the same while the files are written. */
+      let now = 0;
+      beforeEach(() => {
+        now = nowSec();
+      });
       /** Places a waiting review: first refused `waited` seconds ago, asked last `asked` seconds ago. */
       function waiting(n: number, waited: number, asked: number, seat = 'seat-1'): void {
         mkdirSync(join(root, 'slots'), { recursive: true, mode: 0o700 });
         const name = slot(`queue-${nth(n)}`);
         const digest = createHash('sha256').update(seat).digest('hex').slice(0, 16);
-        writeFileSync(name, `${nowSec() - waited} ${digest} ${nth(n)}\n`, { mode: 0o600 });
-        utimesSync(name, nowSec() - asked, nowSec() - asked);
+        writeFileSync(name, `${now - waited} ${digest} ${nth(n)}\n`, { mode: 0o600 });
+        utimesSync(name, now - asked, now - asked);
       }
 
       it('a recorded queue: no job on the seat, three older reviews asked once, the fourth asks in every pass and is served', async () => {
