@@ -7,6 +7,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { types } from 'node:util';
+import { laneStartPrompt } from '@fleet/hostd-protocol';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import type { AttemptRecord, LaneFolderRecord } from '../../../../domain/execution-records.js';
@@ -51,11 +52,14 @@ afterEach(() => {
 });
 
 const executor: CommandExecutorPort = {
-  run: (argv) => new Promise((resolve) => {
-    execFile(argv[0]!, argv.slice(1), { env: GIT_ENV }, (error, stdout, stderr) => {
+  run: (argv, options) => new Promise((resolve) => {
+    const child = execFile(argv[0]!, argv.slice(1), { env: GIT_ENV }, (error, stdout, stderr) => {
       const code = error === null ? 0 : error.code;
       resolve({ exitCode: typeof code === 'number' ? code : null, signal: null, stdout, stderr });
     });
+    if (options?.input !== undefined) {
+      child.stdin?.end(options.input);
+    }
   }),
 };
 
@@ -175,7 +179,7 @@ async function setup(laneFolder?: LaneFolderRecord) {
     runId: RUN_ID, lease: { holderId: 'driver', fence: 1 }, halted: false, nowIso: NOW,
   });
   return {
-    deps, worktree, remote, base, first, second, pullRequest, reads, publish, advance, runJournal,
+    deps, worktree, remote, base, first, second, pullRequest, reads, publish, advance, runJournal, executionJournal,
     headOf: () => git(worktree, 'rev-parse', 'HEAD'),
     collectedHead: async () => (await attemptRepo.findAttemptById('attempt-3'))?.artifacts?.headCommit,
     collectDetail: async () =>
@@ -447,4 +451,271 @@ describe('WorkspaceAdapter keepPublishedHead', () => {
     })).toEqual({ outcome: 'replaced' });
     expect(lane.headOf()).toBe(moved);
   }, 30_000);
+});
+
+describe('the lines a commit message must not carry', () => {
+  const CO_AUTHOR = 'Co-authored-by: Example <example@example.invalid>';
+
+  /** One more commit of the round, with exactly this message. */
+  function commitMessage(lane: Lane, content: string, message: string, ...flags: string[]): string {
+    commit(lane.worktree, content, ...flags);
+    git(lane.worktree, 'commit', '--quiet', '--amend', '--cleanup=verbatim', '-m', message);
+    return git(lane.worktree, 'rev-parse', 'HEAD');
+  }
+
+  /** The raw commit object, trailing newlines included. */
+  function rawCommit(lane: Lane, head: string): string {
+    return execFileSync('git', ['-C', lane.worktree, 'cat-file', 'commit', head], { env: GIT_ENV, encoding: 'utf8' });
+  }
+
+  async function notes(lane: Lane): Promise<string[]> {
+    const entries = await lane.executionJournal.listJournalEntriesForAttempt('attempt-3');
+    return entries.flatMap(({ detail }) => (detail?.startsWith('commit messages ') ? [detail] : []));
+  }
+
+  it('leave the commits of the round before the head is collected, and nothing else changes', async () => {
+    const lane = await setup();
+    const one = commitMessage(lane, 'third\n', `One\n\nWhy – it is needed.\n\n${CO_AUTHOR}\nRefs: 12\n`);
+    const two = commitMessage(lane, 'fourth\n', 'Two\n');
+    const three = commitMessage(lane, 'fifth\n', `Three\n\nBody  \n\n${CO_AUTHOR}\n`);
+    writeFileSync(join(lane.worktree, 'late.txt'), 'not committed\n');
+
+    expect(await lane.advance()).toMatchObject(COLLECTED);
+
+    const head = lane.headOf();
+    expect(await lane.collectedHead()).toBe(head);
+    const commits = git(lane.worktree, 'rev-list', '--reverse', `${lane.second}..${head}`).split('\n');
+    expect(commits).toHaveLength(3);
+    const expected = [
+      rawCommit(lane, one).replace(CO_AUTHOR + '\n', ''),
+      rawCommit(lane, two).replace(`parent ${one}`, `parent ${commits[0]}`),
+      rawCommit(lane, three).replace(`parent ${two}`, `parent ${commits[1]}`).replace(`\n${CO_AUTHOR}\n`, ''),
+    ];
+    // Tree, author, committer and dates are in the compared objects.
+    expect(commits.map((commitId) => rawCommit(lane, commitId))).toEqual(expected);
+    expect(git(lane.worktree, 'rev-parse', `${commits[0]}^`)).toBe(lane.second);
+    expect(git(lane.worktree, 'symbolic-ref', '--short', 'HEAD')).toBe(BRANCH);
+    expect(git(lane.worktree, 'status', '--porcelain')).toBe('?? late.txt');
+    expect(await notes(lane)).toEqual(['commit messages cleaned, head ' + head.slice(0, 12)]);
+  }, 30_000);
+
+  const lines: readonly (readonly [string, boolean])[] = [
+    [CO_AUTHOR, true],
+    ['CO-AUTHORED-BY: Example <example@example.invalid>', true],
+    ['Claude-Session: https://claude.ai/code/session_1', true],
+    ['🤖 Generated with [Claude Code](https://claude.com/claude-code)', true],
+    ['Generated with Claude', true],
+    ['https://claude.ai/code/session_1', true],
+    ['Session: https://claude.ai/code/session_1', true],
+    ['Implemented-By: agy model-1', false],
+    ['Fleet-Attempt: attempt-3', false],
+    ['Generated with the sync command.', false],
+    ['The check refuses a Co-Authored-By: line.', false],
+    ['See https://claude.ai/code/docs for the format.', false],
+  ];
+  it.each(lines)('are decided in one place: %s', async (line, removed) => {
+    const lane = await setup();
+    const head = commitMessage(lane, 'third\n', `Work\n\n${line}\n\nEnd\n`);
+    expect(await lane.advance()).toMatchObject(COLLECTED);
+    expect(rawCommit(lane, lane.headOf())).toBe(removed ? rawCommit(lane, head).replace(line + '\n', '') : rawCommit(lane, head));
+    expect(lane.headOf() === head).toBe(!removed);
+  }, 30_000);
+
+  it('stay out of a commit of an earlier round, which is never written again', async () => {
+    const lane = await setup();
+    git(lane.worktree, 'commit', '--quiet', '--amend', '-m', `Second\n\n${CO_AUTHOR}`);
+    const reviewed = lane.headOf();
+    const added = commit(lane.worktree, 'third\n');
+    const adapter = new WorkspaceAdapter({ executor });
+    const clean = () => adapter.cleanCommitMessages({ worktreePath: lane.worktree, sinceCommit: reviewed });
+    expect(await clean()).toEqual({ outcome: 'clean' });
+    expect(lane.headOf()).toBe(added);
+    // Beside a commit of this round that is written again, the earlier one keeps its id and its line.
+    const own = commitMessage(lane, 'fourth\n', `Work\n\n${CO_AUTHOR}\n`);
+    expect(await clean()).toEqual({ outcome: 'cleaned', headCommit: lane.headOf() });
+    expect(lane.headOf()).not.toBe(own);
+    expect(git(lane.worktree, 'rev-parse', 'HEAD~2')).toBe(reviewed);
+    expect(rawCommit(lane, reviewed)).toContain(CO_AUTHOR);
+  }, 30_000);
+
+  it('are gone after a collection that stopped half way and is repeated', async () => {
+    const lane = await setup();
+    commitMessage(lane, 'third\n', `Work\n\n${CO_AUTHOR}\n`);
+    const collector = lane.deps.collectAttemptArtifacts;
+    lane.deps.collectAttemptArtifacts = { collectAttemptArtifacts: async () => { throw new Error('crash'); } } as never;
+    await expect(lane.advance()).rejects.toThrow('crash');
+    const cleaned = lane.headOf();
+    lane.deps.collectAttemptArtifacts = collector;
+    expect(await lane.advance()).toMatchObject(COLLECTED);
+    expect([lane.headOf(), await lane.collectedHead()]).toEqual([cleaned, cleaned]);
+    expect(await notes(lane)).toHaveLength(1);
+  }, 30_000);
+
+  it('leave an amended published commit to be rebuilt as before', async () => {
+    const lane = await setup();
+    commitMessage(lane, 'third\n', `Work\n\n${CO_AUTHOR}\n`, '--amend');
+    expect(await lane.advance()).toMatchObject(COLLECTED);
+    expect(await lane.collectDetail()).toBe('published-head-kept');
+    expect(git(lane.worktree, 'rev-parse', 'HEAD^')).toBe(lane.second);
+    expect(await notes(lane)).toEqual(['commit messages left as they are: not-linear']);
+  }, 30_000);
+
+  it('are read in a commit without a parent, which is never written again', async () => {
+    const lane = await setup();
+    const adapter = new WorkspaceAdapter({ executor });
+    git(lane.worktree, 'checkout', '--quiet', '--orphan', 'alone');
+    for (const [message, answer] of [
+      ['Work\n', { outcome: 'clean' }],
+      [`Work\n\n${CO_AUTHOR}\n`, { outcome: 'left', reason: 'not-linear' }],
+    ] as const) {
+      git(lane.worktree, 'update-ref', '-d', 'HEAD');
+      git(lane.worktree, 'commit', '--quiet', '--allow-empty', '--cleanup=verbatim', '-m', message);
+      const head = lane.headOf();
+      expect(await adapter.cleanCommitMessages({ worktreePath: lane.worktree, sinceCommit: lane.second })).toEqual(answer);
+      expect(lane.headOf()).toBe(head);
+    }
+  }, 30_000);
+
+  const kept: readonly (readonly [string, string, (lane: Lane) => void])[] = [
+    ['the round merged another branch', 'not-linear', (lane) => {
+      git(lane.worktree, 'checkout', '--quiet', '-b', 'side', lane.second);
+      git(lane.worktree, 'commit', '--quiet', '--allow-empty', '-m', 'side');
+      git(lane.worktree, 'checkout', '--quiet', BRANCH);
+      git(lane.worktree, 'merge', '--quiet', '--no-ff', '--no-edit', 'side');
+    }],
+    ['a commit was already pushed', 'already-pushed', (lane) => {
+      git(lane.worktree, 'update-ref', 'refs/remotes/origin/lane', 'HEAD');
+      commit(lane.worktree, 'fourth\n');
+    }],
+    ['there are more commits than the limit', 'too-many-commits', (lane) => {
+      for (let index = 0; index < 20; index += 1) {
+        git(lane.worktree, 'commit', '--quiet', '--allow-empty', '-m', 'more');
+      }
+    }],
+    ['the subject itself is such a line', 'message-fixed', (lane) => {
+      git(lane.worktree, 'commit', '--quiet', '--amend', '-m', CO_AUTHOR, '-m', 'Body');
+    }],
+    ['the message has an encoding of its own', 'message-fixed', (lane) => {
+      git(lane.worktree, '-c', 'i18n.commitEncoding=ISO-8859-1', 'commit', '--quiet', '--amend', '--no-edit');
+    }],
+    ['the message is not valid UTF-8', 'message-fixed', (lane) => {
+      const raw = Buffer.concat([Buffer.from(rawCommit(lane, 'HEAD')), Buffer.from([0xff, 0x0a])]);
+      const head = execFileSync('git', ['-C', lane.worktree, 'hash-object', '-t', 'commit', '-w', '--stdin'], { env: GIT_ENV, input: raw });
+      git(lane.worktree, 'update-ref', 'HEAD', head.toString().trim());
+    }],
+    ['a cherry-pick is in progress', 'worktree-busy', (lane) => {
+      writeFileSync(join(lane.worktree, '.git', 'CHERRY_PICK_HEAD'), lane.base + '\n');
+    }],
+    ['no branch is checked out', 'worktree-busy', (lane) => { git(lane.worktree, 'checkout', '--quiet', '--detach'); }],
+  ];
+  it.each(kept)('stay, and the round is collected with a note, when %s', async (_name, reason, change) => {
+    const lane = await setup();
+    commitMessage(lane, 'third\n', `Work\n\n${CO_AUTHOR}\n`);
+    change(lane);
+    const head = lane.headOf();
+    const refs = git(lane.worktree, 'for-each-ref', '--format=%(refname) %(objectname)');
+    expect(await lane.advance()).toMatchObject(COLLECTED);
+    expect([lane.headOf(), await lane.collectedHead()]).toEqual([head, head]);
+    expect(git(lane.worktree, 'for-each-ref', '--format=%(refname) %(objectname)')).toBe(refs);
+    expect(await notes(lane)).toEqual(['commit messages left as they are: ' + reason]);
+  }, 30_000);
+
+  /** The real commands, with one answer replaced or one thing done before a command runs. */
+  function adapterWith(step: string, act: (argv: readonly string[]) => Promise<string | null>): WorkspaceAdapter {
+    return new WorkspaceAdapter({
+      executor: {
+        run: async (argv, options) => {
+          const answer = argv.includes(step) ? await act(argv) : null;
+          return answer === null ? executor.run(argv, options) : { exitCode: 0, signal: null, stdout: answer, stderr: '' };
+        },
+      },
+    });
+  }
+
+  const doubts: readonly (readonly [string, string, (lane: Lane) => (argv: readonly string[]) => Promise<string | null>, object])[] = [
+    ['the clone has a setting that is not trusted', 'rev-list', (lane) => {
+      git(lane.worktree, 'config', 'filter.example.smudge', 'cat');
+      return async () => null;
+    }, { outcome: 'error' }],
+    ['git does not list the commits', 'rev-list', () => async () => { throw new Error('down'); }, { outcome: 'error' }],
+    ['git answers with the text of another commit', 'cat-file', (lane) => async (argv) =>
+      rawCommit(lane, argv.at(-1)!) + 'more\n', { outcome: 'left', reason: 'message-fixed' }],
+    ['the first of two commits is not stored', 'hash-object', (lane) => {
+      commit(lane.worktree, 'fourth\n');
+      let calls = 0;
+      return async () => ((calls += 1) === 1 ? 'e'.repeat(40) : null);
+    }, { outcome: 'error' }],
+    ['the new head has another tree', 'rev-parse', () => async (argv) =>
+      argv.filter((arg) => arg.endsWith('^{tree}')).length === 2 ? 'a\nb\n' : null, { outcome: 'error' }],
+    ['the lane commits before the branch is moved', 'update-ref', (lane) => async () => {
+      commit(lane.worktree, 'late\n');
+      return null;
+    }, { outcome: 'left', reason: 'head-moved' }],
+  ];
+  it.each(doubts)('move no branch to an unproved head: %s', async (_name, step, act, answer) => {
+    const lane = await setup();
+    const head = commitMessage(lane, 'third\n', `Work\n\n${CO_AUTHOR}\n`);
+    expect(await adapterWith(step, act(lane)).cleanCommitMessages({ worktreePath: lane.worktree, sinceCommit: lane.second }))
+      .toEqual(answer);
+    expect(git(lane.worktree, 'rev-list', 'HEAD').split('\n')).toContain(head);
+  }, 30_000);
+
+  it('stay, and the round is collected with a note, when git gives no answer', async () => {
+    const lane = await setup();
+    const head = commitMessage(lane, 'third\n', `Work\n\n${CO_AUTHOR}\n`);
+    // No method: no note of its own. An answer without a result: one note.
+    for (const [cleanCommitMessages, noted] of [
+      [undefined, []],
+      [async () => ({ outcome: 'error' as const }), ['commit messages left as they are: no answer']],
+    ] as const) {
+      const workspace = new WorkspaceAdapter({ executor });
+      Object.defineProperty(workspace, 'cleanCommitMessages', { value: cleanCommitMessages });
+      const step = new CommitEditOnlyAttemptUseCase({
+        attemptRepo: lane.deps.attemptRepo, journal: lane.executionJournal, workspace, artifactPort: lane.deps.artifactPort!,
+        laneDiffCheckFor: () => null, editOnlyModeOf: () => 'not-edit-only',
+      });
+      expect(await step.commitEditOnlyAttempt({ attemptId: 'attempt-3', nowIso: NOW })).toEqual({ outcome: 'not-applicable' });
+      expect(await notes(lane)).toEqual(noted);
+    }
+    expect(lane.headOf()).toBe(head);
+  }, 30_000);
+
+  it('stay with one note when the step throws or finds the same reason again', async () => {
+    const lane = await setup();
+    const head = commitMessage(lane, 'third\n', `Work\n\n${CO_AUTHOR}\n`);
+    const workspace = new WorkspaceAdapter({ executor });
+    const step = new CommitEditOnlyAttemptUseCase({
+      attemptRepo: lane.deps.attemptRepo, journal: lane.executionJournal, workspace, artifactPort: lane.deps.artifactPort!,
+      laneDiffCheckFor: () => null, editOnlyModeOf: () => 'not-edit-only',
+    });
+    const collectTwice = async () => {
+      for (let pass = 0; pass < 2; pass += 1) {
+        expect(await step.commitEditOnlyAttempt({ attemptId: 'attempt-3', nowIso: NOW })).toEqual({ outcome: 'not-applicable' });
+      }
+      return notes(lane);
+    };
+    const real = workspace.cleanCommitMessages.bind(workspace);
+    workspace.cleanCommitMessages = async () => { throw new Error('down'); };
+    expect(await collectTwice()).toEqual(['commit messages left as they are: no answer']);
+    workspace.cleanCommitMessages = real;
+    git(lane.worktree, 'update-ref', 'refs/remotes/origin/lane', 'HEAD');
+    expect(await collectTwice()).toEqual([
+      'commit messages left as they are: no answer', 'commit messages left as they are: already-pushed',
+    ]);
+    expect(lane.headOf()).toBe(head);
+  }, 30_000);
+
+  it('stay in a lane that works in a repository of its own', async () => {
+    const lane = await setup({ form: 'own', baseCommit: 'c'.repeat(40), receivedHead: null });
+    const head = commitMessage(lane, 'third\n', `Work\n\n${CO_AUTHOR}\n`);
+    await lane.advance();
+    expect([lane.headOf(), await notes(lane)]).toEqual([head, []]);
+  }, 30_000);
+
+  it('are named in the prompt that starts a lane', () => {
+    const rule = laneStartPrompt('.lane/brief.md').split('\n').find((line) => line.includes('commit message'));
+    for (const name of ['Co-Authored-By', 'Claude-Session', 'Generated with', 'session link']) {
+      expect(rule).toContain(name);
+    }
+  });
 });
