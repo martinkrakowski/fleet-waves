@@ -554,7 +554,7 @@ export interface ReadFileFirstLineRequest {
 /**
  * `not-found`: the forge shows the repository, and it has no such commit or the commit has no such file. A
  * repository that is missing or not shown is `unavailable`, and so is a path that is a link and not a file.
- * The line is the text as the forge decodes it.
+ * The line is the text as the forge decodes it, up to the first line feed; a carriage return before it stays.
  */
 export type ReadFileFirstLineResult =
   | { readonly outcome: 'found'; readonly firstLine: string }
@@ -624,7 +624,7 @@ export interface ForgeReadPort {
   listPullRequestFileSizes?(request: ListPullRequestFileSizesRequest): Promise<ListPullRequestFileSizesResult>;
   /** What changed between two commits, in one call; mutates nothing. One unreadable file makes the whole answer unavailable. */
   readCommitChanges?(request: ReadCommitChangesRequest): Promise<ReadCommitChangesResult>;
-  /** The first line of one file at one commit, without its line end; mutates nothing. */
+  /** The first line of one file at one commit, without its line feed; mutates nothing. */
   readFileFirstLine?(request: ReadFileFirstLineRequest): Promise<ReadFileFirstLineResult>;
   /** Whether the repository is public or private (`internal` is private); mutates nothing. */
   readRepositoryVisibility?(request: ReadRepositoryVisibilityRequest): Promise<ReadRepositoryVisibilityResult>;

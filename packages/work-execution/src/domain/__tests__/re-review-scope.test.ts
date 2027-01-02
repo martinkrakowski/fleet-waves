@@ -235,12 +235,29 @@ describe('findings reported again as [unresolved]', () => {
     expect(open(['[unresolved] p-1. x'])).toEqual(['p-1', 'p-1.']);
   });
 
-  it.each(['[resolved] p-1: fixed', '[resolved] p-1.', '[resolved] `p-1`', '[resolved]p-1', '[resolved] p-10', '[resolved]', '[resolved] ', '**[resolved] p-1**', '- [resolved] p-1', '[resolved] P-1'])(
+  it.each(['[resolved] p-1:fixed', '[resolved] p-1.5 fixed', '[resolved] p-1:: fixed', '[resolved] p-1, fixed', '[resolved] p-1; fixed', '[resolved] `p-1`', '[resolved]p-1', '[resolved] p-10', '[resolved]', '[resolved] ', '**[resolved] p-1**', '- [resolved] p-1', '[resolved] P-1'])(
     '%j is no exact verdict, so p-1 stays open',
     (summary) => {
       expect(partitionReReview({ ...base, findings: [f('nit', summary, 'src/a.ts')] }).unresolvedPriorIds).toEqual(['p-1']);
     },
   );
+
+  // The wording of recorded answers, with made-up ids of the real form.
+  const ID = 'rr-assessment-attempt-01AAAAAAAAAAAAAAAAAAAAAAAA-0a1b2c3d-review-0123456789ABCDEF0123456789:review-';
+  it.each([
+    [1, `[resolved] ${ID}1: Pinned directory handles prevent symlink redirection.`],
+    [2, `[resolved] ${ID}2.`],
+    [1, `[resolved] ${ID}1. Normal starts are now snapshotted and malformed inputs are refused.`],
+  ])('a verdict on finding %i with one mark after the id clears that finding only: %j', (number, summary) => {
+    const prior = [1, 2, 10].map((n) => ({ findingId: `${ID}${n}`, filePath: 'src/a.ts' }));
+    const open = (findings: ReturnType<typeof f>[]) => partitionReReview({ ...base, prior, findings }).unresolvedPriorIds;
+    const others = prior.map(({ findingId }) => findingId).filter((id) => id !== `${ID}${number}`);
+    expect(open([f('nit', summary, 'src/a.ts')])).toEqual(others);
+    // The other rules of a verdict stay: its file, its severity, and no word that reopens the id.
+    expect(open([f('nit', summary, 'src/other.ts')])).toHaveLength(3);
+    expect(open([f('major', summary, 'src/a.ts')])).toHaveLength(3);
+    expect(open([f('nit', summary, 'src/a.ts'), f('nit', `[unresolved] ${ID}${number}: still open`, 'src/a.ts')])).toHaveLength(3);
+  });
 
   it.each(['The finding p-1 is not [resolved] yet', '*[resolved] p-1', '    [resolved] p-1'])(
     '%j does not start with the tag, so p-1 stays open',

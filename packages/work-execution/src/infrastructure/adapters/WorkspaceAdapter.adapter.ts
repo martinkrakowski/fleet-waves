@@ -20,6 +20,7 @@
  */
 
 import { GIT_CONFIG_ARGS } from './LaneDiffCheckAdapter.adapter.js';
+import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import { types } from 'node:util';
 
@@ -31,6 +32,8 @@ import {
   type ReadMainConflictRequest,
   type ReadMainConflictResult,
   type CheckoutExistingBranchWorktreeResult,
+  type CleanCommitMessagesRequest,
+  type CleanCommitMessagesResult,
   type IsStrictDescendantRequest,
   type IsStrictDescendantResult,
   type KeepPublishedHeadRequest,
@@ -930,7 +933,69 @@ async function removeCleanListedWorktree(
   return { outcome: 'removed', branchTip };
 }
 const COMMIT_HEAD_PATTERN = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+/** More commits than this in one round are left as they are: every one costs a command on the lane host. */
+const CLEANED_COMMITS_MAX = 20;
 const COMMIT_ATTEMPT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+// The one place that decides which lines a commit message of this platform must not carry (a co-author or session
+// line, a tool credit, a session link), and the rewrite of one raw commit object without them. Pure.
+
+/** Each pattern reads one whole line from its start; a mention further in the line does not match. */
+const UNWANTED_LINES: readonly RegExp[] = [
+  /^\s*co-authored-by\s*:/i,
+  /^\s*claude-session\s*:/i,
+  // The tool credit, with or without an emoji before it: it names a link or Claude.
+  /^[^\p{L}\p{N}]*generated with\b.*(?:https?:\/\/|\bclaude\b)/iu,
+  // A session link alone on its line, with or without a label.
+  /^[^\p{L}\p{N}]*(?:[\p{L}-]+:\s*)?<?https?:\/\/claude\.ai\/\S+\s*$/iu,
+];
+
+/** Headers that a rewrite cannot carry over unchanged: a signature covers the message, an encoding its bytes. */
+const FIXED_HEADERS = /^(?:gpgsig|gpgsig-sha256|encoding|mergetag) /m;
+
+function isUnwantedCommitLine(line: string): boolean {
+  return UNWANTED_LINES.some((pattern) => pattern.test(line));
+}
+
+/** The message without such lines and without the blank lines they leave at its end, else the same text. */
+function withoutUnwantedLines(message: string): string {
+  const lines = message.split('\n');
+  const kept = lines.filter((line) => !isUnwantedCommitLine(line));
+  if (kept.length === lines.length) {
+    return message;
+  }
+  while (kept.at(-1) === '') {
+    kept.pop();
+  }
+  return [...kept, ''].join('\n');
+}
+
+/** Whether the message of this raw commit object has such a line. */
+function carriesUnwantedLine(raw: string): boolean {
+  return raw.slice(raw.indexOf('\n\n') + 2).split('\n').some(isUnwantedCommitLine);
+}
+
+/** The id git gives to this commit object, in the hash that `like` (an id of the same repository) uses. */
+function commitObjectId(raw: string, like: string): string {
+  const bytes = Buffer.from(raw, 'utf8');
+  return createHash(like.length === 64 ? 'sha256' : 'sha1')
+    .update(`commit ${bytes.length}\0`).update(bytes).digest('hex');
+}
+
+/**
+ * One raw commit object on `parent` instead of `oldParent` and without the unwanted lines; tree, author, committer
+ * and dates are the same bytes. Null when it cannot be rewritten faithfully or nothing but such lines would be left.
+ */
+function cleanedCommitObject(raw: string, oldParent: string, parent: string): string | null {
+  const end = raw.indexOf('\n\n');
+  const header = raw.slice(0, end + 1);
+  const message = withoutUnwantedLines(raw.slice(end + 2));
+  const subject = raw.slice(end + 2).split('\n', 1)[0]!;
+  if (end < 0 || FIXED_HEADERS.test(header) || isUnwantedCommitLine(subject) || message.trim() === '') {
+    return null;
+  }
+  return header.replace(`\nparent ${oldParent}\n`, `\nparent ${parent}\n`) + '\n' + message;
+}
 
 /**
  * The commit message of one edit-only attempt: a subject line and the two
@@ -2193,6 +2258,96 @@ export class WorkspaceAdapter implements WorkspacePort {
       : { outcome: 'replaced' };
   }
 
+  async cleanCommitMessages(request: CleanCommitMessagesRequest): Promise<CleanCommitMessagesResult> {
+    const { worktreePath, sinceCommit } = request;
+    if (worktreeRootRefusal(worktreePath) !== null || !COMMIT_HEAD_PATTERN.test(sinceCommit)) {
+      return { outcome: 'error' };
+    }
+    try {
+      const executor = this.executorFor(request.recordedHost);
+      const git = async (args: readonly string[]): Promise<string> => {
+        const run = await executor.run(ancestryGitArgv(worktreePath, args), { timeoutMs: GIT_TIMEOUT_MS });
+        if (run.exitCode !== 0 || run.error !== undefined) {
+          throw new Error('git ' + args[0] + ' failed');
+        }
+        return run.stdout;
+      };
+      // Newest first, `<commit> <parent>...`.
+      const limit = '--max-count=' + String(CLEANED_COMMITS_MAX + 1);
+      const listed = (await git(['rev-list', '--topo-order', '--parents', limit, 'HEAD', '^' + sinceCommit])).trim();
+      const commits = listed === '' ? [] : listed.split('\n').map((line) => line.split(' '));
+      const raws: string[] = [];
+      for (const [commit] of commits) {
+        raws.push(await git(['cat-file', 'commit', commit!]));
+      }
+      if (!raws.some(carriesUnwantedLine)) {
+        return { outcome: 'clean' };
+      }
+      if (commits.length > CLEANED_COMMITS_MAX) {
+        return { outcome: 'left', reason: 'too-many-commits' };
+      }
+      if (commits.some((ids, index) => ids.length !== 2 || ids[1] !== (commits[index + 1]?.[0] ?? sinceCommit))) {
+        return { outcome: 'left', reason: 'not-linear' };
+      }
+      const head = commits[0]![0]!;
+      const unpushed = await git(['rev-list', '--count', head, '^' + sinceCommit, '--not', '--remotes']);
+      if (unpushed.trim() !== String(commits.length)) {
+        return { outcome: 'left', reason: 'already-pushed' };
+      }
+      return await this.writeCleanedCommits(executor, request, commits.map(([commit]) => commit!), raws);
+    } catch {
+      return { outcome: 'error' };
+    }
+  }
+
+  /** The write half of `cleanCommitMessages`: `commits` and their raw objects, newest first. */
+  private async writeCleanedCommits(
+    executor: CommandExecutorPort,
+    request: CleanCommitMessagesRequest,
+    commits: readonly string[],
+    raws: readonly string[],
+  ): Promise<CleanCommitMessagesResult> {
+    const { worktreePath, sinceCommit } = request;
+    const head = commits[0]!;
+    if ((await this.lacksOwnGitFolder(executor, request)) ||
+      (await checkCloneConfigTrusted(executor, worktreePath, GIT_TIMEOUT_MS)).outcome !== 'trusted') {
+      return { outcome: 'error' };
+    }
+    const checkedOut = await this.laneCommitHeadAndBranch(executor, worktreePath);
+    if ('failure' in checkedOut || (await this.laneCommitMergeState(executor, worktreePath)) !== null) {
+      return { outcome: 'left', reason: 'worktree-busy' };
+    }
+    if (checkedOut.data.head !== head) {
+      return { outcome: 'left', reason: 'head-moved' };
+    }
+    // Every object is made before the first one is written; its id proves that it was read and written byte for byte.
+    const cleaned: { readonly id: string; readonly raw: string }[] = [];
+    let parent = sinceCommit;
+    for (let index = commits.length - 1; index >= 0; index -= 1) {
+      const raw = cleanedCommitObject(raws[index]!, commits[index + 1] ?? sinceCommit, parent);
+      if (raw === null || commitObjectId(raws[index]!, head) !== commits[index]) {
+        return { outcome: 'left', reason: 'message-fixed' };
+      }
+      parent = commitObjectId(raw, head);
+      cleaned.push({ id: parent, raw });
+    }
+    for (const { id, raw } of cleaned) {
+      const written = await this.runCommitGit(executor, worktreePath, ['hash-object', '-t', 'commit', '-w', '--stdin'], raw);
+      if (!written.ok || written.stdout.trim() !== id) {
+        return { outcome: 'error' };
+      }
+    }
+    const trees = await this.runCommitGit(executor, worktreePath, ['rev-parse', head + '^{tree}', parent + '^{tree}']);
+    const [oldTree, newTree] = trees.ok ? trees.stdout.trim().split('\n') : [];
+    if (oldTree === undefined || oldTree !== newTree) {
+      return { outcome: 'error' };
+    }
+    const swapped = await this.runCommitGit(
+      executor, worktreePath, ['update-ref', '-m', 'fleet clean commit messages', checkedOut.data.branchRef, parent, head],
+    );
+    return swapped.ok ? { outcome: 'cleaned', headCommit: parent } : { outcome: 'left', reason: 'head-moved' };
+  }
+
   /** Existence of one absolute path in the worktree's filesystem. */
   private async pathExists(
     worktreePath: string,
@@ -2243,9 +2398,11 @@ export class WorkspaceAdapter implements WorkspacePort {
     executor: CommandExecutorPort,
     worktreePath: string,
     args: readonly string[],
+    input?: string,
   ): Promise<{ ok: true; stdout: string } | { ok: false; reason: string }> {
     const result = await executor.run(pinnedLocalGitArgv(worktreePath, [...COMMIT_GIT_CONFIG, ...args]), {
       timeoutMs: GIT_TIMEOUT_MS,
+      ...(input === undefined ? {} : { input }),
     });
     if (result.exitCode !== 0 || result.error !== undefined) {
       return { ok: false, reason: 'git ' + args[0] + ' failed' };

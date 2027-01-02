@@ -145,7 +145,7 @@ describe('ForgeReadAdapter merge-rule reads', () => {
     });
 
     for (const path of ['a b/c#d.ts', 'a\u{1f600}.ts']) {
-      expect(await adapter.readFileFirstLine({ path, atSha: TO })).toEqual({ outcome: 'found', firstLine: '// first' });
+      expect(await adapter.readFileFirstLine({ path, atSha: TO })).toEqual({ outcome: 'found', firstLine: '// first\r' });
     }
     expect(calls).toEqual([fileCall('a b/c#d.ts'), fileCall('a\u{1f600}.ts')]);
 
@@ -153,6 +153,7 @@ describe('ForgeReadAdapter merge-rule reads', () => {
     const readable: [string, string][] = [
       ['', ''],
       ['only line', 'only line'],
+      ['only line\r', 'only line\r'],
       [`${thousand}\nrest`, thousand],
       ['ok\n\uFFFD', 'ok'],
     ];

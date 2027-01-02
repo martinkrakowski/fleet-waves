@@ -133,3 +133,6 @@ export {
   WILDCARD_WORK_LIMIT,
 } from './wildcard-match.js';
 export type { WildcardOptions } from './wildcard-match.js';
+
+export { BOARD_SOURCES, isOldReading } from './board-sources.js';
+export type { BoardSource } from './board-sources.js';
