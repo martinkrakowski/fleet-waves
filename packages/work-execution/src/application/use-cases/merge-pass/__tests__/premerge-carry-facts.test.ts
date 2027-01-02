@@ -281,6 +281,89 @@ describe('gatherAdoptedPremergeCarry', () => {
     const hostile = new Proxy({}, { get() { throw new Error('trap'); } });
     expect((await gatherAdoptedPremergeCarry(rig().deps, request({ entry: hostile }))).fact.status).toBe('unknown');
   });
+
+  it('says that the adoption is missing only when the store says so', async () => {
+    const missing = rig({ stored: { status: 'missing' }, answers: ONE_LINK });
+    expect((await gatherAdoptedPremergeCarry(missing.deps, request())).adoptionMissing).toBe(true);
+
+    const answers: LandAdoptionReadResult[] = [
+      { status: 'unreadable' },
+      { status: 'unknown-version' },
+      { status: 'ok', record: adoption() },
+      { status: 'ok', record: adoption({ pullRequest: 99 }) },
+    ];
+    for (const stored of answers) {
+      const r = rig({ stored, answers: ONE_LINK });
+      expect((await gatherAdoptedPremergeCarry(r.deps, request())).adoptionMissing).toBe(false);
+    }
+    for (const omit of ['repo', 'evidence', 'digest'] as const) {
+      const r = rig({ stored: { status: 'missing' }, omit: [omit], answers: ONE_LINK });
+      expect((await gatherAdoptedPremergeCarry(r.deps, request())).adoptionMissing).toBe(false);
+    }
+    const conducted = rig({ stored: { status: 'missing' }, answers: ONE_LINK });
+    expect(
+      (await gatherAdoptedPremergeCarry(
+        conducted.deps,
+        request({ entry: entry({ runId: 'run-01JB0000000000000000000000' }) }),
+      )).adoptionMissing,
+    ).toBe(false);
+    const off = rig({ stored: { status: 'missing' }, answers: ONE_LINK });
+    expect((await gatherAdoptedPremergeCarry(off.deps, request({ landAdoption: 'off' }))).adoptionMissing).toBe(false);
+  });
+
+  it('asks for the adoption under every name of the repository before it is missing', async () => {
+    const current = { owner: 'martinkrakowski', repo: 'fleet-waves' };
+    const earlier = { owner: 'martinkrakowski', repo: 'fleet-v2' };
+    const currentDigest = 'a'.repeat(64);
+    const earlierDigest = 'd'.repeat(64);
+    const rows: Array<{ second: LandAdoptionReadResult | 'throw' | 'no-digest'; expected: boolean }> = [
+      { second: { status: 'missing' }, expected: true },
+      { second: { status: 'ok', record: adoption({ repositoryDigest: earlierDigest }) }, expected: false },
+      { second: { status: 'unreadable' }, expected: false },
+      { second: { status: 'unknown-version' }, expected: false },
+      { second: 'throw', expected: false },
+      { second: 'no-digest', expected: false },
+    ];
+
+    for (const row of rows) {
+      const calls: Array<{ repositoryDigest: string; pullRequest: number }> = [];
+      const digests: Array<{ owner: string; repo: string }> = [];
+      const deps: AdoptedCarryDependencies = {
+        isProxy: types.isProxy,
+        nowIso: () => NOW,
+        landAdoptionRepository: {
+          async read(key) {
+            calls.push(key);
+            if (key.repositoryDigest === currentDigest) {
+              return { status: 'missing' };
+            }
+            if (row.second === 'throw') {
+              throw new Error('adoption store exploded');
+            }
+            return row.second === 'no-digest' ? { status: 'missing' } : row.second;
+          },
+        },
+        receiptCarryEvidence: rig().deps.receiptCarryEvidence,
+        adoptionRepositoryDigest: (repository) => {
+          digests.push(repository);
+          if (row.second === 'no-digest' && repository.repo === earlier.repo) {
+            return null;
+          }
+          return repository.repo === current.repo ? currentDigest : earlierDigest;
+        },
+      };
+      const out = await gatherAdoptedPremergeCarry(deps, request({ repository: current, entry: entry({ repository: current }) }));
+      expect(out.adoptionMissing).toBe(row.expected);
+      expect(out.fact).toEqual({ status: 'unknown' });
+      expect(out.adopted).toBe(false);
+      const expectedCalls = [{ repositoryDigest: currentDigest, pullRequest: 12 }];
+      if (row.second !== 'no-digest') {
+        expectedCalls.push({ repositoryDigest: earlierDigest, pullRequest: 12 });
+      }
+      expect(calls).toEqual(expectedCalls);
+      expect(digests).toEqual([current, earlier]);
+    }
+  });
 });
 
 describe('reads a red quality check by the shared rule: %s', () => {
