@@ -26,6 +26,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { types } from 'node:util';
 
+import { resolveConductorPolicy } from '@fleet/installation';
 import { snapshotPlainData, type IsProxy } from '@fleet/shared';
 import {
   LocalExecutor,
@@ -36,10 +37,12 @@ import {
   parseBaseBranch,
   pinnedGitFolderArgv,
   qualifyBaseMergeCarryChain,
+  readCarryCi,
 } from '@fleet/work-execution';
 
 import type { FleetCliRuntime } from './composition.js';
 import { CONDUCTOR_HELP, type ConductorCliOptions } from './conductor.js';
+import { attestationCiRule } from './conductor-premerge-attest.js';
 import type { CliIo } from './index.js';
 
 const SHA_40 = /^[0-9a-f]{40}$/;
@@ -317,6 +320,15 @@ function recordOf(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
 }
 
+function plainOf(value: unknown, isProxy: IsProxy): unknown {
+  const snapshot = snapshotOf(value, isProxy);
+  const record = snapshot.ok ? recordOf(snapshot.value) : null;
+  if (record === null) {
+    throw new Error('invalid-port-answer');
+  }
+  return record;
+}
+
 /** The forge repository of the installation, as `forgeRepositoryOf` in the conductor wiring decides it. */
 export function forgeRepositoryOf(
   installation: FleetCliRuntime['installation'],
@@ -361,18 +373,59 @@ export async function readOpenPullRequest(
 }
 
 /** The final head's CI as the qualifier reads it; anything but a clean read of that exact head is `unknown`. */
-export async function readFinalCi(runtime: FleetCliRuntime, headSha: string, isProxy: IsProxy): Promise<string> {
-  const reader = runtime.conductor?.ciState?.readHeadCiState;
+export async function readFinalCi(
+  runtime: FleetCliRuntime,
+  pullRequest: number,
+  headSha: string,
+  isProxy: IsProxy,
+): Promise<string> {
+  const ciStatePort = runtime.conductor?.ciState;
+  const reader = ciStatePort?.readHeadCiState;
   if (typeof reader !== 'function') {
     return 'unknown';
   }
-  const raw = await safely(() => reader.call(runtime.conductor.ciState, { headSha }));
-  const snapshot = raw === undefined ? null : snapshotOf(raw, isProxy);
-  const read = snapshot !== null && snapshot.ok ? recordOf(snapshot.value) : null;
-  if (read === null || read.headSha !== headSha) {
-    return 'unknown';
+  const detailsPort = runtime.conductor?.ciFailureDetails;
+  const hasDetails = typeof detailsPort?.readHeadCiFailureDetails === 'function';
+  const state = await readCarryCi(
+    {
+      ciState: {
+        readHeadCiState: async (request) => {
+          const raw = await safely(() => reader.call(ciStatePort, request));
+          return plainOf(raw, isProxy) as {
+            headSha: string;
+            state: 'passed' | 'failed' | 'pending' | 'unknown';
+            reason: 'read' | 'not-configured' | 'invalid-head' | 'unreadable' | 'head-moved';
+          };
+        },
+      },
+      ...(hasDetails
+        ? {
+            ciFailureDetails: {
+              readHeadCiFailureDetails: async (request) => {
+                const raw = await safely(() => detailsPort.readHeadCiFailureDetails(request));
+                return plainOf(raw, isProxy) as {
+                  headSha: string;
+                  failureClass: 'quality-only' | 'other' | 'pending' | 'unknown';
+                  issues: readonly { rule: string; filePath: string | null; line: number | null; message: string }[];
+                  failedChecks?: readonly string[];
+                  qualityOnChangedLines?: 'some' | 'none' | 'unknown';
+                  qualityCheckRequired?: boolean | 'unknown';
+                  mustPassPassed?: boolean;
+                };
+              },
+            },
+          }
+        : {}),
+      readCiRule: () => attestationCiRule(runtime),
+      attestAllowOldQualityFindings: resolveConductorPolicy(runtime.installation?.policy).attestAllowOldQualityFindings,
+    },
+    headSha,
+    pullRequest,
+  );
+  if (state === 'passed' || state === 'failed' || state === 'pending') {
+    return state;
   }
-  return read.state === 'passed' || read.state === 'failed' || read.state === 'pending' ? read.state : 'unknown';
+  return 'unknown';
 }
 
 /** One link's qualifier input; null evidence the qualifier would call hostile is `unknown-evidence` instead. */
@@ -461,7 +514,7 @@ export async function premergeCarryCommand(
   }
   const gitDir = flags.gitDir ?? resolve(options.stateDir, 'mirrors', `${mergeQueueRepositoryDigest(repository)}.git`);
   const nowIso = options.now !== undefined ? options.now() : new Date().toISOString();
-  const finalCi = await readFinalCi(runtime, pull.headSha, isProxy);
+  const finalCi = await readFinalCi(runtime, flags.pr, pull.headSha, isProxy);
   const links: Record<string, unknown>[] = [];
   for (let index = 0; index + 1 < heads.length; index += 1) {
     const last = index + 2 === heads.length;

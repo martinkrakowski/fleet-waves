@@ -359,6 +359,70 @@ function seams(evidence: () => Promise<unknown>, paths: () => Promise<readonly s
 
 const SEAM_ARGS = ['--pr', '7', '--reviewed-head', SHA('a'), '--git-dir', '/unused'];
 
+interface CarryRuntimeAnswers extends RuntimeAnswers {
+  readonly attestAllowOldQualityFindings?: boolean;
+  readonly omitAttestAllowOldQualityFindings?: boolean;
+  readonly details?: unknown;
+  readonly detailsRead?: (request: unknown) => unknown;
+  readonly mergePolicy?: unknown;
+}
+
+function makeCarryRuntime(answers: CarryRuntimeAnswers): {
+  runtime: FleetCliRuntime;
+  ciReads: string[];
+  detailRequests: Record<string, unknown>[];
+} {
+  const ciReads: string[] = [];
+  const detailRequests: Record<string, unknown>[] = [];
+  const ciState = {
+    readHeadCiState: async (request: { headSha: string }) => {
+      ciReads.push(request.headSha);
+      return 'ci' in answers ? answers.ci : { headSha: request.headSha, state: 'passed', reason: 'read' };
+    },
+  };
+  const ciFailureDetails = {
+    readHeadCiFailureDetails: async (request: Record<string, unknown>) => {
+      detailRequests.push(request);
+      if (answers.detailsRead !== undefined) {
+        return answers.detailsRead(request);
+      }
+      return answers.details;
+    },
+  };
+  const conductor: Record<string, unknown> = {
+    ciState,
+    ciFailureDetails,
+  };
+  const policyValue =
+    answers.omitAttestAllowOldQualityFindings === true
+      ? { enabled: true }
+      : { enabled: true, attestAllowOldQualityFindings: answers.attestAllowOldQualityFindings };
+  const runtime = {
+    installation: {
+      forge: 'forge' in answers ? answers.forge : { mode: 'github', owner: 'example', repo: 'example' },
+      policy: { conductor: policyValue },
+    },
+    daemon: {
+      mergePolicy: {
+        readMergePolicy: async () => ('mergePolicy' in answers ? answers.mergePolicy : { outcome: 'unknown' }),
+      },
+    },
+    conductor,
+    execution: {
+      forgeRead: {
+        readPullRequest: async () =>
+          'pullRequest' in answers
+            ? answers.pullRequest
+            : {
+                outcome: 'found',
+                pullRequest: { number: 7, state: 'open', headSha: answers.headSha, baseRef: answers.baseRef ?? 'main' },
+              },
+      },
+    },
+  } as unknown as FleetCliRuntime;
+  return { runtime, ciReads, detailRequests };
+}
+
 describe('premergeCarryCommand with scripted ports', () => {
   it('carries a scripted pure merge, so the refusals below are not constant answers', async () => {
     const { runtime } = makeRuntime({ headSha: SHA('b') });
@@ -495,6 +559,153 @@ describe('premergeCarryCommand with scripted ports', () => {
     const execution = runtime.execution as unknown as Record<string, unknown>;
     expect(Object.keys(execution)).toEqual(['forgeRead']);
     expect(Object.keys(runtime.conductor as unknown as Record<string, unknown>)).toEqual(['ciState']);
+  });
+});
+
+describe('reads a red quality check by the shared rule', () => {
+  const baseDetails = {
+    headSha: SHA('b'),
+    failureClass: 'quality-only' as const,
+    qualityOnChangedLines: 'none' as const,
+    qualityCheckRequired: false as const,
+    mustPassPassed: true,
+    issues: [],
+  };
+
+  const cases: Array<{
+    name: string;
+    setting: boolean | undefined;
+    omitSetting?: boolean;
+    details?: unknown;
+    detailsRead?: (request: unknown) => unknown;
+    expectCode: number;
+    expectReason: string;
+  }> = [
+    {
+      name: 'carries past an old finding with the setting on',
+      setting: true,
+      details: baseDetails,
+      expectCode: 0,
+      expectReason: 'base-merge-clean',
+    },
+    {
+      name: 'refuses the same head with the setting off',
+      setting: false,
+      details: baseDetails,
+      expectCode: 1,
+      expectReason: 'ci-red',
+    },
+    {
+      name: 'refuses the same head with no setting',
+      setting: undefined,
+      omitSetting: true,
+      details: baseDetails,
+      expectCode: 1,
+      expectReason: 'ci-red',
+    },
+    {
+      name: 'refuses a required quality check',
+      setting: true,
+      details: { ...baseDetails, qualityCheckRequired: true },
+      expectCode: 1,
+      expectReason: 'ci-red',
+    },
+    {
+      name: 'refuses a finding on a changed line',
+      setting: true,
+      details: { ...baseDetails, qualityOnChangedLines: 'some' },
+      expectCode: 1,
+      expectReason: 'ci-red',
+    },
+    {
+      name: 'refuses another failed check',
+      setting: true,
+      details: { ...baseDetails, failureClass: 'other' },
+      expectCode: 1,
+      expectReason: 'ci-red',
+    },
+    {
+      name: 'is not ready while another check runs',
+      setting: true,
+      details: { ...baseDetails, failureClass: 'pending' },
+      expectCode: 1,
+      expectReason: 'ci-not-ready',
+    },
+    {
+      name: 'is not ready when the gate is not shown to have passed',
+      setting: true,
+      details: { ...baseDetails, mustPassPassed: false },
+      expectCode: 1,
+      expectReason: 'ci-not-ready',
+    },
+    {
+      name: 'is not ready when the details are for another commit',
+      setting: true,
+      details: { ...baseDetails, headSha: SHA('9') },
+      expectCode: 1,
+      expectReason: 'ci-not-ready',
+    },
+  ];
+
+  it.each(cases)('reads a red quality check by the shared rule: %s', async (entry) => {
+    const { runtime, detailRequests } = makeCarryRuntime({
+      headSha: SHA('b'),
+      ci: { headSha: SHA('b'), state: 'failed', reason: 'read' },
+      attestAllowOldQualityFindings: entry.setting,
+      omitAttestAllowOldQualityFindings: entry.omitSetting === true,
+      details: entry.details,
+      detailsRead: entry.detailsRead,
+      mergePolicy: { outcome: 'unknown' },
+    });
+    const run = await runCarry(runtime, SEAM_ARGS, seams(async () => cleanEvidence()));
+    expect(run.code).toBe(entry.expectCode);
+    expect(run.json).toEqual({ carry: entry.expectCode === 0, reason: entry.expectReason });
+    expect(detailRequests).toEqual([
+      { headSha: SHA('b'), pullRequestNumber: 7, attestation: { mustPass: ['gate'] } },
+    ]);
+  });
+
+  it('is not ready when the details read throws or answers an object with a getter, and runs no getter', async () => {
+    let getterCalls = 0;
+    const hostile = {};
+    Object.defineProperty(hostile, 'headSha', {
+      enumerable: true,
+      get() {
+        getterCalls += 1;
+        return SHA('b');
+      },
+    });
+
+    const throwing = makeCarryRuntime({
+      headSha: SHA('b'),
+      ci: { headSha: SHA('b'), state: 'failed', reason: 'read' },
+      attestAllowOldQualityFindings: true,
+      detailsRead: () => {
+        throw new Error('boom');
+      },
+      mergePolicy: { outcome: 'unknown' },
+    });
+    const thrown = await runCarry(throwing.runtime, SEAM_ARGS, seams(async () => cleanEvidence()));
+    expect(thrown.code).toBe(1);
+    expect(thrown.json).toEqual({ carry: false, reason: 'ci-not-ready' });
+    expect(throwing.detailRequests).toEqual([
+      { headSha: SHA('b'), pullRequestNumber: 7, attestation: { mustPass: ['gate'] } },
+    ]);
+
+    const hostileRuntime = makeCarryRuntime({
+      headSha: SHA('b'),
+      ci: { headSha: SHA('b'), state: 'failed', reason: 'read' },
+      attestAllowOldQualityFindings: true,
+      details: hostile,
+      mergePolicy: { outcome: 'unknown' },
+    });
+    const hostileRun = await runCarry(hostileRuntime.runtime, SEAM_ARGS, seams(async () => cleanEvidence()));
+    expect(hostileRun.code).toBe(1);
+    expect(hostileRun.json).toEqual({ carry: false, reason: 'ci-not-ready' });
+    expect(hostileRuntime.detailRequests).toEqual([
+      { headSha: SHA('b'), pullRequestNumber: 7, attestation: { mustPass: ['gate'] } },
+    ]);
+    expect(getterCalls).toBe(0);
   });
 });
 

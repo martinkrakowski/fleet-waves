@@ -124,7 +124,7 @@ export function createEvidenceLandingRows(
           continue;
         }
         const heads = chain.heads;
-        const finalCi = await readFinalCi(runtime, pull.headSha, isProxy);
+        const finalCi = await readFinalCi(runtime, record.pullRequest, pull.headSha, isProxy);
         const links: Record<string, unknown>[] = [];
         for (let index = 0; index + 1 < heads.length; index += 1) {
           const evidenceRequest: CarryEvidenceRequest = {
