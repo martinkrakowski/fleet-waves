@@ -33,7 +33,7 @@ import { SECOND_RUN_PASS_DETAIL, recordSecondRunPass, slowRunKindOf, unownedSlow
 import type { SlowRunKind } from './outside-owned.js';
 import { appendRunIntent, appendRunResult, intentMintedIdOf, performPark, refusedResult, saveOrRefuse } from './step-context.js';
 import { acceptBaseUpdateOf, laneDiffBaseOf } from './slow-gate-base-update.js';
-import { listConflictUpdateOf } from './list-conflict-update.js';
+import { begunReplayOf, listConflictUpdateOf } from './list-conflict-update.js';
 import { readVerifiedFrozenManifest } from './frozen-manifest.js';
 import { runFollowUpsOf } from './run-follow-ups.js';
 import { manifestAcceptanceChecks, PHASED_GATE_PASS_DETAIL, PHASED_RERUN_GATE_PASS_DETAIL, recordGateReceipts, suitesInCiOf } from './collect-gate.js';
@@ -1759,6 +1759,11 @@ async function runAcceptBody(
     return { outcome: 'waiting', reason: 'facts-inconsistent' };
   }
   const headSha = latest.artifacts.headCommit;
+  // Before the base update, the checks and the assessment: a replay that an earlier pass began is settled whatever they would say.
+  const begunReplay = await begunReplayOf({ ctx, record, gathered, decision, request, key });
+  if (begunReplay !== null) {
+    return begunReplay;
+  }
   const baseUpdate = await acceptBaseUpdateOf(
     { ctx, record, gathered, decision, request, key }, (entries) => filesOfLatestSlowFailure(ctx, entries, latest),
   );
