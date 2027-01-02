@@ -2256,9 +2256,12 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
   // each answer reflects the leases and journal as they are at that moment.
   const legacyStateDir = installationModel?.daemon?.shadow?.legacyStateDir;
   const shellTrainStop = new ShellTrainStopAdapter({ legacyStateDir });
+  // Platform merge leases live in the daemon's own state, so they can be live
+  // even when no legacy shell folder is configured; always consult the policy,
+  // leases and journal before lifting the shell stop.
   const platformMergeIdle = () =>
     createPlatformMergeIdle({
-      shellFolderConfigured: legacyStateDir !== undefined,
+      shellFolderConfigured: true,
       readMergePolicy: () => daemon.mergePolicy.readMergePolicy(),
       readLease: (scope) => daemon.lease.read(scope),
       listMergeEntries: (prefix) => conductor.laneRunJournal.listForKeyPrefix(prefix),

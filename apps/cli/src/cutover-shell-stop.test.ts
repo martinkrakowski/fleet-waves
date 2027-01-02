@@ -89,12 +89,14 @@ function installationWithShell(shellDir?: string): FleetInstallation {
   return parsed.installation;
 }
 
-let root: string;
+let root = '';
 let stateDir: string;
 let shellDir: string;
 let clock: () => string;
 
 function setup(): void {
+  // Loops that call setup() again must not leave an earlier temporary root behind.
+  if (root !== '') rmSync(root, { recursive: true, force: true });
   root = mkdtempSync(join(tmpdir(), 'fleet-cutover-shell-stop-'));
   stateDir = join(root, 'state');
   shellDir = join(root, 'shell');
@@ -370,6 +372,26 @@ describe('cutover shell stop and release-shell binding', () => {
     expect(shellBytes('merge-owner')).toMatch(/^shell 2 /);
   });
 
+  it('cutover rollback waits for a merge lease even without a configured shell folder', async () => {
+    const runtime = runtimeFor({ shell: false });
+    await seedSwitched(runtime);
+    writeLease(ENABLE_LEASE);
+
+    clock = () => ENABLE_LEASE;
+    const first = await run(runtime, ROLLBACK_ARGV);
+    expect(first.code).toBe(1);
+    expect(first.json).toEqual({ outcome: 'refused', reason: 'platform-not-stopped' });
+    expect(JSON.parse(readFileSync(join(stateDir, 'cutover.json'), 'utf8'))).toMatchObject({
+      state: 'rolled-back', revision: 2,
+    });
+
+    // Once the lease has settled the same rollback reaches the missing shell folder instead.
+    clock = () => new Date(Date.parse(ENABLE_LEASE) + MINUTE).toISOString();
+    const second = await run(runtime, ROLLBACK_ARGV);
+    expect(second.code).toBe(1);
+    expect(second.json).toEqual({ outcome: 'unknown', reason: 'shell-stop-write-failed' });
+  });
+
   it('cutover rollback waits ten minutes for a write with no known result', async () => {
     const digest = mergeQueueRepositoryDigest(REPO);
     const cases: readonly (readonly [string, string, 'open' | 'ambiguous' | 'corrupt'])[] = [
@@ -566,10 +588,11 @@ describe('cutover shell stop and release-shell binding', () => {
       },
     };
     const reserved = Object.defineProperty({}, '__proto__', { value: 'x', enumerable: true }) as Payload;
-    const cases: readonly (readonly [string, readonly string[], Payload])[] = [
+    const cases: readonly (readonly [string, readonly string[], Payload | null])[] = [
       ['over 10 digits', ['cutover', 'release-shell', '--expected-revision', '12345678901'], { expectedRevision: '12345678901' }],
       ['non-numeric', ['cutover', 'release-shell', '--expected-revision', 'abc'], { expectedRevision: 'abc' }],
       ['missing revision', ['cutover', 'release-shell'], {}],
+      ['unparseable json', ['cutover', 'release-shell', '--json', '{"expectedRevision":'], null],
       ['null revision', ['cutover', 'release-shell', '--json', '{"expectedRevision":null}'], { expectedRevision: null }],
       ['fractional revision', ['cutover', 'release-shell', '--expected-revision', '1.5'], { expectedRevision: '1.5' }],
       ['unknown flag', ['cutover', 'release-shell', '--expected-revision', '1', '--bogus', 'x'], { expectedRevision: '1', bogus: 'x' }],
@@ -579,10 +602,15 @@ describe('cutover shell stop and release-shell binding', () => {
       ['second positional', ['cutover', 'release-shell', '--expected-revision', '1', 'extra', 'extra2'], { expectedRevision: '1', positional: ['extra', 'extra2'] }],
     ];
     for (const [label, argv, payload] of cases) {
-      await expect(cutoverCommands['release-shell']!(payload, runtime), label).rejects.toThrow(CliUsageError);
+      if (payload !== null) {
+        await expect(cutoverCommands['release-shell']!(payload, runtime), label).rejects.toThrow(CliUsageError);
+      }
       const result = await run(runtime, argv);
       expect(result.code, label).toBe(2);
       expect(result.out, label).toBe('');
+      if (label === 'unparseable json') {
+        expect(result.err, label).toContain('--json payload is not valid JSON');
+      }
     }
     expect(calls).toEqual([]);
     expect(existsSync(join(stateDir, 'cutover.json'))).toBe(false);

@@ -249,11 +249,13 @@ async function runSwitch(
 /** Plays the shell train: the first switch writes the mark, its answer lets the same switch complete. */
 async function runSwitchWithShell(
   fx: Fixture,
+  options: { readonly afterFirst?: () => Promise<void> } = {},
   ...extra: readonly string[]
 ): Promise<Awaited<ReturnType<typeof runSwitch>>> {
   const first = await runSwitch(fx.runtime, ...extra);
   expect(first.code).toBe(1);
   expect(first.result).toMatchObject({ outcome: 'refused', reason: 'shell-not-stopped' });
+  await options.afterFirst?.();
   const legacy = path.join(fx.root, 'legacy');
   await fs.copyFile(path.join(legacy, 'merge-owner'), path.join(legacy, 'merge-owner.ack'));
   return runSwitch(fx.runtime, ...extra);
@@ -370,7 +372,18 @@ describe('cutover switch shadow parks through the CLI (SW2b3)', () => {
     const fx = await fixture({ policy: SHADOW_POLICY });
     await seedPassingPreflight(fx);
     const parked = await seedParkedEntry(fx, 'shadow-owner', 'shadow-repo', 7, { notBeforeIso: NOW, attempt: 2 });
-    const { code, result } = await runSwitchWithShell(fx);
+    // The refused first switch has already released the park to queued.
+    const { code, result } = await runSwitchWithShell(fx, {
+      afterFirst: async () => {
+        const afterFirst = await fx.runtime.execution.mergeQueueRepository.listMergeEntries({ deadlineIso: QUEUE_DEADLINE });
+        expect(new Map(afterFirst.map((entry) => [entry.entryId, entry])).get(parked.entryId)).toMatchObject({
+          state: 'queued',
+          reason: null,
+          notBeforeIso: null,
+          attempt: 2,
+        });
+      },
+    });
     expect(result).toMatchObject({
       outcome: 'completed',
       move: 'switch',
