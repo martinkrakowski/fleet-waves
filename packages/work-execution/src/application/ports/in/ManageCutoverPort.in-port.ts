@@ -41,11 +41,21 @@ export interface ManageCutoverRetireRequest {
   readonly deadlineIso?: string;
 }
 
+/** Gives merging back to the shell train from every state; it has no operation id, because repeating it changes nothing. */
+export interface ManageCutoverReleaseShellRequest {
+  readonly move: 'release-shell';
+  /** The revision the caller believes is stored; 0 is allowed when no record exists yet. */
+  readonly expectedRevision: number;
+  readonly nowIso: string;
+  readonly deadlineIso?: string;
+}
+
 export type ManageCutoverRequest =
   | ManageCutoverStatusRequest
   | ManageCutoverRollbackRequest
   | ManageCutoverSwitchRequest
-  | ManageCutoverRetireRequest;
+  | ManageCutoverRetireRequest
+  | ManageCutoverReleaseShellRequest;
 
 export interface ManageCutoverStatusResult {
   readonly outcome: 'completed';
@@ -94,6 +104,20 @@ export interface ManageCutoverRetireCompleted {
   readonly record: CutoverRecord;
 }
 
+export interface ManageCutoverReleaseShellCompleted {
+  readonly outcome: 'completed';
+  readonly move: 'release-shell';
+  /** `unknown-version`: the stored record belongs to a newer build and was left as it is. */
+  readonly state: 'shadow' | 'unknown-version';
+  readonly revision: number | null;
+  readonly record: CutoverRecord | null;
+  /**
+   * Not null only when a kill-all pause was set, or could no longer be read, after the release had found it clear. The
+   * shell train does not read that pause, so the operator has to decide about both.
+   */
+  readonly nextStep: 'lift-kill-all-pause' | 'check-kill-all-pause' | null;
+}
+
 export type ManageCutoverRefusalReason =
   | 'invalid-request'
   | 'secret-shaped'
@@ -123,7 +147,9 @@ export type ManageCutoverRefusalReason =
   | 'shell-not-stopped'
   | 'platform-not-stopped'
   | 'shell-stop-mixed'
-  | 'shell-stop-not-bound';
+  | 'shell-stop-not-bound'
+  | 'platform-merges'
+  | 'kill-all-pause-set';
 
 export type ManageCutoverUnknownReason =
   | 'deadline-exceeded'
@@ -154,6 +180,7 @@ export type ManageCutoverResult =
   | ManageCutoverRollbackCompleted
   | ManageCutoverSwitchCompleted
   | ManageCutoverRetireCompleted
+  | ManageCutoverReleaseShellCompleted
   | {
       readonly outcome: 'refused';
       readonly reason: ManageCutoverRefusalReason;
