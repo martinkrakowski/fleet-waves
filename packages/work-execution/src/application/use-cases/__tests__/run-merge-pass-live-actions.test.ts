@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import { RunMergePassUseCase } from '../RunMergePassUseCase.use-case.js';
 import type { RunMergePassDependencies } from '../RunMergePassUseCase.use-case.js';
@@ -58,6 +58,15 @@ const RUN_ID = `run-${ulidAt(BASE_MS, 1)}`;
 const digestOf = (spelling: string): string => createHash('sha256').update(spelling).digest('hex');
 const keyOf = (pullRequest: number, head: string, retry = 0): string =>
   `merge/${DIGEST}/${pullRequest}/${head.slice(0, 12)}/merge-pr${retry === 0 ? '' : `/r${retry}`}`;
+
+const temporaryFolders: string[] = [];
+
+/** A new empty folder that is removed after the test. */
+async function temporaryFolder(prefix: string): Promise<string> {
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  temporaryFolders.push(folder);
+  return folder;
+}
 
 /** ULIDs with a distinct first ten characters per id, so creation order is readable. */
 function ulidAt(ms: number, ordinal: number): string {
@@ -295,6 +304,17 @@ function rig(options: RigOptions = {}) {
     policy: policy as unknown as MergeRepoPolicy,
     ...(options.baseBranch === undefined ? {} : { baseBranch: options.baseBranch }),
   };
+  const replaceRow = async (
+    entry: MergeQueueEntryRecord,
+    built: ReturnType<typeof buildMergingEntry>,
+  ): Promise<MergeQueueEntryRecord> => {
+    if (!built.ok) throw new Error('row not built');
+    const applied = await queue.applyMergeTransition({
+      entryId: entry.entryId, expectedRevision: entry.revision, next: built.record, successor: null, deadlineIso: DEADLINE,
+    });
+    if (applied.outcome !== 'applied') throw new Error('row not written');
+    return applied.record;
+  };
   return {
     a, asked, clock, grants, journal, live, notifications, prs, queue, request, useCase, writes,
     async enqueue(spec: { pullRequest: number; headOid?: string; enqueuedBy?: 'conductor' | 'cli' | 'adopt'; repo?: string; runId?: string | null; ready?: boolean; base?: BaseBranchValue }) {
@@ -323,6 +343,14 @@ function rig(options: RigOptions = {}) {
       prs.set(spec.pullRequest, { state: 'open', headSha: spec.headOid ?? HEAD, mergedAtIso: null, mergeCommitOid: null, baseRef: spec.base ?? 'main' });
       return record;
     },
+    /** Write the merging mark of an entry into the store, as a pass does before its forge write. */
+    async mark(entry: MergeQueueEntryRecord): Promise<MergeQueueEntryRecord> {
+      return replaceRow(entry, buildMergingEntry(entry));
+    },
+    /** Take the merging mark back. */
+    async unmark(entry: MergeQueueEntryRecord): Promise<MergeQueueEntryRecord> {
+      return replaceRow(entry, buildMergeReturnedEntry(entry));
+    },
     async drop(entryId: string) {
       return queue.dropMergeEntry({ entryId, deadlineIso: DEADLINE });
     },
@@ -338,8 +366,8 @@ function rig(options: RigOptions = {}) {
       });
       expect(applied.outcome).toBe('applied');
     },
-    pass(deadlineIso?: string): Promise<RunMergePassResult> {
-      return useCase.runMergePass(deadlineIso === undefined ? request : { ...request, deadlineIso });
+    pass(): Promise<RunMergePassResult> {
+      return useCase.runMergePass(request);
     },
     async stored(entryId: string): Promise<MergeQueueEntryRecord | undefined> {
       return (await queue.listMergeEntries({ deadlineIso: DEADLINE })).find((row) => row.entryId === entryId);
@@ -366,6 +394,12 @@ const headOf = (r: R, pullRequest: number, headSha: string): void => {
 const landPolicies = [undefined, 'shadow', 'live'] as const;
 
 describe('RunMergePassUseCase live actions', () => {
+  afterEach(async () => {
+    for (const folder of temporaryFolders.splice(0)) {
+      await fs.rm(folder, { recursive: true, force: true });
+    }
+  });
+
   it('merges once and records the merge on the next pass', async () => {
     const r = rig({ policy: { landAdoption: 'live' } });
     const entry = await r.enqueue({ pullRequest: 1, headOid: HEAD, ready: true });
@@ -560,9 +594,10 @@ describe('RunMergePassUseCase live actions', () => {
   it('stops the pass when the action runs out of time', async () => {
     const r = rig();
     const entry = await r.enqueue({ pullRequest: 1, ready: true });
+    const before = r.clock.ms;
     r.a.grant = () => {
       r.clock.ms = Date.parse(DEADLINE) + 1000;
-      return { outcome: 'issued', requestId: 'request-1', grantId: 'grant-1', decisionRevision: `policy:merge@${POLICY}`, cancelledGrantIds: [] };
+      return GRANT_ISSUED;
     };
 
     const first = await r.pass();
@@ -570,9 +605,9 @@ describe('RunMergePassUseCase live actions', () => {
     expect(r.writes).toHaveLength(0);
     expect((await r.stored(entry.entryId))?.state).toBe('ready');
 
-    r.clock.ms = Date.parse(DEADLINE) + 6 * 60_000;
-    r.a.grant = () => ({ outcome: 'issued', requestId: 'request-1', grantId: 'grant-1', decisionRevision: `policy:merge@${POLICY}`, cancelledGrantIds: [] });
-    expect((await r.pass(new Date(r.clock.ms + 60_000).toISOString())).entries[0]).toMatchObject({ decision: 'recorded', reasonCode: 'merge-pr' });
+    r.clock.ms = before;
+    r.a.grant = () => GRANT_ISSUED;
+    expect((await r.pass()).entries[0]).toMatchObject({ decision: 'recorded', reasonCode: 'merge-pr' });
     expect(r.writes).toHaveLength(1);
   });
 
@@ -605,7 +640,7 @@ describe('RunMergePassUseCase live actions', () => {
     await refused.enqueue({ pullRequest: 2, headOid: HEAD2, ready: true });
     refused.a.grant = (request) => (request as { pullRequestNumber: number }).pullRequestNumber === 1
       ? { outcome: 'refused', reason: 'no grant' }
-      : { outcome: 'issued', requestId: 'request-1', grantId: 'grant-1', decisionRevision: `policy:merge@${POLICY}`, cancelledGrantIds: [] };
+      : GRANT_ISSUED;
     expect((await refused.pass()).entries.map((row) => row.reasonCode)).toEqual(['grant-refused', 'merge-pr']);
     expect(refused.writes.map((write) => write.pullRequestNumber)).toEqual([2]);
   });
@@ -614,13 +649,7 @@ describe('RunMergePassUseCase live actions', () => {
     const r = rig();
     const other = await r.enqueue({ pullRequest: 1, headOid: HEAD, repo: OLD_REPO, ready: true });
     expect(other.repoDigest).toBe(OLD_DIGEST);
-    const marked = buildMergingEntry(other);
-    expect(marked.ok).toBe(true);
-    if (!marked.ok) return;
-    const applied = await r.queue.applyMergeTransition({
-      entryId: other.entryId, expectedRevision: other.revision, next: marked.record, successor: null, deadlineIso: DEADLINE,
-    });
-    expect(applied.outcome).toBe('applied');
+    const marked = await r.mark(other);
     const entry = await r.enqueue({ pullRequest: 2, headOid: HEAD2, ready: true });
 
     expect((await r.pass()).entries.map((row) => [row.entryId, row.decision, row.reasonCode])).toEqual([
@@ -629,49 +658,55 @@ describe('RunMergePassUseCase live actions', () => {
     expect(r.writes).toHaveLength(0);
     expect((await r.stored(entry.entryId))?.state).toBe('ready');
 
-    const returned = buildMergeReturnedEntry(marked.record);
-    expect(returned.ok).toBe(true);
-    if (!returned.ok) return;
-    const released = await r.queue.applyMergeTransition({
-      entryId: other.entryId, expectedRevision: marked.record.revision, next: returned.record, successor: null, deadlineIso: DEADLINE,
-    });
-    expect(released.outcome).toBe('applied');
+    await r.unmark(marked);
     expect((await r.pass()).entries[0]).toMatchObject({ decision: 'recorded', reasonCode: 'merge-pr', journalKey: keyOf(2, HEAD2) });
     expect(r.writes.map((write) => write.pullRequestNumber)).toEqual([2]);
   });
 
   it('a merging entry of another base does not hold the merge of this base', async () => {
-    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-merge-queue-'));
-    const r = rig({ stateDir });
-    const chain = await r.enqueue({ pullRequest: 1, headOid: HEAD, base: 'chain/x', ready: true });
-    const marked = buildMergingEntry(chain);
-    expect(marked.ok).toBe(true);
-    if (!marked.ok) return;
-    const applied = await r.queue.applyMergeTransition({
-      entryId: chain.entryId, expectedRevision: chain.revision, next: marked.record, successor: null, deadlineIso: DEADLINE,
+    for (const repo of [REPO, OLD_REPO]) {
+      const stateDir = await temporaryFolder('fleet-merge-queue-');
+      const r = rig({ stateDir });
+      const chain = await r.enqueue({ pullRequest: 1, headOid: HEAD, repo, base: 'chain/x', ready: true });
+      await r.mark(chain);
+      await moveToBase(stateDir, chain.entryId, 'chain/x');
+      const entry = await r.enqueue({ pullRequest: 2, headOid: HEAD2, ready: true });
+
+      expect((await r.pass()).entries.map((row) => [row.entryId, row.decision, row.reasonCode])).toEqual([
+        [entry.entryId, 'recorded', 'merge-pr'],
+      ]);
+      expect(r.writes.map((write) => write.pullRequestNumber)).toEqual([2]);
+      expect((await r.stored(chain.entryId))?.state).toBe('merging');
+    }
+  });
+
+  it('a merging entry whose base cannot be read holds the next merge', async () => {
+    const list = { readable: false };
+    const r = rig({
+      listOverride: (records) => records.map((row) => row.pullRequest === 1 && !list.readable
+        ? { ...row, version: 2, baseBranch: 'Chain/X' as BaseBranchValue }
+        : row),
     });
-    expect(applied.outcome).toBe('applied');
-    await moveToBase(stateDir, chain.entryId, 'chain/x');
+    const other = await r.enqueue({ pullRequest: 1, headOid: HEAD, repo: OLD_REPO, ready: true });
+    const marked = await r.mark(other);
     const entry = await r.enqueue({ pullRequest: 2, headOid: HEAD2, ready: true });
 
     expect((await r.pass()).entries.map((row) => [row.entryId, row.decision, row.reasonCode])).toEqual([
-      [entry.entryId, 'recorded', 'merge-pr'],
+      [entry.entryId, 'live-deferred', 'needs-operator-entry'],
     ]);
+    expect(r.writes).toHaveLength(0);
+
+    list.readable = true;
+    await r.unmark(marked);
+    expect((await r.pass()).entries[0]).toMatchObject({ decision: 'recorded', reasonCode: 'merge-pr', journalKey: keyOf(2, HEAD2) });
     expect(r.writes.map((write) => write.pullRequestNumber)).toEqual([2]);
-    expect((await r.stored(chain.entryId))?.state).toBe('merging');
   });
 
   it('a merging entry of the main base does not hold the merge of a chain base', async () => {
-    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-merge-queue-'));
+    const stateDir = await temporaryFolder('fleet-merge-queue-');
     const r = rig({ stateDir, baseBranch: 'chain/x' });
     const main = await r.enqueue({ pullRequest: 1, headOid: HEAD, ready: true });
-    const marked = buildMergingEntry(main);
-    expect(marked.ok).toBe(true);
-    if (!marked.ok) return;
-    const applied = await r.queue.applyMergeTransition({
-      entryId: main.entryId, expectedRevision: main.revision, next: marked.record, successor: null, deadlineIso: DEADLINE,
-    });
-    expect(applied.outcome).toBe('applied');
+    await r.mark(main);
     const chain = await r.enqueue({ pullRequest: 2, headOid: HEAD2, base: 'chain/x', ready: true });
     await moveToBase(stateDir, chain.entryId, 'chain/x');
 
@@ -740,6 +775,11 @@ describe('RunMergePassUseCase live actions', () => {
     expect(r.writes).toHaveLength(0);
     expect(await r.journalRows(keyOf(1, HEAD))).toHaveLength(0);
     expect((await r.stored(entry.entryId))?.state).toBe('ready');
+
+    const noWriter = rig({ queueWriter: false });
+    await noWriter.enqueue({ pullRequest: 1, ready: true });
+    expect((await noWriter.pass()).entries[0]).toMatchObject({ decision: 'live-deferred', reasonCode: 'merge-pr' });
+    expect(noWriter.writes).toHaveLength(0);
   });
 
   it('never acts under a shadow policy', async () => {
@@ -749,8 +789,12 @@ describe('RunMergePassUseCase live actions', () => {
     await shadow.enqueue({ pullRequest: 1, ready: true });
 
     const expected = await plain.pass();
-    expect((await shadow.pass()).entries).toEqual(expected.entries);
-    expect(shadow.journal).toBeDefined();
+    expect(expected.entries[0]).toMatchObject({ decision: 'journalled', reasonCode: 'would-merge', journalKey: keyOf(1, HEAD) });
+    expect(await shadow.pass()).toEqual(expected);
+    const rows = await plain.journalRows(keyOf(1, HEAD));
+    expect(rows.map((row) => row.kind)).toEqual(['intent', 'result']);
+    expect(await shadow.journalRows(keyOf(1, HEAD))).toEqual(rows);
+    expect(shadow.grants).toHaveLength(0);
     expect(shadow.writes).toHaveLength(0);
 
     const omitted = rig({ policy: { shadow: undefined }, liveActions: { mintId: undefined } });
@@ -882,6 +926,8 @@ describe('RunMergePassUseCase live actions', () => {
     });
     await r.enqueue({ pullRequest: 1, ready: true });
     expect((await r.pass()).entries[0]).toMatchObject({ decision: 'recorded', reasonCode: 'merge-pr' });
+    merged(r, 1);
+    expect((await r.pass()).entries[0]).toMatchObject({ decision: 'recorded', reasonCode: 'already-merged' });
     expect(r.writes).toHaveLength(1);
   });
 
@@ -947,21 +993,25 @@ describe('RunMergePassUseCase live actions', () => {
   });
 
   it('keeps the updated successor of an adopted entry deferred', async () => {
-    const r = rig({ policy: { landAdoption: undefined }, adoptedCarry: false });
-    await r.enqueue({ pullRequest: 1, headOid: HEAD, enqueuedBy: 'adopt' });
-    const conductor = await r.enqueue({ pullRequest: 1, headOid: HEAD2, enqueuedBy: 'conductor' });
-    expect(conductor.supersedes).not.toBeNull();
-    await r.enqueue({ pullRequest: 1, headOid: HEAD3, enqueuedBy: 'cli' });
+    for (const replaced of [false, true]) {
+      const r = rig({ policy: { landAdoption: undefined }, adoptedCarry: false });
+      await r.enqueue({ pullRequest: 1, headOid: HEAD, enqueuedBy: 'adopt' });
+      if (replaced) {
+        const conductor = await r.enqueue({ pullRequest: 1, headOid: HEAD2, enqueuedBy: 'conductor' });
+        expect(conductor.supersedes).not.toBeNull();
+        await r.enqueue({ pullRequest: 1, headOid: HEAD3, enqueuedBy: 'cli' });
+      }
 
-    headOf(r, 1, HEAD4);
-    const first = await r.pass();
-    expect(first.entries.some((row) => row.reasonCode === 'superseded')).toBe(true);
-    headOf(r, 1, HEAD5);
-    const second = await r.pass();
-    expect(second.entries.some((row) => row.reasonCode === 'superseded')).toBe(true);
-    const third = await r.pass();
-    expect(third.entries[0]).toMatchObject({ decision: 'live-deferred', reasonCode: 'needs-operator-entry', head12: HEAD5.slice(0, 12) });
-    expect(r.writes).toHaveLength(0);
+      headOf(r, 1, HEAD4);
+      const first = await r.pass();
+      expect(first.entries.some((row) => row.reasonCode === 'superseded')).toBe(true);
+      headOf(r, 1, HEAD5);
+      const second = await r.pass();
+      expect(second.entries.some((row) => row.reasonCode === 'superseded')).toBe(true);
+      const third = await r.pass();
+      expect(third.entries[0]).toMatchObject({ decision: 'live-deferred', reasonCode: 'needs-operator-entry', head12: HEAD5.slice(0, 12) });
+      expect(r.writes).toHaveLength(0);
+    }
   });
 
   it('keeps a conductor entry that replaced an adopted one deferred', async () => {
@@ -1035,21 +1085,23 @@ describe('RunMergePassUseCase live actions', () => {
   });
 
   it('an updated ordinary entry still merges', async () => {
-    const r = rig({ policy: { landAdoption: undefined }, adoptedCarry: false });
-    await r.enqueue({ pullRequest: 1, headOid: HEAD, enqueuedBy: 'conductor', ready: true });
+    for (const enqueuedBy of ['conductor', 'cli'] as const) {
+      const r = rig({ policy: { landAdoption: undefined }, adoptedCarry: false });
+      await r.enqueue({ pullRequest: 1, headOid: HEAD, enqueuedBy, ready: true });
 
-    headOf(r, 1, HEAD2);
-    expect((await r.pass()).entries[0].reasonCode).toBe('superseded');
-    headOf(r, 1, HEAD3);
-    expect((await r.pass()).entries[0].reasonCode).toBe('superseded');
-    expect((await r.pass()).entries[0]).toMatchObject({ decision: 'recorded', reasonCode: 'merge-pr', head12: HEAD3.slice(0, 12) });
-    expect(r.writes).toHaveLength(1);
-    merged(r, 1);
-    expect((await r.pass()).entries[0]).toMatchObject({ decision: 'recorded', reasonCode: 'already-merged' });
+      headOf(r, 1, HEAD2);
+      expect((await r.pass()).entries[0].reasonCode).toBe('superseded');
+      headOf(r, 1, HEAD3);
+      expect((await r.pass()).entries[0].reasonCode).toBe('superseded');
+      expect((await r.pass()).entries[0]).toMatchObject({ decision: 'recorded', reasonCode: 'merge-pr', head12: HEAD3.slice(0, 12) });
+      expect(r.writes).toHaveLength(1);
+      merged(r, 1);
+      expect((await r.pass()).entries[0]).toMatchObject({ decision: 'recorded', reasonCode: 'already-merged' });
+    }
   });
 
   it('merges as before when there is no store of adoptions', async () => {
-    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-live-adoptions-'));
+    const stateDir = await temporaryFolder('fleet-live-adoptions-');
     const store = new LandAdoptionFileRepositoryAdapter({ stateDir, readOnly: true, isProxy: types.isProxy });
     let storeReads = 0;
     const countedStore = {
@@ -1058,16 +1110,16 @@ describe('RunMergePassUseCase live actions', () => {
         return store.read(query);
       },
     };
-    const r = rig({
-      policy: { landAdoption: 'live' },
-      adoptionStore: countedStore,
-      adoptedCarry: { landAdoptionRepository: store, receiptCarryEvidence: NO_EVIDENCE, adoptionRepositoryDigest: (repository) => digestOf(`${repository.owner}/${repository.repo}`) },
-    });
+    expect(await fs.readdir(stateDir)).toEqual([]);
+    const r = rig({ policy: { landAdoption: undefined }, adoptionStore: countedStore });
     await r.enqueue({ pullRequest: 1, ready: true });
 
     expect((await r.pass()).entries[0]).toMatchObject({ decision: 'recorded', reasonCode: 'merge-pr' });
     expect(r.writes).toHaveLength(1);
-    expect(storeReads).toBeGreaterThanOrEqual(2);
+    expect(storeReads).toBe(2);
+    merged(r, 1);
+    expect((await r.pass()).entries[0]).toMatchObject({ decision: 'recorded', reasonCode: 'already-merged' });
+    expect(r.writes).toHaveLength(1);
     expect(r.asked).toContainEqual({ repositoryDigest: digestOf(`${OWNER}/${REPO}`), pullRequest: 1 });
     expect(r.asked).toContainEqual({ repositoryDigest: digestOf(`${OWNER}/${OLD_REPO}`), pullRequest: 1 });
     expect(await fs.readdir(stateDir)).toEqual([]);

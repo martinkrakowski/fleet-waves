@@ -629,7 +629,9 @@ export class RunMergePassUseCase implements RunMergePassPort {
     // The whole list, not `ordered`: a merging entry stored under another
     // spelling of the repository still holds this base's one merge slot. Only
     // an entry of the same base holds it: one merge at a time per base, so a
-    // merging entry of another base never holds this one back.
+    // merging entry of another base never holds this one back. A row that
+    // cannot be read, its base included, is left out here; `hasOrdinaryOrigin`
+    // then defers every live action of the pass.
     this.mergeOpen = !orderMergeQueue(this.queueRecords, undefined, request.baseBranch).some(
       (record) => record.state === 'merging',
     );
@@ -1194,23 +1196,19 @@ export class RunMergePassUseCase implements RunMergePassPort {
       if (answer.kind === 'budget-exhausted') {
         throw new MergePassBudgetExhausted();
       }
-      if (answer.entry === null) {
-        // The action could not read its input: nothing was asked or written and
-        // there is no journal row. Hold the entry through the follow-up rule.
-        const after = decideAfterForgeAction(entry, 'hold', this.deps.nowIso());
-        return after.kind === 'park'
-          ? this.recordPark(request, entry, after)
-          : this.recordDrop(request, entry, after);
-      }
-      if (answer.followUp === 'none') {
+      // Without an entry the action could not read its input: nothing was asked
+      // or written and there is no journal row, so the entry of the pass is held.
+      const followUp = answer.entry === null ? 'hold' : answer.followUp;
+      if (followUp === 'none') {
         return answer.report;
       }
       // The answer's entry has the newer revision after the mark was taken back.
-      const after = decideAfterForgeAction(answer.entry, answer.followUp, this.deps.nowIso());
+      const current = answer.entry ?? entry;
+      const after = decideAfterForgeAction(current, followUp, this.deps.nowIso());
       const written =
         after.kind === 'park'
-          ? await this.recordPark(request, answer.entry, after)
-          : await this.recordDrop(request, answer.entry, after);
+          ? await this.recordPark(request, current, after)
+          : await this.recordDrop(request, current, after);
       if (written.decision === 'recorded' && answer.report.journalKey !== null) {
         return { ...written, journalKey: answer.report.journalKey };
       }
