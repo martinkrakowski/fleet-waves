@@ -214,6 +214,7 @@ export * from "./RelayGateLock.helper.js";
 export * from "./ReleaseStoreAdapter.adapter.js";
 export * from "./RepositoryFactsAdapter.adapter.js";
 export * from "./ResolvePhysicalPath.helper.js";
+export * from "./restart-cancelled-checks.js";
 export * from "./ReviewAssessmentAdapter.adapter.js";
 export * from "./ReviewRequestAdapter.adapter.js";
 export * from "./run-journal-tail.js";
