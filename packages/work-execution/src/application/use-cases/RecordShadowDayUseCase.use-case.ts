@@ -566,114 +566,51 @@ function isShadowDroppedEntry(
   return entry.state === 'dropped' || hasBoundShadowResult(entry, journalEntries, ['would-drop']);
 }
 
-/**
- * The rows at the latest `enqueuedAtIso` time of one key, or null when the
- * order cannot be told (an unreadable time among several rows). One row needs
- * no time: its order is unambiguous even when its time is unparseable.
- */
+/** The rows of one key that were queued last, or null when one of several rows has an unreadable time. */
 function newestRows(rows: readonly MergeQueueEntryRecord[]): readonly MergeQueueEntryRecord[] | null {
-  if (rows.length <= 1) {
-    return rows;
-  }
-  let latestMs: number | null = null;
-  let latest: MergeQueueEntryRecord[] = [];
-  for (const row of rows) {
-    const ms = Date.parse(row.enqueuedAtIso);
-    if (Number.isNaN(ms)) {
-      return null;
-    }
-    if (latestMs === null || ms > latestMs) {
-      latestMs = ms;
-      latest = [row];
-      continue;
-    }
-    if (ms === latestMs) {
-      latest.push(row);
-    }
-  }
-  return latest;
+  if (rows.length <= 1) return rows;
+  const times = rows.map((row) => Date.parse(row.enqueuedAtIso));
+  if (times.some((time) => Number.isNaN(time))) return null;
+  const latest = Math.max(...times);
+  return rows.filter((_, index) => times[index] === latest);
 }
 
-/**
- * Whether the newest row(s) of one key are shadow-effectively live.
- * Returns null when the order cannot be told, and treats same-latest rows
- * with differing outcomes as live (staying live can only cost a divergence).
- */
-function newestRowLive(
-  rows: readonly MergeQueueEntryRecord[],
-  journalEntries: readonly LaneRunJournalEntryRecord[],
-): boolean | null {
-  const latest = newestRows(rows);
-  if (latest === null) {
-    return null;
-  }
-  return latest.some((row) => isShadowEffectivelyLive(row, journalEntries));
-}
-
-/**
- * Whether the newest row of one key is a dropped row.
- * One row: its own answer. More rows: only the rows at the latest `enqueuedAtIso` time answer.
- * Returns null when the order cannot be told (an unreadable time among several rows, or same-latest rows that disagree).
- */
+/** Whether the queue dropped the newest row of a key; null when the order of the rows cannot be told. */
 function newestRowDropped(
   rows: readonly MergeQueueEntryRecord[],
   journalEntries: readonly LaneRunJournalEntryRecord[],
 ): boolean | null {
-  const latest = newestRows(rows);
-  if (latest === null) {
-    return null;
-  }
-  if (latest.length === 0) {
-    return false;
-  }
-  let answer: boolean | null = null;
-  for (const row of latest) {
-    const dropped = isShadowDroppedEntry(row, journalEntries);
-    if (answer === null) {
-      answer = dropped;
-      continue;
-    }
-    if (answer !== dropped) {
-      return null;
-    }
-  }
-  return answer;
+  const newest = newestRows(rows);
+  if (newest === null) return null;
+  const dropped = newest.filter((row) => isShadowDroppedEntry(row, journalEntries)).length;
+  if (dropped === 0) return false;
+  return dropped === newest.length ? true : null;
+}
+
+function rowsOfKey(queueEntries: readonly MergeQueueEntryRecord[], key: IntakeKey): readonly MergeQueueEntryRecord[] {
+  return queueEntries.filter((entry) =>
+    entry.pullRequest === key.pullRequest && entry.headOid === key.headOid && (entry.baseBranch ?? 'main') === key.base);
 }
 
 /**
- * The live keys of the queue, one per key: only the newest row of a key says
- * whether the queue still holds it, so an older live row cannot keep a key
- * whose newest row ended terminal. Returns null when any key's order cannot be told.
+ * The live rows of each key whose newest row is live; null when the order of such a key cannot be told.
+ * Every live row stays in the list: a key that is live twice is a divergence, which the evaluation must see.
  */
-function fleetLiveKeys(
+function currentLiveRows(
   queueEntries: readonly MergeQueueEntryRecord[],
   journalEntries: readonly LaneRunJournalEntryRecord[],
-): readonly IntakeKey[] | null {
-  const byKey = new Map<string, { readonly key: IntakeKey; readonly rows: MergeQueueEntryRecord[] }>();
-  for (const entry of queueEntries) {
-    const key: IntakeKey = { pullRequest: entry.pullRequest, headOid: entry.headOid, base: entry.baseBranch ?? 'main' };
-    const identity = intakeKeyIdentity(key);
-    const group = byKey.get(identity);
-    if (group === undefined) {
-      byKey.set(identity, { key, rows: [entry] });
-    } else {
-      group.rows.push(entry);
-    }
+): readonly MergeQueueEntryRecord[] | null {
+  const current: MergeQueueEntryRecord[] = [];
+  for (const entry of queueEntries.filter((row) => isShadowEffectivelyLive(row, journalEntries))) {
+    const { pullRequest, headOid, baseBranch } = entry;
+    const newest = newestRows(rowsOfKey(queueEntries, { pullRequest, headOid, base: baseBranch ?? 'main' }));
+    if (newest === null) return null;
+    if (newest.some((row) => isShadowEffectivelyLive(row, journalEntries))) current.push(entry);
   }
-  const live: IntakeKey[] = [];
-  for (const group of byKey.values()) {
-    const isLive = newestRowLive(group.rows, journalEntries);
-    if (isLive === null) {
-      return null;
-    }
-    if (isLive) {
-      live.push(group.key);
-    }
-  }
-  return live;
+  return current;
 }
 
-/** The parked keys of the shell that the queue dropped and does not hold as live, each named once. */
+/** The parked keys that the queue dropped and does not hold as live, each named once; null when an order cannot be told. */
 function parkedAndDroppedKeys(
   parkedKeys: readonly IntakeKey[],
   queueEntries: readonly MergeQueueEntryRecord[],
@@ -681,20 +618,11 @@ function parkedAndDroppedKeys(
 ): readonly IntakeKey[] | null {
   const named = new Map<string, IntakeKey>();
   for (const key of parkedKeys) {
-    const matching = queueEntries.filter((entry) =>
-      entry.pullRequest === key.pullRequest && entry.headOid === key.headOid && (entry.baseBranch ?? 'main') === key.base);
-    const live = newestRowLive(matching, journalEntries);
-    if (live === null) {
-      return null;
-    }
-    if (live) continue;
+    const matching = rowsOfKey(queueEntries, key);
+    if (newestRows(matching)?.some((entry) => isShadowEffectivelyLive(entry, journalEntries))) continue;
     const dropped = newestRowDropped(matching, journalEntries);
-    if (dropped === null) {
-      return null;
-    }
-    if (dropped) {
-      named.set(intakeKeyIdentity(key), key);
-    }
+    if (dropped === null) return null;
+    if (dropped) named.set(intakeKeyIdentity(key), key);
   }
   return [...named.values()];
 }
@@ -2273,23 +2201,19 @@ export class RecordShadowDayUseCase implements RecordShadowDayPort {
       fleetRead.kind === 'threw'
         ? []
         : fleetRead.value.filter((entry) => context.repoDigests.includes(entry.repoDigest));
-    const fleetLiveResult = this.deps.outsideFacts === undefined
-      ? queueEntries
-        // SH24b: shadow-effective liveness — entries a journaled
-        // `would-drop`, `would-supersede` or `would-already-merged`
-        // result named are no longer shadow-effectively live even
-        // though they stay unmutated in `merge-queue.json`.
-        .filter((entry) => isShadowEffectivelyLive(entry, journalEntries))
-        .map((entry) => ({
-          pullRequest: entry.pullRequest,
-          headOid: entry.headOid,
-          base: entry.baseBranch ?? 'main',
-        }))
-      : fleetLiveKeys(queueEntries, journalEntries);
-    if (fleetLiveResult === null) {
-      complete = false;
-    }
-    const fleetLive = fleetLiveResult ?? [];
+    // SH24b: shadow-effective liveness — entries a journaled
+    // `would-drop`, `would-supersede` or `would-already-merged`
+    // result named are no longer shadow-effectively live even
+    // though they stay unmutated in `merge-queue.json`.
+    const liveRows = this.deps.outsideFacts === undefined
+      ? queueEntries.filter((entry) => isShadowEffectivelyLive(entry, journalEntries))
+      : currentLiveRows(queueEntries, journalEntries);
+    complete = complete && liveRows !== null;
+    const fleetLive = (liveRows ?? []).map((entry) => ({
+      pullRequest: entry.pullRequest,
+      headOid: entry.headOid,
+      base: entry.baseBranch ?? 'main',
+    }));
     // Dry-run only, never apply; no grant is exercised for a dry run.
     const importRead = await this.call(context.deadlineIso, () =>
       this.deps.importDryRun.importTrainState({
@@ -2316,14 +2240,8 @@ export class RecordShadowDayUseCase implements RecordShadowDayPort {
       return { sample, chains };
     }
     // Without the journal a drop cannot be told from a later re-enqueue: name nothing.
-    if (journal.kind !== 'ok') {
-      return { sample: { ...sample, parkedAndDropped: [] }, chains };
-    }
-    const parkedAndDropped = parkedAndDroppedKeys(parkedKeys, queueEntries, journalEntries);
-    if (parkedAndDropped === null) {
-      return { sample: { ...sample, complete: false, parkedAndDropped: [] }, chains };
-    }
-    return { sample: { ...sample, parkedAndDropped }, chains };
+    const named = journal.kind === 'ok' ? parkedAndDroppedKeys(parkedKeys, queueEntries, journalEntries) : [];
+    return { sample: { ...sample, complete: complete && named !== null, parkedAndDropped: named ?? [] }, chains };
   }
 
   /**

@@ -317,74 +317,47 @@ describe('RecordShadowDayUseCase with outside facts', () => {
     }
   });
 
-  it('counts only the newest row of a key', async () => {
-    const named = [{ pullRequest: 20, headOid: HEAD_PARKED, base: 'main' }];
-    const T1 = `${DAY}T09:10:00.000Z`;
-    const T2 = `${DAY}T09:20:00.000Z`;
-    const BAD_TIME = 'not-a-time';
-    const stored: readonly (readonly [string, readonly MergeQueueEntryRecord[], readonly unknown[], 'pass' | 'fail'])[] = [
-      ['dropped, then superseded', [queueEntry(20, HEAD_PARKED, 'dropped', T1), queueEntry(20, HEAD_PARKED, 'superseded', T2)], [], 'fail'],
-      ['dropped, then merged', [queueEntry(20, HEAD_PARKED, 'dropped', T1), queueEntry(20, HEAD_PARKED, 'merged', T2)], [], 'fail'],
-      ['superseded, then dropped', [queueEntry(20, HEAD_PARKED, 'superseded', T1), queueEntry(20, HEAD_PARKED, 'dropped', T2)], named, 'pass'],
-      ['dropped, then dropped', [queueEntry(20, HEAD_PARKED, 'dropped', T1), queueEntry(20, HEAD_PARKED, 'dropped', T2)], named, 'pass'],
-      ['the same time, both dropped', [queueEntry(20, HEAD_PARKED, 'dropped', T1), queueEntry(20, HEAD_PARKED, 'dropped', T1)], named, 'pass'],
-    ];
-    for (const [name, rows, keys, verdict] of stored) {
-      for (const order of [rows, [...rows].reverse()]) {
-        const harness = makeHarness(parkedFixture(order), { forge: () => null });
-        await harness.record();
-        expect(namedKeys(), name).toEqual([keys, keys]);
-        const reason = verdict === 'pass' ? 'intake-equal' : 'enqueue-coverage-divergence';
-        expect(storedVerdict(harness, 'S8'), name).toEqual(verdictOf('S8', verdict, reason));
-      }
-    }
-    const open: readonly (readonly [string, readonly MergeQueueEntryRecord[]])[] = [
-      ['half done: the same time, dropped and superseded', [queueEntry(20, HEAD_PARKED, 'dropped', T1), queueEntry(20, HEAD_PARKED, 'superseded', T1)]],
-      ['error: one of the two times cannot be read', [queueEntry(20, HEAD_PARKED, 'dropped', T1), queueEntry(20, HEAD_PARKED, 'dropped', BAD_TIME)]],
-    ];
-    for (const [name, rows] of open) {
-      for (const order of [rows, [...rows].reverse()]) {
-        const harness = makeHarness(parkedFixture(order), { forge: () => null });
-        const result = await harness.record();
-        expect(namedKeys(), name).toEqual([[], []]);
-        expect('unevaluated' in result && result.unevaluated, name).toContainEqual({ criterion: 'S8', reason: 'shell-state-incomplete' });
-        expect(storedVerdict(harness, 'S8'), name).toBeUndefined();
-      }
-    }
-  });
-
-  it('lets only the newest row decide liveness of a parked key', async () => {
-    const named = [{ pullRequest: 20, headOid: HEAD_PARKED, base: 'main' }];
-    const T1 = `${DAY}T09:10:00.000Z`;
-    const T2 = `${DAY}T09:20:00.000Z`;
-    const rows: readonly (readonly [string, readonly MergeQueueEntryRecord[], readonly unknown[], 'pass' | 'fail'])[] = [
-      ['queued, then merged', [queueEntry(20, HEAD_PARKED, 'queued', T1), queueEntry(20, HEAD_PARKED, 'merged', T2)], [], 'fail'],
-      ['queued, then superseded', [queueEntry(20, HEAD_PARKED, 'queued', T1), queueEntry(20, HEAD_PARKED, 'superseded', T2)], [], 'fail'],
-      ['queued, then dropped', [queueEntry(20, HEAD_PARKED, 'queued', T1), queueEntry(20, HEAD_PARKED, 'dropped', T2)], named, 'pass'],
-    ];
-    for (const [name, entries, keys, verdict] of rows) {
-      for (const order of [entries, [...entries].reverse()]) {
-        const harness = makeHarness(parkedFixture(order), { forge: () => null });
-        await harness.record();
-        expect(namedKeys(), name).toEqual([keys, keys]);
-        const reason = verdict === 'pass' ? 'intake-equal' : 'enqueue-coverage-divergence';
-        expect(storedVerdict(harness, 'S8'), name).toEqual(verdictOf('S8', verdict, reason));
-      }
-    }
-  });
-
-  it('leaves S8 open when two rows of a non-parked key have unreadable order', async () => {
-    const T1 = `${DAY}T09:10:00.000Z`;
-    const BAD_TIME = 'not-a-time';
-    for (const order of [
-      [queueEntry(21, mergeHead(21), 'queued', T1), queueEntry(21, mergeHead(21), 'dropped', BAD_TIME)],
-      [queueEntry(21, mergeHead(21), 'dropped', BAD_TIME), queueEntry(21, mergeHead(21), 'queued', T1)],
-    ]) {
+  /** S8 of a day with these rows, in both orders of the list: stored with this verdict, or open and not stored. */
+  async function expectS8(name: string, rows: readonly MergeQueueEntryRecord[], verdict: 'pass' | 'fail' | 'open', keys: readonly unknown[] = []): Promise<void> {
+    for (const order of [rows, [...rows].reverse()]) {
       const harness = makeHarness(parkedFixture(order), { forge: () => null });
       const result = await harness.record();
-      expect('unevaluated' in result && result.unevaluated).toContainEqual({ criterion: 'S8', reason: 'shell-state-incomplete' });
-      expect(storedVerdict(harness, 'S8')).toBeUndefined();
+      expect(namedKeys(), name).toEqual([keys, keys]);
+      if (verdict === 'open') {
+        expect('unevaluated' in result && result.unevaluated, name).toContainEqual({ criterion: 'S8', reason: 'shell-state-incomplete' });
+        expect(storedVerdict(harness, 'S8'), name).toBeUndefined();
+      } else {
+        const reason = verdict === 'pass' ? 'intake-equal' : 'enqueue-coverage-divergence';
+        expect(storedVerdict(harness, 'S8'), name).toEqual(verdictOf('S8', verdict, reason));
+      }
     }
+  }
+  const EARLY = `${DAY}T09:10:00.000Z`;
+  const LATE = `${DAY}T09:20:00.000Z`;
+  const parkedRow = (state: string, atIso: string): MergeQueueEntryRecord => queueEntry(20, HEAD_PARKED, state, atIso);
+  const NAMED = [{ pullRequest: 20, headOid: HEAD_PARKED, base: 'main' }];
+
+  it('counts only the newest row of a key', async () => {
+    await expectS8('dropped, then superseded', [parkedRow('dropped', EARLY), parkedRow('superseded', LATE)], 'fail');
+    await expectS8('dropped, then merged', [parkedRow('dropped', EARLY), parkedRow('merged', LATE)], 'fail');
+    await expectS8('superseded, then dropped', [parkedRow('superseded', EARLY), parkedRow('dropped', LATE)], 'pass', NAMED);
+    await expectS8('dropped, then dropped', [parkedRow('dropped', EARLY), parkedRow('dropped', LATE)], 'pass', NAMED);
+    await expectS8('the same time, both dropped', [parkedRow('dropped', EARLY), parkedRow('dropped', EARLY)], 'pass', NAMED);
+    await expectS8('the same time, dropped and superseded', [parkedRow('dropped', EARLY), parkedRow('superseded', EARLY)], 'open');
+    await expectS8('one unreadable time', [parkedRow('dropped', EARLY), parkedRow('dropped', 'not-a-time')], 'open');
+  });
+
+  it('lets a live row count only when no newer row ended, and leaves S8 open when that cannot be told', async () => {
+    await expectS8('queued, then merged', [parkedRow('queued', EARLY), parkedRow('merged', LATE)], 'fail');
+    await expectS8('queued, then dropped', [parkedRow('queued', EARLY), parkedRow('dropped', LATE)], 'pass', NAMED);
+    await expectS8('the same time, dropped and queued', [parkedRow('dropped', EARLY), parkedRow('queued', EARLY)], 'pass');
+    const other = (state: string, atIso: string): MergeQueueEntryRecord => queueEntry(7, mergeHead(7), state, atIso);
+    await expectS8('not parked, one unreadable time', [parkedRow('dropped', EARLY), other('merged', 'not-a-time')], 'open', NAMED);
+  });
+
+  it('fails a key that the queue holds as live twice', async () => {
+    await expectS8('the same time', [parkedRow('queued', EARLY), parkedRow('queued', EARLY)], 'fail');
+    await expectS8('one after the other', [parkedRow('queued', EARLY), parkedRow('queued', LATE)], 'fail');
   });
 
   it('records exactly as before without the new dependency', async () => {
