@@ -298,6 +298,29 @@ describe('GatePredicateAdapter CI parity (GATE1)', () => {
   });
 
   it.each([
+    [['yarn', 'workspace', '@fleet/cli', 'test', 'src/a.test.ts'], '/usr/bin/env FLEET_V2_TEST_TIMEOUT_MS=30000 yarn workspace @fleet/cli test src/a.test.ts'],
+    [['yarn', 'workspace', '@fleet/cli', 'run', 'test', 'e2e/b.e2e.test.ts'], '/usr/bin/env FLEET_V2_TEST_TIMEOUT_MS=30000 yarn workspace @fleet/cli run test e2e/b.e2e.test.ts'],
+    [['corepack', 'yarn', 'workspace', '@fleet/cli', 'test', 'src/a.test.ts'], '/usr/bin/env FLEET_V2_TEST_TIMEOUT_MS=30000 corepack yarn workspace @fleet/cli test src/a.test.ts'],
+    [['yarn', 'workspace', '@fleet/cli', 'test'], 'yarn workspace @fleet/cli test'],
+    [['yarn', 'workspace', '@fleet/cli', 'typecheck'], 'yarn workspace @fleet/cli typecheck'],
+    [['node', 'scripts/check.mjs', 'src/a.test.ts'], 'node scripts/check.mjs src/a.test.ts'],
+  ])('gives the test time limit of CI only to a command that names a test file: %s', async (command, expectedLine) => {
+    for (const slots of [undefined, 1, 8]) {
+      const executor = new RecordingExecutor();
+      commandResultsOf(
+        await makeAdapter(executor, slots, { commandTimeoutMs: 123456 }).evaluateGatePredicates({
+          ...parityRequest(),
+          spec: { commitRequired: true, diffCheck: true, commands: [{ argv: command }] },
+        }),
+      );
+      const index = executor.started.findIndex((line) => line.endsWith(command.join(' ')));
+      expect(index).toBeGreaterThanOrEqual(0);
+      expect(executor.started[index]).toBe(expectedLine);
+      expect(executor.options[index]?.timeoutMs).toBe(123456);
+    }
+  });
+
+  it.each([
     [true, 'apps/cli/tests/e2e/x.test.ts'],
     [undefined, 'tests/e2e/x.test.ts'],
   ])('names a failing test:e2e file under apps/cli only for the platform repository (%s)', async (platformRepository, file) => {

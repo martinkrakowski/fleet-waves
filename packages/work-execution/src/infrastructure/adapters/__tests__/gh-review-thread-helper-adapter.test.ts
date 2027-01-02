@@ -434,6 +434,50 @@ describe('GhReviewThreadHelperAdapter', () => {
     expect(calls).toHaveLength(1);
   });
 
+  const onRepository = (login: string, name: string) => ({
+    ...onThread(),
+    pullRequest: { number: 42, repository: { name, owner: { login } } },
+  });
+  const EARLIER_NAME = { repository: { owner: 'martinkrakowski', repo: 'fleet-v2' } };
+
+  it('replies and resolves on a repository asked for under its earlier name', async () => {
+    const check = checkAnswer(onRepository('martinkrakowski', 'fleet-waves'));
+    const reply = scripted(check, REPLY_ANSWER);
+    expect(await adapterFor(reply.runGh).replyToReviewThread(replyRequest(EARLIER_NAME))).toEqual({ outcome: 'ok', commentId: 'IC_1' });
+    expect(reply.calls).toHaveLength(2);
+    expect(JSON.stringify(reply.calls[0]!.args)).not.toContain('addPullRequestReviewThreadReply');
+    expect(JSON.stringify(reply.calls[1]!.args)).toContain('addPullRequestReviewThreadReply');
+
+    const resolve = scripted(check, RESOLVE_ANSWER);
+    expect(await adapterFor(resolve.runGh).resolveReviewThread(resolveRequest(EARLIER_NAME))).toEqual({ outcome: 'ok', isResolved: true });
+    expect(resolve.calls).toHaveLength(2);
+    expect(JSON.stringify(resolve.calls[0]!.args)).not.toContain('resolveReviewThread(input');
+    expect(JSON.stringify(resolve.calls[1]!.args)).toContain('resolveReviewThread(input');
+  });
+
+  it.each([
+    ['someone', 'fleet-waves'],
+    ['someone', 'fleet-v2'],
+    ['martinkrakowski', 'other'],
+    ['martinkrakowski', 'fleet-waves-2'],
+  ])('a thread of a fork or a look-alike repository is refused before any mutation: %s/%s', async (login, name) => {
+    const refused = {
+      outcome: 'refused',
+      code: 'thread-not-on-pull-request',
+      reason: 'review thread belongs to another pull request',
+    };
+    const check = checkAnswer(onRepository(login, name));
+    const reply = scripted(check, REPLY_ANSWER);
+    expect(await adapterFor(reply.runGh).replyToReviewThread(replyRequest(EARLIER_NAME))).toEqual(refused);
+    expect(reply.calls).toHaveLength(1);
+    expect(JSON.stringify(reply.calls[0]!.args)).not.toContain('addPullRequestReviewThreadReply');
+
+    const resolve = scripted(check, RESOLVE_ANSWER);
+    expect(await adapterFor(resolve.runGh).resolveReviewThread(resolveRequest(EARLIER_NAME))).toEqual(refused);
+    expect(resolve.calls).toHaveLength(1);
+    expect(JSON.stringify(resolve.calls[0]!.args)).not.toContain('resolveReviewThread(input');
+  });
+
   it('an ownership check naming another thread id is thread-not-found before any mutation', async () => {
     // The check query returns a well-formed PullRequestReviewThread whose
     // pull request matches the request, but its node id is not the requested

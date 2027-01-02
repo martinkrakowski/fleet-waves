@@ -288,6 +288,8 @@ const LARGE_HOST_GATE_TEST_WORKERS = 6;
 const LARGE_HOST_MIN_GATE_SLOTS = 4;
 /** Vitest test and hook timeout of a conducted gate's test command; concurrent gates make real-git and subprocess tests slow past the 5000 ms default. */
 const GATE_TEST_TIMEOUT_MS = 30_000;
+/** The `FLEET_V2_TEST_TIMEOUT_MS=30000` text CI declares for a test command, built from `GATE_TEST_TIMEOUT_MS`. */
+const GATE_TEST_TIMEOUT_ENTRY = 'FLEET_V2_TEST_TIMEOUT_MS=' + String(GATE_TEST_TIMEOUT_MS);
 /** Concurrent turbo tasks of a conducted gate's test command (turbo's default is 10). */
 const GATE_TURBO_CONCURRENCY = 2;
 function isLargeHost(gateSlot: GateSlotConfiguration | undefined): boolean {
@@ -302,7 +304,7 @@ function ciTestEnvPrefix(gateSlot: GateSlotConfiguration | undefined): readonly 
     // Bound the test fan-out of a conducted gate: vitest workers per run
     // (read by the root vitest config) and turbo's concurrent tasks.
     'FLEET_V2_TEST_WORKERS=' + String(isLargeHost(gateSlot) ? LARGE_HOST_GATE_TEST_WORKERS : GATE_TEST_WORKERS),
-    'FLEET_V2_TEST_TIMEOUT_MS=' + String(GATE_TEST_TIMEOUT_MS),
+    GATE_TEST_TIMEOUT_ENTRY,
     'TURBO_CONCURRENCY=' + String(GATE_TURBO_CONCURRENCY),
   ];
 }
@@ -337,9 +339,12 @@ const E2E_BUDGET_CONSUMED_DETAIL =
 /**
  * The environment prefix CI declares for one gate command: `OCM_IT_REQUIRE=1`
  * for the full test suite, `CI=true` and `FLEET_E2E_SSH=1` for `test:e2e`,
- * and none otherwise. The prefix travels in the argv through `/usr/bin/env`,
- * so both the local and the ssh transport carry it without widening either
- * executor's environment allow-list and without leaking any credential.
+ * CI's test timeout for a command that names a test file, and none otherwise.
+ * A command that names a test file gets only the timeout: no worker count, no
+ * `OCM_IT_REQUIRE` and no value for turbo. The prefix travels in the argv
+ * through `/usr/bin/env`, so both the local and the ssh transport carry it
+ * without widening either executor's environment allow-list and without
+ * leaking any credential.
  */
 function ciEnvPrefix(command: GateCommand, gateSlot: GateSlotConfiguration | undefined): readonly string[] {
   if (invokesPackageScript(command.argv, 'test:e2e')) {
@@ -347,6 +352,13 @@ function ciEnvPrefix(command: GateCommand, gateSlot: GateSlotConfiguration | und
   }
   if (invokesPackageScript(command.argv, 'test')) {
     return ciTestEnvPrefix(gateSlot);
+  }
+  // A command that names a test file runs under CI's test timeout: the full
+  // suite already gets it through `ciTestEnvPrefix`, and a single-file command
+  // gets it here. Nothing else: no worker count, no `OCM_IT_REQUIRE`, no
+  // value for turbo.
+  if (namedTestFiles(command.argv).length > 0) {
+    return ['/usr/bin/env', GATE_TEST_TIMEOUT_ENTRY];
   }
   return [];
 }
