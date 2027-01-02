@@ -62,7 +62,18 @@ function isOpenWrite(entries: readonly LaneRunJournalEntryRecord[], nowIso: stri
   return provesNothing && mergeWriteMayStillLand(intent.recordedAtIso, nowIso);
 }
 
-function hasOpenForgeWrite(entries: readonly LaneRunJournalEntryRecord[], nowIso: string): boolean {
+/** The rule without a lease: `isOpenWrite` decides which keys count, and a young intent bounds the wait. */
+function isYoungOpenWrite(entries: readonly LaneRunJournalEntryRecord[], nowIso: string): boolean {
+  if (!isOpenWrite(entries, nowIso)) {
+    return false;
+  }
+  // A damaged sequence may hold more than one intent; any of them may still land a write.
+  const intents = entries.filter((entry) => entry.kind === 'intent');
+  const timed = intents.length > 0 ? intents : entries;
+  return timed.some((entry) => mergeWriteMayStillLand(entry.recordedAtIso, nowIso));
+}
+
+function hasOpenForgeWrite(entries: readonly LaneRunJournalEntryRecord[], nowIso: string, isOpen: typeof isOpenWrite = isOpenWrite): boolean {
   const byKey = new Map<string, LaneRunJournalEntryRecord[]>();
   for (const entry of entries) {
     if (entry.key === null || !isForgeWriteKey(entry.key)) {
@@ -75,7 +86,7 @@ function hasOpenForgeWrite(entries: readonly LaneRunJournalEntryRecord[], nowIso
       ofKey.push(entry);
     }
   }
-  return [...byKey.values()].some((ofKey) => isOpenWrite(ofKey, nowIso));
+  return [...byKey.values()].some((ofKey) => isOpen(ofKey, nowIso));
 }
 
 function parseIsoMs(value: string): number | null {
@@ -147,6 +158,15 @@ export async function createPlatformMergeIdle(
       }
 
       if (leaseRecord === null) {
+        let entries: readonly LaneRunJournalEntryRecord[];
+        try {
+          entries = await options.listMergeEntries(`merge/${repoDigest}/`);
+        } catch {
+          return { status: 'unknown' };
+        }
+        if (hasOpenForgeWrite(entries, now.iso, isYoungOpenWrite)) {
+          sawBusy = true;
+        }
         continue;
       }
 
