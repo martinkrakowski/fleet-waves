@@ -542,11 +542,12 @@ describe('gate.list handler', () => {
     const outcome = await bounded.handle({ prefixes: [] });
     fail(outcome);
     const refs = (outcome.result['entries'] as Array<{ jobRef: string }>).map((entry) => entry.jobRef);
-    // At most 512 directories are examined, so at least refused + valid - 512
-    // are never reached and at most 512 - (refused examined) valid ones listed.
+    // A folder lists its entries in an order of its own, which differs between file systems, so the 512
+    // examined ones can hold every valid job or only some. Each of them is either listed or counted as skipped.
     expect(refs.every((ref) => ref.startsWith(`${p}-c1`) && ref.length > p.length + 5)).toBe(true);
-    expect(refs.length).toBeLessThan(valid);
+    expect(refs.length + Number(outcome.result['skipped'])).toBe(512);
     expect(refs.length).toBeGreaterThanOrEqual(512 - refused);
+    expect(outcome.result['truncated']).toBe(true);
   });
 
   it('skips a FIFO meta and refuses it on poll without blocking', async (ctx) => {
