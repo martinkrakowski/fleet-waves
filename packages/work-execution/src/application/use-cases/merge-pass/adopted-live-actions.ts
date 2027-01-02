@@ -272,7 +272,7 @@ function isAdoptionOf(adoption: LandAdoptionRecord, entry: MergeQueueEntryRecord
 /** The shape of an `act` decision; a live one has no shadow reason. Its mode and its receipt head are the caller's to check. */
 export function readActDecision(value: unknown): ActDecision | null {
   const decision = readExactPlainRecord(value, [...DECISION_KEYS]);
-  if (decision === null || decision.kind !== 'act' || typeof decision.action !== 'string' || (decision.execution !== 'live' && decision.execution !== 'shadow') ||
+  if (decision?.kind !== 'act' || typeof decision.action !== 'string' || (decision.execution !== 'live' && decision.execution !== 'shadow') ||
       (decision.shadowReason !== null && (decision.execution === 'live' || typeof decision.shadowReason !== 'string')) ||
       typeof decision.expectedHeadOid !== 'string' || (decision.receiptHeadOid !== null && typeof decision.receiptHeadOid !== 'string') ||
       (decision.procedure !== null && typeof decision.procedure !== 'string') || (decision.vetoShadow !== null && decision.vetoShadow !== 'would-hold')) {
@@ -282,7 +282,7 @@ export function readActDecision(value: unknown): ActDecision | null {
 }
 function validDecision(value: unknown): ActDecision | null {
   const decision = readActDecision(value);
-  return decision === null || decision.execution !== 'live' ||
+  return decision?.execution !== 'live' ||
     (decision.receiptHeadOid !== null && !isMergeHex40(decision.receiptHeadOid))
     ? null
     : decision;
