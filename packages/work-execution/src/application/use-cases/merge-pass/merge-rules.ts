@@ -449,7 +449,7 @@ async function judgeBaseOverlap(facts: RuleFacts): Promise<Answer> {
     const shared = own.files.filter(({ path, status }) =>
       status === 'modified' && modified.has(path) && /(?:^|\/)index\.ts$/.test(path));
     generatedPaths = await facts.withFirstLine(
-      shared.map((file) => file.path), baseTip, (line) => line.startsWith(GENERATED_MARK),
+      shared.map((file) => file.path), baseTip, (line) => GENERATED_MARKS.includes(line),
     );
   }
   const result = evaluateBaseOverlap({ headContainsBaseTip, own: own.files, base, generatedPaths });

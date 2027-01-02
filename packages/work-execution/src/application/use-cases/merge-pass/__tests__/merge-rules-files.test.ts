@@ -160,6 +160,7 @@ describe('the merge rules that need the files of both sides', () => {
       [both(changed('a.ts'), changed('b.ts')), baseAnswer('pass'), []],
       [both(changed(index), changed(index), LONG_MARK), baseAnswer('pass'), [`line:${index}@${TIP}`]],
       [both(changed(index), changed(index)), refused, [`line:${index}@${TIP}`]],
+      [both(changed(index), changed(index), `${MARK} and more`), refused, [`line:${index}@${TIP}`]],
       [both(changed(index, 'added'), changed(index), MARK), refused, []],
       [both(changed('a.ts'), changed('b.ts'), MARK, OTHER), baseAnswer('open', 'base-moved'), []],
     ];
