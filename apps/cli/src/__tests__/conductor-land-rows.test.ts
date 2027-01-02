@@ -25,21 +25,56 @@ function record(pr: number, overrides: Record<string, unknown> = {}): LandAdopti
   } as never;
 }
 
-function makeRuntime(options: { open?: boolean; ci?: string; headFor?: (pr: number) => string } = {}): FleetCliRuntime {
+function makeRuntime(
+  options: {
+    open?: boolean;
+    ci?: string;
+    headFor?: (pr: number) => string;
+    details?: unknown;
+    attestAllowOldQualityFindings?: boolean;
+    detailRequests?: Record<string, unknown>[];
+  } = {},
+): FleetCliRuntime {
+  const detailRequests = options.detailRequests ?? [];
+  const hasDetails = options.details !== undefined || options.detailRequests !== undefined;
   return {
-    installation: { forge: { mode: 'github', owner: 'example', repo: 'example' } },
+    installation: {
+      forge: { mode: 'github', owner: 'example', repo: 'example' },
+      policy: { conductor: { enabled: true, attestAllowOldQualityFindings: options.attestAllowOldQualityFindings } },
+    },
+    daemon: {
+      mergePolicy: {
+        readMergePolicy: async () => ({ outcome: 'unknown' }),
+      },
+    },
     conductor: {
       ciState: {
-        readHeadCiState: async (request: { headSha: string }) => ({ headSha: request.headSha, state: options.ci ?? 'passed', reason: 'read' }),
+        readHeadCiState: async (request: { headSha: string }) => ({
+          headSha: request.headSha,
+          state: options.ci ?? 'passed',
+          reason: 'read',
+        }),
       },
+      ...(hasDetails
+        ? {
+            ciFailureDetails: {
+              readHeadCiFailureDetails: async (request: Record<string, unknown>) => {
+                detailRequests.push(request);
+                return options.details;
+              },
+            },
+          }
+        : {}),
     },
     execution: {
       forgeRead: {
         readPullRequest: async (request: { ref: { number: number } }) => ({
           outcome: 'found',
           pullRequest: {
-            number: request.ref.number, state: options.open === false ? 'merged' : 'open',
-            headSha: (options.headFor ?? (() => sha(4)))(request.ref.number), baseRef: 'main',
+            number: request.ref.number,
+            state: options.open === false ? 'merged' : 'open',
+            headSha: (options.headFor ?? (() => sha(4)))(request.ref.number),
+            baseRef: 'main',
           },
         }),
       },
@@ -101,6 +136,64 @@ describe('createEvidenceLandingRows', () => {
     const result = await port.read(REQUEST);
     expect(result.outcome === 'found' && result.rows.map((r) => [r.verdict, r.reason])).toEqual([
       ['carry', 'none'], ['carry', 'none'], ['park', 'other'],
+    ]);
+  });
+
+  it('carries the final link past an old finding', async () => {
+    const detailRequests: Record<string, unknown>[] = [];
+    const { port } = binding(
+      [record(101)],
+      makeRuntime({
+        ci: 'failed',
+        attestAllowOldQualityFindings: true,
+        detailRequests,
+        details: {
+          headSha: sha(4),
+          failureClass: 'quality-only',
+          qualityOnChangedLines: 'none',
+          qualityCheckRequired: false,
+          mustPassPassed: true,
+          issues: [],
+        },
+      }),
+    );
+    const result = await port.read(REQUEST);
+    expect(result.outcome === 'found' && result.rows.map((row) => [row.oldHeadOid, row.newHeadOid, row.verdict, row.reason])).toEqual([
+      [sha(1), sha(2), 'carry', 'none'],
+      [sha(2), sha(3), 'carry', 'none'],
+      [sha(3), sha(4), 'carry', 'none'],
+    ]);
+    expect(detailRequests).toEqual([
+      { headSha: sha(4), pullRequestNumber: 101, attestation: { mustPass: ['gate'] } },
+    ]);
+  });
+
+  it('parks the final link for another failed check', async () => {
+    const detailRequests: Record<string, unknown>[] = [];
+    const { port } = binding(
+      [record(101)],
+      makeRuntime({
+        ci: 'failed',
+        attestAllowOldQualityFindings: true,
+        detailRequests,
+        details: {
+          headSha: sha(4),
+          failureClass: 'other',
+          qualityOnChangedLines: 'none',
+          qualityCheckRequired: false,
+          mustPassPassed: true,
+          issues: [],
+        },
+      }),
+    );
+    const result = await port.read(REQUEST);
+    expect(result.outcome === 'found' && result.rows.map((row) => [row.oldHeadOid, row.newHeadOid, row.verdict, row.reason])).toEqual([
+      [sha(1), sha(2), 'carry', 'none'],
+      [sha(2), sha(3), 'carry', 'none'],
+      [sha(3), sha(4), 'park', 'other'],
+    ]);
+    expect(detailRequests).toEqual([
+      { headSha: sha(4), pullRequestNumber: 101, attestation: { mustPass: ['gate'] } },
     ]);
   });
 
