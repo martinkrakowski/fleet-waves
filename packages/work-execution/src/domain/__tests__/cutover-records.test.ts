@@ -201,7 +201,7 @@ describe('canonicalCutoverSwitchPayload and canonicalCutoverRetirePayload', () =
     );
   });
 
-  it('puts trainPausedBefore last in the switch payload, and leaves it out when it is not given', () => {
+  it('puts trainPausedBefore behind the four keys of the switch payload, and leaves it out when it is not given', () => {
     const base = { expectedRevision: 0, operationId: 'op-1', relaunchPlanDigest: DIGEST };
     const fourKeys = `{"move":"switch","expectedRevision":0,"operationId":"op-1","relaunchPlanDigest":"${DIGEST}"}`;
     expect(canonicalCutoverSwitchPayload({ ...base, trainPausedBefore: true })).toBe(
@@ -212,6 +212,13 @@ describe('canonicalCutoverSwitchPayload and canonicalCutoverRetirePayload', () =
     );
     expect(canonicalCutoverSwitchPayload({ ...base, trainPausedBefore: undefined })).toBe(fourKeys);
     expect(canonicalCutoverSwitchPayload(base)).toBe(fourKeys);
+  });
+
+  it('adds shellStopBound behind trainPausedBefore, and leaves it out when it is not given', () => {
+    const base = { expectedRevision: 0, operationId: 'op-1', relaunchPlanDigest: DIGEST, trainPausedBefore: false };
+    const fiveKeys = `{"move":"switch","expectedRevision":0,"operationId":"op-1","relaunchPlanDigest":"${DIGEST}","trainPausedBefore":false}`;
+    expect(canonicalCutoverSwitchPayload({ ...base, shellStopBound: true })).toBe(`${fiveKeys.slice(0, -1)},"shellStopBound":true}`);
+    expect(canonicalCutoverSwitchPayload(base)).toBe(fiveKeys);
   });
 });
 

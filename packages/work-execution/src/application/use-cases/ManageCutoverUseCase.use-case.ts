@@ -395,14 +395,18 @@ function sameShadowParkRecord(left: CutoverShadowParkRecord, right: CutoverShado
 
 /**
  * What a switch pass knows about the train pause before it sets it: the digest its intent
- * carries, whether the train was already paused when the intent was appended, and whether this
- * pass found that intent (a replay) or appends it.
+ * carries, whether the train was already paused when the intent was appended, whether the switch
+ * has the shell stop port so far, and whether this pass found that intent (a replay) or appends it.
  */
 interface SwitchIntentPlan {
   readonly digest: string;
   readonly trainPausedBefore: boolean;
+  readonly shellStopBound: boolean;
   readonly replay: boolean;
 }
+
+/** The reason code of the journal entry that says a switch begun without the stop port goes on with it. */
+const SHELL_STOP_BOUND_CODE = 'shell-stop-bound';
 
 /**
  * Whether the switched record credits the train pause to the cutover; rollback and retire lift
@@ -594,6 +598,15 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
       if (refusal !== null) {
         return refusal;
       }
+    }
+    // Asked on every pass, before the first write of that pass.
+    if (record?.state === 'switched') {
+      const bindingFailure = this.shellStopBindingFailure(record.trainPauseSetByCutover);
+      if (bindingFailure !== null) {
+        return refuse(bindingFailure);
+      }
+    }
+    if (intentEntry === undefined) {
       const intent = await this.guarded(deadlineIso, () =>
         this.deps.cutoverJournal.append({
           key,
@@ -711,6 +724,22 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
   }
 
   /**
+   * The one place that decides whether the stop port of this pass fits the way the switch was begun.
+   * With the port, what stands in the way is the kill-all pause that a switch without it has set. A
+   * switched record credits that pause only to a switch without the port; one that found the train
+   * paused already reads like a switch with the port. An unfinished switch names both facts apart.
+   */
+  private shellStopBindingFailure(
+    begunWithoutPort: boolean,
+    killallPauseLeft = begunWithoutPort,
+  ): ManageCutoverRefusalReason | null {
+    if (this.deps.shellStop === undefined) {
+      return begunWithoutPort ? null : 'shell-stop-not-bound';
+    }
+    return killallPauseLeft ? 'shell-stop-mixed' : null;
+  }
+
+  /**
    * The crash-recoverable action sequence, for a fresh move and for a replay with a verified digest. Case A: the
    * record is still `switched`; case B: an earlier pass already saved the rolled-back record.
    */
@@ -786,7 +815,10 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
     expectedRevision: number,
     deadlineIso: string | undefined,
   ):
-    Promise<{ readonly intent: CutoverJournalEntry | null; readonly final: CutoverJournalEntry | null } | { readonly stop: ManageCutoverResult }> {
+    Promise<
+      | { readonly intent: CutoverJournalEntry | null; readonly final: CutoverJournalEntry | null; readonly shellStopBoundLater: boolean }
+      | { readonly stop: ManageCutoverResult }
+    > {
     const key = cutoverJournalKey(move, expectedRevision);
     if (key === null) {
       return { stop: refuse('invalid-request') };
@@ -800,6 +832,7 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
     return {
       intent: entries.find((entry) => entry.kind === 'intent') ?? null,
       final: entries.find((entry) => entry.kind === 'result' && entry.outcome !== 'ambiguous') ?? null,
+      shellStopBoundLater: entries.some((entry) => entry.outcome === 'ambiguous' && entry.reasonCode === SHELL_STOP_BOUND_CODE),
     };
   }
 
@@ -877,7 +910,7 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
     if ('stop' in journal) {
       return journal.stop;
     }
-    const recorded = this.recordedSwitchIntent(journal.intent, request);
+    const recorded = this.recordedSwitchIntent(journal.intent, request, journal.shellStopBoundLater);
     if (recorded === 'mismatch') {
       return refuse('intent-digest-mismatch');
     }
@@ -906,6 +939,15 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
     // A recorded intent keeps the value its own pass read; this pass's read was only the
     // readability gate. With no intent yet, this pass's read is what the digest records.
     const plan = recorded ?? this.newSwitchIntent(request, preflight.trainPausedBefore);
+    if (plan.replay) {
+      const bindingFailure = this.shellStopBindingFailure(
+        !plan.shellStopBound,
+        !plan.trainPausedBefore && preflight.trainPausedBefore,
+      );
+      if (bindingFailure !== null) {
+        return refuse(bindingFailure);
+      }
+    }
 
     // The pause check is held through the switch: the preflight read alone does
     // not pin the marker, so it is re-read here, immediately before the write
@@ -937,6 +979,10 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
     );
     if (intentFailure !== null) {
       return intentFailure;
+    }
+    const bindingRecordFailure = await this.recordLaterBinding(key, plan, normalizedNowIso, deadlineIso);
+    if (bindingRecordFailure !== null) {
+      return bindingRecordFailure;
     }
 
     const released = await this.releaseShadowParks(parks.planned, normalizedNowIso, deadlineIso);
@@ -1160,21 +1206,58 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
     return { releasedParks };
   }
 
+  /**
+   * A switch begun without the stop port may go on with it while no kill-all pause is left. The
+   * journal says so before the stop mark is written, so that no later pass goes on without the port.
+   */
+  private async recordLaterBinding(
+    key: string,
+    plan: SwitchIntentPlan,
+    recordedAtIso: string,
+    deadlineIso: string | undefined,
+  ): Promise<ManageCutoverResult | null> {
+    if (this.deps.shellStop === undefined || plan.shellStopBound) {
+      return null;
+    }
+    const appended = await this.guarded(deadlineIso, () =>
+      this.deps.cutoverJournal.append({
+        key,
+        kind: 'result',
+        entryId: this.deps.mintEntryId(),
+        recordedAtIso,
+        outcome: 'ambiguous',
+        reasonCode: SHELL_STOP_BOUND_CODE,
+        digest: plan.digest,
+      }),
+    );
+    if (appended.kind === 'deadline') return unknown('deadline-exceeded');
+    if (appended.kind === 'threw' || appended.value.outcome !== 'appended') {
+      return unknown('journal-append-failed');
+    }
+    return null;
+  }
+
   /** The digest a switch intent carries for one value of `trainPausedBefore` (none: the four-key payload). */
-  private switchIntentDigest(request: ManageCutoverSwitchRequest, trainPausedBefore?: boolean): string {
+  private switchIntentDigest(
+    request: ManageCutoverSwitchRequest,
+    trainPausedBefore: boolean | undefined,
+    shellStopBound: boolean,
+  ): string {
     return this.deps.computeDigest(
       canonicalCutoverSwitchPayload({
         expectedRevision: request.expectedRevision,
         operationId: request.operationId,
         relaunchPlanDigest: request.relaunchPlanDigest,
         trainPausedBefore,
+        ...(shellStopBound ? { shellStopBound } : {}),
       }),
     );
   }
 
   /** The plan of the pass that appends the intent: its own train-pause read goes into the digest. */
   private newSwitchIntent(request: ManageCutoverSwitchRequest, trainPausedBefore: boolean): SwitchIntentPlan {
-    return { digest: this.switchIntentDigest(request, trainPausedBefore), trainPausedBefore, replay: false };
+    const shellStopBound = this.deps.shellStop !== undefined;
+    return { digest: this.switchIntentDigest(request, trainPausedBefore, shellStopBound), trainPausedBefore, shellStopBound, replay: false };
   }
 
   /**
@@ -1183,24 +1266,28 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
    * journal intent has no field for `trainPausedBefore`, so the value is recovered by matching
    * the stored digest against the request's digest for `true`, for `false`, and for the four-key
    * payload of an intent written before the key existed. That last one reads as `true`: nothing
-   * is known about the train then, so an `unchanged` pause is not claimed.
+   * is known about the train then, so an `unchanged` pause is not claimed. Whether the switch was
+   * begun with the stop port is found in the same way; `boundLater` says that it went on with it.
    */
   private recordedSwitchIntent(
     intent: CutoverJournalEntry | null,
     request: ManageCutoverSwitchRequest,
+    boundLater: boolean,
   ): SwitchIntentPlan | 'mismatch' | null {
     if (intent === null) {
       return null;
     }
-    const candidates: readonly (readonly [boolean | undefined, boolean])[] = [
-      [true, true],
-      [false, false],
-      [undefined, true],
+    const candidates: readonly (readonly [boolean | undefined, boolean, boolean])[] = [
+      [true, true, false],
+      [false, false, false],
+      [undefined, true, false],
+      [true, true, true],
+      [false, false, true],
     ];
-    for (const [payloadValue, trainPausedBefore] of candidates) {
-      const digest = this.switchIntentDigest(request, payloadValue);
+    for (const [payloadValue, trainPausedBefore, begunBound] of candidates) {
+      const digest = this.switchIntentDigest(request, payloadValue, begunBound);
       if (intent.digest === digest) {
-        return { digest, trainPausedBefore, replay: true };
+        return { digest, trainPausedBefore, shellStopBound: begunBound || boundLater, replay: true };
       }
     }
     return 'mismatch';
@@ -1608,6 +1695,12 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
     const precondition = this.retireStatePrecondition(record, expectedRevision, normalizedNowIso);
     if (precondition !== null) {
       return precondition;
+    }
+    if (record?.state === 'switched') {
+      const bindingFailure = this.shellStopBindingFailure(record.trainPauseSetByCutover);
+      if (bindingFailure !== null) {
+        return refuse(bindingFailure);
+      }
     }
     const ledgerFailure = await this.retirementLedgerFailure(deadlineIso);
     if (ledgerFailure !== null) {
