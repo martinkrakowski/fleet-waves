@@ -372,12 +372,19 @@ export async function readOpenPullRequest(
   return { ok: true, headSha: pull.headSha, baseBranch };
 }
 
-/** The final head's CI as the qualifier reads it; anything but a clean read of that exact head is `unknown`. */
+/** The longest wait for the whole CI answer of one head, every read together. */
+export const FINAL_CI_LIMIT_MS = 60_000;
+
+/**
+ * The final head's CI as the qualifier reads it; anything but a clean read of that exact head within `limitMs` is
+ * `unknown`. With `attestAllowOldQualityFindings` off no detail can excuse a red head, so unreadable ones leave it `failed`.
+ */
 export async function readFinalCi(
   runtime: FleetCliRuntime,
   pullRequest: number,
   headSha: string,
   isProxy: IsProxy,
+  limitMs: number = FINAL_CI_LIMIT_MS,
 ): Promise<string> {
   const ciStatePort = runtime.conductor?.ciState;
   const reader = ciStatePort?.readHeadCiState;
@@ -386,7 +393,8 @@ export async function readFinalCi(
   }
   const detailsPort = runtime.conductor?.ciFailureDetails;
   const hasDetails = typeof detailsPort?.readHeadCiFailureDetails === 'function';
-  const state = await readCarryCi(
+  const allowOldFindings = resolveConductorPolicy(runtime.installation?.policy).attestAllowOldQualityFindings;
+  const read = readCarryCi(
     {
       ciState: {
         readHeadCiState: async (request) => {
@@ -417,11 +425,19 @@ export async function readFinalCi(
           }
         : {}),
       readCiRule: () => attestationCiRule(runtime),
-      attestAllowOldQualityFindings: resolveConductorPolicy(runtime.installation?.policy).attestAllowOldQualityFindings,
+      attestAllowOldQualityFindings: allowOldFindings,
     },
     headSha,
     pullRequest,
   );
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<'unknown'>((resolveLate) => {
+    timer = setTimeout(() => resolveLate('unknown'), Math.max(0, limitMs));
+  });
+  const state = await Promise.race([read, late]).finally(() => clearTimeout(timer));
+  if (state === 'quality-unreadable' && allowOldFindings !== true) {
+    return 'failed';
+  }
   if (state === 'passed' || state === 'failed' || state === 'pending') {
     return state;
   }

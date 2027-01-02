@@ -10,12 +10,14 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { types } from 'node:util';
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import type { FleetCliRuntime } from '../composition.js';
 import {
   premergeCarryCommand,
+  readFinalCi,
   readGitDirEvidence,
   readGitDirReviewedHeadPaths,
   readPremergeCarryFlags,
@@ -663,6 +665,43 @@ describe('reads a red quality check by the shared rule', () => {
     expect(detailRequests).toEqual([
       { headSha: SHA('b'), pullRequestNumber: 7, attestation: { mustPass: ['gate'] } },
     ]);
+  });
+
+  it.each([false, undefined])('stays red when the details cannot be read and the setting is %s', async (setting) => {
+    for (const detailsRead of [() => { throw new Error('boom'); }, () => ({ ...baseDetails, headSha: SHA('9') }), () => ({ ...baseDetails, failureClass: 'unknown' })]) {
+      const { runtime } = makeCarryRuntime({
+        headSha: SHA('b'),
+        ci: { headSha: SHA('b'), state: 'failed', reason: 'read' },
+        attestAllowOldQualityFindings: setting,
+        detailsRead,
+      });
+      const run = await runCarry(runtime, SEAM_ARGS, seams(async () => cleanEvidence()));
+      expect(run.json).toEqual({ carry: false, reason: 'ci-red' });
+    }
+  });
+
+  it('gives up a CI answer that does not come within the limit of all its reads, and leaves no timer', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const never = () => new Promise<never>(() => undefined);
+      const { runtime } = makeCarryRuntime({
+        headSha: SHA('b'),
+        ci: { headSha: SHA('b'), state: 'failed', reason: 'read' },
+        attestAllowOldQualityFindings: true,
+        detailsRead: never,
+      });
+      const answers: string[] = [];
+      const read = readFinalCi(runtime, 7, SHA('b'), types.isProxy).then((state) => answers.push(state));
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(answers).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      await read;
+      expect(answers).toEqual(['unknown']);
+      expect(await readFinalCi(makeCarryRuntime({ headSha: SHA('b') }).runtime, 7, SHA('b'), types.isProxy)).toBe('passed');
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('is not ready when the details read throws or answers an object with a getter, and runs no getter', async () => {
