@@ -785,6 +785,11 @@ export function buildLiveConductorDriver(
     ...(process.env['FLEET_CI_FIX_MERGED_TREE'] === '1'
       ? { pullRequestMerge: instrumentPort(execution.workspace, passRecorder, { '*': 'remote-probe' }) }
       : {}),
+    // An accepted unit that conflicts with `main` only in generated lists is replayed and checked again; off unless
+    // the operator host sets `FLEET_LIST_CONFLICT_UPDATE=1`.
+    ...(process.env['FLEET_LIST_CONFLICT_UPDATE'] === '1'
+      ? { listConflictUpdate: instrumentPort(execution.workspace, passRecorder, { '*': 'remote-probe' }) }
+      : {}),
     // The single rerun of a run's failed CI jobs (policy.conductor.ciRerunFailedOnce); off unless the setting is on.
     ciRerunFailedOnce: policy.ciRerunFailedOnce,
     maxSeatParks: policy.maxSeatParks,
