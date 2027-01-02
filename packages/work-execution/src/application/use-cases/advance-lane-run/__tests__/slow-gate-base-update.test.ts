@@ -799,6 +799,36 @@ describe('the base update of a failed slow gate', () => {
 
 describe('the base update of an accepted head with a list conflict', () => {
   const OFF = ['acceptanceBaseUpdate', 'failingTestsOnBase'] as const;
+  const READS = [
+    ['none', { outcome: 'none' }], ['other', { outcome: 'other' }], ['unknown', { outcome: 'unknown' }], ['a throw', new Error('no answer')],
+  ] as [string, unknown][];
+
+  /** Answer every look at the worktree with `commit`, or as before without one, and count the looks. */
+  function countLooks(run: Run, commit?: string): () => number {
+    const real = run.deps.worktreeInspect!.inspectWorktree.bind(run.deps.worktreeInspect);
+    let looks = 0;
+    run.deps.worktreeInspect = { inspectWorktree: async (request) => {
+      looks += 1;
+      return commit === undefined ? real(request) : { checkedOutCommit: commit } as never;
+    } };
+    return () => looks;
+  }
+  /** The next call of a method throws, before or behind what it does. */
+  function throwOnce(target: object, method: string, when: 'before' | 'behind', applies: (arg: never) => boolean = () => true): void {
+    const real = (target as Record<string, (...args: unknown[]) => Promise<unknown>>)[method]!.bind(target);
+    let thrown = false;
+    Object.assign(target, { [method]: async (...args: unknown[]) => {
+      if (thrown || !applies(args[0] as never)) {
+        return real(...args);
+      }
+      thrown = true;
+      if (when === 'behind') {
+        await real(...args);
+      }
+      throw new Error('stopped');
+    } });
+  }
+  const acceptedResults = async (run: Run) => (await run.entries()).filter((entry) => entry.kind === 'result' && entry.reasonCode === 'accepted');
 
   it.each([0, 1] as const)('replays an accepted unit onto main when only a generated list conflicts: round %i', async (round) => {
     const rig = gitRig();
@@ -845,12 +875,7 @@ describe('the base update of an accepted head with a list conflict', () => {
     });
   });
 
-  it.each([
-    ['none', { outcome: 'none' }],
-    ['other', { outcome: 'other' }],
-    ['unknown', { outcome: 'unknown' }],
-    ['a throw', new Error('no answer')],
-  ] as [string, unknown][])('accepts as before when the read gives no list conflict: %s', async (_case, answer) => {
+  it.each(READS)('accepts as before when the read gives no list conflict: %s', async (_case, answer) => {
     const run = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [answer], off: OFF });
     expect(await run.advance()).toMatchObject(ACCEPTED);
     expect(run.conflictReads).toHaveLength(1);
@@ -902,8 +927,8 @@ describe('the base update of an accepted head with a list conflict', () => {
   });
 
   it.each([
-    [3, 'the attempt'], [4, 'the run'], [5, 'the intent of the place'], [6, 'the place'], [7, 'the state'], [8, 'the result'],
-  ])('ends with one new attempt after a stop behind the saved attempt: %i, %s', async (n) => {
+    [0, 'the intent'], [3, 'the attempt'], [4, 'the run'], [5, 'the intent of the place'], [6, 'the place'], [7, 'the state'], [8, 'the result'],
+  ])('ends with one new attempt after a stop behind a write: %i, %s', async (n) => {
     const run = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF });
     delete (run.deps as Record<string, unknown>).collectAttemptArtifacts;
     stopAfterWrite(run, n, run.deps.listConflictUpdate!);
@@ -931,74 +956,104 @@ describe('the base update of an accepted head with a list conflict', () => {
       ]);
   });
 
-  it.each([
-    ['none', { outcome: 'none' }],
-    ['other', { outcome: 'other' }],
-    ['unknown', { outcome: 'unknown' }],
-    ['a throw', new Error('no answer')],
-  ] as [string, unknown][])('parks a head the branch has moved past, whatever the read gives: %s', async (_case, answer) => {
-    const run = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [answer], off: OFF });
-    Object.assign(run.deps.worktreeInspect!, { inspectWorktree: async () => ({ checkedOutCommit: NEW_HEAD }) });
+  it.each([['lists-only', { outcome: 'lists-only' }] as [string, unknown], ...READS].flatMap(([name, answer]) => [
+    [name, 'the key is open', answer], [name, 'the key is closed', answer],
+  ] as [string, string, unknown][]))('parks when a replay moved the branch and saved no attempt, whatever the next read would give: %s, %s', async (_case, key, answer) => {
+    const run = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [{ outcome: 'lists-only' }, answer], off: OFF });
+    const looks = countLooks(run);
+    if (key === 'the key is open') {
+      throwOnce(run.attemptRepo, 'saveAttempt', 'before');
+      await expect(run.advance()).rejects.toThrow('stopped');
+    } else {
+      throwOnce(run.deps.listConflictUpdate!, 'refreshFromMain', 'behind');
+      expect(await run.advance()).toMatchObject(UNKNOWN);
+    }
+    expect(looks()).toBe(0);
     expect(await run.advance()).toMatchObject(PARKED);
-    // The head is read before the conflict: the forge is not asked about a head the branch does not hold.
-    expect(run.conflictReads).toEqual([]);
-    expect(run.replays).toEqual([]);
+    expect(looks()).toBe(1);
+    expect(run.conflictReads).toHaveLength(1);
+    expect(run.replays).toHaveLength(1);
+    expect(await run.attempts()).toHaveLength(1);
     expect((await run.run()).parkCount).toBe(1);
-    // No acceptance is written for a head the branch has moved past.
-    expect((await run.entries()).filter((entry) => entry.kind === 'result' && entry.reasonCode === 'accepted')).toEqual([]);
-
-    // The head the branch holds is replayed.
-    const control = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF });
-    expect(await control.advance()).toMatchObject(UPDATED);
-    expect(control.conflictReads).toHaveLength(1);
+    expect(await acceptedResults(run)).toEqual([]);
   });
 
-  it('does not accept a head whose replay moved the branch and saved no attempt', async () => {
-    const run = await rejectedRun({
-      firstSlow: 'passed', conflictAnswers: [{ outcome: 'lists-only' }, { outcome: 'none' }], off: OFF,
-    });
-    // The replay moves the branch, and the attempt of the new head is not saved.
-    stopAfterWrite(run, 1, run.deps.listConflictUpdate!);
-    await passes(run, 5);
-    expect(await run.state()).toBe('parked');
-    expect((await run.run()).parkCount).toBe(1);
-    expect(await run.attempts()).toHaveLength(1);
-    // The head the branch has moved past is never accepted.
-    expect((await run.entries()).filter((entry) => entry.kind === 'result' && entry.reasonCode === 'accepted')).toEqual([]);
-    // The conflict is read once: the next pass reads the head of the worktree, not the forge.
+  it.each(READS)('accepts without a look at the worktree when no replay was begun: %s', async (_case, answer) => {
+    const run = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [answer], off: OFF });
+    const looks = countLooks(run, NEW_HEAD);
+    expect(await run.advance()).toMatchObject(ACCEPTED);
+    expect(looks()).toBe(0);
     expect(run.conflictReads).toHaveLength(1);
   });
 
-  it('closes the accept as unknown when the head cannot be read: list conflict', async () => {
+  it.each(['before', 'behind'] as const)('moves nothing when the pass stops %s the intent of the replay, and replays on the next one', async (when) => {
     const run = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF });
-    Object.assign(run.deps.worktreeInspect!, { inspectWorktree: async () => { throw new Error('no head'); } });
+    const looks = countLooks(run);
+    throwOnce(run.deps.executionJournal, 'appendJournalEntry', when);
     expect(await run.advance()).toMatchObject(UNKNOWN);
-    // The head is read before the conflict: the forge is not asked about a head that cannot be read.
-    expect(run.conflictReads).toEqual([]);
     expect(run.replays).toEqual([]);
+    expect(await run.advance()).toMatchObject(UPDATED);
+    expect(run.replays).toHaveLength(1);
+    // Only the intent that was written asks for the look.
+    expect(looks()).toBe(when === 'behind' ? 1 : 0);
+  });
 
-    // With a readable head the same wired run is replayed.
-    const control = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF });
-    expect(await control.advance()).toMatchObject(UPDATED);
-    expect(control.conflictReads).toHaveLength(1);
+  it.each([
+    ['conflict', { outcome: 'conflict' }, 0],
+    ['dirty-worktree', { outcome: 'refused', reason: 'dirty-worktree' }, 0],
+    ['the same head', { outcome: 'refreshed', newBaseCommit: BASE, newHeadCommit: HEAD }, 0],
+    ['git-refused', { outcome: 'refused', reason: 'git-refused' }, 1],
+  ] as [string, RefreshFromMainResult, number][])('looks at the worktree again only when a replay did not say that the branch stayed: %s', async (_case, move, expected) => {
+    const run = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [{ outcome: 'lists-only' }, { outcome: 'none' }], moves: [move], off: OFF });
+    const looks = countLooks(run);
+    throwOnce(run.runJournal, 'append', 'before', (entry: { readonly kind: string }) => entry.kind === 'result');
+    await expect(run.advance()).rejects.toThrow('stopped');
+    expect(run.replays).toHaveLength(1);
+    expect(await run.advance()).toMatchObject(ACCEPTED);
+    expect(looks()).toBe(expected);
+  });
+
+  it('closes the accept as unknown when a replay was begun and the head cannot be read', async () => {
+    const run = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF });
+    throwOnce(run.attemptRepo, 'saveAttempt', 'before');
+    await expect(run.advance()).rejects.toThrow('stopped');
+    run.deps.worktreeInspect = { inspectWorktree: async () => { throw new Error('no head'); } };
+    expect(await run.advance()).toMatchObject(UNKNOWN);
+    expect(run.conflictReads).toHaveLength(1);
+    expect(run.replays).toHaveLength(1);
   });
 
   it.each([
     ['an unreadable profile', (run: Run) => {
-      Object.assign(run.deps.profileRead!, { readProjectProfile: async () => { throw new Error('no profile'); } });
+      run.deps.profileRead = { readProjectProfile: async () => { throw new Error('no profile'); } };
     }],
     ['a missing clone', (run: Run) => {
-      Object.assign(run.deps.profileRead!, { readProjectProfile: async () => ({
-        projectId: 'project-1', status: 'active', repository: 'repo-1', clones: {}, gateProcedures: [], revision: 1,
-      }) });
+      run.deps.profileRead = { readProjectProfile: async () => ({ repository: 'repo-1', clones: {} }) } as never;
     }],
     ['a throwing work-order read', (run: Run) => {
-      Object.assign(run.deps.workOrderRepo!, { findWorkOrderById: async () => { throw new Error('no work order'); } });
+      const real = run.deps.workOrderRepo!.findWorkOrderById;
+      // Only the step asks once the assessment has passed.
+      run.deps.workOrderRepo = { findWorkOrderById: async (id) => {
+        if (run.assessed.length > 0) {
+          throw new Error('no work order');
+        }
+        return real(id);
+      } };
     }],
-  ] as [string, (run: Run) => void][])('closes the accept as unknown when the clone of the host cannot be read: %s', async (_case, breakTheClone) => {
+  ] as [string, (run: Run) => void][])('accepts as before when the clone of the host is not known: %s', async (_case, breakTheClone) => {
     const run = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF });
     breakTheClone(run);
-    expect(await run.advance()).toMatchObject(UNKNOWN);
+    expect(await run.advance()).toMatchObject(ACCEPTED);
+    expect(run.conflictReads).toEqual([]);
+    expect(run.replays).toEqual([]);
+  });
+
+  it.each([
+    ['a folder of its own', { laneFolder: { form: 'own', baseCommit: BASE, receivedHead: HEAD } }],
+    ['an agy seat', { seatSelection: { role: 'first-pass', seatIndex: 0, seatId: 'seat-1', model: 'model-1', tool: 'agy', variant: null, agent: null } }],
+  ] as [string, Partial<AttemptRecord>][])('reads and moves nothing for an attempt that cannot be replayed: %s', async (_case, attempt) => {
+    const run = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF, attempt });
+    expect(await run.advance()).toMatchObject(ACCEPTED);
     expect(run.conflictReads).toEqual([]);
     expect(run.replays).toEqual([]);
   });
@@ -1019,21 +1074,21 @@ describe('the base update of an accepted head with a list conflict', () => {
   });
 
   it('asks nothing without the dependency', async () => {
-    let calls = 0;
-    const countHead = (run: Run) => {
-      Object.assign(run.deps.worktreeInspect!, { inspectWorktree: async () => {
-        calls += 1;
-        return { checkedOutCommit: HEAD };
-      } });
+    const begun = async (run: Run) => {
+      await run.deps.executionJournal.appendJournalEntry!({
+        id: `${run.latest.id}:list-replay:${HEAD}:1`, attemptId: run.latest.id, workOrderId: 'wo-1', action: 'accept',
+        baseCommit: BASE, recordedAtIso: NOW, status: 'intent-recorded', sessionId: null, detail: null,
+      });
+      return countLooks(run);
     };
     const without = await rejectedRun({ firstSlow: 'passed', off: OFF });
-    countHead(without);
+    const noLooks = await begun(without);
     expect(await without.advance()).toMatchObject(ACCEPTED);
-    expect(calls).toBe(0);
+    expect(noLooks()).toBe(0);
 
     const withDep = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF });
-    countHead(withDep);
+    const looks = await begun(withDep);
     expect(await withDep.advance()).toMatchObject(UPDATED);
-    expect(calls).toBe(1);
+    expect(looks()).toBe(1);
   });
 });
