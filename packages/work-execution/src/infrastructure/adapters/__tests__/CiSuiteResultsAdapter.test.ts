@@ -22,6 +22,7 @@ const run = (over: Json = {}): Json => ({
   event: 'pull_request',
   path: '.github/workflows/gate.yml',
   head_repository: { full_name: 'o/r' },
+  repository: { full_name: 'o/r' },
   status: 'completed',
   pull_requests: [{ number: 5, head: { sha: HEAD }, base: { sha: BASE } }],
   ...over,
@@ -48,12 +49,44 @@ const SKIPPED = [
 ];
 const file = (filename: string, previous_filename?: string): Json => ({ filename, ...(previous_filename === undefined ? {} : { previous_filename }) });
 
-function forge(over: { files?: unknown; runs?: unknown; jobs?: unknown; logs?: Record<number, string>; post?: number; rerunSeen?: Json } = {}) {
+/** The configured repository: its earlier name, while the forge names it by the current one. */
+const EARLIER = 'martinkrakowski/fleet-v2';
+const CURRENT = { full_name: 'martinkrakowski/fleet-waves' };
+const ownRun = (over: Json = {}): Json => run({ head_repository: CURRENT, repository: CURRENT, ...over });
+const passedIn = (id: number) => {
+  const pass = { verdict: 'pass', detail: `gate succeeded in CI run ${id}` };
+  return { outcome: 'evaluated', results: [pass, pass, pass] };
+};
+const NO_RUN = { outcome: 'pending', reason: 'no gate run at this head' };
+const FORKS = ['someone/fleet-waves', 'someone/fleet-v2', 'martinkrakowski/fleet-waves-2'];
+/** Runs that do not say readably whose they are; an undefined field is absent from the answer. */
+const NAMELESS: [string, Json][] = [
+  ['neither name', { head_repository: undefined, repository: undefined }],
+  ['null for both', { head_repository: null, repository: null }],
+  ['the same number for both', { head_repository: { full_name: 7 }, repository: { full_name: 7 } }],
+  ['an empty object for both', { head_repository: {}, repository: {} }],
+  ['no name of its own', { repository: undefined }],
+  ['no name of its head', { head_repository: undefined }],
+];
+
+interface Forge {
+  readonly repository?: string;
+  readonly files?: unknown;
+  readonly runs?: unknown;
+  readonly jobs?: unknown;
+  readonly logs?: Record<number, string>;
+  readonly post?: number | 'timeout';
+  readonly rerunSeen?: Json;
+}
+
+function forge(over: Forge = {}) {
+  const repository = over.repository ?? 'o/r';
+  const [owner, repo] = repository.split('/');
   const calls: string[][] = [];
   let posted = false;
   const adapter = new CiSuiteResultsAdapter({
-    owner: 'o',
-    repo: 'r',
+    owner,
+    repo,
     now: () => new Date('2026-12-22T10:00:00Z'),
     runGh: async (args) => {
       calls.push([...args]);
@@ -61,6 +94,9 @@ function forge(over: { files?: unknown; runs?: unknown; jobs?: unknown; logs?: R
       const answer = (stdout: string, exitCode = 0) => ({ exitCode, stdout, stderr: '' });
       if (args.includes('POST')) {
         posted = true;
+        if (over.post === 'timeout') {
+          throw new Error('timed out');
+        }
         return answer('', over.post ?? 0);
       }
       if (path.includes('/workflows/gate.yml/runs?')) {
@@ -71,7 +107,7 @@ function forge(over: { files?: unknown; runs?: unknown; jobs?: unknown; logs?: R
         const jobs = over.jobs ?? GREEN;
         return answer(JSON.stringify(Array.isArray(jobs) ? { total_count: jobs.length, jobs } : jobs));
       }
-      if (path === `repos/o/r/compare/${BASE}...${HEAD}`) {
+      if (path === `repos/${repository}/compare/${BASE}...${HEAD}`) {
         return over.files === undefined ? answer('', 1) : answer(JSON.stringify({ files: over.files }));
       }
       const log = over.logs?.[Number(/jobs\/(\d+)\/logs$/.exec(path)?.[1])];
@@ -147,6 +183,41 @@ describe('CiSuiteResultsAdapter', () => {
     ['an unreadable answer', 'not json'],
   ])('is pending, never a pass: %s', async (_name, runs) => {
     expect(await read(forge({ runs }))).toMatchObject({ outcome: 'pending' });
+  });
+
+  it('reads the suites of a repository configured under its earlier name', async () => {
+    const f = forge({ repository: EARLIER, runs: [ownRun({ pull_requests: [] })] });
+    expect(await read(f)).toEqual(passedIn(7));
+    expect(f.calls.map((args) => args.at(-1)?.split('/').slice(0, 3).join('/'))).toEqual(['repos/' + EARLIER, 'repos/' + EARLIER]);
+  });
+
+  it.each(FORKS)('a run of a fork is left out: %s', async (full_name) => {
+    const fork = ownRun({ id: 8, head_repository: { full_name } });
+    expect(await read(forge({ repository: EARLIER, runs: [fork] }))).toEqual(NO_RUN);
+    // It neither hides an older run of ours nor decides for it.
+    expect(await read(forge({ repository: EARLIER, runs: [fork, ownRun()] }))).toEqual(passedIn(7));
+  });
+
+  it.each(NAMELESS)('a run without a readable head repository is left out: %s', async (_name, names) => {
+    const nameless = ownRun({ ...names, id: 8 });
+    expect(await read(forge({ repository: EARLIER, runs: [nameless] }))).toEqual(NO_RUN);
+    // It neither hides an older run of ours nor decides for it.
+    expect(await read(forge({ repository: EARLIER, runs: [nameless, ownRun()] }))).toEqual(passedIn(7));
+  });
+
+  it.each<[string, Json]>([
+    ['commit', { head_sha: null }],
+    ['event', { event: null }],
+    ['workflow', { path: null }],
+  ])('a run without a readable %s is left out beside a finished run of ours', async (_name, over) => {
+    expect(await read(forge({ runs: [run({ ...over, id: 8 }), run()] }))).toEqual(passedIn(7));
+  });
+
+  it('asks once, under the configured earlier name, to run the failed jobs of our own run again', async () => {
+    const fork = ownRun({ id: 8, head_repository: { full_name: FORKS[0] } });
+    const f = forge({ repository: EARLIER, runs: [fork, ownRun()], jobs: red(job(5, 'e2e', 'cancelled')) });
+    expect(await read(f)).toEqual({ outcome: 'pending', reason: 'gate run 7 is being run again' });
+    expect(f.posts()).toEqual([['api', '--method', 'POST', `repos/${EARLIER}/actions/runs/7/rerun-failed-jobs`]]);
   });
 
   it.each([
@@ -252,6 +323,35 @@ describe('CiSuiteResultsAdapter', () => {
     expect(await read(forge({ jobs, post: 1 }))).toMatchObject({ outcome: 'unavailable' });
     const going = forge({ jobs, post: 1, rerunSeen: run({ run_attempt: 2, status: 'in_progress' }) });
     expect(await read(going)).toMatchObject({ outcome: 'pending' });
+  });
+
+  it.each<[string, Json]>([
+    ['cannot be read', { id: 'x' }],
+    ['names no repository', run({ head_repository: null })],
+    ['shows only a run of a fork', run({ head_repository: { full_name: 'x/r' } })],
+    ['shows another finished run', run({ id: 8 })],
+  ])('a refused or timed-out re-run decides nothing when the next answer %s', async (_name, rerunSeen) => {
+    const logs = { 3: cliLog(` FAIL  ${FLAKY.slice('apps/cli/'.length)} > sometimes`) };
+    for (const post of [1, 'timeout'] as const) {
+      const f = forge({ jobs: red(job(3, 'tests (cli)', 'failure')), logs, post, rerunSeen });
+      expect(await read(f)).toEqual({ outcome: 'pending', reason: 'the state of gate run 7 could not be read again' });
+      expect(f.posts()).toHaveLength(1);
+    }
+  });
+
+  it.each(['timed_out', 'cancelled', 'neutral', null])('a suite whose job ended %s is never passed beside a failed one', async (conclusion) => {
+    const jobs = red(job(3, 'tests (cli)', 'failure'), job(5, 'e2e', conclusion));
+    const undecided = { outcome: 'unavailable', reason: 'gate run 7 ended without a test result' };
+    expect(await read(forge({ jobs, runs: [run({ run_attempt: 2 })] }))).toEqual(undecided);
+    expect(await read(forge({ jobs, post: 1 }))).toEqual(undecided);
+  });
+
+  it('a suite with a failed job fails, also when another of its jobs was cancelled', async () => {
+    const jobs = [...red(job(3, 'tests (cli)', 'failure')), job(10, 'tests (web)', 'cancelled')];
+    expect(await read(forge({ jobs, runs: [run({ run_attempt: 2 })] }))).toMatchObject({
+      outcome: 'evaluated',
+      results: [{ verdict: 'fail', detail: 'failed in CI run 7: tests (cli)' }, { verdict: 'pass' }, { verdict: 'pass' }],
+    });
   });
 
   it('is unavailable without a configured repository or a full head sha', async () => {
