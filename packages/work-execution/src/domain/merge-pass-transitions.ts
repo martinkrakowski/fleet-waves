@@ -401,6 +401,15 @@ export function buildMergeReturnedEntry(entry: unknown): MergeEntryBuild {
 /** Ten minutes: the same limit the rollback idle rule uses. */
 export const MERGE_SETTLE_MS = 10 * 60 * 1000;
 
+/**
+ * True while a write sent for an intent may still take effect at the forge: for ten minutes after the intent. A time
+ * that cannot be read or lies in the future answers true.
+ */
+export function mergeWriteMayStillLand(intentAtIso: string, nowIso: string): boolean {
+  const ageMs = Date.parse(nowIso) - Date.parse(intentAtIso);
+  return Number.isNaN(ageMs) || ageMs < MERGE_SETTLE_MS;
+}
+
 export type MergeSettlePr =
   | { readonly status: 'open' | 'closed' | 'merged'; readonly headOid: string }
   | { readonly status: 'unknown' };
@@ -438,24 +447,10 @@ export function decideMergingSettle(input: MergeSettleInput): MergeSettleDecisio
     return 'wait';
   }
   // Open with the same head: the intent age decides.
-  if (lastIntentAtIso === 'unreadable') {
-    return 'wait';
-  }
   if (lastIntentAtIso === null) {
     return 'return-to-ready';
   }
-  const intentMs = Date.parse(lastIntentAtIso);
-  const nowMs = Date.parse(nowIso);
-  if (!Number.isFinite(intentMs) || !Number.isFinite(nowMs)) {
-    return 'wait';
-  }
-  if (intentMs > nowMs) {
-    return 'wait';
-  }
-  if (nowMs - intentMs >= MERGE_SETTLE_MS) {
-    return 'return-to-ready';
-  }
-  return 'wait';
+  return lastIntentAtIso === 'unreadable' || mergeWriteMayStillLand(lastIntentAtIso, nowIso) ? 'wait' : 'return-to-ready';
 }
 
 /** The bounded snapshot limits for the two-field external-merge input. */

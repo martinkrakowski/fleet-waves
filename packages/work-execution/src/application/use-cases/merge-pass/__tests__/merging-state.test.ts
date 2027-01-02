@@ -298,6 +298,16 @@ describe('decideMergingSettle', () => {
         expected: 'wait' as const,
       },
       {
+        name: 'open same-head with an intent time that does not parse waits',
+        input: { entry, pr: { status: 'open' as const, headOid: HEAD }, lastIntentAtIso: 'not-a-time', nowIso },
+        expected: 'wait' as const,
+      },
+      {
+        name: 'open same-head with a clock that does not parse waits',
+        input: { entry, pr: { status: 'open' as const, headOid: HEAD }, lastIntentAtIso: ten00, nowIso: 'not-a-time' },
+        expected: 'wait' as const,
+      },
+      {
         name: 'open same-head at 9 minutes 59 seconds waits',
         input: { entry, pr: { status: 'open' as const, headOid: HEAD }, lastIntentAtIso: nine59, nowIso },
         expected: 'wait' as const,
