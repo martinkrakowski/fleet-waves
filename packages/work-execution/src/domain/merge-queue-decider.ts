@@ -148,6 +148,11 @@ export interface MergeStepFacts {
   readonly mergeCommitOid?: string | null;
 }
 
+/** How each merge rule is used. A rule left out reads as `off`. */
+export type MergeRuleModes = Readonly<Partial<Record<
+  'identity' | 'size' | 'description' | 'docs' | 'base-overlap' | 'checks', 'off' | 'shadow' | 'enforce'
+>>>;
+
 export interface MergeRepoPolicy {
   readonly policyRevision: string;
   readonly shadow?: boolean;
@@ -156,6 +161,8 @@ export interface MergeRepoPolicy {
   readonly premergePosterLogin?: string | null;
   /** F223B-B2: carried, not read by the decider yet; absent means off. */
   readonly landAdoption?: 'shadow' | 'live';
+  /** Carried, not read by the decider yet; absent means that every rule is off. */
+  readonly mergeRules?: MergeRuleModes;
   readonly updateBranch: boolean;
   readonly updateGraceMinutes?: number;
   readonly macosProcedure?: string | null;

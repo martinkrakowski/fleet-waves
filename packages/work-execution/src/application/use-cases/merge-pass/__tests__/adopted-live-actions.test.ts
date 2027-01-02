@@ -754,4 +754,24 @@ describe('adopted live actions', () => {
     crashed.deps.forgeRead.readForgeMerge = async () => merged;
     expect(reportOf(await executeAdoptedLiveAction(crashed.deps, makeInput(crashed), DETECTOR))).toMatchObject({ decision: 'recorded', reasonCode: 'merged' });
   });
+
+  it('reads the merge rules of a policy and refuses an unknown key', async () => {
+    const policyWithRules = makePolicy({
+      mergeRules: { identity: 'enforce', size: 'off', description: 'shadow', docs: 'off', 'base-overlap': 'off', checks: 'enforce' },
+    });
+    const h = harness();
+    const result = await executeAdoptedLiveAction(h.deps, { request: makeRequest(policyWithRules), entry: makeEntry(), decision: makeDecision() }, DETECTOR);
+    expect(reportOf(result)).toMatchObject({ decision: 'recorded', reasonCode: 'merge-pr' });
+    expect(h.forgeActions).toHaveLength(1);
+    expect(isLiveAdopted(makeEligibility({ policy: policyWithRules }), DETECTOR)).toBe(true);
+    expect(await isLiveAdoptedPark(harness().deps, makeParkInput({ policy: policyWithRules }), DETECTOR)).toBe(true);
+
+    const badPolicy = { ...makePolicy(), unknownExtraKey: true } as unknown as MergeRepoPolicy;
+    const bad = harness();
+    const badResult = await executeAdoptedLiveAction(bad.deps, { request: makeRequest(badPolicy), entry: makeEntry(), decision: makeDecision() }, DETECTOR);
+    expect(reportOf(badResult)).toMatchObject({ decision: 'no-action', reasonCode: 'invalid-request' });
+    expect(bad.forgeActions).toHaveLength(0);
+    expect(isLiveAdopted(makeEligibility({ policy: badPolicy }), DETECTOR)).toBe(false);
+    expect(await isLiveAdoptedPark(harness().deps, makeParkInput({ policy: badPolicy }), DETECTOR)).toBe(false);
+  });
 });
