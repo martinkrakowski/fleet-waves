@@ -336,9 +336,18 @@ function parseThreadLocation(stdout: string, requestedThreadId: string): ThreadL
   return { number, owner, repo: repository.name };
 }
 
+/** A bare repository name, never a remote spelling whose `.git` suffix the shared alias would strip. */
+function isPlainRepositoryName(value: unknown): value is string {
+  return isValidRepositorySegment(value) && !/\.git$/i.test(value);
+}
+
 /** The thread is on the requested pull request of the same repository. */
 function sameRepositoryPullRequest(location: ThreadLocation, valid: ValidRequest): boolean {
-  if (!isValidRepositorySegment(location.owner) || !isValidRepositorySegment(location.repo)) {
+  if (
+    !isValidRepositorySegment(location.owner) ||
+    !isPlainRepositoryName(location.repo) ||
+    !isPlainRepositoryName(valid.repo)
+  ) {
     return false;
   }
   return location.number === valid.number && sameRepositoryRef(location, valid);

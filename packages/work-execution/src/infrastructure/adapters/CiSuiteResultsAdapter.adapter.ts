@@ -120,34 +120,40 @@ function suiteJobsOf(jobs: readonly JobFact[]): 'succeeded' | 'skipped' | 'neith
   return all('success') ? 'succeeded' : all('skipped') ? 'skipped' : 'neither';
 }
 
-/** The newest gate run of this head, `null` when there is none, `undefined` when the answer cannot be read. */
+/** The newest gate run of this head, `null` when there is none or it is not ours, `undefined` when the answer cannot be read. */
 function newestRunOf(text: string, headSha: string): RunFact | null | undefined {
   const runs = parseObject(text)?.workflow_runs;
   if (!Array.isArray(runs)) {
     return undefined;
   }
-  let newest: RunFact | null = null;
+  let newest: { readonly id: number; readonly attempt: number; readonly run: Record<string, unknown> } | null = null;
   for (const run of runs as unknown[]) {
     if (!isRecord(run) || !isId(run.id) || !isId(run.run_attempt)) {
       return undefined;
     }
-    // The forge resolves the configured name itself; equal names in its answer prove this is not a fork.
-    if (
-      run.head_sha !== headSha ||
-      run.event !== 'pull_request' ||
-      run.path !== WORKFLOW_PATH ||
-      !isRecord(run.head_repository) ||
-      !isRecord(run.repository) ||
-      typeof run.head_repository.full_name !== 'string' ||
-      run.head_repository.full_name !== run.repository.full_name
-    ) {
+    if (run.head_sha !== headSha || run.event !== 'pull_request' || run.path !== WORKFLOW_PATH) {
       continue;
     }
     if (newest === null || run.id > newest.id) {
-      newest = { id: run.id, attempt: run.run_attempt, completed: run.status === 'completed', baseSha: baseShaOf(run, headSha) };
+      newest = { id: run.id, attempt: run.run_attempt, run };
     }
   }
-  return newest;
+  if (newest === null) {
+    return null;
+  }
+  // The forge resolves the configured name itself; equal readable names in its answer prove this is not a fork.
+  // The newest gate run of this head decides: an unreadable or foreign one never lets an older run pass.
+  const headName = isRecord(newest.run.head_repository) ? newest.run.head_repository.full_name : undefined;
+  const baseName = isRecord(newest.run.repository) ? newest.run.repository.full_name : undefined;
+  if (typeof headName !== 'string' || typeof baseName !== 'string' || headName !== baseName) {
+    return null;
+  }
+  return {
+    id: newest.id,
+    attempt: newest.attempt,
+    completed: newest.run.status === 'completed',
+    baseSha: baseShaOf(newest.run, headSha),
+  };
 }
 
 /** Every job of the run's latest attempt, or null when the list is unreadable, incomplete or of another head. */

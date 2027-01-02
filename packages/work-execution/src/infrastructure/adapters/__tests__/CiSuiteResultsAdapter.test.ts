@@ -243,6 +243,47 @@ describe('CiSuiteResultsAdapter', () => {
     }
   });
 
+  it('does not report an older green run as passed when the newest gate run has an unreadable repository', async () => {
+    const older = run({ id: 7 });
+    const pass = { verdict: 'pass', detail: 'gate succeeded in CI run 7' };
+    expect(await read(forge({ owner: 'martinkrakowski', repo: 'fleet-v2', runs: [older] }))).toEqual({
+      outcome: 'evaluated',
+      results: [pass, pass, pass],
+    });
+    for (const broken of [
+      { head_repository: undefined, repository: undefined },
+      { head_repository: null, repository: null },
+      { head_repository: 7, repository: 7 },
+      { head_repository: {}, repository: {} },
+      { head_repository: { full_name: 'martinkrakowski/fleet-waves' } },
+      { repository: { full_name: 'martinkrakowski/fleet-waves' } },
+    ]) {
+      const f = forge({
+        owner: 'martinkrakowski',
+        repo: 'fleet-v2',
+        runs: [older, run({ ...broken, id: 8 })],
+      });
+      expect(await read(f)).toEqual({ outcome: 'pending', reason: 'no gate run at this head' });
+    }
+  });
+
+  it('does not report an older green run as passed when the newest gate run is from a fork', async () => {
+    const older = run({ id: 7 });
+    const f = forge({
+      owner: 'martinkrakowski',
+      repo: 'fleet-v2',
+      runs: [
+        older,
+        run({
+          id: 8,
+          head_repository: { full_name: 'someone/fleet-waves' },
+          repository: { full_name: 'martinkrakowski/fleet-waves' },
+        }),
+      ],
+    });
+    expect(await read(f)).toEqual({ outcome: 'pending', reason: 'no gate run at this head' });
+  });
+
   it.each([
     ['no gate job', GREEN.slice(0, -1)],
     ['a gate withheld under another name', [...GREEN.slice(0, -1), job(9, 'gate-withheld')]],

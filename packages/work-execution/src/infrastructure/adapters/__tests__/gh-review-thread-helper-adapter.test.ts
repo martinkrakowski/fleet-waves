@@ -466,6 +466,9 @@ describe('GhReviewThreadHelperAdapter', () => {
       { name: 'other', owner: { login: 'martinkrakowski' } },
       { name: 'fleet-waves-2', owner: { login: 'martinkrakowski' } },
       { name: 'fleet-v2', owner: { login: 'someone' } },
+      { name: 'fleet-v2.git', owner: { login: 'martinkrakowski' } },
+      { name: 'fleet-waves.git', owner: { login: 'martinkrakowski' } },
+      { name: 'fleet-v2.GIT', owner: { login: 'martinkrakowski' } },
     ];
     const ours = scripted(
       checkAnswer({
@@ -490,6 +493,45 @@ describe('GhReviewThreadHelperAdapter', () => {
       expect(resolve.calls).toHaveLength(1);
       expect(JSON.stringify(resolve.calls[0]!.args)).not.toContain('resolveReviewThread(input');
     }
+  });
+
+  it('a thread whose repository name carries a remote .git suffix is refused before any mutation', async () => {
+    const refused = {
+      outcome: 'refused',
+      code: 'thread-not-on-pull-request',
+      reason: 'review thread belongs to another pull request',
+    };
+    for (const requestRepository of [
+      { owner: 'martinkrakowski', repo: 'fleet-waves' },
+      { owner: 'martinkrakowski', repo: 'fleet-v2' },
+    ]) {
+      for (const name of ['fleet-v2.git', 'fleet-waves.git', 'fleet-v2.GIT']) {
+        const recorded = {
+          ...onThread(),
+          pullRequest: { number: 42, repository: { name, owner: { login: 'martinkrakowski' } } },
+        };
+        const reply = scripted(checkAnswer(recorded), REPLY_ANSWER);
+        expect(await adapterFor(reply.runGh).replyToReviewThread(replyRequest({ repository: requestRepository }))).toEqual(refused);
+        expect(reply.calls).toHaveLength(1);
+        expect(JSON.stringify(reply.calls[0]!.args)).not.toContain('addPullRequestReviewThreadReply');
+
+        const resolve = scripted(checkAnswer(recorded), RESOLVE_ANSWER);
+        expect(await adapterFor(resolve.runGh).resolveReviewThread(resolveRequest({ repository: requestRepository }))).toEqual(refused);
+        expect(resolve.calls).toHaveLength(1);
+        expect(JSON.stringify(resolve.calls[0]!.args)).not.toContain('resolveReviewThread(input');
+      }
+    }
+    const recordedOurs = {
+      ...onThread(),
+      pullRequest: { number: 42, repository: { name: 'fleet-waves', owner: { login: 'martinkrakowski' } } },
+    };
+    const remoteRequest = scripted(checkAnswer(recordedOurs), REPLY_ANSWER);
+    expect(
+      await adapterFor(remoteRequest.runGh).replyToReviewThread(
+        replyRequest({ repository: { owner: 'martinkrakowski', repo: 'fleet-waves.git' } }),
+      ),
+    ).toEqual(refused);
+    expect(remoteRequest.calls).toHaveLength(1);
   });
 
   it('an ownership check naming another thread id is thread-not-found before any mutation', async () => {
