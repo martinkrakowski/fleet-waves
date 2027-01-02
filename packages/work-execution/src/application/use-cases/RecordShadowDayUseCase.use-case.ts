@@ -567,23 +567,13 @@ function isShadowDroppedEntry(
 }
 
 /**
- * Whether the newest row of one key is a dropped row.
- * One row: its own answer. More rows: only the rows at the latest `enqueuedAtIso` time answer.
- * Returns null when the order cannot be told (an unreadable time among several rows, or same-latest rows that disagree).
+ * The rows at the latest `enqueuedAtIso` time of one key, or null when the
+ * order cannot be told (an unreadable time among several rows). One row needs
+ * no time: its order is unambiguous even when its time is unparseable.
  */
-function newestRowDropped(
-  rows: readonly MergeQueueEntryRecord[],
-  journalEntries: readonly LaneRunJournalEntryRecord[],
-): boolean | null {
-  if (rows.length === 0) {
-    return false;
-  }
-  if (rows.length === 1) {
-    const [row] = rows;
-    if (row === undefined) {
-      return false;
-    }
-    return isShadowDroppedEntry(row, journalEntries);
+function newestRows(rows: readonly MergeQueueEntryRecord[]): readonly MergeQueueEntryRecord[] | null {
+  if (rows.length <= 1) {
+    return rows;
   }
   let latestMs: number | null = null;
   let latest: MergeQueueEntryRecord[] = [];
@@ -601,6 +591,41 @@ function newestRowDropped(
       latest.push(row);
     }
   }
+  return latest;
+}
+
+/**
+ * Whether the newest row(s) of one key are shadow-effectively live.
+ * Returns null when the order cannot be told, and treats same-latest rows
+ * with differing outcomes as live (staying live can only cost a divergence).
+ */
+function newestRowLive(
+  rows: readonly MergeQueueEntryRecord[],
+  journalEntries: readonly LaneRunJournalEntryRecord[],
+): boolean | null {
+  const latest = newestRows(rows);
+  if (latest === null) {
+    return null;
+  }
+  return latest.some((row) => isShadowEffectivelyLive(row, journalEntries));
+}
+
+/**
+ * Whether the newest row of one key is a dropped row.
+ * One row: its own answer. More rows: only the rows at the latest `enqueuedAtIso` time answer.
+ * Returns null when the order cannot be told (an unreadable time among several rows, or same-latest rows that disagree).
+ */
+function newestRowDropped(
+  rows: readonly MergeQueueEntryRecord[],
+  journalEntries: readonly LaneRunJournalEntryRecord[],
+): boolean | null {
+  const latest = newestRows(rows);
+  if (latest === null) {
+    return null;
+  }
+  if (latest.length === 0) {
+    return false;
+  }
   let answer: boolean | null = null;
   for (const row of latest) {
     const dropped = isShadowDroppedEntry(row, journalEntries);
@@ -615,6 +640,39 @@ function newestRowDropped(
   return answer;
 }
 
+/**
+ * The live keys of the queue, one per key: only the newest row of a key says
+ * whether the queue still holds it, so an older live row cannot keep a key
+ * whose newest row ended terminal. Returns null when any key's order cannot be told.
+ */
+function fleetLiveKeys(
+  queueEntries: readonly MergeQueueEntryRecord[],
+  journalEntries: readonly LaneRunJournalEntryRecord[],
+): readonly IntakeKey[] | null {
+  const byKey = new Map<string, { readonly key: IntakeKey; readonly rows: MergeQueueEntryRecord[] }>();
+  for (const entry of queueEntries) {
+    const key: IntakeKey = { pullRequest: entry.pullRequest, headOid: entry.headOid, base: entry.baseBranch ?? 'main' };
+    const identity = intakeKeyIdentity(key);
+    const group = byKey.get(identity);
+    if (group === undefined) {
+      byKey.set(identity, { key, rows: [entry] });
+    } else {
+      group.rows.push(entry);
+    }
+  }
+  const live: IntakeKey[] = [];
+  for (const group of byKey.values()) {
+    const isLive = newestRowLive(group.rows, journalEntries);
+    if (isLive === null) {
+      return null;
+    }
+    if (isLive) {
+      live.push(group.key);
+    }
+  }
+  return live;
+}
+
 /** The parked keys of the shell that the queue dropped and does not hold as live, each named once. */
 function parkedAndDroppedKeys(
   parkedKeys: readonly IntakeKey[],
@@ -625,7 +683,11 @@ function parkedAndDroppedKeys(
   for (const key of parkedKeys) {
     const matching = queueEntries.filter((entry) =>
       entry.pullRequest === key.pullRequest && entry.headOid === key.headOid && (entry.baseBranch ?? 'main') === key.base);
-    if (matching.some((entry) => isShadowEffectivelyLive(entry, journalEntries))) continue;
+    const live = newestRowLive(matching, journalEntries);
+    if (live === null) {
+      return null;
+    }
+    if (live) continue;
     const dropped = newestRowDropped(matching, journalEntries);
     if (dropped === null) {
       return null;
@@ -2211,17 +2273,23 @@ export class RecordShadowDayUseCase implements RecordShadowDayPort {
       fleetRead.kind === 'threw'
         ? []
         : fleetRead.value.filter((entry) => context.repoDigests.includes(entry.repoDigest));
-    const fleetLive = queueEntries
-      // SH24b: shadow-effective liveness — entries a journaled
-      // `would-drop`, `would-supersede` or `would-already-merged`
-      // result named are no longer shadow-effectively live even
-      // though they stay unmutated in `merge-queue.json`.
-      .filter((entry) => isShadowEffectivelyLive(entry, journalEntries))
-      .map((entry) => ({
-        pullRequest: entry.pullRequest,
-        headOid: entry.headOid,
-        base: entry.baseBranch ?? 'main',
-      }));
+    const fleetLiveResult = this.deps.outsideFacts === undefined
+      ? queueEntries
+        // SH24b: shadow-effective liveness — entries a journaled
+        // `would-drop`, `would-supersede` or `would-already-merged`
+        // result named are no longer shadow-effectively live even
+        // though they stay unmutated in `merge-queue.json`.
+        .filter((entry) => isShadowEffectivelyLive(entry, journalEntries))
+        .map((entry) => ({
+          pullRequest: entry.pullRequest,
+          headOid: entry.headOid,
+          base: entry.baseBranch ?? 'main',
+        }))
+      : fleetLiveKeys(queueEntries, journalEntries);
+    if (fleetLiveResult === null) {
+      complete = false;
+    }
+    const fleetLive = fleetLiveResult ?? [];
     // Dry-run only, never apply; no grant is exercised for a dry run.
     const importRead = await this.call(context.deadlineIso, () =>
       this.deps.importDryRun.importTrainState({
