@@ -569,9 +569,9 @@ describe('listMergedPullRequestsSince: refusal paths', () => {
   });
 
   it.each([
-    [MAX_MERGED_PULL_REQUESTS_SINCE_PAGES, MAX_MERGED_PULL_REQUESTS_SINCE],
-    [MAX_MERGE_RECORD_BACKFILL_PAGES, MAX_MERGE_RECORD_BACKFILL],
-  ] as const)('reads for a limit of %i at most %i pages', async (maxPages, limit) => {
+    [MAX_MERGED_PULL_REQUESTS_SINCE, MAX_MERGED_PULL_REQUESTS_SINCE_PAGES],
+    [MAX_MERGED_PULL_REQUESTS_SINCE + 1, MAX_MERGE_RECORD_BACKFILL_PAGES],
+  ] as const)('reads for a limit of %i at most %i pages', async (limit, maxPages) => {
     let calls = 0;
     const adapter = makeAdapter({
       runGh: async () => {
