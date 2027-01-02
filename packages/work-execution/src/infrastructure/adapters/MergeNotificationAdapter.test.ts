@@ -259,6 +259,70 @@ describe('MergeNotificationAdapter', () => {
     expect(await catchUp(good)).toMatchObject({ told: 20 });
   });
 
+  it('does not raise a hold again at each pass while the item of the other kind cannot be closed', async () => {
+    for (const answer of [{ outcome: 'refused', code: 'request' }, { outcome: 'refused', code: 'store-unreadable' }]) {
+      await fs.rm(stateDir, { recursive: true, force: true });
+      items = new AttentionItemRepositoryAdapter({ stateDir });
+      entries = [entry(1)];
+      await catchUp(adapter());
+      entries = [entry(1, { reason: 'veto-hold' })];
+      const stuck = adapter({ clearAttentionItem: async () => answer });
+      for (let pass = 0; pass < 3; pass += 1) await catchUp(stuck);
+      const held = (await openItems()).filter((line) => line.includes('merge-held'));
+      expect(held).toEqual(answer.code === 'request' ? ['acme/app#1 merge-held open 1'] : []);
+
+      await catchUp(adapter());
+      expect(await openItems()).toContain('acme/app#1 merge-held open 1');
+      entries = [entry(1, { state: 'merged', reason: null })];
+      await catchUp(adapter());
+      expect((await openItems()).every((line) => line.includes(' cleared '))).toBe(true);
+    }
+  });
+
+  it('closes the item of each kind although the other one is refused for good', async () => {
+    const refusing = (refusedKind: string) => {
+      const real = new ClearAttentionItemUseCase({ itemRepo: items, clock: { nowIso: () => NOW } });
+      return adapter({
+        clearAttentionItem: async (request, via, actor) =>
+          (request as { kind: string }).kind === refusedKind
+            ? { outcome: 'refused', code: 'request' }
+            : real.clearAttentionItem(request, via, actor),
+      });
+    };
+    for (const [refusedKind, reason, open] of [['merge-entry', 'veto-hold', 'merge-held'], ['merge-held', 'checks', 'merge-entry']] as const) {
+      await fs.rm(stateDir, { recursive: true, force: true });
+      items = new AttentionItemRepositoryAdapter({ stateDir });
+      entries = [entry(1, { reason })];
+      await catchUp(refusing(refusedKind));
+      expect(await openItems()).toEqual([`acme/app#1 ${open} open 1`]);
+
+      entries = [entry(1, { state: 'merged', reason: null })];
+      expect(await catchUp(refusing(refusedKind))).toEqual({ outcome: 'unavailable', told: 0 }); // the refused kind stays due
+      expect(await openItems()).toEqual([`acme/app#1 ${open} cleared 1`]);
+    }
+  });
+
+  it('raises nothing while the memory cannot be written', async () => {
+    await catchUp(adapter());
+    entries = [entry(1)];
+    await notify(adapter({ recordAttentionItem: async () => undefined }), entries[0]); // left unsettled
+    let raised = 0;
+    const working = adapter({
+      recordAttentionItem: async () => ((raised += 1), { outcome: 'raised' }),
+      clearAttentionItem: async () => ({ outcome: 'not-found' }),
+    });
+    hook.run = async () => Promise.reject(new Error('read-only')); // the memory alone: both answers above bypass it
+
+    for (let pass = 0; pass < 2; pass += 1) {
+      expect(await catchUp(working)).toEqual({ outcome: 'unavailable', told: 0 });
+    }
+    expect(raised).toBe(0);
+
+    hook.run = uncut;
+    expect(await catchUp(working)).toEqual({ outcome: 'completed', told: 1 });
+    expect(raised).toBe(1);
+  });
+
   it('a repeat after a crash keeps one item', async () => {
     await catchUp(adapter());
     entries = [entry(1)];
