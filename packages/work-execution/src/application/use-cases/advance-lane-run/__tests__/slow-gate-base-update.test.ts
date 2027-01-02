@@ -931,12 +931,39 @@ describe('the base update of an accepted head with a list conflict', () => {
       ]);
   });
 
+  it.each([
+    ['none', { outcome: 'none' }],
+    ['other', { outcome: 'other' }],
+    ['unknown', { outcome: 'unknown' }],
+    ['a throw', new Error('no answer')],
+  ] as [string, unknown][])('accepts as before when the worktree head moved and there is no list conflict: %s', async (_case, answer) => {
+    const run = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [answer], off: OFF });
+    Object.assign(run.deps.worktreeInspect!, { inspectWorktree: async () => ({ checkedOutCommit: NEW_HEAD }) });
+    expect(await run.advance()).toMatchObject(ACCEPTED);
+    expect(run.conflictReads).toHaveLength(1);
+    expect(run.replays).toEqual([]);
+    expect((await run.run()).parkCount).toBe(0);
+
+    // The same moved head parks once the read answers `lists-only`.
+    const control = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF });
+    Object.assign(control.deps.worktreeInspect!, { inspectWorktree: async () => ({ checkedOutCommit: NEW_HEAD }) });
+    expect(await control.advance()).toMatchObject(PARKED);
+    expect(control.conflictReads).toHaveLength(1);
+    expect(control.replays).toEqual([]);
+  });
+
   it('closes the accept as unknown when the head cannot be read: list conflict', async () => {
     const run = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF });
     Object.assign(run.deps.worktreeInspect!, { inspectWorktree: async () => { throw new Error('no head'); } });
     expect(await run.advance()).toMatchObject(UNKNOWN);
-    expect(run.conflictReads).toEqual([]);
+    expect(run.conflictReads).toHaveLength(1);
     expect(run.replays).toEqual([]);
+
+    // Without a list conflict the same unreadable head does not close the key.
+    const accepted = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [{ outcome: 'none' }], off: OFF });
+    Object.assign(accepted.deps.worktreeInspect!, { inspectWorktree: async () => { throw new Error('no head'); } });
+    expect(await accepted.advance()).toMatchObject(ACCEPTED);
+    expect(accepted.conflictReads).toHaveLength(1);
 
     // With a readable head the same wired run is replayed.
     const control = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF });
