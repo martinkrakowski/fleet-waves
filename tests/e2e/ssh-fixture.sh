@@ -25,21 +25,115 @@
 #   sh tests/e2e/ssh-fixture.sh stop <dir>
 #       kills the sshd from the pid file (TERM, then KILL) and removes the dir.
 #
+#   sh tests/e2e/ssh-fixture.sh watch <dir> <pid> [<start pid>]
+#       waits until the dir or the process <pid> is gone, lets a `start` that
+#       still runs come to its end, and then stops the fixture. <dir> is the
+#       path that `start` prints. `start` runs it in a session of its own when
+#       the caller names its process in FLEET_E2E_OWNER_PID: a test that is
+#       killed cannot call `stop`, and the sshd has left its process tree.
+#       Linux only (`/proc`).
+#
 # `sshd` missing prints `unavailable=no-sshd` and exits 3; `ssh` missing
 # prints `unavailable=no-ssh` and exits 3. The real `~/.ssh` is never
 # touched: every key and the client config live under the fixture dir.
 set -u
 
 usage() {
-  echo "usage: sh tests/e2e/ssh-fixture.sh start|stop <dir>" >&2
+  echo "usage: sh tests/e2e/ssh-fixture.sh start|stop <dir>|watch <dir> <pid> [<start pid>]" >&2
   exit 2
 }
 
 [ "$#" -ge 1 ] || usage
 cmd=$1
 
+# A positive decimal pid: never a negative pid (a process group) or 0 (this group).
+valid_pid() {
+  case "$1" in '' | *[!0-9]* | 0*) return 1 ;; esac
+  return 0
+}
+
+# The start time of a process, which tells it from a later one with the same
+# pid; `gone` when there is none or it only waits to be reaped; nothing when
+# that cannot be told. `/proc` without process 1 hides processes, so there a
+# missing entry tells nothing.
+born_of() {
+  if { IFS= read -r stat < "/proc/$1/stat"; } 2>/dev/null; then
+    # The name can hold spaces and brackets: the fields start behind the last.
+    set -- ${stat##*) }
+    case "${1:-}" in Z | X) echo gone ;; *) echo "${20:-}" ;; esac
+  elif [ ! -e "/proc/$1" ] && [ -d /proc/1 ]; then
+    echo gone
+  fi
+}
+
+# wait_gone <dir> <pid> <start time>: returns once the dir or the process is
+# gone. A process that cannot be looked at counts as still there.
+wait_gone() {
+  born=$3
+  while [ -d "$1" ]; do
+    now=$(born_of "$2")
+    [ "$now" != gone ] || return 0
+    [ -n "$born" ] || born=$now
+    [ -z "$now" ] || [ "$now" = "$born" ] || return 0
+    sleep 2
+  done
+}
+
+# end_recorded <dir>: ends the sshd that the pid file of this fixture names:
+# TERM, a bounded wait (2 s), then KILL. Both go only to a process that is this
+# sshd by its arguments and, before KILL, still by its start time. Without
+# `/proc` the pid alone decides.
+end_recorded() {
+  # sshd writes the file only after it has left its parent: one that was just
+  # started gets 2 s for it.
+  i=0
+  while [ -f "$1/sshd_config" ] && [ ! -f "$1/sshd.pid" ] && [ "$i" -lt 20 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  pid=$(cat "$1/sshd.pid" 2>/dev/null || true)
+  valid_pid "$pid" || return 0
+  daemon_born=''
+  if [ -r /proc/self/cmdline ]; then
+    # A pid file can outlive its sshd, and another process can have the pid.
+    daemon_born=$(born_of "$pid")
+    case "$daemon_born" in '' | gone) return 0 ;; esac
+    grep -aqF -- "$1/sshd_config" "/proc/$pid/cmdline" 2>/dev/null || return 0
+  fi
+  kill -TERM "$pid" 2>/dev/null || true
+  i=0
+  while [ "$i" -lt 20 ] && kill -0 "$pid" 2>/dev/null; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if [ -n "$daemon_born" ]; then
+    [ "$(born_of "$pid")" = "$daemon_born" ] || return 0
+  fi
+  kill -KILL "$pid" 2>/dev/null || true
+}
+
+if [ "$cmd" = watch ]; then
+  [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || usage
+  # Only the path `start` prints: absolute, without `..` or a link in it, and
+  # with the name `start` gives. Anything else could name a folder of others.
+  case "$2" in /*) ;; *) usage ;; esac
+  case "${2##*/}" in fleet-e2e.*) ;; *) usage ;; esac
+  [ "$(cd -P -- "$2" 2>/dev/null && pwd -P)" = "$2" ] || usage
+  valid_pid "$3" || usage
+  [ "$#" -eq 3 ] || valid_pid "$4" || usage
+  # Both start times before the first wait: a pid of `start` that is given to
+  # another process while the owner lives must not be waited for afterwards.
+  owner_born=$(born_of "$3")
+  start_born=$(born_of "${4:-0}")
+  # The dir must stay while `start` runs: a daemon without it records no pid.
+  wait_gone "$2" "$3" "$owner_born"
+  [ "$#" -eq 3 ] || wait_gone "$2" "$4" "$start_born"
+  [ -d "$2" ] || exit 0
+  cmd=stop
+fi
+
 if [ "$cmd" = stop ]; then
-  [ "$#" -ge 2 ] || usage
+  [ "$#" -ge 2 ] && [ -n "$2" ] || usage
   d=$2
   # End any `ssh -N` or `ssh -f -N` port forwards opened through this fixture
   # (RunnerTunnelAdapter passes no -f, ocm-run does): their argv carries this
@@ -91,19 +185,10 @@ if [ "$cmd" = stop ]; then
     i=$((i + 1))
   done
   scan_forwarders KILL || true
-  pidfile="$d/sshd.pid"
-  if [ -f "$pidfile" ]; then
-    pid=$(cat "$pidfile" 2>/dev/null || true)
-    if [ -n "$pid" ]; then
-      kill -TERM "$pid" 2>/dev/null || true
-      i=0
-      while [ "$i" -lt 20 ] && kill -0 "$pid" 2>/dev/null; do
-        sleep 0.1
-        i=$((i + 1))
-      done
-      kill -KILL "$pid" 2>/dev/null || true
-    fi
-  fi
+  # The arguments of the sshd hold the resolved path. Only the look at them
+  # uses it: what is removed is what the caller named.
+  real=$(CDPATH='' cd -P -- "$d" 2>/dev/null && pwd -P) || real=$d
+  end_recorded "$real"
   rm -rf "$d"
   exit 0
 fi
@@ -135,19 +220,7 @@ chmod 700 "$d"
 
 die() {
   echo "$1" >&2
-  pidfile="$d/sshd.pid"
-  if [ -f "$pidfile" ]; then
-    pid=$(cat "$pidfile" 2>/dev/null || true)
-    if [ -n "$pid" ]; then
-      kill -TERM "$pid" 2>/dev/null || true
-      i=0
-      while [ "$i" -lt 20 ] && kill -0 "$pid" 2>/dev/null; do
-        sleep 0.1
-        i=$((i + 1))
-      done
-      kill -KILL "$pid" 2>/dev/null || true
-    fi
-  fi
+  end_recorded "$d"
   rm -rf "$d"
   exit 1
 }
@@ -156,6 +229,14 @@ die() {
 # the daemon of the current attempt (if any) and removes the dir with the keys
 # in it, leaving nothing behind. Installed before the first file is written.
 trap 'die "ssh-fixture: start interrupted"' INT TERM
+
+# Before the first process is started: a caller killed during the start leaves
+# nothing either.
+owner=${FLEET_E2E_OWNER_PID:-}
+if valid_pid "$owner" && [ -r /proc/self/stat ] &&
+  command -v setsid >/dev/null 2>&1; then
+  setsid sh "$0" watch "$d" "$owner" "$$" </dev/null >/dev/null 2>&1 &
+fi
 
 ssh-keygen -q -N '' -t ed25519 -f "$d/host_key" || die 'host key generation failed'
 ssh-keygen -q -N '' -t ed25519 -f "$d/client_key" || die 'client key generation failed'
@@ -238,7 +319,7 @@ while [ "$attempt" -lt 5 ]; do
   if [ -f "$d/sshd.pid" ]; then
     pid=$(cat "$d/sshd.pid" 2>/dev/null || true)
   fi
-  if [ "$rc_sshd" -eq 0 ] && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+  if [ "$rc_sshd" -eq 0 ] && valid_pid "$pid" && kill -0 "$pid" 2>/dev/null; then
     answered=false
     if command -v nc >/dev/null 2>&1; then
       j=0
@@ -262,14 +343,8 @@ while [ "$attempt" -lt 5 ]; do
   fi
   # This attempt failed: kill the daemon (TERM, then KILL) before the
   # next port, so nothing leaks between attempts.
-  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-    kill -TERM "$pid" 2>/dev/null || true
-    k=0
-    while [ "$k" -lt 20 ] && kill -0 "$pid" 2>/dev/null; do
-      sleep 0.1
-      k=$((k + 1))
-    done
-    kill -KILL "$pid" 2>/dev/null || true
+  if valid_pid "$pid" && kill -0 "$pid" 2>/dev/null; then
+    end_recorded "$d"
   fi
 done
 [ -n "$port" ] || die 'could not start sshd on a free high port'
