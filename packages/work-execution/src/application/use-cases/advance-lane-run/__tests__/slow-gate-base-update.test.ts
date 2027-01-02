@@ -1128,6 +1128,28 @@ describe('the base update of an accepted head with a list conflict', () => {
     expect(await acceptedResults(run)).toEqual([]);
   });
 
+  it('goes on after a resume once the store answers and the branch is back at its head', async () => {
+    const run = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [{ outcome: 'lists-only' }, { outcome: 'none' }], off: OFF });
+    throwOnce(run.attemptRepo, 'saveAttempt', 'before');
+    await expect(run.advance()).rejects.toThrow('stopped');
+    const journal = run.deps.executionJournal;
+    const real = journal.listJournalEntriesForAttempt.bind(journal);
+    Object.assign(journal, { listJournalEntriesForAttempt: async () => { throw new Error('unreadable'); } });
+    await passes(run, 3);
+    expect(await run.state()).toBe('parked');
+
+    Object.assign(journal, { listJournalEntriesForAttempt: real });
+    const looks = countLooks(run, HEAD);
+    const record = await run.run();
+    expect(await run.runRepo.save(
+      { ...record, parked: null, revision: record.revision + 1 }, { holderId: 'driver', fence: 1, nowIso: OPENED },
+    )).toMatchObject({ outcome: 'saved' });
+    await run.runJournal.append(laneRunConductEntry(run.newUlid(), RUN_ID, 'accepting', NOW));
+    expect(await run.advance()).toMatchObject(ACCEPTED);
+    expect(looks()).toBe(1);
+    expect(run.conflictReads).toHaveLength(2);
+  });
+
   it('does not move a head that the assessment rejects', async () => {
     const run = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF });
     Object.assign(run.deps.acceptanceAssessment!, {
