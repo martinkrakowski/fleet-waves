@@ -59,6 +59,21 @@ const SHADOW_REASON_BY_ACTION: Record<MergeLiveActionKind, MergeShadowReason> = 
   'post-status': 'would-post-status',
 };
 
+/**
+ * Refusal reasons of a guarded forge port that prove that nothing was done: the guard sent nothing, or the forge said
+ * a clear no. They are journalled as `not-started`, so the next key stays possible on the same head.
+ */
+const FORGE_NOT_STARTED_REASONS = [
+  'budget-exhausted',
+  'halted',
+  'entry-changed',
+  'merge-owner-changed',
+  'forge-conflict',
+  'forge-protection',
+  'forge-permission',
+] as const;
+type ForgeNotStartedReason = (typeof FORGE_NOT_STARTED_REASONS)[number];
+
 /** The longest grant id or branch name accepted (a ref name is at most 255 bytes on the forge). */
 const MAX_TOKEN_LENGTH = 255;
 
@@ -131,7 +146,7 @@ export type MergeLiveActionOutcome =
   | {
       readonly outcome: 'skipped';
       readonly journalKey: string;
-      readonly reasonCode: 'already-settled' | 'budget-exhausted' | 'intent-in-flight' | 'halted';
+      readonly reasonCode: 'already-settled' | 'intent-in-flight' | ForgeNotStartedReason;
     }
   | { readonly outcome: 'invalid-request'; readonly reasonCode: string }
   | { readonly outcome: 'journal-refused'; readonly journalKey: string; readonly refusal: LaneRunJournalRefusal }
@@ -554,10 +569,13 @@ async function listKey(
   }
 }
 
+/** What the reconcile read and its verdict need of a request. */
+type ReconcileSubject = Pick<ValidatedRequest, 'entry' | 'action' | 'expectedHeadOid' | 'nowIso' | 'deadlineIso' | 'key'>;
+
 /** The reconcile read; a throw reads as `unavailable` (the outcome stays unknown, never guessed). */
-async function readForge(
-  deps: MergeLiveActionDependencies,
-  request: ValidatedRequest,
+export async function readForge(
+  deps: Pick<MergeLiveActionDependencies, 'forgeRead'>,
+  request: ReconcileSubject,
 ): Promise<ReadForgeMergeResult> {
   let read: unknown;
   try {
@@ -718,8 +736,8 @@ function forgeRequestOf(request: ValidatedRequest, actionId: string): MergeForge
     : { ...base, kind: 'update-branch' };
 }
 
-function reconcileVerdict(
-  request: ValidatedRequest,
+export function reconcileVerdict(
+  request: ReconcileSubject,
   read: ReadForgeMergeResult,
 ): { readonly journal: LaneRunJournalOutcome; readonly reasonCode: string; readonly returned: MergeLiveActionOutcome } {
   const key = request.key;
@@ -828,6 +846,9 @@ async function actLive(
   let journalOutcome: LaneRunJournalOutcome;
   let reasonCode: string | null;
   let returned: MergeLiveActionOutcome;
+  const notStarted = forgeResult?.outcome === 'refused'
+    ? FORGE_NOT_STARTED_REASONS.find((reason) => reason === forgeResult.reason)
+    : undefined;
   if (forgeResult === null) {
     journalOutcome = 'not-started';
     reasonCode = 'halted';
@@ -836,10 +857,10 @@ async function actLive(
     journalOutcome = 'completed';
     reasonCode = null;
     returned = { outcome: 'acted', journalKey: key, actionId, headSha: forgeResult.headSha };
-  } else if (forgeResult.outcome === 'refused' && forgeResult.reason === 'budget-exhausted') {
+  } else if (notStarted !== undefined) {
     journalOutcome = 'not-started';
-    reasonCode = 'budget-exhausted';
-    returned = { outcome: 'skipped', journalKey: key, reasonCode: 'budget-exhausted' };
+    reasonCode = notStarted;
+    returned = { outcome: 'skipped', journalKey: key, reasonCode: notStarted };
   } else if (forgeResult.outcome === 'refused') {
     journalOutcome = 'refused';
     reasonCode = forgeResult.refusalKind;

@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, readFileSync, statSync, readdirSync, chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
 import { createServer, connect, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -48,6 +49,8 @@ const apis: ChildProcess[] = [];
 interface Api {
   readonly child: ChildProcess;
   readonly port: number;
+  /** Whether this very process reported that it listens on its port. */
+  readonly listening: () => boolean;
   readonly stderr: () => string;
   readonly stderrDone: Promise<void>;
 }
@@ -63,10 +66,14 @@ const API_BIND_ATTEMPTS = 5;
 function spawnApiOnPort(env: Record<string, string>, port: number): Api {
   if (!existsSync(API_ENTRY)) throw new Error(`build output missing: ${API_ENTRY}`);
   const child = spawn(process.execPath, [API_ENTRY, dir], {
-    stdio: ["ignore", "ignore", "pipe"],
+    stdio: ["ignore", "pipe", "pipe"],
     env: { PATH: process.env.PATH ?? "", HOST: "127.0.0.1", NITRO_HOST: "127.0.0.1", PORT: String(port), NITRO_PORT: String(port), ...env },
   });
   apis.push(child);
+  let stdout = "";
+  child.stdout?.on("data", (chunk: Buffer) => {
+    stdout += chunk.toString();
+  });
   let stderr = "";
   const stderrDone = new Promise<void>((resolve) => {
     if (!child.stderr) {
@@ -78,10 +85,13 @@ function spawnApiOnPort(env: Record<string, string>, port: number): Api {
     });
     child.stderr.once("close", () => resolve());
   });
-  return { child, port, stderr: () => stderr, stderrDone };
+  const listening = (): boolean => stdout.includes(`Listening on http://127.0.0.1:${port}\n`);
+  return { child, port, listening, stderr: () => stderr, stderrDone };
 }
 const ended = (child: ChildProcess): boolean => child.exitCode !== null || child.signalCode !== null;
 type ServingOutcome = { readonly served: true; readonly api: Api } | { readonly served: false; readonly stderr: string };
+// A health answer alone does not say who gave it: another server may have taken the port first. The API reports that it
+// listens only after its startup configuration, so from then on it holds its state directory and its port.
 async function waitUntilServed(api: Api): Promise<ServingOutcome> {
   const deadline = Date.now() + API_LIMIT_MS;
   while (Date.now() < deadline) {
@@ -89,7 +99,7 @@ async function waitUntilServed(api: Api): Promise<ServingOutcome> {
       await api.stderrDone;
       return { served: false, stderr: api.stderr() };
     }
-    const status = await fetch(`http://127.0.0.1:${api.port}/health`).then((answer) => answer.status, () => 0);
+    const status = api.listening() ? await fetch(`http://127.0.0.1:${api.port}/health`).then((answer) => answer.status, () => 0) : 0;
     if (status === 200) {
       return { served: true, api };
     }
@@ -535,6 +545,23 @@ describe("configureRunnerFromEnv", () => {
       blocker.close();
     }
   }, 120_000);
+  it("does not take the health answer of another server on the chosen port for the started API", async () => {
+    const env = { [DIGEST]: digest(), FLEET_STATE_DIR: makeState(), [DURABLE]: "1" };
+    const other = createHttpServer((_request, response) => response.end("up"));
+    other.listen(0, "127.0.0.1");
+    await once(other, "listening");
+    const otherPort = (other.address() as AddressInfo).port;
+    try {
+      const ports = [otherPort];
+      const api = await startServingApi(env, async () => ports.shift() ?? freePort());
+      expect(configureRunnerFromEnv(env)).toEqual(REFUSED);
+      expect(api.port).not.toBe(otherPort);
+      expect(ended(api.child)).toBe(false);
+    } finally {
+      other.closeAllConnections();
+      other.close();
+    }
+  }, 90_000);
   it("starts with a damaged memory file, sets it aside and accepts no job for the time being", () => {
     const state = makeState();
     mkdirSync(join(state, "runner-state"), { mode: 0o700 });
