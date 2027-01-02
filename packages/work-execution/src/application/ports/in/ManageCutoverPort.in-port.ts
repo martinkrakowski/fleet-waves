@@ -121,7 +121,9 @@ export type ManageCutoverRefusalReason =
   | 'park-journal-append-failed'
   | 'park-release-conflict'
   | 'shell-not-stopped'
-  | 'platform-not-stopped';
+  | 'platform-not-stopped'
+  | 'shell-stop-mixed'
+  | 'shell-stop-not-bound';
 
 export type ManageCutoverUnknownReason =
   | 'deadline-exceeded'
