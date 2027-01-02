@@ -13,6 +13,7 @@ import { afterAll, describe, expect, it, vi } from 'vitest';
 import type { AttemptRecord, WorkOrderRecord } from '../../../../domain/execution-records.js';
 import { LaneRun } from '../../../../domain/entities/LaneRun.js';
 import { BASE_REFRESH_REASON_CODE } from '../../../../domain/base-refresh.js';
+import { CI_OWED_DETAIL } from '../../../../domain/park-causes.js';
 import {
   laneRunAttemptPlacement, laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry,
 } from '../../../../domain/lane-run-step-facts.js';
@@ -23,7 +24,7 @@ import { LaneRunRepositoryAdapter } from '../../../../infrastructure/adapters/La
 import { WorkspaceAdapter } from '../../../../infrastructure/adapters/WorkspaceAdapter.adapter.js';
 import type { AttemptArtifactPort } from '../../../ports/out/AttemptArtifactPort.out-port.js';
 import type { CommandExecutorPort } from '../../../ports/out/CommandExecutorPort.out-port.js';
-import type { RefreshFromMainRequest, RefreshFromMainResult } from '../../../ports/out/WorkspacePort.out-port.js';
+import type { ReadMainConflictRequest, RefreshFromMainRequest, RefreshFromMainResult, WorkspacePort } from '../../../ports/out/WorkspacePort.out-port.js';
 import { AdvanceLaneRunUseCase } from '../../AdvanceLaneRunUseCase.use-case.js';
 import type { AdvanceLaneRunDependencies, FailingTestsOnBaseRequest } from '../../AdvanceLaneRunUseCase.use-case.js';
 import { CollectAttemptArtifactsUseCase } from '../../CollectAttemptArtifactsUseCase.use-case.js';
@@ -65,6 +66,11 @@ const manifestOf = (baseCommit: string): string => JSON.stringify({
   stepLimit: 40, timeLimitSeconds: 900, resourceBounds: {}, expectedArtifacts: [], ownerDecisionReferences: [],
 });
 const digestOf = (baseCommit: string) => simpleDeterministicHexDigest(PROSE + '\n' + manifestOf(baseCommit));
+/** A frozen manifest whose slow suite is one CI covers directly, without `corepack`. */
+const ciManifestOf = (baseCommit: string) => manifestOf(baseCommit).replace(
+  '"argv":["corepack","yarn","test"]', '"argv":["yarn","test"]',
+);
+const ciDigestOf = (baseCommit: string) => simpleDeterministicHexDigest(PROSE + '\n' + ciManifestOf(baseCommit));
 
 const GIT_ENV = {
   ...process.env, GIT_AUTHOR_NAME: 'Example', GIT_AUTHOR_EMAIL: 'author@example.invalid', GIT_COMMITTER_NAME: 'Example',
@@ -120,11 +126,15 @@ interface Options {
   readonly moves?: RefreshFromMainResult[];
   readonly mainTip?: string;
   readonly changedPaths?: readonly string[];
+  /** The first slow run passes instead of failing, and no pass is made before the harness returns. */
+  readonly firstSlow?: 'passed';
+  /** When given, wire `listConflictUpdate` and answer its reads with these rows, then `lists-only`. */
+  readonly conflictAnswers?: unknown[];
 }
 
 /** A run in `accepting` whose first slow run failed and whose next pass is the granted repeat. */
 async function rejectedRun(options: Options = {}) {
-  const { round = 0, rig, answers = [], moves = [] } = options;
+  const { round = 0, rig, answers = [], moves = [], firstSlow, conflictAnswers } = options;
   const base = rig?.base ?? BASE;
   const head = rig?.head ?? HEAD;
   const attemptOf = (index: number, overrides: Partial<AttemptRecord> = {}): AttemptRecord => ({
@@ -162,6 +172,7 @@ async function rejectedRun(options: Options = {}) {
   }
 
   const asked: FailingTestsOnBaseRequest[] = [];
+  const conflictReads: ReadMainConflictRequest[] = [];
   const replays: RefreshFromMainRequest[] = [];
   const gates: { readonly attemptId: string; readonly phase?: string; readonly gateRun?: number }[] = [];
   const assessed: string[] = [];
@@ -179,6 +190,10 @@ async function rejectedRun(options: Options = {}) {
     }
     branch = NEW_HEAD;
     return { outcome: 'refreshed', newBaseCommit: NEW_BASE, newHeadCommit: NEW_HEAD };
+  };
+  const refreshFromMain = async (request: RefreshFromMainRequest): Promise<RefreshFromMainResult> => {
+    replays.push(request);
+    return rig === undefined ? replay(request) : workspace.refreshFromMain(request);
   };
   const artifactPort = {
     readBriefFile: async () => PROSE,
@@ -212,6 +227,9 @@ async function rejectedRun(options: Options = {}) {
         if (request.phase !== 'slow') {
           return { verdict: 'pending', reason: 'running' };
         }
+        if (firstSlow === 'passed') {
+          return { verdict: 'passed', results: [], commandIndexes: [] };
+        }
         return gates.length === 1 ? { verdict: 'failed', reason: 'failed' } : { verdict: 'passed', results: [], commandIndexes: [] };
       },
     },
@@ -227,11 +245,21 @@ async function rejectedRun(options: Options = {}) {
     collectAttemptArtifacts: new CollectAttemptArtifactsUseCase({ attemptRepo, journal: executionJournal, artifactPort }),
     acceptanceBaseUpdate: {
       resolveBaseTip: async () => ({ outcome: 'resolved', tip: options.mainTip ?? rig?.main ?? NEW_BASE }),
-      refreshFromMain: async (request) => {
-        replays.push(request);
-        return rig === undefined ? replay(request) : workspace.refreshFromMain(request);
-      },
+      refreshFromMain,
     },
+    ...(conflictAnswers === undefined ? {} : {
+      listConflictUpdate: {
+        readMainConflict: async (request: ReadMainConflictRequest) => {
+          conflictReads.push(request);
+          const answer = conflictAnswers.length > 0 ? conflictAnswers.shift() : { outcome: 'lists-only' };
+          if (answer instanceof Error) {
+            throw answer;
+          }
+          return answer as never;
+        },
+        refreshFromMain,
+      },
+    }),
     failingTestsOnBase: {
       failingTestsOnBase: async (request) => {
         asked.push(request);
@@ -282,9 +310,11 @@ async function rejectedRun(options: Options = {}) {
     return advance(nowIso);
   };
   const entries = () => runJournal.listForRun(RUN_ID);
-  expect(await advance()).toMatchObject({ key: acceptKey, reasonCode: 'acceptance-rejected', detail: 'slow-gate' });
+  if (firstSlow !== 'passed') {
+    expect(await advance()).toMatchObject({ key: acceptKey, reasonCode: 'acceptance-rejected', detail: 'slow-gate' });
+  }
   return {
-    deps, advance, advanceAt, entries, row, asked, replays, gates, assessed, briefs, diffBases, latest, runJournal, runRepo, attemptRepo, newUlid, acceptKey,
+    deps, advance, advanceAt, entries, row, asked, conflictReads, replays, gates, assessed, briefs, diffBases, latest, runJournal, runRepo, attemptRepo, newUlid, acceptKey,
     repeatKey: `${acceptKey}/retry1`,
     run: async () => (await runRepo.get(RUN_ID))!,
     attempts: () => attemptRepo.listAttemptsByWorkOrder('wo-1'),
@@ -308,6 +338,32 @@ async function expectPlainRepeat(run: Run): Promise<void> {
   expect(run.assessed).toEqual([run.latest.artifacts!.headCommit]);
   expect(run.briefs).toEqual([]);
   expect((await run.run()).attemptIds.at(-1)).toBe(run.latest.id);
+}
+
+/** Let the n-th write of the next passes happen and then stop the pass there; 0 is the intent of the key. */
+function stopAfterWrite(run: Run, n: number, port: Pick<WorkspacePort, 'refreshFromMain'> = run.deps.acceptanceBaseUpdate!): void {
+  let writes = 0;
+  const watch = (target: object, method: string) => {
+    const real = (target as Record<string, (...args: unknown[]) => Promise<unknown>>)[method]!.bind(target);
+    Object.assign(target, { [method]: async (...args: unknown[]) => {
+      const answer = await real(...args);
+      if (writes++ === n) {
+        throw new Error('stopped');
+      }
+      return answer;
+    } });
+  };
+  watch(run.runJournal, 'append');
+  watch(port, 'refreshFromMain');
+  watch(run.deps.prepareBrief!, 'prepareBriefPackage');
+  watch(run.attemptRepo, 'saveAttempt');
+  watch(run.runRepo, 'save');
+}
+
+async function passes(run: Run, count: number): Promise<void> {
+  for (let pass = 0; pass < count; pass += 1) {
+    await run.advance().catch(() => null);
+  }
 }
 
 describe('judging the failing tests against the base', () => {
@@ -671,31 +727,6 @@ describe('the base update of a failed slow gate', () => {
     expect(run.gates).toHaveLength(1);
   });
 
-  /** Let the n-th write of the next passes happen and then stop the pass there; 0 is the intent of the key. */
-  function stopAfterWrite(run: Run, n: number): void {
-    let writes = 0;
-    const watch = (target: object, method: string) => {
-      const real = (target as Record<string, (...args: unknown[]) => Promise<unknown>>)[method]!.bind(target);
-      Object.assign(target, { [method]: async (...args: unknown[]) => {
-        const answer = await real(...args);
-        if (writes++ === n) {
-          throw new Error('stopped');
-        }
-        return answer;
-      } });
-    };
-    watch(run.runJournal, 'append');
-    watch(run.deps.acceptanceBaseUpdate!, 'refreshFromMain');
-    watch(run.deps.prepareBrief!, 'prepareBriefPackage');
-    watch(run.attemptRepo, 'saveAttempt');
-    watch(run.runRepo, 'save');
-  }
-  async function passes(run: Run, count: number): Promise<void> {
-    for (let pass = 0; pass < count; pass += 1) {
-      await run.advance().catch(() => null);
-    }
-  }
-
   it.each([
     [0, 'the intent'], [3, 'the attempt'], [4, 'the run'], [5, 'the intent of the place'], [6, 'the place'], [7, 'the state'], [8, 'the result'],
   ])('ends with one new attempt and one result after a stop at any later write: %i, %s', async (n) => {
@@ -763,5 +794,187 @@ describe('the base update of a failed slow gate', () => {
     expect(await run.advance()).toMatchObject(ACCEPTED);
     expect(run.diffBases).toEqual([NEW_BASE]);
     expect(run.replays).toHaveLength(1);
+  });
+});
+
+describe('the base update of an accepted head with a list conflict', () => {
+  const OFF = ['acceptanceBaseUpdate', 'failingTestsOnBase'] as const;
+
+  it.each([0, 1] as const)('replays an accepted unit onto main when only a generated list conflicts: round %i', async (round) => {
+    const rig = gitRig();
+    const run = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], rig, round, off: OFF });
+    expect(await run.advance()).toMatchObject({ ...UPDATED, key: run.acceptKey });
+    expect(run.conflictReads).toMatchObject([{
+      clonePath: '/clones/repo-1', headCommit: rig.head, expectedRepository: 'repo-1',
+    }]);
+    expect(run.replays).toMatchObject([{ oldBaseCommit: rig.base, headCommit: rig.head }]);
+    expect(git(rig.worktree, 'rev-parse', 'HEAD^')).toBe(rig.main);
+    expect((await run.run()).round).toBe(round);
+    expect(await run.state()).toBe('collecting');
+    expect((await run.entries()).filter((entry) => entry.kind === 'result' && entry.reasonCode === 'accepted')).toEqual([]);
+  });
+
+  it('replays a head whose suites CI still has to run before its pull request opens', async () => {
+    const run = await rejectedRun({
+      firstSlow: 'passed', conflictAnswers: [], off: OFF, attempt: { briefDigest: ciDigestOf(BASE) },
+    });
+    Object.assign(run.deps.artifactPort, {
+      readBriefManifest: async (_worktree: string, path: string) =>
+        ciManifestOf(path.includes('moved') ? run.briefs.at(-1)!.baseCommit : BASE),
+    });
+    const gateKey = `${RUN_ID}/r0/gate/0@${run.latest.artifacts!.headCommit.slice(0, 12)}`;
+    await run.runJournal.append(laneRunIntentEntry(run.newUlid(), RUN_ID, gateKey, 'suites-in-ci', NOW));
+    await run.runJournal.append(laneRunResultEntry(run.newUlid(), RUN_ID, gateKey, 'completed', 'gate-passed', NOW));
+    await run.runJournal.append(laneRunConductEntry(run.newUlid(), RUN_ID, 'accepting', NOW));
+    expect(await run.advance()).toMatchObject({ ...UPDATED, key: run.acceptKey });
+    expect(run.gates).toEqual([]);
+
+    const control = await rejectedRun({
+      firstSlow: 'passed', conflictAnswers: [{ outcome: 'none' }], off: OFF, attempt: { briefDigest: ciDigestOf(BASE) },
+    });
+    Object.assign(control.deps.artifactPort, {
+      readBriefManifest: async (_worktree: string, path: string) =>
+        ciManifestOf(path.includes('moved') ? control.briefs.at(-1)!.baseCommit : BASE),
+    });
+    const controlGateKey = `${RUN_ID}/r0/gate/0@${control.latest.artifacts!.headCommit.slice(0, 12)}`;
+    await control.runJournal.append(laneRunIntentEntry(control.newUlid(), RUN_ID, controlGateKey, 'suites-in-ci', NOW));
+    await control.runJournal.append(laneRunResultEntry(control.newUlid(), RUN_ID, controlGateKey, 'completed', 'gate-passed', NOW));
+    await control.runJournal.append(laneRunConductEntry(control.newUlid(), RUN_ID, 'accepting', NOW));
+    expect(await control.advance()).toMatchObject({
+      outcome: 'acted', step: 'accept', result: 'completed', reasonCode: 'acceptance-rejected', detail: CI_OWED_DETAIL,
+    });
+  });
+
+  it.each([
+    ['none', { outcome: 'none' }],
+    ['other', { outcome: 'other' }],
+    ['unknown', { outcome: 'unknown' }],
+    ['a throw', new Error('no answer')],
+  ] as [string, unknown][])('accepts as before when the read gives no list conflict: %s', async (_case, answer) => {
+    const run = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [answer], off: OFF });
+    expect(await run.advance()).toMatchObject(ACCEPTED);
+    expect(run.conflictReads).toHaveLength(1);
+    expect(run.replays).toEqual([]);
+  });
+
+  it.each([
+    ['conflict', [{ outcome: 'conflict' }]],
+    ['refused and dirty-worktree', [{ outcome: 'refused', reason: 'dirty-worktree' }]],
+  ] as [string, RefreshFromMainResult[]][])('accepts as before when the replay does not apply: %s', async (_case, moves) => {
+    const run = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], moves, off: OFF });
+    expect(await run.advance()).toMatchObject(ACCEPTED);
+    expect(run.conflictReads).toHaveLength(1);
+    expect(run.replays).toHaveLength(1);
+  });
+
+  it.each(['push', 'open-pr'])('reads nothing once a push or a pull request exists: %s', async (step) => {
+    const run = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF });
+    const key = `${RUN_ID}/r0/${step}/0@${'b'.repeat(12)}`;
+    await run.runJournal.append(laneRunIntentEntry(run.newUlid(), RUN_ID, key, null, NOW));
+    await run.runJournal.append(laneRunResultEntry(run.newUlid(), RUN_ID, key, 'not-started', null, NOW));
+    expect(await run.advance()).toMatchObject(ACCEPTED);
+    expect(run.conflictReads).toEqual([]);
+    expect(run.replays).toEqual([]);
+
+    // Without that intent the same head would be read and replayed.
+    const control = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF });
+    expect(await control.advance()).toMatchObject(UPDATED);
+    expect(control.conflictReads).toHaveLength(1);
+    expect(control.replays).toHaveLength(1);
+  });
+
+  it('replays at most once per round for a list conflict', async () => {
+    const run = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF });
+    const key = `${RUN_ID}/r0/accept/0@${'b'.repeat(12)}`;
+    await run.runJournal.append(laneRunIntentEntry(run.newUlid(), RUN_ID, key, null, NOW));
+    await run.runJournal.append(laneRunResultEntry(run.newUlid(), RUN_ID, key, 'completed', BASE_REFRESH_REASON_CODE, NOW));
+    expect(await run.advance()).toMatchObject(ACCEPTED);
+    expect(run.conflictReads).toEqual([]);
+    expect(run.replays).toEqual([]);
+
+    // An update of another round does not spend this round's one replay.
+    const next = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF, round: 1 });
+    await next.runJournal.append(laneRunIntentEntry(next.newUlid(), RUN_ID, key, null, NOW));
+    await next.runJournal.append(laneRunResultEntry(next.newUlid(), RUN_ID, key, 'completed', BASE_REFRESH_REASON_CODE, NOW));
+    expect(await next.advance()).toMatchObject({ ...UPDATED, key: next.acceptKey });
+    expect(next.conflictReads).toHaveLength(1);
+    expect(next.replays).toHaveLength(1);
+  });
+
+  it.each([
+    [3, 'the attempt'], [4, 'the run'], [5, 'the intent of the place'], [6, 'the place'], [7, 'the state'], [8, 'the result'],
+  ])('ends with one new attempt after a stop behind the saved attempt: %i, %s', async (n) => {
+    const run = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF });
+    delete (run.deps as Record<string, unknown>).collectAttemptArtifacts;
+    stopAfterWrite(run, n, run.deps.listConflictUpdate!);
+    await passes(run, 4);
+    const record = await run.run();
+    expect(await run.attempts()).toHaveLength(2);
+    expect(record.attemptIds).toHaveLength(2);
+    expect(run.replays).toHaveLength(1);
+    expect((await run.entries()).filter((entry) => entry.kind === 'result' && entry.key === run.acceptKey))
+      .toMatchObject([{ outcome: 'completed', reasonCode: BASE_REFRESH_REASON_CODE }]);
+    expect(await run.state()).toBe('collecting');
+  });
+
+  it('parks once when the branch moved and no attempt says so: list conflict', async () => {
+    const run = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF });
+    stopAfterWrite(run, 1, run.deps.listConflictUpdate!);
+    await passes(run, 5);
+    expect(await run.state()).toBe('parked');
+    expect((await run.run()).parkCount).toBe(1);
+    expect(await run.attempts()).toHaveLength(1);
+    expect((await run.entries()).filter((entry) => entry.kind === 'result' && entry.key?.startsWith(`${RUN_ID}/r0/accept/`)))
+      .toMatchObject([
+        { outcome: 'ambiguous', reasonCode: 'acceptance-unknown' },
+        { outcome: 'ambiguous', reasonCode: 'acceptance-unknown' },
+      ]);
+  });
+
+  it('closes the accept as unknown when the head cannot be read: list conflict', async () => {
+    const run = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF });
+    Object.assign(run.deps.worktreeInspect!, { inspectWorktree: async () => { throw new Error('no head'); } });
+    expect(await run.advance()).toMatchObject(UNKNOWN);
+    expect(run.conflictReads).toEqual([]);
+    expect(run.replays).toEqual([]);
+
+    // With a readable head the same wired run is replayed.
+    const control = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF });
+    expect(await control.advance()).toMatchObject(UPDATED);
+    expect(control.conflictReads).toHaveLength(1);
+  });
+
+  it('does not move a head that the assessment rejects', async () => {
+    const run = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF });
+    Object.assign(run.deps.acceptanceAssessment!, {
+      assessHeadReceipts: async () => ({ outcome: 'rejected', reason: 'no' }),
+    });
+    expect(await run.advance()).toMatchObject({ ...ACCEPTED, reasonCode: 'acceptance-rejected' });
+    expect(run.conflictReads).toEqual([]);
+    expect(run.replays).toEqual([]);
+
+    // The same wiring does replay once the assessment passes.
+    const control = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF });
+    expect(await control.advance()).toMatchObject(UPDATED);
+    expect(control.conflictReads).toHaveLength(1);
+  });
+
+  it('asks nothing without the dependency', async () => {
+    let calls = 0;
+    const countHead = (run: Run) => {
+      Object.assign(run.deps.worktreeInspect!, { inspectWorktree: async () => {
+        calls += 1;
+        return { checkedOutCommit: HEAD };
+      } });
+    };
+    const without = await rejectedRun({ firstSlow: 'passed', off: OFF });
+    countHead(without);
+    expect(await without.advance()).toMatchObject(ACCEPTED);
+    expect(calls).toBe(0);
+
+    const withDep = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF });
+    countHead(withDep);
+    expect(await withDep.advance()).toMatchObject(UPDATED);
+    expect(calls).toBe(1);
   });
 });

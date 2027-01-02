@@ -33,6 +33,7 @@ import { SECOND_RUN_PASS_DETAIL, recordSecondRunPass, slowRunKindOf, unownedSlow
 import type { SlowRunKind } from './outside-owned.js';
 import { appendRunIntent, appendRunResult, intentMintedIdOf, performPark, refusedResult, saveOrRefuse } from './step-context.js';
 import { acceptBaseUpdateOf, laneDiffBaseOf } from './slow-gate-base-update.js';
+import { listConflictUpdateOf } from './list-conflict-update.js';
 import { readVerifiedFrozenManifest } from './frozen-manifest.js';
 import { runFollowUpsOf } from './run-follow-ups.js';
 import { manifestAcceptanceChecks, PHASED_GATE_PASS_DETAIL, PHASED_RERUN_GATE_PASS_DETAIL, recordGateReceipts, suitesInCiOf } from './collect-gate.js';
@@ -1848,6 +1849,13 @@ async function runAcceptBody(
   // reconciled when the halt ends.
   if (await haltBegan(request)) {
     return { outcome: 'waiting', reason: 'halted' };
+  }
+  // After the assessment, so that a rejected head is not moved, and before the result, so that no pull request exists yet.
+  if (reasonCode === 'accepted' || detail === CI_OWED_DETAIL) {
+    const listUpdate = await listConflictUpdateOf({ ctx, record, gathered, decision, request, key });
+    if (listUpdate !== null) {
+      return listUpdate;
+    }
   }
   const secondPass = reasonCode === 'accepted' && run.kind === 'second' ? run.failedFirst : null;
   if (secondPass !== null) {
