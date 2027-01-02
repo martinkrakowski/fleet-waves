@@ -51,10 +51,22 @@ export type MergeVetoMode = (typeof MERGE_VETO_MODES)[number];
 export const MERGE_RECORDED_VETO_MODES = ['shadow', 'live'] as const;
 export type MergeRecordedVetoMode = (typeof MERGE_RECORDED_VETO_MODES)[number];
 
+/** A merge rule in the mode `enforce` said no. */
+export const MERGE_RULE_PARK_REASONS = [
+  'rule-identity', 'rule-size', 'rule-description', 'rule-docs', 'rule-base-overlap',
+] as const;
+
+/** Waits that an operator sees once they have lasted too long: the park has the name of the wait. */
+export const MERGE_LONG_WAIT_REASONS = [
+  'merge-rule-open', 'checks-pending', 'checks-unknown', 'threads-unknown', 'updates-unknown', 'pr-unknown',
+  'base-mismatch', 'merge-state-unknown', 'merge-state-blocked',
+] as const;
+export type MergeLongWaitReason = (typeof MERGE_LONG_WAIT_REASONS)[number];
+
 export const MERGE_PARK_REASONS = [
   'conflict', 'checks', 'threads', 'premerge', 'macos', 'forge-error', 'update-refused',
   'update-churn', 'disjointness', 'veto-hold', 'owner-merge', 'policy-unreadable', 'carry-evidence-timeout',
-  'forge-refused',
+  'forge-refused', ...MERGE_RULE_PARK_REASONS, ...MERGE_LONG_WAIT_REASONS,
 ] as const;
 export type MergeParkReason = (typeof MERGE_PARK_REASONS)[number];
 
