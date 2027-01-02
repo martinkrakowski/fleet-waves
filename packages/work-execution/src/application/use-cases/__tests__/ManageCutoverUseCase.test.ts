@@ -56,6 +56,19 @@ import {
   savedPauseOwnership,
 } from './manage-cutover-fixture.js';
 
+/** The same stores with a released shell stop and an idle platform, to end a switch whose pause was not credited. */
+function useCaseWithStop(h: Harness): ManageCutoverUseCase {
+  return new ManageCutoverUseCase({
+    ...h.deps,
+    shellStop: {
+      requestStop: async () => ({ outcome: 'changed' }),
+      read: async () => ({ status: 'running', revision: 2 }),
+      lift: async () => ({ outcome: 'changed' }),
+    },
+    platformMergeIdle: async () => ({ status: 'idle' }),
+  });
+}
+
 let tempDir: string;
 beforeEach(() => {
   tempDir = mkdtempSync(join(tmpdir(), 'fleet-cutover-test-'));
@@ -244,7 +257,7 @@ describe('ManageCutoverUseCase rollback', () => {
       await h.trainPause.set({ paused: true, nowIso: SWITCHED_AT });
     }
     resetSpies(h);
-    const result = await h.useCase.execute(rollbackRequest());
+    const result = await (setByCutover ? h.useCase : useCaseWithStop(h)).execute(rollbackRequest());
     expect(result).toMatchObject({
       outcome: 'completed',
       move: 'rollback',
@@ -470,7 +483,7 @@ describe('ManageCutoverUseCase switch', () => {
 
     // A later rollback leaves the pre-existing pause alone.
     resetSpies(h);
-    expect(await h.useCase.execute(rollbackRequest())).toMatchObject({
+    expect(await useCaseWithStop(h).execute(rollbackRequest())).toMatchObject({
       outcome: 'completed',
       state: 'rolled-back',
       revision: 2,
@@ -486,7 +499,7 @@ describe('ManageCutoverUseCase switch', () => {
     expect(await savedPauseOwnership(h)).toBe(false);
 
     resetSpies(h);
-    expect(await h.useCase.execute(retireRequest({ nowIso: AFTER_SWITCH_WINDOW }))).toMatchObject({
+    expect(await useCaseWithStop(h).execute(retireRequest({ nowIso: AFTER_SWITCH_WINDOW }))).toMatchObject({
       outcome: 'completed',
       state: 'retired',
       revision: 2,
@@ -1441,7 +1454,7 @@ describe('ManageCutoverUseCase switch pause ownership', () => {
     expect(await savedPauseOwnership(h)).toBe(false);
 
     resetSpies(h);
-    expect(await h.useCase.execute(rollbackRequest())).toMatchObject({ outcome: 'completed', state: 'rolled-back' });
+    expect(await useCaseWithStop(h).execute(rollbackRequest())).toMatchObject({ outcome: 'completed', state: 'rolled-back' });
     expect(h.spies.trainPauseSet).not.toHaveBeenCalled();
     expect((await h.trainPause.read()).status).toBe('paused');
   });
@@ -1472,7 +1485,7 @@ describe('ManageCutoverUseCase switch pause ownership', () => {
     expect(await savedPauseOwnership(h)).toBe(false);
 
     resetSpies(h);
-    expect(await h.useCase.execute(rollbackRequest())).toMatchObject({ outcome: 'completed', state: 'rolled-back' });
+    expect(await useCaseWithStop(h).execute(rollbackRequest())).toMatchObject({ outcome: 'completed', state: 'rolled-back' });
     expect(h.spies.trainPauseSet).not.toHaveBeenCalled();
     expect((await h.trainPause.read()).status).toBe('paused');
   });
@@ -1587,7 +1600,7 @@ describe('ManageCutoverUseCase retire', () => {
     const h = await harness({ seed: switchedRecord(1, false) });
     await h.trainPause.set({ paused: true, nowIso: SWITCHED_AT });
     resetSpies(h);
-    expect(await h.useCase.execute(retireRequest({ nowIso: AFTER_WINDOW_NOW }))).toMatchObject({
+    expect(await useCaseWithStop(h).execute(retireRequest({ nowIso: AFTER_WINDOW_NOW }))).toMatchObject({
       outcome: 'completed',
       state: 'retired',
       revision: 2,

@@ -247,14 +247,15 @@ describe('fleet-v2 cutover status and rollback', () => {
     expect(everything).not.toContain(stateDir);
   });
 
-  it('lifts the train pause only when the cutover set it', async () => {
+  it('refuses a rollback without the stop port and keeps a train pause the cutover did not set', async () => {
     const runtime = runtimeFor();
     await seedSwitched(runtime, false);
     const result = await run(runtime, ROLLBACK);
-    expect(result.code).toBe(0);
-    expect(result.json).toMatchObject({ outcome: 'completed', revision: 2 });
+    expect(result.code).toBe(1);
+    expect(result.json).toEqual({ outcome: 'refused', reason: 'shell-stop-not-bound' });
     expect(await runtime.execution.killallTrainPause.read()).toEqual({ status: 'paused' });
-    expect(JSON.parse(readFileSync(join(stateDir, 'daemon', 'paused.json'), 'utf8'))).toMatchObject({ paused: true });
+    // Refused before any write: the rollback has not paused the daemon either.
+    expect(existsSync(join(stateDir, 'daemon', 'paused.json'))).toBe(false);
   });
 
   it('refuses with exit 1 when nothing was switched', async () => {
