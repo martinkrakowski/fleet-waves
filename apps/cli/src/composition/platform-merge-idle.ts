@@ -1,6 +1,7 @@
 import {
   MERGE_KEY_ONE_WAY_ACTIONS,
   MERGE_SETTLE_MS,
+  isValidMergeKeySequence,
   mayHaveBeenSent,
   mergeQueueRepositoryDigest,
   mergeWriteMayStillLand,
@@ -46,8 +47,9 @@ function isForgeWriteKey(key: string): boolean {
 /** True while the write of one key may still take effect. `entries` are the entries of that key, in journal order. */
 function isOpenWrite(entries: readonly LaneRunJournalEntryRecord[], nowIso: string): boolean {
   const intent = entries.find((entry) => entry.kind === 'intent');
-  if (intent === undefined) {
-    return false;
+  // A damaged sequence cannot say what was sent: it counts like a journal that cannot be read.
+  if (intent === undefined || !isValidMergeKeySequence(entries)) {
+    return true;
   }
   // As in the journal, `ambiguous` and `uncertain` do not close a key.
   const final = entries.find(

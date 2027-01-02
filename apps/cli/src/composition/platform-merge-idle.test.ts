@@ -146,6 +146,9 @@ describe('createPlatformMergeIdle', () => {
       ['an open merge of a second pull request', [intent(mergePr), result(mergePr, 'completed'), intent(mergePr.replace('/42/', '/43/'))]],
       ['a write key with a malformed tail', [intent(`${mergePr}/x1`)]],
       ['a write key with a part too many', [intent(`${mergePr}/r1/r2`)]],
+      ['an ambiguous result without an intent', [result(mergePr, 'ambiguous')]],
+      ['a final result without an intent', [result(mergePr, 'completed')]],
+      ['a second intent after a final result', [intent(mergePr), result(mergePr, 'completed'), intent(mergePr)]],
       ['a journal that cannot be read', 'throw'],
     ];
     for (const [name, entries] of open) {
@@ -201,9 +204,9 @@ describe('createPlatformMergeIdle', () => {
   it('asks the journal for the merge keys of each repository', async () => {
     const prefixes: string[] = [];
     const openInB = [intent(mergeKey(DIGEST_B, 'merge-pr'))];
-    const answer = await createPlatformMergeIdle({
+    const ask = (...repos: readonly { readonly owner: string; readonly repo: string }[]) => createPlatformMergeIdle({
       shellFolderConfigured: true,
-      readMergePolicy: async () => policyOf(REPO_A, REPO_B),
+      readMergePolicy: async () => policyOf(...repos),
       readLease: async (scope) => lease(scope, END_ISO),
       listMergeEntries: async (prefix) => {
         prefixes.push(prefix);
@@ -211,8 +214,10 @@ describe('createPlatformMergeIdle', () => {
       },
       nowIso: () => new Date(END_MS + 60_000).toISOString(),
     });
+    expect(await ask(REPO_A, REPO_B)).toEqual({ status: 'busy' });
     expect(prefixes).toEqual([`merge/${DIGEST_A}/`, `merge/${DIGEST_B}/`]);
-    expect(answer).toEqual({ status: 'busy' });
+    // the repository with the open write first
+    expect(await ask(REPO_B, REPO_A)).toEqual({ status: 'busy' });
   });
 
   it('is unknown when a lease, the policy or a time cannot be read', async () => {
@@ -339,21 +344,18 @@ describe('createPlatformMergeIdle', () => {
       }),
     ).toEqual({ status: 'unknown' });
 
-    // two readable leases, one busy => busy
-    expect(
-      await createPlatformMergeIdle({
-        shellFolderConfigured: true,
-        readMergePolicy: async () => policyOf(REPO_A, REPO_B),
-        readLease: async (scope: string) => {
-          if (scope === SCOPE_A) {
-            return null;
-          }
-          return busyLease;
-        },
-        listMergeEntries: async () => [],
-        nowIso: () => END_ISO,
-      }),
-    ).toEqual({ status: 'busy' });
+    // two readable leases, one busy => busy, in both orders
+    for (const repos of [[REPO_A, REPO_B], [REPO_B, REPO_A]]) {
+      expect(
+        await createPlatformMergeIdle({
+          shellFolderConfigured: true,
+          readMergePolicy: async () => policyOf(...repos),
+          readLease: async (scope: string) => (scope === SCOPE_A ? null : busyLease),
+          listMergeEntries: async () => [],
+          nowIso: () => END_ISO,
+        }),
+      ).toEqual({ status: 'busy' });
+    }
   });
 
   it('is busy while one of two repositories is', async () => {
@@ -371,7 +373,8 @@ describe('createPlatformMergeIdle', () => {
         nowIso: () => END_ISO,
       });
 
-    // one free, other busy => busy
+    // one free, other busy => busy, in both orders
+    expect(await make(lease(SCOPE_A, END_ISO), null)).toEqual({ status: 'busy' });
     expect(await make(null, lease(SCOPE_B, END_ISO))).toEqual({ status: 'busy' });
     // both free => idle (the "asked again" outcome)
     expect(await make(null, null)).toEqual({ status: 'idle' });
