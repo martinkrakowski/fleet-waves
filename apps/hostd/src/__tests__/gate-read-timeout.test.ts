@@ -82,10 +82,14 @@ async function waitForGroupExit(pgid: number): Promise<boolean> {
   return !groupLive(pgid);
 }
 
+const ARGUMENTS_WAIT_MS = 10_000;
+/** For tests that call `argumentsShown`: longer than that wait plus the two exit waits of 5 s each. */
+const WAITING_TEST_MS = 30_000;
+
 /** Waits until the started program shows the job directory among its own arguments. */
 async function argumentsShown(pid: number, jobDir: string): Promise<void> {
   if (process.platform !== 'linux') return;
-  await vi.waitFor(() => expect(readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').includes(jobDir)), 10_000);
+  await vi.waitFor(() => expect(readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0')).toContain(jobDir), ARGUMENTS_WAIT_MS);
 }
 
 beforeAll(() => {
@@ -118,7 +122,7 @@ describe('gate.poll past the deadline', () => {
     } finally {
       killGroup(child);
     }
-  });
+  }, WAITING_TEST_MS);
 
   it('a job not yet past its deadline is not killed and reads RUNNING', async () => {
     const dir = makeJob(2, FUTURE);
@@ -134,7 +138,7 @@ describe('gate.poll past the deadline', () => {
     } finally {
       killGroup(child);
     }
-  });
+  }, WAITING_TEST_MS);
 
   it('a poll past the deadline with a malformed pid file returns internal and writes no marker', async () => {
     const dir = makeJob(3, PAST);
@@ -202,7 +206,7 @@ describe('gate.poll past the deadline', () => {
       spy.mockRestore();
       killGroup(child);
     }
-  });
+  }, WAITING_TEST_MS);
 
   it('a marker write failure other than EEXIST returns internal', async (ctx) => {
     if (process.getuid?.() === 0) ctx.skip();
@@ -401,7 +405,7 @@ describe('a job ended by a poll past its deadline', () => {
     } finally {
       killGroup(child);
     }
-  });
+  }, WAITING_TEST_MS);
 
   it('a poll just after the deadline marks a job whose supervisor is gone', async () => {
     const dir = makeJob(33, nowSeconds() - 3);
