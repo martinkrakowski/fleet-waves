@@ -8,9 +8,10 @@
  *
  * - every prior finding id WITHOUT an explicit resolved verdict is unresolved,
  *   and an `[unresolved] <findingId>` finding overrides a resolved verdict on it.
- *   A resolved verdict names the id exactly, followed by whitespace or the end; an
- *   id next to the word "unresolved" anywhere in a summary stays open, whatever the
- *   punctuation, formatting or case, so doubt leaves it open;
+ *   A resolved verdict names the id exactly, followed by whitespace or the end, with
+ *   at most one colon or full stop before that; an id next to the word "unresolved"
+ *   anywhere in a summary stays open, whatever the punctuation, formatting or case,
+ *   so doubt leaves it open;
  * - a returned blocking finding that so names a prior id as unresolved is that
  *   prior finding, so it blocks whatever file it cites;
  * - a returned blocking finding is in scope (blocking) when it is a blocker,
@@ -26,16 +27,21 @@ import { normalisedRepoPathOf } from './review-finding-scope.js';
 
 const RESOLVED_TAG = /^\s{0,3}\[resolved\]\s+/i;
 
-/** The known prior ids a summary resolves in the strict form: the tag, the id as listed, then whitespace or the end. */
+/**
+ * The known prior ids a summary resolves: the tag, the id as listed, then whitespace or the end. Reviewers also
+ * write "<id>: what changed" and "<id>."; that one mark is accepted only when no id fits without it, so a listed
+ * id that itself ends in a mark is never taken for the shorter one.
+ */
 function resolvedIdsIn(summary: unknown, knownIds: Iterable<string>): readonly string[] {
   const match = typeof summary === 'string' ? RESOLVED_TAG.exec(summary) : null;
   if (match === null) {
     return [];
   }
   const rest = match.input.slice(match[0].length);
-  return [...knownIds].filter(
-    (id) => id !== '' && rest.startsWith(id) && /^(?:\s|$)/.test(rest.slice(id.length, id.length + 1)),
-  );
+  const named = [...knownIds].filter((id) => id !== '' && rest.startsWith(id));
+  const endingIn = (end: RegExp) => named.filter((id) => end.test(rest.slice(id.length, id.length + 2)));
+  const exact = endingIn(/^(?:\s|$)/);
+  return exact.length > 0 ? exact : endingIn(/^[:.](?:\s|$)/);
 }
 
 /** The words of a text, lower case and space-separated, everything but letters and digits dropped. */
