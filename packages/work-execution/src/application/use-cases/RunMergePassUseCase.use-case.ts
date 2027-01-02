@@ -76,6 +76,7 @@ import {
   parkNotificationEvent,
   sameMergeEntryContent,
   type MergeNotificationEvent,
+  type MergeTransitionDecision,
 } from '../../domain/merge-pass-transitions.js';
 import {
   buildMergeKey,
@@ -105,7 +106,7 @@ export interface RunMergePassDependencies {
    * DT9a observer: it records nothing on the queue.
    */
   readonly queueWriter?: Pick<MergeQueueRepositoryPort, 'applyMergeTransition'>;
-  /** One notification per (event, id). Absent, no transition that needs one is written. */
+  /** One notification per (event, id), told after the record is written. Absent, nothing is told. */
   readonly notifier?: MergeNotificationPort;
   readonly forgeRead: ForgeMergeReadPort;
   readonly verification: MergeVerificationPort;
@@ -641,6 +642,7 @@ export class RunMergePassUseCase implements RunMergePassPort {
     this.mergeOpen = !orderMergeQueue(this.queueRecords, undefined, request.baseBranch).some(
       (record) => record.state === 'merging',
     );
+    await this.catchUpNotifications(request);
     for (const entry of live) {
       if (!callAllowed(this.deps.nowIso(), request.deadlineIso)) {
         return { outcome: 'budget-exhausted', reasonCode: null, entries };
@@ -1733,11 +1735,8 @@ export class RunMergePassUseCase implements RunMergePassPort {
   }
 
   /**
-   * Notify, then write, each behind the pass budget (D-DT9). A notification
-   * goes first under its (event, id) key: a crash after it replays the same
-   * decision, the key answers `duplicate`, and the write completes; a crash
-   * before it loses nothing. A notification that cannot be sent leaves the
-   * entry untouched for the next tick, so no transition goes unannounced.
+   * Write one transition, then tell it. The record never waits for its notification: one that fails
+   * stays due and is caught up at the start of the next live pass.
    */
   private async persist(
     request: RunMergePassRequest,
@@ -1758,50 +1757,76 @@ export class RunMergePassUseCase implements RunMergePassPort {
     // notification step is skipped and journalled as `would-notify`, so a
     // persisted shadow park never notifies anyone. Live mode notifies as
     // designed.
-    let effectiveNotify = notify;
-    if (effectiveNotify !== null && request.policy.shadow === true) {
-      await this.journalShadowOutcome(request, entry, 'would-notify', effectiveNotify.event);
-      effectiveNotify = null;
-    }
-    if (effectiveNotify !== null) {
-      const notifier = this.deps.notifier;
-      if (notifier === undefined) {
-        return { status: 'failed', reasonCode: 'notifier-unavailable' };
-      }
-      this.ensureBudget(request);
-      try {
-        const sent = await notifier.notifyMergeEvent({
-          event: effectiveNotify.event,
-          id: effectiveNotify.id,
-          key: mergeNotificationKey(effectiveNotify.event, effectiveNotify.id),
-          deadlineIso: request.deadlineIso,
-        });
-        const outcome: unknown = sent?.outcome;
-        if (outcome !== 'notified' && outcome !== 'duplicate' && outcome !== 'suppressed') {
-          return { status: 'failed', reasonCode: 'notify-failed' };
-        }
-      } catch {
-        return { status: 'failed', reasonCode: 'notify-failed' };
-      }
+    if (notify !== null && request.policy.shadow === true) {
+      await this.journalShadowOutcome(request, entry, 'would-notify', notify.event);
     }
     this.ensureBudget(request);
+    let written: MergeTransitionDecision;
     try {
-      const written = await writer.applyMergeTransition({
+      written = await writer.applyMergeTransition({
         entryId: entry.entryId,
         expectedRevision: entry.revision,
         next,
         successor,
         deadlineIso: request.deadlineIso,
       });
-      if (written.outcome === 'applied') {
-        return { status: 'written', record: written.record };
-      }
+    } catch {
+      return { status: 'failed', reasonCode: 'persist-failed' };
+    }
+    if (written.outcome !== 'applied') {
       return {
         status: 'failed',
         reasonCode: written.reason === 'revision-conflict' ? 'persist-conflict' : 'persist-refused',
       };
+    }
+    if (notify !== null && request.policy.shadow !== true) {
+      await this.tellAfterWrite(request, notify);
+    }
+    return { status: 'written', record: written.record };
+  }
+
+  /** The record is stored. Nothing here can change that, so every failure only leaves the notice due. */
+  private async tellAfterWrite(
+    request: RunMergePassRequest,
+    notify: { readonly event: MergeNotificationEvent; readonly id: string },
+  ): Promise<void> {
+    try {
+      if (callAllowed(this.deps.nowIso(), request.deadlineIso)) {
+        await this.deps.notifier?.notifyMergeEvent({
+          event: notify.event,
+          id: notify.id,
+          key: mergeNotificationKey(notify.event, notify.id),
+          deadlineIso: request.deadlineIso,
+        });
+      }
     } catch {
-      return { status: 'failed', reasonCode: 'persist-failed' };
+      // Still due; the next pass catches it up.
+    }
+  }
+
+  /**
+   * Tell what an earlier pass recorded and could not tell; without a live policy, close what a live pass
+   * had opened. While a halt or the train pause holds, nothing is called.
+   */
+  private async catchUpNotifications(request: RunMergePassRequest): Promise<void> {
+    try {
+      const notifier = this.deps.notifier;
+      if (
+        notifier?.catchUpMergeNotifications === undefined ||
+        (await isRequiredPassHalted(this.deps.halt, this.deps.isProxy)) ||
+        (await isKillallHalted(this.deps.killallHalt, this.deps.isProxy)) ||
+        (await isKillallTrainPaused(this.deps.killallTrainPause, this.deps.isProxy))
+      ) {
+        return;
+      }
+      await notifier.catchUpMergeNotifications({
+        repository: request.repository,
+        repoDigest: request.repoDigest,
+        deadlineIso: request.deadlineIso,
+        live: request.policy.shadow === false,
+      });
+    } catch {
+      // Still due; the next pass asks again.
     }
   }
 

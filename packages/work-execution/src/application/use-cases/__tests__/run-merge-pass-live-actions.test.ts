@@ -188,7 +188,7 @@ function rig(options: RigOptions = {}) {
     adoption: options.adoptionAnswer ?? ((_query: AdoptionQuery): unknown => ({ status: 'missing' })),
     beforeGrant: null as null | (() => void | Promise<void>),
     beforeForge: null as null | (() => void | Promise<void>),
-    notifyFails: false,
+    parkFails: false,
   };
   const adoptionGuard: AdoptionsGuard = {
     store: {
@@ -266,7 +266,12 @@ function rig(options: RigOptions = {}) {
       },
       ...(options.liveActions ?? {}),
     });
-  const writer = options.queueWriter === false ? undefined : queue;
+  const writer: Pick<MergeQueueRepositoryAdapter, 'applyMergeTransition'> | undefined = options.queueWriter === false ? undefined : {
+    async applyMergeTransition(command) {
+      if (a.parkFails && command.next.state === 'parked') throw new Error('store failed');
+      return queue.applyMergeTransition(command);
+    },
+  };
   const useCase = new RunMergePassUseCase({
     isProxy,
     queue: {
@@ -278,7 +283,6 @@ function rig(options: RigOptions = {}) {
     queueWriter: writer,
     notifier: {
       async notifyMergeEvent() {
-        if (a.notifyFails) return { outcome: 'unavailable', reason: 'test' };
         notifications.calls += 1;
         return { outcome: 'notified' };
       },
@@ -576,16 +580,16 @@ describe('RunMergePassUseCase live actions', () => {
     const r = rig();
     const entry = await r.enqueue({ pullRequest: 1, ready: true });
     r.a.forge = () => ({ outcome: 'refused', refusalKind: 'protection', reason: 'rule' });
-    r.a.notifyFails = true;
+    r.a.parkFails = true;
 
-    expect((await r.pass()).entries[0]).toMatchObject({ decision: 'no-action', reasonCode: 'notify-failed' });
+    expect((await r.pass()).entries[0]).toMatchObject({ decision: 'no-action', reasonCode: 'persist-failed' });
     expect(await r.stored(entry.entryId)).toMatchObject({ state: 'ready' });
     expect(r.notifications.calls).toBe(0);
     expect((await r.pass()).entries[0]).toMatchObject({ decision: 'no-action', reasonCode: 'retry-backoff' });
     expect(r.writes).toHaveLength(1);
 
     r.clock.ms += 6 * 60_000;
-    r.a.notifyFails = false;
+    r.a.parkFails = false;
     r.a.forge = (request) => ({ outcome: 'executed', headSha: request.expectedHeadSha });
     expect((await r.pass()).entries[0]).toMatchObject({ decision: 'recorded', reasonCode: 'merge-pr', journalKey: keyOf(1, HEAD, 1) });
     expect(r.writes).toHaveLength(2);
