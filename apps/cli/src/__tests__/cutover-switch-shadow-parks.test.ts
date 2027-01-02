@@ -68,6 +68,14 @@ function installation(root: string, policy?: unknown): FleetInstallation {
     schemaVersion: 2,
     forge: { mode: 'none' },
     ...(policy === undefined ? {} : { policy }),
+    daemon: {
+      nodePath: '/srv/fleet/node/bin/node',
+      cliPath: '/srv/fleet/cli/fleet-v2.mjs',
+      stateDir: '/srv/fleet/state',
+      unitDir: '/srv/fleet/units',
+      installationFile: '/srv/fleet/fleet.json',
+      shadow: { legacyStateDir: path.join(root, 'legacy') },
+    },
     hosts: {
       [HOST]: {
         transport: 'local',
@@ -107,6 +115,7 @@ async function fixture(options: { readonly policy?: unknown } = {}): Promise<Fix
   await fs.mkdir(stateDir, { recursive: true });
   await fs.mkdir(clonePath, { recursive: true });
   await fs.mkdir(worktreeRoot, { recursive: true });
+  await fs.mkdir(path.join(root, 'legacy'), { recursive: true });
   await git(clonePath, 'init', '--quiet', '-b', 'main');
   await fs.writeFile(path.join(clonePath, 'README.md'), 'fixture\n');
   await git(clonePath, 'add', 'README.md');
@@ -237,6 +246,19 @@ async function runSwitch(
   return { code, result: JSON.parse(stdout) as ManageCutoverResult, stdout, stderr: io.err.join('') };
 }
 
+/** Plays the shell train: the first switch writes the mark, its answer lets the same switch complete. */
+async function runSwitchWithShell(
+  fx: Fixture,
+  ...extra: readonly string[]
+): Promise<Awaited<ReturnType<typeof runSwitch>>> {
+  const first = await runSwitch(fx.runtime, ...extra);
+  expect(first.code).toBe(1);
+  expect(first.result).toMatchObject({ outcome: 'refused', reason: 'shell-not-stopped' });
+  const legacy = path.join(fx.root, 'legacy');
+  await fs.copyFile(path.join(legacy, 'merge-owner'), path.join(legacy, 'merge-owner.ack'));
+  return runSwitch(fx.runtime, ...extra);
+}
+
 async function listFileBytes(root: string): Promise<Map<string, string>> {
   const entries = new Map<string, string>();
   const walk = async (dir: string): Promise<void> => {
@@ -348,12 +370,12 @@ describe('cutover switch shadow parks through the CLI (SW2b3)', () => {
     const fx = await fixture({ policy: SHADOW_POLICY });
     await seedPassingPreflight(fx);
     const parked = await seedParkedEntry(fx, 'shadow-owner', 'shadow-repo', 7, { notBeforeIso: NOW, attempt: 2 });
-    const { code, result } = await runSwitch(fx.runtime);
+    const { code, result } = await runSwitchWithShell(fx);
     expect(result).toMatchObject({
       outcome: 'completed',
       move: 'switch',
       state: 'switched',
-      releasedParks: 1,
+      releasedParks: 0,
       vetoHoldParks: 0,
     });
     expect(code).toBe(0);

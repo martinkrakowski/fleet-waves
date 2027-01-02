@@ -66,6 +66,14 @@ function installation(root: string, policy?: unknown, homedHost?: string): Fleet
     schemaVersion: 2,
     forge: { mode: 'none' },
     ...(policy === undefined ? {} : { policy }),
+    daemon: {
+      nodePath: '/srv/fleet/node/bin/node',
+      cliPath: '/srv/fleet/cli/fleet-v2.mjs',
+      stateDir: '/srv/fleet/state',
+      unitDir: '/srv/fleet/units',
+      installationFile: '/srv/fleet/fleet.json',
+      shadow: { legacyStateDir: path.join(root, 'legacy') },
+    },
     hosts: {
       [HOST]: {
         transport: 'local',
@@ -126,6 +134,7 @@ async function fixture(options: FixtureOptions = {}): Promise<Fixture> {
   await fs.mkdir(stateDir, { recursive: true });
   await fs.mkdir(clonePath, { recursive: true });
   await fs.mkdir(worktreeRoot, { recursive: true });
+  await fs.mkdir(path.join(root, 'legacy'), { recursive: true });
   await git(clonePath, 'init', '--quiet', '-b', 'main');
   await fs.writeFile(path.join(clonePath, 'README.md'), 'fixture\n');
   await git(clonePath, 'add', 'README.md');
@@ -280,6 +289,19 @@ async function runSwitch(
   return { code, result: JSON.parse(stdout) as ManageCutoverResult, stdout, stderr: io.err.join('') };
 }
 
+/** Plays the shell train: the first switch writes the mark, its answer lets the same switch complete. */
+async function runSwitchWithShell(
+  fx: Fixture,
+  ...extra: readonly string[]
+): Promise<Awaited<ReturnType<typeof runSwitch>>> {
+  const first = await runSwitch(fx.runtime, ...extra);
+  expect(first.code).toBe(1);
+  expect(first.result).toMatchObject({ outcome: 'refused', reason: 'shell-not-stopped' });
+  const legacy = path.join(fx.root, 'legacy');
+  await fs.copyFile(path.join(legacy, 'merge-owner'), path.join(legacy, 'merge-owner.ack'));
+  return runSwitch(fx.runtime, ...extra);
+}
+
 /**
  * Every entry under `dir` (recursive, directories included) mapped to a text
  * snapshot: the no-write invariant notices a created or rewritten file, a
@@ -407,7 +429,7 @@ describe('cutover switch with countUnrecordedLanes wired (CO30c)', () => {
     await seedProvenLane(fx, RUN_ID);
     await seedShadowLedger(fx.stateDir);
     await fx.runtime.daemon.pause.write(true, NOW);
-    const { code, result } = await runSwitch(fx.runtime);
+    const { code, result } = await runSwitchWithShell(fx);
     expect(result).toMatchObject({ outcome: 'completed', move: 'switch', state: 'switched', revision: 1 });
     expect(result).toMatchObject({ releasedParks: 0, vetoHoldParks: 0 });
     expect(code).toBe(0);
@@ -479,7 +501,7 @@ describe('cutover switch with countUnrecordedLanes wired (CO30c)', () => {
     await seedProvenLane(fx, RUN_ID);
     await seedShadowLedger(fx.stateDir);
     await fx.runtime.daemon.pause.write(true, NOW);
-    const { result } = await runSwitch(fx.runtime);
+    const { result } = same ? await runSwitchWithShell(fx) : await runSwitch(fx.runtime);
     expect(result).toMatchObject(expected);
   });
 
@@ -528,7 +550,7 @@ describe('cutover switch with countUnrecordedLanes wired (CO30c)', () => {
     await seedProvenLane(fx, RUN_ID);
     await seedShadowLedger(fx.stateDir);
     await fx.runtime.daemon.pause.write(true, NOW);
-    const { code, result } = await runSwitch(fx.runtime);
+    const { code, result } = await runSwitchWithShell(fx);
     expect(result).toMatchObject({ outcome: 'completed', move: 'switch', state: 'switched' });
     expect(result).toMatchObject({ releasedParks: 0, vetoHoldParks: 0 });
     expect(code).toBe(0);
@@ -613,7 +635,7 @@ describe('cutover switch with countUnrecordedLanes wired (CO30c)', () => {
     expect(listed.hosts[0].riskFlags).not.toContainEqual({ code: 'unknown-runner-state', count: expect.anything() });
     await seedShadowLedger(fx.stateDir);
     await fx.runtime.daemon.pause.write(true, NOW);
-    const { code, result } = await runSwitch(fx.runtime);
+    const { code, result } = await runSwitchWithShell(fx);
     expect(result).toMatchObject({ outcome: 'completed', move: 'switch', state: 'switched' });
     expect(result).toMatchObject({ releasedParks: 0, vetoHoldParks: 0 });
     expect(code).toBe(0);
@@ -841,7 +863,7 @@ describe('cutover switch with countUnrecordedLanes wired (CO30c)', () => {
     await seedProvenLane(fx, RUN_ID);
     await seedShadowLedger(fx.stateDir);
     await fx.runtime.daemon.pause.write(true, NOW);
-    const { code, result } = await runSwitch(fx.runtime);
+    const { code, result } = await runSwitchWithShell(fx);
     expect(result).toMatchObject({ outcome: 'completed', move: 'switch', state: 'switched' });
     expect(result).toMatchObject({ releasedParks: 0, vetoHoldParks: 0 });
     expect(code).toBe(0);
@@ -866,7 +888,7 @@ describe('cutover switch with countUnrecordedLanes wired (CO30c)', () => {
     await seedShadowLedger(fx.stateDir);
     await expect(fs.stat(path.join(fx.stateDir, 'conductor-driver-lease.json'))).rejects.toThrow();
     await fx.runtime.daemon.pause.write(true, NOW);
-    const { code, result } = await runSwitch(fx.runtime);
+    const { code, result } = await runSwitchWithShell(fx);
     expect(result).toMatchObject({ outcome: 'completed', move: 'switch', state: 'switched' });
     expect(result).toMatchObject({ releasedParks: 0, vetoHoldParks: 0 });
     expect(code).toBe(0);
@@ -968,7 +990,7 @@ describe('cutover switch merge-policy wiring (SW2b3)', () => {
   it('completes with a configured merge policy that names no shadow repository', async () => {
     const fx = await fixture({ worktrees: [RUN_ID], policy: LIVE_ONLY_POLICY });
     await seedPassingPreflight(fx);
-    const { code, result } = await runSwitch(fx.runtime);
+    const { code, result } = await runSwitchWithShell(fx);
     expect(result).toMatchObject({
       outcome: 'completed',
       move: 'switch',
@@ -984,7 +1006,7 @@ describe('cutover switch merge-policy wiring (SW2b3)', () => {
     await seedPassingPreflight(fx);
     const vetoed = await seedParkedEntry(fx, 'shadow-owner', 'shadow-repo', 1, { reason: 'veto-hold' });
     const live = await seedParkedEntry(fx, 'live-owner', 'live-repo', 2, { notBeforeIso: NOW, attempt: 2 });
-    const { code, result } = await runSwitch(fx.runtime);
+    const { code, result } = await runSwitchWithShell(fx);
     expect(result).toMatchObject({
       outcome: 'completed',
       move: 'switch',
