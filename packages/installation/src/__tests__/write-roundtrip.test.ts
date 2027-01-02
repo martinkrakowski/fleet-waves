@@ -1,7 +1,12 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 
 import { AGY_SECURITY_TEXT_VERSION } from '../agy-security.js';
 import { ALERTS_POLICY_KEYS } from '../alerts-policy.js';
+import { conductorRevision } from '../conductor-revision.js';
 import {
   AGY_ACKNOWLEDGEMENT_KEYS,
   AGY_GUARD_KEYS,
@@ -63,9 +68,14 @@ import {
   V2_VERIFICATION_KEYS,
   WAVES_KEYS,
 } from '../keys.js';
+import { loadInstallation } from '../load.js';
 import { parseInstallation } from '../parse.js';
 import { deriveInstallationModel } from '../model.js';
-import { resolveMergePolicy } from '../policy.js';
+import {
+  DEFAULT_CONDUCTOR_POLICY,
+  resolveConductorPolicy,
+  resolveMergePolicy,
+} from '../policy.js';
 import { isFleetInstallationV2, writeInstallationV2 } from '../write.js';
 import type { FleetInstallationV2, HostSection, PolicySection } from '../types.js';
 
@@ -256,6 +266,7 @@ const fullV2File = {
       reviewSeatUnavailableWindowMinutes: 90,
       codeReviewBesideBriefCheck: true,
       convergingReviews: true,
+      testsOnlyFixRound: true,
       premergeMode: 'auto-attest',
       ciFixRounds: 1,
       slowSuites: 'ci',
@@ -1404,5 +1415,144 @@ describe('optional root stateDir', () => {
     const model = deriveInstallationModel(result.installation);
     expect(model.model).not.toHaveProperty('stateDir');
     expect(model.model.daemon?.stateDir).toBe('/var/lib/fleet');
+  });
+});
+
+describe('policy.conductor.testsOnlyFixRound', () => {
+  const conductorFile = (testsOnlyFixRound: unknown): unknown => ({
+    ...minimalV2File,
+    policy: { conductor: { enabled: true, testsOnlyFixRound } },
+  });
+
+  it('keeps the value as written', () => {
+    for (const testsOnlyFixRound of [true, false]) {
+      const result = parseInstallation(conductorFile(testsOnlyFixRound));
+      expect(result.ok).toBe(true);
+      if (!result.ok) {
+        throw new Error('the fixture must parse');
+      }
+      expect(result.installation.policy?.conductor).toStrictEqual({
+        enabled: true,
+        testsOnlyFixRound,
+      });
+    }
+  });
+
+  it('stays absent when it is absent', () => {
+    const result = parseInstallation({
+      ...minimalV2File,
+      policy: { conductor: { enabled: true } },
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      throw new Error('the fixture must parse');
+    }
+    expect(Object.hasOwn(result.installation.policy?.conductor ?? {}, 'testsOnlyFixRound')).toBe(
+      false,
+    );
+  });
+
+  it('refuses every value that is no boolean', () => {
+    const named = 'policy.conductor.testsOnlyFixRound: must be a boolean';
+    const fileText = (conductor: unknown): string =>
+      JSON.stringify({ ...minimalV2File, policy: { conductor } });
+    const valueCases: ReadonlyArray<readonly [string, unknown]> = [
+      ['a string', 'true'],
+      ['a number', 1],
+      ['null', null],
+      ['an empty array', []],
+      ['an array with a boolean', [true]],
+      ['an empty object', {}],
+      ['an array-like object', { 0: true, length: 1 }],
+    ];
+    const cases: ReadonlyArray<{
+      name: string;
+      text: string;
+      expected: (file: string) => readonly string[];
+    }> = [
+      ...valueCases.map(([name, testsOnlyFixRound]) => ({
+        name: `a non-boolean field: ${name}`,
+        text: fileText({ enabled: true, testsOnlyFixRound }),
+        expected: () => [named],
+      })),
+      {
+        name: 'unparsable text',
+        text: '{ not json',
+        expected: (file) => [`${file}: invalid JSON`],
+      },
+      {
+        name: 'empty text',
+        text: '',
+        expected: (file) => [`${file}: invalid JSON`],
+      },
+      {
+        name: 'text above the 1 MiB bound',
+        text: `${fileText({ enabled: true, testsOnlyFixRound: true })}${' '.repeat(1024 * 1024)}`,
+        expected: (file) => [`${file}: unreadable`],
+      },
+      // An unexpected or reserved key beside a non-boolean value must be refused
+      // both for the unknown key and with the named field error.
+      ...['testsOnlyFixRoundExtra', '__proto__', 'constructor', 'prototype'].map((key) => ({
+        name: `an unexpected or reserved key: ${key}`,
+        text: fileText(JSON.parse(`{"enabled":true,"testsOnlyFixRound":1,"${key}":true}`)),
+        expected: () => ['policy.conductor: unknown key', named],
+      })),
+    ];
+
+    const directory = mkdtempSync(join(tmpdir(), 'tests-only-fix-round-'));
+    try {
+      let index = 0;
+      for (const { name, text, expected } of cases) {
+        const file = join(directory, `fleet-${index++}.json`);
+        writeFileSync(file, text, 'utf8');
+        const result = loadInstallation({ file, env: {} });
+        expect(result.status, name).toBe('invalid');
+        if (result.status !== 'invalid') {
+          throw new Error('the text must be refused');
+        }
+        expect(result.errors, name).toEqual(expected(file));
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('off and absent are the same as today', () => {
+    const resolved = (block: object) =>
+      resolveConductorPolicy({ conductor: { enabled: true, ...block } } as never);
+    expect(DEFAULT_CONDUCTOR_POLICY.testsOnlyFixRound).toBeUndefined();
+    expect(resolved({}).testsOnlyFixRound).toBeUndefined();
+    expect(resolved({})).toEqual({ ...DEFAULT_CONDUCTOR_POLICY, enabled: true });
+    expect(resolved({ testsOnlyFixRound: false })).toEqual({
+      ...DEFAULT_CONDUCTOR_POLICY,
+      enabled: true,
+    });
+    expect(conductorRevision(resolved({ testsOnlyFixRound: false }))).toBe(
+      conductorRevision(resolved({})),
+    );
+  });
+
+  it('on gives another revision', () => {
+    const resolved = (block: object) =>
+      resolveConductorPolicy({ conductor: { enabled: true, ...block } } as never);
+    expect(resolved({ testsOnlyFixRound: true })).toEqual({
+      ...DEFAULT_CONDUCTOR_POLICY,
+      enabled: true,
+      testsOnlyFixRound: true,
+    });
+    expect(conductorRevision(resolved({ testsOnlyFixRound: true }))).not.toBe(
+      conductorRevision(resolved({})),
+    );
+  });
+
+  it('a wrong value that passed the parser gives the default policy', () => {
+    for (const testsOnlyFixRound of ['true', 1, null, undefined, [], [true], {}, {
+      0: true,
+      length: 1,
+    }]) {
+      expect(
+        resolveConductorPolicy({ conductor: { enabled: true, testsOnlyFixRound } } as never),
+      ).toEqual(DEFAULT_CONDUCTOR_POLICY);
+    }
   });
 });
