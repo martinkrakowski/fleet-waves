@@ -299,6 +299,32 @@ describe('createEvidenceLandingRows', () => {
     ]);
   });
 
+  it('a red head whose details cannot be read is a definitive park with the setting off', async () => {
+    const { port } = binding([record(5)], makeRuntime({ ci: 'failed', details: null, attestAllowOldQualityFindings: false }));
+    const result = await port.read(REQUEST);
+    expect(result.outcome === 'found' && result.rows.at(-1)).toMatchObject({ verdict: 'park', reason: 'other' });
+  });
+
+  it('waits for the checks of a head no longer than its own deadline', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      // The reads before the checks take eight of the last ten seconds.
+      const now = vi.fn(() => '2030-01-01T00:59:58.000Z').mockReturnValueOnce('2030-01-01T00:59:50.000Z');
+      const runtime = makeRuntime();
+      Object.assign(runtime.conductor.ciState, { readHeadCiState: () => new Promise(() => undefined) });
+      const { port } = binding([record(5)], runtime, evidenceDeps({ now }));
+      const answers: unknown[] = [];
+      const read = port.read(REQUEST).then((answer) => answers.push(answer));
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(answers).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      await read;
+      expect(answers).toEqual([{ outcome: 'unavailable', reason: 'carry-evidence-unavailable' }]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('a past deadline is unavailable', async () => {
     const { port } = binding([record(101)], makeRuntime(), evidenceDeps({ now: () => '2030-01-01T02:00:00.000Z' }));
     expect(await port.read(REQUEST)).toEqual({ outcome: 'unavailable', reason: 'deadline-exceeded' });
