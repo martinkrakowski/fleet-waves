@@ -1112,18 +1112,43 @@ describe('review round 2: an oversized 2xx never exports', () => {
 });
 
 describe('review round 2: the deadline bounds the in-flight request', () => {
-  // The receiver would answer after RECEIVER_DELAY_MS; the deadline falls DEADLINE_MS after the start. The
-  // proof is that the call ends as a timeout, before that answer: the margin between the two is wide (9 s), so
-  // a slow host cannot reorder them, and no assertion bounds the wall time of the call itself.
+  // The receiver would answer after RECEIVER_DELAY_MS; the deadline falls DEADLINE_MS after the start, and its timer
+  // is let pass as soon as the receiver holds the request, so a slow host cannot reorder the two. The proof is that
+  // the call ends as a timeout, before that answer.
   // The request's own timeout is longer than the receiver's delay, so only the deadline can end the call as a
   // timeout: without it the receiver would answer and the outcome would not be a timeout.
-  const DEADLINE_MS = 1_000;
+  const DEADLINE_MS = 20_000;
   const RECEIVER_DELAY_MS = 30_000;
-  // The close must reach the receiver within this long of the start: far above the 1 s deadline (a slow host is
-  // not asked to be quick) and far below the 30 s answer (a connection that was left open and closed at the end
+  // The close must reach the receiver within this long of the start: far above the time of one local request (a slow
+  // host is not asked to be quick) and far below the 30 s answer (a connection that was left open and closed at the end
   // of the receiver's delay, or never, fails).
   const CLOSE_BOUND_MS = 10_000;
   const REQUEST_TIMEOUT_MS = 60_000;
+
+  /** Lets the time limit of a request pass once the receiver holds the request; answers the limits asked for. */
+  function passLimitOnceRequested(): readonly number[] {
+    const limits: number[] = [];
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+      limits.push(ms);
+      const controller = new AbortController();
+      const poll = setInterval(() => {
+        if (serverRequests.length === 0) return;
+        clearInterval(poll);
+        controller.abort(new DOMException('The operation timed out.', 'TimeoutError'));
+      }, 10);
+      return controller.signal;
+    });
+    return limits;
+  }
+  /** The one limit asked for is the time that was left until the deadline at some moment of the call. */
+  function expectDeadlineLimit(limits: readonly number[], started: number): void {
+    expect(limits).toHaveLength(1);
+    expect(limits[0]).toBeGreaterThanOrEqual(started + DEADLINE_MS - Date.now());
+    expect(limits[0]).toBeLessThanOrEqual(DEADLINE_MS);
+  }
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
 
   /** Waits (bounded) until the receiver saw the client close the connection, and requires it within CLOSE_BOUND_MS of the start. */
   async function expectClientClosedBeforeAnswer(started: number): Promise<void> {
@@ -1143,7 +1168,9 @@ describe('review round 2: the deadline bounds the in-flight request', () => {
       timeoutMs: REQUEST_TIMEOUT_MS,
       deadlineMs: () => started + DEADLINE_MS,
     });
+    const limits = passLimitOnceRequested();
     const outcome = await post(new Uint8Array([1]));
+    expectDeadlineLimit(limits, started);
     expect(Date.now() - started).toBeLessThan(RECEIVER_DELAY_MS);
     expect(outcome).toEqual({ kind: 'timeout' });
     // Aborted, not merely reported: the receiver saw the connection close before it answered.
@@ -1178,7 +1205,9 @@ describe('review round 2: the deadline bounds the in-flight request', () => {
     const adapter = (built as { ok: true; adapter: OtlpHttpRunTelemetryAdapter }).adapter;
     const span = makeSpan();
     const started = Date.now();
+    const limits = passLimitOnceRequested();
     const result = await adapter.send([span], { atMs: started + DEADLINE_MS });
+    expectDeadlineLimit(limits, started);
     expect(Date.now() - started).toBeLessThan(RECEIVER_DELAY_MS);
     expect(result.errorKind).toBe('timeout');
     expect(spanDispositionText(result.dispositions[0].disposition)).toBe('pending');
