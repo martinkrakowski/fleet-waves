@@ -4095,9 +4095,17 @@ export async function parkOnProductChange(
   if (frozen === null || head12Of(head) === frozen) {
     return null;
   }
-  // Without the record of the marked head its product files cannot be compared, so the run parks.
-  const marked = gathered.attemptRecords.find((attempt) => head12Of(attempt?.artifacts?.headCommit ?? null) === frozen);
-  if (marked?.artifacts && (await onlyTestsChanged(ctx, latest, marked.artifacts.headCommit, head))) {
+  // Only the round's own change is frozen: its work starts at the marked head and keeps the base. A head after the
+  // round's own, or the same commits replayed onto a newer base, is not its change. A missing record leaves that unknown.
+  const earlier = [...gathered.attemptRecords].reverse().find(
+    (attempt) => attempt === null || (isArtifactBearing(attempt) && attempt.artifacts.headCommit !== head),
+  );
+  if (
+    earlier?.artifacts &&
+    (head12Of(earlier.artifacts.headCommit) !== frozen ||
+      earlier.baseCommit !== latest.baseCommit ||
+      (await onlyTestsChanged(ctx, latest, earlier.artifacts.headCommit, head)))
+  ) {
     return null;
   }
   return performPark(ctx, record, 'blocker-after-round-2', null, 'collecting', request);

@@ -237,6 +237,15 @@ async function makeRun(options: RunOptions = {}) {
       });
       await run.enter('collecting');
     },
+    /** A later head without a worker session, as a base update at the acceptance saves it: collected on `base`. */
+    replay: async (head: string, base: string) => {
+      const record = (await runRepo.get(RUN_ID))!;
+      const id = `attempt-${record.attemptIds.length + 1}`;
+      await attemptRepo.saveAttempt(attemptOf(id, head, { kind: 'fix', fixNumber: 2, priorAttemptId: record.attemptIds.at(-1)!, baseCommit: sha(base), sessionId: null }));
+      await runRepo.save({ ...record, attemptIds: [...record.attemptIds, id], revision: record.revision + 1 }, { holderId: 'driver', fence: 1, nowIso: NOW });
+      await run.step('prepare', null, 2, 'prepared', { mintedId: id, ordinal: record.attemptIds.length + 1 });
+      await run.enter('collecting');
+    },
     /** An operator resumes the parked run where it parked. */
     resume: async (state: LaneRunStateValue) => {
       const parked = (await runRepo.get(RUN_ID))!;
@@ -449,11 +458,13 @@ describe('the tests-only correction round', () => {
     const nits = ['n1', 'n2'].map((findingId) => finding('src/a.ts', { findingId, severity: 'nit' }));
     const both = ['src/a.test.ts', 'src/a.ts'];
     const endings = [
-      { changed: null, findings: [major], codeReview: false, result: ENTERED },
-      { changed: ['src/a.test.ts'], findings: [major], codeReview: true, result: ENTERED },
-      { changed: ['src/a.test.ts'], findings: [major, minor], codeReview: true, result: ENTERED },
-      { changed: both, findings: [major], codeReview: true, result: PARKED },
-      { changed: both, findings: [major, finding('src/a.test.ts', { findingId: 'f2' }), ...nits], codeReview: true, result: PARKED },
+      { changed: null, findings: [major], result: ENTERED },
+      { changed: ['src/a.test.ts'], findings: [major], result: ENTERED },
+      { changed: ['src/a.test.ts'], findings: [major, minor], result: ENTERED },
+      // The same with nits on a product file: only serious findings count.
+      { changed: ['src/a.test.ts'], findings: [major, ...nits], result: ENTERED },
+      { changed: both, findings: [major], result: PARKED },
+      { changed: both, findings: [major, finding('src/a.test.ts', { findingId: 'f2' }), ...nits], result: PARKED },
     ];
     const results = [];
     for (const ending of endings) {
@@ -553,6 +564,28 @@ describe('the tests-only correction round', () => {
     expect(run.calls.filter((call) => /^(gate|brief-check|code-review) /.test(call))).toEqual(['gate d', 'brief-check d', 'code-review d']);
   });
 
+  /** The new head goes on to its gate, also when the pass that lets it through is stopped and run again. */
+  async function expectGated(run: Run, label: string): Promise<void> {
+    const append = run.deps.runJournal.append.bind(run.deps.runJournal);
+    run.deps.runJournal.append = async () => Promise.reject(new Error('stopped'));
+    await expect(run.advance(), label).rejects.toThrow('stopped');
+    run.deps.runJournal.append = append;
+    expect(await run.advance(), label).toEqual({ outcome: 'entered', state: 'gating' });
+  }
+
+  it.each([
+    // The head of the round (`c`: it committed nothing), and the base of the head that follows it.
+    ['a base update after a committed round', 'd', '1'],
+    ['a base update after a round without a commit', 'c', '1'],
+    ['another head on the same base after a committed round', 'd', '0'],
+  ])('only what the extra round changed is frozen: %s', async (label, head, base) => {
+    const product = ['src/a.test.ts', 'src/from-main.ts'];
+    const run = await extraRound(head, { diffs: { 'c>e': product, 'd>e': product, '1>e': product } });
+    await run.step('accept', head, 2, 'accepted');
+    await run.replay('e', base);
+    await expectGated(run, label);
+  });
+
   /** CI fails on quality checks at `head`, and the CI-fix round is prepared. */
   async function ciFixRound(run: Run): Promise<void> {
     await run.enter('watching-ci');
@@ -568,7 +601,7 @@ describe('the tests-only correction round', () => {
       await ciFixRound(run);
       expect(firstLineOf(run.briefs[1]), head).toBe(headerLine(head));
       await run.collect('e');
-      expect(await run.advance(), head).toEqual({ outcome: 'entered', state: 'gating' });
+      await expectGated(run, head);
     }
   });
 
