@@ -176,6 +176,8 @@ export class ConductorWatchLogs {
   private stopped = false;
   private readonly steps = new WatchLogSteps();
   private readonly removals = new WatchLogRemovals();
+  /** The runs already read for a list that ran out of time; the next step reads only the others. */
+  private readonly answered = new Map<string, SyncWatchLogsRun | 'not-running'>();
   constructor(dependencies: ConductorWatchLogsDependencies) {
     this.runtime = dependencies.runtime;
     this.sync = dependencies.sync;
@@ -253,8 +255,9 @@ export class ConductorWatchLogs {
    * empty pass calls it, because a run with an open port call is only forgotten
    * by a call made after that one settled.
    *
-   * Reading the list has a deadline. A list that is late is dropped and counted,
-   * its copy never starts, and the next pass starts a new step. A run that cannot
+   * Reading the list has a deadline. A list that is late is counted and its copy
+   * does not start; the next pass starts a new step that reads only the runs
+   * without an answer, so a slow store delays the copy and never stops it. A run that cannot
    * be read skips the step, so its position is not forgotten; after three skipped
    * steps in a row it is left out and the others are copied.
    */
@@ -267,6 +270,8 @@ export class ConductorWatchLogs {
       this.extraErrors += read.failed;
       result = { ...result, missing: read.missing };
       if (!this.steps.commit(read.missing + read.failed)) return;
+      // These runs are copied now: the next list is read anew. A skipped step keeps its answers.
+      this.answered.clear();
       const synced = await this.sync.syncWatchLogs({ runs: this.turn(read.runs) });
       result = { ...synced, missing: safeCounter(synced.missing) + read.missing };
     } catch (error) {
@@ -282,15 +287,23 @@ export class ConductorWatchLogs {
     const runs: SyncWatchLogsRun[] = [];
     let missing = 0;
     let failed = 0;
+    this.forgetAbsent(runIds);
     for (const runId of runIds) {
-      const run = await this.readRun(runId, step);
+      const run = this.answered.get(runId) ?? (await this.readRun(runId, step));
       if (!this.steps.isCurrent(step)) break;
+      if (run !== 'missing' && run !== 'failed') this.answered.set(runId, run);
       if (run === 'missing') missing += 1;
       else if (run === 'failed') failed += 1;
       else if (run !== 'not-running') runs.push(run);
       if (missing + failed > 0 && !this.steps.leavesOut) break;
     }
     return { runs, missing, failed };
+  }
+
+  private forgetAbsent(runIds: readonly string[]): void {
+    for (const runId of this.answered.keys()) {
+      if (!runIds.includes(runId)) this.answered.delete(runId);
+    }
   }
   private async readRun(runId: string, step: number): Promise<ReadRunResult> {
     if (this.steps.isReading(runId)) return 'missing';

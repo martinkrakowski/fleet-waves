@@ -1001,6 +1001,61 @@ describe('conductor watch logs over several passes', () => {
     for (const row of expected) expect(await pass([X, Y], 60_000)).toEqual(row);
     expect(get.mock.calls.filter(([runId]) => runId === X)).toHaveLength(5);
   });
+  /** A store that needs so many milliseconds for each run. */
+  const slowStore = (ms: number) => (runId: string) => new Promise<LaneRunRecord | null>((resolve) => {
+    setTimeout(() => resolve(runRecord(runId)), ms);
+  });
+  /** The time between two passes, in which an open read ends. */
+  const betweenPasses = () => vi.advanceTimersByTimeAsync(3_000);
+  it('copies every run when the list takes longer than one step, reading each run once for a copy', async () => {
+    const { get, pass } = passesOver(slowStore(2_900));
+    const all = [X, Y, Z, V, W];
+    for (let round = 1; round <= 2; round += 1) {
+      expect(await pass(all, 10_000)).toEqual({ copied: null, counted: { skippedByDeadline: 1 } });
+      await betweenPasses();
+      expect(await pass(all, 10_000)).toEqual({ copied: [...all].sort(), counted: {} });
+      expect(get.mock.calls.filter(([runId]) => runId === X)).toHaveLength(round);
+    }
+  });
+  it('forgets the answer about a run that left the list, and reads a new one', async () => {
+    const { get, pass } = passesOver(slowStore(2_900));
+    await pass([X, Y, Z, V, W], 10_000);
+    await betweenPasses();
+    expect(await pass([V, W], 10_000)).toEqual({ copied: [V, W].sort(), counted: {} });
+    await pass([X], 10_000);
+    expect(get.mock.calls.filter(([runId]) => runId === X)).toHaveLength(2);
+  });
+  it('reads a run again that came back while every list was late', async () => {
+    const { get, pass } = passesOver(slowStore(2_900));
+    const others = Array.from({ length: 4 }, (_, index) => `run-01JB${(index + 10).toString().padStart(22, '0')}`);
+    await pass([X, Y, Z, V], 10_000);
+    await betweenPasses();
+    expect(await pass(others, 10_000)).toEqual({ copied: null, counted: { skippedByDeadline: 1 } });
+    await betweenPasses();
+    expect(await pass([X], 10_000)).toEqual({ copied: [X], counted: {} });
+    expect(get.mock.calls.filter(([runId]) => runId === X)).toHaveLength(2);
+  });
+  it('reads a run again that had no record while the list was late', async () => {
+    const slow = slowStore(2_900);
+    let recorded = false;
+    const { pass } = passesOver((runId) => (runId === X && !recorded ? Promise.resolve(null) : slow(runId)));
+    const all = [X, Y, Z, V, W];
+    for (let skipped = 0; skipped < 3; skipped += 1) expect((await pass(all)).copied).toBeNull();
+    expect(await pass(all, 10_000)).toEqual({ copied: null, counted: { skippedByDeadline: 1 } });
+    await betweenPasses();
+    recorded = true;
+    expect(await pass(all, 10_000)).toEqual({ copied: [...all].sort(), counted: {} });
+  });
+  it('keeps the answers of a late list when the next step is skipped for a read that is still open', async () => {
+    const { get, pass } = passesOver(slowStore(2_900));
+    const all = [X, Y, Z, V, W];
+    expect(await pass(all, 10_000)).toEqual({ copied: null, counted: { skippedByDeadline: 1 } });
+    // The read of V is still open, so this step is skipped.
+    expect(await pass(all)).toEqual({ copied: null, counted: { missing: 1 } });
+    await betweenPasses();
+    expect(await pass(all, 10_000)).toEqual({ copied: [...all].sort(), counted: {} });
+    expect(get.mock.calls.filter(([runId]) => runId === X)).toHaveLength(1);
+  });
   it('copies every run again once the slow run answers in time', async () => {
     let slow = true;
     const { pass } = passesOver((runId) =>

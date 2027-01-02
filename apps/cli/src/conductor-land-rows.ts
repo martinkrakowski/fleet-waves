@@ -33,6 +33,7 @@ import type { FleetCliRuntime } from './composition.js';
 import {
   forgeRepositoryOf,
   isAncestor,
+  FINAL_CI_LIMIT_MS,
   readFinalCi,
   readGitDirEvidence,
   readGitDirReviewedHeadPaths,
@@ -110,8 +111,9 @@ export function createEvidenceLandingRows(
         isProxy,
       };
       const rows: LandShadowLandingRow[] = [];
+      const clock = (): string => (deps.now !== undefined ? deps.now() : new Date().toISOString());
       for (const record of adopted) {
-        const nowIso = deps.now !== undefined ? deps.now() : new Date().toISOString();
+        const nowIso = clock();
         if (Date.parse(nowIso) >= Date.parse(request.deadlineIso)) return unavailable('deadline-exceeded');
         const pull = await readOpenPullRequest(runtime, record.pullRequest, isProxy);
         // A merged or closed pull request has no readable head moves here: unavailable, never skipped.
@@ -124,7 +126,8 @@ export function createEvidenceLandingRows(
           continue;
         }
         const heads = chain.heads;
-        const finalCi = await readFinalCi(runtime, record.pullRequest, pull.headSha, isProxy);
+        // The reads above took time, so the clock is read again.
+        const finalCi = await readFinalCi(runtime, record.pullRequest, pull.headSha, isProxy, Math.min(FINAL_CI_LIMIT_MS, Date.parse(request.deadlineIso) - Date.parse(clock())));
         const links: Record<string, unknown>[] = [];
         for (let index = 0; index + 1 < heads.length; index += 1) {
           const evidenceRequest: CarryEvidenceRequest = {
