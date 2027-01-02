@@ -946,8 +946,9 @@ const UNWANTED_LINES: readonly RegExp[] = [
   /^\s*claude-session\s*:/i,
   // The tool credit, with or without an emoji before it: it names a link or Claude.
   /^[^\p{L}\p{N}]*generated with\b.*(?:https?:\/\/|\bclaude\b)/iu,
-  // A session link alone on its line, with or without a label.
-  /^[^\p{L}\p{N}]*(?:[\p{L}-]+:\s*)?<?https?:\/\/claude\.ai\/\S+\s*$/iu,
+  // A session link alone on its line, with or without a label. The label starts with a letter: signs before it have
+  // one reading, so a line is read in linear time.
+  /^[^\p{L}\p{N}]*(?:\p{L}[\p{L}-]*:\s*)?<?https?:\/\/claude\.ai\/\S+\s*$/iu,
 ];
 
 /** Headers that a rewrite cannot carry over unchanged: a signature covers the message, an encoding its bytes. */
