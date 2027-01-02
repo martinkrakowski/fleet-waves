@@ -89,7 +89,10 @@ function report(root, stdout, reportOnly) {
     stdout(`${file}: ${symbol} is missing from ${where} of ${context} in ${MANIFEST}\n`);
   }
   if (gaps.length > 0) {
-    stdout(`check-manifest-entries: ${gaps.length} missing entries; add them to the manifest.\n`);
+    const advice = reportOnly
+      ? `, reported only: they stay missing on purpose until the orchestrator adds them; a lane changes nothing in ${MANIFEST}.`
+      : "; add them to the manifest.";
+    stdout(`check-manifest-entries: ${gaps.length} missing entries${advice}\n`);
     return reportOnly ? 0 : 1;
   }
   stdout(`check-manifest-entries: ${checked} files declared.\n`);

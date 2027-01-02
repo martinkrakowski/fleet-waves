@@ -104,8 +104,12 @@ test("lists a missing entry without failing in report mode, and still fails when
   const gap = COMPLETE.replace("adapters: [ThingStoreAdapter]", "adapters: []");
   const listed = check(gap, Object.values(FILES), true);
   assert.equal(listed.status, 0);
-  assert.equal(listed.stdout, check(gap).stdout);
-  assert.match(listed.stdout, /ThingStoreAdapter is missing from layers\.infrastructure\.adapters/);
+  const gapLine = `packages/things/src/${FILES.adapter}: ThingStoreAdapter is missing from layers.infrastructure.adapters of things in .architecture/manifest.yaml\n`;
+  assert.equal(
+    listed.stdout,
+    `${gapLine}check-manifest-entries: 1 missing entries, reported only: they stay missing on purpose until the orchestrator adds them; a lane changes nothing in .architecture/manifest.yaml.\n`,
+  );
+  assert.equal(check(gap).stdout, `${gapLine}check-manifest-entries: 1 missing entries; add them to the manifest.\n`);
   assert.equal(check("bounded_contexts: things\n", Object.values(FILES), true).status, 2);
 });
 
