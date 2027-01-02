@@ -201,6 +201,11 @@ interface CommitChanges {
   readonly listMayBeCut: boolean;
 }
 
+/** A comparison flagged by the forge, or one of the cap's length, may have left out files. */
+function mayBeCut(changes: CommitChanges): boolean {
+  return changes.listMayBeCut || changes.files.length >= MAX_COMMIT_CHANGED_FILES;
+}
+
 /** The facts of one entry for one call, each read at most once and only when a rule asks. */
 class RuleFacts {
   private readonly answers = new Map<string, Promise<unknown>>();
@@ -314,13 +319,15 @@ class RuleFacts {
     });
   }
 
+  /** Reads the base branch head once, without the cache of `baseTip`. */
+  freshBaseTip(): Promise<string> {
+    return this.ask(() => this.reads.branchHead({
+      repository: this.input.repository, branchName: this.baseBranch, deadlineIso: this.input.deadlineIso,
+    })).then((raw) => readCommitId(readAnswer(raw, 'headSha').headSha));
+  }
+
   baseTip(): Promise<string> {
-    return this.once('base-tip', async () => {
-      const raw = await this.ask(() => this.reads.branchHead({
-        repository: this.input.repository, branchName: this.baseBranch, deadlineIso: this.input.deadlineIso,
-      }));
-      return readCommitId(readAnswer(raw, 'headSha').headSha);
-    });
+    return this.once('base-tip', () => this.freshBaseTip());
   }
 
   changes(fromSha: string, toSha: string): Promise<CommitChanges> {
@@ -423,7 +430,7 @@ async function judgeDocs(facts: RuleFacts): Promise<Answer> {
   const own = await facts.changes(baseTip, facts.entry.headOid);
   // A comparison lists at most MAX_COMMIT_CHANGED_FILES: a list of that length may have left files out,
   // whatever the flag says. Never judge the docs from a part of the changes.
-  if (own.listMayBeCut || own.files.length >= MAX_COMMIT_CHANGED_FILES) {
+  if (mayBeCut(own)) {
     return held('files-may-be-cut');
   }
   // Only a rename takes the old file away. A copy, or any other state with an old path, leaves that file as it was.
@@ -435,7 +442,19 @@ async function judgeDocs(facts: RuleFacts): Promise<Answer> {
 
 async function judgeBaseOverlap(facts: RuleFacts): Promise<Answer> {
   const baseTip = await facts.baseTip();
+  const answer = await judgeBaseOverlapAt(facts, baseTip);
+  // A branch that advanced while the files were read leaves this comparison stale, whatever it concluded.
+  if (await facts.freshBaseTip() !== baseTip) {
+    throw new RuleStop('open', 'base-moved');
+  }
+  return answer;
+}
+
+async function judgeBaseOverlapAt(facts: RuleFacts, baseTip: string): Promise<Answer> {
   const own = await facts.changes(baseTip, facts.entry.headOid);
+  if (mayBeCut(own)) {
+    return held('files-may-be-cut');
+  }
   const headContainsBaseTip = own.mergeBaseSha === baseTip;
   let base: readonly MergeRuleChangedFile[] = [];
   let generatedPaths: ReadonlySet<string> = new Set();
@@ -443,6 +462,9 @@ async function judgeBaseOverlap(facts: RuleFacts): Promise<Answer> {
     const changes = await facts.changes(own.mergeBaseSha, baseTip);
     if (changes.mergeBaseSha !== own.mergeBaseSha) {
       throw new RuleStop('open', 'base-moved');
+    }
+    if (mayBeCut(changes)) {
+      return held('files-may-be-cut');
     }
     base = changes.files;
     const modified = new Set(base.filter((file) => file.status === 'modified').map((file) => file.path));

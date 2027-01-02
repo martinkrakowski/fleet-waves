@@ -35,10 +35,13 @@ interface Answers {
   /** What the pull request changed, and what the base changed. */
   readonly own?: unknown;
   readonly base?: unknown;
+  /** The base branch tip from the second read on; by default the same as the first. */
+  readonly tipAfter?: unknown;
 }
 
 function makeRig(answers: Answers, rules: readonly MergeFactRuleName[]) {
   const calls: string[] = [];
+  let tips = 0;
   const give = (call: string, value: unknown): Promise<never> => {
     calls.push(call);
     return value === 'reject' ? Promise.reject(new Error('reject')) : Promise.resolve(value as never);
@@ -57,7 +60,7 @@ function makeRig(answers: Answers, rules: readonly MergeFactRuleName[]) {
         : give('base', 'base' in answers ? answers.base : changesOf(FORK, [changed('b.ts')]))),
     },
     pullRequestMeta: () => give('meta', { outcome: 'found', meta: { labels: ['tier:2'], isDraft: false, headBranch: 'h', baseBranch: 'main', isForkPullRequest: false } }),
-    branchHead: () => give('tip', { outcome: 'found', headSha: TIP }),
+    branchHead: () => give('tip', tips++ === 0 || !('tipAfter' in answers) ? { outcome: 'found', headSha: TIP } : answers.tipAfter),
     phrases: () => give('phrases', ['forbidden-phrase']),
   };
   const input = { entry: ENTRY, repository: REPO, rules, deadlineIso: '2026-12-12T10:10:00.000Z' };
@@ -155,25 +158,38 @@ describe('the merge rules that need the files of both sides', () => {
     const both = (own: object, base: object, line = 'export {};', mergeBase = FORK) =>
       overlap({ own: changesOf(FORK, [own]), base: changesOf(mergeBase, [base]), line: () => line });
     const refused = baseAnswer('refuse', 'changed-on-base');
-    const rows: readonly (readonly [ReturnType<typeof both>, unknown, readonly string[]])[] = [
-      [both(changed('a.ts'), changed('a.ts')), refused, []],
-      [both(changed('a.ts'), changed('b.ts')), baseAnswer('pass'), []],
-      [both(changed(index), changed(index), LONG_MARK), baseAnswer('pass'), [`line:${index}@${TIP}`]],
-      [both(changed(index), changed(index)), refused, [`line:${index}@${TIP}`]],
-      [both(changed(index), changed(index), `${MARK} and more`), refused, [`line:${index}@${TIP}`]],
-      [both(changed(index, 'added'), changed(index), MARK), refused, []],
-      [both(changed('a.ts'), changed('b.ts'), MARK, OTHER), baseAnswer('open', 'base-moved'), []],
+    const rows: readonly (readonly [ReturnType<typeof both>, unknown, readonly string[], boolean])[] = [
+      [both(changed('a.ts'), changed('a.ts')), refused, [], true],
+      [both(changed('a.ts'), changed('b.ts')), baseAnswer('pass'), [], true],
+      [both(changed(index), changed(index), LONG_MARK), baseAnswer('pass'), [`line:${index}@${TIP}`], true],
+      [both(changed(index), changed(index)), refused, [`line:${index}@${TIP}`], true],
+      [both(changed(index), changed(index), `${MARK} and more`), refused, [`line:${index}@${TIP}`], true],
+      [both(changed(index, 'added'), changed(index), MARK), refused, [], true],
+      [both(changed('a.ts'), changed('b.ts'), MARK, OTHER), baseAnswer('open', 'base-moved'), [], false],
     ];
-    for (const [rig, verdict, lines] of rows) {
+    for (const [rig, verdict, lines, rechecked] of rows) {
       expect(await rig.run()).toEqual(verdict);
-      expect(rig.calls).toEqual(['tip', 'own', 'base', ...lines]);
+      expect(rig.calls).toEqual(['tip', 'own', 'base', ...lines, ...(rechecked ? ['tip'] : [])]);
     }
+  });
+
+  it('leaves base-overlap open when the base branch advances after its first read', async () => {
+    const advanced = { outcome: 'found', headSha: OTHER };
+    const disjoint = overlap({ own: changesOf(FORK, [changed('a.ts')]), base: changesOf(FORK, [changed('b.ts')]), tipAfter: advanced });
+    expect(await disjoint.run()).toEqual(baseAnswer('open', 'base-moved'));
+    expect(disjoint.calls).toEqual(['tip', 'own', 'base', 'tip']);
+    const shared = overlap({ own: changesOf(FORK, [changed('a.ts')]), base: changesOf(FORK, [changed('a.ts')]), tipAfter: advanced });
+    expect(await shared.run()).toEqual(baseAnswer('open', 'base-moved'));
+    const cut = overlap({ own: changesOf(FORK, [changed('a.ts')], true), tipAfter: advanced });
+    expect(await cut.run()).toEqual(baseAnswer('open', 'base-moved'));
+    const unread = overlap({ own: changesOf(FORK, [changed('a.ts')]), tipAfter: 'reject' });
+    expect(await unread.run()).toEqual(baseAnswer('open', 'fact-unread'));
   });
 
   it('does not read the base when the head contains its tip', async () => {
     const rig = overlap({ own: changesOf(TIP, [changed('a.ts')]), base: changesOf(TIP, [changed('a.ts')]) });
     expect(await rig.run()).toEqual(baseAnswer('pass'));
-    expect(rig.calls).toEqual(['tip', 'own']);
+    expect(rig.calls).toEqual(['tip', 'own', 'tip']);
   });
 
   it('tells a hold from an open answer about files', async () => {
@@ -187,7 +203,9 @@ describe('the merge rules that need the files of both sides', () => {
       [size({ ...large, files: unavailable('too-many-files') }), sizeAnswer('hold', 'too-many-files')],
       [size({ ...large, files: unavailable('timed-out') }), SIZE_UNREAD],
       [overlap({ own: changesOf(FORK, many, true) }), baseAnswer('hold', 'files-may-be-cut')],
+      [overlap({ own: changesOf(FORK, [changed('a.ts')], true) }), baseAnswer('hold', 'files-may-be-cut')],
       [overlap({ own, base: changesOf(FORK, many, true) }), baseAnswer('hold', 'files-may-be-cut')],
+      [overlap({ own, base: changesOf(FORK, [changed('b.ts')], true) }), baseAnswer('hold', 'files-may-be-cut')],
       [overlap({ own: changesOf(FORK, [changed('a.ts', 'renamed', 'z.ts')]) }), baseAnswer('hold', 'renamed-file')],
       [overlap({ own: changesOf(FORK, []) }), baseAnswer('hold', 'no-own-files')],
       [overlap({ own: unavailable('timed-out') }), baseAnswer('open', 'fact-unread')],
@@ -222,6 +240,10 @@ describe('the merge rules that need the files of both sides', () => {
     ];
     for (const files of lists) {
       expect(await size({ size: sizeOf(1), body: exception('deletions'), files: filesOf(files) }).run()).toEqual(SIZE_UNREAD);
+    }
+    const badPaths = ['a.ts ', `src/${'a'.repeat(509)}`, `src/${'sk-'}${'A'.repeat(20)}.ts`];
+    for (const path of badPaths) {
+      expect(await size({ size: sizeOf(1), body: exception('deletions'), files: filesOf([{ ...file, path }]) }).run()).toEqual(SIZE_UNREAD);
     }
     expect(await size({ size: sizeOf(1), body: exception('deletions'), files: filesOf([file]) }).run()).toEqual(sizeAnswer('pass'));
   });
