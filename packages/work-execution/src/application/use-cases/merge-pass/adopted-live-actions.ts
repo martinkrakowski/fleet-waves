@@ -79,7 +79,11 @@ export const SNAPSHOT_LIMITS = Object.freeze({ maxDepth: 16, maxKeys: 128, maxAr
 const REQUEST_KEYS = ['repository', 'repoDigest', 'projectId', 'policy', 'deadlineIso'] as const;
 const ELIGIBILITY_KEYS = ['entry', 'adoption', 'policy', 'halted', 'doctorOk'] as const;
 const POLICY_REQUIRED = ['policyRevision', 'updateBranch', 'veto'] as const;
-const POLICY_OPTIONAL = ['shadow', 'unattended', 'requiredContexts', 'premergePosterLogin', 'landAdoption', 'updateGraceMinutes', 'macosProcedure', 'maxAttempts', 'checksGraceMinutes'] as const;
+/** Every other key of the policy. A key that the type gains does not compile until it is named here. */
+const POLICY_OPTIONAL: Readonly<Record<Exclude<keyof MergeRepoPolicy, (typeof POLICY_REQUIRED)[number]>, true>> = {
+  shadow: true, unattended: true, requiredContexts: true, premergePosterLogin: true, landAdoption: true, mergeRules: true,
+  updateGraceMinutes: true, macosProcedure: true, maxAttempts: true, checksGraceMinutes: true,
+};
 const DECISION_KEYS = ['kind', 'action', 'execution', 'shadowReason', 'expectedHeadOid', 'receiptHeadOid', 'procedure', 'vetoShadow'] as const;
 const PR_KEYS = ['number', 'state', 'mergeState', 'headSha', 'headRef', 'baseRef', 'isCrossRepository', 'headRepositoryOwner', 'mergedAtIso', 'closedAtIso', 'mergeCommitSha'] as const;
 const GRANT_ISSUED_KEYS = ['outcome', 'requestId', 'grantId', 'decisionRevision', 'cancelledGrantIds'] as const;
@@ -220,7 +224,7 @@ function validRepository(value: unknown): { readonly owner: string; readonly rep
     : null;
 }
 function validPolicy(value: unknown): MergeRepoPolicy | null {
-  const read = readPlainRecordWithOptionalKeys(value, [...POLICY_REQUIRED], [...POLICY_OPTIONAL]);
+  const read = readPlainRecordWithOptionalKeys(value, [...POLICY_REQUIRED], Object.keys(POLICY_OPTIONAL));
   if (read === null || typeof read.policyRevision !== 'string' || read.policyRevision.length === 0 || typeof read.updateBranch !== 'boolean' ||
       (read.shadow !== undefined && typeof read.shadow !== 'boolean') ||
       (read.landAdoption !== undefined && read.landAdoption !== 'shadow' && read.landAdoption !== 'live')) {

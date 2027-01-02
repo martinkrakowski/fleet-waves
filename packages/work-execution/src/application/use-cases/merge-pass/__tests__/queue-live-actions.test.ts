@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { LaneRunJournalAdapter } from '../../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { LANE_RUN_JOURNAL_ENTRY_VERSION, type LaneRunJournalEntryRecord } from '../../../../domain/lane-run-journal.js';
 import { MERGE_QUEUE_ENTRY_VERSION, type MergeQueueEntryRecord } from '../../../../domain/merge-queue-records.js';
+import type { MergeRepoPolicy } from '../../../../domain/merge-queue-decider.js';
 import type { MergePassEntryReport } from '../../../ports/in/RunMergePassPort.in-port.js';
 import type { MergeForgeActionRequest } from '../../../ports/out/MergeForgeActionPort.out-port.js';
 import {
@@ -11,7 +12,7 @@ import {
 
 type Kind = 'merge-pr' | 'update-branch' | 'post-status';
 type Decision = QueueLiveActionInput['decision'];
-type Changes = { entry?: Partial<MergeQueueEntryRecord>; decision?: Partial<Decision>; shadow?: boolean; deadline?: number };
+type Changes = { entry?: Partial<MergeQueueEntryRecord>; decision?: Partial<Decision>; shadow?: boolean; deadline?: number; policy?: Partial<MergeRepoPolicy> };
 const HEAD = 'a'.repeat(40), OTHER = 'b'.repeat(40), REPOSITORY = { owner: 'fleet', repo: 'example' };
 /** Minutes after the first pass as an ISO time. */
 const at = (minutes: number): string => new Date(Date.parse('2026-12-28T12:00:00.000Z') + minutes * 60_000).toISOString();
@@ -72,7 +73,7 @@ function harness(answers: Record<string, unknown> = {}) {
   const run = (changes: Changes = {}, used = deps) => executeQueueLiveAction(used, {
     request: {
       repository: REPOSITORY, repoDigest: '0123456789ab', projectId: 'example', deadlineIso: at(changes.deadline ?? 60),
-      policy: { policyRevision: 'rev-1', shadow: changes.shadow ?? false, updateBranch: true, veto: { mode: 'off' } },
+      policy: { policyRevision: 'rev-1', shadow: changes.shadow ?? false, updateBranch: true, veto: { mode: 'off' }, ...changes.policy },
     },
     entry: { ...ENTRY, ...changes.entry },
     decision: { kind: 'act', action: 'merge-pr', execution: 'live', shadowReason: null, expectedHeadOid: HEAD, receiptHeadOid: null, procedure: null, vetoShadow: null, ...changes.decision },
@@ -390,5 +391,47 @@ describe('queue live actions', () => {
     const sent = harness();
     await sent.seed(KEY, -2, 'dry-run', 'would-merge');
     expect([await sent.run(), sent.writes]).toEqual([answer('no-action', 'retry-backoff'), []]);
+  });
+
+  it('acts under a policy that carries every key', async () => {
+    const FULL_POLICY: Required<MergeRepoPolicy> = {
+      policyRevision: 'rev-1',
+      shadow: false,
+      unattended: false,
+      requiredContexts: ['gate', 'premerge'],
+      premergePosterLogin: null,
+      landAdoption: 'live',
+      mergeRules: { identity: 'enforce', size: 'shadow', description: 'off', docs: 'off', 'base-overlap': 'off', checks: 'enforce' },
+      updateBranch: true,
+      updateGraceMinutes: 5,
+      macosProcedure: null,
+      maxAttempts: 3,
+      checksGraceMinutes: { gate: 5, premerge: 20 },
+      veto: { mode: 'off' },
+    };
+    const h = harness();
+    expect(await h.run({ policy: FULL_POLICY })).toEqual(answer('recorded', 'merge-pr', KEY, 'none', MARKED));
+    expect(h.writes).toHaveLength(1);
+  });
+
+  it('refuses a policy with an unknown key', async () => {
+    const FULL_POLICY: Required<MergeRepoPolicy> = {
+      policyRevision: 'rev-1',
+      shadow: false,
+      unattended: false,
+      requiredContexts: ['gate', 'premerge'],
+      premergePosterLogin: null,
+      landAdoption: 'live',
+      mergeRules: { identity: 'enforce', size: 'shadow', description: 'off', docs: 'off', 'base-overlap': 'off', checks: 'enforce' },
+      updateBranch: true,
+      updateGraceMinutes: 5,
+      macosProcedure: null,
+      maxAttempts: 3,
+      checksGraceMinutes: { gate: 5, premerge: 20 },
+      veto: { mode: 'off' },
+    };
+    const h = harness();
+    expect(await h.run({ policy: { ...FULL_POLICY, unknownExtraKey: true } as unknown as Partial<MergeRepoPolicy> })).toEqual(INVALID);
+    expect(h.events).toEqual([]);
   });
 });
