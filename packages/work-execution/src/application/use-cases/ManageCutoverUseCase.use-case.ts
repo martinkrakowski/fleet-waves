@@ -1431,7 +1431,8 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
 
   /**
    * Lifts the shell stop only when no platform merge pass can still act. Absent, thrown, unknown or any other
-   * answer is `platform-state-unreadable`; a running pass is `platform-not-stopped`.
+   * answer is `platform-state-unreadable`; a running pass is `platform-not-stopped`. An `unchanged` lift is
+   * accepted only when the stop mark itself confirms a shell-side release.
    */
   private async releaseShell(
     revision: number,
@@ -1446,7 +1447,9 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
       return check();
     });
     if (idle.kind === 'deadline') return unknown('deadline-exceeded');
-    if (idle.kind === 'threw') return unknown('platform-state-unreadable');
+    if (idle.kind !== 'value' || idle.value === null || typeof idle.value !== 'object') {
+      return unknown('platform-state-unreadable');
+    }
     const { status } = idle.value;
     if (status === 'busy') return refuse('platform-not-stopped');
     if (status !== 'idle') return unknown('platform-state-unreadable');
@@ -1455,11 +1458,26 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
     if (shellStop === undefined) return unknown('shell-stop-write-failed');
     const lifted = await this.guarded(deadlineIso, () => shellStop.lift({ revision, nowIso }));
     if (lifted.kind === 'deadline') return unknown('deadline-exceeded');
-    if (lifted.kind === 'threw') return unknown('shell-stop-write-failed');
+    if (lifted.kind !== 'value' || lifted.value === null || typeof lifted.value !== 'object') {
+      return unknown('shell-stop-write-failed');
+    }
+    if (lifted.value.outcome === 'changed') return null;
     if (lifted.value.outcome === 'refused') {
       return lifted.value.reason === 'newer-stop'
         ? refuse('revision-conflict')
         : unknown('shell-stop-write-failed');
+    }
+    // `unchanged` also comes from an adapter without a configured state directory, which lifted nothing.
+    // Accept it only when the mark is a shell-side stop at or above this revision.
+    if (lifted.value.outcome !== 'unchanged') return unknown('shell-stop-write-failed');
+    const read = await this.guarded(deadlineIso, () => shellStop.read());
+    if (read.kind === 'deadline') return unknown('deadline-exceeded');
+    if (read.kind !== 'value' || read.value === null || typeof read.value !== 'object') {
+      return unknown('shell-stop-unreadable');
+    }
+    if (read.value.status === 'unreadable') return unknown('shell-stop-unreadable');
+    if (read.value.status !== 'running' || read.value.revision === null || read.value.revision < revision) {
+      return unknown('shell-stop-write-failed');
     }
     return null;
   }

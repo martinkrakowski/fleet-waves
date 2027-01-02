@@ -674,6 +674,7 @@ describe('ManageCutoverUseCase rollback with the shell stop mark', () => {
         },
       },
       { label: 'unknown-status', platformMergeIdle: async () => ({ status: 'later' } as never) },
+      { label: 'undefined', platformMergeIdle: async () => undefined as never },
       { label: 'missing', platformMergeIdle: undefined },
     ];
 
@@ -925,5 +926,69 @@ describe('ManageCutoverUseCase rollback with the shell stop mark', () => {
     expect(shell.revision).toBe(1);
     expect(shell.answer).toBe(true);
     expect(await ownerOf(h)).not.toBe('platform');
+  });
+
+  it('an unchanged lift that did not release the stop is retried', async () => {
+    const shell = new ShellStopStandIn();
+    shell.revision = 1;
+    shell.answer = true;
+    shell.nextLiftResult = { outcome: 'unchanged' };
+    const h = await harness({
+      daemonPaused: true,
+      shell,
+      platformMergeIdle: async () => ({ status: 'idle' as const }),
+    });
+    await h.repo.compareAndSet({ expectedRevision: 0, next: switchedRecord(1) });
+
+    const first = await new ManageCutoverUseCase(h.deps).execute(rollbackRequest());
+    expect(first).toEqual({ outcome: 'unknown', reason: 'shell-stop-write-failed' });
+    expect(await h.repo.read()).toMatchObject({ status: 'ok', record: { state: 'rolled-back', revision: 2 } });
+    expect(await journalEntries(h, 'cutover/rollback@1')).toEqual([expect.objectContaining({ kind: 'intent' })]);
+    expect(await shell.read()).toEqual({ status: 'stopped', revision: 1 });
+
+    shell.nextLiftResult = null;
+    const second = await new ManageCutoverUseCase(h.deps).execute(rollbackRequest());
+    expect(second).toMatchObject({ outcome: 'completed', replayed: false, state: 'rolled-back', revision: 2 });
+    expect(await shell.read()).toEqual({ status: 'running', revision: 2 });
+    expect(await journalEntries(h, 'cutover/rollback@1')).toEqual([
+      expect.objectContaining({ kind: 'intent' }),
+      expect.objectContaining({ kind: 'result', outcome: 'completed' }),
+    ]);
+  });
+
+  it('an unconfigured lift leaves the real stop mark in place until the same request succeeds', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'shell-stop-rollback-'));
+    try {
+      const mark = join(dir, 'merge-owner');
+      const bound = new ShellTrainStopAdapter({ legacyStateDir: dir });
+      const unbound = new ShellTrainStopAdapter();
+      await writeFile(mark, `platform 2 ${NOW}\n`);
+      await writeFile(join(dir, 'merge-owner.ack'), `platform 2 ${NOW}\n`);
+      expect(await bound.read()).toEqual({ status: 'stopped', revision: 2 });
+
+      const h = await harness({
+        daemonPaused: true,
+        platformMergeIdle: async () => ({ status: 'idle' as const }),
+      });
+      await h.repo.compareAndSet({ expectedRevision: 0, next: switchedRecord(1) });
+
+      const first = await new ManageCutoverUseCase({ ...h.deps, shellStop: unbound }).execute(rollbackRequest());
+      expect(first).toEqual({ outcome: 'unknown', reason: 'shell-stop-write-failed' });
+      expect(await h.repo.read()).toMatchObject({ status: 'ok', record: { state: 'rolled-back', revision: 2 } });
+      expect(await journalEntries(h, 'cutover/rollback@1')).toEqual([expect.objectContaining({ kind: 'intent' })]);
+      expect(await readFile(mark, 'utf8')).toBe(`platform 2 ${NOW}\n`);
+      expect(await bound.read()).toEqual({ status: 'stopped', revision: 2 });
+
+      const second = await new ManageCutoverUseCase({ ...h.deps, shellStop: bound }).execute(rollbackRequest());
+      expect(second).toMatchObject({ outcome: 'completed', replayed: false, state: 'rolled-back', revision: 2 });
+      expect(await readFile(mark, 'utf8')).toBe(`shell 2 ${NOW}\n`);
+      expect(await bound.read()).toEqual({ status: 'running', revision: 2 });
+
+      const replay = await new ManageCutoverUseCase({ ...h.deps, shellStop: bound }).execute(rollbackRequest());
+      expect(replay).toMatchObject({ outcome: 'completed', replayed: true, state: 'rolled-back', revision: 2 });
+      expect(await readFile(mark, 'utf8')).toBe(`shell 2 ${NOW}\n`);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
