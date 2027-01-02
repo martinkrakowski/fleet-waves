@@ -4,12 +4,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { FleetInstallation } from '@fleet/installation';
 import {
   CUTOVER_RETIREMENT_SCRIPTS,
   CUTOVER_SHADOW_CRITERIA,
   ShadowEvidenceAdapter,
   buildMergeKey,
+  formatShellStopMark,
   type CutoverRecord,
+  type MergePolicyAnswer,
   type ShadowLedger,
 } from '@fleet/work-execution';
 
@@ -36,15 +39,74 @@ function switchedRecord(trainPauseSetByCutover: boolean): CutoverRecord {
 }
 
 let stateDir: string;
+let shellDir: string;
 beforeEach(() => {
   stateDir = mkdtempSync(join(tmpdir(), 'fleet-cutover-cli-'));
+  shellDir = mkdtempSync(join(tmpdir(), 'fleet-cutover-shell-'));
 });
 afterEach(() => {
   rmSync(stateDir, { recursive: true, force: true });
+  rmSync(shellDir, { recursive: true, force: true });
 });
 
-function runtimeFor(dir: string | undefined = stateDir): FleetCliRuntime {
-  return createFleetCliRuntime({ stateDir: dir, daemonNow: () => NOW });
+function installationWithShell(): FleetInstallation {
+  return {
+    schemaVersion: 2,
+    forge: { mode: 'none' },
+    hosts: {
+      lane: {
+        transport: 'local',
+        worktreeRoot: join(tmpdir(), 'fleet-cutover-worktrees'),
+        roles: ['orchestrator', 'lane-runner', 'verifier'],
+        runner: { kind: 'opencode', port: 46_000 },
+      },
+    },
+    daemon: {
+      nodePath: '/srv/fleet/node/bin/node',
+      cliPath: '/srv/fleet/cli/fleet-v2.mjs',
+      stateDir: '/srv/fleet/state',
+      unitDir: '/srv/fleet/units',
+      installationFile: '/srv/fleet/fleet.json',
+      shadow: { legacyStateDir: shellDir },
+    },
+  };
+}
+
+function runtimeFor(dir: string | undefined = stateDir, installation?: FleetInstallation): FleetCliRuntime {
+  return createFleetCliRuntime({
+    stateDir: dir,
+    ...(installation === undefined ? {} : { installation }),
+    daemonNow: () => NOW,
+  });
+}
+
+/** A runtime with the shell stop bound and a known merge policy with no merge lease. */
+function runtimeWithShell(dir: string | undefined = stateDir): FleetCliRuntime {
+  const runtime = runtimeFor(dir, installationWithShell());
+  const policy: MergePolicyAnswer = {
+    outcome: 'known',
+    policyRevision: 'r1',
+    repositories: [
+      {
+        owner: 'fleet',
+        repo: 'v2',
+        repositoryKey: 'fleet/v2',
+        projectId: 'p',
+        shadow: false,
+        unattended: true,
+        requiredContexts: [],
+        updateBranch: true,
+        macosProcedure: null,
+        maxAttempts: 1,
+        checksGraceMinutes: 0,
+        veto: { mode: 'off', holdConfidence: 0 },
+      },
+    ],
+    daemon: { intervalSeconds: 60, budgetSeconds: 45, settleSeconds: 20, chainRefresh: 'off' },
+  };
+  (runtime.daemon.mergePolicy as { readMergePolicy: () => Promise<MergePolicyAnswer> }).readMergePolicy =
+    async () => policy;
+  return runtime;
 }
 
 async function run(
@@ -65,17 +127,16 @@ async function run(
   return { code, out: text, err: err.join(''), json };
 }
 
-async function seedSwitched(runtime: FleetCliRuntime, trainPauseSetByCutover: boolean): Promise<void> {
+async function seedSwitched(runtime: FleetCliRuntime): Promise<void> {
   // A test may seed several runtimes against the same state directory; the
   // seeded record is always revision 1, so a prior seed must be cleared first.
   rmSync(join(stateDir, 'cutover.json'), { force: true });
   rmSync(join(stateDir, 'killall-train-pause.json'), { force: true });
   const saved = await runtime.execution.cutoverRecordRepository.compareAndSet({
     expectedRevision: 0,
-    next: switchedRecord(trainPauseSetByCutover),
+    next: switchedRecord(false),
   });
   expect(saved.outcome).toBe('saved');
-  await runtime.execution.killallTrainPause.set({ paused: true, nowIso: SWITCHED_AT });
 }
 
 interface LedgerRow {
@@ -191,20 +252,20 @@ const ROLLBACK = ['cutover', 'rollback', '--expected-revision', '1', '--operatio
 
 describe('fleet-v2 cutover status and rollback', () => {
   it('runs cutover status, cutover rollback, replay, digest-mismatch refusal, and state check through createFleetCliRuntime and runCli', async () => {
-    const runtime = runtimeFor();
+    const runtime = runtimeWithShell();
     writeFileSync(join(stateDir, 'killall-halt.json'), HALT_BYTES);
 
     const shadow = await run(runtime, ['cutover', 'status']);
     expect(shadow.code).toBe(0);
     expect(shadow.json).toMatchObject({ outcome: 'completed', move: 'status', state: 'shadow', revision: 0, record: null });
 
-    await seedSwitched(runtime, true);
+    await seedSwitched(runtime);
     const switched = await run(runtime, ['cutover', 'status', '--now-iso', NOW]);
     expect(switched.code).toBe(0);
     expect(switched.json).toMatchObject({
       state: 'switched',
       revision: 1,
-      trainPause: 'paused',
+      trainPause: 'clear',
       daemonPause: 'clear',
       withinRollbackWindow: true,
     });
@@ -220,9 +281,7 @@ describe('fleet-v2 cutover status and rollback', () => {
       revision: 2,
     });
     expect(JSON.parse(readFileSync(join(stateDir, 'daemon', 'paused.json'), 'utf8'))).toMatchObject({ paused: true });
-    expect(JSON.parse(readFileSync(join(stateDir, 'killall-train-pause.json'), 'utf8'))).toEqual([
-      expect.objectContaining({ paused: false }),
-    ]);
+    expect(existsSync(join(stateDir, 'killall-train-pause.json'))).toBe(false);
     expect(readFileSync(join(stateDir, 'killall-halt.json'), 'utf8')).toBe(HALT_BYTES);
 
     const after = await run(runtime, ['cutover', 'status']);
@@ -247,15 +306,30 @@ describe('fleet-v2 cutover status and rollback', () => {
     expect(everything).not.toContain(stateDir);
   });
 
-  it('refuses a rollback without the stop port and keeps a train pause the cutover did not set', async () => {
-    const runtime = runtimeFor();
-    await seedSwitched(runtime, false);
-    const result = await run(runtime, ROLLBACK);
-    expect(result.code).toBe(1);
-    expect(result.json).toEqual({ outcome: 'refused', reason: 'shell-stop-not-bound' });
+  it('keeps an operator kill-all pause and the shell stop mark on rollback, then completes once the pause is lifted', async () => {
+    const runtime = runtimeWithShell();
+    await seedSwitched(runtime);
+    await runtime.execution.killallTrainPause.set({ paused: true, nowIso: SWITCHED_AT });
+    const mark = formatShellStopMark({ side: 'platform', revision: 2, atIso: SWITCHED_AT });
+    if (mark === null) throw new Error('invalid mark fixture');
+    writeFileSync(join(shellDir, 'merge-owner'), mark);
+    writeFileSync(join(shellDir, 'merge-owner.ack'), mark);
+
+    const first = await run(runtime, ROLLBACK);
+    expect(first.code).toBe(1);
+    expect(first.json).toEqual({ outcome: 'refused', reason: 'kill-all-pause-set' });
+    expect(JSON.parse(readFileSync(join(stateDir, 'cutover.json'), 'utf8'))).toMatchObject({
+      state: 'rolled-back', revision: 2,
+    });
     expect(await runtime.execution.killallTrainPause.read()).toEqual({ status: 'paused' });
-    // Refused before any write: the rollback has not paused the daemon either.
-    expect(existsSync(join(stateDir, 'daemon', 'paused.json'))).toBe(false);
+    expect(JSON.parse(readFileSync(join(stateDir, 'daemon', 'paused.json'), 'utf8'))).toMatchObject({ paused: true });
+    expect(readFileSync(join(shellDir, 'merge-owner'), 'utf8')).toBe(mark);
+    expect(readFileSync(join(shellDir, 'merge-owner.ack'), 'utf8')).toBe(mark);
+
+    await runtime.execution.killallTrainPause.set({ paused: false, nowIso: NOW });
+    const second = await run(runtime, ROLLBACK);
+    expect(second.code).toBe(0);
+    expect(second.json).toMatchObject({ outcome: 'completed', move: 'rollback', revision: 2 });
   });
 
   it('refuses with exit 1 when nothing was switched', async () => {
@@ -287,10 +361,10 @@ describe('fleet-v2 cutover status and rollback', () => {
   });
 
   it('works without a state directory, in memory', async () => {
-    const runtime = runtimeFor(undefined);
+    const runtime = runtimeWithShell(undefined);
     const status = await run(runtime, ['cutover', 'status']);
     expect(status.json).toMatchObject({ outcome: 'completed', state: 'shadow', revision: 0 });
-    await seedSwitched(runtime, true);
+    await seedSwitched(runtime);
     expect((await run(runtime, ROLLBACK)).json).toMatchObject({ outcome: 'completed', revision: 2 });
     expect((await run(runtime, ['cutover', 'status'])).json).toMatchObject({
       state: 'rolled-back',
@@ -358,7 +432,7 @@ describe('fleet-v2 cutover status and rollback', () => {
 
   it('cutover retire after the window saves retired and does not print the state directory', async () => {
     const runtime = runtimeFor();
-    await seedSwitched(runtime, true);
+    await seedSwitched(runtime);
     writeRetirementLedger(JSON.stringify(validRetirementLedger()));
     const result = await run(runtime, [
       'cutover', 'retire', '--expected-revision', '1', '--operation-id', 'op-1', '--now-iso', '2026-11-20T12:00:00.000Z',
@@ -372,9 +446,7 @@ describe('fleet-v2 cutover status and rollback', () => {
       state: 'retired',
       revision: 2,
     });
-    expect(JSON.parse(readFileSync(join(stateDir, 'killall-train-pause.json'), 'utf8'))).toEqual([
-      expect.objectContaining({ paused: false }),
-    ]);
+    expect(existsSync(join(stateDir, 'killall-train-pause.json'))).toBe(false);
     expect(JSON.parse(readFileSync(join(stateDir, 'cutover.json'), 'utf8'))).toMatchObject({ state: 'retired', retiredAtIso: '2026-11-20T12:00:00.000Z' });
     expect(result.out).not.toContain(stateDir);
   });
@@ -399,7 +471,7 @@ describe('fleet-v2 cutover status and rollback', () => {
 
   it('a completed retire prints its keys in the first release order', async () => {
     const runtime = runtimeFor();
-    await seedSwitched(runtime, true);
+    await seedSwitched(runtime);
     writeRetirementLedger(JSON.stringify(validRetirementLedger()));
     const result = await run(runtime, [
       'cutover', 'retire', '--expected-revision', '1', '--operation-id', 'op-1', '--now-iso', '2026-11-20T12:00:00.000Z',
@@ -409,30 +481,30 @@ describe('fleet-v2 cutover status and rollback', () => {
 
   it('cutover retire refuses retirement-ledger-absent when the ledger file is missing', async () => {
     const runtime = runtimeFor();
-    await seedSwitched(runtime, true);
+    await seedSwitched(runtime);
     await expectRetireRefusal(runtime, { outcome: 'refused', reason: 'retirement-ledger-absent' });
   });
 
   it('cutover retire refuses retirement-ledger-failed on an empty or unverified ledger', async () => {
     const empty = runtimeFor();
-    await seedSwitched(empty, true);
+    await seedSwitched(empty);
     writeRetirementLedger(JSON.stringify({ schemaVersion: 1, rows: [] }));
     await expectRetireRefusal(empty, { outcome: 'refused', reason: 'retirement-ledger-failed' });
 
     const unverified = runtimeFor();
-    await seedSwitched(unverified, true);
+    await seedSwitched(unverified);
     writeRetirementLedger(JSON.stringify(validRetirementLedger({ 0: { verified: false } })));
     await expectRetireRefusal(unverified, { outcome: 'refused', reason: 'retirement-ledger-failed' });
   });
 
   it('cutover retire refuses retirement-ledger-failed on an incomplete or extra-row ledger', async () => {
     const incomplete = runtimeFor();
-    await seedSwitched(incomplete, true);
+    await seedSwitched(incomplete);
     writeRetirementLedger(JSON.stringify({ schemaVersion: 1, rows: validRetirementLedger().rows.slice(1) }));
     await expectRetireRefusal(incomplete, { outcome: 'unknown', reason: 'retirement-ledger-unreadable' });
 
     const extra = runtimeFor();
-    await seedSwitched(extra, true);
+    await seedSwitched(extra);
     writeRetirementLedger(
       JSON.stringify({
         schemaVersion: 1,
@@ -442,7 +514,7 @@ describe('fleet-v2 cutover status and rollback', () => {
     await expectRetireRefusal(extra, { outcome: 'unknown', reason: 'retirement-ledger-unreadable' });
 
     const duplicate = runtimeFor();
-    await seedSwitched(duplicate, true);
+    await seedSwitched(duplicate);
     writeRetirementLedger(
       JSON.stringify({
         schemaVersion: 1,
@@ -454,19 +526,19 @@ describe('fleet-v2 cutover status and rollback', () => {
 
   it('cutover retire refuses on an unreadable or unknown-version ledger', async () => {
     const unreadable = runtimeFor();
-    await seedSwitched(unreadable, true);
+    await seedSwitched(unreadable);
     writeRetirementLedger('{ not json');
     await expectRetireRefusal(unreadable, { outcome: 'unknown', reason: 'retirement-ledger-unreadable' });
 
     const unknownVersion = runtimeFor();
-    await seedSwitched(unknownVersion, true);
+    await seedSwitched(unknownVersion);
     writeRetirementLedger(JSON.stringify({ schemaVersion: 2, rows: validRetirementLedger().rows }));
     await expectRetireRefusal(unknownVersion, { outcome: 'unknown', reason: 'retirement-ledger-unknown-version' });
   });
 
   it('cutover retire in memory mode refuses retirement-ledger-absent', async () => {
     const runtime = runtimeFor(undefined);
-    await seedSwitched(runtime, true);
+    await seedSwitched(runtime);
     const result = await retireAfterWindow(runtime);
     expect(result.code).toBe(1);
     expect(result.json).toEqual({ outcome: 'refused', reason: 'retirement-ledger-absent' });
@@ -981,5 +1053,32 @@ describe('cutover switch reads the recorded shadow ledger (SH8b)', () => {
     expect(existsSync(join(stateDir, 'cutover.json'))).toBe(false);
     expect(readFileSync(join(stateDir, 'cutover-shadow.json'), 'utf8')).toBe(bytes);
     expect(result.out).not.toContain(stateDir);
+  });
+});
+
+describe('fleet-v2 --help cutover lines', () => {
+  it('the help names every cutover move with its flags', async () => {
+    const result = await run(runtimeFor(), ['--help']);
+    expect(result.code).toBe(0);
+    const byMove = new Map<string, string[]>();
+    for (const line of result.out.split('\n')) {
+      if (!line.startsWith('  cutover ')) continue;
+      const move = line.trim().split(' ')[1];
+      const lines = byMove.get(move) ?? [];
+      lines.push(line);
+      byMove.set(move, lines);
+    }
+    const times = ['--now-iso', '--deadline-iso'];
+    const flagsOf: Readonly<Record<string, readonly string[]>> = {
+      switch: ['--expected-revision', '--operation-id', '--relaunch-plan-digest', ...times],
+      rollback: ['--expected-revision', '--operation-id', ...times],
+      retire: ['--expected-revision', '--operation-id', ...times],
+      'release-shell': ['--expected-revision', ...times],
+    };
+    for (const [move, flags] of Object.entries(flagsOf)) {
+      const lines = byMove.get(move) ?? [];
+      expect(lines, move).toHaveLength(1);
+      expect(lines[0]?.match(/--[a-z-]+/g), move).toEqual(flags);
+    }
   });
 });

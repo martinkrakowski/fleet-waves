@@ -240,6 +240,7 @@ export * from "./unit-inventory.js";
 export * from "./unit-size-budget.js";
 export * from "./unit-size-recommendation.js";
 export * from "./unlock-suggestions.js";
+export * from "./unsettled-merges.js";
 export * from "./value-objects/index.js";
 export * from "./waiting-start.js";
 export * from "./watch-log-plan.js";
