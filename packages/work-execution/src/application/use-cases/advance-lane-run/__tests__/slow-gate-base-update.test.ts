@@ -1046,6 +1046,11 @@ describe('the base update of an accepted head with a list conflict', () => {
     expect(await run.advance()).toMatchObject(ACCEPTED);
     expect(run.conflictReads).toEqual([]);
     expect(run.replays).toEqual([]);
+
+    // With the clone the same run is read and replayed.
+    const control = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF });
+    expect(await control.advance()).toMatchObject(UPDATED);
+    expect(control.conflictReads).toHaveLength(1);
   });
 
   it.each([
@@ -1056,6 +1061,71 @@ describe('the base update of an accepted head with a list conflict', () => {
     expect(await run.advance()).toMatchObject(ACCEPTED);
     expect(run.conflictReads).toEqual([]);
     expect(run.replays).toEqual([]);
+
+    // The same run in a worktree and of another tool is read and replayed.
+    const control = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF });
+    expect(await control.advance()).toMatchObject(UPDATED);
+    expect(control.conflictReads).toHaveLength(1);
+  });
+
+  const LATER_ANSWERS = [
+    ['the assessment rejects', (run: Run) => {
+      Object.assign(run.deps.acceptanceAssessment!, { assessHeadReceipts: async () => ({ outcome: 'rejected', reason: 'no' }) });
+    }],
+    ['the assessment is unknown', (run: Run) => {
+      Object.assign(run.deps.acceptanceAssessment!, { assessHeadReceipts: async () => ({ outcome: 'unknown', reason: 'no' }) });
+    }],
+    ['the slow checks fail', (run: Run) => {
+      Object.assign(run.deps.evaluateAttemptGate!, { evaluateAttemptGate: async () => ({ verdict: 'failed', reason: 'failed' }) });
+    }],
+  ] as [string, (run: Run) => void][];
+
+  it.each(LATER_ANSWERS)('parks a begun replay without an attempt before anything else is asked: %s', async (_case, answerLater) => {
+    const run = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF });
+    throwOnce(run.attemptRepo, 'saveAttempt', 'before');
+    await expect(run.advance()).rejects.toThrow('stopped');
+    answerLater(run);
+    expect(await run.advance()).toMatchObject(PARKED);
+    await passes(run, 3);
+    expect(await run.state()).toBe('parked');
+    expect((await run.run()).parkCount).toBe(1);
+    expect((await run.entries()).filter((entry) => entry.reasonCode === 'acceptance-rejected')).toEqual([]);
+  });
+
+  it.each(LATER_ANSWERS)('finishes a begun replay with a saved attempt before anything else is asked: %s', async (_case, answerLater) => {
+    const run = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF });
+    throwOnce(run.attemptRepo, 'saveAttempt', 'behind');
+    await expect(run.advance()).rejects.toThrow('stopped');
+    answerLater(run);
+    expect(await run.advance()).toMatchObject({ ...UPDATED, key: run.acceptKey });
+    expect(run.replays).toHaveLength(1);
+    expect(await run.attempts()).toHaveLength(2);
+  });
+
+  it('rejects as before when a begun replay left the branch at its head', async () => {
+    const run = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off: OFF });
+    const looks = countLooks(run);
+    throwOnce(run.deps.executionJournal, 'appendJournalEntry', 'behind');
+    expect(await run.advance()).toMatchObject(UNKNOWN);
+    LATER_ANSWERS[0]![1](run);
+    expect(await run.advance()).toMatchObject({ ...ACCEPTED, reasonCode: 'acceptance-rejected' });
+    expect(looks()).toBe(1);
+  });
+
+  it.each([
+    ['executionJournal', 'alone', OFF], ['attemptRepo', 'alone', OFF],
+    ['executionJournal', 'beside the update of a failed slow check', []], ['attemptRepo', 'beside the update of a failed slow check', []],
+  ] as const)('parks after one repeat when a begun replay cannot be looked up: %s, %s', async (store, _case, off) => {
+    const run = await rejectedRun({ firstSlow: 'passed', conflictAnswers: [], off });
+    throwOnce(run.attemptRepo, 'saveAttempt', 'before');
+    await expect(run.advance()).rejects.toThrow('stopped');
+    const method = store === 'executionJournal' ? 'listJournalEntriesForAttempt' : 'listAttemptsByWorkOrder';
+    Object.assign(run.deps[store], { [method]: async () => { throw new Error('unreadable'); } });
+    expect(await run.advance()).toMatchObject({ ...UNKNOWN, key: run.acceptKey });
+    expect(await run.advance()).toMatchObject({ ...UNKNOWN, key: run.repeatKey });
+    expect(await run.advance()).toMatchObject(PARKED);
+    expect(run.replays).toHaveLength(1);
+    expect(await acceptedResults(run)).toEqual([]);
   });
 
   it('does not move a head that the assessment rejects', async () => {
