@@ -18,6 +18,7 @@ import type { AdoptionsGuard } from '../EnqueueMergeUseCase.use-case.js';
 import type { AdoptedCarryDependencies } from '../merge-pass/premerge-carry-facts.js';
 import type { LandAdoptionRecord } from '../../../domain/land-adoption.js';
 import type { MergeRepoPolicy } from '../../../domain/merge-queue-decider.js';
+import type { BaseBranchValue } from '../../../domain/base-branch.js';
 import type { MergeQueueEntryRecord } from '../../../domain/merge-queue-records.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import {
@@ -73,6 +74,20 @@ function ulidAt(ms: number, ordinal: number): string {
     tailValue = Math.floor(tailValue / 32);
   }
   return prefix + suffix;
+}
+
+/**
+ * The store's own record of one entry, moved to another base: the v2 record a
+ * chain entry is kept as. The queue store is one file, so the record is
+ * rewritten where the adapter keeps it; the adapter reads it back on the next
+ * list and every later write keeps the base.
+ */
+async function moveToBase(stateDir: string, entryId: string, base: BaseBranchValue): Promise<void> {
+  const file = path.join(stateDir, 'merge-queue.json');
+  const stored = JSON.parse(await fs.readFile(file, 'utf8')) as MergeQueueEntryRecord[];
+  const moved = stored.map((record): MergeQueueEntryRecord =>
+    record.entryId === entryId ? { ...record, version: 2, baseBranch: base } : record);
+  await fs.writeFile(file, JSON.stringify(moved), 'utf8');
 }
 
 interface AdoptionQuery {
@@ -141,15 +156,19 @@ interface RigOptions {
   readonly adoptionStore?: AdoptionsGuard['store'];
   readonly adoptedCarry?: false | AdoptedCarry;
   readonly listOverride?: (records: readonly MergeQueueEntryRecord[]) => readonly MergeQueueEntryRecord[];
+  /** The store of the merge queue; absent, the queue is held in memory. */
+  readonly stateDir?: string;
+  /** The base partition the pass reads; absent, the pass reads the main base. */
+  readonly baseBranch?: BaseBranchValue;
 }
 
 function rig(options: RigOptions = {}) {
-  const queue = new MergeQueueRepositoryAdapter();
+  const queue = new MergeQueueRepositoryAdapter(options.stateDir === undefined ? {} : { stateDir: options.stateDir });
   const journal = new LaneRunJournalAdapter();
   const clock = { ms: BASE_MS + 1000 };
   let ordinal = 1;
   const ulid = (): string => ulidAt(BASE_MS + ordinal, ordinal++);
-  const prs = new Map<number, { state: 'open' | 'merged' | 'closed'; headSha: string; mergedAtIso: string | null; mergeCommitOid: string | null }>();
+  const prs = new Map<number, { state: 'open' | 'merged' | 'closed'; headSha: string; mergedAtIso: string | null; mergeCommitOid: string | null; baseRef: string }>();
   const asked: AdoptionQuery[] = [];
   const notifications = { calls: 0 };
   const writes: MergeWriteRequest[] = [];
@@ -190,9 +209,10 @@ function rig(options: RigOptions = {}) {
   const forgeRead: ForgeMergeReadPort = {
     isConfigured: () => true,
     async readForgeMerge(request: ReadForgeMergeRequest) {
-      const pr = prs.get(request.pullRequestNumber) ?? { state: 'open' as const, headSha: HEAD, mergedAtIso: null, mergeCommitOid: null };
+      const pr = prs.get(request.pullRequestNumber) ?? { state: 'open' as const, headSha: HEAD, mergedAtIso: null, mergeCommitOid: null, baseRef: 'main' };
       return {
         outcome: 'ok', prState: pr.state, liveHeadSha: pr.headSha, mergeState: 'clean',
+        baseRef: pr.baseRef,
         mergedAtIso: pr.state === 'merged' ? pr.mergedAtIso : null,
         mergeCommitOid: pr.state === 'merged' ? pr.mergeCommitOid : null,
         contexts: [
@@ -210,7 +230,7 @@ function rig(options: RigOptions = {}) {
       if (number === null || pr === undefined) return { outcome: 'not-found' };
       return { outcome: 'found', pullRequest: {
         number, state: pr.state, mergeState: 'clean', headSha: pr.headSha,
-        headRef: 'feature/branch', baseRef: 'main', isCrossRepository: false,
+        headRef: 'feature/branch', baseRef: pr.baseRef, isCrossRepository: false,
         headRepositoryOwner: OWNER, mergedAtIso: pr.mergedAtIso, closedAtIso: null, mergeCommitSha: pr.mergeCommitOid,
       } };
     },
@@ -273,10 +293,11 @@ function rig(options: RigOptions = {}) {
   const request: RunMergePassRequest = {
     repository: REPOSITORY, repoDigest: DIGEST, projectId: 'proj-1', deadlineIso: DEADLINE,
     policy: policy as unknown as MergeRepoPolicy,
+    ...(options.baseBranch === undefined ? {} : { baseBranch: options.baseBranch }),
   };
   return {
     a, asked, clock, grants, journal, live, notifications, prs, queue, request, useCase, writes,
-    async enqueue(spec: { pullRequest: number; headOid?: string; enqueuedBy?: 'conductor' | 'cli' | 'adopt'; repo?: string; runId?: string | null; ready?: boolean }) {
+    async enqueue(spec: { pullRequest: number; headOid?: string; enqueuedBy?: 'conductor' | 'cli' | 'adopt'; repo?: string; runId?: string | null; ready?: boolean; base?: BaseBranchValue }) {
       const decision = await queue.enqueueMergeEntry({
         repository: { owner: OWNER, repo: spec.repo ?? REPO },
         pullRequest: spec.pullRequest, headOid: spec.headOid ?? HEAD, tier: 2,
@@ -299,7 +320,7 @@ function rig(options: RigOptions = {}) {
           if (applied.outcome === 'applied') record = applied.record;
         }
       }
-      prs.set(spec.pullRequest, { state: 'open', headSha: spec.headOid ?? HEAD, mergedAtIso: null, mergeCommitOid: null });
+      prs.set(spec.pullRequest, { state: 'open', headSha: spec.headOid ?? HEAD, mergedAtIso: null, mergeCommitOid: null, baseRef: spec.base ?? 'main' });
       return record;
     },
     async drop(entryId: string) {
@@ -617,6 +638,48 @@ describe('RunMergePassUseCase live actions', () => {
     expect(released.outcome).toBe('applied');
     expect((await r.pass()).entries[0]).toMatchObject({ decision: 'recorded', reasonCode: 'merge-pr', journalKey: keyOf(2, HEAD2) });
     expect(r.writes.map((write) => write.pullRequestNumber)).toEqual([2]);
+  });
+
+  it('a merging entry of another base does not hold the merge of this base', async () => {
+    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-merge-queue-'));
+    const r = rig({ stateDir });
+    const chain = await r.enqueue({ pullRequest: 1, headOid: HEAD, base: 'chain/x', ready: true });
+    const marked = buildMergingEntry(chain);
+    expect(marked.ok).toBe(true);
+    if (!marked.ok) return;
+    const applied = await r.queue.applyMergeTransition({
+      entryId: chain.entryId, expectedRevision: chain.revision, next: marked.record, successor: null, deadlineIso: DEADLINE,
+    });
+    expect(applied.outcome).toBe('applied');
+    await moveToBase(stateDir, chain.entryId, 'chain/x');
+    const entry = await r.enqueue({ pullRequest: 2, headOid: HEAD2, ready: true });
+
+    expect((await r.pass()).entries.map((row) => [row.entryId, row.decision, row.reasonCode])).toEqual([
+      [entry.entryId, 'recorded', 'merge-pr'],
+    ]);
+    expect(r.writes.map((write) => write.pullRequestNumber)).toEqual([2]);
+    expect((await r.stored(chain.entryId))?.state).toBe('merging');
+  });
+
+  it('a merging entry of the main base does not hold the merge of a chain base', async () => {
+    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-merge-queue-'));
+    const r = rig({ stateDir, baseBranch: 'chain/x' });
+    const main = await r.enqueue({ pullRequest: 1, headOid: HEAD, ready: true });
+    const marked = buildMergingEntry(main);
+    expect(marked.ok).toBe(true);
+    if (!marked.ok) return;
+    const applied = await r.queue.applyMergeTransition({
+      entryId: main.entryId, expectedRevision: main.revision, next: marked.record, successor: null, deadlineIso: DEADLINE,
+    });
+    expect(applied.outcome).toBe('applied');
+    const chain = await r.enqueue({ pullRequest: 2, headOid: HEAD2, base: 'chain/x', ready: true });
+    await moveToBase(stateDir, chain.entryId, 'chain/x');
+
+    expect((await r.pass()).entries.map((row) => [row.entryId, row.decision, row.reasonCode])).toEqual([
+      [chain.entryId, 'recorded', 'merge-pr'],
+    ]);
+    expect(r.writes.map((write) => write.pullRequestNumber)).toEqual([2]);
+    expect((await r.stored(main.entryId))?.state).toBe('merging');
   });
 
   it('a drop before the mark stops the merge', async () => {

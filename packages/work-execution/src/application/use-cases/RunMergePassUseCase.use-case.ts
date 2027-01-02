@@ -627,9 +627,11 @@ export class RunMergePassUseCase implements RunMergePassPort {
     }
 
     // The whole list, not `ordered`: a merging entry stored under another
-    // spelling of the repository still holds this base's one merge slot.
-    this.mergeOpen = !this.queueRecords.some(
-      (record) => typeof record === 'object' && record !== null && record.state === 'merging',
+    // spelling of the repository still holds this base's one merge slot. Only
+    // an entry of the same base holds it: one merge at a time per base, so a
+    // merging entry of another base never holds this one back.
+    this.mergeOpen = !orderMergeQueue(this.queueRecords, undefined, request.baseBranch).some(
+      (record) => record.state === 'merging',
     );
     for (const entry of live) {
       if (!callAllowed(this.deps.nowIso(), request.deadlineIso)) {
