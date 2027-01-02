@@ -531,7 +531,7 @@ describe('the lines a commit message must not carry', () => {
     const head = execFileSync('git', ['-C', lane.worktree, 'hash-object', '-t', 'commit', '-w', '--stdin'], { env: GIT_ENV, input: raw });
     git(lane.worktree, 'update-ref', 'HEAD', head.toString().trim());
     expect(await lane.advance()).toMatchObject(COLLECTED);
-    expect(rawCommit(lane, lane.headOf()) === raw.replace(CO_AUTHOR + '\n', '')).toBe(true);
+    expect(rawCommit(lane, lane.headOf())).toBe(raw.replace(CO_AUTHOR + '\n', ''));
   }, 30_000);
 
   it('stay out of a commit of an earlier round, which is never written again', async () => {
