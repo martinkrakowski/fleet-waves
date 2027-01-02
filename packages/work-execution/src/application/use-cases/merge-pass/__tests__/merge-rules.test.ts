@@ -197,6 +197,55 @@ describe('evaluateMergeRules', () => {
     ]);
   });
 
+  it.each(['copied', 'added', 'modified', 'changed'])('does not count the old path of a file that is %s', async (status) => {
+    const run = (first: string) => makeRig({
+      overrides: {
+        changes: {
+          outcome: 'found',
+          mergeBaseSha: BASE,
+          files: [
+            { path: 'x.md', status: first, previousPath: 'packages/foo/README.md' },
+            { path: 'packages/foo/src/a.ts', status: 'modified', previousPath: null },
+          ],
+          listMayBeCut: false,
+        },
+        packages: { outcome: 'found', packages: ['packages/foo'] },
+      },
+      rules: ['docs'],
+    }).run();
+    expect(await run(status)).toEqual([{ rule: 'docs', verdict: 'refuse', reason: 'docs-not-updated' }]);
+    expect(await run('renamed')).toEqual([{ rule: 'docs', verdict: 'pass' }]);
+  });
+
+  it.each<[string, string, readonly string[], object]>([
+    ['a listed phrase', 'One\nA Forbidden-Phrase here', PHRASES, { verdict: 'refuse', reason: 'phrase-found' }],
+    ['a listed phrase inside a longer word', 'An unforbidden-phrase here', PHRASES, { verdict: 'pass' }],
+    ['a phrase of 80 characters', 'x'.repeat(80), ['x'.repeat(80)], { verdict: 'refuse', reason: 'phrase-found' }],
+    ['a phrase of 81 characters', 'x'.repeat(81), ['x'.repeat(81)], { verdict: 'open', reason: 'phrases-unusable' }],
+    ['the last of 200 phrases', 'has p199 in it', Array.from({ length: 200 }, (_, index) => `p${index}`), { verdict: 'refuse', reason: 'phrase-found' }],
+    ['the last of 201 phrases', 'has p200 in it', Array.from({ length: 201 }, (_, index) => `p${index}`), { verdict: 'open', reason: 'phrases-unusable' }],
+  ])('judges a description with %s', async (_name, body, phrases, answer) => {
+    const rig = makeRig({ overrides: { body: { outcome: 'found', body }, phrases }, rules: ['description'] });
+    expect(await rig.run()).toEqual([{ rule: 'description', ...answer }]);
+  });
+
+  it('enumerates no phrase list of more than 1000', async () => {
+    const enumerated = async (length: number) => {
+      let count = 0;
+      const phrases = new Proxy(Array.from({ length }, () => 'forbidden-phrase'), {
+        ownKeys(target) {
+          count += 1;
+          return Reflect.ownKeys(target);
+        },
+      });
+      const rig = makeRig({ overrides: { phrases }, rules: ['description'] });
+      expect(await rig.run()).toEqual([{ rule: 'description', verdict: 'open', reason: 'phrases-unusable' }]);
+      return count;
+    };
+    expect(await enumerated(1000)).toBe(1);
+    expect(await enumerated(1001)).toBe(0);
+  });
+
   it('asks for no phrases on a private repository', async () => {
     const rig = makeRig({ overrides: { visibility: { outcome: 'found', visibility: 'private' }, body: null, phrases: 'not-read' }, rules: ['description'] });
     expect(await rig.run()).toEqual([{ rule: 'description', verdict: 'pass' }]);
