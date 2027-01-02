@@ -7,6 +7,7 @@ import { MERGE_QUEUE_ENTRY_VERSION } from '../../../../domain/merge-queue-record
 import type { MergeQueueEntryRecord } from '../../../../domain/merge-queue-records.js';
 import type { ReceiptCarryEvidenceResult } from '../../../ports/out/ReceiptCarryEvidencePort.out-port.js';
 import { gatherConductedPremergeCarry } from '../conducted-carry-facts.js';
+import type { HeadCiFailureDetails, CiFailureClass } from '../../../../application/ports/out/CiFailureDetailsPort.out-port.js';
 
 const REVIEWED = '1'.repeat(40);
 const H1 = '2'.repeat(40);
@@ -478,5 +479,115 @@ describe('gatherConductedPremergeCarry', () => {
     expect(await gatherConductedPremergeCarry(r.deps, base)).toEqual({ fact: { status: 'unknown' }, reason: 'no-reviewed-head' });
     expect(r.evidenceCalls).toEqual([]);
     expect(r.ciCalls).toEqual([]);
+  });
+});
+
+describe('reads a red quality check by the shared rule', () => {
+  type QualityFailureFacts = {
+    readonly headSha?: unknown;
+    readonly failureClass?: unknown;
+    readonly qualityOnChangedLines?: unknown;
+    readonly qualityCheckRequired?: unknown;
+    readonly mustPassPassed?: unknown;
+  };
+
+  function mockFailureDetails(details: QualityFailureFacts): {
+    ciFailureDetails: { readHeadCiFailureDetails: (req: { headSha: string; pullRequestNumber?: number; attestation?: unknown }) => Promise<HeadCiFailureDetails> };
+    readCiRule: () => Promise<{ mustPass: string[] }>;
+    attestAllowOldQualityFindings: boolean;
+  } {
+    return {
+      ciFailureDetails: {
+        async readHeadCiFailureDetails(_req: { headSha: string; pullRequestNumber?: number; attestation?: unknown }): Promise<HeadCiFailureDetails> {
+          return {
+            headSha: H1,
+            failureClass: (details.failureClass ?? 'quality-only') as CiFailureClass,
+            qualityCheckRequired: (details.qualityCheckRequired ?? false) as boolean,
+            qualityOnChangedLines: (details.qualityOnChangedLines ?? 'none') as HeadCiFailureDetails['qualityOnChangedLines'],
+            mustPassPassed: (details.mustPassPassed ?? true) as boolean,
+            issues: [],
+            failedChecks: [],
+          };
+        },
+      },
+      readCiRule: async () => ({ mustPass: ['gate'] }),
+      attestAllowOldQualityFindings: true,
+    };
+  }
+
+  function mockFailureDetailsWithSetting(setting: boolean | 'absent', overrides: Partial<QualityFailureFacts> = {}): {
+    ciFailureDetails: { readHeadCiFailureDetails: (req: { headSha: string; pullRequestNumber?: number; attestation?: unknown }) => Promise<HeadCiFailureDetails> };
+    readCiRule: () => Promise<{ mustPass: string[] }>;
+    attestAllowOldQualityFindings: boolean | 'absent';
+  } {
+    return {
+      ciFailureDetails: {
+        async readHeadCiFailureDetails(_req: { headSha: string; pullRequestNumber?: number; attestation?: unknown }): Promise<HeadCiFailureDetails> {
+          return {
+            headSha: H1,
+            failureClass: (overrides.failureClass ?? 'quality-only') as CiFailureClass,
+            qualityCheckRequired: (overrides.qualityCheckRequired ?? false) as boolean,
+            qualityOnChangedLines: (overrides.qualityOnChangedLines ?? 'none') as HeadCiFailureDetails['qualityOnChangedLines'],
+            mustPassPassed: (overrides.mustPassPassed ?? true) as boolean,
+            issues: [],
+            failedChecks: [],
+          };
+        },
+      },
+      readCiRule: async () => ({ mustPass: ['gate'] }),
+      attestAllowOldQualityFindings: setting,
+    };
+  }
+
+  function mockFailureDetailsError(_overrides: Partial<QualityFailureFacts> = {}): {
+    ciFailureDetails: { readHeadCiFailureDetails: (req: { headSha: string; pullRequestNumber?: number; attestation?: unknown }) => Promise<HeadCiFailureDetails> };
+    readCiRule: () => Promise<{ mustPass: string[] }>;
+    attestAllowOldQualityFindings: boolean;
+  } {
+    return {
+      ciFailureDetails: {
+        async readHeadCiFailureDetails(_req: { headSha: string; pullRequestNumber?: number; attestation?: unknown }): Promise<HeadCiFailureDetails> {
+          throw new Error('details down');
+        },
+      },
+      readCiRule: async () => ({ mustPass: ['gate'] }),
+      attestAllowOldQualityFindings: true,
+    };
+  }
+
+  const runWithMock = async (carryQuality: ReturnType<typeof mockFailureDetails> | ReturnType<typeof mockFailureDetailsWithSetting> | ReturnType<typeof mockFailureDetailsError>) => {
+    const r = rig({
+      answers: {
+        [`${REVIEWED}>${REVIEWED}`]: { ok: true, newHeadParents: [MAIN_PARENT], secondParentOnBase: null, mainRangeBaseSha: null, automaticMergeTreeSha: null, newHeadTreeSha: TREE, prChangedPaths: PATHS },
+        [`${REVIEWED}>${H1}`]: clean(REVIEWED),
+      },
+      ci: 'failed',
+      journal: [premergeResult(REVIEWED, 'premerge-success')],
+    });
+    const reviewed = entry({ entryId: '01JB0000000000000000000000', headOid: REVIEWED, enqueuedBy: 'conductor', supersedes: null, state: 'superseded' });
+    const current = entry({ entryId: '01JB0000000000000000000001', headOid: H1, supersedes: reviewed.entryId });
+    const deps = {
+      ...r.deps,
+      carryQuality,
+      receiptCarryEvidence: r.deps.receiptCarryEvidence,
+    };
+    return gatherConductedPremergeCarry(deps, { entry: current, repoRecords: [reviewed, current], mirrorDigest: '0123456789ab', deadlineIso: DEADLINE });
+  };
+
+  const cases: Array<[string, ReturnType<typeof mockFailureDetails> | ReturnType<typeof mockFailureDetailsWithSetting> | ReturnType<typeof mockFailureDetailsError>, 'eligible' | 'ineligible' | 'unknown', string | undefined]> = [
+    ['carries past an old finding with the setting on', mockFailureDetails({}), 'eligible', undefined],
+    ['parks the same head with the setting off', mockFailureDetailsWithSetting(false), 'ineligible', 'ci-red'],
+    ['parks a finding on a changed line', mockFailureDetailsWithSetting(true, { qualityOnChangedLines: 'some' }), 'ineligible', 'ci-red'],
+    ['waits when the lines cannot be read', mockFailureDetailsError(), 'unknown', 'ci-error'],
+  ];
+
+  it.each(cases)('%s', async (name, carryQuality, expectedStatus, expectedReason) => {
+    const out = await runWithMock(carryQuality);
+    expect(out.fact.status).toBe(expectedStatus);
+    if (expectedReason !== undefined) {
+      expect(out.reason).toBe(expectedReason);
+    } else {
+      expect(out.reason).toBeNull();
+    }
   });
 });
