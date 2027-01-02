@@ -277,6 +277,7 @@ export type LaneRunWaitReason =
   | "stop-draining"
   | "stop-grace-exceeded"
   | "gate-congested"
+  | "quality-check-unreadable"
   | "halted";
 
 export const LANE_RUN_WAIT_REASONS: ReadonlySet<string> = new Set([
@@ -297,6 +298,7 @@ export const LANE_RUN_WAIT_REASONS: ReadonlySet<string> = new Set([
   "stop-draining",
   "stop-grace-exceeded",
   "gate-congested",
+  "quality-check-unreadable",
   "halted",
 ]);
 

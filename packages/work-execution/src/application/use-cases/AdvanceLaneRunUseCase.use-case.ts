@@ -76,7 +76,7 @@ import type { PrepareBriefPackagePort } from '../ports/in/PrepareBriefPackagePor
 import type { ReviewAssessmentPort } from '../ports/out/ReviewAssessmentPort.out-port.js';
 import type { AcceptanceAssessmentPort } from '../ports/out/AcceptanceAssessmentPort.out-port.js';
 import type { CiFailureDetailsPort } from '../ports/out/CiFailureDetailsPort.out-port.js';
-import type { CiStatePort } from '../ports/out/CiStatePort.out-port.js';
+import type { CiStatePort, ReadHeadCiStateRequest } from '../ports/out/CiStatePort.out-port.js';
 import type { ForgeReadPort } from '../ports/out/ForgeReadPort.out-port.js';
 import type { ForgeAncestryPort } from '../ports/out/ForgeAncestryPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
@@ -97,7 +97,8 @@ import type { MergeTrainPartnerOptions } from './advance-lane-run/merge-train-pa
 import { laneRunParkedConductCount } from '../../domain/lane-run-step-facts.js';
 import { isCalendarDateTime } from '../../domain/plain-record-reads.js';
 import type { LaneRunRecord } from '../../domain/lane-run-records.js';
-import type { LaneRunDecision } from '../../domain/lane-run-decider.js';
+import type { LaneRunStateValue } from '../../domain/value-objects/LaneRunState.vo.js';
+import type { LaneRunDecision, LaneRunFacts } from '../../domain/lane-run-decider.js';
 import { nextLaneRunAction, nextLaneRunActionUnderCreditHold } from '../../domain/lane-run-decider.js';
 import { holdNewModelWork } from '../../domain/new-model-work-hold.js';
 import { ciUnreadableExhausted } from '../../domain/lane-run-records.js';
@@ -382,7 +383,10 @@ export interface AdvanceLaneRunDependencies {
    * the base too is replayed onto a newer `main` once per round, and is checked and reviewed again; absent means off.
    */
   readonly acceptanceBaseUpdate?: Pick<WorkspacePort, 'refreshFromMain' | 'resolveBaseTip'>;
-  /** Tells `acceptanceBaseUpdate` whether the unit broke the failing tests; absent means off. */
+  /**
+   * Tells `acceptanceBaseUpdate` whether the unit broke the failing tests; it also tells the park for failing tests
+   * outside the unit whether the unit broke them. Absent means off.
+   */
   readonly failingTestsOnBase?: FailingTestsOnBasePort;
   /**
    * When it is present, the brief of a fix round that a CI failure opened names the merged tree the checks ran on;
@@ -450,6 +454,16 @@ export interface AdvanceLaneRunDependencies {
    * → a CI failure after the review rounds are spent parks `ci-failed-no-rounds` as before.
    */
   readonly ciFailureDetails?: CiFailureDetailsPort;
+  /**
+   * `policy.conductor.attestAllowOldQualityFindings`: only when `true` may a premerge release carry to a head with a red
+   * quality check whose findings are all on old lines, as for the owner attestation; absent → such a head parks.
+   */
+  readonly attestAllowOldQualityFindings?: boolean;
+  /**
+   * The checks that must have passed, as the owner attestation reads them from the merge policy. Absent → a red
+   * quality check never lets a premerge release carry to a new head.
+   */
+  readonly readCiRule?: () => Promise<NonNullable<ReadHeadCiStateRequest['attestation']>>;
   /** CB41: the CI-fix round budget (`policy.conductor.ciFixRounds`); absent → 1, 0 turns the round off. */
   readonly ciFixRounds?: number;
   /**
@@ -464,6 +478,18 @@ export interface AdvanceLaneRunDependencies {
   readonly detachedReviews?: boolean;
   /** Starts a detached review and reads its state; never its verdict, which is only the recorded receipt. */
   readonly reviewJobs?: ReviewJobPort;
+}
+
+/** The CI read the unreadable streak counts: in `merging`, that of the moved pull request head, which a readable one ends. */
+function ciReadOf(
+  decision: LaneRunDecision,
+  facts: LaneRunFacts,
+): { readonly state: LaneRunStateValue; readonly ci: string; readonly head12: string | null } {
+  if (facts.state !== 'merging') {
+    return facts;
+  }
+  const unreadable = decision.kind === 'wait' && decision.reason === 'quality-check-unreadable';
+  return { state: 'watching-ci', ci: unreadable ? 'unknown' : 'passed', head12: facts.pr?.head12 ?? null };
 }
 
 /** The request shape the pure readers take for granted; anything else is a usage error. */
@@ -711,7 +737,9 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
     const tracked = decision.kind === 'park'
       ? { ok: true as const, record: recordIn }
       : await trackCiUnreadable(
-        this.ctx, recordIn, facts, reconcilingUnknownCi || (decision.kind === 'wait' && decision.reason === 'ci-unknown'), request,
+        this.ctx, recordIn, ciReadOf(decision, facts),
+        reconcilingUnknownCi || (decision.kind === 'wait' && (decision.reason === 'ci-unknown' || decision.reason === 'quality-check-unreadable')),
+        request,
       );
     if (!tracked.ok) {
       return tracked.result;
@@ -839,8 +867,9 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
       (await worktreeCleanOf(this.ctx, gathered.latestAttempt))
     ) {
       const outside = await outsideOwnedGateOf(this.ctx, record, gathered.latestAttempt, gathered.attemptRecords);
-      if (outside.spent !== null) {
-        return parkFailingOutsideOwned(this.ctx, record, outside.spent, decision.parkedFrom, request);
+      const unrelated = await parkFailingOutsideOwned(this.ctx, record, outside, decision.parkedFrom, request);
+      if (unrelated !== null) {
+        return unrelated;
       }
     }
     return performPark(this.ctx, record, decision.reason, decision.qualifier, decision.parkedFrom, request, decision.detail);

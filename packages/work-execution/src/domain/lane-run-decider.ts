@@ -401,6 +401,8 @@ export interface LaneRunFacts {
   readonly premergeCarry?: PremergeCarry | null;
   /** U6: the head move was definitively refused by the carry evidence (not merely unanswered); absent reads as false. */
   readonly premergeCarryRefused?: boolean;
+  /** The release would carry, but what is red in the moved head's CI could not be read; absent reads as false. */
+  readonly premergeCarryQualityUnreadable?: boolean;
   /** KS7b: what the merge queue made of the run's enqueued head at (round, `head12`), from the journal. */
   readonly mergeEnqueue: LaneRunMergeEnqueueFact;
   /** The number of the repeated hand-off that is due after a conflict drop, its park and a resume; `'used-up'` at the limit, null when none is due. */
@@ -539,6 +541,8 @@ export type LaneRunWaitReason =
   | 'session-stagger'
   | 'stop-unconfirmed' | 'facts-inconsistent' | 'stop-draining' | 'stop-grace-exceeded'
   | 'gate-congested'
+  // The release would carry to the moved head, but what is red in its CI could not be read; the wait has an end.
+  | 'quality-check-unreadable'
   | 'review-seat-unavailable' | 'manifest-unreadable'
   // CB20: a conductor halt is in force and no stop is pending: the run waits, and continues when the halt lifts.
   | 'halted';
@@ -789,10 +793,12 @@ function laneRunPrHeadMovedOf(facts: LaneRunFacts): boolean {
  * merge, a lane-authored change, red CI, a non-merge move) parks `branch-behind`
  * through the strict-path exit of `laneRunBranchBehindExit`, rather than waiting
  * on a receipt that can never match. An unanswered question (no evidence port,
- * CI pending, an unreadable mirror) is not a refusal and returns null. Total.
+ * CI pending, an unreadable mirror) is not a refusal and returns null, except that
+ * a red CI whose details stay unreadable too long ends as one. Total.
  */
-function laneRunHeadMoveRefusedPark(facts: LaneRunFacts): LaneRunDecision | null {
-  if (facts.premergeCarryRefused !== true) {
+function laneRunHeadMoveRefusedPark(record: LaneRunRecord, facts: LaneRunFacts, now: number): LaneRunDecision | null {
+  const unreadableTooLong = facts.premergeCarryQualityUnreadable === true && ciUnreadableExhausted(record, facts.pr?.head12 ?? null, now);
+  if (facts.premergeCarryRefused !== true && !unreadableTooLong) {
     return null;
   }
   const exit = laneRunBranchBehindExit({ mergePath: 'strict', branchBehind: true, overlapOnMain: true });
@@ -813,7 +819,7 @@ function laneRunHeadMoveRefusedPark(facts: LaneRunFacts): LaneRunDecision | null
  * the head-move rule decides first, and only an unmoved head parks on it (its
  * key is spent, so nothing is posted again).
  */
-function laneRunPremergeDecision(record: LaneRunRecord, facts: LaneRunFacts): LaneRunDecision | null {
+function laneRunPremergeDecision(record: LaneRunRecord, facts: LaneRunFacts, now: number): LaneRunDecision | null {
   if (facts.premergePost === 'refused') {
     return { kind: 'park', reason: 'step-refused', qualifier: 'premerge', parkedFrom: facts.state };
   }
@@ -847,7 +853,10 @@ function laneRunPremergeDecision(record: LaneRunRecord, facts: LaneRunFacts): La
     facts.pr !== null && laneRunPrHeadMovedOf(facts)
   ) {
     if (!premergeCarryMatches(facts.premergeCarry, facts.headSha, facts.pr.headSha)) {
-      return laneRunHeadMoveRefusedPark(facts) ?? { kind: 'wait', reason: 'premerge-pending' };
+      return laneRunHeadMoveRefusedPark(record, facts, now) ?? {
+        kind: 'wait',
+        reason: facts.premergeCarryQualityUnreadable === true ? 'quality-check-unreadable' : 'premerge-pending',
+      };
     }
     postHead12 = facts.pr.head12;
   }
@@ -1890,7 +1899,7 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
     }
     // KS7a-2 (D20): the `premerge` post is the merge hold, read before the
     // policy-grant park and the merge tail; null falls through to them.
-    const premerge = laneRunPremergeDecision(record, facts);
+    const premerge = laneRunPremergeDecision(record, facts, now);
     if (premerge !== null) {
       return premerge;
     }
@@ -2194,7 +2203,7 @@ export function evaluateGlobalLaneRunGuards(
         facts.pr !== null &&
         laneRunPrHeadMovedOf(facts) &&
         laneRunMergeHold(record.tier, facts.preMerge, record.round).kind === 'released'
-          ? laneRunHeadMoveRefusedPark(facts)
+          ? laneRunHeadMoveRefusedPark(record, facts, now)
           : null;
       if (refusedMove !== null) {
         return refusedMove;
