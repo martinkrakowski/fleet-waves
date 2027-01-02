@@ -33,6 +33,7 @@ import { failingTestReportsOf, failingTestReportText } from '../../../domain/gat
 import type { FailingTestReport } from '../../../domain/gate-failure-report.js';
 import { outsideOwnedBriefText, outsideOwnedGateOf, parkFailingOutsideOwned } from './outside-owned.js';
 import { isNonFinalLaneRunOutcome, LANE_RUN_JOURNAL_OUTCOMES, type LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
+import { isTestFile } from '../../../domain/brief-test-references.js';
 import type { LaneRunReviewKind } from '../../../domain/lane-run-review-facts.js';
 import {
   isLaneRunReviewUnreachableDetail,
@@ -48,7 +49,7 @@ import {
   laneRunReviewSeatAvailability,
   laneRunReviewSeatUsage,
 } from '../../../domain/lane-run-review-facts.js';
-import { buildLaneRunStepKey, head12Of, LANE_RUN_MAX_REVIEW_RETRY, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
+import { buildLaneRunStepKey, head12Of, LANE_RUN_MAX_REVIEW_RETRY, laneRunParkLabelKey, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
 import type { ParsedLaneRunKey } from '../../../domain/lane-run-keys.js';
 import {
   decideConductorReviewOutcome,
@@ -57,8 +58,10 @@ import {
   reviewTransportBusyBackoffMs,
 } from '../../../domain/lane-run-decider.js';
 import { decideStoredReviewOutcome } from '../../../domain/stored-review-outcome.js';
+import { LANE_RUN_MAX_ROUND, laneRunFixRoundLimitOf } from '../../../domain/lane-run-records.js';
 import type { LaneRunRecord, LaneRunReviewRetryStep } from '../../../domain/lane-run-records.js';
 import type { LaneRunDecision, LaneRunFacts, LaneRunReviewFact, LaneRunSeatFact } from '../../../domain/lane-run-decider.js';
+import { laneRunAttemptPlacement, laneRunCiFixRoundsUsed } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { AbortWorktreeRunResult, WorktreeRunState } from '../../../application/ports/out/ExecutionRunnerPort.out-port.js';
 import type { RunnerForAttemptResult } from '../../../application/ports/out/RunnerForAttemptPort.out-port.js';
@@ -92,7 +95,7 @@ import { conductedRunnerOf } from './conducted-host.js';
 import { convergingScopeOf } from './converging-reviews.js';
 import type { ConvergingReceiptReader, ConvergingScope } from './converging-reviews.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
-import { appendRunIntent, appendRunResult, intentMintedIdOf, OUTSIDE_SCOPE_RULES, performPark, refusedResult, saveOrRefuse } from './step-context.js';
+import { appendRunIntent, appendRunResult, intentMintedIdOf, OUTSIDE_SCOPE_RULES, performEnter, performPark, refusedResult, saveOrRefuse } from './step-context.js';
 import { keyRecordedSeat } from './fix-seat-key.js';
 import { CI_MERGED_TREE_OFF, ciFailedAtIsoOf, ciMergedTreeOf, type CiMergedTreeDetail } from './ci-merged-tree.js';
 import { lastDispatchLeftDirtyWorktree } from './dirty-handover.js';
@@ -3874,14 +3877,236 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
   }
   // The journal says what the lane was told: a section left out of the brief was omitted.
   const mergedTreeDetail: CiMergedTreeDetail | null = mergedTree.detail === 'merged-tree-told' && rendered.value.mergedTreeIncluded !== true ? 'merged-tree-omitted' : mergedTree.detail;
+  const briefText = outside?.onlyOutside === true ? outsideOwnedBriefText(rendered.value.briefText) : rendered.value.briefText;
   return fixDispatchStep(wired, {
     prior: context.prior,
     entries: context.entries,
     round: context.round,
     manifest: verified.value.manifest,
     recordedHost: briefRead.value.recordedHost,
-    briefText: outside?.onlyOutside === true ? outsideOwnedBriefText(rendered.value.briefText) : rendered.value.briefText,
+    briefText: frozenHeadOf(context.entries, record) === context.head ? testsOnlyBriefText(briefText) : briefText,
     numberedFixes: rendered.value.numberedFixes,
     mergedTreeDetail,
   });
+}
+
+/** The plain detail of the entry that grants a run its one tests-only round, with the head it was granted at. */
+const TESTS_ONLY_MARK = /^tests-only-round-([0-9a-f]{12})$/;
+
+/** The instruction of every correction brief, and the sentence a tests-only round adds to it. */
+const NUMBERED_ITEMS_SENTENCE = 'fix exactly the numbered items;';
+const TESTS_ONLY_SENTENCE =
+  'change test files only: every other file is frozen, and a change to one ends this run; ' +
+  'if an item needs a change outside the test files, commit nothing and say so;';
+
+function testsOnlyBriefText(briefText: string): string {
+  return briefText.replace(NUMBERED_ITEMS_SENTENCE, `${NUMBERED_ITEMS_SENTENCE} ${TESTS_ONLY_SENTENCE}`);
+}
+
+/** The head a journal entry marks for a tests-only round, or null for every other entry. */
+function markedHeadOf(entry: LaneRunJournalEntryRecord): string | null {
+  if (entry.kind !== 'result' || entry.outcome !== 'completed' || entry.reasonCode !== null || entry.key === null) {
+    return null;
+  }
+  return parseLaneRunKey(entry.key)?.kind === 'park-label' ? (TESTS_ONLY_MARK.exec(entry.detail ?? '')?.[1] ?? null) : null;
+}
+
+/** The run's first mark, whether `fixing` was entered after it, and the entries after it; null without one. */
+function markedRoundOf(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+): { readonly head12: string; readonly entered: boolean; readonly later: readonly LaneRunJournalEntryRecord[] } | null {
+  for (const [index, entry] of entries.entries()) {
+    const head12 = entry.runId === runId ? markedHeadOf(entry) : null;
+    if (head12 !== null) {
+      const later = entries.slice(index + 1);
+      return { head12, entered: later.some((next) => next.kind === 'conduct' && next.runId === runId && next.state === 'fixing'), later };
+    }
+  }
+  return null;
+}
+
+/** The mark of the run's tests-only round, and whether the run has entered `fixing` after it. An intent is no mark. */
+export function testsOnlyMarkOf(
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+): { readonly head12: string; readonly entered: boolean } | null {
+  const marked = markedRoundOf(entries, runId);
+  return marked === null ? null : { head12: marked.head12, entered: marked.entered };
+}
+
+/** The marked head while its product files are frozen: from the entry into the round until a CI-fix round follows it. */
+function frozenHeadOf(entries: readonly LaneRunJournalEntryRecord[], record: LaneRunRecord): string | null {
+  const marked = markedRoundOf(entries, record.runId);
+  const frozen =
+    marked?.entered === true && laneRunCiFixRoundsUsed(marked.later, record.runId, laneRunFixRoundLimitOf(record)) === 0;
+  return frozen ? marked.head12 : null;
+}
+
+/** Whether two heads are known to differ in test files only. A difference that is empty or cannot be read is not. */
+async function onlyTestsChanged(
+  ctx: AdvanceStepContext,
+  latest: AttemptRecord,
+  fromSha: string,
+  toSha: string,
+): Promise<boolean> {
+  if (fromSha === toSha) {
+    return true;
+  }
+  const changed = await changedPathsOf(ctx, { ...latest, baseCommit: fromSha }, toSha);
+  return changed !== null && changed.length > 0 && changed.every(isTestFile);
+}
+
+/**
+ * Whether the last round left every product file alone: the head is compared with the newest head collected before
+ * that round. An attempt whose record is missing has an unknown head, so the answer is no.
+ */
+async function lastRoundChangedOnlyTests(
+  ctx: AdvanceStepContext,
+  runId: string,
+  latest: ArtifactBearingAttempt,
+  attemptRecords: readonly (AttemptRecord | null)[],
+  entries: readonly LaneRunJournalEntryRecord[],
+): Promise<boolean> {
+  const before = [...attemptRecords].reverse().find((attempt) => {
+    if (attempt === null) {
+      return true;
+    }
+    const placement = isArtifactBearing(attempt) ? laneRunAttemptPlacement(entries, runId, attempt.id) : null;
+    return placement !== null && placement.round < LANE_RUN_MAX_ROUND;
+  });
+  return before?.artifacts
+    ? onlyTestsChanged(ctx, latest, before.artifacts.headCommit, latest.artifacts.headCommit)
+    : false;
+}
+
+/**
+ * Whether the newest brief check and code review at the head leave only test findings: at least one failed, and every
+ * serious in-scope finding of each failed one names a test file. The scope is the lane's whole change, so a finding
+ * on a product file of an earlier round counts. What cannot be read is no.
+ */
+async function onlyTestFindingsLeft(
+  ctx: AdvanceStepContext,
+  latest: ArtifactBearingAttempt,
+  attemptRecords: readonly (AttemptRecord | null)[],
+  results: ReturnType<typeof reviewResultKeysAtHead>,
+): Promise<boolean> {
+  const head = latest.artifacts.headCommit;
+  const failed = (['brief-check', 'code-review'] as const).flatMap((kind) => {
+    const newest = results.find((result) => result.step === kind);
+    return newest?.reasonCode === 'review-failed' ? [newest] : [];
+  });
+  const changed = failed.length === 0 ? null : await changedPathsOf(ctx, latest, head);
+  if (changed === null) {
+    return false;
+  }
+  for (const review of failed) {
+    const receipt = await candidateReceiptOf(ctx, latest, review, attemptRecords);
+    const findings = receipt === null ? [] : await inScopeFindingsOf(ctx, latest, head, receipt.findings, changed);
+    const serious = findings.filter((finding) => finding.severity === 'blocker' || finding.severity === 'major');
+    const onTests = serious.every((finding) => {
+      const path = normalisedRepoPathOf(finding.filePath ?? '', latest.worktreePath);
+      return path !== null && isTestFile(path);
+    });
+    if (serious.length === 0 || !onTests) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** The states in which a run can learn that its last round is spent and a review still fails. */
+const TESTS_ONLY_START_STATES: readonly LaneRunStateValue[] = ['collecting', 'gating', 'brief-check', 'code-review'];
+
+/**
+ * `policy.conductor.testsOnlyFixRound`: in place of the park of a run whose rounds are spent, one more correction
+ * round when the last round changed no product file and only its tests are criticised. The journal mark is written
+ * before `fixing` is entered, so a restart goes on with the same round and never starts a second. Null means the park.
+ */
+export async function startTestsOnlyRound(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+  decision: Extract<LaneRunDecision, { readonly kind: 'park' }>,
+  entries: readonly LaneRunJournalEntryRecord[],
+  request: AdvanceLaneRunRequest,
+): Promise<AdvanceLaneRunResult | null> {
+  const { state, gate } = gathered.facts;
+  const latest = gathered.latestAttempt;
+  if (
+    ctx.deps.testsOnlyFixRound !== true ||
+    decision.reason !== 'blocker-after-round-2' ||
+    record.round !== LANE_RUN_MAX_ROUND ||
+    laneRunFixRoundLimitOf(record) !== LANE_RUN_MAX_ROUND ||
+    !TESTS_ONLY_START_STATES.includes(state) ||
+    gate === 'failed' ||
+    latest === null ||
+    !isArtifactBearing(latest)
+  ) {
+    return null;
+  }
+  const head12 = head12Of(latest.artifacts.headCommit);
+  if (head12 === null) {
+    return null;
+  }
+  const mark = testsOnlyMarkOf(entries, record.runId);
+  if (mark !== null) {
+    return mark.head12 === head12 && !mark.entered ? performEnter(ctx, record, state, 'fixing', request) : null;
+  }
+  try {
+    const granted =
+      (await lastRoundChangedOnlyTests(ctx, record.runId, latest, gathered.attemptRecords, entries)) &&
+      (await onlyTestFindingsLeft(ctx, latest, gathered.attemptRecords, reviewResultKeysAtHead(entries, record.runId, head12)));
+    if (!granted) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  const built = laneRunParkLabelKey(record.runId, ctx.deps.newUlid());
+  if (!built.ok) {
+    return { outcome: 'refused', reason: 'invalid-request' };
+  }
+  const refused =
+    (await appendRunIntent(ctx, request, built.key, null)) ??
+    (await appendRunResult(ctx, request, built.key, 'completed', null, `tests-only-round-${head12}`));
+  return refused === null ? performEnter(ctx, record, state, 'fixing', request) : refusedResult(refused);
+}
+
+/**
+ * The frozen files of a tests-only round, judged before the gate and every review of its new head: a changed product
+ * file, or a change that cannot be read, parks the run. Null lets the decision stand. The setting is not read: a
+ * round that has started ends under the same rules.
+ */
+export async function parkOnProductChange(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+  decision: LaneRunDecision,
+  entries: readonly LaneRunJournalEntryRecord[],
+  request: AdvanceLaneRunRequest,
+): Promise<AdvanceLaneRunResult | null> {
+  const latest = gathered.latestAttempt;
+  if (decision.kind !== 'enter' || decision.to !== 'gating' || gathered.facts.state !== 'collecting' || latest === null || !isArtifactBearing(latest)) {
+    return null;
+  }
+  const frozen = frozenHeadOf(entries, record);
+  const head = latest.artifacts.headCommit;
+  if (frozen === null || head12Of(head) === frozen) {
+    return null;
+  }
+  // Only the round's own change is frozen: its work starts at the marked head and keeps the base. A head after the
+  // round's own, or the same commits replayed onto a newer base, is not its change. A missing record leaves that unknown.
+  const earlier = [...gathered.attemptRecords].reverse().find(
+    (attempt) => attempt === null || (isArtifactBearing(attempt) && attempt.artifacts.headCommit !== head),
+  );
+  if (
+    earlier?.artifacts &&
+    (head12Of(earlier.artifacts.headCommit) !== frozen ||
+      earlier.baseCommit !== latest.baseCommit ||
+      (await onlyTestsChanged(ctx, latest, earlier.artifacts.headCommit, head)))
+  ) {
+    return null;
+  }
+  return performPark(ctx, record, 'blocker-after-round-2', null, 'collecting', request);
 }

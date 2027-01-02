@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -22,6 +23,43 @@ import {
 
 const PIPE_HOLDING = '';
 const REDIRECTED = '>/dev/null 2>&1';
+
+/** The time limit of the runs below; no other timer of a run has this length. */
+const RUN_TIMEOUT_MS = 30_000;
+
+/**
+ * Lets a time limit of RUN_TIMEOUT_MS pass as soon as the command has written its pid file, and never before: a
+ * busy host can take longer to start a shell than any fixed limit. It is plain text because one test runs it in a
+ * process of its own. The poll is gone once the limit has passed, so it is no handle that keeps a process open.
+ */
+const HOLD_TIMEOUT = `(pidFile, timeoutMs, readFileSync) => {
+  const realSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (callback, ms, ...rest) => {
+    if (ms !== timeoutMs) return realSetTimeout(callback, ms, ...rest);
+    const poll = setInterval(() => {
+      try {
+        if (!readFileSync(pidFile, 'utf8').endsWith('\\n')) return;
+      } catch {
+        return;
+      }
+      clearInterval(poll);
+      callback(...rest);
+    }, 20);
+    return poll;
+  };
+  return () => { globalThis.setTimeout = realSetTimeout; };
+}`;
+
+/** Runs `start` with the time limit held until `pidFile` is written. */
+async function withHeldTimeout<T>(pidFile: string, start: () => Promise<T>): Promise<T> {
+  const hold = new Function(`return ${HOLD_TIMEOUT}`)() as (file: string, ms: number, read: typeof readFileSync) => () => void;
+  const release = hold(pidFile, RUN_TIMEOUT_MS, readFileSync);
+  try {
+    return await start();
+  } finally {
+    release();
+  }
+}
 
 /**
  * A shell that starts a TERM-ignoring grandchild in its own process group,
@@ -64,7 +102,8 @@ function killIfAlive(pid: number): void {
 }
 
 /** Runs one `runSpawnOutcome` in its own node process that holds no other handle. */
-async function runStandalone(dir: string, args: readonly string[], options: SpawnRunOptions) {
+async function runStandalone(pidFile: string, args: readonly string[], options: SpawnRunOptions) {
+  const dir = dirname(pidFile);
   const source = await readFile(new URL('../spawn-run.ts', import.meta.url), 'utf8');
   const { outputText } = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
@@ -74,7 +113,9 @@ async function runStandalone(dir: string, args: readonly string[], options: Spaw
   await writeFile(modulePath, outputText);
   await writeFile(
     mainPath,
-    `import { runSpawnOutcome } from ${JSON.stringify(pathToFileURL(modulePath).href)};
+    `import { readFileSync } from 'node:fs';
+import { runSpawnOutcome } from ${JSON.stringify(pathToFileURL(modulePath).href)};
+(${HOLD_TIMEOUT})(${JSON.stringify(pidFile)}, ${JSON.stringify(options.timeoutMs)}, readFileSync);
 const outcome = await runSpawnOutcome('/bin/sh', ${JSON.stringify(args)}, ${JSON.stringify(options)});
 process.stdout.write(JSON.stringify(outcome));
 `,
@@ -108,7 +149,7 @@ describe.skipIf(process.platform === 'win32')('runSpawnOutcome process group ter
     'kills a TERM-ignoring %s grandchild in the detached process group when the direct child exits on timeout',
     async (_kind, redirect) => {
       await withPidFiles(['pid'], async ([pidFile]) => {
-        const outcome = await startParent(redirect, pidFile!, { timeoutMs: 500 });
+        const outcome = await withHeldTimeout(pidFile!, () => startParent(redirect, pidFile!, { timeoutMs: RUN_TIMEOUT_MS }));
         await expectGone(await readPid(pidFile!));
         expect(outcome).toMatchObject({ exitCode: null, signal: 'SIGKILL' });
         expect(outcome.error).toContain('timeout');
@@ -137,9 +178,9 @@ describe.skipIf(process.platform === 'win32')('runSpawnOutcome process group ter
   it('settles a timed-out run in a standalone process when the drain timer is the only handle left', async () => {
     await withPidFiles(['pid'], async ([pidFile]) => {
       const { stdout } = await runStandalone(
-        dirname(pidFile!),
+        pidFile!,
         ['-c', parentScript(REDIRECTED), 'sh', pidFile!],
-        { timeoutMs: 500, killGraceMs: 100 },
+        { timeoutMs: RUN_TIMEOUT_MS, killGraceMs: 100 },
       );
       expect(JSON.parse(stdout)).toMatchObject({ exitCode: null, signal: 'SIGKILL' });
       await expectGone(await readPid(pidFile!));

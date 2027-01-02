@@ -92,6 +92,7 @@ import type { PremergeMode } from '../../domain/lane-run-transitions.js';
 import { checkLeaseHeld } from '../../domain/lane-run-lease.js';
 import type { LeaseRefusal } from '../../domain/lane-run-lease.js';
 import { laneRunJournalState } from '../../domain/lane-run-journal.js';
+import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import type { SavedEditsSteps } from './advance-lane-run/take-edits-out.js';
 import type { MergeTrainPartnerOptions } from './advance-lane-run/merge-train-partner.js';
 import { laneRunParkedConductCount } from '../../domain/lane-run-step-facts.js';
@@ -123,7 +124,7 @@ import { abandonAmbiguousIntentForStop, performAbandonGate, performCancel, perfo
 import { finishCollectSizeDecision, performCollect, performGate } from './advance-lane-run/collect-gate.js';
 import { performReceive } from './advance-lane-run/receive.js';
 import { performReconcile } from './advance-lane-run/reconcile.js';
-import { performReview, reconcileReview, startCodeReviewBesideBriefCheck } from './advance-lane-run/review-fix.js';
+import { parkOnProductChange, performReview, reconcileReview, startCodeReviewBesideBriefCheck, startTestsOnlyRound } from './advance-lane-run/review-fix.js';
 import { performAccept, performOpenPr, performPush } from './advance-lane-run/merge.js';
 import { dropHeldMergeEntryForForceStop, performMergeEnqueue } from './advance-lane-run/merge-enqueue.js';
 import { performCiFailure, performPremerge } from './advance-lane-run/premerge.js';
@@ -468,6 +469,11 @@ export interface AdvanceLaneRunDependencies {
   /** CB41: the CI-fix round budget (`policy.conductor.ciFixRounds`); absent → 1, 0 turns the round off. */
   readonly ciFixRounds?: number;
   /**
+   * `policy.conductor.testsOnlyFixRound`: when `true`, a run whose rounds are spent gets one more round when only its
+   * tests are criticised; absent or `false` parks it as before.
+   */
+  readonly testsOnlyFixRound?: boolean;
+  /**
    * `policy.conductor.ciRerunFailedOnce`: when `true`, the failed jobs of a watched head's required workflow are
    * rerun once through `CiFailureDetailsPort` (`ciRerunFactOf` in `watching-ci`) while the CI fact reads pending.
    * Wired by `buildLiveConductorDriver`; absent or `false` leaves reruns off.
@@ -717,7 +723,8 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
       decision = decide(decisionRecord, gathered.facts, request.nowIso);
     }
     const sizePark = await finishCollectSizeDecision(this.ctx, decisionRecord, gathered, decision, entries, request);
-    return sizePark ?? this.performDecision(decisionRecord, gathered, decision, request);
+    const earlyPark = sizePark ?? (await parkOnProductChange(this.ctx, decisionRecord, gathered, decision, entries, request));
+    return earlyPark ?? this.performDecision(decisionRecord, gathered, decision, request, entries);
   }
 
   private async performDecision(
@@ -725,6 +732,7 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
     gathered: GatheredLaneRunFacts,
     decision: LaneRunDecision,
     request: AdvanceLaneRunRequest,
+    entries: readonly LaneRunJournalEntryRecord[],
   ): Promise<AdvanceLaneRunResult> {
     const facts = gathered.facts;
     // CB16: count this pass's `unknown` CI read (or clear the count on a known read) before acting.
@@ -859,6 +867,10 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
         }
       }
       return performEnter(this.ctx, record, facts.state, decision.to, request, decision.detail);
+    }
+    const testsOnly = await startTestsOnlyRound(this.ctx, record, gathered, decision, entries, request);
+    if (testsOnly !== null) {
+      return testsOnly;
     }
     // The one round for unowned failing tests ended without clearing them: the park names them.
     // Uncommitted files, or a worktree that could not be inspected, keep the park's own reason.

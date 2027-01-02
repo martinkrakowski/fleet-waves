@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 
 import type { DecisionsSectionV2 } from "@fleet/installation";
 
@@ -105,7 +105,7 @@ async function capture(
   return { outcome: result.outcome };
 }
 
-/** The post-capture triage hook is started, not awaited: give it a beat. */
+/** The post-capture triage hook is started, not awaited: give a request that must not come a beat. */
 function settle(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 100));
 }
@@ -164,6 +164,8 @@ describe("knowledge composition claim triage wiring", () => {
       },
     });
     expect((await capture(composition)).outcome).toBe("captured");
+    // Files are written before the request, which can take any time; a second one would follow within the beat.
+    await vi.waitFor(() => expect(fetch.calls).not.toHaveLength(0), 4_000);
     await settle();
     // One candidate, one batch, one reservation: exactly one request.
     expect(fetch.calls).toHaveLength(1);

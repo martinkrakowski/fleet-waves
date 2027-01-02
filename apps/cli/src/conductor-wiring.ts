@@ -779,6 +779,7 @@ export function buildLiveConductorDriver(
     attestAllowOldQualityFindings: policy.attestAllowOldQualityFindings,
     ...(options.readCiRule === undefined ? {} : { readCiRule: options.readCiRule }),
     ciFixRounds: policy.ciFixRounds,
+    testsOnlyFixRound: policy.testsOnlyFixRound === true,
     // The brief of a CI-fix round names the merged tree its checks ran on; off unless the operator host sets
     // `FLEET_CI_FIX_MERGED_TREE=1`.
     ...(process.env['FLEET_CI_FIX_MERGED_TREE'] === '1'
