@@ -41,6 +41,7 @@ import {
 } from './composition/subprocess.js';
 import { composeCoordination, DeferredAttemptFactsRead } from './composition/coordination.js';
 import { composeReadOnlyRelaunch } from './composition/relaunch.js';
+import { createPlatformMergeIdle } from './composition/platform-merge-idle.js';
 import { recordedHostOf } from './relaunch.js';
 import { composeKnowledge } from './composition/knowledge.js';
 import { composeEvidence } from './composition/evidence.js';
@@ -186,6 +187,7 @@ import {
   RETIREMENT_LEDGER_MAX_BYTES,
   ShadowAttestationAdapter,
   ShadowEvidenceAdapter,
+  ShellTrainStopAdapter,
   WORK_EXECUTION_STATE_FILES,
   ReapLaneWorktreesUseCase,
   ReapOrphanWorktreesUseCase,
@@ -2248,6 +2250,23 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
         }
       }
     : undefined;
+  // One stop binding for every move of the cutover command, also
+  // without a state folder or a shell folder; the shell folder decides whether
+  // a mark can be written. The idle check is built anew on every question so
+  // each answer reflects the leases and journal as they are at that moment.
+  const legacyStateDir = installationModel?.daemon?.shadow?.legacyStateDir;
+  const shellTrainStop = new ShellTrainStopAdapter({ legacyStateDir });
+  // Platform merge leases live in the daemon's own state, so they can be live
+  // even when no legacy shell folder is configured; always consult the policy,
+  // leases and journal before lifting the shell stop.
+  const platformMergeIdle = () =>
+    createPlatformMergeIdle({
+      shellFolderConfigured: true,
+      readMergePolicy: () => daemon.mergePolicy.readMergePolicy(),
+      readLease: (scope) => daemon.lease.read(scope),
+      listMergeEntries: (prefix) => conductor.laneRunJournal.listForKeyPrefix(prefix),
+      nowIso: daemon.now,
+    });
   const manageCutover = new ManageCutoverUseCase({
     cutoverRepo: cutoverRecordRepository,
     cutoverJournal,
@@ -2269,6 +2288,8 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     ...(readShadowEvidence === undefined ? {} : { readShadowEvidence }),
     ...(countUnrecordedLanes === undefined ? {} : { countUnrecordedLanes }),
     ...(readRetirementLedger === undefined ? {} : { readRetirementLedger }),
+    shellStop: shellTrainStop,
+    platformMergeIdle,
   });
   const scorecard = new LaneScorecardFileAdapter({ stateDir });
   const scorecardRunRepo = durableCutover ? new LaneRunRepositoryAdapter({ stateDir, readOnly: true }) : conductor.laneRunRepository;

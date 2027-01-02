@@ -106,11 +106,11 @@ function expectedRevisionFlag(p: Payload, move: 'rollback' | 'retire'): number {
   return revision;
 }
 
-/** The switch revision accepts 0, the one-way door's no-record-yet revision. */
-function switchExpectedRevisionFlag(p: Payload): number {
+/** The switch and release-shell revisions accept 0, the no-record-yet revision. */
+function nonNegativeRevisionFlag(p: Payload, move: 'switch' | 'release-shell'): number {
   const revision = revisionFromFlagValue(p['expectedRevision'], /^\d{1,10}$/);
   if (!Number.isSafeInteger(revision) || revision < 0 || revision > 1_000_000_000) {
-    throw new CliUsageError('cutover switch requires --expected-revision as an integer between 0 and 1000000000');
+    throw new CliUsageError(`cutover ${move} requires --expected-revision as an integer between 0 and 1000000000`);
   }
   return revision;
 }
@@ -476,10 +476,24 @@ export const cutoverCommands: Readonly<Record<string, CommandHandler>> = {
     rejectUnexpectedInput(payload, 'switch', [
       'expectedRevision', 'operationId', 'relaunchPlanDigest', 'nowIso', 'deadlineIso',
     ]);
-    const expectedRevision = switchExpectedRevisionFlag(payload);
+    const expectedRevision = nonNegativeRevisionFlag(payload, 'switch');
     return executeMove(payload, runtime, 'switch', expectedRevision, () => ({
       relaunchPlanDigest: relaunchPlanDigestFlag(payload),
     }));
+  },
+
+  /** Gives merging back to the shell train; no operation id, result unchanged. */
+  'release-shell': async (payload, runtime) => {
+    rejectUnexpectedInput(payload, 'release-shell', ['expectedRevision', 'nowIso', 'deadlineIso']);
+    const expectedRevision = nonNegativeRevisionFlag(payload, 'release-shell');
+    const nowIso = optionalIsoFlag(payload, 'nowIso', 'now-iso') ?? runtime.daemon.now();
+    const deadlineIso = optionalIsoFlag(payload, 'deadlineIso', 'deadline-iso');
+    return runtime.execution.manageCutover.execute({
+      move: 'release-shell',
+      expectedRevision,
+      nowIso,
+      ...(deadlineIso === undefined ? {} : { deadlineIso }),
+    });
   },
 
   retire: revisionMoveHandler('retire'),
