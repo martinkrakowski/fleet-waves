@@ -7,7 +7,7 @@
  */
 
 import { execFile, execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -824,6 +824,131 @@ describe('WorkspaceAdapter refreshFromMain, real git', () => {
         expect(git(worktree, 'status', '--porcelain')).toBe('');
         expect(git(worktree, 'symbolic-ref', 'HEAD')).toBe('refs/heads/fleet/run-example');
         expect(() => git(worktree, 'rev-parse', '--verify', '-q', 'CHERRY_PICK_HEAD')).toThrow();
+      },
+      60_000,
+    );
+
+    it.each(['lane', 'main', 'both'] as const)(
+      'keeps the conflict when a side changed the mode of the list: %s',
+      async (changed) => {
+        // The same edits with plain 100644 modes are joined, so a constant refusal cannot satisfy this test.
+        const prepare = async (mode: 0o644 | 0o755) => {
+          const { origin, worktree, baseCommit } = listRepos(['merge-queue-settle', 'merge-train-candidate']);
+          // lane adds one line at the same place and may set the list to mode 755
+          writeFileSync(join(worktree, 'packages/work-execution/src/domain/merge-rule-checks.ts'), 'export {};\n');
+          writeFileSync(join(worktree, BARREL), listText('merge-queue-settle', 'merge-rule-checks', 'merge-train-candidate'));
+          if (mode === 0o755 && (changed === 'lane' || changed === 'both')) {
+            chmodSync(join(worktree, BARREL), 0o755);
+          }
+          git(worktree, 'add', '-A');
+          git(worktree, 'commit', '--quiet', '-m', 'lane adds');
+          const laneHead = git(worktree, 'rev-parse', 'HEAD');
+          // main adds one line at the same place and may set the list to mode 755
+          writeFileSync(join(origin, 'packages/work-execution/src/domain/merge-rule-size.ts'), 'export {};\n');
+          writeFileSync(join(origin, BARREL), listText('merge-queue-settle', 'merge-rule-size', 'merge-train-candidate'));
+          if (mode === 0o755 && (changed === 'main' || changed === 'both')) {
+            chmodSync(join(origin, BARREL), 0o755);
+          }
+          git(origin, 'add', '-A');
+          git(origin, 'commit', '--quiet', '-m', 'main adds');
+          const newMain = git(origin, 'rev-parse', 'HEAD');
+
+          let stagesChecked = 0;
+          let stagesRead = 0;
+          const executor: CommandExecutorPort = {
+            async run(argv, options) {
+              const command = subcommandOf(argv);
+              if (command.startsWith('ls-files --stage -z -- ' + BARREL)) {
+                stagesChecked += 1;
+              }
+              if (command.startsWith('show :1:' + BARREL)) {
+                stagesRead += 1;
+              }
+              return inputExecutor.run(argv, options);
+            },
+          };
+          const result = await new WorkspaceAdapter({ executor, barrelRegenerationArgv: ['false'] }).refreshFromMain({
+            worktreePath: worktree,
+            oldBaseCommit: baseCommit,
+            headCommit: laneHead,
+          });
+          return { worktree, laneHead, newMain, result, stagesChecked, stagesRead };
+        };
+
+        const plain = await prepare(0o644);
+        expect(plain.result).toMatchObject({ outcome: 'refreshed', newBaseCommit: plain.newMain });
+        expect(plain.stagesChecked).toBe(1);
+        expect(plain.stagesRead).toBe(1);
+        const allNames = ['merge-queue-settle', 'merge-rule-checks', 'merge-rule-size', 'merge-train-candidate'].sort((a, b) =>
+          a.toLowerCase().localeCompare(b.toLowerCase()),
+        );
+        expect(git(plain.worktree, 'show', 'HEAD:' + BARREL)).toBe(listText(...allNames).trimEnd());
+
+        const modeChanged = await prepare(0o755);
+        expect(modeChanged.result).toEqual({ outcome: 'conflict' });
+        expect(modeChanged.stagesChecked).toBe(1);
+        expect(modeChanged.stagesRead).toBe(0);
+        expect(git(modeChanged.worktree, 'rev-parse', 'HEAD')).toBe(modeChanged.laneHead);
+        expect(git(modeChanged.worktree, 'status', '--porcelain')).toBe('');
+        expect(git(modeChanged.worktree, 'symbolic-ref', 'HEAD')).toBe(BRANCH_REF);
+      },
+      120_000,
+    );
+
+    it.each(['hash-object', 'update-index', 'checkout-index'])(
+      'restores the branch when the second of two joined lists cannot be written: %s',
+      async (failingCommand) => {
+        const baseNames = ['merge-queue-settle', 'merge-train-candidate'];
+        const secondBarrel = 'packages/work-execution/src/application/use-cases/index.ts';
+        const { origin, worktree } = listRepos(baseNames);
+        // Put the same list at a second generated barrel and bring that commit to both repositories before they part.
+        execFileSync('mkdir', ['-p', join(worktree, 'packages/work-execution/src/application/use-cases')], {
+          env: { ...process.env, ...GIT_IDENTITY },
+        });
+        writeFileSync(join(worktree, secondBarrel), listText(...baseNames));
+        git(worktree, 'add', '-A');
+        git(worktree, 'commit', '--quiet', '-m', 'lane adds second list');
+        git(origin, 'pull', '--quiet', worktree, 'fleet/run-example');
+        const oldBaseCommit = git(worktree, 'rev-parse', 'HEAD');
+        expect(git(origin, 'rev-parse', 'HEAD')).toBe(oldBaseCommit);
+        // lane adds one line to both lists
+        writeFileSync(join(worktree, 'packages/work-execution/src/domain/merge-rule-checks.ts'), 'export {};\n');
+        writeFileSync(join(worktree, BARREL), listText('merge-queue-settle', 'merge-rule-checks', 'merge-train-candidate'));
+        writeFileSync(join(worktree, secondBarrel), listText('merge-queue-settle', 'merge-rule-checks', 'merge-train-candidate'));
+        git(worktree, 'add', '-A');
+        git(worktree, 'commit', '--quiet', '-m', 'lane adds');
+        const laneHead = git(worktree, 'rev-parse', 'HEAD');
+        // main adds one line to both lists
+        writeFileSync(join(origin, 'packages/work-execution/src/domain/merge-rule-size.ts'), 'export {};\n');
+        writeFileSync(join(origin, BARREL), listText('merge-queue-settle', 'merge-rule-size', 'merge-train-candidate'));
+        writeFileSync(join(origin, secondBarrel), listText('merge-queue-settle', 'merge-rule-size', 'merge-train-candidate'));
+        git(origin, 'add', '-A');
+        git(origin, 'commit', '--quiet', '-m', 'main adds');
+
+        let met = 0;
+        const executor: CommandExecutorPort = {
+          async run(argv, options) {
+            if (argv.includes(failingCommand)) {
+              met += 1;
+              if (met === 2) {
+                return { exitCode: 1, signal: null, stdout: '', stderr: 'boom' };
+              }
+            }
+            return inputExecutor.run(argv, options);
+          },
+        };
+
+        const result = await new WorkspaceAdapter({ executor, barrelRegenerationArgv: ['false'] }).refreshFromMain({
+          worktreePath: worktree,
+          oldBaseCommit,
+          headCommit: laneHead,
+        });
+
+        expect(result).toEqual({ outcome: 'conflict' });
+        expect(met).toBe(2);
+        expect(git(worktree, 'rev-parse', 'HEAD')).toBe(laneHead);
+        expect(git(worktree, 'status', '--porcelain')).toBe('');
+        expect(git(worktree, 'symbolic-ref', 'HEAD')).toBe('refs/heads/fleet/run-example');
       },
       60_000,
     );
