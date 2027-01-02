@@ -765,6 +765,47 @@ export type AccountLimitAnswer =
   | { readonly outcome: 'known'; readonly resting: ReadonlyMap<string, string> }
   | { readonly outcome: 'unknown' };
 
+/** The rate limits of the seats' own models up to now, and the seats with one whose time cannot be read. */
+function rateLimitsOf(
+  attempts: readonly AttemptRecord[],
+  modelOfSeat: ReadonlyMap<string, string>,
+  now: Date,
+): { readonly dated: readonly AttemptRecord[]; readonly undatedSeatIds: ReadonlySet<string> } {
+  const dated: AttemptRecord[] = [];
+  const undatedSeatIds = new Set<string>();
+  for (const attempt of attempts) {
+    const bound = attempt.seatSelection;
+    if (!bound || stopReasonOf(attempt) !== 'rate-limited' || ranAnotherModel(attempt)) {
+      continue;
+    }
+    if (modelOfSeat.get(bound.seatId) !== bound.model) {
+      continue;
+    }
+    const updatedAt = parseIso(attempt.updatedAtIso);
+    if (updatedAt === null) {
+      undatedSeatIds.add(bound.seatId);
+    } else if (updatedAt.getTime() <= now.getTime()) {
+      dated.push(attempt);
+    }
+  }
+  return { dated, undatedSeatIds };
+}
+
+/** The latest end of the rest of each model that one of these seats runs. */
+function latestEndByModel(
+  seats: readonly SeatCatalogSeat[],
+  limited: ReadonlyMap<string, SeatUnavailability>,
+): ReadonlyMap<string, string> {
+  const endOfModel = new Map<string, string>();
+  for (const seat of seats) {
+    const until = limited.get(seat.id)?.until;
+    if (until !== undefined && until > (endOfModel.get(seat.model) ?? '')) {
+      endOfModel.set(seat.model, until);
+    }
+  }
+  return endOfModel;
+}
+
 /**
  * The free seats of a provider rest together while two of their models rest after a rate limit, until the
  * second latest of the models' ends. Seats count by provider, whatever tool runs them; a paid seat, a seat
@@ -791,23 +832,7 @@ export function accountLimitedSeatIds(input: {
       modelOfSeat.set(seat.id, seat.model);
     }
   }
-  const dated: AttemptRecord[] = [];
-  const undatedSeatIds = new Set<string>();
-  for (const attempt of input.attempts) {
-    const bound = attempt.seatSelection;
-    if (!bound || stopReasonOf(attempt) !== 'rate-limited' || ranAnotherModel(attempt)) {
-      continue;
-    }
-    if (modelOfSeat.get(bound.seatId) !== bound.model) {
-      continue;
-    }
-    const updatedAt = parseIso(attempt.updatedAtIso);
-    if (updatedAt === null) {
-      undatedSeatIds.add(bound.seatId);
-    } else if (updatedAt.getTime() <= now.getTime()) {
-      dated.push(attempt);
-    }
-  }
+  const { dated, undatedSeatIds } = rateLimitsOf(input.attempts, modelOfSeat, now);
   // Only rate limits are left in `dated`.
   const limited = coolingSeatIds({
     attempts: dated,
@@ -818,15 +843,8 @@ export function accountLimitedSeatIds(input: {
   });
   const resting = new Map<string, string>();
   for (const group of groups.values()) {
-    const endOfModel = new Map<string, string>();
-    for (const seat of group) {
-      const until = limited.get(seat.id)?.until;
-      if (until !== undefined && until > (endOfModel.get(seat.model) ?? '')) {
-        endOfModel.set(seat.model, until);
-      }
-    }
-    // ISO texts of one shape sort as times.
-    const secondLatest = [...endOfModel.values()].sort().at(-2);
+    const endOfModel = latestEndByModel(group, limited);
+    const secondLatest = [...endOfModel.values()].sort((a, b) => Date.parse(b) - Date.parse(a))[1];
     if (secondLatest !== undefined) {
       group.forEach((seat) => resting.set(seat.id, secondLatest));
       continue;
