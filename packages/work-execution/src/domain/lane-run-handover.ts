@@ -420,6 +420,7 @@ const EDIT_BOUNDARY_RULES: readonly string[] = [
   'A failing test in a file you do not own is not yours: report it in your final message and do not edit it, not even its timeout.',
   'Never edit vitest.config.ts, package.json or another package.',
   'When you commit, add a new commit on top of the branch; never amend, rebase, squash or reset a commit that is already there.',
+  'In a test, put every made-up token, key or password together from short parts in the code, so that no line of a file holds the whole value; a change with a value that looks like a real one is refused as a whole. This is only for values you made up yourself: never write a real token, key or password into any file, whole, in parts or encoded.',
 ];
 
 /** Said when the full suites were left out of the proof commands; it outranks the original brief's own command list. */
