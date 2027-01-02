@@ -111,7 +111,7 @@ class ScriptedExecutor implements CommandExecutorPort {
       return ok(argv.includes('rev-list') ? '2\n' : '');
     }
     // The environment probe is not a gate run; it never counts.
-    if (head === 'test') {
+    if (head === 'test' || head === 'find') {
       // The yarn-project probe (`-a`): this fixture worktree is a yarn project.
       if (argv.includes('-a')) {
         return ok('');

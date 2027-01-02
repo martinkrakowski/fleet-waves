@@ -719,7 +719,9 @@ function firstStoredNonPassingOfRun(
  * is a persistent install failure, becomes `fail` so the tail is archived and
  * the gate verdict is `failed`. Anything else is returned unchanged: the first
  * occurrence, a prior run whose first non-pass was a different cause, and a
- * null or congestion exit all stay congested `unknown`.
+ * null or congestion exit all stay congested `unknown`. Exit 127 in the slow
+ * phase stays `unknown` too: its retries are bounded and end in a park, while
+ * a `failed` there would spend a fix round.
  */
 function promoteConsecutiveEnvironmentFailure(
   results: readonly GatePredicateResult[],
@@ -750,7 +752,8 @@ function promoteConsecutiveEnvironmentFailure(
     if (
       result.verdict === 'unknown' &&
       result.cause === 'environment-not-installed' &&
-      isPersistentInstallFailureExit(result.exitCode)
+      isPersistentInstallFailureExit(result.exitCode) &&
+      !(effectiveRun > GATE_SLOW_RUN_BASE && result.exitCode === 127)
     ) {
       return { ...result, verdict: 'fail' as const };
     }
