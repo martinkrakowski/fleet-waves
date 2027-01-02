@@ -6,16 +6,23 @@
  * The read arrives through a seam because `@fleet/work-execution` does not depend on
  * `@fleet/installation`; the composition root binds the seam to `resolveMergePolicy`.
  *
- * Every value is read through own data properties only, so a getter never runs. An unreadable,
+ * Every value is read through own data properties only, so a getter never runs. A Proxy is refused
+ * before any of its traps can run, because its own-key report is a trap: it can hide an own key
+ * from every key check, and a key hidden that way would read as absent. An unreadable,
  * invalid or malformed read is `unknown` with a code, never a default and never an echo of the
  * thrown message, a path or a configured value.
  */
+
+import { types } from 'node:util';
 
 import type {
   MergePolicyAnswer,
   MergePolicyDaemonSettings,
   MergePolicyPort,
   MergePolicyRepository,
+  MergePolicyRuleMode,
+  MergePolicyRuleName,
+  MergePolicyRules,
   MergePolicySource,
   MergePolicyVetoMode,
 } from '../../application/ports/out/MergePolicyPort.out-port.js';
@@ -77,6 +84,10 @@ const SETTLE_MERGE_QUEUE_KEY = 'settleMergeQueue';
 const PREMERGE_POSTER_LOGIN_KEY = 'premergePosterLogin';
 /** F223B-B2: `landAdoption` is optional on the source; present, it must be off, shadow or live. */
 const LAND_ADOPTION_KEY = 'landAdoption';
+/** `mergeRules` is optional on the source; present, every rule and mode in it must be known. */
+const MERGE_RULES_KEY = 'mergeRules';
+const MERGE_RULE_NAMES: readonly MergePolicyRuleName[] = ['identity', 'size', 'description', 'docs', 'base-overlap', 'checks'];
+const MERGE_RULE_MODES: readonly MergePolicyRuleMode[] = ['off', 'shadow', 'enforce'];
 /** EV1a's GitHub login shape (brief-review correction): 1-39 characters of A-Za-z0-9 or '-', no leading or trailing hyphen. */
 const PREMERGE_POSTER_LOGIN_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const PREMERGE_POSTER_LOGIN_MAX_LENGTH = 39;
@@ -101,8 +112,22 @@ const INSTALLATION_INVALID: MergePolicyAnswer = Object.freeze({
   reason: 'installation-invalid',
 });
 
+/**
+ * A plain data record, read through own data properties only.
+ *
+ * A Proxy is refused here, before any trap of it can run: its own-key report is a trap, so it
+ * can hide an own key from every key check. A Proxy over `{surprise:'off'}` can report no own
+ * keys at all, and a Proxy over `{size:'off', surprise:'off'}` can report only `size`; the rule
+ * it hides would then read as absent, and an absent rule reads as off. No reflection channel
+ * tells such a Proxy apart from one that reports plain data, so every Proxy is refused whole.
+ * The repository's own boundary kernel (`snapshotPlainData`) refuses every Proxy for the same
+ * reason; these readers are this file's form of it.
+ */
 function isPlainObject(value: unknown): value is object {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  if (types.isProxy(value)) {
     return false;
   }
   const proto = Object.getPrototypeOf(value) as unknown;
@@ -235,6 +260,36 @@ function readRequiredContextApps(
   return Object.freeze(apps);
 }
 
+/**
+ * A frozen copy of the written rules only; one unknown name or mode refuses them all, never
+ * read as off. A rule left out of a present `mergeRules` carries no mode in the answer, so it
+ * reads as `off` — a permissive default with no effect until a rule reads the setting. The
+ * omission is left visible rather than filled with `off`, so a future consumer must choose
+ * its own default deliberately (and fail closed where needed) instead of inheriting it silently.
+ *
+ * The setting is read as plain data (see `isPlainObject`): a setting that is not plain data is
+ * refused whole, so a rule hidden behind a Proxy's own-key report can never read as absent.
+ */
+function readMergeRules(value: unknown): MergePolicyRules | undefined {
+  if (!isPlainObject(value)) {
+    return undefined;
+  }
+  const written = MERGE_RULE_NAMES.filter((name) => Object.hasOwn(value, name));
+  if (!hasExactlyKeys(value, written)) {
+    return undefined;
+  }
+  const rules: Partial<Record<MergePolicyRuleName, MergePolicyRuleMode>> = {};
+  for (const name of written) {
+    const raw = ownValue(value, name);
+    const mode = MERGE_RULE_MODES.find((known) => known === raw);
+    if (mode === undefined) {
+      return undefined;
+    }
+    rules[name] = mode;
+  }
+  return Object.freeze(rules);
+}
+
 function isIntegerInRange(value: unknown, range: { readonly min: number; readonly max: number }): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= range.min && value <= range.max;
 }
@@ -304,6 +359,8 @@ function readRepository(value: unknown): MergePolicyRepository | undefined {
     !hasPoster || rawPoster === null ? null : readPremergePosterLogin(rawPoster);
   const hasLandAdoption = Object.hasOwn(value, LAND_ADOPTION_KEY);
   const landAdoption = hasLandAdoption ? readLandAdoption(ownValue(value, LAND_ADOPTION_KEY)) : undefined;
+  const hasMergeRules = Object.hasOwn(value, MERGE_RULES_KEY);
+  const mergeRules = hasMergeRules ? readMergeRules(ownValue(value, MERGE_RULES_KEY)) : undefined;
   // A key that is there but gives no valid map refuses the whole policy; it is never read as absent.
   const hasRequiredContextApps = Object.hasOwn(value, REQUIRED_CONTEXT_APPS_KEY);
   const requiredContextApps = hasRequiredContextApps
@@ -311,6 +368,7 @@ function readRepository(value: unknown): MergePolicyRepository | undefined {
     : undefined;
   if (
     (hasLandAdoption && landAdoption === undefined) ||
+    (hasMergeRules && mergeRules === undefined) ||
     (hasRequiredContextApps && requiredContextApps === undefined) ||
     !isName(owner) ||
     !isName(repo) ||
@@ -330,6 +388,7 @@ function readRepository(value: unknown): MergePolicyRepository | undefined {
       ...REPOSITORY_KEYS,
       ...(hasPoster ? [PREMERGE_POSTER_LOGIN_KEY] : []),
       ...(hasLandAdoption ? [LAND_ADOPTION_KEY] : []),
+      ...(hasMergeRules ? [MERGE_RULES_KEY] : []),
       ...(hasRequiredContextApps ? [REQUIRED_CONTEXT_APPS_KEY] : []),
     ]) ||
     repositoryKey !== `${owner}/${repo}`
@@ -350,6 +409,7 @@ function readRepository(value: unknown): MergePolicyRepository | undefined {
     checksGraceMinutes,
     premergePosterLogin,
     ...(landAdoption !== undefined ? { landAdoption } : {}),
+    ...(mergeRules !== undefined ? { mergeRules } : {}),
     ...(requiredContextApps !== undefined ? { requiredContextApps } : {}),
     veto,
   });
