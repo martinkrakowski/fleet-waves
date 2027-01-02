@@ -13,7 +13,7 @@
  * never logs, no I/O of its own.
  */
 
-import { containsSecretShape, snapshotPlainData } from '@fleet/shared';
+import { containsSecretShape, sameRepositoryRef, snapshotPlainData } from '@fleet/shared';
 import type { IsProxy } from '@fleet/shared';
 import { isZonedIsoDateTime, readConductorHaltRecord } from '../../domain/conductor-halt.js';
 import type { ConductorHaltState } from '../../domain/conductor-halt.js';
@@ -55,6 +55,10 @@ import {
 import { LANE_RUN_JOURNAL_REASON_CODE_PATTERN } from '../../domain/lane-run-journal.js';
 import { LANE_RUN_LEASE_MAX_MS } from '../../domain/lane-run-lease.js';
 import type { LaneRunLeaseRecord } from '../../domain/lane-run-records.js';
+import {
+  entriesUnderAnotherName,
+  hasRepositoryUnderTwoNames,
+} from '../../domain/merge-repository-names.js';
 import {
   MERGE_VETO_MODES,
   findMergeQueueHead,
@@ -862,12 +866,22 @@ type TickRequestCheck =
   | { readonly ok: true; readonly request: ValidTickRequest }
   | { readonly ok: false; readonly tickId: string; readonly reasonCode: string };
 
+/** True when a repository with a live policy is configured a second time under its other name. */
+function hasLiveRepositoryUnderTwoNames(repositories: readonly DaemonRepositoryRef[]): boolean {
+  return repositories.some(
+    (live) =>
+      live.policy.shadow !== true &&
+      repositories.some((other) => other !== live && hasRepositoryUnderTwoNames([live, other])),
+  );
+}
+
 function checkRepositories(value: unknown): string | null {
   if (!Array.isArray(value) || value.length > MAX_REPOSITORIES) {
     return 'invalid-repositories';
   }
   const digests = new Set<string>();
   const names = new Set<string>();
+  const repositories: DaemonRepositoryRef[] = [];
   for (let index = 0; index < value.length; index += 1) {
     if (!Object.hasOwn(value, index)) {
       return 'invalid-repository';
@@ -882,8 +896,9 @@ function checkRepositories(value: unknown): string | null {
     }
     digests.add(repository.repoDigest);
     names.add(name);
+    repositories.push(repository);
   }
-  return null;
+  return hasLiveRepositoryUnderTwoNames(repositories) ? 'duplicate-repository' : null;
 }
 
 function isValidBudgetSeconds(value: unknown): value is number {
@@ -1098,7 +1113,7 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
 
     const runs = await this.runPlannedJobs(ctx, plan.entries, jobs);
     const queue = await this.readQueue(ctx);
-    const jobRecords = this.jobRecords(runs, queue, ctx.previousStatus);
+    const jobRecords = this.jobRecords(runs, queue, ctx.previousStatus, request.repositories);
     const finishedAtIso = ctx.clock();
     const written = await this.writeStatus({
       tickId: request.tickId,
@@ -1618,11 +1633,37 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
     return true;
   }
 
+  /**
+   * The reason code of one run: a code already given by the pass or the
+   * settlement stays; a completed live pass adds the count of live rows under
+   * the other name of its repository. An unread queue adds nothing: the next
+   * tick reads it again.
+   */
+  private passReasonCode(
+    run: JobRun,
+    queue: QueueView,
+    repositories: readonly DaemonRepositoryRef[],
+  ): string | null {
+    const existing = 'reasonCode' in run.outcome ? run.outcome.reasonCode ?? null : null;
+    if (existing !== null || run.outcome.outcome !== 'completed' || !queue.readable) {
+      return existing;
+    }
+    const repository = repositories.find((candidate) => candidate.repoDigest === run.digest);
+    if (repository === undefined || repository.policy.shadow === true) {
+      return null;
+    }
+    const count = entriesUnderAnotherName(queue.entries, repositories).filter((entry) =>
+      sameRepositoryRef(entry.repository, repository),
+    ).length;
+    return count > 0 ? `rows-under-other-name-${count}` : null;
+  }
+
   /** One DaemonJobStatusRecord per run, in the order the jobs ran. */
   private jobRecords(
     runs: readonly JobRun[],
     queue: QueueView,
     previousStatus: DaemonStatusRecord | null,
+    repositories: readonly DaemonRepositoryRef[],
   ): DaemonJobStatusRecord[] {
     return runs.map((run) => {
       const previousJob = previousStatus?.jobs.find((record) => record.jobId === run.jobId);
@@ -1636,7 +1677,7 @@ export class RunDaemonTickUseCase implements RunDaemonTickPort {
       return {
         jobId: run.jobId,
         outcome: run.outcome.outcome,
-        reasonCode: 'reasonCode' in run.outcome ? run.outcome.reasonCode ?? null : null,
+        reasonCode: this.passReasonCode(run, queue, repositories),
         leaseFence: run.leaseFence,
         durationMs: Number.isFinite(durationMs) ? Math.max(0, durationMs) : 0,
         nextNotBeforeIso,
