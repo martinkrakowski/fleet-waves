@@ -75,7 +75,7 @@ type RawRecord = Record<string, unknown>;
 type AnyMethod = (...args: readonly unknown[]) => unknown;
 type ExecuteResult = { readonly kind: 'report'; readonly report: MergePassEntryReport } | { readonly kind: 'budget-exhausted' };
 /** The array bound admits the longest path list a stored adoption record may hold. */
-const SNAPSHOT_LIMITS = Object.freeze({ maxDepth: 16, maxKeys: 128, maxArrayLength: LAND_ADOPTION_MAX_PATHS, maxNodes: 16_000, maxStringLength: 16_384 });
+export const SNAPSHOT_LIMITS = Object.freeze({ maxDepth: 16, maxKeys: 128, maxArrayLength: LAND_ADOPTION_MAX_PATHS, maxNodes: 16_000, maxStringLength: 16_384 });
 const REQUEST_KEYS = ['repository', 'repoDigest', 'projectId', 'policy', 'deadlineIso'] as const;
 const ELIGIBILITY_KEYS = ['entry', 'adoption', 'policy', 'halted', 'doctorOk'] as const;
 const POLICY_REQUIRED = ['policyRevision', 'updateBranch', 'veto'] as const;
@@ -102,11 +102,11 @@ interface PreparedDependencies {
   readonly lateAdoptionGuard: () => { readonly status: 'ok' | 'adoption-changed' | 'budget-exhausted' };
   readonly resetLateAdoptionGuard: () => void;
 }
-function member(target: object, key: string, isProxy: IsProxy): unknown {
+export function member(target: object, key: string, isProxy: IsProxy): unknown {
   const read = readDataProperty(target, key, isProxy);
   return read.ok && read.found ? read.value : undefined;
 }
-function method(target: unknown, key: string, isProxy: IsProxy): AnyMethod | undefined {
+export function method(target: unknown, key: string, isProxy: IsProxy): AnyMethod | undefined {
   if ((typeof target !== 'object' && typeof target !== 'function') || target === null) {
     return undefined;
   }
@@ -118,7 +118,7 @@ function method(target: unknown, key: string, isProxy: IsProxy): AnyMethod | und
  * live action reads it. An answer that is not plain data throws here, which
  * the live action already maps to its unavailable or ambiguous outcome.
  */
-function plainAnswers(call: AnyMethod, isProxy: IsProxy): AnyMethod {
+export function plainAnswers(call: AnyMethod, isProxy: IsProxy): AnyMethod {
   return async (...args) => {
     const snapshot = snapshotPlainData(await call(...args), isProxy, SNAPSHOT_LIMITS);
     if (!snapshot.ok) {
@@ -239,7 +239,7 @@ interface EntrySubject {
  * either side). The policy revision is not an identity: an entry keeps the
  * revision it was verified under, so only a merge compares it.
  */
-function readSubject(requestValue: unknown, entryValue: unknown): EntrySubject | null {
+export function readSubject(requestValue: unknown, entryValue: unknown): EntrySubject | null {
   const request = requestRecord(requestValue);
   if (request === null) {
     return null;
@@ -269,14 +269,23 @@ function readSubject(requestValue: unknown, entryValue: unknown): EntrySubject |
 function isAdoptionOf(adoption: LandAdoptionRecord, entry: MergeQueueEntryRecord): boolean {
   return adoption.pullRequest === entry.pullRequest && adoption.repositoryDigest.startsWith(entry.repoDigest);
 }
-function validDecision(value: unknown): ActDecision | null {
+/** The shape of an `act` decision; what its mode and its receipt head must be is the caller's to check. */
+export function readActDecision(value: unknown): ActDecision | null {
   const decision = readExactPlainRecord(value, [...DECISION_KEYS]);
-  if (decision === null || decision.kind !== 'act' || typeof decision.action !== 'string' || decision.execution !== 'live' || decision.shadowReason !== null ||
-      typeof decision.expectedHeadOid !== 'string' || (decision.receiptHeadOid !== null && !isMergeHex40(decision.receiptHeadOid)) ||
+  if (decision === null || decision.kind !== 'act' || typeof decision.action !== 'string' || (decision.execution !== 'live' && decision.execution !== 'shadow') ||
+      (decision.shadowReason !== null && typeof decision.shadowReason !== 'string') ||
+      typeof decision.expectedHeadOid !== 'string' || (decision.receiptHeadOid !== null && typeof decision.receiptHeadOid !== 'string') ||
       (decision.procedure !== null && typeof decision.procedure !== 'string') || (decision.vetoShadow !== null && decision.vetoShadow !== 'would-hold')) {
     return null;
   }
   return decision as unknown as ActDecision;
+}
+function validDecision(value: unknown): ActDecision | null {
+  const decision = readActDecision(value);
+  return decision === null || decision.execution !== 'live' || decision.shadowReason !== null ||
+    (decision.receiptHeadOid !== null && !isMergeHex40(decision.receiptHeadOid))
+    ? null
+    : decision;
 }
 function validateInput(value: unknown, isProxy: IsProxy): (EntrySubject & { readonly decision: ActDecision }) | null {
   const snapshot = snapshotPlainData(value, isProxy, SNAPSHOT_LIMITS);
@@ -295,7 +304,7 @@ function validateInput(value: unknown, isProxy: IsProxy): (EntrySubject & { read
   }
   return { ...subject, decision };
 }
-function report(entry: MergeQueueEntryRecord | null, decision: MergePassEntryReport['decision'], reasonCode: string, journalKey: string | null): MergePassEntryReport {
+export function report(entry: MergeQueueEntryRecord | null, decision: MergePassEntryReport['decision'], reasonCode: string, journalKey: string | null): MergePassEntryReport {
   return {
     entryId: entry?.entryId ?? '',
     head12: entry === null ? '' : (head12Of(entry.headOid) ?? ''),
@@ -313,7 +322,7 @@ function deferred(entry: MergeQueueEntryRecord, reasonCode: string): ExecuteResu
 function invalidRequest(): ExecuteResult {
   return noAction(null, 'invalid-request');
 }
-function actionKind(action: ActDecision['action']): LiveActionKind | null {
+export function actionKind(action: ActDecision['action']): LiveActionKind | null {
   if (action === 'premerge-carry') {
     return 'post-status';
   }
@@ -361,7 +370,7 @@ async function readAdoption(deps: PreparedDependencies, { request, entry }: Entr
 function adoptionStillMatches(candidate: AdoptionResult, baseline: LandAdoptionRecord): boolean {
   return candidate.kind === 'ok' && JSON.stringify(candidate.record) === JSON.stringify(baseline);
 }
-function budget(deps: PreparedDependencies, deadlineIso: string): { readonly allowed: boolean; readonly nowIso: string; readonly timeoutMs: number } {
+export function budget(deps: Pick<PreparedDependencies, 'nowIso'>, deadlineIso: string): { readonly allowed: boolean; readonly nowIso: string; readonly timeoutMs: number } {
   try {
     const nowIso = deps.nowIso();
     const decision = computeCallBudget({ nowIso, deadlineIso, normalTimeoutMs: 30_000 });
@@ -398,7 +407,7 @@ function validBranch(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= 255 && !value.includes('..') &&
     !value.endsWith('/') && !value.endsWith('.') && !value.endsWith('.lock') && /^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(value);
 }
-function pullRequestSnapshot(value: unknown, isProxy: IsProxy): PullRequestSnapshot | null {
+export function pullRequestSnapshot(value: unknown, isProxy: IsProxy): PullRequestSnapshot | null {
   const snapshot = snapshotPlainData(value, isProxy, SNAPSHOT_LIMITS);
   if (!snapshot.ok) {
     return null;
@@ -415,7 +424,7 @@ function pullRequestSnapshot(value: unknown, isProxy: IsProxy): PullRequestSnaps
   return pr as unknown as PullRequestSnapshot;
 }
 /** The id of an issued grant that names the revision it was asked for; null otherwise. */
-function grantId(value: unknown, settingRevision: string, isProxy: IsProxy): string | null {
+export function grantId(value: unknown, settingRevision: string, isProxy: IsProxy): string | null {
   const snapshot = snapshotPlainData(value, isProxy, SNAPSHOT_LIMITS);
   if (!snapshot.ok) {
     return null;
@@ -427,7 +436,7 @@ function grantId(value: unknown, settingRevision: string, isProxy: IsProxy): str
   return issued.grantId;
 }
 type MappedOutcome = { readonly kind: 'report'; readonly report: MergePassEntryReport } | { readonly kind: 'budget-exhausted' };
-function mapOutcome(entry: MergeQueueEntryRecord, kind: LiveActionKind, outcome: MergeLiveActionOutcome): MappedOutcome {
+export function mapOutcome(entry: MergeQueueEntryRecord, kind: LiveActionKind, outcome: MergeLiveActionOutcome): MappedOutcome {
   switch (outcome.outcome) {
     case 'acted': return { kind: 'report', report: report(entry, 'recorded', kind, outcome.journalKey) };
     case 'reconciled': return { kind: 'report', report: report(entry, 'recorded', outcome.reconcile, outcome.journalKey) };
