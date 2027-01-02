@@ -138,12 +138,12 @@ cover owner-merge
 expect 'park_owner_merge: no merge intent journalled' "$(journal_entries merge-pr)" '[]'
 expect_no_forge_writes park_owner_merge
 
-# The real merge-event notifier refuses until DT12: the park is held, not recorded.
-start_tick_scenario owner-merge-notifier-refused false false false
+# The record never waits for its notification: without the stand-in the park is recorded all the same.
+start_tick_scenario owner-merge-no-stand-in false false false
 enqueue_pr 1 >/dev/null
 run_tick
-expect 'owner_merge_notifier_refused: tick exits 0' "$TICK_RC" 0
-expect 'owner_merge_notifier_refused: entry is not parked' "$(queue_field 1 state)" ready
+expect 'owner_merge_no_stand_in: tick exits 0' "$TICK_RC" 0
+expect 'owner_merge_no_stand_in: entry is parked all the same' "$(queue_field 1 state)" parked
 
 # --- forge-error: a failing, empty or malformed graphql answer ----------------
 
@@ -448,8 +448,8 @@ expect 'refusal_missing_optional_ports: no writer reports no-action' "$(json_eva
 expect 'refusal_missing_optional_ports: no writer mutates nothing' "$(json_eval "$out" 'd.calls.queueWrites + "/" + d.calls.notifications')" 0/0
 
 out=$(pass_probe '{"queueWriter":true}')
-expect 'refusal_missing_optional_ports: no notifier reports notifier-unavailable' "$(json_eval "$out" 'd.result.entries[0].decision + "/" + d.result.entries[0].reasonCode')" no-action/notifier-unavailable
-expect 'refusal_missing_optional_ports: no notifier writes no queue record' "$(json_eval "$out" d.calls.queueWrites)" 0
+expect 'refusal_missing_optional_ports: no notifier still records the park' "$(json_eval "$out" 'd.result.entries[0].decision + "/" + d.result.entries[0].reasonCode')" recorded/checks
+expect 'refusal_missing_optional_ports: no notifier writes one queue record' "$(json_eval "$out" d.calls.queueWrites)" 1
 
 out=$(pass_probe '{"queueWriter":true,"notifier":true}')
 expect 'refusal_missing_optional_ports: both ports record the park' "$(json_eval "$out" 'd.result.entries[0].decision + "/" + d.calls.queueWrites + "/" + d.calls.notifications')" recorded/1/1

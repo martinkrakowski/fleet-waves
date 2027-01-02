@@ -404,7 +404,7 @@ describe('RunMergePassUseCase kill and resume over one store', () => {
   });
 
   describe('live external merge', () => {
-    it('replays the notification under the same key after a kill before the queue write, then merges the entry once', async () => {
+    it('tells nothing for a kill before the queue write, then merges the entry and tells it once', async () => {
       const entry = await enqueue();
       forgeRead.result = mergedForge;
       const killedWriter: { calls: number; adapter: Pick<MergeQueueRepositoryPort, 'applyMergeTransition'> } = {
@@ -422,7 +422,7 @@ describe('RunMergePassUseCase kill and resume over one store', () => {
 
       expect(onlyReport(killed)).toMatchObject({ entryId: entry.entryId, decision: 'no-action', reasonCode: 'persist-failed' });
       expect(killedWriter.calls).toBe(1);
-      expect(notifier.calls).toEqual([{ key: `merged:${entry.entryId}`, outcome: 'notified' }]);
+      expect(notifier.calls).toEqual([]);
       expect(await listQueue()).toEqual([entry]);
 
       const second = startProcess({ queueWriter: 'real', notifier });
@@ -432,7 +432,6 @@ describe('RunMergePassUseCase kill and resume over one store', () => {
       expect(onlyReport(resumed)).toMatchObject({ entryId: entry.entryId, decision: 'recorded', reasonCode: 'already-merged' });
       expect(notifier.calls).toEqual([
         { key: `merged:${entry.entryId}`, outcome: 'notified' },
-        { key: `merged:${entry.entryId}`, outcome: 'duplicate' },
       ]);
       const stored = await listQueue();
       expect(stored).toHaveLength(1);
@@ -449,7 +448,7 @@ describe('RunMergePassUseCase kill and resume over one store', () => {
 
       expect(settled.outcome).toBe('completed');
       expect(settled.entries).toEqual([]);
-      expect(notifier.calls).toHaveLength(2);
+      expect(notifier.calls).toHaveLength(1);
       expect(await listQueue()).toEqual(stored);
     });
   });
@@ -534,7 +533,7 @@ describe('RunMergePassUseCase kill and resume over one store', () => {
       expect(proc.journal.appendAttempts).toHaveLength(0);
     });
 
-    it('reports notifier-unavailable when optional notifier is absent', async () => {
+    it('records the merge when no notifier is given', async () => {
       const entry = await enqueue();
       forgeRead.result = mergedForge;
       const proc = startProcess({ queueWriter: 'real', notifier: 'none' });
@@ -542,8 +541,8 @@ describe('RunMergePassUseCase kill and resume over one store', () => {
       const result = await proc.useCase.runMergePass(request({ policy: policy({ shadow: false }) }));
 
       expect(result.outcome).toBe('completed');
-      expect(onlyReport(result)).toMatchObject({ entryId: entry.entryId, decision: 'no-action', reasonCode: 'notifier-unavailable' });
-      expect(await listQueue()).toEqual([entry]);
+      expect(onlyReport(result)).toMatchObject({ entryId: entry.entryId, decision: 'recorded', reasonCode: 'already-merged' });
+      expect((await listQueue()).map(({ state }) => state)).toEqual(['merged']);
     });
 
     it('stops merge pass cleanly on exhausted budget leaving intent open for resume', async () => {

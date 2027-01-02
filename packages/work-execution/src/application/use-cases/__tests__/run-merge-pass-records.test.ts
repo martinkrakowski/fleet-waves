@@ -7,6 +7,8 @@ import type { RunMergePassRequest } from '../../ports/in/RunMergePassPort.in-por
 import type { ForgeMergeReadPort, ReadForgeMergeResult } from '../../ports/out/ForgeMergeReadPort.out-port.js';
 import type { MergeVerificationPort } from '../../ports/out/MergeVerificationPort.out-port.js';
 import type {
+  MergeNotificationCatchUpRequest,
+  MergeNotificationCatchUpResult,
   MergeNotificationOutcome,
   MergeNotificationPort,
   MergeNotificationRequest,
@@ -54,11 +56,21 @@ const failedGate: ReadForgeMergeResult = {
 const closedForge = { ...greenForge, prState: 'closed' } as ReadForgeMergeResult;
 
 class FakeNotifier implements MergeNotificationPort {
+  readonly catchUps: MergeNotificationCatchUpRequest[] = [];
+  /** What the writer, the forge read and this notifier did, in order. */
+  order: string[] = [];
+  async catchUpMergeNotifications(request: MergeNotificationCatchUpRequest): Promise<MergeNotificationCatchUpResult> {
+    this.catchUps.push(request);
+    this.order.push('catch-up');
+    if (this.mode === 'throw') throw new Error('down');
+    return { outcome: 'completed', told: 0 };
+  }
   readonly requests: MergeNotificationRequest[] = [];
   readonly delivered = new Set<string>();
   mode: 'ok' | 'refuse' | 'unavailable' | 'suppress' | 'throw' | 'garbage' = 'ok';
   async notifyMergeEvent(request: MergeNotificationRequest): Promise<MergeNotificationOutcome> {
     this.requests.push(request);
+    this.order.push('notify');
     if (this.mode === 'throw') throw new Error('sk-live-0123456789abcdef0123456789 /etc/passwd');
     if (this.mode === 'refuse') return { outcome: 'refused', reason: 'sk-live-0123456789abcdef0123456789' };
     if (this.mode === 'unavailable') return { outcome: 'unavailable', reason: 'sk-live-0123456789abcdef0123456789' };
@@ -88,6 +100,9 @@ async function harness(options: {
   writer?: Pick<MergeQueueRepositoryPort, 'applyMergeTransition'> | 'none';
   notifier?: FakeNotifier | 'none';
   journalHook?: (clock: { now: number }) => void;
+  halted?: boolean;
+  trainPaused?: boolean;
+  killallHalted?: boolean;
   seed?: number;
 }): Promise<Harness> {
   const queue = new MergeQueueRepositoryAdapter();
@@ -102,9 +117,10 @@ async function harness(options: {
       deadlineIso: new Date(START + 3_600_000).toISOString(),
     });
   }
+  const notifier = options.notifier === 'none' ? undefined : (options.notifier ?? new FakeNotifier());
   const forge = { result: options.forge };
   const forgeRead: ForgeMergeReadPort = {
-    async readForgeMerge() { return forge.result; },
+    async readForgeMerge() { notifier?.order.push('forge'); return forge.result; },
     isConfigured() { return true; },
   };
   const verificationCalls = { count: 0 };
@@ -121,19 +137,26 @@ async function harness(options: {
     },
   };
   const halt: ConductorHaltPort = {
-    async read() { return { state: 'clear', record: null }; },
+    async read() { return { state: options.halted === true ? 'halted' : 'clear', record: null }; },
     async set(): Promise<never> { throw new Error('not used'); },
   } as ConductorHaltPort;
-  const notifier = options.notifier === 'none' ? undefined : (options.notifier ?? new FakeNotifier());
   let counter = 1000;
   const useCase = new RunMergePassUseCase({ isProxy: types.isProxy,
     queue,
-    queueWriter: options.writer === 'none' ? undefined : (options.writer ?? queue),
+    queueWriter: options.writer === 'none' ? undefined : {
+      applyMergeTransition: async (command) => {
+        const written = await (options.writer === undefined || options.writer === 'none' ? queue : options.writer).applyMergeTransition(command);
+        notifier?.order.push('write');
+        return written;
+      },
+    },
     notifier,
     forgeRead,
     verification,
     journal: hooked,
     halt,
+    killallHalt: { async read() { return { state: options.killallHalted === true ? 'halted' : 'clear' }; } } as never,
+    killallTrainPause: { async read() { return { status: options.trainPaused === true ? 'paused' : 'clear' }; } } as never,
     newUlid: () => ulid(++counter),
     nowIso: iso,
   });
@@ -291,7 +314,7 @@ describe('RunMergePassUseCase (DT9c): park, drop and notifications', () => {
     expect(h.notifier.requests).toHaveLength(1);
   });
 
-  it('a drop notifies before it writes, once, and the dropped entry leaves the live queue', async () => {
+  it('a drop is written first and then told, once', async () => {
     const h = await harness({ forge: closedForge, policy: { shadow: false } });
 
     const first = await h.useCase.runMergePass(h.request());
@@ -299,6 +322,7 @@ describe('RunMergePassUseCase (DT9c): park, drop and notifications', () => {
     expect(first.entries[0]).toMatchObject({ decision: 'recorded', reasonCode: 'closed' });
     expect((await h.list())[0]).toMatchObject({ state: 'dropped', reason: 'closed' });
     expect(h.notifier.requests.map((r) => r.event)).toEqual(['dropped']);
+    expect(h.notifier.order).toEqual(['catch-up', 'forge', 'write', 'notify']);
     const second = await h.useCase.runMergePass(h.request());
     expect(second.entries).toHaveLength(0);
     expect(h.notifier.requests).toHaveLength(1);
@@ -312,21 +336,18 @@ describe('RunMergePassUseCase (DT9c): park, drop and notifications', () => {
     expect(`${request.event}${request.id}${request.key}`).not.toMatch(/[\\/\s]/);
   });
 
-  it('a notification that fails leaves the entry untouched; the retry delivers it exactly once', async () => {
+  it('a notification that fails does not hold back the record', async () => {
     for (const mode of ['refuse', 'unavailable', 'throw', 'garbage'] as const) {
       const notifier = new FakeNotifier();
       notifier.mode = mode;
       const h = await harness({ forge: closedForge, notifier, policy: { shadow: false } });
 
-      const failed = await h.useCase.runMergePass(h.request());
-      expect(failed.entries[0]).toMatchObject({ decision: 'no-action', reasonCode: 'notify-failed' });
-      expect(JSON.stringify(failed)).not.toMatch(/sk-live|passwd/);
-      expect((await h.list())[0].state).toBe('queued');
+      const result = await h.useCase.runMergePass(h.request());
 
-      notifier.mode = 'ok';
-      const retried = await h.useCase.runMergePass(h.request());
-      expect(retried.entries[0].decision).toBe('recorded');
-      expect(notifier.delivered.size).toBe(1);
+      expect(result.entries[0]).toMatchObject({ decision: 'recorded', reasonCode: 'closed' });
+      expect(JSON.stringify(result)).not.toMatch(/sk-live|passwd/);
+      expect((await h.list())[0].state).toBe('dropped');
+      expect(notifier.requests).toHaveLength(1);
     }
   });
 
@@ -339,34 +360,99 @@ describe('RunMergePassUseCase (DT9c): park, drop and notifications', () => {
     expect((await h.list())[0].state).toBe('dropped');
   });
 
-  it('a crash between the notification and the write replays under the same key', async () => {
-    const notifier = new FakeNotifier();
-    const failingWriter = { async applyMergeTransition(): Promise<MergeTransitionDecision> { throw new Error('crash'); } };
-    const h = await harness({ forge: closedForge, notifier, writer: failingWriter, policy: { shadow: false } });
-    await h.useCase.runMergePass(h.request());
-    expect(notifier.delivered.size).toBe(1);
-    expect((await h.list())[0].state).toBe('queued');
+  it('a write that fails or is refused tells nothing', async () => {
+    const answers: (() => Promise<MergeTransitionDecision>)[] = [
+      async () => { throw new Error('crash'); },
+      async () => ({ outcome: 'refused', reason: 'revision-conflict' }),
+      async () => ({ outcome: 'refused', reason: 'not-found' }) as unknown as MergeTransitionDecision,
+    ];
+    const codes: (string | null)[] = [];
+    for (const applyMergeTransition of answers) {
+      const h = await harness({ forge: closedForge, writer: { applyMergeTransition }, policy: { shadow: false } });
+      codes.push((await h.useCase.runMergePass(h.request())).entries[0].reasonCode);
+      expect(h.notifier.requests).toHaveLength(0);
+      expect((await h.list())[0].state).toBe('queued');
+    }
+    expect(codes).toEqual(['persist-failed', 'persist-conflict', 'persist-refused']);
+  });
 
-    const healed = new RunMergePassUseCase({ isProxy: types.isProxy,
-      queue: h.queue, queueWriter: h.queue, notifier,
-      forgeRead: { async readForgeMerge() { return closedForge; }, isConfigured: () => true },
-      verification: { async readVerification() { return { outcome: 'unknown', reasonCode: 'x' }; }, async runVerification() { throw new Error('never'); } } as unknown as MergeVerificationPort,
-      journal: h.journal,
-      halt: { async read() { return { state: 'clear', record: null }; }, async set(): Promise<never> { throw new Error('x'); } } as ConductorHaltPort,
-      newUlid: () => ulid(2000), nowIso: () => new Date(h.clock.now).toISOString(),
+  it('a write whose answer is lost tells nothing and leaves it to the next catch-up', async () => {
+    const lost: { target?: MergeQueueRepositoryAdapter } = {};
+    const h = await harness({
+      forge: closedForge, policy: { shadow: false },
+      writer: {
+        async applyMergeTransition(command) {
+          await lost.target!.applyMergeTransition(command);
+          throw new Error('answer lost');
+        },
+      },
     });
-    await healed.runMergePass(h.request());
-    expect(notifier.requests).toHaveLength(2);
-    expect(notifier.requests[0].key).toBe(notifier.requests[1].key);
-    expect(notifier.delivered.size).toBe(1);
+    lost.target = h.queue;
+    const first = await h.useCase.runMergePass(h.request());
+    expect(first.entries[0]).toMatchObject({ decision: 'no-action', reasonCode: 'persist-failed' });
+    expect((await h.list())[0].state).toBe('dropped');
+    expect(h.notifier.requests).toHaveLength(0);
+    await h.useCase.runMergePass(h.request());
+    expect(h.notifier.catchUps.map(({ live }) => live)).toEqual([true, true]);
+    expect(h.notifier.requests).toHaveLength(0);
+  });
+
+  it('without a notifier the transition is written', async () => {
+    const h = await harness({ forge: closedForge, notifier: 'none', policy: { shadow: false } });
+    const result = await h.useCase.runMergePass(h.request());
+    expect(result.entries[0]).toMatchObject({ decision: 'recorded', reasonCode: 'closed' });
     expect((await h.list())[0].state).toBe('dropped');
   });
 
-  it('without a notifier a transition that needs one is not written', async () => {
-    const h = await harness({ forge: closedForge, notifier: 'none', policy: { shadow: false } });
+  it('a budget that ends with the write keeps the record', async () => {
+    const late: { spend: () => void; target?: MergeQueueRepositoryAdapter } = { spend: () => undefined };
+    const h = await harness({
+      forge: closedForge, policy: { shadow: false },
+      writer: {
+        async applyMergeTransition(command) {
+          const written = await late.target!.applyMergeTransition(command);
+          late.spend();
+          return written;
+        },
+      },
+    });
+    late.target = h.queue;
+    late.spend = () => { h.clock.now += 700_000; };
+
     const result = await h.useCase.runMergePass(h.request());
-    expect(result.entries[0]).toMatchObject({ decision: 'no-action', reasonCode: 'notifier-unavailable' });
-    expect((await h.list())[0].state).toBe('queued');
+
+    expect(result).toMatchObject({ outcome: 'completed', entries: [{ decision: 'recorded', reasonCode: 'closed' }] });
+    expect(h.notifier.requests).toHaveLength(0);
+    h.clock.now = START;
+    expect((await h.list())[0].state).toBe('dropped');
+  });
+
+  it('asks for the missed notifications once, before it acts, also with an empty queue', async () => {
+    const h = await harness({ forge: failedGate, seed: 3, policy: { shadow: false } });
+    await h.useCase.runMergePass(h.request());
+    expect(h.notifier.order.slice(0, 2)).toEqual(['catch-up', 'forge']);
+    expect(h.notifier.catchUps).toEqual([
+      { repository: { owner: OWNER, repo: REPO }, repoDigest: DIGEST, deadlineIso: expect.any(String), live: true },
+    ]);
+
+    const notifier = new FakeNotifier();
+    notifier.mode = 'throw';
+    const empty = await harness({ forge: greenForge, seed: 0, notifier, policy: { shadow: false } });
+    expect(await empty.useCase.runMergePass(empty.request())).toEqual({ outcome: 'completed', reasonCode: null, entries: [] });
+    expect(notifier.catchUps).toHaveLength(1);
+  });
+
+  it('asks for no missed notification while halted or paused, and only to close under a shadow policy', async () => {
+    for (const held of [{ halted: true }, { killallHalted: true }, { trainPaused: true }]) {
+      const h = await harness({ forge: closedForge, policy: { shadow: false }, ...held });
+      await h.useCase.runMergePass(h.request());
+      expect(h.notifier.order).not.toContain('catch-up');
+      expect(h.notifier.requests).toHaveLength(0);
+    }
+    const shadow = await harness({ forge: closedForge });
+    await shadow.useCase.runMergePass(shadow.request());
+    expect(shadow.notifier.catchUps.map(({ live }) => live)).toEqual([false]);
+    expect(shadow.notifier.requests).toHaveLength(0);
   });
 
   it('a notification is not started once the budget is spent (D-DT9)', async () => {
