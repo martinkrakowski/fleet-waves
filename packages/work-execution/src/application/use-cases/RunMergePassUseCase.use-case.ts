@@ -62,9 +62,11 @@ import type { MergeQueueVetoRecord } from '../../domain/merge-queue-records.js';
 import { buildVetoEntry, buildExternallyMergedEntry } from '../../domain/merge-pass-transitions.js';
 import {
   buildDroppedEntry,
+  buildMergeReturnedEntry,
   buildParkedEntry,
   buildReadyEntry,
   buildSupersession,
+  decideMergingSettle,
   isMergeParkReason,
   dropNotificationEvent,
   mergeNotificationKey,
@@ -87,6 +89,7 @@ import {
 import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
 import type { ForgeRulesetReadPort } from '../ports/out/ForgeRulesetReadPort.out-port.js';
 import { gatherAdoptedPremergeCarry, type AdoptedCarryDependencies } from './merge-pass/premerge-carry-facts.js';
+import { readLastMergeIntentAt } from './merge-pass/merging-state.js';
 
 export interface RunMergePassDependencies {
   readonly queue: Pick<MergeQueueRepositoryPort, 'listMergeEntries'>;
@@ -616,7 +619,7 @@ export class RunMergePassUseCase implements RunMergePassPort {
         continue;
       }
       try {
-        entries.push(await this.actOnEntry(request, entry, head, halted, repoRecords));
+        entries.push(await this.dispatchEntry(request, entry, head, halted, repoRecords));
       } catch (error) {
         if (error instanceof MergePassBudgetExhausted) {
           return { outcome: 'budget-exhausted', reasonCode: null, entries };
@@ -658,6 +661,55 @@ export class RunMergePassUseCase implements RunMergePassPort {
       isZonedIsoDateTime(request.deadlineIso) &&
       (request.baseBranch === undefined || parseBaseBranch(request.baseBranch) !== undefined)
     );
+  }
+
+  private async dispatchEntry(
+    request: RunMergePassRequest,
+    entry: MergeQueueEntryRecord,
+    head: MergeQueueEntryRecord | null,
+    halted: boolean,
+    repoRecords: readonly MergeQueueEntryRecord[],
+  ): Promise<MergePassEntryReport> {
+    if (entry.state === 'merging' && !halted && this.deps.queueWriter !== undefined) {
+      return this.settleMergingEntry(request, entry, head, halted, repoRecords);
+    }
+    return this.actOnEntry(request, entry, head, halted, repoRecords);
+  }
+
+  private async settleMergingEntry(
+    request: RunMergePassRequest,
+    entry: MergeQueueEntryRecord,
+    head: MergeQueueEntryRecord | null,
+    halted: boolean,
+    repoRecords: readonly MergeQueueEntryRecord[],
+  ): Promise<MergePassEntryReport> {
+    const facts = await this.gatherFacts(request, entry, head, halted, repoRecords);
+    const lastIntentAtIso = await readLastMergeIntentAt(this.deps.journal, entry);
+    const pr =
+      facts.pr.status === 'open' || facts.pr.status === 'closed' || facts.pr.status === 'merged'
+        ? { status: facts.pr.status, headOid: facts.pr.headOid }
+        : { status: 'unknown' as const };
+    const decision = decideMergingSettle({
+      entry,
+      pr,
+      lastIntentAtIso,
+      nowIso: this.deps.nowIso(),
+    });
+    if (decision === 'record-merge') {
+      return this.recordExternalMerge(request, entry, facts);
+    }
+    if (decision === 'return-to-ready') {
+      const built = buildMergeReturnedEntry(entry);
+      if (!built.ok) {
+        return this.report(entry, 'no-action', 'entry-refused', null);
+      }
+      const persisted = await this.persist(request, entry, built.record, null, null);
+      if (persisted.status === 'failed') {
+        return this.report(entry, 'no-action', persisted.reasonCode, null);
+      }
+      return this.report(entry, 'recorded', 'merge-settled', null);
+    }
+    return this.report(entry, 'no-action', 'merge-settling', null);
   }
 
   /** Gather the facts of one live entry, run the decider, and act on its decision. */
