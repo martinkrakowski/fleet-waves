@@ -7,6 +7,9 @@
  * displays (work-order lane ids and question titles) before rendering them.
  */
 
+import { BOARD_SOURCES } from '@fleet/shared';
+import type { BoardSource } from '@fleet/shared';
+
 import type { BaseBranchValue } from './base-branch.js';
 import type { WorkOrderStateValue } from './value-objects/WorkOrderState.vo.js';
 import type { AttemptStateValue } from './value-objects/AttemptState.vo.js';
@@ -19,13 +22,9 @@ import { planTextError } from './lane-plan-sidecar.js';
 
 export const WORK_BOARD_SCHEMA_VERSION = 2 as const;
 
-/** Every store or read the board depends on (plan §3.7), in the one order used everywhere. */
-export const BOARD_SOURCES = [
-  'plans', 'work-orders', 'attempts', 'runs', 'declarations', 'pr-links', 'link-conflicts',
-  'merge-records', 'forge-observation', 'owner-items', 'questions', 'attention', 'review-evidence',
-  'reservations', 'project-profiles', 'brief-reads', 'installation',
-] as const;
-export type BoardSource = (typeof BOARD_SOURCES)[number];
+/** The one list (plan §3.7), which the web board reads too. */
+export { BOARD_SOURCES };
+export type { BoardSource };
 
 /** Why a source was not read: an enum from the first commit, never an error message (waits-for plan §3.8, §5). */
 export const SOURCE_READING_REASONS = [
