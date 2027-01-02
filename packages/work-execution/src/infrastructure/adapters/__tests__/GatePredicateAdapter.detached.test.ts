@@ -143,7 +143,7 @@ class HybridExecutor implements CommandExecutorPort {
       if (argv[6] === 'start' && answer.stdout.startsWith('RUNNING')) startedJobDirs.add(join(argv[4]!, argv[5]!));
       return answer;
     }
-    if (argv[0] === 'test') return ok('');
+    if (argv[0] === 'test' || argv[0] === 'find') return ok('');
     if (argv.includes('git')) {
       this.gitCalls += 1;
       if (argv.includes('rev-parse') && argv.includes('HEAD') && this.headQueue.length > 0) {

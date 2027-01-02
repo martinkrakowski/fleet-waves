@@ -153,6 +153,7 @@ export * from "./LaneUsageLogFileAdapter.adapter.js";
 export * from "./LegacyDriverProbeAdapter.adapter.js";
 export * from "./LegacyTrainStateReadAdapter.adapter.js";
 export * from "./LifecycleOperationRepositoryAdapter.adapter.js";
+export * from "./LinkedPackages.helper.js";
 export * from "./LocalExecutor.adapter.js";
 export * from "./LunaDoctorDiagnosisAdapter.adapter.js";
 export * from "./MergeGrantAdapter.adapter.js";

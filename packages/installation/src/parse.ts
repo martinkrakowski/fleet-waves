@@ -3902,6 +3902,9 @@ function parseConductorPolicy(
   const convergingReviews = Object.hasOwn(value, 'convergingReviews')
     ? readRequiredBoolean(value, 'convergingReviews', 'policy.conductor.convergingReviews', errors)
     : undefined;
+  const testsOnlyFixRound = Object.hasOwn(value, 'testsOnlyFixRound')
+    ? readRequiredBoolean(value, 'testsOnlyFixRound', 'policy.conductor.testsOnlyFixRound', errors)
+    : undefined;
   const premergeMode = readConductorPremergeMode(value, errors);
   const ciFixRounds = readConductorMinutes(
     value,
@@ -3979,6 +3982,7 @@ function parseConductorPolicy(
     ...(reviewSeatUnavailableWindowMinutes !== undefined ? { reviewSeatUnavailableWindowMinutes } : {}),
     ...(codeReviewBesideBriefCheck !== undefined ? { codeReviewBesideBriefCheck } : {}),
     ...(convergingReviews !== undefined ? { convergingReviews } : {}),
+    ...(testsOnlyFixRound !== undefined ? { testsOnlyFixRound } : {}),
     ...(premergeMode !== undefined ? { premergeMode } : {}),
     ...(ciFixRounds !== undefined ? { ciFixRounds } : {}),
     ...(slowSuites !== undefined ? { slowSuites } : {}),

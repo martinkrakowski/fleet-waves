@@ -97,6 +97,8 @@ class PhasedGatePort implements GatePredicatePort {
   readonly requests: EvaluateGatePredicatesRequest[] = [];
   readonly failing = new Set<string>();
 
+  unrepairable = false;
+
   async evaluateGatePredicates(request: EvaluateGatePredicatesRequest): Promise<EvaluateGatePredicatesResult> {
     this.requests.push(request);
     const ok = (name: string, kind: GatePredicateResult['kind']): GatePredicateResult => ({
@@ -106,6 +108,10 @@ class PhasedGatePort implements GatePredicatePort {
     request.spec.commands.forEach((command, index) => {
       const name = 'command ' + String(index + 1) + ': ' + command.argv.join(' ');
       const failed = this.failing.has(command.argv.join(' '));
+      if (this.unrepairable) {
+        results.push({ name, kind: 'command', verdict: 'unknown', exitCode: 127, durationMs: 1, detail: 'x', cause: 'environment-not-installed' });
+        return;
+      }
       results.push(
         failed
           ? { name, kind: 'command', verdict: 'fail', exitCode: 2, durationMs: 1, detail: 'exit 2', outputTail: 'FAIL daemon.test.ts > starts', failingFiles: ['packages/other/src/daemon.test.ts'] }
@@ -290,6 +296,16 @@ describe('slow phase retry (SLOWGATE)', () => {
     expect(runOf(10)).toHaveLength(5);
     const names = ((retry as { results?: readonly { name: string }[] }).results ?? []).map((result) => result.name);
     expect(names).toEqual(['commit', 'diff-check', 'command 1: yarn test', 'command 2: yarn test:bin']);
+  });
+
+  it('gives no verdict in any run when the packages cannot be repaired, so that no fix round starts', async () => {
+    const { useCase, gate } = setup([BUILD, TEST], true);
+    await useCase.evaluateAttemptGate(request('fast'));
+    gate.unrepairable = true;
+    expect((await useCase.evaluateAttemptGate(request('slow'))).verdict).toBe('unknown');
+    expect((await useCase.evaluateAttemptGate(retryRequest(1))).verdict).toBe('unknown');
+    expect((await useCase.evaluateAttemptGate(retryRequest(2))).verdict).toBe('unknown');
+    expect(gate.requests).toHaveLength(4);
   });
 
   it('never turns a second failure into a pass: the same command failing again stays failed, and no third run is granted', async () => {
