@@ -34,12 +34,34 @@ export type MergeSizeResult =
   | { readonly outcome: 'refuse'; readonly reason: 'files-oversize'; readonly countedFiles: number }
   | { readonly outcome: 'undecided'; readonly reason: MergeSizeUndecidedReason };
 
-const LINE_END = /\r\n|\n|\r/;
-const EXCEPTION_LINE = /^[^\p{L}\p{N}_]*size-exception[^\p{L}\p{N}_]*:/iu;
-const EXCEPTION_FORM = /^Size-exception: (deletions|generated|deletions and generated), approved by the owner \d{4}-\d{2}-\d{2}: *\S.*$/;
+/** Every character that a reader of the description may take as the end of a line. */
+// eslint-disable-next-line no-control-regex -- the separators of the control range end a line too
+const LINE_END = /\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/;
+/** The dotless and the dotted capital i count as an i, as they do for a reader that ignores case. */
+const EXCEPTION_LINE = /^[^\p{L}\p{N}_]*s[iıİ]ze-except[iıİ]on[^\p{L}\p{N}_]*:/iu;
+// eslint-disable-next-line no-control-regex -- the unit separator is no reason
+const EXCEPTION_FORM = /^Size-exception: (deletions|generated|deletions and generated), approved by the owner \d{4}-\d{2}-\d{2}: *[^\s\x1f].*$/;
+
+/** A space at the end of a line; a byte order mark is a character like any other. */
+function isOuterSpace(character: string): boolean {
+  return character === '\x1f' || (character !== '\uFEFF' && character.trim() === '');
+}
+
+/** A line without the spaces around it, in one walk from each end. */
+function trimLine(line: string): string {
+  let start = 0;
+  let end = line.length;
+  while (start < end && isOuterSpace(line.charAt(start))) {
+    start += 1;
+  }
+  while (end > start && isOuterSpace(line.charAt(end - 1))) {
+    end -= 1;
+  }
+  return line.slice(start, end);
+}
 
 function exceptionOf(description: string): MergeSizeException | 'malformed' {
-  const lines = description.split(LINE_END).map((line) => line.trim()).filter((line) => EXCEPTION_LINE.test(line));
+  const lines = description.split(LINE_END).map((line) => trimLine(line)).filter((line) => EXCEPTION_LINE.test(line));
   if (lines.length === 0) {
     return 'none';
   }
