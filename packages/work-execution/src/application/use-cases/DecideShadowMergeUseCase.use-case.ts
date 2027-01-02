@@ -66,6 +66,8 @@ export interface DecideShadowMergeDependencies {
 
 interface JournalRowView {
   readonly kind: string;
+  /** True when the row has a non-null `mintedId`: only a live attempt writes one. */
+  readonly live: boolean;
   readonly runId: string | null;
 }
 
@@ -139,9 +141,11 @@ function readJournalRows(value: unknown): JournalRowView[] | null {
     if (typeof kind !== 'string') {
       return null;
     }
+    const mintedId: unknown = row.mintedId;
     const runId: unknown = row.runId;
     rows.push({
       kind,
+      live: mintedId !== undefined && mintedId !== null,
       runId: typeof runId === 'string' ? runId : null,
     });
   }
@@ -359,7 +363,7 @@ export class DecideShadowMergeUseCase implements DecideShadowMergePort {
     return found ? 'queued' : 'not-queued';
   }
 
-  /** S9: close an open intent on `expectedKey` with the closing result; already closed is fine. */
+  /** S9: close an open trial intent on `expectedKey`; a live intent stays for the forge read. */
   private async closeOpenIntent(expectedKey: string): Promise<void> {
     let rows: unknown;
     try {
@@ -375,7 +379,7 @@ export class DecideShadowMergeUseCase implements DecideShadowMergePort {
       return;
     }
     const openIntent = read.find((row) => row.kind === 'intent');
-    if (openIntent === undefined) {
+    if (openIntent === undefined || openIntent.live) {
       return;
     }
     const result: LaneRunJournalEntryRecord = {
