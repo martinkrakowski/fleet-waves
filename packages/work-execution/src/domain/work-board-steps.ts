@@ -3,6 +3,8 @@
  * §3.4, §3.5, §3.7): pure, never throws, time enters only as `nowIso`.
  */
 
+import { isOldReading } from '@fleet/shared';
+
 import { resolveLaneRunBaseBranch } from './base-branch.js';
 import type { BaseBranchValue } from './base-branch.js';
 import { isPlainText, parseTimeMs } from './work-board-facts.js';
@@ -143,14 +145,6 @@ function compareIsoDesc(a: string, b: string): number {
   return ta > tb ? 1 : -1;
 }
 
-function isStale(asOfIso: string, nowIso: string, policy: BoardPolicy): boolean {
-  const asOfMs = parseTimeMs(asOfIso);
-  if (asOfMs === null) return true;
-  const nowMs = parseTimeMs(nowIso);
-  if (nowMs === null) return true;
-  return nowMs - asOfMs > policy.forgeStaleMinutes * 60000;
-}
-
 function latestRun(runs: readonly BoardRunFact[]): BoardRunFact | null {
   let best: BoardRunFact | null = null;
   for (const run of runs) {
@@ -226,7 +220,7 @@ export function pullRequestStatus(repository: string, number: number, facts: Boa
       asOfIso: observation.readAtIso,
       ciState: null,
       title: null,
-      stale: isStale(observation.readAtIso, nowIso, policy),
+      stale: isOldReading(observation.readAtIso, nowIso, policy.forgeStaleMinutes),
     };
   }
 
@@ -238,7 +232,7 @@ export function pullRequestStatus(repository: string, number: number, facts: Boa
     asOfIso: observation.readAtIso,
     ciState: listed.ciState,
     title: listed.title,
-    stale: isStale(observation.readAtIso, nowIso, policy),
+    stale: isOldReading(observation.readAtIso, nowIso, policy.forgeStaleMinutes),
   };
 }
 

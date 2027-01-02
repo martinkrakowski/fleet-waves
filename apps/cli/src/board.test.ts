@@ -259,6 +259,21 @@ const UNREAD_SOURCES = [
   'brief-reads',
 ];
 
+const ACTIVE_PROJECT = {
+  projectId: 'project-a',
+  displayName: 'Project A',
+  designatedDispatcherHost: 'host-a',
+  policyRevision: 'policy-1',
+  maxConcurrentLanes: 1,
+  runnerCapabilities: {},
+  updatedAtIso: NOW,
+  status: 'active',
+  repository: 'acme/app',
+  clones: {},
+  gateProcedures: [],
+  revision: 1,
+};
+
 describe('fleet-v2 board', () => {
   it('a stored forge observation appears on the printed board', async () => {
     const stateDir = tempStateDir();
@@ -278,6 +293,9 @@ describe('fleet-v2 board', () => {
     const observation = ForgeObservation.create(forgeObservationRecord(), types.isProxy);
     if (!observation.success) throw observation.error;
     await new ForgeObservationRepositoryAdapter({ stateDir }).saveObservation({ observation: observation.value });
+
+    // The board answers for an old observation only while an active project has its repository.
+    writeFileSync(join(stateDir, 'project-profiles.json'), JSON.stringify([ACTIVE_PROJECT]));
 
     const printed = await board(stateDir);
     expect(printed).toMatchObject({ code: 0, stderr: '' });
