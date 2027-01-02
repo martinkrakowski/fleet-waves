@@ -75,6 +75,8 @@ import { isPlainRecordObject } from '../../domain/record-schema-version.js';
 import { parseLegacyTrainParkedQueue, parseLegacyTrainQueue } from '../../domain/legacy-train-queue.js';
 import { evaluateShadowIntake, type ShadowIntakeEvaluation } from '../../domain/shadow-day-intake.js';
 import { parseShellTrainEvents, type ShellTrainEvent } from '../../domain/shell-train-events.js';
+import type { ForgeMergeReadPort } from '../ports/out/ForgeMergeReadPort.out-port.js';
+import { addOutsidePremerge } from './shadow-day/outside-premerge.js';
 import type { ImportTrainStatePort } from '../ports/in/ImportTrainStatePort.in-port.js';
 import type {
   RecordShadowDayPort,
@@ -399,6 +401,14 @@ export interface RecordShadowDayDependencies {
     | { readonly outcome: 'not-covering'; readonly reason?: string }
     | { readonly outcome: 'unavailable'; readonly reason?: string }
   >;
+  /**
+   * Two facts from outside the run: a premerge status at the forge (S6) and
+   * the parked entries that the queue dropped (S8). Without it neither is read.
+   */
+  readonly outsideFacts?: {
+    readonly forge: Pick<ForgeMergeReadPort, 'readForgeMerge'>;
+    readonly posterLogin: string;
+  };
 }
 
 /** Thrown by `call` when the deadline is already reached; aborts the whole run. */
@@ -502,12 +512,18 @@ function isShadowEffectivelyLive(
   entry: Pick<MergeQueueEntryRecord, 'repoDigest' | 'pullRequest' | 'headOid' | 'state' | 'enqueuedAtIso'>,
   journalEntries: readonly LaneRunJournalEntryRecord[],
 ): boolean {
-  if (!isMergeQueueEntryLive(entry)) {
-    return false;
-  }
+  return isMergeQueueEntryLive(entry) && !hasBoundShadowResult(entry, journalEntries, SHADOW_TERMINAL_WOULD_ACTIONS);
+}
+
+/** Whether a dry-run result for one of `actions` is bound to this entry, by the rules of `isShadowEffectivelyLive`. */
+function hasBoundShadowResult(
+  entry: Pick<MergeQueueEntryRecord, 'repoDigest' | 'pullRequest' | 'headOid' | 'enqueuedAtIso'>,
+  journalEntries: readonly LaneRunJournalEntryRecord[],
+  actions: readonly string[],
+): boolean {
   const head12 = head12Of(entry.headOid);
   if (head12 === null) {
-    return true;
+    return false;
   }
   const enqueuedMs = Date.parse(entry.enqueuedAtIso);
   for (const record of journalEntries) {
@@ -521,7 +537,7 @@ function isShadowEffectivelyLive(
       && parsed.repoDigest === entry.repoDigest
       && parsed.pullRequest === entry.pullRequest
       && parsed.head12 === head12
-      && SHADOW_TERMINAL_WOULD_ACTIONS.includes(parsed.action)
+      && actions.includes(parsed.action)
       && record.reasonCode === parsed.action
     ) {
       // A terminal result excludes the entry ONLY when both timestamps parse
@@ -535,11 +551,35 @@ function isShadowEffectivelyLive(
         continue;
       }
       if (recordedMs > enqueuedMs) {
-        return false;
+        return true;
       }
     }
   }
-  return true;
+  return false;
+}
+
+/** The queue dropped this entry, or the shadow journal says that it would have. */
+function isShadowDroppedEntry(
+  entry: MergeQueueEntryRecord,
+  journalEntries: readonly LaneRunJournalEntryRecord[],
+): boolean {
+  return entry.state === 'dropped' || hasBoundShadowResult(entry, journalEntries, ['would-drop']);
+}
+
+/** The parked keys of the shell that the queue dropped and does not hold as live, each named once. */
+function parkedAndDroppedKeys(
+  parkedKeys: readonly IntakeKey[],
+  queueEntries: readonly MergeQueueEntryRecord[],
+  journalEntries: readonly LaneRunJournalEntryRecord[],
+): readonly IntakeKey[] {
+  const named = new Map<string, IntakeKey>();
+  for (const key of parkedKeys) {
+    const matching = queueEntries.filter((entry) =>
+      entry.pullRequest === key.pullRequest && entry.headOid === key.headOid && (entry.baseBranch ?? 'main') === key.base);
+    if (matching.some((entry) => isShadowEffectivelyLive(entry, journalEntries))) continue;
+    if (matching.some((entry) => isShadowDroppedEntry(entry, journalEntries))) named.set(intakeKeyIdentity(key), key);
+  }
+  return [...named.values()];
 }
 
 /**
@@ -663,6 +703,8 @@ interface IntakeSample {
   readonly fleetLive: readonly IntakeKey[];
   readonly importPresent: readonly IntakeKey[] | null;
   readonly importUnknownLines: number;
+  /** Only with `outsideFacts`: the parked keys of the shell that the queue dropped. */
+  readonly parkedAndDropped?: readonly IntakeKey[];
 }
 
 interface BuiltVerdicts {
@@ -2110,21 +2152,21 @@ export class RecordShadowDayUseCase implements RecordShadowDayPort {
       complete = false;
     }
     const journalEntries = journal.kind === 'ok' ? journal.entries : [];
-    const fleetLive =
+    const queueEntries =
       fleetRead.kind === 'threw'
         ? []
-        : fleetRead.value
-            .filter((entry) => context.repoDigests.includes(entry.repoDigest))
-            // SH24b: shadow-effective liveness — entries a journaled
-            // `would-drop`, `would-supersede` or `would-already-merged`
-            // result named are no longer shadow-effectively live even
-            // though they stay unmutated in `merge-queue.json`.
-            .filter((entry) => isShadowEffectivelyLive(entry, journalEntries))
-            .map((entry) => ({
-              pullRequest: entry.pullRequest,
-              headOid: entry.headOid,
-              base: entry.baseBranch ?? 'main',
-            }));
+        : fleetRead.value.filter((entry) => context.repoDigests.includes(entry.repoDigest));
+    const fleetLive = queueEntries
+      // SH24b: shadow-effective liveness — entries a journaled
+      // `would-drop`, `would-supersede` or `would-already-merged`
+      // result named are no longer shadow-effectively live even
+      // though they stay unmutated in `merge-queue.json`.
+      .filter((entry) => isShadowEffectivelyLive(entry, journalEntries))
+      .map((entry) => ({
+        pullRequest: entry.pullRequest,
+        headOid: entry.headOid,
+        base: entry.baseBranch ?? 'main',
+      }));
     // Dry-run only, never apply; no grant is exercised for a dry run.
     const importRead = await this.call(context.deadlineIso, () =>
       this.deps.importDryRun.importTrainState({
@@ -2146,7 +2188,13 @@ export class RecordShadowDayUseCase implements RecordShadowDayPort {
       // must not be allowed to manufacture a persistent, false divergence.
       complete = complete && !importRead.value.keysTruncated;
     }
-    return { sample: { takenAtIso, complete, shellLive, fleetLive, importPresent, importUnknownLines }, chains };
+    const sample: IntakeSample = { takenAtIso, complete, shellLive, fleetLive, importPresent, importUnknownLines };
+    if (this.deps.outsideFacts === undefined) {
+      return { sample, chains };
+    }
+    // Without the journal a drop cannot be told from a later re-enqueue: name nothing.
+    const parkedAndDropped = journal.kind === 'ok' ? parkedAndDroppedKeys(parkedKeys, queueEntries, journalEntries) : [];
+    return { sample: { ...sample, parkedAndDropped }, chains };
   }
 
   /**
@@ -2374,9 +2422,34 @@ export class RecordShadowDayUseCase implements RecordShadowDayPort {
     if (read.value.status === 'unknown') {
       return unevaluatedOutcome('S6', read.value.reason);
     }
+    let runs = read.value.runs;
+    const outsideFacts = this.deps.outsideFacts;
+    if (outsideFacts !== undefined) {
+      const outside = await this.call(context.deadlineIso, () =>
+        addOutsidePremerge(
+          { ...outsideFacts, nowIso: this.deps.nowIso },
+          {
+            day: context.day,
+            repository: context.repository,
+            runs,
+            merges: facts.merges,
+            headMoves: facts.headMoves,
+            headMovesIncompleteFor: facts.headMovesIncompleteFor,
+            deadlineIso: this.queryDeadline(context),
+          },
+        ),
+      );
+      if (outside.kind === 'threw') {
+        return unevaluatedOutcome('S6', 'premerge-status-unread');
+      }
+      if (outside.value.status === 'unknown') {
+        return unevaluatedOutcome('S6', outside.value.reason);
+      }
+      runs = outside.value.runs;
+    }
     const evaluation = evaluateShadowConductedConformance({
       day: context.day,
-      runs: read.value.runs,
+      runs,
       merges: facts.merges,
       headMoves: facts.headMoves,
       headMovesIncompleteFor: facts.headMovesIncompleteFor,
