@@ -344,7 +344,7 @@ const DIFF_CHECK_FAILED_ITEM = '[gate] diff-check — fail, exit none';
 
 /** Said when the refusal held more findings than were kept, so a refused file may have no name here. */
 export const DIFF_REFUSAL_CUT_NOTE =
-  'The list of refused files was cut, so some may not be named here. Compare the files your branch changes against the base with the files the original brief lists, and restore every other one from the base in the same way. A new test beside a listed file, a generated index file and a file the brief asks for stay.';
+  'The list of refused files was cut, so some may not be named here. Compare the files your branch changes against the base with the files the original brief lists, and restore every other one from the base in the same way. A new or changed test beside a listed file or in its `__tests__` folder, anything under a listed folder, a generated index file and a file the brief asks for stay.';
 
 /**
  * Whether a path is architecture config the lane must revert: any `.architecture`
