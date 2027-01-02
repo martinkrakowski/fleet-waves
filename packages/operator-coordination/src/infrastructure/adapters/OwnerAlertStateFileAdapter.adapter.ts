@@ -30,10 +30,14 @@ import {
   type OwnerAlertStoreState,
 } from '../../application/ports/out/OwnerAlertStatePort.out-port.js';
 import {
+  LATER_OWNER_ALERT_TOPICS,
+  MAX_HELD_MERGES,
   OWNER_ALERT_TOPICS,
   initialOwnerAlertPlanState,
+  isHeldMergeKey,
   type OwnerAlertMessageKind,
   type OwnerAlertTopic,
+  type OwnerAlertTopicState,
 } from '../../domain/owner-alert-plan.js';
 import { FileLockTimeoutError, withFileLock, writeJsonAtomically } from './file-store.js';
 
@@ -105,6 +109,8 @@ const isKind = (value: unknown): boolean =>
   typeof value === 'string' && MESSAGE_KINDS.includes(value as OwnerAlertMessageKind);
 const isDate = (value: unknown): boolean =>
   value === null || (typeof value === 'string' && isCalendarDay(value));
+const isToldHolds = (value: unknown): boolean =>
+  Array.isArray(value) && value.length <= MAX_HELD_MERGES && value.every(isHeldMergeKey);
 const isVersion = (value: unknown): boolean => value === OWNER_ALERT_STATE_SCHEMA_VERSION;
 const isRevision = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
@@ -117,27 +123,29 @@ const TOPIC_STATE_SHAPE: Shape = [
 ];
 const isTopicState = (value: unknown): boolean => hasShape(value, TOPIC_STATE_SHAPE);
 
-/**
- * The topic added after the first release of this file. A file without it reads as one that never had it open,
- * and it is written only while it says something, so a build that does not know it still reads the file.
- */
-const LATER_TOPIC: OwnerAlertTopic = 'credit-halted';
-
-/** The parsed state with the later topic filled in when its file leaves it out; anything else is left for the shape check. */
-function withLaterTopic(state: unknown): unknown {
+/** The parsed state with each later topic and the told holds filled in when its file leaves them out. */
+function withLaterState(state: unknown): unknown {
   const root = asPlainObject(state);
   const plan = asPlainObject(root?.['planState']);
   const topics = asPlainObject(plan?.['topics']);
-  if (root === null || plan === null || topics === null || Object.hasOwn(topics, LATER_TOPIC)) return state;
-  const empty = initialOwnerAlertPlanState().topics[LATER_TOPIC];
-  return { ...root, planState: { ...plan, topics: { ...topics, [LATER_TOPIC]: empty } } };
+  if (root === null || plan === null || topics === null) return state;
+  const empty = initialOwnerAlertPlanState().topics;
+  const missing = LATER_OWNER_ALERT_TOPICS.filter((topic) => !Object.hasOwn(topics, topic));
+  const filled = Object.fromEntries(missing.map((topic) => [topic, empty[topic]]));
+  return { ...root, planState: { toldHolds: [], ...plan, topics: { ...topics, ...filled } } };
 }
 
-/** The state as it is written: without the later topic when that says nothing. */
+/** The state as it is written: without each later topic that says nothing and without an empty list of told holds. */
 function stateForDisk(state: OwnerAlertStoreState): unknown {
-  const { [LATER_TOPIC]: later, ...others } = state.planState.topics;
-  const silent = !later.active && !later.announced && later.firstEmptyAtIso === null && later.lastSentAtIso === null;
-  return silent ? { ...state, planState: { ...state.planState, topics: others } } : state;
+  const topics: Partial<Record<OwnerAlertTopic, OwnerAlertTopicState>> = { ...state.planState.topics };
+  for (const topic of LATER_OWNER_ALERT_TOPICS) {
+    const later = state.planState.topics[topic];
+    if (!later.active && !later.announced && later.firstEmptyAtIso === null && later.lastSentAtIso === null) {
+      delete topics[topic];
+    }
+  }
+  const { toldHolds, ...planState } = state.planState;
+  return { ...state, planState: { ...planState, topics, ...(toldHolds.length === 0 ? {} : { toldHolds }) } };
 }
 
 /** Every known topic, with its own state; no other topic may be there. */
@@ -159,6 +167,7 @@ const PLAN_STATE_SHAPE: Shape = [
   ['topics', isTopics],
   ['recentSentAtIsos', isRecent],
   ['lastMorningLineDate', isDate],
+  ['toldHolds', isToldHolds],
 ];
 const isPlanState = (value: unknown): boolean => hasShape(value, PLAN_STATE_SHAPE);
 
@@ -217,7 +226,7 @@ function parseStoreBytes(bytes: Buffer): DiskRead {
     typeof version === 'number' && Number.isInteger(version) && version !== OWNER_ALERT_STATE_SCHEMA_VERSION;
   if (wrongVersion) return { kind: 'unreadable', reason: 'unknown-schema-version' };
   const revision = root['revision'];
-  const state = withLaterTopic(root['state']);
+  const state = withLaterState(root['state']);
   if (version !== OWNER_ALERT_STATE_SCHEMA_VERSION) return { kind: 'unreadable', reason: 'invalid-schema' };
   if (!hasShape({ ...root, state }, ENVELOPE_SHAPE) || !isRevision(revision) || !isState(state)) {
     return { kind: 'unreadable', reason: 'invalid-schema' };

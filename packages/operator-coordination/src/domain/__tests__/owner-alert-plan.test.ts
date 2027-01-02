@@ -66,6 +66,90 @@ describe('the credit halt', () => {
   });
 });
 
+describe('a held merge', () => {
+  const after = (minutes: number): string => new Date(Date.parse(NOON) + minutes * 60_000).toISOString();
+  /** One tick every five minutes from `from` to `to`; every message with its minute. */
+  function ticks(state: OwnerAlertPlanState, from: number, to: number, signals: OwnerAlertSignals) {
+    const sent: [number, string, string][] = [];
+    let current = state;
+    for (let minute = from; minute <= to; minute += 5) {
+      const result = plan(signals, { quietHoursStart: 0, quietHoursEnd: 0, morningLineHour: 23 }, current, after(minute));
+      sent.push(...result.messages.map(({ kind, text }): [number, string, string] => [minute, kind, text]));
+      current = result.nextState;
+    }
+    return { sent, state: current };
+  }
+  /** The holds with these numbers, each as the key of one raise. */
+  const held = (...numbers: number[]): OwnerAlertSignals => ({
+    mergesHeld: numbers.map((number) => number.toString(16).padStart(16, '0')),
+  });
+  const ONE = '1 merge is held and needs a decision.';
+  const TWO = '2 merges are held and need a decision.';
+
+  it('is told once and then only as the usual reminder', () => {
+    const { sent } = ticks(stateOn(DAY), 0, 365, held(1));
+    expect(sent).toEqual([[0, 'alert', ONE], [360, 'reminder', `Reminder: ${ONE}`]]);
+  });
+
+  it('is told again at once for a new hold, after a lift and also beside an open one', () => {
+    const first = ticks(stateOn(DAY), 0, 5, held(1));
+    const lifted = ticks(first.state, 10, 10, {});
+    const again = ticks(lifted.state, 15, 20, held(2));
+    const second = ticks(again.state, 25, 30, held(2, 3));
+    expect([first.sent, lifted.sent, again.sent, second.sent]).toEqual([
+      [[0, 'alert', ONE]], [], [[15, 'alert', ONE]], [[25, 'alert', TWO]],
+    ]);
+  });
+
+  it('is told at once when it takes the place of a lifted one and the number stays the same', () => {
+    const first = ticks(stateOn(DAY), 0, 5, held(1, 2));
+    const swapped = ticks(first.state, 10, 20, held(2, 3));
+    expect([first.sent, swapped.sent]).toEqual([[[0, 'alert', TWO]], [[10, 'alert', TWO]]]);
+  });
+
+  it('says nothing new when one of two told holds is lifted', () => {
+    const first = ticks(stateOn(DAY), 0, 5, held(1, 2));
+    const { sent, state } = ticks(first.state, 10, 200, held(2));
+    expect(sent).toEqual([]);
+    expect(state.toldHolds).toEqual(held(2).mergesHeld);
+  });
+
+  it('is told at once by a state that announced the topic without the told holds', () => {
+    const first = ticks(stateOn(DAY), 0, 0, held(1));
+    const older = { ...first.state, toldHolds: undefined } as unknown as OwnerAlertPlanState;
+    expect(ticks(older, 5, 15, held(1)).sent).toEqual([[5, 'alert', ONE]]);
+  });
+
+  it('stays told through ticks that cannot be read', () => {
+    const first = ticks(stateOn(DAY), 0, 0, held(1));
+    const unread = ticks(first.state, 5, 5, { unreadableSources: ['items'] });
+    expect(ticks(unread.state, 10, 15, held(1)).sent).toEqual([]);
+  });
+
+  it('stays untold while the hour has no message left and is told after it', () => {
+    const full = { ...stateOn(DAY), recentSentAtIsos: [after(-50), after(-50), after(-50), after(-50)] };
+    const capped = ticks(full, 0, 5, held(1));
+    expect(capped.state.toldHolds).toEqual([]);
+    expect([capped.sent, ticks(capped.state, 10, 15, held(1)).sent]).toEqual([[], [[10, 'alert', ONE]]]);
+  });
+
+  it('counts as unreadable when a hold has no proper key', () => {
+    for (const mergesHeld of [['acme/app#1'], [7], 'x', new Array(2_001).fill('0'.repeat(16))]) {
+      const { state } = ticks(stateOn(DAY), 0, 0, { mergesHeld } as unknown as OwnerAlertSignals);
+      expect(state.topics['source-unreadable'].unreadableStreak).toBe(1);
+      expect(state.topics['merge-held'].announced).toBe(false);
+    }
+  });
+
+  it('leaves an empty topic state two hours after its solved message', () => {
+    const first = ticks(stateOn(DAY), 0, 0, held(1));
+    const { sent, state } = ticks(first.state, 5, 240, {});
+    expect(sent).toEqual([[120, 'solved', 'No merge is held any more.']]);
+    expect(state.topics['merge-held']).toEqual(initialOwnerAlertPlanState().topics['merge-held']);
+    expect(state.toldHolds).toEqual([]);
+  });
+});
+
 /** The first `count` problems of the day, so an announced problem stays open. */
 function problemsUpTo(count: number): OwnerAlertSignals {
   const signals: {
@@ -602,6 +686,12 @@ describe('owner alert plan', () => {
             clear: { reviewerSilent: false },
             unreadable,
           };
+        case 'merge-held':
+          return {
+            open: { mergesHeld: ['00000000000000a1'] },
+            clear: { mergesHeld: [] },
+            unreadable,
+          };
         case 'source-unreadable':
           return {
             open: unreadable,
@@ -643,6 +733,7 @@ describe('owner alert plan', () => {
       ],
       'credit-low': ['The model credit is low.', 'The model credit is no longer low.'],
       'reviewer-silent': ['A reviewer is not answering.', 'The reviewer is answering again.'],
+      'merge-held': ['1 merge is held and needs a decision.', 'No merge is held any more.'],
       'source-unreadable': [
         'I cannot read the list of problems.',
         'The list of problems can be read again.',
@@ -677,6 +768,7 @@ describe('owner alert plan', () => {
                 topics: { ...fresh.topics, [topic]: entry },
                 recentSentAtIsos: moment === 'cap' ? [50, 40, 30, 20].map((m) => ago(now, m)) : [],
                 lastMorningLineDate: moment === 'morning' ? '2026-03-09' : DAY,
+                toldHolds: entry.announced ? ['00000000000000a1'] : [],
               },
               now,
             );
