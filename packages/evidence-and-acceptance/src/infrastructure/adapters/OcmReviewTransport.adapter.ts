@@ -18,6 +18,7 @@ import {
   validateReviewAnswerObject,
 } from '../../domain/review-answer-schema.js';
 import type { UnreadableReviewAnswerLabel } from '../../domain/review-answer-schema.js';
+import { answerWithClosedEnd } from '../../domain/review-answer-tail.js';
 import { checkJsonDuplicateKeys } from '../../domain/json-duplicate-keys.js';
 import { parseReviewStreamGrammar, MAX_REVIEW_STREAM_LENGTH } from '../../domain/review-stream-grammar.js';
 import type { EvidenceResultValue } from '../../domain/value-objects/EvidenceResult.vo.js';
@@ -1082,7 +1083,15 @@ function parseStructuredReviewReply(text: string, _ignoredVerdictText?: string):
     const answer = body === null ? null : readAnswerJson(body);
     return answer?.result === 'fail' ? answer : unparseable(classifyUnreadableReviewAnswer(text));
   }
-  return readAnswerJson(fence.jsonText) ?? unparseable(classifyUnreadableReviewAnswer(text));
+  const answer = readAnswerJson(fence.jsonText);
+  if (answer !== null) {
+    return answer;
+  }
+  // The same rule for a closed block whose JSON breaks off behind a whole
+  // finding: it may block, never pass.
+  const closedEnd = answerWithClosedEnd(fence.jsonText);
+  const blocking = closedEnd === null ? null : readAnswerJson(closedEnd);
+  return blocking?.result === 'fail' ? blocking : unparseable(classifyUnreadableReviewAnswer(text));
 }
 
 /**
