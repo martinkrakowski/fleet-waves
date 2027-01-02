@@ -71,6 +71,10 @@ parse_fixture() {
   [ "$alias" = fleet-e2e ] && ok 'FLEET_E2E_ALIAS is fleet-e2e' || bad "FLEET_E2E_ALIAS is $alias"
 }
 
+# The script stops a fixture by itself when this process is killed and `finish` never runs.
+FLEET_E2E_OWNER_PID=$$
+export FLEET_E2E_OWNER_PID
+
 # A program that only the caller's PATH holds: no shell start file of the user can add its folder.
 tool_dir=$(mktemp -d "${TMPDIR:-/tmp}/fleet-e2e-tool.XXXXXX") || exit 1
 stopped="$stopped $tool_dir"
