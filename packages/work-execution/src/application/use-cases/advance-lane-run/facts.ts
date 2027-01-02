@@ -62,7 +62,7 @@ import { screenRepoRelativePath } from '../../../domain/held-work-order.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
 import { conductedRunnerOf } from './conducted-host.js';
 import { inexpressibleFixSeatIdsOf } from './run-assignment.js';
-import { reviewFactsOf } from './review-fix.js';
+import { reviewFactsOf, testsOnlyMarkOf } from './review-fix.js';
 import { acceptanceFactsOf } from './merge.js';
 import { laneDiffBaseOf } from './slow-gate-base-update.js';
 import { premergeCarryFactsOf, readCarryCi } from './carry.js';
@@ -770,13 +770,20 @@ function prepareRefusedAtFixRoundOf(
   );
 }
 
-/** CB41: the `fixing` state of a run that has already recorded a CI-fix round's CI failure is the CI-fix round. */
+/**
+ * CB41: the `fixing` state of a run that has already recorded a CI-fix round's CI failure is the CI-fix round. A
+ * tests-only round that was entered is placed the same way.
+ */
 function ciFixFactsOf(
   record: LaneRunRecord,
   state: LaneRunStateValue,
   entries: readonly LaneRunJournalEntryRecord[],
 ): { readonly ciFixRound?: true } {
-  return state === 'fixing' && laneRunCiFixRoundsUsed(entries, record.runId, laneRunFixRoundLimitOf(record)) > 0 ? { ciFixRound: true } : {};
+  const extraRound =
+    state === 'fixing' &&
+    (laneRunCiFixRoundsUsed(entries, record.runId, laneRunFixRoundLimitOf(record)) > 0 ||
+      testsOnlyMarkOf(entries, record.runId)?.entered === true);
+  return extraRound ? { ciFixRound: true } : {};
 }
 
 type CiFixFacts = {
