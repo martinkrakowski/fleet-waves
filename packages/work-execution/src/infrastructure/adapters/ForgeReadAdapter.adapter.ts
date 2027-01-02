@@ -2027,6 +2027,9 @@ const COMMIT_CHANGES_JQ =
 
 const REPOSITORY_VISIBILITY_JQ = '{visibility: .visibility}';
 
+/** The tree of one commit: the forge's tree read takes the id of a tree, never the id of a commit. */
+const COMMIT_TREE_JQ = '{treeSha: .tree.sha}';
+
 /** Only blobs of package/app documentation: a README.md or a file under docs/. */
 const DOCUMENTED_PACKAGES_JQ =
   '{truncated: .truncated, paths: [.tree[] | select(.type == "blob" and (.path | test("^(packages|apps)/[^/]+/(README\\\\.md|docs/.+)$"))) | .path]}';
@@ -2119,6 +2122,12 @@ export function parseRepositoryVisibility(stdout: string): ReadRepositoryVisibil
     return { outcome: 'found', visibility: 'private' };
   }
   return mergeRuleUnavailable('unreadable-answer');
+}
+
+/** Pure parse of one commit answer: the id of the tree the commit names, or `null` when it names none. */
+export function parseCommitTreeSha(stdout: string): string | null {
+  const treeSha = readExactPlainRecord(parseJsonText(stdout), ['treeSha'])?.treeSha;
+  return typeof treeSha === 'string' && HEX_40.test(treeSha) ? treeSha : null;
 }
 
 /** Pure parse of one commit tree answer: a cut tree or one unusable path makes the whole answer unavailable. */
@@ -4240,13 +4249,28 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
       return mergeRuleUnavailable(target.reason);
     }
     const { owner, repo } = target.repository;
-    const read = await this.readMergeRuleStdout(
-      ['api', `repos/${owner}/${repo}/git/trees/${atSha}?recursive=1`, '--jq', DOCUMENTED_PACKAGES_JQ],
-      target.timeoutMs,
+    const deadlineMs = this.readDeadlineMs(target.timeoutMs);
+    // The forge's tree read takes the id of a tree, not the id of a commit: the commit names its tree first.
+    const commit = await this.readMergeRuleStdout(
+      ['api', `repos/${owner}/${repo}/git/commits/${atSha}`, '--jq', COMMIT_TREE_JQ],
+      deadlineMs - Date.now(),
       READ_MAX_STDOUT_BYTES,
       'unreadable-answer',
     );
-    return read.outcome === 'read' ? parseDocumentedPackages(read.stdout) : mergeRuleUnavailable(read.reason);
+    if (commit.outcome !== 'read') {
+      return mergeRuleUnavailable(commit.reason);
+    }
+    const treeSha = parseCommitTreeSha(commit.stdout);
+    if (treeSha === null) {
+      return mergeRuleUnavailable('unreadable-answer');
+    }
+    const tree = await this.readMergeRuleStdout(
+      ['api', `repos/${owner}/${repo}/git/trees/${treeSha}?recursive=1`, '--jq', DOCUMENTED_PACKAGES_JQ],
+      deadlineMs - Date.now(),
+      READ_MAX_STDOUT_BYTES,
+      'unreadable-answer',
+    );
+    return tree.outcome === 'read' ? parseDocumentedPackages(tree.stdout) : mergeRuleUnavailable(tree.reason);
   }
 
   /** The number of changed files and lines of one pull request, and its head. */

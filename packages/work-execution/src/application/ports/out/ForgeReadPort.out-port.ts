@@ -625,7 +625,10 @@ export interface ForgeReadPort {
   readFileFirstLine?(request: ReadFileFirstLineRequest): Promise<ReadFileFirstLineResult>;
   /** Whether the repository is public or private (`internal` is private); mutates nothing. */
   readRepositoryVisibility?(request: ReadRepositoryVisibilityRequest): Promise<ReadRepositoryVisibilityResult>;
-  /** The packages and apps with documentation at one commit; mutates nothing. */
+  /**
+   * The packages and apps with documentation at one commit, in two calls under one deadline (the commit names its
+   * tree first, because the forge's tree read takes the id of a tree); mutates nothing.
+   */
   listDocumentedPackages?(request: ListDocumentedPackagesRequest): Promise<ListDocumentedPackagesResult>;
   /**
    * Read one pull request's changed file paths (fewer than
