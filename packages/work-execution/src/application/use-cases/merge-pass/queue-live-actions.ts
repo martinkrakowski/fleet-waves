@@ -50,9 +50,10 @@ export interface QueueLiveActionInput {
   readonly decision: Extract<MergeStepDecision, { kind: 'act' }>;
 }
 
-/** `entry` is the newest stored form of the entry that the call knows. */
+/** `entry` is the newest stored form of the entry that the call knows; `null` only when the input could not be read. */
 export type QueueLiveActionResult =
   | { readonly kind: 'report'; readonly report: MergePassEntryReport; readonly followUp: MergeActionFollowUp; readonly entry: MergeQueueEntryRecord }
+  | { readonly kind: 'report'; readonly report: MergePassEntryReport; readonly followUp: 'none'; readonly entry: null }
   | { readonly kind: 'budget-exhausted' };
 
 /** One call after its input was read: the subject, the kind of action and the ports. */
@@ -137,9 +138,8 @@ function ended(
   return { kind: 'report', report: report(entry, decision, reasonCode, null), followUp, entry };
 }
 
-function invalidRequest(input: QueueLiveActionInput, isProxy: IsProxy): QueueLiveActionResult {
-  const entry = member(input, 'entry', isProxy) as MergeQueueEntryRecord;
-  return { kind: 'report', report: report(null, 'no-action', 'invalid-request', null), followUp: 'none', entry };
+function invalidRequest(): QueueLiveActionResult {
+  return { kind: 'report', report: report(null, 'no-action', 'invalid-request', null), followUp: 'none', entry: null };
 }
 
 /** The one place that decides who merges: the record, then the stop mark, both read anew. A throw of either is `none`. */
@@ -433,10 +433,10 @@ export async function executeQueueLiveAction(
     const subject = readSubject(top?.request, top?.entry);
     const decision = readActDecision(top?.decision);
     if (prepared === null || subject === null || decision === null) {
-      return invalidRequest(input, isProxy);
+      return invalidRequest();
     }
     return await checkAndAct(prepared, { ...subject, decision }, isProxy);
   } catch (error: unknown) {
-    return error instanceof CallBudgetSpent ? { kind: 'budget-exhausted' } : invalidRequest(input, isProxy);
+    return error instanceof CallBudgetSpent ? { kind: 'budget-exhausted' } : invalidRequest();
   }
 }
