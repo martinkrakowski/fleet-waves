@@ -379,6 +379,25 @@ describe('readLastMergeIntentAt', () => {
     };
     await expect(readLastMergeIntentAt(throwing, entry)).resolves.toBe('unreadable');
   });
+
+  it('reads the intents of the named action only', async () => {
+    const entry = makeEntry();
+    const head12 = head12Of(entry.headOid);
+    if (head12 === null) throw new Error('head12');
+    const parts = { repoDigest: entry.repoDigest, pullRequest: entry.pullRequest, head12, attemptOrdinal: null, retry: null };
+    const merge = buildMergeKey({ ...parts, action: 'merge-pr' });
+    const update = buildMergeKey({ ...parts, action: 'update-branch' });
+    if (!merge.ok || !update.ok) throw new Error('key');
+
+    const journal = journalWith([
+      intentEntry(merge.key, '2026-11-01T10:00:00.000Z', idOf(13)),
+      intentEntry(`${update.key}/r9`, '2026-11-01T10:05:00.000Z', idOf(14)),
+    ]);
+
+    await expect(readLastMergeIntentAt(journal, entry)).resolves.toBe('2026-11-01T10:00:00.000Z');
+    await expect(readLastMergeIntentAt(journal, entry, 'merge-pr')).resolves.toBe('2026-11-01T10:00:00.000Z');
+    await expect(readLastMergeIntentAt(journal, entry, 'update-branch')).resolves.toBe('2026-11-01T10:05:00.000Z');
+  });
 });
 
 const INTENT_AT = '2026-11-01T10:00:00.000Z';
