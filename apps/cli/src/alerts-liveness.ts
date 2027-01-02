@@ -1,8 +1,8 @@
 /**
  * Quiet liveness signal readers for owner alerts: the input-boundary half of
  * `OwnerAlertSignals` (`conductorLastFinishedPassAtIso`, `haltedOnPurpose`,
- * `trainLastTickAtIso`, `releaseConsecutiveFailures`, `agyLastActivityAtIso`,
- * `agyExpectedOn`) plus `unreadableSources`.
+ * `trainLastTickAtIso`, `trainStoppedOnPurpose`, `releaseConsecutiveFailures`,
+ * `agyLastActivityAtIso`, `agyExpectedOn`) plus `unreadableSources`.
  *
  * Nothing here reads the environment; every path, flag, directory and clock
  * arrives through `OwnerAlertLivenessOptions`. A source that cannot be read
@@ -10,7 +10,7 @@
  * never a guess, never quiet, and the reader never throws and never writes.
  */
 
-import { open, lstat } from 'node:fs/promises';
+import { open, lstat, realpath } from 'node:fs/promises';
 import { constants } from 'node:fs';
 
 import {
@@ -20,8 +20,11 @@ import {
 import {
   ConductorHaltAdapter,
   ConductorPassTraceAdapter,
+  ShellTrainStopAdapter,
   type ConductorHaltPort,
   type ConductorPassTracePort,
+  type ShellStopRead,
+  type ShellTrainStopPort,
 } from '@fleet/work-execution';
 
 /** Only a future this far beyond the local clock is refused as a bad timestamp. */
@@ -45,6 +48,7 @@ export interface OwnerAlertLivenessOptions {
   readonly agyExpectedOn?: string;
   readonly passTrace?: Pick<ConductorPassTracePort, 'list'>;
   readonly halt?: Pick<ConductorHaltPort, 'read'>;
+  readonly trainStop?: Pick<ShellTrainStopPort, 'read'>;
 }
 
 type Unreadable = { readonly ok: false };
@@ -159,6 +163,24 @@ async function readTrainTick(
 }
 
 /**
+ * Real stop mark of the train's folder; a read never writes. The adapter takes only an absolute path that is
+ * no link, so the folder is resolved first: a setting that finds `status.json` finds the mark as well.
+ */
+async function defaultTrainStop(trainStateDir: string): Promise<Pick<ShellTrainStopPort, 'read'>> {
+  const legacyStateDir = await realpath(trainStateDir).catch(() => trainStateDir);
+  return new ShellTrainStopAdapter({ legacyStateDir });
+}
+
+/** How the train stands to its stop mark; a reader that throws is unreadable. */
+async function readTrainStop(trainStop: Pick<ShellTrainStopPort, 'read'>): Promise<ShellStopRead['status']> {
+  try {
+    return (await trainStop.read()).status;
+  } catch {
+    return 'unreadable';
+  }
+}
+
+/**
  * The release result file's consecutive-failure count, or a named unreadable
  * source. Exact keys, an `outcome`/count pair that agrees, an integer count
  * in range, and a calendar-valid instant of the last six hours are all required.
@@ -224,6 +246,7 @@ export async function readOwnerAlertLivenessSignals(
     conductorLastFinishedPassAtIso?: string;
     haltedOnPurpose?: boolean;
     trainLastTickAtIso?: string;
+    trainStoppedOnPurpose?: boolean;
     releaseConsecutiveFailures?: number;
     agyExpectedOn?: boolean;
     agyLastActivityAtIso?: string;
@@ -238,12 +261,19 @@ export async function readOwnerAlertLivenessSignals(
   if (halt.unreadable) unreadableSources.push('conductor-halt');
 
   if (typeof options.trainStateDir === 'string' && options.trainStateDir !== '') {
-    const train = await readTrainTick(
-      options.trainStateDir.endsWith('/') ? `${options.trainStateDir}status.json` : `${options.trainStateDir}/status.json`,
-      nowMs,
-    );
-    if (train.atIso !== undefined) signals.trainLastTickAtIso = train.atIso;
-    if (train.unreadable) unreadableSources.push('train-status');
+    const stop = await readTrainStop(options.trainStop ?? (await defaultTrainStop(options.trainStateDir)));
+    if (stop === 'stopped') {
+      signals.trainStoppedOnPurpose = true;
+    } else {
+      // A stop that is not answered yet is still watched: the train owes one more tick.
+      const train = await readTrainTick(
+        options.trainStateDir.endsWith('/') ? `${options.trainStateDir}status.json` : `${options.trainStateDir}/status.json`,
+        nowMs,
+      );
+      if (train.atIso !== undefined) signals.trainLastTickAtIso = train.atIso;
+      if (train.unreadable) unreadableSources.push('train-status');
+      if (stop === 'unreadable') unreadableSources.push('train-stop');
+    }
   }
 
   if (typeof options.releaseResultFile === 'string' && options.releaseResultFile !== '') {
