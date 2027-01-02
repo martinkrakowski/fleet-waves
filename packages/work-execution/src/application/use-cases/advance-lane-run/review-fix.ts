@@ -3290,6 +3290,26 @@ function diffRefusalPathsOf(
 }
 
 /**
+ * The files outside the owned paths that the diff check refused at the prior's exact head, for a round that a
+ * review sent: the latest stored gate run of that head decides, and nothing else of the gate is handed over.
+ * An unreadable journal adds nothing, so the review's findings still reach the lane.
+ */
+async function refusedPathsBesideReviewOf(
+  shared: FixPrepareWired,
+  prior: ArtifactBearingAttempt,
+  manifest: Record<string, unknown>,
+): Promise<readonly string[]> {
+  try {
+    const entries = await shared.ctx.deps.executionJournal.listJournalEntriesForAttempt(prior.id);
+    const nonPassing = nonPassingGatePredicatesOf(entries, prior.id, prior.artifacts.headCommit);
+    const ownedPaths = manifestOwnedPathsOf(manifest);
+    return diffRefusalPathsOf(nonPassing, shared.ctx.deps.isProxy).filter((path) => !isOwnedPath(path, ownedPaths));
+  } catch {
+    return [];
+  }
+}
+
+/**
  * Step 13: the prior's failed gate checks, in their recorded order, verdict
  * and exit code only — never their `detail`. A `gate-failed` with no usable
  * failed check refuses rather than handing the lane a bare reason code.
@@ -3308,7 +3328,8 @@ async function fixPrepareGatePredicatesStep(
   manifest: Record<string, unknown>,
 ): Promise<FixPrepareStepOutcome<FixGateFacts>> {
   if (failure.source !== 'gate' || !isArtifactBearing(prior)) {
-    return { status: 'ok', value: { predicates: [], failingFiles: [], unownedFailingFiles: [], diffRefusalPaths: [] } };
+    const diffRefusalPaths = isArtifactBearing(prior) ? await refusedPathsBesideReviewOf(shared, prior, manifest) : [];
+    return { status: 'ok', value: { predicates: [], failingFiles: [], unownedFailingFiles: [], diffRefusalPaths } };
   }
   let journalEntries: Parameters<typeof nonPassingGatePredicatesOf>[0];
   try {
