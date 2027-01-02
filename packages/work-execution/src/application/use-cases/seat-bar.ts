@@ -108,21 +108,6 @@ function restingSeatIdsOf(attempts: readonly AttemptRecord[], restMinutes: numbe
   ];
 }
 
-/** The free seats resting for their provider's account; throws when that is not known. */
-function accountLimitedIdsOf(
-  attempts: readonly AttemptRecord[],
-  catalogue: SeatCatalogRead,
-  restMinutes: number,
-  nowIso: string,
-): string[] {
-  const seats = catalogue.outcome === 'ok' ? (catalogue.catalog.seats ?? []) : [];
-  const answer = accountLimitedSeatIds({ attempts, seats, nowIso, restMinutes });
-  if (answer.outcome === 'unknown') {
-    throw new SeatBarUnreadableError();
-  }
-  return [...answer.resting.keys()];
-}
-
 /** One read of the catalogue; a read that throws is unknown, never an empty catalogue. */
 function readOnce(seatCatalog: Pick<SeatCatalogPort, 'readSeatCatalog'>): SeatCatalogRead {
   try {
@@ -168,7 +153,8 @@ export function seatBarResolver(deps: {
         const attempts = await deps.attempts.listAllAttempts();
         resting = restingSeatIdsOf(attempts, restMinutes, nowIso);
         if (deps.restAccountLimited === true && role !== 'reviewer') {
-          limited = accountLimitedIdsOf(attempts, catalogue, restMinutes, nowIso);
+          const seats = catalogue.outcome === 'ok' ? (catalogue.catalog.seats ?? []) : [];
+          limited = [...accountLimitedSeatIds({ attempts, seats, nowIso, restMinutes }).keys()];
         }
       } catch {
         // A seat refused a moment ago could be given again: with resting asked for, give none.

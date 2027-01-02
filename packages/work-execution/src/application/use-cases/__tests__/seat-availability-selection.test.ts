@@ -217,13 +217,8 @@ describe('seatBarResolver', () => {
         attempts: { listAllAttempts: async () => attempts as never }, restMinutes: o.restMinutes ?? 60,
         restAccountLimited: o.restAccountLimited ?? true, nowIso: () => o.nowIso ?? NOW,
       });
-    const limitedAnswer = (attempts: unknown[], seats: unknown[] = limitedCatalog.seats, nowIso = NOW) =>
-      accountLimitedSeatIds({ attempts: attempts as never, seats: seats as never, nowIso, restMinutes: 60 });
-    const limitedMap = (attempts: unknown[], seats: unknown[] = limitedCatalog.seats, nowIso = NOW) => {
-      const answer = limitedAnswer(attempts, seats, nowIso);
-      if (answer.outcome !== 'known') throw new Error('the account limit is unknown');
-      return answer.resting;
-    };
+    const limitedMap = (attempts: unknown[], seats: unknown[] = limitedCatalog.seats) =>
+      accountLimitedSeatIds({ attempts: attempts as never, seats: seats as never, nowIso: NOW, restMinutes: 60 });
     const entries = (m: ReadonlyMap<string, string>) => [...m.entries()].sort(([a], [b]) => a.localeCompare(b));
 
     it('rests only the refused seats while a switch is off', async () => {
@@ -242,25 +237,25 @@ describe('seatBarResolver', () => {
       const attempts = [limited('f1', 50), limited('f2', 10)];
       const on = limitedBar(attempts), off = limitedBar(attempts, { restAccountLimited: false });
       for (const role of ['implementer', 'fix'] as const) {
-        expect(await on('w', role)).toEqual(['f1', 'f2', 'f3', 'f1b', 't1']);
+        expect(await on('w', role)).toEqual(['f1', 'f2', 'f3', 'f1b']);
         expect(await off('w', role)).toEqual(['f1', 'f2']);
       }
       expect(await on('w', 'reviewer')).toEqual(await off('w', 'reviewer'));
       // The domain answers with the same seats: every free seat of the provider, with one end.
       expect(entries(limitedMap(attempts))).toEqual([
-        ['f1', after(10)], ['f1b', after(10)], ['f2', after(10)], ['f3', after(10)], ['t1', after(10)],
+        ['f1', after(10)], ['f1b', after(10)], ['f2', after(10)], ['f3', after(10)],
       ]);
     });
 
     it('names the second latest end for every free seat', () => {
-      const expected = (end: string) => [['f1', end], ['f1b', end], ['f2', end], ['f3', end], ['t1', end]];
+      const expected = (end: string) => [['f1', end], ['f1b', end], ['f2', end], ['f3', end]];
       expect(entries(limitedMap([limited('f1', 50), limited('f2', 10)]))).toEqual(expected(after(10)));
       expect(entries(limitedMap([limited('f1', 50), limited('f2', 10), limited('f3', 30)]))).toEqual(expected(after(30)));
     });
 
     it('gives the seats again when fewer than two models rest', async () => {
       const attempts = [limited('f1', 50), limited('f2', 10)];
-      expect(await limitedBar(attempts, { nowIso: after(9) })('w', 'implementer')).toEqual(['f1', 'f2', 'f3', 'f1b', 't1']);
+      expect(await limitedBar(attempts, { nowIso: after(9) })('w', 'implementer')).toEqual(['f1', 'f2', 'f3', 'f1b']);
       expect(await limitedBar(attempts, { nowIso: after(10) })('w', 'implementer')).toEqual(['f2']);
       expect(await limitedBar(attempts, { nowIso: after(60) })('w', 'implementer')).toEqual([]);
     });
@@ -278,18 +273,16 @@ describe('seatBarResolver', () => {
       expect(entries(limitedMap([first]))).toEqual([]);
     });
 
-    it('rests the free seats of a provider whose limited models run on different tools', async () => {
+    it('a limited model of another tool rests no other seat', async () => {
       const attempts = [limited('f1', 50), limited('t1', 10)];
-      expect(await limitedBar(attempts)('w', 'implementer')).toEqual(['f1', 't1', 'f2', 'f3', 'f1b']);
-      expect(entries(limitedMap(attempts))).toEqual([
-        ['f1', after(10)], ['f1b', after(10)], ['f2', after(10)], ['f3', after(10)], ['t1', after(10)],
-      ]);
+      expect(await limitedBar(attempts)('w', 'implementer')).toEqual(['f1', 't1']);
+      expect(entries(limitedMap(attempts))).toEqual([]);
     });
 
-    it('rests a future-stamped refusal as today with the account switch off', async () => {
-      const attempts = [limited('f1', 50), { ...stopped('f2', 10, 'runner-refused'), updatedAtIso: after(1) }];
-      expect(await limitedBar(attempts, { restAccountLimited: false })('w', 'implementer')).toEqual(['f1', 'f2']);
-      expect(await limitedBar(attempts)('w', 'implementer')).toEqual(['f1', 'f2']);
+    it('rests a refused seat dated after now whether the account switch is on or off', async () => {
+      const attempts = [limited('f1', 50), limited('f2', 10), { ...limited('f3', 0), updatedAtIso: after(1) }];
+      expect(await limitedBar(attempts, { restAccountLimited: false })('w', 'implementer')).toEqual(['f1', 'f2', 'f3']);
+      expect(await limitedBar(attempts)('w', 'implementer')).toEqual(['f1', 'f2', 'f3', 'f1b']);
     });
 
     it('counts no refusal of a model a seat no longer runs', async () => {
@@ -311,32 +304,31 @@ describe('seatBarResolver', () => {
     });
 
     it('counts no attempt without a usable time', async () => {
-      const broken = (seatId: string) => ({ ...limited(seatId, 20), updatedAtIso: 'not-a-time' });
       const ahead = { ...limited('f2', 0), updatedAtIso: after(1) };
       // Dated after now: no second limited model until the clock has passed it.
       expect(entries(limitedMap([limited('f1', 50), ahead]))).toEqual([]);
       expect(await limitedBar([limited('f1', 50), ahead])('w', 'implementer')).toEqual(['f1', 'f2']);
-      expect(await limitedBar([limited('f1', 50), ahead], { nowIso: after(1) })('w', 'implementer')).toEqual(['f1', 'f2', 'f3', 'f1b', 't1']);
-      // Broken text: it names no end, and where it cannot make a second model the answer stays known.
+      expect(await limitedBar([limited('f1', 50), ahead], { nowIso: after(1) })('w', 'implementer')).toEqual(['f1', 'f2', 'f3', 'f1b']);
+      // Broken text beside two good limits changes nothing.
       const two = [limited('f1', 50), limited('f2', 10)];
-      expect(limitedMap([...two, broken('f3')])).toEqual(limitedMap(two));
-      expect(entries(limitedMap([limited('f1', 50), { ...broken('f2'), stopReason: 'payment' }]))).toEqual([]);
-      for (const seatId of ['f1b', 'o1', 'p1', 'u1']) {
-        expect(entries(limitedMap([limited('f1', 50), broken(seatId)]))).toEqual([]);
-      }
+      expect(limitedMap([...two, { ...limited('f3', 20), updatedAtIso: 'not-a-time' }])).toEqual(limitedMap(two));
     });
 
-    it('gives no seat when a limit without a readable time could be the second of a provider', async () => {
-      const attempts = [limited('f1', 50), { ...limited('f2', 20), updatedAtIso: 'not-a-time' }];
-      expect(limitedAnswer(attempts)).toEqual({ outcome: 'unknown' });
-      await expect(limitedBar(attempts)('w', 'implementer')).rejects.toThrow('seat-bar-unreadable');
-      expect(await limitedBar(attempts, { restAccountLimited: false })('w', 'implementer')).toEqual(['f1']);
+    it.each(['not-a-time', undefined])('takes no seat for a limit with the time %s', async (updatedAtIso) => {
+      const undated = (seatId: string) => ({ ...limited(seatId, 20), updatedAtIso });
+      for (const role of ['implementer', 'fix'] as const) {
+        // One dated and one undated limit: only the seat of the dated one rests.
+        expect(await limitedBar([limited('f1', 50), undated('f2')])('w', role)).toEqual(['f1']);
+        // Both undated: every seat stays available, the paid one too.
+        expect(await limitedBar([undated('f1'), undated('f2')])('w', role)).toEqual([]);
+      }
+      expect(entries(limitedMap([limited('f1', 50), undated('f2')]))).toEqual([]);
+      expect(entries(limitedMap([undated('f1'), undated('f2')]))).toEqual([]);
     });
 
     it('counts no refusal of an attempt that ran another model than its seat', () => {
       const overridden = { ...limited('f2', 10), seatOverride: { model: 'acme/model-3' } };
       expect(entries(limitedMap([limited('f1', 50), overridden]))).toEqual([]);
-      expect(entries(limitedMap([limited('f1', 50), { ...overridden, updatedAtIso: 'not-a-time' }]))).toEqual([]);
     });
 
     it('answers from one read of the catalogue and one of the attempts', async () => {
@@ -350,7 +342,7 @@ describe('seatBarResolver', () => {
         attempts: { listAllAttempts: async () => { attemptReads += 1; return [limited('f1', 50), limited('f2', 10)] as never; } },
         restMinutes: 60, restAccountLimited: true, nowIso: () => NOW,
       });
-      expect(await resolve('w', 'implementer')).toEqual(['f1', 'f2', 'f3', 'f1b', 't1']);
+      expect(await resolve('w', 'implementer')).toEqual(['f1', 'f2', 'f3', 'f1b']);
       expect([catalogueReads, attemptReads]).toEqual([1, 1]);
     });
 
