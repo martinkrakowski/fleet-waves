@@ -88,7 +88,7 @@ function planStateForSentMessages(
   if (unsent.length === 0) return next;
   const topics = { ...next.topics } as Record<OwnerAlertTopic, OwnerAlertTopicState>;
   const recent = [...next.recentSentAtIsos];
-  let lastMorningLineDate = next.lastMorningLineDate;
+  let { lastMorningLineDate, toldHolds } = next;
   for (const message of unsent) {
     for (const topic of message.topics) {
       const before = previous.topics[topic];
@@ -97,10 +97,11 @@ function planStateForSentMessages(
         firstEmptyAtIso: before.firstEmptyAtIso, lastSentAtIso: before.lastSentAtIso,
         unreadableStreak: after.unreadableStreak };
     }
+    if (message.topics.includes('merge-held')) toldHolds = previous.toldHolds;
     if (message.kind === 'morning') lastMorningLineDate = previous.lastMorningLineDate;
     if (recent.length > 0) recent.pop();
   }
-  return { topics, recentSentAtIsos: recent, lastMorningLineDate };
+  return { topics, recentSentAtIsos: recent, lastMorningLineDate, toldHolds };
 }
 function sameMessage(claim: OwnerAlertPendingClaim, message: OwnerAlertMessage): boolean {
   return claim.kind === message.kind && claim.topics.length === message.topics.length &&
@@ -213,7 +214,10 @@ export class SendOwnerAlertsUseCase implements SendOwnerAlertsPort {
     let first = 0;
     if (messages.length > 0 && isSuppressedRepeat(tick.crashClaim, messages[0])) {
       // Stored before anything is sent, so no later failure can forget it.
-      const saved = await this.saveBeforeSend(revision, this.composeState(state, tick.plan, 1, null));
+      // The claim does not say which holds its message named: they stay untold, as one may be new since.
+      const counted = this.composeState(state, tick.plan, 1, null);
+      const saved = await this.saveBeforeSend(revision,
+        { ...counted, planState: { ...counted.planState, toldHolds: state.planState.toldHolds } });
       if (saved.kind !== 'saved') return saved;
       revision = saved.revision;
       state = saved.state;

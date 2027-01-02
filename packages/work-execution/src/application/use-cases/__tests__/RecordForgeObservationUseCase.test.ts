@@ -9,11 +9,20 @@ import { describe, expect, it } from 'vitest';
 import { ListOwnerItemsUseCase, OwnerItemRepositoryAdapter, RecordOwnerItemUseCase, ResolveOwnerItemUseCase } from '@fleet/operator-coordination';
 
 import { ForgeObservationRepositoryAdapter } from '../../../infrastructure/adapters/ForgeObservationRepositoryAdapter.adapter.js';
+import type { MergeRecordRecord } from '../../../domain/entities/MergeRecord.js';
 import { LanePlanRepositoryAdapter } from '../../../infrastructure/adapters/LanePlanRepositoryAdapter.adapter.js';
 import { MergeRecordRepositoryAdapter } from '../../../infrastructure/adapters/MergeRecordRepositoryAdapter.adapter.js';
 import { OwnerItemsReadAdapter } from '../../../infrastructure/adapters/OwnerItemsReadAdapter.adapter.js';
 import { OwnerItemsWriteAdapter } from '../../../infrastructure/adapters/OwnerItemsWriteAdapter.adapter.js';
-import type { ForgeListedPullRequest, ListPullRequestsResult, MergedPullRequestUnavailableReason, ReadPullRequestResult } from '../../ports/out/ForgeReadPort.out-port.js';
+import type {
+  ForgeListedPullRequest,
+  ListMergedPullRequestsSinceRequest,
+  ListMergedPullRequestsSinceResult,
+  ListPullRequestsResult,
+  MergedPullRequestSinceSummary,
+  MergedPullRequestUnavailableReason,
+  ReadPullRequestResult,
+} from '../../ports/out/ForgeReadPort.out-port.js';
 import type { MergeRecordSaveOutcome } from '../../ports/out/MergeRecordRepositoryPort.out-port.js';
 import type { ObservePullRequestItemRequest } from '../../ports/out/OwnerItemsWritePort.out-port.js';
 import type { ProjectProfileView } from '../../ports/out/ProjectProfileReadPort.out-port.js';
@@ -75,20 +84,42 @@ function forge(listed: readonly ForgeListedPullRequest[] | 'unavailable', byNumb
   };
 }
 
+/** True when the merged-since answer is a list of merges rather than an unavailable outcome. */
+function isMergedSinceListed(answer: unknown): answer is readonly MergedPullRequestSinceSummary[] {
+  return Array.isArray(answer);
+}
+
 /** A forge that gives one listing answer per call, in order, and refuses a call beyond them. */
 function forgeAnswering(
   answers: readonly (readonly ForgeListedPullRequest[] | MergedPullRequestUnavailableReason)[],
   byNumber: readonly ForgeListedPullRequest[] = [],
+  mergedSince:
+    | readonly MergedPullRequestSinceSummary[]
+    | { readonly outcome: 'unavailable'; readonly reason: 'timed-out' | 'partial-pull-requests' }
+    | 'throws'
+    | undefined = undefined,
 ) {
   const starts: string[] = [];
+  const mergedSinceRequests: ListMergedPullRequestsSinceRequest[] = [];
   const { port, reads } = forge([], byNumber);
-  const listPullRequests = async ({ mergedSince }: { readonly mergedSince: string }): Promise<ListPullRequestsResult> => {
+  const listPullRequests = async ({ mergedSince: since }: { readonly mergedSince: string }): Promise<ListPullRequestsResult> => {
     const answer = answers[starts.length];
-    starts.push(mergedSince);
+    starts.push(since);
     if (answer === undefined) throw new Error('more listings than answers');
     return typeof answer === 'string' ? { outcome: 'unavailable', reason: answer } : { outcome: 'listed', pullRequests: answer };
   };
-  return { starts, reads, port: { ...port, listPullRequests } };
+  const portWithMergedSince = {
+    ...port,
+    listMergedPullRequestsSince: async (request: ListMergedPullRequestsSinceRequest): Promise<ListMergedPullRequestsSinceResult> => {
+      mergedSinceRequests.push(request);
+      const answer = mergedSince;
+      if (answer === 'throws') throw new Error('the merges of the window could not be read');
+      if (answer === undefined) throw new Error('no answer for the merged-since read');
+      if (isMergedSinceListed(answer)) return { outcome: 'listed', pullRequests: answer };
+      return answer;
+    },
+  };
+  return { starts, reads, mergedSinceRequests, port: { ...portWithMergedSince, listPullRequests } };
 }
 
 /** One installation: its stores live in memory and outlast the syncs that share them. */
@@ -1214,5 +1245,159 @@ describe('RecordForgeObservationUseCase', () => {
       repositories: [{ pullRequests: 0, problems: ['forge-read-unavailable'] }],
     });
     expect(source.starts).toEqual([start]);
+  });
+
+  it('records every merge of the window after a shortened listing and then reports nothing', async () => {
+    const home = installation();
+    await home.waitForMerge(4);
+    const windowMerges = [
+      { number: 2, headRef: 'feature-2', headRefOid: 'a'.repeat(40), baseRefName: 'main', mergedAtIso: MERGED_AT },
+      { number: 3, headRef: 'feature-3', headRefOid: 'a'.repeat(40), baseRefName: 'main', mergedAtIso: MERGED_AT },
+      { number: 4, headRef: 'feature-4', headRefOid: 'a'.repeat(40), baseRefName: 'main', mergedAtIso: MERGED_AT },
+    ];
+    const first = forgeAnswering([TOO_MANY, [pull(1, 'open'), pull(2, 'merged')]], [], windowMerges);
+    expect(
+      await home.sync(first.port, T1, {
+        ownerItemsRead: { readAwaitedMerges: async () => ({ outcome: 'read', awaited: [], complete: true }) },
+      }).execute({}),
+    ).toEqual({
+      outcome: 'recorded',
+      repositories: [report({ pullRequests: 2, mergeRecords: 3 })],
+    });
+    expect(first.starts).toEqual([WINDOW_BEFORE_T1, DAY_BEFORE_T1]);
+    expect(first.mergedSinceRequests).toEqual([{ sinceIso: WINDOW_BEFORE_T1, limit: 2500, repository: { owner: 'example-org', repo: 'repository-a' } }]);
+    expect(await home.mergeRecords.listMergeRecords()).toEqual([
+      expect.objectContaining({ repository: REPO, number: 2 }),
+      expect.objectContaining({ repository: REPO, number: 3 }),
+      expect.objectContaining({ repository: REPO, number: 4 }),
+    ]);
+    expect(await home.mergeRecords.findMergeRecord(REPO, 3)).toMatchObject({
+      number: 3,
+      headSha: 'a'.repeat(40),
+      mergedAtIso: MERGED_AT,
+      firstSeenAtIso: T1,
+      source: 'forge-observation',
+      merger: 'unknown',
+    });
+    const stored = await home.observations.findObservation(PROJECT, REPO);
+    expect(stored).toMatchObject({ readAtIso: T1, outcome: 'read' });
+    expect(stored?.pullRequests.map(({ number, state }) => [number, state])).toEqual([[1, 'open'], [2, 'merged']]);
+    expect(await home.item('item-1')).toMatchObject({ state: 'open', resolution: null });
+
+    const saves: number[] = [];
+    const second = forgeAnswering([TOO_MANY, [pull(1, 'open'), pull(2, 'merged')]], [], windowMerges);
+    expect(
+      await home.sync(second.port, T2, {
+        ownerItemsRead: { readAwaitedMerges: async () => ({ outcome: 'read', awaited: [], complete: true }) },
+        mergeRecords: {
+          saveMergeRecord: async (record) => {
+            saves.push(record.number);
+            return home.mergeRecords.saveMergeRecord(record);
+          },
+          listMergeRecords: () => home.mergeRecords.listMergeRecords(),
+        },
+      }).execute({}),
+    ).toEqual({
+      outcome: 'recorded',
+      repositories: [report({ pullRequests: 2 })],
+    });
+    expect(saves).toEqual([2]);
+    expect((await home.mergeRecords.listMergeRecords()).map(({ number }) => number).sort()).toEqual([2, 3, 4]);
+  });
+
+  it.each([
+    ['in time', { outcome: 'unavailable', reason: 'timed-out' }],
+    ['in full', { outcome: 'unavailable', reason: 'partial-pull-requests' }],
+    ['without an error', 'throws'],
+  ] as const)('keeps reporting the shorter window when the merges cannot be read %s', async (_name, answer) => {
+    const home = installation();
+    const source = forgeAnswering([TOO_MANY, [pull(1, 'open'), pull(2, 'merged')]], [], answer);
+    expect(
+      await home.sync(source.port, T1, {
+        ownerItemsRead: { readAwaitedMerges: async () => ({ outcome: 'read', awaited: [], complete: true }) },
+      }).execute({}),
+    ).toEqual({
+      outcome: 'unavailable',
+      reason: 'sync-incomplete',
+      repositories: [report({ pullRequests: 2, mergeRecords: 1, problems: ['merge-window-shortened'] })],
+    });
+    expect(source.mergedSinceRequests).toEqual([{ sinceIso: WINDOW_BEFORE_T1, limit: 2500, repository: { owner: 'example-org', repo: 'repository-a' } }]);
+    expect(await home.observations.findObservation(PROJECT, REPO)).toMatchObject({ readAtIso: T1, outcome: 'read' });
+    expect(await home.mergeRecords.listMergeRecords()).toEqual([expect.objectContaining({ repository: REPO, number: 2 })]);
+  });
+
+  it('saves the rest when one merge record cannot be saved, and finishes in the next sync', async () => {
+    const home = installation();
+    const saves: number[] = [];
+    const windowMerges = [
+      { number: 3, headRef: 'feature-3', headRefOid: 'a'.repeat(40), baseRefName: 'main', mergedAtIso: MERGED_AT },
+      { number: 4, headRef: 'feature-4', headRefOid: 'a'.repeat(40), baseRefName: 'main', mergedAtIso: MERGED_AT },
+    ];
+    const failingMergeRecords = {
+      saveMergeRecord: async (record: MergeRecordRecord) => {
+        saves.push(record.number);
+        if (record.number === 3) throw new Error('the merge record could not be saved');
+        return home.mergeRecords.saveMergeRecord(record);
+      },
+      listMergeRecords: () => home.mergeRecords.listMergeRecords(),
+    };
+    const first = forgeAnswering([TOO_MANY, [pull(1, 'open'), pull(2, 'merged')]], [], windowMerges);
+    expect(
+      await home.sync(first.port, T1, {
+        ownerItemsRead: { readAwaitedMerges: async () => ({ outcome: 'read', awaited: [], complete: true }) },
+        mergeRecords: failingMergeRecords,
+      }).execute({}),
+    ).toMatchObject({
+      outcome: 'unavailable',
+      reason: 'sync-incomplete',
+      repositories: [{ pullRequests: 2, mergeRecords: 2, problems: ['merge-window-shortened', 'merge-record-not-saved'] }],
+    });
+    expect(saves).toEqual([2, 3, 4]);
+    expect((await home.mergeRecords.listMergeRecords()).map(({ number }) => number).sort()).toEqual([2, 4]);
+
+    const second = forgeAnswering([TOO_MANY, [pull(1, 'open'), pull(2, 'merged')]], [], windowMerges);
+    expect(
+      await home.sync(second.port, T2, {
+        ownerItemsRead: { readAwaitedMerges: async () => ({ outcome: 'read', awaited: [], complete: true }) },
+        mergeRecords: {
+          saveMergeRecord: async (record) => {
+            saves.push(record.number);
+            return home.mergeRecords.saveMergeRecord(record);
+          },
+          listMergeRecords: () => home.mergeRecords.listMergeRecords(),
+        },
+      }).execute({}),
+    ).toEqual({
+      outcome: 'recorded',
+      repositories: [report({ pullRequests: 2, mergeRecords: 1 })],
+    });
+    expect(saves).toEqual([2, 3, 4, 2, 3]);
+    expect((await home.mergeRecords.listMergeRecords()).map(({ number }) => number).sort()).toEqual([2, 3, 4]);
+  });
+
+  it('does not read the merges when the whole window was listed, or when the shorter listing was not stored', async () => {
+    const home = installation();
+    const whole = forgeAnswering([[pull(1, 'open'), pull(2, 'merged')]]);
+    expect(await home.sync(whole.port, T1).execute({})).toEqual({
+      outcome: 'recorded',
+      repositories: [report({ pullRequests: 2, mergeRecords: 1 })],
+    });
+    expect(whole.mergedSinceRequests).toEqual([]);
+
+    const notStored = forgeAnswering([TOO_MANY, [pull(1, 'open'), pull(2, 'merged')]]);
+    expect(
+      await home.sync(notStored.port, T1, {
+        observations: {
+          saveObservation: async () => Promise.reject(new Error('/a/path')),
+          findObservation: async () => null,
+        },
+      }).execute({}),
+    ).toMatchObject({
+      outcome: 'unavailable',
+      reason: 'sync-incomplete',
+      repositories: [{ problems: ['merge-window-shortened', 'observation-not-saved'] }],
+    });
+    expect(notStored.mergedSinceRequests).toEqual([]);
+    expect((await home.mergeRecords.listMergeRecords()).map(({ number }) => number).sort()).toEqual([2]);
   });
 });

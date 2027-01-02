@@ -16,6 +16,7 @@
  * No endpoint, token path, token value or free-form stored text is ever printed.
  */
 
+import { createHash } from 'node:crypto';
 import { types } from 'node:util';
 
 import type { IsProxy } from '@fleet/shared';
@@ -61,6 +62,8 @@ const PREMERGE_WAIT_KIND = 'conductor-premerge-wait';
 const CREDIT_LOW_KINDS: ReadonlySet<string> = new Set(['invariant-doctor-inv4', 'credit-warning-low']);
 const CREDIT_HALT_KINDS: ReadonlySet<string> = new Set(['credit-floor-halted', 'credit-floor-config-invalid']);
 const REVIEWER_SILENT_KIND = 'invariant-doctor-inv25';
+/** Raised by the merge notices for an entry that waits for a person. */
+const MERGE_HELD_KIND = 'merge-held';
 const FAILURE_KIND = 'alert-delivery-failing';
 const DEFAULT_PROJECT_ID = 'fleet-v2';
 const ATTENTION_ACTOR = 'owner-alerts';
@@ -92,6 +95,8 @@ interface OpenRow {
   readonly subjectRef: string;
   readonly firstMs: number;
   readonly lastMs: number;
+  /** Names this raise of this item: the same item raised again has another key. */
+  readonly raiseKey: string;
 }
 
 interface NtfyConfig {
@@ -161,6 +166,7 @@ function parseOpenRow(raw: unknown): OpenRow | null {
   if (typeof subject !== 'object' || subject === null || Array.isArray(subject)) return null;
   const sub = subject as Record<string, unknown>;
   if (typeof record.kind !== 'string' || typeof sub.kind !== 'string' || typeof sub.ref !== 'string') return null;
+  if (typeof record.itemId !== 'string' || !Number.isSafeInteger(record.raisedCount)) return null;
   if (!isStrictIsoInstant(record.firstRaisedAtIso) || !isStrictIsoInstant(record.lastRaisedAtIso)) return null;
   return {
     kind: record.kind,
@@ -168,6 +174,7 @@ function parseOpenRow(raw: unknown): OpenRow | null {
     subjectRef: sub.ref,
     firstMs: Date.parse(record.firstRaisedAtIso),
     lastMs: Date.parse(record.lastRaisedAtIso),
+    raiseKey: createHash('sha256').update(`${record.itemId} ${record.raisedCount}`).digest('hex').slice(0, 16),
   };
 }
 
@@ -184,6 +191,7 @@ function signalsOf(rows: readonly OpenRow[], nowMs: number, watchCreditHalt: boo
   const creditLow = rows.some((row) => CREDIT_LOW_KINDS.has(row.kind));
   const creditHalted = watchCreditHalt && rows.some((row) => CREDIT_HALT_KINDS.has(row.kind));
   let reviewerSilent = false;
+  const heldKeys: string[] = [];
   for (const row of rows) {
     if (row.kind === PARK_KIND && row.subjectKind === 'run') {
       parkAges.set(row.subjectRef, ageMinutesAt(row.lastMs, nowMs));
@@ -194,6 +202,8 @@ function signalsOf(rows: readonly OpenRow[], nowMs: number, watchCreditHalt: boo
       signoffOldest = Math.max(signoffOldest, ageMinutesAt(row.lastMs, nowMs));
     } else if (row.kind === REVIEWER_SILENT_KIND) {
       reviewerSilent = true;
+    } else if (row.kind === MERGE_HELD_KIND && row.subjectKind === 'pr') {
+      heldKeys.push(row.raiseKey);
     }
   }
   const runsStopped = runAgesOf(parkAges, stallAges);
@@ -203,6 +213,7 @@ function signalsOf(rows: readonly OpenRow[], nowMs: number, watchCreditHalt: boo
   if (creditLow) signals.creditLow = true;
   if (creditHalted) signals.creditHalted = true;
   if (reviewerSilent) signals.reviewerSilent = true;
+  if (heldKeys.length > 0) signals.mergesHeld = heldKeys;
   return signals;
 }
 

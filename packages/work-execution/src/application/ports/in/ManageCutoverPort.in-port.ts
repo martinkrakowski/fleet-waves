@@ -120,7 +120,8 @@ export type ManageCutoverRefusalReason =
   | 'park-digest-mismatch'
   | 'park-journal-append-failed'
   | 'park-release-conflict'
-  | 'shell-not-stopped';
+  | 'shell-not-stopped'
+  | 'platform-not-stopped';
 
 export type ManageCutoverUnknownReason =
   | 'deadline-exceeded'
@@ -143,7 +144,8 @@ export type ManageCutoverUnknownReason =
   | 'merge-queue-unreadable'
   | 'merge-queue-write-failed'
   | 'shell-stop-write-failed'
-  | 'shell-stop-unreadable';
+  | 'shell-stop-unreadable'
+  | 'platform-state-unreadable';
 
 export type ManageCutoverResult =
   | ManageCutoverStatusResult
