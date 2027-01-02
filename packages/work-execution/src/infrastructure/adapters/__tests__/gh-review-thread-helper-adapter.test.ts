@@ -532,6 +532,26 @@ describe('GhReviewThreadHelperAdapter', () => {
       ),
     ).toEqual(refused);
     expect(remoteRequest.calls).toHaveLength(1);
+    // The same suffix on both sides: only the guard refuses it, an exact comparison would accept the pair.
+    for (const name of ['fleet-v2.git', 'fleet-waves.git']) {
+      const recorded = {
+        ...onThread(),
+        pullRequest: { number: 42, repository: { name, owner: { login: 'martinkrakowski' } } },
+      };
+      const reply = scripted(checkAnswer(recorded), REPLY_ANSWER);
+      expect(
+        await adapterFor(reply.runGh).replyToReviewThread(replyRequest({ repository: { owner: 'martinkrakowski', repo: name } })),
+      ).toEqual(refused);
+      expect(reply.calls).toHaveLength(1);
+      expect(JSON.stringify(reply.calls[0]!.args)).not.toContain('addPullRequestReviewThreadReply');
+
+      const resolve = scripted(checkAnswer(recorded), RESOLVE_ANSWER);
+      expect(
+        await adapterFor(resolve.runGh).resolveReviewThread(resolveRequest({ repository: { owner: 'martinkrakowski', repo: name } })),
+      ).toEqual(refused);
+      expect(resolve.calls).toHaveLength(1);
+      expect(JSON.stringify(resolve.calls[0]!.args)).not.toContain('resolveReviewThread(input');
+    }
   });
 
   it('an ownership check naming another thread id is thread-not-found before any mutation', async () => {

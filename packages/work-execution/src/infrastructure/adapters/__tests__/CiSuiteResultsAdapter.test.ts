@@ -15,6 +15,8 @@ const STAMP = '2026-12-21T22:21:54.6797316Z ';
 const FLAKY = GATE_FLAKE_QUARANTINE_FILES.find((file) => file.startsWith('apps/cli/'))!;
 
 type Json = Record<string, unknown>;
+/** The names the forge gives our repository: the current name of the one declared pair of names. */
+const OURS: Json = { full_name: 'martinkrakowski/fleet-waves' };
 const run = (over: Json = {}): Json => ({
   id: 7,
   run_attempt: 1,
@@ -171,8 +173,8 @@ describe('CiSuiteResultsAdapter', () => {
       runs: [
         run({
           pull_requests: [],
-          head_repository: { full_name: 'martinkrakowski/fleet-waves' },
-          repository: { full_name: 'martinkrakowski/fleet-waves' },
+          head_repository: OURS,
+          repository: OURS,
         }),
       ],
     });
@@ -191,8 +193,8 @@ describe('CiSuiteResultsAdapter', () => {
       repo: 'fleet-v2',
       runs: [
         run({
-          head_repository: { full_name: 'martinkrakowski/fleet-waves' },
-          repository: { full_name: 'martinkrakowski/fleet-waves' },
+          head_repository: OURS,
+          repository: OURS,
         }),
       ],
     });
@@ -204,7 +206,7 @@ describe('CiSuiteResultsAdapter', () => {
         runs: [
           run({
             head_repository: { full_name: headRepository },
-            repository: { full_name: 'martinkrakowski/fleet-waves' },
+            repository: OURS,
           }),
         ],
       });
@@ -212,13 +214,31 @@ describe('CiSuiteResultsAdapter', () => {
     }
   });
 
+  it('a run of another repository is left out, while a run of ours counts', async () => {
+    const pass = { verdict: 'pass', detail: 'gate succeeded in CI run 7' };
+    const ours = forge({
+      owner: 'martinkrakowski',
+      repo: 'fleet-v2',
+      runs: [run({ head_repository: OURS, repository: OURS })],
+    });
+    expect(await read(ours)).toEqual({ outcome: 'evaluated', results: [pass, pass, pass] });
+    for (const names of [
+      { head_repository: { full_name: 'someone/fleet-waves' }, repository: { full_name: 'someone/fleet-waves' } },
+      { head_repository: { full_name: 'o/r' }, repository: { full_name: 'o/r' } },
+      { head_repository: { full_name: 'martinkrakowski/fleet-waves-2' }, repository: { full_name: 'martinkrakowski/fleet-waves-2' } },
+      { head_repository: { full_name: 'martinkrakowski/other' }, repository: { full_name: 'martinkrakowski/other' } },
+    ]) {
+      const f = forge({ owner: 'martinkrakowski', repo: 'fleet-v2', runs: [run(names)] });
+      expect(await read(f)).toEqual({ outcome: 'pending', reason: 'no gate run at this head' });
+    }
+  });
+
   it('a run without a readable head repository is left out', async () => {
-    const base = { full_name: 'martinkrakowski/fleet-waves' };
     const pass = { verdict: 'pass', detail: 'gate succeeded in CI run 7' };
     const readable = forge({
       owner: 'martinkrakowski',
       repo: 'fleet-v2',
-      runs: [run({ head_repository: base, repository: base })],
+      runs: [run({ head_repository: OURS, repository: OURS })],
     });
     expect(await read(readable)).toEqual({ outcome: 'evaluated', results: [pass, pass, pass] });
     const bare = (): Json => ({
@@ -235,8 +255,8 @@ describe('CiSuiteResultsAdapter', () => {
       { head_repository: null, repository: null },
       { head_repository: 7, repository: 7 },
       { head_repository: {}, repository: {} },
-      { head_repository: base },
-      { repository: base },
+      { head_repository: OURS },
+      { repository: OURS },
     ]) {
       const f = forge({ owner: 'martinkrakowski', repo: 'fleet-v2', runs: [{ ...bare(), ...over }] });
       expect(await read(f)).toEqual({ outcome: 'pending', reason: 'no gate run at this head' });
@@ -244,7 +264,7 @@ describe('CiSuiteResultsAdapter', () => {
   });
 
   it('does not report an older green run as passed when the newest gate run has an unreadable repository', async () => {
-    const older = run({ id: 7 });
+    const older = run({ id: 7, head_repository: OURS, repository: OURS });
     const pass = { verdict: 'pass', detail: 'gate succeeded in CI run 7' };
     expect(await read(forge({ owner: 'martinkrakowski', repo: 'fleet-v2', runs: [older] }))).toEqual({
       outcome: 'evaluated',
@@ -255,8 +275,8 @@ describe('CiSuiteResultsAdapter', () => {
       { head_repository: null, repository: null },
       { head_repository: 7, repository: 7 },
       { head_repository: {}, repository: {} },
-      { head_repository: { full_name: 'martinkrakowski/fleet-waves' } },
-      { repository: { full_name: 'martinkrakowski/fleet-waves' } },
+      { head_repository: OURS },
+      { repository: OURS },
     ]) {
       const f = forge({
         owner: 'martinkrakowski',
@@ -268,7 +288,7 @@ describe('CiSuiteResultsAdapter', () => {
   });
 
   it('does not report an older green run as passed when the newest gate run is from a fork', async () => {
-    const older = run({ id: 7 });
+    const older = run({ id: 7, head_repository: OURS, repository: OURS });
     const f = forge({
       owner: 'martinkrakowski',
       repo: 'fleet-v2',
@@ -277,7 +297,7 @@ describe('CiSuiteResultsAdapter', () => {
         run({
           id: 8,
           head_repository: { full_name: 'someone/fleet-waves' },
-          repository: { full_name: 'martinkrakowski/fleet-waves' },
+          repository: OURS,
         }),
       ],
     });
@@ -387,6 +407,13 @@ describe('CiSuiteResultsAdapter', () => {
     expect(await read(forge({ jobs, post: 1 }))).toMatchObject({ outcome: 'unavailable' });
     const going = forge({ jobs, post: 1, rerunSeen: run({ run_attempt: 2, status: 'in_progress' }) });
     expect(await read(going)).toMatchObject({ outcome: 'pending' });
+  });
+
+  it('a refused re-run whose state cannot be read again is pending, never a failure', async () => {
+    const jobs = red(job(3, 'tests (cli)', 'failure'), job(5, 'e2e', 'timed_out'));
+    const f = forge({ jobs, post: 1, rerunSeen: { id: 'x' } });
+    expect(await read(f)).toEqual({ outcome: 'pending', reason: 'the state of gate run 7 could not be read' });
+    expect(f.posts()).toHaveLength(1);
   });
 
   it('is unavailable without a configured repository or a full head sha', async () => {

@@ -2,7 +2,9 @@
  * CiSuiteResultsAdapter: the whole test suites of one exact head, read from CI's required `gate`.
  *
  * The evidence is the newest `pull_request` run of `.github/workflows/gate.yml` for that head in this
- * repository. The suites pass only when that run is finished, its one job named exactly `gate` succeeded and
+ * repository. Only a run of the repository that was asked for is evidence: the forge names the repository a
+ * run belongs to and the repository its head comes from, and the run counts when both name that repository.
+ * The suites pass only when that run is finished, its one job named exactly `gate` succeeded and
  * every suite job did too. `gate` also succeeds when CI skipped the suites of a documents-only change; then the
  * files of the pull request are read here as well, and the suites are `not-applicable`, never passed. Suites
  * left out of any other change are `unavailable`.
@@ -13,6 +15,8 @@
  * once, failed jobs only, when a job ended without a result or when every file the failing logs name is on
  * the gate flake list. Log text is bounded and screened as a local command's output is.
  */
+
+import { sameRepository } from '@fleet/shared';
 
 import type { GhInvocationResult } from './ForgeActionAdapter.adapter.js';
 import { extractFailingFiles } from './GateFailingFile.helper.js';
@@ -121,7 +125,7 @@ function suiteJobsOf(jobs: readonly JobFact[]): 'succeeded' | 'skipped' | 'neith
 }
 
 /** The newest gate run of this head, `null` when there is none or it is not ours, `undefined` when the answer cannot be read. */
-function newestRunOf(text: string, headSha: string): RunFact | null | undefined {
+function newestRunOf(text: string, headSha: string, repository: string): RunFact | null | undefined {
   const runs = parseObject(text)?.workflow_runs;
   if (!Array.isArray(runs)) {
     return undefined;
@@ -141,11 +145,18 @@ function newestRunOf(text: string, headSha: string): RunFact | null | undefined 
   if (newest === null) {
     return null;
   }
-  // The forge resolves the configured name itself; equal readable names in its answer prove this is not a fork.
-  // The newest gate run of this head decides: an unreadable or foreign one never lets an older run pass.
+  // The forge names the head repository and the repository the run belongs to; equal readable names in its answer
+  // prove this is not a fork. The newest gate run of this head decides: an unreadable or foreign one never lets an
+  // older run pass.
   const headName = isRecord(newest.run.head_repository) ? newest.run.head_repository.full_name : undefined;
   const baseName = isRecord(newest.run.repository) ? newest.run.repository.full_name : undefined;
   if (typeof headName !== 'string' || typeof baseName !== 'string' || headName !== baseName) {
+    return null;
+  }
+  // The run belongs to the repository that was asked for; the shared rule knows the one declared pair of names, so
+  // the earlier name of a renamed repository and its current name are one repository. A run of another repository
+  // answered under this path is never our gate.
+  if (!sameRepository(baseName, repository)) {
     return null;
   }
   return {
@@ -255,7 +266,7 @@ export class CiSuiteResultsAdapter implements CiSuiteResultsPort {
       const text = await gh(
         `repos/${repository}/actions/workflows/gate.yml/runs?head_sha=${headSha}&event=pull_request&per_page=${PAGE_SIZE}`,
       );
-      return text === null ? undefined : newestRunOf(text, headSha);
+      return text === null ? undefined : newestRunOf(text, headSha, repository);
     };
 
     const run = await readRun();
@@ -301,6 +312,11 @@ export class CiSuiteResultsAdapter implements CiSuiteResultsPort {
       const after = started === null ? await readRun() : null;
       if (started !== null || (after !== null && after !== undefined && (after.attempt > 1 || !after.completed))) {
         return { outcome: 'pending', reason: `gate run ${run.id} is being run again` };
+      }
+      if (after === undefined) {
+        // The run was asked to run again and its state cannot be read any more: it is of unknown state, never the
+        // finished result of the attempt that failed.
+        return { outcome: 'pending', reason: `the state of gate run ${run.id} could not be read` };
       }
     }
     if (failed.length === 0) {
