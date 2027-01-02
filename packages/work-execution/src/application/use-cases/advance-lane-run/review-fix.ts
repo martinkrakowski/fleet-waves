@@ -24,7 +24,7 @@ import type { AttemptRecord, AttemptRunnerRecord, WorkOrderRecord } from '../../
 import type { HandoverFinding, RenderHandoverBriefInput } from '../../../domain/lane-run-handover.js';
 import { withoutEditOnlyInstruction } from '../../../domain/edit-only-instruction.js';
 import { ciIssueFindingsOf, MAX_CI_ISSUE_FINDINGS, isRenderableHandoverPath, originalBriefOf, renderHandoverBrief } from '../../../domain/lane-run-handover.js';
-import { diffCheckRefusalOf } from '../../../domain/lane-diff-check.js';
+import { diffCheckRefusalOf, type DiffCheckRefusal } from '../../../domain/lane-diff-check.js';
 import { fixProofCommandsOf } from '../../../domain/fix-proof-commands.js';
 import type { FixProofCommands } from '../../../domain/fix-proof-commands.js';
 import { isOutsideMinorPreMergeFail } from '../../../domain/pre-merge-outcome.js';
@@ -92,7 +92,7 @@ import { conductedRunnerOf } from './conducted-host.js';
 import { convergingScopeOf } from './converging-reviews.js';
 import type { ConvergingReceiptReader, ConvergingScope } from './converging-reviews.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
-import { appendRunIntent, appendRunResult, intentMintedIdOf, performPark, refusedResult, saveOrRefuse } from './step-context.js';
+import { appendRunIntent, appendRunResult, intentMintedIdOf, OUTSIDE_SCOPE_RULES, performPark, refusedResult, saveOrRefuse } from './step-context.js';
 import { keyRecordedSeat } from './fix-seat-key.js';
 import { CI_MERGED_TREE_OFF, ciFailedAtIsoOf, ciMergedTreeOf, type CiMergedTreeDetail } from './ci-merged-tree.js';
 import { lastDispatchLeftDirtyWorktree } from './dirty-handover.js';
@@ -3220,6 +3220,8 @@ interface FixGateFacts {
   readonly failingFiles: readonly string[];
   readonly unownedFailingFiles: readonly string[];
   readonly diffRefusalPaths: readonly string[];
+  /** Beside a review only: the refusal held more findings than were kept. */
+  readonly diffRefusalCut?: boolean;
 }
 
 type NonPassingGatePredicates = ReturnType<typeof nonPassingGatePredicatesOf>;
@@ -3274,38 +3276,49 @@ export function withFailingTests(
   );
 }
 
-/** The paths the stored diff check refused; none without a Proxy detector or a parseable refusal. */
-function diffRefusalPathsOf(
+/** The findings of the stored diff check, as far as they were kept; none without a Proxy detector or a parseable refusal. */
+function diffRefusalFindingsOf(
   predicates: NonPassingGatePredicates,
   isProxy: AdvanceStepContext['deps']['isProxy'],
-): readonly string[] {
+): DiffCheckRefusal['findings'] {
   if (isProxy === undefined) {
     return [];
   }
   const diffChecks = predicates
     .filter((predicate) => predicate.kind === 'diff-check')
     .map(({ name, kind, verdict, detail }) => ({ name, kind, verdict, detail: detail ?? '' }));
-  const refusal = diffCheckRefusalOf(diffChecks, isProxy);
-  return (refusal?.findings ?? []).map((finding) => finding.path).filter(isRenderableHandoverPath);
+  return diffCheckRefusalOf(diffChecks, isProxy)?.findings ?? [];
+}
+
+/** Whether the stored diff check counted more findings than were kept of it. */
+function diffRefusalCutOf(predicates: NonPassingGatePredicates, kept: number): boolean {
+  const detail = predicates.find((predicate) => predicate.kind === 'diff-check' && predicate.verdict === 'fail')?.detail ?? '';
+  return kept > 0 && Number.parseInt(detail, 10) > kept;
 }
 
 /**
- * The files outside the owned paths that the diff check refused at the prior's exact head, for a round that a
- * review sent: the latest stored gate run of that head decides, and nothing else of the gate is handed over.
+ * The files that the diff check refused for their place at the prior's exact head, for a round that a review
+ * sent, and whether its list was cut: the latest stored gate run of that head decides, and nothing else of the
+ * gate is handed over. The rule decides, never the owned paths: the gate accepts more files than those.
  * An unreadable journal adds nothing, so the review's findings still reach the lane.
  */
 async function refusedPathsBesideReviewOf(
   shared: FixPrepareWired,
   prior: ArtifactBearingAttempt,
-  manifest: Record<string, unknown>,
-): Promise<readonly string[]> {
+): Promise<Pick<FixGateFacts, 'diffRefusalPaths' | 'diffRefusalCut'>> {
   try {
     const entries = await shared.ctx.deps.executionJournal.listJournalEntriesForAttempt(prior.id);
     const nonPassing = nonPassingGatePredicatesOf(entries, prior.id, prior.artifacts.headCommit);
-    const ownedPaths = manifestOwnedPathsOf(manifest);
-    return diffRefusalPathsOf(nonPassing, shared.ctx.deps.isProxy).filter((path) => !isOwnedPath(path, ownedPaths));
+    const findings = diffRefusalFindingsOf(nonPassing, shared.ctx.deps.isProxy);
+    return {
+      diffRefusalPaths: findings
+        .filter((finding) => OUTSIDE_SCOPE_RULES.includes(finding.rule))
+        .map((finding) => finding.path)
+        .filter(isRenderableHandoverPath),
+      diffRefusalCut: diffRefusalCutOf(nonPassing, findings.length),
+    };
   } catch {
-    return [];
+    return { diffRefusalPaths: [] };
   }
 }
 
@@ -3328,8 +3341,8 @@ async function fixPrepareGatePredicatesStep(
   manifest: Record<string, unknown>,
 ): Promise<FixPrepareStepOutcome<FixGateFacts>> {
   if (failure.source !== 'gate' || !isArtifactBearing(prior)) {
-    const diffRefusalPaths = isArtifactBearing(prior) ? await refusedPathsBesideReviewOf(shared, prior, manifest) : [];
-    return { status: 'ok', value: { predicates: [], failingFiles: [], unownedFailingFiles: [], diffRefusalPaths } };
+    const refused = isArtifactBearing(prior) ? await refusedPathsBesideReviewOf(shared, prior) : { diffRefusalPaths: [] };
+    return { status: 'ok', value: { predicates: [], failingFiles: [], unownedFailingFiles: [], ...refused } };
   }
   let journalEntries: Parameters<typeof nonPassingGatePredicatesOf>[0];
   try {
@@ -3373,7 +3386,9 @@ async function fixPrepareGatePredicatesStep(
       predicates: withFailingTests(resolved, reports),
       failingFiles,
       unownedFailingFiles: unownedFailingFilesOf(nonPassing, manifest),
-      diffRefusalPaths: diffRefusalPathsOf(nonPassing, shared.ctx.deps.isProxy),
+      diffRefusalPaths: diffRefusalFindingsOf(nonPassing, shared.ctx.deps.isProxy)
+        .map((finding) => finding.path)
+        .filter(isRenderableHandoverPath),
     },
   };
 }
@@ -3595,6 +3610,7 @@ async function fixRenderHandoverStep(
     gatePredicates: input.gate.predicates,
     unownedFailingFiles: input.gate.unownedFailingFiles,
     diffRefusalPaths: input.gate.diffRefusalPaths,
+    diffRefusalCut: input.gate.diffRefusalCut === true,
     ...(input.mergedTreeSection === null ? {} : { mergedTreeSection: input.mergedTreeSection }),
     isProxy: shared.ctx.deps.isProxy,
     proofCommands: input.proof.commands,

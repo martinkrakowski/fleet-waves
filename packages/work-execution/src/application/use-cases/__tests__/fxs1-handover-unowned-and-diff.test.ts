@@ -9,7 +9,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { ActionJournalEntryRecord, AttemptRecord } from '../../../domain/execution-records.js';
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
-import { ORIGINAL_BRIEF_MARKER } from '../../../domain/lane-run-handover.js';
+import { DIFF_REFUSAL_CUT_NOTE, ORIGINAL_BRIEF_MARKER } from '../../../domain/lane-run-handover.js';
 import { buildLaneRunStepKey } from '../../../domain/lane-run-keys.js';
 import {
   laneRunConductEntry,
@@ -687,7 +687,7 @@ describe('fix handover after a failed review whose head the diff check refused t
     );
   });
 
-  it('orders every refused file outside the list restored, and leaves out an owned or unrenderable path', async () => {
+  it('orders every refused file outside the list restored, and leaves out an unrenderable path', async () => {
     const { prose } = await prepare(
       refusedRun(`4 finding(s): ${MANIFEST} outside-allowed-paths; docs/x.md:4 outside-allowed-paths; packages/example/src/a.ts:2 secret-pattern:token; ../up.ts outside-allowed-paths`),
     );
@@ -705,8 +705,27 @@ describe('fix handover after a failed review whose head the diff check refused t
     ['the attempt before', [], [diffEntry(THREE)]],
     ['an earlier gate run of this head that a later one passed', [...refusedRun(THREE), passedRun('/g1')], []],
     ['only an owned file', refusedRun('1 finding(s): packages/example/src/a.ts:2 secret-pattern:token'), []],
+    // The gate accepts this file, a new test beside a listed one, and refused only what it holds.
+    ['a new test outside the owned paths for its content', refusedRun('1 finding(s): packages/example/test/a.test.ts:2 secret-pattern:token'), []],
   ])('carries no refusal of %s', async (_label, fixRound, roundZero) => {
     expect((await prepare(fixRound, {}, roundZero)).prose).toBe(PLAIN);
+  });
+
+  const CUT = ['', '## More refused files', '', DIFF_REFUSAL_CUT_NOTE, '', '## Numbered items'];
+  /** The stored text of a refusal: it counts every finding and keeps the first ten. */
+  const many = (count: number, kept: string): string => `${count} finding(s): ${Array.from({ length: Math.min(count, 10) }, () => kept).join('; ')}`;
+  it.each([
+    [
+      'after the named file, when the refusal held eleven findings',
+      many(11, 'docs/x.md outside-owned-paths'),
+      [...refusal('outside-owned-paths', ['docs/x.md']).slice(0, -2), ...CUT],
+    ],
+    ['alone, when none of the ten kept findings is about a place', many(11, 'packages/example/src/a.ts:2 secret-pattern:token'), CUT],
+    ['not at all, when all ten findings were kept', many(10, 'docs/x.md outside-owned-paths'), refusal('outside-owned-paths', ['docs/x.md'])],
+  ])('orders the lane to compare its own diff with the list %s', async (_label, detail, before) => {
+    expect((await prepare(refusedRun(detail))).prose).toBe(
+      briefWith(before, ['[gate] diff-check — fail, exit none', REVIEW_ITEM]),
+    );
   });
 
   it('still hands over the finding when the stored gate results cannot be read', async () => {
