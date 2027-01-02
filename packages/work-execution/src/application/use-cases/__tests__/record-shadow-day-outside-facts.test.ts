@@ -317,6 +317,42 @@ describe('RecordShadowDayUseCase with outside facts', () => {
     }
   });
 
+  it('counts only the newest row of a key', async () => {
+    const named = [{ pullRequest: 20, headOid: HEAD_PARKED, base: 'main' }];
+    const T1 = `${DAY}T09:10:00.000Z`;
+    const T2 = `${DAY}T09:20:00.000Z`;
+    const BAD_TIME = 'not-a-time';
+    const stored: readonly (readonly [string, readonly MergeQueueEntryRecord[], readonly unknown[], 'pass' | 'fail'])[] = [
+      ['dropped, then superseded', [queueEntry(20, HEAD_PARKED, 'dropped', T1), queueEntry(20, HEAD_PARKED, 'superseded', T2)], [], 'fail'],
+      ['dropped, then merged', [queueEntry(20, HEAD_PARKED, 'dropped', T1), queueEntry(20, HEAD_PARKED, 'merged', T2)], [], 'fail'],
+      ['superseded, then dropped', [queueEntry(20, HEAD_PARKED, 'superseded', T1), queueEntry(20, HEAD_PARKED, 'dropped', T2)], named, 'pass'],
+      ['dropped, then dropped', [queueEntry(20, HEAD_PARKED, 'dropped', T1), queueEntry(20, HEAD_PARKED, 'dropped', T2)], named, 'pass'],
+      ['the same time, both dropped', [queueEntry(20, HEAD_PARKED, 'dropped', T1), queueEntry(20, HEAD_PARKED, 'dropped', T1)], named, 'pass'],
+    ];
+    for (const [name, rows, keys, verdict] of stored) {
+      for (const order of [rows, [...rows].reverse()]) {
+        const harness = makeHarness(parkedFixture(order), { forge: () => null });
+        await harness.record();
+        expect(namedKeys(), name).toEqual([keys, keys]);
+        const reason = verdict === 'pass' ? 'intake-equal' : 'enqueue-coverage-divergence';
+        expect(storedVerdict(harness, 'S8'), name).toEqual(verdictOf('S8', verdict, reason));
+      }
+    }
+    const open: readonly (readonly [string, readonly MergeQueueEntryRecord[]])[] = [
+      ['half done: the same time, dropped and superseded', [queueEntry(20, HEAD_PARKED, 'dropped', T1), queueEntry(20, HEAD_PARKED, 'superseded', T1)]],
+      ['error: one of the two times cannot be read', [queueEntry(20, HEAD_PARKED, 'dropped', T1), queueEntry(20, HEAD_PARKED, 'dropped', BAD_TIME)]],
+    ];
+    for (const [name, rows] of open) {
+      for (const order of [rows, [...rows].reverse()]) {
+        const harness = makeHarness(parkedFixture(order), { forge: () => null });
+        const result = await harness.record();
+        expect(namedKeys(), name).toEqual([[], []]);
+        expect('unevaluated' in result && result.unevaluated, name).toContainEqual({ criterion: 'S8', reason: 'shell-state-incomplete' });
+        expect(storedVerdict(harness, 'S8'), name).toBeUndefined();
+      }
+    }
+  });
+
   it('records exactly as before without the new dependency', async () => {
     const harness = makeHarness(parkedFixture([queueEntry(20, HEAD_PARKED, 'dropped')]), { lacking: [10] });
     expectDay(await harness.record(), { ...OTHERS, S6: 'fail', S8: 'fail' });
