@@ -29,13 +29,26 @@ function linkTargetsArgv(worktreePath: string): string[] {
   ];
 }
 
+/** Why the packages were not repaired and will not be by another try; a person has to look at the worktree. */
+export const PACKAGE_REFUSALS = {
+  'odd-path': 'packages link out of the worktree, and its path is not its real path or not a checkout',
+  'tracked-files': 'packages link out of the worktree, and git tracks files in node_modules',
+  'not-removable': 'packages link out of the worktree, and node_modules could not be removed',
+  'links-again': 'packages link out of the worktree again after an install',
+} as const;
+export type PackageRefusal = keyof typeof PACKAGE_REFUSALS;
+
 /**
- * Removes the `node_modules` folders. The folder entered must be the worktree itself, not a link to one. `-execdir`
- * removes each by its name from inside its parent, and `rm` takes a link away without touching what it leads to.
+ * Removes the `node_modules` folders and prints how that ended. The folder entered must be the worktree itself, not a
+ * link to one. `-execdir` removes each by its name from inside its parent, and `rm` takes a link away without touching
+ * what it leads to. The state file goes first: a removal that is cut off then never leaves a tree that looks installed.
  */
 const REMOVE_SCRIPT =
-  'cd -P -- "$1" && [ "$(pwd -P)" = "$1" ] && [ -e .git ] && [ -f package.json ] && [ -f yarn.lock ] && ' +
-  `exec find . -maxdepth ${String(DEPTH)} -name .git -prune -o -name node_modules -prune -execdir rm -rf -- '{}' +`;
+  '{ cd -P -- "$1" && [ "$(pwd -P)" = "$1" ] && [ -e .git ] && [ -f package.json ] && [ -f yarn.lock ]; } || ' +
+  '{ echo odd-path; exit 0; }; ' +
+  "find . -mindepth 2 -maxdepth 2 -path ./node_modules/.yarn-state.yml -execdir rm -f -- '{}' + && " +
+  `find . -maxdepth ${String(DEPTH)} -name .git -prune -o -name node_modules -prune -execdir rm -rf -- '{}' + && ` +
+  'echo removed || echo not-removable';
 
 /** Runs one command on the host of the worktree and returns what it printed, or null when it did not succeed. */
 export type HostRead = (argv: readonly string[], options: CommandRunOptions) => Promise<string | null>;
@@ -65,24 +78,29 @@ export async function readPackageLinks(
 
 /**
  * Removes the worktree's `node_modules` folders, never what a link leads to. `trackedFiles` lists what git tracks in
- * them: with any such file, or without a clear answer, nothing is removed. True only when the removal completed.
+ * them: with any such file, or without a clear answer, nothing is removed. `unanswered` is a host that gave no answer
+ * in time, so another try may succeed.
  */
 export async function removeLinkedPackages(
   host: HostRead,
   worktreePath: string,
   trackedFiles: (pathspecs: readonly string[]) => Promise<string | null>,
-): Promise<boolean> {
+): Promise<'removed' | 'unanswered' | PackageRefusal> {
   try {
     const tracked = await trackedFiles([':(glob)**/node_modules', ':(glob)**/node_modules/**']);
-    if (!isAbsolute(worktreePath) || tracked !== '') {
-      return false;
+    if (tracked === null) {
+      return 'unanswered';
     }
-    const removed = await host(['sh', '-c', REMOVE_SCRIPT, 'fleet-remove-packages', worktreePath], {
+    if (tracked !== '') {
+      return 'tracked-files';
+    }
+    const answer = await host(['sh', '-c', REMOVE_SCRIPT, 'fleet-remove-packages', worktreePath], {
       cwd: worktreePath,
       timeoutMs: REMOVE_TIMEOUT_MS,
     });
-    return removed !== null;
+    const end = answer?.trim();
+    return end === 'removed' || end === 'odd-path' || end === 'not-removable' ? end : 'unanswered';
   } catch {
-    return false;
+    return 'unanswered';
   }
 }

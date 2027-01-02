@@ -15,6 +15,13 @@ import { GatePredicateAdapter } from '../GatePredicateAdapter.adapter.js';
 const HEAD = 'a'.repeat(40);
 const INSTALLED = { verdict: 'pass', exitCode: 0 };
 const NOT_INSTALLED = { verdict: 'unknown', cause: 'environment-not-installed' };
+/** What a permanent refusal reports: like a missing tool, with its reason. */
+const refused = (reason: string) => ({
+  ...NOT_INSTALLED,
+  exitCode: 127,
+  detail: `dependencies not installed in the worktree: ${reason}`,
+  outputTail: reason,
+});
 const ran = (exitCode: number, stdout = ''): CommandRunResult => ({ exitCode, signal: null, stdout, stderr: '' });
 
 let root: string;
@@ -46,13 +53,22 @@ function contentOf(folder: string): string[] {
     .sort((left, right) => (left < right ? -1 : 1));
 }
 
+/** A folder with an `rm` that gets no further than the links when it is to remove a whole folder. */
+function rmThatOnlyTakesLinks(): string {
+  const folder = join(root, 'bin');
+  mkdirSync(folder, { recursive: true });
+  const body = '#!/bin/sh\n[ "$1" = -rf ] || exec /bin/rm "$@"\nexec find node_modules -maxdepth 1 -type l -delete\n';
+  writeFileSync(join(folder, 'rm'), body, { mode: 0o755 });
+  return folder;
+}
+
 async function gate(
   install: () => CommandRunResult = () => {
     installInto(worktree);
     return ran(0);
   },
   path = worktree,
-  other: { readonly unreadable?: boolean; readonly jobs?: GateJobRecord[] } = {},
+  other: { readonly unreadable?: boolean; readonly cutOff?: boolean; readonly jobs?: GateJobRecord[] } = {},
 ): Promise<GatePredicateResult> {
   const executor: CommandExecutorPort = {
     run: async (argv, options) => {
@@ -70,7 +86,10 @@ async function gate(
         if (argv.includes('rev-parse')) return ran(0, `${HEAD}\n`);
         return ran(0, argv.includes('rev-list') ? '1\n' : '');
       }
-      const run = spawnSync(argv[0]!, argv.slice(1), { cwd: options?.cwd, encoding: 'utf8' });
+      const cutOff = other.cutOff === true && argv.includes('fleet-remove-packages');
+      const env = cutOff ? { ...process.env, PATH: `${rmThatOnlyTakesLinks()}:${process.env.PATH}` } : process.env;
+      const run = spawnSync(argv[0]!, argv.slice(1), { cwd: options?.cwd, encoding: 'utf8', env });
+      if (cutOff) return { exitCode: null, signal: null, stdout: '', stderr: '', error: 'timed out', errorCode: 'timeout' };
       return { exitCode: run.status, signal: run.signal, stdout: run.stdout, stderr: run.stderr };
     },
   };
@@ -150,6 +169,7 @@ describe('a gate on a worktree with linked packages', () => {
     },
   );
 
+  // A guard: it also passes without the link check, and holds the repair back from a healthy tree.
   it('does not install again when every link stays inside the worktree', async () => {
     installInto(worktree);
     symlinkSync(join(worktree, 'apps/cli'), join(worktree, 'node_modules/@fleet/cli'));
@@ -166,33 +186,52 @@ describe('a gate on a worktree with linked packages', () => {
     expect(existsSync(join(worktree, 'node_modules'))).toBe(false);
   });
 
-  it('reports the environment as not installed, after one install, when that install leaves links out of the worktree', async () => {
+  it('installs at the next gate when a removal was cut off after the links were gone', async () => {
+    linkEveryEntry();
+    expect(await gate(undefined, worktree, { cutOff: true })).toMatchObject({ ...NOT_INSTALLED, exitCode: null });
+    expect(existsSync(join(worktree, 'node_modules/typescript'))).toBe(false);
+    expect(lstatSync(join(worktree, 'node_modules/@fleet/shared')).isSymbolicLink()).toBe(true);
+    expect(installs).toBe(0);
+    const install = (): CommandRunResult => {
+      rmSync(join(worktree, 'node_modules'), { recursive: true });
+      installInto(worktree);
+      return ran(0);
+    };
+    expect(await gate(install)).toMatchObject(INSTALLED);
+    expect(installs).toBe(1);
+  });
+
+  it('gives the reason, after one install, when that install leaves links out of the worktree', async () => {
     linkEveryEntry();
     const install = (): CommandRunResult => {
       linkEveryEntry();
       return ran(0);
     };
-    expect(await gate(install)).toMatchObject({ ...NOT_INSTALLED, exitCode: 0 });
+    expect(await gate(install)).toMatchObject(refused('packages link out of the worktree again after an install'));
     expect(installs).toBe(1);
   });
 
-  it('removes and installs nothing when the given path is itself a link to another checkout', async () => {
+  it('removes and installs nothing and gives the reason when the given path is a link to the worktree', async () => {
     linkEveryEntry();
     const alias = join(root, 'alias');
     symlinkSync(worktree, alias);
     const before = contentOf(root);
-    expect(await gate(undefined, alias)).toMatchObject({ ...NOT_INSTALLED, exitCode: null });
+    expect(await gate(undefined, alias)).toMatchObject(
+      refused('packages link out of the worktree, and its path is not its real path or not a checkout'),
+    );
     expect(installs).toBe(0);
     expect(contentOf(root)).toEqual(before);
   });
 
-  it('removes and installs nothing when the state file is absent and the links cannot be read', async () => {
-    linkEveryEntry();
-    rmSync(join(worktree, 'node_modules/.yarn-state.yml'));
-    const before = contentOf(worktree);
-    expect(await gate(undefined, worktree, { unreadable: true })).toMatchObject({ ...NOT_INSTALLED, exitCode: null });
-    expect(installs).toBe(0);
-    expect(contentOf(worktree)).toEqual(before);
+  it.each([
+    ['removes nothing and installs', 'absent', 1],
+    ['does not install', 'present', 0],
+  ])('%s when the links cannot be read and the state file is %s', async (_what, state, expected) => {
+    if (state === 'present') installInto(worktree);
+    write(join(worktree, 'node_modules/kept/index.js'));
+    expect(await gate(undefined, worktree, { unreadable: true })).toMatchObject(INSTALLED);
+    expect(installs).toBe(expected);
+    expect(existsSync(join(worktree, 'node_modules/kept/index.js'))).toBe(true);
   });
 
   it('removes nothing while the install that this gate started is still running', async () => {
@@ -215,12 +254,12 @@ describe('a gate on a worktree with linked packages', () => {
     expect(contentOf(shared)).toEqual(before);
   });
 
-  it('removes and installs nothing when git tracks a file among the packages', async () => {
+  it('removes and installs nothing and gives the reason when git tracks a file among the packages', async () => {
     linkEveryEntry();
     write(join(worktree, 'packages/shared/node_modules/kept/index.js'));
     spawnSync('git', ['-C', worktree, 'add', '-f', 'packages/shared/node_modules/kept/index.js']);
     const before = contentOf(worktree);
-    expect(await gate()).toMatchObject({ ...NOT_INSTALLED, exitCode: null });
+    expect(await gate()).toMatchObject(refused('packages link out of the worktree, and git tracks files in node_modules'));
     expect(installs).toBe(0);
     expect(contentOf(worktree)).toEqual(before);
   });

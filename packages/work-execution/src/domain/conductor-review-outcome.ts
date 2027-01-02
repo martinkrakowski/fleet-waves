@@ -228,7 +228,8 @@ export type GateInfrastructureCheckResult =
  * found"). It is an infrastructure failure when the first acceptance command
  * (the install step) exited `127`, or when every command exited `127`. A
  * `127` from a later command after an earlier command passed is an ordinary
- * gate failure.
+ * gate failure, unless the gate itself reports with it that the packages of
+ * the worktree cannot be installed (`environment-not-installed`).
  *
  * The only input is the numeric exit codes the gate collector already
  * recorded from its own subprocess, but the classifier still treats the
@@ -260,6 +261,7 @@ export function classifyGateCommandInfrastructureFailure(results: unknown, isPro
     let commandCount = 0;
     let firstExitCode: unknown = undefined;
     let allExited127 = true;
+    let unrepairablePackages = false;
     for (const element of bounded.array) {
       if (isProxy(element) === true) {
         return { ok: false, error: 'invalid-input' };
@@ -277,12 +279,14 @@ export function classifyGateCommandInfrastructureFailure(results: unknown, isPro
       }
       if (snap.exitCode !== 127) {
         allExited127 = false;
+      } else if (snap.cause === 'environment-not-installed') {
+        unrepairablePackages = true;
       }
     }
     if (commandCount === 0) {
       return { ok: true, infrastructureFailure: false };
     }
-    return { ok: true, infrastructureFailure: firstExitCode === 127 || allExited127 };
+    return { ok: true, infrastructureFailure: firstExitCode === 127 || allExited127 || unrepairablePackages };
   } catch {
     return { ok: false, error: 'invalid-input' };
   }
