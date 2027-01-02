@@ -20,7 +20,7 @@ export type MergeOwnerRecordRead =
 export type ShellStopRead =
   | { readonly status: 'running'; readonly revision: number | null }
   | { readonly status: 'stopping'; readonly revision: number }
-  | { readonly status: 'stopped'; readonly revision: number }
+  | { readonly status: 'stopped'; readonly revision: number; readonly atIso?: string }
   | { readonly status: 'unreadable' };
 
 export type ShellStopMark = {

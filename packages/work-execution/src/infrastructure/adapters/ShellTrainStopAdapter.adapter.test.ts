@@ -108,7 +108,7 @@ describe('ShellTrainStopAdapter', { timeout: 60_000 }, () => {
       expect(await adapter.read(), other).toEqual({ status: 'stopping', revision: 3 });
     }
     await writeFile(ack, markText('platform', 3));
-    expect(await adapter.read()).toEqual({ status: 'stopped', revision: 3 });
+    expect(await adapter.read()).toEqual({ status: 'stopped', revision: 3, atIso: AT });
 
     // A lifted mark is never a stop, whatever the answer says.
     await writeFile(mark, markText('shell', 3));
@@ -122,7 +122,7 @@ describe('ShellTrainStopAdapter', { timeout: 60_000 }, () => {
     expect(await adapter.read()).toEqual({ status: 'stopping', revision: 7 });
 
     await writeFile(ack, await readFile(mark));
-    expect(await adapter.read()).toEqual({ status: 'stopped', revision: 7 });
+    expect(await adapter.read()).toEqual({ status: 'stopped', revision: 7, atIso: AT });
 
     // The same request again keeps the mark and its answer.
     const before = await snapshot(dir);
@@ -133,7 +133,7 @@ describe('ShellTrainStopAdapter', { timeout: 60_000 }, () => {
   it('an old answer never counts for a new stop', async () => {
     await writeFile(mark, markText('platform', 2));
     await writeFile(ack, markText('platform', 2));
-    expect(await adapter.read()).toEqual({ status: 'stopped', revision: 2 });
+    expect(await adapter.read()).toEqual({ status: 'stopped', revision: 2, atIso: AT });
 
     expect(await adapter.requestStop({ revision: 3, nowIso: AT2 })).toEqual(CHANGED);
     expect(await snapshot(dir)).toEqual({ entries: new Set([MARK]), mark: markText('platform', 3, AT2), ack: null });
@@ -158,7 +158,7 @@ describe('ShellTrainStopAdapter', { timeout: 60_000 }, () => {
   it('a stop cut short before the mark is written is asked for again', async () => {
     await writeFile(mark, markText('platform', 2));
     await writeFile(ack, markText('platform', 2));
-    expect(await adapter.read()).toEqual({ status: 'stopped', revision: 2 });
+    expect(await adapter.read()).toEqual({ status: 'stopped', revision: 2, atIso: AT });
 
     // The state after the crash: the answer is gone, the old mark is still there.
     await rm(ack);
@@ -243,7 +243,7 @@ describe('ShellTrainStopAdapter', { timeout: 60_000 }, () => {
 
     failNextRead(ack);
     expect(await adapter.read()).toEqual({ status: 'unreadable' });
-    expect(await adapter.read()).toEqual({ status: 'stopped', revision: 9 });
+    expect(await adapter.read()).toEqual({ status: 'stopped', revision: 9, atIso: AT });
   });
 
   it('a mark that changes during a read decides alone', async () => {
@@ -270,7 +270,7 @@ describe('ShellTrainStopAdapter', { timeout: 60_000 }, () => {
     await writeFile(mark, markText('platform', 5));
     await writeFile(ack, markText('platform', 5));
     await writeFile(join(dir, LOCK), 'held by somebody else');
-    expect(await adapter.read()).toEqual({ status: 'stopped', revision: 5 });
+    expect(await adapter.read()).toEqual({ status: 'stopped', revision: 5, atIso: AT });
     expect(await readFile(join(dir, LOCK), 'utf8')).toBe('held by somebody else');
     expect(new Set(await readdir(dir))).toEqual(new Set([MARK, ACK, LOCK]));
   });
