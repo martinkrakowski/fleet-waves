@@ -460,8 +460,9 @@ export function decideMergeDrop(
 
 /**
  * Retry works in two ways. A dropped entry is queued again as a fresh record
- * with the command's new entry id. An entry held for `forge-refused` is lifted
- * in place: it keeps its id, its run and its audit, and moves one revision on.
+ * with the command's new entry id and `enqueuedBy: 'operator'`. An entry held
+ * for `forge-refused` is lifted in place: it keeps its id, its `enqueuedBy`,
+ * its run and its audit, and moves one revision on.
  */
 export function decideMergeRetry(
   entries: readonly MergeQueueEntryRecord[],
@@ -546,7 +547,7 @@ export function decideMergeRetry(
       attempt: target.attempt + 1,
       notBeforeIso: null,
       enqueuedAtIso: retry.enqueuedAtIso,
-      enqueuedBy: 'cli',
+      enqueuedBy: 'operator',
       supersedes: null,
       runId: null,
       attemptId: null,
