@@ -6,11 +6,11 @@
  */
 
 import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
-import type { RefreshFromMainResult } from '../../ports/out/WorkspacePort.out-port.js';
+import type { RefreshFromMainResult, WorkspacePort } from '../../ports/out/WorkspacePort.out-port.js';
 import { resolveLaneRunBaseBranch } from '../../../domain/base-branch.js';
 import { BASE_REFRESH_REASON_CODE, decideBaseRefresh } from '../../../domain/base-refresh.js';
 import { inheritedLaneFolder, laneFolderFormOf, parseSeatTool } from '../../../domain/execution-records.js';
-import type { ActionJournalEntryRecord, AttemptRecord, CommandCompletionReceipt } from '../../../domain/execution-records.js';
+import type { ActionJournalEntryRecord, AttemptRecord, AttemptRunnerRecord, CommandCompletionReceipt, WorkOrderRecord } from '../../../domain/execution-records.js';
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import { buildLaneRunStepKey, head12Of, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
@@ -40,10 +40,18 @@ export interface AcceptPass {
 export type FailingFilesReader = (entries: readonly LaneRunJournalEntryRecord[]) => Promise<readonly string[] | null>;
 
 /** The round, seat and head of the accept key a pass holds. */
-interface AcceptKeyPlace {
+export interface AcceptKeyPlace {
   readonly round: number;
   readonly seatIndex: number;
   readonly head12: string;
+}
+
+/** The place of a step key with a head, or null when the key is no step key or has no head. */
+export function acceptPlaceOf(key: string): AcceptKeyPlace | null {
+  const parsed = parseLaneRunKey(key);
+  return parsed !== null && parsed.kind === 'step' && parsed.head12 !== null
+    ? { round: parsed.round, seatIndex: parsed.seatIndex, head12: parsed.head12 }
+    : null;
 }
 
 const WIRED = ['acceptanceBaseUpdate', 'failingTestsOnBase', 'profileRead', 'prepareBrief', 'workOrderRepo', 'executionJournal', 'isProxy', 'worktreeInspect'] as const;
@@ -52,6 +60,9 @@ const WIRED = ['acceptanceBaseUpdate', 'failingTestsOnBase', 'profileRead', 'pre
 const GATE_RUN_ROW = /^(?:\/g(\d+))?:(\d+)$/;
 
 type WiredDeps = AdvanceLaneRunDependencies & Required<Pick<AdvanceLaneRunDependencies, (typeof WIRED)[number]>>;
+
+/** The dependencies the replay itself needs: the brief preparation, plus the shared stores and readers. */
+export type MoveDeps = AdvanceLaneRunDependencies & Required<Pick<AdvanceLaneRunDependencies, 'prepareBrief'>>;
 
 function isWired(deps: AdvanceLaneRunDependencies): deps is WiredDeps {
   return WIRED.every((name) => deps[name] !== undefined) &&
@@ -76,15 +87,15 @@ export function laneDiffBaseOf(entries: readonly LaneRunJournalEntryRecord[], la
 
 /**
  * Decide and carry out the base update for a repeated accept key, or answer null: the accept then goes on as without
- * it. An update that an earlier pass began is finished first, also when a dependency is gone since.
+ * it. An update that an earlier pass began is finished first, also when a dependency is gone since, for every accept
+ * key: once the attempt is saved and listed, the key without a repeat finishes it too.
  */
 export async function acceptBaseUpdateOf(pass: AcceptPass, readFailingFiles: FailingFilesReader): Promise<AdvanceLaneRunResult | null> {
   const { ctx, record, gathered } = pass;
-  const parsed = parseLaneRunKey(pass.key);
-  if (parsed?.kind !== 'step' || parsed.head12 === null || parsed.retry === null || parsed.retry < 1) {
+  const place = acceptPlaceOf(pass.key);
+  if (place === null) {
     return null;
   }
-  const place: AcceptKeyPlace = { round: parsed.round, seatIndex: parsed.seatIndex, head12: parsed.head12 };
   const prior = gathered.attemptRecords.filter((attempt) => head12Of(attempt?.artifacts?.headCommit ?? null) === place.head12).at(-1) ?? null;
   if (prior === null) {
     return null;
@@ -92,6 +103,11 @@ export async function acceptBaseUpdateOf(pass: AcceptPass, readFailingFiles: Fai
   const listed = updateOf(gathered.attemptRecords, prior);
   if (listed !== null) {
     return finishUpdate(pass, place, listed);
+  }
+  // An update the run already lists is finished for every accept key; only a repeated key moves the branch on its own.
+  const parsed = parseLaneRunKey(pass.key);
+  if (parsed?.kind !== 'step' || parsed.retry === null || parsed.retry < 1) {
+    return null;
   }
   const { deps } = ctx;
   if (!isWired(deps)) {
@@ -118,7 +134,7 @@ export async function acceptBaseUpdateOf(pass: AcceptPass, readFailingFiles: Fai
   if (judgement === 'pending') {
     return { outcome: 'waiting', reason: 'gate-pending' };
   }
-  return judgement === 'unrelated' ? moveOntoMain(pass, deps, place, prior, receipt) : null;
+  return judgement === 'unrelated' ? moveOntoMain(pass, deps, place, prior, receipt, deps.acceptanceBaseUpdate) : null;
 }
 
 /**
@@ -190,7 +206,7 @@ async function keyOpenedAt({ ctx, record, key }: AcceptPass): Promise<string | n
 }
 
 /** Whether the worktree still holds the head of `prior`. Another head is an update that stopped before its attempt was saved. */
-async function branchOf(deps: WiredDeps, prior: AttemptRecord): Promise<'at-head' | 'moved' | 'unknown'> {
+export async function branchOf(deps: Required<Pick<AdvanceLaneRunDependencies, 'worktreeInspect'>>, prior: AttemptRecord): Promise<'at-head' | 'moved' | 'unknown'> {
   const recordedHost = conductedRunnerOf(prior);
   if (recordedHost === null) {
     return 'unknown';
@@ -209,14 +225,14 @@ async function branchOf(deps: WiredDeps, prior: AttemptRecord): Promise<'at-head
 }
 
 /** The attempt an update saved after `prior`: no session ran for it and its base is another one. Every fix round keeps the base. */
-function updateOf(attempts: readonly (AttemptRecord | null)[], prior: AttemptRecord): AttemptRecord | null {
+export function updateOf(attempts: readonly (AttemptRecord | null)[], prior: AttemptRecord): AttemptRecord | null {
   return attempts.find((attempt) =>
     attempt !== null && attempt.priorAttemptId === prior.id && attempt.baseCommit !== prior.baseCommit &&
     attempt.sessionId === null && attempt.artifacts !== null) ?? null;
 }
 
 /** Whether `prior` is an attempt an update can move at all. */
-function isMovable({ record, gathered }: AcceptPass, prior: AttemptRecord): boolean {
+export function isMovable({ record, gathered }: AcceptPass, prior: AttemptRecord): boolean {
   return gathered.facts.state === 'accepting' && gathered.latestAttempt?.id === prior.id &&
     resolveLaneRunBaseBranch(record) === 'main' && laneFolderFormOf(prior) === 'worktree' &&
     (parseSeatTool(prior.seatSelection?.tool) ?? 'opencode') !== 'agy';
@@ -246,11 +262,32 @@ async function judgePrior(
 }
 
 /** Whether the run has a push or a pull request, done or only begun: a rewritten branch could not be pushed any more. */
-function isPublished(entries: readonly LaneRunJournalEntryRecord[]): boolean {
+export function isPublished(entries: readonly LaneRunJournalEntryRecord[]): boolean {
   return entries.some((entry) => {
     const parsed = entry.key === null ? null : parseLaneRunKey(entry.key);
     return parsed?.kind === 'step' && (parsed.step === 'push' || parsed.step === 'open-pr');
   });
+}
+
+/** The work order and the clone of the host the attempt ran on; null when a part is missing. */
+export async function unitCloneOf(
+  deps: AdvanceLaneRunDependencies, record: LaneRunRecord, prior: AttemptRecord,
+): Promise<{
+  readonly workOrder: WorkOrderRecord;
+  readonly at: { readonly clonePath: string; readonly recordedHost: AttemptRunnerRecord; readonly expectedRepository: string };
+} | null> {
+  const workOrder = await deps.workOrderRepo?.findWorkOrderById(record.workOrderId) ?? null;
+  const recordedHost = conductedRunnerOf(prior);
+  const hostName = recordedHost?.hostName;
+  if (workOrder === null || recordedHost === null || typeof hostName !== 'string') {
+    return null;
+  }
+  const profile = await deps.profileRead?.readProjectProfile(workOrder.projectId) ?? null;
+  const clone = profile?.clones[hostName];
+  if (profile === null || clone === undefined) {
+    return null;
+  }
+  return { workOrder, at: { clonePath: clone.path, recordedHost, expectedRepository: profile.repository } };
 }
 
 /** `decideBaseRefresh` over the run's facts: `main` has moved, no failing file is owned, no update in this round yet. */
@@ -258,20 +295,12 @@ async function mayRefresh(
   deps: WiredDeps, record: LaneRunRecord, prior: AttemptRecord,
   entries: readonly LaneRunJournalEntryRecord[], failingFiles: readonly string[],
 ): Promise<boolean> {
-  const workOrder = await deps.workOrderRepo.findWorkOrderById(record.workOrderId);
-  const recordedHost = conductedRunnerOf(prior);
-  const hostName = recordedHost?.hostName;
-  if (workOrder === null || recordedHost === null || typeof hostName !== 'string') {
+  const unit = await unitCloneOf(deps, record, prior);
+  if (unit === null) {
     return false;
   }
-  const profile = await deps.profileRead.readProjectProfile(workOrder.projectId);
-  const clone = profile?.clones[hostName];
-  if (profile === null || clone === undefined) {
-    return false;
-  }
-  const tip = await deps.acceptanceBaseUpdate.resolveBaseTip!({
-    clonePath: clone.path, baseBranch: 'main', recordedHost, expectedRepository: profile.repository,
-  });
+  const { workOrder, at } = unit;
+  const tip = await deps.acceptanceBaseUpdate.resolveBaseTip!({ ...at, baseBranch: 'main' });
   return tip.outcome === 'resolved' && decideBaseRefresh({
     trigger: 'gate-failed',
     runId: record.runId,
@@ -287,8 +316,9 @@ async function mayRefresh(
 }
 
 /** Replay the commits onto `main`, freeze the brief for the new base and save the attempt of the new head. */
-async function moveOntoMain(
-  pass: AcceptPass, deps: WiredDeps, place: AcceptKeyPlace, prior: AttemptRecord, receipt: CommandCompletionReceipt,
+export async function moveOntoMain(
+  pass: AcceptPass, deps: MoveDeps, place: AcceptKeyPlace, prior: AttemptRecord, receipt: CommandCompletionReceipt,
+  port: Pick<WorkspacePort, 'refreshFromMain'>,
 ): Promise<AdvanceLaneRunResult | null> {
   const headCommit = prior.artifacts!.headCommit;
   const attemptId = 'attempt-' + deps.newUlid();
@@ -299,7 +329,7 @@ async function moveOntoMain(
   }
   let moved: RefreshFromMainResult;
   try {
-    moved = await deps.acceptanceBaseUpdate.refreshFromMain!({
+    moved = await port.refreshFromMain!({
       worktreePath: prior.worktreePath, oldBaseCommit: prior.baseCommit, headCommit, recordedHost: prior.runner ?? null,
     });
   } catch {
@@ -354,7 +384,7 @@ async function moveOntoMain(
 }
 
 /** The frozen brief of `prior` as the request for the attempt `attemptId`; null when it cannot be read or verified. */
-async function briefRequestOf(deps: WiredDeps, prior: AttemptRecord, attemptId: string): Promise<PrepareBriefPackageUseCaseRequest | null> {
+async function briefRequestOf(deps: MoveDeps, prior: AttemptRecord, attemptId: string): Promise<PrepareBriefPackageUseCaseRequest | null> {
   try {
     const read = await readFrozenBriefVerified(prior, deps.artifactPort, deps.computeDigest);
     return read.kind !== 'verified' ? null : briefRequestFromManifest({
@@ -368,7 +398,7 @@ async function briefRequestOf(deps: WiredDeps, prior: AttemptRecord, attemptId: 
 
 /** That brief frozen with the new base; null when it cannot be frozen. */
 async function freezeBrief(
-  deps: WiredDeps, prior: AttemptRecord, briefRequest: PrepareBriefPackageUseCaseRequest, baseCommit: string,
+  deps: MoveDeps, prior: AttemptRecord, briefRequest: PrepareBriefPackageUseCaseRequest, baseCommit: string,
 ): Promise<Pick<AttemptRecord, 'briefDigest' | 'briefPackagePath'> | null> {
   try {
     const runnerTool = parseSeatTool(prior.seatSelection?.tool);
@@ -388,7 +418,7 @@ async function freezeBrief(
  * in the key's round and seat, the run enters `collecting`, and only then the accept key closes. A stop after any of
  * them never leaves the new head in `accepting` without an open key, which leads back here.
  */
-async function finishUpdate(pass: AcceptPass, place: AcceptKeyPlace, update: AttemptRecord): Promise<AdvanceLaneRunResult> {
+export async function finishUpdate(pass: AcceptPass, place: AcceptKeyPlace, update: AttemptRecord): Promise<AdvanceLaneRunResult> {
   const { ctx, gathered, decision, request, key } = pass;
   const { state } = gathered.facts;
   if (state !== 'accepting' && state !== 'collecting') {
@@ -427,7 +457,7 @@ async function finishUpdate(pass: AcceptPass, place: AcceptKeyPlace, update: Att
 }
 
 /** Close the key as unknown: the bounded repeat of an unknown acceptance decides what follows. */
-async function closeUnknown({ ctx, decision, request, key }: AcceptPass): Promise<AdvanceLaneRunResult> {
+export async function closeUnknown({ ctx, decision, request, key }: AcceptPass): Promise<AdvanceLaneRunResult> {
   const refusal = await appendRunResult(ctx, request, key, 'ambiguous', 'acceptance-unknown');
   return refusal !== null
     ? refusedResult(refusal)
@@ -435,7 +465,7 @@ async function closeUnknown({ ctx, decision, request, key }: AcceptPass): Promis
 }
 
 /** The branch has moved and no attempt says so. The key closes first: a parked run with an open key would park again on every pass. */
-async function parkMoved(pass: AcceptPass): Promise<AdvanceLaneRunResult> {
+export async function parkMoved(pass: AcceptPass): Promise<AdvanceLaneRunResult> {
   const closed = await closeUnknown(pass);
   return closed.outcome === 'acted'
     ? performPark(pass.ctx, pass.record, 'ambiguous', 'accept', pass.gathered.facts.state, pass.request)
