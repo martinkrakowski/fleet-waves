@@ -347,13 +347,13 @@ describe('reads a red quality check by the shared rule: %s', () => {
       if (call.includes('/annotations')) {
         return ok([{ path: 'src/example.ts', start_line: answers.findingLine ?? OLD_LINE, end_line: answers.findingLine ?? OLD_LINE, message: 'a finding' }]);
       }
-      if (call.includes('/pulls/7/files')) {
+      if (call.includes('/pulls/12/files')) {
         return ok([{ filename: 'src/example.ts', patch: '@@ -1,2 +1,3 @@\n one\n+two\n three' }]);
       }
-      if (call.includes('/pulls/7')) {
+      if (call.includes('/pulls/12')) {
         return { exitCode: 0, stdout: `${answers.movedTo ?? H1}\n`, stderr: '' };
       }
-      return call.endsWith('/pulls') ? ok([{ number: 7, state: 'open', head: { sha: args[1]?.split('/')[4] } }]) : { exitCode: 1, stdout: '', stderr: '' };
+      return call.endsWith('/pulls') ? ok([{ number: 12, state: 'open', head: { sha: args[1]?.split('/')[4] } }]) : { exitCode: 1, stdout: '', stderr: '' };
     };
     const forgeEvidence = new ForgeEvidenceAdapter({ owner: 'owner-example', repo: 'repo-example', runGh });
     const inspect = new InspectHeadCiStateUseCase({ forgeEvidence });
@@ -417,14 +417,20 @@ describe('reads a red quality check by the shared rule: %s', () => {
   });
 
   it('asks for the details of the final head and this pull request with the CI rule, and only when CI failed', async () => {
+    const twoLinks = {
+      [`${REVIEWED}>${H2}`]: clean(H1),
+      [`${REVIEWED}>${H1}`]: clean(REVIEWED),
+      [`${H1}>${H2}`]: clean(H1),
+    };
     const ciCalls: string[] = [];
-    const failureCalls: Array<{ headSha: string; pullRequestNumber: number; attestation?: unknown }> = [];
-    const deps: ReturnType<typeof rig>['deps'] & { carryQuality: ReturnType<typeof carryQualityDeps> } = {
-      ...rig({ answers: ONE_LINK }).deps,
+    const failureCalls: Array<{ headSha: string; pullRequestNumber?: number; attestation?: unknown }> = [];
+    const r = rig({ answers: twoLinks });
+    const deps = {
+      ...r.deps,
       ciState: {
         async readHeadCiState(req: { headSha: string }) {
           ciCalls.push(req.headSha);
-          return { headSha: req.headSha, state: 'failed', reason: 'read' };
+          return { headSha: req.headSha, state: 'failed' as const, reason: 'read' as const };
         },
       },
       carryQuality: {
@@ -446,26 +452,61 @@ describe('reads a red quality check by the shared rule: %s', () => {
         attestAllowOldQualityFindings: true,
       },
     };
-    await gatherAdoptedPremergeCarry(deps, request());
-    expect(ciCalls).toEqual([H1]);
-    expect(failureCalls).toHaveLength(1);
-    expect(failureCalls[0]).toMatchObject({ headSha: H1, pullRequestNumber: 12, attestation: { mustPass: ['gate'] } });
+    await gatherAdoptedPremergeCarry(deps, request({ entry: entry({ headOid: H2 }) }));
+    expect(ciCalls).toEqual([H2]);
+    expect(failureCalls).toEqual([{ headSha: H2, pullRequestNumber: 12, attestation: { mustPass: ['gate'] } }]);
+
+    for (const ci of ['passed', 'pending', 'unknown', 'throw'] as const) {
+      const noDetails: Array<{ headSha: string; pullRequestNumber?: number; attestation?: unknown }> = [];
+      const nr = rig({
+        answers: twoLinks,
+        ci,
+      });
+      const noDeps = {
+        ...nr.deps,
+        carryQuality: {
+          ciFailureDetails: {
+            async readHeadCiFailureDetails(req: { headSha: string; pullRequestNumber?: number; attestation?: unknown }) {
+              noDetails.push(req);
+              return {
+                headSha: req.headSha,
+                failureClass: 'quality-only' as const,
+                qualityCheckRequired: false,
+                qualityOnChangedLines: 'none' as const,
+                mustPassPassed: true,
+                issues: [] as const,
+                failedChecks: [] as const,
+              };
+            },
+          },
+          readCiRule: async () => ({ mustPass: ['gate'] }),
+          attestAllowOldQualityFindings: true,
+        },
+      };
+      await gatherAdoptedPremergeCarry(noDeps, request({ entry: entry({ headOid: H2 }) }));
+      expect(noDetails).toEqual([]);
+    }
   });
 
   it('refuses a head that is not a clean update at once, also when the details cannot be read', async () => {
-    const r = rig({ answers: { [`${REVIEWED}>${H1}`]: clean(REVIEWED, { newHeadParents: [REVIEWED] }) } });
+    const r = rig({ answers: { [`${REVIEWED}>${H1}`]: clean(REVIEWED, { prChangedPaths: ['src/a.ts', 'src/b.ts'] }) }, ci: 'failed' });
+    let detailsRead = false;
     const deps = {
       ...r.deps,
       carryQuality: {
         ciFailureDetails: {
-          async readHeadCiFailureDetails() { throw new Error('details down'); },
+          async readHeadCiFailureDetails() {
+            detailsRead = true;
+            throw new Error('details down');
+          },
         },
         readCiRule: async () => ({ mustPass: ['gate'] }),
         attestAllowOldQualityFindings: true,
       },
     };
     const out = await gatherAdoptedPremergeCarry(deps, request());
+    expect(detailsRead).toBe(true);
     expect(out.fact.status).toBe('ineligible');
-    expect(out.reason).toBe('not-a-merge-commit');
+    expect(out.reason).toBe('lane-authored-change');
   });
 });

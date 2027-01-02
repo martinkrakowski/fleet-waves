@@ -262,6 +262,10 @@ export async function walkPremergeCarry(
     if (to === ciHead) {
       ci = await readCarryCi({ ...deps.carryQuality, ciState: deps.ciState }, ciHead, request.entry.pullRequest);
     }
+    let ciForLink: 'passed' | 'failed' | 'pending' | 'unknown' = 'passed';
+    if (to === ciHead) {
+      ciForLink = ci === 'quality-unreadable' ? 'unknown' : ci;
+    }
     links.push({
       attemptId: QUALIFIER_ATTEMPT_LABEL,
       reviewedHeadSha: from,
@@ -274,12 +278,15 @@ export async function walkPremergeCarry(
       prChangedPaths: evidence.prChangedPaths,
       laneChangedPaths: [...anchor.reviewedPaths],
       // CI is read at the final head only; an intermediate head's CI is never consulted.
-      ci: to === ciHead ? (ci === 'quality-unreadable' ? 'unknown' : ci) : 'passed',
+      ci: ciForLink,
       decidedAtIso: now,
     });
   }
   const verdict = qualifyBaseMergeCarryChain({ links }, deps.isProxy);
   if (!verdict.carry) {
+    if (ci === 'quality-unreadable' && verdict.reason === 'ci-not-ready') {
+      return refusal('ci-error', true);
+    }
     return refusal(verdict.reason, true);
   }
   return eligible(anchor, heads, 'base-merge-clean', now, deps.isProxy);

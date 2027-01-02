@@ -502,9 +502,9 @@ describe('reads a red quality check by the shared rule', () => {
           return {
             headSha: H1,
             failureClass: (details.failureClass ?? 'quality-only') as CiFailureClass,
-            qualityCheckRequired: details.qualityCheckRequired ?? false,
-            qualityOnChangedLines: details.qualityOnChangedLines ?? 'none',
-            mustPassPassed: details.mustPassPassed ?? true,
+            qualityCheckRequired: (details.qualityCheckRequired ?? false) as boolean,
+            qualityOnChangedLines: (details.qualityOnChangedLines ?? 'none') as HeadCiFailureDetails['qualityOnChangedLines'],
+            mustPassPassed: (details.mustPassPassed ?? true) as boolean,
             issues: [],
             failedChecks: [],
           };
@@ -526,9 +526,9 @@ describe('reads a red quality check by the shared rule', () => {
           return {
             headSha: H1,
             failureClass: (overrides.failureClass ?? 'quality-only') as CiFailureClass,
-            qualityCheckRequired: overrides.qualityCheckRequired ?? false,
-            qualityOnChangedLines: overrides.qualityOnChangedLines ?? 'none',
-            mustPassPassed: overrides.mustPassPassed ?? true,
+            qualityCheckRequired: (overrides.qualityCheckRequired ?? false) as boolean,
+            qualityOnChangedLines: (overrides.qualityOnChangedLines ?? 'none') as HeadCiFailureDetails['qualityOnChangedLines'],
+            mustPassPassed: (overrides.mustPassPassed ?? true) as boolean,
             issues: [],
             failedChecks: [],
           };
@@ -557,7 +557,10 @@ describe('reads a red quality check by the shared rule', () => {
 
   const runWithMock = async (carryQuality: ReturnType<typeof mockFailureDetails> | ReturnType<typeof mockFailureDetailsWithSetting> | ReturnType<typeof mockFailureDetailsError>) => {
     const r = rig({
-      answers: { [`${REVIEWED}>${H1}`]: clean(REVIEWED) },
+      answers: {
+        [`${REVIEWED}>${REVIEWED}`]: { ok: true, newHeadParents: [MAIN_PARENT], secondParentOnBase: null, mainRangeBaseSha: null, automaticMergeTreeSha: null, newHeadTreeSha: TREE, prChangedPaths: PATHS },
+        [`${REVIEWED}>${H1}`]: clean(REVIEWED),
+      },
       ci: 'failed',
       journal: [premergeResult(REVIEWED, 'premerge-success')],
     });
