@@ -1045,6 +1045,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     seatCatalog: seatCatalogForFreeSeats,
     attempts: attemptRepository,
     restMinutes: conductedSeats.restRefusedSeats === true ? conductedSeats.cooldownMinutes : 0,
+    restAccountLimited: conductedSeats.restAccountLimitedSeats,
     ...(seatHealth === undefined ? {} : { health: seatHealth }),
     nowIso: () => new Date().toISOString(),
   });
