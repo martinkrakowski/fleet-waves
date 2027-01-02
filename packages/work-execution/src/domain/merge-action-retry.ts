@@ -36,7 +36,7 @@ function allowsNextAttempt(record: LaneRunJournalEntryRecord): boolean {
  * True when a trial row closed an intent that a live pass had written. Only a live intent carries a `mintedId`, the id
  * of the forge action, and it is written before the call. So the action may have been sent, although the row says trial.
  */
-function mayHaveBeenSent(entries: readonly LaneRunJournalEntryRecord[], finalResult: LaneRunJournalEntryRecord): boolean {
+export function mayHaveBeenSent(entries: readonly LaneRunJournalEntryRecord[], finalResult: LaneRunJournalEntryRecord): boolean {
   return finalResult.outcome === 'dry-run' && entries[0].mintedId !== null;
 }
 
@@ -58,7 +58,11 @@ function finalResultOf(
   return null;
 }
 
-function isValidSequence(entries: readonly LaneRunJournalEntryRecord[]): boolean {
+/**
+ * True when the entries of one merge key follow the rules of the journal: one intent first, then results, and nothing
+ * after a final one. The store reads each entry on its own, so a damaged file can hold another sequence.
+ */
+export function isValidMergeKeySequence(entries: readonly LaneRunJournalEntryRecord[]): boolean {
   if (entries.length === 0) return true;
   if (entries[0].kind !== 'intent') return false;
   let settled = false;
@@ -103,7 +107,7 @@ export function planMergeActionAttempt(
     if (seenEmpty) {
       return { kind: 'unreadable' };
     }
-    if (!isValidSequence(entries)) {
+    if (!isValidMergeKeySequence(entries)) {
       return { kind: 'unreadable' };
     }
     lastNonEmpty = index;
