@@ -43,7 +43,7 @@ function harness(answers: Record<string, unknown> = {}) {
     forge: { outcome: 'executed', headSha: HEAD }, read: forgeRead(), mark: { outcome: 'marked', entry: MARKED },
     release: { outcome: 'marked', entry: RELEASED }, identity: true, now: at(0), ...answers,
   };
-  const events: string[] = [], writes: MergeForgeActionRequest[] = [], grants: unknown[] = [], released: unknown[] = [];
+  const events: string[] = [], writes: MergeForgeActionRequest[] = [], grants: unknown[] = [], kinds: unknown[] = [], released: unknown[] = [];
   const after: { mark?: () => void; intent?: () => void } = {};
   const journal = new LaneRunJournalAdapter();
   let ids = 0;
@@ -64,7 +64,7 @@ function harness(answers: Record<string, unknown> = {}) {
       listForKey: async (key: string) => { events.push('list'); return typeof a.list === 'function' ? a.list(key) : journal.listForKey(key); },
       listForRun: async () => [],
     },
-    halt: { read: port('halt') }, readCutoverRecord: port('record'), shellStop: { read: port('stop') }, identityConfigured: () => now('identity'),
+    halt: { read: port('halt') }, readCutoverRecord: port('record'), shellStop: { read: port('stop') }, identityConfigured: (kind: Kind) => { kinds.push(kind); return now('identity'); },
     markMerging: async () => { const answer = await port('mark')(); after.mark?.(); return answer; },
     releaseMerging: async (entry: unknown) => { released.push(entry); return port('release')(); },
     mintId, nowIso: () => now('now'),
@@ -81,7 +81,7 @@ function harness(answers: Record<string, unknown> = {}) {
     for (const row of pairOf(key, minutes, outcome, reasonCode, sent, mintId)) expect(await journal.append(row)).toMatchObject({ outcome: 'appended' });
   };
   const rows = async (key: string) => (await journal.listForKey(key)).map((row) => row.outcome === null ? row.kind : [row.outcome, row.reasonCode]);
-  return { a, after, deps, events, grants, released, rows, run, seed, writes };
+  return { a, after, deps, events, grants, journal, kinds, released, rows, run, seed, writes };
 }
 /** One intent, and its result when an outcome is given. */
 function pairOf(key: string, minutes: number, outcome: LaneRunJournalEntryRecord['outcome'], reasonCode: string | null, sent: boolean, mintId: () => string): LaneRunJournalEntryRecord[] {
@@ -95,6 +95,8 @@ function answer(decision: MergePassEntryReport['decision'], reasonCode: string, 
   return { kind: 'report', report: { entryId: ENTRY.entryId, head12: HEAD.slice(0, 12), decision, reasonCode, journalKey }, followUp, entry };
 }
 
+const INVALID = { kind: 'report', report: { entryId: '', head12: '', decision: 'no-action', reasonCode: 'invalid-request', journalKey: null }, followUp: 'none', entry: null };
+
 describe('queue live actions', () => {
   it('acts once with the exact head and the grant', async () => {
     const h = harness();
@@ -105,6 +107,7 @@ describe('queue live actions', () => {
     const shared = { repository: REPOSITORY, pullRequestNumber: 42, expectedHeadSha: HEAD, deadlineIso: at(60) };
     expect(h.grants).toEqual([{ ...shared, kind: 'attempt-less', forgeKind: 'merge-pr', projectId: 'example', settingRevision: 'rev-1' }]);
     expect(h.writes).toEqual([{ ...shared, kind: 'merge-pr', actionId: expect.any(String), branchName: 'feature/one' }]);
+    expect((await h.journal.listForKey(KEY)).map((row) => row.grantId)).toEqual([null, 'grant-1']);
     expect(await h.run()).toEqual(answer('no-action', 'already-settled'));
     expect(h.writes).toHaveLength(1);
   });
@@ -248,11 +251,10 @@ describe('queue live actions', () => {
 
   it('refuses ports it cannot read', async () => {
     const h = harness();
-    const refused = { kind: 'report', report: { entryId: '', head12: '', decision: 'no-action', reasonCode: 'invalid-request', journalKey: null }, followUp: 'none', entry: ENTRY };
-    expect(await h.run({}, new Proxy(h.deps, {}))).toEqual(refused);
+    expect(await h.run({}, new Proxy(h.deps, {}))).toEqual(INVALID);
     for (const [name, port] of Object.entries(h.deps)) {
-      expect(await h.run({}, { ...h.deps, [name]: new Proxy(port as object, {}) }), name).toEqual(refused);
-      expect(await h.run({}, { ...h.deps, [name]: {} }), name).toEqual(refused);
+      expect(await h.run({}, { ...h.deps, [name]: new Proxy(port as object, {}) }), name).toEqual(INVALID);
+      expect(await h.run({}, { ...h.deps, [name]: {} }), name).toEqual(INVALID);
     }
     expect(h.events).toEqual([]);
   });
@@ -291,6 +293,20 @@ describe('queue live actions', () => {
       expect(await h.run()).toEqual(answer('no-action', 'merge-identity-missing'));
       expect(h.events).toEqual(['record', 'stop', 'halt']);
     }
+  });
+
+  it('asks for the identity of the decided kind of action', async () => {
+    for (const kind of ['merge-pr', 'update-branch', 'post-status'] as const) {
+      const h = harness();
+      expect(await h.run({ decision: actionOf(kind) })).toMatchObject({ report: { decision: 'recorded', reasonCode: kind } });
+      expect(h.kinds).toEqual([kind]);
+    }
+  });
+
+  it('refuses a live decision that carries a shadow reason', async () => {
+    const h = harness();
+    expect(await h.run({ decision: { shadowReason: 'would-merge' } })).toEqual(INVALID);
+    expect(h.events).toEqual([]);
   });
 
   it('does nothing while halted', async () => {
