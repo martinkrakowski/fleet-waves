@@ -53,13 +53,19 @@ export const CONFLICT_NEEDLES: readonly string[] = [
 ];
 
 /**
+ * A text in double quotes on one line: the name of a check, a rule or a branch, or a request address. Such a name is
+ * free text and can hold any of the words above; the message of `gh` or the forge stands around it.
+ */
+const QUOTED_NAME = /"[^"\n]*"/g;
+
+/**
  * Classify a failed `gh` run by its whole output (plan AM4b). A call that did not
  * reach the forge, and a limit, win over permission, permission over protection, protection over conflict. HTTP
  * 403 alone is none of them; anything unrecognised is `other`, which means not
- * known and is never an approval.
+ * known and is never an approval. Quoted names are left out.
  */
 export function classifyGhRefusal(stderr: string, stdout: string): ForgeRefusalKind {
-  const text = (stderr + '\n' + stdout).toLowerCase();
+  const text = (stderr + '\n' + stdout).replace(QUOTED_NAME, '""').toLowerCase();
   if ([...UNREACHED_NEEDLES, ...LIMIT_NEEDLES].some((needle) => text.includes(needle))) {
     return 'other';
   }

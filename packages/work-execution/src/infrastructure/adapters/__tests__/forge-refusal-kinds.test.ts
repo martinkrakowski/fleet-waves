@@ -97,11 +97,45 @@ describe('classifyGhRefusal', () => {
       'merge conflict state is not available (https://api.github.com/graphql)',
       'conflict',
     ],
+    [
+      'fatal: unable to access \'https://github.com/o/r.git/\': Could not resolve host: github.com; permission denied',
+      'permission denied',
+      'permission',
+    ],
+    [
+      'Get "https://api.github.com/user": net/http: TLS handshake timeout: bad credentials',
+      'bad credentials',
+      'permission',
+    ],
+    ['dial tcp: lookup api.github.com: no such host: permission denied', 'permission denied', 'permission'],
+    ['ssh: connect: Network is unreachable: permission denied', 'permission denied', 'permission'],
+    ['gh: branch protection could not be read (HTTP 500)', 'gh: branch protection could not be read', 'protection'],
+    ['HTTP 504: merge conflict state is not available', 'merge conflict state is not available', 'conflict'],
   ] as const)('knows nothing from a call that the forge did not answer: %j', (stderr, withoutUnreached, maskedKind) => {
     expect(classifyGhRefusal(stderr, '')).toBe('other');
     expect(classifyGhRefusal('', stderr)).toBe('other');
     // The same kind-bearing text is named when the call did reach the forge.
     expect(classifyGhRefusal(withoutUnreached, '')).toBe(maskedKind);
+  });
+
+  it.each([
+    'error connecting to the test database', 'dial tcp', 'connect: retry', 'could not resolve host', 'tls handshake timeout',
+    'HTTP 500', 'http 502', 'http 503 probe', 'HTTP 504', 'rate limit', 'abuse detection', 'http 429', 'permission denied', 'gh auth login',
+  ])('keeps the kind of a refusal that names a check %j', (name) => {
+    for (const refusal of [
+      `GraphQL: Required status check "${name}" is expected. (mergePullRequest)`,
+      `GraphQL: Repository rule violations found\n\n- Required status checks "lint" and "${name}" are expected.`,
+    ]) {
+      expect(classifyGhRefusal(refusal, '')).toBe('protection');
+      expect(classifyGhRefusal('', refusal)).toBe('protection');
+    }
+    // A name alone says nothing, whatever it is.
+    expect(classifyGhRefusal(`GraphQL: "${name}" and "merge conflict" and "protected branch"`, '')).toBe('other');
+  });
+
+  it('a quote that does not end on its line hides nothing behind it', () => {
+    expect(classifyGhRefusal('warning: odd " sign\nHTTP 403: Must have admin rights to Repository.\n"', '')).toBe('permission');
+    expect(classifyGhRefusal('warning: odd " sign\nX Pull request org/repo#1 is not mergeable: the merge commit cannot be cleanly created.\n"', '')).toBe('conflict');
   });
 
   it.each(FIXTURES)('classifies stderr %j as %s', (stderr, kind) => {
