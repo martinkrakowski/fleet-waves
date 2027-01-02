@@ -36,6 +36,7 @@ import {
   MAX_RUN_ATTEMPT_IDS,
   decideStoredReviewOutcome,
   readBoundedDenseArray,
+  signOffPassesOldQualityFindings,
   snapshotPlainDataRecord,
   type PullRequestRef,
   type StoredReviewRun,
@@ -530,10 +531,8 @@ async function hasOldQualityFindingsOnly(
   pullRequestNumber: number | undefined,
   attestation: AttestationCi,
 ): Promise<boolean> {
-  if (
-    resolveConductorPolicy(runtime.installation?.policy).attestAllowOldQualityFindings !== true ||
-    pullRequestNumber === undefined
-  ) {
+  const setting = resolveConductorPolicy(runtime.installation?.policy).attestAllowOldQualityFindings;
+  if (setting !== true || pullRequestNumber === undefined) {
     return false;
   }
   const ciFailureDetails = runtime.conductor.ciFailureDetails;
@@ -548,14 +547,7 @@ async function hasOldQualityFindingsOnly(
       ),
     ),
   );
-  return (
-    details !== null &&
-    fieldOf(details, 'headSha') === headSha &&
-    fieldOf(details, 'failureClass') === 'quality-only' &&
-    fieldOf(details, 'qualityOnChangedLines') === 'none' &&
-    fieldOf(details, 'qualityCheckRequired') === false &&
-    fieldOf(details, 'mustPassPassed') === true
-  );
+  return details !== null && signOffPassesOldQualityFindings(setting, details, headSha);
 }
 
 /**

@@ -184,4 +184,33 @@ describe('evaluateCutoverStreak', () => {
     expect(evaluateCutoverStreak([newest], at(CUTOVER_STREAK_MAX_NEWEST_AGE_DAYS))).toEqual(certified('2026-10-03', '2026-10-03', 1, 20, 4));
     expect(evaluateCutoverStreak([newest], at(CUTOVER_STREAK_MAX_NEWEST_AGE_DAYS + 1))).toEqual(refused('newest-day-stale'));
   });
+
+  it('refuses a count of the newest day that is no whole number from zero', () => {
+    const base = day({ day: '2026-10-03', countedRuns: 20, countedTier2: 4 });
+    expect(evaluateCutoverStreak([base], clock(NOW))).toEqual(certified('2026-10-03', '2026-10-03', 1, 20, 4));
+    const fields = ['s4AgreeingHeads', 's6Tier1Runs', 's6Tier2Runs'] as const;
+    const badValues: readonly unknown[] = [Number.NaN, undefined, Number.POSITIVE_INFINITY, -1, 30.5];
+    for (const field of fields) {
+      for (const value of badValues) {
+        const bad = { ...base, [field]: value } as unknown as CutoverStreakDay;
+        expect(evaluateCutoverStreak([bad], clock(NOW)), `${field}=${String(value)}`).toEqual(refused('invalid-days'));
+      }
+    }
+  });
+
+  it('accepts a version key of 64 hex digits', () => {
+    const versionKey = 'a'.repeat(64);
+    const result = evaluateCutoverStreak(
+      [day({ day: '2026-10-03', versionKey, countedRuns: 20, countedTier2: 4 })],
+      clock(NOW),
+    );
+    expect(result).toEqual({ ...certified('2026-10-03', '2026-10-03', 1, 20, 4), versionKey });
+  });
+
+  it('refuses a version key that is a list of one key', () => {
+    const base = day({ day: '2026-10-03', countedRuns: 20, countedTier2: 4 });
+    expect(evaluateCutoverStreak([base], clock(NOW))).toEqual(certified('2026-10-03', '2026-10-03', 1, 20, 4));
+    const bad = { ...base, versionKey: [VERSION] } as unknown as CutoverStreakDay;
+    expect(evaluateCutoverStreak([bad], clock(NOW)), `versionKey=[${VERSION}]`).toEqual(refused('invalid-days'));
+  });
 });

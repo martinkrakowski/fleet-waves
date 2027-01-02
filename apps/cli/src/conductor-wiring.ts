@@ -34,6 +34,7 @@ import {
   sha256HexDigest,
   GitMirrorReceiptCarryEvidenceAdapter,
   mergeQueueRepositoryDigest,
+  type AdvanceLaneRunDependencies,
   type AttemptRepositoryAdapter,
   type ConductorDriverLeaseAdapter,
   type ConductorHaltAdapter,
@@ -611,7 +612,13 @@ export function slowSuitesInCiOf(policy: { readonly slowSuites: 'local' | 'ci' }
 
 export function buildLiveConductorDriver(
   runtime: FleetCliRuntime,
-  options: { readonly maxActiveRuns: number; readonly passConcurrency?: number; readonly stateDir?: string },
+  options: {
+    readonly maxActiveRuns: number;
+    readonly passConcurrency?: number;
+    readonly stateDir?: string;
+    /** The checks a moved head must have passed beside a red quality check; absent → such a head only waits. */
+    readonly readCiRule?: AdvanceLaneRunDependencies['readCiRule'];
+  },
 ): ConductorDriver {
   const policy = resolveConductorPolicy(runtime.installation?.policy);
   const execution = runtime.execution;
@@ -769,6 +776,8 @@ export function buildLiveConductorDriver(
     ...(conductor.ciFailureDetails === undefined
       ? {}
       : { ciFailureDetails: instrumentPort(conductor.ciFailureDetails, passRecorder, { '*': 'pr-ops' }) }),
+    attestAllowOldQualityFindings: policy.attestAllowOldQualityFindings,
+    ...(options.readCiRule === undefined ? {} : { readCiRule: options.readCiRule }),
     ciFixRounds: policy.ciFixRounds,
     // The brief of a CI-fix round names the merged tree its checks ran on; off unless the operator host sets
     // `FLEET_CI_FIX_MERGED_TREE=1`.

@@ -115,7 +115,7 @@ import {
 } from './conductor-orchestrator.js';
 import { createShadowPullObserver, type ShadowPullObserver } from './shadow-pull-observer.js';
 import { openChangeWakeReader, resolveWakeConfig, type ChangeWakeReader } from './conductor-wake.js';
-import { premergeCommand } from './conductor-premerge-attest.js';
+import { attestationCiRule, premergeCommand } from './conductor-premerge-attest.js';
 import { landCommand } from './conductor-land.js';
 import {
   ownDataValue,
@@ -1058,7 +1058,16 @@ function buildDriverOf(
 ): ConductorDriver {
   return options.buildDriver !== undefined
     ? options.buildDriver(runtime, 'live', { maxActiveRuns })
-    : buildLiveConductorDriver(runtime, { maxActiveRuns, stateDir: options.stateDir });
+    : liveDriverOf(runtime, { maxActiveRuns }, options.stateDir);
+}
+
+/** The live driver, with the CI rule of the owner attestation for a pull request head that moved. */
+function liveDriverOf(
+  runtime: FleetCliRuntime,
+  options: { readonly maxActiveRuns: number; readonly passConcurrency?: number },
+  stateDir: string | undefined,
+): ConductorDriver {
+  return buildLiveConductorDriver(runtime, { ...options, stateDir, readCiRule: () => attestationCiRule(runtime) });
 }
 
 /** The clock override, or the system clock. */
@@ -1485,7 +1494,7 @@ async function runCommand(
     const driver =
       options.buildDriver !== undefined
         ? options.buildDriver(runtime, 'live', driverOptionsOf(flags))
-        : buildLiveConductorDriver(runtime, { ...driverOptionsOf(flags), stateDir: options.stateDir });
+        : liveDriverOf(runtime, driverOptionsOf(flags), options.stateDir);
     if (driver.policy.enabled !== true) {
       io.stdout(`${JSON.stringify({ outcome: 'refused', reason: 'conductor-disabled' })}\n`);
       await recordPassOutcome(io, driver.passOutcomes, passOutcomeOf(runtime, () => nowIsoOf(options), 'failed', 'conductor-disabled'));
