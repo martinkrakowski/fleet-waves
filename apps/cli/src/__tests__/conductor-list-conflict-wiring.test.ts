@@ -65,8 +65,10 @@ function listConflictUpdateFor(value: string | undefined): unknown {
 describe('live conductor FLEET_LIST_CONFLICT_UPDATE wiring', () => {
   it('passes the update of a list conflict for the exact value 1', () => {
     const passed = listConflictUpdateFor('1');
-    expect(passed).toHaveProperty('readMainConflict');
-    expect(passed).toHaveProperty('refreshFromMain');
+    expect(passed).toMatchObject({
+      readMainConflict: expect.any(Function),
+      refreshFromMain: expect.any(Function),
+    });
   });
 
   it('passes nothing when the switch is absent or has another value', () => {
