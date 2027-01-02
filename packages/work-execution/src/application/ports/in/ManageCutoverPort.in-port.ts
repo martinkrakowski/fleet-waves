@@ -6,6 +6,7 @@
  * window. `execute` accepts `unknown` and never throws; ids and codes only.
  */
 import type { CutoverRecord, CutoverState } from '../../../domain/cutover-records.js';
+import type { UnsettledMerge } from '../../../domain/unsettled-merges.js';
 
 export interface ManageCutoverStatusRequest {
   readonly move: 'status';
@@ -68,6 +69,10 @@ export interface ManageCutoverStatusResult {
   readonly daemonPause: 'paused' | 'clear';
   readonly trainPause: 'paused' | 'clear';
   readonly withinRollbackWindow: boolean | null;
+  /** Each live merge whose result the forge has not settled, in order; absent when no reader is bound. */
+  readonly unsettledMerges?: readonly UnsettledMerge[];
+  /** `unreadable` when the live merges could not be read in time, never an empty list. */
+  readonly unsettledMergesRead?: 'ok' | 'unreadable';
 }
 
 export interface ManageCutoverRollbackCompleted {
@@ -149,7 +154,8 @@ export type ManageCutoverRefusalReason =
   | 'shell-stop-mixed'
   | 'shell-stop-not-bound'
   | 'platform-merges'
-  | 'kill-all-pause-set';
+  | 'kill-all-pause-set'
+  | 'merge-result-unknown';
 
 export type ManageCutoverUnknownReason =
   | 'deadline-exceeded'
@@ -173,7 +179,8 @@ export type ManageCutoverUnknownReason =
   | 'merge-queue-write-failed'
   | 'shell-stop-write-failed'
   | 'shell-stop-unreadable'
-  | 'platform-state-unreadable';
+  | 'platform-state-unreadable'
+  | 'merge-results-unreadable';
 
 export type ManageCutoverResult =
   | ManageCutoverStatusResult
@@ -184,7 +191,7 @@ export type ManageCutoverResult =
   | {
       readonly outcome: 'refused';
       readonly reason: ManageCutoverRefusalReason;
-      /** The shadow criterion codes a refusal names; ids and codes only. */
+      /** The shadow criterion codes or `pull-<n>` texts a refusal names; ids and codes only. */
       readonly failed?: readonly string[];
     }
   | { readonly outcome: 'unknown'; readonly reason: ManageCutoverUnknownReason };
