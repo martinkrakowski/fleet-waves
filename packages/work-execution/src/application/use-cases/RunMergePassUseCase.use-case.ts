@@ -5,8 +5,10 @@
  * repository, gathers every live entry's facts through the read-only ports,
  * runs the pure decider once per entry, and journals one keyed intent and one
  * keyed `dry-run` result per acted entry under the `merge/` key family. It
- * never writes to the forge, never writes the queue, and never performs a
- * live action: a live policy decision is reported `live-deferred` for DT9b.
+ * never writes to the forge or the queue itself; with `liveActions` bound and
+ * a live policy it performs one live action through `executeQueueLiveAction`.
+ * Without that dependency, without a queue writer, or under a shadow policy a
+ * live policy decision stays `live-deferred`.
  * A shadow pass does not forge-read a live entry whose current head already
  * has a journaled `would-already-merged` dry-run, nor one whose head has a
  * journaled `would-supersede` dry-run once that pull request has a
@@ -59,6 +61,7 @@ import type {
 } from '../ports/out/MergeVetoStatePort.out-port.js';
 import type { MergeVetoStateFields } from '../ports/out/MergeVetoPort.out-port.js';
 import type { MergeQueueVetoRecord } from '../../domain/merge-queue-records.js';
+import { decideAfterForgeAction } from '../../domain/merge-queue-decider.js';
 import { buildVetoEntry, buildExternallyMergedEntry } from '../../domain/merge-pass-transitions.js';
 import {
   buildDroppedEntry,
@@ -88,8 +91,11 @@ import {
 } from '../../domain/lane-run-journal.js';
 import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
 import type { ForgeRulesetReadPort } from '../ports/out/ForgeRulesetReadPort.out-port.js';
+import { readAdoptionVerdict, type AdoptionsGuard } from './EnqueueMergeUseCase.use-case.js';
 import { gatherAdoptedPremergeCarry, type AdoptedCarryDependencies } from './merge-pass/premerge-carry-facts.js';
-import { readLastMergeIntentAt } from './merge-pass/merging-state.js';
+import { hasOrdinaryOrigin } from './merge-pass/queue-lineage.js';
+import { executeQueueLiveAction, type QueueLiveActionDependencies } from './merge-pass/queue-live-actions.js';
+import { markEntryMerging, readLastMergeIntentAt, releaseEntryMerging } from './merge-pass/merging-state.js';
 
 export interface RunMergePassDependencies {
   readonly queue: Pick<MergeQueueRepositoryPort, 'listMergeEntries'>;
@@ -132,6 +138,14 @@ export interface RunMergePassDependencies {
    * and an adopted entry's update row behaves as before.
    */
   readonly forgeRulesetRead?: Pick<ForgeRulesetReadPort, 'readBranchUpToDateRequired'>;
+  /**
+   * Live action dependencies. Absent, or under a shadow policy, a live action
+   * stays deferred; `adoptions` is required so that a binding cannot forget it.
+   */
+  readonly liveActions?: Omit<
+    QueueLiveActionDependencies,
+    'nowIso' | 'halt' | 'killallHalt' | 'killallTrainPause' | 'markMerging' | 'releaseMerging'
+  > & { readonly adoptions: AdoptionsGuard };
 }
 
 /** Inputs are size-bounded: a larger queue or id is refused or truncated, never read whole. */
@@ -512,6 +526,12 @@ export class RunMergePassUseCase implements RunMergePassPort {
   private readonly adoptedCarryReasons = new Map<string, string>();
   /** F223B6: the entries this pass found adopted; only these may take the would-park hook. */
   private readonly adoptedEntryIds = new Set<string>();
+  /** Entries whose stored adoption could not be read in this pass. */
+  private readonly unreadAdoptionIds = new Set<string>();
+  /** The whole queue list read in this pass, under every name of the repository. */
+  private queueRecords: readonly MergeQueueEntryRecord[] = [];
+  /** Whether this pass may take a merging mark; one merge at a time per base. */
+  private mergeOpen = true;
   /** F223B7: the ruleset answer per base branch this pass. */
   private readonly rulesetByBase = new Map<string, boolean | 'unknown'>();
 
@@ -521,6 +541,9 @@ export class RunMergePassUseCase implements RunMergePassPort {
     // The pass never throws on runtime input: any escape is a typed refusal.
     this.adoptedCarryReasons.clear();
     this.adoptedEntryIds.clear();
+    this.unreadAdoptionIds.clear();
+    this.queueRecords = [];
+    this.mergeOpen = true;
     this.rulesetByBase.clear();
     try {
       const scoped = scopeJournalForPass(this.deps.journal, this.deps.isProxy);
@@ -564,6 +587,7 @@ export class RunMergePassUseCase implements RunMergePassPort {
     if (!Array.isArray(records) || records.length > MAX_QUEUE_RECORDS) {
       return { outcome: 'refused', reasonCode: 'queue-unreadable', entries };
     }
+    this.queueRecords = records;
 
     // Every record of this repository, any state: the journal-derived update
     // count reads them all, the live order filters to live entries.
@@ -602,6 +626,15 @@ export class RunMergePassUseCase implements RunMergePassPort {
       return { outcome: 'budget-exhausted', reasonCode: null, entries };
     }
 
+    // The whole list, not `ordered`: a merging entry stored under another
+    // spelling of the repository still holds this base's one merge slot. Only
+    // an entry of the same base holds it: one merge at a time per base, so a
+    // merging entry of another base never holds this one back. A row that
+    // cannot be read, its base included, is left out here; `hasOrdinaryOrigin`
+    // then defers every live action of the pass.
+    this.mergeOpen = !orderMergeQueue(this.queueRecords, undefined, request.baseBranch).some(
+      (record) => record.state === 'merging',
+    );
     for (const entry of live) {
       if (!callAllowed(this.deps.nowIso(), request.deadlineIso)) {
         return { outcome: 'budget-exhausted', reasonCode: null, entries };
@@ -1102,7 +1135,7 @@ export class RunMergePassUseCase implements RunMergePassPort {
     return this.report(entry, 'no-action', 'retro-incomplete', null);
   }
 
-  /** The `act` decision: two-way actions this lane never performs, live deferral, or a shadow journal row. */
+  /** The `act` decision: two-way actions this lane never performs, one live action, or a shadow journal row. */
   private async actOnActDecision(
     request: RunMergePassRequest,
     entry: MergeQueueEntryRecord,
@@ -1118,8 +1151,68 @@ export class RunMergePassUseCase implements RunMergePassPort {
       return this.report(entry, 'no-action', 'veto', null);
     }
     if (decision.execution === 'live') {
-      // Do not call the forge: DT9b performs the action with a grant.
-      return this.report(entry, 'live-deferred', decision.action, null);
+      const liveActions = this.deps.liveActions;
+      const queueWriter = this.deps.queueWriter;
+      if (liveActions === undefined || queueWriter === undefined || request.policy.shadow !== false) {
+        return this.report(entry, 'live-deferred', decision.action, null);
+      }
+      // The stored adoption is asked for every live decision, with or without a
+      // run, whatever `landAdoption` says: the setting decides whether new
+      // adoptions are made, not whether a stored one counts.
+      const verdict = await readAdoptionVerdict(entry, liveActions.adoptions);
+      if (verdict !== 'clear') {
+        return this.report(entry, 'live-deferred', verdict, null);
+      }
+      if (this.adoptedEntryIds.has(entry.entryId) || this.unreadAdoptionIds.has(entry.entryId)) {
+        return this.report(entry, 'live-deferred', decision.action, null);
+      }
+      // The way out of an adopted or unknown origin is an explicit merge drop,
+      // then merge retry or merge enqueue; the reason names that way out.
+      if (!hasOrdinaryOrigin(entry, this.queueRecords, this.deps.nowIso())) {
+        return this.report(entry, 'live-deferred', 'needs-operator-entry', null);
+      }
+      if (decision.action === 'merge-pr' && !this.mergeOpen) {
+        return this.report(entry, 'no-action', 'merge-waits', null);
+      }
+      const answer = await executeQueueLiveAction(
+        {
+          ...liveActions,
+          nowIso: this.deps.nowIso,
+          halt: this.deps.halt,
+          killallHalt: this.deps.killallHalt,
+          killallTrainPause: this.deps.killallTrainPause,
+          markMerging: (candidate) =>
+            markEntryMerging({ queueWriter }, candidate, request.deadlineIso).then((result) => {
+              if (result.outcome === 'marked') {
+                this.mergeOpen = false;
+              }
+              return result;
+            }),
+          releaseMerging: (candidate) => releaseEntryMerging({ queueWriter }, candidate, request.deadlineIso),
+        },
+        { request, entry, decision },
+        this.deps.isProxy,
+      );
+      if (answer.kind === 'budget-exhausted') {
+        throw new MergePassBudgetExhausted();
+      }
+      // Without an entry the action could not read its input: nothing was asked
+      // or written and there is no journal row, so the entry of the pass is held.
+      const followUp = answer.entry === null ? 'hold' : answer.followUp;
+      if (followUp === 'none') {
+        return answer.report;
+      }
+      // The answer's entry has the newer revision after the mark was taken back.
+      const current = answer.entry ?? entry;
+      const after = decideAfterForgeAction(current, followUp, this.deps.nowIso());
+      const written =
+        after.kind === 'park'
+          ? await this.recordPark(request, current, after)
+          : await this.recordDrop(request, current, after);
+      if (written.decision === 'recorded' && answer.report.journalKey !== null) {
+        return { ...written, journalKey: answer.report.journalKey };
+      }
+      return written;
     }
     return this.journalShadowAct(request, entry, decision);
   }
@@ -1402,8 +1495,13 @@ export class RunMergePassUseCase implements RunMergePassPort {
   ): Promise<Pick<MergeStepFacts, 'premergeCarry' | 'branchUpToDateRequired' | 'carryReason' | 'carryWaitingSinceIso' | 'adopted'>> {
     this.adoptedCarryReasons.delete(entry.entryId);
     this.adoptedEntryIds.delete(entry.entryId);
+    this.unreadAdoptionIds.delete(entry.entryId);
     const mode = request.policy.landAdoption;
-    if (this.deps.adoptedCarry === undefined || entry.runId !== null || (mode !== 'shadow' && mode !== 'live')) {
+    if (entry.runId !== null || (mode !== 'shadow' && mode !== 'live')) {
+      return { premergeCarry: { status: 'unknown' } };
+    }
+    if (this.deps.adoptedCarry === undefined) {
+      this.unreadAdoptionIds.add(entry.entryId);
       return { premergeCarry: { status: 'unknown' } };
     }
     this.ensureBudget(request); // D-DT9: guard before the evidence reads
@@ -1421,6 +1519,9 @@ export class RunMergePassUseCase implements RunMergePassPort {
       this.adoptedCarryReasons.set(entry.entryId, gathered.reason);
     }
     if (!gathered.adopted) {
+      if (!gathered.adoptionMissing) {
+        this.unreadAdoptionIds.add(entry.entryId);
+      }
       return { premergeCarry: gathered.fact };
     }
     this.adoptedEntryIds.add(entry.entryId);
