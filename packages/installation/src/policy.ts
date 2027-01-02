@@ -1656,6 +1656,10 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
   if (Object.hasOwn(block, 'convergingReviews') && typeof convergingReviews !== 'boolean') {
     return freshDefaultConductorPolicy();
   }
+  const testsOnlyFixRound = readOwnDataProperty(block, 'testsOnlyFixRound');
+  if (Object.hasOwn(block, 'testsOnlyFixRound') && typeof testsOnlyFixRound !== 'boolean') {
+    return freshDefaultConductorPolicy();
+  }
   const premergeMode = readResolvedConductorPremergeMode(block);
   if (premergeMode === undefined) {
     return freshDefaultConductorPolicy();
@@ -1839,6 +1843,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     reviewSeatUnavailableWindowMinutes: reviewSeatUnavailableWindowMinutes ?? 120,
     codeReviewBesideBriefCheck: codeReviewBesideBriefCheck === true,
     convergingReviews: convergingReviews === true,
+    ...(testsOnlyFixRound === true ? { testsOnlyFixRound: true } : {}),
     premergeMode,
     ciFixRounds: ciFixRounds ?? DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
     slowSuites,
