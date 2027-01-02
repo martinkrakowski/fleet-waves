@@ -2,7 +2,7 @@
 # End-to-end tests of the daemon tick over a fake `gh` (lane DT14, daemon-tick
 # plan §4.3). Run it as `sh tests/e2e-daemon-tick.test.sh` after `yarn build`.
 #
-# Coverage of `MERGE_PARK_REASONS` is 14 of 14, split by what is reachable today:
+# Coverage of `MERGE_PARK_REASONS` is 28 of 28, split by what is reachable today:
 #   - through `daemon tick` + tests/e2e/fake-gh.sh (real CLI composition, real
 #     merge pass, real queue/journal/status files): `checks`, `threads`,
 #     `forge-error`, `update-refused` and `owner-merge`. A DIRTY pull
@@ -16,6 +16,8 @@
 #     `update-churn`, `disjointness`, `veto-hold`, `policy-unreadable`, `carry-evidence-timeout`,
 #     `forge-refused` (written only after a live merge attempt), plus
 #     `veto.mode: shadow` (`would-hold`).
+#   - the five reasons of the merge rules and the nine long waits: a stored park with one is read
+#     and taken up again. Nothing here writes one.
 # The tick tests also cover the forge-unreachable wake probe (§4.3(4)),
 # concurrent-tick lease contention, the §4.3(1) shadow `would-merge`
 # divergence comparison and the budget and refusal paths.
@@ -421,6 +423,13 @@ decision_case 'refusal_non_array_required_contexts: a non-array parks policy-unr
 decision_case 'decider forge-refused: a held entry waits with green facts' "{\"entry\":{$READY_ENTRY,\"state\":\"parked\",\"reason\":\"forge-refused\"}}" wait forge-refused forge-refused
 decision_case 'decider forge-refused: another park without a pause is taken up again' "{\"entry\":{$READY_ENTRY,\"state\":\"parked\",\"reason\":\"forge-error\"}}" enter ''
 
+# A queue file may hold these parks. Each is a known reason, holds nothing and has no pause.
+for reason in rule-identity rule-size rule-description rule-docs rule-base-overlap \
+  merge-rule-open checks-pending checks-unknown threads-unknown updates-unknown pr-unknown base-mismatch merge-state-unknown merge-state-blocked; do
+  decision_case "decider $reason: a stored park is taken up again" "{\"entry\":{$READY_ENTRY,\"state\":\"parked\",\"reason\":\"$reason\"}}" enter '' "$reason"
+done
+decision_case 'decider: a stored park with an unknown reason is not taken up' "{\"entry\":{$READY_ENTRY,\"state\":\"parked\",\"reason\":\"rule-strange\"}}" wait facts-inconsistent
+
 decision_case 'refusal_null_entry_and_null_head: a null entry waits' '{"hostile":"null-entry"}' wait facts-inconsistent
 decision_case 'refusal_null_entry_and_null_head: a null head waits' '{"hostile":"null-head"}' wait facts-inconsistent
 decision_case 'refusal_throwing_getter_never_throws: a throwing getter waits' '{"hostile":"throwing-getter"}' wait facts-inconsistent
@@ -462,7 +471,7 @@ for reason in $reasons; do
     *) bad "MERGE_PARK_REASONS: $reason has no test" ;;
   esac
 done
-expect 'MERGE_PARK_REASONS: the list still has 14 codes' "$count" 14
+expect 'MERGE_PARK_REASONS: the list still has 28 codes' "$count" 28
 
 if [ "$fails" -eq 0 ]; then
   echo 'e2e-daemon-tick: all tests passed'
