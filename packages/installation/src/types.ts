@@ -550,6 +550,12 @@ export interface ConductorPolicy {
    * build refuses the whole installation as invalid because of the unknown key.
    */
   readonly convergingReviews?: boolean;
+  /**
+   * One more fix round when only tests are criticised after the last one; default false.
+   * Remove the key before going back to a build that does not know it, because that build
+   * refuses the whole installation file.
+   */
+  readonly testsOnlyFixRound?: boolean;
   readonly premergeMode?: ConductorPremergeMode;
   /**
    * CB41: how many CI-fix rounds a run gets when its required CI fails only on non-test quality
@@ -795,6 +801,11 @@ export interface ResolvedConductorPolicy {
   readonly codeReviewBesideBriefCheck: boolean;
   /** Whether a review after a fix round may keep some new findings on earlier lines as follow-ups (default false); not used yet. */
   readonly convergingReviews: boolean;
+  /**
+   * One more fix round when only tests are criticised after the last one (default false).
+   * There only while it is on: absent means off, and off and absent hash identically.
+   */
+  readonly testsOnlyFixRound?: true;
   readonly premergeMode: ConductorPremergeMode;
   /** CB41: the CI-fix round budget (0..2, default 1). */
   readonly ciFixRounds: number;

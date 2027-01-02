@@ -85,7 +85,7 @@ class RecordingExecutor implements CommandExecutorPort {
   }
 
   async run(argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> {
-    if (argv[0] === 'test') {
+    if (argv[0] === 'test' || argv[0] === 'find') {
       return { exitCode: 0, signal: null, stdout: '', stderr: '' };
     }
     if (argv[0] === 'sh' && argv[1] === '-c' && (argv[2] ?? '').startsWith('command -v')) {
@@ -201,7 +201,7 @@ describe('GatePredicateAdapter CI parity (GATE1)', () => {
     class Overlap extends RecordingExecutor {
       override async run(argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> {
         const name = commandArgvOf(argv).find((entry) => /^(test|test:bin|test:e2e|scripts\/.*)$/.test(entry));
-        if (argv[0] === 'test' || argv.includes('git') || name === undefined) {
+        if (argv[0] === 'test' || argv[0] === 'find' || argv.includes('git') || name === undefined) {
           return super.run(argv, options);
         }
         besideAtStart[name] = [...running].sort();
@@ -295,6 +295,29 @@ describe('GatePredicateAdapter CI parity (GATE1)', () => {
     expect(buildLine).toBe('yarn build');
     const lintLine = executor.started.find((line) => line.endsWith('yarn lint'));
     expect(lintLine).toBe('yarn lint');
+  });
+
+  it.each([
+    [['yarn', 'workspace', '@fleet/cli', 'test', 'src/a.test.ts'], '/usr/bin/env FLEET_V2_TEST_TIMEOUT_MS=30000 yarn workspace @fleet/cli test src/a.test.ts'],
+    [['yarn', 'workspace', '@fleet/cli', 'run', 'test', 'e2e/b.e2e.test.ts'], '/usr/bin/env FLEET_V2_TEST_TIMEOUT_MS=30000 yarn workspace @fleet/cli run test e2e/b.e2e.test.ts'],
+    [['corepack', 'yarn', 'workspace', '@fleet/cli', 'test', 'src/a.test.ts'], '/usr/bin/env FLEET_V2_TEST_TIMEOUT_MS=30000 corepack yarn workspace @fleet/cli test src/a.test.ts'],
+    [['yarn', 'workspace', '@fleet/cli', 'test'], 'yarn workspace @fleet/cli test'],
+    [['yarn', 'workspace', '@fleet/cli', 'typecheck'], 'yarn workspace @fleet/cli typecheck'],
+    [['node', 'scripts/check.mjs', 'src/a.test.ts'], 'node scripts/check.mjs src/a.test.ts'],
+  ])('gives the test time limit of CI only to a command that names a test file: %s', async (command, expectedLine) => {
+    for (const slots of [undefined, 1, 8]) {
+      const executor = new RecordingExecutor();
+      commandResultsOf(
+        await makeAdapter(executor, slots, { commandTimeoutMs: 123456 }).evaluateGatePredicates({
+          ...parityRequest(),
+          spec: { commitRequired: true, diffCheck: true, commands: [{ argv: command }] },
+        }),
+      );
+      const index = executor.started.findIndex((line) => line.endsWith(command.join(' ')));
+      expect(index).toBeGreaterThanOrEqual(0);
+      expect(executor.started[index]).toBe(expectedLine);
+      expect(executor.options[index]?.timeoutMs).toBe(123456);
+    }
   });
 
   it.each([

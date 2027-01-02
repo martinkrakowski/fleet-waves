@@ -110,7 +110,15 @@ const workspaceCommandOf = (argv: readonly string[]): readonly string[] | null =
   if (marker < 0) {
     return null;
   }
-  const command = argv.slice(marker + 2);
+  let command = argv.slice(marker + 2);
+  // Leave out a leading `/usr/bin/env` with its values (the gate's CI
+  // environment prefix) before the command is recognised.
+  while (command[0] === '/usr/bin/env') {
+    command = command.slice(1);
+    while (command[0] !== undefined && command[0].includes('=')) {
+      command = command.slice(1);
+    }
+  }
   return command[0] === 'yarn' && command[1] === 'workspace' ? command : null;
 };
 
