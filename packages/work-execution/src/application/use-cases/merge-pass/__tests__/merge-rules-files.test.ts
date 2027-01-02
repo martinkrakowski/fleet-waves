@@ -135,6 +135,8 @@ describe('the merge rules that need the files of both sides', () => {
     expect(await withFile('src/a.ts', LONG_MARK)).toEqual([sizeAnswer('pass'), 1]);
     expect(await withFile('src/a.ts', `${MARK} and more`)).toEqual([TOO_LARGE, 1]);
     expect(await withFile('src/a.ts', ` ${MARK}`)).toEqual([TOO_LARGE, 1]);
+    expect(await withFile('src/a.ts', `${MARK}\r`)).toEqual([TOO_LARGE, 1]);
+    expect(await withFile('src/a.ts', `${LONG_MARK}\r`)).toEqual([TOO_LARGE, 1]);
     expect(await withFile('yarn.lock', 'x')).toEqual([sizeAnswer('pass'), 0]);
     expect(await withFile('docs/yarn.lock', 'x')).toEqual([TOO_LARGE, 0]);
     expect(await withFile('docs/a.md', MARK)).toEqual([TOO_LARGE, 0]);
@@ -148,6 +150,61 @@ describe('the merge rules that need the files of both sides', () => {
     };
     expect(await run(501)).toEqual([sizeAnswer('hold', 'too-many-generated-files'), 0]);
     expect(await run(500)).toEqual([sizeAnswer('pass'), 500]);
+  });
+
+  it('counts every present file for the limit of files to check', async () => {
+    const run = async (others: number, removed: number) => {
+      const files = [...listed(names(450)), ...listed(names(others, 'k', '.md')), ...listed(names(removed, 'r'), 'removed')];
+      const rig = size({ size: sizeOf(files.length), body: exception('deletions and generated'), files: filesOf(files), line: () => MARK });
+      return [await rig.run(), rig.calls.filter((call) => call.startsWith('line:')).length];
+    };
+    expect(await run(50, 20)).toEqual([sizeAnswer('pass'), 450]);
+    expect(await run(51, 20)).toEqual([sizeAnswer('hold', 'too-many-generated-files'), 0]);
+  });
+
+  it('reads no mark when the size passes without one', async () => {
+    const answers = { body: exception('generated'), line: () => 'reject' };
+    const passing = size({ ...answers, size: sizeOf(99), files: filesOf(listed(names(99))) });
+    expect(await passing.run()).toEqual(sizeAnswer('pass'));
+    expect(passing.calls).toEqual(['size', 'body', `files@${HEAD}`]);
+    expect(await size({ ...answers, size: sizeOf(100), files: filesOf(listed(names(100))) }).run()).toEqual(SIZE_UNREAD);
+  });
+
+  it('finds an exception line behind every line end', async () => {
+    const good = exception('deletions');
+    const run = (body: string) => size({ body, files: filesOf(listed(['a.ts'])) }).run();
+    const malformed = sizeAnswer('hold', 'exception-malformed');
+    for (const end of ['\n', '\r\n', '\r', '\v', '\f', '\x1c', '\x1d', '\x1e', '\x85', '\u2028', '\u2029']) {
+      const name = `U+${end.charCodeAt(0).toString(16)}`;
+      expect(await run(`Text${end}${good}${end}Text`), name).toEqual(sizeAnswer('pass'));
+      expect(await run(`Text${end}Size-exception: because`), name).toEqual(malformed);
+      expect(await run(`${good}${end}${good}`), name).toEqual(malformed);
+    }
+  });
+
+  it('holds an exception line with an unusual letter, digit or first character of the reason', async () => {
+    const good = exception('deletions');
+    const run = (body: string) => size({ body, files: filesOf(listed(['a.ts'])) }).run();
+    const unusual = [
+      `\uFEFF${good}`, 'S\u0131ze-exception: because', 'Size-except\u0130on: because',
+      good.replace('2026', '\u0662026'), good.replace('needed', '\x1fneeded'), good.replace('needed', '\uFEFFneeded'),
+    ];
+    for (const body of unusual) expect(await run(body), JSON.stringify(body)).toEqual(sizeAnswer('hold', 'exception-malformed'));
+    expect(await run(good)).toEqual(sizeAnswer('pass'));
+    expect(await run(`\x1f ${good} \x1f`)).toEqual(sizeAnswer('pass'));
+  });
+
+  it('reads a long description in one walk', async () => {
+    const good = exception('deletions');
+    const space = ' '.repeat(50_000);
+    // Processor time and not the clock, and a limit far above the few milliseconds it needs.
+    const before = process.cpuUsage();
+    for (const body of [`Text${space}Text\n${good}`, `${space}${good}${space}`, `${good.replace('needed', '')}${space}needed`]) {
+      expect(await size({ body, files: filesOf(listed(['a.ts'])) }).run()).toEqual(sizeAnswer('pass'));
+    }
+    expect(await size({ body: `${'-'.repeat(50_000)}${good.replace('S', 'X')}` }).run()).toEqual(sizeAnswer('pass'));
+    expect(await size({ body: `${space}Size-exception: because` }).run()).toEqual(sizeAnswer('hold', 'exception-malformed'));
+    expect(process.cpuUsage(before).user).toBeLessThan(5_000_000);
   });
 
   it('judges no size from a part of the marks', async () => {

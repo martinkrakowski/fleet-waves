@@ -134,6 +134,7 @@ describe('LaneRunStatusIndexAdapter', () => {
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
   });
@@ -491,6 +492,9 @@ describe('LaneRunStatusIndexAdapter', () => {
 
   it('gives every concurrent append from separate adapters its own revision', async () => {
     await adapterWithRunA();
+    // Only the clock stands still: twelve appends wait for one lock and each syncs its files, so on a busy disk the last
+    // ones can outlast their lock wait. An append that never ends still meets the time limit of the test.
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() });
     const results = await Promise.all(
       Array.from({ length: 12 }, () =>
         new LaneRunStatusIndexAdapter({ stateDir: tempDir }).appendEvents([stateChanged(RUN_A, 1)]),
