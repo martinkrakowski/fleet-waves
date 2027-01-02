@@ -1,10 +1,12 @@
 // DT4: the `merge` CLI group — enqueue/list/drop/retry handlers.
+import { createHash } from 'node:crypto';
 import { mkdtempSync, promises as fs, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 
+import type { FleetInstallation } from '@fleet/installation';
 import { SHADOW_IMPORT_DIGEST_PREFIX, shadowImportDigestPayload } from '@fleet/operator-coordination';
 import type { CoordinationRequestRecord } from '@fleet/operator-coordination';
 import { sha256HexDigest } from '@fleet/work-execution';
@@ -13,6 +15,7 @@ import { createFleetCliRuntime } from '../composition.js';
 import { runCli, type CliIo } from '../index.js';
 import { parseMergeImportFlags } from '../merge.js';
 import { CliUsageError } from '../commands/payload.js';
+import { newUlid } from '../ulid.js';
 import {
   approvedAnswerFields,
   ephemeralOwnerKey,
@@ -52,6 +55,31 @@ function ulid(n: number): string {
 
 function futureDeadline(): string {
   return new Date(Date.now() + 60_000).toISOString();
+}
+
+type StoredQueueRow = { readonly entryId: string; readonly headOid: string; readonly state: string; readonly enqueuedBy: string; readonly enqueuedAtIso: string };
+/** Read the store, not a command answer: `[headOid, state, enqueuedBy]` of each row. */
+const storedRows = async (stateDir: string): Promise<StoredQueueRow[]> =>
+  JSON.parse(await fs.readFile(path.join(stateDir, 'merge-queue.json'), 'utf8')) as StoredQueueRow[];
+const tuples = (rows: readonly StoredQueueRow[]): Array<[string, string, string]> =>
+  rows.map((r) => [r.headOid, r.state, r.enqueuedBy]);
+
+async function seedEntry(runtime: ReturnType<typeof createFleetCliRuntime>, enqueuedBy: 'conductor' | 'adopt', headOid: string, entryId: string): Promise<void> {
+  const decision = await runtime.execution.mergeQueueRepository.enqueueMergeEntry({
+    repository: { owner: 'fleet', repo: 'v2' }, pullRequest: 7, headOid, tier: 2, enqueuedBy,
+    runId: enqueuedBy === 'conductor' ? `run-${ulid(50)}` : null,
+    entryId, successorEntryId: ulid(90),
+    enqueuedAtIso: '2026-11-01T10:00:00.000Z', deadlineIso: futureDeadline(),
+  });
+  expect(decision.outcome).toBe('created');
+}
+
+function installationWithShadowGrant(grantId: string): FleetInstallation {
+  return {
+    schemaVersion: 2, forge: { mode: 'none' },
+    hosts: { lane: { transport: 'local', worktreeRoot: '/srv/fleet/worktrees', roles: ['orchestrator'], runner: { kind: 'opencode', port: 46000 } } },
+    daemon: { nodePath: '/srv/fleet/node/bin/node', cliPath: '/srv/fleet/cli/fleet-v2.mjs', stateDir: '/srv/fleet/state', unitDir: '/srv/fleet/units', installationFile: '/srv/fleet/fleet.json', shadow: { legacyStateDir: '/srv/fleet/legacy-state', grantId } },
+  };
 }
 
 describe('merge commands (DT4)', () => {
@@ -300,6 +328,102 @@ describe('merge commands (DT4)', () => {
     expect(view.entries.map((entry) => entry.entryId)).toEqual([ulid(4)]);
     expect(view.entries.some((entry) => entry.state === 'superseded')).toBe(false);
     expect(view.heads[0]?.headEntryId).toBe(ulid(4));
+  });
+
+  it('merge enqueue writes an operator entry, also for the new head that replaces a live entry of a run', async () => {
+    const stateDir = mkdtempSync(path.join(tmpdir(), 'fleet-cli-merge-'));
+    tempStateDirs.push(stateDir);
+    const runtime = createFleetCliRuntime({ stateDir });
+    await seedEntry(runtime, 'conductor', HEAD_A, ulid(1));
+    const enqueue = (head: string) => cli(runtime, ['merge', 'enqueue', '--repository', 'fleet/v2', '--pull-request', '7', '--head', head]);
+
+    const sameHead = await enqueue(HEAD_A);
+    expect(sameHead.code).toBe(0);
+    expect(JSON.parse(sameHead.out)).toMatchObject({ outcome: 'duplicate' });
+    expect(tuples(await storedRows(stateDir))).toEqual([[HEAD_A, 'queued', 'conductor']]);
+
+    expect((await enqueue(HEAD_B)).code).toBe(0);
+    expect(tuples(await storedRows(stateDir))).toEqual([
+      [HEAD_A, 'superseded', 'conductor'],
+      [HEAD_B, 'queued', 'operator'],
+    ]);
+  });
+
+  it('merge drop and merge retry leave the old entry and write a new operator entry', async () => {
+    const stateDir = mkdtempSync(path.join(tmpdir(), 'fleet-cli-merge-'));
+    tempStateDirs.push(stateDir);
+    const runtime = createFleetCliRuntime({ stateDir });
+    await seedEntry(runtime, 'adopt', HEAD_A, ulid(1));
+    expect((await cli(runtime, ['merge', 'drop', '--entry-id', ulid(1)])).code).toBe(0);
+    expect((await cli(runtime, ['merge', 'retry', '--entry-id', ulid(1)])).code).toBe(0);
+
+    const rows = await storedRows(stateDir);
+    expect(tuples(rows)).toEqual([[HEAD_A, 'dropped', 'adopt'], [HEAD_A, 'queued', 'operator']]);
+    expect(rows[1]?.entryId).not.toBe(ulid(1));
+  });
+
+  it('merge enqueue still refuses a pull request that is adopted live', async () => {
+    const stateDir = mkdtempSync(path.join(tmpdir(), 'fleet-cli-merge-'));
+    tempStateDirs.push(stateDir);
+    const runtime = createFleetCliRuntime({ stateDir });
+    const digest = createHash('sha256').update('fleet/v2').digest('hex');
+    await fs.mkdir(path.join(stateDir, 'land-adoptions'), { recursive: true });
+    await fs.writeFile(path.join(stateDir, 'land-adoptions', `${digest}-7.json`), JSON.stringify({
+      schemaVersion: 1, repositoryDigest: digest, pullRequest: 7, baseBranch: 'main', tier: 0,
+      reviewedHeadOid: HEAD_A, receiptDigest: null, receiptKind: null, receiptModelFamily: null,
+      reviewedPaths: ['src/a.ts'], ownerOk: [], adopter: 'orchestrator',
+      adoptedAtIso: '2026-12-12T11:00:00.000Z', status: 'adopted', mode: 'live',
+    }), 'utf8');
+
+    const result = await cli(runtime, ['merge', 'enqueue', '--repository', 'fleet/v2', '--pull-request', '7', '--head', HEAD_A]);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.out)).toEqual({ outcome: 'refused', reason: 'adopted-live' });
+    await expect(fs.access(path.join(stateDir, 'merge-queue.json'))).rejects.toThrow();
+  });
+
+  it('merge enqueue and merge retry make the time and the id of an entry from one reading of the clock', async () => {
+    const RealDate = globalThis.Date;
+    // Every reading is one millisecond after the one before it, and then, in a second run, one millisecond before it.
+    for (const stepMs of [1, -1]) {
+      const stateDir = mkdtempSync(path.join(tmpdir(), 'fleet-cli-merge-clock-'));
+      tempStateDirs.push(stateDir);
+      const runtime = createFleetCliRuntime({ stateDir });
+      const enqueueSpy = vi.spyOn(runtime.execution.enqueueMerge, 'enqueue');
+      let clockMs = RealDate.now();
+      const read = (): number => (clockMs += stepMs);
+      class SteppingDate extends RealDate {
+        constructor(...args: [] | [number | string]) {
+          if (args.length === 0) super(read()); else super(args[0]);
+        }
+        static override now(): number { return read(); }
+      }
+      globalThis.Date = SteppingDate as unknown as DateConstructor;
+      try {
+        const enqueue = (head: string) => cli(runtime, ['merge', 'enqueue', '--repository', 'fleet/v2', '--pull-request', '7', '--head', head]);
+        expect((await enqueue(HEAD_A)).code).toBe(0);
+        expect((await enqueue(HEAD_B)).code).toBe(0);
+        const successor = (await storedRows(stateDir)).find((r) => r.headOid === HEAD_B)!;
+        expect((await cli(runtime, ['merge', 'drop', '--entry-id', successor.entryId])).code).toBe(0);
+        expect((await cli(runtime, ['merge', 'retry', '--entry-id', successor.entryId])).code).toBe(0);
+      } finally {
+        globalThis.Date = RealDate;
+      }
+
+      const rows = await storedRows(stateDir);
+      const firstRow = rows.find((r) => r.headOid === HEAD_A)!;
+      const retriedRow = rows.find((r) => r.state === 'queued' && r.headOid === HEAD_B)!;
+      const timePrefix = (iso: string): string => newUlid(Date.parse(iso)).slice(0, 10);
+      const clock = `clock step ${stepMs} ms`;
+      expect(firstRow.entryId.slice(0, 10), clock).toBe(timePrefix(firstRow.enqueuedAtIso));
+      expect(retriedRow.entryId.slice(0, 10), clock).toBe(timePrefix(retriedRow.enqueuedAtIso));
+      // The stored successor keeps the enqueuedAtIso of the entry it replaces, so check both ids of each command instead.
+      expect(enqueueSpy).toHaveBeenCalledTimes(2);
+      for (const [command] of enqueueSpy.mock.calls) {
+        const prefix = timePrefix(command.enqueuedAtIso);
+        expect(command.entryId.slice(0, 10), clock).toBe(prefix);
+        expect(command.successorEntryId.slice(0, 10), clock).toBe(prefix);
+      }
+    }
   });
 });
 
@@ -581,5 +705,17 @@ describe('merge import (GR1b)', () => {
     expect(entries.map((entry) => entry.kind)).toEqual(['intent', 'result']);
     // The shared cutover journal was never touched by a shadow intake.
     await expect(fs.access(path.join(stateDir, 'cutover-journal.json'))).rejects.toThrow();
+
+    // A second pull request imported by the scheduled intake also writes `cli`.
+    await fs.writeFile(path.join(legacyStateDir, 'queue'), `42 ${HEAD_A} main\n43 ${HEAD_B} main\n`, 'utf8');
+    const scheduledRuntime = createFleetCliRuntime({
+      stateDir,
+      ownerPublicKey: ownerKey.ownerPublicKey,
+      installation: installationWithShadowGrant('grant-1'),
+    });
+    const scheduled = await cli(scheduledRuntime, ['merge', 'import', '--repository', 'fleet/v2', '--legacy-state-dir', legacyStateDir, '--apply', '--scheduled', '--project', 'project-1']);
+    expect(scheduled.code).toBe(0);
+    expect(JSON.parse(scheduled.out)).toMatchObject({ outcome: 'applied', imported: 1 });
+    expect(tuples(await storedRows(stateDir))).toEqual([[HEAD_A, 'queued', 'cli'], [HEAD_B, 'queued', 'cli']]);
   });
 });

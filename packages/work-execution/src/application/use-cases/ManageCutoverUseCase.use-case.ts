@@ -42,6 +42,8 @@ import {
 } from '../../domain/cutover-records.js';
 import { mergeOwnerOf, type ShellStopRead } from '../../domain/merge-owner.js';
 import { buildReleasedParkEntry } from '../../domain/merge-pass-transitions.js';
+import { holdsNextStep, readUnsettledMerge } from '../../domain/unsettled-merges.js';
+import type { UnsettledMerge } from '../../domain/unsettled-merges.js';
 import { readMergeQueueEntryRecord, type MergeQueueEntryRecord } from '../../domain/merge-queue-records.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import type {
@@ -52,6 +54,7 @@ import type {
   ManageCutoverRetireRequest,
   ManageCutoverRollbackRequest,
   ManageCutoverStatusRequest,
+  ManageCutoverStatusResult,
   ManageCutoverSwitchRequest,
   ManageCutoverUnknownReason,
 } from '../ports/in/ManageCutoverPort.in-port.js';
@@ -133,6 +136,10 @@ export interface ManageCutoverDependencies {
    * Whether no merge pass runs and none can have left a forge write behind that may still finish. `CUTLIVE-9` gives the rule.
    */
   readonly platformMergeIdle?: () => Promise<{ readonly status: 'idle' | 'busy' | 'unknown' }>;
+  /** Optional: the live merges whose result the forge has not settled. Without it neither status nor a move asks. */
+  readonly readUnsettledMerges?: (deadlineIso: string | undefined) => Promise<
+    { readonly status: 'ok'; readonly merges: readonly UnsettledMerge[] } | { readonly status: 'unreadable' }
+  >;
 }
 
 const MAX_REQUEST_KEYS = 8;
@@ -162,6 +169,8 @@ const MAX_MERGE_POLICY_REPOS = 500;
 const MAX_MERGE_QUEUE_ENTRIES = 10_000;
 /** The most shadow-park journal entries one switch lists before refusing. */
 const MAX_SHADOW_PARK_JOURNAL_ENTRIES = MAX_CUTOVER_JOURNAL_ENTRIES;
+/** The most live merges one reader answer may carry. */
+const MAX_UNSETTLED_MERGES = 10_000;
 
 /** The release counts a completed switch reports (SW2b2). */
 interface SwitchParkCounts {
@@ -202,11 +211,17 @@ type Guarded<T> =
   | { readonly kind: 'deadline' }
   | { readonly kind: 'threw' };
 
+/** The outcome of the one live-merge question. */
+type UnsettledAnswer =
+  | { readonly status: 'ok'; readonly merges: readonly UnsettledMerge[] }
+  | { readonly status: 'unreadable' }
+  | { readonly status: 'deadline' };
+
 function refuse(reason: ManageCutoverRefusalReason): ManageCutoverResult {
   return { outcome: 'refused', reason };
 }
 
-/** A refusal that names the shadow criterion codes it failed; ids and codes only. */
+/** A refusal that names the shadow criterion codes or `pull-<n>` texts it failed; ids and codes only. */
 function refuseWith(reason: ManageCutoverRefusalReason, failed: readonly string[]): ManageCutoverResult {
   return { outcome: 'refused', reason, failed };
 }
@@ -531,6 +546,29 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
     }
   }
 
+  /** The one place the live merges are asked: through `guarded`, with the request's deadline handed on. */
+  private async askUnsettledMerges(deadlineIso: string | undefined): Promise<UnsettledAnswer> {
+    const reader = this.deps.readUnsettledMerges;
+    if (reader === undefined) return { status: 'unreadable' };
+    const read = await this.guarded(deadlineIso, () => reader(deadlineIso));
+    // The deadline is looked at again after the answer: reaching it before or
+    // after the question is `deadline`, whatever came back.
+    if (this.deadlineReached(deadlineIso) || read.kind === 'deadline') return { status: 'deadline' };
+    if (read.kind === 'threw') return { status: 'unreadable' };
+    const answer = read.value;
+    if (answer === null || typeof answer !== 'object' || !('status' in answer)) return { status: 'unreadable' };
+    if (answer.status === 'unreadable' || answer.status !== 'ok') return { status: 'unreadable' };
+    const listed = readBoundedDenseArray(answer.merges, MAX_UNSETTLED_MERGES);
+    if (listed === null) return { status: 'unreadable' };
+    const merges: UnsettledMerge[] = [];
+    for (const element of listed.array) {
+      const merge = readUnsettledMerge(element);
+      if (merge === null) return { status: 'unreadable' };
+      merges.push(merge);
+    }
+    return { status: 'ok', merges };
+  }
+
   private async status(request: ManageCutoverStatusRequest): Promise<ManageCutoverResult> {
     const { deadlineIso } = request;
     const cutover = await this.readCutover(deadlineIso);
@@ -563,18 +601,17 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
       return unknown('train-pause-unreadable');
     }
 
-    return {
-      outcome: 'completed',
-      move: 'status',
-      state: record === null ? 'shadow' : record.state,
-      revision: record === null ? 0 : record.revision,
-      record,
+    const result: ManageCutoverStatusResult = {
+      outcome: 'completed', move: 'status', state: record === null ? 'shadow' : record.state,
+      revision: record === null ? 0 : record.revision, record,
       daemonStatus: statusRead.status === 'ok' ? 'present' : 'missing',
       daemonLastTickOutcome: statusRead.status === 'ok' ? (statusRead.record.exitCode === 0 ? 'ok' : 'failed') : null,
-      daemonPause: pauseState,
-      trainPause: trainState,
-      withinRollbackWindow: this.withinWindow(record, request.nowIso),
+      daemonPause: pauseState, trainPause: trainState, withinRollbackWindow: this.withinWindow(record, request.nowIso),
     };
+    if (this.deps.readUnsettledMerges === undefined) return result;
+    const answer = await this.askUnsettledMerges(deadlineIso);
+    if (answer.status === 'ok') return { ...result, unsettledMerges: answer.merges, unsettledMergesRead: 'ok' };
+    return { ...result, unsettledMergesRead: 'unreadable' };
   }
 
   private withinWindow(record: CutoverRecord | null, requestNowIso: string | undefined): boolean | null {
@@ -1339,8 +1376,9 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
 
   /**
    * The switch gates after the state precondition, in order: evidence, lane
-   * coverage, daemon status, daemon pause, train pause. The train-pause read
-   * runs on every pass and answers whether the train was already paused.
+   * coverage, daemon status, daemon pause, live merges, train pause. The
+   * train-pause read runs on every pass that gets past the live merges and
+   * answers whether the train was already paused.
    */
   private async switchPreflight(
     request: ManageCutoverSwitchRequest,
@@ -1350,7 +1388,8 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
       (await this.shadowEvidenceFailure(request, deadlineIso)) ??
       (await this.unrecordedLanesFailure(deadlineIso)) ??
       (await this.daemonStatusFailure(deadlineIso)) ??
-      (await this.daemonPauseFailure(deadlineIso));
+      (await this.daemonPauseFailure(deadlineIso)) ??
+      (await this.unsettledMergesFailure(deadlineIso));
     return failure ?? this.readTrainPausedBefore(deadlineIso);
   }
 
@@ -1590,6 +1629,27 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
     if (status === 'busy') return refuse('platform-not-stopped');
     if (status !== 'idle') return unknown('platform-state-unreadable');
     return null;
+  }
+
+  /**
+   * Null only when no live merge holds the next cutover step. Reads the clock
+   * once before the question, so a forge that answers slowly never shortens the
+   * wait; writes nothing.
+   */
+  private async unsettledMergesFailure(deadlineIso: string | undefined): Promise<ManageCutoverResult | null> {
+    if (this.deps.readUnsettledMerges === undefined) return null;
+    const askedAtIso = this.deps.nowIso();
+    const answer = await this.askUnsettledMerges(deadlineIso);
+    if (answer.status === 'deadline') return unknown('deadline-exceeded');
+    if (answer.status === 'unreadable') return unknown('merge-results-unreadable');
+    const failed: string[] = [];
+    const seen = new Set<string>();
+    for (const merge of answer.merges) {
+      if (!holdsNextStep(merge, askedAtIso)) continue;
+      const text = `pull-${merge.pullRequest}`;
+      if (!seen.has(text)) { seen.add(text); failed.push(text); }
+    }
+    return failed.length > 0 ? refuseWith('merge-result-unknown', failed) : null;
   }
 
   /**
@@ -1895,6 +1955,10 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
     const ledgerFailure = await this.retirementLedgerFailure(deadlineIso);
     if (ledgerFailure !== null) {
       return ledgerFailure;
+    }
+    const unsettledFailure = await this.unsettledMergesFailure(deadlineIso);
+    if (unsettledFailure !== null) {
+      return unsettledFailure;
     }
     const intentFailure = await this.appendIntentUnlessRecorded(
       journal.intent,
