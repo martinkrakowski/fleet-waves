@@ -79,13 +79,14 @@ function parseRecordedAtMs(value: unknown): number | null {
 }
 
 /**
- * Newest `recordedAtIso` of a merge-pr intent for this entry's head, across the
- * base key and its retry keys `/r1`..`/r9`. `null` when there is none.
+ * Newest `recordedAtIso` of an intent of `action` for this entry's head, across
+ * the base key and its retry keys `/r1`..`/r9`. `null` when there is none.
  * `unreadable` when a read throws or a time cannot be parsed.
  */
 export async function readLastMergeIntentAt(
   journal: IntentJournal,
   entry: Pick<MergeQueueEntryRecord, 'repoDigest' | 'pullRequest' | 'headOid'>,
+  action: 'merge-pr' | 'update-branch' = 'merge-pr',
 ): Promise<string | null | 'unreadable'> {
   try {
     const head12 = head12Of(entry.headOid);
@@ -96,7 +97,7 @@ export async function readLastMergeIntentAt(
       repoDigest: entry.repoDigest,
       pullRequest: entry.pullRequest,
       head12,
-      action: 'merge-pr',
+      action,
       attemptOrdinal: null,
       retry: null,
     });

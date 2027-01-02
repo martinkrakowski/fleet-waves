@@ -93,6 +93,7 @@ import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
 import type { ForgeRulesetReadPort } from '../ports/out/ForgeRulesetReadPort.out-port.js';
 import { readAdoptionVerdict, type AdoptionsGuard } from './EnqueueMergeUseCase.use-case.js';
 import { gatherAdoptedPremergeCarry, type AdoptedCarryDependencies } from './merge-pass/premerge-carry-facts.js';
+import { gatherConductedPremergeCarry, type ConductedCarryDependencies } from './merge-pass/conducted-carry-facts.js';
 import { hasOrdinaryOrigin } from './merge-pass/queue-lineage.js';
 import { executeQueueLiveAction, type QueueLiveActionDependencies } from './merge-pass/queue-live-actions.js';
 import { markEntryMerging, readLastMergeIntentAt, releaseEntryMerging } from './merge-pass/merging-state.js';
@@ -132,6 +133,11 @@ export interface RunMergePassDependencies {
    * `landAdoption` off, and the carry fact stays `unknown` exactly as before.
    */
   readonly adoptedCarry?: Omit<AdoptedCarryDependencies, 'isProxy' | 'nowIso'>;
+  /**
+   * CUTLIVE-12: the conducted carry evidence. The pass supplies its own
+   * journal, Proxy detector and clock. Absent, a conducted entry stays `unknown`.
+   */
+  readonly conductedCarry?: Omit<ConductedCarryDependencies, 'journal' | 'isProxy' | 'nowIso'>;
   /**
    * F223B7: whether a base branch requires up-to-date branches, read once per
    * base per pass and only for an adopted entry. Absent, the fact is left out
@@ -1536,6 +1542,67 @@ export class RunMergePassUseCase implements RunMergePassPort {
     };
   }
 
+  /**
+   * CUTLIVE-12: the carried fact of one entry. A conducted update with the
+   * evidence dependency bound gathers its own fact; every other entry keeps
+   * the adopted carry path unchanged. The waiting clock starts at the update
+   * intent of the superseded entry, which the successor inherits enqueue time
+   * from, and falls back to the enqueue time.
+   */
+  private async carryFacts(
+    request: RunMergePassRequest,
+    entry: MergeQueueEntryRecord,
+    repoRecords: readonly MergeQueueEntryRecord[],
+  ): Promise<
+    Pick<MergeStepFacts, 'premergeCarry' | 'branchUpToDateRequired' | 'carryReason' | 'carryWaitingSinceIso' | 'adopted'> &
+    Partial<Pick<MergeStepFacts, 'headObservedAtIso'>>
+  > {
+    const evidence = this.deps.conductedCarry;
+    const journal = this.deps.journal;
+    const listForRun = journal.listForRun;
+    if (
+      evidence === undefined ||
+      entry.runId === null ||
+      entry.enqueuedBy !== 'update' ||
+      request.policy.shadow !== false ||
+      typeof listForRun !== 'function'
+    ) {
+      return this.adoptedCarryFacts(request, entry);
+    }
+    this.ensureBudget(request); // D-DT9: guard before the journal read
+    const nowMs = Date.parse(this.deps.nowIso());
+    let sinceIso = entry.enqueuedAtIso;
+    if (typeof entry.supersedes === 'string') {
+      const predecessor = repoRecords.find((record) => record.entryId === entry.supersedes);
+      if (predecessor !== undefined) {
+        const intent = await readLastMergeIntentAt(this.deps.journal, predecessor, 'update-branch');
+        if (typeof intent === 'string' && intent !== 'unreadable' && isZonedIsoDateTime(intent)) {
+          const ms = Date.parse(intent);
+          if (Number.isFinite(ms) && ms <= nowMs) {
+            sinceIso = intent;
+          }
+        }
+      }
+    }
+    this.ensureBudget(request); // D-DT9: guard before the evidence reads
+    const gathered = await gatherConductedPremergeCarry(
+      {
+        ...evidence,
+        journal: { listForRun: (runId: string) => listForRun.call(journal, runId) },
+        isProxy: this.deps.isProxy,
+        nowIso: this.deps.nowIso,
+      },
+      { entry, repoRecords, mirrorDigest: request.repoDigest, deadlineIso: request.deadlineIso },
+    );
+    return {
+      premergeCarry: gathered.fact,
+      ...(gathered.reason === null ? {} : { carryReason: gathered.reason }),
+      headObservedAtIso: sinceIso,
+      carryWaitingSinceIso: gathered.fact.status === 'unknown' ? sinceIso : null,
+      ...(entry.tier < 2 && gathered.fact.status === 'eligible' ? { adopted: true } : {}),
+    };
+  }
+
   /** F223B7: one ruleset read per base per pass; a refusal or a throw is `unknown`, never `false`. */
   private async branchUpToDateRequired(
     request: RunMergePassRequest,
@@ -2092,7 +2159,7 @@ export class RunMergePassUseCase implements RunMergePassPort {
       contexts,
       unresolvedThreads,
       ...(await this.updateActivity(request, entry, repoRecords)),
-      ...(await this.adoptedCarryFacts(request, entry)),
+      ...(await this.carryFacts(request, entry, repoRecords)),
       disjointness: 'not-applicable', // deferred until KS5
       macosVerification,
       veto,
