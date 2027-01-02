@@ -318,11 +318,9 @@ export class MergeNotificationAdapter implements MergeNotificationPort {
   private async take(bound: Bound, memory: Memory, step: MergeNoticeStep): Promise<Told> {
     const id = mergeNoticeItemId(step.item);
     if (step.item.state !== 'seen') {
-      const known = memory.items.get(id);
-      if (known?.state !== 'unsettled' || known.key !== step.item.key) {
-        memory.items.set(id, { ...step.item, state: 'unsettled' });
-        await memory.save();
-      }
+      // Written each time, also when it says so already: a memory that cannot be written stops the raise.
+      memory.items.set(id, { ...step.item, state: 'unsettled' });
+      await memory.save();
       const answer = await (step.action === 'raise' ? this.raise(bound, step) : this.clear(bound, step.item));
       if (answer !== 'told') {
         return answer;
@@ -339,7 +337,14 @@ export class MergeNotificationAdapter implements MergeNotificationPort {
 
   private async raise(bound: Bound, step: Extract<MergeNoticeStep, { action: 'raise' }>): Promise<Told> {
     const { item, kind, summary, workOrderId } = step;
-    const raised = await this.ask(RAISED, () =>
+    // One open item for each pull request: what the other kind said is over. It is closed first, so an open
+    // item is not raised again and again for a close that fails. A close that is refused does not hold the
+    // notice back: the item is closed with the pull request, as every close asks for both kinds.
+    const closed = await this.clear(bound, item, MERGE_NOTICE_KINDS.filter((other) => other !== kind));
+    if (closed === 'store-down') {
+      return closed;
+    }
+    return this.ask(RAISED, () =>
       bound.recordAttentionItem(
         {
           projectId: item.projectId,
@@ -351,8 +356,6 @@ export class MergeNotificationAdapter implements MergeNotificationPort {
         MERGE_NOTICE_ACTOR,
       ),
     );
-    // One open item for each pull request: what the other kind said is over.
-    return raised === 'told' ? this.clear(bound, item, MERGE_NOTICE_KINDS.filter((other) => other !== kind)) : raised;
   }
 
   private async clear(
@@ -360,15 +363,18 @@ export class MergeNotificationAdapter implements MergeNotificationPort {
     item: Pick<MergeNoticeItem, 'projectId' | 'ref'>,
     kinds: readonly MergeNoticeKind[] = MERGE_NOTICE_KINDS,
   ): Promise<Told> {
+    let refused = false;
     for (const kind of kinds) {
       const subject = { kind: 'pr', ref: item.ref };
       const request = { action: 'resolve', projectId: item.projectId, kind, subject, reason: 'resolved' };
       const answer = await this.ask(RESOLVED, () => bound.clearAttentionItem(request, 'machine', MERGE_NOTICE_ACTOR));
-      if (answer !== 'told') {
+      if (answer === 'store-down') {
         return answer;
       }
+      // A refused kind does not keep the other one open.
+      refused ||= answer === 'not-taken';
     }
-    return 'told';
+    return refused ? 'not-taken' : 'told';
   }
 
   private async ask(accepted: readonly unknown[], call: () => Promise<unknown>): Promise<Told> {
