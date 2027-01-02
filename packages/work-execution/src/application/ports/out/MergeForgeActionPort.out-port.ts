@@ -88,8 +88,41 @@ export type MergeBranchHeadResult =
   | { readonly outcome: 'not-found' }
   | { readonly outcome: 'unavailable'; readonly reason: string };
 
+/** Restart the cancelled or timed-out checks of one exact head, at most twice per workflow run. */
+export interface RestartCancelledChecksRequest {
+  readonly repository: { readonly owner: string; readonly repo: string };
+  readonly headSha: string;
+  readonly checkNames: readonly string[];
+  readonly deadlineIso: string;
+}
+
+export type RestartCancelledChecksReason =
+  | 'invalid-request'
+  | 'no-identity'
+  | 'budget-exhausted'
+  | 'read-failed'
+  | 'unreadable-answer'
+  | 'too-many-checks'
+  | 'no-run';
+
+/** `count` on a stopped result is how many reruns were already started in this call. */
+export type RestartCancelledChecksResult =
+  | { readonly outcome: 'restarted'; readonly count: number }
+  | { readonly outcome: 'nothing-to-restart' }
+  | { readonly outcome: 'budget-used' }
+  | { readonly outcome: 'refused'; readonly refusalKind: ForgeRefusalKind; readonly count?: number }
+  | { readonly outcome: 'ambiguous'; readonly count?: number }
+  | { readonly outcome: 'unavailable'; readonly reason: RestartCancelledChecksReason; readonly count?: number };
+
 export interface MergeForgeActionPort {
   performMergeForgeAction(request: MergeForgeActionRequest): Promise<MergeForgeActionResult>;
   readMergeBranchHead(request: MergeBranchHeadRequest): Promise<MergeBranchHeadResult>;
+  /**
+   * Optional: start the workflow runs of cancelled or timed-out checks of the exact head again,
+   * at most twice per run (the forge owns the attempts, so no local state is kept).
+   * An asked name that the forge does not list is passed over; `no-run` means that no cancelled check has a run.
+   * Never throws; an unclear answer stays `ambiguous` for the caller to reconcile by reading anew.
+   */
+  restartCancelledChecks?(request: RestartCancelledChecksRequest): Promise<RestartCancelledChecksResult>;
   isConfigured(): boolean;
 }
