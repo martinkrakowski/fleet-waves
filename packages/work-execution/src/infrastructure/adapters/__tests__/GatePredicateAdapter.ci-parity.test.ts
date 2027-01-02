@@ -85,7 +85,7 @@ class RecordingExecutor implements CommandExecutorPort {
   }
 
   async run(argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> {
-    if (argv[0] === 'test') {
+    if (argv[0] === 'test' || argv[0] === 'find') {
       return { exitCode: 0, signal: null, stdout: '', stderr: '' };
     }
     if (argv[0] === 'sh' && argv[1] === '-c' && (argv[2] ?? '').startsWith('command -v')) {
@@ -201,7 +201,7 @@ describe('GatePredicateAdapter CI parity (GATE1)', () => {
     class Overlap extends RecordingExecutor {
       override async run(argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> {
         const name = commandArgvOf(argv).find((entry) => /^(test|test:bin|test:e2e|scripts\/.*)$/.test(entry));
-        if (argv[0] === 'test' || argv.includes('git') || name === undefined) {
+        if (argv[0] === 'test' || argv[0] === 'find' || argv.includes('git') || name === undefined) {
           return super.run(argv, options);
         }
         besideAtStart[name] = [...running].sort();

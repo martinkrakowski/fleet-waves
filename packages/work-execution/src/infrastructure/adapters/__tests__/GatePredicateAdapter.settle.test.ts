@@ -67,7 +67,7 @@ class FakeHost implements CommandExecutorPort {
       }
       return ok('');
     }
-    if (argv[0] === 'tail') return ok('');
+    if (argv[0] === 'tail' || argv[0] === 'find') return ok('');
     if (argv[0] === 'sh' && argv[3] === 'fleet-gate-poll') {
       return this.poll(argv[5] as string, argv[6] as string, _options?.input);
     }
