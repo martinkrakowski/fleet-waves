@@ -728,7 +728,8 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
     if (!caseA && !caseB) {
       return refuse('revision-conflict');
     }
-    if (caseA && Date.parse(normalizedNowIso) < Date.parse(record.switchedAtIso as string)) {
+    const switchedAtIso = record.switchedAtIso;
+    if ((caseA || caseB) && switchedAtIso !== null && Date.parse(normalizedNowIso) < Date.parse(switchedAtIso)) {
       return refuse('invalid-clock');
     }
 

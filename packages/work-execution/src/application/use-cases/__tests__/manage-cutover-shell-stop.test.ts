@@ -888,4 +888,42 @@ describe('ManageCutoverUseCase rollback with the shell stop mark', () => {
       expect(await ownerOf(h)).toBe('platform');
     }
   });
+
+  it('a case-B retry with a time before the switch refuses before any write', async () => {
+    const shell = new ShellStopStandIn();
+    shell.revision = 1;
+    shell.answer = true;
+    let idleCalls = 0;
+    const h = await harness({
+      daemonPaused: true,
+      shell,
+      platformMergeIdle: async () => {
+        idleCalls += 1;
+        if (idleCalls === 1) throw new Error('disk gone');
+        return { status: 'idle' as const };
+      },
+    });
+    await h.repo.compareAndSet({ expectedRevision: 0, next: switchedRecord(1) });
+
+    const first = await new ManageCutoverUseCase(h.deps).execute(rollbackRequest());
+    expect(first).toEqual({ outcome: 'unknown', reason: 'platform-state-unreadable' });
+    expect(await h.repo.read()).toMatchObject({ status: 'ok', record: { state: 'rolled-back', revision: 2 } });
+
+    const daemonPauseWrite = vi.spyOn(h.deps.daemonPause, 'write');
+    const liftCallsBefore = shell.events.filter((event) => event === 'lift').length;
+    const pauseWritesBefore = daemonPauseWrite.mock.calls.length;
+    const journalBefore = await journalEntries(h, 'cutover/rollback@1');
+
+    const second = await new ManageCutoverUseCase(h.deps).execute(
+      rollbackRequest({ nowIso: '2026-11-01T00:00:00.000Z' }),
+    );
+    expect(second).toEqual({ outcome: 'refused', reason: 'invalid-clock' });
+    expect(daemonPauseWrite.mock.calls.length).toBe(pauseWritesBefore);
+    expect(shell.events.filter((event) => event === 'lift').length).toBe(liftCallsBefore);
+    expect(await journalEntries(h, 'cutover/rollback@1')).toEqual(journalBefore);
+    expect(await h.repo.read()).toMatchObject({ status: 'ok', record: { state: 'rolled-back', revision: 2 } });
+    expect(shell.revision).toBe(1);
+    expect(shell.answer).toBe(true);
+    expect(await ownerOf(h)).not.toBe('platform');
+  });
 });
