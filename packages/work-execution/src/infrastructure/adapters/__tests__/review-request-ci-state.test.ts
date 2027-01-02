@@ -268,6 +268,11 @@ describe('ReviewRequestAdapter.requestReview', () => {
       expect((await forwarded('code-review', { ...WITH_BOUNDARY, acceptedGaps: undefined })).reservedScope).toEqual(WITH_BOUNDARY);
     });
 
+    it('forwards a list of thirty-two accepted gaps whole', async () => {
+      const acceptedGaps = Array.from({ length: 32 }, (_, index) => `decision ${index}: ${'why '.repeat(index === 16 ? 100 : 30).trim()}`);
+      expect((await forwarded('code-review', { ...WITH_BOUNDARY, acceptedGaps })).reservedScope?.acceptedGaps).toEqual(acceptedGaps);
+    });
+
     it('drops a malformed input boundary and keeps the rest of the scope', async () => {
       const dropped: readonly (readonly [string, unknown])[] = [
         ['null', { ...WITH_BOUNDARY, inputBoundary: null }],
