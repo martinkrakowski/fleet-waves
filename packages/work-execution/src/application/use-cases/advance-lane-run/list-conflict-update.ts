@@ -12,7 +12,7 @@ import type { AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-
 import type { ExecutionJournalPort } from '../../ports/out/ExecutionJournalPort.out-port.js';
 import type { ReadMainConflictResult, RefreshFromMainResult, WorkspacePort } from '../../ports/out/WorkspacePort.out-port.js';
 import { BASE_REFRESH_REASON_CODE } from '../../../domain/base-refresh.js';
-import type { ActionJournalEntryRecord, AttemptRecord } from '../../../domain/execution-records.js';
+import type { ActionJournalEntryRecord, AttemptRecord, CommandCompletionReceipt } from '../../../domain/execution-records.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import { head12Of, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
@@ -20,7 +20,7 @@ import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-ca
 import {
   acceptPlaceOf, branchOf, closeUnknown, finishUpdate, isMovable, isPublished, moveOntoMain, parkMoved, unitCloneOf, updateOf,
 } from './slow-gate-base-update.js';
-import type { AcceptPass } from './slow-gate-base-update.js';
+import type { AcceptKeyPlace, AcceptPass } from './slow-gate-base-update.js';
 
 const WIRED = ['listConflictUpdate', 'prepareBrief', 'workOrderRepo', 'profileRead', 'worktreeInspect'] as const;
 
@@ -34,31 +34,66 @@ function isWired(deps: AdvanceLaneRunDependencies): deps is WiredDeps {
     deps.listConflictUpdate?.readMainConflict !== undefined && deps.listConflictUpdate.refreshFromMain !== undefined;
 }
 
-/** Replay a head that is about to be accepted, or answer null: the accept then goes on as without it. */
-export async function listConflictUpdateOf(pass: AcceptPass): Promise<AdvanceLaneRunResult | null> {
-  const { record, gathered } = pass;
+/** What both steps need of a pass: the dependencies, the place of the key and the attempt at its head. */
+interface Movable {
+  readonly deps: WiredDeps;
+  readonly place: AcceptKeyPlace;
+  readonly prior: AttemptRecord;
+  readonly receipt: CommandCompletionReceipt;
+}
+
+/** Null without the dependency and for an attempt that no replay can move. */
+function movableOf(pass: AcceptPass): Movable | null {
   const { deps } = pass.ctx;
   const place = acceptPlaceOf(pass.key);
-  const prior = gathered.latestAttempt;
+  const prior = pass.gathered.latestAttempt;
   if (!isWired(deps) || place === null || prior === null || head12Of(prior.artifacts?.headCommit ?? null) !== place.head12) {
     return null;
   }
   const receipt = prior.completionReceipt;
-  if (receipt?.authoritative !== true || !isMovable(pass, prior)) {
+  return receipt?.authoritative !== true || !isMovable(pass, prior) ? null : { deps, place, prior, receipt };
+}
+
+/**
+ * Settle a replay that an earlier pass began, or answer null: none was begun, or the branch is still at the head.
+ * Runs before the checks and the assessment: whatever they would say, a head the branch has left is neither accepted
+ * nor rejected, so no fix round starts on a branch that no attempt describes.
+ */
+export async function begunReplayOf(pass: AcceptPass): Promise<AdvanceLaneRunResult | null> {
+  const movable = movableOf(pass);
+  if (movable === null) {
     return null;
   }
-  // None of the three reads is caught: without the answer the branch may already have moved, and the next pass asks again.
-  const unlisted = updateOf(await deps.attemptRepo.listAttemptsByWorkOrder(record.workOrderId), prior);
-  if (unlisted !== null) {
-    return finishUpdate(pass, place, unlisted);
-  }
-  if (hasOpenReplay(await deps.executionJournal.listJournalEntriesForAttempt(prior.id), prior)) {
-    // Before the conflict is read: whatever that read answers, a head the branch has left is not accepted.
-    const branch = await branchOf(deps, prior);
-    if (branch !== 'at-head') {
-      return branch === 'moved' ? parkMoved(pass) : closeUnknown(pass);
+  const { deps, place, prior } = movable;
+  let saved: AttemptRecord | null;
+  try {
+    if (!hasOpenReplay(await deps.executionJournal.listJournalEntriesForAttempt(prior.id), prior)) {
+      return null;
     }
+    saved = updateOf(await deps.attemptRepo.listAttemptsByWorkOrder(pass.record.workOrderId), prior);
+  } catch {
+    // The branch may have moved. The key closes as unknown, which has a bound; an open key would ask without an end.
+    return closeUnknown(pass);
   }
+  if (saved !== null) {
+    return finishUpdate(pass, place, saved);
+  }
+  const branch = await branchOf(deps, prior);
+  if (branch === 'at-head') {
+    return null;
+  }
+  return branch === 'moved' ? parkMoved(pass) : closeUnknown(pass);
+}
+
+/** Replay a head that is about to be accepted, or answer null: the accept then goes on as without it. */
+export async function listConflictUpdateOf(pass: AcceptPass): Promise<AdvanceLaneRunResult | null> {
+  const movable = movableOf(pass);
+  if (movable === null) {
+    return null;
+  }
+  const { deps, place, prior, receipt } = movable;
+  const { record } = pass;
+  // Not caught: the key stays open and the next pass asks again. Every pass needs this journal before it comes here.
   const entries = await deps.runJournal.listForRun(record.runId);
   if (isPublished(entries) || updatedInRound(entries, record.round)) {
     return null;
