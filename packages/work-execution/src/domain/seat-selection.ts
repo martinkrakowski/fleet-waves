@@ -13,7 +13,7 @@ import {
   type SeatPlanRole,
   type SeatPlanSeat,
 } from './value-objects/SeatPlan.vo.js';
-import type { ProviderBudgetDecision } from './spend-ledger.js';
+import { providerOfModel, type ProviderBudgetDecision } from './spend-ledger.js';
 import { offeredSteps, type SeatAvailabilityFacts } from './seat-availability.js';
 import {
   MODEL_REFUSAL_CLASSES,
@@ -758,6 +758,81 @@ export function coolingSeatIds(input: {
     }
   }
   return cooling;
+}
+
+/** The rate limits of the seats' own models whose time can be read and does not lie after now. */
+function usableRateLimitsOf(
+  attempts: readonly AttemptRecord[],
+  modelOfSeat: ReadonlyMap<string, string>,
+  now: Date,
+): readonly AttemptRecord[] {
+  return attempts.filter((attempt) => {
+    const bound = attempt.seatSelection;
+    if (!bound || stopReasonOf(attempt) !== 'rate-limited') {
+      return false;
+    }
+    const updatedAt = parseIso(attempt.updatedAtIso);
+    return modelOfSeat.get(bound.seatId) === bound.model && updatedAt !== null && updatedAt.getTime() <= now.getTime();
+  });
+}
+
+/** The latest end of the rest of each model that one of these seats runs. */
+function latestEndByModel(
+  seats: readonly SeatCatalogSeat[],
+  limited: ReadonlyMap<string, SeatUnavailability>,
+): ReadonlyMap<string, string> {
+  const endOfModel = new Map<string, string>();
+  for (const seat of seats) {
+    const until = limited.get(seat.id)?.until;
+    if (until !== undefined && until > (endOfModel.get(seat.model) ?? '')) {
+      endOfModel.set(seat.model, until);
+    }
+  }
+  return endOfModel;
+}
+
+/**
+ * The free seats of a provider on one tool rest together while two of their models rest after a rate limit:
+ * each seat id with the end as ISO text, the second latest of the models' ends. A paid seat, a seat without a
+ * cost class and a seat without a provider never rest here. A refusal counts only for the model the seat still
+ * runs, and an attempt whose time cannot be read or lies after now counts for nothing (pure).
+ */
+export function accountLimitedSeatIds(input: {
+  readonly attempts: readonly AttemptRecord[];
+  readonly seats: readonly SeatCatalogSeat[];
+  readonly nowIso: string;
+  readonly restMinutes: number;
+}): ReadonlyMap<string, string> {
+  const now = parseIso(input.nowIso);
+  if (now === null) {
+    return new Map();
+  }
+  const groups = new Map<string, SeatCatalogSeat[]>();
+  const modelOfSeat = new Map<string, string>();
+  for (const seat of input.seats) {
+    const provider = seat.costClass === 'free' ? providerOfModel(seat.model) : 'unknown';
+    if (provider !== 'unknown') {
+      const key = JSON.stringify([seat.tool, provider]);
+      groups.set(key, [...(groups.get(key) ?? []), seat]);
+      modelOfSeat.set(seat.id, seat.model);
+    }
+  }
+  const limited = coolingSeatIds({
+    attempts: usableRateLimitsOf(input.attempts, modelOfSeat, now),
+    observations: [],
+    nowIso: input.nowIso,
+    cooldownMinutes: input.restMinutes,
+    observationCooldownMinutes: 0,
+  });
+  const resting = new Map<string, string>();
+  for (const group of groups.values()) {
+    const endOfModel = latestEndByModel(group, limited);
+    const secondLatest = [...endOfModel.values()].sort((a, b) => Date.parse(b) - Date.parse(a))[1];
+    if (secondLatest !== undefined) {
+      group.forEach((seat) => resting.set(seat.id, secondLatest));
+    }
+  }
+  return resting;
 }
 
 /**
