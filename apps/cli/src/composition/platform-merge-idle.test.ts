@@ -466,12 +466,28 @@ describe('createPlatformMergeIdle', () => {
       ['a clear no of the forge', [intent(mergePr), result(mergePr, 'not-started', 'forge-conflict')]],
       ['an open check, which writes nothing at the forge', [intent(`merge/${DIGEST_A}/42/001122334455/macos-verify/a1`)]],
       ['a damaged key without an intent that is ten minutes old', [result(mergePr, 'ambiguous', null, -10 * MINUTE_MS)]],
+      ['a damaged key with an old intent and a young result', [intent(mergePr, -20 * MINUTE_MS), result(mergePr, 'completed', null, 0), result(mergePr, 'completed', null, 0)]],
     ];
     for (const [name, entries] of settled) {
       expect(await statusAfter(0, entries, null), name).toBe('idle');
       expect(await statusAfter(5 * MINUTE_MS, entries, null), name).toBe('idle');
     }
-    expect(await statusAfter(0, [intent(mergePr)])).toBe('busy');
+    // readable control: an open write on the no-lease path is busy
+    expect(await statusAfter(0, [intent(mergePr)], null)).toBe('busy');
+  });
+
+  it('without a lease file waits for a young intent in a damaged key sequence', async () => {
+    const mergePr = mergeKey(DIGEST_A, 'merge-pr');
+    const old = -20 * MINUTE_MS;
+    const damaged: readonly (readonly [string, readonly LaneRunJournalEntryRecord[]])[] = [
+      ['a second intent after an old intent', [intent(mergePr, old), intent(mergePr)]],
+      ['a second intent after a settled key', [intent(mergePr, old), result(mergePr, 'completed', null, old), intent(mergePr)]],
+    ];
+    for (const [name, entries] of damaged) {
+      expect(await statusAfter(0, entries, null), name).toBe('busy');
+      expect(await statusAfter(10 * MINUTE_MS - 1, entries, null), name).toBe('busy');
+      expect(await statusAfter(10 * MINUTE_MS, entries, null), name).toBe('idle');
+    }
   });
 
   it('without a lease file is unknown when the journal cannot be read, also beside a busy repository', async () => {

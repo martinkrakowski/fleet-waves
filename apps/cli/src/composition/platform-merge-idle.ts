@@ -62,16 +62,15 @@ function isOpenWrite(entries: readonly LaneRunJournalEntryRecord[], nowIso: stri
   return provesNothing && mergeWriteMayStillLand(intent.recordedAtIso, nowIso);
 }
 
-/** The rule without a lease: `isOpenWrite` decides which keys count, and the intent's age bounds the wait. */
+/** The rule without a lease: `isOpenWrite` decides which keys count, and a young intent bounds the wait. */
 function isYoungOpenWrite(entries: readonly LaneRunJournalEntryRecord[], nowIso: string): boolean {
   if (!isOpenWrite(entries, nowIso)) {
     return false;
   }
-  const intent = entries.find((entry) => entry.kind === 'intent');
-  if (intent !== undefined) {
-    return mergeWriteMayStillLand(intent.recordedAtIso, nowIso);
-  }
-  return entries.some((entry) => mergeWriteMayStillLand(entry.recordedAtIso, nowIso));
+  // A damaged sequence may hold more than one intent; any of them may still land a write.
+  const intents = entries.filter((entry) => entry.kind === 'intent');
+  const timed = intents.length > 0 ? intents : entries;
+  return timed.some((entry) => mergeWriteMayStillLand(entry.recordedAtIso, nowIso));
 }
 
 function hasOpenForgeWrite(entries: readonly LaneRunJournalEntryRecord[], nowIso: string, isOpen: typeof isOpenWrite = isOpenWrite): boolean {
