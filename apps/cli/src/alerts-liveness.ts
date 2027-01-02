@@ -20,9 +20,13 @@ import {
 import {
   ConductorHaltAdapter,
   ConductorPassTraceAdapter,
+  CutoverRecordRepositoryAdapter,
+  mergeOwnerOf,
   ShellTrainStopAdapter,
   type ConductorHaltPort,
   type ConductorPassTracePort,
+  type CutoverRecordReadResult,
+  type CutoverRecordRepositoryPort,
   type ShellStopRead,
   type ShellTrainStopPort,
 } from '@fleet/work-execution';
@@ -49,6 +53,7 @@ export interface OwnerAlertLivenessOptions {
   readonly passTrace?: Pick<ConductorPassTracePort, 'list'>;
   readonly halt?: Pick<ConductorHaltPort, 'read'>;
   readonly trainStop?: Pick<ShellTrainStopPort, 'read'>;
+  readonly cutoverRecord?: Pick<CutoverRecordRepositoryPort, 'read'>;
 }
 
 type Unreadable = { readonly ok: false };
@@ -172,11 +177,11 @@ async function defaultTrainStop(trainStateDir: string): Promise<Pick<ShellTrainS
 }
 
 /** How the train stands to its stop mark; a reader that throws is unreadable. */
-async function readTrainStop(trainStop: Pick<ShellTrainStopPort, 'read'>): Promise<ShellStopRead['status']> {
+async function readTrainStop(trainStop: Pick<ShellTrainStopPort, 'read'>): Promise<ShellStopRead> {
   try {
-    return (await trainStop.read()).status;
+    return await trainStop.read();
   } catch {
-    return 'unreadable';
+    return { status: 'unreadable' };
   }
 }
 
@@ -262,8 +267,36 @@ export async function readOwnerAlertLivenessSignals(
 
   if (typeof options.trainStateDir === 'string' && options.trainStateDir !== '') {
     const stop = await readTrainStop(options.trainStop ?? (await defaultTrainStop(options.trainStateDir)));
-    if (stop === 'stopped') {
-      signals.trainStoppedOnPurpose = true;
+    if (stop.status === 'stopped') {
+      let recordRead: CutoverRecordReadResult;
+      try {
+        recordRead = await (
+          options.cutoverRecord ?? new CutoverRecordRepositoryAdapter({ stateDir: options.stateDir, readOnly: true })
+        ).read();
+      } catch {
+        recordRead = { status: 'unreadable' };
+      }
+      const owner = mergeOwnerOf(recordRead, stop);
+      if (owner === 'platform') {
+        signals.trainStoppedOnPurpose = true;
+      } else {
+        const markAtIso = stop.atIso;
+        if (isUsableInstant(markAtIso, nowMs)) {
+          let atIso: string = markAtIso;
+          if (recordRead.status === 'ok' && isUsableInstant(recordRead.record.updatedAtIso, nowMs)) {
+            const recordAtIso: string = recordRead.record.updatedAtIso;
+            if (Date.parse(recordAtIso) > Date.parse(atIso)) {
+              atIso = recordAtIso;
+            }
+          }
+          signals.trainLastTickAtIso = atIso;
+        } else {
+          unreadableSources.push('train-stop');
+        }
+        if (recordRead.status === 'unreadable' || recordRead.status === 'unknown-version') {
+          unreadableSources.push('cutover-record');
+        }
+      }
     } else {
       // A stop that is not answered yet is still watched: the train owes one more tick.
       const train = await readTrainTick(
@@ -272,7 +305,7 @@ export async function readOwnerAlertLivenessSignals(
       );
       if (train.atIso !== undefined) signals.trainLastTickAtIso = train.atIso;
       if (train.unreadable) unreadableSources.push('train-status');
-      if (stop === 'unreadable') unreadableSources.push('train-stop');
+      if (stop.status === 'unreadable') unreadableSources.push('train-stop');
     }
   }
 

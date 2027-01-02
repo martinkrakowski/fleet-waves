@@ -964,7 +964,7 @@ describe('ManageCutoverUseCase rollback with the shell stop mark', () => {
       const unbound = new ShellTrainStopAdapter();
       await writeFile(mark, `platform 2 ${NOW}\n`);
       await writeFile(join(dir, 'merge-owner.ack'), `platform 2 ${NOW}\n`);
-      expect(await bound.read()).toEqual({ status: 'stopped', revision: 2 });
+      expect(await bound.read()).toEqual({ status: 'stopped', revision: 2, atIso: NOW });
 
       const h = await harness({
         daemonPaused: true,
@@ -977,7 +977,7 @@ describe('ManageCutoverUseCase rollback with the shell stop mark', () => {
       expect(await h.repo.read()).toMatchObject({ status: 'ok', record: { state: 'rolled-back', revision: 2 } });
       expect(await journalEntries(h, 'cutover/rollback@1')).toEqual([expect.objectContaining({ kind: 'intent' })]);
       expect(await readFile(mark, 'utf8')).toBe(`platform 2 ${NOW}\n`);
-      expect(await bound.read()).toEqual({ status: 'stopped', revision: 2 });
+      expect(await bound.read()).toEqual({ status: 'stopped', revision: 2, atIso: NOW });
 
       const second = await new ManageCutoverUseCase({ ...h.deps, shellStop: bound }).execute(rollbackRequest());
       expect(second).toMatchObject({ outcome: 'completed', replayed: false, state: 'rolled-back', revision: 2 });
