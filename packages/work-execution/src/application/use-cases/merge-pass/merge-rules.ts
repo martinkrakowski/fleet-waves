@@ -386,7 +386,7 @@ async function judgeIdentity(facts: RuleFacts): Promise<Answer> {
 async function generatedFiles(facts: RuleFacts, files: readonly ListedFile[]): Promise<ReadonlySet<string>> {
   const present = files.filter((file) => file.status !== 'removed').map((file) => file.path);
   const code = present.filter((path) => CODE_FILE.test(path));
-  if (code.length > MAX_MARK_READS) {
+  if (present.length > MAX_MARK_READS) {
     throw new RuleStop('hold', 'too-many-generated-files');
   }
   const marked = await facts.withFirstLine(code, facts.entry.headOid, (line) => GENERATED_MARKS.includes(line));

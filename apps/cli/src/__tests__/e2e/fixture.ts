@@ -102,6 +102,8 @@ function runSshFixture(e2eDir: string, args: readonly string[]): FixtureLines {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: 90000,
+    // The sshd leaves this process tree: the script ends it when this process is killed before `stop`.
+    env: { ...process.env, FLEET_E2E_OWNER_PID: String(process.pid) },
   });
   try {
     return parseFixtureOutput(stdout);

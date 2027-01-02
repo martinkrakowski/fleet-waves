@@ -1,3 +1,4 @@
+import { BOARD_SOURCES } from "@fleet/shared";
 import { describe, expect, it } from "vitest";
 import {
   createFleetWebApiClient,
@@ -548,6 +549,57 @@ describe("loadBoardData", () => {
     expect(unread.map((reading) => reading.source)).toEqual(missing);
     expect(result.stale).toBe(true);
     expect(result.data.complete).toBe(false);
+  });
+
+  it("counts a reading older than the limit of the board as unread, with its time", async () => {
+    const loadAt = async (
+      source: string,
+      readAtIso: string | null,
+      forgeStaleMinutes: unknown = 15,
+    ) => {
+      const board = validBoard();
+      board.policy = {
+        forgeStaleMinutes,
+        declarationTtlMinutes: 90,
+        doneWindowDays: 14,
+      };
+      board.sources = boardSources().map((entry) =>
+        entry.source === source ? { ...entry, readAtIso } : entry,
+      );
+      const { client } = composedClient(() => boardEnvelope(board));
+      const result = await loadBoardData(client);
+      if (result.status !== "listed") return result.reason;
+      const reading = result.data.sources.find(
+        (entry) => entry.source === source,
+      );
+      return [result.stale, reading?.status, reading?.reason, reading?.readAtIso];
+    };
+    const atLimit = "2026-12-20T07:45:00.000Z";
+    const old = "2026-12-20T07:44:59.999Z";
+    for (const source of ["forge-observation", "owner-items"]) {
+      expect(await loadAt(source, atLimit)).toEqual([false, "read", null, atLimit]);
+      expect(await loadAt(source, old)).toEqual([true, "not-read", "too-old", old]);
+      expect(await loadAt(source, old, 16)).toEqual([false, "read", null, old]);
+      expect(await loadAt(source, "soon")).toEqual([true, "not-read", "too-old", "soon"]);
+      expect(await loadAt(source, null)).toEqual([false, "read", null, null]);
+    }
+    for (const limit of ["15", -1, 1.5, null]) {
+      expect(await loadAt("plans", atLimit, limit)).toBe(BOARD_SHAPE_REASON);
+    }
+  });
+
+  it("fills in every source of the shared list but the forge, which has one reading for each repository", async () => {
+    const board = validBoard();
+    board.sources = [];
+    const { client } = composedClient(() => boardEnvelope(board));
+    const result = await loadBoardData(client);
+    if (result.status !== "listed") throw new Error(result.reason);
+    expect(result.data.sources.map(({ source }) => source)).toEqual(
+      boardSources().flatMap(({ source }) =>
+        source === "forge-observation" ? [] : [source],
+      ),
+    );
+    expect(BOARD_SOURCES).toEqual(boardSources().map(({ source }) => source));
   });
 
   it("does not call a board stale for a source that is not set up", async () => {
