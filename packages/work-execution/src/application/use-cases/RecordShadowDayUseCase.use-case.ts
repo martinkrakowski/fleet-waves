@@ -610,7 +610,7 @@ function currentLiveRows(
   return current;
 }
 
-/** The parked keys that the queue dropped and does not hold as live, each named once; null when an order cannot be told. */
+/** The parked keys whose newest row the queue dropped, each named once; null when an order cannot be told. */
 function parkedAndDroppedKeys(
   parkedKeys: readonly IntakeKey[],
   queueEntries: readonly MergeQueueEntryRecord[],
@@ -618,9 +618,7 @@ function parkedAndDroppedKeys(
 ): readonly IntakeKey[] | null {
   const named = new Map<string, IntakeKey>();
   for (const key of parkedKeys) {
-    const matching = rowsOfKey(queueEntries, key);
-    if (newestRows(matching)?.some((entry) => isShadowEffectivelyLive(entry, journalEntries))) continue;
-    const dropped = newestRowDropped(matching, journalEntries);
+    const dropped = newestRowDropped(rowsOfKey(queueEntries, key), journalEntries);
     if (dropped === null) return null;
     if (dropped) named.set(intakeKeyIdentity(key), key);
   }

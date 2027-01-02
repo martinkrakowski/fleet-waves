@@ -22,6 +22,9 @@ beforeEach(() => { vi.mocked(evaluateShadowIntake).mockClear(); });
 
 const REPOSITORY = { owner: 'octo', repo: 'train' };
 const REPO_DIGEST = '0123456789ab';
+/** A repository that is known under two names, and the digest of its older one. */
+const RENAMED = { owner: 'martinkrakowski', repo: 'fleet-waves' };
+const OLDER_DIGEST = 'bbbbbbbbbbbb';
 const POSTER = 'fleet-bot';
 const DAY = '2026-11-16';
 const NOW = '2026-11-17T12:00:00.000Z';
@@ -133,13 +136,14 @@ interface HarnessOptions {
   readonly receipt?: boolean;
   readonly nowIso?: () => string;
   readonly unreadable?: 'queue' | 'journal';
+  readonly repository?: typeof REPOSITORY;
 }
 interface StoredLedger {
   readonly revision: number;
   readonly days: readonly { readonly verdicts: Readonly<Partial<Record<CutoverShadowCriterion, unknown>>> }[];
 }
 function makeHarness(fixture: Fixture, options: HarnessOptions = {}) {
-  const { forge, lacking = [], receipt = false, unreadable } = options;
+  const { forge, lacking = [], receipt = false, unreadable, repository = REPOSITORY } = options;
   let now = NOW;
   let stored: StoredLedger | null = null;
   const calls = { events: 0, state: 0, queue: 0, journal: 0, daemon: 0, checkState: 0, import: 0, save: 0 };
@@ -173,14 +177,14 @@ function makeHarness(fixture: Fixture, options: HarnessOptions = {}) {
       return { outcome: 'dry-run', unknownBySource: { queue: [], parked: [], inprogress: [] }, keys: fixture.importKeys, keysTruncated: false };
     } },
     sleep: async (ms: number) => { now = new Date(Date.parse(now) + ms).toISOString(); },
-    computeDigest: sha256HexDigest, repoDigestOf: () => REPO_DIGEST, releaseSha: async () => RELEASE,
+    computeDigest: sha256HexDigest, repoDigestOf: ({ repo }: typeof REPOSITORY) => (repo === 'fleet-v2' ? OLDER_DIGEST : REPO_DIGEST), releaseSha: async () => RELEASE,
     nowIso: options.nowIso ?? (() => now), settings: { excludeBatchMerges: false },
     conducted: { repository: REPOSITORY, facts: conductedFacts(lacking, receipt) },
     ...(forge === undefined ? {} : { outsideFacts: { forge: { readForgeMerge }, posterLogin: POSTER } }),
   } as unknown as RecordShadowDayDependencies;
   const useCase = new RecordShadowDayUseCase(deps);
   const record = (deadlineIso = DEADLINE): Promise<RecordShadowDayResult> =>
-    useCase.execute({ repository: REPOSITORY, legacyStateDir: '/state/legacy', day: DAY, deadlineIso });
+    useCase.execute({ repository, legacyStateDir: '/state/legacy', day: DAY, deadlineIso });
   return { record, calls, requests, stored: (): StoredLedger | null => stored };
 }
 type Harness = ReturnType<typeof makeHarness>;
@@ -287,7 +291,7 @@ describe('RecordShadowDayUseCase with outside facts', () => {
       ['state dropped', parkedFixture([dropped]), named, 'pass'],
       ['two dropped entries', parkedFixture([dropped, dropped]), named, 'pass'],
       ['would-drop after the entry was queued', parkedFixture([queued], [shadowResult('would-drop')]), named, 'pass'],
-      ['dropped and live again', parkedFixture([dropped, queued]), [], 'pass'],
+      ['dropped and live again', parkedFixture([dropped, queueEntry(20, HEAD_PARKED, 'queued', DROPPED_AT)]), [], 'pass'],
       ['no entry', parkedFixture(), [], 'fail'],
       ['dropped at another head', parkedFixture([queueEntry(20, HEAD_B, 'dropped')]), [], 'fail'],
       ['dropped on another base', parkedFixture([{ ...dropped, baseBranch: 'chain/x' } as MergeQueueEntryRecord]), [], 'fail'],
@@ -320,7 +324,7 @@ describe('RecordShadowDayUseCase with outside facts', () => {
   /** S8 of a day with these rows, in both orders of the list: stored with this verdict, or open and not stored. */
   async function expectS8(name: string, rows: readonly MergeQueueEntryRecord[], verdict: 'pass' | 'fail' | 'open', keys: readonly unknown[] = []): Promise<void> {
     for (const order of [rows, [...rows].reverse()]) {
-      const harness = makeHarness(parkedFixture(order), { forge: () => null });
+      const harness = makeHarness(parkedFixture(order), { forge: () => null, repository: RENAMED });
       const result = await harness.record();
       expect(namedKeys(), name).toEqual([keys, keys]);
       if (verdict === 'open') {
@@ -344,20 +348,25 @@ describe('RecordShadowDayUseCase with outside facts', () => {
     await expectS8('dropped, then dropped', [parkedRow('dropped', EARLY), parkedRow('dropped', LATE)], 'pass', NAMED);
     await expectS8('the same time, both dropped', [parkedRow('dropped', EARLY), parkedRow('dropped', EARLY)], 'pass', NAMED);
     await expectS8('the same time, dropped and superseded', [parkedRow('dropped', EARLY), parkedRow('superseded', EARLY)], 'open');
+    await expectS8('the same time, dropped and queued', [parkedRow('dropped', EARLY), parkedRow('queued', EARLY)], 'open');
     await expectS8('one unreadable time', [parkedRow('dropped', EARLY), parkedRow('dropped', 'not-a-time')], 'open');
   });
 
   it('lets a live row count only when no newer row ended, and leaves S8 open when that cannot be told', async () => {
     await expectS8('queued, then merged', [parkedRow('queued', EARLY), parkedRow('merged', LATE)], 'fail');
     await expectS8('queued, then dropped', [parkedRow('queued', EARLY), parkedRow('dropped', LATE)], 'pass', NAMED);
-    await expectS8('the same time, dropped and queued', [parkedRow('dropped', EARLY), parkedRow('queued', EARLY)], 'pass');
+    await expectS8('the same time, superseded and queued', [parkedRow('superseded', EARLY), parkedRow('queued', EARLY)], 'pass');
+    await expectS8('the same time, merged and queued', [parkedRow('merged', EARLY), parkedRow('queued', EARLY)], 'pass');
     const other = (state: string, atIso: string): MergeQueueEntryRecord => queueEntry(7, mergeHead(7), state, atIso);
+    await expectS8('not parked, the same time, dropped and queued', [parkedRow('dropped', EARLY), other('dropped', ENQUEUED_AT)], 'pass', NAMED);
     await expectS8('not parked, one unreadable time', [parkedRow('dropped', EARLY), other('merged', 'not-a-time')], 'open', NAMED);
   });
 
   it('fails a key that the queue holds as live twice', async () => {
     await expectS8('the same time', [parkedRow('queued', EARLY), parkedRow('queued', EARLY)], 'fail');
     await expectS8('one after the other', [parkedRow('queued', EARLY), parkedRow('queued', LATE)], 'fail');
+    const olderName = { ...parkedRow('queued', EARLY), repoDigest: OLDER_DIGEST };
+    await expectS8('the same time, under both names', [parkedRow('queued', EARLY), olderName], 'fail');
   });
 
   it('records exactly as before without the new dependency', async () => {
