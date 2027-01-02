@@ -173,11 +173,67 @@ describe.each(['opencode', 'cli'] as const)('the %s transport', (kind) => {
   });
 });
 
-describe.each(PARSERS)('%s, a failing answer that breaks off inside its findings', (_name, parse) => {
-  it('is named as cut off although its block is closed, and its findings are not used', () => {
-    // The shape of a recorded answer: prose, two whole findings, then a tail where the array should have ended.
-    const findings = [finding('major'), finding('minor', 'Dead branch.')].map((entry) => JSON.stringify(entry)).join(',');
-    const reply = `I read the change.\n\n${FENCE}json\n{"verdict":"FAIL","findings":[${findings}],"}\n${FENCE}\n`;
-    expect(parse(reply)).toEqual(UNREAD);
+describe.each(PARSERS)('%s, a closed block whose json breaks off behind a whole finding', (_name, parse) => {
+  const CUT_OFF = 'unparseable-verdict-truncated';
+  const head = (verdict: string): string => `{"verdict":"${verdict}","findings":[`;
+  const list = (...findings: readonly unknown[]): string => findings.map((entry) => JSON.stringify(entry)).join(',');
+  const block = (json: string): string => `I read the change.\n\n${closed(json)}\n`;
+  /** Its one quote and its brace read as JSON only when the escape is honoured. */
+  const SUMMARY = 'Reads `"}` and `a[1]}` past the end \\ of it.';
+  const TWO = list(finding('major', SUMMARY), finding('minor', 'Dead branch.'));
+  /** What stood behind the last finding in recorded answers. */
+  const BROKEN_ENDS = ['', '\n]', '],"}', '],"\n}', ',', ']'] as const;
+
+  it.each(BROKEN_ENDS)('reads a failing answer that ends in %j as fail with all its findings', (end) => {
+    expect(parse(block(head('FAIL') + TWO + end))).toEqual({
+      result: 'fail',
+      findings: [
+        expect.objectContaining({ findingId: 'review-1', severity: 'major', summary: SUMMARY }),
+        expect.objectContaining({ findingId: 'review-2', severity: 'minor', summary: 'Dead branch.' }),
+      ],
+    });
+  });
+
+  it('reads a PASS verdict that carries a blocker as fail, like a whole answer', () => {
+    expect(parse(block(head('PASS') + list(finding('blocker')))).result).toBe('fail');
+  });
+
+  it.each(BROKEN_ENDS)('never reads an answer without a blocker or major that ends in %j', (end) => {
+    for (const start of [head('PASS'), head('PASS') + list(finding('nit')), head('FAIL') + list(finding('minor')), head('FAIL')]) {
+      expect(parse(block(start + end)), start).toMatchObject({ result: 'unknown', findings: [] });
+    }
+    // The same major makes the same end readable: the end is not what is refused here.
+    expect(parse(block(head('FAIL') + list(finding('major')) + end)).result).toBe('fail');
+  });
+
+  it('keeps an answer unread when its last finding is cut, at every length', () => {
+    const first = head('FAIL') + list(finding('major'));
+    const second = `,${list(finding('major', 'The second defect.'))}`;
+    for (let length = 2; length < second.length; length += 1) {
+      expect(parse(block(first + second.slice(0, length))), String(length)).toEqual({ result: 'unknown', findings: [], unknownReason: CUT_OFF });
+    }
+    expect(parse(block(first + second)).findings).toHaveLength(2);
+  });
+
+  it('keeps an answer unread when a repaired end would hide another fault', () => {
+    const major = list(finding('major'));
+    const broken = [
+      `${head('FAIL')}${major}],"note":"x"`,
+      `${head('FAIL')}${major}] and more text`,
+      `${head('FAIL')}${major} ${major}`,
+      `{"findings":[${major}`,
+      `{"note":"x","verdict":"FAIL","findings":[${major}`,
+      `{"verdict":"PASS",${head('FAIL').slice(1)}${major}`,
+      head('FAIL') + list({ severity: 'major', file: '../a.ts', line: 3, summary: 'Outside.' }),
+      head('FAIL') + list(finding('major', 'x'.repeat(MAX_FINDING_SUMMARY_LENGTH + 1))),
+      head('FAIL') + major.replace('"line"', '"line":1,"line"'),
+    ];
+    for (const json of broken) {
+      expect(parse(block(json)), json.slice(0, 60)).toMatchObject({ result: 'unknown', findings: [] });
+    }
+  });
+
+  it('keeps a broken end unread when the block itself is not closed', () => {
+    expect(parse(damaged(head('FAIL') + TWO, ''))).toEqual(UNREAD);
   });
 });
