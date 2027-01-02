@@ -817,6 +817,8 @@ describe('S2 refusal paths fail closed', () => {
     const stateDir = tempDir();
     const stub = ghStub();
     let skewMs = 0;
+    // The clock of the tick moves only by the skew: the time the tick itself takes on a busy disk would eat the 3 s.
+    const startMs = Date.now();
     const baseRunner = runnerOf(stub);
     const runtime = createFleetCliRuntime({
       stateDir,
@@ -829,7 +831,7 @@ describe('S2 refusal paths fail closed', () => {
         }
         return baseRunner(args, timeoutMs);
       },
-      daemonNow: () => new Date(Date.now() + skewMs).toISOString(),
+      daemonNow: () => new Date(startMs + skewMs).toISOString(),
       daemonSleep: async () => {},
     });
     await enqueue(runtime, 1);

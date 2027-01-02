@@ -11,7 +11,7 @@ import { mkdtempSync, rmSync, promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   LaneRunJournalAdapter,
@@ -35,6 +35,10 @@ const JOURNAL_KEY = `merge/${DIGEST}/7/${HEAD12}/merge-pr`;
 const REPOSITORY_ARG = `${OWNER}/${REPO}`;
 
 const tempDirs: string[] = [];
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 afterAll(() => {
   for (const dir of tempDirs) {
@@ -413,6 +417,9 @@ describe('merge decide', () => {
     const { runtime, stateDir } = runtimeFor({ [REPOSITORY_ARG]: shadowRepo() }, greenForgeFake().run);
     await seedQueueEntry(runtime);
 
+    // Only the clock stands still: the budget of a decide is not what this race is about, and the synced journal
+    // writes can outlast it on a busy disk. A decide that never ends still meets the time limit of the test.
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() });
     const [first, second] = await Promise.all([
       runDecide(runtime, decideArgv()),
       runDecide(runtime, decideArgv()),
