@@ -574,6 +574,7 @@ describe('owner alert plan', () => {
           return {
             open: { trainLastTickAtIso: ago(now, 35) },
             clear: { trainLastTickAtIso: ago(now, 1) },
+            off: { trainLastTickAtIso: ago(now, 35), trainStoppedOnPurpose: true },
             unreadable,
           };
         case 'agy-quiet':
@@ -765,6 +766,33 @@ describe('owner alert plan', () => {
       expect(texts, JSON.stringify(signals)).toEqual(['I cannot read the list of problems.']);
       expect(state.topics['conductor-quiet'].announced).toBe(true);
     }
+  });
+
+  it('closes an announced quiet train silently when it is stopped on purpose', () => {
+    const quiet = atNoon({ trainLastTickAtIso: '2026-03-10T15:25:00Z' });
+    expect(quiet.messages.map(({ topics }) => topics)).toEqual([['train-quiet']]);
+
+    let state = quiet.nextState;
+    // Long enough for a solved message and for a source that cannot be read to be told.
+    for (const now of ['2026-03-10T18:00:00Z', '2026-03-10T18:10:00Z', '2026-03-10T18:20:00Z']) {
+      const stopped = plan({ trainStoppedOnPurpose: true }, {}, state, now);
+      expect(stopped.messages).toEqual([]);
+      expect(stopped.nextState.topics['train-quiet']).toMatchObject({ active: false, announced: false });
+      expect(stopped.nextState.topics['source-unreadable'].unreadableStreak).toBe(0);
+      state = stopped.nextState;
+    }
+  });
+
+  it('refuses a stopped flag that is not a boolean', () => {
+    const quiet = atNoon({ trainLastTickAtIso: '2026-03-10T15:25:00Z' });
+    // The train ticks again, so without the refusal the tick would be readable and the topic on its way to solved.
+    const signals = { trainLastTickAtIso: '2026-03-10T18:00:00Z', trainStoppedOnPurpose: 'yes' };
+    const first = plan(signals as unknown as OwnerAlertSignals, {}, quiet.nextState, '2026-03-10T18:00:00Z');
+    const second = plan(signals as unknown as OwnerAlertSignals, {}, first.nextState, '2026-03-10T18:20:00Z');
+
+    expect([...first.messages, ...second.messages]).toEqual([]);
+    expect(second.nextState.topics['source-unreadable'].unreadableStreak).toBe(2);
+    expect(second.nextState.topics['train-quiet']).toMatchObject({ announced: true, firstEmptyAtIso: null });
   });
 
   it('does not call releases good again when their count is no longer given', () => {
