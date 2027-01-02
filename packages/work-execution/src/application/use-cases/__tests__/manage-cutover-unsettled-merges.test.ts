@@ -116,6 +116,33 @@ describe('ManageCutoverUseCase unsettled live merges', () => {
     expect(await s.useCase.execute(requestFor(move))).toEqual(expectedCompleted(move, defaultNow(move)));
     expect(s.reader).toHaveBeenLastCalledWith(undefined);
   });
+  it.each(['switch', 'retire'] as const)('a %s never throws on a malformed merge element', async (move) => {
+    const base = await (await setup({ move, reader: async () => ({ status: 'unreadable' }) })).useCase.execute({ move: 'status' });
+    const bads: readonly unknown[] = [null, undefined, 7, 'merge', { ...merge(59, 'unknown'), pullRequest: null }, { ...merge(59, 'unknown'), sinceIso: 7 }];
+    for (const bad of bads) {
+      const s = await setup({ move, reader: async () => ({ status: 'ok', merges: [bad] }) as unknown as Awaited<ReturnType<Reader>> });
+      const before = await s.state();
+      expect(await s.useCase.execute(requestFor(move))).toEqual({ outcome: 'unknown', reason: 'merge-results-unreadable' });
+      expect(await s.state()).toEqual(before);
+      expect(await s.useCase.execute({ move: 'status' })).toEqual(base);
+    }
+  });
+  it.each(['switch', 'retire'] as const)('a %s holds for an old merge with an unrecognised forge answer', async (move) => {
+    const base = await (await setup({ move, reader: async () => ({ status: 'unreadable' }) })).useCase.execute({ move: 'status' });
+    const silent = { ...merge(61, 'unknown', iso(-SETTLE_MS * 2)), forge: 'error' } as unknown as UnsettledMerge;
+    const s = await setup({ move, reader: async () => ({ status: 'ok', merges: [silent] }) });
+    const before = await s.state();
+    expect(await s.useCase.execute(requestFor(move))).toEqual({ outcome: 'refused', reason: 'merge-result-unknown', failed: ['pull-61'] });
+    expect(await s.state()).toEqual(before);
+    expect(await s.useCase.execute({ move: 'status' })).toEqual({
+      ...base, unsettledMerges: [{ ...silent, forge: 'unknown' }], unsettledMergesRead: 'ok',
+    });
+  });
+  it('shows only the known merge fields in status', async () => {
+    const shown = merge(63, 'unknown');
+    const s = await setup({ move: 'switch', reader: async () => ({ status: 'ok', merges: [{ ...shown, extra: 'not-yours' }] }) });
+    expect(await s.useCase.execute({ move: 'status' })).toEqual({ ...baseStatus, unsettledMerges: [shown], unsettledMergesRead: 'ok' });
+  });
   it('takes the age of a merge from before the question', async () => {
     for (const move of ['switch', 'retire'] as const) {
       const young = merge(21, 'not-merged', iso(-SETTLE_MS + 1));

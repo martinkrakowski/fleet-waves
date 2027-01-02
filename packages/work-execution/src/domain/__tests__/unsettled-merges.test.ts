@@ -5,8 +5,8 @@ import type { LaneRunJournalEntryKind, LaneRunJournalEntryRecord, LaneRunJournal
 import { buildMergeKey } from '../lane-run-keys.js';
 import type { LaneRunKeyResult } from '../lane-run-keys.js';
 import { MERGE_SETTLE_MS } from '../merge-pass-transitions.js';
-import { holdsNextStep, openLiveMerges } from '../unsettled-merges.js';
-import type { OpenLiveMerge } from '../unsettled-merges.js';
+import { holdsNextStep, openLiveMerges, readUnsettledMerge } from '../unsettled-merges.js';
+import type { OpenLiveMerge, UnsettledMerge } from '../unsettled-merges.js';
 
 const REPO = '0123456789ab';
 const BASE = Date.parse('2026-11-05T10:00:00.000Z');
@@ -87,9 +87,29 @@ describe('holdsNextStep', () => {
   it('holds the next step for ten minutes or while the forge is silent', () => {
     const sinceIso = at(0);
     const base: OpenLiveMerge = { key: mergeKey(1, '111111111111'), pullRequest: 1, head12: '111111111111', sinceIso };
-    const times = [at(MERGE_SETTLE_MS - 1), at(MERGE_SETTLE_MS), at(-60_000), 'not-a-time'];
-    expect(times.map((nowIso) => holdsNextStep({ ...base, forge: 'merged' }, nowIso))).toEqual([false, false, false, false]);
-    expect(times.map((nowIso) => holdsNextStep({ ...base, forge: 'unknown' }, nowIso))).toEqual([true, true, true, true]);
-    expect(times.map((nowIso) => holdsNextStep({ ...base, forge: 'not-merged' }, nowIso))).toEqual([true, false, true, true]);
+    const times = [at(MERGE_SETTLE_MS - 1), at(MERGE_SETTLE_MS), at(MERGE_SETTLE_MS * 2), at(-60_000), 'not-a-time'];
+    expect(times.map((nowIso) => holdsNextStep({ ...base, forge: 'merged' }, nowIso))).toEqual([false, false, false, false, false]);
+    expect(times.map((nowIso) => holdsNextStep({ ...base, forge: 'unknown' }, nowIso))).toEqual([true, true, true, true, true]);
+    expect(times.map((nowIso) => holdsNextStep({ ...base, forge: 'not-merged' }, nowIso))).toEqual([true, false, false, true, true]);
+    const silentForges = [undefined, 'error', '', 'unknown-state'] as unknown as UnsettledMerge['forge'][];
+    for (const forge of silentForges) {
+      expect(times.map((nowIso) => holdsNextStep({ ...base, forge }, nowIso))).toEqual([true, true, true, true, true]);
+    }
+    expect(holdsNextStep(null as unknown as UnsettledMerge, at(MERGE_SETTLE_MS * 2))).toBe(true);
+  });
+});
+
+describe('readUnsettledMerge', () => {
+  it('keeps only the five known fields and refuses malformed elements', () => {
+    const expected: UnsettledMerge = {
+      key: mergeKey(7, '777777777777'), pullRequest: 7, head12: '777777777777', sinceIso: at(0), forge: 'unknown',
+    };
+    expect(readUnsettledMerge({ ...expected, extra: 'not-yours' })).toEqual(expected);
+    for (const forge of ['merged', 'not-merged', 'unknown', undefined, 'error']) {
+      expect(readUnsettledMerge({ ...expected, forge })).toEqual({ ...expected, forge: forge === 'merged' || forge === 'not-merged' ? forge : 'unknown' });
+    }
+    for (const bad of [null, undefined, 7, 'merge', [], { ...expected, pullRequest: null }, { ...expected, sinceIso: 7 }, { ...expected, key: 7 }, { ...expected, head12: null }]) {
+      expect(readUnsettledMerge(bad)).toBe(null);
+    }
   });
 });

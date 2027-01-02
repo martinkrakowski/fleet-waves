@@ -7,6 +7,7 @@
 import type { LaneRunJournalEntryRecord } from './lane-run-journal.js';
 import { parseLaneRunKey } from './lane-run-keys.js';
 import { mergeWriteMayStillLand } from './merge-pass-transitions.js';
+import { snapshotPlainDataRecord } from './plain-record-reads.js';
 
 /** One `merge-pr` intent with a minted id and no closing result in the journal. */
 export interface OpenLiveMerge {
@@ -64,9 +65,49 @@ export function openLiveMerges(entries: readonly LaneRunJournalEntryRecord[]): r
   return merges;
 }
 
-/** Whether a merge still holds the next cutover step: ten minutes from the intent for `not-merged`, while silent for `unknown`. */
+/**
+ * One validated `UnsettledMerge` from a reader answer, or null when the element
+ * is not a plain record with the required fields. Extra fields are dropped; a
+ * forge answer outside the known answers reads as `unknown`, so it holds the
+ * next step rather than quietly letting the switch go on. Pure: never throws.
+ */
+export function readUnsettledMerge(value: unknown): UnsettledMerge | null {
+  let record: Record<string, unknown> | null;
+  try {
+    record = snapshotPlainDataRecord(value);
+  } catch {
+    return null;
+  }
+  if (record === null) return null;
+  const { key, pullRequest, head12, sinceIso, forge } = record;
+  if (
+    typeof key !== 'string' ||
+    typeof head12 !== 'string' ||
+    typeof sinceIso !== 'string' ||
+    typeof pullRequest !== 'number' ||
+    !Number.isSafeInteger(pullRequest) ||
+    pullRequest < 1
+  ) {
+    return null;
+  }
+  return {
+    key,
+    pullRequest,
+    head12,
+    sinceIso,
+    forge: forge === 'merged' || forge === 'not-merged' ? forge : 'unknown',
+  };
+}
+
+/**
+ * Whether a merge still holds the next cutover step: ten minutes from the intent
+ * for `not-merged`, while silent for `unknown`. Any answer other than `merged`
+ * or `not-merged` holds, so an absent or unrecognised forge answer never lets
+ * the switch go on.
+ */
 export function holdsNextStep(merge: UnsettledMerge, nowIso: string): boolean {
+  if (merge === null || typeof merge !== 'object') return true;
   if (merge.forge === 'merged') return false;
-  if (merge.forge === 'unknown') return true;
-  return mergeWriteMayStillLand(merge.sinceIso, nowIso);
+  if (merge.forge === 'not-merged') return mergeWriteMayStillLand(merge.sinceIso, nowIso);
+  return true;
 }

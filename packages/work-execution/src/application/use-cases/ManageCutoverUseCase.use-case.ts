@@ -42,7 +42,7 @@ import {
 } from '../../domain/cutover-records.js';
 import { mergeOwnerOf, type ShellStopRead } from '../../domain/merge-owner.js';
 import { buildReleasedParkEntry } from '../../domain/merge-pass-transitions.js';
-import { holdsNextStep } from '../../domain/unsettled-merges.js';
+import { holdsNextStep, readUnsettledMerge } from '../../domain/unsettled-merges.js';
 import type { UnsettledMerge } from '../../domain/unsettled-merges.js';
 import { readMergeQueueEntryRecord, type MergeQueueEntryRecord } from '../../domain/merge-queue-records.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
@@ -169,6 +169,8 @@ const MAX_MERGE_POLICY_REPOS = 500;
 const MAX_MERGE_QUEUE_ENTRIES = 10_000;
 /** The most shadow-park journal entries one switch lists before refusing. */
 const MAX_SHADOW_PARK_JOURNAL_ENTRIES = MAX_CUTOVER_JOURNAL_ENTRIES;
+/** The most live merges one reader answer may carry. */
+const MAX_UNSETTLED_MERGES = 10_000;
 
 /** The release counts a completed switch reports (SW2b2). */
 interface SwitchParkCounts {
@@ -555,8 +557,16 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
     if (read.kind === 'threw') return { status: 'unreadable' };
     const answer = read.value;
     if (answer === null || typeof answer !== 'object' || !('status' in answer)) return { status: 'unreadable' };
-    if (answer.status === 'unreadable' || answer.status !== 'ok' || !Array.isArray(answer.merges)) return { status: 'unreadable' };
-    return { status: 'ok', merges: answer.merges };
+    if (answer.status === 'unreadable' || answer.status !== 'ok') return { status: 'unreadable' };
+    const listed = readBoundedDenseArray(answer.merges, MAX_UNSETTLED_MERGES);
+    if (listed === null) return { status: 'unreadable' };
+    const merges: UnsettledMerge[] = [];
+    for (const element of listed.array) {
+      const merge = readUnsettledMerge(element);
+      if (merge === null) return { status: 'unreadable' };
+      merges.push(merge);
+    }
+    return { status: 'ok', merges };
   }
 
   private async status(request: ManageCutoverStatusRequest): Promise<ManageCutoverResult> {
