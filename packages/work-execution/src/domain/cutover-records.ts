@@ -234,16 +234,18 @@ export function canonicalCutoverRollbackPayload(input: {
 }
 
 /**
- * The deterministic text the F129 switch intent digest covers. `trainPausedBefore` is the last
- * key and is what the pass that appends the intent read from the train-pause store: the journal
+ * The deterministic text the F129 switch intent digest covers. `trainPausedBefore` is what the pass that appends the intent read from the train-pause store: the journal
  * intent carries no field of its own for it, so the digest is where a replay finds it again.
  * Left out, the text is the four-key payload of an intent recorded before the key existed.
+ * `shellStopBound` is the last key and is there only when the switch was begun with the shell
+ * stop port, so the text of a switch begun without it stays as it was.
  */
 export function canonicalCutoverSwitchPayload(input: {
   readonly expectedRevision: number;
   readonly operationId: string;
   readonly relaunchPlanDigest: string;
   readonly trainPausedBefore?: boolean;
+  readonly shellStopBound?: true;
 }): string {
   return JSON.stringify({
     move: 'switch',
@@ -251,6 +253,7 @@ export function canonicalCutoverSwitchPayload(input: {
     operationId: input.operationId,
     relaunchPlanDigest: input.relaunchPlanDigest,
     trainPausedBefore: input.trainPausedBefore,
+    shellStopBound: input.shellStopBound,
   });
 }
 
