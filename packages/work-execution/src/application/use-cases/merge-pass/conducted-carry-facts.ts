@@ -17,11 +17,14 @@ import { RECEIPT_CARRY_MAX_CHAIN_LINKS } from '../../../domain/receipt-carry.js'
 import type { CiStatePort } from '../../ports/out/CiStatePort.out-port.js';
 import type { ReceiptCarryEvidencePort } from '../../ports/out/ReceiptCarryEvidencePort.out-port.js';
 import { readEvidence, walkPremergeCarry, type PremergeCarryAnchor } from './premerge-carry-facts.js';
+import { type CarryQualityPorts } from '../advance-lane-run/index.js';
 
 export interface ConductedCarryDependencies {
   readonly receiptCarryEvidence?: ReceiptCarryEvidencePort;
   readonly ciState?: CiStatePort;
   readonly journal?: { listForRun(runId: string): Promise<readonly LaneRunJournalEntryRecord[]> };
+  /** Optional ports for the shared carry CI read (QUALITY-2). When absent, every red check counts as today. */
+  readonly carryQuality?: CarryQualityPorts;
   readonly isProxy: IsProxy;
   readonly nowIso: () => string;
 }
@@ -127,7 +130,7 @@ export async function gatherConductedPremergeCarry(
 
     const anchor: PremergeCarryAnchor = { baseBranch, reviewedHeadOid, reviewedPaths: reviewedPaths as readonly string[] };
     const out = await walkPremergeCarry(
-      { ciState: deps.ciState, isProxy: deps.isProxy },
+      { ciState: deps.ciState, isProxy: deps.isProxy, carryQuality: deps.carryQuality },
       evidencePort,
       { entry, mirrorDigest: request.mirrorDigest },
       anchor,

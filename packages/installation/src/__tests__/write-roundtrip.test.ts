@@ -439,7 +439,11 @@ const fullV2File = {
     stateDir: '/var/lib/fleet',
     unitDir: '/etc/systemd/user',
     installationFile: '/srv/fleet/fleet.json',
-    shadow: { legacyStateDir: '/srv/fleet/legacy-state', grantId: 'grant-1' },
+    shadow: {
+      legacyStateDir: '/srv/fleet/legacy-state',
+      grantId: 'grant-1',
+      proofPeriod: 'record',
+    },
   },
   owner: { publicKey: Buffer.alloc(32, 7).toString('base64') },
   stateDir: '/srv/fleet/installation-state',

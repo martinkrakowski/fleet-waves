@@ -11,6 +11,9 @@ import type {
   ReceiptCarryEvidenceResult,
 } from '../../../ports/out/ReceiptCarryEvidencePort.out-port.js';
 import { gatherAdoptedPremergeCarry, type AdoptedCarryDependencies } from '../premerge-carry-facts.js';
+import { ForgeEvidenceAdapter, InspectHeadCiStateUseCase } from '@fleet/evidence-and-acceptance';
+import { CiStateAdapter } from '../../../../infrastructure/adapters/CiStateAdapter.adapter.js';
+import { CiFailureDetailsAdapter } from '../../../../infrastructure/adapters/CiFailureDetailsAdapter.adapter.js';
 
 const REVIEWED = '1'.repeat(40);
 const H1 = '2'.repeat(40);
@@ -277,5 +280,233 @@ describe('gatherAdoptedPremergeCarry', () => {
     expect(r.evidenceCalls.length).toBe(0);
     const hostile = new Proxy({}, { get() { throw new Error('trap'); } });
     expect((await gatherAdoptedPremergeCarry(rig().deps, request({ entry: hostile }))).fact.status).toBe('unknown');
+  });
+});
+
+describe('reads a red quality check by the shared rule: %s', () => {
+  const SONAR = 'SonarCloud Code Analysis';
+  const GATE = 'gate';
+  interface Check {
+    readonly name: string;
+    readonly conclusion: 'SUCCESS' | 'FAILURE' | 'CANCELLED' | 'SKIPPED' | 'NEUTRAL' | null;
+    readonly required?: boolean | null;
+    readonly app?: string;
+  }
+  const check = (name: string, conclusion: Check['conclusion'], over: Partial<Check> = {}): Check => ({ name, conclusion, ...over });
+  const redQuality = (over: Partial<Check> = {}): Check => check(SONAR, 'FAILURE', { app: 'sonarqubecloud', required: false, ...over });
+  const requiredQuality = (over: Partial<Check> = {}): Check => check(SONAR, 'FAILURE', { app: 'sonarqubecloud', required: true, ...over });
+  const otherCheck = (name: string, conclusion: Check['conclusion'] = 'SUCCESS', over: Partial<Check> = {}): Check => check(name, conclusion, over);
+
+  const ENDED_BASE: readonly Check[] = [
+    otherCheck('check'), otherCheck('sync'), otherCheck('build', 'SKIPPED'),
+    otherCheck('build-test'), otherCheck('tests (cli)'), otherCheck('e2e'),
+    otherCheck('gate', 'SUCCESS', { required: true }),
+  ];
+  const JUST_MERGED_BASE: readonly Check[] = [
+    otherCheck('check'), otherCheck('sync'), otherCheck('build', 'SKIPPED'),
+    otherCheck('build-test', null), otherCheck('tests (cli)', null), otherCheck('e2e', null),
+    otherCheck('gate', null, { required: true }),
+  ];
+
+  const BUCKETS = { SUCCESS: 'pass', FAILURE: 'fail', CANCELLED: 'cancel', SKIPPED: 'skipping', NEUTRAL: 'skipping' } as const;
+  const OLD_LINE = 40;
+  const CHANGED_LINE = 2;
+
+  interface ForgeAnswers {
+    readonly checks: readonly Check[];
+    readonly findingLine?: number;
+    readonly rollup?: 'refused' | 'throw' | 'truncated' | 'another-commit';
+    readonly rule?: 'absent' | 'named-app';
+    readonly movedTo?: string;
+    readonly setting?: boolean | 'absent';
+  }
+
+  function forgeOf(answers: ForgeAnswers) {
+    const ok = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: '' });
+    const nodes = answers.checks.map(({ name, conclusion, required, app }, index) => ({
+      __typename: 'CheckRun', databaseId: index + 1, name, status: conclusion === null ? 'IN_PROGRESS' : 'COMPLETED', conclusion,
+      title: '', isRequired: required === undefined ? false : required, checkSuite: { app: { slug: app ?? 'github-actions' } },
+      summary: name === SONAR ? 'Failed conditions  \n![](https://example.test/f.svg \'\') [B Maintainability Rating on New Code](https://example.test/i) (required ≥ A)' : null,
+    }));
+    const runGh = async (args: readonly string[]) => {
+      const call = args.join(' ');
+      if (args[0] === 'pr') {
+        return ok(answers.checks.map(({ name, conclusion }) => ({ name, bucket: conclusion === null ? 'pending' : BUCKETS[conclusion] })));
+      }
+      if (call.includes('statusCheckRollup')) {
+        if (answers.rollup === 'throw') {
+          throw new Error('forge down');
+        }
+        return answers.rollup === 'refused'
+          ? { exitCode: 1, stdout: '', stderr: '' }
+          : ok({ data: { repository: { object: {
+            oid: answers.rollup === 'another-commit' ? MAIN_PARENT : H1,
+            statusCheckRollup: { contexts: { pageInfo: { hasNextPage: answers.rollup === 'truncated' }, nodes } },
+          } } } });
+      }
+      if (call.includes('/annotations')) {
+        return ok([{ path: 'src/example.ts', start_line: answers.findingLine ?? OLD_LINE, end_line: answers.findingLine ?? OLD_LINE, message: 'a finding' }]);
+      }
+      if (call.includes('/pulls/12/files')) {
+        return ok([{ filename: 'src/example.ts', patch: '@@ -1,2 +1,3 @@\n one\n+two\n three' }]);
+      }
+      if (call.includes('/pulls/12')) {
+        return { exitCode: 0, stdout: `${answers.movedTo ?? H1}\n`, stderr: '' };
+      }
+      return call.endsWith('/pulls') ? ok([{ number: 12, state: 'open', head: { sha: args[1]?.split('/')[4] } }]) : { exitCode: 1, stdout: '', stderr: '' };
+    };
+    const forgeEvidence = new ForgeEvidenceAdapter({ owner: 'owner-example', repo: 'repo-example', runGh });
+    const inspect = new InspectHeadCiStateUseCase({ forgeEvidence });
+    return {
+      ciState: new CiStateAdapter({ inspectHeadCiState: (request) => inspect.inspectHeadCiState(request) }),
+      ciFailureDetails: new CiFailureDetailsAdapter({ owner: 'owner-example', repo: 'repo-example', runGh }),
+      ...(answers.rule === 'absent' ? {} : {
+        readCiRule: async () => ({
+          mustPass: ['gate'],
+          ...(answers.rule === 'named-app' ? { mustPassApps: [{ context: 'gate', appSlug: 'github-actions' }] } : {}),
+        }),
+      }),
+      ...(answers.setting === 'absent' ? {} : { attestAllowOldQualityFindings: answers.setting ?? true }),
+    };
+  }
+
+  function carryQualityDeps(answers: ForgeAnswers) {
+    const forged = forgeOf(answers);
+    return {
+      ciFailureDetails: forged.ciFailureDetails,
+      readCiRule: forged.readCiRule,
+      attestAllowOldQualityFindings: forged.attestAllowOldQualityFindings,
+    };
+  }
+
+  const runWith = async (answers: ForgeAnswers, carryQuality: ReturnType<typeof carryQualityDeps> | undefined) => {
+    const r = rig({
+      answers: { [`${REVIEWED}>${H1}`]: clean(REVIEWED) },
+      ci: 'failed',
+    });
+    const deps = {
+      ...r.deps,
+      carryQuality: carryQuality ?? undefined,
+      receiptCarryEvidence: r.deps.receiptCarryEvidence,
+    };
+    return gatherAdoptedPremergeCarry(deps, request());
+  };
+
+  const cases: Array<[string, ForgeAnswers, ReturnType<typeof carryQualityDeps> | undefined, 'eligible' | 'ineligible' | 'unknown', string?]> = [
+    ['an old finding with the setting on', { checks: [...ENDED_BASE, redQuality()], setting: true }, carryQualityDeps({ checks: [...ENDED_BASE, redQuality()], setting: true }), 'eligible', undefined],
+    ['an old finding with the setting off', { checks: [...ENDED_BASE, redQuality()], setting: false }, carryQualityDeps({ checks: [...ENDED_BASE, redQuality()], setting: false }), 'ineligible', 'ci-red'],
+    ['an old finding with no setting', { checks: [...ENDED_BASE, redQuality()], setting: 'absent' }, carryQualityDeps({ checks: [...ENDED_BASE, redQuality()], setting: 'absent' }), 'ineligible', 'ci-red'],
+    ['a finding on a changed line', { checks: [...ENDED_BASE, redQuality()], setting: true, findingLine: CHANGED_LINE }, carryQualityDeps({ checks: [...ENDED_BASE, redQuality()], setting: true, findingLine: CHANGED_LINE }), 'ineligible', 'ci-red'],
+    ['a required quality check', { checks: [...ENDED_BASE, requiredQuality()], setting: true }, carryQualityDeps({ checks: [...ENDED_BASE, requiredQuality()], setting: true }), 'ineligible', 'ci-red'],
+    ['a required quality check beside a running one', { checks: [...JUST_MERGED_BASE, requiredQuality()], setting: true }, carryQualityDeps({ checks: [...JUST_MERGED_BASE, requiredQuality()], setting: true }), 'ineligible', 'ci-red'],
+    ['another failed check', { checks: [...ENDED_BASE, otherCheck('sync', 'FAILURE'), redQuality()], setting: true }, carryQualityDeps({ checks: [...ENDED_BASE, otherCheck('sync', 'FAILURE'), redQuality()], setting: true }), 'ineligible', 'ci-red'],
+    ['a quality check beside a running one', { checks: [...JUST_MERGED_BASE, redQuality()], setting: true }, carryQualityDeps({ checks: [...JUST_MERGED_BASE, redQuality()], setting: true }), 'unknown', 'ci-not-ready'],
+    ['a quality check beside a running one with the setting off', { checks: [...JUST_MERGED_BASE, redQuality()], setting: false }, carryQualityDeps({ checks: [...JUST_MERGED_BASE, redQuality()], setting: false }), 'unknown', 'ci-not-ready'],
+    ['a check of the CI rule that is not shown to have passed', { checks: [...ENDED_BASE.filter((c) => c.name !== GATE), redQuality()], setting: true }, carryQualityDeps({ checks: [...ENDED_BASE.filter((c) => c.name !== GATE), redQuality()], setting: true }), 'unknown', 'ci-error'],
+    ['an answer that says nothing', { checks: [...ENDED_BASE, redQuality()], setting: true, rule: 'absent' }, carryQualityDeps({ checks: [...ENDED_BASE, redQuality()], setting: true, rule: 'absent' }), 'unknown', 'ci-error'],
+    ['an answer for another commit', { checks: [...ENDED_BASE, redQuality()], setting: true, rollup: 'another-commit' }, carryQualityDeps({ checks: [...ENDED_BASE, redQuality()], setting: true, rollup: 'another-commit' }), 'unknown', 'ci-error'],
+    ['a failed read', { checks: [...ENDED_BASE, redQuality()], setting: true, rollup: 'refused' }, carryQualityDeps({ checks: [...ENDED_BASE, redQuality()], setting: true, rollup: 'refused' }), 'unknown', 'ci-error'],
+  ];
+
+  it.each(cases)('%s', async (name, answers, carryQuality, expectedStatus, expectedReason) => {
+    const out = await runWith(answers, carryQuality);
+    expect(out.fact.status).toBe(expectedStatus);
+    if (expectedReason !== undefined) {
+      expect(out.reason).toBe(expectedReason);
+    }
+  });
+
+  it('asks for the details of the final head and this pull request with the CI rule, and only when CI failed', async () => {
+    const twoLinks = {
+      [`${REVIEWED}>${H2}`]: clean(H1),
+      [`${REVIEWED}>${H1}`]: clean(REVIEWED),
+      [`${H1}>${H2}`]: clean(H1),
+    };
+    const ciCalls: string[] = [];
+    const failureCalls: Array<{ headSha: string; pullRequestNumber?: number; attestation?: unknown }> = [];
+    const r = rig({ answers: twoLinks });
+    const deps = {
+      ...r.deps,
+      ciState: {
+        async readHeadCiState(req: { headSha: string }) {
+          ciCalls.push(req.headSha);
+          return { headSha: req.headSha, state: 'failed' as const, reason: 'read' as const };
+        },
+      },
+      carryQuality: {
+        ciFailureDetails: {
+          async readHeadCiFailureDetails(req: { headSha: string; pullRequestNumber?: number; attestation?: unknown }) {
+            failureCalls.push(req);
+            return {
+              headSha: req.headSha,
+              failureClass: 'quality-only' as const,
+              qualityCheckRequired: false,
+              qualityOnChangedLines: 'none' as const,
+              mustPassPassed: true,
+              issues: [] as const,
+              failedChecks: [] as const,
+            };
+          },
+        },
+        readCiRule: async () => ({ mustPass: ['gate'] }),
+        attestAllowOldQualityFindings: true,
+      },
+    };
+    await gatherAdoptedPremergeCarry(deps, request({ entry: entry({ headOid: H2 }) }));
+    expect(ciCalls).toEqual([H2]);
+    expect(failureCalls).toEqual([{ headSha: H2, pullRequestNumber: 12, attestation: { mustPass: ['gate'] } }]);
+
+    for (const ci of ['passed', 'pending', 'unknown', 'throw'] as const) {
+      const noDetails: Array<{ headSha: string; pullRequestNumber?: number; attestation?: unknown }> = [];
+      const nr = rig({
+        answers: twoLinks,
+        ci,
+      });
+      const noDeps = {
+        ...nr.deps,
+        carryQuality: {
+          ciFailureDetails: {
+            async readHeadCiFailureDetails(req: { headSha: string; pullRequestNumber?: number; attestation?: unknown }) {
+              noDetails.push(req);
+              return {
+                headSha: req.headSha,
+                failureClass: 'quality-only' as const,
+                qualityCheckRequired: false,
+                qualityOnChangedLines: 'none' as const,
+                mustPassPassed: true,
+                issues: [] as const,
+                failedChecks: [] as const,
+              };
+            },
+          },
+          readCiRule: async () => ({ mustPass: ['gate'] }),
+          attestAllowOldQualityFindings: true,
+        },
+      };
+      await gatherAdoptedPremergeCarry(noDeps, request({ entry: entry({ headOid: H2 }) }));
+      expect(noDetails).toEqual([]);
+    }
+  });
+
+  it('refuses a head that is not a clean update at once, also when the details cannot be read', async () => {
+    const r = rig({ answers: { [`${REVIEWED}>${H1}`]: clean(REVIEWED, { prChangedPaths: ['src/a.ts', 'src/b.ts'] }) }, ci: 'failed' });
+    let detailsRead = false;
+    const deps = {
+      ...r.deps,
+      carryQuality: {
+        ciFailureDetails: {
+          async readHeadCiFailureDetails() {
+            detailsRead = true;
+            throw new Error('details down');
+          },
+        },
+        readCiRule: async () => ({ mustPass: ['gate'] }),
+        attestAllowOldQualityFindings: true,
+      },
+    };
+    const out = await gatherAdoptedPremergeCarry(deps, request());
+    expect(detailsRead).toBe(true);
+    expect(out.fact.status).toBe('ineligible');
+    expect(out.reason).toBe('lane-authored-change');
   });
 });
