@@ -16,6 +16,7 @@ export * from "./named-breaks.js";
 export * from "./placeholder-evidence.js";
 export * from "./required-receipts.js";
 export * from "./review-answer-schema.js";
+export * from "./review-answer-tail.js";
 export * from "./review-input.js";
 export * from "./review-rereview.js";
 export * from "./review-reserved-scope.js";
