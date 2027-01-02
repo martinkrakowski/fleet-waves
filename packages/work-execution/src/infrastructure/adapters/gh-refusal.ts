@@ -5,7 +5,19 @@
 
 import type { ForgeRefusalKind } from '../../domain/coordination-keys.js';
 
-/** Lower-case needles checked in this order: limit, then permission, then protection, then conflict. */
+/** Texts of a call that did not reach the forge, or that it could not answer. They say nothing about a right or a rule. */
+export const UNREACHED_NEEDLES: readonly string[] = [
+  'error connecting to',
+  'dial tcp',
+  'connect: ',
+  'could not resolve host',
+  'tls handshake timeout',
+  'http 500',
+  'http 502',
+  'http 503',
+  'http 504',
+];
+/** Lower-case needles checked in this order: unreached, limit, then permission, then protection, then conflict. */
 export const LIMIT_NEEDLES: readonly string[] = [
   'rate limit',
   'abuse detection',
@@ -41,14 +53,14 @@ export const CONFLICT_NEEDLES: readonly string[] = [
 ];
 
 /**
- * Classify a failed `gh` run by its whole output (plan AM4b). A limit wins
- * over permission, permission over protection, protection over conflict. HTTP
+ * Classify a failed `gh` run by its whole output (plan AM4b). A call that did not
+ * reach the forge, and a limit, win over permission, permission over protection, protection over conflict. HTTP
  * 403 alone is none of them; anything unrecognised is `other`, which means not
  * known and is never an approval.
  */
 export function classifyGhRefusal(stderr: string, stdout: string): ForgeRefusalKind {
   const text = (stderr + '\n' + stdout).toLowerCase();
-  if (LIMIT_NEEDLES.some((needle) => text.includes(needle))) {
+  if ([...UNREACHED_NEEDLES, ...LIMIT_NEEDLES].some((needle) => text.includes(needle))) {
     return 'other';
   }
   if (PERMISSION_NEEDLES.some((needle) => text.includes(needle))) {

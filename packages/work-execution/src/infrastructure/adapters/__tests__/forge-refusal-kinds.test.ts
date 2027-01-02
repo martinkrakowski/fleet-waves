@@ -76,6 +76,16 @@ const FIXTURES: ReadonlyArray<readonly [string, string]> = [
 ];
 
 describe('classifyGhRefusal', () => {
+  it.each([
+    'Post "https://api.github.com/graphql": dial tcp 192.0.2.1:443: connect: permission denied',
+    'error connecting to api.github.com\ncheck your internet connection: permission denied',
+    'HTTP 502: Required status check could not be read (https://api.github.com/graphql)',
+    'HTTP 503: merge conflict state is not available (https://api.github.com/graphql)',
+  ])('knows nothing from a call that the forge did not answer: %j', (stderr) => {
+    expect(classifyGhRefusal(stderr, '')).toBe('other');
+    expect(classifyGhRefusal('', stderr)).toBe('other');
+  });
+
   it.each(FIXTURES)('classifies stderr %j as %s', (stderr, kind) => {
     expect(classifyGhRefusal(stderr, '')).toBe(kind);
   });
