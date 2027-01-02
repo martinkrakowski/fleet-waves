@@ -511,6 +511,23 @@ describe("loadBoardData", () => {
     }
   });
 
+  it("names a source that the answer leaves out as unread and calls the board stale", async () => {
+    for (const { source } of boardSources()) {
+      const sources = boardSources().filter((reading) => reading.source !== source);
+      const { client } = composedClient(() =>
+        boardEnvelope({ ...validBoard(), complete: true, sources }),
+      );
+      const result = await loadBoardData(client);
+      if (result.status !== "listed") throw new Error(result.reason);
+      const unread = result.data.sources.filter(({ status }) => status === "not-read");
+      // The forge has no reading when no repository is set up.
+      const expected = source === "forge-observation" ? [] : [source];
+      expect(unread.map((reading) => reading.source)).toEqual(expected);
+      expect(result.stale).toBe(expected.length > 0);
+      expect(result.data.complete).toBe(expected.length === 0);
+    }
+  });
+
   it("does not call a board stale for a source that is not set up", async () => {
     const staleWith = async (reason: string | undefined, complete: boolean) => {
       const sources = boardSources().map((source) =>
