@@ -523,9 +523,31 @@ describe("loadBoardData", () => {
       // The forge has no reading when no repository is set up.
       const expected = source === "forge-observation" ? [] : [source];
       expect(unread.map((reading) => reading.source)).toEqual(expected);
+      expect(unread.map((reading) => reading.reason)).toEqual(
+        expected.map(() => "unavailable"),
+      );
+      expect(unread.map((reading) => reading.repository)).toEqual(
+        expected.map(() => null),
+      );
+      expect(unread.map((reading) => reading.readAtIso)).toEqual(
+        expected.map(() => null),
+      );
       expect(result.stale).toBe(expected.length > 0);
       expect(result.data.complete).toBe(expected.length === 0);
     }
+    const missing = ["plans", "installation"];
+    const sources = boardSources().filter(
+      (reading) => !missing.includes(String(reading.source)),
+    );
+    const { client } = composedClient(() =>
+      boardEnvelope({ ...validBoard(), complete: true, sources }),
+    );
+    const result = await loadBoardData(client);
+    if (result.status !== "listed") throw new Error(result.reason);
+    const unread = result.data.sources.filter(({ status }) => status === "not-read");
+    expect(unread.map((reading) => reading.source)).toEqual(missing);
+    expect(result.stale).toBe(true);
+    expect(result.data.complete).toBe(false);
   });
 
   it("does not call a board stale for a source that is not set up", async () => {
