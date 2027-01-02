@@ -171,6 +171,7 @@ interface ShadowKeyEntryView {
   readonly detail: string | null;
   readonly linkedId: string | null;
   readonly runId: string | null;
+  readonly mintedId: string | null;
 }
 
 type ShadowKeyListing =
@@ -271,6 +272,7 @@ function readShadowKeyEntry(
   const detail = readOwnString(value, 'detail', false);
   const linkedId = readOwnString(value, 'linkedId', false);
   const runId = readOwnString(value, 'runId', false);
+  const mintedId = readOwnString(value, 'mintedId', false);
   if (
     !kind.ok ||
     kind.value === null ||
@@ -278,7 +280,8 @@ function readShadowKeyEntry(
     !reasonCode.ok ||
     !detail.ok ||
     !linkedId.ok ||
-    !runId.ok
+    !runId.ok ||
+    !mintedId.ok
   ) {
     return { ok: false };
   }
@@ -291,6 +294,7 @@ function readShadowKeyEntry(
       detail: detail.value,
       linkedId: linkedId.value,
       runId: runId.value,
+      mintedId: mintedId.value,
     },
   };
 }
@@ -806,7 +810,7 @@ export class RunMergePassUseCase implements RunMergePassPort {
     }
   }
 
-  /** The shadow action this decision journals now, if any (its own open intent is completed, not closed). */
+  /** The shadow action this decision journals now, if any (its own trial open intent is completed, not closed). */
   private actingShadowAction(decision: MergeStepDecision): string | null {
     if (decision.kind === 'act' && decision.execution === 'shadow') {
       return decision.action === 'premerge-carry' ? 'post-status' : decision.action;
@@ -884,8 +888,8 @@ export class RunMergePassUseCase implements RunMergePassPort {
    * that exact head with every required check created before the merge.
    * `already-journalled` on the retro intent is not proof a retro row exists:
    * the merge-pr key is re-read once. Only an exact retro row, a completed
-   * open intent, or a terminal non-retro result continues. An empty key is
-   * `retro-incomplete` and is re-read next pass.
+   * trial open intent, a live open intent, or a terminal non-retro result
+   * continues. An empty key is `retro-incomplete` and is re-read next pass.
    */
   private async actOnShadowAlreadyMerged(
     request: RunMergePassRequest,
@@ -948,7 +952,7 @@ export class RunMergePassUseCase implements RunMergePassPort {
         'retro',
       );
       if (retro.decision !== 'journalled') {
-        if (retro.reasonCode !== 'already-journalled') {
+        if (retro.reasonCode !== 'already-journalled' && retro.reasonCode !== 'live-intent-open') {
           return retro;
         }
         const settled = await this.settleRetroMergeAfterDuplicate(request, entry);
@@ -1008,6 +1012,10 @@ export class RunMergePassUseCase implements RunMergePassPort {
       }
     }
     if (retroFound) {
+      return null;
+    }
+    if (openIntent !== null && openIntent.mintedId !== null) {
+      // A live attempt's intent is settled only by the live path after one forge read.
       return null;
     }
     if (openIntent !== null && !hasResult) {
@@ -1605,11 +1613,13 @@ export class RunMergePassUseCase implements RunMergePassPort {
   /**
    * The one `would-*` journal helper every shadow path shares (SH24a fix
    * round): build the 5-segment key, honour the keyed idempotence (a result
-   * present reports `already-journalled`; an open intent from a pass whose
+   * present reports `already-journalled`; a trial open intent from a pass whose
    * budget ran out between the appends is completed, never re-intented), then
-   * append the `dry-run` result. Nothing is written to the queue and nothing
-   * notifies. `reasonCode` is both the result's reason and the report's; the
-   * optional `linkedId` names the head a `would-merge` would merge.
+   * append the `dry-run` result. An open intent with a `mintedId` belongs to a
+   * live attempt and reports `live-intent-open` without a write. Nothing is
+   * written to the queue and nothing notifies. `reasonCode` is both the result's
+   * reason and the report's; the optional `linkedId` names the head a
+   * `would-merge` would merge.
    */
   private async journalWould(
     request: RunMergePassRequest,
@@ -1644,13 +1654,15 @@ export class RunMergePassUseCase implements RunMergePassPort {
     }
     const openIntent = read.entries.find((candidate) => candidate.kind === 'intent');
     if (openIntent !== undefined) {
+      if (openIntent.mintedId !== null) {
+        // A live attempt may have reached the forge; only the live path's
+        // one forge read may settle it.
+        return this.report(entry, 'no-action', 'live-intent-open', null);
+      }
       // A pass whose budget ran out between the intent and its result left
-      // the intent open: this pass completes the pair instead of reporting
-      // it journalled forever. A dry-run has no external effect, so only
-      // the result is written; no second intent.
-      // accepted: eligibility was evaluated this pass. An open merge-pr
-      // intent completed here is stamped with this pass's detail (`retro`
-      // when the caller already decided the retro), even if a live pass opened it.
+      // the trial intent open: this pass completes the pair instead of
+      // reporting it journalled forever. A dry-run has no external effect,
+      // so only the result is written; no second intent.
       return this.appendDryRunResult(request, entry, key, openIntent.runId, reasonCode, detail, linkedId);
     }
 
@@ -1731,13 +1743,13 @@ export class RunMergePassUseCase implements RunMergePassPort {
   }
 
   /**
-   * Under a shadow policy every merge intent this pass family writes is a
-   * dry-run, so an intent left open by an earlier pass's spent budget is
-   * closed here after the decider runs, whatever it decides now (the PR may
-   * have closed or its head moved). The result is `dry-run` with reason
-   * `shadow-intent-closed`; nothing external ran, so nothing is re-read. A
-   * live policy leaves open intents to DT9b's reconcile, which re-reads the
-   * forge.
+   * Under a shadow policy a trial intent left open by an earlier pass's spent
+   * budget is closed here after the decider runs, whatever it decides now (the
+   * PR may have closed or its head moved). The result is `dry-run` with reason
+   * `shadow-intent-closed`; nothing external ran, so nothing is re-read. An
+   * intent with a `mintedId` came from a live attempt and is left for the live
+   * path's one forge read. A live policy leaves open intents to DT9b's
+   * reconcile, which re-reads the forge.
    */
   private async closeOpenShadowIntents(
     request: RunMergePassRequest,
@@ -1764,10 +1776,10 @@ export class RunMergePassUseCase implements RunMergePassPort {
   }
 
   /**
-   * Close one open shadow intent on `action` as `shadow-intent-closed`.
-   * Null when there is nothing to close (no open intent, or a result is
-   * already on the key). A refused append is returned and the caller writes
-   * nothing further for this entry.
+   * Close one open trial intent on `action` as `shadow-intent-closed`.
+   * Null when there is nothing to close (no open intent, a result is already
+   * on the key, or a live attempt owns the intent). A refused append is
+   * returned and the caller writes nothing further for this entry.
    */
   private async closeOpenShadowIntentForAction(
     request: RunMergePassRequest,
@@ -1804,7 +1816,7 @@ export class RunMergePassUseCase implements RunMergePassPort {
         openIntent = candidate;
       }
     }
-    if (openIntent === null || hasResult) {
+    if (openIntent === null || hasResult || openIntent.mintedId !== null) {
       return null;
     }
     this.ensureBudget(request); // D-DT9: guard before the result append
