@@ -115,9 +115,46 @@ describe('the settings example', () => {
   });
 });
 
+function runbookDenyRules(): string[] {
+  const runbook = readFileSync(runbookUrl, 'utf8');
+  const match =
+    /^The deny rules, identical to `CLAUDE_CODE_OUTWARD_TOOL_DENY_RULES`:[ \t]*\n\n((?:- `[^`]+`\n)+)/m.exec(
+      runbook,
+    );
+  if (!match) {
+    throw new Error('runbook deny-rule bullets not found');
+  }
+  return match[1].trim().split('\n').map((line) => {
+    const bullet = /^- `([^`]+)`$/.exec(line);
+    if (!bullet) {
+      throw new Error('malformed runbook deny-rule bullet');
+    }
+    return bullet[1];
+  });
+}
+
+describe('outward-tool deny lists', () => {
+  it('merge enqueue and merge retry are both denied in every list', () => {
+    const expected = ['Bash(fleet-v2 merge enqueue:*)', 'Bash(fleet-v2 merge retry:*)'];
+    const lists: Array<[string, readonly string[]]> = [
+      ['CLAUDE_CODE_OUTWARD_TOOL_DENY_RULES', CLAUDE_CODE_OUTWARD_TOOL_DENY_RULES],
+      ['the settings example', example.permissions.deny],
+      ['the runbook', runbookDenyRules()],
+    ];
+    for (const [name, rules] of lists) {
+      const mergeRules = rules.filter((rule) => rule.startsWith('Bash(fleet-v2 merge '));
+      expect(mergeRules, name).toEqual(expected);
+    }
+  });
+});
+
 describe('the runbook', () => {
   it('names the pinned minimum version', () => {
     const runbook = readFileSync(runbookUrl, 'utf8');
     expect(runbook).toContain('CLAUDE_CODE_PERMISSION_HOOK_MINIMUM_VERSION');
+  });
+
+  it('lists exactly the outward-tool deny rules, in the same order', () => {
+    expect(runbookDenyRules()).toEqual(CLAUDE_CODE_OUTWARD_TOOL_DENY_RULES);
   });
 });

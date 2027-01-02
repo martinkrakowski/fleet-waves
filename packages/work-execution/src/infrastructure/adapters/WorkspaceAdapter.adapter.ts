@@ -946,8 +946,9 @@ const UNWANTED_LINES: readonly RegExp[] = [
   /^\s*claude-session\s*:/i,
   // The tool credit, with or without an emoji before it: it names a link or Claude.
   /^[^\p{L}\p{N}]*generated with\b.*(?:https?:\/\/|\bclaude\b)/iu,
-  // A session link alone on its line, with or without a label.
-  /^[^\p{L}\p{N}]*(?:[\p{L}-]+:\s*)?<?https?:\/\/claude\.ai\/\S+\s*$/iu,
+  // A session link alone on its line, with or without a label. The label starts with a letter: signs before it have
+  // one reading, so a line is read in linear time.
+  /^[^\p{L}\p{N}]*(?:\p{L}[\p{L}-]*:\s*)?<?https?:\/\/claude\.ai\/\S+\s*$/iu,
 ];
 
 /** Headers that a rewrite cannot carry over unchanged: a signature covers the message, an encoding its bytes. */
@@ -3380,6 +3381,12 @@ export class WorkspaceAdapter implements WorkspacePort {
         const attempt = (args: readonly string[]): ReturnType<typeof git> => git(args).catch(() => null);
         const joined: { barrel: string; text: string }[] = [];
         for (const barrel of barrels) {
+          // The joined list is written as a plain file, so a side with another mode stays a conflict.
+          const staged = await attempt(['ls-files', '--stage', '-z', '--', barrel]);
+          const entries = staged?.exitCode === 0 ? staged.stdout.split('\0').filter((entry) => entry !== '') : [];
+          if (entries.length !== 3 || !entries.every((entry) => entry.startsWith('100644 '))) {
+            return false;
+          }
           const sides: string[] = [];
           for (const stage of [':1:', ':2:', ':3:']) {
             const shown = await attempt(['show', stage + barrel]);
