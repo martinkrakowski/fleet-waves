@@ -4,13 +4,10 @@
 import { resolveLiveTailContent } from "@fleet/installation";
 import { defineEventHandler, getQuery, setResponseStatus, type H3Event } from "h3";
 import { routeParam } from "../../../../wiring/http-input";
+import { presentedToken } from "../../../../wiring/presented-token";
 import { isFleetApiRuntimeConfigured } from "../../../../wiring/runtime";
 import { createAttemptTailReader } from "../../../../wiring/tail/attempt-tail";
-import {
-  openTailStreamCount,
-  TailStream,
-  tailStreamMaxOpen,
-} from "../../../../wiring/tail/tail-stream";
+import { hasTailStreamRoom, TailStream } from "../../../../wiring/tail/tail-stream";
 import { workComposition, type WorkComposition } from "../../../../wiring/work/composition";
 import {
   envelope,
@@ -27,8 +24,8 @@ function refuse(event: H3Event, status: number, code: string) {
   return envelope(newOperationId(), code);
 }
 
-function atStreamCap(): boolean {
-  return openTailStreamCount() >= tailStreamMaxOpen();
+function atStreamCap(tokenId: string): boolean {
+  return !hasTailStreamRoom(tokenId);
 }
 
 /** One journal listing decides, before any byte, whether the attempt can be tailed. */
@@ -44,7 +41,12 @@ async function journalRefusal(event: H3Event, composition: WorkComposition, atte
   }
 }
 
-function streamTail(event: H3Event, composition: WorkComposition, attemptId: string): Promise<void> {
+function streamTail(
+  event: H3Event,
+  composition: WorkComposition,
+  attemptId: string,
+  ownerTokenId: string,
+): Promise<void> {
   const res = event.node.res;
   const rawAfter = getQuery(event).after;
   res.writeHead(200, {
@@ -72,6 +74,7 @@ function streamTail(event: H3Event, composition: WorkComposition, attemptId: str
     read,
     after: typeof rawAfter === "string" ? rawAfter : null,
     allowedSources: ["conductor", "runner"],
+    ownerTokenId,
     sink: {
       write: (chunk) => res.write(chunk),
       end: () => {
@@ -95,7 +98,8 @@ export default defineEventHandler(async (event) => {
   if (!isFleetApiRuntimeConfigured()) {
     return refuse(event, NOT_IMPLEMENTED_STATUS, NOT_IMPLEMENTED_CODE);
   }
-  if (atStreamCap()) {
+  const { tokenId } = presentedToken(event);
+  if (atStreamCap(tokenId)) {
     return refuse(event, TOO_MANY_STREAMS_STATUS, TOO_MANY_STREAMS_CODE);
   }
   const composition = workComposition();
@@ -104,7 +108,7 @@ export default defineEventHandler(async (event) => {
     return refusal;
   }
   // Other streams may have opened during the listing.
-  if (atStreamCap()) {
+  if (atStreamCap(tokenId)) {
     return refuse(event, TOO_MANY_STREAMS_STATUS, TOO_MANY_STREAMS_CODE);
   }
   if (event.node.res.destroyed || event.node.req.destroyed) {
@@ -113,5 +117,5 @@ export default defineEventHandler(async (event) => {
     }
     return;
   }
-  return streamTail(event, composition, attemptId);
+  return streamTail(event, composition, attemptId, tokenId);
 });

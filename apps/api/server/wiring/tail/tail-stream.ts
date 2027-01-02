@@ -1,5 +1,5 @@
 // One open tail connection: a bounded queue with gap markers, keep-alive,
-// backpressure, a process-wide open-stream cap and cursor parsing. No route yet.
+// backpressure, process-wide and per-token open-stream caps and cursor parsing.
 // Hostile input is decoded once at this boundary; items are read only through
 // `parseLaneSessionEvent` (which snapshots plain data), and the cursor only as
 // a string. Every refusal is a fixed control line, never an echoed value.
@@ -28,6 +28,8 @@ export interface TailStreamOptions {
   readonly after: string | null;
   readonly allowedSources: readonly LaneSessionSourceKind[];
   readonly sink: TailStreamSink;
+  /** Counted against the per-token cap; without a valid id only the process count moves. */
+  readonly ownerTokenId?: string;
   readonly isLive?: () => boolean;
   readonly pollMs?: number;
   readonly keepAliveMs?: number;
@@ -43,6 +45,8 @@ export const TAIL_STREAM_MAX_EVENTS_PER_READ = 256;
 export const TAIL_STREAM_MAX_QUEUE = 256;
 export const TAIL_STREAM_MAX_QUEUE_BYTES = 256 * 1024;
 export const TAIL_STREAM_MAX_OPEN = 64;
+export const TAIL_STREAM_MAX_OPEN_PER_TOKEN = 8;
+const MAX_OWNER_TOKEN_ID_LENGTH = 256;
 export const KEEP_ALIVE_LINE = '\n';
 
 export const TAIL_STREAM_REASONS = Object.freeze({
@@ -64,6 +68,9 @@ export type ParseTailAfterResult =
 
 let openStreams = 0;
 let maxOpen = TAIL_STREAM_MAX_OPEN;
+let maxOpenPerToken = TAIL_STREAM_MAX_OPEN_PER_TOKEN;
+/** Holds only tokens with at least one open stream. */
+const openStreamsByToken = new Map<string, number>();
 
 /** Open streams in this process; tests use it to prove a closed connection stops. */
 export function openTailStreamCount(): number {
@@ -79,6 +86,44 @@ export function tailStreamMaxOpen(): number {
 export function setTailStreamMaxOpenForTests(max: number): void {
   if (Number.isSafeInteger(max) && max >= 0) {
     maxOpen = max;
+  }
+}
+
+/** A primitive string of 1 to 256 characters. Cost: O(1), runs no caller code. */
+function isValidOwnerTokenId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= MAX_OWNER_TOKEN_ID_LENGTH;
+}
+
+export function openTailStreamCountForToken(tokenId: unknown): number {
+  return isValidOwnerTokenId(tokenId) ? openStreamsByToken.get(tokenId) ?? 0 : 0;
+}
+
+export function tailStreamMaxOpenPerToken(): number {
+  return maxOpenPerToken;
+}
+
+/** Test-only cap override; tests restore TAIL_STREAM_MAX_OPEN_PER_TOKEN in finally. */
+export function setTailStreamMaxOpenPerTokenForTests(max: number): void {
+  if (Number.isSafeInteger(max) && max >= 0) {
+    maxOpenPerToken = max;
+  }
+}
+
+/** True when both the process cap and this token's cap leave room for one more stream. */
+export function hasTailStreamRoom(tokenId: unknown): boolean {
+  return openStreams < maxOpen && isValidOwnerTokenId(tokenId)
+    && openTailStreamCountForToken(tokenId) < maxOpenPerToken;
+}
+
+function countTokenStream(tokenId: string | null, change: 1 | -1): void {
+  if (tokenId === null) {
+    return;
+  }
+  const count = openTailStreamCountForToken(tokenId) + change;
+  if (count > 0) {
+    openStreamsByToken.set(tokenId, count);
+  } else {
+    openStreamsByToken.delete(tokenId);
   }
 }
 
@@ -187,6 +232,7 @@ export class TailStream {
   private readonly allowedSources: readonly LaneSessionSourceKind[];
   private readonly sink: TailStreamSink;
   private readonly isLive: () => boolean;
+  private readonly ownerTokenId: string | null;
   private readonly pollMs: number;
   private readonly keepAliveMs: number;
   private readonly maxQueue: number;
@@ -209,6 +255,7 @@ export class TailStream {
     this.allowedSources = snapshotAllowedSources(options.allowedSources);
     this.sink = options.sink;
     this.isLive = options.isLive ?? (() => true);
+    this.ownerTokenId = isValidOwnerTokenId(options.ownerTokenId) ? options.ownerTokenId : null;
     this.pollMs = options.pollMs ?? TAIL_STREAM_POLL_MS;
     this.keepAliveMs = options.keepAliveMs ?? TAIL_STREAM_KEEP_ALIVE_MS;
     this.maxQueue = Math.min(options.maxQueue ?? TAIL_STREAM_MAX_QUEUE, TAIL_STREAM_MAX_QUEUE);
@@ -236,6 +283,7 @@ export class TailStream {
     this.cursor = after.ok ? after.cursor : null;
     this.state = 'open';
     openStreams += 1;
+    countTokenStream(this.ownerTokenId, 1);
     this.pollTimer = setInterval(() => { void this.step(); }, this.pollMs);
     this.keepAliveTimer = setInterval(() => this.keepAlive(), this.keepAliveMs);
     if (!after.ok) {
@@ -257,6 +305,7 @@ export class TailStream {
   close(): void {
     if (this.state === 'open') {
       openStreams -= 1;
+      countTokenStream(this.ownerTokenId, -1);
     }
     this.state = 'closed';
     this.stopTimers();
